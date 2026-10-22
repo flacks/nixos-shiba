@@ -1,9 +1,21 @@
 {
   "nodes": {
-    "root": {
-      "inputs": {
-        "nixpkgs": "nixpkgs",
-        "linux-shiba": "linux-shiba"
+    "linux-shiba": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792697378,
+        "narHash": "sha256-j3NRZCLoBU6eFIournlzSLndpy5MHPIg/UYCBzvrewA=",
+        "ref": "refs/heads/shiba/bringup",
+        "rev": "2a6d439dd887dc11a623b34da2295444ce6c3260",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+      },
+      "original": {
+        "ref": "refs/heads/shiba/bringup",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
       }
     },
     "nixpkgs": {
@@ -22,22 +34,10 @@
         "type": "github"
       }
     },
-    "linux-shiba": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1792694603,
-        "narHash": "sha256-fZcAB0W5PYCbu8qLsqXQGhW5FWHT81Ce9Sit7gDa5G4=",
-        "ref": "refs/heads/shiba/bringup",
-        "rev": "a58f5fdfe405b425e7656d39d3224b7d0637a53f",
-        "shallow": true,
-        "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
-      },
-      "original": {
-        "ref": "refs/heads/shiba/bringup",
-        "shallow": true,
-        "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+    "root": {
+      "inputs": {
+        "linux-shiba": "linux-shiba",
+        "nixpkgs": "nixpkgs"
       }
     }
   },

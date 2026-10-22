@@ -15,9 +15,10 @@ WTCNT=0xf81a -> 0xf799 over 119 ms, WTMINCNT=0x8000. Reset on;
 window/interrupt off. CL1 WTCON=0x18021, data/count/window=0x8000,
 count unchanged over 114 ms. Its enable bit does not prove PMU counter enable.
 
-Next: reload only CL0 WTCNT, preserving other registers/CL1/PMU/clocks.
-Require the observed control/reload configuration and counter motion first.
-Stop after a bounded interval so the inherited watchdog still returns the phone.
+Probe06 candidate (`2a6d439dd887`, `-shiba-wdt-feed1`): reload only CL0 WTCNT
+every five seconds for 60 seconds. Require the observed control/reload/window
+and decreasing count before each feed. Stop on expiry or unexpected state.
+Reviewed with 45 predicate and six mocked worker cases; hardware pending.
 This bridge will be replaced by proper watchdog/provider support.
 
 Source: Google soc/gs `057ab18a9cc0e318538b419eafc565a7fbe1d320`,

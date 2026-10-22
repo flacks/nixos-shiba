@@ -17,3 +17,11 @@ explicit pyrocene/ideal specifications and `--max-jobs 0`.
 
 Raw captures, firmware and per-trial device/recovery records stay outside Git
 under `~/Sources/linux/pixel8-shiba/`.
+
+Host checks take the kernel C source pathname:
+```sh
+python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c
+python3 tests/watchdog-worker.py /path/to/shiba-boot-wdt-handoff.c
+```
+These exercise the actual predicate/worker with mocked MMIO and time; hardware
+qualification remains separate.
