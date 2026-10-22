@@ -1,13 +1,25 @@
 # PERIC1 clocks
 
-Probe09 candidate `44a6d8320bb2` adds a read-only CCF provider for stock IDs
+Probe09 `44a6d8320bb2` booted and qualifies a read-only CCF provider for stock IDs
 `0x585/0x57c`. It checks two identical register snapshots, validates inherited
 gate/QCH state and FRD_4312_RPLL reference/VCO bounds, and calculates rates
 from M/P/S plus divisors. No set-rate/parent/gate or suspend support. Stock
 clock-name mismatch is deliberately retained; see `hsi2c11.md` before adapting
 the consumer. Native AArch64 compilation with warnings as errors passed; all
 79 configuration requests survived. Host checks cover 54 decoder and 105
-callback cases, with four rejected mutations. Hardware qualification is pending.
+callback cases, with four rejected mutations. Full native build took 7m54s.
+Hardware passed stock phandle/name lookup, balanced prepare/enable checks and
+CCF debugfs rate reads: 399360000Hz IP and 66624000Hz PCLK. Provider bound;
+all eight I²C consumers remain blocked, with no adapters or USB classes.
+All 13 pinctrl providers / 56 banks / ranges still pass. No captured panic.
+
+The live observer incorrectly expected waiting_for_supplier=0 on a bound
+provider. Driver core removes that attribute after binding; the captured
+unavailable value is correct. Original result is retained; a source-grounded
+offline correction plus 26 rejection cases passes the same frozen capture.
+See probe09/runtime-validation.json. GrapheneOS2026101601/A returned, unlocked/boot-complete at22:10:30UTC,
+unchanged firmware and latest watchdog reset. Recovery was off-UART; no
+exact reset-count claim.
 
 Probe08 (`50bea4828f79`, `-shiba-cmu-diag1`) booted and captured two identical
 23-register CMU_TOP/PERIC1 snapshots at 453 and 716 ms. Source review, 13
@@ -37,8 +49,8 @@ fractional lock time). Unlike GS201, its PLL nodes do not model the older
 CON0 bypass mux. Stock ext_24_5m and Zuma cal_data agree on 24.576MHz.
 The provider calculates 399.36MHz IP / 66.624MHz NOC from this source model
 and the captured fields; these remain calculated, not measured frequencies.
-Do not substitute stock requested 200MHz. The first provider should preserve the inherited parent selections
-and qualify USI-v2 ownership before enabling HSI2C11.
+Do not substitute stock requested 200MHz. The provider preserves inherited parent selections. Qualify USI-v2 ownership
+before enabling HSI2C11.
 
 Probe07 moved all eight HSI2C controllers from pinctrl deferral to missing
 clocks. Start with HSI2C11 at `0x10cb0000`: it serves the Type-C controller
@@ -59,10 +71,10 @@ CMU_PERIC1 base is `0x10c00000`. Source offsets: mux CON0 `0x640`
 not a hardware programming sequence. Probe08 qualified only the allowlisted
 reads; no clock MMIO writes have been performed.
 
-Resolve parent sources/rates, access ownership and gate acknowledgement
-semantics before implementing the narrow provider. The stock monolithic
-`samsung,zuma-clock` IDs need an explicit mapping to the chosen mainline clock
-binding. Mainline HSI2C clock names also differ (`hsi2c`, `hsi2c_pclk`).
+The read-only provider maps only these two stock `samsung,zuma-clock` IDs.
+Full CMU ownership, parent/rate changes and gate acknowledgement semantics
+remain future work. Mainline HSI2C clock names differ (`hsi2c`, `hsi2c_pclk`);
+keep that boundary until the Zuma controller and USI-v2 changes are ready.
 Do not infer rates from the requested 400 kHz I2C bus frequency.
 
 The two TOP muxes select SHARED0 / 4, SHARED2 / 2, SHARED3 / 2 or SPARE.

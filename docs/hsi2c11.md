@@ -6,6 +6,10 @@ bitmap-timing layout. Start from the mainline AutoV9 variant and explicitly
 qualify the differences against pinned downstream soc/gs
 `057ab18a9cc0e318538b419eafc565a7fbe1d320`.
 
+The bootstrap provider currently requires the flat stock consumer, 0x1000
+resource and stock clock names. Update its DT gate together with the USI/I2C
+layout, after explicitly disabling child devices.
+
 USI-v2 ownership:
 
 - SYSREG `0x10c21000 + 0x0c`: mask `0x7`, I2C mode `BIT(2)`.

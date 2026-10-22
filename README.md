@@ -5,13 +5,13 @@ this repo owns its Nix build, board integration and working notes. The parallel
 OnePlus 8 port stays in `nixos-instantnoodle`.
 
 The current kernel boots a small RAM initramfs and registers all 13 Zuma pinctrl
-controllers / 56 GPIO banks. Eight I²C controllers now reach clock lookup;
-a read-only PERIC1 clock provider is ready for hardware qualification.
+controllers / 56 GPIO banks. A read-only PERIC1 provider now resolves both stock USI11 clock IDs and
+passes prepare/enable checks. Eight I²C controllers remain blocked at clock lookup.
 Mobile NixOS stage 1 and USB/RNDIS remain pending.
 No full NixOS configuration is exported yet.
 
 Probe08 captured inherited PERIC1 state and all 56 GPIO ranges. Probe09
-exports the two inherited USI11 clocks without changing clock hardware.
+qualified both inherited USI11 clocks without changing clock hardware.
 USI-v2 and the Zuma I²C variant remain next; see `docs/clocks.md` and
 `docs/hsi2c11.md`.
 

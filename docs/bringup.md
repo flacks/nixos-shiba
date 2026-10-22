@@ -5,10 +5,24 @@
 | Core | Nine CPUs, PSCI, GICv3, timer and RAM init through 132s | Longer driver probes |
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
-| Pinctrl/I2C | 13 providers / 56 GPIO banks registered; eight HSI2C probes reach missing clocks | PERIC1/HSI2C11 clocks; see pinctrl.md |
+| Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
+| PERIC1/I2C | Two inherited USI11 CCF outputs qualified; eight HSI2C probes remain blocked | Zuma I2C variant and USI-v2; see hsi2c11.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
+
+Probe09: `44a6d8320bb2`, `-shiba-peric1-clk1`, booted. Read-only PERIC1
+provider passes stock clock lookup/prepare/enable and reports calculated
+399.36MHz IP / 66.624MHz PCLK through CCF. No clock/USI/I2C writes or
+transactions. The incompatible stock I2C consumer stays blocked. Native
+pyrocene build7m54s,79 settings retained;54 decoder/105 callback cases and
+four rejected mutants. All pinctrl banks/ranges still pass. Three watchdog
+feeds and heartbeats through12.23s captured; no mainline panic/reset.
+Host observer corrected offline for normal removal of waiting_for_supplier
+after binding; original record preserved,26 rejection cases pass. ADB at
+22:10:30UTC verifies GrapheneOS2026101601/A, unlocked/boot-complete, unchanged
+firmware and watchdog reset. Recovery was off-UART. Evidence: `artifacts/mainline-peric1-provider-09/` in
+the kernel workspace. Next: `docs/hsi2c11.md`.
 
 Probe08: `50bea4828f79`, `-shiba-cmu-diag1`, booted and captured two identical
 23-register clock samples at 453/716 ms. All 13 pinctrl providers, 56 bank
