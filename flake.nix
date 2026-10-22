@@ -1,0 +1,17 @@
+{
+  description = "Pixel 8 (Shiba/Zuma) Mobile NixOS driver bring-up";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/a5fc1be5b6c2d0c934143b57363aef9a15cce508";
+    linux-shiba = {
+      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&shallow=1";
+      flake = false;
+    };
+  };
+  outputs = inputs@{ nixpkgs, ... }: {
+    packages.aarch64-linux = import ./packages.nix { inherit inputs; };
+    devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
+      let pkgs = import nixpkgs { inherit system; }; in {
+        default = pkgs.mkShell { packages = with pkgs; [ android-tools dtc lz4 python3 git ]; };
+      });
+  };
+}

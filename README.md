@@ -1,0 +1,19 @@
+# Shiba Mobile NixOS
+
+Pixel 8 / Zuma driver bring-up. Kernel source stays in private `jean/linux-shiba`;
+this repo owns its Nix build, board integration and working notes. The parallel
+OnePlus 8 port stays in `nixos-instantnoodle`.
+
+Current output reaches a small RAM initramfs. Mobile NixOS stage 1 and USB/RNDIS
+are still pending. No full NixOS configuration is exported yet.
+
+- `pkgs/kernel/`: qualified minimal kernel build/configuration.
+- `nix/`: native ARM persistent ccache profile.
+- `docs/bringup.md`: driver state and next experiments.
+
+Evaluate `.#packages.aarch64-linux.kernel-config.drvPath`, then `kernel.drvPath`.
+Check native aarch64, `ccache-links-wrapper` and `/var/cache/ccache`. Build with
+explicit pyrocene/ideal specifications and `--max-jobs 0`.
+
+Raw captures, firmware and per-trial device/recovery records stay outside Git
+under `~/Sources/linux/pixel8-shiba/`.
