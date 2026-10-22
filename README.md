@@ -4,9 +4,10 @@ Pixel 8 / Zuma driver bring-up. Kernel source stays in private `jean/linux-shiba
 this repo owns its Nix build, board integration and working notes. The parallel
 OnePlus 8 port stays in `nixos-instantnoodle`.
 
-The qualified watchdog kernel reaches a small RAM initramfs; the current
-pinctrl candidate awaits its hardware test. Mobile NixOS stage 1 and USB/RNDIS
-are still pending. No full NixOS configuration is exported yet.
+The current kernel boots a small RAM initramfs and registers all 13 Zuma pinctrl
+controllers / 56 GPIO banks. Eight I²C controllers now reach clock lookup;
+PERIC1 clocks are next. Mobile NixOS stage 1 and USB/RNDIS remain pending.
+No full NixOS configuration is exported yet.
 
 - `pkgs/kernel/`: minimal kernel build/configuration.
 - `nix/`: native ARM persistent ccache profile.

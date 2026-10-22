@@ -4,8 +4,9 @@
 Native ARM only, persistent `/var/cache/ccache`, explicit ARM builder and local
 jobs disabled. Source revision is pinned by this flake.
 
-Current candidate: `-shiba-pinctrl1`, runtime Zuma pinctrl/GPIO/IRQ support.
-Native config and pinctrl-object compilation passed; hardware test pending.
+Current kernel: `-shiba-pinctrl1`, runtime Zuma pinctrl/GPIO/IRQ implementation.
+Native build passed; hardware registered 13 providers and 56 GPIO banks.
+GPIO range capture and runtime IRQ delivery remain unqualified.
 System sleep and fixed-regulator probing are disabled; see `docs/pinctrl.md`.
 
 The bounded CL0 WTCNT reload remains unchanged, with a 60-second lease.

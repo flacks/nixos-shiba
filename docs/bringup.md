@@ -2,10 +2,10 @@
 
 | Area | Current evidence | Next |
 | --- | --- | --- |
-| Core | Nine CPUs, PSCI, GICv3, timer and RAM init through 111s | Longer driver probes |
+| Core | Nine CPUs, PSCI, GICv3, timer and RAM init through 132s | Longer driver probes |
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
-| Pinctrl/I2C | Zuma runtime tables compiled; hardware pending | Provider/bank capture, then HSI2C clocks; see pinctrl.md |
+| Pinctrl/I2C | 13 providers / 56 GPIO banks registered; eight HSI2C probes reach missing clocks | PERIC1/HSI2C11 clocks; see pinctrl.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
@@ -34,8 +34,20 @@ Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-watchdog-05/` and
 Agree capture timing before boot. Keep the jig off throughout GrapheneOS
 recovery; reconnect after the actual lock/home screen is up and unlocked.
 
-Probe07 candidate: kernel `9b20f182879f`, `-shiba-pinctrl1`. Runtime pinctrl
-support compiled and source-reviewed; 77 Kconfig requests retained. Hardware
-registration/IRQ delivery are not yet qualified. See `docs/pinctrl.md` for scope,
-stock DT exceptions and the UFS regulator exclusion. Artifacts live in
-`~/Sources/linux/pixel8-shiba/artifacts/mainline-pinctrl-07/`.
+Probe07 (`9b20f182879f`, `-shiba-pinctrl1`): all 13 pinctrl providers bound and
+56 GPIO OF bank identities match. All eight HSI2C probes reach clock lookup
+and fail with `-ENOENT`; no adapters or USB classes yet. Native pyrocene build
+took 8m20s; 77 Kconfig requests retained. Twelve bounded watchdog feeds,
+expiry at 60.640s and RAM-init heartbeats through 131.94s; no mainline panic captured.
+
+The inventory glob missed the `-samsung-pinctrl` directory suffix, so GPIO
+range geometry was not captured and full observer acceptance remains false.
+The next init template fixes that glob. Runtime IRQ delivery remains unproven.
+See `docs/pinctrl.md` for driver scope, stock DT defects and the UFS regulator
+exclusion. Artifacts: `~/Sources/linux/pixel8-shiba/artifacts/mainline-pinctrl-07/`.
+
+Final ADB at 20:46:17 UTC verifies GrapheneOS 2026101601/A, boot-complete,
+unlocked, with unchanged bootloader/radio and reset reason `watchdog,apc,early`
+(`sys.boot.reason=watchdog`). Capture continued after the disconnect cue;
+physical detach timing was not observed. No panic captured in the later stock
+boot segment, but this does not establish a fully observed single-reset return.

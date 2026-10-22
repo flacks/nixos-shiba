@@ -1,7 +1,14 @@
-# Zuma pinctrl next slice
+# Zuma pinctrl and HSI2C boundary
 
-Kernel `9b20f182879f`: source-reviewed, native pinctrl objects compiled,
-77 Kconfig requests retained; no hardware qualification yet.
+Kernel `9b20f182879f` booted in probe07: all 13 controllers bound and all 56
+GPIO OF bank identities match. All eight HSI2C controllers progress to missing
+clocks (`-ENOENT`, `waiting_for_supplier=0`). Native build and source review
+passed, with 77 Kconfig requests retained.
+
+GPIO range geometry was not captured: the init glob omitted the directory's
+`-samsung-pinctrl` suffix. Full observer acceptance remains false. `init-next.sh`
+fixes the glob for the next driver probe; the exact booted init stays unchanged.
+Registration is proven; runtime GPIO IRQ delivery remains unqualified.
 
 The first implementation has all 13 controllers / 56 banks, standard GPIO IRQs
 on HSI/PERIC and per-pin runtime IRQs on ALIVE/CUSTOM/FAR. GSA has no parent IRQ
@@ -23,9 +30,9 @@ PERIC1 `cs35l41-cs2` names CUSTOM `gpn1-0`; ALIVE `uart19-bus` names `gpa4-2/3`
 although gpa4 has two pins. Neither consumer is enabled in this bootstrap.
 The test rejects wrong GS101 layouts, alias order and wake-handler reuse.
 
-Expected probe result: 13 pinctrl providers, 56 GPIO banks, eight HSI2C
-controllers no longer blocked by pinctrl (their clocks/binding may still block
-I2C), unchanged earlycon and RAM-init heartbeats. Check banks through sysfs
+Probe07 recorded 13 pinctrl providers, 56 GPIO banks, eight HSI2C controllers
+no longer blocked by pinctrl, earlycon and RAM-init heartbeats through 131.94s.
+No I2C adapter or USB class appeared. Check banks through sysfs
 metadata and pinctrl GPIO-range metadata only; avoid broad debugfs pin configuration
 reads across inaccessible domains. No GPIO output tests or I2C scans.
 
@@ -54,13 +61,13 @@ at 0x200, `gpp16` four at 0x220; GS101 places `gpp16` at 0x200 and `gpp17` at
 and expose filter offsets, but IRQ/wakeup and suspend behavior need separate
 comparison before reuse.
 
-Next patch boundary: exact `google,zuma-pinctrl` match, Zuma bank/controller
-order, binding/schema entry, and any proven EINT delta. Compare controller aliases
-and child bank names against the selected stock DT. Audit probe-time register
-writes and downstream-vs-upstream wake IRQ mapping before enabling it; binding
-can unblock consumers immediately. Acceptance: expected banks/groups register,
-HSI2C deferrals move to the next concrete provider, and earlycon/runtime survive.
-No claim that pinctrl alone provides I2C, Type-C, the USB PHY, or RNDIS.
+Next patch boundary: the PERIC1 clock path needed by HSI2C11. Stock DT names
+`ipclk_hsi2c` / `gate_hsi2c_clk`; mainline requests `hsi2c` / `hsi2c_pclk`.
+IDs `0x585` / `0x57c` are `VDOUT_CLK_PERIC1_USI11_USI` /
+`GATE_PERIC1_TOP0_USI11_USI` on the unsupported `samsung,zuma-clock` provider.
+Port and verify the mux/divider/QCH path and source rate before enabling I2C
+transfers. A clock-name alias alone does not supply the provider. No fixed-rate
+substitute has been qualified. See `docs/clocks.md` for the source map.
 
 The selected stock DT does carry per-bank ALIVE IRQ lists (for example gpa8),
 so upstream's per-bank IRQ lookup is not itself missing its input. Wake policy
