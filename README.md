@@ -12,6 +12,7 @@ No full NixOS configuration is exported yet.
 
 Probe08 captured inherited PERIC1 state and all 56 GPIO ranges. Probe09
 qualified both inherited USI11 clocks without changing clock hardware.
+Probe10 captured two identical 14-register HSI2C11/USI-v2 snapshots.
 USI-v2 and the Zuma I²C variant remain next; see `docs/clocks.md` and
 `docs/hsi2c11.md`.
 
@@ -48,4 +49,9 @@ Inherited clock provider checks (actual C decoder/callbacks, mocked reads):
 ```sh
 python3 tests/peric1-inherited-clocks.py /path/to/linux/drivers/clk/samsung/clk-shiba-peric1-state.h
 python3 tests/peric1-clock-callbacks.py /path/to/linux/drivers/clk/samsung/clk-shiba-peric1.c
+```
+
+HSI2C11 snapshot gates and resource lifetime (actual C, mocked boundaries):
+```sh
+python3 tests/hsi2c11-snapshot.py /path/to/linux/drivers/soc/samsung/shiba-hsi2c11-snapshot.c
 ```

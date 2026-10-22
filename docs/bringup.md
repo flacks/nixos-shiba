@@ -6,10 +6,23 @@
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | Two inherited USI11 CCF outputs qualified; eight HSI2C probes remain blocked | Zuma I2C variant and USI-v2; see hsi2c11.md |
+| PERIC1/I2C | Inherited USI11 CCF outputs and 14-register controller baseline qualified; eight HSI2C probes remain blocked | Zuma I2C variant and USI-v2; see hsi2c11.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
+
+Probe10: `08cc18ade279`, `-shiba-hsi2c-diag1`, booted and captured two
+identical 14-register HSI2C11/USI-v2 samples at 652/856 ms. See `hsi2c11.md` for
+values and ownership implications. Raw UART capture passed all inherited
+pinctrl/CCF/watchdog/I2C guards; no captured panic/reset. The first screen-based
+attempt was incomplete; the same image passed with the raw collector after
+debug-cable reconnection. Native build 9m45s, 80 settings, strict object compile,
+34 C cases/five mutations and 39 observer rejections/13 CLI cases passed.
+Final ADB at 23:08:26 UTC verifies GrapheneOS 2026101601/A, unlocked and
+boot-complete, unchanged bootloader/radio, latest watchdog reset. Recovery
+was off-UART; the exact reset count/sequence was not observed.
+First return was verified on the same cohort with kernel_panic,bug; its
+panic is unattributed. Two RAM boots total; no flash/slot/firmware writes.
 
 Probe09: `44a6d8320bb2`, `-shiba-peric1-clk1`, booted. Read-only PERIC1
 provider passes stock clock lookup/prepare/enable and reports calculated
@@ -20,7 +33,7 @@ four rejected mutants. All pinctrl banks/ranges still pass. Three watchdog
 feeds and heartbeats through12.23s captured; no mainline panic/reset.
 Host observer corrected offline for normal removal of waiting_for_supplier
 after binding; original record preserved,26 rejection cases pass. ADB at
-22:10:30UTC verifies GrapheneOS2026101601/A, unlocked/boot-complete, unchanged
+22:10:30UTC verifies GrapheneOS 2026101601/A, unlocked/boot-complete, unchanged
 firmware and watchdog reset. Recovery was off-UART. Evidence: `artifacts/mainline-peric1-provider-09/` in
 the kernel workspace. Next: `docs/hsi2c11.md`.
 
