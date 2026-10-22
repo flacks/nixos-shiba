@@ -41,3 +41,29 @@ can issue recovery clocks, so even a later register read is a bus-traffic test.
 Initial acceptance: one adapter, initialization readbacks, no unsolicited IRQs
 or transactions. Transfer completion, IRQ delivery and peripheral support are
 later gates. Source review evidence is in probe09/source-audit.md.
+
+## Probe10: inherited-state preflight
+
+Before enabling the adapter, `SHIBA_HSI2C11_SNAPSHOT` records two samples of
+14 explicitly allowed HSI2C11/USI/SYSREG registers, separated by at least
+100ms. It requires the stock resource/USI mapping and qualified inherited
+CCF clocks, reserves both MMIO regions, and releases all resources afterward.
+No FIFO data reads, clock enables, register writes, DT changes or transfers.
+The host harness executes the actual C across 34 fault cases and rejects
+FIFO-read, cleanup, clock-gate, sample-count and write mutations. Hardware
+qualification is pending.
+
+The audit also found two ownership hazards in the generic USI driver: cleanup
+always changes OPTION even if initialization preserved it, and populated
+children need removal before the parent resets/unmaps. The eventual Zuma
+variant must preserve OPTION on both paths and order child teardown first.
+
+Downstream preserves unspecified timing bits. At inherited399.36MHz, its
+400kHz calculation gives divider62, SCL-high bitmap0xe0 and start-hold
+bitmap0xf0 (~396.19kHz calculated); mainline AutoV9 is not equivalent. The
+read-only baseline cannot prove reset defaults or electrical timing.
+
+Adapter-only qualification must explicitly reject normal and atomic transfer
+callbacks before clock/MMIO activity, use class0 and keep I2C_CHARDEV disabled.
+Mask and synchronize/free the IRQ while clocks/mappings are still available;
+propagate clock/timing initialization failures and guard idle interrupts.

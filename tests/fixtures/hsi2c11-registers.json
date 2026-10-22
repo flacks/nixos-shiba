@@ -1,0 +1,79 @@
+{
+  "source_revision": "057ab18a9cc0e318538b419eafc565a7fbe1d320",
+  "sources": [
+    "drivers/i2c/busses/i2c-exynos5.c",
+    "stock hsi2c@10CB0000 samsung,usi-phandle/offset"
+  ],
+  "registers": [
+    {
+      "block": "hsi2c",
+      "offset": 0,
+      "name": "CTL"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 32,
+      "name": "INT_ENABLE"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 36,
+      "name": "INT_STATUS"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 48,
+      "name": "FIFO_STATUS"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 64,
+      "name": "CONF"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 68,
+      "name": "AUTO_CONF"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 72,
+      "name": "TIMEOUT"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 80,
+      "name": "TRANS_STATUS"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 96,
+      "name": "TIMING_FS1"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 100,
+      "name": "TIMING_FS2"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 104,
+      "name": "TIMING_FS3"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 196,
+      "name": "USI_CON"
+    },
+    {
+      "block": "hsi2c",
+      "offset": 200,
+      "name": "USI_OPTION"
+    },
+    {
+      "block": "sysreg",
+      "offset": 12,
+      "name": "USI11_SW_CONF"
+    }
+  ]
+}
