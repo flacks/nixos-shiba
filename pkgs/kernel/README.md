@@ -9,5 +9,5 @@ The exact measured non-windowed state and a decreasing counter are required.
 Control/reload/window, CL1, PMU and clocks remain untouched. Expiry stops feeding
 and releases the mapping, leaving firmware watchdog recovery enabled.
 
-The prior `-shiba-wdt-diag1` booted and measured both banks. This candidate needs
-its own runtime test. Driver status and experiment results: `docs/bringup.md`.
+The prior `-shiba-wdt-diag1` measured both banks. Probe06 confirmed 12 reloads,
+60-second expiry and mainline heartbeats through 111.34 seconds. Driver status and experiment results: `docs/bringup.md`.
