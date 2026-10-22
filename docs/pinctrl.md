@@ -5,10 +5,12 @@ GPIO OF bank identities match. All eight HSI2C controllers progress to missing
 clocks (`-ENOENT`, `waiting_for_supplier=0`). Native build and source review
 passed, with 77 Kconfig requests retained.
 
-GPIO range geometry was not captured: the init glob omitted the directory's
-`-samsung-pinctrl` suffix. Full observer acceptance remains false. `init-next.sh`
+Probe07 GPIO range geometry was not captured: the init glob omitted the directory's
+`-samsung-pinctrl` suffix. Its full observer acceptance remains false. `init-next.sh`
 fixes the glob for the next driver probe; the exact booted init stays unchanged.
-Registration is proven; runtime GPIO IRQ delivery remains unqualified.
+Probe08 (`50bea4828f79`) used the corrected glob and captured all 56 ranges,
+including controller ownership and pin positions; full observer acceptance
+passed. Runtime GPIO IRQ delivery remains unqualified.
 
 The first implementation has all 13 controllers / 56 banks, standard GPIO IRQs
 on HSI/PERIC and per-pin runtime IRQs on ALIVE/CUSTOM/FAR. GSA has no parent IRQ

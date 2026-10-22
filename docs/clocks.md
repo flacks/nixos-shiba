@@ -1,11 +1,32 @@
 # PERIC1 clocks: next driver slice
 
-Probe08 candidate (`50bea4828f79`, `-shiba-cmu-diag1`) adds two read-only
-snapshots of 23 CMU_TOP/PERIC1 registers. Source review, 13 mocked-C cases,
-three rejected mutations and native AArch64 compilation passed. Hardware
-access is pending. It registers no clocks and leaves USI/I2C blocked as before.
+Probe08 (`50bea4828f79`, `-shiba-cmu-diag1`) booted and captured two identical
+23-register CMU_TOP/PERIC1 snapshots at 453 and 716 ms. Source review, 13
+mocked-C cases, three rejected mutations and native AArch64 compilation passed.
+Full build took 7m55s; all 78 configuration requests survived. It registers no
+clocks and leaves USI/I2C blocked as before.
 The exact register fixture is `tests/fixtures/peric1-clock-registers.json`.
-Capture also uses the corrected probe07 GPIO-range glob.
+The corrected inventory captured all 56 GPIO bank ranges; full observer
+acceptance passed. Runtime GPIO IRQ delivery remains unproven.
+
+Observed inherited state:
+
+| Path | Selection / state |
+| --- | --- |
+| TOP PERIC1 IP | SHARED2/2, divider 1 |
+| TOP PERIC1 NOC | SHARED0/4, divider 8 |
+| PERIC1 IP/NOC user muxes | Both TOP; busy bits clear |
+| USI11 divider | 1; busy clear |
+| TOP/IPCLK/PCLK/reset-clock gates | `0x00200000`: CG bit set; manual/autogate clear |
+| USI11 QCH | `0x00000002`: enable 0, request 1 |
+| SHARED0 PLL | CON3 `0xa15b0400`: M347/P4/S0, enabled/stable |
+| SHARED2 PLL | CON3 `0xa0820400`: M130/P4/S0, enabled/stable |
+
+These are sampled register fields, not measured delivered frequencies. Both
+PLL CON8 values are zero. Resolve the complete PLL parent/bypass path before
+turning this arithmetic into a clock rate; do not substitute stock requested
+200 MHz. The first provider should preserve the inherited parent selections
+and qualify USI-v2 ownership before enabling HSI2C11.
 
 Probe07 moved all eight HSI2C controllers from pinctrl deferral to missing
 clocks. Start with HSI2C11 at `0x10cb0000`: it serves the Type-C controller
@@ -23,7 +44,8 @@ CMU_PERIC1 base is `0x10c00000`. Source offsets: mux CON0 `0x640`
 (select bit 4, busy bit 16), CON1 `0x644` (autogate bit 28), divider `0x1810`
 (ratio bits 3:0, busy bit 16, autogate bit 28), QCH `0x3040`
 (enable bit 0, request bit 1, ignore-force-PM bit 2). These are source mappings,
-not a hardware programming sequence. No clock MMIO has been performed.
+not a hardware programming sequence. Probe08 qualified only the allowlisted
+reads; no clock MMIO writes have been performed.
 
 Resolve parent sources/rates, access ownership and gate acknowledgement
 semantics before implementing the narrow provider. The stock monolithic
@@ -57,4 +79,5 @@ addressed I2C transaction. Audit Zuma timing/reset differences against
 repeater identity/power, USB PHY and DWC3 remain subsequent dependencies.
 
 Byte-exact reference files and hashes are recorded in
-`~/Sources/linux/pixel8-shiba/artifacts/mainline-pinctrl-07/clock-references.json`.
+`~/Sources/linux/pixel8-shiba/artifacts/mainline-peric1-clock-08/source-references.json`.
+Captured fields: `clock-decoded.json`; raw UART stays private.

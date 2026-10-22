@@ -10,11 +10,16 @@
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
 
-Prepared probe08: `50bea4828f79`, `-shiba-cmu-diag1`, read-only clock snapshot
-for PERIC1/HSI2C11. Native object compilation and source review passed; full
-image and hardware test pending. It preserves the probe07 driver behavior and
-bounded watchdog. See `docs/clocks.md`; evidence is under
+Probe08: `50bea4828f79`, `-shiba-cmu-diag1`, booted and captured two identical
+23-register clock samples at 453/716 ms. All 13 pinctrl providers, 56 bank
+identities and 56 GPIO ranges passed; first watchdog feed and RAM heartbeat
+observed. Eight HSI2C controllers still fail clock lookup. Native pyrocene
+build: 7m55s, 78 settings retained. No clock/USI/I2C writes. See `docs/clocks.md`;
+evidence is under
 `~/Sources/linux/pixel8-shiba/artifacts/mainline-peric1-clock-08/`.
+Final ADB at 21:32:51 UTC verifies GrapheneOS 2026101601/A, unlocked and
+boot-complete, unchanged bootloader/radio, latest watchdog reset. Capture
+stopped after the detach cue; the recovery sequence was off-UART.
 
 Probe05 (`a58f5fdfe405`): CL0 WTCON=0x1af39, WTDAT=0xffaf,
 WTCNT=0xf81a -> 0xf799 over 119 ms, WTMINCNT=0x8000. Reset on;

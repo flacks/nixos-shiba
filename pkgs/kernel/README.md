@@ -4,10 +4,10 @@
 Native ARM only, persistent `/var/cache/ccache`, explicit ARM builder and local
 jobs disabled. Source revision is pinned by this flake.
 
-Current candidate: `-shiba-cmu-diag1`, two read-only clock snapshots for HSI2C11.
-Native diagnostic compilation passed; hardware access remains pending.
-The prior `-shiba-pinctrl1` registered 13 providers and 56 GPIO banks.
-GPIO range capture and runtime IRQ delivery remain unqualified.
+Current `-shiba-cmu-diag1` booted and captured two identical read-only clock
+snapshots for HSI2C11. Native build and image validation passed. All 13 pinctrl
+providers, 56 GPIO banks and their range geometry were captured.
+Runtime IRQ delivery and a functional clock provider remain unqualified.
 System sleep and fixed-regulator probing are disabled; see `docs/pinctrl.md`.
 
 The bounded CL0 WTCNT reload remains unchanged, with a 60-second lease.

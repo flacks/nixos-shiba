@@ -9,8 +9,8 @@ controllers / 56 GPIO banks. Eight I²C controllers now reach clock lookup;
 PERIC1 clocks are next. Mobile NixOS stage 1 and USB/RNDIS remain pending.
 No full NixOS configuration is exported yet.
 
-The current build adds a read-only PERIC1 clock snapshot; its hardware test is
-pending. The qualified driver baseline and next clock work are in `docs/clocks.md`.
+The current build captured the inherited PERIC1 clock state and all 56 GPIO
+ranges. A clock provider and USI-v2 integration are next; see `docs/clocks.md`.
 
 - `pkgs/kernel/`: minimal kernel build/configuration.
 - `nix/`: native ARM persistent ccache profile.
