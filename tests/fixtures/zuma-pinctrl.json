@@ -1,0 +1,1902 @@
+{
+  "downstream_revision": "057ab18a9cc0e318538b419eafc565a7fbe1d320",
+  "source": "drivers/pinctrl/gs/pinctrl-gs.c",
+  "controllers": 13,
+  "banks": [
+    {
+      "group": "alive",
+      "name": "gpa0",
+      "pins": 4,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa1",
+      "pins": 6,
+      "offset": 32,
+      "irq_offset": 4,
+      "filter_offset": 4,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa2",
+      "pins": 4,
+      "offset": 64,
+      "irq_offset": 8,
+      "filter_offset": 12,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa3",
+      "pins": 4,
+      "offset": 96,
+      "irq_offset": 12,
+      "filter_offset": 16,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa4",
+      "pins": 2,
+      "offset": 128,
+      "irq_offset": 16,
+      "filter_offset": 20,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa6",
+      "pins": 6,
+      "offset": 160,
+      "irq_offset": 20,
+      "filter_offset": 24,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa7",
+      "pins": 8,
+      "offset": 192,
+      "irq_offset": 24,
+      "filter_offset": 32,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa8",
+      "pins": 4,
+      "offset": 224,
+      "irq_offset": 28,
+      "filter_offset": 40,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa9",
+      "pins": 7,
+      "offset": 256,
+      "irq_offset": 32,
+      "filter_offset": 44,
+      "kind": "W"
+    },
+    {
+      "group": "alive",
+      "name": "gpa10",
+      "pins": 5,
+      "offset": 288,
+      "irq_offset": 36,
+      "filter_offset": 52,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn0",
+      "pins": 1,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn1",
+      "pins": 1,
+      "offset": 32,
+      "irq_offset": 4,
+      "filter_offset": 4,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn2",
+      "pins": 1,
+      "offset": 64,
+      "irq_offset": 8,
+      "filter_offset": 8,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn3",
+      "pins": 1,
+      "offset": 96,
+      "irq_offset": 12,
+      "filter_offset": 12,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn4",
+      "pins": 1,
+      "offset": 128,
+      "irq_offset": 16,
+      "filter_offset": 16,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn5",
+      "pins": 1,
+      "offset": 160,
+      "irq_offset": 20,
+      "filter_offset": 20,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn6",
+      "pins": 1,
+      "offset": 192,
+      "irq_offset": 24,
+      "filter_offset": 24,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn7",
+      "pins": 1,
+      "offset": 224,
+      "irq_offset": 28,
+      "filter_offset": 28,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn8",
+      "pins": 1,
+      "offset": 256,
+      "irq_offset": 32,
+      "filter_offset": 32,
+      "kind": "W"
+    },
+    {
+      "group": "custom",
+      "name": "gpn9",
+      "pins": 1,
+      "offset": 288,
+      "irq_offset": 36,
+      "filter_offset": 36,
+      "kind": "W"
+    },
+    {
+      "group": "far",
+      "name": "gpa5",
+      "pins": 8,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "W"
+    },
+    {
+      "group": "gsacore0",
+      "name": "gps0",
+      "pins": 2,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "gsacore1",
+      "name": "gps1",
+      "pins": 4,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "gsacore2",
+      "name": "gps2",
+      "pins": 4,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "gsacore3",
+      "name": "gps3",
+      "pins": 3,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "gsactrl",
+      "name": "gps4",
+      "pins": 4,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "W"
+    },
+    {
+      "group": "hsi1",
+      "name": "gph0",
+      "pins": 4,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "hsi1",
+      "name": "gph1",
+      "pins": 8,
+      "offset": 32,
+      "irq_offset": 4,
+      "filter_offset": 4,
+      "kind": "G"
+    },
+    {
+      "group": "hsi1",
+      "name": "gph2",
+      "pins": 4,
+      "offset": 64,
+      "irq_offset": 8,
+      "filter_offset": 12,
+      "kind": "G"
+    },
+    {
+      "group": "hsi2",
+      "name": "gph3",
+      "pins": 6,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "hsi2",
+      "name": "gph4",
+      "pins": 7,
+      "offset": 32,
+      "irq_offset": 4,
+      "filter_offset": 8,
+      "kind": "G"
+    },
+    {
+      "group": "hsi2ufs",
+      "name": "gph5",
+      "pins": 2,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp0",
+      "pins": 5,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp1",
+      "pins": 4,
+      "offset": 32,
+      "irq_offset": 4,
+      "filter_offset": 8,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp2",
+      "pins": 4,
+      "offset": 64,
+      "irq_offset": 8,
+      "filter_offset": 12,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp3",
+      "pins": 2,
+      "offset": 96,
+      "irq_offset": 12,
+      "filter_offset": 16,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp4",
+      "pins": 4,
+      "offset": 128,
+      "irq_offset": 16,
+      "filter_offset": 20,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp5",
+      "pins": 2,
+      "offset": 160,
+      "irq_offset": 20,
+      "filter_offset": 24,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp6",
+      "pins": 4,
+      "offset": 192,
+      "irq_offset": 24,
+      "filter_offset": 28,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp7",
+      "pins": 2,
+      "offset": 224,
+      "irq_offset": 28,
+      "filter_offset": 32,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp8",
+      "pins": 4,
+      "offset": 256,
+      "irq_offset": 32,
+      "filter_offset": 36,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp9",
+      "pins": 2,
+      "offset": 288,
+      "irq_offset": 36,
+      "filter_offset": 40,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp10",
+      "pins": 4,
+      "offset": 320,
+      "irq_offset": 40,
+      "filter_offset": 44,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp11",
+      "pins": 2,
+      "offset": 352,
+      "irq_offset": 44,
+      "filter_offset": 48,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp12",
+      "pins": 4,
+      "offset": 384,
+      "irq_offset": 48,
+      "filter_offset": 52,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp13",
+      "pins": 2,
+      "offset": 416,
+      "irq_offset": 52,
+      "filter_offset": 56,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp14",
+      "pins": 2,
+      "offset": 448,
+      "irq_offset": 56,
+      "filter_offset": 60,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp15",
+      "pins": 2,
+      "offset": 480,
+      "irq_offset": 60,
+      "filter_offset": 64,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp17",
+      "pins": 2,
+      "offset": 512,
+      "irq_offset": 64,
+      "filter_offset": 68,
+      "kind": "G"
+    },
+    {
+      "group": "peric0",
+      "name": "gpp16",
+      "pins": 4,
+      "offset": 544,
+      "irq_offset": 68,
+      "filter_offset": 72,
+      "kind": "G"
+    },
+    {
+      "group": "peric1",
+      "name": "gpp19",
+      "pins": 8,
+      "offset": 0,
+      "irq_offset": 0,
+      "filter_offset": 0,
+      "kind": "G"
+    },
+    {
+      "group": "peric1",
+      "name": "gpp20",
+      "pins": 4,
+      "offset": 32,
+      "irq_offset": 4,
+      "filter_offset": 8,
+      "kind": "G"
+    },
+    {
+      "group": "peric1",
+      "name": "gpp21",
+      "pins": 8,
+      "offset": 64,
+      "irq_offset": 8,
+      "filter_offset": 12,
+      "kind": "G"
+    },
+    {
+      "group": "peric1",
+      "name": "gpp24",
+      "pins": 4,
+      "offset": 96,
+      "irq_offset": 12,
+      "filter_offset": 20,
+      "kind": "G"
+    },
+    {
+      "group": "peric1",
+      "name": "gpp22",
+      "pins": 4,
+      "offset": 128,
+      "irq_offset": 16,
+      "filter_offset": 24,
+      "kind": "G"
+    },
+    {
+      "group": "peric1",
+      "name": "gpp23",
+      "pins": 4,
+      "offset": 160,
+      "irq_offset": 20,
+      "filter_offset": 28,
+      "kind": "G"
+    }
+  ],
+  "source_sha256": "d018cfcf4998e426d0b7d53ec04d7e4101c0fff7c719aa40a15b2bcf3c090666",
+  "controller_order": [
+    "alive",
+    "custom",
+    "far",
+    "gsacore0",
+    "gsacore1",
+    "gsacore2",
+    "gsacore3",
+    "gsactrl",
+    "hsi1",
+    "hsi2",
+    "hsi2ufs",
+    "peric0",
+    "peric1"
+  ],
+  "addresses": [
+    "154d0000",
+    "15060000",
+    "154e0000",
+    "16280000",
+    "16290000",
+    "162a0000",
+    "162b0000",
+    "16140000",
+    "12040000",
+    "13040000",
+    "13060000",
+    "10840000",
+    "10c40000"
+  ],
+  "stock_dt_sha256": "676cfcae87eb4f81ef3cde406d0751fa95a311b4195ea0d1b285dcbc66964bd9",
+  "stock_pin_groups": [
+    {
+      "alias": 11,
+      "name": "bt-timesync",
+      "pins": [
+        "gpp11-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "flash-en",
+      "pins": [
+        "gpp8-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c4-bus-in",
+      "pins": [
+        "gpp8-0",
+        "gpp8-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c3-bus-in",
+      "pins": [
+        "gpp6-0",
+        "gpp6-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c2-bus-in",
+      "pins": [
+        "gpp4-0",
+        "gpp4-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c1-bus-in",
+      "pins": [
+        "gpp2-0",
+        "gpp2-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "cs35l41-1-rst",
+      "pins": [
+        "gpp1-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "gps-mcu-req",
+      "pins": [
+        "gpp4-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "fp-rst",
+      "pins": [
+        "gpp1-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart0-bus",
+      "pins": [
+        "gpp1-2",
+        "gpp1-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "disp-te-pri-on",
+      "pins": [
+        "gpp0-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "disp-te-pri-off",
+      "pins": [
+        "gpp0-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "disp-te-sec-on",
+      "pins": [
+        "gpp0-4"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "disp-te-sec-off",
+      "pins": [
+        "gpp0-4"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk1-out",
+      "pins": [
+        "gpp3-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk1-fn",
+      "pins": [
+        "gpp3-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk2-out",
+      "pins": [
+        "gpp5-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk2-fn",
+      "pins": [
+        "gpp5-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk3-out",
+      "pins": [
+        "gpp7-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk3-fn",
+      "pins": [
+        "gpp7-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk4-out",
+      "pins": [
+        "gpp9-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk4-fn",
+      "pins": [
+        "gpp9-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk5-out",
+      "pins": [
+        "gpp11-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk5-fn",
+      "pins": [
+        "gpp11-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk6-out",
+      "pins": [
+        "gpp13-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk6-fn",
+      "pins": [
+        "gpp13-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk7-out",
+      "pins": [
+        "gpp14-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk7-fn",
+      "pins": [
+        "gpp14-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk8-out",
+      "pins": [
+        "gpp15-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "sensor-mclk8-fn",
+      "pins": [
+        "gpp15-0"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c14-bus",
+      "pins": [
+        "gpp16-0",
+        "gpp16-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart14-bus",
+      "pins": [
+        "gpp16-0",
+        "gpp16-1",
+        "gpp16-2",
+        "gpp16-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi14-bus",
+      "pins": [
+        "gpp16-0",
+        "gpp16-1",
+        "gpp16-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi14-cs",
+      "pins": [
+        "gpp16-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi14-cs-func",
+      "pins": [
+        "gpp16-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c6-bus",
+      "pins": [
+        "gpp12-0",
+        "gpp12-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart6-bus",
+      "pins": [
+        "gpp12-0",
+        "gpp12-1",
+        "gpp12-2",
+        "gpp12-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi6-bus",
+      "pins": [
+        "gpp12-0",
+        "gpp12-1",
+        "gpp12-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi6-cs",
+      "pins": [
+        "gpp12-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi6-cs-func",
+      "pins": [
+        "gpp12-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c5-bus",
+      "pins": [
+        "gpp10-0",
+        "gpp10-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart5-bus",
+      "pins": [
+        "gpp10-0",
+        "gpp10-1",
+        "gpp10-2",
+        "gpp10-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi5-bus",
+      "pins": [
+        "gpp10-0",
+        "gpp10-1",
+        "gpp10-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi5-cs",
+      "pins": [
+        "gpp10-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi5-cs-func",
+      "pins": [
+        "gpp10-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c4-bus",
+      "pins": [
+        "gpp8-0",
+        "gpp8-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart4-bus",
+      "pins": [
+        "gpp8-0",
+        "gpp8-1",
+        "gpp8-2",
+        "gpp8-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi4-bus",
+      "pins": [
+        "gpp8-0",
+        "gpp8-1",
+        "gpp8-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi4-cs",
+      "pins": [
+        "gpp8-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi4-cs-func",
+      "pins": [
+        "gpp8-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c3-bus",
+      "pins": [
+        "gpp6-0",
+        "gpp6-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart3-bus",
+      "pins": [
+        "gpp6-0",
+        "gpp6-1",
+        "gpp6-2",
+        "gpp6-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi3-bus",
+      "pins": [
+        "gpp6-0",
+        "gpp6-1",
+        "gpp6-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi3-cs",
+      "pins": [
+        "gpp6-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi3-cs-func",
+      "pins": [
+        "gpp6-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c2-bus",
+      "pins": [
+        "gpp4-0",
+        "gpp4-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart2-bus",
+      "pins": [
+        "gpp4-0",
+        "gpp4-1",
+        "gpp4-2",
+        "gpp4-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi2-bus",
+      "pins": [
+        "gpp4-0",
+        "gpp4-1",
+        "gpp4-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi2-cs",
+      "pins": [
+        "gpp4-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi2-cs-func",
+      "pins": [
+        "gpp4-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "hsi2c1-bus",
+      "pins": [
+        "gpp2-0",
+        "gpp2-1"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "uart1-bus",
+      "pins": [
+        "gpp2-0",
+        "gpp2-1",
+        "gpp2-2",
+        "gpp2-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi1-bus",
+      "pins": [
+        "gpp2-0",
+        "gpp2-1",
+        "gpp2-2"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi1-cs",
+      "pins": [
+        "gpp2-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "spi1-cs-func",
+      "pins": [
+        "gpp2-3"
+      ]
+    },
+    {
+      "alias": 11,
+      "name": "aoc-vsync-pins",
+      "pins": [
+        "gpp3-1",
+        "gpp5-1",
+        "gpp7-1",
+        "gpp9-1"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "bcl-batoilo-modem",
+      "pins": [
+        "gpp22-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "bcl-rffe-modem",
+      "pins": [
+        "gpp22-2"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "ts-reset",
+      "pins": [
+        "gpp21-2"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "cs35l41-cs2",
+      "pins": [
+        "gpn1-0"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "eusb_init_state",
+      "pins": [
+        "gpp21-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "ese1-spi-mosi-func",
+      "pins": [
+        "gpp21-5"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "ese1-spi-mosi-default",
+      "pins": [
+        "gpp21-5"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "ese1-spi-miso",
+      "pins": [
+        "gpp21-6"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "bt-ble-dbo-le",
+      "pins": [
+        "gpp24-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "hsi2c13-bus",
+      "pins": [
+        "gpp23-0",
+        "gpp23-1"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "uart13-bus",
+      "pins": [
+        "gpp23-0",
+        "gpp23-1",
+        "gpp23-2",
+        "gpp23-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi13-bus",
+      "pins": [
+        "gpp23-0",
+        "gpp23-1",
+        "gpp23-2"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi13-cs",
+      "pins": [
+        "gpp23-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi13-cs-func",
+      "pins": [
+        "gpp23-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "hsi2c15-bus",
+      "pins": [
+        "gpp22-0",
+        "gpp22-1"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "uart15-bus",
+      "pins": [
+        "gpp22-0",
+        "gpp22-1",
+        "gpp22-2",
+        "gpp22-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi15-bus",
+      "pins": [
+        "gpp22-0",
+        "gpp22-1",
+        "gpp22-2"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi15-cs",
+      "pins": [
+        "gpp22-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi15-cs-func",
+      "pins": [
+        "gpp22-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "hsi2c12-bus",
+      "pins": [
+        "gpp21-4",
+        "gpp21-5"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "uart12-bus",
+      "pins": [
+        "gpp21-4",
+        "gpp21-5",
+        "gpp21-6",
+        "gpp21-7"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi12-bus",
+      "pins": [
+        "gpp21-4",
+        "gpp21-5",
+        "gpp21-6"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi12-cs",
+      "pins": [
+        "gpp21-7"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi12-cs-func",
+      "pins": [
+        "gpp21-7"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "hsi2c11-bus",
+      "pins": [
+        "gpp21-0",
+        "gpp21-1"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "uart11-bus",
+      "pins": [
+        "gpp21-0",
+        "gpp21-1",
+        "gpp21-2",
+        "gpp21-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi11-bus",
+      "pins": [
+        "gpp21-0",
+        "gpp21-1",
+        "gpp21-2"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi11-cs",
+      "pins": [
+        "gpp21-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi11-cs-func",
+      "pins": [
+        "gpp21-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "hsi2c10-bus",
+      "pins": [
+        "gpp20-0",
+        "gpp20-1"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "uart10-bus",
+      "pins": [
+        "gpp20-0",
+        "gpp20-1",
+        "gpp20-2",
+        "gpp20-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi10-bus",
+      "pins": [
+        "gpp20-0",
+        "gpp20-1",
+        "gpp20-2"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi10-cs",
+      "pins": [
+        "gpp20-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi10-cs-func",
+      "pins": [
+        "gpp20-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "hsi2c9-bus",
+      "pins": [
+        "gpp19-4",
+        "gpp19-5"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "uart9-bus",
+      "pins": [
+        "gpp19-4",
+        "gpp19-5",
+        "gpp19-6",
+        "gpp19-7"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi9-bus",
+      "pins": [
+        "gpp19-4",
+        "gpp19-5",
+        "gpp19-6"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi9-cs",
+      "pins": [
+        "gpp19-7"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi9-cs-func",
+      "pins": [
+        "gpp19-7"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "hsi2c0-bus",
+      "pins": [
+        "gpp19-0",
+        "gpp19-1"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "uart0-bus",
+      "pins": [
+        "gpp19-0",
+        "gpp19-1",
+        "gpp19-2",
+        "gpp19-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi0-bus",
+      "pins": [
+        "gpp19-0",
+        "gpp19-1",
+        "gpp19-2"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi0-cs",
+      "pins": [
+        "gpp19-3"
+      ]
+    },
+    {
+      "alias": 12,
+      "name": "spi0-cs-func",
+      "pins": [
+        "gpp19-3"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "wc_en",
+      "pins": [
+        "gph1-4"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "hapt-amp-trig",
+      "pins": [
+        "gph2-0"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "hapt-amp1-rst",
+      "pins": [
+        "gph2-3"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "cs35l41-2-rst",
+      "pins": [
+        "gph2-1"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "nfc-pidle",
+      "pins": [
+        "gph1-3"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "nfc-rst",
+      "pins": [
+        "gph1-6"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "ese1-spi-rst",
+      "pins": [
+        "gph1-5"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "s5100_ap2cp_cp_wrst_n",
+      "pins": [
+        "gph1-1"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "s5100_ap2cp_dump_noti",
+      "pins": [
+        "gph0-3"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "s5100_ap2cp_wakeup",
+      "pins": [
+        "gph0-2"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "s5100_ap2cp_pda_active",
+      "pins": [
+        "gph1-0"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "s5100_ap2cp_cp_pwr_on",
+      "pins": [
+        "gph1-2"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "s5100_ap2cp_cp_nreset_n",
+      "pins": [
+        "gph1-7"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "pcie0_clkreq",
+      "pins": [
+        "gph0-1"
+      ]
+    },
+    {
+      "alias": 8,
+      "name": "pcie0_perst",
+      "pins": [
+        "gph0-0"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "gps-nstandby",
+      "pins": [
+        "gph3-3"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "gps-mcu-resp",
+      "pins": [
+        "gph3-2"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "wlan_dev_wake",
+      "pins": [
+        "gph3-5"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "cfg_wlanen",
+      "pins": [
+        "gph3-4"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-clk",
+      "pins": [
+        "gph4-0"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-cmd",
+      "pins": [
+        "gph4-1"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-bus-width4",
+      "pins": [
+        "gph4-3",
+        "gph4-4",
+        "gph4-5"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-bus-width1",
+      "pins": [
+        "gph4-2"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-clk_fast_slew_rate_1x",
+      "pins": [
+        "gph4-0"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-clk_fast_slew_rate_2x",
+      "pins": [
+        "gph4-0"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-clk_fast_slew_rate_3x",
+      "pins": [
+        "gph4-0"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "sd2-clk_fast_slew_rate_4x",
+      "pins": [
+        "gph4-0"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "pcie1_clkreq",
+      "pins": [
+        "gph3-1"
+      ]
+    },
+    {
+      "alias": 9,
+      "name": "pcie1_perst",
+      "pins": [
+        "gph3-0"
+      ]
+    },
+    {
+      "alias": 10,
+      "name": "ufs-rst-n",
+      "pins": [
+        "gph5-1"
+      ]
+    },
+    {
+      "alias": 10,
+      "name": "ufs-refclk-out",
+      "pins": [
+        "gph5-0"
+      ]
+    },
+    {
+      "alias": 1,
+      "name": "ts-irq",
+      "pins": [
+        "gpn0-0"
+      ]
+    },
+    {
+      "alias": 1,
+      "name": "bt-host-wake",
+      "pins": [
+        "gpn6-0"
+      ]
+    },
+    {
+      "alias": 1,
+      "name": "bt-dev-wake",
+      "pins": [
+        "gpn9-0"
+      ]
+    },
+    {
+      "alias": 1,
+      "name": "bt-reg-on",
+      "pins": [
+        "gpn8-0"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "wc_pdet_irq",
+      "pins": [
+        "gpa8-2"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "wc_irq",
+      "pins": [
+        "gpa8-1"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "odpm-vbatt-disable",
+      "pins": [
+        "gpa3-2"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "odpm-vbatt-enable",
+      "pins": [
+        "gpa3-2"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "hapt-amp1-irq",
+      "pins": [
+        "gpa6-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "cs35l41-2-irq",
+      "pins": [
+        "gpa7-2"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "gpa7-5",
+      "pins": [
+        "gpa7-5"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "usb-pd-irq",
+      "pins": [
+        "gpa8-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "dc-charger-irq",
+      "pins": [
+        "gpa7-4"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "if-pmic-irq",
+      "pins": [
+        "gpa8-0"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "if-pmic-fg-irq",
+      "pins": [
+        "gpa7-7"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "fp-irq",
+      "pins": [
+        "gpa7-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "s5100_cp2ap_cp_ps_hold",
+      "pins": [
+        "gpa6-4"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "s5100_cp2ap_phone_active",
+      "pins": [
+        "gpa7-0"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "s5100_cp2ap_wakeup",
+      "pins": [
+        "gpa6-5"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "s5100_ap2cp_pm_wrst_n",
+      "pins": [
+        "gpa0-2"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "s5100_cp2ap_cp_wrst_n",
+      "pins": [
+        "gpa0-1"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "key-power",
+      "pins": [
+        "gpa4-0"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "key-volup",
+      "pins": [
+        "gpa6-2"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "key-voldown",
+      "pins": [
+        "gpa4-1"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "smpl-warn",
+      "pins": [
+        "gpa9-4"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "uart16-bus",
+      "pins": [
+        "gpa2-2",
+        "gpa2-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "uart17-bus",
+      "pins": [
+        "gpa3-0",
+        "gpa3-1",
+        "gpa3-2",
+        "gpa3-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "uart18-bus",
+      "pins": [
+        "gpa3-0",
+        "gpa3-1",
+        "gpa3-2",
+        "gpa3-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "uart19-bus",
+      "pins": [
+        "gpa4-0",
+        "gpa4-1",
+        "gpa4-2",
+        "gpa4-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "spi17-cs",
+      "pins": [
+        "gpa3-3"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "spi17-bus",
+      "pins": [
+        "gpa3-0",
+        "gpa3-1",
+        "gpa3-2"
+      ]
+    },
+    {
+      "alias": 2,
+      "name": "ldaf-irq",
+      "pins": [
+        "gpa5-4"
+      ]
+    },
+    {
+      "alias": 2,
+      "name": "cs35l41-1-irq",
+      "pins": [
+        "gpa5-2"
+      ]
+    },
+    {
+      "alias": 2,
+      "name": "gps-host-req",
+      "pins": [
+        "gpa5-3"
+      ]
+    },
+    {
+      "alias": 2,
+      "name": "wlan_host_wake",
+      "pins": [
+        "gpa5-1"
+      ]
+    }
+  ],
+  "unresolved_stock_groups": [
+    {
+      "alias": 12,
+      "name": "cs35l41-cs2",
+      "pins": [
+        "gpn1-0"
+      ]
+    },
+    {
+      "alias": 0,
+      "name": "uart19-bus",
+      "pins": [
+        "gpa4-0",
+        "gpa4-1",
+        "gpa4-2",
+        "gpa4-3"
+      ]
+    }
+  ]
+}

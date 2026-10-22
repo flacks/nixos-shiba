@@ -5,7 +5,7 @@
 | Core | Nine CPUs, PSCI, GICv3, timer and RAM init through 111s | Longer driver probes |
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
-| Pinctrl/I2C | Eight HSI2C controllers and a regulator defer | Zuma tables; see pinctrl.md |
+| Pinctrl/I2C | Zuma runtime tables compiled; hardware pending | Provider/bank capture, then HSI2C clocks; see pinctrl.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
@@ -33,3 +33,9 @@ Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-watchdog-05/` and
 
 Agree capture timing before boot. Keep the jig off throughout GrapheneOS
 recovery; reconnect after the actual lock/home screen is up and unlocked.
+
+Probe07 candidate: kernel `9b20f182879f`, `-shiba-pinctrl1`. Runtime pinctrl
+support compiled and source-reviewed; 77 Kconfig requests retained. Hardware
+registration/IRQ delivery are not yet qualified. See `docs/pinctrl.md` for scope,
+stock DT exceptions and the UFS regulator exclusion. Artifacts live in
+`~/Sources/linux/pixel8-shiba/artifacts/mainline-pinctrl-07/`.

@@ -1,6 +1,33 @@
 # Zuma pinctrl next slice
 
-Source audit only; no pinctrl candidate has been built or booted.
+Kernel `9b20f182879f`: source-reviewed, native pinctrl objects compiled,
+77 Kconfig requests retained; no hardware qualification yet.
+
+The first implementation has all 13 controllers / 56 banks, standard GPIO IRQs
+on HSI/PERIC and per-pin runtime IRQs on ALIVE/CUSTOM/FAR. GSA has no parent IRQ
+routing in the stock DT and exposes GPIO/pinmux only. `CONFIG_PINCTRL_ZUMA`
+defaults off and requires `!PM_SLEEP`: sparse wake masks, PMU retention and
+suspend remain unimplemented. The dedicated Zuma IRQ chip has no wake callback;
+other Exynos chips retain their existing selection. Filter settings are inherited,
+not reprogrammed. Registration alone does not prove GPIO interrupt delivery.
+
+The bootstrap disables `REGULATOR_FIXED_VOLTAGE`: stock `ufs-vcc` lacks boot-on
+and always-on flags, so its probe could drive `gpp0-1` low once GPIO binds.
+Keep that power transition out of the RAM-only pinctrl test; storage power policy
+belongs with the future UFS driver slice. The missing fixed-regulator deferral
+must not be counted as provider progress. The bounded watchdog is unchanged.
+
+`tests/pinctrl-zuma.py` compares the source bank/alias table with pinned Google
+source and 176 stock pin groups. Two pre-existing DT defects are recorded:
+PERIC1 `cs35l41-cs2` names CUSTOM `gpn1-0`; ALIVE `uart19-bus` names `gpa4-2/3`
+although gpa4 has two pins. Neither consumer is enabled in this bootstrap.
+The test rejects wrong GS101 layouts, alias order and wake-handler reuse.
+
+Expected probe result: 13 pinctrl providers, 56 GPIO banks, eight HSI2C
+controllers no longer blocked by pinctrl (their clocks/binding may still block
+I2C), unchanged earlycon and RAM-init heartbeats. Check banks through sysfs
+metadata and pinctrl GPIO-range metadata only; avoid broad debugfs pin configuration
+reads across inaccessible domains. No GPIO output tests or I2C scans.
 
 Probe04/05: all 13 pinctrl devices unbound; eight HSI2C controllers and a fixed
 regulator defer on their pin groups. The USB-C controller is downstream of
