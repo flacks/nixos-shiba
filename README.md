@@ -6,11 +6,14 @@ OnePlus 8 port stays in `nixos-instantnoodle`.
 
 The current kernel boots a small RAM initramfs and registers all 13 Zuma pinctrl
 controllers / 56 GPIO banks. Eight I²C controllers now reach clock lookup;
-PERIC1 clocks are next. Mobile NixOS stage 1 and USB/RNDIS remain pending.
+a read-only PERIC1 clock provider is ready for hardware qualification.
+Mobile NixOS stage 1 and USB/RNDIS remain pending.
 No full NixOS configuration is exported yet.
 
-The current build captured the inherited PERIC1 clock state and all 56 GPIO
-ranges. A clock provider and USI-v2 integration are next; see `docs/clocks.md`.
+Probe08 captured inherited PERIC1 state and all 56 GPIO ranges. Probe09
+exports the two inherited USI11 clocks without changing clock hardware.
+USI-v2 and the Zuma I²C variant remain next; see `docs/clocks.md` and
+`docs/hsi2c11.md`.
 
 - `pkgs/kernel/`: minimal kernel build/configuration.
 - `nix/`: native ARM persistent ccache profile.
@@ -39,4 +42,10 @@ python3 tests/pinctrl-zuma.py /path/to/linux --self-test
 Clock snapshot scope and cleanup checks (mocked DT/MMIO):
 ```sh
 python3 tests/peric1-clock-snapshot.py /path/to/shiba-peric1-clock-snapshot.c
+```
+
+Inherited clock provider checks (actual C decoder/callbacks, mocked reads):
+```sh
+python3 tests/peric1-inherited-clocks.py /path/to/linux/drivers/clk/samsung/clk-shiba-peric1-state.h
+python3 tests/peric1-clock-callbacks.py /path/to/linux/drivers/clk/samsung/clk-shiba-peric1.c
 ```

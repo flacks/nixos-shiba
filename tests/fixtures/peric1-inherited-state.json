@@ -1,0 +1,161 @@
+{
+  "source_commit": "057ab18a9cc0e318538b419eafc565a7fbe1d320",
+  "source_file": "drivers/soc/google/cal-if/zuma/cmucal-sfr.c",
+  "source_sha256": "416330f44d8a37b6509f448905d788b252834fca284c7a43cb35da27871d0429",
+  "regions": {
+    "CMU_TOP": {
+      "base": 637796352,
+      "size": 32768
+    },
+    "CMU_PERIC1": {
+      "base": 281018368,
+      "size": 32768
+    }
+  },
+  "registers": [
+    {
+      "name": "PLL_CON3_PLL_SHARED0",
+      "block": "CMU_TOP",
+      "offset": 332,
+      "probe08_value": 2707096576
+    },
+    {
+      "name": "PLL_CON8_PLL_SHARED0",
+      "block": "CMU_TOP",
+      "offset": 352,
+      "probe08_value": 0
+    },
+    {
+      "name": "PLL_CON3_PLL_SHARED2",
+      "block": "CMU_TOP",
+      "offset": 460,
+      "probe08_value": 2692875264
+    },
+    {
+      "name": "PLL_CON8_PLL_SHARED2",
+      "block": "CMU_TOP",
+      "offset": 480,
+      "probe08_value": 0
+    },
+    {
+      "name": "PLL_CON3_PLL_SHARED3",
+      "block": "CMU_TOP",
+      "offset": 524,
+      "probe08_value": 2691433472
+    },
+    {
+      "name": "PLL_CON8_PLL_SHARED3",
+      "block": "CMU_TOP",
+      "offset": 544,
+      "probe08_value": 0
+    },
+    {
+      "name": "PLL_CON3_PLL_SPARE",
+      "block": "CMU_TOP",
+      "offset": 588,
+      "probe08_value": 2179466496
+    },
+    {
+      "name": "PLL_CON8_PLL_SPARE",
+      "block": "CMU_TOP",
+      "offset": 608,
+      "probe08_value": 0
+    },
+    {
+      "name": "CLK_CON_MUX_MUX_CLKCMU_PERIC1_IP",
+      "block": "CMU_TOP",
+      "offset": 4340,
+      "probe08_value": 1
+    },
+    {
+      "name": "CLK_CON_MUX_MUX_CLKCMU_PERIC1_NOC",
+      "block": "CMU_TOP",
+      "offset": 4344,
+      "probe08_value": 0
+    },
+    {
+      "name": "CLK_CON_DIV_CLKCMU_PERIC1_IP",
+      "block": "CMU_TOP",
+      "offset": 6380,
+      "probe08_value": 0
+    },
+    {
+      "name": "CLK_CON_DIV_CLKCMU_PERIC1_NOC",
+      "block": "CMU_TOP",
+      "offset": 6384,
+      "probe08_value": 7
+    },
+    {
+      "name": "CLK_CON_GAT_GATE_CLKCMU_PERIC1_IP",
+      "block": "CMU_TOP",
+      "offset": 8472,
+      "probe08_value": 2097152
+    },
+    {
+      "name": "CLK_CON_GAT_GATE_CLKCMU_PERIC1_NOC",
+      "block": "CMU_TOP",
+      "offset": 8476,
+      "probe08_value": 2097152
+    },
+    {
+      "name": "PLL_CON0_MUX_CLKCMU_PERIC1_NOC_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1552,
+      "probe08_value": 16
+    },
+    {
+      "name": "PLL_CON1_MUX_CLKCMU_PERIC1_NOC_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1556,
+      "probe08_value": 0
+    },
+    {
+      "name": "PLL_CON0_MUX_CLKCMU_PERIC1_USI11_USI_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1600,
+      "probe08_value": 16
+    },
+    {
+      "name": "PLL_CON1_MUX_CLKCMU_PERIC1_USI11_USI_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1604,
+      "probe08_value": 0
+    },
+    {
+      "name": "CLK_CON_DIV_DIV_CLK_PERIC1_USI11_USI",
+      "block": "CMU_PERIC1",
+      "offset": 6160,
+      "probe08_value": 0
+    },
+    {
+      "name": "CLK_CON_GAT_CLK_BLK_PERIC1_UID_USI11_USI_IPCLKPORT_IPCLK",
+      "block": "CMU_PERIC1",
+      "offset": 8264,
+      "probe08_value": 2097152
+    },
+    {
+      "name": "CLK_CON_GAT_CLK_BLK_PERIC1_UID_USI11_USI_IPCLKPORT_PCLK",
+      "block": "CMU_PERIC1",
+      "offset": 8268,
+      "probe08_value": 2097152
+    },
+    {
+      "name": "CLK_CON_GAT_GOUT_BLK_PERIC1_UID_RSTNSYNC_CLK_PERIC1_USI11_USI_IPCLKPORT_CLK",
+      "block": "CMU_PERIC1",
+      "offset": 8340,
+      "probe08_value": 2097152
+    },
+    {
+      "name": "QCH_CON_USI11_USI_QCH",
+      "block": "CMU_PERIC1",
+      "offset": 12352,
+      "probe08_value": 2
+    }
+  ],
+  "observation": {
+    "kernel": "50bea4828f799762b5ee1233a04610b22137ea2e",
+    "trial": "mainline-peric1-clock-08",
+    "sample_uptime_ms": 453,
+    "second_sample_identical": true
+  }
+}

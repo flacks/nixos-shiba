@@ -1,4 +1,13 @@
-# PERIC1 clocks: next driver slice
+# PERIC1 clocks
+
+Probe09 candidate `44a6d8320bb2` adds a read-only CCF provider for stock IDs
+`0x585/0x57c`. It checks two identical register snapshots, validates inherited
+gate/QCH state and FRD_4312_RPLL reference/VCO bounds, and calculates rates
+from M/P/S plus divisors. No set-rate/parent/gate or suspend support. Stock
+clock-name mismatch is deliberately retained; see `hsi2c11.md` before adapting
+the consumer. Native AArch64 compilation with warnings as errors passed; all
+79 configuration requests survived. Host checks cover 54 decoder and 105
+callback cases, with four rejected mutations. Hardware qualification is pending.
 
 Probe08 (`50bea4828f79`, `-shiba-cmu-diag1`) booted and captured two identical
 23-register CMU_TOP/PERIC1 snapshots at 453 and 716 ms. Source review, 13
@@ -23,9 +32,12 @@ Observed inherited state:
 | SHARED2 PLL | CON3 `0xa0820400`: M130/P4/S0, enabled/stable |
 
 These are sampled register fields, not measured delivered frequencies. Both
-PLL CON8 values are zero. Resolve the complete PLL parent/bypass path before
-turning this arithmetic into a clock rate; do not substitute stock requested
-200 MHz. The first provider should preserve the inherited parent selections
+PLL CON8 values are zero. Zuma CAL describes FRD_4312_RPLL integer M/P/S (no fractional range or
+fractional lock time). Unlike GS201, its PLL nodes do not model the older
+CON0 bypass mux. Stock ext_24_5m and Zuma cal_data agree on 24.576MHz.
+The provider calculates 399.36MHz IP / 66.624MHz NOC from this source model
+and the captured fields; these remain calculated, not measured frequencies.
+Do not substitute stock requested 200MHz. The first provider should preserve the inherited parent selections
 and qualify USI-v2 ownership before enabling HSI2C11.
 
 Probe07 moved all eight HSI2C controllers from pinctrl deferral to missing
