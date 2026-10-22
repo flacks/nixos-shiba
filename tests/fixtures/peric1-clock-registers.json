@@ -1,0 +1,132 @@
+{
+  "source_commit": "057ab18a9cc0e318538b419eafc565a7fbe1d320",
+  "source_file": "drivers/soc/google/cal-if/zuma/cmucal-sfr.c",
+  "source_sha256": "416330f44d8a37b6509f448905d788b252834fca284c7a43cb35da27871d0429",
+  "regions": {
+    "CMU_TOP": {
+      "base": 637796352,
+      "size": 32768
+    },
+    "CMU_PERIC1": {
+      "base": 281018368,
+      "size": 32768
+    }
+  },
+  "registers": [
+    {
+      "name": "PLL_CON3_PLL_SHARED0",
+      "block": "CMU_TOP",
+      "offset": 332
+    },
+    {
+      "name": "PLL_CON8_PLL_SHARED0",
+      "block": "CMU_TOP",
+      "offset": 352
+    },
+    {
+      "name": "PLL_CON3_PLL_SHARED2",
+      "block": "CMU_TOP",
+      "offset": 460
+    },
+    {
+      "name": "PLL_CON8_PLL_SHARED2",
+      "block": "CMU_TOP",
+      "offset": 480
+    },
+    {
+      "name": "PLL_CON3_PLL_SHARED3",
+      "block": "CMU_TOP",
+      "offset": 524
+    },
+    {
+      "name": "PLL_CON8_PLL_SHARED3",
+      "block": "CMU_TOP",
+      "offset": 544
+    },
+    {
+      "name": "PLL_CON3_PLL_SPARE",
+      "block": "CMU_TOP",
+      "offset": 588
+    },
+    {
+      "name": "PLL_CON8_PLL_SPARE",
+      "block": "CMU_TOP",
+      "offset": 608
+    },
+    {
+      "name": "CLK_CON_MUX_MUX_CLKCMU_PERIC1_IP",
+      "block": "CMU_TOP",
+      "offset": 4340
+    },
+    {
+      "name": "CLK_CON_MUX_MUX_CLKCMU_PERIC1_NOC",
+      "block": "CMU_TOP",
+      "offset": 4344
+    },
+    {
+      "name": "CLK_CON_DIV_CLKCMU_PERIC1_IP",
+      "block": "CMU_TOP",
+      "offset": 6380
+    },
+    {
+      "name": "CLK_CON_DIV_CLKCMU_PERIC1_NOC",
+      "block": "CMU_TOP",
+      "offset": 6384
+    },
+    {
+      "name": "CLK_CON_GAT_GATE_CLKCMU_PERIC1_IP",
+      "block": "CMU_TOP",
+      "offset": 8472
+    },
+    {
+      "name": "CLK_CON_GAT_GATE_CLKCMU_PERIC1_NOC",
+      "block": "CMU_TOP",
+      "offset": 8476
+    },
+    {
+      "name": "PLL_CON0_MUX_CLKCMU_PERIC1_NOC_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1552
+    },
+    {
+      "name": "PLL_CON1_MUX_CLKCMU_PERIC1_NOC_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1556
+    },
+    {
+      "name": "PLL_CON0_MUX_CLKCMU_PERIC1_USI11_USI_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1600
+    },
+    {
+      "name": "PLL_CON1_MUX_CLKCMU_PERIC1_USI11_USI_USER",
+      "block": "CMU_PERIC1",
+      "offset": 1604
+    },
+    {
+      "name": "CLK_CON_DIV_DIV_CLK_PERIC1_USI11_USI",
+      "block": "CMU_PERIC1",
+      "offset": 6160
+    },
+    {
+      "name": "CLK_CON_GAT_CLK_BLK_PERIC1_UID_USI11_USI_IPCLKPORT_IPCLK",
+      "block": "CMU_PERIC1",
+      "offset": 8264
+    },
+    {
+      "name": "CLK_CON_GAT_CLK_BLK_PERIC1_UID_USI11_USI_IPCLKPORT_PCLK",
+      "block": "CMU_PERIC1",
+      "offset": 8268
+    },
+    {
+      "name": "CLK_CON_GAT_GOUT_BLK_PERIC1_UID_RSTNSYNC_CLK_PERIC1_USI11_USI_IPCLKPORT_CLK",
+      "block": "CMU_PERIC1",
+      "offset": 8340
+    },
+    {
+      "name": "QCH_CON_USI11_USI_QCH",
+      "block": "CMU_PERIC1",
+      "offset": 12352
+    }
+  ]
+}

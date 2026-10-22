@@ -9,6 +9,9 @@ controllers / 56 GPIO banks. Eight I²C controllers now reach clock lookup;
 PERIC1 clocks are next. Mobile NixOS stage 1 and USB/RNDIS remain pending.
 No full NixOS configuration is exported yet.
 
+The current build adds a read-only PERIC1 clock snapshot; its hardware test is
+pending. The qualified driver baseline and next clock work are in `docs/clocks.md`.
+
 - `pkgs/kernel/`: minimal kernel build/configuration.
 - `nix/`: native ARM persistent ccache profile.
 - `docs/bringup.md`: driver state and next experiments.
@@ -31,4 +34,9 @@ qualification remains separate.
 Zuma table/stock-pin validation:
 ```sh
 python3 tests/pinctrl-zuma.py /path/to/linux --self-test
+```
+
+Clock snapshot scope and cleanup checks (mocked DT/MMIO):
+```sh
+python3 tests/peric1-clock-snapshot.py /path/to/shiba-peric1-clock-snapshot.c
 ```

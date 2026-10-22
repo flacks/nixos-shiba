@@ -10,6 +10,12 @@
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
 
+Prepared probe08: `50bea4828f79`, `-shiba-cmu-diag1`, read-only clock snapshot
+for PERIC1/HSI2C11. Native object compilation and source review passed; full
+image and hardware test pending. It preserves the probe07 driver behavior and
+bounded watchdog. See `docs/clocks.md`; evidence is under
+`~/Sources/linux/pixel8-shiba/artifacts/mainline-peric1-clock-08/`.
+
 Probe05 (`a58f5fdfe405`): CL0 WTCON=0x1af39, WTDAT=0xffaf,
 WTCNT=0xf81a -> 0xf799 over 119 ms, WTMINCNT=0x8000. Reset on;
 window/interrupt off. CL1 WTCON=0x18021, data/count/window=0x8000,
