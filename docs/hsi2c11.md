@@ -4,7 +4,9 @@ Probe12 now qualifies one combined address0x25/reg0x02 read returning PID0x59,
 with one TX/one RX IRQ and successful reset. [Detailed result](hsi2c11-id-read.md).
 This supersedes older transfer/IRQ-unqualified status below for that exact
 transaction; exported callbacks, other message shapes and peripherals remain
-unqualified. Final Android return is awaiting ADB verification.
+unqualified. Final ADB verifies GrapheneOS 2026102101/B after owner-assisted
+bootloader Start off-jig; automatic return and latest kernel_panic origin
+remain unqualified.
 
 
 The stock consumer stays disabled. Probe11 qualified its replacement with an

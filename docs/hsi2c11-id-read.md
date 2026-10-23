@@ -85,7 +85,7 @@ The kernel reports unable to open an initial console; RAM init and /dev/kmsg
 output succeed. Ordinary tty-console operation remains unqualified.
 
 One ADB entry timed out after its sole submission; exact fastboot gates passed
-and the one RAM boot returned exit0. Collector closed before disconnect cue;
+and the one fastboot RAM-boot submission returned exit0. Collector closed before disconnect cue;
 no remaining UART FD, no serial bytes written. Raw window 45027B, SHA256
 `f8d6dd33ba45efab6288b37ae7d78b5b94d72f4cb9d9c6afa7044e4656d84d3f`, mode0600.
 Owner reports jig detached and awaiting GrapheneOS. Final Android return is
@@ -98,3 +98,33 @@ I2C callbacks, multi-byte/block messages, TCPC interrupt routing/policy, USB,
 charging or PM. Exported callbacks still reject. Next: bounded multi-byte
 identity/revision reads and a reusable error-propagating transfer path, then
 TCPC/repeater/PHY/DWC3 toward RNDIS.
+
+Recovery follow-up
+
+Owner confirms repeated visible restarts with the jig detached; a Power-only
+restart did not restore GrapheneOS. The booted kernel during those off-UART
+restarts is unknown. Do not identify them as Android panics or RAM re-entry
+without a fresh trace. The one-shot transaction latch is per kernel boot; it
+does not constrain firmware starting that kernel again after a reset.
+
+At21:21:19 UTC, owner-entered Fastboot reports B selected, bootable and marked
+successful; A unbootable, snapshots none, bootloader/radio unchanged. Only
+bounded read-only variables were queried; no host return reboot or slot write.
+Owner was asked to detach the Pixel-facing jig and select Start physically.
+That return is still awaiting confirmation/ADB; further kernel tests stopped.
+Recovery artifacts: sibling mainline-hsi2c11-id-read-12-recovery/.
+
+Final return — 2026-10-23
+
+Final ADB at 21:25:50 UTC verifies GrapheneOS 2026102101/B, boot-complete
+and unlocked, unchanged bootloader/radio. Owner observed repeated off-jig
+restarts; a Power-only restart did not resolve them. Owner entered Fastboot;
+bounded read-only queries confirmed B bootable/successful, snapshots none and
+unchanged firmware. Detaching the jig and physically selecting Start returned
+GrapheneOS. Latest Android reset reason is kernel_panic; origin unqualified.
+The off-UART restart sequence and kernel identities were not observed.
+Automatic return is not qualified; owner-assisted bootloader Start recovery
+is verified. No agent return reboot or additional candidate boot was issued.
+
+Next tests should explicitly plan owner-assisted Fastboot Start recovery until
+automatic return is explained. No additional kernel boot is queued.

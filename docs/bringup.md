@@ -2,8 +2,10 @@
 
 Probe12 hardware accepts one TCPC PID read: 0x59 at address 0x25/register 0x02, one TX and one
 RX IRQ, reset/readbacks pass. See [hsi2c11-id-read.md](hsi2c11-id-read.md).
-Generic transfers, TCPC policy and USB remain unqualified. Owner is returning
-to GrapheneOS off-jig; final Android ADB verification is pending.
+Generic transfers, TCPC policy and USB remain unqualified. Final ADB verifies
+GrapheneOS 2026102101/B after owner-assisted bootloader Start off-jig. Repeated
+off-jig restarts preceded that return; latest reset reason kernel_panic is
+unattributed, and automatic return remains unqualified.
 
 
 | Area | Current evidence | Next |
