@@ -4,7 +4,11 @@
 Native ARM only, persistent `/var/cache/ccache`, explicit ARM builder and local
 jobs disabled. Source revision is pinned by this flake.
 
-Current `-shiba-peric1-clk1` booted with a read-only inherited USI11 CCF
+The `-shiba-regmap1` candidate adds bounded normal I2C callbacks and the fixed
+revision diagnostic via regmap/I2C core. Host checks pass; native/hardware
+qualification is pending. See `docs/hsi2c11-regmap.md`.
+
+Earlier `-shiba-peric1-clk1` booted with a read-only inherited USI11 CCF
 provider. Stock clock lookup/prepare/enable and both calculated rate reads
 pass; I2C stays blocked pending Zuma/USI-v2 adaptation. Native build and image
 validation passed;79 settings retained. All13 pinctrl providers,56 GPIO banks

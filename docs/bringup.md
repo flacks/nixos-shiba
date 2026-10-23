@@ -1,5 +1,12 @@
 # Driver work
 
+The standard I2C/regmap candidate now passes host callback/core transport and
+diagnostic lifecycle checks. Its persistent engine is adapter-owned; normal
+callbacks return message counts and expose bounded quirks, while atomic calls
+reject. The candidate reads only revision04/RX2 through a temporary dummy
+client. Native and hardware qualification remain pending; all stock clients
+remain disabled. See [hsi2c11-regmap.md](hsi2c11-regmap.md).
+
 Probe14 kernel `73dc1316c06d` qualifies the extracted internal message engine
 for the same pointer04/RX2 operation: revision0002, result/reset0, idle IRQ0,
 one TX and one RX IRQ with stable nine-CPU totals. The remaining inventory
@@ -34,7 +41,7 @@ firmware unchanged, latest watchdog reset; off-UART recovery unobserved. See
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; public transfers reject and clients stay disabled | Matching adapter quirks/regmap, then TCPC; see hsi2c11-streamed-tx.md |
+| PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; public transfers reject and clients stay disabled | Qualify adapter quirks/regmap candidate, then TCPC; see hsi2c11-streamed-tx.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |

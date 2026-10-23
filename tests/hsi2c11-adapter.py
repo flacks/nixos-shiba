@@ -9,7 +9,8 @@ import sys
 import tempfile
 
 root = Path(sys.argv[1])
-id_integration = len(sys.argv) == 3 and sys.argv[2] == '--id-read-integration'
+regmap_integration = '--regmap-integration' in sys.argv[2:]
+id_integration = '--id-read-integration' in sys.argv[2:] or regmap_integration
 raw = (root/'drivers/i2c/busses/i2c-exynos5.c').read_text()
 
 def function(name):
@@ -27,10 +28,11 @@ defines = raw[raw.index('/* Register Map */'):raw.index('enum i2c_type_exynos')]
 variant = raw[raw.index('enum i2c_type_exynos'):raw.index('struct exynos5_i2c')]
 functions = ['exynos5_i2c_clr_pend_irq', 'zuma_hsi2c_set_timing',
              'exynos5_hsi2c_clock_setup', 'exynos5_i2c_init', 'exynos5_i2c_reset',
-             'exynos5_i2c_irq', 'zuma_hsi2c_reject_xfer', 'zuma_hsi2c_functionality',
+             'exynos5_i2c_irq', 'zuma_hsi2c_reject_xfer', 'zuma_hsi2c_xfer', 'zuma_hsi2c_functionality',
              'zuma_hsi2c_mask', 'zuma_hsi2c_disable_clocks', 'zuma_hsi2c_quiesce',
              'zuma_hsi2c_probe']
 algorithm = re.search(r'static const struct i2c_algorithm zuma_hsi2c_adapter_only = \{.*?\n\};', raw, re.S)[0]
+quirks = re.search(r'static const struct i2c_adapter_quirks zuma_hsi2c_quirks = \{.*?\n\};', raw, re.S)[0]
 prefix = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -47,12 +49,18 @@ typedef int irqreturn_t;
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define IS_ENABLED(x) (x)
 #define CONFIG_SHIBA_HSI2C11_ADAPTER 1
+#define CONFIG_SHIBA_HSI2C11_TRANSFERS 0
+#define CONFIG_SHIBA_HSI2C11_REGMAP_READ 0
 #define CONFIG_PM_SLEEP 0
 #define CONFIG_I2C_CHARDEV 0
 #define I2C_MAX_FAST_MODE_FREQ 400000
 #define I2C_MAX_FAST_MODE_PLUS_FREQ 1000000
 #define I2C_MAX_STANDARD_MODE_FREQ 100000
 #define I2C_M_RD 1
+#define I2C_FUNC_I2C 1
+#define I2C_AQ_COMB_WRITE_THEN_READ 15
+#define I2C_AQ_NO_ZERO_LEN 96
+struct i2c_adapter_quirks { unsigned long flags;int max_num_msgs;unsigned short max_write_len,max_read_len,max_comb_1st_msg_len,max_comb_2nd_msg_len; };
 #define IRQ_HANDLED 1
 #define THIS_MODULE NULL
 #define GFP_KERNEL 0
@@ -68,14 +76,16 @@ struct resource { unsigned long start, size; };
 struct clk { unsigned int index; bool enabled; };
 struct i2c_msg { unsigned int flags, len; unsigned char *buf; };
 struct i2c_algorithm;
-struct i2c_adapter { char name[64]; void *owner; const struct i2c_algorithm *algo; struct device dev; void *algo_data; unsigned int class; int nr; };
+struct i2c_adapter { char name[64]; void *owner; const struct i2c_algorithm *algo; struct device dev; void *algo_data; unsigned int class; int nr,retries; const struct i2c_adapter_quirks *quirks; };
 struct i2c_algorithm {
  int (*xfer)(struct i2c_adapter *, struct i2c_msg *, int);
  int (*xfer_atomic)(struct i2c_adapter *, struct i2c_msg *, int);
  u32 (*functionality)(struct i2c_adapter *);
 };
 struct exynos_hsi2c_variant { unsigned int fifo_depth; int hw; };
+struct zuma_hsi2c_xfer;
 struct exynos5_i2c {
+ struct zuma_hsi2c_xfer *zuma_xfer;
  struct i2c_adapter adap; struct device *dev; const struct exynos_hsi2c_variant *variant;
  struct clk *clk, *pclk; void *regs; unsigned int op_clock, irq, msg_ptr;
  int lock, msg_complete, state, trans_done; struct i2c_msg *msg;
@@ -84,6 +94,7 @@ static struct device_node parent, child={&parent};
 static struct platform_device pdev={{&child,NULL},NULL};
 static struct resource resource={0x10cb0000,0xc0};
 static struct clk clocks[2]={{0,false},{1,false}};
+static const struct i2c_adapter_quirks zuma_hsi2c_quirks;
 static struct exynos5_i2c instance;
 static u32 mmio[0xc0/4];
 static unsigned int reads, writes, clock_calls, irq_calls, reset_seen, actions, entries;
@@ -138,7 +149,7 @@ static int devm_request_irq(struct device *d,unsigned int irq,irqreturn_t(*fn)(i
 }
 static void synchronize_irq(unsigned int irq){assert(irq==42&&requested&&mapped&&clocks[0].enabled&&clocks[1].enabled&&mmio[0x20/4]==0);synchronized=true;irq_calls++;}
 static const char *dev_name(struct device *d){assert(d==&pdev.dev);return "hsi2c";}
-static int i2c_add_adapter(struct i2c_adapter *a){assert(a==&instance.adap&&a->class==0&&requested&&!instance.msg&&a->algo&&a->dev.of_node==&child);if(fault==26)return -EIO;registered=true;return 0;}
+static int i2c_add_adapter(struct i2c_adapter *a){assert(a==&instance.adap&&a->class==0&&a->retries==0&&a->quirks==&zuma_hsi2c_quirks&&requested&&!instance.msg&&a->algo&&a->dev.of_node==&child);if(fault==26)return -EIO;registered=true;return 0;}
 static void platform_set_drvdata(struct platform_device *p,void *data){assert(p==&pdev);p->data=data;}
 static int dev_err_probe(struct device *d,int e,const char *s){assert(d==&pdev.dev&&s);return e;}
 static void strscpy(char *d,const char *s,size_t len){assert(strlen(s)<len);strcpy(d,s);}
@@ -189,40 +200,51 @@ if id_integration:
     prefix = prefix.replace('#define CONFIG_SHIBA_HSI2C11_ADAPTER 1',
                             '#define CONFIG_SHIBA_HSI2C11_ADAPTER 1\n#define CONFIG_SHIBA_HSI2C11_ID_READ 1')
     prefix = prefix.replace('static struct exynos5_i2c instance;', '''static struct exynos5_i2c instance;
-struct shiba_hsi2c_id { struct { struct exynos5_i2c *i2c; int complete; } xfer; };
-static struct shiba_hsi2c_id identity;
+struct zuma_hsi2c_xfer { struct exynos5_i2c *i2c; int complete; };
+struct shiba_hsi2c_id { struct zuma_hsi2c_xfer *xfer; };
+static struct zuma_hsi2c_xfer engine;
 static unsigned int id_calls;
-static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data);
+static irqreturn_t zuma_hsi2c_xfer_irq(int irq,void *data);
 static int shiba_hsi2c_read_identity(struct shiba_hsi2c_id *id);''')
     old_allocator = 'assert(d==&pdev.dev&&size==sizeof(instance));(void)flags;return fault==7?NULL:&instance;'
     new_allocator = '''assert(d==&pdev.dev);(void)flags;
- if(size==sizeof(identity))return fault==31?NULL:&identity;
+ if(size==sizeof(engine))return fault==31?NULL:&engine;
  assert(size==sizeof(instance));return fault==7?NULL:&instance;'''
     assert old_allocator in prefix
     prefix = prefix.replace(old_allocator, new_allocator)
     prefix = prefix.replace('name&&arg==&instance&&fn',
-                            'name&&arg==&identity&&fn==shiba_hsi2c_id_irq')
+                            'name&&arg==&engine&&fn==zuma_hsi2c_xfer_irq')
     prefix += '''
-static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data){(void)irq;(void)data;assert(false);return IRQ_HANDLED;}
+static irqreturn_t zuma_hsi2c_xfer_irq(int irq,void *data){(void)irq;(void)data;assert(false);return IRQ_HANDLED;}
 static int shiba_hsi2c_read_identity(struct shiba_hsi2c_id *id){
- assert(id==&identity&&id->xfer.i2c==&instance&&id->xfer.complete==1);
+ assert(id->xfer==&engine&&id->xfer->i2c==&instance&&id->xfer->complete==1);
  assert(requested&&mapped&&actions==2&&!registered&&clocks[0].enabled&&clocks[1].enabled);
  id_calls++;return fault==32?-EIO:0;
 }
 '''
     suffix = suffix.replace('fault<=30', 'fault<=32')
     suffix = suffix.replace('memset(&instance,0,sizeof(instance));',
-                            'memset(&identity,0,sizeof(identity));id_calls=0;memset(&instance,0,sizeof(instance));')
+                            'memset(&engine,0,sizeof(engine));id_calls=0;memset(&instance,0,sizeof(instance));')
     suffix = suffix.replace('cleanup();', '''if(registered||fault==32)assert(id_calls==1);
   if(fault==31)assert(id_calls==0&&!requested&&!registered);
   cleanup();''')
     suffix = suffix.replace('31 actual-C adapter/reset/IRQ/cleanup cases',
                             '33 actual-C ID-enabled probe/reset/IRQ/cleanup cases (diagnostic boundary mocked)')
 
+if regmap_integration:
+    prefix = prefix.replace('#define CONFIG_SHIBA_HSI2C11_REGMAP_READ 0',
+                            '#define CONFIG_SHIBA_HSI2C11_REGMAP_READ 1')
+    prefix = prefix.replace('actions==2&&!registered', 'actions==2&&registered')
+    prefix += '''
+void i2c_del_adapter(struct i2c_adapter *a){assert(a==&instance.adap&&registered&&requested&&mapped);registered=false;}
+'''
+    suffix = suffix.replace('33 actual-C ID-enabled probe/reset/IRQ/cleanup cases',
+                            '33 actual-C regmap-enabled probe/reset/IRQ/cleanup cases')
+
 body = prefix + '\n' + defines + '\n' + variant + '\nstatic const struct exynos_hsi2c_variant zuma_hsi2c_data={64,I2C_TYPE_ZUMA};\n'
 for name in functions:
     if name == 'zuma_hsi2c_mask':
-        body += '\n' + algorithm + '\n'
+        body += '\n' + quirks + '\n' + algorithm + '\n'
     body += '\n' + function(name) + '\n'
 body += suffix
 with tempfile.TemporaryDirectory(prefix='shiba-adapter-test-') as tmp:

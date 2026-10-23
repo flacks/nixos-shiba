@@ -26,7 +26,11 @@ public callbacks and clients remain gated. See
 verified; latest kernel_panic,bug is outside the captured window and unattributed.
 Streamed TX32 has host coverage; larger writes remain unqualified on hardware.
 Native strict/full kernel checks pass. See `docs/hsi2c11-streamed-tx.md`.
-Next: adapter/regmap integration, then MAX77759/repeater/PHY/DWC3 and
+The next source candidate enables bounded normal I2C callbacks and one
+revision read through regmap/I2C core. Host callback, core transport and resource
+cleanup checks pass; native and hardware qualification remain pending. See
+`docs/hsi2c11-regmap.md`. TCPC clients remain disabled.
+Next: qualify that boundary, then MAX77759/repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 
@@ -83,3 +87,14 @@ python3 tests/hsi2c11-adapter.py /path/to/linux
 python3 tests/usi-zuma.py /path/to/linux
 python3 tests/hsi2c11-topology.py /path/to/linux
 ```
+
+Standard I2C/core transport and regmap diagnostic lifecycle checks:
+```sh
+python3 tests/hsi2c11-i2c-core.py /path/to/linux
+python3 tests/hsi2c11-i2c-core.py /path/to/linux --disabled
+python3 tests/hsi2c11-id-read.py /path/to/linux --regmap
+python3 tests/hsi2c11-adapter.py /path/to/linux --regmap-integration
+```
+The I2C core and regmap I2C transport run as actual C against modeled IRQ/MMIO.
+The separate diagnostic test mocks regmap entry/lifecycle; generic regmap core
+and wire timing require the owner-coordinated RAM trial.
