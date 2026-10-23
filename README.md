@@ -8,11 +8,19 @@ The hardware-qualified baseline boots a RAM initramfs, registers all 13 Zuma
 pinctrl controllers / 56 GPIO banks, and supplies both inherited USI11 clocks.
 Probe10 captured two identical 14-register HSI2C11/USI-v2 snapshots.
 
-The current candidate takes USI11/I²C controller ownership and registers an
-empty adapter with both transfer callbacks rejected. Hardware qualification is
-pending. Seven other I²C controllers remain blocked at clock lookup. Mobile
-NixOS stage 1, peripheral transactions and USB/RNDIS remain pending; no full
-NixOS configuration is exported yet. See `docs/hsi2c11.md`.
+Probe11 qualifies USI11/I²C controller initialization: one empty adapter,
+eleven expected readbacks, preserved USI OPTION and two quiet IRQ samples
+across nine CPUs. Six stock clients remain disabled and both transfer callbacks
+reject every request. Seven other I²C controllers remain blocked at clock lookup.
+Next: constrained addressed transfers, then MAX77759/repeater/PHY/DWC3 and
+USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
+exported yet. See `docs/hsi2c11.md`.
+
+During the trial, GrapheneOS completed its staged OTA from 2026101601/A to
+2026102101/B. Signed DT payloads, bootloader and modem images match between
+those releases. B is marked successful, snapshot status none; A is marked
+unbootable after merge. Persistent Linux coexistence still needs an OTA-aware
+design.
 
 - `pkgs/kernel/`: minimal kernel build/configuration.
 - `nix/`: native ARM persistent ccache profile.

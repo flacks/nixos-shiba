@@ -6,10 +6,27 @@
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | Inherited USI11 CCF outputs and 14-register controller baseline qualified; eight HSI2C probes remain blocked | Zuma I2C variant and USI-v2; see hsi2c11.md |
+| PERIC1/I2C | USI11 adapter initialization/readbacks/quiet IRQ samples qualified; six clients disabled, all transfers rejected; seven old buses blocked | Constrained addressed transfers; see hsi2c11.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
+
+Probe11: `39be8cabeb44`, `-shiba-hsi2c-adapter1`, booted and passed full
+adapter qualification after an init-only recapture. One adapter at the new OF
+path, eleven readbacks, USI OPTION1, two zero-count nine-CPU IRQ samples, six
+disabled clients, inherited clocks/pinctrl and RAM heartbeat all pass. Quiet IRQ
+samples do not prove delivery; all transfers remain rejected. Native build
+9m49s, 82 settings and strict object checks passed.
+
+First entry found a staged GrapheneOS OTA selecting B; no candidate was booted.
+GrapheneOS completed 2026102101/B, snapshot none, B successful and A unbootable.
+First actual RAM boot established driver initialization but missed sysfs adapter
+identity because the init used an obsolete class path; its observer also assumed
+one CPU IRQ counter. Both defects were corrected without kernel changes. That
+attempt remains accepted=false. The corrected image passed at host15.58s,
+RAM-init3.45s. No captured mainline panic/warning/reset. First return reported
+kernel_panic,bug; its origin is unqualified. Final return is pending verification.
+See `hsi2c11.md` and the three `mainline-hsi2c11-adapter-11*` artifact folders.
 
 Probe10: `08cc18ade279`, `-shiba-hsi2c-diag1`, booted and captured two
 identical 14-register HSI2C11/USI-v2 samples at 652/856 ms. See `hsi2c11.md` for
@@ -89,10 +106,3 @@ unlocked, with unchanged bootloader/radio and reset reason `watchdog,apc,early`
 (`sys.boot.reason=watchdog`). Capture continued after the disconnect cue;
 physical detach timing was not observed. No panic captured in the later stock
 boot segment, but this does not establish a fully observed single-reset return.
-
-
-Probe11 source candidate: `39be8cabeb44` initializes Zuma USI11/I²C behind
-an early live-DT adaptation and rejects every transfer. The first adapter test
-is prepared separately; probe10 remains the hardware-qualified baseline until
-its result is recorded. See [HSI2C11](hsi2c11.md) for exact ownership, tests and
-remaining USB dependencies.

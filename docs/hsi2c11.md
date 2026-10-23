@@ -1,7 +1,7 @@
 # HSI2C11: adapter ownership
 
-The stock consumer must stay blocked. Probe11 replaces it with an empty
-Zuma adapter; the hardware-qualified state remains probe10 until capture. A clock-name alias
+The stock consumer stays disabled. Probe11 qualifies its replacement with an
+empty Zuma adapter; transactions and IRQ delivery remain unqualified. A clock-name alias
 would select the old Exynos5 hardware model, not Zuma's modern interrupt and
 bitmap-timing layout. Start from the mainline AutoV9 variant and explicitly
 qualify the differences against pinned downstream soc/gs
@@ -121,8 +121,8 @@ verified unchanged GrapheneOS/firmware; two RAM boots, no persistent writes.
 ## Probe11 candidate: controller ownership
 
 Kernel `39be8cabeb449f52f25aecb1cc4edb21cf7b886b` adds a bounded
-`SHIBA_HSI2C11_ADAPTER` experiment. Source review passed; native final build
-and hardware acceptance are recorded separately in the trial artifacts.
+`SHIBA_HSI2C11_ADAPTER` experiment. Source review, native final build and hardware adapter initialization passed;
+evidence is recorded in the trial artifacts.
 No peripheral or USB support is claimed by adapter registration.
 
 - An early initcall validates the bootloader-fixed live tree, disables all six
@@ -163,3 +163,72 @@ pinctrl inventory, init/heartbeat and clean watchdog handoff.
 
 The path to USB remains: adapter initialization → constrained addressed
 transactions → TCPC/repeater/USB PHY and DWC3 dependencies → gadget/RNDIS.
+
+## Probe11 hardware qualification — 2026-10-23 UTC
+
+Kernel `39be8cabeb449f52f25aecb1cc4edb21cf7b886b`, release
+`7.3.0-rc7-shiba-hsi2c-adapter1`, passed full adapter acceptance with an init-only
+recapture. One `zuma-hsi2c-adapter-only` adapter has OF path
+`/usi@10cb00c0/i2c@10cb0000`; USI and I2C both bind. All eleven initialization
+readbacks pass: CTL8, INT_ENABLE0, INT_STATUS0, FIFO_STATUS01000100,
+CONF980110ff, AUTO_CONF000300ff, TIMEOUTff, TRANS_STATUS00080001,
+FS1 01f0ff00, FS2 030003e0, FS3 003e0000. USI CON0/OPTION1 preserved.
+Two samples of GICv3 SPI659 (hwirq691, Linux IRQ87) have nine zero counters.
+This proves quiet samples, not delivered IRQs or electrical bus timing.
+
+Six old clients are disabled; seven other old controllers remain blocked.
+All 13 pinctrl providers/56 banks/ranges, inherited399.36MHz/66.624MHz CCF
+outputs, bounded watchdog feed, init and heartbeat pass. Accepted at host15.58s,
+RAM-init3.45s. No captured mainline warning/panic/reset. Native pyrocene build
+9m49s, 82 config settings and strict -Werror object checks passed.
+
+Initial capture stopped before RAM boot when a staged GrapheneOS OTA selected
+B despite Android still running 2026101601/A. The owner booted Android off-jig;
+2026102101/B completed. Fastboot then verified B bootable/successful and
+snapshot status none; A was marked unbootable, consistent with Android's merge
+cleanup. Signed old/new DTBO payloads and SoC DTB bundles are byte-identical,
+as are signed bootloader/radio images. This is release comparison, not a direct
+partition readback. Preserve both slots' observed metadata; no slot repair or
+snapshot commands were issued.
+
+First actual RAM boot initialized the adapter, but the init looked under the
+obsolete `/sys/class/i2c-adapter` path. Its observer also assumed one IRQ CPU
+counter. The original failed record remains immutable; offline interpretation
+establishes quiet IRQ samples, while adapter count/OF identity remain missing.
+Recapture uses `/sys/bus/i2c/devices/i2c-*` and requires nine quiet counters.
+65 negative observer cases, 13 actual CLI/deadline cases and four host-fixture
+checks exercising the actual init inventory pass. The recapture
+received local artifact review; its independent reviewer was unavailable at
+model capacity. The kernel source and first-run interpretation were independently
+reviewed.
+
+Two RAM boots, three ADB bootloader entries; no workflow flash/slot/firmware/
+snapshot writes. GrapheneOS itself performed its OTA. First return verified the
+new B cohort with kernel_panic,bug; origin unqualified. Final return pending.
+
+Corrected image SHA256
+`00624d9db1b154d14d5ad256ae7f096dad29aa3c7d5725c7cb137fbdd43d6bbc`
+(5730304 bytes); original image
+`6421b26e0727145787075fcbcc2125d57f64433c5adeea13f5f7c543cd98d406`.
+Artifact folders in the kernel workspace: `mainline-hsi2c11-adapter-11/`
+(deferred entry), `mainline-hsi2c11-adapter-11-post-ota/` (incomplete inventory),
+`mainline-hsi2c11-adapter-11-inventory/` (accepted capture).
+
+## Addressed-transfer work after adapter qualification
+
+Audit the Zuma path explicitly before enabling the generic Exynos transfer
+callbacks. In the pinned source, `exynos5_i2c_message_start()` calls bus-check,
+which can emit manual recovery clocks; exclude that from the first addressed
+identity-read experiment. Generic IRQ handling gives TRANS_DONE precedence
+over error bits, whereas downstream checks errors first. Exercise combined
+DONE/error status, partial RX, TX FIFO progress and timeout cleanup against the
+actual C before hardware. Clear the message pointer only after masking/flushing
+and synchronizing the IRQ; late interrupts must not touch an expired buffer.
+
+Downstream Zuma excludes CPU8 from transfer IRQ affinity. The present quiet
+IRQ samples cannot validate delivery on any CPU. First transfer qualification
+must prove bounded completion/error handling and real IRQ delivery separately.
+Keep all six clients and i2c-dev disabled, prohibit scans/recovery pulses/retries,
+and establish MAX77759's readable identity registers from its pinned driver
+before choosing a register-pointer write plus read at address 0x25. Mainline's
+Maxim TCPM match is `maxim,max33359`; no alias proves MAX77759 parity.
