@@ -61,3 +61,57 @@ existing64 revision/57 PID/31 adapter-off/33 mocked-integration cases remain.
 Reset errno propagation and unexpected FULL after the last preload have
 RED/GREEN regressions. Hardware still proves only the prior fixed transactions;
 no source/build change is a new wire-transfer qualification.
+
+## Probe14 qualification — 2026-10-23 UTC
+
+Kernel `73dc1316c06d5d7425676a464895b3601bab243b`, release
+`7.3.0-rc7-shiba-xfer1`, replays the known address0x25/pointer0x04/RX2 operation
+through the extracted engine and returns revision0x0002. TX and RX each deliver
+one IRQ, status0x80/0x82, DONE set, RX data count2; result/reset0 and idle IRQ0.
+Two IRQ87/GIC691 samples agree at `[2,0,0,0,0,0,0,0,0]`, CPU8zero. All eleven
+reset readbacks, USI OPTION1, disabled clients, blocked controllers, inherited
+clocks, 13 pinctrl providers/56 banks, watchdog feed and init/heartbeat pass.
+
+Frozen capture: 44,984 bytes, SHA256
+`68db83c4d2805c1a937f838a3c01ca6ce4794c6fae50aac7191ad0ec74752cdf`.
+Host capture ended at15.895s with RAM heartbeat uptime3.48s. Independent review
+reproduces acceptance and exact image/plan/runner identities. Only the known
+initial-console warning appears; no captured panic, WARNING/BUG splat,
+subsequent reset or watchdog expiry. Normal UART binding remains open.
+
+Full native pyrocene build:483.076s, persistent ccache, localjobs0; all84 config
+settings retained and four strict object checks passed. Standalone/fleet use
+the same kernel derivation. RAM image:5,734,400 bytes, SHA256
+`6a8a4893b24f1d19d764a7556206887f6949faca3322305ff888793a594de3e6`.
+Independent raw-header/load-range, decompression, CPIO/static ELF, DTB and
+component checks pass. Source, package, parser and final image/session reviews
+also pass.
+
+One ADB bootloader entry timed out and was not repeated. The first read-only
+gate ran before Fastboot appeared and wrote no OEM query records; later
+enumeration and all exact gates passed. One RAM boot returned exit0. Collector
+closed before the disconnect cue, serialTX0/errors[], raw files0600, root FD
+audits empty after closure. All-zero ioctl counters do not prove link quality.
+Android return is pending; the owner is performing Fastboot Start with the
+jig detached. No agent return reboot or flash/slot/firmware writes.
+
+This qualifies only the fixed RX2 operation through the extracted engine.
+Larger messages, split arrivals, arbitrary clients and electrical timing remain
+unqualified on hardware. Artifacts stay outside Git:
+`~/Sources/linux/pixel8-shiba/artifacts/mainline-hsi2c11-bounded-xfer-14/`.
+
+## Next TCPC boundary
+
+Maximum standard PD hidden-buffer transmission uses31 value bytes plus an
+eight-bit register prefix:32 bytes in one I2C write. TX16 needs bounded FIFO
+streaming first; do not assume regmap chunking preserves TCPC buffer semantics.
+Regmap already linearizes gather requests when NOSTART is not advertised;
+retain that fallback and declare matching adapter quirks/retry behavior.
+
+Before client binding, propagate Maxim initialization failures at probe/start,
+bound threaded ALERT draining and define bus-error recovery. Its deliberate
+vendor-init -1 sentinel suppresses generic TCPCI writes, while TCPM ignores
+the init return: changing it to zero casually would change register sequencing.
+Mainline binds MAX33359 only, so identity alone does not establish MAX77759
+policy equivalence. GPIO ALERT gpa8-3 must remain separate from SBU output
+gpa7-5. The source audit is `tcpc-parity-audit.md` in the probe14 artifacts.

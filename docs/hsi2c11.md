@@ -244,3 +244,9 @@ Keep all six clients and i2c-dev disabled, prohibit scans/recovery pulses/retrie
 and establish MAX77759's readable identity registers from its pinned driver
 before choosing a register-pointer write plus read at address 0x25. Mainline's
 Maxim TCPM match is `maxim,max33359`; no alias proves MAX77759 parity.
+
+The first addressed transactions are now qualified: probe12 PID0x59, probe13
+revision0x0002, and probe14 replay of the same RX2 through the extracted
+internal message engine. Public callbacks still reject; larger messages have
+host-model coverage only. See [hsi2c11-bounded-transfers.md](hsi2c11-bounded-transfers.md)
+for engine limits, wire proof and the streaming-TX/TCPC work boundary.

@@ -18,8 +18,12 @@ automatic return is unqualified. Probe13 now qualifies one two-byte BCD_DEV
 read at0x04, returning0x0002 with successful phases/reset and stable IRQ totals.
 ADB verifies its owner-assisted return to GrapheneOS2026102101/B, with unchanged
 firmware and latest watchdog reset; the off-UART sequence was not observed.
-See `docs/hsi2c11-revision-read.md`. Next: reusable addressed transfers,
-then MAX77759/repeater/PHY/DWC3 and
+See `docs/hsi2c11-revision-read.md`. Probe14 now replays that exact transaction
+through the extracted message engine, with matching revision, IRQ and reset
+results. Other supported message shapes have host-model coverage only;
+public callbacks and clients remain gated. See
+`docs/hsi2c11-bounded-transfers.md`. Next: streamed writes, adapter/regmap
+integration, then MAX77759/repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 

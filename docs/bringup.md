@@ -1,5 +1,13 @@
 # Driver work
 
+Probe14 kernel `73dc1316c06d` qualifies the extracted internal message engine
+for the same pointer04/RX2 operation: revision0002, result/reset0, idle IRQ0,
+one TX and one RX IRQ with stable nine-CPU totals. The remaining inventory
+guards pass. Larger TX1..16/RX1..64 shapes remain host-model coverage only;
+public transfers and all clients stay gated. Native build and independent
+source/package/image/session/runtime reviews pass. Android return is pending.
+See [hsi2c11-bounded-transfers.md](hsi2c11-bounded-transfers.md).
+
 Probe12 hardware accepts one TCPC PID read: 0x59 at address 0x25/register 0x02, one TX and one
 RX IRQ, reset/readbacks pass. See [hsi2c11-id-read.md](hsi2c11-id-read.md).
 Generic transfers, TCPC policy and USB remain unqualified. Final ADB verifies
@@ -20,7 +28,7 @@ firmware unchanged, latest watchdog reset; off-UART recovery unobserved. See
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | One combined TCPC PID read (0x59), TX/RX IRQ delivery and reset/readbacks qualified; public transfers reject, six clients disabled, seven old buses blocked | Multi-byte identity/revision reads and reusable transport; see hsi2c11-id-read.md |
+| PERIC1/I2C | PID0x59/revision0x0002 read; extracted engine replays fixed RX2 with valid IRQ/reset; public transfers reject, six clients disabled, seven old buses blocked | Streamed TX beyond16, matching adapter quirks/regmap and client integration; see hsi2c11-bounded-transfers.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
