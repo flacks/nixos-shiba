@@ -9,7 +9,8 @@ unattributed, and automatic return remains unqualified.
 
 Probe13 kernel136ba1b63a90 qualifies one two-byte BCD_DEV read at0x04,
 returning0x0002 with valid phases/reset and stable delivered IRQ totals. All
-retained inventory guards pass. Owner-assisted Android return remains pending. See
+retained inventory guards pass. ADB verifies GrapheneOS2026102101/B returned,
+firmware unchanged, latest watchdog reset; off-UART recovery unobserved. See
 [hsi2c11-revision-read.md](hsi2c11-revision-read.md). Public transfers still reject.
 
 

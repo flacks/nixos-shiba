@@ -1,8 +1,9 @@
 # HSI2C11 two-byte revision read
 
 Current: probe13 accepts one RX2 transaction returning0x0002, with successful
-phases/reset, stable delivered IRQ totals and retained inventory. Owner-assisted
-Android return is pending; public callbacks and USB remain unqualified.
+phases/reset, stable delivered IRQ totals and retained inventory. ADB verifies
+GrapheneOS2026102101/B returned, firmware unchanged, latest watchdog reset.
+Public callbacks and USB remain unqualified; off-UART recovery was not captured.
 
 Extend the qualified PID path with exactly one combined register0x04 read of
 2 bytes at address0x25. Pinned downstream soc/gs057ab18a9cc0e318538b419eafc565a7fbe1d320
@@ -102,3 +103,18 @@ Physical detach timing was not observed. Owner-assisted Fastboot Start return
 is pending; no agent return reboot/flash/slot/firmware/calibration/eUICC writes.
 
 Independent runtime review reproduces acceptance and source/log ordering. Fixed RX2/readback scope only; hardware split arrivals, electrical timing and recovery are not established by this window. Android return pending.
+
+
+Final return — 2026-10-23 22:13:55 UTC
+
+Owner reports GrapheneOS unlocked/jig reconnected after the manual Fastboot
+Start/off-jig instructions. ADB verifies Shiba GrapheneOS2026102101/B,
+bootcomplete1/unlocked0, unchanged bootloader/radio. Latest reset reason is
+watchdog,apc,early (sys.boot.reason=watchdog). The off-UART reset count and
+sequence were not observed; this does not qualify automatic return or establish
+which reset initiated each boot. No agent return reboot or additional candidate.
+
+Probe13 is complete at the fixed RX2 transaction plus verified Android B return
+scope. No serial reader remains. Next kernel work: reusable bounded transfers
+with error propagation, then TCPC GPIO IRQ/policy and eUSB2/PHY/glue/DWC3 toward
+RNDIS. Public callbacks, ordinary tty-console use and USB remain unqualified.

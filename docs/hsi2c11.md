@@ -9,7 +9,8 @@ bootloader Start off-jig; automatic return and latest kernel_panic origin
 remain unqualified.
 
 Probe13 qualifies one two-byte BCD_DEV read instead of PID, returning0x0002.
-Owner-assisted Android return is pending. [Revision result](hsi2c11-revision-read.md).
+ADB verifies owner-assisted GrapheneOS B return, unchanged firmware and latest
+watchdog reset. [Revision result](hsi2c11-revision-read.md).
 
 
 The stock consumer stays disabled. Probe11 qualified its replacement with an

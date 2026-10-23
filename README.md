@@ -16,7 +16,8 @@ Probe12 qualifies one combined TCPC PID read at0x25/0x02, returning0x59.
 Its return required owner-assisted Fastboot Start with the jig detached;
 automatic return is unqualified. Probe13 now qualifies one two-byte BCD_DEV
 read at0x04, returning0x0002 with successful phases/reset and stable IRQ totals.
-Its owner-assisted Android return is pending.
+ADB verifies its owner-assisted return to GrapheneOS2026102101/B, with unchanged
+firmware and latest watchdog reset; the off-UART sequence was not observed.
 See `docs/hsi2c11-revision-read.md`. Next: reusable addressed transfers,
 then MAX77759/repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
