@@ -1,0 +1,50 @@
+# HSI2C11 one-shot product-ID experiment
+
+Continue the qualified USI11 adapter toward real transactions. Existing pinned
+MAX77759 driver explicitly reads TCPC_PRODUCT_ID (0x02) as one byte and knows
+PID0x59 (MAX77759) /0x79 (MAX77779). Source pin: soc/gs
+057ab18a9cc0e318538b419eafc565a7fbe1d320, tcpci_max77759.c:3592.
+
+Use a separate DEBUG_KERNEL option and dedicated internal IRQ transfer path.
+The exported normal/atomic I2C callbacks stay rejected, class0/no clients and
+no i2c-dev. Exactly one combined transaction per boot: address0x25, TX pointer
+0x02 length1 without STOP, then RX length1 with STOP. No retry, scan, manual
+recovery clocks or peripheral data/policy writes. A boot-wide atomic gate must
+survive a failed platform probe and prevent repeated pointer writes.
+
+Initialize an online CPU mask, exclude CPU8, reject empty/set-affinity errors,
+and use irq_set_affinity without retaining a stack hint. Preserve vendor FS
+address master-ID7 and unrelated bits. Require seven-bit mode and the qualified
+idle controller/FIFO/timing state before any transfer.
+
+Preload the single TX byte; request DONE/error IRQs. RX requires one byte plus
+DONE in either order. FIFO/transfer errors win over simultaneous DONE/data;
+never consume more than the one expected byte. Preserve repeated START between
+phases. Each phase has one100ms deadline; final MASTER_BUSY-clear must use the
+remaining RX deadline, with no fresh timeout. Zuma's low state1 is not generic
+Exynos7 idle0. Mask/readback under the IRQ lock, unlock, synchronize, then retire
+state; an expired phase must never admit more data access.
+
+Reset and verify the controller after the attempt. Reset/readback failure
+prevents adapter registration. Reset does not prove that an interrupted TCPC
+transaction released the physical wires; report that failure boundary honestly.
+Persistent device-managed context outlives IRQ synchronization/freeing.
+
+Implement actual-C fault/ordering tests first; retain all adapter-off checks.
+Compile changed objects with -Werror and build natively on pyrocene with verified
+persistent ccache/local jobs0. Integrate source and declarative pins before a
+coordinated RAM boot. Capture phase outcomes, delivered IRQ counts, PID, reset
+readbacks and unchanged topology/clock/pinctrl boundaries. Expected successful
+identity is0x59 or0x79; the observed silicon, not its DT node name, guides the
+subsequent TCPC driver. No Mobile NixOS/USB support claim from this experiment.
+
+Source candidate11192efbb196d375c91086f9ceb17511316f7fbd, tree
+ec314bcf938792ba6c9c109404042af782f202db passed independent review. The
+actual-header harness passes50 cases; the baseline adapter passes31, and the
+ID-enabled probe/cleanup harness passes33 with the diagnostic boundary mocked.
+Review reproduced expired-IRQ RX access and a two-read jiffies underflow; both
+have RED/GREEN regressions. Deadline arithmetic uses one clock snapshot and
+expired phases stop before MASTER_RUN or FIFO access. Masked raw TX-empty may
+accompany a real event, but cannot complete a phase alone. USI16 and topology
+41+29 construction-fault cases remain green. Native compile and real transfers
+are still pending; host tests do not prove wire recovery or IRQ routing.

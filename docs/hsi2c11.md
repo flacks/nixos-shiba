@@ -197,14 +197,13 @@ counter. The original failed record remains immutable; offline interpretation
 establishes quiet IRQ samples, while adapter count/OF identity remain missing.
 Recapture uses `/sys/bus/i2c/devices/i2c-*` and requires nine quiet counters.
 65 negative observer cases, 13 actual CLI/deadline cases and four host-fixture
-checks exercising the actual init inventory pass. The recapture
-received local artifact review; its independent reviewer was unavailable at
-model capacity. The kernel source and first-run interpretation were independently
-reviewed.
+checks exercising the actual init inventory pass. A subsequent independent review repeated the recapture host checks, verified
+packed image boundaries and found no blocker. The kernel source and first-run
+interpretation were independently reviewed.
 
 Two RAM boots, three ADB bootloader entries; no workflow flash/slot/firmware/
 snapshot writes. GrapheneOS itself performed its OTA. First return verified the
-new B cohort with kernel_panic,bug; origin unqualified. Final return pending.
+new B cohort with kernel_panic,bug; origin unqualified. Final ADB at 20:16:45 UTC verifies GrapheneOS 2026102101/B, boot-complete and unlocked, unchanged bootloader/radio, latest watchdog reset. Recovery was off-UART; the exact reset count and detach timing were not observed.
 
 Corrected image SHA256
 `00624d9db1b154d14d5ad256ae7f096dad29aa3c7d5725c7cb137fbdd43d6bbc`

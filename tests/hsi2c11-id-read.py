@@ -1,0 +1,236 @@
+"""Run the unmodified one-shot C helper against scheduled MMIO/IRQ faults."""
+from pathlib import Path
+import json
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1]).resolve()
+driver = root / "drivers/i2c/busses/i2c-exynos5.c"
+header = driver.with_name("i2c-exynos5-shiba-id.h")
+assert header.exists(), "RED: the dedicated one-shot helper does not exist"
+raw = driver.read_text()
+registers = raw[raw.index("/* Register Map */"):raw.index("enum i2c_type_exynos")]
+prefix = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <errno.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+typedef int irqreturn_t;
+#define __iomem
+#define IS_ENABLED(x) (x)
+#define CONFIG_SHIBA_HSI2C11_ID_READ 1
+#define BIT(n) (1U << (n))
+#define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31-(h))))
+#define IRQ_HANDLED 1
+#define IRQ_NONE 0
+#define msecs_to_jiffies(n) (n)
+#define time_before(a,b) ((long)((a)-(b)) < 0)
+struct device { int dummy; };
+struct completion { bool done; };
+struct exynos5_i2c { void *regs; unsigned int irq; int lock; struct device *dev; };
+typedef struct { int value; } atomic_t;
+#define ATOMIC_INIT(n) {n}
+static int atomic_cmpxchg(atomic_t *a,int old,int v){int r=a->value;if(r==old)a->value=v;return r;}
+static void atomic_set(atomic_t *a,int n){a->value=n;}
+struct cpumask { unsigned int bits; };
+static struct cpumask online={0x1ff};
+#define cpu_online_mask (&online)
+static void cpumask_copy(struct cpumask *a,const struct cpumask *b){a->bits=b->bits;}
+static void cpumask_clear_cpu(unsigned int n,struct cpumask *a){a->bits &= ~BIT(n);}
+static bool cpumask_empty(const struct cpumask *a){return !a->bits;}
+static unsigned long jiffies;
+static u32 mmio[0xc0/4];
+static struct device device;
+static struct exynos5_i2c bus={mmio,87,0,&device};
+enum scenario { NORMAL, PID79, BAD_PID, TX_TIMEOUT, RX_TIMEOUT,
+ RX_BYTE_FIRST, RX_DONE_FIRST, RX_NO_DONE, RX_NO_BYTE, ERROR_IRQ,
+ RX_OVERFLOW, TX_NOT_EMPTY, AFFINITY_FAIL, CPU8_ONLY, INITIAL_BUSY,
+ INITIAL_TENBIT, INITIAL_FIFO, INITIAL_RUN, INITIAL_IRQ, RESET_FAIL,
+ RESET_READBACK, STOP_STUCK, LATE_IRQ, RX_DEADLINE, ENABLE_READBACK,
+ INITIAL_IE, INITIAL_HS, INITIAL_MANUAL, INITIAL_TIMEOUT, RESET_CONF,
+ TX_STATE_STUCK, RX_STATE_STUCK, TICK_RACE, MASKED_TX_EMPTY, ONLY_TX_EMPTY };
+static enum scenario scenario;
+static unsigned int fault_phase, error_bits, starts, tx_writes, rx_reads;
+static unsigned int syncs, affinity_calls, resets, cases, io_calls;
+static unsigned int race_reads;
+static bool synchronized, cleaned;
+static u8 pid;
+static unsigned long observed_jiffies(void){
+ if(scenario==TICK_RACE && starts==2){
+  if(race_reads==0)jiffies+=99;
+  else if(race_reads==1)jiffies+=2;
+  race_reads++;
+ }
+ return jiffies;
+}
+static void (*scheduled_irq)(void);
+#define spin_lock(l) do { assert(*(l)==0);*(l)=1; } while(0)
+#define spin_unlock(l) do { assert(*(l)==1);*(l)=0; } while(0)
+#define spin_lock_irqsave(l,f) do { (f)=0;spin_lock(l); } while(0)
+#define spin_unlock_irqrestore(l,f) do { (void)(f);spin_unlock(l); } while(0)
+static void reinit_completion(struct completion *c){assert(!bus.lock);c->done=false;}
+static void complete(struct completion *c){assert(bus.lock);c->done=true;}
+static u32 readl(void *p){
+ unsigned int off=(unsigned char *)p-(unsigned char *)mmio;
+ assert(off<0xc0 && !(off&3));io_calls++;
+ if(off==0x20 && scenario==ENABLE_READBACK && tx_writes && !cleaned)return mmio[off/4]^0x80;
+ if(off==0x38){assert((mmio[0x30/4]>>16&0x7f)==1);rx_reads++;mmio[0x30/4]=0x01000100;return pid;}
+ assert(off!=0x34);
+ return mmio[off/4];
+}
+static void writel(u32 v,void *p){
+ unsigned int off=(unsigned char *)p-(unsigned char *)mmio;
+ assert(off<0xc0 && !(off&3) && off!=0x4c);io_calls++;
+ if(off==0x34){assert(v==2 && starts==0);tx_writes++;mmio[0x30/4]=0x01000001;}
+ if(off==0x44 && (v&BIT(31))){
+  assert(affinity_calls==1 && bus.lock && !cleaned);
+  assert((v&0xffff)==1 && !!(v&BIT(16))==!!starts);
+  assert(!!(v&BIT(17))==!!starts);
+  assert(mmio[0x70/4]==0x07a09400);
+  assert(mmio[0x04/4]==0x00010013);
+  assert(mmio[0]==(starts?0x48:0x88));
+  assert(tx_writes==1 && starts<2);starts++;
+ }
+ if(off==0x24)mmio[off/4]&=~v;else mmio[off/4]=v;
+}
+static void zuma_hsi2c_mask(struct exynos5_i2c *i){writel(0,i->regs+0x20);readl(i->regs+0x20);}
+static void exynos5_i2c_clr_pend_irq(struct exynos5_i2c *i){u32 v=readl(i->regs+0x24);writel(v,i->regs+0x24);}
+static void synchronize_irq(unsigned int irq){
+ assert(irq==87 && !bus.lock && mmio[0x20/4]==0);syncs++;synchronized=true;
+ if(scenario==LATE_IRQ && starts && scheduled_irq){scheduled_irq();scheduled_irq=NULL;}
+}
+static int irq_set_affinity(unsigned int irq,const struct cpumask *mask){
+ assert(irq==87 && mask->bits==0xff && mmio[0x20/4]==0);affinity_calls++;
+ return scenario==AFFINITY_FAIL?-EIO:0;
+}
+static int exynos5_i2c_reset(struct exynos5_i2c *i){
+ assert(i==&bus && synchronized && !bus.lock && mmio[0x20/4]==0);resets++;cleaned=true;
+ if(scenario==RESET_FAIL)return -EIO;
+ mmio[0]=scenario==RESET_READBACK?9:8;mmio[0x24/4]=0;
+ mmio[0x30/4]=0x01000100;mmio[0x44/4]=0x00030001;mmio[0x50/4]=0x00080001;
+ if(scenario==RESET_CONF)mmio[0x40/4]|=BIT(30);
+ return 0;
+}
+static void usleep_range(unsigned int lo,unsigned int hi){assert(lo<=hi);jiffies++;assert(jiffies<1000);}
+static unsigned long wait_for_completion_timeout(struct completion *,unsigned long);
+static void log_message(const char *s,...) __attribute__((format(printf,1,2)));
+static void log_message(const char *s,...){(void)s;}
+#define dev_info(d,...) log_message(__VA_ARGS__)
+#define dev_err(d,...) log_message(__VA_ARGS__)
+'''
+suffix = r'''
+static struct shiba_hsi2c_id id;
+static void deliver(u32 status,bool data){
+ if(scenario==MASKED_TX_EMPTY)status|=BIT(0);
+ if(scenario==ONLY_TX_EMPTY)status=BIT(0);
+ mmio[0x24/4]=status;mmio[0x30/4]=data?0x00010100:0x01000100;
+ if(scenario==TX_NOT_EMPTY && starts==1)mmio[0x30/4]=0x01000001;
+ mmio[0x44/4]&=~BIT(31);
+ if(scenario==STOP_STUCK && starts==2)mmio[0x50/4]|=BIT(17);
+ if((scenario==TX_STATE_STUCK && starts==1)||(scenario==RX_STATE_STUCK && starts==2))mmio[0x50/4]=(mmio[0x50/4]&~0xfU)|0xd;
+ shiba_hsi2c_id_irq(87,&id);
+}
+static void late_irq(void){deliver(BIT(7),false);}
+static unsigned long wait_for_completion_timeout(struct completion *c,unsigned long timeout){
+ assert(!bus.lock && timeout>0 && timeout<=100 && starts);
+ unsigned int phase=starts-1;
+ jiffies++;
+ if(scenario==RX_DEADLINE && phase){jiffies=id.deadline;deliver(BIT(7)|BIT(1),true);return 1;}
+ if((scenario==TX_TIMEOUT && !phase)||(scenario==RX_TIMEOUT && phase))goto timeout;
+ if(scenario==ERROR_IRQ && phase==fault_phase){deliver(BIT(7)|error_bits,!!phase);goto done;}
+ if(scenario==TX_NOT_EMPTY && !phase){deliver(BIT(7),false);goto done;}
+ if(phase){
+  if(scenario==RX_OVERFLOW){mmio[0x24/4]=BIT(7)|BIT(1);mmio[0x30/4]=0x00020100;shiba_hsi2c_id_irq(87,&id);goto done;}
+  if(scenario==RX_BYTE_FIRST||scenario==RX_NO_DONE){deliver(BIT(1),true);assert(!c->done);if(scenario==RX_NO_DONE)goto timeout;deliver(BIT(7),false);goto done;}
+  if(scenario==RX_DONE_FIRST||scenario==RX_NO_BYTE){deliver(BIT(7),false);assert(!c->done);if(scenario==RX_NO_BYTE)goto timeout;deliver(BIT(1),true);goto done;}
+  deliver(BIT(7)|BIT(1),true);
+ }else deliver(BIT(7),false);
+ done:
+ if(scenario==LATE_IRQ && phase==1)scheduled_irq=late_irq;
+ if(c->done)return timeout-1;
+ timeout:jiffies+=timeout;return 0;
+}
+static int run(enum scenario sc,unsigned int phase,unsigned int bits){
+ scenario=sc;fault_phase=phase;error_bits=bits;starts=tx_writes=rx_reads=0;
+ syncs=affinity_calls=resets=io_calls=race_reads=0;synchronized=cleaned=false;scheduled_irq=NULL;
+ jiffies=0;pid=sc==PID79?0x79:sc==BAD_PID?0xff:0x59;online.bits=sc==CPU8_ONLY?0x100:0x1ff;
+ memset(mmio,0,sizeof(mmio));memset(&id,0,sizeof(id));bus.lock=0;id.i2c=&bus;
+ mmio[0]=8;mmio[0x30/4]=0x01000100;mmio[0x40/4]=0x980110ff;
+ mmio[0x44/4]=0x000300ff;mmio[0x50/4]=0x00080001;mmio[0x70/4]=0x00a00000;
+ mmio[0x60/4]=0x01f0ff00;mmio[0x64/4]=0x030003e0;mmio[0x68/4]=0x003e0000;
+ if(sc==INITIAL_BUSY)mmio[0x50/4]|=BIT(17);
+ if(sc==INITIAL_TENBIT)mmio[0x40/4]|=BIT(30);
+ if(sc==INITIAL_FIFO)mmio[0x30/4]=0x00010100;
+ if(sc==INITIAL_RUN)mmio[0x44/4]|=BIT(31);
+ if(sc==INITIAL_IRQ)mmio[0x24/4]=BIT(7);
+ if(sc==INITIAL_IE)mmio[0x20/4]=BIT(7);
+ if(sc==INITIAL_HS)mmio[0x40/4]|=BIT(29);
+ if(sc==INITIAL_MANUAL)mmio[0x40/4]&=~BIT(31);
+ if(sc==INITIAL_TIMEOUT)mmio[0x48/4]=BIT(31);
+ atomic_set(&shiba_hsi2c_id_attempted,0);
+ int ret=shiba_hsi2c_read_pid(&id);
+ assert(!id.active && !bus.lock && mmio[0x20/4]==0);
+ assert(tx_writes<=1 && rx_reads<=1 && starts<=2);
+ if(starts)assert(resets==1 && synchronized);
+ if(sc==NORMAL||sc==PID79||sc==RX_BYTE_FIRST||sc==RX_DONE_FIRST){
+  assert(ret==0 && starts==2 && tx_writes==1 && rx_reads==1 && id.value==pid);
+  assert(id.phase_irqs[0]==1 && id.phase_irqs[1]>=1 && !id.idle_irqs);
+ }
+ unsigned int before=io_calls,aff_before=affinity_calls;
+ assert(shiba_hsi2c_id_irq(88,&id)==IRQ_NONE && io_calls==before);
+ struct shiba_hsi2c_id second={.i2c=&bus};
+ assert(shiba_hsi2c_read_pid(&second)==-EALREADY && io_calls==before && affinity_calls==aff_before);
+ cases++;return ret;
+}
+int main(void){
+ assert(run(NORMAL,0,0)==0);assert(run(PID79,0,0)==0);
+ assert(run(RX_BYTE_FIRST,0,0)==0);assert(run(RX_DONE_FIRST,0,0)==0);
+ assert(run(BAD_PID,0,0)==-ENODEV);
+ assert(run(TX_TIMEOUT,0,0)==-ETIMEDOUT && starts==1);
+ assert(run(RX_TIMEOUT,0,0)==-ETIMEDOUT && starts==2);
+ assert(run(RX_NO_DONE,0,0)==-ETIMEDOUT);assert(run(RX_NO_BYTE,0,0)==-ETIMEDOUT);
+ for(unsigned int phase=0;phase<2;phase++)for(unsigned int bit=2;bit<12;bit++){
+  if(bit==6||bit==7)continue;
+  int expected=bit==11?-ETIMEDOUT:bit==8?-EAGAIN:(bit==9||bit==10)?-ENXIO:-EIO;
+  assert(run(ERROR_IRQ,phase,BIT(bit))==expected);
+  assert(rx_reads==0 && starts==phase+1);
+ }
+ assert(run(RX_OVERFLOW,0,0)==-EIO && rx_reads==0);
+ assert(run(TX_NOT_EMPTY,0,0)==-EIO && starts==1);
+ assert(run(AFFINITY_FAIL,0,0)<0 && starts==0);assert(run(CPU8_ONLY,0,0)<0 && starts==0);
+ assert(run(INITIAL_BUSY,0,0)<0 && starts==0);assert(run(INITIAL_TENBIT,0,0)<0 && starts==0);
+ assert(run(INITIAL_FIFO,0,0)<0 && starts==0);assert(run(INITIAL_RUN,0,0)<0 && starts==0);
+ assert(run(INITIAL_IRQ,0,0)<0 && starts==0);
+ assert(run(RESET_FAIL,0,0)==-EIO);assert(run(RESET_READBACK,0,0)==-EIO);
+ assert(run(STOP_STUCK,0,0)==-ETIMEDOUT && jiffies<=102);
+ assert(run(LATE_IRQ,0,0)<0);
+ assert(run(RX_DEADLINE,0,0)==-ETIMEDOUT && rx_reads==0);
+ assert(run(ENABLE_READBACK,0,0)==-EIO && starts==0);
+ assert(run(INITIAL_IE,0,0)==-EIO && starts==0);
+ assert(run(INITIAL_HS,0,0)==-EIO && starts==0);
+ assert(run(INITIAL_MANUAL,0,0)==-EIO && starts==0);
+ assert(run(INITIAL_TIMEOUT,0,0)==-EIO && starts==0);
+ assert(run(RESET_CONF,0,0)==-EIO);
+ assert(run(TX_STATE_STUCK,0,0)==-ETIMEDOUT && starts==1);
+ assert(run(RX_STATE_STUCK,0,0)==-ETIMEDOUT && starts==2);
+ assert(run(TICK_RACE,0,0)==-ETIMEDOUT && rx_reads==0);
+ assert(run(MASKED_TX_EMPTY,0,0)==0 && rx_reads==1);
+ assert(run(ONLY_TX_EMPTY,0,0)==-EIO && starts==1 && rx_reads==0);
+ printf("%u actual-C one-shot/IRQ/FIFO/deadline/failure cases passed\n",cases);
+}
+'''
+with tempfile.TemporaryDirectory(prefix="shiba-id-read-") as d:
+    q = Path(d)
+    (q / "linux").mkdir()
+    for name in ["atomic.h", "cpumask.h", "irq.h", "jiffies.h"]:
+        (q / "linux" / name).write_text("")
+    source = prefix + registers + '\n#define jiffies observed_jiffies()\n#include "' + str(header) + '"\n#undef jiffies\n' + suffix
+    (q / "test.c").write_text(source)
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(q), str(q / "test.c"), "-o", str(q / "test")], check=True)
+    subprocess.run([str(q / "test")], check=True)

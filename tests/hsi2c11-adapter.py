@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 root = Path(sys.argv[1])
+id_integration = len(sys.argv) == 3 and sys.argv[2] == '--id-read-integration'
 raw = (root/'drivers/i2c/busses/i2c-exynos5.c').read_text()
 
 def function(name):
@@ -184,6 +185,40 @@ int main(void){
  puts("31 actual-C adapter/reset/IRQ/cleanup cases passed; callbacks perform no IO");
 }
 """
+if id_integration:
+    prefix = prefix.replace('#define CONFIG_SHIBA_HSI2C11_ADAPTER 1',
+                            '#define CONFIG_SHIBA_HSI2C11_ADAPTER 1\n#define CONFIG_SHIBA_HSI2C11_ID_READ 1')
+    prefix = prefix.replace('static struct exynos5_i2c instance;', '''static struct exynos5_i2c instance;
+struct shiba_hsi2c_id { struct exynos5_i2c *i2c; int complete; };
+static struct shiba_hsi2c_id identity;
+static unsigned int id_calls;
+static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data);
+static int shiba_hsi2c_read_pid(struct shiba_hsi2c_id *id);''')
+    old_allocator = 'assert(d==&pdev.dev&&size==sizeof(instance));(void)flags;return fault==7?NULL:&instance;'
+    new_allocator = '''assert(d==&pdev.dev);(void)flags;
+ if(size==sizeof(identity))return fault==31?NULL:&identity;
+ assert(size==sizeof(instance));return fault==7?NULL:&instance;'''
+    assert old_allocator in prefix
+    prefix = prefix.replace(old_allocator, new_allocator)
+    prefix = prefix.replace('name&&arg==&instance&&fn',
+                            'name&&arg==&identity&&fn==shiba_hsi2c_id_irq')
+    prefix += '''
+static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data){(void)irq;(void)data;assert(false);return IRQ_HANDLED;}
+static int shiba_hsi2c_read_pid(struct shiba_hsi2c_id *id){
+ assert(id==&identity&&id->i2c==&instance&&id->complete==1);
+ assert(requested&&mapped&&actions==2&&!registered&&clocks[0].enabled&&clocks[1].enabled);
+ id_calls++;return fault==32?-EIO:0;
+}
+'''
+    suffix = suffix.replace('fault<=30', 'fault<=32')
+    suffix = suffix.replace('memset(&instance,0,sizeof(instance));',
+                            'memset(&identity,0,sizeof(identity));id_calls=0;memset(&instance,0,sizeof(instance));')
+    suffix = suffix.replace('cleanup();', '''if(registered||fault==32)assert(id_calls==1);
+  if(fault==31)assert(id_calls==0&&!requested&&!registered);
+  cleanup();''')
+    suffix = suffix.replace('31 actual-C adapter/reset/IRQ/cleanup cases',
+                            '33 actual-C ID-enabled probe/reset/IRQ/cleanup cases (diagnostic boundary mocked)')
+
 body = prefix + '\n' + defines + '\n' + variant + '\nstatic const struct exynos_hsi2c_variant zuma_hsi2c_data={64,I2C_TYPE_ZUMA};\n'
 for name in functions:
     if name == 'zuma_hsi2c_mask':

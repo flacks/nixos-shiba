@@ -25,7 +25,7 @@ identity because the init used an obsolete class path; its observer also assumed
 one CPU IRQ counter. Both defects were corrected without kernel changes. That
 attempt remains accepted=false. The corrected image passed at host15.58s,
 RAM-init3.45s. No captured mainline panic/warning/reset. First return reported
-kernel_panic,bug; its origin is unqualified. Final return is pending verification.
+kernel_panic,bug; its origin is unqualified. Final ADB at 20:16:45 UTC verifies GrapheneOS 2026102101/B, boot-complete and unlocked, unchanged bootloader/radio, latest watchdog reset. Recovery was off-UART; the exact reset count and detach timing were not observed.
 See `hsi2c11.md` and the three `mainline-hsi2c11-adapter-11*` artifact folders.
 
 Probe10: `08cc18ade279`, `-shiba-hsi2c-diag1`, booted and captured two
