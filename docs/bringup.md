@@ -89,3 +89,10 @@ unlocked, with unchanged bootloader/radio and reset reason `watchdog,apc,early`
 (`sys.boot.reason=watchdog`). Capture continued after the disconnect cue;
 physical detach timing was not observed. No panic captured in the later stock
 boot segment, but this does not establish a fully observed single-reset return.
+
+
+Probe11 source candidate: `39be8cabeb44` initializes Zuma USI11/I²C behind
+an early live-DT adaptation and rejects every transfer. The first adapter test
+is prepared separately; probe10 remains the hardware-qualified baseline until
+its result is recorded. See [HSI2C11](hsi2c11.md) for exact ownership, tests and
+remaining USB dependencies.

@@ -10,7 +10,7 @@ import tempfile
 source_path=Path(sys.argv[1])
 text=source_path.read_text()
 assert text.count("static int shiba_consumer_gate(")==1
-text=text[:text.index("static int shiba_consumer_gate(")]
+text=text[:text.index("static const char * const shiba_stock_clock_names[]")]
 text="\n".join(line for line in text.splitlines() if not line.startswith("#include"))
 header="\n".join(line for line in source_path.with_name("clk-shiba-peric1-state.h").read_text().splitlines() if not line.startswith("#include"))
 fixture=json.loads((Path(__file__).parent/"fixtures/peric1-inherited-state.json").read_text())

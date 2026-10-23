@@ -1,14 +1,15 @@
-# HSI2C11: next adapter boundary
+# HSI2C11: adapter ownership
 
-The clock provider must leave the stock consumer blocked. A clock-name alias
+The stock consumer must stay blocked. Probe11 replaces it with an empty
+Zuma adapter; the hardware-qualified state remains probe10 until capture. A clock-name alias
 would select the old Exynos5 hardware model, not Zuma's modern interrupt and
 bitmap-timing layout. Start from the mainline AutoV9 variant and explicitly
 qualify the differences against pinned downstream soc/gs
 `057ab18a9cc0e318538b419eafc565a7fbe1d320`.
 
-The bootstrap provider currently requires the flat stock consumer, 0x1000
-resource and stock clock names. Update its DT gate together with the USI/I2C
-layout, after explicitly disabling child devices.
+The probe10 provider required the flat stock consumer, 0x1000 resource and
+stock clock names. Probe11 updates its gate with the USI/I2C topology and
+requires a successful early adaptation before exposing clocks.
 
 USI-v2 ownership:
 
@@ -116,3 +117,49 @@ boot-complete, unchanged bootloader/radio, latest watchdog reset. Recovery
 was off-UART; the exact reset count/sequence was not observed.
 First return had kernel_panic,bug, unattributed off-UART. Both returns
 verified unchanged GrapheneOS/firmware; two RAM boots, no persistent writes.
+
+## Probe11 candidate: controller ownership
+
+Kernel `39be8cabeb449f52f25aecb1cc4edb21cf7b886b` adds a bounded
+`SHIBA_HSI2C11_ADAPTER` experiment. Source review passed; native final build
+and hardware acceptance are recorded separately in the trial artifacts.
+No peripheral or USB support is claimed by adapter registration.
+
+- An early initcall validates the bootloader-fixed live tree, disables all six
+  original clients and their flat adapter, and creates USI `10cb00c0/20` with
+  empty I²C child `10cb0000/c0`. The resolved GIC parent/SPI659 route is checked
+  and copied. Memory/reservation fixups and signed input DT bundle remain intact.
+- OF notifiers/device registration have not begun. Successful application sets
+  a shared latch required by CCF, USI and I²C. Apply failure panics rather than
+  continuing with uncertain topology. Construction failure defers changeset
+  destruction until the device-link workqueue exists. Up to seven unapplied
+  replacement status properties can remain allocated until reboot on this
+  exceptional failure path; do not claim complete allocation cleanup.
+- Default pin binding programs the validated PERIC1 gpp21-0/1 function2,
+  pull3, drive0, power-down function3 and power-down pull0. `!PM_SLEEP` does
+  not suppress the latter pinconf writes. No GPIO value/recovery-pulse operation.
+- USI preserves OPTION on initialization and cleanup, rejects `clkreq-on`, and
+  removes even partially populated children before reset/unmap. Readback failure
+  asserts reset while clocks are still held.
+- Zuma uses downstream-style masked bitmap timing (divider62/high0xe0/hold0xf0
+  at inherited399.36MHz), CTL8, interrupt masking before and after reset, and
+  explicit readbacks before requesting IRQ. Clocks remain enabled for this
+  adapter's lifetime. Cleanup masks/synchronizes, frees IRQ, unmaps, then releases
+  clocks. Timing/reset errors propagate; an idle IRQ cannot dereference a message.
+- Adapter class0, no child nodes and no I2C_CHARDEV. Both normal/atomic transfer
+  callbacks return EOPNOTSUPP before clock/MMIO/IRQ activity; functionality0.
+  Cached stock aliases remain untouched: discover the adapter by its OF path,
+  not an assumed Linux bus number.
+
+Host verification executes actual driver functions: 31 I²C cases, 16 USI cases,
+41 topology cases, 29 construction failure points and 11 CCF gate checks.
+The existing 105 inherited-clock callback/MMIO cases remain green. Independent
+review repeated the new tests and found no blockers in the frozen commit.
+These mocks do not prove electrical timing, hardware reset defaults, IRQ delivery,
+FIFO capacity or transactions. First physical acceptance requires one adapter,
+11 initialization readbacks, USI OPTION1 preserved, two zero-count IRQ samples,
+six disabled old clients, seven blocked old controllers, inherited clocks,
+pinctrl inventory, init/heartbeat and clean watchdog handoff.
+
+The path to USB remains: adapter initialization → constrained addressed
+transactions → TCPC/repeater/USB PHY and DWC3 dependencies → gadget/RNDIS.
