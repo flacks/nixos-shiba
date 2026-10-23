@@ -8,6 +8,9 @@ unqualified. Final ADB verifies GrapheneOS 2026102101/B after owner-assisted
 bootloader Start off-jig; automatic return and latest kernel_panic origin
 remain unqualified.
 
+The next candidate reads two-byte BCD_DEV instead of PID; reviewed/native-built,
+not hardware-tested. [Revision candidate](hsi2c11-revision-read.md).
+
 
 The stock consumer stays disabled. Probe11 qualified its replacement with an
 empty Zuma adapter; probe12 extends that result for the one transaction above. A clock-name alias

@@ -44,4 +44,26 @@ partial reads with/without DONE, expiry between bytes, FIFO shrink, excess
 data after the last pop or in a later IRQ, and inconsistent level/EMPTY bits.
 The RX FIFO is re-read after every pop rather than trusting an initial burst
 count. Two RED/GREEN cases grounded the initial length change and FIFO shrink.
-Native build and hardware evidence are separate and pending.
+Native build and image checks passed; hardware evidence remains pending.
+
+Candidate record — 2026-10-23
+
+Reviewed kernel136ba1b63a904d1c992fffd91f1a7c73f027b3b0, standalonece92e08
+and fleetcc836b24 are integrated/pushed. Source, package and observer reviews
+found no blockers. Independent checks add10 actual-header cases,78 observer
+rejections and40 accepted split-IRQ/count placements; the main observer suite
+has99 rejections/21 CLI cases. Host checks do not prove RX2 wire behavior.
+
+All84 requested settings survive normalization. Four objects pass-Werror;
+full native pyrocene build passes in483.349s, persistent/var/cache/ccache and
+local jobs0. Standalone/fleet resolve the same derivation:
+`/nix/store/9hpayg9vpwbbmi1i9aph33l52fdvi993-pixel8-kernel-bootstrap-7.3-rc7.drv`.
+Output: `/nix/store/s9iz2wl27rf92prqjdj9s6k41jz1s8s3-pixel8-kernel-bootstrap-7.3-rc7`.
+
+RAM image5730304B, SHA256
+`e837fad430c9a9f8d54267189ee672c51e3ec152902f2eb4633628249754cb39`.
+AOSP unpack and independent raw-header/extent/load-range, LZ4, CPIO/ELF/config
+checks pass; stock DT bundle unchanged. No probe13 boot issued. Android
+preparation verifies GrapheneOS2026102101/B; fresh physical readiness and final
+image/session review precede entry. Manual Fastboot Start return remains the
+plan. Artifacts: `~/Sources/linux/pixel8-shiba/artifacts/mainline-hsi2c11-revision-read-13/`.
