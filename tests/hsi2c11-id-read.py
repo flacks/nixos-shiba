@@ -28,6 +28,9 @@ typedef int irqreturn_t;
 #define IS_ENABLED(x) (x)
 #define CONFIG_SHIBA_HSI2C11_ID_READ 1
 #define CONFIG_SHIBA_HSI2C11_REV_READ REVISION_MODE
+#define I2C_M_RD 1
+struct i2c_msg { u16 addr,flags,len;u8 *buf; };
+static inline void might_sleep(void){}
 enum { expected_len=REVISION_MODE?2:1, expected_reg=REVISION_MODE?4:2 };
 #define BIT(n) (1U << (n))
 #define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31-(h))))
@@ -139,8 +142,8 @@ static void usleep_range(unsigned int lo,unsigned int hi){assert(lo<=hi);jiffies
 static unsigned long wait_for_completion_timeout(struct completion *,unsigned long);
 static void log_message(const char *s,...) __attribute__((format(printf,1,2)));
 static void log_message(const char *s,...){(void)s;}
-#define dev_info(d,...) log_message(__VA_ARGS__)
-#define dev_err(d,...) log_message(__VA_ARGS__)
+#define dev_info(d,...) do{(void)(d);log_message(__VA_ARGS__);}while(0)
+#define dev_err(d,...) do{(void)(d);log_message(__VA_ARGS__);}while(0)
 '''
 suffix = r'''
 static struct shiba_hsi2c_id id;
@@ -163,7 +166,7 @@ static unsigned long wait_for_completion_timeout(struct completion *c,unsigned l
  assert(!bus.lock && timeout>0 && timeout<=100 && starts);
  unsigned int phase=starts-1;
  jiffies++;
- if(scenario==RX_DEADLINE && phase){jiffies=id.deadline;deliver(BIT(7)|BIT(1),true);return 1;}
+ if(scenario==RX_DEADLINE && phase){jiffies=id.xfer.deadline;deliver(BIT(7)|BIT(1),true);return 1;}
  if((scenario==TX_TIMEOUT && !phase)||(scenario==RX_TIMEOUT && phase))goto timeout;
  if(scenario==ERROR_IRQ && phase==fault_phase){deliver(BIT(7)|error_bits,!!phase);goto done;}
  if(scenario==TX_NOT_EMPTY && !phase){deliver(BIT(7),false);goto done;}
@@ -191,7 +194,7 @@ static int run(enum scenario sc,unsigned int phase,unsigned int bits){
  syncs=affinity_calls=resets=io_calls=race_reads=0;synchronized=cleaned=false;scheduled_irq=NULL;
  jiffies=0;pid=sc==PID79?0x79:sc==BAD_PID?0xff:0x59;online.bits=sc==CPU8_ONLY?0x100:0x1ff;
  payload=REVISION_MODE?(sc==REV_ZERO?0:sc==REV_FFFF?0xffff:0x3412):pid;
- memset(mmio,0,sizeof(mmio));memset(&id,0,sizeof(id));bus.lock=0;id.i2c=&bus;
+ memset(mmio,0,sizeof(mmio));memset(&id,0,sizeof(id));bus.lock=0;id.xfer.i2c=&bus;
  mmio[0]=8;mmio[0x30/4]=0x01000100;mmio[0x40/4]=0x980110ff;
  mmio[0x44/4]=0x000300ff;mmio[0x50/4]=0x00080001;mmio[0x70/4]=0x00a00000;
  mmio[0x60/4]=0x01f0ff00;mmio[0x64/4]=0x030003e0;mmio[0x68/4]=0x003e0000;
@@ -206,18 +209,18 @@ static int run(enum scenario sc,unsigned int phase,unsigned int bits){
  if(sc==INITIAL_TIMEOUT)mmio[0x48/4]=BIT(31);
  atomic_set(&shiba_hsi2c_id_attempted,0);
  int ret=shiba_hsi2c_read_identity(&id);
- assert(!id.active && !bus.lock && mmio[0x20/4]==0);
+ assert(!id.xfer.active && !bus.lock && mmio[0x20/4]==0);
  assert(tx_writes<=1 && rx_reads<=expected_len && starts<=2);
  if(starts)assert(resets==1 && synchronized);
  if(sc==NORMAL||sc==PID79||sc==RX_BYTE_FIRST||sc==RX_DONE_FIRST||
     sc==REV_ZERO||sc==REV_FFFF||sc==RX_HIGH_BITS||sc==RX_SPLIT_BEFORE_DONE||
     sc==RX_DONE_BEFORE_SPLIT||sc==RX_DONE_BETWEEN||sc==RX_EMPTY_IRQ){
   assert(ret==0 && starts==2 && tx_writes==1 && rx_reads==expected_len && id.value==payload);
-  assert(id.phase_irqs[0]==1 && id.phase_irqs[1]>=1 && !id.idle_irqs);
+  assert(id.xfer.phases[0].irqs==1 && id.xfer.phases[1].irqs>=1 && !id.xfer.idle_irqs);
  }
  unsigned int before=io_calls,aff_before=affinity_calls;
  assert(shiba_hsi2c_id_irq(88,&id)==IRQ_NONE && io_calls==before);
- struct shiba_hsi2c_id second={.i2c=&bus};
+ struct shiba_hsi2c_id second={.xfer={.i2c=&bus}};
  assert(shiba_hsi2c_read_identity(&second)==-EALREADY && io_calls==before && affinity_calls==aff_before);
  cases++;return ret;
 }

@@ -189,7 +189,7 @@ if id_integration:
     prefix = prefix.replace('#define CONFIG_SHIBA_HSI2C11_ADAPTER 1',
                             '#define CONFIG_SHIBA_HSI2C11_ADAPTER 1\n#define CONFIG_SHIBA_HSI2C11_ID_READ 1')
     prefix = prefix.replace('static struct exynos5_i2c instance;', '''static struct exynos5_i2c instance;
-struct shiba_hsi2c_id { struct exynos5_i2c *i2c; int complete; };
+struct shiba_hsi2c_id { struct { struct exynos5_i2c *i2c; int complete; } xfer; };
 static struct shiba_hsi2c_id identity;
 static unsigned int id_calls;
 static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data);
@@ -205,7 +205,7 @@ static int shiba_hsi2c_read_identity(struct shiba_hsi2c_id *id);''')
     prefix += '''
 static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data){(void)irq;(void)data;assert(false);return IRQ_HANDLED;}
 static int shiba_hsi2c_read_identity(struct shiba_hsi2c_id *id){
- assert(id==&identity&&id->i2c==&instance&&id->complete==1);
+ assert(id==&identity&&id->xfer.i2c==&instance&&id->xfer.complete==1);
  assert(requested&&mapped&&actions==2&&!registered&&clocks[0].enabled&&clocks[1].enabled);
  id_calls++;return fault==32?-EIO:0;
 }
