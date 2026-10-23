@@ -48,3 +48,24 @@ TCPC/role/switch/power behavior. GPIO ALERT gpa8-3 is separate from SBU gpa7-5.
 
 Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-hsi2c11-streamed-tx-15/`.
 Prior source audit: `mainline-hsi2c11-bounded-xfer-14/tcpc-parity-audit.md`.
+
+## Native qualification — 2026-10-23 UTC
+
+Reviewed source `aa97a8d403dddc932d06b0aa4a462f617a393e07`, package code pin094c0b1, fleet9044e834;
+both resolve the same kernel derivation. Release `7.3.0-rc7-shiba-txstream1`.
+Four native AArch64 objects pass-Werror; all84 requested settings survive and
+strict/full normalized configs agree. Full pyrocene build:482.745s,
+persistent /var/cache/ccache, localjobs0. Independent provenance review matches
+the exact source NAR, config, compiler/cache profile and output objects/Image.
+
+Raw ARM64 Image:6993928 bytes, SHA256
+`aacc508a1b1afb858c5adcc9bee86a729501bae0f962658a7129aec41f25d0f0`. This stage built no Android boot image and issued no
+phone boot or32-byte peripheral write. Larger TX remains host-model coverage;
+the wire baseline remains probe14 fixed RX2. Public transfers/clients stay gated.
+
+Adapter/regmap source findings are in adapter-regmap-boundary-audit.md beside
+the native artifacts. Qualify that boundary before TCPC client binding.
+
+FIFO trigger remains1 from the qualified identity path; pinned downstream
+uses a length-based trigger capped at8. Streamed wire timing and IRQ latency/
+headroom remain unqualified. Measure that boundary before enabling clients.

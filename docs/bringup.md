@@ -10,7 +10,7 @@ source/package/image/session/runtime reviews pass. ADB verifies GrapheneOS
 outside the capture; failing kernel and cause are unqualified.
 See [hsi2c11-bounded-transfers.md](hsi2c11-bounded-transfers.md).
 
-Streamed TX32 now has actual-C host coverage; public callbacks and all clients
+Streamed TX32 now passes actual-C host and native strict/full checks; public callbacks and all clients
 remain gated. Larger writes still need wire proof. See
 [hsi2c11-streamed-tx.md](hsi2c11-streamed-tx.md) for FIFO/error/completion bounds.
 
@@ -34,7 +34,7 @@ firmware unchanged, latest watchdog reset; off-UART recovery unobserved. See
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; public transfers reject and clients stay disabled | Native streamed-TX qualification, matching adapter quirks/regmap, then TCPC; see hsi2c11-streamed-tx.md |
+| PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; public transfers reject and clients stay disabled | Matching adapter quirks/regmap, then TCPC; see hsi2c11-streamed-tx.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
