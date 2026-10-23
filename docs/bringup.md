@@ -7,9 +7,9 @@ GrapheneOS 2026102101/B after owner-assisted bootloader Start off-jig. Repeated
 off-jig restarts preceded that return; latest reset reason kernel_panic is
 unattributed, and automatic return remains unqualified.
 
-Probe13 candidate136ba1b63a90 replaces PID mode with one two-byte BCD_DEV read
-at0x04. Source/package/observer reviews, strict native compilation, full native
-build and image checks pass; hardware RX2 remains pending. See
+Probe13 kernel136ba1b63a90 qualifies one two-byte BCD_DEV read at0x04,
+returning0x0002 with valid phases/reset and stable delivered IRQ totals. All
+retained inventory guards pass. Owner-assisted Android return remains pending. See
 [hsi2c11-revision-read.md](hsi2c11-revision-read.md). Public transfers still reject.
 
 

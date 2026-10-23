@@ -1,5 +1,9 @@
 # HSI2C11 two-byte revision read
 
+Current: probe13 accepts one RX2 transaction returning0x0002, with successful
+phases/reset, stable delivered IRQ totals and retained inventory. Owner-assisted
+Android return is pending; public callbacks and USB remain unqualified.
+
 Extend the qualified PID path with exactly one combined register0x04 read of
 2 bytes at address0x25. Pinned downstream soc/gs057ab18a9cc0e318538b419eafc565a7fbe1d320
 uses max77759_read16(TCPC_BCD_DEV) at tcpci_max77759.c:3586; mainline tcpci.h
@@ -67,3 +71,34 @@ checks pass; stock DT bundle unchanged. No probe13 boot issued. Android
 preparation verifies GrapheneOS2026102101/B; fresh physical readiness and final
 image/session review precede entry. Manual Fastboot Start return remains the
 plan. Artifacts: `~/Sources/linux/pixel8-shiba/artifacts/mainline-hsi2c11-revision-read-13/`.
+
+
+Hardware result — 2026-10-23 22:09:35 UTC
+
+The fixed address0x25/reg0x04 combined read returns revision0x0002, exactly two
+bytes. TX one IRQ/status80/DONE1/data0; RX one IRQ/status82/DONE1/data2.
+Final valid1/result0/reset0/idle0. Stable LinuxIRQ87/GICv3hwirq691(SPI659)
+vectors[2,0,0,0,0,0,0,0,0] equal delivered phase totals and excludeCPU8.
+All11 reset readbacks, USICON0/OPTION1, six disabled clients, seven blocked
+controllers, both inherited clocks,13 pinctrl/56 banks/ranges, watchdog feed,
+RAM init and heartbeat pass. Accepted at host15.898s/inituptime3.48s.
+
+This qualifies this one RX2 transaction. The value equals the pinned downstream
+MAX77759_DEVICE_ID_A1 threshold2; enabling policy/quirks still requires driver
+work. Public transfers, TCPC GPIO IRQ/policy, electrical timing/recovery, USB
+and Mobile NixOS stage1 remain unqualified. The known initial-console warning
+remains; ordinary tty-console use is not established. No panic, WARNING/BUG
+splat or subsequent reset occurs in the short captured mainline window.
+Watchdog expiry and Android recovery were not captured.
+
+Exactly one ADB bootloader entry (command timed out; no repeat) and one RAM
+boot (exit0). Initial read-only preboot gate returned nonzero with no query
+records; subsequent exact Fastboot gates and fresh APC correlation passed.
+No candidate retry or UART-setting change. Collector closed before disconnect
+cue; root FD audit finds no remaining UART reader, serialTX0/errors[]. Private
+window45058B SHA256
+`219ca7f2a76408fdce92a75f5e0fac733b5cb2787bb0f21f7c30d2e2e5017df2`,0600.
+Physical detach timing was not observed. Owner-assisted Fastboot Start return
+is pending; no agent return reboot/flash/slot/firmware/calibration/eUICC writes.
+
+Independent runtime review reproduces acceptance and source/log ordering. Fixed RX2/readback scope only; hardware split arrivals, electrical timing and recovery are not established by this window. Android return pending.

@@ -8,8 +8,8 @@ unqualified. Final ADB verifies GrapheneOS 2026102101/B after owner-assisted
 bootloader Start off-jig; automatic return and latest kernel_panic origin
 remain unqualified.
 
-The next candidate reads two-byte BCD_DEV instead of PID; reviewed/native-built,
-not hardware-tested. [Revision candidate](hsi2c11-revision-read.md).
+Probe13 qualifies one two-byte BCD_DEV read instead of PID, returning0x0002.
+Owner-assisted Android return is pending. [Revision result](hsi2c11-revision-read.md).
 
 
 The stock consumer stays disabled. Probe11 qualified its replacement with an
