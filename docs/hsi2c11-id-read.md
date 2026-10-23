@@ -128,3 +128,12 @@ is verified. No agent return reboot or additional candidate boot was issued.
 
 Next tests should explicitly plan owner-assisted Fastboot Start recovery until
 automatic return is explained. No additional kernel boot is queued.
+
+Retained crash evidence: the newest SYSTEM_LAST_KMSG entry (17:25:40 EDT)
+identifies stock 6.1.177-android14-11-gce3dfc2513b1, isPrevious=true and
+TRUNCATED. Independent review finds stock-associated panic metadata with PC/LR
+__list_add_valid, but no useful caller. Repeated PANIC metadata is not a crash
+count; do_idle is a different CPU's trace, and Mali text is not causal proof.
+This does not identify every off-UART restart or link the fault to the PID
+probe. Private retained logs and retained-crash-review.json are in the sibling
+mainline-hsi2c11-id-read-12-recovery directory. No further device actions.
