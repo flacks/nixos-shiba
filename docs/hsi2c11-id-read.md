@@ -48,9 +48,9 @@ expired phases stop before MASTER_RUN or FIFO access. Masked raw TX-empty may
 accompany a real event, but cannot complete a phase alone. USI16 and topology
 41+29 construction-fault cases remain green. Host tests do not prove wire recovery or IRQ routing.
 
-Native build and image — ready, hardware pending
+Pre-boot build/image record — hardware result follows below
 
-All83 requested settings survive normalization. Four objects compile with
+All 83 requested settings survive normalization. Four objects compile with
 -Werror on pyrocene; full Image build passes in623.1s, with persistent
 /var/cache/ccache and local jobs0. Strict/full normalized configs match.
 Fleet and standalone reproduce `/nix/store/y21qr56lcp8alsgd7gxrbr03frjchn72-pixel8-kernel-bootstrap-7.3-rc7.drv`.
@@ -67,3 +67,34 @@ Owner screen owns ttyUSB0; coordinate its closure and fresh physical readiness
 before starting the private sole-reader capture.35s host stop/45s owner fallback;
 no agent return reboot. All result artifacts live under
 `~/Sources/linux/pixel8-shiba/artifacts/mainline-hsi2c11-id-read-12/`.
+
+Hardware result — 2026-10-23 21:11:13 UTC
+
+The one fixed combined transaction succeeds on Shiba: address0x25/reg0x02
+returns PID0x59, consistent with downstream MAX77759. TX completes with one IRQ
+(status00000080, DONE1/data0); RX with one IRQ(status00000082, DONE1/data1).
+Final result0/reset0/idleIRQ0, byte valid. Stable LinuxIRQ87/GICv3hwirq691
+(SPI659) vectors[2,0,0,0,0,0,0,0,0] match phase counts and exclude CPU8.
+All 11 post-reset readbacks, USI CON0/OPTION1, six disabled clients, seven blocked
+controllers, both inherited clocks, 13 pinctrl/56 banks/ranges, watchdog feed,
+RAM init and heartbeat remain accepted. Host capture 15.923s / init uptime 3.47s;
+no panic, WARNING/BUG splat or subsequent reset in the captured mainline window. This short capture
+did not observe watchdog expiry or the subsequent Android recovery.
+The initial-console warning is present in both probe11 and probe12.
+The kernel reports unable to open an initial console; RAM init and /dev/kmsg
+output succeed. Ordinary tty-console operation remains unqualified.
+
+One ADB entry timed out after its sole submission; exact fastboot gates passed
+and the one RAM boot returned exit0. Collector closed before disconnect cue;
+no remaining UART FD, no serial bytes written. Raw window 45027B, SHA256
+`f8d6dd33ba45efab6288b37ae7d78b5b94d72f4cb9d9c6afa7044e4656d84d3f`, mode0600.
+Owner reports jig detached and awaiting GrapheneOS. Final Android return is
+pending ADB verification; physical detach timing was not observed. No agent
+return reboot, flash, slot or firmware/calibration/eUICC writes. Independent
+runtime review reproduced acceptance without claim blockers at this scope.
+
+This qualifies one addressed one-byte transaction and IRQ delivery, not generic
+I2C callbacks, multi-byte/block messages, TCPC interrupt routing/policy, USB,
+charging or PM. Exported callbacks still reject. Next: bounded multi-byte
+identity/revision reads and a reusable error-propagating transfer path, then
+TCPC/repeater/PHY/DWC3 toward RNDIS.

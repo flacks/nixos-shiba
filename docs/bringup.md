@@ -1,9 +1,9 @@
 # Driver work
 
-Probe12 candidate is built and host-validated, hardware pending: one fixed
-TCPC product-ID transaction through the qualified USI11 adapter. See
-[hsi2c11-id-read.md](hsi2c11-id-read.md). The accepted hardware state remains
-probe11 adapter initialization; no USB or transfer claim from host checks.
+Probe12 hardware accepts one TCPC PID read: 0x59 at address 0x25/register 0x02, one TX and one
+RX IRQ, reset/readbacks pass. See [hsi2c11-id-read.md](hsi2c11-id-read.md).
+Generic transfers, TCPC policy and USB remain unqualified. Owner is returning
+to GrapheneOS off-jig; final Android ADB verification is pending.
 
 
 | Area | Current evidence | Next |
@@ -12,7 +12,7 @@ probe11 adapter initialization; no USB or transfer claim from host checks.
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | USI11 adapter initialization/readbacks/quiet IRQ samples qualified; six clients disabled, all transfers rejected; seven old buses blocked | Constrained addressed transfers; see hsi2c11.md |
+| PERIC1/I2C | One combined TCPC PID read (0x59), TX/RX IRQ delivery and reset/readbacks qualified; public transfers reject, six clients disabled, seven old buses blocked | Multi-byte identity/revision reads and reusable transport; see hsi2c11-id-read.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
@@ -30,7 +30,7 @@ First actual RAM boot established driver initialization but missed sysfs adapter
 identity because the init used an obsolete class path; its observer also assumed
 one CPU IRQ counter. Both defects were corrected without kernel changes. That
 attempt remains accepted=false. The corrected image passed at host15.58s,
-RAM-init3.45s. No captured mainline panic/warning/reset. First return reported
+RAM-init3.45s. No captured mainline panic, WARNING/BUG splat or subsequent reset. First return reported
 kernel_panic,bug; its origin is unqualified. Final ADB at 20:16:45 UTC verifies GrapheneOS 2026102101/B, boot-complete and unlocked, unchanged bootloader/radio, latest watchdog reset. Recovery was off-UART; the exact reset count and detach timing were not observed.
 See `hsi2c11.md` and the three `mainline-hsi2c11-adapter-11*` artifact folders.
 

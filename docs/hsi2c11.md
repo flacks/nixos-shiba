@@ -1,7 +1,14 @@
 # HSI2C11: adapter ownership
 
-The stock consumer stays disabled. Probe11 qualifies its replacement with an
-empty Zuma adapter; transactions and IRQ delivery remain unqualified. A clock-name alias
+Probe12 now qualifies one combined address0x25/reg0x02 read returning PID0x59,
+with one TX/one RX IRQ and successful reset. [Detailed result](hsi2c11-id-read.md).
+This supersedes older transfer/IRQ-unqualified status below for that exact
+transaction; exported callbacks, other message shapes and peripherals remain
+unqualified. Final Android return is awaiting ADB verification.
+
+
+The stock consumer stays disabled. Probe11 qualified its replacement with an
+empty Zuma adapter; probe12 extends that result for the one transaction above. A clock-name alias
 would select the old Exynos5 hardware model, not Zuma's modern interrupt and
 bitmap-timing layout. Start from the mainline AutoV9 variant and explicitly
 qualify the differences against pinned downstream soc/gs
@@ -73,7 +80,7 @@ propagate clock/timing initialization failures and guard idle interrupts.
 
 Kernel `08cc18ade279` (`-shiba-hsi2c-diag1`) produced two identical samples
 at 652/856 ms. Raw collector capture passed the complete observer, including
-all 13 pinctrl providers/56 banks/ranges, both CCF clocks and eight blocked
+all 13 pinctrl providers / 56 banks/ranges, both CCF clocks and eight blocked
 HSI2C consumers. No I2C/USB adapter registered.
 
 | Register | Both samples |
@@ -177,9 +184,9 @@ Two samples of GICv3 SPI659 (hwirq691, Linux IRQ87) have nine zero counters.
 This proves quiet samples, not delivered IRQs or electrical bus timing.
 
 Six old clients are disabled; seven other old controllers remain blocked.
-All 13 pinctrl providers/56 banks/ranges, inherited399.36MHz/66.624MHz CCF
+All 13 pinctrl providers / 56 banks/ranges, inherited399.36MHz/66.624MHz CCF
 outputs, bounded watchdog feed, init and heartbeat pass. Accepted at host15.58s,
-RAM-init3.45s. No captured mainline warning/panic/reset. Native pyrocene build
+RAM-init3.45s. No captured mainline panic, WARNING/BUG splat or subsequent reset. Native pyrocene build
 9m49s, 82 config settings and strict -Werror object checks passed.
 
 Initial capture stopped before RAM boot when a staged GrapheneOS OTA selected
