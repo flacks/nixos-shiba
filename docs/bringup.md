@@ -5,8 +5,14 @@ for the same pointer04/RX2 operation: revision0002, result/reset0, idle IRQ0,
 one TX and one RX IRQ with stable nine-CPU totals. The remaining inventory
 guards pass. Larger TX1..16/RX1..64 shapes remain host-model coverage only;
 public transfers and all clients stay gated. Native build and independent
-source/package/image/session/runtime reviews pass. Android return is pending.
+source/package/image/session/runtime reviews pass. ADB verifies GrapheneOS
+2026102101/B returned with unchanged firmware. Latest kernel_panic,bug was
+outside the capture; failing kernel and cause are unqualified.
 See [hsi2c11-bounded-transfers.md](hsi2c11-bounded-transfers.md).
+
+Streamed TX32 now has actual-C host coverage; public callbacks and all clients
+remain gated. Larger writes still need wire proof. See
+[hsi2c11-streamed-tx.md](hsi2c11-streamed-tx.md) for FIFO/error/completion bounds.
 
 Probe12 hardware accepts one TCPC PID read: 0x59 at address 0x25/register 0x02, one TX and one
 RX IRQ, reset/readbacks pass. See [hsi2c11-id-read.md](hsi2c11-id-read.md).
@@ -28,7 +34,7 @@ firmware unchanged, latest watchdog reset; off-UART recovery unobserved. See
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | PID0x59/revision0x0002 read; extracted engine replays fixed RX2 with valid IRQ/reset; public transfers reject, six clients disabled, seven old buses blocked | Streamed TX beyond16, matching adapter quirks/regmap and client integration; see hsi2c11-bounded-transfers.md |
+| PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; public transfers reject and clients stay disabled | Native streamed-TX qualification, matching adapter quirks/regmap, then TCPC; see hsi2c11-streamed-tx.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |

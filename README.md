@@ -22,7 +22,10 @@ See `docs/hsi2c11-revision-read.md`. Probe14 now replays that exact transaction
 through the extracted message engine, with matching revision, IRQ and reset
 results. Other supported message shapes have host-model coverage only;
 public callbacks and clients remain gated. See
-`docs/hsi2c11-bounded-transfers.md`. Next: streamed writes, adapter/regmap
+`docs/hsi2c11-bounded-transfers.md`. Its owner-assisted GrapheneOS B return is
+verified; latest kernel_panic,bug is outside the captured window and unattributed.
+Streamed TX32 has host coverage; larger writes remain unqualified on hardware.
+See `docs/hsi2c11-streamed-tx.md`. Next: native qualification, adapter/regmap
 integration, then MAX77759/repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.

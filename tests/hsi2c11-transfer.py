@@ -39,8 +39,13 @@ static unsigned int starts,tx_count,rx_count,resets,affinity_calls,syncs;
 static struct i2c_msg *expected_msgs;
 static unsigned int expected_num;
 enum fault { NONE, RESET_TIMEOUT, NACK, PRELOAD_FULL, PRELOAD_LOST,
- PRELOAD_DEADLINE, READ_TIMEOUT, REENTER, FINAL_FULL };
+ PRELOAD_DEADLINE, READ_TIMEOUT, REENTER, FINAL_FULL, MID_REFILL_NACK, STREAM_STATUS,
+ STREAM_FIFO, STREAM_DEADLINE, STREAM_ENABLE_STUCK, STREAM_NO_DONE, STREAM_FULL,
+ EARLY_STATUS, STREAM_LATE_DONE, STREAM_DUP_AE };
 static enum fault fault;
+static u32 stream_status,stream_fifo;
+static unsigned int stream_after,refill_leave;
+static bool drain_during_refill;
 static void (*on_sync)(void),(*on_reset)(void);
 struct cpumask { unsigned int bits; };
 static struct cpumask online={0x1ff};
@@ -57,6 +62,7 @@ static inline void reinit_completion(struct completion *c){assert(!bus.lock);c->
 static inline void complete(struct completion *c){assert(bus.lock);c->done=true;}
 static inline u32 readl(void *p){
  unsigned int off=(unsigned char *)p-(unsigned char *)mmio;assert(off<0xc0&&!(off&3));io_calls++;
+ if(off==0x24&&fault==STREAM_LATE_DONE&&tx_count==32)mmio[0x30/4]=0x01000100;
  if(off==0x30&&mmio[0]==0x88&&!starts){
   if(fault==PRELOAD_FULL&&tx_count+1==expected_msgs[0].len)return mmio[off/4]|BIT(7);
   if(fault==PRELOAD_LOST&&tx_count)return mmio[off/4]-1;
@@ -72,10 +78,17 @@ static inline void writel(u32 v,void *p){
  unsigned int off=(unsigned char *)p-(unsigned char *)mmio;assert(off<0xc0&&!(off&3)&&off!=0x4c);io_calls++;
  if(off==0x34){
   unsigned int level=mmio[0x30/4]&0x7f;assert(level<16&&!(mmio[0x30/4]&BIT(7)));
-  assert(v==expected_msgs[starts].buf[tx_count++]);level++;
-  mmio[0x30/4]=0x01000000|level|(level==16?0x80:0);
+  unsigned int index=mmio[0x44/4]&BIT(31)?starts-1:starts;
+  assert(v==expected_msgs[index].buf[tx_count++]);level++;
+  if(drain_during_refill&&(mmio[0x44/4]&BIT(31)))level--;
+  mmio[0x30/4]=0x01000000|level|(level==16?0x80:0)|(level?0:0x100);
   if(fault==FINAL_FULL&&tx_count==expected_msgs[0].len)mmio[0x30/4]|=BIT(7);
   if(fault==PRELOAD_DEADLINE&&tx_count==1)jiffies+=100;
+  if(fault==MID_REFILL_NACK&&tx_count==17)mmio[0x24/4]|=BIT(9);
+  if(fault==STREAM_STATUS&&tx_count==stream_after)mmio[0x24/4]|=stream_status;
+  if(fault==STREAM_FIFO&&tx_count==stream_after)mmio[0x30/4]=stream_fifo;
+  if(fault==STREAM_DEADLINE&&tx_count==stream_after)jiffies+=100;
+  if(fault==STREAM_LATE_DONE&&tx_count==32)mmio[0x24/4]|=BIT(7);
  }
  if(off==0x44&&(v&BIT(31))){
   struct i2c_msg *msg=&expected_msgs[starts];assert(bus.lock&&starts<expected_num&&affinity_calls==1);
@@ -83,7 +96,12 @@ static inline void writel(u32 v,void *p){
   assert(!!(v&BIT(17))==(starts==expected_num-1));starts++;
   assert(((mmio[0x70/4]>>10)&0x3ff)==msg->addr);
   assert((mmio[0x70/4]&0xfff00000)==0x07a00000);
+  if(!(msg->flags&I2C_M_RD)){
+   assert(tx_count==(msg->len<16?msg->len:16));
+   assert(!!(mmio[0x20/4]&BIT(0))==(msg->len>16));
+  }
  }
+ if(off==0x20&&fault==STREAM_ENABLE_STUCK&&starts&&v&&!(v&BIT(0)))return;
  if(off==0x24)mmio[off/4]&=~v;else mmio[off/4]=v;
 }
 static inline void zuma_hsi2c_mask(struct exynos5_i2c *i){writel(0,i->regs+0x20);readl(i->regs+0x20);}
@@ -112,6 +130,33 @@ static inline unsigned long wait_for_completion_timeout(struct completion *c,uns
   mmio[0x24/4]=BIT(1);mmio[0x30/4]=0x00010100;zuma_hsi2c_xfer_irq(87,running);assert(!c->done);
   jiffies+=timeout;on_sync=late_irq;return 0;
  }
+ if(!(msg->flags&I2C_M_RD)){
+  while(tx_count<msg->len){
+   assert(mmio[0x20/4]&BIT(0));
+   assert((mmio[0x30/4]&0x7f)>0);
+   mmio[0x30/4]=0x01000000|refill_leave|(refill_leave?0:0x100);mmio[0x24/4]=BIT(0);
+   if(fault==EARLY_STATUS)mmio[0x24/4]|=stream_status;
+   if(fault==STREAM_FULL)mmio[0x30/4]=stream_fifo;
+   unsigned int before=tx_count;zuma_hsi2c_xfer_irq(87,running);
+   if(fault==MID_REFILL_NACK){assert(c->done&&tx_count==17);return timeout-1;}
+   if(fault==STREAM_STATUS||fault==STREAM_FIFO||fault==STREAM_DEADLINE){
+    assert(c->done&&tx_count==stream_after);return timeout-1;
+   }
+   if(fault==EARLY_STATUS){assert(c->done&&tx_count==16);return timeout-1;}
+   if(fault==STREAM_ENABLE_STUCK){assert(c->done&&tx_count==32);return timeout-1;}
+   if(fault==STREAM_LATE_DONE){assert(c->done&&tx_count==32);return timeout-1;}
+   if(fault==STREAM_FULL){
+    assert(tx_count==16);if(c->done)return 1;jiffies++;continue;
+   }
+   assert(tx_count>before&&!c->done);jiffies++;
+  }
+  assert(!(mmio[0x20/4]&BIT(0)));
+  if(fault==STREAM_DUP_AE){
+   unsigned int before=tx_count;mmio[0x24/4]=BIT(0);mmio[0x30/4]=0x01000100;
+   zuma_hsi2c_xfer_irq(87,running);assert(!c->done&&tx_count==before&&!(mmio[0x20/4]&BIT(0)));
+  }
+  if(fault==STREAM_NO_DONE){jiffies+=timeout;on_sync=late_irq;return 0;}
+ }
  do{
   unsigned int count=remaining>16?16:remaining;remaining-=count;
   mmio[0x24/4]=(!remaining?BIT(7):0)|(count?BIT(1):0);
@@ -124,6 +169,7 @@ static inline unsigned long wait_for_completion_timeout(struct completion *c,uns
 static void prepare(struct zuma_hsi2c_xfer *x,struct i2c_msg *msgs,unsigned int num){
  running=x;memset(mmio,0,sizeof(mmio));bus.lock=0;fault=NONE;on_sync=on_reset=NULL;
  jiffies=starts=tx_count=rx_count=resets=affinity_calls=syncs=0;expected_msgs=msgs;expected_num=num;
+ stream_status=stream_fifo=refill_leave=0;stream_after=17;drain_during_refill=false;
  mmio[0]=8;mmio[0x30/4]=0x01000100;mmio[0x40/4]=0x980110ff;mmio[0x44/4]=0x300ff;
  mmio[0x50/4]=0x80001;mmio[0x60/4]=0x01f0ff00;mmio[0x64/4]=0x030003e0;mmio[0x68/4]=0x003e0000;
  mmio[0x70/4]=0x00a00000;
@@ -149,7 +195,7 @@ int main(void){
   msgs[n].buf=NULL;assert(zuma_hsi2c_transfer(&x,msgs,2)==-EINVAL);msgs[n]=saved;
   msgs[n].len=0;assert(zuma_hsi2c_transfer(&x,msgs,2)==-EINVAL);msgs[n]=saved;
   msgs[n].len=65;assert(zuma_hsi2c_transfer(&x,msgs,2)==-EOPNOTSUPP);msgs[n]=saved;
-  if(!n){msgs[n].len=17;assert(zuma_hsi2c_transfer(&x,msgs,2)==-EOPNOTSUPP);msgs[n]=saved;}
+  if(!n){msgs[n].len=33;assert(zuma_hsi2c_transfer(&x,msgs,2)==-EOPNOTSUPP);msgs[n]=saved;}
   for(unsigned int bit=1;bit<16;bit++){
    msgs[n].flags|=1U<<bit;assert(zuma_hsi2c_transfer(&x,msgs,2)==-EOPNOTSUPP);msgs[n]=saved;
   }
@@ -174,9 +220,24 @@ int main(void){
  unsigned int before=io_calls;
  assert(zuma_hsi2c_transfer(&x,msgs,2)==-EIO&&io_calls==before);
  puts("reset errno and permanent poison passed");
- u8 tx[16],rx[66];for(unsigned int i=0;i<16;i++)tx[i]=i*7;
+ u8 tx[32],rx[66];for(unsigned int i=0;i<32;i++)tx[i]=i*7;
+ struct i2c_msg pd_write={0x25,0,32,tx};setup(&x,&pd_write,1);
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==0&&tx_count==32&&starts==1);
+ assert(x.phases[0].irqs==2&&x.phases[0].done);retired(&x);
+ puts("32-byte TCPC write streams through the bounded FIFO and waits for DONE");
+ setup(&x,&pd_write,1);fault=STREAM_LATE_DONE;
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==0&&tx_count==32&&x.phases[0].done);retired(&x);
+ puts("Live DONE checks current FIFO after the completion event");
+ setup(&x,&pd_write,1);fault=MID_REFILL_NACK;
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-ENXIO&&tx_count==17);
+ assert(x.phases[0].status&BIT(9));retired(&x);
+ prepare(&x,&pd_write,1);assert(zuma_hsi2c_transfer(&x,&pd_write,1)==0&&tx_count==32);retired(&x);
+ puts("NACK arriving during refill stops further payload writes and propagates");
+ setup(&x,&pd_write,1);fault=STREAM_STATUS;stream_status=BIT(1);
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-EIO&&tx_count==17);retired(&x);
+ puts("Unexpected live status stops refill without further payload writes");
  unsigned int shapes=0;
- for(unsigned int len=1;len<=16;len++){
+ for(unsigned int len=1;len<=32;len++){
   struct i2c_msg msg={0x3e,0,len,tx};setup(&x,&msg,1);
   assert(zuma_hsi2c_transfer(&x,&msg,1)==0&&starts==1&&tx_count==len&&resets==1);retired(&x);shapes++;
  }
@@ -187,13 +248,62 @@ int main(void){
   for(unsigned int i=0;i<len;i++)assert(rx[i+1]==((i*17+0x12)&0xff));
   shapes++;
  }
- unsigned int tx_lengths[]={1,2,15,16},rx_lengths[]={1,2,15,16,17,32,63,64};
- for(unsigned int t=0;t<4;t++)for(unsigned int r=0;r<8;r++){
+ unsigned int tx_lengths[]={1,2,15,16,17,30,31,32},rx_lengths[]={1,2,15,16,17,32,63,64};
+ for(unsigned int t=0;t<8;t++)for(unsigned int r=0;r<8;r++){
   struct i2c_msg pair[2]={{0x08,0,tx_lengths[t],tx},{0x08,I2C_M_RD,rx_lengths[r],rx+1}};
   memset(rx,0xa5,sizeof(rx));prepare(&x,pair,2);
   assert(zuma_hsi2c_transfer(&x,pair,2)==0&&starts==2&&tx_count==tx_lengths[t]&&rx_count==rx_lengths[r]);
   retired(&x);assert(rx[0]==0xa5&&rx[rx_lengths[r]+1]==0xa5);shapes++;
  }
+ unsigned int stream_shapes=0;
+ for(unsigned int len=17;len<=32;len++)for(unsigned int keep=0;keep<2;keep++){
+  for(unsigned int drain=0;drain<2;drain++){
+   struct i2c_msg msg={0x25,0,len,tx};setup(&x,&msg,1);
+   refill_leave=keep;drain_during_refill=drain;
+   assert(zuma_hsi2c_transfer(&x,&msg,1)==0&&tx_count==len&&x.phases[0].done);
+   assert(x.phases[0].irqs>=2&&resets==1);retired(&x);stream_shapes++;
+  }
+ }
+ struct {u32 status;int error;} stream_faults[]={
+  {BIT(2),-EIO},{BIT(3),-EIO},{BIT(4),-EIO},{BIT(5),-EIO},
+  {BIT(8),-EAGAIN},{BIT(9),-ENXIO},{BIT(10),-ENXIO},{BIT(11),-ETIMEDOUT},
+  {BIT(1),-EIO},{BIT(6),-EIO},{BIT(12),-EIO},{BIT(31),-EIO},
+  {BIT(7),-EIO},
+ };
+ unsigned int error_cases=0;
+ for(unsigned int i=0;i<sizeof(stream_faults)/sizeof(stream_faults[0]);i++){
+  for(unsigned int done=0;done<2;done++){
+   for(unsigned int early=0;early<2;early++){
+    setup(&x,&pd_write,1);fault=early?EARLY_STATUS:STREAM_STATUS;
+    stream_status=stream_faults[i].status|(done?BIT(7):0);
+    int result=zuma_hsi2c_transfer(&x,&pd_write,1);
+    if(result!=stream_faults[i].error)fprintf(stderr,"status %x early %u done %u result %d expected %d\n",stream_status,early,done,result,stream_faults[i].error);
+    assert(result==stream_faults[i].error);
+    assert(tx_count==(early?16:17)&&resets==1&&!x.poisoned);retired(&x);error_cases++;
+   }
+  }
+ }
+ setup(&x,&pd_write,1);fault=STREAM_STATUS;stream_after=32;stream_status=BIT(9)|BIT(7);
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-ENXIO&&tx_count==32);retired(&x);
+ u32 bad_fifo[]={0x01000011,0x01000101,0x01000000,0x01000081,0x00010001};
+ for(unsigned int i=0;i<sizeof(bad_fifo)/sizeof(bad_fifo[0]);i++){
+  setup(&x,&pd_write,1);fault=STREAM_FIFO;stream_fifo=bad_fifo[i];
+  assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-EIO&&tx_count==17);retired(&x);
+ }
+ setup(&x,&pd_write,1);fault=STREAM_DEADLINE;
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-ETIMEDOUT&&tx_count==17);retired(&x);
+ setup(&x,&pd_write,1);fault=STREAM_ENABLE_STUCK;
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-EIO&&tx_count==32);retired(&x);
+ setup(&x,&pd_write,1);fault=STREAM_NO_DONE;
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-ETIMEDOUT&&tx_count==32);retired(&x);
+ before=tx_count;late_irq();assert(tx_count==before&&x.poisoned);retired(&x);
+ setup(&x,&pd_write,1);fault=STREAM_DUP_AE;
+ assert(zuma_hsi2c_transfer(&x,&pd_write,1)==0&&tx_count==32&&x.phases[0].irqs==3);retired(&x);
+ for(unsigned int full=0;full<2;full++){
+  setup(&x,&pd_write,1);fault=STREAM_FULL;stream_fifo=0x01000010|(full?0x80:0);
+  assert(zuma_hsi2c_transfer(&x,&pd_write,1)==-ETIMEDOUT&&tx_count==16);retired(&x);
+ }
+ printf("%u stream drain schedules, %u early/mid status faults and FIFO/deadline/mask/no-DONE stalls passed\n",stream_shapes,error_cases);
  struct i2c_msg pair[2]={{0x25,0,16,tx},{0x25,I2C_M_RD,64,rx+1}};
  for(enum fault f=PRELOAD_FULL;f<=PRELOAD_DEADLINE;f++){
   setup(&x,pair,2);fault=f;int expected=f==PRELOAD_DEADLINE?-ETIMEDOUT:-EIO;

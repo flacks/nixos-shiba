@@ -1,5 +1,8 @@
 # Bounded Zuma transfer engine
 
+This records the probe14 TX16 extraction and its fixed RX2 qualification.
+Current streamed TX32 work is in [hsi2c11-streamed-tx.md](hsi2c11-streamed-tx.md).
+
 Factor the qualified PID/revision IRQ path into a transport accepting kernel
 i2c_msg vectors. This removes the identity-specific buffer/length assumptions
 before TCPC/regmap integration. The current diagnostic still sends only one
@@ -92,8 +95,13 @@ gate ran before Fastboot appeared and wrote no OEM query records; later
 enumeration and all exact gates passed. One RAM boot returned exit0. Collector
 closed before the disconnect cue, serialTX0/errors[], raw files0600, root FD
 audits empty after closure. All-zero ioctl counters do not prove link quality.
-Android return is pending; the owner is performing Fastboot Start with the
-jig detached. No agent return reboot or flash/slot/firmware writes.
+ADB at23:07:14UTC verifies GrapheneOS2026102101/B returned, bootcomplete1 and
+unlocked, with unchanged bootloader/radio. The owner reports booted/unlocked
+and jig connected after off-jig return instructions. Latest reset reason is
+kernel_panic / kernel_panic,bug, outside the captured mainline window; the
+failing kernel and cause are unqualified. Off-UART sequence unobserved;
+automatic return remains unqualified. No agent return reboot or flash/slot/
+firmware writes.
 
 This qualifies only the fixed RX2 operation through the extracted engine.
 Larger messages, split arrivals, arbitrary clients and electrical timing remain
