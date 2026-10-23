@@ -46,5 +46,24 @@ Review reproduced expired-IRQ RX access and a two-read jiffies underflow; both
 have RED/GREEN regressions. Deadline arithmetic uses one clock snapshot and
 expired phases stop before MASTER_RUN or FIFO access. Masked raw TX-empty may
 accompany a real event, but cannot complete a phase alone. USI16 and topology
-41+29 construction-fault cases remain green. Native compile and real transfers
-are still pending; host tests do not prove wire recovery or IRQ routing.
+41+29 construction-fault cases remain green. Host tests do not prove wire recovery or IRQ routing.
+
+Native build and image — ready, hardware pending
+
+All83 requested settings survive normalization. Four objects compile with
+-Werror on pyrocene; full Image build passes in623.1s, with persistent
+/var/cache/ccache and local jobs0. Strict/full normalized configs match.
+Fleet and standalone reproduce `/nix/store/y21qr56lcp8alsgd7gxrbr03frjchn72-pixel8-kernel-bootstrap-7.3-rc7.drv`.
+Output: `/nix/store/axmif3p4qcc4id8yjbvkaw28j4080vma-pixel8-kernel-bootstrap-7.3-rc7`.
+RAM-only image5730304bytes, SHA256
+`2151651f8da3b1a22fb0077150bb967829e271b07b53fd3513342697e0bd683d` passes AOSP unpack and independent raw-header,
+extent/address, LZ4, CPIO/ELF/config checks. Unchanged stock SoC DT bundle.
+Observer86 negative cases/21 actual CLI cases and315 additional independent
+checks pass; required incomplete ID records cannot accept. Source, package and
+helper reviews passed. Final image/session review is separate.
+
+No probe12 boot issued. Exact GrapheneOS2026102101/B was verified over ADB.
+Owner screen owns ttyUSB0; coordinate its closure and fresh physical readiness
+before starting the private sole-reader capture.35s host stop/45s owner fallback;
+no agent return reboot. All result artifacts live under
+`~/Sources/linux/pixel8-shiba/artifacts/mainline-hsi2c11-id-read-12/`.

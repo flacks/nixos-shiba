@@ -1,5 +1,11 @@
 # Driver work
 
+Probe12 candidate is built and host-validated, hardware pending: one fixed
+TCPC product-ID transaction through the qualified USI11 adapter. See
+[hsi2c11-id-read.md](hsi2c11-id-read.md). The accepted hardware state remains
+probe11 adapter initialization; no USB or transfer claim from host checks.
+
+
 | Area | Current evidence | Next |
 | --- | --- | --- |
 | Core | Nine CPUs, PSCI, GICv3, timer and RAM init through 132s | Longer driver probes |
