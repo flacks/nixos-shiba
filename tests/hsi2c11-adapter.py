@@ -193,7 +193,7 @@ struct shiba_hsi2c_id { struct exynos5_i2c *i2c; int complete; };
 static struct shiba_hsi2c_id identity;
 static unsigned int id_calls;
 static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data);
-static int shiba_hsi2c_read_pid(struct shiba_hsi2c_id *id);''')
+static int shiba_hsi2c_read_identity(struct shiba_hsi2c_id *id);''')
     old_allocator = 'assert(d==&pdev.dev&&size==sizeof(instance));(void)flags;return fault==7?NULL:&instance;'
     new_allocator = '''assert(d==&pdev.dev);(void)flags;
  if(size==sizeof(identity))return fault==31?NULL:&identity;
@@ -204,7 +204,7 @@ static int shiba_hsi2c_read_pid(struct shiba_hsi2c_id *id);''')
                             'name&&arg==&identity&&fn==shiba_hsi2c_id_irq')
     prefix += '''
 static irqreturn_t shiba_hsi2c_id_irq(int irq,void *data){(void)irq;(void)data;assert(false);return IRQ_HANDLED;}
-static int shiba_hsi2c_read_pid(struct shiba_hsi2c_id *id){
+static int shiba_hsi2c_read_identity(struct shiba_hsi2c_id *id){
  assert(id==&identity&&id->i2c==&instance&&id->complete==1);
  assert(requested&&mapped&&actions==2&&!registered&&clocks[0].enabled&&clocks[1].enabled);
  id_calls++;return fault==32?-EIO:0;

@@ -12,7 +12,12 @@ Probe11 qualifies USI11/I²C controller initialization: one empty adapter,
 eleven expected readbacks, preserved USI OPTION and two quiet IRQ samples
 across nine CPUs. Six stock clients remain disabled and both transfer callbacks
 reject every request. Seven other I²C controllers remain blocked at clock lookup.
-Next: constrained addressed transfers, then MAX77759/repeater/PHY/DWC3 and
+Probe12 qualifies one combined TCPC PID read at0x25/0x02, returning0x59.
+Its return required owner-assisted Fastboot Start with the jig detached;
+automatic return is unqualified. The next candidate replaces the PID read
+with one two-byte BCD_DEV revision read at0x04; it has not booted yet.
+See `docs/hsi2c11-revision-read.md`. Next: reusable addressed transfers,
+then MAX77759/repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 

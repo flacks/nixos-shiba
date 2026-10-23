@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 root = Path(sys.argv[1]).resolve()
+revision = "--revision" in sys.argv[2:]
 driver = root / "drivers/i2c/busses/i2c-exynos5.c"
 header = driver.with_name("i2c-exynos5-shiba-id.h")
 assert header.exists(), "RED: the dedicated one-shot helper does not exist"
@@ -20,11 +21,14 @@ prefix = r'''
 #include <string.h>
 #include <errno.h>
 typedef uint32_t u32;
+typedef uint16_t u16;
 typedef uint8_t u8;
 typedef int irqreturn_t;
 #define __iomem
 #define IS_ENABLED(x) (x)
 #define CONFIG_SHIBA_HSI2C11_ID_READ 1
+#define CONFIG_SHIBA_HSI2C11_REV_READ REVISION_MODE
+enum { expected_len=REVISION_MODE?2:1, expected_reg=REVISION_MODE?4:2 };
 #define BIT(n) (1U << (n))
 #define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31-(h))))
 #define IRQ_HANDLED 1
@@ -54,13 +58,18 @@ enum scenario { NORMAL, PID79, BAD_PID, TX_TIMEOUT, RX_TIMEOUT,
  INITIAL_TENBIT, INITIAL_FIFO, INITIAL_RUN, INITIAL_IRQ, RESET_FAIL,
  RESET_READBACK, STOP_STUCK, LATE_IRQ, RX_DEADLINE, ENABLE_READBACK,
  INITIAL_IE, INITIAL_HS, INITIAL_MANUAL, INITIAL_TIMEOUT, RESET_CONF,
- TX_STATE_STUCK, RX_STATE_STUCK, TICK_RACE, MASKED_TX_EMPTY, ONLY_TX_EMPTY };
+ TX_STATE_STUCK, RX_STATE_STUCK, TICK_RACE, MASKED_TX_EMPTY, ONLY_TX_EMPTY,
+ RX_FIFO_SHRINK, REV_ZERO, REV_FFFF, RX_HIGH_BITS, RX_SPLIT_BEFORE_DONE,
+ RX_DONE_BEFORE_SPLIT, RX_DONE_BETWEEN, RX_PARTIAL, RX_PARTIAL_DONE,
+ RX_POP_DEADLINE, RX_EXCESS_AFTER_POP, RX_EXCESS_LATER, RX_EMPTY_MISMATCH,
+ RX_LEVEL_MISMATCH, RX_EMPTY_IRQ, RX_ZERO_STATUS };
 static enum scenario scenario;
 static unsigned int fault_phase, error_bits, starts, tx_writes, rx_reads;
 static unsigned int syncs, affinity_calls, resets, cases, io_calls;
 static unsigned int race_reads;
 static bool synchronized, cleaned;
 static u8 pid;
+static u16 payload;
 static unsigned long observed_jiffies(void){
  if(scenario==TICK_RACE && starts==2){
   if(race_reads==0)jiffies+=99;
@@ -80,17 +89,26 @@ static u32 readl(void *p){
  unsigned int off=(unsigned char *)p-(unsigned char *)mmio;
  assert(off<0xc0 && !(off&3));io_calls++;
  if(off==0x20 && scenario==ENABLE_READBACK && tx_writes && !cleaned)return mmio[off/4]^0x80;
- if(off==0x38){assert((mmio[0x30/4]>>16&0x7f)==1);rx_reads++;mmio[0x30/4]=0x01000100;return pid;}
+ if(off==0x38){
+  u32 count=mmio[0x30/4]>>16&0x7f;assert(count && rx_reads<expected_len);
+  u32 value=(payload>>(rx_reads*8))&0xff;rx_reads++;count--;
+  mmio[0x30/4]=(count?count<<16:0x01000000)|0x100;
+  if(scenario==RX_FIFO_SHRINK && rx_reads==1)mmio[0x30/4]=0x01000100;
+  if(scenario==RX_POP_DEADLINE && rx_reads==1)jiffies+=100;
+  if(scenario==RX_EXCESS_AFTER_POP && rx_reads==expected_len)mmio[0x30/4]=0x00010100;
+  if(scenario==RX_HIGH_BITS)value|=0xa5ffff00;
+  return value;
+ }
  assert(off!=0x34);
  return mmio[off/4];
 }
 static void writel(u32 v,void *p){
  unsigned int off=(unsigned char *)p-(unsigned char *)mmio;
  assert(off<0xc0 && !(off&3) && off!=0x4c);io_calls++;
- if(off==0x34){assert(v==2 && starts==0);tx_writes++;mmio[0x30/4]=0x01000001;}
+ if(off==0x34){assert(v==expected_reg && starts==0);tx_writes++;mmio[0x30/4]=0x01000001;}
  if(off==0x44 && (v&BIT(31))){
   assert(affinity_calls==1 && bus.lock && !cleaned);
-  assert((v&0xffff)==1 && !!(v&BIT(16))==!!starts);
+  assert((v&0xffff)==(starts?expected_len:1) && !!(v&BIT(16))==!!starts);
   assert(!!(v&BIT(17))==!!starts);
   assert(mmio[0x70/4]==0x07a09400);
   assert(mmio[0x04/4]==0x00010013);
@@ -126,15 +144,19 @@ static void log_message(const char *s,...){(void)s;}
 '''
 suffix = r'''
 static struct shiba_hsi2c_id id;
-static void deliver(u32 status,bool data){
+static void deliver(u32 status,unsigned int count){
  if(scenario==MASKED_TX_EMPTY)status|=BIT(0);
  if(scenario==ONLY_TX_EMPTY)status=BIT(0);
- mmio[0x24/4]=status;mmio[0x30/4]=data?0x00010100:0x01000100;
+ mmio[0x24/4]=status;mmio[0x30/4]=(count?count<<16:0x01000000)|0x100;
  if(scenario==TX_NOT_EMPTY && starts==1)mmio[0x30/4]=0x01000001;
  mmio[0x44/4]&=~BIT(31);
  if(scenario==STOP_STUCK && starts==2)mmio[0x50/4]|=BIT(17);
  if((scenario==TX_STATE_STUCK && starts==1)||(scenario==RX_STATE_STUCK && starts==2))mmio[0x50/4]=(mmio[0x50/4]&~0xfU)|0xd;
+ if(starts==2 && scenario==RX_EMPTY_MISMATCH)mmio[0x30/4]|=BIT(24);
+ if(starts==2 && scenario==RX_LEVEL_MISMATCH)mmio[0x30/4]&=~BIT(24);
+ unsigned int before=io_calls;
  shiba_hsi2c_id_irq(87,&id);
+ assert(io_calls-before<=12);
 }
 static void late_irq(void){deliver(BIT(7),false);}
 static unsigned long wait_for_completion_timeout(struct completion *c,unsigned long timeout){
@@ -146,10 +168,18 @@ static unsigned long wait_for_completion_timeout(struct completion *c,unsigned l
  if(scenario==ERROR_IRQ && phase==fault_phase){deliver(BIT(7)|error_bits,!!phase);goto done;}
  if(scenario==TX_NOT_EMPTY && !phase){deliver(BIT(7),false);goto done;}
  if(phase){
-  if(scenario==RX_OVERFLOW){mmio[0x24/4]=BIT(7)|BIT(1);mmio[0x30/4]=0x00020100;shiba_hsi2c_id_irq(87,&id);goto done;}
-  if(scenario==RX_BYTE_FIRST||scenario==RX_NO_DONE){deliver(BIT(1),true);assert(!c->done);if(scenario==RX_NO_DONE)goto timeout;deliver(BIT(7),false);goto done;}
-  if(scenario==RX_DONE_FIRST||scenario==RX_NO_BYTE){deliver(BIT(7),false);assert(!c->done);if(scenario==RX_NO_BYTE)goto timeout;deliver(BIT(1),true);goto done;}
-  deliver(BIT(7)|BIT(1),true);
+  if(scenario==RX_OVERFLOW){deliver(BIT(7)|BIT(1),expected_len+1);goto done;}
+  if(scenario==RX_BYTE_FIRST||scenario==RX_NO_DONE){deliver(BIT(1),scenario==RX_NO_DONE?expected_len:1);assert(!c->done);if(scenario==RX_NO_DONE)goto timeout;deliver(BIT(7),expected_len-1);goto done;}
+  if(scenario==RX_DONE_FIRST||scenario==RX_NO_BYTE){deliver(BIT(7),0);assert(!c->done);if(scenario==RX_NO_BYTE)goto timeout;deliver(BIT(1),expected_len);goto done;}
+  if(scenario==RX_SPLIT_BEFORE_DONE){deliver(BIT(1),1);assert(!c->done);deliver(BIT(1),1);assert(!c->done);deliver(BIT(7),0);goto done;}
+  if(scenario==RX_DONE_BEFORE_SPLIT){deliver(BIT(7),0);assert(!c->done);deliver(BIT(1),1);assert(!c->done);deliver(BIT(1),1);goto done;}
+  if(scenario==RX_DONE_BETWEEN){deliver(BIT(1),1);assert(!c->done);deliver(BIT(7),0);assert(!c->done);deliver(BIT(1),1);goto done;}
+  if(scenario==RX_PARTIAL||scenario==RX_PARTIAL_DONE){deliver(BIT(1)|(scenario==RX_PARTIAL_DONE?BIT(7):0),1);assert(!c->done);goto timeout;}
+  if(scenario==RX_EXCESS_LATER){deliver(BIT(1),expected_len);assert(!c->done);deliver(BIT(7)|BIT(1),1);goto done;}
+  if(scenario==RX_LEVEL_MISMATCH){deliver(BIT(7),0);goto done;}
+  if(scenario==RX_ZERO_STATUS){deliver(0,expected_len);goto done;}
+  if(scenario==RX_EMPTY_IRQ){deliver(BIT(6),0);assert(!c->done);}
+  deliver(BIT(7)|BIT(1),expected_len);
  }else deliver(BIT(7),false);
  done:
  if(scenario==LATE_IRQ && phase==1)scheduled_irq=late_irq;
@@ -160,6 +190,7 @@ static int run(enum scenario sc,unsigned int phase,unsigned int bits){
  scenario=sc;fault_phase=phase;error_bits=bits;starts=tx_writes=rx_reads=0;
  syncs=affinity_calls=resets=io_calls=race_reads=0;synchronized=cleaned=false;scheduled_irq=NULL;
  jiffies=0;pid=sc==PID79?0x79:sc==BAD_PID?0xff:0x59;online.bits=sc==CPU8_ONLY?0x100:0x1ff;
+ payload=REVISION_MODE?(sc==REV_ZERO?0:sc==REV_FFFF?0xffff:0x3412):pid;
  memset(mmio,0,sizeof(mmio));memset(&id,0,sizeof(id));bus.lock=0;id.i2c=&bus;
  mmio[0]=8;mmio[0x30/4]=0x01000100;mmio[0x40/4]=0x980110ff;
  mmio[0x44/4]=0x000300ff;mmio[0x50/4]=0x00080001;mmio[0x70/4]=0x00a00000;
@@ -174,24 +205,26 @@ static int run(enum scenario sc,unsigned int phase,unsigned int bits){
  if(sc==INITIAL_MANUAL)mmio[0x40/4]&=~BIT(31);
  if(sc==INITIAL_TIMEOUT)mmio[0x48/4]=BIT(31);
  atomic_set(&shiba_hsi2c_id_attempted,0);
- int ret=shiba_hsi2c_read_pid(&id);
+ int ret=shiba_hsi2c_read_identity(&id);
  assert(!id.active && !bus.lock && mmio[0x20/4]==0);
- assert(tx_writes<=1 && rx_reads<=1 && starts<=2);
+ assert(tx_writes<=1 && rx_reads<=expected_len && starts<=2);
  if(starts)assert(resets==1 && synchronized);
- if(sc==NORMAL||sc==PID79||sc==RX_BYTE_FIRST||sc==RX_DONE_FIRST){
-  assert(ret==0 && starts==2 && tx_writes==1 && rx_reads==1 && id.value==pid);
+ if(sc==NORMAL||sc==PID79||sc==RX_BYTE_FIRST||sc==RX_DONE_FIRST||
+    sc==REV_ZERO||sc==REV_FFFF||sc==RX_HIGH_BITS||sc==RX_SPLIT_BEFORE_DONE||
+    sc==RX_DONE_BEFORE_SPLIT||sc==RX_DONE_BETWEEN||sc==RX_EMPTY_IRQ){
+  assert(ret==0 && starts==2 && tx_writes==1 && rx_reads==expected_len && id.value==payload);
   assert(id.phase_irqs[0]==1 && id.phase_irqs[1]>=1 && !id.idle_irqs);
  }
  unsigned int before=io_calls,aff_before=affinity_calls;
  assert(shiba_hsi2c_id_irq(88,&id)==IRQ_NONE && io_calls==before);
  struct shiba_hsi2c_id second={.i2c=&bus};
- assert(shiba_hsi2c_read_pid(&second)==-EALREADY && io_calls==before && affinity_calls==aff_before);
+ assert(shiba_hsi2c_read_identity(&second)==-EALREADY && io_calls==before && affinity_calls==aff_before);
  cases++;return ret;
 }
 int main(void){
- assert(run(NORMAL,0,0)==0);assert(run(PID79,0,0)==0);
+ assert(run(NORMAL,0,0)==0);
+ if(!REVISION_MODE){assert(run(PID79,0,0)==0);assert(run(BAD_PID,0,0)==-ENODEV);}
  assert(run(RX_BYTE_FIRST,0,0)==0);assert(run(RX_DONE_FIRST,0,0)==0);
- assert(run(BAD_PID,0,0)==-ENODEV);
  assert(run(TX_TIMEOUT,0,0)==-ETIMEDOUT && starts==1);
  assert(run(RX_TIMEOUT,0,0)==-ETIMEDOUT && starts==2);
  assert(run(RX_NO_DONE,0,0)==-ETIMEDOUT);assert(run(RX_NO_BYTE,0,0)==-ETIMEDOUT);
@@ -220,9 +253,25 @@ int main(void){
  assert(run(TX_STATE_STUCK,0,0)==-ETIMEDOUT && starts==1);
  assert(run(RX_STATE_STUCK,0,0)==-ETIMEDOUT && starts==2);
  assert(run(TICK_RACE,0,0)==-ETIMEDOUT && rx_reads==0);
- assert(run(MASKED_TX_EMPTY,0,0)==0 && rx_reads==1);
+ assert(run(MASKED_TX_EMPTY,0,0)==0 && rx_reads==expected_len);
  assert(run(ONLY_TX_EMPTY,0,0)==-EIO && starts==1 && rx_reads==0);
- printf("%u actual-C one-shot/IRQ/FIFO/deadline/failure cases passed\n",cases);
+ assert(run(RX_HIGH_BITS,0,0)==0);
+ assert(run(RX_EXCESS_AFTER_POP,0,0)==-EIO && rx_reads==expected_len);
+ assert(run(RX_EXCESS_LATER,0,0)==-EIO && rx_reads==expected_len);
+ assert(run(RX_EMPTY_MISMATCH,0,0)==-EIO && rx_reads==0);
+ assert(run(RX_LEVEL_MISMATCH,0,0)==-EIO && rx_reads==0);
+ assert(run(RX_ZERO_STATUS,0,0)==-EIO && rx_reads==0);
+ assert(run(RX_EMPTY_IRQ,0,0)==0);
+ if(REVISION_MODE){
+  assert(run(REV_ZERO,0,0)==0);assert(run(REV_FFFF,0,0)==0);
+  assert(run(RX_FIFO_SHRINK,0,0)==-ETIMEDOUT && rx_reads==1);
+  assert(run(RX_SPLIT_BEFORE_DONE,0,0)==0);assert(run(RX_DONE_BEFORE_SPLIT,0,0)==0);
+  assert(run(RX_DONE_BETWEEN,0,0)==0);
+  assert(run(RX_PARTIAL,0,0)==-ETIMEDOUT && rx_reads==1);
+  assert(run(RX_PARTIAL_DONE,0,0)==-ETIMEDOUT && rx_reads==1);
+  assert(run(RX_POP_DEADLINE,0,0)==-ETIMEDOUT && rx_reads==1);
+ }
+ printf("%u actual-C %s one-shot/IRQ/FIFO/deadline/failure cases passed\n",cases,REVISION_MODE?"revision":"PID");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="shiba-id-read-") as d:
@@ -230,7 +279,7 @@ with tempfile.TemporaryDirectory(prefix="shiba-id-read-") as d:
     (q / "linux").mkdir()
     for name in ["atomic.h", "cpumask.h", "irq.h", "jiffies.h"]:
         (q / "linux" / name).write_text("")
-    source = prefix + registers + '\n#define jiffies observed_jiffies()\n#include "' + str(header) + '"\n#undef jiffies\n' + suffix
+    source = f"#define REVISION_MODE {int(revision)}\n" + prefix + registers + '\n#define jiffies observed_jiffies()\n#include "' + str(header) + '"\n#undef jiffies\n' + suffix
     (q / "test.c").write_text(source)
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(q), str(q / "test.c"), "-o", str(q / "test")], check=True)
-    subprocess.run([str(q / "test")], check=True)
+    subprocess.run([str(q / "test")], check=True, timeout=5)

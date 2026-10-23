@@ -1,0 +1,47 @@
+# HSI2C11 two-byte revision read
+
+Extend the qualified PID path with exactly one combined register0x04 read of
+2 bytes at address0x25. Pinned downstream soc/gs057ab18a9cc0e318538b419eafc565a7fbe1d320
+uses max77759_read16(TCPC_BCD_DEV) at tcpci_max77759.c:3586; mainline tcpci.h
+places that register at0x04. Downstream A1 threshold is2, so revision0 must not
+be rejected as an invented invalid value. Observe the value; enable no policy.
+
+Keep the qualified one-byte PID mode under the existing ID_READ option.
+An additional default-off REV_READ option selects the two-byte profile instead:
+only one combined transaction per kernel boot, not PID plus revision. Public
+callbacks reject; clients/i2c-dev remain absent. Existing one-shot latch,
+preflight, affinity, phase deadline, INIT/STOP settling and reset gates remain.
+
+Share a bounded RX path for lengths1/2. Validate FIFO level/empty consistency
+and remaining length before each drain. Check the deadline before each RX pop;
+assemble little endian from masked8-bit values. Drain only available bytes,
+return to IRQ wait when empty, require all expected bytes plus DONE in either
+order, and reject excess data even after the final expected byte. Errors win
+before data access. The monotonic received count bounds each IRQ's work.
+
+Implementation order: extend the actual-C harness with a revision profile and
+observe RED; add minimal shared1/2-byte RX support; cover split arrivals,
+DONE ordering, partial timeout, deadline between bytes and overflow; retain the
+PID cases and adapter-off/integration checks. Exact source review precedes
+canonical integration/private push and Nix pinning. Native pyrocene only,
+verified persistent ccache/local jobs0, strict object compile/full build and
+independent image checks precede owner coordination.
+
+Next hardware image changes only this diagnostic/config/release. Observer must
+require TX length1, RX length2, two valid bytes and matching stable IRQ totals,
+plus all prior topology/provider/pinctrl/init guards. Revision validity means
+transport completion, not a silicon policy decision. Fresh physical readiness,
+35s host stop/45s owner fallback. Plan owner-assisted Fastboot entry and Start
+with jig detached for return, then verify exact Android cohort over ADB.
+No flash, slot, firmware, calibration/eUICC writes or agent return reboot.
+
+Host implementation: 64 actual-header revision cases and 57 PID cases pass.
+The original 50 PID cases remain, with seven additional FIFO/status checks.
+31 adapter-off cases and 33 ID-enabled integration cases pass; the latter
+mock the diagnostic boundary. The revision tests exercise asymmetric bytes,
+zero/ffff transport values, high MMIO bits, all three split-DONE orderings,
+partial reads with/without DONE, expiry between bytes, FIFO shrink, excess
+data after the last pop or in a later IRQ, and inconsistent level/EMPTY bits.
+The RX FIFO is re-read after every pop rather than trusting an initial burst
+count. Two RED/GREEN cases grounded the initial length change and FIFO shrink.
+Native build and hardware evidence are separate and pending.
