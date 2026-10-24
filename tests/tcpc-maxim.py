@@ -26,6 +26,9 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define GENMASK(h,l) (((~0U) << (l)) & (~0U >> (31-(h))))
 #define dev_err(...) ((void)0)
+#define dev_err_ratelimited(...) ((void)error_reports++)
+struct mutex {int initialized;};
+static inline void mutex_init(struct mutex *m){m->initialized=1;}
 #define container_of(ptr,type,member) ((type *)((char *)(ptr)-__builtin_offsetof(type,member)))
 struct tcpci {}; struct tcpci_data { void *regmap; };
 enum typec_cc_status { TYPEC_CC_RD };
@@ -73,7 +76,9 @@ static void tcpm_port_clean(struct tcpm_port *p) { (void)p;notify(); }
 static void tcpm_cc_change(struct tcpm_port *p) { (void)p;notify(); }
 static void tcpm_pd_hard_reset(struct tcpm_port *p) { (void)p;notify(); }
 static bool tcpm_port_is_toggling(struct tcpm_port *p) { (void)p;return false; }
-static bool max_contaminant_is_contaminant(struct max_tcpci_chip *c,bool b,bool *handled) { (void)c;(void)b;*handled=false;return false; }
+static int contaminant_result,contaminant_calls,error_reports;
+static int max_contaminant_check(struct max_tcpci_chip *c,bool b,bool *handled) { (void)c;(void)b;contaminant_calls++;*handled=contaminant_result<0;return contaminant_result; }
+#define max_contaminant_is_contaminant max_contaminant_check
 static void pm_wakeup_event(struct device *d,int ms) { (void)d;(void)ms; }
 static void disable_irq_nosync(int irq) { assert(irq==7); disabled++; }
 static int io(void) { jiffies+=step; assert(operations<2048);return ++operations==fail_at ? injected : 0; }
@@ -97,7 +102,7 @@ static int max_tcpci_read8(struct max_tcpci_chip *c,unsigned int r,u8 *v) { (voi
 static int max_tcpci_read16(struct max_tcpci_chip *c,unsigned int r,u16 *v) { (void)c;assert(r==TCPC_ALERT);int ret=io();alert_reads++;if(!ret)*v=(persistent || alert_reads==1)?alert_value:0;return ret; }
 static u8 packet[32]={3,0,0,0};
 static int regmap_raw_read(void *map,unsigned int r,void *v,unsigned int len) { (void)map;assert(r==TCPC_RX_BYTE_CNT);int ret=io();if(!ret)memcpy(v,packet,len);return ret; }
-static void setup(void) { operations=fail_at=notifications=disabled=alert_reads=n_events=0;injected=-EIO;alert_value=power_value=reg_value=0;jiffies=step=0;persistent=false; }
+static void setup(void) { contaminant_result=contaminant_calls=error_reports=0;operations=fail_at=notifications=disabled=alert_reads=n_events=0;injected=-EIO;alert_value=power_value=reg_value=0;jiffies=step=0;persistent=false; }
 """
 main = r"""
 int main(void) {
@@ -167,6 +172,8 @@ if irq_mode:
     if 'static void max_tcpci_quarantine_irq(' in source:
         names.append('max_tcpci_quarantine_irq')
     names += ['max_tcpci_irq','max_tcpci_isr','max_tcpci_start_toggling']
+    if '--contaminant-callers' in sys.argv:
+        names.append('max_tcpci_check_contaminant')
 else:
     names = ['tdata_to_max_tcpci','max_tcpci_init_regs','max_tcpci_start_toggling']
     # Keep init-only regression runnable while IRQ coverage evolves.
@@ -205,7 +212,7 @@ static void max_tcpci_set_partner_usb_comm_capable(void) {}
 static void max_tcpci_check_contaminant(void) {}
 static void max_tcpci_attempt_vconn_swap_discovery(void) {}
 static void max_tcpci_unregister_tcpci_port(void *t) {(void)t;}
-static struct tcpci *tcpci_register_port(struct device *d,struct tcpci_data *data) {(void)d;(void)data;registered++;return (void *)1;}
+static struct tcpci *tcpci_register_port(struct device *d,struct tcpci_data *data) {(void)d;(void)data;assert(allocated.contaminant_lock.initialized);registered++;return (void *)1;}
 static int devm_add_action_or_reset(struct device *d,void (*f)(void *),void *p) {(void)d;(void)f;(void)p;action_added++;return 0;}
 static struct tcpm_port *tcpci_get_tcpm_port(struct tcpci *t) {(void)t;return (void *)1;}
 static const char *dev_name(struct device *d) {(void)d;return "test";}
@@ -230,6 +237,22 @@ int main(void) {
 }
 """
 body = ''.join(function(n) for n in names)
+if '--contaminant-callers' in sys.argv:
+    marker='  puts("failed ALERT read quarantines IRQ once; repeated calls do no I/O");'
+    main=main.replace(marker,marker+r"""
+  setup();chip.irq_quarantined=false;chip.contaminant_state=DETECTED;
+  alert_value=TCPC_ALERT_CC_STATUS;contaminant_result=-ENXIO;
+  assert(max_tcpci_irq(7,&chip)==IRQ_HANDLED && disabled==1 && !notifications && contaminant_calls==1);
+  setup();contaminant_result=-EIO;
+  max_tcpci_check_contaminant(NULL,&chip.data);
+  assert(!notifications && !disabled && error_reports==1 && contaminant_calls==1);
+  for(int classified=0;classified<=1;classified++){
+   setup();contaminant_result=classified;max_tcpci_check_contaminant(NULL,&chip.data);
+   assert(notifications==!classified && !disabled && !error_reports && contaminant_calls==1);
+  }
+  chip.contaminant_state=NOT_DETECTED;
+  puts("contaminant errno quarantines IRQ; TCPM callback reports without clean/IRQ disable; success notifications preserved");
+""")
 main = main.replace('if (sys_irq)', 'if (1)')
 with tempfile.TemporaryDirectory(prefix='shiba-tcpc-test-') as d:
     c = Path(d)/'test.c'; exe = Path(d)/'test'; c.write_text(prefix+constants+'\n'+model+body+main)
