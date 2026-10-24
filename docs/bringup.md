@@ -6,7 +6,8 @@ The existing MAX77759 compatible now selects chip-specific init: vendor banks
 masked, POWER_CTRL fields preserved with bleed enabled, vendor VCONN300mA and
 extended-status ordering. Legacy MAX33359 writes remain unchanged. UNINIT
 defers probe before writes; common reset-fault clear uses one byte. Host checks
-pass; all Shiba clients remain disabled. See `max77759-init-profile.md`.
+and native strict/full builds pass; all Shiba clients remain disabled.
+See `max77759-init-profile.md`.
 
 ## Source stage19: contaminant errors and field recovery
 
@@ -32,8 +33,8 @@ budget and sticky host IRQ quarantine. RX header access is bounded. Host fault
 checks and native nine-object strict/full builds pass. All Shiba TCPC clients
 remain disabled, with no new phone action. See `tcpc-init-alert.md`.
 
-Next: MAX77759
-board parity; then TX32/ALERT wire proof and repeater/PHY/DWC3 toward RNDIS.
+Next: explicit USB2 peripheral owners, TX32/ALERT wire proof as needed,
+and repeater/PHY/DWC3 toward RNDIS.
 
 ## Probe16: fixed regmap/I2C-core revision read qualified
 
