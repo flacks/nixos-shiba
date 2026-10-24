@@ -42,9 +42,10 @@ passing host/native checks. See `docs/tcpc-contaminant-errors.md`. The MAX77759
 register profile now has specific match data, host fault/field coverage and
 passing native strict/full builds;
 see `docs/max77759-init-profile.md`. Shiba clients remain disabled.
-The next candidate replaces the TCPC read with one read-only repeater revision
-probe; see `docs/repeater-revision.md`. USB2 board owners and repeater/PHY/DWC3
-integration remain next toward RNDIS.
+Probe21 qualifies a read-only repeater revision read (03/RX1, clean reset
+and stable IRQ accounting) with verified GrapheneOS B recovery; see
+`docs/repeater-revision.md`. USB2 board owners and repeater/PHY/DWC3 integration
+remain next toward RNDIS; see `docs/usb2-phy-owners.md`.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 

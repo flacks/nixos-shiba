@@ -4,8 +4,9 @@
 
 One default-off diagnostic reads address3e/registerb0/RX1 through regmap and
 the registered bounded adapter. It replaces the TCPC identity read, consumes
-one attempt, and synchronously removes its temporary client. Host tests pass;
-native build and wire qualification are separate. No repeater policy, supply,
+one attempt, and synchronously removes its temporary client. Host/native
+checks and the single RAM boot pass: revision03, RX1, result/reset0, stable
+IRQ accounting; GrapheneOS B return verified. No repeater policy, supply,
 reset, tuning or PHY operation is introduced. See `repeater-revision.md`.
 
 ## Source stage20: MAX77759 register profile
@@ -106,7 +107,7 @@ firmware unchanged, latest watchdog reset; off-UART recovery unobserved. See
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
 | PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; fixed regmap path qualified; clients stay disabled | TCPC initialization/ALERT and board parity; see hsi2c11-streamed-tx.md |
-| USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
+| USB | Repeater revision03/RX1 qualified; no UDC/PHY/role/Type-C devices | Repeater/PHY clock, power and reset ownership, then DWC3/RNDIS; see usb2-phy-owners.md |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |
 
