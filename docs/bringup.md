@@ -6,7 +6,7 @@ Contaminant checks return errno and preserve the previous classification on
 measurement or re-arm failure. A chip mutex serializes checks; mutating failures
 attempt all owned-field restores and keep the primary error. IRQ errors reach
 quarantine; the void callback reports without clean/IRQ disable. Host regressions
-pass; TCPC remains disabled/unbound. See `tcpc-contaminant-errors.md`.
+and native strict/full builds pass; TCPC remains disabled/unbound. See `tcpc-contaminant-errors.md`.
 
 ## Source stage18: explicit vendor completion and hardware-init errors
 

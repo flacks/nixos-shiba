@@ -38,7 +38,7 @@ unbound. The vendor/TCPM init contract now has explicit completion/error handlin
 with passing host/native checks;
 see `docs/tcpc-init-contract.md`. Contaminant errors now preserve the prior
 classification and reach callers; serialized best-effort field recovery has
-host coverage. See `docs/tcpc-contaminant-errors.md`. Next: MAX77759 board parity, then
+passing host/native checks. See `docs/tcpc-contaminant-errors.md`. Next: MAX77759 board parity, then
 repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
