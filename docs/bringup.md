@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage18: explicit vendor completion and hardware-init errors
+
+The Maxim error sentinel is replaced by explicit vendor completion. TCPM
+checks hardware init before Type-C exposure and reports reset errors without
+restarting init policy. Existing register sequences and disabled clients
+remain unchanged. Host regressions pass; native verification pending. See
+`tcpc-init-contract.md`.
+
 ## Source stage17: TCPC initialization and ALERT bounds
 
 Maxim initialization errors now reach all direct callers. The changed direct

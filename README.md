@@ -34,7 +34,9 @@ streamed TX32 still need wire proof. ADB verifies the return to GrapheneOS202610
 TCPC initialization errors and ALERT bounds now have host regression coverage
 and passing native strict/full builds;
 see `docs/tcpc-init-alert.md`. This is source qualification with the driver
-unbound. Next: the vendor/TCPM init contract and MAX77759 board parity, then
+unbound. The vendor/TCPM init contract now has explicit completion/error handling;
+see `docs/tcpc-init-contract.md`. Next: contaminant error propagation and
+MAX77759 board parity, then
 repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
