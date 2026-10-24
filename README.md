@@ -31,7 +31,9 @@ the normal callback: revision0002, reset0, stable IRQ accounting and temporary
 client cleanup. Independent runtime review passes. Other transfer shapes and
 streamed TX32 still need wire proof. ADB verifies the return to GrapheneOS2026102101/B with unchanged firmware. See
 `docs/hsi2c11-regmap.md`. TCPC clients remain disabled.
-Next: TCPC initialization/ALERT handling and MAX77759 board parity, then
+TCPC initialization errors and ALERT bounds now have host regression coverage;
+see `docs/tcpc-init-alert.md`. This is source qualification with the driver
+unbound. Next: the vendor/TCPM init contract and MAX77759 board parity, then
 repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
