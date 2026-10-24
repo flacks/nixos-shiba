@@ -106,7 +106,7 @@ static void tcpm_port_unregister_pd(struct tcpm_port *p){(void)p;assert(pd_live=
 static struct typec_port *typec_register_port(struct device *d,struct typec_caps *c){(void)d;(void)c;typec_step=++step;if(!init_calls)exposed_before_init++;if(typec_error)return ERR_PTR(typec_error);typec_live++;return &typec;}
 static void typec_port_register_altmodes(struct typec_port *t,void *ops,struct tcpm_port *p,void **a,int n){(void)t;(void)ops;(void)p;for(int i=0;i<n;i++)a[i]=(void *)(uintptr_t)(i+1);alt_live+=n;}
 static void typec_port_register_cable_ops(void **a,unsigned int n,void *o){(void)a;(void)n;(void)o;}
-static inline void dev_err(struct device *d,const char *s,int e){(void)d;(void)s;assert(e==hw_result);error_logs++;}
+static inline void dev_err_ratelimited(struct device *d,const char *s,int e){(void)d;(void)s;assert(e==hw_result);error_logs++;}
 #define tcpm_log(...) ((void)0)
 static void setup(void){
  hw_result=init_calls=policy_calls=reset_calls=error_logs=state_calls=0;
