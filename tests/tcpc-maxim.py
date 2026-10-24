@@ -86,12 +86,20 @@ static int max_tcpci_read8(struct max_tcpci_chip *c,unsigned int r,u8 *v);
 static int max_tcpci_read16(struct max_tcpci_chip *c,unsigned int r,u16 *v);
 static int regmap_raw_read(void *map,unsigned int r,void *v,unsigned int len);
 
+static u8 registers[256];static bool accept_failed_write;
+static struct {unsigned int reg,value,width;} writes[2048];static int n_writes;
 static int write_reg(unsigned int reg, unsigned int value, int width) {
- (void)reg; (void)value; (void)width;
- return io();
+ int ret=io();writes[n_writes++]=(typeof(writes[0])){reg,value,width};
+ if(!ret || accept_failed_write)for(int i=0;i<width;i++)registers[reg+i]=value>>(8*i);
+ return ret;
 }
 static int max_tcpci_write8(struct max_tcpci_chip *c,unsigned int r,u8 v) {(void)c;return write_reg(r,v,1);}
 static int max_tcpci_write16(struct max_tcpci_chip *c,unsigned int r,u16 v) {(void)c;return write_reg(r,v,2);}
+static int regmap_update_bits(void *map,unsigned int r,unsigned int mask,unsigned int value){
+ (void)map;int ret=io();if(ret)return ret;
+ unsigned int next=(registers[r]&~mask)|(value&mask);
+ return next==registers[r]?0:write_reg(r,next,1);
+}
 """
 # Use actual constants, not duplicated alert numbers.
 header = (root / 'include/linux/usb/tcpci.h').read_text()
@@ -102,7 +110,7 @@ static int max_tcpci_read8(struct max_tcpci_chip *c,unsigned int r,u8 *v) { (voi
 static int max_tcpci_read16(struct max_tcpci_chip *c,unsigned int r,u16 *v) { (void)c;assert(r==TCPC_ALERT);int ret=io();alert_reads++;if(!ret)*v=(persistent || alert_reads==1)?alert_value:0;return ret; }
 static u8 packet[32]={3,0,0,0};
 static int regmap_raw_read(void *map,unsigned int r,void *v,unsigned int len) { (void)map;assert(r==TCPC_RX_BYTE_CNT);int ret=io();if(!ret)memcpy(v,packet,len);return ret; }
-static void setup(void) { contaminant_result=contaminant_calls=error_reports=0;operations=fail_at=notifications=disabled=alert_reads=n_events=0;injected=-EIO;alert_value=power_value=reg_value=0;jiffies=step=0;persistent=false; }
+static void setup(void) { memset(registers,0,sizeof(registers));n_writes=0;accept_failed_write=false;contaminant_result=contaminant_calls=error_reports=0;operations=fail_at=notifications=disabled=alert_reads=n_events=0;injected=-EIO;alert_value=power_value=reg_value=0;jiffies=step=0;persistent=false; }
 """
 main = r"""
 int main(void) {
@@ -166,6 +174,12 @@ int main(void) {
 irq_mode = '--irq' in sys.argv
 # Take the actual chip layout so state added to the driver is covered too.
 actual_header = (root / 'drivers/usb/typec/tcpm/tcpci_maxim.h').read_text()
+chip_type = re.search(r'enum max_tcpci_type \{.*?\};', actual_header, re.S)
+if chip_type:
+    prefix = prefix.replace('enum contamiant_state {', chip_type[0]+'\nenum contamiant_state {')
+    prefix += '\n#define SET_MAX77759(c) ((c).type=MAX_TCPCI_MAX77759)\n#define TEST_CHIP_TYPE enum max_tcpci_type\n'
+else:
+    prefix += '\n#define SET_MAX77759(c) ((void)(c))\n#define TEST_CHIP_TYPE int\n'
 prefix = re.sub(r'struct max_tcpci_chip \{.*?\};', 'struct max_tcpci_chip {'+actual_header.split('struct max_tcpci_chip {')[1].split('};')[0]+'};', prefix, flags=re.S)
 if irq_mode:
     names = ['tdata_to_max_tcpci','max_tcpci_init_regs','process_rx','process_power_status','process_tx','_max_tcpci_irq']
@@ -178,7 +192,8 @@ else:
     names = ['tdata_to_max_tcpci','max_tcpci_init_regs','max_tcpci_start_toggling']
     # Keep init-only regression runnable while IRQ coverage evolves.
     main = main[:main.index(' if (sys_irq)')]+'}\n'
-probe_mode = '--probe' in sys.argv
+profile_mode = '--max77759' in sys.argv
+probe_mode = '--probe' in sys.argv or profile_mode
 if probe_mode:
     prefix = prefix.replace('struct tcpci {}; struct tcpci_data { void *regmap; };\nenum typec_cc_status { TYPEC_CC_RD };', r"""
 struct tcpci {}; enum typec_cc_status { TYPEC_CC_RD };
@@ -201,6 +216,10 @@ struct tcpci_data {
 static struct max_tcpci_chip allocated;
 static int registered, action_added, irq_requested, wakeup;
 static int max_tcpci_regmap_config;
+static TEST_CHIP_TYPE selected_type;
+static bool null_match=true;
+static const void *i2c_get_match_data(struct i2c_client *c) {(void)c;return null_match?NULL:&selected_type;}
+#define EPROBE_DEFER 517
 static void *devm_kzalloc(struct device *d,unsigned int n,int f) {(void)d;(void)n;(void)f;memset(&allocated,0,sizeof(allocated));return &allocated;}
 static void *devm_regmap_init_i2c(struct i2c_client *c,void *cfg) {(void)c;(void)cfg;return (void *)1;}
 static int dev_err_probe(struct device *d,int e,const char *s) {(void)d;(void)s;return e;}
@@ -254,6 +273,76 @@ if '--contaminant-callers' in sys.argv:
   puts("contaminant errno quarantines IRQ; TCPM callback reports without clean/IRQ disable; success notifications preserved");
 """)
 main = main.replace('if (sys_irq)', 'if (1)')
+if profile_mode:
+    model = model.replace('r==TCPC_POWER_STATUS?power_value:reg_value', 'registers[r]')
+    main = r"""
+static void seed(void){setup();registers[TCPC_POWER_CTRL]=0xc5;registers[0x8b]=0xf9;}
+static void reset_framework(void){registered=action_added=irq_requested=wakeup=0;}
+int main(void){
+ struct max_tcpci_chip chip={0};SET_MAX77759(chip);
+ seed();assert(max_tcpci_start_toggling(NULL,&chip.data,TYPEC_CC_RD)==0);
+ if(writes[0].reg!=0x82 || writes[1].reg!=0x83)fprintf(stderr,"MAX77759 did not mask vendor alert banks before initialization\n");
+ assert(writes[0].reg==0x82 && writes[0].value==0 && writes[0].width==1);
+ assert(writes[1].reg==0x83 && writes[1].value==0 && writes[1].width==1);
+ assert(writes[2].reg==TCPC_ALERT && writes[2].width==2);
+ assert(writes[3].reg==0x80 && writes[3].width==2);
+ assert(writes[4].reg==TCPC_EXTENDED_STATUS_MASK && writes[5].reg==TCPC_ALERT_EXTENDED);
+ assert(n_writes==11);
+ unsigned int mask=TCPC_POWER_CTRL_VBUS_VOLT_MON|TCPC_DIS_VOLT_ALRM|TCPC_POWER_CTRL_BLEED_DISCHARGE;
+ unsigned int cases=0;
+ for(unsigned int p=0;p<256;p++)for(unsigned int v=0;v<256;v++){
+  setup();registers[TCPC_POWER_CTRL]=p;registers[0x8b]=v;
+  assert(max_tcpci_start_toggling(NULL,&chip.data,TYPEC_CC_RD)==0);
+  assert(registers[TCPC_POWER_CTRL]==((p&~mask)|TCPC_POWER_CTRL_BLEED_DISCHARGE));
+  assert(registers[0x8b]==((v&~7U)|2U));
+  assert(!registers[0x82] && !registers[0x83]);
+  unsigned int alert=registers[TCPC_ALERT_MASK]|(registers[TCPC_ALERT_MASK+1]<<8);
+  assert(!(alert&BIT(15)) && (alert&TCPC_ALERT_FAULT));cases++;
+ }
+ printf("%u POWER_CTRL/VCONN input pairs preserve unrelated bits; vendor banks masked and serviced FAULT retained\n",cases);
+ const int errors[]={-ENXIO,-EIO,-ETIMEDOUT,-EAGAIN};unsigned int failures=0;
+ for(unsigned int p=0;p<2;p++)for(unsigned int v=0;v<2;v++){
+  seed();if(p)registers[TCPC_POWER_CTRL]=(0xc5&~mask)|TCPC_POWER_CTRL_BLEED_DISCHARGE;if(v)registers[0x8b]=0xfa;
+  u8 initial[256];memcpy(initial,registers,sizeof(initial));
+  assert(max_tcpci_start_toggling(NULL,&chip.data,TYPEC_CC_RD)==0);int total=operations;
+  for(unsigned int e=0;e<4;e++)for(int f=1;f<=total;f++)for(int accept=0;accept<2;accept++){
+   setup();memcpy(registers,initial,sizeof(initial));fail_at=f;injected=errors[e];accept_failed_write=accept;
+   assert(max_tcpci_start_toggling(NULL,&chip.data,TYPEC_CC_RD)==injected && operations==f);failures++;
+  }
+ }
+ printf("%u init faults preserve errno and stop immediately, including RMW no-op and accepted-error paths\n",failures);
+ struct i2c_client client={.irq=7};seed();reset_framework();null_match=false;selected_type=1;registers[TCPC_POWER_STATUS]=TCPC_POWER_STATUS_UNINIT;
+ assert(max_tcpci_probe(&client)==-EPROBE_DEFER && operations==1 && !n_writes && !registered && !irq_requested);
+ seed();reset_framework();selected_type=1;assert(max_tcpci_probe(&client)==0);
+ assert(registered==1 && action_added==1 && irq_requested==1 && wakeup==1);
+ int total=operations;
+ for(unsigned int e=0;e<4;e++)for(int f=1;f<=total;f++){
+  seed();reset_framework();fail_at=f;injected=errors[e];
+  assert(max_tcpci_probe(&client)==injected && operations==f && !registered && !irq_requested);
+ }
+ printf("MAX77759 probe defers UNINIT before writes; %d I/O faults prevent framework registration\n",4*total);
+ seed();reset_framework();null_match=true;selected_type=0;assert(max_tcpci_probe(&client)==0 && operations==9 && n_writes==8);
+ const unsigned int legacy_regs[]={TCPC_ALERT,0x80,TCPC_ALERT_EXTENDED,TCPC_EXTENDED_STATUS_MASK,TCPC_FAULT_STATUS_MASK,TCPC_ALERT_MASK,TCPC_POWER_CTRL,TCPC_ALERT_EXTENDED_MASK};
+ for(int i=0;i<8;i++)assert(writes[i].reg==legacy_regs[i]);
+ assert(registers[TCPC_POWER_CTRL]==0);
+ puts("legacy null match retains eight-write ordering and zero POWER_CTRL behavior");
+ seed();reset_framework();null_match=false;assert(max_tcpci_probe(&client)==0 && operations==9 && n_writes==8);
+ chip.client=&client;chip.port=(void *)1;unsigned int irq_failures=0;
+ const unsigned int statuses[]={TCPC_ALERT_TX_SUCCESS|TCPC_ALERT_TX_FAILED,TCPC_ALERT_RX_HARD_RST,TCPC_ALERT_POWER_STATUS};
+ for(unsigned int s=0;s<3;s++){
+  seed();chip.irq_quarantined=false;alert_value=statuses[s];if(s==2)registers[TCPC_POWER_STATUS]=0xff;
+  assert(max_tcpci_irq(7,&chip)==IRQ_HANDLED && !disabled);int count=operations;
+  for(unsigned int e=0;e<4;e++)for(int f=1;f<=count;f++)for(int accept=0;accept<2;accept++){
+   seed();chip.irq_quarantined=false;alert_value=statuses[s];if(s==2)registers[TCPC_POWER_STATUS]=0xff;
+   fail_at=f;injected=errors[e];accept_failed_write=accept;
+   assert(max_tcpci_irq(7,&chip)==IRQ_HANDLED && disabled==1 && operations==f);
+   for(int n=0;n<n_events;n++)assert(events[n]<f);
+   assert(max_tcpci_irq(7,&chip)==IRQ_HANDLED && disabled==1 && operations==f);irq_failures++;
+  }
+ }
+ printf("%u profile IRQ faults quarantine once across TX reset, RX reset and power-reset initialization\n",irq_failures);
+}
+"""
 with tempfile.TemporaryDirectory(prefix='shiba-tcpc-test-') as d:
     c = Path(d)/'test.c'; exe = Path(d)/'test'; c.write_text(prefix+constants+'\n'+model+body+main)
     subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-function','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)

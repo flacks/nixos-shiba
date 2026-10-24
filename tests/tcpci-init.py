@@ -112,7 +112,39 @@ int main(void){
  puts("4 auto-discharge errors stop before fwnode/TCPM registration; later registration failure releases fwnode");
 }
 """
+if '--fault-width' in sys.argv:
+ prefix=prefix.replace('static int regmap_write(void *m,unsigned int r,unsigned int v){(void)m;(void)r;(void)v;return io();}',
+  'static int write_bytes(unsigned int r,const void *v,unsigned int n);\nstatic int regmap_write(void *m,unsigned int r,unsigned int v){(void)m;unsigned char b=v;return write_bytes(r,&b,1);}')
+ prefix=prefix.replace('static int tcpci_write16(struct tcpci *t,unsigned int r,u16 v){(void)t;(void)r;(void)v;return io();}',
+  'static int regmap_raw_write(void *m,unsigned int r,const void *v,unsigned int n){(void)m;return write_bytes(r,v,n);}')
+ boundary=r"""
+static unsigned char regs[256];static unsigned int last_width;
+static int write_bytes(unsigned int r,const void *v,unsigned int n){
+ int ret=io();last_width=n;if(ret)return ret;
+ const unsigned char *b=v;
+ for(unsigned int i=0;i<n;i++)if(r+i==TCPC_FAULT_STATUS)regs[r+i]&=~b[i];else if(r+i!=TCPC_EXTENDED_STATUS)regs[r+i]=b[i];
+ return 0;
+}
+"""
+ body=boundary+function(source,'tcpci_write16')+function(source,'tcpci_init')
+ main=r"""
+int main(void){
+ struct tcpci_data data={.init=vendor_init};struct tcpci t={.data=&data,.controls_vbus=true};
+ setup();vendor_result=1;regs[TCPC_FAULT_STATUS]=TCPC_FAULT_STATUS_ALL_REG_RST_TO_DEFAULT|TCPC_FAULT_STATUS_VCONN_OC;
+ regs[TCPC_EXTENDED_STATUS]=TCPC_EXTENDED_STATUS_VSAFE0V;
+ assert(tcpci_init(&t.tcpc)==0);
+ if(last_width!=1)fprintf(stderr,"fault clear spans %u bytes; expected one\n",last_width);
+ assert(last_width==1 && regs[TCPC_EXTENDED_STATUS]==TCPC_EXTENDED_STATUS_VSAFE0V);
+ assert(regs[TCPC_FAULT_STATUS]==TCPC_FAULT_STATUS_VCONN_OC && vendor_calls==1);
+ int errors[]={-EIO,-ENXIO,-ETIMEDOUT,-EAGAIN};
+ for(unsigned int e=0;e<4;e++){
+  setup();vendor_result=1;fail_at=2;error=errors[e];regs[TCPC_FAULT_STATUS]=0x82;
+  assert(tcpci_init(&t.tcpc)==error && operations==2 && !vendor_calls && regs[TCPC_FAULT_STATUS]==0x82);
+ }
+ puts("actual transport uses byte fault clear, preserves adjacent status/other faults and propagates four errors");
+}
+"""
 with tempfile.TemporaryDirectory(prefix='shiba-tcpci-init-') as d:
  c=Path(d)/'test.c';exe=Path(d)/'test';c.write_text(prefix+constants+'\n'+body+main)
- subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
+ subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-function','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)
