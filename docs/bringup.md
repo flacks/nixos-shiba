@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage19: contaminant errors and field recovery
+
+Contaminant checks return errno and preserve the previous classification on
+measurement or re-arm failure. A chip mutex serializes checks; mutating failures
+attempt all owned-field restores and keep the primary error. IRQ errors reach
+quarantine; the void callback reports without clean/IRQ disable. Host regressions
+pass; TCPC remains disabled/unbound. See `tcpc-contaminant-errors.md`.
+
 ## Source stage18: explicit vendor completion and hardware-init errors
 
 The Maxim error sentinel is replaced by explicit vendor completion. TCPM
@@ -16,7 +24,7 @@ budget and sticky host IRQ quarantine. RX header access is bounded. Host fault
 checks and native nine-object strict/full builds pass. All Shiba TCPC clients
 remain disabled, with no new phone action. See `tcpc-init-alert.md`.
 
-Next: explicit vendor/TCPM init contract, contaminant errors and MAX77759
+Next: MAX77759
 board parity; then TX32/ALERT wire proof and repeater/PHY/DWC3 toward RNDIS.
 
 ## Probe16: fixed regmap/I2C-core revision read qualified
