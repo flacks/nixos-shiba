@@ -28,7 +28,8 @@ Streamed TX32 has host coverage; larger writes remain unqualified on hardware.
 Native strict/full kernel checks pass. See `docs/hsi2c11-streamed-tx.md`.
 The next source candidate enables bounded normal I2C callbacks and one
 revision read through regmap/I2C core. Host callback, core transport and resource
-cleanup checks pass; native and hardware qualification remain pending. See
+cleanup checks pass; native strict/full builds also pass. Hardware qualification
+remains pending. See
 `docs/hsi2c11-regmap.md`. TCPC clients remain disabled.
 Next: qualify that boundary, then MAX77759/repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is

@@ -4,8 +4,8 @@ The standard I2C/regmap candidate now passes host callback/core transport and
 diagnostic lifecycle checks. Its persistent engine is adapter-owned; normal
 callbacks return message counts and expose bounded quirks, while atomic calls
 reject. The candidate reads only revision04/RX2 through a temporary dummy
-client. Native and hardware qualification remain pending; all stock clients
-remain disabled. See [hsi2c11-regmap.md](hsi2c11-regmap.md).
+client. Native strict/full verification passes; hardware qualification remains pending.
+All stock clients remain disabled. See [hsi2c11-regmap.md](hsi2c11-regmap.md).
 
 Probe14 kernel `73dc1316c06d` qualifies the extracted internal message engine
 for the same pointer04/RX2 operation: revision0002, result/reset0, idle IRQ0,
