@@ -1,5 +1,16 @@
 # Driver work
 
+## Source stage17: TCPC initialization and ALERT bounds
+
+Maxim initialization errors now reach all direct callers. The changed direct
+IRQ handlers stop on transport/reset failure; ALERT drains have a pass/time
+budget and sticky host IRQ quarantine. RX header access is bounded. Host fault
+checks and native nine-object strict/full builds pass. All Shiba TCPC clients
+remain disabled, with no new phone action. See `tcpc-init-alert.md`.
+
+Next: explicit vendor/TCPM init contract, contaminant errors and MAX77759
+board parity; then TX32/ALERT wire proof and repeater/PHY/DWC3 toward RNDIS.
+
 ## Probe16: fixed regmap/I2C-core revision read qualified
 
 UTC 2026-10-24T15:55:36.066079+00:00; kernel `4c02452a6f40aa59d23579e7dc3e9ae21b1f6ad0` / -shiba-regmap1; RAM candidate ece60d52.
