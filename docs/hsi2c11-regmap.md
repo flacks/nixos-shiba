@@ -1,5 +1,8 @@
 # HSI2C11 standard I2C and regmap boundary
 
+Probe16 now qualifies the fixed revision04/RX2 path through the real stack.
+Other transfer shapes remain hardware-unqualified; Android return is pending.
+
 Next driver-parity step after streamed TX32 host/native verification. No TCPC
 policy driver, character device, suspend or additional bus/client is enabled.
 
@@ -26,7 +29,7 @@ lifetime. The I2C regmap bus takes its raw limits from adapter quirks (RX64), an
 REGCACHE_NONE raw reads bypass per-register readability checks. The readable
 callback describes formatted reads; it is not a raw-read access-control gate.
 
-## Standard I2C/regmap candidate: native checks passed; hardware pending
+## Native qualification before the 2026-10-24 RAM trial
 
 Kernel `4c02452a6f40aa59d23579e7dc3e9ae21b1f6ad0`, release `7.3.0-rc7-shiba-regmap1`. Standalone code pin
 `19ed70fedb8318c779e313eb4297935de60a9787`; fleet `f6b129727db9ce39b4884bdfe936f0409e281ab9`.
@@ -68,3 +71,29 @@ proof. Next: one owner-coordinated regmap revision trial, then TCPC bounded
 initialization/ALERT/board parity and repeater/PHY/DWC3 toward USB/RNDIS.
 
 Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-hsi2c11-regmap-read-16/`.
+
+## Probe16: fixed regmap/I2C-core revision read qualified
+
+UTC 2026-10-24T15:55:36.066079+00:00; kernel `4c02452a6f40aa59d23579e7dc3e9ae21b1f6ad0` / -shiba-regmap1; RAM candidate ece60d52.
+The one address25/pointer04/RX2 operation returned0002 through generic regmap,
+I2C core and the normal adapter callback. Marker result0, bytes2/valid1,
+TX1IRQ/status80 and RX1IRQ/status82; reset0, idle0. Temporary dummy client
+removed; no I2C clients remain. IRQ87/GIC691 stable on nine CPUs [2,0,0,0,0,0,0,0,0],
+CPU8zero. Retained eleven readbacks, USI OPTION1, seven blocked buses,
+inherited clocks,13 pinctrl controllers/56 banks/ranges and watchdog/init pass.
+
+Frozen capture 45102B SHAdbb2b3cfff528df77038fee48d9b83f729bf32e003d3b76bdbac88db7d0a9546, raw0600.
+Host15.906s/init3.5s. Collector closed before
+disconnect cue, TX0/errors[], root serial FD audit empty. Independent runtime review passes. Only the known initial-console warning
+was captured; no panic, WARNING/BUG splat, subsequent reset or watchdog expiry.
+
+One ADB entry timed out after15s; exact read-only fastboot and correlated UART
+gates subsequently passed. One RAM boot exit0, no retry. Host functions.store
+rejected undefined session_id after the boot runner completed immediately;
+its saved boot-result proves exit0 and the device command was not repeated.
+
+Owner was told DISCONNECT NOW only after closure, then physical Fastboot Start
+with jig detached. Android return is pending. Do not query device until owner
+reports actual GrapheneOS unlocked+jig reconnected. No agent return reboot,
+flash/slot/partition/firmware/eUICC changes. The fixed RX2 path is the qualified
+operation; streamed TX32/other shapes, TCPC policy, ALERT and USB remain pending.

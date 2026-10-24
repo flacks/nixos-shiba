@@ -5,8 +5,8 @@ Native ARM only, persistent `/var/cache/ccache`, explicit ARM builder and local
 jobs disabled. Source revision is pinned by this flake.
 
 The `-shiba-regmap1` candidate adds bounded normal I2C callbacks and the fixed
-revision diagnostic via regmap/I2C core. Host and native strict/full checks pass; hardware
-qualification is pending. See `docs/hsi2c11-regmap.md`.
+revision diagnostic via regmap/I2C core. Host/native checks and the fixed revision04/RX2 hardware path pass; other
+transfer shapes and TCPC policy remain pending. See `docs/hsi2c11-regmap.md`.
 
 Earlier `-shiba-peric1-clk1` booted with a read-only inherited USI11 CCF
 provider. Stock clock lookup/prepare/enable and both calculated rate reads

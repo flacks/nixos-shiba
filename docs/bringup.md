@@ -1,11 +1,30 @@
 # Driver work
 
-The standard I2C/regmap candidate now passes host callback/core transport and
-diagnostic lifecycle checks. Its persistent engine is adapter-owned; normal
-callbacks return message counts and expose bounded quirks, while atomic calls
-reject. The candidate reads only revision04/RX2 through a temporary dummy
-client. Native strict/full verification passes; hardware qualification remains pending.
-All stock clients remain disabled. See [hsi2c11-regmap.md](hsi2c11-regmap.md).
+## Probe16: fixed regmap/I2C-core revision read qualified
+
+UTC 2026-10-24T15:55:36.066079+00:00; kernel `4c02452a6f40aa59d23579e7dc3e9ae21b1f6ad0` / -shiba-regmap1; RAM candidate ece60d52.
+The one address25/pointer04/RX2 operation returned0002 through generic regmap,
+I2C core and the normal adapter callback. Marker result0, bytes2/valid1,
+TX1IRQ/status80 and RX1IRQ/status82; reset0, idle0. Temporary dummy client
+removed; no I2C clients remain. IRQ87/GIC691 stable on nine CPUs [2,0,0,0,0,0,0,0,0],
+CPU8zero. Retained eleven readbacks, USI OPTION1, seven blocked buses,
+inherited clocks,13 pinctrl controllers/56 banks/ranges and watchdog/init pass.
+
+Frozen capture 45102B SHAdbb2b3cfff528df77038fee48d9b83f729bf32e003d3b76bdbac88db7d0a9546, raw0600.
+Host15.906s/init3.5s. Collector closed before
+disconnect cue, TX0/errors[], root serial FD audit empty. Independent runtime review passes. Only the known initial-console warning
+was captured; no panic, WARNING/BUG splat, subsequent reset or watchdog expiry.
+
+One ADB entry timed out after15s; exact read-only fastboot and correlated UART
+gates subsequently passed. One RAM boot exit0, no retry. Host functions.store
+rejected undefined session_id after the boot runner completed immediately;
+its saved boot-result proves exit0 and the device command was not repeated.
+
+Owner was told DISCONNECT NOW only after closure, then physical Fastboot Start
+with jig detached. Android return is pending. Do not query device until owner
+reports actual GrapheneOS unlocked+jig reconnected. No agent return reboot,
+flash/slot/partition/firmware/eUICC changes. The fixed RX2 path is the qualified
+operation; streamed TX32/other shapes, TCPC policy, ALERT and USB remain pending.
 
 Probe14 kernel `73dc1316c06d` qualifies the extracted internal message engine
 for the same pointer04/RX2 operation: revision0002, result/reset0, idle IRQ0,
@@ -41,7 +60,7 @@ firmware unchanged, latest watchdog reset; off-UART recovery unobserved. See
 | Watchdog | 12 bounded CL0 reloads and 60s expiry proven | Proper clock/secure-PMU watchdog driver |
 | UART | Earlycon works; normal UART unbound | Zuma binding/clock/pinctrl |
 | Pinctrl | 13 providers / 56 GPIO banks and ranges qualified | GPIO IRQ delivery |
-| PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; public transfers reject and clients stay disabled | Qualify adapter quirks/regmap candidate, then TCPC; see hsi2c11-streamed-tx.md |
+| PERIC1/I2C | Fixed PID/revision/RX2 qualified; TX32/RX64 host coverage; fixed regmap path qualified; clients stay disabled | TCPC initialization/ALERT and board parity; see hsi2c11-streamed-tx.md |
 | USB | No UDC/PHY/role/Type-C devices | Clock/power/PHY/repeater/controller, then RNDIS |
 | Mobile NixOS | Not booted on Shiba | Stage 1 and authenticated USB SSH |
 | UFS/display/modem/audio | Not qualified | After sustained debug transport |

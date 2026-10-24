@@ -26,12 +26,13 @@ public callbacks and clients remain gated. See
 verified; latest kernel_panic,bug is outside the captured window and unattributed.
 Streamed TX32 has host coverage; larger writes remain unqualified on hardware.
 Native strict/full kernel checks pass. See `docs/hsi2c11-streamed-tx.md`.
-The next source candidate enables bounded normal I2C callbacks and one
-revision read through regmap/I2C core. Host callback, core transport and resource
-cleanup checks pass; native strict/full builds also pass. Hardware qualification
-remains pending. See
+Probe16 qualifies one revision04/RX2 read through generic regmap, I2C core and
+the normal callback: revision0002, reset0, stable IRQ accounting and temporary
+client cleanup. Independent runtime review passes. Other transfer shapes and
+streamed TX32 still need wire proof. Android return is pending. See
 `docs/hsi2c11-regmap.md`. TCPC clients remain disabled.
-Next: qualify that boundary, then MAX77759/repeater/PHY/DWC3 and
+Next: TCPC initialization/ALERT handling and MAX77759 board parity, then
+repeater/PHY/DWC3 and
 USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 
