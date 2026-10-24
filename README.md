@@ -34,7 +34,8 @@ streamed TX32 still need wire proof. ADB verifies the return to GrapheneOS202610
 TCPC initialization errors and ALERT bounds now have host regression coverage
 and passing native strict/full builds;
 see `docs/tcpc-init-alert.md`. This is source qualification with the driver
-unbound. The vendor/TCPM init contract now has explicit completion/error handling;
+unbound. The vendor/TCPM init contract now has explicit completion/error handling
+with passing host/native checks;
 see `docs/tcpc-init-contract.md`. Next: contaminant error propagation and
 MAX77759 board parity, then
 repeater/PHY/DWC3 and

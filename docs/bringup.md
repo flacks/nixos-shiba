@@ -5,7 +5,7 @@
 The Maxim error sentinel is replaced by explicit vendor completion. TCPM
 checks hardware init before Type-C exposure and reports reset errors without
 restarting init policy. Existing register sequences and disabled clients
-remain unchanged. Host regressions pass; native verification pending. See
+remain unchanged. Host regressions and native strict/full builds pass. See
 `tcpc-init-contract.md`.
 
 ## Source stage17: TCPC initialization and ALERT bounds
