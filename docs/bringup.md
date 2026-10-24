@@ -1,6 +1,14 @@
 # Driver work
 
-## Source stage21: fixed repeater revision probe
+## Source stage22: HSI0 clock and power observation
+
+The next candidate takes two read-only HSI0 clock snapshots through the
+existing provider's owned TOP mapping. It checks PMU power/status before each
+sample and tuple stability afterward; a failure preserves the qualified I2C
+provider. Host checks pass; native and hardware evidence are separate. See
+[hsi0-clock-state.md](hsi0-clock-state.md).
+
+## Stage21: fixed repeater revision probe qualified
 
 One default-off diagnostic reads address3e/registerb0/RX1 through regmap and
 the registered bounded adapter. It replaces the TCPC identity read, consumes

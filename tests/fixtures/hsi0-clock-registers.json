@@ -1,0 +1,268 @@
+{
+  "commit": "057ab18a9cc0e318538b419eafc565a7fbe1d320",
+  "source": "/home/jean/Sources/linux/pixel8-shiba/references/downstream-zuma-cmucal-sfr-android16.c",
+  "source_sha256": "416330f44d8a37b6509f448905d788b252834fca284c7a43cb35da27871d0429",
+  "registers": [
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON3_PLL_SHARED0",
+      "offset": 332
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON8_PLL_SHARED0",
+      "offset": 352
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON3_PLL_SHARED1",
+      "offset": 396
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON8_PLL_SHARED1",
+      "offset": 416
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON3_PLL_SHARED2",
+      "offset": 460
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON8_PLL_SHARED2",
+      "offset": 480
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON3_PLL_SHARED3",
+      "offset": 524
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON8_PLL_SHARED3",
+      "offset": 544
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON3_PLL_SPARE",
+      "offset": 588
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "PLL_CON8_PLL_SPARE",
+      "offset": 608
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "CLK_CON_MUX_MUX_CLKCMU_HSI0_NOC",
+      "offset": 4244
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "CLK_CON_MUX_MUX_CLKCMU_HSI0_USB32DRD",
+      "offset": 4252
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "CLK_CON_DIV_CLKCMU_HSI0_NOC",
+      "offset": 6284
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "CLK_CON_DIV_CLKCMU_HSI0_USB32DRD",
+      "offset": 6292
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "CLK_CON_GAT_GATE_CLKCMU_HSI0_NOC",
+      "offset": 8380
+    },
+    {
+      "block": "CMU_TOP",
+      "name": "CLK_CON_GAT_GATE_CLKCMU_HSI0_USB32DRD",
+      "offset": 8388
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON3_PLL_USB",
+      "offset": 268
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON8_PLL_USB",
+      "offset": 288
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON0_MUX_CLKCMU_HSI0_ALT_USER",
+      "offset": 1536
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON1_MUX_CLKCMU_HSI0_ALT_USER",
+      "offset": 1540
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON0_MUX_CLKCMU_HSI0_NOC_USER",
+      "offset": 1568
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON1_MUX_CLKCMU_HSI0_NOC_USER",
+      "offset": 1572
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON0_MUX_CLKCMU_HSI0_TCXO_USER",
+      "offset": 1584
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON1_MUX_CLKCMU_HSI0_TCXO_USER",
+      "offset": 1588
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON0_MUX_CLKCMU_HSI0_USB20_USER",
+      "offset": 1600
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON1_MUX_CLKCMU_HSI0_USB20_USER",
+      "offset": 1604
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON0_MUX_CLKCMU_HSI0_USB32DRD_USER",
+      "offset": 1616
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "PLL_CON1_MUX_CLKCMU_HSI0_USB32DRD_USER",
+      "offset": 1620
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_MUX_MUX_CLK_HSI0_NOC",
+      "offset": 4096
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_MUX_MUX_CLK_HSI0_USB20_REF",
+      "offset": 4100
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_MUX_MUX_CLK_HSI0_USB32DRD",
+      "offset": 4104
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_DIV_DIV_CLK_HSI0_NOC_LH",
+      "offset": 6144
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_DIV_DIV_CLK_HSI0_USB",
+      "offset": 6148
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_DIV_DIV_CLK_HSI0_USB32DRD",
+      "offset": 6152
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_DIV_DIV_CLK_HSI0_EUSB",
+      "offset": 6156
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_CLK_BLK_HSI0_UID_HSI0_CMU_HSI0_IPCLKPORT_PCLK",
+      "offset": 8192
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_CLK_HSI0_ALT",
+      "offset": 8268
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_GOUT_BLK_HSI0_UID_RSTNSYNC_CLK_HSI0_NOC_IPCLKPORT_CLK",
+      "offset": 8320
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_GOUT_BLK_HSI0_UID_USB32DRD_IPCLKPORT_I_USB32DRD_REF_CLK_40",
+      "offset": 8364
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_GOUT_BLK_HSI0_UID_USB32DRD_IPCLKPORT_I_USBSUBCTL_APB_PCLK",
+      "offset": 8352
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_GOUT_BLK_HSI0_UID_USB32DRD_IPCLKPORT_I_EUSB_CTRL_PCLK",
+      "offset": 8376
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_GOUT_BLK_HSI0_UID_USB32DRD_IPCLKPORT_I_USBLINK_ACLK",
+      "offset": 8356
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_CLK_BLK_HSI0_UID_USB32DRD_IPCLKPORT_I_EUSB_APB_CLK",
+      "offset": 8408
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_CLK_BLK_HSI0_UID_AD_APB_EUSBPHY_HSI0_IPCLKPORT_PCLKM",
+      "offset": 8196
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_CLK_BLK_HSI0_UID_RSTNSYNC_CLK_HSI0_EUSB_IPCLKPORT_CLK",
+      "offset": 8336
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_CLK_BLK_HSI0_UID_USB32DRD_IPCLKPORT_I_EUSB_PHY_REFCLK_26",
+      "offset": 8412
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "CLK_CON_GAT_CLK_BLK_HSI0_UID_USB32DRD_IPCLKPORT_I_USB32DRD_SUSPEND_CLK_26",
+      "offset": 8420
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "DMYQCH_CON_USB32DRD_QCH_REF",
+      "offset": 12288
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "QCH_CON_USB32DRD_QCH_EUSBPHY",
+      "offset": 12456
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "QCH_CON_USB32DRD_QCH_EUSBCTL",
+      "offset": 12472
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "QCH_CON_USB32DRD_QCH_SUBCTL",
+      "offset": 12476
+    },
+    {
+      "block": "CMU_HSI0",
+      "name": "QCH_CON_USB32DRD_QCH_LINK",
+      "offset": 12480
+    }
+  ],
+  "hardware_verified": false
+}
