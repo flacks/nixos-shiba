@@ -1,7 +1,7 @@
 # HSI2C11 standard I2C and regmap boundary
 
 Probe16 now qualifies the fixed revision04/RX2 path through the real stack.
-Other transfer shapes remain hardware-unqualified; Android return is pending.
+Other transfer shapes remain hardware-unqualified; Android B return is verified.
 
 Next driver-parity step after streamed TX32 host/native verification. No TCPC
 policy driver, character device, suspend or additional bus/client is enabled.
@@ -92,8 +92,9 @@ gates subsequently passed. One RAM boot exit0, no retry. Host functions.store
 rejected undefined session_id after the boot runner completed immediately;
 its saved boot-result proves exit0 and the device command was not repeated.
 
-Owner was told DISCONNECT NOW only after closure, then physical Fastboot Start
-with jig detached. Android return is pending. Do not query device until owner
-reports actual GrapheneOS unlocked+jig reconnected. No agent return reboot,
+ADB at 2026-10-24T16:29:06.145595+00:00 verifies GrapheneOS2026102101/B boot-complete with
+unchanged bootloader/radio. Owner reports the screen unlocked and jig reconnected.
+Boot reasons: `watchdog,apc,early` / `watchdog`. The off-UART reset sequence was
+not observed, so automatic return remains unqualified. No agent return reboot,
 flash/slot/partition/firmware/eUICC changes. The fixed RX2 path is the qualified
 operation; streamed TX32/other shapes, TCPC policy, ALERT and USB remain pending.
