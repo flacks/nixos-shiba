@@ -129,6 +129,14 @@ int main(void){
  setup(&x,msgs,2);assert(i2c_transfer(&adap,msgs,2)==2&&!locked);retired(&x);
  struct i2c_client client={.adapter=&adap,.addr=0x25};
  setup(&x,msgs,2);assert(regmap_i2c_read(&client.dev,&reg,1,rx,2)==0&&starts==2);retired(&x);
+ /* Repeater diagnostic shape: fixed pointer b0 at 3e, exactly one RX byte. */
+ u8 repeater_reg=0xb0,repeater_rx=0;
+ struct i2c_msg repeater_msgs[2]={{0x3e,0,1,&repeater_reg},{0x3e,I2C_M_RD,1,&repeater_rx}};
+ struct i2c_client repeater={.adapter=&adap,.addr=0x3e};
+ setup(&x,repeater_msgs,2);
+ assert(regmap_i2c_read(&repeater.dev,&repeater_reg,1,&repeater_rx,1)==0&&starts==2&&rx_count==1);
+ retired(&x);
+ puts("repeater b0/RX1 traverses actual regmap-I2C, I2C core and normal callback");
  unsigned int invalid=0;
  for(unsigned int i=0;i<2;i++){
   struct i2c_msg saved=msgs[i];

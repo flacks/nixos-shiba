@@ -9,7 +9,8 @@ import sys
 import tempfile
 
 root = Path(sys.argv[1])
-regmap_integration = '--regmap-integration' in sys.argv[2:]
+repeater_integration = '--repeater-integration' in sys.argv[2:]
+regmap_integration = '--regmap-integration' in sys.argv[2:] or repeater_integration
 id_integration = '--id-read-integration' in sys.argv[2:] or regmap_integration
 raw = (root/'drivers/i2c/busses/i2c-exynos5.c').read_text()
 
@@ -240,6 +241,30 @@ void i2c_del_adapter(struct i2c_adapter *a){assert(a==&instance.adap&&registered
 '''
     suffix = suffix.replace('33 actual-C ID-enabled probe/reset/IRQ/cleanup cases',
                             '33 actual-C regmap-enabled probe/reset/IRQ/cleanup cases')
+
+if repeater_integration:
+    prefix = prefix.replace('#define CONFIG_SHIBA_HSI2C11_ID_READ 1',
+                            '#define CONFIG_SHIBA_HSI2C11_ID_READ 0\n#define CONFIG_SHIBA_HSI2C11_REPEATER_READ 1')
+    prefix = prefix.replace('#define CONFIG_SHIBA_HSI2C11_REGMAP_READ 1',
+                            '#define CONFIG_SHIBA_HSI2C11_REGMAP_READ 0')
+    prefix = prefix.replace('#define CONFIG_SHIBA_HSI2C11_TRANSFERS 0',
+                            '#define CONFIG_SHIBA_HSI2C11_TRANSFERS 1')
+    prefix = prefix.replace('struct shiba_hsi2c_id', 'struct shiba_hsi2c_repeater')
+    prefix = prefix.replace('shiba_hsi2c_read_identity', 'shiba_hsi2c_read_repeater')
+    prefix += '''
+static int zuma_hsi2c_transfer(struct zuma_hsi2c_xfer *x,struct i2c_msg *m,int n){
+ (void)x;(void)m;(void)n;assert(false);return -EIO;
+}
+'''
+    # Normal callback and transport are tested in hsi2c11-i2c-core.py. This
+    # fixture checks probe/diagnostic ordering and teardown, mocking the helper.
+    start = suffix.index('   unsigned int r=reads,w=writes,c=clock_calls,q=irq_calls;')
+    end = suffix.index('   mmio[0x24/4]=0xfff;', start)
+    suffix = suffix[:start] + suffix[end:]
+    suffix = suffix.replace('33 actual-C regmap-enabled probe/reset/IRQ/cleanup cases',
+                            '33 actual-C repeater-enabled probe/reset/IRQ/cleanup cases')
+    suffix = suffix.replace('passed; callbacks perform no IO',
+                            'passed; diagnostic boundary mocked')
 
 body = prefix + '\n' + defines + '\n' + variant + '\nstatic const struct exynos_hsi2c_variant zuma_hsi2c_data={64,I2C_TYPE_ZUMA};\n'
 for name in functions:

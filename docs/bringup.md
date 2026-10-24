@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage21: fixed repeater revision probe
+
+One default-off diagnostic reads address3e/registerb0/RX1 through regmap and
+the registered bounded adapter. It replaces the TCPC identity read, consumes
+one attempt, and synchronously removes its temporary client. Host tests pass;
+native build and wire qualification are separate. No repeater policy, supply,
+reset, tuning or PHY operation is introduced. See `repeater-revision.md`.
+
 ## Source stage20: MAX77759 register profile
 
 The existing MAX77759 compatible now selects chip-specific init: vendor banks
