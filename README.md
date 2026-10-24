@@ -38,9 +38,11 @@ unbound. The vendor/TCPM init contract now has explicit completion/error handlin
 with passing host/native checks;
 see `docs/tcpc-init-contract.md`. Contaminant errors now preserve the prior
 classification and reach callers; serialized best-effort field recovery has
-passing host/native checks. See `docs/tcpc-contaminant-errors.md`. Next: MAX77759 board parity, then
-repeater/PHY/DWC3 and
-USB/RNDIS. Mobile NixOS stage 1 remains pending; no full NixOS configuration is
+passing host/native checks. See `docs/tcpc-contaminant-errors.md`. The MAX77759
+register profile now has specific match data and host fault/field coverage;
+see `docs/max77759-init-profile.md`. Shiba clients remain disabled.
+Next: explicit USB2 board owners and repeater/PHY/DWC3 toward RNDIS.
+Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 
 During the trial, GrapheneOS completed its staged OTA from 2026101601/A to

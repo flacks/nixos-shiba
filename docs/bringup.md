@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage20: MAX77759 register profile
+
+The existing MAX77759 compatible now selects chip-specific init: vendor banks
+masked, POWER_CTRL fields preserved with bleed enabled, vendor VCONN300mA and
+extended-status ordering. Legacy MAX33359 writes remain unchanged. UNINIT
+defers probe before writes; common reset-fault clear uses one byte. Host checks
+pass; all Shiba clients remain disabled. See `max77759-init-profile.md`.
+
 ## Source stage19: contaminant errors and field recovery
 
 Contaminant checks return errno and preserve the previous classification on
