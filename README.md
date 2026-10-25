@@ -51,7 +51,10 @@ stable PMU1/1/3 and verified GrapheneOS B return. The physical link selects
 the ALT path; PHY reference uses PLL_USB/divider. See `docs/hsi0-clock-state.md`.
 Source stage27 adds the default-off Zuma USB2 BLKCON/DWC3 glue and independent
 VBUS/data-grant gating; see [docs/zuma-usb2-glue.md](docs/zuma-usb2-glue.md).
-Board activation and RNDIS remain pending.
+Source stage28 adds retained HSI0 USB2 clocks with real input/domain holds;
+see [docs/hsi0-usb2-clocks.md](docs/hsi0-usb2-clocks.md). Upstream clocks,
+genpd/PMIC and repeater supply/reset wiring still block board activation.
+USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 

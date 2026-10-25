@@ -1,5 +1,16 @@
 # Driver work
 
+## Source stage28: retained HSI0 USB2 clocks
+
+The default-off provider holds real oscillator/ALT inputs and an attached
+power domain, validates the inherited PLL/mux/divider/QCH profile, and holds
+eleven USB2 gates without retuning routes. Four CCF outputs keep REF, LINK,
+APB and control BUS distinct. Unknown rates and invalid snapshots fail;
+atomic callbacks avoid sleeping APIs. This is a limited handoff owner, not
+full Zuma CMU/PMIC or suspend support. Real upstream clock/domain providers,
+repeater 1.8 V/RESETB and combined board qualification remain next.
+See [hsi0-usb2-clocks.md](hsi0-usb2-clocks.md).
+
 ## Source stage27: Zuma USB2 BLKCON/DWC3 glue
 
 The default-off peripheral/high-speed glue now owns BLKCON and one synchronous
