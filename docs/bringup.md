@@ -1,5 +1,14 @@
 # Driver work
 
+## Source stage29: ACPM request and live-index bounds
+
+Three existing functions now reject empty/overflowing requests, missing RX
+storage, unsupported geometry and invalid observed ring indices before unsafe
+access/publication. Existing queue spacing is preserved. The vendor audit
+matches several ABI fields but identifies SRAM/discovery, two-element
+headroom and mailbox/child ownership gates before Zuma activation.
+See [acpm-transfer-bounds.md](acpm-transfer-bounds.md).
+
 ## Source stage28: retained HSI0 USB2 clocks
 
 The default-off provider holds real oscillator/ALT inputs and an attached

@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Run actual ACPM request/wait/RX functions with modeled MMIO/mailbox."""
+from contextlib import nullcontext
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+source = (root / 'drivers/firmware/samsung/exynos-acpm.c').read_text()
+
+
+def function(name):
+    match = re.search(r'^(?:static )?int\s+' + name + r'\([^;]*?\)\n\{', source, re.M)
+    if not match:
+        raise SystemExit(f'missing actual function: {name}')
+    end = source.index('{', match.start()) + 1
+    depth = 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[match.start():end]
+
+
+body = Path(__file__).with_suffix('.c').read_text()
+for name in ['acpm_get_rx', 'acpm_wait_for_queue_slots', 'acpm_do_xfer']:
+    body = body.replace(f'/* ACTUAL {name} */', function(name))
+output = Path(sys.argv[sys.argv.index('--output-dir') + 1]) if '--output-dir' in sys.argv else None
+if output:
+    output.mkdir(parents=True, exist_ok=False)
+with nullcontext(str(output)) if output else tempfile.TemporaryDirectory(prefix='acpm-bounds-') as tmp:
+    c = Path(tmp) / 'actual.c'
+    binary = Path(tmp) / 'actual'
+    c.write_text(body)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-unused-parameter', '-Wno-unused-function',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

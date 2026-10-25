@@ -54,6 +54,8 @@ VBUS/data-grant gating; see [docs/zuma-usb2-glue.md](docs/zuma-usb2-glue.md).
 Source stage28 adds retained HSI0 USB2 clocks with real input/domain holds;
 see [docs/hsi0-usb2-clocks.md](docs/hsi0-usb2-clocks.md). Upstream clocks,
 genpd/PMIC and repeater supply/reset wiring still block board activation.
+Source stage29 hardens ACPM request/ring bounds before Zuma transport
+activation; see [docs/acpm-transfer-bounds.md](docs/acpm-transfer-bounds.md).
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
