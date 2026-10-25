@@ -1,5 +1,12 @@
 # Driver work
 
+## Source stage23: SNPS eUSB2 clock-error ownership
+
+The kernel fork now retains the successfully created PHY for unsupported-clock
+error reporting. Actual-C host, independent and strict native ARM object
+checks pass. Production pins and the stage22 hardware qualification remain
+unchanged. See [snps-eusb2-clock-owner.md](snps-eusb2-clock-owner.md).
+
 ## Stage22: HSI0 clock and power observation qualified
 
 The single RAM boot captures two read-only HSI0 clock snapshots through the
