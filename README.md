@@ -49,6 +49,9 @@ remain next toward RNDIS; see `docs/usb2-phy-owners.md`.
 Probe22 qualifies two identical 52-register HSI0/TOP clock snapshots with
 stable PMU1/1/3 and verified GrapheneOS B return. The physical link selects
 the ALT path; PHY reference uses PLL_USB/divider. See `docs/hsi0-clock-state.md`.
+Source stage27 adds the default-off Zuma USB2 BLKCON/DWC3 glue and independent
+VBUS/data-grant gating; see [docs/zuma-usb2-glue.md](docs/zuma-usb2-glue.md).
+Board activation and RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 

@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage27: Zuma USB2 BLKCON/DWC3 glue
+
+The default-off peripheral/high-speed glue now owns BLKCON and one synchronous
+DWC3 core, retaining real clocks/domain while bound. Physical VBUS and TCPM
+data grants drive an independent UDC gate; hardware connection failures latch
+reuse disabled, with callback drain before teardown. Board activation and
+RNDIS remain pending. See [zuma-usb2-glue.md](zuma-usb2-glue.md).
+
 ## Source stage26: error-aware TCPM physical VBUS
 
 BLKCON/DWC3 design work found signed controller-read errors converted into
