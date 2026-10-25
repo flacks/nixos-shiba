@@ -1,5 +1,12 @@
 # Driver work
 
+## Source stage24: TUSB2E11 PHY provider
+
+A default-off, per-device I2C/generic-PHY provider owns real supply references,
+optional reset, readiness, masked register control and error cleanup. Board
+binding remains gated on real rails/reset and Zuma consumer/glue ownership.
+See [tusb2e11-provider.md](tusb2e11-provider.md).
+
 ## Source stage23: SNPS eUSB2 clock-error ownership
 
 The kernel fork now retains the successfully created PHY for unsupported-clock
