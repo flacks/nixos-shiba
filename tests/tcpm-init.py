@@ -27,6 +27,8 @@ prefix=r"""
 #define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)
 #define ERR_CAST(p) ((void *)(p))
 #define EXPORT_SYMBOL_GPL(x)
+#define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) (READ_ONCE(x) = (v))
 struct device {int unused;};struct tcpc_dev;
 enum typec_cc_status {TYPEC_CC_OPEN};
 struct tcpc_dev {
@@ -50,7 +52,7 @@ struct tcpm_port {
  struct {void *identity;}partner_desc;int partner_ident;
  void *role_sw,*psy,**pds;
  struct typec_port *typec_port;void *port_altmode[ALTMODE_DISCOVERY_MAX];
- bool registered,vbus_present,vbus_never_low,vbus_vsafe0v;
+ bool registered,vbus_present,vbus_never_low,vbus_vsafe0v;int vbus_status;
 };
 static struct tcpm_port allocated;
 static struct kthread_worker worker;
@@ -60,6 +62,7 @@ static int hw_result,init_calls,policy_calls,reset_calls,error_logs,state_calls;
 static int worker_live,role_live,pd_live,debug_live,typec_live,alt_live,exposed_before_init;
 static int caps_error,vdos_error,pd_error,typec_error,step,init_step,typec_step;
 static int mutex_depth;
+static int publication_checks,reset_status_checks;
 static void stub(void){}
 #define tcpm_state_machine_work stub
 #define vdm_state_machine_work stub
@@ -71,7 +74,7 @@ static void stub(void){}
 #define enable_frs_timer_handler stub
 #define vdm_discovery_timer_handler stub
 static int tcpm_ops,tcpm_altmode_ops,tcpm_cable_ops;
-static int hardware_init(struct tcpc_dev *t){(void)t;assert(mutex_depth==1);init_calls++;init_step=++step;return hw_result;}
+static int hardware_init(struct tcpc_dev *t){(void)t;assert(mutex_depth==1);assert(allocated.vbus_status==-ENODATA);reset_status_checks++;init_calls++;init_step=++step;return hw_result;}
 static int get_vbus(struct tcpc_dev *t){(void)t;policy_calls++;return 0;}
 static int get_cc(struct tcpc_dev *t,enum typec_cc_status *a,enum typec_cc_status *b){(void)t;*a=*b=TYPEC_CC_OPEN;policy_calls++;return 0;}
 static void tcpm_reset_port(struct tcpm_port *p){(void)p;reset_calls++;}
@@ -99,7 +102,7 @@ static void tcpm_fw_get_pd_revision(struct tcpm_port *p,void *f){(void)p;(void)f
 static void *fwnode_usb_role_switch_get(void *f){(void)f;role_live++;return (void *)1;}
 static void *usb_role_switch_get(struct device *d){(void)d;assert(0);return NULL;}
 static void usb_role_switch_put(void *s){assert(s==(void *)1 && role_live==1);role_live--;}
-static int devm_tcpm_psy_register(struct tcpm_port *p){p->psy=(void *)1;return 0;}
+static int devm_tcpm_psy_register(struct tcpm_port *p){assert(p->vbus_status==-ENODATA);publication_checks++;p->psy=(void *)1;return 0;}
 static void power_supply_changed(void *p){assert(p==(void *)1);}
 static int tcpm_port_register_pd(struct tcpm_port *p){if(pd_error)return pd_error;pd_live++;p->pds=pd_list;return 0;}
 static void tcpm_port_unregister_pd(struct tcpm_port *p){(void)p;assert(pd_live==1);pd_live--;}
@@ -112,6 +115,7 @@ static void setup(void){
  hw_result=init_calls=policy_calls=reset_calls=error_logs=state_calls=0;
  worker_live=role_live=pd_live=debug_live=typec_live=alt_live=exposed_before_init=0;
  caps_error=vdos_error=pd_error=typec_error=step=init_step=typec_step=mutex_depth=0;
+ publication_checks=reset_status_checks=0;
 }
 """
 main=r"""
@@ -131,6 +135,7 @@ int main(void){
  assert(worker_live==1 && role_live==1 && pd_live==1 && debug_live==1 && typec_live==1 && alt_live==2 && !mutex_depth);
  assert(policy_calls==2 && reset_calls==1 && state_calls==2);
  for(unsigned int e=0;e<5;e++){
+  p->vbus_status=1;
   hw_result=errors[e];init_calls=policy_calls=reset_calls=state_calls=error_logs=0;
   tcpm_tcpc_reset(p);
   assert(init_calls==1 && !policy_calls && !reset_calls && !state_calls && error_logs==1 && !mutex_depth);
@@ -148,7 +153,7 @@ if '--no-init' in sys.argv:
  puts("missing mandatory init callback rejected before allocation");
 }
 '''
-body=''.join(function(n) for n in ['tcpm_init','tcpm_tcpc_reset','tcpm_register_port'])
+body=''.join(function(n) for n in ['tcpm_set_vbus_status','tcpm_read_vbus','tcpm_init','tcpm_tcpc_reset','tcpm_register_port'])
 with tempfile.TemporaryDirectory(prefix='shiba-tcpm-init-') as d:
  c=Path(d)/'test.c';exe=Path(d)/'test';c.write_text('#define EPROBE_DEFER 517\n'+prefix+body+main)
  subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)

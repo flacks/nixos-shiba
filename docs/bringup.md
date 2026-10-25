@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage26: error-aware TCPM physical VBUS
+
+BLKCON/DWC3 design work found signed controller-read errors converted into
+VBUS-on. TCPM now validates event/init samples and exposes a separate physical
+`PRESENT` snapshot that returns errors; charge `ONLINE` remains unchanged.
+Reset/publication/teardown validity is explicit. Glue and board activation
+remain next. See [tcpm-vbus.md](tcpm-vbus.md).
+
 ## Source stage25: Zuma minor0 eUSB2 PHY
 
 The default-off Zuma provider owns a separate eUSB register window, real
