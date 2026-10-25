@@ -1,11 +1,13 @@
 # Driver work
 
-## Source stage22: HSI0 clock and power observation
+## Stage22: HSI0 clock and power observation qualified
 
-The next candidate takes two read-only HSI0 clock snapshots through the
+The single RAM boot captures two read-only HSI0 clock snapshots through the
 existing provider's owned TOP mapping. It checks PMU power/status before each
 sample and tuple stability afterward; a failure preserves the qualified I2C
-provider. Host checks pass; native and hardware evidence are separate. See
+provider. Host/native checks and hardware capture pass: 52 identical CMU
+registers, PMU1/1/3, inherited repeater03/RX1 retained; GrapheneOS B return
+verified. The selected physical link uses ALT. See
 [hsi0-clock-state.md](hsi0-clock-state.md).
 
 ## Stage21: fixed repeater revision probe qualified

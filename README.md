@@ -46,8 +46,9 @@ Probe21 qualifies a read-only repeater revision read (03/RX1, clean reset
 and stable IRQ accounting) with verified GrapheneOS B recovery; see
 `docs/repeater-revision.md`. USB2 board owners and repeater/PHY/DWC3 integration
 remain next toward RNDIS; see `docs/usb2-phy-owners.md`.
-The next candidate observes HSI0 reference/link/eUSB APB clocks and power state;
-see `docs/hsi0-clock-state.md`. Its host checks pass; hardware remains stage21.
+Probe22 qualifies two identical 52-register HSI0/TOP clock snapshots with
+stable PMU1/1/3 and verified GrapheneOS B return. The physical link selects
+the ALT path; PHY reference uses PLL_USB/divider. See `docs/hsi0-clock-state.md`.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
 

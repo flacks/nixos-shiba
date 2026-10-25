@@ -35,3 +35,45 @@ dummy supplies, fabricated clock aliases or ignored initialization errors.
 The stage21 repeater revision read is now hardware-qualified; see
 [repeater-revision.md](repeater-revision.md). It does not establish the supply
 or reset lifecycle needed for a provider.
+
+## Captured HSI0 handoff
+
+
+Stage22 observes a usable inherited HSI0 handoff; it does not initialize the
+PHY or prove a USB link. Both samples contain identical raw clock state and
+PMU configuration/status/UTMI `1/1/3`. UTMI bit0 is set; downstream treats this
+as de-isolated. The tuple does not hold the power domain against firmware.
+
+The captured selectors, interpreted through the pinned Android16 CAL parents,
+give these paths:
+
+| Consumer | Selected path in this capture |
+| --- | --- |
+| Physical USBLINK/SUBCTL/eUSB control | HSI0_NOC select1 -> ALT_USER select1 -> CLK_HSI0_ALT |
+| eUSB APB and reset synchronizer | HSI0_NOC above -> EUSB divider field1 |
+| eUSB PHY reference and suspend | USB20_REF select0 -> DIV_HSI0_USB field31 -> PLL_USB |
+| Vendor USB32DRD QCH parent | USB32DRD select0 -> DIV_HSI0_USB -> PLL_USB |
+
+The physical link therefore uses the ALT branch, rather than the observed TOP
+NOC PLL branch. Do not reuse the PERIC1 rate decoder for it. The source's fixed
+ALT rate is a model, not a measured rate. PLL_USB is enabled/stable with
+P4/M200/S1/F0; its reference input and actual delivered frequency still need
+an explicit source/board contract before publishing a CCF rate. The reference
+divider field31 is not itself a frequency measurement.
+
+All captured physical USB2 gates have CG_VAL1. All five captured QCH words
+are `2`: ENABLE0/CLOCK_REQ1/IGNORE_FORCE_PM_EN0. These fields describe handoff
+configuration; they do not prove delivered clock edges or a working PHY.
+
+Use this evidence to constrain a bounded first USB2 peripheral implementation:
+preserve and validate the selected handoff before introducing clock changes;
+keep the physical link/APB/reference paths distinct; ground the Zuma minor0
+PHY sequence and real repeater supply/reset dependencies; then integrate DWC3
+and the gadget/RNDIS path. A provider must report actual dependencies and unwind
+failures, rather than borrowing Exynos2200 names or adding dummy regulators.
+CC/VBUS and the MAX77759 data-switch state still need ownership. Full charging,
+FRS and alternate-mode parity can follow the bounded USB2 recovery channel.
+
+Evidence: `runtime-summary.json`, `clock-fields.json`, the independently pinned
+`source-audit-registers.json`, and downstream CAL `node.c` parent arrays at
+901-914 and 1125-1127. No new device operation is authorized by this note.
