@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage25: Zuma minor0 eUSB2 PHY
+
+The default-off Zuma provider owns a separate eUSB register window, real
+clock/rate references, a required repeater and a bound-lifetime genpd hold.
+It checks inherited UTMI isolation and prevents power-on after incomplete
+cleanup. BLKCON glue and Shiba activation remain separate gates.
+See [zuma-eusb2.md](zuma-eusb2.md).
+
 ## Source stage24: TUSB2E11 PHY provider
 
 A default-off, per-device I2C/generic-PHY provider owns real supply references,
