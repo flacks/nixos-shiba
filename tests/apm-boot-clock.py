@@ -15,5 +15,5 @@ out=Path(sys.argv[sys.argv.index('--output-dir')+1]) if '--output-dir' in sys.ar
 if out:out.mkdir(exist_ok=False,parents=True)
 with nullcontext(str(out)) if out else tempfile.TemporaryDirectory(prefix='apm-boot-clock-') as folder:
     c=Path(folder)/'actual.c';binary=Path(folder)/'actual';c.write_text(body)
-    subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-function','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(binary)],check=True)
+    subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-function','-fsanitize=undefined','-fno-sanitize-recover=all',*(['-DCONFIG_SHIBA_APM_BOOT_CLOCK_WINDOW_MS='+sys.argv[sys.argv.index('--window-ms')+1]] if '--window-ms' in sys.argv else []),str(c),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

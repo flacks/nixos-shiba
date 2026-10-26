@@ -66,3 +66,6 @@ No board node, image, protocol/IRQ activation, production pin or config change.
 Next: qualify this limited route in an explicitly bounded image before using it
 for ACPM/PMIC rail work, then USB PHY/glue/DWC3 and RNDIS. Runtime physical root,
 domain and firmware arbitration remain work for the retained-owner profile.
+
+Follow-up: [bounded runtime-feed-gated capture](apm-boot-clock-capture.md) adds the
+confirmed-feed snapshot, configurable window and cached expiry/fault evidence.
