@@ -1,5 +1,11 @@
 # Driver work
 
+## Stage33: restore init kmsg logging
+
+The minimal RAM init returns to the qualified kmsg sink while reusing the
+exact stage32 kernel. Host regression and pipeline checks pass; hardware
+acceptance is pending. See [acpm-init.md](acpm-init.md).
+
 ## Source stage32: resident ACPM descriptors
 
 A default-off diagnostic reads two bounded AP channel-table observations,

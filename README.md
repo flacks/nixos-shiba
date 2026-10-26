@@ -64,6 +64,8 @@ Stage32 adds a bounded resident descriptor observer for the Zuma ACPM profile;
 see [docs/acpm-descriptors.md](docs/acpm-descriptors.md). Its RAM trial captured
 16 stable descriptors; full acceptance failed on missing init output.
 Protocol/mailbox support stays disabled.
+Stage33 restores the qualified kmsg init sink on the same kernel;
+see [docs/acpm-init.md](docs/acpm-init.md). Hardware acceptance is pending.
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
