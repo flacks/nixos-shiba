@@ -1,5 +1,14 @@
 # Driver work
 
+## Source stage30: ACPM SRAM discovery bounds
+
+The existing core validates the header, descriptor table, index words and
+payload spans before using firmware offsets. Captured values drive pointer
+setup; every channel is discovered before mailbox acquisition. Unusable
+geometry skips saved buffers, and transport releases before buffers.
+Spatial bounds do not establish firmware coherence, ownership or a Zuma
+profile. See [acpm-sram-bounds.md](acpm-sram-bounds.md).
+
 ## Source stage29: ACPM request and live-index bounds
 
 Three existing functions now reject empty/overflowing requests, missing RX

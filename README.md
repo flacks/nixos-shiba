@@ -56,6 +56,8 @@ see [docs/hsi0-usb2-clocks.md](docs/hsi0-usb2-clocks.md). Upstream clocks,
 genpd/PMIC and repeater supply/reset wiring still block board activation.
 Source stage29 hardens ACPM request/ring bounds before Zuma transport
 activation; see [docs/acpm-transfer-bounds.md](docs/acpm-transfer-bounds.md).
+Source stage30 bounds ACPM SRAM discovery and orders mailbox cleanup before
+buffers; see [docs/acpm-sram-bounds.md](docs/acpm-sram-bounds.md).
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
