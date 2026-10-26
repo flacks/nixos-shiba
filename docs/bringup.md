@@ -1,5 +1,22 @@
 # Driver work
 
+## Source stage 39: retained APM mailbox PCLK
+
+The default-off provider holds a real PLL_ALV_DIV2_APM input and attached
+real powered domain, then only the FUNC/mailbox gate fields. It preserves
+the captured FUNC/FUNCSRC/NOC/QCH route and reports the actual parent rate.
+No board wiring or clock/IRQ/firmware ownership is invented. Real upstream
+owners and asynchronous mailbox IRQ/mask lifecycle still precede activation;
+see [apm-mailbox-clock.md](apm-mailbox-clock.md).
+
+## Hardware stage 38: APM configuration capture
+
+One RAM boot captured equal seven-register samples at 705/808 ms plus init,
+heartbeat and watchdog feed. ADB verifies GrapheneOS 2026102101/B return with
+unchanged firmware and watchdog reset reason; physical return method/count
+were not observed. The route selects PLL_ALV_DIV2_APM/NOC divide 1; vendor
+nominal 400 MHz is not measured. See stage 39 documentation for decoded policy.
+
 ## Source stage37: CMU_APM clock observation
 
 A default-off seven-register CMU_APM observer is modeled/reviewed and compiled

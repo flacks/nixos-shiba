@@ -82,8 +82,12 @@ Source stage36 resolves that source-level message/error-lifetime contract; see
 clock, power and IRQ ownership still precede compatible activation.
 Source stage37 adds a default-off CMU_APM configuration observer and records
 the real mailbox clock/power/IRQ ownership boundary; see
-[docs/apm-clock-observation.md](docs/apm-clock-observation.md). A separately
-prepared RAM capture remains next.
+[docs/apm-clock-observation.md](docs/apm-clock-observation.md). Stage 38 captured
+two equal seven-register APM samples with init/heartbeat/watchdog feed and verified
+GrapheneOS B return. Stage 39 adds a default-off retained mailbox PCLK provider
+requiring real independent input/domain owners; see
+[docs/apm-mailbox-clock.md](docs/apm-mailbox-clock.md). Firmware and receive IRQ/
+mask ownership still precede activation.
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
