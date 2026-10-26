@@ -1,5 +1,13 @@
 # Driver work
 
+## Source stage32: resident ACPM descriptors
+
+A default-off diagnostic reads two bounded AP channel-table observations,
+without following queue/indirect offsets or enabling protocol/mailbox support.
+One RAM boot captures16 identical descriptors at705/808ms, including PMIC2
+qlen5/size16 and mixed buffer/SACPM channels. Full acceptance remains false
+because init output was absent; recovery verification is pending. See [acpm-descriptors.md](acpm-descriptors.md).
+
 ## Source stage31: ACPM per-profile queue headroom
 
 RX-front spacing is selected by match data; GS101 keeps one entry/minimum

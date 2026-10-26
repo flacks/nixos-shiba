@@ -60,6 +60,10 @@ Source stage30 bounds ACPM SRAM discovery and orders mailbox cleanup before
 buffers; see [docs/acpm-sram-bounds.md](docs/acpm-sram-bounds.md).
 Source stage31 adds per-profile RX spacing while preserving GS101; see
 [docs/acpm-queue-headroom.md](docs/acpm-queue-headroom.md).
+Stage32 adds a bounded resident descriptor observer for the Zuma ACPM profile;
+see [docs/acpm-descriptors.md](docs/acpm-descriptors.md). Its RAM trial captured
+16 stable descriptors; full acceptance failed on missing init output.
+Protocol/mailbox support stays disabled.
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.
