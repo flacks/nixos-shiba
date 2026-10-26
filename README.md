@@ -73,6 +73,10 @@ Source stage34 prepares explicit ACPM queue admission and child policy;
 see [docs/acpm-channel-policy.md](docs/acpm-channel-policy.md).
 No Zuma protocol compatible is selected; mailbox provider ownership still
 precedes transport activation.
+Source stage35 adds inactive mailbox TX/IRQ-mask policy plumbing; see
+[docs/mailbox-polling-policy.md](docs/mailbox-polling-policy.md). Actual core
+replay found retained/retried provider errors and an ACPM message-lifetime
+hazard; resolve that contract before restricted-profile activation.
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.

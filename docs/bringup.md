@@ -1,5 +1,14 @@
 # Driver work
 
+## Source stage35: inactive mailbox policy and core lifetime boundary
+
+An optional provider policy preserves INTMR and checks admitted polling bits,
+with legacy GS101/850 behavior retained. No compatible selects the mode.
+Actual mailbox-core replay shows provider errors are queued/retried and can
+outlive ACPM's stack-local message. Resolve that error/lifetime contract,
+then real clock/power/IRQ ownership, before activation. See
+[mailbox-polling-policy.md](mailbox-polling-policy.md).
+
 ## Source stage34: explicit ACPM channel admission
 
 An optional match-data mask admits only validated normal polling queues;

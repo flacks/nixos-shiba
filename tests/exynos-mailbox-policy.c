@@ -1,0 +1,300 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+
+typedef uint32_t u32;
+#define __iomem
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((UINT32_MAX << (l)) & (UINT32_MAX >> (31 - (h))))
+#define HWEIGHT32(n) __builtin_popcount(n)
+#define GFP_KERNEL 0
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define dev_err(...) ((void)0)
+#define dev_err_probe(dev, err, ...) (err)
+#define EXYNOS_MBOX_CHAN_TYPE_DOORBELL 0
+
+struct device { void *driver_data; };
+struct platform_device { struct device dev; };
+struct clk { int unused; };
+struct mbox_client { int unused; };
+struct mbox_controller;
+struct mbox_chan { struct mbox_controller *mbox; struct mbox_client *cl; };
+struct mbox_chan_ops { int (*send_data)(struct mbox_chan *, void *); };
+struct of_phandle_args { int args_count; };
+struct mbox_controller {
+    struct device *dev;
+    struct mbox_chan *chans;
+    const struct mbox_chan_ops *ops;
+    struct mbox_chan *(*of_xlate)(struct mbox_controller *, const struct of_phandle_args *);
+    int num_chans;
+};
+struct exynos_mbox_msg { unsigned chan_id, chan_type; };
+/* ACTUAL DATA */
+/* POLICY PRESENT */
+
+static struct exynos_mbox_driver_data match;
+static struct platform_device target;
+static struct clk pclk;
+static u32 registers[0x1000 / 4];
+static unsigned maps, clock_gets, reads, writes, allocations, registrations, cases;
+static unsigned fail_alloc, fail_map, fail_clock, fail_register;
+static bool no_match, held, registered;
+struct action { void (*fn)(void *); void *data; };
+static struct action actions[8];
+static unsigned action_count;
+
+static void free_mem(void *p) { free(p); }
+static void drop_clock(void *p) { assert(held && !registered); held = false; }
+static void unregister(void *p) { assert(held && registered); registered = false; }
+static void *device_get_match_data(struct device *d) { return no_match ? NULL : &match; }
+static void *dev_get_drvdata(struct device *d) { return d->driver_data; }
+static void platform_set_drvdata(struct platform_device *p, void *d) { p->dev.driver_data = d; }
+static void *devm_kcalloc(struct device *d, size_t n, size_t s, int flags)
+{
+    if (++allocations == fail_alloc) return NULL;
+    void *p = calloc(n, s);
+    assert(p && action_count < 8);
+    actions[action_count++] = (struct action){free_mem, p};
+    return p;
+}
+static void *devm_kzalloc(struct device *d, size_t s, int flags)
+{ return devm_kcalloc(d, 1, s, flags); }
+static void *devm_platform_ioremap_resource(struct platform_device *p, unsigned i)
+{ maps++; return fail_map ? ERR_PTR(-EBUSY) : registers; }
+static struct clk *devm_clk_get_enabled(struct device *d, const char *name)
+{
+    clock_gets++; assert(strcmp(name, "pclk") == 0 && !held);
+    if (fail_clock) return ERR_PTR(-EIO);
+    held = true; actions[action_count++] = (struct action){drop_clock, NULL};
+    return &pclk;
+}
+static int devm_mbox_controller_register(struct device *d, struct mbox_controller *m)
+{
+    registrations++; assert(held && !registered);
+    if (fail_register) return -EBUSY;
+    for (int i = 0; i < m->num_chans; i++) m->chans[i].mbox = m;
+    registered = true; actions[action_count++] = (struct action){unregister, m};
+    return 0;
+}
+static void check_reg(const void *p)
+{
+    uintptr_t offset = (uintptr_t)p - (uintptr_t)registers;
+    assert(held && offset < sizeof(registers) && offset % 4 == 0);
+}
+static u32 readl(const void *p) { check_reg(p); reads++; return *(const u32 *)p; }
+static void writel(u32 v, void *p) { check_reg(p); writes++; *(u32 *)p = v; }
+
+/* ACTUAL HELPERS */
+/* ACTUAL exynos_mbox_send_data */
+/* ACTUAL OPS */
+/* ACTUAL exynos_mbox_of_xlate */
+/* ACTUAL exynos_mbox_probe */
+
+static void reset(bool preserve, u32 mask)
+{
+    assert(!action_count && !held && !registered);
+    memset(&target, 0, sizeof(target)); memset(registers, 0, sizeof(registers));
+    match = exynos_gs101_mbox_data;
+#ifdef HAS_POLLING_POLICY
+    match.tx_mask = mask; match.preserve_irq_mask = preserve;
+#endif
+    maps = clock_gets = reads = writes = allocations = registrations = 0;
+    fail_alloc = fail_map = fail_clock = fail_register = 0;
+    no_match = false;
+}
+static void cleanup(void)
+{
+    while (action_count) { struct action a = actions[--action_count]; a.fn(a.data); }
+    assert(!held && !registered);
+}
+
+static void preserved_probe(void)
+{
+    assert(exynos850_mbox_data.intmr == 0x24);
+    reset(true, BIT(2)); registers[0x28 / 4] = 0x4797;
+    assert(exynos_mbox_probe(&target) == 0);
+    assert(writes == 0 && reads == 1 && held && registered);
+    assert(registers[0x28 / 4] == 0x4797);
+    cleanup(); assert(writes == 0);
+    cases++;
+}
+
+static void admitted_doorbells(void)
+{
+    for (unsigned id = 0; id < 18; id++) {
+        reset(true, BIT(2)); registers[0x28 / 4] = 0x4797;
+        assert(exynos_mbox_probe(&target) == 0);
+        struct exynos_mbox *b = target.dev.driver_data;
+        struct exynos_mbox_msg msg = {.chan_id = id, .chan_type = 0};
+        int expected = id >= 16 ? -EINVAL : id == 2 ? 0 : -EOPNOTSUPP;
+        assert(b->mbox->ops->send_data(&b->mbox->chans[0], &msg) == expected);
+        assert(writes == (id == 2));
+        if (id != 2) assert(reads == 1);
+        assert(registers[0x28 / 4] == 0x4797);
+        if (id == 2) assert(registers[0x40 / 4] == BIT(2));
+        cleanup(); cases++;
+    }
+    reset(true, BIT(2)); registers[0x28 / 4] = 0x4797;
+    assert(exynos_mbox_probe(&target) == 0);
+    struct exynos_mbox *b = target.dev.driver_data;
+    struct exynos_mbox_msg msg = {.chan_id = 2, .chan_type = 0};
+    registers[0x28 / 4] &= ~BIT(2);
+    assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EIO);
+    assert(reads == 2 && writes == 0);
+    cleanup(); cases++;
+}
+
+static void match_validation(void)
+{
+#ifdef HAS_POLLING_POLICY
+    for (unsigned mode = 0; mode < 10; mode++) {
+        reset(true, BIT(2)); registers[0x28 / 4] = 0x4797;
+        if (mode == 0) match.num_chans = 0;
+        if (mode == 1) match.num_chans = -1;
+        if (mode == 2) match.num_chans = 33;
+        if (mode == 3) match.intgr_shift = 17;
+        if (mode == 4) match.intgr_shift = 32;
+        if (mode == 5) match.intgr_shift = UINT32_MAX;
+        if (mode == 6) match.tx_mask = 0;
+        if (mode == 7) match.tx_mask = BIT(16);
+        if (mode == 8) match.tx_mask = UINT32_MAX;
+        if (mode == 9) match.intmr_mask &= ~BIT(2);
+        assert(exynos_mbox_probe(&target) == -EINVAL);
+        assert(!allocations && !maps && !clock_gets && !reads && !writes && !registrations);
+        cleanup(); cases++;
+    }
+#endif
+}
+
+static void mask_matrices(void)
+{
+    for (unsigned mode = 0; mode < 2; mode++)
+        for (unsigned bits = 0; bits <= 0xffff; bits++) {
+            unsigned admitted = mode ? bits : BIT(2);
+            u32 resident = 0xa5a50000U | (mode ? 0x4797 : bits);
+            reset(true, admitted); registers[0x28 / 4] = resident;
+            int expected = !admitted ? -EINVAL : (admitted & ~resident) ? -EIO : 0;
+            assert(exynos_mbox_probe(&target) == expected);
+            assert(writes == 0 && registers[0x28 / 4] == resident);
+            if (!expected) {
+                struct exynos_mbox *b = target.dev.driver_data;
+                unsigned id = __builtin_ctz(admitted);
+                struct exynos_mbox_msg msg = {.chan_id = id, .chan_type = 0};
+                assert(exynos_mbox_send_data(&b->mbox->chans[15], &msg) == 0);
+                assert(writes == 1 && registers[0x40 / 4] == BIT(id));
+                assert(registers[0x28 / 4] == resident);
+            }
+            unsigned old_writes = writes;
+            cleanup(); assert(writes == old_writes); cases++;
+        }
+    for (unsigned count = 1; count <= 32; count++)
+        for (unsigned shift = 0; shift <= 32; shift++) {
+            reset(true, BIT(count - 1));
+#ifdef HAS_POLLING_POLICY
+            match.num_chans = count; match.intgr_shift = shift;
+            match.intmr_mask = UINT32_MAX;
+#endif
+            registers[0x28 / 4] = UINT32_MAX;
+            if (count + shift > 32) {
+                assert(exynos_mbox_probe(&target) == -EINVAL);
+                assert(!maps && !clock_gets && !reads && !writes);
+            } else {
+                assert(exynos_mbox_probe(&target) == 0);
+                struct exynos_mbox *b = target.dev.driver_data;
+                struct exynos_mbox_msg msg = {.chan_id = count - 1, .chan_type = 0};
+                assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == 0);
+                assert(registers[0x40 / 4] == (u32)(UINT64_C(1) << (count - 1 + shift)));
+            }
+            cleanup(); cases++;
+        }
+}
+
+static void legacy_and_xlate(void)
+{
+    for (unsigned profile = 0; profile < 2; profile++) {
+        reset(false, 0xffff);
+        match = profile ? exynos850_mbox_data : exynos_gs101_mbox_data;
+        registers[match.intmr / 4] = 0xdead0000;
+        assert(exynos_mbox_probe(&target) == 0);
+        assert(writes == 1 && reads == 0 && registers[match.intmr / 4] == 0xffff);
+        struct exynos_mbox *b = target.dev.driver_data;
+        for (unsigned id = 0; id < 16; id++) {
+            struct exynos_mbox_msg msg = {.chan_id = id, .chan_type = 0};
+            assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == 0);
+            assert(registers[match.intgr / 4] == (u32)(UINT64_C(1) << (id + (profile ? 16 : 0))));
+            cases++;
+        }
+        assert(reads == 0 && writes == 17);
+        const unsigned invalid_ids[] = {16, 32, UINT32_MAX};
+        for (unsigned i = 0; i < 3; i++) {
+            struct exynos_mbox_msg msg = {.chan_id = invalid_ids[i], .chan_type = 0};
+            assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EINVAL);
+            cases++;
+        }
+        struct exynos_mbox_msg msg = {.chan_id = 2, .chan_type = 1};
+        assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EINVAL);
+        assert(reads == 0 && writes == 17); cases++;
+        struct of_phandle_args args = {.args_count = 0};
+        struct mbox_client client;
+        for (int i = 0; i < 16; i++) {
+            struct mbox_chan *chan = b->mbox->of_xlate(b->mbox, &args);
+            assert(chan == &b->mbox->chans[i]); chan->cl = &client; cases++;
+        }
+        assert(PTR_ERR(b->mbox->of_xlate(b->mbox, &args)) == -EINVAL); cases++;
+        b->mbox->chans[7].cl = NULL;
+        assert(b->mbox->of_xlate(b->mbox, &args) == &b->mbox->chans[7]); cases++;
+        args.args_count = 1;
+        assert(PTR_ERR(b->mbox->of_xlate(b->mbox, &args)) == -EINVAL); cases++;
+        unsigned old_writes = writes;
+        cleanup(); assert(writes == old_writes);
+    }
+}
+
+static void probe_failures(void)
+{
+    for (unsigned failure = 0; failure < 7; failure++) {
+        reset(true, BIT(2)); registers[0x28 / 4] = 0x4797;
+        if (failure == 0) no_match = true;
+        if (failure >= 1 && failure <= 3) fail_alloc = failure;
+        if (failure == 4) fail_map = 1;
+        if (failure == 5) fail_clock = 1;
+        if (failure == 6) fail_register = 1;
+        int expected = failure == 0 ? -ENODEV : failure <= 3 ? -ENOMEM :
+                       failure == 5 ? -EIO : -EBUSY;
+        assert(exynos_mbox_probe(&target) == expected);
+        assert(!writes && registers[0x28 / 4] == 0x4797 && !registered);
+        if (failure <= 4) assert(!held && !reads);
+        cleanup(); cases++;
+    }
+    reset(true, BIT(2)); /* Missing masked polling bit: fail after real clock enable. */
+    assert(exynos_mbox_probe(&target) == -EIO);
+    assert(held && clock_gets == 1 && reads == 1 && !writes && !registrations);
+    cleanup(); cases++;
+    reset(true, BIT(1) | BIT(2)); registers[0x28 / 4] = BIT(1) | BIT(2);
+    assert(exynos_mbox_probe(&target) == 0);
+    struct exynos_mbox *b = target.dev.driver_data;
+    registers[0x28 / 4] &= ~BIT(1);
+    struct exynos_mbox_msg msg = {.chan_id = 2, .chan_type = 0};
+    assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EIO);
+    assert(reads == 2 && writes == 0); /* All admitted bits are checked. */
+    cleanup(); cases++;
+}
+
+int main(void)
+{
+    preserved_probe();
+    admitted_doorbells();
+    match_validation();
+    mask_matrices();
+    legacy_and_xlate();
+    probe_failures();
+    printf("Exynos mailbox polling policy: %u passed\n", cases);
+    return 0;
+}
