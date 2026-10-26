@@ -6,7 +6,8 @@ The minimal RAM init returns to the qualified kmsg sink while reusing the
 exact stage32 kernel. One RAM capture passes all init/heartbeat/watchdog/
 descriptor gates at host14.123s, with target heartbeat1.77s. ADB verifies
 GrapheneOS2026102101/B return with unchanged firmware. The latest kernel_panic
-reset reason is off-UART and unattributed. See [acpm-init.md](acpm-init.md).
+reset reason is off-UART and unattributed; owner reports2–3 reboots after
+watchdog reset before GrapheneOS returns. See [acpm-init.md](acpm-init.md).
 
 ## Source stage32: resident ACPM descriptors
 

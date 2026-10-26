@@ -67,7 +67,8 @@ Protocol/mailbox support stays disabled.
 Stage33 restores the qualified kmsg init sink on the same kernel;
 see [docs/acpm-init.md](docs/acpm-init.md). Its RAM capture passes init,
 heartbeat, watchdog and descriptor gates. GrapheneOS B return is verified;
-the later kernel_panic reset reason remains unattributed.
+the later kernel_panic reset reason remains unattributed. Owner reports
+2–3 more reboots after watchdog reset before GrapheneOS returns.
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.

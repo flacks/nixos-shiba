@@ -58,6 +58,13 @@ owner reports the phone unlocked. Latest reset properties are kernel_panic
 and kernel_panic,bug. Their origin is outside the captured window and
 unattributed; bounded unprivileged pstore access was denied. This verifies
 the return, not a crash-free recovery sequence or panic cause.
+
+Owner subsequently reports another 2–3 reboots after the watchdog reset
+before reaching GrapheneOS. That is an observed recovery loop, not a
+measured kernel identity/timeline for each restart. It could explain the
+latest panic reason but does not attribute it. A future controlled return
+through physical Fastboot/Start before watchdog expiry, with the jig
+detached, can separate that path from watchdog-led recovery.
 For future trials keep the 45-second owner fallback, reconnect only after
 the actual GrapheneOS lock/home screen is up and unlocked, and verify the
 exact B/build/firmware cohort. Automatic recovery remains unqualified.
