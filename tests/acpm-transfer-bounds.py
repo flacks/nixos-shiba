@@ -24,6 +24,9 @@ def function(name):
 
 
 body = Path(__file__).with_suffix('.c').read_text()
+if '--cases' in sys.argv:
+    cases = Path(sys.argv[sys.argv.index('--cases') + 1]).read_text()
+    body = body.split('int main(void)')[0] + cases
 for name in ['acpm_get_rx', 'acpm_wait_for_queue_slots', 'acpm_do_xfer']:
     body = body.replace(f'/* ACTUAL {name} */', function(name))
 output = Path(sys.argv[sys.argv.index('--output-dir') + 1]) if '--output-dir' in sys.argv else None

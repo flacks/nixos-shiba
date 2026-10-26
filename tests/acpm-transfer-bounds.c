@@ -29,7 +29,7 @@ struct acpm_chan {
     struct acpm_info *acpm;
     struct acpm_queue tx, rx;
     unsigned qlen, mlen, id;
-    bool poll_completion;
+    bool poll_completion, admitted;
     int tx_lock, rx_lock, cl;
     void *chan;
     struct acpm_rx_data rx_data[64];
@@ -138,6 +138,7 @@ static struct acpm_xfer reset(void)
     channel.rx.front = &memory[2]; channel.rx.rear = &memory[3];
     channel.tx.base = &memory[16]; channel.rx.base = &memory[128];
     channel.qlen = 4; channel.mlen = 16; channel.poll_completion = true;
+    channel.admitted = true;
     for (unsigned i = 0; i < 64; i++) {
         channel.rx_data[i].cmd = saved[i];
         channel.rx_data[i].cmdcnt = 16;

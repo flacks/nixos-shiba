@@ -1,5 +1,14 @@
 # Driver work
 
+## Source stage34: explicit ACPM channel admission
+
+An optional match-data mask admits only validated normal polling queues;
+unopened buffer/late-init/SACPM entries receive no client transport, and the
+public API rejects unopened channels before MMIO. Clock and DT child choices
+are independent; GS101 behavior is preserved. No Zuma compatible is selected.
+Mailbox provider power/clock/IRQ-mask ownership remains next before protocol
+activation. See [acpm-channel-policy.md](acpm-channel-policy.md).
+
 ## Stage33: restore init kmsg logging
 
 The minimal RAM init returns to the qualified kmsg sink while reusing the

@@ -69,6 +69,10 @@ see [docs/acpm-init.md](docs/acpm-init.md). Its RAM capture passes init,
 heartbeat, watchdog and descriptor gates. GrapheneOS B return is verified;
 the later kernel_panic reset reason remains unattributed. Owner reports
 2–3 more reboots after watchdog reset before GrapheneOS returns.
+Source stage34 prepares explicit ACPM queue admission and child policy;
+see [docs/acpm-channel-policy.md](docs/acpm-channel-policy.md).
+No Zuma protocol compatible is selected; mailbox provider ownership still
+precedes transport activation.
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.

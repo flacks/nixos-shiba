@@ -28,13 +28,17 @@ typedef uint64_t resource_size_t;
 #define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
 #define dev_err_probe(dev, err, ...) (err)
 #define dev_vdbg(...) ((void)0)
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((UINT32_MAX << (l)) & (UINT32_MAX >> (31 - (h))))
 
 /* ACTUAL STRUCTS */
+/* ACTUAL POLICY */
 struct device_node { int unused; };
 struct device { struct device_node *of_node; };
 struct platform_device { struct device dev; void *data; };
 struct resource { resource_size_t start, end; unsigned long flags; };
 /* ACTUAL MATCH DATA */
+/* ACTUAL LEGACY PROFILE */
 struct mbox_client { struct device *dev; };
 struct mbox_chan { unsigned id; };
 struct acpm_queue { void *base, *front, *rear; };
@@ -47,7 +51,7 @@ struct acpm_chan {
     struct mbox_chan *chan;
     struct acpm_rx_data rx_data[64];
     unsigned mlen, qlen, id;
-    bool poll_completion;
+    bool poll_completion, admitted;
     int rx_lock, tx_lock;
 };
 struct acpm_info {
@@ -59,6 +63,7 @@ struct acpm_info {
     struct { const void *ops; } handle;
     u32 num_chans;
     u8 rx_headroom;
+    const struct acpm_channel_policy *channel_policy;
 };
 static const int exynos_acpm_driver_ops;
 static u32 memory[0x20000 / 4];
@@ -165,7 +170,7 @@ static void reset(unsigned channels)
     assert(action_count == 0);
     memset(memory, 0, sizeof(memory)); memset(&target, 0, sizeof(target));
     resource = (struct resource){.start = 0x15700000, .end = 0x1571ffff, .flags = IORESOURCE_MEM};
-    match = (struct acpm_match_data){.initdata_base = 0xa000, .acpm_clk_dev_name = "gs101-acpm-clk", .rx_headroom = 1};
+    match = acpm_gs101;
     struct acpm_shmem *h = (void *)((char *)memory + 0xa000);
     h->num_chans = channels; h->chans = 0xb000;
     for (unsigned i = 0; i < channels && i < 8; i++) {

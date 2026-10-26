@@ -24,13 +24,27 @@ def function(name):
 
 
 body = Path(__file__).with_suffix('.c').read_text()
+if '--cases' in sys.argv:
+    cases = Path(sys.argv[sys.argv.index('--cases') + 1]).read_text()
+    body = body.split('int main(void)')[0] + cases
+if '--memory-size' in sys.argv:
+    size = int(sys.argv[sys.argv.index('--memory-size') + 1], 0)
+    body = body.replace('static u32 memory[0x20000 / 4];', f'static u32 memory[{size} / 4];')
 structs = '\n'.join(re.search(r'^struct ' + name + r' \{.*?^\};', source, re.M | re.S).group()
                     for name in ['acpm_shmem', 'acpm_chan_shmem'])
 body = body.replace('/* ACTUAL STRUCTS */', structs)
+policy = re.search(r'^struct acpm_channel_policy \{.*?^\};', source, re.M | re.S)
+body = body.replace('/* ACTUAL POLICY */', '#define HAS_CHANNEL_POLICY 1\n' + policy.group()
+                    if policy else 'struct acpm_channel_policy { u32 mask; };')
 body = body.replace('/* ACTUAL MATCH DATA */', re.search(r'^struct acpm_match_data \{.*?^\};', source, re.M | re.S).group())
+legacy = re.search(r'^static const struct acpm_match_data acpm_gs101 = \{.*?^\};', source, re.M | re.S).group()
+base = re.search(r'^#define ACPM_GS101_INITDATA_BASE\s+.*$', source, re.M).group()
+body = body.replace('/* ACTUAL LEGACY PROFILE */', base + '\n' + legacy)
 names = ['acpm_chan_shmem_get_params', 'acpm_achan_alloc_cmds',
          'acpm_free_mbox_chans', 'acpm_channels_init', 'acpm_clk_pdev_unregister', 'acpm_probe']
 helper = function('acpm_sram_range') if 'static bool acpm_sram_range(' in source else ''
+if 'static int acpm_chan_admission(' in source:
+    helper += '\n' + function('acpm_chan_admission')
 body = body.replace('/* ACTUAL FUNCTIONS */', helper + '\n' + '\n'.join(function(n) for n in names))
 body = body.replace('/* RANGE ORACLE */', '#define HAS_RANGE_HELPER 1' if helper else '')
 output = Path(sys.argv[sys.argv.index('--output-dir') + 1]) if '--output-dir' in sys.argv else None
