@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-source = (Path(sys.argv[1]) / 'drivers/mailbox/exynos-mailbox.c').read_text()
+root = Path(sys.argv[1])
+source = (root / 'drivers/mailbox/exynos-mailbox.c').read_text()
 
 
 def function(name):
@@ -23,6 +24,9 @@ def function(name):
 
 
 body = Path(__file__).with_suffix('.c').read_text()
+body = body.replace('/* ACTUAL MESSAGE */', re.search(
+    r'^struct exynos_mbox_msg \{.*?^\};',
+    (root / 'include/linux/mailbox/exynos-message.h').read_text(), re.M | re.S).group())
 constants = '\n'.join(re.findall(r'^#define EXYNOS[^\n]+', source, re.M))
 structs = '\n'.join(re.search(r'^struct ' + n + r' \{.*?^\};', source, re.M | re.S).group()
                     for n in ['exynos_mbox_driver_data', 'exynos_mbox'])

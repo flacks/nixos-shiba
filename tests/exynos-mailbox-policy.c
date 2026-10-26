@@ -35,7 +35,7 @@ struct mbox_controller {
     struct mbox_chan *(*of_xlate)(struct mbox_controller *, const struct of_phandle_args *);
     int num_chans;
 };
-struct exynos_mbox_msg { unsigned chan_id, chan_type; };
+/* ACTUAL MESSAGE */
 /* ACTUAL DATA */
 /* POLICY PRESENT */
 
@@ -97,6 +97,13 @@ static void writel(u32 v, void *p) { check_reg(p); writes++; *(u32 *)p = v; }
 /* ACTUAL exynos_mbox_of_xlate */
 /* ACTUAL exynos_mbox_probe */
 
+static void sent(struct mbox_chan *chan, struct exynos_mbox_msg *msg, int expected)
+{
+    msg->result = -EINPROGRESS;
+    assert(chan->mbox->ops->send_data(chan, msg) == 0);
+    assert(msg->result == expected);
+}
+
 static void reset(bool preserve, u32 mask)
 {
     assert(!action_count && !held && !registered);
@@ -134,7 +141,7 @@ static void admitted_doorbells(void)
         struct exynos_mbox *b = target.dev.driver_data;
         struct exynos_mbox_msg msg = {.chan_id = id, .chan_type = 0};
         int expected = id >= 16 ? -EINVAL : id == 2 ? 0 : -EOPNOTSUPP;
-        assert(b->mbox->ops->send_data(&b->mbox->chans[0], &msg) == expected);
+        sent(&b->mbox->chans[0], &msg, expected);
         assert(writes == (id == 2));
         if (id != 2) assert(reads == 1);
         assert(registers[0x28 / 4] == 0x4797);
@@ -146,7 +153,7 @@ static void admitted_doorbells(void)
     struct exynos_mbox *b = target.dev.driver_data;
     struct exynos_mbox_msg msg = {.chan_id = 2, .chan_type = 0};
     registers[0x28 / 4] &= ~BIT(2);
-    assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EIO);
+    sent(&b->mbox->chans[0], &msg, -EIO);
     assert(reads == 2 && writes == 0);
     cleanup(); cases++;
 }
@@ -187,7 +194,7 @@ static void mask_matrices(void)
                 struct exynos_mbox *b = target.dev.driver_data;
                 unsigned id = __builtin_ctz(admitted);
                 struct exynos_mbox_msg msg = {.chan_id = id, .chan_type = 0};
-                assert(exynos_mbox_send_data(&b->mbox->chans[15], &msg) == 0);
+                sent(&b->mbox->chans[15], &msg, 0);
                 assert(writes == 1 && registers[0x40 / 4] == BIT(id));
                 assert(registers[0x28 / 4] == resident);
             }
@@ -209,7 +216,7 @@ static void mask_matrices(void)
                 assert(exynos_mbox_probe(&target) == 0);
                 struct exynos_mbox *b = target.dev.driver_data;
                 struct exynos_mbox_msg msg = {.chan_id = count - 1, .chan_type = 0};
-                assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == 0);
+                sent(&b->mbox->chans[0], &msg, 0);
                 assert(registers[0x40 / 4] == (u32)(UINT64_C(1) << (count - 1 + shift)));
             }
             cleanup(); cases++;
@@ -227,7 +234,7 @@ static void legacy_and_xlate(void)
         struct exynos_mbox *b = target.dev.driver_data;
         for (unsigned id = 0; id < 16; id++) {
             struct exynos_mbox_msg msg = {.chan_id = id, .chan_type = 0};
-            assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == 0);
+            sent(&b->mbox->chans[0], &msg, 0);
             assert(registers[match.intgr / 4] == (u32)(UINT64_C(1) << (id + (profile ? 16 : 0))));
             cases++;
         }
@@ -235,11 +242,11 @@ static void legacy_and_xlate(void)
         const unsigned invalid_ids[] = {16, 32, UINT32_MAX};
         for (unsigned i = 0; i < 3; i++) {
             struct exynos_mbox_msg msg = {.chan_id = invalid_ids[i], .chan_type = 0};
-            assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EINVAL);
+            sent(&b->mbox->chans[0], &msg, -EINVAL);
             cases++;
         }
         struct exynos_mbox_msg msg = {.chan_id = 2, .chan_type = 1};
-        assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EINVAL);
+        sent(&b->mbox->chans[0], &msg, -EINVAL);
         assert(reads == 0 && writes == 17); cases++;
         struct of_phandle_args args = {.args_count = 0};
         struct mbox_client client;
@@ -282,7 +289,7 @@ static void probe_failures(void)
     struct exynos_mbox *b = target.dev.driver_data;
     registers[0x28 / 4] &= ~BIT(1);
     struct exynos_mbox_msg msg = {.chan_id = 2, .chan_type = 0};
-    assert(exynos_mbox_send_data(&b->mbox->chans[0], &msg) == -EIO);
+    sent(&b->mbox->chans[0], &msg, -EIO);
     assert(reads == 2 && writes == 0); /* All admitted bits are checked. */
     cleanup(); cases++;
 }

@@ -33,6 +33,9 @@ if '--memory-size' in sys.argv:
 structs = '\n'.join(re.search(r'^struct ' + name + r' \{.*?^\};', source, re.M | re.S).group()
                     for name in ['acpm_shmem', 'acpm_chan_shmem'])
 body = body.replace('/* ACTUAL STRUCTS */', structs)
+body = body.replace('/* ACTUAL MESSAGE */', re.search(
+    r'^struct exynos_mbox_msg \{.*?^\};',
+    (root / 'include/linux/mailbox/exynos-message.h').read_text(), re.M | re.S).group())
 policy = re.search(r'^struct acpm_channel_policy \{.*?^\};', source, re.M | re.S)
 body = body.replace('/* ACTUAL POLICY */', '#define HAS_CHANNEL_POLICY 1\n' + policy.group()
                     if policy else 'struct acpm_channel_policy { u32 mask; };')
@@ -41,6 +44,7 @@ legacy = re.search(r'^static const struct acpm_match_data acpm_gs101 = \{.*?^\};
 base = re.search(r'^#define ACPM_GS101_INITDATA_BASE\s+.*$', source, re.M).group()
 body = body.replace('/* ACTUAL LEGACY PROFILE */', base + '\n' + legacy)
 names = ['acpm_chan_shmem_get_params', 'acpm_achan_alloc_cmds',
+         'acpm_close_mbox', 'acpm_request_mbox',
          'acpm_free_mbox_chans', 'acpm_channels_init', 'acpm_clk_pdev_unregister', 'acpm_probe']
 helper = function('acpm_sram_range') if 'static bool acpm_sram_range(' in source else ''
 if 'static int acpm_chan_admission(' in source:

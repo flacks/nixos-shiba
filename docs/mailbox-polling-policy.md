@@ -1,5 +1,10 @@
 # Inactive mailbox polling policy
 
+Follow-up: [stage36](acpm-mailbox-lifetime.md) resolves the source-level
+retention/retry finding for the exclusive synchronous Exynos contract.
+Real hardware ownership still blocks activation. The record below describes
+stage35 before that fix.
+
 Stage35 adds provider plumbing without selecting a new compatible. Existing
 GS101/Exynos850 profiles retain their full TX range and legacy IRQ-mask write.
 **Restricted-profile activation is blocked on mailbox-core message/error

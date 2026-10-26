@@ -12,7 +12,7 @@ source = (root / 'drivers/firmware/samsung/exynos-acpm.c').read_text()
 
 
 def function(name):
-    match = re.search(r'^(?:static )?int\s+' + name + r'\([^;]*?\)\n\{', source, re.M)
+    match = re.search(r'^(?:static )?(?:int|void)\s+' + name + r'\([^;]*?\)\n\{', source, re.M)
     if not match:
         raise SystemExit(f'missing actual function: {name}')
     end = source.index('{', match.start()) + 1
@@ -29,6 +29,11 @@ fixture = Path(__file__).with_name('acpm-transfer-bounds.c').read_text()
 body = fixture.split('int main(void)')[0]
 for name in ['acpm_get_rx', 'acpm_wait_for_queue_slots', 'acpm_do_xfer']:
     body = body.replace(f'/* ACTUAL {name} */', function(name))
+body = body.replace('/* ACTUAL MESSAGE */', re.search(
+    r'^struct exynos_mbox_msg \{.*?^\};',
+    (root / 'include/linux/mailbox/exynos-message.h').read_text(), re.M | re.S).group())
+body = body.replace('/* ACTUAL TRANSPORT HELPERS */', '\n'.join(function(n)
+    for n in ['acpm_close_mbox', 'acpm_request_mbox', 'acpm_send_doorbell']))
 # Bind the real legacy match data as well as the exercised functions.
 match_struct = re.search(r'^struct acpm_match_data \{.*?^\};', source, re.M | re.S).group()
 legacy = re.search(r'^static const struct acpm_match_data acpm_gs101 = \{.*?^\};', source, re.M | re.S).group()

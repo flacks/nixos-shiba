@@ -1,5 +1,15 @@
 # Driver work
 
+## Source stage36: ACPM mailbox lifetime contract
+
+Typed provider results, persistent message storage and TX-locked direct
+retirement resolve the stage35 retained/retried request hazard. Actual core
+integration, waiting-writer/free/rebind tests, independent review and both
+native -Werror objects pass. No restricted compatible is selected. Next is
+real mailbox parent/gate/QCH, power lifetime and IRQ/firmware-mask ownership;
+see [acpm-mailbox-lifetime.md](acpm-mailbox-lifetime.md). Earlier SRAM
+publication and normal response-reader quiescence remain separate limits.
+
 ## Source stage35: inactive mailbox policy and core lifetime boundary
 
 An optional provider policy preserves INTMR and checks admitted polling bits,

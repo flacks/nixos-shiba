@@ -12,7 +12,7 @@ source = (root / 'drivers/firmware/samsung/exynos-acpm.c').read_text()
 
 
 def function(name):
-    match = re.search(r'^(?:static )?int\s+' + name + r'\([^;]*?\)\n\{', source, re.M)
+    match = re.search(r'^(?:static )?(?:int|void)\s+' + name + r'\([^;]*?\)\n\{', source, re.M)
     if not match:
         raise SystemExit(f'missing actual function: {name}')
     end = source.index('{', match.start()) + 1
@@ -29,6 +29,11 @@ if '--cases' in sys.argv:
     body = body.split('int main(void)')[0] + cases
 for name in ['acpm_get_rx', 'acpm_wait_for_queue_slots', 'acpm_do_xfer']:
     body = body.replace(f'/* ACTUAL {name} */', function(name))
+body = body.replace('/* ACTUAL MESSAGE */', re.search(
+    r'^struct exynos_mbox_msg \{.*?^\};',
+    (root / 'include/linux/mailbox/exynos-message.h').read_text(), re.M | re.S).group())
+body = body.replace('/* ACTUAL TRANSPORT HELPERS */', '\n'.join(function(n)
+    for n in ['acpm_close_mbox', 'acpm_request_mbox', 'acpm_send_doorbell']))
 output = Path(sys.argv[sys.argv.index('--output-dir') + 1]) if '--output-dir' in sys.argv else None
 if output:
     output.mkdir(parents=True, exist_ok=False)

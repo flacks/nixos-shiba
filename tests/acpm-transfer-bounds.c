@@ -17,8 +17,13 @@ typedef uint8_t u8;
 #define scoped_guard(...) for (bool once = true; once; once = false)
 #define smp_store_release(p, value) (*(p) = (value))
 #define dev_err(...) ((void)0)
+#define IS_ERR_OR_NULL(p) (!(p))
+#define IS_ERR(p) false
+#define PTR_ERR(p) (-EIO)
 
 struct device { int unused; };
+struct mbox_client { struct device *dev; bool knows_txdone; };
+/* ACTUAL MESSAGE */
 struct acpm_queue { void *rear, *front, *base; };
 struct acpm_rx_data { u32 *cmd; size_t cmdcnt, rxcnt; bool completed; };
 struct acpm_chan;
@@ -29,13 +34,15 @@ struct acpm_chan {
     struct acpm_info *acpm;
     struct acpm_queue tx, rx;
     unsigned qlen, mlen, id;
-    bool poll_completion, admitted;
-    int tx_lock, rx_lock, cl;
+    bool poll_completion, admitted, transport_dead;
+    unsigned tx_slots;
+    struct exynos_mbox_msg mbox_msg;
+    struct mbox_client cl;
+    int tx_lock, rx_lock;
     void *chan;
     struct acpm_rx_data rx_data[64];
 };
 struct acpm_xfer { unsigned acpm_chan_id; size_t txcnt, rxcnt; const u32 *txd; u32 *rxd; };
-struct exynos_mbox_msg { unsigned chan_id, chan_type; };
 #define handle_to_acpm_info(h) ((h)->info)
 
 static u32 memory[256], cmd[16], reply[16], saved[64][16];
@@ -109,9 +116,13 @@ static int acpm_prepare_xfer(struct acpm_chan *ch, const struct acpm_xfer *x)
 static int mbox_send_message(void *ch, void *msg)
 {
     doorbells++;
+    ((struct exynos_mbox_msg *)msg)->result = 0;
     return send_error;
 }
 
+static unsigned mbox_chan_tx_slots_available(void *ch) { return 20; }
+static void mbox_free_channel(void *ch) { }
+static void *mbox_request_channel(struct mbox_client *cl, int i) { return &channel; }
 static void mbox_client_txdone(void *ch, int error) { done++; }
 static int acpm_wait_for_message_response(struct acpm_chan *ch, const struct acpm_xfer *x)
 {
@@ -121,6 +132,7 @@ static int acpm_wait_for_message_response(struct acpm_chan *ch, const struct acp
 
 /* ACTUAL acpm_get_rx */
 /* ACTUAL acpm_wait_for_queue_slots */
+/* ACTUAL TRANSPORT HELPERS */
 /* ACTUAL acpm_do_xfer */
 
 static struct acpm_xfer reset(void)
@@ -139,6 +151,7 @@ static struct acpm_xfer reset(void)
     channel.tx.base = &memory[16]; channel.rx.base = &memory[128];
     channel.qlen = 4; channel.mlen = 16; channel.poll_completion = true;
     channel.admitted = true;
+    channel.chan = &channel; channel.tx_slots = 20;
     for (unsigned i = 0; i < 64; i++) {
         channel.rx_data[i].cmd = saved[i];
         channel.rx_data[i].cmdcnt = 16;

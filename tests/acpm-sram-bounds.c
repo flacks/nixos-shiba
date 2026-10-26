@@ -30,8 +30,10 @@ typedef uint64_t resource_size_t;
 #define dev_vdbg(...) ((void)0)
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) ((UINT32_MAX << (l)) & (UINT32_MAX >> (31 - (h))))
+#define guard(x) __attribute__((unused)) const void *fake_guard =
 
 /* ACTUAL STRUCTS */
+/* ACTUAL MESSAGE */
 /* ACTUAL POLICY */
 struct device_node { int unused; };
 struct device { struct device_node *of_node; };
@@ -39,7 +41,7 @@ struct platform_device { struct device dev; void *data; };
 struct resource { resource_size_t start, end; unsigned long flags; };
 /* ACTUAL MATCH DATA */
 /* ACTUAL LEGACY PROFILE */
-struct mbox_client { struct device *dev; };
+struct mbox_client { struct device *dev; bool knows_txdone; };
 struct mbox_chan { unsigned id; };
 struct acpm_queue { void *base, *front, *rear; };
 struct acpm_rx_data { u32 *cmd; size_t cmdcnt; };
@@ -51,7 +53,9 @@ struct acpm_chan {
     struct mbox_chan *chan;
     struct acpm_rx_data rx_data[64];
     unsigned mlen, qlen, id;
-    bool poll_completion, admitted;
+    bool poll_completion, admitted, transport_dead;
+    unsigned tx_slots;
+    struct exynos_mbox_msg mbox_msg;
     int rx_lock, tx_lock;
 };
 struct acpm_info {
@@ -142,6 +146,7 @@ static void mbox_free_channel(struct mbox_chan *ch)
     if (command_allocs && command_alive != command_allocs) bad_release_order++;
     releases++;
 }
+static unsigned mbox_chan_tx_slots_available(struct mbox_chan *ch) { return 20; }
 static void platform_set_drvdata(struct platform_device *p, void *d) { p->data = d; }
 static struct platform_device *platform_device_register_data(struct device *d, const char *name,
                                                              int id, const void *data, size_t size)
