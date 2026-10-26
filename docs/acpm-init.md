@@ -32,16 +32,46 @@ all three expected records; the repaired script delivers init, capture and
 heartbeat records. Pipeline tests feed those emitted records through the
 unchanged observer with a synthetic kernel/ACPM transcript.
 
-Hardware acceptance remains pending. One fresh coordinated RAM boot must
-require the new init/capture markers and heartbeat alongside descriptor
-framing, kernel identity and watchdog activity. Keep stage32's incomplete
-result, image and capture unchanged. Use the 45-second owner detach fallback
-and physical Fastboot/Start with the jig detached; verify GrapheneOS B after
-return before closing the trial.
+One stage33 RAM boot passes the exact runtime acceptance gate. Host capture
+stops at 14.123 s after receiving init, capture and heartbeat records; the
+heartbeat reports target uptime 1.77 s and the exact reused kernel release.
+Watchdog arm/first-feed and both descriptor frames pass. There is no captured
+panic/reset. The initial-console warning is still present: the kmsg sink
+successfully reaches earlycon despite console tty unavailability.
+
+The two samples again contain 16 descriptors at 705/808 ms, table 0x9224.
+All 288 words per sample match one another and the stage32 observations.
+This is short bounded init/descriptor qualification, not sustained runtime,
+a full watchdog period, firmware coherence or Mobile NixOS stage1 proof.
+Stage32's incomplete result, image and capture remain unchanged.
+
+The new RAM image is 5,730,304 bytes, SHA256
+2f6989e629b0b0b955196eb43e02f01f8709e3e01c1e1aa13badc041edf2235d.
+Independent reconstruction verifies its exact bytes, init source and reused
+kernel/DTB. There was one ADB entry (timeout followed by observed Fastboot)
+and one successful fastboot RAM-boot submission; no mutation retry.
+
+Owner was told to detach on the stop cue and use physical Fastboot/Start
+with the jig detached. ADB at 2026-10-26T17:49:29Z verifies
+GrapheneOS 2026102101/B, boot complete, with unchanged bootloader/radio;
+owner reports the phone unlocked. Latest reset properties are kernel_panic
+and kernel_panic,bug. Their origin is outside the captured window and
+unattributed; bounded unprivileged pstore access was denied. This verifies
+the return, not a crash-free recovery sequence or panic cause.
+For future trials keep the 45-second owner fallback, reconnect only after
+the actual GrapheneOS lock/home screen is up and unlocked, and verify the
+exact B/build/firmware cohort. Automatic recovery remains unqualified.
 
 Next toward USB2/RNDIS: an explicit Zuma transport profile must handle the
 measured six queue channels, ten buffers, SACPM channel14, mailbox/clock/IRQ
-ownership, child policy and uncertain completion. See
+ownership, child policy and uncertain completion. Offline arithmetic on the
+stage32 queue descriptors finds aligned/bounded index and payload ranges
+without mutual/header/table overlap; buffers and indirect spans are excluded.
+The vendor-derived observed polling mask0x4797 differs from generic0xffff,
+so channel admission alone cannot establish interrupt ownership. The generic
+mailbox controller writes its mask during provider probe, before clients
+necessarily validate descriptors; client admission guards cannot gate that
+side effect. See
 [acpm-descriptors.md](acpm-descriptors.md). PMIC and board power owners still
 precede PHY/glue/core activation.
 

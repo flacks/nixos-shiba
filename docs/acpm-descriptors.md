@@ -136,3 +136,7 @@ PHY/glue/core plus DMA/IOMMU/security still precede USB2/RNDIS.
 
 Production kernel pin, config, lock and build recipes remain unchanged.
 Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-descriptors-32/`.
+
+Follow-up: [stage33 init logging repair](acpm-init.md) qualifies kmsg output
+and full bounded capture acceptance on the same kernel. The stage32 result
+above stays incomplete.
