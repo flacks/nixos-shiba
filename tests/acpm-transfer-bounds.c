@@ -7,6 +7,7 @@
 #include <errno.h>
 
 typedef uint32_t u32;
+typedef uint8_t u8;
 #define __iomem
 #define ACPM_PROTOCOL_SEQNUM 0x003f0000U
 #define ACPM_TX_TIMEOUT_US 500000
@@ -23,7 +24,7 @@ struct acpm_rx_data { u32 *cmd; size_t cmdcnt, rxcnt; bool completed; };
 struct acpm_chan;
 struct acpm_info;
 struct acpm_handle { struct acpm_info *info; };
-struct acpm_info { struct acpm_chan *chans; unsigned num_chans; struct device *dev; };
+struct acpm_info { struct acpm_chan *chans; unsigned num_chans; struct device *dev; u8 rx_headroom; };
 struct acpm_chan {
     struct acpm_info *acpm;
     struct acpm_queue tx, rx;
@@ -130,7 +131,7 @@ static struct acpm_xfer reset(void)
     memset(reply, 0, sizeof(reply));
     memset(saved, 0, sizeof(saved));
     acpm.chans = &channel;
-    acpm.num_chans = 1;
+    acpm.num_chans = 1; acpm.rx_headroom = 1;
     handle.info = &acpm;
     channel.acpm = &acpm;
     channel.tx.front = &memory[0]; channel.tx.rear = &memory[1];

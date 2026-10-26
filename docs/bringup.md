@@ -1,5 +1,12 @@
 # Driver work
 
+## Source stage31: ACPM per-profile queue headroom
+
+RX-front spacing is selected by match data; GS101 keeps one entry/minimum
+two. The future two-entry/minimum-three policy is tested through modeled
+match inputs and actual C, without adding a Zuma compatible. TX-rear and
+publication stay +1. See [acpm-queue-headroom.md](acpm-queue-headroom.md).
+
 ## Source stage30: ACPM SRAM discovery bounds
 
 The existing core validates the header, descriptor table, index words and

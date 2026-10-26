@@ -27,6 +27,7 @@ body = Path(__file__).with_suffix('.c').read_text()
 structs = '\n'.join(re.search(r'^struct ' + name + r' \{.*?^\};', source, re.M | re.S).group()
                     for name in ['acpm_shmem', 'acpm_chan_shmem'])
 body = body.replace('/* ACTUAL STRUCTS */', structs)
+body = body.replace('/* ACTUAL MATCH DATA */', re.search(r'^struct acpm_match_data \{.*?^\};', source, re.M | re.S).group())
 names = ['acpm_chan_shmem_get_params', 'acpm_achan_alloc_cmds',
          'acpm_free_mbox_chans', 'acpm_channels_init', 'acpm_clk_pdev_unregister', 'acpm_probe']
 helper = function('acpm_sram_range') if 'static bool acpm_sram_range(' in source else ''

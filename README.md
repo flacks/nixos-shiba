@@ -58,6 +58,8 @@ Source stage29 hardens ACPM request/ring bounds before Zuma transport
 activation; see [docs/acpm-transfer-bounds.md](docs/acpm-transfer-bounds.md).
 Source stage30 bounds ACPM SRAM discovery and orders mailbox cleanup before
 buffers; see [docs/acpm-sram-bounds.md](docs/acpm-sram-bounds.md).
+Source stage31 adds per-profile RX spacing while preserving GS101; see
+[docs/acpm-queue-headroom.md](docs/acpm-queue-headroom.md).
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.

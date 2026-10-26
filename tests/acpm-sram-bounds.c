@@ -9,6 +9,7 @@
 #include <limits.h>
 
 typedef uint32_t u32;
+typedef uint8_t u8;
 typedef uint64_t u64;
 typedef int64_t loff_t;
 typedef uint64_t resource_size_t;
@@ -33,7 +34,7 @@ struct device_node { int unused; };
 struct device { struct device_node *of_node; };
 struct platform_device { struct device dev; void *data; };
 struct resource { resource_size_t start, end; unsigned long flags; };
-struct acpm_match_data { loff_t initdata_base; const char *acpm_clk_dev_name; };
+/* ACTUAL MATCH DATA */
 struct mbox_client { struct device *dev; };
 struct mbox_chan { unsigned id; };
 struct acpm_queue { void *base, *front, *rear; };
@@ -57,6 +58,7 @@ struct acpm_info {
     struct device *dev;
     struct { const void *ops; } handle;
     u32 num_chans;
+    u8 rx_headroom;
 };
 static const int exynos_acpm_driver_ops;
 static u32 memory[0x20000 / 4];
@@ -163,7 +165,7 @@ static void reset(unsigned channels)
     assert(action_count == 0);
     memset(memory, 0, sizeof(memory)); memset(&target, 0, sizeof(target));
     resource = (struct resource){.start = 0x15700000, .end = 0x1571ffff, .flags = IORESOURCE_MEM};
-    match = (struct acpm_match_data){.initdata_base = 0xa000, .acpm_clk_dev_name = "gs101-acpm-clk"};
+    match = (struct acpm_match_data){.initdata_base = 0xa000, .acpm_clk_dev_name = "gs101-acpm-clk", .rx_headroom = 1};
     struct acpm_shmem *h = (void *)((char *)memory + 0xa000);
     h->num_chans = channels; h->chans = 0xb000;
     for (unsigned i = 0; i < channels && i < 8; i++) {
@@ -214,6 +216,7 @@ static void complete(unsigned count)
     assert(requests == count && clocks == 1 && populations == 1);
     struct acpm_info *info = target.data;
     assert(info->num_chans == count && info->sram_size == resource_size(&resource));
+    assert(info->rx_headroom == match.rx_headroom);
     for (unsigned i = 0; i < count; i++) {
         assert(info->chans[i].acpm == info);
         assert(info->chans[i].rx_lock == 1 && info->chans[i].tx_lock == 1);
@@ -225,6 +228,17 @@ static void complete(unsigned count)
 
 int main(void)
 {
+    const unsigned bad_headroom[] = {0, 3, 255};
+    for (unsigned i = 0; i < 3; i++) {
+        reset(1); match.rx_headroom = bad_headroom[i];
+        reject_layout(); assert(maps == 0 && reads == 0);
+    }
+    reset(1); match.rx_headroom = 2; descriptor(0)->qlen = 2;
+    complete(1); assert(command_allocs == 0);
+    reset(1); match.rx_headroom = 2; descriptor(0)->qlen = 3;
+    complete(1); assert(command_allocs == 64);
+    reset(1); match.rx_headroom = 1; descriptor(0)->qlen = 2;
+    complete(1); assert(command_allocs == 64);
     reset(1);
     resource.end = resource.start + 0xa000 + sizeof(struct acpm_shmem) - 2;
     assert(acpm_probe(&target) == -EINVAL);
