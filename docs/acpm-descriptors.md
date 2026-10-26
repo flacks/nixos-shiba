@@ -110,7 +110,10 @@ Keep the exact image, capture and observer unchanged. Next image must use
 the qualified kmsg sink and a parser that accepts its timestamped records.
 
 Owner was told to detach on the stop cue and use physical Fastboot/Start
-with the jig detached. GrapheneOS return is pending verification.
+with the jig detached. ADB at 2026-10-26T17:18:30Z verifies GrapheneOS
+2026102101/B, boot complete, unchanged bootloader/radio and latest watchdog
+reset. Owner reports the phone unlocked. The recovery sequence was off UART;
+reset count and physical detach timing were not independently observed.
 The read-only pre-entry baseline is GrapheneOS 2026102101/B with expected
 bootloader/radio. The one ADB entry timed out; subsequent read-only
 inspection found Fastboot and all exact gates passed. There was one entry
