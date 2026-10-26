@@ -1,5 +1,8 @@
 # ACPM mailbox rejection and message lifetime
 
+Follow-up: [stage37 APM clock observation](apm-clock-observation.md) prepares
+a default-off capture for the next clock/power/IRQ ownership boundary.
+
 Stage36 closes the source-level queue/error/message-lifetime blocker from
 stage35. The Exynos provider consumes every typed request synchronously and
 reports its doorbell result in the message. Mailbox-core queue tokens remain

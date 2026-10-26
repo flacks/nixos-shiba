@@ -80,6 +80,10 @@ hazard; resolve that contract before restricted-profile activation.
 Source stage36 resolves that source-level message/error-lifetime contract; see
 [docs/acpm-mailbox-lifetime.md](docs/acpm-mailbox-lifetime.md). Real mailbox
 clock, power and IRQ ownership still precede compatible activation.
+Source stage37 adds a default-off CMU_APM configuration observer and records
+the real mailbox clock/power/IRQ ownership boundary; see
+[docs/apm-clock-observation.md](docs/apm-clock-observation.md). A separately
+prepared RAM capture remains next.
 USB2 enumeration/RNDIS remain pending.
 Mobile NixOS stage 1 remains pending; no full NixOS configuration is
 exported yet. See `docs/hsi2c11.md`.

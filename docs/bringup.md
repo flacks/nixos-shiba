@@ -1,5 +1,14 @@
 # Driver work
 
+## Source stage37: CMU_APM clock observation
+
+A default-off seven-register CMU_APM observer is modeled/reviewed and compiled
+natively. It supplies no clock or power hold and does not touch mailbox IRQs
+or queues. Pinned source distinguishes APM from TOP, nominal parent rates,
+system-power restoration and the vendor asynchronous IRQ owner. Next is a
+separately frozen, owner-coordinated RAM capture before selecting a real
+clock/power/IRQ contract; see [apm-clock-observation.md](apm-clock-observation.md).
+
 ## Source stage36: ACPM mailbox lifetime contract
 
 Typed provider results, persistent message storage and TX-locked direct
