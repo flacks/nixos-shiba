@@ -1,5 +1,10 @@
 # Driver work
 
+## Stage57: USB supply control reads
+
+Four fixed bank1 reads3d/33/32/44, one deadline and original context baseline;
+no rail writes. Selector/mode mapping and candidate: [pmic-rails.md](pmic-rails.md).
+
 ## Stage56: fixed S2MPG14 CHIPID canary
 
 Mainline returned CHIPID0x03 from one fixed IPC2/Speedy0/type0/register0x0b read,

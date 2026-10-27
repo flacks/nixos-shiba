@@ -100,3 +100,5 @@ repeater1.8V/RESETB and PHY/glue/DWC3/DMA-IOMMU. The stage39 external ALV/genpd 
 specific to its retained-owner prototype, not an invented early-boot gate.
 Production pin/config/lock remain unchanged; sustained Mobile NixOS and RNDIS
 are still development targets.
+
+Next: [fixed USB-rail control reads57](pmic-rails.md).
