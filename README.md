@@ -154,6 +154,11 @@ the existing system-sleep exclusion. Saved stage49 evidence shows nine active
 CPUs and no effective maxcpus/cpuidle header arguments; the compiled exclusions
 supply the power boundary. See [docs/apm-power-exclusions.md](docs/apm-power-exclusions.md).
 
+Stage55 prepares a watchdog-bounded read-only mailbox mask/status capture for
+the first PMIC-ID canary. The stage39 external ALV/genpd requirement belongs to
+that prototype; early bring-up uses an explicit boot-handoff boundary. See
+[docs/mailbox-handoff.md](docs/mailbox-handoff.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

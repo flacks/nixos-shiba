@@ -1,5 +1,13 @@
 # Driver work
 
+## Stage55: mailbox boot-handoff capture
+
+The next RAM candidate reads AP mask/raw/masked status under a verified watchdog
+feed and a one-second software window. Stage39's external ALV/genpd requirement
+is specific to that retained-owner prototype; it does not block bounded early
+PMIC work. After capture, proceed to one fixed channel-2 PMIC-ID canary with
+transport-wide deadline checks. See [mailbox-handoff.md](mailbox-handoff.md).
+
 ## Source stage 39: retained APM mailbox PCLK
 
 The default-off provider holds a real PLL_ALV_DIV2_APM input and attached
@@ -342,8 +350,9 @@ Source: Google soc/gs `057ab18a9cc0e318538b419eafc565a7fbe1d320`,
 Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-watchdog-05/` and
 `mainline-watchdog-handoff-06/`.
 
-Agree capture timing before boot. Keep the jig off throughout GrapheneOS
-recovery; reconnect after the actual lock/home screen is up and unlocked.
+Agree capture timing before boot. Keep the jig attached during capture and
+GrapheneOS recovery. Several intervening watchdog recovery reboots are expected
+regardless of the jig; a complete trace is needed to attribute later panics.
 
 Probe07 (`9b20f182879f`, `-shiba-pinctrl1`): all 13 pinctrl providers bound and
 56 GPIO OF bank identities match. All eight HSI2C probes reach clock lookup

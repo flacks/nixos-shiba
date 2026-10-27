@@ -94,3 +94,5 @@ lifetime/reset fencing or a firmware resume contract. PMIC rails, HSI0, repeater
 supply/reset and PHY/glue/DWC3 still precede USB2/RNDIS. Before relying on future
 boot parameters, verify the effective command line in that candidate's capture.
 Future recovery captures keep the jig attached.
+
+Next: [bounded mailbox boot-handoff capture](mailbox-handoff.md).
