@@ -139,6 +139,11 @@ has a magic-gated control completion. The extra5 output is conditional on a
 non-AP response path. AP consumers remain unqualified; see
 [docs/acpm-firmware-producers.md](docs/acpm-firmware-producers.md).
 
+Stage52 traces channel5's second word to a raw FVP input slot rather than the
+maximum/capped aggregate. Current saved DT payloads contain no literal3/5/6
+client binding; this does not establish a receive policy. See
+[docs/acpm-fvp-state.md](docs/acpm-fvp-state.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

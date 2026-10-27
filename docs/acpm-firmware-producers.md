@@ -102,3 +102,5 @@ unresolved-consumer classification and the existing inactive transport profile.
 Firmware visibility/W1C/mask ownership, reset fencing and sustained APM holds
 remain separate requirements before PMIC and USB2/repeater/PHY/DWC3 activation.
 Future UART recovery captures keep the jig attached.
+
+Next: [FVP state and AP request boundary](acpm-fvp-state.md).
