@@ -46,3 +46,16 @@ boot clock remains insufficient for a running IRQ owner.
 No phone action or production kernel pin/config/lock/recipe change occurs here.
 PMIC rails and HSI0/repeater/PHY/glue/DWC3 plus DMA/IOMMU/security precede RNDIS.
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-mailbox-rx-ack-45/.
+
+Native qualification passes on pyrocene with persistent /var/cache/ccache,
+explicit aarch64 builder and zero local jobs. All99 requested settings survive
+Kconfig; returned C/header files match the reviewed source and both actual
+compiler commands use the ccache wrapper with -Werror. Both objects are
+little-endian AArch64 ET_REL. Cache hits were not measured.
+
+exynos-mailbox.o: 12120 bytes, SHA256 5d7a299f633c06f4111ee6e6fed678fe3c52ae147b26132fe694e6788cec4188.
+exynos-acpm.o: 21768 bytes, SHA256 9cd980d9cbe58942a9edd6448663addb919e529e7d3367cc39b4203361cf46c0.
+
+Kernel: d1ee95eefee2aa8a2f53418748d5fc8e92597c54.
+Derivation: /nix/store/m2p37rva2ciw4ggh733qavm8kdir5xz1-shiba-mailbox-rx-ack-compile-review-7.3-rc7.drv.
+Two built-in objects only; no Image, module link/MODPOST or hardware activation.
