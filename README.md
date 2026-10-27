@@ -109,6 +109,12 @@ explicit pyrocene/ideal specifications and `--max-jobs 0`.
 Raw captures, firmware and per-trial device/recovery records stay outside Git
 under `~/Sources/linux/pixel8-shiba/`.
 
+Stage48 maps four reference ACPM notification consumers and leaves IDs3/5/6
+unresolved. The offline mapper and extracted vendor-C checks distinguish
+zero-length notifications from sequence queues. See
+[docs/acpm-async-map.md](docs/acpm-async-map.md). The kernel/profile stays unchanged
+and inactive; this stage performs no phone operation.
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

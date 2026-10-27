@@ -1,0 +1,130 @@
+{
+  "source_path": "/home/jean/Sources/linux/pixel8-shiba/artifacts/early-boot/shiba-b0-b1-ipop-mp1.dts",
+  "sha256": "676cfcae87eb4f81ef3cde406d0751fa95a311b4195ea0d1b285dcbc66964bd9",
+  "source_scope": "reference decompiled GrapheneOS2026100601 DT; not live GrapheneOS2026102101 ownership",
+  "clients": [
+    {
+      "channel_id": 2,
+      "path": "/mbox@15200000",
+      "line": 12851,
+      "compatible": "\"google,mailbox-whitechapel\""
+    },
+    {
+      "channel_id": 13,
+      "path": "/aoc@17000000",
+      "line": 12911,
+      "compatible": "\"google,aoc\""
+    },
+    {
+      "channel_id": 0,
+      "path": "/clock-controller@26040000",
+      "line": 16279,
+      "compatible": "\"samsung,zuma-clock\""
+    },
+    {
+      "channel_id": 0,
+      "path": "/cal_if",
+      "line": 16499,
+      "compatible": "\"samsung,exynos_cal_if\""
+    },
+    {
+      "channel_id": 4,
+      "path": "/acpm",
+      "line": 16507,
+      "compatible": "\"google,gs-acpm\""
+    },
+    {
+      "channel_id": 12,
+      "path": "/acpm_ipc",
+      "line": 16524,
+      "compatible": "\"google,gs-acpm-ipc\""
+    },
+    {
+      "channel_id": 10,
+      "path": "/slc-acpm",
+      "line": 16544,
+      "compatible": "\"google,slc-acpm\""
+    },
+    {
+      "channel_id": 11,
+      "path": "/slc-acpm/async",
+      "line": 16548
+    },
+    {
+      "channel_id": 2,
+      "path": "/acpm_mfd_bus@15510000/s2mpg15mfd@0",
+      "line": 16669,
+      "compatible": "\"samsung,s2mpg15mfd\""
+    },
+    {
+      "channel_id": 2,
+      "path": "/acpm_mfd_bus@15500000/s2mpg14mfd@0",
+      "line": 17408,
+      "compatible": "\"samsung,s2mpg14mfd\""
+    },
+    {
+      "channel_id": 1,
+      "path": "/exynos-dm@17000000",
+      "line": 17963,
+      "compatible": "\"samsung,exynos-dvfs-manager\""
+    },
+    {
+      "channel_id": 1,
+      "path": "/exynos_devfreq/devfreq_mif@17000010",
+      "line": 18091,
+      "compatible": "\"samsung,exynos-devfreq\""
+    },
+    {
+      "channel_id": 1,
+      "path": "/exynos_devfreq/devfreq_int@17000020",
+      "line": 18122,
+      "compatible": "\"samsung,exynos-devfreq\""
+    },
+    {
+      "channel_id": 9,
+      "path": "/acpm_tmu",
+      "line": 18939
+    },
+    {
+      "channel_id": 15,
+      "path": "/acpm_tmu/async",
+      "line": 18942
+    }
+  ],
+  "schema": 1,
+  "callback_associations": [
+    {
+      "channel_id": 11,
+      "path": "/slc-acpm/async",
+      "callback": "slc_acpm_ipc_callback",
+      "payload_ignored": true,
+      "work": "PT_CHECK synchronous IPC until no pending partition changes; version-gated registration",
+      "source": "soc/gs@057ab18a9cc0e318538b419eafc565a7fbe1d320:drivers/soc/google/pt/slc_acpm.c:157-213,219-241,288-299"
+    },
+    {
+      "channel_id": 12,
+      "path": "/acpm_ipc",
+      "callback": "acpm_error_log_ipc_callback",
+      "payload_ignored": true,
+      "work": "acpm_log_print reads separate firmware log ring(s)",
+      "source": "soc/gs@057ab18a9cc0e318538b419eafc565a7fbe1d320:drivers/soc/google/acpm/acpm_ipc.c:1007-1010,1127-1131"
+    },
+    {
+      "channel_id": 13,
+      "path": "/aoc@17000000",
+      "callback": "acpm_aoc_reset_callback",
+      "payload_ignored": true,
+      "work": "mark AoC reset complete and wake its reset wait queue; related AoC source, binary match unproven",
+      "source": "aoc@cda4de7727f019dd432f5ad0748d7e025069e362:aoc_v1.c:58-68,211-231"
+    },
+    {
+      "channel_id": 15,
+      "path": "/acpm_tmu/async",
+      "callback": "acpm_irq_cb",
+      "payload_ignored": true,
+      "work": "version/size-qualified GOV_DBG shared state, thermal pressure/trace work; dependent on thermal setup",
+      "source": "soc/gs@057ab18a9cc0e318538b419eafc565a7fbe1d320:drivers/thermal/samsung/gs_tmu_v3.c:650-730,5434-5460"
+    }
+  ],
+  "limits": "Reference DT and vendor sources establish candidate associations only; not current firmware allocation/coherence, bound consumers, IRQ authority or activation permission. IDs3/5/6 have no matching client property in this reference."
+}
