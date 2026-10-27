@@ -60,3 +60,23 @@ DMA/IOMMU/security remain on the path to USB2/RNDIS.
 
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-retirement-47/.
 Previous: [bounded receive profile](acpm-bounded-rx.md).
+
+Native qualification passes on pyrocene with persistent /var/cache/ccache,
+explicit aarch64 builder and zero local jobs. All 99 requested settings survive
+Kconfig; returned C/header files match reviewed source. Both actual compiler
+commands use ccache with -Werror and return little-endian AArch64 ET_REL objects.
+Cache hits were not measured. Independent source review has no findings.
+
+exynos-mailbox.o: 12120 bytes, SHA256 5d7a299f633c06f4111ee6e6fed678fe3c52ae147b26132fe694e6788cec4188.
+exynos-acpm.o: 24640 bytes, SHA256 a2a96722423c8bd51eaea0c8930eb980adbe20bf9a9a5a6ae7cb894e42eb760f.
+
+Kernel: 427c0b61c9eb485abddc8680a231e1e47f093092.
+Standalone source/tests: f95b9c5dbfba7130e52fa8ca81dc9035b58a238c.
+Derivation: /nix/store/sjq2hyzl02v4ndsxbk2npmv38n3nmwvi-shiba-acpm-retirement-compile-review-7.3-rc7.drv.
+Two built-in objects only; no Image, module link/MODPOST or hardware activation.
+
+Next ownership lead: vendor-async-boundary.json records the exact vendor revision
+and saved descriptor fixture. Its nonpoll IDs3/5/6/11/12/13/15 are all TYPE_BUFFER,
+whose callback path differs from sequence-queue capture. The saved complement
+0xb868 is not mask authority or an active profile selection. Buffer/indirect
+consumers, zero/subword sizes and late-init/SACPM lifecycles need resolution.
