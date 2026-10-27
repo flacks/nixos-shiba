@@ -30,13 +30,15 @@ static _Atomic ktime_t fake_time;
 static ktime_t ktime_get(void) { return fake_time++; }
 static ktime_t ktime_add_us(ktime_t now, unsigned us) { return now + us; }
 static bool ktime_before(ktime_t a, ktime_t b) { return a < b; }
-static void udelay(unsigned us) { fake_time += us; }
+static void (*poll_delay_hook)(void);
+static void udelay(unsigned us) { fake_time += us; if (poll_delay_hook) { void (*hook)(void) = poll_delay_hook; poll_delay_hook = NULL; hook(); } }
 #define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctz(mask))
 #define EXYNOS_MBOX_CHAN_TYPE_DOORBELL 0
 struct mutex { pthread_mutex_t native; };
 typedef struct mutex raw_spinlock_t;
 static _Thread_local bool irq_disabled, callback_context;
 static _Thread_local unsigned atomic_locks, mutex_locks;
+static void (*rx_unlock_hook)(void);
 static void diagnostic(void) { assert(!irq_disabled); }
 static bool warn_on_once(bool c) { diagnostic(); return c; }
 static _Thread_local struct mutex *held[8];
@@ -60,7 +62,7 @@ static void mutex_unlock(struct mutex *p) { unlock_guard(&p); }
     assert(held_count < 8); assert(!pthread_mutex_lock(&(p)->native)); held[held_count++] = (p); \
 } while (0)
 #define raw_spin_unlock_irqrestore(p, flags) do { \
-    struct mutex *spin = (p); unlock_guard(&spin); irq_disabled = (flags); \
+    struct mutex *spin = (p); unlock_guard(&spin); irq_disabled = (flags); if (rx_unlock_hook) rx_unlock_hook(); \
 } while (0)
 #define DEFINE_LOCK_GUARD_1(name, type, acquire, release, ...) \
     typedef struct { type *lock; __VA_ARGS__; } class_##name##_t; \
@@ -87,7 +89,7 @@ struct acpm_chan;
 struct acpm_info;
 struct acpm_handle { struct acpm_info *info; };
 /* ACTUAL RX LIMITS */
-struct acpm_info { const struct acpm_rx_limits *rx_limits; struct acpm_chan *chans; unsigned num_chans; struct device *dev; u8 rx_headroom; };
+struct acpm_info { int rx_error; raw_spinlock_t rx_atomic_lock; const struct acpm_rx_limits *rx_limits; struct acpm_chan *chans; unsigned num_chans; struct device *dev; u8 rx_headroom; };
 struct acpm_chan {
     struct acpm_info *acpm;
     struct acpm_queue tx, rx;
@@ -112,7 +114,10 @@ static struct acpm_chan channel;
 static struct acpm_handle handle;
 static unsigned reads, writes, prepares, doorbells, waits, done, copies, cases;
 static unsigned payload_reads;
-static bool require_reset_lock, require_reply_lock;
+static bool require_reset_lock, require_reply_lock, require_publish_lock;
+static bool current_holds_rx(void);
+static void (*queue_poll_hook)(void);
+static void (*reply_copy_hook)(void);
 static void (*completion_hook)(void);
 static void (*payload_copy_hook)(void);
 static bool completed_load(const bool *p)
@@ -144,6 +149,7 @@ static u32 readl(const void *p)
 static void writel(u32 v, void *p)
 {
     check_mmio(p, 1);
+    if (require_publish_lock && p == channel.tx.front) assert(current_holds_rx() && irq_disabled);
     writes++;
     *(u32 *)p = v;
 }
@@ -152,6 +158,7 @@ static void __iowrite32_copy(void *p, const u32 *v, size_t n)
 {
     check_mmio(p, n);
     assert(n <= 16);
+    if (require_publish_lock) assert(current_holds_rx() && irq_disabled);
     copies++;
     memcpy(p, v, n * sizeof(u32));
 }
@@ -168,7 +175,7 @@ static void __ioread32_copy(u32 *v, const void *p, size_t n)
 #define readl_poll_timeout(addr, value, condition, delay, timeout) ({ \
     int result = -ETIMEDOUT; \
     for (unsigned attempt = 0; attempt < 4; attempt++) { \
-        value = readl(addr); \
+        value = readl(addr); if (queue_poll_hook) { void (*hook)(void) = queue_poll_hook; queue_poll_hook = NULL; hook(); } \
         if (condition) { result = 0; break; } \
     } \
     result; \
@@ -184,29 +191,32 @@ static void *checked_memset(void *p, int value, size_t size)
 static void *checked_memcpy(void *dst, const void *src, size_t size)
 {
     if (require_reply_lock && dst == reply) assert(current_holds_rx());
-    return memcpy(dst, src, size);
+    void *result = memcpy(dst, src, size);
+    if (dst == reply && reply_copy_hook) { void (*hook)(void) = reply_copy_hook; reply_copy_hook = NULL; hook(); }
+    return result;
 }
 #define memset checked_memset
 #define memcpy checked_memcpy
 
 /* ACTUAL RX GUARD */
+static int acpm_prepare_xfer_locked(struct acpm_chan *ch, const struct acpm_xfer *x)
+{ prepares++; return 0; }
 static int acpm_prepare_xfer(struct acpm_chan *ch, const struct acpm_xfer *x)
-{
-    prepares++;
-    return 0;
-}
+{ return acpm_prepare_xfer_locked(ch, x); }
 
 static int mbox_send_message(void *ch, void *msg)
 {
+    if (acpm.rx_limits) assert(!irq_disabled && !current_holds_rx());
     doorbells++;
     ((struct exynos_mbox_msg *)msg)->result = 0;
     return send_error;
 }
 
 static unsigned mbox_chan_tx_slots_available(void *ch) { return 20; }
-static void mbox_free_channel(void *ch) { }
+static void mbox_free_channel(void *ch) { if (acpm.rx_limits) assert(!irq_disabled && !current_holds_rx()); }
 static void *mbox_request_channel(struct mbox_client *cl, int i) { return &channel; }
 static void mbox_client_txdone(void *ch, int error) { done++; }
+static int acpm_dequeue_by_polling(struct acpm_chan *ch, const struct acpm_xfer *x);
 static int acpm_wait_for_message_response(struct acpm_chan *ch, const struct acpm_xfer *x)
 {
     waits++;
@@ -214,7 +224,13 @@ static int acpm_wait_for_message_response(struct acpm_chan *ch, const struct acp
 }
 
 static bool current_holds_rx(void)
-{ return current_holds(acpm.rx_limits ? &channel.rx_atomic_lock : &channel.rx_lock) && (!acpm.rx_limits || irq_disabled); }
+{
+#ifdef HAS_RX_RETIREMENT
+    return current_holds(acpm.rx_limits ? &acpm.rx_atomic_lock : &channel.rx_lock) && (!acpm.rx_limits || irq_disabled);
+#else
+    return current_holds(acpm.rx_limits ? &channel.rx_atomic_lock : &channel.rx_lock) && (!acpm.rx_limits || irq_disabled);
+#endif
+}
 /* ACTUAL acpm_get_rx */
 /* ACTUAL POLLING */
 /* ACTUAL acpm_wait_for_queue_slots */
@@ -223,21 +239,23 @@ static bool current_holds_rx(void)
 
 static struct acpm_xfer reset(void)
 {
-    require_reset_lock = require_reply_lock = false; completion_hook = payload_copy_hook = NULL;
+    require_reset_lock = require_reply_lock = require_publish_lock = false; queue_poll_hook = reply_copy_hook = NULL; completion_hook = payload_copy_hook = rx_unlock_hook = poll_delay_hook = NULL;
     memset(memory, 0, sizeof(memory));
     static bool initialized;
     if (initialized) {
         assert(!pthread_mutex_destroy(&channel.tx_lock.native));
         assert(!pthread_mutex_destroy(&channel.rx_lock.native));
         assert(!pthread_mutex_destroy(&channel.rx_atomic_lock.native));
+        assert(!pthread_mutex_destroy(&acpm.rx_atomic_lock.native));
     }
     memset(&channel, 0, sizeof(channel));
     assert(!pthread_mutex_init(&channel.tx_lock.native, NULL));
     assert(!pthread_mutex_init(&channel.rx_lock.native, NULL));
     assert(!pthread_mutex_init(&channel.rx_atomic_lock.native, NULL));
+    assert(!pthread_mutex_init(&acpm.rx_atomic_lock.native, NULL));
     initialized = true; fake_time = 0;
     assert(!held_count && !irq_disabled && !callback_context);
-    atomic_locks = mutex_locks = 0; acpm.rx_limits = NULL;
+    atomic_locks = mutex_locks = 0; acpm.rx_limits = NULL; acpm.rx_error = 0;
     channel.bitmap_seqnum[0] = (1UL << 63) - 1;
     memset(cmd, 0, sizeof(cmd));
     memset(reply, 0, sizeof(reply));

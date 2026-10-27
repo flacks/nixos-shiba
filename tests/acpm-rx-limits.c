@@ -40,7 +40,7 @@ static void discovery(void)
         struct acpm_info *info = target.data;
         assert(info->rx_limits == &limits && requests == channels);
         for (unsigned i = 0; i < channels; i++)
-            assert(info->chans[i].rx_atomic_lock == 1 && info->chans[i].rx_data[0].cmdcnt == 4);
+            assert(info->rx_atomic_lock == 1 && info->chans[i].rx_data[0].cmdcnt == 4);
         cleanup(); cases++;
     }
     /* Unopened firmware buffers do not contribute; they still need an owner. */

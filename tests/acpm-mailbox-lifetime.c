@@ -192,6 +192,9 @@ static int acpm_prepare_xfer(struct acpm_chan *ch, const struct acpm_xfer *x)
     }
     return 0;
 }
+static int acpm_prepare_xfer_locked(struct acpm_chan *ch, const struct acpm_xfer *x)
+{ return acpm_prepare_xfer(ch, x); }
+
 static int acpm_wait_for_message_response(struct acpm_chan *ch, const struct acpm_xfer *x)
 { waits++; return 0; }
 /* ACTUAL ACPM */

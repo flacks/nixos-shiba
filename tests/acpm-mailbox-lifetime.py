@@ -51,7 +51,7 @@ body = body.replace('/* ACTUAL CORE */', '\n'.join(function(core, n) for n in [
     'add_to_rbuf', 'msg_submit', 'tx_tick', 'mbox_client_txdone',
     'mbox_chan_tx_slots_available', 'mbox_send_message', 'mbox_clean_and_put_channel',
     '__mbox_bind_client', 'mbox_bind_client', 'mbox_free_channel']))
-helpers = ['acpm_close_mbox', 'acpm_request_mbox', 'acpm_send_doorbell']
+helpers = ['acpm_rx_fail_locked', 'acpm_enqueue_bounded', 'acpm_close_mbox', 'acpm_request_mbox', 'acpm_send_doorbell']
 body = body.replace('/* ACTUAL ACPM */', '\n'.join(
     function(acpm, n) for n in helpers if re.search(r'\b' + n + r'\(', acpm)) + '\n' +
     '\n'.join(function(acpm, n) for n in [

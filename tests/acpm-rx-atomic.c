@@ -10,7 +10,7 @@ static struct acpm_xfer bounded_reset(void)
 static int atomic_capture(void)
 {
     guard(acpm_rx)(&channel);
-    assert(irq_disabled && current_holds(&channel.rx_atomic_lock));
+    assert(irq_disabled && current_holds(&acpm.rx_atomic_lock));
     return acpm_capture_rx(&channel);
 }
 static void between_checks(void)
@@ -34,12 +34,12 @@ static void lifecycle(void)
         assert(!reply[1] && channel.rx_data[seq - 1].completed);
         assert(acpm_dequeue_by_polling(&channel, &x) == 0);
         assert(reply[1] == seq && !channel.bitmap_seqnum[0]);
-        assert(!irq_disabled && !held_count && atomic_locks == 4 && !mutex_locks);
+        assert(!irq_disabled && !held_count && atomic_locks == 3 && !mutex_locks);
         cases++;
     }
     struct acpm_xfer x = bounded_reset();
     assert(acpm_prepare_xfer(&channel, &x) == 0);
-    completion_hook = between_checks;
+    poll_delay_hook = between_checks;
     assert(acpm_dequeue_by_polling(&channel, &x) == 0 && reply[1] == 456);
     assert(!irq_disabled && !held_count && !channel.bitmap_seqnum[0]); cases++;
     x = bounded_reset(); channel.bitmap_seqnum[0] = (1UL << 63) - 1;
@@ -84,7 +84,7 @@ static bool copying, release_capture, waiter_started, waiter_done;
 static struct acpm_xfer pending;
 static void stalled_copy(void)
 {
-    assert(irq_disabled && current_holds(&channel.rx_atomic_lock));
+    assert(irq_disabled && current_holds(&acpm.rx_atomic_lock));
     pthread_mutex_lock(&coordination); copying = true; pthread_cond_broadcast(&condition);
     while (!release_capture) pthread_cond_wait(&condition, &coordination);
     pthread_mutex_unlock(&coordination);

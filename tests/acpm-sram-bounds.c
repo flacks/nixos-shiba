@@ -57,7 +57,7 @@ struct acpm_chan {
     bool poll_completion, admitted, transport_dead;
     unsigned tx_slots;
     struct exynos_mbox_msg mbox_msg;
-    int rx_lock, tx_lock, rx_atomic_lock;
+    int rx_lock, tx_lock;
 };
 struct acpm_info {
     struct acpm_shmem *shmem;
@@ -70,6 +70,7 @@ struct acpm_info {
     u8 rx_headroom;
     const struct acpm_channel_policy *channel_policy;
     const struct acpm_rx_limits *rx_limits;
+    int rx_atomic_lock, rx_error;
 };
 static const int exynos_acpm_driver_ops;
 static u32 memory[0x20000 / 4];

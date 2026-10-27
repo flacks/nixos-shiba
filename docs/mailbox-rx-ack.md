@@ -61,3 +61,5 @@ Derivation: /nix/store/m2p37rva2ciw4ggh733qavm8kdir5xz1-shiba-mailbox-rx-ack-com
 Two built-in objects only; no Image, module link/MODPOST or hardware activation.
 
 Follow-up: [bounded receive profile and atomic slot locking](acpm-bounded-rx.md).
+
+Follow-up: [controller retirement and publication ordering](acpm-retirement.md).
