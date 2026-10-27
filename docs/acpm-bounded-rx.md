@@ -60,3 +60,16 @@ client_result remains required when a real consumer is eventually bound.
 
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-bounded-rx-46/.
 Previous: [RX callback confirmation](mailbox-rx-ack.md).
+
+Native qualification passes on pyrocene with persistent /var/cache/ccache,
+explicit aarch64 builder and zero local jobs. All99 requested settings survive
+Kconfig; returned C/header files match the reviewed source and both actual
+compiler commands use the ccache wrapper with -Werror. Both objects are
+little-endian AArch64 ET_REL. Cache hits were not measured.
+
+exynos-mailbox.o: 12120 bytes, SHA256 5d7a299f633c06f4111ee6e6fed678fe3c52ae147b26132fe694e6788cec4188.
+exynos-acpm.o: 22512 bytes, SHA256 2ad818737731f0f45ea6767af3be426acd5d8f1392988bbe4d093c5104b1dcc1.
+
+Kernel: 752bf240daac17a680b848b013be56bd667f121d.
+Derivation: /nix/store/4qkzq1d2rhkd27mkspnqhh7sil6x5jr8-shiba-acpm-bounded-rx-compile-review-7.3-rc7.drv.
+Two built-in objects only; no Image, module link/MODPOST or hardware activation.
