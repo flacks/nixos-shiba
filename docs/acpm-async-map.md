@@ -18,8 +18,8 @@ the bounded profile stays inactive, and no phone operation was performed.
 All seven saved descriptors are TYPE_BUFFER. IDs3/11/12/13/15 have base offset1,
 zero index offsets and zero message length. These values must remain opaque:
 they are not valid sequence queues and do not authorize dereferencing offset1.
-ID5 also has zero message length but real buffer offsets; the common owner bit
-with ID6 or PMIC queue2 does not establish a common protocol. Missing reference
+ID5 also has zero message length but real buffer offsets. IDs5/6 share owner0x4;
+PMIC queue2 has owner0x8. Owner bits do not establish a common protocol. Missing reference
 properties do not establish that a channel is unused or safe to ignore.
 
 The polling TYPE_BUFFER channels are also unresolved: IDs7/8 have raw length2
