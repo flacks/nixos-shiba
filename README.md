@@ -4,6 +4,12 @@ Pixel 8 / Zuma driver bring-up. Kernel source stays in private `jean/linux-shiba
 this repo owns its Nix build, board integration and working notes. The parallel
 OnePlus 8 port stays in `nixos-instantnoodle`.
 
+Recovery captures now keep the USB-Cereal attached. The owner corrected the
+earlier unplug requirement: several reboots before GrapheneOS returns are
+expected regardless of jig presence. Historical detach instructions describe
+the procedure used, not a prerequisite for recovery. Capture the intervening
+boots on future trials; see [docs/acpm-inventory.md](docs/acpm-inventory.md).
+
 The hardware-qualified baseline boots a RAM initramfs, registers all 13 Zuma
 pinctrl controllers / 56 GPIO banks, and supplies both inherited USI11 clocks.
 Probe10 captured two identical 14-register HSI2C11/USI-v2 snapshots.

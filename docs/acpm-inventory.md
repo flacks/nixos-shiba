@@ -97,9 +97,10 @@ reviewed no-TX collector is bound in session evidence. These host checks precede
 the separately approved hardware trial below.
 Selecting watchdog handoff does not prove a feed preceded the inventory reads;
 the runtime checker requires a valid feed and later heartbeat for acceptance.
-The physical Pixel-facing plug must detach on the host cue or45s fallback,
-remain detached for physical Fastboot/Start, and return only after actual
-GrapheneOS boot/unlock. Host collection stops by35s; that is not a reset deadline.
+This trial used the then-current detach cue/45-second fallback and physical
+Fastboot/Start procedure. Host collection stopped by 35 seconds; that was not a
+reset deadline. The detach requirement is superseded by the owner correction
+below and must not be carried into subsequent sessions.
 
 Correction to stage48: PMIC channel2 has owner0x8; channels5/6 share owner0x4.
 The previous common-owner comparison with PMIC2 was wrong. Classifier behavior
@@ -176,3 +177,17 @@ this final ADB check; its pending-recovery wording is historical.
 
 The one RAM-boot approval has been consumed. No further boot, flash, slot or
 firmware operation is authorized by this trial.
+
+## Recovery procedure correction
+
+After this trial, the owner corrected the earlier interpretation: the jig can
+stay connected. Several reboots after the mainline watchdog reset are expected
+before GrapheneOS returns, regardless of whether the jig is attached. Earlier
+detach instructions described our procedure; they did not establish a causal
+stock-kernel crash or a prerequisite for recovery.
+
+For subsequent trials, keep UART attached and capture the intervening boot
+sequence through GrapheneOS return. Do not prompt for unplug/replug as a recovery
+gate. The expected sequence is currently an owner observation; this trial's
+closed UART window cannot attribute the later `kernel_panic,bug` reason. A future
+capture should distinguish each reset and kernel without assuming its cause.
