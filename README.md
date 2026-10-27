@@ -160,6 +160,9 @@ The next driver canary is one fixed channel-2 PMIC-ID transaction. The stage39 e
 that prototype; early bring-up uses an explicit boot-handoff boundary. See
 [docs/mailbox-handoff.md](docs/mailbox-handoff.md).
 
+Stage56 prepares one fixed IPC2/Speedy0 S2MPG14 CHIPID read at common register0x0b,
+with a transport-wide deadline and preserved mask. See [docs/pmic-id.md](docs/pmic-id.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

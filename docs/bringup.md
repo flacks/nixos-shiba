@@ -1,5 +1,11 @@
 # Driver work
 
+## Stage56: fixed S2MPG14 CHIPID canary
+
+One default-off IPC2/Speedy0/type0/register0x0b read, exact measured ring layout,
+transport-wide deadline and mask preservation. No generic provider or PMIC rail
+write. Build/candidate and hardware boundaries: [pmic-id.md](pmic-id.md).
+
 ## Stage55: mailbox boot-handoff capture
 
 The RAM candidate booted and completed two AP mask/raw/masked/mask samples

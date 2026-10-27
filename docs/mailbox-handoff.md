@@ -110,3 +110,5 @@ transport-wide deadline checks and mask preservation. Avoid repeated name
 inventories or an invented ALV/genpd dependency. Then qualify PMIC rails19/9/8,
 HSI0/repeater supplies/reset and PHY/glue/DWC3 toward USB2/RNDIS. This image does
 not establish sustained Mobile NixOS or USB networking.
+
+Next: [fixed PMIC-ID canary56](pmic-id.md).
