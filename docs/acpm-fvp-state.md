@@ -114,3 +114,5 @@ channels before choosing their receive policy. Keep channels 3/5/6 unresolved,
 with no generic zero-length exception. Firmware quiescence, SRAM visibility versus
 W1C, IRQ/mask authority, reset fencing and sustained APM holds remain requirements
 before PMIC/repeater/PHY/DWC3 activation. Future recovery captures keep the jig attached.
+
+Next: [packaged EL3 handshake and pending-clear ownership](acpm-bootloader-peer.md).

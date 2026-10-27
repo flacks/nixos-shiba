@@ -144,6 +144,11 @@ maximum/capped aggregate. Current saved DT payloads contain no literal3/5/6
 client binding; this does not establish a receive policy. See
 [docs/acpm-fvp-state.md](docs/acpm-fvp-state.md).
 
+Stage53 identifies the packaged EL3 peer for channel3's magic handshake,
+including an initial all-low16 pending clear and exact-status polling in a
+power-transition finish path. Transport ownership remains unqualified; see
+[docs/acpm-bootloader-peer.md](docs/acpm-bootloader-peer.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c
