@@ -27,7 +27,11 @@ def function(name):
 # The old main is excluded; every exercised transport function is source-extracted.
 fixture = Path(__file__).with_name('acpm-transfer-bounds.c').read_text()
 body = fixture.split('int main(void)')[0]
-for name in ['acpm_get_rx', 'acpm_wait_for_queue_slots', 'acpm_do_xfer']:
+helpers = ['acpm_get_saved_rx', 'acpm_capture_rx']
+body = body.replace('/* ACTUAL acpm_get_rx */', '\n'.join(
+    function(n) for n in helpers if re.search(r'\b' + n + r'\(', source)) + '\n' + function('acpm_get_rx'))
+body = body.replace('/* ACTUAL POLLING */', function('acpm_dequeue_by_polling'))
+for name in ['acpm_wait_for_queue_slots', 'acpm_do_xfer']:
     body = body.replace(f'/* ACTUAL {name} */', function(name))
 body = body.replace('/* ACTUAL MESSAGE */', re.search(
     r'^struct exynos_mbox_msg \{.*?^\};',
@@ -49,6 +53,6 @@ with nullcontext(str(output)) if output else tempfile.TemporaryDirectory(prefix=
     c.write_text(body)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-Wno-unused-parameter', '-Wno-unused-function',
-                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all', '-pthread',
                     str(c), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=20)

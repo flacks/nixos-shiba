@@ -5,18 +5,50 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 typedef uint32_t u32;
 typedef uint8_t u8;
 #define __iomem
 #define ACPM_PROTOCOL_SEQNUM 0x003f0000U
 #define ACPM_TX_TIMEOUT_US 500000
+#define ACPM_SEQNUM_MAX 64
+#define ACPM_POLL_TIMEOUT_US 100000
+#define FIELD_PREP(mask, value) (((value) << __builtin_ctz(mask)) & (mask))
+#define dev_err_ratelimited(...) ((void)0)
+#define WARN_ON_ONCE(c) (c)
+static bool test_bit(unsigned n, const unsigned long *p) { return !!(__atomic_load_n(p, __ATOMIC_RELAXED) & (1UL << n)); }
+static bool test_and_set_bit_lock(unsigned n, unsigned long *p) { return !!(__atomic_fetch_or(p, 1UL << n, __ATOMIC_ACQUIRE) & (1UL << n)); }
+static void clear_bit_unlock(unsigned n, unsigned long *p) { __atomic_fetch_and(p, ~(1UL << n), __ATOMIC_RELEASE); }
+static unsigned long find_next_zero_bit(const unsigned long *p, unsigned long size, unsigned long start)
+{ while (start < size && test_bit(start, p)) start++; return start; }
+static unsigned long find_first_zero_bit(const unsigned long *p, unsigned long size) { return find_next_zero_bit(p,size,0); }
+#define smp_load_acquire(p) completed_load(p)
+typedef uint64_t ktime_t;
+static _Atomic ktime_t fake_time;
+static ktime_t ktime_get(void) { return fake_time++; }
+static ktime_t ktime_add_us(ktime_t now, unsigned us) { return now + us; }
+static bool ktime_before(ktime_t a, ktime_t b) { return a < b; }
+static void udelay(unsigned us) { fake_time += us; }
 #define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctz(mask))
 #define EXYNOS_MBOX_CHAN_TYPE_DOORBELL 0
-#define guard(x) __attribute__((unused)) const void *fake_guard =
-#define scoped_guard(...) for (bool once = true; once; once = false)
-#define smp_store_release(p, value) (*(p) = (value))
-#define dev_err(...) ((void)0)
+struct mutex { pthread_mutex_t native; };
+static _Thread_local struct mutex *held[8];
+static _Thread_local unsigned held_count;
+static struct mutex *lock_guard(struct mutex *p)
+{ assert(held_count < 8); assert(!pthread_mutex_lock(&p->native)); held[held_count++] = p; return p; }
+static void unlock_guard(struct mutex **p)
+{ if (*p) { assert(held_count && held[--held_count] == *p); assert(!pthread_mutex_unlock(&(*p)->native)); *p = NULL; } }
+#define JOIN_(a, b) a##b
+#define JOIN(a, b) JOIN_(a, b)
+#define guard(kind) struct mutex * __attribute__((cleanup(unlock_guard))) JOIN(locked_, __COUNTER__) = lock_guard
+#define scoped_guard(kind, p) for (struct mutex * __attribute__((cleanup(unlock_guard))) locked = lock_guard(p); locked; unlock_guard(&locked))
+static bool current_holds(struct mutex *p)
+{ for (unsigned i = 0; i < held_count; i++) if (held[i] == p) return true; return false; }
+#define lockdep_assert_held(p) assert(current_holds(p))
+#define smp_store_release(p, value) __atomic_store_n(p, (value), __ATOMIC_RELEASE)
+#define dev_err(dev, ...) ((void)(dev))
 #define IS_ERR_OR_NULL(p) (!(p))
 #define IS_ERR(p) false
 #define PTR_ERR(p) (-EIO)
@@ -38,7 +70,9 @@ struct acpm_chan {
     unsigned tx_slots;
     struct exynos_mbox_msg mbox_msg;
     struct mbox_client cl;
-    int tx_lock, rx_lock;
+    struct mutex tx_lock, rx_lock;
+    u8 seqnum;
+    unsigned long bitmap_seqnum[1];
     void *chan;
     struct acpm_rx_data rx_data[64];
 };
@@ -51,6 +85,11 @@ static struct acpm_chan channel;
 static struct acpm_handle handle;
 static unsigned reads, writes, prepares, doorbells, waits, done, copies, cases;
 static unsigned payload_reads;
+static bool require_reset_lock, require_reply_lock;
+static void (*completion_hook)(void);
+static void (*payload_copy_hook)(void);
+static bool completed_load(const bool *p)
+{ if (completion_hook) { void (*hook)(void) = completion_hook; completion_hook = NULL; hook(); } return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static void *script_addr;
 static u32 script_values[8];
 static unsigned script_len, script_pos;
@@ -96,6 +135,7 @@ static void __ioread32_copy(u32 *v, const void *p, size_t n)
     assert(n <= 16);
     copies++;
     memcpy(v, p, n * sizeof(u32));
+    if (payload_copy_hook) { void (*hook)(void) = payload_copy_hook; payload_copy_hook = NULL; hook(); }
 }
 
 #define readl_poll_timeout(addr, value, condition, delay, timeout) ({ \
@@ -106,6 +146,20 @@ static void __ioread32_copy(u32 *v, const void *p, size_t n)
     } \
     result; \
 })
+
+static void *checked_memset(void *p, int value, size_t size)
+{
+    if (require_reset_lock && (uintptr_t)p >= (uintptr_t)saved &&
+        (uintptr_t)p < (uintptr_t)(saved + 64)) assert(current_holds(&channel.rx_lock));
+    return memset(p, value, size);
+}
+static void *checked_memcpy(void *dst, const void *src, size_t size)
+{
+    if (require_reply_lock && dst == reply) assert(current_holds(&channel.rx_lock));
+    return memcpy(dst, src, size);
+}
+#define memset checked_memset
+#define memcpy checked_memcpy
 
 static int acpm_prepare_xfer(struct acpm_chan *ch, const struct acpm_xfer *x)
 {
@@ -131,14 +185,25 @@ static int acpm_wait_for_message_response(struct acpm_chan *ch, const struct acp
 }
 
 /* ACTUAL acpm_get_rx */
+/* ACTUAL POLLING */
 /* ACTUAL acpm_wait_for_queue_slots */
 /* ACTUAL TRANSPORT HELPERS */
 /* ACTUAL acpm_do_xfer */
 
 static struct acpm_xfer reset(void)
 {
+    require_reset_lock = require_reply_lock = false; completion_hook = payload_copy_hook = NULL;
     memset(memory, 0, sizeof(memory));
+    static bool initialized;
+    if (initialized) {
+        assert(!pthread_mutex_destroy(&channel.tx_lock.native));
+        assert(!pthread_mutex_destroy(&channel.rx_lock.native));
+    }
     memset(&channel, 0, sizeof(channel));
+    assert(!pthread_mutex_init(&channel.tx_lock.native, NULL));
+    assert(!pthread_mutex_init(&channel.rx_lock.native, NULL));
+    initialized = true; fake_time = 0;
+    channel.bitmap_seqnum[0] = (1UL << 63) - 1;
     memset(cmd, 0, sizeof(cmd));
     memset(reply, 0, sizeof(reply));
     memset(saved, 0, sizeof(saved));
