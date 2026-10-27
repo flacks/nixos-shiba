@@ -36,6 +36,8 @@ body = body.replace('/* ACTUAL MESSAGE */', re.search(
 header = (root / 'include/linux/mailbox/exynos-message.h').read_text()
 rx_phase = re.search(r'^enum exynos_mbox_rx_phase \{.*?^\};', header, re.M | re.S)
 rx_msg = re.search(r'^struct exynos_mbox_rx_msg \{.*?^\};', header, re.M | re.S)
+body = body.replace('/* RX CLIENT RESULT PRESENT */', '#define HAS_RX_CLIENT_RESULT 1'
+                    if rx_msg and 'int client_result;' in rx_msg.group() else '')
 body = body.replace('/* ACTUAL RX MESSAGE */', '#define HAS_RX_EVENTS 1\n' + rx_phase.group() + '\n' + rx_msg.group()
                     if rx_phase and rx_msg else '')
 core = (root / 'drivers/mailbox/mailbox.c').read_text()

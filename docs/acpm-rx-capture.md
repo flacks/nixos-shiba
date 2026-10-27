@@ -64,3 +64,6 @@ exynos-acpm.o: 21768 bytes, SHA256 9cd980d9cbe58942a9edd6448663addb919e529e7d336
 Kernel: 5cfa75205af897539eefbcc06d7fc37b1bec6ab3.
 Derivation: /nix/store/9sgc60v0dccpi949ld7f0xsbv14z0n19-shiba-acpm-rx-capture-compile-review-7.3-rc7.drv.
 Two built-in objects only; no Image, module link/MODPOST or hardware activation.
+
+Follow-up: [mailbox-rx-ack.md](mailbox-rx-ack.md) adds explicit client confirmation
+and failure handling before ACK and after RESCAN. Atomic ACPM binding remains pending.

@@ -78,3 +78,6 @@ The first native compile exposed the missing mailbox-client type include; the
 explicit header correction is qualified by this successful rerun. Both native
 RED and GREEN records are retained. Two built-in objects only; no module
 link/MODPOST, Image or hardware activation.
+
+Follow-up: [mailbox-rx-ack.md](mailbox-rx-ack.md) adds explicit client confirmation
+and failure handling before ACK and after RESCAN. Atomic ACPM binding remains pending.

@@ -75,6 +75,7 @@ struct mbox_controller {
     int num_chans;
 };
 /* ACTUAL MESSAGE */
+/* RX CLIENT RESULT PRESENT */
 /* ACTUAL RX MESSAGE */
 /* ACTUAL DATA */
 /* POLICY PRESENT */
