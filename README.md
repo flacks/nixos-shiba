@@ -115,6 +115,10 @@ zero-length notifications from sequence queues. See
 [docs/acpm-async-map.md](docs/acpm-async-map.md). The kernel/profile stays unchanged
 and inactive; this stage performs no phone operation.
 
+Stage49 prepares a default-off, bounded firmware plugin/name and named-buffer
+inventory observer. It keeps payload pointers opaque and releases SRAM before
+printing. See [docs/acpm-inventory.md](docs/acpm-inventory.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c
