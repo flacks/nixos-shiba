@@ -40,3 +40,14 @@ Next: asynchronous RX/interrupt-mask ownership, completion/sequence lifecycle,
 and independent sustained APM clock/domain/firmware ownership. Then PMIC rails,
 HSI0/repeater supplies/reset, PHY/glue/DWC3 and DMA/IOMMU/security precede RNDIS.
 Production pin/config/lock/recipes and the kernel derivation stay unchanged.
+
+Native qualification passes on pyrocene with persistent /var/cache/ccache,
+explicit ARM builder and zero local jobs. All99 requested settings survive
+Kconfig; the returned C/header files match the reviewed source and the actual
+compiler command uses the ccache wrapper with -Werror. exynos-acpm.o is
+21504bytes, little-endian AArch64 ET_REL, SHA256
+a96104d71ee6d3aa158240154ea80c7acbc17f499d2905f4251754ffcafbafe2. Cache hits were not measured.
+One built-in object only; no module link/MODPOST, Image or live ACPM activation.
+
+Kernel: eff3a1dd0d8aa7f6a003feb7aa536b7f2bbd0962.
+Derivation: /nix/store/92s9n9rvn56igbpq0bccw5prm2zidvwd-shiba-acpm-disjoint-layout-compile-review-7.3-rc7.drv.
