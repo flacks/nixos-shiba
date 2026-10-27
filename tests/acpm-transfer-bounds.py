@@ -27,6 +27,11 @@ body = Path(__file__).with_suffix('.c').read_text()
 if '--cases' in sys.argv:
     cases = Path(sys.argv[sys.argv.index('--cases') + 1]).read_text()
     body = body.split('int main(void)')[0] + cases
+limits = re.search(r'^struct acpm_rx_limits \{.*?^\};', source, re.M | re.S)
+body = body.replace('/* ACTUAL RX LIMITS */', limits.group() if limits else
+    'struct acpm_rx_limits { u32 max_qlen, max_message_words, max_batch_messages, max_batch_words; };')
+rx_guard = re.search(r'^DEFINE_LOCK_GUARD_1\(acpm_rx,.*?^\);', source, re.M | re.S)
+body = body.replace('/* ACTUAL RX GUARD */', '\n'.join(function(n) for n in ['acpm_rx_lock', 'acpm_rx_unlock']) + '\n' + rx_guard.group() if rx_guard else '')
 helpers = ['acpm_get_saved_rx', 'acpm_capture_rx']
 body = body.replace('/* ACTUAL acpm_get_rx */', '\n'.join(
     function(n) for n in helpers if re.search(r'\b' + n + r'\(', source)) + '\n' + function('acpm_get_rx'))
@@ -35,7 +40,7 @@ for name in ['acpm_wait_for_queue_slots', 'acpm_do_xfer']:
 if '--real-prepare' in sys.argv:
     a = body.index('static int acpm_prepare_xfer(')
     b = body.index('static int mbox_send_message(', a)
-    body = body[:a] + function('acpm_prepare_xfer') + '\n\n' + body[b:]
+    body = body[:a] + (function('acpm_prepare_xfer_locked') + '\n' if 'static int acpm_prepare_xfer_locked(' in source else '') + function('acpm_prepare_xfer') + '\n\n' + body[b:]
 body = body.replace('/* ACTUAL POLLING */', function('acpm_dequeue_by_polling'))
 body = body.replace('/* ACTUAL MESSAGE */', re.search(
     r'^struct exynos_mbox_msg \{.*?^\};',

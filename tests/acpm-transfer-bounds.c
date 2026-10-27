@@ -16,8 +16,8 @@ typedef uint8_t u8;
 #define ACPM_SEQNUM_MAX 64
 #define ACPM_POLL_TIMEOUT_US 100000
 #define FIELD_PREP(mask, value) (((value) << __builtin_ctz(mask)) & (mask))
-#define dev_err_ratelimited(...) ((void)0)
-#define WARN_ON_ONCE(c) (c)
+#define dev_err_ratelimited(...) diagnostic()
+#define WARN_ON_ONCE(c) warn_on_once(c)
 static bool test_bit(unsigned n, const unsigned long *p) { return !!(__atomic_load_n(p, __ATOMIC_RELAXED) & (1UL << n)); }
 static bool test_and_set_bit_lock(unsigned n, unsigned long *p) { return !!(__atomic_fetch_or(p, 1UL << n, __ATOMIC_ACQUIRE) & (1UL << n)); }
 static void clear_bit_unlock(unsigned n, unsigned long *p) { __atomic_fetch_and(p, ~(1UL << n), __ATOMIC_RELEASE); }
@@ -34,18 +34,43 @@ static void udelay(unsigned us) { fake_time += us; }
 #define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctz(mask))
 #define EXYNOS_MBOX_CHAN_TYPE_DOORBELL 0
 struct mutex { pthread_mutex_t native; };
+typedef struct mutex raw_spinlock_t;
+static _Thread_local bool irq_disabled, callback_context;
+static _Thread_local unsigned atomic_locks, mutex_locks;
+static void diagnostic(void) { assert(!irq_disabled); }
+static bool warn_on_once(bool c) { diagnostic(); return c; }
 static _Thread_local struct mutex *held[8];
 static _Thread_local unsigned held_count;
 static struct mutex *lock_guard(struct mutex *p)
-{ assert(held_count < 8); assert(!pthread_mutex_lock(&p->native)); held[held_count++] = p; return p; }
+{ assert(!irq_disabled && !callback_context); mutex_locks++; assert(held_count < 8); assert(!pthread_mutex_lock(&p->native)); held[held_count++] = p; return p; }
 static void unlock_guard(struct mutex **p)
 { if (*p) { assert(held_count && held[--held_count] == *p); assert(!pthread_mutex_unlock(&(*p)->native)); *p = NULL; } }
 #define JOIN_(a, b) a##b
 #define JOIN(a, b) JOIN_(a, b)
-#define guard(kind) struct mutex * __attribute__((cleanup(unlock_guard))) JOIN(locked_, __COUNTER__) = lock_guard
-#define scoped_guard(kind, p) for (struct mutex * __attribute__((cleanup(unlock_guard))) locked = lock_guard(p); locked; unlock_guard(&locked))
+#define guard(kind) guard_##kind
+#define guard_mutex struct mutex * __attribute__((cleanup(unlock_guard))) JOIN(locked_, __COUNTER__) = lock_guard
+#define scoped_guard(kind, p) scoped_guard_##kind(p)
+#define scoped_guard_mutex(p) for (struct mutex * __attribute__((cleanup(unlock_guard))) locked = lock_guard(p); locked; unlock_guard(&locked))
 static bool current_holds(struct mutex *p)
 { for (unsigned i = 0; i < held_count; i++) if (held[i] == p) return true; return false; }
+static void mutex_lock(struct mutex *p) { (void)lock_guard(p); }
+static void mutex_unlock(struct mutex *p) { unlock_guard(&p); }
+#define raw_spin_lock_irqsave(p, flags) do { \
+    (flags) = irq_disabled; irq_disabled = true; atomic_locks++; \
+    assert(held_count < 8); assert(!pthread_mutex_lock(&(p)->native)); held[held_count++] = (p); \
+} while (0)
+#define raw_spin_unlock_irqrestore(p, flags) do { \
+    struct mutex *spin = (p); unlock_guard(&spin); irq_disabled = (flags); \
+} while (0)
+#define DEFINE_LOCK_GUARD_1(name, type, acquire, release, ...) \
+    typedef struct { type *lock; __VA_ARGS__; } class_##name##_t; \
+    static class_##name##_t class_##name##_constructor(type *lock) { \
+        class_##name##_t value = { .lock = lock }; class_##name##_t *_T = &value; \
+        acquire; return value; } \
+    static void class_##name##_destructor(class_##name##_t *_T) { \
+        if (_T->lock) { release; _T->lock = NULL; } }
+#define guard_acpm_rx class_acpm_rx_t __attribute__((cleanup(class_acpm_rx_destructor))) JOIN(rx_guard_, __COUNTER__) = class_acpm_rx_constructor
+#define scoped_guard_acpm_rx(p) for (class_acpm_rx_t __attribute__((cleanup(class_acpm_rx_destructor))) rx_guard = class_acpm_rx_constructor(p); rx_guard.lock; class_acpm_rx_destructor(&rx_guard))
 #define lockdep_assert_held(p) assert(current_holds(p))
 #define smp_store_release(p, value) __atomic_store_n(p, (value), __ATOMIC_RELEASE)
 #define dev_err(dev, ...) ((void)(dev))
@@ -61,7 +86,8 @@ struct acpm_rx_data { u32 *cmd; size_t cmdcnt, rxcnt; bool completed; };
 struct acpm_chan;
 struct acpm_info;
 struct acpm_handle { struct acpm_info *info; };
-struct acpm_info { struct acpm_chan *chans; unsigned num_chans; struct device *dev; u8 rx_headroom; };
+/* ACTUAL RX LIMITS */
+struct acpm_info { const struct acpm_rx_limits *rx_limits; struct acpm_chan *chans; unsigned num_chans; struct device *dev; u8 rx_headroom; };
 struct acpm_chan {
     struct acpm_info *acpm;
     struct acpm_queue tx, rx;
@@ -71,6 +97,7 @@ struct acpm_chan {
     struct exynos_mbox_msg mbox_msg;
     struct mbox_client cl;
     struct mutex tx_lock, rx_lock;
+    raw_spinlock_t rx_atomic_lock;
     u8 seqnum;
     unsigned long bitmap_seqnum[1];
     void *chan;
@@ -147,20 +174,22 @@ static void __ioread32_copy(u32 *v, const void *p, size_t n)
     result; \
 })
 
+static bool current_holds_rx(void);
 static void *checked_memset(void *p, int value, size_t size)
 {
     if (require_reset_lock && (uintptr_t)p >= (uintptr_t)saved &&
-        (uintptr_t)p < (uintptr_t)(saved + 64)) assert(current_holds(&channel.rx_lock));
+        (uintptr_t)p < (uintptr_t)(saved + 64)) assert(current_holds_rx());
     return memset(p, value, size);
 }
 static void *checked_memcpy(void *dst, const void *src, size_t size)
 {
-    if (require_reply_lock && dst == reply) assert(current_holds(&channel.rx_lock));
+    if (require_reply_lock && dst == reply) assert(current_holds_rx());
     return memcpy(dst, src, size);
 }
 #define memset checked_memset
 #define memcpy checked_memcpy
 
+/* ACTUAL RX GUARD */
 static int acpm_prepare_xfer(struct acpm_chan *ch, const struct acpm_xfer *x)
 {
     prepares++;
@@ -184,6 +213,8 @@ static int acpm_wait_for_message_response(struct acpm_chan *ch, const struct acp
     return wait_error;
 }
 
+static bool current_holds_rx(void)
+{ return current_holds(acpm.rx_limits ? &channel.rx_atomic_lock : &channel.rx_lock) && (!acpm.rx_limits || irq_disabled); }
 /* ACTUAL acpm_get_rx */
 /* ACTUAL POLLING */
 /* ACTUAL acpm_wait_for_queue_slots */
@@ -198,11 +229,15 @@ static struct acpm_xfer reset(void)
     if (initialized) {
         assert(!pthread_mutex_destroy(&channel.tx_lock.native));
         assert(!pthread_mutex_destroy(&channel.rx_lock.native));
+        assert(!pthread_mutex_destroy(&channel.rx_atomic_lock.native));
     }
     memset(&channel, 0, sizeof(channel));
     assert(!pthread_mutex_init(&channel.tx_lock.native, NULL));
     assert(!pthread_mutex_init(&channel.rx_lock.native, NULL));
+    assert(!pthread_mutex_init(&channel.rx_atomic_lock.native, NULL));
     initialized = true; fake_time = 0;
+    assert(!held_count && !irq_disabled && !callback_context);
+    atomic_locks = mutex_locks = 0; acpm.rx_limits = NULL;
     channel.bitmap_seqnum[0] = (1UL << 63) - 1;
     memset(cmd, 0, sizeof(cmd));
     memset(reply, 0, sizeof(reply));

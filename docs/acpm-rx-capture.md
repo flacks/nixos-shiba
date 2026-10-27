@@ -67,3 +67,5 @@ Two built-in objects only; no Image, module link/MODPOST or hardware activation.
 
 Follow-up: [mailbox-rx-ack.md](mailbox-rx-ack.md) adds explicit client confirmation
 and failure handling before ACK and after RESCAN. Atomic ACPM binding remains pending.
+
+Follow-up: [bounded receive profile and atomic slot locking](acpm-bounded-rx.md).

@@ -27,6 +27,11 @@ def function(name):
 # The old main is excluded; every exercised transport function is source-extracted.
 fixture = Path(__file__).with_name('acpm-transfer-bounds.c').read_text()
 body = fixture.split('int main(void)')[0]
+limits = re.search(r'^struct acpm_rx_limits \{.*?^\};', source, re.M | re.S)
+body = body.replace('/* ACTUAL RX LIMITS */', limits.group() if limits else
+    'struct acpm_rx_limits { u32 max_qlen, max_message_words, max_batch_messages, max_batch_words; };')
+rx_guard = re.search(r'^DEFINE_LOCK_GUARD_1\(acpm_rx,.*?^\);', source, re.M | re.S)
+body = body.replace('/* ACTUAL RX GUARD */', '\n'.join(function(n) for n in ['acpm_rx_lock', 'acpm_rx_unlock']) + '\n' + rx_guard.group() if rx_guard else '')
 helpers = ['acpm_get_saved_rx', 'acpm_capture_rx']
 body = body.replace('/* ACTUAL acpm_get_rx */', '\n'.join(
     function(n) for n in helpers if re.search(r'\b' + n + r'\(', source)) + '\n' + function('acpm_get_rx'))

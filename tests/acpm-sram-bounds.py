@@ -39,7 +39,13 @@ body = body.replace('/* ACTUAL MESSAGE */', re.search(
 policy = re.search(r'^struct acpm_channel_policy \{.*?^\};', source, re.M | re.S)
 body = body.replace('/* ACTUAL POLICY */', '#define HAS_CHANNEL_POLICY 1\n' + policy.group()
                     if policy else 'struct acpm_channel_policy { u32 mask; };')
-body = body.replace('/* ACTUAL MATCH DATA */', re.search(r'^struct acpm_match_data \{.*?^\};', source, re.M | re.S).group())
+limits = re.search(r'^struct acpm_rx_limits \{.*?^\};', source, re.M | re.S)
+body = body.replace('/* ACTUAL RX LIMITS */', limits.group() if limits else
+    'struct acpm_rx_limits { u32 max_qlen, max_message_words, max_batch_messages, max_batch_words; };')
+match_data = re.search(r'^struct acpm_match_data \{.*?^\};', source, re.M | re.S).group()
+if not limits:
+    match_data = match_data.replace('\n};', '\n const struct acpm_rx_limits *rx_limits;\n};')
+body = body.replace('/* ACTUAL MATCH DATA */', match_data)
 legacy = re.search(r'^static const struct acpm_match_data acpm_gs101 = \{.*?^\};', source, re.M | re.S).group()
 base = re.search(r'^#define ACPM_GS101_INITDATA_BASE\s+.*$', source, re.M).group()
 body = body.replace('/* ACTUAL LEGACY PROFILE */', base + '\n' + legacy)
@@ -47,6 +53,8 @@ names = ['acpm_chan_shmem_get_params', 'acpm_achan_alloc_cmds',
          'acpm_close_mbox', 'acpm_request_mbox',
          'acpm_free_mbox_chans', 'acpm_channels_init', 'acpm_clk_pdev_unregister', 'acpm_probe']
 helper = function('acpm_sram_range') if 'static bool acpm_sram_range(' in source else ''
+if 'static int acpm_validate_rx_limits(' in source:
+    helper += '\n' + function('acpm_validate_rx_limits')
 if 'static int acpm_chan_admission(' in source:
     helper += '\n' + function('acpm_chan_admission')
 span = re.search(r'^struct acpm_sram_span \{.*?^\};', source, re.M | re.S)

@@ -59,3 +59,5 @@ exynos-acpm.o: 21768 bytes, SHA256 9cd980d9cbe58942a9edd6448663addb919e529e7d336
 Kernel: d1ee95eefee2aa8a2f53418748d5fc8e92597c54.
 Derivation: /nix/store/m2p37rva2ciw4ggh733qavm8kdir5xz1-shiba-mailbox-rx-ack-compile-review-7.3-rc7.drv.
 Two built-in objects only; no Image, module link/MODPOST or hardware activation.
+
+Follow-up: [bounded receive profile and atomic slot locking](acpm-bounded-rx.md).

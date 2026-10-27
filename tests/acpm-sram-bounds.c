@@ -35,6 +35,7 @@ typedef uint64_t resource_size_t;
 /* ACTUAL STRUCTS */
 /* ACTUAL MESSAGE */
 /* ACTUAL POLICY */
+/* ACTUAL RX LIMITS */
 struct device_node { int unused; };
 struct device { struct device_node *of_node; };
 struct platform_device { struct device dev; void *data; };
@@ -56,7 +57,7 @@ struct acpm_chan {
     bool poll_completion, admitted, transport_dead;
     unsigned tx_slots;
     struct exynos_mbox_msg mbox_msg;
-    int rx_lock, tx_lock;
+    int rx_lock, tx_lock, rx_atomic_lock;
 };
 struct acpm_info {
     struct acpm_shmem *shmem;
@@ -68,6 +69,7 @@ struct acpm_info {
     u32 num_chans;
     u8 rx_headroom;
     const struct acpm_channel_policy *channel_policy;
+    const struct acpm_rx_limits *rx_limits;
 };
 static const int exynos_acpm_driver_ops;
 static u32 memory[0x20000 / 4];
@@ -134,6 +136,7 @@ static int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *
     return 0;
 }
 static void mutex_init(int *lock) { *lock = 1; }
+static void raw_spin_lock_init(int *lock) { *lock = 1; }
 static struct mbox_chan *mbox_request_channel(struct mbox_client *cl, int i)
 {
     unsigned id = requests++;

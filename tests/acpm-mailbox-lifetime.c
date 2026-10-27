@@ -11,6 +11,7 @@
 typedef uint32_t u32;
 typedef uint8_t u8;
 typedef pthread_mutex_t spinlock_t;
+typedef pthread_mutex_t raw_spinlock_t;
 #define spin_lock_irqsave(l, flags) do { (flags) = 0; assert(!pthread_mutex_lock(l)); } while (0)
 #define spin_unlock_irqrestore(l, flags) do { (void)(flags); assert(!pthread_mutex_unlock(l)); } while (0)
 static void disable_irq_nosync(int irq) { abort(); }
