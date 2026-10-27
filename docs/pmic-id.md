@@ -1,6 +1,7 @@
 # Fixed PMIC-ID boot canary — 2026-10-27
 
-Stage56 prepares one S2MPG14 CHIPID read toward the HSI0/repeater USB supplies.
+Stage56 booted mainline and completed one S2MPG14 CHIPID read: value `0x03`,
+firmware return `0x00`. This opens the PMIC path toward HSI0/repeater USB supplies.
 Pinned Google soc/gs057ab18a9cc0e318538b419eafc565a7fbe1d320 establishes IPC2,
 Speedy0, TOP/type0 and register0x0b. Register0 is VGPIO, not CHIPID. The command
 is003f000b,0,0,timestamp with sequence63; read function0, return status in
@@ -63,12 +64,39 @@ watchdog/feed/init/heartbeat ordering. It passes55 cases/all1279 truncated
 prefixes. The qualified watcher freezes acceptance/error/35s separately from
 read-only recovery capture until Android verification or240s. Keep the jig
 attached throughout; a stale host ADB server may need one kill/start after Android
-returns. No stage56 boot is approved or performed; last actual mainline is55,
-with GrapheneOS2026102101/B return verified and the stage55 approval consumed.
+returns.
+
+The actual transaction began at705ms and completed phase9 with all four phase
+flags set and eight issued IPC stores. Request
+`003f000b,00000000,00000000,000002c1` received
+`003f000b,00000300,00000000,000002c1`: the timestamp echo guard passed in this run.
+Mask before/after and post-ACK status were zero. Seven CMU route words matched
+before/after. Verified watchdog feed was549ms/cutoff60548ms; all nine CPUs came up,
+init and a later heartbeat at0.80s were captured. The26920-byte frozen mainline
+window was accepted after12.988 host seconds, SHA256
+`def0eb21d81ee60ac5f24e22274283a2f3419e92ea04714420c4ba2b6fc9835e`.
+No panic/reset marker occurs in that prefix. Later recovery bytes are separate.
+
+One approved ADB bootloader entry timed out; the expected Fastboot endpoint then
+appeared without another entry command. One RAM boot returned exit0. The one-boot
+approval is consumed. No agent return reboot, flash, slot or firmware change.
+The attached-jig recovery capture closed cleanly at240.225s after submission
+(total reader lifetime291.329s including preboot), with1003452 raw bytes, zero
+reader errors and zero serial bytes written. Selected later bytes show watchdog
+handoff expiry, two LK welcome markers and stock6.1.177; no captured Kernel panic
+marker. This is a partial byte-ordered trace, not full reset-count/timing proof.
+GrapheneOS2026102101/B was verified over ADB at2026-10-27T23:04:31Z, boot complete,
+with the same bootloader/radio; reasonswatchdog,apc,early/watchdog. The owner
+reported GrapheneOS unlocked. No host ADB reset was needed after the candidate;
+preparation had required one server reset and a passthrough cable reconnection.
+
+This proves one matched PMIC read under the boot handoff. It does not qualify a
+reusable ACPM provider, rail voltage/enable state, IRQ ownership or USB networking.
 
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-pmic-id-56/.
-After this canary, qualify S2MPG14 LDO19/9/8 for USB/repeater, HSI0, repeater1.8V/
-RESETB and PHY/glue/DWC3/DMA-IOMMU. The stage39 external ALV/genpd model remains
+Next read/decode S2MPG14 LDO19/9/8 control state for USB/repeater before rail
+writes: pinned PMIC bank1 registers0x3d/0x33/0x32, respectively. Then qualify HSI0,
+repeater1.8V/RESETB and PHY/glue/DWC3/DMA-IOMMU. The stage39 external ALV/genpd model remains
 specific to its retained-owner prototype, not an invented early-boot gate.
 Production pin/config/lock remain unchanged; sustained Mobile NixOS and RNDIS
 are still development targets.

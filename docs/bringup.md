@@ -2,9 +2,9 @@
 
 ## Stage56: fixed S2MPG14 CHIPID canary
 
-One default-off IPC2/Speedy0/type0/register0x0b read, exact measured ring layout,
-transport-wide deadline and mask preservation. No generic provider or PMIC rail
-write. Build/candidate and hardware boundaries: [pmic-id.md](pmic-id.md).
+Mainline returned CHIPID0x03 from one fixed IPC2/Speedy0/type0/register0x0b read,
+with matched timestamp echo, preserved mask and ordered init/heartbeat. The
+one-RAM approval is consumed. No PMIC rail write or reusable provider. Evidence: [pmic-id.md](pmic-id.md).
 
 ## Stage55: mailbox boot-handoff capture
 
@@ -12,7 +12,7 @@ The RAM candidate booted and completed two AP mask/raw/masked/mask samples
 at713/816ms, all zero, under a verified watchdog feed and unchanged sequential
 route controls. It reached init and a later heartbeat; no PMIC request was sent. Stage39's external ALV/genpd requirement
 is specific to that retained-owner prototype; it does not block bounded early
-PMIC work. Proceed to one fixed channel-2 PMIC-ID canary with
+PMIC work. This enabled the fixed channel-2 PMIC-ID canary in stage56, with
 transport-wide deadline checks. See [mailbox-handoff.md](mailbox-handoff.md).
 
 ## Source stage 39: retained APM mailbox PCLK

@@ -156,12 +156,12 @@ supply the power boundary. See [docs/apm-power-exclusions.md](docs/apm-power-exc
 
 Stage55 booted a watchdog-bounded read-only mailbox capture: two samples at
 713/816ms read mask/raw/masked/mask all zero under unchanged route controls.
-The next driver canary is one fixed channel-2 PMIC-ID transaction. The stage39 external ALV/genpd requirement belongs to
-that prototype; early bring-up uses an explicit boot-handoff boundary. See
+This enabled the fixed channel-2 PMIC-ID transaction in stage56. The stage39
+external ALV/genpd requirement belongs to that prototype; early bring-up uses an explicit boot-handoff boundary. See
 [docs/mailbox-handoff.md](docs/mailbox-handoff.md).
 
-Stage56 prepares one fixed IPC2/Speedy0 S2MPG14 CHIPID read at common register0x0b,
-with a transport-wide deadline and preserved mask. See [docs/pmic-id.md](docs/pmic-id.md).
+Stage56 completed the fixed IPC2/Speedy0 S2MPG14 CHIPID read at common register0x0b:
+value0x03, successful timestamp echo and preserved mask. See [docs/pmic-id.md](docs/pmic-id.md).
 
 Host checks take the kernel C source pathname:
 ```sh
