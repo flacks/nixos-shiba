@@ -115,9 +115,11 @@ zero-length notifications from sequence queues. See
 [docs/acpm-async-map.md](docs/acpm-async-map.md). The kernel/profile stays unchanged
 and inactive; this stage performs no phone operation.
 
-Stage49 prepares a default-off, bounded firmware plugin/name and named-buffer
-inventory observer. It keeps payload pointers opaque and releases SRAM before
-printing. See [docs/acpm-inventory.md](docs/acpm-inventory.md).
+Stage49's approved RAM trial captured two equal directory observations: eight
+firmware plugins and 14 named buffers, including thermal GOV_DBG. Init, watchdog
+feed and heartbeat passed. Payload pointers remain opaque; mailbox channels 3/5/6
+are still unresolved and protocol activation stays gated. See
+[docs/acpm-inventory.md](docs/acpm-inventory.md).
 
 Host checks take the kernel C source pathname:
 ```sh

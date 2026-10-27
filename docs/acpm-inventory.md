@@ -93,9 +93,8 @@ candidate and capture-helper reviews have no remaining findings.
 The capture assessor checks exact producer framing/order, names, ABI gates,
 directory linkage and read counts, plus kernel/init/watchdog/heartbeat identity.
 Adversarial cases, watcher closure/deadline and freezer-error tests pass. The
-reviewed no-TX collector is bound in session evidence. These are host checks.
-No ADB/fastboot/serial action or current phone-state probe was performed.
-One fresh digest-bound RAM trial still requires owner approval/readiness.
+reviewed no-TX collector is bound in session evidence. These host checks preceded
+the separately approved hardware trial below.
 Selecting watchdog handoff does not prove a feed preceded the inventory reads;
 the runtime checker requires a valid feed and later heartbeat for acceptance.
 The physical Pixel-facing plug must detach on the host cue or45s fallback,
@@ -105,3 +104,75 @@ GrapheneOS boot/unlock. Host collection stops by35s; that is not a reset deadlin
 Correction to stage48: PMIC channel2 has owner0x8; channels5/6 share owner0x4.
 The previous common-owner comparison with PMIC2 was wrong. Classifier behavior
 and the decision to leave IDs3/5/6 unqualified are unchanged.
+
+## RAM trial — 2026-10-27
+
+The owner approved one boot of the exact candidate above. Fastboot accepted it
+once. The frozen mainline UART window is 34,366 bytes, SHA256
+9afab031fc2e5572faae758e8da19c0cf212bc5f615dc2eee8ff47a9d1e939a1.
+The collector closed 13.875 host seconds after the boot-attempt record, before
+the disconnect cue. It transmitted zero serial bytes and reported no collector
+errors. The initial ADB bootloader-entry command timed out; read-only queries
+subsequently verified the expected B bootloader. No entry mutation was retried.
+
+Both observations passed at 705 ms and 808 ms kernel uptime: table 0x8e00, eight
+plugins, 14 named buffers, 438 aligned reads each. Their recorded metadata is
+identical after excluding uptime. All plugins reported attached/stay-attached.
+The table below groups buffers by plugin record; its ID column is **not a
+mailbox channel ID**. Sizes are firmware-claimed bytes. No payload pointer was
+followed; metadata/payload aliases remain unqualified.
+
+| Plugin ID | Name | Named buffers and claimed sizes |
+| --- | --- | --- |
+| 0 | framework | ACPM_VER (128); PMUDBG (1024) |
+| 1 | slc | SLC_PMON (256); GPU_SIGNAL (8) |
+| 2 | fvp | FVP_STATS (2496) |
+| 3 | mfd | Directory not followed: operations major version 0 |
+| 4 | dvfs | DVFS_INFO (72) |
+| 5 | fullswpmu | PMU_STATS (32) |
+| 6 | tmu | GOV_DBG (5832); GOV_COM (16); GOV_TZ_V3 (504) |
+| 7 | flexpmu | FLEXPMU_DBG (1024); SOC_STATS (720); CORE_STATS (384); LAT_STATS (128) |
+
+The first watchdog feed was recorded at 549 ms, before these observations, with
+deadline 60,548 ms. The qualified kernel/init/capture markers and a later heartbeat
+were present. No panic or reset was observed inside this window. Watchdog expiry,
+physical detachment and the subsequent off-UART recovery were not captured.
+
+This establishes a bounded directory observation on the installed cohort. It
+does not establish coherent firmware ownership, payload layout/access, stable
+object lifetime or a general ABI match. In particular, mfd's skipped directory
+does not mean it exports no state. Channel IDs 3/5/6 remain unresolved; equal
+plugin/channel numbers or owner-bit guesses cannot qualify their consumers.
+
+One useful hypothesis for the next source pass: if owner mask bit N denotes
+plugin ID N, saved channel 3's owner 0x10 would indicate dvfs, while channels
+5/6's owner 0x4 would indicate fvp. The known PMIC, SLC, firmware-log and thermal
+associations are consistent with this interpretation. The inspected header's
+owner comment does not establish the executable routing contract, and an owner
+association alone would still not identify the receive protocol or AP consumer.
+
+Next: trace the reference firmware owner/routing contract against the saved
+descriptor table and this directory, then qualify consumer version/size and
+deferred lifetime rules. GOV_DBG is now located by name, but its payload pointer
+was not followed. Firmware quiescence, receive IRQ/mask authority and sustained APM
+clock/power ownership still precede any ACPM protocol bind. Those owners then
+unlock the USB2 rail/repeater/PHY/DWC3 work toward RNDIS.
+
+Independent runtime review found no remaining issue with the frozen capture,
+its approval/source bindings or the documented metadata. Evidence is in
+`runtime-review.json` alongside `runtime-summary.json` and the private window.
+The known initial-console warning is present; no panic/reset or crash splat was
+observed in the captured window. This does not describe the later stock boot.
+
+The owner reported GrapheneOS unlocked with both jig cables reconnected.
+Read-only ADB verification at 2026-10-27T18:52:02Z confirms build 2026102101,
+slot B, boot complete, unlocked bootloader, unchanged
+`ripcurrent-17.0-15681527` and `g5300i-260604-260807-B-16036236` firmware.
+The latest reasons are `kernel_panic` / `kernel_panic,bug`, versus the initial
+`watchdog,apc,early` / `watchdog`. That later event is outside the captured
+mainline interval and remains unattributed. This verifies the recovered state,
+not a crash-free or automatic recovery sequence. The runtime review predates
+this final ADB check; its pending-recovery wording is historical.
+
+The one RAM-boot approval has been consumed. No further boot, flash, slot or
+firmware operation is authorized by this trial.
