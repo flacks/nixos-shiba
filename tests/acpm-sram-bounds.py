@@ -49,6 +49,11 @@ names = ['acpm_chan_shmem_get_params', 'acpm_achan_alloc_cmds',
 helper = function('acpm_sram_range') if 'static bool acpm_sram_range(' in source else ''
 if 'static int acpm_chan_admission(' in source:
     helper += '\n' + function('acpm_chan_admission')
+span = re.search(r'^struct acpm_sram_span \{.*?^\};', source, re.M | re.S)
+if span:
+    helper += '\n#define HAS_DISJOINT_LAYOUT 1\n' + span.group()
+    helper += '\n' + '\n'.join(function(n) for n in [
+        'acpm_spans_overlap', 'acpm_chan_spans', 'acpm_validate_layout'])
 body = body.replace('/* ACTUAL FUNCTIONS */', helper + '\n' + '\n'.join(function(n) for n in names))
 body = body.replace('/* RANGE ORACLE */', '#define HAS_RANGE_HELPER 1' if helper else '')
 output = Path(sys.argv[sys.argv.index('--output-dir') + 1]) if '--output-dir' in sys.argv else None
