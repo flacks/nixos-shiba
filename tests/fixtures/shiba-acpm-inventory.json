@@ -1,0 +1,73 @@
+{
+  "source_trial": "mainline-acpm-inventory-49",
+  "capture_sha256": "9afab031fc2e5572faae758e8da19c0cf212bc5f615dc2eee8ff47a9d1e939a1",
+  "sample_uptime_ms": 705,
+  "table_offset": 36352,
+  "plugins": [
+    {
+      "index": 0,
+      "id": 0,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35636,
+      "name": "framework"
+    },
+    {
+      "index": 1,
+      "id": 1,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35648,
+      "name": "slc"
+    },
+    {
+      "index": 2,
+      "id": 2,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35652,
+      "name": "fvp"
+    },
+    {
+      "index": 3,
+      "id": 3,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35656,
+      "name": "mfd"
+    },
+    {
+      "index": 4,
+      "id": 4,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35660,
+      "name": "dvfs"
+    },
+    {
+      "index": 5,
+      "id": 5,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35668,
+      "name": "fullswpmu"
+    },
+    {
+      "index": 6,
+      "id": 6,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35680,
+      "name": "tmu"
+    },
+    {
+      "index": 7,
+      "id": 7,
+      "attached": 1,
+      "stay": 1,
+      "name_offset": 35684,
+      "name": "flexpmu"
+    }
+  ],
+  "limits": "Emitted plugin metadata only; no payload access, firmware ownership, coherence or binary identity proof."
+}

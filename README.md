@@ -127,6 +127,12 @@ feed and heartbeat passed. Payload pointers remain opaque; mailbox channels 3/5/
 are still unresolved and protocol activation stays gated. See
 [docs/acpm-inventory.md](docs/acpm-inventory.md).
 
+Stage50 executes the pinned packaged ACPM router on the host: channel3 selects
+the dvfs table slot, while channels5/6 select fvp. Saved descriptor constants and
+observed plugin metadata agree. These destinations do not establish the AP
+receive protocols; the profile remains inactive. See
+[docs/acpm-firmware-routing.md](docs/acpm-firmware-routing.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

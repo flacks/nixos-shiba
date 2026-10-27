@@ -12,6 +12,9 @@
     devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let pkgs = import nixpkgs { inherit system; }; in {
         default = pkgs.mkShell { packages = with pkgs; [ android-tools dtc lz4 python3 git ]; };
+        firmware-analysis = pkgs.mkShell {
+          packages = [ (pkgs.python3.withPackages (p: [ p.unicorn p.capstone ])) ];
+        };
       });
   };
 }
