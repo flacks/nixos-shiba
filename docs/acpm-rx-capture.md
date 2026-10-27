@@ -51,3 +51,16 @@ No compatible, DT, production kernel pin/config/lock/recipe or phone state is
 changed here. Stage43 provider RX remains unselected. PMIC rails and
 HSI0/repeater/PHY/glue/DWC3 plus DMA/IOMMU/security still precede USB2/RNDIS.
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-rx-capture-44/.
+
+Native qualification passes on pyrocene with persistent /var/cache/ccache,
+explicit aarch64 builder and zero local jobs. All99 requested settings survive
+Kconfig; returned C/header files match the reviewed source and both actual
+compiler commands use the ccache wrapper with -Werror. Both objects are
+little-endian AArch64 ET_REL. Cache hits were not measured.
+
+exynos-mailbox.o: 12128 bytes, SHA256 167490588add23d745fab101507fe45d4becbe265da6d2ddeb8781988b269b85.
+exynos-acpm.o: 21768 bytes, SHA256 9cd980d9cbe58942a9edd6448663addb919e529e7d3367cc39b4203361cf46c0.
+
+Kernel: 5cfa75205af897539eefbcc06d7fc37b1bec6ab3.
+Derivation: /nix/store/9sgc60v0dccpi949ld7f0xsbv14z0n19-shiba-acpm-rx-capture-compile-review-7.3-rc7.drv.
+Two built-in objects only; no Image, module link/MODPOST or hardware activation.
