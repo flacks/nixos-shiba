@@ -62,3 +62,19 @@ PMIC rails, HSI0/repeater supply/reset and PHY/glue/DWC3 plus DMA/IOMMU/security
 still precede USB2/RNDIS. Production pin/config/lock/recipes remain unchanged.
 
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-mailbox-rx-lifecycle-43/.
+
+Native qualification passes on pyrocene with persistent /var/cache/ccache,
+explicit aarch64 builder and zero local jobs. All99 requested settings survive
+Kconfig; returned C/header files match the reviewed source and both actual
+compiler commands use the ccache wrapper with -Werror. Both objects are
+little-endian AArch64 ET_REL. Cache hits were not measured.
+
+exynos-mailbox.o: 12128 bytes, SHA256 167490588add23d745fab101507fe45d4becbe265da6d2ddeb8781988b269b85.
+exynos-acpm.o: 21504 bytes, SHA256 a96104d71ee6d3aa158240154ea80c7acbc17f499d2905f4251754ffcafbafe2.
+
+Kernel: 28e114ceac8a26e929952808297827e40973eaa6.
+Derivation: /nix/store/mnqc7cgqnpcipviqi2q001yfdc912i6b-shiba-mailbox-rx-lifecycle-compile-review-7.3-rc7.drv.
+The first native compile exposed the missing mailbox-client type include; the
+explicit header correction is qualified by this successful rerun. Both native
+RED and GREEN records are retained. Two built-in objects only; no module
+link/MODPOST, Image or hardware activation.
