@@ -133,6 +133,12 @@ observed plugin metadata agree. These destinations do not establish the AP
 receive protocols; the profile remains inactive. See
 [docs/acpm-firmware-routing.md](docs/acpm-firmware-routing.md).
 
+Stage51 replays the packaged producer fragments: channel5 writes eight bytes
+despite advertising zero, channel6's AP format tail writes sixteen, and channel3
+has a magic-gated control completion. The extra5 output is conditional on a
+non-AP response path. AP consumers remain unqualified; see
+[docs/acpm-firmware-producers.md](docs/acpm-firmware-producers.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

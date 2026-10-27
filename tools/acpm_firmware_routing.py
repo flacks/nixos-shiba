@@ -28,13 +28,17 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def load_window(path):
+def load_image(path):
     if path.stat().st_size != BUNDLE_BYTES:
         raise ValueError('Expected the exact qualified bootloader bundle size')
     data = path.read_bytes()
     if sha(data) != BUNDLE_SHA:
         raise ValueError('Bootloader bundle digest mismatch')
-    return data[BASE:BASE + 0x10000]
+    return data
+
+
+def load_window(path):
+    return load_image(path)[BASE:BASE + 0x10000]
 
 
 def route(window, irq, status, *, owners=None):

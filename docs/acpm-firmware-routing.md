@@ -8,7 +8,7 @@ No kernel, phone state or production profile is changed.
 
 | AP channel | Saved owner | Firmware table slot | Observed name | Remaining receive question |
 | --- | --- | --- | --- | --- |
-| 3 | 0x10 | 4 | dvfs | Zero-size notification; producer and AP action |
+| 3 | 0x10 | 4 | dvfs | Zero-size buffer; control handshake and AP action |
 | 5 | 0x4 | 2 | fvp | Zero-size buffer with real offsets; lifecycle and AP action |
 | 6 | 0x4 | 2 | fvp | 16-byte buffer; payload, producer and AP action |
 
@@ -100,3 +100,4 @@ The subsequent PMIC/repeater/PHY/DWC3 work is still needed for USB2/RNDIS.
 Future recovery captures keep the jig attached, per the owner correction.
 
 Previous: [hardware firmware inventory](acpm-inventory.md).
+Next: [producer footprints and conditions](acpm-firmware-producers.md).
