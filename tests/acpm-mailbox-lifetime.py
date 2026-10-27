@@ -44,7 +44,9 @@ body = body.replace('/* ACTUAL ACPM STRUCTS */', '\n'.join(
     struct(acpm, n) for n in ['acpm_queue', 'acpm_rx_data', 'acpm_chan', 'acpm_info']))
 body = body.replace('/* ACTUAL PROVIDER */', '\n'.join(
     struct(provider, n) for n in ['exynos_mbox_driver_data', 'exynos_mbox']) + '\n' +
-    '\n'.join(function(provider, n) for n in ['exynos_mbox_polling_ready', 'exynos_mbox_send_data']))
+    '\n'.join(function(provider, n) for n in ['exynos_mbox_polling_ready',
+        'exynos_mbox_rx_retire', 'exynos_mbox_send_data']
+        if re.search(r'\b' + n + r'\(', provider)))
 body = body.replace('/* ACTUAL CORE */', '\n'.join(function(core, n) for n in [
     'add_to_rbuf', 'msg_submit', 'tx_tick', 'mbox_client_txdone',
     'mbox_chan_tx_slots_available', 'mbox_send_message', 'mbox_clean_and_put_channel',

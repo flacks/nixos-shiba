@@ -10,9 +10,15 @@
 
 typedef uint32_t u32;
 typedef uint8_t u8;
+typedef pthread_mutex_t spinlock_t;
+#define spin_lock_irqsave(l, flags) do { (flags) = 0; assert(!pthread_mutex_lock(l)); } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(flags); assert(!pthread_mutex_unlock(l)); } while (0)
+static void disable_irq_nosync(int irq) { abort(); }
+static void irq_wake_thread(int irq, void *data) { abort(); }
 #define __iomem
 #define __counted_by_ptr(n)
 #define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l)))
 #define ACPM_SEQNUM_MAX 64
 #define ACPM_TX_TIMEOUT_US 500000
 #define DECLARE_BITMAP(n, bits) uint64_t n
@@ -79,6 +85,7 @@ struct mbox_controller {
     struct device *dev;
     const struct mbox_chan_ops *ops;
     int num_chans;
+    struct mbox_chan *chans;
     pthread_mutex_t poll_hrt_lock;
     int poll_hrt;
 };
@@ -204,7 +211,7 @@ static void reset(void)
     pthread_mutex_init(&channel.tx_lock.native, NULL); pthread_mutex_init(&channel.rx_lock.native, NULL);
     pthread_mutex_init(&mailbox.lock, NULL);
     mailbox.mbox = &controller; mailbox.txdone_method = MBOX_TXDONE_BY_ACK;
-    controller = (struct mbox_controller){ .dev = &device, .ops = &ops, .num_chans = 16 };
+    controller = (struct mbox_controller){ .dev = &device, .ops = &ops, .num_chans = 16, .chans = &mailbox };
     acpm = (struct acpm_info){ .chans = &channel, .num_chans = 1, .dev = &device, .rx_headroom = 1 };
     acpm.handle.info = &acpm; channel.acpm = &acpm;
     channel.admitted = channel.poll_completion = true; channel.qlen = 4; channel.mlen = 16;

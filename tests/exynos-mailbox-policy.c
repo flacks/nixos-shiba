@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <stdatomic.h>
+#include <sched.h>
+#include <pthread.h>
 
 typedef uint32_t u32;
 #define __iomem
@@ -16,18 +19,54 @@ typedef uint32_t u32;
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
-#define dev_err(...) ((void)0)
+#define dev_err(dev, ...) ((void)(dev))
 #define dev_err_probe(dev, err, ...) (err)
 #define EXYNOS_MBOX_CHAN_TYPE_DOORBELL 0
+#define IRQ_NONE 0
+#define IRQ_HANDLED 1
+#define IRQ_WAKE_THREAD 2
+#define IRQF_ONESHOT 1
+#define IRQF_NO_AUTOEN 2
+#define IORESOURCE_MEM 0x200
+#define IS_ALIGNED(x, n) (!((x) & ((n) - 1)))
+typedef int irqreturn_t;
+typedef struct { atomic_flag held; } spinlock_t;
+static void spin_lock_init(spinlock_t *l) { atomic_flag_clear(&l->held); }
+static void spin_lock(spinlock_t *l)
+{ while (atomic_flag_test_and_set(&l->held)) sched_yield(); }
+#define spin_lock_irqsave(l, flags) do { (flags) = 0; spin_lock(l); } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(flags); atomic_flag_clear(&(l)->held); } while (0)
+static spinlock_t *lock_guard(spinlock_t *l) { spin_lock(l); return l; }
+static void unlock_guard(spinlock_t **l) { if (*l) { atomic_flag_clear(&(*l)->held); *l = NULL; } }
+#define JOIN_(a, b) a##b
+#define JOIN(a, b) JOIN_(a, b)
+#define guard(kind) spinlock_t * __attribute__((cleanup(unlock_guard))) JOIN(held_, __COUNTER__) = lock_guard
+#define scoped_guard(kind, p) for (spinlock_t * __attribute__((cleanup(unlock_guard))) held = lock_guard(p); held; unlock_guard(&held))
+/* ACTUAL CORE CONSTANTS */
 
-struct device { void *driver_data; };
+struct driver { int owner; };
+struct device { void *driver_data; struct driver *driver; };
 struct platform_device { struct device dev; };
 struct clk { int unused; };
-struct mbox_client { int unused; };
+struct mbox_client {
+    struct device *dev;
+    bool knows_txdone;
+    void (*rx_callback)(struct mbox_client *, void *);
+};
 struct mbox_controller;
-struct mbox_chan { struct mbox_controller *mbox; struct mbox_client *cl; };
-struct mbox_chan_ops { int (*send_data)(struct mbox_chan *, void *); };
-struct of_phandle_args { int args_count; };
+struct mbox_chan {
+    struct mbox_controller *mbox; struct mbox_client *cl;
+    spinlock_t lock;
+    unsigned msg_count, msg_free, txdone_method;
+    void *active_req;
+    int tx_complete;
+};
+struct mbox_chan_ops {
+    int (*send_data)(struct mbox_chan *, void *);
+    int (*startup)(struct mbox_chan *);
+    void (*shutdown)(struct mbox_chan *);
+};
+struct of_phandle_args { int args_count; unsigned args[1]; };
 struct mbox_controller {
     struct device *dev;
     struct mbox_chan *chans;
@@ -36,8 +75,10 @@ struct mbox_controller {
     int num_chans;
 };
 /* ACTUAL MESSAGE */
+/* ACTUAL RX MESSAGE */
 /* ACTUAL DATA */
 /* POLICY PRESENT */
+/* RX POLICY PRESENT */
 
 static struct exynos_mbox_driver_data match;
 static struct platform_device target;
@@ -46,13 +87,83 @@ static u32 registers[0x1000 / 4];
 static unsigned maps, clock_gets, reads, writes, allocations, registrations, cases;
 static unsigned fail_alloc, fail_map, fail_clock, fail_register;
 static bool no_match, held, registered;
+struct resource { unsigned long start, end; };
+static struct resource mmio_resource;
+static unsigned irq_requests, irq_enables, irq_disables, irq_syncs, irq_depth, module_refs;
+static unsigned fail_irq, fail_irq_lookup;
+static bool irq_held;
+static bool fail_resource;
+static bool fail_rx_action;
+static irqreturn_t (*irq_top)(int, void *), (*irq_bottom)(int, void *);
+static void *irq_data;
+static unsigned irq_flags;
+static unsigned irq_wakes;
+static pthread_mutex_t irq_coord = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t irq_condition = PTHREAD_COND_INITIALIZER;
+static unsigned irq_active;
+static bool sync_waiting;
+static u32 posted_ack;
+static void (*ack_write_hook)(u32), (*ack_flush_hook)(u32);
+static struct driver model_driver;
 struct action { void (*fn)(void *); void *data; };
 static struct action actions[8];
 static unsigned action_count;
+static void mbox_free_channel(struct mbox_chan *chan);
+static bool try_module_get(int owner) { module_refs++; return true; }
+static void module_put(int owner) { assert(module_refs); module_refs--; }
+static void init_completion(int *p) { *p = 0; }
+static const char *dev_name(struct device *d) { return "modeled-mailbox"; }
+static struct resource *platform_get_resource(struct platform_device *p, unsigned type, unsigned n)
+{ assert(type == IORESOURCE_MEM && n == 0); return fail_resource ? NULL : &mmio_resource; }
+static unsigned long resource_size(struct resource *r) { return r->end - r->start + 1; }
+static int platform_get_irq(struct platform_device *p, unsigned n)
+{ assert(n == 0); return fail_irq_lookup ? -ENXIO : 80; }
+static void enable_irq(int irq)
+{ assert(irq == 80 && irq_held && irq_depth); irq_depth--; irq_enables++; }
+static void disable_irq_nosync(int irq)
+{ assert(irq == 80 && irq_held); irq_depth++; irq_disables++; }
+static void synchronize_irq(int irq)
+{
+    assert(irq == 80 && irq_held); irq_syncs++;
+    pthread_mutex_lock(&irq_coord);
+    if (irq_active) { sync_waiting = true; pthread_cond_broadcast(&irq_condition); }
+    while (irq_active) pthread_cond_wait(&irq_condition, &irq_coord);
+    pthread_mutex_unlock(&irq_coord);
+}
+static void irq_wake_thread(int irq, void *data)
+{ assert(irq == 80 && irq_held && data == irq_data); irq_wakes++; }
+static void release_irq(void *p)
+{ assert(held && !registered && irq_held && irq_depth && !irq_active); irq_held = false; }
+static int devm_request_threaded_irq(struct device *d, int irq,
+    irqreturn_t (*top)(int, void *), irqreturn_t (*bottom)(int, void *),
+    unsigned flags, const char *name, void *data)
+{
+    assert(irq == 80 && held && !irq_held && top && bottom);
+    irq_requests++; if (fail_irq) return -EBUSY;
+    assert(flags == (IRQF_ONESHOT | IRQF_NO_AUTOEN));
+    irq_top = top; irq_bottom = bottom; irq_data = data; irq_flags = flags;
+    irq_depth = 1; irq_held = true; actions[action_count++] = (struct action){release_irq, NULL};
+    return 0;
+}
+static int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *data)
+{
+    if (fail_rx_action) { fn(data); return -ENOSPC; }
+    assert(action_count < 8); actions[action_count++] = (struct action){fn, data}; return 0;
+}
 
 static void free_mem(void *p) { free(p); }
-static void drop_clock(void *p) { assert(held && !registered); held = false; }
-static void unregister(void *p) { assert(held && registered); registered = false; }
+static void drop_clock(void *p) { assert(held && !registered && !irq_held); held = false; }
+static void unregister(void *p)
+{
+    assert(held && registered);
+    struct mbox_controller *m = p;
+#ifdef HAS_RX_LIFECYCLE
+    struct exynos_mbox *b = m->dev->driver_data;
+    if (b->data->rx_mask)
+        for (int i = 0; i < m->num_chans; i++) mbox_free_channel(&m->chans[i]);
+#endif
+    registered = false;
+}
 static void *device_get_match_data(struct device *d) { return no_match ? NULL : &match; }
 static void *dev_get_drvdata(struct device *d) { return d->driver_data; }
 static void platform_set_drvdata(struct platform_device *p, void *d) { p->dev.driver_data = d; }
@@ -79,7 +190,10 @@ static int devm_mbox_controller_register(struct device *d, struct mbox_controlle
 {
     registrations++; assert(held && !registered);
     if (fail_register) return -EBUSY;
-    for (int i = 0; i < m->num_chans; i++) m->chans[i].mbox = m;
+    for (int i = 0; i < m->num_chans; i++) {
+        m->chans[i].mbox = m; spin_lock_init(&m->chans[i].lock);
+        m->chans[i].txdone_method = MBOX_TXDONE_BY_ACK;
+    }
     registered = true; actions[action_count++] = (struct action){unregister, m};
     return 0;
 }
@@ -88,12 +202,37 @@ static void check_reg(const void *p)
     uintptr_t offset = (uintptr_t)p - (uintptr_t)registers;
     assert(held && offset < sizeof(registers) && offset % 4 == 0);
 }
-static u32 readl(const void *p) { check_reg(p); reads++; return *(const u32 *)p; }
-static void writel(u32 v, void *p) { check_reg(p); writes++; *(u32 *)p = v; }
+static u32 readl(const void *p)
+{
+    check_reg(p); reads++;
+#ifdef HAS_RX_LIFECYCLE
+    if (match.rx_mask && p == &registers[0x2c / 4] && posted_ack) {
+        u32 ack = posted_ack; posted_ack = 0;
+        registers[0x2c / 4] &= ~ack;
+        if (ack_flush_hook) ack_flush_hook(ack);
+    }
+    if (match.rx_mask && p == &registers[0x30 / 4])
+        return registers[0x2c / 4] & ~registers[0x28 / 4];
+#endif
+    return *(const u32 *)p;
+}
+static void writel(u32 v, void *p)
+{
+    check_reg(p); writes++; *(u32 *)p = v;
+#ifdef HAS_RX_LIFECYCLE
+    if (match.rx_mask) assert(p == &registers[0x24 / 4] || p == &registers[0x40 / 4]);
+    if (match.rx_mask && p == &registers[0x24 / 4]) {
+        if (ack_write_hook) ack_write_hook(v);
+        posted_ack |= v;
+    }
+#endif
+}
 
+/* ACTUAL CORE */
 /* ACTUAL HELPERS */
 /* ACTUAL exynos_mbox_send_data */
 /* ACTUAL OPS */
+/* ACTUAL RX OPS */
 /* ACTUAL exynos_mbox_of_xlate */
 /* ACTUAL exynos_mbox_probe */
 
@@ -108,6 +247,15 @@ static void reset(bool preserve, u32 mask)
 {
     assert(!action_count && !held && !registered);
     memset(&target, 0, sizeof(target)); memset(registers, 0, sizeof(registers));
+    target.dev.driver = &model_driver;
+    mmio_resource = (struct resource){.start = 0x15110000, .end = 0x15110fff};
+    fail_resource = false;
+    fail_rx_action = false;
+    assert(!irq_held && !irq_active && !module_refs);
+    irq_requests = irq_enables = irq_disables = irq_syncs = irq_depth = 0;
+    irq_wakes = 0;
+    fail_irq = fail_irq_lookup = 0; irq_top = irq_bottom = NULL; irq_data = NULL;
+    sync_waiting = false; posted_ack = 0; ack_write_hook = ack_flush_hook = NULL;
     match = exynos_gs101_mbox_data;
 #ifdef HAS_POLLING_POLICY
     match.tx_mask = mask; match.preserve_irq_mask = preserve;
