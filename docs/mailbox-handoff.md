@@ -1,7 +1,7 @@
 # Mailbox boot handoff — 2026-10-27
 
-Stage55 prepares the next bounded RAM test toward a single channel-2 PMIC-ID
-transaction. It observes the actual AP interrupt mask and pending status,
+Stage55 completed the bounded RAM test toward a single channel-2 PMIC-ID
+transaction. It observed the actual AP interrupt mask and pending status,
 which were not established by descriptor polling flags. No PMIC request is
 submitted by this image.
 
@@ -62,9 +62,10 @@ Release: `7.3.0-rc7-shiba-mboxobs1`. The packed legacy-v2/LZ4/gzip candidate is
 5730304 bytes, SHA256
 `bc4dd081e925a8cc0354859eb032634dabb8cd1b46e8d59ea591f2327971b4ff`. AOSP unpack and independent raw header/extents,
 decompression, initramfs, address ranges and unchanged four-DTB bundle checks
-pass. Hardware execution remains unproven. Production pin
-`d9f87efe33507dbcce01f3eef92ab1b3c99f4173` remains unchanged. No stage55 RAM boot
-has been approved or performed.
+pass. The exact image subsequently booted and passed the bounded diagnostic.
+Production pin
+`d9f87efe33507dbcce01f3eef92ab1b3c99f4173` remains unchanged. One image-specific
+approval was consumed by one RAM boot; no further boot is authorized.
 
 The UART observer requires both complete frames, exact release, verified first
 watchdog feed, ordered init markers and a later heartbeat. It rejects malformed,
@@ -77,11 +78,34 @@ read-only serial FD for recovery until exact Android verification or240s.
 use physical Fastboot/Start if needed, with no automatic extra boot command.
 
 Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-mailbox-handoff-55/`.
-The last actual mainline test remains stage49. A new read-only Android check
-confirms GrapheneOS2026102101/B boot-complete with unchanged bootloader/radio.
-This does not consume a RAM-boot approval.
+The last actual mainline test is now stage55. Before entry, a read-only Android
+check confirmed GrapheneOS2026102101/B boot-complete with unchanged bootloader/
+radio. The ADB entry command timed out, but the expected fastboot endpoint then
+appeared and passed the full gate; no entry command was repeated. The single
+fastboot RAM boot returned0.
 
-After a successful capture, implement one fixed polling PMIC-ID canary with
+The frozen 28470-byte mainline window (SHA256
+`66c64b0e0152eeae9fb2acfea41dd6240fef10fca8f77c88cd6ded3921642ae7`)
+was accepted13.172s after host submission. Samples713/816ms returned0/4words,
+MR/SR/MSR/MR all0. All four CMU snapshots were identical:0800=f11ff03f,
+1000=1,1004=0,1808=0,20d4=00200000,211c=00200000,30c8=2. The first verified
+feed was557ms with cutoff60556ms. Init and a later heartbeat were observed,
+nine CPUs activated, and no panic/reset was captured in this frozen window.
+These facts establish bounded boot access, not PMIC readiness or IRQ/mask
+ownership. Recovery evidence is recorded separately from this prefix.
+
+The jig stayed attached throughout. The same read-only UART FD continued until
+240.178s, then closed cleanly:998655 total bytes, no collector errors and no serial
+writes. After the frozen prefix it captured watchdog expiry, two LK welcome
+markers and the stock6.1.177-android14-11-gce3dfc2513b1 banner; no Kernel panic
+marker was captured. This is a byte-ordered partial recovery trace, not a complete
+reset-count/cause or precise timing proof. A stale host ADB server needed one
+kill/start; that changed no phone state. Final ADB at2026-10-27T21:40:30Z verifies
+GrapheneOS2026102101/B boot-complete, unlocked bootloader and unchanged radio/
+bootloader. Reasons:watchdog,apc,early / watchdog. Owner reports GrapheneOS
+unlocked; no agent return reboot, flash, slot or firmware operation occurred.
+
+Next, implement one fixed polling PMIC-ID canary with
 transport-wide deadline checks and mask preservation. Avoid repeated name
 inventories or an invented ALV/genpd dependency. Then qualify PMIC rails19/9/8,
 HSI0/repeater supplies/reset and PHY/glue/DWC3 toward USB2/RNDIS. This image does

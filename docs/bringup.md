@@ -2,10 +2,11 @@
 
 ## Stage55: mailbox boot-handoff capture
 
-The next RAM candidate reads AP mask/raw/masked status under a verified watchdog
-feed and a one-second software window. Stage39's external ALV/genpd requirement
+The RAM candidate booted and completed two AP mask/raw/masked/mask samples
+at713/816ms, all zero, under a verified watchdog feed and unchanged sequential
+route controls. It reached init and a later heartbeat; no PMIC request was sent. Stage39's external ALV/genpd requirement
 is specific to that retained-owner prototype; it does not block bounded early
-PMIC work. After capture, proceed to one fixed channel-2 PMIC-ID canary with
+PMIC work. Proceed to one fixed channel-2 PMIC-ID canary with
 transport-wide deadline checks. See [mailbox-handoff.md](mailbox-handoff.md).
 
 ## Source stage 39: retained APM mailbox PCLK

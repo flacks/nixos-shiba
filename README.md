@@ -154,8 +154,9 @@ the existing system-sleep exclusion. Saved stage49 evidence shows nine active
 CPUs and no effective maxcpus/cpuidle header arguments; the compiled exclusions
 supply the power boundary. See [docs/apm-power-exclusions.md](docs/apm-power-exclusions.md).
 
-Stage55 prepares a watchdog-bounded read-only mailbox mask/status capture for
-the first PMIC-ID canary. The stage39 external ALV/genpd requirement belongs to
+Stage55 booted a watchdog-bounded read-only mailbox capture: two samples at
+713/816ms read mask/raw/masked/mask all zero under unchanged route controls.
+The next driver canary is one fixed channel-2 PMIC-ID transaction. The stage39 external ALV/genpd requirement belongs to
 that prototype; early bring-up uses an explicit boot-handoff boundary. See
 [docs/mailbox-handoff.md](docs/mailbox-handoff.md).
 
