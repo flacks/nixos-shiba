@@ -107,3 +107,5 @@ USB2/repeater/PHY/DWC3 activation. This checkpoint changes neither kernel nor ph
 
 Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-bootloader-peer-53/`.
 Firmware/disassembly remain outside Git. Future UART recovery captures keep the jig attached.
+
+Next: [retained APM power exclusions and corrected boot envelope](apm-power-exclusions.md).

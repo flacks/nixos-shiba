@@ -149,6 +149,11 @@ including an initial all-low16 pending clear and exact-status polling in a
 power-transition finish path. Transport ownership remains unqualified; see
 [docs/acpm-bootloader-peer.md](docs/acpm-bootloader-peer.md).
 
+Stage54 excludes CPU idle and hotplug from the retained APM prototype, retaining
+the existing system-sleep exclusion. Saved stage49 evidence shows nine active
+CPUs and no effective maxcpus/cpuidle header arguments; the compiled exclusions
+supply the power boundary. See [docs/apm-power-exclusions.md](docs/apm-power-exclusions.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c
