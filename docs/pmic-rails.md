@@ -98,3 +98,6 @@ eUICC or calibration write was issued. Production pin/config/lock remain unchang
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-pmic-rails-57/.
 Next use the observed controls to qualify USB supply handling, then HSI0,
 repeater1.8V/RESETB and PHY/glue/DWC3/DMA-IOMMU. These reads do not enable USB.
+
+Next: [fixed LDO19 same-value write](pmic-rewrite.md), the missing write primitive
+before a regulator backend; a new image requires explicit PMIC-write approval.

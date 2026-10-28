@@ -167,6 +167,10 @@ Stage57 returned all four USB supply controls: LDO19 selector3.3V, LDO9 1.2V
 and LDO8 0.75V, all requesting normal mode. These are programmed settings, not
 measured outputs. See [docs/pmic-rails.md](docs/pmic-rails.md).
 
+Stage58 prepares one fixed LDO19 read/same-value write/readback batch before a
+regulator backend. It requires separate approval for one real PMIC-register write.
+See [docs/pmic-rewrite.md](docs/pmic-rewrite.md).
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

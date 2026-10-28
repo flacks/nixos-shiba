@@ -1,5 +1,12 @@
 # Driver work
 
+## Stage58: fixed LDO19 write protocol
+
+Source prepares read3d(expectedfc), one WRITE3d(fc), independent readback;
+shared deadline/original route-mask, terminal errors, no retry/rollback.
+One real PMIC-register write requires fresh approval. No hardware claim.
+See [pmic-rewrite.md](pmic-rewrite.md).
+
 ## Stage57: USB supply control reads
 
 The RAM test returned3d=fc/33=e6/32=24/44=4f with all four matched replies,
