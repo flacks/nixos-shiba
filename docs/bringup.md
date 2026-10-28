@@ -1,5 +1,11 @@
 # Driver work
 
+## Stage59: status-only PMIC WRITE ACK
+
+The narrow correction accepts zero WRITE payload with checked status and
+mandatory independent readback. Read/route/mask/deadline guards are retained.
+Offline regression evidence: [pmic-write-ack.md](pmic-write-ack.md). No59 hardware claim.
+
 ## Stage58: fixed LDO19 write protocol
 
 The first read returnedfc; one fixed WRITE request received a matched status0

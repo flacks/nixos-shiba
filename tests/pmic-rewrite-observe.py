@@ -5,7 +5,7 @@ import importlib.util
 p=Path(__file__).resolve().parents[1]/'tools/pmic_rewrite_observe.py'
 spec=importlib.util.spec_from_file_location('observer',p)
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-TRIAL='mainline-pmic-rewrite-58';RELEASE='7.3.0-rc7-shiba-pmicrewrite1';P='shiba-pmic-rewrite: '
+TRIAL='mainline-pmic-write-ack-59';RELEASE='7.3.0-rc7-shiba-pmicwriteack1';P='shiba-pmic-rewrite: '
 COMMANDS=(0x0038013d,0x0039013d,0x003a013d)
 CONTROLS=(0,0xfc01,0)
 REGS=(0x3d,0x3d,0x3d);VALUES=(0xfc,0xfc,0xfc)
@@ -19,9 +19,12 @@ def fixture(values=VALUES, times=(705,706,707)):
         timestamp=times[i]
         lines += [P+f'sample={i} type=1 reg={reg:02x} function={int(i==1)}',
             P+f'transaction result=0 phase=9 uptime_ms={timestamp} words=4 writes=8 published=1 doorbell=1 consumed=1 ack=1 mask=00000000 mask_after=00000000 status_after=00000000',
-            P+f'request={cmd:08x},{CONTROLS[i]:08x},00000000,{timestamp:08x} response={cmd:08x},{(value<<8)|int(i==1):08x},00000000,{timestamp:08x}']
+            P+f'request={cmd:08x},{CONTROLS[i]:08x},00000000,{timestamp:08x} response={cmd:08x},{0 if i==1 else value<<8:08x},00000000,{timestamp:08x}']
         lines += [P+f'route offset={o:04x} before={v:08x} after={v:08x}' for o,v in zip(OFFSETS,ROUTE)]
-        lines += [P+f'sample_complete sample={i} result=0 channel=2 speedy=0 type=1 reg={reg:02x} value_valid=1 value={value:02x} firmware_return=00']
+        if i==1:
+            lines += [P+f'sample_complete sample=1 result=0 channel=2 speedy=0 type=1 reg=3d ack_valid=1 requested_value={value:02x} firmware_return=00']
+        else:
+            lines += [P+f'sample_complete sample={i} result=0 channel=2 speedy=0 type=1 reg={reg:02x} value_valid=1 value={value:02x} firmware_return=00']
     lines += [P+'complete result=0 requested=3 attempted=3 completed=3 writes=24 write_published=1; same-value LDO19 write, no retry',
         f'SHIBA_MAINLINE_INIT_REACHED trial={TRIAL} release={RELEASE}',
         f'SHIBA_PMIC_REWRITE_INIT trial={TRIAL}',f'SHIBA_MAINLINE_ALIVE trial={TRIAL} uptime=1.03']
@@ -54,13 +57,13 @@ for i in range(3):
         assert not m.assess(('\n'.join(lines)+'\n').encode())['accepted'],(i,j);cases+=1
     for old,new in [(f'request={COMMANDS[i]:08x}',f'request={COMMANDS[i]^1:08x}'),
         (f'response={COMMANDS[i]:08x}',f'response={COMMANDS[i]^0x10000:08x}'),
-        (f'{(VALUES[i]<<8)|int(i==1):08x}',f'{(VALUES[i]<<8)|int(i==1)|0x1000000:08x}'),
-        (f'{(VALUES[i]<<8)|int(i==1):08x}',f'{(VALUES[i]<<8)|int(i==1)|2:08x}')]:
+        (f'{(0 if i==1 else VALUES[i]<<8):08x}',f'{(0 if i==1 else VALUES[i]<<8)|0x1000000:08x}'),
+        (f'{(0 if i==1 else VALUES[i]<<8):08x}',f'{(0 if i==1 else VALUES[i]<<8)|2:08x}')]:
         lines=good.splitlines();lines[start+2]=lines[start+2].replace(old,new)
         assert not m.assess(('\n'.join(lines)+'\n').encode())['accepted'],(i,old,new);cases+=1
     lines=good.splitlines();lines[start]=lines[start].replace('type=1','type=0')
     assert not m.assess(('\n'.join(lines)+'\n').encode())['accepted'];cases+=1
-    lines=good.splitlines();lines[start+10]=lines[start+10].replace('value_valid=1','value_valid=0')
+    lines=good.splitlines();lines[start+10]=lines[start+10].replace('ack_valid=1' if i==1 else 'value_valid=1','ack_valid=0' if i==1 else 'value_valid=0')
     assert not m.assess(('\n'.join(lines)+'\n').encode())['accepted'];cases+=1
     lines=good.splitlines();lines[start+3]=lines[start+3].replace('after=f11ff03f','after=f11ff03e')
     assert not m.assess(('\n'.join(lines)+'\n').encode())['accepted'];cases+=1

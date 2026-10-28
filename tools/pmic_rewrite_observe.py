@@ -2,8 +2,8 @@
 """Assess fixed LDO19 read/same-value write/readback; no device I/O."""
 import re
 
-TRIAL = 'mainline-pmic-rewrite-58'
-RELEASE = '7.3.0-rc7-shiba-pmicrewrite1'
+TRIAL = 'mainline-pmic-write-ack-59'
+RELEASE = '7.3.0-rc7-shiba-pmicwriteack1'
 PREFIX = 'shiba-pmic-rewrite: '
 OFFSETS = (0x800, 0x1000, 0x1004, 0x1808, 0x20d4, 0x211c, 0x30c8)
 REGS = (0x3d, 0x3d, 0x3d)
@@ -18,8 +18,8 @@ def supported(s):
 
 
 def decode(values):
-    if values != [0xfc, 0xfc, 0xfc]:
-        raise ValueError('Need the expected before/write-echo/readback bytes')
+    if values != [0xfc, 0xfc]:
+        raise ValueError('Need the expected independent before/readback bytes')
     return {'ldo19':dict(raw_voltage_control=0xfc,raw_mode_control=0xfc,
         selector=60,selector_microvolts=3300000,requested_mode=3,
         requested_mode_label='normal')}
@@ -36,7 +36,8 @@ def batch(text):
         status = re.fullmatch(r'transaction result=(-?[0-9]{1,5}) phase=([0-9]{1,2}) uptime_ms=([0-9]{1,6}) words=([0-4]) writes=([0-8]) published=([01]) doorbell=([01]) consumed=([01]) ack=([01]) mask=([0-9a-f]{8}) mask_after=([0-9a-f]{8}) status_after=([0-9a-f]{8})', line)
         packet = re.fullmatch(r'request=([0-9a-f]{8}(?:,[0-9a-f]{8}){3}) response=([0-9a-f]{8}(?:,[0-9a-f]{8}){3})', line)
         route = re.fullmatch(r'route offset=([0-9a-f]{4}) before=([0-9a-f]{8}) after=([0-9a-f]{8})', line)
-        end = re.fullmatch(r'sample_complete sample=([0-2]) result=(-?[0-9]{1,5}) channel=2 speedy=0 type=1 reg=([0-9a-f]{2}) value_valid=([01]) value=([0-9a-f]{2}) firmware_return=([0-9a-f]{2})', line)
+        end = re.fullmatch(r'sample_complete sample=([02]) result=(-?[0-9]{1,5}) channel=2 speedy=0 type=1 reg=([0-9a-f]{2}) value_valid=([01]) value=([0-9a-f]{2}) firmware_return=([0-9a-f]{2})', line)
+        write_end = re.fullmatch(r'sample_complete sample=1 result=(-?[0-9]{1,5}) channel=2 speedy=0 type=1 reg=3d ack_valid=([01]) requested_value=([0-9a-f]{2}) firmware_return=([0-9a-f]{2})', line)
         finish = re.fullmatch(r'complete result=(-?[0-9]{1,5}) requested=([0-3]) attempted=([0-3]) completed=([0-3]) writes=([0-9]{1,2}) write_published=([01]); same-value LDO19 write, no retry', line)
         if start:
             current_sample = int(start[1])
@@ -62,10 +63,15 @@ def batch(text):
             off, before, after = [int(v,16) for v in route.groups()]
             samples[current_sample]['routes'][off] = [before,after]
             key = (current_sample,'route',off)
-        elif end:
-            result = dict(result=int(end[2]),value_valid=int(end[4]),value=int(end[5],16),firmware_return=int(end[6],16))
+        elif end or write_end:
+            if write_end:
+                result = dict(result=int(write_end[1]),ack_valid=int(write_end[2]),requested_value=int(write_end[3],16),firmware_return=int(write_end[4],16))
+                failure |= current_sample != 1
+            else:
+                result = dict(result=int(end[2]),value_valid=int(end[4]),value=int(end[5],16),firmware_return=int(end[6],16))
+                failure |= int(end[1]) != current_sample or int(end[3],16) != REGS[current_sample]
             samples[current_sample]['end'] = result
-            failure |= int(end[1]) != current_sample or int(end[3],16) != REGS[current_sample] or result['result'] != 0
+            failure |= result['result'] != 0
             key = (current_sample,'end')
         else:
             failure = True
@@ -91,15 +97,16 @@ def batch(text):
                 request[:3]==[COMMANDS[i],CONTROLS[i],0] and
                 previous<=tx['uptime_ms']<=request[3]<first_ms+250 and
                 response[0]==request[0] and response[2:]==request[2:] and
-                response[1]==(0xfc00|FUNCTIONS[i]) and end['result']==0 and
-                end['value_valid']==1 and end['firmware_return']==0 and
-                end['value']==(response[1]>>8)&0xff and
+                response[1]==(0 if i==1 else 0xfc00) and end['result']==0 and
+                end['firmware_return']==0 and
+                (end==dict(result=0,ack_valid=1,requested_value=0xfc,firmware_return=0) if i==1 else
+                 end==dict(result=0,value_valid=1,value=0xfc,firmware_return=0)) and
                 all(sample['routes'][o]==[v,v] for o,v in zip(OFFSETS,baseline_route)))
             previous = request[3]
     values = [s['end'].get('value') for s in samples]
     return dict(capture_valid=bool(valid),observation_failure=bool(failure or (complete and not valid)),
         complete_result=complete.get('result'),samples=samples,batch_complete=complete,
-        values=values,rails=decode(values) if valid else {})
+        values=values,rails=decode([values[0],values[2]]) if valid else {})
 
 
 def assess(raw):

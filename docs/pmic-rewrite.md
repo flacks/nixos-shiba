@@ -118,3 +118,5 @@ repeater, PHY/glue/DWC3 and DMA/IOMMU toward USB2/RNDIS. Stage39 ALV/genpd remai
 specific to its prototype, not a universal early-boot gate.
 
 Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-pmic-rewrite-58/.
+
+Next: [status-only WRITE ACK correction](pmic-write-ack.md).

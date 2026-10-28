@@ -32,7 +32,7 @@ static bool held[3],mapped[3],machine,irq_off,status_checked,time_checked;
 static unsigned refs,ops,reads,writes,prints,barriers,cases,fault,stop_after,expire_after,change_after;
 static unsigned tx_start,rx_start,polls,delay_response;
 static u64 now,wdt;
-static char last_output[1024],transaction_output[1024];
+static char last_output[1024],transaction_output[1024],write_output[1024];
 static const unsigned co[]={0x800,0x1000,0x1004,0x1808,0x20d4,0x211c,0x30c8};
 static const u32 cv[]={0xf11ff03f,1,0,0,0x200000,0x200000,2};
 static const u32 descriptor[]={2,4,8,1,0x3c2e8,0x3c2ec,0x3c2f0,0,0,0,
@@ -43,6 +43,7 @@ static void output(const char *fmt,...)
     for(unsigned i=0;i<3;i++) assert(!held[i] && !mapped[i]);
     va_list args;va_start(args,fmt);vsnprintf(last_output,sizeof(last_output),fmt,args);va_end(args);prints++;
     if(!strncmp(last_output,"transaction ",12))strcpy(transaction_output,last_output);
+    if(!strncmp(last_output,"sample_complete sample=1 ",25))strcpy(write_output,last_output);
 }
 #define pr_info(...) output(__VA_ARGS__)
 #define pr_warn(...) output(__VA_ARGS__)
@@ -104,7 +105,7 @@ static void access_check(void)
 
 #define CONFIG_SHIBA_PMIC_LDO19_REWRITE 1
 static const u32 commands[]={0x0038013d,0x0039013d,0x003a013d};
-static u32 pmic_value, mismatch_value;
+static u32 pmic_value, mismatch_value, ack_fault;
 static unsigned pmic_writes;
 static unsigned requests, fault_sample, boundary_change;
 static bool boundary_done;
@@ -128,10 +129,11 @@ static void read_response(void)
     if(sample==1){pmic_writes++;assert(pmic_writes==1);pmic_value=0xfc;}
     if(sample==fault_sample && fault==30)return;
     if((sample==0 && fault==60)||(sample==2 && fault==61))pmic_value=mismatch_value;
-    memcpy(rx,tx,16);rx[1]=(pmic_value<<8)|(sample==1?1:0);
-    if(sample==1 && fault==62)rx[1]&=~1;
+    memcpy(rx,tx,16);rx[1]=sample==1?0:pmic_value<<8;
+    if(sample==1 && fault==62)rx[1]|=1;
     if(sample==1 && fault==63)rx[1]^=0x100;
     if(sample==1 && fault==64)rx[1]|=0x10000;
+    if(sample==1 && fault==65)rx[1]=ack_fault;
     sram[0x3c2e8/4]=sram[0x3c2ec/4];sram[0x3c28c/4]=(rx_start+1)%5;mbox[0x2c/4]|=4;
     if(sample!=fault_sample)return;
     if(fault==31)rx[0]^=1;
@@ -179,15 +181,18 @@ static void reset(unsigned f)
     sram[0xa008/4]=0x9224;sram[0xa018/4]=16;memcpy(sram+0x92b4/4,descriptor,sizeof(descriptor));
     fault=f;machine=true;ops=reads=writes=prints=barriers=polls=0;stop_after=expire_after=change_after=delay_response=0;
     now=10*NSEC_PER_MSEC;wdt=60*NSEC_PER_SEC;tx_start=rx_start=0;
-    last_output[0]=transaction_output[0]=0;
-    requests=fault_sample=boundary_change=pmic_writes=0;boundary_done=false;response_cost=0;pmic_value=0xfc;mismatch_value=0xfd;
+    last_output[0]=transaction_output[0]=write_output[0]=0;
+    requests=fault_sample=boundary_change=pmic_writes=0;boundary_done=false;response_cost=0;pmic_value=0xfc;mismatch_value=0xfd;ack_fault=0;
 }
 int main(void)
 {
-    reset(0);assert(shiba_pmic_id_init()==0);
+    reset(0);int actual_status_only=shiba_pmic_id_init();
+    if(actual_status_only)fprintf(stderr,"actual stage58 zero-payload ACK: ret=%d requests=%u stores=%u pmic_writes=%u; expected0/3/24/1\n",actual_status_only,requests,writes,pmic_writes);
+    assert(actual_status_only==0);
     assert(requests==3 && writes==24 && !(mbox[0x2c/4]&4));
     assert(strstr(last_output,"requested=3 attempted=3 completed=3 writes=24"));cases++;
     unsigned normal_ops=ops;assert(pmic_writes==1 && pmic_value==0xfc);
+    assert(strstr(write_output,"ack_valid=1 requested_value=fc firmware_return=00") && !strstr(write_output,"value_valid="));cases++;
     for(unsigned v=0;v<256;v++)if(v!=0xfc){
         reset(60);mismatch_value=v;assert(shiba_pmic_id_init()==-ERANGE && requests==1 && writes==8 && !pmic_writes);cases++;
         reset(61);mismatch_value=v;assert(shiba_pmic_id_init()==-ERANGE && requests==3 && writes==24 && pmic_writes==1);cases++;
@@ -195,6 +200,13 @@ int main(void)
     for(unsigned f=62;f<=64;f++){
         reset(f);assert(shiba_pmic_id_init()==-EPROTO && requests==2 && writes==14 && pmic_writes==1);cases++;
     }
+    for(unsigned bit=0;bit<24;bit++){
+        reset(65);ack_fault=1U<<bit;
+        assert(shiba_pmic_id_init()==-EPROTO && requests==2 && writes==14 && pmic_writes==1);
+        assert(strstr(write_output,"ack_valid=0 requested_value=fc"));cases++;
+    }
+    reset(65);ack_fault=0xfc01;
+    assert(shiba_pmic_id_init()==-EPROTO && requests==2 && writes==14 && pmic_writes==1);cases++;
     /* Concrete limitation: no hardware CAS; firmware's intervening change is overwritten. */
     reset(0);boundary_change=4;assert(shiba_pmic_id_init()==0 && pmic_value==0xfc && pmic_writes==1);cases++;
     reset(0);response_cost=90*NSEC_PER_MSEC;
