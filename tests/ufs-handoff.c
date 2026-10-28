@@ -148,7 +148,7 @@ int main(void){
   case 25:seed_s(5,"status","disabled");break;
   case 26:n[10].attached=false;break;
   }
-  bool must_panic=(fault>=2&&fault<=20)||fault>=24;
+  bool must_panic=(fault>=2&&fault<=20)||fault>=22;
   if(!setjmp(panic_env)){int ret=shiba_ufs_handoff_init();assert(!must_panic);assert(fault==1?ret==0:ret<0);}
   else assert(must_panic&&panicked&&!late);
   assert(!applied&&!calls);cleanup();
