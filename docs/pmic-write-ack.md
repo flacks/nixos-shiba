@@ -88,10 +88,16 @@ ends after module-list output; it contains no full stack or Kernel panic marker.
 Do not label this stage's observed suffix a completed panic, or infer a full
 reset count, timing, cause or jig dependency.
 
-Android return has not yet been verified for stage59. The last host check found
-no matching Pixel USB endpoint; owner confirmation and the approved physical
-Fastboot/Start recovery are pending. Stage58's earlier verified B return is a
-prior baseline, not proof that this trial has returned.
+Owner reported GrapheneOS unlocked. Final ADB at2026-10-28T12:25:41.531704Z
+verified GrapheneOS2026102101 on B with boot_completed1, unchanged bootloader
+ripcurrent-17.0-15681527 and radiog5300i-260604-260807-B-16036236. Reset reasons
+were kernel_panic / kernel_panic,bug; this later report does not add a complete
+panic record to the bounded UART capture. One ADB bootloader-entry command
+timed out, then the expected endpoint appeared; no entry retry. One RAM boot
+exited0. No agent return reboot or host ADB reset after the candidate. Owner
+physical reset/cable actions were not reported. No persistent/slot/firmware/
+modem write. The earlier pending-recovery snapshot is superseded by this
+verified stage59 return.
 
 Next use the qualified command/status/readback contract in real PMIC/regulator
 support and resolve the repeater supply/reset contract before USB2 activation.
