@@ -163,8 +163,9 @@ external ALV/genpd requirement belongs to that prototype; early bring-up uses an
 Stage56 completed the fixed IPC2/Speedy0 S2MPG14 CHIPID read at common register0x0b:
 value0x03, successful timestamp echo and preserved mask. See [docs/pmic-id.md](docs/pmic-id.md).
 
-Stage57 prepares four fixed bank1 reads for USB LDO19/9/8, including LDO8 mode
-in separate register0x44. See [docs/pmic-rails.md](docs/pmic-rails.md).
+Stage57 returned all four USB supply controls: LDO19 selector3.3V, LDO9 1.2V
+and LDO8 0.75V, all requesting normal mode. These are programmed settings, not
+measured outputs. See [docs/pmic-rails.md](docs/pmic-rails.md).
 
 Host checks take the kernel C source pathname:
 ```sh

@@ -2,8 +2,10 @@
 
 ## Stage57: USB supply control reads
 
-Four fixed bank1 reads3d/33/32/44, one deadline and original context baseline;
-no rail writes. Selector/mode mapping and candidate: [pmic-rails.md](pmic-rails.md).
+The RAM test returned3d=fc/33=e6/32=24/44=4f with all four matched replies,
+32 IPC stores and init/heartbeat. Programmed selectors are3.3/1.2/0.75V, all
+normal mode; physical outputs are unmeasured. No rail write or reusable provider.
+Result and recovery: [pmic-rails.md](pmic-rails.md).
 
 ## Stage56: fixed S2MPG14 CHIPID canary
 
