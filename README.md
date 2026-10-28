@@ -246,3 +246,7 @@ and wire timing require the owner-coordinated RAM trial.
 [Stage67](docs/usb-rndis.md) verifies mainline RNDIS on Shiba: three ICMP replies,
 an exact HTTP proof transfer, and return to GrapheneOS B with its firmware
 baseline unchanged. Production kernel inputs are unchanged.
+
+[Stage68](docs/ram-debug-ssh.md) prepares RAM-only authenticated SSH and an
+independent PID1/probe diagnostic on the same kernel. Native userspace and
+authentication checks pass; Shiba execution is pending an attended RAM trial.
