@@ -21,7 +21,7 @@ setup_rndis() {
     echo 0xef >"$gadget/bDeviceClass" || return 1
     echo 2 >"$gadget/bDeviceSubClass" || return 1
     echo 1 >"$gadget/bDeviceProtocol" || return 1
-    echo shiba-debug68 >"$gadget/strings/0x409/serialnumber" || return 1
+    echo "${usb_serial:-shiba-debug68}" >"$gadget/strings/0x409/serialnumber" || return 1
     echo 'Mobile NixOS' >"$gadget/strings/0x409/manufacturer" || return 1
     echo 'Shiba RAM SSH diagnostic' >"$gadget/strings/0x409/product" || return 1
     echo RNDIS >"$gadget/configs/c.1/strings/0x409/configuration" || return 1
@@ -44,7 +44,13 @@ bb ip link set lo up
 netif=
 ssh_pid=
 probe_pid=
-trial=mainline-ram-debug-68
+trial=${SHIBA_DEBUG_TRIAL:-mainline-ram-debug-68}
+case "$trial" in
+    mainline-ram-debug-68) usb_serial=shiba-debug68 ;;
+    mainline-ufs-read-only-69) usb_serial=shiba-ufs69 ;;
+    *) trial=invalid; usb_serial=shiba-invalid ;;
+esac
+export SHIBA_DEBUG_TRIAL=$trial
 emit "SHIBA_MAINLINE_INIT_REACHED trial=$trial release=$(bb uname -r)"
 emit "SHIBA_USB_RNDIS_INIT trial=$trial"
 bb mkdir -p /run/usb-proof
@@ -82,6 +88,11 @@ if bb mount -t configfs configfs /sys/kernel/config; then
     fi
 else
     emit "SHIBA_RNDIS_ERROR trial=$trial phase=configfs"
+fi
+
+if [ "$trial" = mainline-ufs-read-only-69 ] && [ -x /libexec/ufs-read-only-probe.sh ]; then
+    bb timeout -s KILL 40 /bin/sh /libexec/ufs-read-only-probe.sh >/run/ufs-probe.log 2>&1 &
+    emit "SHIBA_UFS_PROBE_STARTED trial=$trial pid=$!"
 fi
 
 count=0

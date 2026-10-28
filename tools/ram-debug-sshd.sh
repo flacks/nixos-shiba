@@ -5,7 +5,7 @@ umask 077
 export PATH=/bin
 bb() { /bin/busybox "$@"; }
 emit() { echo "<6>$*" >/dev/kmsg; }
-trial=mainline-ram-debug-68
+trial=${SHIBA_DEBUG_TRIAL:-mainline-ram-debug-68}
 test -s /etc/shiba/authorized_keys
 bb mkdir -p /run/ssh /root/.ssh
 bb chmod 0700 /run/ssh /root /root/.ssh
