@@ -5,7 +5,7 @@ umask 077
 export PATH=/bin
 bb() { /bin/busybox "$@"; }
 emit() { echo "<6>$*" >/dev/kmsg; }
-trial=mainline-ufs-read-only-69
+trial=mainline-ufs-read-only-70
 attempt=0
 while [ "$attempt" -lt 30 ]; do
     disks=0
