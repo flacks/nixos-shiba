@@ -186,6 +186,10 @@ Stage63 checks bounded ACPM ring-index publication; see
 [docs/acpm-publication.md](docs/acpm-publication.md).
 Stage64 fixes the aggregate mailbox's hard-IRQ lock context; see
 [docs/mailbox-irq-context.md](docs/mailbox-irq-context.md).
+Stage65 adds the source-only secure Zuma PMU and checked masked-update policy;
+see [docs/zuma-secure-pmu.md](docs/zuma-secure-pmu.md). The newly pinned Husky
+reference supports a bounded inherited-state USB route before full ACPM ownership;
+Shiba enumeration remains untested.
 
 Host checks take the kernel C source pathname:
 ```sh
