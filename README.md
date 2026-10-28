@@ -180,7 +180,8 @@ see [docs/pmic-regmap-single.md](docs/pmic-regmap-single.md). Stage61 qualifies 
 fixed masked LDO19 UPDATE ACK/independent readback and verifies GrapheneOS B
 return. The recovery capture also records a stock Mali cleanup BUG/panic.
 See [docs/pmic-update.md](docs/pmic-update.md). Real regulator ownership and RNDIS
-remain pending.
+remain pending. Stage62 adds the source-only three-LDO S2MPG14 provider; see
+[docs/s2mpg14-regulators.md](docs/s2mpg14-regulators.md).
 
 Host checks take the kernel C source pathname:
 ```sh

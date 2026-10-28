@@ -15,6 +15,12 @@ struct regmap_bus {
     int (*reg_update_bits)(void *, unsigned int, unsigned int, unsigned int);
     size_t max_raw_read, max_raw_write;
 };
+struct regmap_range {unsigned int range_min, range_max;};
+struct regmap_access_table {const struct regmap_range *yes_ranges, *no_ranges;unsigned int n_yes_ranges, n_no_ranges;};
+struct regmap_config {unsigned int max_register;const struct regmap_access_table *rd_table, *wr_table;};
+static bool regmap_reg_in_range(unsigned int reg,const struct regmap_range *range)
+{return reg >= range->range_min && reg <= range->range_max;}
+/* ACTUAL RANGE */
 /* ACTUAL BUS */
 
 enum opcode { READ, WRITE, BULK_READ, BULK_WRITE, UPDATE };

@@ -92,3 +92,5 @@ python3 tests/pmic-update-observe.py
 
 Previous: [single-byte regmap dispatch](pmic-regmap-single.md).
 Private evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-pmic-update-61/`.
+
+Next: [initial S2MPG14 regulator provider](s2mpg14-regulators.md), source-only.
