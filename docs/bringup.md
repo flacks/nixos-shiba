@@ -2,9 +2,10 @@
 
 ## Stage59: status-only PMIC WRITE ACK
 
-The narrow correction accepts zero WRITE payload with checked status and
-mandatory independent readback. Read/route/mask/deadline guards are retained.
-Offline regression evidence: [pmic-write-ack.md](pmic-write-ack.md). No59 hardware claim.
+The RAM trial passed readfc, a matched status-only WRITE ACK and independent
+readbackfc at705/705/708ms. All three reached phase9/consume/ACK,24 IPC stores
+and mainline init/heartbeat; route/mask checks stayed unchanged. One-RAM
+approval consumed. Result and limits: [pmic-write-ack.md](pmic-write-ack.md).
 
 ## Stage58: fixed LDO19 write protocol
 

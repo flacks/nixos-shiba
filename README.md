@@ -171,8 +171,9 @@ Stage58 read LDO19=fc, then stopped on an unproven payload-echo guard after one
 fixed WRITE request received a status0/zero-payload reply. The write may have
 applied; readback was not attempted. Approval consumed, no retry.
 See [docs/pmic-rewrite.md](docs/pmic-rewrite.md).
-Stage59 corrects that observed status-only ACK shape and separates ACK from
-read data; hardware qualification is pending. See [docs/pmic-write-ack.md](docs/pmic-write-ack.md).
+Stage59 passed the corrected status-only WRITE ACK and independentfc readback
+on the Pixel, with all24 IPC stores and mainline init/heartbeat. One-RAM approval
+is consumed; sustained regulator ownership is still unproven. See [docs/pmic-write-ack.md](docs/pmic-write-ack.md).
 
 Host checks take the kernel C source pathname:
 ```sh

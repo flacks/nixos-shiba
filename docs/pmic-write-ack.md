@@ -39,12 +39,13 @@ target-object Werror and full Image/vmlinux link. All99 requested settings survi
 Kconfig. Release`7.3.0-rc7-shiba-pmicwriteack1`. RAM candidate
 5734400B, SHA256`5b8d771d14b82b01554517f69059cc1c8b61ce0a48a3d7150c6eb1089ee8949d`.
 Raw header/extents, legacy LZ4 round-trip, gzip CPIO/static Busybox/devices and
-the unchanged four-DTB bundle validate. Hardware execution remains unproven.
+the unchanged four-DTB bundle validate. Hardware results follow below.
 
-No stage59 hardware execution or approval exists. A future trial needs fresh
-exact-image approval explicitly including at most one real fixedfc PMIC-register
-write. Keep the jig attached through recovery; sole read-only UART,35s mainline
-freeze and up to240s recovery capture, no agent return reboot.
+Stage59's approved one-RAM trial and fixed PMIC write have been executed. That
+approval is consumed; any further trial requires fresh exact-image approval
+including its PMIC-register writes. Keep the jig attached through recovery;
+sole read-only UART,35s mainline freeze and up to240s recovery capture, no agent
+return reboot.
 
 The initial read is not a hardware compare-and-swap or firmware ownership fence:
 a concurrent control change can be overwritten. Status0 and readbackfc do not
@@ -52,8 +53,55 @@ measure voltage, exclude transients or prove sustained regulator ownership.
 No crossboot stale-firmware/ABA/coherence/lifetime fence or hung-MMIO/NMI abort.
 The production kernel pin/config/lock/derivation remain unchanged.
 
-Next qualify this fixed write/readback path, then implement real regulator and
-USB supply/reset handling toward USB2/RNDIS. Repeater3.3V maps to LDO19; its1.8V
+## Stage59 RAM result: matched ACK and independent readback
+
+The fixed batch passed on the Pixel, with one published WRITE request:
+
+| Operation | Uptime ms | Request word1 | Response word1 | Completion |
+|---|---|---|---|---|
+| Read LDO19 bank1/reg3d | 705 | 00000000 | 0000fc00 | bytefc |
+| Fixed same-value WRITE | 705 | 0000fc01 | 00000000 | RETURN0, ACK valid |
+| Independent readback | 708 | 00000000 | 0000fc00 | bytefc |
+
+All three command/reserved/timestamp matches passed, followed by phase9,
+eight IPC stores, owned RX consume/ACK and post-ACK checks each. The original
+mask and seven sequential route words stayed unchanged. The footer records
+requested3/attempted3/completed3,24 IPC stores and write_published1. Mainline
+reached init and heartbeat0.99s. This validates the narrow observed status-only
+WRITE contract and fixed read/write/readback path in this boot handoff.
+
+The accepted window is29123B, SHA256
+`eb607f90aba42924c0aae0491bae8835e58921f0688c1921f0d1e906f66e922d`,
+frozen at13.120 host seconds. The observer reports values[252,None,252]: the
+WRITE reply is an acknowledgement, not a returned control byte. LDO19's
+programmed selector remains60/3.3V with normal mode requested; physical voltage,
+absence of transients, firmware exclusion and sustained ownership are unproven.
+
+Recovery stayed on the attached jig. The collector closed at240.179 host seconds
+after submission:839572B, SHA256
+`09d40d1d9a877c34fa47a43693ff4a5ff6b85406a4c7c69b55066e1c21e259cd`,
+with no collector errors and zero serial writes. Selected byte order shows
+handoff expiry, last mainline heartbeat136.10s, two LK welcomes and stock6.1.177.
+Near the capture end, stock uptime39.718s reports a Mali warning at
+kbase_hwcnt_backend_csf_on_before_mcu_cold_boot+0x2fc/0x350. The bounded capture
+ends after module-list output; it contains no full stack or Kernel panic marker.
+Do not label this stage's observed suffix a completed panic, or infer a full
+reset count, timing, cause or jig dependency.
+
+Android return has not yet been verified for stage59. The last host check found
+no matching Pixel USB endpoint; owner confirmation and the approved physical
+Fastboot/Start recovery are pending. Stage58's earlier verified B return is a
+prior baseline, not proof that this trial has returned.
+
+Next use the qualified command/status/readback contract in real PMIC/regulator
+support and resolve the repeater supply/reset contract before USB2 activation.
+This fixed late-init canary remains separate from a reusable ACPM provider. The
+current sec-acpm regmap forwards even single-byte access through bulk_read/
+bulk_write, and reg_update_bits uses UPDATE; those paths are not qualified by
+this single READ/WRITE batch. Use the qualified primitives explicitly or test
+the actual commands required by the S2MPG14 backend.
+
+For USB2/RNDIS, repeater3.3V maps to LDO19; its1.8V
 supply and software RESETB remain unproven. Do not invent rails or dummy
 supplies. Stage39 ALV/genpd is specific to that prototype.
 
