@@ -31,7 +31,7 @@ python3 tests/pmic-regmap.py /path/to/linux
 
 Private raw evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-pmic-regmap-single-60/`.
 Previous: [hardware WRITE ACK/readback](pmic-write-ack.md).
-Next: [masked selector UPDATE candidate](pmic-update.md).
+Next: [masked selector UPDATE result](pmic-update.md).
 
 
 Native qualification: explicit Pyrocene AArch64 build, local jobs disabled,
@@ -45,6 +45,7 @@ Candidate `7.3.0-rc7-shiba-pmicupdate1`: 5734400 bytes,
 SHA256 `91521f32b2d136e3f1a5d27bada58224e20a7b2286ad62a70c5cd737f89f39c8`.
 Raw header/extents, legacy LZ4 round trip, gzip/static AArch64 BusyBox initramfs,
 and the complete unchanged four-DTB stock bundle pass independent validation.
-Production kernel pin/config/lock/derivation remain unchanged. One temporary
-RAM boot, one masked UPDATE and physical recovery require fresh owner approval;
-no stage61 device action has occurred. Keep both jig sockets attached.
+Production kernel pin/config/lock/derivation remain unchanged. Stage61 now
+qualifies the fixed firmware UPDATE ACK/readback and verifies GrapheneOS B
+return; see [the result](pmic-update.md). Its one-RAM/UPDATE approval is consumed.
+The generic sec-acpm frontend remains unbound and absent from that trial link.

@@ -1,12 +1,16 @@
 # Driver work
 
-## Stage60/61: scalar ACPM regmap and masked UPDATE
+## Stage60/61: scalar ACPM dispatch and fixed UPDATE hardware pass
 
-Scalar raw reads/writes now select the existing single-register operations;
-larger BULK and firmware UPDATE dispatch remain. Stage61 prepares one fixed
-selector UPDATE/readback canary because regulator masked changes use UPDATE.
-Source/host checks pass; hardware qualification is pending. See
-[pmic-regmap-single.md](pmic-regmap-single.md) and [pmic-update.md](pmic-update.md).
+Scalar raw reads/writes select the existing single-register operations;
+larger BULK and firmware UPDATE dispatch remain. Stage61's one-RAM trial
+qualified READfc/UPDATE(value3c,mask3f)/status-only ACK/independent READfc,
+all24 IPC stores, init and heartbeat. GrapheneOS2026102101/B return is verified.
+The attached recovery trace captures a stock Mali cleanup BUG and fatal Oops;
+its initial cause and full reset sequence remain unqualified. The one-RAM/
+UPDATE approval is consumed. Reusable S2MPG14 regulator and USB ownership remain
+next. See [pmic-update.md](pmic-update.md) and
+[pmic-regmap-single.md](pmic-regmap-single.md).
 
 ## Stage59: status-only PMIC WRITE ACK
 

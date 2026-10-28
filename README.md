@@ -176,9 +176,11 @@ on the Pixel, with all24 IPC stores and mainline init/heartbeat. One-RAM approva
 is consumed; sustained regulator ownership is still unproven. See [docs/pmic-write-ack.md](docs/pmic-write-ack.md).
 
 Stage60 routes scalar ACPM regmap transfers through single-register operations;
-see [docs/pmic-regmap-single.md](docs/pmic-regmap-single.md). Stage61 prepares a
-fixed masked selector UPDATE canary for the regulator path; see
-[docs/pmic-update.md](docs/pmic-update.md). Hardware qualification is pending.
+see [docs/pmic-regmap-single.md](docs/pmic-regmap-single.md). Stage61 qualifies one
+fixed masked LDO19 UPDATE ACK/independent readback and verifies GrapheneOS B
+return. The recovery capture also records a stock Mali cleanup BUG/panic.
+See [docs/pmic-update.md](docs/pmic-update.md). Real regulator ownership and RNDIS
+remain pending.
 
 Host checks take the kernel C source pathname:
 ```sh
