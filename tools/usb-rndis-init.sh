@@ -1,0 +1,93 @@
+#!/bin/busybox sh
+export PATH=/bin
+bb() { /bin/busybox "$@"; }
+emit() { echo "<6>$*" >/dev/kmsg; }
+
+# SETUP_BEGIN
+setup_rndis() {
+    configfs=$1
+    udc=$2
+    [ "$udc" = 11210000.usb ] || return 1
+    gadget=$configfs/usb_gadget/shiba
+    bb mkdir -p "$gadget/strings/0x409" "$gadget/configs/c.1/strings/0x409" \
+        "$gadget/functions/rndis.usb0" || return 1
+    echo 0x1d6b >"$gadget/idVendor" || return 1
+    echo 0x0104 >"$gadget/idProduct" || return 1
+    echo 0x0100 >"$gadget/bcdDevice" || return 1
+    echo 0x0200 >"$gadget/bcdUSB" || return 1
+    echo 0xef >"$gadget/bDeviceClass" || return 1
+    echo 2 >"$gadget/bDeviceSubClass" || return 1
+    echo 1 >"$gadget/bDeviceProtocol" || return 1
+    echo shiba-rndis67 >"$gadget/strings/0x409/serialnumber" || return 1
+    echo 'Mobile NixOS' >"$gadget/strings/0x409/manufacturer" || return 1
+    echo 'Shiba mainline RNDIS trial' >"$gadget/strings/0x409/product" || return 1
+    echo RNDIS >"$gadget/configs/c.1/strings/0x409/configuration" || return 1
+    echo 100 >"$gadget/configs/c.1/MaxPower" || return 1
+    echo 02:67:00:00:00:01 >"$gadget/functions/rndis.usb0/host_addr" || return 1
+    echo 02:67:00:00:00:02 >"$gadget/functions/rndis.usb0/dev_addr" || return 1
+    bb ln -s "$gadget/functions/rndis.usb0" "$gadget/configs/c.1/rndis.usb0" || return 1
+    # Binding is last; preceding failures leave this gadget disconnected.
+    echo "$udc" >"$gadget/UDC" || return 1
+}
+# SETUP_END
+
+bb mount -t devtmpfs devtmpfs /dev
+bb mount -t proc proc /proc
+bb mount -t sysfs sysfs /sys
+trial=mainline-usb-rndis-67
+emit "SHIBA_MAINLINE_INIT_REACHED trial=$trial release=$(bb uname -r)"
+emit "SHIBA_USB_RNDIS_INIT trial=$trial"
+bb mkdir -p /run/usb-proof
+printf 'SHIBA_RNDIS_PROOF trial=%s release=%s\n' "$trial" "$(bb uname -r)" >/run/usb-proof/proof.txt
+
+if bb mount -t configfs configfs /sys/kernel/config; then
+    attempt=0
+    while [ ! -e /sys/class/udc/11210000.usb ] && [ "$attempt" -lt 15 ]; do
+        bb sleep 1
+        attempt=$((attempt + 1))
+    done
+    if [ -e /sys/class/udc/11210000.usb ] && setup_rndis /sys/kernel/config 11210000.usb; then
+        emit "SHIBA_RNDIS_BOUND trial=$trial udc=11210000.usb"
+        netif=$(bb cat /sys/kernel/config/usb_gadget/shiba/functions/rndis.usb0/ifname)
+        case "$netif" in
+            usb[0-9]*)
+                if bb ip link set "$netif" up && bb ip addr add 172.16.88.2/30 dev "$netif"; then
+                    emit "SHIBA_RNDIS_ADDRESS trial=$trial netif=$netif target=172.16.88.2/30 host=172.16.88.1"
+                    bb httpd -f -p 8080 -h /run/usb-proof &
+                    emit "SHIBA_RNDIS_HTTP trial=$trial pid=$! proof=/proof.txt port=8080"
+                else
+                    emit "SHIBA_RNDIS_ERROR trial=$trial phase=address"
+                fi
+                ;;
+            *) emit "SHIBA_RNDIS_ERROR trial=$trial phase=netif"; netif= ;;
+        esac
+    else
+        emit "SHIBA_RNDIS_ERROR trial=$trial phase=udc-or-bind"
+        for path in /sys/class/udc/*; do
+            [ -e "$path" ] && emit "SHIBA_UDC_PRESENT trial=$trial path=$path"
+        done
+    fi
+else
+    emit "SHIBA_RNDIS_ERROR trial=$trial phase=configfs"
+fi
+
+count=0
+while :; do
+    read uptime rest </proc/uptime
+    emit "SHIBA_MAINLINE_ALIVE trial=$trial uptime=$uptime"
+    if [ -n "$netif" ] && [ -e "/sys/class/net/$netif" ]; then
+        state=$(bb cat /sys/class/udc/11210000.usb/state)
+        rx=$(bb cat "/sys/class/net/$netif/statistics/rx_packets")
+        tx=$(bb cat "/sys/class/net/$netif/statistics/tx_packets")
+        emit "SHIBA_RNDIS_STATE trial=$trial udc=$state rx=$rx tx=$tx uptime=$uptime"
+        if [ "$count" -eq 1 ] || [ "$count" -eq 3 ]; then
+            if bb ping -I "$netif" -c 1 -W 1 172.16.88.1 >/run/host-ping.log 2>&1; then
+                emit "SHIBA_RNDIS_HOST_PING trial=$trial result=pass uptime=$uptime"
+            else
+                emit "SHIBA_RNDIS_HOST_PING trial=$trial result=fail uptime=$uptime"
+            fi
+        fi
+    fi
+    count=$((count + 1))
+    bb sleep 5
+done

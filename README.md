@@ -241,3 +241,8 @@ python3 tests/hsi2c11-adapter.py /path/to/linux --regmap-integration
 The I2C core and regmap I2C transport run as actual C against modeled IRQ/MMIO.
 The separate diagnostic test mocks regmap entry/lifecycle; generic regmap core
 and wire timing require the owner-coordinated RAM trial.
+# USB/RNDIS RAM candidate
+
+[Stage67](docs/usb-rndis.md) prepares a native-built, host-validated mainline
+RNDIS image and bounded traffic test. Shiba USB enumeration/traffic remain
+unproven until the attended RAM boot; production kernel inputs are unchanged.
