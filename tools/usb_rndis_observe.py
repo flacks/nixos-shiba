@@ -32,7 +32,8 @@ def assess(raw):
     rndis_init=matches(r'SHIBA_USB_RNDIS_INIT trial='+TRIAL)
     bound=matches(r'SHIBA_RNDIS_BOUND trial='+TRIAL+r' udc=11210000\.usb')
     addresses=matches(r'SHIBA_RNDIS_ADDRESS trial='+TRIAL+r' netif=(usb[0-9]+) target=172\.16\.88\.2/30 host=172\.16\.88\.1')
-    states=matches(r'SHIBA_RNDIS_STATE trial='+TRIAL+r' udc=([a-z-]{1,24}) rx=([0-9]{1,20}) tx=([0-9]{1,20}) uptime=([0-9]{1,6}\.[0-9]{1,3})')
+    # Match usb_state_string(), including the two-word initial state.
+    states=matches(r'SHIBA_RNDIS_STATE trial='+TRIAL+r' udc=(not attached|attached|powered|reconnecting|unauthenticated|default|addressed|configured|suspended|UNKNOWN) rx=([0-9]{1,20}) tx=([0-9]{1,20}) uptime=([0-9]{1,6}\.[0-9]{1,3})')
     counters_valid=all(int(m[2])<2**64 and int(m[3])<2**64 for m in states)
     configured=any(m[1]=='configured' and int(m[2])>0 and int(m[3])>0 for m in states)
     alive=matches(r'SHIBA_MAINLINE_ALIVE trial='+TRIAL+r' uptime=([0-9]{1,6}\.[0-9]{1,3})')

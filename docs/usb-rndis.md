@@ -1,8 +1,10 @@
 # Shiba mainline RNDIS RAM trial
 
-Stage67 prepares the first generic USB/RNDIS boot candidate. It has passed
-native build and host image checks. USB enumeration and traffic on Shiba are
-still unproven; do not infer them from the test fixtures or an init marker.
+Stage67 boots mainline on Shiba and exposes working RNDIS. One attended RAM
+boot passed three ICMP exchanges and an exact HTTP proof transfer. GrapheneOS B
+returned and its build, bootloader and radio baseline were verified unchanged.
+This qualifies the bounded bootloader-handoff path; sustained ownership remains
+separate work.
 
 Kernel source: `2fda40ab27d8e4077b44d959d44262def7cf7d4a`.
 Release: `7.3.0-rc7-shiba-rndis1`.
@@ -52,10 +54,45 @@ and target boundaries modeled. These cover error-after-effect cleanup,
 exclusive attempts, stream framing and session digest binding. Independent
 controls and preserved RED reproductions are in the artifact directory.
 
-Next: one artifact-scoped RAM boot after owner readiness/approval, then inspect
-UART and actual host traffic and verify return to GrapheneOS B. Keep both jig
-cables attached throughout; no unplug sequence. Multiple recovery restarts
-can occur. No flashing, slot changes, firmware, eUICC or persistent install is
-part of this trial. Record runtime evidence here before claiming RNDIS works.
+## Hardware result, 2026-10-28
+
+The approved image booted once with fastboot exit0. Host `enp10s0f2u1` matched
+the trial serial/MAC/VID/PID. All three ICMP replies arrived with 0% loss
+(0.182–0.647 ms); HTTP returned exactly:
+
+```text
+SHIBA_RNDIS_PROOF trial=mainline-usb-rndis-67 release=7.3.0-rc7-shiba-rndis1
+```
+
+UART independently recorded the same kernel, init, gadget binding and address,
+then UDC `configured`, RX28/TX10 at uptime5.66. The host removed its temporary
+IPv4 address successfully; the interface was already UP, so no link-down
+inverse was owed. All twelve watchdog feeds and expiry at60.64s were captured.
+
+The live assessor incorrectly rejected the legitimate initial UDC state
+`not attached`, whose space was missing from its modeled grammar. This froze
+its mainline report early, but the same read-only collector continued through
+watchdog expiry and recovery. The original negative summary is preserved.
+A RED/GREEN regression and explicit `usb_state_string()` enumeration fix now
+accept that transition and reject invented states. Post-run analysis of the
+exact raw byte range through expiry confirms the configured packet counters;
+the independent host packet/proof result carries traffic success.
+
+Open debugging detail: PID1 stopped emitting heartbeats after5.66 around its
+optional target-to-host ping. The cause is unproven; watchdog work continued
+through60.64, so this does not establish a global kernel hang. The bounded
+smoke test does not prove sustained service or full power management.
+
+UART closed cleanly at the 240-second boot-relative limit with zero serial
+bytes written. At19:52:52 UTC ADB verified GrapheneOS2026102101/B, bootcomplete1,
+bootloader `ripcurrent-17.0-15681527` and radio
+`g5300i-260604-260807-B-16036236`. Reset reason was `kernel_panic`; its initial
+cause is not attributed from that property. The one-boot approval is consumed.
+No flashing, slot, modem firmware, eUICC or persistent-install change occurred.
+
+Next: turn this proven first link into a longer lived debug environment, track
+the PID1 reporting boundary, and replace inherited supply/clock/domain/Type-C
+state with real ownership as driver parity develops. Keep both jig cables
+attached for later captures and permit intervening stock recovery restarts.
 
 Previous: [Zuma USB DRD lifecycle](zuma-usbdrd.md).

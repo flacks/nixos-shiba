@@ -42,4 +42,8 @@ assert not assess(reordered.encode())['accepted'], 'configured state before init
 assert not assess((valid+'shiba-wdt-handoff: feed=1 broken\n').encode())['accepted'], 'malformed first-feed duplicate accepted'
 rows=valid.splitlines();rows[2],rows[3]=rows[3],rows[2]
 assert not assess(('\n'.join(rows)+'\n').encode())['accepted'], 'feed1 before armed accepted'
+transition=valid.replace('SHIBA_RNDIS_STATE trial=mainline-usb-rndis-67 udc=configured',
+    'SHIBA_RNDIS_STATE trial=mainline-usb-rndis-67 udc=not attached rx=0 tx=0 uptime=3.5\nSHIBA_RNDIS_STATE trial=mainline-usb-rndis-67 udc=configured')
+assert assess(transition.encode())['accepted'], 'real not-attached to configured transition rejected'
+assert not assess(transition.replace('udc=not attached','udc=made up').encode())['accepted']
 print('UART attribution, framing, bounded fields and ordering controls pass; host traffic remains separate')

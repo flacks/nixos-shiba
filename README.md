@@ -243,6 +243,6 @@ The separate diagnostic test mocks regmap entry/lifecycle; generic regmap core
 and wire timing require the owner-coordinated RAM trial.
 # USB/RNDIS RAM candidate
 
-[Stage67](docs/usb-rndis.md) prepares a native-built, host-validated mainline
-RNDIS image and bounded traffic test. Shiba USB enumeration/traffic remain
-unproven until the attended RAM boot; production kernel inputs are unchanged.
+[Stage67](docs/usb-rndis.md) verifies mainline RNDIS on Shiba: three ICMP replies,
+an exact HTTP proof transfer, and return to GrapheneOS B with its firmware
+baseline unchanged. Production kernel inputs are unchanged.
