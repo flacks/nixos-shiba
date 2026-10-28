@@ -190,6 +190,9 @@ Stage65 adds the source-only secure Zuma PMU and checked masked-update policy;
 see [docs/zuma-secure-pmu.md](docs/zuma-secure-pmu.md). The newly pinned Husky
 reference supports a bounded inherited-state USB route before full ACPM ownership;
 Shiba enumeration remains untested.
+Stage66 adds the generic Zuma USB DRD variant with checked isolation and
+partial-cleanup state; see [docs/zuma-usbdrd.md](docs/zuma-usbdrd.md). The next
+experiment will activate one inherited-state USB path.
 
 Host checks take the kernel C source pathname:
 ```sh
