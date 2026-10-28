@@ -1,8 +1,9 @@
-# Stage69: UFS candidate built, hardware pending
+# Stage69: SSH passed; UFS children were not populated
 
 The UFS goal is read/write. Stage69 qualifies the read path first, using
-the working RAM SSH setup. No new Pixel boot or persistent write has been
-performed for this stage.
+the working RAM SSH setup. One approved RAM boot ran successfully. RNDIS/SSH/PTY passed, but UFS
+reported zero disks and failed before either direct read. No storage payload
+was written. GrapheneOS B return verification is still pending.
 
 - Kernel source: `7d55aedd32dc66631d3eeb97e61a0461d7b0653f` in private
   `jean/linux-shiba`, branch `shiba/bringup`.
@@ -51,8 +52,29 @@ mount. UFS link/device initialization still changes device state. The
 bounded inherited-watchdog feed window is ten minutes; keep the jig attached
 through recovery, which can include several stock reboots.
 
-Next: one separately approved exact RAM boot, UFS read proof, geometry,
-kernel logs and verified GrapheneOS B return. Then select an exact backed-up
+The actual OF notification path explains the missing devices. The UFS core
+initcall ran after `driver_init` registered the OF notifier. Applying the
+changeset created the parent bus with `OF_POPULATED`; child notifications
+skipped its unset `OF_POPULATED_BUS`, and later normal population stopped
+at the existing parent. The working USB adapter runs in the early phase.
+An actual-C regression reproduces zero children for late attachment and
+five for early attachment.
+
+A second prerequisite was absent: `PINCTRL_ZUMA=n` excluded the exact stock
+`google,zuma-pinctrl` match. Live diagnostics show the fixed VCC regulator
+waiting for its GPIO supplier. Stage70 moves UFS to early init after USB,
+requires Zuma pinctrl in Kconfig, and enables the existing driver. This does
+not yet prove GPIO, regulator, PHY or link operation.
+
+The capture closed at boot+900 seconds: 1,355,674 bytes, zero serial writes,
+no collector errors. Mainline emitted 118 watchdog feeds, stopped feeding
+at 600,576 ms, and sent heartbeats through uptime678.62s. One stock6.1 kernel
+banner appears later. This is stock boot evidence, not a verified Android
+slot/build or an exact reset count. The cause of prior kernel-panic boot
+reasons remains unproven.
+
+Next: verify GrapheneOS B returned, then run the [corrected stage70 image](ufs-read-only-stage70.md).
+Collect UFS read proof, geometry and kernel logs. Then select an exact backed-up
 test extent and qualify a write/read/restore cycle with LUN/LBA bounds.
 No GPT, userdata layout, slot, firmware or encryption operation is part of
 stage69. See [the UFS bring-up sequence](ufs-bringup.md).

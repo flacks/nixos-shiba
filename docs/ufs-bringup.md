@@ -2,10 +2,13 @@
 
 Goal: UFS reads and bounded writes, then an encrypted Mobile NixOS root.
 The working baseline is stage68: RAM boot, RNDIS, authenticated SSH and PTY,
-followed by a verified return to GrapheneOS B. This page records preparation;
-UFS has not yet run on this Shiba.
+followed by a verified return to GrapheneOS B. Stage69 booted with that RAM setup but found zero disks: its dynamic OF
+parent bus was created before normal population and its children were
+skipped. Its profile also omitted the exact Zuma GPIO provider.
+[Stage70](ufs-read-only-stage70.md) corrects both prerequisites; UFS read/write
+hardware acceptance is still pending.
 
-## Stage69: first reads
+## First reads: stage69 result and stage70 correction
 
 The candidate adds the Tensor G4 host/PHY calibration used by the Husky port.
 Its source is pinned at
