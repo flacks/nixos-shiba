@@ -175,6 +175,11 @@ Stage59 passed the corrected status-only WRITE ACK and independentfc readback
 on the Pixel, with all24 IPC stores and mainline init/heartbeat. One-RAM approval
 is consumed; sustained regulator ownership is still unproven. See [docs/pmic-write-ack.md](docs/pmic-write-ack.md).
 
+Stage60 routes scalar ACPM regmap transfers through single-register operations;
+see [docs/pmic-regmap-single.md](docs/pmic-regmap-single.md). Stage61 prepares a
+fixed masked selector UPDATE canary for the regulator path; see
+[docs/pmic-update.md](docs/pmic-update.md). Hardware qualification is pending.
+
 Host checks take the kernel C source pathname:
 ```sh
 python3 tests/watchdog-handoff.py /path/to/shiba-boot-wdt-handoff.c

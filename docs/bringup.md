@@ -1,5 +1,13 @@
 # Driver work
 
+## Stage60/61: scalar ACPM regmap and masked UPDATE
+
+Scalar raw reads/writes now select the existing single-register operations;
+larger BULK and firmware UPDATE dispatch remain. Stage61 prepares one fixed
+selector UPDATE/readback canary because regulator masked changes use UPDATE.
+Source/host checks pass; hardware qualification is pending. See
+[pmic-regmap-single.md](pmic-regmap-single.md) and [pmic-update.md](pmic-update.md).
+
 ## Stage59: status-only PMIC WRITE ACK
 
 The RAM trial passed readfc, a matched status-only WRITE ACK and independent
