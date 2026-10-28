@@ -1,8 +1,9 @@
 # RAM SSH and PID1 diagnostic, stage68
 
-Prepared on 2026-10-28; not booted on Shiba. This is the first step toward a
-stable remote development environment, followed by read-only UFS and encrypted
-Mobile NixOS. It does not yet qualify sustained service or an installed system.
+On 2026-10-28, one attended RAM boot verified authenticated SSH, repeated
+commands and a live PTY on Shiba mainline. GrapheneOS B returned with its
+firmware baseline unchanged. This establishes a bounded debug shell; a longer
+debug window, read-only UFS and encrypted Mobile NixOS remain next.
 
 The stage67 UART ends its PID1 heartbeat/state sequence at uptime5.66, just
 before the synchronous outbound ping. The independent kernel watchdog worker
@@ -64,16 +65,47 @@ symlinks to immutable store content and verifies the legacy header/extents.
 The Dropbear ARM package was substituted from the pinned Nixpkgs cache and
 executed natively; there was no new kernel compile or local/emulated ARM build.
 
-## Next attended trial
+## Hardware result, 2026-10-28
 
-After approval of this exact image: one bootloader entry, one fastboot RAM boot,
-temporary addressing of only the identified host RNDIS interface, UART-bound
-SSH host identity, repeated SSH commands and a PTY check within the bounded
-window. Require heartbeats beyond the outbound probe, matching kernel/trial
-identity and process observations. Remove only the host address added for the
-test. Keep both jig cables attached through watchdog/stock recovery and verify
-GrapheneOS B afterward. No partition, slot, PMIC policy or modem write belongs
-to this trial. A persistent installation needs a separate layout and recovery
-transaction.
+One bootloader-entry command timed out, but the later exact Fastboot and live
+UART checks proved it completed; no second entry was submitted. One fastboot
+RAM boot of the reviewed image returned exit0. The host identified USB serial,
+MAC and interface index, passed three ICMP exchanges and the exact HTTP proof,
+then trusted the SSH host key captured independently over UART.
+
+Three separate operator-key SSH logins returned the exact trial/kernel proof,
+with five seconds between logins. Checked reads captured uptime14.24, PID1
+status, a successful target-to-host ping and SSH server logs. A live-input PTY
+returned its exact proof. All five SSH invocations exited0. The host removed
+its own temporary IPv4 address successfully; independent readback confirmed it
+absent. The interface had already been UP, so no link-down inverse was owed.
+
+UART recorded twelve watchdog feeds and expiry at60640ms. The complete slice
+through expiry passes the maintained observer using the stage68 trial identity.
+The extended capture contains28 PID1 heartbeats through uptime136.42, before
+stock recovery logs. This proves progress beyond the previous reporting
+boundary. It does not establish the old stall's cause: the probe now runs in
+background, and the host address also stays present longer for SSH testing.
+No claim of hours-long SSH availability or complete USB/power ownership follows.
+
+The first host-tester invocation omitted its directory argument and failed
+before attempt reservation or any command. The corrected invocation reserved
+and completed the single host test. The image and frozen helpers were unchanged.
+The read-only collector closed at the boot-relative240-second deadline with
+875,993bytes, no errors and zero serial bytes written; its longer total elapsed
+311.43seconds includes preboot capture. No collector process remains.
+
+At20:59:27 UTC ADB verified GrapheneOS2026102101/B, bootcomplete1, bootloader
+`ripcurrent-17.0-15681527` and radio `g5300i-260604-260807-B-16036236`, matching
+the baseline. The owner reports GrapheneOS unlocked. Reset properties were
+`kernel_panic` / `kernel_panic,bug`; the initial reset cause and exact restart
+count are not established. No agent return-reboot command was issued.
+
+The stage68 entry/RAM-boot/host-test approval is consumed. No flash, slot,
+storage, PMIC-policy, modem or eUICC operation occurred. Preserve the original
+manifest and reviewed session artifacts; future trials need a fresh scope.
+
+Next: extend the bounded debug window and qualify read-only UFS access. Keep
+GrapheneOS B and its existing firmware/provisioning as the recovery reference.
 
 Previous: [First RNDIS link](usb-rndis.md).
