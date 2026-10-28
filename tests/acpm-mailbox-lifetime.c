@@ -14,6 +14,8 @@ typedef pthread_mutex_t spinlock_t;
 typedef pthread_mutex_t raw_spinlock_t;
 #define spin_lock_irqsave(l, flags) do { (flags) = 0; assert(!pthread_mutex_lock(l)); } while (0)
 #define spin_unlock_irqrestore(l, flags) do { (void)(flags); assert(!pthread_mutex_unlock(l)); } while (0)
+#define raw_spin_lock_irqsave spin_lock_irqsave
+#define raw_spin_unlock_irqrestore spin_unlock_irqrestore
 static void disable_irq_nosync(int irq) { abort(); }
 static void irq_wake_thread(int irq, void *data) { abort(); }
 #define __iomem

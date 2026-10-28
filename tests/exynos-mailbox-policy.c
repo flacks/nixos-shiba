@@ -25,17 +25,39 @@ typedef uint32_t u32;
 #define IRQ_NONE 0
 #define IRQ_HANDLED 1
 #define IRQ_WAKE_THREAD 2
-#define IRQF_ONESHOT 1
-#define IRQF_NO_AUTOEN 2
+/* ACTUAL IRQ FLAGS */
 #define IORESOURCE_MEM 0x200
 #define IS_ALIGNED(x, n) (!((x) & ((n) - 1)))
 typedef int irqreturn_t;
+static bool model_rt;
+static _Thread_local bool primary_context, irqs_disabled;
+static _Thread_local unsigned raw_depth;
 typedef struct { atomic_flag held; } spinlock_t;
+typedef struct { atomic_flag held; } raw_spinlock_t;
 static void spin_lock_init(spinlock_t *l) { atomic_flag_clear(&l->held); }
 static void spin_lock(spinlock_t *l)
-{ while (atomic_flag_test_and_set(&l->held)) sched_yield(); }
-#define spin_lock_irqsave(l, flags) do { (flags) = 0; spin_lock(l); } while (0)
-#define spin_unlock_irqrestore(l, flags) do { (void)(flags); atomic_flag_clear(&(l)->held); } while (0)
+{
+    assert(!model_rt || (!primary_context && !raw_depth));
+    while (atomic_flag_test_and_set(&l->held)) sched_yield();
+}
+#define spin_lock_irqsave(l, flags) do { \
+    (flags) = irqs_disabled; if (!model_rt) irqs_disabled = true; spin_lock(l); \
+} while (0)
+#define spin_unlock_irqrestore(l, flags) do { \
+    atomic_flag_clear(&(l)->held); irqs_disabled = (flags); \
+} while (0)
+static void raw_spin_lock_init(raw_spinlock_t *l) { atomic_flag_clear(&l->held); }
+static void raw_lock(raw_spinlock_t *l)
+{
+    while (atomic_flag_test_and_set(&l->held)) sched_yield();
+    raw_depth++;
+}
+#define raw_spin_lock_irqsave(l, flags) do { \
+    (flags) = irqs_disabled; irqs_disabled = true; raw_lock(l); \
+} while (0)
+#define raw_spin_unlock_irqrestore(l, flags) do { \
+    assert(raw_depth); raw_depth--; atomic_flag_clear(&(l)->held); irqs_disabled = (flags); \
+} while (0)
 static spinlock_t *lock_guard(spinlock_t *l) { spin_lock(l); return l; }
 static void unlock_guard(spinlock_t **l) { if (*l) { atomic_flag_clear(&(*l)->held); *l = NULL; } }
 #define JOIN_(a, b) a##b
@@ -105,6 +127,7 @@ static unsigned irq_active;
 static bool sync_waiting;
 static u32 posted_ack;
 static void (*ack_write_hook)(u32), (*ack_flush_hook)(u32);
+static void (*mmio_observer)(const void *, bool);
 static struct driver model_driver;
 struct action { void (*fn)(void *); void *data; };
 static struct action actions[8];
@@ -120,19 +143,19 @@ static unsigned long resource_size(struct resource *r) { return r->end - r->star
 static int platform_get_irq(struct platform_device *p, unsigned n)
 { assert(n == 0); return fail_irq_lookup ? -ENXIO : 80; }
 static void enable_irq(int irq)
-{ assert(irq == 80 && irq_held && irq_depth); irq_depth--; irq_enables++; }
+{ assert(!raw_depth && irq == 80 && irq_held && irq_depth); irq_depth--; irq_enables++; }
 static void disable_irq_nosync(int irq)
 { assert(irq == 80 && irq_held); irq_depth++; irq_disables++; }
 static void synchronize_irq(int irq)
 {
-    assert(irq == 80 && irq_held); irq_syncs++;
+    assert(!raw_depth && irq == 80 && irq_held); irq_syncs++;
     pthread_mutex_lock(&irq_coord);
     if (irq_active) { sync_waiting = true; pthread_cond_broadcast(&irq_condition); }
     while (irq_active) pthread_cond_wait(&irq_condition, &irq_coord);
     pthread_mutex_unlock(&irq_coord);
 }
 static void irq_wake_thread(int irq, void *data)
-{ assert(irq == 80 && irq_held && data == irq_data); irq_wakes++; }
+{ assert(!raw_depth && irq == 80 && irq_held && data == irq_data); irq_wakes++; }
 static void release_irq(void *p)
 { assert(held && !registered && irq_held && irq_depth && !irq_active); irq_held = false; }
 static int devm_request_threaded_irq(struct device *d, int irq,
@@ -206,6 +229,7 @@ static void check_reg(const void *p)
 static u32 readl(const void *p)
 {
     check_reg(p); reads++;
+    if (mmio_observer) mmio_observer(p, false);
 #ifdef HAS_RX_LIFECYCLE
     if (match.rx_mask && p == &registers[0x2c / 4] && posted_ack) {
         u32 ack = posted_ack; posted_ack = 0;
@@ -219,6 +243,7 @@ static u32 readl(const void *p)
 }
 static void writel(u32 v, void *p)
 {
+    if (mmio_observer) mmio_observer(p, true);
     check_reg(p); writes++; *(u32 *)p = v;
 #ifdef HAS_RX_LIFECYCLE
     if (match.rx_mask) assert(p == &registers[0x24 / 4] || p == &registers[0x40 / 4]);
@@ -246,6 +271,8 @@ static void sent(struct mbox_chan *chan, struct exynos_mbox_msg *msg, int expect
 
 static void reset(bool preserve, u32 mask)
 {
+    assert(!raw_depth && !primary_context && !irqs_disabled);
+    mmio_observer = NULL;
     assert(!action_count && !held && !registered);
     memset(&target, 0, sizeof(target)); memset(registers, 0, sizeof(registers));
     target.dev.driver = &model_driver;

@@ -91,3 +91,5 @@ serialization already protect that boundary.
 
 Previous: [S2MPG14 initial regulator provider](s2mpg14-regulators.md).
 Private evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-publication-63/`.
+
+Next: [mailbox receive IRQ locking](mailbox-irq-context.md).

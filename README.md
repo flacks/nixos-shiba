@@ -184,6 +184,8 @@ remain pending. Stage62 adds the source-only three-LDO S2MPG14 provider; see
 [docs/s2mpg14-regulators.md](docs/s2mpg14-regulators.md).
 Stage63 checks bounded ACPM ring-index publication; see
 [docs/acpm-publication.md](docs/acpm-publication.md).
+Stage64 fixes the aggregate mailbox's hard-IRQ lock context; see
+[docs/mailbox-irq-context.md](docs/mailbox-irq-context.md).
 
 Host checks take the kernel C source pathname:
 ```sh

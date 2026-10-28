@@ -28,6 +28,18 @@ body = Path(__file__).with_suffix('.c').read_text()
 if '--cases' in sys.argv:
     cases = Path(sys.argv[sys.argv.index('--cases') + 1]).read_text()
     body = body.split('int main(void)')[0] + cases
+irq_header = (root / 'include/linux/interrupt.h').read_text()
+body = body.replace('/* ACTUAL IRQ FLAGS */', '\n'.join(re.findall(
+    r'^#define IRQF_(?:ONESHOT|NO_AUTOEN|NO_THREAD|PERCPU)\s+[^\n]+', irq_header, re.M)))
+if '/* ACTUAL FORCED THREADING */' in body:
+    provider = source
+    source = (root / 'kernel/irq/manage.c').read_text()
+    body = body.replace('/* ACTUAL FORCED THREADING */', function('irq_setup_forced_threading'))
+    internal = (root / 'kernel/irq/internals.h').read_text()
+    body = body.replace('/* ACTUAL THREAD FLAGS */', next(
+        m.group() for m in re.finditer(r'^enum \{.*?^\};', internal, re.M | re.S)
+        if 'IRQTF_FORCED_THREAD' in m.group()))
+    source = provider
 body = body.replace('/* RX POLICY PRESENT */', '#define HAS_RX_LIFECYCLE 1'
                     if 'u32 rx_mask;' in source else '')
 body = body.replace('/* ACTUAL MESSAGE */', re.search(
