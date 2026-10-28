@@ -2,9 +2,10 @@
 
 ## Stage58: fixed LDO19 write protocol
 
-Source prepares read3d(expectedfc), one WRITE3d(fc), independent readback;
-shared deadline/original route-mask, terminal errors, no retry/rollback.
-One real PMIC-register write requires fresh approval. No hardware claim.
+The first read returnedfc; one fixed WRITE request received a matched status0
+reply with zero word1, then the extra payload-echo guard stopped before ACK or
+readback. The write may have applied. One-RAM approval consumed; no retry.
+Next reproduce the actual ACK contract and keep independent readback mandatory.
 See [pmic-rewrite.md](pmic-rewrite.md).
 
 ## Stage57: USB supply control reads

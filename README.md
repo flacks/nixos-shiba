@@ -167,8 +167,9 @@ Stage57 returned all four USB supply controls: LDO19 selector3.3V, LDO9 1.2V
 and LDO8 0.75V, all requesting normal mode. These are programmed settings, not
 measured outputs. See [docs/pmic-rails.md](docs/pmic-rails.md).
 
-Stage58 prepares one fixed LDO19 read/same-value write/readback batch before a
-regulator backend. It requires separate approval for one real PMIC-register write.
+Stage58 read LDO19=fc, then stopped on an unproven payload-echo guard after one
+fixed WRITE request received a status0/zero-payload reply. The write may have
+applied; readback was not attempted. Approval consumed, no retry.
 See [docs/pmic-rewrite.md](docs/pmic-rewrite.md).
 
 Host checks take the kernel C source pathname:

@@ -52,13 +52,62 @@ production derivation is unchanged. Release`7.3.0-rc7-shiba-pmicrewrite1`.
 RAM candidate5734400 bytes,
 SHA256`5f4e04be62278136edba2f9ce9c0fe3214996091d7744bc43aae06a9eaf5e449`. Independent raw boot-header/extents,
 LZ4 round-trip, CPIO/devices and unchanged four-DTB bundle checks pass.
-Hardware execution remains unproven.
+Hardware result follows below.
 
-No stage58 hardware action or approval exists. Stage57's one-RAM approval is
-consumed. A later trial needs fresh exact-image approval explicitly including
-this one PMIC-register write. Keep the jig attached through recovery; retain the
+Stage58's approved one-RAM trial and fixed PMIC write have now been attempted;
+that approval is consumed. Any further trial needs fresh exact-image approval
+explicitly including the PMIC-register write. Keep the jig attached through recovery; retain the
 35s mainline window/240s recovery capture and physical Fastboot/Start route.
 Production pin/config/lock remain unchanged.
+
+## Stage58 RAM result: status-only WRITE reply
+
+The first read returnedfc at705ms, with phase9, eight IPC stores and owned RX
+consume/ACK. The WRITE request at708ms was published and its doorbell issued:
+
+| Packet | word0 | word1 | word2 | word3 |
+|---|---|---|---|---|
+| WRITE request | 0039013d | 0000fc01 | 00000000 | 000002c4 |
+| WRITE response | 0039013d | 00000000 | 00000000 | 000002c4 |
+
+Command, reserved word and timestamp matched; RETURN was zero. Firmware cleared
+word1 rather than echoing the requested function/value. The extra payload-echo
+guard rejected this at phase6 with EPROTO(-71), before consuming RX, ACK or
+independent readback. The write **may have applied**. There was no retry,
+rollback or readback, so its physical effect is unverified. The complete footer
+records attempted2/completed1,14 IPC stores and write_published1. No reusable
+PMIC provider or USB supply ownership was qualified.
+
+The frozen failure window is27298B, SHA256
+`b2d1f836e50fded651206638e55e78c0f63330719a7dc00880a52ae4440ceb0e`,
+stopped at12.895 host seconds, mid-route diagnostic line. It is rejected, not a
+successful qualification. A later selected28214B diagnostic prefix, SHA256
+`71633974a4add3536aae633523a6ed27668692ce0c20ddae40470e2a4218ff09`,
+contains the complete failure footer, mainline init and heartbeat0.91s. It does
+not replace the frozen window or turn the batch into a pass.
+
+The sole read-only UART collector stayed attached through recovery and closed
+at240.304 host seconds after submission:849985B, no collector errors and zero
+serial writes. Selected byte order shows handoff expiry, last mainline heartbeat
+136.02s, two LK welcomes, stock6.1.177, a GPU firmware-load fatal panic and
+the third LK welcome. Frames include kbase_csf_firmware_load_init,
+kbase_device_firmware_init_once and kbase_open. This is not a complete reset
+count, timing, cause or jig-causality proof. Android return is tracked separately.
+
+Owner reported GrapheneOS unlocked. Final ADB at2026-10-28T00:59:10.573302Z
+verified GrapheneOS2026102101 on B, boot_completed1, unchanged bootloader
+ripcurrent-17.0-15681527 and radiog5300i-260604-260807-B-16036236. Reset reasons
+were kernel_panic / kernel_panic,bug. One ADB bootloader-entry command timed out,
+then the expected endpoint appeared; no entry retry. One RAM boot exited0.
+No agent return reboot or host ADB reset after the candidate. Owner physical
+reset action was not reported. No persistent/slot/firmware/modem write.
+
+The next source correction should accept the observed status-only zero word1
+for WRITE while retaining exact command/reserved/timestamp matching, RETURN
+checks, terminal errors, the original route/mask and shared deadline. First
+reproduce this actual reply against the current C guard. Keep readback mandatory:
+a zero WRITE status is an acknowledgement, not a returned voltage/control byte
+or proof of sustained regulator ownership.
 
 Repeater3.3V maps to LDO19, but stock DT/source does not name its1.8V supply or
 software RESETB. TI requires both supplies and allows an externally pulled-up
