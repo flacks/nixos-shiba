@@ -126,6 +126,12 @@ static void *script_addr;
 static u32 script_values[8];
 static unsigned script_len, script_pos;
 static int wait_error, send_error;
+/* Index publication fault model; inactive for retained cases. */
+static void *publication_index;
+static bool drop_index_write, stale_index_read, index_written;
+static u32 index_read_value;
+static unsigned index_readbacks;
+
 
 static void check_mmio(const void *p, size_t words)
 {
@@ -139,6 +145,11 @@ static u32 readl(const void *p)
 {
     check_mmio(p, 1);
     reads++;
+    if (p == publication_index && index_written) {
+        assert(current_holds_rx() && irq_disabled);
+        index_readbacks++;
+        if (stale_index_read) return index_read_value;
+    }
     if ((uintptr_t)p >= (uintptr_t)&memory[16])
         payload_reads++;
     if (p == script_addr && script_pos < script_len)
@@ -151,6 +162,10 @@ static void writel(u32 v, void *p)
     check_mmio(p, 1);
     if (require_publish_lock && p == channel.tx.front) assert(current_holds_rx() && irq_disabled);
     writes++;
+    if (p == publication_index) {
+        index_written = true;
+        if (drop_index_write) return;
+    }
     *(u32 *)p = v;
 }
 
@@ -279,6 +294,8 @@ static struct acpm_xfer reset(void)
     payload_reads = 0;
     script_addr = NULL; script_len = script_pos = 0;
     wait_error = send_error = 0;
+    publication_index = NULL; drop_index_write = stale_index_read = index_written = false;
+    index_read_value = index_readbacks = 0;
     return (struct acpm_xfer){ .acpm_chan_id = 0, .txcnt = 4, .rxcnt = 4, .txd = cmd, .rxd = reply };
 }
 

@@ -110,3 +110,5 @@ compilation is not an RNDIS milestone.
 
 Previous: [fixed masked UPDATE hardware result](pmic-update.md).
 Private evidence: `~/Sources/linux/pixel8-shiba/artifacts/mainline-s2mpg14-regulators-62/`.
+
+Next: [checked ACPM index publication](acpm-publication.md).

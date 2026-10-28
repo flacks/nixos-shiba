@@ -182,6 +182,8 @@ return. The recovery capture also records a stock Mali cleanup BUG/panic.
 See [docs/pmic-update.md](docs/pmic-update.md). Real regulator ownership and RNDIS
 remain pending. Stage62 adds the source-only three-LDO S2MPG14 provider; see
 [docs/s2mpg14-regulators.md](docs/s2mpg14-regulators.md).
+Stage63 checks bounded ACPM ring-index publication; see
+[docs/acpm-publication.md](docs/acpm-publication.md).
 
 Host checks take the kernel C source pathname:
 ```sh
