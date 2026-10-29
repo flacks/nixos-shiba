@@ -20,10 +20,12 @@ typedef uint32_t __be32;
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define IORESOURCE_MEM 1
 #define OF_POPULATED 1
+#define OF_OVERLAY 2
+#define OF_DETACHED 4
 #define GFP_KERNEL 0
 #define U32_MAX UINT32_MAX
 struct property {char *name;void *value;int length;struct property *next;};
-struct device_node {struct device_node *parent;char *full_name;u32 phandle;unsigned flags;int refs;bool attached;struct property *properties;};
+struct device_node {struct device_node *parent,*child,*sibling;char *full_name;const char *name;u32 phandle;unsigned flags;int refs;bool attached;struct property *properties;};
 struct resource {unsigned long start,end,flags;};
 struct of_changeset {int unused;};
 static struct device_node n[20], *of_root=n;
@@ -36,6 +38,13 @@ static void *kmemdup(const void *v,size_t size,int flags){if(++allocations==fail
 #define kfree free
 #define kzalloc_obj(obj) kzalloc(sizeof(obj),GFP_KERNEL)
 static struct property *prop(struct device_node *np,const char *name){if(!np)return NULL;for(struct property *p=np->properties;p;p=p->next)if(!strcmp(p->name,name))return p;return NULL;}
+static const void *__of_get_property(struct device_node *np,const char *name,int *len){struct property *p=prop(np,name);if(p&&len)*len=p->length;return p?p->value:NULL;}
+static int devtree_lock;
+#define raw_spin_lock_irqsave(lock,flags) do{(void)(lock);(flags)=0;}while(0)
+#define raw_spin_unlock_irqrestore(lock,flags) do{(void)(lock);(void)(flags);}while(0)
+#define IS_ENABLED(option) 0
+static void of_node_clear_flag(struct device_node *np,unsigned flag){np->flags&=~flag;}
+static void __of_attach_node_sysfs(struct device_node *np){np->attached=true;}
 static struct property *makeprop(const char *name,const void *v,size_t size){struct property *p=calloc(1,sizeof(*p));assert(p);p->name=strdup(name);p->value=malloc(size?size:1);assert(p->value);if(size)memcpy(p->value,v,size);p->length=size;return p;}
 static void freeprop(struct property *p){free(p->name);free(p->value);free(p);}
 static void setprop(struct device_node *np,struct property *p){struct property **q=&np->properties;while(*q&&strcmp((*q)->name,p->name))q=&(*q)->next;if(*q){struct property *old=*q;p->next=old->next;freeprop(old);}*q=p;}
@@ -71,14 +80,33 @@ static int of_changeset_add_prop_u32_array(struct of_changeset *cs,struct device
 static int of_changeset_add_prop_u32(struct of_changeset *cs,struct device_node *np,const char *name,u32 v){return of_changeset_add_prop_u32_array(cs,np,name,&v,1);}
 static int of_changeset_add_prop_bool(struct of_changeset *cs,struct device_node *np,const char *name){return queue(np,makeprop(name,NULL,0),false);}
 static int of_changeset_add_prop_string_array(struct of_changeset *cs,struct device_node *np,const char *name,const char *const *v,size_t count){char b[128],*p=b;for(unsigned i=0;i<count;i++){assert(p+strlen(v[i])+1<b+sizeof(b));strcpy(p,v[i]);p+=strlen(p)+1;}return queue(np,makeprop(name,b,p-b),false);}
-static int of_changeset_apply(struct of_changeset *cs){assert(!late);applied++;for(unsigned i=0;i<queued;i++){struct device_node *np=pending[i].np;if(pending[i].attach){np->attached=true;struct property *p=prop(np,"phandle");np->phandle=p?be32_to_cpup(p->value):0;}else{setprop(np,pending[i].p);pending[i].p=NULL;}}return fail_call==999?-EIO:0;}
+/* ACTUAL_ATTACH_NODE */
+static int of_changeset_apply(struct of_changeset *cs){assert(!late);applied++;for(unsigned i=0;i<queued;i++){struct device_node *np=pending[i].np;if(pending[i].attach){__of_attach_node(np);}else{setprop(np,pending[i].p);pending[i].p=NULL;}}return fail_call==999?-EIO:0;}
 static void of_changeset_destroy(struct of_changeset *cs){assert(late);destroyed++;while(queued){unsigned i=--queued;if(pending[i].p)freeprop(pending[i].p);of_node_put(pending[i].np);}}
 static void panic(const char *s,...){panicked=true;longjmp(panic_env,1);}
 #define pr_info(...) ((void)0)
 #define pr_err(...) ((void)0)
 /* ACTUAL_SOURCE */
+/* Model CCF name uniqueness and provider publication, not clock hardware. */
+struct clk_hw {const char *name;unsigned long rate;struct device_node *provider;};
+static struct clk_hw registered_clocks[4];
+static unsigned clock_count;
+#define ERR_PTR(error) ((void *)(intptr_t)(error))
+#define IS_ERR(ptr) ((uintptr_t)(ptr)>=(uintptr_t)-4095)
+#define PTR_ERR(ptr) ((int)(intptr_t)(ptr))
+static struct clk_hw *clk_hw_register_fixed_rate_with_accuracy(void *dev,const char *name,const char *parent,unsigned long flags,unsigned long rate,unsigned long accuracy){
+ assert(!dev&&!parent&&!flags&&!accuracy&&name);
+ for(unsigned i=0;i<clock_count;i++)if(!strcmp(registered_clocks[i].name,name))return ERR_PTR(-EEXIST);
+ assert(clock_count<ARRAY_SIZE(registered_clocks));
+ struct clk_hw *hw=&registered_clocks[clock_count++];*hw=(struct clk_hw){.name=name,.rate=rate};return hw;
+}
+static void of_clk_hw_simple_get(void){}
+static int of_clk_add_hw_provider(struct device_node *np,void (*get)(void),struct clk_hw *hw){assert(np->phandle&&get==of_clk_hw_simple_get);hw->provider=np;return 0;}
+static void clk_hw_unregister_fixed_rate(struct clk_hw *hw){assert(clock_count&&hw==&registered_clocks[clock_count-1]);clock_count--;}
+/* ACTUAL_FIXED_CLOCK_SETUP */
 static void seed(void){
  memset(n,0,sizeof(n));nodes=11;calls=queued=applied=destroyed=allocations=0;late=panicked=false;
+ clock_count=0;assert(!IS_ERR(clk_hw_register_fixed_rate_with_accuracy(NULL,"shiba-usb-nominal-ref",NULL,0,19200000,0)));
  const char *names[]={"/","/ufs@13200000","/system-controller@15460000","/interrupt-controller@10400000","/sysreg_ufs@13020000","/fixedregulator@0","/pinctrl@13060000","/pinctrl@10840000","/pinctrl@10840000/gpp0","/pinctrl@13060000/ufs-rst-n","/pinctrl@13060000/ufs-refclk-out"};
  for(unsigned i=0;i<nodes;i++){n[i].full_name=strdup(names[i]);n[i].attached=true;n[i].phandle=i+1;n[i].parent=i?n:NULL;}
  n[8].parent=n+7;n[9].parent=n[10].parent=n+6;
@@ -104,6 +132,12 @@ static void verify(void){
  struct device_node *host=node("/shiba-ufs-handoff/ufs@13200000"),*phy=providers[3];u32 v[12];
  assert(of_device_is_compatible(host,"google,zumapro-ufs")&&of_device_is_compatible(phy,"google,zumapro-ufs-phy"));
  assert(!of_property_read_u32(providers[0],"clock-frequency",v)&&v[0]==178000000);assert(!of_property_read_u32(providers[1],"clock-frequency",v)&&v[0]==267000000);assert(!of_property_read_u32(providers[2],"clock-frequency",v)&&v[0]==38400000);
+ for(unsigned i=0;i<3;i++){
+  struct clk_hw *hw=_of_fixed_clk_setup(providers[i]);
+  if(IS_ERR(hw)){fprintf(stderr,"fixed-clock provider %s (cached name %s) failed: %d\n",paths[i],providers[i]->name,PTR_ERR(hw));assert(!IS_ERR(hw));}
+  assert(hw->provider==providers[i]);assert(!of_property_read_u32(providers[i],"clock-frequency",v)&&hw->rate==v[0]);
+ }
+ assert(clock_count==4);
  assert(!of_property_read_u32_array(host,"interrupts",v,4)&&v[0]==0&&v[1]==466&&v[2]==4&&v[3]==0);
  assert(!of_property_read_u32_array(host,"samsung,sysreg",v,2)&&v[0]==5&&v[1]==0x710);
  assert(!of_property_read_u32_array(host,"pinctrl-0",v,2)&&v[0]==10&&v[1]==11);
@@ -154,5 +188,5 @@ int main(void){
   assert(!applied&&!calls);cleanup();
  }
  seed();fail_call=999;if(!setjmp(panic_env)){shiba_ufs_handoff_init();assert(false);}assert(panicked&&applied==1);cleanup();
- printf("UFS topology: success, %u construction + %u allocation failures, 26 gates and apply-panic pass; OF boundaries modeled\n",total,alloc_total);
+ printf("UFS topology: 3 distinct fixed-clock providers, %u construction + %u allocation failures, 26 gates and apply-panic pass; actual OF attach/clock setup, CCF boundary modeled\n",total,alloc_total);
 }
