@@ -2,8 +2,12 @@
 
 Stage72 saved the full inactive `boot_a` and its original 64 KiB prefix;
 GrapheneOS B returned. Preserve those durable files in the stage72 artifacts.
-This candidate is a separate experiment, requiring its own exact image/range
-approval. It has not run on the phone.
+Stage73 ran on 2026-10-29 under its separate exact image/range approval. RNDIS,
+HTTP, authenticated SSH and PTY passed, but preflight stopped before launching
+the C writer: `CONFIG_SWAP=n` omits `/proc/swaps`. The terminal result was
+before=1/transaction=-1/after=-1, with no writer-begin or write admission. This
+does not qualify writes or restoration. GrapheneOS B returned and was verified
+at18:27:39Z with the same build/firmware. That boot approval is consumed.
 
 The native kernel retains normal block RO and enables a default-off raw-SCSI
 exception only for LUN0, native4096 LBA `[153478,153494)`: the first64KiB of
@@ -19,6 +23,14 @@ all block nodes RO, no holders/storage mounts/swap, the baked original prefix
 digest and a fresh direct full64MiB hash matching the accepted backup. The
 producer refuses to start its write after60seconds of boottime; the existing
 watchdog feed window is600seconds.
+
+The repaired preflight reads the running kernel's `/proc/config.gz` and requires
+exactly one enabled or disabled `CONFIG_SWAP` setting. Disabled swap requires
+the table to be absent; enabled swap requires the exact empty header. Missing,
+invalid, duplicated or contradictory configuration, malformed tables and active
+swap all fail before the full-partition read. Kernel `IKCONFIG_PROC` and packed
+BusyBox `zcat` are prerequisites. Tests now include the actual disabled-swap
+profile instead of always inventing a swaps header.
 
 One O_RDONLY whole-LUN descriptor remains open for the entire synchronous
 SG_IO sequence: original-prefix read/compare, deterministic XOR-a5 pattern
@@ -52,7 +64,17 @@ checks remain distinct from phone evidence. Two independent review findings
 (blocked diagnostics and a missing final abort recheck) were fixed with failing
 then passing regressions.
 
+The host also retains a bounded mode0600 `ufs-prefix-read.private.json` with the
+completed SSH read's exit/stdout/stderr before validation, including an absent
+transaction file after preflight failure. This is explicitly unvalidated
+diagnostics; all parser, UART, identity, deadline and acceptance checks still
+apply. It cannot start, cancel or restore the producer.
+
 Artifacts: `~/Sources/linux/pixel8-shiba/artifacts/mainline-ufs-bounded-write-73/`.
+The source repair and next replacement-initrd preparation are in
+`~/Sources/linux/pixel8-shiba/artifacts/mainline-ufs-bounded-write-74/`.
+The next image can reuse the qualified raw kernel/producer/runtime cohort73,
+but its new image/action bindings require independent review and fresh approval.
 No GPT, userdata, slot, firmware, modem or eUICC change belongs in this experiment.
 Successful hardware qualification would lead to repeated block I/O/error testing,
 then the reviewed Android/Linux split and LUKS2/Mobile NixOS stage1/stage2 work.

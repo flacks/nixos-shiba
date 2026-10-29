@@ -1,4 +1,5 @@
 """Run the actual fresh-full-hash gate on disposable files and modeled sysfs."""
+import gzip
 import hashlib
 import json
 import os
@@ -16,7 +17,10 @@ results = []
 cases = ("before", "after", "writable", "duplicate-label", "wrong-size", "wrong-start",
          "wrong-lbs", "wrong-pbs", "wrong-lun", "wrong-controller", "wrong-driver",
          "missing-lun", "missing-partition", "wrong-devt", "wrong-parent",
-         "holder", "swap", "mounted", "stale-full", "stale-prefix", "late", "short-read")
+         "holder", "swap", "mounted", "stale-full", "stale-prefix", "late", "short-read",
+         "swap-disabled", "swap-enabled-missing", "swap-disabled-present",
+         "swap-config-missing", "swap-config-invalid-gzip", "swap-config-missing-symbol",
+         "swap-config-duplicate", "swap-config-contradictory", "swap-malformed-header")
 for case in cases:
     with tempfile.TemporaryDirectory(prefix="shiba-prefix-gate-", dir=os.environ.get("SHIBA_BACKUP_TEST_TMPDIR")) as tmp:
         p = Path(tmp)
@@ -48,6 +52,22 @@ for case in cases:
         (p / "etc/boot-a.prefix").write_bytes(original[:65536])
         (p / "proc/uptime").write_text("12.0 0\n" if case != "late" else "61.0 0\n")
         (p / "proc/swaps").write_text("Filename Type Size Used Priority\n" + ("/dev/sda1 partition 100 0 -1\n" if case == "swap" else ""))
+        swap_config = "# CONFIG_SWAP is not set\n" if case in ("swap-disabled", "swap-disabled-present") else "CONFIG_SWAP=y\n"
+        (p / "proc/config.gz").write_bytes(gzip.compress(swap_config.encode(), mtime=0))
+        if case in ("swap-disabled", "swap-enabled-missing"):
+            (p / "proc/swaps").unlink()
+        elif case == "swap-config-missing":
+            (p / "proc/config.gz").unlink()
+        elif case == "swap-config-invalid-gzip":
+            (p / "proc/config.gz").write_bytes(b"not a gzip stream")
+        elif case == "swap-config-missing-symbol":
+            (p / "proc/config.gz").write_bytes(gzip.compress(b"CONFIG_PROC_FS=y\n", mtime=0))
+        elif case == "swap-config-duplicate":
+            (p / "proc/config.gz").write_bytes(gzip.compress(b"CONFIG_SWAP=y\nCONFIG_SWAP=y\n", mtime=0))
+        elif case == "swap-config-contradictory":
+            (p / "proc/config.gz").write_bytes(gzip.compress(b"CONFIG_SWAP=y\n# CONFIG_SWAP is not set\n", mtime=0))
+        elif case == "swap-malformed-header":
+            (p / "proc/swaps").write_text("not a swaps header\n")
         (p / "proc/mounts").write_text("rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n" + ("/dev/sda1 /mnt ext4 rw 0 0\n" if case == "mounted" else ""))
         if case == "writable": (blocks / "sdc/ro").write_text("0\n")
         elif case == "duplicate-label": (blocks / "sda14/uevent").write_text("PARTNAME=boot_a\n")
@@ -86,11 +106,11 @@ for case in cases:
         mode = "after" if case == "after" else "before"
         result = subprocess.run(([busybox, "sh"] if busybox else ["sh"]) + ["-c", code, "gate", mode], capture_output=True, text=True, timeout=15, env={**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"], "SHIBA_DEBUG_TRIAL": "mainline-ufs-bounded-write-73"})
         reads = (p / "reads").read_text().splitlines() if (p / "reads").exists() else []
-        if case in ("before", "after"):
+        if case in ("before", "after", "swap-disabled"):
             assert result.returncode == 0 and f"SHIBA_UFS_PREFIX_HASH phase={mode}" in result.stdout, (case, result.stderr, result.stdout)
             assert len(reads) == 1 and "iflag=direct" in reads[0]
         else:
             assert result.returncode != 0 and "SHIBA_UFS_PREFIX_HASH" not in result.stdout, (case, result.stdout, result.stderr)
-        if case not in ("before", "after", "stale-full", "short-read"): assert not reads, (case, reads)
+        if case not in ("before", "after", "swap-disabled", "stale-full", "short-read"): assert not reads, (case, reads)
         results.append(dict(case=case, exit=result.returncode, direct_full_reads=len(reads)))
 print(json.dumps(dict(cases=results, busybox=busybox, scope="actual shell/direct file reads; sysfs, block type, devt and immutable hashes modeled"), indent=2))

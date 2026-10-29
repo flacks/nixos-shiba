@@ -114,6 +114,22 @@ def collect(artifacts, ssh_command, still_same, deadline):
     require(remaining > 0, 'Observation deadline expired')
     response = run(ssh_command('cat /run/ufs-prefix/result.json /run/ufs-prefix/transaction.jsonl'),
                    timeout=min(6, remaining), text=True)
+    # A preflight failure can publish result.json without transaction.jsonl.
+    # Keep that partial stdout/stderr even when cat returns nonzero; this file
+    # is diagnostic evidence only and never substitutes for accepted receipts.
+    observation = dict(kind='unvalidated-ssh-read', trial=TRIAL, kernel_release=RELEASE,
+                       exit_code=response.returncode, stdout=response.stdout[:32768],
+                       stderr=response.stderr[:4096],
+                       stdout_characters=len(response.stdout), stderr_characters=len(response.stderr),
+                       stdout_sha256=hashlib.sha256(response.stdout.encode()).hexdigest(),
+                       stderr_sha256=hashlib.sha256(response.stderr.encode()).hexdigest())
+    fd = os.open(artifacts / 'ufs-prefix-read.private.json',
+                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(observation, stream, indent=2)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
     require(response.returncode == 0 and still_same() and time.monotonic() < deadline, 'Receipt read failed, identity changed or timed out')
     receipt = parse_result(response.stdout)
     until = min(deadline, time.monotonic() + 3)
