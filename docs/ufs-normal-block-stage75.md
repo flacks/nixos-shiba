@@ -44,17 +44,56 @@ The host only reads receipts and requires UART/SSH equality.
 
 ## Current proof and next boundary
 
-Source implementation in `shiba/normal-block-worker` is under review. Host tests
-exercise real O_DIRECT reads/writes/fdatasync on disposable sparse files, sentinel
-preservation, short/error/interrupted I/O, failed flush completions, descriptor
-rejection and a blocked stdout pipe. SG_IO completion and sysfs/device geometry
-are modeled; none of these tests prove UFS normal-block hardware behavior.
-Preflight, PID1/SSH ownership and strict receipt parsers are exercised separately.
-Legacy raw-prefix tests continue to pass after extracting the shared C engine.
+Source is reviewed, integrated and private-pushed: linux-shiba
+`b0238a7831817b57882ff2f79b6ca00ec01fbf58`, nixos-shiba runtime source
+`2b2dfaacaae8d73bcf94851fbf21a874edacf65c`. Host tests exercise real O_DIRECT
+reads/writes/fdatasync on disposable sparse files, sentinel preservation,
+19 short/error/interrupted/descriptor cases and blocked diagnostic output.
+SG_IO completion and sysfs/device geometry are modeled. Legacy raw-prefix
+transaction and supervisor tests still pass after extracting the shared engine.
 
-Artifacts: `~/Sources/linux/pixel8-shiba/artifacts/ufs-normal-block-worker/`.
-A native full-kernel build, native producer/build checks, packed-image checks,
-exact independent review and a fresh owner approval remain before a phone test.
-Both prior boot approvals are consumed. The production kernel pin is unchanged.
-Sustained watchdog ownership, dm-crypt/ext4, an actual Shiba NixOS system and
-storage allocation remain later work. Flush/readback is not power-loss testing.
+The exact normal kernel profile normalized and compiled natively on Pyrocene
+with verified persistent ccache/localjobs0: all107 requested settings survived
+olddefconfig unchanged, ten affected ARM objects compile with-Werror. The native
+producer passes11 suites; the actual packed ARM userspace passes20namespace
+checks including42preflight/5worker/8read-probe cases, key-only SSH/PTY and cleanup.
+Independent source/build/image/runtime/frozen reviews all have no open findings.
+Host observers pass251normal/132raw receipt controls,25inventory cases,15host
+main/14key parser,12session and4preparer controls. These are source/native proofs,
+not target normal-block write acceptance.
+
+Candidate:20,033,536bytes, SHA256
+`9070b656b0a8b2edb2af2913895198da80fca6d5c49ebc4ba70e2b50612ce658`.
+Kernel7.3.0-rc7-shiba-ufs-block1, trialmainline-ufs-block-write-75/USBshiba-ufs75.
+PlanSHA `ecdba2feb5c6e5d16401424a2b5a53ea3d34c332c5ff1114d4cf70ba8944c489`,
+runnerSHA `5281db5ab2a4ae4b3abd5a20b36a7c94e6647ad8ed53f642fe5ca92bdde8e126`.
+The one-use plan binds84evidence files. The final audit proves only PLAN_PENDING
+was substituted in the reviewed template. Never rerun the consumed preparer or
+modify bound files. The original owner keys, accepted full/prefix backups and
+stock DTB bundle were independently checked.
+
+Fresh read-only Android preparation matches GrapheneOS B/build2026102101 and
+expected firmware. No75approval, entry, RAM boot, UART reader or temporary host
+address exists. Fresh owner readiness/approval must cover this exact image and
+the ordinary-block write envelope: two pwrite calls inside the fixed64KiB prefix,
+up to128native-block write admissions/512KiB queued payload in that same extent,
+and at most8whole-LUN flush admissions. All prior boot approvals are consumed.
+
+Qualification fixes: actual Kconfig omits the unavailable raw-only option when
+RO is disabled; preflight accepts absence or one unset line while rejecting
+active/duplicate raw settings. CONFIG_SWAP=n still requires absent/proc/swaps.
+The receipt parser classifies every worker payload so leading-whitespace false
+JSON cannot be ignored. Inventory selection/accounting uses a word-bounded
+SHIBA_UFS_BLOCK topic, permitting underscored worker COMPLETE to interleave while
+rejecting malformed bare/tab records. The first native producer attempt is
+preserved after host-only observer tests lacked rtk in the build sandbox; those
+251/132 suites remain host-qualified and11 C/shell/probe/SSH suites pass natively.
+
+Artifacts: `~/Sources/linux/pixel8-shiba/artifacts/mainline-ufs-block-write-75/`
+and `../ufs-normal-block-worker/`. The production kernel pin/config/lock and
+freshly evaluated xnhzp9gp4jdmwrj6p6ll2pdl8ra76jmq derivation remain unchanged.
+Sustained watchdog ownership, dm-crypt/ext4, a Shiba NixOS system and storage
+allocation remain later work. The compressed initrd leaves835879bytes before
+the stock DTB load address, so encrypted userspace needs deliberate closure
+sizing. Flush/readback is not power-loss testing. Reuse Instantnoodle generic
+LUKS/backingmount/fallback/SSH contracts without Qualcomm QSEE defaults.
