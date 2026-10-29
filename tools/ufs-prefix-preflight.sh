@@ -1,0 +1,105 @@
+#!/bin/busybox sh
+# Direct full-partition hash and fixed identity gate. No target-data output.
+set -eu
+umask 077
+export PATH=/bin
+bb() { /bin/busybox "$@"; }
+phase=${1:-invalid}
+case "$phase" in before|after) ;; *) exit 1 ;; esac
+test "${SHIBA_DEBUG_TRIAL:-}" = mainline-ufs-bounded-write-73
+test "$(bb uname -r)" = 7.3.0-rc7-shiba-ufs-prefix1
+if [ "$phase" = before ]; then
+    # Wait only for scan discovery; validation and the transaction get no retry.
+    attempt=0
+    while [ "$attempt" -lt 20 ]; do
+        ready_disks=0
+        ready_parts=0
+        for path in /sys/class/block/sd*; do
+            test -e "$path" || continue
+            if test -e "$path/partition"; then ready_parts=$((ready_parts + 1));
+            else ready_disks=$((ready_disks + 1)); fi
+        done
+        [ "$ready_disks" -eq 4 ] && [ "$ready_parts" -eq 62 ] && break
+        bb sleep 1
+        attempt=$((attempt + 1))
+    done
+    read -r uptime rest </proc/uptime
+    test "${uptime%%.*}" -lt 60
+fi
+disks=0
+partitions=0
+matches=0
+boot=
+for path in /sys/class/block/sd*; do
+    test -e "$path" || continue
+    read -r ro <"$path/ro"
+    test "$ro" = 1
+    test -d "$path/holders"
+    for holder in "$path"/holders/*; do test ! -e "$holder"; done
+    if test ! -e "$path/partition"; then
+        disks=$((disks + 1))
+        read -r lbs <"$path/queue/logical_block_size"
+        read -r pbs <"$path/queue/physical_block_size"
+        test "$lbs" = 4096
+        test "$pbs" = 4096
+        continue
+    fi
+    partitions=$((partitions + 1))
+    labels=0
+    while IFS='=' read -r key value; do
+        if test "$key" = PARTNAME; then
+            labels=$((labels + 1))
+            if test "$value" = boot_a; then
+                matches=$((matches + 1))
+                boot=${path##*/}
+            fi
+        fi
+    done <"$path/uevent"
+    test "$labels" = 1
+done
+test "$disks" = 4
+test "$partitions" = 62
+test "$matches" = 1
+test "$boot" = sda13
+part=$(bb readlink -f "/sys/class/block/$boot")
+disk=${part%/*}
+test "${disk##*/}" = sda
+read -r start <"$part/start"
+read -r size <"$part/size"
+test "$start" = 1227824
+test "$size" = 131072
+read -r size <"$disk/size"
+test "$size" = 499490816
+hctl=$(bb readlink -f "$disk/device")
+case "${hctl##*/}" in *:0:0:0) ;; *) exit 1 ;; esac
+cursor=$disk
+while test ! -e "$cursor/of_node"; do
+    test "$cursor" != / && test -n "$cursor"
+    cursor=${cursor%/*}
+done
+test "$(bb readlink -f "$cursor/of_node")" = /sys/firmware/devicetree/base/shiba-ufs-handoff/ufs@13200000
+test "$(bb readlink -f "$cursor/driver")" = /sys/bus/platform/drivers/exynos-ufshc
+test -b "/dev/$boot"
+test -b /dev/sda
+read -r devt <"$disk/dev"
+test "$devt" = 8:0
+test "$(bb stat -c %t:%T /dev/sda)" = 8:0
+IFS=: read -r major minor <"$part/dev"
+devt=$(bb printf '%x:%x' "$major" "$minor")
+test "$devt" = 8:d
+test "$(bb stat -c %t:%T "/dev/$boot")" = "$devt"
+swap_rows=0
+while IFS= read -r row; do swap_rows=$((swap_rows + 1)); done </proc/swaps
+test "$swap_rows" = 1
+while read -r source mountpoint type rest; do
+    case "$type" in rootfs|tmpfs|devtmpfs|proc|sysfs|devpts|configfs) ;; *) exit 1 ;; esac
+done </proc/mounts
+test "$(bb stat -c %s /etc/shiba/boot-a.prefix)" = 65536
+digest=$(bb sha256sum /etc/shiba/boot-a.prefix)
+test "${digest%% *}" = a88740793ccebd73dff50242a40a190302a5089c382dc5cac2108139b45acc55
+bb dd if="/dev/$boot" of="/run/ufs-prefix/$phase.full" bs=4096 count=16384 iflag=direct
+test "$(bb stat -c %s "/run/ufs-prefix/$phase.full")" = 67108864
+digest=$(bb sha256sum "/run/ufs-prefix/$phase.full")
+digest=${digest%% *}
+test "$digest" = 1a875b0a3f9ea933dc1353c13efc2221fcdde81111f595d158acea6b846de478
+printf 'SHIBA_UFS_PREFIX_HASH phase=%s partition=boot_a bytes=67108864 direct=1 ro=1 sha256=%s\n' "$phase" "$digest"
