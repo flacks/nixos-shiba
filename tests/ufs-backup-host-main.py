@@ -1,0 +1,98 @@
+"""Exercise actual host helpers against a disposable UART/command boundary."""
+from pathlib import Path
+import sys
+sys.dont_write_bytecode=True
+import base64,contextlib,hashlib,importlib.util,io,json,os,stat,subprocess,sys,tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+A=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(A/'tools'))
+HOST=Path(os.environ.get('SHIBA_BACKUP_HOST_SOURCE',str(A/'tools/shiba_ufs_backup_host.py')))
+sys.path.insert(0,str(HOST.parent))
+spec=importlib.util.spec_from_file_location('host',HOST);h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
+blob=b'\0\0\0\x0bssh-ed25519\0\0\0\x20'+b'X'*32
+key='ssh-ed25519 '+base64.b64encode(blob).decode()
+banner='Linux version 7.3.0-rc7-shiba-ufsro3 (fixture)\n'
+init='SHIBA_MAINLINE_INIT_REACHED trial=mainline-ufs-read-only-71 release=7.3.0-rc7-shiba-ufsro3\n'
+record='SHIBA_DEBUG_SSH_HOST_KEY trial=mainline-ufs-read-only-71 key='+key+' root@fixture\n'
+assert h.uart_host_key((banner+init+record).encode())==key
+assert h.uart_host_key((banner+init+record+record.rstrip('\n')).encode()) is None
+assert h.uart_host_key((banner+init+record).replace('\n','\r\n').encode())==key
+for raw in [init+record,banner+init+record.rstrip('\n'),banner+init+'Linux version stock\n'+record]:
+ assert h.uart_host_key(raw.encode()) is None,raw
+for raw in [(banner+init+record).replace('trial=mainline-ufs-read-only-71','trial=wrong'),banner+init+init+record,banner+init+'garbage'+record,banner+init+record+record,banner+record+init,(banner+init+record).replace('ssh-ed25519 ','ssh-rsa '),(banner+init+record).replace(' root@fixture','\vroot@fixture'),(banner+init+record).replace(key,'ssh-ed25519 !!!!')]:
+ try:h.uart_host_key(raw.encode())
+ except (RuntimeError,ValueError):pass
+ else:raise AssertionError('Malformed/ambiguous key accepted')
+cases=[]
+with tempfile.TemporaryDirectory(prefix='shiba-host-ssh-') as td:
+ root=Path(td);device=root/'device';device.mkdir();other_device=root/'other-device';other_device.mkdir()
+ for kind in ['success','rename-before-address','rename-after-address','renamed-applied-timeout','different-device','different-ifindex','applied-timeout','ssh-failure','cleanup-failure','expired-command','diagnostics-failure','no-uart-key','backup-failure','backup-rejected','duplicate-attempt']:
+  folder=root/kind;folder.mkdir();body=b'fixtureimage';digest=hashlib.sha256(body).hexdigest()
+  iface=folder/'net/shiba';iface.mkdir(parents=True);(iface/'device').symlink_to(device);(iface/'ifindex').write_text('42');current=[iface]
+  def rename():
+   dest=current[0].with_name('renamed');current[0].rename(dest);current[0]=dest
+  for name,value in {'manifest.json':dict(candidate_sha256=digest,trial='mainline-ufs-read-only-71',kernel_release='7.3.0-rc7-shiba-ufsro3'),'approval.json':dict(approved_by_owner=True,candidate_sha256=digest),'boot-attempt.json':dict(candidate_sha256=digest,host_monotonic=0)}.items():(folder/name).write_text(json.dumps(value))
+  (folder/'boot-mainline.img').write_bytes(body)
+  (folder/'uart-screen.private.log').write_text(banner+init+(record if kind!='no-uart-key' else ''))
+  if kind=='duplicate-attempt':(folder/'host-traffic-attempt.json').write_text('{}')
+  clock=[0.];active=[];calls=[];backup_calls=[]
+  def sleep(seconds):clock[0]+=seconds
+  def run(argv,**kw):
+   assert argv[:2]==['rtk','proxy'];args=argv[2:];calls.append(args)
+   out='';code=0
+   if args[:3]==['ip','-j','address']:
+    out=json.dumps([dict(ifindex=42,flags=['UP'],addr_info=[])])
+    if kind=='rename-before-address':rename()
+    elif kind=='different-device':(iface/'device').unlink();(iface/'device').symlink_to(other_device)
+    elif kind=='different-ifindex':(iface/'ifindex').write_text('43')
+   elif args[:4]==['sudo','-n','ip','address']:
+    assert args[-1]==current[0].name,('stale interface name',kind,args,current[0].name)
+    if args[4]=='add':
+     active.append('172.16.88.1/30')
+     if kind in ('rename-after-address','renamed-applied-timeout'):rename()
+     if kind=='renamed-applied-timeout':raise subprocess.TimeoutExpired(argv,kw['timeout'])
+     if kind=='applied-timeout':raise subprocess.TimeoutExpired(argv,kw['timeout'])
+    elif args[4]=='del':
+     if kind=='cleanup-failure':code=1
+     else:active.clear()
+    else:raise AssertionError(args)
+   elif args[0]=='ping':out='3 packets transmitted, 3 received, 0% packet loss'
+   elif args[0]=='curl':out='SHIBA_RNDIS_PROOF trial=mainline-ufs-read-only-71 release=7.3.0-rc7-shiba-ufsro3\n'
+   elif args[0]=='ssh':
+    assert 'StrictHostKeyChecking=yes' in args and 'ForwardAgent=no' in args and 'ClearAllForwardings=yes' in args
+    assert (folder/'ssh-known_hosts').read_text()=='shiba-ufs-read-only-71 '+key+'\n'
+    if kind=='expired-command':clock[0]+=130
+    if kind=='ssh-failure':code=255
+    elif '-tt' in args:
+     assert stat.S_ISFIFO(os.fstat(kw['stdin']).st_mode);out='SHIBA_PTY_PROOF'
+    elif 'SHIBA_SSH_PROOF' in args[-1]:out='SHIBA_SSH_PROOF trial=mainline-ufs-read-only-71 release=7.3.0-rc7-shiba-ufsro3\n'
+    else:
+     out='process diagnostics fixture'
+     if kind=='diagnostics-failure':code=1
+   else:raise AssertionError(args)
+   return SimpleNamespace(returncode=code,stdout=out,stderr='')
+  def backup(artifacts,make_ssh,still_same,deadline):
+   backup_calls.append(artifacts)
+   assert active==['172.16.88.1/30'] and still_same() and deadline==120
+   assert 'StrictHostKeyChecking=yes' in make_ssh('fixture-command')
+   if kind=='backup-failure':raise RuntimeError('fixture backup failure')
+   return dict(accepted=kind!='backup-rejected',fixture=True)
+  with patch.object(h,'process_run',lambda argv,**kwargs:run(['rtk','proxy',*argv],**kwargs),create=True),patch.object(h,'perform_backup',backup,create=True),patch.object(h,'find_interface',lambda:current[0]),patch.object(h.subprocess,'run',run),patch.object(h.time,'sleep',sleep),patch.object(h.time,'monotonic',lambda:clock[0]),patch.object(sys,'argv',[str(HOST),str(folder)]),contextlib.redirect_stdout(io.StringIO()):
+   if kind=='duplicate-attempt':
+    try:h.main()
+    except FileExistsError:pass
+    else:raise AssertionError('Duplicate attempt accepted')
+    assert not calls
+   else:
+    code=h.main();result=json.loads((folder/'host-traffic-result.json').read_text())
+    success=kind in ('success','rename-before-address','rename-after-address')
+    assert (code==0)==success and result['accepted']==success,(kind,result)
+    assert not active or kind=='cleanup-failure',kind
+    if success:
+     assert len([x for x in calls if x[0]=='ssh'])==5
+     assert len(backup_calls)==1 and result['backup']['accepted'],('Backup hook not required for acceptance',kind,result)
+    if kind in ('backup-failure','backup-rejected'):assert len(backup_calls)==1
+    if kind in ('different-device','different-ifindex'):assert not result['network_writes']
+  cases.append(kind)
+print(json.dumps({'key_parser_controls':14,'host_main_cases':cases,'host_sha256':hashlib.sha256(HOST.read_bytes()).hexdigest(),'scope':'Actual host main and key parser; UART/USB identity/time/command boundaries modeled, no host or phone mutations'}))

@@ -1,14 +1,14 @@
 # Shiba UFS bring-up
 
 Goal: UFS reads and bounded writes, then an encrypted Mobile NixOS root.
-The working baseline is stage68: RAM boot, RNDIS, authenticated SSH and PTY,
-followed by a verified return to GrapheneOS B. Stage69 booted with that RAM setup but found zero disks: its dynamic OF
-parent bus was created before normal population and its children were
-skipped. Its profile also omitted the exact Zuma GPIO provider.
-[Stage70](ufs-read-only-stage70.md) corrects both prerequisites; UFS read/write
-hardware acceptance is still pending.
+Stage71 qualified a HS-G4 two-lane link, four 4096-byte-block LUNs,
+all 62 Android partition associations and two matching direct 64 KiB reads.
+RNDIS, authenticated SSH and PTY passed; GrapheneOS B returned unchanged.
+See [the hardware result](ufs-read-only-stage71.md). Writes remain unqualified.
+[Stage72](ufs-boot-a-backup-stage72.md) saves all 64 MiB of inactive `boot_a` off-device before
+a separately approved bounded write/flush/read/restore test.
 
-## First reads: stage69 result and stage70 correction
+## Read path and inherited firmware state
 
 The candidate adds the Tensor G4 host/PHY calibration used by the Husky port.
 Its source is pinned at
