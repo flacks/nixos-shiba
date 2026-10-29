@@ -88,9 +88,35 @@ IFS=: read -r major minor <"$part/dev"
 devt=$(bb printf '%x:%x' "$major" "$minor")
 test "$devt" = 8:d
 test "$(bb stat -c %t:%T "/dev/$boot")" = "$devt"
-swap_rows=0
-while IFS= read -r row; do swap_rows=$((swap_rows + 1)); done </proc/swaps
-test "$swap_rows" = 1
+# CONFIG_SWAP=n omits /proc/swaps entirely. Prove the running kernel's
+# configuration instead of interpreting an unavailable table as empty.
+bb zcat /proc/config.gz >/run/ufs-prefix/kernel.config
+swap_symbols=0
+swap_enabled=invalid
+while IFS= read -r setting; do
+    case "$setting" in
+        'CONFIG_SWAP=y') swap_symbols=$((swap_symbols + 1)); swap_enabled=yes ;;
+        '# CONFIG_SWAP is not set') swap_symbols=$((swap_symbols + 1)); swap_enabled=no ;;
+        CONFIG_SWAP=*) exit 1 ;;
+    esac
+done </run/ufs-prefix/kernel.config
+test "$swap_symbols" = 1
+if [ "$swap_enabled" = no ]; then
+    test ! -e /proc/swaps
+else
+    swap_rows=0
+    while read -r filename type size used priority extra; do
+        swap_rows=$((swap_rows + 1))
+        test "$swap_rows" = 1
+        test "$filename" = Filename
+        test "$type" = Type
+        test "$size" = Size
+        test "$used" = Used
+        test "$priority" = Priority
+        test -z "$extra"
+    done </proc/swaps
+    test "$swap_rows" = 1
+fi
 while read -r source mountpoint type rest; do
     case "$type" in rootfs|tmpfs|devtmpfs|proc|sysfs|devpts|configfs) ;; *) exit 1 ;; esac
 done </proc/mounts

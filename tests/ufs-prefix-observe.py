@@ -82,6 +82,13 @@ with tempfile.TemporaryDirectory(prefix='shiba-prefix-receipt-') as tmp:
         return [sys.executable,'-c','import sys;sys.stdout.write(sys.argv[1])',encode(rows)]
     result=m.collect(artifact,command,lambda:True,time.monotonic()+5)
     assert result['accepted'] and len(calls)==1
+    observation=artifact/'ufs-prefix-read.private.json'
+    assert observation.exists(), 'Keep the raw read result independently of transaction acceptance'
+    saved=json.loads(observation.read_text())
+    assert saved['kind']=='unvalidated-ssh-read' and saved['exit_code']==0
+    assert saved['stdout']==encode(rows) and saved['stderr']==''
+    assert observation.stat().st_mode & 0o777 == 0o600
+    observation.unlink()
     assert calls[0]=='cat /run/ufs-prefix/result.json /run/ufs-prefix/transaction.jsonl'
     assert json.loads((artifact/'ufs-prefix-result.json').read_text())==result
     assert (artifact/'ufs-prefix-result.json').stat().st_mode & 0o777 == 0o600
@@ -97,6 +104,8 @@ with tempfile.TemporaryDirectory(prefix='shiba-prefix-receipt-') as tmp:
     except ValueError:cases+=1
     else:raise AssertionError('Failed restoration accepted by collector')
     assert not (artifact/'ufs-prefix-result.json').exists()
+    assert json.loads(observation.read_text())['stdout']==encode(failed)
+    observation.unlink()
     checks=[0]
     def changed_after_ssh():
         checks[0]+=1
@@ -105,6 +114,7 @@ with tempfile.TemporaryDirectory(prefix='shiba-prefix-receipt-') as tmp:
     except ValueError:cases+=1
     else:raise AssertionError('Interface change after SSH accepted')
     assert not (artifact/'ufs-prefix-result.json').exists()
+    observation.unlink()
     clock=[0.]
     original_observe=m.observe
     def late_observe(raw):
@@ -115,5 +125,22 @@ with tempfile.TemporaryDirectory(prefix='shiba-prefix-receipt-') as tmp:
         try:m.collect(artifact,command,lambda:True,10.)
         except ValueError:cases+=1
         else:raise AssertionError('UART completion after deadline accepted')
+    assert not (artifact/'ufs-prefix-result.json').exists()
+with tempfile.TemporaryDirectory(prefix='shiba-prefix-failed-read-') as tmp:
+    artifact=Path(tmp)
+    aborted=dict(trial=trial,before_exit=1,transaction_exit=-1,after_exit=-1,accepted=False)
+    partial=encode([aborted])
+    error='cat: /run/ufs-prefix/transaction.jsonl: No such file or directory\n'
+    def incomplete_command(remote):
+        return [sys.executable,'-c','import sys;sys.stdout.write(sys.argv[1]);sys.stderr.write(sys.argv[2]);sys.exit(1)',partial,error]
+    try:m.collect(artifact,incomplete_command,lambda:True,time.monotonic()+5)
+    except ValueError:cases+=1
+    else:raise AssertionError('Preflight-aborted transaction accepted')
+    observation=artifact/'ufs-prefix-read.private.json'
+    assert observation.exists(), 'Preserve partial worker result and missing-transaction error'
+    saved=json.loads(observation.read_text())
+    assert saved['exit_code']==1 and saved['stdout']==partial and saved['stderr']==error
+    assert saved['kind']=='unvalidated-ssh-read'
+    assert observation.stat().st_mode & 0o777 == 0o600
     assert not (artifact/'ufs-prefix-result.json').exists()
 print(json.dumps(dict(cases=cases, complete_command_receipt=True, UART_and_SSH_agree=True, no_hardware=True)))
