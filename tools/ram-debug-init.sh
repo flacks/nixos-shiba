@@ -47,7 +47,7 @@ probe_pid=
 trial=${SHIBA_DEBUG_TRIAL:-mainline-ram-debug-68}
 case "$trial" in
     mainline-ram-debug-68) usb_serial=shiba-debug68 ;;
-    mainline-ufs-read-only-70) usb_serial=shiba-ufs70 ;;
+    mainline-ufs-read-only-71) usb_serial=shiba-ufs71 ;;
     *) trial=invalid; usb_serial=shiba-invalid ;;
 esac
 export SHIBA_DEBUG_TRIAL=$trial
@@ -90,7 +90,7 @@ else
     emit "SHIBA_RNDIS_ERROR trial=$trial phase=configfs"
 fi
 
-if [ "$trial" = mainline-ufs-read-only-70 ] && [ -x /libexec/ufs-read-only-probe.sh ]; then
+if [ "$trial" = mainline-ufs-read-only-71 ] && [ -x /libexec/ufs-read-only-probe.sh ]; then
     bb timeout -s KILL 40 /bin/sh /libexec/ufs-read-only-probe.sh >/run/ufs-probe.log 2>&1 &
     emit "SHIBA_UFS_PROBE_STARTED trial=$trial pid=$!"
 fi

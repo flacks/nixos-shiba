@@ -1,9 +1,10 @@
-# Stage70: corrected UFS candidate, hardware pending
+# Stage70: pinctrl/VCC bind; UFS fixed-clock names collide
 
 Stage69 proved RAM SSH still works, but UFS found zero disks. The
 [stage69 record](ufs-read-only-stage69.md) traces this to OF population
 ordering and a missing Zuma pinctrl prerequisite. Stage70 fixes those
-concrete defects; it has not been booted on the Pixel.
+concrete defects. One approved RAM boot reached init and authenticated SSH
+diagnostics, but UFS again found zero disks; neither direct read ran.
 
 - Kernel source: `8a1e20dcad48a3efaef714d00c9ecc2032e1585c`, private
   `jean/linux-shiba`, branch `shiba/bringup`.
@@ -46,17 +47,33 @@ also record filtered kernel logs and UFS/pinctrl/regulator driver/supplier
 state, so the next probe failure has useful binding evidence. Required
 command failures remain terminal; six actual-shell controls cover that.
 
-Stage69's GrapheneOS B return is now verified, with its expected build and
-firmware unchanged. Fresh read-only Android checks also passed for stage70.
 The final plan SHA256 is
 `4bed9269646edfeb56d653b17ae79bccd406845392e867c8bb08d4517082719e`;
-preparation froze the image/evidence bindings without rebooting the phone.
+its one entry and RAM boot are consumed. The entry command timed out, but
+Fastboot/UART proved delivery without repeating it.
 
-Next: final frozen-plan review and one newly approved stage70 RAM boot.
-Keep both jig cables attached. Once evidence is saved,
-physical Fastboot/Start may return promptly; there is no need to repeat
-stage69's ten-minute watchdog observation. The unchanged600s feed cutoff
-and900s UART bound remain the fallback. No stage70 approval exists yet.
+Live pinctrl controllers and the fixed VCC regulator now bind. The reference
+clock binds, while core and UniPro clocks fail with `-EEXIST`. Dynamic OF
+attachment gives each node the cached name `<NULL>`; without explicit
+`clock-output-names`, all three request that CCF name. The minimal fix in
+kernel `ccb83bec297e387045e406aa5ef9bd1aacaa1e10` gives them distinct names,
+preserving rates and wiring. Actual OF attach and fixed-clock setup reproduce
+the collision; the corrected adapter passes with three providers under UBSan.
+Independent review found no blocking issue. This still needs a new hardware trial.
+
+The standard host test stopped before any mutation when udev renamed `usb0`.
+One later UART-key-pinned SSH diagnostic on the same ifindex/USB path passed
+at boot+116.17–116.55s, inside the 120s window. Its temporary address was removed
+and independently verified absent. The next host helper follows an alias
+rename while retaining endpoint identity checks. Its diagnostic also prints
+OF paths and modaliases: the old name filter omitted the PHY and cannot
+establish whether `13200000.ufs` is the original or replacement host.
+
+GrapheneOS B returned and was verified at 2026-10-29T14:05:48Z with expected
+build/firmware unchanged. Capture closed cleanly: 1,609,285 bytes, zero serial
+writes/errors, 118 feeds ending at 600608ms and heartbeats through 678.61s.
+The feed cutoff is not a reset timestamp. Keep both jig cables attached.
+See [stage71](ufs-read-only-stage71.md) for the corrected clock candidate.
 
 Then use measured native geometry to select and back up an exact test
 extent before the separately approved write/read/restore trial. The goal

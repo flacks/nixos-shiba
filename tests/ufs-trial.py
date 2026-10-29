@@ -10,7 +10,7 @@ selector = re.search(r'^case "\$trial" in\n.*?^esac$', source, re.M | re.S).grou
 dispatch = re.search(r'^if \[ "\$trial" = mainline-ufs-read-only-\d+ \].*?^fi$', source, re.M | re.S).group()
 for trial, serial, worker in [
     ('mainline-ram-debug-68', 'shiba-debug68', False),
-    ('mainline-ufs-read-only-70', 'shiba-ufs70', True),
+    ('mainline-ufs-read-only-71', 'shiba-ufs71', True),
     ('unknown', 'shiba-invalid', False),
 ]:
     with tempfile.TemporaryDirectory(prefix='shiba-trial-') as tmp:
@@ -34,4 +34,4 @@ emit() { printf '%s\\n' "$*" >>"$SHIBA_TEST_EVENTS"; }
         if worker:
             assert (root / 'calls').read_text().strip() == 'timeout -s KILL 40 /bin/sh ' + str(probe)
             assert (root / 'events').read_text().startswith('SHIBA_UFS_PROBE_STARTED trial=' + trial + ' pid=')
-print('trial dispatch: default68, UFS70, invalid; actual shell selector and worker trigger passed')
+print('trial dispatch: default68, UFS71, invalid; actual shell selector and worker trigger passed')
