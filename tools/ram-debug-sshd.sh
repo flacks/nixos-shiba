@@ -6,6 +6,10 @@ export PATH=/bin
 bb() { /bin/busybox "$@"; }
 emit() { echo "<6>$*" >/dev/kmsg; }
 trial=${SHIBA_DEBUG_TRIAL:-mainline-ram-debug-68}
+if [ "$trial" = mainline-ufs-bounded-write-73 ]; then
+    emit "SHIBA_DEBUG_SSH trial=$trial phase=waiting-for-local-writer"
+    while [ ! -f /run/ufs-prefix/result.json ]; do bb sleep 1; done
+fi
 test -s /etc/shiba/authorized_keys
 bb mkdir -p /run/ssh /root/.ssh
 bb chmod 0700 /run/ssh /root /root/.ssh

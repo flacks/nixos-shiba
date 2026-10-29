@@ -64,6 +64,10 @@ and verify restoration. Preserve the original off-device backup. This needs
 its own concrete artifact/range approval. No GPT or userdata layout change
 belongs in the first R/W test.
 
+[Stage73](ufs-prefix-stage73.md) implements the opt-in bounded command policy,
+single local write/restore worker, fresh full-backup gates and delayed SSH.
+Its native/software checks do not yet qualify a phone write.
+
 Then qualify repeated I/O and error recovery, native block geometry and the
 Android16/32GiB userdata/Linux split. Only afterward prepare LUKS2/ext4 and
 Mobile NixOS stage1/stage2. Headless passphrase unlock needs its own work;
