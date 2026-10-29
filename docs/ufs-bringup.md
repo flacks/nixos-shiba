@@ -5,7 +5,8 @@ Stage71 qualified a HS-G4 two-lane link, four 4096-byte-block LUNs,
 all 62 Android partition associations and two matching direct 64 KiB reads.
 RNDIS, authenticated SSH and PTY passed; GrapheneOS B returned unchanged.
 See [the hardware result](ufs-read-only-stage71.md). Writes remain unqualified.
-[Stage72](ufs-boot-a-backup-stage72.md) saves all 64 MiB of inactive `boot_a` off-device before
+[Stage72](ufs-boot-a-backup-stage72.md) saved and independently verified all
+64 MiB of inactive `boot_a` off-device before
 a separately approved bounded write/flush/read/restore test.
 
 ## Read path and inherited firmware state

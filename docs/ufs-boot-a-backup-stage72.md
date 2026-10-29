@@ -36,8 +36,8 @@ backup does not grant permission to write.
 Software checks cover the actual shell on disposable files and exact packed
 ARM BusyBox on native Pyrocene, receiver durability/failure boundaries and
 the actual host-main backup/cleanup integration. Sysfs/block type/SSH are
-modeled in those checks. Hardware backup acceptance remains pending a fresh
-owner-approved RAM boot. Keep both jig cables attached; return by physical
+modeled in those checks. The owner-approved hardware run passed on 2026-10-29; GrapheneOS B returned
+with the expected build, bootloader and radio unchanged at 15:52:49 UTC. Keep both jig cables attached; return by physical
 Fastboot/Start, then verify GrapheneOS B. No slot/GPT/userdata/firmware/modem/
 eUICC change belongs in this run.
 
@@ -47,3 +47,25 @@ candidate for native interval `[153478,153494)`, with a deterministic64KiB
 pattern, explicit checked whole-LUN flush, direct readback, restore and full
 partition hash. Its own artifact/range approval is required. Direct readback
 will not establish power-loss durability.
+
+## Hardware result
+
+One RAM boot of the unchanged image completed the accepted host/backup test
+33.588 seconds after submission. Both direct full64MiB reads agreed. Full
+backup SHA256: `1a875b0a3f9ea933dc1353c13efc2221fcdde81111f595d158acea6b846de478`.
+Original64KiB prefix: `a88740793ccebd73dff50242a40a190302a5089c382dc5cac2108139b45acc55`.
+Independent host reopen/hash and prefix comparison passed. All62 Android
+partition associations and all66 UART/SSH sizes agree; four native4096-byte
+LUNs remain RO. Standard network/SSH/PTY and temporary address cleanup passed.
+
+Independent backup review found no blocking issue. UART captured1,455,001
+bytes with zero serial writes or reader errors, then stopped after B return;
+reader PID is absent. The one-entry/one-boot approval is consumed. No target
+data writes, persistent installation or encryption is qualified by this run.
+
+The next raw-SCSI write experiment can retain block RO using O_RDONLY and
+CAP_SYS_RAWIO. It must budget actual command redispatch and wait for command
+retirement before restore: SG_IO allowed=0 still permits DID_REQUEUE, its
+timeout is at least7 seconds, and completion/EH wait is uninterruptible. A
+network timeout cannot authorize concurrent restoration. See the source audit
+in the stage72 artifacts before implementing the bounded candidate.
