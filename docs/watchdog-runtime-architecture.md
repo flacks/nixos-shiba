@@ -70,9 +70,14 @@ properties, including the root compatibility used by the Shiba guards.
 | Vendor extra | enable-cl0-fiq | use_multistage_wdt |
 
 Both clocks reference `/clock-controller@26040000`, compatible
-`samsung,zuma-clock`, one clock argument. The current source has no driver
-matching that provider. Existing Shiba PERIC1/APM/HSI0 clock bridges cover other
-specific consumers; they are not the stock global CAL clock provider. The saved
+`samsung,zuma-clock`, one clock argument. The existing
+`clk-shiba-peric1.c` driver binds that node as `shiba-peric1-inherited` but serves
+only USI11 IDs0x585/0x57c. The actual lookup rejects watchdog IDs1/1253/1254 with
+ENOENT; seven host UBSan controls cover those rejections, both existing clocks
+and malformed argument counts. Its TOP MMIO claim and OF provider must be
+coordinated when extending clock support; a second driver/provider cannot simply
+claim the same node. Existing APM/HSI0 bridges also cover specific consumers,
+rather than implementing the complete stock CAL clock provider. The saved
 DTBs do not publish its rate as a fixed `clock-frequency`. The probe05 two-sample
 counter estimate is explicitly conditional; do not use it as a qualified source
 frequency or advertise a timeout from it.
@@ -160,6 +165,7 @@ Artifacts and reproducible read-only probes:
   source-identities.json
   decode-stock-watchdogs.py -> stock-watchdog-topology.json
   probe-policy-dependencies.py -> policy-dependencies.json
+  clock-provider-lookup.c -> clock-provider-lookup.json
 ```
 
 The Kconfig probe uses the pinned x86 Python/kconfiglib environment and models
