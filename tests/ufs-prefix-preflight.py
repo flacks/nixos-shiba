@@ -31,7 +31,7 @@ cases = ("before", "after", "writable", "duplicate-label", "wrong-size", "wrong-
 if normal_block:
     cases += ("lun0-readonly", "part-readonly", "wrong-root", "wrong-compatible",
               "policy-missing", "policy-disabled", "policy-duplicate", "policy-raw", "policy-ro",
-              "policy-raw-absent", "policy-raw-duplicate")
+              "policy-raw-absent", "policy-raw-duplicate", "diagnostic-output-closed")
 success_cases = {"before", "after", "swap-disabled", "policy-raw-absent"}
 for case in cases:
     with tempfile.TemporaryDirectory(prefix="shiba-prefix-gate-", dir=os.environ.get("SHIBA_BACKUP_TEST_TMPDIR")) as tmp:
@@ -126,6 +126,7 @@ for case in cases:
         wrapper = '''bb() {
     if [ "$1" = sleep ]; then return 0; fi
     if [ "$1" = uname ]; then printf 'RELEASE\\n'; return; fi
+    if [ "$1" = zcat ] && [ "$CASE" = diagnostic-output-closed ]; then return 37; fi
     if [ "$1" = stat ] && [ "$3" = '%t:%T' ]; then
         case "$4" in *sda13) printf 'PARTDEVT\\n';; *sda) printf '8:0\\n';; *) exit 92;; esac
         return
@@ -134,14 +135,32 @@ for case in cases:
     BB "$@"
 }'''.replace("RELEASE", release).replace("PARTDEVT", "8:e" if case == "wrong-devt" else "8:d").replace("READLOG", str(p / "reads")).replace('BB "$@"', bb + ' "$@"')
         code = code.replace('bb() { /bin/busybox "$@"; }', wrapper)
+        if case == "diagnostic-output-closed":
+            code = "exec 1>&-\n" + code
         mode = "after" if case == "after" else "before"
-        result = subprocess.run(([busybox, "sh"] if busybox else ["sh"]) + ["-c", code, "gate", mode], capture_output=True, text=True, timeout=15, env={**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"], "SHIBA_DEBUG_TRIAL": trial})
+        result = subprocess.run(([busybox, "sh"] if busybox else ["sh"]) + ["-c", code, "gate", mode], capture_output=True, text=True, timeout=15, env={**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"], "SHIBA_DEBUG_TRIAL": trial, "CASE": case})
         reads = (p / "reads").read_text().splitlines() if (p / "reads").exists() else []
         if case in success_cases:
             assert result.returncode == 0 and f"{marker} phase={mode}" in result.stdout, (case, result.stderr, result.stdout)
             assert len(reads) == 1 and "iflag=direct" in reads[0]
         else:
             assert result.returncode != 0 and marker not in result.stdout, (case, result.stdout, result.stderr)
+        if normal_block:
+            failures = [line for line in result.stdout.splitlines()
+                        if line.startswith("SHIBA_UFS_BLOCK_PREFLIGHT ")]
+            if case in success_cases:
+                assert not failures, (case, failures)
+            elif case == "diagnostic-output-closed":
+                assert result.returncode == 37 and not failures, (case, result.returncode, result.stderr)
+            else:
+                assert len(failures) == 1, (case, "silent or duplicate failure", result.stdout, result.stderr)
+                fields = dict(field.split("=", 1) for field in failures[0].split()[1:])
+                assert fields["phase"] == mode and int(fields["exit"]) == result.returncode, (case, fields)
+                assert fields["gate"] and not any(c.isspace() for c in fields["gate"]), (case, fields)
+                expected_gate = {"wrong-root": "root-compatible", "wrong-compatible": "controller-compatible",
+                                 "wrong-driver": "controller-driver"}.get(case)
+                if expected_gate:
+                    assert fields["gate"] == expected_gate, (case, fields)
         if case not in success_cases | {"stale-full", "short-read"}: assert not reads, (case, reads)
         results.append(dict(case=case, exit=result.returncode, direct_full_reads=len(reads)))
 print(json.dumps(dict(cases=results, busybox=busybox, scope="actual shell/direct file reads; sysfs, block type, devt and immutable hashes modeled"), indent=2))

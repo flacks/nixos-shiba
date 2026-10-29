@@ -72,12 +72,30 @@ was substituted in the reviewed template. Never rerun the consumed preparer or
 modify bound files. The original owner keys, accepted full/prefix backups and
 stock DTB bundle were independently checked.
 
-Fresh read-only Android preparation matches GrapheneOS B/build2026102101 and
-expected firmware. No75approval, entry, RAM boot, UART reader or temporary host
-address exists. Fresh owner readiness/approval must cover this exact image and
-the ordinary-block write envelope: two pwrite calls inside the fixed64KiB prefix,
-up to128native-block write admissions/512KiB queued payload in that same extent,
-and at most8whole-LUN flush admissions. All prior boot approvals are consumed.
+Stage75 was approved and RAM-booted once at 21:13Z on 2026-10-29. The running
+kernel matched the frozen candidate. Its read-only before preflight returned 1;
+the terminal worker record has transaction=-1 and after=-1, with no writer-begin
+or writer-return marker. The producer never launched, so this trial attempted
+no target data write. Ordinary block writes remain unqualified.
+
+The same boot passed three ICMP exchanges, the exact HTTP proof, three separate
+SSH commands and PTY. Independent inventory matched four LUNs and all 62 Android
+partitions with the intended RO layout. Two direct 64 KiB boot_b reads agreed.
+The observer correctly rejected the write milestone because no transaction
+receipt existed. It removed its owned host address successfully; a separate
+readback found no remaining 172.16.88.1 address.
+
+The exact failed assertion remains unknown: preflight uses silent shell tests,
+and its before.log was empty. Supplemental read-only SSH diagnostics were not
+attempted because the original 120-second host window had expired. Root compatible
+string-list equality is a hypothesis, not a demonstrated cause. Preserve the
+failed trial; never replay its consumed entry, RAM boot, worker, host test or
+one-use preparer. Owner physical Fastboot/Start recovery with the jig attached completed.
+GrapheneOS B was independently verified at 21:26:51Z: sys.boot_completed=1,
+build2026102101 and the expected bootloader/radio. All capture/host sessions are
+terminal, the UART collector wrote zero serial bytes and host address cleanup
+is verified. A read of the stock root compatible property was denied by SELinux;
+no property value was captured.
 
 Qualification fixes: actual Kconfig omits the unavailable raw-only option when
 RO is disabled; preflight accepts absence or one unset line while rejecting
@@ -97,3 +115,13 @@ allocation remain later work. The compressed initrd leaves835879bytes before
 the stock DTB load address, so encrypted userspace needs deliberate closure
 sizing. Flush/readback is not power-loss testing. Reuse Instantnoodle generic
 LUKS/backingmount/fallback/SSH contracts without Qualcomm QSEE defaults.
+
+Read-only failure observability is being qualified separately in
+`tools/ufs-block-preflight.sh`: a failed gate reports phase, bounded gate name
+and its original exit status. Successful preflights emit no new record. The
+43-case model caught both the old silent failure and diagnostic-write error
+status replacement before their fixes. Host and actual native ARM BusyBox runs
+pass all43 cases, including original exit37 with closed stdout; cleanup0. This changes diagnostics only; the root-compatible assertion
+and every data-admission condition remain in place. The changed script has not
+run on the Pixel. See ../artifacts/ufs-block-preflight-diagnostics for qualification
+and the consumed75closeout.json for hardware evidence.
