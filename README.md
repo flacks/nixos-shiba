@@ -250,3 +250,9 @@ baseline unchanged. Production kernel inputs are unchanged.
 [Stage68](docs/ram-debug-ssh.md) verifies RAM-only authenticated SSH, repeated
 commands and a live PTY on Shiba. PID1 heartbeats continue through136seconds;
 GrapheneOS B return is verified. A longer debug window and read-only UFS are next.
+
+The [bounded ordinary-block policy](docs/ufs-block-policy.md) prepares the next
+source boundary after the raw UFS prefix experiment. It keeps the RAM handoff
+under an explicit access policy and restricts normal writes to the backed-up
+64 KiB boot_a prefix, with reserved restore/flush budgets. Host source checks
+pass; native compilation and an approved phone trial remain separate.

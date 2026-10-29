@@ -78,5 +78,5 @@ assert queue.index("shiba_ufs_scsi_read_allowed(") < queue.index("ufshcd_hold(hb
 assert queue.index("scsi_build_sense(") < queue.index("ufshcd_map_sg(")
 sd = (root / "drivers/scsi/sd.c").read_text()
 wp = sd[sd.index("sd_read_write_protect_flag("):sd.index("static void\nsd_read_cache_type(")]
-assert wp.index("shiba_ufs_read_only_active()") < wp.index("set_disk_ro(sdkp->disk, 0)")
+assert wp.index("shiba_ufs_data_guard_active()") < wp.index("set_disk_ro(sdkp->disk, 0)")
 print(json.dumps({"cases": cases, "boundary": "actual compiled C predicate; callers statically checked; no hardware"}))
