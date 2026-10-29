@@ -1,3 +1,4 @@
 /result*
 /.direnv/
 /.worktrees/
+/tools/__pycache__/

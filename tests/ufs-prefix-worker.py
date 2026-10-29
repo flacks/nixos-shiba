@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-path = Path(__file__).resolve().parents[1] / "tools/ufs-prefix-worker.sh"
+path = Path(os.environ.get("SHIBA_PREFIX_WORKER_SOURCE", str(Path(__file__).resolve().parents[1] / "tools/ufs-prefix-worker.sh")))
 assert path.exists(), "Missing PID1-owned prefix restoration supervisor"
 source = path.read_text()
 busybox = os.environ.get("SHIBA_BACKUP_BUSYBOX")
