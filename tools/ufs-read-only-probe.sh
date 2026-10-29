@@ -6,7 +6,7 @@ export PATH=/bin
 bb() { /bin/busybox "$@"; }
 emit() { echo "<6>$*" >/dev/kmsg; }
 trial=${SHIBA_DEBUG_TRIAL:-mainline-ufs-read-only-71}
-case "$trial" in mainline-ufs-read-only-71|mainline-ufs-bounded-write-73) ;; *) exit 1 ;; esac
+case "$trial" in mainline-ufs-read-only-71|mainline-ufs-bounded-write-73|mainline-ufs-block-write-75) ;; *) exit 1 ;; esac
 attempt=0
 while [ "$attempt" -lt 30 ]; do
     disks=0
@@ -46,7 +46,11 @@ for path in /sys/class/block/sd*; do
     # Labels are untrusted GPT bytes; never place arbitrary bytes in the log.
     case "$partname" in *[!a-zA-Z0-9_.-]*|'') partname=invalid; bad=1 ;; esac
     emit "SHIBA_UFS_BLOCK trial=$trial name=${path##*/} ro=$ro start512=$start size512=$size partname=$partname"
-    [ "$ro" = 1 ] || bad=1
+    expected_ro=1
+    if [ "$trial" = mainline-ufs-block-write-75 ]; then
+        case "${path##*/}" in sda|sda[0-9]*) expected_ro=0 ;; esac
+    fi
+    [ "$ro" = "$expected_ro" ] || bad=1
 done
 emit "SHIBA_UFS_INVENTORY_END trial=$trial bad=$bad"
 if [ "$bad" -ne 0 ] || [ "$disks" -ne 4 ] || [ "$boot_count" -ne 1 ]; then

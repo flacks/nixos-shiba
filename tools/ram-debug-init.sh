@@ -49,6 +49,7 @@ case "$trial" in
     mainline-ram-debug-68) usb_serial=shiba-debug68 ;;
     mainline-ufs-read-only-71) usb_serial=shiba-ufs71 ;;
     mainline-ufs-bounded-write-73) usb_serial=shiba-ufs73 ;;
+    mainline-ufs-block-write-75) usb_serial=shiba-ufs75 ;;
     *) trial=invalid; usb_serial=shiba-invalid ;;
 esac
 export SHIBA_DEBUG_TRIAL=$trial
@@ -60,6 +61,11 @@ printf 'SHIBA_RNDIS_PROOF trial=%s release=%s\n' "$trial" "$(bb uname -r)" >/run
 if [ "$trial" = mainline-ufs-bounded-write-73 ]; then
     /bin/sh /libexec/ufs-prefix-worker.sh >/run/ufs-prefix-worker.log 2>&1 &
     emit "SHIBA_UFS_PREFIX_SUPERVISOR trial=$trial pid=$!"
+fi
+
+if [ "$trial" = mainline-ufs-block-write-75 ]; then
+    /bin/sh /libexec/ufs-block-worker.sh >/run/ufs-block-worker.log 2>&1 &
+    emit "SHIBA_UFS_BLOCK_SUPERVISOR trial=$trial pid=$!"
 fi
 
 if bb mount -t configfs configfs /sys/kernel/config; then
@@ -103,6 +109,15 @@ fi
 
 if [ "$trial" = mainline-ufs-bounded-write-73 ] && [ -x /libexec/ufs-read-only-probe.sh ]; then
     bb timeout -s KILL 40 /bin/sh /libexec/ufs-read-only-probe.sh >/run/ufs-probe.log 2>&1 &
+    emit "SHIBA_UFS_PROBE_STARTED trial=$trial pid=$!"
+fi
+
+if [ "$trial" = mainline-ufs-block-write-75 ] && [ -x /libexec/ufs-read-only-probe.sh ]; then
+    # Keep even the independent inventory/boot_b reader after writer retirement.
+    (
+        while [ ! -f /run/ufs-block/result.json ]; do bb sleep 1; done
+        bb timeout -s KILL 40 /bin/sh /libexec/ufs-read-only-probe.sh
+    ) >/run/ufs-probe.log 2>&1 &
     emit "SHIBA_UFS_PROBE_STARTED trial=$trial pid=$!"
 fi
 

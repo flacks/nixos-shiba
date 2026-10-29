@@ -5,10 +5,15 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
-path = Path(os.environ.get("SHIBA_PREFIX_WORKER_SOURCE", str(Path(__file__).resolve().parents[1] / "tools/ufs-prefix-worker.sh")))
+normal_block = sys.argv[1:] == ["--normal-block"]
+assert not sys.argv[1:] or normal_block
+profile = "block" if normal_block else "prefix"
+trial = "mainline-ufs-block-write-75" if normal_block else "mainline-ufs-bounded-write-73"
+path = Path(os.environ.get("SHIBA_PREFIX_WORKER_SOURCE", str(Path(__file__).resolve().parents[1] / f"tools/ufs-{profile}-worker.sh")))
 assert path.exists(), "Missing PID1-owned prefix restoration supervisor"
 source = path.read_text()
 busybox = os.environ.get("SHIBA_BACKUP_BUSYBOX")
@@ -37,11 +42,11 @@ if [ "$CASE" = transaction-fails ]; then exit 1; fi
 ''')
         producer.chmod(0o755)
         code = source.replace("export PATH=/bin", 'export PATH="$SHIBA_TEST_PATH"')
-        for before, after in {"/run/": str(p / "run") + "/", "/dev/kmsg": str(p / "kmsg"), "/libexec/ufs-prefix-preflight.sh": str(preflight), "/bin/shiba-ufs-prefix": str(producer)}.items(): code = code.replace(before, after)
+        for before, after in {"/run/": str(p / "run") + "/", "/dev/kmsg": str(p / "kmsg"), f"/libexec/ufs-{profile}-preflight.sh": str(preflight), f"/bin/shiba-ufs-{profile}": str(producer)}.items(): code = code.replace(before, after)
         bb = shlex.quote(busybox) if busybox else "command"
         code = code.replace('bb() { /bin/busybox "$@"; }', 'bb() { ' + bb + ' "$@"; }')
         shell = [busybox, "sh"] if busybox else ["sh"]
-        env = {**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"], "CASE": case, "MODEL": str(p), "SHIBA_DEBUG_TRIAL": "mainline-ufs-bounded-write-73"}
+        env = {**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"], "CASE": case, "MODEL": str(p), "SHIBA_DEBUG_TRIAL": trial}
         child = subprocess.Popen(shell + ["-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         if case == "signal":
             deadline = time.monotonic() + 3
@@ -49,10 +54,10 @@ if [ "$CASE" = transaction-fails ]; then exit 1; fi
             assert (p / "started").exists(), "producer did not start"
             child.send_signal(signal.SIGTERM)
             time.sleep(0.05)
-            assert child.poll() is None and not (p / "run/ufs-prefix/result.json").exists(), "supervisor published completion before producer retirement"
+            assert child.poll() is None and not (p / f"run/ufs-{profile}/result.json").exists(), "supervisor published completion before producer retirement"
             (p / "release").touch()
         stdout, stderr = child.communicate(timeout=5)
-        result = json.loads((p / "run/ufs-prefix/result.json").read_text())
+        result = json.loads((p / f"run/ufs-{profile}/result.json").read_text())
         calls = (p / "calls").read_text().splitlines()
         accepted = case in ("success", "signal")
         assert result["accepted"] is accepted and (child.returncode == 0) is accepted, (case, result, stdout, stderr)

@@ -4,9 +4,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
-source = (Path(__file__).parents[1] / 'tools/ufs-read-only-probe.sh').read_text()
+source = Path(os.environ.get('SHIBA_UFS_PROBE_SOURCE', str(Path(__file__).parents[1] / 'tools/ufs-read-only-probe.sh'))).read_text()
+normal_block = sys.argv[1:] == ['--normal-block']
+assert not sys.argv[1:] or normal_block
+trial = 'mainline-ufs-block-write-75' if normal_block else 'mainline-ufs-read-only-71'
 busybox = shutil.which('busybox') or 'command'
 results = []
 for case in ('success', 'writable', 'invalid-label', 'missing-lun', 'duplicate-label', 'wrong-size', 'short-read', 'different-read'):
@@ -23,6 +27,8 @@ for case in ('success', 'writable', 'invalid-label', 'missing-lun', 'duplicate-l
             (b / 'size').write_text('131072\n')
             (b / 'ro').write_text('1\n')
             (b / 'uevent').write_text('')
+            if normal_block and name in ('sda', 'sda23'):
+                (b / 'ro').write_text('0\n')
         b = blocks / 'sda23'
         (b / 'partition').write_text('23\n')
         (b / 'start').write_text('10240\n')
@@ -68,7 +74,7 @@ for case in ('success', 'writable', 'invalid-label', 'missing-lun', 'duplicate-l
         script = p / 'probe.sh'
         script.write_text(code)
         run = subprocess.run(['sh', str(script)], text=True, capture_output=True, timeout=10,
-                             env={**os.environ, 'SHIBA_PROBE_HOST_PATH': os.environ['PATH']})
+                             env={**os.environ, 'SHIBA_PROBE_HOST_PATH': os.environ['PATH'], 'SHIBA_DEBUG_TRIAL': trial})
         log = (p / 'kmsg').read_text()
         # kmsg is a message sink; a regular file retains only the last emission.
         if case == 'success':

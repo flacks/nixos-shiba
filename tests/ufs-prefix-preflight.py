@@ -6,10 +6,17 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-path = root / "tools/ufs-prefix-preflight.sh"
+normal_block = sys.argv[1:] == ["--normal-block"]
+assert not sys.argv[1:] or normal_block
+profile = "block" if normal_block else "prefix"
+trial = "mainline-ufs-block-write-75" if normal_block else "mainline-ufs-bounded-write-73"
+release = "7.3.0-rc7-shiba-ufs-block1" if normal_block else "7.3.0-rc7-shiba-ufs-prefix1"
+marker = "SHIBA_UFS_BLOCK_HASH" if normal_block else "SHIBA_UFS_PREFIX_HASH"
+path = Path(os.environ.get("SHIBA_PREFIX_PREFLIGHT_SOURCE", str(root / f"tools/ufs-{profile}-preflight.sh")))
 assert path.exists(), "Missing fresh full-backup/identity write gate"
 source = path.read_text()
 busybox = os.environ.get("SHIBA_BACKUP_BUSYBOX")
@@ -21,12 +28,19 @@ cases = ("before", "after", "writable", "duplicate-label", "wrong-size", "wrong-
          "swap-disabled", "swap-enabled-missing", "swap-disabled-present",
          "swap-config-missing", "swap-config-invalid-gzip", "swap-config-missing-symbol",
          "swap-config-duplicate", "swap-config-contradictory", "swap-malformed-header")
+if normal_block:
+    cases += ("lun0-readonly", "part-readonly", "wrong-root", "wrong-compatible",
+              "policy-missing", "policy-disabled", "policy-duplicate", "policy-raw", "policy-ro",
+              "policy-raw-absent", "policy-raw-duplicate")
+success_cases = {"before", "after", "swap-disabled", "policy-raw-absent"}
 for case in cases:
     with tempfile.TemporaryDirectory(prefix="shiba-prefix-gate-", dir=os.environ.get("SHIBA_BACKUP_TEST_TMPDIR")) as tmp:
         p = Path(tmp)
         blocks, dev, ram = [p / n for n in ("blocks", "dev", "run")]
-        for d in (blocks, dev, ram / "ufs-prefix", p / "drivers/exynos-ufshc", p / "dt/shiba-ufs-handoff/ufs@13200000", p / "proc", p / "etc"):
+        for d in (blocks, dev, ram / f"ufs-{profile}", p / "drivers/exynos-ufshc", p / "dt/shiba-ufs-handoff/ufs@13200000", p / "proc", p / "etc"):
             d.mkdir(parents=True, exist_ok=True)
+        (p / "dt/compatible").write_bytes(b"google,ZUMA SHIBA\0")
+        (p / "dt/shiba-ufs-handoff/ufs@13200000/compatible").write_bytes(b"google,zumapro-ufs\0")
         ctl = p / "controller"; ctl.mkdir()
         (ctl / "of_node").symlink_to(p / "dt/shiba-ufs-handoff/ufs@13200000")
         (ctl / "driver").symlink_to(p / "drivers/exynos-ufshc")
@@ -35,13 +49,13 @@ for case in cases:
             b = device / "block" / disk; b.mkdir(parents=True)
             (b / "device").symlink_to(device)
             (b / "queue").mkdir(); (b / "holders").mkdir()
-            for k, v in {"ro": "1", "size": "499490816" if n == 0 else "10000000", "dev": f"8:{n * 16}", "queue/logical_block_size": "4096", "queue/physical_block_size": "4096"}.items():
+            for k, v in {"ro": "0" if normal_block and n == 0 else "1", "size": "499490816" if n == 0 else "10000000", "dev": f"8:{n * 16}", "queue/logical_block_size": "4096", "queue/physical_block_size": "4096"}.items():
                 (b / k).write_text(v + "\n")
             (blocks / disk).symlink_to(b)
         disk = (blocks / "sda").resolve()
         for n in range(1, 63):
             part = disk / f"sda{n}"; part.mkdir(); (part / "holders").mkdir()
-            for k, v in {"partition": str(n), "start": "1227824" if n == 13 else "0", "size": "131072", "ro": "1", "dev": f"8:{n}", "uevent": "PARTNAME=boot_a" if n == 13 else f"PARTNAME=fixture{n}"}.items():
+            for k, v in {"partition": str(n), "start": "1227824" if n == 13 else "0", "size": "131072", "ro": "0" if normal_block else "1", "dev": f"8:{n}", "uevent": "PARTNAME=boot_a" if n == 13 else f"PARTNAME=fixture{n}"}.items():
                 (part / k).write_text(v + "\n")
             (blocks / f"sda{n}").symlink_to(part)
         target = dev / "sda13"
@@ -68,6 +82,23 @@ for case in cases:
             (p / "proc/config.gz").write_bytes(gzip.compress(b"CONFIG_SWAP=y\n# CONFIG_SWAP is not set\n", mtime=0))
         elif case == "swap-malformed-header":
             (p / "proc/swaps").write_text("not a swaps header\n")
+        if normal_block and case != "swap-config-missing":
+            cfg = p / "proc/config.gz"
+            if case != "swap-config-invalid-gzip":
+                policy = "CONFIG_SHIBA_UFS_HANDOFF=y\nCONFIG_SHIBA_UFS_BLOCK_WRITE_TEST=y\n# CONFIG_SHIBA_UFS_READ_ONLY is not set\n# CONFIG_SHIBA_UFS_PREFIX_WRITE_TEST is not set\n"
+                if case == "policy-missing": policy = ""
+                elif case == "policy-disabled": policy = policy.replace("CONFIG_SHIBA_UFS_BLOCK_WRITE_TEST=y", "# CONFIG_SHIBA_UFS_BLOCK_WRITE_TEST is not set")
+                elif case == "policy-duplicate": policy += "CONFIG_SHIBA_UFS_BLOCK_WRITE_TEST=y\n"
+                elif case == "policy-raw": policy = policy.replace("# CONFIG_SHIBA_UFS_PREFIX_WRITE_TEST is not set", "CONFIG_SHIBA_UFS_PREFIX_WRITE_TEST=y")
+                elif case == "policy-ro": policy = policy.replace("# CONFIG_SHIBA_UFS_READ_ONLY is not set", "CONFIG_SHIBA_UFS_READ_ONLY=y")
+                elif case in ("policy-raw-absent", "swap-disabled"):
+                    policy = policy.replace("# CONFIG_SHIBA_UFS_PREFIX_WRITE_TEST is not set\n", "")
+                elif case == "policy-raw-duplicate": policy += "# CONFIG_SHIBA_UFS_PREFIX_WRITE_TEST is not set\n"
+                cfg.write_bytes(gzip.compress(gzip.decompress(cfg.read_bytes()) + policy.encode(), mtime=0))
+            if case == "lun0-readonly": (disk / "ro").write_text("1\n")
+            elif case == "part-readonly": (disk / "sda13/ro").write_text("1\n")
+            elif case == "wrong-root": (p / "dt/compatible").write_bytes(b"google,other\0")
+            elif case == "wrong-compatible": (p / "dt/shiba-ufs-handoff/ufs@13200000/compatible").write_bytes(b"samsung,other\0")
         (p / "proc/mounts").write_text("rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n" + ("/dev/sda1 /mnt ext4 rw 0 0\n" if case == "mounted" else ""))
         if case == "writable": (blocks / "sdc/ro").write_text("0\n")
         elif case == "duplicate-label": (blocks / "sda14/uevent").write_text("PARTNAME=boot_a\n")
@@ -94,23 +125,23 @@ for case in cases:
         bb = shlex.quote(busybox) if busybox else "command"
         wrapper = '''bb() {
     if [ "$1" = sleep ]; then return 0; fi
-    if [ "$1" = uname ]; then printf '7.3.0-rc7-shiba-ufs-prefix1\\n'; return; fi
+    if [ "$1" = uname ]; then printf 'RELEASE\\n'; return; fi
     if [ "$1" = stat ] && [ "$3" = '%t:%T' ]; then
         case "$4" in *sda13) printf 'PARTDEVT\\n';; *sda) printf '8:0\\n';; *) exit 92;; esac
         return
     fi
     if [ "$1" = dd ]; then printf '%s\\n' "$*" >>'READLOG'; fi
     BB "$@"
-}'''.replace("PARTDEVT", "8:e" if case == "wrong-devt" else "8:d").replace("READLOG", str(p / "reads")).replace('BB "$@"', bb + ' "$@"')
+}'''.replace("RELEASE", release).replace("PARTDEVT", "8:e" if case == "wrong-devt" else "8:d").replace("READLOG", str(p / "reads")).replace('BB "$@"', bb + ' "$@"')
         code = code.replace('bb() { /bin/busybox "$@"; }', wrapper)
         mode = "after" if case == "after" else "before"
-        result = subprocess.run(([busybox, "sh"] if busybox else ["sh"]) + ["-c", code, "gate", mode], capture_output=True, text=True, timeout=15, env={**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"], "SHIBA_DEBUG_TRIAL": "mainline-ufs-bounded-write-73"})
+        result = subprocess.run(([busybox, "sh"] if busybox else ["sh"]) + ["-c", code, "gate", mode], capture_output=True, text=True, timeout=15, env={**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"], "SHIBA_DEBUG_TRIAL": trial})
         reads = (p / "reads").read_text().splitlines() if (p / "reads").exists() else []
-        if case in ("before", "after", "swap-disabled"):
-            assert result.returncode == 0 and f"SHIBA_UFS_PREFIX_HASH phase={mode}" in result.stdout, (case, result.stderr, result.stdout)
+        if case in success_cases:
+            assert result.returncode == 0 and f"{marker} phase={mode}" in result.stdout, (case, result.stderr, result.stdout)
             assert len(reads) == 1 and "iflag=direct" in reads[0]
         else:
-            assert result.returncode != 0 and "SHIBA_UFS_PREFIX_HASH" not in result.stdout, (case, result.stdout, result.stderr)
-        if case not in ("before", "after", "swap-disabled", "stale-full", "short-read"): assert not reads, (case, reads)
+            assert result.returncode != 0 and marker not in result.stdout, (case, result.stdout, result.stderr)
+        if case not in success_cases | {"stale-full", "short-read"}: assert not reads, (case, reads)
         results.append(dict(case=case, exit=result.returncode, direct_full_reads=len(reads)))
 print(json.dumps(dict(cases=results, busybox=busybox, scope="actual shell/direct file reads; sysfs, block type, devt and immutable hashes modeled"), indent=2))

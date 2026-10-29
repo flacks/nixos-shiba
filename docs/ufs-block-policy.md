@@ -1,8 +1,10 @@
 # Bounded ordinary-block policy for Shiba
 
-This source-only step prepares the boundary after the frozen stage73 raw-SCSI
-write/restore trial. It does not enable a new phone boot or establish target
-write support. Stage73 and its pending owner approval stay unchanged.
+The raw-SCSI milestone passed in [stage74](ufs-raw-write-stage74.md): the fixed
+boot_a prefix was patterned, flushed, compared and restored, with the original
+full partition hash verified afterward. Stage73 had stopped before its writer.
+This normal-block policy is the next separate qualification boundary; its
+source tests do not establish writable-block hardware support.
 
 The initial UFS option coupled the RAM DT adapter to software read protection.
 Turning it off would remove the qualified controller/PHY topology. The adapter
@@ -112,10 +114,9 @@ not replace native full-kernel normalization/compilation or phone evidence.
 
 RED/GREEN and review evidence lives under
 `~/Sources/linux/pixel8-shiba/artifacts/ufs-normal-block-policy/`.
-Feature branches/worktrees remain separate while frozen stage73 awaits its
-already-requested approval. No new candidate/profile/producer is activated.
-After the raw trial, integrate reviewed source before native Pyrocene/ccache
-qualification, prepare a bounded normal-block worker and independently review
-an exact next image. Its boot/write scope needs fresh approval. Sustained
+The [stage75 worker](ufs-normal-block-stage75.md) implements the synchronous
+producer and observation contract. Integrate reviewed source before native
+Pyrocene/ccache qualification, then review an exact next image. Its boot/write
+scope needs fresh approval; stage74 approval has been consumed. Sustained
 watchdog ownership, ext4/dm-crypt, initrd load fit, unlock strategy and an actual
 Shiba Mobile NixOS system remain later boundaries.
