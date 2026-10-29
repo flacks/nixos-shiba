@@ -3,7 +3,9 @@
 The UFS goal is read/write. Stage69 qualifies the read path first, using
 the working RAM SSH setup. One approved RAM boot ran successfully. RNDIS/SSH/PTY passed, but UFS
 reported zero disks and failed before either direct read. No storage payload
-was written. GrapheneOS B return verification is still pending.
+was written. GrapheneOS B return was verified over ADB at
+2026-10-29T01:15:41Z (October 28 locally), with boot complete and the expected
+GrapheneOS build, bootloader and radio unchanged.
 
 - Kernel source: `7d55aedd32dc66631d3eeb97e61a0461d7b0653f` in private
   `jean/linux-shiba`, branch `shiba/bringup`.
@@ -73,7 +75,11 @@ banner appears later. This is stock boot evidence, not a verified Android
 slot/build or an exact reset count. The cause of prior kernel-panic boot
 reasons remains unproven.
 
-Next: verify GrapheneOS B returned, then run the [corrected stage70 image](ufs-read-only-stage70.md).
+ADB return verification reported `watchdog,apc,early` / `watchdog` boot reasons.
+This verifies the returned Android state; it does not establish an exact
+recovery reset count or the cause of earlier panic reports.
+
+Next: run the separately approved [corrected stage70 image](ufs-read-only-stage70.md).
 Collect UFS read proof, geometry and kernel logs. Then select an exact backed-up
 test extent and qualify a write/read/restore cycle with LUN/LBA bounds.
 No GPT, userdata layout, slot, firmware or encryption operation is part of

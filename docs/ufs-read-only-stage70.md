@@ -46,8 +46,14 @@ also record filtered kernel logs and UFS/pinctrl/regulator driver/supplier
 state, so the next probe failure has useful binding evidence. Required
 command failures remain terminal; six actual-shell controls cover that.
 
-Next: verify the outstanding GrapheneOS B return, then one newly approved
-stage70 RAM boot. Keep both jig cables attached. Once evidence is saved,
+Stage69's GrapheneOS B return is now verified, with its expected build and
+firmware unchanged. Fresh read-only Android checks also passed for stage70.
+The final plan SHA256 is
+`4bed9269646edfeb56d653b17ae79bccd406845392e867c8bb08d4517082719e`;
+preparation froze the image/evidence bindings without rebooting the phone.
+
+Next: final frozen-plan review and one newly approved stage70 RAM boot.
+Keep both jig cables attached. Once evidence is saved,
 physical Fastboot/Start may return promptly; there is no need to repeat
 stage69's ten-minute watchdog observation. The unchanged600s feed cutoff
 and900s UART bound remain the fallback. No stage70 approval exists yet.
