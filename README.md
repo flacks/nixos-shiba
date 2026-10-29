@@ -4,6 +4,11 @@ Pixel 8 / Zuma driver bring-up. Kernel source stays in private `jean/linux-shiba
 this repo owns its Nix build, board integration and working notes. The parallel
 OnePlus 8 port stays in `nixos-instantnoodle`.
 
+[Stage74](docs/ufs-raw-write-stage74.md) now qualifies a bounded raw UFS
+write/checked-flush/read/restore with the original full boot_a hash restored,
+working RNDIS/SSH/PTY and verified GrapheneOS B return. Ordinary block writes,
+sustained watchdog ownership and encrypted NixOS remain separate next steps.
+
 Recovery captures now keep the USB-Cereal attached. The owner corrected the
 earlier unplug requirement: several reboots before GrapheneOS returns are
 expected regardless of jig presence. Historical detach instructions describe
