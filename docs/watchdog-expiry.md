@@ -61,6 +61,19 @@ All51cases pass, including the fresh-deadline composition regression, zero,
 fresh-deadline case first failed against the earlier implementation. Remote
 workers are reaped before their temporary directories are removed.
 
+`tools/shiba_watchdog_trace.py` parses a closed UART capture offline. It pins
+the trace release/variant and CL0 producer, checks exact field widths and raw
+counter arithmetic, and isolates the mainline window from stock recovery,
+including the stock timestamp/caller prefix with ASCII-only grammar.
+Ping records are ordered by their serialized sequence and boottime, since
+printing after unlock can reorder lines. Missing/duplicate sequences and
+contradictory owner/feed/observation records are rejected. Its30negative
+controls also cover truncated target records, zero, refused sources and the
+36-sample bound. PID1's reported zero and raw valid zero samples are exposed
+as separate, explicitly uncorrelated facts; matching values alone do not pair
+calls or identify when a physical counter reached zero. These checks validate
+evidence framing, not physical timing.
+
 This is source/native-fixture evidence. A newly normalized/built kernel and
 image, strict trace analysis, frozen review and fresh artifact-scoped hardware
 approval remain separate steps. All stage78 actions are consumed. No new
