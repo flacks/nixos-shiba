@@ -38,7 +38,8 @@ def integer(text):
     return int(text)
 
 
-def parse_pair(raw):
+def parse_pair(raw, *, release=None):
+    release = RELEASE if release is None else release
     if not raw.endswith('\n') or any(c != '\n' and not 32 <= ord(c) <= 126 for c in raw):
         raise ValueError('Incomplete watchdog frame')
     frames = []; current = None
@@ -59,7 +60,7 @@ def parse_pair(raw):
     if current is not None or len(frames) != 2:
         raise ValueError('Expected two complete watchdog samples')
     for item in frames:
-        for key, expected in dict(release=RELEASE, fd3='/dev/watchdog0',
+        for key, expected in dict(release=release, fd3='/dev/watchdog0',
                                   identity='S3C2410 Watchdog', state='active',
                                   reason='running').items():
             if item[key] != expected:

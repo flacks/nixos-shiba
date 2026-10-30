@@ -1,4 +1,4 @@
-"""Stage78 sustained read-only watchdog/RNDIS/SSH observation; no target feeder."""
+"""Identity-bound RNDIS/SSH transport with legacy stage78 defaults."""
 from pathlib import Path
 import base64
 import datetime
@@ -15,7 +15,8 @@ from shiba_watchdog_observe import collect as collect_watchdog
 MAC = '02:68:00:00:00:01'
 SERIAL = 'shiba-ufs71'
 
-def find_interface(root=Path('/sys/class/net')):
+def find_interface(root=Path('/sys/class/net'), *, serial=None):
+    serial = SERIAL if serial is None else serial
     matches = []
     for iface in root.iterdir():
         try:
@@ -26,7 +27,7 @@ def find_interface(root=Path('/sys/class/net')):
                 if (parent/'idVendor').is_file():
                     if ((parent/'idVendor').read_text().strip() == '1d6b' and
                         (parent/'idProduct').read_text().strip() == '0104' and
-                        (parent/'serial').read_text().strip() == SERIAL):
+                        (parent/'serial').read_text().strip() == serial):
                         matches.append(iface)
                     break
         except (OSError, RuntimeError):
@@ -40,29 +41,32 @@ def run(argv, timeout=10):
     return process_run(argv, timeout=timeout, text=True)
 
 
-def uart_host_key(raw):
+def uart_host_key(raw, *, release='7.3.0-rc7-shiba-watchdog-observe1',
+                  trial='mainline-ufs-read-only-71', variant='mainline-watchdog-core-78'):
     # Complete newline-framed mainline records only, before the next kernel.
     text = raw.decode(errors='replace')
-    banner = re.search(r'^Linux version 7\.3\.0-rc7-shiba-watchdog-observe1(?=\s|$)', text, re.M)
-    if not banner:
+    banners = list(re.finditer(r'^Linux version '+re.escape(release)+r'(?=\s|$)', text, re.M))
+    if not banners:
         return None
-    text = text[banner.start():]
+    if len(banners) != 1:
+        raise ValueError('Ambiguous mainline kernel instance')
+    text = text[banners[0].start():]
     next_kernel = text.find('\nLinux version ')
     if next_kernel >= 0:
         text = text[:next_kernel + 1]
     if text[text.rfind('\n') + 1:]:
         return None
     lines = [line.removesuffix('\r') for line in text.split('\n')]
-    init_record = 'SHIBA_MAINLINE_INIT_REACHED trial=mainline-ufs-read-only-71 release=7.3.0-rc7-shiba-watchdog-observe1'
+    init_record = 'SHIBA_MAINLINE_INIT_REACHED trial='+trial+' release='+release
     init_count = lines.count(init_record)
     if not init_count and 'SHIBA_MAINLINE_INIT_REACHED' not in text:
         return None
     if init_count != 1 or text.count('SHIBA_MAINLINE_INIT_REACHED') != 1:
         raise RuntimeError('Ambiguous or malformed UART init identity')
-    variant = 'SHIBA_MAINLINE_VARIANT variant=mainline-watchdog-core-78'
-    if lines.count(variant) != 1 or text.count('SHIBA_MAINLINE_VARIANT') != 1 or lines.index(variant) >= lines.index(init_record):
-        raise ValueError('Missing, ambiguous or misordered78 variant')
-    prefix = 'SHIBA_DEBUG_SSH_HOST_KEY trial=mainline-ufs-read-only-71 key='
+    variant_record = 'SHIBA_MAINLINE_VARIANT variant='+variant
+    if lines.count(variant_record) != 1 or text.count('SHIBA_MAINLINE_VARIANT') != 1 or lines.index(variant_record) >= lines.index(init_record):
+        raise ValueError('Missing, ambiguous or misordered variant')
+    prefix = 'SHIBA_DEBUG_SSH_HOST_KEY trial='+trial+' key='
     keys = [line[len(prefix):] for line in lines if line.startswith(prefix)]
     if text.count('SHIBA_DEBUG_SSH_HOST_KEY') != len(keys):
         raise RuntimeError('Malformed UART host-key producer')
@@ -73,7 +77,7 @@ def uart_host_key(raw):
     if any(ord(c) < 32 or ord(c) > 126 for c in keys[0]):
         raise RuntimeError('Nonprintable UART host-key record')
     key_line = prefix + keys[0]
-    init_line = 'SHIBA_MAINLINE_INIT_REACHED trial=mainline-ufs-read-only-71 release=7.3.0-rc7-shiba-watchdog-observe1'
+    init_line = init_record
     if lines.index(key_line) <= lines.index(init_line):
         raise RuntimeError('UART host key precedes init')
     fields = keys[0].split()
@@ -84,22 +88,38 @@ def uart_host_key(raw):
         raise RuntimeError('Invalid UART Ed25519 host key')
     return ' '.join(fields[:2])
 
-def ssh_command(artifacts, command, tty=False):
+def ssh_command(artifacts, command, tty=False, *, alias='shiba-watchdog-core-78'):
     return ['ssh', '-F', '/dev/null', '-b', '172.16.88.1',
             '-o', 'ConnectTimeout=3', '-o', 'BatchMode=yes',
             '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
             '-o', 'GlobalKnownHostsFile=/dev/null',
             '-o', 'UserKnownHostsFile=' + str(artifacts/'ssh-known_hosts'),
-            '-o', 'HostKeyAlias=shiba-watchdog-core-78', '-o', 'HostKeyAlgorithms=ssh-ed25519',
+            '-o', 'HostKeyAlias='+alias, '-o', 'HostKeyAlgorithms=ssh-ed25519',
             '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
             '-o', 'UpdateHostKeys=no', '-i', '/home/jean/.ssh/id_ed25519',
             '-tt' if tty else '-T', 'root@172.16.88.2', command]
 
-def main():
+def main(*, profile=None, observer=None, observation_field='watchdog_observation'):
+    custom_profile = profile is not None
+    profile = dict(profile) if custom_profile else dict(
+        trial='mainline-ufs-read-only-71', release='7.3.0-rc7-shiba-watchdog-observe1',
+        variant='mainline-watchdog-core-78', serial=SERIAL, alias='shiba-watchdog-core-78')
+    if set(profile) != {'trial','release','variant','serial','alias'} or any(
+            not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_.+-]{1,96}',value)
+            for value in profile.values()):
+        raise ValueError('Invalid host profile')
+    if observation_field not in {'watchdog_observation','ram_crypto_observation'}:
+        raise ValueError('Invalid observation result field')
+    observe = collect_watchdog if observer is None else observer
+    def identify():
+        return find_interface(serial=profile['serial']) if custom_profile else find_interface()
     artifacts = Path(sys.argv[1]).resolve()
     result_path = artifacts/'host-traffic-result.json'
     assert not result_path.exists(), 'Preserve prior traffic attempt'
     manifest = json.loads((artifacts/'manifest.json').read_text())
+    if (manifest['trial'] != profile['trial'] or manifest['kernel_release'] != profile['release'] or
+            manifest.get('variant',None if custom_profile else profile['variant']) != profile['variant']):
+        raise ValueError('Host profile does not match image identity')
     approval = json.loads((artifacts/'approval.json').read_text())
     assert approval['approved_by_owner'] and approval['candidate_sha256'] == manifest['candidate_sha256']
     assert hashlib.sha256((artifacts/'boot-mainline.img').read_bytes()).hexdigest() == manifest['candidate_sha256']
@@ -133,7 +153,7 @@ def main():
                 raise RuntimeError('Host traffic deadline reached during command')
             return r
         while time.monotonic() < deadline:
-            iface = find_interface()
+            iface = identify()
             if iface:
                 break
             time.sleep(0.15)
@@ -141,10 +161,10 @@ def main():
             raise RuntimeError('No identified RNDIS interface within boot window')
         index = int((iface/'ifindex').read_text())
         identity = (iface.name, index, str((iface/'device').resolve()))
-        result['interface'] = dict(name=iface.name, ifindex=index, device=identity[2], host_mac=MAC, usb_serial=SERIAL)
+        result['interface'] = dict(name=iface.name, ifindex=index, device=identity[2], host_mac=MAC, usb_serial=profile['serial'])
         def still_same():
             nonlocal iface
-            selected = find_interface()
+            selected = identify()
             if (selected is None or int((selected/'ifindex').read_text()) != index or
                     str((selected/'device').resolve()) != identity[2]):
                 return False
@@ -198,23 +218,26 @@ def main():
             raise RuntimeError('No complete packet proof')
         key = None
         while time.monotonic() < deadline:
-            key = uart_host_key((artifacts/'uart-screen.private.log').read_bytes())
+            key = uart_host_key((artifacts/'uart-screen.private.log').read_bytes(),
+                                release=profile['release'],trial=profile['trial'],variant=profile['variant'])
             if key:
                 break
             time.sleep(.1)
         if not key:
             raise RuntimeError('No independently captured mainline SSH host key')
         with (artifacts/'ssh-known_hosts').open('x') as stream:
-            stream.write('shiba-watchdog-core-78 ' + key + '\n')
+            stream.write(profile['alias'] + ' ' + key + '\n')
         os.chmod(artifacts/'ssh-known_hosts', 0o600)
         result['uart_host_key'] = key
         result['ssh'] = []
-        proof = 'SHIBA_SSH_PROOF trial=mainline-ufs-read-only-71 release=7.3.0-rc7-shiba-watchdog-observe1\n'
-        command = "printf 'SHIBA_SSH_PROOF trial=mainline-ufs-read-only-71 release=%s\\n' \"$(uname -r)\""
+        proof = 'SHIBA_SSH_PROOF trial='+profile['trial']+' release='+profile['release']+'\n'
+        command = "printf 'SHIBA_SSH_PROOF trial="+profile['trial']+" release=%s\\n' \"$(uname -r)\""
+        def make_ssh(command, tty=False):
+            return ssh_command(artifacts,command,tty=tty,alias=profile['alias'])
         for attempt_index in range(3):
             if not still_same():
                 raise RuntimeError('Interface identity changed before SSH')
-            response = forward(ssh_command(artifacts, command), timeout=6)
+            response = forward(make_ssh(command), timeout=6)
             result['ssh'].append(dict(kind='command', exit=response.returncode,
                                       stdout=response.stdout, stderr=response.stderr))
             if response.returncode != 0 or response.stdout != proof:
@@ -224,7 +247,7 @@ def main():
                 if time.monotonic() + 5 >= deadline:
                     raise RuntimeError('Insufficient remaining SSH observation window')
                 time.sleep(5)
-        diagnostics = forward(ssh_command(artifacts,
+        diagnostics = forward(make_ssh(
             ('cat /proc/uptime && cat /proc/1/status && cat /run/host-ping.log && '
              'cat /run/ssh/server.log && cat /proc/partitions && cat /proc/mounts && '
              'for disk in /sys/block/sd*; do [ -d "$disk" ] || continue; '
@@ -251,7 +274,7 @@ def main():
             raise RuntimeError('SSH process diagnostics unavailable')
         reader, writer = os.pipe()
         try:
-            terminal = forward(ssh_command(artifacts,
+            terminal = forward(make_ssh(
                 'test -t 0 && printf SHIBA_PTY_PROOF', tty=True), timeout=6, stdin=reader)
         finally:
             os.close(reader)
@@ -260,14 +283,14 @@ def main():
                                   stdout=terminal.stdout, stderr=terminal.stderr))
         if terminal.returncode != 0 or terminal.stdout != 'SHIBA_PTY_PROOF':
             raise RuntimeError('Live-input SSH PTY proof failed')
-        result['watchdog_observation'] = collect_watchdog(artifacts, lambda command: ssh_command(artifacts, command), still_same, deadline)
-        if not result['watchdog_observation']['accepted']:
-            raise RuntimeError('Sustained watchdog observation was not accepted')
+        result[observation_field] = observe(artifacts,make_ssh,still_same,deadline)
+        if not result[observation_field]['accepted']:
+            raise RuntimeError('Host observation was not accepted')
         if not still_same():
             raise RuntimeError('USB identity changed before final PTY proof')
         reader, writer = os.pipe()
         try:
-            terminal = forward(ssh_command(artifacts,
+            terminal = forward(make_ssh(
                 'test -t 0 && printf SHIBA_PTY_PROOF', tty=True), timeout=6, stdin=reader)
         finally:
             os.close(reader)

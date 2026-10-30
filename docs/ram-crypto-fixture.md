@@ -41,8 +41,23 @@ PID1 child passes and a nested child fails. Its builtin shell reader opens
 `/proc/self/status` in the worker itself; an external reader would see its own
 process and incorrectly reject the real worker.
 
-These are not phone mapped-I/O or image acceptance. A concrete image, its host
-observer and fresh owner approval remain before the hardware trial. Real UFS
-filesystem persistence, allocation and headless Mobile NixOS unlock/recovery/
-stage2 watchdog handoff remain later requirements. Evidence stays outside Git
-under ~/Sources/linux/pixel8-shiba/artifacts/ram-crypto-fixture-source/.
+The host observer binds trial80's USB identity, kernel/variant and SSH host key
+to the receive-only UART capture. It requires an accepted terminal JSON record,
+agreement with the UART completion, the worker PID gone, and independent
+readback showing no loop binding, named mapper or scratch mount. Its read-only
+SSH query also verifies PID1's mount namespace and all66 physical UFS nodes
+read-only. Two direct boot_b read hashes and62 Android label/node associations
+must match; Android partition geometry is not compared. PID1's feed count must
+advance during observation. Failed SSH or an elapsed deadline never establishes
+worker retirement. Shared host-network cleanup preserves the prior interface
+state and follows identity through a rename.
+
+Focused tests cover the real host entry point and collector through explicit
+USB/SSH/clock adapters, strict UART/JSON parsing, resource cleanup readbacks,
+and the actual POSIX SSH query against fixture paths. Image/native evidence is
+separate from phone mapped-I/O acceptance. The next hardware trial still needs
+fresh artifact-scoped owner approval. Real UFS filesystem persistence, allocation
+and headless Mobile NixOS unlock/recovery/stage2 watchdog handoff remain later
+requirements. Evidence stays outside Git under
+~/Sources/linux/pixel8-shiba/artifacts/ram-crypto-fixture-source/ and
+~/Sources/linux/pixel8-shiba/artifacts/mainline-ram-crypto-80/.
