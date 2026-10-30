@@ -26,4 +26,6 @@ in {
   kernel-watchdog-core = watchdogKernel ./pkgs/kernel/config-watchdog-core false;
   kernel-watchdog-trace-config = watchdogKernel ./pkgs/kernel/config-watchdog-trace true;
   kernel-watchdog-trace = watchdogKernel ./pkgs/kernel/config-watchdog-trace false;
+  kernel-crypto-ram-config = watchdogKernel ./pkgs/kernel/config-crypto-ram true;
+  kernel-crypto-ram = watchdogKernel ./pkgs/kernel/config-crypto-ram false;
 }

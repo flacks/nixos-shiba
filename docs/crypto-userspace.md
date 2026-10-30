@@ -20,7 +20,9 @@ A separate ext4 RAM file passed read-only e2fsck and exact file-content recovery
 No loop device, mapper activation, mount, phone command or UFS I/O occurred.
 Fixture KDF parameters are for the disposable test, not installed-root policy.
 
-The current trace kernel still lacks loop/device-mapper/ext4 support. Real
+The hardware-qualified trace kernel still lacks loop/device-mapper/ext4
+support. A separate [RAM crypto kernel profile](crypto-ram-kernel.md) adds
+those facilities without enabling physical UFS writes. Real
 mapped encrypted I/O, UFS filesystem persistence and stage1 unlock/recovery/
 watchdog handoff remain to qualify. Stage79's frozen image and approval scope
 are unchanged. Evidence: ~/Sources/linux/pixel8-shiba/artifacts/crypto-userspace-size/.
