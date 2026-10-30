@@ -62,5 +62,7 @@ Next: source-level reset-route/conditional-output analysis, then loop/device-
 mapper/ext4 and real mapped encrypted RAM I/O before ordinary UFS filesystem
 persistence and headless encrypted Mobile NixOS. The separate
 [compact crypto userspace](crypto-userspace.md) is built and native-tested;
-it was not substituted into this trial. The crypto kernel profile has not
-been implemented yet. See [source contracts](watchdog-expiry.md).
+it was not substituted into this trial. The separate
+[RAM crypto kernel profile](crypto-ram-kernel.md) now adds loop/dm-crypt/ext4;
+it does not change this closed hardware trial. See
+[source contracts](watchdog-expiry.md).

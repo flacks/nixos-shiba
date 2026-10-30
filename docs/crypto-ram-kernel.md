@@ -30,3 +30,20 @@ still need a fresh reviewed RAM image and an approved trial. That trial can
 leave all physical UFS read-only. UFS filesystem persistence, partition
 allocation and a headless Mobile NixOS unlock/recovery/watchdog handoff are
 later steps in the [encrypted-root reuse map](encrypted-root-reuse.md).
+
+## Native qualification — 2026-10-30
+
+Source4b5fdaa with unchanged Linuxff7ade81 passed native Pyrocene normalization
+and full Image/vmlinux link. All121 requests survive Kconfig and olddefconfig is
+unchanged. All previously enabled normalized settings remain enabled. The five
+existing bring-up objects pass exact compiler/standalone `-Werror` command and
+AArch64 REL checks. Loop, crypt target, ext4 and XTS symbols are present; UFS
+data-write paths, SG/BSG, devmem, sleep, idle and hotplug remain disabled.
+
+Qualified output: /nix/store/djjy6jaks06x623sd5gdl91ip5ryvlpd-shiba-crypto-ram-kernel-7.3-rc7.
+This is the profile with the existing five strict-object flags/captures added
+by the evidence controller. Release7.3.0-rc7-shiba-crypto-ram1; raw Image8335368B,
+SHA256 cf7ff1920395ac950afc766d05f83df1e14bfa9c663eebcc4eaf2b293b3fce97.
+The explicit builder used localjobs0 and persistent /var/cache/ccache. All seven
+pre-existing package derivations are unchanged. No new boot image or phone trial
+was produced here. Evidence: ~/Sources/linux/pixel8-shiba/artifacts/crypto-ram-kernel/.

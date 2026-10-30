@@ -63,3 +63,21 @@ mapper verification. The current pin fails that capability contract. Pair
 future watchdog integration with actual PID1 waiting/slow-child/handoff tests;
 keep independent recovery reachable with installed root unavailable. These
 are next boundaries, not implemented behavior or hardware acceptance.
+
+## Kernel boundary before stage2
+
+The separate [RAM crypto profile](crypto-ram-kernel.md) adds loop/dm-crypt/ext4,
+but it is still a fixture kernel. Compared with pinned nixpkgs' systemd module,
+11 of its 18 declared kernel options are off or absent, including cgroups,
+inotify, file handles, userspace hash algorithms, autofs, tmpfs ACL/xattrs and
+seccomp. Architecture-specific entries such as DMIID need ARM64 Kconfig
+resolution rather than a blind enable list. NixOS skips those module assertions
+when a supplied kernel exposes `features`; this comparison is not an evaluated
+NixOS failure or a runtime test.
+
+The pinned Mobile generic kernel fragment also requests `BLK_DEV_BSG=yes`,
+while current `SHIBA_UFS_TEST_SUPPORTED` requires it disabled. Importing that
+fragment unchanged cannot preserve the present UFS guard; strict normalization
+must reject the lost requested Shiba feature. Reconcile it explicitly when
+building the actual system profile. Source hashes and the exact parsed systemd
+list are in artifacts/crypto-ram-kernel/stage2-kernel-gap-1.json outside Git.

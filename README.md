@@ -4,14 +4,18 @@ Pixel 8 / Zuma driver bring-up. Kernel source stays in private `jean/linux-shiba
 this repo owns its Nix build, board integration and working notes. The parallel
 OnePlus 8 port stays in `nixos-instantnoodle`.
 
-[Stage74](docs/ufs-raw-write-stage74.md) now qualifies a bounded raw UFS
-write/checked-flush/read/restore with the original full boot_a hash restored,
-working RNDIS/SSH/PTY and verified GrapheneOS B return. Ordinary block writes,
-sustained watchdog ownership and encrypted NixOS remain separate next steps.
-The [stage75 worker](docs/ufs-normal-block-stage75.md) prepares the bounded
-normal-block qualification; its native kernel/producer and20packed ARM namespace
-checks now pass, with an independently reviewed frozen candidate. Fresh scoped
-owner approval remains before its first target block-write trial.
+[Stage77](docs/watchdog-runtime-architecture.md) qualifies the bounded normal
+64 KiB UFS write/flush/read/restore, with the full boot_a hash restored.
+[Stage79](docs/watchdog-stage79.md) passes sustained RNDIS/SSH/PTY and read-only
+UFS inventory/reads, with GrapheneOS B return verified. Its counter/reset
+behavior remains unresolved. Encrypted Mobile NixOS is the next objective.
+
+The separate [RAM crypto kernel profile](docs/crypto-ram-kernel.md) adds loop,
+dm-crypt and ext4 while keeping physical UFS read-only. The
+[compact userspace](docs/crypto-userspace.md) fits the existing ramdisk window.
+Mapped encrypted I/O, persistent filesystems, headless unlock/recovery and
+watchdog handoff into stage2 remain to qualify. Earlier driver entries below
+record their individual checkpoints.
 
 Recovery captures now keep the USB-Cereal attached. The owner corrected the
 earlier unplug requirement: several reboots before GrapheneOS returns are
