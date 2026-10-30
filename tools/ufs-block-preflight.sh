@@ -101,7 +101,18 @@ test "$(bb readlink -f "$cursor/of_node")" = /sys/firmware/devicetree/base/shiba
 gate=controller-driver
 test "$(bb readlink -f "$cursor/driver")" = /sys/bus/platform/drivers/exynos-ufshc
 gate=root-compatible
-test "$(bb tr '\000' '\n' </sys/firmware/devicetree/base/compatible)" = 'google,ZUMA SHIBA'
+# OF matches complete NUL-delimited compatible strings without case sensitivity.
+# BusyBox ash read -d preserves embedded newlines and ignores unterminated tails.
+root_matches=0
+while IFS= read -r -d '' compatible; do
+    case "$compatible" in
+        [gG][oO][oO][gG][lL][eE],[zZ][uU][mM][aA]\ [sS][hH][iI][bB][aA])
+            root_matches=1
+            break
+            ;;
+    esac
+done </sys/firmware/devicetree/base/compatible
+test "$root_matches" = 1
 gate=controller-compatible
 test "$(bb tr '\000' '\n' <"$cursor/of_node/compatible")" = google,zumapro-ufs
 gate=block-device

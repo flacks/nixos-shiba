@@ -85,10 +85,12 @@ The observer correctly rejected the write milestone because no transaction
 receipt existed. It removed its owned host address successfully; a separate
 readback found no remaining 172.16.88.1 address.
 
-The exact failed assertion remains unknown: preflight uses silent shell tests,
-and its before.log was empty. Supplemental read-only SSH diagnostics were not
-attempted because the original 120-second host window had expired. Root compatible
-string-list equality is a hypothesis, not a demonstrated cause. Preserve the
+At the stage75 closeout the failed assertion was unknown: preflight used silent
+shell tests and before.log was empty. Stage76 later identified root-compatible:
+the actual root is a two-string compatible list, which the singleton equality
+rejected. See [the membership fix](ufs-compatible-list.md). Supplemental SSH diagnostics were not
+attempted because the original 120-second host window had expired. At that closeout, root-compatible list equality was still a hypothesis; stage76
+subsequently demonstrated it as the failing gate. Preserve the
 failed trial; never replay its consumed entry, RAM boot, worker, host test or
 one-use preparer. Owner physical Fastboot/Start recovery with the jig attached completed.
 GrapheneOS B was independently verified at 21:26:51Z: sys.boot_completed=1,

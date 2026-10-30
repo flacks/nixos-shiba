@@ -31,8 +31,12 @@ cases = ("before", "after", "writable", "duplicate-label", "wrong-size", "wrong-
 if normal_block:
     cases += ("lun0-readonly", "part-readonly", "wrong-root", "wrong-compatible",
               "policy-missing", "policy-disabled", "policy-duplicate", "policy-raw", "policy-ro",
-              "policy-raw-absent", "policy-raw-duplicate", "diagnostic-output-closed")
+              "policy-raw-absent", "policy-raw-duplicate", "diagnostic-output-closed",
+              "root-list", "root-list-reordered", "root-casefold", "root-substring",
+              "root-embedded-newline", "root-unterminated")
 success_cases = {"before", "after", "swap-disabled", "policy-raw-absent"}
+if normal_block:
+    success_cases |= {"root-list", "root-list-reordered", "root-casefold"}
 for case in cases:
     with tempfile.TemporaryDirectory(prefix="shiba-prefix-gate-", dir=os.environ.get("SHIBA_BACKUP_TEST_TMPDIR")) as tmp:
         p = Path(tmp)
@@ -99,6 +103,19 @@ for case in cases:
             elif case == "part-readonly": (disk / "sda13/ro").write_text("1\n")
             elif case == "wrong-root": (p / "dt/compatible").write_bytes(b"google,other\0")
             elif case == "wrong-compatible": (p / "dt/shiba-ufs-handoff/ufs@13200000/compatible").write_bytes(b"samsung,other\0")
+            elif case == "root-list":
+                # Exact30-byte mainline76 capture: root membership, not a singleton.
+                (p / "dt/compatible").write_bytes(b"google,ZUMA SHIBA\0google,ZUMA\0")
+            elif case == "root-list-reordered":
+                (p / "dt/compatible").write_bytes(b"google,ZUMA\0google,ZUMA SHIBA\0")
+            elif case == "root-casefold":
+                (p / "dt/compatible").write_bytes(b"google,zuma shiba\0google,zuma\0")
+            elif case == "root-substring":
+                (p / "dt/compatible").write_bytes(b"google,ZUMA SHIBA-extra\0google,ZUMA\0")
+            elif case == "root-embedded-newline":
+                (p / "dt/compatible").write_bytes(b"other\ngoogle,ZUMA SHIBA\0google,ZUMA\0")
+            elif case == "root-unterminated":
+                (p / "dt/compatible").write_bytes(b"google,ZUMA\0google,ZUMA SHIBA")
         (p / "proc/mounts").write_text("rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n" + ("/dev/sda1 /mnt ext4 rw 0 0\n" if case == "mounted" else ""))
         if case == "writable": (blocks / "sdc/ro").write_text("0\n")
         elif case == "duplicate-label": (blocks / "sda14/uevent").write_text("PARTNAME=boot_a\n")
