@@ -1,29 +1,66 @@
-# Stage79: expiry trace candidate
+# Stage79: observed counter/reset boundary
 
-Built, not yet booted. Kernelff7ade81/runtimecdfe02e, with offline parserfe8b7ee.
-Stage78 remains the hardware baseline: sustained RNDIS/SSH works, while its
-80.34s last-feed-to-last-ALIVE interval leaves nominal60s expiry unexplained.
+Closed hardware trial. GrapheneOS B/build2026102101 and expected bootloader/radio
+were verified at2026-10-30T18:40:05.976673Z; the owner confirmed it unlocked.
+Kernelff7ade81/runtimecdfe02e/parserfe8b7ee booted once. The ADB entry timed out
+after taking effect; fresh Fastboot/UART checks preceded the sole successful
+RAM boot. All approvals, preparers and attempts are consumed; do not replay.
 
-The trace1 profile records issued Linux pings and existing raw counter reads.
-After the same900s feeding deadline, PID1 retains FD3 and may make36read-only
-observations from its existing5s loop. Timer/control settings are unchanged.
-Console/extra reads may perturb timing; separate zero facts are uncorrelated.
-See [source contracts](watchdog-expiry.md).
+The host accepted46stable samples/10decreasing pairs,710.09s span, last sampled
+uptime725.26s and140feed advances. Initial/final SSH PTY passed. Four LUNs and
+all62partition associations match the Android baseline; all66nodes are read-only.
+Two direct64KiB boot_b reads agree at
+cb1765804524c15479e1a3e88447d1d30ba8fba56154a5c6ee38bde105a2723d.
+No experimental data write, storage mount or persistent allocation occurred.
 
-Native Pyrocene normalization retained106settings. Full compile/link passed,
-including five exact ccache compiler/source/-Werror AArch64 REL object checks.
-All51packed-ash PID1 cases and14packed-image auth/PTY/RO-I/O checks passed;
-these use modeled devices or disposable builder RAM, not the Pixel hardware.
+## Counter evidence
 
-RAM image19988480B, SHA256
+There are178user feeds,180issued-ping records and419raw samples. The last
+traced write is sequence180/PID1 at898.097115835s. STOP has no timestamp: its
+declared deadline is900.89s and the first post-stop observation is903.16s.
+Sixteen post-stop observations ran with FD3 retained and no later traced ping.
+
+At953.608658627s the counter is4897; at958.652655049s it is64849, with unchanged
+WTCON0001af39/frequency24576000/valid1. The increase fits one65455-count reload
+near the nominal60.0004167s period, within one count. Across220no-ping decrease
+intervals longer than1s, nominal counter-time/kernel-boottime ratios span
+0.99965387..1.00045498. No raw zero or PID1 timeleft-zero sample was captured.
+
+Mainline still executes a counter read at978.828641550s,80.731525715s after the
+last traced write, then stock recovery follows. Nominal60s reset remains
+unqualified. The trace narrows the problem without identifying the increase's
+writer or reset-gating cause. Hardware autoreload is phase-consistent, not
+proven; non-ping control writes/external writers remain outside the trace.
+DBGACK_MASK is set and conditionally masks outputs, but active DBGACK and the
+later PMU reset gates were not observed. Extra queries/console can perturb
+behavior. Do not change divider/count arithmetic based on this result.
+
+![Sampled counter after the last traced write](assets/watchdog-stage79.svg)
+
+## Recovery and next work
+
+Fresh CL0 watchdog reset metadata/code0xcbea follows the last mainline record;
+later reset metadata includes mixed PIN/PO flags. Three stock kernel starts
+were captured, with Mali/list_debug BUG/Oops during recovery and final Android
+boot reason kernel_panic. No mainline panic pattern was captured. Kernel-start
+counts and later panic metadata do not identify every physical reset's cause.
+
+UART2140913B, SHA256
+92f2a8355b916f693aa939f27c44790f891c6b97ae5485f712679623f964171f,
+mode0600/TX0/errors[]. The1260s boot-relative capture ended; reader/guard/host
+are terminal0. Independent checks find no UART holder or temporary host address.
+No agent return reboot was used. Keep both jig cables attached in future trials.
+
+Image19988480B/SHA256
 7a448f7a5f1a452683bd426cf111c2bcf220c9cb142756228b8214d9d9682b47.
-Compressed initrd14834509B, leaving894131B before the stock DTB load address.
-Artifact directory: ~/Sources/linux/pixel8-shiba/artifacts/mainline-watchdog-expiry-79/;
-source/native evidence: ../watchdog-expiry-source/.
+Evidence: ~/Sources/linux/pixel8-shiba/artifacts/mainline-watchdog-expiry-79/
+closeout.json,hardware-independent-assessment-1.json,hardware-summary-1.json,
+ufs-assessment-1.json,host-traffic-result.json,android-final.json and private UART.
+Source/native evidence remains in ../watchdog-expiry-source/.
 
-Proposed trial retains the two direct64KiB boot_b reads, read-only block nodes,
-RNDIS/SSH,850s host bound and1260s receive-only UART capture. No storage mount,
-experimental data write or persistent allocation. Fresh image-scoped owner
-approval and hardware observations remain pending. Keep both jig cables attached
-through recovery. Encrypted root next needs qualified filesystem/crypto I/O,
-headless unlock/recovery and PID1-to-stage2 watchdog ownership.
+Next: source-level reset-route/conditional-output analysis, then loop/device-
+mapper/ext4 and real mapped encrypted RAM I/O before ordinary UFS filesystem
+persistence and headless encrypted Mobile NixOS. The separate
+[compact crypto userspace](crypto-userspace.md) is built and native-tested;
+it was not substituted into this trial. The crypto kernel profile has not
+been implemented yet. See [source contracts](watchdog-expiry.md).
