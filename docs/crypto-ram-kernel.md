@@ -6,6 +6,7 @@ device-mapper, dm-crypt and ext4. Two loop devices are pre-created. Generic
 AES/XTS and ARM64 Crypto Extensions are included; the latter registers only
 when the CPU supports it. Kernel keys permit ordinary cryptsetup keyring use.
 Ext4 includes POSIX ACLs and security-label attributes for later root reuse.
+File locking supports cryptsetup's default LUKS2 metadata locks.
 The release suffix is `-shiba-crypto-ram1`.
 
 This profile prepares a disposable tmpfs file -> loop -> LUKS2/dm-crypt ->
@@ -47,3 +48,22 @@ SHA256 cf7ff1920395ac950afc766d05f83df1e14bfa9c663eebcc4eaf2b293b3fce97.
 The explicit builder used localjobs0 and persistent /var/cache/ccache. All seven
 pre-existing package derivations are unchanged. No new boot image or phone trial
 was produced here. Evidence: ~/Sources/linux/pixel8-shiba/artifacts/crypto-ram-kernel/.
+
+## Stage80 file-locking gap
+
+The first RAM trial reached mainline, RNDIS/SSH and read-only UFS, but LUKS2
+formatting failed with `Cannot format device /dev/loop0.` Cleanup completed and
+the worker exited. The original qualified config omitted `FILE_LOCKING`; its
+actual `__arm64_sys_flock` stub returns `ENOSYS`. Default LUKS2 header writes
+require that syscall. The earlier rootless regular-file test used
+`--disable-locks`, so it did not cover this kernel dependency.
+
+A fresh packed ARM differential reproduces the same format error when seccomp
+returns `ENOSYS` for `flock`; default locking succeeds without the filter, while
+`--disable-locks` masks the failure. The crypto profile now requests
+`CONFIG_FILE_LOCKING=y` and keeps metadata locking enabled. Native normalization,
+full kernel qualification and another reviewed phone trial remain before the
+correction is hardware-qualified. The release label is retained; exact config,
+kernel and boot-image hashes distinguish the candidates. Later dm-crypt/ext4
+I/O can still expose additional dependencies. Evidence:
+~/Sources/linux/pixel8-shiba/artifacts/mainline-ram-crypto-80/native-locking-2/.
