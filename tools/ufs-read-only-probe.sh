@@ -6,7 +6,7 @@ export PATH=/bin
 bb() { /bin/busybox "$@"; }
 emit() { echo "<6>$*" >/dev/kmsg; }
 trial=${SHIBA_DEBUG_TRIAL:-mainline-ufs-read-only-71}
-case "$trial" in mainline-ufs-read-only-71|mainline-ufs-bounded-write-73|mainline-ufs-block-write-75) ;; *) exit 1 ;; esac
+case "$trial" in mainline-ufs-read-only-71|mainline-ufs-bounded-write-73|mainline-ufs-block-write-75|mainline-ram-crypto-80) ;; *) exit 1 ;; esac
 attempt=0
 while [ "$attempt" -lt 30 ]; do
     disks=0

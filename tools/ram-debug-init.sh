@@ -9,15 +9,24 @@ emit() { echo "<6>$*" >/dev/kmsg; }
 # Empty mode preserves existing packed trials without a new library dependency.
 watchdog_mode_allowed() {
     case "$1:$2:$3" in
+        :mainline-ram-crypto-80:*) return 1 ;;
         :*) return 0 ;;
         core78:mainline-ufs-read-only-71:1|core79:mainline-ufs-read-only-71:1) return 0 ;;
+        core80:mainline-ram-crypto-80:1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ramcrypto_worker_allowed() {
+    case "$1:$2:$3:$4" in
+        core80:mainline-ram-crypto-80:1:1) return 0 ;;
         *) return 1 ;;
     esac
 }
 
 watchdog_runtime_step() {
     case "$watchdog_mode" in
-        core78) watchdog_tick "$1" || : ;;
+        core78|core80) watchdog_tick "$1" || : ;;
         core79)
             watchdog_tick "$1" || :
             watchdog_observe_after_stop || :
@@ -70,6 +79,7 @@ case "$trial" in
     mainline-ufs-read-only-71) usb_serial=shiba-ufs71 ;;
     mainline-ufs-bounded-write-73) usb_serial=shiba-ufs73 ;;
     mainline-ufs-block-write-75) usb_serial=shiba-ufs75 ;;
+    mainline-ram-crypto-80) usb_serial=shiba-crypto80 ;;
     *) trial=invalid; usb_serial=shiba-invalid ;;
 esac
 export SHIBA_DEBUG_TRIAL=$trial
@@ -91,6 +101,7 @@ if [ -n "$watchdog_mode" ]; then
     case "$watchdog_mode" in
         core78) emit "SHIBA_MAINLINE_VARIANT variant=mainline-watchdog-core-78" ;;
         core79) emit "SHIBA_MAINLINE_VARIANT variant=mainline-watchdog-expiry-79" ;;
+        core80) emit "SHIBA_MAINLINE_VARIANT variant=mainline-ram-crypto-80" ;;
     esac
 fi
 emit "SHIBA_MAINLINE_INIT_REACHED trial=$trial release=$(bb uname -r)"
@@ -142,7 +153,7 @@ else
     emit "SHIBA_RNDIS_ERROR trial=$trial phase=configfs"
 fi
 
-if [ "$trial" = mainline-ufs-read-only-71 ] && [ -x /libexec/ufs-read-only-probe.sh ]; then
+if { [ "$trial" = mainline-ufs-read-only-71 ] || [ "$trial" = mainline-ram-crypto-80 ]; } && [ -x /libexec/ufs-read-only-probe.sh ]; then
     bb timeout -s KILL 40 /bin/sh /libexec/ufs-read-only-probe.sh >/run/ufs-probe.log 2>&1 &
     emit "SHIBA_UFS_PROBE_STARTED trial=$trial pid=$!"
 fi
@@ -164,6 +175,16 @@ fi
 if [ -n "$watchdog_mode" ]; then
     read uptime rest </proc/uptime
     watchdog_begin /sys/class/watchdog/watchdog0 /dev/watchdog0 /run/watchdog "$uptime" || :
+fi
+
+if [ "$trial" = mainline-ram-crypto-80 ]; then
+    if ramcrypto_worker_allowed "$watchdog_mode" "$trial" "${wdt_owned:-0}" "${wdt_feeding:-0}"; then
+        # The worker waits for each child; PID1 keeps feeding independently.
+        /bin/sh /libexec/crypto-ram-worker.sh 3>&- >/run/crypto-ram-worker.log 2>&1 &
+        emit "SHIBA_RAM_CRYPTO_SUPERVISOR trial=$trial pid=$!"
+    else
+        emit "SHIBA_RAM_CRYPTO_REFUSED gate=watchdog-owner"
+    fi
 fi
 
 count=0

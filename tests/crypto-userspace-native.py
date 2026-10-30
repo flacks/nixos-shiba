@@ -43,6 +43,7 @@ with tempfile.TemporaryDirectory(prefix='shiba-crypto-preflight-',dir='/dev/shm'
     # Public disposable fixture values, passed on stdin; never a user key.
     password = b'SHIBA-PUBLIC-REGULAR-FILE-FIXTURE\n'
     run('cryptsetup',['luksFormat','--type','luks2','--batch-mode','--disable-locks',
+                     '--cipher','aes-xts-plain64','--key-size','512',
                      '--pbkdf','argon2id','--pbkdf-memory','32768','--pbkdf-parallel','1',
                      '--pbkdf-force-iterations','4','--key-file','-',luks],data=password)
     metadata = json.loads(run('cryptsetup',['luksDump','--dump-json-metadata',luks]))
@@ -56,7 +57,8 @@ with tempfile.TemporaryDirectory(prefix='shiba-crypto-preflight-',dir='/dev/shm'
     seed = root/'seed';seed.mkdir()
     payload = b'SHIBA-EXT4-PUBLIC-FIXTURE\n'*8192
     (seed/'proof.txt').write_bytes(payload)
-    run('mke2fs',['-q','-t','ext4','-F','-L','shiba-ram','-U',
+    run('mke2fs',['-q','-t','ext4','-F','-b','4096','-m','0',
+                 '-E','lazy_itable_init=0,lazy_journal_init=0','-L','shiba-ram','-U',
                  'd1272540-e08b-4c1e-b390-59b2c60f8d77','-d',seed,fs])
     with fs.open('rb') as stream:os.fsync(stream.fileno())
     fs_before = digest(fs)

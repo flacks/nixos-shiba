@@ -9,8 +9,10 @@ import tempfile
 
 source = Path(os.environ.get('SHIBA_UFS_PROBE_SOURCE', str(Path(__file__).parents[1] / 'tools/ufs-read-only-probe.sh'))).read_text()
 normal_block = sys.argv[1:] == ['--normal-block']
-assert not sys.argv[1:] or normal_block
-trial = 'mainline-ufs-block-write-75' if normal_block else 'mainline-ufs-read-only-71'
+ram_crypto = sys.argv[1:] == ['--ram-crypto']
+assert not sys.argv[1:] or normal_block or ram_crypto
+trial = ('mainline-ufs-block-write-75' if normal_block else
+         'mainline-ram-crypto-80' if ram_crypto else 'mainline-ufs-read-only-71')
 busybox = shutil.which('busybox') or 'command'
 results = []
 for case in ('success', 'writable', 'invalid-label', 'missing-lun', 'duplicate-label', 'wrong-size', 'short-read', 'different-read'):
