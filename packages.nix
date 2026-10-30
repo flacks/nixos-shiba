@@ -14,6 +14,9 @@ let
       '';
     });
 in {
+  crypto-debug-utils = pkgs.callPackage ./pkgs/crypto-debug-utils {
+    mobileNixosSrc = inputs.mobile-nixos;
+  };
   kernel-config = pkgs.callPackage ./pkgs/kernel { kernelSrc = inputs.linux-shiba; };
   kernel = pkgs.callPackage ./pkgs/kernel {
     kernelSrc = inputs.linux-shiba;

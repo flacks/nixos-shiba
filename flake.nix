@@ -6,6 +6,10 @@
       url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&shallow=1";
       flake = false;
     };
+    mobile-nixos = {
+      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git?ref=refs/heads/master&rev=b9bc743005dc255246268bac25fcd6d0bd627e9e";
+      flake = false;
+    };
   };
   outputs = inputs@{ nixpkgs, ... }: {
     packages.aarch64-linux = import ./packages.nix { inherit inputs; };

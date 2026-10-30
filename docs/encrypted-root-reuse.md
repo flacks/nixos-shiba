@@ -37,10 +37,11 @@ loop would miss blocking passphrase/cryptsetup/recovery/generation operations.
 The new Shiba PID1 watchdog must have an explicit owner and tested handoff into
 real stage2; current900s diagnostic policy is not the installed-system policy.
 
-The current Shiba initrd occupies14833823compressed bytes and leaves894817B
-before the stock DTB load address. Do not assume the MRuby/cryptsetup/full
-NixOS initrd fits. Measure the actual native closure and load bounds before
-choosing packaging changes. UFS sustained writes/filesystems and the reviewed
+The stage79 Shiba initrd occupies14834509compressed bytes and leaves894131B
+before the stock DTB load address. The [compact userspace measurement](crypto-userspace.md)
+reduces the same harness plus selected crypto/ext4/SSH tools to8619983gzip bytes.
+The full MRuby/headless unlock and NixOS closure still needs measurement.
+UFS sustained writes/filesystems and the reviewed
 16/32GiB Android/Linux allocation remain separate gates;78only reads storage.
 
 ## Reusable verification versus historical transactions
