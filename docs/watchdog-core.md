@@ -63,11 +63,32 @@ USB and UFS objects. Release7.3.0-rc7-shiba-watchdog-core1, raw Image7532552byte
 SHA256def04c03b6ba3317babac9a5b8ff4e96bf92e1ab7180b90887809f62e439fac1.
 Artifacts are in `~/Sources/linux/pixel8-shiba/artifacts/watchdog-core-source/`.
 
-Next: integrate the standard device with PID1 liveness, then freeze/review an
-image. The current S3C operations expose no get_timeleft callback; add a read-only
-standard timer observation path before claiming counter progression. Compact
-allowlisted CMU failure-state metadata should make a refused inherited state
-diagnosable during that first canary. A future RAM
+The follow-on observation source adds a Zuma-only get_timeleft callback. It
+queries the validated source rate outside the watchdog lock, then reads WTCON
+and WTCNT under that lock. The source-rate query also reads the existing CMU
+snapshots. Whole-second timeleft is an estimate, not independent proof of clock
+or reset health. Compact allowlisted after-snapshot clock metadata diagnoses a
+refused inherited clock state without extra clock-register reads or writes.
+
+The new RAM init mode `SHIBA_DEBUG_WATCHDOG=core78` is permitted only with the
+read-only stage71 trial and actual PID1. It emits variant78 while retaining
+the stage71 USB serial/probe protocol. PID1 holds FD3 and sends keepalives from
+its existing loop; no separate feeder is spawned. Post-open failures latch
+feeding off and retain FD3, because closing a nowayout descriptor sends an
+extra ping. A queued pre-open core worker can still deliver a residual ping
+after ownership begins. Class state describes WDOG_ACTIVE, not inherited
+hardware operation before open.
+
+This diagnostic stops user feeding900seconds after its initial uptime sample.
+It samples uptime again immediately before opening or writing; scheduler stalls
+after that check and slow MMIO remain outside its precise timing guarantee.
+Readback allows the coarse60-to-59second pair; lower values must increase and
+must reach at least55seconds. Logging/status failures also stop user feeding.
+Native packed BusyBox PID1 namespace tests exercise real FD, subshell, parser,
+deadline and failure behavior against synthetic class responses and harmless
+character devices. They do not prove silicon adoption or controlled expiry.
+
+Next: freeze/review an image and host observer. A future RAM
 boot must prove actual PID1 open/keepalive beyond600seconds and controlled loss
 of feeding/recovery. Pre-open kernel feeding alone is insufficient. Legacy
 APM boot-clock/mailbox/PMIC cutoff consumers remain disabled; their cutoff API

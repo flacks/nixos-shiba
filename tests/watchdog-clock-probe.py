@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 source = (Path(sys.argv[1]) / 'drivers/clk/samsung/clk-shiba-peric1.c').read_text()
+assert 'struct shiba_wdt_clock_state *snapshot' in source, 'probe failure snapshot metadata is missing'
 start = source.index('static int shiba_peric1_probe(')
 end = source.index('\nstatic const struct of_device_id', start)
 probe = source[start:end]
@@ -20,6 +21,7 @@ prefix = r'''
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <errno.h>
 typedef uint32_t u32;
 #define __init
@@ -55,6 +57,7 @@ struct clk_hw {struct clk_init_data *init;};
 struct shiba_peric1;
 struct shiba_inherited_clk {struct clk_hw hw;struct shiba_peric1 *cmu;unsigned int path;};
 struct shiba_peric1 {void *top,*peric1,*misc;unsigned long oscillator;struct shiba_inherited_clk clocks[2],wdt_clocks[2];};
+struct shiba_wdt_clock_state {u32 top_mux,top_div,top_gate,user[2],div,gate,qch,pll[4][2];};
 struct clk {unsigned long rate;};
 static int shiba_clock_ops,shiba_wdt_clock_ops;
 static const char *shiba_stock_clock_names[]={"ipclk_hsi2c","gate_hsi2c_clk"};
@@ -66,6 +69,7 @@ static struct shiba_peric1 allocation;
 static struct clk clocks[4];
 static unsigned int lookups[4],maps[3],registered,published,enables,disables,clock_puts,gets,refs;
 static unsigned int calls,fail_call;
+static unsigned int rate_failure,rate_path,logs;
 static int fault(void){return ++calls==fail_call;}
 static bool of_machine_is_compatible(const char *s){assert(!strcmp(s,"google,ZUMA SHIBA"));return !fault();}
 static struct resource *platform_get_resource(struct platform_device *p,int type,int i){assert(type==IORESOURCE_MEM&&i==0);return fault()?NULL:&top;}
@@ -89,7 +93,18 @@ static void *devm_ioremap_resource(struct device *d,struct resource *r){
  return fault()?ERR_PTR(-ENOMEM):(void *)(uintptr_t)r->start;
 }
 static int shiba_inherited_rate(struct shiba_inherited_clk *c,unsigned long *r){assert(c->cmu->peric1);*r=c->path?66624000:399360000;return fault()?-EAGAIN:0;}
-static int shiba_wdt_inherited_rate(struct shiba_inherited_clk *c,unsigned long *r){assert(c->cmu->misc);*r=c->path?6144000:24576000;return fault()?-EAGAIN:0;}
+static int shiba_wdt_inherited_rate(struct shiba_inherited_clk *c,unsigned long *r,struct shiba_wdt_clock_state *s){
+ assert(c->cmu->misc&&s);*r=c->path?6144000:24576000;
+ *s=(struct shiba_wdt_clock_state){.top_mux=2,.top_div=0x11,.top_gate=0x22,.user={0x33,0x44},.div=0x55,.gate=0x66,.qch=0x77,.pll={[2]={0x88,0x99}}};
+ if(fault()){rate_failure=1;rate_path=c->path;return -EAGAIN;}return 0;
+}
+static void dev_err(struct device *d,const char *format,...){
+ assert(rate_failure&&!logs&&strstr(format,"after-snapshot"));logs++;
+ va_list a;va_start(a,format);assert(va_arg(a,unsigned int)==rate_path);assert(va_arg(a,int)==-EAGAIN);
+ unsigned int expected[]={2,0x11,0x22,0x33,0x44,0x55,0x66,0x77,2,0x88,0x99};
+ for(unsigned int i=0;i<ARRAY_SIZE(expected);i++)assert(va_arg(a,unsigned int)==expected[i]);
+ va_end(a);
+}
 static int devm_clk_hw_register(struct device *d,struct clk_hw *hw){assert(hw->init&&hw->init->ops);if(fault())return -ENOMEM;registered++;return 0;}
 static void *shiba_clock_get;
 static int devm_of_clk_add_hw_provider(struct device *d,void *get,void *cmu){
@@ -116,7 +131,7 @@ prefix = prefix.replace('struct device {int unused;};',
 suffix = r'''
 static void reset(unsigned int fail){
  memset(&allocation,0,sizeof(allocation));memset(lookups,0,sizeof(lookups));memset(maps,0,sizeof(maps));
- registered=published=enables=disables=clock_puts=gets=refs=calls=0;fail_call=fail;
+ registered=published=enables=disables=clock_puts=gets=refs=calls=rate_failure=rate_path=logs=0;fail_call=fail;
 }
 int main(void){
  struct platform_device p={.dev={.of_node=&provider}};
@@ -127,6 +142,7 @@ int main(void){
  unsigned int total=calls;
  for(unsigned int i=1;i<=total;i++){
   reset(i);assert(shiba_peric1_probe(&p)<0);assert(refs==0&&enables==disables&&gets==clock_puts&&published<=1);
+  assert(logs==rate_failure);
  }
  printf("CMU probe legacy=%u core=%u: success and %u failure boundaries passed\n",CONFIG_SHIBA_PERIC1_INHERITED_CLOCKS,CONFIG_SHIBA_WDT_CORE_HANDOFF,total);
 }

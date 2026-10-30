@@ -6,6 +6,15 @@ emit() { echo "<6>$*" >/dev/kmsg; }
 
 . /lib/ram-debug-runtime.sh
 
+# Empty mode preserves existing packed trials without a new library dependency.
+watchdog_mode_allowed() {
+    case "$1:$2:$3" in
+        :*) return 0 ;;
+        core78:mainline-ufs-read-only-71:1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # SETUP_BEGIN
 setup_rndis() {
     configfs=$1
@@ -53,6 +62,23 @@ case "$trial" in
     *) trial=invalid; usb_serial=shiba-invalid ;;
 esac
 export SHIBA_DEBUG_TRIAL=$trial
+watchdog_mode=${SHIBA_DEBUG_WATCHDOG:-}
+watchdog_init_pid=0
+if [ -n "$watchdog_mode" ]; then
+    IFS=' ' read -r watchdog_init_pid watchdog_init_stat </proc/self/stat || :
+fi
+if ! watchdog_mode_allowed "$watchdog_mode" "$trial" "$watchdog_init_pid"; then
+    emit "SHIBA_WATCHDOG_MODE_ERROR phase=mode-trial-pid"
+    while :; do bb sleep 5; done
+fi
+if [ "$watchdog_mode" = core78 ]; then
+    if [ ! -r /lib/watchdog-runtime.sh ]; then
+        emit "SHIBA_WATCHDOG_MODE_ERROR phase=missing-library"
+        while :; do bb sleep 5; done
+    fi
+    . /lib/watchdog-runtime.sh
+    emit "SHIBA_MAINLINE_VARIANT variant=mainline-watchdog-core-78"
+fi
 emit "SHIBA_MAINLINE_INIT_REACHED trial=$trial release=$(bb uname -r)"
 emit "SHIBA_USB_RNDIS_INIT trial=$trial"
 bb mkdir -p /run/usb-proof
@@ -121,9 +147,15 @@ if [ "$trial" = mainline-ufs-block-write-75 ] && [ -x /libexec/ufs-read-only-pro
     emit "SHIBA_UFS_PROBE_STARTED trial=$trial pid=$!"
 fi
 
+if [ "$watchdog_mode" = core78 ]; then
+    read uptime rest </proc/uptime
+    watchdog_begin /sys/class/watchdog/watchdog0 /dev/watchdog0 /run/watchdog "$uptime" || :
+fi
+
 count=0
 while :; do
     read uptime rest </proc/uptime
+    if [ "$watchdog_mode" = core78 ]; then watchdog_tick "$uptime" || :; fi
     emit "SHIBA_MAINLINE_ALIVE trial=$trial uptime=$uptime"
     if [ -n "$netif" ] && [ -e "/sys/class/net/$netif" ]; then
         state=$(bb cat /sys/class/udc/11210000.usb/state)

@@ -96,6 +96,15 @@ int main(void) {
  args.args_count=0;assert(shiba_clock_get(&args,&cmu)==ERR_PTR(-EINVAL));
  args.args_count=2;assert(shiba_clock_get(&args,&cmu)==ERR_PTR(-EINVAL));
  unsigned long rates[]={24576000,6144000};
+ struct shiba_wdt_clock_state captured;
+ unsigned long captured_rate;
+ reset(0);assert(shiba_wdt_inherited_rate(&cmu.wdt_clocks[SHIBA_WDT_BUS],&captured_rate,&captured)==0);checked();
+ assert(captured_rate==6144000&&captured.gate==BIT(21)&&captured.qch==2&&captured.div==3);
+ reset(12);assert(shiba_wdt_inherited_rate(&cmu.wdt_clocks[SHIBA_WDT_BUS],&captured_rate,&captured)==-EAGAIN);checked();
+ assert(captured.user[0]==1); /* final sample is retained even when incoherent */
+ registers[2][0x2164/4]=0;
+ reset(0);assert(shiba_wdt_inherited_rate(&cmu.wdt_clocks[SHIBA_WDT_BUS],&captured_rate,&captured)==-EOPNOTSUPP);checked();
+ assert(captured.gate==0);registers[2][0x2164/4]=BIT(21);
  for(unsigned int path=0;path<2;path++) {
   struct clk_hw *hw=&cmu.wdt_clocks[path].hw;
   reset(0);assert(shiba_wdt_clock_ops.prepare(hw)==0);checked();

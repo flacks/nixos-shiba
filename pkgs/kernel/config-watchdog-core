@@ -71,7 +71,7 @@ CONFIG_REGULATOR_FIXED_VOLTAGE=y
 CONFIG_PM=y
 # CONFIG_TYPEC is not set
 # CONFIG_USB_ROLE_SWITCH is not set
-CONFIG_LOCALVERSION="-shiba-watchdog-core1"
+CONFIG_LOCALVERSION="-shiba-watchdog-observe1"
 # CONFIG_LOCALVERSION_AUTO is not set
 # CONFIG_MODULES is not set
 # CONFIG_MAILBOX is not set

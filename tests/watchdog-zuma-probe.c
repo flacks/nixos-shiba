@@ -40,7 +40,9 @@ struct resource {unsigned long start,end;};
 struct clk {int kind;};
 struct regmap {int unused;};
 struct s3c2410_wdt;
-struct watchdog_device {struct s3c2410_wdt *data;struct device *parent;unsigned int timeout,min_timeout,max_timeout,max_hw_heartbeat_ms,bootstatus;unsigned long status;};
+struct watchdog_ops {int unused;};
+static const struct watchdog_ops s3c2410wdt_zuma_ops={0};
+struct watchdog_device {struct s3c2410_wdt *data;struct device *parent;const struct watchdog_ops *ops;unsigned int timeout,min_timeout,max_timeout,max_hw_heartbeat_ms,bootstatus;unsigned long status;};
 struct s3c2410_wdt_variant {int cnt_en_reg,cnt_en_bit,mask_reset_reg,mask_bit;u32 quirks;};
 struct s3c2410_wdt {struct device *dev;struct clk *src_clk,*bus_clk;void *reg_base;struct regmap *pmureg;const struct s3c2410_wdt_variant *drv_data;unsigned int count,max_cnt;int lock;struct watchdog_device wdt_device;};
 static const struct s3c2410_wdt_variant variant={.cnt_en_reg=0x1220,.cnt_en_bit=4,.mask_reset_reg=0x1244,.mask_bit=2,.quirks=QUIRK_ZUMA_BOOT_HANDOFF|QUIRKS_HAVE_PMUREG};
@@ -93,6 +95,7 @@ static int devm_add_action_or_reset(struct device *d,void *callback,void *data){
 static int s3c2410wdt_keepalive(struct watchdog_device *d);
 static int devm_watchdog_register_device(struct device *dev,struct watchdog_device *d){
  assert(d==&allocation.wdt_device&&d->data==&allocation&&d->parent==dev);
+ assert(d->ops==&s3c2410wdt_zuma_ops);
  assert(d->status==(BIT(WDOG_HW_RUNNING)|BIT(WDOG_NO_WAY_OUT)));
  assert(d->timeout==60&&d->max_timeout==87&&d->max_hw_heartbeat_ms==60000&&writes==1);
  if(failed())return -ENOMEM;
