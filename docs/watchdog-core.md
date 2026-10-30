@@ -12,8 +12,9 @@ compile/link pass with all105requested settings,8retired-path exclusions and
 five-Werror objects. Release7.3.0-rc7-shiba-watchdog-observe1, raw Image7532552B,
 SHA256ccfffe950093a4d69742060be4aea83cdba8c7d5f7e0034b21436a1a45a7332d.
 Packed BusyBox PID1 tests pass37synthetic-device namespace cases; the actual
-packed SSH closure passes14native auth/PTY/read-only-I/O checks. Hardware
-ownership and expiry remain unproven.
+packed SSH closure passes14native auth/PTY/read-only-I/O checks. Stage78 has now proved sustained hardware ownership, timer progression and
+RNDIS/SSH/PTY; GrapheneOS B returned. Nominal60second expiry remains unqualified.
+See [the hardware result](watchdog-stage78.md).
 
 Candidate78 is19988480B, SHA256
 777607cad2ea0f231b9a3d4df5f8f56e5cf44cd288fe7ab005f47af31a6dba46.
@@ -104,8 +105,10 @@ Native packed BusyBox PID1 namespace tests exercise real FD, subshell, parser,
 deadline and failure behavior against synthetic class responses and harmless
 character devices. They do not prove silicon adoption or controlled expiry.
 
-Next: freeze/review an image and host observer. A future RAM
-boot must prove actual PID1 open/keepalive beyond600seconds and controlled loss
-of feeding/recovery. Pre-open kernel feeding alone is insufficient. Legacy
+Stage78 completed the RAM ownership/transport test beyond600seconds and
+returned to GrapheneOS B. Keep the observed80.34second lower bound after the
+last feed as an open timing issue; it does not establish a60second expiry.
+Next: resolve that timing and integrate headless encrypted-root userspace.
+Pre-open kernel feeding alone remains insufficient. Legacy
 APM boot-clock/mailbox/PMIC cutoff consumers remain disabled; their cutoff API
 is not reinterpreted as a normal watchdog lease.
