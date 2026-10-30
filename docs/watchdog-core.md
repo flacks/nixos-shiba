@@ -2,9 +2,9 @@
 
 Stage77 qualified the bounded normal UFS write/flush/read/restore and RNDIS/SSH
 path. This source slice replaces the legacy600second feeder with the standard
-S3C/watchdog-core interface. It is implemented in the paired
-`shiba/watchdog-core` feature worktrees; native build, PID1 integration and
-hardware acceptance are still pending. It is not a qualified boot candidate.
+S3C/watchdog-core interface. Kernel0a9a4cc and standalonec7e812d are integrated
+and privately pushed. Native normalization and full compile/link passed on
+Pyrocene; PID1 integration and hardware acceptance remain pending.
 
 The new `kernel-watchdog-core[-config]` outputs use the stage75/77 configuration
 as their basis, retain USB/RNDIS and guarded **read-only** UFS, and enable
@@ -56,8 +56,18 @@ acquisition failures and changeset construction. OF/CCF/devres/secure-firmware
 APIs are modeled boundaries. These tests do not prove native linkage, real
 devres teardown, an observed CMU_MISC state or silicon behavior.
 
-Next: native normalization/compile/link with persistent ccache; integrate the
-standard device with PID1 liveness, then freeze/review an image. A future RAM
+Native validation retained all105 requested settings and the eight exclusions;
+olddefconfig made no change. The full build matched the normalized configuration,
+produced AArch64 objects/linkage and passed-Werror for clock, watchdog, DT,
+USB and UFS objects. Release7.3.0-rc7-shiba-watchdog-core1, raw Image7532552bytes,
+SHA256def04c03b6ba3317babac9a5b8ff4e96bf92e1ab7180b90887809f62e439fac1.
+Artifacts are in `~/Sources/linux/pixel8-shiba/artifacts/watchdog-core-source/`.
+
+Next: integrate the standard device with PID1 liveness, then freeze/review an
+image. The current S3C operations expose no get_timeleft callback; add a read-only
+standard timer observation path before claiming counter progression. Compact
+allowlisted CMU failure-state metadata should make a refused inherited state
+diagnosable during that first canary. A future RAM
 boot must prove actual PID1 open/keepalive beyond600seconds and controlled loss
 of feeding/recovery. Pre-open kernel feeding alone is insufficient. Legacy
 APM boot-clock/mailbox/PMIC cutoff consumers remain disabled; their cutoff API

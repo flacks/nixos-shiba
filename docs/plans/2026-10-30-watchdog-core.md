@@ -57,8 +57,16 @@ gap. The corrected divider, near-reload readback, shared IRQ-disabled reload
 section and no-disarm start/timeout/restart paths have regression coverage.
 The new DT binding passes meta-schema validation and valid/invalid node cases.
 
-Native normalization/compile/link (step6), PID1 liveness (step7), real CCF/devres
-and firmware interactions, observed CMU_MISC eligibility and silicon acceptance
-remain pending. The coexistence tests model external prerequisites from the
-qualified native config. No new image is built or approved. Power-loss durability,
-filesystems/encryption, suspend and storage allocation remain separate milestones.
+Step6 passed natively on Pyrocene: all105 requested settings retained,
+eight exclusions checked separately, olddefconfig idempotent, full AArch64
+compile/link and five-Werror objects. Source is integrated/private-pushed at
+kernel0a9a4cc/standalonec7e812d. See native-{config,kernel}-1/qualification.json
+and native-completion-1.json under the watchdog-core-source artifact directory.
+
+PID1 liveness (step7), a standard read-only timer observation path (current S3C
+ops lacks get_timeleft), real CCF/devres/firmware interactions, observed CMU_MISC
+eligibility and silicon acceptance remain pending. Add compact allowlisted CMU
+failure-state metadata for the first canary. The coexistence tests model external
+prerequisites from the qualified native config. No new Android boot image is
+built or approved. Power-loss durability, filesystems/encryption, suspend and
+storage allocation remain separate milestones.
