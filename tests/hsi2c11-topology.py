@@ -5,7 +5,7 @@ from pathlib import Path
 import hashlib, subprocess, sys, tempfile
 raw=(Path(sys.argv[1])/'drivers/soc/samsung/shiba-hsi2c11-adapter.c').read_text()
 clock_raw=(Path(sys.argv[1])/'drivers/clk/samsung/clk-shiba-peric1.c').read_text()
-clock_gate=clock_raw[clock_raw.index('static const char * const shiba_stock_clock_names[]'):clock_raw.index('static int shiba_peric1_probe')]
+clock_gate=clock_raw[clock_raw.index('static const char * const shiba_stock_clock_names[]'):clock_raw.index('static const char * const shiba_wdt_clock_names[]')]
 source='\n'.join(l for l in raw.splitlines() if not l.startswith('#include'))
 prefix=r"""
 #include <assert.h>

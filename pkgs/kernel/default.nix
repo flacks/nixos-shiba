@@ -9,6 +9,7 @@
   python3,
   kernelSrc,
   configOnly ? true,
+  configFile ? ./config,
 }:
 
 assert kernelCcacheStdenv.buildPlatform.system == "aarch64-linux";
@@ -41,10 +42,10 @@ kernelCcacheStdenv.mkDerivation {
   configurePhase = ''
     runHook preConfigure
     read -r -a kernelMakeFlags <<< "$makeFlags"
-    make "''${kernelMakeFlags[@]}" KCONFIG_ALLCONFIG=${./config} allnoconfig
+    make "''${kernelMakeFlags[@]}" KCONFIG_ALLCONFIG=${configFile} allnoconfig
     # Kconfig must retain every explicitly requested setting. Never silently
     # drop a USB/logging dependency because a parent option was omitted.
-    python3 ${./verify-config.py} ${./config} .config
+    python3 ${./verify-config.py} ${configFile} .config
     cp .config normalized.config
     make "''${kernelMakeFlags[@]}" olddefconfig
     cmp normalized.config .config

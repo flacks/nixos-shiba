@@ -13,6 +13,7 @@ assert text.count("static int shiba_consumer_gate(")==1
 text=text[:text.index("static const char * const shiba_stock_clock_names[]")]
 text="\n".join(line for line in text.splitlines() if not line.startswith("#include"))
 header="\n".join(line for line in source_path.with_name("clk-shiba-peric1-state.h").read_text().splitlines() if not line.startswith("#include"))
+header += "\n" + "\n".join(line for line in source_path.with_name("clk-shiba-wdt-state.h").read_text().splitlines() if not line.startswith("#include"))
 fixture=json.loads((Path(__file__).parent/"fixtures/peric1-inherited-state.json").read_text())
 prefix=r"""
 #include <assert.h>
@@ -28,6 +29,9 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define div_u64(n,d) ((n)/(d))
 #define __iomem
+#define CONFIG_SHIBA_WDT_CORE_HANDOFF 0
+#define CONFIG_SHIBA_PERIC1_INHERITED_CLOCKS 1
+#define IS_ENABLED(x) (x)
 #define container_of(ptr,type,member) ((type *)((char *)(ptr)-offsetof(type,member)))
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 struct clk_hw { int unused; };
@@ -63,6 +67,7 @@ static void verify_reads(void) {
 }
 int main(void) {
 SEED
+ (void)shiba_wdt_clock_ops;
  struct shiba_peric1 cmu={.top=registers[0],.peric1=registers[1],.oscillator=24576000};
  for(unsigned int i=0;i<2;i++){cmu.clocks[i].cmu=&cmu;cmu.clocks[i].path=i;}
  assert(!shiba_clock_ops.disable && !shiba_clock_ops.unprepare && !shiba_clock_ops.set_rate);

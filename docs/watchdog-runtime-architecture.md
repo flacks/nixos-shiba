@@ -1,6 +1,6 @@
 # Moving Shiba from bounded feeding to a normal watchdog
 
-Enabling `WATCHDOG` alone currently disables the working USB and guarded UFS
+In the inspected baseline, enabling `WATCHDOG` alone disables the USB and guarded UFS
 profiles. A four-case Kconfig probe reproduces this using the actual watchdog,
 USB and storage definitions with external prerequisites from the native stage75
 config. Replacing the ten-minute feeder needs coordinated configuration, DT,
@@ -8,9 +8,12 @@ clock, PMU and watchdog ownership work. Extending its timer is not that replacem
 
 This map inspects linux-shiba `b0238a7831817b57882ff2f79b6ca00ec01fbf58` and
 nixos-shiba `2d9e9bb2123ae9b145ef99a0785d5e7d47b0d163`. It changes no runtime
-source or stage75 binding. The frozen stage75 candidate remains the next physical
-test, with its existing readiness/approval request pending. Do not replace it,
-reuse consumed approvals or run its preparer again.
+source or stage75 binding. Subsequent stage76 diagnosed the root-compatible
+list gate and stage77 passed the normal bounded write/flush/read/restore plus
+RNDIS/SSH test, with GrapheneOS B recovery verified. All those approvals and
+preparers are consumed. The new [watchdog-core source slice](watchdog-core.md)
+is implemented in feature worktrees and passes focused host checks; native
+build, PID1 integration and hardware acceptance remain pending.
 
 ## Current owners and boundaries
 
@@ -43,7 +46,8 @@ lose the topology/data-guard configuration. The existing storage-only103case
 test models the bridge as an external prerequisite; the new combined probe
 includes its real `!WATCHDOG` dependency and the real USB definition.
 
-`shiba-mailbox-handoff.c` and `shiba-pmic-id.c` capture the published cutoff and
+`shiba-mailbox-handoff.c`, `shiba-pmic-id.c` and `clk-shiba-apm-boot.c`
+capture the published cutoff and
 require it to remain nonzero/unchanged, with a five-second margin and their own
 transaction deadline. A normal-watchdog migration must preserve or deliberately
 replace this boot diagnostic contract. Do not reinterpret its return value as
@@ -70,11 +74,12 @@ properties, including the root compatibility used by the Shiba guards.
 | Vendor extra | enable-cl0-fiq | use_multistage_wdt |
 
 Both clocks reference `/clock-controller@26040000`, compatible
-`samsung,zuma-clock`, one clock argument. The existing
+`samsung,zuma-clock`, one clock argument. When enabled, the inspected
 `clk-shiba-peric1.c` driver binds that node as `shiba-peric1-inherited` but serves
 only USI11 IDs0x585/0x57c. The actual lookup rejects watchdog IDs1/1253/1254 with
 ENOENT; seven host UBSan controls cover those rejections, both existing clocks
-and malformed argument counts. Its TOP MMIO claim and OF provider must be
+and malformed argument counts. The qualified75/77profile has this partial
+provider disabled. Its TOP MMIO claim and OF provider must be
 coordinated when extending clock support; a second driver/provider cannot simply
 claim the same node. Existing APM/HSI0 bridges also cover specific consumers,
 rather than implementing the complete stock CAL clock provider. The saved
