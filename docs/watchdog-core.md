@@ -4,7 +4,23 @@ Stage77 qualified the bounded normal UFS write/flush/read/restore and RNDIS/SSH
 path. This source slice replaces the legacy600second feeder with the standard
 S3C/watchdog-core interface. Kernel0a9a4cc and standalonec7e812d are integrated
 and privately pushed. Native normalization and full compile/link passed on
-Pyrocene; PID1 integration and hardware acceptance remain pending.
+Pyrocene. Those commits describe the initial core qualification below.
+
+The current observation follow-up is kernel44400d27, runtime764388f and
+host3f4f71e, integrated and privately pushed. Native normalization and full
+compile/link pass with all105requested settings,8retired-path exclusions and
+five-Werror objects. Release7.3.0-rc7-shiba-watchdog-observe1, raw Image7532552B,
+SHA256ccfffe950093a4d69742060be4aea83cdba8c7d5f7e0034b21436a1a45a7332d.
+Packed BusyBox PID1 tests pass37synthetic-device namespace cases; the actual
+packed SSH closure passes14native auth/PTY/read-only-I/O checks. Hardware
+ownership and expiry remain unproven.
+
+Candidate78 is19988480B, SHA256
+777607cad2ea0f231b9a3d4df5f8f56e5cf44cd288fe7ab005f47af31a6dba46.
+It retains read-only71protocol/USBserial, with a distinct78variant and the new
+watchdog library. Source/native evidence lives in
+`~/Sources/linux/pixel8-shiba/artifacts/watchdog-runtime-source/`; the reviewed
+image and session evidence lives in `artifacts/mainline-watchdog-core-78/`.
 
 The new `kernel-watchdog-core[-config]` outputs use the stage75/77 configuration
 as their basis, retain USB/RNDIS and guarded **read-only** UFS, and enable
@@ -56,7 +72,7 @@ acquisition failures and changeset construction. OF/CCF/devres/secure-firmware
 APIs are modeled boundaries. These tests do not prove native linkage, real
 devres teardown, an observed CMU_MISC state or silicon behavior.
 
-Native validation retained all105 requested settings and the eight exclusions;
+The initial core native validation retained all105 requested settings and the eight exclusions;
 olddefconfig made no change. The full build matched the normalized configuration,
 produced AArch64 objects/linkage and passed-Werror for clock, watchdog, DT,
 USB and UFS objects. Release7.3.0-rc7-shiba-watchdog-core1, raw Image7532552bytes,
