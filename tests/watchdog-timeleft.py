@@ -15,12 +15,15 @@ for name in ['s3c2410wdt_ops', 's3c2410wdt_zuma_ops']:
     tables.append(table.group())
 prefix = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define BIT(n) (1U<<(n))
+#define IS_ENABLED(x) (x)
+#define CONFIG_SHIBA_WDT_DIAGNOSTICS 0
 #define S3C2410_WTCON 0
 #define S3C2410_WTCNT 8
 #define S3C2410_WTCON_RSTEN BIT(0)

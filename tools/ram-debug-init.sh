@@ -10,7 +10,18 @@ emit() { echo "<6>$*" >/dev/kmsg; }
 watchdog_mode_allowed() {
     case "$1:$2:$3" in
         :*) return 0 ;;
-        core78:mainline-ufs-read-only-71:1) return 0 ;;
+        core78:mainline-ufs-read-only-71:1|core79:mainline-ufs-read-only-71:1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+watchdog_runtime_step() {
+    case "$watchdog_mode" in
+        core78) watchdog_tick "$1" || : ;;
+        core79)
+            watchdog_tick "$1" || :
+            watchdog_observe_after_stop || :
+            ;;
         *) return 1 ;;
     esac
 }
@@ -71,13 +82,16 @@ if ! watchdog_mode_allowed "$watchdog_mode" "$trial" "$watchdog_init_pid"; then
     emit "SHIBA_WATCHDOG_MODE_ERROR phase=mode-trial-pid"
     while :; do bb sleep 5; done
 fi
-if [ "$watchdog_mode" = core78 ]; then
+if [ -n "$watchdog_mode" ]; then
     if [ ! -r /lib/watchdog-runtime.sh ]; then
         emit "SHIBA_WATCHDOG_MODE_ERROR phase=missing-library"
         while :; do bb sleep 5; done
     fi
     . /lib/watchdog-runtime.sh
-    emit "SHIBA_MAINLINE_VARIANT variant=mainline-watchdog-core-78"
+    case "$watchdog_mode" in
+        core78) emit "SHIBA_MAINLINE_VARIANT variant=mainline-watchdog-core-78" ;;
+        core79) emit "SHIBA_MAINLINE_VARIANT variant=mainline-watchdog-expiry-79" ;;
+    esac
 fi
 emit "SHIBA_MAINLINE_INIT_REACHED trial=$trial release=$(bb uname -r)"
 emit "SHIBA_USB_RNDIS_INIT trial=$trial"
@@ -147,7 +161,7 @@ if [ "$trial" = mainline-ufs-block-write-75 ] && [ -x /libexec/ufs-read-only-pro
     emit "SHIBA_UFS_PROBE_STARTED trial=$trial pid=$!"
 fi
 
-if [ "$watchdog_mode" = core78 ]; then
+if [ -n "$watchdog_mode" ]; then
     read uptime rest </proc/uptime
     watchdog_begin /sys/class/watchdog/watchdog0 /dev/watchdog0 /run/watchdog "$uptime" || :
 fi
@@ -155,7 +169,7 @@ fi
 count=0
 while :; do
     read uptime rest </proc/uptime
-    if [ "$watchdog_mode" = core78 ]; then watchdog_tick "$uptime" || :; fi
+    if [ -n "$watchdog_mode" ]; then watchdog_runtime_step "$uptime" || :; fi
     emit "SHIBA_MAINLINE_ALIVE trial=$trial uptime=$uptime"
     if [ -n "$netif" ] && [ -e "/sys/class/net/$netif" ]; then
         state=$(bb cat /sys/class/udc/11210000.usb/state)

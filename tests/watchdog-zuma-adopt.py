@@ -33,6 +33,8 @@ prefix = r'''
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define BIT(n) (1UL << (n))
+#define IS_ENABLED(x) (x)
+#define CONFIG_SHIBA_WDT_DIAGNOSTICS 0
 #define __iomem
 #define S3C2410_WTCON 0
 #define S3C2410_WTDAT 4

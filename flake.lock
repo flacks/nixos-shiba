@@ -3,10 +3,10 @@
     "linux-shiba": {
       "flake": false,
       "locked": {
-        "lastModified": 1793374101,
-        "narHash": "sha256-429lzZaGiS6QoiycByznRyZpxUkZXzPe1HwDm4zNbGI=",
+        "lastModified": 1793380134,
+        "narHash": "sha256-vwmiSfhBpr0+yA7FPjs6knt5gy51fzFJEg7/47+A9tU=",
         "ref": "refs/heads/shiba/bringup",
-        "rev": "44400d27a932a4938dcdfa4889d6a9bba7ec19ba",
+        "rev": "ff7ade81fd39ccff3c1c3f27c514fae7633a3f20",
         "shallow": true,
         "type": "git",
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"

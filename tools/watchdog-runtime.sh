@@ -67,6 +67,8 @@ watchdog_begin() {
     wdt_feeding=0
     wdt_feeds=0
     wdt_stopped=0
+    wdt_observation_count=0
+    wdt_observation_failed=0
     # POSIX $$ remains the parent's PID in a subshell. Read our real PID
     # with the shell builtin, not a cat child that would report its own PID.
     IFS=' ' read -r wdt_owner wdt_proc_stat </proc/self/stat || { watchdog_stop pid; return 1; }
@@ -80,6 +82,7 @@ watchdog_begin() {
     watchdog_time "$4" || { watchdog_stop uptime; return 1; }
     wdt_last_cs=$wdt_now_cs
     wdt_deadline_cs=$((wdt_now_cs + 90000))
+    wdt_observation_last_cs=$wdt_deadline_cs
     [ -c "$wdt_dev" ] && [ -r "$wdt_sys/timeleft" ] || { watchdog_stop preflight; return 1; }
     IFS= read -r wdt_identity <"$wdt_sys/identity" &&
     IFS= read -r wdt_nowayout <"$wdt_sys/nowayout" &&
@@ -134,4 +137,43 @@ watchdog_tick() {
     wdt_last_cs=$wdt_now_cs
     watchdog_status || { watchdog_stop status; return 1; }
     emit "SHIBA_WATCHDOG_FEED owner=$wdt_owner feeds=$wdt_feeds uptime_cs=$wdt_now_cs before=$wdt_before after=$wdt_after" || { watchdog_stop emit; return 1; }
+}
+
+watchdog_observation_fail() {
+    wdt_observation_failed=1
+    emit "SHIBA_WATCHDOG_OBSERVE_ERROR owner=$wdt_owner phase=$1 samples=$wdt_observation_count" || :
+    return 1
+}
+
+# The new diagnostic mode calls this from PID1's existing loop. It never
+# writes, opens or closes the watchdog; zero is a valid post-stop observation.
+# Read fresh uptime here: the feed path can cross the deadline after its
+# caller sampled uptime, so reusing the caller's value would reject this step.
+watchdog_observe_after_stop() {
+    watchdog_is_owner || return 1
+    [ "${wdt_owned:-0}" = 1 ] && [ "${wdt_stopped:-0}" = 1 ] &&
+        [ "${wdt_feeding:-1}" = 0 ] && [ "${wdt_reason:-}" = deadline ] || return 1
+    [ "${wdt_observation_failed:-0}" = 0 ] &&
+        [ "${wdt_observation_count:-0}" -lt 36 ] || return 1
+    wdt_observation_count=$((wdt_observation_count + 1))
+    IFS=' ' read -r wdt_observation_uptime wdt_observation_idle </proc/uptime &&
+        watchdog_time "$wdt_observation_uptime" || { watchdog_observation_fail uptime; return 1; }
+    [ "$wdt_now_cs" -ge "$wdt_deadline_cs" ] &&
+        [ "$wdt_now_cs" -ge "${wdt_observation_last_cs:-$wdt_deadline_cs}" ] || {
+        watchdog_observation_fail regression; return 1;
+    }
+    wdt_observation_last_cs=$wdt_now_cs
+    IFS= read -r wdt_state <"$wdt_sys/state" &&
+    IFS= read -r wdt_nowayout <"$wdt_sys/nowayout" &&
+    IFS= read -r wdt_timeout <"$wdt_sys/timeout" || { watchdog_observation_fail class; return 1; }
+    [ "$wdt_state" = active ] && [ "$wdt_nowayout" = 1 ] &&
+        [ "$wdt_timeout" = 60 ] || { watchdog_observation_fail class; return 1; }
+    IFS= read -r wdt_observed_left <"$wdt_sys/timeleft" || { watchdog_observation_fail read; return 1; }
+    case "$wdt_observed_left" in ''|*[!0-9]*|0[0-9]*) watchdog_observation_fail value; return 1 ;; esac
+    [ "${#wdt_observed_left}" -le 2 ] && [ "$wdt_observed_left" -le 60 ] || {
+        watchdog_observation_fail value; return 1;
+    }
+    emit "SHIBA_WATCHDOG_OBSERVE owner=$wdt_owner owned=$wdt_owned feeding=$wdt_feeding feeds=$wdt_feeds sample=$wdt_observation_count uptime_cs=$wdt_now_cs timeleft=$wdt_observed_left" || {
+        watchdog_observation_fail emit; return 1;
+    }
 }

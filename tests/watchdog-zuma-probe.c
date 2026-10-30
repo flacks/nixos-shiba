@@ -1,5 +1,7 @@
 /* Driver flow rather than a duplicated probe state machine. */
 #include <assert.h>
+#define IS_ENABLED(x) (x)
+#define CONFIG_SHIBA_WDT_DIAGNOSTICS 0
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
