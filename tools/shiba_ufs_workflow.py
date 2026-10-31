@@ -55,6 +55,12 @@ class Workflow:
         value = self._observed(action)
         return value.get('observation') if type(value) is dict else None
 
+    def _context(self, action):
+        try:
+            return self.journal.context(action)
+        except (ValueError, OSError):
+            return None
+
     def _endpoint(self, value):
         _require(type(value) is dict and set(value) == {'target_binding','product','unlocked','slot',
                  'userspace','boot_a_bytes','download_bytes'}, 'Missing full bootloader identity')
@@ -66,14 +72,19 @@ class Workflow:
 
     def _original(self, action, *, unused=False):
         value = self._result(action)
-        return (type(value) is dict and value.get('original_sha256') == ORIGINAL_SHA256 and
+        proof = self._context(action)
+        cohort = proof.get('cohort') if type(proof) is dict else None
+        boot = self._context(COHORT_BOOTS[action])
+        return (_cohort_shape(cohort) and cohort['profile'] == 'restore' and type(boot) is dict and
+                _sha(boot.get('boot_nonce')) and cohort['boot_nonce'] == boot['boot_nonce'] and
+                type(value) is dict and value.get('original_sha256') == ORIGINAL_SHA256 and
                 type(value.get('bytes')) is int and value['bytes'] == ORIGINAL_BYTES and
                 value.get('read_only') is True and (not unused or value.get('receiver_unused') is True))
 
     def _cohort(self, action, value):
         _require(_cohort_shape(value), 'Incomplete authenticated cohort')
         boot = COHORT_BOOTS[action]
-        record = self._result(boot)
+        record = self._context(boot)
         _require(type(record) is dict and _sha(record.get('boot_nonce')) and
                  record['boot_nonce'] == value['boot_nonce'] and
                  value['profile'] == BOOT_PROFILES[boot], 'Stale or wrong boot cohort')
@@ -81,9 +92,11 @@ class Workflow:
         _integer(value['uptime_seconds'], 0, 850)
         _integer(value['pid1_start_tick'], 1, 2**64-1)
         for prior in COHORT_BOOTS:
-            observed = self._observed(prior)
+            observed = self._context(prior)
             old = observed.get('cohort') if type(observed) is dict else None
             if not _cohort_shape(old):
+                if prior == 'restore-upload' and action in {'restore-observe','restore-readback'}:
+                    raise ValueError('Admitted original-upload cohort is missing or ambiguous')
                 continue
             if old['boot_nonce'] != value['boot_nonce']:
                 _require(old['host_key_sha256'] != value['host_key_sha256'], 'SSH host key reused across boots')
@@ -105,7 +118,7 @@ class Workflow:
                 self.journal.record_outcome('interval-violation', value)
             raise
 
-    def _admit(self, action, endpoint, cohort, interval):
+    def _admit(self, action, endpoint, cohort, interval, boot_nonce):
         _require(action in set(BOOT_PROFILES) | set(COHORT_BOOTS) | {
             'gate-entry','fallback-flash','return-b-entry','return-b-start','android-final'}, 'Unknown workflow action')
         _require(self.journal.state(action) == 'new', 'Action already consumed or ambiguous')
@@ -119,6 +132,12 @@ class Workflow:
             _require(self._original('gate-read', unused=True), 'Fresh full original gate did not pass')
         if action in BOOT_PROFILES or action in {'fallback-flash','return-b-entry','return-b-start'}:
             self._endpoint(endpoint)
+        if action in BOOT_PROFILES:
+            _require(_sha(boot_nonce), 'Missing pre-generated boot nonce')
+            for prior in BOOT_PROFILES:
+                proof = self._context(prior)
+                if type(proof) is dict:
+                    _require(proof.get('boot_nonce') != boot_nonce, 'Boot nonce reused across actions')
         if action in COHORT_BOOTS:
             self._cohort(action, cohort)
         if action == 'gate-entry':
@@ -154,17 +173,22 @@ class Workflow:
         elif action == 'android-final':
             _require(self.journal.consumed('return-b-start'), 'No Android return cue')
 
-    def dispatch(self, action, perform, *, endpoint=None, cohort=None, interval=None):
+    def dispatch(self, action, perform, *, endpoint=None, cohort=None, interval=None, boot_nonce=None):
         with self.journal.exclusive():
-            self._admit(action, endpoint, cohort, interval)
+            self._admit(action, endpoint, cohort, interval, boot_nonce)
+            proof = {}
+            if boot_nonce is not None:
+                proof['boot_nonce'] = boot_nonce
+            if cohort is not None:
+                proof['cohort'] = dict(cohort)
+            if endpoint is not None:
+                proof['endpoint'] = dict(endpoint)
             # A lost response leaves this consumed even if the adapter raised.
-            self.journal.consume(action)
+            # The admitted key/tick/nonce survive that loss in the same durable
+            # intent, before the adapter can submit any target command.
+            self.journal.consume(action, context=proof)
             outcome = perform()
             _require(type(outcome) is dict, 'Adapter observation must be an object')
             record = {'observation':outcome}
-            if cohort is not None:
-                record['cohort'] = dict(cohort)
-            if endpoint is not None:
-                record['endpoint'] = dict(endpoint)
             self.journal.record_outcome(action, record)
             return outcome

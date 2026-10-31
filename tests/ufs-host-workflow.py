@@ -38,6 +38,8 @@ def refused(label, invoke, exceptions=(ValueError, FileExistsError, BlockingIOEr
 
 
 def run(machine, action, outcome, **proof):
+    if action in workflow.BOOT_PROFILES and 'boot_nonce' in outcome:
+        proof['boot_nonce'] = outcome['boot_nonce']
     def perform():
         calls.append(action)
         return outcome
@@ -46,6 +48,15 @@ def run(machine, action, outcome, **proof):
 
 with tempfile.TemporaryDirectory(prefix='shiba-workflow-', dir='/dev/shm') as temporary:
     fixture_home = Path(temporary)
+    with HostJournal.create(fixture_home/'duplicate-nonce', plan) as journal:
+        machine = workflow.Workflow(journal, approval, binding)
+        run(machine, 'gate-entry', {'android_b_verified':True, 'stage81_final_verified':True})
+        run(machine, 'gate-boot', {'boot_nonce':'1'*64}, endpoint=endpoint)
+        run(machine, 'gate-read', {'original_sha256':ORIGINAL_SHA256,'bytes':67108864,
+            'read_only':True,'receiver_unused':True}, cohort=context('restore','1'*64,'4'*64))
+        run(machine, 'filesystem-boot', {'boot_nonce':'2'*64}, endpoint=endpoint, interval=interval)
+        refused('distinct boot actions require distinct nonces', lambda: run(
+            machine, 'restore-boot', {'boot_nonce':'1'*64}, endpoint=endpoint, interval=interval))
     with HostJournal.create(fixture_home/'main', plan) as journal:
         machine = workflow.Workflow(journal, approval, binding)
         refused('filesystem cannot precede original gate', lambda: run(
@@ -94,6 +105,20 @@ with tempfile.TemporaryDirectory(prefix='shiba-workflow-', dir='/dev/shm') as te
             raise AssertionError('Lost response was hidden')
         assert journal.consumed('restore-upload') and journal.outcome('restore-upload') is None
         checks.append('lost upload is durably consumed without claiming retirement')
+        refused('lost response retains admitted host key', lambda: run(
+            machine, 'restore-observe', {}, cohort=dict(restore_cohort,host_key_sha256='9'*64), interval=interval))
+        with HostJournal.open(fixture_home/'main', plan) as reopened:
+            restarted = workflow.Workflow(reopened, approval, binding)
+            refused('reopening after lost upload retains admitted key', lambda: run(
+                restarted, 'restore-observe', {}, cohort=dict(restore_cohort,host_key_sha256='9'*64), interval=interval))
+        critical = fixture_home/'main'/'restore-upload.intent.json'
+        damaged = json.loads(critical.read_text())
+        damaged['context']['cohort'] = {}
+        critical.chmod(0o600)
+        critical.write_text(json.dumps(damaged)+'\n')
+        critical.chmod(0o400)
+        refused('damaged required upload context fails closed', lambda: run(
+            machine, 'restore-observe', {}, cohort=restore_cohort, interval=interval))
         refused('lost upload never resubmitted', lambda: run(
             machine, 'restore-upload', {}, cohort=restore_cohort, interval=interval))
         refused('failure fallback needs fresh full bootloader', lambda: run(
@@ -119,6 +144,19 @@ with tempfile.TemporaryDirectory(prefix='shiba-workflow-', dir='/dev/shm') as te
             machine, 'filesystem-boot', {'boot_nonce':'2'*64}, endpoint=endpoint, interval=interval))
         run(machine, 'return-b-entry', {}, endpoint=endpoint)
         checks.append('failed preimage gate still permits Android recovery without writes')
+    with HostJournal.create(fixture_home/'lost-boot', plan) as journal:
+        machine = workflow.Workflow(journal, approval, binding)
+        run(machine, 'gate-entry', {'android_b_verified':True, 'stage81_final_verified':True})
+        def lost_boot():
+            calls.append('gate-boot')
+            raise TimeoutError('modeled boot ACK lost')
+        try:
+            machine.dispatch('gate-boot', lost_boot, endpoint=endpoint, boot_nonce='1'*64)
+        except TimeoutError:
+            pass
+        assert journal.outcome('gate-boot') is None
+        run(machine, 'gate-read', original, cohort=gate_cohort)
+        checks.append('authenticated new cohort binds boot intent despite lost ACK')
     for index,field in enumerate(interval):
         with HostJournal.create(fixture_home/('interval-'+str(index)), plan) as journal:
             machine = workflow.Workflow(journal, approval, binding)
@@ -141,9 +179,9 @@ with tempfile.TemporaryDirectory(prefix='shiba-workflow-', dir='/dev/shm') as te
             cohort=context('filesystem','2'*64,'5'*64), interval=interval)
         # A syntactically valid but damaged optional journal record must not
         # crash recovery before the valid current cohort can be authenticated.
-        optional = fixture_home/'normal'/'filesystem-observe.outcome.json'
+        optional = fixture_home/'normal'/'filesystem-observe.intent.json'
         damaged = json.loads(optional.read_text())
-        damaged['outcome']['cohort'] = {'profile':'filesystem'}
+        damaged['context']['cohort'] = {'profile':'filesystem'}
         optional.chmod(0o600)
         optional.write_text(json.dumps(damaged)+'\n')
         optional.chmod(0o400)

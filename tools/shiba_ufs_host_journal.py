@@ -163,8 +163,11 @@ class HostJournal:
 
     def _intent(self, action):
         value = self._read(action + '.intent.json')
-        _require(value == {'kind': 'shiba-ufs-action-intent-v1', 'plan_sha256': self._plan,
-                           'action': action}, 'Invalid intent envelope')
+        expected = {'kind': 'shiba-ufs-action-intent-v1', 'plan_sha256': self._plan, 'action': action}
+        _require(set(value) in (set(expected), set(expected) | {'context'}) and
+                 all(value[key] == item for key, item in expected.items()), 'Invalid intent envelope')
+        if 'context' in value:
+            _require(type(value['context']) is dict, 'Intent context must be an object')
         return value
 
     def _outcome(self, action):
@@ -174,12 +177,21 @@ class HostJournal:
                  value['action'] == action and type(value['outcome']) is dict, 'Invalid outcome envelope')
         return value['outcome']
 
-    def consume(self, action):
+    def consume(self, action, *, context=None):
         self._action(action)
         if self._exists(action + '.outcome.json'):
             raise FileExistsError(errno.EEXIST, 'Action already has an outcome', action)
-        self._write(action + '.intent.json', {'kind': 'shiba-ufs-action-intent-v1',
-                    'plan_sha256': self._plan, 'action': action})
+        value = {'kind': 'shiba-ufs-action-intent-v1', 'plan_sha256': self._plan, 'action': action}
+        if context is not None:
+            _require(type(context) is dict, 'Intent context must be an object')
+            value['context'] = context
+        self._write(action + '.intent.json', value)
+
+    def context(self, action):
+        self._action(action)
+        if not self._exists(action + '.intent.json'):
+            return None
+        return self._intent(action).get('context')
 
     def consumed(self, action):
         self._action(action)
