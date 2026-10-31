@@ -178,6 +178,7 @@ def main():
                 assert fail_cleanup
             else:assert not fail_cleanup
             receipt=json.loads((root/'network-gate-read'/'network-result.json').read_text())
+            assert receipt['action']=='gate-read'
             assert receipt['closed'] and bool(receipt['cleanup_errors'])==fail_cleanup
             assert receipt['completed'] is (not fail_cleanup)
             checks+=1

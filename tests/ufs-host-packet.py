@@ -19,6 +19,7 @@ try:
 except ImportError:
     raise AssertionError('The frozen packet validator/dispatcher is missing') from None
 from shiba_ufs_live import ANDROID, private_json, private_bytes
+from shiba_ufs_workflow import BOOT_PROFILES, COHORT_BOOTS
 
 
 def digest(data):return hashlib.sha256(data).hexdigest()
@@ -82,7 +83,7 @@ def main():
             assert (result.returncode==0)==(scenario=='check'),(scenario,result.stdout,result.stderr)
             assert not (root/'runtime').exists(),'Read-only/unapproved validation created runtime'
             checks+=1
-    for cleanup_error in (False,True):
+    for network_case in ('complete','cleanup-error','missing-folder','missing-receipt','wrong-action','wrong-nonce','wrong-role'):
       with tempfile.TemporaryDirectory(prefix='shiba-frozen-init-model-') as temp:
         root=Path(temp);plan,sha=fixture(root)
         approval_fixture(root,plan,sha)
@@ -108,14 +109,25 @@ def main():
             controller.enter();controller.boot('gate-boot');controller.gate()
             controller.boot('filesystem-boot');controller.filesystem();controller.boot('restore-boot')
             controller.upload();controller.observe();controller.readback();controller.return_b();controller.final()
-        network=runtime/'network-gate-read';network.mkdir(mode=0o700)
-        private_json(network/'network-result.json',{'closed':True,'cleanup_errors':['address:model'] if cleanup_error else []})
+            records={action:dict(action=action,role=BOOT_PROFILES[boot],
+                boot_nonce=journal.context(boot)['boot_nonce'],closed=True,cleanup_errors=[])
+                for action,boot in COHORT_BOOTS.items() if journal.consumed(action)}
+        for action,record in records.items():
+            if action=='restore-readback' and network_case=='missing-folder':continue
+            network=runtime/('network-'+action);network.mkdir(mode=0o700)
+            if action=='restore-readback':
+                if network_case=='missing-receipt':continue
+                if network_case=='cleanup-error':record['cleanup_errors']=['address:model']
+                if network_case=='wrong-action':record['action']='rescue-readback'
+                if network_case=='wrong-nonce':record['boot_nonce']='e'*64
+                if network_case=='wrong-role':record['role']='filesystem'
+            private_json(network/'network-result.json',record)
         terminal=dict(plan_sha256=sha,reason='stop-request',errors=[],serial_opened=True,serial_bytes_written=0)
         descriptor=os.open(runtime/'uart'/'uart-reader-result.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         try:os.write(descriptor,(json.dumps(terminal)+'\n').encode())
         finally:os.close(descriptor)
         result=packet.dispatch('stop')
-        assert result['accepted'] is (not cleanup_error) and result['original_independently_verified']
+        assert result['accepted'] is (network_case=='complete') and result['original_independently_verified'],network_case
         assert result['filesystem_reboot_persistent'] and result['uart_closed']
         assert not result['mobile_nixos_root_installed'] and not result['power_loss_durability_qualified']
         try:packet.dispatch('stop')

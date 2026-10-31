@@ -21,6 +21,7 @@ from shiba_ufs_fastboot import IMAGES
 from shiba_ufs_live import ANDROID, read_private, private_json, private_bytes, LiveIO
 from shiba_ufs_host_journal import HostJournal
 from shiba_ufs_session import Controller, operation_lock
+from shiba_ufs_workflow import BOOT_PROFILES, COHORT_BOOTS
 from shiba_ufs_backup import sync_directory
 from shiba_uart_proof import _directory as uart_directory, _metadata as uart_metadata
 
@@ -188,11 +189,19 @@ class FrozenPacket:
         uart_closed=(result.get('reason')=='stop-request' and result.get('errors')==[] and
                      result.get('serial_opened') is True and result.get('serial_bytes_written')==0)
         cleanup=[]
-        for folder in sorted(runtime.glob('network-*')):
+        required={action for action in COHORT_BOOTS if journal.consumed(action)}
+        present={folder.name[len('network-'):] for folder in runtime.glob('network-*')}
+        for action in sorted(required|present):
             try:
+                _require(action in COHORT_BOOTS,'Unknown host network attempt')
+                folder=runtime/('network-'+action);directory(folder,0o700)
                 record=document(read_private(folder/'network-result.json'))
-                cleanup.append(record.get('closed') is True and record.get('cleanup_errors')==[])
-            except (ValueError,OSError):cleanup.append(False)
+                boot=COHORT_BOOTS[action];context=journal.context(boot)
+                cleanup.append(type(context) is dict and _sha(context.get('boot_nonce')) and
+                    record.get('action')==action and record.get('role')==BOOT_PROFILES[boot] and
+                    record.get('boot_nonce')==context['boot_nonce'] and record.get('closed') is True and
+                    record.get('cleanup_errors')==[])
+            except (ValueError,OSError,KeyError):cleanup.append(False)
         observed=journal.outcome('restore-observe')
         persistent=(type(observed) is dict and observed.get('observation',{}).get('filesystem_persistent') is True)
         original=(controller.workflow._original('restore-readback') or

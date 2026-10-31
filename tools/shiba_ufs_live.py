@@ -252,7 +252,7 @@ class LiveIO:
             # Durable worker observations may already exist when teardown fails.
             # Keep this independent receipt; never mistake them for host cleanup.
             private_json(folder/'network-events.json',lease.events)
-            private_json(folder/'network-result.json',{'role':context['role'],
+            private_json(folder/'network-result.json',{'action':action,'role':context['role'],
                 'boot_nonce':context['boot_nonce'],'closed':lease.closed,
                 'cleanup_errors':list(lease.cleanup_errors),'completed':completed,
                 'interface_identity':list(lease.identity) if lease.identity is not None else None})
