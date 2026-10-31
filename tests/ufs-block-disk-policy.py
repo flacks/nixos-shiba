@@ -80,11 +80,12 @@ cases = 0
 with tempfile.TemporaryDirectory(prefix="shiba-block-disk-") as tmp:
     p = Path(tmp)
     (p / "disk.c").write_text(source)
-    for handoff, block in ((0, 0), (1, 0), (1, 1)):
-        out = p / f"disk-{handoff}-{block}.so"
+    for handoff, block, filesystem in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1)):
+        out = p / f"disk-{handoff}-{block}-{filesystem}.so"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                         "-fsanitize=undefined", f"-DCONFIG_SHIBA_UFS_HANDOFF={handoff}",
-                        f"-DCONFIG_SHIBA_UFS_BLOCK_WRITE_TEST={block}", str(p / "disk.c"),
+                        f"-DCONFIG_SHIBA_UFS_BLOCK_WRITE_TEST={block}",
+                        f"-DCONFIG_SHIBA_UFS_FILESYSTEM_TEST={filesystem}", str(p / "disk.c"),
                         "-o", str(out)], check=True)
         lib = ctypes.CDLL(str(out))
         lib.check.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
@@ -97,19 +98,21 @@ with tempfile.TemporaryDirectory(prefix="shiba-block-disk-") as tmp:
                             for kind in (0, 1, 2):
                                 for physical in (0, 1):
                                     guard = handoff and machine == "google,ZUMA SHIBA"
-                                    exempt = (block and not kind and lun == 0 and lbs == 4096 and
+                                    exempt = ((block or filesystem) and not kind and lun == 0 and lbs == 4096 and
                                               path == "/shiba-ufs-handoff/ufs@13200000" and
                                               compatible == "google,zumapro-ufs")
                                     forced = guard and not exempt
                                     expected = 3 if forced else 4 | (3 if physical else 0)
                                     result = lib.check(machine.encode(), path.encode(), compatible.encode(),
                                                        lun, lbs, kind, physical)
-                                    assert result == expected, (handoff, block, machine, path, compatible,
+                                    assert result == expected, (handoff, block, filesystem, machine, path, compatible,
                                                                 lun, lbs, kind, physical, result, expected)
                                     cases += 1
 
 core = (root / "drivers/ufs/core/ufshcd.c").read_text()
-assert core.count("controller = shiba_ufs_controller_matches(hba->dev);") == 2
+for name in ("prefix", "block", "extent"):
+    wrapper = re.search(r"static bool ufshcd_shiba_" + name + r"_write_allowed\(.*?\n\}", core, re.S)
+    assert wrapper and "controller = shiba_ufs_controller_matches(hba->dev);" in wrapper.group()
 # scsi_add_host() binds dma_dev to hba->dev, establishing sd's same-controller check.
 assert "scsi_add_host(hba->host, hba->dev)" in core
 hosts = (root / "include/scsi/scsi_host.h").read_text()

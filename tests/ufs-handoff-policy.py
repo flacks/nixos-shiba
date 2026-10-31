@@ -53,6 +53,7 @@ int active(const char *name) { machine = name; return shiba_ufs_data_guard_activ
     disabled = {"PM_SLEEP", "SCSI_UFS_CRYPTO", "SCSI_UFS_BSG", "BLK_DEV_BSG", "CHR_DEV_SG", "OF_DYNAMIC"}
     stub = "mainmenu \"Shiba storage policy contract\"\n"
     stub += "config MODULES\n\tbool\n\toption modules\n\tdefault y\n"
+    stub += "config SHIBA_WDT_CORE_HANDOFF\n\tbool \"core watchdog\"\n\tdefault n\n"
     for name, kind in external.items():
         stub += f"config {name}\n\t{kind} \"{name}\"\n\tdefault {'n' if name in disabled else 'y'}\n"
     config = p / "Kconfig"
@@ -85,6 +86,48 @@ int active(const char *name) { machine = name; return shiba_ufs_data_guard_activ
         assert k.syms["SHIBA_UFS_READ_ONLY"].str_value == "n", name
         assert k.syms["SHIBA_UFS_HANDOFF"].str_value == "n", name
         cases += 2
+
+    # New profiles are independent, default-off, and cannot combine with a
+    # legacy write protocol. Parse all requested mixes in both assignment orders.
+    policies = ("SHIBA_UFS_READ_ONLY", "SHIBA_UFS_PREFIX_WRITE_TEST",
+                "SHIBA_UFS_BLOCK_WRITE_TEST", "SHIBA_UFS_FILESYSTEM_TEST",
+                "SHIBA_UFS_IMAGE_RESTORE_TEST")
+    for name in policies:
+        assert kconf().syms[name].str_value == "n", name
+    for mask in range(1 << len(policies)):
+        for order in (policies, tuple(reversed(policies))):
+            k = kconf()
+            for name in order:
+                k.syms[name].set_value("y" if mask & (1 << policies.index(name)) else "n")
+            active = {name for name in policies if k.syms[name].str_value == "y"}
+            assert len(active - {"SHIBA_UFS_READ_ONLY"}) <= 1, active
+            if "SHIBA_UFS_PREFIX_WRITE_TEST" in active or "SHIBA_UFS_IMAGE_RESTORE_TEST" in active:
+                assert "SHIBA_UFS_READ_ONLY" in active
+            if "SHIBA_UFS_FILESYSTEM_TEST" in active or "SHIBA_UFS_BLOCK_WRITE_TEST" in active:
+                assert "SHIBA_UFS_READ_ONLY" not in active
+            assert (k.syms["SHIBA_UFS_HANDOFF"].str_value == "y") == bool(active)
+            cases += 1
+    for policy in ("SHIBA_UFS_FILESYSTEM_TEST", "SHIBA_UFS_IMAGE_RESTORE_TEST"):
+        for prerequisite in external:
+            if prerequisite == "OF_DYNAMIC":
+                continue
+            k = kconf()
+            if policy == "SHIBA_UFS_IMAGE_RESTORE_TEST":
+                k.syms["SHIBA_UFS_READ_ONLY"].set_value("y")
+            k.syms[policy].set_value("y")
+            assert k.syms[policy].str_value == "y"
+            k.syms[prerequisite].set_value("y" if prerequisite in disabled else "n")
+            assert k.syms[policy].str_value == "n", (policy, prerequisite)
+            cases += 1
+        for prerequisite in ("SCSI_UFSHCD", "SCSI_UFS_EXYNOS", "PHY_SAMSUNG_UFS", "BLK_DEV_SD",
+                             "PINCTRL_EXYNOS", "REGULATOR_FIXED_VOLTAGE"):
+            k = kconf()
+            if policy == "SHIBA_UFS_IMAGE_RESTORE_TEST":
+                k.syms["SHIBA_UFS_READ_ONLY"].set_value("y")
+            k.syms[policy].set_value("y")
+            k.syms[prerequisite].set_value("m")
+            assert k.syms[policy].str_value == "n", (policy, prerequisite)
+            cases += 1
 
     k = kconf()
     assert k.syms["SHIBA_UFS_BLOCK_WRITE_TEST"].str_value == "n"
