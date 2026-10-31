@@ -49,13 +49,13 @@ def save(path, data):
     sync_directory(Path(path).parent)
 
 
-def run(argv, timeout, stdout=None, *, stdin=None, text=False):
+def run(argv, timeout, stdout=None, *, stdin=None, text=False, pass_fds=()):
     # RTK can leave its SSH child alive if only the proxy PID is killed.
     # Own a separate process group and retire/drain it before reporting failure.
     process = subprocess.Popen(["rtk", "proxy", *argv], start_new_session=True,
                                stdin=subprocess.DEVNULL if stdin is None else stdin,
                                stdout=subprocess.PIPE if stdout is None else stdout,
-                               stderr=subprocess.PIPE, text=text)
+                               stderr=subprocess.PIPE, text=text, pass_fds=pass_fds)
     try:
         output, error = process.communicate(timeout=timeout)
     except BaseException:

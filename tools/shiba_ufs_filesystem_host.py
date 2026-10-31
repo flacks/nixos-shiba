@@ -263,23 +263,38 @@ def restore_packet(original_path, checkpoint=None, *, expected_sha256=ORIGINAL_S
     retain the source-pinned default, and the target independently rehashes its
     mandatory original before publishing readiness. No transport is opened here.
     """
-    _require(_sha(expected_sha256), 'Invalid original digest')
+    with _sealed_file(original_path, ORIGINAL_BYTES, expected_sha256,
+                      restore_header(checkpoint)) as packet:
+        yield packet
+
+
+@contextmanager
+def sealed_asset(path, size, expected_sha256):
+    """Own immutable verified image bytes for a child's /proc/self/fd argument."""
+    with _sealed_file(path, size, expected_sha256, b'') as asset:
+        yield asset
+
+
+@contextmanager
+def _sealed_file(path, size, expected_sha256, prefix):
+    _integer(size, 1, ORIGINAL_BYTES)
+    _require(_sha(expected_sha256), 'Invalid asset digest')
     # O_PATH inspects a pinned inode without opening a FIFO or device for data.
     # Only after proving it is the owned regular asset do we open that inode
     # through the kernel's /proc FD link, avoiding a pathname-swap race.
-    metadata = os.open(original_path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    metadata = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     source = None
     packet = None
     try:
         initial = os.fstat(metadata)
-        _require(stat.S_ISREG(initial.st_mode) and initial.st_size == ORIGINAL_BYTES and
+        _require(stat.S_ISREG(initial.st_mode) and initial.st_size == size and
                  stat.S_IMODE(initial.st_mode) == 0o400 and initial.st_nlink == 1 and
-                 initial.st_uid == os.getuid(), 'Original metadata changed')
+                 initial.st_uid == os.getuid(), 'Asset metadata changed')
         source = os.open('/proc/self/fd/' + str(metadata), os.O_RDONLY | os.O_CLOEXEC)
         packet = os.memfd_create('shiba-ufs-restore', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-        _write_all(packet, restore_header(checkpoint))
+        _write_all(packet, prefix)
         digest = hashlib.sha256()
-        remaining = ORIGINAL_BYTES
+        remaining = size
         while remaining:
             data = os.read(source, min(65536, remaining))
             _require(data, 'Short original')
@@ -291,7 +306,7 @@ def restore_packet(original_path, checkpoint=None, *, expected_sha256=ORIGINAL_S
         for field in ('st_dev', 'st_ino', 'st_uid', 'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns'):
             _require(getattr(initial, field) == getattr(final, field), 'Original changed during copy')
         _require(digest.hexdigest() == expected_sha256, 'Original digest mismatch')
-        _require(os.fstat(packet).st_size == ORIGINAL_BYTES + 65, 'Invalid packet length')
+        _require(os.fstat(packet).st_size == size + len(prefix), 'Invalid packet length')
         seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
         fcntl.fcntl(packet, fcntl.F_ADD_SEALS, seals)
         _require(fcntl.fcntl(packet, fcntl.F_GET_SEALS) & seals == seals, 'Packet not sealed')
