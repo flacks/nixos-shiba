@@ -4,6 +4,12 @@ let
     system = "aarch64-linux";
     overlays = [ (import ./nix/kernel-ccache-overlay.nix { }) ];
   };
+  ufsFilesystemWorker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
+  ufsImageRestoreWorker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
+  ufsImageReceiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
+  cryptoDebugUtils = pkgs.callPackage ./pkgs/crypto-debug-utils {
+    mobileNixosSrc = inputs.mobile-nixos;
+  };
   watchdogKernel = configFile: configOnly:
     (pkgs.callPackage ./pkgs/kernel {
       kernelSrc = inputs.linux-shiba;
@@ -40,11 +46,12 @@ let
       '';
     });
 in {
-  ufs-image-receiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
-  ufs-filesystem-worker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
-  ufs-image-restore-worker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
-  crypto-debug-utils = pkgs.callPackage ./pkgs/crypto-debug-utils {
-    mobileNixosSrc = inputs.mobile-nixos;
+  ufs-image-receiver = ufsImageReceiver;
+  ufs-filesystem-worker = ufsFilesystemWorker;
+  ufs-image-restore-worker = ufsImageRestoreWorker;
+  crypto-debug-utils = cryptoDebugUtils;
+  ufs-debug-utils = pkgs.callPackage ./pkgs/ufs-debug-utils {
+    inherit cryptoDebugUtils ufsFilesystemWorker ufsImageRestoreWorker ufsImageReceiver;
   };
   kernel-config = pkgs.callPackage ./pkgs/kernel { kernelSrc = inputs.linux-shiba; };
   kernel = pkgs.callPackage ./pkgs/kernel {

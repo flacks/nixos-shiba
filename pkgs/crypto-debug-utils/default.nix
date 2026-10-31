@@ -7,6 +7,8 @@
   lvm2,
   e2fsprogs,
   mobileNixosSrc,
+  name ? "shiba-crypto-size",
+  extraPackages ? [ ],
 }:
 
 assert stdenv.buildPlatform.system == "aarch64-linux";
@@ -16,7 +18,7 @@ let
   mkExtraUtils = callPackage (mobileNixosSrc + "/overlay/lib/extra-utils.nix") { };
 in
 mkExtraUtils {
-  name = "shiba-crypto-size";
+  inherit name;
   packages = [
     { package = dropbear; binaries = [ "dropbear" "dropbearkey" ]; }
     { package = cryptsetup; binaries = [ "cryptsetup" ]; }
@@ -30,5 +32,5 @@ mkExtraUtils {
         done
       '';
     }
-  ];
+  ] ++ extraPackages;
 }
