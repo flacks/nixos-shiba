@@ -118,6 +118,8 @@ static void image_restore_transaction(const struct image_restore_transport *t,
 		 * depend on the scatter layout of each slice of the backup.
 		 */
 		memcpy(buffer, original + i * IMAGE_RESTORE_CHUNK, IMAGE_RESTORE_CHUNK);
+		if (!i && image_restore_stopped(t))
+			goto out;
 		r->write_commands++;
 		r->write_successes += image_restore_data(t, "restore-write", 0x8a, i,
 			buffer);

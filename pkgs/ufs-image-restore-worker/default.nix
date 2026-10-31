@@ -16,6 +16,8 @@ stdenv.mkDerivation {
       ../../tests/ufs-image-no-kernel.c
       ../../tests/ufs-image-io.c
       ../../tests/ufs-image-preflight.py
+      ../../tests/ufs-image-cancel.c
+      ../../tests/ufs-image-admission.c
     ];
   };
   strictDeps = true;
@@ -39,6 +41,10 @@ stdenv.mkDerivation {
     ./restore-test
     $CC -std=c11 -Wall -Wextra -Werror -O2 tests/ufs-image-io.c -lcrypto -o io-test
     ./io-test
+    $CC -std=c11 -Wall -Wextra -Werror -O2 tests/ufs-image-cancel.c -lcrypto -o cancel-test
+    ./cancel-test
+    $CC -std=c11 -Wall -Wextra -Werror -O2 tests/ufs-image-admission.c -lcrypto -o admission-test
+    ./admission-test
     python3 tests/ufs-image-preflight.py --busybox ${busybox}/bin/busybox
     if SHIBA_DEBUG_TRIAL= ./shiba-ufs-image-restore > refusal.json; then
       exit 1

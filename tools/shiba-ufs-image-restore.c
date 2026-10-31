@@ -79,7 +79,8 @@ static int image_target_ready(void *context)
 		!ioctl(fd, BLKSSZGET, &lbs) && lbs == 4096 &&
 		!ioctl(fd, BLKPBSZGET, &pbs) && pbs == 4096 &&
 		!ioctl(fd, BLKGETSIZE64, &bytes) && bytes == 499490816ULL * 512 &&
-		image_run_preflight();
+		image_run_preflight() && !clock_gettime(CLOCK_BOOTTIME, &now) &&
+		now.tv_sec < 600;
 }
 
 static int image_submit(void *context, const char *phase, const unsigned char *cdb,

@@ -69,4 +69,14 @@ int policy_accept(const unsigned char *cdb, unsigned n, int direction, unsigned 
                            str(root / "tests/ufs-image-io.c")] + libraries + ["-o", str(io)], check=True)
     subprocess.run([str(io)], check=True,
                    preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
+    cancel = Path(tmp) / "cancel"
+    subprocess.run(flags + ["-fsanitize=undefined", "-fno-sanitize-recover=undefined",
+                           str(root / "tests/ufs-image-cancel.c")] + libraries + ["-o", str(cancel)], check=True)
+    subprocess.run([str(cancel)], check=True,
+                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
+    admission = Path(tmp) / "admission"
+    subprocess.run(flags + ["-fsanitize=undefined", "-fno-sanitize-recover=undefined",
+                           str(root / "tests/ufs-image-admission.c")] + libraries + ["-o", str(admission)], check=True)
+    subprocess.run([str(admission)], check=True,
+                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
 print(json.dumps({"actual_C_engine": True, "backend": "private RAM", "hardware": False}))
