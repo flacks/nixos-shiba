@@ -21,7 +21,7 @@ stdenv.mkDerivation {
     ];
   };
   strictDeps = true;
-  nativeBuildInputs = [ python3 busybox ];
+  nativeBuildInputs = [ python3 ];
   buildInputs = [ openssl ];
   dontConfigure = true;
   # The script belongs to the fixed /bin layout of the diagnostic initramfs.
