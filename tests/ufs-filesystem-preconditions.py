@@ -26,9 +26,10 @@ for case in cases:
   elif case=='old-home':(p/'run/shiba-ufs-filesystem').mkdir()
   elif case=='occupied-mapper':(p/'dev/mapper/shiba-ufs-filesystem-v1').touch()
   code=policy+'\n'+source
-  for old,new in {'/proc/':str(p/'proc')+'/', '/sys/':str(p/'sys')+'/', '/run/':str(p/'run')+'/'}.items():code=code.replace(old,new)
+  for old,new in {'/proc/':str(p/'proc')+'/', '/sys/':str(p/'sys')+'/', '/run':str(p/'run')}.items():code=code.replace(old,new)
   code='native_bb='+shlex.quote(args.busybox)+'; scenario='+shlex.quote(case)+';\n'+code
-  code+='\nbb() {\n if [ "$1 $2" = \'id -u\' ]; then [ "$scenario" = nonroot ] && echo 1000 || echo 0; return; fi\n if [ "$1" = uname ]; then [ "$scenario" = wrong-kernel ] && echo other || echo 7.3.0-rc7-shiba-ufs-fs1; return; fi\n "$native_bb" "$@"\n}\nfc_home=HOME_PATH\nfc_mapper=MAPPER_PATH\nfc_name=shiba-ufs-filesystem-v1\nfscrypto_preflight\n'
+  # A fixture must not borrow the build host's proc/sys/run metadata.
+  code+='\nbb() {\n for arg in "$@"; do case "$arg" in /run|/run/*|/proc|/proc/*|/sys|/sys/*) printf \'unadapted host metadata: %s\\n\' "$arg" >&2; return 99 ;; esac; done\n if [ "$1 $2" = \'id -u\' ]; then [ "$scenario" = nonroot ] && echo 1000 || echo 0; return; fi\n if [ "$1" = uname ]; then [ "$scenario" = wrong-kernel ] && echo other || echo 7.3.0-rc7-shiba-ufs-fs1; return; fi\n "$native_bb" "$@"\n}\nfc_home=HOME_PATH\nfc_mapper=MAPPER_PATH\nfc_name=shiba-ufs-filesystem-v1\nfscrypto_preflight\n'
   code=code.replace('HOME_PATH',shlex.quote(str(p/'run/shiba-ufs-filesystem'))).replace('MAPPER_PATH',shlex.quote(str(p/'dev/mapper/shiba-ufs-filesystem-v1')))
   r=subprocess.run([args.busybox,'sh','-c',code],capture_output=True,text=True,timeout=5)
   assert (r.returncode==0)==(case=='success'),(case,r.returncode,r.stdout,r.stderr)

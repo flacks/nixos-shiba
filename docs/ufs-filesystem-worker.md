@@ -31,9 +31,11 @@ mount/copy/sync/compare, unmount/close, check the specific wrong-password refusa
 then reopen/fsck/remount/compare and close again. Mapper guards bind the exact
 LUKS2 name, physical slave, devt, range/type and mount identity before operations.
 
-External commands return in the foreground; no command timeout/kill/retry is
-used. Errors are retained. Cleanup may unmount/close only positively identified
-owned resources. A foreign or failed resource causes failure, not forced cleanup.
+External commands return in the foreground; no timeout or kill is used. Format,
+data commands and the one-use raw flush are not retried. Cleanup may make one
+guarded unmount/close attempt after a retired failed transaction inverse when
+the remaining resource is positively identified as owned. The original error
+is retained. A foreign or failed resource causes failure, not forced cleanup.
 Signals cannot cause publication while an outstanding foreground child remains.
 A fresh kernel is still required to retire all producers before raw restoration.
 
@@ -63,3 +65,11 @@ expose loop/DM or qualify physical UFS. Native-only package output
 qualification, receiver/PID1 integration, profile kernels, paired images and a
 concrete restore-only failure route remain before any phone test. Stage81's
 GrapheneOS B return still needs the final ADB check. Keep both jig cables attached.
+
+The first native package attempt compiled the helper and passed its13 completion
+controls plus3 entry refusals, then exposed a test-isolation bug: two harnesses
+rewrote `/run/...` but missed the bare `/run` filesystem query. The sandbox has
+no `/run`. Their adapters now use private RAM paths for both forms and reject
+unadapted host proc/sys/run arguments. Deterministic host reproductions failed
+before the adapter fix and pass after it; production worker bytes are unchanged.
+A distinct successful native build is still required.
