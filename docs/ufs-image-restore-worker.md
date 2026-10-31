@@ -76,8 +76,9 @@ Attempt1 stopped during source unpacking because BusyBox shadowed coreutils cp;
 the package keeps BusyBox off PATH and invokes it explicitly. No worker ran in
 that failed build. Both build handles are terminal; no phone action occurred.
 
-Remaining before hardware: physical-filesystem worker, private authenticated
-bounded backup receiver, exact profile configs, both
+The [physical-filesystem worker](ufs-filesystem-worker.md) is also implemented,
+reviewed and natively qualified. Remaining before hardware: private authenticated
+bounded backup receiver/PID1 integration, exact profile configs, both
 reviewed/frozen images, a concrete restore-only failure route, and new approval
 for the full64MiB write scope. Stage81's final GrapheneOS B return is still
 pending. No new phone action was part of this source slice.
