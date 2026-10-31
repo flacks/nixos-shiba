@@ -1,0 +1,69 @@
+# Encrypted UFS persistence packet
+
+Stage81 qualified a 64 MiB RAM-backed LUKS2/dm-crypt/ext4 fixture and returned to
+GrapheneOS B. The next experiment uses the fixed 64 MiB `boot_a` extent, with two
+verified off-device originals. This precedes allocating the persistent Mobile
+NixOS root. It neither repartitions userdata nor installs a daily-driver system.
+
+`shiba_ufs_packet.py` dispatches the frozen host code. The artifact-local launcher
+checks the plan and every code file before imports; the dispatcher checks their
+private metadata, exact owner approval, independent packet review, stage81
+qualification/recovery evidence and host boot identity. `check` only reads host
+files. `init` verifies both images and both originals before creating a one-use
+runtime. Runtime initialization and every live mode require the frozen approval.
+
+The physical packet must be prepared from integrated source, independently
+reviewed, then explicitly approved. Source/model/PTY/SDK loopback evidence does
+not provide permission or prove a phone boot. The paired image hashes and original
+hash are pinned in the fastboot/restore helpers, separately from their paths.
+
+Run the packet's frozen `run.py` through `rtk proxy python3 -B`, with exactly one
+mode at a time. Keep both USB-Cereal cables attached and serial terminals closed.
+The generated procedure supplies exact paths, hashes, capture argv and limits.
+
+1. `init`, then start its separate receive-only capture command. One continuous
+   raw115200 reader covers the original-gate-to-restoration interval, at most
+   5400 seconds/64 MiB. It has no serial TX, BREAK or modem-control operation.
+2. `enter` verifies GrapheneOS B/build/bootloader, battery >=50%, temperature
+   <40 C, exact Pixel binding and live UART, then submits one ADB bootloader entry.
+3. `gate-boot` RAM-boots the restore image without uploading anything; `gate`
+   authenticates its fresh UART-pinned SSH key/PID1 watchdog cohort and reads the
+   complete original directly. A mismatch stops before any filesystem boot.
+4. The owner physically resets into Fastboot, without selecting Android Start.
+   `filesystem-boot` starts the fixed LUKS2/ext4 worker automatically. `filesystem`
+   collects its optional result and post-flush full-ciphertext hash.
+5. Physically enter Fastboot again. `restore-boot`, `upload`, `observe`, `readback`
+   submit the original once, verify the full bounded CDB/completion transcript and
+   synchronous helper retirement, then independently read the original through
+   the normal read-only block path. Missing filesystem telemetry must not prevent
+   restoration. An upload timeout is consumed, even if readiness was published.
+6. If Linux restoration/readback remains unresolved, physically enter the fully
+   qualified bootloader. `fallback` may flash the original to `boot_a` once, then
+   `rescue-boot`/`rescue-readback` perform a fourth, read-only RAM verification.
+   No second Linux upload/writer or firmware flash is allowed. ACK is not readback.
+7. After original readback, physically enter Fastboot. `return-b` verifies it and
+   cues the owner to select Start; it submits no agent return reboot. Once the
+   actual GrapheneOS lock/home screen is unlocked, `final` verifies B over ADB.
+   `stop` closes capture and records the overall result.
+
+No Android/OTA may run between the fresh original gate and verified restoration.
+A capture/identity gap or unexpected kernel latches reassessment rather than
+silently reusing the old original. Physical firmware reset retires the prior
+kernel; an SSH timeout or missing report does not prove worker retirement.
+
+Each network mode owns one bounded RNDIS lease, exact USB identity/direct route,
+private UART-pinned known_hosts and its cleanup receipt. Worker observations are
+durable before connection teardown; cleanup failure propagates and prevents an
+overall accepted result, while known-original recovery remains available. A
+separate operation lock spans setup, workflow admission, observation and cleanup.
+
+Per-boot host traffic ends at 550 seconds from pre-submission time, preserving the
+qualified restore preflight's <600 second age gate. PID1's unchanged900s feed
+policy remains diagnostic; stage79 physical reset timing is unqualified. No
+watchdog/PMU, firmware, modem/eUICC, other partition, slot or userdata changes.
+
+The final report separates filesystem persistence across reboot, original
+restoration, GrapheneOS B health and host cleanup/capture closure. A firmware
+fallback can restore the original without proving the filesystem milestone.
+Reboot persistence is not power-loss durability. Root allocation, production
+unlock/KDF and Mobile stage2 watchdog handoff remain subsequent work.
