@@ -66,8 +66,18 @@ script. It does not supply a kernel, receiver, PID1 launch integration or boot
 image. Future packing must include its ELF closure and exact `/bin`/`/libexec`
 paths. Do not run an aarch64 output locally or under emulation.
 
-Remaining before hardware: native qualification, physical-filesystem worker,
-private authenticated bounded backup receiver, exact profile configs, both
+Native qualification passed on Pyrocene on2026-10-31 from source4c2496f.
+Output: `/nix/store/isgkby4qaawsrm5rrkxnw6yg8pp46gsj-shiba-ufs-image-restore-worker-1`.
+The72,456-byte AArch64 binary SHA256 is
+`2ef4d339ed82663a9ad2fb70c8c21a98d9e7f93a7277ca48512afbd17d370279`.
+All package checks above passed natively; preflight script bytes are unchanged.
+Evidence: artifacts/ufs-image-restore-worker-20261031/native-package-2/.
+Attempt1 stopped during source unpacking because BusyBox shadowed coreutils cp;
+the package keeps BusyBox off PATH and invokes it explicitly. No worker ran in
+that failed build. Both build handles are terminal; no phone action occurred.
+
+Remaining before hardware: physical-filesystem worker, private authenticated
+bounded backup receiver, exact profile configs, both
 reviewed/frozen images, a concrete restore-only failure route, and new approval
 for the full64MiB write scope. Stage81's final GrapheneOS B return is still
 pending. No new phone action was part of this source slice.
