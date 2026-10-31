@@ -5,10 +5,13 @@ Intent files are never erased or reused, including incomplete writes. Outcomes
 record observations; their existence does not imply success or retirement.
 """
 from pathlib import Path
+from contextlib import contextmanager
 import errno
+import fcntl
 import json
 import os
 import stat
+import threading
 
 from shiba_ufs_filesystem_host import _record, _require, _sha
 
@@ -17,6 +20,7 @@ ACTIONS = frozenset((
     'restore-boot', 'restore-upload', 'restore-observe', 'restore-readback',
     'rescue-boot', 'rescue-upload', 'rescue-observe', 'rescue-readback',
     'return-b-entry', 'return-b-start', 'android-final',
+    'fallback-flash', 'interval-violation',
 ))
 
 
@@ -24,6 +28,7 @@ class HostJournal:
     def __init__(self, directory_fd, plan_sha256):
         self._fd = directory_fd
         self._plan = plan_sha256
+        self._lock = threading.Lock()
 
     @classmethod
     def create(cls, path, plan_sha256):
@@ -70,6 +75,26 @@ class HostJournal:
 
     def __exit__(self, *unused):
         self.close()
+
+    @property
+    def plan_sha256(self):
+        self._anchor()
+        return self._plan
+
+    @contextmanager
+    def exclusive(self):
+        """Serialize a complete phase through its outcome, without waiting."""
+        if not self._lock.acquire(blocking=False):
+            raise BlockingIOError(errno.EWOULDBLOCK, 'Journal operation is active')
+        try:
+            self._anchor()
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            self._lock.release()
 
     def _directory(self):
         _require(self._fd is not None, 'Journal is closed')

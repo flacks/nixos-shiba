@@ -34,10 +34,28 @@ the old packet. Known original plus this closed interval makes restore-only
 recovery safe after lost filesystem telemetry. The two artifacts are reused;
 there are three normal RAM boots: RO preimage gate, filesystem, original restore.
 
-Prepare one bounded extra restore-only RAM boot as a proposed failure reserve.
-The future approval must explicitly cover its scope and every boot/reset/write;
-never infer approval from this source work or a previous stage. Exhausted or
-ambiguous reserve stops for reassessment. No automatic repeated upload or writer.
+Prepare one firmware fallback rather than repeating the Linux restore worker.
+After a physical reset, a fully qualified bootloader may flash the full verified
+original only to boot_a once. This recovery does not depend on Linux networking.
+Require the exact non-01234 Shiba binding, unlocked bootloader (not fastbootd),
+active B, has-slot:boot=yes, partition-size:boot_a=64 MiB and a download ceiling
+of at least64 MiB before the experiment. Pass the verified sealed original by
+an inherited FD, with no slot, verification, erase, format or other flash option.
+The full-sized image also avoids host-side AVB footer relocation in AOSP
+fastboot's copy_avb_footer path. This is a proposed recovery mechanism, not
+hardware qualification or permission; its frozen host adapter still needs review.
+
+One fourth, failure-only RAM boot reuses the restore image without uploading
+anything, solely to read/hash the original after firmware fallback. Thus the
+packet proposes three normal boots, at most four RAM boots total, one original
+upload/worker attempt and at most one bootloader flash of the same64 MiB extent.
+A firmware ACK alone is not restoration/readback proof. Missing or disagreeing
+independent readback stops qualification and requires reassessment. No automatic
+repeated upload, writer or flash. The earlier restore-only retry reserve is
+replaced by this path; none of these proposed new device actions is authorized.
+
+Primary source for the host footer behavior:
+https://android.googlesource.com/platform/system/core/+/d441d52540a4e8edd0fa33d8c6a7c43ce609bd8f/fastboot/fastboot.cpp
 
 ## Implementation slices
 
@@ -71,8 +89,9 @@ ambiguous reserve stops for reassessment. No automatic repeated upload or writer
 6. Verify stage81 GrapheneOS B using only its covered final read-only verifier.
    The owner return question is already pending; do not repeat it. Prepare the
    full packet and independent frozen-runner review before asking for fresh
-   whole64 MiB authorization. Include three normal boots and the explicitly
-   bounded optional restore reserve, actual limits and physical recovery cues.
+   whole64 MiB authorization. Include three normal boots, the failure-only
+   bootloader original restore and fourth read-only RAM boot, actual limits and
+   physical recovery cues.
 
 ## Runtime evidence and limits
 
