@@ -29,12 +29,12 @@ for mode, trial, pid, release, expected in profiles:
 cases = ('success', 'existing', 'wrong-fs', 'mount-failure', 'nonroot')
 for case in cases:
     with tempfile.TemporaryDirectory(prefix='shiba-ufs-prepare-', dir='/dev/shm') as tmp:
-        p = Path(tmp); run = p / 'run'; home = run / 'ufs-image-restore'; proc = p / 'proc/self'
+        p = Path(tmp); run = p / 'run'; fixture_home = run / 'ufs-image-restore'; proc = p / 'proc/self'
         run.mkdir(); proc.mkdir(parents=True); (proc / 'mountinfo').write_text('')
-        if case == 'existing': home.mkdir()
+        if case == 'existing': fixture_home.mkdir()
         code = source.replace('/run', str(run)).replace('/proc/', str(p / 'proc') + '/')
         prefix = '\n'.join(f'{key}={shlex.quote(str(value))}' for key, value in {
-            'native_bb': args.busybox, 'scenario': case, 'run': run, 'home': home,
+            'native_bb': args.busybox, 'scenario': case, 'run': run, 'fixture_home': fixture_home,
             'mountinfo': proc / 'mountinfo', 'record': p / 'calls',
         }.items()) + '\n'
         harness = r'''
@@ -49,9 +49,9 @@ bb() {
     if [ "$1" = stat ] && [ "$2" = -f ] && [ "$scenario" = wrong-fs ]; then echo ef53; return; fi
     if [ "$1" = mount ]; then
         printf 'mount\n' >>"$record"
-        [ "$*" = "mount -t tmpfs -o size=128m,mode=0700,nodev,nosuid,noexec tmpfs $home" ] || exit 91
+        [ "$*" = "mount -t tmpfs -o size=128m,mode=0700,nodev,nosuid,noexec tmpfs $fixture_home" ] || exit 91
         [ "$scenario" != mount-failure ] || return 37
-        printf '66 60 0:111 / %s rw - tmpfs tmpfs rw\n' "$home" >"$mountinfo"
+        printf '66 60 0:111 / %s rw - tmpfs tmpfs rw\n' "$fixture_home" >"$mountinfo"
         return
     fi
     "$native_bb" "$@"
@@ -65,6 +65,6 @@ printf '%s\n' "$status"
         assert r.returncode == 0 and (r.stdout.strip() == '0') == (case == 'success'), (case, r.stdout, r.stderr)
         called = (p / 'calls').exists()
         assert called == (case in ('success', 'mount-failure')), case
-        if case == 'success': assert home.stat().st_mode & 0o777 == 0o700
+        if case == 'success': assert fixture_home.stat().st_mode & 0o777 == 0o700
 print(json.dumps({'profile_cases': len(profiles), 'prepare_cases': len(cases),
                   'scope': 'actual shell; UID and mount syscall adapted, real private tmpfs metadata'}))

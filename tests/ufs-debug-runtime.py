@@ -28,16 +28,16 @@ with tempfile.TemporaryDirectory(prefix='shiba-ufs-handoff-tools-') as tmp:
              'symlink-original', 'bad-directory', 'not-owner', 'not-feeding', 'not-owned', 'exec-failure')
     for case in cases:
         with tempfile.TemporaryDirectory(prefix='shiba-ufs-handoff-', dir='/dev/shm') as fixture:
-            p = Path(fixture); run = p / 'run'; home = run / 'ufs-image-restore'; proc = p / 'proc/self'
-            home.mkdir(parents=True, mode=0o700); home.chmod(0o700); proc.mkdir(parents=True)
-            (proc / 'mountinfo').write_text(f'66 60 0:111 / {home} rw - tmpfs tmpfs rw\n')
+            p = Path(fixture); run = p / 'run'; fixture_home = run / 'ufs-image-restore'; proc = p / 'proc/self'
+            fixture_home.mkdir(parents=True, mode=0o700); fixture_home.chmod(0o700); proc.mkdir(parents=True)
+            (proc / 'mountinfo').write_text(f'66 60 0:111 / {fixture_home} rw - tmpfs tmpfs rw\n')
             if case != 'filesystem':
-                subprocess.run([str(producer), str(home)], check=True)
-            if case == 'bad-marker': (home / 'ready').chmod(0o600); (home / 'ready').write_bytes(b'X' * 27 + b'\n'); (home / 'ready').chmod(0o400)
-            if case == 'bad-mode': (home / 'ready').chmod(0o600)
-            if case == 'short-original': (home / 'boot-a.original').chmod(0o600); (home / 'boot-a.original').write_bytes(b'short'); (home / 'boot-a.original').chmod(0o400)
-            if case == 'symlink-original': (home / 'boot-a.original').rename(home / 'foreign'); (home / 'boot-a.original').symlink_to(home / 'foreign')
-            if case == 'bad-directory': home.chmod(0o755)
+                subprocess.run([str(producer), str(fixture_home)], check=True)
+            if case == 'bad-marker': (fixture_home / 'ready').chmod(0o600); (fixture_home / 'ready').write_bytes(b'X' * 27 + b'\n'); (fixture_home / 'ready').chmod(0o400)
+            if case == 'bad-mode': (fixture_home / 'ready').chmod(0o600)
+            if case == 'short-original': (fixture_home / 'boot-a.original').chmod(0o600); (fixture_home / 'boot-a.original').write_bytes(b'short'); (fixture_home / 'boot-a.original').chmod(0o400)
+            if case == 'symlink-original': (fixture_home / 'boot-a.original').rename(fixture_home / 'foreign'); (fixture_home / 'boot-a.original').symlink_to(fixture_home / 'foreign')
+            if case == 'bad-directory': fixture_home.chmod(0o755)
             fake = p / 'worker.sh'
             fake.write_text('test "$("$native_bb" readlink /proc/self/fd/3)" != "$capability" || exit 91\nprintf "started\\n" >>"$record"\n')
             capability = p / 'watchdog-capability'; capability.touch()
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix='shiba-ufs-handoff-tools-') as tmp:
             code = code.replace('/bin/shiba-ufs-image-restore', restore_command)
             code = code.replace('/bin/sh ', shlex.quote(str(args.busybox)) + ' sh ')
             prefix = '\n'.join(f'{key}={shlex.quote(str(value))}' for key, value in {
-                'native_bb': args.busybox, 'scenario': case, 'home': home,
+                'native_bb': args.busybox, 'scenario': case, 'fixture_home': fixture_home,
                 'record': p / 'record', 'capability': capability,
             }.items()) + '\n'
             harness = r'''
@@ -72,12 +72,12 @@ wdt_owned=1; wdt_feeding=1
 SOURCE
 exec 3>"$capability"
 if [ "$scenario" = restore-wait ]; then
-    "$native_bb" mv "$home/ready" "$home/held"
+    "$native_bb" mv "$fixture_home/ready" "$fixture_home/held"
 fi
 ufs_runtime_init || :
 if [ "$scenario" = restore-wait ]; then
     [ "$ufs_worker_started" = 0 ] && [ -z "$ufs_worker_pid" ] || exit 92
-    "$native_bb" mv "$home/held" "$home/ready"
+    "$native_bb" mv "$fixture_home/held" "$fixture_home/ready"
     ufs_runtime_tick || exit 93
 fi
 first_pid=$ufs_worker_pid
