@@ -55,8 +55,8 @@ DMA, and never reset by reprobe. At most65536 native-block admissions (256MiB)
 per kernel include redispatch/HOST_BUSY; denial never changes state. Filesystem
 WRITE10/16 may use FUA and must be ordinary requests, never passthrough. Zero
 whole-LUN SYNC10/16 is allowed up to128 admissions, including preflush; flushes
-do not advance a data phase. Restore accepts passthrough WRITE16 only, exact1MiB
-aligned chunks (256 native blocks), no optional bits, plus eight checked flush
+do not advance a data phase. Restore accepts passthrough WRITE16 only, exact64KiB
+aligned chunks (16 native blocks), no optional bits, plus eight checked flush
 admissions. Its first flush closes subsequent writes. These are admission bounds,
 not payload authentication, exclusivity or media/power-loss guarantees.
 

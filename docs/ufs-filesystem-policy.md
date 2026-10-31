@@ -17,7 +17,7 @@ read allowlist or selected bounded write policy reaches DMA.
 | Profile | Normal sd presentation | Data commands | Flush admissions |
 | --- | --- | --- | --- |
 | `SHIBA_UFS_FILESYSTEM_TEST` | LUN0 follows physical WP; all other LUNs forced RO | Ordinary WRITE(10/16), optional FUA, exact payload and contained native range |128 zero whole-LUN SYNC(10/16), including preflush and explicit raw flush |
-| `SHIBA_UFS_IMAGE_RESTORE_TEST` | All normal disks forced RO | Passthrough WRITE(16), no flags, exact1MiB chunks aligned relative to boot_a start |8 zero whole-LUN passthrough SYNC(10/16), only after a write |
+| `SHIBA_UFS_IMAGE_RESTORE_TEST` | All normal disks forced RO | Passthrough WRITE(16), no flags, exact64KiB chunks aligned relative to boot_a start |8 zero whole-LUN passthrough SYNC(10/16), only after a write |
 
 Each kernel admits at most65536 native blocks (256MiB). A denial changes no
 state. Every pre-DMA admission counts, including a later HOST_BUSY or
@@ -30,10 +30,12 @@ protocols retain their own budgets and behavior.
 
 The new policy logs the first data admission, each16MiB budget crossing, and
 every flush. Logging all possible65536 writes would obstruct the serial console.
-The UFS host template permits at most1MiB requests; a future restore worker must
-also check the live queue limit before attempting that fixed SG_IO transfer.
+The UFS host template allows128 scatter-gather segments. A1MiB buffer spans
+256 native kernel pages and can depend on physical-page merging. Use the
+already-tested64KiB raw transfer size instead; it spans16 aligned pages. The
+future restore worker must still check live queue limits and complete SG_IO status.
 
-## Transaction and recovery contract still to implement
+## Transaction and recovery contract
 
 A filesystem can issue buffered writes, journal commits and multiple flushes.
 It cannot use the legacy prefix guard, which interprets a flush as switching to
@@ -73,6 +75,10 @@ write-protect function with modeled OF/MODE SENSE and preserves physical WP.
 The handoff test parses actual storage Kconfig with modeled external symbols.
 These are host tests. Native ARM normalization/build and physical filesystem
 acceptance have not been performed for the new profiles.
+
+The fixed raw restore worker is now implemented; see
+[its contract and qualification limits](ufs-image-restore-worker.md). Physical
+filesystem/receiver/profile/image integration and hardware acceptance remain.
 
 See [the implementation plan](plans/2026-10-31-ufs-filesystem-qualification.md)
 and [the encrypted-root reuse notes](encrypted-root-reuse.md).

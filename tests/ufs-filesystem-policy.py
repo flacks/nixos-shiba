@@ -29,7 +29,7 @@ typedef uint64_t u64;
 class State(ctypes.Structure):
     _fields_ = [("native_blocks", ctypes.c_uint), ("flushes", ctypes.c_uint)]
 
-start, end, budget, chunk = 153478, 169862, 65536, 256
+start, end, budget, chunk = 153478, 169862, 65536, 16
 cases = 0
 
 def write(length=16, lba=start, count=chunk, flags=0):
