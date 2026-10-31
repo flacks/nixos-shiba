@@ -14,8 +14,11 @@ Source progress: the transport policies and separate
 [restore](../ufs-image-restore-worker.md) and
 [filesystem](../ufs-filesystem-worker.md) workers are implemented and reviewed.
 Both userspace packages and the [receiver/PID1 source](../ufs-image-receiver.md)
-passed native Pyrocene checks. Exact kernel profiles, packed closure, paired
-images and the concrete failure route remain.
+passed native Pyrocene checks. Both [kernel profiles](../ufs-kernel-profiles.md)
+now pass native normalization/link and the eight-object audits. The
+[compact utilities](../ufs-debug-utils.md) pass native relocation and safe
+helper-entry checks. Full packed closure, paired images and the concrete
+failure route remain.
 
 The only proposed test extent is the already-backed-up64MiB boot_a on LUN0:
 start5121227824,size512131072,native4096-byte LBA[153478,169862).

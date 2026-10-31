@@ -1,5 +1,11 @@
 # UFS filesystem and restore kernel profiles
 
+Completed source/native slice: both profiles and four defaults normalized;
+both Images linked with matching embedded configs, strong flock/crypto support
+and eight strict object/compiler audits each. Independent artifact assessment
+accepted the results. See [native evidence](../ufs-kernel-profiles.md).
+Image construction, packed qualification and hardware remain separate.
+
 Continue [filesystem qualification](2026-10-31-ufs-filesystem-qualification.md)
 after native qualification of both workers and the receiver/PID1 source. Build
 both exact debug kernels; do not substitute model tests or one profile for the

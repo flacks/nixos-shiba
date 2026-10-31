@@ -264,6 +264,14 @@ baseline unchanged. Production kernel inputs are unchanged.
 commands and a live PTY on Shiba. PID1 heartbeats continue through136seconds;
 GrapheneOS B return is verified. A longer debug window and read-only UFS are next.
 
+Current encrypted-root preparation: the [paired UFS debug kernels](docs/ufs-kernel-profiles.md)
+pass native normalization/link and strict storage/watchdog/USB object audits.
+The [compact utilities](docs/ufs-debug-utils.md) relocate the three qualified
+UFS helpers alongside the crypto/SSH tools and pass native loader/entry checks.
+Both actual archives/images, the restore-only host route and a fresh full64MiB
+approval remain before physical filesystem testing. Stage81's RAM LUKS2/ext4
+transaction passed; its final GrapheneOS B check remains pending.
+
 The [bounded ordinary-block policy](docs/ufs-block-policy.md) prepares the next
 source boundary after the raw UFS prefix experiment. It keeps the RAM handoff
 under an explicit access policy and restricts normal writes to the backed-up
