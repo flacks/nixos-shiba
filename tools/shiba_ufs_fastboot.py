@@ -23,7 +23,10 @@ def _output(response):
     _require(type(response.returncode) is int and response.returncode == 0, 'Fastboot query failed')
     _require(type(response.stdout) is bytes and type(response.stderr) is bytes and
              len(response.stdout) + len(response.stderr) <= 65536, 'Unexpected query response')
-    return (response.stdout + response.stderr).decode('ascii')
+    text = (response.stdout + response.stderr).decode('ascii')
+    _require(all(character in '\t\r\n' or 32 <= ord(character) <= 126 for character in text) and
+             '\r' not in text.replace('\r\n',''), 'Control bytes or malformed query framing')
+    return text
 
 
 def unique_fastboot(binding, runner=run):
@@ -46,7 +49,10 @@ def unique_fastboot(binding, runner=run):
 def _variable(serial, key, runner):
     text = _output(runner(['fastboot','-s',serial,'getvar',key], timeout=10))
     values = re.findall(r'^(?:\(bootloader\)[ \t]+)?'+re.escape(key)+r':[ \t]*([^\r\n]+?)[ \t]*\r?$', text, re.M)
-    _require(len(values) == 1, 'Missing or ambiguous bootloader variable: '+key)
+    # Count malformed/indented/case-altered producers as well as canonical rows.
+    # A positive row cannot hide a contradictory producer in ignored chatter.
+    producers = re.findall(r'(?<![A-Za-z0-9_-])'+re.escape(key)+r'[ \t]*:', text, re.I)
+    _require(len(values) == 1 and len(producers) == 1, 'Missing or ambiguous bootloader variable: '+key)
     return values[0]
 
 

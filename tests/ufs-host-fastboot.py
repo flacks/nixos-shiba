@@ -105,7 +105,10 @@ with tempfile.TemporaryDirectory(prefix='shiba-fastboot-', dir='/dev/shm') as te
                       ('snapshot-update-status','merging'),('slot-unbootable:b','yes'),
                       ('version-bootloader','changed'),('partition-size:boot_a','0x02000000'),
                       ('max-download-size','0x02000000'),('partition-size:boot_a','67108864'),
-                      ('unlocked','yes\nunlocked: no')):
+                      ('unlocked','yes\nunlocked: no'), ('unlocked','yes\n unlocked: no'),
+                      ('unlocked','yes\n\tunlocked: no'), ('unlocked','yes\n\x1funlocked: no'),
+                      ('unlocked','yes\nunlocked : no'), ('unlocked','yes\nUNLOCKED: no'),
+                      ('unlocked','yes\nINFO bounded\x00chatter')):
         model = Model({key:value})
         refused('firmware gate '+key+'='+value,model,lambda:session(model))
     for listing in ('','0123456789ABCDEF fastboot\n',SERIAL+' fastboot\nOTHERPIXEL fastboot\n',
@@ -121,5 +124,12 @@ with tempfile.TemporaryDirectory(prefix='shiba-fastboot-', dir='/dev/shm') as te
     channel = session(model)
     model.values['current-slot'] = 'a'
     refused('firmware slot changed after probe',model,lambda:channel.restore_original(asset,asset_loader=model.public_asset))
+    model = Model({'unlocked':'yes\r\nINFO bounded reply'})
+    session(model)
+    checks.append('normal CRLF INFO and Finished chatter preserved')
+    model = Model()
+    channel = session(model)
+    model.values['unlocked'] = 'yes\n unlocked: no'
+    refused('contradictory producer before submission',model,lambda:channel.restore_original(asset,asset_loader=model.public_asset))
 print(json.dumps({'controls_passed':len(checks),
                   'scope':'modeled fastboot replies/argv; actual public sealed memfd through RTK child; no device/network/original backup'}))
