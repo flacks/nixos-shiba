@@ -13,6 +13,32 @@ let
         python3 ${./pkgs/kernel/verify-watchdog-core-config.py} .config
       '';
     });
+  ufsAuditObjects = [
+    "drivers/ufs/core/ufshcd"
+    "drivers/scsi/sd"
+    "drivers/scsi/scsi_ioctl"
+    "drivers/soc/samsung/shiba-ufs-handoff"
+    "drivers/soc/samsung/shiba-watchdog-core"
+    "drivers/watchdog/s3c2410_wdt"
+    "drivers/soc/samsung/shiba-usb-handoff"
+    "drivers/clk/samsung/clk-shiba-peric1"
+  ];
+  ufsKernel = profile: configFile: configOnly:
+    (watchdogKernel configFile configOnly).overrideAttrs (old: {
+      postConfigure = (old.postConfigure or "") + ''
+        python3 ${./pkgs/kernel/verify-ufs-profile.py} ${profile} .config
+      '';
+      makeFlags = (old.makeFlags or [ ]) ++ pkgs.lib.optionals (!configOnly)
+        (map (stem: "CFLAGS_${builtins.baseNameOf stem}.o=-Werror") ufsAuditObjects);
+      installPhase = old.installPhase + pkgs.lib.optionalString (!configOnly) ''
+        for stem in ${pkgs.lib.concatStringsSep " " ufsAuditObjects}; do
+          objectDir=$(dirname "$stem")
+          objectName=$(basename "$stem")
+          install -Dm644 "$stem.o" "$out/audit/$stem.o"
+          install -Dm644 "$objectDir/.$objectName.o.cmd" "$out/audit/$objectDir/.$objectName.o.cmd"
+        done
+      '';
+    });
 in {
   ufs-image-receiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
   ufs-filesystem-worker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
@@ -31,4 +57,8 @@ in {
   kernel-watchdog-trace = watchdogKernel ./pkgs/kernel/config-watchdog-trace false;
   kernel-crypto-ram-config = watchdogKernel ./pkgs/kernel/config-crypto-ram true;
   kernel-crypto-ram = watchdogKernel ./pkgs/kernel/config-crypto-ram false;
+  kernel-ufs-filesystem-config = ufsKernel "filesystem" ./pkgs/kernel/config-ufs-filesystem true;
+  kernel-ufs-filesystem = ufsKernel "filesystem" ./pkgs/kernel/config-ufs-filesystem false;
+  kernel-ufs-image-restore-config = ufsKernel "restore" ./pkgs/kernel/config-ufs-image-restore true;
+  kernel-ufs-image-restore = ufsKernel "restore" ./pkgs/kernel/config-ufs-image-restore false;
 }
