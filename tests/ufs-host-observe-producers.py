@@ -21,11 +21,16 @@ with tempfile.TemporaryDirectory(prefix='shiba-observe-producer-',dir='/dev/shm'
     (fake_proc/'uptime').write_text('100.25 99.00\n')
     stat = lambda pid,state: str(pid)+' (fixture) '+state+' '+' '.join(['0']*18+['123']+['0']*30)+'\n'
     (fake_proc/'1'/'stat').write_text(stat(1,'S'))
+    (fake_proc/'1'/'comm').write_text('init\n')
     (fake_proc/'1'/'fd'/'3').symlink_to('/dev/watchdog0')  # Only readlink; no device open.
     (fixture_home/'run'/'watchdog'/'status').write_text(
         'owner_pid=1\nowned=1\nfeeding=1\nfeeds=10\nuptime_cs=10020\ndeadline_cs=91000\n'+
         'timeleft_before=55\ntimeleft_after=60\nreason=running\n')
     release = observe.PROFILES['restore']['release']
+    (fixture_home/'bin').mkdir()
+    for helper in ('restore','receive'):
+        (fixture_home/'bin'/('shiba-ufs-image-'+helper)).symlink_to(
+            observe.HELPER_DIRECTORY+'/shiba-ufs-image-'+helper)
     cli = fixture_home/'public-cli.py'
     cli.write_text('''import os,sys
 from pathlib import Path
@@ -34,7 +39,7 @@ if operation=='uname' and sys.argv[2:]==['-r']: print(RELEASE)
 elif operation=='cat':
     for name in sys.argv[2:]: sys.stdout.buffer.write(Path(name).read_bytes())
 elif operation=='readlink':
-    try: print(os.readlink(sys.argv[2]))
+    try: print(os.readlink(sys.argv[-1]))
     except OSError: sys.exit(1)
 else: raise AssertionError('Unsupported modeled CLI call')
 '''.replace('RELEASE',repr(release)))
@@ -42,6 +47,7 @@ else: raise AssertionError('Unsupported modeled CLI call')
         # These explicit adapters model target release/CLI/sysfs; the real
         # producer, shell control flow, framing and private file reads execute.
         adapted = query.replace('/bin/busybox',shlex.quote(sys.executable)+' '+shlex.quote(str(cli)))
+        adapted = adapted.replace('readlink -f /bin/','readlink -f '+str(fixture_home/'bin')+'/')
         adapted = adapted.replace('/proc/',str(fake_proc)+'/').replace('/run/',str(fixture_home/'run')+'/')
         response = run(['/bin/sh','-c',adapted],timeout=10)
         assert response.returncode == 0 and not response.stderr,response
@@ -61,17 +67,28 @@ else: raise AssertionError('Unsupported modeled CLI call')
     worker = fake_proc/'123'
     worker.mkdir()
     (worker/'stat').write_text(stat(123,'S'))
-    (worker/'exe').symlink_to('/bin/shiba-ufs-image-restore')
+    (worker/'comm').write_text('shiba-ufs-image\n')
+    (worker/'status').write_text('State:\tS (sleeping)\n')
+    (worker/'exe').symlink_to(observe.HELPER_DIRECTORY+'/shiba-ufs-image-restore')
     assert observe.parse_retirement(command(query),123) is False
     checks.append('running restore helper is not retired')
     (worker/'stat').write_text(stat(123,'Z'))
+    (worker/'status').write_text('State:\tZ (zombie)\n')
     (worker/'exe').unlink()
     assert observe.parse_retirement(command(query),123) is True
     checks.append('completed zombie with no helper executable')
     orphan = fake_proc/'456'
     orphan.mkdir()
-    (orphan/'exe').symlink_to('/bin/shiba-ufs-image-receive')
+    (orphan/'comm').write_text('shiba-ufs-image\n')
+    (orphan/'status').write_text('State:\tS (sleeping)\n')
+    (orphan/'exe').symlink_to('/nix/store/4w910yckac6bkljcahnnlljbbaiqxi63-extra-utils-shiba-ufs-debug/bin/shiba-ufs-image-receive')
     assert observe.parse_retirement(command(query),123) is False
     checks.append('orphan receiver prevents retirement report')
+    (orphan/'exe').unlink()
+    assert observe.parse_retirement(command(query),123) is False
+    checks.append('unreadable live helper executable is ambiguous')
+    (orphan/'status').write_text('State:\tZ (zombie)\n')
+    assert observe.parse_retirement(command(query),123) is True
+    checks.append('completed helper zombie is allowed')
 print(json.dumps({'controls_passed':len(checks),
                   'scope':'actual shell producers/private files/RTK children; target proc, release and CLI modeled; no physical process/device proof'}))

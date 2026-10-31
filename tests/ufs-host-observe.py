@@ -51,6 +51,8 @@ for role in observe.PROFILES:
     for label,raw in (
         ('wrong owner',snapshot(role).replace(b'owner_pid=1',b'owner_pid=2')),
         ('not feeding',snapshot(role).replace(b'feeding=1',b'feeding=0')),
+        ('zero feed readback',snapshot(role).replace(b'timeleft_after=60',b'timeleft_after=0')),
+        ('falling feed readback',snapshot(role).replace(b'timeleft_before=55',b'timeleft_before=58').replace(b'timeleft_after=60',b'timeleft_after=57')),
         ('wrong FD',snapshot(role).replace(b'/dev/watchdog0',b'/dev/null')),
         ('expired deadline',snapshot(role).replace(b'deadline_cs=91000',b'deadline_cs=10000')),
         ('stale status',snapshot(role).replace(b'uptime_cs=10020',b'uptime_cs=9000')),
@@ -64,6 +66,9 @@ for role in observe.PROFILES:
     refused(role+' duplicate UART key',lambda:observe.parse_cohort(snapshot(role),uart(role)+
         ('SHIBA_DEBUG_SSH_HOST_KEY trial='+observe.PROFILES[role]['trial']+' key='+key+'\n').encode(),role,'a'*64))
     refused(role+' invalid nonce',lambda:observe.parse_cohort(snapshot(role),uart(role),role,'A'*64))
+    good = snapshot(role).replace(b'timeleft_before=55',b'timeleft_before=60').replace(b'timeleft_after=60',b'timeleft_after=59')
+    observe.parse_cohort(good,uart(role),role,'a'*64)
+    checks.append(role+' valid whole-second60-to59 readback')
     assert observe.worker_pid(uart(role),role) is None
     event='SHIBA_UFS_WORKER_STARTED trial='+observe.PROFILES[role]['trial']+' pid=123\n'
     assert observe.worker_pid(uart(role,event),role) == 123

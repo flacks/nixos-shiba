@@ -18,6 +18,7 @@ PROFILES = {
 }
 STATUS_KEYS = ('owner_pid','owned','feeding','feeds','uptime_cs','deadline_cs',
                'timeleft_before','timeleft_after','reason')
+HELPER_DIRECTORY = '/nix/store/4w910yckac6bkljcahnnlljbbaiqxi63-extra-utils-shiba-ufs-debug/bin'
 COHORT_QUERY = '''set -eu
 export PATH=/bin
 printf 'SHIBA_UFS_HOST_COHORT_V1\\n'
@@ -110,7 +111,8 @@ def parse_cohort(raw, uart, role, boot_nonce):
              status['reason'] == 'running' and status['feeds'] > 0 and
              abs(status['uptime_cs'] - now) <= 1000 and
              0 < status['deadline_cs'] - now <= 90000 and
-             all(0 <= status[name] <= 60 for name in ('timeleft_before','timeleft_after')),
+             0 <= status['timeleft_before'] <= 60 and 55 <= status['timeleft_after'] <= 60 and
+             (status['timeleft_after'] >= 59 or status['timeleft_after'] > status['timeleft_before']),
              'Stale, stopped or inconsistent PID1 watchdog ownership')
     _integer(now//100,0,850)
     return {'cohort':{'profile':role,'boot_nonce':boot_nonce,
@@ -141,18 +143,38 @@ def retirement_query(pid):
     return '''set -eu
 export PATH=/bin
 test "$(/bin/busybox uname -r)" = 7.3.0-rc7-shiba-ufs-restore1
+restore=$(/bin/busybox readlink -f /bin/shiba-ufs-image-restore)
+receive=$(/bin/busybox readlink -f /bin/shiba-ufs-image-receive)
+test "$restore" = QUALIFIED/shiba-ufs-image-restore
+test "$receive" = QUALIFIED/shiba-ufs-image-receive
 printf 'SHIBA_UFS_HOST_RETIRED_V1\\n'
 /bin/busybox uname -r
 if test -r /proc/PID/stat; then /bin/busybox cat /proc/PID/stat; else printf 'absent\\n'; fi
 active=0
 for item in /proc/[0-9]*; do
-    executable=$(/bin/busybox readlink "$item/exe" || true)
-    case "$executable" in
-        /bin/shiba-ufs-image-restore*|/bin/shiba-ufs-image-receive*) active=$((active+1));;
-    esac
+    if ! IFS= read -r comm <"$item/comm"; then
+        test ! -e "$item" || exit 1
+        continue
+    fi
+    if executable=$(/bin/busybox readlink "$item/exe" 2>/dev/null); then
+        case "$executable" in
+            "$restore"|"$receive"|"$restore (deleted)"|"$receive (deleted)") active=$((active+1));;
+            *) test "$comm" != shiba-ufs-image || active=$((active+1));;
+        esac
+    elif test "$comm" = shiba-ufs-image; then
+        state=
+        if test -r "$item/status"; then
+            while read -r field value rest; do
+                case "$field" in State:) state=$value; break;; esac
+            done <"$item/status"
+        fi
+        # A zombie has completed this synchronous C producer. An unreadable
+        # live/unknown helper candidate is ambiguity, never proof of absence.
+        test "$state" = Z || active=$((active+1))
+    fi
 done
 printf 'active_helpers=%s\\nSHIBA_UFS_HOST_RETIRED_END\\n' "$active"
-'''.replace('PID',str(pid))
+'''.replace('PID',str(pid)).replace('QUALIFIED',HELPER_DIRECTORY)
 
 
 def parse_retirement(raw, pid):
