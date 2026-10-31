@@ -181,7 +181,9 @@ class LiveIO:
                  len(re.findall(r'\[\s*\*\s*\]',mux_text))==1,
                  'Existing APC UART selection is not enabled')
         proof,raw=self.slice(before,minimum_remaining=budgets[action])
-        _require(raw.count(b'[FB] Accept cmd:oem uart mux')==1,'Fastboot query is not correlated with this UART')
+        query=b'[FB] Accept cmd:oem uart mux'
+        _require(raw.count(query)==1 and re.findall(rb'^\[FB\] Accept cmd:oem uart mux$',
+                 raw.replace(b'\r\n',b'\n'),re.M)==[query],'Fastboot query is not correlated with this UART')
         nonce=os.urandom(32).hex()
         context={'action':action,'role':BOOT_PROFILES[action],'boot_nonce':nonce,
             'start_offset':proof['end_offset'],'monotonic':self.clock(),'capture_identity':capture_identity(proof)}
@@ -260,17 +262,21 @@ class Connection:
     def __init__(self,io,lease,context,action,*,packet_loader=restore_packet):
         self.io=io;self.lease=lease;self.context=context;self.action=action;self.feed_remaining=None
         self.packet_loader=packet_loader
+        self.feed_checked_monotonic=None
 
-    def ssh(self,command,*,timeout=12,stdin=None):
+    def ssh(self,command,*,timeout=12,stdin=None,before_submit=None):
         self.io.boot_uart(self.context)
+        if before_submit is not None:before_submit()
         result=self.lease.ssh(command,timeout=timeout,stdin=stdin)
         self.io.boot_uart(self.context)
         return result.stdout
 
     def cohort(self):
+        checked=self.io.clock()
         raw=self.ssh(COHORT_QUERY)
         observation=parse_cohort(raw,self.io.boot_uart(self.context),self.context['role'],self.context['boot_nonce'])
         self.feed_remaining=observation['feed_remaining_centiseconds']
+        self.feed_checked_monotonic=checked
         return observation['cohort']
 
     def readback(self,*,unused):
@@ -281,13 +287,20 @@ class Connection:
         return parse_readback(raw,receiver_unused=unused)
 
     def upload(self,checkpoint):
-        _require(self.action=='restore-upload' and self.context['role']=='restore' and
-                 self.lease.deadline-self.io.clock()>=130 and type(self.feed_remaining) is int and
-                 self.feed_remaining>=13000,'Insufficient bound original-upload window')
+        self.upload_window()
         with self.packet_loader(self.io.plan['originals'][0],checkpoint) as descriptor:
             self.ssh('export SHIBA_DEBUG_TRIAL=mainline-ufs-image-restore-v1; exec /bin/shiba-ufs-image-receive',
-                     timeout=70,stdin=descriptor)
+                     timeout=70,stdin=descriptor,before_submit=self.upload_window)
         return {'exit':0}
+
+    def upload_window(self):
+        now=self.io.clock()
+        _require(self.action=='restore-upload' and self.context['role']=='restore' and
+                 self.lease.deadline-now>=130 and type(self.feed_remaining) is int and
+                 type(self.feed_checked_monotonic) in (int,float) and
+                 0<=now-self.feed_checked_monotonic and
+                 self.feed_remaining-100*(now-self.feed_checked_monotonic)>=13000,
+                 'Insufficient bound original-upload window')
 
     def restore_report(self):
         _require(self.action=='restore-observe' and self.context['role']=='restore','Wrong restore observation phase')

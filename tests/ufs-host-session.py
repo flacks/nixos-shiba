@@ -135,7 +135,7 @@ def main():
         raise AssertionError('Forbidden phase reached an adapter')
 
     for scenario in ('missing-fs','lost-fs-boot','lost-upload','cohort-switch',
-                     'writer-live','interval-gap','wrong-original','stage81-missing'):
+                     'writer-live','interval-gap','gap-during-preparation','wrong-original','stage81-missing'):
         with tempfile.TemporaryDirectory(prefix='shiba-controller-failure-') as temp:
             root=Path(temp)
             with HostJournal.create(root/'journal',PLAN) as journal:
@@ -151,6 +151,16 @@ def main():
                     controller.gate();refused(lambda:controller.boot('filesystem-boot'))
                     assert 'filesystem-boot' not in io.events;checks+=1;continue
                 controller.gate()
+                if scenario=='gap-during-preparation':
+                    prepare=io.prepare_boot
+                    def changed_prepare(action):
+                        nonce=prepare(action)
+                        io.interval=lambda:{'closed':False,'unexpected_android':True,'capture_gap':False}
+                        return nonce
+                    io.prepare_boot=changed_prepare
+                    refused(lambda:controller.boot('filesystem-boot'))
+                    assert journal.consumed('interval-violation') and 'filesystem-boot' not in io.events
+                    checks+=1;continue
                 if scenario=='lost-fs-boot':
                     boot=io.boot
                     def lost_boot(action,role):boot(action,role);raise TimeoutError('modeled lost RAM boot ACK')

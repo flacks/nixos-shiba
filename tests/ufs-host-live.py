@@ -92,10 +92,20 @@ def main():
                 return subprocess.CompletedProcess([],0,b'{"ready_published":1}\n',b'')
         connection=Connection(io,Receiver(),{'role':'restore'},'restore-upload',packet_loader=packet_loader)
         connection.feed_remaining=30000
+        connection.feed_checked_monotonic=100
         assert connection.upload(None)=={'exit':0}
         checks+=1
         connection.feed_remaining=100
         refuse(lambda:connection.upload(None));checks+=1
+        for delayed,feed in ((500,30000),(101,13050)):
+            io.clock=lambda:100
+            @contextmanager
+            def delayed_loader(path,checkpoint):
+                with packet_loader(path,checkpoint) as descriptor:
+                    io.clock=lambda:delayed
+                    yield descriptor
+            connection.packet_loader=delayed_loader;connection.feed_remaining=feed
+            refuse(lambda:connection.upload(None));checks+=1
     with tempfile.TemporaryDirectory(prefix='shiba-preboot-adapter-model-') as temp:
         root=Path(temp);uart=root/'uart';uart.mkdir(mode=0o700)
         log=uart/'uart-screen.private.log';log.write_bytes(b'old kernel bytes\n');log.chmod(0o600)
@@ -128,10 +138,12 @@ def main():
         else:raise AssertionError('A preboot context was overwritten')
         assert len(preboot_calls)==2,'Repeated boot preparation issued extra firmware queries'
         checks+=1
-    for status,mux,accepted in (
-        (b'(bootloader) enabled\r\n',b'(bootloader) [*] apc\r\n',True),
-        (b'(bootloader) enabled\n(bootloader) disabled\n',b'(bootloader) [*] apc\n',False),
-        (b'(bootloader) enabled\n',b'(bootloader) [*] apc\n(bootloader) [*] aoc\n',False)):
+    for status,mux,query_uart,accepted in (
+        (b'(bootloader) enabled\r\n',b'(bootloader) [*] apc\r\n',b'[FB] Accept cmd:oem uart mux\r\n',True),
+        (b'(bootloader) enabled\n(bootloader) disabled\n',b'(bootloader) [*] apc\n',b'[FB] Accept cmd:oem uart mux\n',False),
+        (b'(bootloader) enabled\n',b'(bootloader) [*] apc\n(bootloader) [*] aoc\n',b'[FB] Accept cmd:oem uart mux\n',False),
+        (b'(bootloader) enabled\n',b'(bootloader) [*] apc\n',b'[FB] Accept cmd:oem uart mux aoc\n',False),
+        (b'(bootloader) enabled\n',b'(bootloader) [*] apc\n',b'[FB] Accept cmd:oem uart muxjunk\n',False)):
         with tempfile.TemporaryDirectory(prefix='shiba-uart-query-model-') as temp:
             root=Path(temp)
             def query(argv,**kwargs):
@@ -139,7 +151,7 @@ def main():
             io=LiveIO(root,{'target_binding':BINDING},'a'*64,'gate-boot',None,runner=query,clock=lambda:100)
             io.firmware=type('Firmware',(),{'serial':SERIAL})()
             io.capture=lambda *args,**kwargs:proof
-            io.slice=lambda *args,**kwargs:(proof,b'[FB] Accept cmd:oem uart mux\n')
+            io.slice=lambda *args,**kwargs:(proof,query_uart)
             try:io.prepare_boot('gate-boot')
             except ValueError:assert not accepted
             else:assert accepted

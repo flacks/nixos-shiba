@@ -62,9 +62,12 @@ class Controller:
         _require(action in BOOT_PROFILES,'Unknown boot phase')
         with operation_lock(self.runtime):
             endpoint=self.io.endpoint()
-            interval=None if action=='gate-boot' else self.io.interval()
             nonce=self.io.prepare_boot(action)
-            result=self.workflow.dispatch(action,lambda:self.io.boot(action,BOOT_PROFILES[action]),
+            interval=None if action=='gate-boot' else self.io.interval()
+            def submit():
+                if action!='gate-boot':self.workflow._interval(self.io.interval())
+                return self.io.boot(action,BOOT_PROFILES[action])
+            result=self.workflow.dispatch(action,submit,
                      endpoint=endpoint,interval=interval,boot_nonce=nonce)
             _require(type(result.get('exit')) is int and result['exit']==0,
                      'RAM boot did not acknowledge; intent remains consumed')
