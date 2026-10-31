@@ -64,15 +64,15 @@ termination, the fixed entry and shell init/handoff logic. Explicit adapters
 cover identity, selected filesystem errors, mount/watchdog/network/worker bodies.
 A public zero fixture goes through the real C receiver into the actual shell
 handoff; no backup bytes or builder storage devices are used. Native qualification
-passed on Pyrocene on 2026-10-31 from reviewed source `02ed929`: 61 maintained
+passed on Pyrocene on 2026-10-31 from reviewed source `03dadc63`: 61 maintained
 scenarios, two production refusals and four shell syntax checks, with explicit
 ARM builder/`--max-jobs 0`. Output:
-/nix/store/9kwjcy29bmhzxk68bgl2s14jxhnb0jcv-shiba-ufs-image-receiver-1.
+/nix/store/xy157pk0wz77k8izhj5q4w9gijsik0pz-shiba-ufs-image-receiver-1.
 The 71,872-byte AArch64 receiver SHA256 is
 cfbd2dfa8e605102055509a73868dc7e7aa6425a8008c57e369d6e80d9ea5e66.
 All seven installed scripts match source. Evidence:
-artifacts/ufs-image-receiver-20261031/native-package-1/. The build is terminal;
-do not restart its consumed controller. This proves native userspace/model
+artifacts/ufs-image-receiver-20261031/native-package-2/. Both builds are terminal;
+do not restart either consumed controller. This proves native userspace/model
 qualification, not live PID1/watchdog/SSH, a boot image or physical UFS.
 
 Output ufs-image-receiver includes the binary and fixed-layout
@@ -84,3 +84,7 @@ kernels, both packed/reviewed/frozen images, host packet and concrete restore-on
 failure route. Stage81's final GrapheneOS B check remains pending; all its boot
 and capture actions are consumed. Keep both jig cables attached. No new full 64 MiB
 write approval exists, and no Android/OTA is allowed between the proposed phases.
+
+The first native build also passed on source02ed929. Final source03dadc63 only
+renames test fixture variables to task-specific names. The receiver binary and
+all seven scripts are byte-identical across both successful native outputs.

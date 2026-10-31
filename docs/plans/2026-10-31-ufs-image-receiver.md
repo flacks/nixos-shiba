@@ -53,7 +53,7 @@ its commands. Receiver acceptance proves RAM backup readiness only, not source
 filesystem success, persistence, storage restoration or Android recovery.
 
 All four source/package slices passed review and native Pyrocene qualification
-on 2026-10-31 from source `02ed929`. The 61 scenarios, two production refusals and
+on 2026-10-31 from source `03dadc63`. The 61 scenarios, two production refusals and
 four shell syntax checks use the boundaries documented above. No new kernel,
 packed image, live PID1/watchdog/SSH or physical UFS acceptance follows from them.
 
