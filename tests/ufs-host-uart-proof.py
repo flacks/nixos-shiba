@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 assert os.geteuid()==0,'Private PTY/proc fixture requires sudo -n'
 sys.dont_write_bytecode=True
@@ -51,6 +52,18 @@ with tempfile.TemporaryDirectory(prefix='shiba-uart-proof-',dir='/dev/shm') as t
         identity_path.write_text(json.dumps(changed)+'\n')
         refused('declared process group must match live job',lambda:inspect())
         identity_path.write_bytes(saved)
+        real_flags=proof._flags
+        def delayed_flags(path):
+            time.sleep(.08)
+            return real_flags(path)
+        required=observed['deadline_monotonic']-time.monotonic()-.04
+        with patch.object(proof,'_flags',delayed_flags):
+            refused('remaining budget must still hold at return',lambda:inspect(minimum_remaining=required))
+        def stale_flags(path):
+            if path.name==str(json.loads(saved)['fd']):time.sleep(3.1)
+            return real_flags(path)
+        with patch.object(proof,'_flags',stale_flags):
+            refused('state freshness must still hold at return',lambda:inspect())
         refused('private PTY cannot masquerade as physical UART',lambda:proof.inspect_capture(folder,'a'*64))
         refused('plan mismatch',lambda:proof.inspect_capture(folder,'b'*64,test_pty=True))
         refused('insufficient remaining capture budget',lambda:inspect(minimum_remaining=20))
@@ -95,6 +108,12 @@ for label,raw,roles in (
     ('malformed producer',banners(restore)+b' junk Linux version '+filesystem.encode()+b'\n',['restore','filesystem']),
     ('partial producer',banners(restore)+b'Linux version ',['restore','filesystem']),
     ('missing gate',banners(filesystem),['restore','filesystem']),
+    ('bare banner stem',banners(restore)+b'Linux version\n',['restore','filesystem']),
+    ('tab after stem',banners(restore)+b'Linux version\t6.1.177-android\n',['restore','filesystem']),
+    ('tab in stem',banners(restore)+b'Linux\tversion 6.1.177-android\n',['restore','filesystem']),
+    ('control in stem',banners(restore)+b'Linux\x1fversion 6.1.177-android\n',['restore','filesystem']),
+    ('case altered stem',banners(restore)+b'LINUX VERSION 6.1.177-android\n',['restore','filesystem']),
+    ('collapsed stem',banners(restore)+b'Linuxversion 6.1.177-android\n',['restore','filesystem']),
 ):refused(label,lambda raw=raw,roles=roles:proof.kernel_sequence(raw,roles))
 print(json.dumps({'controls_passed':len(checks),
                   'scope':'actual private rootPTY/PID+FD liveness/log slices; kernel release sequence modeled; no physical UART/device'}))

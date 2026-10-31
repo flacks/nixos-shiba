@@ -139,8 +139,12 @@ def inspect_capture(folder,plan_sha256,*,minimum_remaining=0,test_pty=False,cloc
             _integer(state.get('bytes'),0,cap)
             _require(state['bytes']<=log.st_size<cap and not select.select([pidfd],[],[],0)[0],
                      'Reader log is inconsistent, exhausted or terminal')
+            checked=clock()
+            _require(_number(checked) and now<=checked<deadline and checked-stamp<=2.5 and
+                     deadline-checked>=minimum_remaining and not select.select([pidfd],[],[],0)[0],
+                     'Capture proof expired during inspection')
             return {'kind':'shiba-uart-live-v1','live':True,'plan_sha256':plan_sha256,'pid':pid,
-                    'start_tick':identity['start_tick'],'checked_monotonic':now,'deadline_monotonic':deadline,
+                    'start_tick':identity['start_tick'],'checked_monotonic':checked,'deadline_monotonic':deadline,
                     'log_dev':log.st_dev,'log_inode':log.st_ino,'log_owner':owned.st_uid,
                     'end_offset':log.st_size,'byte_limit':cap}
         finally:os.close(pidfd)
@@ -172,7 +176,10 @@ def kernel_sequence(raw,attempted_roles):
              'Invalid submitted kernel role sequence')
     pattern=rb'^Linux version ([A-Za-z0-9_.+-]{1,96})(?=[ \t\r\n])'
     observed=[match[1].decode('ascii') for match in re.finditer(pattern,raw,re.M)]
-    _require(observed and raw.count(b'Linux version ')==len(observed) and
+    # Canonical records are exact. Count malformed stems too: a bare/tab/control
+    # delimiter must not hide a stock kernel behind an ignored producer row.
+    producers=re.findall(rb'Linux[\x00-\x20]*version',raw,re.I)
+    _require(observed and len(producers)==len(observed) and
              observed[0]==PROFILES['restore']['release'],'Missing or malformed original-gate kernel interval')
     remaining=iter(PROFILES[role]['release'] for role in attempted_roles)
     for release in observed:
