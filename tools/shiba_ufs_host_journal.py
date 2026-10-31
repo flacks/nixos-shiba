@@ -34,12 +34,14 @@ class HostJournal:
         result = cls(fd, plan_sha256)
         try:
             os.fchmod(fd, 0o700)
-            result._write('anchor.json', {'kind': 'shiba-ufs-journal-v1', 'plan_sha256': plan_sha256})
             parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
                 os.fsync(parent)
             finally:
                 os.close(parent)
+            # A visible valid anchor permits reopening. Publish it only after
+            # the new directory entry itself passed its parent durability gate.
+            result._write('anchor.json', {'kind': 'shiba-ufs-journal-v1', 'plan_sha256': plan_sha256})
             return result
         except BaseException:
             result.close()

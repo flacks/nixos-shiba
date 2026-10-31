@@ -1,6 +1,8 @@
 """Real one-use journal filesystem controls; no transport or target actions."""
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+import errno
 import json
 import os
 import sys
@@ -51,6 +53,23 @@ with tempfile.TemporaryDirectory(prefix='shiba-host-journal-', dir='/dev/shm') a
         assert log.state('gate-boot') == 'observed' and log.state('restore-upload') == 'reserved'
         refused('restart cannot repeat upload', lambda: log.consume('restore-upload'), (FileExistsError,))
     checks.append('reopened journal preserves consumption')
+
+    failed = fixture_home / 'parent-sync-failed'
+    real_fsync = os.fsync
+    parent_identity = (fixture_home.stat().st_dev, fixture_home.stat().st_ino)
+    def parent_fsync_fails(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == parent_identity:
+            raise OSError(errno.EIO, 'modeled parent fsync failure')
+        return real_fsync(fd)
+    with patch.object(journal.os, 'fsync', parent_fsync_fails):
+        refused('create requires parent durability', lambda: journal.HostJournal.create(failed, plan))
+    def reopen_failed():
+        with journal.HostJournal.open(failed, plan) as log:
+            log.consume('gate-boot')
+    refused('failed parent fsync cannot reopen a ready run', reopen_failed)
+    assert not (failed / 'anchor.json').exists()
+    checks.append('reopenable anchor follows successful parent fsync')
     refused('create never resets existing run', lambda: journal.HostJournal.create(path, plan), (FileExistsError,))
     refused('wrong plan cannot reopen', lambda: journal.HostJournal.open(path, 'b' * 64))
     for value in ('A' * 64, 'a' * 63, None):
