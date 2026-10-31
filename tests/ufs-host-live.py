@@ -86,6 +86,7 @@ def main():
         class Receiver:
             deadline=550
             def ssh(self,command,**kwargs):
+                if kwargs.get('before_submit') is not None:kwargs['before_submit']()
                 assert command=='export SHIBA_DEBUG_TRIAL=mainline-ufs-image-restore-v1; exec /bin/shiba-ufs-image-receive'
                 assert kwargs['stdin'] is not None and not kwargs.get('tty',False)
                 assert os.read(kwargs['stdin'],4096)==public and os.read(kwargs['stdin'],1)==b''

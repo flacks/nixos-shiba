@@ -267,7 +267,7 @@ class Connection:
     def ssh(self,command,*,timeout=12,stdin=None,before_submit=None):
         self.io.boot_uart(self.context)
         if before_submit is not None:before_submit()
-        result=self.lease.ssh(command,timeout=timeout,stdin=stdin)
+        result=self.lease.ssh(command,timeout=timeout,stdin=stdin,before_submit=before_submit)
         self.io.boot_uart(self.context)
         return result.stdout
 

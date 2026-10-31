@@ -152,11 +152,12 @@ class RNDISLease:
             self.close()
             raise
 
-    def ssh(self, command, *, timeout=12, stdin=None, tty=False):
+    def ssh(self, command, *, timeout=12, stdin=None, tty=False, before_submit=None):
         _require(self.entered and not self.closed, 'Network lease is not active')
         _require(type(command) is str and 0 < len(command) <= 65536 and '\0' not in command,
                  'Invalid fixed SSH command')
         _require(type(tty) is bool and not (tty and stdin is not None), 'PTY cannot carry upload input')
+        _require(before_submit is None or callable(before_submit),'Invalid final SSH admission guard')
         self._route()
         self._key_ok()
         reader = writer = None
@@ -164,6 +165,9 @@ class RNDISLease:
             if tty:
                 reader,writer = os.pipe()
                 stdin = reader
+            # Route/key preflight can itself consume the caller's reserve.
+            # Recheck immediately before the command runner receives stdin.
+            if before_submit is not None:before_submit()
             response = self._call(ssh_command(self.artifacts,command,tty=tty,alias=self.alias),
                                   timeout=timeout,stdin=stdin)
             self._route()

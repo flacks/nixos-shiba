@@ -23,7 +23,8 @@ uart=('Linux version '+profile['release']+' fixture\nSHIBA_MAINLINE_VARIANT vari
       'SHIBA_DEBUG_SSH_HOST_KEY trial='+profile['trial']+' key='+key+'\n').encode()
 cases=('success','pty','initially-up','rename-before-address','rename-after-address','applied-timeout',
        'renamed-applied-timeout','different-index','different-device','ipv4-collision',
-       'selected-ipv4','wrong-route','ssh-failure','command-expired','cleanup-failure','changed-key','tty-upload')
+       'selected-ipv4','wrong-route','ssh-failure','command-expired','cleanup-failure','changed-key','tty-upload',
+       'admission-expired','admission-accepted')
 with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as temporary:
     fixture_home=Path(temporary)
     for kind in cases:
@@ -39,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as 
         (current[0]/'address').write_text('02:68:00:00:00:01\n')
         (current[0]/'ifindex').write_text('42\n')
         (current[0]/'device').symlink_to(usb/'interface')
-        clock=[100.0];active=[];up=[kind=='initially-up'];mutations=[];ssh=[];calls=[]
+        clock=[100.0];active=[];up=[kind=='initially-up'];mutations=[];ssh=[];calls=[];in_ssh=[False];admissions=[]
         preselected=[{'family':'inet','local':'192.0.2.1','prefixlen':24}] if kind=='selected-ipv4' else []
         def identify(**kwargs): return find_interface(net,**kwargs)
         def rename():
@@ -62,6 +63,7 @@ with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as 
                 if kind=='different-device' and not mutations:
                     (current[0]/'device').unlink();(current[0]/'device').symlink_to(other/'interface')
             elif argv[:4]==['ip','-j','route','get']:
+                if kind=='admission-expired' and in_ssh[0]:clock[0]+=30
                 out=json.dumps([dict(dst='172.16.88.2',dev='other' if kind=='wrong-route' else current[0].name,
                                      **{'from':'172.16.88.1'})]).encode()
             elif argv[:3]==['sudo','-n','ip']:
@@ -100,13 +102,20 @@ with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as 
                 reader=None
                 try:
                     if kind=='tty-upload': reader=os.open('/dev/null',os.O_RDONLY)
-                    response=transport.ssh('fixture-command',stdin=reader,tty=kind in ('pty','tty-upload'))
+                    options={}
+                    if kind.startswith('admission-'):
+                        in_ssh[0]=True;clock[0]=800
+                        def admission():
+                            admissions.append(transport.deadline-clock[0])
+                            if transport.deadline-clock[0]<130:raise ValueError('Original-upload reserve expired')
+                        options['before_submit']=admission
+                    response=transport.ssh('fixture-command',stdin=reader,tty=kind in ('pty','tty-upload'),**options)
                     assert response.stdout==b'fixture-authenticated-response\n'
                 finally:
                     if reader is not None:os.close(reader)
         except (ValueError,RuntimeError,OSError,subprocess.TimeoutExpired) as exception:
             error=type(exception).__name__
-        success=kind in ('success','pty','initially-up','rename-before-address','rename-after-address')
+        success=kind in ('success','pty','initially-up','rename-before-address','rename-after-address','admission-accepted')
         assert (error is None)==success,(kind,error,transport.events)
         assert not active or kind=='cleanup-failure',(kind,active)
         if kind not in ('different-index','different-device','cleanup-failure'):
@@ -119,6 +128,8 @@ with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as 
             assert len(failures)==1 and failures[0].stdout==b'fixture-authenticated-response\n'
         if kind=='command-expired':assert transport.cleanup_errors==[],transport.cleanup_errors
         if kind=='cleanup-failure':assert transport.cleanup_errors
+        if kind=='admission-expired':assert not ssh and admissions==[120] and not transport.cleanup_errors
+        if kind=='admission-accepted':assert len(ssh)==1 and admissions==[150]
         if success:
             count=len(calls)
             try:
