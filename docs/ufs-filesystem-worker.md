@@ -61,8 +61,9 @@ require the first worker's acceptance. It is not proof of a Mobile NixOS boot.
 Tests execute actual shell/C logic with private files and explicit device,
 crypto, mount, flush and direct-I/O adapters. They do not format a builder device,
 expose loop/DM or qualify physical UFS. Native-only package output
-`ufs-filesystem-worker` installs the helper and fixed-layout scripts;
-receiver/PID1 integration, profile kernels, paired images and a
+`ufs-filesystem-worker` installs the helper and fixed-layout scripts.
+[Receiver/PID1 source](ufs-image-receiver.md) is also natively qualified;
+profile kernels, packed closure, paired images and a
 concrete restore-only failure route remain before any phone test. Stage81's
 GrapheneOS B return still needs the final ADB check. Keep both jig cables attached.
 

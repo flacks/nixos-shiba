@@ -45,12 +45,17 @@ After it, lost SSH output is ambiguous and must never cause an automatic retry.
    SSH loss, a deadline or a supervisor flag. Test actual shell flow with private
    metadata and explicit process/device adapters; retain existing USB setup.
 4. Native-only ufs-image-receiver package: compile/link and run maintained
-   private-RAM boundary checks on explicit Pyrocene SSH2222/localjobs0 after
+   private-RAM boundary checks on explicit Pyrocene SSH2222/`--max-jobs 0` after
    exact source review, canonical integration and private push. No kernel build.
 
 The original restore worker rechecks source SHA and all physical guards before
 its commands. Receiver acceptance proves RAM backup readiness only, not source
 filesystem success, persistence, storage restoration or Android recovery.
+
+All four source/package slices passed review and native Pyrocene qualification
+on 2026-10-31 from source `02ed929`. The 61 scenarios, two production refusals and
+four shell syntax checks use the boundaries documented above. No new kernel,
+packed image, live PID1/watchdog/SSH or physical UFS acceptance follows from them.
 
 Next after this slice: exact FS/restore profile configs, canonical Linux pin,
 native ccache-gated kernels, both packed/reviewed/frozen images and a concrete

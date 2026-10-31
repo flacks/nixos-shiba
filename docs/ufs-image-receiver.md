@@ -64,7 +64,18 @@ termination, the fixed entry and shell init/handoff logic. Explicit adapters
 cover identity, selected filesystem errors, mount/watchdog/network/worker bodies.
 A public zero fixture goes through the real C receiver into the actual shell
 handoff; no backup bytes or builder storage devices are used. Native qualification
-is still pending. Output ufs-image-receiver includes the binary and fixed-layout
+passed on Pyrocene on 2026-10-31 from reviewed source `02ed929`: 61 maintained
+scenarios, two production refusals and four shell syntax checks, with explicit
+ARM builder/`--max-jobs 0`. Output:
+/nix/store/9kwjcy29bmhzxk68bgl2s14jxhnb0jcv-shiba-ufs-image-receiver-1.
+The 71,872-byte AArch64 receiver SHA256 is
+cfbd2dfa8e605102055509a73868dc7e7aa6425a8008c57e369d6e80d9ea5e66.
+All seven installed scripts match source. Evidence:
+artifacts/ufs-image-receiver-20261031/native-package-1/. The build is terminal;
+do not restart its consumed controller. This proves native userspace/model
+qualification, not live PID1/watchdog/SSH, a boot image or physical UFS.
+
+Output ufs-image-receiver includes the binary and fixed-layout
 init/helper scripts, not BusyBox, Dropbear, crypto utilities, the storage workers,
 their ELF closure, a kernel or a boot image.
 
