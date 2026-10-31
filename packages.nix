@@ -14,6 +14,7 @@ let
       '';
     });
 in {
+  ufs-filesystem-worker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
   ufs-image-restore-worker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
   crypto-debug-utils = pkgs.callPackage ./pkgs/crypto-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
