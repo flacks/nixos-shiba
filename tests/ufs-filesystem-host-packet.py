@@ -111,6 +111,23 @@ print(json.dumps({"header":header.decode("ascii"),"bytes":count,"sha256":digest.
     original.chmod(0o400)
     refused('oversized original', original, expected_sha256=expected)
     refused('directory original', fixture_home, expected_sha256=expected)
+    fifo = fixture_home / 'fifo'
+    os.mkfifo(fifo, 0o400)
+    probe = '''import sys
+sys.dont_write_bytecode=True
+sys.path.insert(0,sys.argv[1])
+from shiba_ufs_filesystem_host import restore_packet
+try:
+    with restore_packet(sys.argv[2],expected_sha256=sys.argv[3]):
+        raise AssertionError("Accepted FIFO original")
+except ValueError:
+    print("FIFO_REFUSED")
+'''
+    response = process_run([sys.executable, '-c', probe,
+                            str(Path(__file__).resolve().parents[1] / 'tools'),
+                            str(fifo), expected], timeout=2)
+    assert response.returncode == 0 and response.stdout == b'FIFO_REFUSED\n' and not response.stderr
+    checks.append('private FIFO refused before a blocking data open')
 
 print(json.dumps({'controls_passed': len(checks), 'full_packet_positive_cases': 3,
                   'scope': 'real private RAM files/sealed memfd/owned child stdin; public fixture only, no backup/network/device'}))

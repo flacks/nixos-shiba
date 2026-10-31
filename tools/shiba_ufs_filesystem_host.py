@@ -264,13 +264,18 @@ def restore_packet(original_path, checkpoint=None, *, expected_sha256=ORIGINAL_S
     mandatory original before publishing readiness. No transport is opened here.
     """
     _require(_sha(expected_sha256), 'Invalid original digest')
-    source = os.open(original_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    # O_PATH inspects a pinned inode without opening a FIFO or device for data.
+    # Only after proving it is the owned regular asset do we open that inode
+    # through the kernel's /proc FD link, avoiding a pathname-swap race.
+    metadata = os.open(original_path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    source = None
     packet = None
     try:
-        initial = os.fstat(source)
+        initial = os.fstat(metadata)
         _require(stat.S_ISREG(initial.st_mode) and initial.st_size == ORIGINAL_BYTES and
                  stat.S_IMODE(initial.st_mode) == 0o400 and initial.st_nlink == 1 and
                  initial.st_uid == os.getuid(), 'Original metadata changed')
+        source = os.open('/proc/self/fd/' + str(metadata), os.O_RDONLY | os.O_CLOEXEC)
         packet = os.memfd_create('shiba-ufs-restore', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         _write_all(packet, restore_header(checkpoint))
         digest = hashlib.sha256()
@@ -293,6 +298,8 @@ def restore_packet(original_path, checkpoint=None, *, expected_sha256=ORIGINAL_S
         os.lseek(packet, 0, os.SEEK_SET)
         yield packet
     finally:
-        os.close(source)
+        if source is not None:
+            os.close(source)
+        os.close(metadata)
         if packet is not None:
             os.close(packet)
