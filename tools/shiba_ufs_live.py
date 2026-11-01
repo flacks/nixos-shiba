@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import time
 
 from shiba_ufs_backup import run, sync_directory
@@ -70,6 +71,18 @@ def read_private(path,maximum=4096):
 
 def capture_identity(proof):
     return {key:proof[key] for key in ('pid','start_tick','log_dev','log_inode','log_owner')}
+
+
+def uart_mux_record(raw):
+    """One complete firmware echo, with optional observed timestamp framing."""
+    _require(type(raw) is bytes and len(raw)<=67108864,'Invalid UART prefix')
+    query=b'[FB] Accept cmd:oem uart mux'
+    count=raw.count(query)
+    if not count:return None
+    records=list(re.finditer(rb'^(?:\[[ ]{0,12}[0-9]{1,10}\.[0-9]{6}\] \[I\] )?'
+        rb'\[FB\] Accept cmd:oem uart mux\r?\n',raw,re.M))
+    _require(count==1 and len(records)==1,'Ambiguous, malformed or wrong UART query')
+    return records[0].group(0)
 
 
 class LiveIO:
@@ -157,9 +170,23 @@ class LiveIO:
             _require(len(matches)==1,'Ambiguous battery observation');values[key]=int(matches[0])
         _require(values['level']>=50 and values['temperature']<400,'Battery/temperature entry gate failed')
         private_json(self.runtime/'capture-anchor.json',capture_identity(self.capture(4000)))
-        result=self.command(['adb','-s',serial,'reboot','bootloader'])
-        _require(result.returncode==0,'ADB entry did not acknowledge; do not repeat')
-        return {'android_b_verified':True,'stage81_final_verified':True,'properties':properties,'battery':values}
+        try:
+            result=self.command(['adb','-s',serial,'reboot','bootloader'])
+        except subprocess.TimeoutExpired:
+            transport={'acknowledged':False,'failure':'timeout'}
+        else:
+            transport={'acknowledged':result.returncode==0,'exit':result.returncode}
+        private_json(self.runtime/'entry-transport.json',transport)
+        observation={'android_b_verified':True,'stage81_final_verified':True,
+            'properties':properties,'battery':values,'entry_acknowledged':transport['acknowledged']}
+        if not transport['acknowledged']:
+            # The single ADB request can apply before its transport times out.
+            # Reconcile only a fresh full bound endpoint, never resubmit entry.
+            endpoint=self.endpoint()
+            _require(self.firmware.serial==serial,'Entry endpoint changed')
+            self.capture(4000)  # Revalidates the same anchored root UART reader.
+            observation.update(physical_fastboot_verified=True,endpoint=endpoint)
+        return observation
 
     def endpoint(self):
         self.firmware=FastbootSession.probe(self.plan['target_binding'],ANDROID['ro.boot.bootloader'],
@@ -180,13 +207,18 @@ class LiveIO:
                  re.findall(r'^\(bootloader\) \[\*\] ([A-Za-z0-9_-]+)$',mux_text,re.M)==['apc'] and
                  len(re.findall(r'\[\s*\*\s*\]',mux_text))==1,
                  'Existing APC UART selection is not enabled')
-        proof,raw=self.slice(before,minimum_remaining=budgets[action])
-        query=b'[FB] Accept cmd:oem uart mux'
-        _require(raw.count(query)==1 and re.findall(rb'^\[FB\] Accept cmd:oem uart mux$',
-                 raw.replace(b'\r\n',b'\n'),re.M)==[query],'Fastboot query is not correlated with this UART')
+        deadline=self.clock()+5;record=None
+        for unused in range(20):
+            proof,raw=self.slice(before,minimum_remaining=budgets[action])
+            _require(self.clock()<=deadline,'Query correlation deadline expired')
+            record=uart_mux_record(raw)
+            if record is not None:break
+            time.sleep(.1)
+        _require(record is not None,'No complete correlated UART query')
         nonce=os.urandom(32).hex()
         context={'action':action,'role':BOOT_PROFILES[action],'boot_nonce':nonce,
-            'start_offset':proof['end_offset'],'monotonic':self.clock(),'capture_identity':capture_identity(proof)}
+            'start_offset':proof['end_offset'],'monotonic':self.clock(),'capture_identity':capture_identity(proof),
+            'wire_query_sha256':hashlib.sha256(record).hexdigest()}
         private_json(self.runtime/(action+'.json'),context)
         return nonce
 

@@ -13,7 +13,7 @@ import tempfile
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 try:
-    from shiba_ufs_live import LiveIO, ANDROID, private_json
+    from shiba_ufs_live import LiveIO, ANDROID, private_json, uart_mux_record
 except ImportError:
     raise AssertionError('The frozen workflow has no live transport adapter') from None
 
@@ -141,6 +141,7 @@ def main():
         checks+=1
     for status,mux,query_uart,accepted in (
         (b'(bootloader) enabled\r\n',b'(bootloader) [*] apc\r\n',b'[FB] Accept cmd:oem uart mux\r\n',True),
+        (b'(bootloader) enabled\r\n',b'(bootloader) [*] apc\r\n',b'[ 715.742778] [I] [FB] Accept cmd:oem uart mux\r\n',True),
         (b'(bootloader) enabled\n(bootloader) disabled\n',b'(bootloader) [*] apc\n',b'[FB] Accept cmd:oem uart mux\n',False),
         (b'(bootloader) enabled\n',b'(bootloader) [*] apc\n(bootloader) [*] aoc\n',b'[FB] Accept cmd:oem uart mux\n',False),
         (b'(bootloader) enabled\n',b'(bootloader) [*] apc\n',b'[FB] Accept cmd:oem uart mux aoc\n',False),
@@ -157,6 +158,31 @@ def main():
             except ValueError:assert not accepted
             else:assert accepted
             checks+=1
+    query=b'[FB] Accept cmd:oem uart mux'
+    for raw in (query+b'\n',query+b'\r\n',b'[0.000001] [I] '+query+b'\n',
+                b'other status\n[ 715.742778] [I] '+query+b'\r\ntrailer\n'):
+        assert uart_mux_record(raw) is not None;checks+=1
+    for raw in (query+b' aoc\n',query+b'junk\n',query+b'\n'+query+b'\n',
+                b'[ 715.74277] [I] '+query+b'\n',b'[ 715.742778] [i] '+query+b'\n',
+                b'garbage '+query+b'\n',query,b'[ 715.742778] [I] '+query+b' extra\r\n'):
+        refuse(lambda:uart_mux_record(raw));checks+=1
+    assert uart_mux_record(b'') is None and uart_mux_record(b'other status\n') is None;checks+=1
+    with tempfile.TemporaryDirectory(prefix='shiba-delayed-uart-query-model-') as temp:
+        root=Path(temp);pending=[b'',b'other status\n',b'[ 715.742778] [I] '+query+b'\r\n']
+        calls=[]
+        def delayed_query(argv,**kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv,0,b'',
+                b'(bootloader) [*] apc\n' if argv[-1]=='mux' else b'(bootloader) enabled\n')
+        io=LiveIO(root,{'target_binding':BINDING},'a'*64,'gate-boot',None,runner=delayed_query,clock=lambda:100)
+        io.firmware=type('Firmware',(),{'serial':SERIAL})()
+        io.capture=lambda *args,**kwargs:proof
+        io.slice=lambda *args,**kwargs:(proof,pending.pop(0))
+        io.prepare_boot('gate-boot')
+        context=json.loads((root/'gate-boot.json').read_text())
+        assert not pending and len(calls)==2
+        assert context['wire_query_sha256']==hashlib.sha256(b'[ 715.742778] [I] '+query+b'\r\n').hexdigest()
+        checks+=1
     for fail_cleanup in (False,True):
         with tempfile.TemporaryDirectory(prefix='shiba-live-lease-model-') as temp:
             root=Path(temp);nonce='d'*64

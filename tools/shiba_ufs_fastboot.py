@@ -13,9 +13,9 @@ from shiba_ufs_filesystem_host import ORIGINAL_BYTES, ORIGINAL_SHA256, _require,
 
 IMAGES = {
     'filesystem': {'bytes':14348288,
-        'sha256':'71748f6c117eb1a693fb61756829295ee581f4ac3d93b14cd17830c71f761887'},
+        'sha256':'bd6011832d1ee5a577003658e19ef60000e218f548986ce1ef4c851f9a23f5dc'},
     'restore': {'bytes':14348288,
-        'sha256':'bc2965726535dea6f4ab2c09255d900ebde1e36e864014cdc45c6247b834dc16'},
+        'sha256':'885a725921bab7686c86608812cb9795bd890fd29a43f176f1bb746a02444f3d'},
 }
 
 
