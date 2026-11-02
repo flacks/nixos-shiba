@@ -51,9 +51,21 @@ All1843 config values are compared with an independent parse of the actual
 normalized file. Mixed-case FONT_8x16 requirements exercise both enabled and
 disabled predicates, avoiding silent loss of valid Kconfig names.
 
-All historical outputs other than this new interface retain their identities.
-The corrected deterministic source evaluation passes; fresh reference/adapter
-native realization, genuine table checks and byte identity are pending.
+The corrected native reference and adapter pass. Their Image, vmlinux,
+System.map, config and release match byte-for-byte; the eight audited objects
+also remain byte-identical to the original fixed profile. Image is 8,616,448
+bytes (effective footprint 8,978,432), SHA256
+`d3a630d276bcb41ab0d4e74092206077f543dda40b5712123a41abefd011888c`.
+It has no store path or vDSO RPATH/RUNPATH/NEEDED entry. All 72 built-in table
+rows reconstruct from genuine modinfo and all eight native kmod lookups pass.
+The two builds completed in 95.3s through verified persistent native ARM ccache.
+All 24 package identities are unchanged by this documentation update.
+
+Evidence is under `~/Sources/linux/pixel8-shiba/artifacts/`
+`mobile-kernel-interface-20261102/`: source review4, native preflight/build/
+assessment2, native review1 and the protected native-kernel-2 snapshot of 35 files.
+The failed first build and its complete causal comparison remain preserved.
+
 This does not yet supply the full generated Mobile initrd, a device/root
 closure or hardware runtime proof. The next boundaries are in the
 [headless boot plan](plans/2026-11-02-mobile-headless-boot.md).

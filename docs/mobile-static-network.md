@@ -30,7 +30,13 @@ still 255.255.255.0. A null interface/netmask selects those legacy behaviors.
 The focused host test reconstructs the patch with GNU patch and executes the
 actual Ruby task at modeled filesystem/process boundaries. Actual Nix module
 evaluation checks defaults, exported bootConfig, disabled task and invalid
-interface names. It does not exercise a live link, compiled MRuby, the full
-generated initrd or switch-root. The device/root profile must still pin gadget
+interface names. The realized source has exactly two changed leaves and 829
+unchanged leaves out of 831. The actual qualified ARM MRuby compiler and loader
+also compile and execute the task with modeled sysfs/process/file boundaries:
+four behavior groups pass. Source and native evidence are independently
+accepted in `artifacts/mobile-static-network-20261102/`.
+
+These checks do not exercise a live link, full generated initrd or switch-root.
+The device/root profile must still pin gadget
 identity/MACs, static stage-2 network ownership and authenticated SSH, then pass
-native build and hardware checks.
+the configured initrd build and hardware checks.

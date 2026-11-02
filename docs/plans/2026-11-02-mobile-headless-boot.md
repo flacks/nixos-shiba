@@ -21,7 +21,7 @@ only the base tasks=[] init, so this full generated path is still unqualified.
 Dropbear creates its host key in RAM, uses authorized public keys and disables
 forwarding. Stage2 must retain the gadget and manage its static address/SSH.
 
-The qualified static link is usb0, target172.16.88.2/30 and host172.16.88.1.
+The qualified static link is usb0, target 172.16.88.2/30 and host 172.16.88.1.
 Generic Mobile currently guesses among rndis0/usb0/eth0, uses an implicit
 ifconfig netmask and starts udhcpd. Make the Shiba binding explicit and keep
 legacy defaults available. Stage2 currently has no independent gadget owner
@@ -39,6 +39,12 @@ profile. Reconcile the actual board selection explicitly when composing it;
 do not turn off the read-only guard to satisfy the generic fragment.
 
 ## Ordered work
+
+Steps 1 and 2 now have source/native qualification. The kernel's new no-self-
+RPATH Image and interface are qualified together; static-network task tests
+model OS boundaries. The complete configured system and handset boot remain
+unproven. Evidence is in mobile-kernel-interface-20261102 (native2) and
+mobile-static-network-20261102 under the Shiba artifact directory.
 
 1. Add a separate kernel-stage2-mobile output over the qualified read-only
    profile in packages.nix and pkgs/kernel-mobile. Preserve all22 old outputs.
