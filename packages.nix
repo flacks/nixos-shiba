@@ -51,6 +51,7 @@ let
         done
       '';
     });
+  stage2ReadonlyKernel = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = pkgs.applyPatches {
@@ -82,5 +83,12 @@ in {
   kernel-ufs-image-restore-config = ufsKernel "restore" ./pkgs/kernel/config-ufs-image-restore true;
   kernel-ufs-image-restore = ufsKernel "restore" ./pkgs/kernel/config-ufs-image-restore false;
   kernel-stage2-readonly-config = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly true;
-  kernel-stage2-readonly = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
+  kernel-stage2-readonly = stage2ReadonlyKernel;
+  kernel-stage2-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
+    kernel = stage2ReadonlyKernel;
+    # These are override controls, not injectable packages/registries.
+    kernelPatches = [ ];
+    features = { };
+    randstructSeed = "";
+  };
 }

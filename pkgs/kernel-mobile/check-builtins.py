@@ -1,0 +1,66 @@
+"""Check the actual fixed kernel and kmod's read-only built-in lookup."""
+from pathlib import Path
+import argparse
+import hashlib
+import itertools
+import json
+import platform
+import struct
+import subprocess
+
+p=argparse.ArgumentParser()
+p.add_argument('--kernel',type=Path,required=True)
+p.add_argument('--baseline',type=Path,required=True)
+p.add_argument('--kmod',type=Path,required=True)
+p.add_argument('--expected-config',type=Path,required=True)
+args=p.parse_args()
+if (args.kernel/'config').read_bytes()!=args.expected_config.read_bytes():
+    raise SystemExit('Consumer config metadata differs from the actual normalized build')
+for name in ('Image','config','kernelrelease'):
+    if (args.kernel/name).read_bytes()!=(args.baseline/name).read_bytes():
+        raise SystemExit('Mobile kernel changed the qualified '+name)
+config=(args.kernel/'config').read_text().splitlines()
+if '# CONFIG_MODULES is not set' not in config:
+    raise SystemExit('Empty modules.order requires an actual nonmodular kernel')
+release=(args.kernel/'kernelrelease').read_text()
+if release!='7.3.0-rc7-shiba-stage2-ro1\n':
+    raise SystemExit('Unexpected actual kernel release')
+root=args.kernel/'lib/modules'/release.strip()
+if (root/'modules.order').read_bytes():
+    raise SystemExit('Nonmodular kernel must have no loadable module order')
+raw=(root/'modules.builtin.modinfo').read_bytes()
+if not raw or raw[-1:]!=b'\0':
+    raise SystemExit('Incomplete genuine built-in metadata')
+records=raw[:-1].split(b'\0')
+files=[]
+for record in records:
+    head,separator,value=record.partition(b'=')
+    if not separator or b'.' not in head:
+        raise SystemExit('Malformed built-in modinfo record')
+    if head.endswith(b'.file'):
+        files.extend(value.decode('ascii').split())
+expected=['kernel/'+name+'.ko' for name,_ in itertools.groupby(files)]
+actual=(root/'modules.builtin').read_text().splitlines()
+if not actual or actual!=expected:
+    raise SystemExit('Built-in table does not match the actual Kbuild modinfo file records')
+binary=args.kmod.resolve().read_bytes()
+machine={'x86_64':62,'aarch64':183}.get(platform.machine())
+if binary[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',binary,18)[0]!=machine:
+    raise SystemExit('Use a native kmod executable for read-only lookup')
+checks={}
+for name in ('loop','dm_mod','dm_crypt','ext4','configfs','libcomposite','usb_f_rndis','u_ether'):
+    command=[str(args.kmod),'--config','/dev/null','--dry-run','--show-depends','--dirname',str(args.kernel),
+             '--set-version',release.strip(),name]
+    result=subprocess.run(command,capture_output=True,text=True,timeout=10)
+    lines=result.stdout.splitlines()
+    if result.returncode or not lines or any(line.split()[0]!='builtin' for line in lines):
+        raise SystemExit('Built-in lookup failed: '+name+' '+result.stdout+result.stderr)
+    checks[name]=dict(command=command,exit=result.returncode,stdout=result.stdout,stderr=result.stderr)
+record=dict(accepted=True,release=release.strip(),builtin_count=len(actual),
+            modinfo_sha256=hashlib.sha256(raw).hexdigest(),checks=checks,
+            config_sha256=hashlib.sha256((args.kernel/'config').read_bytes()).hexdigest(),
+            baseline=str(args.baseline),image_sha256=hashlib.sha256((args.kernel/'Image').read_bytes()).hexdigest(),
+            scope='Genuine Kbuild metadata and native kmod dry-run only; no module load or phone')
+with (args.kernel/'builtin-checks.json').open('x') as output:
+    json.dump(record,output,indent=2);output.write('\n')
+print('PASS actual Image/config/release identity and eight native built-in driver lookups')
