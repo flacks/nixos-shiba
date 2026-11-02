@@ -46,3 +46,10 @@ It does not replace the cold-reopen or future writable-root qualification.
 The source/normalization outcome is progress toward the full objective, not its
 completion. Headless Mobile unlock, real stage2 root and watchdog ownership,
 writable UFS/root allocation, and physical runtime still need their own work.
+
+November 2 follow-through: both the normalized config and full Image were
+separately gated and built on native Pyrocene with persistent ccache. The
+Image, final link, eight driver objects/commands and legacy LZ4 round-trip were
+checked without a phone action. See the [current result](../stage2-readonly-kernel.md)
+for exact artifacts and remaining runtime boundaries. Stage83 remains unchanged
+and awaits its existing owner reply.

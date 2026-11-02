@@ -5,9 +5,10 @@ ciphertext persistence and original recovery. Stage83's fresh-kernel reopen
 packet is reviewed but still awaits its existing owner approval. Separately,
 the [read-only stage2 profile](stage2-readonly-kernel.md) now retains all 18
 pinned systemd requirements through native ARM64 normalization while disabling
-every storage write-test exception. This resolves the standalone config gap;
-the full kernel Image, Mobile integration, headless unlock and watchdog owner
-handoff remain unproven. The original source mapping below is retained as its
+every storage write-test exception. Its full Image now compiles and links
+natively, including eight audited driver objects built with warnings as errors.
+Mobile integration, headless unlock, watchdog owner handoff and runtime with
+this profile remain unproven. The original source mapping below is retained as its
 October 30 baseline, including comparisons with the older RAM fixture profile.
 
 Read-only mapping of instantnoodle local6ac5da4 (master was26ahead of origin;
