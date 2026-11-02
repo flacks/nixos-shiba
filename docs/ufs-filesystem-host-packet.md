@@ -32,11 +32,12 @@ The generated procedure supplies exact paths, hashes, capture argv and limits.
    before recording an applied entry. No second ADB reboot request is submitted.
 3. `gate-boot` RAM-boots the restore image without uploading anything; `gate`
    authenticates its fresh UART-pinned SSH key/PID1 watchdog cohort and reads the
-   complete original directly. A mismatch stops before any filesystem boot.
+   complete original directly, then proves an allocated SSH PTY. A mismatch or
+   failed terminal check stops before any filesystem boot.
 4. The owner physically resets into Fastboot, without selecting Android Start.
    `filesystem-boot` starts the fixed LUKS2/ext4 worker automatically. `filesystem`
    collects its optional result and post-flush full-ciphertext hash.
-5. Physically enter Fastboot again. `restore-boot`, `upload`, `observe`, `readback`
+5. Physically enter Fastboot again. `restore-boot`, `reopen`, `upload`, `observe`, `readback`
    submit the original once, verify the full bounded CDB/completion transcript and
    synchronous helper retirement, then independently read the original through
    the normal read-only block path. Missing filesystem telemetry must not prevent
@@ -44,6 +45,16 @@ The generated procedure supplies exact paths, hashes, capture argv and limits.
    The packed worker's two exact successful shell-preflight records form an
    envelope before the C transcript. They are validated separately; every CDB,
    completion and terminal consistency check still applies to the complete body.
+   With a valid filesystem checkpoint, the one-use `reopen` precedes the upload:
+   wrong-key rejection, read-only LUKS open, `e2fsck -f -n`, ext4
+   `ro,noload,nodev,nosuid,noexec`, payload comparison, unmount/close, and full
+   unchanged ciphertext digests. It accepts no device or password argument.
+   The worker runs in the foreground without target timeouts or retries. Its
+   PID/start tick, actual exit and atomic report must agree; a separate process
+   scan and unchanged restore preflight prove retirement and absent holders.
+   A clean negative result permits original upload. A consumed attempt with a
+   lost response or unproven cleanup requires the firmware fallback. Missing
+   filesystem telemetry permits skipping reopen and restoring the original.
 6. If Linux restoration/readback remains unresolved, physically enter the fully
    qualified bootloader. `fallback` may flash the original to `boot_a` once, then
    `rescue-boot`/`rescue-readback` perform a fourth, read-only RAM verification.
@@ -69,7 +80,8 @@ qualified restore preflight's <600 second age gate. PID1's unchanged900s feed
 policy remains diagnostic; stage79 physical reset timing is unqualified. No
 watchdog/PMU, firmware, modem/eUICC, other partition, slot or userdata changes.
 
-The final report separates filesystem persistence across reboot, original
+The final report separates ciphertext persistence, fresh-kernel filesystem
+reopen, SSH PTY, original
 restoration, GrapheneOS B health and host cleanup/capture closure. A firmware
 fallback can restore the original without proving the filesystem milestone.
 Reboot persistence is not power-loss durability. Root allocation, production

@@ -83,7 +83,8 @@ def main():
             assert (result.returncode==0)==(scenario=='check'),(scenario,result.stdout,result.stderr)
             assert not (root/'runtime').exists(),'Read-only/unapproved validation created runtime'
             checks+=1
-    for network_case in ('complete','cleanup-error','missing-folder','missing-receipt','wrong-action','wrong-nonce','wrong-role'):
+    for network_case in ('complete','cleanup-error','missing-folder','missing-receipt','wrong-action','wrong-nonce','wrong-role',
+                         'reopen-missing','reopen-negative','pty-missing'):
       with tempfile.TemporaryDirectory(prefix='shiba-frozen-init-model-') as temp:
         root=Path(temp);plan,sha=fixture(root)
         approval_fixture(root,plan,sha)
@@ -105,9 +106,18 @@ def main():
         runtime=root/'runtime'
         with module.HostJournal.open(runtime/'journal',sha) as journal:
             io=model['ModelIO'](journal)
+            io.pty=lambda:network_case!='pty-missing'
+            report=dict(kind='ufs-reopen',trial='mainline-ufs-image-restore-v1',worker_pid=123,start_tick='456',
+                preparation_exit=0,before_exit=0,transaction_exit=0,cleanup_exit=0,after_exit=0,work_cleanup_exit=0,
+                wrong_key_rejected=1,unlocked=1,fsck_ok=1,payload_matches=1,mapping_closed=1,
+                expected_sha256='c'*64,before_sha256='c'*64,after_sha256='c'*64,write_commands=0,
+                ciphertext_unchanged=True,accepted=True)
+            if network_case=='reopen-negative':report.update(transaction_exit=1,payload_matches=0,accepted=False)
+            io.reopen=lambda checkpoint:{'result':report,'worker_retired':True,'cleanup_verified':True}
             controller=module.Controller(runtime,journal,packet.approval(),plan['target_binding'],io)
             controller.enter();controller.boot('gate-boot');controller.gate()
             controller.boot('filesystem-boot');controller.filesystem();controller.boot('restore-boot')
+            if network_case!='reopen-missing':controller.reopen()
             controller.upload();controller.observe();controller.readback();controller.return_b();controller.final()
             records={action:dict(action=action,role=BOOT_PROFILES[boot],
                 boot_nonce=journal.context(boot)['boot_nonce'],closed=True,cleanup_errors=[])
@@ -129,6 +139,8 @@ def main():
         result=packet.dispatch('stop')
         assert result['accepted'] is (network_case=='complete') and result['original_independently_verified'],network_case
         assert result['filesystem_reboot_persistent'] and result['uart_closed']
+        assert result['filesystem_reopened'] is (network_case not in ('reopen-missing','reopen-negative'))
+        assert result['ssh_pty_verified'] is (network_case!='pty-missing')
         assert not result['mobile_nixos_root_installed'] and not result['power_loss_durability_qualified']
         try:packet.dispatch('stop')
         except FileExistsError:pass

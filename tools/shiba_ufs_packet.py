@@ -25,7 +25,7 @@ from shiba_ufs_workflow import BOOT_PROFILES, COHORT_BOOTS
 from shiba_ufs_backup import sync_directory
 from shiba_uart_proof import _directory as uart_directory, _metadata as uart_metadata
 
-CODE=('shiba_ufs_packet.py','shiba_ufs_session.py','shiba_ufs_live.py','shiba_ufs_workflow.py',
+CODE=('shiba_ufs_packet.py','shiba_ufs_session.py','shiba_ufs_live.py','shiba_ufs_workflow.py','shiba_ufs_reopen.py',
       'shiba_ufs_host_journal.py','shiba_ufs_filesystem_host.py','shiba_ufs_fastboot.py',
       'shiba_ufs_rndis.py','shiba_ufs_observe.py','shiba_ufs_readback.py','shiba_ufs_backup.py',
       'shiba_watchdog_host.py','shiba_watchdog_observe.py','shiba_uart_capture.py',
@@ -33,6 +33,7 @@ CODE=('shiba_ufs_packet.py','shiba_ufs_session.py','shiba_ufs_live.py','shiba_uf
 STAGE81_PLAN='189332754d62fd65ff99a871405f46239c63fe0f20185dd4d2fc73861ec2a988'
 STAGE81_IMAGE='c7cfcd2c73bc587943851ec238778b07f0901b578a959498386f259f3c9b468a'
 LIMITS={'normal_ram_boots':3,'maximum_ram_boots':4,'adb_bootloader_entries':1,
+        'read_only_reopen_attempts':1,
         'original_uploads':1,'firmware_boot_a_flashes':1,'uart_receive_seconds':5400,
         'uart_byte_limit':67108864,'per_boot_host_seconds':550,'pid1_feed_seconds':900,
         'filesystem_write_budget_bytes':268435456,'raw_restore_write_commands':1024,
@@ -40,7 +41,7 @@ LIMITS={'normal_ram_boots':3,'maximum_ram_boots':4,'adb_bootloader_entries':1,
         'slot_changes':0,'userdata_changes':0,'other_partition_writes':0,
         'serial_bytes_written':0,'firmware_or_modem_changes':0}
 MODES=('check','init','enter','gate-boot','gate','filesystem-boot','filesystem','restore-boot',
-       'upload','observe','readback','fallback','rescue-boot','rescue-readback','return-b','final','stop')
+       'reopen','upload','observe','readback','fallback','rescue-boot','rescue-readback','return-b','final','stop')
 
 
 def sha(raw):return hashlib.sha256(raw).hexdigest()
@@ -204,13 +205,19 @@ class FrozenPacket:
             except (ValueError,OSError,KeyError):cleanup.append(False)
         observed=journal.outcome('restore-observe')
         persistent=(type(observed) is dict and observed.get('observation',{}).get('filesystem_persistent') is True)
+        reopen=controller.workflow._result('restore-reopen')
+        reopened=(controller.workflow._reopen_ready() and reopen['result']['accepted'] is True and
+                  reopen['result']['expected_sha256']==controller.workflow._checkpoint())
+        gate=controller.workflow._result('gate-read')
+        pty=(type(gate) is dict and gate.get('pty_verified') is True)
         original=(controller.workflow._original('restore-readback') or
                   controller.workflow._original('rescue-readback',unused=True))
         summary={'plan_sha256':self.plan_sha,'filesystem_reboot_persistent':persistent,
+                 'filesystem_reopened':reopened,'ssh_pty_verified':pty,
                  'original_independently_verified':original,'android_b_verified':True,
                  'host_network_cleanup_verified':bool(cleanup) and all(cleanup),'uart_closed':uart_closed,
                  'power_loss_durability_qualified':False,'mobile_nixos_root_installed':False}
-        summary['accepted']=all(summary[key] for key in ('filesystem_reboot_persistent',
+        summary['accepted']=all(summary[key] for key in ('filesystem_reboot_persistent','filesystem_reopened','ssh_pty_verified',
             'original_independently_verified','android_b_verified','host_network_cleanup_verified','uart_closed'))
         private_json(runtime/'final-summary.json',summary)
         return summary

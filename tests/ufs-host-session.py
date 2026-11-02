@@ -69,6 +69,8 @@ class ModelIO:
         return {'original_sha256':ORIGINAL_SHA256,'bytes':ORIGINAL_BYTES,
                 'read_only':True,'receiver_unused':unused}
 
+    def pty(self):return True
+
     def filesystem(self):
         self.events.append('filesystem-report')
         return (json.dumps(dict(trial='mainline-ufs-filesystem-v1',preparation_exit=0,

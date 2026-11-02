@@ -7,6 +7,7 @@ let
   ufsFilesystemWorker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
   ufsImageRestoreWorker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
   ufsImageReceiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
+  ufsReopenWorker = pkgs.callPackage ./pkgs/ufs-reopen-worker { };
   cryptoDebugUtils = pkgs.callPackage ./pkgs/crypto-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
   };
@@ -49,6 +50,7 @@ in {
   ufs-image-receiver = ufsImageReceiver;
   ufs-filesystem-worker = ufsFilesystemWorker;
   ufs-image-restore-worker = ufsImageRestoreWorker;
+  ufs-reopen-worker = ufsReopenWorker;
   crypto-debug-utils = cryptoDebugUtils;
   ufs-debug-utils = pkgs.callPackage ./pkgs/ufs-debug-utils {
     inherit cryptoDebugUtils ufsFilesystemWorker ufsImageRestoreWorker ufsImageReceiver;

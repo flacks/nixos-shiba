@@ -22,6 +22,7 @@ from shiba_ufs_workflow import BOOT_PROFILES
 from shiba_ufs_observe import (PROFILES, COHORT_QUERY, parse_cohort, worker_pid,
     retirement_query, parse_retirement)
 from shiba_ufs_readback import parse_readback
+from shiba_ufs_reopen import parse_frame as parse_reopen_frame, retirement_query as reopen_retirement_query, parse_retirement as parse_reopen_retirement
 from shiba_ufs_rndis import RNDISLease
 from shiba_watchdog_host import uart_host_key
 from shiba_uart_proof import read_slice, kernel_sequence
@@ -318,10 +319,11 @@ class Connection:
         self.packet_loader=packet_loader
         self.feed_checked_monotonic=None
 
-    def ssh(self,command,*,timeout=12,stdin=None,before_submit=None):
+    def ssh(self,command,*,timeout=12,stdin=None,before_submit=None,tty=False):
         self.io.boot_uart(self.context)
         if before_submit is not None:before_submit()
-        result=self.lease.ssh(command,timeout=timeout,stdin=stdin,before_submit=before_submit)
+        options={'tty':True} if tty else {}
+        result=self.lease.ssh(command,timeout=timeout,stdin=stdin,before_submit=before_submit,**options)
         self.io.boot_uart(self.context)
         return result.stdout
 
@@ -332,6 +334,46 @@ class Connection:
         self.feed_remaining=observation['feed_remaining_centiseconds']
         self.feed_checked_monotonic=checked
         return observation['cohort']
+
+    def pty(self):
+        raw=self.ssh("set -eu; test -t 0; test -t 1; printf 'SHIBA_UFS_HOST_PTY_V1\\n'; "
+                     "/bin/busybox tty; printf 'SHIBA_UFS_HOST_PTY_END\\n'",tty=True)
+        _require(type(raw) is bytes and len(raw)<=1024,'Oversized PTY response')
+        lines=raw.replace(b'\r\n',b'\n').splitlines()
+        _require(len(lines)==3 and lines[0]==b'SHIBA_UFS_HOST_PTY_V1' and
+                 lines[-1]==b'SHIBA_UFS_HOST_PTY_END' and
+                 re.fullmatch(rb'/dev/pts/(?:0|[1-9][0-9]{0,6})',lines[1]),'PTY response did not prove a terminal')
+        return True
+
+    def reopen_window(self):
+        now=self.io.clock()
+        _require(self.action=='restore-reopen' and self.context['role']=='restore' and
+                 self.lease.deadline-now>=400 and type(self.feed_remaining) is int and
+                 type(self.feed_checked_monotonic) in (int,float) and
+                 0<=now-self.feed_checked_monotonic and
+                 self.feed_remaining-100*(now-self.feed_checked_monotonic)>=40000,
+                 'Insufficient reopen/restoration reserve')
+
+    def reopen(self,checkpoint):
+        from shiba_ufs_filesystem_host import _sha
+        _require(_sha(checkpoint),'Malformed encrypted checkpoint')
+        self.reopen_window()
+        command=('set -u; export SHIBA_DEBUG_TRIAL=mainline-ufs-image-restore-v1 '
+                 'SHIBA_UFS_REOPEN_CIPHERTEXT_SHA256='+checkpoint+'; '
+                 '/bin/sh /libexec/ufs-reopen-worker.sh >/run/ufs-reopen-worker.log 2>&1; '
+                 'rc=$?; set -e; printf "SHIBA_UFS_REOPEN_RESULT_V1\\nexit=%s\\n" "$rc"; '
+                 '/bin/busybox head -c 4097 /run/shiba-ufs-reopen/claim.json; '
+                 '/bin/busybox head -c 4097 /run/shiba-ufs-reopen/result.json; '
+                 'printf "SHIBA_UFS_REOPEN_RESULT_END\\n"')
+        # No target-side timeout/kill/retry. A lost foreground response leaves
+        # the phase consumed and requires firmware recovery, not an upload.
+        raw=self.ssh(command,timeout=120,before_submit=self.reopen_window)
+        result=parse_reopen_frame(raw,checkpoint)
+        observed=self.ssh('/bin/sh -c '+shlex.quote(reopen_retirement_query(result['worker_pid'])),timeout=20)
+        retired=parse_reopen_retirement(observed,result['worker_pid'],result['start_tick'])
+        _require(retired,'Reopen worker/helpers have not retired')
+        return {'result':result,'worker_retired':True,
+                'cleanup_verified':result['cleanup_exit']==result['work_cleanup_exit']==0 and result['mapping_closed']==1}
 
     def readback(self,*,unused):
         _require(type(unused) is bool and self.context['role']=='restore' and

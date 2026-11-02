@@ -4,14 +4,19 @@ The packet adapters authenticate the endpoint, UART/cohort and observations.
 This module orders those proofs and consumes intent before calling an adapter.
 Observed outcomes never substitute for command retirement or full readback.
 """
-from shiba_ufs_filesystem_host import ORIGINAL_BYTES, ORIGINAL_SHA256, _require, _sha, _integer
+import json
+from shiba_ufs_filesystem_host import (ORIGINAL_BYTES, ORIGINAL_SHA256, _require, _sha, _integer,
+                                     ciphertext_checkpoint)
+from shiba_ufs_reopen import parse_result as parse_reopen_result
 
 BOOT_PROFILES = {'gate-boot':'restore', 'filesystem-boot':'filesystem',
                  'restore-boot':'restore', 'rescue-boot':'restore'}
 COHORT_BOOTS = {'gate-read':'gate-boot', 'filesystem-observe':'filesystem-boot',
+                'restore-reopen':'restore-boot',
                 'restore-upload':'restore-boot', 'restore-observe':'restore-boot',
                 'restore-readback':'restore-boot', 'rescue-readback':'rescue-boot'}
 INTERVAL_ACTIONS = frozenset(('filesystem-boot', 'filesystem-observe', 'restore-boot',
+                             'restore-reopen',
                              'restore-upload', 'restore-observe', 'restore-readback',
                              'fallback-flash', 'rescue-boot', 'rescue-readback'))
 
@@ -61,6 +66,19 @@ class Workflow:
         except (ValueError, OSError):
             return None
 
+    def _checkpoint(self):
+        value=self._result('filesystem-observe')
+        try:return ciphertext_checkpoint((json.dumps(value['result'])+'\n').encode('ascii'))
+        except (ValueError,TypeError,KeyError,UnicodeError):return None
+
+    def _reopen_ready(self):
+        value=self._result('restore-reopen')
+        try:
+            report=parse_reopen_result((json.dumps(value['result'])+'\n').encode('ascii'))
+            return (value['worker_retired'] is True and value['cleanup_verified'] is True and
+                    report['cleanup_exit']==report['work_cleanup_exit']==0 and report['mapping_closed']==1)
+        except (ValueError,TypeError,KeyError,UnicodeError):return False
+
     def _endpoint(self, value):
         _require(type(value) is dict and set(value) == {'target_binding','product','unlocked','slot',
                  'userspace','boot_a_bytes','download_bytes'}, 'Missing full bootloader identity')
@@ -97,6 +115,8 @@ class Workflow:
             if not _cohort_shape(old):
                 if prior == 'restore-upload' and action in {'restore-observe','restore-readback'}:
                     raise ValueError('Admitted original-upload cohort is missing or ambiguous')
+                if prior=='restore-reopen' and action=='restore-upload' and self.journal.consumed(prior):
+                    raise ValueError('Admitted reopen cohort is missing or ambiguous')
                 continue
             if old['boot_nonce'] != value['boot_nonce']:
                 _require(old['host_key_sha256'] != value['host_key_sha256'], 'SSH host key reused across boots')
@@ -152,9 +172,14 @@ class Workflow:
             _require(not self.journal.consumed('restore-boot'), 'Filesystem boot has ended')
         elif action == 'restore-boot':
             _require(self.journal.consumed('filesystem-boot'), 'No filesystem boot attempt')
-        elif action in {'restore-upload','restore-observe','restore-readback'}:
+        elif action in {'restore-reopen','restore-upload','restore-observe','restore-readback'}:
             _require(not self.journal.consumed('fallback-flash'), 'Restore boot has ended')
-            if action != 'restore-upload':
+            if action=='restore-reopen':
+                _require(not self.journal.consumed('restore-upload'),'Original upload already attempted')
+                _require(self._checkpoint() is not None,'No successful encrypted checkpoint to reopen')
+            elif action=='restore-upload' and self.journal.consumed('restore-reopen'):
+                _require(self._reopen_ready(),'Reopen retirement/cleanup is unproven; use firmware recovery')
+            if action in {'restore-observe','restore-readback'}:
                 _require(self.journal.consumed('restore-upload'), 'No original upload attempt')
             if action == 'restore-readback':
                 result = self._result('restore-observe')

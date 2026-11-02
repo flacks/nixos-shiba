@@ -13,6 +13,7 @@ import stat
 from shiba_ufs_filesystem_host import (_require, parse_filesystem_result, ciphertext_checkpoint,
     parse_restore_log, reported_filesystem_persistent)
 from shiba_ufs_workflow import Workflow, BOOT_PROFILES
+from shiba_ufs_reopen import parse_result as parse_reopen_result
 
 
 @contextmanager
@@ -89,7 +90,8 @@ class Controller:
 
     def gate(self):
         with operation_lock(self.runtime):
-            return self._network('gate-read','gate-boot',lambda connection:connection.readback(unused=True))
+            return self._network('gate-read','gate-boot',lambda connection:
+                dict(connection.readback(unused=True),pty_verified=connection.pty()))
 
     def filesystem(self):
         with operation_lock(self.runtime):
@@ -108,6 +110,20 @@ class Controller:
             checkpoint=ciphertext_checkpoint(self._filesystem_raw())
             return self._network('restore-upload','restore-boot',
                 lambda connection:connection.upload(checkpoint),interval=True)
+
+    def reopen(self):
+        with operation_lock(self.runtime):
+            checkpoint=ciphertext_checkpoint(self._filesystem_raw())
+            _require(checkpoint is not None,'No successful encrypted checkpoint to reopen')
+            def collect(connection):
+                value=connection.reopen(checkpoint)
+                _require(type(value) is dict and set(value)=={'result','worker_retired','cleanup_verified'} and
+                         type(value['worker_retired']) is bool and type(value['cleanup_verified']) is bool,
+                         'Malformed reopen observation')
+                report=parse_reopen_result((json.dumps(value['result'])+'\n').encode('ascii'))
+                _require(report['expected_sha256']==checkpoint,'Reopen used a different checkpoint')
+                return dict(value,result=report)
+            return self._network('restore-reopen','restore-boot',collect,interval=True)
 
     def observe(self):
         def collect(connection):

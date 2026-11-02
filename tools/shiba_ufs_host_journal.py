@@ -17,7 +17,7 @@ from shiba_ufs_filesystem_host import _record, _require, _sha
 
 ACTIONS = frozenset((
     'gate-entry', 'gate-boot', 'gate-read', 'filesystem-boot', 'filesystem-observe',
-    'restore-boot', 'restore-upload', 'restore-observe', 'restore-readback',
+    'restore-boot', 'restore-reopen', 'restore-upload', 'restore-observe', 'restore-readback',
     'rescue-boot', 'rescue-upload', 'rescue-observe', 'rescue-readback',
     'return-b-entry', 'return-b-start', 'android-final',
     'fallback-flash', 'interval-violation',
