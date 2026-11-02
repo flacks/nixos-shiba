@@ -12,10 +12,10 @@ from shiba_ufs_backup import run
 from shiba_ufs_filesystem_host import ORIGINAL_BYTES, ORIGINAL_SHA256, _require, _sha, sealed_asset
 
 IMAGES = {
-    'filesystem': {'bytes':14348288,
-        'sha256':'bd6011832d1ee5a577003658e19ef60000e218f548986ce1ef4c851f9a23f5dc'},
-    'restore': {'bytes':14348288,
-        'sha256':'885a725921bab7686c86608812cb9795bd890fd29a43f176f1bb746a02444f3d'},
+    'filesystem': {'bytes':14352384,
+        'sha256':'f98e049f5e0e5783ecd9525e114dcb2fae50a5b53af4afcceb41e0953afe4605'},
+    'restore': {'bytes':14352384,
+        'sha256':'b9b769dfae2b40eca31603f469603b49bfd85cd77fa7d91130cdec1fa39fa14d'},
 }
 
 
