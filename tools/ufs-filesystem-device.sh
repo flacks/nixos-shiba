@@ -15,7 +15,8 @@ fscrypto_dev_number() (
 )
 
 fscrypto_target_ok() {
-    [ "$(fscrypto_dev_number "$fc_target")" = 8:13 ] &&
+    fc_target_dev=$(fscrypto_dev_number "$fc_target") || return 1
+    [ "$fc_target_dev" = 8:13 ] &&
         fscrypto_target_metadata_ok /sys/class/block/sda13 /sys/class/block/sda
 }
 
@@ -36,8 +37,9 @@ fscrypto_map_ok() {
     fc_map_index=${fc_map_sys##*/dm-}
     case "$fc_map_index" in ''|*[!0-9]*) return 1 ;; esac
     [ "${#fc_map_index}" -le 6 ] || return 1
-    [ "$(bb cat "$fc_map_sys/dev")" = "$fc_map_dev" ] &&
-        fscrypto_map_metadata_ok "$fc_map_sys" "$fc_name" "$(bb readlink -f /sys/class/block/sda13)" || return 1
+    fc_slave=$(bb readlink -f /sys/class/block/sda13) || return 1
+    fscrypto_read_equals "$fc_map_sys/dev" "$fc_map_dev" &&
+        fscrypto_map_metadata_ok "$fc_map_sys" "$fc_name" "$fc_slave" || return 1
     fc_map_size=$(bb cat "$fc_map_sys/size") || return 1
     fc_map_status=$(fc_exec /bin/dmsetup status "$fc_name") || return 1
     fscrypto_status_ok "$fc_map_status" "$fc_map_size"
@@ -55,7 +57,8 @@ fscrypto_mount_ok() {
 }
 
 fscrypto_work_mount_ok() {
-    [ "$(bb stat -f -c %t "$fc_work")" = 1021994 ] || return 1
+    fc_work_type=$(bb stat -f -c %t "$fc_work") || return 1
+    [ "$fc_work_type" = 1021994 ] || return 1
     bb awk -v path="$fc_work" '
         $5 == path {
             count++
@@ -67,19 +70,22 @@ fscrypto_work_mount_ok() {
 
 fscrypto_preflight() {
     fc_preflight_gate=root-kernel
-    [ "$(bb id -u)" = 0 ] && [ "$(bb uname -r)" = 7.3.0-rc7-shiba-ufs-fs1 ] || return 1
+    fc_uid=$(bb id -u) && fc_release=$(bb uname -r) || return 1
+    [ "$fc_uid" = 0 ] && [ "$fc_release" = 7.3.0-rc7-shiba-ufs-fs1 ] || return 1
     fc_preflight_gate=pid1-parent
     fscrypto_parent_is_pid1 || return 1
     fc_preflight_gate=watchdog-owner
-    [ "$(bb readlink /proc/1/fd/3)" = /dev/watchdog0 ] &&
+    fc_fd=$(bb readlink /proc/1/fd/3) || return 1
+    [ "$fc_fd" = /dev/watchdog0 ] &&
         bb grep -qx owner_pid=1 /run/watchdog/status &&
         bb grep -qx feeding=1 /run/watchdog/status || return 1
     fc_preflight_gate=watchdog-class
     for pair in state:active timeout:60 nowayout:1; do
-        [ "$(bb cat "/sys/class/watchdog/watchdog0/${pair%:*}")" = "${pair#*:}" ] || return 1
+        fscrypto_read_equals "/sys/class/watchdog/watchdog0/${pair%:*}" "${pair#*:}" || return 1
     done
     fc_preflight_gate=ram-scratch
-    case "$(bb stat -f -c %t /run)" in 1021994|858458f6) ;; *) return 1 ;; esac
+    fc_run_type=$(bb stat -f -c %t /run) || return 1
+    case "$fc_run_type" in 1021994|858458f6) ;; *) return 1 ;; esac
     fc_preflight_gate=fresh-home
     [ ! -e "$fc_home" ] && [ ! -L "$fc_home" ] || return 1
     fc_preflight_gate=mapper-unused

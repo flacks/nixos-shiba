@@ -15,8 +15,14 @@ args = parser.parse_args()
 shell = [str(args.busybox), 'sh'] if args.busybox else [shutil.which('sh')]
 bb = shlex.quote(str(args.busybox)) if args.busybox else 'command'
 
-def policy(function, *values):
-    script = f'bb() {{ {bb} "$@"; }}; . {shlex.quote(str(source))}; {function} "$@"'
+def policy(function, *values, failed_command='', failed_path=''):
+    script = f'''bb() {{
+    {bb} "$@"; rc=$?
+    if [ "$1" = {shlex.quote(failed_command)} ]; then
+        for arg in "$@"; do [ "$arg" != {shlex.quote(failed_path)} ] || return 37; done
+    fi
+    return "$rc"
+}}; . {shlex.quote(str(source))}; {function} "$@"'''
     return subprocess.run([*shell, '-c', script, 'policy', *values],
                           capture_output=True, text=True, timeout=5).returncode == 0
 
@@ -51,6 +57,10 @@ with tempfile.TemporaryDirectory(prefix='shiba-map-policy-', dir='/dev/shm') as 
     for key, value in fields.items(): (mapped / key).write_text(value + '\n')
     (mapped / 'slaves/sda13').symlink_to(loop)
     assert policy('fscrypto_map_metadata_ok', str(mapped), name, str(loop))
+    for command, path in [('cat', mapped/'ro'), ('cat', mapped/'dm/name'),
+                          ('cat', mapped/'dm/uuid'), ('readlink', mapped/'slaves/sda13')]:
+        assert not policy('fscrypto_map_metadata_ok', str(mapped), name, str(loop),
+                          failed_command=command, failed_path=str(path)), ('failed mapper read accepted', path)
     for key, bad in [('ro', '1'), ('dm/name', 'unrelated'), ('dm/uuid', 'CRYPT-PLAIN-other')]:
         (mapped / key).write_text(bad + '\n')
         assert not policy('fscrypto_map_metadata_ok', str(mapped), name, str(loop)), key
@@ -71,6 +81,11 @@ with tempfile.TemporaryDirectory(prefix='shiba-fs-target-', dir='/dev/shm') as t
     part_fields = {'ro':'0','size':'131072','start':'1227824','partition':'13','dev':'8:13','uevent':'PARTNAME=boot_a'}
     for key,value in part_fields.items(): (part/key).write_text(value+'\n')
     assert policy('fscrypto_target_metadata_ok',str(part),str(disk))
+    for command, path in [('readlink', part), ('readlink', disk),
+                          *[('cat', disk/key) for key in fields],
+                          *[('cat', part/key) for key in part_fields]]:
+        assert not policy('fscrypto_target_metadata_ok', str(part), str(disk),
+                          failed_command=command, failed_path=str(path)), ('failed target read accepted', path)
     for base,key,bad in [(disk,'ro','1'),(disk,'size','499490815'),(disk,'dev','8:16'),
                          (disk,'queue/logical_block_size','512'),(disk,'queue/physical_block_size','512'),
                          (part,'ro','1'),(part,'size','131064'),(part,'start','1227832'),
@@ -81,3 +96,13 @@ with tempfile.TemporaryDirectory(prefix='shiba-fs-target-', dir='/dev/shm') as t
         (base/key).write_text(original)
     assert not policy('fscrypto_target_metadata_ok',str(part),str(disk.parent))
 print('Physical filesystem: fourteen modeled fixed-target geometry checks passed')
+
+with tempfile.TemporaryDirectory(prefix='shiba-fs-ram-image-', dir='/dev/shm') as tmp:
+    image=Path(tmp)/'image'
+    image.touch(mode=0o600)
+    with image.open('r+b') as stream: stream.truncate(67108864)
+    assert policy('fscrypto_image_file_ok', str(image))
+    for command, path in [('stat', str(image)), ('id', '-u')]:
+        assert not policy('fscrypto_image_file_ok', str(image), failed_command=command,
+                          failed_path=path), ('failed image metadata read accepted', command)
+print('Physical filesystem: nineteen failed-command/valid-output regressions passed')

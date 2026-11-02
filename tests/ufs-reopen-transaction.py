@@ -26,6 +26,7 @@ ur_name=shiba-ufs-reopen-v1
 native_bb=$2
 scenario=$3
 mapped=0; mounted=0; checked=0; matched=0; calls=0
+ur_crypto_attempted=0
 if test "$scenario" = mapper-present; then mapped=1; fi
 ufs_reopen_target_ok() { test "$scenario" != bad-target; }
 ufs_reopen_map_absent() { test "$mapped" = 0; }
@@ -87,6 +88,11 @@ elif ufs_reopen_transaction; then
 else
     test "$scenario" != success || exit 108
     case "$scenario" in fail-*) test "$calls" = "${scenario#fail-}" || exit 109 ;; esac
+fi
+if test "$calls" = 0; then
+    test "$ur_crypto_attempted" = 0 || exit 110
+else
+    test "$ur_crypto_attempted" = 1 || exit 111
 fi
 printf '%s\n' "$calls"
 '''.replace('SOURCE',shlex.quote(str(source))))

@@ -1,4 +1,10 @@
 # Sourced metadata policy; no operation runs merely by sourcing this file.
+fscrypto_read_equals() (
+    [ "$#" = 2 ] || return 1
+    value=$(bb cat "$1") || return 1
+    [ "$value" = "$2" ]
+)
+
 fscrypto_status_ok() (
     [ "$#" = 2 ] || return 1
     case "$2" in ''|0*|*[!0-9]*) return 1 ;; esac
@@ -31,13 +37,14 @@ fscrypto_mount_metadata_ok() {
 
 fscrypto_map_metadata_ok() (
     [ "$#" = 3 ] || return 1
-    [ "$(bb cat "$1/ro")" = 0 ] &&
-        [ "$(bb cat "$1/dm/name")" = "$2" ] || return 1
-    case "$(bb cat "$1/dm/uuid")" in CRYPT-LUKS2-*-"$2") ;; *) return 1 ;; esac
+    fscrypto_read_equals "$1/ro" 0 && fscrypto_read_equals "$1/dm/name" "$2" || return 1
+    uuid=$(bb cat "$1/dm/uuid") || return 1
+    case "$uuid" in CRYPT-LUKS2-*-"$2") ;; *) return 1 ;; esac
     count=0
     for slave in "$1/slaves/"*; do
-        [ -L "$slave" ] && [ "${slave##*/}" = sda13 ] &&
-            [ "$(bb readlink -f "$slave")" = "$3" ] || return 1
+        [ -L "$slave" ] && [ "${slave##*/}" = sda13 ] || return 1
+        resolved=$(bb readlink -f "$slave") || return 1
+        [ "$resolved" = "$3" ] || return 1
         count=$((count+1))
     done
     [ "$count" = 1 ]
@@ -47,22 +54,25 @@ fscrypto_target_metadata_ok() (
     [ "$#" = 2 ] || return 1
     part=$(bb readlink -f "$1") && disk=$(bb readlink -f "$2") || return 1
     [ "${disk##*/}" = sda ] && [ "$part" = "$disk/sda13" ] || return 1
-    [ "$(bb cat "$part/ro")" = 0 ] && [ "$(bb cat "$disk/ro")" = 0 ] &&
-        [ "$(bb cat "$part/partition")" = 13 ] &&
-        [ "$(bb cat "$part/start")" = 1227824 ] &&
-        [ "$(bb cat "$part/size")" = 131072 ] &&
-        [ "$(bb cat "$part/dev")" = 8:13 ] &&
-        [ "$(bb cat "$disk/dev")" = 8:0 ] &&
-        [ "$(bb cat "$disk/size")" = 499490816 ] &&
-        [ "$(bb cat "$disk/queue/logical_block_size")" = 4096 ] &&
-        [ "$(bb cat "$disk/queue/physical_block_size")" = 4096 ] || return 1
+    fscrypto_read_equals "$part/ro" 0 && fscrypto_read_equals "$disk/ro" 0 &&
+        fscrypto_read_equals "$part/partition" 13 &&
+        fscrypto_read_equals "$part/start" 1227824 &&
+        fscrypto_read_equals "$part/size" 131072 &&
+        fscrypto_read_equals "$part/dev" 8:13 &&
+        fscrypto_read_equals "$disk/dev" 8:0 &&
+        fscrypto_read_equals "$disk/size" 499490816 &&
+        fscrypto_read_equals "$disk/queue/logical_block_size" 4096 &&
+        fscrypto_read_equals "$disk/queue/physical_block_size" 4096 || return 1
+    uevent=$(bb cat "$part/uevent") || return 1
     labels=0
     while IFS='=' read -r key value; do
         if [ "$key" = PARTNAME ]; then
             [ "$value" = boot_a ] || return 1
             labels=$((labels+1))
         fi
-    done <"$part/uevent"
+    done <<EOF
+$uevent
+EOF
     [ "$labels" = 1 ]
 )
 
@@ -81,6 +91,9 @@ fscrypto_parent_is_pid1() {
 
 fscrypto_image_file_ok() {
     [ "$#" = 1 ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1
-    [ "$(bb stat -f -c %t "$1")" = 1021994 ] &&
-        [ "$(bb stat -c '%u:%a:%h:%s' "$1")" = "$(bb id -u):600:1:67108864" ]
+    fc_image_fs=$(bb stat -f -c %t "$1") || return 1
+    [ "$fc_image_fs" = 1021994 ] || return 1
+    fc_image_owner=$(bb id -u) || return 1
+    fc_image_meta=$(bb stat -c '%u:%a:%h:%s' "$1") || return 1
+    [ "$fc_image_meta" = "$fc_image_owner:600:1:67108864" ]
 }

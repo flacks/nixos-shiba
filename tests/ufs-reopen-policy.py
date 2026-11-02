@@ -1,10 +1,14 @@
 """Actual shell/awk policies over private sysfs/mountinfo fixtures; no devices."""
 from pathlib import Path
+import argparse
 import json
 import shlex
 import subprocess
 import tempfile
 
+parser=argparse.ArgumentParser();parser.add_argument('--busybox');args=parser.parse_args()
+shell=[args.busybox,'sh'] if args.busybox else ['/bin/sh']
+native=shlex.quote(args.busybox) if args.busybox else 'command'
 source=Path(__file__).resolve().parents[1]/'tools/ufs-reopen-policy.sh'
 assert source.is_file(), 'Cold-reopen read-only metadata policy is missing'
 with tempfile.TemporaryDirectory(prefix='shiba-ro-policy-',dir='/dev/shm') as temporary:
@@ -24,12 +28,12 @@ with tempfile.TemporaryDirectory(prefix='shiba-ro-policy-',dir='/dev/shm') as te
 failure=$7
 bb() {
     if test "$1" = cat && test "$failure" = "$2"; then
-        cat "$2"; return 37
+        native cat "$2"; return 37
     fi
     if test "$1" = readlink && test "$failure" = "$3"; then
-        readlink -f "$3"; return 37
+        native readlink -f "$3"; return 37
     fi
-    "$@"
+    native "$@"
 }
 . SOURCE
 ufs_reopen_target_metadata_ok "$1" "$2"
@@ -37,10 +41,11 @@ ufs_reopen_map_metadata_ok "$3" shiba-ufs-reopen-v1 "$1"
 ufs_reopen_mount_metadata_ok "$4" /run/shiba-ufs-reopen/mnt 253:0
 ufs_reopen_status_ok "$5" "$6"
 '''.replace('SOURCE',shlex.quote(str(source))))
+    script.write_text('native() { '+native+' "$@"; }\n'+script.read_text())
     checks=0
     def check(accepted,status='0 98304 crypt',length='98304',failure='none'):
         global checks
-        result=subprocess.run(['/bin/sh',str(script),str(part),str(disk),str(dm),str(mountinfo),status,length,str(failure)],
+        result=subprocess.run([*shell,str(script),str(part),str(disk),str(dm),str(mountinfo),status,length,str(failure)],
             capture_output=True,text=True,timeout=5)
         assert (result.returncode==0) is accepted,(result.returncode,result.stdout,result.stderr)
         checks+=1

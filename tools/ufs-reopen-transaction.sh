@@ -4,8 +4,10 @@ ufs_reopen_transaction() {
     [ "$#" = 0 ] || return 1
     ur_wrong_rejected=0; ur_unlocked=0; ur_fsck_ok=0
     ur_payload_match=0; ur_closed=0
+    ur_crypto_attempted=0
     ufs_reopen_target_ok && ufs_reopen_map_absent && ufs_reopen_mount_absent || return 1
 
+    ur_crypto_attempted=1
     if ur_exec /bin/cryptsetup open --readonly --type luks2 --key-file "$ur_home/wrong" \
         "$ur_target" "$ur_name" 2>"$ur_home/wrong.log"; then
         return 1
