@@ -9,6 +9,11 @@ let
     src = inputs.mobile-nixos;
     patches = [ ./patches/mobile-headless-luks.patch ];
   };
+  mobileWatchdogSource = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-watchdog";
+    src = mobileHeadlessSource;
+    patches = [ ./patches/mobile-watchdog.patch ];
+  };
   ufsFilesystemWorker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
   ufsImageRestoreWorker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
   ufsImageReceiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
@@ -54,10 +59,11 @@ let
   stage2ReadonlyKernel = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
 in {
   mobile-headless-source = mobileHeadlessSource;
-  mobile-watchdog-source = pkgs.applyPatches {
-    name = "mobile-nixos-shiba-watchdog";
-    src = mobileHeadlessSource;
-    patches = [ ./patches/mobile-watchdog.patch ];
+  mobile-watchdog-source = mobileWatchdogSource;
+  mobile-network-source = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-static-network";
+    src = mobileWatchdogSource;
+    patches = [ ./patches/mobile-static-network.patch ];
   };
   ufs-image-receiver = ufsImageReceiver;
   ufs-filesystem-worker = ufsFilesystemWorker;

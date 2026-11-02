@@ -1,0 +1,92 @@
+diff --git a/modules/initrd-network.nix b/modules/initrd-network.nix
+--- a/modules/initrd-network.nix
++++ b/modules/initrd-network.nix
+@@ -30,6 +30,32 @@
+         IP address for the USB networking gadget.
+       '';
+     };
++    interface = mkOption {
++      type = types.nullOr (types.strMatching "[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}");
++      default = null;
++      example = "usb0";
++      description = ''
++        Exact USB network interface to wait for and configure. Null preserves
++        automatic selection among rndis0, usb0 and eth0.
++      '';
++    };
++    netmask = mkOption {
++      type = types.nullOr types.str;
++      default = null;
++      example = "255.255.255.252";
++      description = ''
++        Explicit interface and DHCP subnet mask. Null preserves the implicit
++        ifconfig mask and the existing DHCP subnet of 255.255.255.0.
++      '';
++    };
++    dhcp.enable = mkOption {
++      type = types.bool;
++      default = true;
++      description = ''
++        Run the stage-1 DHCP server after assigning the interface address.
++        Disable for a static link without a DHCP daemon across switch-root.
++      '';
++    };
+   };
+ 
+   config.mobile.boot.stage-1 = lib.mkIf cfg.enable {
+diff --git a/modules/stage-1/tasks/dhcpd-task.rb b/modules/stage-1/tasks/dhcpd-task.rb
+--- a/modules/stage-1/tasks/dhcpd-task.rb
++++ b/modules/stage-1/tasks/dhcpd-task.rb
+@@ -1,8 +1,13 @@
+ class Tasks::DHCPD < SingletonTask
+   INTERFACES = ["rndis0", "usb0", "eth0"]
+ 
++  def interface_names()
++    configured = Configuration["boot"]["networking"]["interface"]
++    configured ? [configured] : INTERFACES
++  end
++
+   def initialize()
+-    interfaces = INTERFACES.map do |name|
++    interfaces = interface_names.map do |name|
+       Dependencies::NetworkInterface.new(name)
+     end
+     add_dependency(:Any, *interfaces)
+@@ -10,16 +15,24 @@
+   end
+ 
+   def run()
+-    @ip = Configuration["boot"]["networking"]["IP"]
+-    @hostIP = Configuration["boot"]["networking"]["hostIP"]
++    networking = Configuration["boot"]["networking"]
++    @ip = networking["IP"]
++    @hostIP = networking["hostIP"]
++    netmask = networking["netmask"]
+ 
+     # Pick the first interface available.
+-    @interface = INTERFACES.find do |name|
++    @interface = interface_names.find do |name|
+       File.exist?(File.join("/sys/class/net", name))
+     end
++    raise "Configured USB network interface is unavailable" unless @interface
+ 
+     log("Setting-up networking for #{@interface}")
+-    System.run("ifconfig", @interface, @ip)
++    command = ["ifconfig", @interface, @ip]
++    command += ["netmask", netmask] if netmask
++    System.run(*command)
++
++    # Static links can pass unchanged into stage 2 without a DHCP daemon.
++    return if (networking["dhcp"] || {})["enable"] == false
+ 
+     # Config file for udhcpd
+     File.write("/etc/udhcpd.conf", [
+@@ -30,7 +43,7 @@
+       "conflict_time 0",
+       "lease_file /var/udhcpd.leases",
+       "interface #{@interface}",
+-      "option subnet 255.255.255.0",
++      "option subnet #{netmask || '255.255.255.0'}",
+     ].join("\n"))
+ 
+     System.spawn("udhcpd")
