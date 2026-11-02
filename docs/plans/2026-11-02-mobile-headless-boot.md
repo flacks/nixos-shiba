@@ -45,8 +45,12 @@ do not turn off the read-only guard to satisfy the generic fragment.
    Export the actual Image/release and genuine modules.builtin/modinfo generated
    by Kbuild. Empty modules.order is valid only with MODULES=n. Add NixOS
    override metadata/API; reject nonempty patches/features/seed requests.
-   Check the rebuilt Image/config/release byte-for-byte against the qualified
-   baseline and prove actual kmod dry-run resolution for the built-in boot
+   The first native adapter exposed stdenv's output-dependent vDSO self-RPATH.
+   Qualify a new no-self-RPATH reference with an explicit original-profile
+   compiler seed, then require the adapter's Image/vmlinux/System.map/config/
+   release to match that reference byte-for-byte. Preserve the original
+   normalized configuration and release; do not claim the new Image is the
+   old A3 Image. Prove actual kmod dry-run resolution for the built-in boot
    drivers. No loadable module or live modprobe operation is involved.
 2. Extend an isolated Mobile source layer with explicit static interface,
    netmask and DHCP policy, plus gadget identity/MAC where needed. Execute

@@ -16,9 +16,11 @@ p.add_argument('--expected-config',type=Path,required=True)
 args=p.parse_args()
 if (args.kernel/'config').read_bytes()!=args.expected_config.read_bytes():
     raise SystemExit('Consumer config metadata differs from the actual normalized build')
-for name in ('Image','config','kernelrelease'):
+for name in ('Image','vmlinux','System.map','config','kernelrelease'):
     if (args.kernel/name).read_bytes()!=(args.baseline/name).read_bytes():
-        raise SystemExit('Mobile kernel changed the qualified '+name)
+        raise SystemExit('Mobile kernel changed the deterministic reference '+name)
+if b'/nix/store/' in (args.kernel/'Image').read_bytes():
+    raise SystemExit('The fixed Mobile Image must not embed a build-output library path')
 config=(args.kernel/'config').read_text().splitlines()
 if '# CONFIG_MODULES is not set' not in config:
     raise SystemExit('Empty modules.order requires an actual nonmodular kernel')
@@ -60,7 +62,7 @@ record=dict(accepted=True,release=release.strip(),builtin_count=len(actual),
             modinfo_sha256=hashlib.sha256(raw).hexdigest(),checks=checks,
             config_sha256=hashlib.sha256((args.kernel/'config').read_bytes()).hexdigest(),
             baseline=str(args.baseline),image_sha256=hashlib.sha256((args.kernel/'Image').read_bytes()).hexdigest(),
-            scope='Genuine Kbuild metadata and native kmod dry-run only; no module load or phone')
+            scope='Genuine Kbuild metadata, exact no-self-RPATH reference identity and native kmod dry-run only; no module load or phone')
 with (args.kernel/'builtin-checks.json').open('x') as output:
     json.dump(record,output,indent=2);output.write('\n')
 print('PASS actual Image/config/release identity and eight native built-in driver lookups')

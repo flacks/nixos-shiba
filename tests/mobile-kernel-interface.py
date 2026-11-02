@@ -27,6 +27,12 @@ if actual!=expected:
     changed=sorted(name for name in expected if name in actual and actual[name]!=expected[name])
     raise SystemExit('Actual normalized config metadata mismatch: '+repr({'missing':missing,'changed':changed}))
 value['configSymbolCount']=len(expected)
+determinism=value['determinism']
+reference=determinism['reference']
+if reference is None or determinism['noSelfRpath']!='1' or reference['noSelfRpath']!='1' or \
+        determinism['seed']!=determinism['originalOut'] or reference['seed']!=determinism['originalOut'] or \
+        reference['drv'] in (value['drv'],value['originalDrv']):
+    raise SystemExit('Kernel reference/adapter must remove self-RPATH and use the same explicit original-profile compiler seed')
 if value['system']!='aarch64-linux' or value['stdenvSystem']!='aarch64-linux' or value['file']!='Image' or \
         value['modDirVersion']!='7.3.0-rc7-shiba-stage2-ro1' or value['features']!={} or \
         value['kernelOlder72'] or not value['kernelAtLeast72'] or value['isLTS'] or value['isZen']:

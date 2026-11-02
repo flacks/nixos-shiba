@@ -15,7 +15,14 @@ assert lib.assertMsg (features == { }) "The fixed Shiba kernel profile does not 
 
 let
   moduleVersion = "7.3.0-rc7-shiba-stage2-ro1";
-in kernel.overrideAttrs (old: {
+  # stdenv otherwise embeds $out/lib into the vDSO's shared ELF. Keep a
+  # separately qualified reference and adapter independent of output naming.
+  referenceKernel = kernel.overrideAttrs {
+    pname = "pixel8-kernel-stage2-reference";
+    NIX_NO_SELF_RPATH = "1";
+    NIX_OUTPATH_USED_AS_RANDOM_SEED = "${kernel}";
+  };
+in referenceKernel.overrideAttrs (old: {
   pname = "pixel8-kernel-stage2-mobile";
   postInstall = (old.postInstall or "") + ''
     # Keep genuine Kbuild metadata even with CONFIG_MODULES=n. Module lookup
@@ -29,7 +36,7 @@ in kernel.overrideAttrs (old: {
     touch "$out/lib/modules/${moduleVersion}/modules.order"
     ${kmod}/bin/depmod -b "$out" -a ${moduleVersion}
     ${python3}/bin/python3 ${./check-builtins.py} \
-      --kernel "$out" --baseline ${kernel} --kmod ${kmod}/bin/modprobe \
+      --kernel "$out" --baseline ${referenceKernel} --kmod ${kmod}/bin/modprobe \
       --expected-config ${./normalized.config}
   '';
   passthru = (old.passthru or { }) // {
@@ -37,6 +44,7 @@ in kernel.overrideAttrs (old: {
     config = import ./config.nix { inherit lib; };
     nixosModule = ./nixos.nix;
     shibaMobileKernelInterface = true;
+    shibaReferenceKernel = referenceKernel;
     stdenv = kernelCcacheStdenv;
     file = "Image";
     buildDTBs = false;

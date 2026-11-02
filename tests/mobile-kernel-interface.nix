@@ -56,6 +56,17 @@ in {
   originalDrv = base.drvPath;
   drv = kernel.drvPath;
   out = kernel.outPath;
+  determinism = {
+    noSelfRpath = kernel.NIX_NO_SELF_RPATH or null;
+    seed = toString (kernel.NIX_OUTPATH_USED_AS_RANDOM_SEED or "");
+    originalOut = base.outPath;
+    reference = if kernel ? shibaReferenceKernel then {
+      drv = kernel.shibaReferenceKernel.drvPath;
+      out = kernel.shibaReferenceKernel.outPath;
+      noSelfRpath = kernel.shibaReferenceKernel.NIX_NO_SELF_RPATH or null;
+      seed = toString (kernel.shibaReferenceKernel.NIX_OUTPATH_USED_AS_RANDOM_SEED or "");
+    } else null;
+  };
   deviceTreeEnabled = config.config.hardware.deviceTree.enable;
   nixosAssertionFailures = failures config;
   incompatibleFailures = failures incompatible;

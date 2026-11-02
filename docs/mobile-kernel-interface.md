@@ -5,13 +5,26 @@ kernel. NixOS applies a kernel override API and assembles module metadata even
 when all boot drivers are built in. The earlier bootstrap output exports
 Image/config/release/audits but omits the built-in tables needed for lookup.
 
-The new output keeps the same configuration, compiler flags, kernel source
-and driver audits. Its install hook copies genuine Kbuild modules.builtin and
+The new output keeps the same configuration, kernel source and driver audits.
+A deterministic reference build disables stdenv's self-RPATH and pins the
+compiler's random-seed input to the original fixed profile. The adapter uses
+those same controls. Its install hook copies genuine Kbuild modules.builtin and
 modules.builtin.modinfo, then builds kmod indexes. Empty modules.order is
-permitted only with CONFIG_MODULES=n. It checks Image, config and kernelrelease
-byte-for-byte against the qualified output and requires native kmod dry-run
+permitted only with CONFIG_MODULES=n. It checks Image, vmlinux, System.map,
+config and kernelrelease byte-for-byte against that reference, rejects an
+Image containing a Nix store path, and requires native kmod dry-run
 resolution of loop, dm_mod, dm_crypt, ext4, configfs, libcomposite, usb_f_rndis
 and u_ether. No module load is attempted.
+
+The first native build compiled successfully but failed its original A3 Image
+comparison. The retained bytes isolate the difference to a vDSO self-RPATH,
+dependent ELF metadata and build IDs; config, release and System.map match.
+The generic stdenv inserts `$out/lib`, so renaming the output changed the Image
+despite identical make flags. `NIX_NO_SELF_RPATH=1` removes that input; simply
+setting NIX_DONT_SET_RPATH does not remove an already supplied self-RPATH.
+The separate reference preserves strict byte comparison without overwriting
+the Image, pinning a historical runtime path, or masking binary differences.
+Its Image is a new native qualification target, not the historical A3 Image.
 
 Package metadata supplies the real Image/release, native cached stdenv, version
 helpers and buildDTBs=false. Device trees remain externally supplied by the
@@ -38,7 +51,8 @@ All1843 config values are compared with an independent parse of the actual
 normalized file. Mixed-case FONT_8x16 requirements exercise both enabled and
 disabled predicates, avoiding silent loss of valid Kconfig names.
 
-All22 existing package identities are preserved. Source evaluation passes;
+All historical outputs other than this new interface retain their identities.
+The corrected deterministic source evaluation passes; fresh reference/adapter
 native realization, genuine table checks and byte identity are pending.
 This does not yet supply the full generated Mobile initrd, a device/root
 closure or hardware runtime proof. The next boundaries are in the
