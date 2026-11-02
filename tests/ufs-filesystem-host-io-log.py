@@ -65,10 +65,23 @@ def refuse(label, records, final=None):
 
 full = before + writes + flush + after
 accept('complete3073 commands and final transaction', full, result())
+preflight = {'kind': 'preflight', 'accepted': True}
+accept('actual worker adds two successful preflights before C output', [preflight, preflight] + full, result())
+refuse('only one shell preflight', [preflight] + full, result())
+refuse('extra shell preflight', [preflight] * 3 + full, result())
+for row in ({'kind': 'preflight', 'accepted': False}, {'kind': 'preflight', 'accepted': 1},
+            {'kind': 'preflight', 'accepted': True, 'extra': 0}, {'kind': 'other', 'accepted': True}):
+    refuse('noncanonical shell preflight ' + str(row), [row, preflight] + full, result())
+refuse('preflights cannot hide missing flush', [preflight, preflight] + before + writes + after, result())
+refuse('preflights cannot replace I/O evidence', [preflight, preflight], result())
+bad_prefixed = copy.deepcopy(full); bad_prefixed[1024]['host_status'] = 1
+refuse('preflights cannot hide failed completion', [preflight, preflight] + bad_prefixed, result())
 refusal = {'kind': 'transaction', 'phase': 'preflight', 'gate': 'cohort',
            'write_commands': 0, 'accepted': False}
 assert host.parse_restore_log(wire([refusal])) == refusal
 controls.append('native C preflight refusal has no data commands')
+assert host.parse_restore_log(wire([preflight, preflight, refusal])) == refusal
+controls.append('successful shell gates can precede C refusal without data commands')
 for status in (0, -1):
     accept('missing/malformed optional checkpoint still restores ' + str(status), full,
            result(expected_status=status, before_matches=0, persistence_proven=0, accepted=False))

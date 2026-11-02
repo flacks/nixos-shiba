@@ -29,8 +29,9 @@ def _output(response):
     return text
 
 
-def unique_fastboot(binding, runner=run):
+def unique_fastboot(binding, runner=run, *, allow_absent=False):
     _require(_sha(binding), 'Invalid endpoint binding')
+    _require(type(allow_absent) is bool, 'Invalid absence policy')
     text = _output(runner(['fastboot','devices'], timeout=10))
     candidates = []
     for line in text.splitlines():
@@ -40,6 +41,8 @@ def unique_fastboot(binding, runner=run):
         _require(len(fields) == 2 and fields[1] == 'fastboot' and
                  re.fullmatch(r'[A-Za-z0-9]{6,64}',fields[0]), 'Unexpected fastboot enumeration')
         candidates.append(fields[0])
+    if not candidates and allow_absent:
+        return None
     _require(len(candidates) == 1, 'Need one non-01234 fastboot endpoint')
     serial = candidates[0]
     _require(hashlib.sha256(serial.encode('ascii')).hexdigest() == binding, 'Different fastboot endpoint')

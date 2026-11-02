@@ -26,6 +26,10 @@ The generated procedure supplies exact paths, hashes, capture argv and limits.
    5400 seconds/64 MiB. It has no serial TX, BREAK or modem-control operation.
 2. `enter` verifies GrapheneOS B/build/bootloader, battery >=50%, temperature
    <40 C, exact Pixel binding and live UART, then submits one ADB bootloader entry.
+   A missing acknowledgement permits up to30 seconds of read-only enumeration
+   settling. Only absence is polled; wrong or ambiguous endpoints fail immediately.
+   Full current Fastboot capabilities and the same anchored UART are required
+   before recording an applied entry. No second ADB reboot request is submitted.
 3. `gate-boot` RAM-boots the restore image without uploading anything; `gate`
    authenticates its fresh UART-pinned SSH key/PID1 watchdog cohort and reads the
    complete original directly. A mismatch stops before any filesystem boot.
@@ -37,6 +41,9 @@ The generated procedure supplies exact paths, hashes, capture argv and limits.
    synchronous helper retirement, then independently read the original through
    the normal read-only block path. Missing filesystem telemetry must not prevent
    restoration. An upload timeout is consumed, even if readiness was published.
+   The packed worker's two exact successful shell-preflight records form an
+   envelope before the C transcript. They are validated separately; every CDB,
+   completion and terminal consistency check still applies to the complete body.
 6. If Linux restoration/readback remains unresolved, physically enter the fully
    qualified bootloader. `fallback` may flash the original to `boot_a` once, then
    `rescue-boot`/`rescue-readback` perform a fourth, read-only RAM verification.

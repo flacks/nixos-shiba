@@ -17,7 +17,7 @@ import time
 from shiba_ufs_backup import run, sync_directory
 from shiba_ufs_filesystem_host import (_require, _record, parse_filesystem_result,
     parse_restore_transaction, restore_packet)
-from shiba_ufs_fastboot import FastbootSession, _output
+from shiba_ufs_fastboot import FastbootSession, _output, unique_fastboot
 from shiba_ufs_workflow import BOOT_PROFILES
 from shiba_ufs_observe import (PROFILES, COHORT_QUERY, parse_cohort, worker_pid,
     retirement_query, parse_retirement)
@@ -86,11 +86,13 @@ def uart_mux_record(raw):
 
 
 class LiveIO:
-    def __init__(self,runtime,plan,plan_sha256,mode,journal,*,runner=run,clock=time.monotonic,lease_factory=RNDISLease):
+    def __init__(self,runtime,plan,plan_sha256,mode,journal,*,runner=run,clock=time.monotonic,
+                 lease_factory=RNDISLease,sleeper=time.sleep):
         self.runtime=Path(runtime);self.plan=plan;self.plan_sha=plan_sha256;self.mode=mode
         self.journal=journal;self.runner=runner;self.clock=clock;self.index=0;self.commands=None
         self.firmware=None
         self.lease_factory=lease_factory
+        self.sleep=sleeper
 
     def response(self,result):
         if self.commands is None:
@@ -135,10 +137,12 @@ class LiveIO:
         unused,properties=self.android()
         return {'android_b_verified':True,'properties':properties}
 
-    def capture(self,minimum_remaining=0):
+    def capture(self,minimum_remaining=0,*,command_timeout=5):
+        _require(type(command_timeout) in (int,float) and 0<command_timeout<=5,
+                 'Invalid UART proof command budget')
         result=self.command(['sudo','-n','python3','-B',str(Path(__file__).parent/'shiba_uart_proof.py'),
             str(self.runtime/'uart'),'--plan-sha256',self.plan_sha,
-            '--minimum-remaining',str(minimum_remaining)],timeout=5)
+            '--minimum-remaining',str(minimum_remaining)],timeout=command_timeout)
         _require(result.returncode==0,'Continuous UART reader is unavailable')
         proof=_record(result.stdout)
         _require(proof.get('kind')=='shiba-uart-live-v1' and proof.get('live') is True and
@@ -181,11 +185,29 @@ class LiveIO:
             'properties':properties,'battery':values,'entry_acknowledged':transport['acknowledged']}
         if not transport['acknowledged']:
             # The single ADB request can apply before its transport times out.
-            # Reconcile only a fresh full bound endpoint, never resubmit entry.
-            endpoint=self.endpoint()
+            # USB enumeration can settle later. Observe absence briefly; every
+            # present endpoint must still pass the unchanged full capability gate.
+            self.firmware=None
+            deadline=self.clock()+30
+            def entry_command(argv,timeout,**kwargs):
+                remaining=deadline-self.clock()
+                _require(remaining>0,'Entry observation window expired')
+                return self.command(argv,timeout=min(timeout,remaining),**kwargs)
+            for unused in range(61):
+                if self.clock()>=deadline:break
+                if unique_fastboot(self.plan['target_binding'],entry_command,allow_absent=True) is not None:
+                    self.firmware=FastbootSession.probe(self.plan['target_binding'],ANDROID['ro.boot.bootloader'],
+                        runner=entry_command,clock=self.clock)
+                    break
+                remaining=deadline-self.clock()
+                if remaining>0:self.sleep(min(.5,remaining))
+            _require(self.firmware is not None,'No bound Fastboot endpoint within entry observation window')
             _require(self.firmware.serial==serial,'Entry endpoint changed')
-            self.capture(4000)  # Revalidates the same anchored root UART reader.
-            observation.update(physical_fastboot_verified=True,endpoint=endpoint)
+            remaining=deadline-self.clock()
+            _require(remaining>0,'Entry observation window expired')
+            self.capture(4000,command_timeout=min(5,remaining))
+            _require(self.clock()<=deadline,'Entry observation window expired')
+            observation.update(physical_fastboot_verified=True,endpoint=self.firmware.endpoint)
         return observation
 
     def endpoint(self):

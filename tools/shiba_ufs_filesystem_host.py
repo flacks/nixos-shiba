@@ -184,6 +184,13 @@ def parse_restore_log(raw):
     """Cross-check every bounded CDB/completion against the terminal summary."""
     _require(type(raw) is bytes and 2 <= len(raw) <= 2 * 1024 * 1024 and raw.endswith(b'\n'),
              'Incomplete or oversized restore log')
+    # The C engine's preflight callback emits two shell success records before
+    # the buffered CDB transcript is printed at transaction completion.
+    # Admit only that exact envelope; never filter arbitrary non-CDB records.
+    preflight = b'{"kind":"preflight","accepted":true}\n'
+    if raw.startswith(preflight):
+        _require(raw.startswith(preflight * 2), 'Incomplete shell preflight envelope')
+        raw = raw[len(preflight) * 2:]
     lines = raw.splitlines(keepends=True)
     _require(1 <= len(lines) <= 3074, 'Unexpected restore log count')
     result = parse_restore_transaction(lines[-1])
