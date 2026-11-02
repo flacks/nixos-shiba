@@ -1,5 +1,15 @@
 # Encrypted-root reuse map for Shiba — 2026-10-30
 
+Current November 2: stage82 qualified the encrypted fixture transaction,
+ciphertext persistence and original recovery. Stage83's fresh-kernel reopen
+packet is reviewed but still awaits its existing owner approval. Separately,
+the [read-only stage2 profile](stage2-readonly-kernel.md) now retains all 18
+pinned systemd requirements through native ARM64 normalization while disabling
+every storage write-test exception. This resolves the standalone config gap;
+the full kernel Image, Mobile integration, headless unlock and watchdog owner
+handoff remain unproven. The original source mapping below is retained as its
+October 30 baseline, including comparisons with the older RAM fixture profile.
+
 Read-only mapping of instantnoodle local6ac5da4 (master was26ahead of origin;
 pre-existing daily-apps.nix edit left untouched) and its exact Mobile NixOS
 pinb9bc743, materialized at /nix/store/rzhxikpqdwhx7f2jij58jsa5cpqfzn4w-source.
