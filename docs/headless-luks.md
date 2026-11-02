@@ -29,9 +29,32 @@ disabled. Splash skips graphics only in explicit SSH password mode.
 
 Focused checks reconstruct the exact patch against Mobile `b9bc743` with GNU
 patch, execute its actual Ruby and evaluate the actual Nix LUKS/GUI/SSH modules.
-Filesystem/process interfaces are modeled. Native bytecode and actual target
-cryptsetup/DM behavior require separate evidence; a block node alone does not
-qualify root integrity or an installed-system boot.
+Filesystem/process interfaces are modeled. Independent source review accepted
+commit `414ae87` with no findings. All 20 existing package derivation/output
+identities remain unchanged; only the separate source package was added.
+
+Native Pyrocene builds produced the exact patched source, a 5,112-byte unlock
+applet and 151,415-byte base init. The source output contains five modified and
+three added files, with 817 other files unchanged. The pinned MRuby 2.1.2
+compiler and loader have the same derivations with original and patched Mobile
+source. Base init was compiled with an explicit empty additional-task list;
+this does not include the generated Dropbear task or constitute a full image.
+
+Native execution verified the actual File/TTY APIs, private exclusive readiness
+creation and cleanup, and literal argv preservation through exec to a harmless
+test command. The actual packed applet refused non-terminal input. No real
+passphrase, cryptsetup, DM, mount, phone or PID1-init execution occurred in these
+checks. A block node alone does not qualify root integrity or an installed boot.
+Positive SSH/TTY unlock and full stage1 execution still require their own proof.
+
+Independent native assessment accepted those boundaries with no blocking
+findings, receipt SHA256
+`bb52ad28a61068267e607f556f07211619b6662f1486b41d0ec1da304c0fc3f3`.
+Logs, exact derivations, protected source/ELF/bytecode copies and probe results
+are under `~/Sources/linux/pixel8-shiba/artifacts/mobile-headless-luks-20261102/`.
+The native preflight's informational dependency count used an older JSON field;
+the separate correction records the actual compiler eight/loader twelve inputs
+without rewriting the historical build receipt.
 
 Stage1/2 watchdog ownership, failure/recovery handling without a GUI, a real
 Mobile system/root and the Android/Linux allocation remain open. Do not use

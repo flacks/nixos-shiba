@@ -7,8 +7,11 @@ the [read-only stage2 profile](stage2-readonly-kernel.md) now retains all 18
 pinned systemd requirements through native ARM64 normalization while disabling
 every storage write-test exception. Its full Image now compiles and links
 natively, including eight audited driver objects built with warnings as errors.
-Mobile integration, headless unlock, watchdog owner handoff and runtime with
-this profile remain unproven. The original source mapping below is retained as its
+The separate [headless LUKS source bundle](headless-luks.md) now adds authenticated
+SSH password input and passes source/module and native MRuby ABI checks. Its
+full positive SSH/TTY unlock, generated init/device integration and hardware
+execution remain unproven. Watchdog owner handoff and runtime with the new
+kernel profile remain open. The original source mapping below is retained as its
 October 30 baseline, including comparisons with the older RAM fixture profile.
 
 Read-only mapping of instantnoodle local6ac5da4 (master was26ahead of origin;
