@@ -4,6 +4,11 @@ let
     system = "aarch64-linux";
     overlays = [ (import ./nix/kernel-ccache-overlay.nix { }) ];
   };
+  mobileHeadlessSource = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-headless";
+    src = inputs.mobile-nixos;
+    patches = [ ./patches/mobile-headless-luks.patch ];
+  };
   ufsFilesystemWorker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
   ufsImageRestoreWorker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
   ufsImageReceiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
@@ -47,10 +52,11 @@ let
       '';
     });
 in {
-  mobile-headless-source = pkgs.applyPatches {
-    name = "mobile-nixos-shiba-headless";
-    src = inputs.mobile-nixos;
-    patches = [ ./patches/mobile-headless-luks.patch ];
+  mobile-headless-source = mobileHeadlessSource;
+  mobile-watchdog-source = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-watchdog";
+    src = mobileHeadlessSource;
+    patches = [ ./patches/mobile-watchdog.patch ];
   };
   ufs-image-receiver = ufsImageReceiver;
   ufs-filesystem-worker = ufsFilesystemWorker;

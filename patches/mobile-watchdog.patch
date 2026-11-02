@@ -1,0 +1,958 @@
+--- a/boot/init/lib/progress.rb
++++ b/boot/init/lib/progress.rb
+@@ -74,6 +74,7 @@
+     })
+ 
+     value = loop do
++      ShibaWatchdog.tick
+       # Keep progress state updated for processes attaching late.
+       send_state()
+       value =
+--- /dev/null
++++ b/boot/init/lib/shiba_watchdog.rb
+@@ -0,0 +1,189 @@
++# Opt-in ownership of the already-running standard Shiba watchdog.
++module ShibaWatchdog
++  class Error < StandardError; end
++  DEVICE = "/dev/watchdog0"
++  SYS = "/sys/class/watchdog/watchdog0"
++
++  def self.enabled?
++    value = Configuration["shibaWatchdog"]
++    value.is_a?(Hash) && value["enabled"] == true
++  end
++
++  def self.start
++    return unless enabled?
++    fail!("second-start") if @attempted
++    @attempted = true
++    fail!("pid1") unless Process.pid == 1
++    fail!("stage") unless Configuration["stage"] == 1
++    fail!("identity") unless line("identity") == "S3C2410 Watchdog"
++    fail!("nowayout") unless integer("nowayout") == 1
++    fail!("timeout") unless integer("timeout") == 60
++    fail!("compatible") unless File.read(SYS + "/device/of_node/compatible").split("\0").first == "google,zuma-wdt"
++    fail!("driver") unless File.realpath(SYS + "/device/driver").split("/").last == "s3c2410-wdt"
++    dev = line("dev").match(/\A(0|[1-9][0-9]*):(0|[1-9][0-9]*)\z/)
++    fail!("device-number") unless dev && dev[1].length <= 4 && dev[2].length <= 7
++    major, minor = dev[1].to_i, dev[2].to_i
++    fail!("device-number") unless major <= 4095 && minor <= 1048575
++    @rdev = ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & ~0xff) << 12)
++    fail!("device-link") if File.symlink?(DEVICE)
++    check_descriptor(DEVICE)
++    fail!("already-active") unless line("state") == "inactive"
++    left = integer("timeleft")
++    fail!("adoption-margin") unless left >= 5 && left <= 60
++    # Retain this reference before any post-open validation can fail.
++    @fd = File.open(DEVICE, File::WRONLY)
++    @fd.close_on_exec = true
++    fail!("descriptor-number") unless @fd.fileno >= 3
++    check_descriptor("/proc/self/fd/#{@fd.fileno}")
++    check_live
++    @last_clock_ms = milliseconds
++    @last_ping_ms = @last_clock_ms
++  rescue Error
++    raise
++  rescue StandardError
++    fail!("adoption-io")
++  end
++
++  def self.tick(force: false)
++    return unless enabled?
++    fail!(@failure) if @failure
++    return unless @fd
++    fail!("pid1") unless Process.pid == 1
++    now = milliseconds
++    fail!("clock-regression") if now < @last_clock_ms
++    @last_clock_ms = now
++    if @bridge_admitted
++      fail!("bridge-deadline") if now >= @bridge_deadline_ms
++      bridge_alive!
++      return
++    end
++    return unless force || now - @last_ping_ms >= 5000
++    before = check_live(1)
++    fail!("keepalive-write") unless @fd.syswrite("\0") == 1
++    after = check_live
++    fail!("keepalive-readback") if after < 59 && after <= before
++    @last_ping_ms = now
++  rescue Error
++    raise
++  rescue StandardError
++    fail!("keepalive-io")
++  end
++
++  # All path checks finish before moving /proc, /sys, /dev or /run. After
++  # readiness, the parent only checks its unreaped child's lifetime and clock.
++  def self.prepare(marker, root)
++    return unless enabled?
++    fail!("bridge-owner") unless @fd && !@failure && Process.pid == 1
++    fail!("second-bridge") if @bridge_attempted
++    @bridge_attempted = true
++    fail!("generation-path") unless root == "/mnt" && marker.match(%r{\A/mnt/nix/store/[0-9a-z]{32}-[^/]+/shiba-watchdog-handoff.json\z})
++    value = File.stat(marker)
++    fail!("generation-marker") unless value.file? && value.uid == 0 && (value.mode & 0222) == 0
++    policy = JSON.parse(File.read(marker))
++    expected = {"protocol" => 1, "device" => DEVICE, "timeoutSeconds" => 60, "bridgeSeconds" => 300}
++    fail!("generation-policy") unless policy.is_a?(Hash) && policy.keys.sort == (expected.keys + ["bridge"]).sort
++    expected.each { |key, item| fail!("generation-policy") unless policy[key] == item }
++    executable = policy["bridge"]
++    fail!("generation-bridge") unless executable.is_a?(String) && executable.match(%r{\A/nix/store/[0-9a-z]{32}-[^/]+/bin/shiba-watchdog-bridge\z})
++    value = File.stat(root + executable)
++    fail!("generation-executable") unless value.file? && value.executable? && value.uid == 0 && (value.mode & 0222) == 0
++    @bridge_command = System.which("shiba-watchdog-bridge")
++    fail!("bridge-command") unless @bridge_command && @bridge_command.start_with?("/") && !@bridge_command.include?(" ") && File.file?(@bridge_command) && File.stat(@bridge_command).executable?
++    Dir.mkdir("/run/shiba-watchdog")
++    File.chmod(0700, "/run/shiba-watchdog")
++    tick(force: true)
++    began = milliseconds
++    @bridge_deadline_ms = began + 300000
++    @bridge_pid = Kernel.spawn(@bridge_command, "bridge", in: @fd.fileno)
++    ready = "/run/shiba-watchdog/bridge.ready"
++    loop do
++      bridge_alive!
++      tick
++      fail!("bridge-readiness-timeout") if milliseconds - began >= 10000
++      if File.exist?(ready)
++        fail!("bridge-ready-link") if File.symlink?(ready)
++        value = File.stat(ready)
++        fail!("bridge-ready-mode") unless value.file? && value.uid == 0 && (value.mode & 0777) == 0600 && value.nlink == 1
++        record = File.read(ready).match(/\A#{@bridge_pid} ([0-9]+)\n\z/)
++        fail!("bridge-ready-record") unless record && record[1].length <= 20
++        stat = File.read("/proc/#{@bridge_pid}/stat")
++        boundary = stat.rindex(") ")
++        fail!("bridge-process") unless stat.start_with?("#{@bridge_pid} (") && boundary
++        fields = stat[boundary + 2, stat.length].split(" ")
++        fail!("bridge-process") unless fields.length >= 20 && fields[1] == "1" && fields[19] == record[1] && !["Z", "X", "x"].include?(fields[0])
++        @bridge_admitted = true
++        return
++      end
++      sleep(0.1)
++    end
++  rescue Error
++    raise
++  rescue StandardError
++    fail!("bridge-io")
++  end
++
++  def self.bridge_alive!
++    retired = Process.wait(@bridge_pid, Process::WNOHANG)
++    if retired
++      @bridge_pid = nil
++      fail!("bridge-retired")
++    end
++  rescue Error
++    raise
++  rescue StandardError
++    # An unowned/reaped PID must never become a later signal target.
++    @bridge_pid = nil
++    fail!("bridge-wait")
++  end
++
++  def self.fail_stop
++    return unless enabled?
++    @failure ||= "fatal-stage1"
++    # The unreaped direct child cannot have its PID reused. Stop it before
++    # parking even when /run or /proc has already moved. SIGSTOP retains all
++    # descriptors and cannot invoke the watchdog's release/close keepalive.
++    begin
++      Process.kill(19, @bridge_pid) if @bridge_pid
++    rescue StandardError
++      # The bridge also has its own fixed deadline; never resume parent feeds.
++    end
++    begin
++      yield if block_given?
++    ensure
++      loop { sleep(1) }
++    end
++  end
++
++  def self.fail!(reason)
++    @failure ||= reason
++    raise Error.new("Shiba watchdog failure: #{@failure}")
++  end
++
++  def self.line(name)
++    value = File.read(SYS + "/" + name)
++    fail!("class-value") unless value.match(/\A[^\n\0]+\n\z/)
++    value[0, value.bytesize - 1]
++  end
++
++  def self.integer(name)
++    value = line(name)
++    fail!("class-number") unless value.length <= 9 && value.match(/\A(0|[1-9][0-9]*)\z/)
++    value.to_i
++  end
++
++  def self.check_descriptor(path)
++    value = File.stat(path)
++    fail!("device-identity") unless value.chardev? && value.rdev == @rdev
++  end
++
++  def self.check_live(minimum = 55)
++    fail!("class-state") unless line("state") == "active" && integer("nowayout") == 1 && integer("timeout") == 60
++    left = integer("timeleft")
++    fail!("reload-margin") unless left >= minimum && left <= 60
++    left
++  end
++
++  def self.milliseconds
++    (Process.clock_gettime(Process::CLOCK_MONOTONIC) * 1000).to_i
++  end
++end
+--- a/boot/init/lib/system.rb
++++ b/boot/init/lib/system.rb
+@@ -28,7 +28,13 @@
+   def self.run(*args)
+     pretty_command = prettify_command(*args)
+     $logger.debug(" $ #{pretty_command}")
+-    unless system(*args)
++    success = if ShibaWatchdog.enabled?
++      wait_for_child(Kernel.spawn(*args))
++      $?.success?
++    else
++      system(*args)
++    end
++    unless success
+       raise CommandError.new("Could not execute `#{pretty_command}`, status nil") if $?.nil?
+       status = $?.exitstatus
+       if status == 127
+@@ -36,6 +42,17 @@
+       else
+         raise CommandError.new("Command failed... `#{pretty_command}` (#{status})")
+       end
++    end
++  end
++
++  # PID1 must keep making progress while a synchronous child is alive.
++  def self.wait_for_child(pid)
++    return Process.wait(pid) unless ShibaWatchdog.enabled?
++    loop do
++      ShibaWatchdog.tick
++      result = Process.wait(pid, Process::WNOHANG)
++      return result if result
++      sleep(0.1)
+     end
+   end
+ 
+@@ -73,7 +90,7 @@
+       writer.close unless writer.closed?
+       reader.close unless reader.closed?
+     end
+-    Process.wait(pid)
++    wait_for_child(pid)
+     unless $?.success?
+       raise CommandError.new("Command failed... `#{pretty_command}` (#{$?.exitstatus})")
+     end
+@@ -99,6 +116,7 @@
+     ret = nil
+ 
+     loop do
++      ShibaWatchdog.tick
+       # Update progress
+       Progress.send_state()
+       # Look at the status
+@@ -271,6 +289,13 @@
+   end
+ 
+   def self.failure(code, title, message="(No details given)", color: "000000", delay: Configuration["boot"]["fail"]["delay"], status: 111)
++    if ShibaWatchdog.enabled?
++      ShibaWatchdog.fail_stop do
++        $logger.fatal("#{code}: #{title}")
++        $logger.fatal(message)
++        _flush_outputs()
++      end
++    end
+     $logger.debug("-- Entering System.failure handler --")
+     $logger.debug("Killing the splash applet...")
+     Progress.kill()
+--- a/boot/init/lib/task.rb
++++ b/boot/init/lib/task.rb
+@@ -35,6 +35,7 @@
+     hung_tasks_timer = Time.now
+ 
+     until @tasks.all?(&:ran) do
++      ShibaWatchdog.tick
+       $logger.debug("=== Tasks resolution loop start ===")
+       ran_one = false
+       todo = @tasks
+@@ -52,6 +53,7 @@
+       Progress.update({recovery: Hal::Recovery.wants_recovery?})
+ 
+       todo.each do |task|
++          ShibaWatchdog.tick
+           if task._try_run_task then
+             ran_one = true
+             $logger.debug("#{task} ran.")
+--- a/boot/init/tasks/luks.rb
++++ b/boot/init/tasks/luks.rb
+@@ -171,6 +171,7 @@
+       end
+       Progress.update({label: "Connect with SSH and run /bin/mobile-luks-unlock #{mapper}."})
+       loop do
++        ShibaWatchdog.tick
+         if File.exist?(path)
+           unless File.stat(path).blockdev?
+             raise System::CommandError.new("SSH unlock did not create a block mapping")
+--- /dev/null
++++ b/boot/init/tasks/shiba_watchdog.rb
+@@ -0,0 +1,16 @@
++class Tasks::ShibaWatchdog < SingletonTask
++  def initialize()
++    return unless ::ShibaWatchdog.enabled?
++    add_dependency(:Target, :Environment)
++    ["/dev", "/proc", "/sys", "/run"].each { |path| add_dependency(:Mount, path) }
++    add_dependency(:Devices, "/dev/watchdog0")
++  end
++
++  def ux_priority()
++    -1000
++  end
++
++  def run()
++    ::ShibaWatchdog.start
++  end
++end
+--- a/boot/init/tasks/switch_root.rb
++++ b/boot/init/tasks/switch_root.rb
+@@ -518,6 +518,10 @@
+     log("")
+ 
+     record_boot_attempt()
++    if ShibaWatchdog.enabled?
++      raise "Shiba watchdog handoff does not support kexec" if will_kexec?
++      ShibaWatchdog.prepare(generation_file("shiba-watchdog-handoff.json"), SYSTEM_MOUNT_POINT)
++    end
+     kexec_in_generation(selected_generation) if will_kexec?
+ 
+     Tasks::UDev.instance.teardown()
+--- a/boot/init/tasks/udev.rb
++++ b/boot/init/tasks/udev.rb
+@@ -1,6 +1,7 @@
+ # Runs udev daemon
+ class Tasks::UDev < SingletonTask
+   def initialize()
++    add_dependency(:Task, Tasks::ShibaWatchdog.instance) if ::ShibaWatchdog.enabled?
+     add_dependency(:Target, :Environment)
+     add_dependency(:Mount, "/dev")
+     add_dependency(:Mount, "/proc")
+--- a/boot/overlay/default.nix
++++ b/boot/overlay/default.nix
+@@ -20,6 +20,7 @@
+       boot-error = callPackage ../error {};
+       boot-luks-unlock = callPackage ../luks-unlock {};
+       boot-splash = callPackage ../splash {};
++      shiba-watchdog-bridge = callPackage ../watchdog-bridge {};
+     };
+   };
+ 
+--- /dev/null
++++ b/boot/watchdog-bridge/bridge-core.h
+@@ -0,0 +1,152 @@
++#ifndef SHIBA_WATCHDOG_BRIDGE_CORE_H
++#define SHIBA_WATCHDOG_BRIDGE_CORE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++enum shiba_command { SHIBA_NO_COMMAND, SHIBA_COMMAND_RELEASE, SHIBA_COMMAND_ABORT };
++enum shiba_result { SHIBA_NONE, SHIBA_PING, SHIBA_FAIL_STOP, SHIBA_REJECT, SHIBA_RELEASE, SHIBA_ABORT };
++enum shiba_state { SHIBA_ACTIVE, SHIBA_FAILED, SHIBA_DONE };
++
++struct shiba_lease {
++    uint64_t deadline_ms;
++    uint64_t last_ms;
++    uint64_t next_ms;
++    enum shiba_state state;
++};
++
++struct shiba_proc {
++    uint32_t pid;
++    uint32_t ppid;
++    uint64_t start_tick;
++};
++
++static inline bool shiba_decimal(const char *value, size_t length, uint64_t *result)
++{
++    uint64_t number = 0;
++    if (!length || length > 20 || (length > 1 && value[0] == '0'))
++        return false;
++    for (size_t i = 0; i < length; i++) {
++        unsigned char c = (unsigned char)value[i];
++        if (c < '0' || c > '9' || number > (UINT64_MAX - (c - '0')) / 10)
++            return false;
++        number = number * 10 + (c - '0');
++    }
++    *result = number;
++    return true;
++}
++
++static inline bool shiba_parse_proc(const char *value, size_t length, struct shiba_proc *result)
++{
++    uint64_t pid, parent = 0, start = 0;
++    const char *end = value + length;
++    const char *open = memchr(value, '(', length), *close = NULL;
++    if (!open || open == value || open[-1] != ' ' || memchr(value, '\0', length))
++        return false;
++    if (!shiba_decimal(value, (size_t)(open - value - 1), &pid) || !pid || pid > UINT32_MAX)
++        return false;
++    for (const char *at = open + 1; at < end; at++)
++        if (*at == ')')
++            close = at;
++    if (!close || end - close < 3 || close[1] != ' ')
++        return false;
++    const char *cursor = close + 2;
++    for (int field = 3; field <= 22; field++) {
++        const char *word = cursor;
++        while (cursor < end && *cursor != ' ' && *cursor != '\n')
++            cursor++;
++        size_t size = (size_t)(cursor - word);
++        if (!size || (field == 3 && size != 1))
++            return false;
++        if (field == 4 && (!shiba_decimal(word, size, &parent) || parent > UINT32_MAX))
++            return false;
++        if (field == 22 && !shiba_decimal(word, size, &start))
++            return false;
++        if (field < 22) {
++            if (cursor == end || *cursor != ' ')
++                return false;
++            cursor++;
++        }
++    }
++    *result = (struct shiba_proc) { .pid = (uint32_t)pid, .ppid = (uint32_t)parent, .start_tick = start };
++    return true;
++}
++
++static inline bool shiba_peer_matches(uint32_t uid, uint32_t pid,
++        const struct shiba_proc *process, uint64_t claimed_start,
++        uint32_t owner_uid, uint32_t owner_pid)
++{
++    return uid == owner_uid && pid > 1 && process->pid == pid && process->ppid == owner_pid &&
++        process->start_tick == claimed_start;
++}
++
++static inline bool shiba_peer_allowed(uint32_t uid, uint32_t pid,
++        const struct shiba_proc *process, uint64_t claimed_start)
++{
++    return shiba_peer_matches(uid, pid, process, claimed_start, 0, 1);
++}
++
++static inline bool shiba_parse_request(const char *value, size_t length,
++        enum shiba_command *command, uint64_t *start_tick)
++{
++    uint64_t number;
++    size_t prefix;
++    enum shiba_command parsed;
++    if (length < 8 || length > 29 || value[length - 1] != '\n')
++        return false;
++    if (length >= 10 && !memcmp(value, "release ", 8)) {
++        prefix = 8;
++        parsed = SHIBA_COMMAND_RELEASE;
++    } else if (!memcmp(value, "abort ", 6)) {
++        prefix = 6;
++        parsed = SHIBA_COMMAND_ABORT;
++    } else {
++        return false;
++    }
++    if (!shiba_decimal(value + prefix, length - prefix - 1, &number))
++        return false;
++    *command = parsed;
++    *start_tick = number;
++    return true;
++}
++
++static inline bool shiba_lease_start(struct shiba_lease *lease, uint64_t now)
++{
++    if (now > UINT64_MAX - 300000)
++        return false;
++    *lease = (struct shiba_lease) {
++        .deadline_ms = now + 300000,
++        .last_ms = now,
++        .next_ms = now,
++        .state = SHIBA_ACTIVE,
++    };
++    return true;
++}
++
++static inline enum shiba_result shiba_lease_step(struct shiba_lease *lease,
++        uint64_t now, enum shiba_command command, bool authorized)
++{
++    if (lease->state != SHIBA_ACTIVE)
++        return SHIBA_NONE;
++    if (now < lease->last_ms || now >= lease->deadline_ms) {
++        lease->state = SHIBA_FAILED;
++        return SHIBA_FAIL_STOP;
++    }
++    lease->last_ms = now;
++    if (command != SHIBA_NO_COMMAND) {
++        if (!authorized || (command != SHIBA_COMMAND_RELEASE && command != SHIBA_COMMAND_ABORT))
++            return SHIBA_REJECT;
++        lease->state = SHIBA_DONE;
++        return command == SHIBA_COMMAND_RELEASE ? SHIBA_RELEASE : SHIBA_ABORT;
++    }
++    if (now >= lease->next_ms) {
++        lease->next_ms = lease->deadline_ms - now < 5000 ?
++            lease->deadline_ms : now + 5000;
++        return SHIBA_PING;
++    }
++    return SHIBA_NONE;
++}
++
++#endif
+--- /dev/null
++++ b/boot/watchdog-bridge/default.nix
+@@ -0,0 +1,23 @@
++{ lib, stdenv }:
++stdenv.mkDerivation {
++  pname = "shiba-watchdog-bridge";
++  version = "1";
++  src = ./.;
++  strictDeps = true;
++  dontConfigure = true;
++  buildPhase = ''
++    runHook preBuild
++    $CC -std=gnu11 -O2 -Wall -Wextra -Werror main.c -o shiba-watchdog-bridge
++    runHook postBuild
++  '';
++  installPhase = ''
++    runHook preInstall
++    install -Dm755 shiba-watchdog-bridge $out/bin/shiba-watchdog-bridge
++    runHook postInstall
++  '';
++  meta = {
++    description = "Bounded inherited-watchdog bridge for Shiba Mobile NixOS activation";
++    mainProgram = "shiba-watchdog-bridge";
++    platforms = lib.platforms.linux;
++  };
++}
+--- /dev/null
++++ b/boot/watchdog-bridge/main.c
+@@ -0,0 +1,350 @@
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <linux/fs.h>
++#include <linux/watchdog.h>
++#include <poll.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/types.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++#include "bridge-core.h"
++
++struct shiba_owner {
++    uid_t uid;
++    pid_t parent;
++    const char *root;
++};
++
++struct shiba_inode { dev_t device; ino_t inode; bool owned; };
++
++static bool clock_ms(uint64_t *result)
++{
++    struct timespec value;
++    if (clock_gettime(CLOCK_MONOTONIC, &value) || value.tv_sec < 0)
++        return false;
++    *result = (uint64_t)value.tv_sec * 1000 + (uint64_t)value.tv_nsec / 1000000;
++    return true;
++}
++
++static _Noreturn void bridge_park(void)
++{
++    /* Retain admitted descriptors; never feed or voluntarily close on failure. */
++    for (;;)
++        (void)poll(NULL, 0, 1000);
++}
++
++static bool process_at(int proc, pid_t pid, struct shiba_proc *result)
++{
++    char name[48], data[4096];
++    int size = snprintf(name, sizeof(name), "%ld/stat", (long)pid);
++    if (size <= 0 || size >= (int)sizeof(name))
++        return false;
++    int descriptor = openat(proc, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (descriptor < 0)
++        return false;
++    ssize_t count;
++    do { count = read(descriptor, data, sizeof(data)); } while (count < 0 && errno == EINTR);
++    close(descriptor);
++    return count > 0 && shiba_parse_proc(data, (size_t)count, result) && result->pid == (uint32_t)pid;
++}
++
++static int owner_directory(const struct shiba_owner *owner)
++{
++    int descriptor = open(owner->root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    struct stat info;
++    if (descriptor < 0)
++        return -1;
++    if (fstat(descriptor, &info) || !S_ISDIR(info.st_mode) || info.st_uid != owner->uid ||
++            (info.st_mode & 0777) != 0700) {
++        close(descriptor);
++        return -1;
++    }
++    return descriptor;
++}
++
++static bool socket_address(const struct shiba_owner *owner, struct sockaddr_un *address)
++{
++    memset(address, 0, sizeof(*address));
++    address->sun_family = AF_UNIX;
++    int count = snprintf(address->sun_path, sizeof(address->sun_path), "%s/bridge.sock", owner->root);
++    return count > 0 && count < (int)sizeof(address->sun_path);
++}
++
++static bool remember_inode(int directory, const char *name, struct shiba_inode *saved)
++{
++    struct stat info;
++    if (fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW))
++        return false;
++    *saved = (struct shiba_inode) { .device = info.st_dev, .inode = info.st_ino, .owned = true };
++    return true;
++}
++
++static bool retire_inode(int directory, const char *name, const struct shiba_inode *saved)
++{
++    struct stat info;
++    if (!saved->owned)
++        return true;
++    return !fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) &&
++        info.st_dev == saved->device && info.st_ino == saved->inode && !unlinkat(directory, name, 0);
++}
++
++static bool wait_socket(int descriptor, short events, uint64_t deadline)
++{
++    uint64_t now;
++    while (clock_ms(&now) && now < deadline) {
++        struct pollfd item = { .fd = descriptor, .events = events };
++        int left = (int)(deadline - now > 1000 ? 1000 : deadline - now);
++        int result = poll(&item, 1, left);
++        if (result > 0)
++            return (item.revents & (events | POLLHUP)) != 0;
++        if (result < 0 && errno != EINTR)
++            return false;
++    }
++    return false;
++}
++
++static ssize_t read_message(int descriptor, char *data, size_t capacity, uint64_t deadline)
++{
++    size_t used = 0;
++    while (used < capacity) {
++        if (!wait_socket(descriptor, POLLIN, deadline))
++            return -1;
++        ssize_t count = recv(descriptor, data + used, capacity - used, MSG_DONTWAIT);
++        if (count == 0)
++            return (ssize_t)used;
++        if (count < 0) {
++            if (errno == EINTR || errno == EAGAIN)
++                continue;
++            return -1;
++        }
++        used += (size_t)count;
++    }
++    return -1;
++}
++
++static bool send_message(int descriptor, const char *data, size_t length, uint64_t deadline)
++{
++    size_t sent = 0;
++    while (sent < length) {
++        if (!wait_socket(descriptor, POLLOUT, deadline))
++            return false;
++        ssize_t count = send(descriptor, data + sent, length - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
++        if (count < 0 && (errno == EINTR || errno == EAGAIN))
++            continue;
++        if (count <= 0)
++            return false;
++        sent += (size_t)count;
++    }
++    return true;
++}
++
++static int bridge_session(int watchdog, const struct shiba_owner *owner)
++{
++    int directory = -1, proc = -1, listener = -1, ready = -1;
++    struct shiba_inode socket_inode = {0}, ready_inode = {0}, pending_inode = {0};
++    struct shiba_proc self;
++    struct sockaddr_un address;
++    uint64_t now;
++    struct shiba_lease lease;
++    directory = owner_directory(owner);
++    proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (directory < 0 || proc < 0 || !process_at(proc, getpid(), &self) ||
++            self.ppid != (uint32_t)owner->parent || !socket_address(owner, &address) ||
++            !clock_ms(&now) || !shiba_lease_start(&lease, now))
++        goto refused;
++    listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    umask(077);
++    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
++            !remember_inode(directory, "bridge.sock", &socket_inode) || listen(listener, 4))
++        goto refused;
++    ready = openat(directory, ".bridge.ready.pending", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++    if (ready < 0 || !remember_inode(directory, ".bridge.ready.pending", &pending_inode))
++        goto refused;
++    char announcement[64];
++    int count = snprintf(announcement, sizeof(announcement), "%ld %llu\n", (long)getpid(),
++                         (unsigned long long)self.start_tick);
++    if (count <= 0 || count >= (int)sizeof(announcement) || write(ready, announcement, (size_t)count) != count)
++        goto refused;
++    int closed = close(ready);
++    ready = -1;
++    if (closed || syscall(SYS_renameat2, directory, ".bridge.ready.pending",
++                          directory, "bridge.ready", RENAME_NOREPLACE))
++        goto refused;
++    ready_inode = pending_inode;
++    pending_inode.owned = false;
++    for (;;) {
++        if (!clock_ms(&now))
++            bridge_park();
++        enum shiba_result action = shiba_lease_step(&lease, now, SHIBA_NO_COMMAND, false);
++        if (action == SHIBA_FAIL_STOP)
++            bridge_park();
++        if (action == SHIBA_PING && write(watchdog, "\0", 1) != 1)
++            bridge_park();
++        struct pollfd item = { .fd = listener, .events = POLLIN };
++        int events = poll(&item, 1, 250);
++        if (events < 0 && errno == EINTR)
++            continue;
++        if (events < 0 || (events > 0 && !(item.revents & POLLIN)))
++            bridge_park();
++        if (!events)
++            continue;
++        int connection = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
++        if (connection < 0) {
++            if (errno == EINTR || errno == EAGAIN)
++                continue;
++            bridge_park();
++        }
++        struct ucred peer;
++        socklen_t peer_size = sizeof(peer);
++        struct shiba_proc caller;
++        char request[64];
++        enum shiba_command command = SHIBA_NO_COMMAND;
++        uint64_t claimed = 0;
++        if (!clock_ms(&now))
++            bridge_park();
++        ssize_t length = read_message(connection, request, sizeof(request), now + 2000);
++        bool accepted = !getsockopt(connection, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) &&
++            peer_size == sizeof(peer) && length > 0 &&
++            shiba_parse_request(request, (size_t)length, &command, &claimed) &&
++            process_at(proc, peer.pid, &caller) &&
++            shiba_peer_matches(peer.uid, (uint32_t)peer.pid, &caller, claimed,
++                               owner->uid, (uint32_t)owner->parent);
++        if (!clock_ms(&now))
++            bridge_park();
++        action = shiba_lease_step(&lease, now, command, accepted);
++        if (action == SHIBA_FAIL_STOP)
++            bridge_park();
++        if (action == SHIBA_PING && write(watchdog, "\0", 1) != 1)
++            bridge_park();
++        if (!accepted || action == SHIBA_REJECT || action == SHIBA_NONE) {
++            close(connection);
++            continue;
++        }
++        if (action != SHIBA_RELEASE && action != SHIBA_ABORT)
++            bridge_park();
++        /* Close exactly once, only for an admitted terminal command. */
++        if (close(watchdog))
++            bridge_park();
++        if (!retire_inode(directory, "bridge.ready", &ready_inode) ||
++                !retire_inode(directory, "bridge.sock", &socket_inode) ||
++                !send_message(connection, "OK\n", 3, now + 2000))
++            bridge_park();
++        close(connection);
++        close(listener);
++        close(proc);
++        close(directory);
++        return 0;
++    }
++refused:
++    if (ready >= 0) close(ready);
++    if (listener >= 0) close(listener);
++    if (directory >= 0) {
++        (void)retire_inode(directory, ".bridge.ready.pending", &pending_inode);
++        (void)retire_inode(directory, "bridge.ready", &ready_inode);
++        (void)retire_inode(directory, "bridge.sock", &socket_inode);
++        close(directory);
++    }
++    if (proc >= 0) close(proc);
++    return 1;
++}
++
++static int bridge_control(enum shiba_command command, const struct shiba_owner *owner)
++{
++    int directory = -1, proc = -1, ready = -1, connection = -1, process_fd = -1;
++    int result = 1;
++    struct shiba_proc self, server;
++    struct sockaddr_un address;
++    struct stat info;
++    uint64_t now, deadline, server_tick;
++    uint64_t server_pid;
++    char record[64];
++    if (geteuid() != owner->uid || getppid() != owner->parent ||
++            !clock_ms(&now) || !socket_address(owner, &address))
++        goto done;
++    deadline = now + 5000;
++    directory = owner_directory(owner);
++    proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (directory < 0 || proc < 0 || !process_at(proc, getpid(), &self) || self.ppid != (uint32_t)owner->parent)
++        goto done;
++    ready = openat(directory, "bridge.ready", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    if (ready < 0 || fstat(ready, &info) || !S_ISREG(info.st_mode) || info.st_uid != owner->uid ||
++            (info.st_mode & 0777) != 0600 || info.st_nlink != 1 || info.st_size < 4 || info.st_size >= 64)
++        goto done;
++    ssize_t length = read(ready, record, sizeof(record));
++    if (length <= 0 || record[length - 1] != '\n')
++        goto done;
++    char *space = memchr(record, ' ', (size_t)length);
++    if (!space || !shiba_decimal(record, (size_t)(space - record), &server_pid) ||
++            server_pid <= 1 || server_pid > INT_MAX ||
++            !shiba_decimal(space + 1, (size_t)(record + length - space - 2), &server_tick))
++        goto done;
++    connection = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    if (connection < 0)
++        goto done;
++    if (connect(connection, (struct sockaddr *)&address, sizeof(address))) {
++        if (errno != EINPROGRESS || !wait_socket(connection, POLLOUT, deadline))
++            goto done;
++        int error;
++        socklen_t size = sizeof(error);
++        if (getsockopt(connection, SOL_SOCKET, SO_ERROR, &error, &size) || error)
++            goto done;
++    }
++    struct ucred peer;
++    socklen_t peer_size = sizeof(peer);
++    if (getsockopt(connection, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) || peer_size != sizeof(peer) ||
++            peer.uid != owner->uid || peer.pid != (pid_t)server_pid)
++        goto done;
++    process_fd = (int)syscall(SYS_pidfd_open, peer.pid, 0);
++    if (process_fd < 0 || !process_at(proc, peer.pid, &server) ||
++            server.ppid != (uint32_t)owner->parent || server.start_tick != server_tick)
++        goto done;
++    const char *name = command == SHIBA_COMMAND_RELEASE ? "release" : "abort";
++    int size = snprintf(record, sizeof(record), "%s %llu\n", name, (unsigned long long)self.start_tick);
++    if (size <= 0 || size >= (int)sizeof(record) || !send_message(connection, record, (size_t)size, deadline) ||
++            shutdown(connection, SHUT_WR))
++        goto done;
++    length = read_message(connection, record, sizeof(record), deadline);
++    if (length != 3 || memcmp(record, "OK\n", 3) || !wait_socket(process_fd, POLLIN, deadline))
++        goto done;
++    result = 0;
++done:
++    if (process_fd >= 0) close(process_fd);
++    if (connection >= 0) close(connection);
++    if (ready >= 0) close(ready);
++    if (proc >= 0) close(proc);
++    if (directory >= 0) close(directory);
++    return result;
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 2 || (strcmp(argv[1], "bridge") && strcmp(argv[1], "release") && strcmp(argv[1], "abort")))
++        return 2;
++    if (geteuid() != 0 || getppid() != 1)
++        return 2;
++    const struct shiba_owner owner = { .uid = 0, .parent = 1, .root = "/run/shiba-watchdog" };
++    if (!strcmp(argv[1], "bridge")) {
++        struct stat info;
++        struct watchdog_info support = {0};
++        int timeout = 0, flags = fcntl(STDIN_FILENO, F_GETFL);
++        if (fstat(STDIN_FILENO, &info) || !S_ISCHR(info.st_mode) || flags < 0 ||
++                (flags & O_ACCMODE) == O_RDONLY || ioctl(STDIN_FILENO, WDIOC_GETSUPPORT, &support) ||
++                memcmp(support.identity, "S3C2410 Watchdog", sizeof("S3C2410 Watchdog")) ||
++                ioctl(STDIN_FILENO, WDIOC_GETTIMEOUT, &timeout) || timeout != 60)
++            return 2;
++        return bridge_session(STDIN_FILENO, &owner);
++    }
++    enum shiba_command command = !strcmp(argv[1], "release") ? SHIBA_COMMAND_RELEASE : SHIBA_COMMAND_ABORT;
++    int result = bridge_control(command, &owner);
++    if (result && command == SHIBA_COMMAND_RELEASE)
++        bridge_park();
++    return result;
++}
+--- /dev/null
++++ b/modules/initrd-shiba-watchdog.nix
+@@ -0,0 +1,63 @@
++{ config, lib, pkgs, ... }:
++let
++  stage1 = config.mobile.boot.stage-1;
++  cfg = stage1.shibaWatchdog;
++  bridge = pkgs.callPackage ../boot/watchdog-bridge { };
++  release = "exec ${bridge}/bin/shiba-watchdog-bridge release";
++  lines = lib.filter (line: line != "") (lib.splitString "\n" config.boot.postBootCommands);
++  manager = {
++    WatchdogDevice = "/dev/watchdog0";
++    RuntimeWatchdogSec = "60s";
++    RebootWatchdogSec = "60s";
++    KExecWatchdogSec = "60s";
++  };
++  marker = pkgs.writeText "shiba-watchdog-handoff.json" (builtins.toJSON {
++    protocol = 1;
++    device = "/dev/watchdog0";
++    timeoutSeconds = 60;
++    bridgeSeconds = 300;
++    bridge = "${bridge}/bin/shiba-watchdog-bridge";
++  });
++in {
++  options.mobile.boot.stage-1.shibaWatchdog.enable = lib.mkEnableOption ''
++    PID1 ownership of Shiba's standard nowayout watchdog, a bounded300s
++    activation bridge, and transfer to systemd's60s runtime watchdog
++  '';
++
++  config = lib.mkIf cfg.enable {
++    assertions = [
++      {
++        assertion = config.mobile.device.name == "google-shiba";
++        message = "The Shiba watchdog owner is restricted to google-shiba.";
++      }
++      {
++        assertion = stage1.enable && stage1.stage == 1;
++        message = "The Shiba watchdog owner requires Mobile stage1, without stage0/kexec.";
++      }
++      {
++        assertion = !config.system.nixos-init.enable;
++        message = "The Shiba watchdog handoff requires classic NixOS stage2 init.";
++      }
++      {
++        assertion = lines != [ ] && lib.last lines == release;
++        message = "The Shiba watchdog release must be the final postBootCommands line.";
++      }
++      {
++        assertion = lib.all (key: config.systemd.settings.Manager.${key} == manager.${key})
++          (builtins.attrNames manager);
++        message = "The Shiba watchdog handoff requires /dev/watchdog0 with all watchdog timeouts60s.";
++      }
++    ];
++    mobile.boot.stage-1.bootConfig.shibaWatchdog.enabled = true;
++    mobile.boot.stage-1.extraUtils = [
++      { package = bridge; binaries = [ "shiba-watchdog-bridge" ]; }
++    ];
++    boot.postBootCommands = lib.mkAfter (release + "\n");
++    systemd.settings.Manager = manager;
++    system.build.shibaWatchdogHandoff = marker;
++    system.systemBuilderCommands = ''
++      cp ${marker} "$out/shiba-watchdog-handoff.json"
++      chmod 0444 "$out/shiba-watchdog-handoff.json"
++    '';
++  };
++}
+--- a/modules/module-list.nix
++++ b/modules/module-list.nix
+@@ -34,6 +34,7 @@
+   ./initrd-logs.nix
+   ./initrd-network.nix
+   ./initrd-shell.nix
++  ./initrd-shiba-watchdog.nix
+   ./initrd-ssh.nix
+   ./initrd-usb.nix
+   ./initrd-vendor.nix
