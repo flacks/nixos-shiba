@@ -13,9 +13,14 @@ behavior remains unresolved. Encrypted Mobile NixOS is the next objective.
 The separate [RAM crypto kernel profile](docs/crypto-ram-kernel.md) adds loop,
 dm-crypt and ext4 while keeping physical UFS read-only. The
 [compact userspace](docs/crypto-userspace.md) fits the existing ramdisk window.
-Mapped encrypted I/O, persistent filesystems, headless unlock/recovery and
-watchdog handoff into stage2 remain to qualify. Earlier driver entries below
-record their individual checkpoints.
+Stage82's fixture qualifies mapped encrypted I/O and encrypted bytes surviving a
+kernel reset, followed by original restoration and GrapheneOS B return; actual
+cold filesystem reopen remains stage83's pending trial. The
+[headless LUKS source](docs/headless-luks.md) and
+[watchdog owner/activation bridge](docs/mobile-watchdog.md) now have host/native
+qualification. Full configured Mobile boot, positive unlock and hardware
+watchdog transfer remain to prove. Earlier driver entries below are historical
+checkpoints.
 
 Recovery captures now keep the USB-Cereal attached. The owner corrected the
 earlier unplug requirement: several reboots before GrapheneOS returns are
@@ -268,9 +273,11 @@ Current encrypted-root preparation: the [paired UFS debug kernels](docs/ufs-kern
 pass native normalization/link and strict storage/watchdog/USB object audits.
 The [compact utilities](docs/ufs-debug-utils.md) relocate the three qualified
 UFS helpers alongside the crypto/SSH tools and pass native loader/entry checks.
-Both actual archives/images, the restore-only host route and a fresh full64MiB
-approval remain before physical filesystem testing. Stage81's RAM LUKS2/ext4
-transaction passed; its final GrapheneOS B check remains pending.
+Stage81's RAM transaction and GrapheneOS B return are closed. The
+[storage packet](docs/ufs-filesystem-host-packet.md) records stage82's completed
+fixture/restoration and stage83's pending cold-reopen interval. The
+[read-only stage2 kernel](docs/stage2-readonly-kernel.md) builds natively; full
+Mobile device/root execution remains separate.
 
 The [bounded ordinary-block policy](docs/ufs-block-policy.md) prepares the next
 source boundary after the raw UFS prefix experiment. It keeps the RAM handoff

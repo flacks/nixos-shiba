@@ -46,7 +46,9 @@ A fatal stage1 error stops its still-owned, unreaped bridge child with SIGSTOP
 before diagnostic output, and ensures PID1 parks even when output raises. This
 works after mount moves and retains descriptors without a
 close keepalive. An exited/unowned child PID is cleared before any later signal.
-The hardware watchdog remains responsible for recovery.
+The hardware watchdog remains responsible for recovery. After an admitted
+release, a later acknowledgement failure parks the client while the still-running
+nowayout timer expires; it cannot retain a descriptor already closed for release.
 
 Host tests execute the reconstructed Ruby, actual Nix module and actual C
 transport. Device/filesystem boundaries are modeled; Unix credentials, proc
@@ -54,7 +56,37 @@ identity, pidfd retirement and private-file writes use real host syscalls.
 They cover refusal, failure latching, wait hooks, generation compatibility,
 handoff ordering, bounded timing, malformed requests and unowned-file cleanup.
 
-Native MRuby compilation and native bridge qualification are pending. Hardware
-adoption/readback, switch-root, activation timing, systemd takeover and deliberate
-failure resets remain unproven. This source work makes no phone writes or boots
-and does not consume the separately frozen stage83 storage trial.
+Source `f96c7f9` is integrated and privately pushed after independent review.
+All21 prior package identities are unchanged. Thirty-six host checks pass. The
+realized source changes8 files and adds6, leaving817 other nodes unchanged.
+
+Native Pyrocene builds produced a72,024-byte AArch64 bridge, a72,608-byte
+transport model and168,089-byte base init. MRuby2.1.2 compiler/loader and the
+bridge/model derivations were reused after the final Ruby correction. All
+builds are terminal; source2 took3.12s and userspace2 took2.32s.
+
+Native probe4 passed six steps on private builder RAM: compile the actual owner
+plus ABI probe; refuse ordinary-PID adoption while preserving its Error reason;
+exercise real File/stat/realpath/monotonic/syswrite APIs and close-on-exec stdin
+descriptor duplication through an actual child/wait; refuse all three ordinary
+bridge entry modes; and run the real ARM Unix/proc/pidfd transport against
+private regular files. The transport forces the readiness publication boundary,
+spans a keepalive interval with invalid input and preserves occupied readiness.
+Six protected source/ELF/bytecode copies and exact receipts are under
+`~/Sources/linux/pixel8-shiba/artifacts/mobile-watchdog-20261102/`.
+Independent native assessment accepted these boundaries with no findings,
+receipt SHA256
+`96803a4dda129e6cb5aa6ccc95a8de238e81f01f8029330c83d5ed5b9ea05ca8`.
+
+Failed probes1–3 are preserved. They stopped at the ordinary-PID guard because
+MRuby2.1's bare `raise` creates an empty RuntimeError rather than rethrowing.
+Four explicit Error-object rethrows fix that compatibility gap. Native probe4
+uses the corrected realized source; earlier failures are not positive evidence.
+Source review also found and corrected partial readiness publication and fatal
+output preceding ownership stop; their reproductions remain in the evidence.
+
+The base init explicitly uses tasks=[]; it excludes generated Dropbear and a
+complete device/root configuration. The native probe does not execute PID1 init,
+open a watchdog, mount filesystems or use a phone. Hardware adoption/readback,
+switch-root, activation timing, systemd takeover and deliberate failure resets
+remain unproven. This slice does not consume the frozen stage83 storage trial.

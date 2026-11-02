@@ -56,7 +56,8 @@ The native preflight's informational dependency count used an older JSON field;
 the separate correction records the actual compiler eight/loader twelve inputs
 without rewriting the historical build receipt.
 
-Stage1/2 watchdog ownership, failure/recovery handling without a GUI, a real
-Mobile system/root and the Android/Linux allocation remain open. Do not use
-this source slice as an authorization or ready image for a phone boot. Stage83
-remains frozen, with its existing cold-reopen approval prompt pending.
+The separate [watchdog source layer](mobile-watchdog.md) now supplies cooperative
+stage1 ownership and a bounded activation bridge, with host/native ABI evidence.
+Real takeover/failure resets, positive SSH unlock, a complete Mobile system/root
+and Android/Linux allocation remain open. This source bundle is not a ready
+phone image. Stage83 retains its existing pending cold-reopen approval prompt.
