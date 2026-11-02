@@ -70,4 +70,6 @@ in {
   kernel-ufs-filesystem = ufsKernel "filesystem" ./pkgs/kernel/config-ufs-filesystem false;
   kernel-ufs-image-restore-config = ufsKernel "restore" ./pkgs/kernel/config-ufs-image-restore true;
   kernel-ufs-image-restore = ufsKernel "restore" ./pkgs/kernel/config-ufs-image-restore false;
+  kernel-stage2-readonly-config = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly true;
+  kernel-stage2-readonly = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
 }
