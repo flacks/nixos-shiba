@@ -47,6 +47,11 @@ let
       '';
     });
 in {
+  mobile-headless-source = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-headless";
+    src = inputs.mobile-nixos;
+    patches = [ ./patches/mobile-headless-luks.patch ];
+  };
   ufs-image-receiver = ufsImageReceiver;
   ufs-filesystem-worker = ufsFilesystemWorker;
   ufs-image-restore-worker = ufsImageRestoreWorker;

@@ -1,0 +1,280 @@
+--- a/boot/init/tasks/luks.rb
++++ b/boot/init/tasks/luks.rb
+@@ -24,6 +24,10 @@
+   end
+ 
+   def initialize(source, mapper, info)
++    if Configuration["luksPasswordInput"] == "ssh" &&
++       !(mapper.is_a?(String) && mapper.match(/\A[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\z/))
++      raise ArgumentError.new("Invalid SSH LUKS mapping name")
++    end
+     @source = source
+     @mapper = mapper
+ 
+@@ -71,12 +75,12 @@
+     if @provider
+       @provider["mounts"].each { |mount| add_dependency(:Mount, mount) }
+     end
+-    # Or else we can't get the passphrase!!
+-    # TODO: instead of depending on the Splash Task, depend on a new type of
+-    #       dependency describing a "user input", which would be provided on
+-    #       the "message bus"
+-    #       e.g. `add_dependency(:Ask, :passphrase, "Passphrase for #{mapper}")`
+-    add_dependency(:Task, Tasks::Splash.instance)
++    if Configuration["luksPasswordInput"] == "ssh"
++      add_dependency(:Task, Tasks::DropbearSSHD.instance)
++      add_dependency(:Task, Tasks::ProgressSocket.instance)
++    else
++      add_dependency(:Task, Tasks::Splash.instance)
++    end
+     self.class.register(@mapper, self)
+   end
+ 
+@@ -113,6 +117,11 @@
+       end
+     end
+ 
++    if Configuration["luksPasswordInput"] == "ssh"
++      wait_for_ssh_unlock()
++      return
++    end
++
+     TRIES.times do
+       passphrase = Progress.ask("Passphrase for #{mapper}")
+ 
+@@ -143,6 +152,39 @@
+     System.failure("CRYPTSETUP_FAILED_UNLOCK", "Failed to unlock", "Could not unlock #{source}.\n\nTried #{TRIES} times.", color: "000000", delay: 60)
+   end
+ 
++  def wait_for_ssh_unlock()
++    path = "/dev/mapper/#{mapper}"
++    if File.exist?(path) || File.symlink?(path)
++      raise System::CommandError.new("LUKS mapping already exists before SSH unlock")
++    end
++    directory = "/run/mobile-luks-unlock"
++    FileUtils.mkdir_p(directory)
++    File.chmod(0700, directory)
++    ready = File.join(directory, "#{mapper}.ready")
++    owned = false
++    begin
++      File.open(ready, File::WRONLY | File::CREAT | File::EXCL, 0600) do |file|
++        owned = true
++        unless file.write("ready\n") == 6
++          raise System::CommandError.new("Could not publish SSH unlock readiness")
++        end
++      end
++      Progress.update({label: "Connect with SSH and run /bin/mobile-luks-unlock #{mapper}."})
++      loop do
++        if File.exist?(path)
++          unless File.stat(path).blockdev?
++            raise System::CommandError.new("SSH unlock did not create a block mapping")
++          end
++          Progress.update({label: nil})
++          return
++        end
++        sleep(0.1)
++      end
++    ensure
++      File.delete(ready) if owned && File.exist?(ready)
++    end
++  end
++
+   def name()
+     "#{super}(#{source}, #{mapper})"
+   end
+--- a/boot/init/tasks/splash.rb
++++ b/boot/init/tasks/splash.rb
+@@ -1,11 +1,13 @@
+ # Adds a minimal set of files required for logging-in.
+ class Tasks::Splash < SingletonTask
+   def initialize()
++    return if Configuration["luksPasswordInput"] == "ssh"
+     add_dependency(:Target, :Graphics)
+     add_dependency(:Task, Tasks::ProgressSocket.instance)
+   end
+ 
+   def run()
++    return if Configuration["luksPasswordInput"] == "ssh"
+     args = []
+     if LOG_LEVEL ==  Logger::DEBUG
+       args << "--verbose"
+--- /dev/null
++++ b/boot/luks-unlock/command.rb
+@@ -0,0 +1,39 @@
++# No passphrase enters this process. cryptsetup owns the terminal interaction.
++module HeadlessLuksUnlock
++  def self.command(config, mapper, path: (ENV["PATH"] || ""), files: File)
++    ssh = config["ssh"]
++    unless config["luksPasswordInput"] == "ssh" && ssh.is_a?(Hash) && ssh["enabled"] == true
++      raise ArgumentError.new("SSH password input is not enabled")
++    end
++    unless mapper.is_a?(String) && mapper.match(/\A[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\z/)
++      raise ArgumentError.new("Invalid LUKS mapping name")
++    end
++    devices = config["luksDevices"]
++    info = devices[mapper] if devices.is_a?(Hash)
++    unless info.is_a?(Hash) && info["device"].is_a?(String) &&
++           info["device"].start_with?("/") && !info["device"].include?("\0")
++      raise ArgumentError.new("Unknown LUKS mapping or invalid configured source")
++    end
++    if (config["luksUnlockProviders"] || {})[mapper] && !info["fallbackToPassword"]
++      raise ArgumentError.new("Password recovery is disabled for this mapping")
++    end
++    mapping = "/dev/mapper/#{mapper}"
++    if files.exist?(mapping) || files.symlink?(mapping)
++      raise ArgumentError.new("LUKS mapping already exists")
++    end
++    ready = files.join("/run/mobile-luks-unlock", "#{mapper}.ready")
++    unless !files.symlink?(ready) && files.file?(ready) && files.read(ready) == "ready\n"
++      raise ArgumentError.new("LUKS task is not ready for password input")
++    end
++    executable = path.split(":").map { |dir| files.join(dir, "cryptsetup") }
++      .find { |candidate| candidate.start_with?("/") && !candidate.match(/[[:space:]]/) &&
++        files.file?(candidate) && files.stat(candidate).executable? }
++    raise ArgumentError.new("cryptsetup is unavailable") unless executable
++    args = [executable, "luksOpen", info["device"], mapper]
++    args << "--allow-discards" if info["allowDiscards"]
++    if info["bypassWorkqueues"]
++      args.concat ["--perf-no_read_workqueue", "--perf-no_write_workqueue"]
++    end
++    args
++  end
++end
+--- /dev/null
++++ b/boot/luks-unlock/default.nix
+@@ -0,0 +1,17 @@
++{ lib, stdenv, mruby }:
++
++stdenv.mkDerivation {
++  pname = "mobile-nixos-luks-unlock";
++  version = "0.1.0";
++  src = lib.cleanSource ./.;
++  nativeBuildInputs = [ mruby ];
++
++  buildPhase = ''
++    mrbc -g -o boot-luks-unlock.mrb \
++      ${../lib}/init/configuration.rb command.rb main.rb
++  '';
++
++  installPhase = ''
++    install -Dm644 boot-luks-unlock.mrb "$out/libexec/boot-luks-unlock.mrb"
++  '';
++}
+--- /dev/null
++++ b/boot/luks-unlock/main.rb
+@@ -0,0 +1,13 @@
++begin
++  unless ARGV.length == 1
++    raise ArgumentError.new("Usage: /bin/mobile-luks-unlock MAPPING")
++  end
++  unless $stdin.tty? && $stdout.tty? && $stderr.tty?
++    raise ArgumentError.new("An SSH terminal is required; connect with ssh -t")
++  end
++  # Multiple argv entries, resolved executable, no shell and no secret argument.
++  Kernel.exec(*HeadlessLuksUnlock.command(Configuration, ARGV.first))
++rescue ArgumentError => error
++  $stderr.puts("Unlock refused: #{error.message}")
++  exit(1)
++end
+--- a/boot/overlay/default.nix
++++ b/boot/overlay/default.nix
+@@ -18,6 +18,7 @@
+       inherit (final.mobile-nixos) script-loader;
+       boot-recovery-menu = callPackage ../recovery-menu {};
+       boot-error = callPackage ../error {};
++      boot-luks-unlock = callPackage ../luks-unlock {};
+       boot-splash = callPackage ../splash {};
+     };
+   };
+--- a/modules/initrd-boot-gui.nix
++++ b/modules/initrd-boot-gui.nix
+@@ -77,9 +77,11 @@
+         {
+           # When the Mobile NixOS stage-1 is in use, valid configurations are either:
+           #   - GUI enabled (luks or not, don't care).
++          #   - Authenticated SSH password input with GUI disabled.
+           #   - No LUKS.
+-          assertion = cfg.enable || (luks.devices == {} && !luks.forceLuksSupportInInitrd);
+-          message = "With the Mobile NixOS stage-1, the boot GUI needs to be enabled to use LUKS.";
++          assertion = cfg.enable || config.mobile.boot.stage-1.luks.passwordInput == "ssh"
++            || (luks.devices == {} && !luks.forceLuksSupportInInitrd);
++          message = "Mobile stage-1 LUKS requires the boot GUI or authenticated SSH password input.";
+         }
+       ];
+     }
+--- a/modules/luks.nix
++++ b/modules/luks.nix
+@@ -8,9 +8,22 @@
+ let
+   inherit (config.boot.initrd) luks;
+   providers = config.mobile.boot.stage-1.luks.unlockProviders;
++  passwordInput = config.mobile.boot.stage-1.luks.passwordInput;
++  ssh = config.mobile.boot.stage-1.ssh;
+ in
+ 
+ {
++  options.mobile.boot.stage-1.luks.passwordInput = lib.mkOption {
++    type = lib.types.enum [ "gui" "ssh" ];
++    default = "gui";
++    description = ''
++      Password input for stage-1 LUKS unlock. The ssh mode requires a key-only
++      stage-1 SSH listener and GUI disabled. Connect with ssh -t and run
++      /bin/mobile-luks-unlock MAPPING after the LUKS task reports readiness.
++      Cryptsetup prompts on that terminal; stage 1 does not read the password.
++      This does not supply watchdog ownership or standalone headless recovery.
++    '';
++  };
+   options.mobile.boot.stage-1.luks.unlockProviders = lib.mkOption {
+     default = { };
+     type = lib.types.attrsOf (
+@@ -51,13 +64,28 @@
+       assertions = lib.mapAttrsToList (name: _: {
+         assertion = builtins.hasAttr name luks.devices;
+         message = "LUKS unlock provider '${name}' has no boot.initrd.luks.devices entry.";
+-      }) providers;
++      }) providers ++ lib.optionals (passwordInput == "ssh") [
++        {
++          assertion = ssh.enable && ssh.authorizedKeys != [ ] && !ssh.allowUnauthenticated;
++          message = "SSH LUKS password input requires authenticated stage-1 SSH with authorizedKeys.";
++        }
++        {
++          assertion = !config.mobile.boot.stage-1.gui.enable;
++          message = "SSH LUKS password input requires the stage-1 GUI to be disabled.";
++        }
++        {
++          assertion = lib.all (name: builtins.match "[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}" name != null)
++            (builtins.attrNames luks.devices);
++          message = "SSH LUKS mapping names must be 1-128 safe ASCII characters starting with a letter or digit.";
++        }
++      ];
+     }
+     (lib.mkIf (luks.devices != { } || luks.forceLuksSupportInInitrd) {
+       mobile.boot.stage-1 = {
+         bootConfig = {
+           luksDevices = luks.devices;
+           luksUnlockProviders = providers;
++          luksPasswordInput = passwordInput;
+         };
+         kernel = {
+           modules = [ "dm_mod" ];
+@@ -83,5 +111,20 @@
+         ];
+       };
+     })
++    (lib.mkIf (passwordInput == "ssh") {
++      mobile.boot.stage-1.contents = [
++        {
++          object = "${pkgs.mobile-nixos.stage-1.boot-luks-unlock}/libexec/boot-luks-unlock.mrb";
++          symlink = "/applets/boot-luks-unlock.mrb";
++        }
++        {
++          object = pkgs.writeScript "mobile-luks-unlock" ''
++            #!/bin/sh
++            exec /loader /applets/boot-luks-unlock.mrb "$@"
++          '';
++          symlink = "/bin/mobile-luks-unlock";
++        }
++      ];
++    })
+   ];
+ }
