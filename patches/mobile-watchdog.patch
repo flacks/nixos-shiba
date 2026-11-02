@@ -51,8 +51,8 @@
 +    check_live
 +    @last_clock_ms = milliseconds
 +    @last_ping_ms = @last_clock_ms
-+  rescue Error
-+    raise
++  rescue Error => error
++    raise error
 +  rescue StandardError
 +    fail!("adoption-io")
 +  end
@@ -76,8 +76,8 @@
 +    after = check_live
 +    fail!("keepalive-readback") if after < 59 && after <= before
 +    @last_ping_ms = now
-+  rescue Error
-+    raise
++  rescue Error => error
++    raise error
 +  rescue StandardError
 +    fail!("keepalive-io")
 +  end
@@ -129,8 +129,8 @@
 +      end
 +      sleep(0.1)
 +    end
-+  rescue Error
-+    raise
++  rescue Error => error
++    raise error
 +  rescue StandardError
 +    fail!("bridge-io")
 +  end
@@ -141,8 +141,8 @@
 +      @bridge_pid = nil
 +      fail!("bridge-retired")
 +    end
-+  rescue Error
-+    raise
++  rescue Error => error
++    raise error
 +  rescue StandardError
 +    # An unowned/reaped PID must never become a later signal target.
 +    @bridge_pid = nil

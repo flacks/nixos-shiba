@@ -30,8 +30,8 @@ Configuration.data = { 'shibaWatchdog' => { 'enabled' => true } }
 refused=false
 begin
   ShibaWatchdog.start
-rescue ShibaWatchdog::Error
-  refused=true
+rescue ShibaWatchdog::Error => error
+  refused=error.message.include?('pid1')
 end
 expect(refused, 'non-PID1 watchdog adoption was accepted')
 puts 'PASS watchdog adoption refuses ordinary processes before filesystem access'
