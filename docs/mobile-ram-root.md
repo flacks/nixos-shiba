@@ -49,16 +49,19 @@ replay/hash/FIFO and timeout cases retire their children and delegated units.
 The sender's actual shell fragments run in these fixtures; SSH, cryptsetup
 and the root contents are modeled.
 
-These checks do not qualify the final stripped initrd utilities, Dropbear
-authentication, a complete LUKS/ext4 root, hardware watchdog transfer or a
-Mobile boot. Full-system kernel support and image sizing remain prerequisites:
+The [system profile](mobile-system-kernel.md) subsequently qualifies the actual
+stripped loader/BusyBox receiver cases, compiled kernel and fitting xz initrd.
+Dropbear authentication, a complete LUKS/ext4 root, watchdog transfer and a
+Mobile boot remain open. Sizing findings are now concrete:
 
-- SYSCTL is absent; normal systemd journal storage and PrivateTmp need it.
-- NETFILTER is absent while the evaluated firewall is enabled.
-- The kernel accepts gzip, not xz; the qualified ramdisk window is 15 MiB.
-- `/run` currently has a 25% tmpfs cap, below the proposed 3 GiB payload limit.
-  Measure the complete generated root, LUKS overhead and remaining RAM before
-  setting deployment limits.
+- The old minimal kernel lacked SYSCTL/NETFILTER; the system profile supplies
+  the needed facilities, IPv6 and xz decompression.
+- The actual gzip initrd is 16,763,419 bytes; xz reduces it to 12,601,776 bytes,
+  within the qualified 15 MiB window.
+- The complete plain root is 1,678,721,024 bytes, before LUKS overhead. The
+  current `/run` 25% limit is too small on the observed hardware memory budget.
+  Align that quota, the proposed 3 GiB maximum and filesystem free space before
+  preparing the encrypted boot trial.
 
 The raw ext4 producer is `config.mobile.outputs.generatedFilesystems.rootfs`.
 It must contain the system closure, Nix registration and watchdog marker.

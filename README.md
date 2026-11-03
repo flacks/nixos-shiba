@@ -23,11 +23,11 @@ watchdog transfer remain to prove. Earlier driver entries below are historical
 checkpoints.
 
 The [encrypted RAM-root delivery layer](docs/mobile-ram-root.md) now has host,
-module and native ARM/BusyBox checks. Full-system kernel support and measured
-initrd/root/RAM geometry are the next prerequisites for a Mobile boot.
+module and native ARM/BusyBox checks.
 The separate [system kernel profile](docs/mobile-system-kernel.md) supplies the
-configured boot-ID, IPv6 firewall, namespace and xz requirements; native Image
-and full-boot qualification remain open.
+configured boot-ID, IPv6 firewall, namespace and xz requirements. Its compiled
+Image and fitting xz initrd are qualified; the measured plain root needs RAM
+quota/headroom changes before encrypted-container and Mobile boot testing.
 
 Recovery captures now keep the USB-Cereal attached. The owner corrected the
 earlier unplug requirement: several reboots before GrapheneOS returns are

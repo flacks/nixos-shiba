@@ -76,9 +76,11 @@ an explicit LUKS dependency and mounted-generation validation. Its maintained
 suite also preserves the earlier module, USB and SSH controls. See the delivery
 notes for the actual ARM and BusyBox evidence and its limits.
 
-The next boot prerequisites are a full-system kernel and measured image/RAM
-geometry. The minimal kernel still lacks SYSCTL and NETFILTER support needed
-by the evaluated system. Build and inspect the complete generated ext4 root and
-initrd on the native builder, then qualify actual SSH unlock, systemd/OpenSSH,
-watchdog transfer and USB network takeover. No persistent phone write is part
-of this slice.
+The remaining boot prerequisites are RAM geometry and encrypted-container
+qualification. The [separate system profile](mobile-system-kernel.md) now qualifies
+the compiled kernel and xz initrd with the needed SYSCTL/firewall support.
+The complete generated plain ext4 root is measured, but exceeds the present
+tmpfs allowance before LUKS overhead. Align RAM limits and filesystem headroom,
+construct the complete encrypted container, then qualify actual SSH unlock,
+systemd/OpenSSH, watchdog transfer and USB network takeover. No persistent phone
+write is part of this slice.

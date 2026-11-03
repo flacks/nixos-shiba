@@ -20,8 +20,9 @@ The configured gzip initrd built as
 `6656lzwjyp3lyjnmi7d3f43ikfc82a7m-mobile-nixos-initrd-google-shiba`: 16,763,419
 bytes compressed, 48,569,344 bytes expanded. This exceeds the qualified 15 MiB
 ramdisk window. The new profile includes RD_XZ; the headless profile requests
-single-threaded xz with Mobile's CRC32 stream. Rebuild and measure that actual
-initrd before claiming a fit. Its complete root payload remains separate.
+single-threaded xz with Mobile's CRC32 stream. The actual native xz initrd is
+12,601,776 bytes and fits after page alignment. Its expanded archive exactly
+matches the inspected gzip archive. Its complete root payload remains separate.
 
 Native config-only normalization on Pyrocene retains all 152 requested settings,
 then leaves the result unchanged under olddefconfig. The committed normalized
@@ -33,7 +34,18 @@ lookups for the eight earlier drivers plus six firewall components.
 
 Evidence: `~/Sources/linux/pixel8-shiba/artifacts/mobile-system-kernel-20261103`.
 `system-capability-red-1.json` records the previous kernel's missing features;
-`native-normalization-1.json` records the exact new config. Source/config checks
-do not establish a compiled Image, xz fit, full system boot or hardware behavior.
-The next gates are independent source review, native Image/reference/adapter
-qualification, actual initrd/root sizing and an explicitly scoped RAM boot.
+`native-normalization-1.json` records the exact new config. Native artifact
+review accepts the compiled Image/reference and eight audited objects/commands:
+the Image is 9,497,088 bytes, effective footprint 9,895,936 bytes, SHA256
+`697407c602f39271d447c06f8e1616a1b859d235a0afc58c8272e17fd1738f60`.
+Genuine Kbuild metadata records 85 built-ins and all 14 native kmod checks pass.
+The actual stripped loader/BusyBox from the initrd passes six receiver cases.
+
+The complete generated plain ext4 root also built and passes read-only fsck;
+registration and the actual init/watchdog marker match their store artifacts.
+It is 1,678,721,024 bytes with 66,637,824 bytes free. Existing mainline UART
+shows about 6.1 GiB early available RAM, making `/run`'s 25% cap nearer 1.5 GiB.
+The plain root already exceeds that conservative allowance before LUKS overhead.
+Adjust the tmpfs/upload limits and filesystem headroom before constructing the
+encrypted container. No actual SSH authentication, DM unlock, watchdog transfer
+or Mobile hardware boot is established by these builder artifacts.
