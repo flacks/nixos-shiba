@@ -1,0 +1,305 @@
+--- a/boot/init/tasks/luks.rb
++++ b/boot/init/tasks/luks.rb
+@@ -30,6 +30,10 @@
+     end
+     @source = source
+     @mapper = mapper
++    if Configuration["ramRoot"] && Configuration["ramRoot"]["enabled"] && mapper == "mobile-root"
++      raise "Wrong RAM root source" unless source == Tasks::RamRootDelivery::SOURCE
++      add_dependency(:Task, Tasks::RamRootDelivery.instance)
++    end
+ 
+     # Current known and used keys
+     #    "device", # First param, source
+--- a/boot/init/tasks/switch_root.rb
++++ b/boot/init/tasks/switch_root.rb
+@@ -500,6 +500,9 @@
+       end
+     end
+ 
++    if Configuration["ramRoot"] && Configuration["ramRoot"]["enabled"]
++      Tasks::RamRootDelivery.instance.verify_generation(selected_generation)
++    end
+     init = File.join(selected_generation.path, "init")
+ 
+     # This is the traditional way we printed the init path.
+--- /dev/null
++++ b/modules/initrd-ram-root.nix
+@@ -0,0 +1,52 @@
++{ config, lib, ... }:
++let
++  cfg = config.mobile.boot.stage-1.ramRoot;
++  ssh = config.mobile.boot.stage-1.ssh;
++  devices = config.boot.initrd.luks.devices;
++in {
++  options.mobile.boot.stage-1.ramRoot = {
++    enable = lib.mkEnableOption "authenticated delivery of an encrypted RAM root before LUKS unlock";
++    maximumBytes = lib.mkOption {
++      type = lib.types.ints.between 4096 (3 * 1024 * 1024 * 1024);
++      default = 3 * 1024 * 1024 * 1024;
++      description = "Maximum uploaded container size; actual root closure and available RAM must be measured.";
++    };
++    deliverySeconds = lib.mkOption {
++      type = lib.types.ints.between 1 900;
++      default = 900;
++      description = "Finite wait for the complete authenticated payload receipt.";
++    };
++    hashSeconds = lib.mkOption {
++      type = lib.types.ints.between 1 120;
++      default = 120;
++      description = "Maximum lifetime of the owned ciphertext hash helper.";
++    };
++  };
++  config = lib.mkIf cfg.enable {
++    assertions = [
++      {
++        assertion = ssh.enable && ssh.authorizedKeys != [ ] && !ssh.allowUnauthenticated && ssh.retireWithCgroup;
++        message = "RAM root delivery requires authenticated SSH with owned session retirement.";
++      }
++      {
++        assertion = devices ? mobile-root && devices.mobile-root.device == "/run/shiba-ram-root/root.luks";
++        message = "RAM root delivery requires mobile-root LUKS from /run/shiba-ram-root/root.luks.";
++      }
++      {
++        assertion = config.fileSystems."/".device == "/dev/mapper/mobile-root";
++        message = "RAM root delivery requires / on the mobile-root LUKS mapper.";
++      }
++      {
++        assertion = config.mobile.boot.stage-1.stage == 1 && !config.mobile.boot.stage-1.standaloneRecovery;
++        message = "RAM root delivery is a stage-1 system boot, incompatible with standalone recovery.";
++      }
++    ];
++    mobile.boot.stage-1 = {
++      tasks = [ ./stage-1/tasks/ram-root-task.rb ];
++      bootConfig.ramRoot = {
++        enabled = true;
++        inherit (cfg) maximumBytes deliverySeconds hashSeconds;
++      };
++    };
++  };
++}
+--- a/modules/module-list.nix
++++ b/modules/module-list.nix
+@@ -33,6 +33,7 @@
+   ./initrd-kernel.nix
+   ./initrd-logs.nix
+   ./initrd-network.nix
++  ./initrd-ram-root.nix
+   ./initrd-shell.nix
+   ./initrd-shiba-watchdog.nix
+   ./initrd-ssh.nix
+--- /dev/null
++++ b/modules/stage-1/tasks/ram-root-task.rb
+@@ -0,0 +1,212 @@
++# Deliver one opaque encrypted root into RAM before its LUKS task may run.
++class Tasks::RamRootDelivery < SingletonTask
++  DIRECTORY = "/run/shiba-ram-root"
++  SOURCE = DIRECTORY + "/root.luks"
++  UPLOAD = DIRECTORY + "/payload.luks"
++  RECEIPT = DIRECTORY + "/complete.json"
++  HASH = DIRECTORY + "/hash"
++  attr_reader :generation
++
++  def initialize()
++    @policy = Configuration["ramRoot"]
++    @started = false
++    @worker = nil
++    add_dependency(:Target, :Environment)
++    add_dependency(:Mount, "/run")
++    add_dependency(:Mount, "/proc")
++    add_dependency(:Task, Tasks::DropbearSSHD.instance)
++    add_dependency(:Task, Tasks::ProgressSocket.instance)
++  end
++
++  def run()
++    raise "RAM root delivery requires PID1" unless Process.pid == 1
++    raise "RAM root delivery was already consumed" if @started
++    @started = true
++    validate_policy()
++    unless File.read("/proc/mounts").split("\n").any? { |line| line.split(" ")[1..2] == ["/run", "tmpfs"] }
++      raise "RAM root requires a mounted /run tmpfs"
++    end
++    @device = File.stat("/run").dev
++    # The minimal qualified kernel has no SYSCTL boot_id interface. Bind the
++    # protocol to this single delivery attempt using the checked kernel RNG.
++    File.open("/dev/urandom", File::RDONLY | File::NOFOLLOW) do |random|
++      stat = random.stat
++      raise "Invalid RAM root random source" unless stat.chardev? && stat.rdev == 0x109
++      bytes = random.read(32)
++      raise "Incomplete RAM root attempt nonce" unless bytes && bytes.bytesize == 32
++      @attempt_id = bytes.unpack("H*").first
++    end
++    # Exclusive directory creation rejects stale state and symlink aliases.
++    Dir.mkdir(DIRECTORY, 0700)
++    ready = { "protocol" => 1, "attemptId" => @attempt_id, "maximumBytes" => @policy["maximumBytes"],
++              "deliverySeconds" => @policy["deliverySeconds"], "uploadPath" => UPLOAD,
++              "receiptPath" => RECEIPT, "sourcePath" => SOURCE }
++    File.open(DIRECTORY + "/ready.json", File::WRONLY | File::CREAT | File::EXCL, 0400) do |file|
++      data = JSON.generate(ready)
++      raise "Cannot publish RAM root readiness" unless file.write(data) == data.bytesize
++    end
++    deadline = ShibaWatchdog.milliseconds + @policy["deliverySeconds"] * 1000
++    Progress.update({label: "Waiting for the encrypted RAM root over SSH."})
++    until File.exist?(RECEIPT) || File.symlink?(RECEIPT)
++      raise "RAM root delivery timed out" if ShibaWatchdog.milliseconds >= deadline
++      progress()
++    end
++    raise "RAM root delivery timed out" if ShibaWatchdog.milliseconds >= deadline
++    receipt = read_receipt()
++    raise "RAM root delivery timed out" if ShibaWatchdog.milliseconds >= deadline
++    upload_stat = File.lstat(UPLOAD)
++    check_file(upload_stat, receipt["bytes"])
++    File.open(UPLOAD, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |payload|
++      payload.close_on_exec = true
++      before = payload.stat
++      check_file(before, receipt["bytes"])
++      identity = file_identity(before)
++      raise "RAM root payload changed before open" unless identity == file_identity(upload_stat)
++      File.open(HASH, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0600) do |output|
++        output.close_on_exec = true
++        execute("sha256sum", [], @policy["hashSeconds"], payload, output)
++      end
++      check_file(File.lstat(HASH), 68, false)
++      unless File.read(HASH) == receipt["sha256"] + "  -\n"
++        raise "RAM root ciphertext hash mismatch"
++      end
++      unless file_identity(payload.stat) == identity && file_identity(File.lstat(UPLOAD)) == identity
++        raise "RAM root payload changed during verification"
++      end
++      raise "RAM root target already exists" if File.exist?(SOURCE) || File.symlink?(SOURCE)
++      # File.link is absent in this MRuby. ln -T without -f is an exclusive
++      # same-filesystem hardlink, including refusal of a target directory.
++      execute("ln", ["-T", UPLOAD, SOURCE], 5)
++      # Creating a hardlink changes ctime; dev/inode/size/mtime must stay fixed.
++      unless file_identity(File.lstat(SOURCE))[0..3] == identity[0..3] && payload.stat.nlink == 2
++        raise "RAM root publication identity mismatch"
++      end
++      File.delete(UPLOAD)
++      raise "RAM root publication has unexpected aliases" unless payload.stat.nlink == 1
++      check_file(File.lstat(SOURCE), receipt["bytes"])
++      @generation = receipt["generation"]
++    end
++    File.delete(HASH)
++    Progress.update({label: nil})
++  end
++
++  def validate_policy()
++    unless @policy.is_a?(Hash) && @policy["enabled"] == true &&
++        @policy["maximumBytes"].is_a?(Integer) && @policy["maximumBytes"] > 0 &&
++        @policy["maximumBytes"] <= 3 * 1024**3 &&
++        @policy["deliverySeconds"].is_a?(Integer) && @policy["deliverySeconds"] >= 1 && @policy["deliverySeconds"] <= 900 &&
++        @policy["hashSeconds"].is_a?(Integer) && @policy["hashSeconds"] >= 1 && @policy["hashSeconds"] <= 120
++      raise "Invalid RAM root policy"
++    end
++  end
++
++  def verify_generation(selected)
++    unless @generation && selected.path(nil, readlink: true) == @generation
++      raise "RAM root generation mismatch"
++    end
++    init = selected.mounted_path("init", readlink: true)
++    check_generation_file(init, true)
++    if ShibaWatchdog.enabled?
++      marker = selected.mounted_path("shiba-watchdog-handoff.json", readlink: true)
++      check_generation_file(marker, false)
++    end
++    true
++  end
++
++  def check_generation_file(path, executable)
++    unless path.is_a?(String) && path.match(%r{\A/mnt/nix/store/[0-9a-z]{32}-[^/]+/[^/]+\z})
++      raise "Invalid mounted RAM root generation path"
++    end
++    stat = File.lstat(path)
++    unless stat.file? && !stat.symlink? && stat.uid == 0 && (stat.mode & 0222) == 0 &&
++        (!executable || stat.executable?)
++      raise "Invalid mounted RAM root generation artifact"
++    end
++  end
++
++  def read_receipt()
++    before = File.lstat(RECEIPT)
++    check_file(before, before.size)
++    raise "RAM root receipt exceeds limit" unless before.size > 0 && before.size <= 2048
++    File.open(RECEIPT, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
++      stat = file.stat
++      check_file(stat, stat.size)
++      raise "RAM root receipt exceeds limit" unless stat.size > 0 && stat.size <= 2048
++      raise "RAM root receipt changed before open" unless file_identity(stat) == file_identity(before)
++      value = JSON.parse(file.read(2049))
++      unless value.is_a?(Hash) && value.keys.sort == ["protocol", "attemptId", "bytes", "sha256", "generation"].sort &&
++          value["protocol"] == 1 && value["attemptId"] == @attempt_id &&
++          value["bytes"].is_a?(Integer) && value["bytes"] > 0 &&
++          value["bytes"] <= @policy["maximumBytes"] && value["bytes"] % 4096 == 0 &&
++          value["sha256"].is_a?(String) && value["sha256"].match(/\A[0-9a-f]{64}\z/) &&
++          value["generation"].is_a?(String) && value["generation"].match(%r{\A/nix/store/[0-9a-z]{32}-nixos-system-[A-Za-z0-9+._-]+\z})
++        raise "Invalid RAM root completion receipt"
++      end
++      value
++    end
++  end
++
++  def check_file(stat, size, readonly = true)
++    unless stat.file? && !stat.symlink? && stat.uid == 0 && stat.dev == @device &&
++        stat.nlink == 1 && stat.size == size && (stat.mode & (readonly ? 0222 : 0022)) == 0
++      raise "Invalid RAM root file identity"
++    end
++  end
++
++  def file_identity(stat)
++    [stat.dev, stat.ino, stat.size, stat.mtime.to_f, stat.ctime.to_f]
++  end
++
++  def progress()
++    ShibaWatchdog.tick
++    Progress.send_state()
++    sleep(0.05)
++  end
++
++  # Only specific waits may reap this direct child. Clear ownership before
++  # any later operation so an exited/reused PID can never be signalled.
++  def wait_worker(deadline)
++    loop do
++      result = Process.wait(@worker, Process::WNOHANG)
++      if result
++        raise "Unexpected RAM root helper wait result" unless result == @worker
++        @worker = nil
++        # A signal death may report nil from success?. Reserve nil solely for
++        # a live helper whose deadline expired, never an already-reaped child.
++        success = $?.success? == true
++        return success && ShibaWatchdog.milliseconds < deadline
++      end
++      return nil if ShibaWatchdog.milliseconds >= deadline
++      progress()
++    end
++  end
++
++  def execute(name, arguments, seconds, input = nil, output = nil)
++    command = System.which(name)
++    unless command && command.start_with?("/") && !command.include?(" ") &&
++        File.file?(command) && File.stat(command).executable?
++      raise "RAM root helper could not be resolved"
++    end
++    if input && output
++      @worker = Kernel.spawn(command, *arguments, in: input.fileno, out: output.fileno)
++    else
++      @worker = Kernel.spawn(command, *arguments)
++    end
++    deadline = ShibaWatchdog.milliseconds + seconds * 1000
++    status = wait_worker(deadline)
++    raise "RAM root helper timed out" if status.nil? || ShibaWatchdog.milliseconds >= deadline
++    raise "RAM root helper failed" unless status
++  ensure
++    if @worker
++      # Still our unreaped direct child; no global reaper or yield intervenes.
++      result = Process.wait(@worker, Process::WNOHANG)
++      if result
++        @worker = nil
++      else
++        Process.kill(9, @worker)
++        status = wait_worker(ShibaWatchdog.milliseconds + 5000)
++        raise "RAM root helper did not retire" if status.nil?
++      end
++    end
++  end
++end

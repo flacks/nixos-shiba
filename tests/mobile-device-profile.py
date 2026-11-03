@@ -55,6 +55,11 @@ def main():
                 path.chmod(path.stat().st_mode | 0o200)
     patch = repo / 'patches/mobile-device-controls.patch'
     run('reconstruction', ['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(patch)], cwd=source)
+    ram_patch = repo / 'patches/mobile-ram-root.patch'
+    patches = [patch]
+    if ram_patch.is_file():
+        run('ram-reconstruction', ['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(ram_patch)], cwd=source)
+        patches.append(ram_patch)
     run('gadget', [RUBY, '--disable-gems', str(repo / 'tests/mobile-device-gadget.rb'), str(source)])
     old_events = run('legacy-gadget-base', [RUBY, '--disable-gems', str(repo / 'tests/mobile-device-gadget.rb'), str(BASE), 'legacy'])
     new_events = run('legacy-gadget-candidate', [RUBY, '--disable-gems', str(repo / 'tests/mobile-device-gadget.rb'), str(source), 'legacy'])
@@ -91,7 +96,8 @@ def main():
           new = import {repo}/packages.nix {{ inherit inputs; }};
           ids = p: builtins.mapAttrs (_: v: {{ drv=v.drvPath; out=v.outPath; }}) p;
       in {{ old=ids old; new=ids new; }}''')
-    assert set(packages['new']) - set(packages['old']) == {'mobile-device-source'}
+    additions = {'mobile-device-source'} | ({'mobile-ram-root-source'} if ram_patch.is_file() else set())
+    assert set(packages['new']) - set(packages['old']) == additions
     assert all(packages['new'][name] == value for name, value in packages['old'].items()), 'Existing package derivations changed'
     products = evaluate('full-products', f'''
       let e = import {repo}/nix/evaluate-shiba.nix {{
@@ -117,10 +123,42 @@ def main():
     assert products['cgroup']['fsType'] == 'cgroup2'
     assert products['bootConfig']['ssh']['retireWithCgroup'] is True
     assert products['root']['device'] == '/dev/mapper/mobile-root'
+    if ram_patch.is_file():
+        modes = ['valid', 'generation', 'no-sysctl', 'wrong-attempt', 'bad-hash', 'oversize', 'writable',
+                 'foreign-owner', 'existing-target', 'large-receipt', 'delivery-timeout', 'hash-failed',
+                 'hash-timeout', 'symlink', 'receipt-fifo', 'payload-fifo', 'late-receipt']
+        for mode in modes:
+            run('ram-' + mode, [RUBY, str(repo / 'tests/mobile-ram-root.rb'), str(source), mode])
+        run('ram-uploader', ['python3', '-B', str(repo / 'tests/mobile-ram-root-upload.py')])
+        run('ram-helper-deadline', [RUBY, str(repo / 'tests/mobile-ram-root-deadline.rb'),
+                                    str(source / 'modules/stage-1/tasks/ram-root-task.rb')])
+        def ram_module(name, configuration='{ }'):
+            return evaluate('ram-module-' + name, f'''
+              import {repo}/tests/mobile-ram-root.nix {{
+                inputs=(builtins.getFlake "{CANONICAL}").inputs;
+                repository={repo}; mobileSource={source}; dtb={args.dtb.resolve()};
+                authorizedKey={args.authorized_key.resolve()}; includeProducts=false;
+                configuration={configuration}; }}''')
+        valid = ram_module('valid')
+        assert valid['enabled'] and valid['policy']['enabled'] and not valid['failures']
+        assert valid['source'] == '/run/shiba-ram-root/root.luks'
+        legacy = ram_module('disabled', '({ lib, ... }: { mobile.boot.stage-1.ramRoot.enable = lib.mkForce false; })')
+        assert not legacy['enabled'] and legacy['policy'] is None and not legacy['failures']
+        controls = {
+            'unauthenticated': ('mobile.boot.stage-1.ssh = { authorizedKeys = lib.mkForce [ ]; allowUnauthenticated = lib.mkForce true; };', 'authenticated SSH'),
+            'unowned-session': ('mobile.boot.stage-1.ssh.retireWithCgroup = lib.mkForce false;', 'owned session retirement'),
+            'wrong-source': ('boot.initrd.luks.devices.mobile-root.device = lib.mkForce "/wrong";', 'LUKS from /run/shiba-ram-root'),
+            'wrong-root': ('fileSystems."/".device = lib.mkForce "/dev/mapper/other";', '/ on the mobile-root'),
+            'wrong-stage': ('mobile.boot.stage-1.stage = lib.mkForce 0;', 'stage-1 system boot'),
+        }
+        for name, (settings, message) in controls.items():
+            result = ram_module(name, '({ lib, ... }: { ' + settings + ' })')
+            assert any(message in failure for failure in result['failures']), (name, result['failures'])
     summary = dict(accepted=True, patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(),
+                   patch_layers={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in patches},
                    cases=len(records), preserved_packages=len(packages['old']),
                    products=products, native_realizations=0, phone_mutations=0,
-                   limitations='Source/module/evaluator proof only; RAM payload delivery, actual cgroup runtime, full image/root and hardware handoff still need qualification.')
+                   limitations='Host source/module/evaluator proof only; native/BusyBox and actual SSH/LUKS/full image/root/hardware qualification are separate. Full OS SYSCTL/NETFILTER and sizing prerequisites remain open.')
     (evidence / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps({k: summary[k] for k in ['accepted', 'cases', 'preserved_packages', 'native_realizations', 'phone_mutations']}))
 

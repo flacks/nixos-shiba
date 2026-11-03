@@ -22,6 +22,10 @@ qualification. Full configured Mobile boot, positive unlock and hardware
 watchdog transfer remain to prove. Earlier driver entries below are historical
 checkpoints.
 
+The [encrypted RAM-root delivery layer](docs/mobile-ram-root.md) now has host,
+module and native ARM/BusyBox checks. Full-system kernel support and measured
+initrd/root/RAM geometry are the next prerequisites for a Mobile boot.
+
 Recovery captures now keep the USB-Cereal attached. The owner corrected the
 earlier unplug requirement: several reboots before GrapheneOS returns are
 expected regardless of jig presence. Historical detach instructions describe

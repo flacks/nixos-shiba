@@ -4,6 +4,7 @@
     gui.enable = false;
     luks.passwordInput = "ssh";
     shibaWatchdog.enable = true;
+    ramRoot.enable = true;
     networking = {
       enable = true;
       interface = "usb0";
@@ -24,7 +25,7 @@
     initrd.luks = {
       cryptoModules = [ ];
       devices.mobile-root = {
-        device = "/run/initramfs/mobile-root.luks";
+        device = "/run/shiba-ram-root/root.luks";
       };
     };
   };

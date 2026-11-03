@@ -12,12 +12,13 @@ Its Android boot header/offsets come from the unpacked, working Shiba image.
 Generic Android flash-all scripts are not this port's deployment mechanism.
 
 The profile requests an ext4 root on `/dev/mapper/mobile-root`, backed by the
-LUKS file `/run/initramfs/mobile-root.luks`. Automatic partition growth, root
+LUKS file `/run/shiba-ram-root/root.luks`. Automatic partition growth, root
 resize and swap are disabled. Stage 1 accepts authorized keys for SSH password
 entry; stage 2 uses key-only OpenSSH and one networkd owner for the same USB link.
-**The RAM payload preparation/delivery task is not implemented yet.** This
-profile currently defines and evaluates the boot contract; it is not a complete
-bootable installation or an instruction to format any phone partition.
+The [RAM delivery task and host uploader](mobile-ram-root.md) now implement the
+delivery dependency before unlock. Full image preparation, sizing and hardware
+boot remain unqualified. This profile is not an instruction to format a phone
+partition.
 
 ## Module compatibility and SSH ownership
 
@@ -70,11 +71,14 @@ cannot move its baseline to the candidate itself.
 The source/native boundary tests do not prove a complete Mobile boot, actual
 Dropbear authentication, watchdog adoption/handoff or stage-2 network takeover.
 
-The next boot prerequisite is a bounded cooperative RAM delivery task: private
-staging on the mounted `/run`, boot-bound size/hash/generation receipt, explicit
-dependency before LUKS unlock, and exact mounted-generation validation. The
-container must hold the complete generated root closure and registration, not
-just an empty encrypted filesystem. Measure that closure before fixing geometry.
-Then build and inspect the real initrd/root on the native builder, verify boot
-image layout and size, and test SSH unlock through actual systemd/OpenSSH with
-the existing watchdog handoff. No persistent phone write is part of this slice.
+The delivery layer adds a private attempt nonce, size/hash/generation receipt,
+an explicit LUKS dependency and mounted-generation validation. Its maintained
+suite also preserves the earlier module, USB and SSH controls. See the delivery
+notes for the actual ARM and BusyBox evidence and its limits.
+
+The next boot prerequisites are a full-system kernel and measured image/RAM
+geometry. The minimal kernel still lacks SYSCTL and NETFILTER support needed
+by the evaluated system. Build and inspect the complete generated ext4 root and
+initrd on the native builder, then qualify actual SSH unlock, systemd/OpenSSH,
+watchdog transfer and USB network takeover. No persistent phone write is part
+of this slice.

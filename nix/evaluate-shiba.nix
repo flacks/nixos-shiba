@@ -2,7 +2,7 @@
 assert authorizedKeys != [ ];
 let
   packages = import ../packages.nix { inherit inputs; };
-  source = if mobileSource == null then packages.mobile-device-source else mobileSource;
+  source = if mobileSource == null then packages.mobile-ram-root-source else mobileSource;
   pkgs = import inputs.nixpkgs { system = "aarch64-linux"; };
 in (import (source + "/lib/release-tools.nix") { inherit pkgs; }).evalWith {
   device = ../devices/google-shiba;
