@@ -71,7 +71,15 @@
       matchConfig.Name = "usb0";
       address = [ "172.16.88.2/30" ];
       linkConfig.RequiredForOnline = "no";
-      networkConfig = { DHCP = "no"; LinkLocalAddressing = "no"; IPv6AcceptRA = false; };
+      networkConfig = {
+        DHCP = "no";
+        LinkLocalAddressing = "no";
+        IPv6AcceptRA = false;
+        # This fixed USB management link needs no discovery. LLDP reception
+        # defaults on in networkd and requires AF_PACKET, absent in this kernel.
+        LLDP = false;
+        EmitLLDP = false;
+      };
     };
   };
   services.openssh = {
