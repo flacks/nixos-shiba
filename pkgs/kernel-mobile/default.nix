@@ -7,23 +7,32 @@
   randstructSeed ? "",
   kernelPatches ? [ ],
   features ? { },
+  profile ? "stage2-readonly",
 }:
 
 assert lib.assertMsg (randstructSeed == "") "The fixed Shiba kernel profile does not implement a randstruct seed override.";
 assert lib.assertMsg (kernelPatches == [ ]) "Apply Shiba kernel patches through the reviewed kernel source/profile, not the package interface.";
 assert lib.assertMsg (features == { }) "The fixed Shiba kernel profile does not implement additional NixOS feature requests.";
+assert lib.assertMsg (builtins.elem profile [ "stage2-readonly" "system-readonly" ]) "Unknown fixed Shiba Mobile kernel profile.";
 
 let
-  moduleVersion = "7.3.0-rc7-shiba-stage2-ro1";
+  selected = if profile == "system-readonly" then import ../kernel-system/profile.nix else {
+    moduleVersion = "7.3.0-rc7-shiba-stage2-ro1";
+    referencePname = "pixel8-kernel-stage2-reference";
+    mobilePname = "pixel8-kernel-stage2-mobile";
+    normalizedConfig = ./normalized.config;
+    builtinValidator = ./check-builtins.py;
+  };
+  inherit (selected) moduleVersion;
   # stdenv otherwise embeds $out/lib into the vDSO's shared ELF. Keep a
   # separately qualified reference and adapter independent of output naming.
   referenceKernel = kernel.overrideAttrs {
-    pname = "pixel8-kernel-stage2-reference";
+    pname = selected.referencePname;
     NIX_NO_SELF_RPATH = "1";
     NIX_OUTPATH_USED_AS_RANDOM_SEED = "${kernel}";
   };
 in referenceKernel.overrideAttrs (old: {
-  pname = "pixel8-kernel-stage2-mobile";
+  pname = selected.mobilePname;
   postInstall = (old.postInstall or "") + ''
     # Keep genuine Kbuild metadata even with CONFIG_MODULES=n. Module lookup
     # must distinguish built-in drivers from absent drivers in both stages.
@@ -35,14 +44,14 @@ in referenceKernel.overrideAttrs (old: {
     # There can be no loadable-module ordering with CONFIG_MODULES=n.
     touch "$out/lib/modules/${moduleVersion}/modules.order"
     ${kmod}/bin/depmod -b "$out" -a ${moduleVersion}
-    ${python3}/bin/python3 ${./check-builtins.py} \
+    ${python3}/bin/python3 ${selected.builtinValidator} \
       --kernel "$out" --baseline ${referenceKernel} --kmod ${kmod}/bin/modprobe \
-      --expected-config ${./normalized.config}
+      --expected-config ${selected.normalizedConfig}
   '';
   passthru = (old.passthru or { }) // {
     inherit features;
-    config = import ./config.nix { inherit lib; };
-    configfile = ./normalized.config;
+    config = import ./config.nix { inherit lib; configFile = selected.normalizedConfig; };
+    configfile = selected.normalizedConfig;
     nixosModule = ./nixos.nix;
     shibaMobileKernelInterface = true;
     shibaReferenceKernel = referenceKernel;

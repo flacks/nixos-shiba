@@ -1,8 +1,8 @@
-{ lib }:
+{ lib, configFile ? ./normalized.config }:
 let
   # The qualified normalized config is checked against the actual build before
   # output admission. Reading a source file avoids kernel realization by IFD.
-  lines = lib.splitString "\n" (builtins.readFile ./normalized.config);
+  lines = lib.splitString "\n" (builtins.readFile configFile);
   parse = line:
     let
       set = builtins.match "(CONFIG_[A-Za-z0-9_]+)=(.*)" line;

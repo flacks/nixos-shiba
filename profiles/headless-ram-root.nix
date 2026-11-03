@@ -5,6 +5,8 @@
     luks.passwordInput = "ssh";
     shibaWatchdog.enable = true;
     ramRoot.enable = true;
+    compression = "xz";
+    xzThreads = 1;
     networking = {
       enable = true;
       interface = "usb0";

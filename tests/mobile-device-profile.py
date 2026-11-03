@@ -97,6 +97,7 @@ def main():
           ids = p: builtins.mapAttrs (_: v: {{ drv=v.drvPath; out=v.outPath; }}) p;
       in {{ old=ids old; new=ids new; }}''')
     additions = {'mobile-device-source'} | ({'mobile-ram-root-source'} if ram_patch.is_file() else set())
+    additions |= {'kernel-system-config', 'kernel-system-mobile'}
     assert set(packages['new']) - set(packages['old']) == additions
     assert all(packages['new'][name] == value for name, value in packages['old'].items()), 'Existing package derivations changed'
     products = evaluate('full-products', f'''
@@ -118,7 +119,7 @@ def main():
         initrdFile=c.mobile.outputs.initrd;
       }}''')
     assert not products['failures'] and products['requirements'] > 0
-    assert products['kernel'] == products['stage1Kernel'] == packages['old']['kernel-stage2-mobile']['drv']
+    assert products['kernel'] == products['stage1Kernel'] == packages['new']['kernel-system-mobile']['drv']
     assert all(products[x]['system'] == 'aarch64-linux' for x in ['initrd', 'system'])
     assert products['cgroup']['fsType'] == 'cgroup2'
     assert products['bootConfig']['ssh']['retireWithCgroup'] is True

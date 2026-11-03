@@ -11,7 +11,7 @@ in (import (source + "/lib/release-tools.nix") { inherit pkgs; }).evalWith {
       _module.args = {
         shibaAuthorizedKeys = authorizedKeys;
         shibaDtb = dtb;
-        shibaKernel = packages.kernel-stage2-mobile;
+        shibaKernel = packages.kernel-system-mobile;
       };
       nixpkgs.overlays = [ (import ./kernel-ccache-overlay.nix { }) ];
     }

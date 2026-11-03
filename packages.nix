@@ -53,7 +53,7 @@ let
   ufsKernel = profile: configFile: configOnly:
     (watchdogKernel configFile configOnly).overrideAttrs (old: {
       postConfigure = (old.postConfigure or "") + ''
-        python3 ${./pkgs/kernel/verify-ufs-profile.py} ${profile} .config
+        python3 ${if profile == "system-readonly" then "${./pkgs/kernel-system/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py}" else ./pkgs/kernel/verify-ufs-profile.py} ${profile} .config
       '';
       makeFlags = (old.makeFlags or [ ]) ++ pkgs.lib.optionals (!configOnly)
         (map (stem: "CFLAGS_${builtins.baseNameOf stem}.o=-Werror") ufsAuditObjects);
@@ -67,6 +67,7 @@ let
       '';
     });
   stage2ReadonlyKernel = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
+  systemReadonlyKernel = ufsKernel "system-readonly" ./pkgs/kernel-system/config false;
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = mobileWatchdogSource;
@@ -105,6 +106,14 @@ in {
   kernel-stage2-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = stage2ReadonlyKernel;
     # These are override controls, not injectable packages/registries.
+    kernelPatches = [ ];
+    features = { };
+    randstructSeed = "";
+  };
+  kernel-system-config = ufsKernel "system-readonly" ./pkgs/kernel-system/config true;
+  kernel-system-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
+    kernel = systemReadonlyKernel;
+    profile = "system-readonly";
     kernelPatches = [ ];
     features = { };
     randstructSeed = "";
