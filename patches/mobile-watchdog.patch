@@ -4,7 +4,7 @@
      })
  
      value = loop do
-+      ShibaWatchdog.tick
++      ::ShibaWatchdog.tick
        # Keep progress state updated for processes attaching late.
        send_state()
        value =
@@ -207,7 +207,7 @@
      pretty_command = prettify_command(*args)
      $logger.debug(" $ #{pretty_command}")
 -    unless system(*args)
-+    success = if ShibaWatchdog.enabled?
++    success = if ::ShibaWatchdog.enabled?
 +      wait_for_child(Kernel.spawn(*args))
 +      $?.success?
 +    else
@@ -226,9 +226,9 @@
 +
 +  # PID1 must keep making progress while a synchronous child is alive.
 +  def self.wait_for_child(pid)
-+    return Process.wait(pid) unless ShibaWatchdog.enabled?
++    return Process.wait(pid) unless ::ShibaWatchdog.enabled?
 +    loop do
-+      ShibaWatchdog.tick
++      ::ShibaWatchdog.tick
 +      result = Process.wait(pid, Process::WNOHANG)
 +      return result if result
 +      sleep(0.1)
@@ -248,7 +248,7 @@
      ret = nil
  
      loop do
-+      ShibaWatchdog.tick
++      ::ShibaWatchdog.tick
        # Update progress
        Progress.send_state()
        # Look at the status
@@ -256,8 +256,8 @@
    end
  
    def self.failure(code, title, message="(No details given)", color: "000000", delay: Configuration["boot"]["fail"]["delay"], status: 111)
-+    if ShibaWatchdog.enabled?
-+      ShibaWatchdog.fail_stop do
++    if ::ShibaWatchdog.enabled?
++      ::ShibaWatchdog.fail_stop do
 +        $logger.fatal("#{code}: #{title}")
 +        $logger.fatal(message)
 +        _flush_outputs()
@@ -272,7 +272,7 @@
      hung_tasks_timer = Time.now
  
      until @tasks.all?(&:ran) do
-+      ShibaWatchdog.tick
++      ::ShibaWatchdog.tick
        $logger.debug("=== Tasks resolution loop start ===")
        ran_one = false
        todo = @tasks
@@ -280,7 +280,7 @@
        Progress.update({recovery: Hal::Recovery.wants_recovery?})
  
        todo.each do |task|
-+          ShibaWatchdog.tick
++          ::ShibaWatchdog.tick
            if task._try_run_task then
              ran_one = true
              $logger.debug("#{task} ran.")
@@ -290,7 +290,7 @@
        end
        Progress.update({label: "Connect with SSH and run /bin/mobile-luks-unlock #{mapper}."})
        loop do
-+        ShibaWatchdog.tick
++        ::ShibaWatchdog.tick
          if File.exist?(path)
            unless File.stat(path).blockdev?
              raise System::CommandError.new("SSH unlock did not create a block mapping")
@@ -319,9 +319,9 @@
      log("")
  
      record_boot_attempt()
-+    if ShibaWatchdog.enabled?
++    if ::ShibaWatchdog.enabled?
 +      raise "Shiba watchdog handoff does not support kexec" if will_kexec?
-+      ShibaWatchdog.prepare(generation_file("shiba-watchdog-handoff.json"), SYSTEM_MOUNT_POINT)
++      ::ShibaWatchdog.prepare(generation_file("shiba-watchdog-handoff.json"), SYSTEM_MOUNT_POINT)
 +    end
      kexec_in_generation(selected_generation) if will_kexec?
  

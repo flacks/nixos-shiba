@@ -28,6 +28,10 @@ module Progress
 end
 source=ARGV.fetch(0)
 load File.join(source,'boot/init/lib/task.rb')
+# Match startup: the real task namespace exists before the scheduler ticks.
+watchdog_file=File.join(source,'boot/init/tasks/shiba_watchdog.rb')
+expect(File.file?(watchdog_file),'early watchdog adoption task missing')
+load watchdog_file
 class WaitingTask < Task
   def initialize; @tries=0; end
   def dependencies_fulfilled?; @tries+=1; @tries>=3; end
@@ -106,8 +110,6 @@ class TargetBoundary
 end
 Targets=Hash.new { |hash,key| hash[key]=TargetBoundary.new }
 Tasks.send(:remove_const,:UDev)
-watchdog_file=File.join(source,'boot/init/tasks/shiba_watchdog.rb')
-expect(File.file?(watchdog_file),'early watchdog adoption task missing')
 load watchdog_file
 load File.join(source,'boot/init/tasks/udev.rb')
 watchdog=Tasks::ShibaWatchdog.instance

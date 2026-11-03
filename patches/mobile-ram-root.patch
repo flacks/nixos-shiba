@@ -138,15 +138,15 @@
 +      data = JSON.generate(ready)
 +      raise "Cannot publish RAM root readiness" unless file.write(data) == data.bytesize
 +    end
-+    deadline = ShibaWatchdog.milliseconds + @policy["deliverySeconds"] * 1000
++    deadline = ::ShibaWatchdog.milliseconds + @policy["deliverySeconds"] * 1000
 +    Progress.update({label: "Waiting for the encrypted RAM root over SSH."})
 +    until File.exist?(RECEIPT) || File.symlink?(RECEIPT)
-+      raise "RAM root delivery timed out" if ShibaWatchdog.milliseconds >= deadline
++      raise "RAM root delivery timed out" if ::ShibaWatchdog.milliseconds >= deadline
 +      progress()
 +    end
-+    raise "RAM root delivery timed out" if ShibaWatchdog.milliseconds >= deadline
++    raise "RAM root delivery timed out" if ::ShibaWatchdog.milliseconds >= deadline
 +    receipt = read_receipt()
-+    raise "RAM root delivery timed out" if ShibaWatchdog.milliseconds >= deadline
++    raise "RAM root delivery timed out" if ::ShibaWatchdog.milliseconds >= deadline
 +    upload_stat = File.lstat(UPLOAD)
 +    check_file(upload_stat, receipt["bytes"])
 +    File.open(UPLOAD, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |payload|
@@ -199,7 +199,7 @@
 +    end
 +    init = selected.mounted_path("init", readlink: true)
 +    check_generation_file(init, true)
-+    if ShibaWatchdog.enabled?
++    if ::ShibaWatchdog.enabled?
 +      marker = selected.mounted_path("shiba-watchdog-handoff.json", readlink: true)
 +      check_generation_file(marker, false)
 +    end
@@ -251,7 +251,7 @@
 +  end
 +
 +  def progress()
-+    ShibaWatchdog.tick
++    ::ShibaWatchdog.tick
 +    Progress.send_state()
 +    sleep(0.05)
 +  end
@@ -267,9 +267,9 @@
 +        # A signal death may report nil from success?. Reserve nil solely for
 +        # a live helper whose deadline expired, never an already-reaped child.
 +        success = $?.success? == true
-+        return success && ShibaWatchdog.milliseconds < deadline
++        return success && ::ShibaWatchdog.milliseconds < deadline
 +      end
-+      return nil if ShibaWatchdog.milliseconds >= deadline
++      return nil if ::ShibaWatchdog.milliseconds >= deadline
 +      progress()
 +    end
 +  end
@@ -285,9 +285,9 @@
 +    else
 +      @worker = Kernel.spawn(command, *arguments)
 +    end
-+    deadline = ShibaWatchdog.milliseconds + seconds * 1000
++    deadline = ::ShibaWatchdog.milliseconds + seconds * 1000
 +    status = wait_worker(deadline)
-+    raise "RAM root helper timed out" if status.nil? || ShibaWatchdog.milliseconds >= deadline
++    raise "RAM root helper timed out" if status.nil? || ::ShibaWatchdog.milliseconds >= deadline
 +    raise "RAM root helper failed" unless status
 +  ensure
 +    if @worker
@@ -297,7 +297,7 @@
 +        @worker = nil
 +      else
 +        Process.kill(9, @worker)
-+        status = wait_worker(ShibaWatchdog.milliseconds + 5000)
++        status = wait_worker(::ShibaWatchdog.milliseconds + 5000)
 +        raise "RAM root helper did not retire" if status.nil?
 +      end
 +    end

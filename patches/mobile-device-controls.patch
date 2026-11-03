@@ -322,9 +322,9 @@
 +    if Tasks.constants.include?(:DropbearSSHD)
 +      Tasks::DropbearSSHD.instance.teardown()
 +    end
-     if ShibaWatchdog.enabled?
+     if ::ShibaWatchdog.enabled?
        raise "Shiba watchdog handoff does not support kexec" if will_kexec?
-       ShibaWatchdog.prepare(generation_file("shiba-watchdog-handoff.json"), SYSTEM_MOUNT_POINT)
+       ::ShibaWatchdog.prepare(generation_file("shiba-watchdog-handoff.json"), SYSTEM_MOUNT_POINT)
 --- /dev/null
 +++ b/modules/stage-1/tasks/dropbear-sshd-task.rb
 @@ -0,0 +1,156 @@
@@ -362,7 +362,7 @@
 +    System.run("/stage1-sshd")
 +    # fopen creates the pathname before fprintf publishes the complete PID.
 +    # Wait for its newline as well as existence without launching a second time.
-+    deadline = ShibaWatchdog.milliseconds + 5000
++    deadline = ::ShibaWatchdog.milliseconds + 5000
 +    text = nil
 +    loop do
 +      if File.exist?(PID_FILE)
@@ -377,8 +377,8 @@
 +          raise "Invalid stage1 SSH child PID"
 +        end
 +      end
-+      raise "Stage1 SSH pidfile was not completed" if ShibaWatchdog.milliseconds >= deadline
-+      ShibaWatchdog.tick
++      raise "Stage1 SSH pidfile was not completed" if ::ShibaWatchdog.milliseconds >= deadline
++      ::ShibaWatchdog.tick
 +      sleep(0.05)
 +    end
 +    @pid = text.to_i
@@ -431,11 +431,11 @@
 +  end
 +
 +  def wait_exit(milliseconds)
-+    deadline = ShibaWatchdog.milliseconds + milliseconds
++    deadline = ::ShibaWatchdog.milliseconds + milliseconds
 +    loop do
 +      return true if @retired || reaped?()
-+      return false if ShibaWatchdog.milliseconds >= deadline
-+      ShibaWatchdog.tick
++      return false if ::ShibaWatchdog.milliseconds >= deadline
++      ::ShibaWatchdog.tick
 +      sleep(0.05)
 +    end
 +  end
@@ -468,7 +468,7 @@
 +    # a process-group signal, cgroup.kill also covers setsid session children,
 +    # background descendants and concurrent forks. PID1 remains outside it.
 +    File.write(SCOPE + "/cgroup.kill", "1\n")
-+    deadline = ShibaWatchdog.milliseconds + 5000
++    deadline = ::ShibaWatchdog.milliseconds + 5000
 +    loop do
 +      reaped?() unless @retired
 +      events = File.read(SCOPE + "/cgroup.events")
@@ -476,8 +476,8 @@
 +        raise "Invalid stage1 SSH process scope state"
 +      end
 +      break if @retired && events.match(/(?:\A|\n)populated 0\n/)
-+      raise "Stage1 SSH process scope did not retire" if ShibaWatchdog.milliseconds >= deadline
-+      ShibaWatchdog.tick
++      raise "Stage1 SSH process scope did not retire" if ::ShibaWatchdog.milliseconds >= deadline
++      ::ShibaWatchdog.tick
 +      sleep(0.05)
 +    end
 +    Dir.rmdir(SCOPE)
