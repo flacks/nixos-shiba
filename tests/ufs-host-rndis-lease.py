@@ -2,6 +2,7 @@
 from pathlib import Path
 import base64
 import json
+import math
 import os
 import stat
 import subprocess
@@ -21,10 +22,14 @@ profile=PROFILES['restore']
 uart=('Linux version '+profile['release']+' fixture\nSHIBA_MAINLINE_VARIANT variant='+profile['trial']+'\n'+
       'SHIBA_MAINLINE_INIT_REACHED trial='+profile['trial']+' release='+profile['release']+'\n'+
       'SHIBA_DEBUG_SSH_HOST_KEY trial='+profile['trial']+' key='+key+'\n').encode()
-cases=('success','pty','initially-up','rename-before-address','rename-after-address','applied-timeout',
-       'renamed-applied-timeout','different-index','different-device','ipv4-collision',
-       'selected-ipv4','wrong-route','ssh-failure','command-expired','cleanup-failure','changed-key','tty-upload',
-       'admission-expired','admission-accepted')
+cases = (
+    'initial-delay', 'never-attached', 'initial-deadline', 'late-identification',
+    'absent-after-pin', 'ambiguous-initial',
+    'success', 'pty', 'initially-up', 'rename-before-address', 'rename-after-address',
+    'applied-timeout', 'renamed-applied-timeout', 'different-index', 'different-device',
+    'ipv4-collision', 'selected-ipv4', 'wrong-route', 'ssh-failure', 'command-expired',
+    'cleanup-failure', 'changed-key', 'tty-upload', 'admission-expired', 'admission-accepted',
+)
 with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as temporary:
     fixture_home=Path(temporary)
     for kind in cases:
@@ -42,7 +47,29 @@ with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as 
         (current[0]/'device').symlink_to(usb/'interface')
         clock=[100.0];active=[];up=[kind=='initially-up'];mutations=[];ssh=[];calls=[];in_ssh=[False];admissions=[]
         preselected=[{'family':'inet','local':'192.0.2.1','prefixlen':24}] if kind=='selected-ipv4' else []
-        def identify(**kwargs): return find_interface(net,**kwargs)
+        discovery_calls = []
+        sleeps = []
+        if kind == 'ambiguous-initial':
+            duplicate = net / 'duplicate'
+            duplicate.mkdir()
+            (duplicate / 'address').write_text('02:68:00:00:00:01\n')
+            (duplicate / 'ifindex').write_text('43\n')
+            (duplicate / 'device').symlink_to(other / 'interface')
+        def identify(**kwargs):
+            discovery_calls.append(clock[0])
+            if kind == 'initial-delay' and len(discovery_calls) <= 2:
+                return None
+            if kind in ('never-attached', 'initial-deadline'):
+                return None
+            if kind == 'absent-after-pin' and len(discovery_calls) > 1:
+                return None
+            if kind == 'late-identification' and len(discovery_calls) == 1:
+                clock[0] += 31
+            return find_interface(net, **kwargs)
+        def sleep(seconds):
+            assert 0 < seconds <= 0.1
+            sleeps.append(seconds)
+            clock[0] += seconds
         def rename():
             target=current[0].with_name('renamed');current[0].rename(target);current[0]=target
         def address():
@@ -94,7 +121,12 @@ with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as 
             else:raise AssertionError(argv)
             return subprocess.CompletedProcess(argv,code,out,b'')
         error=None
-        transport=lease.RNDISLease(folder,'restore','a'*64,uart,950,runner=runner,identify=identify,clock=lambda:clock[0])
+        deadline = 100.25 if kind == 'initial-deadline' else 950
+        transport = lease.RNDISLease(
+            folder, 'restore', 'a' * 64, uart, deadline,
+            runner=runner, identify=identify, clock=lambda: clock[0],
+        )
+        transport.sleep = sleep
         try:
             with transport:
                 if kind=='changed-key':
@@ -115,13 +147,28 @@ with tempfile.TemporaryDirectory(prefix='shiba-rndis-lease-',dir='/dev/shm') as 
                     if reader is not None:os.close(reader)
         except (ValueError,RuntimeError,OSError,subprocess.TimeoutExpired) as exception:
             error=type(exception).__name__
-        success=kind in ('success','pty','initially-up','rename-before-address','rename-after-address','admission-accepted')
+        success = kind in (
+            'initial-delay', 'success', 'pty', 'initially-up',
+            'rename-before-address', 'rename-after-address', 'admission-accepted',
+        )
         assert (error is None)==success,(kind,error,transport.events)
         assert not active or kind=='cleanup-failure',(kind,active)
         if kind not in ('different-index','different-device','cleanup-failure'):
             assert up[0]==(kind=='initially-up'),(kind,up)
         if kind in ('different-index','different-device','ipv4-collision','selected-ipv4'):
             assert not mutations and not ssh,kind
+        if kind in ('never-attached', 'initial-deadline', 'late-identification',
+                    'absent-after-pin', 'ambiguous-initial'):
+            assert not calls and not mutations and not ssh, kind
+        if kind == 'initial-delay':
+            assert sleeps == [0.1, 0.1]
+            assert math.isclose(clock[0], 100.2)
+        if kind == 'never-attached':
+            assert math.isclose(clock[0], 130)
+        if kind == 'initial-deadline':
+            assert math.isclose(clock[0], deadline)
+        if kind in ('late-identification', 'absent-after-pin', 'ambiguous-initial'):
+            assert not sleeps, kind
         if kind in ('wrong-route','changed-key','tty-upload'):assert not ssh,kind
         if kind=='ssh-failure':
             failures=[response for response in transport.responses if response.returncode==255]

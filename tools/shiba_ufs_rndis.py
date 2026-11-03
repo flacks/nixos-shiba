@@ -22,11 +22,12 @@ HOST = '172.16.88.1'
 TARGET = '172.16.88.2'
 CIDR = HOST+'/30'
 NETWORK = ipaddress.ip_network('172.16.88.0/30')
+INITIAL_DISCOVERY_SECONDS = 30
 
 
 class RNDISLease:
     def __init__(self, artifacts, role, boot_nonce, uart, deadline, *, runner=run,
-                 identify=find_interface, clock=time.monotonic):
+                 identify=find_interface, clock=time.monotonic, sleep=time.sleep):
         _require(type(role) is str and role in PROFILES and _sha(boot_nonce), 'Invalid network boot identity')
         _require(type(uart) is bytes and len(uart) <= 32*1024*1024, 'Invalid UART identity slice')
         profile = PROFILES[role]
@@ -43,20 +44,39 @@ class RNDISLease:
         self.serial = profile['serial']
         self.deadline = deadline
         self.runner, self.identify, self.clock = runner, identify, clock
+        self.sleep = sleep
         self.events, self.cleanup_errors = [], []
         self.responses = []  # Retain nonzero/late replies for private packet diagnostics.
         self.interface = self.identity = None
         self.added = self.raised = self.entered = self.closed = False
 
-    def _same(self):
-        selected = self.identify(serial=self.serial)
+    def _bind(self, selected):
         _require(selected is not None, 'No identified Shiba RNDIS interface')
-        identity = (int((selected/'ifindex').read_text()),str((selected/'device').resolve(strict=True)))
-        _integer(identity[0],1,2**31-1)
+        identity = (
+            int((selected / 'ifindex').read_text()),
+            str((selected / 'device').resolve(strict=True)),
+        )
+        _integer(identity[0], 1, 2 ** 31 - 1)
         if self.identity is None:
             self.identity = identity
         _require(identity == self.identity, 'RNDIS index/device identity changed')
         self.interface = selected
+
+    def _same(self):
+        # Once pinned, absence or replacement is an immediate failure.
+        self._bind(self.identify(serial=self.serial))
+
+    def _wait_for_initial_interface(self):
+        # A UART host key can precede USB enumeration on the host.
+        deadline = min(self.deadline, self.clock() + INITIAL_DISCOVERY_SECONDS)
+        while True:
+            _require(self.clock() < deadline, 'Initial RNDIS discovery deadline expired')
+            selected = self.identify(serial=self.serial)
+            now = self.clock()
+            _require(now < deadline, 'Initial RNDIS discovery deadline expired')
+            if selected is not None:
+                return selected
+            self.sleep(min(0.1, deadline - now))
 
     def _call(self, argv, timeout=10, *, cleanup=False, stdin=None):
         remaining = timeout if cleanup else min(timeout,self.deadline-self.clock())
@@ -129,7 +149,7 @@ class RNDISLease:
             finally:
                 os.close(fd)
             sync_directory(self.artifacts)
-            self._same()
+            self._bind(self._wait_for_initial_interface())
             before = self._state()
             _require(not any(item.get('family') == 'inet' for item in before['addr_info']),
                      'Unexpected pre-existing IPv4 on USB interface')

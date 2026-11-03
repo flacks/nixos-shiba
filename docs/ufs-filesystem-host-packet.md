@@ -75,6 +75,11 @@ durable before connection teardown; cleanup failure propagates and prevents an
 overall accepted result, while known-original recovery remains available. A
 separate operation lock spans setup, workflow admission, observation and cleanup.
 
+A UART host key can appear before USB enumeration completes. Initial interface
+discovery waits up to 30 seconds within the existing absolute boot deadline.
+The MAC, USB and serial checks still apply. After identity is pinned, absence or
+replacement fails immediately. This wait does not resubmit workers or payloads.
+
 Per-boot host traffic ends at 550 seconds from pre-submission time, preserving the
 qualified restore preflight's <600 second age gate. PID1's unchanged900s feed
 policy remains diagnostic; stage79 physical reset timing is unqualified. No
