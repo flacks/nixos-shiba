@@ -48,8 +48,9 @@ checkpoint: its single immediate lookup did not identify a RNDIS interface.
 Saved timings point to an enumeration race; no host sysfs snapshot established
 the exact transient state. The reviewed host fix at
 `daa5d9c2eb2c9433e670234c4cdd61ff02f09cba` waits up to 30 seconds for initial
-absence within the existing absolute deadline. Wrong or ambiguous identities,
-late lookup results and identity loss after pinning still fail immediately.
+absence within the existing absolute deadline. Unmatched or unreadable candidates
+remain unselected during that wait. Ambiguity, provider errors and late lookup
+results fail immediately; identity loss or replacement after pinning also fails.
 Stage 90 collected its filesystem checkpoint and completed every RNDIS phase.
 No kernel image or operation budget changed.
 
