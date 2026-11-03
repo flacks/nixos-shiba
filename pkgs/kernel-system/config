@@ -147,6 +147,8 @@ CONFIG_SECCOMP_FILTER=y
 
 # Configured systemd, nft-backed IPv4/IPv6 firewall and PrivateNetwork units.
 CONFIG_SYSCTL=y
+# OpenSSH's login grace timer uses setitimer(2) before authentication.
+CONFIG_POSIX_TIMERS=y
 CONFIG_NAMESPACES=y
 CONFIG_NET_NS=y
 CONFIG_IPV6=y

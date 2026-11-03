@@ -25,6 +25,7 @@ cases = {
     'bsg-bypass-enabled': ('BLK_DEV_BSG', 'y'),
     'modules-enabled': ('MODULES', 'y'),
     'boot-id-missing': ('SYSCTL', 'n'),
+    'openssh-login-timer-missing': ('POSIX_TIMERS', 'n'),
     'xz-missing': ('RD_XZ', 'n'),
     'firewall-compat-missing': ('NFT_COMPAT', 'n'),
 }
@@ -42,4 +43,4 @@ for name, (symbol, value) in cases.items():
         pass
     else:
         raise RuntimeError('Invalid system profile accepted: ' + name)
-print('PASS actual normalized system profile and eight guard/capability refusals')
+print('PASS actual normalized system profile and nine guard/capability refusals')

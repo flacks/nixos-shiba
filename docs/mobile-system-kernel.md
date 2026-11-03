@@ -49,3 +49,19 @@ The plain root already exceeds that conservative allowance before LUKS overhead.
 Adjust the tmpfs/upload limits and filesystem headroom before constructing the
 encrypted container. No actual SSH authentication, DM unlock, watchdog transfer
 or Mobile hardware boot is established by these builder artifacts.
+
+Stage86 reached the encrypted RAM root and systemd on the phone, but the first
+OpenSSH connection reset before authentication. The actual ARM OpenSSH10.6p1
+executable reproduces that reset when setitimer returns ENOSYS; its log reports
+`login grace time setitimer failed`. The control emits an SSH banner. The
+qualified kernel had POSIX_TIMERS=n, which removes setitimer. The system profile
+now requests and requires POSIX_TIMERS=y. Native normalization also selects
+POSIX_CPU_TIMERS_TASK_WORK; auxiliary clocks and PTP remain disabled. The
+physical UFS guard and disabled module/restore/write-test paths are retained.
+
+Evidence: `~/Sources/linux/pixel8-shiba/artifacts/stage2-openssh-timers-20261103`.
+The native probe uses a temporary RAM host key and one loopback connection per
+control in a retired private unit. It does not authenticate, boot a phone or
+prove stage2 SSH/PTY. A fresh candidate still needs hardware qualification.
+Stage86 is closed with GrapheneOS B and host cleanup verified. Its separate
+modprobe activation failure with MODULES=n is recorded for follow-up.

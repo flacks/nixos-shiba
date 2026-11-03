@@ -7,9 +7,9 @@ let
   c = e.config;
   k = c.boot.kernelPackages.kernel;
   # These correspond to consumers in the evaluated system, beyond NixOS's
-  # generic predicate list: boot ID, IPv6 nft-backed firewall, PrivateNetwork.
+  # generic predicates: boot ID, OpenSSH login timer, firewall, PrivateNetwork.
   required = [
-    "SYSCTL" "NAMESPACES" "NET_NS" "IPV6" "RD_XZ"
+    "SYSCTL" "POSIX_TIMERS" "NAMESPACES" "NET_NS" "IPV6" "RD_XZ"
     "NETFILTER" "NF_CONNTRACK" "NF_TABLES" "NF_TABLES_INET"
     "NF_TABLES_IPV4" "NF_TABLES_IPV6" "NFT_CT" "NETFILTER_XTABLES"
     "NFT_COMPAT" "NETFILTER_XT_MATCH_CONNTRACK" "NETFILTER_XT_MATCH_PKTTYPE"
