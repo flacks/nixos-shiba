@@ -60,6 +60,13 @@ an automatically collected delegated user service on that builder.
 
 Current source evidence is under
 `~/Sources/linux/pixel8-shiba/artifacts/mobile-device-profile-20261102`.
+The integrated source layer realizes natively and exactly matches the reviewed
+832-leaf reconstruction (seven modified, one added, 824 unchanged). Fourteen
+source/evaluator checks preserve all 24 package identities from the qualified
+`b4100e1` baseline. Seven ARM MRuby groups cover actual PID1 adoption, retirement
+and delegated cgroup cleanup, with the launch boundary modeled as described
+above. The package comparison pins that earlier Git revision, so integration
+cannot move its baseline to the candidate itself.
 The source/native boundary tests do not prove a complete Mobile boot, actual
 Dropbear authentication, watchdog adoption/handoff or stage-2 network takeover.
 

@@ -15,6 +15,7 @@ import subprocess
 NIXPKGS = Path('/nix/store/q2n6j7zr3dj0487amp5r11rail9bcmgn-source')
 BASE = Path('/nix/store/v9y22pldn3cndv29zcb1s7683p49ml5h-mobile-nixos-shiba-static-network')
 CANONICAL = Path('/home/jean/Sources/nixos-shiba')
+BASELINE_REVISION = 'b4100e1d065fd40d8799aae29b56718aec08a03b'
 RUBY = '/nix/store/x5y7r23d2j2g0rq7dqfvka9zqc3qfhz8-ruby-3.3.10/bin/ruby'
 
 
@@ -86,7 +87,7 @@ def main():
             assert '/sys/fs/cgroup' not in ssh['specialFileSystems'] and marker not in script
     packages = evaluate('package-identities', f'''
       let inputs = (builtins.getFlake "{CANONICAL}").inputs;
-          old = (builtins.getFlake "{CANONICAL}").packages.aarch64-linux;
+          old = (builtins.getFlake "git+file://{CANONICAL}?rev={BASELINE_REVISION}").packages.aarch64-linux;
           new = import {repo}/packages.nix {{ inherit inputs; }};
           ids = p: builtins.mapAttrs (_: v: {{ drv=v.drvPath; out=v.outPath; }}) p;
       in {{ old=ids old; new=ids new; }}''')
