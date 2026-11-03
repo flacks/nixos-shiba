@@ -76,7 +76,8 @@ def parse_copies(primary, backup, total_native_blocks):
     require(len(protective) == 1 and all(entry[4] in (0, 0xee) for entry in mbr_entries),
             'missing or hybrid protective MBR')
     mbr_start, mbr_size = struct.unpack_from('<II', protective[0], 8)
-    require(mbr_start == 1 and mbr_size > 0, 'invalid protective MBR extent')
+    require(mbr_start == 1 and mbr_size == min(total_native_blocks-1, 0xffffffff),
+            'protective MBR extent is not the canonical native-block disk extent')
     p = parse_header(primary[BLOCK_BYTES:2*BLOCK_BYTES], 1, total_native_blocks-1,
                      2, total_native_blocks)
     b = parse_header(backup[-BLOCK_BYTES:], total_native_blocks-1, 1,
@@ -131,6 +132,7 @@ def parse_copies(primary, backup, total_native_blocks):
         'used_entries': len(partitions),
         'candidate_entry_35_unused': True,
         'pmbr_size_lba_recorded': mbr_size,
+        'pmbr_extent_policy': 'uefi-native-logical-blocks',
         'primary_sha256': hashlib.sha256(primary).hexdigest(),
         'backup_sha256': hashlib.sha256(backup).hexdigest(),
         'partitions': partitions,

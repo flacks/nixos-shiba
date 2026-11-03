@@ -24,13 +24,13 @@ class LayoutTests(unittest.TestCase):
         self.fixture = json.loads(FIXTURE.read_bytes())
 
     def invoke(self, inventory=None, assessment=None, android_gib=32,
-               primary_gpt=None, backup_gpt=None):
+               primary_gpt=None, backup_gpt=None, inventory_raw=None, assessment_raw=None):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            (base / 'inventory.json').write_text(json.dumps(
-                self.fixture['inventory'] if inventory is None else inventory))
-            (base / 'assessment.json').write_text(json.dumps(
-                self.fixture['assessment'] if assessment is None else assessment))
+            (base / 'inventory.json').write_bytes(inventory_raw if inventory_raw is not None
+                else json.dumps(self.fixture['inventory'] if inventory is None else inventory).encode())
+            (base / 'assessment.json').write_bytes(assessment_raw if assessment_raw is not None
+                else json.dumps(self.fixture['assessment'] if assessment is None else assessment).encode())
             command = [
                 sys.executable, '-B', str(TOOL),
                 '--inventory', str(base / 'inventory.json'),
@@ -167,6 +167,8 @@ class LayoutTests(unittest.TestCase):
         self.assertFalse(proposal['device_mutation_allowed'])
         self.assertEqual(proposal['gpt']['logical_block_bytes'], 4096)
         self.assertEqual(proposal['gpt']['used_entries'], 34)
+        self.assertEqual(proposal['gpt'].get('pmbr_extent_policy'),
+                         'uefi-native-logical-blocks')
         self.assertTrue(proposal['gpt']['candidate_entry_35_unused'])
         self.assertEqual(proposal['gpt']['disk_guid'],
                          '11111111-2222-3333-4444-555555555555')
@@ -218,6 +220,45 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(proposal['linux_root']['start512'] + proposal['linux_root']['size512'],
                          499_490_776)
         self.assertFalse(proposal['device_mutation_allowed'])
+
+    def test_reserves_primary_and_backup_gpt_regions_on_every_lun(self):
+        for disk in ('sda', 'sdb', 'sdc', 'sdd'):
+            for boundary in ('primary_overlap', 'backup_overlap', 'last_usable_edge'):
+                with self.subTest(disk=disk, boundary=boundary):
+                    inventory = copy.deepcopy(self.fixture['inventory'])
+                    parent = next(item for item in inventory['blocks'] if item['name'] == disk)
+                    parts = [item for item in inventory['blocks']
+                             if item['name'].startswith(disk) and item['name'] != disk]
+                    first = min(parts, key=lambda item: item['start512'])
+                    last = max(parts, key=lambda item: item['start512'] + item['size512'])
+                    if boundary == 'primary_overlap':
+                        first['start512'] = 16
+                    else:
+                        reserve = 0 if boundary == 'backup_overlap' else 40
+                        last['size512'] = parent['size512'] - reserve - last['start512']
+                    result = self.invoke(inventory=inventory)
+                    self.assertEqual(result.returncode,
+                                     0 if boundary == 'last_usable_edge' else 2,
+                                     result.stderr)
+
+    def test_refuses_noncanonical_protective_mbr_sizes(self):
+        for size in (0, 1, 62_436_350, 62_436_352, 499_490_815, 0xffffffff):
+            with self.subTest(size=size):
+                primary, backup = self.synthetic_gpt_copies()
+                primary = bytearray(primary)
+                struct.pack_into('<I', primary, 458, size)
+                result = self.invoke(primary_gpt=bytes(primary), backup_gpt=backup)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('GPT', result.stderr)
+
+    def test_invalid_input_encoding_uses_the_ordinary_refusal(self):
+        for field in ('inventory_raw', 'assessment_raw'):
+            with self.subTest(field=field):
+                result = self.invoke(**{field: b'\xff'})
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertNotIn('Traceback', result.stderr)
 
 
 if __name__ == '__main__':

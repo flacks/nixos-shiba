@@ -91,6 +91,13 @@ No kernel rebuild is needed for host code. A future new Image requires the
 established native ARM/ccache preflight. A successful host model does not prove
 the phone's raw GPT or authorize mutation.
 
+The snapshot verifier currently supports the strict UEFI native-block PMBR
+extent, 92-byte headers and 128 entries of 128 bytes. Linux tolerates some PMBR
+extent mismatches; that compatibility does not qualify the phone's unknown
+format. A noncanonical capture remains preserved and unqualified for analysis.
+The reader performs no repair or normalization. Layout-only checks reserve the
+primary six and backup five native blocks on every modeled LUN.
+
 ## Evidence and references
 
 Local raw evidence is outside Git under
@@ -104,3 +111,4 @@ the sole Obsidian vault. Leave instantnoodle untouched.
 - [Android metadata encryption and KeyMint](https://source.android.com/docs/security/features/encryption/metadata).
 - [Pixel 8 bootloader anti-rollback guidance](https://developers.google.com/android/images#special-instructions-for-updating-pixel-devices-to-the-may-2025-monthly-release).
 - [Zuma F2FS configuration](https://android.googlesource.com/device/google/zuma/+/refs/heads/main/conf/f2fs/fstab.zuma.f2fs).
+- [UEFI native-block GPT and protective MBR format](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html).

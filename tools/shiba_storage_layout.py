@@ -78,12 +78,14 @@ def validate_geometry(inventory, assessment):
     require(set(disks) == disk_names and len(parts) == 62,
             'Missing native disk or original partition')
     for disk, parent in disks.items():
-        previous_end = 16
+        # Native-4K headers and 128 entries reserve six prefix and five tail blocks.
+        previous_end = 48
         for item in sorted((part for part in parts if part['name'][:3] == disk),
                            key=lambda part: part['start512']):
             end = item['start512'] + item['size512']
             require(item['start512'] >= previous_end, 'Partition overlap or header overlap')
-            require(end <= parent['size512'], 'Partition extends outside its parent disk')
+            require(end <= parent['size512'] - 40,
+                    'Partition overlaps the reserved backup GPT or disk end')
             previous_end = end
 
     userdata = labels.get('userdata')
@@ -176,7 +178,7 @@ def main():
             require(actual == expected, 'GPT does not match captured partition geometry')
             proposal['gpt'] = gpt
             proposal['raw_gpt_verified'] = True
-    except (LayoutError, GPTError, json.JSONDecodeError, OSError) as error:
+    except (LayoutError, GPTError, json.JSONDecodeError, UnicodeError, OSError) as error:
         parser.error(str(error))
     print(json.dumps(proposal, indent=2))
 
