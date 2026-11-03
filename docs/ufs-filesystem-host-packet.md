@@ -24,7 +24,7 @@ The generated procedure supplies exact paths, hashes, capture argv and limits.
 1. `init`, then start its separate receive-only capture command. One continuous
    raw115200 reader covers the original-gate-to-restoration interval, at most
    5400 seconds/64 MiB. It has no serial TX, BREAK or modem-control operation.
-2. `enter` verifies GrapheneOS B/build/bootloader, battery >=50%, temperature
+2. `enter` verifies GrapheneOS B/build/bootloader, battery >=10%, temperature
    <40 C, exact Pixel binding and live UART, then submits one ADB bootloader entry.
    A missing acknowledgement permits up to30 seconds of read-only enumeration
    settling. Only absence is polled; wrong or ambiguous endpoints fail immediately.

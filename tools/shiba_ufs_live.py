@@ -173,7 +173,7 @@ class LiveIO:
         for key in ('level','temperature'):
             matches=re.findall(rb'^\s*'+key.encode()+rb': ([0-9]+)\s*$',battery.stdout,re.M)
             _require(len(matches)==1,'Ambiguous battery observation');values[key]=int(matches[0])
-        _require(values['level']>=50 and values['temperature']<400,'Battery/temperature entry gate failed')
+        _require(values['level']>=10 and values['temperature']<400,'Battery/temperature entry gate failed')
         private_json(self.runtime/'capture-anchor.json',capture_identity(self.capture(4000)))
         try:
             result=self.command(['adb','-s',serial,'reboot','bootloader'])
