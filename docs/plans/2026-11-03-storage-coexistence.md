@@ -98,6 +98,32 @@ format. A noncanonical capture remains preserved and unqualified for analysis.
 The reader performs no repair or normalization. Layout-only checks reserve the
 primary six and backup five native blocks on every modeled LUN.
 
+## Read-only snapshot packet
+
+The storage packet has its own schema, fixed code set and controller. It retains
+the qualified gate-entry, gate-boot, gate-read and GrapheneOS B return actions,
+with one RAM boot and zero original uploads, firmware flashes or data writes.
+The shared packet keeps its previous defaults and UFS persistence behavior.
+The storage controller verifies the full original and a real SSH PTY before
+running the metadata worker. A consumed or ambiguous gate cannot repeat traffic;
+GrapheneOS B recovery remains available when this read-only gate fails.
+
+The target compares all 66 block records to the frozen qualified geometry before
+and after its six direct reads. It also retains the existing restore preflight:
+native queues, read-only flags, holders, mounted filesystems, device identity and
+kernel configuration. Metadata reads total 221,184 bytes. An exclusive RAM
+directory consumes the worker before the first read. Failed sysfs reads stop
+explicitly; a model caught shell conditional handling retaining a prior size,
+which is now covered by a refusal test.
+
+The host pins the fresh cohort through the existing UART/SSH controls, checks
+the foreground worker's retirement, receives each fixed RAM file once, and
+verifies size, digest and repeated bytes. It preserves all six private snapshots
+before strict GPT parsing. An unfamiliar PMBR or GPT remains unqualified and
+available for later analysis, with no repair. Raw copies, partition GUIDs and
+misc contents remain outside Git, Nix and wiki attachments. Source/model tests
+and a reviewed packet precede any new hardware approval or capture.
+
 ## Evidence and references
 
 Local raw evidence is outside Git under

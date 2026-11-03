@@ -60,6 +60,14 @@ def directory(path,mode):
 
 
 class FrozenPacket:
+    schema = 'shiba-ufs-persistence-v1'
+    code = CODE
+    limits = LIMITS
+    modes = MODES
+    controller_type = Controller
+    success_fields = ('filesystem_reboot_persistent', 'filesystem_reopened',
+                      'ssh_pty_verified', 'original_independently_verified')
+
     def __init__(self,folder,plan_sha256):
         self.folder=Path(folder).absolute();self.plan_sha=plan_sha256
         _require(_sha(plan_sha256),'Invalid frozen plan SHA256')
@@ -68,12 +76,12 @@ class FrozenPacket:
         _require(sha(raw)==plan_sha256,'Frozen plan digest changed')
         plan=self.plan=document(raw)
         _require(set(plan)=={'schema','target_binding','code','evidence','limits','images','originals','capture'} and
-                 plan['schema']=='shiba-ufs-persistence-v1' and _sha(plan['target_binding']),
+                 plan['schema']==self.schema and _sha(plan['target_binding']),
                  'Frozen plan schema/target changed')
-        _require(plan['limits']==LIMITS and type(plan['limits']) is dict and
-                 all(type(plan['limits'][key]) is int for key in LIMITS),'Frozen operation limits changed')
-        _require(type(plan['code']) is dict and set(plan['code'])==set(CODE),'Frozen code set changed')
-        _require(set(path.name for path in (self.folder/'code').iterdir())==set(CODE),'Extra frozen code entry')
+        _require(plan['limits']==self.limits and type(plan['limits']) is dict and
+                 all(type(plan['limits'][key]) is int for key in self.limits),'Frozen operation limits changed')
+        _require(type(plan['code']) is dict and set(plan['code'])==set(self.code),'Frozen code set changed')
+        _require(set(path.name for path in (self.folder/'code').iterdir())==set(self.code),'Extra frozen code entry')
         for name,digest in plan['code'].items():
             _require(_sha(digest) and sha(read_private(self.folder/'code'/name,2*1024*1024))==digest,
                      'Frozen source changed: '+name)
@@ -127,7 +135,7 @@ class FrozenPacket:
         return {key:approval[key] for key in ('approved_by_owner','plan_sha256','target_binding')}
 
     def dispatch(self,mode):
-        _require(mode in MODES,'Unknown packet mode')
+        _require(mode in self.modes,'Unknown packet mode')
         if mode=='check':return {'plan_and_code_verified':True,'device_operations':0}
         approval=self.approval();runtime=self.folder/'runtime'
         if mode=='init':return self.initialize(runtime)
@@ -137,7 +145,7 @@ class FrozenPacket:
                  'Host reboot or runtime/plan identity changed')
         with HostJournal.open(runtime/'journal',self.plan_sha) as journal:
             io=LiveIO(runtime,self.plan,self.plan_sha,mode,journal)
-            controller=Controller(runtime,journal,approval,self.plan['target_binding'],io)
+            controller=self.controller_type(runtime,journal,approval,self.plan['target_binding'],io)
             if mode in ('gate-boot','filesystem-boot','restore-boot','rescue-boot'):
                 return controller.boot(mode)
             if mode=='rescue-readback':return controller.readback(rescue=True)
@@ -203,6 +211,16 @@ class FrozenPacket:
                     record.get('boot_nonce')==context['boot_nonce'] and record.get('closed') is True and
                     record.get('cleanup_errors')==[])
             except (ValueError,OSError,KeyError):cleanup.append(False)
+        summary=dict(self.experiment_summary(controller), plan_sha256=self.plan_sha,
+                     android_b_verified=True, host_network_cleanup_verified=bool(cleanup) and all(cleanup),
+                     uart_closed=uart_closed)
+        summary['accepted']=all(summary[key] for key in (*self.success_fields,
+            'android_b_verified','host_network_cleanup_verified','uart_closed'))
+        private_json(runtime/'final-summary.json',summary)
+        return summary
+
+    def experiment_summary(self,controller):
+        journal=controller.journal
         observed=journal.outcome('restore-observe')
         persistent=(type(observed) is dict and observed.get('observation',{}).get('filesystem_persistent') is True)
         reopen=controller.workflow._result('restore-reopen')
@@ -212,15 +230,10 @@ class FrozenPacket:
         pty=(type(gate) is dict and gate.get('pty_verified') is True)
         original=(controller.workflow._original('restore-readback') or
                   controller.workflow._original('rescue-readback',unused=True))
-        summary={'plan_sha256':self.plan_sha,'filesystem_reboot_persistent':persistent,
+        return {'filesystem_reboot_persistent':persistent,
                  'filesystem_reopened':reopened,'ssh_pty_verified':pty,
-                 'original_independently_verified':original,'android_b_verified':True,
-                 'host_network_cleanup_verified':bool(cleanup) and all(cleanup),'uart_closed':uart_closed,
+                 'original_independently_verified':original,
                  'power_loss_durability_qualified':False,'mobile_nixos_root_installed':False}
-        summary['accepted']=all(summary[key] for key in ('filesystem_reboot_persistent','filesystem_reopened','ssh_pty_verified',
-            'original_independently_verified','android_b_verified','host_network_cleanup_verified','uart_closed'))
-        private_json(runtime/'final-summary.json',summary)
-        return summary
 
 
 def main():
