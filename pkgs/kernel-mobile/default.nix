@@ -42,6 +42,7 @@ in referenceKernel.overrideAttrs (old: {
   passthru = (old.passthru or { }) // {
     inherit features;
     config = import ./config.nix { inherit lib; };
+    configfile = ./normalized.config;
     nixosModule = ./nixos.nix;
     shibaMobileKernelInterface = true;
     shibaReferenceKernel = referenceKernel;

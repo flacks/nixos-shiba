@@ -1,0 +1,486 @@
+--- a/modules/initrd-kernel.nix
++++ b/modules/initrd-kernel.nix
+@@ -42,6 +42,15 @@
+         Whether Mobile NixOS relies on upstream NixOS settings for kernel config.
+ 
+         Enable this when using the NixOS machinery for kernels.
++      '';
++    };
++    preserveNixOSRequirements = mkOption {
++      type = types.bool;
++      default = false;
++      description = ''
++        Keep NixOS system.requiredKernelConfig predicates when supplying an
++        external kernel package. The package or a companion module must
++        actually enforce them; this option does not validate the kernel.
+       '';
+     };
+     modular = mkOption {
+@@ -251,7 +260,7 @@
+ 
+       # Disable kernel config checks as it's EXTREMELY nixpkgs-kernel centric.
+       # We're duplicating that good work for the time being.
+-      system.requiredKernelConfig = lib.mkForce [];
++      system.requiredKernelConfig = mkIf (!cfg.preserveNixOSRequirements) (lib.mkForce []);
+     })
+     (mkIf (cfg.useNixOSKernel) {
+       mobile.boot.stage-1 = {
+--- a/modules/initrd-usb.nix
++++ b/modules/initrd-usb.nix
+@@ -43,6 +43,11 @@
+         USB product ID for the USB gadget.
+       '';
+     };
++    serialNumber = mkOption {
++      type = types.strMatching "[A-Za-z0-9._-]{1,126}";
++      default = "0123456789";
++      description = "Stable USB serial string; set a distinct value for each development device.";
++    };
+     mode = mkOption {
+       type = types.nullOr (types.enum [ "android_usb" "gadgetfs" ]);
+       default = null;
+@@ -70,9 +75,58 @@
+         and USB configuration, suspend, and disconnect state.
+       '';
+     };
++    gadgetfs.controller = mkOption {
++      type = types.nullOr (types.strMatching "[A-Za-z0-9_.:-]+");
++      default = null;
++      description = "Exact UDC to wait for and bind. Null preserves first-controller selection.";
++    };
++    gadgetfs.descriptors = mkOption {
++      type = types.submodule {
++        options = lib.genAttrs [ "bDeviceClass" "bDeviceSubClass" "bDeviceProtocol" "bcdUSB" "bcdDevice" ]
++          (name: mkOption {
++            type = types.nullOr (types.strMatching (if lib.hasPrefix "bcd" name
++              then "0x[0-9A-Fa-f]{4}" else "0x[0-9A-Fa-f]{2}"));
++            default = null;
++            description = "Optional configfs device descriptor ${name}; null preserves the kernel default.";
++          });
++      };
++      default = { };
++      description = "Device descriptors written before any UDC bind.";
++    };
++    gadgetfs.rndis.hostAddress = mkOption {
++      type = types.nullOr (types.strMatching "[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}");
++      default = null;
++      description = "Stable host MAC for a normal rndis function, paired with deviceAddress.";
++    };
++    gadgetfs.rndis.deviceAddress = mkOption {
++      type = types.nullOr (types.strMatching "[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}");
++      default = null;
++      description = "Stable device MAC for a normal rndis function, paired with hostAddress.";
++    };
+   };
+ 
+   config = mkIf (config.mobile.usb.mode != null && cfg.usb.enable) {
++    assertions = [
++      {
++        assertion = (gadgetfs.rndis.hostAddress == null) == (gadgetfs.rndis.deviceAddress == null);
++        message = "Explicit RNDIS MAC addresses must be supplied as a pair.";
++      }
++      {
++        assertion = gadgetfs.rndis.hostAddress == null || gadgetfs.rndis.deviceAddress == null ||
++          lib.toLower gadgetfs.rndis.hostAddress != lib.toLower gadgetfs.rndis.deviceAddress;
++        message = "RNDIS host and device MAC addresses must differ.";
++      }
++      {
++        assertion = gadgetfs.rndis.hostAddress == null || (config.mobile.usb.mode == "gadgetfs" &&
++          builtins.elem "rndis" cfg.usb.features && lib.hasPrefix "rndis." (gadgetfs.functions.rndis or ""));
++        message = "Explicit RNDIS addresses require an enabled normal rndis gadgetfs function.";
++      }
++      {
++        assertion = config.mobile.usb.mode == "gadgetfs" || (gadgetfs.controller == null &&
++          lib.all (value: value == null) (builtins.attrValues gadgetfs.descriptors));
++        message = "An explicit controller or device descriptors require gadgetfs mode.";
++      }
++    ];
+     boot.specialFileSystems = {
+       # This is required for gadgetfs configuration.
+       "/sys/kernel/config" = {
+@@ -107,7 +161,12 @@
+           builtins.map (feature: { name = feature; value = gadgetfs.functions."${feature}"; }) cfg.usb.features
+         ));
+         usb = {
+-          inherit (config.mobile.usb) idVendor idProduct mode;
++          inherit (config.mobile.usb) idVendor idProduct mode serialNumber;
++        } // lib.optionalAttrs (config.mobile.usb.mode == "gadgetfs") {
++          gadgetfs = {
++            inherit (gadgetfs) controller rndis;
++            descriptors = lib.filterAttrs (_: value: value != null) gadgetfs.descriptors;
++          };
+         } // lib.optionalAttrs (config.mobile.usb.mode == "gadgetfs" && gadgetfs.maxPower != null) {
+           inherit (gadgetfs) maxPower;
+         };
+--- a/modules/initrd.nix
++++ b/modules/initrd.nix
+@@ -327,10 +327,10 @@
+     };
+ 
+     config = mkIf config.mobile.boot.stage-1.enable {
++      # Mobile supplies its own MRuby init and initialRamdisk below. NixOS
++      # initrd generation stays disabled; the old systemd.enable option was
++      # removed with upstream scripted stage1 support.
+       boot.initrd.enable = false;
+-      # Mobile supplies its own MRuby init. Upstream LUKS assertions must not
+-      # apply systemd-stage-1 policy to this initrd's passphrase recovery.
+-      boot.initrd.systemd.enable = false;
+ 
+       # This isn't even used in our initrd...
+       boot.supportedFilesystems = lib.mkOverride 10 [ ];
+--- a/modules/luks.nix
++++ b/modules/luks.nix
+@@ -83,7 +83,15 @@
+     (lib.mkIf (luks.devices != { } || luks.forceLuksSupportInInitrd) {
+       mobile.boot.stage-1 = {
+         bootConfig = {
+-          luksDevices = luks.devices;
++          # Only serialize the contract consumed by Mobile's task and unlock
++          # applet. Upstream option sets can contain removed-option tombstones
++          # (such as preLVM) which throw when traversed as JSON.
++          luksDevices = lib.mapAttrs (_: info: {
++            device = info.device;
++            allowDiscards = info.allowDiscards or false;
++            bypassWorkqueues = info.bypassWorkqueues or false;
++            fallbackToPassword = info.fallbackToPassword or false;
++          }) luks.devices;
+           luksUnlockProviders = providers;
+           luksPasswordInput = passwordInput;
+         };
+--- a/modules/stage-1/tasks/usb-gadget-task.rb
++++ b/modules/stage-1/tasks/usb-gadget-task.rb
+@@ -73,6 +73,7 @@
+ 
+   # https://www.kernel.org/doc/Documentation/usb/gadget_configfs.txt
+   class Gadget
++    DESCRIPTORS = ["bDeviceClass", "bDeviceSubClass", "bDeviceProtocol", "bcdUSB", "bcdDevice"]
+     attr_reader :name
+     attr_accessor :features
+ 
+@@ -93,6 +94,10 @@
+       File.join(CONFIGFS_USB, name)
+     end
+ 
++    def options()
++      Configuration["usb"]["gadgetfs"] || {}
++    end
++
+     def id_vendor=(value)
+       set_id("idVendor", value)
+     end
+@@ -124,6 +129,10 @@
+ 
+     def prepare()
+       FileUtils.mkdir_p(File.join(path_prefix, STRINGS_SUFFIX))
++      (options["descriptors"] || {}).each do |name, value|
++        raise "Unsupported USB device descriptor: #{name}" unless DESCRIPTORS.include?(name)
++        System.write(File.join(path_prefix, name), value)
++      end
+     end
+ 
+     def activate!()
+@@ -149,6 +158,14 @@
+         function_dir = File.join(path_prefix, "functions", function_name)
+         feature_dir = File.join(config_dir, feature)
+         FileUtils.mkdir_p(function_dir)
++        addresses = options["rndis"] || {}
++        if feature == "rndis" && (addresses["hostAddress"] || addresses["deviceAddress"])
++          unless function_name.match(/^rndis\./) && addresses["hostAddress"] && addresses["deviceAddress"]
++            raise "Explicit RNDIS addresses require a normal rndis function and both addresses"
++          end
++          System.write(File.join(function_dir, "host_addr"), addresses["hostAddress"])
++          System.write(File.join(function_dir, "dev_addr"), addresses["deviceAddress"])
++        end
+         System.symlink(function_dir, feature_dir)
+ 
+         # Handle FunctionFS
+@@ -168,10 +185,11 @@
+         # Equivalent to:
+         # (cd /sys/class/udc; echo *) > g1/UDC
+         # The idea is to give a controller name taken from the filesystem.
+-        System.write(
+-          File.join(path_prefix, "UDC"),
+-          Dir.children("/sys/class/udc").first
+-        )
++        controller = options["controller"] || Dir.children("/sys/class/udc").first
++        unless controller && File.exist?(File.join("/sys/class/udc", controller))
++          raise "Selected USB controller is unavailable"
++        end
++        System.write(File.join(path_prefix, "UDC"), controller)
+       end
+     end
+ 
+@@ -274,6 +292,10 @@
+   def initialize()
+     add_dependency(:Mount, "/sys")
+     add_dependency(:Mount, System::ConfigFSUSB::CONFIGFS) if mode == "gadgetfs"
++    controller = (Configuration["usb"]["gadgetfs"] || {})["controller"]
++    if mode == "gadgetfs" && controller
++      add_dependency(:Files, File.join("/sys/class/udc", controller))
++    end
+     # If there's a `/vendor` mount point, it's likely that it's highly possible
+     # that it's going to be required for firmwares.
+     if Configuration["nixos"]["boot"]["specialFileSystems"]["/vendor"]
+@@ -325,7 +347,7 @@
+     gadget.product = Configuration["device"]["name"]
+     # FIXME : could this cause issues?
+     gadget.manufacturer = "Mobile NixOS"
+-    gadget.serial_number = "0123456789"
++    gadget.serial_number = Configuration["usb"]["serialNumber"] || "0123456789"
+     gadget.features = Configuration["boot"]["usb"]["features"]
+     gadget.activate!
+   end
+--- a/modules/initrd-ssh.nix
++++ b/modules/initrd-ssh.nix
+@@ -22,6 +22,13 @@
+     set -eu
+     mkdir -p /etc/dropbear /run/boot /root/.ssh
+     chmod 0700 /etc/dropbear /root /root/.ssh
++    # Exclusive per-boot state; never adopt a stale daemon pidfile.
++    mkdir -m 0700 /run/stage1-sshd
++    ${lib.optionalString cfg.retireWithCgroup ''
++      # Joining before exec/bind contains every fork, including SSH sessions.
++      mkdir -m 0700 /sys/fs/cgroup/mobile-stage1-ssh
++      printf '%s\n' "$$" > /sys/fs/cgroup/mobile-stage1-ssh/cgroup.procs
++    ''}
+     ${
+       if cfg.allowUnauthenticated then
+         ''
+@@ -39,7 +46,7 @@
+     fi
+     dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key > /run/boot/ssh-host-key
+     exec dropbear -E ${if cfg.allowUnauthenticated then "-B" else "-s"} -j -k \
+-      -r /etc/dropbear/dropbear_ed25519_host_key \
++      -P /run/stage1-sshd/pid -r /etc/dropbear/dropbear_ed25519_host_key \
+       -p ${lib.escapeShellArg "${address}:${toString cfg.port}"} -b /etc/banner
+   '';
+ in
+@@ -59,6 +66,14 @@
+         This must not be enabled in a recovery image protecting private data.
+       '';
+     };
++    retireWithCgroup = mkOption {
++      type = types.bool;
++      default = false;
++      description = ''
++        Contain stage-1 SSH and all session descendants in an exclusive cgroup2
++        and require it to be empty before switch-root. Requires cgroup.kill.
++      '';
++    };
+     listenAddress = mkOption {
+       type = types.str;
+       default = config.mobile.boot.stage-1.networking.IP;
+@@ -72,6 +87,9 @@
+   };
+ 
+   config = lib.mkIf cfg.enable {
++    boot.specialFileSystems = lib.mkIf cfg.retireWithCgroup {
++      "/sys/fs/cgroup" = { device = "cgroup2"; fsType = "cgroup2"; options = [ "nosuid" "nodev" "noexec" ]; };
++    };
+     assertions = [
+       {
+         assertion = cfg.allowUnauthenticated || cfg.authorizedKeys != [ ];
+@@ -88,22 +106,7 @@
+     ];
+     mobile.boot.stage-1 = {
+       tasks = [
+-        (pkgs.writeText "dropbear-sshd-task.rb" ''
+-          class Tasks::DropbearSSHD < SingletonTask
+-            def initialize()
+-              add_dependency(:Target, :Environment)
+-              add_dependency(:Task, Tasks::LoginEnvironment.instance)
+-              add_dependency(:Target, :Networking)
+-              add_dependency(:Mount, "/run")
+-              Targets[:SwitchRoot].add_dependency(:Task, self)
+-            end
+-
+-            def run()
+-              # Complete key setup and listener binding before showing recovery.
+-              System.run("/stage1-sshd")
+-            end
+-          end
+-        '')
++        ./stage-1/tasks/dropbear-sshd-task.rb
+       ];
+       contents = [
+         {
+@@ -120,7 +123,7 @@
+         }
+       ];
+       bootConfig.ssh = {
+-        inherit (cfg) listenAddress port;
++        inherit (cfg) listenAddress port retireWithCgroup;
+         enabled = true;
+       };
+       extraUtils = [
+--- a/boot/init/tasks/switch_root.rb
++++ b/boot/init/tasks/switch_root.rb
+@@ -518,6 +518,9 @@
+     log("")
+ 
+     record_boot_attempt()
++    if Tasks.constants.include?(:DropbearSSHD)
++      Tasks::DropbearSSHD.instance.teardown()
++    end
+     if ShibaWatchdog.enabled?
+       raise "Shiba watchdog handoff does not support kexec" if will_kexec?
+       ShibaWatchdog.prepare(generation_file("shiba-watchdog-handoff.json"), SYSTEM_MOUNT_POINT)
+--- /dev/null
++++ b/modules/stage-1/tasks/dropbear-sshd-task.rb
+@@ -0,0 +1,156 @@
++# PID1 adopts Dropbear's daemon after the synchronous launcher returns.
++# Only this runtime's explicit waits may reap that child; no global reaper.
++class Tasks::DropbearSSHD < SingletonTask
++  PID_FILE = "/run/stage1-sshd/pid"
++  SIGNAL_TERM = 15
++  SIGNAL_KILL = 9
++  SCOPE = "/sys/fs/cgroup/mobile-stage1-ssh"
++
++  def initialize()
++    @started = false
++    @retired = false
++    @pid = nil
++    @identity = nil
++    @scoped = Configuration["ssh"] && Configuration["ssh"]["retireWithCgroup"] == true
++    @scope_retired = false
++    add_dependency(:Target, :Environment)
++    add_dependency(:Task, Tasks::LoginEnvironment.instance)
++    add_dependency(:Target, :Networking)
++    add_dependency(:Mount, "/run")
++    add_dependency(:Mount, "/sys/fs/cgroup") if @scoped
++    Targets[:SwitchRoot].add_dependency(:Task, self)
++  end
++
++  def run()
++    raise "Stage1 SSH ownership requires PID1" unless Process.pid == 1
++    raise "Stage1 SSH launch was already consumed" if @started
++    if @scoped && File.read("/proc/self/cgroup") != "0::/\n"
++      raise "Stage1 SSH owner must remain in the root cgroup"
++    end
++    @started = true
++    # Dropbear binds before daemonizing; this command returns only afterwards.
++    System.run("/stage1-sshd")
++    # fopen creates the pathname before fprintf publishes the complete PID.
++    # Wait for its newline as well as existence without launching a second time.
++    deadline = ShibaWatchdog.milliseconds + 5000
++    text = nil
++    loop do
++      if File.exist?(PID_FILE)
++        stat = File.lstat(PID_FILE)
++        unless stat.file? && !stat.symlink? && stat.uid == 0 && stat.nlink == 1 &&
++            (stat.mode & 0022) == 0 && stat.size <= 8
++          raise "Invalid stage1 SSH pidfile identity"
++        end
++        text = File.read(PID_FILE)
++        break if text.match(/\A[1-9][0-9]{0,6}\n\z/)
++        unless text.empty? || text.match(/\A[1-9][0-9]{0,6}\z/)
++          raise "Invalid stage1 SSH child PID"
++        end
++      end
++      raise "Stage1 SSH pidfile was not completed" if ShibaWatchdog.milliseconds >= deadline
++      ShibaWatchdog.tick
++      sleep(0.05)
++    end
++    @pid = text.to_i
++    raise "Invalid stage1 SSH child PID" unless @pid > 1 && @pid <= 4194304
++    raise "Stage1 SSH child exited during launch" if reaped?()
++    @identity = identity()
++    raise "Unexpected stage1 SSH executable" unless @identity[0] == File.realpath(System.which("dropbear"))
++    if @scoped
++      @scope_identity = scope_identity()
++      unless File.read("/proc/#{@pid}/cgroup") == "0::/mobile-stage1-ssh\n"
++        raise "Stage1 SSH listener escaped its process scope"
++      end
++    end
++  end
++
++  def reaped?()
++    result = Process.wait(@pid, Process::WNOHANG)
++    return false if result.nil?
++    raise "Unexpected stage1 SSH wait result" unless result == @pid
++    @retired = true
++    @pid = nil
++    true
++  rescue => error
++    raise "Cannot verify the owned stage1 SSH child: #{error}"
++  end
++
++  def identity()
++    raw = File.read("/proc/#{@pid}/stat")
++    separator = raw.rindex(") ")
++    raise "Invalid stage1 SSH process identity" unless separator
++    fields = raw[(separator + 2)..-1].split(" ")
++    unless fields.length >= 20 && fields[1] == "1" && fields[19].match(/\A[0-9]+\z/)
++      raise "Invalid stage1 SSH process identity"
++    end
++    [File.realpath("/proc/#{@pid}/exe"), fields[19]]
++  end
++
++  def signal_owned(signal)
++    return if reaped?()
++    begin
++      current = identity()
++    rescue => error
++      return if reaped?()
++      raise error
++    end
++    raise "Stage1 SSH process identity changed" unless current == @identity
++    # The live specific child remains unreaped: PID cannot recycle between
++    # this check and signal. No yield or other child wait intervenes here.
++    Process.kill(signal, @pid)
++  end
++
++  def wait_exit(milliseconds)
++    deadline = ShibaWatchdog.milliseconds + milliseconds
++    loop do
++      return true if @retired || reaped?()
++      return false if ShibaWatchdog.milliseconds >= deadline
++      ShibaWatchdog.tick
++      sleep(0.05)
++    end
++  end
++
++  def teardown()
++    return teardown_scope() if @scoped
++    return if @retired
++    raise "Stage1 SSH listener was not acquired" unless @identity && @pid
++    signal_owned(SIGNAL_TERM)
++    return if @retired || wait_exit(5000)
++    signal_owned(SIGNAL_KILL)
++    raise "Stage1 SSH child did not retire" unless @retired || wait_exit(5000)
++  end
++
++  def scope_identity()
++    stat = File.lstat(SCOPE)
++    unless stat.directory? && !stat.symlink? && stat.uid == 0 && (stat.mode & 0077) == 0 &&
++        File.read(SCOPE + "/cgroup.type") == "domain\n"
++      raise "Invalid stage1 SSH process scope"
++    end
++    [stat.dev, stat.ino]
++  end
++
++  def teardown_scope()
++    return if @scope_retired
++    unless @identity && @scope_identity && scope_identity() == @scope_identity
++      raise "Stage1 SSH process scope changed"
++    end
++    # The launch script joined this exclusive cgroup BEFORE exec/bind. Unlike
++    # a process-group signal, cgroup.kill also covers setsid session children,
++    # background descendants and concurrent forks. PID1 remains outside it.
++    File.write(SCOPE + "/cgroup.kill", "1\n")
++    deadline = ShibaWatchdog.milliseconds + 5000
++    loop do
++      reaped?() unless @retired
++      events = File.read(SCOPE + "/cgroup.events")
++      unless events.match(/(?:\A|\n)populated [01]\n/)
++        raise "Invalid stage1 SSH process scope state"
++      end
++      break if @retired && events.match(/(?:\A|\n)populated 0\n/)
++      raise "Stage1 SSH process scope did not retire" if ShibaWatchdog.milliseconds >= deadline
++      ShibaWatchdog.tick
++      sleep(0.05)
++    end
++    Dir.rmdir(SCOPE)
++    @scope_retired = true
++  end
++end

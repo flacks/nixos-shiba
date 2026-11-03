@@ -1,0 +1,73 @@
+# Pixel 8 Mobile device and encrypted RAM-root profile
+
+The experimental `devices/google-shiba` target evaluates the real pinned Mobile
+NixOS and NixOS modules with the qualified Shiba kernel in both stages. It is
+headless, uses serial output, and retains the existing USB controller, RNDIS
+identity and static `172.16.88.2/30` link to host `172.16.88.1`.
+
+`nix/evaluate-shiba.nix` takes explicit authorized public keys and the qualified
+stock DTB. No private key, passphrase or user data belongs in the Nix store.
+The board uses Google Zuma hardware metadata rather than the generic ARM device.
+Its Android boot header/offsets come from the unpacked, working Shiba image.
+Generic Android flash-all scripts are not this port's deployment mechanism.
+
+The profile requests an ext4 root on `/dev/mapper/mobile-root`, backed by the
+LUKS file `/run/initramfs/mobile-root.luks`. Automatic partition growth, root
+resize and swap are disabled. Stage 1 accepts authorized keys for SSH password
+entry; stage 2 uses key-only OpenSSH and one networkd owner for the same USB link.
+**The RAM payload preparation/delivery task is not implemented yet.** This
+profile currently defines and evaluates the boot contract; it is not a complete
+bootable installation or an instruction to format any phone partition.
+
+## Module compatibility and SSH ownership
+
+The additional Mobile source patch preserves actual NixOS kernel predicates
+when explicitly requested, adds typed USB identity/controller/MAC/descriptor
+options, and waits for the selected controller before binding the gadget last.
+Legacy USB defaults retain their existing command transcript.
+
+For the pinned NixOS version, Mobile supplies its own initrd without setting the
+removed scripted-initrd option. LUKS JSON projects only the four fields consumed
+by Mobile, avoiding removed option tombstones. The kernel adapter exports its
+actual normalized config file for NixOS consumers; this is passthru metadata
+and preserves the qualified kernel derivation.
+
+Stage-1 Dropbear daemonizes after binding its socket, then publishes its PID
+non-atomically. The task waits for a complete newline-terminated PID, validates
+the adopted child against its executable and `/proc` start time, and waits for
+that exact child when retiring it. No global process-name kill is used.
+
+Shiba additionally opts into an exclusive cgroup2 SSH scope. The launch script
+joins it before executing Dropbear, so connection processes and background
+descendants inherit it even when they call `setsid()`. PID1 stays outside.
+Before switch-root, the task verifies the captured scope identity, issues
+`cgroup.kill`, waits for `populated 0` and the listener's specific child reap,
+then removes the empty scope. Failed or ambiguous retirement stops the pivot.
+This contains the owned process tree; an authorized root explicitly migrating
+out of its cgroup is outside that ownership contract. The option defaults off
+for kernels without `cgroup.kill`.
+
+## Verification and remaining boot work
+
+`tests/mobile-device-profile.py EVIDENCE --dtb PATH --authorized-key PUBKEY`
+reconstructs the patch with GNU patch, runs the actual Ruby task code over
+modeled boundaries, evaluates actual NixOS requirements and full ARM products,
+and checks preservation of all existing package identities. It never realizes
+the ARM products locally. `tests/mobile-device-ssh-native.py SOURCE RECEIPT`
+uses the qualified ARM MRuby on Pyrocene in private PID/mount/user namespaces;
+the launcher is modeled by a private AF_UNIX daemon. The cgroup cases use only
+an automatically collected delegated user service on that builder.
+
+Current source evidence is under
+`~/Sources/linux/pixel8-shiba/artifacts/mobile-device-profile-20261102`.
+The source/native boundary tests do not prove a complete Mobile boot, actual
+Dropbear authentication, watchdog adoption/handoff or stage-2 network takeover.
+
+The next boot prerequisite is a bounded cooperative RAM delivery task: private
+staging on the mounted `/run`, boot-bound size/hash/generation receipt, explicit
+dependency before LUKS unlock, and exact mounted-generation validation. The
+container must hold the complete generated root closure and registration, not
+just an empty encrypted filesystem. Measure that closure before fixing geometry.
+Then build and inspect the real initrd/root on the native builder, verify boot
+image layout and size, and test SSH unlock through actual systemd/OpenSSH with
+the existing watchdog handoff. No persistent phone write is part of this slice.

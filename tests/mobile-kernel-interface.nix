@@ -56,6 +56,7 @@ in {
   originalDrv = base.drvPath;
   drv = kernel.drvPath;
   out = kernel.outPath;
+  rawConfigFile = if kernel ? configfile then builtins.readFile kernel.configfile else null;
   determinism = {
     noSelfRpath = kernel.NIX_NO_SELF_RPATH or null;
     seed = toString (kernel.NIX_OUTPATH_USED_AS_RANDOM_SEED or "");

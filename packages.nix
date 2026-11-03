@@ -14,6 +14,11 @@ let
     src = mobileHeadlessSource;
     patches = [ ./patches/mobile-watchdog.patch ];
   };
+  mobileNetworkSource = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-static-network";
+    src = mobileWatchdogSource;
+    patches = [ ./patches/mobile-static-network.patch ];
+  };
   ufsFilesystemWorker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
   ufsImageRestoreWorker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
   ufsImageReceiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
@@ -60,10 +65,11 @@ let
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = mobileWatchdogSource;
-  mobile-network-source = pkgs.applyPatches {
-    name = "mobile-nixos-shiba-static-network";
-    src = mobileWatchdogSource;
-    patches = [ ./patches/mobile-static-network.patch ];
+  mobile-network-source = mobileNetworkSource;
+  mobile-device-source = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-device-controls";
+    src = mobileNetworkSource;
+    patches = [ ./patches/mobile-device-controls.patch ];
   };
   ufs-image-receiver = ufsImageReceiver;
   ufs-filesystem-worker = ufsFilesystemWorker;

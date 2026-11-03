@@ -22,6 +22,10 @@ for line in (adapter/'normalized.config').read_text().splitlines():
     elif line.startswith('# CONFIG_') and line.endswith(' is not set'):
         expected[line[2:-len(' is not set')]]='n'
 actual=value.pop('configValues')
+raw_config=value.pop('rawConfigFile')
+if raw_config!=(adapter/'normalized.config').read_text():
+    raise SystemExit('NixOS raw kernel config file differs from the normalized consumer metadata')
+value['configFileBytes']=len(raw_config.encode())
 if actual!=expected:
     missing=sorted(set(expected)-set(actual))
     changed=sorted(name for name in expected if name in actual and actual[name]!=expected[name])
