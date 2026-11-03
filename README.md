@@ -4,36 +4,34 @@ Pixel 8 / Zuma driver bring-up. Kernel source stays in private `jean/linux-shiba
 this repo owns its Nix build, board integration and working notes. The parallel
 OnePlus 8 port stays in `nixos-instantnoodle`.
 
-[Stage77](docs/watchdog-runtime-architecture.md) qualifies the bounded normal
-64 KiB UFS write/flush/read/restore, with the full boot_a hash restored.
-[Stage79](docs/watchdog-stage79.md) passes sustained RNDIS/SSH/PTY and read-only
-UFS inventory/reads, with GrapheneOS B return verified. Its counter/reset
-behavior remains unresolved. Encrypted Mobile NixOS is the next objective.
+[Stage 90](docs/ufs-persistence-stage-90.md) qualifies a bounded 64 MiB LUKS2/ext4
+UFS transaction and read-only reopening from a fresh kernel, followed by full
+original restoration, independent readback and verified GrapheneOS B return.
+RNDIS, authenticated SSH/PTY and host cleanup passed. The test packet is closed.
 
-The separate [RAM crypto kernel profile](docs/crypto-ram-kernel.md) adds loop,
-dm-crypt and ext4 while keeping physical UFS read-only. The
-[compact userspace](docs/crypto-userspace.md) fits the existing ramdisk window.
-Stage82's fixture qualifies mapped encrypted I/O and encrypted bytes surviving a
-kernel reset, followed by original restoration and GrapheneOS B return; actual
-cold filesystem reopen remains stage83's pending trial. The
-[headless LUKS source](docs/headless-luks.md) and
-[watchdog owner/activation bridge](docs/mobile-watchdog.md) now have host/native
-qualification. Full configured Mobile boot, positive unlock and hardware
-watchdog transfer remain to prove. Earlier driver entries below are historical
-checkpoints.
+Stage 88 separately qualified an encrypted Mobile NixOS RAM root through
+systemd, configured USB networking, SSH/PTY and sustained watchdog feeding.
+An ordinary SSH reboot returned to GrapheneOS without buttons. This has not
+installed a persistent Mobile NixOS root or repartitioned userdata.
 
-The [encrypted RAM-root delivery layer](docs/mobile-ram-root.md) now has host,
-module and native ARM/BusyBox checks.
-The separate [system kernel profile](docs/mobile-system-kernel.md) supplies the
-configured boot-ID, IPv6 firewall, namespace and xz requirements. Its compiled
-Image and fitting xz initrd are qualified; the measured plain root needs RAM
-quota/headroom changes before encrypted-container and Mobile boot testing.
+Next work is persistent encrypted-root allocation and installation while
+preserving GrapheneOS B, production unlock/KDF policy, and OTA/firmware ownership.
+The bounded fixture does not qualify power-loss durability, UFS suspend/resume
+or the full storage capacity. Broader driver parity remains open.
+
+The [paired UFS profiles](docs/ufs-kernel-profiles.md),
+[compact userspace](docs/crypto-userspace.md),
+[headless unlock](docs/headless-luks.md),
+[watchdog owner](docs/mobile-watchdog.md) and
+[RAM-root delivery](docs/mobile-ram-root.md) describe the implementation.
 
 Recovery captures now keep the USB-Cereal attached. The owner corrected the
 earlier unplug requirement: several reboots before GrapheneOS returns are
 expected regardless of jig presence. Historical detach instructions describe
 the procedure used, not a prerequisite for recovery. Capture the intervening
 boots on future trials; see [docs/acpm-inventory.md](docs/acpm-inventory.md).
+
+## Historical driver checkpoints
 
 The hardware-qualified baseline boots a RAM initramfs, registers all 13 Zuma
 pinctrl controllers / 56 GPIO banks, and supplies both inherited USI11 clocks.
@@ -266,7 +264,7 @@ python3 tests/hsi2c11-adapter.py /path/to/linux --regmap-integration
 The I2C core and regmap I2C transport run as actual C against modeled IRQ/MMIO.
 The separate diagnostic test mocks regmap entry/lifecycle; generic regmap core
 and wire timing require the owner-coordinated RAM trial.
-# USB/RNDIS RAM candidate
+## Earlier USB/RNDIS RAM candidates
 
 [Stage67](docs/usb-rndis.md) verifies mainline RNDIS on Shiba: three ICMP replies,
 an exact HTTP proof transfer, and return to GrapheneOS B with its firmware
@@ -276,18 +274,14 @@ baseline unchanged. Production kernel inputs are unchanged.
 commands and a live PTY on Shiba. PID1 heartbeats continue through136seconds;
 GrapheneOS B return is verified. A longer debug window and read-only UFS are next.
 
-Current encrypted-root preparation: the [paired UFS debug kernels](docs/ufs-kernel-profiles.md)
-pass native normalization/link and strict storage/watchdog/USB object audits.
-The [compact utilities](docs/ufs-debug-utils.md) relocate the three qualified
-UFS helpers alongside the crypto/SSH tools and pass native loader/entry checks.
-Stage81's RAM transaction and GrapheneOS B return are closed. The
-[storage packet](docs/ufs-filesystem-host-packet.md) records stage82's completed
-fixture/restoration and stage83's pending cold-reopen interval. The
-[read-only stage2 kernel](docs/stage2-readonly-kernel.md) builds natively; full
-Mobile device/root execution remains separate.
+The [paired UFS debug kernels](docs/ufs-kernel-profiles.md) and
+[compact utilities](docs/ufs-debug-utils.md) supply the qualified storage helpers.
+The [storage procedure](docs/ufs-filesystem-host-packet.md) and
+[stage 90 result](docs/ufs-persistence-stage-90.md) record the completed
+fresh-kernel reopen and original restoration. Stage 88 separately completed
+encrypted Mobile RAM-root execution.
 
-The [bounded ordinary-block policy](docs/ufs-block-policy.md) prepares the next
-source boundary after the raw UFS prefix experiment. It keeps the RAM handoff
-under an explicit access policy and restricts normal writes to the backed-up
-64 KiB boot_a prefix, with reserved restore/flush budgets. Host source checks
-pass; native compilation and an approved phone trial remain separate.
+The [bounded ordinary-block policy](docs/ufs-block-policy.md) introduced explicit
+write and restore budgets after the raw prefix experiment. Stage 77 qualified
+its normal 64 KiB write/flush/read/restore path; the later filesystem profiles
+expanded the backed-up extent to 64 MiB under separate limits and approval.

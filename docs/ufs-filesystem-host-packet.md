@@ -1,13 +1,19 @@
 # Encrypted UFS persistence packet
 
-Stage81 qualified a 64 MiB RAM-backed LUKS2/dm-crypt/ext4 fixture and returned to
-GrapheneOS B. The next experiment uses the fixed 64 MiB `boot_a` extent, with two
-verified off-device originals. This precedes allocating the persistent Mobile
-NixOS root. It neither repartitions userdata nor installs a daily-driver system.
+[Stage 90](ufs-persistence-stage-90.md) completed the physical encrypted fixture,
+fresh-kernel read-only reopen, original restoration and independent readback,
+GrapheneOS B verification and capture cleanup. Its one-use packet is closed.
+The procedure below describes the frozen host workflow, not an instruction to
+replay the completed packet.
+
+Stage 81 qualified the preceding 64 MiB RAM-backed LUKS2/dm-crypt/ext4 fixture.
+The physical test uses the fixed 64 MiB `boot_a` extent, with two verified
+off-device originals. Persistent Mobile NixOS root allocation and installation
+remain separate.
 
 `shiba_ufs_packet.py` dispatches the frozen host code. The artifact-local launcher
 checks the plan and every code file before imports; the dispatcher checks their
-private metadata, exact owner approval, independent packet review, stage81
+private metadata, exact owner approval, independent packet review, stage 81
 qualification/recovery evidence and host boot identity. `check` only reads host
 files. `init` verifies both images and both originals before creating a one-use
 runtime. Runtime initialization and every live mode require the frozen approval.
@@ -22,11 +28,11 @@ mode at a time. Keep both USB-Cereal cables attached and serial terminals closed
 The generated procedure supplies exact paths, hashes, capture argv and limits.
 
 1. `init`, then start its separate receive-only capture command. One continuous
-   raw115200 reader covers the original-gate-to-restoration interval, at most
-   5400 seconds/64 MiB. It has no serial TX, BREAK or modem-control operation.
-2. `enter` verifies GrapheneOS B/build/bootloader, battery >=10%, temperature
-   <40 C, exact Pixel binding and live UART, then submits one ADB bootloader entry.
-   A missing acknowledgement permits up to30 seconds of read-only enumeration
+   raw 115200 reader covers the original-gate-to-restoration interval, at most
+   5400 seconds / 64 MiB. It has no serial TX, BREAK or modem-control operation.
+2. `enter` verifies GrapheneOS B/build/bootloader, battery >= 10%, temperature
+   < 40 C, exact Pixel binding and live UART, then submits one ADB bootloader entry.
+   A missing acknowledgement permits up to 30 seconds of read-only enumeration
    settling. Only absence is polled; wrong or ambiguous endpoints fail immediately.
    Full current Fastboot capabilities and the same anchored UART are required
    before recording an applied entry. No second ADB reboot request is submitted.
@@ -81,13 +87,14 @@ The MAC, USB and serial checks still apply. After identity is pinned, absence or
 replacement fails immediately. This wait does not resubmit workers or payloads.
 
 Per-boot host traffic ends at 550 seconds from pre-submission time, preserving the
-qualified restore preflight's <600 second age gate. PID1's unchanged900s feed
-policy remains diagnostic; stage79 physical reset timing is unqualified. No
+qualified restore preflight's < 600 second age gate. PID1's unchanged 900 second
+feed policy remains diagnostic; stage 79 physical reset timing is unqualified. No
 watchdog/PMU, firmware, modem/eUICC, other partition, slot or userdata changes.
 
 The final report separates ciphertext persistence, fresh-kernel filesystem
-reopen, SSH PTY, original
-restoration, GrapheneOS B health and host cleanup/capture closure. A firmware
-fallback can restore the original without proving the filesystem milestone.
-Reboot persistence is not power-loss durability. Root allocation, production
-unlock/KDF and Mobile stage2 watchdog handoff remain subsequent work.
+reopen, SSH PTY, original restoration, GrapheneOS B health and host cleanup/capture
+closure. A firmware fallback can restore the original without proving the
+filesystem milestone.
+Reboot persistence is not power-loss durability. Persistent root allocation and
+production unlock/KDF remain subsequent work. The full Mobile RAM-root/watchdog
+handoff was qualified separately in stage 88.
