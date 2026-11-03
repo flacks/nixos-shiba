@@ -1,4 +1,4 @@
-{ lib, shibaAuthorizedKeys, ... }:
+{ lib, pkgs, shibaAuthorizedKeys, ... }:
 {
   mobile.boot.stage-1 = {
     gui.enable = false;
@@ -80,6 +80,16 @@
       PermitRootLogin = "prohibit-password";
     };
   };
+  # Publish the identity of this RAM boot through the trusted serial channel.
+  # Derive it from sshd's actual key, rather than trusting a stale .pub file.
+  systemd.services.sshd.preStart = lib.mkAfter ''
+    public_key="$(${pkgs.openssh}/bin/ssh-keygen -y -P "" -f /etc/ssh/ssh_host_ed25519_key)"
+    case "$public_key" in
+      "ssh-ed25519 "*) ;;
+      *) exit 1 ;;
+    esac
+    printf 'SHIBA_STAGE2_SSH_HOST_KEY %s\n' "$public_key" > /dev/console
+  '';
   users.users.root.openssh.authorizedKeys.keys = shibaAuthorizedKeys;
   system.nixos-init.enable = false;
   system.stateVersion = "26.05";
