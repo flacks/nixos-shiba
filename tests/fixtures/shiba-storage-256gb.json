@@ -1,0 +1,498 @@
+{
+  "description": "Sanitized geometry from the qualified 256 GB Shiba read-only capture; no partition payload, GUID or subscriber identifier.",
+  "provenance": {
+    "inventory_sha256": "87ba979aa033d4a69eff9d0ea5a259e5787814249ac4f6f0b5cc8821ca0b0713",
+    "assessment_sha256": "59081cb0927d0613fee5b82db0923e152bf68b550f71f63b8494298f40d96ea6"
+  },
+  "inventory": {
+    "luns": 4,
+    "partitions": 62,
+    "blocks": [
+      {
+        "name": "sda",
+        "ro": 1,
+        "start512": 0,
+        "size512": 499490816,
+        "partname": "-"
+      },
+      {
+        "name": "sda1",
+        "ro": 1,
+        "start512": 48,
+        "size512": 262144,
+        "partname": "persist"
+      },
+      {
+        "name": "sda10",
+        "ro": 1,
+        "start512": 1084464,
+        "size512": 131072,
+        "partname": "metadata"
+      },
+      {
+        "name": "sda11",
+        "ro": 1,
+        "start512": 1215536,
+        "size512": 4096,
+        "partname": "fips"
+      },
+      {
+        "name": "sda12",
+        "ro": 1,
+        "start512": 1219632,
+        "size512": 8192,
+        "partname": "ufs_internal"
+      },
+      {
+        "name": "sda13",
+        "ro": 1,
+        "start512": 1227824,
+        "size512": 131072,
+        "partname": "boot_a"
+      },
+      {
+        "name": "sda14",
+        "ro": 1,
+        "start512": 1358896,
+        "size512": 16384,
+        "partname": "init_boot_a"
+      },
+      {
+        "name": "sda15",
+        "ro": 1,
+        "start512": 1375280,
+        "size512": 131072,
+        "partname": "vendor_boot_a"
+      },
+      {
+        "name": "sda16",
+        "ro": 1,
+        "start512": 1506352,
+        "size512": 131072,
+        "partname": "vendor_kernel_boot_a"
+      },
+      {
+        "name": "sda17",
+        "ro": 1,
+        "start512": 1637424,
+        "size512": 32768,
+        "partname": "dtbo_a"
+      },
+      {
+        "name": "sda18",
+        "ro": 1,
+        "start512": 1670192,
+        "size512": 128,
+        "partname": "vbmeta_a"
+      },
+      {
+        "name": "sda19",
+        "ro": 1,
+        "start512": 1670320,
+        "size512": 128,
+        "partname": "vbmeta_system_a"
+      },
+      {
+        "name": "sda2",
+        "ro": 1,
+        "start512": 262192,
+        "size512": 32768,
+        "partname": "klog"
+      },
+      {
+        "name": "sda20",
+        "ro": 1,
+        "start512": 1670448,
+        "size512": 128,
+        "partname": "vbmeta_vendor_a"
+      },
+      {
+        "name": "sda21",
+        "ro": 1,
+        "start512": 1670576,
+        "size512": 2048,
+        "partname": "pvmfw_a"
+      },
+      {
+        "name": "sda22",
+        "ro": 1,
+        "start512": 1672624,
+        "size512": 409600,
+        "partname": "modem_a"
+      },
+      {
+        "name": "sda23",
+        "ro": 1,
+        "start512": 2082224,
+        "size512": 131072,
+        "partname": "boot_b"
+      },
+      {
+        "name": "sda24",
+        "ro": 1,
+        "start512": 2213296,
+        "size512": 16384,
+        "partname": "init_boot_b"
+      },
+      {
+        "name": "sda25",
+        "ro": 1,
+        "start512": 2229680,
+        "size512": 131072,
+        "partname": "vendor_boot_b"
+      },
+      {
+        "name": "sda26",
+        "ro": 1,
+        "start512": 2360752,
+        "size512": 131072,
+        "partname": "vendor_kernel_boot_b"
+      },
+      {
+        "name": "sda27",
+        "ro": 1,
+        "start512": 2491824,
+        "size512": 32768,
+        "partname": "dtbo_b"
+      },
+      {
+        "name": "sda28",
+        "ro": 1,
+        "start512": 2524592,
+        "size512": 128,
+        "partname": "vbmeta_b"
+      },
+      {
+        "name": "sda29",
+        "ro": 1,
+        "start512": 2524720,
+        "size512": 128,
+        "partname": "vbmeta_system_b"
+      },
+      {
+        "name": "sda3",
+        "ro": 1,
+        "start512": 294960,
+        "size512": 2048,
+        "partname": "misc"
+      },
+      {
+        "name": "sda30",
+        "ro": 1,
+        "start512": 2524848,
+        "size512": 128,
+        "partname": "vbmeta_vendor_b"
+      },
+      {
+        "name": "sda31",
+        "ro": 1,
+        "start512": 2524976,
+        "size512": 2048,
+        "partname": "pvmfw_b"
+      },
+      {
+        "name": "sda32",
+        "ro": 1,
+        "start512": 2527024,
+        "size512": 409600,
+        "partname": "modem_b"
+      },
+      {
+        "name": "sda33",
+        "ro": 1,
+        "start512": 2936624,
+        "size512": 16662528,
+        "partname": "super"
+      },
+      {
+        "name": "sda34",
+        "ro": 1,
+        "start512": 19599152,
+        "size512": 479891624,
+        "partname": "userdata"
+      },
+      {
+        "name": "sda4",
+        "ro": 1,
+        "start512": 297008,
+        "size512": 1024,
+        "partname": "frp"
+      },
+      {
+        "name": "sda5",
+        "ro": 1,
+        "start512": 298032,
+        "size512": 131072,
+        "partname": "efs"
+      },
+      {
+        "name": "sda6",
+        "ro": 1,
+        "start512": 429104,
+        "size512": 131072,
+        "partname": "efs_backup"
+      },
+      {
+        "name": "sda7",
+        "ro": 1,
+        "start512": 560176,
+        "size512": 131072,
+        "partname": "modem_userdata"
+      },
+      {
+        "name": "sda8",
+        "ro": 1,
+        "start512": 691248,
+        "size512": 131072,
+        "partname": "trusty_persist"
+      },
+      {
+        "name": "sda9",
+        "ro": 1,
+        "start512": 822320,
+        "size512": 262144,
+        "partname": "trusty_userdata"
+      },
+      {
+        "name": "sdb",
+        "ro": 1,
+        "start512": 0,
+        "size512": 65536,
+        "partname": "-"
+      },
+      {
+        "name": "sdb1",
+        "ro": 1,
+        "start512": 48,
+        "size512": 32,
+        "partname": "bl1_a"
+      },
+      {
+        "name": "sdb10",
+        "ro": 1,
+        "start512": 53424,
+        "size512": 8192,
+        "partname": "ldfw_a"
+      },
+      {
+        "name": "sdb11",
+        "ro": 1,
+        "start512": 61616,
+        "size512": 72,
+        "partname": "dpm_a"
+      },
+      {
+        "name": "sdb12",
+        "ro": 1,
+        "start512": 61688,
+        "size512": 704,
+        "partname": "gcf_a"
+      },
+      {
+        "name": "sdb2",
+        "ro": 1,
+        "start512": 80,
+        "size512": 160,
+        "partname": "pbl_a"
+      },
+      {
+        "name": "sdb3",
+        "ro": 1,
+        "start512": 240,
+        "size512": 1080,
+        "partname": "bl2_a"
+      },
+      {
+        "name": "sdb4",
+        "ro": 1,
+        "start512": 1320,
+        "size512": 200,
+        "partname": "dram_train_a"
+      },
+      {
+        "name": "sdb5",
+        "ro": 1,
+        "start512": 1520,
+        "size512": 8192,
+        "partname": "abl_a"
+      },
+      {
+        "name": "sdb6",
+        "ro": 1,
+        "start512": 9712,
+        "size512": 512,
+        "partname": "bl31_a"
+      },
+      {
+        "name": "sdb7",
+        "ro": 1,
+        "start512": 10224,
+        "size512": 40960,
+        "partname": "tzsw_a"
+      },
+      {
+        "name": "sdb8",
+        "ro": 1,
+        "start512": 51184,
+        "size512": 2048,
+        "partname": "gsa_a"
+      },
+      {
+        "name": "sdb9",
+        "ro": 1,
+        "start512": 53232,
+        "size512": 192,
+        "partname": "gsa_bl1_a"
+      },
+      {
+        "name": "sdc",
+        "ro": 1,
+        "start512": 0,
+        "size512": 65536,
+        "partname": "-"
+      },
+      {
+        "name": "sdc1",
+        "ro": 1,
+        "start512": 48,
+        "size512": 32,
+        "partname": "bl1_b"
+      },
+      {
+        "name": "sdc10",
+        "ro": 1,
+        "start512": 53424,
+        "size512": 8192,
+        "partname": "ldfw_b"
+      },
+      {
+        "name": "sdc11",
+        "ro": 1,
+        "start512": 61616,
+        "size512": 72,
+        "partname": "dpm_b"
+      },
+      {
+        "name": "sdc12",
+        "ro": 1,
+        "start512": 61688,
+        "size512": 704,
+        "partname": "gcf_b"
+      },
+      {
+        "name": "sdc2",
+        "ro": 1,
+        "start512": 80,
+        "size512": 160,
+        "partname": "pbl_b"
+      },
+      {
+        "name": "sdc3",
+        "ro": 1,
+        "start512": 240,
+        "size512": 1080,
+        "partname": "bl2_b"
+      },
+      {
+        "name": "sdc4",
+        "ro": 1,
+        "start512": 1320,
+        "size512": 200,
+        "partname": "dram_train_b"
+      },
+      {
+        "name": "sdc5",
+        "ro": 1,
+        "start512": 1520,
+        "size512": 8192,
+        "partname": "abl_b"
+      },
+      {
+        "name": "sdc6",
+        "ro": 1,
+        "start512": 9712,
+        "size512": 512,
+        "partname": "bl31_b"
+      },
+      {
+        "name": "sdc7",
+        "ro": 1,
+        "start512": 10224,
+        "size512": 40960,
+        "partname": "tzsw_b"
+      },
+      {
+        "name": "sdc8",
+        "ro": 1,
+        "start512": 51184,
+        "size512": 2048,
+        "partname": "gsa_b"
+      },
+      {
+        "name": "sdc9",
+        "ro": 1,
+        "start512": 53232,
+        "size512": 192,
+        "partname": "gsa_bl1_b"
+      },
+      {
+        "name": "sdd",
+        "ro": 1,
+        "start512": 0,
+        "size512": 8192,
+        "partname": "-"
+      },
+      {
+        "name": "sdd1",
+        "ro": 1,
+        "start512": 48,
+        "size512": 16,
+        "partname": "devinfo"
+      },
+      {
+        "name": "sdd2",
+        "ro": 1,
+        "start512": 64,
+        "size512": 16,
+        "partname": "pinfo"
+      },
+      {
+        "name": "sdd3",
+        "ro": 1,
+        "start512": 80,
+        "size512": 16,
+        "partname": "blenv"
+      },
+      {
+        "name": "sdd4",
+        "ro": 1,
+        "start512": 96,
+        "size512": 6560,
+        "partname": "mfg_data"
+      }
+    ],
+    "accepted": true
+  },
+  "assessment": {
+    "read_only_pass": true,
+    "lun_queue_geometry": {
+      "sda": {
+        "logical_block_size": 4096,
+        "physical_block_size": 4096
+      },
+      "sdb": {
+        "logical_block_size": 4096,
+        "physical_block_size": 4096
+      },
+      "sdc": {
+        "logical_block_size": 4096,
+        "physical_block_size": 4096
+      },
+      "sdd": {
+        "logical_block_size": 4096,
+        "physical_block_size": 4096
+      }
+    },
+    "all_62_android_partition_names_and_devices_match": true
+  }
+}
