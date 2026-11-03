@@ -10,6 +10,7 @@
     };
     compression = "xz";
     xzThreads = 1;
+    earlyInitScripts = lib.mkAfter (builtins.readFile ./shiba-init-stdio.sh);
     networking = {
       enable = true;
       interface = "usb0";
@@ -26,6 +27,7 @@
     };
   };
   boot = {
+    kernelParams = [ "printk.devkmsg=on" ];
     growPartition = false;
     # The measured full root plus LUKS metadata exceeds the old 25% quota.
     # This is a cap, not reserved memory; leave space above the payload for
@@ -88,7 +90,7 @@
       "ssh-ed25519 "*) ;;
       *) exit 1 ;;
     esac
-    printf 'SHIBA_STAGE2_SSH_HOST_KEY %s\n' "$public_key" > /dev/console
+    printf 'SHIBA_STAGE2_SSH_HOST_KEY %s\n' "$public_key" > /dev/kmsg
   '';
   users.users.root.openssh.authorizedKeys.keys = shibaAuthorizedKeys;
   system.nixos-init.enable = false;
