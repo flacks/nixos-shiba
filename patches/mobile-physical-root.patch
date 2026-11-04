@@ -1,0 +1,25 @@
+--- a/boot/init/tasks/luks.rb
++++ b/boot/init/tasks/luks.rb
+@@ -33,6 +33,10 @@
+     if Configuration["ramRoot"] && Configuration["ramRoot"]["enabled"] && mapper == "mobile-root"
+       raise "Wrong RAM root source" unless source == Tasks::RamRootDelivery::SOURCE
+       add_dependency(:Task, Tasks::RamRootDelivery.instance)
++    end
++    if Configuration["shibaPhysicalRoot"] && Configuration["shibaPhysicalRoot"]["enabled"] && mapper == "mobile-root"
++      raise "Wrong physical root source" unless source == Tasks::ShibaPhysicalRoot::SOURCE
++      add_dependency(:Task, Tasks::ShibaPhysicalRoot.instance)
+     end
+
+     # Current known and used keys
+--- a/boot/init/tasks/switch_root.rb
++++ b/boot/init/tasks/switch_root.rb
+@@ -503,6 +503,9 @@
+     if Configuration["ramRoot"] && Configuration["ramRoot"]["enabled"]
+       Tasks::RamRootDelivery.instance.verify_generation(selected_generation)
+     end
++    if Configuration["shibaPhysicalRoot"] && Configuration["shibaPhysicalRoot"]["enabled"]
++      Tasks::ShibaPhysicalRoot.instance.verify_generation(selected_generation)
++    end
+     init = File.join(selected_generation.path, "init")
+
+     # This is the traditional way we printed the init path.

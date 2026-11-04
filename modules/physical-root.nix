@@ -1,0 +1,77 @@
+{ config, lib, ... }:
+let
+  stage1 = config.mobile.boot.stage-1;
+  cfg = stage1.shibaPhysicalRoot;
+  devices = config.boot.initrd.luks.devices;
+  kernel = stage1.kernel.package;
+  source = "/dev/disk/by-partlabel/nixos-root";
+  release = "7.3.0-rc7-shiba-mobile-root1";
+in {
+  options.mobile.boot.stage-1.shibaPhysicalRoot = {
+    enable = lib.mkEnableOption "reviewed Shiba GPT verification before physical LUKS root unlock";
+    layoutDigest = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[0-9a-f]{64}");
+      default = null;
+      description = "Canonical fingerprint of separately validated and reviewed proposed GPT copies.";
+    };
+    helperSeconds = lib.mkOption {
+      type = lib.types.ints.between 1 30;
+      default = 15;
+      description = "Maximum lifetime of each owned metadata or grant helper while PID 1 feeds the watchdog.";
+    };
+  };
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.mobile.device.name == "google-shiba" && stage1.enable &&
+          stage1.stage == 1 && !stage1.standaloneRecovery;
+        message = "Physical Shiba root requires google-shiba stage 1 system boot.";
+      }
+      {
+        assertion = !stage1.ramRoot.enable && !stage1.gui.enable && stage1.luks.passwordInput == "ssh";
+        message = "Physical Shiba root requires headless SSH unlock with RAM delivery disabled.";
+      }
+      {
+        assertion = !(stage1.luks.unlockProviders ? mobile-root);
+        message = "Physical Shiba root requires its authenticated SSH passphrase path without an automatic unlock provider.";
+      }
+      {
+        assertion = stage1.ssh.enable && stage1.ssh.authorizedKeys != [ ] &&
+          !stage1.ssh.allowUnauthenticated && stage1.ssh.retireWithCgroup;
+        message = "Physical Shiba root requires authenticated SSH with owned session retirement.";
+      }
+      {
+        assertion = stage1.shibaWatchdog.enable;
+        message = "Physical Shiba root requires the qualified PID 1 watchdog handoff.";
+      }
+      {
+        assertion = cfg.layoutDigest != null;
+        message = "Physical Shiba root requires a reviewed GPT layout digest.";
+      }
+      {
+        assertion = devices ? mobile-root && devices.mobile-root.device == source &&
+          !devices.mobile-root.allowDiscards;
+        message = "Physical Shiba root requires mobile-root from nixos-root without discards.";
+      }
+      {
+        assertion = config.fileSystems."/".device == "/dev/mapper/mobile-root" &&
+          config.fileSystems."/".fsType == "ext4" && !config.fileSystems."/".autoFormat &&
+          !config.fileSystems."/".autoResize && !config.boot.growPartition;
+        message = "Physical Shiba root requires the fixed mobile-root ext4 filesystem without automatic formatting or resizing.";
+      }
+      {
+        assertion = kernel.modDirVersion == release && kernel.config.isYes "SHIBA_UFS_ROOT_WRITE" &&
+          !(kernel.config.isYes "SHIBA_UFS_READ_ONLY");
+        message = "Physical Shiba root requires its reviewed provisioned-root kernel.";
+      }
+    ];
+    mobile.boot.stage-1 = {
+      tasks = [ ./stage-1/tasks/shiba-physical-root-task.rb ];
+      bootConfig.shibaPhysicalRoot = {
+        enabled = true;
+        inherit (cfg) layoutDigest helperSeconds;
+        kernelRelease = release;
+      };
+    };
+  };
+}

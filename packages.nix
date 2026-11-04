@@ -24,6 +24,11 @@ let
     src = mobileNetworkSource;
     patches = [ ./patches/mobile-device-controls.patch ];
   };
+  mobileRamRootSource = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-ram-root";
+    src = mobileDeviceSource;
+    patches = [ ./patches/mobile-ram-root.patch ];
+  };
   ufsFilesystemWorker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
   ufsImageRestoreWorker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
   ufsImageReceiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
@@ -82,10 +87,11 @@ in {
   mobile-watchdog-source = mobileWatchdogSource;
   mobile-network-source = mobileNetworkSource;
   mobile-device-source = mobileDeviceSource;
-  mobile-ram-root-source = pkgs.applyPatches {
-    name = "mobile-nixos-shiba-ram-root";
-    src = mobileDeviceSource;
-    patches = [ ./patches/mobile-ram-root.patch ];
+  mobile-ram-root-source = mobileRamRootSource;
+  mobile-physical-root-source = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-physical-root";
+    src = mobileRamRootSource;
+    patches = [ ./patches/mobile-physical-root.patch ];
   };
   ufs-image-receiver = ufsImageReceiver;
   ufs-filesystem-worker = ufsFilesystemWorker;
