@@ -76,6 +76,7 @@ let
   ufsKernel = ufsKernelFrom inputs.linux-shiba;
   stage2ReadonlyKernel = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
   systemReadonlyKernel = ufsKernel "system-readonly" ./pkgs/kernel-system/config false;
+  rootKernel = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config false;
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = mobileWatchdogSource;
@@ -120,6 +121,14 @@ in {
   };
   kernel-system-config = ufsKernel "system-readonly" ./pkgs/kernel-system/config true;
   kernel-root-config = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config true;
+  kernel-root = rootKernel;
+  kernel-root-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
+    kernel = rootKernel;
+    profile = "system-root";
+    kernelPatches = [ ];
+    features = { };
+    randstructSeed = "";
+  };
   kernel-system-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = systemReadonlyKernel;
     profile = "system-readonly";

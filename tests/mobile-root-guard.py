@@ -38,6 +38,11 @@ class RootConfigTests(unittest.TestCase):
     def test_separate_root_mode_keeps_the_system_capabilities(self):
         self.current.verify(self.base, self.system, self.text)
 
+    def test_the_committed_native_config_has_the_root_role(self):
+        path = ROOT / 'pkgs/kernel-root/normalized.config'
+        self.assertTrue(path.is_file(), 'The native normalized root config is missing')
+        self.current.verify(self.base, self.system, path.read_text())
+
     def test_guard_handoffs_and_system_capabilities_are_required(self):
         required = (*self.base.REQUIRED, *self.base.SYSTEMD_REQUIRED,
                     *self.system.SYSTEM_REQUIRED, 'SHIBA_UFS_ROOT_WRITE', 'EFI', 'DMI', 'SECCOMP_FILTER')

@@ -13,10 +13,11 @@
 assert lib.assertMsg (randstructSeed == "") "The fixed Shiba kernel profile does not implement a randstruct seed override.";
 assert lib.assertMsg (kernelPatches == [ ]) "Apply Shiba kernel patches through the reviewed kernel source/profile, not the package interface.";
 assert lib.assertMsg (features == { }) "The fixed Shiba kernel profile does not implement additional NixOS feature requests.";
-assert lib.assertMsg (builtins.elem profile [ "stage2-readonly" "system-readonly" ]) "Unknown fixed Shiba Mobile kernel profile.";
+assert lib.assertMsg (builtins.elem profile [ "stage2-readonly" "system-readonly" "system-root" ]) "Unknown fixed Shiba Mobile kernel profile.";
 
 let
-  selected = if profile == "system-readonly" then import ../kernel-system/profile.nix else {
+  selected = if profile == "system-root" then import ../kernel-root/profile.nix
+    else if profile == "system-readonly" then import ../kernel-system/profile.nix else {
     moduleVersion = "7.3.0-rc7-shiba-stage2-ro1";
     referencePname = "pixel8-kernel-stage2-reference";
     mobilePname = "pixel8-kernel-stage2-mobile";
