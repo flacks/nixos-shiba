@@ -93,7 +93,8 @@ CONFIG_CONFIGFS_FS=y
 
 CONFIG_SHIBA_WDT_CORE_HANDOFF=y
 # CONFIG_SHIBA_UFS_READ_ONLY is not set
-# CONFIG_SHIBA_UFS_IMAGE_RESTORE_TEST is not set
+# The restore option is hidden without READ_ONLY; the role validator rejects it
+# unless it is n-or-absent. Do not request an invisible Kconfig value explicitly.
 CONFIG_SCSI=y
 CONFIG_SCSI_LOWLEVEL=y
 CONFIG_BLK_DEV_SD=y
