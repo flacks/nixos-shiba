@@ -19,6 +19,12 @@ preserving GrapheneOS B, production unlock/KDF policy, and OTA/firmware ownershi
 The bounded fixture does not qualify power-loss durability, UFS suspend/resume
 or the full storage capacity. Broader driver parity remains open.
 
+Stage 92 verified the physical-root init's refusal of the original GPT before
+requesting a write grant, followed by verified GrapheneOS B recovery. The
+32 GiB Android proposal remains unapplied. The host-only
+[original GPT transaction plan](docs/plans/2026-11-04-gpt-original-transaction.md)
+prepares an unchanged-layout metadata write qualification before partitioning.
+
 The [paired UFS profiles](docs/ufs-kernel-profiles.md),
 [compact userspace](docs/crypto-userspace.md),
 [headless unlock](docs/headless-luks.md),
