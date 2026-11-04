@@ -75,6 +75,54 @@ class ExpansionTests(unittest.TestCase):
                 self.assertEqual(sentinel.read_bytes(), b'preserve')
                 self.assertEqual(set(p.name for p in existing.iterdir()), {'sentinel'})
 
+    def test_inventory_disk_capacity_must_match_the_captured_headers(self):
+        module = importlib.import_module('shiba_storage_expand')
+        for delta in (-1, 1):
+            with self.subTest(native_block_delta=delta):
+                inventory = json.loads(json.dumps(self.fixture['inventory']))
+                for item in inventory['blocks']:
+                    if item['name'] in ('sda', 'sda34'):
+                        item['size512'] += delta * 8
+                copies = []
+                for source, header, table in ((self.primary, 4096, 8192), (self.backup, 16384, 0)):
+                    raw = bytearray(source)
+                    old_end = struct.unpack_from('<Q', raw, table + 33 * 128 + 40)[0]
+                    struct.pack_into('<Q', raw, table + 33 * 128 + 40, old_end + delta)
+                    struct.pack_into('<I', raw, header + 88, zlib.crc32(raw[table:table + 34 * 128]))
+                    struct.pack_into('<I', raw, header + 16, 0)
+                    struct.pack_into('<I', raw, header + 16, zlib.crc32(raw[header:header + 92]))
+                    copies.append(bytes(raw))
+                with self.assertRaises(ValueError):
+                    module.propose_expansion(*copies, inventory, self.fixture['assessment'], 32, ROOT_GUID)
+
+    def test_cli_json_inputs_refuse_fifo_symlink_and_oversized_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            (home / 'primary').write_bytes(self.primary)
+            (home / 'backup').write_bytes(self.backup)
+            for name in ('inventory', 'assessment'):
+                (home / name).write_text(json.dumps(self.fixture[name]))
+            fifo = home / 'fifo'
+            os.mkfifo(fifo)
+            for field in ('inventory', 'assessment'):
+                link = home / (field + '-link')
+                link.symlink_to(home / field)
+                huge = home / (field + '-huge')
+                raw = (home / field).read_bytes()
+                huge.write_bytes(raw + b' ' * (1024 * 1024 + 1 - len(raw)))
+                for invalid in (fifo, link, huge):
+                    with self.subTest(field=field, source=invalid.name):
+                        output = home / (field + '-' + invalid.name + '-proposal')
+                        command = [sys.executable, '-B', str(TOOL), '--inventory',
+                            str(invalid if field == 'inventory' else home / 'inventory'),
+                            '--assessment', str(invalid if field == 'assessment' else home / 'assessment'),
+                            '--primary-gpt', str(home / 'primary'), '--backup-gpt', str(home / 'backup'),
+                            '--root-guid', ROOT_GUID, '--output-directory', str(output)]
+                        result = subprocess.run(command, capture_output=True, text=True, timeout=2)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('regular file', result.stderr)
+                        self.assertFalse(output.exists())
+
     def test_special_snapshot_is_refused_before_a_data_open(self):
         module = importlib.import_module('shiba_storage_expand')
         self.assertTrue(hasattr(module, 'read_source_snapshot'), 'Metadata-first snapshot opening is missing')

@@ -23,13 +23,15 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def read_source_snapshot(path, expected_bytes):
+def read_regular_file(path, maximum_bytes, *, exact_bytes=None):
     metadata = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     descriptor = None
     try:
         before = os.fstat(metadata)
-        require(stat.S_ISREG(before.st_mode) and before.st_size == expected_bytes,
-                'The source must be a regular file of the captured size')
+        require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= maximum_bytes
+                and (exact_bytes is None or before.st_size == exact_bytes),
+                'The source must be a regular file within its permitted size')
+        expected_bytes = before.st_size
         descriptor = os.open('/proc/self/fd/' + str(metadata), os.O_RDONLY | os.O_CLOEXEC)
         raw = bytearray()
         while len(raw) <= expected_bytes:
@@ -47,6 +49,10 @@ def read_source_snapshot(path, expected_bytes):
         if descriptor is not None:
             os.close(descriptor)
         os.close(metadata)
+
+
+def read_source_snapshot(path, expected_bytes):
+    return read_regular_file(path, expected_bytes, exact_bytes=expected_bytes)
 
 
 def unique_root_guid(value, gpt):
@@ -70,6 +76,9 @@ def changed_blocks(before, after, start_lba):
 def original_layout(primary, backup, inventory, assessment, android_gib, root_guid):
     require(type(primary) is bytes and type(backup) is bytes, 'Immutable snapshot bytes are required')
     layout = build_proposal(inventory, assessment, android_gib)
+    disk = next(item for item in inventory['blocks'] if item['name'] == 'sda')
+    require(disk['size512'] == TOTAL_BLOCKS * 8,
+            'The inventory disk capacity differs from the captured header geometry')
     gpt = parse_copies(primary, backup, TOTAL_BLOCKS, profile='shiba-captured-34')
     actual = {f"sda{item['number']}": (item['partname'], item['first_lba'] * 8,
               (item['last_lba'] - item['first_lba'] + 1) * 8) for item in gpt['partitions']}
@@ -220,7 +229,8 @@ def main():
         primary, backup, manifest = propose_expansion(
             read_source_snapshot(args.primary_gpt, 6 * BLOCK_BYTES),
             read_source_snapshot(args.backup_gpt, 5 * BLOCK_BYTES),
-            json.loads(args.inventory.read_bytes()), json.loads(args.assessment.read_bytes()),
+            json.loads(read_regular_file(args.inventory, 1024 * 1024)),
+            json.loads(read_regular_file(args.assessment, 1024 * 1024)),
             args.android_gib, args.root_guid)
         digest = write_artifacts(args.output_directory, primary, backup, manifest)
     except (ValueError, OSError) as error:

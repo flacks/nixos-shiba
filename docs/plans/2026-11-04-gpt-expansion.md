@@ -13,6 +13,9 @@ Add `tools/shiba_storage_expand.py` and `tests/storage-expansion.py`. Read the
 two bounded regular-file snapshots with the explicit observed-format verifier
 and compare every original LUN 0 mapping with the qualified inventory. Use the
 existing layout planner for the owner's 16 or 32 GiB choices.
+Bind the inventory's disk capacity to the captured header geometry. Open all
+four sources through held regular-file descriptors; JSON inputs are bounded
+to 1 MiB and raw snapshots require their exact captured lengths.
 
 Generate copies that preserve the original PMBR and all header fields except
 entry count and table/header CRCs. Expand the declared array to 128 entries
