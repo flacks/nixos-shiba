@@ -26,6 +26,8 @@ typedef uint64_t u64;
 struct device_node { const char *path, *compatible; };
 struct device { struct device_node *of_node; };
 static const char *machine;
+static bool root_armed;
+bool shiba_ufs_root_write_enabled(void) { return root_armed; }
 static bool of_machine_is_compatible(const char *name) { return !strcmp(machine, name); }
 static bool of_device_is_compatible(const struct device_node *node, const char *name)
 { return node && !strcmp(node->compatible, name); }
@@ -62,7 +64,7 @@ static int sd_do_mode_sense(struct scsi_disk *s, int a, int b, unsigned char *p,
 }
 """ + wp.group() + """
 int check(const char *root, const char *path, const char *compatible,
-          uint64_t lun, unsigned int lbs, int device_kind, int wp)
+          uint64_t lun, unsigned int lbs, int device_kind, int wp, int armed)
 {
     struct device_node node = { path, compatible };
     struct device dev = { device_kind == 1 ? NULL : &node };
@@ -71,7 +73,7 @@ int check(const char *root, const char *path, const char *compatible,
     struct disk disk = { 0 };
     struct scsi_disk sdkp = { .device=&sdp, .disk=&disk, .first_scan=1 };
     unsigned char buffer[256] = { 0 };
-    machine = root; physical_wp = wp; sense_calls = 0;
+    machine = root; physical_wp = wp; sense_calls = 0; root_armed = armed;
     sd_read_write_protect_flag(&sdkp, buffer);
     return disk.ro | (sdkp.write_prot << 1) | (sense_calls << 2);
 }
@@ -80,16 +82,19 @@ cases = 0
 with tempfile.TemporaryDirectory(prefix="shiba-block-disk-") as tmp:
     p = Path(tmp)
     (p / "disk.c").write_text(source)
-    for handoff, block, filesystem in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1)):
-        out = p / f"disk-{handoff}-{block}-{filesystem}.so"
+    for handoff, block, filesystem, root_mode, armed in (
+            (0, 0, 0, 0, 0), (1, 0, 0, 0, 0), (1, 1, 0, 0, 0),
+            (1, 0, 1, 0, 0), (1, 0, 0, 1, 0), (1, 0, 0, 1, 1)):
+        out = p / f"disk-{handoff}-{block}-{filesystem}-{root_mode}-{armed}.so"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                         "-fsanitize=undefined", f"-DCONFIG_SHIBA_UFS_HANDOFF={handoff}",
                         f"-DCONFIG_SHIBA_UFS_BLOCK_WRITE_TEST={block}",
                         f"-DCONFIG_SHIBA_UFS_FILESYSTEM_TEST={filesystem}", str(p / "disk.c"),
+                        f"-DCONFIG_SHIBA_UFS_ROOT_WRITE={root_mode}",
                         "-o", str(out)], check=True)
         lib = ctypes.CDLL(str(out))
         lib.check.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-                              ctypes.c_uint64, ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+                              ctypes.c_uint64, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         for machine in ("google,ZUMA SHIBA", "google,ZUMA HUSKY", "google,shiba"):
             for path in ("/shiba-ufs-handoff/ufs@13200000", "/ufs@13200000", "/shiba-ufs-handoff/ufs@13300000"):
                 for compatible in ("google,zumapro-ufs", "samsung,exynos7-ufs"):
@@ -98,13 +103,13 @@ with tempfile.TemporaryDirectory(prefix="shiba-block-disk-") as tmp:
                             for kind in (0, 1, 2):
                                 for physical in (0, 1):
                                     guard = handoff and machine == "google,ZUMA SHIBA"
-                                    exempt = ((block or filesystem) and not kind and lun == 0 and lbs == 4096 and
+                                    exempt = ((block or filesystem or (root_mode and armed)) and not kind and lun == 0 and lbs == 4096 and
                                               path == "/shiba-ufs-handoff/ufs@13200000" and
                                               compatible == "google,zumapro-ufs")
                                     forced = guard and not exempt
                                     expected = 3 if forced else 4 | (3 if physical else 0)
                                     result = lib.check(machine.encode(), path.encode(), compatible.encode(),
-                                                       lun, lbs, kind, physical)
+                                                       lun, lbs, kind, physical, armed)
                                     assert result == expected, (handoff, block, filesystem, machine, path, compatible,
                                                                 lun, lbs, kind, physical, result, expected)
                                     cases += 1
