@@ -15,6 +15,8 @@ end
 $fixture = NATIVE ? ENV['SHIBA_NATIVE_FIXTURE'] : Dir.mktmpdir('shiba-root-generation-', '/dev/shm')
 GENERATION = '/nix/store/' + 'a' * 32 + '-nixos-system-shiba-test'
 MAPPER_DEVICE = 253 * 256
+PARTITION_MINOR = MODE == 'valid-high-minor' ? 65537 : 37
+PARTITION_DEVICE = MODE == 'valid-high-minor' ? 268501761 : 66341
 
 def mapped(path)
   return path if path.start_with?($fixture + '/')
@@ -27,7 +29,7 @@ begin
     files = {
       '/sys/class/block/dm-0/dm/name' => "mobile-root\n",
       '/sys/class/block/dm-0/dm/uuid' => MODE == 'linear-mapper' ? "LINEAR\n" : "CRYPT-LUKS2-" + 'b' * 32 + "-mobile-root\n",
-      '/sys/class/block/sda35/dev' => "8:35\n",
+      '/sys/class/block/sda35/dev' => MODE == 'bad-partition-number' ? "259:37\nextra\n" : "259:#{PARTITION_MINOR}\n",
       '/dev/mapper/mobile-root' => '', '/dev/dm-0' => '', '/dev/sda35' => '',
       '/mnt' + GENERATION + '/init' => '#!/bin/sh',
       '/mnt' + GENERATION + '/shiba-watchdog-handoff.json' => '{}',
@@ -44,7 +46,7 @@ begin
       FileUtils.mkdir_p(mapped('/sys/class/block/dm-0/slaves/sda34'))
     end
     FileUtils.mkdir_p(mapped('/dev/disk/by-partlabel'))
-    File.symlink('../../sda35', mapped('/dev/disk/by-partlabel/nixos-root'))
+    File.symlink(MODE == 'wrong-label' ? '../../dm-0' : '../../sda35', mapped('/dev/disk/by-partlabel/nixos-root'))
     FileUtils.mkdir_p(mapped('/mnt/nix/var/nix/profiles'))
     File.symlink('system-1-link', mapped('/mnt/nix/var/nix/profiles/system'))
     File.symlink(GENERATION, mapped('/mnt/nix/var/nix/profiles/system-1-link'))
@@ -83,7 +85,8 @@ begin
     def blockdev?; mapped_block? || real_blockdev?; end
     def rdev
       return MAPPER_DEVICE + 1 if MODE == 'wrong-mapper' && identity?($dm_identity)
-      identity?($part_identity) ? 0x823 : (mapped_block? ? MAPPER_DEVICE : real_rdev)
+      return PARTITION_DEVICE + 1 if MODE == 'wrong-partition-node' && identity?($part_identity)
+      identity?($part_identity) ? PARTITION_DEVICE : (mapped_block? ? MAPPER_DEVICE : real_rdev)
     end
     def dev
       return MAPPER_DEVICE + 1 if MODE == 'wrong-mount-device' && identity?($mount_identity)
@@ -120,7 +123,7 @@ begin
   begin
     raise 'Valid mounted physical-root generation was refused' unless task.verify_generation(selected) == true
   rescue => error
-    raise error if MODE == 'valid'
+    raise error if ['valid', 'valid-high-minor'].include?(MODE)
     expected = {
       'unverified' => 'layout was not verified', 'linear-mapper' => 'not a LUKS2 mapping',
       'wrong-mapper' => 'mapping device differs', 'wrong-slave' => 'wrong backing device',
@@ -128,11 +131,13 @@ begin
       'read-only-mount' => 'expected writable ext4 mount', 'wrong-filesystem' => 'expected writable ext4 mount',
       'writable-init' => 'Invalid mounted physical-root artifact', 'nonexecutable-init' => 'Invalid mounted physical-root artifact',
       'writable-marker' => 'Invalid mounted physical-root artifact',
+      'wrong-partition-node' => 'partition device differs', 'wrong-label' => 'source device differs',
+      'bad-partition-number' => 'Invalid physical-root partition device number',
     }.fetch(MODE)
     raise error unless error.to_s.include?(expected)
     refused = true
   end
-  raise 'An invalid physical root was accepted' unless refused == (MODE != 'valid')
+  raise 'An invalid physical root was accepted' unless refused == !['valid', 'valid-high-minor'].include?(MODE)
   puts 'PASS physical-root generation ' + MODE
 ensure
   FileUtils.chmod_R(0700, $fixture) if !NATIVE && $fixture && File.directory?($fixture)

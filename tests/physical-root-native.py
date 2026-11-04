@@ -32,7 +32,7 @@ unshare=os.path.realpath(shutil.which('unshare'))
 root=Path(tempfile.mkdtemp(prefix='shiba-physical-root-native-',dir='/dev/shm'));root.chmod(0o700)
 results=[];cleanup_safe=True
 task_cases=['valid','bad-digest','changed-copy','wrong-device','wrong-release','existing-directory','hash-failed','hash-timeout','old-layout']
-generation_cases=['valid','unverified','linear-mapper','wrong-mapper','wrong-slave','extra-slave','wrong-mount-device','read-only-mount','wrong-filesystem','writable-init','nonexecutable-init','writable-marker']
+generation_cases=['valid','unverified','linear-mapper','wrong-mapper','wrong-slave','extra-slave','wrong-mount-device','read-only-mount','wrong-filesystem','writable-init','nonexecutable-init','writable-marker','valid-high-minor','wrong-partition-node','wrong-label','bad-partition-number']
 def write(path,data,mode=0o600):
  path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data if isinstance(data,bytes) else data.encode());path.chmod(mode)
 def task_fixture(home,mode):
@@ -52,13 +52,13 @@ def task_fixture(home,mode):
 def generation_fixture(home,mode):
  generation='/nix/store/'+'a'*32+'-nixos-system-shiba-test'
  fields={'sys/class/block/dm-0/dm/name':'mobile-root\n','sys/class/block/dm-0/dm/uuid':('LINEAR\n' if mode=='linear-mapper' else 'CRYPT-LUKS2-'+'b'*32+'-mobile-root\n'),
-         'sys/class/block/sda35/dev':'8:35\n','dev/mapper/mobile-root':'','dev/dm-0':'','dev/sda35':'',
+         'sys/class/block/sda35/dev':('259:37\nextra\n' if mode=='bad-partition-number' else '259:'+('65537' if mode=='valid-high-minor' else '37')+'\n'),'dev/mapper/mobile-root':'','dev/dm-0':'','dev/sda35':'',
          'mnt'+generation+'/init':'#!/bin/sh','mnt'+generation+'/shiba-watchdog-handoff.json':'{}'}
  for name,value in fields.items():write(home/name,value,0o555)
  slave=home/'sys/class/block/dm-0/slaves'
  (slave/('sda34' if mode=='wrong-slave' else 'sda35')).mkdir(parents=True)
  if mode=='extra-slave':(slave/'sda34').mkdir()
- label=home/'dev/disk/by-partlabel';label.mkdir(parents=True);(label/'nixos-root').symlink_to('../../sda35')
+ label=home/'dev/disk/by-partlabel';label.mkdir(parents=True);(label/'nixos-root').symlink_to('../../dm-0' if mode=='wrong-label' else '../../sda35')
  profiles=home/'mnt/nix/var/nix/profiles';profiles.mkdir(parents=True)
  (profiles/'system').symlink_to('system-1-link');(profiles/'system-1-link').symlink_to(generation)
  if mode=='writable-init':(home/('mnt'+generation+'/init')).chmod(0o755)

@@ -18,7 +18,8 @@ class PhysicalRootGenerationTests(unittest.TestCase):
     def test_real_generation_resolution_and_device_refusal(self):
         for mode in ['valid', 'unverified', 'linear-mapper', 'wrong-mapper', 'wrong-slave',
                      'extra-slave', 'wrong-mount-device', 'read-only-mount', 'wrong-filesystem',
-                     'writable-init', 'nonexecutable-init', 'writable-marker']:
+                     'writable-init', 'nonexecutable-init', 'writable-marker', 'valid-high-minor',
+                     'wrong-partition-node', 'wrong-label', 'bad-partition-number']:
             with self.subTest(mode=mode):
                 command = [arguments.ruby, str(ROOT / 'tests/physical-root-generation.rb'),
                     str(ROOT / 'modules/stage-1/tasks/shiba-physical-root-task.rb'),

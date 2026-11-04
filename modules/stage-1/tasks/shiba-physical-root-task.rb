@@ -110,9 +110,19 @@ class Tasks::ShibaPhysicalRoot < SingletonTask
     unless slaves == ["/sys/class/block/" + device + "/slaves/sda35"]
       raise "Physical-root mapping has the wrong backing device"
     end
-    require_scalar("/sys/class/block/sda35/dev", "8:35\n")
+    number = File.read("/sys/class/block/sda35/dev").match(/\A(0|[1-9][0-9]*):(0|[1-9][0-9]*)\n\z/)
+    unless number && number[1].length <= 4 && number[2].length <= 7 &&
+        number[1].to_i > 0 && number[1].to_i <= 4095 && number[2].to_i <= 1048575
+      raise "Invalid physical-root partition device number"
+    end
+    major, minor = number[1].to_i, number[2].to_i
+    expected = ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & ~0xff) << 12)
+    partition = File.stat("/dev/sda35")
+    unless partition.blockdev? && partition.rdev == expected
+      raise "Physical-root partition device differs"
+    end
     source = File.stat(SOURCE)
-    unless source.blockdev? && source.rdev == 0x823
+    unless source.blockdev? && source.rdev == partition.rdev
       raise "Physical-root source device differs"
     end
     mount = File.lstat("/mnt")
