@@ -48,7 +48,8 @@ def task_fixture(home,mode):
   file.truncate(62436352*4096);file.write(primary);file.seek(62436347*4096);file.write(base64.b64decode(p['metadata'][prefix+'backup']))
  if mode=='existing-directory':write(home/'run/shiba-physical-root/sentinel','preserve')
  if mode in ['hash-failed','hash-timeout']:
-  write(home/'hash-probe','#!'+python+'\n'+('import time;time.sleep(30)\n' if mode=='hash-timeout' else 'raise SystemExit(7)\n'),0o555)
+  busybox=p['runtime']['busybox']['path']
+  write(home/'hash-probe','#!'+busybox+' sh\n'+('exec '+busybox+' sleep 30\n' if mode=='hash-timeout' else 'exit 7\n'),0o555)
 def generation_fixture(home,mode):
  generation='/nix/store/'+'a'*32+'-nixos-system-shiba-test'
  fields={'sys/class/block/dm-0/dm/name':'mobile-root\n','sys/class/block/dm-0/dm/uuid':('LINEAR\n' if mode=='linear-mapper' else 'CRYPT-LUKS2-'+'b'*32+'-mobile-root\n'),
@@ -83,9 +84,9 @@ try:
     (task_fixture if kind=='task' else generation_fixture)(home,mode)
     settings={'SHIBA_NATIVE_FIXTURE':str(home),'SHIBA_NATIVE_CASE':mode,'SHIBA_NATIVE_DIGEST':p['digest'],
               'SHIBA_NATIVE_TOOLS':str(tools)}
-    if p.get('libraries'):settings['LD_LIBRARY_PATH']=p['libraries']
     entry=root/(kind+'-'+mode+'-pid1.py')
     entry.write_text('import os,signal\nassert os.getpid()==1\nsignal.signal(signal.SIGCHLD,signal.SIG_DFL)\n'
+      +('os.environ["LD_LIBRARY_PATH"]='+repr(p['libraries'])+'\n' if p.get('libraries') else '')
       +'os.execv('+repr(p['runtime']['loader']['path'])+','+repr([p['runtime']['loader']['path'],str(bytecodes[kind])])+')\n')
     namespace=[unshare,'--user','--map-root-user','--pid','--fork','--kill-child=KILL','--mount-proc',python,'-B',str(entry)]
     worker='import os;os.environ.update('+repr(settings)+');os.execv('+repr(unshare)+','+repr(namespace)+')'
