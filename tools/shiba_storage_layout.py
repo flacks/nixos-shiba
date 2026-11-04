@@ -6,7 +6,7 @@ import argparse
 import json
 import re
 
-from shiba_storage_gpt import GPTError, parse_copies, read_snapshot
+from shiba_storage_gpt import FORMAT_PROFILES, GPTError, parse_copies, read_snapshot
 
 
 class LayoutError(ValueError):
@@ -157,6 +157,7 @@ def main():
     parser.add_argument('--android-gib', type=int, default=32)
     parser.add_argument('--primary-gpt', type=Path)
     parser.add_argument('--backup-gpt', type=Path)
+    parser.add_argument('--gpt-profile', choices=FORMAT_PROFILES, default='uefi-native-128')
     args = parser.parse_args()
     try:
         inventory = json.loads(args.inventory.read_bytes())
@@ -164,11 +165,13 @@ def main():
                                   args.android_gib)
         require((args.primary_gpt is None) == (args.backup_gpt is None),
                 'GPT primary and backup snapshots must be supplied together')
+        require(args.gpt_profile == 'uefi-native-128' or args.primary_gpt is not None,
+                'The captured format profile requires both raw snapshots')
         if args.primary_gpt is not None:
             disk = next(item for item in inventory['blocks'] if item['name'] == 'sda')
             gpt = parse_copies(read_snapshot(args.primary_gpt, 6 * 4096),
                                read_snapshot(args.backup_gpt, 5 * 4096),
-                               disk['size512'] // 8)
+                               disk['size512'] // 8, profile=args.gpt_profile)
             actual = {f"sda{item['number']}": (item['partname'], item['first_lba'] * 8,
                       (item['last_lba'] - item['first_lba'] + 1) * 8)
                       for item in gpt['partitions']}
@@ -178,6 +181,11 @@ def main():
             require(actual == expected, 'GPT does not match captured partition geometry')
             proposal['gpt'] = gpt
             proposal['raw_gpt_verified'] = True
+            proposal['gpt_table_expansion_required'] = gpt['gpt_table_expansion_required']
+            if gpt['gpt_table_expansion_required']:
+                proposal['blockers'].append(
+                    'The captured table declares only 34 entries; adding entry 35 requires '
+                    'a separately qualified table expansion. Zero reserved padding is not a free entry.')
     except (LayoutError, GPTError, json.JSONDecodeError, UnicodeError, OSError) as error:
         parser.error(str(error))
     print(json.dumps(proposal, indent=2))

@@ -19,8 +19,10 @@ The stage 71 inventory and native queue assessment establish 4096-byte logical
 blocks. LUN 0 has 499,490,816 Linux 512-byte sectors. The final partition is
 userdata, start 19,599,152 and size 479,891,624 in those units. Its end leaves
 five native blocks for the backup GPT. The first partition starts at native
-block 6. Raw GPT headers, CRCs, GUIDs and unused entries are not captured yet.
-Unprivileged Android did not expose the queried block geometry on this run.
+block 6. Stage 91 captured both raw GPT regions twice and preserved them privately.
+Its strict initial parser rejected the observed PMBR/table format; the explicit
+host profile described below qualifies that format separately. Unprivileged
+Android did not expose the queried block geometry.
 
 Proposed 32 GiB split, preserving userdata's start and all other partitions:
 
@@ -97,6 +99,21 @@ extent mismatches; that compatibility does not qualify the phone's unknown
 format. A noncanonical capture remains preserved and unqualified for analysis.
 The reader performs no repair or normalization. Layout-only checks reserve the
 primary six and backup five native blocks on every modeled LUN.
+
+The stage 91 capture subsequently established a different actual format:
+saturated PMBR size, 34 declared 128-byte entries, 4352-byte table CRC coverage,
+and the same four-block reserved table footprint in each copy. All 34 original
+entries are occupied. The explicit `shiba-captured-34` host profile verifies this
+observed format, complete mirrors, zero reserved padding and captured geometry.
+The default remains the strict 128-entry native-block profile. No bytes are
+repaired or normalized to pass either profile.
+
+Entry 35 is outside the captured header's declared array. Zero reserved bytes
+do not make it an existing unused GPT entry. The layout CLI reports the required
+table expansion as a blocker; `raw_gpt_verified` means the supplied metadata
+passes the selected profile, not that a new entry or device write is qualified.
+The frozen stage 91 result retains its original strict-parser failure. A later
+offline assessment can qualify those same preserved copies separately.
 
 ## Read-only snapshot packet
 
