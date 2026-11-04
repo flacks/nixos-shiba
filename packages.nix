@@ -31,15 +31,15 @@ let
   cryptoDebugUtils = pkgs.callPackage ./pkgs/crypto-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
   };
-  watchdogKernel = configFile: configOnly:
+  watchdogKernelFrom = kernelSrc: configFile: configOnly:
     (pkgs.callPackage ./pkgs/kernel {
-      kernelSrc = inputs.linux-shiba;
-      inherit configOnly configFile;
+      inherit kernelSrc configOnly configFile;
     }).overrideAttrs (old: {
       postConfigure = (old.postConfigure or "") + ''
         python3 ${./pkgs/kernel/verify-watchdog-core-config.py} .config
       '';
     });
+  watchdogKernel = watchdogKernelFrom inputs.linux-shiba;
   ufsAuditObjects = [
     "drivers/ufs/core/ufshcd"
     "drivers/scsi/sd"
@@ -50,10 +50,17 @@ let
     "drivers/soc/samsung/shiba-usb-handoff"
     "drivers/clk/samsung/clk-shiba-peric1"
   ];
-  ufsKernel = profile: configFile: configOnly:
-    (watchdogKernel configFile configOnly).overrideAttrs (old: {
+  ufsValidator = profile:
+    if profile == "system-root" then
+      "python3 ${./pkgs/kernel-root/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} ${./pkgs/kernel-system/verify-profile.py}"
+    else if profile == "system-readonly" then
+      "python3 ${./pkgs/kernel-system/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} ${profile}"
+    else
+      "python3 ${./pkgs/kernel/verify-ufs-profile.py} ${profile}";
+  ufsKernelFrom = kernelSrc: profile: configFile: configOnly:
+    (watchdogKernelFrom kernelSrc configFile configOnly).overrideAttrs (old: {
       postConfigure = (old.postConfigure or "") + ''
-        python3 ${if profile == "system-readonly" then "${./pkgs/kernel-system/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py}" else ./pkgs/kernel/verify-ufs-profile.py} ${profile} .config
+        ${ufsValidator profile} .config
       '';
       makeFlags = (old.makeFlags or [ ]) ++ pkgs.lib.optionals (!configOnly)
         (map (stem: "CFLAGS_${builtins.baseNameOf stem}.o=-Werror") ufsAuditObjects);
@@ -66,6 +73,7 @@ let
         done
       '';
     });
+  ufsKernel = ufsKernelFrom inputs.linux-shiba;
   stage2ReadonlyKernel = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
   systemReadonlyKernel = ufsKernel "system-readonly" ./pkgs/kernel-system/config false;
 in {
@@ -111,6 +119,7 @@ in {
     randstructSeed = "";
   };
   kernel-system-config = ufsKernel "system-readonly" ./pkgs/kernel-system/config true;
+  kernel-root-config = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config true;
   kernel-system-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = systemReadonlyKernel;
     profile = "system-readonly";

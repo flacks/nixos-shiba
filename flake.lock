@@ -18,6 +18,25 @@
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
       }
     },
+    "linux-shiba-root": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793802820,
+        "narHash": "sha256-SUEVF0jsVLFF8RH6g3I4PK+U0bKsUjiKA9AOY/T5anw=",
+        "ref": "refs/heads/shiba/bringup",
+        "rev": "537cbff09c2b88ca5301ec82b6b6bcdc2b01a4bd",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+      },
+      "original": {
+        "ref": "refs/heads/shiba/bringup",
+        "rev": "537cbff09c2b88ca5301ec82b6b6bcdc2b01a4bd",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+      }
+    },
     "mobile-nixos": {
       "flake": false,
       "locked": {
@@ -55,6 +74,7 @@
     "root": {
       "inputs": {
         "linux-shiba": "linux-shiba",
+        "linux-shiba-root": "linux-shiba-root",
         "mobile-nixos": "mobile-nixos",
         "nixpkgs": "nixpkgs"
       }
