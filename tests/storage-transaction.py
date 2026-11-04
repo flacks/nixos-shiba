@@ -64,6 +64,7 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(plan.get('fresh_original_pair_required'))
         self.assertTrue(plan.get('all_lun0_partitions_unmounted_required'))
         self.assertTrue(plan.get('separate_kernel_metadata_profile_required'))
+        self.assertTrue(plan.get('final_original_pair_readback_required'))
         self.assertEqual(plan.get('on_uncertain_completion'), 'stop_and_require_recovery')
         self.assertEqual(plan.get('maximum_payload_bytes'), 16384)
         self.assertEqual(plan.get('maximum_userspace_write_calls'), 4)
@@ -231,6 +232,46 @@ class TransactionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     module.write_artifacts(output, blocks, plan)
             self.assertFalse((output / 'manifest.json').exists())
+
+    def test_library_refuses_escaped_names_and_unbound_payloads_before_creating_output(self):
+        module = importlib.import_module('shiba_storage_transaction')
+        blocks, plan = self.prepare()
+        first = next(iter(blocks))
+        variants = []
+        escaped = dict(blocks)
+        escaped['../escaped.bin'] = escaped.pop(first)
+        variants.append(('escaped', escaped, plan))
+        corrupted = dict(blocks)
+        corrupted[first] = b'\xff' * 4096
+        variants.append(('unbound', corrupted, plan))
+        short = dict(blocks)
+        short[first] = blocks[first][:-1]
+        variants.append(('short', short, plan))
+        mutable = dict(blocks)
+        mutable[first] = bytearray(blocks[first])
+        variants.append(('mutable', mutable, plan))
+        for field, value in (('native_lba', 6), ('native_blocks', True),
+                             ('payload_file', '../escape.bin'), ('sequence', 2),
+                             ('payload_sha256', '0' * 64), ('after_write', [])):
+            changed = json.loads(json.dumps(plan))
+            changed['operations'][0][field] = value
+            variants.append((field, blocks, changed))
+        changed = json.loads(json.dumps(plan))
+        changed['operations'].reverse()
+        variants.append(('order', blocks, changed))
+        for field, value in (('layout_change', True), ('maximum_userspace_write_calls', 5),
+                             ('final_original_pair_readback_required', False),
+                             ('original_sha256', None), ('proposed_sha256', {'primary': 'bad'}),
+                             ('proposal_manifest_canonical_sha256', 'bad'), ('extra', True)):
+            changed = dict(plan, **{field: value})
+            variants.append((field, blocks, changed))
+        for label, values, manifest in variants:
+            with self.subTest(change=label), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / 'packet'
+                with self.assertRaises(ValueError):
+                    module.write_artifacts(output, values, manifest)
+                self.assertFalse(output.exists())
+                self.assertEqual(list(Path(temporary).iterdir()), [])
 
     def command(self, home, output):
         inputs = {

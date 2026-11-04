@@ -24,6 +24,10 @@ header, primary table, primary header. Each payload is exactly 4096 bytes. Bind
 the original and proposed snapshots, proposal manifest, offsets, payload hashes
 and required checks in a manifest. Create a new private directory with read-only
 artifacts. There is no device writer, Fastboot command or apply option.
+The library writer validates the four fixed payload names, immutable block sizes,
+operation order, geometry, hashes and fixed transaction contract before creating
+the output directory. Require final direct equality of both complete original
+snapshots after the per-write checks, before returning to Android.
 
 Use behavioral tests for exact block extraction, source/proposal refusal, private
 file handling and the CLI. Independently decode CRCs in a synthetic transaction
