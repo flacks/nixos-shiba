@@ -64,6 +64,7 @@ static int gpt_submit_io(void *context, const char *phase, const unsigned char *
 	h.interface_id = 'S'; h.cmdp = (unsigned char *)cdb; h.cmd_len = (unsigned char)n;
 	h.dxfer_direction = direction; h.dxferp = buffer; h.dxfer_len = bytes;
 	h.sbp = sense; h.mx_sb_len = sizeof(sense); h.timeout = 10000;
+	if (gpt_abort_requested) return -1;
 	errno = 0;
 	/* One synchronous ioctl. No alarm, child timeout, retry, output or
 	 * descriptor replacement can start another request before it retires.
@@ -142,12 +143,14 @@ static int gpt_target_ready(void *context)
 	struct timespec now;
 	unsigned long long bytes = 0;
 	int ro = 0, logical = 0, physical = 0;
-	return !clock_gettime(CLOCK_BOOTTIME, &now) && now.tv_sec < 300 &&
+	if (!(!clock_gettime(CLOCK_BOOTTIME, &now) && now.tv_sec < 300 &&
 		!fstat(c->fd, &s) && S_ISBLK(s.st_mode) && s.st_rdev == makedev(8, 0) &&
 		!ioctl(c->fd, BLKROGET, &ro) && ro == 1 &&
 		!ioctl(c->fd, BLKSSZGET, &logical) && logical == 4096 &&
 		!ioctl(c->fd, BLKPBSZGET, &physical) && physical == 4096 &&
-		!ioctl(c->fd, BLKGETSIZE64, &bytes) && bytes == 499490816ULL * 512 && gpt_preflight();
+		!ioctl(c->fd, BLKGETSIZE64, &bytes) && bytes == 499490816ULL * 512)) return 0;
+	if (!gpt_preflight()) return 0;
+	return !clock_gettime(CLOCK_BOOTTIME, &now) && now.tv_sec < 300;
 }
 
 static int gpt_sysfs_fd(int flags)

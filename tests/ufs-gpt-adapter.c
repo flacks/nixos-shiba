@@ -49,6 +49,10 @@ int main(void)
 		assert((rc==0)==(fault==0));
 	}
 	assert(ioctl_calls==12 && c.io_count==12);
+	gpt_abort_requested=1;
+	assert(gpt_submit_io(&c,"cancelled",cdb,sizeof(cdb),SG_DXFER_FROM_DEV,data,sizeof(data))<0);
+	assert(ioctl_calls==12 && c.io_count==12);
+	gpt_abort_requested=0;
 	c.io_count=22;
 	assert(gpt_submit_io(&c,"overflow",cdb,sizeof(cdb),SG_DXFER_FROM_DEV,data,sizeof(data))<0);
 	assert(ioctl_calls==12);

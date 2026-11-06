@@ -36,7 +36,11 @@ The successful stream has 22 SCSI commands: 14 reads, four writes and four
 flushes. It has no userspace command retries or asynchronous recovery stream.
 
 Every syscall and SCSI status, sense length and residual must indicate complete
-success. An error, mismatch or cancellation stops further device commands.
+success. An error or mismatch stops further device commands. Cooperative
+cancellation is checked after payload copying and before submission; it cannot
+cancel or retire a command already admitted. The admission deadline is checked
+again after each preflight child retires, and shell metadata producers must
+return success as well as the expected content.
 After synchronous retirement the worker attempts to close the grant, including
 when enabling returned an uncertain result. Diagnostic records remain bounded
 in RAM and are printed after owned descriptors close. A failed request can have

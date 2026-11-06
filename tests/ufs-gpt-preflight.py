@@ -21,7 +21,8 @@ cases = ('valid', 'writable', 'holder', 'duplicate-label', 'wrong-start', 'wrong
          'wrong-driver', 'wrong-lun', 'wrong-devt', 'mounted', 'empty-mounts', 'swap',
          'missing-swaps', 'bad-swap-header', 'missing-config', 'missing-gpt', 'duplicate-gpt',
          'wrong-profile', 'wrong-ro-profile', 'raw-prefix', 'restore-profile', 'root-profile',
-         'late', 'wrong-trial', 'wrong-release', 'swap-disabled', 'swap-disabled-present')
+         'late', 'wrong-trial', 'wrong-release', 'swap-disabled', 'swap-disabled-present',
+         'failed-uname', 'failed-stat', 'failed-of-node', 'failed-driver', 'failed-zcat')
 for case in cases:
     with tempfile.TemporaryDirectory(prefix='shiba-gpt-preflight-', dir='/dev/shm') as temporary:
         home = Path(temporary)
@@ -100,15 +101,25 @@ for case in cases:
         code=code.replace('test -b ', 'test -f ')
         wrapper='''bb() {
   case "$1" in
-    uname) printf '%s\\n' "$test_release" ;;
-    stat) printf '%s\\n' '8:0' ;;
-    *) '''+shlex.quote(args.busybox)+''' "$@" ;;
+    uname) printf '%s\\n' "$test_release"; [ "$test_failure" != uname ] ;;
+    stat) printf '%s\\n' '8:0'; [ "$test_failure" != stat ] ;;
+    *) '''+shlex.quote(args.busybox)+''' "$@"
+       status=$?
+       [ "$status" = 0 ] || return "$status"
+       if [ "$test_failure" = of-node ] && [ "$1" = readlink ]; then
+           case "${3-}" in */of_node) return 37 ;; esac
+       fi
+       if [ "$test_failure" = driver ] && [ "$1" = readlink ]; then
+           case "${3-}" in */driver) return 37 ;; esac
+       fi
+       [ "$test_failure:$1" != zcat:zcat ] ;;
   esac
 }'''
         code=code.replace('bb() { /bin/busybox "$@"; }',wrapper)
         environment=os.environ.copy()
         environment['SHIBA_DEBUG_TRIAL']='wrong' if case=='wrong-trial' else 'mainline-gpt-original-v1'
         environment['test_release']='wrong' if case=='wrong-release' else '7.3.0-rc7-shiba-gpt-original1'
+        environment['test_failure']=case.removeprefix('failed-') if case.startswith('failed-') else 'none'
         result=subprocess.run([args.busybox,'sh','-c',code],env=environment,
                               capture_output=True,text=True,timeout=5)
         assert (result.returncode==0)==(case in ('valid','swap-disabled')),(case,result.returncode,result.stdout,result.stderr)

@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import re
+import resource
 import subprocess
 import tempfile
 
@@ -12,6 +13,7 @@ parser.add_argument('--openssl-lib', type=Path, required=True)
 parser.add_argument('--kernel', type=Path, required=True)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 assert (root / 'tools/shiba-ufs-gpt-core.h').exists(), 'The synchronous original GPT transaction is missing'
 header = (args.kernel / 'include/linux/soc/samsung/shiba-ufs.h').read_text()
 policy = re.search(r'/\* Bounded original GPT experiment\. \*/.*?/\* End original GPT experiment\. \*/', header, re.S)

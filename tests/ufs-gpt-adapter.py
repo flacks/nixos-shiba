@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import resource
 import subprocess
 import tempfile
 
@@ -10,6 +11,7 @@ parser.add_argument('--openssl-dev', type=Path, required=True)
 parser.add_argument('--openssl-lib', type=Path, required=True)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 assert (root / 'tools/shiba-ufs-gpt.c').exists(), 'The fixed-cohort GPT worker adapter is missing'
 with tempfile.TemporaryDirectory(prefix='shiba-gpt-adapter-') as temporary:
     home = Path(temporary)

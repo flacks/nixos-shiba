@@ -6,7 +6,8 @@ export PATH=/bin
 bb() { /bin/busybox "$@"; }
 test "$#" -eq 0
 test "${SHIBA_DEBUG_TRIAL:-}" = mainline-gpt-original-v1
-test "$(bb uname -r)" = 7.3.0-rc7-shiba-gpt-original1
+release=$(bb uname -r)
+test "$release" = 7.3.0-rc7-shiba-gpt-original1
 read -r uptime rest </proc/uptime
 test "${uptime%%.*}" -lt 300
 test ! -e /sys/class/block/sda35
@@ -55,7 +56,8 @@ read -r devt <"$disk/dev"
 test "$size" = 499490816
 test "$devt" = 8:0
 test -b /dev/sda
-test "$(bb stat -c %t:%T /dev/sda)" = 8:0
+node_devt=$(bb stat -c %t:%T /dev/sda)
+test "$node_devt" = 8:0
 hctl=$(bb readlink -f "$disk/device")
 test "${hctl##*/}" = 0:0:0:0
 cursor=$disk
@@ -64,8 +66,10 @@ while test ! -e "$cursor/of_node"; do
     test -n "$cursor"
     cursor=${cursor%/*}
 done
-test "$(bb readlink -f "$cursor/of_node")" = /sys/firmware/devicetree/base/shiba-ufs-handoff/ufs@13200000
-test "$(bb readlink -f "$cursor/driver")" = /sys/bus/platform/drivers/exynos-ufshc
+node=$(bb readlink -f "$cursor/of_node")
+driver=$(bb readlink -f "$cursor/driver")
+test "$node" = /sys/firmware/devicetree/base/shiba-ufs-handoff/ufs@13200000
+test "$driver" = /sys/bus/platform/drivers/exynos-ufshc
 bb zcat /proc/config.gz >/run/shiba-gpt-original/kernel.config
 gpt=0
 readonly=0

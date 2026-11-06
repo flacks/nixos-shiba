@@ -54,6 +54,7 @@ static inline int gpt_data(const struct gpt_transport *t, const char *phase,
 	cdb[0] = opcode;
 	for (i = 0; i < 8; i++) cdb[9 - i] = (unsigned char)(lba >> (i * 8));
 	for (i = 0; i < 4; i++) cdb[13 - i] = (unsigned char)(blocks >> (i * 8));
+	if (gpt_stopped(t)) return -1;
 	return t->submit(t->context, phase, cdb, sizeof(cdb),
 		opcode == 0x88 ? SG_DXFER_FROM_DEV : SG_DXFER_TO_DEV, buffer, bytes);
 }
@@ -117,6 +118,7 @@ static inline void gpt_transaction(const struct gpt_transport *t,
 		if (gpt_stopped(t)) goto out;
 		r->gate = "original block write";
 		memcpy(buffer, source, GPT_BLOCK_BYTES);
+		if (gpt_stopped(t)) goto out;
 		r->write_calls++;
 		if (gpt_data(t, "original block write", 0x8a, lbas[step], GPT_BLOCK_BYTES, buffer)) goto out;
 		r->write_successes++;

@@ -1,11 +1,25 @@
 /* Actual synchronous transaction with RAM media and actual CDB admission. */
+#include <stddef.h>
+#include <string.h>
+static int stop_on_payload_copy;
+static int *copy_stop_target;
+static void *observed_copy(void *,const void *,size_t);
+#define memcpy observed_copy
 #include "../tools/shiba-ufs-gpt-core.h"
+#undef memcpy
 #include <assert.h>
 #include <stdio.h>
 
 void policy_reset(void);
 int policy_grant(int enabled);
 int policy_accept(const unsigned char *,unsigned,int,unsigned);
+
+static void *observed_copy(void *destination,const void *source,size_t bytes)
+{
+	void *result=memcpy(destination,source,bytes);
+	if (stop_on_payload_copy && bytes==4096) *copy_stop_target=1;
+	return result;
+}
 
 struct model {
 	unsigned char primary[24576], backup[20480];
@@ -138,6 +152,10 @@ int main(void)
 	primary_sha[0]^=1; reset(&m); run(&m,&r);
 	assert(!r.accepted && !r.original_verified && !m.calls && !m.arms);
 	primary_sha[0]^=1;
+	reset(&m); stop_on_payload_copy=1; copy_stop_target=&m.stopped; run(&m,&r);
+	assert(!r.accepted && r.interrupted && !m.writes && !m.flushes && m.calls==4);
+	assert(m.arms==1 && m.closes==1 && r.grant_closed && !r.needs_recovery);
+	stop_on_payload_copy=0;
 	puts("GPT core: actual transaction/predicate, 22-command success, completion/corruption/cancellation controls passed; RAM media only.");
 	return 0;
 }

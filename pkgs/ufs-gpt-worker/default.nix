@@ -17,6 +17,7 @@ stdenv.mkDerivation {
       ../../tests/ufs-gpt-adapter.py
       ../../tests/ufs-gpt-adapter.c
       ../../tests/ufs-gpt-preflight.py
+      ../../tests/ufs-gpt-deadline.py
       ../../tests/fixtures/shiba-storage-256gb.json
     ];
   };
@@ -39,6 +40,7 @@ stdenv.mkDerivation {
     python3 tests/ufs-gpt-adapter.py \
       --openssl-dev ${openssl.dev} --openssl-lib ${lib.getLib openssl}
     python3 tests/ufs-gpt-preflight.py --busybox ${busybox}/bin/busybox
+    python3 tests/ufs-gpt-deadline.py
     runHook postCheck
   '';
   installPhase = ''
