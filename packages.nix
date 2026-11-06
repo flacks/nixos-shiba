@@ -36,6 +36,7 @@ let
   ufsGptWorker = pkgs.callPackage ./pkgs/ufs-gpt-worker {
     kernelSrc = inputs.linux-shiba-gpt;
   };
+  gptOriginalReceiver = pkgs.callPackage ./pkgs/gpt-original-receiver { };
   cryptoDebugUtils = pkgs.callPackage ./pkgs/crypto-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
   };
@@ -103,6 +104,11 @@ in {
   ufs-image-restore-worker = ufsImageRestoreWorker;
   ufs-reopen-worker = ufsReopenWorker;
   ufs-gpt-worker = ufsGptWorker;
+  gpt-original-receiver = gptOriginalReceiver;
+  gpt-debug-utils = pkgs.callPackage ./pkgs/gpt-debug-utils {
+    mobileNixosSrc = inputs.mobile-nixos;
+    inherit ufsGptWorker gptOriginalReceiver;
+  };
   crypto-debug-utils = cryptoDebugUtils;
   ufs-debug-utils = pkgs.callPackage ./pkgs/ufs-debug-utils {
     inherit cryptoDebugUtils ufsFilesystemWorker ufsImageRestoreWorker ufsImageReceiver;
