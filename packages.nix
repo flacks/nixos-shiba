@@ -61,6 +61,8 @@ let
   ufsValidator = profile:
     if profile == "system-root" then
       "python3 ${./pkgs/kernel-root/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} ${./pkgs/kernel-system/verify-profile.py}"
+    else if profile == "gpt-original" then
+      "python3 ${./pkgs/kernel-gpt/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py}"
     else if profile == "system-readonly" then
       "python3 ${./pkgs/kernel-system/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} ${profile}"
     else
@@ -132,6 +134,8 @@ in {
   kernel-system-config = ufsKernel "system-readonly" ./pkgs/kernel-system/config true;
   kernel-root-config = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config true;
   kernel-root = rootKernel;
+  kernel-gpt-config = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config true;
+  kernel-gpt = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config false;
   kernel-root-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = rootKernel;
     profile = "system-root";
