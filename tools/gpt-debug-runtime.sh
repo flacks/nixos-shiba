@@ -12,9 +12,11 @@ gpt_original_directory_ok() (
     exec 3>&-
     [ "$#" = 0 ] || return 1
     gpt_home=/run/shiba-gpt-original
-    [ -d "$gpt_home" ] && [ ! -L "$gpt_home" ] &&
-        [ "$(bb stat -c '%u:%a' "$gpt_home")" = 0:700 ] &&
-        [ "$(bb stat -f -c %t "$gpt_home")" = 1021994 ] || return 1
+    [ -d "$gpt_home" ] && [ ! -L "$gpt_home" ] || return 1
+    gpt_metadata=$(bb stat -c '%u:%a' "$gpt_home") || return 1
+    [ "$gpt_metadata" = 0:700 ] || return 1
+    gpt_directory_fs=$(bb stat -f -c %t "$gpt_home") || return 1
+    [ "$gpt_directory_fs" = 1021994 ] || return 1
     bb awk -v path="$gpt_home" '
         $5 == path {
             matches++
@@ -29,10 +31,12 @@ gpt_original_directory_ok() (
 
 gpt_original_prepare() (
     exec 3>&-
-    [ "$#" = 0 ] && [ "${trial:-}" = mainline-gpt-original-v1 ] &&
-        [ "$(bb id -u)" = 0 ] || return 1
+    [ "$#" = 0 ] && [ "${trial:-}" = mainline-gpt-original-v1 ] || return 1
+    gpt_uid=$(bb id -u) || return 1
+    [ "$gpt_uid" = 0 ] || return 1
     [ -d /run ] && [ ! -L /run ] || return 1
-    case "$(bb stat -f -c %t /run)" in 1021994|858458f6) ;; *) return 1 ;; esac
+    gpt_parent_fs=$(bb stat -f -c %t /run) || return 1
+    case "$gpt_parent_fs" in 1021994|858458f6) ;; *) return 1 ;; esac
     [ ! -e /run/shiba-gpt-original ] && [ ! -L /run/shiba-gpt-original ] || return 1
     bb mkdir -m 0700 /run/shiba-gpt-original &&
         bb mount -t tmpfs -o size=2m,mode=0700,nodev,nosuid,noexec tmpfs /run/shiba-gpt-original &&

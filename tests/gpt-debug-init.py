@@ -19,8 +19,11 @@ root = Path(__file__).resolve().parents[1]
 entry = root / 'tools/gpt-debug-init.sh'
 assert entry.is_file(), 'Missing dedicated GPT diagnostic init'
 source = entry.read_text()
-cases = ('success', 'assets-published', 'deadline', 'wrong-release', 'old-trial', 'wrong-mode', 'nonroot', 'non-pid1',
-         'arguments', 'missing-keys', 'ram-failure', 'configfs-failure', 'rndis-failure')
+cases = ('success', 'assets-published', 'deadline', 'release-once', 'wrong-release', 'old-trial', 'wrong-mode',
+         'nonroot', 'non-pid1', 'arguments', 'missing-keys', 'ram-failure', 'configfs-failure', 'rndis-failure',
+         'uid-producer-failure', 'release-producer-failure', 'state-producer-failure',
+         'rx-producer-failure', 'tx-producer-failure')
+runtime_failures = {'state-producer-failure', 'rx-producer-failure', 'tx-producer-failure'}
 
 for case in cases:
     with tempfile.TemporaryDirectory(prefix='shiba-gpt-init-', dir='/dev/shm') as tmp:
@@ -123,8 +126,28 @@ gpt_test_bb() {
         esac
     done
     case "$1" in
-        id) [ "$scenario" = nonroot ] && echo 1000 || echo 0 ;;
-        uname) [ "$scenario" = wrong-release ] && echo wrong || echo 7.3.0-rc7-shiba-gpt-original1 ;;
+        id)
+            [ "$scenario" = nonroot ] && echo 1000 || echo 0
+            if [ "$scenario" = uid-producer-failure ]; then
+                printf 'producer.failed kind=uid status=37\n' >>"$record"
+                return 37
+            fi
+            return 0
+            ;;
+        uname)
+            printf 'uname.called\n' >>"$record"
+            if [ "$scenario" = release-once ] && [ -f "$fixture/uname.used" ]; then
+                printf 'unexpected-second-release\n'
+                return 37
+            fi
+            : >"$fixture/uname.used"
+            [ "$scenario" = wrong-release ] && echo wrong || echo 7.3.0-rc7-shiba-gpt-original1
+            if [ "$scenario" = release-producer-failure ]; then
+                printf 'producer.failed kind=release status=37\n' >>"$record"
+                return 37
+            fi
+            return 0
+            ;;
         stat)
             if [ "$2:$3" = '-c:%u:%a' ]; then
                 value=$("$native_bb" "$@") || return
@@ -133,6 +156,16 @@ gpt_test_bb() {
                 [ "$4" = "$fixture/dev/watchdog0" ] || return 94
                 echo 1:3
             else "$native_bb" "$@"; fi
+            ;;
+        cat)
+            "$native_bb" "$@" || return
+            case "$scenario:$2" in
+                state-producer-failure:"$fixture/sys/class/udc/11210000.usb/state"|rx-producer-failure:"$fixture/sys/class/net/usb0/statistics/rx_packets"|tx-producer-failure:"$fixture/sys/class/net/usb0/statistics/tx_packets")
+                    printf 'producer.failed kind=%s status=37\n' "${scenario%-producer-failure}" >>"$record"
+                    return 37
+                    ;;
+            esac
+            return 0
             ;;
         mount)
             printf 'mount %s\n' "$*" >>"$record"
@@ -167,9 +200,9 @@ gpt_test_bb() {
                 printf 'assets.published\n' >>"$record"
             fi
             if [ "$scenario" = deadline ]; then
-                [ "$cycles" -lt 4 ] || exit 0
+                if [ "$cycles" -ge 4 ]; then wait; exit 0; fi
             else
-                [ "$cycles" -lt 3 ] || exit 0
+                if [ "$cycles" -ge 3 ]; then wait; exit 0; fi
             fi
             case "$cycles:$scenario" in
                 1:*) clock=25.00 ;;
@@ -201,10 +234,16 @@ emit() {
         events = (p / 'events').read_text().splitlines()
         opened = [line for line in events if line.startswith('SHIBA_WATCHDOG_OPEN ')]
         feeds = [line for line in events if line.startswith('SHIBA_WATCHDOG_FEED ')]
-        good = case in ('success', 'assets-published', 'deadline')
-        assert (len(opened) == 1) == good, (case, events, r.stderr)
+        good = case in ('success', 'assets-published', 'deadline', 'release-once')
+        admitted = good or case in runtime_failures
+        assert (len(opened) == 1) == admitted, (case, events, r.stderr)
+        assert not any(line.startswith('fd3.leak ') for line in events), events
+        assert not any(line.startswith('forbidden ') for line in events), events
+        if case.endswith('-producer-failure'):
+            kind = case[:-len('-producer-failure')]
+            assert f'producer.failed kind={kind} status=37' in events, (case, events)
         if good:
-            assert not any(line.startswith('fd3.leak ') for line in events), events
+            assert events.count('uname.called') == 1, (case, events)
             for role in ('helper', 'httpd', 'ssh-key', 'ssh-exec', 'probe-shell', 'probe-helper'):
                 assert f'fd3.closed role={role}' in events, (role, events)
             assert len(feeds) == 3 and all('deadline_cs=92000' in line for line in opened), events
@@ -226,7 +265,6 @@ emit() {
             assert events.count('keygen') == 1
             assert any(line.startswith('ssh.exec -F -E -s -j -k -r ') and
                        line.endswith('-p 172.16.88.2:22') for line in events), events
-            assert not any(line.startswith('forbidden ') for line in events), events
             if case == 'deadline':
                 assert len([line for line in events if line.startswith('SHIBA_WATCHDOG_STOP ') and
                             'reason=deadline' in line and 'feeds=3' in line]) == 1, events
@@ -248,6 +286,14 @@ emit() {
             assert (gadget / 'configs/c.1/rndis.usb0').resolve() == gadget / 'functions/rndis.usb0'
             assert [line for line in events if line.startswith('ip ')] == [
                 'ip ip link set lo up', 'ip ip link set usb0 up', 'ip ip addr add 172.16.88.2/30 dev usb0']
+        elif case in runtime_failures:
+            assert len(feeds) == 1, (case, events)
+            assert (p / 'dev/watchdog0').read_bytes() == b'.', (case, events)
+            assert not any(line.startswith('SHIBA_RNDIS_STATE ') for line in events), (case, events)
+            assert not any(line.startswith('SHIBA_DEBUG_PROBE_STARTED ') for line in events), (case, events)
+            assert any('SHIBA_GPT_INIT_ERROR' in line for line in events), (case, events)
+            for role in ('helper', 'httpd', 'ssh-key', 'ssh-exec'):
+                assert f'fd3.closed role={role}' in events, (case, role, events)
         else:
             assert not feeds, (case, events)
             assert any('SHIBA_GPT_INIT_ERROR' in line for line in events), (case, events)

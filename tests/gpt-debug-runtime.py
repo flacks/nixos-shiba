@@ -42,9 +42,11 @@ cases = ('success', 'existing-directory', 'existing-file', 'symlink', 'dangling-
          'nonroot', 'wrong-trial', 'arguments', 'wrong-parent-fs', 'parent-file', 'parent-symlink',
          'mount-failure', 'wrong-directory-mode', 'wrong-directory-owner', 'wrong-directory-fs',
          'not-mount-root', 'wrong-mount-fs', 'missing-mount', 'duplicate-mount',
-         'unsafe-options', 'readonly', 'dirty-mount')
+         'unsafe-options', 'readonly', 'dirty-mount', 'uid-producer-failure',
+         'parent-fs-producer-failure', 'directory-mode-producer-failure', 'directory-fs-producer-failure')
 early = {'existing-directory', 'existing-file', 'symlink', 'dangling-symlink', 'nonroot',
-         'wrong-trial', 'arguments', 'wrong-parent-fs', 'parent-file', 'parent-symlink'}
+         'wrong-trial', 'arguments', 'wrong-parent-fs', 'parent-file', 'parent-symlink',
+         'uid-producer-failure', 'parent-fs-producer-failure'}
 for case in cases:
     with tempfile.TemporaryDirectory(prefix='shiba-gpt-prepare-', dir='/dev/shm') as tmp:
         p = Path(tmp)
@@ -87,18 +89,31 @@ bb() {
     done
     if [ "$1 $2" = 'id -u' ]; then
         [ "$scenario" = nonroot ] && echo 1000 || echo 0
-        return
+        if [ "$scenario" = uid-producer-failure ]; then
+            printf '37\n' >"$fixture/producer-status"
+            return 37
+        fi
+        return 0
     fi
     if [ "$1" = stat ] && [ "$2" = -c ] && [ "$3" = '%u:%a' ]; then
         value=$("$native_bb" "$@") || return
         owner=0
         [ "$scenario" != wrong-directory-owner ] || owner=1000
         printf '%s:%s\n' "$owner" "${value#*:}"
-        return
+        if [ "$scenario" = directory-mode-producer-failure ]; then
+            printf '37\n' >"$fixture/producer-status"
+            return 37
+        fi
+        return 0
     fi
     if [ "$1" = stat ] && [ "$2" = -f ]; then
         case "$scenario:$5" in
             wrong-parent-fs:"$run"|wrong-directory-fs:"$fixture_home") echo ef53; return ;;
+            parent-fs-producer-failure:"$run"|directory-fs-producer-failure:"$fixture_home")
+                "$native_bb" "$@" || return
+                printf '37\n' >"$fixture/producer-status"
+                return 37
+                ;;
         esac
     fi
     if [ "$1" = mount ]; then
@@ -140,6 +155,8 @@ printf '%s\n' "$status"
         assert called == (case not in early), (case, called, r.stderr)
         if called:
             assert (p / 'calls').read_text() == 'mount\n', case
+        if case.endswith('-producer-failure'):
+            assert (p / 'producer-status').read_text() == '37\n', case
         if case == 'success':
             assert home.stat().st_mode & 0o777 == 0o700
             assert not list(home.iterdir()), 'Startup RAM asset directory must be empty'

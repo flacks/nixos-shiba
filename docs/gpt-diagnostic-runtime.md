@@ -11,6 +11,8 @@ The image entry exports `mainline-gpt-original-v1` and `core_gpt1`, then runs
 established RNDIS address and authenticated RAM-only SSH identity. PID 1 owns
 watchdog fd 3 and the unchanged 900-second feed window. External BusyBox helpers,
 HTTP, SSH and the host probe close that descriptor.
+Identity and metadata commands must succeed as well as return the expected
+content; startup caches the checked release and telemetry errors stop the loop.
 
 Neither helper starts automatically. Publishing an asset does not request a
 grant or start the writer. The payload contains four relocated binaries:

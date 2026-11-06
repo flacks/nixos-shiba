@@ -39,14 +39,17 @@ setup_rndis() {
 # SETUP_END
 
 gpt_debug_main() {
-    [ "$#" = 0 ] && [ "$(bb id -u)" = 0 ] || return 1
+    [ "$#" = 0 ] || return 1
+    gpt_uid=$(bb id -u) || return 1
+    [ "$gpt_uid" = 0 ] || return 1
     bb mount -t devtmpfs devtmpfs /dev || return 1
     bb mount -t proc proc /proc || return 1
     bb mount -t sysfs sysfs /sys || return 1
     IFS=' ' read -r init_pid init_stat </proc/self/stat || return 1
     trial=${SHIBA_DEBUG_TRIAL:-invalid}
     watchdog_mode=${SHIBA_DEBUG_WATCHDOG:-}
-    gpt_debug_profile_allowed "$watchdog_mode" "$trial" "$init_pid" "$(bb uname -r)" || return 1
+    gpt_release=$(bb uname -r) || return 1
+    gpt_debug_profile_allowed "$watchdog_mode" "$trial" "$init_pid" "$gpt_release" || return 1
     export SHIBA_DEBUG_TRIAL=$trial
     usb_serial=shiba-gpt-original1
     bb mkdir -p /dev/pts /run/ssh /run/usb-proof /tmp || return 1
@@ -57,8 +60,8 @@ gpt_debug_main() {
     gpt_original_prepare || return 1
     netif=; ssh_pid=; probe_pid=
     emit "SHIBA_MAINLINE_VARIANT variant=$trial"
-    emit "SHIBA_MAINLINE_INIT_REACHED trial=$trial release=$(bb uname -r)"
-    printf 'SHIBA_RNDIS_PROOF trial=%s release=%s\n' "$trial" "$(bb uname -r)" >/run/usb-proof/proof.txt || return 1
+    emit "SHIBA_MAINLINE_INIT_REACHED trial=$trial release=$gpt_release"
+    printf 'SHIBA_RNDIS_PROOF trial=%s release=%s\n' "$trial" "$gpt_release" >/run/usb-proof/proof.txt || return 1
     bb mount -t configfs configfs /sys/kernel/config || return 1
     attempt=0
     while [ ! -e /sys/class/udc/11210000.usb ] && [ "$attempt" -lt 15 ]; do
@@ -83,9 +86,9 @@ gpt_debug_main() {
         read -r uptime idle </proc/uptime || return 1
         watchdog_tick "$uptime" || :
         emit "SHIBA_MAINLINE_ALIVE trial=$trial uptime=$uptime"
-        state=$(bb cat /sys/class/udc/11210000.usb/state)
-        rx=$(bb cat "/sys/class/net/$netif/statistics/rx_packets")
-        tx=$(bb cat "/sys/class/net/$netif/statistics/tx_packets")
+        state=$(bb cat /sys/class/udc/11210000.usb/state) || return 1
+        rx=$(bb cat "/sys/class/net/$netif/statistics/rx_packets") || return 1
+        tx=$(bb cat "/sys/class/net/$netif/statistics/tx_packets") || return 1
         emit "SHIBA_RNDIS_STATE trial=$trial udc=$state rx=$rx tx=$tx uptime=$uptime"
         [ "$count" -ne 1 ] || start_host_probe 3>&-
         snapshot_process init 1
