@@ -7,12 +7,15 @@ import json
 import os
 import platform
 from pathlib import Path
+import shlex
 import struct
 import subprocess
 import sys
 import tempfile
 import uuid
 import zlib
+
+sys.dont_write_bytecode = True
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--kernel', type=Path, required=True)
@@ -95,7 +98,7 @@ refuse_both = {'both-bad-headers', 'both-bad-tables', 'bad-geometry', 'out-of-ra
 
 
 def invoke(binary, fixture, force):
-    proc = subprocess.run(['rtk', 'proxy', str(binary), str(fixture.block_size), str(int(force))],
+    proc = subprocess.run([str(binary), str(fixture.block_size), str(int(force))],
                           input=fixture.image, capture_output=True, timeout=10)
     assert proc.returncode == 0 and proc.stderr == b'', (proc.returncode, proc.stdout, proc.stderr)
     return json.loads(proc.stdout)
@@ -147,10 +150,20 @@ with tempfile.TemporaryDirectory(prefix='gpt-linux-parser-') as temporary:
     unit.write_text(translation)
     binary = args.parser or directory / 'parser'
     compiler_command = None
+    compiler_target = None
     if not args.parser:
+        compiler = shlex.split(os.environ.get('CC', 'cc'))
+        if not compiler:
+            raise ValueError('CC must name a native compiler')
+        compiler_target = subprocess.check_output([*compiler, '-dumpmachine'], text=True, timeout=10).strip()
+        aliases = {'amd64': 'x86_64', 'arm64': 'aarch64'}
+        host_arch = platform.machine().lower()
+        target_arch = compiler_target.split('-')[0].lower()
+        if aliases.get(target_arch, target_arch) != aliases.get(host_arch, host_arch):
+            raise ValueError(f'Refusing non-native compiler target: {compiler_target}')
         # Keep kernel packed-member statements intact; UBSan still checks the
         # actual accesses. Both table base allocation and 128-byte entries are aligned.
-        compiler_command = ['rtk', 'proxy', 'cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+        compiler_command = [*compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                             '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-address-of-packed-member',
                             '-fsanitize=undefined', '-fno-sanitize-recover=undefined', '-I', str(shim.parent),
                             str(unit), '-o', str(binary)]
@@ -192,13 +205,13 @@ with tempfile.TemporaryDirectory(prefix='gpt-linux-parser-') as temporary:
                       (['4096', '0'], healthy.image + b'\0'), (['4096', '0'], bytes(wrong_cohort)),
                       (['/dev/forbidden', '0'], b''), (['4096', '2'], b''))
     for arguments, data in frontend_cases:
-        refused = subprocess.run(['rtk', 'proxy', str(binary), *arguments], input=data,
+        refused = subprocess.run([str(binary), *arguments], input=data,
                                  capture_output=True, timeout=10)
         assert refused.returncode == 64 and refused.stdout == b'', (arguments, refused)
     with tempfile.TemporaryFile() as regular:
         regular.write(healthy.image)
         regular.seek(0)
-        refused = subprocess.run(['rtk', 'proxy', str(binary), '4096', '0'], stdin=regular,
+        refused = subprocess.run([str(binary), '4096', '0'], stdin=regular,
                                  capture_output=True, timeout=10)
         assert refused.returncode == 64 and refused.stdout == b'' and regular.tell() == 0
 
@@ -221,7 +234,7 @@ with tempfile.TemporaryDirectory(prefix='gpt-linux-parser-') as temporary:
               'generator_sha256': hashlib.sha256(generator.read_bytes()).hexdigest(),
               'harness_sha256': hashlib.sha256(harness.read_bytes()).hexdigest(),
               'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              'compiler_command': compiler_command, 'machine': platform.machine(),
+              'compiler_command': compiler_command, 'compiler_target': compiler_target, 'machine': platform.machine(),
               'checked_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'cases': outcomes,
               'profile_observations': profile_observations,
               'bounds': {'max_image_bytes': 1048576, 'read_limit_per_pass': 256,
