@@ -37,6 +37,7 @@ let
     kernelSrc = inputs.linux-shiba-gpt;
   };
   gptOriginalReceiver = pkgs.callPackage ./pkgs/gpt-original-receiver { };
+  gptParserLoop = pkgs.callPackage ./pkgs/gpt-parser-loop { };
   cryptoDebugUtils = pkgs.callPackage ./pkgs/crypto-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
   };
@@ -107,6 +108,11 @@ in {
   gpt-original-receiver = gptOriginalReceiver;
   gpt-parser-check = pkgs.callPackage ./pkgs/gpt-parser-check {
     kernelSrc = inputs.linux-shiba-gpt;
+  };
+  gpt-parser-loop = gptParserLoop;
+  gpt-parser-debug-utils = pkgs.callPackage ./pkgs/gpt-parser-debug-utils {
+    mobileNixosSrc = inputs.mobile-nixos;
+    inherit ufsGptWorker gptOriginalReceiver gptParserLoop;
   };
   gpt-debug-utils = pkgs.callPackage ./pkgs/gpt-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
