@@ -141,7 +141,10 @@ with tempfile.TemporaryDirectory(prefix='shiba-gpt-loop-boundaries-') as tempora
     assert green.stderr == '', green.stderr
     # Compile the genuine entrypoint too, but do not execute it on any architecture.
     production_binary = temporary / 'production-never-executed'
-    run(compiler + flags + ['-I', str(temporary), str(source), '-o', str(production_binary)])
+    production_command = compiler + flags + ['-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3',
+                                            '-I', str(temporary), str(source),
+                                            '-o', str(production_binary)]
+    run(production_command)
     rejected = []
     original = source.read_text()
     for name, old, new in mutations:
@@ -164,6 +167,7 @@ with tempfile.TemporaryDirectory(prefix='shiba-gpt-loop-boundaries-') as tempora
         'sources': {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
                     for path in (source, test, Path(__file__).resolve(), emitter, generator)},
         'compiler_argv': adapted_command, 'adapted_binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+        'production_compiler_argv': production_command,
         'production_compile_only_sha256': hashlib.sha256(production_binary.read_bytes()).hexdigest(),
         'adapted_result': green.stdout.strip(), 'emitter_manifest': manifest,
         'emitter_negative_controls': ['exclusive-existing-output', 'exclusive-dangling-symlink'] + emitter_controls,

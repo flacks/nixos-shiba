@@ -711,8 +711,10 @@ unknown:
     {
         static const char refusal[] =
             "shiba-gpt-parser-loop: retirement uncertain; preserve RAM state\n";
-        if (output_stream(STDERR_FILENO))
-            (void)os_write(STDERR_FILENO, refusal, sizeof(refusal) - 1);
+        if (output_stream(STDERR_FILENO) &&
+            os_write(STDERR_FILENO, refusal, sizeof(refusal) - 1) !=
+                (ssize_t)(sizeof(refusal) - 1))
+            return 1;
     }
     return 1;
 }
