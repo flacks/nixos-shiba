@@ -24,6 +24,8 @@ requesting a write grant, followed by verified GrapheneOS B recovery. The
 32 GiB Android proposal remains unapplied. The host-only
 [original GPT transaction plan](docs/plans/2026-11-04-gpt-original-transaction.md)
 prepares an unchanged-layout metadata write qualification before partitioning.
+The separate [surviving-copy repair core](docs/gpt-survivor-repair.md) has a
+public RAM model and check-only package; physical repair admission remains open.
 The separate [GPT worker](docs/ufs-gpt-worker.md) authenticates private RAM
 snapshots, serializes four bounded writes with checked flush/readback, and
 requires complete original-pair equality before success. It still needs the

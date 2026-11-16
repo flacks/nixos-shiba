@@ -110,6 +110,7 @@ in {
     kernelSrc = inputs.linux-shiba-gpt;
   };
   gpt-parser-loop = gptParserLoop;
+  gpt-repair-check = pkgs.callPackage ./pkgs/gpt-repair-check { };
   gpt-parser-debug-utils = pkgs.callPackage ./pkgs/gpt-parser-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
     inherit ufsGptWorker gptOriginalReceiver gptParserLoop;
