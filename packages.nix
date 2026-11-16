@@ -105,6 +105,9 @@ in {
   ufs-reopen-worker = ufsReopenWorker;
   ufs-gpt-worker = ufsGptWorker;
   gpt-original-receiver = gptOriginalReceiver;
+  gpt-parser-check = pkgs.callPackage ./pkgs/gpt-parser-check {
+    kernelSrc = inputs.linux-shiba-gpt;
+  };
   gpt-debug-utils = pkgs.callPackage ./pkgs/gpt-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
     inherit ufsGptWorker gptOriginalReceiver;
