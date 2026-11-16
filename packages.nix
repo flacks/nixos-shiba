@@ -38,6 +38,7 @@ let
   };
   gptOriginalReceiver = pkgs.callPackage ./pkgs/gpt-original-receiver { };
   gptParserLoop = pkgs.callPackage ./pkgs/gpt-parser-loop { };
+  bootloaderReboot = pkgs.callPackage ./pkgs/bootloader-reboot { };
   cryptoDebugUtils = pkgs.callPackage ./pkgs/crypto-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
   };
@@ -119,6 +120,44 @@ let
       done
     '';
   });
+  bootloaderAuditObjects = ufsAuditObjects ++ [
+    "drivers/power/reset/reboot-mode"
+    "drivers/power/reset/syscon-reboot-mode"
+    "drivers/firmware/psci/psci"
+    "drivers/soc/samsung/exynos-pmu"
+    "drivers/soc/samsung/gs101-pmu"
+  ];
+  bootloaderAuditFlags = map
+    (stem: "CFLAGS_${builtins.baseNameOf stem}.o=-Werror") bootloaderAuditObjects;
+  bootloaderAuditInstall = ''
+    for stem in ${pkgs.lib.concatStringsSep " " bootloaderAuditObjects}; do
+      objectDir=$(dirname "$stem")
+      objectName=$(basename "$stem")
+      install -Dm644 "$stem.o" "$out/audit/$stem.o"
+      install -Dm644 "$objectDir/.$objectName.o.cmd" "$out/audit/$objectDir/.$objectName.o.cmd"
+    done
+  '';
+  bootloaderKernelFrom = configOnly:
+    (watchdogKernelFrom inputs.linux-shiba-reboot ./pkgs/kernel-bootloader/config configOnly).overrideAttrs (old: {
+      pname = if configOnly then "shiba-bootloader-kernel-config" else "shiba-bootloader-kernel";
+      postConfigure = (old.postConfigure or "") + ''
+        python3 ${./pkgs/kernel-bootloader/verify-profile.py} .config
+      '';
+      makeFlags = (old.makeFlags or [ ]) ++ pkgs.lib.optionals (!configOnly) bootloaderAuditFlags;
+      installPhase = old.installPhase + pkgs.lib.optionalString (!configOnly) bootloaderAuditInstall;
+    });
+  bootloaderKernelConfig = bootloaderKernelFrom true;
+  bootloaderKernelObjects = bootloaderKernelConfig.overrideAttrs (old: {
+    pname = "shiba-bootloader-kernel-objects";
+    makeFlags = (old.makeFlags or [ ]) ++ bootloaderAuditFlags;
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES "''${kernelMakeFlags[@]}" V=1 \
+        ${pkgs.lib.concatStringsSep " " (map (stem: stem + ".o") bootloaderAuditObjects)}
+      runHook postBuild
+    '';
+    installPhase = old.installPhase + bootloaderAuditInstall;
+  });
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = mobileWatchdogSource;
@@ -136,6 +175,11 @@ in {
   ufs-reopen-worker = ufsReopenWorker;
   ufs-gpt-worker = ufsGptWorker;
   gpt-original-receiver = gptOriginalReceiver;
+  bootloader-reboot = bootloaderReboot;
+  bootloader-debug-utils = pkgs.callPackage ./pkgs/bootloader-debug-utils {
+    mobileNixosSrc = inputs.mobile-nixos;
+    inherit bootloaderReboot;
+  };
   gpt-parser-check = pkgs.callPackage ./pkgs/gpt-parser-check {
     kernelSrc = inputs.linux-shiba-gpt;
   };
@@ -187,6 +231,9 @@ in {
   kernel-gpt = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config false;
   kernel-gpt-repair-config = gptRepairKernelConfig;
   kernel-gpt-repair-objects = gptRepairKernelObjects;
+  kernel-bootloader-config = bootloaderKernelConfig;
+  kernel-bootloader-objects = bootloaderKernelObjects;
+  kernel-bootloader = bootloaderKernelFrom false;
   kernel-root-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = rootKernel;
     profile = "system-root";
