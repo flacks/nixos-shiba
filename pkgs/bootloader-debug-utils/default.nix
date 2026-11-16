@@ -35,7 +35,18 @@ in
     mkdir -p "$out/share/shiba-bootloader-debug"
     python3 -I -B ${initTestSource}/tests/bootloader-debug-init.py \
       --busybox ${busybox}/bin/busybox \
-      --evidence "$out/share/shiba-bootloader-debug/init-model.json"
+      --evidence "$TMPDIR/init-model.json"
+    # Keep the complete tool path in the native log, and its byte digest in
+    # the compact report. A build-only BusyBox must not become a runtime ref.
+    python3 - <<'PY'
+    import json, os
+    from pathlib import Path
+    value = json.loads((Path(os.environ['TMPDIR']) / 'init-model.json').read_bytes())
+    del value['busybox']['path']
+    value['busybox']['provenance'] = 'absolute tool path recorded in native build log'
+    target = Path(os.environ['out']) / 'share/shiba-bootloader-debug/init-model.json'
+    target.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
+    PY
     python3 ${./verify.py} "$out"
   '';
 })
