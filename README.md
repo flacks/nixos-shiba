@@ -26,6 +26,8 @@ requesting a write grant, followed by verified GrapheneOS B recovery. The
 prepares an unchanged-layout metadata write qualification before partitioning.
 The separate [surviving-copy repair core](docs/gpt-survivor-repair.md) has a
 public RAM model and check-only package; physical repair admission remains open.
+The [repair-role kernel policy](docs/gpt-repair-kernel-policy.md) adds a separate
+bounded grant, with actual-C checks and native object-only qualification.
 The separate [GPT worker](docs/ufs-gpt-worker.md) authenticates private RAM
 snapshots, serializes four bounded writes with checked flush/readback, and
 requires complete original-pair equality before success. It still needs the

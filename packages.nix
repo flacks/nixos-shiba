@@ -89,6 +89,36 @@ let
   stage2ReadonlyKernel = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
   systemReadonlyKernel = ufsKernel "system-readonly" ./pkgs/kernel-system/config false;
   rootKernel = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config false;
+  gptRepairKernelConfig =
+    (watchdogKernelFrom inputs.linux-shiba-gpt-repair ./pkgs/kernel-gpt-repair/config true).overrideAttrs (old: {
+      pname = "shiba-gpt-repair-kernel-config";
+      postConfigure = (old.postConfigure or "") + ''
+        python3 ${./pkgs/kernel-gpt-repair/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} .config
+      '';
+    });
+  gptRepairKernelObjects = gptRepairKernelConfig.overrideAttrs (old: {
+    pname = "shiba-gpt-repair-kernel-objects";
+    makeFlags = (old.makeFlags or [ ]) ++ [
+      "CFLAGS_sd.o=-Werror"
+      "CFLAGS_ufshcd.o=-Werror"
+    ];
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES "''${kernelMakeFlags[@]}" V=1 drivers/scsi/sd.o drivers/ufs/core/ufshcd.o
+      runHook postBuild
+    '';
+    installPhase = old.installPhase + ''
+      for object in drivers/scsi/sd.o drivers/ufs/core/ufshcd.o; do
+        objectDir=$(dirname "$object")
+        objectName=$(basename "$object")
+        install -Dm644 "$object" "$out/audit/$object"
+        install -Dm644 "$objectDir/.$objectName.cmd" "$out/audit/$objectDir/.$objectName.cmd"
+      done
+      for source in include/linux/soc/samsung/shiba-ufs.h drivers/scsi/sd.c drivers/ufs/core/ufshcd.c drivers/soc/samsung/Kconfig; do
+        install -Dm644 "$source" "$out/audit/sources/$source"
+      done
+    '';
+  });
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = mobileWatchdogSource;
@@ -111,6 +141,9 @@ in {
   };
   gpt-parser-loop = gptParserLoop;
   gpt-repair-check = pkgs.callPackage ./pkgs/gpt-repair-check { };
+  gpt-repair-policy-check = pkgs.callPackage ./pkgs/gpt-repair-policy-check {
+    kernelSrc = inputs.linux-shiba-gpt-repair;
+  };
   gpt-parser-debug-utils = pkgs.callPackage ./pkgs/gpt-parser-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
     inherit ufsGptWorker gptOriginalReceiver gptParserLoop;
@@ -152,6 +185,8 @@ in {
   kernel-root = rootKernel;
   kernel-gpt-config = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config true;
   kernel-gpt = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config false;
+  kernel-gpt-repair-config = gptRepairKernelConfig;
+  kernel-gpt-repair-objects = gptRepairKernelObjects;
   kernel-root-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = rootKernel;
     profile = "system-root";
