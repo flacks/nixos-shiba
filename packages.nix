@@ -158,6 +158,61 @@ let
     '';
     installPhase = old.installPhase + bootloaderAuditInstall;
   });
+  bootloaderControlAuditObjects = bootloaderAuditObjects ++ [
+    "drivers/power/reset/shiba-bootloader-selector-test"
+  ];
+  bootloaderControlAuditFlags = map
+    (stem: "CFLAGS_${builtins.baseNameOf stem}.o=-Werror") bootloaderControlAuditObjects;
+  bootloaderControlAuditSources = [
+    "drivers/power/reset/shiba-bootloader-selector-test.c"
+    "drivers/power/reset/shiba-bootloader-selector-core.h"
+    "drivers/power/reset/Kconfig"
+    "drivers/power/reset/Makefile"
+    "drivers/soc/samsung/exynos-pmu.c"
+    "drivers/soc/samsung/gs101-pmu.c"
+    "include/linux/soc/samsung/exynos-pmu.h"
+    "drivers/soc/samsung/shiba-usb-handoff.c"
+  ];
+  bootloaderControlAuditInstall = ''
+    for stem in ${pkgs.lib.concatStringsSep " " bootloaderControlAuditObjects}; do
+      objectDir=$(dirname "$stem")
+      objectName=$(basename "$stem")
+      install -Dm644 "$stem.o" "$out/audit/$stem.o"
+      install -Dm644 "$objectDir/.$objectName.o.cmd" "$out/audit/$objectDir/.$objectName.o.cmd"
+    done
+    for controlSource in ${pkgs.lib.concatStringsSep " " bootloaderControlAuditSources}; do
+      install -Dm644 "$controlSource" "$out/audit/sources/$controlSource"
+    done
+  '';
+  bootloaderControlConfigFrom = configFile: defaultOff:
+    (watchdogKernelFrom inputs.linux-shiba-selector-control configFile true).overrideAttrs (old: {
+      pname = if defaultOff then "shiba-bootloader-control-default-off-config"
+        else "shiba-bootloader-control-kernel-config";
+      postConfigure = (old.postConfigure or "") + ''
+        python3 ${./pkgs/kernel-bootloader-control/verify-profile.py} ${pkgs.lib.optionalString defaultOff "--default-off "}.config
+      '';
+    });
+  bootloaderControlConfig = bootloaderControlConfigFrom ./pkgs/kernel-bootloader-control/config false;
+  bootloaderControlDefaultOffSeed =
+    let
+      requested = builtins.readFile ./pkgs/kernel-bootloader-control/config;
+      selector = "CONFIG_SHIBA_BOOTLOADER_SELECTOR_TEST=y";
+    in
+    assert pkgs.lib.count (line: line == selector) (pkgs.lib.splitString "\n" requested) == 1;
+    pkgs.writeText "shiba-bootloader-control-default-off.config"
+      (builtins.replaceStrings [ (selector + "\n") ] [ "" ] requested);
+  bootloaderControlDefaultOffConfig = bootloaderControlConfigFrom bootloaderControlDefaultOffSeed true;
+  bootloaderControlObjects = bootloaderControlConfig.overrideAttrs (old: {
+    pname = "shiba-bootloader-control-kernel-objects";
+    makeFlags = (old.makeFlags or [ ]) ++ bootloaderControlAuditFlags;
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES "''${kernelMakeFlags[@]}" V=1 \
+        ${pkgs.lib.concatStringsSep " " (map (stem: stem + ".o") bootloaderControlAuditObjects)}
+      runHook postBuild
+    '';
+    installPhase = old.installPhase + bootloaderControlAuditInstall;
+  });
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = mobileWatchdogSource;
@@ -234,6 +289,12 @@ in {
   kernel-bootloader-config = bootloaderKernelConfig;
   kernel-bootloader-objects = bootloaderKernelObjects;
   kernel-bootloader = bootloaderKernelFrom false;
+  kernel-bootloader-control-config = bootloaderControlConfig;
+  kernel-bootloader-control-objects = bootloaderControlObjects;
+  bootloader-control-check = pkgs.callPackage ./pkgs/bootloader-control-check {
+    kernelSrc = inputs.linux-shiba-selector-control;
+    defaultOffConfig = bootloaderControlDefaultOffConfig;
+  };
   kernel-root-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = rootKernel;
     profile = "system-root";

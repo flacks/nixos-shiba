@@ -22,6 +22,10 @@
       url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=ae98a265d982994ad617b705ecdfa863327c5b6a&shallow=1";
       flake = false;
     };
+    linux-shiba-selector-control = {
+      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/selector-control&rev=7a29ec057a5ce434305d4e7393f2c8397e56719a&shallow=1";
+      flake = false;
+    };
     mobile-nixos = {
       url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git?ref=refs/heads/master&rev=b9bc743005dc255246268bac25fcd6d0bd627e9e";
       flake = false;
