@@ -39,6 +39,11 @@ let
   gptOriginalReceiver = pkgs.callPackage ./pkgs/gpt-original-receiver { };
   gptParserLoop = pkgs.callPackage ./pkgs/gpt-parser-loop { };
   bootloaderReboot = pkgs.callPackage ./pkgs/bootloader-reboot { };
+  selectorControlHelper = pkgs.callPackage ./pkgs/selector-control-helper { };
+  selectorDebugUtils = pkgs.callPackage ./pkgs/selector-debug-utils {
+    mobileNixosSrc = inputs.mobile-nixos;
+    inherit selectorControlHelper;
+  };
   cryptoDebugUtils = pkgs.callPackage ./pkgs/crypto-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
   };
@@ -213,6 +218,28 @@ let
     '';
     installPhase = old.installPhase + bootloaderControlAuditInstall;
   });
+  bootloaderControlImage =
+    (watchdogKernelFrom inputs.linux-shiba-selector-control ./pkgs/kernel-bootloader-control/config false).overrideAttrs (old: {
+      pname = "shiba-bootloader-control-kernel";
+      postConfigure = (old.postConfigure or "") + ''
+        python3 ${./pkgs/kernel-bootloader-control/verify-profile.py} .config
+      '';
+      makeFlags = (old.makeFlags or [ ]) ++ bootloaderControlAuditFlags;
+      buildPhase = ''
+        runHook preBuild
+        # The generic reboot objects remain unlinked, but are retained for audit.
+        make -j$NIX_BUILD_CORES "''${kernelMakeFlags[@]}" V=1 Image
+        make -j$NIX_BUILD_CORES "''${kernelMakeFlags[@]}" V=1 \
+          ${pkgs.lib.concatStringsSep " " (map (stem: stem + ".o") bootloaderControlAuditObjects)}
+        runHook postBuild
+      '';
+      installPhase = old.installPhase + bootloaderControlAuditInstall + ''
+        python3 -I -B ${./tests/selector-image-profile.py} \
+          --output "$out" --kernel-source ${inputs.linux-shiba-selector-control} \
+          --validator ${./pkgs/kernel-bootloader-control/verify-profile.py} \
+          --evidence "$out/audit/selector-image-profile.json"
+      '';
+    });
 in {
   mobile-headless-source = mobileHeadlessSource;
   mobile-watchdog-source = mobileWatchdogSource;
@@ -231,6 +258,8 @@ in {
   ufs-gpt-worker = ufsGptWorker;
   gpt-original-receiver = gptOriginalReceiver;
   bootloader-reboot = bootloaderReboot;
+  selector-control-helper = selectorControlHelper;
+  selector-debug-utils = selectorDebugUtils;
   bootloader-debug-utils = pkgs.callPackage ./pkgs/bootloader-debug-utils {
     mobileNixosSrc = inputs.mobile-nixos;
     inherit bootloaderReboot;
@@ -291,6 +320,7 @@ in {
   kernel-bootloader = bootloaderKernelFrom false;
   kernel-bootloader-control-config = bootloaderControlConfig;
   kernel-bootloader-control-objects = bootloaderControlObjects;
+  kernel-bootloader-control = bootloaderControlImage;
   bootloader-control-check = pkgs.callPackage ./pkgs/bootloader-control-check {
     kernelSrc = inputs.linux-shiba-selector-control;
     defaultOffConfig = bootloaderControlDefaultOffConfig;
