@@ -1,0 +1,9 @@
+# Bounded inventory command encoding
+
+`tools/shiba_inventory_command.py` provides `build_inventory_command(source: bytes, *, busybox="/bin/busybox")`. Pass the returned string unchanged as the single SSH command argument. This host-only function does not connect, submit an inventory phase, or change any inventory, PTY, helper or recovery gate.
+
+The source must be 1 through 65,536 immutable bytes without NUL. Deterministic gzip with timestamp zero and base64 reduce the transport size; the complete returned UTF-8 command, including shell quoting, must fit 8,192 bytes. The caller keeps the readable source unchanged. The observed 8,750-byte stage 99 inventory becomes a 4,381-byte command instead of the former 9,179-byte inline command. The native old/new authentication comparison accepted short commands and rejected both long commands after authentication with “String too long”. That is compiled userspace boundary evidence, not direct handset server-log proof.
+
+The wrapper uses a fixed 30-second BusyBox timeout. Inside BusyBox ash, pipefail and checked assignments refuse failed base64, gzip or checksum producers. A sentinel preserves trailing source newlines through command substitution. SHA256 checks the exact decoded body before a single normal `sh -c` execution with stdin closed. No decoded source file is created. A failed source exit status remains a failure.
+
+`tests/inventory-command.py --busybox /absolute/host/busybox` exercises actual BusyBox positive and negative behavior, including correctly emitted bytes followed by failed producer statuses. Temporary test adapters affect producer status only; no such bypass exists in the builder. The explicit BusyBox path supports host testing. The exact packed target BusyBox and the future source-bound operator caller still need their separate native and packet qualification. No kernel, image, target script or SSH result gate changes are included.
