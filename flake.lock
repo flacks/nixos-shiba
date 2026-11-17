@@ -97,17 +97,17 @@
     "linux-shiba-selector-control": {
       "flake": false,
       "locked": {
-        "lastModified": 1794931991,
-        "narHash": "sha256-J5ur7fVYu3Lpecy717W6Bn7UTaQqTRLLn0ejzavB89Q=",
-        "ref": "refs/heads/shiba/selector-control",
-        "rev": "7a29ec057a5ce434305d4e7393f2c8397e56719a",
+        "lastModified": 1794955750,
+        "narHash": "sha256-hq6FI1TGtDV/awE2C0itKo/NwdeI0eyvQCei8VA8MSs=",
+        "ref": "refs/heads/shiba/bringup",
+        "rev": "c1b5014b49cba224e34f26d0bf0fa20f5f002315",
         "shallow": true,
         "type": "git",
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
       },
       "original": {
-        "ref": "refs/heads/shiba/selector-control",
-        "rev": "7a29ec057a5ce434305d4e7393f2c8397e56719a",
+        "ref": "refs/heads/shiba/bringup",
+        "rev": "c1b5014b49cba224e34f26d0bf0fa20f5f002315",
         "shallow": true,
         "type": "git",
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"

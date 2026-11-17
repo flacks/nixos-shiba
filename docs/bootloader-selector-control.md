@@ -1,5 +1,17 @@
 # Checked bootloader selector control
 
+The driver resolves the fixed child and parent through absolute OF lookups and
+compares the returned objects with the platform device's OF nodes. Linux stores
+leaf names in `device_node.full_name`; comparing that field with an absolute
+path rejects a valid device. Each lookup reference is released, while the
+borrowed platform references and existing parent/resource/property guards stay.
+
+`bootloader-control-check` runs the actual extracted C identity functions with
+modeled OF APIs in normal and sanitized native builds. It checks realistic leaf
+names, same-name decoys, missing lookups, reference balance and every existing
+identity guard. This model does not prove live binding or selector behavior;
+the native kernel build and a separately approved hardware trial remain required.
+
 This is a source qualification lane for the next intact-media reset experiment.
 Stage 98 already reached Fastboot on a requested reboot. Checked register
 readback, explicit clearing and retention across a watchdog reset remain

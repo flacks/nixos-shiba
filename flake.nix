@@ -23,7 +23,7 @@
       flake = false;
     };
     linux-shiba-selector-control = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/selector-control&rev=7a29ec057a5ce434305d4e7393f2c8397e56719a&shallow=1";
+      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=c1b5014b49cba224e34f26d0bf0fa20f5f002315&shallow=1";
       flake = false;
     };
     mobile-nixos = {
