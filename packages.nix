@@ -133,9 +133,13 @@ let
       (builtins.readFile ./pkgs/kernel-gpt-repair/config)
     + "\nCONFIG_SHIBA_UFS_GPT_ROLLBACK_TEST=y\n"
   );
-  gptRollbackKernelConfig =
-    (watchdogKernelFrom inputs.linux-shiba-gpt-rollback gptRollbackConfigFile true).overrideAttrs (old: {
-      pname = "shiba-gpt-rollback-kernel-config";
+  gptRollbackKernelFrom = configOnly:
+    (watchdogKernelFrom inputs.linux-shiba-gpt-rollback gptRollbackConfigFile configOnly).overrideAttrs (old: {
+      pname = if configOnly then "shiba-gpt-rollback-kernel-config" else "shiba-gpt-rollback-kernel";
+      makeFlags = (old.makeFlags or [ ]) ++ pkgs.lib.optionals (!configOnly) [
+        "CFLAGS_sd.o=-Werror"
+        "CFLAGS_ufshcd.o=-Werror"
+      ];
       postConfigure = (old.postConfigure or "") + ''
         grep -Fx 'CONFIG_SHIBA_UFS_GPT_ROLLBACK_TEST=y' .config
         sed 's/^CONFIG_LOCALVERSION="-shiba-gpt-rollback1"$/CONFIG_LOCALVERSION="-shiba-gpt-repair1"/' \
@@ -337,7 +341,8 @@ in {
   kernel-gpt = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config false;
   kernel-gpt-repair-config = gptRepairKernelConfig;
   kernel-gpt-repair-objects = gptRepairKernelObjects;
-  kernel-gpt-rollback-objects = gptPolicyKernelObjects gptRollbackKernelConfig "shiba-gpt-rollback-kernel-objects";
+  kernel-gpt-rollback-objects = gptPolicyKernelObjects (gptRollbackKernelFrom true) "shiba-gpt-rollback-kernel-objects";
+  kernel-gpt-rollback = gptRollbackKernelFrom false;
   kernel-bootloader-config = bootloaderKernelConfig;
   kernel-bootloader-objects = bootloaderKernelObjects;
   kernel-bootloader = bootloaderKernelFrom false;

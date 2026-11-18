@@ -60,6 +60,15 @@ synchronous retirement.
 
 ## Verification scope
 
+The `kernel-gpt-rollback` output builds the complete native Image, using the
+same normalized configuration as the two-object check. The rescue RAM boot
+includes bare `gpt` and starts the existing RNDIS, SSH and watchdog path. On the
+original layout, `gpt-rescue-read.sh inventory` verifies that all four UFS LUNs
+and their partitions are read-only and the rollback grant is zero. Its fixed
+read commands capture both GPT spans and the complete `boot_a` and `boot_b`
+partitions twice per boot. Verify that each pair agrees and that the GPT maps to
+the live layout before returning to Android. Keep the copies private.
+
 The host fixture covers the forward-write checkpoints, partial block writes,
 an interrupted rollback, wrong roles, missing survivors, drift between reads
 and command, cancellation and close failures. Kernel policy models exercise
