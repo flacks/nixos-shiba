@@ -146,8 +146,10 @@ enum fault {
     GRANT_LEGACY_READBACK, GRANT_CLOSE_FAILED, GRANT_SHORT_ARM, GRANT_SHORT_OFF, GRANT_SHORT_READ,
     GRANT_TRAILING_READ, GRANT_FAILED_READ, GRANT_MALFORMED_READ, GRANT_BAD_OFF_READ, CANCEL_GRANT, LATE_GRANT, WRONG_RO, WRONG_LOGICAL,
     WRONG_PHYSICAL, WRONG_BYTES, IO_ERROR, IO_TIMEOUT, IO_COMPLETION, PARTIAL_WRITE,
-    CANCEL_IO, READBACK_CORRUPT, CLOSE_LUN, CLOSE_GRANT, OUTPUT_FLUSH
+    CANCEL_IO, READBACK_CORRUPT, CLOSE_LUN, CLOSE_GRANT, OUTPUT_FLUSH, VERIFY_GRANT_CHANGED,
+    VERIFY_GRANT_CANCEL, VERIFY_CLOSE_CANCEL
 };
+enum { VERIFY_ONLY = 3 };
 enum fd_kind { UNUSED, RAM_DIRECTORY, ASSET_META, ASSET, DEVICE_META, DEVICE, GRANT_META, GRANT, LEASE, TEXT_META, TEXT };
 struct model_fd { enum fd_kind kind; size_t offset; char path[PATH_MAX]; };
 struct model_dir { int used; unsigned index; char path[PATH_MAX]; struct dirent entry; };
@@ -239,7 +241,8 @@ static int m_open(const char *path, int flags, ...)
             model.ordinary_text_opens++;
             return new_fd(TEXT, fd_info(meta)->path);
         }
-        T(kind == GRANT_META && (flags & O_ACCMODE) == O_RDWR);
+        int mode = model.role == VERIFY_ONLY ? O_RDONLY : O_RDWR;
+        T(kind == GRANT_META && (flags & O_ACCMODE) == mode);
         model.ordinary_grant_opens++;
         return new_fd(GRANT, path);
     }
@@ -274,6 +277,7 @@ static int m_close(int fd)
     enum fd_kind kind = f->kind;
     T(!model.active);
     if ((kind == DEVICE || kind == GRANT) && model.arm_calls) T(model.off_calls == 1);
+    if (model.fault == VERIFY_CLOSE_CANCEL && kind == DEVICE) rollback_abort(SIGTERM);
     f->kind = UNUSED;
     if ((model.fault == CLOSE_LUN && kind == DEVICE) || (model.fault == CLOSE_GRANT && kind == GRANT)) {
         model.close_failures++;
@@ -397,6 +401,8 @@ static ssize_t m_pread(int fd, void *buffer, size_t count, off_t offset)
         if (model.fault == GRANT_SHORT_READ) text = "primar";
     }
     if (model.fault == GRANT_BAD_OFF_READ && model.off_calls) text = "primary\n";
+    if (model.fault == VERIFY_GRANT_CHANGED && model.io_calls == 4) text = "primary\n";
+    if (model.fault == VERIFY_GRANT_CANCEL && model.io_calls == 4) rollback_abort(SIGTERM);
     size_t size = strlen(text);
     if ((uint64_t)offset >= size) return 0;
     if (count > size - (size_t)offset) count = size - (size_t)offset;
@@ -646,6 +652,40 @@ static void entry_case(enum fault fault, int role, int mode, int accepted, int p
 {
     entry_test(fault, role, mode, accepted, pair, 1, 0);
 }
+
+static void verify_case(enum fault fault, int live_mode, unsigned reads, int accepted)
+{
+    unsigned char before[GPT_ROLLBACK_PAIR_BYTES];
+    char *args[] = {"shiba-ufs-gpt-rollback", "verify", NULL};
+
+    reset_model(fault, VERIFY_ONLY, live_mode);
+    model.fault_index = 2;
+    memcpy(before, model.live, sizeof(before));
+    T((rollback_entry_under_test(2, args) == 0) == accepted);
+    T(strstr(output, "\"role\":\"verify\""));
+    T(strstr(output, accepted ? "\"accepted\":true" : "\"accepted\":false"));
+    T(strstr(output, accepted ? "\"pair_restored\":1" : "\"pair_restored\":0"));
+    if (fault == VERIFY_GRANT_CANCEL || fault == VERIFY_CLOSE_CANCEL)
+        T(strstr(output, "\"interrupted\":1"));
+    T(model.ordinary_grant_opens == (reads != 0));
+    T(model.io_calls == reads && !model.arm_calls && !model.off_calls && !model.writes && !model.flushes);
+    T(!memcmp(model.live, before, sizeof(before)) && !owned_fds() && !model.active);
+    cases++;
+}
+
+static void verify_controls(void)
+{
+    verify_case(NONE, 0, 4, 1);
+    verify_case(NONE, 1, 4, 0);
+    verify_case(NONE, 2, 4, 0);
+    verify_case(NONE, 3, 4, 0);
+    verify_case(HASH_PROPOSED_BACKUP, 0, 0, 0);
+    verify_case(IO_ERROR, 0, 2, 0);
+    verify_case(VERIFY_GRANT_CHANGED, 0, 4, 0);
+    verify_case(VERIFY_GRANT_CANCEL, 0, 4, 0);
+    verify_case(VERIFY_CLOSE_CANCEL, 0, 4, 0);
+}
+
 static void argument_controls(void)
 {
     const char *bad[] = {"Primary", "primary\n", "--primary", "/dev/sda", "0", "primary backup"};
@@ -695,12 +735,34 @@ static void direct_transport_controls(void)
     T(!m_close(c.fd));
     cases += 8;
 }
+
+static void direct_verify_transport_controls(void)
+{
+    reset_model(NONE, VERIFY_ONLY, 0);
+    struct rollback_context c = {.fd = new_fd(DEVICE, "held-model-device"), .grant = -1,
+        .role = (enum gpt_repair_role)VERIFY_ONLY};
+    unsigned char cdb[16] = {0x8a}, data[GPT_PRIMARY_BYTES] = {0}, flush[10] = {0x35};
+    cdb[9] = 3; cdb[13] = 1;
+    T(rollback_submit(&c, "role-valid write", cdb, 16, SG_DXFER_TO_DEV, data, 4096) < 0);
+    c.write_calls = 1;
+    T(rollback_submit(&c, "ordered flush", flush, 10, SG_DXFER_NONE, NULL, 0) < 0);
+    cdb[0] = 0x88;
+    T(rollback_submit(&c, "one-block read", cdb, 16, SG_DXFER_FROM_DEV, data, 4096) < 0);
+    c.io_calls = 4; cdb[9] = 0; cdb[13] = 6;
+    T(rollback_submit(&c, "fifth full read", cdb, 16, SG_DXFER_FROM_DEV, data, sizeof(data)) < 0);
+    T(!model.io_calls && !model.writes && !model.flushes);
+    T(!m_close(c.fd));
+    cases += 4;
+}
+
 int main(void)
 {
     T(fread(fixture, 1, sizeof(fixture), stdin) == sizeof(fixture));
     T(fgetc(stdin) == EOF);
     direct_transport_controls();
+    direct_verify_transport_controls();
     argument_controls();
+    verify_controls();
     entry_case(NONE, GPT_REPAIR_PRIMARY, 1, 1, 0);
     entry_case(NONE, GPT_REPAIR_BACKUP, 2, 1, 1);
     entry_case(NONE, GPT_REPAIR_PRIMARY, 3, 1, 1);

@@ -353,7 +353,7 @@ static int rollback_archives(int directory, unsigned char *raw)
     return ok;
 }
 
-static int rollback_open_grant(int *metadata)
+static int rollback_open_grant(int *metadata, int flags)
 {
     struct stat s;
     struct statfs fs;
@@ -361,7 +361,7 @@ static int rollback_open_grant(int *metadata)
     if (*metadata < 0 || fstat(*metadata, &s) || !S_ISREG(s.st_mode) || s.st_uid ||
         (s.st_mode & 07111) || (s.st_mode & 0600) != 0600 || (s.st_mode & 0022) ||
         fstatfs(*metadata, &fs) || fs.f_type != SYSFS_MAGIC) return -1;
-    return rollback_reopen(*metadata, O_RDWR, &s);
+    return rollback_reopen(*metadata, flags, &s);
 }
 
 static int rollback_grant_state(int fd, const char *expected)
@@ -413,14 +413,16 @@ static int rollback_submit(void *context, const char *phase, const unsigned char
                            unsigned n, int direction, void *buffer, unsigned bytes)
 {
     struct rollback_context *c = context;
+    const int verify = c->role == GPT_ROLLBACK_VERIFY;
     unsigned char expected[16] = {0}, sense[96] = {0};
     sg_io_hdr_t h = {0};
     uint64_t lba = 0;
     int rc, error;
     (void)phase;
-    if (c->fd < 0 || (c->role != GPT_REPAIR_PRIMARY && c->role != GPT_REPAIR_BACKUP) ||
-        c->active || c->io_failed || c->io_calls >= ROLLBACK_MAX_IO ||
+    if (c->fd < 0 || (!verify && c->role != GPT_REPAIR_PRIMARY && c->role != GPT_REPAIR_BACKUP) ||
+        c->active || c->io_failed || c->io_calls >= (verify ? 4 : ROLLBACK_MAX_IO) ||
         !cdb || rollback_stopped(c)) return -1;
+    if (verify && (n != 16 || cdb[0] != 0x88)) return -1;
     if (n == 10 && cdb[0] == 0x35) {
         expected[0] = 0x35;
         if (memcmp(cdb, expected, 10) || direction != SG_DXFER_NONE || bytes || buffer ||
@@ -443,7 +445,7 @@ static int rollback_submit(void *context, const char *phase, const unsigned char
         } else if (direction != SG_DXFER_FROM_DEV ||
             !((lba == 0 && bytes == GPT_PRIMARY_BYTES) ||
               (lba == GPT_REPAIR_BACKUP_LBA && bytes == GPT_BACKUP_BYTES) ||
-              ((lba == table || lba == header) && bytes == GPT_BLOCK_BYTES))) return -1;
+              (!verify && (lba == table || lba == header) && bytes == GPT_BLOCK_BYTES))) return -1;
     }
     h.interface_id = 'S'; h.cmdp = (unsigned char *)cdb; h.cmd_len = (unsigned char)n;
     h.dxfer_direction = direction; h.dxferp = buffer; h.dxfer_len = bytes;
@@ -483,7 +485,10 @@ int main(int argc, char **argv)
     if (argc != 2 || !argv || !argv[1]) goto out;
     if (!strcmp(argv[1], "primary")) c.role = GPT_REPAIR_PRIMARY;
     else if (!strcmp(argv[1], "backup")) c.role = GPT_REPAIR_BACKUP;
+    else if (!strcmp(argv[1], "verify")) c.role = GPT_ROLLBACK_VERIFY;
     else goto out;
+    const int verify = c.role == GPT_ROLLBACK_VERIFY;
+    if (verify) transport.set_repair_grant = NULL;
     result.role = c.role;
     result.io.gate = "bindings";
     if (!rollback_sha(GPT_ROLLBACK_ORIGINAL_PRIMARY_SHA256, original.primary_sha256) ||
@@ -525,7 +530,7 @@ int main(int argc, char **argv)
     result.io.gate = "idle target topology";
     if (rollback_stopped(&c) || !rollback_topology() || !rollback_block_inventory() || !rollback_mounts_idle()) goto out;
     result.io.gate = "rollback grant object";
-    c.grant = rollback_open_grant(&grant_metadata);
+    c.grant = rollback_open_grant(&grant_metadata, verify ? O_RDONLY : O_RDWR);
     if (c.grant < 0 || !rollback_grant_state(c.grant, "0\n")) goto out;
     result.io.gate = "exclusive LUN";
     device_metadata = open("/dev/sda", O_PATH | O_NOFOLLOW | O_CLOEXEC);
@@ -534,6 +539,11 @@ int main(int argc, char **argv)
     c.fd = rollback_reopen(device_metadata, O_RDONLY | O_EXCL, &metadata);
     if (c.fd < 0 || !rollback_target_ready(&c)) goto out;
     gpt_rollback_transaction(&transport, c.role, &original, &proposed, &result);
+    if (verify && result.io.accepted && !rollback_grant_state(c.grant, "0\n")) {
+        result.io.accepted = result.pair_restored = 0;
+        result.io.needs_recovery = 1;
+        result.io.gate = "rollback grant changed";
+    }
  out:
     /* The core closes even an uncertain arm before these held descriptors retire.
      * A close error is not retried and can never produce accepted output. */
@@ -541,13 +551,23 @@ int main(int argc, char **argv)
     const int fds[] = {c.grant, c.fd, device_metadata, grant_metadata, lease, directory};
     for (unsigned i = 0; i < sizeof(fds) / sizeof(fds[0]); i++)
         if (fds[i] >= 0 && close(fds[i])) c.close_errors++;
+    if (c.role == GPT_ROLLBACK_VERIFY && result.archives_valid && rollback_stopped(&c)) {
+        result.io.accepted = result.pair_restored = 0;
+        result.io.interrupted = result.io.needs_recovery = 1;
+        result.io.gate = "verification interrupted";
+    }
     if (c.close_errors || c.active) {
         result.io.accepted = result.pair_restored = 0;
         result.io.needs_recovery = 1;
         result.io.gate = "descriptor retirement";
     }
     if (archives) { explicit_bzero(archives, ROLLBACK_ASSET_BYTES); free(archives); }
-    const char *role = c.role == GPT_REPAIR_PRIMARY ? "primary" : c.role == GPT_REPAIR_BACKUP ? "backup" : "none";
+    const char *role = "none";
+    switch (c.role) {
+    case GPT_REPAIR_PRIMARY: role = "primary"; break;
+    case GPT_REPAIR_BACKUP: role = "backup"; break;
+    default: if (c.role == GPT_ROLLBACK_VERIFY) role = "verify"; break;
+    }
     int printed = printf("{\"kind\":\"shiba-ufs-gpt-rollback-v1\",\"gate\":\"%s\",\"role\":\"%s\","
         "\"archives_valid\":%d,\"stable_pair\":%d,\"pair_restored\":%d,\"read_calls\":%u,\"write_calls\":%u,"
         "\"flush_calls\":%u,\"sg_io_calls\":%u,\"last_errno\":%d,\"last_status\":%d,\"grant_attempted\":%d,\"grant_closed\":%d,"

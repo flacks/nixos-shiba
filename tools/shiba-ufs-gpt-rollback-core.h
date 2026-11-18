@@ -8,6 +8,7 @@
 #include "shiba-ufs-gpt-repair-core.h"
 
 #define GPT_ROLLBACK_PAIR_BYTES (GPT_PRIMARY_BYTES + GPT_BACKUP_BYTES)
+#define GPT_ROLLBACK_VERIFY ((enum gpt_repair_role)3)
 
 struct gpt_rollback_result {
 	struct gpt_result io;
@@ -173,6 +174,7 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 	const unsigned char *old, *expanded, *restore, *survivor;
 	enum gpt_rollback_copy state[2];
 	unsigned int offsets[2];
+	const int verify = role == GPT_ROLLBACK_VERIFY;
 	int original_pair = 0;
 
 	if (!r)
@@ -181,9 +183,10 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 	r->role = role;
 	r->quarantine_required = r->io.needs_recovery = 1;
 	r->io.gate = "rollback arguments";
-	if (!t || !io->submit || !io->can_begin || !io->stop_requested ||
-	    !t->set_repair_grant || (role != GPT_REPAIR_PRIMARY && role != GPT_REPAIR_BACKUP) ||
-	    gpt_stopped(io))
+	if (!t || !io->submit || !io->can_begin || !io->stop_requested || gpt_stopped(io))
+		goto out;
+	if (verify ? t->set_repair_grant != NULL :
+	    (!t->set_repair_grant || (role != GPT_REPAIR_PRIMARY && role != GPT_REPAIR_BACKUP)))
 		goto out;
 	r->io.gate = "archive authentication";
 	archives = malloc(2 * GPT_ROLLBACK_PAIR_BYTES);
@@ -222,11 +225,15 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 						 expanded + span->start);
 	}
 	r->stable_pair = 1;
-	r->io.gate = "known survivor and explicit role";
 	if (state[0] == GPT_ROLLBACK_ORIGINAL && state[1] == GPT_ROLLBACK_ORIGINAL) {
 		r->io.before_matches = r->io.final_matches = original_pair = 1;
 		goto out;
 	}
+	if (verify) {
+		r->io.gate = "original pair required";
+		goto out;
+	}
+	r->io.gate = "known survivor and explicit role";
 	if (role != gpt_rollback_victim(state[0], state[1]))
 		goto out;
 	r->io.before_matches = 1;

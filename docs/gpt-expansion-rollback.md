@@ -60,6 +60,12 @@ synchronous retirement.
 
 ## Verification scope
 
+Run the bound worker with `verify` to qualify an intact device. It opens the
+grant read-only, requires it to read zero at the start and finish, and issues
+only two full reads of each GPT copy. It accepts only when both stable copies
+match the authenticated originals. This mode refuses a changed layout without
+attempting a grant, flush or write.
+
 The `kernel-gpt-rollback` output builds the complete native Image, using the
 same normalized configuration as the two-object check. The rescue RAM boot
 includes bare `gpt` and starts the existing RNDIS, SSH and watchdog path. On the

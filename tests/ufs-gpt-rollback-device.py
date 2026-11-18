@@ -76,7 +76,7 @@ def main():
             record["accepted"] = compiled.returncode == 0
             record["unbound_entries"] = []
             if compiled.returncode == 0:
-                for role in ("primary", "backup"):
+                for role in ("primary", "backup", "verify"):
                     result = subprocess.run([str(production), role], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
                     value = json.loads(result.stdout)
                     if (result.returncode != 1 or result.stderr or value["gate"] != "bindings" or value["sg_io_calls"] or
