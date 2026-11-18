@@ -1,0 +1,69 @@
+# Restore the original GPT after an interrupted 32 GiB split
+
+The rollback worker restores original GPT metadata before Android userdata
+recreation or any write to the new `nixos-root` extent. Current-cohort backup
+and the approved interruption record establish that the original filesystem
+bytes are still present. Restoring old GPT metadata after those bytes change
+would expose the old userdata extent to the new data.
+
+## Archive and live-copy checks
+
+The worker binds four SHA256 values at build time. The default package lacks
+real bindings and refuses to open the disk. A future bound package takes the
+four digests through the `archiveDigests` override, using
+`originalPrimary`, `originalBackup`, `proposedPrimary` and `proposedBackup`.
+Supply the four regular snapshots in that order through the private RAM
+`archives.bin` file. The first 45,056 bytes are the primary and backup
+originals and the next 45,056 bytes are the reviewed proposed pair. Keep raw
+metadata outside Git, Nix inputs and output logs.
+
+The core authenticates and checks both original copies. It validates that the
+proposed pair changes only the 34-to-128 entry declaration, CRCs, userdata's end
+and entry 35. The new extent and identity must match the 32 GiB layout. It then
+reads both live copies twice and compares complete spans. A changed copy may
+match a saved proposal or have supported damage in the two affected blocks.
+A supported torn block can carry one run of proposed bytes or zero bytes at
+positions changed from the original. Other bytes must match the authenticated
+original. At least one complete original or proposed copy must survive.
+
+## One selected copy per boot
+
+The explicit `primary` or `backup` role must match the selected victim. If
+both originals are already intact, the worker can verify the pair with reads
+alone. With an original primary and a dirty backup, the worker restores the
+backup. With only a known resized backup, it restores the primary first. A
+second fresh, attended RAM boot can restore the companion copy after review of
+the first result.
+
+The default-off rollback kernel profile uses the existing global one-use
+latch and exposes `shiba_gpt_rollback` on the exact read-only control disk.
+Its admission check accepts the original or exact 32 GiB partition scan.
+Pass bare `gpt` in the recovery boot command line so Linux can discover the
+last-LBA backup if the primary is invalid.
+
+| Victim | Table LBA | Header LBA |
+| --- | ---: | ---: |
+| Primary | 3 | 1 |
+| Backup | 62436348 | 62436351 |
+
+A dirty copy takes two complete 4 KiB original block writes, table first.
+Each write is followed by a checked whole-LUN flush, exact block readback and
+an unchanged-peer readback. A final full read compares both copies. The CDB
+gate admits only that role's two LBAs, with up to four writes and four flushes
+per step including redispatch. This bounds submissions. Synchronous completion
+and callback retirement are the worker's responsibility.
+
+The result distinguishes one restored copy from a full original pair. The
+operator retains quarantine until the complete original pair is independently
+verified. A failed or uncertain arm still triggers one grant close after
+synchronous retirement.
+
+## Verification scope
+
+The host fixture covers the forward-write checkpoints, partial block writes,
+an interrupted rollback, wrong roles, missing survivors, drift between reads
+and command, cancellation and close failures. Kernel policy models exercise
+the exact admission predicates. Native checks build the worker and the
+affected kernel objects. Qualification of a complete rescue image, a current
+backup, firmware GPT selection on damaged media and physical recovery through
+power loss belongs to the attended hardware work.

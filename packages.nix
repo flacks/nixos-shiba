@@ -102,8 +102,8 @@ let
         python3 ${./pkgs/kernel-gpt-repair/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} .config
       '';
     });
-  gptRepairKernelObjects = gptRepairKernelConfig.overrideAttrs (old: {
-    pname = "shiba-gpt-repair-kernel-objects";
+  gptPolicyKernelObjects = config: pname: config.overrideAttrs (old: {
+    inherit pname;
     makeFlags = (old.makeFlags or [ ]) ++ [
       "CFLAGS_sd.o=-Werror"
       "CFLAGS_ufshcd.o=-Werror"
@@ -125,6 +125,25 @@ let
       done
     '';
   });
+  gptRepairKernelObjects = gptPolicyKernelObjects gptRepairKernelConfig "shiba-gpt-repair-kernel-objects";
+  gptRollbackConfigFile = builtins.toFile "shiba-gpt-rollback.config" (
+    builtins.replaceStrings
+      [ ''CONFIG_LOCALVERSION="-shiba-gpt-repair1"'' "CONFIG_BLK_DEV_LOOP=y\nCONFIG_BLK_DEV_LOOP_MIN_COUNT=2" ]
+      [ ''CONFIG_LOCALVERSION="-shiba-gpt-rollback1"'' "# CONFIG_BLK_DEV_LOOP is not set" ]
+      (builtins.readFile ./pkgs/kernel-gpt-repair/config)
+    + "\nCONFIG_SHIBA_UFS_GPT_ROLLBACK_TEST=y\n"
+  );
+  gptRollbackKernelConfig =
+    (watchdogKernelFrom inputs.linux-shiba-gpt-rollback gptRollbackConfigFile true).overrideAttrs (old: {
+      pname = "shiba-gpt-rollback-kernel-config";
+      postConfigure = (old.postConfigure or "") + ''
+        grep -Fx 'CONFIG_SHIBA_UFS_GPT_ROLLBACK_TEST=y' .config
+        sed 's/^CONFIG_LOCALVERSION="-shiba-gpt-rollback1"$/CONFIG_LOCALVERSION="-shiba-gpt-repair1"/' \
+          .config > gpt-repair-profile.config
+        python3 ${./pkgs/kernel-gpt-repair/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} \
+          gpt-repair-profile.config
+      '';
+    });
   bootloaderAuditObjects = ufsAuditObjects ++ [
     "drivers/power/reset/reboot-mode"
     "drivers/power/reset/syscon-reboot-mode"
@@ -269,6 +288,9 @@ in {
   };
   gpt-parser-loop = gptParserLoop;
   gpt-repair-check = pkgs.callPackage ./pkgs/gpt-repair-check { };
+  ufs-gpt-rollback-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
+    kernelSrc = inputs.linux-shiba-gpt-rollback;
+  };
   gpt-repair-policy-check = pkgs.callPackage ./pkgs/gpt-repair-policy-check {
     kernelSrc = inputs.linux-shiba-gpt-repair;
   };
@@ -315,6 +337,7 @@ in {
   kernel-gpt = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config false;
   kernel-gpt-repair-config = gptRepairKernelConfig;
   kernel-gpt-repair-objects = gptRepairKernelObjects;
+  kernel-gpt-rollback-objects = gptPolicyKernelObjects gptRollbackKernelConfig "shiba-gpt-rollback-kernel-objects";
   kernel-bootloader-config = bootloaderKernelConfig;
   kernel-bootloader-objects = bootloaderKernelObjects;
   kernel-bootloader = bootloaderKernelFrom false;

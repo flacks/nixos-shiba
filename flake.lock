@@ -56,6 +56,25 @@
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
       }
     },
+    "linux-shiba-gpt-rollback": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795031959,
+        "narHash": "sha256-lhMqaaKGd2SlTOWU+xPE7FTDCWPS2SQ/Rauoi7TPyKc=",
+        "ref": "refs/heads/shiba/bringup",
+        "rev": "05d5e077f3e2624cd8b78b33c0585e897b8dc937",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+      },
+      "original": {
+        "ref": "refs/heads/shiba/bringup",
+        "rev": "05d5e077f3e2624cd8b78b33c0585e897b8dc937",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+      }
+    },
     "linux-shiba-reboot": {
       "flake": false,
       "locked": {
@@ -152,6 +171,7 @@
         "linux-shiba": "linux-shiba",
         "linux-shiba-gpt": "linux-shiba-gpt",
         "linux-shiba-gpt-repair": "linux-shiba-gpt-repair",
+        "linux-shiba-gpt-rollback": "linux-shiba-gpt-rollback",
         "linux-shiba-reboot": "linux-shiba-reboot",
         "linux-shiba-root": "linux-shiba-root",
         "linux-shiba-selector-control": "linux-shiba-selector-control",
