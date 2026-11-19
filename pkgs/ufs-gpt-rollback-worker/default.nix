@@ -1,4 +1,6 @@
-{ lib, stdenv, openssl, python3, kernelSrc, archiveDigests ? null, backupMarkerPilot ? false }:
+{ lib, stdenv, openssl, python3, kernelSrc, archiveDigests ? null
+, backupMarkerPilot ? false, headerFirst ? false
+}:
 
 let
   digestNames = {
@@ -14,15 +16,18 @@ let
   digestFlags = lib.optionals bound (lib.mapAttrsToList
     (macro: name: "-D${macro}=\"${archiveDigests.${name}}\"")
     digestNames);
+  worker = if headerFirst then "shiba-ufs-gpt-forward" else "shiba-ufs-gpt-rollback";
+  adapterReport = if headerFirst then "forward-device-check.json" else "rollback-device-check.json";
 in
 assert stdenv.buildPlatform.system == "aarch64-linux";
 assert stdenv.hostPlatform.system == "aarch64-linux";
-assert builtins.isBool backupMarkerPilot && (!backupMarkerPilot || bound);
+assert builtins.isBool headerFirst;
+assert builtins.isBool backupMarkerPilot && (!backupMarkerPilot || (bound && !headerFirst));
 assert !bound || (builtins.attrNames archiveDigests == lib.sort builtins.lessThan (builtins.attrValues digestNames)
   && lib.all validDigest (builtins.attrValues archiveDigests));
 
 stdenv.mkDerivation {
-  pname = if backupMarkerPilot then "shiba-gpt-backup-marker-worker" else "shiba-ufs-gpt-rollback-worker";
+  pname = if backupMarkerPilot then "shiba-gpt-backup-marker-worker" else "${worker}-worker";
   version = "1";
   src = lib.fileset.toSource {
     root = ../..;
@@ -30,6 +35,7 @@ stdenv.mkDerivation {
       ../../tools/shiba-ufs-gpt-core.h
       ../../tools/shiba-ufs-gpt-repair-core.h
       ../../tools/shiba-ufs-gpt-rollback-core.h
+      ../../tools/shiba-ufs-gpt-forward-core.h
       ../../tools/shiba-ufs-gpt-rollback.c
       ../../tools/shiba_gpt_fixtures.py
       ../../tests/gpt-repair-fixtures.py
@@ -55,7 +61,8 @@ stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror \
       ${lib.escapeShellArgs digestFlags} \
       ${lib.optionalString backupMarkerPilot "-DGPT_ROLLBACK_BACKUP_MARKER_PILOT"} \
-      tools/shiba-ufs-gpt-rollback.c -lcrypto -o shiba-ufs-gpt-rollback
+      ${lib.optionalString headerFirst "-DGPT_HEADER_FIRST_DEVICE"} \
+      tools/shiba-ufs-gpt-rollback.c -lcrypto -o ${worker}
     runHook postBuild
   '';
   checkPhase = ''
@@ -66,7 +73,8 @@ stdenv.mkDerivation {
     python3 -I -B tests/ufs-gpt-rollback-device.py \
       --openssl-dev ${openssl.dev} --openssl-lib ${lib.getLib openssl} \
       ${lib.optionalString backupMarkerPilot "--backup-marker-pilot"} \
-      --evidence rollback-device-check.json
+      ${lib.optionalString headerFirst "--forward"} \
+      --evidence ${adapterReport}
     for case in grant policy; do
       python3 -I -B "tests/ufs-gpt-rollback-$case.py" --kernel ${kernelSrc} \
         --evidence "rollback-$case-check.json"
@@ -75,14 +83,15 @@ stdenv.mkDerivation {
   '';
   installPhase = ''
     runHook preInstall
-    install -Dm755 shiba-ufs-gpt-rollback "$out/bin/shiba-ufs-gpt-rollback"
-    for report in rollback-check.json rollback-device-check.json rollback-grant-check.json rollback-policy-check.json; do
-      install -Dm644 "$report" "$out/share/shiba-ufs-gpt-rollback-worker/$report"
+    install -Dm755 ${worker} "$out/bin/${worker}"
+    for report in rollback-check.json ${adapterReport} rollback-grant-check.json rollback-policy-check.json; do
+      install -Dm644 "$report" "$out/share/${worker}-worker/$report"
     done
     runHook postInstall
   '';
   meta = {
-    description = "Restore one original Shiba GPT copy from checked archives";
+    description = if headerFirst then "Apply the checked Shiba header-first GPT proposal"
+      else "Restore one original Shiba GPT copy from checked archives";
     platforms = [ "aarch64-linux" ];
   };
 }

@@ -47,6 +47,7 @@ static int m_fstatfs(int, struct statfs *);
 static ssize_t m_read(int, void *, size_t);
 static ssize_t m_pread(int, void *, size_t, off_t);
 static ssize_t m_pwrite(int, const void *, size_t, off_t);
+static int m_memcmp(const void *, const void *, size_t);
 static int m_ioctl(int, unsigned long, ...);
 static long m_syscall(long, ...);
 static uid_t m_getuid(void);
@@ -73,6 +74,7 @@ static int m_fflush(FILE *);
 #define read m_read
 #define pread m_pread
 #define pwrite m_pwrite
+#define memcmp m_memcmp
 #define ioctl m_ioctl
 #define syscall m_syscall
 #define getuid m_getuid
@@ -101,6 +103,7 @@ static int m_fflush(FILE *);
 #undef read
 #undef pread
 #undef pwrite
+#undef memcmp
 #undef ioctl
 #undef syscall
 #undef getuid
@@ -147,9 +150,10 @@ enum fault {
     GRANT_TRAILING_READ, GRANT_FAILED_READ, GRANT_MALFORMED_READ, GRANT_BAD_OFF_READ, CANCEL_GRANT, LATE_GRANT, WRONG_RO, WRONG_LOGICAL,
     WRONG_PHYSICAL, WRONG_BYTES, IO_ERROR, IO_TIMEOUT, IO_COMPLETION, PARTIAL_WRITE,
     CANCEL_IO, READBACK_CORRUPT, CLOSE_LUN, CLOSE_GRANT, OUTPUT_FLUSH, VERIFY_GRANT_CHANGED,
-    VERIFY_GRANT_CANCEL, VERIFY_CLOSE_CANCEL
+    VERIFY_GRANT_CANCEL, VERIFY_CLOSE_CANCEL, OTHER_GRANT, DEVICE_BUSY,
+    CANCEL_WRITE_VALIDATION, CANCEL_ADMISSION_CLOCK
 };
-enum { VERIFY_ONLY = 3, BACKUP_MARKER = 4 };
+enum { VERIFY_ONLY = 3, BACKUP_MARKER = 4, FORWARD_APPLY = 5 };
 enum fd_kind { UNUSED, RAM_DIRECTORY, ASSET_META, ASSET, DEVICE_META, DEVICE, GRANT_META, GRANT, LEASE, TEXT_META, TEXT };
 struct model_fd { enum fd_kind kind; size_t offset; char path[PATH_MAX]; };
 struct model_dir { int used; unsigned index; char path[PATH_MAX]; struct dirent entry; };
@@ -159,12 +163,23 @@ static struct {
     unsigned ordinary_device_opens, ordinary_asset_opens, ordinary_grant_opens, ordinary_text_opens;
     unsigned arm_calls, off_calls, io_calls, writes, flushes, signal_calls;
     unsigned close_failures, output_flushes, fd3_closes;
-    int active, grant_role, role, no_op;
+    int active, grant_role, role, no_op, payload_compared;
     struct model_fd fds[128];
     struct model_dir dirs[16];
     unsigned char archives[ROLLBACK_ASSET_BYTES], live[GPT_ROLLBACK_PAIR_BYTES];
 } model;
 static unsigned char fixture[ROLLBACK_ASSET_BYTES];
+
+static int m_memcmp(const void *a, const void *b, size_t bytes)
+{
+    int result = memcmp(a, b, bytes);
+    if (!result && bytes == 4096 && model.arm_calls == 1 && !model.off_calls && model.io_calls == 4) {
+        model.payload_compared = 1;
+        if (model.fault == CANCEL_WRITE_VALIDATION)
+            rollback_abort(SIGTERM);
+    }
+    return result;
+}
 
 static unsigned owned_fds(void)
 {
@@ -211,7 +226,7 @@ static struct model_fd *fd_info(int fd)
 static int m_open(const char *path, int flags, ...)
 {
     T(flags & O_CLOEXEC);
-    if (!strcmp(path, ROLLBACK_RAM)) {
+    if (!strcmp(path, GPT_DEVICE_RAM)) {
         T((flags & (O_DIRECTORY | O_NOFOLLOW)) == (O_DIRECTORY | O_NOFOLLOW));
         return new_fd(RAM_DIRECTORY, path);
     }
@@ -219,7 +234,7 @@ static int m_open(const char *path, int flags, ...)
         T((flags & (O_PATH | O_NOFOLLOW)) == (O_PATH | O_NOFOLLOW));
         return new_fd(DEVICE_META, path);
     }
-    if (!strcmp(path, ROLLBACK_GRANT)) {
+    if (!strcmp(path, GPT_DEVICE_GRANT)) {
         T((flags & (O_PATH | O_NOFOLLOW)) == (O_PATH | O_NOFOLLOW));
         return new_fd(GRANT_META, path);
     }
@@ -229,6 +244,7 @@ static int m_open(const char *path, int flags, ...)
         if (kind == DEVICE_META) {
             T((flags & O_ACCMODE) == O_RDONLY && (flags & O_EXCL));
             model.ordinary_device_opens++;
+            if (model.fault == DEVICE_BUSY) { errno = EBUSY; return -1; }
             return new_fd(DEVICE, path);
         }
         if (kind == ASSET_META) {
@@ -350,10 +366,10 @@ static int m_fstatfs(int fd, struct statfs *fs)
 static const char *text_for(const char *path)
 {
     if (!strcmp(path, "/proc/cmdline")) return model.fault == CMDLINE_BAD ?
-        "gpt=1 shiba_trial=mainline-gpt-rollback-v1\n" : "reboot=warm gpt shiba_trial=mainline-gpt-rollback-v1\n";
+        "gpt=1 shiba_trial=" GPT_DEVICE_TRIAL "\n" : "reboot=warm gpt shiba_trial=" GPT_DEVICE_TRIAL "\n";
     if (!strcmp(path, "/proc/self/mountinfo")) return model.fault == RAM_MOUNT ?
-        "17 1 0:17 / /run/shiba-gpt-rollback rw,nosuid,noexec - tmpfs tmpfs rw\n" :
-        "17 1 0:17 / /run/shiba-gpt-rollback rw,nodev,nosuid,noexec - tmpfs tmpfs rw\n";
+        "17 1 0:17 / " GPT_DEVICE_RAM " rw,nosuid,noexec - tmpfs tmpfs rw\n" :
+        "17 1 0:17 / " GPT_DEVICE_RAM " rw,nodev,nosuid,noexec - tmpfs tmpfs rw\n";
     if (!strcmp(path, "/proc/self/mounts")) return model.fault == PHYSICAL_MOUNT ?
         "/dev/sda34 /root ext4 ro 0 0\n" :
         "rootfs / rootfs rw 0 0\ntmpfs /run tmpfs rw,nodev,nosuid,noexec 0 0\n"
@@ -382,7 +398,7 @@ static ssize_t m_read(int fd, void *buffer, size_t count)
         return (ssize_t)count;
     }
     T(f->kind == TEXT);
-    static const char nul_text[] = "gpt shiba_trial=mainline-gpt-rollback-v1\0 gpt\n";
+    static const char nul_text[] = "gpt shiba_trial=" GPT_DEVICE_TRIAL "\0 gpt\n";
     const char *text = model.fault == TEXT_NUL && !strcmp(f->path, "/proc/cmdline") ? nul_text : text_for(f->path);
     size_t length = text == nul_text ? sizeof(nul_text) - 1 : strlen(text);
     if (f->offset >= length) return 0;
@@ -393,12 +409,13 @@ static ssize_t m_read(int fd, void *buffer, size_t count)
 static ssize_t m_pread(int fd, void *buffer, size_t count, off_t offset)
 {
     T(fd_info(fd)->kind == GRANT && offset >= 0);
-    const char *text = model.grant_role == GPT_REPAIR_PRIMARY ? "primary\n" : model.grant_role == GPT_REPAIR_BACKUP ? "backup\n" : "0\n";
+    const char *text = model.grant_role == FORWARD_APPLY ? "1\n" :
+        model.grant_role == GPT_REPAIR_PRIMARY ? "primary\n" : model.grant_role == GPT_REPAIR_BACKUP ? "backup\n" : "0\n";
     if (model.arm_calls && !model.off_calls) {
-        if (model.fault == GRANT_LEGACY_READBACK) text = "1\n";
+        if (model.fault == GRANT_LEGACY_READBACK) text = model.role == FORWARD_APPLY ? "primary\n" : "1\n";
         if (model.fault == GRANT_MALFORMED_READ) text = "PRIMARY\n";
-        if (model.fault == GRANT_TRAILING_READ) text = "primary\nx";
-        if (model.fault == GRANT_SHORT_READ) text = "primar";
+        if (model.fault == GRANT_TRAILING_READ) text = model.role == FORWARD_APPLY ? "1\nx" : "primary\nx";
+        if (model.fault == GRANT_SHORT_READ) text = model.role == FORWARD_APPLY ? "1" : "primar";
     }
     if (model.fault == GRANT_BAD_OFF_READ && model.off_calls) text = "primary\n";
     if (model.fault == VERIFY_GRANT_CHANGED && model.io_calls == 4) text = "primary\n";
@@ -422,7 +439,8 @@ static ssize_t m_pwrite(int fd, const void *buffer, size_t count, off_t offset)
         if (model.fault == GRANT_SHORT_OFF) return 1;
     } else {
         T((write_role == GPT_REPAIR_PRIMARY && count == 8 && !memcmp(buffer, "primary\n", 8)) ||
-          (write_role == GPT_REPAIR_BACKUP && count == 7 && !memcmp(buffer, "backup\n", 7)));
+          (write_role == GPT_REPAIR_BACKUP && count == 7 && !memcmp(buffer, "backup\n", 7)) ||
+          (write_role == FORWARD_APPLY && count == 2 && !memcmp(buffer, "1\n", 2)));
         model.arm_calls++;
         T(model.arm_calls == 1);
         model.grant_role = write_role;
@@ -448,7 +466,14 @@ static int m_ioctl(int fd, unsigned long request, ...)
     T(h->interface_id == 'S' && h->timeout == 10000 && h->sbp && h->mx_sb_len == 96);
     model.active = 1;
     model.io_calls++;
-    T(model.io_calls <= 14);
+    const int forward = model.role == FORWARD_APPLY;
+    T(model.io_calls <= (forward ? 20 : 14));
+    if (forward) {
+        unsigned call = model.io_calls - 1;
+        static const unsigned char step[] = {0x8a, 0x35, 0x88, 0x88};
+        T(h->cmdp[0] == (call < 4 ? 0x88 : step[call % 4]));
+        T(model.grant_role == (call < 4 ? 0 : FORWARD_APPLY));
+    }
     uint64_t lba = 0;
     if (h->cmdp[0] == 0x35) {
         T(h->cmd_len == 10 && h->dxfer_direction == SG_DXFER_NONE && !h->dxferp && !h->dxfer_len);
@@ -463,15 +488,27 @@ static int m_ioctl(int fd, unsigned long request, ...)
         T(offset + h->dxfer_len <= GPT_ROLLBACK_PAIR_BYTES);
         if (h->cmdp[0] == 0x88) {
             T(h->dxfer_direction == SG_DXFER_FROM_DEV);
+            if (forward) {
+                int backup = !(model.io_calls % 2);
+                T(lba == (backup ? 62436347 : 0));
+                T(h->dxfer_len == (backup ? GPT_BACKUP_BYTES : GPT_PRIMARY_BYTES));
+            }
             memcpy(h->dxferp, model.live + offset, h->dxfer_len);
-            if (model.fault == READBACK_CORRUPT && model.io_calls == 7) ((unsigned char *)h->dxferp)[0] ^= 1;
+            if (model.fault == READBACK_CORRUPT &&
+                model.io_calls == (forward ? model.fault_index : 7)) ((unsigned char *)h->dxferp)[0] ^= 1;
         } else {
             T(h->cmdp[0] == 0x8a && h->dxfer_direction == SG_DXFER_TO_DEV && h->dxfer_len == 4096);
             int write_role = model.role == BACKUP_MARKER ? GPT_REPAIR_BACKUP : model.role;
             T(model.grant_role == write_role);
             model.writes++;
-            T(model.writes <= 2 && lba == (write_role == GPT_REPAIR_PRIMARY ? (model.writes == 1 ? 3 : 1) :
-              (model.writes == 1 ? GPT_REPAIR_BACKUP_LBA + 1 : GPT_REPAIR_TOTAL_BLOCKS - 1)));
+            if (forward) {
+                const uint64_t order[] = {62436351, 1, 62436348, 3};
+                T(model.writes <= 4 && lba == order[model.writes - 1]);
+                T(!memcmp(h->dxferp, fixture + GPT_ROLLBACK_PAIR_BYTES + offset, 4096));
+            } else {
+                T(model.writes <= 2 && lba == (write_role == GPT_REPAIR_PRIMARY ? (model.writes == 1 ? 3 : 1) :
+                  (model.writes == 1 ? GPT_REPAIR_BACKUP_LBA + 1 : GPT_REPAIR_TOTAL_BLOCKS - 1)));
+            }
             if (model.role == BACKUP_MARKER) {
                 unsigned char expected[4096];
                 T(model.writes == 1 && lba == 62436348);
@@ -480,7 +517,7 @@ static int m_ioctl(int fd, unsigned long request, ...)
                 expected[312] = 'n';
                 T(!memcmp(h->dxferp, expected, sizeof(expected)));
             }
-            size_t amount = model.fault == PARTIAL_WRITE && model.writes == 1 ? 2048 : 4096;
+            size_t amount = model.fault == PARTIAL_WRITE && model.writes == 1 ? (forward ? 83 : 2048) : 4096;
             memcpy(model.live + offset, h->dxferp, amount);
             if (amount != 4096) { model.active = 0; errno = EIO; return -1; }
         }
@@ -489,7 +526,7 @@ static int m_ioctl(int fd, unsigned long request, ...)
     if ((model.fault == IO_ERROR || model.fault == IO_TIMEOUT) && model.io_calls == model.fault_index) {
         model.active = 0; errno = model.fault == IO_TIMEOUT ? ETIMEDOUT : EIO; return -1;
     }
-    if (model.fault == IO_COMPLETION) {
+    if (model.fault == IO_COMPLETION && model.io_calls == model.fault_index) {
         switch (model.completion_field) {
         case 0: h->status = 1; break;
         case 1: h->masked_status = 1; break;
@@ -527,12 +564,15 @@ static uid_t m_geteuid(void) { return model.fault == WRONG_EUID ? 1000 : 0; }
 static int m_uname(struct utsname *u)
 {
     memset(u, 0, sizeof(*u));
-    strcpy(u->release, model.fault == WRONG_RELEASE ? "wrong" : ROLLBACK_RELEASE);
+    strcpy(u->release, model.fault == WRONG_RELEASE ?
+           (GPT_DEVICE_HEADER_FIRST ? "7.3.0-rc7-shiba-gpt-rollback1" : "wrong") : GPT_DEVICE_RELEASE);
     return model.fault == UNAME_FAILED ? -1 : 0;
 }
 static int m_clock_gettime(clockid_t id, struct timespec *t)
 {
     T(id == CLOCK_BOOTTIME);
+    if (model.fault == CANCEL_ADMISSION_CLOCK && model.payload_compared)
+        rollback_abort(SIGTERM);
     t->tv_sec = model.fault == DEADLINE || (model.fault == LATE_DEADLINE && model.io_calls >= 4) ||
         (model.fault == LATE_GRANT && model.arm_calls) ? 300 : 30;
     t->tv_nsec = 0;
@@ -548,6 +588,10 @@ static int m_sigaction(int number, const struct sigaction *action, struct sigact
 static int m_lstat(const char *path, struct stat *s)
 {
     memset(s, 0, sizeof(*s));
+    if (model.fault == OTHER_GRANT && !strcmp(path, GPT_DEVICE_GRANT_DIR GPT_DEVICE_OTHER_GRANT)) {
+        s->st_mode = S_IFREG | 0644;
+        return 0;
+    }
     if (!strcmp(path, "/sys/devices/ufs/of_node")) { s->st_mode = S_IFLNK | 0777; return 0; }
     if (strstr(path, "/partition") && (strstr(path, "sda34/") || strstr(path, "sda35/"))) {
         s->st_mode = S_IFREG | 0444;
@@ -623,7 +667,8 @@ static void reset_model(enum fault fault, int role, int mode)
         const unsigned offsets[] = {0, GPT_PRIMARY_BYTES, GPT_ROLLBACK_PAIR_BYTES, GPT_ROLLBACK_PAIR_BYTES + GPT_PRIMARY_BYTES};
         model.archives[offsets[fault - HASH_PRIMARY]] ^= 1;
     }
-    T(!setenv("SHIBA_DEBUG_TRIAL", fault == WRONG_TRIAL ? "wrong" : ROLLBACK_TRIAL, 1));
+    T(!setenv("SHIBA_DEBUG_TRIAL", fault == WRONG_TRIAL ?
+              (GPT_DEVICE_HEADER_FIRST ? "mainline-gpt-rollback-v1" : "wrong") : GPT_DEVICE_TRIAL, 1));
 }
 static void entry_test(enum fault fault, int role, int mode, int accepted, int pair, unsigned index, unsigned completion)
 {
@@ -632,20 +677,31 @@ static void entry_test(enum fault fault, int role, int mode, int accepted, int p
     model.completion_field = completion;
     unsigned char before[GPT_ROLLBACK_PAIR_BYTES];
     memcpy(before, model.live, sizeof(before));
-    char *args[] = {"shiba-ufs-gpt-rollback", role == GPT_REPAIR_PRIMARY ? "primary" : "backup", NULL};
+    const int forward = role == FORWARD_APPLY;
+    char *args[] = {"shiba-ufs-gpt-rollback", forward ? "apply" : role == GPT_REPAIR_PRIMARY ? "primary" : "backup", NULL};
     int rc = rollback_entry_under_test(2, args);
     cases++;
     T((rc == 0) == accepted);
     T(strstr(output, accepted || fault == OUTPUT_FLUSH ? "\"accepted\":true" : "\"accepted\":false"));
-    T(strstr(output, pair ? "\"pair_restored\":1" : "\"pair_restored\":0"));
-    T(strstr(output, "\"quarantine_required\":true") && strstr(output, "\"io_retired\":true"));
+    if (forward) {
+        T(strstr(output, "\"kind\":\"shiba-ufs-gpt-forward-v1\""));
+        T(strstr(output, pair ? "\"proposed_pair_verified\":true" : "\"proposed_pair_verified\":false"));
+    } else {
+        T(strstr(output, pair ? "\"pair_restored\":1" : "\"pair_restored\":0"));
+    }
+    T(strstr(output, "\"quarantine_required\":true"));
+    T(strstr(output, forward && model.close_failures ? "\"io_retired\":false" : "\"io_retired\":true"));
     T(!owned_fds() && !model.active && model.output_flushes == 1 && model.fd3_closes == 1);
-    unsigned peer_start = role == GPT_REPAIR_PRIMARY ? GPT_PRIMARY_BYTES : 0;
-    unsigned peer_size = role == GPT_REPAIR_PRIMARY ? GPT_BACKUP_BYTES : GPT_PRIMARY_BYTES;
-    T(!memcmp(model.live + peer_start, before + peer_start, peer_size));
+    if (!forward) {
+        unsigned peer_start = role == GPT_REPAIR_PRIMARY ? GPT_PRIMARY_BYTES : 0;
+        unsigned peer_size = role == GPT_REPAIR_PRIMARY ? GPT_BACKUP_BYTES : GPT_PRIMARY_BYTES;
+        T(!memcmp(model.live + peer_start, before + peer_start, peer_size));
+    }
+    if (forward && !accepted && fault != OUTPUT_FLUSH && model.writes)
+        T(strstr(output, "\"needs_recovery\":true"));
     if (fault == PARTIAL_WRITE) T(memcmp(model.live, before, sizeof(before)) != 0);
     if (fault == IO_ERROR || fault == IO_TIMEOUT || fault == CANCEL_IO) T(model.io_calls == index);
-    if (fault == IO_COMPLETION) T(model.io_calls == 1);
+    if (fault == IO_COMPLETION || (forward && fault == READBACK_CORRUPT)) T(model.io_calls == index);
     if (fault == DEVICE_CHAR || fault == DEVICE_WRONG_RDEV) T(!model.ordinary_device_opens);
     if (fault == TEXT_CHAR) T(!model.ordinary_text_opens && !model.ordinary_device_opens);
     if (model.io_calls) T(model.ordinary_device_opens == 1);
@@ -654,10 +710,14 @@ static void entry_test(enum fault fault, int role, int mode, int accepted, int p
     if (fault == FILE_CHAR || fault == FILE_FIFO || fault == FILE_SYMLINK) T(!model.ordinary_asset_opens);
     if (model.arm_calls) T(model.off_calls == 1);
     if (fault == CLOSE_LUN || fault == CLOSE_GRANT) T(model.close_failures == 1 && strstr(output, "\"close_errors\":1"));
-    if ((accepted || fault == OUTPUT_FLUSH) && mode) {
+    if (forward && (accepted || fault == OUTPUT_FLUSH)) {
+        T(model.io_calls == 20 && model.writes == 4 && model.flushes == 4 && model.arm_calls == 1 && model.off_calls == 1);
+        T(!memcmp(model.live, fixture + GPT_ROLLBACK_PAIR_BYTES, GPT_ROLLBACK_PAIR_BYTES));
+    } else if ((accepted || fault == OUTPUT_FLUSH) && mode) {
         T(model.io_calls == 14 && model.writes == 2 && model.flushes == 2 && model.arm_calls == 1 && model.off_calls == 1);
     }
-    if (accepted && !mode) T(model.io_calls == 4 && !model.writes && !model.flushes && !model.arm_calls && !model.off_calls);
+    if (!forward && accepted && !mode)
+        T(model.io_calls == 4 && !model.writes && !model.flushes && !model.arm_calls && !model.off_calls);
 }
 static void entry_case(enum fault fault, int role, int mode, int accepted, int pair)
 {
@@ -837,10 +897,129 @@ static void direct_verify_transport_controls(void)
     cases += 4;
 }
 
+static void forward_submission_controls(void)
+{
+    reset_model(NONE, FORWARD_APPLY, 0);
+    struct rollback_context c = {
+        .fd = new_fd(DEVICE, "held-model-device"), .grant = -1,
+        .role = GPT_FORWARD_APPLY, .forward_proposal = fixture + GPT_ROLLBACK_PAIR_BYTES,
+    };
+    unsigned char block[4096], frame[16] = {0x8a}, flush[10] = {0x35};
+    for (unsigned i = 0; i < 8; i++)
+        frame[9 - i] = (unsigned char)(62436351ULL >> (8 * i));
+    frame[13] = 1;
+    memcpy(block, fixture + sizeof(fixture) - sizeof(block), sizeof(block));
+    c.io_calls = 4;
+    T(rollback_submit(&c, "write before grant", frame, sizeof(frame), SG_DXFER_TO_DEV, block, sizeof(block)) < 0);
+    c.forward_granted = 1;
+    block[0] ^= 1;
+    T(rollback_submit(&c, "changed proposal", frame, sizeof(frame), SG_DXFER_TO_DEV, block, sizeof(block)) < 0);
+    block[0] ^= 1;
+    frame[1] = 8;
+    T(rollback_submit(&c, "write flag", frame, sizeof(frame), SG_DXFER_TO_DEV, block, sizeof(block)) < 0);
+    frame[1] = 0;
+    frame[9] ^= 1;
+    T(rollback_submit(&c, "unexpected LBA", frame, sizeof(frame), SG_DXFER_TO_DEV, block, sizeof(block)) < 0);
+    frame[9] ^= 1;
+    c.io_calls = 5;
+    c.write_calls = 1;
+    flush[1] = 2;
+    T(rollback_submit(&c, "flush flag", flush, sizeof(flush), SG_DXFER_NONE, NULL, 0) < 0);
+    flush[1] = 0;
+    c.io_calls = 6;
+    c.flush_calls = 1;
+    T(rollback_submit(&c, "flush at readback", flush, sizeof(flush), SG_DXFER_NONE, NULL, 0) < 0);
+    memset(frame + 2, 0, 8);
+    frame[9] = 1;
+    memcpy(block, fixture + GPT_ROLLBACK_PAIR_BYTES + 4096, sizeof(block));
+    T(rollback_submit(&c, "write before readback", frame, sizeof(frame), SG_DXFER_TO_DEV, block, sizeof(block)) < 0);
+    c.io_calls = 20;
+    T(rollback_submit(&c, "command after budget", flush, sizeof(flush), SG_DXFER_NONE, NULL, 0) < 0);
+    T(!model.io_calls && !model.writes && !model.flushes);
+    T(!m_close(c.fd));
+    cases += 8;
+}
+
+static void forward_controls(void)
+{
+    T(!strcmp(GPT_DEVICE_RELEASE, "7.3.0-rc7-shiba-gpt-header-first1"));
+    T(!strcmp(GPT_DEVICE_TRIAL, "mainline-gpt-forward-v1"));
+    T(!strcmp(GPT_DEVICE_GRANT_NAME, "shiba_gpt_write"));
+    T(!strcmp(GPT_DEVICE_RAM, "/run/shiba-gpt-forward"));
+    char *old_commands[] = {"primary", "backup", "verify", "mark-backup"};
+    for (unsigned i = 0; i < sizeof(old_commands) / sizeof(old_commands[0]); i++) {
+        char *args[] = {"shiba-ufs-gpt-forward", old_commands[i], NULL};
+        reset_model(NONE, FORWARD_APPLY, 0);
+        T(rollback_entry_under_test(2, args) == 1 && strstr(output, "\"gate\":\"arguments\""));
+        T(!model.ordinary_device_opens && !model.ordinary_grant_opens && !model.ordinary_asset_opens);
+        cases++;
+    }
+    forward_submission_controls();
+    entry_case(NONE, FORWARD_APPLY, 0, 1, 1);
+    entry_case(OUTPUT_FLUSH, FORWARD_APPLY, 0, 0, 1);
+    for (int expanded = 1; expanded <= 2; expanded++) {
+        entry_case(NONE, FORWARD_APPLY, expanded, 0, 0);
+        T(model.io_calls == (unsigned)expanded && !model.arm_calls && !model.writes);
+    }
+    const enum fault early[] = {
+        WRONG_UID, WRONG_EUID, WRONG_TRIAL, WRONG_RELEASE, CAP_ADMIN, CAP_RAWIO,
+        CMDLINE_BAD, ONCE_EXISTS, RAM_FLAGS, RAM_MOUNT, FILE_CHANGED, FILE_OTHER_FS,
+        FILE_CHAR, FILE_FIFO, FILE_SYMLINK, HASH_PRIMARY, HASH_BACKUP,
+        HASH_PROPOSED_PRIMARY, HASH_PROPOSED_BACKUP, WRONG_HCTL, WRONG_CONTROLLER,
+        OTHER_GRANT, BLOCK_HOLDER, BLOCK_WRITABLE, PHYSICAL_MOUNT, ACTIVE_SWAP, EXTRA_BLOCK,
+        DEVICE_BUSY, DEVICE_CHAR, DEVICE_WRONG_RDEV, DEVICE_CHANGED, GRANT_CHAR,
+        GRANT_OWNER, GRANT_FS, GRANT_MODE, GRANT_CHANGED, WRONG_RO, WRONG_LOGICAL,
+        WRONG_PHYSICAL, WRONG_BYTES,
+    };
+    for (unsigned i = 0; i < sizeof(early) / sizeof(early[0]); i++) {
+        entry_case(early[i], FORWARD_APPLY, 0, 0, 0);
+        T(!model.io_calls && !model.arm_calls && !model.writes);
+    }
+    const enum fault grant_faults[] = {
+        GRANT_UNCERTAIN_ARM, GRANT_LEGACY_READBACK, GRANT_SHORT_ARM, GRANT_SHORT_READ,
+        GRANT_TRAILING_READ, GRANT_FAILED_READ, GRANT_MALFORMED_READ, CANCEL_GRANT, LATE_GRANT,
+    };
+    for (unsigned i = 0; i < sizeof(grant_faults) / sizeof(grant_faults[0]); i++) {
+        entry_case(grant_faults[i], FORWARD_APPLY, 0, 0, 0);
+        T(model.io_calls == 4 && model.arm_calls == 1 && model.off_calls == 1 && !model.writes);
+    }
+    entry_case(CANCEL_WRITE_VALIDATION, FORWARD_APPLY, 0, 0, 0);
+    T(model.io_calls == 4 && model.arm_calls == 1 && model.off_calls == 1 && !model.writes);
+    entry_case(CANCEL_ADMISSION_CLOCK, FORWARD_APPLY, 0, 0, 0);
+    T(model.io_calls == 4 && model.arm_calls == 1 && model.off_calls == 1 && !model.writes);
+    for (unsigned i = 1; i <= 20; i++) {
+        entry_test(IO_ERROR, FORWARD_APPLY, 0, 0, 0, i, 0);
+        entry_test(IO_TIMEOUT, FORWARD_APPLY, 0, 0, 0, i, 0);
+        entry_test(CANCEL_IO, FORWARD_APPLY, 0, 0, 0, i, 0);
+    }
+    const unsigned completion_calls[] = {1, 5, 6};
+    for (unsigned i = 0; i < sizeof(completion_calls) / sizeof(completion_calls[0]); i++)
+        for (unsigned field = 0; field < 10; field++)
+            entry_test(IO_COMPLETION, FORWARD_APPLY, 0, 0, 0, completion_calls[i], field);
+    entry_test(READBACK_CORRUPT, FORWARD_APPLY, 0, 0, 0, 7, 0);
+    entry_test(READBACK_CORRUPT, FORWARD_APPLY, 0, 0, 0, 8, 0);
+    entry_test(READBACK_CORRUPT, FORWARD_APPLY, 0, 0, 0, 20, 0);
+    entry_case(PARTIAL_WRITE, FORWARD_APPLY, 0, 0, 0);
+    T(model.io_calls == 5 && !model.flushes);
+    const enum fault retirement[] = {
+        GRANT_CLOSE_FAILED, GRANT_SHORT_OFF, GRANT_BAD_OFF_READ, CLOSE_LUN,
+        CLOSE_GRANT, VERIFY_CLOSE_CANCEL,
+    };
+    for (unsigned i = 0; i < sizeof(retirement) / sizeof(retirement[0]); i++) {
+        entry_case(retirement[i], FORWARD_APPLY, 0, 0, 0);
+        T(model.io_calls == 20 && model.off_calls == 1);
+    }
+}
+
 int main(void)
 {
     T(fread(fixture, 1, sizeof(fixture), stdin) == sizeof(fixture));
     T(fgetc(stdin) == EOF);
+    if (GPT_DEVICE_HEADER_FIRST) {
+        forward_controls();
+        printf("{\"accepted\":true,\"cases\":%u,\"checks\":%u,\"device_actions\":0}\n", cases, checks);
+        return 0;
+    }
     direct_transport_controls();
     direct_verify_transport_controls();
     argument_controls();

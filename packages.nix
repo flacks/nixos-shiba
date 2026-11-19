@@ -310,6 +310,10 @@ in {
   ufs-gpt-rollback-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
     kernelSrc = inputs.linux-shiba-gpt-rollback;
   };
+  ufs-gpt-forward-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
+    kernelSrc = inputs.linux-shiba-gpt-header-first;
+    headerFirst = true;
+  };
   gpt-repair-policy-check = pkgs.callPackage ./pkgs/gpt-repair-policy-check {
     kernelSrc = inputs.linux-shiba-gpt-repair;
   };

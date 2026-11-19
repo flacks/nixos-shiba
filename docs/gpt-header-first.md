@@ -34,10 +34,31 @@ grant even if the arm result is uncertain, after any synchronous call has
 retired. A failed write may already have changed storage. Use the archive-bound
 rollback one copy per boot before changing either filesystem.
 
+## Guarded device adapter
+
+`ufs-gpt-forward-worker` builds the forward adapter from the shared GPT
+worker source. It accepts only the `apply` role on the header-first kernel
+release and matching RAM boot cohort. The adapter opens the identified
+read-only LUN exclusively. It checks the current controller, block inventory,
+held descriptor, mount and swap state, and rejects competing write grants.
+The four archive spans use the same private RAM asset and digest format as
+[rollback](gpt-expansion-rollback.md), in a forward-specific RAM directory.
+The default package ships without archive digests and refuses before opening
+any device or grant.
+
+The userspace adapter admits the exact 20-command sequence over one
+synchronous SG_IO descriptor. It checks each 4 KiB write against the
+authenticated proposal. Grant confirmation is required before the first
+write. The next write requires the previous flush and both full readbacks.
+Errors stop new submissions, and cleanup attempts one grant close after
+the in-flight call returns. A successful result requires the terminal
+process status, full readback and confirmed cleanup. Every result retains
+Android boot quarantine.
+
 The Nix outputs `gpt-header-first-check` and `kernel-gpt-header-first-objects`
-run the RAM model and compile the native kernel objects. The core still needs
-a physical adapter that owns the LUN, supplies the private snapshots and pins,
-holds Android in bootloader quarantine, and proves its SG_IO and grant
-lifecycle. A torn primary block can still make GPT unreadable to early
-firmware. Cold Fastboot entry and data-preserving factory recovery remain
-unverified. The split is unapplied.
+run the RAM model and compile the native kernel objects. The adapter also
+runs through a RAM-backed syscall model. These checks exercise the userspace
+and kernel admission contracts. An attended boot and recovery controller
+still has to hold Android off across resets. A torn primary block can still
+make GPT unreadable to early firmware. Cold Fastboot entry and data-preserving
+factory recovery remain unverified. The split is unapplied.

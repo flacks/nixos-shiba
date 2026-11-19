@@ -1,4 +1,4 @@
-"""Actual rollback entry/core with modeled syscalls and public RAM-only data."""
+"""Actual GPT worker entry and core with modeled syscalls and RAM-only data."""
 import argparse
 import hashlib
 import json
@@ -12,6 +12,7 @@ import tempfile
 
 SOURCES = (
     "tools/shiba-ufs-gpt-rollback.c", "tools/shiba-ufs-gpt-rollback-core.h",
+    "tools/shiba-ufs-gpt-forward-core.h",
     "tools/shiba-ufs-gpt-repair-core.h", "tools/shiba-ufs-gpt-core.h",
     "tests/ufs-gpt-rollback-device.c", "tests/ufs-gpt-rollback-device.py",
     "tests/ufs-gpt-rollback.py", "tests/gpt-repair-fixtures.py", "tools/shiba_gpt_fixtures.py",
@@ -26,7 +27,10 @@ def main():
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     parser.add_argument("--legacy-red", action="store_true")
     parser.add_argument("--backup-marker-pilot", action="store_true")
+    parser.add_argument("--forward", action="store_true")
     args = parser.parse_args()
+    if args.forward and (args.legacy_red or args.backup_marker_pilot):
+        parser.error("The forward profile is exclusive")
     root = Path(__file__).resolve().parents[1]
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     record = {"kind": "gpt-rollback-production-adapter-model-v1", "legacy_red": args.legacy_red,
@@ -34,7 +38,9 @@ def main():
               "accepted": False, "host_machine": platform.machine(), "device_actions": 0,
               "normalization": "Only recorded source and temporary prefixes are replaced; executed argv is unchanged.",
               "source_files": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in SOURCES}}
-    snapshots = runpy.run_path(str(root / "tests/ufs-gpt-rollback.py"))["fixture"]()
+    if args.forward:
+        record["kind"] = "gpt-forward-production-adapter-model-v1"
+    snapshots = runpy.run_path(str(root / "tests/ufs-gpt-rollback.py"))["fixture"](widen_first=args.forward)
     if len(snapshots) != 90112:
         raise ValueError("Public fixture must contain exactly four fixed archive spans")
     record["public_fixture_sha256"] = hashlib.sha256(snapshots).hexdigest()
@@ -54,6 +60,8 @@ def main():
                  "-I" + str(args.openssl_dev / "include")]
         if args.backup_marker_pilot:
             flags.append("-DGPT_ROLLBACK_BACKUP_MARKER_PILOT")
+        if args.forward:
+            flags.append("-DGPT_HEADER_FIRST_DEVICE")
         libraries = ["-L" + str(args.openssl_lib / "lib"), "-Wl,-rpath," + str(args.openssl_lib / "lib"), "-lcrypto"]
         pins = folder / "public-pins.h"
         parts = [snapshots[:24576], snapshots[24576:45056], snapshots[45056:69632], snapshots[69632:]]
@@ -80,7 +88,7 @@ def main():
             record["accepted"] = compiled.returncode == 0
             record["unbound_entries"] = []
             if compiled.returncode == 0:
-                for role in ("primary", "backup", "verify"):
+                for role in (("apply",) if args.forward else ("primary", "backup", "verify")):
                     result = subprocess.run([str(production), role], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
                     value = json.loads(result.stdout)
                     if (result.returncode != 1 or result.stderr or value["gate"] != "bindings" or value["sg_io_calls"] or

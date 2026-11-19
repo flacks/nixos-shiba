@@ -1,8 +1,8 @@
-/* Fixed original-GPT rollback. Delivery, same-boot provenance and quarantine
- * are external. No private archive is a source/build input or printed output.
+/* Fixed Shiba GPT workers. The caller provides archive delivery, same-boot
+ * provenance and Android boot quarantine.
  */
 #define _GNU_SOURCE
-#include "shiba-ufs-gpt-rollback-core.h"
+#include "shiba-ufs-gpt-forward-core.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,10 +34,28 @@
 #ifndef GPT_ROLLBACK_PROPOSED_BACKUP_SHA256
 #define GPT_ROLLBACK_PROPOSED_BACKUP_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"
 #endif
-#define ROLLBACK_RAM "/run/shiba-gpt-rollback"
-#define ROLLBACK_GRANT "/sys/class/block/sda/device/scsi_disk/0:0:0:0/shiba_gpt_rollback"
-#define ROLLBACK_RELEASE "7.3.0-rc7-shiba-gpt-rollback1"
-#define ROLLBACK_TRIAL "mainline-gpt-rollback-v1"
+#ifdef GPT_HEADER_FIRST_DEVICE
+#ifdef GPT_ROLLBACK_BACKUP_MARKER_PILOT
+#error "The GPT forward and marker profiles are exclusive"
+#endif
+enum { GPT_DEVICE_HEADER_FIRST = 1 };
+#define GPT_DEVICE_RAM "/run/shiba-gpt-forward"
+#define GPT_DEVICE_GRANT_NAME "shiba_gpt_write"
+#define GPT_DEVICE_OTHER_GRANT "shiba_gpt_rollback"
+#define GPT_DEVICE_RELEASE "7.3.0-rc7-shiba-gpt-header-first1"
+#define GPT_DEVICE_TRIAL "mainline-gpt-forward-v1"
+#else
+enum { GPT_DEVICE_HEADER_FIRST = 0 };
+#define GPT_DEVICE_RAM "/run/shiba-gpt-rollback"
+#define GPT_DEVICE_GRANT_NAME "shiba_gpt_rollback"
+#define GPT_DEVICE_OTHER_GRANT "shiba_gpt_write"
+#define GPT_DEVICE_RELEASE "7.3.0-rc7-shiba-gpt-rollback1"
+#define GPT_DEVICE_TRIAL "mainline-gpt-rollback-v1"
+#endif
+#define GPT_DEVICE_GRANT_DIR "/sys/class/block/sda/device/scsi_disk/0:0:0:0/"
+#define GPT_DEVICE_GRANT GPT_DEVICE_GRANT_DIR GPT_DEVICE_GRANT_NAME
+#define GPT_FORWARD_APPLY ((enum gpt_repair_role)5)
+#define GPT_FORWARD_MAX_IO 20U
 #define ROLLBACK_ASSET_BYTES (2U * GPT_ROLLBACK_PAIR_BYTES)
 #define ROLLBACK_MAX_IO 14U
 #define ROLLBACK_BYTES (499490816ULL * 512ULL)
@@ -46,8 +64,9 @@ struct rollback_context {
     int fd, grant;
     enum gpt_repair_role role;
     const unsigned char *marker_original_table;
+    const unsigned char *forward_proposal;
     unsigned io_calls, write_calls, flush_calls;
-    int active, io_failed, last_errno, last_status, close_errors;
+    int active, io_failed, last_errno, last_status, close_errors, forward_granted;
 };
 static volatile sig_atomic_t rollback_abort_requested;
 
@@ -67,7 +86,7 @@ static int rollback_in_time(void)
 static int rollback_stopped(void *unused)
 {
     (void)unused;
-    return rollback_abort_requested || !rollback_in_time();
+    return !rollback_in_time() || rollback_abort_requested;
 }
 
 static int rollback_sha(const char *text, unsigned char result[32])
@@ -115,7 +134,7 @@ static int rollback_cmdline(const char *text)
             if (saw_quote || (size_t)(p - start) != 3 || memcmp(start, "gpt", 3) || ++gpt != 1) return 0;
         }
         if (!strncmp(plain, "shiba_trial", 11)) {
-            static const char token[] = "shiba_trial=" ROLLBACK_TRIAL;
+            static const char token[] = "shiba_trial=" GPT_DEVICE_TRIAL;
             if (saw_quote || (size_t)(p - start) != sizeof(token) - 1 ||
                 memcmp(start, token, sizeof(token) - 1) || ++trial != 1) return 0;
         }
@@ -259,15 +278,15 @@ static int rollback_topology(void)
 {
     char block[PATH_MAX], hctl[PATH_MAX], path[PATH_MAX], actual[PATH_MAX];
     struct stat s;
-    static const char *legacy[] = {"shiba_gpt_write", "shiba_gpt_repair", "shiba_root_write",
+    static const char *competing[] = {GPT_DEVICE_OTHER_GRANT, "shiba_gpt_repair", "shiba_root_write",
         "shiba_prefix_write", "shiba_block_write", "shiba_filesystem_write", "shiba_image_restore"};
     if (!rollback_equals("/sys/class/block/sda/dev", "8:0\n") ||
         !rollback_equals("/sys/class/block/sda/size", "499490816\n") ||
         !realpath("/sys/class/block/sda", block) || strncmp(block, "/sys/devices/", 13) ||
         !realpath("/sys/class/block/sda/device", hctl) || !strrchr(hctl, '/') ||
         strcmp(strrchr(hctl, '/') + 1, "0:0:0:0")) return 0;
-    for (unsigned i = 0; i < sizeof(legacy) / sizeof(legacy[0]); i++) {
-        if (snprintf(path, sizeof(path), "/sys/class/block/sda/device/scsi_disk/0:0:0:0/%s", legacy[i]) >= (int)sizeof(path)) return 0;
+    for (unsigned i = 0; i < sizeof(competing) / sizeof(competing[0]); i++) {
+        if (snprintf(path, sizeof(path), GPT_DEVICE_GRANT_DIR "%s", competing[i]) >= (int)sizeof(path)) return 0;
         errno = 0;
         if (!lstat(path, &s) || errno != ENOENT) return 0;
     }
@@ -307,7 +326,7 @@ static int rollback_ram_mount(void)
     for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char root[PATH_MAX], target[PATH_MAX], options[1024];
         if (sscanf(line, "%*u %*u %*s %4095s %4095s %1023s", root, target, options) != 3) return 0;
-        if (strcmp(target, ROLLBACK_RAM)) continue;
+        if (strcmp(target, GPT_DEVICE_RAM)) continue;
         if (++matches != 1 || strcmp(root, "/") || !strstr(line, " - tmpfs ")) return 0;
         unsigned bits = 0;
         char *part, *option_save = NULL;
@@ -358,7 +377,7 @@ static int rollback_open_grant(int *metadata, int flags)
 {
     struct stat s;
     struct statfs fs;
-    *metadata = open(ROLLBACK_GRANT, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    *metadata = open(GPT_DEVICE_GRANT, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (*metadata < 0 || fstat(*metadata, &s) || !S_ISREG(s.st_mode) || s.st_uid ||
         (s.st_mode & 07111) || (s.st_mode & 0600) != 0600 || (s.st_mode & 0022) ||
         fstatfs(*metadata, &fs) || fs.f_type != SYSFS_MAGIC) return -1;
@@ -373,21 +392,39 @@ static int rollback_grant_state(int fd, const char *expected)
     return n == (ssize_t)length && !memcmp(text, expected, length) && pread(fd, &extra, 1, (off_t)length) == 0;
 }
 
+static int gpt_write_grant(int fd, const char *token)
+{
+    size_t length = strlen(token);
+    errno = 0;
+    ssize_t n = pwrite(fd, token, length, 0);
+    return n == (ssize_t)length && !errno && rollback_grant_state(fd, token) ? 0 : -1;
+}
+
 static int rollback_grant(void *context, enum gpt_repair_role role, int enabled)
 {
     struct rollback_context *c = context;
     enum gpt_repair_role write_role = gpt_rollback_marker_pilot(c->role) ? GPT_REPAIR_BACKUP : c->role;
-    const char *token;
-    ssize_t n;
-    int error;
     if (c->grant < 0 || c->active || role != write_role ||
         (role != GPT_REPAIR_PRIMARY && role != GPT_REPAIR_BACKUP) || (enabled != 0 && enabled != 1)) return -1;
     if (enabled && (rollback_stopped(c) || !rollback_grant_state(c->grant, "0\n"))) return -1;
-    token = !enabled ? "0\n" : role == GPT_REPAIR_PRIMARY ? "primary\n" : "backup\n";
-    errno = 0;
-    n = pwrite(c->grant, token, strlen(token), 0);
-    error = errno;
-    return n == (ssize_t)strlen(token) && !error && rollback_grant_state(c->grant, token) ? 0 : -1;
+    return gpt_write_grant(c->grant, !enabled ? "0\n" : role == GPT_REPAIR_PRIMARY ? "primary\n" : "backup\n");
+}
+
+static int forward_grant(void *context, int enabled)
+{
+    struct rollback_context *c = context;
+    if (!GPT_DEVICE_HEADER_FIRST || c->grant < 0 || c->role != GPT_FORWARD_APPLY || c->active ||
+        (enabled != 0 && enabled != 1)) return -1;
+    if (!enabled) {
+        c->forward_granted = 0;
+        return gpt_write_grant(c->grant, "0\n");
+    }
+    if (c->forward_granted || !c->forward_proposal || c->io_calls != 4 ||
+        c->write_calls || c->flush_calls || c->io_failed || rollback_stopped(c) ||
+        !rollback_grant_state(c->grant, "0\n") || rollback_stopped(c) ||
+        gpt_write_grant(c->grant, "1\n")) return -1;
+    c->forward_granted = 1;
+    return 0;
 }
 
 static int rollback_target_ready(void *context)
@@ -419,29 +456,58 @@ static int rollback_marker_payload(const unsigned char *data, const unsigned cha
         !memcmp(data + offset + 1, original + offset + 1, GPT_BLOCK_BYTES - offset - 1);
 }
 
+static int forward_data_allowed(const struct rollback_context *c, unsigned char opcode,
+                                uint64_t lba, int direction, const void *buffer, unsigned bytes)
+{
+    static const struct {
+        uint64_t lba;
+        unsigned offset;
+    } blocks[] = {
+        {GPT_REPAIR_TOTAL_BLOCKS - 1, GPT_ROLLBACK_PAIR_BYTES - GPT_BLOCK_BYTES},
+        {1, GPT_BLOCK_BYTES},
+        {GPT_REPAIR_BACKUP_LBA + 1, GPT_PRIMARY_BYTES + GPT_BLOCK_BYTES},
+        {3, 3 * GPT_BLOCK_BYTES},
+    };
+    unsigned call = c->io_calls;
+    if (call >= 4 && call % 4 == 0) {
+        unsigned step = (call - 4) / 4;
+        return step < sizeof(blocks) / sizeof(blocks[0]) &&
+            opcode == 0x8a && direction == SG_DXFER_TO_DEV && bytes == GPT_BLOCK_BYTES &&
+            c->write_calls == step && c->flush_calls == step && lba == blocks[step].lba &&
+            c->forward_proposal && !memcmp(buffer, c->forward_proposal + blocks[step].offset, bytes);
+    }
+    if ((call >= 4 && call % 4 == 1) || opcode != 0x88 || direction != SG_DXFER_FROM_DEV)
+        return 0;
+    return call % 2 ? lba == GPT_REPAIR_BACKUP_LBA && bytes == GPT_BACKUP_BYTES :
+                      lba == 0 && bytes == GPT_PRIMARY_BYTES;
+}
+
 static int rollback_submit(void *context, const char *phase, const unsigned char *cdb,
                            unsigned n, int direction, void *buffer, unsigned bytes)
 {
     struct rollback_context *c = context;
     const int verify = c->role == GPT_ROLLBACK_VERIFY;
     const int marker = gpt_rollback_marker_pilot(c->role);
+    const int forward = c->role == GPT_FORWARD_APPLY;
     const enum gpt_repair_role write_role = marker ? GPT_REPAIR_BACKUP : c->role;
-    const unsigned int max_io = verify ? 4 : marker ? 10 : ROLLBACK_MAX_IO;
-    const unsigned int max_writes = marker ? 1 : 2;
+    const unsigned int max_io = forward ? GPT_FORWARD_MAX_IO : verify ? 4 : marker ? 10 : ROLLBACK_MAX_IO;
+    const unsigned int max_writes = forward ? 4 : marker ? 1 : 2;
     unsigned char expected[16] = {0}, sense[96] = {0};
     sg_io_hdr_t h = {0};
     uint64_t lba = 0;
     int rc, error;
     (void)phase;
-    if (c->fd < 0 || (!verify && write_role != GPT_REPAIR_PRIMARY && write_role != GPT_REPAIR_BACKUP) ||
+    if (c->fd < 0 || forward != GPT_DEVICE_HEADER_FIRST ||
+        (!forward && !verify && write_role != GPT_REPAIR_PRIMARY && write_role != GPT_REPAIR_BACKUP) ||
         c->active || c->io_failed || c->io_calls >= max_io ||
         !cdb || rollback_stopped(c)) return -1;
+    if (forward && c->io_calls >= 4 && !c->forward_granted) return -1;
     if (verify && (n != 16 || cdb[0] != 0x88)) return -1;
     if (n == 10 && cdb[0] == 0x35) {
         expected[0] = 0x35;
         if (memcmp(cdb, expected, 10) || direction != SG_DXFER_NONE || bytes || buffer ||
+            (forward && (c->io_calls < 4 || c->io_calls % 4 != 1)) ||
             c->flush_calls >= max_writes || c->write_calls != c->flush_calls + 1) return -1;
-        c->flush_calls++;
     } else {
         if (n != 16 || (cdb[0] != 0x88 && cdb[0] != 0x8a) || !buffer || !bytes ||
             bytes > GPT_PRIMARY_BYTES || bytes % GPT_BLOCK_BYTES) return -1;
@@ -450,21 +516,28 @@ static int rollback_submit(void *context, const char *phase, const unsigned char
         for (unsigned i = 0; i < 8; i++) expected[9 - i] = (unsigned char)(lba >> (8 * i));
         for (unsigned i = 0; i < 4; i++) expected[13 - i] = (unsigned char)((bytes / GPT_BLOCK_BYTES) >> (8 * i));
         if (memcmp(cdb, expected, 16)) return -1;
-        uint64_t table = write_role == GPT_REPAIR_PRIMARY ? 3 : GPT_REPAIR_BACKUP_LBA + 1;
-        uint64_t header = write_role == GPT_REPAIR_PRIMARY ? 1 : GPT_REPAIR_TOTAL_BLOCKS - 1;
-        if (cdb[0] == 0x8a) {
-            if (direction != SG_DXFER_TO_DEV || bytes != GPT_BLOCK_BYTES || c->write_calls >= max_writes ||
-                c->flush_calls != c->write_calls || lba != (c->write_calls ? header : table)) return -1;
-            if (marker && !rollback_marker_payload(buffer, c->marker_original_table)) return -1;
-            c->write_calls++;
-        } else if (direction != SG_DXFER_FROM_DEV ||
-            !((lba == 0 && bytes == GPT_PRIMARY_BYTES) ||
-              (lba == GPT_REPAIR_BACKUP_LBA && bytes == GPT_BACKUP_BYTES) ||
-              (!verify && (lba == table || (!marker && lba == header)) && bytes == GPT_BLOCK_BYTES))) return -1;
+        if (forward) {
+            if (!forward_data_allowed(c, cdb[0], lba, direction, buffer, bytes)) return -1;
+        } else {
+            uint64_t table = write_role == GPT_REPAIR_PRIMARY ? 3 : GPT_REPAIR_BACKUP_LBA + 1;
+            uint64_t header = write_role == GPT_REPAIR_PRIMARY ? 1 : GPT_REPAIR_TOTAL_BLOCKS - 1;
+            if (cdb[0] == 0x8a) {
+                if (direction != SG_DXFER_TO_DEV || bytes != GPT_BLOCK_BYTES || c->write_calls >= max_writes ||
+                    c->flush_calls != c->write_calls || lba != (c->write_calls ? header : table)) return -1;
+                if (marker && !rollback_marker_payload(buffer, c->marker_original_table)) return -1;
+            } else if (direction != SG_DXFER_FROM_DEV ||
+                !((lba == 0 && bytes == GPT_PRIMARY_BYTES) ||
+                  (lba == GPT_REPAIR_BACKUP_LBA && bytes == GPT_BACKUP_BYTES) ||
+                  (!verify && (lba == table || (!marker && lba == header)) && bytes == GPT_BLOCK_BYTES))) return -1;
+        }
     }
     h.interface_id = 'S'; h.cmdp = (unsigned char *)cdb; h.cmd_len = (unsigned char)n;
     h.dxfer_direction = direction; h.dxferp = buffer; h.dxfer_len = bytes;
     h.sbp = sense; h.mx_sb_len = sizeof(sense); h.timeout = 10000;
+    /* Payload and frame validation may have crossed the stop deadline. */
+    if (rollback_stopped(c)) return -1;
+    if (cdb[0] == 0x8a) c->write_calls++;
+    else if (cdb[0] == 0x35) c->flush_calls++;
     c->io_calls++;
     c->active = 1;
     errno = 0;
@@ -477,6 +550,23 @@ static int rollback_submit(void *context, const char *phase, const unsigned char
     c->last_status = h.status;
     if (!rollback_completion(rc, error, &h)) { c->io_failed = 1; return -1; }
     return 0;
+}
+
+static int forward_report(const struct rollback_context *c, const struct gpt_result *r)
+{
+    int printed = printf("{\"kind\":\"shiba-ufs-gpt-forward-v1\",\"gate\":\"%s\",\"role\":\"%s\","
+        "\"proposed_pair_verified\":%s,\"completed_steps\":%u,\"read_calls\":%u,\"write_calls\":%u,"
+        "\"flush_calls\":%u,\"sg_io_calls\":%u,\"last_errno\":%d,\"last_status\":%d,"
+        "\"grant_attempted\":%d,\"grant_closed\":%d,\"interrupted\":%d,\"close_errors\":%d,"
+        "\"io_retired\":%s,\"needs_recovery\":%s,\"quarantine_required\":true,\"accepted\":%s}\n",
+        r->gate, c->role == GPT_FORWARD_APPLY ? "apply" : "none",
+        r->accepted && r->final_matches ? "true" : "false", r->completed_steps,
+        r->read_calls, r->write_calls, r->flush_calls, c->io_calls, c->last_errno, c->last_status,
+        r->grant_attempted, r->grant_closed, r->interrupted, c->close_errors,
+        c->active || c->close_errors ? "false" : "true", r->needs_recovery ? "true" : "false",
+        r->accepted ? "true" : "false");
+    int flushed = fflush(stdout);
+    return r->accepted && printed >= 0 && !flushed ? 0 : 1;
 }
 
 int main(int argc, char **argv)
@@ -498,7 +588,11 @@ int main(int argc, char **argv)
     umask(077);
     if (close(3) && errno != EBADF) c.close_errors++;
     if (argc != 2 || !argv || !argv[1]) goto out;
-    if (!strcmp(argv[1], "primary")) c.role = GPT_REPAIR_PRIMARY;
+    if (GPT_DEVICE_HEADER_FIRST) {
+        if (strcmp(argv[1], "apply")) goto out;
+        c.role = GPT_FORWARD_APPLY;
+        transport.io.set_grant = forward_grant;
+    } else if (!strcmp(argv[1], "primary")) c.role = GPT_REPAIR_PRIMARY;
     else if (!strcmp(argv[1], "backup")) c.role = GPT_REPAIR_BACKUP;
     else if (!strcmp(argv[1], "verify")) c.role = GPT_ROLLBACK_VERIFY;
     else if (gpt_rollback_marker_pilot(GPT_ROLLBACK_MARK_BACKUP) && !strcmp(argv[1], "mark-backup"))
@@ -513,8 +607,8 @@ int main(int argc, char **argv)
         !rollback_sha(GPT_ROLLBACK_PROPOSED_PRIMARY_SHA256, proposed.primary_sha256) ||
         !rollback_sha(GPT_ROLLBACK_PROPOSED_BACKUP_SHA256, proposed.backup_sha256)) goto out;
     result.io.gate = "cohort";
-    if (c.close_errors || getuid() || geteuid() || !trial || strcmp(trial, ROLLBACK_TRIAL) ||
-        uname(&identity) || strcmp(identity.release, ROLLBACK_RELEASE) || !rollback_in_time() ||
+    if (c.close_errors || getuid() || geteuid() || !trial || strcmp(trial, GPT_DEVICE_TRIAL) ||
+        uname(&identity) || strcmp(identity.release, GPT_DEVICE_RELEASE) || !rollback_in_time() ||
         rollback_text("/proc/cmdline", cmdline, sizeof(cmdline), 0) <= 0 || !rollback_cmdline(cmdline)) goto out;
     result.io.gate = "capability";
     if (syscall(SYS_capget, &cap_header, caps) ||
@@ -526,7 +620,7 @@ int main(int argc, char **argv)
     action.sa_handler = SIG_IGN;
     if (sigaction(SIGPIPE, &action, NULL)) goto out;
     result.io.gate = "private RAM directory";
-    directory = open(ROLLBACK_RAM, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    directory = open(GPT_DEVICE_RAM, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory < 0 || !rollback_ram_directory(directory) || !rollback_ram_mount()) goto out;
     result.io.gate = "once";
     lease = openat(directory, "worker-once", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0400);
@@ -545,9 +639,10 @@ int main(int argc, char **argv)
         !gpt_digest_matches(proposed.primary, GPT_PRIMARY_BYTES, proposed.primary_sha256) ||
         !gpt_digest_matches(proposed.backup, GPT_BACKUP_BYTES, proposed.backup_sha256)) goto out;
     if (gpt_rollback_marker_pilot(c.role)) c.marker_original_table = original.backup + GPT_BLOCK_BYTES;
+    if (GPT_DEVICE_HEADER_FIRST) c.forward_proposal = proposed.primary;
     result.io.gate = "idle target topology";
     if (rollback_stopped(&c) || !rollback_topology() || !rollback_block_inventory() || !rollback_mounts_idle()) goto out;
-    result.io.gate = "rollback grant object";
+    result.io.gate = GPT_DEVICE_HEADER_FIRST ? "forward grant object" : "rollback grant object";
     c.grant = rollback_open_grant(&grant_metadata, verify ? O_RDONLY : O_RDWR);
     if (c.grant < 0 || !rollback_grant_state(c.grant, "0\n")) goto out;
     result.io.gate = "exclusive LUN";
@@ -556,7 +651,10 @@ int main(int argc, char **argv)
         metadata.st_uid || metadata.st_rdev != makedev(8, 0)) goto out;
     c.fd = rollback_reopen(device_metadata, O_RDONLY | O_EXCL, &metadata);
     if (c.fd < 0 || !rollback_target_ready(&c)) goto out;
-    gpt_rollback_transaction(&transport, c.role, &original, &proposed, &result);
+    if (GPT_DEVICE_HEADER_FIRST)
+        gpt_forward_transaction(&transport.io, &original, &proposed, &result.io);
+    else
+        gpt_rollback_transaction(&transport, c.role, &original, &proposed, &result);
     if (verify && result.io.accepted && !rollback_grant_state(c.grant, "0\n")) {
         result.io.accepted = result.pair_restored = 0;
         result.io.needs_recovery = 1;
@@ -575,12 +673,18 @@ int main(int argc, char **argv)
         result.io.interrupted = result.io.needs_recovery = 1;
         result.io.gate = c.role == GPT_ROLLBACK_VERIFY ? "verification interrupted" : "backup marker interrupted";
     }
+    if (GPT_DEVICE_HEADER_FIRST && result.io.accepted && rollback_stopped(&c)) {
+        result.io.accepted = 0;
+        result.io.interrupted = result.io.needs_recovery = 1;
+        result.io.gate = "forward transaction interrupted";
+    }
     if (c.close_errors || c.active) {
         result.io.accepted = result.pair_restored = 0;
         result.io.needs_recovery = 1;
         result.io.gate = "descriptor retirement";
     }
     if (archives) { explicit_bzero(archives, ROLLBACK_ASSET_BYTES); free(archives); }
+    if (GPT_DEVICE_HEADER_FIRST) return forward_report(&c, &result.io);
     const char *role = "none";
     switch (c.role) {
     case GPT_REPAIR_PRIMARY: role = "primary"; break;
