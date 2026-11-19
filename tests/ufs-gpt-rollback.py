@@ -14,8 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 BLOCK_BYTES = 4096
 
 
-def fixture(*, widen_first=False):
+def fixture(*, widen_first=False, primary_crc_pilot=False):
     primary, backup = runpy.run_path(str(ROOT / "tests/gpt-repair-fixtures.py"))["base_pair"]()
+    if primary_crc_pilot:
+        damaged = bytearray(primary)
+        damaged[BLOCK_BYTES + 16] ^= 1
+        return primary + backup + damaged + backup
     table = bytearray(primary[8192:])
     original_crc = zlib.crc32(table)
     # This synthetic root GUID gives the widened and resized tables the same CRC.

@@ -37,7 +37,11 @@
 #if defined(GPT_FORWARD_PRIMARY_HEADER_PILOT) && !defined(GPT_HEADER_FIRST_DEVICE)
 #error "The primary header pilot requires the forward device adapter"
 #endif
-#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+#define GPT_FORWARD_COMMAND "invalidate-primary-crc"
+#define GPT_FORWARD_REPORT_KIND "shiba-ufs-gpt-primary-crc-pilot-v1"
+#define GPT_FORWARD_VERIFIED_FIELD "primary_crc_only_verified"
+#elif defined(GPT_FORWARD_PRIMARY_HEADER_PILOT)
 #define GPT_FORWARD_COMMAND "widen-primary"
 #define GPT_FORWARD_REPORT_KIND "shiba-ufs-gpt-primary-header-pilot-v1"
 #define GPT_FORWARD_VERIFIED_FIELD "widened_primary_verified"
@@ -52,9 +56,14 @@
 #endif
 enum { GPT_DEVICE_HEADER_FIRST = 1 };
 #ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
-#define GPT_DEVICE_RAM "/run/shiba-gpt-primary-header-pilot"
 #define GPT_DEVICE_RELEASE "7.3.0-rc7-shiba-gpt-primary-header-pilot1"
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+#define GPT_DEVICE_RAM "/run/shiba-gpt-primary-crc-pilot"
+#define GPT_DEVICE_TRIAL "mainline-gpt-primary-crc-pilot-v1"
+#else
+#define GPT_DEVICE_RAM "/run/shiba-gpt-primary-header-pilot"
 #define GPT_DEVICE_TRIAL "mainline-gpt-primary-header-pilot-v1"
+#endif
 #else
 #define GPT_DEVICE_RAM "/run/shiba-gpt-forward"
 #define GPT_DEVICE_RELEASE "7.3.0-rc7-shiba-gpt-header-first1"

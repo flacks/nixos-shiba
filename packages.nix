@@ -332,6 +332,11 @@ in {
     kernelSrc = inputs.linux-shiba-gpt-primary-header-pilot;
     primaryHeaderPilot = true;
   };
+  gpt-primary-crc-pilot-check = pkgs.callPackage ./pkgs/gpt-header-first-check {
+    kernelSrc = inputs.linux-shiba-gpt-primary-header-pilot;
+    primaryHeaderPilot = true;
+    primaryCrcPilot = true;
+  };
   ufs-gpt-rollback-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
     kernelSrc = inputs.linux-shiba-gpt-rollback;
   };
@@ -343,6 +348,12 @@ in {
     kernelSrc = inputs.linux-shiba-gpt-primary-header-pilot;
     headerFirst = true;
     primaryHeaderPilot = true;
+  };
+  ufs-gpt-primary-crc-pilot-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
+    kernelSrc = inputs.linux-shiba-gpt-primary-header-pilot;
+    headerFirst = true;
+    primaryHeaderPilot = true;
+    primaryCrcPilot = true;
   };
   gpt-repair-policy-check = pkgs.callPackage ./pkgs/gpt-repair-policy-check {
     kernelSrc = inputs.linux-shiba-gpt-repair;

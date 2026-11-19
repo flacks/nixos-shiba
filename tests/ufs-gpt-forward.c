@@ -189,6 +189,11 @@ int main(void)
     for (unsigned int i = 0; i < STEPS; i++)
         memcpy(expected + writes[i].offset, proposed + writes[i].offset, GPT_BLOCK_BYTES);
     assert(!memcmp(m.live, expected, sizeof(expected)));
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+    const unsigned int checksum = 4096 + 16;
+    for (unsigned int i = 0; i < sizeof(expected); i++)
+        assert((m.live[i] ^ original[i]) == (i == checksum ? 1 : 0));
+#endif
 
     for (unsigned int i = 1; i <= COMMANDS; i++) {
         m = (struct model){.fail_at = i};
@@ -221,13 +226,36 @@ int main(void)
     r = run(&m, &mismatch);
     assert(!r.accepted && !m.calls && !m.arms && !m.preflights);
 
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+    /* Authentic archives with different contents must still fail before I/O. */
+    unsigned char refused[PAIR_BYTES];
+    for (unsigned int i = 0; i < 3; i++) {
+        memcpy(refused, proposed, sizeof(refused));
+        if (i == 0)
+            refused[checksum] = original[checksum];
+        else if (i == 1)
+            refused[checksum] ^= 2;
+        else
+            refused[GPT_PRIMARY_BYTES + 16] ^= 1;
+        struct gpt_repair_archive variant = archive(refused);
+        m = (struct model){0};
+        r = run(&m, &variant);
+        assert(!r.accepted && !m.calls && !m.arms && !m.preflights);
+    }
+#endif
+
     struct gpt_repair_archive wrong_hash = proposed_archive;
     wrong_hash.backup_sha256[31] ^= 1;
     m = (struct model){0};
     r = run(&m, &wrong_hash);
     assert(!r.accepted && !m.calls && !m.arms && !m.preflights);
 
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+    const unsigned int crc_refusals = 3;
+#else
+    const unsigned int crc_refusals = 0;
+#endif
     printf("{\"passed\":true,\"completed_steps\":%u,\"commands\":%u,\"fault_cases\":%u}\n",
-           (unsigned)STEPS, (unsigned)COMMANDS, 2U * COMMANDS + 4U + 2U * STEPS + 6U);
+           (unsigned)STEPS, (unsigned)COMMANDS, 2U * COMMANDS + 4U + 2U * STEPS + 6U + crc_refusals);
     return 0;
 }

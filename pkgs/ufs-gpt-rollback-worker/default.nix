@@ -1,5 +1,6 @@
 { lib, stdenv, openssl, python3, kernelSrc, archiveDigests ? null
 , backupMarkerPilot ? false, headerFirst ? false, primaryHeaderPilot ? false
+, primaryCrcPilot ? false
 }:
 
 let
@@ -16,15 +17,18 @@ let
   digestFlags = lib.optionals bound (lib.mapAttrsToList
     (macro: name: "-D${macro}=\"${archiveDigests.${name}}\"")
     digestNames);
-  worker = if primaryHeaderPilot then "shiba-ufs-gpt-primary-header-pilot"
+  worker = if primaryCrcPilot then "shiba-ufs-gpt-primary-crc-pilot"
+    else if primaryHeaderPilot then "shiba-ufs-gpt-primary-header-pilot"
     else if headerFirst then "shiba-ufs-gpt-forward" else "shiba-ufs-gpt-rollback";
-  adapterReport = if primaryHeaderPilot then "primary-header-device-check.json"
+  adapterReport = if primaryCrcPilot then "primary-crc-device-check.json"
+    else if primaryHeaderPilot then "primary-header-device-check.json"
     else if headerFirst then "forward-device-check.json" else "rollback-device-check.json";
 in
 assert stdenv.buildPlatform.system == "aarch64-linux";
 assert stdenv.hostPlatform.system == "aarch64-linux";
 assert builtins.isBool headerFirst;
 assert builtins.isBool primaryHeaderPilot && (!primaryHeaderPilot || headerFirst);
+assert builtins.isBool primaryCrcPilot && (!primaryCrcPilot || primaryHeaderPilot);
 assert builtins.isBool backupMarkerPilot && (!backupMarkerPilot || (bound && !headerFirst));
 assert !bound || (builtins.attrNames archiveDigests == lib.sort builtins.lessThan (builtins.attrValues digestNames)
   && lib.all validDigest (builtins.attrValues archiveDigests));
@@ -66,6 +70,7 @@ stdenv.mkDerivation {
       ${lib.optionalString backupMarkerPilot "-DGPT_ROLLBACK_BACKUP_MARKER_PILOT"} \
       ${lib.optionalString headerFirst "-DGPT_HEADER_FIRST_DEVICE"} \
       ${lib.optionalString primaryHeaderPilot "-DGPT_FORWARD_PRIMARY_HEADER_PILOT"} \
+      ${lib.optionalString primaryCrcPilot "-DGPT_FORWARD_PRIMARY_CRC_PILOT"} \
       tools/shiba-ufs-gpt-rollback.c -lcrypto -o ${worker}
     runHook postBuild
   '';
@@ -79,6 +84,7 @@ stdenv.mkDerivation {
       ${lib.optionalString backupMarkerPilot "--backup-marker-pilot"} \
       ${lib.optionalString headerFirst "--forward"} \
       ${lib.optionalString primaryHeaderPilot "--primary-header-pilot"} \
+      ${lib.optionalString primaryCrcPilot "--primary-crc-pilot"} \
       --evidence ${adapterReport}
     for case in grant policy; do
       python3 -I -B "tests/ufs-gpt-rollback-$case.py" --kernel ${kernelSrc} \
@@ -95,7 +101,8 @@ stdenv.mkDerivation {
     runHook postInstall
   '';
   meta = {
-    description = if primaryHeaderPilot then "Widen the Shiba primary GPT header for the factory restore pilot"
+    description = if primaryCrcPilot then "Apply the Shiba primary GPT CRC fault for cold recovery testing"
+      else if primaryHeaderPilot then "Widen the Shiba primary GPT header for the factory restore pilot"
       else if headerFirst then "Apply the checked Shiba header-first GPT proposal"
       else "Restore one original Shiba GPT copy from checked archives";
     platforms = [ "aarch64-linux" ];

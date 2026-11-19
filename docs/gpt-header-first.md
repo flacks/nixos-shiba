@@ -87,3 +87,29 @@ and `kernel-gpt-primary-header-pilot` for the model, native objects and
 pilot Image. On-device qualification still needs a separately authorized
 trial with recoverable test data, independent readback and the rollback
 image available before the first write.
+
+## Primary GPT CRC pilot
+
+The cold-recovery pilot reuses the one-block kernel profile and its existing
+release. The distinct trial `mainline-gpt-primary-crc-pilot-v1` enables
+`invalidate-primary-crc` in `ufs-gpt-primary-crc-pilot-worker`. The reader
+and worker bind to this trial before any physical storage operation.
+
+The authenticated target pair differs from the originals by one bit in the
+stored primary-header CRC at byte 16 of native LBA 1. Every other byte must
+match across both complete spans. The worker requires two matching original
+pairs before arming the grant. It writes the 4 KiB block, checks the whole-LUN
+flush, reads both complete spans back, and closes the grant. Eight synchronous
+commands cover six reads, one write and one flush. The kernel admission budget
+includes up to four write and four flush dispatches for the same block.
+
+The worker reads the four digest-bound spans from the existing archive format
+under `/run/shiba-gpt-primary-crc-pilot`. The first pair contains the originals
+and the second contains the exact CRC fault and original backup. The unbound
+package refuses at its binding check. The `gpt-primary-crc-pilot-check` output
+exercises the core against the existing kernel policy.
+
+Physical use requires an attended cold Fastboot and factory-restore procedure.
+Release Android after a fresh RAM boot verifies both original GPT spans and
+the calibration digests. The current rescue image depends on a restored LUN 0
+map. Cold reachability and the 32 GiB split remain open.

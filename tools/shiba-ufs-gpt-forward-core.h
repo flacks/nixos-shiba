@@ -6,6 +6,10 @@
 
 #include "shiba-ufs-gpt-rollback-core.h"
 
+#if defined(GPT_FORWARD_PRIMARY_CRC_PILOT) && !defined(GPT_FORWARD_PRIMARY_HEADER_PILOT)
+#error "The primary CRC pilot requires the single-block pilot policy"
+#endif
+
 static const struct {
 	uint64_t lba;
 	unsigned int offset;
@@ -63,13 +67,25 @@ static inline void gpt_forward_transaction(const struct gpt_transport *t,
 	expected = archives + 2 * GPT_ROLLBACK_PAIR_BYTES;
 
 	r->gate = "archive semantics";
-	if (!gpt_repair_archive_valid(old, old + GPT_PRIMARY_BYTES) ||
-	    !gpt_rollback_expansion_valid(old, next))
+	if (!gpt_repair_archive_valid(old, old + GPT_PRIMARY_BYTES))
+		goto out;
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+	/* The stored header CRC is little-endian at offset 16 in LBA 1. */
+	const unsigned int crc_byte = GPT_BLOCK_BYTES + 16;
+
+	r->gate = "CRC-only target pair";
+	if (memcmp(old, next, crc_byte) || (old[crc_byte] ^ next[crc_byte]) != 1 ||
+	    memcmp(old + crc_byte + 1, next + crc_byte + 1,
+		   GPT_ROLLBACK_PAIR_BYTES - crc_byte - 1))
+		goto out;
+#else
+	if (!gpt_rollback_expansion_valid(old, next))
 		goto out;
 	r->gate = "shared padded table CRC";
 	if (gpt_repair_crc32(old + 2 * GPT_BLOCK_BYTES, GPT_REPAIR_TABLE_BYTES) !=
 	    gpt_repair_le(next + GPT_BLOCK_BYTES + 88, 4))
 		goto out;
+#endif
 	memcpy(expected, old, GPT_ROLLBACK_PAIR_BYTES);
 
 	r->gate = "before-read preflight";
@@ -116,7 +132,7 @@ static inline void gpt_forward_transaction(const struct gpt_transport *t,
 		r->completed_steps++;
 	}
 	/* Each completed step already compared the entire expected pair. */
-#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+#if defined(GPT_FORWARD_PRIMARY_HEADER_PILOT) && !defined(GPT_FORWARD_PRIMARY_CRC_PILOT)
 	r->final_matches = 1;
 #else
 	r->gate = "final proposed pair";
@@ -131,7 +147,9 @@ out:
 	r->needs_recovery = (r->write_calls && !r->accepted) ||
 		(r->grant_attempted && !r->grant_closed);
 	if (r->accepted)
-#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+		r->gate = "primary CRC fault and original backup verified";
+#elif defined(GPT_FORWARD_PRIMARY_HEADER_PILOT)
 		r->gate = "widened primary and original backup verified";
 #else
 		r->gate = "proposed pair verified";

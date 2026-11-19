@@ -155,7 +155,15 @@ enum fault {
 };
 enum { VERIFY_ONLY = 3, BACKUP_MARKER = 4, FORWARD_APPLY = 5 };
 
-#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+#define EXPECTED_FORWARD_COMMAND "invalidate-primary-crc"
+#define EXPECTED_FORWARD_RELEASE "7.3.0-rc7-shiba-gpt-primary-header-pilot1"
+#define EXPECTED_FORWARD_TRIAL "mainline-gpt-primary-crc-pilot-v1"
+#define EXPECTED_FORWARD_RAM "/run/shiba-gpt-primary-crc-pilot"
+#define EXPECTED_FORWARD_KIND "shiba-ufs-gpt-primary-crc-pilot-v1"
+#define EXPECTED_FORWARD_FIELD "primary_crc_only_verified"
+static const uint64_t forward_lbas[] = {1};
+#elif defined(GPT_FORWARD_PRIMARY_HEADER_PILOT)
 #define EXPECTED_FORWARD_COMMAND "widen-primary"
 #define EXPECTED_FORWARD_RELEASE "7.3.0-rc7-shiba-gpt-primary-header-pilot1"
 #define EXPECTED_FORWARD_TRIAL "mainline-gpt-primary-header-pilot-v1"
@@ -682,7 +690,13 @@ static void reset_model(enum fault fault, int role, int mode)
     memcpy(model.archives, fixture, sizeof(fixture));
     memcpy(model.live, fixture, GPT_ROLLBACK_PAIR_BYTES);
     if (mode == 1) memcpy(model.live, fixture + GPT_ROLLBACK_PAIR_BYTES, GPT_ROLLBACK_PAIR_BYTES);
-    if (mode == 2) memcpy(model.live + GPT_PRIMARY_BYTES, fixture + GPT_ROLLBACK_PAIR_BYTES + GPT_PRIMARY_BYTES, GPT_BACKUP_BYTES);
+    if (mode == 2) {
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+        model.live[GPT_PRIMARY_BYTES] ^= 1;
+#else
+        memcpy(model.live + GPT_PRIMARY_BYTES, fixture + GPT_ROLLBACK_PAIR_BYTES + GPT_PRIMARY_BYTES, GPT_BACKUP_BYTES);
+#endif
+    }
     if (mode == 3) memcpy(model.live, fixture + GPT_ROLLBACK_PAIR_BYTES, GPT_PRIMARY_BYTES);
     if (fault >= HASH_PRIMARY && fault <= HASH_PROPOSED_BACKUP) {
         const unsigned offsets[] = {0, GPT_PRIMARY_BYTES, GPT_ROLLBACK_PAIR_BYTES, GPT_ROLLBACK_PAIR_BYTES + GPT_PRIMARY_BYTES};
@@ -978,7 +992,11 @@ static void forward_controls(void)
     T(!strcmp(GPT_DEVICE_GRANT_NAME, "shiba_gpt_write"));
     T(!strcmp(GPT_DEVICE_RAM, EXPECTED_FORWARD_RAM));
     char *old_commands[] = {"primary", "backup", "verify", "mark-backup",
-                            FORWARD_STEPS == 1 ? "apply" : "widen-primary"};
+                            FORWARD_STEPS == 1 ? "apply" : "widen-primary",
+#ifdef GPT_FORWARD_PRIMARY_CRC_PILOT
+                            "widen-primary",
+#endif
+    };
     for (unsigned i = 0; i < sizeof(old_commands) / sizeof(old_commands[0]); i++) {
         char *args[] = {"shiba-ufs-gpt-forward", old_commands[i], NULL};
         reset_model(NONE, FORWARD_APPLY, 0);

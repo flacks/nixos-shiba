@@ -13,12 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 PAIR_BYTES = 45056
 
 
-def fixture():
+def fixture(*, primary_crc_pilot=False):
     build = runpy.run_path(str(ROOT / "tests/ufs-gpt-rollback.py"))["fixture"]
+    if primary_crc_pilot:
+        return build(primary_crc_pilot=True) + build(widen_first=True)[PAIR_BYTES:]
     return build(widen_first=True) + build()[PAIR_BYTES:]
 
 
-def run(kernel, openssl_dev, openssl_lib, snapshots, *, primary_header_pilot=False):
+def run(kernel, openssl_dev, openssl_lib, snapshots, *, primary_header_pilot=False,
+        primary_crc_pilot=False):
     header = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
     policy = re.search(r"/\* Bounded original GPT experiment\. \*/.*?/\* End original GPT experiment\. \*/",
                        header, re.S)
@@ -44,6 +47,7 @@ typedef uint64_t u64;
                         "-O1", "-g", "-fsanitize=undefined", "-fno-sanitize-recover=undefined",
                         "-I" + str(folder), "-I" + str(openssl_dev / "include"),
                         *(["-DGPT_FORWARD_PRIMARY_HEADER_PILOT"] if primary_header_pilot else []),
+                        *(["-DGPT_FORWARD_PRIMARY_CRC_PILOT"] if primary_crc_pilot else []),
                         str(ROOT / "tests/ufs-gpt-forward.c"), "-L" + str(libraries),
                         "-Wl,-rpath," + str(libraries), "-lcrypto", "-o", str(binary)],
                        check=True, timeout=60)
@@ -56,10 +60,14 @@ def main():
     parser.add_argument("--openssl-dev", required=True, type=Path)
     parser.add_argument("--openssl-lib", required=True, type=Path)
     parser.add_argument("--primary-header-pilot", action="store_true")
+    parser.add_argument("--primary-crc-pilot", action="store_true")
     args = parser.parse_args()
+    if args.primary_crc_pilot and not args.primary_header_pilot:
+        parser.error("The primary CRC pilot requires the single-block pilot policy")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    result = run(args.kernel, args.openssl_dev, args.openssl_lib, fixture(),
-                 primary_header_pilot=args.primary_header_pilot)
+    result = run(args.kernel, args.openssl_dev, args.openssl_lib,
+                 fixture(primary_crc_pilot=args.primary_crc_pilot),
+                 primary_header_pilot=args.primary_header_pilot, primary_crc_pilot=args.primary_crc_pilot)
     if result.stderr:
         print(result.stderr.decode(), end="", file=sys.stderr)
     print(result.stdout.decode(), end="")
