@@ -1,5 +1,8 @@
 # Original GPT transaction worker
 
+See [header-first GPT expansion](gpt-header-first.md) for the separate
+forward transaction core and its check-only profile.
+
 This experiment rewrites the four original 4096-byte blocks that the reviewed
 32 GiB Android proposal would later change. It retains the original geometry.
 It does not apply the proposal, shrink F2FS or install a root filesystem.

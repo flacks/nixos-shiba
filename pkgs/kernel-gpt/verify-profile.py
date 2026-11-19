@@ -1,12 +1,12 @@
-"""Admit only the bounded original GPT mode with the qualified debug capabilities."""
+"""Validate either bounded GPT order with the qualified debug capabilities."""
 
+import argparse
 from pathlib import Path
 import re
 import runpy
-import sys
 
 
-def verify(base_required, base_retired, text):
+def verify(base_required, base_retired, text, *, header_first=False):
     values = {}
     for line in text.splitlines():
         active = re.fullmatch(r'CONFIG_(\w+)=(.*)', line)
@@ -18,21 +18,32 @@ def verify(base_required, base_retired, text):
             values[name] = value
     required = (*base_required, 'SHIBA_UFS_READ_ONLY', 'SHIBA_UFS_GPT_TEST')
     retired = (*base_retired, 'SHIBA_UFS_FILESYSTEM_TEST', 'SHIBA_UFS_IMAGE_RESTORE_TEST',
-               'SHIBA_UFS_ROOT_WRITE', 'MODULES')
+               'SHIBA_UFS_ROOT_WRITE', 'SHIBA_UFS_GPT_REPAIR_TEST', 'SHIBA_UFS_GPT_ROLLBACK_TEST',
+               'MODULES')
+    suffix = 'original1'
+    if header_first:
+        required += ('SHIBA_UFS_GPT_HEADER_FIRST',)
+        suffix = 'header-first1'
+    else:
+        retired += ('SHIBA_UFS_GPT_HEADER_FIRST',)
     failures = [f'CONFIG_{name} must be built in' for name in required if values.get(name) != 'y']
     failures += [f'CONFIG_{name} must be n-or-absent' for name in retired if values.get(name, 'n') != 'n']
-    if values.get('LOCALVERSION') != '"-shiba-gpt-original1"':
-        failures.append('Unexpected original GPT kernel release suffix')
+    if values.get('LOCALVERSION') != f'"-shiba-gpt-{suffix}"':
+        failures.append('Unexpected GPT kernel release suffix')
     if failures:
         raise ValueError('\n'.join(failures))
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
-        raise SystemExit('usage: verify-profile.py BASE_VALIDATOR normalized.config')
-    base = runpy.run_path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('base_validator', type=Path)
+    parser.add_argument('config', type=Path)
+    parser.add_argument('--header-first', action='store_true')
+    args = parser.parse_args()
+    base = runpy.run_path(str(args.base_validator))
     try:
-        verify(base['REQUIRED'], base['RETIRED'], Path(sys.argv[2]).read_text())
+        verify(base['REQUIRED'], base['RETIRED'], args.config.read_text(), header_first=args.header_first)
     except ValueError as error:
         raise SystemExit(str(error)) from error
-    print('PASS original GPT profile, read-only disks and inactive write modes')
+    order = 'header-first' if args.header_first else 'original'
+    print(f'PASS {order} GPT profile, read-only disks and inactive competing write modes')

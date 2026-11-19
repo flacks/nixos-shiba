@@ -10,6 +10,7 @@ import unittest
 
 KERNEL = Path(sys.argv.pop(1))
 LBAS = (62436348, 62436351, 3, 1)
+HEADER_FIRST_LBAS = (62436351, 1, 62436348, 3)
 
 
 def write_frame(lba=LBAS[0]):
@@ -56,11 +57,12 @@ int allowed(struct shiba_ufs_gpt_state *s, const unsigned char *c, unsigned n,
                                       payload, controller, passthrough); }
 ''')
         cls.libraries = {}
-        for enabled in (0, 1):
-            library = home / f'policy-{enabled}.so'
+        for profile, enabled, header_first in (('disabled', 0, 0), ('original', 1, 0), ('header-first', 1, 1)):
+            library = home / f'policy-{profile}.so'
             subprocess.run(['rtk', 'proxy', 'cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-shared', '-fPIC', '-fsanitize=undefined', '-fno-sanitize-recover=undefined',
-                f'-DCONFIG_SHIBA_UFS_GPT_TEST={enabled}', str(source), '-o', str(library)],
+                f'-DCONFIG_SHIBA_UFS_GPT_TEST={enabled}',
+                f'-DCONFIG_SHIBA_UFS_GPT_HEADER_FIRST={header_first}', str(source), '-o', str(library)],
                 check=True, capture_output=True, text=True, timeout=30)
             lib = ctypes.CDLL(str(library))
             lib.arm.argtypes = [ctypes.POINTER(State)]
@@ -70,67 +72,72 @@ int allowed(struct shiba_ufs_gpt_state *s, const unsigned char *c, unsigned n,
                 ctypes.c_uint, ctypes.c_int, ctypes.c_uint64, ctypes.c_uint, ctypes.c_uint,
                 ctypes.c_bool, ctypes.c_bool]
             lib.allowed.restype = ctypes.c_int
-            cls.libraries[enabled] = lib
+            cls.libraries[profile] = lib
 
     def allow(self, state, raw, *, length=None, direction=1, lun=0, lbs=4096,
-              payload=4096, controller=True, passthrough=True, enabled=1):
+              payload=4096, controller=True, passthrough=True, profile='original'):
         data = (ctypes.c_ubyte * 32)(*raw)
-        return bool(self.libraries[enabled].allowed(ctypes.byref(state), data,
+        return bool(self.libraries[profile].allowed(ctypes.byref(state), data,
                     len(raw) if length is None else length, direction, lun, lbs,
                     payload, controller, passthrough))
 
     def test_one_use_grant_and_exact_four_step_transaction(self):
         state = State()
         self.assertFalse(self.allow(state, write_frame()))
-        self.assertTrue(self.libraries[1].arm(ctypes.byref(state)))
-        self.assertFalse(self.libraries[1].arm(ctypes.byref(state)))
+        self.assertTrue(self.libraries['original'].arm(ctypes.byref(state)))
+        self.assertFalse(self.libraries['original'].arm(ctypes.byref(state)))
         for lba in LBAS:
             self.assertTrue(self.allow(state, write_frame(lba)))
             self.assertTrue(self.flush(state))
             self.assertFalse(self.allow(state, write_frame(lba)))
-        self.libraries[1].close_grant(ctypes.byref(state))
+        self.libraries['original'].close_grant(ctypes.byref(state))
         self.assertFalse(state.armed)
-        self.assertFalse(self.libraries[1].arm(ctypes.byref(state)))
+        self.assertFalse(self.libraries['original'].arm(ctypes.byref(state)))
 
-    def armed(self):
+    def armed(self, profile='original'):
         state = State()
-        self.assertTrue(self.libraries[1].arm(ctypes.byref(state)))
+        self.assertTrue(self.libraries[profile].arm(ctypes.byref(state)))
         return state
 
     def flush(self, state, **kwargs):
         return self.allow(state, bytearray([0x35] + [0] * 9), direction=3, payload=0, **kwargs)
 
     def test_redispatch_consumes_finite_budgets_without_refill(self):
-        state = self.armed()
-        self.assertFalse(self.flush(state))
-        for step, lba in enumerate(LBAS):
-            if step:
-                for previous in LBAS[:step]:
-                    self.assertFalse(self.allow(state, write_frame(previous)))
-            for unused in range(4):
-                self.assertTrue(self.allow(state, write_frame(lba)))
-            self.assertFalse(self.allow(state, write_frame(lba)))
-            for unused in range(4):
-                self.assertTrue(self.flush(state))
-            self.assertFalse(self.flush(state))
-            self.assertFalse(self.allow(state, write_frame(lba)))
-            self.assertFalse(self.libraries[1].arm(ctypes.byref(state)))
-        self.assertEqual(tuple(state.writes), (4, 4, 4, 4))
-        self.assertEqual(tuple(state.flushes), (4, 4, 4, 4))
-        self.libraries[1].close_grant(ctypes.byref(state))
-        self.assertFalse(self.flush(state))
-        self.assertEqual(tuple(state.writes), (4, 4, 4, 4))
+        for profile, order in (('original', LBAS), ('header-first', HEADER_FIRST_LBAS)):
+            with self.subTest(profile=profile):
+                state = self.armed(profile)
+                lib = self.libraries[profile]
+                self.assertFalse(self.flush(state, profile=profile))
+                for step, lba in enumerate(order):
+                    for other in (0, 2, 5, 6, *order):
+                        if other != lba:
+                            self.assertFalse(self.allow(state, write_frame(other), profile=profile))
+                    for unused in range(4):
+                        self.assertTrue(self.allow(state, write_frame(lba), profile=profile))
+                    self.assertFalse(self.allow(state, write_frame(lba), profile=profile))
+                    if step + 1 < len(order):
+                        self.assertFalse(self.allow(state, write_frame(order[step + 1]), profile=profile))
+                    for unused in range(4):
+                        self.assertTrue(self.flush(state, profile=profile))
+                    self.assertFalse(self.flush(state, profile=profile))
+                    self.assertFalse(self.allow(state, write_frame(lba), profile=profile))
+                    self.assertFalse(lib.arm(ctypes.byref(state)))
+                self.assertEqual(tuple(state.writes), (4, 4, 4, 4))
+                self.assertEqual(tuple(state.flushes), (4, 4, 4, 4))
+                lib.close_grant(ctypes.byref(state))
+                self.assertFalse(self.flush(state, profile=profile))
+                self.assertEqual(tuple(state.writes), (4, 4, 4, 4))
 
     def test_disabled_unarmed_and_closed_grants_reject_data_and_flush(self):
-        for state, enabled in ((State(), 1), (self.armed(), 0)):
+        for state, profile in ((State(), 'original'), (self.armed(), 'disabled')):
             for lba in LBAS:
-                self.assertFalse(self.allow(state, write_frame(lba), enabled=enabled))
-            self.assertFalse(self.flush(state, enabled=enabled))
+                self.assertFalse(self.allow(state, write_frame(lba), profile=profile))
+            self.assertFalse(self.flush(state, profile=profile))
         state = State()
-        self.libraries[1].close_grant(ctypes.byref(state))
-        self.assertFalse(self.libraries[1].arm(ctypes.byref(state)))
+        self.libraries['original'].close_grant(ctypes.byref(state))
+        self.assertFalse(self.libraries['original'].arm(ctypes.byref(state)))
         self.assertFalse(self.allow(state, write_frame()))
-        self.assertFalse(self.libraries[0].arm(ctypes.byref(State())))
+        self.assertFalse(self.libraries['disabled'].arm(ctypes.byref(State())))
 
     def test_wrong_offsets_shapes_and_routing_do_not_consume_state(self):
         state = self.armed()
