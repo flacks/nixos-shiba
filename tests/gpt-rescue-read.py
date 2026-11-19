@@ -1,6 +1,7 @@
 """Run the rescue shell against harmless files and modeled device operations."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -83,7 +84,13 @@ with TemporaryDirectory(prefix="gpt-rescue-read-") as temp:
                 *'%t'*) printf '1021994\\n';;
                 *) exit 90;;
             esac;;
-        dd) printf '%s\\n' "$*" >>@log@; printf 'fixture payload';;
+        dd)
+            printf '%s\\n' "$*" >>@log@
+            if test "${SHIBA_TEST_CALIBRATION:-}" = yes; then
+                @applet@ "$@"
+            else
+                printf 'fixture payload'
+            fi;;
         *) @applet@ "$@";;
     esac
 }""".replace("@log@", shlex.quote(str(root / "reads"))).replace("@applet@", applet)
@@ -92,9 +99,10 @@ with TemporaryDirectory(prefix="gpt-rescue-read-") as temp:
     body = body.replace("export PATH=/bin", "export PATH=\"$SHIBA_TEST_PATH\"")
     shell = [args.busybox, "sh"] if args.busybox else ["/bin/sh"]
 
-    def invoke(*argv):
+    def invoke(*argv, calibration=False):
         return subprocess.run([*shell, "-c", body, "gpt-rescue-read", *argv],
-                              env={**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"]},
+                              env={**os.environ, "SHIBA_TEST_PATH": os.environ["PATH"],
+                                   "SHIBA_TEST_CALIBRATION": "yes" if calibration else "no"},
                               capture_output=True, text=True, timeout=8)
 
     inventory = invoke("inventory")
@@ -128,4 +136,45 @@ with TemporaryDirectory(prefix="gpt-rescue-read-") as temp:
         write(path, original)
     assert (root / "reads").read_bytes() == before
 
-print("Rescue shell passed 8 fixed stream cases and 8 refusal cases")
+    calibration_regions = (
+        ("persist", 6, 32768),
+        ("efs", 37254, 16384),
+        ("efs_backup", 53638, 16384),
+    )
+    disk = root / "dev/sda"
+    expected = []
+    with disk.open("wb") as image:
+        image.truncate((53638 + 16384) * 4096)
+        for label, start, count in calibration_regions:
+            sample = label.encode().ljust(4096, b"\0")
+            image.seek(start * 4096)
+            image.write(sample)
+            digest = hashlib.sha256(sample)
+            for _ in range(count - 1):
+                digest.update(bytes(4096))
+            expected.append(f"{label} {count * 4096} {digest.hexdigest()}\n")
+    capture = invoke("calibration-digests", "1", calibration=True)
+    assert capture.returncode == 0, capture.stderr
+    assert capture.stdout == "".join(expected)
+    recorded = (root / "reads").read_text().splitlines()
+    assert recorded[-3:] == [
+        f"dd if={disk} bs=4096 skip={start} count={count} iflag=direct"
+        for _, start, count in calibration_regions
+    ]
+    assert invoke("calibration-digests", "1", calibration=True).returncode != 0
+    assert invoke("calibration-digests", "3", calibration=True).returncode != 0
+    write("sys/class/block/sda6/start", "429112\n")
+    assert invoke("calibration-digests", "2", calibration=True).returncode != 0
+    write("sys/class/block/sda6/start", "429104\n")
+    assert (root / "reads").read_text().splitlines() == recorded
+
+    with disk.open("r+b") as image:
+        image.truncate((53638 + 16383) * 4096)
+    short = invoke("calibration-digests", "2", calibration=True)
+    assert short.returncode != 0 and not short.stdout
+    assert "efs_backup short read" in short.stderr
+    status = root / "run/gpt-rescue-calibration-2"
+    assert sorted(path.name for path in status.iterdir()) == ["records"]
+    assert (status / "records").stat().st_size < 256
+
+print("Rescue shell passed 8 fixed streams, 8 original refusals and 5 calibration cases")

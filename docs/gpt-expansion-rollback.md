@@ -94,6 +94,15 @@ read commands capture both GPT spans and the complete `boot_a` and `boot_b`
 partitions twice per boot. Verify that each pair agrees and that the GPT maps to
 the live layout before returning to Android. Keep the copies private.
 
+For the stock restore trial, run `gpt-rescue-read.sh calibration-digests 1`
+and `gpt-rescue-read.sh calibration-digests 2` from the rescue image. Each pass
+validates the exact LUN 0 extents and reads `persist`, `efs` and `efs_backup`
+through direct I/O. A complete pass returns the three names, byte counts and
+SHA256 digests. The reader checks the full record counts before emitting any
+digests. The two passes read 512 MiB in total. Store the matching digests
+privately and compare them with a fresh pair after the stock restore, before
+starting GrapheneOS.
+
 The host fixture covers both forward write orders, partial block writes,
 an interrupted rollback, wrong roles, missing survivors, drift between reads
 and command, cancellation and close failures. Kernel policy models exercise

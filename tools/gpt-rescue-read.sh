@@ -41,12 +41,12 @@ check_luns() {
     done
 }
 
-check_backup_partition() {
+check_partition() {
     path=/sys/class/block/$1
     read -r start <"$path/start"
     read -r size <"$path/size"
-    test "$start:$size" = "$2:131072" || fail "$1 extent"
-    test "$(bb sed -n 's/^PARTNAME=//p' "$path/uevent")" = "$3" || fail "$1 label"
+    test "$start:$size" = "$2:$3" || fail "$1 extent"
+    test "$(bb sed -n 's/^PARTNAME=//p' "$path/uevent")" = "$4" || fail "$1 label"
 }
 
 check_map() {
@@ -65,8 +65,8 @@ check_map() {
     test "$disks:$parts" = 4:62 || fail "unexpected disk or partition count"
     read -r size </sys/class/block/sda/size
     test "$size" = 499490816 || fail "LUN 0 capacity"
-    check_backup_partition sda13 1227824 boot_a
-    check_backup_partition sda23 2082224 boot_b
+    check_partition sda13 1227824 131072 boot_a
+    check_partition sda23 2082224 131072 boot_b
     test ! -e /sys/class/block/sda35 || fail "expected original layout"
 }
 
@@ -102,6 +102,16 @@ inventory() {
     done
 }
 
+block_input() {
+    input=/dev/$1
+    IFS=: read -r major minor <"/sys/class/block/$1/dev"
+    case "$major:$minor" in *[!0-9:]*|:*) fail "device number format" ;; esac
+    identity=$(bb printf '%x:%x' "$major" "$minor")
+    test -b "$input" && test "$(bb stat -c %t:%T "$input")" = "$identity" ||
+        fail "capture device identity"
+    printf '%s\n' "$input"
+}
+
 stream_read() {
     case "$1" in
         gpt-primary) disk=sda; offset=0; count=6 ;;
@@ -111,19 +121,48 @@ stream_read() {
         *) fail "unknown capture region" ;;
     esac
     case "$2" in 1|2) ;; *) fail "unknown capture copy" ;; esac
-    # Shell functions are not local by default. Validate before selecting paths.
-    input=/dev/$disk
-    IFS=: read -r major minor <"/sys/class/block/$disk/dev"
-    case "$major:$minor" in *[!0-9:]*|:*) fail "device number format" ;; esac
-    identity=$(bb printf '%x:%x' "$major" "$minor")
-    test -b "$input" && test "$(bb stat -c %t:%T "$input")" = "$identity" ||
-        fail "capture device identity"
+    input=$(block_input "$disk")
     bb mkdir "/run/gpt-rescue-$1-$2" || fail "capture copy already attempted"
     bb dd "if=$input" bs=4096 "skip=$offset" "count=$count" iflag=direct
 }
 
+calibration_row() {
+    summary=$(bb dd "if=$input" bs=4096 "skip=$2" "count=$3" iflag=direct 2>"$records" |
+        bb sha256sum) || fail "$1 direct digest"
+    {
+        IFS= read -r records_in
+        IFS= read -r records_out
+    } <"$records" || fail "$1 read accounting"
+    test "$records_in" = "$3+0 records in" && test "$records_out" = "$3+0 records out" ||
+        fail "$1 short read"
+    digest=${summary%% *}
+    case "$digest" in *[!0-9a-f]*) fail "$1 digest format" ;; esac
+    test "${#digest}" = 64 && test "$summary" = "$digest  -" || fail "$1 digest format"
+    printf '%s %s %s\n' "$1" "$(($3 * 4096))" "$digest"
+}
+
+calibration_digests() (
+    set -o pipefail
+    case "$1" in 1|2) ;; *) fail "unknown capture copy" ;; esac
+    check_partition sda1 48 262144 persist
+    check_partition sda5 298032 131072 efs
+    check_partition sda6 429104 131072 efs_backup
+    input=$(block_input sda)
+    directory=/run/gpt-rescue-calibration-$1
+    bb mkdir "$directory" || fail "calibration copy already attempted"
+    records=$directory/records
+    # Capture through a pipe and report only after all three ranges pass.
+    report=$(
+        calibration_row persist 6 32768
+        calibration_row efs 37254 16384
+        calibration_row efs_backup 53638 16384
+    )
+    printf '%s\n' "$report"
+)
+
 case "$#:${1:-}" in
     1:inventory) inventory ;;
     3:read) preflight; stream_read "$2" "$3" ;;
-    *) fail "expected inventory or read <region> <copy>" ;;
+    2:calibration-digests) preflight; calibration_digests "$2" ;;
+    *) fail "expected inventory, read <region> <copy> or calibration-digests <copy>" ;;
 esac
