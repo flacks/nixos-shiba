@@ -149,7 +149,7 @@ enum fault {
     CANCEL_IO, READBACK_CORRUPT, CLOSE_LUN, CLOSE_GRANT, OUTPUT_FLUSH, VERIFY_GRANT_CHANGED,
     VERIFY_GRANT_CANCEL, VERIFY_CLOSE_CANCEL
 };
-enum { VERIFY_ONLY = 3 };
+enum { VERIFY_ONLY = 3, BACKUP_MARKER = 4 };
 enum fd_kind { UNUSED, RAM_DIRECTORY, ASSET_META, ASSET, DEVICE_META, DEVICE, GRANT_META, GRANT, LEASE, TEXT_META, TEXT };
 struct model_fd { enum fd_kind kind; size_t offset; char path[PATH_MAX]; };
 struct model_dir { int used; unsigned index; char path[PATH_MAX]; struct dirent entry; };
@@ -413,18 +413,19 @@ static ssize_t m_pread(int fd, void *buffer, size_t count, off_t offset)
 static ssize_t m_pwrite(int fd, const void *buffer, size_t count, off_t offset)
 {
     T(fd_info(fd)->kind == GRANT && !model.active && offset == 0);
+    int write_role = model.role == BACKUP_MARKER ? GPT_REPAIR_BACKUP : model.role;
     if (count == 2 && !memcmp(buffer, "0\n", 2)) {
         model.off_calls++;
         T(model.off_calls == 1);
         model.grant_role = 0;
-        if (model.fault == GRANT_CLOSE_FAILED) { model.grant_role = model.role; errno = EIO; return -1; }
+        if (model.fault == GRANT_CLOSE_FAILED) { model.grant_role = write_role; errno = EIO; return -1; }
         if (model.fault == GRANT_SHORT_OFF) return 1;
     } else {
-        T((model.role == GPT_REPAIR_PRIMARY && count == 8 && !memcmp(buffer, "primary\n", 8)) ||
-          (model.role == GPT_REPAIR_BACKUP && count == 7 && !memcmp(buffer, "backup\n", 7)));
+        T((write_role == GPT_REPAIR_PRIMARY && count == 8 && !memcmp(buffer, "primary\n", 8)) ||
+          (write_role == GPT_REPAIR_BACKUP && count == 7 && !memcmp(buffer, "backup\n", 7)));
         model.arm_calls++;
         T(model.arm_calls == 1);
-        model.grant_role = model.role;
+        model.grant_role = write_role;
         if (model.fault == CANCEL_GRANT) rollback_abort(SIGTERM);
         if (model.fault == GRANT_UNCERTAIN_ARM) { errno = EIO; return -1; }
         if (model.fault == GRANT_SHORT_ARM) return (ssize_t)count - 1;
@@ -452,6 +453,7 @@ static int m_ioctl(int fd, unsigned long request, ...)
     if (h->cmdp[0] == 0x35) {
         T(h->cmd_len == 10 && h->dxfer_direction == SG_DXFER_NONE && !h->dxferp && !h->dxfer_len);
         model.flushes++;
+        if (model.role == BACKUP_MARKER) T(model.flushes == 1);
     } else {
         T(h->cmd_len == 16 && h->dxferp && h->dxfer_len && h->dxfer_len <= GPT_PRIMARY_BYTES);
         for (unsigned i = 0; i < 8; i++) lba = (lba << 8) | h->cmdp[2 + i];
@@ -465,10 +467,19 @@ static int m_ioctl(int fd, unsigned long request, ...)
             if (model.fault == READBACK_CORRUPT && model.io_calls == 7) ((unsigned char *)h->dxferp)[0] ^= 1;
         } else {
             T(h->cmdp[0] == 0x8a && h->dxfer_direction == SG_DXFER_TO_DEV && h->dxfer_len == 4096);
-            T(model.grant_role == model.role);
+            int write_role = model.role == BACKUP_MARKER ? GPT_REPAIR_BACKUP : model.role;
+            T(model.grant_role == write_role);
             model.writes++;
-            T(model.writes <= 2 && lba == (model.role == GPT_REPAIR_PRIMARY ? (model.writes == 1 ? 3 : 1) :
+            T(model.writes <= 2 && lba == (write_role == GPT_REPAIR_PRIMARY ? (model.writes == 1 ? 3 : 1) :
               (model.writes == 1 ? GPT_REPAIR_BACKUP_LBA + 1 : GPT_REPAIR_TOTAL_BLOCKS - 1)));
+            if (model.role == BACKUP_MARKER) {
+                unsigned char expected[4096];
+                T(model.writes == 1 && lba == 62436348);
+                memcpy(expected, fixture + GPT_PRIMARY_BYTES + 4096, sizeof(expected));
+                T(expected[312] == 0);
+                expected[312] = 'n';
+                T(!memcmp(h->dxferp, expected, sizeof(expected)));
+            }
             size_t amount = model.fault == PARTIAL_WRITE && model.writes == 1 ? 2048 : 4096;
             memcpy(model.live + offset, h->dxferp, amount);
             if (amount != 4096) { model.active = 0; errno = EIO; return -1; }
@@ -686,6 +697,70 @@ static void verify_controls(void)
     verify_case(VERIFY_CLOSE_CANCEL, 0, 4, 0);
 }
 
+#ifdef GPT_ROLLBACK_BACKUP_MARKER_PILOT
+static void marker_case(enum fault fault, int live_mode, unsigned error_at, unsigned calls,
+                        unsigned arms, unsigned writes, unsigned flushes, int accepted)
+{
+    unsigned char expected[GPT_ROLLBACK_PAIR_BYTES];
+    char *args[] = {"shiba-ufs-gpt-rollback", "mark-backup", NULL};
+
+    reset_model(fault, BACKUP_MARKER, live_mode);
+    model.fault_index = error_at;
+    memcpy(expected, model.live, sizeof(expected));
+    if (writes) expected[GPT_PRIMARY_BYTES + 4408] = 'n';
+    T((rollback_entry_under_test(2, args) == 0) == accepted);
+    T(strstr(output, "\"role\":\"mark-backup\""));
+    T(strstr(output, accepted ? "\"accepted\":true" : "\"accepted\":false"));
+    if (accepted) T(strstr(output, "\"gate\":\"backup marker verified\""));
+    T(strstr(output, "\"pair_restored\":0") && strstr(output, "\"quarantine_required\":true"));
+    T(model.io_calls == calls && model.arm_calls == arms && model.off_calls == arms);
+    T(model.writes == writes && model.flushes == flushes && !model.active && !owned_fds());
+    T(!memcmp(model.live, expected, sizeof(expected)));
+    cases++;
+}
+
+static void marker_controls(void)
+{
+    marker_case(NONE, 0, 0, 10, 1, 1, 1, 1);
+    marker_case(NONE, 2, 0, 4, 0, 0, 0, 0);
+    marker_case(HASH_PROPOSED_BACKUP, 0, 0, 0, 0, 0, 0, 0);
+    marker_case(WRONG_RO, 0, 0, 0, 0, 0, 0, 0);
+    marker_case(GRANT_UNCERTAIN_ARM, 0, 0, 4, 1, 0, 0, 0);
+    marker_case(IO_ERROR, 0, 5, 5, 1, 1, 0, 0);
+    marker_case(CANCEL_IO, 0, 5, 5, 1, 1, 0, 0);
+    marker_case(IO_ERROR, 0, 6, 6, 1, 1, 1, 0);
+    marker_case(READBACK_CORRUPT, 0, 0, 7, 1, 1, 1, 0);
+    marker_case(GRANT_CLOSE_FAILED, 0, 0, 10, 1, 1, 1, 0);
+    marker_case(CLOSE_LUN, 0, 0, 10, 1, 1, 1, 0);
+    marker_case(VERIFY_CLOSE_CANCEL, 0, 0, 10, 1, 1, 1, 0);
+}
+
+static void marker_transport_controls(void)
+{
+    reset_model(NONE, BACKUP_MARKER, 0);
+    const unsigned char *original = fixture + GPT_PRIMARY_BYTES + 4096;
+    struct rollback_context c = {.fd = new_fd(DEVICE, "held-model-device"), .grant = -1,
+        .role = (enum gpt_repair_role)BACKUP_MARKER, .marker_original_table = original};
+    unsigned char cdb[16] = {0x8a}, data[4096], flush[10] = {0x35};
+    uint64_t table = 62436348, header = 62436351;
+    memcpy(data, original, sizeof(data));
+    data[312] = 'n';
+    cdb[13] = 1;
+    for (unsigned i = 0; i < 8; i++) cdb[9 - i] = (unsigned char)(table >> (8 * i));
+    data[0] ^= 1;
+    T(rollback_submit(&c, "other payload byte", cdb, 16, SG_DXFER_TO_DEV, data, sizeof(data)) < 0);
+    data[0] ^= 1;
+    for (unsigned i = 0; i < 8; i++) cdb[9 - i] = (unsigned char)(header >> (8 * i));
+    T(rollback_submit(&c, "backup header", cdb, 16, SG_DXFER_TO_DEV, data, sizeof(data)) < 0);
+    c.write_calls = c.flush_calls = 1;
+    T(rollback_submit(&c, "second write", cdb, 16, SG_DXFER_TO_DEV, data, sizeof(data)) < 0);
+    T(rollback_submit(&c, "second flush", flush, 10, SG_DXFER_NONE, NULL, 0) < 0);
+    T(!model.io_calls && !model.writes && !model.flushes);
+    T(!m_close(c.fd));
+    cases += 4;
+}
+#endif
+
 static void argument_controls(void)
 {
     const char *bad[] = {"Primary", "primary\n", "--primary", "/dev/sda", "0", "primary backup"};
@@ -707,6 +782,13 @@ static void argument_controls(void)
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) { T(!rollback_cmdline(invalid[i])); cases++; }
     T(rollback_cmdline("console=\"unrelated value\" gpt shiba_trial=mainline-gpt-rollback-v1"));
     T(rollback_cmdline("gpt shiba_trial=mainline-gpt-rollback-v1 -- init-argument"));
+#ifndef GPT_ROLLBACK_BACKUP_MARKER_PILOT
+    reset_model(NONE, BACKUP_MARKER, 0);
+    char *args[] = {"rollback", "mark-backup", NULL};
+    T(rollback_entry_under_test(2, args) == 1 && strstr(output, "\"gate\":\"arguments\""));
+    T(!model.ordinary_device_opens && !model.io_calls);
+    cases++;
+#endif
 }
 static void direct_transport_controls(void)
 {
@@ -763,6 +845,10 @@ int main(void)
     direct_verify_transport_controls();
     argument_controls();
     verify_controls();
+#ifdef GPT_ROLLBACK_BACKUP_MARKER_PILOT
+    marker_controls();
+    marker_transport_controls();
+#endif
     entry_case(NONE, GPT_REPAIR_PRIMARY, 1, 1, 0);
     entry_case(NONE, GPT_REPAIR_BACKUP, 2, 1, 1);
     entry_case(NONE, GPT_REPAIR_PRIMARY, 3, 1, 1);

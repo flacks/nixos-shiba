@@ -9,6 +9,18 @@
 
 #define GPT_ROLLBACK_PAIR_BYTES (GPT_PRIMARY_BYTES + GPT_BACKUP_BYTES)
 #define GPT_ROLLBACK_VERIFY ((enum gpt_repair_role)3)
+#define GPT_ROLLBACK_MARK_BACKUP ((enum gpt_repair_role)4)
+#define GPT_ROLLBACK_MARKER_OFFSET (GPT_REPAIR_DECLARED_BYTES + 56U)
+
+static inline int gpt_rollback_marker_pilot(enum gpt_repair_role role)
+{
+#ifdef GPT_ROLLBACK_BACKUP_MARKER_PILOT
+	return role == GPT_ROLLBACK_MARK_BACKUP;
+#else
+	(void)role;
+	return 0;
+#endif
+}
 
 struct gpt_rollback_result {
 	struct gpt_result io;
@@ -171,10 +183,14 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 	const struct gpt_transport *io = t ? &t->io : NULL;
 	const struct gpt_rollback_extent *victim, *peer;
 	unsigned char *archives = NULL, *live = NULL, *buffer = NULL;
+	unsigned char *marked_backup = NULL;
 	const unsigned char *old, *expanded, *restore, *survivor;
 	enum gpt_rollback_copy state[2];
 	unsigned int offsets[2];
 	const int verify = role == GPT_ROLLBACK_VERIFY;
+	const int marker = gpt_rollback_marker_pilot(role);
+	const enum gpt_repair_role write_role = marker ? GPT_REPAIR_BACKUP : role;
+	const unsigned int steps = marker ? 1 : 2;
 	int original_pair = 0;
 
 	if (!r)
@@ -186,7 +202,7 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 	if (!t || !io->submit || !io->can_begin || !io->stop_requested || gpt_stopped(io))
 		goto out;
 	if (verify ? t->set_repair_grant != NULL :
-	    (!t->set_repair_grant || (role != GPT_REPAIR_PRIMARY && role != GPT_REPAIR_BACKUP)))
+	    (!t->set_repair_grant || (write_role != GPT_REPAIR_PRIMARY && write_role != GPT_REPAIR_BACKUP)))
 		goto out;
 	r->io.gate = "archive authentication";
 	archives = malloc(2 * GPT_ROLLBACK_PAIR_BYTES);
@@ -225,7 +241,11 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 						 expanded + span->start);
 	}
 	r->stable_pair = 1;
-	if (state[0] == GPT_ROLLBACK_ORIGINAL && state[1] == GPT_ROLLBACK_ORIGINAL) {
+	if (marker && (state[0] != GPT_ROLLBACK_ORIGINAL || state[1] != GPT_ROLLBACK_ORIGINAL)) {
+		r->io.gate = "intact originals required for backup marker";
+		goto out;
+	}
+	if (!marker && state[0] == GPT_ROLLBACK_ORIGINAL && state[1] == GPT_ROLLBACK_ORIGINAL) {
 		r->io.before_matches = r->io.final_matches = original_pair = 1;
 		goto out;
 	}
@@ -234,33 +254,47 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 		goto out;
 	}
 	r->io.gate = "known survivor and explicit role";
-	if (role != gpt_rollback_victim(state[0], state[1]))
+	if (!marker && role != gpt_rollback_victim(state[0], state[1]))
 		goto out;
 	r->io.before_matches = 1;
-	victim = &gpt_rollback_extents[role == GPT_REPAIR_BACKUP];
-	peer = &gpt_rollback_extents[role == GPT_REPAIR_PRIMARY];
+	victim = &gpt_rollback_extents[write_role == GPT_REPAIR_BACKUP];
+	peer = &gpt_rollback_extents[write_role == GPT_REPAIR_PRIMARY];
 	restore = old + victim->start;
 	survivor = live + peer->start;
 	offsets[0] = victim->table;
 	offsets[1] = victim->header;
+	if (marker) {
+		r->io.gate = "fixed backup name byte";
+		/* Entry 35 remains unused. Its type, extents and both headers
+		 * stay original. The marker is one byte from the proposal. */
+		if (restore[GPT_ROLLBACK_MARKER_OFFSET] ||
+		    expanded[victim->start + GPT_ROLLBACK_MARKER_OFFSET] != 'n')
+			goto out;
+		marked_backup = malloc(victim->size);
+		if (!marked_backup)
+			goto out;
+		memcpy(marked_backup, restore, victim->size);
+		marked_backup[GPT_ROLLBACK_MARKER_OFFSET] = 'n';
+		restore = marked_backup;
+	}
 
 	r->io.gate = "before-arm preflight";
 	if (gpt_stopped(io) || io->can_begin(io->context) != 1 || gpt_stopped(io))
 		goto out;
 	r->io.gate = "role rollback grant";
 	r->io.grant_attempted = 1;
-	if (t->set_repair_grant(io->context, role, 1))
+	if (t->set_repair_grant(io->context, write_role, 1))
 		goto out;
 	r->io.granted = 1;
-	for (unsigned int step = 0; step < 2; step++) {
+	for (unsigned int step = 0; step < steps; step++) {
 		uint64_t lba = victim->first_lba + offsets[step] / GPT_BLOCK_BYTES;
 		const unsigned char *source = restore + offsets[step];
-		r->io.gate = "original block write";
+		r->io.gate = marker ? "backup marker write" : "original block write";
 		memcpy(buffer, source, GPT_BLOCK_BYTES);
 		if (gpt_stopped(io))
 			goto out;
 		r->io.write_calls++;
-		if (gpt_data(io, "original block write", 0x8a, lba, GPT_BLOCK_BYTES, buffer))
+		if (gpt_data(io, r->io.gate, 0x8a, lba, GPT_BLOCK_BYTES, buffer))
 			goto out;
 		r->io.write_successes++;
 		if (gpt_stopped(io))
@@ -285,18 +319,21 @@ static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t
 			      buffer, survivor, &r->io))
 		goto out;
 	r->io.final_matches = 1;
-	original_pair = !memcmp(survivor, old + peer->start, peer->size);
+	original_pair = !marker && !memcmp(survivor, old + peer->start, peer->size);
 out:
 	if (r->io.grant_attempted)
-		r->io.grant_closed = !t->set_repair_grant(io->context, role, 0);
+		r->io.grant_closed = !t->set_repair_grant(io->context, write_role, 0);
 	r->io.interrupted = gpt_stopped(io);
 	r->io.accepted = r->io.final_matches && !r->io.interrupted &&
-		(r->io.grant_attempted ? (r->io.granted && r->io.completed_steps == 2 &&
+		(r->io.grant_attempted ? (r->io.granted && r->io.completed_steps == steps &&
 					 r->io.grant_closed) : original_pair);
 	r->pair_restored = r->io.accepted && original_pair;
 	r->io.needs_recovery = !r->pair_restored;
-	if (r->io.accepted)
+	if (r->io.accepted && marker)
+		r->io.gate = "backup marker verified";
+	else if (r->io.accepted)
 		r->io.gate = r->pair_restored ? "original pair verified" : "one copy restored";
+	free(marked_backup);
 	free(buffer);
 	free(live);
 	free(archives);

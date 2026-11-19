@@ -60,6 +60,16 @@ synchronous retirement.
 
 ## Verification scope
 
+The diagnostic package can enable `backupMarkerPilot` with the four pinned
+archive digests. Its `mark-backup` command requires both exact original copies.
+It copies one byte from the proposal into entry 35's name field on the backup
+only. Entry 35's type stays zero and the name byte lies outside the 34 declared
+entries. Both GPT headers and every declared partition byte stay original.
+The command admits one 4 KiB write to backup table LBA 62436348 and one checked
+whole-LUN flush. The worker rereads the complete marked backup and original
+primary and closes the grant. A fresh boot can restore the backup with the normal
+worker, followed by independent verification of both originals.
+
 Run the bound worker with `verify` to qualify an intact device. It opens the
 grant read-only, requires it to read zero at the start and finish, and issues
 only two full reads of each GPT copy. It accepts only when both stable copies

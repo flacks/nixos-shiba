@@ -25,10 +25,12 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     parser.add_argument("--legacy-red", action="store_true")
+    parser.add_argument("--backup-marker-pilot", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     record = {"kind": "gpt-rollback-production-adapter-model-v1", "legacy_red": args.legacy_red,
+              "backup_marker_pilot": args.backup_marker_pilot,
               "accepted": False, "host_machine": platform.machine(), "device_actions": 0,
               "normalization": "Only recorded source and temporary prefixes are replaced; executed argv is unchanged.",
               "source_files": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in SOURCES}}
@@ -50,6 +52,8 @@ def main():
         flags = [args.cc, "-std=c11", "-Wall", "-Wextra", "-Wformat=2", "-Werror", "-O2", "-g",
                  "-D_FORTIFY_SOURCE=3", "-fsanitize=undefined", "-fno-sanitize-recover=undefined",
                  "-I" + str(args.openssl_dev / "include")]
+        if args.backup_marker_pilot:
+            flags.append("-DGPT_ROLLBACK_BACKUP_MARKER_PILOT")
         libraries = ["-L" + str(args.openssl_lib / "lib"), "-Wl,-rpath," + str(args.openssl_lib / "lib"), "-lcrypto"]
         pins = folder / "public-pins.h"
         parts = [snapshots[:24576], snapshots[24576:45056], snapshots[45056:69632], snapshots[69632:]]

@@ -1,4 +1,4 @@
-{ lib, stdenv, openssl, python3, kernelSrc, archiveDigests ? null }:
+{ lib, stdenv, openssl, python3, kernelSrc, archiveDigests ? null, backupMarkerPilot ? false }:
 
 let
   digestNames = {
@@ -17,11 +17,12 @@ let
 in
 assert stdenv.buildPlatform.system == "aarch64-linux";
 assert stdenv.hostPlatform.system == "aarch64-linux";
+assert builtins.isBool backupMarkerPilot && (!backupMarkerPilot || bound);
 assert !bound || (builtins.attrNames archiveDigests == lib.sort builtins.lessThan (builtins.attrValues digestNames)
   && lib.all validDigest (builtins.attrValues archiveDigests));
 
 stdenv.mkDerivation {
-  pname = "shiba-ufs-gpt-rollback-worker";
+  pname = if backupMarkerPilot then "shiba-gpt-backup-marker-worker" else "shiba-ufs-gpt-rollback-worker";
   version = "1";
   src = lib.fileset.toSource {
     root = ../..;
@@ -53,6 +54,7 @@ stdenv.mkDerivation {
     runHook preBuild
     $CC -std=c11 -O2 -Wall -Wextra -Werror \
       ${lib.escapeShellArgs digestFlags} \
+      ${lib.optionalString backupMarkerPilot "-DGPT_ROLLBACK_BACKUP_MARKER_PILOT"} \
       tools/shiba-ufs-gpt-rollback.c -lcrypto -o shiba-ufs-gpt-rollback
     runHook postBuild
   '';
@@ -63,6 +65,7 @@ stdenv.mkDerivation {
       --kernel ${kernelSrc} --evidence rollback-check.json
     python3 -I -B tests/ufs-gpt-rollback-device.py \
       --openssl-dev ${openssl.dev} --openssl-lib ${lib.getLib openssl} \
+      ${lib.optionalString backupMarkerPilot "--backup-marker-pilot"} \
       --evidence rollback-device-check.json
     for case in grant policy; do
       python3 -I -B "tests/ufs-gpt-rollback-$case.py" --kernel ${kernelSrc} \
