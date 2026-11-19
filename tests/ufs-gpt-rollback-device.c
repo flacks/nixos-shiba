@@ -154,6 +154,28 @@ enum fault {
     CANCEL_WRITE_VALIDATION, CANCEL_ADMISSION_CLOCK
 };
 enum { VERIFY_ONLY = 3, BACKUP_MARKER = 4, FORWARD_APPLY = 5 };
+
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+#define EXPECTED_FORWARD_COMMAND "widen-primary"
+#define EXPECTED_FORWARD_RELEASE "7.3.0-rc7-shiba-gpt-primary-header-pilot1"
+#define EXPECTED_FORWARD_TRIAL "mainline-gpt-primary-header-pilot-v1"
+#define EXPECTED_FORWARD_RAM "/run/shiba-gpt-primary-header-pilot"
+#define EXPECTED_FORWARD_KIND "shiba-ufs-gpt-primary-header-pilot-v1"
+#define EXPECTED_FORWARD_FIELD "widened_primary_verified"
+static const uint64_t forward_lbas[] = {1};
+#else
+#define EXPECTED_FORWARD_COMMAND "apply"
+#define EXPECTED_FORWARD_RELEASE "7.3.0-rc7-shiba-gpt-header-first1"
+#define EXPECTED_FORWARD_TRIAL "mainline-gpt-forward-v1"
+#define EXPECTED_FORWARD_RAM "/run/shiba-gpt-forward"
+#define EXPECTED_FORWARD_KIND "shiba-ufs-gpt-forward-v1"
+#define EXPECTED_FORWARD_FIELD "proposed_pair_verified"
+static const uint64_t forward_lbas[] = {62436351, 1, 62436348, 3};
+#endif
+enum {
+    FORWARD_STEPS = sizeof(forward_lbas) / sizeof(forward_lbas[0]),
+    FORWARD_COMMANDS = 4 + 4 * FORWARD_STEPS,
+};
 enum fd_kind { UNUSED, RAM_DIRECTORY, ASSET_META, ASSET, DEVICE_META, DEVICE, GRANT_META, GRANT, LEASE, TEXT_META, TEXT };
 struct model_fd { enum fd_kind kind; size_t offset; char path[PATH_MAX]; };
 struct model_dir { int used; unsigned index; char path[PATH_MAX]; struct dirent entry; };
@@ -467,7 +489,7 @@ static int m_ioctl(int fd, unsigned long request, ...)
     model.active = 1;
     model.io_calls++;
     const int forward = model.role == FORWARD_APPLY;
-    T(model.io_calls <= (forward ? 20 : 14));
+    T(model.io_calls <= (forward ? FORWARD_COMMANDS : 14));
     if (forward) {
         unsigned call = model.io_calls - 1;
         static const unsigned char step[] = {0x8a, 0x35, 0x88, 0x88};
@@ -502,8 +524,7 @@ static int m_ioctl(int fd, unsigned long request, ...)
             T(model.grant_role == write_role);
             model.writes++;
             if (forward) {
-                const uint64_t order[] = {62436351, 1, 62436348, 3};
-                T(model.writes <= 4 && lba == order[model.writes - 1]);
+                T(model.writes <= FORWARD_STEPS && lba == forward_lbas[model.writes - 1]);
                 T(!memcmp(h->dxferp, fixture + GPT_ROLLBACK_PAIR_BYTES + offset, 4096));
             } else {
                 T(model.writes <= 2 && lba == (write_role == GPT_REPAIR_PRIMARY ? (model.writes == 1 ? 3 : 1) :
@@ -678,14 +699,17 @@ static void entry_test(enum fault fault, int role, int mode, int accepted, int p
     unsigned char before[GPT_ROLLBACK_PAIR_BYTES];
     memcpy(before, model.live, sizeof(before));
     const int forward = role == FORWARD_APPLY;
-    char *args[] = {"shiba-ufs-gpt-rollback", forward ? "apply" : role == GPT_REPAIR_PRIMARY ? "primary" : "backup", NULL};
+    char *args[] = {"shiba-ufs-gpt-rollback", forward ? EXPECTED_FORWARD_COMMAND :
+                    role == GPT_REPAIR_PRIMARY ? "primary" : "backup", NULL};
     int rc = rollback_entry_under_test(2, args);
     cases++;
     T((rc == 0) == accepted);
     T(strstr(output, accepted || fault == OUTPUT_FLUSH ? "\"accepted\":true" : "\"accepted\":false"));
     if (forward) {
-        T(strstr(output, "\"kind\":\"shiba-ufs-gpt-forward-v1\""));
-        T(strstr(output, pair ? "\"proposed_pair_verified\":true" : "\"proposed_pair_verified\":false"));
+        T(strstr(output, "\"kind\":\"" EXPECTED_FORWARD_KIND "\""));
+        T(strstr(output, "\"role\":\"" EXPECTED_FORWARD_COMMAND "\""));
+        T(strstr(output, pair ? "\"" EXPECTED_FORWARD_FIELD "\":true" :
+                                "\"" EXPECTED_FORWARD_FIELD "\":false"));
     } else {
         T(strstr(output, pair ? "\"pair_restored\":1" : "\"pair_restored\":0"));
     }
@@ -711,8 +735,14 @@ static void entry_test(enum fault fault, int role, int mode, int accepted, int p
     if (model.arm_calls) T(model.off_calls == 1);
     if (fault == CLOSE_LUN || fault == CLOSE_GRANT) T(model.close_failures == 1 && strstr(output, "\"close_errors\":1"));
     if (forward && (accepted || fault == OUTPUT_FLUSH)) {
-        T(model.io_calls == 20 && model.writes == 4 && model.flushes == 4 && model.arm_calls == 1 && model.off_calls == 1);
+        T(model.io_calls == FORWARD_COMMANDS && model.writes == FORWARD_STEPS &&
+          model.flushes == FORWARD_STEPS && model.arm_calls == 1 && model.off_calls == 1);
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+        memcpy(before + 4096, fixture + GPT_ROLLBACK_PAIR_BYTES + 4096, 4096);
+        T(!memcmp(model.live, before, sizeof(before)));
+#else
         T(!memcmp(model.live, fixture + GPT_ROLLBACK_PAIR_BYTES, GPT_ROLLBACK_PAIR_BYTES));
+#endif
     } else if ((accepted || fault == OUTPUT_FLUSH) && mode) {
         T(model.io_calls == 14 && model.writes == 2 && model.flushes == 2 && model.arm_calls == 1 && model.off_calls == 1);
     }
@@ -905,10 +935,11 @@ static void forward_submission_controls(void)
         .role = GPT_FORWARD_APPLY, .forward_proposal = fixture + GPT_ROLLBACK_PAIR_BYTES,
     };
     unsigned char block[4096], frame[16] = {0x8a}, flush[10] = {0x35};
+    const unsigned int first_offset = FORWARD_STEPS == 1 ? 4096 : GPT_ROLLBACK_PAIR_BYTES - 4096;
     for (unsigned i = 0; i < 8; i++)
-        frame[9 - i] = (unsigned char)(62436351ULL >> (8 * i));
+        frame[9 - i] = (unsigned char)(forward_lbas[0] >> (8 * i));
     frame[13] = 1;
-    memcpy(block, fixture + sizeof(fixture) - sizeof(block), sizeof(block));
+    memcpy(block, fixture + GPT_ROLLBACK_PAIR_BYTES + first_offset, sizeof(block));
     c.io_calls = 4;
     T(rollback_submit(&c, "write before grant", frame, sizeof(frame), SG_DXFER_TO_DEV, block, sizeof(block)) < 0);
     c.forward_granted = 1;
@@ -933,7 +964,7 @@ static void forward_submission_controls(void)
     frame[9] = 1;
     memcpy(block, fixture + GPT_ROLLBACK_PAIR_BYTES + 4096, sizeof(block));
     T(rollback_submit(&c, "write before readback", frame, sizeof(frame), SG_DXFER_TO_DEV, block, sizeof(block)) < 0);
-    c.io_calls = 20;
+    c.io_calls = FORWARD_COMMANDS;
     T(rollback_submit(&c, "command after budget", flush, sizeof(flush), SG_DXFER_NONE, NULL, 0) < 0);
     T(!model.io_calls && !model.writes && !model.flushes);
     T(!m_close(c.fd));
@@ -942,11 +973,12 @@ static void forward_submission_controls(void)
 
 static void forward_controls(void)
 {
-    T(!strcmp(GPT_DEVICE_RELEASE, "7.3.0-rc7-shiba-gpt-header-first1"));
-    T(!strcmp(GPT_DEVICE_TRIAL, "mainline-gpt-forward-v1"));
+    T(!strcmp(GPT_DEVICE_RELEASE, EXPECTED_FORWARD_RELEASE));
+    T(!strcmp(GPT_DEVICE_TRIAL, EXPECTED_FORWARD_TRIAL));
     T(!strcmp(GPT_DEVICE_GRANT_NAME, "shiba_gpt_write"));
-    T(!strcmp(GPT_DEVICE_RAM, "/run/shiba-gpt-forward"));
-    char *old_commands[] = {"primary", "backup", "verify", "mark-backup"};
+    T(!strcmp(GPT_DEVICE_RAM, EXPECTED_FORWARD_RAM));
+    char *old_commands[] = {"primary", "backup", "verify", "mark-backup",
+                            FORWARD_STEPS == 1 ? "apply" : "widen-primary"};
     for (unsigned i = 0; i < sizeof(old_commands) / sizeof(old_commands[0]); i++) {
         char *args[] = {"shiba-ufs-gpt-forward", old_commands[i], NULL};
         reset_model(NONE, FORWARD_APPLY, 0);
@@ -987,7 +1019,7 @@ static void forward_controls(void)
     T(model.io_calls == 4 && model.arm_calls == 1 && model.off_calls == 1 && !model.writes);
     entry_case(CANCEL_ADMISSION_CLOCK, FORWARD_APPLY, 0, 0, 0);
     T(model.io_calls == 4 && model.arm_calls == 1 && model.off_calls == 1 && !model.writes);
-    for (unsigned i = 1; i <= 20; i++) {
+    for (unsigned i = 1; i <= FORWARD_COMMANDS; i++) {
         entry_test(IO_ERROR, FORWARD_APPLY, 0, 0, 0, i, 0);
         entry_test(IO_TIMEOUT, FORWARD_APPLY, 0, 0, 0, i, 0);
         entry_test(CANCEL_IO, FORWARD_APPLY, 0, 0, 0, i, 0);
@@ -998,7 +1030,8 @@ static void forward_controls(void)
             entry_test(IO_COMPLETION, FORWARD_APPLY, 0, 0, 0, completion_calls[i], field);
     entry_test(READBACK_CORRUPT, FORWARD_APPLY, 0, 0, 0, 7, 0);
     entry_test(READBACK_CORRUPT, FORWARD_APPLY, 0, 0, 0, 8, 0);
-    entry_test(READBACK_CORRUPT, FORWARD_APPLY, 0, 0, 0, 20, 0);
+    if (FORWARD_COMMANDS != 8)
+        entry_test(READBACK_CORRUPT, FORWARD_APPLY, 0, 0, 0, FORWARD_COMMANDS, 0);
     entry_case(PARTIAL_WRITE, FORWARD_APPLY, 0, 0, 0);
     T(model.io_calls == 5 && !model.flushes);
     const enum fault retirement[] = {
@@ -1007,7 +1040,7 @@ static void forward_controls(void)
     };
     for (unsigned i = 0; i < sizeof(retirement) / sizeof(retirement[0]); i++) {
         entry_case(retirement[i], FORWARD_APPLY, 0, 0, 0);
-        T(model.io_calls == 20 && model.off_calls == 1);
+        T(model.io_calls == FORWARD_COMMANDS && model.off_calls == 1);
     }
 }
 

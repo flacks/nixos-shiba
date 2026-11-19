@@ -6,6 +6,22 @@
 
 #include "shiba-ufs-gpt-rollback-core.h"
 
+static const struct {
+	uint64_t lba;
+	unsigned int offset;
+} gpt_forward_blocks[] = {
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+	{ 1, GPT_BLOCK_BYTES },
+#else
+	{ GPT_REPAIR_TOTAL_BLOCKS - 1, GPT_ROLLBACK_PAIR_BYTES - GPT_BLOCK_BYTES },
+	{ 1, GPT_BLOCK_BYTES },
+	{ GPT_REPAIR_BACKUP_LBA + 1, GPT_PRIMARY_BYTES + GPT_BLOCK_BYTES },
+	{ 3, 3 * GPT_BLOCK_BYTES },
+#endif
+};
+
+enum { GPT_FORWARD_STEPS = sizeof(gpt_forward_blocks) / sizeof(gpt_forward_blocks[0]) };
+
 static inline int gpt_forward_pair_matches(const struct gpt_transport *t,
 		const unsigned char *expected, void *buffer, struct gpt_result *r)
 {
@@ -24,14 +40,6 @@ static inline void gpt_forward_transaction(const struct gpt_transport *t,
 		const struct gpt_repair_archive *proposal, struct gpt_result *r)
 {
 	static const unsigned char flush[10] = { 0x35 };
-	static const struct {
-		enum gpt_repair_role role;
-		int header;
-	} sequence[] = {
-		{ GPT_REPAIR_BACKUP, 1 }, { GPT_REPAIR_PRIMARY, 1 },
-		{ GPT_REPAIR_BACKUP, 0 }, { GPT_REPAIR_PRIMARY, 0 },
-	};
-	const unsigned int steps = sizeof(sequence) / sizeof(sequence[0]);
 	unsigned char *archives = NULL, *buffer = NULL, *expected;
 	const unsigned char *old, *next;
 
@@ -81,12 +89,10 @@ static inline void gpt_forward_transaction(const struct gpt_transport *t,
 	if (t->set_grant(t->context, 1))
 		goto out;
 	r->granted = 1;
-	for (unsigned int i = 0; i < steps; i++) {
-		const struct gpt_rollback_extent *span =
-			&gpt_rollback_extents[sequence[i].role == GPT_REPAIR_BACKUP];
-		unsigned int offset = sequence[i].header ? span->header : span->table;
-		uint64_t lba = span->first_lba + offset / GPT_BLOCK_BYTES;
-		const unsigned char *source = next + span->start + offset;
+	for (unsigned int i = 0; i < GPT_FORWARD_STEPS; i++) {
+		unsigned int offset = gpt_forward_blocks[i].offset;
+		uint64_t lba = gpt_forward_blocks[i].lba;
+		const unsigned char *source = next + offset;
 
 		r->gate = "proposed block write";
 		memcpy(buffer, source, GPT_BLOCK_BYTES);
@@ -104,23 +110,32 @@ static inline void gpt_forward_transaction(const struct gpt_transport *t,
 			goto out;
 		r->flush_successes++;
 		r->gate = "completed GPT pair readback";
-		memcpy(expected + span->start + offset, source, GPT_BLOCK_BYTES);
+		memcpy(expected + offset, source, GPT_BLOCK_BYTES);
 		if (!gpt_forward_pair_matches(t, expected, buffer, r))
 			goto out;
 		r->completed_steps++;
 	}
+	/* Each completed step already compared the entire expected pair. */
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+	r->final_matches = 1;
+#else
 	r->gate = "final proposed pair";
 	r->final_matches = !memcmp(expected, next, GPT_ROLLBACK_PAIR_BYTES);
+#endif
 out:
 	if (r->grant_attempted)
 		r->grant_closed = !t->set_grant(t->context, 0);
 	r->interrupted = gpt_stopped(t);
 	r->accepted = r->final_matches && r->granted && r->grant_closed &&
-		r->completed_steps == steps && !r->interrupted;
+		r->completed_steps == GPT_FORWARD_STEPS && !r->interrupted;
 	r->needs_recovery = (r->write_calls && !r->accepted) ||
 		(r->grant_attempted && !r->grant_closed);
 	if (r->accepted)
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+		r->gate = "widened primary and original backup verified";
+#else
 		r->gate = "proposed pair verified";
+#endif
 	free(buffer);
 	free(archives);
 }

@@ -239,6 +239,12 @@ static unsigned interruption_matrix(int widen_first)
     unsigned cases = 1;
     memcpy(checkpoint, original, PAIR_BYTES);
     final_pair(checkpoint, GPT_REPAIR_PRIMARY);
+    if (widen_first) {
+        memcpy(interrupted, original, PAIR_BYTES);
+        memcpy(interrupted + 4096, proposed + 4096, 4096);
+        final_pair(interrupted, GPT_REPAIR_PRIMARY);
+        cases++;
+    }
     for (unsigned write = 0; write < 4; write++) {
         size_t offset = sequence[write].offset;
         for (unsigned split = 1; split < 4096; split++) {

@@ -1,10 +1,10 @@
-{ lib, stdenv, openssl, python3, kernelSrc }:
+{ lib, stdenv, openssl, python3, kernelSrc, primaryHeaderPilot ? false }:
 
 assert stdenv.buildPlatform.system == "aarch64-linux";
 assert stdenv.hostPlatform.system == "aarch64-linux";
 
 stdenv.mkDerivation {
-  pname = "shiba-gpt-header-first-check";
+  pname = if primaryHeaderPilot then "shiba-gpt-primary-header-pilot-check" else "shiba-gpt-header-first-check";
   version = "1";
   src = lib.fileset.toSource {
     root = ../..;
@@ -29,7 +29,8 @@ stdenv.mkDerivation {
   checkPhase = ''
     runHook preCheck
     python3 -I -B tests/ufs-gpt-forward.py --kernel ${kernelSrc} \
-      --openssl-dev ${openssl.dev} --openssl-lib ${lib.getLib openssl} > forward-check.json
+      --openssl-dev ${openssl.dev} --openssl-lib ${lib.getLib openssl} \
+      ${lib.optionalString primaryHeaderPilot "--primary-header-pilot"} > forward-check.json
     runHook postCheck
   '';
   installPhase = ''

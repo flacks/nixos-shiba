@@ -34,16 +34,34 @@
 #ifndef GPT_ROLLBACK_PROPOSED_BACKUP_SHA256
 #define GPT_ROLLBACK_PROPOSED_BACKUP_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"
 #endif
+#if defined(GPT_FORWARD_PRIMARY_HEADER_PILOT) && !defined(GPT_HEADER_FIRST_DEVICE)
+#error "The primary header pilot requires the forward device adapter"
+#endif
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+#define GPT_FORWARD_COMMAND "widen-primary"
+#define GPT_FORWARD_REPORT_KIND "shiba-ufs-gpt-primary-header-pilot-v1"
+#define GPT_FORWARD_VERIFIED_FIELD "widened_primary_verified"
+#else
+#define GPT_FORWARD_COMMAND "apply"
+#define GPT_FORWARD_REPORT_KIND "shiba-ufs-gpt-forward-v1"
+#define GPT_FORWARD_VERIFIED_FIELD "proposed_pair_verified"
+#endif
 #ifdef GPT_HEADER_FIRST_DEVICE
 #ifdef GPT_ROLLBACK_BACKUP_MARKER_PILOT
 #error "The GPT forward and marker profiles are exclusive"
 #endif
 enum { GPT_DEVICE_HEADER_FIRST = 1 };
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+#define GPT_DEVICE_RAM "/run/shiba-gpt-primary-header-pilot"
+#define GPT_DEVICE_RELEASE "7.3.0-rc7-shiba-gpt-primary-header-pilot1"
+#define GPT_DEVICE_TRIAL "mainline-gpt-primary-header-pilot-v1"
+#else
 #define GPT_DEVICE_RAM "/run/shiba-gpt-forward"
-#define GPT_DEVICE_GRANT_NAME "shiba_gpt_write"
-#define GPT_DEVICE_OTHER_GRANT "shiba_gpt_rollback"
 #define GPT_DEVICE_RELEASE "7.3.0-rc7-shiba-gpt-header-first1"
 #define GPT_DEVICE_TRIAL "mainline-gpt-forward-v1"
+#endif
+#define GPT_DEVICE_GRANT_NAME "shiba_gpt_write"
+#define GPT_DEVICE_OTHER_GRANT "shiba_gpt_rollback"
 #else
 enum { GPT_DEVICE_HEADER_FIRST = 0 };
 #define GPT_DEVICE_RAM "/run/shiba-gpt-rollback"
@@ -55,7 +73,7 @@ enum { GPT_DEVICE_HEADER_FIRST = 0 };
 #define GPT_DEVICE_GRANT_DIR "/sys/class/block/sda/device/scsi_disk/0:0:0:0/"
 #define GPT_DEVICE_GRANT GPT_DEVICE_GRANT_DIR GPT_DEVICE_GRANT_NAME
 #define GPT_FORWARD_APPLY ((enum gpt_repair_role)5)
-#define GPT_FORWARD_MAX_IO 20U
+#define GPT_FORWARD_MAX_IO (4U + 4U * GPT_FORWARD_STEPS)
 #define ROLLBACK_ASSET_BYTES (2U * GPT_ROLLBACK_PAIR_BYTES)
 #define ROLLBACK_MAX_IO 14U
 #define ROLLBACK_BYTES (499490816ULL * 512ULL)
@@ -459,22 +477,13 @@ static int rollback_marker_payload(const unsigned char *data, const unsigned cha
 static int forward_data_allowed(const struct rollback_context *c, unsigned char opcode,
                                 uint64_t lba, int direction, const void *buffer, unsigned bytes)
 {
-    static const struct {
-        uint64_t lba;
-        unsigned offset;
-    } blocks[] = {
-        {GPT_REPAIR_TOTAL_BLOCKS - 1, GPT_ROLLBACK_PAIR_BYTES - GPT_BLOCK_BYTES},
-        {1, GPT_BLOCK_BYTES},
-        {GPT_REPAIR_BACKUP_LBA + 1, GPT_PRIMARY_BYTES + GPT_BLOCK_BYTES},
-        {3, 3 * GPT_BLOCK_BYTES},
-    };
     unsigned call = c->io_calls;
     if (call >= 4 && call % 4 == 0) {
         unsigned step = (call - 4) / 4;
-        return step < sizeof(blocks) / sizeof(blocks[0]) &&
+        return step < GPT_FORWARD_STEPS &&
             opcode == 0x8a && direction == SG_DXFER_TO_DEV && bytes == GPT_BLOCK_BYTES &&
-            c->write_calls == step && c->flush_calls == step && lba == blocks[step].lba &&
-            c->forward_proposal && !memcmp(buffer, c->forward_proposal + blocks[step].offset, bytes);
+            c->write_calls == step && c->flush_calls == step && lba == gpt_forward_blocks[step].lba &&
+            c->forward_proposal && !memcmp(buffer, c->forward_proposal + gpt_forward_blocks[step].offset, bytes);
     }
     if ((call >= 4 && call % 4 == 1) || opcode != 0x88 || direction != SG_DXFER_FROM_DEV)
         return 0;
@@ -491,7 +500,7 @@ static int rollback_submit(void *context, const char *phase, const unsigned char
     const int forward = c->role == GPT_FORWARD_APPLY;
     const enum gpt_repair_role write_role = marker ? GPT_REPAIR_BACKUP : c->role;
     const unsigned int max_io = forward ? GPT_FORWARD_MAX_IO : verify ? 4 : marker ? 10 : ROLLBACK_MAX_IO;
-    const unsigned int max_writes = forward ? 4 : marker ? 1 : 2;
+    const unsigned int max_writes = forward ? GPT_FORWARD_STEPS : marker ? 1 : 2;
     unsigned char expected[16] = {0}, sense[96] = {0};
     sg_io_hdr_t h = {0};
     uint64_t lba = 0;
@@ -554,12 +563,12 @@ static int rollback_submit(void *context, const char *phase, const unsigned char
 
 static int forward_report(const struct rollback_context *c, const struct gpt_result *r)
 {
-    int printed = printf("{\"kind\":\"shiba-ufs-gpt-forward-v1\",\"gate\":\"%s\",\"role\":\"%s\","
-        "\"proposed_pair_verified\":%s,\"completed_steps\":%u,\"read_calls\":%u,\"write_calls\":%u,"
+    int printed = printf("{\"kind\":\"" GPT_FORWARD_REPORT_KIND "\",\"gate\":\"%s\",\"role\":\"%s\","
+        "\"" GPT_FORWARD_VERIFIED_FIELD "\":%s,\"completed_steps\":%u,\"read_calls\":%u,\"write_calls\":%u,"
         "\"flush_calls\":%u,\"sg_io_calls\":%u,\"last_errno\":%d,\"last_status\":%d,"
         "\"grant_attempted\":%d,\"grant_closed\":%d,\"interrupted\":%d,\"close_errors\":%d,"
         "\"io_retired\":%s,\"needs_recovery\":%s,\"quarantine_required\":true,\"accepted\":%s}\n",
-        r->gate, c->role == GPT_FORWARD_APPLY ? "apply" : "none",
+        r->gate, c->role == GPT_FORWARD_APPLY ? GPT_FORWARD_COMMAND : "none",
         r->accepted && r->final_matches ? "true" : "false", r->completed_steps,
         r->read_calls, r->write_calls, r->flush_calls, c->io_calls, c->last_errno, c->last_status,
         r->grant_attempted, r->grant_closed, r->interrupted, c->close_errors,
@@ -589,7 +598,7 @@ int main(int argc, char **argv)
     if (close(3) && errno != EBADF) c.close_errors++;
     if (argc != 2 || !argv || !argv[1]) goto out;
     if (GPT_DEVICE_HEADER_FIRST) {
-        if (strcmp(argv[1], "apply")) goto out;
+        if (strcmp(argv[1], GPT_FORWARD_COMMAND)) goto out;
         c.role = GPT_FORWARD_APPLY;
         transport.io.set_grant = forward_grant;
     } else if (!strcmp(argv[1], "primary")) c.role = GPT_REPAIR_PRIMARY;

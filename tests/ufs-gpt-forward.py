@@ -18,7 +18,7 @@ def fixture():
     return build(widen_first=True) + build()[PAIR_BYTES:]
 
 
-def run(kernel, openssl_dev, openssl_lib, snapshots):
+def run(kernel, openssl_dev, openssl_lib, snapshots, *, primary_header_pilot=False):
     header = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
     policy = re.search(r"/\* Bounded original GPT experiment\. \*/.*?/\* End original GPT experiment\. \*/",
                        header, re.S)
@@ -36,12 +36,14 @@ typedef uint64_t u64;
 #define DMA_NONE 3
 #define WRITE_16 0x8a
 #define SYNCHRONIZE_CACHE 0x35
-""" + policy.group())
+""" + f"#define CONFIG_SHIBA_UFS_GPT_PRIMARY_HEADER_PILOT {int(primary_header_pilot)}\n"
+            + policy.group())
         binary = folder / "transaction"
         libraries = openssl_lib / "lib"
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         "-O1", "-g", "-fsanitize=undefined", "-fno-sanitize-recover=undefined",
                         "-I" + str(folder), "-I" + str(openssl_dev / "include"),
+                        *(["-DGPT_FORWARD_PRIMARY_HEADER_PILOT"] if primary_header_pilot else []),
                         str(ROOT / "tests/ufs-gpt-forward.c"), "-L" + str(libraries),
                         "-Wl,-rpath," + str(libraries), "-lcrypto", "-o", str(binary)],
                        check=True, timeout=60)
@@ -53,9 +55,11 @@ def main():
     parser.add_argument("--kernel", required=True, type=Path)
     parser.add_argument("--openssl-dev", required=True, type=Path)
     parser.add_argument("--openssl-lib", required=True, type=Path)
+    parser.add_argument("--primary-header-pilot", action="store_true")
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    result = run(args.kernel, args.openssl_dev, args.openssl_lib, fixture())
+    result = run(args.kernel, args.openssl_dev, args.openssl_lib, fixture(),
+                 primary_header_pilot=args.primary_header_pilot)
     if result.stderr:
         print(result.stderr.decode(), end="", file=sys.stderr)
     print(result.stdout.decode(), end="")

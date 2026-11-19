@@ -6,7 +6,9 @@ import re
 import runpy
 
 
-def verify(base_required, base_retired, text, *, header_first=False):
+def verify(base_required, base_retired, text, *, header_first=False, primary_header_pilot=False):
+    if primary_header_pilot and not header_first:
+        raise ValueError('The primary header pilot requires the header-first profile')
     values = {}
     for line in text.splitlines():
         active = re.fullmatch(r'CONFIG_(\w+)=(.*)', line)
@@ -26,6 +28,12 @@ def verify(base_required, base_retired, text, *, header_first=False):
         suffix = 'header-first1'
     else:
         retired += ('SHIBA_UFS_GPT_HEADER_FIRST',)
+    if primary_header_pilot:
+        required += ('SHIBA_UFS_GPT_PRIMARY_HEADER_PILOT',)
+        retired += ('BLK_DEV_LOOP',)
+        suffix = 'primary-header-pilot1'
+    else:
+        retired += ('SHIBA_UFS_GPT_PRIMARY_HEADER_PILOT',)
     failures = [f'CONFIG_{name} must be built in' for name in required if values.get(name) != 'y']
     failures += [f'CONFIG_{name} must be n-or-absent' for name in retired if values.get(name, 'n') != 'n']
     if values.get('LOCALVERSION') != f'"-shiba-gpt-{suffix}"':
@@ -39,11 +47,13 @@ if __name__ == '__main__':
     parser.add_argument('base_validator', type=Path)
     parser.add_argument('config', type=Path)
     parser.add_argument('--header-first', action='store_true')
+    parser.add_argument('--primary-header-pilot', action='store_true')
     args = parser.parse_args()
     base = runpy.run_path(str(args.base_validator))
     try:
-        verify(base['REQUIRED'], base['RETIRED'], args.config.read_text(), header_first=args.header_first)
+        verify(base['REQUIRED'], base['RETIRED'], args.config.read_text(), header_first=args.header_first,
+               primary_header_pilot=args.primary_header_pilot)
     except ValueError as error:
         raise SystemExit(str(error)) from error
-    order = 'header-first' if args.header_first else 'original'
+    order = 'primary header pilot' if args.primary_header_pilot else 'header-first' if args.header_first else 'original'
     print(f'PASS {order} GPT profile, read-only disks and inactive competing write modes')

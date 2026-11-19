@@ -26,6 +26,10 @@
       url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=d508f3cebfe295d9dc6323f861d4f2903e216d43&shallow=1";
       flake = false;
     };
+    linux-shiba-gpt-primary-header-pilot = {
+      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=72831449e55b4dacab07d9f0860f59783f1b96ba&shallow=1";
+      flake = false;
+    };
     linux-shiba-reboot = {
       url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=ae98a265d982994ad617b705ecdfa863327c5b6a&shallow=1";
       flake = false;

@@ -28,9 +28,12 @@ def main():
     parser.add_argument("--legacy-red", action="store_true")
     parser.add_argument("--backup-marker-pilot", action="store_true")
     parser.add_argument("--forward", action="store_true")
+    parser.add_argument("--primary-header-pilot", action="store_true")
     args = parser.parse_args()
     if args.forward and (args.legacy_red or args.backup_marker_pilot):
         parser.error("The forward profile is exclusive")
+    if args.primary_header_pilot and not args.forward:
+        parser.error("The primary header pilot requires the forward profile")
     root = Path(__file__).resolve().parents[1]
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     record = {"kind": "gpt-rollback-production-adapter-model-v1", "legacy_red": args.legacy_red,
@@ -40,6 +43,8 @@ def main():
               "source_files": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in SOURCES}}
     if args.forward:
         record["kind"] = "gpt-forward-production-adapter-model-v1"
+    if args.primary_header_pilot:
+        record["kind"] = "gpt-primary-header-pilot-adapter-model-v1"
     snapshots = runpy.run_path(str(root / "tests/ufs-gpt-rollback.py"))["fixture"](widen_first=args.forward)
     if len(snapshots) != 90112:
         raise ValueError("Public fixture must contain exactly four fixed archive spans")
@@ -62,6 +67,8 @@ def main():
             flags.append("-DGPT_ROLLBACK_BACKUP_MARKER_PILOT")
         if args.forward:
             flags.append("-DGPT_HEADER_FIRST_DEVICE")
+        if args.primary_header_pilot:
+            flags.append("-DGPT_FORWARD_PRIMARY_HEADER_PILOT")
         libraries = ["-L" + str(args.openssl_lib / "lib"), "-Wl,-rpath," + str(args.openssl_lib / "lib"), "-lcrypto"]
         pins = folder / "public-pins.h"
         parts = [snapshots[:24576], snapshots[24576:45056], snapshots[45056:69632], snapshots[69632:]]
@@ -88,7 +95,10 @@ def main():
             record["accepted"] = compiled.returncode == 0
             record["unbound_entries"] = []
             if compiled.returncode == 0:
-                for role in (("apply",) if args.forward else ("primary", "backup", "verify")):
+                roles = ("primary", "backup", "verify")
+                if args.forward:
+                    roles = ("widen-primary" if args.primary_header_pilot else "apply",)
+                for role in roles:
                     result = subprocess.run([str(production), role], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
                     value = json.loads(result.stdout)
                     if (result.returncode != 1 or result.stderr or value["gate"] != "bindings" or value["sg_io_calls"] or

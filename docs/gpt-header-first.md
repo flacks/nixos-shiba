@@ -62,3 +62,28 @@ and kernel admission contracts. An attended boot and recovery controller
 still has to hold Android off across resets. A torn primary block can still
 make GPT unreadable to early firmware. Cold Fastboot entry and data-preserving
 factory recovery remain unverified. The split is unapplied.
+
+## Primary-header pilot
+
+`SHIBA_UFS_GPT_PRIMARY_HEADER_PILOT` is a default-off option under the
+header-first grant. It permits one write step at native LUN 0 LBA 1. The
+`widen-primary` worker verifies both original spans twice, writes the
+widened 4 KiB primary header, issues a checked whole-LUN flush, and reads
+both complete spans back. It checks the exact widened primary header, the
+original entries and the exact factory backup. The eight commands
+include six reads. The kernel retains the four-admission ceilings for the
+write and flush, including redispatch.
+
+The `ufs-gpt-primary-header-pilot-worker` package uses the dedicated
+`7.3.0-rc7-shiba-gpt-primary-header-pilot1` release and expects the four
+archive spans under `/run/shiba-gpt-primary-header-pilot`. Bind all four
+archive digests at build time. The pilot config disables loop devices to
+match the worker's UFS-only block inventory. The existing rollback worker
+accepts this exact widened primary with the factory backup and can restore
+the original pair under its separate grant.
+
+Build `gpt-primary-header-pilot-check`, `kernel-gpt-primary-header-pilot-objects`
+and `kernel-gpt-primary-header-pilot` for the model, native objects and
+pilot Image. On-device qualification still needs a separately authorized
+trial with recoverable test data, independent readback and the rollback
+image available before the first write.

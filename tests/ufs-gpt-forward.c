@@ -13,9 +13,15 @@ static const struct {
     uint64_t lba;
     unsigned int offset;
 } writes[] = {
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+    {1, 4096},
+#else
     {62436351, PAIR_BYTES - 4096}, {1, 4096},
     {62436348, GPT_PRIMARY_BYTES + 4096}, {3, 12288},
+#endif
 };
+
+enum { STEPS = sizeof(writes) / sizeof(writes[0]), COMMANDS = 4 + 4 * STEPS };
 
 struct model {
     unsigned char live[PAIR_BYTES];
@@ -60,7 +66,7 @@ static int submit(void *context, const char *phase, const unsigned char *cdb,
     uint64_t lba = 0;
 
     (void)phase;
-    assert(!m->stopped && !m->closes && ++m->calls <= 20);
+    assert(!m->stopped && !m->closes && ++m->calls <= COMMANDS);
     if (direction != SG_DXFER_FROM_DEV &&
         !shiba_ufs_gpt_command_allowed(&m->policy, cdb, length,
                 direction == SG_DXFER_TO_DEV ? DMA_TO_DEVICE : DMA_NONE,
@@ -78,7 +84,7 @@ static int submit(void *context, const char *phase, const unsigned char *cdb,
             lba = lba * 256 + cdb[i];
         if (cdb[0] == 0x8a) {
             assert(m->calls == 5 + 4 * m->writes && direction == SG_DXFER_TO_DEV &&
-                   m->writes < 4 && bytes == 4096 && lba == writes[m->writes].lba);
+                   m->writes < STEPS && bytes == 4096 && lba == writes[m->writes].lba);
             const unsigned int step = m->writes++;
             const unsigned int offset = writes[step].offset;
             const unsigned int partial = step < 2 ? 83 : 235;
@@ -127,8 +133,43 @@ static struct gpt_result run(struct model *m, const struct gpt_repair_archive *t
     return r;
 }
 
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+static void primary_header_policy(void)
+{
+    static const uint64_t other_blocks[] = {0, 2, 3, 62436348, 62436351};
+    struct shiba_ufs_gpt_state state = {0};
+    unsigned char write[16] = {WRITE_16}, flush[10] = {SYNCHRONIZE_CACHE};
+
+    write[13] = 1;
+    assert(shiba_ufs_gpt_arm_state(&state));
+    assert(!shiba_ufs_gpt_command_allowed(&state, flush, 10, DMA_NONE, 0, 4096, 0, true, true));
+    for (unsigned int i = 0; i < sizeof(other_blocks) / sizeof(other_blocks[0]); i++) {
+        for (unsigned int j = 0; j < 8; j++)
+            write[9 - j] = (unsigned char)(other_blocks[i] >> (j * 8));
+        if (shiba_ufs_gpt_command_allowed(&state, write, 16, DMA_TO_DEVICE, 0, 4096, 4096, true, true)) {
+            fprintf(stderr, "Primary-header policy admitted another LBA\n");
+            abort();
+        }
+    }
+    memset(write + 2, 0, 8);
+    write[9] = 1;
+    for (unsigned int retry = 0; retry < 4; retry++)
+        assert(shiba_ufs_gpt_command_allowed(&state, write, 16, DMA_TO_DEVICE, 0, 4096, 4096, true, true));
+    assert(!shiba_ufs_gpt_command_allowed(&state, write, 16, DMA_TO_DEVICE, 0, 4096, 4096, true, true));
+    for (unsigned int retry = 0; retry < 4; retry++)
+        assert(shiba_ufs_gpt_command_allowed(&state, flush, 10, DMA_NONE, 0, 4096, 0, true, true));
+    assert(!shiba_ufs_gpt_command_allowed(&state, flush, 10, DMA_NONE, 0, 4096, 0, true, true));
+    assert(!shiba_ufs_gpt_command_allowed(&state, write, 16, DMA_TO_DEVICE, 0, 4096, 4096, true, true));
+    shiba_ufs_gpt_close_state(&state);
+    assert(!shiba_ufs_gpt_arm_state(&state));
+}
+#endif
+
 int main(void)
 {
+#ifdef GPT_FORWARD_PRIMARY_HEADER_PILOT
+    primary_header_policy();
+#endif
     assert(fread(original, 1, PAIR_BYTES, stdin) == PAIR_BYTES);
     assert(fread(proposed, 1, PAIR_BYTES, stdin) == PAIR_BYTES);
     assert(fread(different_crc, 1, PAIR_BYTES, stdin) == PAIR_BYTES && getchar() == EOF && !ferror(stdin));
@@ -139,12 +180,17 @@ int main(void)
     struct gpt_result r = run(&m, &proposed_archive);
     if (!r.accepted)
         fprintf(stderr, "Expected header-first transaction, stopped at %s\n", r.gate);
-    assert(r.accepted && r.completed_steps == 4 && r.final_matches &&
+    assert(r.accepted && r.completed_steps == STEPS && r.final_matches &&
            r.grant_closed && !r.needs_recovery);
-    assert(m.calls == 20 && m.reads == 12 && m.writes == 4 && m.flushes == 4 && m.arms == 1);
-    assert(!memcmp(m.live, proposed, PAIR_BYTES));
+    assert(m.calls == COMMANDS && m.reads == 4 + 2 * STEPS &&
+           m.writes == STEPS && m.flushes == STEPS && m.arms == 1);
+    unsigned char expected[PAIR_BYTES];
+    memcpy(expected, original, sizeof(expected));
+    for (unsigned int i = 0; i < STEPS; i++)
+        memcpy(expected + writes[i].offset, proposed + writes[i].offset, GPT_BLOCK_BYTES);
+    assert(!memcmp(m.live, expected, sizeof(expected)));
 
-    for (unsigned int i = 1; i <= 20; i++) {
+    for (unsigned int i = 1; i <= COMMANDS; i++) {
         m = (struct model){.fail_at = i};
         r = run(&m, &proposed_archive);
         assert(!r.accepted && m.calls == i && r.needs_recovery == (m.writes != 0));
@@ -181,6 +227,7 @@ int main(void)
     r = run(&m, &wrong_hash);
     assert(!r.accepted && !m.calls && !m.arms && !m.preflights);
 
-    puts("{\"passed\":true,\"completed_steps\":4,\"commands\":20,\"fault_cases\":58}");
+    printf("{\"passed\":true,\"completed_steps\":%u,\"commands\":%u,\"fault_cases\":%u}\n",
+           (unsigned)STEPS, (unsigned)COMMANDS, 2U * COMMANDS + 4U + 2U * STEPS + 6U);
     return 0;
 }

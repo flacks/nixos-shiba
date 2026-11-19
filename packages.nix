@@ -126,18 +126,39 @@ let
     '';
   });
   gptRepairKernelObjects = gptPolicyKernelObjects gptRepairKernelConfig "shiba-gpt-repair-kernel-objects";
-  gptHeaderFirstConfigFile = builtins.toFile "shiba-gpt-header-first.config" (
+  gptHeaderFirstConfig = (
     builtins.replaceStrings [ ''CONFIG_LOCALVERSION="-shiba-gpt-original1"'' ]
       [ ''CONFIG_LOCALVERSION="-shiba-gpt-header-first1"'' ]
       (builtins.readFile ./pkgs/kernel-gpt/config)
     + "\nCONFIG_SHIBA_UFS_GPT_HEADER_FIRST=y\n"
   );
+  gptHeaderFirstConfigFile = builtins.toFile "shiba-gpt-header-first.config" gptHeaderFirstConfig;
   gptHeaderFirstKernelConfig =
     (watchdogKernelFrom inputs.linux-shiba-gpt-header-first gptHeaderFirstConfigFile true).overrideAttrs (old: {
       postConfigure = (old.postConfigure or "") + ''
         python3 ${./pkgs/kernel-gpt/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} .config --header-first
       '';
     });
+  gptPrimaryHeaderPilotConfigFile = builtins.toFile "shiba-gpt-primary-header-pilot.config" (
+    builtins.replaceStrings
+      [ ''CONFIG_LOCALVERSION="-shiba-gpt-header-first1"'' "CONFIG_BLK_DEV_LOOP=y\nCONFIG_BLK_DEV_LOOP_MIN_COUNT=2" ]
+      [ ''CONFIG_LOCALVERSION="-shiba-gpt-primary-header-pilot1"'' "# CONFIG_BLK_DEV_LOOP is not set" ]
+      gptHeaderFirstConfig
+    + "\nCONFIG_SHIBA_UFS_GPT_PRIMARY_HEADER_PILOT=y\n"
+  );
+  gptPrimaryHeaderPilotKernel = configOnly:
+    (watchdogKernelFrom inputs.linux-shiba-gpt-primary-header-pilot gptPrimaryHeaderPilotConfigFile configOnly)
+      .overrideAttrs (old: {
+        pname = if configOnly then "shiba-gpt-primary-header-pilot-config" else "shiba-gpt-primary-header-pilot-kernel";
+        postConfigure = (old.postConfigure or "") + ''
+          python3 ${./pkgs/kernel-gpt/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} \
+            .config --header-first --primary-header-pilot
+        '';
+        makeFlags = (old.makeFlags or [ ]) ++ pkgs.lib.optionals (!configOnly) [
+          "CFLAGS_sd.o=-Werror"
+          "CFLAGS_ufshcd.o=-Werror"
+        ];
+      });
   gptRollbackConfigFile = builtins.toFile "shiba-gpt-rollback.config" (
     builtins.replaceStrings
       [ ''CONFIG_LOCALVERSION="-shiba-gpt-repair1"'' "CONFIG_BLK_DEV_LOOP=y\nCONFIG_BLK_DEV_LOOP_MIN_COUNT=2" ]
@@ -307,12 +328,21 @@ in {
   gpt-header-first-check = pkgs.callPackage ./pkgs/gpt-header-first-check {
     kernelSrc = inputs.linux-shiba-gpt-header-first;
   };
+  gpt-primary-header-pilot-check = pkgs.callPackage ./pkgs/gpt-header-first-check {
+    kernelSrc = inputs.linux-shiba-gpt-primary-header-pilot;
+    primaryHeaderPilot = true;
+  };
   ufs-gpt-rollback-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
     kernelSrc = inputs.linux-shiba-gpt-rollback;
   };
   ufs-gpt-forward-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
     kernelSrc = inputs.linux-shiba-gpt-header-first;
     headerFirst = true;
+  };
+  ufs-gpt-primary-header-pilot-worker = pkgs.callPackage ./pkgs/ufs-gpt-rollback-worker {
+    kernelSrc = inputs.linux-shiba-gpt-primary-header-pilot;
+    headerFirst = true;
+    primaryHeaderPilot = true;
   };
   gpt-repair-policy-check = pkgs.callPackage ./pkgs/gpt-repair-policy-check {
     kernelSrc = inputs.linux-shiba-gpt-repair;
@@ -362,6 +392,9 @@ in {
   kernel-gpt-repair-objects = gptRepairKernelObjects;
   kernel-gpt-header-first-objects =
     gptPolicyKernelObjects gptHeaderFirstKernelConfig "shiba-gpt-header-first-kernel-objects";
+  kernel-gpt-primary-header-pilot-objects =
+    gptPolicyKernelObjects (gptPrimaryHeaderPilotKernel true) "shiba-gpt-primary-header-pilot-kernel-objects";
+  kernel-gpt-primary-header-pilot = gptPrimaryHeaderPilotKernel false;
   kernel-gpt-rollback-objects = gptPolicyKernelObjects (gptRollbackKernelFrom true) "shiba-gpt-rollback-kernel-objects";
   kernel-gpt-rollback = gptRollbackKernelFrom false;
   kernel-bootloader-config = bootloaderKernelConfig;
