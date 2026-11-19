@@ -43,7 +43,7 @@ static const struct gpt_rollback_extent gpt_rollback_extents[] = {
 
 enum gpt_rollback_copy {
 	GPT_ROLLBACK_UNKNOWN, GPT_ROLLBACK_ORIGINAL, GPT_ROLLBACK_PROPOSED,
-	GPT_ROLLBACK_INTERRUPTED,
+	GPT_ROLLBACK_INTERRUPTED, GPT_ROLLBACK_WIDENED_ORIGINAL,
 };
 
 static inline int gpt_rollback_authenticate(const struct gpt_repair_archive *archive,
@@ -146,11 +146,23 @@ static inline enum gpt_rollback_copy gpt_rollback_classify(
 		const unsigned char *old, const unsigned char *expanded)
 {
 	static const unsigned char zero_block[GPT_BLOCK_BYTES];
+	const unsigned int header_end = span->header + GPT_BLOCK_BYTES;
+	const unsigned char *old_entries = old + span->table - GPT_BLOCK_BYTES;
+	const unsigned char *new_header = expanded + span->header;
 
 	if (!memcmp(live, old, span->size))
 		return GPT_ROLLBACK_ORIGINAL;
 	if (!memcmp(live, expanded, span->size))
 		return GPT_ROLLBACK_PROPOSED;
+	/* The writable table block is the second of the four entry-array
+	 * blocks. The exact padded original can be a survivor only when
+	 * the authenticated expanded header also covers its CRC.
+	 */
+	if (!memcmp(live + span->header, new_header, GPT_BLOCK_BYTES) &&
+	    !memcmp(live, old, span->header) &&
+	    !memcmp(live + header_end, old + header_end, span->size - header_end) &&
+	    gpt_repair_crc32(old_entries, GPT_REPAIR_TABLE_BYTES) == gpt_repair_le(new_header + 88, 4))
+		return GPT_ROLLBACK_WIDENED_ORIGINAL;
 	for (unsigned int offset = 0; offset < span->size; offset += GPT_BLOCK_BYTES) {
 		if (offset == span->table || offset == span->header) {
 			if (!gpt_rollback_splice(live + offset, old + offset, expanded + offset) &&
@@ -170,9 +182,11 @@ static inline enum gpt_repair_role gpt_rollback_victim(enum gpt_rollback_copy pr
 		return 0;
 	if (primary == GPT_ROLLBACK_ORIGINAL)
 		return GPT_REPAIR_BACKUP;
-	if (backup == GPT_ROLLBACK_ORIGINAL || backup == GPT_ROLLBACK_PROPOSED)
+	if (backup == GPT_ROLLBACK_ORIGINAL || backup == GPT_ROLLBACK_PROPOSED ||
+	    backup == GPT_ROLLBACK_WIDENED_ORIGINAL)
 		return GPT_REPAIR_PRIMARY;
-	return primary == GPT_ROLLBACK_PROPOSED ? GPT_REPAIR_BACKUP : 0;
+	return primary == GPT_ROLLBACK_PROPOSED || primary == GPT_ROLLBACK_WIDENED_ORIGINAL ?
+	       GPT_REPAIR_BACKUP : 0;
 }
 
 static inline void gpt_rollback_transaction(const struct gpt_repair_transport *t,

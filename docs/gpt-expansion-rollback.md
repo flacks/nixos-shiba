@@ -24,16 +24,25 @@ reads both live copies twice and compares complete spans. A changed copy may
 match a saved proposal or have supported damage in the two affected blocks.
 A supported torn block can carry one run of proposed bytes or zero bytes at
 positions changed from the original. Other bytes must match the authenticated
-original. At least one complete original or proposed copy must survive.
+original.
+
+The header-first proposal has an additional valid state. Its expanded header
+can cover the padded original entries before the resized table block is
+written. The worker recognizes this survivor only if the complete header
+block equals the authenticated proposal, every other byte equals the
+authenticated original, and the header's table CRC matches those padded
+entries. A CRC match alone cannot identify the copy. Rollback requires at
+least one exact original, widened original or proposed copy.
 
 ## One selected copy per boot
 
 The explicit `primary` or `backup` role must match the selected victim. If
 both originals are already intact, the worker can verify the pair with reads
 alone. With an original primary and a dirty backup, the worker restores the
-backup. With only a known resized backup, it restores the primary first. A
-second fresh, attended RAM boot can restore the companion copy after review of
-the first result.
+backup. If the primary needs restoration and the backup is a known survivor,
+the worker restores the primary first. If only a widened or resized primary
+survives, it restores the backup first. A second fresh, attended RAM boot can
+restore the companion copy after review of the first result.
 
 The default-off rollback kernel profile uses the existing global one-use
 latch and exposes `shiba_gpt_rollback` on the exact read-only control disk.
@@ -85,7 +94,7 @@ read commands capture both GPT spans and the complete `boot_a` and `boot_b`
 partitions twice per boot. Verify that each pair agrees and that the GPT maps to
 the live layout before returning to Android. Keep the copies private.
 
-The host fixture covers the forward-write checkpoints, partial block writes,
+The host fixture covers both forward write orders, partial block writes,
 an interrupted rollback, wrong roles, missing survivors, drift between reads
 and command, cancellation and close failures. Kernel policy models exercise
 the exact admission predicates. Native checks build the worker and the

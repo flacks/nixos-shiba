@@ -200,7 +200,7 @@ static void accepted_pass(unsigned char *live, enum gpt_repair_role role, int no
            model.flushes == model.writes && model.arms == !no_op);
 }
 
-static void final_pair(const unsigned char *state)
+static void final_pair(const unsigned char *state, enum gpt_repair_role first)
 {
     unsigned char live[PAIR_BYTES];
     memcpy(live, state, sizeof(live));
@@ -208,6 +208,7 @@ static void final_pair(const unsigned char *state)
         accepted_pass(live, GPT_REPAIR_PRIMARY, 1);
         return;
     }
+    accepted_pass(live, first, 0);
     if (memcmp(live, original, GPT_PRIMARY_BYTES))
         accepted_pass(live, GPT_REPAIR_PRIMARY, 0);
     if (memcmp(live + GPT_PRIMARY_BYTES, original + GPT_PRIMARY_BYTES, GPT_BACKUP_BYTES))
@@ -215,15 +216,31 @@ static void final_pair(const unsigned char *state)
     assert(!memcmp(live, original, PAIR_BYTES));
 }
 
-static unsigned interruption_matrix(void)
+static unsigned interruption_matrix(int widen_first)
 {
+    struct forward_write {
+        size_t offset;
+        enum gpt_repair_role torn_victim, complete_victim;
+    };
+    static const struct forward_write table_first[] = {
+        {GPT_PRIMARY_BYTES + 4096, GPT_REPAIR_BACKUP, GPT_REPAIR_BACKUP},
+        {PAIR_BYTES - 4096, GPT_REPAIR_BACKUP, GPT_REPAIR_BACKUP},
+        {12288, GPT_REPAIR_PRIMARY, GPT_REPAIR_PRIMARY},
+        {4096, GPT_REPAIR_PRIMARY, GPT_REPAIR_PRIMARY},
+    };
+    static const struct forward_write header_first[] = {
+        {PAIR_BYTES - 4096, GPT_REPAIR_BACKUP, GPT_REPAIR_BACKUP},
+        {4096, GPT_REPAIR_PRIMARY, GPT_REPAIR_PRIMARY},
+        {GPT_PRIMARY_BYTES + 4096, GPT_REPAIR_BACKUP, GPT_REPAIR_PRIMARY},
+        {12288, GPT_REPAIR_PRIMARY, GPT_REPAIR_PRIMARY},
+    };
+    const struct forward_write *sequence = widen_first ? header_first : table_first;
     unsigned char checkpoint[PAIR_BYTES], interrupted[PAIR_BYTES];
     unsigned cases = 1;
-    static const size_t forward[] = {GPT_PRIMARY_BYTES + 4096, PAIR_BYTES - 4096, 12288, 4096};
     memcpy(checkpoint, original, PAIR_BYTES);
-    final_pair(checkpoint);
+    final_pair(checkpoint, GPT_REPAIR_PRIMARY);
     for (unsigned write = 0; write < 4; write++) {
-        size_t offset = forward[write];
+        size_t offset = sequence[write].offset;
         for (unsigned split = 1; split < 4096; split++) {
             if (original[offset + split - 1] == proposed[offset + split - 1])
                 continue;
@@ -234,16 +251,16 @@ static unsigned interruption_matrix(void)
                 if (!memcmp(interrupted + offset, original + offset, 4096) ||
                     !memcmp(interrupted + offset, proposed + offset, 4096))
                     continue;
-                final_pair(interrupted);
+                final_pair(interrupted, sequence[write].torn_victim);
                 cases++;
             }
         }
         memcpy(interrupted, checkpoint, PAIR_BYTES);
         memset(interrupted + offset, 0, 4096);
-        final_pair(interrupted);
+        final_pair(interrupted, sequence[write].torn_victim);
         cases++;
         memcpy(checkpoint + offset, proposed + offset, 4096);
-        final_pair(checkpoint);
+        final_pair(checkpoint, sequence[write].complete_victim);
         cases++;
     }
     return cases;
@@ -312,7 +329,7 @@ static void refusal_and_retirement(void)
     assert(!result.io.accepted && !unknown_header.arms);
 }
 
-static void interrupted_restore(void)
+static void interrupted_restore(int widen_first)
 {
     unsigned char live[PAIR_BYTES];
     const unsigned failures[] = {5, 9};
@@ -322,26 +339,39 @@ static void interrupted_restore(void)
         struct gpt_rollback_result result = run(&model, &proposed_archive);
         assert(!result.io.accepted && result.io.grant_closed && model.calls == failures[i]);
         assert(memcmp(live, original, GPT_PRIMARY_BYTES) && memcmp(live, proposed, GPT_PRIMARY_BYTES));
-        final_pair(live);
+        final_pair(live, GPT_REPAIR_PRIMARY);
     }
     first_failure_state(live);
     memset(live + PAIR_BYTES - 4096, 0, 4096);
     struct model no_survivor = {.live = live, .role = GPT_REPAIR_PRIMARY};
     struct gpt_rollback_result result = run(&no_survivor, &proposed_archive);
     assert(!result.io.accepted && !no_survivor.arms && no_survivor.calls == 4);
+
+    if (!widen_first) {
+        /* These widened headers have the proposed CRC, which does not
+         * match the padded original entries. Neither copy is valid. */
+        memcpy(live, original, PAIR_BYTES);
+        memcpy(live + 4096, proposed + 4096, 4096);
+        memcpy(live + PAIR_BYTES - 4096, proposed + PAIR_BYTES - 4096, 4096);
+        struct model wrong_crc = {.live = live, .role = GPT_REPAIR_PRIMARY};
+        result = run(&wrong_crc, &proposed_archive);
+        assert(!result.io.accepted && !wrong_crc.arms && wrong_crc.calls == 4);
+    }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const int widen_first = argc == 2 && !strcmp(argv[1], "--widen-first");
+    assert(argc == 1 || widen_first);
     assert(fread(original, 1, PAIR_BYTES, stdin) == PAIR_BYTES);
     assert(fread(proposed, 1, PAIR_BYTES, stdin) == PAIR_BYTES && getchar() == EOF && !ferror(stdin));
     original_archive = make_archive(original);
     proposed_archive = make_archive(proposed);
     unsigned char live[PAIR_BYTES];
     first_failure_state(live);
-    final_pair(live);
-    unsigned cases = interruption_matrix();
+    final_pair(live, GPT_REPAIR_PRIMARY);
+    unsigned cases = interruption_matrix(widen_first);
     refusal_and_retirement();
-    interrupted_restore();
+    interrupted_restore(widen_first);
     printf("{\"interruption_states\":%u,\"passed\":true}\n", cases);
 }

@@ -14,21 +14,27 @@ ROOT = Path(__file__).resolve().parents[1]
 BLOCK_BYTES = 4096
 
 
-def fixture():
+def fixture(*, widen_first=False):
     primary, backup = runpy.run_path(str(ROOT / "tests/gpt-repair-fixtures.py"))["base_pair"]()
     table = bytearray(primary[8192:])
+    original_crc = zlib.crc32(table)
+    # This synthetic root GUID gives the widened and resized tables the same CRC.
+    root_id = ("aaaaaaaa-bbbb-4ccc-8ddd-eeeed1baeec4" if widen_first else
+               "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
     struct.pack_into("<Q", table, 33 * 128 + 40, 10838501)
     table[34 * 128:35 * 128] = struct.pack(
         "<16s16sQQQ72s", uuid.UUID("ca7d7ccb-63ed-4c53-861c-1742536059cc").bytes_le,
-        uuid.UUID("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").bytes_le, 10838528, 62436346,
+        uuid.UUID(root_id).bytes_le, 10838528, 62436346,
         0, "nixos-root".encode("utf-16-le"),
     )
+    table_crc = zlib.crc32(table)
+    assert (table_crc == original_crc) == widen_first
     expanded = []
     for copy, header, start in ((primary, 4096, 8192), (backup, 16384, 0)):
         image = bytearray(copy)
         image[start:start + len(table)] = table
         struct.pack_into("<I", image, header + 80, 128)
-        struct.pack_into("<I", image, header + 88, zlib.crc32(table))
+        struct.pack_into("<I", image, header + 88, table_crc)
         struct.pack_into("<I", image, header + 16, 0)
         struct.pack_into("<I", image, header + 16, zlib.crc32(image[header:header + 92]))
         expanded.append(bytes(image))
@@ -63,9 +69,10 @@ def compile_model(output, openssl_dev, openssl_lib, *, legacy=False, kernel=None
                     "-o", str(output)], check=True, timeout=60)
 
 
-def run_model(binary, snapshots):
+def run_model(binary, snapshots, *, widen_first=False):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    return subprocess.run([str(binary)], input=snapshots, capture_output=True, timeout=60)
+    command = [str(binary), "--widen-first"] if widen_first else [str(binary)]
+    return subprocess.run(command, input=snapshots, capture_output=True, timeout=60)
 
 
 def main():
@@ -81,15 +88,21 @@ def main():
         compile_model(binary, args.openssl_dev, args.openssl_lib,
                       legacy=args.legacy_red, kernel=args.kernel)
         result = run_model(binary, fixture())
+        widened = None if args.legacy_red else run_model(
+            binary, fixture(widen_first=True), widen_first=True,
+        )
     record = {"legacy_control": args.legacy_red, "actual_kernel_admissions": args.kernel is not None,
               "returncode": result.returncode,
               "stdout": result.stdout.decode(), "stderr": result.stderr.decode()}
+    if widened is not None:
+        record["widen_first"] = {"returncode": widened.returncode,
+                                 "stdout": widened.stdout.decode(), "stderr": widened.stderr.decode()}
     if args.evidence:
         with args.evidence.open("x") as stream:
             json.dump(record, stream, indent=2)
             stream.write("\n")
     print(json.dumps(record))
-    return 0 if result.returncode == 0 else 1
+    return 0 if result.returncode == 0 and (widened is None or widened.returncode == 0) else 1
 
 
 if __name__ == "__main__":
