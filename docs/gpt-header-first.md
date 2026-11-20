@@ -56,12 +56,18 @@ process status, full readback and confirmed cleanup. Every result retains
 Android boot quarantine.
 
 The Nix outputs `gpt-header-first-check` and `kernel-gpt-header-first-objects`
-run the RAM model and compile the native kernel objects. The adapter also
-runs through a RAM-backed syscall model. These checks exercise the userspace
-and kernel admission contracts. An attended boot and recovery controller
-still has to hold Android off across resets. A torn primary block can still
-make GPT unreadable to early firmware. Cold Fastboot entry and data-preserving
-factory recovery remain unverified. The split is unapplied.
+run the RAM model and compile the native kernel objects.
+`kernel-gpt-header-first` builds the full ARM64 Image with loop devices
+disabled for the worker's UFS-only inventory check. The adapter also runs
+through a RAM-backed syscall model.
+
+Use raw GPT spans for readback in the writer boot. The kernel still exposes
+the original partition map until a fresh boot. Verify the new map from
+Fastboot and a fresh RAM boot before making another storage change. An
+attended boot and recovery controller must keep Android off across resets.
+Stage 115 verified cold Fastboot and the signed factory restore after a
+one-bit primary CRC fault with the original backup and extents. The full
+resized layout still needs a hardware rehearsal.
 
 ## Primary-header pilot
 
@@ -111,5 +117,5 @@ exercises the core against the existing kernel policy.
 
 Physical use requires an attended cold Fastboot and factory-restore procedure.
 Release Android after a fresh RAM boot verifies both original GPT spans and
-the calibration digests. The current rescue image depends on a restored LUN 0
-map. Cold reachability and the 32 GiB split remain open.
+the calibration digests. The stage 115 rescue image booted after the factory
+restore registered LUN 0 again. The 32 GiB split remains open.

@@ -133,10 +133,24 @@ let
     + "\nCONFIG_SHIBA_UFS_GPT_HEADER_FIRST=y\n"
   );
   gptHeaderFirstConfigFile = builtins.toFile "shiba-gpt-header-first.config" gptHeaderFirstConfig;
-  gptHeaderFirstKernelConfig =
-    (watchdogKernelFrom inputs.linux-shiba-gpt-header-first gptHeaderFirstConfigFile true).overrideAttrs (old: {
+  gptHeaderFirstImageConfigFile = builtins.toFile "shiba-gpt-header-first-image.config" (
+    builtins.replaceStrings [ "CONFIG_BLK_DEV_LOOP=y\nCONFIG_BLK_DEV_LOOP_MIN_COUNT=2" ]
+      [ "# CONFIG_BLK_DEV_LOOP is not set" ] gptHeaderFirstConfig
+  );
+  gptHeaderFirstKernelFrom = configOnly:
+    let
+      configFile = if configOnly then gptHeaderFirstConfigFile else gptHeaderFirstImageConfigFile;
+    in
+    (watchdogKernelFrom inputs.linux-shiba-gpt-header-first configFile configOnly).overrideAttrs (old: {
+      pname = if configOnly then old.pname else "shiba-gpt-header-first-kernel";
+      makeFlags = (old.makeFlags or [ ]) ++ pkgs.lib.optionals (!configOnly) [
+        "CFLAGS_sd.o=-Werror"
+        "CFLAGS_ufshcd.o=-Werror"
+      ];
       postConfigure = (old.postConfigure or "") + ''
         python3 ${./pkgs/kernel-gpt/verify-profile.py} ${./pkgs/kernel/verify-ufs-profile.py} .config --header-first
+      '' + pkgs.lib.optionalString (!configOnly) ''
+        grep -Fx '# CONFIG_BLK_DEV_LOOP is not set' .config
       '';
     });
   gptPrimaryHeaderPilotConfigFile = builtins.toFile "shiba-gpt-primary-header-pilot.config" (
@@ -402,7 +416,8 @@ in {
   kernel-gpt-repair-config = gptRepairKernelConfig;
   kernel-gpt-repair-objects = gptRepairKernelObjects;
   kernel-gpt-header-first-objects =
-    gptPolicyKernelObjects gptHeaderFirstKernelConfig "shiba-gpt-header-first-kernel-objects";
+    gptPolicyKernelObjects (gptHeaderFirstKernelFrom true) "shiba-gpt-header-first-kernel-objects";
+  kernel-gpt-header-first = gptHeaderFirstKernelFrom false;
   kernel-gpt-primary-header-pilot-objects =
     gptPolicyKernelObjects (gptPrimaryHeaderPilotKernel true) "shiba-gpt-primary-header-pilot-kernel-objects";
   kernel-gpt-primary-header-pilot = gptPrimaryHeaderPilotKernel false;
