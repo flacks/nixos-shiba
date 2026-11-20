@@ -11,6 +11,7 @@ import re
 import secrets
 import select
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -157,6 +158,53 @@ def verify_extent(device, backing, size):
     assert int((location / "sizelimit").read_text()) == size
 
 
+def verify_gpt_partition_probe(workspace):
+    def require_block_node(device, sysfs):
+        info = device.lstat()
+        assert stat.S_ISBLK(info.st_mode)
+        device_number = f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+        assert (sysfs / "dev").read_text().strip() == device_number
+
+    backing = workspace / "signature-gpt.raw"
+    with backing.open("xb") as stream:
+        stream.truncate(64 * 1024**2)
+    run("sfdisk", "--sector-size", str(BLOCK), backing,
+        input=b'label: gpt\nunit: sectors\n\nstart=256, size=8192, type=linux, name="nixos-root"\n')
+    disk = Path(run("losetup", "--find", "--show", "--nooverlap", "--partscan",
+                    "--sector-size", str(BLOCK), backing).stdout.decode().strip())
+    assert re.fullmatch(r"/dev/loop[0-9]+", str(disk))
+    sysfs = Path("/sys/class/block") / disk.name
+    loop_backing = sysfs / "loop/backing_file"
+    try:
+        assert Path(loop_backing.read_text().strip()).resolve() == backing
+        partition = disk.with_name(disk.name + "p1")
+        deadline = CLOCK() + 5
+        while not partition.is_block_device() and CLOCK() < deadline:
+            time.sleep(0.1)
+        child = (Path("/sys/class/block") / partition.name).resolve(strict=True)
+        assert partition.is_block_device() and child.parent == sysfs.resolve(strict=True)
+        assert (child / "start").read_text().strip() == "2048"
+        assert (child / "size").read_text().strip() == "65536"
+
+        details = run("blkid", "-p", "-o", "export", partition).stdout.splitlines()
+        assert b"PART_ENTRY_NAME=nixos-root" in details
+        assert not any(line.startswith((b"TYPE=", b"PTTYPE=")) for line in details)
+        command = ["sh", "-eu", "-c", '. "$1"; check_storage_signatures', "fixture", SOURCE]
+        environment = {**os.environ, "target": str(partition), "probe_command": "blkid"}
+        empty = subprocess.run(command, env=environment, capture_output=True, timeout=10)
+        assert empty.returncode == 0, empty.stderr.decode(errors="replace")
+
+        require_block_node(partition, child)
+        run("mkfs.ext4", "-q", "-b", str(BLOCK), partition)
+        populated = subprocess.run(command, env=environment, capture_output=True, timeout=10)
+        assert populated.returncode != 0
+        assert b"recognized storage signature" in populated.stderr
+    finally:
+        assert Path(loop_backing.read_text().strip()).resolve() == backing
+        require_block_node(disk, sysfs)
+        run("losetup", "--detach", disk)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=Path)
@@ -167,7 +215,9 @@ def main():
     assert os.getuid() == 0, "The private loop and device-mapper fixture needs root"
     assert (args.seed is None) == (args.seed_sha256 is None) == (args.generation is None)
     with tempfile.TemporaryDirectory(prefix="shiba-root-install-loop-", dir="/var/tmp") as directory:
-        print(json.dumps(populated_extent(args, Path(directory)), sort_keys=True))
+        workspace = Path(directory)
+        verify_gpt_partition_probe(workspace)
+        print(json.dumps(populated_extent(args, workspace), sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -99,7 +99,8 @@ filesystem_bytes() (
 )
 
 check_storage_signatures() {
-    if "$probe_command" -p -o export "$target" >/dev/null; then
+    # Ignore the parent GPT entry when probing signatures on the partition.
+    if "$probe_command" -p -D -o export "$target" >/dev/null; then
         fail 'The root partition already has a recognized storage signature'
     else
         [ "$?" -eq 2 ] || fail 'Could not exclude an existing storage signature'
