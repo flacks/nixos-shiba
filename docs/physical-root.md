@@ -71,3 +71,50 @@ durability or changed-layout Android update compatibility. A reviewed backup,
 4 KiB GPT writer/restore procedure, deliberate Android userdata recreation and
 fresh hardware approval remain prerequisites for provisioning. The intended
 32 GiB Android / approximately 196.83 GiB encrypted Linux split is not applied.
+
+## Temporary installer
+
+Build a second RAM boot image from the physical-root profile by passing
+`profiles/physical-root-installer.nix` as its additional configuration. Supply
+`seedBytes` and `seedSha256` from the sealed seed receipt. The installer puts
+the staged image in a 3 GiB `/run` tmpfs and uses the same kernel and reviewed
+GPT fingerprint. The normal physical-root boot image uses its existing
+authenticated unlock and handoff.
+
+Prepare the seed on the host with `tools/shiba-prepare-physical-root-seed.py`.
+It takes the read-only legacy ext4 image, a new destination and the original
+SHA256. The legacy `make_ext4fs` seed was clean at its original size, but its
+reserved inode 7 length fell below the rebuilt block map after expanding to
+51,593,723 blocks. The helper sets the length used by e2fsprogs for a new
+resize inode. It checks both images with read-only `e2fsck` and allows changes
+only in the low and high size words of inode 7. The stage 119 seed changed
+four bytes. [e2fsprogs resize inode initialization](https://github.com/tytso/e2fsprogs/blob/v1.47.4/lib/ext2fs/res_gdt.c)
+
+Verify both GPT copies and the partition map after GrapheneOS recreates
+userdata and finishes setup. Derive a new binding if boot attributes changed.
+After hardware approval and a fresh UART-pinned SSH identity, send the sealed
+seed to `/bin/shiba-root-install receive` over SSH without a PTY. The command
+requires the PID 1 layout receipt and live write grant. It admits one upload
+per boot and publishes the file only when the exact size and SHA256 match.
+
+Run `/bin/shiba-root-install install` through the authenticated SSH terminal.
+Cryptsetup prompts for a private passphrase and confirmation, then prompts
+again to open the new LUKS2 container. The helper refuses recognized filesystem
+signatures and partial primary or secondary LUKS headers. It writes only
+through the temporary mapping backed by `sda35`, using 4 KiB LUKS2 sectors and
+a 16 MiB data offset. The mapper is distinct from the normal boot mapper so
+Mobile stage 1 keeps waiting while installation is in progress.
+
+The installer syncs and directly reads back the exact ext4 seed before any
+expansion. It checks ext4 before growth and checks it again at the mapped
+capacity of 211,327,889,408 bytes. It closes the mapper before reporting
+success. A failed attempt keeps the one-use marker and leaves any header for
+inspection. After a successful install, boot the ordinary physical-root
+image from RAM, unlock it over SSH and verify the installed generation,
+USB networking and watchdog handoff.
+
+The host loop test uses the same shell transaction with real cryptsetup,
+device-mapper and e2fsprogs. The full-size run reopened the normalized seed
+read-only and verified the generation and canaries outside the test extent.
+The first physical run must still verify UFS behavior and the subsequent
+Mobile NixOS boot.
