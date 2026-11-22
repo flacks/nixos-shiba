@@ -1,27 +1,27 @@
 # Shiba Mobile NixOS
 
-Pixel 8 / Zuma driver bring-up. Kernel source stays in private `jean/linux-shiba`;
-this repo owns its Nix build, board integration and working notes. The parallel
-OnePlus 8 port stays in `nixos-instantnoodle`.
+This repo owns the Pixel 8 / Zuma Nix build, board integration and working
+notes. Kernel source lives in private `jean/linux-shiba`.
 
-[Stage 90](docs/ufs-persistence-stage-90.md) qualifies a bounded 64 MiB LUKS2/ext4
-UFS transaction and read-only reopening from a fresh kernel, followed by full
-original restoration, independent readback and verified GrapheneOS B return.
-RNDIS, authenticated SSH/PTY and host cleanup passed. The test packet is closed.
+GrapheneOS has 32 GiB of userdata. Stage 123 booted Mobile NixOS from the
+installed 196.83 GiB LUKS2 root with a temporary kernel, reached systemd and
+accepted SSH over RNDIS. The next boot milestone is starting that root from
+slot A on disk. The owner selected the next newer in-OS GrapheneOS update to
+align firmware. After the update, check the active slot, snapshot merge,
+firmware on both slots, GPT, locked-root fingerprints and the GrapheneOS B
+recovery path. Slot A still needs a normal boot test.
 
-Stage 88 separately qualified an encrypted Mobile NixOS RAM root through
-systemd, configured USB networking, SSH/PTY and sustained watchdog feeding.
-An ordinary SSH reboot returned to GrapheneOS without buttons. This has not
-installed a persistent Mobile NixOS root or repartitioned userdata.
+The host-side audit verifies the signed Shiba factory ZIP, the Pixel 8 boot
+key and all twelve stock partition descriptors. It can compare local Android
+v4 Linux images with the authenticated stock ranges. [Running the stock boot audit](docs/stock-boot-audit.md)
 
-Next work is persistent encrypted-root allocation and installation while
-preserving GrapheneOS B, production unlock/KDF policy, and OTA/firmware ownership.
-The bounded fixture does not qualify power-loss durability, UFS suspend/resume
-or the full storage capacity. Broader driver parity remains open.
+## Storage bring-up history
 
-Stage 92 verified the physical-root init's refusal of the original GPT before
-requesting a write grant, followed by verified GrapheneOS B recovery. The
-32 GiB Android proposal remains unapplied. The host-only
+Stage 88 qualified an encrypted RAM root, stage 90 exercised a bounded 64 MiB
+LUKS2/ext4 transaction, and stage 92 verified that the physical-root init
+refused the original layout. [Stage 90 UFS results](docs/ufs-persistence-stage-90.md)
+
+The host-only
 [original GPT transaction plan](docs/plans/2026-11-04-gpt-original-transaction.md)
 prepares an unchanged-layout metadata write qualification before partitioning.
 The separate [surviving-copy repair core](docs/gpt-survivor-repair.md) has a
@@ -30,8 +30,8 @@ The [repair-role kernel policy](docs/gpt-repair-kernel-policy.md) adds a separat
 bounded grant, with actual-C checks and native object-only qualification.
 The separate [GPT worker](docs/ufs-gpt-worker.md) authenticates private RAM
 snapshots, serializes four bounded writes with checked flush/readback, and
-requires complete original-pair equality before success. It still needs the
-native artifact and surviving-copy recovery gates before a hardware test.
+requires complete original-pair equality before success. Stage 118 qualified
+the GPT layout rehearsal and rollback. Stage 120 applied the permanent split.
 
 The [paired UFS profiles](docs/ufs-kernel-profiles.md),
 [compact userspace](docs/crypto-userspace.md),

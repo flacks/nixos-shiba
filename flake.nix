@@ -44,7 +44,15 @@
     };
   };
   outputs = inputs@{ nixpkgs, ... }: {
-    packages.aarch64-linux = import ./packages.nix { inherit inputs; };
+    packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
+      let pkgs = import nixpkgs { inherit system; }; in
+      nixpkgs.lib.optionalAttrs (system == "aarch64-linux") (import ./packages.nix { inherit inputs; }) // {
+        shiba-stock-boot-audit = pkgs.writeShellApplication {
+          name = "shiba-stock-boot-audit";
+          runtimeInputs = with pkgs; [ android-tools openssh openssl python3 ];
+          text = ''exec python3 -I -B ${./tools/shiba-stock-boot-audit.py} "$@"'';
+        };
+      });
     devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let pkgs = import nixpkgs { inherit system; }; in {
         default = pkgs.mkShell { packages = with pkgs; [ android-tools dtc lz4 python3 git ]; };
