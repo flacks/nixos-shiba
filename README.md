@@ -15,6 +15,9 @@ For GrapheneOS build `2026111801`, the host audit verified the six stock
 boot hashes and six logical partition hash trees. The candidate puts the
 Nix store in the existing vendor platform ramdisk. Its original Mobile
 stage 1 starts in an arm64 VM with either tested vendor-image order.
+The signed factory ZIP and the qualified v2 Mobile RAM image now reproduce
+all three v4 images directly. The factory audit can also apply the handset's
+observed board overlay and record its device-tree digest for the next update.
 [Reproduce the stock audit, ramdisk packing and VM checks](docs/stock-boot-audit.md)
 
 ## Storage bring-up history

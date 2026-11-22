@@ -32,7 +32,49 @@ A successful exit means the stock verification and requested comparisons
 completed. The report also records the rollback index in the release.
 Hardware rollback state and normal bootloader behavior require separate evidence.
 
-## Rehearse the stock platform fragment
+## Match the device tree and build from the Mobile RAM image
+
+On this MP1.0 Pixel running build `2026111801`, GrapheneOS B reported
+`ro.boot.dtbo_idx=18`. Its live `soc_compatible` children matched only
+base 3. The bootloader also logged base 3 and board ID `0x40306`, revision
+`0x10000`, in the stage 123 boot that unlocked the installed root.
+Use the measured indices for the handset and release under study.
+
+```sh
+nix run .#shiba-stock-boot-audit -- shiba-install-2026111801.zip \
+  --expected-vbmeta-digest 7af2ba2e4dd8dbfda4969f0a0242f319c1f618757522b344c968076b67f1f70e \
+  --device-tree 3 18 > stock-audit.json
+nix run .#shiba-v4-platform-ramdisk -- --factory shiba-install-2026111801.zip \
+  --audit stock-audit.json --mobile-boot ./boot-physical-root.img \
+  --mobile-sha256 ac06c197b1080b7578f831e239514d3d7e1c49714a7c991dc17fe63a5a9be596 \
+  --output-dir ./linux-v4-platform
+```
+
+The audit checks the table's board ID and revision against the overlay, applies
+it to the selected base and reports the model, merged digest and reserved-memory
+children. Android exposed all 48 reservation names from the November tree
+and three additional names. Its shell could read the directory names but
+could not read the full runtime FDT. The two signed, merged trees for
+`2026100601` and `2026111801` each contained 2,307 nodes. Only the three
+EEPROM nodes changed. Each gained `transaction-thread-priority = <99>`.
+[Android DT table format](https://source.android.com/docs/core/architecture/dto/partitions)
+
+The packer takes the kernel, command line and complete XZ initramfs from the
+digest-pinned v2 image. It compares the v2 DTB bundle with the factory
+`vendor_kernel_boot`. It places the early files and the module-directory
+handoff in `init_boot`, and puts the Nix store in the original vendor platform
+fragment. It takes the Android v4 headers and stock ramdisk from the supplied
+factory release. A different Mobile input needs its own known digest.
+The tool publishes all three verified images together in a new output directory.
+
+For build `2026111801` the direct build reproduced every byte of the stage 131
+candidate. Both `boot` and `init_boot` carry the factory's `2026-11` patch
+level. Repeating the build with the signed `2026100601` factory and the same
+Mobile input produced both October headers with `2026-10`. The stage 131 VM
+result and serial traces apply to the November image hashes.
+The Pixel bootloader's normal handoff to Linux from slot A remains a hardware check.
+
+## Repack an existing two-fragment rehearsal
 
 The two-fragment rehearsal contains the stock platform ramdisk and a second
 platform ramdisk called `nixos_store`. To put the store in the original

@@ -49,13 +49,18 @@
       nixpkgs.lib.optionalAttrs (system == "aarch64-linux") (import ./packages.nix { inherit inputs; }) // {
         shiba-stock-boot-audit = pkgs.writeShellApplication {
           name = "shiba-stock-boot-audit";
-          runtimeInputs = with pkgs; [ android-tools openssh openssl python3 ];
+          runtimeInputs = with pkgs; [ android-tools dtc openssh openssl python3 ];
           text = ''exec python3 -I -B ${./tools/shiba-stock-boot-audit.py} "$@"'';
         };
         shiba-v4-platform-ramdisk = pkgs.writeShellApplication {
           name = "shiba-v4-platform-ramdisk";
-          runtimeInputs = with pkgs; [ android-tools lz4 python3 ];
-          text = ''exec python3 -I -B ${./tools/shiba-v4-platform-ramdisk.py} "$@"'';
+          runtimeInputs = with pkgs; [ android-tools coreutils lz4 python3 ];
+          text = let
+            source = pkgs.linkFarm "shiba-v4-platform-ramdisk-source" [
+              { name = "__main__.py"; path = ./tools/shiba-v4-platform-ramdisk.py; }
+              { name = "shiba_mobile_ramdisk.py"; path = ./tools/shiba_mobile_ramdisk.py; }
+            ];
+          in ''exec python3 -I -B ${source} "$@"'';
         };
       });
     devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:

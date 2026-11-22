@@ -1,6 +1,7 @@
 import hashlib
 from pathlib import Path
 import runpy
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -17,6 +18,26 @@ class FactoryChunks(unittest.TestCase):
     def test_missing_chunk(self):
         with self.assertRaisesRegex(ValueError, "sequential"):
             audit["super_chunks"](["super_1.img", "super_3.img"])
+
+
+class BoardTable(unittest.TestCase):
+    def test_entries_use_the_table_offset_and_allow_shared_payloads(self):
+        header = struct.pack(">8I", 0xd7b7ab1e, 140, 32, 32, 2, 36, 4096, 0)
+        entry = struct.pack(">8I", 40, 100, 11, 22, 0, 1, 2, 3)
+        table = header + bytes(4) + entry * 2 + bytes(40)
+        self.assertEqual(audit["overlay_entries"](table), [(100, 40, 11, 22, [0, 1, 2, 3])] * 2)
+
+    def test_unsigned_tail_is_outside_the_table(self):
+        header = struct.pack(">8I", 0xd7b7ab1e, 104, 32, 32, 1, 32, 4096, 0)
+        entry = struct.pack(">8I", 41, 64, 11, 22, 0, 0, 0, 0)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            audit["overlay_entries"](header + entry + bytes(64))
+
+    def test_truncated_second_base_is_rejected(self):
+        stub = struct.pack(">II", 0xd00dfeed, 40) + bytes(32)
+        self.assertEqual(audit["base_trees"](stub * 2), [stub, stub])
+        with self.assertRaisesRegex(ValueError, "Truncated"):
+            audit["base_trees"](stub + stub[:12])
 
 
 class CandidateCoverage(unittest.TestCase):

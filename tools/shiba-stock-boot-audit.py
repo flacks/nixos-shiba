@@ -6,6 +6,7 @@ import json
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -150,6 +151,96 @@ def compare_candidate(candidate, stock, desc):
     }
 
 
+def base_trees(bundle):
+    trees = []
+    offset = 0
+    while offset < len(bundle):
+        if len(bundle) - offset < 40:
+            raise ValueError("Truncated FDT header in vendor_kernel_boot")
+        magic, size = struct.unpack_from(">II", bundle, offset)
+        if magic != 0xd00dfeed or not 40 <= size <= len(bundle) - offset:
+            raise ValueError("Invalid FDT extent in vendor_kernel_boot")
+        trees.append(bundle[offset:offset + size])
+        offset += size
+    return trees
+
+
+def overlay_entries(table):
+    # Version 0 of Android's dt_table_header and dt_table_entry.
+    if len(table) < 32:
+        raise ValueError("Truncated Android DT table header")
+    magic, total, header, stride, count, start, _, version = struct.unpack_from(">8I", table)
+    if (magic, version, header, stride) != (0xd7b7ab1e, 0, 32, 32):
+        raise ValueError("Unsupported Android DT table layout")
+    end = start + count * stride
+    if not count or not header <= start < end <= total <= len(table):
+        raise ValueError("Invalid DT entry table extent")
+    entries = []
+    for pos in range(start, end, stride):
+        size, offset, board_id, rev, *custom = struct.unpack_from(">8I", table, pos)
+        if size < 40 or offset < end or offset + size > total:
+            raise ValueError("Overlay extends outside the signed DT table")
+        entries.append((offset, size, board_id, rev, custom))
+    return entries
+
+
+def device_tree_report(work, descriptors, base_index, overlay_index):
+    def signed_bytes(name):
+        with (work / (name + ".img")).open("rb") as image:
+            size = descriptors[name].image_size
+            data = image.read(size)
+        if len(data) != size:
+            raise ValueError(f"Truncated signed range in {name}")
+        return data
+
+    vendor = work / "vendor-kernel-signed.img"
+    vendor.write_bytes(signed_bytes("vendor_kernel_boot"))
+    unpacked = work / "vendor-kernel"
+    run(["unpack_bootimg", "--boot_img", vendor, "--out", unpacked])
+    bundle = (unpacked / "dtb").read_bytes()
+    trees = base_trees(bundle)
+    table = signed_bytes("dtbo")
+    entries = overlay_entries(table)
+    if not (0 <= base_index < len(trees) and 0 <= overlay_index < len(entries)):
+        raise ValueError("Selected DTB or DTBO index outside this release")
+
+    def query(*args):
+        return subprocess.check_output(["fdtget", *args], text=True).splitlines()
+
+    def root_property(path, name, fmt):
+        lines = query("-t", fmt, path, "/", name)
+        if len(lines) != 1 or not lines[0]:
+            raise ValueError(f"Expected one nonempty {name} at the device tree root")
+        return lines[0]
+
+    base_layouts = []
+    for i, tree in enumerate(trees):
+        base_file = work / f"base-{i}.dtb"
+        base_file.write_bytes(tree)
+        base_layouts.append({"sha256": hashlib.sha256(tree).hexdigest(),
+                             "soc_children": sorted(query("-l", base_file, "/soc_compatible"))})
+    offset, size, board_id, revision, custom = entries[overlay_index]
+    overlay = work / "board.dtbo"
+    payload = table[offset:offset + size]
+    overlay.write_bytes(payload)
+    payload_id = int(root_property(overlay, "board_id", "x"), 16)
+    payload_rev = int(root_property(overlay, "board_rev", "x"), 16)
+    if (board_id, revision) != (payload_id, payload_rev):
+        raise ValueError("DT table identity differs from the board overlay")
+    merged = work / "board.dtb"
+    run(["fdtoverlay", "-i", work / f"base-{base_index}.dtb", "-o", merged, overlay])
+    return {
+        "base_index": base_index, "base_count": len(trees), "bases": base_layouts,
+        "bundle_sha256": hashlib.sha256(bundle).hexdigest(),
+        "overlay_index": overlay_index, "overlay_count": len(entries), "board_id": board_id,
+        "board_rev": revision, "custom": custom, "overlay_sha256": hashlib.sha256(payload).hexdigest(),
+        "matching_id_rev_indices": [i for i, entry in enumerate(entries) if entry[2:4] == (board_id, revision)],
+        "model": root_property(merged, "model", "s"),
+        "merged_bytes": merged.stat().st_size, "merged_sha256": hashlib.sha256(merged.read_bytes()).hexdigest(),
+        "reserved_memory_children": sorted(query("-l", merged, "/reserved-memory")),
+    }
+
+
 def audit(args, work):
     avbtool = shutil.which("avbtool")
     if not avbtool:
@@ -192,6 +283,8 @@ def audit(args, work):
             name: compare_candidate(args.candidate_dir / (name + ".img"), work / (name + ".img"), descriptors[name])
             for name in CANDIDATES
         }
+    if args.device_tree is not None:
+        report["device_tree"] = device_tree_report(work, descriptors, *args.device_tree)
     return report
 
 
@@ -201,11 +294,13 @@ def main():
     parser.add_argument("--signature", type=Path, help="detached SSH signature (default: <factory>.sig)")
     parser.add_argument("--expected-vbmeta-digest", help="expected SHA-256, e.g. ro.boot.vbmeta.digest")
     parser.add_argument("--candidate-dir", type=Path, help="directory containing the three raw v4 boot images")
+    parser.add_argument("--device-tree", type=int, nargs=2, metavar=("DTB_INDEX", "DTBO_INDEX"),
+                        help="apply an explicitly selected stock board overlay to a stock SoC tree")
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix="shiba-boot-audit-") as tmp:
             report = audit(args, Path(tmp))
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"shiba-stock-boot-audit: {exc}\n")
     json.dump(report, sys.stdout, indent=2, sort_keys=True)
     print()
