@@ -11,9 +11,11 @@ align firmware. After the update, check the active slot, snapshot merge,
 firmware on both slots, GPT, locked-root fingerprints and the GrapheneOS B
 recovery path. Slot A still needs a normal boot test.
 
-The host-side audit verifies the signed Shiba factory ZIP, the Pixel 8 boot
-key and all twelve stock partition descriptors. It can compare local Android
-v4 Linux images with the authenticated stock ranges. [Running the stock boot audit](docs/stock-boot-audit.md)
+For GrapheneOS build `2026111801`, the host audit verified the six stock
+boot hashes and six logical partition hash trees. The candidate puts the
+Nix store in the existing vendor platform ramdisk. Its original Mobile
+stage 1 starts in an arm64 VM with either tested vendor-image order.
+[Reproduce the stock audit, ramdisk packing and VM checks](docs/stock-boot-audit.md)
 
 ## Storage bring-up history
 

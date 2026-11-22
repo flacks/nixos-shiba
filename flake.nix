@@ -52,6 +52,11 @@
           runtimeInputs = with pkgs; [ android-tools openssh openssl python3 ];
           text = ''exec python3 -I -B ${./tools/shiba-stock-boot-audit.py} "$@"'';
         };
+        shiba-v4-platform-ramdisk = pkgs.writeShellApplication {
+          name = "shiba-v4-platform-ramdisk";
+          runtimeInputs = with pkgs; [ android-tools lz4 python3 ];
+          text = ''exec python3 -I -B ${./tools/shiba-v4-platform-ramdisk.py} "$@"'';
+        };
       });
     devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let pkgs = import nixpkgs { inherit system; }; in {

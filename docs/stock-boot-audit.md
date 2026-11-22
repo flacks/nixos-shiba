@@ -31,3 +31,38 @@ The JSON reports candidate comparisons for `boot.img`, `init_boot.img` and
 A successful exit means the stock verification and requested comparisons
 completed. The report also records the rollback index in the release.
 Hardware rollback state and normal bootloader behavior require separate evidence.
+
+## Rehearse the stock platform fragment
+
+The two-fragment rehearsal contains the stock platform ramdisk and a second
+platform ramdisk called `nixos_store`. To put the store in the original
+platform slot, use the audit JSON generated for those input images.
+
+```sh
+nix run .#shiba-v4-platform-ramdisk -- --factory shiba-install-2026111801.zip \
+  --audit audit.json --candidate-dir ./linux-v4 --output-dir ./linux-v4-platform
+nix run .#shiba-stock-boot-audit -- shiba-install-2026111801.zip \
+  --candidate-dir ./linux-v4-platform > platform-audit.json
+```
+
+The packer combines the complete stock and Mobile store CPIO archives in one
+legacy LZ4 stream. It checks both archives after unpacking the output and
+compares the bootconfig and the raw v4 header and table entry. Only the two
+payload length fields differ. The original slot name, type and board IDs
+are preserved. `boot.img` and
+`init_boot.img` are copied from the audited rehearsal. The packer emits three
+unsigned host images and prints their SHA-256 digests. [Android vendor boot format](https://source.android.com/docs/core/architecture/partitions/vendor-boot-partitions) · [Linux initramfs buffer format](https://docs.kernel.org/driver-api/early-userspace/buffer-format.html)
+
+The VM test takes an existing arm64 Linux `Image` with PL011 console and LZ4
+initramfs support. Its host dependencies are Python 3, `unpack_bootimg` and
+`qemu-system-aarch64`. It boots the extracted fragments in both vendor-image
+orders and checks for the original Mobile NixOS stage 1 banner. A third run
+uses the stock platform without the Nix store and expects the kernel to
+report that it could not execute `/init`. All three guests have RAM and a
+serial console. The handset bootloader and UFS are outside this test.
+
+```sh
+python3 -I -B tests/v4-initramfs-vm.py --factory shiba-install-2026111801.zip \
+  --audit platform-audit.json --candidate-dir ./linux-v4-platform \
+  --vm-kernel "$ARM64_IMAGE" --output-dir ./platform-serial
+```
