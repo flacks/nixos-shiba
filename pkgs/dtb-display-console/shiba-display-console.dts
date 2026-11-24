@@ -1,0 +1,26 @@
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+
+		cont_splash_mem: splash@fac00000 {
+			reg = <0 0xfac00000 (1080 * 2400 * 4)>;
+			no-map;
+		};
+	};
+};
+
+&{/chosen} {
+	framebuffer0: framebuffer {
+		compatible = "simple-framebuffer";
+		memory-region = <&cont_splash_mem>;
+		width = <1080>;
+		height = <2400>;
+		stride = <(1080 * 4)>;
+		format = "a8r8g8b8";
+	};
+};

@@ -7,8 +7,9 @@ source does not provision a partition or authorize a phone operation.
 
 Select `profile = "physical-root"` in `nix/evaluate-shiba.nix` and supply
 `rootLayoutDigest` from the separately validated and reviewed GPT proposal.
-The evaluator selects `kernel-root-mobile` and the additional conditional
-Mobile patch. Default evaluation keeps the RAM source, kernel and products.
+The evaluator selects `kernel-display-console-mobile` and the additional
+conditional Mobile patch. Default evaluation keeps the RAM source, kernel and
+products.
 Keep the actual metadata and partition identities outside Git and Nix inputs.
 
 The profile opens `/dev/disk/by-partlabel/nixos-root` as `mobile-root`, mounts
@@ -55,6 +56,23 @@ Success removes raw captures and publishes a private opaque readiness receipt.
 Failure retains the private captures for authenticated debugging and publishes
 no readiness. The original Android layout, which has no partition 35, reaches
 the fingerprint refusal before any grant request.
+
+## Early visible console
+
+The physical-root profile enables `mobile.boot.stage-1.shibaDisplayConsole`,
+which appends `profiles/shiba-display-messages.sh` to the stage-1 early init.
+The kernel for this profile is the console variant: it reserves ABL's splash
+buffer at `0xfac00000` as `no-map`, scans it out through simpledrm and fbcon,
+and after snapshotting DECON0's handoff performs one bounded, verified
+read-modify-write of `TRIG_CON` (`0x3070` to `0x3061`). The panel is command
+mode, so without that unmask the inherited frame stays frozen.
+
+`pkgs/dtb-display-console` compiles the overlay and merges it over signed base
+tree 3 with `fdtoverlay`; the result is the boot image DTB. The two markers are
+bounded and the script is a no-op without `/dev/tty0`, so UART logging continues
+on kernels without a VT console. The first light was verified on hardware
+(2026-11-23); the LUKS prompt itself and the normal profile still need their own
+RAM-boot acceptance.
 
 ## Handoff and remaining qualification
 
