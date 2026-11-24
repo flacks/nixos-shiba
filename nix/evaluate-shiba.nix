@@ -8,14 +8,19 @@ let
   source = if mobileSource != null then mobileSource else
     (if physical then packages.mobile-physical-root-source else packages.mobile-ram-root-source);
   pkgs = import inputs.nixpkgs { system = "aarch64-linux"; };
+  # The display console reserves ABL's splash buffer and describes it to
+  # simpledrm; the merged tree is the boot image DTB for this profile.
+  displayDtb = pkgs.callPackage ../pkgs/dtb-display-console {
+    baseDtb = dtb;
+  };
 in (import (source + "/lib/release-tools.nix") { inherit pkgs; }).evalWith {
   device = ../devices/google-shiba;
   modules = [
     {
       _module.args = {
         shibaAuthorizedKeys = authorizedKeys;
-        shibaDtb = dtb;
-        shibaKernel = if physical then packages.kernel-root-mobile else packages.kernel-system-mobile;
+        shibaDtb = if physical then displayDtb else dtb;
+        shibaKernel = if physical then packages.kernel-display-console-mobile else packages.kernel-system-mobile;
         shibaRootLayoutDigest = rootLayoutDigest;
       };
       nixpkgs.overlays = [ (import ./kernel-ccache-overlay.nix { }) ];

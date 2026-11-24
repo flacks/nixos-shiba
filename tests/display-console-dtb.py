@@ -102,6 +102,19 @@ def main():
     assert "/drmdpp@19900000" in base
     assert base["/"]["#address-cells"] == struct.pack(">I", 2)
     assert base["/"]["#size-cells"] == struct.pack(">I", 1)
+    if len(sys.argv) > 4 and sys.argv[3] == "--merged":
+        merged = parse(Path(sys.argv[4]).read_bytes())
+        splash = [name for name in merged
+                  if name.rsplit("/", 1)[0] == "/reserved-memory"
+                  and name.split("/")[-1].startswith("splash@")
+                  and merged[name]["reg"] == struct.pack(">III", 0, 0xfac00000, 1080 * 2400 * 4)]
+        assert len(splash) == 1, splash
+        assert merged[splash[0]]["no-map"] == b""
+        framebuffer = merged["/chosen/framebuffer"]
+        source = overlay[fragment + "/__overlay__/framebuffer"]
+        for name in ("width", "height", "stride", "format", "compatible"):
+            assert framebuffer[name] == source[name], name
+        assert framebuffer["memory-region"] == merged[splash[0]]["phandle"]
     print("PASS overlay reserves splash@fac00000 and adds chosen/framebuffer")
 
 
