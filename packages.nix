@@ -97,7 +97,7 @@ let
   rootKernel = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config false;
   displayProbeConfig = ./pkgs/kernel-display-probe/normalized.config;
   displayProbeKernelFrom = configOnly:
-    (watchdogKernelFrom (/. + "/home/jean/Sources/linux/pixel8-shiba/worktrees/shiba-display-handoff-probe")
+    (watchdogKernelFrom inputs.linux-shiba-display
       displayProbeConfig
       configOnly).overrideAttrs (old: {
         pname = if configOnly
@@ -127,7 +127,7 @@ let
           "$config" > $out
       '';
     in
-    (watchdogKernelFrom (/. + "/home/jean/Sources/linux/pixel8-shiba/worktrees/shiba-display-handoff-probe")
+    (watchdogKernelFrom inputs.linux-shiba-display
       consoleSeed
       configOnly).overrideAttrs (old: {
         pname = if configOnly

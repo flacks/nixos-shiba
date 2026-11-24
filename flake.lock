@@ -18,6 +18,25 @@
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
       }
     },
+    "linux-shiba-display": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795551380,
+        "narHash": "sha256-EjHGhSyrzZoDRKAJQhxbuHkMR1n8wh+xO5M69G+JuHA=",
+        "ref": "refs/heads/shiba/display-handoff-probe",
+        "rev": "f122f61ed6e7e4efd63ad4989a621b189bfbce8d",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+      },
+      "original": {
+        "ref": "refs/heads/shiba/display-handoff-probe",
+        "rev": "f122f61ed6e7e4efd63ad4989a621b189bfbce8d",
+        "shallow": true,
+        "type": "git",
+        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+      }
+    },
     "linux-shiba-gpt": {
       "flake": false,
       "locked": {
@@ -207,6 +226,7 @@
     "root": {
       "inputs": {
         "linux-shiba": "linux-shiba",
+        "linux-shiba-display": "linux-shiba-display",
         "linux-shiba-gpt": "linux-shiba-gpt",
         "linux-shiba-gpt-header-first": "linux-shiba-gpt-header-first",
         "linux-shiba-gpt-primary-header-pilot": "linux-shiba-gpt-primary-header-pilot",

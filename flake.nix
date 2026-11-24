@@ -6,6 +6,13 @@
       url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&shallow=1";
       flake = false;
     };
+    # Display-console slice: the handoff probe, the bounded trigger unmask and
+    # the Kconfig that admits DRM beside the probe. Kept separate from
+    # `linux-shiba` so the qualified root input does not move.
+    linux-shiba-display = {
+      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/display-handoff-probe&rev=f122f61ed6e7e4efd63ad4989a621b189bfbce8d&shallow=1";
+      flake = false;
+    };
     linux-shiba-root = {
       url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=537cbff09c2b88ca5301ec82b6b6bcdc2b01a4bd&shallow=1";
       flake = false;
