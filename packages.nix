@@ -95,6 +95,54 @@ let
   stage2ReadonlyKernel = ufsKernel "stage2-readonly" ./pkgs/kernel/config-stage2-readonly false;
   systemReadonlyKernel = ufsKernel "system-readonly" ./pkgs/kernel-system/config false;
   rootKernel = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config false;
+  displayProbeConfig = ./pkgs/kernel-display-probe/normalized.config;
+  displayProbeKernelFrom = configOnly:
+    (watchdogKernelFrom (/. + "/home/jean/Sources/linux/pixel8-shiba/worktrees/shiba-display-handoff-probe")
+      displayProbeConfig
+      configOnly).overrideAttrs (old: {
+        pname = if configOnly
+          then "shiba-display-probe-kernel-config"
+          else "shiba-display-probe-kernel";
+        postConfigure = (old.postConfigure or "") + ''
+          python3 ${./pkgs/kernel-display-probe/verify-profile.py} \
+            ${./pkgs/kernel/verify-ufs-profile.py} \
+            ${./pkgs/kernel-system/verify-profile.py} \
+            ${./pkgs/kernel-root/verify-profile.py} .config
+        '';
+      });
+  displayConsoleConfig = pkgs.writeText "shiba-display-console.config" (
+    # FONT_AUTOSELECT is an implicit no-VT default of the root profile; it is
+    # invalid once the console selects the Terminus font.
+    builtins.replaceStrings [ "CONFIG_FONT_AUTOSELECT=y\n" ] [ "" ]
+      (builtins.readFile ./pkgs/kernel-root/normalized.config)
+    + "\n" + builtins.readFile ./pkgs/kernel-display-console/config
+  );
+  displayConsoleKernelFrom = configOnly:
+    let
+      consoleSeed = pkgs.runCommand "shiba-display-console-seed.config" {
+        nativeBuildInputs = [ pkgs.gnugrep ];
+        config = displayConsoleConfig;
+      } ''
+        grep -vE '^# CONFIG_(KCMP|INPUT|I2C|SYNC_FILE) is not set$' \
+          "$config" > $out
+      '';
+    in
+    (watchdogKernelFrom (/. + "/home/jean/Sources/linux/pixel8-shiba/worktrees/shiba-display-handoff-probe")
+      consoleSeed
+      configOnly).overrideAttrs (old: {
+        pname = if configOnly
+          then "shiba-display-console-kernel-config"
+          else "shiba-display-console-kernel";
+        # DRM/VT legitimately force these four root-profile exclusions on;
+        # the seed omits only those requested-n lines. The exact normalized
+        # output is separately accepted below.
+        postConfigure = (old.postConfigure or "") + ''
+          python3 ${./pkgs/kernel-display-probe/verify-profile.py} \
+            ${./pkgs/kernel/verify-ufs-profile.py} \
+            ${./pkgs/kernel-system/verify-profile.py} \
+            ${./pkgs/kernel-root/verify-profile.py} --console .config
+        '';
+      });
   gptRepairKernelConfig =
     (watchdogKernelFrom inputs.linux-shiba-gpt-repair ./pkgs/kernel-gpt-repair/config true).overrideAttrs (old: {
       pname = "shiba-gpt-repair-kernel-config";
@@ -411,6 +459,10 @@ in {
   kernel-system-config = ufsKernel "system-readonly" ./pkgs/kernel-system/config true;
   kernel-root-config = ufsKernelFrom inputs.linux-shiba-root "system-root" ./pkgs/kernel-root/config true;
   kernel-root = rootKernel;
+  kernel-display-probe-config = displayProbeKernelFrom true;
+  kernel-display-probe = displayProbeKernelFrom false;
+  kernel-display-console-config = displayConsoleKernelFrom true;
+  kernel-display-console = displayConsoleKernelFrom false;
   kernel-gpt-config = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config true;
   kernel-gpt = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config false;
   kernel-gpt-repair-config = gptRepairKernelConfig;
@@ -443,6 +495,22 @@ in {
   kernel-system-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = systemReadonlyKernel;
     profile = "system-readonly";
+    kernelPatches = [ ];
+    features = { };
+    randstructSeed = "";
+  };
+  kernel-display-probe-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
+    kernel = displayProbeKernelFrom false;
+    profile = "system-root";
+    configFile = displayProbeConfig;
+    kernelPatches = [ ];
+    features = { };
+    randstructSeed = "";
+  };
+  kernel-display-console-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
+    kernel = displayConsoleKernelFrom false;
+    profile = "system-root";
+    configFile = "${displayConsoleKernelFrom true}/config";
     kernelPatches = [ ];
     features = { };
     randstructSeed = "";

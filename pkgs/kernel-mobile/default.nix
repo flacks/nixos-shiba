@@ -8,6 +8,7 @@
   kernelPatches ? [ ],
   features ? { },
   profile ? "stage2-readonly",
+  configFile ? null,
 }:
 
 assert lib.assertMsg (randstructSeed == "") "The fixed Shiba kernel profile does not implement a randstruct seed override.";
@@ -16,13 +17,20 @@ assert lib.assertMsg (features == { }) "The fixed Shiba kernel profile does not 
 assert lib.assertMsg (builtins.elem profile [ "stage2-readonly" "system-readonly" "system-root" ]) "Unknown fixed Shiba Mobile kernel profile.";
 
 let
-  selected = if profile == "system-root" then import ../kernel-root/profile.nix
+  selectedBase = if profile == "system-root" then import ../kernel-root/profile.nix
     else if profile == "system-readonly" then import ../kernel-system/profile.nix else {
     moduleVersion = "7.3.0-rc7-shiba-stage2-ro1";
     referencePname = "pixel8-kernel-stage2-reference";
     mobilePname = "pixel8-kernel-stage2-mobile";
     normalizedConfig = ./normalized.config;
     builtinValidator = ./check-builtins.py;
+  };
+  # Experimental profiles keep the qualified role but bind their exact config
+  # and distinct output names for the post-install metadata check.
+  selected = if configFile == null then selectedBase else selectedBase // {
+    normalizedConfig = configFile;
+    referencePname = "pixel8-kernel-root-display-reference";
+    mobilePname = "pixel8-kernel-root-display-mobile";
   };
   inherit (selected) moduleVersion;
   # stdenv otherwise embeds $out/lib into the vDSO's shared ELF. Keep a

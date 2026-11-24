@@ -1,0 +1,4 @@
+# Display handoff probe on the qualified provisioned-root profile.
+# The probe reads DPP0/DECON0 MMIO only; it does not reserve or write the
+# bootloader framebuffer and does not enable DRM, fbdev or a virtual console.
+CONFIG_SHIBA_DISPLAY_HANDOFF_PROBE=y
