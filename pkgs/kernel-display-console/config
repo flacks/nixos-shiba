@@ -1,0 +1,15 @@
+# Early visible console on the Pixel 8 bootloader framebuffer.
+# DECON0 is left running in command mode; simpledrm scans out the reserved
+# splash memory. After the probe snapshots the handoff, it unmasks the
+# inherited trigger so fbcon updates reach the command-mode panel.
+CONFIG_SHIBA_DISPLAY_HANDOFF_PROBE=y
+CONFIG_SHIBA_DISPLAY_TRIGGER_UNMASK=y
+CONFIG_DRM=y
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_SYSFB=y
+CONFIG_SYSFB_SIMPLEFB=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_FONT_8x16=y
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
