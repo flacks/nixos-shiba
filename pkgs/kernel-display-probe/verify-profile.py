@@ -36,7 +36,9 @@ def verify(root, text, *, console=False):
              'SYSFB_SIMPLEFB', 'FRAMEBUFFER_CONSOLE', 'VT', 'VT_CONSOLE',
              'I2C', 'I2C_EXYNOS5', 'SHIBA_PERIC1_INHERITED_CLOCKS',
              'SHIBA_HSI2C11_ADAPTER', 'SHIBA_HSI2C11_TRANSFERS',
-             'SHIBA_HSI2C11_REPEATER_READ')
+             'SHIBA_HSI2C11_REPEATER_READ', 'SPI', 'SPI_MASTER',
+             'SPI_S3C64XX', 'SHIBA_SPI_ADAPTER', 'INPUT_TOUCHSCREEN',
+             'TOUCHSCREEN_S6SY761')
             if console else ('SHIBA_DISPLAY_HANDOFF_PROBE',)
         ),
     )

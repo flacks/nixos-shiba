@@ -123,9 +123,10 @@ let
         nativeBuildInputs = [ pkgs.gnugrep ];
         config = displayConsoleConfig;
       } ''
-        # The adapter selects EXYNOS_USI; the root profile's explicit
-        # exclusion of it, like these four, cannot survive the selection.
-        grep -vE '^# CONFIG_(KCMP|INPUT|I2C|SYNC_FILE|EXYNOS_USI) is not set$' \
+        # These exclusions come from the headless root profile. The console
+        # kernel needs INPUT, I2C and SPI, and the adapters select EXYNOS_USI.
+        # KCMP and SYNC_FILE are DRM dependencies. Kconfig resolves each one.
+        grep -vE '^# CONFIG_(KCMP|INPUT|I2C|SPI|SYNC_FILE|EXYNOS_USI) is not set$' \
           "$config" > $out
       '';
     in

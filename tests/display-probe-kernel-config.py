@@ -92,6 +92,25 @@ class DisplayProbeConfigTests(unittest.TestCase):
         self.assertNotIn('CONFIG_I2C_CHARDEV=y', requests)
         self.assertNotIn('CONFIG_SHIBA_HSI2C11_ID_READ=y', requests)
 
+    def test_console_profile_enables_the_spi_touch_path(self):
+        requests = [
+            line for line in (
+                ROOT / 'pkgs/kernel-display-console/config'
+            ).read_text().splitlines()
+            if line.startswith('CONFIG_') or line.startswith('# CONFIG_')
+        ]
+        for name in ('SPI', 'SPI_MASTER', 'SPI_S3C64XX', 'SHIBA_SPI_ADAPTER',
+                     'INPUT_TOUCHSCREEN', 'TOUCHSCREEN_S6SY761'):
+            self.assertIn(f'CONFIG_{name}=y', requests)
+
+    def test_console_profile_requires_the_spi_touch_path(self):
+        for name in ('SPI', 'SPI_S3C64XX', 'SHIBA_SPI_ADAPTER',
+                     'TOUCHSCREEN_S6SY761'):
+            with self.subTest(symbol=name), self.assertRaises(ValueError):
+                self.current.verify(
+                    self.root, self.edited(name, 'n'), console=True
+                )
+
     def test_console_profile_requires_the_i2c_path(self):
         for name in ('I2C', 'I2C_EXYNOS5', 'SHIBA_HSI2C11_ADAPTER'):
             with self.subTest(symbol=name), self.assertRaises(ValueError):
