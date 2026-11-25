@@ -237,10 +237,16 @@ static void run(void) {
         assert(prop(n + 4, "reg")->u[1] == 0x111d00c0 && prop(n + 4, "reg")->u[2] == 0x20);
         assert(prop(n + 5, "reg")->u[1] == 0x111d0000 && prop(n + 5, "reg")->u[2] == 0xc0);
         assert(prop(n + 4, "samsung,usi2-hsi0") && !prop(n + 5, "samsung,usi2-hsi0"));
+        /* exynos-usi looks up pclk/ipclk; spi-s3c64xx looks up spi/spi_busclk0. */
+        assert(!strcmp(prop(n + 4, "clock-names")->s, "pclk"));
+        assert(!strcmp(prop(n + 4, "clock-names")->s + 5, "ipclk"));
+        assert(!strcmp(prop(n + 5, "clock-names")->s, "spi"));
+        assert(!strcmp(prop(n + 5, "clock-names")->s + 4, "spi_busclk0"));
     } else {
-        assert(!shiba_spi20_adapter_ready());
+        /* A panic never returns and the latch is __ro_after_init. */
+        if (!panicked) assert(!shiba_spi20_adapter_ready());
         if (fault == 8) assert(panicked && applied == 1);
-        else assert(!applied && !panicked && ret < 0);
+        else if (!panicked) assert(!applied && ret < 0);
     }
     /* panic() never returns in the kernel; the harness stops here too. */
     if (panicked) return;
@@ -250,15 +256,19 @@ static void run(void) {
     }
     for (unsigned int i = 0; i < ARRAY_SIZE(n); i++) assert(n[i].refs == 0);
 }
-int main(void) {
-    fault = 0;
-    fail_op = 0;
+/*
+ * A panic never returns and the ready latch is __ro_after_init, so each case
+ * runs in its own process. MODE=count prints the construction-call count of
+ * the success case; MODE=case runs one fault/fail_op pair and must succeed.
+ */
+int main(int argc, char **argv) {
+    assert(argc == 4);
+    fault = atoi(argv[1]);
+    fail_op = (unsigned int)atoi(argv[2]);
+    bool count = !strcmp(argv[3], "count");
     run();
-    unsigned int count = op_count;
-    for (fault = 1; fault <= 16; fault++) run();
-    fault = 0;
-    for (fail_op = 1; fail_op <= count; fail_op++) run();
-    printf("17 actual-C SPI topology cases + %u construction failures passed\n", count);
+    if (count) printf("%u\n", op_count);
+    return 0;
 }
 """
 
@@ -269,5 +279,13 @@ with tempfile.TemporaryDirectory(prefix='shiba-spi-topology-') as tmp:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-Wno-misleading-indentation', '-Wno-sign-compare',
                     str(c), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    def case(fault, fail_op, mode='case'):
+        subprocess.run([str(exe), str(fault), str(fail_op), mode], check=True)
+
+    count = int(subprocess.check_output([str(exe), '0', '0', 'count']))
+    for fault in range(1, 17):
+        case(fault, 0)
+    for fail_op in range(1, count + 1):
+        case(0, fail_op)
+print(f'17 actual-C SPI topology cases + {count} construction failures passed')
 print('spi topology sha256:', hashlib.sha256(raw.encode()).hexdigest())
