@@ -77,6 +77,28 @@ class DisplayProbeConfigTests(unittest.TestCase):
         self.assertIn('CONFIG_SHIBA_DISPLAY_TRIGGER_UNMASK=y', requests)
         self.assertNotIn('CONFIG_FB=y', requests)
 
+    def test_console_profile_enables_only_the_qualified_i2c_path(self):
+        requests = [
+            line for line in (
+                ROOT / 'pkgs/kernel-display-console/config'
+            ).read_text().splitlines()
+            if line.startswith('CONFIG_') or line.startswith('# CONFIG_')
+        ]
+        for name in ('I2C', 'I2C_EXYNOS5', 'SHIBA_PERIC1_INHERITED_CLOCKS',
+                     'SHIBA_HSI2C11_ADAPTER', 'SHIBA_HSI2C11_TRANSFERS',
+                     'SHIBA_HSI2C11_REPEATER_READ'):
+            self.assertIn(f'CONFIG_{name}=y', requests)
+        # No user-space access, client binding or scan capability.
+        self.assertNotIn('CONFIG_I2C_CHARDEV=y', requests)
+        self.assertNotIn('CONFIG_SHIBA_HSI2C11_ID_READ=y', requests)
+
+    def test_console_profile_requires_the_i2c_path(self):
+        for name in ('I2C', 'I2C_EXYNOS5', 'SHIBA_HSI2C11_ADAPTER'):
+            with self.subTest(symbol=name), self.assertRaises(ValueError):
+                self.current.verify(
+                    self.root, self.edited(name, 'n'), console=True
+                )
+
     def test_normalized_config_is_the_root_profile_plus_the_probe(self):
         root = (ROOT / 'pkgs/kernel-root/normalized.config').read_text()
         normalized = (

@@ -33,7 +33,10 @@ def verify(root, text, *, console=False):
         *root_required,
         *(
             ('DRM', 'DRM_SIMPLEDRM', 'DRM_FBDEV_EMULATION', 'SYSFB',
-             'SYSFB_SIMPLEFB', 'FRAMEBUFFER_CONSOLE', 'VT', 'VT_CONSOLE')
+             'SYSFB_SIMPLEFB', 'FRAMEBUFFER_CONSOLE', 'VT', 'VT_CONSOLE',
+             'I2C', 'I2C_EXYNOS5', 'SHIBA_PERIC1_INHERITED_CLOCKS',
+             'SHIBA_HSI2C11_ADAPTER', 'SHIBA_HSI2C11_TRANSFERS',
+             'SHIBA_HSI2C11_REPEATER_READ')
             if console else ('SHIBA_DISPLAY_HANDOFF_PROBE',)
         ),
     )

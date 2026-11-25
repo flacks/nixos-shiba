@@ -13,3 +13,12 @@ CONFIG_FRAMEBUFFER_CONSOLE=y
 CONFIG_FONT_8x16=y
 CONFIG_VT=y
 CONFIG_VT_CONSOLE=y
+# The qualified HSI2C11 adapter owns the touch/backlight bus. Its bounded
+# transfers and the read-only repeater probe are already the existing
+# peripheral-read policy; no client is bound and no scan or write is enabled.
+CONFIG_I2C=y
+CONFIG_I2C_EXYNOS5=y
+CONFIG_SHIBA_PERIC1_INHERITED_CLOCKS=y
+CONFIG_SHIBA_HSI2C11_ADAPTER=y
+CONFIG_SHIBA_HSI2C11_TRANSFERS=y
+CONFIG_SHIBA_HSI2C11_REPEATER_READ=y

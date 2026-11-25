@@ -123,7 +123,9 @@ let
         nativeBuildInputs = [ pkgs.gnugrep ];
         config = displayConsoleConfig;
       } ''
-        grep -vE '^# CONFIG_(KCMP|INPUT|I2C|SYNC_FILE) is not set$' \
+        # The adapter selects EXYNOS_USI; the root profile's explicit
+        # exclusion of it, like these four, cannot survive the selection.
+        grep -vE '^# CONFIG_(KCMP|INPUT|I2C|SYNC_FILE|EXYNOS_USI) is not set$' \
           "$config" > $out
       '';
     in
