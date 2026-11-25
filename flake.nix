@@ -10,7 +10,7 @@
     # the Kconfig that admits DRM beside the probe. Kept separate from
     # `linux-shiba` so the qualified root input does not move.
     linux-shiba-display = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/display-handoff-probe&rev=68bfea8124aa295b1a2ef5c35d26bcac9987be52&shallow=1";
+      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/display-handoff-probe&rev=09ac6006529185153917d191df04bb463337e522&shallow=1";
       flake = false;
     };
     linux-shiba-root = {
