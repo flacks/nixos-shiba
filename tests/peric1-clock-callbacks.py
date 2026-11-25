@@ -74,6 +74,9 @@ SEED
  struct of_phandle_args args={.args_count=1,.args={0x585}};
  assert(shiba_clock_get(&args,&cmu)==&cmu.clocks[0].hw);
  args.args[0]=0x57c;assert(shiba_clock_get(&args,&cmu)==&cmu.clocks[1].hw);
+ /* USI2_HSI0 (SPI20) shares the same inherited sources. */
+ args.args[0]=0x238;assert(shiba_clock_get(&args,&cmu)==&cmu.clocks[0].hw);
+ args.args[0]=0x233;assert(shiba_clock_get(&args,&cmu)==&cmu.clocks[1].hw);
  args.args[0]=0x584;assert(shiba_clock_get(&args,&cmu)==ERR_PTR(-ENOENT));
  args.args_count=2;assert(shiba_clock_get(&args,&cmu)==ERR_PTR(-EINVAL));
  unsigned long expected_rates[]={399360000,66624000};
