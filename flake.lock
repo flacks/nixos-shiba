@@ -21,17 +21,17 @@
     "linux-shiba-display": {
       "flake": false,
       "locked": {
-        "lastModified": 1795574120,
-        "narHash": "sha256-QwlG6/JnjTMMfd9VOMuRrWXsCtIxpmHq9cZpoQD5YVA=",
+        "lastModified": 1795577649,
+        "narHash": "sha256-gcOnZt2ZTPj2NNQmbXKrEll+jSsnsUSwSqQVeWNeJ1Q=",
         "ref": "refs/heads/shiba/display-handoff-probe",
-        "rev": "68bfea8124aa295b1a2ef5c35d26bcac9987be52",
+        "rev": "09ac6006529185153917d191df04bb463337e522",
         "shallow": true,
         "type": "git",
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/display-handoff-probe",
-        "rev": "68bfea8124aa295b1a2ef5c35d26bcac9987be52",
+        "rev": "09ac6006529185153917d191df04bb463337e522",
         "shallow": true,
         "type": "git",
         "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
