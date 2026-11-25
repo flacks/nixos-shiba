@@ -70,9 +70,15 @@ mode, so without that unmask the inherited frame stays frozen.
 `pkgs/dtb-display-console` compiles the overlay and merges it over signed base
 tree 3 with `fdtoverlay`; the result is the boot image DTB. The two markers are
 bounded and the script is a no-op without `/dev/tty0`, so UART logging continues
-on kernels without a VT console. The first light was verified on hardware
-(2026-11-23); the LUKS prompt itself and the normal profile still need their own
-RAM-boot acceptance.
+on kernels without a VT console. The panel console and the LUKS prompt were
+verified on hardware in one RAM boot (2026-11-24), together with the reviewed
+GPT digest, the kernel write grant, the SSH unlock and a running stage-2 system.
+
+The console kernel also carries the qualified HSI2C11 path (`I2C_EXYNOS5`,
+inherited PERIC1 clocks, the adapter, bounded transfers and the read-only
+repeater probe). That is the bus for the touch controller and backlight
+clients. No client is bound, no scan or write is enabled, and `I2C_CHARDEV`
+stays off. This does not yet provide touch input or brightness control.
 
 ## Handoff and remaining qualification
 
