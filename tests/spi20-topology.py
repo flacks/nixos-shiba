@@ -206,7 +206,7 @@ static void seed(void) {
     seed_u(0, "#address-cells", 2);
     seed_u(0, "#size-cells", 1);
     seed_s(1, "compatible", "samsung,exynos-spi");
-    seed_s(1, "status", "disabled");
+    seed_s(1, "status", "okay");
     seed_u(1, "samsung,usi-offset", 0x101c);
     { struct property p = makeprop("reg"); p.type = 1; p.count = 3; p.u[0] = 0; p.u[1] = 0x111d0000; p.u[2] = 0x1000; setprop(n + 1, p); }
     seed_s(2, "compatible", "syscon");
@@ -218,7 +218,7 @@ static void seed(void) {
     seed_u(6, "#clock-cells", 1);
     if (fault == 3) prop(n + 1, "samsung,usi-offset")->u[0] = 0x1000;
     if (fault == 9) prop(n + 1, "samsung,usi-offset")->count = 0;
-    if (fault == 10) seed_s(1, "status", "okay");
+    if (fault == 10) seed_s(1, "status", "disabled");
     if (fault == 11) seed_s(1, "compatible", "samsung,exynos5-hsi2c");
     if (fault == 12) prop(n + 1, "reg")->u[2] = 0xc0;
     if (fault == 13) seed_s(2, "status", "disabled");
