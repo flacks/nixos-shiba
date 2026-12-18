@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect")
+profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as tmp:
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         wrong = [s for s in symbols if not s.endswith(" shiba_tcpm_driver")]
-        if mode != "--reconnect":
+        if mode not in ("--reconnect", "--auto-reconnect"):
             wrong.append(f"{base} d shiba_tcpm_driver")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected USB reconnect driver", kernel=altered)

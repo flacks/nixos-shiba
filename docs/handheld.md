@@ -218,6 +218,38 @@ neither VBUS sourcing nor PD negotiation and never writes the vendor USB
 data switch. Other adapters, chargers and orientations are unqualified.
 Rebooting normally removes the pilot.
 
+#### Automatic activation before unlock
+
+`usb-reconnect-2` pairs the same driver with a dedicated first stage.
+Use the two matching outputs below. The packer rejects a manual image
+with the early task or an automatic image without the expected helper.
+
+```sh
+auto_kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/usb-reconnect-2.img"
+python3 -B tests/handheld-image.py --auto-reconnect "$auto_kernel" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --auto-reconnect --kernel "$auto_kernel" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use the same USB boot checks and leave USB-Cereal connected until the
+keyboard appears. The task runs after Dropbear starts and before the
+physical root check. It allows up to two seconds for carrier on an attached
+link and wraps the whole helper in a four-second timeout. It checks that
+the disk is still locked and applies the same cable and IRQ checks as
+manual activation. On failure, boot continues to local passphrase entry.
+A phone that starts without a matching host may still need a reboot to
+establish USB. This profile does not enable automatic disk unlock.
+
+Check the locked SSH key against UART with `--trial usb-reconnect-2`.
+Before removing the cable, verify that the link under
+`/sys/bus/i2c/devices/20-0025/link` is `armed`. After reconnect, verify
+the same stage 1 key and boot ID, a closed root mapping and a `managing`
+link with no errors. Unlock on the handset. Verify the installed host
+key, same boot ID and `usb_check check` after the transition to stage 2.
+There is no need to probe or arm again.
+
 #### Host addressing
 
 Each replug creates a fresh RNDIS interface. A manually assigned address
@@ -243,8 +275,27 @@ return. The first two tests allowed the host to restore its address.
 The third used the port-specific networkd rule alone. The controller
 recorded 27 IRQ thread calls, six CC events, eight power events and zero
 errors. Both slot records matched the preflight and all 14 boot-component
-write counters stayed zero. This covers the installed system after
-unlock. Replug at the locked keyboard remains untested.
+write counters stayed zero.
+
+On two USB boots of the same `usb-reconnect-2` image, UART showed the
+port armed between Dropbear startup and the LUKS task. On the first boot
+the first unplug occurred after unlock. SSH returned automatically and
+a 1 MiB echo matched. On the second boot the first unplug occurred at
+the passphrase keyboard. The host regained its route 11 seconds after
+removal, including the unplug interval. The same Dropbear key, boot ID
+and 1 MiB echo were verified on both sides of the unplug. The root
+mapping was still absent. The driver changed from `armed` to `managing`,
+reported the sink and device roles, and recorded zero errors.
+
+After on-screen unlock the installed SSH key matched UART, the boot ID
+was unchanged and the port stayed in `managing`. A second cable cycle
+recovered automatically in the installed system. The host regained its
+route 11.9 seconds after removal and the 1 MiB echo matched again. The
+two cycles used the temporary networkd rule with no host address repair.
+The driver counted 17 IRQ thread calls, four CC events, nine power events
+and zero errors at the final check. Both boots preserved all 36 measured
+boot ranges and both slot records. The installed `boot_b` remains
+`handheld-2` without the reconnect driver.
 
 ### Slot ownership
 
