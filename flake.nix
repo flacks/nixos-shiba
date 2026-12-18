@@ -3,50 +3,50 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a5fc1be5b6c2d0c934143b57363aef9a15cce508";
     linux-shiba = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&shallow=1";
       flake = false;
     };
     # Display-console slice: the handoff probe, the bounded trigger unmask and
     # the Kconfig that admits DRM beside the probe. Kept separate from
     # `linux-shiba` so the qualified root input does not move.
     linux-shiba-display = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/display-handoff-probe&rev=09ac6006529185153917d191df04bb463337e522&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/display-handoff-probe&rev=09ac6006529185153917d191df04bb463337e522&shallow=1";
       flake = false;
     };
     linux-shiba-root = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=537cbff09c2b88ca5301ec82b6b6bcdc2b01a4bd&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=537cbff09c2b88ca5301ec82b6b6bcdc2b01a4bd&shallow=1";
       flake = false;
     };
     linux-shiba-gpt = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=2f4e509e7de57bdc30f55d68fb8fd2c6267e1cd0&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=2f4e509e7de57bdc30f55d68fb8fd2c6267e1cd0&shallow=1";
       flake = false;
     };
     linux-shiba-gpt-repair = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=ae98a265d982994ad617b705ecdfa863327c5b6a&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=ae98a265d982994ad617b705ecdfa863327c5b6a&shallow=1";
       flake = false;
     };
     linux-shiba-gpt-rollback = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=05d5e077f3e2624cd8b78b33c0585e897b8dc937&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=05d5e077f3e2624cd8b78b33c0585e897b8dc937&shallow=1";
       flake = false;
     };
     linux-shiba-gpt-header-first = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=d508f3cebfe295d9dc6323f861d4f2903e216d43&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=d508f3cebfe295d9dc6323f861d4f2903e216d43&shallow=1";
       flake = false;
     };
     linux-shiba-gpt-primary-header-pilot = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=72831449e55b4dacab07d9f0860f59783f1b96ba&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=72831449e55b4dacab07d9f0860f59783f1b96ba&shallow=1";
       flake = false;
     };
     linux-shiba-reboot = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=ae98a265d982994ad617b705ecdfa863327c5b6a&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=ae98a265d982994ad617b705ecdfa863327c5b6a&shallow=1";
       flake = false;
     };
     linux-shiba-selector-control = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=c1b5014b49cba224e34f26d0bf0fa20f5f002315&shallow=1";
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&rev=c1b5014b49cba224e34f26d0bf0fa20f5f002315&shallow=1";
       flake = false;
     };
     mobile-nixos = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git?ref=refs/heads/master&rev=b9bc743005dc255246268bac25fcd6d0bd627e9e";
+      url = "git+https://git.4ray.co/jean/mobile-nixos.git?ref=refs/heads/master&rev=b9bc743005dc255246268bac25fcd6d0bd627e9e";
       flake = false;
     };
   };

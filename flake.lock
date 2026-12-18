@@ -9,13 +9,13 @@
         "rev": "bd42d6c9d60683efcff15a5927f0ef6d70b007b1",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-display": {
@@ -27,14 +27,14 @@
         "rev": "09ac6006529185153917d191df04bb463337e522",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/display-handoff-probe",
         "rev": "09ac6006529185153917d191df04bb463337e522",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-gpt": {
@@ -46,14 +46,14 @@
         "rev": "2f4e509e7de57bdc30f55d68fb8fd2c6267e1cd0",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "2f4e509e7de57bdc30f55d68fb8fd2c6267e1cd0",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-gpt-header-first": {
@@ -65,14 +65,14 @@
         "rev": "d508f3cebfe295d9dc6323f861d4f2903e216d43",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "d508f3cebfe295d9dc6323f861d4f2903e216d43",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-gpt-primary-header-pilot": {
@@ -84,14 +84,14 @@
         "rev": "72831449e55b4dacab07d9f0860f59783f1b96ba",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "72831449e55b4dacab07d9f0860f59783f1b96ba",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-gpt-repair": {
@@ -103,14 +103,14 @@
         "rev": "ae98a265d982994ad617b705ecdfa863327c5b6a",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "ae98a265d982994ad617b705ecdfa863327c5b6a",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-gpt-rollback": {
@@ -122,14 +122,14 @@
         "rev": "05d5e077f3e2624cd8b78b33c0585e897b8dc937",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "05d5e077f3e2624cd8b78b33c0585e897b8dc937",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-reboot": {
@@ -141,14 +141,14 @@
         "rev": "ae98a265d982994ad617b705ecdfa863327c5b6a",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "ae98a265d982994ad617b705ecdfa863327c5b6a",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-root": {
@@ -160,14 +160,14 @@
         "rev": "537cbff09c2b88ca5301ec82b6b6bcdc2b01a4bd",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "537cbff09c2b88ca5301ec82b6b6bcdc2b01a4bd",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "linux-shiba-selector-control": {
@@ -179,14 +179,14 @@
         "rev": "c1b5014b49cba224e34f26d0bf0fa20f5f002315",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       },
       "original": {
         "ref": "refs/heads/shiba/bringup",
         "rev": "c1b5014b49cba224e34f26d0bf0fa20f5f002315",
         "shallow": true,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/linux-shiba.git"
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
     "mobile-nixos": {
@@ -198,13 +198,13 @@
         "rev": "b9bc743005dc255246268bac25fcd6d0bd627e9e",
         "revCount": 3337,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git"
+        "url": "https://git.4ray.co/jean/mobile-nixos.git"
       },
       "original": {
         "ref": "refs/heads/master",
         "rev": "b9bc743005dc255246268bac25fcd6d0bd627e9e",
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git"
+        "url": "https://git.4ray.co/jean/mobile-nixos.git"
       }
     },
     "nixpkgs": {
