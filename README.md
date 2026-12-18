@@ -1,34 +1,31 @@
 # Shiba Mobile NixOS
 
 Nix build, board integration and working notes for running Mobile NixOS on a
-Google Pixel 8 ("Shiba", Zuma/Tensor G3). The kernel source is the private
-`jean/linux-shiba` repo; the per-topic evidence lives in `docs/` and under
-`~/Sources/linux/pixel8-shiba/`.
+Google Pixel 8 ("Shiba", Zuma/Tensor G3). The kernel source is in
+`jean/linux-shiba`. Topic notes live in `docs/`.
 
 ## Where it stands
 
-- GrapheneOS owns slot B on the phone; the permanent split gives Android 32 GiB
-  of userdata and Linux a 196.83 GiB LUKS2 root on the `nixos-root` partition.
-- The installed NixOS root boots in a RAM boot: verified GPT layout, kernel
-  write grant, SSH unlock of `mobile-root`, systemd stage 2 and the watchdog
-  handoff.
-- The early panel console is proven on hardware: simpledrm/fbcon show text and
-  the LUKS prompt, after the display handoff probe unmasks DECON0's inherited
-  trigger.
-- The qualified HSI2C11 adapter registers, and the first read through it
-  (the eUSB2 repeater revision, `0x03`) succeeded.
-- The USI2_HSI0 SPI topology for the touch controller builds; binding the
-  touchscreen, brightness and slot A boot are still open.
+The [handheld profile](docs/handheld.md) starts the installed NixOS system.
+`fastboot boot` supplies a temporary kernel and initrd. The encrypted root
+and the installed NixOS generation live on internal UFS storage.
 
-The phone currently boots GrapheneOS normally; Linux runs from RAM boots
-(`fastboot boot`) pending the slot A work.
+- Stage 1 checks the provisioned layout, grants writes to `nixos-root`,
+  and offers a Goodix touch keyboard and authenticated USB SSH for LUKS.
+- Stage 2 runs systemd with the inherited display, Shoreline backlight,
+  USB networking and watchdog handoff.
+- The read-only RAM profiles remain available for recovery and experiments.
+
+GrapheneOS remains the normal power-on path. Slot state changes with Android
+updates. Check both slots before planning autonomous boot. Neither slot is
+reserved for this profile.
 
 ## How it fits together
 
 Everything is composed in layers over a few shared sources:
 
-- `flake.nix` pins each kernel tree by revision. `linux-shiba` is the bring-up
-  branch; display/touch work uses `linux-shiba-display`.
+- `flake.nix` pins each kernel tree by revision. The handheld build applies
+  `patches/shiba-handheld.patch` to `linux-shiba-display`.
 - `packages.nix` derives each kernel from a qualified base config plus a small
   fragment (`pkgs/kernel-*/config`), and Kconfig normalizes the result. Role
   guards (`verify-profile.py`) reject a config that weakens its profile.
@@ -64,7 +61,8 @@ procedure is in [docs/physical-root.md](docs/physical-root.md).
 
 ## Documentation
 
-- [Driver state and next experiments](docs/bringup.md)
+- [Handheld build, unlock and boot milestones](docs/handheld.md)
+- [Driver bring-up notes](docs/bringup.md)
 - [Physical encrypted root](docs/physical-root.md)
 - [HSI2C11 / I2C path](docs/hsi2c11.md)
 - [Full history of probes and stages](docs/history.md)

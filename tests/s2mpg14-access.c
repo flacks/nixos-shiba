@@ -49,7 +49,7 @@ int main(void){
  reset(0);assert(!regmap_writeable(common,0xb) && regmap_volatile(common,0xb));int ret=_regmap_update_bits(common,0xb,0xff,0,NULL,false);
  if(ret!=-EACCES || seen.calls){fprintf(stderr,"CHIPID UPDATE escaped read-only map: ret=%d firmware_calls=%u\n",ret,seen.calls);return 1;}cases++;
  for(unsigned bank=0;bank<2;bank++)for(unsigned reg=0;reg<512;reg++){
-  struct regmap *m=bank?pmic:common;bool writable=bank&&(reg==0x32||reg==0x33||reg==0x3d||reg==0x44);reset(0);
+  struct regmap *m=bank?pmic:common;bool writable=bank&&(reg==0x2e||reg==0x32||reg==0x33||reg==0x3d||reg==0x43||reg==0x44);reset(0);
   assert(m->bus->reg_update_bits(m->bus_context,reg,0x3f,0x3c)==(writable?0:-EACCES));assert(seen.calls==writable);cases++;
   if(writable)assert(seen.op==UPDATE && seen.type==1 && seen.reg==reg && seen.mask==0x3f && seen.value==0x3c);
   if(reg<256){u8 data[]={reg,0xfc},out=0;reset(0);assert(m->bus->write(m->bus_context,data,2)==(writable?0:-EACCES));assert(seen.calls==writable);cases++;

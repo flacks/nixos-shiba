@@ -1,0 +1,129 @@
+# Shiba handheld development boot
+
+The target is a repeatable boot of the existing encrypted development system
+on a provisioned Pixel 8. The v2 image supplies the kernel and first stage
+over USB. Unlocking mounts the installed ext4 root read-write. Stage 2 comes
+from the installed generation, so a normal login and system changes persist.
+Building a new first stage does not upgrade that generation.
+
+## Build
+
+Use a Nix host with access to the locked inputs and an aarch64-linux builder.
+Keep the owner inputs and generated image in a private directory outside Git.
+The inputs are one Ed25519 **public** key for SSH, the independently reviewed
+64-character layout digest from provisioning and the qualified merged Shiba
+display DTB. The [layout encoding](physical-root.md#layout-verification-and-write-admission)
+binds this boot to that device. Never replace the expected digest with an
+unreviewed reading from the phone. The public key and digest are visible in
+the Nix store. No passphrase or private key belongs in these inputs.
+
+From this checkout, with the Android `mkbootimg` and `unpack_bootimg` tools
+and Python 3.10 or newer available, run
+
+```sh
+set -eu
+umask 077
+export SHIBA_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub"
+export SHIBA_LAYOUT="$HOME/shiba-private/layout"
+dtb="$HOME/shiba-private/display.dtb"
+output="$HOME/shiba-private/handheld-1.img"
+
+profile='let
+  src = builtins.getFlake ("git+file://" + builtins.getEnv "PWD");
+  handheld = import ./nix/handheld.nix {
+    inherit (src) inputs;
+    authorizedKey = builtins.getEnv "SHIBA_PUBLIC_KEY";
+    layoutFile = builtins.getEnv "SHIBA_LAYOUT";
+  };
+in handheld'
+kernel=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.kernel-handheld)
+initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.initialRamdisk")
+python3 -B tests/handheld-image.py "$kernel" "$initrd/initrd" "$dtb" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --kernel "$kernel" --ramdisk "$initrd/initrd" \
+  --dtb "$dtb" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$output"
+```
+
+The packer checks the kernel image, normalized config, release, DTB, stage 1
+policy, key and essential initrd files. It unpacks the result to compare the
+header and each payload. It refuses an existing output. The metadata matches
+the temporary boot format used for this hardware. The packer cannot install
+or sign an Android slot image.
+
+## Boot and verify
+
+Keep a known-good recovery image and a record of the installed SSH host key.
+Select the intended Pixel by serial and confirm the product is `shiba` in
+bootloader fastboot. Check both slots before every boot. With the regular
+USB data cable connected, use `fastboot -s "$SHIBA_SERIAL" boot "$output"`.
+No flashing, slot selection, partitioning or enrollment is part of this test.
+
+Enter the existing disk passphrase on the handset. The keyboard and
+authenticated SSH use one serialized opener. Completion dismisses the prompt
+and stage 1 retires its SSH sessions. Verify stage 2 against its own pinned
+host key. Check the following on the installed system.
+
+```sh
+tr ' ' '\n' </proc/cmdline | grep -Fx shiba_trial=handheld-1
+findmnt -no SOURCE,FSTYPE,OPTIONS /
+ls -l /sys/class/block/"$(basename "$(readlink -f /dev/mapper/mobile-root)")"/slaves/
+readlink -f /run/current-system
+systemctl is-system-running
+cat /sys/class/watchdog/watchdog0/state
+grep -i goodix /sys/class/input/event*/device/name
+cat /sys/class/backlight/shoreline/actual_brightness
+```
+
+Expect `/dev/mapper/mobile-root` on `sda35`, ext4 mounted read-write, the
+expected installed generation and an active watchdog. For another boot use
+a clean systemd reboot. Keep Android as the power-on path until a separate
+slot, recovery and update plan has been validated. The handheld profile
+omits experimental suspend and GPU sequencing.
+
+## Reproduce the source and host checks
+
+The kernel changes are in linux-shiba at
+`653d64d4830a8624dd23bb84768cd2e19a035c40`. The patch in this repository
+also includes the changes between the display input and the start of that
+branch. Verify the export from the repository root with
+
+```sh
+git -C "$LINUX_SHIBA" diff --full-index \
+  09ac6006529185153917d191df04bb463337e522 653d64d4830a8624dd23bb84768cd2e19a035c40 \
+  -- drivers include | cmp - patches/shiba-handheld.patch
+mobile=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.mobile-touch-root-source)
+sh tests/handheld.sh "$LINUX_SHIBA" "$mobile" "$(command -v ruby)"
+nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
+```
+
+Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
+compiler and UBSan. The last build checks the Mobile NixOS adapter against
+its own reference, including built-in driver metadata. The boot packer takes
+the plain `kernel-handheld` output.
+
+## Automatic unlock milestone
+
+Reuse the Mobile NixOS LUKS provider interface used on OnePlus 8. Shiba needs
+a Pixel-specific key service. The vendor manifests identify Trusty KeyMint
+as the default instance and Citadel as StrongBox. Prior experimental kernel
+communication with Trusty does not establish that KeyMint works in stage 1.
+The handheld profile rejects automatic providers for now.
+
+1. Verify Trusty IPC and a read-only KeyMint capability query in the recovery
+   profile. Test wrapping and releasing disposable data across cold boots.
+2. Determine whether an untrusted replacement kernel can also request release.
+   The [Android attestation specification](https://source.android.com/docs/security/features/keystore/attestation)
+   describes the unlocked boot state. Hardware custody alone does not establish
+   an authorized boot image. Record which boot, rollback and update states
+   permit release before using a disk key.
+3. Test a bounded provider on a disposable LUKS image. Require a genuine
+   mapping and automatic fallback to the independent passphrase on failure,
+   including a missing device, timeout or unusable envelope. Keep the wrapped
+   envelope outside the public source and the plaintext outside the store,
+   arguments, logs and persistent files.
+4. Treat real enrollment as a separate operation. Preserve and test the
+   recovery passphrase before changing any existing keyslot.
+
+Next boot milestones are a verified rollback path and autonomous startup
+that coexists with Android updates. Then bring up Wi-Fi, a touch-oriented
+Wayland session, charging and audio. Keep deep sleep experiments on the
+recovery profile until wake is reliable.

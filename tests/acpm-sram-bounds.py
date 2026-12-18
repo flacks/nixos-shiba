@@ -48,7 +48,17 @@ if not limits:
 body = body.replace('/* ACTUAL MATCH DATA */', match_data)
 legacy = re.search(r'^static const struct acpm_match_data acpm_gs101 = \{.*?^\};', source, re.M | re.S).group()
 base = re.search(r'^#define ACPM_GS101_INITDATA_BASE\s+.*$', source, re.M).group()
-body = body.replace('/* ACTUAL LEGACY PROFILE */', base + '\n' + legacy)
+doorbell = re.search(r'^#define ACPM_ZUMA_APM_INTGR\s+.*$', source, re.M).group()
+body = body.replace('/* ACTUAL LEGACY PROFILE */', '\n'.join((base, doorbell, legacy)))
+# The bounded descriptor dump is a logging helper around the table reads.
+def strip_dump(text):
+    start = text.find('\t/*\n\t * Bounded read-only dump')
+    if start < 0:
+        return text
+    end = text.find('\tif (acpm->channel_policy &&', start)
+    return text[:start] + text[end:]
+
+source = strip_dump(source)
 names = (['acpm_rx_fail_locked'] if 'static int acpm_rx_fail_locked(' in source else []) + ['acpm_chan_shmem_get_params', 'acpm_achan_alloc_cmds',
          'acpm_close_mbox', 'acpm_request_mbox',
          'acpm_free_mbox_chans', 'acpm_channels_init', 'acpm_clk_pdev_unregister', 'acpm_probe']

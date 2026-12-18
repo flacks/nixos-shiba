@@ -118,6 +118,23 @@ class DisplayProbeConfigTests(unittest.TestCase):
                     self.root, self.edited(name, 'n'), console=True
                 )
 
+    def test_handheld_requires_real_input_display_and_storage_guards(self):
+        seed = (ROOT / "pkgs/kernel-handheld/config").read_text()
+        self.current.verify(self.root, seed, handheld=True)
+        for name in ("INPUT_EVDEV", "TOUCHSCREEN_GOODIX_BERLIN_CORE",
+                     "TOUCHSCREEN_GOODIX_BERLIN_SPI", "SHIBA_SPI_ADAPTER",
+                     "REGULATOR_S2MPG14", "I2C_SHIBA_ACPM", "EXYNOS_MBOX",
+                     "MFD_SEC_ACPM", "EXYNOS_ACPM_PROTOCOL", "SHIBA_UFS_ROOT_WRITE",
+                     "BACKLIGHT_CLASS_DEVICE", "SHIBA_DSIM_BRIGHTNESS",
+                     "SHIBA_DISPLAY_TRIGGER_UNMASK", "DM_CRYPT", "USB_CONFIGFS_RNDIS"):
+            with self.subTest(symbol=name), self.assertRaises(ValueError):
+                self.current.verify(self.root, seed.replace(f"CONFIG_{name}=y\n", ""), handheld=True)
+        for name in ("SHIBA_TOUCH_PROBE", "TOUCHSCREEN_S6SY761", "SHIBA_UFS_READ_ONLY",
+                     "MODULES", "SHIBA_UFS_FILESYSTEM_TEST", "PM_SLEEP"):
+            altered = seed.replace(f"# CONFIG_{name} is not set\n", "")
+            with self.subTest(symbol=name), self.assertRaises(ValueError):
+                self.current.verify(self.root, altered + f"CONFIG_{name}=y\n", handheld=True)
+
     def test_normalized_config_is_the_root_profile_plus_the_probe(self):
         root = (ROOT / 'pkgs/kernel-root/normalized.config').read_text()
         normalized = (

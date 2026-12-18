@@ -34,6 +34,7 @@ static void (*poll_delay_hook)(void);
 static void udelay(unsigned us) { fake_time += us; if (poll_delay_hook) { void (*hook)(void) = poll_delay_hook; poll_delay_hook = NULL; hook(); } }
 #define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctz(mask))
 #define EXYNOS_MBOX_CHAN_TYPE_DOORBELL 0
+#define BIT(n) (1U << (n))
 struct mutex { pthread_mutex_t native; };
 typedef struct mutex raw_spinlock_t;
 static _Thread_local bool irq_disabled, callback_context;
@@ -89,7 +90,9 @@ struct acpm_chan;
 struct acpm_info;
 struct acpm_handle { struct acpm_info *info; };
 /* ACTUAL RX LIMITS */
-struct acpm_info { int rx_error; raw_spinlock_t rx_atomic_lock; const struct acpm_rx_limits *rx_limits; struct acpm_chan *chans; unsigned num_chans; struct device *dev; u8 rx_headroom; };
+struct acpm_info { int rx_error; raw_spinlock_t rx_atomic_lock; const struct acpm_rx_limits *rx_limits; struct acpm_chan *chans; unsigned num_chans; struct device *dev; u8 rx_headroom;
+    /* Direct INTGR doorbell (Zuma): NULL keeps the mailbox path. */
+    void *intgr; };
 struct acpm_chan {
     struct acpm_info *acpm;
     struct acpm_queue tx, rx;
@@ -227,7 +230,7 @@ static int mbox_send_message(void *ch, void *msg)
     return send_error;
 }
 
-static unsigned mbox_chan_tx_slots_available(void *ch) { return 20; }
+static unsigned mbox_chan_tx_slots_available(void *ch) { assert(ch); return 20; }
 static void mbox_free_channel(void *ch) { if (acpm.rx_limits) assert(!irq_disabled && !current_holds_rx()); }
 static void *mbox_request_channel(struct mbox_client *cl, int i) { return &channel; }
 static void mbox_client_txdone(void *ch, int error) { done++; }
@@ -277,6 +280,7 @@ static struct acpm_xfer reset(void)
     memset(saved, 0, sizeof(saved));
     acpm.chans = &channel;
     acpm.num_chans = 1; acpm.rx_headroom = 1;
+    acpm.intgr = NULL;
     handle.info = &acpm;
     channel.acpm = &acpm;
     channel.tx.front = &memory[0]; channel.tx.rear = &memory[1];
@@ -330,6 +334,31 @@ static void invalid_rx(unsigned front, unsigned rear)
 int main(void)
 {
     struct acpm_xfer x = reset();
+    acpm.intgr = &memory[8];
+    acpm.rx_headroom = 2;
+    channel.chan = NULL;
+    channel.id = 2;
+    int direct = acpm_do_xfer(&handle, &x);
+    if (direct) {
+        fprintf(stderr, "IPC2 direct-doorbell transfer returned %d\n", direct);
+        return 1;
+    }
+    assert(memory[0] == 1 && memory[8] == BIT(2));
+    assert(prepares == 1 && copies == 1 && writes == 2 && waits == 1);
+    assert(!doorbells && !done);
+    cases++;
+
+    x = reset();
+    acpm.intgr = &memory[8];
+    channel.chan = NULL;
+    channel.transport_dead = true;
+    rejected(&x, -ESHUTDOWN);
+    assert(!memory[8] && !waits);
+    x = reset();
+    channel.chan = NULL;
+    rejected(&x, -ESHUTDOWN);
+
+    x = reset();
     x.txcnt = 0;
     rejected(&x, -EINVAL);
     assert(reads == 0);

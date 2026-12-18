@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Host checks only. No USB access, firmware or device credentials needed.
+set -eu
+if [ "$#" -ne 3 ]; then
+    echo "usage: $0 linux-shiba-tree mobile-touch-root-source ruby-executable" >&2
+    exit 2
+fi
+kernel=$(realpath "$1")
+mobile=$(realpath "$2")
+ruby=$(command -v "$3")
+cd "$(dirname "$0")/.."
+
+python3 -B tests/display-probe-kernel-config.py
+python3 -B tests/spi-zuma-clock.py "$kernel/drivers/spi/spi-s3c64xx.c"
+python3 -B tests/peric1-clock-callbacks.py "$kernel/drivers/clk/samsung/clk-shiba-peric1.c"
+python3 -B tests/peric1-inherited-clocks.py "$kernel/drivers/clk/samsung/clk-shiba-peric1-state.h"
+python3 -B tests/display-handoff-probe.py "$kernel/drivers/soc/samsung/shiba-display-handoff-probe.c" --trigger
+for test in \
+    goodix-berlin-contacts.py \
+    spi20-topology.py \
+    spi20-clock-trace.py \
+    spi20-top-clock.py \
+    spi20-divider.py \
+    spi20-manual-cs.py \
+    spi20-packet-count.py \
+    usi-zuma.py \
+    pinctrl-zuma.py \
+    hsi2c11-topology.py \
+    hsi2c11-transfer.py \
+    hsi2c11-i2c-core.py \
+    hsi2c11-repeater-read.py \
+    hsi2c11-adapter.py \
+    display-console-messages.py \
+    s2mpg14-profile.py \
+    s2mpg14-mfd.py \
+    s2mpg14-regulator.py \
+    s2mpg14-access.py \
+    acpm-sram-bounds.py \
+    acpm-transfer-bounds.py \
+    exynos-mailbox-irq-context.py \
+    zuma-pmu.py \
+    shiba-dsim-brightness.py
+do
+    python3 -B "tests/$test" "$kernel"
+done
+python3 -B tests/mobile-touch-unlock.py "$mobile" "$ruby"

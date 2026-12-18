@@ -1,5 +1,9 @@
 # Physical encrypted root on Shiba
 
+For the on-screen keyboard, use the [handheld profile](handheld.md).
+This page describes the original SSH-only profile and the layout checks
+shared by both profiles.
+
 The physical-root profile composes the reviewed provisioned-root kernel with
 Mobile's existing authenticated SSH unlock, RNDIS link and PID 1 watchdog
 handoff. It is separate from the qualified encrypted RAM-root profile. This

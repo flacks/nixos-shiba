@@ -27,6 +27,7 @@ typedef uint64_t resource_size_t;
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
 #define dev_err_probe(dev, err, ...) (err)
+#define dev_info(...) ((void)0)
 #define dev_vdbg(...) ((void)0)
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) ((UINT32_MAX << (l)) & (UINT32_MAX >> (31 - (h))))
@@ -71,10 +72,11 @@ struct acpm_info {
     const struct acpm_channel_policy *channel_policy;
     const struct acpm_rx_limits *rx_limits;
     int rx_atomic_lock, rx_error;
+    void *intgr;
 };
 static const int exynos_acpm_driver_ops;
 static u32 memory[0x20000 / 4];
-static struct resource resource;
+static struct resource resource, mailbox_resource;
 static struct acpm_match_data match;
 static struct device_node node;
 static struct platform_device target, clock_device;
@@ -93,8 +95,21 @@ static unsigned action_count;
 static resource_size_t resource_size(const struct resource *r) { return r->end - r->start + 1; }
 static unsigned long resource_type(const struct resource *r) { return r->flags & 0x1f00; }
 static void *of_device_get_match_data(struct device *d) { return no_match ? NULL : &match; }
+static bool has_mboxes = true;
 static struct device_node *of_parse_phandle(struct device_node *n, const char *p, int i)
-{ return no_node ? NULL : &node; }
+{
+    /* The standalone discovery cases opt into Zuma's direct doorbell. */
+    if (!strcmp(p, "mboxes") && !has_mboxes) return NULL;
+    return no_node ? NULL : &node;
+}
+static int of_property_read_u32(struct device_node *n, const char *p, u32 *v)
+{
+    return -2;
+}
+static struct resource *platform_get_resource(struct platform_device *p, unsigned t, unsigned i)
+{ assert(t == IORESOURCE_MEM && i == 0); return &mailbox_resource; }
+static void *devm_ioremap_resource(struct device *d, struct resource *r)
+{ maps++; return no_map ? (void *)-12 : memory; }
 static int of_address_to_resource(struct device_node *n, int i, struct resource *r)
 { if (!n) return -EINVAL; *r = resource; return 0; }
 static void of_node_put(struct device_node *n) { }
@@ -179,7 +194,9 @@ static void reset(unsigned channels)
     assert(action_count == 0);
     memset(memory, 0, sizeof(memory)); memset(&target, 0, sizeof(target));
     resource = (struct resource){.start = 0x15700000, .end = 0x1571ffff, .flags = IORESOURCE_MEM};
+    mailbox_resource = (struct resource){.start = 0x15110000, .end = 0x15110fff, .flags = IORESOURCE_MEM};
     match = acpm_gs101;
+    match.direct_doorbell = !has_mboxes;
     struct acpm_shmem *h = (void *)((char *)memory + 0xa000);
     h->num_chans = channels; h->chans = 0xb000;
     for (unsigned i = 0; i < channels && i < 8; i++) {
@@ -227,8 +244,10 @@ static void range_oracle(void)
 static void complete(unsigned count)
 {
     assert(acpm_probe(&target) == 0);
-    assert(requests == count && clocks == 1 && populations == 1);
+    unsigned expected_requests = has_mboxes ? count : 0;
+    assert(requests == expected_requests && clocks == 1 && populations == 1);
     struct acpm_info *info = target.data;
+    assert(info->intgr == (has_mboxes ? NULL : (char *)memory + 0x40));
     assert(info->num_chans == count && info->sram_size == resource_size(&resource));
     assert(info->rx_headroom == match.rx_headroom);
     for (unsigned i = 0; i < count; i++) {
@@ -236,12 +255,13 @@ static void complete(unsigned count)
         assert(info->chans[i].rx_lock == 1 && info->chans[i].tx_lock == 1);
     }
     cleanup();
-    assert(releases == count && bad_release_order == 0);
+    assert(releases == expected_requests && bad_release_order == 0);
     cases++;
 }
 
 int main(void)
 {
+    has_mboxes = false;
     const unsigned bad_headroom[] = {0, 3, 255};
     for (unsigned i = 0; i < 3; i++) {
         reset(1); match.rx_headroom = bad_headroom[i];
@@ -260,8 +280,8 @@ int main(void)
     cleanup(); cases++;
     reset(1); descriptor(0)->qlen = 0; descriptor(0)->mlen = UINT32_MAX;
     assert(acpm_probe(&target) == 0);
-    assert(command_allocs == 0 && requests == 1);
-    cleanup(); assert(releases == 1); cases++;
+    assert(command_allocs == 0 && requests == 0);
+    cleanup(); assert(releases == 0); cases++;
     reset(2); descriptor(1)->tx_front = sizeof(memory);
     assert(acpm_probe(&target) == -EINVAL);
     assert(requests == 0 && clocks == 0);
@@ -343,18 +363,24 @@ int main(void)
         cleanup(); assert(releases == 0); cases++;
     }
     for (unsigned failure = 1; failure <= 2; failure++) {
+        has_mboxes = true;
         reset(2); fail_request = failure;
         assert(acpm_probe(&target) == -EBUSY && requests == failure && clocks == 0);
         cleanup(); assert(releases == failure - 1 && bad_release_order == 0); cases++;
         reset(2); fail_action = failure;
         assert(acpm_probe(&target) == -ENOSPC);
         cleanup(); assert(releases == (failure == 1 ? 0 : 2) && bad_release_order == 0); cases++;
+        has_mboxes = false;
     }
     reset(1); no_match = true; reject_layout(); assert(maps == 0 && reads == 0);
     reset(1); no_node = true; reject_layout(); assert(maps == 0 && reads == 0);
     reset(1); no_map = true; assert(acpm_probe(&target) == -ENOMEM && reads == 0); cleanup(); cases++;
+    reset(1); mailbox_resource.end = mailbox_resource.start + 0x3f;
+    reject_layout(); assert(maps == 1 && reads == 0);
+    has_mboxes = true;
     reset(2); fail_clock = true; assert(acpm_probe(&target) == -ENODEV); cleanup(); assert(releases == 2 && bad_release_order == 0); cases++;
     reset(2); fail_populate = true; assert(acpm_probe(&target) == -EIO); cleanup(); assert(releases == 2 && bad_release_order == 0); cases++;
+    has_mboxes = false;
 
     const size_t captured[] = {offsetof(struct acpm_chan_shmem, qlen), offsetof(struct acpm_chan_shmem, mlen),
         offsetof(struct acpm_chan_shmem, id), offsetof(struct acpm_chan_shmem, poll_completion),
