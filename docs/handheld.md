@@ -563,11 +563,16 @@ predicates on the host, including the RPMB commands with root writes
 armed. No hardware request is involved. This establishes a missing
 dependency for the stock proxy path. It does not establish where this
 device's GenerateKey stalled. Keep Android data and RPMB isolated.
-USB-Cereal showed Trusty startup and KeyMint messages before Linux on the
-installed boot. No secure OS messages appeared after Linux started on that
-profile, which omits the Trusty transport. First check whether a USB-only
-hardware-info query produces any corresponding Trusty messages on UART.
-Silence alone cannot distinguish a storage wait from other causes.
+USB-Cereal showed Trusty startup and KeyMint messages before Linux on
+both the installed boot and a repeat of the USB-only hardware-info boot.
+On the latter, the live stage 1 host key matched UART before SSH use.
+With the disk still locked, sysfs showed the same RPMB LUN and neither
+`/dev/sg1` nor `/dev/rpmb0` existed. The query returned version 3 and
+TEE on both sides of unlock. After unlock, two Linux log markers bracketed
+a third successful query and a two-second wait. UART received both markers
+with no intervening line. This verifies the serial path through the query,
+but gives no evidence that successful requests normally produce a secure OS
+log. Silence alone cannot distinguish a storage wait from other causes.
 
 ### Qualification sequence
 

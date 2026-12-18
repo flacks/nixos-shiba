@@ -83,15 +83,16 @@ def check(args):
     require(len(record) == 4, "truncated stage 1 record")
     early = stage1(b"\n".join(record[:3]) + b"\n")
     require(early != installed, "reused installed identity")
+    # Dropbear also logs the client's fingerprint on every successful login.
+    # Keep counting unexpected public keys, including duplicates.
+    keys = len(re.findall(rb"ssh-ed25519 (?!key SHA256:[A-Za-z0-9+/]{43}\s)", log))
     if args.boot_record is not None:
-        require(log.count(b"ssh-ed25519 ") == 2 and b"\n" + STAGE2 in log,
-                "ambiguous stage 2 key")
+        require(keys == 2 and b"\n" + STAGE2 in log, "ambiguous stage 2 key")
         require(early == stage1(private_file(args.boot_record)), "stage 1 record mismatch")
         final = log.split(STAGE2, 1)[1].split(b"\n", 1)[0]
         require(public(final) == installed, "installed host mismatch")
         return "stage 1 record and installed SSH pin match UART"
-    require(log.count(b"ssh-ed25519 ") == 1 and early == known(args.locked_known_hosts),
-            "stage 1 SSH candidate mismatch")
+    require(keys == 1 and early == known(args.locked_known_hosts), "stage 1 SSH candidate mismatch")
     return "stage 1 SSH candidate matches UART and differs from installed pin"
 
 

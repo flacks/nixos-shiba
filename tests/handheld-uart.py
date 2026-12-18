@@ -53,6 +53,12 @@ class Capture(unittest.TestCase):
         self.check(LOCKED, locked=True, success=True)
         self.check(success=True)
 
+    def test_dropbear_client_authentication_fingerprints_are_not_host_keys(self):
+        auth = b"Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:" + DIGEST + b" \n"
+        self.check(LOCKED + auth, locked=True, success=True)
+        self.check(LOG.replace(BANNER, auth * 5 + BANNER), success=True)
+        self.check(LOG.replace(BANNER, auth + OTHER + b"\n" + BANNER))
+
     def test_reject_stale_or_ambiguous_boot(self):
         for log in (LOG + LOG, LOCKED, LOG[:-1], LOG.replace(BANNER, b"") + BANNER,
                     LOG.replace(b"handheld-2", b"handheld-1"), LOG + b"shiba_trial=other\n",
