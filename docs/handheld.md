@@ -29,7 +29,7 @@ dtb="$HOME/shiba-private/display.dtb"
 output="$HOME/shiba-private/handheld-1.img"
 
 profile='let
-  src = builtins.getFlake ("git+file://" + builtins.getEnv "PWD");
+  src = builtins.getFlake ("git+file://" + builtins.getEnv "PWD" + "?shallow=1");
   handheld = import ./nix/handheld.nix {
     inherit (src) inputs;
     authorizedKey = builtins.getEnv "SHIBA_PUBLIC_KEY";
