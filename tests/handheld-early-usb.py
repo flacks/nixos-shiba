@@ -62,6 +62,8 @@ def check(error=None, *, probe=False, arm=False, **overrides):
 
 
 check(probe=True, arm=True)
+check(probe=True, arm=True, **{tc + "/status": "cc=0x1c power=0x0d detect=1 present=1"})
+check("inherited sink", probe=True, **{tc + "/status": "cc=0x1f power=0x0d detect=1 present=1"})
 check("trial", **{"proc/cmdline": "shiba_trial=usb-reconnect-1"})
 check("trial", **{"proc/cmdline": trial + " " + trial})
 check("locked stage 1", **{"dev/mapper/mobile-root": "open"})
@@ -72,6 +74,6 @@ check("USB speed", **{udc + "/current_speed": "full-speed"})
 check("IRQ bank", probe=True, **{irq + "/chip_name": "gpa7"})
 check("inactive port", probe=True, **{tc + "/link": armed})
 check("inherited sink", probe=True, **{tc + "/status": "cc=0x13 power=0x00 detect=0 present=0"})
-check("inherited USB-Cereal data path", probe=True, **{tc + "/data_path": "switch=0x00"})
+check("inherited USB data path", probe=True, **{tc + "/data_path": "switch=0x00"})
 check("armed port", probe=True, arm=True)
 print("Early USB activation, refusal paths and readback verified")

@@ -204,8 +204,10 @@ usb_check probe
 
 `probe` creates the I²C client on the remapped HSI2C11 adapter and
 checks the MAX77759 identity and GPA8.3 IRQ. The interrupt stays disabled.
-On the tested USB-Cereal connection, expect CC `0x13`, cable power present,
+Before arming, expect CC `0x13` (CC1) or `0x1c` (CC2), cable power present,
 switch `0x09`, role `0x0a`, BC control `0x81` and BC status `0x01`.
+Each allowed CC value has Rd selected and the same Rp on one pin only.
+After handoff, TCPM can change the role register to `0x0e` or `0x0b`.
 Run `usb_check arm` on that connection. It requires high-speed USB,
 carrier and a clear alert register. The first confirmed detach transfers
 the port to TCPM. Reconnect to the same host in the same orientation,
@@ -215,7 +217,7 @@ without arming again. Keep the boot ID constant across the tests.
 
 The controller retains its autonomous charger policy. The pilot requests
 neither VBUS sourcing nor PD negotiation and never writes the vendor USB
-data switch. Other adapters, chargers and orientations are unqualified.
+data switch. Other hosts, adapters and chargers are unqualified.
 Rebooting normally removes the pilot.
 
 #### Automatic activation before unlock
@@ -294,8 +296,29 @@ route 11.9 seconds after removal and the 1 MiB echo matched again. The
 two cycles used the temporary networkd rule with no host address repair.
 The driver counted 17 IRQ thread calls, four CC events, nine power events
 and zero errors at the final check. Both boots preserved all 36 measured
-boot ranges and both slot records. The installed `boot_b` remains
-`handheld-2` without the reconnect driver.
+boot ranges and both slot records.
+
+On that same boot the operator moved the adapter's data cable directly
+to the phone, then moved it back to USB-Cereal. The route returned in
+10.6 and 10.2 seconds from removal. Both high-speed links passed a 1 MiB
+SSH echo with the same boot ID and zero controller errors. Both reported
+`0x1c`. The original kernel and helper accepted only `0x13` at startup,
+even though TCPM handled both orientations after the first detach.
+The revised kernel and helper accept both readings at startup and retain
+the same VBUS, switch, charger detection and IRQ checks.
+
+The revised image booted twice over USB. With USB-Cereal on CC2, the
+running kernel notes and embedded helper matched the build before unlock.
+The port armed on CC2, survived an unplug at the passphrase prompt and
+kept the same SSH identity until local unlock. After unlock, switching
+to a regular cable recovered on the same boot. For the second boot the
+regular cable stayed in the phone through startup and unlock. The port
+was armed on CC2 with no IRQ calls yet. Switching to USB-Cereal on CC1
+then triggered the first detach, registered TCPM and restored the host
+route 18.9 seconds after removal. The installed SSH key and boot ID
+matched, a 1 MiB echo passed and the controller recorded no errors.
+The host used the port-specific networkd rule throughout the swaps.
+All 36 boot ranges still matched the original installation.
 
 ### Slot ownership
 
@@ -505,7 +528,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`0f4d4ced213afd1c5812ebec95478fed7002e3e5`. Verify the v4, maintenance,
+`d669020f1945858a03512f0c0279945ca26a048b`. Verify the v4, maintenance,
 KeyMint and reconnect patches separately with
 
 ```sh
@@ -513,7 +536,7 @@ git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patche
 git -C "$LINUX_SHIBA" diff --full-index a3746773507d 578b414c3a53 -- drivers include | cmp - patches/shiba-slot-confirm.patch
 git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers include | cmp - patches/shiba-trusty-keymint.patch
 git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
-git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 0f4d4ced213a -- drivers include | cmp - patches/shiba-usb-reconnect.patch
+git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C

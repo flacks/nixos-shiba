@@ -60,11 +60,11 @@ case "$1" in
         esac
         [ "$1" != probe ] || exit 0
         case "$(cat "$tc/status")" in
-            "cc=0x13 "*" detect=1 present=1") ;;
+            "cc=0x13 "*" detect=1 present=1"|"cc=0x1c "*" detect=1 present=1") ;;
             *) fail 'inherited sink' ;;
         esac
         [ "$(cat "$tc/data_path")" = 'switch=0x09 role=0x0a bc_ctrl=0x81 bc_status=0x01' ] ||
-            fail 'inherited USB-Cereal data path'
+            fail 'inherited USB data path'
         printf '%s\n' arm >"$tc/arm"
         link=$(cat "$tc/link")
         printf '%s\n' "$link"

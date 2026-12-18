@@ -34,10 +34,10 @@ index 57d8a8d20ecc55f2f42a7ba078f7cfedc46e1df1..3669fd0253e3dd8819b02e34c13ad9d8
  obj-$(CONFIG_SHIBA_UFS_HANDOFF) += shiba-ufs-handoff.o
 diff --git a/drivers/soc/samsung/shiba-tcpm.c b/drivers/soc/samsung/shiba-tcpm.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..f27d6039a15de0dc69a00c5a224d41462ff44418
+index 0000000000000000000000000000000000000000..91b27b6e0129f2abad837b47459d78ef35ebc68d
 --- /dev/null
 +++ b/drivers/soc/samsung/shiba-tcpm.c
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,600 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Fixed-sink MAX77759 handoff on Shiba. Leave the enumerated boot link
@@ -241,7 +241,11 @@ index 0000000000000000000000000000000000000000..f27d6039a15de0dc69a00c5a224d4146
 +	    last[1] & (TCPC_POWER_STATUS_SOURCING_VBUS | TCPC_POWER_STATUS_UNINIT))
 +		return -ENOLINK;
 +	if (present) {
-+		if (last[0] != 0x13 || !(last[1] & TCPC_POWER_STATUS_VBUS_PRES) ||
++		/* Require the same Rp on exactly one pin in either orientation. */
++		if (last[0] != (TCPC_CC_STATUS_TERM | TCPC_CC_STATUS_CC1) &&
++		    last[0] != (TCPC_CC_STATUS_TERM | TCPC_CC_STATUS_CC2))
++			return -ENOLINK;
++		if (!(last[1] & TCPC_POWER_STATUS_VBUS_PRES) ||
 +		    sw != 9 || (bc & BIT(6)) || ((bc & 3) != 1 && (bc & 3) != 2))
 +			return -ENOLINK;
 +		a->initial_cc = last[0];

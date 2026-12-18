@@ -134,6 +134,14 @@ int main(void)
 	regs[TCPC_ALERT] = 1;
 	assert(arm_store(&dev, NULL, "arm", 3) == -EBUSY);
 	regs[TCPC_ALERT] = 0;
+	for (int status = 0; status < 256; status++) {
+		regs[TCPC_CC_STATUS] = status;
+		bool allowed = status == 0x13 || status == 0x1c;
+		assert((shiba_attach_identity(&a, true) == 0) == allowed);
+		if (allowed)
+			assert(a.initial_cc == status);
+	}
+	cable(true);
 	for (int bc = 0; bc < 256; bc++) {
 		regs[MAX77759_BC_STATUS1] = bc;
 		bool allowed = !(bc & BIT(6)) && ((bc & 3) == 1 || (bc & 3) == 2);
@@ -144,7 +152,9 @@ int main(void)
 	assert(arm_store(&dev, NULL, "arm", 3) == -ENOLINK);
 	assert(!writes && !irq_on && !registrations);
 	cable(true);
+	regs[TCPC_CC_STATUS] = 0x1c;
 	assert(arm_store(&dev, NULL, "arm", 3) == 3 && irq_on);
+	assert(a.initial_cc == 0x1c);
 	assert(arm_store(&dev, NULL, "arm", 3) == -EBUSY);
 	shiba_tcpc_irq_thread(1, &a);
 	assert(!registrations && !writes);
