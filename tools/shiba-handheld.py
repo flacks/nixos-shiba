@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Build the temporary Shiba v2 image. No device access or partition writes."""
+"""Build a temporary Shiba v2 or single-component v4 image. No device access."""
 import argparse
+import gzip
 import hashlib
 import json
 import lzma
 import os
 from pathlib import Path
+import runpy
 import stat
+import struct
 import subprocess
 import tempfile
 
@@ -86,9 +89,13 @@ def build(kernel, ramdisk, dtb, layout, key, output):
     parts = {"--kernel": kernel / "Image", "--ramdisk": ramdisk, "--dtb": dtb}
     if digest(parts["--kernel"]) != IMAGE_SHA256:
         raise ValueError("Unexpected Shiba kernel image")
+    return publish(HEADER, parts, output)
+
+
+def publish(header, parts, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         image = Path(directory) / "boot.img"
-        args = [arg for pair in (HEADER | parts).items() for arg in pair]
+        args = [arg for pair in (header | parts).items() for arg in pair]
         subprocess.run(["mkbootimg", *args, "--output", image], check=True)
         if image.stat().st_size >= 32 * 1024 * 1024:
             raise ValueError("Image exceeds the temporary boot profile")
@@ -97,13 +104,13 @@ def build(kernel, ramdisk, dtb, layout, key, output):
         if not raw.endswith(b"\0"):
             raise ValueError("Truncated boot metadata")
         fields = raw[:-1].decode().split("\0")
-        if len(fields) != 2 * (len(HEADER) + len(parts)):
+        if len(fields) != 2 * (len(header) + len(parts)):
             raise ValueError("Unexpected header fields")
         recovered = dict(zip(fields[::2], fields[1::2], strict=True))
         for label, part in parts.items():
             if Path(recovered.pop(label)).read_bytes() != part.read_bytes():
                 raise ValueError(f"Changed component {label}")
-        if recovered != HEADER:
+        if recovered != header:
             raise ValueError("Header round trip failed")
         # Publish only a verified image and never replace an existing output.
         os.chmod(image, 0o600)
@@ -112,10 +119,81 @@ def build(kernel, ramdisk, dtb, layout, key, output):
             **{name[2:]: digest(path) for name, path in parts.items()}}
 
 
+def verify_stock(audit):
+    # Only the reviewed December MP tree and boot metadata have been compared.
+    # The caller supplies the output of the separate signed factory audit.
+    tree = audit["device_tree"]
+    if (audit["release"] != "2026121001"
+            or audit["vbmeta"]["sha256"] != "911e381d3048e54218db7cb080f73d8681c6cba16176be9147eaed82d220ffc9"
+            or audit["vbmeta"]["flags"] != 0
+            or tree["base_index"] != 3 or tree["overlay_index"] != 18
+            or tree["merged_sha256"] != "5684db8f2aa64ff07ebf172c7d5c3bd3cf02df07df92db316cf22186e7de1e8d"
+            or tree["board_id"] != 0x40306 or tree["board_rev"] != 0x10000):
+        raise ValueError("Unexpected v4 factory or device tree")
+
+
+def check_embedded(kernel, ramdisk):
+    profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
+    config = (kernel / "config").read_bytes()
+    runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config)
+    if (kernel / "kernelrelease").read_text().strip() != RELEASE:
+        raise ValueError("Unexpected v4 kernel release")
+    raw = (kernel / "Image").read_bytes()
+    symbols = {}
+    for line in (kernel / "System.map").read_text().splitlines():
+        address, _, name = line.split()[:3]
+        symbols[name] = int(address, 16)
+
+    def offset(name):
+        index = symbols[name] - symbols["_text"]
+        if not 0 <= index < len(raw):
+            raise ValueError(f"Bad symbol offset for {name}")
+        return index
+
+    if raw[56:60] != b"ARM\x64" or digest(kernel / "Image") != (kernel / "Image.sha256").read_text().strip():
+        raise ValueError("Unexpected embedded kernel image")
+    for name in ("shiba_reserve_scanout", "shiba_register_scanout", "shiba_display_handoff_probe_init"):
+        offset(name)
+    if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
+        raise ValueError("Embedded kernel config mismatch")
+    length, = struct.unpack_from("<Q", raw, offset("__initramfs_size"))
+    start = offset("__initramfs_start")
+    if length != ramdisk.stat().st_size or raw[start:start + length] != ramdisk.read_bytes():
+        raise ValueError("Embedded initrd mismatch")
+    return raw
+
+
+def build_v4(kernel, ramdisk, audit, layout, key, output):
+    verify_stock(json.loads(audit.read_bytes()))
+    check_initrd(ramdisk, layout, key)
+    raw = check_embedded(kernel, ramdisk)
+    # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
+    # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
+    cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
+    header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
+              "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=handheld-2")}
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        payload = Path(directory) / "Image.lz4"
+        empty = Path(directory) / "empty"
+        empty.touch()
+        with payload.open("xb") as stream:
+            subprocess.run(["lz4", "-l", "-12", "-c"], input=raw, stdout=stream, check=True)
+        if subprocess.check_output(["lz4", "-dc", payload]) != raw:
+            raise ValueError("Kernel compression did not round trip")
+        report = publish(header, {"--kernel": payload, "--ramdisk": empty}, output)
+        return {**report, "uncompressed_kernel": digest(kernel / "Image"),
+                "embedded_initrd": digest(ramdisk), "header_version": 4}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("kernel", "ramdisk", "dtb", "layout", "public-key", "output"):
+    for name in ("kernel", "ramdisk", "layout", "public-key", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--dtb", type=Path, help="v2 display DTB")
+    choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     args = parser.parse_args()
-    print(json.dumps(build(args.kernel, args.ramdisk, args.dtb, args.layout.read_text().strip(),
-                           args.public_key.read_bytes().strip(), args.output), indent=2))
+    make = build_v4 if args.v4_audit else build
+    print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
+                          args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
+                          args.output), indent=2))

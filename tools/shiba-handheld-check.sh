@@ -9,7 +9,15 @@ fail() {
 }
 
 [ "$#" -le 1 ] || fail 'usage: shiba-handheld-check.sh [expected-system-path]'
-tr ' ' '\n' </proc/cmdline | grep -Fxq shiba_trial=handheld-1 || fail 'trial'
+trial=$(tr ' ' '\n' </proc/cmdline | grep '^shiba_trial=') || fail 'trial'
+case "$trial" in
+    shiba_trial=handheld-1) ;;
+    shiba_trial=handheld-2)
+        [ ! -e /proc/device-tree/chosen/framebuffer ] || fail 'unexpected DT framebuffer'
+        [ -d /sys/bus/platform/devices/simple-framebuffer ] || fail 'stock-tree framebuffer'
+        ;;
+    *) fail 'trial' ;;
+esac
 [ "$(uname -r)" = 7.3.0-rc7-shiba-mobile-root1 ] || fail 'kernel release'
 [ "$(cat /proc/1/comm)" = systemd ] || fail 'PID 1'
 [ "$(findmnt -rn -o SOURCE,FSTYPE /)" = '/dev/mapper/mobile-root ext4' ] || fail 'root'

@@ -16,6 +16,7 @@ python3 -B tests/spi-zuma-clock.py "$kernel/drivers/spi/spi-s3c64xx.c"
 python3 -B tests/peric1-clock-callbacks.py "$kernel/drivers/clk/samsung/clk-shiba-peric1.c"
 python3 -B tests/peric1-inherited-clocks.py "$kernel/drivers/clk/samsung/clk-shiba-peric1-state.h"
 python3 -B tests/display-handoff-probe.py "$kernel/drivers/soc/samsung/shiba-display-handoff-probe.c" --trigger
+python3 -B tests/display-handoff-probe.py "$kernel/drivers/soc/samsung/shiba-display-handoff-probe.c" --stock-fb
 for test in \
     goodix-berlin-contacts.py \
     spi20-topology.py \

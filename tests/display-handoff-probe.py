@@ -16,9 +16,10 @@ import tempfile
 
 
 path = Path(sys.argv[1])
-trigger = sys.argv[2:] == ["--trigger"]
-if sys.argv[2:] not in ([], ["--trigger"]):
-    raise SystemExit("usage: display-handoff-probe.py DRIVER.c [--trigger]")
+stock_fb = sys.argv[2:] == ["--stock-fb"]
+trigger = stock_fb or sys.argv[2:] == ["--trigger"]
+if sys.argv[2:] not in ([], ["--trigger"], ["--stock-fb"]):
+    raise SystemExit("usage: display-handoff-probe.py DRIVER.c [--trigger|--stock-fb]")
 raw = path.read_bytes()
 source = "\n".join(
     line for line in raw.decode().splitlines() if not line.startswith("#include")
@@ -178,6 +179,11 @@ static u32 readl(const void __iomem *p) {
     assert(held[i] && mapped[i]);
     assert(offset < 0x400 && allowed(i, offset));
     reads[i][offset]++;
+#ifdef CONFIG_SHIBA_STOCK_SIMPLEFB
+    if (i == 0 && offset == 0x18) return 0;
+    if (i == 0 && offset == 0x40 && fault == 22 && !sleeps) return 0xfad00000;
+    if (i == 0 && offset == 0x40 && fault == 23 && sleeps) return 0xfad00000;
+#endif
     if (i == 1 && offset == 0x20 && fault == 10)
         return 0x0132;
     if (i == 1 && offset == 0x30 && fault == 11)
@@ -227,6 +233,10 @@ static void expect_failure(int f, int code) {
     int i;
     reset(f);
     assert(shiba_display_handoff_probe_init() == code);
+#ifdef CONFIG_SHIBA_STOCK_SIMPLEFB
+    assert(registered == (f == 24));
+    assert(write_count == (f == 12 || f == 24));
+#endif
     for (i = 0; i < 2; i++)
         assert(!held[i] && !mapped[i] && !refs[i]);
 }
@@ -285,6 +295,23 @@ with tempfile.TemporaryDirectory(prefix="shiba-display-probe-") as directory:
         reset = ""
         success = ""
         cases = ""
+    if stock_fb:
+        define += "\n#define CONFIG_SHIBA_STOCK_SIMPLEFB 1"
+        stub = Path(__file__).with_name("shiba-stock-simplefb.c").read_text()
+        driver = path.with_name("shiba-stock-simplefb.c").read_text()
+        source = stub + "\n" + "\n".join(line for line in driver.splitlines()
+                                           if not line.startswith("#include")) + "\n#undef pr_fmt\n" + source
+        reset += """
+    registered = 0;
+    shiba_scanout_reserved = false;
+    initial_boot_params = fault == 13 ? NULL : &panel;
+    shiba_reserve_scanout();
+    assert(shiba_scanout_reserved == (fault < 13 || fault > 21));
+    """
+        success += " assert(registered == 1);"
+        cases += """
+    for (int f = 13; f <= 23; f++) expect_failure(f, -EINVAL);
+    expect_failure(24, -EBUSY);"""
     text = (
         prefix.replace("CONFIG_TRIGGER_DEFINE", define + "\n" + extra)
         + (trigger_source if trigger else "")
@@ -307,7 +334,7 @@ with tempfile.TemporaryDirectory(prefix="shiba-display-probe-") as directory:
         )
     # keep the program for inspection on assertion failures
 
-cases = 14 if trigger else 9
+cases = 26 if stock_fb else 14 if trigger else 9
 print(
     f"{cases} DT/resource/MMIO/cleanup cases passed; 6-register allowlist, "
     + ("one TRIG_CON unmask" if trigger else "no writes")

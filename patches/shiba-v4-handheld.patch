@@ -1,0 +1,221 @@
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index cab741a695f5231de63b1f5b03cf5e9403cd9168..73d5ea6dda4a6e753699c50bfb54e1db8076856d 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2539,6 +2539,14 @@ config CMDLINE_FROM_BOOTLOADER
+ 	  the boot loader doesn't provide any, the default kernel command
+ 	  string provided in CMDLINE will be used.
+ 
++config CMDLINE_EXTEND
++	bool "Append the default kernel string to the bootloader arguments"
++	depends on OF
++	help
++	  Use the generic OF command-line append path. The bootloader's
++	  arguments come first. Very early arm64 ID register overrides
++	  still use the firmware command line.
++
+ config CMDLINE_FORCE
+ 	bool "Always use the default kernel command string"
+ 	help
+diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
+index fbf215ecc7d061b399321e82dea9de67ae0b4b27..fd24c2e633c094ea945ebe401a2384dc01ea54a1 100644
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -22,6 +22,9 @@
+ #include <linux/sort.h>
+ #include <linux/of.h>
+ #include <linux/of_fdt.h>
++#ifdef CONFIG_SHIBA_STOCK_SIMPLEFB
++#include <linux/soc/samsung/shiba.h>
++#endif
+ #include <linux/dma-direct.h>
+ #include <linux/dma-map-ops.h>
+ #include <linux/efi.h>
+@@ -298,6 +301,9 @@ void __init arm64_memblock_init(void)
+ 	}
+ 
+ 	early_init_fdt_scan_reserved_mem();
++#ifdef CONFIG_SHIBA_STOCK_SIMPLEFB
++	shiba_reserve_scanout();
++#endif
+ }
+ 
+ void __init bootmem_init(void)
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 9d7c85da93a7f0d9ed28d1516985b294a78e19a8..d2be1ee0fceb172c5479182ba7a2babfe4eaee23 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -283,6 +283,17 @@ config SHIBA_DISPLAY_TRIGGER_UNMASK
+ 	  region and simple-framebuffer. Leave disabled unless a visible
+ 	  console is the experiment.
+ 
++config SHIBA_STOCK_SIMPLEFB
++	bool "Use the inherited Shiba scanout with the stock v4 device tree"
++	depends on SHIBA_DISPLAY_TRIGGER_UNMASK && DRM_SIMPLEDRM=y
++	depends on ARM64_4K_PAGES && OF_EARLY_FLATTREE && INITRAMFS_FORCE
++	help
++	  The MP Shiba firmware leaves the display running but omits the
++	  simple framebuffer and its memory reservation from the stock DT.
++	  Exclude the qualified range before paging and publish it only
++	  after the DPP and DECON handoff checks pass. Leave this disabled
++	  for the v2 image with its dedicated display DT.
++
+ config SHIBA_DSIM_BRIGHTNESS
+ 	bool "Shiba inherited DSIM panel brightness"
+ 	depends on SHIBA_DISPLAY_TRIGGER_UNMASK && DEBUG_FS && !DRM_SAMSUNG_DSIM
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 625bf7d72f545c1fa5163054675ead11b2aa26d8..57d8a8d20ecc55f2f42a7ba078f7cfedc46e1df1 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_SHIBA_HSI2C11_ADAPTER) += shiba-hsi2c11-adapter.o
+ obj-$(CONFIG_SHIBA_HSI0_CLOCK_SNAPSHOT) += shiba-hsi0-clock-snapshot.o
+ obj-$(CONFIG_SHIBA_HSI2C11_SNAPSHOT) += shiba-hsi2c11-snapshot.o
+ obj-$(CONFIG_SHIBA_DISPLAY_HANDOFF_PROBE) += shiba-display-handoff-probe.o
++obj-$(CONFIG_SHIBA_STOCK_SIMPLEFB) += shiba-stock-simplefb.o
+ obj-$(CONFIG_SHIBA_DSIM_BRIGHTNESS) += shiba-dsim-brightness.o
+ obj-$(CONFIG_SHIBA_SPI_ADAPTER) += shiba-spi-adapter.o shiba-spi20-clock.o
+ obj-$(CONFIG_SHIBA_PERIC1_CLOCK_SNAPSHOT) += shiba-peric1-clock-snapshot.o
+diff --git a/drivers/soc/samsung/shiba-display-handoff-probe.c b/drivers/soc/samsung/shiba-display-handoff-probe.c
+index 02d690cec6c768d20f9c10b9cf4d5e610e2a58b0..f209b4d57d7e48e3caabfcbfe5b49d525e17221a 100644
+--- a/drivers/soc/samsung/shiba-display-handoff-probe.c
++++ b/drivers/soc/samsung/shiba-display-handoff-probe.c
+@@ -16,6 +16,7 @@
+ #include <linux/kernel.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/soc/samsung/shiba.h>
+ #include <linux/timekeeping.h>
+ 
+ #define SHIBA_DPP0_BASE		0x19900000
+@@ -130,6 +131,15 @@ static int __init shiba_display_handoff_probe_init(void)
+ 			for (j = 0; j < regions[i].count; j++)
+ 				values[i][j] = readl(regions[i].base +
+ 						     regions[i].offsets[j]);
++#ifdef CONFIG_SHIBA_STOCK_SIMPLEFB
++		if (values[0][0] || !shiba_scanout_matches(values[0][1]) ||
++		    values[0][2] || values[0][3] ||
++		    values[1][0] != SHIBA_DECON_RUNNING ||
++		    values[1][1] != SHIBA_TRIG_INHERITED) {
++			ret = -EINVAL;
++			goto cleanup;
++		}
++#endif
+ 		for (i = 0; i < ARRAY_SIZE(regions); i++)
+ 			for (j = 0; j < regions[i].count; j++)
+ 				pr_info("sample=%u uptime_ms=%llu block=%s offset=%04x value=%08x\n",
+@@ -142,6 +152,11 @@ static int __init shiba_display_handoff_probe_init(void)
+ 					   values[1][1]);
+ 	if (ret)
+ 		goto cleanup;
++#ifdef CONFIG_SHIBA_STOCK_SIMPLEFB
++	ret = shiba_register_scanout();
++	if (ret)
++		goto cleanup;
++#endif
+ #else
+ 	pr_info("complete; 2 samples, 6 registers; no display writes\n");
+ #endif
+diff --git a/drivers/soc/samsung/shiba-stock-simplefb.c b/drivers/soc/samsung/shiba-stock-simplefb.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9887be1807e3da7f3f2240b071a823fb4e758f3
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-stock-simplefb.c
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Pixel 8 MP bootloader scanout for a stock device tree. */
++#define pr_fmt(fmt) "shiba-stock-simplefb: " fmt
++
++#include <linux/init.h>
++#include <linux/ioport.h>
++#include <linux/libfdt.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/of_fdt.h>
++#include <linux/platform_data/simplefb.h>
++#include <linux/platform_device.h>
++#include <linux/soc/samsung/shiba.h>
++
++#define SHIBA_SPLASH_BASE	0xfac00000
++#define SHIBA_SPLASH_WIDTH	1080
++#define SHIBA_SPLASH_HEIGHT	2400
++#define SHIBA_SPLASH_STRIDE	(SHIBA_SPLASH_WIDTH * 4)
++#define SHIBA_SPLASH_BYTES	(SHIBA_SPLASH_HEIGHT * SHIBA_SPLASH_STRIDE)
++
++static bool shiba_scanout_reserved __initdata;
++
++/*
++ * At this point arm64 has reserved the kernel, initrd and firmware regions,
++ * but has not constructed the linear map yet. Only take an entire, free
++ * range of normal RAM. Leave DT-provided framebuffers to the OF driver.
++ */
++void __init shiba_reserve_scanout(void)
++{
++	const phys_addr_t size = PAGE_ALIGN(SHIBA_SPLASH_BYTES);
++	const char *model;
++
++	if (!initial_boot_params ||
++	    !of_flat_dt_is_compatible(of_get_flat_dt_root(), "google,ZUMA SHIBA"))
++		return;
++
++	model = of_flat_dt_get_machine_name();
++	if (!model || strcmp(model, "ZUMA SHIBA MP based on ZUMA"))
++		return;
++	if (fdt_path_offset(initial_boot_params, "/chosen/framebuffer") != -FDT_ERR_NOTFOUND ||
++	    fdt_path_offset(initial_boot_params,
++			    "/reserved-memory/splash@fac00000") != -FDT_ERR_NOTFOUND)
++		return;
++
++	if (!memblock_is_region_memory(SHIBA_SPLASH_BASE, size) ||
++	    !memblock_is_map_memory(SHIBA_SPLASH_BASE) ||
++	    memblock_is_region_reserved(SHIBA_SPLASH_BASE, size) ||
++	    memblock_mark_nomap(SHIBA_SPLASH_BASE, size)) {
++		pr_warn("cannot reserve the inherited scanout\n");
++		return;
++	}
++
++	shiba_scanout_reserved = true;
++	pr_info("excluded %llu bytes at %#x from the linear map\n",
++		(unsigned long long)size, SHIBA_SPLASH_BASE);
++}
++
++bool __init shiba_scanout_matches(u32 address)
++{
++	return shiba_scanout_reserved && address == SHIBA_SPLASH_BASE;
++}
++
++int __init shiba_register_scanout(void)
++{
++	const struct simplefb_platform_data data = {
++		.width = SHIBA_SPLASH_WIDTH,
++		.height = SHIBA_SPLASH_HEIGHT,
++		.stride = SHIBA_SPLASH_STRIDE,
++		.format = "a8r8g8b8",
++	};
++	const struct resource res = DEFINE_RES_MEM(SHIBA_SPLASH_BASE,
++						   SHIBA_SPLASH_BYTES);
++	struct platform_device *pdev;
++
++	if (!shiba_scanout_reserved)
++		return -ENODEV;
++	pdev = platform_device_register_resndata(NULL, "simple-framebuffer",
++						PLATFORM_DEVID_NONE,
++						&res, 1, &data, sizeof(data));
++	return PTR_ERR_OR_ZERO(pdev);
++}
+diff --git a/include/linux/soc/samsung/shiba.h b/include/linux/soc/samsung/shiba.h
+index bb6937874f81fdd3298a5b2c655a2b501c4260a2..c215e6ad324a9b75b633fb5977ad59525920c8e8 100644
+--- a/include/linux/soc/samsung/shiba.h
++++ b/include/linux/soc/samsung/shiba.h
+@@ -6,6 +6,12 @@
+ #include <linux/stddef.h>
+ #include <linux/types.h>
+ 
++#ifdef CONFIG_SHIBA_STOCK_SIMPLEFB
++void shiba_reserve_scanout(void);
++bool shiba_scanout_matches(u32 address);
++int shiba_register_scanout(void);
++#endif
++
+ #ifdef CONFIG_SHIBA_HSI0_CLOCK_SNAPSHOT
+ int shiba_hsi0_clock_snapshot(void __iomem *top);
+ #else

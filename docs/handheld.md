@@ -49,12 +49,48 @@ header and each payload. It refuses an existing output. The metadata matches
 the temporary boot format used for this hardware. The packer cannot install
 or sign an Android slot image.
 
+## Single-image v4 experiment
+
+The optional `embeddedKernel` uses the same stage 1 with the Android v4
+boot format. This tests a smaller change to the boot chain. The output is
+one temporary `boot.img`. It carries no DTB or external ramdisk. The kernel
+uses its built-in XZ archive and ignores the Android initramfs passed by the
+bootloader. The vendor kernel boot image still supplies the DTB. The v2
+image above remains the recovery path.
+
+Use the profile variables above, the `lz4` CLI and the December 2026121001
+factory ZIP with its detached signature. Keep the factory images and
+outputs outside Git. This board was checked at base index 3, overlay 18.
+Requalify the indices, stock tree and release when the installed firmware
+changes. The audit verifies the factory release on the host. It cannot
+identify the running slot on a connected device.
+
+```sh
+factory="$HOME/shiba-private/shiba-install-2026121001.zip"
+audit="$HOME/shiba-private/stock-2026121001.json"
+nix run .#shiba-stock-boot-audit -- "$factory" --device-tree 3 18 > "$audit"
+embedded=$(nix build --no-link --print-out-paths --impure --expr "$profile.embeddedKernel")
+python3 -B tests/handheld-image.py --v4 "$embedded" "$initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+v4="$HOME/shiba-private/handheld-2.img"
+python3 -B tools/shiba-handheld.py --kernel "$embedded" --ramdisk "$initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$v4"
+```
+
+The packer checks the linked kernel configuration and initramfs against
+the expected bytes using `System.map`. It verifies the legacy LZ4 payload,
+the empty Android ramdisk and the unpacked header. The stock tree lacks the
+v2 framebuffer reservation and display node. The experimental driver excludes
+the page-aligned scanout from the linear map after checking for memory
+conflicts. It requires two matching hardware samples before registering the
+1080×2400 framebuffer. These checks are specific to the development board.
+
 ## Boot and verify
 
 Keep a known-good recovery image and a record of the installed SSH host key.
 Select the intended Pixel by serial and confirm the product is `shiba` in
 bootloader fastboot. Check both slots before every boot. With the regular
-USB data cable connected, use `fastboot -s "$SHIBA_SERIAL" boot "$output"`.
+USB data cable connected, use `fastboot -s "$SHIBA_SERIAL" boot "$output"`
+for v2 or `fastboot -s "$SHIBA_SERIAL" boot "$v4"` for the v4 experiment.
 No flashing, slot selection, partitioning or enrollment is part of this test.
 
 Enter the existing disk passphrase on the handset. The keyboard and
@@ -102,6 +138,14 @@ git -C "$LINUX_SHIBA" diff --full-index \
 mobile=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.mobile-touch-root-source)
 sh tests/handheld.sh "$LINUX_SHIBA" "$mobile" "$(command -v ruby)"
 nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
+```
+
+For the complete host tests use linux-shiba at
+`a3746773507d48345572ebd994de7291f04996a1`, which includes the additional
+v4 patch. Verify that patch independently with
+
+```sh
+git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C

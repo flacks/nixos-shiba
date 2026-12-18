@@ -20,7 +20,8 @@ assert lib.assertMsg (builtins.length keys == 1 && lib.hasPrefix "ssh-ed25519 " 
 assert lib.assertMsg (builtins.length hashes == 1 && builtins.match "[a-f0-9]{64}" (builtins.head hashes) != null)
   "Provide the reviewed physical-root layout fingerprint.";
 assert lib.assertMsg (failures == [ ]) (builtins.toJSON failures);
-{
+rec {
   inherit (config.system.build) initialRamdisk;
   kernel = (import ../packages.nix { inherit inputs; }).kernel-handheld;
+  embeddedKernel = import ./handheld-v4.nix { inherit kernel initialRamdisk; };
 }
