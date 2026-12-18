@@ -532,15 +532,42 @@ minute later did the same. Linux still exposed the IPC device and served
 stage 1 over SSH. No KeyMint status code or key blob came back. Neither
 boot produced a sample, so cross-boot recovery remains untested.
 
-One dependency to check is Trusty secure storage. In the AOSP reference
+#### Secure storage boundary
+
+In the AOSP reference
 implementation, [key blob encryption](https://android.googlesource.com/platform/system/keymint/+/fda4e68d32f8dfc103e0283b4bfc41503ecfb19f/common/src/keyblob.rs#374)
 can use the factory reset secret even for a key without rollback resistance.
 The [Trusty secret manager](https://android.googlesource.com/trusty/app/keymint/+/refs/heads/main/secure_deletion_secret_manager.rs#450)
 can wait for the tamper-proof storage service.
 [Trusty storage](https://android.googlesource.com/trusty/app/storage/+/refs/heads/main/README.md)
-uses a proxy in the normal OS. The diagnostic boots have no such proxy.
-The timeout alone cannot identify which service is waiting on this Pixel.
-Check service readiness separately before considering any storage changes.
+uses a proxy in the normal OS.
+
+Both audited Shiba releases (2026120601 and 2026121001) start
+`storageproxyd` at `post-fs` after waiting for `/dev/sg1`. Their vendor
+init scripts select UFS, `/dev/trusty-ipc-dev0` and `/data/vendor/ss`.
+Both proxy binaries name `com.android.trusty.storage.proxy`. These checks
+used the signed installer archives offline. A generic SCSI device number
+is specific to enumeration order. Never assume the same path on NixOS.
+
+The installed kernel enumerated the RPMB well-known LUN in sysfs
+(`0xc144`, decimal 49476). Both the installed and disposable-key kernel
+configs omit `CHR_DEV_SG`, `BLK_DEV_BSG`, `SCSI_UFS_BSG` and `RPMB`.
+The diagnostic transport admits only the KeyMint port. The
+[AOSP UFS proxy](https://android.googlesource.com/platform/system/core/+/android16-qpr2-release/trusty/storage/proxy/rpmb.c)
+uses SECURITY PROTOCOL OUT even to send a read request, then SECURITY
+PROTOCOL IN for the reply. The handheld SCSI guard denies both commands.
+Adding a proxy binary alone would leave these restrictions in place.
+
+`tests/handheld.sh` checks the actual IPC connect filter and both UFS
+predicates on the host, including the RPMB commands with root writes
+armed. No hardware request is involved. This establishes a missing
+dependency for the stock proxy path. It does not establish where this
+device's GenerateKey stalled. Keep Android data and RPMB isolated.
+USB-Cereal showed Trusty startup and KeyMint messages before Linux on the
+installed boot. No secure OS messages appeared after Linux started on that
+profile, which omits the Trusty transport. First check whether a USB-only
+hardware-info query produces any corresponding Trusty messages on UART.
+Silence alone cannot distinguish a storage wait from other causes.
 
 ### Qualification sequence
 

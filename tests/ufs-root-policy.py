@@ -65,7 +65,7 @@ int allowed(const unsigned char *c, unsigned length, int direction,
         cls.libraries = {}
         for enabled in (0, 1):
             library = home / f'root-{enabled}.so'
-            subprocess.run(['rtk', 'proxy', 'cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-shared', '-fPIC', '-fsanitize=undefined', '-fno-sanitize-recover=undefined',
                 f'-DCONFIG_SHIBA_UFS_ROOT_WRITE={enabled}', str(source), '-o', str(library)],
                 check=True, capture_output=True, text=True, timeout=30)
@@ -186,7 +186,7 @@ int routed(const unsigned char *c, unsigned length, int direction,
         source = home / 'routing.c'
         source.write_text(self.source.read_text() + shim + wrapper.group() + export)
         library = home / 'routing.so'
-        subprocess.run(['rtk', 'proxy', 'cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
             '-shared', '-fPIC', '-fsanitize=undefined', '-fno-sanitize-recover=undefined',
             '-DCONFIG_SHIBA_UFS_ROOT_WRITE=1', str(source), '-o', str(library)],
             check=True, capture_output=True, text=True, timeout=30)
@@ -207,6 +207,12 @@ int routed(const unsigned char *c, unsigned length, int direction,
             (flush_frame(16), 3, 0, 4096, 0, True, True, True, True),
             (flush_frame(), 3, 0, 4096, 0, True, False, False, False),
         ]
+        # A root write grant must never admit storageproxyd's UFS RPMB
+        # passthrough on the RPMB well-known LUN or on the root LUN.
+        for opcode, direction in ((0xa2, 2), (0xb5, 1)):
+            cdb = bytes([opcode, 0xec, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0])
+            for lun in (0xc144, 0):
+                cases.append((cdb, direction, lun, 4096, 512, True, True, True, False))
         for raw, direction, lun, lbs, payload, controller, passthrough, armed, expected in cases:
             with self.subTest(cdb=raw.hex(), lun=lun, payload=payload, armed=armed, passthrough=passthrough):
                 data = (ctypes.c_ubyte * 32)(*raw)

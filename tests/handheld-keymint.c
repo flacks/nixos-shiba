@@ -94,6 +94,7 @@ int main(void)
 	assert(dn_connect_ioctl(&dn, long_name) == -ENAMETOOLONG);
 	assert(dn_connect_ioctl(&dn, "") == -EPERM);
 	assert(dn_connect_ioctl(&dn, "com.android.trusty.keymint.extra") == -EPERM);
+	assert(dn_connect_ioctl(&dn, "com.android.trusty.storage.proxy") == -EPERM);
 	assert(!connects);
 	wait_result = -ETIMEDOUT;
 	assert(dn_connect_ioctl(&dn, "com.android.trusty.keymint") == -ETIMEDOUT);

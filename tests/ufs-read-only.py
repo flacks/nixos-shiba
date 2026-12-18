@@ -71,6 +71,9 @@ with tempfile.TemporaryDirectory(prefix="shiba-ufs-read-only-") as d:
         check(False, 0x1b, 6, 3, **{f"b{field}": 1, "b4": 0x10})
     for direction in (0, 1, 2):
         check(False, 0x1b, 6, direction, b4=0x10)
+    # UFS RPMB uses SECURITY PROTOCOL IN and OUT, even for a read request.
+    for opcode, direction in ((0xa2, 2), (0xb5, 1)):
+        check(False, opcode, 12, direction, b1=0xec, b3=1, b8=2)
 
 core = (root / "drivers/ufs/core/ufshcd.c").read_text()
 queue = core[core.index("static enum scsi_qc_status ufshcd_queuecommand("):]

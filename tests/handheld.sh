@@ -15,6 +15,8 @@ python3 -B tests/handheld-slots.py
 python3 -B tests/handheld-uart.py
 python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
+python3 -B tests/ufs-read-only.py "$kernel"
+python3 -B tests/ufs-root-policy.py "$kernel"
 python3 -B tests/display-probe-kernel-config.py
 python3 -B tests/spi-zuma-clock.py "$kernel/drivers/spi/spi-s3c64xx.c"
 python3 -B tests/peric1-clock-callbacks.py "$kernel/drivers/clk/samsung/clk-shiba-peric1.c"
