@@ -1,0 +1,273 @@
+--- a/boot/init/lib/progress.rb
++++ b/boot/init/lib/progress.rb
+@@ -61,7 +61,7 @@
+     ret
+   end
+ 
+-  def self.ask(placeholder, label: nil)
++  def self.ask(placeholder, label: nil, cancel: nil)
+     identifier = "0x#{Random.rand(0xFFFFF).to_s(16)}"
+ 
+     previous_label = get(:label)
+@@ -73,7 +73,9 @@
+       placeholder: placeholder,
+     })
+ 
+-    value = loop do
++    loop do
++      break if cancel && cancel.call
++
+       ::ShibaWatchdog.tick
+       # Keep progress state updated for processes attaching late.
+       send_state()
+@@ -92,9 +94,8 @@
+       sleep(0.1)
+     end
+ 
++  ensure
+     update({label: previous_label, command: nil})
+-
+-    value
+   end
+ 
+   def self.kill()
+--- a/boot/init/tasks/luks.rb
++++ b/boot/init/tasks/luks.rb
+@@ -4,6 +4,7 @@
+   attr_reader :mapper
+ 
+   TRIES = 10
++  SSH_PASSWORD_INPUTS = ["ssh", "gui-or-ssh"].freeze
+ 
+   class ExistingLuksTask < StandardError
+   end
+@@ -24,7 +25,9 @@
+   end
+ 
+   def initialize(source, mapper, info)
+-    if Configuration["luksPasswordInput"] == "ssh" &&
++    @password_input = Configuration["luksPasswordInput"]
++    @ssh_password_input = SSH_PASSWORD_INPUTS.include?(@password_input)
++    if @ssh_password_input &&
+        !(mapper.is_a?(String) && mapper.match(/\A[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\z/))
+       raise ArgumentError.new("Invalid SSH LUKS mapping name")
+     end
+@@ -83,10 +86,11 @@
+     if @provider
+       @provider["mounts"].each { |mount| add_dependency(:Mount, mount) }
+     end
+-    if Configuration["luksPasswordInput"] == "ssh"
++    if @ssh_password_input
+       add_dependency(:Task, Tasks::DropbearSSHD.instance)
+       add_dependency(:Task, Tasks::ProgressSocket.instance)
+-    else
++    end
++    if @password_input != "ssh"
+       add_dependency(:Task, Tasks::Splash.instance)
+     end
+     self.class.register(@mapper, self)
+@@ -125,39 +129,57 @@
+       end
+     end
+ 
+-    if Configuration["luksPasswordInput"] == "ssh"
++    if @ssh_password_input
+       wait_for_ssh_unlock()
+       return
+     end
+-
++    return if unlock_with_gui()
++
++    System.failure("CRYPTSETUP_FAILED_UNLOCK", "Failed to unlock", "Could not unlock #{source}.\n\nTried #{TRIES} times.", color: "000000", delay: 60)
++  end
++
++  def unlock_with_gui(ssh_mapping = nil)
++    args = ["luksOpen", source, mapper, "--key-file=-", *@cryptsetup_args]
++    command = "cryptsetup"
++    if ssh_mapping
++      command = "/bin/mobile-luks-open-locked"
++      args = [mapper, "cryptsetup", *args]
++    end
++    cancel = -> { mapping_open?(ssh_mapping) } if ssh_mapping
+     TRIES.times do
+-      passphrase = Progress.ask("Passphrase for #{mapper}")
+-
++      passphrase = if cancel
++        Progress.ask("Passphrase for #{mapper}", cancel: cancel)
++      else
++        Progress.ask("Passphrase for #{mapper}")
++      end
++      return true if cancel && passphrase.nil?
+       begin
+         Progress.exec_with_message("Checking...") do
+-          args = [
+-            "luksOpen",
+-            source,
+-            mapper,
+-            "--key-file=-",
+-            *@cryptsetup_args,
+-          ]
+-          System.run_with_input(passphrase, "cryptsetup", *args)
++          System.run_with_input(passphrase, command, *args)
++        end
++        if ssh_mapping && !mapping_open?(ssh_mapping)
++          raise System::CommandError.new("Unlock did not create a block mapping")
+         end
+         Progress.update({label: nil})
+-
+-        # If we're there, we're done!
+-        return
++        return true
+       rescue System::CommandError
+-        Progress.update({label: "Wrong passphrase given..."})
++        return true if ssh_mapping && mapping_open?(ssh_mapping)
++        label = ssh_mapping ? "Unlock unsuccessful. Try again or use SSH." : "Wrong passphrase given..."
++        Progress.update({label: label})
+       ensure
+         # Release this reference; Ruby strings are not secure-erasure buffers.
+         passphrase = nil
+       end
+     end
+-
+-    # We failed multiple times.
+-    System.failure("CRYPTSETUP_FAILED_UNLOCK", "Failed to unlock", "Could not unlock #{source}.\n\nTried #{TRIES} times.", color: "000000", delay: 60)
++    false
++  end
++
++  def mapping_open?(path)
++    return false unless File.exist?(path)
++    unless File.stat(path).blockdev?
++      raise System::CommandError.new("Unlock did not create a block mapping")
++    end
++    true
+   end
+ 
+   def wait_for_ssh_unlock()
+@@ -177,13 +199,12 @@
+           raise System::CommandError.new("Could not publish SSH unlock readiness")
+         end
+       end
++      return if @password_input == "gui-or-ssh" && unlock_with_gui(path)
++
+       Progress.update({label: "Connect with SSH and run /bin/mobile-luks-unlock #{mapper}."})
+       loop do
+         ::ShibaWatchdog.tick
+-        if File.exist?(path)
+-          unless File.stat(path).blockdev?
+-            raise System::CommandError.new("SSH unlock did not create a block mapping")
+-          end
++        if mapping_open?(path)
+           Progress.update({label: nil})
+           return
+         end
+--- a/boot/luks-unlock/command.rb
++++ b/boot/luks-unlock/command.rb
+@@ -2,7 +2,8 @@
+ module HeadlessLuksUnlock
+   def self.command(config, mapper, path: (ENV["PATH"] || ""), files: File)
+     ssh = config["ssh"]
+-    unless config["luksPasswordInput"] == "ssh" && ssh.is_a?(Hash) && ssh["enabled"] == true
++    mode = config["luksPasswordInput"]
++    unless ["ssh", "gui-or-ssh"].include?(mode) && ssh.is_a?(Hash) && ssh["enabled"] == true
+       raise ArgumentError.new("SSH password input is not enabled")
+     end
+     unless mapper.is_a?(String) && mapper.match(/\A[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\z/)
+@@ -34,6 +35,6 @@
+     if info["bypassWorkqueues"]
+       args.concat ["--perf-no_read_workqueue", "--perf-no_write_workqueue"]
+     end
+-    args
++    mode == "gui-or-ssh" ? ["/bin/mobile-luks-open-locked", mapper, *args] : args
+   end
+ end
+--- /dev/null
++++ b/boot/luks-unlock/locked-open.sh
+@@ -0,0 +1,24 @@
++#!/bin/sh
++set -eu
++mapper=$1
++shift
++case "$mapper" in
++    ""|[!A-Za-z0-9]*|*[!A-Za-z0-9_.+-]*) exit 1 ;;
++esac
++test "${#mapper}" -le 128
++test "$#" -gt 0
++
++ready="/run/mobile-luks-unlock/$mapper.ready"
++mapping="/dev/mapper/$mapper"
++test -f "$ready" && test ! -L "$ready" || exit 1
++exec 9< "$ready"
++if ! flock -n 9; then
++    echo "An unlock attempt is already in progress." >&2
++    exit 75
++fi
++test -b "$mapping" && exit 0
++test ! -e "$mapping" && test ! -L "$mapping" || exit 1
++test -f "$ready" && test "$(cat "$ready")" = ready || exit 1
++
++# This shell holds the descriptor until cryptsetup exits.
++"$@"
+--- a/modules/luks.nix
++++ b/modules/luks.nix
+@@ -9,18 +9,20 @@
+   inherit (config.boot.initrd) luks;
+   providers = config.mobile.boot.stage-1.luks.unlockProviders;
+   passwordInput = config.mobile.boot.stage-1.luks.passwordInput;
++  sshInput = passwordInput != "gui";
+   ssh = config.mobile.boot.stage-1.ssh;
+ in
+ 
+ {
+   options.mobile.boot.stage-1.luks.passwordInput = lib.mkOption {
+-    type = lib.types.enum [ "gui" "ssh" ];
++    type = lib.types.enum [ "gui" "ssh" "gui-or-ssh" ];
+     default = "gui";
+     description = ''
+       Password input for stage-1 LUKS unlock. The ssh mode requires a key-only
+       stage-1 SSH listener and GUI disabled. Connect with ssh -t and run
+       /bin/mobile-luks-unlock MAPPING after the LUKS task reports readiness.
+       Cryptsetup prompts on that terminal; stage 1 does not read the password.
++      The gui-or-ssh mode also enables the on-screen passphrase prompt.
+       This does not supply watchdog ownership or standalone headless recovery.
+     '';
+   };
+@@ -64,14 +66,14 @@
+       assertions = lib.mapAttrsToList (name: _: {
+         assertion = builtins.hasAttr name luks.devices;
+         message = "LUKS unlock provider '${name}' has no boot.initrd.luks.devices entry.";
+-      }) providers ++ lib.optionals (passwordInput == "ssh") [
++      }) providers ++ lib.optionals sshInput [
+         {
+           assertion = ssh.enable && ssh.authorizedKeys != [ ] && !ssh.allowUnauthenticated;
+           message = "SSH LUKS password input requires authenticated stage-1 SSH with authorizedKeys.";
+         }
+         {
+-          assertion = !config.mobile.boot.stage-1.gui.enable;
+-          message = "SSH LUKS password input requires the stage-1 GUI to be disabled.";
++          assertion = config.mobile.boot.stage-1.gui.enable == (passwordInput == "gui-or-ssh");
++          message = "Match the stage-1 GUI setting to ssh or gui-or-ssh password input.";
+         }
+         {
+           assertion = lib.all (name: builtins.match "[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}" name != null)
+@@ -119,7 +121,7 @@
+         ];
+       };
+     })
+-    (lib.mkIf (passwordInput == "ssh") {
++    (lib.mkIf sshInput {
+       mobile.boot.stage-1.contents = [
+         {
+           object = "${pkgs.mobile-nixos.stage-1.boot-luks-unlock}/libexec/boot-luks-unlock.mrb";
+@@ -132,7 +134,11 @@
+           '';
+           symlink = "/bin/mobile-luks-unlock";
+         }
+-      ];
++      ] ++ lib.optional (passwordInput == "gui-or-ssh") {
++        object = pkgs.writeScript "mobile-luks-open-locked"
++          (builtins.readFile ../boot/luks-unlock/locked-open.sh);
++        symlink = "/bin/mobile-luks-open-locked";
++      };
+     })
+   ];
+ }

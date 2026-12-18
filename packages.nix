@@ -29,6 +29,11 @@ let
     src = mobileDeviceSource;
     patches = [ ./patches/mobile-ram-root.patch ];
   };
+  mobilePhysicalRootSource = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-physical-root";
+    src = mobileRamRootSource;
+    patches = [ ./patches/mobile-physical-root.patch ];
+  };
   ufsFilesystemWorker = pkgs.callPackage ./pkgs/ufs-filesystem-worker { };
   ufsImageRestoreWorker = pkgs.callPackage ./pkgs/ufs-image-restore-worker { };
   ufsImageReceiver = pkgs.callPackage ./pkgs/ufs-image-receiver { };
@@ -146,6 +151,25 @@ let
             ${./pkgs/kernel-root/verify-profile.py} --console .config
         '';
       });
+  # Keep the last physical-root hardware profile independent of the later
+  # RAM-only power experiments and of the older SSH-only console profile.
+  handheldKernelFrom = configOnly:
+    (watchdogKernelFrom inputs.linux-shiba-display ./pkgs/kernel-handheld/config
+      configOnly).overrideAttrs (old: {
+      pname = if configOnly then "shiba-handheld-config" else "shiba-handheld-kernel";
+      patches = [ ./patches/shiba-handheld.patch ];
+      patchFlags = [ "-p1" "--fuzz=0" ];
+      makeFlags = old.makeFlags ++ [ "CFLAGS_shiba-dsim-brightness.o=-Werror" ];
+      # Preserve the compiler seed used for the qualified backlight image.
+      NIX_OUTPATH_USED_AS_RANDOM_SEED = "mzr99k5pyc";
+      postConfigure = old.postConfigure + ''
+        python3 ${./pkgs/kernel-display-probe/verify-profile.py} \
+          ${./pkgs/kernel/verify-ufs-profile.py} \
+          ${./pkgs/kernel-system/verify-profile.py} \
+          ${./pkgs/kernel-root/verify-profile.py} --handheld .config
+        echo "7668b34f605df2bd527f2bdd4152fcb952eaaa9a4af1bc339d38be4ccc426814  .config" | sha256sum -c -
+      '';
+    });
   gptRepairKernelConfig =
     (watchdogKernelFrom inputs.linux-shiba-gpt-repair ./pkgs/kernel-gpt-repair/config true).overrideAttrs (old: {
       pname = "shiba-gpt-repair-kernel-config";
@@ -367,10 +391,11 @@ in {
   mobile-network-source = mobileNetworkSource;
   mobile-device-source = mobileDeviceSource;
   mobile-ram-root-source = mobileRamRootSource;
-  mobile-physical-root-source = pkgs.applyPatches {
-    name = "mobile-nixos-shiba-physical-root";
-    src = mobileRamRootSource;
-    patches = [ ./patches/mobile-physical-root.patch ];
+  mobile-physical-root-source = mobilePhysicalRootSource;
+  mobile-touch-root-source = pkgs.applyPatches {
+    name = "mobile-nixos-shiba-touch-root";
+    src = mobilePhysicalRootSource;
+    patches = [ ./patches/mobile-touch-unlock.patch ];
   };
   ufs-image-receiver = ufsImageReceiver;
   ufs-filesystem-worker = ufsFilesystemWorker;
@@ -466,6 +491,16 @@ in {
   kernel-display-probe = displayProbeKernelFrom false;
   kernel-display-console-config = displayConsoleKernelFrom true;
   kernel-display-console = displayConsoleKernelFrom false;
+  kernel-handheld-config = handheldKernelFrom true;
+  kernel-handheld = handheldKernelFrom false;
+  kernel-handheld-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
+    kernel = handheldKernelFrom false;
+    profile = "system-root";
+    configFile = "${handheldKernelFrom true}/config";
+    kernelPatches = [ ];
+    features = { };
+    randstructSeed = "";
+  };
   kernel-gpt-config = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config true;
   kernel-gpt = ufsKernelFrom inputs.linux-shiba-gpt "gpt-original" ./pkgs/kernel-gpt/config false;
   kernel-gpt-repair-config = gptRepairKernelConfig;

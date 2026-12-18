@@ -4,6 +4,7 @@ let
   cfg = stage1.shibaPhysicalRoot;
   devices = config.boot.initrd.luks.devices;
   kernel = stage1.kernel.package;
+  touchUnlock = stage1.luks.passwordInput == "gui-or-ssh";
   source = "/dev/disk/by-partlabel/nixos-root";
   release = "7.3.0-rc7-shiba-mobile-root1";
 in {
@@ -28,12 +29,14 @@ in {
         message = "Physical Shiba root requires google-shiba stage 1 system boot.";
       }
       {
-        assertion = !stage1.ramRoot.enable && !stage1.gui.enable && stage1.luks.passwordInput == "ssh";
-        message = "Physical Shiba root requires headless SSH unlock with RAM delivery disabled.";
+        assertion = !stage1.ramRoot.enable &&
+          (if touchUnlock then stage1.gui.enable
+           else !stage1.gui.enable && stage1.luks.passwordInput == "ssh");
+        message = "Physical Shiba root requires SSH or on-screen unlock with authenticated SSH fallback.";
       }
       {
         assertion = !(stage1.luks.unlockProviders ? mobile-root);
-        message = "Physical Shiba root requires its authenticated SSH passphrase path without an automatic unlock provider.";
+        message = "Shiba does not yet have a qualified hardware unlock provider.";
       }
       {
         assertion = stage1.ssh.enable && stage1.ssh.authorizedKeys != [ ] &&
@@ -63,6 +66,15 @@ in {
         assertion = kernel.modDirVersion == release && kernel.config.isYes "SHIBA_UFS_ROOT_WRITE" &&
           !(kernel.config.isYes "SHIBA_UFS_READ_ONLY");
         message = "Physical Shiba root requires its reviewed provisioned-root kernel.";
+      }
+      {
+        assertion = !touchUnlock ||
+          lib.all kernel.config.isYes [
+            "DRM_SIMPLEDRM" "SHIBA_DISPLAY_TRIGGER_UNMASK" "INPUT_EVDEV"
+            "TOUCHSCREEN_GOODIX_BERLIN_SPI" "REGULATOR_S2MPG14"
+            "SHIBA_SPI_ADAPTER" "SHIBA_DSIM_BRIGHTNESS"
+          ];
+        message = "Shiba on-screen unlock requires the built-in display, touch and power drivers.";
       }
     ];
     mobile.boot.stage-1 = {

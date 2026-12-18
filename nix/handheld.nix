@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The public SSH key and reviewed layout are machine-specific inputs.
+{ inputs, authorizedKey, layoutFile }:
+let
+  inherit (inputs.nixpkgs) lib;
+  lines = file: lib.filter (line: line != "") (lib.splitString "\n" (builtins.readFile file));
+  keys = lines authorizedKey;
+  hashes = lines layoutFile;
+  evaluated = import ./evaluate-shiba.nix {
+    inherit inputs;
+    profile = "physical-root-touch";
+    authorizedKeys = keys;
+    rootLayoutDigest = builtins.head hashes;
+  };
+  inherit (evaluated) config;
+  failures = map (item: item.message) (lib.filter (a: !a.assertion) config.assertions);
+in
+assert lib.assertMsg (builtins.length keys == 1 && lib.hasPrefix "ssh-ed25519 " (builtins.head keys))
+  "Provide one Ed25519 public key.";
+assert lib.assertMsg (builtins.length hashes == 1 && builtins.match "[a-f0-9]{64}" (builtins.head hashes) != null)
+  "Provide the reviewed physical-root layout fingerprint.";
+assert lib.assertMsg (failures == [ ]) (builtins.toJSON failures);
+{
+  inherit (config.system.build) initialRamdisk;
+  kernel = (import ../packages.nix { inherit inputs; }).kernel-handheld;
+}

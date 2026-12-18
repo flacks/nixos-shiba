@@ -5,7 +5,8 @@ import re
 import sys
 
 
-def verify(root, text, *, console=False):
+def verify(root, text, *, console=False, handheld=False):
+    console = console or handheld
     values = {}
     allowed_repeats = {'DRM', 'SYSFB_SIMPLEFB', 'FONT_8x16', 'VT'}
     repeated = {}
@@ -38,7 +39,12 @@ def verify(root, text, *, console=False):
              'SHIBA_HSI2C11_ADAPTER', 'SHIBA_HSI2C11_TRANSFERS',
              'SHIBA_HSI2C11_REPEATER_READ', 'SPI', 'SPI_MASTER',
              'SPI_S3C64XX', 'SHIBA_SPI_ADAPTER', 'INPUT_TOUCHSCREEN',
-             'TOUCHSCREEN_S6SY761')
+             *(('INPUT_EVDEV', 'TOUCHSCREEN_GOODIX_BERLIN_CORE',
+                'TOUCHSCREEN_GOODIX_BERLIN_SPI', 'I2C_SHIBA_ACPM',
+                'EXYNOS_ACPM_PROTOCOL', 'EXYNOS_MBOX', 'MFD_SEC_ACPM',
+                'REGULATOR_S2MPG14', 'SHIBA_DISPLAY_TRIGGER_UNMASK',
+                'BACKLIGHT_CLASS_DEVICE', 'SHIBA_DSIM_BRIGHTNESS')
+               if handheld else ('TOUCHSCREEN_S6SY761',)))
             if console else ('SHIBA_DISPLAY_HANDOFF_PROBE',)
         ),
     )
@@ -46,6 +52,8 @@ def verify(root, text, *, console=False):
         *root.base.RETIRED,
         'SHIBA_UFS_READ_ONLY', 'SHIBA_UFS_FILESYSTEM_TEST',
         'SHIBA_UFS_IMAGE_RESTORE_TEST', 'MODULES',
+        *(('TOUCHSCREEN_S6SY761', 'SHIBA_TOUCH_PROBE', 'PM_SLEEP')
+          if handheld else ()),
     )
     failures = [f'CONFIG_{name} must be built in'
                 for name in required if values.get(name) != 'y']
@@ -67,6 +75,9 @@ def load(name, path):
 
 if __name__ == '__main__':
     console = '--console' in sys.argv
+    handheld = '--handheld' in sys.argv
+    if handheld:
+        sys.argv.remove('--handheld')
     if console:
         sys.argv.remove('--console')
     if len(sys.argv) != 5:
@@ -80,8 +91,9 @@ if __name__ == '__main__':
     root.base = base
     root.system = system
     try:
-        verify(root, Path(sys.argv[4]).read_text(), console=console)
+        verify(root, Path(sys.argv[4]).read_text(), console=console, handheld=handheld)
     except ValueError as error:
         raise SystemExit(str(error)) from error
     print('PASS qualified root role plus ' +
-          ('simple-framebuffer console' if console else 'read-only display handoff probe'))
+          ('touch, console and backlight' if handheld else
+           'simple-framebuffer console' if console else 'read-only display handoff probe'))

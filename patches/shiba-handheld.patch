@@ -1,0 +1,2683 @@
+diff --git a/drivers/clk/samsung/clk-shiba-peric1.c b/drivers/clk/samsung/clk-shiba-peric1.c
+index 4989a0473c256e08767f7ec7a28f6b2d104da163..d20a161ae5a25683434bfe3bd3479f40a0e08c42 100644
+--- a/drivers/clk/samsung/clk-shiba-peric1.c
++++ b/drivers/clk/samsung/clk-shiba-peric1.c
+@@ -15,6 +15,7 @@
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of_address.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ 
+@@ -50,16 +51,17 @@ struct shiba_peric1 {
+ 	struct shiba_inherited_clk wdt_clocks[2];
+ };
+ 
++static const u32 shiba_pll_offsets[] = { 0x14c, 0x1cc, 0x20c, 0x24c };
++
+ static void shiba_read_state(struct shiba_peric1 *cmu,
+ 			     struct shiba_peric1_state *s)
+ {
+-	static const u32 pll_offsets[] = { 0x14c, 0x1cc, 0x20c, 0x24c };
+ 	static const u32 user_offsets[] = { 0x640, 0x610 };
+ 	unsigned int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(pll_offsets); i++) {
+-		s->pll[i][0] = readl(cmu->top + pll_offsets[i]);
+-		s->pll[i][1] = readl(cmu->top + pll_offsets[i] + 0x14);
++	for (i = 0; i < ARRAY_SIZE(shiba_pll_offsets); i++) {
++		s->pll[i][0] = readl(cmu->top + shiba_pll_offsets[i]);
++		s->pll[i][1] = readl(cmu->top + shiba_pll_offsets[i] + 0x14);
+ 	}
+ 	for (i = 0; i < 2; i++) {
+ 		s->mux[i] = readl(cmu->top + 0x10f4 + i * 4);
+@@ -125,12 +127,11 @@ static const struct clk_ops shiba_clock_ops = {
+ static void shiba_wdt_read_state(struct shiba_peric1 *cmu,
+ 				 struct shiba_wdt_clock_state *s)
+ {
+-	static const u32 pll_offsets[] = { 0x14c, 0x1cc, 0x20c, 0x24c };
+ 	unsigned int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(pll_offsets); i++) {
+-		s->pll[i][0] = readl(cmu->top + pll_offsets[i]);
+-		s->pll[i][1] = readl(cmu->top + pll_offsets[i] + 0x14);
++	for (i = 0; i < ARRAY_SIZE(shiba_pll_offsets); i++) {
++		s->pll[i][0] = readl(cmu->top + shiba_pll_offsets[i]);
++		s->pll[i][1] = readl(cmu->top + shiba_pll_offsets[i] + 0x14);
+ 	}
+ 	s->top_mux = readl(cmu->top + 0x10d0);
+ 	s->top_div = readl(cmu->top + 0x18c4);
+@@ -523,6 +524,8 @@ static int shiba_peric1_probe(struct platform_device *pdev)
+ 	if (wdt_consumer)
+ 		dev_info(dev, "inherited CL0 clocks: source=%lu pclk=%lu; lookup/enable passed; no clock writes\n",
+ 			 wdt_rates[SHIBA_WDT_SOURCE], wdt_rates[SHIBA_WDT_BUS]);
++	if (IS_ENABLED(CONFIG_SHIBA_SPI_ADAPTER))
++		platform_set_drvdata(pdev, cmu);
+ put_consumer:
+ 	of_node_put(wdt_consumer);
+ 	of_node_put(consumer);
+@@ -541,4 +544,54 @@ static struct platform_driver shiba_peric1_driver = {
+ 		.of_match_table = shiba_peric1_match,
+ 	},
+ };
++
++#ifdef CONFIG_SHIBA_SPI_ADAPTER
++static void shiba_read_spi20_top(struct shiba_peric1 *cmu,
++				struct shiba_spi20_top_snapshot *snapshot)
++{
++	u32 pll;
++
++	snapshot->mux = readl(cmu->top + 0x1098);
++	snapshot->div = readl(cmu->top + 0x1890);
++	snapshot->gate = readl(cmu->top + 0x20c0);
++	pll = shiba_pll_offsets[snapshot->mux & 3];
++	snapshot->pll_con3 = readl(cmu->top + pll);
++	snapshot->pll_con8 = readl(cmu->top + pll + 0x14);
++	snapshot->oscillator = cmu->oscillator;
++}
++
++int shiba_spi20_top_sample(struct shiba_spi20_top_snapshot *snapshot)
++{
++	struct shiba_spi20_top_snapshot before;
++	struct shiba_peric1 *cmu;
++	struct platform_device *pdev;
++	struct device_node *node;
++	int ret = -ENODEV;
++
++	node = of_find_node_by_path("/clock-controller@26040000");
++	if (!node)
++		return -ENODEV;
++	pdev = of_find_device_by_node(node);
++	of_node_put(node);
++	if (!pdev)
++		return -ENODEV;
++
++	/* Pin the existing mapping against unbind without waiting in the SPI path. */
++	if (!device_trylock(&pdev->dev)) {
++		ret = -EAGAIN;
++		goto put_provider;
++	}
++	cmu = platform_get_drvdata(pdev);
++	if (pdev->dev.driver == &shiba_peric1_driver.driver && cmu) {
++		shiba_read_spi20_top(cmu, &before);
++		shiba_read_spi20_top(cmu, snapshot);
++		ret = memcmp(&before, snapshot, sizeof(before)) ? -EAGAIN : 0;
++	}
++	device_unlock(&pdev->dev);
++put_provider:
++	put_device(&pdev->dev);
++	return ret;
++}
++#endif
++
+ builtin_platform_driver(shiba_peric1_driver);
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index 370071cc784d3079014d1868f7cdb892e5215e97..480ceb9b3af8f9737fe453a3b4daf7549d53769b 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -43,6 +43,9 @@
+ #define ACPM_TX_TIMEOUT_US		500000
+ 
+ #define ACPM_GS101_INITDATA_BASE	0xa000
++/* Fallback when the DT omits initdata-base; Zuma's signed tree uses the same. */
++#define ACPM_INITDATA_BASE_FALLBACK	0xa000
++#define ACPM_ZUMA_APM_INTGR		0x40
+ 
+ /**
+  * struct acpm_shmem - shared memory configuration information.
+@@ -200,6 +203,8 @@ struct acpm_info {
+ 	const struct acpm_rx_limits *rx_limits;
+ 	raw_spinlock_t rx_atomic_lock;
+ 	int rx_error;
++	/* Direct INTGR doorbell when the node has no mailbox phandle (Zuma). */
++	void __iomem *intgr;
+ };
+ 
+ /**
+@@ -240,6 +245,7 @@ struct acpm_rx_limits {
+  * @channel_policy: NULL preserves legacy descriptor admission.
+  * @rx_limits: NULL preserves unbounded, mutex-protected legacy polling.
+  * @populate_children: register child devices described in DT.
++ * @direct_doorbell: use the controller's INTGR when there is no mailbox phandle.
+  */
+ struct acpm_match_data {
+ 	loff_t initdata_base;
+@@ -248,6 +254,7 @@ struct acpm_match_data {
+ 	const struct acpm_channel_policy *channel_policy;
+ 	const struct acpm_rx_limits *rx_limits;
+ 	bool populate_children;
++	bool direct_doorbell;
+ };
+ 
+ #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
+@@ -672,6 +679,17 @@ static int acpm_send_doorbell(struct acpm_chan *achan, unsigned int id)
+ 	struct exynos_mbox_msg *msg = &achan->mbox_msg;
+ 	int ret;
+ 
++	/*
++	 * Zuma has no mailbox phandle: the vendor interface rings APM_INTGR
++	 * directly with the hardware ID of this request's SRAM queue.
++	 */
++	if (achan->acpm->intgr) {
++		if (achan->transport_dead)
++			return -ESHUTDOWN;
++		writel(BIT(achan->id), achan->acpm->intgr);
++		return 0;
++	}
++
+ 	msg->chan_id = id;
+ 	msg->chan_type = EXYNOS_MBOX_CHAN_TYPE_DOORBELL;
+ 	msg->result = -EINPROGRESS;
+@@ -746,12 +764,16 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
+ 			if (acpm->rx_error)
+ 				return acpm->rx_error;
+ 		}
+-		if (achan->transport_dead || !achan->chan)
++		if (achan->transport_dead)
+ 			return -ESHUTDOWN;
+-		/* Only this serialized producer may use the freshly bound queue. */
+-		if (mbox_chan_tx_slots_available(achan->chan) != achan->tx_slots) {
+-			acpm_close_mbox(achan);
+-			return -EIO;
++		if (!acpm->intgr) {
++			if (!achan->chan)
++				return -ESHUTDOWN;
++			/* Only this serialized producer may use the freshly bound queue. */
++			if (mbox_chan_tx_slots_available(achan->chan) != achan->tx_slots) {
++				acpm_close_mbox(achan);
++				return -EIO;
++			}
+ 		}
+ 
+ 		tx_front = readl(achan->tx.front);
+@@ -1102,6 +1124,25 @@ static int acpm_channels_init(struct acpm_info *acpm)
+ 
+ 	count = readl(&shmem->num_chans);
+ 	offset = readl(&shmem->chans);
++	/*
++	 * Bounded read-only dump of the firmware header and the first
++	 * descriptors, so a rejected table can be compared with the expected
++	 * ABI instead of guessed at. No registers are written.
++	 */
++	dev_info(dev, "shmem: num_chans=%u chans_off=0x%x sram=%zu headroom=%u\n",
++		 count, offset, acpm->sram_size, acpm->rx_headroom);
++	for (i = 0; i < min_t(u32, count, 16) &&
++		    acpm_sram_range(acpm->sram_size, offset, count, sizeof(*chans_shmem)); i++) {
++		struct acpm_chan_shmem __iomem *c = acpm->sram_base + offset + i * sizeof(*c);
++
++		dev_info(dev, "chan%u: id=%u res=%08x %08x %08x rx=%u/%u/%u tx=%u/%u/%u qlen=%u mlen=%u res2=%08x %08x poll=%u\n",
++			 i, readl(&c->id), readl(&c->reserved[0]), readl(&c->reserved[1]),
++			 readl(&c->reserved[2]), readl(&c->rx_rear), readl(&c->rx_front),
++			 readl(&c->rx_base), readl(&c->tx_rear), readl(&c->tx_front),
++			 readl(&c->tx_base), readl(&c->qlen), readl(&c->mlen),
++			 readl(&c->reserved2[0]), readl(&c->reserved2[1]),
++			 readl(&c->poll_completion));
++	}
+ 	if (acpm->channel_policy &&
+ 	    (!count || count > 16 || acpm->channel_policy->mask >> count))
+ 		return -EINVAL;
+@@ -1156,6 +1197,8 @@ static int acpm_channels_init(struct acpm_info *acpm)
+ 
+ 		if (!achan->admitted)
+ 			continue;
++		if (acpm->intgr)
++			continue;
+ 		ret = acpm_request_mbox(achan);
+ 		if (ret)
+ 			return ret;
+@@ -1203,7 +1246,10 @@ static int acpm_probe(struct platform_device *pdev)
+ 	struct device_node *shmem;
+ 	struct acpm_info *acpm;
+ 	resource_size_t size;
+-	struct resource res;
++	struct resource res, *res_int;
++	struct device_node *mbox_np;
++	u32 dt_base;
++	loff_t initdata_base;
+ 	int ret;
+ 
+ 	acpm = devm_kzalloc(dev, sizeof(*acpm), GFP_KERNEL);
+@@ -1225,19 +1271,31 @@ static int acpm_probe(struct platform_device *pdev)
+ 	     acpm->channel_policy->mask & ~GENMASK(15, 0)))
+ 		return dev_err_probe(dev, -EINVAL, "Invalid channel mask.\n");
+ 
++	/*
++	 * GS101 points at a separate shmem node. Zuma's signed tree has no
++	 * such phandle: the ACPM SRAM is the second entry of this node's reg
++	 * (0x15700000/0x58000), so fall back to the node's own resource.
++	 */
+ 	shmem = of_parse_phandle(dev->of_node, "shmem", 0);
+-	ret = of_address_to_resource(shmem, 0, &res);
+-	of_node_put(shmem);
++	if (shmem) {
++		ret = of_address_to_resource(shmem, 0, &res);
++		of_node_put(shmem);
++	} else {
++		ret = of_address_to_resource(dev->of_node, 1, &res);
++	}
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+ 				     "Failed to get shared memory.\n");
+ 
+ 	size = resource_size(&res);
++	initdata_base = match_data->initdata_base;
++	if (!of_property_read_u32(dev->of_node, "initdata-base", &dt_base))
++		initdata_base = dt_base;
+ 	/* The firmware offsets and existing runtime slot products are u32. */
+ 	if (resource_type(&res) != IORESOURCE_MEM ||
+ 	    !IS_ALIGNED(res.start, sizeof(u32)) || size > U32_MAX ||
+-	    match_data->initdata_base < 0 || (u64)match_data->initdata_base > size ||
+-	    !acpm_sram_range(size, match_data->initdata_base, 1, sizeof(*acpm->shmem)))
++	    initdata_base < 0 || (u64)initdata_base > size ||
++	    !acpm_sram_range(size, initdata_base, 1, sizeof(*acpm->shmem)))
+ 		return dev_err_probe(dev, -EINVAL, "Invalid shared memory extent.\n");
+ 	acpm->sram_size = size;
+ 	acpm->sram_base = devm_ioremap(dev, res.start, size);
+@@ -1245,7 +1303,23 @@ static int acpm_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, -ENOMEM,
+ 				     "Failed to ioremap shared memory.\n");
+ 
+-	acpm->shmem = acpm->sram_base + match_data->initdata_base;
++	/*
++	 * Zuma's signed tree gives the mailbox register block as reg[0].
++	 * Its AP-to-APM doorbell is INTGR1 within that block.
++	 */
++	mbox_np = of_parse_phandle(dev->of_node, "mboxes", 0);
++	if (!mbox_np && match_data->direct_doorbell) {
++		res_int = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++		if (!res_int || resource_size(res_int) < ACPM_ZUMA_APM_INTGR + sizeof(u32))
++			return dev_err_probe(dev, -EINVAL, "Invalid ACPM mailbox extent\n");
++		acpm->intgr = devm_ioremap_resource(dev, res_int);
++		if (IS_ERR(acpm->intgr))
++			return PTR_ERR(acpm->intgr);
++		acpm->intgr += ACPM_ZUMA_APM_INTGR;
++	}
++	of_node_put(mbox_np);
++
++	acpm->shmem = acpm->sram_base + initdata_base;
+ 	acpm->dev = dev;
+ 
+ 	ret = acpm_channels_init(acpm);
+@@ -1399,11 +1473,35 @@ static const struct acpm_match_data acpm_gs101 = {
+ 	.populate_children = true,
+ };
+ 
++/*
++ * Zuma: the signed tree sets initdata-base=0xa000 over 0x58000 of SRAM. The
++ * transport requires two-entry RX-front spacing with qlen>=3. No Zuma DVFS
++ * clock names are established, so no clock child is registered; the PMIC
++ * child devices still come from DT.
++ */
++static const struct acpm_channel_policy acpm_zuma_policy = {
++	/* PMIC uses IPC2; the other firmware queues have separate owners. */
++	.mask = BIT(2),
++};
++
++static const struct acpm_match_data acpm_zuma = {
++	.initdata_base = ACPM_INITDATA_BASE_FALLBACK,
++	.acpm_clk_dev_name = NULL,
++	.rx_headroom = 2,
++	.channel_policy = &acpm_zuma_policy,
++	.populate_children = true,
++	.direct_doorbell = true,
++};
++
+ static const struct of_device_id acpm_match[] = {
+ 	{
+ 		.compatible = "google,gs101-acpm-ipc",
+ 		.data = &acpm_gs101,
+ 	},
++	{
++		.compatible = "google,gs-acpm-ipc",
++		.data = &acpm_zuma,
++	},
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, acpm_match);
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index d7b89508311ffc6cbe1ccd302a6e84dfa83bf6fe..20a71171cbe66e5c10a5dcf4807e49a18df004cf 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -672,6 +672,15 @@ config I2C_EMEV2
+ 	  If you say yes to this option, support will be included for the
+ 	  I2C interface on the Renesas Electronics EM/EV family of processors.
+ 
++config I2C_SHIBA_ACPM
++	bool "Shiba ACPM MFD bus container"
++	depends on OF && OF_DYNAMIC && (ARCH_EXYNOS || COMPILE_TEST)
++	help
++	  The "google,i2c-acpm" node on Shiba hosts the S2MPG14 PMIC. ACPM
++	  traffic is owned by the ACPM protocol driver, so this driver only
++	  populates the node's children as platform devices; it performs no
++	  I2C transfers.
++
+ config I2C_EXYNOS5
+ 	tristate "Exynos high-speed I2C driver"
+ 	depends on OF
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index 3755c54b3d82844593be3ad9eebb7d044514a88a..3abb70dc4a8bbd4de8da8ea7621de361036b5a89 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -64,6 +64,7 @@ i2c-designware-pci-y					:= i2c-designware-pcidrv.o
+ obj-$(CONFIG_I2C_DIGICOLOR)	+= i2c-digicolor.o
+ obj-$(CONFIG_I2C_EG20T)		+= i2c-eg20t.o
+ obj-$(CONFIG_I2C_EMEV2)		+= i2c-emev2.o
++obj-$(CONFIG_I2C_SHIBA_ACPM)	+= i2c-shiba-acpm.o
+ obj-$(CONFIG_I2C_EXYNOS5)	+= i2c-exynos5.o
+ obj-$(CONFIG_I2C_GPIO)		+= i2c-gpio.o
+ obj-$(CONFIG_I2C_HIGHLANDER)	+= i2c-highlander.o
+diff --git a/drivers/i2c/busses/i2c-shiba-acpm.c b/drivers/i2c/busses/i2c-shiba-acpm.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..556d160c3b585a1d4fcc6d9a4eac5f86396b7732
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-shiba-acpm.c
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Shiba ACPM MFD bus: the container for the S2MPG14 PMIC.
++ *
++ * The signed Zuma tree describes acpm_mfd_bus@15500000 as "google,i2c-acpm"
++ * with the PMIC as its child. ACPM traffic goes through the ACPM protocol
++ * handle that the PMIC driver looks up from this node, not through I2C
++ * transfers, so the node only has to expose its children as platform
++ * devices.
++ *
++ * The regulators-only PMIC profile owns no IRQ, wakeup or system-power
++ * resources and rejects nodes that declare them. Rather than silently
++ * weakening that guard, remove exactly those properties from the PMIC child
++ * here, the same way the watchdog adapter removes properties from its node,
++ * and say so in the log.
++ *
++ * The signed Shiba tree also declares the full set of PMIC rails. Limit
++ * the live tree to the rails backed by a Linux regulator descriptor before
++ * creating the PMIC platform device.
++ */
++
++#include <linux/firmware/samsung/exynos-acpm-protocol.h>
++#include <linux/mfd/samsung/s2mpg14.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++
++static const char * const shiba_acpm_pmic_unowned[] = {
++	"interrupts", "interrupt-parent", "interrupts-extended",
++	"wakeup-source", "system-power-controller",
++};
++
++static int shiba_acpm_filter_rails(struct device *dev, struct of_changeset *cs,
++				 struct device_node *pmic)
++{
++	struct device_node *regulators __free(device_node) =
++		of_get_child_by_name(pmic, "regulators");
++	int ret;
++
++	if (!of_device_is_available(regulators))
++		return 0;
++
++	for_each_available_child_of_node_scoped(regulators, rail) {
++		if (s2mpg14_regulator_id_from_node(rail, true) >= 0)
++			continue;
++
++		dev_info(dev, "disabling unsupported regulator %pOF\n", rail);
++		if (of_property_present(rail, "status"))
++			ret = of_changeset_update_prop_string(cs, rail, "status", "disabled");
++		else
++			ret = of_changeset_add_prop_string(cs, rail, "status", "disabled");
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static void shiba_acpm_revert_changes(void *data)
++{
++	struct of_changeset *cs = data;
++	int ret;
++
++	ret = of_changeset_revert(cs);
++	if (ret)
++		pr_warn("Shiba ACPM: failed to revert PMIC changeset: %d\n", ret);
++	of_changeset_destroy(cs);
++}
++
++static int shiba_acpm_mfd_probe(struct platform_device *pdev)
++{
++	struct device_node *pmic __free(device_node) = NULL;
++	struct device_node *acpm_np;
++	struct of_changeset *cs;
++	struct acpm_handle *acpm;
++	int ret;
++
++	/* The ACPM device is a sibling, so locate it by compatible. */
++	acpm_np = of_find_compatible_node(NULL, NULL, "google,gs-acpm-ipc");
++	if (!acpm_np)
++		acpm_np = of_find_compatible_node(NULL, NULL, "google,gs101-acpm-ipc");
++	if (!acpm_np)
++		return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "no ACPM node\n");
++	acpm = devm_acpm_get_by_node(&pdev->dev, acpm_np);
++	of_node_put(acpm_np);
++	if (IS_ERR(acpm))
++		return dev_err_probe(&pdev->dev, PTR_ERR(acpm), "failed to get acpm\n");
++	platform_set_drvdata(pdev, acpm);
++
++	pmic = of_get_next_available_child(pdev->dev.of_node, NULL);
++	if (!pmic)
++		return devm_of_platform_populate(&pdev->dev);
++
++	cs = devm_kzalloc(&pdev->dev, sizeof(*cs), GFP_KERNEL);
++	if (!cs)
++		return -ENOMEM;
++	of_changeset_init(cs);
++	ret = 0;
++	for (unsigned int i = 0; !ret && i < ARRAY_SIZE(shiba_acpm_pmic_unowned); i++) {
++		struct property *prop = of_find_property(pmic, shiba_acpm_pmic_unowned[i], NULL);
++
++		if (!prop)
++			continue;
++		dev_info(&pdev->dev, "removing unowned %s from %pOF\n",
++			 shiba_acpm_pmic_unowned[i], pmic);
++		ret = of_changeset_remove_property(cs, pmic, prop);
++	}
++	if (!ret && of_machine_is_compatible("google,ZUMA SHIBA") &&
++	    of_device_is_compatible(pmic, "samsung,s2mpg14mfd"))
++		ret = shiba_acpm_filter_rails(&pdev->dev, cs, pmic);
++	if (!ret)
++		ret = of_changeset_apply(cs);
++	if (ret) {
++		of_changeset_destroy(cs);
++		return dev_err_probe(&pdev->dev, ret, "failed to prepare PMIC device tree\n");
++	}
++
++	/* Depopulate children before restoring their original properties. */
++	ret = devm_add_action_or_reset(&pdev->dev, shiba_acpm_revert_changes, cs);
++	if (ret)
++		return ret;
++
++	return devm_of_platform_populate(&pdev->dev);
++}
++
++static const struct of_device_id shiba_acpm_mfd_match[] = {
++	{ .compatible = "google,i2c-acpm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, shiba_acpm_mfd_match);
++
++static struct platform_driver shiba_acpm_mfd_driver = {
++	.probe = shiba_acpm_mfd_probe,
++	.driver = {
++		.name = "i2c-acpm",
++		.of_match_table = shiba_acpm_mfd_match,
++	},
++};
++module_platform_driver(shiba_acpm_mfd_driver);
++
++MODULE_DESCRIPTION("Shiba ACPM MFD bus container");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/goodix_berlin_core.c b/drivers/input/touchscreen/goodix_berlin_core.c
+index b0938a4f3fec3040ef00b0207b44812d670584af..f0ea83cebd84cb8ec85a1cec5a38638dc2186fd6 100644
+--- a/drivers/input/touchscreen/goodix_berlin_core.c
++++ b/drivers/input/touchscreen/goodix_berlin_core.c
+@@ -38,6 +38,7 @@
+ #include "goodix_berlin.h"
+ 
+ #define GOODIX_BERLIN_MAX_TOUCH			10
++#define GOODIX_BERLIN_MAX_POINT_SIZE		14
+ 
+ #define GOODIX_BERLIN_NORMAL_RESET_DELAY_MS	100
+ 
+@@ -142,7 +143,7 @@ struct goodix_berlin_touch {
+ 	__le16 x;
+ 	__le16 y;
+ 	__le16 w;
+-};
++} __packed;
+ #define GOODIX_BERLIN_TOUCH_SIZE	sizeof(struct goodix_berlin_touch)
+ 
+ struct goodix_berlin_header {
+@@ -156,8 +157,7 @@ struct goodix_berlin_header {
+ 
+ struct goodix_berlin_event {
+ 	struct goodix_berlin_header hdr;
+-	/* The data below is u16/__le16 aligned */
+-	u8 data[GOODIX_BERLIN_TOUCH_SIZE * GOODIX_BERLIN_MAX_TOUCH +
++	u8 data[GOODIX_BERLIN_MAX_POINT_SIZE * GOODIX_BERLIN_MAX_TOUCH +
+ 		GOODIX_BERLIN_CHECKSUM_SIZE];
+ };
+ 
+@@ -174,6 +174,7 @@ struct goodix_berlin_core {
+ 
+ 	/* Runtime parameters extracted from IC_INFO buffer  */
+ 	u32 touch_data_addr;
++	u16 point_size;
+ 
+ 	const struct goodix_berlin_ic_data *ic_data;
+ 
+@@ -321,8 +322,9 @@ static int goodix_berlin_read_version(struct goodix_berlin_core *cd)
+ static int goodix_berlin_parse_ic_info(struct goodix_berlin_core *cd,
+ 				       const u8 *data, u16 length)
+ {
+-	struct goodix_berlin_ic_info_misc *misc;
++	const struct goodix_berlin_ic_info_misc *misc;
+ 	unsigned int offset = 0;
++	u16 head_size, point_size;
+ 
+ 	offset += sizeof(__le16); /* length */
+ 	offset += sizeof(struct goodix_berlin_ic_info_version);
+@@ -347,8 +349,23 @@ static int goodix_berlin_parse_ic_info(struct goodix_berlin_core *cd,
+ 	ADVANCE_LE16_PARAMS(); /* stylus_freq_num */
+ #undef ADVANCE_LE16_PARAMS
+ 
+-	misc = (struct goodix_berlin_ic_info_misc *)&data[offset];
++	if (offset + offsetofend(struct goodix_berlin_ic_info_misc, point_struct_len) +
++	    GOODIX_BERLIN_CHECKSUM_SIZE > length)
++		goto invalid_offset;
++
++	misc = (const struct goodix_berlin_ic_info_misc *)&data[offset];
++	head_size = le16_to_cpu(misc->touch_data_head_len);
++	point_size = le16_to_cpu(misc->point_struct_len) ?: GOODIX_BERLIN_TOUCH_SIZE;
++	if ((head_size && head_size != GOODIX_BERLIN_HEADER_SIZE) ||
++	    point_size < GOODIX_BERLIN_TOUCH_SIZE ||
++	    point_size > GOODIX_BERLIN_MAX_POINT_SIZE) {
++		dev_err(cd->dev, "Unsupported touch layout: header %u bytes, point %u bytes\n",
++			head_size, point_size);
++		return -EINVAL;
++	}
++
+ 	cd->touch_data_addr = le32_to_cpu(misc->touch_data_addr);
++	cd->point_size = point_size;
+ 
+ 	return 0;
+ 
+@@ -410,20 +427,21 @@ static int goodix_berlin_get_ic_info(struct goodix_berlin_core *cd)
+ 		return -EINVAL;
+ 	}
+ 
++	dev_info(cd->dev, "IC info %u bytes, touch data at %#x, %u bytes per contact\n",
++		 length, cd->touch_data_addr, cd->point_size);
+ 	return 0;
+ }
+ 
+ static int goodix_berlin_get_remaining_contacts(struct goodix_berlin_core *cd,
+ 						int n)
+ {
+-	size_t offset = 2 * GOODIX_BERLIN_TOUCH_SIZE +
+-				GOODIX_BERLIN_CHECKSUM_SIZE;
++	size_t offset = 2 * cd->point_size + GOODIX_BERLIN_CHECKSUM_SIZE;
+ 	u32 addr = cd->touch_data_addr + GOODIX_BERLIN_HEADER_SIZE + offset;
+ 	int error;
+ 
+ 	error = regmap_raw_read(cd->regmap, addr,
+ 				&cd->event.data[offset],
+-				(n - 2) * GOODIX_BERLIN_TOUCH_SIZE);
++				(n - 2) * cd->point_size);
+ 	if (error) {
+ 		dev_err_ratelimited(cd->dev, "failed to get touch data, %d\n",
+ 				    error);
+@@ -435,14 +453,12 @@ static int goodix_berlin_get_remaining_contacts(struct goodix_berlin_core *cd,
+ 
+ static void goodix_berlin_report_state(struct goodix_berlin_core *cd, int n)
+ {
+-	struct goodix_berlin_touch *touch_data =
+-			(struct goodix_berlin_touch *)cd->event.data;
+-	struct goodix_berlin_touch *t;
+ 	int i;
+ 	u8 type, id;
+ 
+ 	for (i = 0; i < n; i++) {
+-		t = &touch_data[i];
++		const struct goodix_berlin_touch *t =
++			(const struct goodix_berlin_touch *)&cd->event.data[i * cd->point_size];
+ 
+ 		type = FIELD_GET(GOODIX_BERLIN_POINT_TYPE_MASK, t->status);
+ 		if (type == GOODIX_BERLIN_POINT_TYPE_STYLUS ||
+@@ -491,7 +507,7 @@ static void goodix_berlin_touch_handler(struct goodix_berlin_core *cd)
+ 	}
+ 
+ 	if (touch_num) {
+-		int len = touch_num * GOODIX_BERLIN_TOUCH_SIZE +
++		int len = touch_num * cd->point_size +
+ 			  GOODIX_BERLIN_CHECKSUM_SIZE;
+ 		if (!goodix_berlin_checksum_valid(cd->event.data, len)) {
+ 			dev_err(cd->dev, "touch data checksum error: %*ph\n",
+@@ -519,45 +535,14 @@ static irqreturn_t goodix_berlin_irq(int irq, void *data)
+ 	struct goodix_berlin_core *cd = data;
+ 	int error;
+ 
+-	/*
+-	 * First, read buffer with space for 2 touch events:
+-	 * - GOODIX_BERLIN_HEADER_SIZE = 8 bytes
+-	 * - GOODIX_BERLIN_TOUCH_SIZE * 2 = 16 bytes
+-	 * - GOODIX_BERLIN_CHECKLSUM_SIZE = 2 bytes
+-	 * For a total of 26 bytes.
+-	 *
+-	 * If only a single finger is reported, we will read 8 bytes more than
+-	 * needed:
+-	 * - bytes 0-7:   Header (GOODIX_BERLIN_HEADER_SIZE)
+-	 * - bytes 8-15:  Finger 0 Data
+-	 * - bytes 24-25: Checksum
+-	 * - bytes 18-25: Unused 8 bytes
+-	 *
+-	 * If 2 fingers are reported, we would have read the exact needed
+-	 * amount of data and checksum would be at the end of the buffer:
+-	 * - bytes 0-7:   Header (GOODIX_BERLIN_HEADER_SIZE)
+-	 * - bytes 8-15:  Finger 0 Bytes 0-7
+-	 * - bytes 16-23: Finger 1 Bytes 0-7
+-	 * - bytes 24-25: Checksum
+-	 *
+-	 * If more than 2 fingers were reported, the "Checksum" bytes would
+-	 * in fact contain part of the next finger data, and then
+-	 * goodix_berlin_get_remaining_contacts() would complete the buffer
+-	 * with the missing bytes, including the trailing checksum.
+-	 * For example, if 3 fingers are reported, then we would do:
+-	 * Read 1:
+-	 * - bytes 0-7:   Header (GOODIX_BERLIN_HEADER_SIZE)
+-	 * - bytes 8-15:  Finger 0 Bytes 0-7
+-	 * - bytes 16-23: Finger 1 Bytes 0-7
+-	 * - bytes 24-25: Finger 2 Bytes 0-1
+-	 * Read 2 (with length of (3 - 2) * 8 = 8 bytes):
+-	 * - bytes 26-31: Finger 2 Bytes 2-7
+-	 * - bytes 32-33: Checksum
++	/* Prefetch the header, two points, and space for the checksum.
++	 * For more than two points, the last two bytes start the third point.
++	 * goodix_berlin_get_remaining_contacts() reads the rest of the frame.
+ 	 */
+ 	error = regmap_raw_read(cd->regmap, cd->touch_data_addr,
+ 				&cd->event,
+ 				GOODIX_BERLIN_HEADER_SIZE +
+-					2 * GOODIX_BERLIN_TOUCH_SIZE +
++					2 * cd->point_size +
+ 					GOODIX_BERLIN_CHECKSUM_SIZE);
+ 	if (error) {
+ 		dev_warn_ratelimited(cd->dev,
+diff --git a/drivers/mfd/sec-acpm.c b/drivers/mfd/sec-acpm.c
+index e67af0a586be5bb43656fd48b212815c0c13dcc3..a58507ba13e69ef6f147da0210f51cb2523193ff 100644
+--- a/drivers/mfd/sec-acpm.c
++++ b/drivers/mfd/sec-acpm.c
+@@ -397,8 +397,10 @@ static const struct regmap_config s2mpg14_regmap_config_common = {
+ };
+ 
+ static const struct regmap_range s2mpg14_pmic_registers[] = {
++	regmap_reg_range(S2MPG14_PMIC_L4CTRL, S2MPG14_PMIC_L4CTRL),
+ 	regmap_reg_range(S2MPG14_PMIC_L8CTRL, S2MPG14_PMIC_L9CTRL),
+ 	regmap_reg_range(S2MPG14_PMIC_L19CTRL, S2MPG14_PMIC_L19CTRL),
++	regmap_reg_range(S2MPG14_PMIC_L25CTRL, S2MPG14_PMIC_L25CTRL),
+ 	regmap_reg_range(S2MPG14_PMIC_LDO_CTRL1, S2MPG14_PMIC_LDO_CTRL1),
+ };
+ 
+@@ -592,9 +594,14 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
+ 	     device_property_present(dev, "system-power-controller")))
+ 		return dev_err_probe(dev, -EINVAL, "Unsupported regulator-only PMIC property\n");
+ 
+-	acpm = devm_acpm_get_by_node(dev, dev->parent->of_node);
+-	if (IS_ERR(acpm))
+-		return dev_err_probe(dev, PTR_ERR(acpm), "failed to get acpm\n");
++	/*
++	 * The ACPM handle comes from the "google,i2c-acpm" container that hosts
++	 * this PMIC; it is a sibling of the ACPM node, not an ancestor.
++	 */
++	acpm = dev_get_drvdata(dev->parent);
++	if (!acpm)
++		return dev_err_probe(dev, -EPROBE_DEFER, "no ACPM handle from %s\n",
++				     dev_name(dev->parent));
+ 
+ 	irq = 0;
+ 	if (!pdata->regulators_only) {
+@@ -681,6 +688,8 @@ static const struct sec_pmic_acpm_platform_data s2mpg14_data = {
+ 
+ static const struct of_device_id sec_pmic_acpm_of_match[] = {
+ 	{ .compatible = "samsung,s2mpg14-pmic", .data = &s2mpg14_data, },
++	/* The signed Zuma tree names the node s2mpg14mfd. */
++	{ .compatible = "samsung,s2mpg14mfd", .data = &s2mpg14_data },
+ 	{ .compatible = "samsung,s2mpg10-pmic", .data = &s2mpg10_data, },
+ 	{ .compatible = "samsung,s2mpg11-pmic", .data = &s2mpg11_data, },
+ 	{ },
+diff --git a/drivers/regulator/s2mpg14-regulator.c b/drivers/regulator/s2mpg14-regulator.c
+index 12cd9ea48bfed3d7b52d2edb4cfc0c2e51346663..d24ae4ac1622d84bfbd94a893adda3923d0977ae 100644
+--- a/drivers/regulator/s2mpg14-regulator.c
++++ b/drivers/regulator/s2mpg14-regulator.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Samsung S2MPG14: initial LDO8M, LDO9M and LDO19M regulator support. */
++/* Samsung S2MPG14 regulators for Shiba USB and touch. */
+ 
+ #include <linux/bitops.h>
+ #include <linux/mfd/samsung/core.h>
+@@ -21,7 +21,8 @@ static const struct regulator_ops s2mpg14_ldo_ops = {
+ 	.disable = regulator_disable_regmap,
+ };
+ 
+-#define S2MPG14_LDO(_id, _name, _min, _step, _reg, _mask, _count, _ereg, _emask) { \
++#define S2MPG14_LDO(_id, _name, _min, _step, _reg, _mask, _count, _ereg, _emask) \
++[_id] = { \
+ 	.name = _name, \
+ 	.id = _id, \
+ 	.ops = &s2mpg14_ldo_ops, \
+@@ -43,25 +44,19 @@ static const struct regulator_ops s2mpg14_ldo_ops = {
+  * physical output when an external control signal owns the rail.
+  */
+ static const struct regulator_desc s2mpg14_regulators[] = {
+-	S2MPG14_LDO(0, "ldo8m", 300000, 12500, S2MPG14_PMIC_L8CTRL, GENMASK(6, 0), 128,
++	S2MPG14_LDO(S2MPG14_LDO8M, "ldo8m", 300000, 12500, S2MPG14_PMIC_L8CTRL, GENMASK(6, 0), 128,
+ 		    S2MPG14_PMIC_LDO_CTRL1, GENMASK(1, 0)),
+-	S2MPG14_LDO(1, "ldo9m", 725000, 12500, S2MPG14_PMIC_L9CTRL, GENMASK(5, 0), 64,
++	S2MPG14_LDO(S2MPG14_LDO9M, "ldo9m", 725000, 12500, S2MPG14_PMIC_L9CTRL, GENMASK(5, 0), 64,
+ 		    S2MPG14_PMIC_L9CTRL, GENMASK(7, 6)),
+-	S2MPG14_LDO(2, "ldo19m", 1800000, 25000, S2MPG14_PMIC_L19CTRL, GENMASK(5, 0), 64,
++	S2MPG14_LDO(S2MPG14_LDO19M, "ldo19m", 1800000, 25000, S2MPG14_PMIC_L19CTRL, GENMASK(5, 0), 64,
+ 		    S2MPG14_PMIC_L19CTRL, GENMASK(7, 6)),
++	/* Touch rails: VLDO4M avdd, VLDO25M vdd (vendor voltage groups 5 and 4). */
++	S2MPG14_LDO(S2MPG14_LDO4M, "ldo4m", 1800000, 25000, S2MPG14_PMIC_L4CTRL, GENMASK(5, 0), 64,
++		    S2MPG14_PMIC_L4CTRL, GENMASK(7, 6)),
++	S2MPG14_LDO(S2MPG14_LDO25M, "ldo25m", 700000, 25000, S2MPG14_PMIC_L25CTRL, GENMASK(5, 0), 64,
++		    S2MPG14_PMIC_L25CTRL, GENMASK(7, 6)),
+ };
+ 
+-static int s2mpg14_regulator_index(struct device_node *node)
+-{
+-	unsigned int i;
+-
+-	for (i = 0; i < ARRAY_SIZE(s2mpg14_regulators); i++)
+-		if (of_node_name_eq(node, s2mpg14_regulators[i].name))
+-			return i;
+-
+-	return -EINVAL;
+-}
+-
+ static void s2mpg14_regulator_node_put(void *data)
+ {
+ 	of_node_put(data);
+@@ -76,6 +71,7 @@ static int s2mpg14_regulator_probe(struct platform_device *pdev)
+ 	const struct regulator_desc *desc;
+ 	struct regulator_dev *rdev;
+ 	unsigned int count = 0, i;
++	bool stock;
+ 	int index, ret;
+ 
+ 	if (!pmic || pmic->device_type != S2MPG14 || !pmic->regmap_pmic)
+@@ -85,9 +81,10 @@ static int s2mpg14_regulator_probe(struct platform_device *pdev)
+ 	if (!of_device_is_available(regulators))
+ 		return -ENODEV;
+ 
++	stock = of_device_is_compatible(dev->parent->of_node, "samsung,s2mpg14mfd");
+ 	/* Parse the supported node set before registration can apply constraints. */
+ 	for_each_available_child_of_node_scoped(regulators, child) {
+-		index = s2mpg14_regulator_index(child);
++		index = s2mpg14_regulator_id_from_node(child, stock);
+ 		if (index < 0 || of_property_present(child, "regulator-compatible"))
+ 			return dev_err_probe(dev, -EINVAL, "Unsupported regulator %pOFn\n", child);
+ 		if (config[index].init_data)
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 634d8a8ce937b11425769c2ee4c29702aea49a81..9d7c85da93a7f0d9ed28d1516985b294a78e19a8 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -12,7 +12,8 @@ config SHIBA_USB_HANDOFF
+ 	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL
+ 	depends on !PM_SLEEP && !CPU_IDLE && !HOTPLUG_CPU
+ 	depends on (SHIBA_BOOT_WDT_HANDOFF || SHIBA_WDT_CORE_HANDOFF) && !MODULES
+-	depends on !MAILBOX && !EXYNOS_ACPM_PROTOCOL
++	# The handoff drivers do their own register work and never use the ACPM
++	# mailbox or its protocol; coexistence is required for PMIC regulators.
+ 	depends on !SHIBA_PMIC_LDO19_REWRITE && !SHIBA_PMIC_RAILS_READ && !SHIBA_PMIC_ID
+ 	depends on PHY_EXYNOS5_USBDRD=y && PHY_SNPS_EUSB2=y && USB_DWC3_GADGET=y
+ 	select OF_DYNAMIC
+@@ -282,6 +283,15 @@ config SHIBA_DISPLAY_TRIGGER_UNMASK
+ 	  region and simple-framebuffer. Leave disabled unless a visible
+ 	  console is the experiment.
+ 
++config SHIBA_DSIM_BRIGHTNESS
++	bool "Shiba inherited DSIM panel brightness"
++	depends on SHIBA_DISPLAY_TRIGGER_UNMASK && DEBUG_FS && !DRM_SAMSUNG_DSIM
++	select BACKLIGHT_CLASS_DEVICE
++	help
++	  Expose the Shoreline panel's normal brightness range through the
++	  backlight class while the bootloader's DSIM0 link is active. Keep
++	  DCS reads and a temporary dim-and-restore test available in debugfs.
++
+ config SHIBA_SPI_ADAPTER
+ 	bool "Shiba USI2_HSI0 SPI topology for touch"
+ 	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && !PM_SLEEP
+@@ -290,11 +300,19 @@ config SHIBA_SPI_ADAPTER
+ 	select EXYNOS_USI
+ 	help
+ 	  Split the bootloader-fixed spi@111D0000 node into a bounded USI
+-	  parent and an SPI child on Pixel 8, and leave the bus without
+-	  children. The touchscreen is bound by a later, separately reviewed
+-	  step. No SPI FIFO access, clock-rate change or client is added.
++	  parent and an SPI child on Pixel 8. Preserve the SPI20 pad mux
++	  inherited from firmware.
+ 	  Leave disabled outside this bounded bring-up experiment.
+ 
++config SHIBA_TOUCH_PROBE
++	bool "Shiba Goodix Berlin-D touch identification probe"
++	depends on SHIBA_SPI_ADAPTER && GPIOLIB && REGULATOR
++	help
++	  Power and release reset on the Goodix Berlin-D touchscreen
++	  described by the signed Shiba tree. Confirm the device over SPI20
++	  and validate its firmware version checksum.
++	  Leave disabled outside this bounded bring-up diagnostic.
++
+ config SHIBA_PERIC1_CLOCK_SNAPSHOT
+ 	bool "Read-only Shiba PERIC1 clock snapshot"
+ 	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && !PM_SLEEP
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 8e70e2fa96ea07ec41619afb6e0f49b166a3bf25..625bf7d72f545c1fa5163054675ead11b2aa26d8 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -7,7 +7,8 @@ obj-$(CONFIG_SHIBA_HSI2C11_ADAPTER) += shiba-hsi2c11-adapter.o
+ obj-$(CONFIG_SHIBA_HSI0_CLOCK_SNAPSHOT) += shiba-hsi0-clock-snapshot.o
+ obj-$(CONFIG_SHIBA_HSI2C11_SNAPSHOT) += shiba-hsi2c11-snapshot.o
+ obj-$(CONFIG_SHIBA_DISPLAY_HANDOFF_PROBE) += shiba-display-handoff-probe.o
+-obj-$(CONFIG_SHIBA_SPI_ADAPTER) += shiba-spi-adapter.o
++obj-$(CONFIG_SHIBA_DSIM_BRIGHTNESS) += shiba-dsim-brightness.o
++obj-$(CONFIG_SHIBA_SPI_ADAPTER) += shiba-spi-adapter.o shiba-spi20-clock.o
+ obj-$(CONFIG_SHIBA_PERIC1_CLOCK_SNAPSHOT) += shiba-peric1-clock-snapshot.o
+ obj-$(CONFIG_SHIBA_BOOT_WDT_DIAGNOSTICS) += shiba-boot-wdt-diagnostics.o
+ obj-$(CONFIG_SHIBA_BOOT_WDT_HANDOFF) += shiba-boot-wdt-handoff.o
+@@ -35,3 +36,4 @@ obj-$(CONFIG_SHIBA_USB_HANDOFF) += shiba-usb-handoff.o
+ obj-$(CONFIG_SHIBA_UFS_HANDOFF) += shiba-ufs-handoff.o
+ # After USB's early secure-PMU DT adaptation, before driver_init/population.
+ obj-$(CONFIG_SHIBA_WDT_CORE_HANDOFF) += shiba-watchdog-core.o
++obj-$(CONFIG_SHIBA_TOUCH_PROBE) += shiba-touch-probe.o
+diff --git a/drivers/soc/samsung/shiba-dsim-brightness.c b/drivers/soc/samsung/shiba-dsim-brightness.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3af971fb5671d0fdadc9051c71dcdc0b5328bec
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-dsim-brightness.c
+@@ -0,0 +1,498 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Pixel 8 Shoreline brightness on the bootloader's active DSI link.
++ *
++ * The register layout and FIFO protocol come from Google's Zuma display
++ * sources (cal_9865/regs-dsim.h, dsim_reg.c and exynos_drm_dsim.c at
++ * 5a7677a080329e38b6cdd4c174bfc97c0fb3c627). Leave link, PHY, clocks and
++ * DECON under the same handoff configuration.
++ */
++#define pr_fmt(fmt) "shiba-dsim-brightness: " fmt
++
++#include <linux/backlight.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/ioport.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <video/mipi_display.h>
++
++#define DSIM0_BASE			0x19440000
++#define DSIM0_SIZE			0x300
++#define DSIM0_DPHY_BASE			0x19460100
++#define DSIM0_DPHY_SIZE			0x700
++#define DSIM_PHY_PLL_STAT0		0x40
++#define DSIM_PHY_PLL_LOCK		BIT(0)
++#define DSIM_VERSION			0x00
++#define DSIM_ZUMA_VERSION		0x02090100
++#define DSIM_LINK_STATUS1		0x0c
++#define DSIM_LINK_STATUS3		0x14
++#define DSIM_DPHY_STATUS		0x1c
++#define DSIM_DPHY_ULPS			(BIT(9) | (0xf << 4))
++#define DSIM_CLK_CTRL			0x20
++#define DSIM_LINK_CLOCKS		(BIT(20) | BIT(17) | BIT(16))
++#define DSIM_TIMEOUT			0x28
++#define DSIM_ESCMODE			0x2c
++#define DSIM_CONFIG			0x4c
++#define DSIM_VIDEO_MODE			BIT(18)
++#define DSIM_VC_MASK			(3 << 15)
++#define DSIM_LANE_MASK			0x7f
++#define DSIM_FOUR_LANES			0x7f
++#define DSIM_INTSRC			0x50
++#define DSIM_RX_DONE			BIT(18)
++#define DSIM_BTA_TIMEOUT		BIT(20)
++#define DSIM_TX_ERRORS			(BIT(27) | BIT(23) | BIT(22))
++#define DSIM_RX_ERRORS			(BIT(21) | BIT(15) | BIT(14))
++#define DSIM_PKTHDR			0x58
++#define DSIM_BTA			BIT(24)
++#define DSIM_PAYLOAD			0x5c
++#define DSIM_RXFIFO			0x60
++#define DSIM_FIFOCTRL			0x68
++#define DSIM_RX_EMPTY			BIT(12)
++#define DSIM_TX_EMPTY			(BIT(10) | BIT(8))
++#define DSIM_CMD_CONFIG			0x80
++#define DSIM_PACKET_GO			(BIT(17) | BIT(16))
++#define DSIM_RX_DRAIN_LIMIT		10
++
++/* Normal brightness limits for this Shoreline panel. */
++#define SHORELINE_NORMAL_MIN		209
++#define SHORELINE_NORMAL_MAX		3514
++#define SHORELINE_MAX_DBV		4095
++
++static int shiba_dsim_ready(void __iomem *base, void __iomem *dphy, bool read)
++{
++	u32 config, pll;
++	u32 empty = DSIM_TX_EMPTY | (read ? DSIM_RX_EMPTY : 0);
++
++	if (readl(base + DSIM_VERSION) != DSIM_ZUMA_VERSION)
++		return -ENODEV;
++	config = readl(base + DSIM_CONFIG);
++	if ((config & (DSIM_VIDEO_MODE | DSIM_VC_MASK | DSIM_LANE_MASK)) !=
++	    DSIM_FOUR_LANES ||
++	    (readl(base + DSIM_CLK_CTRL) & DSIM_LINK_CLOCKS) != DSIM_LINK_CLOCKS ||
++	    readl(base + DSIM_DPHY_STATUS) & DSIM_DPHY_ULPS ||
++	    readl(base + DSIM_CMD_CONFIG) & DSIM_PACKET_GO)
++		return -EOPNOTSUPP;
++
++	/* Zuma uses the PHY lock bit. DSIM schedules SFR commands between frames. */
++	pll = readl(dphy + DSIM_PHY_PLL_STAT0);
++	if (!(pll & DSIM_PHY_PLL_LOCK)) {
++		pr_warn_ratelimited("D-PHY PLL lock absent: %08x\n", pll);
++		return -EAGAIN;
++	}
++	if ((readl(base + DSIM_FIFOCTRL) & empty) != empty)
++		return -EBUSY;
++	return 0;
++}
++
++static int shiba_dsim_response(void __iomem *base, u8 len, u16 *value)
++{
++	u32 word, data;
++	int ret = -EPROTO;
++
++	if (readl(base + DSIM_FIFOCTRL) & DSIM_RX_EMPTY)
++		return -ENODATA;
++
++	word = readl(base + DSIM_RXFIFO);
++	switch ((u8)word) {
++	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE:
++		if (len != 1)
++			break;
++		data = word >> 8;
++		ret = 0;
++		break;
++	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE:
++		if (len != 2)
++			break;
++		data = word >> 8;
++		ret = 0;
++		break;
++	case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
++		if ((u16)(word >> 8) != len ||
++		    readl(base + DSIM_FIFOCTRL) & DSIM_RX_EMPTY)
++			break;
++		data = readl(base + DSIM_RXFIFO);
++		ret = 0;
++		break;
++	}
++	if (ret) {
++		pr_warn("unexpected RX header: %08x\n", word);
++		return ret;
++	}
++	if (!(readl(base + DSIM_FIFOCTRL) & DSIM_RX_EMPTY)) {
++		word = readl(base + DSIM_RXFIFO);
++		if ((u8)word != MIPI_DSI_RX_END_OF_TRANSMISSION ||
++		    !(readl(base + DSIM_FIFOCTRL) & DSIM_RX_EMPTY)) {
++			pr_warn("unexpected RX trailer: %08x\n", word);
++			return -EPROTO;
++		}
++	}
++
++	/* DSIM puts the first response byte at the low end of the word. */
++	*value = len == 1 ? (u8)data : (u8)data << 8 | (u8)(data >> 8);
++	return 0;
++}
++
++static int shiba_dsim_read_dcs(void __iomem *base, void __iomem *dphy,
++			       u8 cmd, u8 len, u16 *value)
++{
++	const u32 errors = DSIM_TX_ERRORS | DSIM_RX_ERRORS;
++	const u32 events = DSIM_RX_DONE | DSIM_BTA_TIMEOUT | errors;
++	u32 before, irq;
++	int ret;
++
++	ret = shiba_dsim_ready(base, dphy, true);
++	if (ret)
++		return ret;
++
++	/* W1C only the command status bits used by this transfer. */
++	writel(events, base + DSIM_INTSRC);
++	before = readl(base + DSIM_INTSRC) & events;
++	if (before & (DSIM_RX_DONE | errors))
++		return -EBUSY;
++
++	writel(MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE | len << 8,
++	       base + DSIM_PKTHDR);
++	writel(DSIM_BTA | MIPI_DSI_DCS_READ | cmd << 8, base + DSIM_PKTHDR);
++
++	/* A turnaround timeout can accompany a completed DCS response. */
++	ret = readl_poll_timeout(base + DSIM_INTSRC, irq,
++				 irq & (DSIM_RX_DONE | DSIM_TX_ERRORS), 50, 100000);
++	writel(irq & events, base + DSIM_INTSRC);
++	if (!ret && (irq & errors))
++		ret = -EIO;
++	if (!ret)
++		ret = shiba_dsim_response(base, len, value);
++
++	if (ret) {
++		unsigned int i;
++
++		pr_warn("DCS read %#x failed: %d before=%08x irq=%08x fifo=%08x\n",
++			cmd, ret, before, irq, readl(base + DSIM_FIFOCTRL));
++		for (i = 0; i < DSIM_RX_DRAIN_LIMIT; i++) {
++			u32 word;
++
++			if (readl(base + DSIM_FIFOCTRL) & DSIM_RX_EMPTY)
++				break;
++			word = readl(base + DSIM_RXFIFO);
++			pr_warn("discarded RX word %08x\n", word);
++		}
++	} else if (irq & DSIM_BTA_TIMEOUT) {
++		pr_debug("DCS read %#x response=%#x before=%08x irq=%08x\n",
++			cmd, *value, before, irq);
++	}
++	return ret;
++}
++
++static int shiba_dsim_get_dbv(void __iomem *base, void __iomem *dphy, u16 *dbv)
++{
++	int ret;
++
++	ret = shiba_dsim_read_dcs(base, dphy, MIPI_DCS_GET_DISPLAY_BRIGHTNESS, 2, dbv);
++	if (ret)
++		return ret;
++	return *dbv <= SHORELINE_MAX_DBV ? 0 : -ERANGE;
++}
++
++static int shiba_dsim_set_dbv(void __iomem *base, void __iomem *dphy, u16 dbv)
++{
++	u32 payload = MIPI_DCS_SET_DISPLAY_BRIGHTNESS | (dbv & 0xff00) |
++		      (u32)(dbv & 0xff) << 16;
++	u32 fifo, irq;
++	int ret;
++
++	ret = shiba_dsim_ready(base, dphy, false);
++	if (ret)
++		return ret;
++
++	writel(DSIM_TX_ERRORS, base + DSIM_INTSRC);
++	writel(payload, base + DSIM_PAYLOAD);
++	writel(MIPI_DSI_DCS_LONG_WRITE | 3 << 8, base + DSIM_PKTHDR);
++	ret = readl_poll_timeout(base + DSIM_FIFOCTRL, fifo,
++				 (fifo & DSIM_TX_EMPTY) == DSIM_TX_EMPTY, 50, 50000);
++	irq = readl(base + DSIM_INTSRC) & DSIM_TX_ERRORS;
++	if (irq)
++		writel(irq, base + DSIM_INTSRC);
++	return ret ?: (irq ? -EIO : 0);
++}
++
++static int shiba_dsim_dim(void __iomem *base, void __iomem *dphy)
++{
++	u16 original, dimmed, observed;
++	int ret, restore;
++
++	ret = shiba_dsim_get_dbv(base, dphy, &original);
++	if (ret)
++		return ret;
++	if (original <= SHORELINE_NORMAL_MIN || original > SHORELINE_NORMAL_MAX)
++		return -ERANGE;
++	dimmed = original - min_t(u16, original / 4, 512);
++	if (dimmed < SHORELINE_NORMAL_MIN)
++		dimmed = SHORELINE_NORMAL_MIN;
++
++	ret = shiba_dsim_set_dbv(base, dphy, dimmed);
++	if (!ret) {
++		ret = shiba_dsim_get_dbv(base, dphy, &observed);
++		if (!ret && observed != dimmed)
++			ret = -EIO;
++		if (!ret) {
++			pr_info("dimmed %u -> %u for five seconds\n", original, dimmed);
++			msleep(5000);
++		}
++	}
++
++	/* Restore even when a dimming transfer or its readback failed. */
++	restore = shiba_dsim_set_dbv(base, dphy, original);
++	if (!restore) {
++		restore = shiba_dsim_get_dbv(base, dphy, &observed);
++		if (!restore && observed != original)
++			restore = -EIO;
++	}
++	if (restore)
++		pr_warn("brightness restore to %u failed: %d\n", original, restore);
++	else
++		pr_info("restored brightness %u\n", original);
++	return restore ?: ret;
++}
++
++struct shiba_dsim {
++	void __iomem *base;
++	void __iomem *dphy;
++	struct mutex lock;
++};
++
++static int shiba_dsim_brightness_read(struct shiba_dsim *dsim)
++{
++	u16 dbv;
++	int ret;
++
++	mutex_lock(&dsim->lock);
++	ret = shiba_dsim_get_dbv(dsim->base, dsim->dphy, &dbv);
++	mutex_unlock(&dsim->lock);
++	return ret ? ret : dbv;
++}
++
++static int shiba_backlight_get(struct backlight_device *bd)
++{
++	return shiba_dsim_brightness_read(bl_get_data(bd));
++}
++
++static int shiba_backlight_update(struct backlight_device *bd)
++{
++	struct shiba_dsim *dsim = bl_get_data(bd);
++	int target = backlight_get_brightness(bd);
++	u16 observed;
++	int ret;
++
++	mutex_lock(&dsim->lock);
++	ret = shiba_dsim_get_dbv(dsim->base, dsim->dphy, &observed);
++	if (ret || observed == target)
++		goto out;
++	ret = shiba_dsim_set_dbv(dsim->base, dsim->dphy, target);
++	if (!ret) {
++		ret = shiba_dsim_get_dbv(dsim->base, dsim->dphy, &observed);
++		if (!ret && observed != target)
++			ret = -EIO;
++	}
++out:
++	mutex_unlock(&dsim->lock);
++	return ret;
++}
++
++static const struct backlight_ops shiba_backlight_ops = {
++	.get_brightness = shiba_backlight_get,
++	.update_status = shiba_backlight_update,
++};
++
++static int __init shiba_backlight_register(struct device *parent,
++					   struct shiba_dsim *dsim)
++{
++	struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.max_brightness = SHORELINE_NORMAL_MAX,
++	};
++	struct backlight_device *bd;
++	int initial;
++
++	initial = shiba_dsim_brightness_read(dsim);
++	if (initial < 0)
++		return initial;
++	if (initial > props.max_brightness)
++		return -ERANGE;
++	props.brightness = initial;
++	bd = backlight_device_register("shoreline", parent, dsim, &shiba_backlight_ops, &props);
++	if (IS_ERR(bd))
++		return PTR_ERR(bd);
++	pr_info("shoreline backlight inherited DBV %d\n", initial);
++	return 0;
++}
++
++static struct shiba_dsim shiba_dsim = {
++	.lock = __MUTEX_INITIALIZER(shiba_dsim.lock),
++};
++
++static int shiba_dsim_power_mode_get(void *data, u64 *value)
++{
++	struct shiba_dsim *dsim = data;
++	u16 mode;
++	int ret;
++
++	mutex_lock(&dsim->lock);
++	ret = shiba_dsim_read_dcs(dsim->base, dsim->dphy,
++				 MIPI_DCS_GET_POWER_MODE, 1, &mode);
++	mutex_unlock(&dsim->lock);
++	if (!ret)
++		*value = mode;
++	return ret;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_dsim_power_mode_fops, shiba_dsim_power_mode_get,
++			 NULL, "0x%02llx\n");
++
++static int shiba_dsim_brightness_get(void *data, u64 *value)
++{
++	int dbv = shiba_dsim_brightness_read(data);
++
++	if (dbv < 0)
++		return dbv;
++	*value = dbv;
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_dsim_brightness_fops, shiba_dsim_brightness_get,
++			 NULL, "%llu\n");
++
++static int shiba_dsim_test_dim_set(void *data, u64 value)
++{
++	struct shiba_dsim *dsim = data;
++	int ret;
++
++	if (value != 1)
++		return -EINVAL;
++	mutex_lock(&dsim->lock);
++	ret = shiba_dsim_dim(dsim->base, dsim->dphy);
++	mutex_unlock(&dsim->lock);
++	return ret;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_dsim_test_dim_fops, NULL, shiba_dsim_test_dim_set,
++			 "%llu\n");
++
++static bool shiba_shoreline_selected __initdata;
++
++static int __init shiba_dsim_panel_setup(char *name)
++{
++	shiba_shoreline_selected = !strcmp(name, "google-shoreline.80a00a");
++	return 1;
++}
++__setup("exynos_drm.panel_name=", shiba_dsim_panel_setup);
++
++static bool __init shiba_dsim_resource_is(struct device_node *np, const char *name,
++					resource_size_t start, resource_size_t size)
++{
++	int index = of_property_match_string(np, "reg-names", name);
++	struct resource res;
++
++	return index >= 0 && !of_address_to_resource(np, index, &res) &&
++	       resource_type(&res) == IORESOURCE_MEM &&
++	       res.start == start && resource_size(&res) == size;
++}
++
++static int __init shiba_dsim_check_node(struct device **parent)
++{
++	struct device_node *dsim, *panel;
++	u32 channel;
++	int ret = -ENODEV;
++
++	dsim = of_find_node_by_path("/drmdsim@19440000");
++	if (!dsim)
++		return ret;
++	if (!of_device_is_available(dsim) ||
++	    !of_device_is_compatible(dsim, "samsung,exynos-dsim") ||
++	    !shiba_dsim_resource_is(dsim, "dsi", DSIM0_BASE, DSIM0_SIZE) ||
++	    !shiba_dsim_resource_is(dsim, "dphy", DSIM0_DPHY_BASE, DSIM0_DPHY_SIZE))
++		goto out_put_dsim;
++	panel = of_get_compatible_child(dsim, "google,shoreline");
++	if (panel && of_device_is_available(panel) &&
++	    !of_property_read_u32(panel, "channel", &channel) && !channel) {
++		*parent = bus_find_device_by_of_node(&platform_bus_type, dsim);
++		if (*parent)
++			ret = 0;
++	}
++	of_node_put(panel);
++out_put_dsim:
++	of_node_put(dsim);
++	return ret;
++}
++
++static int __init shiba_dsim_brightness_init(void)
++{
++	struct device *parent __free(put_device) = NULL;
++	struct dentry *dir;
++	void __iomem *base, *dphy;
++	int ret;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") || !shiba_shoreline_selected)
++		return 0;
++	ret = shiba_dsim_check_node(&parent);
++	if (ret)
++		return ret;
++	if (!request_mem_region(DSIM0_BASE, DSIM0_SIZE, "shiba-dsim-brightness"))
++		return -EBUSY;
++	base = ioremap(DSIM0_BASE, DSIM0_SIZE);
++	if (!base) {
++		ret = -ENOMEM;
++		goto release_region;
++	}
++	pr_info("DSIM0 version=%08x\n", readl(base + DSIM_VERSION));
++	if (readl(base + DSIM_VERSION) != DSIM_ZUMA_VERSION) {
++		ret = -ENODEV;
++		goto unmap;
++	}
++	if (!request_mem_region(DSIM0_DPHY_BASE, DSIM0_DPHY_SIZE, "shiba-dsim-dphy")) {
++		ret = -EBUSY;
++		goto unmap;
++	}
++	dphy = ioremap(DSIM0_DPHY_BASE, DSIM0_DPHY_SIZE);
++	if (!dphy) {
++		ret = -ENOMEM;
++		goto release_dphy;
++	}
++	pr_info("link=%08x link3=%08x phy=%08x clk=%08x esc=%08x config=%08x irq=%08x fifo=%08x cmd=%08x\n",
++		readl(base + DSIM_LINK_STATUS1), readl(base + DSIM_LINK_STATUS3),
++		readl(base + DSIM_DPHY_STATUS), readl(base + DSIM_CLK_CTRL),
++		readl(base + DSIM_ESCMODE), readl(base + DSIM_CONFIG),
++		readl(base + DSIM_INTSRC), readl(base + DSIM_FIFOCTRL),
++		readl(base + DSIM_CMD_CONFIG));
++	pr_info("phy_pll_stat0=%08x timeout=%08x\n",
++		readl(dphy + DSIM_PHY_PLL_STAT0), readl(base + DSIM_TIMEOUT));
++	dir = debugfs_create_dir("shiba-dsim-brightness", NULL);
++	if (IS_ERR(dir)) {
++		ret = PTR_ERR(dir);
++		goto unmap_dphy;
++	}
++
++	shiba_dsim.base = base;
++	shiba_dsim.dphy = dphy;
++	ret = shiba_backlight_register(parent, &shiba_dsim);
++	if (ret)
++		pr_warn("shoreline backlight registration failed: %d\n", ret);
++	debugfs_create_file("power_mode", 0400, dir, &shiba_dsim, &shiba_dsim_power_mode_fops);
++	debugfs_create_file("brightness", 0400, dir, &shiba_dsim, &shiba_dsim_brightness_fops);
++	debugfs_create_file("test_dim", 0200, dir, &shiba_dsim, &shiba_dsim_test_dim_fops);
++	return 0;
++
++unmap_dphy:
++	iounmap(dphy);
++release_dphy:
++	release_mem_region(DSIM0_DPHY_BASE, DSIM0_DPHY_SIZE);
++unmap:
++	iounmap(base);
++release_region:
++	release_mem_region(DSIM0_BASE, DSIM0_SIZE);
++	return ret;
++}
++late_initcall(shiba_dsim_brightness_init);
+diff --git a/drivers/soc/samsung/shiba-spi-adapter.c b/drivers/soc/samsung/shiba-spi-adapter.c
+index cbde46fd15b4ad84b040fbfc21e7997a1df65f6c..5e42282832b1efc5d6c13f65db88c4555158a420 100644
+--- a/drivers/soc/samsung/shiba-spi-adapter.c
++++ b/drivers/soc/samsung/shiba-spi-adapter.c
+@@ -2,17 +2,16 @@
+ /*
+  * Zuma USI2_HSI0 SPI topology for the Shiba touch controller.
+  *
+- * The bootloader-fixed tree keeps spi@111D0000 disabled behind a flat USI
+- * consumer. Split it into a bounded USI parent (0x111d0000/0x1000) and an
+- * SPI child (0x111d0000/0xc0), disable the stock node, and leave the bus
+- * without children: the touchscreen is a later, separately reviewed step.
+- * No SPI FIFO access, no register writes outside the USI mode, no clock
+- * rate change and no client binding.
++ * Split the stock spi@111D0000 node into a bounded USI parent and SPI
++ * child. Preserve the inherited SPI20 pad mux and use the signed Goodix
++ * node's supply and GPIO wiring for the Goodix touchscreen.
+  */
+ 
+ #define pr_fmt(fmt) "shiba-spi-adapter: " fmt
+ 
++#include <dt-bindings/gpio/gpio.h>
+ #include <linux/init.h>
++#include <linux/irq.h>
+ #include <linux/kernel.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -20,12 +19,16 @@
+ #include <linux/ioport.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/soc/samsung/shiba.h>
+ 
+ #define SHIBA_SPI20_BASE	0x111d0000
+ #define SHIBA_SPI20_USI_SIZE	0x1000
+ #define SHIBA_SPI20_CHILD_SIZE	0xc0
+ #define SHIBA_SPI20_USI_OFFSET	0x101c
+ #define SHIBA_SPI20_IRQ		408
++/* GPN0-0 carries the touch IRQ and GPP21-2 carries reset. */
++#define SHIBA_TOUCH_IRQ_PIN	0
++#define SHIBA_TOUCH_RESET_PIN	2
+ 
+ static struct of_changeset shiba_spi_changes;
+ static bool shiba_spi_ready;
+@@ -69,12 +72,132 @@ static int __init shiba_spi_update_status(struct device_node *np,
+ 					   status);
+ }
+ 
++static int __init shiba_spi_add_touch_cs(struct of_changeset *cs,
++					struct device_node *touch,
++					struct device_node *stock,
++					bool required)
++{
++	struct device_node *data __free(device_node) = of_get_child_by_name(stock, "controller-data");
++	struct device_node *active __free(device_node) = NULL;
++	u32 mode, delay;
++
++	/* SPI20 uses the signed zero-delay manual CS sequence. */
++	if (!data || of_property_read_u32(data, "samsung,spi-chip-select-mode", &mode) || mode)
++		return required ? -EINVAL : 0;
++	if (of_find_property(data, "cs-clock-delay", NULL) &&
++	    (of_property_read_u32(data, "cs-clock-delay", &delay) || delay))
++		return required ? -EINVAL : 0;
++
++	active = of_changeset_create_node(cs, touch, "controller-data");
++	if (!active)
++		return -ENOMEM;
++	return of_changeset_add_prop_u32(cs, active, "samsung,spi-chip-select-mode", mode);
++}
++
++static int __init shiba_spi_add_touch_input(struct of_changeset *cs,
++					   struct device_node *touch,
++					   struct device_node *stock,
++					   const u32 irq[3])
++{
++	struct device_node *bank __free(device_node) = of_find_node_by_phandle(irq[0]);
++	/* The signed bank uses three cells. The IRQ domain consumes the first two. */
++	const u32 spec[] = { irq[0], irq[1], IRQ_TYPE_EDGE_FALLING, 0 };
++	u32 irq_type, cells, max_x, max_y;
++	int ret;
++
++	if (!of_node_name_eq(bank, "gpn0") ||
++	    !of_property_read_bool(bank, "interrupt-controller") ||
++	    of_property_read_u32(bank, "#interrupt-cells", &cells) || cells != 3 ||
++	    of_property_read_u32(stock, "goodix,irq-flags", &irq_type) ||
++	    irq_type != IRQ_TYPE_EDGE_FALLING ||
++	    of_property_read_u32(stock, "goodix,panel-max-x", &max_x) ||
++	    of_property_read_u32(stock, "goodix,panel-max-y", &max_y) ||
++	    !max_x || max_x > U16_MAX || !max_y || max_y > U16_MAX)
++		return -EINVAL;
++
++	ret = of_changeset_add_prop_u32_array(cs, touch, "interrupts-extended",
++					     spec, ARRAY_SIZE(spec));
++	/* Vendor maxima are inclusive, while the generic binding takes sizes. */
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, touch, "touchscreen-size-x", max_x + 1);
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, touch, "touchscreen-size-y", max_y + 1);
++	return ret;
++}
++
++static int __init shiba_spi_add_touch(struct of_changeset *cs,
++				     struct device_node *spi, struct device_node *old)
++{
++	const bool input = IS_ENABLED(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_SPI);
++	struct device_node *stock __free(device_node) =
++		of_get_compatible_child(old, "goodix,brl-d");
++	struct device_node *vdd __free(device_node) = NULL;
++	struct device_node *avdd __free(device_node) = NULL;
++	struct device_node *touch __free(device_node) = NULL;
++	u32 reset[3], irq[3], reg, rate = 1000000;
++	int ret;
++
++	if (!of_device_is_available(stock) ||
++	    of_property_read_u32(stock, "reg", &reg) || reg)
++		return -EINVAL;
++
++	vdd = of_parse_phandle(stock, "vdd-supply", 0);
++	avdd = of_parse_phandle(stock, "avdd-supply", 0);
++	if (!of_device_is_available(vdd) || !of_node_name_eq(vdd, "LDO25M") ||
++	    !of_device_is_available(avdd) || !of_node_name_eq(avdd, "LDO4M"))
++		return -EINVAL;
++
++	if (of_property_read_u32_array(stock, "goodix,reset-gpio", reset, ARRAY_SIZE(reset)) ||
++	    of_property_read_u32_array(stock, "goodix,irq-gpio", irq, ARRAY_SIZE(irq)) ||
++	    !reset[0] || reset[1] != SHIBA_TOUCH_RESET_PIN ||
++	    !irq[0] || irq[1] != SHIBA_TOUCH_IRQ_PIN)
++		return -EINVAL;
++
++	/* The qualified divider gives a fixed 6.24 MHz on the actual wire path. */
++	if (input && (of_property_read_u32(stock, "spi-max-frequency", &rate) ||
++		      rate < 6240000))
++		return -EINVAL;
++
++	/* The vendor driver drives raw levels: low asserts reset. */
++	reset[2] = GPIO_ACTIVE_LOW;
++	touch = of_changeset_create_node(cs, spi, input ? "touchscreen@0" : "touch@0");
++	if (!touch)
++		return -ENOMEM;
++
++	ret = of_changeset_add_prop_string(cs, touch, "compatible",
++					  input ? "goodix,gt9916" : "shiba,touch-probe");
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, touch, "reg", reg);
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, touch, "spi-max-frequency", rate);
++	if (!ret)
++		ret = of_changeset_add_prop_u32_array(cs, touch, "reset-gpios",
++						     reset, ARRAY_SIZE(reset));
++	if (!ret) {
++		if (input)
++			ret = shiba_spi_add_touch_input(cs, touch, stock, irq);
++		else
++			ret = of_changeset_add_prop_u32_array(cs, touch, "irq-gpios",
++							     irq, ARRAY_SIZE(irq));
++	}
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, touch, input ? "vddio-supply" : "vdd-supply",
++					      vdd->phandle);
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, touch, "avdd-supply", avdd->phandle);
++	if (!ret)
++		ret = shiba_spi_add_touch_cs(cs, touch, stock, input);
++	return ret;
++}
++
+ static int __init shiba_spi_add_usi(struct device_node *root,
++				    struct device_node *old,
+ 				    struct device_node *sysreg,
+ 				    struct device_node *clock, u32 irq_spi)
+ {
+ 	static const char * const usi_names[] = { "pclk", "ipclk" };
+-	static const char * const spi_names[] = { "ipclk_spi", "gate_spi_clk" };
++	/* spi-s3c64xx looks these up by name: "spi" then "spi_busclk<src_clk_nr>". */
++	static const char * const spi_names[] = { "spi", "spi_busclk0" };
+ 	const u32 usi_reg[] = { 0, SHIBA_SPI20_BASE + 0xc0, 0x20 };
+ 	const u32 spi_reg[] = { 0, SHIBA_SPI20_BASE, SHIBA_SPI20_CHILD_SIZE };
+ 	const u32 usi_clocks[] = { clock->phandle, 0x57c, clock->phandle, 0x585 };
+@@ -113,7 +236,8 @@ static int __init shiba_spi_add_usi(struct device_node *root,
+ 		ret = of_changeset_add_prop_u32_array(cs, usi, "clocks", usi_clocks,
+ 						      ARRAY_SIZE(usi_clocks));
+ 	if (!ret)
+-		ret = of_changeset_add_prop_string_array(cs, usi, "clock-names", usi_names, 2);
++		ret = of_changeset_add_prop_string_array(cs, usi, "clock-names",
++							usi_names, 2);
+ 	if (!ret)
+ 		ret = of_changeset_add_prop_string(cs, spi, "compatible", "google,zuma-spi");
+ 	if (!ret)
+@@ -129,6 +253,10 @@ static int __init shiba_spi_add_usi(struct device_node *root,
+ 		ret = of_changeset_add_prop_string_array(cs, spi, "clock-names", spi_names, 2);
+ 	if (!ret)
+ 		ret = of_changeset_add_prop_u32_array(cs, spi, "interrupts", irq, ARRAY_SIZE(irq));
++	/* The signed SPI20 node leaves pinctrl empty. SPI11's group uses reset. */
++	if (!ret && (IS_ENABLED(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_SPI) ||
++		     IS_ENABLED(CONFIG_SHIBA_TOUCH_PROBE)))
++		ret = shiba_spi_add_touch(cs, spi, old);
+ 	/* The changeset entries own references, including on construction failure. */
+ 	of_node_put(spi);
+ 	of_node_put(usi);
+@@ -199,7 +327,7 @@ static int __init shiba_spi20_adapter_init(void)
+ 	ret = shiba_spi_update_status(old, "disabled");
+ 	if (ret)
+ 		goto destroy;
+-	ret = shiba_spi_add_usi(root, sysreg, clock, irq_spi);
++	ret = shiba_spi_add_usi(root, old, sysreg, clock, irq_spi);
+ 	if (ret)
+ 		goto destroy;
+ 	/* A failed apply leaves an uncertain tree: stop this RAM boot. */
+@@ -207,7 +335,7 @@ static int __init shiba_spi20_adapter_init(void)
+ 	if (ret)
+ 		panic("shiba-spi-adapter: DT apply failed: %d", ret);
+ 	shiba_spi_ready = true;
+-	pr_info("USI2_HSI0 topology installed; SPI20 has no children\n");
++	pr_info("USI2_HSI0 topology installed with inherited SPI20 pad mux\n");
+ 	ret = 0;
+ 	goto put_irq;
+ destroy:
+diff --git a/drivers/soc/samsung/shiba-spi20-clock.c b/drivers/soc/samsung/shiba-spi20-clock.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a44cf15ab622d67130dc82df99b7d73cee3a4db
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-spi20-clock.c
+@@ -0,0 +1,264 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* SPI20 clock trace and local divider trial using the Zuma CAL layout. */
++
++#include <linux/bits.h>
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/ioport.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/regmap.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/soc/samsung/exynos-pmu.h>
++#include <linux/soc/samsung/shiba.h>
++
++#define SHIBA_SPI20_BASE	0x111d0000
++#define SHIBA_CMU_HSI0		0x11000000
++#define SHIBA_HSI0_STATUS	0x2a84
++#define SHIBA_USI2_DIV		0x181c
++#define SHIBA_USI2_DIV_BUSY	BIT(16)
++#define SHIBA_USI2_DIV_RATIO	GENMASK(3, 0)
++#define SHIBA_USI2_DIV_TEST	15
++
++struct shiba_spi20_clock_snapshot {
++	u32 power_before, power_after;
++	u32 qch, ipclk, pclk, gate, reset_gate;
++	u32 mux, div, peri_user, noc_mux, noc_user, alt_user;
++	struct shiba_spi20_top_snapshot top;
++	int top_ret;
++	int ret;
++};
++
++struct shiba_spi20_clock_trace {
++	void __iomem *cmu;
++	struct regmap *pmu;
++	struct shiba_spi20_clock_snapshot samples[SHIBA_SPI20_CLOCK_END + 1];
++	bool divider_pending_restore;
++	bool divider_reported;
++};
++
++static bool shiba_spi20_resource_matches(struct device_node *np, resource_size_t base,
++					resource_size_t size)
++{
++	struct resource res;
++
++	return !of_address_to_resource(np, 0, &res) &&
++	       resource_type(&res) == IORESOURCE_MEM && res.start == base &&
++	       resource_size(&res) == size;
++}
++
++struct shiba_spi20_clock_trace *shiba_spi20_clock_init(struct device *dev,
++						      resource_size_t spi_base)
++{
++	struct device_node *stock __free(device_node) = NULL;
++	struct device_node *domain __free(device_node) = NULL;
++	struct device_node *pmu __free(device_node) = NULL;
++	struct resource cmu = DEFINE_RES_MEM_NAMED(SHIBA_CMU_HSI0, SZ_32K, "shiba-spi20-clock");
++	struct shiba_spi20_clock_trace *trace;
++	struct regmap *map;
++	u32 cmu_id;
++
++	if (spi_base != SHIBA_SPI20_BASE || !of_machine_is_compatible("google,ZUMA SHIBA"))
++		return ERR_PTR(-ENODEV);
++	stock = of_find_node_by_path("/spi@111D0000");
++	if (!stock)
++		return ERR_PTR(-ENODEV);
++	domain = of_parse_phandle(stock, "power-domains", 0);
++	if (!of_device_is_available(domain) ||
++	    !of_device_is_compatible(domain, "samsung,exynos-pd") ||
++	    !shiba_spi20_resource_matches(domain, 0x15462a80, 0x20) ||
++	    of_property_read_u32(domain, "cmu_id", &cmu_id) || cmu_id != SHIBA_CMU_HSI0)
++		return ERR_PTR(-EINVAL);
++
++	pmu = of_find_node_by_path("/system-controller@15460000");
++	if (!of_device_is_available(pmu) || !of_device_is_compatible(pmu, "google,zuma-pmu") ||
++	    of_device_is_compatible(pmu, "syscon") ||
++	    !shiba_spi20_resource_matches(pmu, 0x15460000, SZ_64K))
++		return ERR_PTR(-ENODEV);
++	map = exynos_get_pmu_regmap_by_phandle(pmu, NULL);
++	if (IS_ERR(map))
++		return ERR_CAST(map);
++
++	trace = devm_kzalloc(dev, sizeof(*trace), GFP_KERNEL);
++	if (!trace)
++		return ERR_PTR(-ENOMEM);
++	trace->cmu = devm_ioremap_resource(dev, &cmu);
++	if (IS_ERR(trace->cmu))
++		return ERR_CAST(trace->cmu);
++	trace->pmu = map;
++	return trace;
++}
++
++void shiba_spi20_clock_sample(struct shiba_spi20_clock_trace *trace,
++			      enum shiba_spi20_clock_phase phase)
++{
++	struct shiba_spi20_clock_snapshot *s;
++	void __iomem *cmu;
++
++	if (!trace)
++		return;
++	s = &trace->samples[phase];
++	cmu = trace->cmu;
++	*s = (struct shiba_spi20_clock_snapshot){};
++	s->ret = regmap_read(trace->pmu, SHIBA_HSI0_STATUS, &s->power_before);
++	if (s->ret)
++		return;
++	if (!(s->power_before & BIT(0))) {
++		s->ret = -EHOSTDOWN;
++		return;
++	}
++
++	/* Read the Q-channel and port gates first while the datapath is active. */
++	s->qch = readl(cmu + 0x30cc);
++	s->ipclk = readl(cmu + 0x20fc);
++	s->pclk = readl(cmu + 0x2100);
++	s->gate = readl(cmu + 0x2120);
++	s->reset_gate = readl(cmu + 0x20bc);
++	s->mux = readl(cmu + 0x101c);
++	s->div = readl(cmu + SHIBA_USI2_DIV);
++	s->peri_user = readl(cmu + 0x0680);
++	s->noc_mux = readl(cmu + 0x1000);
++	s->noc_user = readl(cmu + 0x0620);
++	s->alt_user = readl(cmu + 0x0600);
++	s->top_ret = shiba_spi20_top_sample(&s->top);
++
++	/* The status reads can detect an observed transition. */
++	s->ret = regmap_read(trace->pmu, SHIBA_HSI0_STATUS, &s->power_after);
++	if (!s->ret && s->power_before != s->power_after)
++		s->ret = -EAGAIN;
++}
++
++static bool shiba_spi20_divider_baseline(const struct shiba_spi20_clock_snapshot *s)
++{
++	const struct shiba_spi20_top_snapshot *top = &s->top;
++
++	/* Trial 33 qualified SHARED2/2 as the 399.36 MHz USI2 input. */
++	return s->mux == 0 && s->peri_user == BIT(4) &&
++	       !(s->div & (SHIBA_USI2_DIV_BUSY | SHIBA_USI2_DIV_RATIO)) &&
++	       top->mux == 1 && top->div == 0 && top->gate == BIT(21) &&
++	       top->pll_con3 == 0xa0820400 && top->pll_con8 == 0 &&
++	       top->oscillator == 24576000;
++}
++
++static int shiba_spi20_write_divider(void __iomem *reg, u32 *value, u32 ratio)
++{
++	int ret;
++
++	writel((*value & ~SHIBA_USI2_DIV_RATIO) | ratio, reg);
++	ret = readl_poll_timeout_atomic(reg, *value, !(*value & SHIBA_USI2_DIV_BUSY), 1, 100);
++	if (ret)
++		return ret;
++	return (*value & SHIBA_USI2_DIV_RATIO) == ratio ? 0 : -EIO;
++}
++
++int shiba_spi20_clock_restore(struct shiba_spi20_clock_trace *trace, struct device *dev)
++{
++	void __iomem *reg;
++	u32 power, value, ratio;
++	int ret;
++
++	if (!trace || !trace->divider_pending_restore)
++		return 0;
++	ret = regmap_read(trace->pmu, SHIBA_HSI0_STATUS, &power);
++	if (ret)
++		return ret;
++	if (!(power & BIT(0)))
++		return -EHOSTDOWN;
++
++	reg = trace->cmu + SHIBA_USI2_DIV;
++	ret = readl_poll_timeout_atomic(reg, value, !(value & SHIBA_USI2_DIV_BUSY), 1, 100);
++	if (ret)
++		return ret;
++	ratio = value & SHIBA_USI2_DIV_RATIO;
++	if (ratio && ratio != SHIBA_USI2_DIV_TEST)
++		return -EUCLEAN;
++	if (ratio == SHIBA_USI2_DIV_TEST) {
++		ret = shiba_spi20_write_divider(reg, &value, 0);
++		if (ret)
++			return ret;
++	}
++
++	trace->divider_pending_restore = false;
++	if (!trace->divider_reported || IS_ENABLED(CONFIG_SHIBA_TOUCH_PROBE))
++		dev_info(dev, "Shiba SPI20 divider restored reg=%08x\n", value);
++	trace->divider_reported = true;
++	return 0;
++}
++
++int shiba_spi20_clock_prepare(struct shiba_spi20_clock_trace *trace, struct device *dev)
++{
++	struct shiba_spi20_clock_snapshot *s;
++	void __iomem *reg;
++	u32 value;
++	int ret;
++
++	if (!trace)
++		return -ENODEV;
++	ret = shiba_spi20_clock_restore(trace, dev);
++	if (ret)
++		return ret;
++
++	shiba_spi20_clock_sample(trace, SHIBA_SPI20_CLOCK_BEFORE);
++	s = &trace->samples[SHIBA_SPI20_CLOCK_BEFORE];
++	if (s->ret)
++		return s->ret;
++	if (s->top_ret)
++		return s->top_ret;
++	if (!shiba_spi20_divider_baseline(s)) {
++		dev_err(dev, "Shiba SPI20 divider baseline mismatch: mux=%08x user=%08x div=%08x TOP=%08x/%08x/%08x PLL=%08x/%08x\n",
++			s->mux, s->peri_user, s->div, s->top.mux, s->top.div, s->top.gate,
++			s->top.pll_con3, s->top.pll_con8);
++		return -EOPNOTSUPP;
++	}
++
++	reg = trace->cmu + SHIBA_USI2_DIV;
++	value = readl(reg);
++	if (value != s->div)
++		return -EAGAIN;
++	trace->divider_pending_restore = true;
++	ret = shiba_spi20_write_divider(reg, &value, SHIBA_USI2_DIV_TEST);
++	if (ret) {
++		int restore = shiba_spi20_clock_restore(trace, dev);
++
++		if (restore)
++			dev_err(dev, "Shiba SPI20 divider rollback failed: %d\n", restore);
++		return ret;
++	}
++
++	if (!trace->divider_reported || IS_ENABLED(CONFIG_SHIBA_TOUCH_PROBE))
++		dev_info(dev, "Shiba SPI20 divider active reg=%08x ipclk=24960000 sck=6240000\n", value);
++	return 0;
++}
++
++void shiba_spi20_clock_report(struct shiba_spi20_clock_trace *trace,
++			      struct device *dev, u32 mode, unsigned int len)
++{
++	static const char * const phases[] = { "before", "start", "end" };
++	unsigned int i;
++
++	if (!trace)
++		return;
++	for (i = 0; i < ARRAY_SIZE(phases); i++) {
++		const struct shiba_spi20_clock_snapshot *s = &trace->samples[i];
++
++		if (s->ret) {
++			dev_warn(dev, "Shiba SPI20 clocks mode=%#x len=%u phase=%s error=%d power=%08x->%08x\n",
++				 mode, len, phases[i], s->ret, s->power_before, s->power_after);
++			continue;
++		}
++		dev_info(dev, "Shiba SPI20 clocks mode=%#x len=%u phase=%s power=%08x->%08x qch=%08x ipclk=%08x pclk=%08x gate=%08x reset_gate=%08x mux=%08x div=%08x peri_user=%08x noc_mux=%08x noc_user=%08x alt_user=%08x\n",
++			 mode, len, phases[i], s->power_before, s->power_after,
++			 s->qch, s->ipclk, s->pclk, s->gate, s->reset_gate, s->mux,
++			 s->div, s->peri_user, s->noc_mux, s->noc_user, s->alt_user);
++		if (s->top_ret) {
++			dev_warn(dev, "Shiba SPI20 TOP mode=%#x len=%u phase=%s error=%d\n",
++				 mode, len, phases[i], s->top_ret);
++			continue;
++		}
++		dev_info(dev, "Shiba SPI20 TOP mode=%#x len=%u phase=%s mux=%08x div=%08x gate=%08x pll_con3=%08x pll_con8=%08x oscillator=%u\n",
++			 mode, len, phases[i], s->top.mux, s->top.div, s->top.gate,
++			 s->top.pll_con3, s->top.pll_con8, s->top.oscillator);
++	}
++}
+diff --git a/drivers/soc/samsung/shiba-touch-probe.c b/drivers/soc/samsung/shiba-touch-probe.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d05f8f0fdab49536bd954a33c610deec29cf7c3
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-touch-probe.c
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Powered Goodix Berlin-D identification over Shiba SPI20. */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++
++#define SHIBA_GOODIX_READ		0xf1
++#define SHIBA_GOODIX_WRITE		0xf0
++#define SHIBA_GOODIX_CMD_LEN		5
++#define SHIBA_GOODIX_READ_DUMMY		3
++#define SHIBA_GOODIX_BOOTOPTION		0x10000
++#define SHIBA_GOODIX_FW_ADDR		0x10014
++#define SHIBA_GOODIX_FW_VERSION_LEN	28
++#define SHIBA_GOODIX_CONFIRM_LEN	8
++#define SHIBA_GOODIX_CONFIRM_BYTE	0xaa
++
++static void shiba_goodix_check_loopback(struct spi_device *spi)
++{
++	const size_t len = SHIBA_GOODIX_CMD_LEN + SHIBA_GOODIX_CONFIRM_LEN;
++	const u32 mode = spi->mode;
++	struct spi_transfer transfer = { .len = len };
++	u8 *buf __free(kfree) = NULL;
++	int ret;
++
++	if (!(spi->controller->mode_bits & SPI_LOOP)) {
++		dev_warn(&spi->dev, "SPI controller loopback unavailable\n");
++		return;
++	}
++
++	buf = kzalloc(2 * len, GFP_KERNEL);
++	if (!buf) {
++		dev_warn(&spi->dev, "SPI controller loopback buffer unavailable\n");
++		return;
++	}
++
++	memset(buf, 0xa5, len);
++	transfer.tx_buf = buf;
++	transfer.rx_buf = buf + len;
++	/* The probe owns the device and s3c64xx applies mode per transfer. */
++	spi->mode = mode | SPI_LOOP;
++	ret = spi_sync_transfer(spi, &transfer, 1);
++	spi->mode = mode;
++	if (ret)
++		dev_warn(&spi->dev, "SPI controller loopback failed: %d\n", ret);
++	else if (memcmp(buf, transfer.rx_buf, len))
++		dev_warn(&spi->dev, "SPI controller loopback mismatch: %*ph\n",
++			 (int)len, transfer.rx_buf);
++	else
++		dev_info(&spi->dev, "SPI controller loopback echoed all %zu bytes\n", len);
++}
++
++static int shiba_goodix_read(struct spi_device *spi, u32 address,
++			     u8 *data, size_t len)
++{
++	const size_t prefix = SHIBA_GOODIX_CMD_LEN + SHIBA_GOODIX_READ_DUMMY;
++	u8 *buf __free(kfree) = kzalloc(prefix + len, GFP_KERNEL);
++	struct spi_transfer transfer = {
++		.tx_buf = buf,
++		.rx_buf = buf,
++		.len = prefix + len,
++	};
++	int ret;
++
++	if (!buf)
++		return -ENOMEM;
++
++	buf[0] = SHIBA_GOODIX_READ;
++	put_unaligned_be32(address, buf + 1);
++	memset(buf + SHIBA_GOODIX_CMD_LEN, 0xff, SHIBA_GOODIX_READ_DUMMY);
++	ret = spi_sync_transfer(spi, &transfer, 1);
++	if (ret)
++		return ret;
++
++	memcpy(data, buf + prefix, len);
++	return 0;
++}
++
++static int shiba_goodix_confirm(struct spi_device *spi)
++{
++	u8 reply[SHIBA_GOODIX_CONFIRM_LEN];
++	const size_t len = SHIBA_GOODIX_CMD_LEN + sizeof(reply);
++	u8 *tx __free(kfree) = kmalloc(len, GFP_KERNEL);
++	int tries, ret;
++
++	if (!tx)
++		return -ENOMEM;
++
++	tx[0] = SHIBA_GOODIX_WRITE;
++	put_unaligned_be32(SHIBA_GOODIX_BOOTOPTION, tx + 1);
++	memset(tx + SHIBA_GOODIX_CMD_LEN, SHIBA_GOODIX_CONFIRM_BYTE, sizeof(reply));
++
++	for (tries = 0; tries < 3; tries++) {
++		ret = spi_write(spi, tx, len);
++		if (ret)
++			return ret;
++
++		ret = shiba_goodix_read(spi, SHIBA_GOODIX_BOOTOPTION, reply, sizeof(reply));
++		if (ret)
++			return ret;
++
++		if (!memcmp(reply, tx + SHIBA_GOODIX_CMD_LEN, sizeof(reply))) {
++			dev_info(&spi->dev, "Goodix confirmation matched %*ph\n",
++				 (int)sizeof(reply), reply);
++			return 0;
++		}
++
++		usleep_range(5000, 5100);
++	}
++
++	dev_err(&spi->dev, "Goodix confirmation mismatch: %*ph\n",
++		(int)sizeof(reply), reply);
++	return -ENODEV;
++}
++
++static int shiba_goodix_read_version(struct spi_device *spi)
++{
++	u8 version[SHIBA_GOODIX_FW_VERSION_LEN];
++	const size_t payload_len = sizeof(version) - sizeof(u16);
++	bool valid_data = false;
++	u16 checksum = 0;
++	size_t i;
++	int ret;
++
++	ret = shiba_goodix_read(spi, SHIBA_GOODIX_FW_ADDR, version, sizeof(version));
++	if (ret)
++		return ret;
++
++	/* The Berlin-D version record ends in a little-endian byte sum. */
++	for (i = 0; i < payload_len; i++) {
++		checksum += version[i];
++		valid_data |= version[i] != 0 && version[i] != 0xff;
++	}
++	if (!valid_data || checksum != get_unaligned_le16(version + payload_len))
++		return -EBADMSG;
++
++	dev_info(&spi->dev, "Goodix Berlin-D firmware version %*ph\n",
++		 (int)sizeof(version), version);
++	return 0;
++}
++
++static void shiba_touch_assert_reset(void *data)
++{
++	gpiod_set_value_cansleep(data, 1);
++}
++
++static int shiba_touch_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct gpio_desc *irq, *reset;
++	int ret;
++
++	irq = devm_gpiod_get(dev, "irq", GPIOD_IN);
++	if (IS_ERR(irq))
++		return dev_err_probe(dev, PTR_ERR(irq), "failed to get IRQ GPIO\n");
++
++	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "failed to assert reset\n");
++
++	/* These supplies are required. Optional lookup rejects dummy regulators. */
++	ret = devm_regulator_get_enable_optional(dev, "vdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable vdd\n");
++	usleep_range(3000, 3100);
++
++	ret = devm_regulator_get_enable_optional(dev, "avdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable avdd\n");
++	usleep_range(15000, 15100);
++
++	/* Assert reset before devres turns either rail off. */
++	ret = devm_add_action_or_reset(dev, shiba_touch_assert_reset, reset);
++	if (ret)
++		return ret;
++
++	/* Keep the Goodix in reset during the internal controller check. */
++	shiba_goodix_check_loopback(spi);
++
++	ret = gpiod_set_value_cansleep(reset, 0);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to release reset\n");
++	usleep_range(4000, 4100);
++	dev_info(dev, "Goodix supplies enabled, reset released, IRQ level %d\n",
++		 gpiod_get_value_cansleep(irq));
++
++	ret = shiba_goodix_confirm(spi);
++	if (ret)
++		return dev_err_probe(dev, ret, "Goodix device confirmation failed\n");
++
++	msleep(100);
++	ret = shiba_goodix_read_version(spi);
++	if (ret)
++		return dev_err_probe(dev, ret, "Goodix firmware version read failed\n");
++
++	return 0;
++}
++
++static const struct spi_device_id shiba_touch_id[] = {
++	{ .name = "touch-probe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, shiba_touch_id);
++
++static const struct of_device_id shiba_touch_of_match[] = {
++	{ .compatible = "shiba,touch-probe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, shiba_touch_of_match);
++
++static struct spi_driver shiba_touch_driver = {
++	.probe = shiba_touch_probe,
++	.id_table = shiba_touch_id,
++	.driver = {
++		.name = "shiba-touch-probe",
++		.of_match_table = shiba_touch_of_match,
++	},
++};
++module_spi_driver(shiba_touch_driver);
++
++MODULE_DESCRIPTION("Powered Shiba Goodix Berlin-D identification probe");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/spi/spi-s3c64xx.c b/drivers/spi/spi-s3c64xx.c
+index 8d4120cf9df11ef772c0ff246d40febe60f3d6a9..1a035f47b86658fa9a399e78e2d511b07fd94d26 100644
+--- a/drivers/spi/spi-s3c64xx.c
++++ b/drivers/spi/spi-s3c64xx.c
+@@ -16,12 +16,14 @@
+ #include <linux/of.h>
+ #include <linux/platform_data/spi-s3c64xx.h>
+ #include <linux/platform_device.h>
++#include <linux/soc/samsung/shiba.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/spi/spi.h>
+ #include <linux/types.h>
+ 
+ #define MAX_SPI_PORTS		12
+ #define S3C64XX_SPI_QUIRK_CS_AUTO	(1 << 1)
++#define S3C64XX_SPI_QUIRK_PIO_PACKET_CNT_STAGED	(1 << 2)
+ #define AUTOSUSPEND_TIMEOUT	2000
+ 
+ /* Registers and bit-fields */
+@@ -210,6 +212,7 @@ struct s3c64xx_spi_driver_data {
+ 	struct clk                      *ioclk;
+ 	struct platform_device          *pdev;
+ 	struct spi_controller           *host;
++	struct shiba_spi20_clock_trace	*clock_trace;
+ 	struct s3c64xx_spi_info         *cntrlr_info;
+ 	spinlock_t                      lock;
+ 	unsigned long                   sfr_start;
+@@ -352,28 +355,31 @@ static int s3c64xx_prepare_dma(struct s3c64xx_spi_dma_data *dma,
+ 	return 0;
+ }
+ 
++static bool s3c64xx_spi_manual_cs(struct spi_device *spi)
++{
++	const struct s3c64xx_spi_csinfo *cs = spi->controller_data;
++
++	return !IS_ERR_OR_NULL(cs) && cs->manual_cs;
++}
++
+ static void s3c64xx_spi_set_cs(struct spi_device *spi, bool enable)
+ {
+ 	struct s3c64xx_spi_driver_data *sdd =
+ 					spi_controller_get_devdata(spi->controller);
++	bool auto_cs = (sdd->port_conf->quirks & S3C64XX_SPI_QUIRK_CS_AUTO) &&
++		       !s3c64xx_spi_manual_cs(spi);
+ 
+ 	if (sdd->cntrlr_info->no_cs)
+ 		return;
+ 
+-	if (enable) {
+-		if (!(sdd->port_conf->quirks & S3C64XX_SPI_QUIRK_CS_AUTO)) {
+-			writel(0, sdd->regs + S3C64XX_SPI_CS_REG);
+-		} else {
+-			u32 ssel = readl(sdd->regs + S3C64XX_SPI_CS_REG);
++	if (!auto_cs) {
++		writel(enable ? 0 : S3C64XX_SPI_CS_SIG_INACT,
++		       sdd->regs + S3C64XX_SPI_CS_REG);
++	} else if (enable) {
++		u32 ssel = readl(sdd->regs + S3C64XX_SPI_CS_REG);
+ 
+-			ssel |= (S3C64XX_SPI_CS_AUTO |
+-						S3C64XX_SPI_CS_NSC_CNT_2);
+-			writel(ssel, sdd->regs + S3C64XX_SPI_CS_REG);
+-		}
+-	} else {
+-		if (!(sdd->port_conf->quirks & S3C64XX_SPI_QUIRK_CS_AUTO))
+-			writel(S3C64XX_SPI_CS_SIG_INACT,
+-			       sdd->regs + S3C64XX_SPI_CS_REG);
++		ssel |= S3C64XX_SPI_CS_AUTO | S3C64XX_SPI_CS_NSC_CNT_2;
++		writel(ssel, sdd->regs + S3C64XX_SPI_CS_REG);
+ 	}
+ }
+ 
+@@ -488,7 +494,7 @@ static void s3c64xx_iowrite_rep(const struct s3c64xx_spi_driver_data *sdd,
+ }
+ 
+ static int s3c64xx_enable_datapath(struct s3c64xx_spi_driver_data *sdd,
+-				    struct spi_transfer *xfer, int dma_mode)
++				    struct spi_transfer *xfer, int dma_mode, u32 *packet_load)
+ {
+ 	void __iomem *regs = sdd->regs;
+ 	u32 modecfg, chcfg;
+@@ -503,14 +509,22 @@ static int s3c64xx_enable_datapath(struct s3c64xx_spi_driver_data *sdd,
+ 	if (dma_mode) {
+ 		chcfg &= ~S3C64XX_SPI_CH_RXCH_ON;
+ 	} else {
++		void __iomem *packet_cnt = regs + S3C64XX_SPI_PACKET_CNT;
++		u32 count = (xfer->len * 8 / sdd->cur_bpw) & S3C64XX_SPI_PACKET_CNT_MASK;
++
+ 		/* Always shift in data in FIFO, even if xfer is Tx only,
+ 		 * this helps setting PCKT_CNT value for generating clocks
+ 		 * as exactly needed.
+ 		 */
+ 		chcfg |= S3C64XX_SPI_CH_RXCH_ON;
+-		writel(((xfer->len * 8 / sdd->cur_bpw) & 0xffff)
+-					| S3C64XX_SPI_PACKET_CNT_EN,
+-					regs + S3C64XX_SPI_PACKET_CNT);
++		if (sdd->port_conf->quirks & S3C64XX_SPI_QUIRK_PIO_PACKET_CNT_STAGED) {
++			/* Load the count with the enable bit clear before arming Zuma PIO. */
++			writel(readl(packet_cnt) & ~S3C64XX_SPI_PACKET_CNT_EN, packet_cnt);
++			writel(count, packet_cnt);
++			count = readl(packet_cnt);
++			*packet_load = count;
++		}
++		writel(count | S3C64XX_SPI_PACKET_CNT_EN, packet_cnt);
+ 	}
+ 
+ 	if (xfer->tx_buf != NULL) {
+@@ -771,6 +785,12 @@ static int s3c64xx_spi_config(struct s3c64xx_spi_driver_data *sdd)
+ 
+ #define XFER_DMAADDR_INVALID DMA_BIT_MASK(32)
+ 
++static bool s3c64xx_spi_is_shiba(struct device *dev)
++{
++	return IS_ENABLED(CONFIG_SHIBA_SPI_ADAPTER) &&
++	       of_device_is_compatible(dev->of_node, "google,zuma-spi");
++}
++
+ static int s3c64xx_spi_prepare_message(struct spi_controller *host,
+ 				       struct spi_message *msg)
+ {
+@@ -778,6 +798,13 @@ static int s3c64xx_spi_prepare_message(struct spi_controller *host,
+ 	struct spi_device *spi = msg->spi;
+ 	struct s3c64xx_spi_csinfo *cs = spi->controller_data;
+ 
++	if (s3c64xx_spi_is_shiba(&sdd->pdev->dev)) {
++		int ret = shiba_spi20_clock_prepare(sdd->clock_trace, &spi->dev);
++
++		if (ret)
++			return dev_err_probe(&spi->dev, ret, "Shiba SPI20 divider preparation failed\n");
++	}
++
+ 	/* Configure feedback delay */
+ 	if (!cs)
+ 		/* No delay if not defined */
+@@ -788,24 +815,64 @@ static int s3c64xx_spi_prepare_message(struct spi_controller *host,
+ 	return 0;
+ }
+ 
++static int s3c64xx_spi_unprepare_message(struct spi_controller *host,
++					struct spi_message *msg)
++{
++	struct s3c64xx_spi_driver_data *sdd = spi_controller_get_devdata(host);
++	int ret = shiba_spi20_clock_restore(sdd->clock_trace, &msg->spi->dev);
++
++	if (ret && !msg->status)
++		msg->status = ret;
++	return ret;
++}
++
+ static size_t s3c64xx_spi_max_transfer_size(struct spi_device *spi)
+ {
+ 	struct spi_controller *ctlr = spi->controller;
++	struct s3c64xx_spi_driver_data *sdd = spi_controller_get_devdata(ctlr);
+ 
++	/* Let regmap restart large Goodix reads with a fresh address and CS. */
++	if (s3c64xx_spi_is_shiba(&sdd->pdev->dev))
++		return sdd->fifo_depth - 1;
+ 	return ctlr->can_dma ? S3C64XX_SPI_PACKET_CNT_MASK : SIZE_MAX;
+ }
+ 
++struct s3c64xx_spi_snapshot {
++	u32 ch_cfg;
++	u32 clk_cfg;
++	u32 mode_cfg;
++	u32 cs_reg;
++	u32 packet_cnt;
++	u32 status;
++};
++
++static void s3c64xx_spi_snapshot(struct s3c64xx_spi_driver_data *sdd,
++				 struct s3c64xx_spi_snapshot *snapshot)
++{
++	void __iomem *regs = sdd->regs;
++
++	snapshot->status = readl(regs + S3C64XX_SPI_STATUS);
++	snapshot->ch_cfg = readl(regs + S3C64XX_SPI_CH_CFG);
++	snapshot->clk_cfg = readl(regs + S3C64XX_SPI_CLK_CFG);
++	snapshot->mode_cfg = readl(regs + S3C64XX_SPI_MODE_CFG);
++	snapshot->cs_reg = readl(regs + S3C64XX_SPI_CS_REG);
++	snapshot->packet_cnt = readl(regs + S3C64XX_SPI_PACKET_CNT);
++}
++
+ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 				    struct spi_device *spi,
+ 				    struct spi_transfer *xfer)
+ {
+ 	struct s3c64xx_spi_driver_data *sdd = spi_controller_get_devdata(host);
++	struct s3c64xx_spi_snapshot start, end;
+ 	const unsigned int fifo_len = sdd->fifo_depth;
++	const bool manual_cs = s3c64xx_spi_manual_cs(spi);
+ 	const void *tx_buf = NULL;
+ 	void *rx_buf = NULL;
+ 	int target_len = 0, origin_len = 0;
+ 	int use_dma = 0;
+ 	bool use_irq = false;
++	bool trace_pio;
+ 	int status;
+ 	u32 speed;
+ 	u8 bpw;
+@@ -815,17 +882,18 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 
+ 	reinit_completion(&sdd->xfer_completion);
+ 
+-	/* Only BPW and Speed may change across transfers */
+ 	bpw = xfer->bits_per_word;
+ 	speed = xfer->speed_hz;
+ 
+-	if (bpw != sdd->cur_bpw || speed != sdd->cur_speed) {
++	if (bpw != sdd->cur_bpw || speed != sdd->cur_speed || spi->mode != sdd->cur_mode) {
+ 		sdd->cur_bpw = bpw;
+ 		sdd->cur_speed = speed;
+ 		sdd->cur_mode = spi->mode;
+ 		status = s3c64xx_spi_config(sdd);
+-		if (status)
++		if (status) {
++			sdd->cur_speed = 0;
+ 			return status;
++		}
+ 	}
+ 
+ 	if (!is_polling(sdd) && xfer->len >= fifo_len &&
+@@ -839,7 +907,14 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 		xfer->len = fifo_len - 1;
+ 	}
+ 
++	trace_pio = !use_dma && of_device_is_compatible(spi->dev.of_node, "shiba,touch-probe");
++	if (manual_cs)
++		s3c64xx_spi_set_cs(spi, false);
++
+ 	do {
++		u32 packet_load = 0;
++		bool release_cs;
++
+ 		/* transfer size is greater than 32, change to IRQ mode */
+ 		if (!use_dma && xfer->len > S3C64XX_SPI_POLLING_SIZE)
+ 			use_irq = true;
+@@ -871,6 +946,9 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 
+ 		}
+ 
++		if (trace_pio)
++			shiba_spi20_clock_sample(sdd->clock_trace, SHIBA_SPI20_CLOCK_BEFORE);
++
+ 		spin_lock_irqsave(&sdd->lock, flags);
+ 
+ 		/* Pending only which is to be done */
+@@ -878,9 +956,15 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 		sdd->state &= ~TXBUSY;
+ 
+ 		/* Start the signals */
+-		s3c64xx_spi_set_cs(spi, true);
++		if (!manual_cs)
++			s3c64xx_spi_set_cs(spi, true);
+ 
+-		status = s3c64xx_enable_datapath(sdd, xfer, use_dma);
++		status = s3c64xx_enable_datapath(sdd, xfer, use_dma, &packet_load);
++		/* The signed zero-delay sequence asserts CS after enabling the datapath. */
++		if (manual_cs)
++			s3c64xx_spi_set_cs(spi, !status);
++		if (trace_pio && !status)
++			s3c64xx_spi_snapshot(sdd, &start);
+ 
+ 		spin_unlock_irqrestore(&sdd->lock, flags);
+ 
+@@ -889,11 +973,19 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 			break;
+ 		}
+ 
++		if (trace_pio)
++			shiba_spi20_clock_sample(sdd->clock_trace, SHIBA_SPI20_CLOCK_START);
++
+ 		if (use_dma)
+ 			status = s3c64xx_wait_for_dma(sdd, xfer);
+ 		else
+ 			status = s3c64xx_wait_for_pio(sdd, xfer, use_irq);
+ 
++		if (trace_pio) {
++			s3c64xx_spi_snapshot(sdd, &end);
++			shiba_spi20_clock_sample(sdd->clock_trace, SHIBA_SPI20_CLOCK_END);
++		}
++
+ 		if (status) {
+ 			dev_err(&spi->dev,
+ 				"I/O Error: rx-%d tx-%d rx-%c tx-%c len-%d dma-%d res-(%d)\n",
+@@ -919,9 +1011,33 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 					dev_err(&spi->dev, "RX residue: %d\n", s.residue);
+ 				}
+ 			}
+-		} else {
++		}
++		if (!status || manual_cs)
+ 			s3c64xx_flush_fifo(sdd);
++
++		/* Keep software CS asserted across FIFO chunks. */
++		release_cs = manual_cs && (status || target_len <= xfer->len);
++		if (release_cs)
++			s3c64xx_spi_set_cs(spi, false);
++
++		if (trace_pio) {
++			dev_info(&spi->dev,
++				 "Shiba SPI PIO mode=%#x speed=%u bpw=%u len=%u result=%d: "
++				 "CH_CFG=%08x->%08x CLK_CFG=%08x->%08x MODE_CFG=%08x->%08x "
++				 "CS_REG=%08x->%08x PACKET_CNT=%08x->%08x STATUS=%08x->%08x PACKET_LOAD=%08x\n",
++				 spi->mode, speed, bpw, xfer->len, status,
++				 start.ch_cfg, end.ch_cfg, start.clk_cfg, end.clk_cfg,
++				 start.mode_cfg, end.mode_cfg, start.cs_reg, end.cs_reg,
++				 start.packet_cnt, end.packet_cnt, start.status, end.status, packet_load);
++			shiba_spi20_clock_report(sdd->clock_trace, &spi->dev, spi->mode, xfer->len);
++			if (release_cs)
++				dev_info(&spi->dev, "Shiba SPI manual CS idle CS_REG=%08x\n",
++					 readl(sdd->regs + S3C64XX_SPI_CS_REG));
+ 		}
++
++		if (manual_cs && status)
++			break;
++
+ 		if (target_len > 0) {
+ 			target_len -= xfer->len;
+ 
+@@ -954,6 +1070,7 @@ static struct s3c64xx_spi_csinfo *s3c64xx_get_target_ctrldata(
+ 	struct s3c64xx_spi_csinfo *cs;
+ 	struct device_node *target_np;
+ 	u32 fb_delay = 0;
++	u32 cs_mode;
+ 
+ 	target_np = spi->dev.of_node;
+ 	if (!target_np) {
+@@ -974,6 +1091,9 @@ static struct s3c64xx_spi_csinfo *s3c64xx_get_target_ctrldata(
+ 
+ 	of_property_read_u32(data_np, "samsung,spi-feedback-delay", &fb_delay);
+ 	cs->fb_delay = fb_delay;
++	if (s3c64xx_spi_is_shiba(spi->controller->dev.parent) &&
++	    !of_property_read_u32(data_np, "samsung,spi-chip-select-mode", &cs_mode) && !cs_mode)
++		cs->manual_cs = true;
+ 	return cs;
+ }
+ 
+@@ -1045,15 +1165,15 @@ static int s3c64xx_spi_setup(struct spi_device *spi)
+ 		}
+ 	}
+ 
+-	pm_runtime_put_autosuspend(&sdd->pdev->dev);
+ 	s3c64xx_spi_set_cs(spi, false);
++	pm_runtime_put_autosuspend(&sdd->pdev->dev);
+ 
+ 	return 0;
+ 
+ setup_exit:
+-	pm_runtime_put_autosuspend(&sdd->pdev->dev);
+ 	/* setup() returns with device de-selected */
+ 	s3c64xx_spi_set_cs(spi, false);
++	pm_runtime_put_autosuspend(&sdd->pdev->dev);
+ 
+ 	spi_set_ctldata(spi, NULL);
+ 
+@@ -1252,6 +1372,9 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 	int ret, irq;
+ 	char clk_name[16];
+ 
++	if (of_device_is_compatible(pdev->dev.of_node, "google,zuma-spi") &&
++	    !shiba_spi20_adapter_ready())
++		return -ENODEV;
+ 	if (!sci && pdev->dev.of_node) {
+ 		sci = s3c64xx_spi_parse_dt(&pdev->dev);
+ 		if (IS_ERR(sci))
+@@ -1321,6 +1444,19 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 		return PTR_ERR(sdd->regs);
+ 	sdd->sfr_start = mem_res->start;
+ 
++	if (s3c64xx_spi_is_shiba(&pdev->dev)) {
++		sdd->clock_trace = shiba_spi20_clock_init(&pdev->dev, mem_res->start);
++		if (IS_ERR(sdd->clock_trace)) {
++			ret = PTR_ERR(sdd->clock_trace);
++			if (ret == -EPROBE_DEFER)
++				return ret;
++			dev_warn(&pdev->dev, "Shiba SPI20 clock trace unavailable: %d\n", ret);
++			sdd->clock_trace = NULL;
++		} else {
++			host->unprepare_message = s3c64xx_spi_unprepare_message;
++		}
++	}
++
+ 	if (sci->cfg_gpio && sci->cfg_gpio())
+ 		return dev_err_probe(&pdev->dev, -EBUSY,
+ 				     "Unable to config gpio\n");
+@@ -1607,6 +1743,26 @@ static const struct s3c64xx_spi_port_config gs101_spi_port_config = {
+ 	.quirks		= S3C64XX_SPI_QUIRK_CS_AUTO,
+ };
+ 
++/*
++ * Zuma keeps the GS101 register layout; its USI mode is owned by the Shiba adapter.
++ * The Shiba CMU provider is a read-only inherited-state placeholder: it cannot
++ * take a rate or enable the SPI block clock, so clk_from_cmu would leave
++ * CLK_CFG at zero and the controller would never shift data. Let the driver
++ * program the PSR divider and enable the clock itself instead.
++ */
++static const struct s3c64xx_spi_port_config zuma_spi_port_config = {
++	.fifo_depth	= 64,
++	.rx_fifomask	= S3C64XX_SPI_ST_RX_FIFO_RDY_V2,
++	.tx_fifomask	= S3C64XX_SPI_ST_TX_FIFO_RDY_V2,
++	.tx_st_done	= 25,
++	.clk_div	= 4,
++	.high_speed	= true,
++	.clk_from_cmu	= false,
++	.has_loopback	= true,
++	.use_32bit_io	= true,
++	.quirks		= S3C64XX_SPI_QUIRK_CS_AUTO | S3C64XX_SPI_QUIRK_PIO_PACKET_CNT_STAGED,
++};
++
+ static const struct platform_device_id s3c64xx_spi_driver_ids[] = {
+ 	{
+ 		.name = "s3c6410-spi",
+@@ -1620,6 +1776,9 @@ static const struct of_device_id s3c64xx_spi_dt_match[] = {
+ 	{ .compatible = "google,gs101-spi",
+ 			.data = &gs101_spi_port_config,
+ 	},
++	{ .compatible = "google,zuma-spi",
++			.data = &zuma_spi_port_config,
++	},
+ 	{ .compatible = "samsung,s3c6410-spi",
+ 			.data = &s3c6410_spi_port_config,
+ 	},
+diff --git a/include/linux/mfd/samsung/s2mpg14.h b/include/linux/mfd/samsung/s2mpg14.h
+index 5bcd43663baceaea542dd2b812926a2d2e4030f1..15bcee51dd85703a640f1d230917692df911a528 100644
+--- a/include/linux/mfd/samsung/s2mpg14.h
++++ b/include/linux/mfd/samsung/s2mpg14.h
+@@ -2,11 +2,47 @@
+ #ifndef __LINUX_MFD_S2MPG14_H
+ #define __LINUX_MFD_S2MPG14_H
+ 
++#include <linux/array_size.h>
++#include <linux/errno.h>
++#include <linux/of.h>
++
+ /* Register subset for the initial ACPM regulator provider. */
+ #define S2MPG14_COMMON_CHIPID	0x0b
++#define S2MPG14_PMIC_L4CTRL	0x2e
+ #define S2MPG14_PMIC_L8CTRL	0x32
+ #define S2MPG14_PMIC_L9CTRL	0x33
+ #define S2MPG14_PMIC_L19CTRL	0x3d
++#define S2MPG14_PMIC_L25CTRL	0x43
+ #define S2MPG14_PMIC_LDO_CTRL1	0x44
+ 
++enum s2mpg14_regulator_id {
++	S2MPG14_LDO8M,
++	S2MPG14_LDO9M,
++	S2MPG14_LDO19M,
++	S2MPG14_LDO4M,
++	S2MPG14_LDO25M,
++};
++
++static inline int s2mpg14_regulator_id_from_node(const struct device_node *node, bool stock)
++{
++	static const struct {
++		const char *name;
++		const char *stock_name;
++	} names[] = {
++		[S2MPG14_LDO8M] = { "ldo8m", "LDO8M" },
++		[S2MPG14_LDO9M] = { "ldo9m", "LDO9M" },
++		[S2MPG14_LDO19M] = { "ldo19m", "LDO19M" },
++		[S2MPG14_LDO4M] = { "ldo4m", "LDO4M" },
++		[S2MPG14_LDO25M] = { "ldo25m", "LDO25M" },
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++)
++		if (of_node_name_eq(node, names[i].name) ||
++		    (stock && of_node_name_eq(node, names[i].stock_name)))
++			return i;
++
++	return -EINVAL;
++}
++
+ #endif
+diff --git a/include/linux/platform_data/spi-s3c64xx.h b/include/linux/platform_data/spi-s3c64xx.h
+index f92bb4a1213becc013b39273da0c9dfac8ff5e51..343d35151bf7ecd5f4e7fca089b0b92ba1c62cd7 100644
+--- a/include/linux/platform_data/spi-s3c64xx.h
++++ b/include/linux/platform_data/spi-s3c64xx.h
+@@ -16,6 +16,7 @@ struct platform_device;
+  * struct s3c64xx_spi_csinfo - ChipSelect description
+  * @fb_delay: Slave specific feedback delay.
+  *            Refer to FB_CLK_SEL register definition in SPI chapter.
++ * @manual_cs: Use zero-delay software chip select for this target.
+  *
+  * This is per SPI-Slave Chipselect information.
+  * Allocate and initialize one in machine init code and make the
+@@ -23,6 +24,7 @@ struct platform_device;
+  */
+ struct s3c64xx_spi_csinfo {
+ 	u8 fb_delay;
++	bool manual_cs;
+ };
+ 
+ /**
+diff --git a/include/linux/soc/samsung/shiba.h b/include/linux/soc/samsung/shiba.h
+index 4ec0132f9bba0d73ab4997763fe3d74db39f451a..bb6937874f81fdd3298a5b2c655a2b501c4260a2 100644
+--- a/include/linux/soc/samsung/shiba.h
++++ b/include/linux/soc/samsung/shiba.h
+@@ -2,6 +2,8 @@
+ #ifndef __LINUX_SOC_SAMSUNG_SHIBA_H
+ #define __LINUX_SOC_SAMSUNG_SHIBA_H
+ 
++#include <linux/errno.h>
++#include <linux/stddef.h>
+ #include <linux/types.h>
+ 
+ #ifdef CONFIG_SHIBA_HSI0_CLOCK_SNAPSHOT
+@@ -31,5 +33,67 @@ static inline bool shiba_spi20_adapter_ready(void)
+ }
+ #endif
+ 
++struct device;
++struct shiba_spi20_clock_trace;
++
++struct shiba_spi20_top_snapshot {
++	u32 mux, div, gate;
++	u32 pll_con3, pll_con8;
++	u32 oscillator;
++};
++
++#if defined(CONFIG_SHIBA_INHERITED_CLOCKS) && defined(CONFIG_SHIBA_SPI_ADAPTER)
++int shiba_spi20_top_sample(struct shiba_spi20_top_snapshot *snapshot);
++#else
++static inline int shiba_spi20_top_sample(struct shiba_spi20_top_snapshot *snapshot)
++{
++	return -ENODEV;
++}
++#endif
++
++enum shiba_spi20_clock_phase {
++	SHIBA_SPI20_CLOCK_BEFORE,
++	SHIBA_SPI20_CLOCK_START,
++	SHIBA_SPI20_CLOCK_END,
++};
++
++#ifdef CONFIG_SHIBA_SPI_ADAPTER
++struct shiba_spi20_clock_trace *shiba_spi20_clock_init(struct device *dev,
++						      resource_size_t spi_base);
++int shiba_spi20_clock_prepare(struct shiba_spi20_clock_trace *trace, struct device *dev);
++int shiba_spi20_clock_restore(struct shiba_spi20_clock_trace *trace, struct device *dev);
++void shiba_spi20_clock_sample(struct shiba_spi20_clock_trace *trace,
++			      enum shiba_spi20_clock_phase phase);
++void shiba_spi20_clock_report(struct shiba_spi20_clock_trace *trace,
++			      struct device *dev, u32 mode, unsigned int len);
++#else
++static inline struct shiba_spi20_clock_trace *
++shiba_spi20_clock_init(struct device *dev, resource_size_t spi_base)
++{
++	return NULL;
++}
++
++static inline int shiba_spi20_clock_prepare(struct shiba_spi20_clock_trace *trace,
++					    struct device *dev)
++{
++	return -ENODEV;
++}
++
++static inline int shiba_spi20_clock_restore(struct shiba_spi20_clock_trace *trace,
++					    struct device *dev)
++{
++	return 0;
++}
++
++static inline void shiba_spi20_clock_sample(struct shiba_spi20_clock_trace *trace,
++					   enum shiba_spi20_clock_phase phase)
++{
++}
++
++static inline void shiba_spi20_clock_report(struct shiba_spi20_clock_trace *trace,
++					   struct device *dev, u32 mode, unsigned int len)
++{
++}
++#endif
+ 
+ #endif
