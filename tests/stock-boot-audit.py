@@ -33,6 +33,35 @@ class FactoryChunks(unittest.TestCase):
             audit["super_chunks"](["super_1.img", "super_3.img"])
 
 
+class RecoveryBoot(unittest.TestCase):
+    def test_full_partition_and_no_clobber(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, out = Path(temp) / "boot", Path(temp) / "recovery"
+            with source.open("wb") as stream:
+                stream.truncate(64 * 1024 * 1024)
+            with source.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            report = audit["export_matching_boot"](source, out, digest)
+            self.assertEqual(report, {"sha256": digest, "bytes": source.stat().st_size})
+            self.assertEqual(out.stat().st_mode & 0o777, 0o400)
+            out.unlink()
+            out.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                audit["export_matching_boot"](source, out, digest)
+            self.assertEqual(out.read_bytes(), b"keep")
+            out.unlink()
+            with source.open("r+b") as stream:
+                stream.seek(-1, 2)
+                stream.write(b"x")
+            with self.assertRaisesRegex(ValueError, "full measured partition"):
+                audit["export_matching_boot"](source, out, digest)
+            self.assertFalse(out.exists())
+            source.write_bytes(b"prefix")
+            with self.assertRaisesRegex(ValueError, "64 MiB"):
+                audit["export_matching_boot"](source, out, digest)
+            self.assertFalse(out.exists())
+
+
 class BoardTable(unittest.TestCase):
     def test_entries_use_the_table_offset_and_allow_shared_payloads(self):
         header = struct.pack(">8I", 0xd7b7ab1e, 140, 32, 32, 2, 36, 4096, 0)

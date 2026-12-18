@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import runpy
 import shutil
@@ -293,18 +294,50 @@ def audit(args, work):
     return report
 
 
+def export_matching_boot(boot, output, expected):
+    """Keep a full factory boot image only if it matches the measured partition."""
+    if boot.stat().st_size != 64 * 1024 * 1024:
+        raise ValueError("Expected a complete 64 MiB Shiba boot partition")
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / "boot.img"
+        with boot.open("rb") as source, candidate.open("xb") as dest:
+            shutil.copyfileobj(source, dest, 1024 * 1024)
+            dest.flush()
+            os.fchmod(dest.fileno(), 0o400)
+            os.fsync(dest.fileno())
+        with candidate.open("rb") as check:
+            if hashlib.file_digest(check, "sha256").hexdigest() != expected:
+                raise ValueError("Factory boot image differs from the full measured partition")
+        os.link(candidate, output)
+        parent = os.open(output.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    return {"sha256": expected, "bytes": boot.stat().st_size}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("factory", type=Path, help="signed shiba-install-<build>.zip")
     parser.add_argument("--signature", type=Path, help="detached SSH signature (default: <factory>.sig)")
     parser.add_argument("--expected-vbmeta-digest", help="expected SHA-256, e.g. ro.boot.vbmeta.digest")
     parser.add_argument("--candidate-dir", type=Path, help="directory containing the three raw v4 boot images")
+    parser.add_argument("--export-matching-boot", type=Path, help="new private file for a verified full boot image")
+    parser.add_argument("--expected-boot-sha256", help="full SHA-256 of the corresponding device boot partition")
     parser.add_argument("--device-tree", type=int, nargs=2, metavar=("DTB_INDEX", "DTBO_INDEX"),
                         help="apply an explicitly selected stock board overlay to a stock SoC tree")
     args = parser.parse_args()
+    if (args.export_matching_boot is None) != (args.expected_boot_sha256 is None):
+        parser.error("--export-matching-boot and --expected-boot-sha256 must be used together")
+    if args.expected_boot_sha256 is not None and not re.fullmatch("[a-f0-9]{64}", args.expected_boot_sha256):
+        parser.error("expected a lowercase SHA-256 of the full boot partition")
     try:
         with tempfile.TemporaryDirectory(prefix="shiba-boot-audit-") as tmp:
             report = audit(args, Path(tmp))
+            if args.export_matching_boot is not None:
+                report["exported_boot"] = export_matching_boot(
+                    Path(tmp) / "boot.img", args.export_matching_boot, args.expected_boot_sha256)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"shiba-stock-boot-audit: {exc}\n")
     json.dump(report, sys.stdout, indent=2, sort_keys=True)

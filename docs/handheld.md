@@ -49,7 +49,7 @@ header and each payload. It refuses an existing output. The metadata matches
 the temporary boot format used for this hardware. The packer cannot install
 or sign an Android slot image.
 
-## Single-image v4 experiment
+## Single-image v4 boot
 
 The optional `embeddedKernel` uses the same stage 1 with the Android v4
 boot format. This tests a smaller change to the boot chain. The output is
@@ -57,6 +57,15 @@ one temporary `boot.img`. It carries no DTB or external ramdisk. The kernel
 uses its built-in XZ archive and ignores the Android initramfs passed by the
 bootloader. The vendor kernel boot image still supplies the DTB. The v2
 image above remains the recovery path.
+
+On the development Pixel, `fastboot boot` of `handheld-2` reached the
+touch keyboard and unlocked the same installed LUKS2 generation as v2.
+Linux reported the expected embedded kernel configuration, two matching
+DPP samples and simpledrm on the registered platform device. The display,
+Goodix, brightness readback, high-speed USB and watchdog checks passed.
+All 14 boot-component partition write counters stayed at zero. This
+validates a temporary boot. Normal power-on, AVB behavior on a modified
+slot and rollback remain untested.
 
 Use the profile variables above, the `lz4` CLI and the December 2026121001
 factory ZIP with its detached signature. Keep the factory images and
@@ -121,8 +130,10 @@ newer one in A for all seven checked images (`boot`, `init_boot`, `vendor_boot`,
 `vendor_kernel_boot`, `dtbo`, `pvmfw`, and the factory-length `vbmeta` prefix).
 An unbootable flag does not mean that a slot is free. These matches alone
 cannot establish whether the old release can boot. Recheck both slots after
-each update. Before considering persistent boot, demonstrate recovery with
-the current release and account for Android's next update target.
+each update. Before considering persistent boot, keep
+[matching stock boot images](stock-boot-audit.md#prepare-a-matching-boot-image),
+demonstrate recovery with the current release and account for Android's
+next update target.
 
 ## Reproduce the source and host checks
 

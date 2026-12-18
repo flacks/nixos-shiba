@@ -37,6 +37,38 @@ A successful exit means the stock verification and requested comparisons
 completed. The report also records the rollback index in the release.
 Hardware rollback state and normal bootloader behavior require separate evidence.
 
+## Prepare a matching boot image
+
+Use the signed ZIP for the **specific slot** being checked. On the
+development handset, A and B held different releases. Confirm the device
+and slot, verify the partition is 64 MiB, then measure the entire partition
+twice from a trusted Linux boot. For example, on the handset for slot A
+
+```sh
+set -eu
+part=/dev/disk/by-partlabel/boot_a
+test "$(cat "/sys/class/block/$(basename "$(readlink -f "$part")")/size")" = 131072
+sha256sum "$part"
+dd if="$part" bs=65536 count=1024 iflag=direct status=none | sha256sum
+```
+
+After both digests agree, supply the measured SHA-256 on the host.
+Use a private output directory outside Git.
+
+```sh
+nix run .#shiba-stock-boot-audit -- "$factory" \
+  --expected-boot-sha256 "$measured" \
+  --export-matching-boot "$HOME/shiba-private/boot_a.img" > "$HOME/shiba-private/audit-a.json"
+```
+
+The tool verifies the signed release and all partitions, then checks the
+full factory `boot.img` including trailing bytes against the supplied digest.
+It publishes a read-only file without replacing an existing path. Repeat
+with the other slot's measured digest, release and distinct output names.
+The saved images cover only their respective boot partitions. Keep the
+full factory archives for broader recovery. The audit never writes to the
+phone or changes slot metadata.
+
 ## Match the device tree and build from the Mobile RAM image
 
 On this MP1.0 Pixel running build `2026111801`, GrapheneOS B reported
