@@ -400,6 +400,7 @@ in {
   ufs-image-receiver = ufsImageReceiver;
   # Standalone read-only diagnostic, excluded from the boot profiles.
   shiba-keymint-info = pkgs.callPackage ./pkgs/keymint-info { };
+  shiba-keymint-test = pkgs.callPackage ./pkgs/keymint-info { disposable = true; };
   ufs-filesystem-worker = ufsFilesystemWorker;
   ufs-image-restore-worker = ufsImageRestoreWorker;
   ufs-reopen-worker = ufsReopenWorker;

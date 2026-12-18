@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Synthetic protocol messages only. No Trusty device or cryptographic key. */
+#define main client_main
+#include "../tools/shiba-keymint-test.c"
+#undef main
+#include <assert.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
+#ifdef FILTER_TEST
+typedef uint8_t u8;
+#include "shiba-keymint-test.h"
+static struct shiba_km_test filter;
+#endif
+
+static void reply(struct packet *m, int op)
+{
+	m->n = 0;
+	assert(octet(m, 0) && octet(m, 0x82) && octet(m, 0));
+	assert(octet(m, 0x81) && octet(m, 0x82) && integer(m, op) && octet(m, 0x81));
+}
+
+static void creation(struct packet *m, const struct envelope *e)
+{
+	reply(m, GENERATE);
+	assert(octet(m, 0x83) && bytes(m, e->blob, e->size));
+	assert(octet(m, 0x81) && octet(m, 0x82) && octet(m, 1) && octet(m, 0x8a));
+	assert(param(m, PURPOSE, 0) && param(m, PURPOSE, 1) && param(m, ALGORITHM, 32));
+	assert(param(m, KEY_SIZE, 256) && param(m, BLOCK_MODE, 32) && param(m, PADDING, 1));
+	assert(param(m, MIN_MAC, 128) && param(m, ORIGIN, 0) && param(m, BOOT_PATCH, 1));
+	assert(tag(m, NO_AUTH) && octet(m, 0xf5) && octet(m, 0x80));
+}
+
+static void begin_reply(struct packet *m, const struct envelope *e, bool encrypt, int64_t handle)
+{
+	reply(m, BEGIN);
+	assert(octet(m, 0x83) && integer(m, INT64_MIN) && octet(m, encrypt ? 0x81 : 0x80));
+	if (encrypt)
+		assert(tag(m, IV) && bytes(m, e->nonce, NONCE));
+	assert(integer(m, handle));
+}
+
+static void exchange_mock(int fd, const struct packet *request, const struct packet *answer)
+{
+	byte actual[4096];
+	assert(read(fd, actual, sizeof(actual)) == (ssize_t)request->n);
+	assert(!memcmp(actual, request->data, request->n));
+#ifdef FILTER_TEST
+	assert(km_test_allow(&filter, actual, request->n));
+	km_test_reply(&filter, answer->data, answer->n);
+#endif
+	assert(write(fd, answer->data, answer->n) == (ssize_t)answer->n);
+}
+
+static void simulate(int fd, struct envelope e)
+{
+	struct packet request, answer;
+	assert(generate_request(&request));
+	creation(&answer, &e);
+	exchange_mock(fd, &request, &answer);
+	for (int i = 0; i < 3; i++) {
+		bool encrypt = i == 0;
+		int64_t handle = i == 0 ? INT64_MIN : i == 1 ? INT64_MAX : -12;
+		assert(begin_request(&request, &e, encrypt));
+		begin_reply(&answer, &e, encrypt, handle);
+		exchange_mock(fd, &request, &answer);
+		if (i == 2)
+			e.ciphertext[TEXT + TAG - 1] ^= 1;
+		assert(finish_request(&request, &e, encrypt, handle));
+		reply(&answer, FINISH);
+		if (i == 2) {
+			answer.n = 0;
+			assert(put(&answer, "\x00\x82\x38\x1d\x80", 5));
+		} else if (encrypt) {
+			assert(bytes(&answer, e.ciphertext, TEXT + TAG));
+		} else {
+			assert(bytes(&answer, message, TEXT));
+		}
+		exchange_mock(fd, &request, &answer);
+	}
+}
+
+#ifdef FILTER_TEST
+static void inspect(struct envelope *e)
+{
+	struct packet m, result;
+	assert(generate_request(&m));
+	for (size_t n = 0; n < m.n; n++) {
+		assert(!km_test_allow(&filter, m.data, n));
+		m.data[n] ^= 1;
+		assert(!km_test_allow(&filter, m.data, m.n));
+		m.data[n] ^= 1;
+	}
+	assert(km_test_allow(&filter, m.data, m.n));
+	size_t sizes[] = { MIN_BLOB, 255, 256, MAX_BLOB };
+	for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+		e->size = sizes[i];
+		for (int enc = 0; enc < 2; enc++) {
+			assert(begin_request(&m, e, enc));
+			assert(m.n <= KM_TEST_MAX && km_test_allow(&filter, m.data, m.n));
+			for (size_t n = 0; n < m.n; n++)
+				assert(!km_test_allow(&filter, m.data, n));
+			byte *id = memmem(m.data, m.n, application, sizeof(application) - 1);
+			assert(id);
+			*id ^= 1;
+			assert(!km_test_allow(&filter, m.data, m.n));
+			assert(finish_request(&m, e, enc, -400));
+			assert(!km_test_allow(&filter, m.data, m.n));
+			begin_reply(&result, e, enc, -400);
+			km_test_reply(&filter, result.data, result.n);
+			for (size_t n = 0; n < m.n; n++)
+				assert(!km_test_allow(&filter, m.data, n));
+			m.data[6] ^= 1;
+			assert(!km_test_allow(&filter, m.data, m.n));
+			m.data[6] ^= 1;
+			if (enc) {
+				m.data[m.n - 5] ^= 1;
+				assert(!km_test_allow(&filter, m.data, m.n));
+				m.data[m.n - 5] ^= 1;
+			}
+			assert(km_test_allow(&filter, m.data, m.n));
+			assert(!km_test_allow(&filter, m.data, m.n));
+		}
+	}
+}
+#endif
+
+int main(void)
+{
+	alarm(10);
+	struct envelope sample = { .size = 300, .blob = { 0x42 },
+		.nonce = { 1, 2, 3 }, .ciphertext = { 4, 5, 6 } };
+	struct envelope e = { 0 };
+	struct packet m;
+	creation(&m, &sample);
+	for (size_t i = 0; i < m.n; ++i) {
+		struct cursor c = { m.data, i };
+		int status;
+		unsigned int versions;
+		assert(!response(&c, GENERATE, &status) || !generated(&c, &e, &versions));
+	}
+	int pair[2], status;
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		close(pair[0]);
+		simulate(pair[1], sample);
+		_exit(0);
+	}
+	close(pair[1]);
+	assert(create(pair[0], &e));
+	assert(crypt_test(pair[0], &e, true, false));
+	assert(verify(pair[0], &e));
+	close(pair[0]);
+	assert(waitpid(child, &status, 0) == child && !status);
+	char dir[] = "./km-test.XXXXXX";
+	assert(mkdtemp(dir) && !chdir(dir));
+	assert(store("envelope", &e) && !store("envelope", &e));
+	memset(&e, 0, sizeof(e));
+	assert(load("envelope", &e));
+	assert(e.size == sample.size && !memcmp(e.blob, sample.blob, sample.size));
+	assert(!memcmp(e.nonce, sample.nonce, NONCE));
+	assert(!memcmp(e.ciphertext, sample.ciphertext, TEXT + TAG));
+	assert(!chmod("envelope", 0644) && !load("envelope", &e));
+	assert(!chmod("envelope", 0600) && !truncate("envelope", 12) && !load("envelope", &e));
+	assert(!unlink("envelope") && !chdir("..") && !rmdir(dir));
+#ifdef FILTER_TEST
+	inspect(&sample);
+#endif
+	puts("Disposable KeyMint protocol and private file checks passed (simulated)");
+	return 0;
+}

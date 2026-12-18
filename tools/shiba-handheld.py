@@ -132,11 +132,11 @@ def verify_stock(audit):
         raise ValueError("Unexpected v4 factory or device tree")
 
 
-def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False):
+def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False):
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
     runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
-                                          maintenance=maintenance, keymint=keymint)
+                                          maintenance=maintenance, keymint=keymint, keymint_test=keymint_test)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -158,9 +158,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False):
     if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
         raise ValueError("Unexpected slot confirmation interface")
     for name in ("trusty_driver_init", "virtio_tipc_driver"):
-        if (name in symbols) != keymint:
+        if (name in symbols) != (keymint or keymint_test):
             raise ValueError("Unexpected Trusty transport")
-    if keymint:
+    if keymint or keymint_test:
         # An earlier initcall tries to negotiate FF-A before the host proxy
         # owns the interface. Verify the order in this linked image.
         def initcall(suffix):
@@ -174,6 +174,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False):
             raise ValueError("Trusty initialization precedes protected KVM")
         if b"com.android.trusty.keymint\0" not in raw:
             raise ValueError("Missing KeyMint service filter")
+        if (b"shiba-disposable-v1" in raw) != keymint_test:
+            raise ValueError("Unexpected disposable KeyMint filter")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
         raise ValueError("Embedded kernel config mismatch")
     length, = struct.unpack_from("<Q", raw, offset("__initramfs_size"))
@@ -183,16 +185,16 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False):
     return raw
 
 
-def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False):
+def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False, keymint_test=False):
     verify_stock(json.loads(audit.read_bytes()))
     check_initrd(ramdisk, layout, key)
-    raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint)
+    raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint, keymint_test=keymint_test)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
     trial = "slot-maintenance-1" if maintenance else "handheld-2"
-    if keymint:
-        trial = "keymint-info-1"
+    if keymint or keymint_test:
+        trial = "keymint-test-1" if keymint_test else "keymint-info-1"
         cmdline += " kvm-arm.mode=protected"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
@@ -221,11 +223,14 @@ if __name__ == "__main__":
                          help="USB-only v4 profile with the manual B confirmation interface")
     profile.add_argument("--keymint", action="store_true",
                          help="USB-only v4 profile for KeyMint hardware information")
+    profile.add_argument("--keymint-test", action="store_true",
+                         help="USB-only v4 profile for disposable KeyMint data")
     args = parser.parse_args()
-    if (args.maintenance or args.keymint) and not args.v4_audit:
+    if (args.maintenance or args.keymint or args.keymint_test) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
-    options = dict(maintenance=args.maintenance, keymint=args.keymint) if args.v4_audit else {}
+    options = dict(maintenance=args.maintenance, keymint=args.keymint,
+                   keymint_test=args.keymint_test) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

@@ -328,13 +328,14 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`d443912692639290a7880b614eaa8feb36d8f621`. Verify the v4, maintenance
+`8a6cf99aae790ecdb469482dd82cfe2b8a2b7c49`. Verify the v4, maintenance
 and KeyMint patches separately with
 
 ```sh
 git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
 git -C "$LINUX_SHIBA" diff --full-index a3746773507d 578b414c3a53 -- drivers include | cmp - patches/shiba-slot-confirm.patch
 git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers include | cmp - patches/shiba-trusty-keymint.patch
+git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
@@ -422,6 +423,50 @@ success flags and retry counts. Linux reported zero writes to all 14
 boot components. This test used no key operations or LUKS enrollment.
 A normal restart returned to confirmed slot B with the original kernel
 configuration, no Trusty IPC node and no failed systemd units.
+
+### Disposable KeyMint test
+
+Use only a temporary USB boot for this test. The separate
+`keymintTestKernel` adds a filter for the
+[KeyMint wire operations](https://android.googlesource.com/platform/system/keymint/+/fda4e68d32f8dfc103e0283b4bfc41503ecfb19f/wire/src/types.rs)
+GenerateKey, Begin and Finish. It requests a fresh AES-256 key with
+GCM, a 128-bit tag, no user authentication and the public application ID
+`shiba-disposable-v1`. The test uses a fixed public 32-byte message.
+The filter checks the application ID in each Begin request and accepts
+only a Finish with the handle from that channel's Begin reply. It never
+accepts a HAL setup, key import, deletion or upgrade request.
+
+Use the v4 build variables and the same bootloader preflight as for the
+hardware-info test. Keep all outputs outside the public projects.
+
+```sh
+testclient=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-keymint-test)
+testkernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.keymintTestKernel")
+python3 -B tests/handheld-image.py --keymint-test "$testkernel" "$initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+testimage="$HOME/shiba-private/keymint-test-1.img"
+python3 -B tools/shiba-handheld.py --keymint-test --kernel "$testkernel" --ramdisk "$initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$testimage"
+sha256sum "$testclient/bin/shiba-keymint-test"
+```
+
+1. Boot the image over USB with the root still locked. Check the trial
+   name `keymint-test-1`, the kernel configuration and the client digest.
+   Use a private directory on `/run`. Run `./shiba-keymint-test --create sample`.
+   It checks the returned TEE authorizations, encrypts the test message,
+   recovers it and requires a changed authentication tag to return
+   `VERIFICATION_FAILED`. Only then does it create the mode 0600 file.
+2. Keep the file in private volatile storage across the reboot. It contains
+   a format marker, nonce, ciphertext with tag and the opaque KeyMint blob.
+   Keep the file out of Git, Nix inputs, transcripts and logs.
+3. Boot the same image again. Confirm a different boot ID, restore the
+   file with mode 0600, then run `./shiba-keymint-test --check sample`
+   before unlocking. This path skips generation and encryption. It repeats
+   both decryption checks. Remove the sample and temporary client copies.
+
+This procedure tests a disposable key under one boot configuration.
+The public application ID separates the test from other uses. It provides
+no proof of an authorized boot image. Keep the real disk passphrase
+independent of the experiment.
 
 ### Qualification sequence
 

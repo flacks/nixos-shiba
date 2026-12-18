@@ -25,3 +25,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp,
                     Path(__file__).with_suffix(".c"), "-o", exe], check=True)
     subprocess.run([exe], timeout=10, check=True)
+    # Exercise the separate AES test filter with messages from the actual
+    # diagnostic client. Keep the hardware-info profile tests above unchanged.
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                    "-DFILTER_TEST", "-I", Path(sys.argv[1]) / "drivers/trusty",
+                    Path(__file__).with_name("shiba-keymint-test.c"), "-o", exe], check=True)
+    subprocess.run([exe], cwd=tmp, timeout=12, check=True)

@@ -13,8 +13,8 @@ def enabled(raw):
                 if line.startswith("CONFIG_"))
 
 
-def verify(base, embedded, *, maintenance=False, keymint=False):
-    if maintenance and keymint:
+def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=False):
+    if sum((maintenance, keymint, keymint_test)) > 1:
         raise ValueError("Separate maintenance and KeyMint profiles required")
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
@@ -31,7 +31,9 @@ def verify(base, embedded, *, maintenance=False, keymint=False):
     )
     if maintenance:
         expected["CONFIG_SHIBA_SLOT_CONFIRM"] = "y"
-    if keymint:
+    if keymint_test:
+        expected["CONFIG_SHIBA_KEYMINT_TEST"] = "y"
+    if keymint or keymint_test:
         # Complete delta selected by KVM and the diagnostic transport.
         options = """
             KVM_COMMON HAVE_KVM_IRQCHIP HAVE_KVM_IRQ_ROUTING HAVE_KVM_DIRTY_RING
@@ -51,8 +53,9 @@ def verify(base, embedded, *, maintenance=False, keymint=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"]):
+    if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"], ["--keymint-test"]):
         raise ValueError("Unexpected profile")
     verify(*(Path(path).read_bytes() for path in sys.argv[1:3]),
-           maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"])
+           maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"],
+           keymint_test=sys.argv[3:] == ["--keymint-test"])
     print("PASS embedded initramfs and stock-tree display on the handheld profile")

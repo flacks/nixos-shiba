@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
-{ lib, stdenv }:
+{ lib, stdenv, disposable ? false }:
 
 assert stdenv.hostPlatform.system == "aarch64-linux";
+let
+  name = if disposable then "shiba-keymint-test" else "shiba-keymint-info";
+in
 stdenv.mkDerivation {
-  pname = "shiba-keymint-info";
+  pname = name;
   version = "1";
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
-      ../../tools/shiba-keymint-info.c
-      ../../tests/shiba-keymint-info.c
+      ../../tools/${name}.c
+      ../../tests/${name}.c
     ];
   };
   strictDeps = true;
@@ -18,22 +21,22 @@ stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     flags="-std=c11 -O2 -Wall -Wextra -Wformat=2 -Werror -static"
-    $CC $flags tools/shiba-keymint-info.c -o shiba-keymint-info
+    $CC $flags tools/${name}.c -o ${name}
     runHook postBuild
   '';
   doCheck = true;
   checkPhase = ''
     runHook preCheck
-    $CC $flags -UNDEBUG tests/shiba-keymint-info.c -o test-info
-    ./test-info
+    $CC $flags -UNDEBUG tests/${name}.c -o test-client
+    ./test-client
     result=0
-    ./shiba-keymint-info --unknown 2>/dev/null || result=$?
+    ./${name} --unknown 2>/dev/null || result=$?
     test "$result" = 2
     runHook postCheck
   '';
   installPhase = ''
     runHook preInstall
-    install -Dm755 shiba-keymint-info "$out/bin/shiba-keymint-info"
+    install -Dm755 ${name} "$out/bin/${name}"
     runHook postInstall
   '';
 }

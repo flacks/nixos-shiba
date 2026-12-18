@@ -40,7 +40,7 @@ check_devinfo() {
     [[ $(awk '{print $5}' /sys/class/block/sdd1/stat) == 0 ]]
 }
 
-grep -Eq '(^| )shiba_trial=(handheld-[12]|slot-maintenance-1|keymint-info-1)( |$)' /proc/cmdline
+grep -Eq '(^| )shiba_trial=(handheld-[12]|slot-maintenance-1|keymint-info-1|keymint-test-1)( |$)' /proc/cmdline
 [[ $(findmnt -n -o SOURCE /) == /dev/mapper/mobile-root ]]
 check_devinfo
 result=$(dd if=/dev/sdd1 bs=4096 count=1 iflag=direct status=none | decode_slots)

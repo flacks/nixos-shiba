@@ -1,0 +1,258 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 346fcd322a31730f827462e90f0a866c58164104..419be018efe0b0e1d1b706055ba8f6a1deca2684 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -12,3 +12,11 @@ config SHIBA_TRUSTY_TRANSPORT
+ 	  drivers for a protected KVM USB boot. Expose only the KeyMint
+ 	  hardware-info operation to privileged userspace. Keep disabled
+ 	  in ordinary handheld builds.
++
++config SHIBA_KEYMINT_TEST
++	bool "Allow the disposable Shiba KeyMint AES-GCM test"
++	depends on SHIBA_TRUSTY_TRANSPORT && !SHIBA_SLOT_CONFIRM
++	help
++	  Permit the additional test-only key generation and fixed AES-GCM
++	  round trip. Requires a dedicated USB image. Leave off for the
++	  hardware-info query or installed system.
+diff --git a/drivers/trusty/shiba-keymint-test.h b/drivers/trusty/shiba-keymint-test.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7240589bc27935454f71030199ca97d4f3dc951a
+--- /dev/null
++++ b/drivers/trusty/shiba-keymint-test.h
+@@ -0,0 +1,147 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Restricted to the disposable AES-GCM test. All offsets are CBOR wire bytes. */
++#ifndef SHIBA_KEYMINT_TEST_H
++#define SHIBA_KEYMINT_TEST_H
++
++#define KM_TEST_MAX 1152
++#define KM_APP "\x82\x3a\x6f\xff\xfd\xa6\x53" "shiba-disposable-v1"
++#define KM_GCM "\x82\x1a\x20\x00\x00\x04\x18\x20"
++#define KM_NO_PAD "\x82\x1a\x20\x00\x00\x06\x01"
++#define KM_MAC "\x82\x1a\x30\x00\x03\xeb\x18\x80"
++#define KM_NONCE "\x82\x3a\x6f\xff\xfc\x16\x4c"
++#define KM_TEXT "Shiba AES-GCM disposable test v1"
++
++struct shiba_km_test {
++	u8 handle[9];
++	u8 len;
++	bool encrypt;
++};
++
++/* Match a complete fixed segment and advance only on success. */
++static bool km_match(const u8 **p, const u8 *end, const char *bytes, size_t n)
++{
++	if ((size_t)(end - *p) < n || memcmp(*p, bytes, n))
++		return false;
++	*p += n;
++	return true;
++}
++
++#define KM_MATCH(bytes) km_match(&p, end, bytes, sizeof(bytes) - 1)
++
++static size_t km_int_len(const u8 *p, const u8 *end)
++{
++	unsigned int ai;
++	size_t n;
++
++	if (p == end || *p >= 0x3c)
++		return 0;
++	ai = *p & 31;
++	if (ai > 27)
++		return 0;
++	n = ai < 24 ? 1 : 1 + (1U << (ai - 24));
++	return n <= (size_t)(end - p) ? n : 0;
++}
++
++/* A finish can use only an operation handle returned on this channel.
++ * Record the signed CBOR integer verbatim. Caller holds dn->lock.
++ */
++static void km_test_reply(struct shiba_km_test *test, const u8 *p, size_t size)
++{
++	const u8 *end = p + size;
++	size_t n;
++
++	test->len = 0;
++	if (!KM_MATCH("\x00\x82\x00\x81\x82\x18\x1a\x81\x83"))
++		return;
++	n = km_int_len(p, end); /* challenge */
++	if (!n)
++		return;
++	p += n;
++	if (KM_MATCH("\x81" KM_NONCE)) {
++		if (end - p < 12)
++			return;
++		p += 12;
++		test->encrypt = true;
++	} else if (KM_MATCH("\x80")) {
++		test->encrypt = false;
++	} else {
++		return;
++	}
++	n = km_int_len(p, end);
++	if (n && n == (size_t)(end - p)) {
++		memcpy(test->handle, p, n);
++		test->len = n;
++	}
++}
++
++static bool km_test_begin(const u8 *p, const u8 *end)
++{
++	bool encrypt;
++	size_t blob;
++
++	if (!KM_MATCH("\x82\x18\x1a\x84") || p == end || *p > 1)
++		return false;
++	encrypt = *p++ == 0;
++	if (KM_MATCH("\x58") && p < end) {
++		blob = *p++;
++		if (blob < 24)
++			return false;
++	} else if (KM_MATCH("\x59") && end - p >= 2) {
++		blob = (p[0] << 8) | p[1];
++		p += 2;
++		if (blob < 256 || blob > 1024)
++			return false;
++	} else {
++		return false;
++	}
++	if ((size_t)(end - p) < blob)
++		return false;
++	p += blob;
++	if (encrypt)
++		return KM_MATCH("\x84" KM_GCM KM_NO_PAD KM_MAC KM_APP "\x80") &&
++		       p == end;
++	if (!KM_MATCH("\x85" KM_GCM KM_NO_PAD KM_MAC KM_APP KM_NONCE) ||
++	    end - p != 13)
++		return false;
++	return p[12] == 0x80; /* nonce and absent auth token */
++}
++
++static bool km_test_allow(struct shiba_km_test *test, const u8 *p, size_t size)
++{
++	const u8 *end = p + size;
++
++	/* GenerateKey, AES-256, encrypt/decrypt, GCM, 128-bit minimum
++	 * tag, no padding, no authentication, application ID, no attestation.
++	 */
++	if (KM_MATCH("\x82\x13\x82\x89"
++		     "\x82\x1a\x20\x00\x00\x01\x00"
++		     "\x82\x1a\x20\x00\x00\x01\x01"
++		     "\x82\x1a\x10\x00\x00\x02\x18\x20"
++		     "\x82\x1a\x30\x00\x00\x03\x19\x01\x00"
++		     KM_GCM KM_NO_PAD
++		     "\x82\x1a\x30\x00\x00\x08\x18\x80"
++		     "\x82\x1a\x70\x00\x01\xf7\xf5"
++		     KM_APP "\x80"))
++		return p == end;
++	if (km_test_begin(p, end))
++		return true;
++	if (!test->len || !KM_MATCH("\x82\x18\x33\x86") ||
++	    end - p < test->len || memcmp(p, test->handle, test->len))
++		return false;
++	p += test->len;
++	if (test->encrypt) {
++		if (!KM_MATCH("\x81\x58\x20" KM_TEXT))
++			return false;
++	} else {
++		if (!KM_MATCH("\x81\x58\x30") || end - p < 48)
++			return false;
++		p += 48;
++	}
++	if (!KM_MATCH("\x80\x80\x80\x80") || p != end)
++		return false;
++	test->len = 0;
++	return true;
++}
++
++#undef KM_MATCH
++#endif
+diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
+index cd5f49ae942734b0cd7446b3dab364f3fd55165a..fb49ea4b05a0574f840f99d2af4ffb3532be8a76 100644
+--- a/drivers/trusty/trusty-ipc.c
++++ b/drivers/trusty/trusty-ipc.c
+@@ -903,7 +903,14 @@ EXPORT_SYMBOL(tipc_chan_destroy);
+ 
+ /***************************************************************************/
+ 
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++#include "shiba-keymint-test.h"
++#endif
++
+ struct tipc_dn_chan {
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++	struct shiba_km_test test;
++#endif
+ 	int state;
+ 	struct mutex lock; /* protects rx_msg_queue list and channel state */
+ 	struct tipc_chan *chan;
+@@ -1235,6 +1242,9 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 		goto out;
+ 	}
+ 
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++	km_test_reply(&dn->test, (u8 *)mb->buf_va + mb->rpos, len);
++#endif
+ 	if (copy_to_iter(mb_get_data(mb, len), len, iter) != len) {
+ 		ret = -EFAULT;
+ 		goto out;
+@@ -1250,37 +1260,50 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	return ret;
+ }
+ 
+-/* A private copy keeps arbitrary input out of Trusty-shared memory.
+- * The only accepted packet is DeviceGetHardwareInfo([0x11, []]).
+- */
++/* Inspect a private copy before allocating Trusty-shared memory. */
+ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ {
+ 	static const u8 request[] = { 0x82, 0x11, 0x80 };
+ 	struct file *filp = iocb->ki_filp;
+ 	struct tipc_dn_chan *dn = filp->private_data;
+ 	struct tipc_msg_buf *txbuf;
++	size_t len = iov_iter_count(iter);
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++	u8 payload[KM_TEST_MAX];
++	bool allowed;
++#else
+ 	u8 payload[sizeof(request)];
++#endif
+ 	int ret;
+ 
+-	if (iov_iter_count(iter) != sizeof(request))
++	if (len < sizeof(request) || len > sizeof(payload))
+ 		return -EPERM;
+-	if (copy_from_iter(payload, sizeof(payload), iter) != sizeof(payload))
++	if (copy_from_iter(payload, len, iter) != len)
+ 		return -EFAULT;
+-	if (memcmp(payload, request, sizeof(request)))
++	if (len != sizeof(request) || memcmp(payload, request, sizeof(request))) {
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++		mutex_lock(&dn->lock);
++		allowed = km_test_allow(&dn->test, payload, len);
++		mutex_unlock(&dn->lock);
++		if (!allowed)
++			return -EPERM;
++#else
+ 		return -EPERM;
++#endif
++	}
+ 
+ 	txbuf = tipc_chan_get_txbuf_timeout(dn->chan,
+ 			(filp->f_flags & O_NONBLOCK) ? 0 : TXBUF_TIMEOUT);
+ 	if (IS_ERR(txbuf))
+ 		return PTR_ERR(txbuf);
+-	if (mb_avail_space(txbuf) < sizeof(request)) {
++	if (mb_avail_space(txbuf) < len) {
+ 		ret = -EMSGSIZE;
+ 		goto release;
+ 	}
+-	memcpy(mb_put_data(txbuf, sizeof(request)), request, sizeof(request));
++	memcpy(mb_put_data(txbuf, len), payload, len);
+ 	ret = tipc_chan_queue_msg(dn->chan, txbuf);
+ 	if (!ret)
+-		return sizeof(request);
++		return len;
+ release:
+ 	tipc_chan_put_txbuf(dn->chan, txbuf);
+ 	return ret;

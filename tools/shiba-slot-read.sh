@@ -5,7 +5,7 @@ set -euo pipefail
 
 [[ $(findmnt -n -o SOURCE /) == /dev/mapper/mobile-root ]]
 [[ -e /sys/class/block/$(basename "$(readlink -f /dev/mapper/mobile-root)")/slaves/sda35 ]]
-grep -Eq '(^| )shiba_trial=(handheld-[12]|slot-maintenance-1|keymint-info-1)( |$)' /proc/cmdline
+grep -Eq '(^| )shiba_trial=(handheld-[12]|slot-maintenance-1|keymint-info-1|keymint-test-1)( |$)' /proc/cmdline
 
 check_block() {
     local dev=$1 name=$2 sectors=$3
