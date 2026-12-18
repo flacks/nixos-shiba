@@ -12,7 +12,7 @@ fail() {
 trial=$(tr ' ' '\n' </proc/cmdline | grep '^shiba_trial=') || fail 'trial'
 case "$trial" in
     shiba_trial=handheld-1) ;;
-    shiba_trial=handheld-2|shiba_trial=slot-maintenance-1|shiba_trial=keymint-info-1|shiba_trial=keymint-test-1)
+    shiba_trial=handheld-2|shiba_trial=slot-maintenance-1|shiba_trial=keymint-info-1|shiba_trial=keymint-test-1|shiba_trial=usb-reconnect-1)
         [ ! -e /proc/device-tree/chosen/framebuffer ] || fail 'unexpected DT framebuffer'
         [ -d /sys/bus/platform/devices/simple-framebuffer ] || fail 'stock-tree framebuffer'
         ;;

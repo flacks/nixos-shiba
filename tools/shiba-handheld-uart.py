@@ -13,7 +13,8 @@ import re
 import stat
 import sys
 
-TRIALS = ("handheld-1", "handheld-2", "slot-maintenance-1", "keymint-info-1", "keymint-test-1")
+TRIALS = ("handheld-1", "handheld-2", "slot-maintenance-1", "keymint-info-1", "keymint-test-1",
+          "usb-reconnect-1")
 PREFIX = b"172.16.88.2 "
 STAGE2 = b"SHIBA_STAGE2_SSH_HOST_KEY "
 BANNER = b"<<< NixOS Stage 2 >>>"

@@ -13,9 +13,9 @@ def enabled(raw):
                 if line.startswith("CONFIG_"))
 
 
-def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=False):
-    if sum((maintenance, keymint, keymint_test)) > 1:
-        raise ValueError("Separate maintenance and KeyMint profiles required")
+def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=False, reconnect=False):
+    if sum((maintenance, keymint, keymint_test, reconnect)) > 1:
+        raise ValueError("Separate maintenance, USB reconnect and KeyMint profiles required")
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
     expected = enabled(base)
@@ -31,6 +31,9 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
     )
     if maintenance:
         expected["CONFIG_SHIBA_SLOT_CONFIRM"] = "y"
+    if reconnect:
+        for option in ("TYPEC", "TYPEC_TCPM", "TYPEC_TCPCI", "USB_ROLE_SWITCH", "SHIBA_USB_RECONNECT"):
+            expected["CONFIG_" + option] = "y"
     if keymint_test:
         expected["CONFIG_SHIBA_KEYMINT_TEST"] = "y"
     if keymint or keymint_test:
@@ -53,9 +56,9 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
 
 
 if __name__ == "__main__":
-    if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"], ["--keymint-test"]):
+    if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"], ["--keymint-test"], ["--reconnect"]):
         raise ValueError("Unexpected profile")
     verify(*(Path(path).read_bytes() for path in sys.argv[1:3]),
            maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"],
-           keymint_test=sys.argv[3:] == ["--keymint-test"])
+           keymint_test=sys.argv[3:] == ["--keymint-test"], reconnect=sys.argv[3:] == ["--reconnect"])
     print("PASS embedded initramfs and stock-tree display on the handheld profile")

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Development host only. Use with one Shiba USB gadget at a time.
+[Match]
+Driver=rndis_host
+MACAddress=02:68:00:00:00:01
+Property=ID_MODEL=google-shiba ID_SERIAL_SHORT=shiba-mobile ID_VENDOR_ID=1d6b ID_MODEL_ID=0104
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Address=172.16.88.1/30
+DHCP=no
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+LLDP=no
+EmitLLDP=no

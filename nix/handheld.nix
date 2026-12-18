@@ -24,6 +24,10 @@ rec {
   inherit (config.system.build) initialRamdisk;
   kernel = (import ../packages.nix { inherit inputs; }).kernel-handheld;
   embeddedKernel = import ./handheld-v4.nix { inherit kernel initialRamdisk; };
+  reconnectKernel = import ./handheld-v4.nix {
+    inherit kernel initialRamdisk;
+    reconnect = true;
+  };
   maintenanceKernel = import ./handheld-v4.nix {
     inherit kernel initialRamdisk;
     maintenance = true;

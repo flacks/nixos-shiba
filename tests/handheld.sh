@@ -13,6 +13,8 @@ cd "$(dirname "$0")/.."
 
 python3 -B tests/handheld-slots.py
 python3 -B tests/handheld-uart.py
+python3 -B tests/handheld-reconnect.py "$kernel"
+sh -n tools/shiba-handheld-usb.sh
 python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
 python3 -B tests/ufs-read-only.py "$kernel"

@@ -173,6 +173,79 @@ complete line boundary within 16 MiB and rejects mixed boots, unexpected
 trials and key reuse between stages. It performs offline comparisons only.
 It cannot establish cable identity, log freshness or boot integrity.
 
+### USB reconnect pilot
+
+The opt-in `usb-reconnect-1` image uses the handheld v4 root, display and
+touch keyboard. It adds the fixed-sink TCPM driver and peripheral role
+switch. It omits Trusty and the slot confirmation interface. Use the
+same build variables and verified factory audit as above.
+
+```sh
+probe=$(nix build --no-link --print-out-paths --impure --expr "$profile.reconnectKernel")
+image="$HOME/shiba-private/usb-reconnect-1.img"
+python3 -B tests/handheld-image.py --reconnect "$probe" "$initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --reconnect --kernel "$probe" --ramdisk "$initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Follow the [USB boot checks](#boot-over-usb-and-verify). Use only
+`fastboot -s "$SHIBA_SERIAL" boot "$image"`. Keep USB-Cereal seated through
+unlock. On the installed system, run the following helper over the pinned
+SSH connection. Verify the USB route and device identity before each step.
+
+```sh
+usb_check() {
+    ssh -T -b 172.16.88.1 -o BatchMode=yes -o StrictHostKeyChecking=yes \
+      -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SHIBA_KNOWN_HOSTS" \
+      root@172.16.88.2 sh -s -- "$1" < tools/shiba-handheld-usb.sh
+}
+usb_check probe
+```
+
+`probe` creates the I²C client on the remapped HSI2C11 adapter and
+checks the MAX77759 identity and GPA8.3 IRQ. The interrupt stays disabled.
+On the tested USB-Cereal connection, expect CC `0x13`, cable power present,
+switch `0x09`, role `0x0a`, BC control `0x81` and BC status `0x01`.
+Run `usb_check arm` on that connection. It requires high-speed USB,
+carrier and a clear alert register. The first confirmed detach transfers
+the port to TCPM. Reconnect to the same host in the same orientation,
+then run `usb_check check`. Expect a partner, device and sink roles,
+carrier, high speed, zero errors and a running IRQ. Repeat the cable cycle
+without arming again. Keep the boot ID constant across the tests.
+
+The controller retains its autonomous charger policy. The pilot requests
+neither VBUS sourcing nor PD negotiation and never writes the vendor USB
+data switch. Other adapters, chargers and orientations are unqualified.
+Rebooting normally removes the pilot.
+
+#### Host addressing
+
+Each replug creates a fresh RNDIS interface. A manually assigned address
+can disappear even after the phone re-enumerates successfully. Hosts
+running systemd-networkd can use [30-shiba-handheld.network](../tools/30-shiba-handheld.network)
+ahead of a generic Ethernet DHCP rule. It matches the Shiba gadget's
+driver, fixed MAC and USB properties. These are shared profile identifiers.
+Use only one such gadget and keep checking the independent SSH pin.
+For a temporary rule on a specific port, add `Path=` under `[Match]` with
+the host link's exact udev `ID_PATH`. Install under `/run/systemd/network/`
+until host reboot. On a host supporting `--no-reconfigure`, reload with
+`networkctl --no-reconfigure reload` and apply only to the Pixel with
+`networkctl reconfigure "$interface"`. Verify the selected network file
+and the route from `172.16.88.1` to `172.16.88.2` after re-enumeration.
+
+#### Measured result
+
+On one `usb-reconnect-1` boot the Pixel recovered from three physical
+unplugs of USB-Cereal at the handset. Each time the gadget showed
+`not attached` with carrier down, then `configured` with carrier up.
+Pinned SSH returned to the same boot ID and a 1 MiB echo matched on each
+return. The first two tests allowed the host to restore its address.
+The third used the port-specific networkd rule alone. The controller
+recorded 27 IRQ thread calls, six CC events, eight power events and zero
+errors. Both slot records matched the preflight and all 14 boot-component
+write counters stayed zero. This covers the installed system after
+unlock. Replug at the locked keyboard remains untested.
+
 ### Slot ownership
 
 **B is confirmed on the development handset.** The phone's unlocked
@@ -381,14 +454,15 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`8a6cf99aae790ecdb469482dd82cfe2b8a2b7c49`. Verify the v4, maintenance
-and KeyMint patches separately with
+`0f4d4ced213afd1c5812ebec95478fed7002e3e5`. Verify the v4, maintenance,
+KeyMint and reconnect patches separately with
 
 ```sh
 git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
 git -C "$LINUX_SHIBA" diff --full-index a3746773507d 578b414c3a53 -- drivers include | cmp - patches/shiba-slot-confirm.patch
 git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers include | cmp - patches/shiba-trusty-keymint.patch
 git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
+git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 0f4d4ced213a -- drivers include | cmp - patches/shiba-usb-reconnect.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
