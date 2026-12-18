@@ -120,6 +120,59 @@ expected installed generation and an active watchdog. For another boot use
 a clean systemd reboot. The handheld profile omits experimental suspend and
 GPU sequencing.
 
+### USB-Cereal on the installed handset
+
+Connect the adapter and both host leads **before boot**. The replacement
+adapter received a full slot B boot at 115200 8N1. The early console kept
+printing after unlock. This kernel provides no `/dev/ttySAC0` login terminal.
+The test exercised serial receive only. USB data negotiated high speed and
+carried a 1 MiB SSH echo that matched byte for byte.
+
+`handheld-2` uses the inherited USB configuration. It has
+`CONFIG_SHIBA_USB_HANDOFF=y` and Type-C disabled. Switching from a direct
+cable to USB-Cereal on a running phone lost RNDIS until reboot. Earlier
+temporary kernels recovered on reconnect with an IRQ-driven MAX77759 port
+manager. That driver is absent from this profile. Keep the adapter seated
+during SSH work. If data drops, a running early console can still show
+progress, but it cannot issue a reboot. Use a local clean restart if possible.
+
+Use `tools/shiba_uart_capture.py` with a fresh private directory and the
+identified adapter. Start before restarting the phone. Keep the capture and
+both SSH records outside Git. A capture can contain identifying information.
+Check the USB port, product, device identity and route to `172.16.88.2`
+independently. Supply the previously pinned installed Ed25519 host entry in
+`SHIBA_KNOWN_HOSTS`. Use a single plain entry for this IP and owner-only
+regular files. Set `log` to the current boot's `uart-screen.private.log`.
+
+While waiting at the LUKS keyboard, compare the **candidate** key with
+the printed Dropbear key and fingerprint. Only use that candidate for a
+strictly pinned stage 1 SSH connection if the check succeeds.
+
+```sh
+umask 077
+work=$(mktemp -d)
+ssh-keyscan -T 3 -t ed25519 172.16.88.2 | grep -v '^#' > "$work/early"
+python3 -B tools/shiba-handheld-uart.py "$log" --trial handheld-2 \
+  --installed-known-hosts "$SHIBA_KNOWN_HOSTS" --locked-known-hosts "$work/early"
+```
+
+After touch unlock, wait for the stage 2 key on UART. Fetch the stage 1
+record over the independently authenticated installed connection and
+compare both keys with the same capture.
+
+```sh
+ssh -T -b 172.16.88.1 -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SHIBA_KNOWN_HOSTS" \
+  root@172.16.88.2 cat /run/boot/ssh-host-key > "$work/record"
+python3 -B tools/shiba-handheld-uart.py "$log" --trial handheld-2 \
+  --installed-known-hosts "$SHIBA_KNOWN_HOSTS" --boot-record "$work/record"
+```
+
+Use the expected `--trial` for a temporary image. The checker accepts a
+complete line boundary within 16 MiB and rejects mixed boots, unexpected
+trials and key reuse between stages. It performs offline comparisons only.
+It cannot establish cable identity, log freshness or boot integrity.
+
 ### Slot ownership
 
 **B is confirmed on the development handset.** The phone's unlocked

@@ -12,6 +12,7 @@ ruby=$(command -v "$3")
 cd "$(dirname "$0")/.."
 
 python3 -B tests/handheld-slots.py
+python3 -B tests/handheld-uart.py
 python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
 python3 -B tests/display-probe-kernel-config.py
