@@ -6,9 +6,10 @@ Google Pixel 8 ("Shiba", Zuma/Tensor G3). The kernel source is in
 
 ## Where it stands
 
-The [handheld profile](docs/handheld.md) starts the installed NixOS system.
-`fastboot boot` supplies a temporary kernel and initrd. The encrypted root
-and the installed NixOS generation live on internal UFS storage.
+The [handheld profile](docs/handheld.md) has booted the installed NixOS
+system from internal storage on the development Pixel. A normal restart
+loaded the kernel and embedded initrd from `boot_b`. The encrypted root
+and the installed generation live on `nixos-root`. USB boot remains available.
 
 - Stage 1 checks the provisioned layout, grants writes to `nixos-root`,
   and offers a Goodix touch keyboard and authenticated USB SSH for LUKS.
@@ -16,9 +17,10 @@ and the installed NixOS generation live on internal UFS storage.
   USB networking and watchdog handoff.
 - The read-only RAM profiles remain available for recovery and experiments.
 
-GrapheneOS remains the normal power-on path. Slot state changes with Android
-updates. Check both slots before planning autonomous boot. Neither slot is
-reserved for this profile.
+**Boot attempts are limited.** After the first installed boot, B was active
+with two attempts left. NixOS does not yet record boot success. GrapheneOS
+A retained its successful flag. An Android update can reuse B. Read the
+[slot status and update notes](docs/handheld.md#slot-ownership) before rebooting.
 
 ## How it fits together
 

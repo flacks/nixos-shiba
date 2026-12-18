@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Compare a private Shiba readback to two previously verified factory ZIPs."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import zipfile
+
+# Whole ZIP hashes from the signed factory audits. Requalify after any OTA.
+RELEASES = {
+    "a": ("2026121001", "6ee3096eb3413cd70201a10306997cfd613b4d3b37c713ef5039974384187c6c"),
+    "b": ("2026120601", "f5e91d80000a0c8f1ad4ad68a4bade502655b2586c9958d5198da6d6358bfe2a"),
+}
+BOOT = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo", "vbmeta", "pvmfw")
+FIRMWARE = {"abl", "bl1", "bl2", "bl31", "gcf", "gsa", "gsa_bl1", "ldfw", "pbl", "tzsw"}
+IDLE = "misc command-empty merge-none"
+
+
+def digest(file):
+    return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def record(data):
+    return len(data), hashlib.sha256(data).hexdigest()
+
+
+def firmware(bundle, radio):
+    if (bundle[:4] != b"FBPK" or struct.unpack_from("<III", bundle, 4) != (2, 112, 104)
+            or struct.unpack_from("<II", bundle, 104) != (17, len(bundle))):
+        raise ValueError("Unexpected bootloader FBPK layout")
+    out = {}
+    for pos in range(112, 112 + 17 * 104, 104):
+        name = bundle[pos + 4:pos + 80].split(b"\0", 1)[0].decode("ascii")
+        if name in FIRMWARE:
+            start, length = struct.unpack_from("<QQ", bundle, pos + 80)
+            if (name in out or start < 112 + 17 * 104 or not length
+                    or start + length > len(bundle)):
+                raise ValueError("Invalid firmware extent")
+            out[name] = record(bundle[start:start + length])
+    if set(out) != FIRMWARE:
+        raise ValueError("Incomplete bootloader bundle")
+    if (radio[:8] != b"FBPK\x01\x00\x00\x00" or struct.unpack_from("<II", radio, 76) != (1, len(radio))
+            or radio[88:124].rstrip(b"\0") != b"modem"
+            or struct.unpack_from("<I", radio, 124)[0] != len(radio) - 140):
+        raise ValueError("Unexpected radio FBPK layout")
+    out["modem"] = record(memoryview(radio)[140:])
+    return out
+
+
+def installed_boot(original, image, tested_sha256):
+    # This bootloader replaced exactly the page-aligned payload and left
+    # the rest of boot_b untouched. Compare the full partition either way.
+    if (len(original) != 64 * 1024**2 or not 4096 < len(image) <= len(original)
+            or len(image) % 4096 or image[:8] != b"ANDROID!"
+            or struct.unpack_from("<I", image, 40)[0] != 4
+            or struct.unpack_from("<I", image, 12)[0] != 0
+            or record(image)[1] != tested_sha256):
+        raise ValueError("Expected the tested page-aligned v4 image without a ramdisk")
+    return record(image + original[len(image):])
+
+
+def recovery_copy(path, expected):
+    if path.stat().st_size != expected[0]:
+        raise ValueError("Unexpected recovery image size")
+    original = path.read_bytes()
+    if record(original) != expected:
+        raise ValueError("Wrong recovery image digest")
+    return original
+
+
+def factory_records(path, slot, restore, installed=None, tested_sha256=None):
+    release, expected = RELEASES[slot]
+    prefix = f"shiba-install-{release}/"
+    with path.open("rb") as source:
+        if digest(source) != expected:
+            raise ValueError(f"Expected the verified factory ZIP for {release}")
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            loader, = [n for n in archive.namelist() if n.startswith(prefix + "bootloader-")]
+            radio, = [n for n in archive.namelist() if n.startswith(prefix + "radio-")]
+            result = firmware(archive.read(loader), archive.read(radio))
+            for name in BOOT:
+                member = archive.getinfo(prefix + name + ".img")
+                with archive.open(member) as image:
+                    result[name] = member.file_size, digest(image)
+    recovery = restore / f"boot_{slot}.img"
+    original = recovery_copy(recovery, result["boot"])
+    if installed is not None:
+        if slot != "b":
+            raise ValueError("Only the B trial is supported")
+        result["boot"] = installed_boot(original, installed.read_bytes(), tested_sha256)
+    return {f"{name}_{slot}": value for name, value in result.items()}
+
+
+def compare(lines, expected):
+    if len(lines) != len(expected) + 2 or lines[0] != IDLE or lines[-1] != IDLE:
+        raise ValueError("Incomplete capture or unexpected update state")
+    remaining = dict(expected)
+    for line in lines[1:-1]:
+        label, size, sha = line.split()
+        if label not in remaining:
+            raise ValueError("Unknown or duplicate partition")
+        if (int(size), sha) != remaining.pop(label):
+            raise ValueError(f"Unexpected bytes in {label}")
+    if remaining:
+        raise ValueError("Missing partitions")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("restore", type=Path)
+    parser.add_argument("factory_a", type=Path)
+    parser.add_argument("factory_b", type=Path)
+    parser.add_argument("--installed-b", type=Path, help="Compare B to the qualified v4 trial")
+    parser.add_argument("--tested-sha256", help="Digest from the independent USB boot test")
+    args = parser.parse_args()
+    if (args.installed_b is None) != (args.tested_sha256 is None):
+        parser.error("--installed-b and --tested-sha256 must be supplied together")
+    expected = factory_records(args.factory_a, "a", args.restore)
+    expected.update(factory_records(args.factory_b, "b", args.restore,
+                                    args.installed_b, args.tested_sha256))
+    compare(args.capture.read_text(encoding="ascii").splitlines(), expected)
+    common = sorted(FIRMWARE | {"modem"})
+    if any(expected[name + "_a"] != expected[name + "_b"] for name in common):
+        raise ValueError("The slots have different firmware payloads")
+    print(json.dumps({"matched_ranges": len(expected), "common_firmware": common,
+                      "boot_b": "tested v4 with stock suffix" if args.installed_b else "stock",
+                      "matching_boot_backups": [v[0] for v in RELEASES.values()],
+                      "misc": "empty command, no merge at both samples"}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
