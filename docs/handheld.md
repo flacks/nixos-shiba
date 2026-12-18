@@ -346,9 +346,9 @@ the plain `kernel-handheld` output.
 
 Reuse the Mobile NixOS LUKS provider interface used on OnePlus 8. Shiba needs
 a Pixel-specific key service. The vendor manifests identify Trusty KeyMint
-as the default instance and Citadel as StrongBox. Prior experimental kernel
-communication with Trusty does not establish that KeyMint works in stage 1.
-The handheld profile rejects automatic providers for now.
+as the default instance and Citadel as StrongBox. The USB diagnostic reached
+Trusty KeyMint in stage 1. The handheld profile still rejects automatic
+providers.
 
 ### Hardware-info probe
 
@@ -403,10 +403,31 @@ service error or timeout fails the probe. A successful response establishes
 communication only. Key release, key custody and boot policy require separate
 tests. The diagnostic never runs automatically.
 
+### Pixel 8 result
+
+The normal `handheld-2` kernel returned a missing-device error as expected.
+On the USB boot, Linux reported protected hVHE, Trusty API 5 and FF-A 1.0.
+The IPC device appeared with mode 0600 and owner root. The static client
+gave identical results at both checkpoints.
+
+| Checkpoint | KeyMint version | Reported level | Timestamp token required |
+| --- | --- | --- | --- |
+| Stage 1 with no device-mapper root | 3 | TEE | No |
+| Installed generation after touch unlock | 3 | TEE | No |
+
+The installed SSH host confirmed the boot ID and stage 1 public key.
+The root mapping was absent on both sides of the first query. The
+passphrase then opened the provisioned root. Both slots retained their
+success flags and retry counts. Linux reported zero writes to all 14
+boot components. This test used no key operations or LUKS enrollment.
+A normal restart returned to confirmed slot B with the original kernel
+configuration, no Trusty IPC node and no failed systemd units.
+
 ### Qualification sequence
 
-1. Verify Trusty IPC and the read-only capability query in a recovery boot.
-   Test wrapping and releasing disposable data across cold boots.
+1. In a separate isolated test, check which KeyMint operations are available
+   before Android initialization. Test wrapping and releasing disposable data
+   across cold boots.
 2. Determine whether an untrusted replacement kernel can also request release.
    The [Android attestation specification](https://source.android.com/docs/security/features/keystore/attestation)
    describes the unlocked boot state. Hardware custody alone does not establish

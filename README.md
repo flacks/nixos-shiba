@@ -15,6 +15,9 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   and offers a Goodix touch keyboard and authenticated USB SSH for LUKS.
 - Stage 2 runs systemd with the inherited display, Shoreline backlight,
   USB networking and watchdog handoff.
+- A separate [USB diagnostic](docs/handheld.md#hardware-info-probe) reached
+  Trusty KeyMint before LUKS unlock and again in the installed system.
+  Disk unlock still requires the passphrase.
 - The read-only RAM profiles remain available for recovery and experiments.
 
 **Slot B is confirmed.** The development handset rebooted from storage
