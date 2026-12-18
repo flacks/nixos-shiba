@@ -17,6 +17,9 @@
 #define TIPC_IOC_CONNECT _IOW('r', 0x80, char *)
 #define IPC_SERVICE "com.android.trusty.keymint"
 #define IPC_DEVICE "/dev/trusty-ipc-dev0"
+#ifndef REPLY_TIMEOUT_MS
+#define REPLY_TIMEOUT_MS 12000
+#endif
 
 _Static_assert(sizeof(void *) == 8, "64-bit Trusty IPC required");
 typedef uint8_t byte;
@@ -271,11 +274,22 @@ static bool exchange(int fd, struct packet *m, enum operation op, struct cursor 
 		perror("Trusty write");
 		return false;
 	}
-	CHECK(poll(&pfd, 1, 3000) == 1 && pfd.revents == POLLIN);
+	int ready = poll(&pfd, 1, REPLY_TIMEOUT_MS);
+	if (ready != 1 || pfd.revents != POLLIN) {
+		fprintf(stderr, "KeyMint op=%#x %s events=%#x\n", op,
+			ready == 0 ? "reply timeout" : "poll failure", (unsigned int)pfd.revents);
+		return false;
+	}
 	ssize_t n = read(fd, m->data, sizeof(m->data));
-	CHECK(n > 0);
+	if (n <= 0) {
+		fprintf(stderr, "KeyMint op=%#x empty or unreadable response\n", op);
+		return false;
+	}
 	*c = (struct cursor){ m->data, (size_t)n };
-	CHECK(response(c, op, &status));
+	if (!response(c, op, &status)) {
+		fprintf(stderr, "KeyMint op=%#x invalid response framing\n", op);
+		return false;
+	}
 	if (status != expected) {
 		fprintf(stderr, "KeyMint op=%#x status=%d expected=%d\n", op, status, expected);
 		return false;
@@ -289,7 +303,10 @@ static bool create(int fd, struct envelope *e)
 	struct cursor c;
 	unsigned int versions;
 	CHECK(generate_request(&m) && exchange(fd, &m, GENERATE, &c, 0));
-	CHECK(generated(&c, e, &versions));
+	if (!generated(&c, e, &versions)) {
+		fputs("KeyMint generation reply failed authorization or format checks\n", stderr);
+		return false;
+	}
 	printf("TEE AES-256-GCM generated. Version tags os=%u patch=%u vendor=%u boot=%u\n",
 	       versions & 1, (versions >> 1) & 1, (versions >> 2) & 1, (versions >> 3) & 1);
 	return true;
@@ -370,8 +387,13 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	int fd = open(IPC_DEVICE, O_CLOEXEC | O_RDWR | O_NOFOLLOW);
-	if (fd < 0 || fstat(fd, &st) || !S_ISCHR(st.st_mode) || ioctl(fd, TIPC_IOC_CONNECT, IPC_SERVICE)) {
+	if (fd < 0 || fstat(fd, &st) || !S_ISCHR(st.st_mode)) {
 		fputs("Diagnostic Trusty channel unavailable\n", stderr);
+		return 1;
+	}
+	if (ioctl(fd, TIPC_IOC_CONNECT, IPC_SERVICE)) {
+		perror("Trusty connect");
+		close(fd);
 		return 1;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

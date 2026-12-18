@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Synthetic protocol messages only. No Trusty device or cryptographic key. */
 #define main client_main
+#define REPLY_TIMEOUT_MS 200
 #include "../tools/shiba-keymint-test.c"
 #undef main
 #include <assert.h>
@@ -79,6 +80,11 @@ static void simulate(int fd, struct envelope e)
 		}
 		exchange_mock(fd, &request, &answer);
 	}
+	/* Stay connected until the client consumes the final response. An
+	 * early close can race poll() and deliver POLLHUP with POLLIN.
+	 */
+	byte extra;
+	assert(read(fd, &extra, 1) == 0);
 }
 
 #ifdef FILTER_TEST
@@ -126,6 +132,25 @@ static void inspect(struct envelope *e)
 }
 #endif
 
+static void failed_generation(const byte *data, size_t len)
+{
+	int pair[2];
+	struct envelope e = { 0 };
+	struct packet expected;
+	byte request[256];
+
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+	if (data)
+		assert(write(pair[1], data, len) == (ssize_t)len);
+	assert(!create(pair[0], &e));
+	assert(generate_request(&expected));
+	assert(read(pair[1], request, sizeof(request)) == (ssize_t)expected.n);
+	assert(!memcmp(request, expected.data, expected.n));
+	assert(recv(pair[1], request, sizeof(request), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+	close(pair[0]);
+	close(pair[1]);
+}
+
 int main(void)
 {
 	alarm(10);
@@ -133,6 +158,13 @@ int main(void)
 		.nonce = { 1, 2, 3 }, .ciphertext = { 4, 5, 6 } };
 	struct envelope e = { 0 };
 	struct packet m;
+	static const byte unavailable[] = { 0, 0x82, 0x38, 0x54, 0x80 };
+	failed_generation(NULL, 0);
+	failed_generation(unavailable, sizeof(unavailable));
+	failed_generation(unavailable, sizeof(unavailable) - 1);
+	creation(&m, &sample);
+	m.data[m.n - 1] = 0x81;
+	failed_generation(m.data, m.n);
 	creation(&m, &sample);
 	for (size_t i = 0; i < m.n; ++i) {
 		struct cursor c = { m.data, i };

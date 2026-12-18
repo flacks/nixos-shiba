@@ -121,9 +121,13 @@ int main(int argc, char **argv)
 		perror(IPC_DEVICE);
 		return 1;
 	}
-	if (fstat(fd, &st) || !S_ISCHR(st.st_mode) ||
-	    ioctl(fd, TIPC_IOC_CONNECT, IPC_SERVICE)) {
-		fputs("Trusty KeyMint service unavailable\n", stderr);
+	if (fstat(fd, &st) || !S_ISCHR(st.st_mode)) {
+		fputs("Trusty IPC device unavailable\n", stderr);
+		close(fd);
+		return 1;
+	}
+	if (ioctl(fd, TIPC_IOC_CONNECT, IPC_SERVICE)) {
+		perror("Trusty KeyMint service unavailable");
 		close(fd);
 		return 1;
 	}

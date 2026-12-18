@@ -468,6 +468,27 @@ The public application ID separates the test from other uses. It provides
 no proof of an authorized boot image. Keep the real disk passphrase
 independent of the experiment.
 
+#### Measured result
+
+Key generation blocked the test on two USB boots. On the timed repeat,
+two separate hardware-info queries returned version 3 and TEE before
+unlock. The client wrote the full GenerateKey request (operation `0x13`).
+Polling for 12 seconds yielded no event. A fresh hardware-info connection
+timed out at the driver's five-second limit, and another attempt over a
+minute later did the same. Linux still exposed the IPC device and served
+stage 1 over SSH. No KeyMint status code or key blob came back. Neither
+boot produced a sample, so cross-boot recovery remains untested.
+
+One dependency to check is Trusty secure storage. In the AOSP reference
+implementation, [key blob encryption](https://android.googlesource.com/platform/system/keymint/+/fda4e68d32f8dfc103e0283b4bfc41503ecfb19f/common/src/keyblob.rs#374)
+can use the factory reset secret even for a key without rollback resistance.
+The [Trusty secret manager](https://android.googlesource.com/trusty/app/keymint/+/refs/heads/main/secure_deletion_secret_manager.rs#450)
+can wait for the tamper-proof storage service.
+[Trusty storage](https://android.googlesource.com/trusty/app/storage/+/refs/heads/main/README.md)
+uses a proxy in the normal OS. The diagnostic boots have no such proxy.
+The timeout alone cannot identify which service is waiting on this Pixel.
+Check service readiness separately before considering any storage changes.
+
 ### Qualification sequence
 
 1. In a separate isolated test, check which KeyMint operations are available
