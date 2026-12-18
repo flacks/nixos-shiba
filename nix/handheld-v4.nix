@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Android v4 supplies an external init_boot. Keep the validated first stage
 # with the kernel instead, so this trial needs only a temporary boot.img.
-{ kernel, initialRamdisk, maintenance ? false }:
+{ kernel, initialRamdisk, maintenance ? false, keymint ? false }:
+assert !(maintenance && keymint);
 kernel.overrideAttrs (old: {
-  pname = if maintenance then "shiba-slot-maintenance" else "shiba-handheld-v4";
+  pname = if maintenance then "shiba-slot-maintenance"
+    else if keymint then "shiba-keymint-probe" else "shiba-handheld-v4";
   patches = old.patches ++ [ ../patches/shiba-v4-handheld.patch ]
-    ++ (if maintenance then [ ../patches/shiba-slot-confirm.patch ] else [ ]);
+    ++ (if maintenance then [ ../patches/shiba-slot-confirm.patch ] else [ ])
+    ++ (if keymint then [ ../patches/shiba-trusty-keymint.patch ] else [ ]);
   NIX_NO_SELF_RPATH = "1";
   makeFlags = old.makeFlags ++ [ "CFLAGS_shiba-stock-simplefb.o=-Werror" ]
     ++ (if maintenance then [ "CFLAGS_sd-shiba-confirm.o=-Werror" ] else [ ]);
@@ -17,8 +20,9 @@ kernel.overrideAttrs (old: {
       --set-str CMDLINE rdinit=/init --enable CMDLINE_EXTEND \
       --enable SHIBA_STOCK_SIMPLEFB
     ${if maintenance then "bash scripts/config --enable SHIBA_SLOT_CONFIRM" else ""}
+    ${if keymint then "bash scripts/config --enable VIRTUALIZATION --enable KVM --enable SHIBA_TRUSTY_TRANSPORT" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data

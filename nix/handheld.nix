@@ -28,4 +28,8 @@ rec {
     inherit kernel initialRamdisk;
     maintenance = true;
   };
+  keymintKernel = import ./handheld-v4.nix {
+    inherit kernel initialRamdisk;
+    keymint = true;
+  };
 }

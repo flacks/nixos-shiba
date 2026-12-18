@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Compile the diagnostic driver's service and packet checks against a fake channel."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+source = (Path(sys.argv[1]) / "drivers/trusty/trusty-ipc.c").read_text()
+
+
+def extract(start, end):
+    offset = source.index(start)
+    return source[offset:source.index(end, offset)]
+
+
+assert "capable(CAP_SYS_ADMIN)" in extract("static int tipc_open(", "static int dn_connect_ioctl(")
+assert "TIPC_IOC_SEND_MSG" not in source and "TIPC_IOC32_SEND_MSG" not in source
+with tempfile.TemporaryDirectory() as tmp:
+    header = Path(tmp) / "driver.h"
+    header.write_text(extract("static int dn_connect_ioctl(", "static long tipc_ioctl(")
+                      + extract("static ssize_t tipc_write_iter(", "static __poll_t tipc_poll("))
+    exe = Path(tmp) / "keymint"
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp,
+                    Path(__file__).with_suffix(".c"), "-o", exe], check=True)
+    subprocess.run([exe], timeout=10, check=True)

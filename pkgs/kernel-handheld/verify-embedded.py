@@ -13,7 +13,9 @@ def enabled(raw):
                 if line.startswith("CONFIG_"))
 
 
-def verify(base, embedded, *, maintenance=False):
+def verify(base, embedded, *, maintenance=False, keymint=False):
+    if maintenance and keymint:
+        raise ValueError("Separate maintenance and KeyMint profiles required")
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
     expected = enabled(base)
@@ -29,13 +31,28 @@ def verify(base, embedded, *, maintenance=False):
     )
     if maintenance:
         expected["CONFIG_SHIBA_SLOT_CONFIRM"] = "y"
+    if keymint:
+        # Complete delta selected by KVM and the diagnostic transport.
+        options = """
+            KVM_COMMON HAVE_KVM_IRQCHIP HAVE_KVM_IRQ_ROUTING HAVE_KVM_DIRTY_RING
+            HAVE_KVM_DIRTY_RING_ACQ_REL NEED_KVM_DIRTY_RING_WITH_BITMAP KVM_MMIO
+            HAVE_KVM_MSI HAVE_KVM_READONLY_MEM HAVE_KVM_CPU_RELAX_INTERCEPT KVM_VFIO
+            KVM_GENERIC_DIRTYLOG_READ_PROTECT HAVE_KVM_IRQ_BYPASS
+            HAVE_KVM_VCPU_RUN_PID_CHANGE VIRT_XFER_TO_GUEST_WORK
+            KVM_GENERIC_HARDWARE_ENABLING KVM_GUEST_MEMFD VIRTUALIZATION KVM
+            ARCH_HAS_DMA_OPS PREEMPT_NOTIFIERS MMU_NOTIFIER IRQ_BYPASS_MANAGER
+            VIRTIO_ANCHOR VIRTIO SHIBA_TRUSTY_TRANSPORT INTERVAL_TREE XARRAY_MULTI
+            DMA_OPS_HELPERS SCHED_INFO
+        """
+        expected.update(("CONFIG_" + name, "y") for name in options.split())
     actual = enabled(embedded)
     if actual != expected:
         raise ValueError("Unexpected v4 settings: " + str(sorted(actual.items() ^ expected.items())))
 
 
 if __name__ == "__main__":
-    if sys.argv[3:] not in ([], ["--maintenance"]):
+    if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"]):
         raise ValueError("Unexpected profile")
-    verify(*(Path(path).read_bytes() for path in sys.argv[1:3]), maintenance=len(sys.argv) == 4)
+    verify(*(Path(path).read_bytes() for path in sys.argv[1:3]),
+           maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"])
     print("PASS embedded initramfs and stock-tree display on the handheld profile")

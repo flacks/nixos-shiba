@@ -8,23 +8,24 @@ import subprocess
 import sys
 import tempfile
 
-maintenance = sys.argv[1:2] == ["--maintenance"]
-v4 = maintenance or sys.argv[1:2] == ["--v4"]
+profiles = ("--v4", "--maintenance", "--keymint")
+mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
+v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
-    sys.exit(f"usage: {sys.argv[0]} [--v4|--maintenance] KERNEL INITRD DTB_OR_AUDIT REVIEWED_LAYOUT PUBLIC_KEY")
+    sys.exit(f"usage: {sys.argv[0]} [--v4|--maintenance|--keymint] KERNEL INITRD DTB_OR_AUDIT REVIEWED_LAYOUT PUBLIC_KEY")
 
 kernel, ramdisk, board, layout, key = map(Path, sys.argv[-5:])
 packer = Path(__file__).resolve().parents[1] / "tools/shiba-handheld.py"
 
 
-def pack(dest, expected=None, *, use_maintenance=maintenance, **inputs):
+def pack(dest, expected=None, *, profile=mode, **inputs):
     parts = dict(kernel=kernel, ramdisk=ramdisk, layout=layout, public_key=key,
                  output=dest)
     parts["v4_audit" if v4 else "dtb"] = board
     parts.update(inputs)
     cmd = [sys.executable, "-B", str(packer)]
-    if use_maintenance:
-        cmd.append("--maintenance")
+    if profile and profile != "--v4":
+        cmd.append(profile)
     for name, path in parts.items():
         cmd.extend(["--" + name.replace("_", "-"), str(path)])
     result = subprocess.run(cmd, text=True, capture_output=True)
@@ -45,7 +46,9 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "Physical-root policy mismatch", layout=bad)
     pack(dest, "SSH public key mismatch", public_key=bad)
     if v4:
-        pack(dest, "Unexpected v4 settings", use_maintenance=not maintenance)
+        for other in profiles:
+            if other != mode:
+                pack(dest, "Unexpected v4 settings", profile=other)
         altered_audit = json.loads(board.read_bytes())
         altered_audit["device_tree"]["overlay_index"] = 0
         bad.write_text(json.dumps(altered_audit))
@@ -73,6 +76,16 @@ with tempfile.TemporaryDirectory() as tmp:
         shutil.copyfile(kernel / "Image", altered / "Image")
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        wrong = [s for s in symbols if not s.endswith(" trusty_driver_init")]
+        if mode != "--keymint":
+            wrong.append(f"{base} t trusty_driver_init")
+        (altered / "System.map").write_text("\n".join(wrong) + "\n")
+        pack(dest, "Unexpected Trusty transport", kernel=altered)
+        if mode == "--keymint":
+            wrong = [f"{base} d {s.split()[2]}" if s.endswith("_trusty_driver_init7") else s
+                     for s in symbols]
+            (altered / "System.map").write_text("\n".join(wrong) + "\n")
+            pack(dest, "Trusty initialization precedes protected KVM", kernel=altered)
         symbols.append(f"{base} D __initramfs_start")
         (altered / "System.map").write_text("\n".join(symbols) + "\n")
         pack(dest, "Embedded initrd mismatch", kernel=altered)

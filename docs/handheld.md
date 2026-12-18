@@ -328,12 +328,13 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`578b414c3a53dcc790fe2d97b36e3394bf3e1ff0`. Verify the v4 and maintenance
-patches separately with
+`d443912692639290a7880b614eaa8feb36d8f621`. Verify the v4, maintenance
+and KeyMint patches separately with
 
 ```sh
 git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
 git -C "$LINUX_SHIBA" diff --full-index a3746773507d 578b414c3a53 -- drivers include | cmp - patches/shiba-slot-confirm.patch
+git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers include | cmp - patches/shiba-trusty-keymint.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
@@ -351,13 +352,46 @@ The handheld profile rejects automatic providers for now.
 
 ### Hardware-info probe
 
-Build the standalone diagnostic with
-`nix build .#packages.aarch64-linux.shiba-keymint-info`. The package runs
-the real client against a simulated packet service on the ARM builder.
-On a diagnostic boot with an existing 64-bit Trusty IPC device, run
-`shiba-keymint-info --get-hardware-info`. The current handheld kernel has
-no `/dev/trusty-ipc-dev0` and the diagnostic exits with status 1 there.
-The previous kernel-only AoC experiment also left that device disabled.
+The USB-only `keymintKernel` uses the same embedded passphrase prompt
+and physical root policy as `handheld-2`. It adds protected KVM and a
+restricted port of the [Google Trusty drivers](https://gitlab.com/grapheneos/kernel_pixel_6.1/-/tree/0f4cb276261d7a272c2e96b5c3b2cd98241ea76d/private/google-modules/trusty).
+The transport starts after the protected KVM host proxy initializes.
+It requires `CAP_SYS_ADMIN` to open `/dev/trusty-ipc-dev0`. Userspace
+can connect only to `com.android.trusty.keymint` and send only the three
+bytes `82 11 80`. The driver checks a private copy and sends a constant
+packet. It excludes descriptor transfers. Host tests exercise the actual
+service and packet filters, including all 765 single-byte mutations.
+
+Use the variables from the [v4 build](#single-image-v4-boot). The normal
+and maintenance kernels omit Trusty. The KeyMint build omits the slot
+confirmation interface. The packer checks the profile, driver symbols,
+initcall order and embedded initramfs before creating the USB image.
+
+```sh
+client=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-keymint-info)
+probe=$(nix build --no-link --print-out-paths --impure --expr "$profile.keymintKernel")
+python3 -B tests/handheld-image.py --keymint "$probe" "$initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+image="$HOME/shiba-private/keymint-info-1.img"
+python3 -B tools/shiba-handheld.py --keymint --kernel "$probe" --ramdisk "$initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+sha256sum "$client/bin/shiba-keymint-info"
+```
+
+Follow the [USB checks](#boot-over-usb-and-verify) and use only
+`fastboot -s "$SHIBA_SERIAL" boot "$image"`. The static client stays
+outside the image. The ARM builder tests it against a simulated packet
+service. On the phone, verify `shiba_trial=keymint-info-1` and
+`kvm-arm.mode=protected` in `/proc/cmdline`. Transfer the client over
+SSH to a private temporary directory on the RAM-backed `/run`, check
+its SHA256 against the build, then run `./shiba-keymint-info --get-hardware-info`
+there as root. Remove the temporary copy when done.
+
+For a stage 1 measurement, check that the encrypted root is still closed
+before and after the query. Stage 1 creates a fresh SSH host key in RAM.
+Keep this identity separate from the installed host key. Enter the
+passphrase directly on the phone. After unlocking, check the boot ID
+and stage 1 public key in `/run/boot/ssh-host-key` over the independently
+pinned installed connection before comparing the two replies.
 
 The client connects to the fixed service used by the
 [AOSP Trusty HAL](https://android.googlesource.com/platform/system/core/+/a3b721a32242006b59cb12bd62c9133632af3a2d/trusty/keymint/src/keymint_hal_main.rs)
@@ -367,7 +401,7 @@ security level, short printable names and a timestamp requirement flag.
 It skips HAL setup and never asks for a key. An incompatible implementation,
 service error or timeout fails the probe. A successful response establishes
 communication only. Key release, key custody and boot policy require separate
-tests. The diagnostic is excluded from all boot profiles.
+tests. The diagnostic never runs automatically.
 
 ### Qualification sequence
 
