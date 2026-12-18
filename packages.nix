@@ -398,6 +398,8 @@ in {
     patches = [ ./patches/mobile-touch-unlock.patch ];
   };
   ufs-image-receiver = ufsImageReceiver;
+  # Standalone read-only diagnostic, excluded from the boot profiles.
+  shiba-keymint-info = pkgs.callPackage ./pkgs/keymint-info { };
   ufs-filesystem-worker = ufsFilesystemWorker;
   ufs-image-restore-worker = ufsImageRestoreWorker;
   ufs-reopen-worker = ufsReopenWorker;

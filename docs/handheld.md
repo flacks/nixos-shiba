@@ -108,8 +108,30 @@ as the default instance and Citadel as StrongBox. Prior experimental kernel
 communication with Trusty does not establish that KeyMint works in stage 1.
 The handheld profile rejects automatic providers for now.
 
-1. Verify Trusty IPC and a read-only KeyMint capability query in the recovery
-   profile. Test wrapping and releasing disposable data across cold boots.
+### Hardware-info probe
+
+Build the standalone diagnostic with
+`nix build .#packages.aarch64-linux.shiba-keymint-info`. The package runs
+the real client against a simulated packet service on the ARM builder.
+On a diagnostic boot with an existing 64-bit Trusty IPC device, run
+`shiba-keymint-info --get-hardware-info`. The current handheld kernel has
+no `/dev/trusty-ipc-dev0` and the diagnostic exits with status 1 there.
+The previous kernel-only AoC experiment also left that device disabled.
+
+The client connects to the fixed service used by the
+[AOSP Trusty HAL](https://android.googlesource.com/platform/system/core/+/a3b721a32242006b59cb12bd62c9133632af3a2d/trusty/keymint/src/keymint_hal_main.rs)
+and sends only the [hardware-info request](https://android.googlesource.com/platform/system/keymint/+/fda4e68d32f8dfc103e0283b4bfc41503ecfb19f/wire/src/types.rs).
+It accepts one complete response with a positive version, a reported TEE
+security level, short printable names and a timestamp requirement flag.
+It skips HAL setup and never asks for a key. An incompatible implementation,
+service error or timeout fails the probe. A successful response establishes
+communication only. Key release, key custody and boot policy require separate
+tests. The diagnostic is excluded from all boot profiles.
+
+### Qualification sequence
+
+1. Verify Trusty IPC and the read-only capability query in a recovery boot.
+   Test wrapping and releasing disposable data across cold boots.
 2. Determine whether an untrusted replacement kernel can also request release.
    The [Android attestation specification](https://source.android.com/docs/security/features/keystore/attestation)
    describes the unlocked boot state. Hardware custody alone does not establish
