@@ -8,20 +8,23 @@ import subprocess
 import sys
 import tempfile
 
-v4 = sys.argv[1:2] == ["--v4"]
+maintenance = sys.argv[1:2] == ["--maintenance"]
+v4 = maintenance or sys.argv[1:2] == ["--v4"]
 if len(sys.argv) != (7 if v4 else 6):
-    sys.exit(f"usage: {sys.argv[0]} [--v4] KERNEL INITRD DTB_OR_AUDIT REVIEWED_LAYOUT PUBLIC_KEY")
+    sys.exit(f"usage: {sys.argv[0]} [--v4|--maintenance] KERNEL INITRD DTB_OR_AUDIT REVIEWED_LAYOUT PUBLIC_KEY")
 
 kernel, ramdisk, board, layout, key = map(Path, sys.argv[-5:])
 packer = Path(__file__).resolve().parents[1] / "tools/shiba-handheld.py"
 
 
-def pack(dest, expected=None, **inputs):
+def pack(dest, expected=None, *, use_maintenance=maintenance, **inputs):
     parts = dict(kernel=kernel, ramdisk=ramdisk, layout=layout, public_key=key,
                  output=dest)
     parts["v4_audit" if v4 else "dtb"] = board
     parts.update(inputs)
     cmd = [sys.executable, "-B", str(packer)]
+    if use_maintenance:
+        cmd.append("--maintenance")
     for name, path in parts.items():
         cmd.extend(["--" + name.replace("_", "-"), str(path)])
     result = subprocess.run(cmd, text=True, capture_output=True)
@@ -42,6 +45,7 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "Physical-root policy mismatch", layout=bad)
     pack(dest, "SSH public key mismatch", public_key=bad)
     if v4:
+        pack(dest, "Unexpected v4 settings", use_maintenance=not maintenance)
         altered_audit = json.loads(board.read_bytes())
         altered_audit["device_tree"]["overlay_index"] = 0
         bad.write_text(json.dumps(altered_audit))

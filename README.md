@@ -17,10 +17,12 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   USB networking and watchdog handoff.
 - The read-only RAM profiles remain available for recovery and experiments.
 
-**Boot attempts are limited.** After the first installed boot, B was active
-with two attempts left. NixOS does not yet record boot success. GrapheneOS
-A retained its successful flag. An Android update can reuse B. Read the
-[slot status and update notes](docs/handheld.md#slot-ownership) before rebooting.
+**Slot B is confirmed.** The development handset rebooted from storage
+after a one-time confirmation in a separate USB maintenance kernel. The
+bootloader retained B's successful flag and retry count. GrapheneOS A is
+still marked successful. Returning to A may require manual selection, and
+an Android update can reuse B. Review the
+[slot status and update notes](docs/handheld.md#slot-ownership) before changing images.
 
 ## How it fits together
 

@@ -122,8 +122,7 @@ GPU sequencing.
 
 ### Slot ownership
 
-**Two attempts remained on B after the first installed boot.** Check the
-current counters before restarting. The development phone's unlocked
+**B is confirmed on the development handset.** The phone's unlocked
 bootloader accepted the tested v4 image in `boot_b`. A normal fastboot
 restart loaded it from storage. Only `boot_b` was flashed. A's images,
 both `vbmeta` images and the AVB settings were left intact. This result
@@ -135,6 +134,13 @@ does not establish cold power-on, automatic fallback or locked-device boot.
 | After writing B | Active, successful, 2 retries | Bootable, unconfirmed, 3 retries |
 | After selecting B | Successful, 2 retries | Active, unconfirmed, 3 retries |
 | After NixOS startup | Successful, 2 retries | Active, unconfirmed, 2 retries |
+| At both subsequent fastboot checks | Successful, 2 retries | Active, unconfirmed, 1 retry |
+| After manual confirmation from USB | Successful, 2 retries | Active, successful, 1 retry |
+| After a normal systemd reboot | Successful, 2 retries | Active, successful, 1 retry |
+
+The retry count stayed at one through the normal reboot. A successful
+slot no longer relies on its remaining attempts. Future flashes or slot
+selection can change that status. There was no need to reselect B.
 
 The handset accepted the on-screen passphrase. Pinned SSH confirmed a new
 boot, the expected kernel configuration, the same installed generation,
@@ -154,9 +160,9 @@ ssh -T -b 172.16.88.1 -o BatchMode=yes -o StrictHostKeyChecking=yes \
 The reader uses the Pixel [DevInfo slot layout](https://android.googlesource.com/device/google/gs-common/+/755a64eca6e84e1dbcf9bc5b79d4e5e20ec6d331/bootctrl/aidl/DevInfo.h)
 and observed version 3.19. It reports status only. The
 [Pixel boot HAL](https://android.googlesource.com/device/google/gs-common/+/755a64eca6e84e1dbcf9bc5b79d4e5e20ec6d331/bootctrl/aidl/BootControl.cpp)
-also handles anti-rollback during boot confirmation. A NixOS success
-mechanism needs separate review. This test never requested a counter
-change or wrote `devinfo` from Linux.
+also handles anti-rollback during boot confirmation. The separate
+[maintenance experiment](#manual-b-confirmation-experiment) changed only
+B's success bit. It made no request to update anti-rollback counters.
 
 #### Read-only preflight
 
@@ -200,7 +206,7 @@ contents, and all other 35 ranges matched the two preflight reads.
 
 #### Boot and update policy
 
-Before any slot test, verify the serial and USB port, unlocked Shiba
+Before repeating the original installation, verify the serial and USB port, unlocked Shiba
 bootloader, active and successful A, both slot flags and retry counts,
 64 MiB boot partitions, adequate download limit and the reviewed bootloader
 version. Require [snapshot-update-status](https://source.android.com/docs/core/ota/virtual_ab/implement)
@@ -215,12 +221,95 @@ a new update. Keep Android's updater and AVB settings intact.
 
 [Android boot control](https://source.android.com/docs/core/architecture/bootloader/updating)
 tracks successful boots and remaining attempts. Selecting a slot can clear
-its successful flag. The handheld system has no success recorder yet.
-Keep the successful Android slot available for fallback. If a manual return
+its successful flag. The normal handheld kernel cannot confirm a new image.
+Keep the successful Android slot available for recovery. If a manual return
 is needed, verify the slot identity and update state in fastboot before
 selecting the known Android slot, then let Android finish booting. Treat
 restoration of an overwritten boot image as a separate operation. Restoring
 its bytes alone does not restore boot metadata.
+
+### Manual B confirmation experiment
+
+On this phone the flags at offset 53 were `0x04` after the first normal
+boot and `0x0c` after USB boot. The first maintenance kernel rejected this
+difference during the dry run. Both USB boots showed `fastboot_ok` set,
+and fastboot and the on-device status agreed on the retry count. The
+revised kernel required the USB flags. The private record also changed
+outside the slot fields between boots. Always take fresh reads on the
+same boot as the operation.
+
+The revised dry run left all 8192 bytes intact. After explicit confirmation,
+two independent direct reads matched the pre-write backup except for byte
+53 changing from `0x0c` to `0x0e`. A normal systemd reboot entered the
+original kernel from storage. It had no maintenance attribute, both slots
+remained successful and all 36 measured image ranges matched the installed
+trial. The phone still needs the LUKS passphrase at startup.
+
+The normal kernel keeps LUN 3 read-only. The optional maintenance kernel
+adds a privileged one-use confirmation interface to that same storage
+policy. Keep it off the installed boot path. A confirmed B loses its
+retry-based fallback even if a future boot breaks. A torn 4 KiB write to
+DevInfo could affect **both** slots. Keep the regular USB recovery path
+available and verify a working, successful Android slot before considering
+a confirmation.
+
+Build on the host using the same profile, initrd and audit as the v4
+test above. The maintenance patch is applied only to this derivation.
+
+```sh
+maintenance=$(nix build --no-link --print-out-paths --impure --expr "$profile.maintenanceKernel")
+python3 -B tests/handheld-image.py --maintenance "$maintenance" "$initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --maintenance --kernel "$maintenance" \
+  --ramdisk "$initrd/initrd" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --v4-audit "$audit" --output "$HOME/shiba-private/slot-maintenance.img"
+```
+
+The two packer modes reject each other's kernel. Use this image only with
+`fastboot boot`. Its kernel command line identifies `slot-maintenance-1`.
+Recheck the selected slot, retry budget and update state in fastboot and
+again from the phone. The USB image cannot establish that the installed
+image worked. Require independent evidence from a normal B boot, including
+the expected generation, on-screen unlock, working display and USB, and a
+healthy systemd and watchdog. Revalidate the installed image against that
+boot's digest and the other 35 factory ranges.
+
+#### Operator checks
+
+The reviewed layout is DevInfo 3.19 at LUN 3, partition 1, sectors 48–63
+in 512-byte units. Verify the size, label, geometry and read-only flags.
+Save two independent 8192-byte direct reads from this boot in separate
+private host files. Preserve a backup outside the phone. DevInfo contains
+device-specific data. Never publish it or restore the whole partition
+blindly.
+
+`python3 -B tools/shiba-slot-proof.py BEFORE AGAIN` checks the records
+offline and prints the SHA256 of the original bytes. The maintenance
+kernel accepts a single newline-terminated request in the SCSI disk
+attribute `shiba_slot_confirm` for LUN 3. The syntax is `check-b DIGEST`
+for a dry run and `apply-b DIGEST` for the separately authorized change.
+There is no boot service or automatic invocation.
+
+Both requests require the physical-root grant, the reviewed disk and
+partition, two matching fresh reads, and an exact digest match. A must be
+inactive and successful with its observed flags and retry count. B must
+be active and unconfirmed with one to three tries remaining and
+`fastboot_ok` set. The only permitted change is bit 1 at byte 53
+(`0x0c` to `0x0e`). The transport admits only the
+driver's specific request for native block 6 and its cache flush.
+A failed submission consumes the write allowance. Never retry after an
+uncertain result. Read the full partition again and investigate first.
+Neither the block device nor the partition is opened for general writes.
+
+On the same boot, use the proof tool with `--after READBACK` to check the
+entire record. After a subsequent normal boot, recheck the slot flags
+and installed-system health independently. This mechanism does not call
+Trusty or request changes to anti-rollback counters. The bootloader still
+controls its own rollback policy.
+
+The host suite compiles the driver transaction against a synthetic device.
+It covers request identity, slot flags, geometry, parsing, dirty readback,
+short reads, duplicate writes and flush failures. Hardware power-loss
+behavior is outside that model.
 
 ## Reproduce the source and host checks
 
@@ -239,11 +328,12 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`a3746773507d48345572ebd994de7291f04996a1`, which includes the additional
-v4 patch. Verify that patch independently with
+`578b414c3a53dcc790fe2d97b36e3394bf3e1ff0`. Verify the v4 and maintenance
+patches separately with
 
 ```sh
 git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
+git -C "$LINUX_SHIBA" diff --full-index a3746773507d 578b414c3a53 -- drivers include | cmp - patches/shiba-slot-confirm.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
@@ -296,7 +386,7 @@ tests. The diagnostic is excluded from all boot profiles.
 4. Treat real enrollment as a separate operation. Preserve and test the
    recovery passphrase before changing any existing keyslot.
 
-Next boot milestones are a verified return to Android and reliable NixOS
-boot confirmation across restarts. Then bring up Wi-Fi, a touch-oriented
+The next boot milestones are hardware-assisted unlock and a verified
+return to Android. Then bring up Wi-Fi, a touch-oriented
 Wayland session, charging and audio. Keep deep sleep experiments on the
 recovery profile until wake is reliable.

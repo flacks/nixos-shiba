@@ -132,10 +132,11 @@ def verify_stock(audit):
         raise ValueError("Unexpected v4 factory or device tree")
 
 
-def check_embedded(kernel, ramdisk):
+def check_embedded(kernel, ramdisk, *, maintenance=False):
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
-    runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config)
+    runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
+                                          maintenance=maintenance)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -154,6 +155,8 @@ def check_embedded(kernel, ramdisk):
         raise ValueError("Unexpected embedded kernel image")
     for name in ("shiba_reserve_scanout", "shiba_register_scanout", "shiba_display_handoff_probe_init"):
         offset(name)
+    if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
+        raise ValueError("Unexpected slot confirmation interface")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
         raise ValueError("Embedded kernel config mismatch")
     length, = struct.unpack_from("<Q", raw, offset("__initramfs_size"))
@@ -163,15 +166,16 @@ def check_embedded(kernel, ramdisk):
     return raw
 
 
-def build_v4(kernel, ramdisk, audit, layout, key, output):
+def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False):
     verify_stock(json.loads(audit.read_bytes()))
     check_initrd(ramdisk, layout, key)
-    raw = check_embedded(kernel, ramdisk)
+    raw = check_embedded(kernel, ramdisk, maintenance=maintenance)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
+    trial = "slot-maintenance-1" if maintenance else "handheld-2"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
-              "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=handheld-2")}
+              "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         payload = Path(directory) / "Image.lz4"
         empty = Path(directory) / "empty"
@@ -192,8 +196,13 @@ if __name__ == "__main__":
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
+    parser.add_argument("--maintenance", action="store_true",
+                        help="USB-only v4 profile with the manual B confirmation interface")
     args = parser.parse_args()
+    if args.maintenance and not args.v4_audit:
+        parser.error("--maintenance requires --v4-audit")
     make = build_v4 if args.v4_audit else build
+    options = {"maintenance": True} if args.maintenance else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
-                          args.output), indent=2))
+                          args.output, **options), indent=2))

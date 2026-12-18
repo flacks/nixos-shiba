@@ -1,0 +1,329 @@
+diff --git a/drivers/scsi/Makefile b/drivers/scsi/Makefile
+index 533623382eca4cb70d63d192e6f840ee5835a310..5fdcc0ca4219d639e5f95075b3315cecffdb22cd 100644
+--- a/drivers/scsi/Makefile
++++ b/drivers/scsi/Makefile
+@@ -196,6 +196,7 @@ scsi_mod-$(CONFIG_BLK_DEV_BSG)	+= scsi_bsg.o
+ hv_storvsc-y			:= storvsc_drv.o
+ 
+ sd_mod-objs	:= sd.o
++sd_mod-$(CONFIG_SHIBA_SLOT_CONFIRM) += sd-shiba-confirm.o
+ sd_mod-$(CONFIG_BLK_DEV_INTEGRITY) += sd_dif.o
+ sd_mod-$(CONFIG_BLK_DEV_ZONED) += sd_zbc.o
+ 
+diff --git a/drivers/scsi/sd-shiba-confirm.c b/drivers/scsi/sd-shiba-confirm.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..03982d5e3fd5a468921d7a9df649b5328ef6a27a
+--- /dev/null
++++ b/drivers/scsi/sd-shiba-confirm.c
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* One explicit confirmation of the tested Shiba B image from a USB boot. */
++#include <crypto/sha2.h>
++#include <linux/blk-mq.h>
++#include <linux/blkdev.h>
++#include <linux/capability.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/hex.h>
++#include <linux/slab.h>
++#include <linux/soc/samsung/shiba-ufs.h>
++#include <linux/uuid.h>
++#include <scsi/scsi_cmnd.h>
++#include <scsi/scsi_device.h>
++#include <scsi/scsi_host.h>
++
++#include "sd.h"
++
++/* LUN 3, partition 1, 512-byte sectors [48,64). Native blocks 6 and 7. */
++#define SLOT_BLOCK	4096
++#define SLOT_BYTES	(2 * SLOT_BLOCK)
++#define SLOT_B_FLAGS	53
++#define SLOT_SUCCESS	0x02
++
++static const u8 slot_read[10] = { READ_10, 0, 0, 0, 0, 6, 0, 0, 2, 0 };
++static const u8 slot_write[10] = { WRITE_10, 0, 0, 0, 0, 6, 0, 0, 1, 0 };
++static const u8 slot_flush[10] = { SYNCHRONIZE_CACHE };
++static DEFINE_MUTEX(slot_lock);
++static struct scsi_cmnd *pending_write, *pending_flush;
++static bool spent;
++
++/*
++ * Pixel gs-common bootctrl/aidl/DevInfo.h. Only accept the measured 3.19
++ * layout. A must remain successful and inactive. B must be selected with
++ * fastboot_ok set, as measured on USB boot. Preserve both fastboot_ok
++ * bits. Never select a slot, reset a retry count or change A.
++ */
++static int slot_prepare(u8 *data)
++{
++	static const u8 header[] = { 'D', 'E', 'V', 'I', 3, 0, 19, 0 };
++
++	if (memcmp(data, header, sizeof(header)) ||
++	    data[48] != 2 || data[49] != 0x0a ||
++	    !data[52] || data[52] > 3 || data[SLOT_B_FLAGS] != 0x0c)
++		return -ESTALE;
++
++	data[SLOT_B_FLAGS] |= SLOT_SUCCESS;
++	return 0;
++}
++
++/* Called before DMA. Even an identical userspace CDB has a different cmd. */
++bool shiba_slot_admit(struct scsi_cmnd *cmd)
++{
++	bool flush = READ_ONCE(pending_flush) == cmd;
++	struct scsi_cmnd **pending = flush ? &pending_flush : &pending_write;
++
++	if (READ_ONCE(*pending) != cmd)
++		return false;
++	if (cmd->device->lun != 3 || cmd->device->sector_size != SLOT_BLOCK ||
++	    !shiba_ufs_controller_matches(cmd->device->host->dma_dev) ||
++	    cmd->sc_data_direction != (flush ? DMA_NONE : DMA_TO_DEVICE) ||
++	    scsi_bufflen(cmd) != (flush ? 0 : SLOT_BLOCK) ||
++	    cmd->cmd_len != sizeof(slot_write) ||
++	    memcmp(cmd->cmnd, flush ? slot_flush : slot_write, sizeof(slot_write)) ||
++	    !blk_rq_is_passthrough(scsi_cmd_to_rq(cmd)))
++		return false;
++
++	/* Charge admission even on HOST_BUSY. Never allow a redispatch. */
++	return cmpxchg(pending, cmd, NULL) == cmd;
++}
++
++static int slot_read_all(struct scsi_device *sdp, u8 *data)
++{
++	int resid = SLOT_BYTES;
++	const struct scsi_exec_args args = { .resid = &resid };
++	int err;
++
++	err = scsi_execute_cmd(sdp, slot_read, REQ_OP_DRV_IN, data,
++			       SLOT_BYTES, 10 * HZ, 0, &args);
++	return err < 0 ? err : (err || resid ? -EIO : 0);
++}
++
++static int slot_issue(struct scsi_device *sdp, u8 *data)
++{
++	struct scsi_cmnd **pending = data ? &pending_write : &pending_flush;
++	struct scsi_cmnd *cmd;
++	struct request *rq;
++	blk_status_t status;
++	int err = 0;
++
++	lockdep_assert_held(&slot_lock);
++	rq = scsi_alloc_request(sdp->request_queue, REQ_OP_DRV_OUT, 0);
++	if (IS_ERR(rq))
++		return PTR_ERR(rq);
++	if (data) {
++		err = blk_rq_map_kern(rq, data, SLOT_BLOCK, GFP_NOIO);
++		if (err)
++			goto out;
++	}
++
++	cmd = blk_mq_rq_to_pdu(rq);
++	cmd->cmd_len = sizeof(slot_write);
++	memcpy(cmd->cmnd, data ? slot_write : slot_flush, sizeof(slot_write));
++	cmd->allowed = 0;
++	rq->timeout = 10 * HZ;
++	rq->rq_flags |= RQF_QUIET;
++
++	/* Keep the request allocated until the exception has been revoked. */
++	spent = true;
++	WRITE_ONCE(*pending, cmd);
++	status = blk_execute_rq(rq, true);
++	if (xchg(pending, NULL) || status || cmd->result || scsi_get_resid(cmd))
++		err = -EIO;
++out:
++	blk_mq_free_request(rq);
++	return err;
++}
++
++static int slot_transaction(struct scsi_device *sdp, const u8 *expected,
++			    bool commit)
++{
++	u8 digest[SHA256_DIGEST_SIZE];
++	u8 *before, *verify;
++	int err;
++
++	lockdep_assert_held(&slot_lock);
++	if (spent)
++		return -EALREADY;
++	before = kzalloc(2 * SLOT_BYTES, GFP_KERNEL);
++	if (!before)
++		return -ENOMEM;
++	verify = before + SLOT_BYTES;
++	err = slot_read_all(sdp, before);
++	if (err)
++		goto out;
++	sha256(before, SLOT_BYTES, digest);
++	if (memcmp(digest, expected, sizeof(digest))) {
++		err = -ESTALE;
++		goto out;
++	}
++	err = slot_read_all(sdp, verify);
++	if (err)
++		goto out;
++	if (memcmp(before, verify, SLOT_BYTES)) {
++		err = -EIO;
++		goto out;
++	}
++	err = slot_prepare(before);
++	if (err || !commit)
++		goto out;
++	err = slot_issue(sdp, before);
++	if (err)
++		goto out;
++	/* sd suppresses WCE on protected disks. Flush even if it reads zero. */
++	err = slot_issue(sdp, NULL);
++	if (err)
++		goto out;
++	err = slot_read_all(sdp, verify);
++	if (!err && memcmp(before, verify, SLOT_BYTES))
++		err = -EIO;
++out:
++	kfree_sensitive(before);
++	return err;
++}
++
++static bool slot_partition(struct scsi_disk *sdkp, struct block_device *part)
++{
++	struct gendisk *disk = sdkp->disk;
++	struct partition_meta_info *meta = part->bd_meta_info;
++
++	return disk_live(disk) && get_disk_ro(disk) &&
++	       sdkp->write_prot && !sdkp->cache_override &&
++	       get_capacity(disk) == 8192 && part->bd_disk == disk &&
++	       bdev_partno(part) == 1 && get_start_sect(part) == 48 &&
++	       bdev_nr_sectors(part) == 16 && meta &&
++	       !strcmp((const char *)meta->volname, "devinfo") &&
++	       uuid_is_valid(meta->uuid);
++}
++
++static ssize_t shiba_slot_confirm_store(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct scsi_disk *sdkp = to_scsi_disk(dev);
++	struct scsi_device *sdp = sdkp->device;
++	u8 expected[SHA256_DIGEST_SIZE];
++	struct file *file;
++	bool commit;
++	dev_t devt;
++	int err;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EACCES;
++	if (!shiba_ufs_data_guard_active() || !shiba_ufs_root_write_enabled() ||
++	    !shiba_ufs_controller_matches(sdp->host->dma_dev) ||
++	    sdp->lun != 3 || sdp->sector_size != SLOT_BLOCK)
++		return -ENODEV;
++	if (count != 8 + 2 * sizeof(expected) + 1 || buf[count - 1] != '\n' ||
++	    hex2bin(expected, buf + 8, sizeof(expected)))
++		return -EINVAL;
++	commit = !memcmp(buf, "apply-b ", 8);
++	if (!commit && memcmp(buf, "check-b ", 8))
++		return -EINVAL;
++
++	devt = part_devt(sdkp->disk, 1);
++	if (!devt)
++		return -ENODEV;
++	file = bdev_file_open_by_dev(devt, BLK_OPEN_READ, NULL, NULL);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++
++	mutex_lock(&slot_lock);
++	mutex_lock(&sdkp->disk->open_mutex);
++	if (slot_partition(sdkp, file_bdev(file)))
++		err = slot_transaction(sdp, expected, commit);
++	else
++		err = -ENODEV;
++	mutex_unlock(&sdkp->disk->open_mutex);
++	mutex_unlock(&slot_lock);
++	fput(file);
++	return err ? err : count;
++}
++
++struct device_attribute dev_attr_shiba_slot_confirm = __ATTR_WO(shiba_slot_confirm);
+diff --git a/drivers/scsi/sd.c b/drivers/scsi/sd.c
+index ddb4feaa08a30622e38e103c709816b054043ae3..d687a7ceaaf59ed621da0793addd5a59544d99dc 100644
+--- a/drivers/scsi/sd.c
++++ b/drivers/scsi/sd.c
+@@ -886,6 +886,9 @@ static struct attribute *sd_disk_attrs[] = {
+ #if IS_ENABLED(CONFIG_SHIBA_UFS_ROOT_WRITE)
+ 	&dev_attr_shiba_root_write.attr,
+ #endif
++#ifdef CONFIG_SHIBA_SLOT_CONFIRM
++	&dev_attr_shiba_slot_confirm.attr,
++#endif
+ #if IS_ENABLED(CONFIG_SHIBA_UFS_GPT_TEST)
+ 	&dev_attr_shiba_gpt_write.attr,
+ #endif
+diff --git a/drivers/scsi/sd.h b/drivers/scsi/sd.h
+index 574af82430169e01107f3454def86aafdd87fc88..419bb503eee336f4b12ca92ac2e56cf8a89aa85d 100644
+--- a/drivers/scsi/sd.h
++++ b/drivers/scsi/sd.h
+@@ -2,6 +2,10 @@
+ #ifndef _SCSI_DISK_H
+ #define _SCSI_DISK_H
+ 
++#ifdef CONFIG_SHIBA_SLOT_CONFIRM
++extern struct device_attribute dev_attr_shiba_slot_confirm;
++#endif
++
+ /*
+  * More than enough for everybody ;)  The huge number of majors
+  * is a leftover from 16bit dev_t days, we don't really need that
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index d2be1ee0fceb172c5479182ba7a2babfe4eaee23..d872f66b5750d6b3593c7b46b5c5b6f07f78753c 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -634,6 +634,18 @@ config SHIBA_UFS_ROOT_WRITE
+ 	  and survives controller reset/reprobe. This does not provision a
+ 	  filesystem, qualify Android recreation or authorize installation.
+ 
++config SHIBA_SLOT_CONFIRM
++	bool "Shiba maintenance boot for manual slot B confirmation"
++	depends on SHIBA_UFS_ROOT_WRITE && SHIBA_STOCK_SIMPLEFB
++	depends on CRYPTO_LIB_SHA256=y && BLK_DEV_SD=y
++	help
++	  Allow the operator to confirm the previously tested B image from
++	  a separate maintenance kernel. Require the reviewed DevInfo v3.19
++	  state and an independently saved digest of the whole partition.
++	  Permit at most one kernel-owned 4 KiB write per boot. This records
++	  slot success only. It does not perform Android rollback management.
++	  Leave disabled on normal handheld and recovery kernels.
++
+ # There is no need to enable these drivers for ARMv8
+ config EXYNOS_ASV_ARM
+ 	bool "Exynos ASV ARMv7-specific driver extensions" if COMPILE_TEST
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index fdb98122f6d255a28e7f95fd3a50f45d15cfe158..d068492844801114c107de5ad0c3532b718e81e4 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -3362,7 +3362,8 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 	    !ufshcd_shiba_extent_write_allowed(hba, cmd) &&
+ 	    !ufshcd_shiba_gpt_write_allowed(hba, cmd) &&
+ 	    !ufshcd_shiba_gpt_repair_allowed(hba, cmd) &&
+-	    !ufshcd_shiba_root_write_allowed(hba, cmd)) {
++	    !ufshcd_shiba_root_write_allowed(hba, cmd) &&
++	    !shiba_slot_admit(cmd)) {
+ 		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
+ 		scsi_done(cmd);
+ 		return 0;
+diff --git a/include/linux/soc/samsung/shiba-ufs.h b/include/linux/soc/samsung/shiba-ufs.h
+index a4e5d239f49649910e3ab18727db6356ff859805..2bcbbfa5fc720cc7a4bf90fe9779c4e2571c8dd0 100644
+--- a/include/linux/soc/samsung/shiba-ufs.h
++++ b/include/linux/soc/samsung/shiba-ufs.h
+@@ -29,6 +29,16 @@ static inline bool shiba_ufs_controller_matches(const struct device *dev)
+ bool shiba_ufs_root_write_enabled(void);
+ #endif
+ 
++struct scsi_cmnd;
++#ifdef CONFIG_SHIBA_SLOT_CONFIRM
++bool shiba_slot_admit(struct scsi_cmnd *cmd);
++#else
++static inline bool shiba_slot_admit(struct scsi_cmnd *cmd)
++{
++	return false;
++}
++#endif
++
+ #if IS_ENABLED(CONFIG_SHIBA_UFS_GPT_TEST)
+ bool shiba_ufs_gpt_write_enabled(void);
+ int shiba_ufs_gpt_set_write(bool enable);

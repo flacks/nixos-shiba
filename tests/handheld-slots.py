@@ -11,10 +11,31 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 check = runpy.run_path(str(ROOT / "tools/shiba-slot-check.py"))
+proof = runpy.run_path(str(ROOT / "tools/shiba-slot-proof.py"))
 idle = check["IDLE"]
 
 
 class Slots(unittest.TestCase):
+    def test_devinfo_proof(self):
+        raw = bytearray(8192)
+        struct.pack_into("<IHH", raw, 0, 0x49564544, 3, 19)
+        raw[48:56] = bytes([2, 10, 0, 0, 1, 12, 0, 0])
+        marked = raw.copy()
+        marked[53] = 14
+        normal = raw.copy()
+        normal[53] = 4
+        with self.assertRaises(ValueError):
+            proof["verify"](normal, normal)
+        self.assertEqual(proof["verify"](raw, raw, marked), check["record"](raw)[1])
+        for pos in (0, 48, 49, 52, 53, 54, 4095, 4096, 8191):
+            damaged = marked.copy()
+            damaged[pos] ^= 1
+            with self.assertRaises(ValueError):
+                proof["verify"](raw, raw, damaged)
+        for before, again in ((raw, marked), (raw[:-1], raw[:-1]), (marked, marked)):
+            with self.assertRaises(ValueError):
+                proof["verify"](before, again)
+
     def test_devinfo(self):
         def decode(raw):
             return subprocess.run(["bash", ROOT / "tools/shiba-slot-status.sh", "--decode"],

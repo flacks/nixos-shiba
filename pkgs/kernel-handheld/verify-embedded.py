@@ -13,7 +13,7 @@ def enabled(raw):
                 if line.startswith("CONFIG_"))
 
 
-def verify(base, embedded):
+def verify(base, embedded, *, maintenance=False):
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
     expected = enabled(base)
@@ -27,11 +27,15 @@ def verify(base, embedded):
         CONFIG_INITRAMFS_FORCE="y",
         CONFIG_SHIBA_STOCK_SIMPLEFB="y",
     )
+    if maintenance:
+        expected["CONFIG_SHIBA_SLOT_CONFIRM"] = "y"
     actual = enabled(embedded)
     if actual != expected:
         raise ValueError("Unexpected v4 settings: " + str(sorted(actual.items() ^ expected.items())))
 
 
 if __name__ == "__main__":
-    verify(*(Path(path).read_bytes() for path in sys.argv[1:]))
+    if sys.argv[3:] not in ([], ["--maintenance"]):
+        raise ValueError("Unexpected profile")
+    verify(*(Path(path).read_bytes() for path in sys.argv[1:3]), maintenance=len(sys.argv) == 4)
     print("PASS embedded initramfs and stock-tree display on the handheld profile")
