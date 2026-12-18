@@ -14,8 +14,13 @@ import zipfile
 from pathlib import Path
 
 
-# GrapheneOS publishes these two independent public keys in its CLI install guide.
+# GrapheneOS factory signer list, authenticated by the original Ed25519 key.
+# The independent Shiba AVB key is pinned below.
 FACTORY_SIGNER = (
+    "contact@grapheneos.org ecdsa-sha2-nistp521 "
+    "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAAFnz739xXfxQWo8zmkThz7ZTDo"
+    "Vm+tVR+6CVzeB1Z4WyFNgShqgOyOejb+UqXvfs8XgCteyy3qVKRxeMY4MCMhrgHKm9da+uK5dw6Vvdu8"
+    "jgTIObdwYHs2oc1+RWnzIKsg+XlCGdIHwkJ4jIvUWXyFd/oFDtxRbbUSVTCyg1QtcQyhkw==\n"
     "contact@grapheneos.org ssh-ed25519 "
     "AAAAC3NzaC1lZDI1NTE5AAAAIIUg/m5CoP83b0rfSCzYSVA4cw4ir49io5GPoxbgxdJE\n"
 )

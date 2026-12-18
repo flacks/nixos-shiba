@@ -10,6 +10,19 @@ import unittest
 audit = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/shiba-stock-boot-audit.py"))
 
 
+class FactorySigners(unittest.TestCase):
+    def test_authenticated_list_includes_both_generations(self):
+        # Digest of the published allowed_signers after verification with
+        # the previous key and the separate "allowed signers" namespace.
+        data = audit["FACTORY_SIGNER"].encode("ascii")
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "e961fb1f44a4c069ca44d311a98ebecf2dc7fee39d5485629b8d66ec8bec98b3")
+        self.assertEqual([line.split()[:2] for line in data.splitlines()], [
+            [b"contact@grapheneos.org", b"ecdsa-sha2-nistp521"],
+            [b"contact@grapheneos.org", b"ssh-ed25519"],
+        ])
+
+
 class FactoryChunks(unittest.TestCase):
     def test_numeric_order(self):
         names = [f"super_{n}.img" for n in range(1, 12)]

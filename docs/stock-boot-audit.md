@@ -16,7 +16,12 @@ for a stock-only audit. The expected digest in the example belongs to build
 `ro.boot.vbmeta.digest` and compare the reported signed byte count with
 `ro.boot.vbmeta.size`.
 
-The audit authenticates the ZIP using the GrapheneOS factory signer and
+The audit pins both factory signing keys in the GrapheneOS signer list.
+The list was checked against the previous Ed25519 key using the
+[GrapheneOS signer update procedure](https://grapheneos.org/install/cli#obtaining-factory-images).
+Keep this check separate from the factory signature when updating the list.
+
+The audit authenticates the ZIP using a GrapheneOS factory signer and
 checks the embedded AVB key against the published Pixel 8 fingerprint.
 It reconstructs the factory super image, extracts its six logical images and
 uses AOSP's verifier to check their hash trees and all six boot-class hashes.
