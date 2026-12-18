@@ -72,7 +72,8 @@ candidate. Both `boot` and `init_boot` carry the factory's `2026-11` patch
 level. Repeating the build with the signed `2026100601` factory and the same
 Mobile input produced both October headers with `2026-10`. The stage 131 VM
 result and serial traces apply to the November image hashes.
-The Pixel bootloader's normal handoff to Linux from slot A remains a hardware check.
+The Pixel bootloader's normal handoff to Linux remains a hardware check.
+The historical slot A proposal predates the [current slot observations](handheld.md#slot-ownership).
 
 ## Repack an existing two-fragment rehearsal
 

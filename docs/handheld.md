@@ -59,25 +59,34 @@ No flashing, slot selection, partitioning or enrollment is part of this test.
 
 Enter the existing disk passphrase on the handset. The keyboard and
 authenticated SSH use one serialized opener. Completion dismisses the prompt
-and stage 1 retires its SSH sessions. Verify stage 2 against its own pinned
-host key. Check the following on the installed system.
+and stage 1 retires its SSH sessions. With the host USB network configured,
+use the installed system's independently pinned SSH host key. Set
+`SHIBA_KNOWN_HOSTS` to the matching known-hosts file. The optional argument
+to the check is the expected absolute NixOS system store path.
 
 ```sh
-tr ' ' '\n' </proc/cmdline | grep -Fx shiba_trial=handheld-1
-findmnt -no SOURCE,FSTYPE,OPTIONS /
-ls -l /sys/class/block/"$(basename "$(readlink -f /dev/mapper/mobile-root)")"/slaves/
-readlink -f /run/current-system
-systemctl is-system-running
-cat /sys/class/watchdog/watchdog0/state
-grep -i goodix /sys/class/input/event*/device/name
-cat /sys/class/backlight/shoreline/actual_brightness
+ssh -T -b 172.16.88.1 -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SHIBA_KNOWN_HOSTS" \
+  root@172.16.88.2 sh -s < tools/shiba-handheld-check.sh
 ```
 
 Expect `/dev/mapper/mobile-root` on `sda35`, ext4 mounted read-write, the
 expected installed generation and an active watchdog. For another boot use
-a clean systemd reboot. Keep Android as the power-on path until a separate
-slot, recovery and update plan has been validated. The handheld profile
-omits experimental suspend and GPU sequencing.
+a clean systemd reboot. The handheld profile omits experimental suspend and
+GPU sequencing.
+
+### Slot ownership
+
+Keep Android as the power-on path until a separate slot, recovery and update
+plan has been validated. On the development handset, slot A was active and
+successful. Slot B was flagged unbootable. Read-only comparison against the
+signed December releases still matched the older Android build in B and the
+newer one in A for all seven checked images (`boot`, `init_boot`, `vendor_boot`,
+`vendor_kernel_boot`, `dtbo`, `pvmfw`, and the factory-length `vbmeta` prefix).
+An unbootable flag does not mean that a slot is free. These matches alone
+cannot establish whether the old release can boot. Recheck both slots after
+each update. Before considering persistent boot, demonstrate recovery with
+the current release and account for Android's next update target.
 
 ## Reproduce the source and host checks
 
