@@ -12,7 +12,10 @@ kernel.overrideAttrs (old: {
     ++ (if reconnect then [ ../patches/shiba-usb-reconnect.patch ] else [ ])
     ++ (if maintenance then [ ../patches/shiba-slot-confirm.patch ] else [ ])
     ++ (if keymint || keymintTest then [ ../patches/shiba-trusty-keymint.patch ] else [ ])
-    ++ (if keymintTest then [ ../patches/shiba-keymint-test.patch ] else [ ]);
+    ++ (if keymintTest then [
+      ../patches/shiba-keymint-test.patch
+      ../patches/shiba-keymint-log.patch
+    ] else [ ]);
   NIX_NO_SELF_RPATH = "1";
   makeFlags = old.makeFlags ++ [ "CFLAGS_shiba-stock-simplefb.o=-Werror" ]
     ++ (if reconnect then [ "CFLAGS_shiba-tcpm.o=-Werror" ] else [ ])

@@ -1,0 +1,276 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 419be018efe0b0e1d1b706055ba8f6a1deca2684..baf77f2d8d8deba339c5256931f8c6e1ece0e057 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -18,5 +18,6 @@ config SHIBA_KEYMINT_TEST
+ 	depends on SHIBA_TRUSTY_TRANSPORT && !SHIBA_SLOT_CONFIRM
+ 	help
+ 	  Permit the additional test-only key generation and fixed AES-GCM
+-	  round trip. Requires a dedicated USB image. Leave off for the
+-	  hardware-info query or installed system.
++	  round trip and root-only Trusty log category counts. Requires a
++	  dedicated USB image. Leave off for the hardware-info query or
++	  installed system.
+diff --git a/drivers/trusty/Makefile b/drivers/trusty/Makefile
+index ed880985bb843937453ddb7e823e86be7ce744ab..584cf9c3c7ede7eed9992f4e52096ca03c485343 100644
+--- a/drivers/trusty/Makefile
++++ b/drivers/trusty/Makefile
+@@ -2,4 +2,5 @@
+ ccflags-y += -I$(src) -DCONFIG_TRUSTY_IRQ=1
+ 
+ obj-y += trusty-core.o trusty-virtio.o trusty-ipc.o
++obj-$(CONFIG_SHIBA_KEYMINT_TEST) += shiba-keymint-log.o
+ trusty-core-y := trusty.o trusty-mem.o trusty-sched-share.o trusty-smc-arm64.o trusty-irq.o
+diff --git a/drivers/trusty/shiba-keymint-log.c b/drivers/trusty/shiba-keymint-log.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f1eed0b8a4fae12e35268b8ba20fa57e9328e23
+--- /dev/null
++++ b/drivers/trusty/shiba-keymint-log.c
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Temporary Shiba KeyMint test only. Use the Trusty v1 shared log ABI
++ * without a raw log device, printk forwarding or panic dump.
++ */
++#include <linux/capability.h>
++#include <linux/ctype.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/scatterlist.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/trusty/smcall.h>
++#include <linux/trusty/trusty.h>
++
++#include "trusty-log.h"
++
++#define SHIBA_LOG_BYTES SZ_64K
++
++struct log_counts {
++	u32 lines, keymint, storage, rpmb, proxy, wait, storage_wait;
++	u32 failure, panic, long_lines, overrun;
++};
++
++struct log_reader {
++	struct log_counts counts;
++	u32 cursor;
++	bool skip;
++};
++
++static void count_line(struct log_counts *c, const char *line)
++{
++	bool storage = strstr(line, "storage") || strstr(line, "rpmb") ||
++		       strstr(line, "secure_deletion");
++	bool waiting = strstr(line, "wait") || strstr(line, "timed out") ||
++		       strstr(line, "timeout") || strstr(line, "not ready");
++
++	c->lines++;
++	c->keymint += strstr(line, "keymint") || strstr(line, "keymaster");
++	c->storage += storage;
++	c->rpmb += !!strstr(line, "rpmb");
++	c->proxy += !!strstr(line, "proxy");
++	c->wait += waiting;
++	c->storage_wait += storage && waiting;
++	c->failure += strstr(line, "fail") || strstr(line, "error") ||
++		      strstr(line, "denied") || strstr(line, "cannot");
++	c->panic += !!strstr(line, "panic");
++}
++
++/* Sample completed records only. The producer can wrap while we read. */
++static int sample_log(struct log_reader *reader, const struct log_rb *log)
++{
++	struct log_reader next = *reader;
++	char line[384];
++	u32 size = READ_ONCE(log->sz);
++	u32 put = READ_ONCE(log->put);
++	u32 pos = next.cursor, n = 0;
++
++	if (!is_power_of_2(size) || size > SHIBA_LOG_BYTES - sizeof(*log))
++		return -EPROTO;
++	if (put - pos > size)
++		goto lost;
++	rmb();
++	while (pos != put) {
++		u8 ch = READ_ONCE(log->data[pos & (size - 1)]);
++
++		pos++;
++		if (ch == '\n') {
++			if (!next.skip) {
++				line[n] = '\0';
++				count_line(&next.counts, line);
++			}
++			next.cursor = pos;
++			next.skip = false;
++			n = 0;
++		} else if (!next.skip) {
++			if (n == sizeof(line) - 1) {
++				next.counts.long_lines++;
++				next.skip = true;
++				next.cursor = pos;
++			} else {
++				line[n++] = ch ? tolower(ch) : ' ';
++			}
++		}
++	}
++	memzero_explicit(line, sizeof(line));
++	rmb();
++	if (READ_ONCE(log->alloc) - reader->cursor > size ||
++	    READ_ONCE(log->sz) != size)
++		goto lost;
++	*reader = next;
++	return 0;
++
++lost:
++	/* Discard ambiguous data and resynchronize at a subsequent newline. */
++	reader->cursor = put;
++	reader->skip = true;
++	reader->counts.overrun++;
++	return 0;
++}
++
++struct shiba_log {
++	struct mutex lock;
++	struct log_reader reader;
++	struct log_rb *ring;
++	struct scatterlist sg;
++	u64 id;
++};
++
++static ssize_t keymint_counts_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct shiba_log *s = dev_get_drvdata(dev);
++	struct log_counts c;
++	int ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	mutex_lock(&s->lock);
++	ret = sample_log(&s->reader, s->ring);
++	c = s->reader.counts;
++	mutex_unlock(&s->lock);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "lines=%u keymint=%u storage=%u rpmb=%u proxy=%u wait=%u "
++			  "storage_wait=%u failure=%u panic=%u long=%u overrun=%u\n",
++			  c.lines, c.keymint, c.storage, c.rpmb, c.proxy, c.wait,
++			  c.storage_wait, c.failure, c.panic, c.long_lines, c.overrun);
++}
++static DEVICE_ATTR(keymint_counts, 0400, keymint_counts_show, NULL);
++
++static void shiba_log_release(struct device *dev, struct shiba_log *s, bool added)
++{
++	if (added && trusty_std_call32(dev->parent, SMC_SC_SHARED_LOG_RM,
++				      lower_32_bits(s->id), upper_32_bits(s->id), 0)) {
++		dev_err(dev, "Trusty log detach failed, retaining shared pages\n");
++		return;
++	}
++	if (trusty_reclaim_memory(dev->parent, s->id, &s->sg, 1)) {
++		dev_err(dev, "Trusty log reclaim failed, retaining shared pages\n");
++		return;
++	}
++	memzero_explicit(s->ring, SHIBA_LOG_BYTES);
++	free_pages_exact(s->ring, SHIBA_LOG_BYTES);
++}
++
++static int shiba_log_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct shiba_log *s;
++	int ret;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") ||
++	    !dev->parent || !of_device_is_compatible(dev->parent->of_node, "android,trusty-smc-v1"))
++		return -ENODEV;
++
++	ret = trusty_std_call32(dev->parent, SMC_SC_SHARED_LOG_VERSION,
++				TRUSTY_LOG_API_VERSION, 0, 0);
++	if (ret != TRUSTY_LOG_API_VERSION)
++		return -EOPNOTSUPP;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	mutex_init(&s->lock);
++	s->ring = alloc_pages_exact(SHIBA_LOG_BYTES, GFP_KERNEL | __GFP_ZERO);
++	if (!s->ring)
++		return -ENOMEM;
++	sg_init_one(&s->sg, s->ring, SHIBA_LOG_BYTES);
++	ret = trusty_share_memory_compat(dev->parent, &s->id, &s->sg, 1, PAGE_KERNEL);
++	if (ret) {
++		free_pages_exact(s->ring, SHIBA_LOG_BYTES);
++		return ret;
++	}
++	ret = trusty_std_call32(dev->parent, SMC_SC_SHARED_LOG_ADD,
++				lower_32_bits(s->id), upper_32_bits(s->id), SHIBA_LOG_BYTES);
++	if (ret < 0) {
++		shiba_log_release(dev, s, false);
++		return ret;
++	}
++
++	platform_set_drvdata(pdev, s);
++	ret = device_create_file(dev, &dev_attr_keymint_counts);
++	if (ret)
++		shiba_log_release(dev, s, true);
++	return ret;
++}
++
++static void shiba_log_remove(struct platform_device *pdev)
++{
++	device_remove_file(&pdev->dev, &dev_attr_keymint_counts);
++	shiba_log_release(&pdev->dev, platform_get_drvdata(pdev), true);
++}
++
++static const struct of_device_id shiba_log_match[] = {
++	{ .compatible = "android,trusty-log-v1" },
++	{}
++};
++
++static struct platform_driver shiba_keymint_log_driver = {
++	.probe = shiba_log_probe,
++	.remove = shiba_log_remove,
++	.driver = {
++		.name = "shiba-keymint-log",
++		.of_match_table = shiba_log_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(shiba_keymint_log_driver);
+diff --git a/drivers/trusty/trusty-log.h b/drivers/trusty/trusty-log.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9d07ba4068ced82f05935fd8a461e8a4b49fb5f
+--- /dev/null
++++ b/drivers/trusty/trusty-log.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Copyright (c) 2015 Google, Inc.
++ *
++ * Trusty also has a copy of this header.  Please keep the copies in sync.
++ */
++#ifndef _TRUSTY_LOG_H_
++#define _TRUSTY_LOG_H_
++
++/*
++ * Ring buffer that supports one secure producer thread and one
++ * linux side consumer thread.
++ */
++struct log_rb {
++	volatile uint32_t alloc;
++	volatile uint32_t put;
++	uint32_t sz;
++	volatile char data[];
++} __packed;
++
++#define SMC_SC_SHARED_LOG_VERSION	SMC_STDCALL_NR(SMC_ENTITY_LOGGING, 0)
++#define SMC_SC_SHARED_LOG_ADD		SMC_STDCALL_NR(SMC_ENTITY_LOGGING, 1)
++#define SMC_SC_SHARED_LOG_RM		SMC_STDCALL_NR(SMC_ENTITY_LOGGING, 2)
++
++#define TRUSTY_LOG_API_VERSION	1
++
++#endif

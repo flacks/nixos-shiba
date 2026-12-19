@@ -175,6 +175,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     for name in ("trusty_driver_init", "virtio_tipc_driver"):
         if (name in symbols) != (keymint or keymint_test):
             raise ValueError("Unexpected Trusty transport")
+    for name in ("shiba_keymint_log_driver", "dev_attr_keymint_counts"):
+        if (name in symbols) != keymint_test:
+            raise ValueError("Unexpected Trusty log observer")
     if keymint or keymint_test:
         # An earlier initcall tries to negotiate FF-A before the host proxy
         # owns the interface. Verify the order in this linked image.

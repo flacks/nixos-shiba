@@ -574,7 +574,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`d669020f1945858a03512f0c0279945ca26a048b`. Verify the v4, maintenance,
+`a036e3f83630bd0d10fd43c6506585e858edc7f3`. Verify the v4, maintenance,
 KeyMint and reconnect patches separately with
 
 ```sh
@@ -583,6 +583,7 @@ git -C "$LINUX_SHIBA" diff --full-index a3746773507d 578b414c3a53 -- drivers inc
 git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers include | cmp - patches/shiba-trusty-keymint.patch
 git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
+git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
@@ -767,6 +768,41 @@ a third successful query and a two-second wait. UART received both markers
 with no intervening line. This verifies the serial path through the query,
 but gives no evidence that successful requests normally produce a secure OS
 log. Silence alone cannot distinguish a storage wait from other causes.
+
+#### Trusty log counters
+
+Only the disposable test kernel includes a reader for the
+[Trusty v1 shared log](https://gitlab.com/grapheneos/kernel_pixel_6.1/-/blob/0f4cb276261d7a272c2e96b5c3b2cd98241ea76d/private/google-modules/trusty/drivers/trusty/trusty-log.h).
+It keeps raw text out of printk and userspace. As root, sample the cumulative
+counters before and after each request and during an idle interval with
+
+```sh
+cat /sys/bus/platform/drivers/shiba-keymint-log/*/keymint_counts
+```
+
+Each read counts complete lines and searches them for case-insensitive
+substrings. A line can match several categories. Check `long` for lines over
+383 bytes and `overrun` for discarded samples. The test leaves the KeyMint
+port filter and UFS restrictions in place.
+
+On a fresh USB boot the first nine lines included two KeyMint matches and
+one proxy match. A proxy match alone cannot establish that a proxy is running.
+
+| Checkpoint | Complete lines | Result |
+| --- | ---: | --- |
+| Locked, after two seconds idle | 9 | Baseline unchanged |
+| Hardware info | 9 | Version 3, TEE |
+| GenerateKey and five seconds after its timeout | 9 | No reply or sample |
+| First new hardware-info connection | 10 | Connect timeout |
+| Second new hardware-info connection | 11 | Connect timeout |
+| After manual unlock on the same boot | 11 | Installed system running |
+
+All category counts stayed at their initial values. There were no storage,
+RPMB, wait, failure or panic matches, skipped long lines or overruns. The
+two new lines lack enough information to identify the cause. The next
+useful check is to count IPC request completions, replies and disconnects
+without collecting message contents. Compare the successful hardware-info
+exchange with GenerateKey before considering any storage changes.
 
 ### Qualification sequence
 
