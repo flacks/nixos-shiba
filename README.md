@@ -13,6 +13,10 @@ and the installed generation live on `nixos-root`. USB boot remains available.
 
 - Stage 1 checks the provisioned layout, grants writes to `nixos-root`,
   and offers a Goodix touch keyboard and authenticated USB SSH for LUKS.
+- The installed [USB reconnect profile](docs/handheld.md#usb-reconnect)
+  arms the port at boot on the tested high-speed host. SSH recovered after
+  unplugging at the passphrase keyboard and after switching between a
+  direct cable and USB-Cereal. The host must restore its RNDIS address.
 - Stage 2 runs systemd with the inherited display, Shoreline backlight,
   USB networking and watchdog handoff.
 - A separate [USB diagnostic](docs/handheld.md#hardware-info-probe) reached

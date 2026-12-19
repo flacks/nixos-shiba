@@ -128,13 +128,15 @@ printing after unlock. This kernel provides no `/dev/ttySAC0` login terminal.
 The test exercised serial receive only. USB data negotiated high speed and
 carried a 1 MiB SSH echo that matched byte for byte.
 
-`handheld-2` uses the inherited USB configuration. It has
+The original `handheld-2` uses the inherited USB configuration. It has
 `CONFIG_SHIBA_USB_HANDOFF=y` and Type-C disabled. Switching from a direct
 cable to USB-Cereal on a running phone lost RNDIS until reboot. Earlier
 temporary kernels recovered on reconnect with an IRQ-driven MAX77759 port
-manager. That driver is absent from this profile. Keep the adapter seated
-during SSH work. If data drops, a running early console can still show
-progress, but it cannot issue a reboot. Use a local clean restart if possible.
+manager. That driver is absent from the original profile and included in
+the [current installation](#updating-b-to-the-automatic-reconnect-image).
+On the original profile keep the adapter seated during SSH work. If data
+drops, a running early console can still show progress, but it cannot
+issue a reboot. Use a local clean restart if possible.
 
 Use `tools/shiba_uart_capture.py` with a fresh private directory and the
 identified adapter. Start before restarting the phone. Keep the capture and
@@ -152,7 +154,7 @@ strictly pinned stage 1 SSH connection if the check succeeds.
 umask 077
 work=$(mktemp -d)
 ssh-keyscan -T 3 -t ed25519 172.16.88.2 | grep -v '^#' > "$work/early"
-python3 -B tools/shiba-handheld-uart.py "$log" --trial handheld-2 \
+python3 -B tools/shiba-handheld-uart.py "$log" --trial usb-reconnect-2 \
   --installed-known-hosts "$SHIBA_KNOWN_HOSTS" --locked-known-hosts "$work/early"
 ```
 
@@ -164,7 +166,7 @@ compare both keys with the same capture.
 ssh -T -b 172.16.88.1 -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$SHIBA_KNOWN_HOSTS" \
   root@172.16.88.2 cat /run/boot/ssh-host-key > "$work/record"
-python3 -B tools/shiba-handheld-uart.py "$log" --trial handheld-2 \
+python3 -B tools/shiba-handheld-uart.py "$log" --trial usb-reconnect-2 \
   --installed-known-hosts "$SHIBA_KNOWN_HOSTS" --boot-record "$work/record"
 ```
 
@@ -173,7 +175,7 @@ complete line boundary within 16 MiB and rejects mixed boots, unexpected
 trials and key reuse between stages. It performs offline comparisons only.
 It cannot establish cable identity, log freshness or boot integrity.
 
-### USB reconnect pilot
+### USB reconnect
 
 The opt-in `usb-reconnect-1` image uses the handheld v4 root, display and
 touch keyboard. It adds the fixed-sink TCPM driver and peripheral role
@@ -322,7 +324,7 @@ All 36 boot ranges still matched the original installation.
 
 ### Slot ownership
 
-**B is confirmed on the development handset.** The phone's unlocked
+**Original installation of `handheld-2`.** The phone's unlocked
 bootloader accepted the tested v4 image in `boot_b`. A normal fastboot
 restart loaded it from storage. Only `boot_b` was flashed. A's images,
 both `vbmeta` images and the AVB settings were left intact. This result
@@ -346,6 +348,47 @@ The handset accepted the on-screen passphrase. Pinned SSH confirmed a new
 boot, the expected kernel configuration, the same installed generation,
 no failed systemd units and a running watchdog. The 1080×2400 framebuffer,
 Goodix, brightness readback and high-speed USB checks passed.
+
+#### Updating B to the automatic reconnect image
+
+The development handset now uses the two-orientation `usb-reconnect-2`
+build in `boot_b`. The trial tag also appears on temporary boots and on
+the earlier single-orientation build. To identify the running build,
+compare the live kernel notes with the bytes between `__start_notes` and
+`__stop_notes` in the raw Image using offsets relative to `_text` from
+its System.map. Check the normal boot path and full partition separately.
+
+Before this update, two fresh reads matched all 36 expected ranges.
+The recovery copy of the previous B partition was reconstructed from
+the tested `handheld-2` image and the untouched factory suffix. Its full
+64 MiB digest matched the live readback. Preserve this copy privately.
+The new payload was larger, so writing it also replaced the entire
+previous payload. Only the 19,083,264-byte prefix of `boot_b` was sent.
+The bootloader kept B active and reset it to unconfirmed with three
+attempts. There was no slot selection command.
+
+The storage boot armed on CC1, unlocked the installed system and left
+two attempts. The kernel notes matched the tested build, the entire
+partition matched the new payload plus the previous suffix, and the other
+35 ranges were unchanged.
+
+The [maintenance kernel](#manual-b-confirmation-experiment) booted from
+USB with B still active and two attempts remaining. Two private 8 KiB
+reads matched, and the dry run left the record unchanged. After the
+one-time confirmation, both readbacks matched the backup except for B's
+success bit. Both slots reported success with two attempts remaining.
+After a normal systemd restart, B stayed active with the same flags
+and retry counts. The kernel notes, installed generation, both SSH
+identities and all 36 measured ranges passed again. The maintenance
+interface was absent and the boot metadata disk was read-only.
+The first USB-Cereal unplug on that storage boot switched the port
+from `armed` to `managing`. With the temporary networkd rule, the host
+regained the route 11 seconds after removal. Pinned SSH returned to
+the same boot, a 1 MiB echo matched and the controller had zero errors.
+The phone keeps the fix across reboots. The workstation loses its
+`/run/systemd/network` rule on restart.
+
+#### Checking slot flags
 
 Read the slot flags over the same authenticated link without rebooting.
 This reports the selected slot, which can differ from the source of a
@@ -397,12 +440,15 @@ Python 3.11 or newer. It excludes calibration, Android user data and shared
 logical partitions. A pass describes those reads only. It cannot prove the
 old Android system in B could boot.
 
-After this specific trial, repeat the capture in fresh files and add
+To verify an installed image, repeat the capture in fresh files and add
 `--installed-b "$v4" --tested-sha256 "$tested_digest"` to the checker.
-Use the SHA256 recorded at the earlier USB boot. The normal stock check
-should reject the modified B. On this device all 19,009,536 bytes matched
-the tested image. The remainder of the 64 MiB partition matched its prior
-contents, and all other 35 ranges matched the two preflight reads.
+Use the exact installed image path and the SHA256 recorded at its USB
+boot. The normal stock check should reject the modified B. The checker
+assumes a factory suffix. On this handset the original 19,009,536-byte
+payload and then its larger replacement both left a factory suffix.
+A shorter replacement could leave part of the previous payload. Check the
+entire partition against an independently verified baseline before assuming
+that a factory suffix is still present.
 
 #### Boot and update policy
 

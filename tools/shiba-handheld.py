@@ -239,7 +239,7 @@ if __name__ == "__main__":
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--auto-reconnect", action="store_true",
-                         help="USB-only fixed-sink v4 profile with stage 1 activation")
+                         help="handheld v4 profile with fixed-sink USB activation in stage 1")
     profile.add_argument("--reconnect", action="store_true",
                          help="USB-only v4 profile for the Shiba fixed-sink port")
     profile.add_argument("--maintenance", action="store_true",
