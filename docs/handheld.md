@@ -574,7 +574,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`a036e3f83630bd0d10fd43c6506585e858edc7f3`. Verify the v4, maintenance,
+`fb6bdcdd339342785916653a559919decbbce4a9`. Verify the v4, maintenance,
 KeyMint and reconnect patches separately with
 
 ```sh
@@ -584,6 +584,7 @@ git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers inc
 git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
+git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
@@ -799,10 +800,37 @@ one proxy match. A proxy match alone cannot establish that a proxy is running.
 
 All category counts stayed at their initial values. There were no storage,
 RPMB, wait, failure or panic matches, skipped long lines or overruns. The
-two new lines lack enough information to identify the cause. The next
-useful check is to count IPC request completions, replies and disconnects
-without collecting message contents. Compare the successful hardware-info
-exchange with GenerateKey before considering any storage changes.
+two new lines lack enough information to identify the cause.
+
+#### Trusty IPC counters
+
+On the disposable kernel, read the following attribute as root. Keep the
+disk locked for the entire measurement. Use one client at a time.
+
+```sh
+cat /sys/bus/virtio/devices/*/keymint_ipc_counts
+```
+
+The counters cover one Trusty IPC device. Each field is atomic. Read twice
+and use matching samples when computing deltas. The driver tags the local
+descriptor at the queue site without reading message contents.
+
+| Fields | What they count |
+| --- | --- |
+| `connect`, `data`, `close` | Outbound descriptors successfully queued by type |
+| `*_done`, `*_drop` | Descriptors returned normally or marked dropped by the transport |
+| `queue_errors` | Failed queue submissions |
+| `rx` | All buffers returned on the receive queue, including control traffic |
+| `conn_rsp`, `connected` | Valid-length connection responses and accepted connections |
+| `peer_close`, `connect_timeout` | Disconnect requests from Trusty and Linux connection timeouts |
+| `data_rx`, `delivered` | Framed non-control messages and messages placed on the client read queue |
+
+Establish an idle baseline and run the hardware-info query. Sample before
+and during GenerateKey, after the client closes, then during a fresh
+hardware-info connection. Sampling while the operation is pending separates
+the original request from cleanup after the 12-second timeout. A returned
+descriptor only establishes that the transport released the buffer.
+It cannot show which KeyMint code ran or whether it accessed storage.
 
 ### Qualification sequence
 

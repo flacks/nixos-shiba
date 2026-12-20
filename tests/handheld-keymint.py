@@ -42,3 +42,24 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp, "-I", trusty,
                     Path(__file__).with_name("handheld-keymint-log.c"), "-o", exe], check=True)
     subprocess.run([exe], timeout=10, check=True)
+
+    # The tracking tag lives in Linux descriptor metadata. Use the actual
+    # callbacks so a returned TX buffer cannot masquerade as a received reply.
+    assert "DEVICE_ATTR(keymint_ipc_counts, 0400" in source
+    assert source.count("vds_queue_txbuf(") == 4
+    for fn, kind in (("queue_msg", "DATA"), ("connect", "CONNECT"), ("shutdown", "DISCONNECT")):
+        body = extract(f"int tipc_chan_{fn}(", f"EXPORT_SYMBOL(tipc_chan_{fn})")
+        assert body.index(f", TIPC_TX_{kind});") < body.index("vds_queue_txbuf(")
+    ipc = (trusty.parents[1] / "include/linux/trusty/trusty_ipc.h").read_text()
+    start = ipc.index("enum {", ipc.index("struct tipc_msg_buf {"))
+    (Path(tmp) / "tx-kind.h").write_text(ipc[start:ipc.index("#endif", start)])
+    (Path(tmp) / "counts.h").write_text(extract("struct tipc_counts {", "#else"))
+    (Path(tmp) / "ipc.h").write_text(
+        extract("static ssize_t keymint_ipc_counts_show(", "static DEVICE_ATTR(keymint_ipc_counts")
+        + extract("static int vds_queue_txbuf(", "static int vds_add_channel(")
+        + extract("static void _rxvq_cb(", "static int tipc_virtio_probe("))
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                    "-I", tmp,
+                    Path(__file__).with_name("handheld-keymint-ipc.c"), "-o", exe], check=True)
+    subprocess.run([exe], timeout=10, check=True)

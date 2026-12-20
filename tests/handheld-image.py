@@ -91,6 +91,11 @@ with tempfile.TemporaryDirectory() as tmp:
             wrong.append(f"{base} d dev_attr_keymint_counts")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected Trusty log observer", kernel=altered)
+        wrong = [s for s in symbols if not s.endswith(" dev_attr_keymint_ipc_counts")]
+        if mode != "--keymint-test":
+            wrong.append(f"{base} d dev_attr_keymint_ipc_counts")
+        (altered / "System.map").write_text("\n".join(wrong) + "\n")
+        pack(dest, "Unexpected Trusty IPC counters", kernel=altered)
         if mode in ("--keymint", "--keymint-test"):
             wrong = [f"{base} d {s.split()[2]}" if s.endswith("_trusty_driver_init7") else s
                      for s in symbols]

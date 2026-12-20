@@ -1,0 +1,213 @@
+diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
+index fb49ea4b05a0574f840f99d2af4ffb3532be8a76..bdd1cdd8de0793c4fce67316b5ccf035add22e99 100644
+--- a/drivers/trusty/trusty-ipc.c
++++ b/drivers/trusty/trusty-ipc.c
+@@ -122,6 +122,22 @@ enum tipc_device_state {
+ 	VDS_DEAD,
+ };
+ 
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++struct tipc_counts {
++	atomic_t queued[TIPC_TX_KINDS];
++	atomic_t returned[TIPC_TX_KINDS];
++	atomic_t dropped[TIPC_TX_KINDS];
++	atomic_t queue_errors, rx, conn_rsp, connected, peer_close;
++	atomic_t data_rx, delivered, connect_timeout;
++};
++
++#define tipc_mark_tx(mb, kind) ((mb)->tx_kind = (kind))
++#define tipc_count(vds, field) atomic_inc(&(vds)->counts.field)
++#else
++#define tipc_mark_tx(mb, kind) do { } while (0)
++#define tipc_count(vds, field) do { } while (0)
++#endif
++
+ struct tipc_virtio_dev {
+ 	struct kref refcount;
+ 	struct mutex lock; /* protects access to this device */
+@@ -141,8 +157,50 @@ struct tipc_virtio_dev {
+ 	struct mutex shared_handles_lock;
+ 	struct rb_root shared_handles;
+ 	char   cdev_name[MAX_DEV_NAME_LEN];
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++	struct tipc_counts counts;
++#endif
+ };
+ 
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++/* Cumulative per-device counters. Read twice for a quiescent sample. */
++static ssize_t keymint_ipc_counts_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	struct tipc_virtio_dev *vds = dev_to_virtio(dev)->priv;
++	const struct tipc_counts *c = &vds->counts;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	return sysfs_emit(buf, "connect=%u connect_done=%u connect_drop=%u "
++			  "data=%u data_done=%u data_drop=%u "
++			  "close=%u close_done=%u close_drop=%u "
++			  "queue_errors=%u rx=%u conn_rsp=%u connected=%u "
++			  "peer_close=%u data_rx=%u delivered=%u connect_timeout=%u\n",
++			  atomic_read(&c->queued[TIPC_TX_CONNECT]),
++			  atomic_read(&c->returned[TIPC_TX_CONNECT]),
++			  atomic_read(&c->dropped[TIPC_TX_CONNECT]),
++			  atomic_read(&c->queued[TIPC_TX_DATA]),
++			  atomic_read(&c->returned[TIPC_TX_DATA]),
++			  atomic_read(&c->dropped[TIPC_TX_DATA]),
++			  atomic_read(&c->queued[TIPC_TX_DISCONNECT]),
++			  atomic_read(&c->returned[TIPC_TX_DISCONNECT]),
++			  atomic_read(&c->dropped[TIPC_TX_DISCONNECT]),
++			  atomic_read(&c->queue_errors), atomic_read(&c->rx),
++			  atomic_read(&c->conn_rsp), atomic_read(&c->connected),
++			  atomic_read(&c->peer_close), atomic_read(&c->data_rx),
++			  atomic_read(&c->delivered), atomic_read(&c->connect_timeout));
++}
++static DEVICE_ATTR(keymint_ipc_counts, 0400, keymint_ipc_counts_show, NULL);
++
++static struct attribute *tipc_test_attrs[] = {
++	&dev_attr_keymint_ipc_counts.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(tipc_test);
++#endif
++
+ enum tipc_chan_state {
+ 	TIPC_DISCONNECTED = 0,
+ 	TIPC_CONNECTING,
+@@ -431,6 +489,10 @@ static int vds_queue_txbuf(struct tipc_virtio_dev *vds,
+ 	} else {
+ 		err = -ENODEV;
+ 	}
++	if (err)
++		tipc_count(vds, queue_errors);
++	else
++		tipc_count(vds, queued[mb->tx_kind]);
+ 	mutex_unlock(&vds->lock);
+ 
+ 	if (need_notify)
+@@ -750,6 +812,7 @@ int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
+ 	switch (chan->state) {
+ 	case TIPC_CONNECTED:
+ 		fill_msg_hdr(mb, chan->local, chan->remote);
++		tipc_mark_tx(mb, TIPC_TX_DATA);
+ 		err = vds_queue_txbuf(chan->vds, mb);
+ 		if (err) {
+ 			/* this should never happen */
+@@ -807,6 +870,7 @@ int tipc_chan_connect(struct tipc_chan *chan, const char *name)
+ 		strcpy(chan->srv_name, body->name);
+ 
+ 		fill_msg_hdr(txbuf, chan->local, TIPC_CTRL_ADDR);
++		tipc_mark_tx(txbuf, TIPC_TX_CONNECT);
+ 		err = vds_queue_txbuf(chan->vds, txbuf);
+ 		if (err) {
+ 			/* this should never happen */
+@@ -872,6 +936,7 @@ int tipc_chan_shutdown(struct tipc_chan *chan)
+ 		body->target = chan->remote;
+ 
+ 		fill_msg_hdr(txbuf, chan->local, TIPC_CTRL_ADDR);
++		tipc_mark_tx(txbuf, TIPC_TX_DISCONNECT);
+ 		err = vds_queue_txbuf(chan->vds, txbuf);
+ 		if (err) {
+ 			/* this should never happen */
+@@ -931,6 +996,7 @@ static int dn_wait_for_reply(struct tipc_dn_chan *dn, int timeout)
+ 	mutex_lock(&dn->lock);
+ 	if (!ret) {
+ 		/* no reply from remote */
++		tipc_count(dn->chan->vds, connect_timeout);
+ 		dn->state = TIPC_STALE;
+ 		ret = -ETIMEDOUT;
+ 	} else {
+@@ -965,6 +1031,7 @@ static struct tipc_msg_buf *dn_handle_msg(void *data,
+ 		if (newbuf) {
+ 			/* queue an old buffer and return a new one */
+ 			list_add_tail(&rxbuf->node, &dn->rx_msg_queue);
++			tipc_count(dn->chan->vds, delivered);
+ 			wake_up_interruptible(&dn->readq);
+ 		} else {
+ 			/*
+@@ -1540,12 +1607,14 @@ static void _handle_conn_rsp(struct tipc_virtio_dev *vds,
+ 		"%s: connection response: for addr 0x%x: status %d remote addr 0x%x\n",
+ 		__func__, rsp->target, rsp->status, rsp->remote);
+ 
++	tipc_count(vds, conn_rsp);
+ 	/* Lookup channel */
+ 	chan = vds_lookup_channel(vds, rsp->target);
+ 	if (chan) {
+ 		mutex_lock(&chan->lock);
+ 		if (chan->state == TIPC_CONNECTING) {
+ 			if (!rsp->status) {
++				tipc_count(vds, connected);
+ 				chan->state = TIPC_CONNECTED;
+ 				chan->remote = rsp->remote;
+ 				chan->max_msg_cnt = rsp->max_msg_cnt;
+@@ -1578,6 +1647,7 @@ static void _handle_disc_req(struct tipc_virtio_dev *vds,
+ 	dev_dbg(&vds->vdev->dev, "%s: disconnect request: for addr 0x%x\n",
+ 		__func__, req->target);
+ 
++	tipc_count(vds, peer_close);
+ 	chan = vds_lookup_channel(vds, req->target);
+ 	if (chan) {
+ 		mutex_lock(&chan->lock);
+@@ -1760,6 +1830,8 @@ static int _handle_rxbuf(struct tipc_virtio_dev *vds,
+ 		_handle_ctrl_msg(vds, msg->data, msg->len, msg->src);
+ 	} else {
+ 		struct tipc_chan *chan = NULL;
++
++		tipc_count(vds, data_rx);
+ 		/* Lookup channel */
+ 		chan = vds_lookup_channel(vds, msg->dst);
+ 		if (chan) {
+@@ -1791,6 +1863,7 @@ static void _rxvq_cb(struct virtqueue *rxvq)
+ 	struct tipc_virtio_dev *vds = rxvq->vdev->priv;
+ 
+ 	while ((mb = virtqueue_get_buf(rxvq, &len)) != NULL) {
++		tipc_count(vds, rx);
+ 		if (_handle_rxbuf(vds, mb, len))
+ 			break;
+ 		msg_cnt++;
+@@ -1811,8 +1884,12 @@ static void _txvq_cb(struct virtqueue *txvq)
+ 	/* detach all buffers */
+ 	mutex_lock(&vds->lock);
+ 	while ((mb = virtqueue_get_buf(txvq, &len)) != NULL) {
+-		if ((int)len < 0)
++		if ((int)len < 0) {
++			tipc_count(vds, dropped[mb->tx_kind]);
+ 			handle_dropped_mb(vds, mb);
++		} else {
++			tipc_count(vds, returned[mb->tx_kind]);
++		}
+ 		need_wakeup |= _put_txbuf_locked(vds, mb);
+ 	}
+ 	mutex_unlock(&vds->lock);
+@@ -1944,6 +2021,9 @@ static struct virtio_driver virtio_tipc_driver = {
+ 	.feature_table_size = ARRAY_SIZE(features),
+ 	.driver.name	= KBUILD_MODNAME,
+ 	.driver.owner	= THIS_MODULE,
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++	.driver.dev_groups = tipc_test_groups,
++#endif
+ 	.id_table	= tipc_virtio_id_table,
+ 	.probe		= tipc_virtio_probe,
+ 	.remove		= tipc_virtio_remove,
+diff --git a/include/linux/trusty/trusty_ipc.h b/include/linux/trusty/trusty_ipc.h
+index 1fe74757f4143b0b27141ef620614954b94b5cd9..cc41b2d5db7847ff005ff1d6094687896c3a9401 100644
+--- a/include/linux/trusty/trusty_ipc.h
++++ b/include/linux/trusty/trusty_ipc.h
+@@ -22,6 +22,15 @@ struct tipc_msg_buf {
+ 	size_t rpos;
+ 	size_t shm_cnt;
+ 	struct list_head node;
++#ifdef CONFIG_SHIBA_KEYMINT_TEST
++	/* Local descriptor metadata, never part of the shared message. */
++	enum {
++		TIPC_TX_CONNECT,
++		TIPC_TX_DATA,
++		TIPC_TX_DISCONNECT,
++		TIPC_TX_KINDS,
++	} tx_kind;
++#endif
+ };
+ 
+ enum tipc_chan_event {
