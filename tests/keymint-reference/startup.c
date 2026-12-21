@@ -268,11 +268,11 @@ static void probe_counts(void)
 	}
 	/* Eleven probes, for example, cannot identify a unique capacity. */
 	assert(histogram[1] == 1 && !histogram[2] && histogram[3] == 1);
-	assert(histogram[11] == 34);
+	assert(histogram[4] == 1 && histogram[11] == 34);
 	puts("Trusty storage size search passed all 65536 nonempty capacities");
 }
 
-static void discover_size(unsigned capacity)
+static void discover_size(unsigned capacity, unsigned probes, unsigned misses)
 {
 	struct block_device_tipc ctx = {};
 	struct storage_tipc_service service = {};
@@ -282,21 +282,16 @@ static void discover_size(unsigned capacity)
 	observed = (struct ro_counts){};
 	int ret = block_device_tipc_init(&ctx, 1, NULL, NULL, 0);
 	assert(!observed.counter && !observed.data);
+	assert(run.size_probes == probes && run.size_misses == misses);
 	if (!capacity) {
 		/* The bounded proxy rejects the first size probe. This is a
 		 * transport error, not an RPMB address result.
 		 */
-		assert(run.size_probes == 1 && observed.refused == 1 && !observed.absent);
+		assert(observed.refused == 1 && !observed.absent);
 		assert(ret < 0 && !ctx.tr_state_rpmb.active && !ctx.dev_rpmb.dev.rpmb);
 		return;
 	}
 	assert(!observed.refused && observed.absent == 1);
-	if (capacity == UINT16_MAX + 1u)
-		assert(run.size_probes == 1 && !run.size_misses);
-	else {
-		assert(capacity == 128);
-		assert(run.size_probes == 11 && run.size_misses == 10);
-	}
 	if (USE_EARLY_TDP) {
 		assert(ret < 0 && !ctx.tr_state_rpmb.active);
 	} else {
@@ -337,9 +332,11 @@ int main(void)
 		missing_nsp();
 		if (!USE_EARLY_TDP)
 			probe_counts();
-		discover_size(0);
-		discover_size(MODEL_RPMB_BLOCKS);
-		discover_size(UINT16_MAX + 1u);
+		discover_size(0, 1, 0);
+		discover_size(MODEL_RPMB_BLOCKS, 11, 10);
+		discover_size(16384, 4, 3);
+		discover_size(32768, 3, 2);
+		discover_size(UINT16_MAX + 1u, 1, 0);
 	}
 	check(READ_ONLY, false, NO_FAULT);
 	check(READ_ONLY, false, OVERSIZE);

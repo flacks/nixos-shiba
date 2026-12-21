@@ -1177,14 +1177,22 @@ starts with a one-block read at 65,535. The bounded host proxy refuses
 this request and startup stops. A transport refusal has different
 semantics from a device reporting an out-of-range address.
 
-Two controls supply synthetic read statuses directly to the reference
-search. A 128-block model took 11 probes, including ten address misses.
-A 65,536-block model took one successful probe. With both dedicated
-filesystems enabled and no Android backing files, either control reached
-TP registration if TDP could wait. Both stopped at `persist/0` when TDP
-was mandatory early. These controls give no measurement of the Pixel's
-capacity. Preserve the distinction between transport and device errors
-in any future implementation. The NixOS UFS and IPC policies are unchanged.
+Four controls supply synthetic read statuses directly to the reference
+search.
+
+| Model capacity in 256-byte blocks | Probes | Address misses |
+| ---: | ---: | ---: |
+| 128 | 11 | 10 |
+| 16,384 | 4 | 3 |
+| 32,768 | 3 | 2 |
+| 65,536 | 1 | 0 |
+
+With both dedicated filesystems enabled and no Android backing files,
+all four reached TP registration if TDP could wait. All four stopped at
+`persist/0` when TDP was mandatory early. These controls give no measurement
+of the Pixel's capacity. Preserve the distinction between transport and
+device errors in any future implementation. The NixOS UFS and IPC policies
+are unchanged.
 
 The [mount test](../tests/keymint-reference/mount.c) runs
 [`fs_init_from_super`](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/super.c#704)
@@ -1391,6 +1399,37 @@ one probe. Every smaller capacity takes at least three probes, and
 34 different capacities take 11. These counts exclude the counter read,
 filesystem reads and retries. They apply only to a complete search
 using that algorithm.
+
+On the third observed USB boot of `2026121001` on A, the observer armed
+at 1.26 s, split at 8.84 s and stopped at 62.50 s. UART captured both
+complete reports before profile unlock. Neither window had an incomplete
+group.
+
+| Window | Group | 512 bytes | 1,024 bytes | Larger |
+| --- | --- | ---: | ---: | ---: |
+| Before data | Single | 3 | 7 | 0 |
+| Before data | Paired | 0 | 0 | 0 |
+| Before data | Discarded after first OUT reset, one successful OUT | 1 | 0 | 0 |
+| After data | Single | 0 | 8 | 0 |
+| After data | Paired | 3 | 0 | 0 |
+
+The only error was the initial reset unit attention. The ten clean
+early singles exclude the discarded suffix. All three paired groups
+ended in one frame, consistent with a reliable-write result request.
+The early window still fails the clean-window rule.
+
+Even counting the discarded suffix, the four early one-frame
+completions cannot cover the 11 probes in the 128-block example.
+The 16,384-block control would use all four. If the window includes
+one counter read and a complete zero-hint search, at most three
+completions remain for probes. The sweep leaves
+two possibilities under those assumptions. A 32,768-block model takes
+three probes and a 65,536-block model takes one. The latter leaves two
+other one-frame completions to explain. The
+[startup path](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/rpmb_key.c#134)
+can also issue a one-block read, and other clients share the LUN.
+The trace leaves the physical capacity unresolved. The NixOS RPMB
+policy remains unchanged.
 
 #### Trusty log counters
 
