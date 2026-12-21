@@ -82,6 +82,7 @@ static_assert(sizeof(struct utp_upiu_rsp) == 52);
 
 struct outcome {
 	int result;
+	u8 code;
 	unsigned int sense_len;
 	u8 sense[UFS_SENSE_SIZE];
 };
@@ -186,6 +187,7 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	rsp->header.transaction_code = UPIU_TRANSACTION_RESPONSE;
 	rsp->header.lun = UFS_UPIU_RPMB_WLUN;
 	rsp->header.task_tag = f->token.tag;
+	rsp->header.response = source->code;
 	rsp->header.status = source->result;
 	rsp->header.data_segment_length = htobe16(segment);
 	rsp->sr.sense_data_len = htobe16(source->sense_len);
@@ -202,7 +204,7 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	case BAD_EXPECTED_TAG: status->tag += 256; break;
 	case BAD_SET: rsp->header.command_set_type = 1; break;
 	case BAD_EHS: rsp->header.ehs_length = 1; break;
-	case BAD_CODE: rsp->header.response = 1; break;
+	case BAD_CODE: rsp->header.response = 2; break;
 	case BAD_STATUS: rsp->header.status ^= 1; break;
 	case UNDERFLOW: rsp->header.flags = UPIU_RSP_FLAG_UNDERFLOW; break;
 	case OVERFLOW: rsp->header.flags = UPIU_RSP_FLAG_OVERFLOW; break;
@@ -373,7 +375,7 @@ static void exchange(struct fixture *f, ssize_t expected)
 }
 
 static const struct outcome fixed_reset = {
-	.result = 2, .sense_len = 18,
+	.result = 2, .code = 1, .sense_len = 18,
 	.sense = { 0x70, [2] = 6, [7] = 10, [12] = 0x29 },
 };
 
@@ -535,6 +537,8 @@ static void check_reset(const struct rpmb_frame *wire)
 	NO_RETRY(ready_rc[0], 1);
 	NO_RETRY(ready[0].result, 0);
 	NO_RETRY(ready[0].result, 0x10002);
+	NO_RETRY(ready[0].code, 2);
+	NO_RETRY(ready[0].code, 0xff);
 	NO_RETRY(ready[0].sense[0], 0x71);
 	NO_RETRY(ready[0].sense[0], 0x73);
 	NO_RETRY(ready[0].sense[2], 7);
@@ -545,6 +549,38 @@ static void check_reset(const struct rpmb_frame *wire)
 	for (unsigned len = 0; len < fixed_reset.sense_len; len++)
 		NO_RETRY(ready[0].sense_len, len);
 #undef NO_RETRY
+
+	/* The measured code 1 is specific to a fixed-format startup notice.
+	 * No success or data completion, even with a full transfer, can use it.
+	 */
+	init(&f, wire);
+	f.ready[0] = descriptor;
+	f.ready[0].code = 1;
+	refused_before_out(&f, 1);
+	init(&f, wire);
+	f.ready[0] = fixed_reset;
+	f.ready[0].sense_len = 14;
+	f.ready[0].sense[7] = 6;
+	refused_before_out(&f, 1);
+	init(&f, wire);
+	f.ready[0] = fixed_reset;
+	f.ready[0].code = 0;
+	exchange(&f, f.received);
+	assert(f.checks == 2);
+	finish(&f);
+	init(&f, wire);
+	f.ready[0].code = 1;
+	refused_before_out(&f, 1);
+	init(&f, wire);
+	f.ready[0] = fixed_reset;
+	f.ready[1].code = 1;
+	refused_before_out(&f, 2);
+	init(&f, wire);
+	f.out.code = 1;
+	retired(&f, -EIO, 0);
+	init(&f, wire);
+	f.in.code = 1;
+	retired(&f, -EIO, 1);
 }
 
 static void check_lifetime(const struct rpmb_frame *wire)

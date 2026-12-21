@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`4a21ee4c75f1e21d909caa804b632a96b6d48293`. Verify the v4, maintenance,
+`2026ec4dfd7830da88929271c87671896e7681dc`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -1450,8 +1450,11 @@ response fields on a capacity miss remain unknown.
 The handheld kernel's `ufshcd_transfer_rsp_status()` can omit a nonzero
 residual when UFS reports overflow. The reader checks both the SCSI
 result and the original UFS response. It requires a successful controller
-status, matching LUN and task tag, a zero UFS response code, matching
-SCSI status, clear transfer flags and zero residuals. The simulated
+status, matching LUN and task tag, matching SCSI status, clear transfer
+flags and zero residuals. All successful commands and all frame
+transfers require a zero UFS response code. The first no-data check
+also accepts UFS code 1 with the observed 18-byte fixed-format reset
+notice. That result only permits a second no-data check. The simulated
 transport also supplies a count of valid response bytes independent of
 the header. It must equal 32 plus the data segment length. A good
 completion has no segment. A reset notice requires a two-byte sense
@@ -1752,6 +1755,24 @@ kernel notes and configuration matched the USB image. The slot flags and
 both post-boot reads of the 36 ranges matched the previous boot. This run
 exercised ordinary completion on the phone. Only the host tests injected
 resets or competing commands.
+
+The next USB boot captured both controller response headers before
+the SCSI layer released the commands. The LUN and tag matched on both
+responses. Both had controller status zero, transaction type `0x21`,
+clear flags and zero residuals.
+
+| No-data request | UFS response code | SCSI status | Segment bytes | Sense bytes |
+| --- | --- | --- | --- | --- |
+| First | 1 | CHECK CONDITION, `70/06/29/00` | 20 | 18 |
+| Second | 0 | GOOD | 0 | 0 |
+
+The original model rejected the first response because it required
+code zero even for the initial reset notice. The revised fixture
+replays the observed sequence and separately tests code 1 on clean
+commands, descriptor sense, shorter fixed sense and both frame phases.
+Those cases retire the port. UART and the live kernel agreed on all
+nine records. The slot flags and two reads of all 36 boot ranges still
+matched the prior boot after SSH unlock.
 
 This establishes that the readiness check can receive the startup
 notice on this handset. It does not establish that a subsequent

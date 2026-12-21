@@ -38,16 +38,19 @@ def upiu_outcome(log):
     for start in (0, 4):
         raw, scsi, end = (fields for _, fields in entries[start + 1:start + 4])
         match = re.fullmatch(
-            rb"ocs=0 type=21 lun=1 tag=1 set=0 ehs=0 code=0 status=([02]) "
+            rb"ocs=0 type=21 lun=1 tag=1 set=0 ehs=0 code=([01]) status=([02]) "
             rb"flags=0 resid=0 segment=([0-9]{1,5}) sense=([0-9]{1,5})", raw)
-        if not match or scsi != b"completion result=" + match[1]:
+        if not match or scsi != b"completion result=" + match[2]:
             return "inconclusive"
-        segment, sense = int(match[2]), int(match[3])
-        if match[1] == b"0":
-            if segment or sense:
+        code, status, segment, sense = map(int, match.groups())
+        if not status:
+            if code or segment or sense:
                 return "inconclusive"
         else:
-            minimum = 14 if b"sense=70/" in end else 8
+            fixed = b"sense=70/" in end
+            if code and (start or not fixed or sense != 18):
+                return "inconclusive"
+            minimum = 14 if fixed else 8
             if not minimum <= sense <= 18 or segment != 2 + sense:
                 return "inconclusive"
     return result
@@ -60,6 +63,8 @@ def test_upiu(log):
         for field in record.split()[1:]:
             name, value = field.split(b"=")
             wrong = name + b"=" + (b"1" if value == b"0" else b"0")
+            if field == b"code=1":
+                wrong = b"code=2"
             changed = record.replace(field, wrong, 1)
             assert upiu_outcome(log.replace(record, changed, 1)) == "inconclusive", field
 
@@ -135,6 +140,11 @@ def main(kernel):
             assert upiu_outcome(log) == expected.get(case, "inconclusive"), case
             if case in expected:
                 test_upiu(log)
+            if case == 1:
+                assert b"code=1 status=2 flags=0 resid=0 segment=20 sense=18" in log
+                assert upiu_outcome(log.replace(b"code=1", b"code=0")) == expected[case]
+                shorter = log.replace(b"segment=20 sense=18", b"segment=16 sense=14")
+                assert upiu_outcome(shorter) == "inconclusive"
         print(f"Shiba readiness passed {count} cases and 100 concurrent claim/reset trials")
 
 

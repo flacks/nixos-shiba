@@ -146,6 +146,7 @@ static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 			.transaction_code = UPIU_TRANSACTION_RESPONSE,
 			.lun = UFS_UPIU_RPMB_WLUN,
 			.task_tag = task_tag,
+			.response = len == 18,
 			.status = cmd->result,
 			.data_segment_length = htobe16(len ? 2 + len : 0),
 		},
