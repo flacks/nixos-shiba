@@ -29,7 +29,7 @@ def record(data):
     return len(data), hashlib.sha256(data).hexdigest()
 
 
-def firmware(bundle, radio):
+def bootloader_ranges(bundle):
     if (bundle[:4] != b"FBPK" or struct.unpack_from("<III", bundle, 4) != (2, 112, 104)
             or struct.unpack_from("<II", bundle, 104) != (17, len(bundle))):
         raise ValueError("Unexpected bootloader FBPK layout")
@@ -41,9 +41,14 @@ def firmware(bundle, radio):
             if (name in out or start < 112 + 17 * 104 or not length
                     or start + length > len(bundle)):
                 raise ValueError("Invalid firmware extent")
-            out[name] = record(bundle[start:start + length])
+            out[name] = slice(start, start + length)
     if set(out) != FIRMWARE:
         raise ValueError("Incomplete bootloader bundle")
+    return out
+
+
+def firmware(bundle, radio):
+    out = {name: record(bundle[span]) for name, span in bootloader_ranges(bundle).items()}
     if (radio[:8] != b"FBPK\x01\x00\x00\x00" or struct.unpack_from("<II", radio, 76) != (1, len(radio))
             or radio[88:124].rstrip(b"\0") != b"modem"
             or struct.unpack_from("<I", radio, 124)[0] != len(radio) - 140):

@@ -988,7 +988,8 @@ The [Trusty secret manager](https://android.googlesource.com/trusty/app/keymint/
 requests a storage session with waiting enabled for creation and lookup.
 Its [build configuration](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/lib.rs#59)
 selects tamper-proof storage by default or tamper-detect persistent storage
-with `ss_use_tdp`. The Pixel's choice is unconfirmed.
+with `ss_use_tdp`. The [Shiba factory images](#shiba-storage-port-evidence)
+point to the tamper-proof port.
 [Trusty storage](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/proxy.c#179)
 sets up client ports on proxy connection. The TEE [dispatcher](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/ipc_manager_tee.rs#121)
 processes [requests synchronously](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/ipc_manager_common.rs#116).
@@ -1022,6 +1023,47 @@ a third successful query and a two-second wait. UART received both markers
 with no intervening line. This verifies the serial path through the query,
 but gives no evidence that successful requests normally produce a secure OS
 log. Silence alone cannot distinguish a storage wait from other causes.
+
+#### Shiba storage port evidence
+
+The [offline checker](../tools/shiba-trusty-layout.py) uses a previously
+audited factory ZIP and a saved capture from `tools/shiba-slot-read.sh`.
+Keep both inputs outside the repository. No connected device is needed.
+
+```sh
+python3 -B tools/shiba-trusty-layout.py \
+    "$private/shiba-install-2026121001.zip" "$private/slots-1.txt"
+```
+
+The checker verifies the whole ZIP digest, locates the `tzsw` payload in
+the bootloader bundle and requires its length and digest to match both
+saved slot records. This check covers only `tzsw`. Use the full slot
+checker for boot decisions. The tool examines read-only ELF load segments
+in memory and prints counts and flags for known labels. It saves no
+firmware, data strings or addresses.
+
+The three ZIPs (`2026120601`, `2026121001`, `2026121601`) all matched
+the same `tzsw` bytes on both slots. They provide one firmware sample.
+Among 17 AArch64 applications, one contained both KeyMint source labels
+`secure_deletion_secret_manager.rs` and `ipc_manager_common.rs`. Its
+read-only data contained exactly one storage client name,
+`com.android.trusty.storage.client.tp`. Other applications contained
+`tdp`, making the per-application check important.
+
+The reference [secret manager](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/secure_deletion_secret_manager.rs#33)
+passes `SS_PORT` to [Session::new](https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea/lib/storage/rust/src/lib.rs#185).
+The [port names](https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea/interface/storage/include/interface/storage/storage.h#41)
+identify `tp` as tamper-proof storage. This is strong evidence for TP in
+Shiba's KeyMint build. Static labels cannot establish which calls ran.
+
+A separate application contained the storage proxy and mount labels,
+with `init_rpmb_fs`, `init_ns_fs`, `init_tdp_fs` and `init_nsp_fs`.
+In the reference service these last two functions correspond to
+[dedicated persistent filesystems](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#675).
+The labels do not resolve whether the service requires TDP at startup.
+The first proxy has no direct file mapping and the
+[persistent links and restart](https://android.googlesource.com/device/google/zuma/+/ed3585cd0d6b98a63034833ad7fac992b41e7bd9/conf/init.persist.rc#35)
+depend on Android storage. The observed boot order favors deferred TDP.
 
 #### Early storage test on the host
 
@@ -1059,13 +1101,12 @@ tamper-detect storage.
 | Separate, initialized after Android storage | Only TP |
 | Separate, required early | TP and TDP if the persistent backing opens. Otherwise startup fails |
 
-All three layouts failed when the simulated TP mount failed. A working
-RPMB service and an absent directory might be enough for early KeyMint.
-The installed Trusty build options, other clients and actual write
-requirements remain unknown. A useful first check is whether the device
-sees a reliable-write sequence before Android mounts its data partition.
-An outbound UFS command alone cannot distinguish a read request from a
-write.
+All three layouts failed when the simulated TP mount failed. Both
+separate TDP layouts also ran with a dedicated nonsecure persistent
+filesystem (NSP). When Android storage was missing, enabling NSP made
+no difference to early TP availability. With Android storage and TDP
+available, failure to open the required NSP file stopped startup and
+tore down all three mounted filesystems.
 
 Use a separate directory for the public AOSP sources. The test checks
 the three downloaded file digests and reads the pinned commit directly.
@@ -1087,7 +1128,7 @@ python3 -B tests/keymint-reference/storage.py "$storage"
 Set `SHIBA_AOSP_STORAGE` to `$storage` to include the test in
 `tests/handheld.sh`. The tests exercise the reference file handlers on
 a disposable regular file, UFS command sequencing against a memory-only
-sink, and 60 combinations of backing-file state, persistent storage
+sink, and 100 combinations of backing-file state, persistent storage
 availability, TP mount result and layout. They use simulated transport.
 None opens Trusty or a block device.
 
@@ -1123,9 +1164,27 @@ TP and TDP have the meanings in the table above.
 | Dedicated TDP initialized after Android storage | TP available, TDP absent |
 | Dedicated TDP required early | Startup stopped at the missing persistent file |
 
-In all three layouts, a configured size beyond the model's capacity or a
+In all five builds, a configured size beyond the model's capacity or a
 required write injected during TP mount stopped startup before client
-registration. The layout on the Pixel is still unknown.
+registration.
+
+**Automatic capacity detection is a separate startup requirement.**
+The storage application contained the general size diagnostic and
+lacked the static-size diagnostic. This is consistent with the
+[automatic size branch](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#460).
+The [reference search](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#188)
+starts with a one-block read at 65,535. The bounded host proxy refuses
+this request and startup stops. A transport refusal has different
+semantics from a device reporting an out-of-range address.
+
+Two controls supply synthetic read statuses directly to the reference
+search. A 128-block model took 11 probes, including ten address misses.
+A 65,536-block model took one successful probe. With both dedicated
+filesystems enabled and no Android backing files, either control reached
+TP registration if TDP could wait. Both stopped at `persist/0` when TDP
+was mandatory early. These controls give no measurement of the Pixel's
+capacity. Preserve the distinction between transport and device errors
+in any future implementation. The NixOS UFS and IPC policies are unchanged.
 
 The [mount test](../tests/keymint-reference/mount.c) runs
 [`fs_init_from_super`](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/super.c#704)

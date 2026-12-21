@@ -183,10 +183,11 @@ def headers(tmp, inputs):
         + section(block, "struct rpmb_span {", "uint16_t rpmb_start;\n};")
         + section(block, "enum ns_init_result {", "\n};")
         + section(source(inputs, "fs.h"), "#define FS_INIT_FLAGS_NONE ",
-                  "#define FS_INIT_FLAGS_ALTERNATE_DATA (1U << 2)")
+                  "#define FS_INIT_FLAGS_ALLOW_TAMPERING (1U << 3)")
     )
     (tmp / "declarations.h").write_text(declarations)
     initialization = [
+        "static int rpmb_check(", "static uint32_t rpmb_search_size(",
         "static int set_storage_size(", "static bool block_device_tipc_has_ns(",
         "static int init_rpmb_fs(", "static void destroy_rpmb_fs(",
         "static int block_device_ns_open_file(", "static int block_device_ns_open_file_with_alternate(",
@@ -195,12 +196,15 @@ def headers(tmp, inputs):
     dispatch = [
         "static void block_device_ns_disconnect(", "static int init_ns_backed_filesystems(",
         "static uint16_t rpmb_span_end(", "static void calculate_rpmb_spans(",
-        "int block_device_tipc_init(", "struct fs* block_device_tipc_get_fs(",
+        "int block_device_tipc_init(", "void block_device_tipc_destroy(",
+        "struct fs* block_device_tipc_get_fs(",
     ]
     (tmp / "reference.h").write_text(
         functions(block, *initialization)
         + "#if HAS_FS_TDP\n" + section(block, "static int init_tdp_fs(")
         + section(block, "static void destroy_tdp_fs(") + "#endif\n"
+        + "#if HAS_FS_NSP\n" + section(block, "static int init_nsp_fs(")
+        + section(block, "static void destroy_nsp_fs(") + "#endif\n"
         + functions(block, *dispatch)
         + section(ports, "static int client_port_context_init(")
         + section(ports, "static void client_port_context_destroy(")
@@ -219,8 +223,8 @@ if __name__ == "__main__":
         mount_header(tmp, inputs)
         headers(tmp, inputs)
         here = Path(__file__).parent
-        for dedicated, early in [(0, 0), (1, 0), (1, 1)]:
+        for dedicated, early, nsp in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1)]:
             run(tmp, "startup.c", here / "readonly.c", here / "readonly-test.c", here / "mount.c",
-                f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}")
+                f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}")
         if host := os.environ.get("SHIBA_TRUSTY_STORAGE_HOST"):
             transactions(tmp, inputs, Path(host))

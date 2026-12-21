@@ -8,10 +8,12 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 check = runpy.run_path(str(ROOT / "tools/shiba-slot-check.py"))
 proof = runpy.run_path(str(ROOT / "tools/shiba-slot-proof.py"))
+layout = runpy.run_path(str(ROOT / "tools/shiba-trusty-layout.py"))
 idle = check["IDLE"]
 
 
@@ -151,14 +153,20 @@ class Slots(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check["compare"](lines, baseline, update)
 
-    def test_firmware(self):
+    @staticmethod
+    def bundle(tzsw=b"\x09"):
         start = 112 + 17 * 104
-        bundle = bytearray(start + 10)
+        bundle = bytearray(start + 9 + len(tzsw))
         struct.pack_into("<4sIII", bundle, 0, b"FBPK", 2, 112, 104)
         struct.pack_into("<II", bundle, 104, 17, len(bundle))
         for i, name in enumerate(sorted(check["FIRMWARE"])):
-            struct.pack_into("<76sQQ", bundle, 116 + 104 * i, name.encode(), start + i, 1)
-            bundle[start + i] = i
+            value = tzsw if name == "tzsw" else bytes([i])
+            struct.pack_into("<76sQQ", bundle, 116 + 104 * i, name.encode(), start + i, len(value))
+            bundle[start + i:start + i + len(value)] = value
+        return bundle
+
+    def test_firmware(self):
+        bundle = self.bundle()
         radio = bytearray(141)
         struct.pack_into("<4sI", radio, 0, b"FBPK", 1)
         struct.pack_into("<II4x36sI", radio, 76, 1, len(radio), b"modem", 1)
@@ -170,6 +178,73 @@ class Slots(unittest.TestCase):
         struct.pack_into("<Q", bundle, 112 + 80, len(bundle))
         with self.assertRaises(ValueError):
             check["firmware"](bundle, radio)
+
+
+def app(data, other=b""):
+    """Synthetic ELF with three load segments and optional labels outside read-only data."""
+    start = 64 + 3 * 56
+    buf = bytearray(start)
+    struct.pack_into("<16sHHIQQQIHHHHHH", buf, 0, b"\x7fELF\2\1\1", 3, 183, 1,
+                     0, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+    pos = 0
+    for i, (flags, size) in enumerate(((4, start + len(data)), (5, 1), (6, len(other)))):
+        struct.pack_into("<II6Q", buf, 64 + 56 * i, 1, flags, pos, 0, 0, size, size, 1)
+        pos += size
+    return bytes(buf) + data + b"\0" + other
+
+
+class TrustyLayout(unittest.TestCase):
+    km = b"keymint/secure_deletion_secret_manager.rs\0keymint/ipc_manager_common.rs\0"
+    storage = b"com.android.trusty.storage.proxy\0fs_init_from_super\0init_rpmb_fs\0init_tdp_fs\0"
+    tp = b"com.android.trusty.storage.client.tp\0"
+    tdp = b"com.android.trusty.storage.client.tdp\0"
+
+    def test_scope(self):
+        image = app(self.tdp) + app(self.km + self.tp, self.tdp) + app(self.storage + self.tdp)
+        report = layout["inspect_layout"](image)
+        self.assertEqual(report["apps"], 3)
+        self.assertEqual(report["keymint_port_literals"],
+                         dict(tp=1, td=0, tdp=0, tdea=0, nsp=0))
+        self.assertEqual(report["storage_init_labels"],
+                         dict(rpmb=True, ns=False, tdp=True, nsp=False))
+        both = layout["inspect_layout"](app(self.km + self.tp + self.tdp) + app(self.storage))
+        self.assertEqual(both["keymint_port_literals"]["tdp"], 1)
+
+    def test_ambiguous_or_incomplete(self):
+        km, storage = app(self.km + self.tp), app(self.storage)
+        for image in (km, storage, km + km + storage, km + storage * 2,
+                      app(self.storage + self.km + self.tp), app(self.km, self.tp) + storage,
+                      app(self.km + self.tp[:-1]) + storage, km + storage[:-1],
+                      km + storage + layout["ELF"], app(km) + storage):
+            with self.assertRaises(ValueError):
+                layout["inspect_layout"](image)
+
+    def test_offline_capture(self):
+        image = app(self.km + self.tp) + app(self.storage)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.zip"
+            capture = Path(tmp) / "slots"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("shiba-install-test/bootloader-test.img", Slots.bundle(image))
+            inspect = layout["inspect_archive"]
+            with self.assertRaisesRegex(ValueError, "Unrecognized"):
+                inspect(path, capture)
+            with path.open("rb") as source:
+                pin = check["digest"](source)
+            length, sha = check["record"](image)
+            a, b = [f"tzsw_{suffix} {length} {sha}" for suffix in "ab"]
+            pins = layout["slots"]["RELEASES"]
+            pins["fixture"] = ("test", pin)
+            self.addCleanup(pins.pop, "fixture")
+            names = (set(check["BOOT"]) | check["FIRMWARE"] | {"modem"}) - {"tzsw"}
+            other = [f"{name}_{side} 1 {sha}" for name in names for side in "ab"]
+            for pair in ([a, a], [a, b[:-1]], [a, b]):
+                capture.write_text("\n".join([idle, *pair, *other, idle]))
+                if pair == [a, b]:
+                    self.assertEqual(inspect(path, capture)["factory"], "test")
+                else:
+                    with self.assertRaisesRegex(ValueError, "tzsw|capture"):
+                        inspect(path, capture)
 
 
 if __name__ == "__main__":

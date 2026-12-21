@@ -93,10 +93,11 @@ static const struct super_block clean = {
 	.opt_flags = SUPER_BLOCK_OPT_FLAGS_HAS_FLAGS3 | SUPER_BLOCK_OPT_FLAGS_HAS_CHECKPOINT,
 };
 
-static struct fs mount_case(const struct super_block *super, uint32_t flags, bool failed_probe)
+static struct fs mount_case(const struct block_device *dev, const struct super_block *super,
+			    uint32_t flags, bool failed_probe)
 {
-	struct fs fs = { .dev = &device, .block_num_size = device.block_num_size,
-			 .mac_size = device.mac_size, .probe_failure = failed_probe };
+	struct fs fs = { .dev = dev, .block_num_size = dev->block_num_size,
+			 .mac_size = dev->mac_size, .probe_failure = failed_probe };
 
 	/* The fixture models the primary metadata roots only. */
 	assert(!(flags & FS_INIT_FLAGS_ALTERNATE_DATA));
@@ -105,10 +106,13 @@ static struct fs mount_case(const struct super_block *super, uint32_t flags, boo
 	return fs;
 }
 
-int ro_clean_mount(uint32_t flags)
+int ro_clean_mount(uint32_t flags, unsigned blocks)
 {
-	assert(flags == FS_INIT_FLAGS_NONE);
-	struct fs fs = mount_case(&clean, flags, false);
+	assert(flags == FS_INIT_FLAGS_NONE && blocks > 3);
+	struct block_device partition = device;
+	struct super_block super = clean;
+	partition.block_count = super.block_count = blocks;
+	struct fs fs = mount_case(&partition, &super, flags, false);
 
 	assert(fs.probes == 2 && fs.roots == 1 && !fs.empty);
 	assert(fs.readable && fs.writable);
@@ -117,7 +121,7 @@ int ro_clean_mount(uint32_t flags)
 
 static void staged(uint32_t flags, bool failed_probe, enum pending expected)
 {
-	struct fs fs = mount_case(&clean, flags, failed_probe);
+	struct fs fs = mount_case(&device, &clean, flags, failed_probe);
 
 	assert(fs.initial_super_block_tr == expected && fs.writable);
 	/* A separate synthetic write at the proxy must still be refused. */
@@ -126,13 +130,13 @@ static void staged(uint32_t flags, bool failed_probe, enum pending expected)
 
 void ro_test_mounts(void)
 {
-	assert(!ro_clean_mount(FS_INIT_FLAGS_NONE));
-	struct fs fs = mount_case(NULL, FS_INIT_FLAGS_NONE, false);
+	assert(!ro_clean_mount(FS_INIT_FLAGS_NONE, MODEL_BLOCKS));
+	struct fs fs = mount_case(&device, NULL, FS_INIT_FLAGS_NONE, false);
 	assert(fs.empty == 1 && !fs.roots && fs.writable && !fs.initial_super_block_tr);
 
 	struct super_block larger = clean;
 	larger.block_count++;
-	fs = mount_case(&larger, FS_INIT_FLAGS_NONE, false);
+	fs = mount_case(&device, &larger, FS_INIT_FLAGS_NONE, false);
 	assert(fs.readable && !fs.writable && !fs.initial_super_block_tr);
 
 	staged(FS_INIT_FLAGS_DO_CLEAR, false, INITIAL);

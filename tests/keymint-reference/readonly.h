@@ -28,7 +28,7 @@ int ro_read_blocks(uint16_t block, unsigned count);
 int ro_probe(uint16_t block);
 int ro_write_blocks(uint16_t block, unsigned count, bool commit);
 int ro_require_write(void);
-int ro_clean_mount(uint32_t flags);
+int ro_clean_mount(uint32_t flags, unsigned blocks);
 void ro_test_mounts(void);
 void ro_test(void);
 

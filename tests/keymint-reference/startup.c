@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model early mounts and record port registration. No devices, keys or live IPC. */
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,9 +11,10 @@
 #include "readonly.h"
 
 #define HAS_RPMB 1
-#define HAS_FS_NSP 0
+#define RPMB_BUF_SIZE sizeof(((struct rpmb_packet *)0)->data)
+#define SS_DBG_IO(...) ((void)0)
 #define BLOCK_SIZE_RPMB_BLOCKS RPMB_PER_BLOCK
-#define BLOCK_COUNT_RPMB (MODEL_BLOCKS + (run.fault == OVERSIZE))
+#define BLOCK_COUNT_RPMB (run.discover ? 0 : MODEL_BLOCKS + (run.fault == OVERSIZE))
 #define BLOCK_COUNT_MAIN 64
 #define INVALID_IPC_HANDLE (-1)
 #define NO_ERROR 0
@@ -24,6 +26,7 @@ typedef int hwkey_session_t;
 typedef uint64_t data_block_t;
 struct key;
 struct rpmb_key;
+struct rpmb_state;
 
 struct block_device {
 	unsigned block_size, block_count;
@@ -38,9 +41,10 @@ struct block_device_rpmb { struct block_device dev; };
 struct fs { bool active; };
 struct block_device_tipc {
 	int ipc_handle;
-	struct block_device_ns dev_ns, dev_ns_tdp;
+	struct rpmb_state *rpmb_state;
+	struct block_device_ns dev_ns, dev_ns_tdp, dev_ns_nsp;
 	struct block_device_rpmb dev_rpmb, dev_ns_rpmb, dev_ns_tdp_rpmb;
-	struct fs tr_state_rpmb, tr_state_ns, tr_state_ns_tdp;
+	struct fs tr_state_rpmb, tr_state_ns, tr_state_ns_tdp, tr_state_ns_nsp;
 };
 
 enum storage_filesystem_type {
@@ -60,8 +64,9 @@ enum tp_fault { NO_FAULT, MOUNT_FAILURE, OVERSIZE, REQUIRE_WRITE };
 static struct {
 	enum backing backing;
 	enum tp_fault fault;
-	bool persist;
-	unsigned opens, probes, td_flags, td_mounts, persist_opens;
+	bool persist, missing_nsp, discover;
+	unsigned opens, probes, td_flags, td_mounts, persist_opens, nsp_opens;
+	unsigned capacity, size_probes, size_misses;
 } run;
 
 /* Only the read-only case sends the size probe through the host service.
@@ -69,13 +74,33 @@ static struct {
  */
 #define rpmb_init(...) 0
 #define rpmb_key_init(...) 0
-#define rpmb_check(state, block) (run.backing == READ_ONLY ? ro_probe(block) : 0)
-#define rpmb_search_size(...) BLOCK_COUNT_RPMB
 #define rpmb_uninit(...) ((void)0)
 #define block_cache_dev_destroy(...) ((void)0)
-#define block_device_tipc_init_dev_rpmb(d, ...) ((d)->dev.rpmb = true)
+#define block_device_tipc_init_dev_rpmb(d, state, base, count, user) do { \
+	(d)->dev.rpmb = true; (d)->dev.block_count = (count); \
+} while (0)
 #define ns_close_file(...) ((void)0)
 #define fs_destroy(fs) ((fs)->active = false)
+#define FS_CHECK_NO_ERROR 0
+#define fs_check(fs) FS_CHECK_NO_ERROR
+
+/* The size search consumes a status only. For the device-size controls
+ * model that status independently, without synthesizing RPMB replies.
+ */
+static int rpmb_read(struct rpmb_state *state, void *buf, uint16_t block, unsigned count)
+{
+	run.size_probes++;
+	assert(count == 1 && run.size_probes <= 32);
+	if (run.discover && run.size_probes == 1)
+		assert(block == UINT16_MAX);
+	if (run.capacity) {
+		if (block < run.capacity)
+			return 0;
+		run.size_misses++;
+		return -ENOENT;
+	}
+	return run.backing == READ_ONLY ? ro_probe(block) : 0;
+}
 
 static void block_device_tipc_init_dev_ns(struct block_device_ns *d, int handle, bool user)
 {
@@ -86,12 +111,20 @@ static void block_device_tipc_init_dev_ns(struct block_device_ns *d, int handle,
 static int ns_open_file(int handle, const char *name, uint64_t *out, bool create)
 {
 	assert(create);
-	if (run.backing == READ_ONLY)
+	if (run.backing == READ_ONLY) {
+		if (run.discover)
+			assert(!strcmp(name, USE_EARLY_TDP ? tdp_filename : ns_filename));
 		return ro_open(handle, name, out, create);
+	}
 	if (!strcmp(name, ns_filename)) {
 		run.opens++;
 		*out = 1;
 		return run.backing == MISSING ? -1 : 0;
+	}
+	if (!strcmp(name, nsp_filename)) {
+		run.nsp_opens++;
+		*out = 3;
+		return run.missing_nsp ? -1 : 0;
 	}
 	assert(!strcmp(name, tdp_filename));
 	run.persist_opens++;
@@ -117,18 +150,25 @@ static int ns_read_pos(int handle, int file, int pos, uint8_t *buf, size_t len)
 static int mount_request(struct fs *fs, const char *id, const struct block_device *super,
 			 unsigned flags)
 {
-	assert(super->rpmb);
-	if (!strcmp(id, file_system_id_td)) {
+	bool nsp = !strcmp(id, file_system_id_nsp);
+	assert(super->rpmb == !nsp);
+	if (nsp) {
+		assert(HAS_FS_NSP && flags == (FS_INIT_FLAGS_RECOVERY_CLEAR_ALLOWED |
+					       FS_INIT_FLAGS_ALLOW_TAMPERING));
+	} else if (!strcmp(id, file_system_id_td)) {
 		run.td_mounts++;
 		run.td_flags = flags;
 	} else {
 		assert(!flags);
 		if (!strcmp(id, file_system_id_tp)) {
+			unsigned blocks = run.capacity ? run.capacity / RPMB_PER_BLOCK : MODEL_BLOCKS;
+			/* One reserved block plus two for each TD and dedicated TDP pair. */
+			assert(super->block_count == blocks - (HAS_FS_TDP ? 5 : 3));
 			if (run.fault == MOUNT_FAILURE)
 				return -1;
 			if (run.fault == REQUIRE_WRITE)
 				return ro_require_write();
-			if (run.backing == READ_ONLY && ro_clean_mount(flags))
+			if (run.backing == READ_ONLY && ro_clean_mount(flags, super->block_count))
 				return -1;
 		}
 	}
@@ -190,11 +230,74 @@ static void check(enum backing backing, bool persist, enum tp_fault fault)
 		assert(service.fs_ns.tr_state == &ctx.tr_state_ns && ctx.tr_state_ns.active);
 	}
 	if (!HAS_FS_TDP || need_persist) {
-		ports |= (1u << STORAGE_TDP) | (1u << STORAGE_NSP);
+		ports |= 1u << STORAGE_TDP;
 		struct fs *expected = HAS_FS_TDP ? &ctx.tr_state_ns_tdp : &ctx.tr_state_rpmb;
 		assert(service.fs_tdp.tr_state == expected && expected->active);
+		if (!HAS_FS_NSP) {
+			ports |= 1u << STORAGE_NSP;
+			assert(service.fs_nsp.tr_state == expected);
+		}
+	}
+	if (HAS_FS_NSP && td) {
+		ports |= 1u << STORAGE_NSP;
+		assert(run.nsp_opens == 1 && ctx.tr_state_ns_nsp.active);
+		assert(service.fs_nsp.tr_state == &ctx.tr_state_ns_nsp);
+	} else {
+		assert(!run.nsp_opens);
 	}
 	assert(hset.ports == ports);
+	block_device_tipc_destroy(&ctx);
+	assert(!ctx.tr_state_rpmb.active && !ctx.tr_state_ns.active &&
+	       !ctx.tr_state_ns_tdp.active && !ctx.tr_state_ns_nsp.active);
+}
+
+static void discover_size(unsigned capacity)
+{
+	struct block_device_tipc ctx = {};
+	struct storage_tipc_service service = {};
+	struct tipc_hset hset = {};
+
+	run = (typeof(run)){ .backing = READ_ONLY, .discover = true, .capacity = capacity };
+	observed = (struct ro_counts){};
+	int ret = block_device_tipc_init(&ctx, 1, NULL, NULL, 0);
+	assert(!observed.counter && !observed.data);
+	if (!capacity) {
+		/* The bounded proxy rejects the first size probe. This is a
+		 * transport error, not an RPMB address result.
+		 */
+		assert(run.size_probes == 1 && observed.refused == 1 && !observed.absent);
+		assert(ret < 0 && !ctx.tr_state_rpmb.active && !ctx.dev_rpmb.dev.rpmb);
+		return;
+	}
+	assert(!observed.refused && observed.absent == 1);
+	if (capacity == UINT16_MAX + 1u)
+		assert(run.size_probes == 1 && !run.size_misses);
+	else {
+		assert(capacity == 128);
+		assert(run.size_probes == 11 && run.size_misses == 10);
+	}
+	if (USE_EARLY_TDP) {
+		assert(ret < 0 && !ctx.tr_state_rpmb.active);
+	} else {
+		assert(!ret && !storage_tipc_service_init(&service, &ctx, &hset));
+		assert(hset.ports == ((1u << STORAGE_TP) | (1u << STORAGE_TDEA)));
+		assert(service.fs_rpmb.tr_state == &ctx.tr_state_rpmb && ctx.tr_state_rpmb.active);
+		block_device_tipc_destroy(&ctx);
+	}
+	printf("Trusty storage discovery early TDP=%d capacity=%u probes=%u misses=%u ports=%s\n",
+	       USE_EARLY_TDP, capacity, run.size_probes, run.size_misses,
+	       USE_EARLY_TDP ? "none" : "TP,TDEA");
+}
+
+static void missing_nsp(void)
+{
+	struct block_device_tipc ctx = {};
+
+	run = (typeof(run)){ .backing = PRESENT, .persist = true, .missing_nsp = true };
+	assert(block_device_tipc_init(&ctx, 1, NULL, NULL, 0) < 0);
+	assert(run.nsp_opens == 1 && run.persist_opens == 1 && run.td_mounts == 1);
+	assert(!ctx.tr_state_rpmb.active && !ctx.tr_state_ns.active &&
+	       !ctx.tr_state_ns_tdp.active && !ctx.tr_state_ns_nsp.active);
 }
 
 int main(void)
@@ -207,12 +310,18 @@ int main(void)
 		for (int persist = 0; persist <= 1; persist++)
 			for (int fail = NO_FAULT; fail <= MOUNT_FAILURE; fail++)
 				check(i, persist, fail);
-	printf("Trusty storage dedicated TDP=%d early TDP=%d passed 20 synthetic cases\n",
-	       HAS_FS_TDP, USE_EARLY_TDP);
+	printf("Trusty storage dedicated TDP=%d early TDP=%d NSP=%d passed 20 synthetic cases\n",
+	       HAS_FS_TDP, USE_EARLY_TDP, HAS_FS_NSP);
+	if (HAS_FS_NSP) {
+		missing_nsp();
+		discover_size(0);
+		discover_size(MODEL_RPMB_BLOCKS);
+		discover_size(UINT16_MAX + 1u);
+	}
 	check(READ_ONLY, false, NO_FAULT);
 	check(READ_ONLY, false, OVERSIZE);
 	check(READ_ONLY, false, REQUIRE_WRITE);
-	printf("Trusty read-only startup dedicated TDP=%d early TDP=%d passed probe, oversize and required-write cases\n",
-	       HAS_FS_TDP, USE_EARLY_TDP);
+	printf("Trusty read-only startup dedicated TDP=%d early TDP=%d NSP=%d passed probe, oversize and required-write cases\n",
+	       HAS_FS_TDP, USE_EARLY_TDP, HAS_FS_NSP);
 	return 0;
 }
