@@ -83,6 +83,7 @@ static_assert(sizeof(struct utp_upiu_rsp) == 52);
 struct outcome {
 	int result;
 	u8 code;
+	size_t received;
 	unsigned int sense_len;
 	u8 sense[UFS_SENSE_SIZE];
 };
@@ -92,7 +93,7 @@ enum disruption {
 	FOREIGN_COMPLETION, MISSING_COMPLETION, BAD_OCS, BAD_RESULT, BAD_RESID,
 	SHORT_UPIU, LONG_UPIU, BAD_TYPE, BAD_LUN, BAD_TAG, BAD_EXPECTED_TAG,
 	BAD_SET, BAD_EHS, BAD_CODE, BAD_STATUS, UNDERFLOW, OVERFLOW,
-	BAD_RAW_RESID, BAD_SEGMENT, END_FAULTS,
+	BAD_RAW_RESID, BAD_SEGMENT, NO_COUNT, CAPACITY_AS_COUNT, SHORT_CAPACITY, END_FAULTS,
 };
 
 struct fixture {
@@ -183,7 +184,11 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	status->tag = f->token.tag;
 	status->ocs = OCS_SUCCESS;
 	status->result = source->result;
-	status->response_bytes = 32 + segment;
+	/* The handset's 128-dword UTRD stayed fixed for both responses.
+	 * Supply a separate synthetic count, independent of the wire fields.
+	 */
+	status->upiu_capacity = 128 * 4;
+	status->received_upiu_bytes = source->received;
 	rsp->header.transaction_code = UPIU_TRANSACTION_RESPONSE;
 	rsp->header.lun = UFS_UPIU_RPMB_WLUN;
 	rsp->header.task_tag = f->token.tag;
@@ -196,8 +201,11 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	case BAD_OCS: status->ocs = 1; break;
 	case BAD_RESULT: status->result |= 1 << 16; break;
 	case BAD_RESID: status->resid = 1; break;
-	case SHORT_UPIU: status->response_bytes--; break;
-	case LONG_UPIU: status->response_bytes++; break;
+	case SHORT_UPIU: status->received_upiu_bytes--; break;
+	case LONG_UPIU: status->received_upiu_bytes++; break;
+	case NO_COUNT: status->received_upiu_bytes = 0; break;
+	case CAPACITY_AS_COUNT: status->received_upiu_bytes = status->upiu_capacity; break;
+	case SHORT_CAPACITY: status->upiu_capacity = source->received - 1; break;
 	case BAD_TYPE: rsp->header.transaction_code = 0; break;
 	case BAD_LUN: rsp->header.lun = 0; break;
 	case BAD_TAG: rsp->header.task_tag ^= 1; break;
@@ -323,6 +331,8 @@ static const struct shiba_rpmb_transport transport = {
 static void init(struct fixture *f, const struct rpmb_frame *wire)
 {
 	*f = (struct fixture){ .expected = *wire, .sent = 512 };
+	f->ready[0].received = f->ready[1].received = 32;
+	f->out.received = f->in.received = 32;
 	atomic_init(&f->drained, false);
 	f->query.operation = be16toh(wire->req_resp);
 	f->query.address = be16toh(wire->addr);
@@ -361,9 +371,15 @@ static void exchange(struct fixture *f, ssize_t expected)
 {
 	struct shiba_rpmb_reply reply;
 	unsigned commits = f->commits;
+	ssize_t result;
 
 	memset(&reply, 0xaa, sizeof(reply));
-	assert(shiba_rpmb_read(&f->reader, &f->query, &reply) == expected);
+	result = shiba_rpmb_read(&f->reader, &f->query, &reply);
+	if (result != expected)
+		fprintf(stderr, "phase %d fault %d calls %u/%u/%u expected %zd got %zd\n",
+			f->fault_phase, f->disrupt, f->checks, f->sends, f->receives,
+			expected, result);
+	assert(result == expected);
 	assert(f->commits == commits + (expected > 0));
 	if (expected > 0) {
 		assert(!memcmp(&reply, &f->response, sizeof(reply)));
@@ -375,7 +391,7 @@ static void exchange(struct fixture *f, ssize_t expected)
 }
 
 static const struct outcome fixed_reset = {
-	.result = 2, .code = 1, .sense_len = 18,
+	.result = 2, .code = 1, .received = 52, .sense_len = 18,
 	.sense = { 0x70, [2] = 6, [7] = 10, [12] = 0x29 },
 };
 
@@ -487,7 +503,7 @@ static void refused_before_out(struct fixture *f, unsigned int checks)
 static void check_reset(const struct rpmb_frame *wire)
 {
 	const struct outcome descriptor = {
-		.result = 2, .sense_len = 8, .sense = { 0x72, 6, 0x29, 0 },
+		.result = 2, .received = 42, .sense_len = 8, .sense = { 0x72, 6, 0x29, 0 },
 	};
 	struct fixture f;
 
@@ -559,6 +575,7 @@ static void check_reset(const struct rpmb_frame *wire)
 	refused_before_out(&f, 1);
 	init(&f, wire);
 	f.ready[0] = fixed_reset;
+	f.ready[0].received = 48;
 	f.ready[0].sense_len = 14;
 	f.ready[0].sense[7] = 6;
 	refused_before_out(&f, 1);
@@ -688,30 +705,40 @@ static unsigned check_completions(const struct rpmb_frame *wire)
 static void check_lengths(void)
 {
 	struct shiba_rpmb_status s = {
-		.tag = 17, .ocs = OCS_SUCCESS, .response_bytes = 32,
+		.tag = 17, .ocs = OCS_SUCCESS, .upiu_capacity = 512, .received_upiu_bytes = 32,
 		.rsp.header = { .lun = UFS_UPIU_RPMB_WLUN, .task_tag = 17,
 				.transaction_code = UPIU_TRANSACTION_RESPONSE },
 	};
 	struct utp_upiu_rsp *rsp = &s.rsp;
 
-	/* Vary one wire field at a time, including values larger than the
-	 * response storage. No invalid segment may reach sense decoding.
-	 */
+	/* Hold the other two lengths fixed while varying each one. */
+	for (unsigned bytes = 0; bytes <= 512; bytes++) {
+		s.received_upiu_bytes = bytes;
+		assert(valid_response(&s, 0) == (bytes == 32));
+	}
+	s.received_upiu_bytes = 32;
 	for (unsigned len = 0; len <= UINT16_MAX; len++) {
 		rsp->header.data_segment_length = htobe16(len);
-		s.response_bytes = 32 + len;
 		assert(valid_response(&s, 0) == (len == 0));
 	}
 	s.result = rsp->header.status = SAM_STAT_CHECK_CONDITION;
 	memcpy(rsp->sr.sense_data, fixed_reset.sense, sizeof(fixed_reset.sense));
 	rsp->sr.sense_data_len = htobe16(18);
+	rsp->header.data_segment_length = htobe16(20);
+	for (unsigned bytes = 0; bytes <= 512; bytes++) {
+		s.received_upiu_bytes = bytes;
+		assert(initial_reset(&s) == (bytes == 52));
+	}
+	s.received_upiu_bytes = 52;
+	for (unsigned capacity = 0; capacity <= 512; capacity++) {
+		s.upiu_capacity = capacity;
+		assert(initial_reset(&s) == (capacity >= 52));
+	}
 	for (unsigned len = 0; len <= UINT16_MAX; len++) {
 		rsp->header.data_segment_length = htobe16(len);
-		s.response_bytes = 32 + len;
 		assert(initial_reset(&s) == (len == 20));
 	}
 	rsp->header.data_segment_length = htobe16(20);
-	s.response_bytes = 52;
 	for (unsigned len = 0; len <= UINT16_MAX; len++) {
 		rsp->sr.sense_data_len = htobe16(len);
 		assert(initial_reset(&s) == (len == 18));

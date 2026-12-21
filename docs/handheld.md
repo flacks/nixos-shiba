@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`501885bf544d8022c4f1427643389252ed0a128f`. Verify the v4, maintenance,
+`793004b0a40218ea78acf7c0710ef06650ab90d1`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -1459,11 +1459,18 @@ transport also supplies a count of valid response bytes independent of
 the header. It must equal 32 plus the data segment length. A good
 completion has no segment. A reset notice requires a two-byte sense
 length followed by exactly that many bytes, at most 18. The buffer
-capacity alone cannot establish the valid length.
+capacity alone cannot establish the valid length. The adapter reports
+that capacity separately. If it has no independent count, it leaves
+`received_upiu_bytes` zero. The reader rejects an unknown count or
+one that exceeds either buffer before consulting the header. These
+lengths describe the response UPIU. The RPMB frame transfer has its
+own byte count.
 
-The host tests sweep all 65,536 values of each 16-bit length field.
-They also inject 267 completion failures across the counter query and
-one- and two-block reads. Each failure closes the adapter, returns an
+The host tests sweep all 65,536 values of each 16-bit length field,
+vary the receipt count from 0 through 512 and vary the capacity with
+the receipt count held fixed. They inject 303 completion failures
+across the counter query and one- and two-block reads. Each failure
+closes the adapter, returns an
 empty output buffer and prevents any retry on the same port.
 
 ```sh
@@ -1789,6 +1796,19 @@ commands, descriptor sense, shorter fixed sense and both frame phases.
 Those cases retire the port. UART and the live kernel agreed on all
 nine records. The slot flags and two reads of all 36 boot ranges still
 matched the prior boot after SSH unlock.
+
+The descriptor trial on the same handset used the single-queue path.
+Both commands started and finished with a UTRD length of 128 four-byte
+units (512 bytes). No CQE was present. The descriptor fields `cds` and
+`ldbc` stayed zero. The two declared sizes were 52 bytes (32 + 20) and
+32 bytes (32 + 0). UART and the live kernel agreed on all 13 records.
+Slot flags and both reads of all 36 boot ranges matched the prior boot.
+
+These descriptor fields provide no independent receipt count on this
+path. Using the 512-byte capacity as the count would reject both replies.
+Using the declared size would make the length comparison circular.
+The simulated reader tests both missing counts and capacity substitution.
+The USB diagnostic still submits only the two no-data commands.
 
 This establishes that the readiness check can receive the startup
 notice on this handset. It does not establish that a subsequent

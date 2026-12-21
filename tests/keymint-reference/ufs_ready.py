@@ -207,6 +207,9 @@ def main(kernel):
             assert upiu_outcome(log) == expected.get(case, "inconclusive"), case
             if case not in (1, 2):
                 assert length_outcome(log) == "inconclusive"
+            if case == 2:
+                assert length_outcome(log) == (
+                    "declared 42/32 bytes, UTRD 128 x 4 bytes unchanged, CQE absent")
             if case in expected:
                 test_upiu(log)
             if case == 1:
