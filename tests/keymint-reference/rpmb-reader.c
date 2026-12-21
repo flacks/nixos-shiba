@@ -115,6 +115,7 @@ struct fixture {
 	enum disruption disrupt;
 	bool revoke_claim;
 	bool contend;
+	bool no_counts;
 	int shutdown_phase;
 	pthread_t shutdown_thread;
 	atomic_bool drained;
@@ -259,6 +260,8 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	case BAD_SEGMENT: rsp->header.data_segment_length ^= htobe16(1); break;
 	default: break;
 	}
+	if (f->no_counts)
+		status->received_upiu_bytes = 0;
 	capture_slot(status, &slot);
 	if (fault == RESET_COMPLETED)
 		shiba_ready_revoke(hba);
@@ -372,7 +375,8 @@ static const struct shiba_rpmb_transport transport = {
 	.receive = receive_frames,
 };
 
-static void init(struct fixture *f, const struct rpmb_frame *wire)
+static void init_policy(struct fixture *f, const struct rpmb_frame *wire,
+			enum shiba_rpmb_reply_policy policy)
 {
 	*f = (struct fixture){ .expected = *wire, .sent = 512 };
 	f->ready[0].received = f->ready[1].received = 32;
@@ -397,9 +401,14 @@ static void init(struct fixture *f, const struct rpmb_frame *wire)
 	}
 	memset(f->response.frames[f->received / 512 - 1].key_mac, 0x55, 32);
 	assert(!pthread_mutex_init(&f->hba.shiba_ready.lock, NULL));
-	shiba_rpmb_port_init(&f->port, &transport, f);
+	shiba_rpmb_port_init(&f->port, &transport, f, policy);
 	assert(!shiba_rpmb_claim(&f->port, &f->reader));
 	assert(f->hba.shiba_ready.phase == SHIBA_CLAIMED);
+}
+
+static void init(struct fixture *f, const struct rpmb_frame *wire)
+{
+	init_policy(f, wire, SHIBA_RPMB_COUNTED_ONLY);
 }
 
 static void finish(struct fixture *f)
@@ -697,7 +706,7 @@ static void check_adapter(const struct rpmb_frame *wire)
 	 * Shutting down the loser must leave the original holder intact.
 	 */
 	init(&f, wire);
-	shiba_rpmb_port_init(&second, &transport, &f);
+	shiba_rpmb_port_init(&second, &transport, &f, SHIBA_RPMB_COUNTED_ONLY);
 	assert(shiba_rpmb_claim(&second, &other) == -EBUSY && !other.port);
 	shiba_rpmb_shutdown(&second);
 	assert(!pthread_mutex_destroy(&second.lock.native));
@@ -715,10 +724,10 @@ static void check_adapter(const struct rpmb_frame *wire)
 	 */
 	f = (struct fixture){ .revoke_claim = true };
 	assert(!pthread_mutex_init(&f.hba.shiba_ready.lock, NULL));
-	shiba_rpmb_port_init(&f.port, &transport, &f);
+	shiba_rpmb_port_init(&f.port, &transport, &f, SHIBA_RPMB_COUNTED_ONLY);
 	assert(shiba_rpmb_claim(&f.port, &f.reader) == -ENODEV && !f.reader.port);
 	assert(f.closes == 1 && f.hba.shiba_ready.phase == SHIBA_CLOSED);
-	shiba_rpmb_port_init(&second, &transport, &f);
+	shiba_rpmb_port_init(&second, &transport, &f, SHIBA_RPMB_COUNTED_ONLY);
 	assert(shiba_rpmb_claim(&second, &other) == -EBUSY && !other.port);
 	shiba_rpmb_shutdown(&second);
 	assert(!pthread_mutex_destroy(&second.lock.native));
@@ -758,6 +767,8 @@ static void check_markers(struct shiba_rpmb_status s, const struct utp_upiu_rsp 
 	const size_t bytes = s.received_upiu_bytes;
 	const size_t prefix = bytes == 52 ? 64 : bytes;
 	const enum shiba_completion counted = s.result ? SHIBA_RESET_NOTICE : SHIBA_GOOD;
+	const enum shiba_completion covered =
+		s.result ? SHIBA_COVERED_RESET : SHIBA_COVERED_GOOD;
 	union response_slot marked, full, slot;
 
 	for (size_t i = 0; i < sizeof(marked.bytes); i++)
@@ -795,7 +806,7 @@ static void check_markers(struct shiba_rpmb_status s, const struct utp_upiu_rsp 
 		capture_slot(&s, &slot);
 		assert(assess_response(&s) == (expected ? counted : SHIBA_INVALID));
 		s.received_upiu_bytes = 0;
-		assert(assess_response(&s) == (expected ? SHIBA_COVERED_ONLY : SHIBA_INVALID));
+		assert(assess_response(&s) == (expected ? covered : SHIBA_INVALID));
 		s.received_upiu_bytes = bytes;
 	}
 	/* Hide the error in a hypothetical zero-padded short DMA. Even the
@@ -809,7 +820,7 @@ static void check_markers(struct shiba_rpmb_status s, const struct utp_upiu_rsp 
 	s.received_upiu_bytes = error_byte;
 	assert(assess_response(&s) == SHIBA_INVALID);
 	s.received_upiu_bytes = 0;
-	assert(assess_response(&s) == SHIBA_COVERED_ONLY);
+	assert(assess_response(&s) == covered);
 	for (s.ocs = 1; s.ocs <= 0xf; s.ocs++)
 		assert(assess_response(&s) == SHIBA_INVALID);
 }
@@ -858,7 +869,8 @@ static unsigned check_prefixes(const struct outcome *source, unsigned tag,
 		assert(assess_response(&s) == SHIBA_INVALID);
 		s.received_upiu_bytes = 0;
 		assert(assess_response(&s) == (n >= first_match && n <= error_byte ?
-		       SHIBA_COVERED_ONLY : SHIBA_INVALID));
+		       (source->result ? SHIBA_COVERED_RESET : SHIBA_COVERED_GOOD) :
+		       SHIBA_INVALID));
 	}
 	return bytes;
 }
@@ -974,6 +986,32 @@ static void check_scsi_return(void)
 	puts("Shiba SCSI return kept residual only when requested and left overflow out of result");
 }
 
+static void check_trusty_policy(const struct rpmb_frame *wire)
+{
+	struct fixture f;
+
+	init_policy(&f, wire, SHIBA_RPMB_TRUSTY_AUTHENTICATES);
+	f.ready[0] = fixed_reset;
+	f.no_counts = true;
+	exchange(&f, f.received);
+	assert(f.checks == 2 && f.sends == 1 && f.receives == 1 && f.commits == 1);
+	finish(&f);
+
+	init_policy(&f, wire, SHIBA_RPMB_TRUSTY_AUTHENTICATES);
+	f.ready[0] = fixed_reset;
+	f.no_counts = true;
+	f.received--;
+	retired(&f, -EIO, 1);
+
+	init_policy(&f, wire, SHIBA_RPMB_TRUSTY_AUTHENTICATES);
+	f.ready[0] = fixed_reset;
+	f.no_counts = true;
+	f.fault_phase = RECEIVING;
+	f.disrupt = MARKER_HOLE;
+	retired(&f, -EIO, 1);
+	puts("Shiba Trusty policy admitted covered UPIUs and still required exact frame bytes");
+}
+
 /* The simulated adapter reports a full transfer and a good UPIU even if
  * part of one frame was never copied. Keep the other frame intact.
  */
@@ -1075,6 +1113,7 @@ int main(void)
 	check_adapter(&pair);
 	check_lengths();
 	check_scsi_return();
+	check_trusty_policy(&read);
 	check_delivery();
 	unsigned cases = check_completions(&counter) + check_completions(&read)
 			 + check_completions(&pair);
@@ -1098,7 +1137,7 @@ int main(void)
 	const struct shiba_rpmb_transport incomplete = { .send = send_frame, .receive = receive_frames };
 	struct shiba_rpmb_port port;
 	struct shiba_rpmb_reader other = {};
-	shiba_rpmb_port_init(&port, &incomplete, &f);
+	shiba_rpmb_port_init(&port, &incomplete, &f, SHIBA_RPMB_COUNTED_ONLY);
 	assert(shiba_rpmb_claim(&port, &other) == -ENODEV && !other.port);
 	shiba_rpmb_shutdown(&port);
 	assert(!pthread_mutex_destroy(&port.lock.native));

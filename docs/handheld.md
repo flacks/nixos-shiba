@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`5e4d5e18124ed24543e7c1223df8ff0ee7f733d7`. Verify the v4, maintenance,
+`cffc82c726710011bf49a742bf622339a4176721`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -1482,15 +1482,19 @@ The reader checks raw controller status and requires a contiguous
 changed prefix within the programmed capacity before inspecting the
 header. The prefix must cover the entire declared response. Only the
 observed code 1 fixed reset permits a longer prefix, exactly 64 changed
-bytes for 52 declared. An independent count of 52 is still required to
-retry readiness. Reporting 64 as the count fails.
+bytes for 52 declared. Reporting 64 as the receipt count fails.
 
 When the adapter has no independent count, it leaves
-`received_upiu_bytes` zero. A consistent response then gets the
-diagnostic result `SHIBA_COVERED_ONLY`. This closes the port at any
-phase, including the first readiness check. A contradiction in the
+`received_upiu_bytes` zero. A consistent response then gets
+`SHIBA_COVERED_GOOD` or `SHIBA_COVERED_RESET`. The
+`SHIBA_RPMB_COUNTED_ONLY` policy closes the port on either result.
+
+`SHIBA_RPMB_TRUSTY_AUTHENTICATES` admits those two results for the
+read-only counter and data operations. It still requires the frame
+callback's exact byte count. Its caller must pass every returned frame
+to Trusty for authentication before use. A contradiction in the
 controller status, header, sense, coverage or count gives
-`SHIBA_INVALID` and also closes the port.
+`SHIBA_INVALID` and closes the port under either policy.
 
 The host tests sweep all 65,536 values of each 16-bit length field,
 vary the receipt count from 0 through 512 and vary the capacity with
@@ -1533,8 +1537,9 @@ byte and pads with zeros to the end of the expected changed prefix.
 All six resulting 512-byte slots match their complete controls byte
 for byte, including the 12 extra changes on the fixed reset. The model
 rejects a known short count and classifies the unknown count as
-`SHIBA_COVERED_ONLY`. The zeros are synthetic. The handset diagnostic
-recorded counts only. Controller success and these marker observations
+`SHIBA_COVERED_GOOD` or `SHIBA_COVERED_RESET`. The zeros are synthetic.
+The handset diagnostic recorded counts only. Controller success and
+these marker observations
 alone cannot distinguish the two cases.
 
 The SCSI return fixture compiles the kernel's UFS status translation,
