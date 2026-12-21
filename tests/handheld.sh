@@ -19,6 +19,7 @@ python3 -B tests/handheld-early-usb.py
 sh -n tools/shiba-handheld-usb.sh
 python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
+python3 -B tests/keymint-reference/simulator.py
 if [ -n "${SHIBA_AOSP_KEYMINT:-}" ]; then
     bash tests/keymint-reference/run.sh "$kernel" "$SHIBA_AOSP_KEYMINT"
 elif [ -n "${SHIBA_TRUSTY_KEYMINT:-}" ]; then

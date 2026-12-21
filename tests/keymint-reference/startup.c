@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Model early mounts and record port registration. No devices, keys or live IPC. */
+/* Model early mounts and record port registration. No devices, keys or Trusty IPC. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -351,10 +351,17 @@ int main(int argc, char **argv)
 {
 	/* The provider test consumes just the measured TP registration bit. */
 	if (argc != 1) {
-		assert(HAS_FS_NSP && argc == 2);
+		bool external = argc == 3 && !strcmp(argv[1], "--simulate");
+		assert(HAS_FS_NSP && (argc == 2 || external));
+		if (external)
+			ro_use_simulator();
 		for (size_t i = 0; i < sizeof(scenarios) / sizeof(*scenarios); i++) {
-			if (!strcmp(argv[1], scenarios[i].name)) {
-				puts(discover_size(&scenarios[i]) ? "TP" : "unavailable");
+			if (!strcmp(argv[argc - 1], scenarios[i].name)) {
+				bool ready = discover_size(&scenarios[i]);
+
+				if (external && ready)
+					ro_test_session();
+				puts(ready ? "TP" : "unavailable");
 				return 0;
 			}
 		}

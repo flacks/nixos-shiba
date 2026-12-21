@@ -401,6 +401,7 @@ in {
   # Standalone read-only diagnostic, excluded from the boot profiles.
   shiba-keymint-info = pkgs.callPackage ./pkgs/keymint-info { };
   shiba-keymint-test = pkgs.callPackage ./pkgs/keymint-info { disposable = true; };
+  shiba-storage-proxy-test = pkgs.callPackage ./pkgs/storage-proxy { };
   ufs-filesystem-worker = ufsFilesystemWorker;
   ufs-image-restore-worker = ufsImageRestoreWorker;
   ufs-reopen-worker = ufsReopenWorker;

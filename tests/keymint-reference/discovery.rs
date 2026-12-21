@@ -3,11 +3,19 @@
 // storage startup model at each TA creation. Only port availability crosses
 // this boundary. The file and all KeyMint operations stay in the Rust fixture.
 fn start_storage(policy: &str, scenario: &str) -> Mode {
-    let result =
-        std::process::Command::new(std::path::Path::new(env!("SHIBA_TP_MODELS")).join(policy))
-            .arg(scenario)
-            .output()
-            .unwrap();
+    let models = std::path::Path::new(env!("SHIBA_TP_MODELS"));
+    // The standalone simulator has a fixed capacity of 32,768 blocks.
+    let mut command = if scenario == "three" || scenario.starts_with("io-") {
+        let mut runner = std::process::Command::new("python3");
+        runner
+            .arg("-B")
+            .arg(models.join("simulator.py"))
+            .args(["--startup", policy]);
+        runner
+    } else {
+        std::process::Command::new(models.join(policy))
+    };
+    let result = command.arg(scenario).output().unwrap();
     assert!(result.status.success(), "{result:?}");
     match result.stdout.as_slice() {
         b"TP\n" => Mode::ReadOnly,

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* In-process transport for the pinned AOSP request and response handlers. */
+/* Pinned AOSP request and response handlers, in process or on a test socket. */
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
+#include <unistd.h>
 
 #include "readonly.h"
 
@@ -21,6 +23,12 @@ typedef uint64_t ns_handle_t;
 struct ro_counts observed;
 static handle_t channel = 1;
 static unsigned capacity, fail_probe;
+static bool external;
+
+void ro_use_simulator(void)
+{
+	external = true;
+}
 
 void ro_configure(unsigned blocks, unsigned fail_at)
 {
@@ -46,6 +54,18 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 	}
 
 	size_t n = ro_serve(wire, size, &reply, capacity);
+	if (external) {
+		struct ro_reply packet;
+
+		assert(capacity == 32768);
+		if (send(STDIN_FILENO, wire, size, MSG_NOSIGNAL) != (ssize_t)size ||
+		    recv(STDIN_FILENO, &packet, sizeof(packet), MSG_TRUNC) != (ssize_t)n) {
+			observed.refused++;
+			return ERR_IO;
+		}
+		assert(!memcmp(&packet, &reply, n));
+		memcpy(&reply, &packet, n);
+	}
 	assert(n >= sizeof(reply.header) && n <= sizeof(reply) && n == reply.header.size);
 	size_t bytes = n - sizeof(reply.header);
 	assert(bytes <= rx[1].iov_len);
@@ -58,7 +78,7 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 			observed.refused++;
 	} else {
 		assert(bytes == sizeof(struct rpmb_packet) || bytes == 2 * sizeof(struct rpmb_packet));
-		if (fail_probe && reply.payload[0] != RO_COUNTER &&
+		if (!external && fail_probe && reply.payload[0] != RO_COUNTER &&
 		    observed.data + observed.misses + 1 == fail_probe) {
 			observed.refused++;
 			return ERR_IO;
@@ -253,15 +273,32 @@ static void check_wire(void)
 #undef REFUSE
 }
 
-void ro_test(void)
+static void test_counter(void)
 {
 	struct rpmb_packet counter = { .req_resp = rpmb_u16(RPMB_REQ_GET_COUNTER) };
 	uint8_t data[sizeof(counter)];
-	uint64_t file = UINT64_MAX;
 
 	assert(!rpmb_send(&channel, NULL, 0, &counter, sizeof(counter), data,
 			  sizeof(data), false, false));
 	assert(observed.counter == 1 && data[0] == RO_COUNTER);
+}
+
+void ro_test_session(void)
+{
+	ro_configure(32768, 0);
+	test_counter();
+	assert(!ro_read_blocks(32766, 2));
+	assert(ro_read_blocks(32767, 2) == -EIO);
+	assert(ro_write_blocks(2, 2, false) == ERR_GENERIC);
+	assert(ro_require_write() == ERR_GENERIC);
+	assert(!ro_probe(0) && observed.refused == 3);
+}
+
+void ro_test(void)
+{
+	uint64_t file = UINT64_MAX;
+
+	test_counter();
 	assert(!ro_probe(0) && !ro_read_blocks(MODEL_RPMB_BLOCKS - 2, 2));
 	assert(ro_probe(MODEL_RPMB_BLOCKS) < 0 && ro_read_blocks(MODEL_RPMB_BLOCKS - 1, 2) < 0);
 	assert(ro_require_write() == ERR_GENERIC && ro_write_blocks(0, 1, false) == ERR_GENERIC);

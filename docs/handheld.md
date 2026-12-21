@@ -1135,8 +1135,10 @@ None opens Trusty or a block device.
 
 #### Read-only storage proxy on the host
 
-The same `storage.py` command runs an [in-process proxy](../tests/keymint-reference/readonly.c)
+The same `storage.py` command runs a [synthetic proxy](../tools/shiba-storage-model.c)
 against the pinned AOSP [message builders and response checks](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/tipc_ns.c#67).
+The [adapter](../tests/keymint-reference/readonly.c) checks the field
+offsets, sizes and operation numbers against the pinned headers.
 The proxy has no file or device backend. It returns opaque test patterns.
 The tests stop at the message boundary, before RPMB authentication. They
 use no Pixel data and make no change to the NixOS storage policy.
@@ -1157,6 +1159,37 @@ The [wire tests](../tests/keymint-reference/readonly-test.c) cover all
 messages, invalid fields, writes with and without commit flags, and a
 valid read after a refused write. The caller's receive buffer stayed
 unchanged on errors.
+
+#### Standalone ARM64 simulator
+
+The [test executable](../tools/shiba-storage-proxy-test.c) runs the same
+parser in a separate process. It is packaged separately from the boot
+images. It accepts only `--simulate` with a connected anonymous Unix
+`SOCK_SEQPACKET` socket on standard input. The session ends after 64
+requests or two idle seconds. Short headers, truncated packets and
+attached descriptors end the session without a reply. A complete denied
+request receives a header without data.
+
+The [packet tests](../tests/keymint-reference/simulator.py) need no
+external sources. They compile a native executable by default. To run
+the packaged binary, use an ARM64 host or one configured for ARM64
+emulation. The last command uses the AOSP checkout from above.
+
+```sh
+sim=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-storage-proxy-test)
+export SHIBA_STORAGE_SIMULATOR="$sim/bin/shiba-storage-proxy-test"
+python3 -B tests/keymint-reference/simulator.py
+python3 -B tests/keymint-reference/storage.py "$storage"
+```
+
+The executable models 32,768 blocks for the three-probe control. This
+choice makes no claim about the handset's capacity. The client compares
+each complete packet with the in-process model. The first, second and
+third probe fault tests respectively close the socket, shorten the
+reply by one byte and append one byte. All three stop discovery in both
+startup layouts. No test connects to Trusty or issues a UFS command on
+the Pixel. The existing passphrase path and kernel restrictions remain
+in place.
 
 With Android files absent, the three startup layouts gave these results.
 TP and TDP have the meanings in the table above.
@@ -1222,7 +1255,9 @@ SHIBA_AOSP_STORAGE="$storage" SHIBA_TRUSTY_KEYMINT="$trusty_km" \
 
 The [provider test](../tests/keymint-reference/discovery.rs) runs
 a fresh C startup model with alternate lookup enabled for each KeyMint TA, including
-before the first decryption. Only TP port availability crosses into
+before the first decryption. The 32,768-block case and all three probe
+faults run through the standalone simulator. The other capacities use
+the in-process model. Only TP port availability crosses into
 the Rust fixture. An unavailable port denies the session immediately.
 The real device could wait instead. The Rust fixture holds a synthetic
 file in memory and permits initialization only in a separate setup

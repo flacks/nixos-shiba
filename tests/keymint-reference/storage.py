@@ -9,7 +9,10 @@ import subprocess
 import sys
 import tempfile
 
+import simulator
+
 REV = "b7230939b7263c4908bacef9b43a98eed4e1424f"
+MODEL = Path(__file__).resolve().parents[2] / "tools" / "shiba-storage-model.c"
 
 
 def source(inputs, name):
@@ -134,7 +137,7 @@ def transactions(tmp, inputs, host):
         *(ta / f"{unit}.c" for unit in units),
     ], cwd=tmp, check=True)
     here = Path(__file__).parent
-    log = run(tmp, "transactions.c", *flags, "-Wno-attributes", here / "readonly.c",
+    log = run(tmp, "transactions.c", *flags, "-Wno-attributes", here / "readonly.c", MODEL,
               here / "readonly-test.c", *(tmp / f"{unit}.o" for unit in units),
               link=[*link, "-lcrypto", "-lm"], capture=True)
     # The reserve guard and a refused flush both return STORAGE_ERR_TRANSACT.
@@ -229,15 +232,21 @@ if __name__ == "__main__":
         mount_header(tmp, inputs)
         headers(tmp, inputs)
         here = Path(__file__).parent
+        exe = simulator.executable(tmp)
+        if models:
+            shutil.copy(exe, models / "shiba-storage-proxy-test")
+            shutil.copy(here / "simulator.py", models)
         # Retain the five original layouts as controls. The Pixel also tried
         # alternate/0 before /data. Use that configuration for both TA tests.
         layouts = [(0, 0, 0, 0), (1, 0, 0, 0), (1, 1, 0, 0), (1, 0, 1, 0),
                    (1, 1, 1, 0), (1, 0, 1, 1), (1, 1, 1, 1)]
         for dedicated, early, nsp, alternate in layouts:
-            run(tmp, "startup.c", here / "readonly.c", here / "readonly-test.c", here / "mount.c",
+            run(tmp, "startup.c", here / "readonly.c", MODEL, here / "readonly-test.c", here / "mount.c",
                 f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}",
                 f"-DSTORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED={alternate}")
-            if models and alternate:
-                shutil.copy(tmp / "test", models / ("early" if early else "deferred"))
+            if alternate:
+                simulator.check_startup(exe, tmp / "test", early)
+                if models:
+                    shutil.copy(tmp / "test", models / ("early" if early else "deferred"))
         if host := os.environ.get("SHIBA_TRUSTY_STORAGE_HOST"):
             transactions(tmp, inputs, Path(host))
