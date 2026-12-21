@@ -17,7 +17,9 @@ def build(tmp, kernel, standalone=False):
     ufs_queue.response_headers(fixture, kernel)
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
     fields, steps = ufs_queue.owner_state(kernel, core)
-    (fixture / "owner.h").write_text("struct ufs_hba {\n" + fields + "};\n" + steps)
+    markers = ufs_queue.between(core, "static u8 shiba_ready_marker(",
+                                "static void shiba_ready_log_marker(")
+    (fixture / "owner.h").write_text("struct ufs_hba {\n" + fields + "};\n" + steps + markers)
     if standalone:
         # Replay the SCSI path's response-slot initialization before each short copy.
         prepare = ufs_queue.between(core, "static void ufshcd_prepare_utp_scsi_cmd_upiu(", "\n}")

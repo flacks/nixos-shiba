@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`256e13c5b9743b69544ae9816427d43661587d08`. Verify the v4, maintenance,
+`5e4d5e18124ed24543e7c1223df8ff0ee7f733d7`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -1474,16 +1474,27 @@ transport also supplies a count of valid response bytes independent of
 the header. It must equal 32 plus the data segment length. A good
 completion has no segment. A reset notice requires a two-byte sense
 length followed by exactly that many bytes, at most 18. The buffer
-capacity alone cannot establish the valid length. The adapter reports
-that capacity separately. If it has no independent count, it leaves
-`received_upiu_bytes` zero. The reader rejects an unknown count or
-one that exceeds either buffer before consulting the header. These
-lengths describe the response UPIU. The RPMB frame transfer has its
-own byte count.
+adapter reports capacity, marker changes and the independent count
+separately. These lengths describe the response UPIU. The RPMB frame
+transfer has its own byte count.
+
+The reader checks raw controller status and requires a contiguous
+changed prefix within the programmed capacity before inspecting the
+header. The prefix must cover the entire declared response. Only the
+observed code 1 fixed reset permits a longer prefix, exactly 64 changed
+bytes for 52 declared. An independent count of 52 is still required to
+retry readiness. Reporting 64 as the count fails.
+
+When the adapter has no independent count, it leaves
+`received_upiu_bytes` zero. A consistent response then gets the
+diagnostic result `SHIBA_COVERED_ONLY`. This closes the port at any
+phase, including the first readiness check. A contradiction in the
+controller status, header, sense, coverage or count gives
+`SHIBA_INVALID` and also closes the port.
 
 The host tests sweep all 65,536 values of each 16-bit length field,
 vary the receipt count from 0 through 512 and vary the capacity with
-the receipt count held fixed. They inject 303 completion failures
+the receipt count held fixed. They inject 363 completion failures
 across the counter query and one- and two-block reads. Each failure
 closes the adapter, returns an empty output buffer and prevents any
 retry on the same port.
@@ -1511,12 +1522,20 @@ malformed replies when given the actual copy length. A missing count
 also failed. Reconstructing a count from the header would lose the
 distinction in the table.
 
-Filling the UPIU buffer with `0xff` detects each single-byte hole in these
-examples, but a valid byte can equal the fill. Padding a short copy
-with zeros can also erase the fill and hide the error. Keep the fill
-experiment in the host fixture. Using controller success alone would
-require a separate guarantee that a short response cannot complete
-successfully on this path.
+The fixture also uses the USB diagnostic's marker initializer on all
+four phases. It varies the changed prefix from 0 through 512 for the
+three synthetic replies and both tags. It checks each single-byte
+hole, including a collision where a valid byte equals its marker.
+An isolated change at the far end of the slot also fails.
+
+For each row and tag, the fixture stops copying just before the error
+byte and pads with zeros to the end of the expected changed prefix.
+All six resulting 512-byte slots match their complete controls byte
+for byte, including the 12 extra changes on the fixed reset. The model
+rejects a known short count and classifies the unknown count as
+`SHIBA_COVERED_ONLY`. The zeros are synthetic. The handset diagnostic
+recorded counts only. Controller success and these marker observations
+alone cannot distinguish the two cases.
 
 ```sh
 python3 -B tests/keymint-reference/rpmb_reader.py "$LINUX_SHIBA"

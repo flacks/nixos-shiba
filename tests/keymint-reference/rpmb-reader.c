@@ -93,7 +93,8 @@ enum disruption {
 	FOREIGN_COMPLETION, MISSING_COMPLETION, BAD_OCS, BAD_RESULT, BAD_RESID,
 	SHORT_UPIU, LONG_UPIU, BAD_TYPE, BAD_LUN, BAD_TAG, BAD_EXPECTED_TAG,
 	BAD_SET, BAD_EHS, BAD_CODE, BAD_STATUS, UNDERFLOW, OVERFLOW,
-	BAD_RAW_RESID, BAD_SEGMENT, NO_COUNT, CAPACITY_AS_COUNT, SHORT_CAPACITY, END_FAULTS,
+	BAD_RAW_RESID, BAD_SEGMENT, NO_COUNT, CAPACITY_AS_COUNT, SHORT_CAPACITY,
+	MARKER_HOLE, SPARSE_TAIL, EXTRA_BYTE, NO_MARKERS, SIZE_MISMATCH, END_FAULTS,
 };
 
 struct fixture {
@@ -182,14 +183,40 @@ static void encode_response(struct utp_upiu_rsp *rsp, unsigned tag,
 	memcpy(rsp->sr.sense_data, source->sense, sizeof(source->sense));
 }
 
+union response_slot {
+	struct utp_upiu_rsp rsp;
+	u8 bytes[ALIGNED_UPIU_SIZE];
+};
+
+static void capture_slot(struct shiba_rpmb_status *status, const union response_slot *slot)
+{
+	status->rsp = slot->rsp;
+	status->changed_prefix = status->changed_bytes = 0;
+	for (size_t i = 0; i < sizeof(slot->bytes); i++) {
+		if (slot->bytes[i] == shiba_ready_marker(i))
+			continue;
+		status->changed_bytes++;
+		if (status->changed_prefix == i)
+			status->changed_prefix++;
+	}
+}
+
 static bool complete(struct fixture *f, int phase, const struct outcome *source,
 		     struct shiba_rpmb_status *status)
 {
 	struct ufs_hba *hba = &f->hba;
 	struct scsi_cmnd same = f->token;
 	enum disruption fault = f->fault_phase == phase ? f->disrupt : NONE;
-	struct utp_upiu_rsp *rsp = &status->rsp;
+	union response_slot slot;
+	struct utp_upiu_rsp wire = {}, *rsp = &slot.rsp;
+	size_t prefix = source->code == 1 && source->received == 52 ? 64 : source->received;
 
+	assert(source->received <= sizeof(wire));
+	shiba_ready_init_response(hba, &f->token, rsp);
+	encode_response(&wire, f->token.tag, source);
+	memcpy(slot.bytes, &wire, source->received);
+	/* Only the extent of the extra changes was measured on the Pixel. */
+	memset(slot.bytes + source->received, 0, prefix - source->received);
 	if (fault == RESET_DISPATCHED)
 		shiba_ready_revoke(hba);
 	if (fault == MISSING_COMPLETION ||
@@ -204,9 +231,9 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	 */
 	status->upiu_capacity = 128 * 4;
 	status->received_upiu_bytes = source->received;
-	encode_response(rsp, f->token.tag, source);
 	switch (fault) {
 	case BAD_OCS: status->ocs = 1; break;
+	case SIZE_MISMATCH: status->ocs = 4; break;
 	case BAD_RESULT: status->result |= 1 << 16; break;
 	case BAD_RESID: status->resid = 1; break;
 	case SHORT_UPIU: status->received_upiu_bytes--; break;
@@ -214,6 +241,10 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	case NO_COUNT: status->received_upiu_bytes = 0; break;
 	case CAPACITY_AS_COUNT: status->received_upiu_bytes = status->upiu_capacity; break;
 	case SHORT_CAPACITY: status->upiu_capacity = source->received - 1; break;
+	case MARKER_HOLE: slot.bytes[31] = shiba_ready_marker(31); break;
+	case SPARSE_TAIL: slot.bytes[sizeof(slot.bytes) - 1] = 0; break;
+	case EXTRA_BYTE: slot.bytes[prefix] = 0; break;
+	case NO_MARKERS: memset(slot.bytes + prefix, 0, sizeof(slot.bytes) - prefix); break;
 	case BAD_TYPE: rsp->header.transaction_code = 0; break;
 	case BAD_LUN: rsp->header.lun = 0; break;
 	case BAD_TAG: rsp->header.task_tag ^= 1; break;
@@ -228,6 +259,7 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	case BAD_SEGMENT: rsp->header.data_segment_length ^= htobe16(1); break;
 	default: break;
 	}
+	capture_slot(status, &slot);
 	if (fault == RESET_COMPLETED)
 		shiba_ready_revoke(hba);
 	/* Leave the final completion pending through all frame checks. */
@@ -717,44 +749,66 @@ static unsigned check_completions(const struct rpmb_frame *wire)
 	return cases;
 }
 
-/* Host-only control. A different initial fill can expose holes, but a
- * controller that pads a short reply can overwrite the fill as well.
- * Never use this observation as a byte count for the reader.
- */
-static bool overwritten(const struct utp_upiu_rsp *rsp, size_t bytes)
+static void check_markers(struct shiba_rpmb_status s, const struct utp_upiu_rsp *good,
+			  const struct utp_upiu_rsp *bad, size_t error_byte)
 {
-	const u8 *p = (const u8 *)rsp;
+	const size_t bytes = s.received_upiu_bytes;
+	const size_t prefix = bytes == 52 ? 64 : bytes;
+	const enum shiba_completion counted = s.result ? SHIBA_RESET_NOTICE : SHIBA_GOOD;
+	union response_slot marked, full, slot;
 
-	assert(bytes <= sizeof(*rsp));
-	return !memchr(p, 0xff, bytes) && !memchr_inv(p + bytes, 0xff, sizeof(*rsp) - bytes);
-}
-
-static void check_fill(const struct utp_upiu_rsp *good, const struct utp_upiu_rsp *bad,
-		       size_t bytes, size_t error_byte)
-{
-	struct utp_upiu_rsp slot;
-	u8 *p = (u8 *)&slot;
-
-	memset(&slot, 0xff, sizeof(slot));
-	memcpy(&slot, good, bytes);
-	assert(overwritten(&slot, bytes));
-	for (size_t i = 0; i < bytes; i++) {
-		/* A missing byte and a byte equal to the fill look alike. */
-		u8 saved = p[i];
-
-		p[i] = 0xff;
-		assert(!overwritten(&slot, bytes));
-		p[i] = saved;
+	for (size_t i = 0; i < sizeof(marked.bytes); i++)
+		marked.bytes[i] = shiba_ready_marker(i);
+	full = marked;
+	memcpy(full.bytes, good, bytes);
+	memset(full.bytes + bytes, 0, prefix - bytes);
+	capture_slot(&s, &full);
+	assert(s.changed_prefix == prefix && s.changed_bytes == prefix);
+	assert(assess_response(&s) == counted);
+	if (prefix > bytes) {
+		s.received_upiu_bytes = prefix;
+		assert(assess_response(&s) == SHIBA_INVALID);
+		s.received_upiu_bytes = bytes;
+		s.upiu_capacity = prefix - 1;
+		assert(assess_response(&s) == SHIBA_INVALID);
+		s.upiu_capacity = sizeof(full.bytes);
+		s.rsp.header.response = 0;
+		assert(assess_response(&s) == SHIBA_INVALID);
 	}
-	if (bytes < sizeof(slot)) {
-		p[bytes] = 0;
-		assert(!overwritten(&slot, bytes));
+	for (size_t i = 0; i < prefix; i++) {
+		/* A collision is indistinguishable from an unwritten byte. */
+		slot = full;
+		slot.bytes[i] = marked.bytes[i];
+		capture_slot(&s, &slot);
+		assert(assess_response(&s) == SHIBA_INVALID);
 	}
-	memset(&slot, 0xff, sizeof(slot));
-	memcpy(&slot, bad, error_byte);
-	assert(!overwritten(&slot, bytes));
-	memset(p + error_byte, 0, bytes - error_byte);
-	assert(overwritten(&slot, bytes) && !memcmp(&slot, good, bytes));
+	for (size_t i = 0; i <= sizeof(marked.bytes); i++) {
+		bool expected = i == bytes || i == prefix;
+
+		slot = marked;
+		memcpy(slot.bytes, good, min(i, bytes));
+		if (i > bytes)
+			memset(slot.bytes + bytes, 0, i - bytes);
+		capture_slot(&s, &slot);
+		assert(assess_response(&s) == (expected ? counted : SHIBA_INVALID));
+		s.received_upiu_bytes = 0;
+		assert(assess_response(&s) == (expected ? SHIBA_COVERED_ONLY : SHIBA_INVALID));
+		s.received_upiu_bytes = bytes;
+	}
+	/* Hide the error in a hypothetical zero-padded short DMA. Even the
+	 * entire marked slot now matches the good completion byte for byte.
+	 */
+	slot = marked;
+	memcpy(slot.bytes, bad, error_byte);
+	memset(slot.bytes + error_byte, 0, prefix - error_byte);
+	assert(!memcmp(&slot, &full, sizeof(slot)));
+	capture_slot(&s, &slot);
+	s.received_upiu_bytes = error_byte;
+	assert(assess_response(&s) == SHIBA_INVALID);
+	s.received_upiu_bytes = 0;
+	assert(assess_response(&s) == SHIBA_COVERED_ONLY);
+	for (s.ocs = 1; s.ocs <= 0xf; s.ocs++)
+		assert(assess_response(&s) == SHIBA_INVALID);
 }
 
 /* Hold OCS and normalized status constant. Compare the entire response slot,
@@ -766,6 +820,7 @@ static unsigned check_prefixes(const struct outcome *source, unsigned tag,
 	const size_t bytes = source->received;
 	struct shiba_rpmb_status s = {
 		.tag = tag, .ocs = OCS_SUCCESS, .upiu_capacity = 512,
+		.changed_prefix = bytes, .changed_bytes = bytes,
 		.result = source->result, .received_upiu_bytes = bytes,
 	};
 	struct utp_upiu_rsp good = {}, bad;
@@ -773,33 +828,34 @@ static unsigned check_prefixes(const struct outcome *source, unsigned tag,
 	encode_response(&good, tag, source);
 	assert(first_match <= error_byte && error_byte < bytes && bytes <= sizeof(good));
 	s.rsp = good;
-	assert(source->result ? initial_reset(&s) : valid_response(&s, 0));
+	assert(assess_response(&s) == (source->result ? SHIBA_RESET_NOTICE : SHIBA_GOOD));
 	for (unsigned ocs = 1; ocs <= 0xf; ocs++) {
 		s.ocs = ocs;
-		assert(!initial_reset(&s) && !valid_response(&s, 0));
+		assert(assess_response(&s) == SHIBA_INVALID);
 	}
 	s.ocs = OCS_SUCCESS;
 	bad = good;
 	/* Nonzero low residual byte on GOOD, or nonzero ASCQ on a reset. */
 	((u8 *)&bad)[error_byte] = 1;
 	s.rsp = bad;
-	assert(!initial_reset(&s) && !valid_response(&s, 0));
-	check_fill(&good, &bad, bytes, error_byte);
+	assert(assess_response(&s) == SHIBA_INVALID);
+	check_markers(s, &good, &bad, error_byte);
 	for (size_t n = 0; n < bytes; n++) {
 		memset(&s.rsp, 0xaa, sizeof(s.rsp));
 		prepare_response(&s.rsp);
 		memcpy(&s.rsp, &good, n);
 		assert((memcmp(&s.rsp, &good, sizeof(good)) == 0) == (n >= first_match));
 		s.received_upiu_bytes = n;
-		assert(!initial_reset(&s) && !valid_response(&s, 0));
+		assert(assess_response(&s) == SHIBA_INVALID);
 
 		prepare_response(&s.rsp);
 		memcpy(&s.rsp, &bad, n);
 		assert((memcmp(&s.rsp, &good, sizeof(good)) == 0) ==
 		       (n >= first_match && n <= error_byte));
-		assert(!initial_reset(&s) && !valid_response(&s, 0));
+		assert(assess_response(&s) == SHIBA_INVALID);
 		s.received_upiu_bytes = 0;
-		assert(!initial_reset(&s) && !valid_response(&s, 0));
+		assert(assess_response(&s) == (n >= first_match && n <= error_byte ?
+		       SHIBA_COVERED_ONLY : SHIBA_INVALID));
 	}
 	return bytes;
 }
@@ -820,48 +876,56 @@ static void check_delivery(void)
 		cuts += check_prefixes(&descriptor, tag, 37, sense + 3);
 	}
 	printf("Shiba UPIU rejected %u short valid and %u short malformed copies\n", cuts, cuts);
+	puts("Shiba marker prefixes 0..512 checked, six padded short replies stayed uncounted");
 }
 
 static void check_lengths(void)
 {
 	struct shiba_rpmb_status s = {
 		.tag = 17, .ocs = OCS_SUCCESS, .upiu_capacity = 512, .received_upiu_bytes = 32,
+		.changed_prefix = 32, .changed_bytes = 32,
 		.rsp.header = { .lun = UFS_UPIU_RPMB_WLUN, .task_tag = 17,
 				.transaction_code = UPIU_TRANSACTION_RESPONSE },
 	};
 	struct utp_upiu_rsp *rsp = &s.rsp;
 
 	/* Hold the other two lengths fixed while varying each one. */
+	s.upiu_capacity = ALIGNED_UPIU_SIZE + 1;
+	assert(assess_response(&s) == SHIBA_INVALID);
+	s.upiu_capacity = ALIGNED_UPIU_SIZE;
+	s.received_upiu_bytes = SIZE_MAX;
+	assert(assess_response(&s) == SHIBA_INVALID);
 	for (unsigned bytes = 0; bytes <= 512; bytes++) {
 		s.received_upiu_bytes = bytes;
-		assert(valid_response(&s, 0) == (bytes == 32));
+		assert((assess_response(&s) == SHIBA_GOOD) == (bytes == 32));
 	}
 	s.received_upiu_bytes = 32;
 	for (unsigned len = 0; len <= UINT16_MAX; len++) {
 		rsp->header.data_segment_length = htobe16(len);
-		assert(valid_response(&s, 0) == (len == 0));
+		assert((assess_response(&s) == SHIBA_GOOD) == (len == 0));
 	}
 	s.result = rsp->header.status = SAM_STAT_CHECK_CONDITION;
+	s.changed_prefix = s.changed_bytes = 52;
 	memcpy(rsp->sr.sense_data, fixed_reset.sense, sizeof(fixed_reset.sense));
 	rsp->sr.sense_data_len = htobe16(18);
 	rsp->header.data_segment_length = htobe16(20);
 	for (unsigned bytes = 0; bytes <= 512; bytes++) {
 		s.received_upiu_bytes = bytes;
-		assert(initial_reset(&s) == (bytes == 52));
+		assert((assess_response(&s) == SHIBA_RESET_NOTICE) == (bytes == 52));
 	}
 	s.received_upiu_bytes = 52;
 	for (unsigned capacity = 0; capacity <= 512; capacity++) {
 		s.upiu_capacity = capacity;
-		assert(initial_reset(&s) == (capacity >= 52));
+		assert((assess_response(&s) == SHIBA_RESET_NOTICE) == (capacity >= 52));
 	}
 	for (unsigned len = 0; len <= UINT16_MAX; len++) {
 		rsp->header.data_segment_length = htobe16(len);
-		assert(initial_reset(&s) == (len == 20));
+		assert((assess_response(&s) == SHIBA_RESET_NOTICE) == (len == 20));
 	}
 	rsp->header.data_segment_length = htobe16(20);
 	for (unsigned len = 0; len <= UINT16_MAX; len++) {
 		rsp->sr.sense_data_len = htobe16(len);
-		assert(initial_reset(&s) == (len == 18));
+		assert((assess_response(&s) == SHIBA_RESET_NOTICE) == (len == 18));
 	}
 }
 
