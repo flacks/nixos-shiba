@@ -832,6 +832,33 @@ the original request from cleanup after the 12-second timeout. A returned
 descriptor only establishes that the transport released the buffer.
 It cannot show which KeyMint code ran or whether it accessed storage.
 
+#### Locked IPC result
+
+The control and disposable test ran on the same USB boot before manual
+unlock. The table shows increments from immediately before each operation
+through client close. The initial idle interval had no activity.
+
+| Operation | Connect returned | Connection accepted | Data buffer returned | All RX buffers | Data delivered | Close returned |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hardware info (version 3, TEE) | 1 | 1 | 1 | 2 | 1 | 1 |
+| GenerateKey (12-second reply timeout) | 1 | 1 | 1 | 1 | 0 | 1 |
+| New hardware-info connection (5-second timeout) | 1 | 0 | 0 | 0 | 0 | 1 |
+
+All three samples taken while GenerateKey was waiting already showed the
+data descriptor returned. The only RX buffer was the connection response.
+The follow-up connection descriptor also returned while the client waited,
+but no connection response reached Linux. There were no queue errors, drops
+or peer disconnects. The counts stayed unchanged through manual unlock.
+
+This rules out the Linux client overlooking a reply already in its read
+queue on this run. No key blob was returned. In `trusty-virtio.c`,
+`check_all_vqs()` checks both queues on the same worker. It continued
+processing outbound completions after the missing reply. To distinguish
+a pending inbound buffer from silence on the receive queue, compare the
+receive ring's used index with Linux's consumed count during the wait and
+after the subsequent close. Keep the observation read-only and preserve
+the KeyMint port filter and storage restrictions.
+
 ### Qualification sequence
 
 1. In a separate isolated test, check which KeyMint operations are available
