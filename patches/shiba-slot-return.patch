@@ -1,0 +1,7 @@
+diff --git a/drivers/scsi/sd-shiba-confirm.c b/drivers/scsi/sd-shiba-confirm.c
+index 03982d5e3fd5a468921d7a9df649b5328ef6a27a..871bdd1f0284c7c1a799fbb45396bcfbd17b8b31 100644
+--- a/drivers/scsi/sd-shiba-confirm.c
++++ b/drivers/scsi/sd-shiba-confirm.c
+@@ -43 +43 @@ static int slot_prepare(u8 *data)
+-	    data[48] != 2 || data[49] != 0x0a ||
++	    (data[48] != 2 && data[48] != 3) || data[49] != 0x0a ||

@@ -23,7 +23,8 @@ def verify(before, again, after=None):
         raise ValueError("Need two matching complete reads")
     if before[:8] != b"DEVI\x03\x00\x13\x00":
         raise ValueError("Expected Pixel DevInfo v3.19")
-    if before[48:50] != b"\x02\x0a" or before[52] not in (1, 2, 3) or before[53] != 12:
+    if (before[48] not in (2, 3) or before[49] != 10
+            or before[52] not in (1, 2, 3) or before[53] != 12):
         raise ValueError("Unexpected slot flags or retry counts")
     if after is not None and after != before[:53] + b"\x0e" + before[54:]:
         raise ValueError("Expected only the B success bit to change")

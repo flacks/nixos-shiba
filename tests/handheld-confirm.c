@@ -247,19 +247,25 @@ int main(void)
 			continue;
 		for (int b = 0; b < 256; b++) {
 			reset();
-			if (b == disk[i] || (i == 52 && b >= 1 && b <= 3))
+			if (b == disk[i] || (i == 48 && b == 3) ||
+			    (i == 52 && b >= 1 && b <= 3))
 				continue;
 			original[i] = disk[i] = b;
 			assert(slot_transaction(&device, expected, true) == -ESTALE);
 			assert(!writes && !spent);
 		}
 	}
-	for (int left = 1; left <= 3; left++) {
-		reset();
-		disk[52] = original[52] = left;
-		assert(!slot_transaction(&device, expected, true));
-		original[53] = 14;
-		assert(!memcmp(original, disk, sizeof(disk)));
+	for (int android = 2; android <= 3; android++) {
+		for (int left = 1; left <= 3; left++) {
+			reset();
+			disk[48] = original[48] = android;
+			disk[52] = original[52] = left;
+			assert(!slot_transaction(&device, expected, false));
+			assert(!writes && !memcmp(original, disk, sizeof(disk)));
+			assert(!slot_transaction(&device, expected, true));
+			original[53] = 14;
+			assert(!memcmp(original, disk, sizeof(disk)));
+		}
 	}
 	reset();
 	disk[8191] ^= 1;

@@ -14,6 +14,8 @@ RELEASES = {
     "a": ("2026121001", "6ee3096eb3413cd70201a10306997cfd613b4d3b37c713ef5039974384187c6c"),
     "b": ("2026120601", "f5e91d80000a0c8f1ad4ad68a4bade502655b2586c9958d5198da6d6358bfe2a"),
 }
+# Diagnostic only. A staged update never becomes a qualified baseline here.
+UPDATE_B = ("2026121601", "f0e1b1266b424d9ef816842a46bcd9718a47089c584a362ce98a17da6596a0b7")
 BOOT = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo", "vbmeta", "pvmfw")
 FIRMWARE = {"abl", "bl1", "bl2", "bl31", "gcf", "gsa", "gsa_bl1", "ldfw", "pbl", "tzsw"}
 IDLE = "misc command-empty merge-none"
@@ -71,8 +73,7 @@ def recovery_copy(path, expected):
     return original
 
 
-def factory_records(path, slot, restore, installed=None, tested_sha256=None):
-    release, expected = RELEASES[slot]
+def archive_records(path, release, expected):
     prefix = f"shiba-install-{release}/"
     with path.open("rb") as source:
         if digest(source) != expected:
@@ -86,6 +87,11 @@ def factory_records(path, slot, restore, installed=None, tested_sha256=None):
                 member = archive.getinfo(prefix + name + ".img")
                 with archive.open(member) as image:
                     result[name] = member.file_size, digest(image)
+    return result
+
+
+def factory_records(path, slot, restore, installed=None, tested_sha256=None):
+    result = archive_records(path, *RELEASES[slot])
     recovery = restore / f"boot_{slot}.img"
     original = recovery_copy(recovery, result["boot"])
     if installed is not None:
@@ -95,18 +101,34 @@ def factory_records(path, slot, restore, installed=None, tested_sha256=None):
     return {f"{name}_{slot}": value for name, value in result.items()}
 
 
-def compare(lines, expected):
+def compare(lines, expected, update_b=None):
     if len(lines) != len(expected) + 2 or lines[0] != IDLE or lines[-1] != IDLE:
         raise ValueError("Incomplete capture or unexpected update state")
     remaining = dict(expected)
+    changed, staged, original = [], [], []
     for line in lines[1:-1]:
         label, size, sha = line.split()
         if label not in remaining:
             raise ValueError("Unknown or duplicate partition")
-        if (int(size), sha) != remaining.pop(label):
-            raise ValueError(f"Unexpected bytes in {label}")
+        actual = int(size), sha
+        baseline = remaining.pop(label)
+        candidate = update_b.get(label) if update_b else None
+        if actual != baseline:
+            if not update_b:
+                raise ValueError(f"Unexpected bytes in {label}")
+            if actual == candidate:
+                staged.append(label)
+            else:
+                changed.append(label)
+        elif candidate is not None and candidate != baseline:
+            original.append(label)
     if remaining:
         raise ValueError("Missing partitions")
+    if staged or changed:
+        groups = (("matches update", staged), ("still baseline", original),
+                  ("unexpected", changed))
+        detail = " | ".join(f"{key}={','.join(sorted(names))}" for key, names in groups if names)
+        raise ValueError(f"Slot verification failed | {detail}")
 
 
 def main():
@@ -117,13 +139,23 @@ def main():
     parser.add_argument("factory_b", type=Path)
     parser.add_argument("--installed-b", type=Path, help="Compare B to the qualified v4 trial")
     parser.add_argument("--tested-sha256", help="Digest from the independent USB boot test")
+    parser.add_argument("--diagnose-b-update", type=Path, metavar="ZIP",
+                        help=f"Explain mismatches using the signed {UPDATE_B[0]} ZIP. "
+                             "Keep the original pass criteria.")
     args = parser.parse_args()
     if (args.installed_b is None) != (args.tested_sha256 is None):
         parser.error("--installed-b and --tested-sha256 must be supplied together")
     expected = factory_records(args.factory_a, "a", args.restore)
     expected.update(factory_records(args.factory_b, "b", args.restore,
                                     args.installed_b, args.tested_sha256))
-    compare(args.capture.read_text(encoding="ascii").splitlines(), expected)
+    update_b = None
+    if args.diagnose_b_update:
+        records = archive_records(args.diagnose_b_update, *UPDATE_B)
+        update_b = {f"{name}_b": value for name, value in records.items()}
+    try:
+        compare(args.capture.read_text(encoding="ascii").splitlines(), expected, update_b)
+    except ValueError as error:
+        parser.error(str(error))
     common = sorted(FIRMWARE | {"modem"})
     if any(expected[name + "_a"] != expected[name + "_b"] for name in common):
         raise ValueError("The slots have different firmware payloads")

@@ -36,6 +36,25 @@ class Slots(unittest.TestCase):
             with self.assertRaises(ValueError):
                 proof["verify"](before, again)
 
+    def test_return_from_android(self):
+        raw = bytearray(8192)
+        struct.pack_into("<IHH", raw, 0, 0x49564544, 3, 19)
+        raw[48:56] = bytes([3, 10, 0, 0, 3, 12, 0, 0])
+        after = raw.copy()
+        after[53] = 14
+        self.assertEqual(proof["verify"](raw, raw, after), check["record"](raw)[1])
+        after[48] = 2
+        with self.assertRaises(ValueError):
+            proof["verify"](raw, raw, after)
+        for index, valid in ((48, {2, 3}), (49, {10}), (52, {1, 2, 3}), (53, {12})):
+            for value in range(256):
+                if value in valid:
+                    continue
+                changed = raw.copy()
+                changed[index] = value
+                with self.assertRaises(ValueError):
+                    proof["verify"](changed, changed)
+
     def test_devinfo(self):
         def decode(raw):
             return subprocess.run(["bash", ROOT / "tools/shiba-slot-status.sh", "--decode"],
@@ -106,6 +125,31 @@ class Slots(unittest.TestCase):
                 self.assertTrue(0 < int(pages) * 8 <= int(sectors))
                 names.add(name)
         self.assertEqual(names, set(check["BOOT"]) | check["FIRMWARE"] | {"modem"})
+
+    def test_interrupted_update_still_rejected(self):
+        record = check["record"]
+        baseline = {"boot_a": record(b"A"), "boot_b": record(b"NixOS"),
+                    "vendor_boot_b": record(b"vendor"), "modem_b": record(b"shared")}
+        update = {"boot_b": record(b"Android"), "vendor_boot_b": record(b"new vendor"),
+                  "modem_b": record(b"shared")}
+
+        def capture(values):
+            return [idle, *(f"{k} {n} {digest}" for k, (n, digest) in values.items()), idle]
+
+        check["compare"](capture(baseline), baseline, update)
+        mixed = baseline | {"boot_b": update["boot_b"]}
+        with self.assertRaises(ValueError) as raised:
+            check["compare"](capture(mixed), baseline, update)
+        self.assertIn("matches update=boot_b", str(raised.exception))
+        self.assertIn("still baseline=vendor_boot_b", str(raised.exception))
+        self.assertNotIn("modem_b", str(raised.exception))
+        for other in (baseline | update, mixed | {"boot_a": record(b"unexpected")},
+                      mixed | {"vendor_boot_b": record(b"unknown")}):
+            with self.assertRaises(ValueError):
+                check["compare"](capture(other), baseline, update)
+        for lines in (capture(mixed)[:-1], ["pending", *capture(mixed)[1:]]):
+            with self.assertRaises(ValueError):
+                check["compare"](lines, baseline, update)
 
     def test_firmware(self):
         start = 112 + 17 * 104

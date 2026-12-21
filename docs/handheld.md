@@ -7,6 +7,10 @@ Unlocking mounts the installed ext4 root read-write. Stage 2 comes
 from the installed generation, so a normal login and system changes persist.
 Building a new first stage does not upgrade that generation.
 
+**Current recovery path.** After the [GrapheneOS reference boot](#return-from-grapheneos),
+the phone needs the tested v4 NixOS image over USB. Android has replaced
+the NixOS boot image on B. A remains the confirmed Android slot.
+
 ## Build
 
 Use a Nix host with access to the locked inputs and an aarch64-linux builder.
@@ -519,6 +523,50 @@ selecting the known Android slot, then let Android finish booting. Treat
 restoration of an overwritten boot image as a separate operation. Restoring
 its bytes alone does not restore boot metadata.
 
+#### Return from GrapheneOS
+
+Before the reference boot, two independent captures matched all 36 ranges
+with the qualified `usb-reconnect-2` image on B. Fastboot selected A and
+reported three attempts. The first RAM boot returned to fastboot after a
+bootloader allocation failure on `vendor_boot_a`. The same image then
+booted from a fresh fastboot session. Android reported boot complete on
+the expected build and slot with the expected vbmeta digest. A was marked
+successful with three attempts remaining.
+
+The host requested a clean reboot without checking the update engine's
+progress. Fastboot reported no snapshot merge. B had both its successful
+and unbootable bits set. The host kept A selected and loaded the verified
+NixOS kernel over USB. The encrypted root unlocked by SSH and reached
+the installed generation. Two complete reads agreed on the following
+comparison against the signed releases.
+
+| Measured ranges | Match |
+| --- | --- |
+| All 18 on A | `2026121001` |
+| B boot, init_boot, dtbo, vbmeta and pvmfw | `2026121601` |
+| B vendor_boot and vendor_kernel_boot | `2026120601` |
+| B bootloader components and modem | Identical in the two B releases |
+
+The two vendor images differ within the ranges covered by the new signed
+descriptors. The NixOS boot image is gone. The empty boot command and
+idle merge record did not rule out a partially written update. These
+measurements do not identify when the updater stopped or the contents of
+the shared logical partitions. Do not select or confirm this B.
+
+To explain a failed check, append
+`--diagnose-b-update /private/path/shiba-install-2026121601.zip`
+to the original installed-image check. Keep the original A and B archives
+and recovery copies as the baseline. The tool pins the additional ZIP by
+digest and reports changed ranges matching that update, ranges still on
+the original version and unexpected differences. It still exits with
+failure for **any** mismatch, even if all changed ranges match the update.
+Identical ranges cannot identify an update stage.
+
+Before considering another installation, let Android finish its own
+update process, verify the successful slot and requalify the resulting
+pair. Preserve the USB boot option through that process. A successful
+boot flag on B does not protect its images from the Android updater.
+
 ### Manual B confirmation experiment
 
 On this phone the flags at offset 53 were `0x04` after the first normal
@@ -582,7 +630,8 @@ There is no boot service or automatic invocation.
 
 Both requests require the physical-root grant, the reviewed disk and
 partition, two matching fresh reads, and an exact digest match. A must be
-inactive and successful with its observed flags and retry count. B must
+inactive and successful with flags `0x0a` and two or three tries. The
+three-try case passed the synthetic transaction tests only. B must
 be active and unconfirmed with one to three tries remaining and
 `fastboot_ok` set. The only permitted change is bit 1 at byte 53
 (`0x0c` to `0x0e`). The transport admits only the
@@ -625,6 +674,7 @@ KeyMint and reconnect patches separately with
 ```sh
 git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
 git -C "$LINUX_SHIBA" diff --full-index a3746773507d 578b414c3a53 -- drivers include | cmp - patches/shiba-slot-confirm.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=0 99ebe5f34df7 70a3d4d0bdba -- drivers/scsi/sd-shiba-confirm.c | cmp - patches/shiba-slot-return.patch
 git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers include | cmp - patches/shiba-trusty-keymint.patch
 git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
@@ -1006,6 +1056,22 @@ that all boots work without writes. Keep the existing NixOS UFS policy
 and the passphrase fallback in place during qualification. See
 [boot and update policy](#boot-and-update-policy) before considering
 an Android boot with NixOS installed on B.
+
+On the measured `2026121001` boot, the observer armed at 1.26 seconds.
+The device registered the RPMB LUN as `sg1`. The data mount completed
+at 13.77 seconds.
+
+| Window | Single | Paired | Errors | Incomplete |
+| --- | ---: | ---: | ---: | ---: |
+| Before data | 10 | 0 | 1 | 0 |
+| After data | 8 | 3 | 0 | 0 |
+
+The second window shows that the observer could detect paired commands.
+The first is inconclusive. The counter discards the affected sequence
+after an error. The available proxy logs did not establish a retry or
+identify the discarded request. A subsequent observer should distinguish
+initial unit attention, dispatch rejection, residual transfer and
+sequence errors before drawing conclusions about read-only operation.
 
 #### Trusty log counters
 
