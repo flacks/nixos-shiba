@@ -18,6 +18,13 @@ def build(tmp, kernel, standalone=False):
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
     fields, steps = ufs_queue.owner_state(kernel, core)
     (fixture / "owner.h").write_text("struct ufs_hba {\n" + fields + "};\n" + steps)
+    if standalone:
+        # Replay the SCSI path's response-slot initialization before each short copy.
+        prepare = ufs_queue.between(core, "static void ufshcd_prepare_utp_scsi_cmd_upiu(", "\n}")
+        clear, = re.findall(r"^\s*memset\(lrbp->ucd_rsp_ptr, [^;]+;", prepare, re.MULTILINE)
+        (fixture / "prepare.h").write_text(
+            "static void prepare_response(struct utp_upiu_rsp *rsp)\n{\n"
+            + clear.replace("lrbp->ucd_rsp_ptr", "rsp") + "\n}\n")
     # Use the kernel frame layout and operation numbers verbatim. The
     # host fixture supplies allocation, locking and byte-order helpers.
     rpmb = (kernel / "include/linux/rpmb.h").read_text()

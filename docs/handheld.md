@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`793004b0a40218ea78acf7c0710ef06650ab90d1`. Verify the v4, maintenance,
+`7532e818ba54ee892a4ed7f25b4305d36dbb6a0c`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -1417,6 +1417,21 @@ intact address failure with an empty data field. A transport error
 cannot produce that result. A failed transfer or inconsistent reply
 retires the port and leaves the caller's entire output zeroed.
 
+The simulated transport can also claim a full count after a partial
+copy. Both valid frame types end in a zero byte. With a zeroed buffer
+the old reader accepted a 511-byte copy reported as 512 bytes. The
+reader now initializes each frame's result and type to `0xffff`.
+Every accepted result and type must overwrite all four bytes. The
+transport must leave uncopied bytes untouched. This catches missing
+tails even in the first frame of a pair. Trusty still needs to
+authenticate the frame contents.
+
+The host test omits each possible suffix and each individual result
+or type byte, keeping the reported transfer size and successful UFS
+completion fixed. It covers a counter query, a single read, an address
+miss and both positions in a pair. All 2,575 cases returned `-EPROTO`,
+cleared the output and prevented another request on the same port.
+
 The first valid query on a fresh port must pass a
 [no-data readiness check](#no-data-readiness-test) before sending a frame.
 One clean result suffices. The only retry is a second readiness check
@@ -1470,8 +1485,38 @@ The host tests sweep all 65,536 values of each 16-bit length field,
 vary the receipt count from 0 through 512 and vary the capacity with
 the receipt count held fixed. They inject 303 completion failures
 across the counter query and one- and two-block reads. Each failure
-closes the adapter, returns an
-empty output buffer and prevents any retry on the same port.
+closes the adapter, returns an empty output buffer and prevents any
+retry on the same port.
+
+#### What a successful completion can establish
+
+The reader rejects every nonzero four-bit controller status, including
+the response size mismatch status. To test what the remaining fields
+can establish, the fixture holds controller success and the SCSI result
+fixed. It runs the kernel's response buffer initialization, copies each
+possible prefix and compares all 52 bytes with a complete response.
+These are synthetic replies based on the [no-data test](#no-data-readiness-test).
+The test assumes an undetected short copy. Neither handset command
+demonstrated such a fault.
+
+| Synthetic reply | Declared bytes | Shortest identical prefix with tag 13 | Error hidden by the cleared tail |
+| --- | ---: | ---: | --- |
+| GOOD | 32 | 4 | Residual of one |
+| Fixed reset sense | 52 | 47 | Nonzero sense qualifier |
+| Descriptor reset sense | 42 | 37 | Nonzero sense qualifier |
+
+With tag zero the GOOD prefix drops to three bytes. Across both tags
+the reader rejected 252 short copies of valid replies and 252 of
+malformed replies when given the actual copy length. A missing count
+also failed. Reconstructing a count from the header would lose the
+distinction in the table.
+
+Filling the UPIU buffer with `0xff` detects each single-byte hole in these
+examples, but a valid byte can equal the fill. Padding a short copy
+with zeros can also erase the fill and hide the error. Keep the fill
+experiment in the host fixture. Using controller success alone would
+require a separate guarantee that a short response cannot complete
+successfully on this path.
 
 ```sh
 python3 -B tests/keymint-reference/rpmb_reader.py "$LINUX_SHIBA"

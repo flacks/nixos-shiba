@@ -105,6 +105,7 @@ struct fixture {
 	struct rpmb_frame expected;
 	struct shiba_rpmb_reply response;
 	ssize_t sent, received;
+	size_t skip_at, skip_bytes;
 	struct outcome ready[2], out, in;
 	int ready_rc[2];
 	unsigned checks, sends, receives;
@@ -166,6 +167,21 @@ static bool begin(struct fixture *f, int phase)
 	return true;
 }
 
+static void encode_response(struct utp_upiu_rsp *rsp, unsigned tag,
+			    const struct outcome *source)
+{
+	unsigned segment = source->sense_len ? 2 + source->sense_len : 0;
+
+	rsp->header.transaction_code = UPIU_TRANSACTION_RESPONSE;
+	rsp->header.lun = UFS_UPIU_RPMB_WLUN;
+	rsp->header.task_tag = tag;
+	rsp->header.response = source->code;
+	rsp->header.status = source->result;
+	rsp->header.data_segment_length = htobe16(segment);
+	rsp->sr.sense_data_len = htobe16(source->sense_len);
+	memcpy(rsp->sr.sense_data, source->sense, sizeof(source->sense));
+}
+
 static bool complete(struct fixture *f, int phase, const struct outcome *source,
 		     struct shiba_rpmb_status *status)
 {
@@ -173,7 +189,6 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	struct scsi_cmnd same = f->token;
 	enum disruption fault = f->fault_phase == phase ? f->disrupt : NONE;
 	struct utp_upiu_rsp *rsp = &status->rsp;
-	unsigned segment = source->sense_len ? 2 + source->sense_len : 0;
 
 	if (fault == RESET_DISPATCHED)
 		shiba_ready_revoke(hba);
@@ -189,14 +204,7 @@ static bool complete(struct fixture *f, int phase, const struct outcome *source,
 	 */
 	status->upiu_capacity = 128 * 4;
 	status->received_upiu_bytes = source->received;
-	rsp->header.transaction_code = UPIU_TRANSACTION_RESPONSE;
-	rsp->header.lun = UFS_UPIU_RPMB_WLUN;
-	rsp->header.task_tag = f->token.tag;
-	rsp->header.response = source->code;
-	rsp->header.status = source->result;
-	rsp->header.data_segment_length = htobe16(segment);
-	rsp->sr.sense_data_len = htobe16(source->sense_len);
-	memcpy(rsp->sr.sense_data, source->sense, sizeof(source->sense));
+	encode_response(rsp, f->token.tag, source);
 	switch (fault) {
 	case BAD_OCS: status->ocs = 1; break;
 	case BAD_RESULT: status->result |= 1 << 16; break;
@@ -303,16 +311,20 @@ static ssize_t receive_frames(void *ctx, struct rpmb_frame *frames, size_t bytes
 			      struct shiba_rpmb_status *status)
 {
 	struct fixture *f = ctx;
+	size_t end = f->skip_at + f->skip_bytes;
 
 	assert(!memchr_inv(status, 0, sizeof(*status)));
 	assert(f->sends == f->receives + 1);
 	f->receives++;
 	assert(bytes == (f->query.blocks == 2 ? 1024 : 512));
-	assert(!memchr_inv(frames, 0, bytes));
+	for (size_t i = 0; i < bytes / sizeof(*frames); i++)
+		assert(!memchr_inv(&frames[i], 0, offsetof(struct rpmb_frame, result)));
 	if (!begin(f, RECEIVING))
 		return -EIO;
-	/* Fill the private staging buffer even on error to test containment. */
-	memcpy(frames, &f->response, bytes);
+	/* A short copy and the count reported by the transport vary independently. */
+	assert(f->skip_at <= end && end <= bytes);
+	memcpy(frames, &f->response, f->skip_at);
+	memcpy((u8 *)frames + end, (const u8 *)&f->response + end, bytes - end);
 	contention(f, RECEIVING);
 	if (!complete(f, RECEIVING, &f->in, status))
 		return -EIO;
@@ -428,6 +440,12 @@ void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, 
 }
 
 #ifdef READER_TEST
+#include "prepare.h"
+
+static const struct outcome descriptor = {
+	.result = 2, .received = 42, .sense_len = 8, .sense = { 0x72, 6, 0x29, 0 },
+};
+
 static struct rpmb_frame request(u16 op, u16 addr, u16 blocks)
 {
 	struct rpmb_frame frame = {
@@ -502,9 +520,6 @@ static void refused_before_out(struct fixture *f, unsigned int checks)
 
 static void check_reset(const struct rpmb_frame *wire)
 {
-	const struct outcome descriptor = {
-		.result = 2, .received = 42, .sense_len = 8, .sense = { 0x72, 6, 0x29, 0 },
-	};
 	struct fixture f;
 
 	for (int i = 0; i < 2; i++) {
@@ -702,6 +717,111 @@ static unsigned check_completions(const struct rpmb_frame *wire)
 	return cases;
 }
 
+/* Host-only control. A different initial fill can expose holes, but a
+ * controller that pads a short reply can overwrite the fill as well.
+ * Never use this observation as a byte count for the reader.
+ */
+static bool overwritten(const struct utp_upiu_rsp *rsp, size_t bytes)
+{
+	const u8 *p = (const u8 *)rsp;
+
+	assert(bytes <= sizeof(*rsp));
+	return !memchr(p, 0xff, bytes) && !memchr_inv(p + bytes, 0xff, sizeof(*rsp) - bytes);
+}
+
+static void check_fill(const struct utp_upiu_rsp *good, const struct utp_upiu_rsp *bad,
+		       size_t bytes, size_t error_byte)
+{
+	struct utp_upiu_rsp slot;
+	u8 *p = (u8 *)&slot;
+
+	memset(&slot, 0xff, sizeof(slot));
+	memcpy(&slot, good, bytes);
+	assert(overwritten(&slot, bytes));
+	for (size_t i = 0; i < bytes; i++) {
+		/* A missing byte and a byte equal to the fill look alike. */
+		u8 saved = p[i];
+
+		p[i] = 0xff;
+		assert(!overwritten(&slot, bytes));
+		p[i] = saved;
+	}
+	if (bytes < sizeof(slot)) {
+		p[bytes] = 0;
+		assert(!overwritten(&slot, bytes));
+	}
+	memset(&slot, 0xff, sizeof(slot));
+	memcpy(&slot, bad, error_byte);
+	assert(!overwritten(&slot, bytes));
+	memset(p + error_byte, 0, bytes - error_byte);
+	assert(overwritten(&slot, bytes) && !memcmp(&slot, good, bytes));
+}
+
+/* Hold OCS and normalized status constant. Compare the entire response slot,
+ * including the bytes that the host cleared before the simulated DMA.
+ */
+static unsigned check_prefixes(const struct outcome *source, unsigned tag,
+			       size_t first_match, size_t error_byte)
+{
+	const size_t bytes = source->received;
+	struct shiba_rpmb_status s = {
+		.tag = tag, .ocs = OCS_SUCCESS, .upiu_capacity = 512,
+		.result = source->result, .received_upiu_bytes = bytes,
+	};
+	struct utp_upiu_rsp good = {}, bad;
+
+	encode_response(&good, tag, source);
+	assert(first_match <= error_byte && error_byte < bytes && bytes <= sizeof(good));
+	s.rsp = good;
+	assert(source->result ? initial_reset(&s) : valid_response(&s, 0));
+	for (unsigned ocs = 1; ocs <= 0xf; ocs++) {
+		s.ocs = ocs;
+		assert(!initial_reset(&s) && !valid_response(&s, 0));
+	}
+	s.ocs = OCS_SUCCESS;
+	bad = good;
+	/* Nonzero low residual byte on GOOD, or nonzero ASCQ on a reset. */
+	((u8 *)&bad)[error_byte] = 1;
+	s.rsp = bad;
+	assert(!initial_reset(&s) && !valid_response(&s, 0));
+	check_fill(&good, &bad, bytes, error_byte);
+	for (size_t n = 0; n < bytes; n++) {
+		memset(&s.rsp, 0xaa, sizeof(s.rsp));
+		prepare_response(&s.rsp);
+		memcpy(&s.rsp, &good, n);
+		assert((memcmp(&s.rsp, &good, sizeof(good)) == 0) == (n >= first_match));
+		s.received_upiu_bytes = n;
+		assert(!initial_reset(&s) && !valid_response(&s, 0));
+
+		prepare_response(&s.rsp);
+		memcpy(&s.rsp, &bad, n);
+		assert((memcmp(&s.rsp, &good, sizeof(good)) == 0) ==
+		       (n >= first_match && n <= error_byte));
+		assert(!initial_reset(&s) && !valid_response(&s, 0));
+		s.received_upiu_bytes = 0;
+		assert(!initial_reset(&s) && !valid_response(&s, 0));
+	}
+	return bytes;
+}
+
+static void check_delivery(void)
+{
+	const struct outcome clean = { .received = 32 };
+	const size_t residual = offsetof(struct utp_upiu_rsp, sr.residual_transfer_count);
+	const size_t sense = offsetof(struct utp_upiu_rsp, sr.sense_data);
+	const unsigned tags[] = { 0, 13 };
+	unsigned cuts = 0;
+
+	for (size_t i = 0; i < sizeof(tags) / sizeof(*tags); i++) {
+		unsigned tag = tags[i];
+
+		cuts += check_prefixes(&clean, tag, tag ? 4 : 3, residual + 3);
+		cuts += check_prefixes(&fixed_reset, tag, 47, sense + 13);
+		cuts += check_prefixes(&descriptor, tag, 37, sense + 3);
+	}
+	printf("Shiba UPIU rejected %u short valid and %u short malformed copies\n", cuts, cuts);
+}
+
 static void check_lengths(void)
 {
 	struct shiba_rpmb_status s = {
@@ -743,6 +863,45 @@ static void check_lengths(void)
 		rsp->sr.sense_data_len = htobe16(len);
 		assert(initial_reset(&s) == (len == 18));
 	}
+}
+
+/* The simulated adapter reports a full transfer and a good UPIU even if
+ * part of one frame was never copied. Keep the other frame intact.
+ */
+static void skip_copy(const struct rpmb_frame *wire, bool miss, size_t at, size_t bytes)
+{
+	struct fixture f;
+
+	init(&f, wire);
+	if (miss) {
+		assert(f.query.blocks == 1 && f.query.operation == RPMB_READ_DATA);
+		memset(f.response.frames[0].data, 0, sizeof(wire->data));
+		f.response.frames[0].result = htobe16(4);
+	}
+	f.skip_at = at;
+	f.skip_bytes = bytes;
+	retired(&f, -EPROTO, 1);
+}
+
+static unsigned check_frame_copies(const struct rpmb_frame *wire, bool miss)
+{
+	const size_t size = sizeof(*wire);
+	const size_t result = offsetof(struct rpmb_frame, result);
+	unsigned frames = be16toh(wire->block_count) == 2 ? 2 : 1;
+	unsigned cases = 0;
+
+	for (unsigned i = 0; i < frames; i++) {
+		for (size_t cut = 0; cut < size; cut++) {
+			skip_copy(wire, miss, i * size + cut, size - cut);
+			cases++;
+		}
+		/* The final prefix already exercises a missing last byte. */
+		for (size_t j = result; j + 1 < size; j++) {
+			skip_copy(wire, miss, i * size + j, 1);
+			cases++;
+		}
+	}
+	return cases;
 }
 
 static void check_faults(const struct rpmb_frame *wire)
@@ -806,10 +965,14 @@ int main(void)
 	check_lifetime(&pair);
 	check_adapter(&pair);
 	check_lengths();
+	check_delivery();
 	unsigned cases = check_completions(&counter) + check_completions(&read)
 			 + check_completions(&pair);
 	printf("Shiba adapter ownership, 16-bit UPIU lengths and %u completion faults passed\n", cases);
 	puts("Shiba RPMB readiness, no OUT retry, single owner and reset in all four phases passed");
+	unsigned skipped = check_frame_copies(&counter, false) + check_frame_copies(&read, false)
+			 + check_frame_copies(&read, true) + check_frame_copies(&pair, false);
+	printf("Shiba RPMB rejected %u incomplete frame copies with full counts\n", skipped);
 	check_faults(&counter);
 	check_faults(&read);
 	check_faults(&pair);
