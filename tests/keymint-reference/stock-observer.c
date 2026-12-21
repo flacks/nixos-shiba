@@ -70,11 +70,17 @@ static void report(const char *phase, const struct ufs_counts *s)
 		  s->suffixes.one, s->suffixes.two, s->suffixes.larger);
 	pr_notice("shiba-ufs %s single=%u paired=%u errors=%u incomplete=%u\n",
 		  phase, s->single, s->paired, s->errors, ufs_incomplete(s));
+	pr_notice("shiba-ufs %s hooks=%u good=%u echoed=%u tagged=%u\n",
+		  phase, s->hooks, s->good, s->echoed, s->tagged);
 	if (s->errors) {
 		if (s->first_reset) {
 			pr_notice("shiba-ufs %s reset status=%u sense=%u q0=%u one=%u\n",
 				  phase, s->reset_status, s->reset_sense, s->reset_q0,
 				  s->reset_one);
+			pr_notice("shiba-ufs %s seen=%u dup=%u lun=%u rsp=%u echo=%u tag=%u code=%u check=%u\n",
+				  phase, s->reset.seen, s->reset.duplicate, s->reset.lun,
+				  s->reset.response, s->reset.echo, s->reset.tag,
+				  s->reset.code, s->reset.check);
 			pr_notice("shiba-ufs %s upiu=%u under=%u over=%u full=%u zero=%u\n",
 				  phase, s->reset.matched, s->reset.underflow, s->reset.overflow,
 				  s->reset.full, s->reset.zero);
@@ -97,29 +103,52 @@ static void report(const char *phase, const struct ufs_counts *s)
 static void ufs_complete(void *unused, struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 {
 	const struct utp_upiu_rsp *rsp = lrbp->ucd_rsp_ptr;
-	unsigned int dw0, segment, len, bytes, resid;
+	unsigned int dw0, result, segment, len, bytes, resid;
 	unsigned long flags;
+	bool response, echo, tag;
 
-	if (lrbp->lun != 0xc4 || !lrbp->cmd || !rsp)
+	if (!lrbp->cmd || !lrbp->cmd->device ||
+	    lrbp->cmd->device->lun != (SCSI_W_LUN_BASE | 0x44) || !rsp)
 		return;
+	dw0 = be32_to_cpu(rsp->header.dword_0);
+	result = be32_to_cpu(rsp->header.dword_1) & MASK_RSP_UPIU_RESULT;
+	response = dw0 >> 24 == UPIU_TRANSACTION_RESPONSE;
+	echo = ((dw0 >> 8) & 0xff) == lrbp->lun;
+	tag = (int)(dw0 & 0xff) == lrbp->task_tag;
+
 	spin_lock_irqsave(&count_lock, flags);
-	if (!active || first_out != lrbp->cmd)
+	if (!active)
 		goto out;
-	if (pending.matched) {
-		first_out = NULL;
+	counts.hooks++;
+	if (response && !result) {
+		counts.good++;
+		counts.echoed += echo;
+		counts.tagged += tag;
+	}
+	if (first_out != lrbp->cmd)
+		goto out;
+	if (pending.seen) {
+		pending = (struct ufs_response){ .seen = true, .duplicate = true };
 		goto out;
 	}
-	dw0 = be32_to_cpu(rsp->header.dword_0);
-	if (dw0 >> 24 != UPIU_TRANSACTION_RESPONSE ||
-	    ((dw0 >> 8) & 0xff) != lrbp->lun || (int)(dw0 & 0xff) != lrbp->task_tag ||
-	    (be32_to_cpu(rsp->header.dword_1) & MASK_RSP_UPIU_RESULT) != SAM_STAT_CHECK_CONDITION)
+	pending.seen = true;
+	pending.lun = lrbp->lun == 0xc4;
+	pending.response = response;
+	pending.echo = echo;
+	pending.tag = tag;
+	pending.code = !(result >> 8);
+	pending.check = (result & 0xff) == SAM_STAT_CHECK_CONDITION;
+	if (!pending.lun || !response || !pending.check)
 		goto out;
 
+	/* Keep diagnostic fields separate from the strict match verdict.
+	 * The controller may not echo all request fields on an error.
+	 */
 	bytes = scsi_bufflen(lrbp->cmd);
 	resid = be32_to_cpu(rsp->sr.residual_transfer_count);
 	segment = be32_to_cpu(rsp->header.dword_2) & MASK_RSP_UPIU_DATA_SEG_LEN;
 	len = be16_to_cpu(rsp->sr.sense_data_len);
-	pending.matched = true;
+	pending.matched = echo && tag && pending.code;
 	pending.underflow = dw0 & (0x20U << 16);
 	pending.overflow = dw0 & (0x40U << 16);
 	pending.full = bytes && bytes == resid;

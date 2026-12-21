@@ -98,8 +98,17 @@ bool check_security_cdb(const uint8_t *cdb, unsigned len, unsigned dir, unsigned
 
 void check_queue_controls(void)
 {
+	const uint8_t ready[7] = { TEST_UNIT_READY };
 	const uint8_t read[10] = { READ_10, [8] = 1 };
 	uint8_t write[10] = { WRITE_10, [8] = 1 };
+
+	/* Check the existing no-data readiness path before considering a
+	 * transport. This fixture stops before any device command.
+	 */
+	assert(!rejected(ready, 6, DMA_NONE, 0, 0xc144, true, false));
+	assert(rejected(ready, 7, DMA_NONE, 0, 0xc144, true, false));
+	assert(rejected(ready, 6, DMA_TO_DEVICE, 1, 0xc144, true, false));
+	assert(rejected(ready, 6, DMA_FROM_DEVICE, 1, 0xc144, true, false));
 
 	for (unsigned i = 0; i < 4; i++)
 		write[5 - i] = SHIBA_UFS_ROOT_START_LBA >> (8 * i);
@@ -125,6 +134,7 @@ int main(void)
 		}
 	}
 	puts("Shiba UFS queue passed 48 SECURITY PROTOCOL denials and five root controls");
+	puts("Shiba UFS queue passed no-data readiness and three malformed controls");
 	return 0;
 }
 #endif

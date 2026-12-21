@@ -19,6 +19,7 @@ struct ufs_sizes {
 
 struct ufs_response {
 	unsigned int sense_len;
+	bool seen, duplicate, lun, response, echo, tag, code, check;
 	bool matched, underflow, overflow, full, zero;
 };
 
@@ -29,6 +30,7 @@ struct ufs_counts {
 	unsigned int status, residual, sequence, split;
 	unsigned int discarded_one, discarded_two;
 	struct ufs_response reset;
+	unsigned int hooks, good, echoed, tagged;
 	bool reset_status, reset_sense, reset_q0, reset_one;
 	unsigned int outs;
 	enum ufs_event expected;

@@ -66,7 +66,7 @@ static bool scsi_command_normalize_sense(const struct scsi_cmnd *cmd,
 #define scsi_bufflen(cmd) ((cmd)->bytes)
 #define spin_lock_irqsave(lock, flags) ((flags) = 0)
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
-static char summary[512];
+static char summary[1024];
 #define pr_notice(...) do { \
 	size_t used = strlen(summary); \
 	int n = snprintf(summary + used, sizeof(summary) - used, __VA_ARGS__); \
@@ -147,29 +147,57 @@ static void reset_controls(void)
 	first_response(&cmd, response(7, 512));
 	assert(!counts.reset_sense && !counts.reset_q0);
 
-	/* Neither a stale response nor a different task can supply evidence. */
+	/* An individual mismatch must prevent a strict match, even when the
+	 * candidate response reports the expected length and residual.
+	 */
 	const uint32_t bad[] = { 0x2120c408, 0x2120c507, 0x2220c407 };
 	for (unsigned int i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
 		rsp = response(8, 512);
 		rsp.header.dword_0 = htobe32(bad[i]);
 		first_response(&cmd, rsp);
-		assert(!counts.reset.matched && !counts.reset.full && !counts.reset_q0);
+		assert(counts.reset.seen && !counts.reset.matched);
+		assert(counts.reset.tag == (i != 0) && counts.reset.echo == (i != 1));
+		assert(counts.reset.response == (i != 2));
+		assert(counts.reset.full == (i != 2) && counts.reset_q0 == (i != 2));
 	}
 	rsp = response(8, 512);
+	rsp.header.dword_1 = htobe32(0x0102);
+	first_response(&cmd, rsp);
+	assert(!counts.reset.code && counts.reset.check && !counts.reset.matched);
+	assert(counts.reset.full && counts.reset_q0);
+	/* Replay the observed classes. The actual nonzero response code
+	 * was not recorded. A zero residual cannot establish a short OUT.
+	 */
+	rsp.header.dword_0 = htobe32(0x2100c407);
+	rsp.sr.residual_transfer_count = 0;
+	first_response(&cmd, rsp);
+	summary[0] = 0;
+	report("before-data", &counts);
+	assert(strstr(summary, "reset status=1 sense=1 q0=1 one=1\n"));
+	assert(strstr(summary, "seen=1 dup=0 lun=1 rsp=1 echo=1 tag=1 code=0 check=1\n"));
+	assert(strstr(summary, "upiu=0 under=0 over=0 full=0 zero=1\n"));
 	rsp.header.dword_1 = 0;
 	first_response(&cmd, rsp);
-	assert(!counts.reset.matched);
+	assert(!counts.reset.matched && !counts.reset.check && !counts.reset.full);
+	assert(counts.hooks == 1 && counts.good == 1 && counts.echoed == 1 && counts.tagged == 1);
+	rsp.header.dword_0 = htobe32(0x21000007);
+	complete_response(&cmd, rsp);
+	rsp.header.dword_0 = htobe32(0x2100c408);
+	complete_response(&cmd, rsp);
+	assert(counts.hooks == 3 && counts.good == 3 && counts.echoed == 2 && counts.tagged == 2);
 	counts = (struct ufs_counts){};
 	start(NULL, &cmd);
 	complete_response(&other, response(8, 512));
 	done(NULL, &cmd);
 	assert(counts.first_reset && !counts.reset.matched && !counts.reset.zero);
+	assert(counts.hooks == 1 && !counts.reset.seen);
 	counts = (struct ufs_counts){};
 	start(NULL, &cmd);
 	complete_response(&cmd, response(8, 512));
 	complete_response(&cmd, response(8, 0));
 	done(NULL, &cmd);
 	assert(counts.first_reset && !counts.reset.matched);
+	assert(counts.reset.duplicate && !counts.reset.zero && !counts.reset.full);
 }
 
 /* Include neither the ioctl interface nor a real file descriptor. */
@@ -243,6 +271,10 @@ static int sink(int fd, int op, sg_io_hdr_t *h)
 		h->cmd.sense.response_code = 0x70;
 		h->cmd.sense_buffer = h->sbp;
 		complete_response(&h->cmd, response(h->sb_len_wr, h->cmd.bytes));
+	} else {
+		struct utp_upiu_rsp good = { .header.dword_0 = htobe32(0x2100c407) };
+
+		complete_response(&h->cmd, good);
 	}
 	done(NULL, &h->cmd);
 	return 0;
@@ -327,7 +359,8 @@ int main(void)
 	assert(!counts.errors && !ufs_incomplete(&counts));
 	report("after-data", &counts);
 	assert(!strcmp(summary, "shiba-ufs after-data s=1/1/1 p=2/0/0 d=0/0/0\n"
-		       "shiba-ufs after-data single=3 paired=2 errors=0 incomplete=0\n"));
+		       "shiba-ufs after-data single=3 paired=2 errors=0 incomplete=0\n"
+		       "shiba-ufs after-data hooks=12 good=12 echoed=12 tagged=12\n"));
 
 	/* Retrying the first OUT of a read also takes three commands. */
 	retry = true;
@@ -358,6 +391,8 @@ int main(void)
 		assert(strstr(summary, "single=0 paired=0 errors=1 incomplete=0\n"));
 		assert(strstr(summary, "ua=1 first_reset=1 "));
 		assert(strstr(summary, "reset status=1 sense=1 q0=1 one=1\n"));
+		assert(strstr(summary, "seen=1 dup=0 lun=1 rsp=1 echo=1 tag=1 code=1 check=1\n"));
+		assert(counts.hooks == calls && counts.good == calls - 1);
 		assert(strstr(summary, "upiu=1 under=1 over=0 full=1 zero=0\n"));
 		assert(strstr(summary, reliable ? "suffix1=0 suffix2=1\n" : "suffix1=1 suffix2=0\n"));
 	}

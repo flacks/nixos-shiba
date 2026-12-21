@@ -1365,6 +1365,13 @@ only on the root LUN with its grant armed and passthrough off.
 The same results held for the flake's pinned display kernel and the
 handheld tree with the slot confirmation hook disabled.
 
+On the handheld tree, the queue also admits the standard six-byte
+TEST UNIT READY with no data on the RPMB LUN. The host fixture rejected
+a seven-byte command and both attempts to attach data. This checks
+admission only. The fixture cannot establish whether the Pixel supports
+that command on the well-known LUN or whether it can consume a startup
+attention there.
+
 With the AOSP sources, the test checks all 12 command bytes and the
 direction and transfer size. It independently submits each of the
 observer fixture's 19 OUT and 12 IN commands to the queue model.
@@ -1427,8 +1434,17 @@ capacity probe with startup attention and race teardown against the
 first OUT, retry and IN. The synthetic replies stay in the fixture.
 Trusty must authenticate real replies. Ownership covers only this
 shared port. No controller reset hook or device-wide exclusion exists
-yet. The phone's response fields on a capacity miss and the actual
-transfer count on startup attention still need qualification.
+yet. The phone's response fields on a capacity miss remain unknown.
+The [observed startup notice](#checking-the-startup-retry-conditions)
+does not meet the retry conditions.
+
+The handheld kernel's `ufshcd_transfer_rsp_status()` propagates
+a nonzero residual unless the response indicates overflow. Its
+`scsi_execute_cmd()` returns the residual and copies a fixed-size
+sense buffer. It does not return the number of sense bytes supplied
+by the device. Passing the buffer capacity as the actual length
+would defeat the truncation check. A hardware transport would need
+to preserve the reported length or decline the retry.
 
 ```sh
 python3 -B tests/keymint-reference/rpmb_reader.py "$LINUX_SHIBA"
@@ -1561,7 +1577,7 @@ Android kernel, `scsi_dispatch_cmd_done` precedes the update to
 at its initial value. A zero there cannot establish what the device
 reported.
 
-The revised observer pairs the first OUT with
+The observer pairs the first OUT with
 `android_vh_ufs_compl_command` before SCSI completion. It checks
 the command identity, UFS response type, LUN, task tag and status.
 It records only flags derived from the UFS response header, length
@@ -1570,22 +1586,61 @@ leaves `upiu=0`. The host fixture covers those cases, duplicate
 completions, short sense, nonzero ASCQ, both residual flags and
 partial, full and zero residual counts.
 
-For a future reference boot, save both extra lines for the same
-`before-data` reset. The following is an example of an unambiguous
-full residual for a one-frame OUT.
+The first paired capture repeated the same ten clean singles, one
+startup attention and one discarded single before the mount. The
+SCSI result was exactly CHECK CONDITION on a 512-byte request.
+`upiu=0` left the response unmatched. Both residual flags were zero
+by construction, so that run provided no evidence of transfer length.
+
+The next revision counts UFS completions on the RPMB LUN (`hooks`).
+For successful UFS responses (`good`) it counts how many echoed
+the LUN (`echoed`) and task tag (`tagged`). The first OUT has a
+separate set of checks. Record all three lines from the same reset.
+This example shows an unambiguous full residual for a one-frame OUT.
 
 ```text
 reset status=1 sense=1 q0=1 one=1
+seen=1 dup=0 lun=1 rsp=1 echo=1 tag=1 code=1 check=1
 upiu=1 under=1 over=0 full=1 zero=0
 ```
 
 `status` requires the exact SCSI result. `sense` requires complete
 current sense data and `q0` confirms ASCQ zero. `one` means 512 bytes
-requested. `under` and `over` reflect the UFS underflow and overflow
+requested. The second line checks for exactly one completion for
+the same SCSI command, the expected request LUN, response type, LUN
+echo, matching task tag, zero UFS response code and CHECK CONDITION.
+Only `upiu=1` confirms all of those checks. The observer can show
+candidate metadata when an echo, tag or code check fails. Keep that
+sample inconclusive.
+
+`under` and `over` reflect the UFS underflow and overflow
 flags. `full` means all requested bytes were reported as residual.
-`zero` means a zero residual, which cannot justify the retry. Keep
-missing or contradictory evidence inconclusive. These fields have
-only been tested on the host.
+`zero` means a zero residual, which cannot justify the retry.
+
+The second temporary boot of GrapheneOS `2026121001` with this
+measurement repeated the earlier SCSI counts. Before the mount, 36 of
+37 UFS completions on the RPMB LUN were successful. After the mount,
+all 25 succeeded. All 61 successful responses echoed the LUN and tag.
+These controls include other commands on the LUN, so their totals can
+exceed the number of SECURITY PROTOCOL commands.
+
+The first OUT produced the following report.
+
+```text
+reset status=1 sense=1 q0=1 one=1
+seen=1 dup=0 lun=1 rsp=1 echo=1 tag=1 code=0 check=1
+upiu=0 under=0 over=0 full=0 zero=1
+```
+
+The LUN and task tag matched. The device returned complete current
+sense with ASCQ zero. The UFS response code was nonzero (`code=0`
+means the zero-code check failed). Neither transfer flag was set,
+and the residual field was zero. This result cannot establish that
+zero bytes were sent. The actual UFS code was not logged. The
+fixture reproduces this combination of flags with a synthetic nonzero
+code. The reader rejects a startup notice with a reported 512-byte
+transfer. Keep that refusal in place. A separate no-data readiness
+test would avoid resending a request with an uncertain outcome.
 
 #### UFS response sizes
 
