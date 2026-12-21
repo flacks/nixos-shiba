@@ -188,6 +188,19 @@ If verification fails, use the touch keyboard or repeat the capture on the
 next boot. Leave normal SSH host checking enabled. The helper leaves the
 installed system's known-hosts file unchanged.
 
+The operator used `shiba-unlock` on both the temporary `keymint-test-1`
+boot and the following `usb-reconnect-2` boot from confirmed B. Each used a
+different early host key verified against its own USB-Cereal capture. Both
+reached the installed system with the same installed SSH identity and the
+encrypted root mounted. The normal boot passed a 1 MiB USB round trip and
+all 36 boot image ranges matched the installation record.
+
+For an automated terminal readiness check, keep the local terminal open
+while checking the remote TTY and `mobile-root.ready`. A probe with
+standard input connected to `/dev/null` exited with SSH status 255 during
+the first test. The operator's interactive command succeeded. A probe
+with an open local pseudo-terminal succeeded on the second boot.
+
 ### Verify the transition to the installed system
 
 After unlock, wait for the stage 2 key on UART. Fetch the stage 1
