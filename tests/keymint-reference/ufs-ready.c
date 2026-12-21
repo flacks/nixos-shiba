@@ -5,16 +5,15 @@
 #include <errno.h>
 #include "ufs-queue.c"
 
-typedef uint16_t u16;
-typedef uint8_t u8;
 enum {
-	SCSI_W_LUN_BASE = 0xc100, UFS_UPIU_WLUN_ID = 0x80, UFS_UPIU_RPMB_WLUN = 0xc4,
 	HZ = 250, REQ_OP_DRV_IN = 1, SAM_STAT_CHECK_CONDITION = 2, UNIT_ATTENTION = 6,
+	RQF_QUIET = 2,
 };
 typedef int atomic_t;
 #define ATOMIC_INIT(x) (x)
 #define noinline __attribute__((noinline))
-#define pr_info(...) ((void)0)
+#define READ_ONCE(x) (x)
+#define pr_info printf
 static int atomic_xchg(int *value, int next)
 {
 	int prior = *value;
@@ -26,69 +25,269 @@ static int atomic_xchg(int *value, int next)
 struct scsi_sense_hdr {
 	u8 response_code, sense_key, asc, ascq;
 };
-struct scsi_exec_args {
-	struct scsi_sense_hdr *sshdr;
-	int *resid;
+struct request {
+	struct scsi_cmnd cmd;
+	unsigned int timeout, rq_flags;
 };
+#define blk_mq_rq_to_pdu(rq) (&(rq)->cmd)
+#define IS_ERR(ptr) ((ptr) == NULL)
+#define PTR_ERR(ptr) (-ENOMEM)
 
+enum fault {
+	NORMAL, BUSY, RECOVERING, NO_MEMORY, BEFORE_ARM, BEFORE_QUEUE, IN_FLIGHT,
+	AFTER_COMPLETION, BETWEEN_REQUESTS, LOST_COMPLETION, WRONG_COMPLETION,
+	SECOND_RESET, SECOND_LOST, REPEATED_NOTICE,
+};
 struct result {
 	int status, resid;
 	struct scsi_sense_hdr sense;
 	unsigned int expected;
+	enum fault fault;
 };
 static const struct result cases[] = {
 	{ .expected = 2 },
-	{ 2, 0, { 0x70, 6, 0x29, 0 }, 2 },
-	{ 2, 0, { 0x72, 6, 0x29, 0 }, 2 },
-	{ 2, 0, { 0x71, 6, 0x29, 0 }, 1 },
-	{ 2, 0, { 0x73, 6, 0x29, 0 }, 1 },
-	{ 2, 0, { 0x70, 6, 0x29, 1 }, 1 },
-	{ 2, 0, { 0x70, 6, 0x28, 0 }, 1 },
-	{ 2, 0, { 0x70, 5, 0x29, 0 }, 1 },
-	{ 0x10002, 0, { 0x70, 6, 0x29, 0 }, 1 },
-	{ 0, 0, { 0x70, 6, 0x29, 0 }, 1 },
+	{ 2, 0, { 0x70, 6, 0x29, 0 }, 2, NORMAL },
+	{ 2, 0, { 0x72, 6, 0x29, 0 }, 2, NORMAL },
+	{ 2, 0, { 0x71, 6, 0x29, 0 }, 1, NORMAL },
+	{ 2, 0, { 0x73, 6, 0x29, 0 }, 1, NORMAL },
+	{ 2, 0, { 0x70, 6, 0x29, 1 }, 1, NORMAL },
+	{ 2, 0, { 0x70, 6, 0x28, 0 }, 1, NORMAL },
+	{ 2, 0, { 0x70, 5, 0x29, 0 }, 1, NORMAL },
+	{ 0x10002, 0, { 0x70, 6, 0x29, 0 }, 1, NORMAL },
+	{ 0, 0, { 0x70, 6, 0x29, 0 }, 1, NORMAL },
 	{ .resid = 1, .expected = 1 },
 	{ .status = -ETIMEDOUT, .expected = 1 },
 	{ .status = 2, .expected = 1 },
+	{ .fault = BUSY },
+	{ .fault = RECOVERING },
+	{ .fault = NO_MEMORY },
+	{ .fault = BEFORE_ARM },
+	{ .fault = BEFORE_QUEUE },
+	{ .fault = IN_FLIGHT, .expected = 1 },
+	{ .fault = AFTER_COMPLETION, .expected = 1 },
+	{ .fault = BETWEEN_REQUESTS, .expected = 1 },
+	{ .fault = LOST_COMPLETION, .expected = 1 },
+	{ .fault = WRONG_COMPLETION, .expected = 1 },
+	{ .fault = SECOND_RESET, .expected = 2 },
+	{ .fault = SECOND_LOST, .expected = 2 },
+	{ 2, 0, { 0x70, 6, 0x29, 0 }, 2, REPEATED_NOTICE },
 };
 static const struct result *reply;
-static unsigned int calls;
+static unsigned int calls, allocated, freed;
+static struct device controller = { "/shiba-ufs-handoff/ufs@13200000" };
+static struct Scsi_Host host = { .hba.dev = &controller };
+static struct scsi_device dev = { .request_queue = &dev };
+static struct request request;
 
-static int scsi_execute_cmd(struct scsi_device *sdev, const unsigned char *cdb,
-			    int op, void *buf, unsigned int len, int timeout, int retries,
-			    const struct scsi_exec_args *args)
+static int scsi_device_busy(struct scsi_device *sdev)
+{
+	assert(sdev == &dev);
+	return reply->fault == BUSY;
+}
+
+static void *reset(void *arg)
+{
+	shiba_ready_revoke(arg);
+	return NULL;
+}
+
+static void interrupt_owner(void)
+{
+	pthread_t thread;
+
+	assert(!pthread_create(&thread, NULL, reset, &host.hba));
+	assert(!pthread_join(thread, NULL));
+	assert(host.hba.shiba_ready.phase == SHIBA_CLOSED && !host.hba.shiba_ready.cmd);
+}
+
+static struct request *scsi_alloc_request(void *queue, int op, int flags)
+{
+	assert(queue == &dev && op == REQ_OP_DRV_IN && !flags);
+	assert(allocated == freed && allocated < 2);
+	if (reply->fault == NO_MEMORY)
+		return NULL;
+	if (reply->fault == BEFORE_ARM)
+		interrupt_owner();
+	allocated++;
+	/* Reuse the same command address for the second request. */
+	request = (struct request){ .cmd = {
+		.device = &dev, .passthrough = true, .sc_data_direction = DMA_NONE,
+		.allowed = -1,
+	} };
+	memset(request.cmd.cmnd, 0xff, sizeof(request.cmd.cmnd));
+	return &request;
+}
+
+static void blk_mq_free_request(struct request *rq)
+{
+	assert(rq == &request && !host.hba.shiba_ready.cmd);
+	assert(++freed == allocated);
+	if (reply->fault == BETWEEN_REQUESTS)
+		interrupt_owner();
+}
+
+static void scsi_normalize_sense(u8 *buf, int len, struct scsi_sense_hdr *hdr)
+{
+	assert(!hdr->response_code && len == sizeof(*hdr));
+	memcpy(hdr, buf, sizeof(*hdr));
+}
+
+static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+{
+#include "ready-completion.h"
+}
+
+static void deny(struct scsi_cmnd *cmd)
+{
+	assert(ufshcd_queuecommand(&host, cmd) == 0 && cmd->sense == 1 && cmd->done == 1);
+	cmd->sense = cmd->done = 0;
+}
+
+static void blk_execute_rq(struct request *rq, bool head)
 {
 	const unsigned char tur[6] = { TEST_UNIT_READY };
+	struct scsi_cmnd *cmd = &rq->cmd;
+	struct scsi_cmnd same = *cmd;
+	enum fault fault = reply->fault;
 
-	assert(++calls <= 2 && sdev->lun == 0xc144);
-	assert(!memcmp(cdb, tur, sizeof(tur)) && op == REQ_OP_DRV_IN && !buf && !len);
-	assert(timeout == 2 * HZ && !retries);
-	assert(!rejected(cdb, sizeof(tur), DMA_NONE, 0, sdev->lun, true, false));
-	assert(!*args->resid && !args->sshdr->response_code);
-	*args->resid = reply->resid;
-	*args->sshdr = reply->sense;
-	return reply->status;
+	assert(head && rq->timeout == 2 * HZ && rq->rq_flags == RQF_QUIET);
+	assert(dev.lun == 0xc144 && !cmd->allowed && !cmd->bytes);
+	assert(cmd->cmd_len == sizeof(tur) && !memcmp(cmd->cmnd, tur, sizeof(tur)));
+	assert(host.hba.shiba_ready.phase == SHIBA_ARMED && host.hba.shiba_ready.cmd == cmd);
+	deny(&same);
+	same.cmnd[0] = INQUIRY;
+	same.sc_data_direction = DMA_FROM_DEVICE;
+	deny(&same);
+	cmd->cmnd[1] = 1;
+	deny(cmd);
+	cmd->cmnd[1] = 0;
+	cmd->bytes = 1;
+	deny(cmd);
+	cmd->bytes = 0;
+	cmd->passthrough = false;
+	deny(cmd);
+	cmd->passthrough = true;
+	assert(host.hba.shiba_ready.phase == SHIBA_ARMED);
+	if (fault == BEFORE_QUEUE) {
+		interrupt_owner();
+		deny(cmd);
+		return;
+	}
+	assert(ufshcd_queuecommand(&host, cmd) == REACHED_CONTROLLER);
+	assert(++calls <= 2 && host.hba.shiba_ready.phase == SHIBA_DISPATCHED);
+	deny(cmd);
+	if (fault != LOST_COMPLETION)
+		complete(&host.hba, &same);
+	assert(host.hba.shiba_ready.phase == SHIBA_DISPATCHED);
+	if (fault == LOST_COMPLETION || fault == WRONG_COMPLETION ||
+	    (calls == 2 && fault == SECOND_LOST))
+		return;
+	if (fault == IN_FLIGHT || (calls == 2 && fault == SECOND_RESET))
+		interrupt_owner();
+	if (calls == 1 || fault == REPEATED_NOTICE) {
+		cmd->resid_len = reply->resid;
+		cmd->result = reply->status;
+		memcpy(cmd->sense_buffer, &reply->sense, sizeof(reply->sense));
+	}
+	cmd->sense_len = sizeof(reply->sense);
+	complete(&host.hba, cmd);
+	if (fault == AFTER_COMPLETION)
+		interrupt_owner();
+	deny(cmd);
 }
 
 #include "ready-ops.h"
 
+/* Two claimants, then a reset racing the dispatch boundary. No callback
+ * or command address can stay registered once both threads have joined.
+ */
+struct contender {
+	struct ufs_hba *hba;
+	pthread_barrier_t *start;
+	bool won;
+};
+
+static void *claim(void *arg)
+{
+	struct contender *c = arg;
+
+	pthread_barrier_wait(c->start);
+	c->won = shiba_ready_change(c->hba, SHIBA_DISCOVERY, SHIBA_CLAIMED, NULL);
+	return NULL;
+}
+
+static void *racing_reset(void *arg)
+{
+	struct contender *c = arg;
+
+	pthread_barrier_wait(c->start);
+	return reset(c->hba);
+}
+
+static void race(void)
+{
+	struct ufs_hba hba = {};
+	struct scsi_cmnd cmd = {};
+	pthread_barrier_t start;
+	pthread_t thread;
+	struct contender a = { &hba, &start, false }, b = a;
+
+	assert(!pthread_barrier_init(&start, NULL, 2));
+	assert(!pthread_mutex_init(&hba.shiba_ready.lock, NULL));
+	assert(!pthread_create(&thread, NULL, claim, &a));
+	claim(&b);
+	assert(!pthread_join(thread, NULL));
+	assert(a.won != b.won);
+	assert(shiba_ready_change(&hba, SHIBA_CLAIMED, SHIBA_ARMED, &cmd));
+	assert(!pthread_create(&thread, NULL, racing_reset, &a));
+	pthread_barrier_wait(&start);
+	shiba_ready_change(&hba, SHIBA_ARMED, SHIBA_DISPATCHED, &cmd);
+	assert(!pthread_join(thread, NULL));
+	assert(hba.shiba_ready.phase == SHIBA_CLOSED && !hba.shiba_ready.cmd);
+	assert(!shiba_ready_change(&hba, SHIBA_DISPATCHED, SHIBA_COMPLETED, &cmd));
+	assert(!shiba_ready_change(&hba, SHIBA_DISCOVERY, SHIBA_CLAIMED, NULL));
+	assert(!pthread_mutex_destroy(&hba.shiba_ready.lock));
+	assert(!pthread_barrier_destroy(&start));
+}
+
 int main(int argc, char **argv)
 {
-	struct scsi_device dev = {};
+	struct ufs_hba *hba = &host.hba;
+	struct scsi_cmnd inquiry = {
+		.device = &dev, .cmd_len = 6, .cmnd = { INQUIRY },
+		.sc_data_direction = DMA_FROM_DEVICE, .bytes = 36,
+	};
 	unsigned int i;
 
 	if (argc == 1) {
+		for (i = 0; i < 100; i++)
+			race();
 		printf("%zu\n", sizeof(cases) / sizeof(*cases));
 		return 0;
 	}
 	assert(argc == 2 && sscanf(argv[1], "%u", &i) == 1 && i < sizeof(cases) / sizeof(*cases));
 	reply = &cases[i];
-	shiba_ufs_ready_test(&dev);
+	assert(!pthread_mutex_init(&hba->shiba_ready.lock, NULL));
+	shiba_ready_revoke(hba);
+	shiba_ufs_ready_test(hba, &dev);
 	assert(!calls);
+	dev.lun = 0xc1c4;
+	deny(&inquiry);
 	dev.lun = 0xc144;
-	shiba_ufs_ready_test(&dev);
+	assert(ufshcd_queuecommand(&host, &inquiry) == REACHED_CONTROLLER);
+	hba->dev = NULL;
+	shiba_ufs_ready_test(hba, &dev);
+	assert(!calls && hba->shiba_ready.phase == SHIBA_DISCOVERY);
+	hba->dev = &controller;
+	hba->ufshcd_state = reply->fault == RECOVERING;
+	shiba_ufs_ready_test(hba, &dev);
+	assert(calls == reply->expected && allocated == freed);
+	assert(hba->shiba_ready.phase == SHIBA_CLOSED && !hba->shiba_ready.cmd);
+	deny(&inquiry);
+	if (allocated)
+		deny(&request.cmd);
+	shiba_ufs_ready_test(hba, &dev);
 	assert(calls == reply->expected);
-	shiba_ufs_ready_test(&dev);
-	assert(calls == reply->expected);
+	assert(!pthread_mutex_destroy(&hba->shiba_ready.lock));
 	return 0;
 }

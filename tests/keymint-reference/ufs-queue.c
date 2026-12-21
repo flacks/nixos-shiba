@@ -7,23 +7,43 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "queue-config.h"
+
+#define IS_ENABLED(option) (option)
+#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+#include <pthread.h>
+typedef uint16_t u16;
+typedef uint8_t u8;
+enum {
+	SCSI_W_LUN_BASE = 0xc100, UFS_UPIU_WLUN_ID = 0x80, UFS_UPIU_MAX_UNIT_NUM_ID = 0x7f,
+	UFS_UPIU_RPMB_WLUN = 0xc4, UFSHCD_STATE_OPERATIONAL = 0,
+};
+typedef pthread_mutex_t spinlock_t;
+#define spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!pthread_mutex_lock(lock)); } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(!pthread_mutex_unlock(lock)); } while (0)
+#endif
 
 typedef uint64_t u64;
 enum scsi_qc_status { REACHED_CONTROLLER = 1 };
 struct device { const char *of_node; };
-struct ufs_hba { struct device *dev; };
+struct ufs_hba {
+	struct device *dev;
+	unsigned int ufshcd_state;
+#include "queue-fields.h"
+};
 struct Scsi_Host { struct ufs_hba hba; };
-struct scsi_device { u64 lun; unsigned sector_size; };
+struct scsi_device { u64 lun; unsigned sector_size; void *request_queue; };
 struct scsi_cmnd {
 	struct scsi_device *device;
 	unsigned char cmnd[16];
 	unsigned cmd_len, sc_data_direction, bytes, sense, done;
 	bool passthrough;
 	int tag;
+	int result, resid_len, allowed, sense_len;
+	uint8_t sense_buffer[96];
 };
 static bool armed;
 
-#define IS_ENABLED(option) (option)
 #define of_machine_is_compatible(name) (!strcmp(name, "google,ZUMA SHIBA"))
 #define of_device_is_compatible(node, name) (!strcmp(name, "google,zumapro-ufs"))
 #define of_node_full_name(node) (node)
@@ -60,7 +80,7 @@ static bool rejected(const uint8_t *cdb, unsigned len, unsigned dir, unsigned by
 {
 	struct device dev = { "/shiba-ufs-handoff/ufs@13200000" };
 	struct Scsi_Host host = { .hba.dev = &dev };
-	struct scsi_device sdev = { lun, 4096 };
+	struct scsi_device sdev = { .lun = lun, .sector_size = 4096 };
 	struct scsi_cmnd cmd = {
 		.device = &sdev, .cmd_len = len, .sc_data_direction = dir,
 		.bytes = bytes, .passthrough = passthrough,
@@ -69,7 +89,14 @@ static bool rejected(const uint8_t *cdb, unsigned len, unsigned dir, unsigned by
 	assert(len <= sizeof(cmd.cmnd));
 	memcpy(cmd.cmnd, cdb, len);
 	armed = root;
+#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+	assert(!pthread_mutex_init(&host.hba.shiba_ready.lock, NULL));
+#endif
 	int result = ufshcd_queuecommand(&host, &cmd);
+#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+	shiba_ready_revoke(&host.hba);
+	assert(!pthread_mutex_destroy(&host.hba.shiba_ready.lock));
+#endif
 
 	assert(result == 0 || result == REACHED_CONTROLLER);
 	assert(cmd.sense == !result && cmd.done == !result);
@@ -105,7 +132,11 @@ void check_queue_controls(void)
 	/* Check the existing no-data readiness path before considering a
 	 * transport. This fixture stops before any device command.
 	 */
+#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+	assert(rejected(ready, 6, DMA_NONE, 0, 0xc144, true, false));
+#else
 	assert(!rejected(ready, 6, DMA_NONE, 0, 0xc144, true, false));
+#endif
 	assert(rejected(ready, 7, DMA_NONE, 0, 0xc144, true, false));
 	assert(rejected(ready, 6, DMA_TO_DEVICE, 1, 0xc144, true, false));
 	assert(rejected(ready, 6, DMA_FROM_DEVICE, 1, 0xc144, true, false));
@@ -134,7 +165,7 @@ int main(void)
 		}
 	}
 	puts("Shiba UFS queue passed 48 SECURITY PROTOCOL denials and five root controls");
-	puts("Shiba UFS queue passed no-data readiness and three malformed controls");
+	puts("Shiba UFS queue passed readiness policy and three malformed controls");
 	return 0;
 }
 #endif

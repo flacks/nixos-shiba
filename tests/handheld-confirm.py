@@ -10,8 +10,12 @@ tree = Path(sys.argv[1])
 driver = (tree / "drivers/scsi/sd-shiba-confirm.c").read_text()
 ufs = (tree / "drivers/ufs/core/ufshcd.c").read_text()
 queue = ufs[ufs.index("static enum scsi_qc_status ufshcd_queuecommand("):]
-assert queue.index("!shiba_slot_admit(cmd)") < queue.index("scsi_build_sense(cmd, 0, DATA_PROTECT")
-assert queue.index("scsi_build_sense(cmd, 0, DATA_PROTECT") < queue.index("ufshcd_map_sg(")
+# Check the maintenance denial itself. The mutually exclusive readiness
+# profile also has an earlier denial for unowned RPMB LUN requests.
+guard = queue[queue.index("if (shiba_ufs_data_guard_active()"):queue.index("ufshcd_map_sg(")]
+assert "!shiba_slot_admit(cmd)) {" in guard
+assert guard.index("!shiba_slot_admit(cmd)") < guard.index("scsi_build_sense(cmd, 0, DATA_PROTECT")
+assert guard.index("scsi_build_sense(") < guard.index("scsi_done(cmd)") < guard.index("return 0;")
 with tempfile.TemporaryDirectory() as tmp:
     header = Path(tmp) / "driver.h"
     header.write_text(driver[driver.index("/* LUN 3"):driver.index("struct device_attribute dev_attr_")])

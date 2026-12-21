@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`253db8ce1e22158686dcd08cee83bc22b85ffdd1`. Verify the v4, maintenance,
+`69617bae2f240fdc3809522960583eb0bfc01f6c`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -711,6 +711,7 @@ git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers inc
 git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
 git -C "$LINUX_SHIBA" diff --full-index 972550cb5b9d f8358128f150 -- drivers | cmp - patches/shiba-ufs-ready.patch
+git -C "$LINUX_SHIBA" diff --full-index 253db8ce1e22 69617bae2f24 -- drivers include/ufs | cmp - patches/shiba-ufs-owner.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -1437,9 +1438,11 @@ The tests use the kernel's SCSI sense normalizer and replay the
 observed startup sequence before the first capacity probe. Two
 readiness checks lead to one OUT and one IN. Teardown races with
 each of those four callbacks. The synthetic replies stay in the fixture.
-Trusty must authenticate real replies. Ownership covers only this
-shared port. No controller reset hook or device-wide exclusion exists
-yet. The phone's response fields on a capacity miss remain unknown.
+Trusty must authenticate real replies. Ownership in this fixture covers
+only its shared port. The [USB test](#no-data-readiness-test) separately
+controls admission on the host adapter for no-data requests. The two
+paths remain disconnected. The phone's response fields on a capacity
+miss remain unknown.
 
 The handheld kernel's `ufshcd_transfer_rsp_status()` propagates
 a nonzero residual unless the response indicates overflow. Its
@@ -1650,13 +1653,31 @@ This USB-only profile tests whether TEST UNIT READY can report the
 startup notice before a client submits a frame. It reuses the automatic
 USB reconnect initrd. The single extra enabled kernel option is
 `CONFIG_SHIBA_UFS_READY_TEST`. SG, BSG, the RPMB framework, the Trusty
-transport and slot confirmation stay disabled. The UFS queue policy
-does not change. Keep this diagnostic out of installed boot images.
+transport and slot confirmation stay disabled. The normal UFS data
+guard still blocks SECURITY PROTOCOL IN and OUT. Keep this diagnostic
+out of installed boot images.
+
+The diagnostic adds a restriction on the RPMB well-known LUN. During
+discovery the queue accepts only INQUIRY at the canonical SCSI address.
+The probe closes discovery before checking that the host is operational
+and the LUN has no other requests in flight. Each readiness request must
+match the command object allocated by the probe, with an exact six-byte
+CDB and no transfer. Admission consumes that grant. Only its matching
+controller completion can advance the probe.
+
+Error recovery, abort, controller or logical unit reset, shutdown and
+removal revoke an active claim. A command already admitted may finish.
+After revocation its completion cannot authorize another request. The
+probe releases each request after synchronous execution returns and
+leaves the LUN closed for the rest of that host's lifetime. These
+restrictions apply only to the temporary diagnostic.
 
 Run the [host fixture](../tests/keymint-reference/ufs_ready.py) with
 the handheld kernel tree. It compiles the probe against a simulated
-SCSI device and the handheld queue policy. It checks the CDB, timeout,
-empty transfer, wrong LUN, repeated discovery and 13 SCSI outcomes.
+SCSI device and the handheld queue policy. Its 26 cases cover competing
+commands, LUN aliases, missing completions, repeated discovery, recovery
+and SCSI outcomes. Another 100 trials race two claimants and then race
+revocation against dispatch. All injected errors run on the host.
 
 ```sh
 python3 -B tests/keymint-reference/ufs_ready.py "$LINUX_SHIBA"
@@ -1684,7 +1705,8 @@ The probe runs at most once per boot and leaves no control interface.
 python3 -B tests/keymint-reference/ufs_ready.py --check-log < "$private_uart"
 ```
 
-The checker requires one matching completion per command. Two clean
+The checker requires one matching completion per command and a final
+`closed` record. Older six-line logs lack that record. Two clean
 results demonstrate readiness alone. A current `06/29/00` on the
 first command followed by success on the second supports handling the
 notice before a read.

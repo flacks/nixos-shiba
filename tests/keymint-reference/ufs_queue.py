@@ -42,7 +42,7 @@ def between(text, start, stop):
     return text[pos:text.index(stop, pos)]
 
 
-def prepare(tmp, kernel, config=BASE):
+def prepare(tmp, kernel, config=BASE, *, ready=False):
     policy = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
     scsi = (kernel / "include/scsi/scsi_proto.h").read_text()
@@ -60,15 +60,37 @@ def prepare(tmp, kernel, config=BASE):
     cutoff = queue.index("switch (hba->ufshcd_state)")
     assert queue.index("scsi_done(cmd)") < cutoff < queue.index("ufshcd_hold(hba)")
     assert cutoff < queue.index("ufshcd_map_sg(")
+    options = profile(config.read_text())
+    if ready and "#define CONFIG_SHIBA_UFS_READY_TEST " not in options:
+        options += "#define CONFIG_SHIBA_UFS_READY_TEST 1\n"
+    owner = ""
+    fields = ""
+    if "#define CONFIG_SHIBA_UFS_READY_TEST " in options:
+        private = (kernel / "drivers/ufs/core/ufshcd-priv.h").read_text()
+        host = (kernel / "include/ufs/ufshcd.h").read_text()
+        scsi_lun = (kernel / "include/scsi/scsi.h").read_text()
+        fields = between(host, "#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)\n\tstruct {",
+                         "#endif") + "#endif\n"
+        owner = (
+            between(scsi_lun, "static inline int scsi_is_wlun(", "\n}") + "\n}\n"
+            + between(private, "static inline u8 ufshcd_scsi_to_upiu_lun(", "\n}") + "\n}\n"
+            + between(core, "enum shiba_ready_phase {", "\n#else")
+            + between(core, "static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(",
+                      "static inline bool is_device_wlun(")
+        )
+        assert queue.index("!shiba_ready_admit(hba, cmd)") < queue.index("shiba_ufs_data_guard_active()")
+    (tmp / "queue-config.h").write_text(options)
+    (tmp / "queue-fields.h").write_text(fields)
     # Both the flake input and the handheld worktree are supported. The
     # latter includes the slot hook, disabled on every non-maintenance boot.
     (tmp / "queue-ops.h").write_text(
-        profile(config.read_text()) + definitions
+        definitions
         + between(dma, "enum dma_data_direction {", "static inline int valid_dma_direction")
         + between(policy, "static inline bool shiba_ufs_data_guard_active(",
                   "#if IS_ENABLED(CONFIG_SHIBA_UFS_GPT_TEST)")
         + between(policy, "static inline bool shiba_ufs_scsi_read_allowed(",
                   "/*\n * Optional raw-SCSI experiment")
+        + owner
         + core[core.index("#if IS_ENABLED(CONFIG_SHIBA_UFS_PREFIX_WRITE_TEST)"):entry]
         + queue[:cutoff] + "return REACHED_CONTROLLER;\n}\n"
     )
@@ -95,5 +117,5 @@ if __name__ == "__main__":
         unit = prepare(tmp, Path(sys.argv[1]), config)
         subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                        "-I", tmp, "-DQUEUE_STANDALONE", unit, "-o", tmp / "queue"], check=True)
+                        "-I", tmp, "-pthread", "-DQUEUE_STANDALONE", unit, "-o", tmp / "queue"], check=True)
         subprocess.run([tmp / "queue"], timeout=5, check=True)

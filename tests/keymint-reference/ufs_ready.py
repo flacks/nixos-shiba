@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run discovery with a fresh one-shot guard per synthetic SCSI outcome."""
+"""Run the diagnostic UFS queue, completion and one-shot probe in memory."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ def outcome(log):
     prefix = b"shiba-ufs-ready: "
     lines = [line.partition(prefix)[2].strip() for line in log.splitlines() if prefix in line]
     ok = b" result=0 resid=0 sense=00/00/00/00"
-    if len(lines) != 6 or lines[0] != b"begin=1" or lines[3:] != [
+    if len(lines) != 7 or lines[-1] != b"closed" or lines[0] != b"begin=1" or lines[3:6] != [
             b"begin=2", b"completion result=0", b"end=2" + ok]:
         return "inconclusive"
     if lines[1:3] == [b"completion result=0", b"end=1" + ok]:
@@ -31,7 +32,8 @@ def test_outcome():
         return outcome(b"\n".join(b"[ 0.1] shiba-ufs-ready: " + line for line in lines))
 
     clean = [b"begin=1", b"completion result=0", b"end=1 result=0 resid=0 sense=00/00/00/00",
-             b"begin=2", b"completion result=0", b"end=2 result=0 resid=0 sense=00/00/00/00"]
+             b"begin=2", b"completion result=0", b"end=2 result=0 resid=0 sense=00/00/00/00",
+             b"closed"]
     assert check(clean) == "ready twice without startup attention"
     for sense in (b"70", b"72"):
         sample = [clean[0], b"completion result=2",
@@ -56,21 +58,44 @@ def main(kernel):
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        ufs_queue.prepare(tmp, kernel)
+        ufs_queue.prepare(tmp, kernel, ready=True)
+        # Keep the real callback branch and require recovery to invalidate
+        # ownership before each reset, abort or teardown primitive.
+        for entry, action in (
+                ("ufshcd_device_reset", "ufshcd_vops_device_reset("),
+                ("ufshcd_schedule_eh_work", "queue_work("),
+                ("ufshcd_hba_stop", "ufshcd_disable_irq("),
+                ("ufshcd_eh_device_reset_handler", "ufshcd_issue_tm_cmd("),
+                ("ufshcd_eh_host_reset_handler", "ufshcd_link_recovery("),
+                ("ufshcd_abort", "ufshcd_hold("),
+                ("ufshcd_sdev_destroy", "hba->ufs_device_wlun = NULL"),
+                ("ufshcd_wl_shutdown", "down(&hba->host_sem)"),
+                ("ufshcd_remove", "ufs_rpmb_remove(")):
+            signature = re.search(rf"\b{entry}\([^;{{}}]*\)\n{{", core)[0]
+            body = function(core, signature)
+            assert body.index("shiba_ready_revoke(hba);") < body.index(action), entry
+        completion = ufs_queue.between(core, "cmd->result = ufshcd_transfer_rsp_status(",
+                                       "ufshcd_release_scsi_cmd(")
+        (tmp / "ready-completion.h").write_text(completion[completion.index("#if"):])
         (tmp / "ready-ops.h").write_text(
-            function(core, "static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(")
+            function(core, "static int shiba_ready_execute(")
             + function(core, "static noinline void shiba_ufs_ready_test("))
         exe = tmp / "ready"
         subprocess.run([
             "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-            "-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp,
+            "-O2", "-pthread", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp,
             Path(__file__).with_name("ufs-ready.c"), "-o", exe,
         ], check=True)
         count = int(subprocess.check_output([exe], timeout=5))
-        assert count >= 13
+        assert count >= 26
+        expected = {0: "ready twice without startup attention",
+                    1: "startup attention followed by ready",
+                    2: "startup attention followed by ready"}
         for case in range(count):
-            subprocess.run([exe, str(case)], check=True, timeout=5)
-        print(f"Shiba no-data readiness passed {count} outcomes, wrong LUN and reprobe")
+            log = subprocess.check_output([exe, str(case)], timeout=5)
+            assert log.count(b"shiba-ufs-ready: closed\n") == 1
+            assert outcome(log) == expected.get(case, "inconclusive"), case
+        print(f"Shiba readiness passed {count} cases and 100 concurrent claim/reset trials")
 
 
 if __name__ == "__main__":

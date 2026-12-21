@@ -12,7 +12,10 @@ kernel.overrideAttrs (old: {
     else if keymint then "shiba-keymint-probe" else "shiba-handheld-v4";
   patches = old.patches ++ [ ../patches/shiba-v4-handheld.patch ]
     ++ (if reconnect || readyTest then [ ../patches/shiba-usb-reconnect.patch ] else [ ])
-    ++ (if readyTest then [ ../patches/shiba-ufs-ready.patch ] else [ ])
+    ++ (if readyTest then [
+      ../patches/shiba-ufs-ready.patch
+      ../patches/shiba-ufs-owner.patch
+    ] else [ ])
     ++ (if maintenance then [ ../patches/shiba-slot-confirm.patch ../patches/shiba-slot-return.patch ] else [ ])
     ++ (if keymint || keymintTest then [ ../patches/shiba-trusty-keymint.patch ] else [ ])
     ++ (if keymintTest then [

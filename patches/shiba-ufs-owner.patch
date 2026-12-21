@@ -1,0 +1,329 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index c96c220d52f842f2499d051324d93a5a63c3c83e..f1ce6adc0989fd4cb0168e90464355171bf103e7 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -628,8 +628,8 @@ config SHIBA_UFS_READY_TEST
+ 	help
+ 	  Issue at most two no-data TEST UNIT READY requests on the RPMB
+ 	  well-known logical unit during discovery. Report the SCSI outcomes
+-	  to the kernel log. This does not send any SECURITY PROTOCOL commands
+-	  or change the UFS queue guard. Leave off for normal boots.
++	  to the kernel log. Restrict this LUN to the probe after discovery.
++	  SECURITY PROTOCOL commands remain blocked. Leave off for normal boots.
+ 
+ config SHIBA_UFS_ROOT_WRITE
+ 	bool "Shiba provisioned encrypted-root write policy"
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 5b426602ebe3ac5fa8a65abe6ac8250dd20fbbe4..0a7ec40160f94d716dd3cb6f913f6251c5f45e06 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -744,10 +744,39 @@ static void ufshcd_print_pwr_info(struct ufs_hba *hba)
+ 		 hba->pwr_info.hs_rate);
+ }
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++enum shiba_ready_phase {
++	SHIBA_DISCOVERY,
++	SHIBA_CLAIMED,
++	SHIBA_ARMED,
++	SHIBA_DISPATCHED,
++	SHIBA_COMPLETED,
++	SHIBA_CLOSED,
++};
++
++/* Reset runs during initial bring-up too. Only invalidate an active claim.
++ * The submitting task retains the request until blk_execute_rq() returns.
++ */
++static void shiba_ready_revoke(struct ufs_hba *hba)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&hba->shiba_ready.lock, flags);
++	if (hba->shiba_ready.phase != SHIBA_DISCOVERY) {
++		hba->shiba_ready.phase = SHIBA_CLOSED;
++		hba->shiba_ready.cmd = NULL;
++	}
++	spin_unlock_irqrestore(&hba->shiba_ready.lock, flags);
++}
++#else
++static inline void shiba_ready_revoke(struct ufs_hba *hba) {}
++#endif
++
+ static void ufshcd_device_reset(struct ufs_hba *hba)
+ {
+ 	int err;
+ 
++	shiba_ready_revoke(hba);
+ 	err = ufshcd_vops_device_reset(hba);
+ 
+ 	if (!err) {
+@@ -3037,6 +3066,47 @@ static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(u8 upiu_wlun_id)
+ 	return (upiu_wlun_id & ~UFS_UPIU_WLUN_ID) | SCSI_W_LUN_BASE;
+ }
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++/* Only compare cmd under the lock. No wait, completion or allocation
++ * runs with this lock held. A closed host cannot be claimed again.
++ */
++static bool shiba_ready_change(struct ufs_hba *hba, enum shiba_ready_phase from,
++			       enum shiba_ready_phase to, struct scsi_cmnd *cmd)
++{
++	unsigned long flags;
++	bool ok;
++
++	spin_lock_irqsave(&hba->shiba_ready.lock, flags);
++	ok = hba->shiba_ready.phase == from;
++	if (ok && from >= SHIBA_ARMED)
++		ok = hba->shiba_ready.cmd == cmd;
++	if (ok) {
++		hba->shiba_ready.phase = to;
++		hba->shiba_ready.cmd = to == SHIBA_CLAIMED || to == SHIBA_CLOSED ? NULL : cmd;
++	}
++	spin_unlock_irqrestore(&hba->shiba_ready.lock, flags);
++	return ok;
++}
++
++static bool shiba_ready_admit(struct ufs_hba *hba, struct scsi_cmnd *cmd)
++{
++	const u8 tur[6] = { TEST_UNIT_READY };
++	u64 lun = cmd->device->lun;
++
++	if (ufshcd_scsi_to_upiu_lun(lun) != UFS_UPIU_RPMB_WLUN)
++		return true;
++	if (lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
++		return false;
++	if (cmd->cmnd[0] == INQUIRY)
++		return shiba_ready_change(hba, SHIBA_DISCOVERY, SHIBA_DISCOVERY, NULL);
++
++	return cmd->cmd_len == sizeof(tur) && !memcmp(cmd->cmnd, tur, sizeof(tur)) &&
++		cmd->sc_data_direction == DMA_NONE && !scsi_bufflen(cmd) &&
++		blk_rq_is_passthrough(scsi_cmd_to_rq(cmd)) &&
++		shiba_ready_change(hba, SHIBA_ARMED, SHIBA_DISPATCHED, cmd);
++}
++#endif
++
+ static inline bool is_device_wlun(struct scsi_device *sdev)
+ {
+ 	return sdev->lun ==
+@@ -3354,6 +3424,13 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 	int err = 0;
+ 	struct ufs_hw_queue *hwq = NULL;
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	if (!shiba_ready_admit(hba, cmd)) {
++		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
++		scsi_done(cmd);
++		return 0;
++	}
++#endif
+ 	if (shiba_ufs_data_guard_active() &&
+ 	    !shiba_ufs_scsi_read_allowed(cmd->cmnd, cmd->cmd_len,
+ 					 cmd->sc_data_direction) &&
+@@ -5401,6 +5478,7 @@ void ufshcd_hba_stop(struct ufs_hba *hba)
+ {
+ 	int err;
+ 
++	shiba_ready_revoke(hba);
+ 	ufshcd_disable_irq(hba);
+ 	ufshcd_writel(hba, CONTROLLER_DISABLE,  REG_CONTROLLER_ENABLE);
+ 	err = ufshcd_wait_for_register(hba, REG_CONTROLLER_ENABLE,
+@@ -5937,6 +6015,9 @@ static void ufshcd_sdev_destroy(struct scsi_device *sdev)
+ 
+ 	hba = shost_priv(sdev->host);
+ 
++	if (ufshcd_scsi_to_upiu_lun(sdev->lun) == UFS_UPIU_RPMB_WLUN)
++		shiba_ready_revoke(hba);
++
+ 	/* Drop the reference as it won't be needed anymore */
+ 	if (ufshcd_scsi_to_upiu_lun(sdev->lun) == UFS_UPIU_UFS_DEVICE_WLUN) {
+ 		spin_lock_irqsave(hba->host->host_lock, flags);
+@@ -6219,8 +6300,7 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+ 		cmd->result = ufshcd_transfer_rsp_status(hba, cmd, cqe);
+ #if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+ 		if (cmd->device->lun == ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) &&
+-		    cmd->cmd_len == 6 && cmd->cmnd[0] == TEST_UNIT_READY &&
+-		    cmd->sc_data_direction == DMA_NONE && shiba_ufs_data_guard_active())
++		    shiba_ready_change(hba, SHIBA_DISPATCHED, SHIBA_COMPLETED, cmd))
+ 			pr_info("shiba-ufs-ready: completion result=%x\n", cmd->result);
+ #endif
+ 		ufshcd_release_scsi_cmd(hba, cmd);
+@@ -7009,6 +7089,7 @@ static inline bool ufshcd_is_saved_err_fatal(struct ufs_hba *hba)
+ void ufshcd_schedule_eh_work(struct ufs_hba *hba)
+ {
+ 	lockdep_assert_held(hba->host->host_lock);
++	shiba_ready_revoke(hba);
+ 
+ 	/* handle fatal errors only when link is not in error state */
+ 	if (hba->ufshcd_state != UFSHCD_STATE_ERROR) {
+@@ -8203,6 +8284,7 @@ static int ufshcd_eh_device_reset_handler(struct scsi_cmnd *cmd)
+ 	host = cmd->device->host;
+ 	hba = shost_priv(host);
+ 
++	shiba_ready_revoke(hba);
+ 	lun = ufshcd_scsi_to_upiu_lun(cmd->device->lun);
+ 	err = ufshcd_issue_tm_cmd(hba, lun, 0, UFS_LOGICAL_RESET, &resp);
+ 	if (err) {
+@@ -8339,6 +8421,7 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
+ 	bool outstanding;
+ 	u32 reg;
+ 
++	shiba_ready_revoke(hba);
+ 	ufshcd_hold(hba);
+ 
+ 	if (!hba->mcq_enabled) {
+@@ -8589,6 +8672,8 @@ static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd)
+ 
+ 	hba = shost_priv(cmd->device->host);
+ 
++	shiba_ready_revoke(hba);
++
+ 	/*
+ 	 * If runtime PM sent SSU and got a timeout, scsi_error_handler is
+ 	 * stuck in this function waiting for flush_work(&hba->eh_work). And
+@@ -8759,28 +8844,70 @@ static inline void ufshcd_blk_pm_runtime_init(struct scsi_device *sdev)
+ }
+ 
+ #if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++/* Use the same zero-length request as scsi_execute_cmd(), retaining the
++ * identity from allocation to completion. Never retry a dispatched command.
++ */
++static int shiba_ready_execute(struct ufs_hba *hba, struct scsi_device *sdev,
++			       struct scsi_sense_hdr *hdr, int *resid, bool last)
++{
++	struct request *rq;
++	struct scsi_cmnd *cmd;
++	int ret = -ECANCELED;
++
++	rq = scsi_alloc_request(sdev->request_queue, REQ_OP_DRV_IN, 0);
++	if (IS_ERR(rq))
++		return PTR_ERR(rq);
++	cmd = blk_mq_rq_to_pdu(rq);
++	cmd->cmd_len = 6;
++	memset(cmd->cmnd, 0, cmd->cmd_len);
++	cmd->cmnd[0] = TEST_UNIT_READY;
++	cmd->allowed = 0;
++	rq->timeout = 2 * HZ;
++	rq->rq_flags |= RQF_QUIET;
++	if (!shiba_ready_change(hba, SHIBA_CLAIMED, SHIBA_ARMED, cmd))
++		goto out;
++	blk_execute_rq(rq, true);
++	if (shiba_ready_change(hba, SHIBA_COMPLETED,
++			       last ? SHIBA_CLOSED : SHIBA_CLAIMED, cmd)) {
++		scsi_normalize_sense(cmd->sense_buffer, cmd->sense_len, hdr);
++		*resid = cmd->resid_len;
++		ret = cmd->result;
++	} else {
++		shiba_ready_revoke(hba);
++	}
++out:
++	blk_mq_free_request(rq);
++	return ret;
++}
++
+ /*
+  * Run while discovery still holds the SCSI device reference. This test
+  * never submits a frame or changes whether the logical unit is added.
+  */
+-static noinline void shiba_ufs_ready_test(struct scsi_device *sdev)
++static noinline void shiba_ufs_ready_test(struct ufs_hba *hba, struct scsi_device *sdev)
+ {
+ 	static atomic_t started = ATOMIC_INIT(0);
+-	const unsigned char cdb[6] = { TEST_UNIT_READY };
+ 	unsigned int i;
+ 
+ 	if (sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) ||
+-	    !shiba_ufs_data_guard_active() || atomic_xchg(&started, 1))
++	    !shiba_ufs_data_guard_active() || !shiba_ufs_controller_matches(hba->dev) ||
++	    atomic_xchg(&started, 1) ||
++	    !shiba_ready_change(hba, SHIBA_DISCOVERY, SHIBA_CLAIMED, NULL))
+ 		return;
+ 
++	/* Admission is closed to discovery now. Fail if any earlier request
++	 * still holds a SCSI dispatch budget on this LUN.
++	 */
++	if (READ_ONCE(hba->ufshcd_state) != UFSHCD_STATE_OPERATIONAL ||
++	    scsi_device_busy(sdev))
++		goto out;
+ 	for (i = 1; i <= 2; i++) {
+ 		struct scsi_sense_hdr hdr = {};
+ 		int resid = 0;
+-		const struct scsi_exec_args args = { .sshdr = &hdr, .resid = &resid };
+ 		int ret;
+ 
+ 		pr_info("shiba-ufs-ready: begin=%u\n", i);
+-		ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN, NULL, 0, 2 * HZ, 0, &args);
++		ret = shiba_ready_execute(hba, sdev, &hdr, &resid, i == 2);
+ 		pr_info("shiba-ufs-ready: end=%u result=%d resid=%d sense=%02x/%02x/%02x/%02x\n",
+ 			i, ret, resid, hdr.response_code, hdr.sense_key, hdr.asc, hdr.ascq);
+ 		if (resid)
+@@ -8792,6 +8919,9 @@ static noinline void shiba_ufs_ready_test(struct scsi_device *sdev)
+ 		    hdr.sense_key != UNIT_ATTENTION || hdr.asc != 0x29 || hdr.ascq)
+ 			break;
+ 	}
++out:
++	shiba_ready_revoke(hba);
++	pr_info("shiba-ufs-ready: closed\n");
+ }
+ #endif
+ 
+@@ -8845,7 +8975,7 @@ static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)
+ 	}
+ 	hba->ufs_rpmb_wlun = sdev_rpmb;
+ #if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+-	shiba_ufs_ready_test(sdev_rpmb);
++	shiba_ufs_ready_test(hba, sdev_rpmb);
+ #endif
+ 	ufshcd_blk_pm_runtime_init(sdev_rpmb);
+ 	scsi_device_put(sdev_rpmb);
+@@ -11183,6 +11313,7 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
+ {
+ 	struct ufs_hba *hba = shost_priv(sdev->host);
+ 
++	shiba_ready_revoke(hba);
+ 	down(&hba->host_sem);
+ 	hba->shutting_down = true;
+ 	up(&hba->host_sem);
+@@ -11219,6 +11350,7 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
+  */
+ void ufshcd_remove(struct ufs_hba *hba)
+ {
++	shiba_ready_revoke(hba);
+ 	if (hba->ufs_device_wlun)
+ 		ufshcd_rpm_get_sync(hba);
+ 	ufs_hwmon_remove(hba);
+@@ -11360,6 +11492,9 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
+ 	INIT_LIST_HEAD(&hba->clk_list_head);
+ 	INIT_LIST_HEAD(&hba->rpmbs);
+ 	spin_lock_init(&hba->outstanding_lock);
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	spin_lock_init(&hba->shiba_ready.lock);
++#endif
+ 
+ 	*hba_handle = hba;
+ 
+diff --git a/include/ufs/ufshcd.h b/include/ufs/ufshcd.h
+index dfd302f2dc7c198a3a0e118f98620769400b772a..f801f5a4a8666476b2504a10b0f570c69121aff3 100644
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -967,6 +967,7 @@ enum ufshcd_mcq_opr {
+  * @dev: device handle
+  * @ufs_device_wlun: WLUN that controls the entire UFS device.
+  * @ufs_rpmb_wlun: RPMB WLUN SCSI device
++ * @shiba_ready: Temporary Shiba RPMB LUN readiness probe ownership
+  * @hwmon_device: device instance registered with the hwmon core.
+  * @curr_dev_pwr_mode: active UFS device power mode.
+  * @uic_link_state: active state of the link to the UFS device.
+@@ -1116,6 +1117,13 @@ struct ufs_hba {
+ 	struct device *dev;
+ 	struct scsi_device *ufs_device_wlun;
+ 	struct scsi_device *ufs_rpmb_wlun;
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	struct {
++		spinlock_t lock;
++		unsigned int phase;
++		struct scsi_cmnd *cmd;
++	} shiba_ready;
++#endif
+ 
+ #ifdef CONFIG_SCSI_UFS_HWMON
+ 	struct device *hwmon_device;
