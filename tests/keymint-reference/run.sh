@@ -11,6 +11,10 @@ ulimit -c 0
 kernel=$(realpath "$1")
 source=$(realpath "$2")
 provider=${SHIBA_TRUSTY_KEYMINT:+$(realpath "$SHIBA_TRUSTY_KEYMINT")}
+storage=${SHIBA_AOSP_STORAGE:+$(realpath "$SHIBA_AOSP_STORAGE")}
+if [ -n "${SHIBA_TRUSTY_STORAGE_HOST:-}" ]; then
+    SHIBA_TRUSTY_STORAGE_HOST=$(realpath "$SHIBA_TRUSTY_STORAGE_HOST")
+fi
 cd "$(dirname "$0")"
 revision=aebfc98fa37d83fdfa32ddc998ab2c2cb747a4a0
 trusty_revision=38f01a37c7df556c600f2686cf5ff908eb249da6
@@ -38,6 +42,12 @@ if [ -n "$provider" ]; then
     printf '\ninclude!("fixture.rs");\n' >> "$lib/lib.rs"
     cp provider.rs "$tmp/tests/tests/"
     printf '\nmod provider;\n' >> "$tmp/tests/tests/shiba.rs"
+    if [ -n "$storage" ]; then
+        export SHIBA_TP_MODELS="$tmp/tp-models"
+        python3 -B storage.py "$storage" --models "$SHIBA_TP_MODELS"
+        cp discovery.rs "$tmp/tests/tests/"
+        printf '\ninclude!("discovery.rs");\n' >> "$tmp/tests/tests/provider.rs"
+    fi
 fi
 cc -std=gnu11 -Wall -Wextra -Werror -O2 -Wl,--wrap=read,--wrap=write \
     -I "$kernel/drivers/trusty" client.c -o "$tmp/client"

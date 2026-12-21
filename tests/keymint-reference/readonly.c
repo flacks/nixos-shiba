@@ -8,6 +8,7 @@
 _Static_assert(sizeof(struct storage_msg) == 24, "storage wire header");
 _Static_assert(sizeof(struct storage_rpmb_send_req) == 16, "RPMB transfer header");
 _Static_assert(sizeof(struct rpmb_packet) == 512, "RPMB frame");
+_Static_assert(sizeof(struct ro_marker) == 3, "synthetic response marker");
 _Static_assert(offsetof(struct ro_reply, payload) == sizeof(struct storage_msg), "reply padding");
 
 static enum storage_err absent_file(const uint8_t *body, size_t n)
@@ -27,7 +28,8 @@ static enum storage_err absent_file(const uint8_t *body, size_t n)
 	return STORAGE_ERR_ACCESS;
 }
 
-static enum storage_err read_request(const uint8_t *body, size_t n, struct ro_reply *reply)
+static enum storage_err read_request(const uint8_t *body, size_t n, struct ro_reply *reply,
+				     unsigned capacity)
 {
 	struct storage_rpmb_send_req transfer;
 	struct rpmb_packet frame;
@@ -46,7 +48,11 @@ static enum storage_err read_request(const uint8_t *body, size_t n, struct ro_re
 	 * client. The nonce is opaque. Never treat an arbitrary OUT as a read.
 	 */
 	struct rpmb_packet expected = { .nonce = frame.nonce, .req_resp = frame.req_resp };
-	unsigned first = 0xff, count = 1;
+	unsigned first = 0, count = 1, limit = capacity ? capacity : MODEL_RPMB_BLOCKS;
+	enum ro_kind kind = RO_COUNTER;
+
+	if (limit > UINT16_MAX + 1u)
+		return STORAGE_ERR_NOT_VALID;
 
 	switch (rpmb_get_u16(frame.req_resp)) {
 	case RPMB_REQ_GET_COUNTER:
@@ -54,9 +60,17 @@ static enum storage_err read_request(const uint8_t *body, size_t n, struct ro_re
 	case RPMB_REQ_DATA_READ:
 		first = rpmb_get_u16(frame.address);
 		count = rpmb_get_u16(frame.block_count);
-		if (!count || count > MAX_PACKET_COUNT || first >= MODEL_RPMB_BLOCKS ||
-		    count > MODEL_RPMB_BLOCKS - first)
+		if (!count || count > MAX_PACKET_COUNT)
 			return STORAGE_ERR_NOT_VALID;
+		/* Only a well-formed one-block read can model a size probe.
+		 * Never return partial data for a pair crossing the end.
+		 */
+		kind = RO_DATA;
+		if (first >= limit || count > limit - first) {
+			if (!capacity || count != 1)
+				return STORAGE_ERR_NOT_VALID;
+			kind = RO_MISS;
+		}
 		expected.address = frame.address;
 		expected.block_count = frame.block_count;
 		break;
@@ -67,13 +81,16 @@ static enum storage_err read_request(const uint8_t *body, size_t n, struct ro_re
 		return STORAGE_ERR_NOT_VALID;
 
 	/* Opaque markers for the transport tests only. */
-	for (unsigned i = 0; i < count; i++)
-		memset(reply->payload + i * sizeof(frame), first + i, sizeof(frame));
+	for (unsigned i = 0; i < count; i++) {
+		struct ro_marker marker = { .kind = kind, .address = rpmb_u16(first + i) };
+
+		memcpy(reply->payload + i * sizeof(frame), &marker, sizeof(marker));
+	}
 	reply->header.size += transfer.read_size;
 	return STORAGE_NO_ERROR;
 }
 
-size_t ro_serve(const void *request, size_t length, struct ro_reply *reply)
+size_t ro_serve(const void *request, size_t length, struct ro_reply *reply, unsigned capacity)
 {
 	struct storage_msg msg;
 
@@ -94,7 +111,7 @@ size_t ro_serve(const void *request, size_t length, struct ro_reply *reply)
 	else if (msg.cmd == STORAGE_FILE_OPEN)
 		reply->header.result = absent_file(body, n);
 	else if (msg.cmd == STORAGE_RPMB_SEND)
-		reply->header.result = read_request(body, n, reply);
+		reply->header.result = read_request(body, n, reply, capacity);
 	else
 		reply->header.result = STORAGE_ERR_ACCESS;
 	return reply->header.size;

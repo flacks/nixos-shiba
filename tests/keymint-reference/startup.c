@@ -66,7 +66,7 @@ static struct {
 	enum tp_fault fault;
 	bool persist, missing_nsp, discover;
 	unsigned opens, probes, td_flags, td_mounts, persist_opens, nsp_opens;
-	unsigned capacity, size_probes, size_misses;
+	unsigned capacity, size_probes;
 } run;
 
 /* Only the read-only case sends the size probe through the host service.
@@ -84,21 +84,13 @@ static struct {
 #define FS_CHECK_NO_ERROR 0
 #define fs_check(fs) FS_CHECK_NO_ERROR
 
-/* The size search consumes a status only. For the device-size controls
- * model that status independently, without synthesizing RPMB replies.
- */
+/* Send every discovery probe through the pinned message client. */
 static int rpmb_read(struct rpmb_state *state, void *buf, uint16_t block, unsigned count)
 {
 	run.size_probes++;
 	assert(count == 1 && run.size_probes <= 32);
 	if (run.discover && run.size_probes == 1)
 		assert(block == UINT16_MAX);
-	if (run.capacity) {
-		if (block < run.capacity)
-			return 0;
-		run.size_misses++;
-		return -ENOENT;
-	}
 	return run.backing == READ_ONLY ? ro_probe(block) : 0;
 }
 
@@ -259,50 +251,67 @@ static void probe_counts(void)
 	unsigned histogram[33] = {};
 
 	for (unsigned capacity = 1; capacity <= UINT16_MAX + 1u; capacity++) {
-		run = (typeof(run)){ .discover = true, .capacity = capacity };
+		run = (typeof(run)){ .backing = READ_ONLY, .discover = true };
+		ro_configure(capacity, 0);
 		assert(rpmb_search_size(NULL, 0) == capacity);
 		assert(run.size_probes && run.size_probes < sizeof(histogram) / sizeof(*histogram));
+		assert(observed.data + observed.misses == run.size_probes && !observed.refused);
 		histogram[run.size_probes]++;
 		if (capacity < UINT16_MAX + 1u)
-			assert(run.size_misses && run.size_probes >= 3);
+			assert(observed.misses && run.size_probes >= 3);
 	}
 	/* Eleven probes, for example, cannot identify a unique capacity. */
 	assert(histogram[1] == 1 && !histogram[2] && histogram[3] == 1);
 	assert(histogram[4] == 1 && histogram[11] == 34);
-	puts("Trusty storage size search passed all 65536 nonempty capacities");
+	ro_configure(0, 0);
+	puts("Trusty storage size search through the read-only proxy passed all 65536 nonempty capacities");
 }
 
-static void discover_size(unsigned capacity, unsigned probes, unsigned misses)
+struct discovery {
+	const char *name;
+	unsigned capacity, probes, misses, fail_at;
+};
+
+static const struct discovery scenarios[] = {
+	{ "bounded", 0, 1, 0, 0 },
+	{ "small", MODEL_RPMB_BLOCKS, 11, 10, 0 },
+	{ "four", 16384, 4, 3, 0 },
+	{ "three", 32768, 3, 2, 0 },
+	{ "one", UINT16_MAX + 1u, 1, 0, 0 },
+	{ "io-first", 32768, 1, 0, 1 },
+	{ "io-after-miss", 32768, 2, 1, 2 },
+	{ "io-after-hit", 32768, 3, 1, 3 },
+};
+
+static bool discover_size(const struct discovery *scenario)
 {
 	struct block_device_tipc ctx = {};
 	struct storage_tipc_service service = {};
 	struct tipc_hset hset = {};
+	unsigned capacity = scenario->capacity;
 
 	run = (typeof(run)){ .backing = READ_ONLY, .discover = true, .capacity = capacity };
-	observed = (struct ro_counts){};
+	ro_configure(capacity, scenario->fail_at);
 	int ret = block_device_tipc_init(&ctx, 1, NULL, NULL, 0);
-	assert(!observed.counter && !observed.data);
-	assert(run.size_probes == probes && run.size_misses == misses);
-	if (!capacity) {
-		/* The bounded proxy rejects the first size probe. This is a
-		 * transport error, not an RPMB address result.
-		 */
+	assert(!observed.counter && observed.data + observed.misses + observed.refused == run.size_probes);
+	assert(run.size_probes == scenario->probes && observed.misses == scenario->misses);
+	if (!capacity || scenario->fail_at) {
+		/* A transport error stops the search, even after a device miss. */
 		assert(observed.refused == 1 && !observed.absent);
 		assert(ret < 0 && !ctx.tr_state_rpmb.active && !ctx.dev_rpmb.dev.rpmb);
-		return;
-	}
-	assert(!observed.refused && observed.absent == 1);
-	if (USE_EARLY_TDP) {
-		assert(ret < 0 && !ctx.tr_state_rpmb.active);
 	} else {
-		assert(!ret && !storage_tipc_service_init(&service, &ctx, &hset));
+		assert(!observed.refused && observed.absent == 1);
+		assert((ret < 0) == USE_EARLY_TDP);
+	}
+	if (!ret) {
+		assert(!storage_tipc_service_init(&service, &ctx, &hset));
 		assert(hset.ports == ((1u << STORAGE_TP) | (1u << STORAGE_TDEA)));
 		assert(service.fs_rpmb.tr_state == &ctx.tr_state_rpmb && ctx.tr_state_rpmb.active);
 		block_device_tipc_destroy(&ctx);
-	}
-	printf("Trusty storage discovery early TDP=%d capacity=%u probes=%u misses=%u ports=%s\n",
-	       USE_EARLY_TDP, capacity, run.size_probes, run.size_misses,
-	       USE_EARLY_TDP ? "none" : "TP,TDEA");
+	} else
+		assert(ret < 0 && !ctx.tr_state_rpmb.active);
+	ro_configure(0, 0);
+	return hset.ports & (1u << STORAGE_TP);
 }
 
 static void missing_nsp(void)
@@ -316,8 +325,19 @@ static void missing_nsp(void)
 	       !ctx.tr_state_ns_tdp.active && !ctx.tr_state_ns_nsp.active);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	/* The provider test consumes just the measured TP registration bit. */
+	if (argc != 1) {
+		assert(HAS_FS_NSP && argc == 2);
+		for (size_t i = 0; i < sizeof(scenarios) / sizeof(*scenarios); i++) {
+			if (!strcmp(argv[1], scenarios[i].name)) {
+				puts(discover_size(&scenarios[i]) ? "TP" : "unavailable");
+				return 0;
+			}
+		}
+		return 1;
+	}
 	if (!HAS_FS_TDP) {
 		ro_test();
 		ro_test_mounts();
@@ -332,11 +352,14 @@ int main(void)
 		missing_nsp();
 		if (!USE_EARLY_TDP)
 			probe_counts();
-		discover_size(0, 1, 0);
-		discover_size(MODEL_RPMB_BLOCKS, 11, 10);
-		discover_size(16384, 4, 3);
-		discover_size(32768, 3, 2);
-		discover_size(UINT16_MAX + 1u, 1, 0);
+		for (size_t i = 0; i < sizeof(scenarios) / sizeof(*scenarios); i++) {
+			const struct discovery *s = &scenarios[i];
+			bool ready = discover_size(s);
+
+			printf("Trusty storage discovery early TDP=%d capacity=%u probes=%u "
+			       "misses=%u fault=%u ports=%s\n", USE_EARLY_TDP, s->capacity,
+			       s->probes, s->misses, s->fail_at, ready ? "TP,TDEA" : "none");
+		}
 	}
 	check(READ_ONLY, false, NO_FAULT);
 	check(READ_ONLY, false, OVERSIZE);

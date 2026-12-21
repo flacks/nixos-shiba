@@ -9,14 +9,15 @@ const FILE_READ: &[Op] = &[Connect, OpenCreate, Size, Read];
 const SESSION_ONLY: &[Op] = &[Connect];
 
 fn run(case: &str, first: Mode, restarted: Mode) -> Vec<Vec<Op>> {
-    set_mode(first);
+    run_with(case, |cold| if cold { restarted } else { first })
+}
+
+fn run_with(case: &str, boot: impl Fn(bool) -> Mode) -> Vec<Vec<Op>> {
     let mut calls = Vec::new();
     super::exercise(
         case,
         |_, cold_restart| {
-            if cold_restart {
-                set_mode(restarted);
-            }
+            set_mode(boot(cold_restart));
             fresh_manager()
         },
         |index| {

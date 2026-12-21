@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* In-process transport for the pinned AOSP request and response handlers. */
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/uio.h>
@@ -19,6 +20,15 @@ typedef uint64_t ns_handle_t;
 
 struct ro_counts observed;
 static handle_t channel = 1;
+static unsigned capacity, fail_probe;
+
+void ro_configure(unsigned blocks, unsigned fail_at)
+{
+	assert(blocks <= UINT16_MAX + 1u);
+	observed = (struct ro_counts){};
+	capacity = blocks;
+	fail_probe = fail_at;
+}
 
 static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 			     struct iovec *rx, unsigned nr)
@@ -35,7 +45,7 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 		size += tx[i].iov_len;
 	}
 
-	size_t n = ro_serve(wire, size, &reply);
+	size_t n = ro_serve(wire, size, &reply, capacity);
 	assert(n >= sizeof(reply.header) && n <= sizeof(reply) && n == reply.header.size);
 	size_t bytes = n - sizeof(reply.header);
 	assert(bytes <= rx[1].iov_len);
@@ -47,12 +57,21 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 		else
 			observed.refused++;
 	} else {
-		assert(bytes);
+		assert(bytes == sizeof(struct rpmb_packet) || bytes == 2 * sizeof(struct rpmb_packet));
+		if (fail_probe && reply.payload[0] != RO_COUNTER &&
+		    observed.data + observed.misses + 1 == fail_probe) {
+			observed.refused++;
+			return ERR_IO;
+		}
 		memcpy(rx[1].iov_base, reply.payload, bytes);
-		if (reply.payload[0] == 0xff)
+		if (reply.payload[0] == RO_COUNTER)
 			observed.counter++;
-		else
+		else if (reply.payload[0] == RO_MISS)
+			observed.misses++;
+		else {
+			assert(reply.payload[0] == RO_DATA);
 			observed.data++;
+		}
 	}
 	return n;
 }
@@ -78,10 +97,32 @@ int ro_read_blocks(uint16_t block, unsigned count)
 	memset(data, 0xcc, sizeof(data));
 	int rc = rpmb_send(&channel, NULL, 0, &req, sizeof(req), data,
 			   count * sizeof(req), false, false);
-	for (size_t i = 0; i < MAX_PACKET_COUNT; i++)
-		for (size_t j = 0; j < sizeof(req); j++)
-			assert(data[i][j] == (!rc && i < count ? block + i : 0xcc));
-	return rc;
+	if (rc) {
+		for (size_t i = 0; i < sizeof(data); i++)
+			assert(((uint8_t *)data)[i] == 0xcc);
+		/* ERR_IO and host -ENOENT share a value. Only an explicit
+		 * device miss below may advance the size search.
+		 */
+		return -EIO;
+	}
+	/* A single response must not touch the unused second receive slot. */
+	if (count == 1) {
+		static const uint8_t untouched[sizeof(req)] = { [0 ... sizeof(req) - 1] = 0xcc };
+
+		assert(!memcmp(data[1], untouched, sizeof(untouched)));
+	}
+	for (unsigned i = 0; i < count; i++) {
+		struct ro_marker marker;
+
+		memcpy(&marker, data[i], sizeof(marker));
+		assert(rpmb_get_u16(marker.address) == block + i);
+		if (marker.kind == RO_MISS) {
+			assert(capacity && block >= capacity && count == 1);
+			return -ENOENT;
+		}
+		assert(marker.kind == RO_DATA && block + i < (capacity ? capacity : MODEL_RPMB_BLOCKS));
+	}
+	return 0;
 }
 
 int ro_probe(uint16_t block)
@@ -125,7 +166,7 @@ static void denied(const void *wire, size_t size)
 	struct ro_reply reply;
 
 	memset(&reply, 0xaa, sizeof(reply));
-	size_t n = ro_serve(wire, size, &reply);
+	size_t n = ro_serve(wire, size, &reply, capacity);
 	if (size < sizeof(reply.header)) {
 		assert(!n);
 	} else {
@@ -149,8 +190,12 @@ static void check_wire(void)
 	uint8_t raw[sizeof(good) + 2] = { 0 };
 
 	memcpy(raw + 1, &good, sizeof(good));
-	assert(ro_serve(raw + 1, sizeof(good), &reply) == sizeof(reply.header) + sizeof(good.frame));
-	assert(reply.header.op_id == 7 && !reply.header.result && reply.payload[0] == 4);
+	size_t n = ro_serve(raw + 1, sizeof(good), &reply, capacity);
+	const uint8_t expected[sizeof(reply.payload)] = { RO_DATA, 0, 4 };
+
+	assert(n == sizeof(reply.header) + sizeof(good.frame));
+	assert(reply.header.op_id == 7 && !reply.header.result);
+	assert(!memcmp(reply.payload, expected, sizeof(expected)));
 	for (size_t n = 0; n < sizeof(good); n++)
 		denied(raw + 1, n);
 	denied(raw + 1, sizeof(good) + 1);
@@ -199,7 +244,12 @@ static void check_wire(void)
 	REFUSE(frame.write_counter.byte[0], 1);
 	REFUSE(frame.block_count, rpmb_u16(0));
 	REFUSE(frame.block_count, rpmb_u16(MAX_PACKET_COUNT + 1));
-	REFUSE(frame.address, rpmb_u16(UINT16_MAX));
+	if (!capacity)
+		REFUSE(frame.address, rpmb_u16(UINT16_MAX));
+	struct request beyond = good;
+	beyond.frame.address = rpmb_u16(UINT16_MAX);
+	beyond.frame.pad[1] = 1;
+	denied(&beyond, sizeof(beyond));
 #undef REFUSE
 }
 
@@ -211,7 +261,7 @@ void ro_test(void)
 
 	assert(!rpmb_send(&channel, NULL, 0, &counter, sizeof(counter), data,
 			  sizeof(data), false, false));
-	assert(observed.counter == 1 && data[0] == 0xff);
+	assert(observed.counter == 1 && data[0] == RO_COUNTER);
 	assert(!ro_probe(0) && !ro_read_blocks(MODEL_RPMB_BLOCKS - 2, 2));
 	assert(ro_probe(MODEL_RPMB_BLOCKS) < 0 && ro_read_blocks(MODEL_RPMB_BLOCKS - 1, 2) < 0);
 	assert(ro_require_write() == ERR_GENERIC && ro_write_blocks(0, 1, false) == ERR_GENERIC);
@@ -222,5 +272,17 @@ void ro_test(void)
 	assert(observed.absent == 2 && observed.refused == 7 && observed.data == 2);
 	assert(!ro_probe(0));
 	check_wire();
+	ro_configure(32768, 0);
+	check_wire();
+	assert(!ro_probe(255) && !ro_probe(511) && !ro_read_blocks(32766, 2));
+	assert(ro_probe(32768) == -ENOENT && ro_probe(UINT16_MAX) == -ENOENT);
+	assert(ro_read_blocks(32767, 2) == -EIO && ro_probe(0) == 0);
+	assert(!observed.counter && observed.data == 4 && observed.misses == 2 && observed.refused == 1);
+	ro_configure(65536, 0);
+	assert(!ro_read_blocks(UINT16_MAX - 1, 2) && !ro_probe(UINT16_MAX));
+	assert(ro_read_blocks(UINT16_MAX, 2) == -EIO);
+	assert(ro_require_write() == ERR_GENERIC && ro_write_blocks(0, 1, false) == ERR_GENERIC);
+	assert(observed.data == 2 && !observed.misses && observed.refused == 3);
+	ro_configure(0, 0);
 	puts("Trusty read-only host proxy passed AOSP requests, refusals and frame checks");
 }

@@ -4,6 +4,7 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -213,8 +214,12 @@ def headers(tmp, inputs):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} aosp-storage-sources")
+    models = None
+    if len(sys.argv) == 4 and sys.argv[2] == "--models":
+        models = Path(sys.argv[3])
+        models.mkdir(mode=0o700)
+    elif len(sys.argv) != 2:
+        sys.exit(f"usage: {sys.argv[0]} aosp-storage-sources [--models new-directory]")
     inputs = Path(sys.argv[1])
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
@@ -226,5 +231,7 @@ if __name__ == "__main__":
         for dedicated, early, nsp in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1)]:
             run(tmp, "startup.c", here / "readonly.c", here / "readonly-test.c", here / "mount.c",
                 f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}")
+            if models and nsp:
+                shutil.copy(tmp / "test", models / ("early" if early else "deferred"))
         if host := os.environ.get("SHIBA_TRUSTY_STORAGE_HOST"):
             transactions(tmp, inputs, Path(host))

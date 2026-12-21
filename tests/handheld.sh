@@ -26,7 +26,11 @@ elif [ -n "${SHIBA_TRUSTY_KEYMINT:-}" ]; then
     exit 2
 fi
 if [ -n "${SHIBA_AOSP_STORAGE:-}" ]; then
-    python3 -B tests/keymint-reference/storage.py "$SHIBA_AOSP_STORAGE"
+    # With the Trusty provider, run.sh already ran the storage suite and
+    # reused its startup models for the KeyMint cold-reopen tests.
+    if [ -z "${SHIBA_TRUSTY_KEYMINT:-}" ]; then
+        python3 -B tests/keymint-reference/storage.py "$SHIBA_AOSP_STORAGE"
+    fi
 elif [ -n "${SHIBA_TRUSTY_STORAGE_HOST:-}" ]; then
     echo "SHIBA_TRUSTY_STORAGE_HOST also needs SHIBA_AOSP_STORAGE" >&2
     exit 2

@@ -1140,9 +1140,10 @@ The proxy has no file or device backend. It returns opaque test patterns.
 The tests stop at the message boundary, before RPMB authentication. They
 use no Pixel data and make no change to the NixOS storage policy.
 
-The only successful requests are a counter query and a one- or two-block
-UFS read within 128 RPMB data blocks. The fixture pairs them into 64
-filesystem blocks of 512 bytes each. Each request must carry exactly one
+The proxy accepts a counter query and one- or two-block UFS reads.
+The fixed fixture pairs 128 RPMB data blocks into 64 filesystem blocks
+of 512 bytes each. Discovery tests configure a separate synthetic
+capacity between 1 and 65,536 blocks. Each request must carry exactly one
 outbound frame, zero reliable-write bytes, no flags and the expected
 response length. The proxy checks the inner operation and all fields
 of the request frame, treating the nonce as opaque. It reports the
@@ -1173,12 +1174,23 @@ The storage application contained the general size diagnostic and
 lacked the static-size diagnostic. This is consistent with the
 [automatic size branch](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#460).
 The [reference search](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#188)
-starts with a one-block read at 65,535. The bounded host proxy refuses
-this request and startup stops. A transport refusal has different
-semantics from a device reporting an out-of-range address.
+starts with a one-block read at 65,535. The fixed fixture refuses
+this request and startup stops.
 
-Four controls supply synthetic read statuses directly to the reference
-search.
+In discovery mode each probe passes through the pinned `rpmb_send`
+and the host proxy. An out-of-range one-block probe gets a complete
+synthetic reply tagged as an address miss. Only that tag gives the
+search `-ENOENT`. Each tag carries the full 16-bit address, so reads of
+blocks 255 and 511 remain distinct from a counter query. A two-block
+read crossing the limit is refused without returning partial data.
+
+The host fixture's IPC error and the host's `-ENOENT` share the same
+numeric value. The adapter maps any failed transport to `-EIO`. In
+the 32,768-block model, interrupting the first, second or third probe
+stopped startup immediately. This includes failure after an address
+miss and failure after a successful read.
+
+The four startup controls gave the following counts through the proxy.
 
 | Model capacity in 256-byte blocks | Probes | Address misses |
 | ---: | ---: | ---: |
@@ -1193,6 +1205,36 @@ all four reached TP registration if TDP could wait. All four stopped at
 of the Pixel's capacity. Preserve the distinction between transport and
 device errors in any future implementation. The NixOS UFS and IPC policies
 are unchanged.
+
+**KeyMint with discovery at boot and cold reopen**
+
+Run both host tests together with the pinned sources above.
+
+```sh
+SHIBA_AOSP_STORAGE="$storage" SHIBA_TRUSTY_KEYMINT="$trusty_km" \
+  bash tests/keymint-reference/run.sh "$LINUX_SHIBA" "$kmr"
+```
+
+The [provider test](../tests/keymint-reference/discovery.rs) runs
+a fresh C startup model when creating each KeyMint TA, including
+before the first decryption. Only TP port availability crosses into
+the Rust fixture. An unavailable port denies the session immediately.
+The real device could wait instead. The Rust fixture holds a synthetic
+file in memory and permits initialization only in a separate setup
+step. All measured runs deny mutations.
+
+| Condition | Host result |
+| --- | --- |
+| TDP deferred, initialized file, any of the four capacities | Generation, encryption, cold decryption and rejection of a changed tag passed |
+| TDP required early, missing `persist/0` | No TP port. Generation returned −49 |
+| Fixed bound or injected discovery I/O failure | Generation returned −49. A failure introduced only on restart made decryption Begin return −49 |
+| TP available, file missing or empty | Creation or resize was refused. Generation returned −49 |
+
+This checks the effect of port registration on the reference manager.
+The model assumes a clean TP mount and keeps the manager's file separate
+from the simulated block reads. It cannot determine the shipping TDP
+policy, the state of the handset's storage or whether a real mount
+requires writes.
 
 The [mount test](../tests/keymint-reference/mount.c) runs
 [`fs_init_from_super`](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/super.c#704)
