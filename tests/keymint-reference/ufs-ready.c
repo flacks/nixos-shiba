@@ -17,6 +17,7 @@ typedef int atomic_t;
 #define pr_info printf
 #define be16_to_cpu(x) be16toh(x)
 #define be32_to_cpu(x) be32toh(x)
+#define le16_to_cpu(x) le16toh(x)
 #define ufshcd_get_tr_ocs(lrbp, cqe) OCS_SUCCESS
 static int atomic_xchg(int *value, int next)
 {
@@ -136,6 +137,27 @@ static void scsi_normalize_sense(u8 *buf, int len, struct scsi_sense_hdr *hdr)
 	memcpy(hdr, buf, sizeof(*hdr));
 }
 
+struct ufshcd_lrb {
+	struct utp_upiu_rsp *ucd_rsp_ptr;
+	struct utp_transfer_req_desc *utr_descriptor_ptr;
+};
+static struct utp_transfer_req_desc trd;
+static unsigned mode;
+_Static_assert(sizeof(struct utp_transfer_req_desc) == 32, "UTRD layout");
+_Static_assert(sizeof(struct cq_entry) == 32, "CQE layout");
+
+static void issue(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+{
+	struct ufshcd_lrb lrb = { .utr_descriptor_ptr = &trd };
+	unsigned unit = hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN ? 1 : 4;
+
+	trd.response_upiu_length = htole16(ALIGNED_UPIU_SIZE / unit);
+#define scsi_cmd_priv(cmd) (&lrb)
+#include "ready-issue.h"
+#undef scsi_cmd_priv
+	assert(le16toh(trd.response_upiu_length) == ALIGNED_UPIU_SIZE / unit);
+}
+
 static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
 	unsigned len = cmd->result == SAM_STAT_CHECK_CONDITION ?
@@ -156,7 +178,15 @@ static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 			.sense_data_len = htobe16(len ? len : 0xff),
 		},
 	};
-	struct { struct utp_upiu_rsp *ucd_rsp_ptr; } lrb = { &response }, *lrbp = &lrb;
+	struct ufshcd_lrb lrb = { &response, &trd }, *lrbp = &lrb;
+	struct cq_entry entry = { .response_upiu_length = trd.response_upiu_length };
+	struct cq_entry *cqe = hba->mcq_enabled ? &entry : NULL;
+	unsigned bytes = 32 + (len ? 2 + len : 0);
+
+	if (mode == 3)
+		entry.response_upiu_length = htole16(bytes / 4);
+	if (mode == 4)
+		trd.response_upiu_length = htole16(bytes / 4);
 
 #include "ready-completion.h"
 }
@@ -199,6 +229,7 @@ static void blk_execute_rq(struct request *rq, bool head)
 	}
 	assert(ufshcd_queuecommand(&host, cmd) == REACHED_CONTROLLER);
 	assert(++calls <= 2 && host.hba.shiba_ready.phase == SHIBA_DISPATCHED);
+	issue(&host.hba, cmd);
 	deny(cmd);
 	if (fault != LOST_COMPLETION)
 		complete(&host.hba, &same);
@@ -289,7 +320,12 @@ int main(int argc, char **argv)
 		printf("%zu\n", sizeof(cases) / sizeof(*cases));
 		return 0;
 	}
-	assert(argc == 2 && sscanf(argv[1], "%u", &i) == 1 && i < sizeof(cases) / sizeof(*cases));
+	assert((argc == 2 || argc == 3) && sscanf(argv[1], "%u", &i) == 1 &&
+	       i < sizeof(cases) / sizeof(*cases));
+	if (argc == 3)
+		assert(sscanf(argv[2], "%u", &mode) == 1 && mode <= 4);
+	hba->quirks = mode == 1 ? UFSHCD_QUIRK_PRDT_BYTE_GRAN : 0;
+	hba->mcq_enabled = mode == 2 || mode == 3;
 	reply = &cases[i];
 	assert(!pthread_mutex_init(&hba->shiba_ready.lock, NULL));
 	shiba_ready_revoke(hba);

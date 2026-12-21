@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`2026ec4dfd7830da88929271c87671896e7681dc`. Verify the v4, maintenance,
+`501885bf544d8022c4f1427643389252ed0a128f`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -712,7 +712,7 @@ git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/tru
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
 git -C "$LINUX_SHIBA" diff --full-index 972550cb5b9d f8358128f150 -- drivers | cmp - patches/shiba-ufs-ready.patch
 git -C "$LINUX_SHIBA" diff --full-index 253db8ce1e22 69617bae2f24 -- drivers include/ufs | cmp - patches/shiba-ufs-owner.patch
-git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 4a21ee4c75f1 -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
+git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 501885bf544d -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -1718,6 +1718,7 @@ The probe runs at most once per boot and leaves no control interface.
 ```sh
 python3 -B tests/keymint-reference/ufs_ready.py --check-log < "$private_uart"
 python3 -B tests/keymint-reference/ufs_ready.py --check-upiu < "$private_uart"
+python3 -B tests/keymint-reference/ufs_ready.py --check-lengths < "$private_uart"
 ```
 
 The SCSI checker requires one matching completion per command and a final
@@ -1732,6 +1733,21 @@ record includes the raw controller status, UFS response code, SCSI
 status, transfer flags, residual and reported lengths. It omits payloads.
 The check compares the two reported lengths with the SCSI result.
 It cannot independently measure how many bytes the controller delivered.
+
+The length check compares the UTP transfer request descriptor (UTRD)
+at issue and completion. It also checks the completion queue entry (CQE)
+when the driver uses multiple queues. The diagnostic records raw lengths
+and the programmed unit in bytes. A CQE length of `-1` means that the
+driver received no CQE. The probe only observes the descriptors.
+
+For ordinary SCSI requests, `ufshcd_host_memory_configure()` programs
+512 bytes of response space. With the byte granularity quirk the length
+field starts at 512. Otherwise it starts at 128 four-byte units. The
+checker requires two different declared response sizes and compares
+each field with both the starting value and those sizes. A match on
+two observations alone cannot prove an independent hardware count.
+The five host controls cover both units, an unchanged CQE, and synthetic
+length updates in the UTRD and CQE separately.
 
 On one USB boot of the Pixel 8 with A active, UART recorded both
 commands before the stage 1 banner. The two Linux results were

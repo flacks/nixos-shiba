@@ -1,13 +1,36 @@
 diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
-index 0a7ec40160f94d716dd3cb6f913f6251c5f45e06..b562d6fb969713730e5bcf5a931d5c3045be6459 100644
+index 0a7ec40160f94d716dd3cb6f913f6251c5f45e06..2ab0a85b746cfe9756cbc03b62a333591b5d668e 100644
 --- a/drivers/ufs/core/ufshcd.c
 +++ b/drivers/ufs/core/ufshcd.c
-@@ -6300,8 +6300,23 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+@@ -3505,6 +3505,21 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 	if (hba->mcq_enabled)
+ 		hwq = ufshcd_mcq_req_to_hwq(hba, scsi_cmd_to_rq(cmd));
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	/* The queue gate admitted only the owned readiness command. Record
++	 * the programmed response capacity before handing it to the HBA.
++	 */
++	if (cmd->device->lun == ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) &&
++	    cmd->cmnd[0] == TEST_UNIT_READY) {
++		const struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
++		const struct utp_transfer_req_desc *trd = lrbp->utr_descriptor_ptr;
++
++		pr_info("shiba-ufs-length: issue mcq=%u unit=%u utrd=%u cds=%u ldbc=%u\n",
++			hba->mcq_enabled, hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN ? 1 : 4,
++			le16_to_cpu(trd->response_upiu_length), trd->header.cds,
++			le16_to_cpu(trd->header.ldbc));
++	}
++#endif
+ 	ufshcd_send_command(hba, cmd, hwq);
+ 
+ out:
+@@ -6300,8 +6315,28 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
  		cmd->result = ufshcd_transfer_rsp_status(hba, cmd, cqe);
  #if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
  		if (cmd->device->lun == ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) &&
 -		    shiba_ready_change(hba, SHIBA_DISPATCHED, SHIBA_COMPLETED, cmd))
 +		    shiba_ready_change(hba, SHIBA_DISPATCHED, SHIBA_COMPLETED, cmd)) {
++			const struct utp_transfer_req_desc *trd = lrbp->utr_descriptor_ptr;
 +			const struct utp_upiu_rsp *rsp = lrbp->ucd_rsp_ptr;
 +			const struct utp_upiu_header *hdr = &rsp->header;
 +			u16 segment = be16_to_cpu(hdr->data_segment_length);
@@ -15,6 +38,10 @@ index 0a7ec40160f94d716dd3cb6f913f6251c5f45e06..b562d6fb969713730e5bcf5a931d5c30
 +			/* Compare raw status with the SCSI result before the
 +			 * descriptor is reused. Never log response contents.
 +			 */
++			pr_info("shiba-ufs-length: done utrd=%u cqe=%d cds=%u ldbc=%u\n",
++				le16_to_cpu(trd->response_upiu_length),
++				cqe ? (int)le16_to_cpu(cqe->response_upiu_length) : -1,
++				trd->header.cds, le16_to_cpu(trd->header.ldbc));
 +			pr_info("shiba-ufs-upiu: ocs=%x type=%x lun=%u tag=%u set=%x ehs=%u code=%x status=%x flags=%x resid=%u segment=%u sense=%u\n",
 +				ufshcd_get_tr_ocs(lrbp, cqe), hdr->transaction_code,
 +				hdr->lun == UFS_UPIU_RPMB_WLUN, hdr->task_tag == task_tag,

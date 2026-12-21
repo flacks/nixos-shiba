@@ -51,13 +51,13 @@ def response_headers(fixture, kernel):
     hci = (kernel / "include/ufs/ufshci.h").read_text()
 
     def structure(source, name):
-        return between(source, f"struct {name} {{", "\n};") + "\n};\n"
+        # The host defines both endian constants, the kernel only the active one.
+        decl = between(source, f"struct {name} {{", "\n};") + "\n};\n"
+        for order in ("__LITTLE_ENDIAN", "__BIG_ENDIAN"):
+            decl = decl.replace(f"defined({order})", f"__BYTE_ORDER == {order}")
+        return decl
 
-    # The host endian header defines both constants. The kernel defines
-    # only the active one while declaring bitfields in the UAPI.
     header = structure(uapi, "utp_upiu_header")
-    for order in ("__LITTLE_ENDIAN", "__BIG_ENDIAN"):
-        header = header.replace(f"defined({order})", f"__BYTE_ORDER == {order}")
     names = ("UFS_UPIU_RPMB_WLUN", "UPIU_TRANSACTION_RESPONSE",
              "UPIU_RSP_FLAG_UNDERFLOW", "UPIU_RSP_FLAG_OVERFLOW")
     (directory / "ufs.h").write_text(
@@ -67,8 +67,14 @@ def response_headers(fixture, kernel):
         + "".join(re.search(rf"\b{name}\s*=\s*0x[0-9A-Fa-f]+,", ufs)[0] + "\n" for name in names)
         + "};\n" + header + structure(uapi, "utp_upiu_query") + structure(ufs, "utp_cmd_rsp")
         + structure(ufs, "utp_upiu_rsp"))
+    host = (kernel / "include/ufs/ufshcd.h").read_text()
     (directory / "ufshci.h").write_text(
-        "enum { " + re.search(r"\bOCS_SUCCESS\s*=\s*0x[0-9A-Fa-f]+", hci)[0] + " };\n")
+        "typedef uint16_t __le16;\ntypedef uint32_t __le32;\ntypedef uint64_t __le64;\n"
+        + "enum {\n" + re.search(r"\bOCS_SUCCESS\s*=\s*0x[0-9A-Fa-f]+,", hci)[0] + "\n"
+        + re.search(r"\bALIGNED_UPIU_SIZE\s*=\s*\d+,", hci)[0] + "\n"
+        + re.search(r"\bUFSHCD_QUIRK_PRDT_BYTE_GRAN\s*=\s*1 << \d+,", host)[0] + "\n};\n"
+        + structure(hci, "request_desc_header") + structure(hci, "utp_transfer_req_desc")
+        + structure(hci, "cq_entry"))
 
 
 def owner_state(kernel, core):

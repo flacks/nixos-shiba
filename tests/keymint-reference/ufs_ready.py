@@ -56,6 +56,67 @@ def upiu_outcome(log):
     return result
 
 
+def length_outcome(log):
+    """Compare raw descriptor fields with two different declared response sizes."""
+    if upiu_outcome(log) != "startup attention followed by ready":
+        return "inconclusive"
+    events = re.findall(rb"shiba-ufs-(ready|upiu|length): ([^\r\n]*)", log)
+    command = [b"ready", b"length", b"length", b"upiu", b"ready", b"ready"]
+    if [kind for kind, _ in events] != command * 2 + [b"ready"]:
+        return "inconclusive"
+    rows = []
+    for start in (0, 6):
+        issue, done, upiu = (text for _, text in events[start + 1:start + 4])
+        before = re.fullmatch(rb"issue mcq=([01]) unit=([14]) utrd=(\d{1,5}) cds=0 ldbc=0", issue)
+        after = re.fullmatch(rb"done utrd=(\d{1,5}) cqe=(-1|\d{1,5}) cds=0 ldbc=0", done)
+        if not before or not after:
+            return "inconclusive"
+        mcq, unit, capacity = map(int, before.groups())
+        utrd, cqe = map(int, after.groups())
+        if unit * capacity != 512 or mcq != (cqe != -1):
+            return "inconclusive"
+        size = 32 + int(re.search(rb" segment=(\d+) ", upiu)[1])
+        rows.append((mcq, unit, capacity, utrd, cqe, size))
+    if rows[0][:3] != rows[1][:3]:
+        return "inconclusive"
+    mcq, unit, capacity = rows[0][:3]
+
+    def classify(column):
+        if all(row[column] == capacity for row in rows):
+            return "unchanged"
+        if all(row[column] * unit == row[5] for row in rows):
+            return "matches declared lengths"
+        return None
+
+    utrd = classify(3)
+    cqe = classify(4) if mcq else "absent"
+    if not utrd or not cqe:
+        return "inconclusive"
+    return (f"declared {rows[0][5]}/{rows[1][5]} bytes, "
+            f"UTRD {capacity} x {unit} bytes {utrd}, CQE {cqe}")
+
+
+def test_lengths(exe):
+    for mode, expected in enumerate((
+            "UTRD 128 x 4 bytes unchanged, CQE absent",
+            "UTRD 512 x 1 bytes unchanged, CQE absent",
+            "UTRD 128 x 4 bytes unchanged, CQE unchanged",
+            "UTRD 128 x 4 bytes unchanged, CQE matches declared lengths",
+            "UTRD 128 x 4 bytes matches declared lengths, CQE absent")):
+        log = subprocess.check_output([exe, "1", str(mode)], timeout=5)
+        assert length_outcome(log) == "declared 52/32 bytes, " + expected
+        for line in re.findall(rb"shiba-ufs-length: [^\r\n]+", log):
+            assert length_outcome(log.replace(line, b"", 1)) == "inconclusive"
+            assert length_outcome(log.replace(line, line + b"\n" + line, 1)) == "inconclusive"
+            for field in line.split()[2:]:
+                changed = line.replace(field, field.split(b"=")[0] + b"=77")
+                assert length_outcome(log.replace(line, changed, 1)) == "inconclusive"
+        if mode == 0:
+            assert length_outcome(log.replace(b"cqe=-1", b"cqe=0")) == "inconclusive"
+            assert length_outcome(log.replace(b"done utrd=128", b"done utrd=13", 1)) == "inconclusive"
+            assert length_outcome(log.replace(b"unit=4", b"unit=1", 1)) == "inconclusive"
+
+
 def test_upiu(log):
     for record in re.findall(rb"shiba-ufs-upiu: [^\r\n]+", log):
         assert upiu_outcome(log.replace(record, b"", 1)) == "inconclusive"
@@ -116,6 +177,11 @@ def main(kernel):
             signature = re.search(rf"\b{entry}\([^;{{}}]*\)\n{{", core)[0]
             body = function(core, signature)
             assert body.index("shiba_ready_revoke(hba);") < body.index(action), entry
+        dispatch = ufs_queue.between(core, "static enum scsi_qc_status ufshcd_queuecommand(",
+                                    "ufshcd_send_command(hba, cmd, hwq);")
+        issue = dispatch[dispatch.rindex("#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)"):]
+        assert "shiba-ufs-length: issue" in issue and dispatch.index(issue) > dispatch.index("ufshcd_map_sg(")
+        (tmp / "ready-issue.h").write_text(issue)
         completion = ufs_queue.between(core, "cmd->result = ufshcd_transfer_rsp_status(",
                                        "ufshcd_release_scsi_cmd(")
         (tmp / "ready-completion.h").write_text(completion[completion.index("#if"):])
@@ -130,6 +196,7 @@ def main(kernel):
         ], check=True)
         count = int(subprocess.check_output([exe], timeout=5))
         assert count >= 26
+        test_lengths(exe)
         expected = {0: "ready twice without startup attention",
                     1: "startup attention followed by ready",
                     2: "startup attention followed by ready"}
@@ -138,6 +205,8 @@ def main(kernel):
             assert log.count(b"shiba-ufs-ready: closed\n") == 1
             assert outcome(log) == expected.get(case, "inconclusive"), case
             assert upiu_outcome(log) == expected.get(case, "inconclusive"), case
+            if case not in (1, 2):
+                assert length_outcome(log) == "inconclusive"
             if case in expected:
                 test_upiu(log)
             if case == 1:
@@ -146,15 +215,16 @@ def main(kernel):
                 shorter = log.replace(b"segment=20 sense=18", b"segment=16 sense=14")
                 assert upiu_outcome(shorter) == "inconclusive"
         print(f"Shiba readiness passed {count} cases and 100 concurrent claim/reset trials")
+        print("Shiba descriptor comparisons passed five legacy and multiqueue controls")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["--check-log"], ["--check-upiu"]):
-        check = upiu_outcome if sys.argv[1] == "--check-upiu" else outcome
-        result = check(sys.stdin.buffer.read())
+    checks = {"--check-log": outcome, "--check-upiu": upiu_outcome, "--check-lengths": length_outcome}
+    if len(sys.argv) == 2 and sys.argv[1] in checks:
+        result = checks[sys.argv[1]](sys.stdin.buffer.read())
         print(result)
         sys.exit(int(result == "inconclusive"))
     if len(sys.argv) != 2:
-        sys.exit("usage: ufs_ready.py linux-shiba-tree | --check-log | --check-upiu")
+        sys.exit("usage: ufs_ready.py linux-shiba-tree | --check-log | --check-upiu | --check-lengths")
     test_outcome()
     main(Path(sys.argv[1]))

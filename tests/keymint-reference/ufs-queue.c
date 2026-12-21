@@ -32,6 +32,8 @@ struct device { const char *of_node; };
 struct ufs_hba {
 	struct device *dev;
 	unsigned int ufshcd_state;
+	unsigned int quirks;
+	bool mcq_enabled;
 #include "queue-fields.h"
 };
 struct Scsi_Host { struct ufs_hba hba; };
