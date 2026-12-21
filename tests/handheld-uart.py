@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise the offline checker with synthetic public records only."""
+"""Exercise the UART checker and interactive unlock helper with synthetic public records."""
 
 import base64
 import hashlib
+import os
 from pathlib import Path
+import pty
 import subprocess
 import sys
 import tempfile
@@ -77,6 +79,58 @@ class Capture(unittest.TestCase):
         self.check(LOG.replace(FINAL, EARLY), installed=EARLY)
         malformed = b"ssh-ed25519 " + b"A" * 68
         self.check(LOG.replace(FINAL, malformed), installed=malformed)
+
+
+class Unlock(unittest.TestCase):
+    def test_prepare_and_use_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = TOOL.with_name("shiba-unlock.py")
+            env = dict(os.environ, XDG_RUNTIME_DIR=tmp, SHIBA_KNOWN_HOSTS=str(root / "installed"),
+                       PATH=tmp + os.pathsep + os.environ["PATH"])
+            for name, data in (("installed", HOST + FINAL + b"\n"), ("log", LOCKED),
+                               ("scan", HOST + EARLY + b"\n")):
+                (root / name).write_bytes(data)
+                (root / name).chmod(0o600)
+            for name, script in (("ssh-keyscan", "cat scan"),
+                                 ("ssh", "printf '%s\\n' \"$@\" > invoked")):
+                path = root / name
+                path.write_text("#!/bin/sh\n" + script + "\n")
+                path.chmod(0o700)
+
+            def run(*args, tty=False):
+                master, slave = pty.openpty()
+                try:
+                    return subprocess.run([sys.executable, "-B", tool, *args], env=env, cwd=root,
+                                          stdin=slave if tty else subprocess.DEVNULL,
+                                          stdout=slave if tty else subprocess.PIPE,
+                                          stderr=subprocess.PIPE, timeout=5).returncode
+                finally:
+                    os.close(slave)
+                    os.close(master)
+
+            pin = root / "shiba-stage1.known_hosts"
+            prepare = ("--prepare", "log", "--trial", "handheld-2")
+            self.assertNotEqual(run(tty=True), 0)
+            self.assertNotEqual(run("--prepare", "log"), 0)
+            self.assertEqual(run(*prepare), 0)
+            self.assertEqual(pin.read_bytes(), HOST + EARLY + b"\n")
+            self.assertEqual(pin.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(run(), 0)
+            self.assertFalse((root / "invoked").exists())
+            self.assertEqual(run(tty=True), 0)
+            args = (root / "invoked").read_text().splitlines()
+            self.assertIn("-t", args)
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertIn(f"UserKnownHostsFile={pin}", args)
+            self.assertEqual(args[-3:], ["root@172.16.88.2", "/bin/mobile-luks-unlock", "mobile-root"])
+            (root / "scan").write_bytes(HOST + OTHER + b"\n")
+            self.assertNotEqual(run(*prepare), 0)
+            self.assertFalse(pin.exists())
+            (root / "scan").write_bytes(HOST + EARLY + b"\n")
+            self.assertEqual(run(*prepare), 0)
+            self.assertEqual(run("--forget"), 0)
+            self.assertFalse(pin.exists())
 
 
 if __name__ == "__main__":

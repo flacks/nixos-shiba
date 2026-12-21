@@ -158,7 +158,39 @@ python3 -B tools/shiba-handheld-uart.py "$log" --trial usb-reconnect-2 \
   --installed-known-hosts "$SHIBA_KNOWN_HOSTS" --locked-known-hosts "$work/early"
 ```
 
-After touch unlock, wait for the stage 2 key on UART. Fetch the stage 1
+### Enter the disk passphrase over USB SSH
+
+The installed image allows both touch and SSH input. To use the host
+keyboard, leave the Pixel at the LUKS screen. The operator doing the boot
+can run the following in place of the manual candidate check above. Use the
+current boot's private UART capture and the independent installed host entry.
+For a temporary kernel, supply its actual trial name.
+
+```sh
+tools/shiba-unlock.py --prepare "$log" --trial usb-reconnect-2 \
+  --installed-known-hosts "$SHIBA_KNOWN_HOSTS"
+```
+
+The helper checks the candidate key against UART and saves only the verified
+public entry in `$XDG_RUNTIME_DIR/shiba-stage1.known_hosts`. Each boot needs
+fresh verification. A failed preparation clears the previous entry.
+
+Once the operator confirms readiness, run `tools/shiba-unlock.py` (or
+`shiba-unlock` if linked on PATH) in your own interactive terminal on the
+same host under the same account. It connects as root over USB with the
+authorized Ed25519 identity, checks the pinned key, and runs
+`/bin/mobile-luks-unlock mobile-root` with a terminal. Enter the disk
+passphrase at the hidden prompt and press Enter. Leave the on-screen
+keyboard alone. SSH may disconnect as the installed system takes over.
+Use `shiba-unlock --forget` to clear the temporary host entry.
+
+If verification fails, use the touch keyboard or repeat the capture on the
+next boot. Leave normal SSH host checking enabled. The helper leaves the
+installed system's known-hosts file unchanged.
+
+### Verify the transition to the installed system
+
+After unlock, wait for the stage 2 key on UART. Fetch the stage 1
 record over the independently authenticated installed connection and
 compare both keys with the same capture.
 
