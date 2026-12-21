@@ -1726,6 +1726,14 @@ kernel log after manual SSH unlock. The embedded initrd matched the
 ordinary reconnect image. The slot flags and both readbacks of all
 36 boot ranges matched the baseline.
 
+The repeat with the host adapter claim produced the same two results.
+The seventh record, `closed`, appeared before the disk prompt. All seven
+records matched the live kernel log after manual SSH unlock. The booted
+kernel notes and configuration matched the USB image. The slot flags and
+both post-boot reads of the 36 ranges matched the previous boot. This run
+exercised ordinary completion on the phone. Only the host tests injected
+resets or competing commands.
+
 This establishes that the readiness check can receive the startup
 notice on this handset. It does not establish that a subsequent
 SECURITY PROTOCOL request will succeed. The separate memory fixture
