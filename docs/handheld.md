@@ -1060,10 +1060,11 @@ A separate application contained the storage proxy and mount labels,
 with `init_rpmb_fs`, `init_ns_fs`, `init_tdp_fs` and `init_nsp_fs`.
 In the reference service these last two functions correspond to
 [dedicated persistent filesystems](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#675).
-The labels do not resolve whether the service requires TDP at startup.
+The labels alone do not resolve whether the service requires TDP at startup.
 The first proxy has no direct file mapping and the
 [persistent links and restart](https://android.googlesource.com/device/google/zuma/+/ed3585cd0d6b98a63034833ad7fac992b41e7bd9/conf/init.persist.rc#35)
-depend on Android storage. The observed boot order favors deferred TDP.
+depend on Android storage. The [measured file opens](#storage-proxy-open-order)
+support deferred TDP on this build.
 
 #### Early storage test on the host
 
@@ -1128,7 +1129,7 @@ python3 -B tests/keymint-reference/storage.py "$storage"
 Set `SHIBA_AOSP_STORAGE` to `$storage` to include the test in
 `tests/handheld.sh`. The tests exercise the reference file handlers on
 a disposable regular file, UFS command sequencing against a memory-only
-sink, and 100 combinations of backing-file state, persistent storage
+sink, and 140 combinations of backing-file state, persistent storage
 availability, TP mount result and layout. They use simulated transport.
 None opens Trusty or a block device.
 
@@ -1147,8 +1148,9 @@ capacity between 1 and 65,536 blocks. Each request must carry exactly one
 outbound frame, zero reliable-write bytes, no flags and the expected
 response length. The proxy checks the inner operation and all fields
 of the request frame, treating the nonce as opaque. It reports the
-early open probes for `0` and `persist/0` as missing, even when requested
-with `Create`. It never returns a file handle. Refusals carry no data.
+early open probes for `0`, `alternate/0` and `persist/0` as missing when
+requested with `Create`. It never returns a file handle. Refusals carry
+no data.
 
 The [wire tests](../tests/keymint-reference/readonly-test.c) cover all
 16-bit operation values in a data-read frame, truncated and oversized
@@ -1165,9 +1167,12 @@ TP and TDP have the meanings in the table above.
 | Dedicated TDP initialized after Android storage | TP available, TDP absent |
 | Dedicated TDP required early | Startup stopped at the missing persistent file |
 
-In all five builds, a configured size beyond the model's capacity or a
-required write injected during TP mount stopped startup before client
-registration.
+All seven builds stopped before client registration when the configured
+size exceeded capacity or the TP mount required a write. The five original
+builds keep alternate lookup disabled. The two additional builds enable
+the [alternate lookup](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#553)
+with dedicated TDP and NSP. They check the order of both missing data
+files in the deferred case and require only `persist/0` in the early case.
 
 **Automatic capacity detection is a separate startup requirement.**
 The storage application contained the general size diagnostic and
@@ -1216,7 +1221,7 @@ SHIBA_AOSP_STORAGE="$storage" SHIBA_TRUSTY_KEYMINT="$trusty_km" \
 ```
 
 The [provider test](../tests/keymint-reference/discovery.rs) runs
-a fresh C startup model when creating each KeyMint TA, including
+a fresh C startup model with alternate lookup enabled for each KeyMint TA, including
 before the first decryption. Only TP port availability crosses into
 the Rust fixture. An unavailable port denies the session immediately.
 The real device could wait instead. The Rust fixture holds a synthetic
@@ -1323,8 +1328,10 @@ four. Both incremented `errors` and left `single` and `paired` unchanged.
 
 The [observer](../tests/keymint-reference/stock-observer.c) is for a
 temporary Android reference kernel only. For the matching Shiba ACK
-revision `514632557abd`, place it and `ufs-pattern.h` under
-`drivers/scsi/` and add `obj-y += stock-observer.o` there. It registers
+revision `514632557abd`, use a disposable source tree. Place it and
+`ufs-pattern.h` under `drivers/scsi/` and add `obj-y += stock-observer.o`
+there. The current observer also needs the [open counters](#storage-proxy-open-order)
+and their header in that tree. It registers
 existing SCSI and Android mount tracepoints before userspace, leaving
 the signed `sg` module intact. It checks the RPMB well-known LUN, protocol,
 direction and command completion status. It never reads transfer buffers
@@ -1472,6 +1479,67 @@ other one-frame completions to explain. The
 can also issue a one-block read, and other clients share the LUN.
 The trace leaves the physical capacity unresolved. The NixOS RPMB
 policy remains unchanged.
+
+#### Storage proxy open order
+
+The [reference startup code](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#998)
+opens `persist/0` first when it requires persistent tamper-detect storage
+(TDP) early. With deferred TDP it [tries the data file first](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#873)
+and can register the TP port if that file is unavailable.
+
+For the temporary Android build, copy
+[`shiba-proxy-open.h`](../tests/keymint-reference/shiba-proxy-open.h)
+to `include/linux/`. Supply an overlay for `fs/open.c` generated by
+[`stock-open.py`](../tests/keymint-reference/stock-open.py) with the
+original file as stdin and a separate output file as stdout. It checks
+the exact input digest before adding counters around `do_filp_open`.
+
+During the same two windows as the UFS test, the observer checks
+read-write opens by processes named `storageproxyd`. It compares the
+kernel's copy of the name with four exact paths under `/data/vendor/ss/`.
+Only the category and result reach the counters. The code never issues
+an open or inspects file contents. Process names are a diagnostic filter
+and cannot authenticate the issuer.
+
+Require all three `shiba-ss` lines per window. The `first` field records
+the first matching open attempt, with 0 for none, 1 for `0`, 2 for
+`alternate/0`, 3 for `persist/0` and 4 for `persist/nsp`. Each triple
+counts successes, `ENOENT` and other errors. Reject a nonzero `pending`
+or `overlap`. Require a successful later persistent open as a control
+before drawing conclusions from zero earlier persistent opens.
+
+The [host test](../tests/keymint-reference/proxy.c) uses the pinned
+[proxy open handler](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/storage.c#529)
+with disposable regular files. A missing parent directory produces two
+`ENOENT` results for one create-if-absent request. The second open adds
+`O_CREAT`. An existing file needs just one successful open.
+
+On GrapheneOS `2026121001` on A, the observer armed at 1.27 s. The first
+data mount split the windows at 7.98 s, and recording ended at 61.47 s
+of kernel time. The first matching path in each window was `0`. No
+matching opens overlapped or crossed the boundary. Both windows ended
+before profile unlock.
+
+| Relative path | Before data | After data |
+| --- | --- | --- |
+| `0` | Two missing | One success |
+| `alternate/0` | Two missing | No attempts |
+| `persist/0` | No attempts | One success |
+| `persist/nsp` | No attempts | One success |
+
+The proxy test reproduced both sets of counts. The early opens match
+the deferred TDP model, including fallback when the main file is missing.
+The early-required model attempts `persist/0` before `0` and stops when
+that file is missing. Successful opens of both persistent files later
+in the same boot confirm that the filter could see them.
+
+This supports keeping Android's backing files absent in the NixOS
+prototype. The counters do not establish TP registration, identify the
+KeyMint caller or establish whether the RPMB mount ever needs a write.
+Both [UFS response-size windows](#ufs-response-sizes) matched the
+previous boot, including the initial reset. Keep the RPMB guard in place.
+The updater remained disabled. Two readbacks after the NixOS USB return
+matched all 36 opening ranges, and both slot states were unchanged.
 
 #### Trusty log counters
 

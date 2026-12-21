@@ -54,6 +54,8 @@ def proxy_test(tmp, inputs):
         "static inline int translate_error(", "static inline int check_response(",
         "int ns_open_file(", "int ns_get_max_size(", "int ns_read_pos(",
     ))
+    observer = Path(__file__).with_name("stock-observer.c").read_text()
+    (tmp / "proxy-report.h").write_text(section(observer, "static void report_opens("))
     run(tmp, "proxy.c")
 
     ufs = verified(
@@ -68,7 +70,6 @@ def proxy_test(tmp, inputs):
                     "static enum scsi_result check_sg_io_hdr(")
         + section(ufs, "static int send_ufs_rpmb_req(")
     )
-    observer = Path(__file__).with_name("stock-observer.c").read_text()
     (tmp / "observer-ops.h").write_text(functions(
         observer, "static void report(", "static void observe(", "static void start(", "static void done(",
         "static void rejected(", "static void timed_out(",
@@ -228,10 +229,15 @@ if __name__ == "__main__":
         mount_header(tmp, inputs)
         headers(tmp, inputs)
         here = Path(__file__).parent
-        for dedicated, early, nsp in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1)]:
+        # Retain the five original layouts as controls. The Pixel also tried
+        # alternate/0 before /data. Use that configuration for both TA tests.
+        layouts = [(0, 0, 0, 0), (1, 0, 0, 0), (1, 1, 0, 0), (1, 0, 1, 0),
+                   (1, 1, 1, 0), (1, 0, 1, 1), (1, 1, 1, 1)]
+        for dedicated, early, nsp, alternate in layouts:
             run(tmp, "startup.c", here / "readonly.c", here / "readonly-test.c", here / "mount.c",
-                f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}")
-            if models and nsp:
+                f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}",
+                f"-DSTORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED={alternate}")
+            if models and alternate:
                 shutil.copy(tmp / "test", models / ("early" if early else "deferred"))
         if host := os.environ.get("SHIBA_TRUSTY_STORAGE_HOST"):
             transactions(tmp, inputs, Path(host))

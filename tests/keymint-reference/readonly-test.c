@@ -267,9 +267,13 @@ void ro_test(void)
 	assert(ro_require_write() == ERR_GENERIC && ro_write_blocks(0, 1, false) == ERR_GENERIC);
 	assert(ro_write_blocks(2, 2, true) == ERR_GENERIC && ro_write_blocks(2, 2, false) == ERR_GENERIC);
 	assert(ns_open_file(channel, "0", &file, true) < 0 && file == UINT64_MAX);
+	assert(ns_open_file(channel, "alternate/0", &file, true) < 0 && file == UINT64_MAX);
 	assert(ns_open_file(channel, "persist/0", &file, true) < 0 && file == UINT64_MAX);
+	assert(observed.absent == 3);
 	assert(ns_open_file(channel, "0/other", &file, true) < 0 && file == UINT64_MAX);
-	assert(observed.absent == 2 && observed.refused == 7 && observed.data == 2);
+	assert(ns_open_file(channel, "alternate/00", &file, true) < 0 && file == UINT64_MAX);
+	assert(ns_open_file(channel, "alternate/0", &file, false) < 0 && file == UINT64_MAX);
+	assert(observed.absent == 3 && observed.refused == 9 && observed.data == 2);
 	assert(!ro_probe(0));
 	check_wire();
 	ro_configure(32768, 0);

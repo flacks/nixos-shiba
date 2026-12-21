@@ -65,7 +65,7 @@ static struct {
 	enum backing backing;
 	enum tp_fault fault;
 	bool persist, missing_nsp, discover;
-	unsigned opens, probes, td_flags, td_mounts, persist_opens, nsp_opens;
+	unsigned opens, alternate_opens, probes, td_flags, td_mounts, persist_opens, nsp_opens;
 	unsigned capacity, size_probes;
 } run;
 
@@ -104,14 +104,28 @@ static int ns_open_file(int handle, const char *name, uint64_t *out, bool create
 {
 	assert(create);
 	if (run.backing == READ_ONLY) {
-		if (run.discover)
-			assert(!strcmp(name, USE_EARLY_TDP ? tdp_filename : ns_filename));
+		/* The first Shiba proxy has neither the primary nor the alternate
+		 * data file. Early TDP must try its persistent file before either.
+		 */
+		if (USE_EARLY_TDP) {
+			assert(!observed.absent && !strcmp(name, tdp_filename));
+		} else if (!observed.absent) {
+			assert(!strcmp(name, ns_filename));
+		} else {
+			assert(STORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED && observed.absent == 1);
+			assert(!strcmp(name, ns_alternate_filename));
+		}
 		return ro_open(handle, name, out, create);
 	}
 	if (!strcmp(name, ns_filename)) {
 		run.opens++;
 		*out = 1;
 		return run.backing == MISSING ? -1 : 0;
+	}
+	if (!strcmp(name, ns_alternate_filename)) {
+		assert(run.opens == 1 && run.backing == MISSING);
+		run.alternate_opens++;
+		return -1;
 	}
 	if (!strcmp(name, nsp_filename)) {
 		run.nsp_opens++;
@@ -176,6 +190,11 @@ static int mount_request(struct fs *fs, const char *id, const struct block_devic
 #define ipc_port_destroy(...) ((void)0)
 #include "reference.h"
 
+static unsigned expected_absent(void)
+{
+	return !USE_EARLY_TDP && STORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED ? 2 : 1;
+}
+
 static void check(enum backing backing, bool persist, enum tp_fault fault)
 {
 	struct block_device_tipc ctx = { 0 };
@@ -196,9 +215,12 @@ static void check(enum backing backing, bool persist, enum tp_fault fault)
 	}
 	if (backing == READ_ONLY) {
 		assert(observed.data == 1 && !observed.counter);
-		assert(observed.absent == !fail_tp && observed.refused == fail_tp);
+		assert(observed.absent == (fail_tp ? 0 : expected_absent()));
+		assert(observed.refused == fail_tp);
 	} else {
 		assert(run.opens == !early_failure);
+		assert(run.alternate_opens == (STORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED &&
+					       !early_failure && backing == MISSING));
 		assert(run.persist_opens == (!fail_tp && need_persist));
 	}
 	assert(run.probes == (!early_failure && td));
@@ -300,7 +322,7 @@ static bool discover_size(const struct discovery *scenario)
 		assert(observed.refused == 1 && !observed.absent);
 		assert(ret < 0 && !ctx.tr_state_rpmb.active && !ctx.dev_rpmb.dev.rpmb);
 	} else {
-		assert(!observed.refused && observed.absent == 1);
+		assert(!observed.refused && observed.absent == expected_absent());
 		assert((ret < 0) == USE_EARLY_TDP);
 	}
 	if (!ret) {
@@ -346,11 +368,11 @@ int main(int argc, char **argv)
 		for (int persist = 0; persist <= 1; persist++)
 			for (int fail = NO_FAULT; fail <= MOUNT_FAILURE; fail++)
 				check(i, persist, fail);
-	printf("Trusty storage dedicated TDP=%d early TDP=%d NSP=%d passed 20 synthetic cases\n",
-	       HAS_FS_TDP, USE_EARLY_TDP, HAS_FS_NSP);
+	printf("Trusty storage dedicated TDP=%d early TDP=%d NSP=%d alternate=%d passed 20 synthetic cases\n",
+	       HAS_FS_TDP, USE_EARLY_TDP, HAS_FS_NSP, STORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED);
 	if (HAS_FS_NSP) {
 		missing_nsp();
-		if (!USE_EARLY_TDP)
+		if (!USE_EARLY_TDP && STORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED)
 			probe_counts();
 		for (size_t i = 0; i < sizeof(scenarios) / sizeof(*scenarios); i++) {
 			const struct discovery *s = &scenarios[i];

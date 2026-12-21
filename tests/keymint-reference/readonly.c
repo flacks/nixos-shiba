@@ -20,9 +20,10 @@ static enum storage_err absent_file(const uint8_t *body, size_t n)
 	memcpy(&open, body, sizeof(open));
 	body += sizeof(open);
 	n -= sizeof(open);
-	/* Only the two missing-file probes used by the early startup fixture. */
+	/* Only the missing-file probes used by the early startup fixture. */
 	if (open.flags == STORAGE_FILE_OPEN_CREATE &&
 	    ((n == sizeof("0") - 1 && !memcmp(body, "0", n)) ||
+	     (n == sizeof("alternate/0") - 1 && !memcmp(body, "alternate/0", n)) ||
 	     (n == sizeof("persist/0") - 1 && !memcmp(body, "persist/0", n))))
 		return STORAGE_ERR_NOT_FOUND;
 	return STORAGE_ERR_ACCESS;

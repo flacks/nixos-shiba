@@ -4,6 +4,7 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/mount.h>
+#include <linux/shiba-proxy-open.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <scsi/scsi.h>
@@ -16,7 +17,45 @@
 
 static DEFINE_SPINLOCK(count_lock);
 static struct ufs_counts counts;
+static struct shiba_open_counts opens;
 static bool active, mounted;
+
+bool shiba_proxy_active(void)
+{
+	return READ_ONCE(active);
+}
+
+void shiba_proxy_begin(enum shiba_backing id)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&count_lock, flags);
+	if (active)
+		shiba_open_begin(&opens, id);
+	spin_unlock_irqrestore(&count_lock, flags);
+}
+
+void shiba_proxy_end(enum shiba_backing id, int rc)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&count_lock, flags);
+	if (active)
+		shiba_open_end(&opens, id, rc);
+	spin_unlock_irqrestore(&count_lock, flags);
+}
+
+static void report_opens(const char *phase, const struct shiba_open_counts *s)
+{
+#define RESULTS(id) s->file[id].ok, s->file[id].absent, s->file[id].other
+	pr_notice("shiba-ss %s first=%u pending=%u overlap=%u\n",
+		  phase, s->first, s->pending, s->overlap);
+	pr_notice("shiba-ss %s data=%u/%u/%u alt=%u/%u/%u\n",
+		  phase, RESULTS(SS_DATA), RESULTS(SS_ALT));
+	pr_notice("shiba-ss %s persist=%u/%u/%u nsp=%u/%u/%u\n",
+		  phase, RESULTS(SS_PERSIST), RESULTS(SS_NSP));
+#undef RESULTS
+}
 
 static void report(const char *phase, const struct ufs_counts *s)
 {
@@ -110,6 +149,7 @@ static void mount_done(void *unused, struct path *path, struct vfsmount *mnt)
 	char buf[sizeof("/data")];
 	char *name;
 	struct ufs_counts before;
+	struct shiba_open_counts prior;
 	unsigned long flags;
 	bool first;
 
@@ -122,14 +162,18 @@ static void mount_done(void *unused, struct path *path, struct vfsmount *mnt)
 	first = active && !mounted;
 	if (first) {
 		mounted = true;
+		prior = opens;
+		opens = (struct shiba_open_counts){ .overlap = !!prior.pending };
 		before = counts;
 		counts = (struct ufs_counts){};
 		if (ufs_incomplete(&before))
 			ufs_event(&counts, UFS_SPLIT, 0);
 	}
 	spin_unlock_irqrestore(&count_lock, flags);
-	if (first)
+	if (first) {
+		report_opens("before-data", &prior);
 		report("before-data", &before);
+	}
 }
 
 static void stop(struct work_struct *work)
@@ -137,7 +181,7 @@ static void stop(struct work_struct *work)
 	unsigned long flags;
 
 	spin_lock_irqsave(&count_lock, flags);
-	active = false;
+	WRITE_ONCE(active, false);
 	spin_unlock_irqrestore(&count_lock, flags);
 
 	unregister_trace_android_vh_do_new_mount_fc(mount_done, NULL);
@@ -146,6 +190,7 @@ static void stop(struct work_struct *work)
 	unregister_trace_scsi_dispatch_cmd_done(done, NULL);
 	unregister_trace_scsi_dispatch_cmd_start(start, NULL);
 	tracepoint_synchronize_unregister();
+	report_opens(mounted ? "after-data" : "no-mount", &opens);
 	report(mounted ? "after-data" : "no-mount", &counts);
 }
 
@@ -164,7 +209,7 @@ static int __init shiba_ufs_init(void)
 	if (register_trace_android_vh_do_new_mount_fc(mount_done, NULL))
 		goto undo_timeout;
 	spin_lock_irq(&count_lock);
-	active = true;
+	WRITE_ONCE(active, true);
 	spin_unlock_irq(&count_lock);
 	pr_notice("shiba-ufs armed\n");
 	schedule_delayed_work(&finish, 60 * HZ);
