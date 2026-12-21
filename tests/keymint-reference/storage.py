@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the pinned AOSP Trusty early storage control flow with no devices."""
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+REV = "b7230939b7263c4908bacef9b43a98eed4e1424f"
+
+
+def source(inputs, name):
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", inputs / "ta", "show", f"{REV}:{name}"],
+        text=True,
+    )
+
+
+def section(text, start, end="\n}"):
+    pos = text.index(start)
+    return text[pos:text.index(end, pos) + len(end)] + "\n"
+
+
+def functions(text, *signatures):
+    return "".join(section(text, sig) for sig in signatures)
+
+
+def proxy_test(tmp, inputs):
+    # Only compile public sources matching the documented AOSP snapshots.
+    def verified(name, expected):
+        data = (inputs / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            sys.exit(f"unexpected AOSP source digest for {name}")
+        return data
+
+    proxy = verified(
+        "storage.c", "ed6fc9515bd9eb4229fc688be41859cd3bfa1f418ffa3d3da96728861ef2a2dd"
+    ).decode()
+    (tmp / "storage.h").write_bytes(
+        verified("storage.h", "4ee66aa7ea280344154f40dcdc97ddd8edc5fc84a61e6653f14db782f8fb11cc")
+    )
+    (tmp / "proxy-ops.h").write_text(
+        section(proxy, "static uint64_t max_file_size =", ";")
+        + functions(
+            proxy, "static enum storage_err translate_errno(", "static ssize_t read_with_retry(",
+            "int storage_file_open(", "int storage_file_read(", "int storage_file_get_max_size(",
+        )
+    )
+    (tmp / "ns-ops.h").write_text(functions(
+        source(inputs, "tipc_ns.c"),
+        "static inline int translate_error(", "static inline int check_response(",
+        "int ns_open_file(", "int ns_get_max_size(", "int ns_read_pos(",
+    ))
+    run(tmp, "proxy.c")
+
+
+def run(tmp, filename, *options):
+    subprocess.run([
+        "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+        "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+        *options, "-I", tmp, Path(__file__).with_name(filename), "-o", tmp / "test",
+    ], check=True)
+    subprocess.run([tmp / "test"], cwd=tmp, check=True, timeout=5)
+
+
+def headers(tmp, inputs):
+    block = source(inputs, "block_device_tipc.c")
+    ports = source(inputs, "tipc_service.c")
+    # Use the reference branch decisions verbatim. Leave all transport,
+    # cryptography, filesystem contents and block operations out of the build.
+    declarations = (
+        section(block, "const char file_system_id_td[]", 'const char nsp_filename[] = "persist/nsp";')
+        + section(block, "struct rpmb_span {", "uint16_t rpmb_start;\n};")
+        + section(block, "enum ns_init_result {", "\n};")
+        + section(source(inputs, "fs.h"), "#define FS_INIT_FLAGS_NONE ",
+                  "#define FS_INIT_FLAGS_ALTERNATE_DATA (1U << 2)")
+    )
+    (tmp / "declarations.h").write_text(declarations)
+    initialization = [
+        "static int set_storage_size(", "static bool block_device_tipc_has_ns(",
+        "static int init_rpmb_fs(", "static void destroy_rpmb_fs(",
+        "static int block_device_ns_open_file(", "static int block_device_ns_open_file_with_alternate(",
+        "static int init_ns_fs(", "static void destroy_ns_fs(",
+    ]
+    dispatch = [
+        "static void block_device_ns_disconnect(", "static int init_ns_backed_filesystems(",
+        "static uint16_t rpmb_span_end(", "static void calculate_rpmb_spans(",
+        "int block_device_tipc_init(", "struct fs* block_device_tipc_get_fs(",
+    ]
+    (tmp / "reference.h").write_text(
+        functions(block, *initialization)
+        + "#if HAS_FS_TDP\n" + section(block, "static int init_tdp_fs(")
+        + section(block, "static void destroy_tdp_fs(") + "#endif\n"
+        + functions(block, *dispatch)
+        + section(ports, "static int client_port_context_init(")
+        + section(ports, "static void client_port_context_destroy(")
+        + section(ports, "int storage_tipc_service_init(")
+    )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(f"usage: {sys.argv[0]} aosp-storage-sources")
+    inputs = Path(sys.argv[1])
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        proxy_test(tmp, inputs)
+        headers(tmp, inputs)
+        for dedicated, early in [(0, 0), (1, 0), (1, 1)]:
+            run(tmp, "startup.c", f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}")

@@ -894,6 +894,78 @@ with no intervening line. This verifies the serial path through the query,
 but gives no evidence that successful requests normally produce a secure OS
 log. Silence alone cannot distinguish a storage wait from other causes.
 
+#### Early storage test on the host
+
+**Keep the Android backing directory absent.** Creating an empty
+`/data/vendor/ss` in an initramfs can change a storage startup decision.
+The [Zuma service](https://android.googlesource.com/device/google/zuma/+/refs/heads/main/conf/init.zuma.rc)
+and both audited vendor images specify a directory and UFS, with no
+direct file mappings. In this configuration the [proxy](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/storage.c#529)
+can create the file `0` if its parent exists. Trusty checks the maximum
+size available to a regular file, then probes its first byte.
+
+| Result for the Android backing file | Reference startup behavior |
+| --- | --- |
+| Open fails, including an absent directory | Skip Android-backed storage and continue with any already initialized filesystems |
+| Maximum-size query fails with a generic error | Abort startup |
+| Open succeeds and the first read returns no data or an error | Request `FS_INIT_FLAGS_DO_CLEAR` for the tamper-detect filesystem |
+| The first byte is available | Continue without requesting a clear in this probe |
+
+In the [reference initialization code](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#583)
+with RPMB enabled, the tamper-detect filesystem keeps its superblocks
+on RPMB. A clear request can [schedule a new superblock](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/super.c#943).
+An empty temporary directory is therefore unsafe as a substitute for
+the Android directory. The host experiment stops at the mount request
+and supplies synthetic results. It never reads or writes a superblock.
+
+With Android files absent and simulated RPMB initialization successful,
+the [port selection](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#1057)
+depends on the build. TP is tamper-proof storage and TDP is persistent
+tamper-detect storage.
+
+| TDP layout | Ports available to KeyMint in this model |
+| --- | --- |
+| Shares the RPMB filesystem | TP and TDP |
+| Separate, initialized after Android storage | Only TP |
+| Separate, required early | TP and TDP if the persistent backing opens. Otherwise startup fails |
+
+All three layouts failed when the simulated TP mount failed. A working
+RPMB service and an absent directory might be enough for early KeyMint.
+The installed Trusty build options, other clients and actual write
+requirements remain unknown. The next useful observation is whether
+the stock proxy receives reliable write requests before Android mounts
+data. Count requests with and without a nonzero
+[`reliable_write_size`](https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea/interface/storage/include/interface/storage/storage.h#441)
+in the first proxy lifetime, tracking the data mount separately.
+Exclude payloads, filenames and addresses. An outbound UFS command
+alone cannot distinguish a read request from a write. The proxy serves
+multiple clients, so a write count alone cannot attribute a request to
+KeyMint.
+
+Use a separate directory for the public AOSP sources. The test checks
+both downloaded file digests and reads the pinned commit directly.
+It needs a Linux host with Python, Git, a C compiler and UBSan.
+
+```sh
+storage=$(mktemp -d)
+git init -q "$storage/ta"
+git -C "$storage/ta" fetch --depth=1 https://android.googlesource.com/trusty/app/storage \
+  b7230939b7263c4908bacef9b43a98eed4e1424f
+core=https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a
+lib=https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea
+curl -fsSL "$core/trusty/storage/proxy/storage.c?format=TEXT" | base64 -d > "$storage/storage.c"
+curl -fsSL "$lib/interface/storage/include/interface/storage/storage.h?format=TEXT" | base64 -d > "$storage/storage.h"
+python3 -B tests/keymint-reference/storage.py "$storage"
+```
+
+Set `SHIBA_AOSP_STORAGE` to `$storage` to include the test in
+`tests/handheld.sh`. The first executable uses the reference file
+handlers on a disposable regular file, with an in-process transport.
+The second exercises 60 combinations of backing-file state, persistent
+storage availability, TP mount result and layout. It uses the reference
+startup and port selection functions with simulated I/O. Neither
+executable opens Trusty or a block device.
+
 #### Trusty log counters
 
 Only the disposable test kernel includes a reader for the

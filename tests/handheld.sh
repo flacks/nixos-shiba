@@ -22,6 +22,9 @@ python3 -B tests/handheld-keymint.py "$kernel"
 if [ -n "${SHIBA_AOSP_KEYMINT:-}" ]; then
     bash tests/keymint-reference/run.sh "$kernel" "$SHIBA_AOSP_KEYMINT"
 fi
+if [ -n "${SHIBA_AOSP_STORAGE:-}" ]; then
+    python3 -B tests/keymint-reference/storage.py "$SHIBA_AOSP_STORAGE"
+fi
 python3 -B tests/ufs-read-only.py "$kernel"
 python3 -B tests/ufs-root-policy.py "$kernel"
 python3 -B tests/display-probe-kernel-config.py
