@@ -14,7 +14,7 @@ import stat
 import sys
 
 TRIALS = ("handheld-1", "handheld-2", "slot-maintenance-1", "keymint-info-1", "keymint-test-1",
-          "usb-reconnect-1", "usb-reconnect-2")
+          "usb-reconnect-1", "usb-reconnect-2", "ufs-ready-1")
 PREFIX = b"172.16.88.2 "
 STAGE2 = b"SHIBA_STAGE2_SSH_HOST_KEY "
 BANNER = b"<<< NixOS Stage 2 >>>"
@@ -77,8 +77,16 @@ def check(args):
     offsets = [log.index(m) for m in markers]
     require(offsets == sorted(offsets), "boot markers out of order")
     trials = re.findall(rb"shiba_trial=(\S*)", log)
-    require(trials and all(t == args.trial.encode() for t in trials)
+    diagnostic = args.trial == "ufs-ready-1"
+    expected = b"usb-reconnect-2" if diagnostic else args.trial.encode()
+    require(trials and all(t == expected for t in trials)
             and offsets[0] < log.index(b"shiba_trial=") < offsets[1], "unexpected trial")
+    markers = re.findall(rb"shiba\.ufs_ready=(\S*)", log)
+    require(bool(markers) == diagnostic and all(m == b"1" for m in markers),
+            "unexpected UFS readiness marker")
+    if diagnostic:
+        require(offsets[0] < log.index(b"shiba.ufs_ready=") < offsets[1],
+                "misplaced UFS readiness marker")
 
     record = log[offsets[2]:].split(b"\n", 3)
     require(len(record) == 4, "truncated stage 1 record")

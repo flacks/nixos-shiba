@@ -34,7 +34,7 @@ LOG = LOCKED + BANNER + b"SHIBA_STAGE2_SSH_HOST_KEY " + FINAL + b" fixture\n"
 
 class Capture(unittest.TestCase):
     def check(self, log=LOG, *, locked=False, candidate=EARLY, installed=FINAL, record=RECORD,
-              success=False, private=True):
+              success=False, private=True, trial="handheld-2"):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             for name, data in (("capture", log.replace(b"\n", b"\r\n")),
@@ -42,7 +42,7 @@ class Capture(unittest.TestCase):
                                ("early", HOST + candidate + b"\n" if locked else record)):
                 (path / name).write_bytes(data)
                 (path / name).chmod(0o600 if private else 0o644)
-            result = subprocess.run([sys.executable, "-B", TOOL, "capture", "--trial", "handheld-2",
+            result = subprocess.run([sys.executable, "-B", TOOL, "capture", "--trial", trial,
                                      "--installed-known-hosts", "installed",
                                      "--locked-known-hosts" if locked else "--boot-record", "early"],
                                     capture_output=True, cwd=path, timeout=5)
@@ -54,6 +54,16 @@ class Capture(unittest.TestCase):
     def test_serial_before_and_after_unlock(self):
         self.check(LOCKED, locked=True, success=True)
         self.check(success=True)
+
+    def test_readiness_marker(self):
+        regular = LOCKED.replace(b"handheld-2", b"usb-reconnect-2")
+        ready = regular.replace(b"usb-reconnect-2", b"usb-reconnect-2 shiba.ufs_ready=1")
+        self.check(ready, locked=True, trial="ufs-ready-1", success=True)
+        self.check(regular, locked=True, trial="usb-reconnect-2", success=True)
+        self.check(regular, locked=True, trial="ufs-ready-1")
+        self.check(ready, locked=True, trial="usb-reconnect-2")
+        self.check(ready + b"shiba.ufs_ready=0\n", locked=True, trial="ufs-ready-1")
+        self.check(regular + b"shiba.ufs_ready=1\n", locked=True, trial="ufs-ready-1")
 
     def test_dropbear_client_authentication_fingerprints_are_not_host_keys(self):
         auth = b"Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:" + DIGEST + b" \n"

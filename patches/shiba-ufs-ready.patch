@@ -1,0 +1,93 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 99bf5f889869ff16279fd2a616684df8a4a4c9a3..c96c220d52f842f2499d051324d93a5a63c3c83e 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -620,6 +620,17 @@ config SHIBA_UFS_GPT_ROLLBACK_TEST
+ 	  or filesystem writes and does not release bootloader quarantine.
+ 	  Leave disabled in normal kernels.
+ 
++config SHIBA_UFS_READY_TEST
++	bool "Shiba temporary UFS readiness observation"
++	depends on SHIBA_UFS_ROOT_WRITE && SHIBA_USB_RECONNECT
++	depends on !RPMB && !CHR_DEV_SG && !BLK_DEV_BSG && !SCSI_UFS_BSG
++	depends on !SHIBA_SLOT_CONFIRM && !SHIBA_TRUSTY_TRANSPORT
++	help
++	  Issue at most two no-data TEST UNIT READY requests on the RPMB
++	  well-known logical unit during discovery. Report the SCSI outcomes
++	  to the kernel log. This does not send any SECURITY PROTOCOL commands
++	  or change the UFS queue guard. Leave off for normal boots.
++
+ config SHIBA_UFS_ROOT_WRITE
+ 	bool "Shiba provisioned encrypted-root write policy"
+ 	depends on SHIBA_UFS_TEST_SUPPORTED && SCSI_UFSHCD=y
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index d068492844801114c107de5ad0c3532b718e81e4..5b426602ebe3ac5fa8a65abe6ac8250dd20fbbe4 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -6217,6 +6217,12 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+ 			ufshcd_update_monitor(hba, cmd);
+ 		ufshcd_add_command_trace(hba, cmd, UFS_CMD_COMP);
+ 		cmd->result = ufshcd_transfer_rsp_status(hba, cmd, cqe);
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++		if (cmd->device->lun == ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) &&
++		    cmd->cmd_len == 6 && cmd->cmnd[0] == TEST_UNIT_READY &&
++		    cmd->sc_data_direction == DMA_NONE && shiba_ufs_data_guard_active())
++			pr_info("shiba-ufs-ready: completion result=%x\n", cmd->result);
++#endif
+ 		ufshcd_release_scsi_cmd(hba, cmd);
+ 	} else {
+ 		if (cqe) {
+@@ -8752,6 +8758,43 @@ static inline void ufshcd_blk_pm_runtime_init(struct scsi_device *sdev)
+ 	scsi_autopm_put_device(sdev);
+ }
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++/*
++ * Run while discovery still holds the SCSI device reference. This test
++ * never submits a frame or changes whether the logical unit is added.
++ */
++static noinline void shiba_ufs_ready_test(struct scsi_device *sdev)
++{
++	static atomic_t started = ATOMIC_INIT(0);
++	const unsigned char cdb[6] = { TEST_UNIT_READY };
++	unsigned int i;
++
++	if (sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) ||
++	    !shiba_ufs_data_guard_active() || atomic_xchg(&started, 1))
++		return;
++
++	for (i = 1; i <= 2; i++) {
++		struct scsi_sense_hdr hdr = {};
++		int resid = 0;
++		const struct scsi_exec_args args = { .sshdr = &hdr, .resid = &resid };
++		int ret;
++
++		pr_info("shiba-ufs-ready: begin=%u\n", i);
++		ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN, NULL, 0, 2 * HZ, 0, &args);
++		pr_info("shiba-ufs-ready: end=%u result=%d resid=%d sense=%02x/%02x/%02x/%02x\n",
++			i, ret, resid, hdr.response_code, hdr.sense_key, hdr.asc, hdr.ascq);
++		if (resid)
++			break;
++		if (!ret && !hdr.response_code)
++			continue;
++		if (ret != SAM_STAT_CHECK_CONDITION ||
++		    (hdr.response_code != 0x70 && hdr.response_code != 0x72) ||
++		    hdr.sense_key != UNIT_ATTENTION || hdr.asc != 0x29 || hdr.ascq)
++			break;
++	}
++}
++#endif
++
+ /**
+  * ufshcd_scsi_add_wlus - Adds required W-LUs
+  * @hba: per-adapter instance
+@@ -8801,6 +8844,9 @@ static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)
+ 		goto remove_ufs_device_wlun;
+ 	}
+ 	hba->ufs_rpmb_wlun = sdev_rpmb;
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	shiba_ufs_ready_test(sdev_rpmb);
++#endif
+ 	ufshcd_blk_pm_runtime_init(sdev_rpmb);
+ 	scsi_device_put(sdev_rpmb);
+ 

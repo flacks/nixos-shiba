@@ -700,8 +700,8 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`99ebe5f34df7b01c570382c0a12d559a0271a6b7`. Verify the v4, maintenance,
-KeyMint and reconnect patches separately with
+`f8358128f1507d825210f8722235064527cbb2de`. Verify the v4, maintenance,
+KeyMint, readiness and reconnect patches separately with
 
 ```sh
 git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
@@ -710,6 +710,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=0 99ebe5f34df7 70a3d4d0bdba --
 git -C "$LINUX_SHIBA" diff --full-index 578b414c3a53 d44391269263 -- drivers include | cmp - patches/shiba-trusty-keymint.patch
 git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/trusty | cmp - patches/shiba-keymint-test.patch
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
+git -C "$LINUX_SHIBA" diff --full-index 972550cb5b9d f8358128f150 -- drivers | cmp - patches/shiba-ufs-ready.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -1641,6 +1642,73 @@ fixture reproduces this combination of flags with a synthetic nonzero
 code. The reader rejects a startup notice with a reported 512-byte
 transfer. Keep that refusal in place. A separate no-data readiness
 test would avoid resending a request with an uncertain outcome.
+
+#### No-data readiness test
+
+This USB-only profile tests whether TEST UNIT READY can report the
+startup notice before a client submits a frame. It reuses the automatic
+USB reconnect initrd. The single extra enabled kernel option is
+`CONFIG_SHIBA_UFS_READY_TEST`. SG, BSG, the RPMB framework, the Trusty
+transport and slot confirmation stay disabled. The UFS queue policy
+does not change. Keep this diagnostic out of installed boot images.
+
+Run the [host fixture](../tests/keymint-reference/ufs_ready.py) with
+the handheld kernel tree. It compiles the probe against a simulated
+SCSI device and the handheld queue policy. It checks the CDB, timeout,
+empty transfer, wrong LUN, repeated discovery and 13 SCSI outcomes.
+
+```sh
+python3 -B tests/keymint-reference/ufs_ready.py "$LINUX_SHIBA"
+ready=$(nix build --no-link --print-out-paths --impure --expr "$profile.ufsReadyKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/ufs-ready-1.img"
+python3 -B tests/handheld-image.py --ufs-ready "$ready" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --ufs-ready --kernel "$ready" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Follow the USB boot checks above. For UART verification and SSH key
+preparation use `--trial ufs-ready-1`. The verifier requires the normal
+`shiba_trial=usb-reconnect-2` used by stage 1 plus `shiba.ufs_ready=1`.
+It rejects the marked image when expecting an ordinary reconnect boot.
+
+During discovery, the probe sends a six-byte TEST UNIT READY to the
+RPMB well-known LUN with no data buffer and no requested SCSI retries.
+It submits a second command only after success or current reset
+attention with a zero residual. Both commands have a two-second
+request timeout. The kernel logs each controller completion separately.
+The probe runs at most once per boot and leaves no control interface.
+
+```sh
+python3 -B tests/keymint-reference/ufs_ready.py --check-log < "$private_uart"
+```
+
+The checker requires one matching completion per command. Two clean
+results demonstrate readiness alone. A current `06/29/00` on the
+first command followed by success on the second supports handling the
+notice before a read.
+
+On one USB boot of the Pixel 8 with A active, UART recorded both
+commands before the stage 1 banner. The two Linux results were
+
+| Request | Controller result | SCSI result | Current sense | Residual |
+| --- | --- | --- | --- | --- |
+| First | 2 | CHECK CONDITION | Fixed format, `06/29/00` | 0 |
+| Second | 0 | GOOD | None | 0 |
+
+Each request had exactly one controller completion. No data was
+requested on either command. The zero residual here says nothing
+about the earlier 512-byte OUT. The six UART records matched the
+kernel log after manual SSH unlock. The embedded initrd matched the
+ordinary reconnect image. The slot flags and both readbacks of all
+36 boot ranges matched the baseline.
+
+This establishes that the readiness check can receive the startup
+notice on this handset. It does not establish that a subsequent
+SECURITY PROTOCOL request will succeed. Keep the queue guard in
+place. The next transport test should require a successful readiness
+check before the first simulated read and revoke that state on reset.
+An ambiguous OUT still ends the exchange.
 
 #### UFS response sizes
 

@@ -21,6 +21,7 @@ python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
 python3 -B tests/keymint-reference/simulator.py
 python3 -B tests/keymint-reference/ufs_queue.py "$kernel"
+python3 -B tests/keymint-reference/ufs_ready.py "$kernel"
 python3 -B tests/keymint-reference/rpmb_reader.py "$kernel"
 if [ -n "${SHIBA_AOSP_KEYMINT:-}" ]; then
     bash tests/keymint-reference/run.sh "$kernel" "$SHIBA_AOSP_KEYMINT"
