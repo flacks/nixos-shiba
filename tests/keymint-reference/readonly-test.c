@@ -24,6 +24,14 @@ struct ro_counts observed;
 static handle_t channel = 1;
 static unsigned capacity, fail_probe;
 static bool external;
+#ifdef SHIBA_QUEUE_CLIENT
+static bool queue_test;
+
+void ro_use_queue(void)
+{
+	queue_test = true;
+}
+#endif
 
 void ro_use_simulator(void)
 {
@@ -54,6 +62,18 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 	}
 
 	size_t n = ro_serve(wire, size, &reply, capacity);
+#ifdef SHIBA_QUEUE_CLIENT
+	if (queue_test) {
+		assert(!external && !fail_probe && !reply.header.result);
+		assert(n == sizeof(reply.header) + sizeof(struct rpmb_packet));
+		assert(reply.payload[0] == RO_MISS);
+		check_denied_probe(wire + sizeof(reply.header), size - sizeof(reply.header));
+		/* Discard the synthetic miss before the reference client sees it. */
+		memset(reply.payload, 0, sizeof(reply.payload));
+		reply.header.result = STORAGE_ERR_ACCESS;
+		n = reply.header.size = sizeof(reply.header);
+	}
+#endif
 	if (external) {
 		struct ro_reply packet;
 

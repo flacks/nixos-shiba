@@ -59,7 +59,13 @@ fn registered_port_needs_existing_file() {
 #[test]
 fn discovery_failure() {
     initialize();
-    for scenario in ["bounded", "io-first", "io-after-miss", "io-after-hit"] {
+    for scenario in [
+        "bounded",
+        "io-first",
+        "io-after-miss",
+        "io-after-hit",
+        "queue",
+    ] {
         let calls = run_with("storage-error", |_| start_storage("deferred", scenario));
         assert_eq!(calls[1], SESSION_ONLY);
         let calls = run_with("read-error", |cold| {

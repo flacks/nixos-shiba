@@ -1008,9 +1008,10 @@ uses SECURITY PROTOCOL OUT even to send a read request, then SECURITY
 PROTOCOL IN for the reply. The handheld SCSI guard denies both commands.
 Adding a proxy binary alone would leave these restrictions in place.
 
-`tests/handheld.sh` checks the actual IPC connect filter and both UFS
-predicates on the host, including the RPMB commands with root writes
-armed. No hardware request is involved. This establishes a missing
+`tests/handheld.sh` checks the actual IPC connect filter, the UFS
+predicates and the [combined queue decision](#ufs-queue-protection)
+on the host, including the RPMB commands with root writes armed.
+No hardware request is involved. This establishes a missing
 dependency for the stock proxy path. It does not establish where this
 device's GenerateKey stalled. Keep Android data and RPMB isolated.
 USB-Cereal showed Trusty startup and KeyMint messages before Linux on
@@ -1267,7 +1268,7 @@ step. All measured runs deny mutations.
 | --- | --- |
 | TDP deferred, initialized file, any of the four capacities | Generation, encryption, cold decryption and rejection of a changed tag passed |
 | TDP required early, missing `persist/0` | No TP port. Generation returned −49 |
-| Fixed bound or injected discovery I/O failure | Generation returned −49. A failure introduced only on restart made decryption Begin return −49 |
+| Fixed bound, injected discovery I/O failure or UFS queue refusal | Generation returned −49. A failure introduced only on restart made decryption Begin return −49 |
 | TP available, file missing or empty | Creation or resize was refused. Generation returned −49 |
 
 This checks the effect of port registration on the reference manager.
@@ -1337,6 +1338,45 @@ The provider and filesystem tests run separately. Neither uses Pixel
 storage, establishes the installed Trusty layout or tests RPMB
 authentication. The block counts describe this fixture. A successful
 hardware-backed unlock on the handset remains unverified.
+
+#### UFS queue protection
+
+The [queue test](../tests/keymint-reference/ufs_queue.py) compiles
+the handheld kernel's admission functions and the start of
+`ufshcd_queuecommand`. The [fixture](../tests/keymint-reference/ufs-queue.c)
+models the Shiba device tree, request metadata, root write grant and
+SCSI completion. It stops at the controller state switch, before the
+controller hold and DMA mapping. It expects exactly one `DATA PROTECT`
+completion with ASC `0x27` for each refusal.
+
+Run the standalone test against the handheld configuration or supply a
+normalized non-maintenance build configuration as a second argument.
+The second test also needs the pinned AOSP checkout from above.
+
+```sh
+python3 -B tests/keymint-reference/ufs_queue.py "$LINUX_SHIBA"
+python3 -B tests/keymint-reference/storage.py "$storage" --kernel "$LINUX_SHIBA"
+```
+
+All 48 cases rejected SECURITY PROTOCOL IN and OUT across three
+transfer sizes, LUN 0 and the RPMB LUN, both passthrough states and
+both root grant states. A normal read passed. A root write passed
+only on the root LUN with its grant armed and passthrough off.
+The same results held for the flake's pinned display kernel and the
+handheld tree with the slot confirmation hook disabled.
+
+With the AOSP sources, the test checks all 12 command bytes and the
+direction and transfer size. It independently submits each of the
+observer fixture's 19 OUT and 12 IN commands to the queue model.
+All were refused. The observer still uses synthetic completions so
+the test covers later commands and retries.
+
+The separate startup case passes the first capacity probe from the
+reference client through the proxy's UFS command builder. The test
+adapter maps the protection completion to a terminal access error.
+Both startup layouts stopped after one OUT with no IN, address miss,
+file open or TP registration. This error mapping is a proposed NixOS
+behavior. The tests use no live SG ioctl or Trusty connection.
 
 #### Early UFS command counts
 

@@ -317,7 +317,7 @@ static bool discover_size(const struct discovery *scenario)
 	int ret = block_device_tipc_init(&ctx, 1, NULL, NULL, 0);
 	assert(!observed.counter && observed.data + observed.misses + observed.refused == run.size_probes);
 	assert(run.size_probes == scenario->probes && observed.misses == scenario->misses);
-	if (!capacity || scenario->fail_at) {
+	if (!capacity || scenario->fail_at || !strcmp(scenario->name, "queue")) {
 		/* A transport error stops the search, even after a device miss. */
 		assert(observed.refused == 1 && !observed.absent);
 		assert(ret < 0 && !ctx.tr_state_rpmb.active && !ctx.dev_rpmb.dev.rpmb);
@@ -353,6 +353,16 @@ int main(int argc, char **argv)
 	if (argc != 1) {
 		bool external = argc == 3 && !strcmp(argv[1], "--simulate");
 		assert(HAS_FS_NSP && (argc == 2 || external));
+#ifdef SHIBA_QUEUE_CLIENT
+		if (!external && !strcmp(argv[1], "queue")) {
+			const struct discovery denied = { "queue", 32768, 1, 0, 0 };
+
+			ro_use_queue();
+			assert(!discover_size(&denied));
+			puts("unavailable");
+			return 0;
+		}
+#endif
 		if (external)
 			ro_use_simulator();
 		for (size_t i = 0; i < sizeof(scenarios) / sizeof(*scenarios); i++) {

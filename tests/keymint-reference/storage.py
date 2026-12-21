@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the pinned AOSP Trusty early storage control flow with no devices."""
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 import tempfile
 
 import simulator
+import ufs_queue
 
 REV = "b7230939b7263c4908bacef9b43a98eed4e1424f"
 MODEL = Path(__file__).resolve().parents[2] / "tools" / "shiba-storage-model.c"
@@ -31,7 +33,7 @@ def functions(text, *signatures):
     return "".join(section(text, sig) for sig in signatures)
 
 
-def proxy_test(tmp, inputs):
+def proxy_test(tmp, inputs, kernel):
     # Only compile public sources matching the documented AOSP snapshots.
     def verified(name, expected):
         data = (inputs / name).read_bytes()
@@ -77,7 +79,10 @@ def proxy_test(tmp, inputs):
         observer, "static void report(", "static void observe(", "static void start(", "static void done(",
         "static void rejected(", "static void timed_out(",
     ))
-    run(tmp, "ufs.c")
+    if kernel:
+        run(tmp, "ufs.c", "-DSHIBA_QUEUE_TEST", ufs_queue.prepare(tmp, kernel))
+    else:
+        run(tmp, "ufs.c")
 
 
 def run(tmp, filename, *options, link=(), capture=False):
@@ -218,16 +223,17 @@ def headers(tmp, inputs):
 
 
 if __name__ == "__main__":
-    models = None
-    if len(sys.argv) == 4 and sys.argv[2] == "--models":
-        models = Path(sys.argv[3])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", type=Path, metavar="aosp-storage-sources")
+    parser.add_argument("--models", type=Path, metavar="new-directory")
+    parser.add_argument("--kernel", type=Path, metavar="linux-shiba-tree")
+    args = parser.parse_args()
+    models, inputs = args.models, args.inputs
+    if models:
         models.mkdir(mode=0o700)
-    elif len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} aosp-storage-sources [--models new-directory]")
-    inputs = Path(sys.argv[1])
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        proxy_test(tmp, inputs)
+        proxy_test(tmp, inputs, args.kernel)
         wire_headers(tmp, inputs)
         mount_header(tmp, inputs)
         headers(tmp, inputs)
@@ -241,11 +247,20 @@ if __name__ == "__main__":
         layouts = [(0, 0, 0, 0), (1, 0, 0, 0), (1, 1, 0, 0), (1, 0, 1, 0),
                    (1, 1, 1, 0), (1, 0, 1, 1), (1, 1, 1, 1)]
         for dedicated, early, nsp, alternate in layouts:
+            queue = []
+            if args.kernel and alternate:
+                queue = ["-DSHIBA_QUEUE_TEST", "-DSHIBA_QUEUE_CLIENT",
+                         here / "ufs-queue.c", here / "ufs.c"]
             run(tmp, "startup.c", here / "readonly.c", MODEL, here / "readonly-test.c", here / "mount.c",
+                *queue,
                 f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}",
                 f"-DSTORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED={alternate}")
             if alternate:
                 simulator.check_startup(exe, tmp / "test", early)
+                if queue:
+                    status = subprocess.check_output([tmp / "test", "queue"], timeout=5)
+                    assert status == b"unavailable\n"
+                    print(f"Shiba UFS early TDP={early} denial stopped discovery at the first OUT")
                 if models:
                     shutil.copy(tmp / "test", models / ("early" if early else "deferred"))
         if host := os.environ.get("SHIBA_TRUSTY_STORAGE_HOST"):

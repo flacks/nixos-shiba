@@ -29,6 +29,10 @@ struct ro_counts {
 };
 extern struct ro_counts observed;
 void ro_use_simulator(void);
+#ifdef SHIBA_QUEUE_CLIENT
+void ro_use_queue(void);
+void check_denied_probe(const void *body, size_t length);
+#endif
 void ro_test_session(void);
 void ro_configure(unsigned capacity, unsigned fail_probe);
 int ro_open(int handle, const char *name, uint64_t *file, bool create);

@@ -20,6 +20,7 @@ sh -n tools/shiba-handheld-usb.sh
 python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
 python3 -B tests/keymint-reference/simulator.py
+python3 -B tests/keymint-reference/ufs_queue.py "$kernel"
 if [ -n "${SHIBA_AOSP_KEYMINT:-}" ]; then
     bash tests/keymint-reference/run.sh "$kernel" "$SHIBA_AOSP_KEYMINT"
 elif [ -n "${SHIBA_TRUSTY_KEYMINT:-}" ]; then
@@ -30,7 +31,7 @@ if [ -n "${SHIBA_AOSP_STORAGE:-}" ]; then
     # With the Trusty provider, run.sh already ran the storage suite and
     # reused its startup models for the KeyMint cold-reopen tests.
     if [ -z "${SHIBA_TRUSTY_KEYMINT:-}" ]; then
-        python3 -B tests/keymint-reference/storage.py "$SHIBA_AOSP_STORAGE"
+        python3 -B tests/keymint-reference/storage.py "$SHIBA_AOSP_STORAGE" --kernel "$kernel"
     fi
 elif [ -n "${SHIBA_TRUSTY_STORAGE_HOST:-}" ]; then
     echo "SHIBA_TRUSTY_STORAGE_HOST also needs SHIBA_AOSP_STORAGE" >&2

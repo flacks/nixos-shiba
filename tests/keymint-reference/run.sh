@@ -44,7 +44,7 @@ if [ -n "$provider" ]; then
     printf '\nmod provider;\n' >> "$tmp/tests/tests/shiba.rs"
     if [ -n "$storage" ]; then
         export SHIBA_TP_MODELS="$tmp/tp-models"
-        python3 -B storage.py "$storage" --models "$SHIBA_TP_MODELS"
+        python3 -B storage.py "$storage" --kernel "$kernel" --models "$SHIBA_TP_MODELS"
         cp discovery.rs "$tmp/tests/tests/"
         printf '\ninclude!("discovery.rs");\n' >> "$tmp/tests/tests/provider.rs"
     fi

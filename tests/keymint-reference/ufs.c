@@ -29,7 +29,7 @@ struct scsi_device {
 struct scsi_cmnd {
 	struct scsi_device *device;
 	unsigned int cmd_len, sc_data_direction, result, resid, bytes;
-	unsigned char cmnd[4];
+	unsigned char cmnd[12];
 	struct scsi_sense_hdr sense;
 };
 static struct scsi_device device = { .lun = 0xc144 };
@@ -79,9 +79,35 @@ static void set_sg_io_hdr(sg_io_hdr_t *h, int direction, unsigned char len,
 	memcpy(h->cmd.cmnd, cdb, sizeof(h->cmd.cmnd));
 }
 
+#ifdef SHIBA_QUEUE_TEST
+void check_queue_controls(void);
+bool check_security_cdb(const uint8_t *cdb, unsigned len, unsigned dir, unsigned bytes);
+static unsigned inbound, outbound;
+static bool stop_on_denial;
+#endif
+
 static int sink(int fd, int op, sg_io_hdr_t *h)
 {
 	assert(fd == -1 && op == SG_IO);
+#ifdef SHIBA_QUEUE_TEST
+	/* Check each command independently against NixOS. The original
+	 * Android observer below keeps its own synthetic completion status.
+	 */
+	bool denied = check_security_cdb(h->cmd.cmnd, h->cmd.cmd_len, h->cmd.sc_data_direction,
+					 h->cmd.bytes);
+	if (h->cmd.sc_data_direction == DMA_TO_DEVICE)
+		outbound++;
+	else
+		inbound++;
+	if (stop_on_denial) {
+		/* The proposed adapter treats a protection completion as a
+		 * terminal transport error. This is a model, not an SG ioctl.
+		 */
+		assert(denied);
+		errno = EACCES;
+		return -1;
+	}
+#endif
 	calls++;
 	start(NULL, &h->cmd);
 	if (retry) {
@@ -116,6 +142,27 @@ static void ignore_log(const char *format, ...) {}
 static unsigned char read_buf[4096];
 #include "ufs-ops.h"
 
+#ifdef SHIBA_QUEUE_CLIENT
+void check_denied_probe(const void *body, size_t length)
+{
+	struct {
+		struct storage_rpmb_send_req header;
+		uint8_t payload[512];
+	} request;
+
+	assert(length == sizeof(request));
+	memcpy(&request, body, length);
+	assert(!request.header.reliable_write_size && request.header.write_size == 512);
+	assert(request.header.read_size == 512 && !request.header.__reserved);
+	assert(!inbound && !outbound);
+	stop_on_denial = true;
+	int rc = send_ufs_rpmb_req(-1, &request.header, NULL);
+
+	assert(rc == -1 && errno == EACCES && outbound == 1 && !inbound);
+	stop_on_denial = false;
+}
+#endif
+
 static void request(unsigned int reliable, unsigned int reads)
 {
 	struct {
@@ -131,7 +178,11 @@ static void request(unsigned int reliable, unsigned int reads)
 	assert(send_ufs_rpmb_req(-1, &req.header, NULL) == 0);
 }
 
+#ifdef SHIBA_QUEUE_CLIENT
+int observer_controls(void)
+#else
 int main(void)
+#endif
 {
 	active = false;
 	request(0, 1);
@@ -306,5 +357,11 @@ int main(void)
 		assert(!counts.singles.one && !counts.singles.two && !counts.singles.larger);
 	}
 	puts("Trusty UFS command patterns, response sizes, errors, retries and split groups passed");
+#ifdef SHIBA_QUEUE_TEST
+	check_queue_controls();
+	assert(outbound && inbound);
+	printf("Shiba UFS queue refused all %u OUT and %u IN reference commands before DMA\n",
+	       outbound, inbound);
+#endif
 	return 0;
 }

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Build the handheld UFS admission path on the host, ending before controller I/O."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+BASE = HERE.parents[1] / "pkgs/kernel-handheld/config"
+REQUIRED = {"SHIBA_UFS_HANDOFF", "SHIBA_UFS_ROOT_WRITE", "SCSI_UFSHCD"}
+DISABLED = {
+    "MODULES", "CHR_DEV_SG", "BLK_DEV_BSG", "BLK_DEV_BSGLIB", "SCSI_UFS_BSG", "RPMB",
+    "SHIBA_SLOT_CONFIRM", "SHIBA_UFS_GPT_ROLLBACK_TEST",
+    "SHIBA_UFS_PREFIX_WRITE_TEST", "SHIBA_UFS_BLOCK_WRITE_TEST", "SHIBA_UFS_FILESYSTEM_TEST",
+    "SHIBA_UFS_IMAGE_RESTORE_TEST", "SHIBA_UFS_GPT_TEST", "SHIBA_UFS_GPT_REPAIR_TEST",
+}
+
+
+def profile(text):
+    values = {}
+    for line in text.splitlines():
+        active = re.fullmatch(r"CONFIG_(\w+)=(.*)", line)
+        inactive = re.fullmatch(r"# CONFIG_(\w+) is not set", line)
+        if not (active or inactive):
+            continue
+        name, value = active.groups() if active else (inactive[1], "n")
+        if name in values:
+            raise ValueError(f"repeated CONFIG_{name}")
+        values[name] = value
+    for name in sorted(REQUIRED | DISABLED):
+        if values.get(name, "n") != ("y" if name in REQUIRED else "n"):
+            raise ValueError(f"unexpected CONFIG_{name} for handheld queue test")
+    return "".join(f"#define CONFIG_{name} 1\n" for name in sorted(values)
+                   if values[name] in ("y", "m"))
+
+
+def between(text, start, stop):
+    pos = text.index(start)
+    return text[pos:text.index(stop, pos)]
+
+
+def prepare(tmp, kernel, config=BASE):
+    policy = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
+    core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
+    scsi = (kernel / "include/scsi/scsi_proto.h").read_text()
+    dma = (kernel / "include/linux/dma-direction.h").read_text()
+    opcodes = """
+        TEST_UNIT_READY REQUEST_SENSE READ_6 INQUIRY MODE_SENSE START_STOP READ_CAPACITY
+        READ_10 WRITE_10 MODE_SENSE_10 READ_12 READ_16 WRITE_16 REPORT_LUNS SERVICE_ACTION_IN_16
+        SAI_READ_CAPACITY_16 SYNCHRONIZE_CACHE SYNCHRONIZE_CACHE_16 SECURITY_PROTOCOL_OUT
+        SECURITY_PROTOCOL_IN DATA_PROTECT
+    """
+    definitions = "".join(re.search(rf"^#define\s+{name}\s+0x[0-9A-Fa-f]+\b", scsi, re.M)[0] + "\n"
+                          for name in opcodes.split())
+    entry = core.index("static enum scsi_qc_status ufshcd_queuecommand(")
+    queue = core[entry:core.index("\n}", entry)]
+    cutoff = queue.index("switch (hba->ufshcd_state)")
+    assert queue.index("scsi_done(cmd)") < cutoff < queue.index("ufshcd_hold(hba)")
+    assert cutoff < queue.index("ufshcd_map_sg(")
+    # Both the flake input and the handheld worktree are supported. The
+    # latter includes the slot hook, disabled on every non-maintenance boot.
+    (tmp / "queue-ops.h").write_text(
+        profile(config.read_text()) + definitions
+        + between(dma, "enum dma_data_direction {", "static inline int valid_dma_direction")
+        + between(policy, "static inline bool shiba_ufs_data_guard_active(",
+                  "#if IS_ENABLED(CONFIG_SHIBA_UFS_GPT_TEST)")
+        + between(policy, "static inline bool shiba_ufs_scsi_read_allowed(",
+                  "/*\n * Optional raw-SCSI experiment")
+        + core[core.index("#if IS_ENABLED(CONFIG_SHIBA_UFS_PREFIX_WRITE_TEST)"):entry]
+        + queue[:cutoff] + "return REACHED_CONTROLLER;\n}\n"
+    )
+    return HERE / "ufs-queue.c"
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: ufs_queue.py linux-shiba-tree [normalized-config]")
+    config = Path(sys.argv[2]) if len(sys.argv) == 3 else BASE
+    text = config.read_text()
+    profile(text)
+    for name in REQUIRED | DISABLED:
+        for value in ("n", "m") if name in REQUIRED else ("y", "m"):
+            changed = re.sub(rf"^(?:# )?CONFIG_{name}(?:=.*| is not set)$", "", text, flags=re.M)
+            try:
+                profile(changed + f"\nCONFIG_{name}={value}\n")
+            except ValueError as error:
+                assert str(error).startswith(f"unexpected CONFIG_{name} ")
+            else:
+                raise AssertionError(name)
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work)
+        unit = prepare(tmp, Path(sys.argv[1]), config)
+        subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                        "-I", tmp, "-DQUEUE_STANDALONE", unit, "-o", tmp / "queue"], check=True)
+        subprocess.run([tmp / "queue"], timeout=5, check=True)
