@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,21 +67,155 @@ static const void *memchr_inv(const void *data, u8 value, size_t n)
 
 #include "shiba-rpmb-read.c"
 
+/* Same host ownership transitions as the USB probe. Commands here are
+ * opaque tokens with a synthetic tag. There is no SCSI submission path.
+ */
+typedef pthread_mutex_t spinlock_t;
+#define spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!pthread_mutex_lock(lock)); } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(!pthread_mutex_unlock(lock)); } while (0)
+struct scsi_cmnd { unsigned int tag; };
+#include "owner.h"
+
+static_assert(sizeof(struct utp_upiu_header) == 12);
+static_assert(offsetof(struct utp_upiu_rsp, sr.sense_data_len) == 32);
+static_assert(sizeof(struct utp_upiu_rsp) == 52);
+
+struct outcome {
+	int result;
+	unsigned int sense_len;
+	u8 sense[UFS_SENSE_SIZE];
+};
+
+enum disruption {
+	NONE, RESET_ARMED, RESET_DISPATCHED, RESET_COMPLETED, RESET_COMMIT,
+	FOREIGN_COMPLETION, MISSING_COMPLETION, BAD_OCS, BAD_RESULT, BAD_RESID,
+	SHORT_UPIU, LONG_UPIU, BAD_TYPE, BAD_LUN, BAD_TAG, BAD_EXPECTED_TAG,
+	BAD_SET, BAD_EHS, BAD_CODE, BAD_STATUS, UNDERFLOW, OVERFLOW,
+	BAD_RAW_RESID, BAD_SEGMENT, END_FAULTS,
+};
+
 struct fixture {
+	struct ufs_hba hba;
+	struct scsi_cmnd token;
 	struct shiba_rpmb_port port;
 	struct shiba_rpmb_reader reader;
 	struct shiba_rpmb_query query;
 	struct rpmb_frame expected;
 	struct shiba_rpmb_reply response;
 	ssize_t sent, received;
-	struct shiba_rpmb_status ready[2], out, in;
+	struct outcome ready[2], out, in;
 	int ready_rc[2];
 	unsigned checks, sends, receives;
+	unsigned dispatched, commits, closes;
+	int fault_phase;
+	enum disruption disrupt;
+	bool revoke_claim;
 	bool contend;
 	int shutdown_phase;
 	pthread_t shutdown_thread;
 	atomic_bool drained;
 };
+
+static bool claim_host(void *ctx)
+{
+	struct fixture *f = ctx;
+
+	if (!shiba_ready_change(&f->hba, SHIBA_DISCOVERY, SHIBA_CLAIMED, NULL))
+		return false;
+	if (f->revoke_claim)
+		shiba_rpmb_revoke(&f->port);
+	return true;
+}
+
+static void close_host(void *ctx)
+{
+	struct fixture *f = ctx;
+
+	assert(f->closes == 0);
+	f->closes++;
+	shiba_ready_revoke(&f->hba);
+	assert(f->hba.shiba_ready.phase == SHIBA_CLOSED && !f->hba.shiba_ready.cmd);
+}
+
+static bool commit_host(void *ctx)
+{
+	struct fixture *f = ctx;
+
+	if (f->disrupt == RESET_COMMIT)
+		shiba_ready_revoke(&f->hba);
+	if (!shiba_ready_change(&f->hba, SHIBA_COMPLETED, SHIBA_CLAIMED, &f->token))
+		return false;
+	f->commits++;
+	return true;
+}
+
+static bool begin(struct fixture *f, int phase)
+{
+	struct ufs_hba *hba = &f->hba;
+
+	f->token.tag = (f->dispatched + 13) % 32;
+	if (!shiba_ready_change(hba, SHIBA_CLAIMED, SHIBA_ARMED, &f->token))
+		return false;
+	if (f->fault_phase == phase && f->disrupt == RESET_ARMED)
+		shiba_ready_revoke(hba);
+	if (!shiba_ready_change(hba, SHIBA_ARMED, SHIBA_DISPATCHED, &f->token))
+		return false;
+	f->dispatched++;
+	return true;
+}
+
+static bool complete(struct fixture *f, int phase, const struct outcome *source,
+		     struct shiba_rpmb_status *status)
+{
+	struct ufs_hba *hba = &f->hba;
+	struct scsi_cmnd same = f->token;
+	enum disruption fault = f->fault_phase == phase ? f->disrupt : NONE;
+	struct utp_upiu_rsp *rsp = &status->rsp;
+	unsigned segment = source->sense_len ? 2 + source->sense_len : 0;
+
+	if (fault == RESET_DISPATCHED)
+		shiba_ready_revoke(hba);
+	if (fault == MISSING_COMPLETION ||
+	    !shiba_ready_change(hba, SHIBA_DISPATCHED, SHIBA_COMPLETED,
+				fault == FOREIGN_COMPLETION ? &same : &f->token))
+		return false;
+	status->tag = f->token.tag;
+	status->ocs = OCS_SUCCESS;
+	status->result = source->result;
+	status->response_bytes = 32 + segment;
+	rsp->header.transaction_code = UPIU_TRANSACTION_RESPONSE;
+	rsp->header.lun = UFS_UPIU_RPMB_WLUN;
+	rsp->header.task_tag = f->token.tag;
+	rsp->header.status = source->result;
+	rsp->header.data_segment_length = htobe16(segment);
+	rsp->sr.sense_data_len = htobe16(source->sense_len);
+	memcpy(rsp->sr.sense_data, source->sense, sizeof(source->sense));
+	switch (fault) {
+	case BAD_OCS: status->ocs = 1; break;
+	case BAD_RESULT: status->result |= 1 << 16; break;
+	case BAD_RESID: status->resid = 1; break;
+	case SHORT_UPIU: status->response_bytes--; break;
+	case LONG_UPIU: status->response_bytes++; break;
+	case BAD_TYPE: rsp->header.transaction_code = 0; break;
+	case BAD_LUN: rsp->header.lun = 0; break;
+	case BAD_TAG: rsp->header.task_tag ^= 1; break;
+	case BAD_EXPECTED_TAG: status->tag += 256; break;
+	case BAD_SET: rsp->header.command_set_type = 1; break;
+	case BAD_EHS: rsp->header.ehs_length = 1; break;
+	case BAD_CODE: rsp->header.response = 1; break;
+	case BAD_STATUS: rsp->header.status ^= 1; break;
+	case UNDERFLOW: rsp->header.flags = UPIU_RSP_FLAG_UNDERFLOW; break;
+	case OVERFLOW: rsp->header.flags = UPIU_RSP_FLAG_OVERFLOW; break;
+	case BAD_RAW_RESID: rsp->sr.residual_transfer_count = htobe32(1); break;
+	case BAD_SEGMENT: rsp->header.data_segment_length ^= htobe16(1); break;
+	default: break;
+	}
+	if (fault == RESET_COMPLETED)
+		shiba_ready_revoke(hba);
+	/* Leave the final completion pending through all frame checks. */
+	return phase == RECEIVING ||
+	       shiba_ready_change(hba, SHIBA_COMPLETED, SHIBA_CLAIMED, &f->token);
+}
 
 static void *compete(void *arg)
 {
@@ -125,11 +260,15 @@ static int test_ready(void *ctx, struct shiba_rpmb_status *status)
 {
 	struct fixture *f = ctx;
 	unsigned int i = f->checks++;
+	int phase = i ? RETESTING_READY : TESTING_READY;
 
 	assert(i < 2 && !f->sends && !f->receives);
 	assert(!memchr_inv(status, 0, sizeof(*status)));
-	contention(f, i ? RETESTING_READY : TESTING_READY);
-	*status = f->ready[i];
+	if (!begin(f, phase))
+		return -EIO;
+	contention(f, phase);
+	if (!complete(f, phase, &f->ready[i], status))
+		return -EIO;
 	return f->ready_rc[i];
 }
 
@@ -142,8 +281,11 @@ static ssize_t send_frame(void *ctx, const struct rpmb_frame *frame,
 	assert(f->checks && f->sends == f->receives);
 	f->sends++;
 	assert(!memcmp(frame, &f->expected, 512));
+	if (!begin(f, SENDING))
+		return -EIO;
 	contention(f, SENDING);
-	*status = f->out;
+	if (!complete(f, SENDING, &f->out, status))
+		return -EIO;
 	return f->sent;
 }
 
@@ -157,14 +299,20 @@ static ssize_t receive_frames(void *ctx, struct rpmb_frame *frames, size_t bytes
 	f->receives++;
 	assert(bytes == (f->query.blocks == 2 ? 1024 : 512));
 	assert(!memchr_inv(frames, 0, bytes));
+	if (!begin(f, RECEIVING))
+		return -EIO;
 	/* Fill the private staging buffer even on error to test containment. */
 	memcpy(frames, &f->response, bytes);
 	contention(f, RECEIVING);
-	*status = f->in;
+	if (!complete(f, RECEIVING, &f->in, status))
+		return -EIO;
 	return f->received;
 }
 
 static const struct shiba_rpmb_transport transport = {
+	.claim = claim_host,
+	.commit = commit_host,
+	.close = close_host,
 	.test_ready = test_ready,
 	.send = send_frame,
 	.receive = receive_frames,
@@ -192,31 +340,39 @@ static void init(struct fixture *f, const struct rpmb_frame *wire)
 			r->write_counter = htobe32(17);
 	}
 	memset(f->response.frames[f->received / 512 - 1].key_mac, 0x55, 32);
+	assert(!pthread_mutex_init(&f->hba.shiba_ready.lock, NULL));
 	shiba_rpmb_port_init(&f->port, &transport, f);
 	assert(!shiba_rpmb_claim(&f->port, &f->reader));
+	assert(f->hba.shiba_ready.phase == SHIBA_CLAIMED);
 }
 
 static void finish(struct fixture *f)
 {
 	assert(!allocated);
 	shiba_rpmb_shutdown(&f->port);
+	assert(f->closes == 1 && !f->hba.shiba_ready.cmd);
+	assert(!pthread_mutex_destroy(&f->hba.shiba_ready.lock));
 	assert(!pthread_mutex_destroy(&f->port.lock.native));
 }
 
 static void exchange(struct fixture *f, ssize_t expected)
 {
 	struct shiba_rpmb_reply reply;
+	unsigned commits = f->commits;
 
 	memset(&reply, 0xaa, sizeof(reply));
 	assert(shiba_rpmb_read(&f->reader, &f->query, &reply) == expected);
-	if (expected > 0)
+	assert(f->commits == commits + (expected > 0));
+	if (expected > 0) {
 		assert(!memcmp(&reply, &f->response, sizeof(reply)));
-	else
+		assert(f->hba.shiba_ready.phase == SHIBA_CLAIMED && !f->hba.shiba_ready.cmd);
+	} else {
 		assert(!memchr_inv(&reply, 0, sizeof(reply)));
+	}
 	assert(!allocated);
 }
 
-static const struct shiba_rpmb_status fixed_reset = {
+static const struct outcome fixed_reset = {
 	.result = 2, .sense_len = 18,
 	.sense = { 0x70, [2] = 6, [7] = 10, [12] = 0x29 },
 };
@@ -328,7 +484,7 @@ static void refused_before_out(struct fixture *f, unsigned int checks)
 
 static void check_reset(const struct rpmb_frame *wire)
 {
-	const struct shiba_rpmb_status descriptor = {
+	const struct outcome descriptor = {
 		.result = 2, .sense_len = 8, .sense = { 0x72, 6, 0x29, 0 },
 	};
 	struct fixture f;
@@ -385,7 +541,7 @@ static void check_reset(const struct rpmb_frame *wire)
 	NO_RETRY(ready[0].sense[7], 5);
 	NO_RETRY(ready[0].sense[12], 0x28);
 	NO_RETRY(ready[0].sense[13], 1);
-	NO_RETRY(ready[0].sense_len, SCSI_SENSE_BUFFERSIZE + 1);
+	NO_RETRY(ready[0].sense_len, UFS_SENSE_SIZE + 1);
 	for (unsigned len = 0; len < fixed_reset.sense_len; len++)
 		NO_RETRY(ready[0].sense_len, len);
 #undef NO_RETRY
@@ -425,6 +581,104 @@ static void check_lifetime(const struct rpmb_frame *wire)
 		assert(f.receives == (phases[i] == RECEIVING));
 		assert(shiba_rpmb_claim(&f.port, &other) == -ENODEV && !other.port);
 		finish(&f);
+	}
+}
+
+static void check_adapter(const struct rpmb_frame *wire)
+{
+	struct shiba_rpmb_reader other = {};
+	struct shiba_rpmb_port second;
+	struct fixture f;
+
+	/* Two independent ports cannot separately claim the same HBA.
+	 * Shutting down the loser must leave the original holder intact.
+	 */
+	init(&f, wire);
+	shiba_rpmb_port_init(&second, &transport, &f);
+	assert(shiba_rpmb_claim(&second, &other) == -EBUSY && !other.port);
+	shiba_rpmb_shutdown(&second);
+	assert(!pthread_mutex_destroy(&second.lock.native));
+	assert(!f.closes);
+	exchange(&f, f.received);
+	assert(f.dispatched == 3 && f.commits == 1);
+	shiba_ready_revoke(&f.hba);
+	exchange(&f, -EIO);
+	exchange(&f, -ENODEV);
+	assert(f.dispatched == 3 && f.closes == 1);
+	finish(&f);
+
+	/* A reset during claim cannot strand an acquired adapter or
+	 * publish a reader. A fresh port cannot reopen that adapter.
+	 */
+	f = (struct fixture){ .revoke_claim = true };
+	assert(!pthread_mutex_init(&f.hba.shiba_ready.lock, NULL));
+	shiba_rpmb_port_init(&f.port, &transport, &f);
+	assert(shiba_rpmb_claim(&f.port, &f.reader) == -ENODEV && !f.reader.port);
+	assert(f.closes == 1 && f.hba.shiba_ready.phase == SHIBA_CLOSED);
+	shiba_rpmb_port_init(&second, &transport, &f);
+	assert(shiba_rpmb_claim(&second, &other) == -EBUSY && !other.port);
+	shiba_rpmb_shutdown(&second);
+	assert(!pthread_mutex_destroy(&second.lock.native));
+	finish(&f);
+}
+
+static unsigned check_completions(const struct rpmb_frame *wire)
+{
+	const int phases[] = { TESTING_READY, RETESTING_READY, SENDING, RECEIVING };
+	struct fixture f;
+	unsigned cases = 0;
+
+	for (unsigned i = 0; i < sizeof(phases) / sizeof(*phases); i++) {
+		for (int fault = RESET_ARMED; fault < END_FAULTS; fault++) {
+			if (fault == RESET_COMMIT && phases[i] != RECEIVING)
+				continue;
+			init(&f, wire);
+			f.ready[0] = fixed_reset;
+			f.fault_phase = phases[i];
+			f.disrupt = fault;
+			exchange(&f, -EIO);
+			assert(f.hba.shiba_ready.phase == SHIBA_CLOSED && f.closes == 1);
+			exchange(&f, -ENODEV);
+			assert(f.dispatched == i + (fault != RESET_ARMED));
+			assert(f.checks == (i ? 2U : 1U));
+			assert(f.sends == (i >= 2) && f.receives == (i == 3));
+			finish(&f);
+			cases++;
+		}
+	}
+	return cases;
+}
+
+static void check_lengths(void)
+{
+	struct shiba_rpmb_status s = {
+		.tag = 17, .ocs = OCS_SUCCESS, .response_bytes = 32,
+		.rsp.header = { .lun = UFS_UPIU_RPMB_WLUN, .task_tag = 17,
+				.transaction_code = UPIU_TRANSACTION_RESPONSE },
+	};
+	struct utp_upiu_rsp *rsp = &s.rsp;
+
+	/* Vary one wire field at a time, including values larger than the
+	 * response storage. No invalid segment may reach sense decoding.
+	 */
+	for (unsigned len = 0; len <= UINT16_MAX; len++) {
+		rsp->header.data_segment_length = htobe16(len);
+		s.response_bytes = 32 + len;
+		assert(valid_response(&s, 0) == (len == 0));
+	}
+	s.result = rsp->header.status = SAM_STAT_CHECK_CONDITION;
+	memcpy(rsp->sr.sense_data, fixed_reset.sense, sizeof(fixed_reset.sense));
+	rsp->sr.sense_data_len = htobe16(18);
+	for (unsigned len = 0; len <= UINT16_MAX; len++) {
+		rsp->header.data_segment_length = htobe16(len);
+		s.response_bytes = 32 + len;
+		assert(initial_reset(&s) == (len == 20));
+	}
+	rsp->header.data_segment_length = htobe16(20);
+	s.response_bytes = 52;
+	for (unsigned len = 0; len <= UINT16_MAX; len++) {
+		rsp->sr.sense_data_len = htobe16(len);
+		assert(initial_reset(&s) == (len == 18));
 	}
 }
 
@@ -487,6 +741,11 @@ int main(void)
 	check_reset(&counter);
 	check_reset(&pair);
 	check_lifetime(&pair);
+	check_adapter(&pair);
+	check_lengths();
+	unsigned cases = check_completions(&counter) + check_completions(&read)
+			 + check_completions(&pair);
+	printf("Shiba adapter ownership, 16-bit UPIU lengths and %u completion faults passed\n", cases);
 	puts("Shiba RPMB readiness, no OUT retry, single owner and reset in all four phases passed");
 	check_faults(&counter);
 	check_faults(&read);
@@ -500,12 +759,13 @@ int main(void)
 	exchange(&f, 512);
 	finish(&f);
 
-	init(&f, &read);
 	const struct shiba_rpmb_transport incomplete = { .send = send_frame, .receive = receive_frames };
-	f.port.transport = &incomplete;
-	exchange(&f, -ENODEV);
-	assert(!f.checks && !f.sends && !f.receives);
-	finish(&f);
+	struct shiba_rpmb_port port;
+	struct shiba_rpmb_reader other = {};
+	shiba_rpmb_port_init(&port, &incomplete, &f);
+	assert(shiba_rpmb_claim(&port, &other) == -ENODEV && !other.port);
+	shiba_rpmb_shutdown(&port);
+	assert(!pthread_mutex_destroy(&port.lock.native));
 	puts("Shiba RPMB reader passed operation, bounds, contention, completion and reply checks");
 	return 0;
 }

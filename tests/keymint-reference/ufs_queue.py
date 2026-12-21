@@ -42,6 +42,16 @@ def between(text, start, stop):
     return text[pos:text.index(stop, pos)]
 
 
+def owner_state(kernel, core):
+    """Use the same adapter state and transitions for the queue and memory reader."""
+    host = (kernel / "include/ufs/ufshcd.h").read_text()
+    fields = between(host, "#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)\n\tstruct {",
+                     "#endif").split("\n", 1)[1]
+    steps = (between(core, "enum shiba_ready_phase {", "\n#else") + "\n"
+             + between(core, "static bool shiba_ready_change(", "static bool shiba_ready_admit("))
+    return fields, steps
+
+
 def prepare(tmp, kernel, config=BASE, *, ready=False):
     policy = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
@@ -67,16 +77,14 @@ def prepare(tmp, kernel, config=BASE, *, ready=False):
     fields = ""
     if "#define CONFIG_SHIBA_UFS_READY_TEST " in options:
         private = (kernel / "drivers/ufs/core/ufshcd-priv.h").read_text()
-        host = (kernel / "include/ufs/ufshcd.h").read_text()
         scsi_lun = (kernel / "include/scsi/scsi.h").read_text()
-        fields = between(host, "#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)\n\tstruct {",
-                         "#endif") + "#endif\n"
+        fields, steps = owner_state(kernel, core)
         owner = (
             between(scsi_lun, "static inline int scsi_is_wlun(", "\n}") + "\n}\n"
             + between(private, "static inline u8 ufshcd_scsi_to_upiu_lun(", "\n}") + "\n}\n"
-            + between(core, "enum shiba_ready_phase {", "\n#else")
-            + between(core, "static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(",
-                      "static inline bool is_device_wlun(")
+            + steps
+            + between(core, "static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(", "\n}") + "\n}\n"
+            + between(core, "static bool shiba_ready_admit(", "\n}") + "\n}\n"
         )
         assert queue.index("!shiba_ready_admit(hba, cmd)") < queue.index("shiba_ufs_data_guard_active()")
     (tmp / "queue-config.h").write_text(options)
