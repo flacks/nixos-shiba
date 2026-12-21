@@ -358,6 +358,7 @@ dependencies = [
  "kmr-wire",
  "log",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

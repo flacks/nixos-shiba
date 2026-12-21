@@ -43,7 +43,6 @@ impl device::RetrieveKeyMaterial for Keys {
     }
 }
 
-#[derive(Clone)]
 struct Storage {
     trace: Trace,
     fail: bool,
@@ -97,7 +96,11 @@ impl SecureDeletionSecretManager for Storage {
     }
 }
 
-fn reference(keys: Keys, storage: Storage, case: &str) -> KeyMintTa {
+fn reference(
+    keys: Keys,
+    storage: impl SecureDeletionSecretManager + 'static,
+    case: &str,
+) -> KeyMintTa {
     let hw = HardwareInfo {
         security_level: SecurityLevel::TrustedEnvironment,
         version_number: 3,
@@ -162,6 +165,54 @@ fn reference(keys: Keys, storage: Storage, case: &str) -> KeyMintTa {
     ta
 }
 
+fn exercise<S: SecureDeletionSecretManager + 'static>(
+    case: &str,
+    mut storage: impl FnMut(Trace, bool) -> S,
+    mut observed: impl FnMut(usize),
+) -> Trace {
+    let trace = Trace::default();
+    let mut key = vec![0; 32];
+    BoringRng.fill_bytes(&mut key);
+    let keys = Keys {
+        trace: trace.clone(),
+        key: hmac::Key::new(key),
+    };
+    let mut ta = reference(keys.clone(), storage(trace.clone(), false), case);
+    let (server, client) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut child = Command::new(std::env::var_os("SHIBA_CLIENT").unwrap())
+        .arg(case)
+        .stdin(OwnedFd::from(client))
+        .spawn()
+        .unwrap();
+    // Two hardware queries bracket generation and up to three Begin/Finish pairs.
+    let messages = match case {
+        "no-boot" | "storage-error" => 3,
+        "read-error" => 6,
+        _ => 9,
+    };
+    for i in 0..messages {
+        if i == 4 {
+            // Recreate both the TA and its provider before the first decrypt.
+            drop(ta);
+            ta = reference(keys.clone(), storage(trace.clone(), true), case);
+        }
+        let mut request = [0; 4096];
+        let n = server.recv(&mut request).unwrap();
+        let reply = split_rsp(&ta.process(&request[..n]), 4000).unwrap();
+        assert_eq!(reply.len(), 1);
+        assert_eq!(server.send(&reply[0]).unwrap(), reply[0].len());
+        observed(i);
+        if i == 0 {
+            assert!(trace.borrow().is_empty());
+        }
+    }
+    assert!(child.wait().unwrap().success());
+    trace
+}
+
 #[test]
 fn shiba_client() {
     for case in [
@@ -171,52 +222,20 @@ fn shiba_client() {
         "boot-only",
         "with-hal",
     ] {
-        let trace = Trace::default();
-        let mut key = vec![0; 32];
-        BoringRng.fill_bytes(&mut key);
-        let keys = Keys {
-            trace: trace.clone(),
-            key: hmac::Key::new(key),
-        };
-        let mut storage = Storage {
-            trace: trace.clone(),
-            fail: case == "storage-error",
-            memory: Default::default(),
-        };
-        let mut ta = reference(keys.clone(), storage.clone(), case);
-        let (server, client) = UnixDatagram::pair().unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut child = Command::new(std::env::var_os("SHIBA_CLIENT").unwrap())
-            .arg(case)
-            .stdin(OwnedFd::from(client))
-            .spawn()
-            .unwrap();
-        // Two hardware queries bracket generation and up to three Begin/Finish pairs.
-        let messages = match case {
-            "no-boot" | "storage-error" => 3,
-            "read-error" => 6,
-            _ => 9,
-        };
-        for i in 0..messages {
-            if i == 4 {
-                // Drop all TA state before decryption. Only the two in-memory
-                // providers and their call trace survive across instances.
-                drop(ta);
-                storage.fail = case == "read-error";
-                ta = reference(keys.clone(), storage.clone(), case);
-            }
-            let mut request = [0; 4096];
-            let n = server.recv(&mut request).unwrap();
-            let reply = split_rsp(&ta.process(&request[..n]), 4000).unwrap();
-            assert_eq!(reply.len(), 1);
-            assert_eq!(server.send(&reply[0]).unwrap(), reply[0].len());
-            if i == 0 {
-                assert!(trace.borrow().is_empty());
-            }
-        }
-        assert!(child.wait().unwrap().success());
+        let memory = Rc::new(RefCell::new(InMemorySlotManager::<0>::default()));
+        let trace = exercise(
+            case,
+            |trace, restarted| Storage {
+                trace,
+                fail: if restarted {
+                    case == "read-error"
+                } else {
+                    case == "storage-error"
+                },
+                memory: memory.clone(),
+            },
+            |_| {},
+        );
         let expected: &[&str] = match case {
             "no-boot" => &["root"],
             "storage-error" => &["root", "create"],

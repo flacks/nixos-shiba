@@ -899,6 +899,47 @@ the packet format and shows why generating a blob elsewhere would still
 leave a storage dependency at unlock. Persistence on the Pixel remains
 untested.
 
+#### Read-only provider test
+
+Set `SHIBA_TRUSTY_KEYMINT` to add the AOSP Trusty secret manager to the
+host test. Use the system KeyMint tree from the preceding example.
+
+```sh
+trusty_km=$(mktemp -d)
+git init -q "$trusty_km"
+git -C "$trusty_km" fetch --depth=1 https://android.googlesource.com/trusty/app/keymint \
+  38f01a37c7df556c600f2686cf5ff908eb249da6
+SHIBA_TRUSTY_KEYMINT="$trusty_km" bash tests/keymint-reference/run.sh "$LINUX_SHIBA" "$kmr"
+```
+
+For `tests/handheld.sh`, set both `SHIBA_AOSP_KEYMINT` and
+`SHIBA_TRUSTY_KEYMINT`. The fixture supplies a single in-memory file at
+the storage session API. The writable control lets the manager create,
+resize, write and commit the file during generation. Subsequent operations
+deny all mutations. Each new client run starts with a fresh manager.
+The test creates another fresh manager and TA before the first decrypt.
+
+With the initialized file, both boot-only and HAL configurations passed
+generation, encryption, decryption and rejection of a changed tag under
+the read-only policy. The trace recorded four sessions and two file reads.
+
+| Request | Storage calls |
+| --- | --- |
+| GenerateKey and first decryption Begin | Each requested a session with waiting enabled, opened the existing file with `Create`, queried its size and read once |
+| Encryption Begin and second decryption Begin | Each requested a session with waiting enabled and used cached data |
+| Hardware info and Finish | None |
+
+The fixture models [create if absent](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/file.c#1038).
+With a missing file it denied creation. With an empty file it denied
+resize. Both generation attempts returned −49. Refusing a session at
+generation or after restart, or failing the first read after restart,
+also returned −49. These are immediate errors. A wait for a missing
+port on the Pixel could still block.
+
+This establishes the logical file operations for the disposable key.
+It leaves the actual storage port, filesystem startup, recovery writes
+and other RPMB clients unresolved. The fixture uses no Pixel data.
+
 #### Boot and service order
 
 On the three NixOS diagnostic boots with log, IPC and receive-ring

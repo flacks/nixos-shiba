@@ -21,6 +21,9 @@ python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
 if [ -n "${SHIBA_AOSP_KEYMINT:-}" ]; then
     bash tests/keymint-reference/run.sh "$kernel" "$SHIBA_AOSP_KEYMINT"
+elif [ -n "${SHIBA_TRUSTY_KEYMINT:-}" ]; then
+    echo "SHIBA_TRUSTY_KEYMINT also needs SHIBA_AOSP_KEYMINT" >&2
+    exit 2
 fi
 if [ -n "${SHIBA_AOSP_STORAGE:-}" ]; then
     python3 -B tests/keymint-reference/storage.py "$SHIBA_AOSP_STORAGE"

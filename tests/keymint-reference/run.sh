@@ -10,8 +10,10 @@ umask 077
 ulimit -c 0
 kernel=$(realpath "$1")
 source=$(realpath "$2")
+provider=${SHIBA_TRUSTY_KEYMINT:+$(realpath "$SHIBA_TRUSTY_KEYMINT")}
 cd "$(dirname "$0")"
 revision=aebfc98fa37d83fdfa32ddc998ab2c2cb747a4a0
+trusty_revision=38f01a37c7df556c600f2686cf5ff908eb249da6
 tmp=$(mktemp -d)
 tmp=$(realpath "$tmp")
 trap 'rm -rf "$tmp"' EXIT
@@ -21,6 +23,22 @@ git --no-replace-objects -C "$source" archive -o "$tmp/keymint.tar" "$revision"
 tar -xf "$tmp/keymint.tar" -C "$tmp"
 cp Cargo.lock "$tmp/"
 cp shiba.rs "$tmp/tests/tests/"
+# The optional manager uses zeroize, already locked for kmr-common.
+# Keep a single test manifest and lock graph for both invocations.
+printf '\n[dependencies.zeroize]\nversion = "1"\nfeatures = ["zeroize_derive"]\n' >> "$tmp/tests/Cargo.toml"
+if [ -n "$provider" ]; then
+    lib="$tmp/tests/src"
+    # Build as a library so Trusty's device-only #[cfg(test)] code stays out.
+    git --no-replace-objects -C "$provider" show \
+        "$trusty_revision:secure_deletion_secret_manager.rs" > "$lib/manager.rs"
+    printf '\nuse crate::{storage, trusty_sys};\n' >> "$lib/manager.rs"
+    git --no-replace-objects -C "$provider" show "$trusty_revision:consts.rs" |
+        sed -n '/^pub mod secure_deletion_secret {/,/^}/p' > "$lib/consts.rs"
+    cp fixture.rs "$lib/"
+    printf '\ninclude!("fixture.rs");\n' >> "$lib/lib.rs"
+    cp provider.rs "$tmp/tests/tests/"
+    printf '\nmod provider;\n' >> "$tmp/tests/tests/shiba.rs"
+fi
 cc -std=gnu11 -Wall -Wextra -Werror -O2 -Wl,--wrap=read,--wrap=write \
     -I "$kernel/drivers/trusty" client.c -o "$tmp/client"
 export SHIBA_CLIENT="$tmp/client"
