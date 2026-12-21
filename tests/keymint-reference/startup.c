@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Model early mounts and record port registration. No storage, keys or IPC. */
+/* Model early mounts and record port registration. No devices, keys or live IPC. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -7,11 +7,12 @@
 #include <string.h>
 
 #include "declarations.h"
+#include "readonly.h"
 
 #define HAS_RPMB 1
 #define HAS_FS_NSP 0
 #define BLOCK_SIZE_RPMB_BLOCKS 1
-#define BLOCK_COUNT_RPMB 64
+#define BLOCK_COUNT_RPMB (MODEL_BLOCKS + (run.fault == OVERSIZE))
 #define BLOCK_COUNT_MAIN 64
 #define INVALID_IPC_HANDLE (-1)
 #define NO_ERROR 0
@@ -30,7 +31,8 @@ struct block_device {
 };
 struct block_device_ns {
 	struct block_device dev;
-	int ipc_handle, ns_handle;
+	int ipc_handle;
+	uint64_t ns_handle;
 };
 struct block_device_rpmb { struct block_device dev; };
 struct fs { bool active; };
@@ -53,17 +55,21 @@ struct storage_tipc_service {
 	struct client_port_context fs_rpmb, fs_rpmb_boot, fs_ns, fs_tdp, fs_nsp;
 };
 
-enum backing { MISSING, SIZE_ERROR, EMPTY, READ_ERROR, PRESENT };
+enum backing { MISSING, SIZE_ERROR, EMPTY, READ_ERROR, PRESENT, READ_ONLY };
+enum tp_fault { NO_FAULT, MOUNT_FAILURE, OVERSIZE, REQUIRE_WRITE };
 static struct {
 	enum backing backing;
-	bool persist, fail_tp;
+	enum tp_fault fault;
+	bool persist;
 	unsigned opens, probes, td_flags, td_mounts, persist_opens;
 } run;
 
-/* Only model the success or failure of TP initialization. No RPMB frames. */
+/* Only the read-only case sends the size probe through the host service.
+ * Key setup and the filesystem remain outside the model.
+ */
 #define rpmb_init(...) 0
 #define rpmb_key_init(...) 0
-#define rpmb_check(...) 0
+#define rpmb_check(state, block) (run.backing == READ_ONLY ? ro_probe(block) : 0)
 #define rpmb_search_size(...) BLOCK_COUNT_RPMB
 #define rpmb_uninit(...) ((void)0)
 #define block_cache_dev_destroy(...) ((void)0)
@@ -77,9 +83,11 @@ static void block_device_tipc_init_dev_ns(struct block_device_ns *d, int handle,
 	d->dev.block_size = 4096;
 }
 
-static int ns_open_file(int handle, const char *name, int *out, bool create)
+static int ns_open_file(int handle, const char *name, uint64_t *out, bool create)
 {
 	assert(create);
+	if (run.backing == READ_ONLY)
+		return ro_open(handle, name, out, create);
 	if (!strcmp(name, ns_filename)) {
 		run.opens++;
 		*out = 1;
@@ -105,7 +113,7 @@ static int ns_read_pos(int handle, int file, int pos, uint8_t *buf, size_t len)
 	return run.backing == EMPTY ? 0 : run.backing == READ_ERROR ? -1 : 1;
 }
 
-/* Stop before the mount. Record what the real caller asks fs_init to do. */
+/* Model the selected superblock only for the normal read-only TP case. */
 static int mount_request(struct fs *fs, const char *id, const struct block_device *super,
 			 unsigned flags)
 {
@@ -115,8 +123,14 @@ static int mount_request(struct fs *fs, const char *id, const struct block_devic
 		run.td_flags = flags;
 	} else {
 		assert(!flags);
-		if (!strcmp(id, file_system_id_tp) && run.fail_tp)
-			return -1;
+		if (!strcmp(id, file_system_id_tp)) {
+			if (run.fault == MOUNT_FAILURE)
+				return -1;
+			if (run.fault == REQUIRE_WRITE)
+				return ro_require_write();
+			if (run.backing == READ_ONLY && ro_clean_mount(flags))
+				return -1;
+		}
 	}
 	fs->active = true;
 	return 0;
@@ -130,19 +144,31 @@ static int mount_request(struct fs *fs, const char *id, const struct block_devic
 #define ipc_port_destroy(...) ((void)0)
 #include "reference.h"
 
-static void check(enum backing backing, bool persist, bool fail_tp)
+static void check(enum backing backing, bool persist, enum tp_fault fault)
 {
 	struct block_device_tipc ctx = { 0 };
 	struct storage_tipc_service service = { 0 };
 	struct tipc_hset hset = { 0 };
-	bool td = backing != MISSING && backing != SIZE_ERROR;
+	bool td = backing != MISSING && backing != SIZE_ERROR && backing != READ_ONLY;
+	bool fail_tp = fault != NO_FAULT;
 	bool early_failure = fail_tp || (USE_EARLY_TDP && !persist);
 	bool need_persist = HAS_FS_TDP && (USE_EARLY_TDP || td);
 
-	run = (typeof(run)){ .backing = backing, .persist = persist, .fail_tp = fail_tp };
+	run = (typeof(run)){ .backing = backing, .persist = persist, .fault = fault };
+	observed = (struct ro_counts){};
 	int ret = block_device_tipc_init(&ctx, 1, NULL, NULL, 0);
-	assert(run.opens == !early_failure);
-	assert(run.persist_opens == (!fail_tp && need_persist));
+	if (fault == OVERSIZE) {
+		assert(ret < 0 && !ctx.tr_state_rpmb.active);
+		assert(observed.refused == 1 && !observed.data && !observed.absent);
+		return;
+	}
+	if (backing == READ_ONLY) {
+		assert(observed.data == 1 && !observed.counter);
+		assert(observed.absent == !fail_tp && observed.refused == fail_tp);
+	} else {
+		assert(run.opens == !early_failure);
+		assert(run.persist_opens == (!fail_tp && need_persist));
+	}
 	assert(run.probes == (!early_failure && td));
 	assert(run.td_mounts == run.probes);
 	bool clear = run.td_mounts && (backing == EMPTY || backing == READ_ERROR);
@@ -150,6 +176,7 @@ static void check(enum backing backing, bool persist, bool fail_tp)
 
 	if (early_failure || backing == SIZE_ERROR || (need_persist && !persist)) {
 		assert(ret < 0);
+		assert(!ctx.tr_state_rpmb.active);
 		return;
 	}
 
@@ -172,11 +199,20 @@ static void check(enum backing backing, bool persist, bool fail_tp)
 
 int main(void)
 {
+	if (!HAS_FS_TDP) {
+		ro_test();
+		ro_test_mounts();
+	}
 	for (int i = MISSING; i <= PRESENT; i++)
 		for (int persist = 0; persist <= 1; persist++)
-			for (int fail = 0; fail <= 1; fail++)
+			for (int fail = NO_FAULT; fail <= MOUNT_FAILURE; fail++)
 				check(i, persist, fail);
 	printf("Trusty storage dedicated TDP=%d early TDP=%d passed 20 synthetic cases\n",
+	       HAS_FS_TDP, USE_EARLY_TDP);
+	check(READ_ONLY, false, NO_FAULT);
+	check(READ_ONLY, false, OVERSIZE);
+	check(READ_ONLY, false, REQUIRE_WRITE);
+	printf("Trusty read-only startup dedicated TDP=%d early TDP=%d passed probe, oversize and required-write cases\n",
 	       HAS_FS_TDP, USE_EARLY_TDP);
 	return 0;
 }

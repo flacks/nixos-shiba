@@ -83,6 +83,33 @@ def run(tmp, filename, *options):
     subprocess.run([tmp / "test"], cwd=tmp, check=True, timeout=5)
 
 
+def wire_headers(tmp, inputs):
+    protocol = source(inputs, "rpmb_protocol.h")
+    (tmp / "frames.h").write_text(
+        section(source(inputs, "rpmb.h"), "struct rpmb_key {", "\n};")
+        + section(source(inputs, "rpmb.c"), "#define MAX_PACKET_COUNT ", "\n")
+        + section(protocol, "struct rpmb_nonce {", "    RPMB_RESP_DATA_READ = 0x0400,\n};")
+        + functions(protocol, "static inline struct rpmb_u16 rpmb_u16(",
+                    "static inline uint16_t rpmb_get_u16(")
+    )
+    (tmp / "wire-client.h").write_text(functions(
+        source(inputs, "tipc_ns.c"), "static inline int translate_error(",
+        "static inline int check_response(", "int rpmb_send(", "int ns_open_file(",
+    ))
+
+
+def mount_header(tmp, inputs):
+    # Begin after superblock selection. Only test the decision to stage a write.
+    mount = source(inputs, "super.c")
+    (tmp / "mount-ops.h").write_text(
+        section(source(inputs, "fs.h"), "typedef uint32_t fs_init_flags32_t;",
+                "#define FS_INIT_FLAGS_AUTO_CHECKPOINT (1U << 5)")
+        + section(mount, "#define SUPER_BLOCK_FLAGS_VERSION_MASK ",
+                  "    (SUPER_BLOCK_REQUIRED_FLAGS_MAIN_REPAIRED)")
+        + section(mount, "static int fs_init_from_super(")
+    )
+
+
 def headers(tmp, inputs):
     block = source(inputs, "block_device_tipc.c")
     ports = source(inputs, "tipc_service.c")
@@ -125,6 +152,10 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         proxy_test(tmp, inputs)
+        wire_headers(tmp, inputs)
+        mount_header(tmp, inputs)
         headers(tmp, inputs)
+        here = Path(__file__).parent
         for dedicated, early in [(0, 0), (1, 0), (1, 1)]:
-            run(tmp, "startup.c", f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}")
+            run(tmp, "startup.c", here / "readonly.c", here / "readonly-test.c", here / "mount.c",
+                f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}")

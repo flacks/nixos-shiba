@@ -1038,8 +1038,9 @@ In the [reference initialization code](https://android.googlesource.com/trusty/a
 with RPMB enabled, the tamper-detect filesystem keeps its superblocks
 on RPMB. A clear request can [schedule a new superblock](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/super.c#943).
 An empty temporary directory is therefore unsafe as a substitute for
-the Android directory. The host experiment stops at the mount request
-and supplies synthetic results. It never reads or writes a superblock.
+the Android directory. The backing-file cases stop at the mount request
+and supply synthetic results. The separate mount tests below exercise
+the next decision with synthetic metadata.
 
 With Android files absent and simulated RPMB initialization successful,
 the [port selection](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#1057)
@@ -1083,6 +1084,54 @@ a disposable regular file, UFS command sequencing against a memory-only
 sink, and 60 combinations of backing-file state, persistent storage
 availability, TP mount result and layout. They use simulated transport.
 None opens Trusty or a block device.
+
+#### Read-only storage proxy on the host
+
+The same `storage.py` command runs an [in-process proxy](../tests/keymint-reference/readonly.c)
+against the pinned AOSP [message builders and response checks](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/tipc_ns.c#67).
+The proxy has no file or device backend. It returns opaque test patterns.
+The tests stop at the message boundary, before RPMB authentication. They
+use no Pixel data and make no change to the NixOS storage policy.
+
+The only successful requests are a counter query and a one- or two-block
+UFS read within the 64-block fixture. Each must carry exactly one
+outbound frame, zero reliable-write bytes, no flags and the expected
+response length. The proxy checks the inner operation and all fields
+of the request frame, treating the nonce as opaque. It reports the
+early open probes for `0` and `persist/0` as missing, even when requested
+with `Create`. It never returns a file handle. Refusals carry no data.
+
+The [wire tests](../tests/keymint-reference/readonly-test.c) cover all
+16-bit operation values in a data-read frame, truncated and oversized
+messages, invalid fields, writes with and without commit flags, and a
+valid read after a refused write. The caller's receive buffer stayed
+unchanged on errors.
+
+With Android files absent, the three startup layouts gave these results.
+TP and TDP have the meanings in the table above.
+
+| Layout | Result with a clean synthetic TP mount |
+| --- | --- |
+| TDP shares TP storage | TP and TDP available |
+| Dedicated TDP initialized after Android storage | TP available, TDP absent |
+| Dedicated TDP required early | Startup stopped at the missing persistent file |
+
+In all three layouts, a configured size beyond the model's capacity or a
+required write injected during TP mount stopped startup before client
+registration. The layout on the Pixel is still unknown.
+
+The [mount test](../tests/keymint-reference/mount.c) runs
+[`fs_init_from_super`](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/super.c#704)
+after simulated superblock selection. It models root probes and records
+when a write would be staged. A clean mount queued no write but marked
+the filesystem writable. Missing metadata initialized an empty filesystem
+in memory. A smaller device left it read-only. Explicit clear, recovery
+clear after a failed probe and checkpoint restore each queued a write.
+The proxy refused a separate synthetic write in each case.
+
+The tests do not exercise key setup, disk authentication, transaction
+flushes or a live KeyMint client. A clean mount alone cannot establish
+that a complete unlock would run without writes.
 
 #### Early UFS command counts
 
