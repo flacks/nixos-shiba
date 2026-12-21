@@ -32,6 +32,7 @@ void ro_use_simulator(void);
 #ifdef SHIBA_QUEUE_CLIENT
 void ro_use_queue(void);
 void check_denied_probe(const void *body, size_t length);
+void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, bool miss);
 #endif
 void ro_test_session(void);
 void ro_configure(unsigned capacity, unsigned fail_probe);

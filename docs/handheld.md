@@ -1378,6 +1378,42 @@ Both startup layouts stopped after one OUT with no IN, address miss,
 file open or TP registration. This error mapping is a proposed NixOS
 behavior. The tests use no live SG ioctl or Trusty connection.
 
+#### Kernel read transaction prototype
+
+The `linux-shiba` handheld branch contains
+`drivers/ufs/core/shiba-rpmb-read.c` and its private header. The object
+is built only when explicitly requested. It has no hardware backend,
+device node, exported symbol or boot image integration. The UFS queue
+guard above stays in effect.
+
+The caller supplies an operation, a starting address, a block count
+and a 16-byte nonce. The kernel constructs a zero-initialized request
+frame. A counter query requires a zero address and count. A data read
+requires one or two blocks inside the 16-bit address space. The caller
+cannot supply a raw frame, a command descriptor or write data.
+
+One reader owns both transfer phases. A competing caller gets
+`-EBUSY`. Both byte counts must match exactly. Before copying any
+response, the reader checks every frame's type, nonce, starting
+address, count and result. Even the second frame must report the
+original starting address. A one-block data probe can return an
+intact address failure with an empty data field. A transport error
+cannot produce that result. A failed transfer or inconsistent reply
+retires the reader and leaves the caller's entire output zeroed.
+
+The [memory fixture](../tests/keymint-reference/rpmb-reader.c) runs
+the kernel source with host locks and a synthetic transport. With
+`--kernel`, the separate AOSP startup test also compares the reader's
+outgoing frame with all 512 bytes supplied by the pinned client.
+The synthetic replies stay in the fixture. Trusty must authenticate
+real replies. The phone's response fields on a capacity miss, reset
+handling and exclusion of other RPMB users remain unverified.
+
+```sh
+python3 -B tests/keymint-reference/rpmb_reader.py "$LINUX_SHIBA"
+python3 -B tests/keymint-reference/storage.py "$storage" --kernel "$LINUX_SHIBA"
+```
+
 #### Early UFS command counts
 
 The [reference proxy](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/rpmb.c#432)

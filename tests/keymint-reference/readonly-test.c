@@ -85,6 +85,15 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 		}
 		assert(!memcmp(&packet, &reply, n));
 		memcpy(&reply, &packet, n);
+#ifdef SHIBA_QUEUE_CLIENT
+		if (reply.header.result == STORAGE_NO_ERROR) {
+			size_t offset = sizeof(struct storage_msg) + sizeof(struct storage_rpmb_send_req);
+
+			assert(size == offset + sizeof(struct rpmb_packet));
+			check_reader_query(wire + offset, size - offset,
+					   n - sizeof(reply.header), reply.payload[0] == RO_MISS);
+		}
+#endif
 	}
 	assert(n >= sizeof(reply.header) && n <= sizeof(reply) && n == reply.header.size);
 	size_t bytes = n - sizeof(reply.header);
