@@ -34,6 +34,7 @@ pub mod storage {
         #[default]
         ReadOnly,
         Initialize,
+        DenyCommit,
         DenySession,
         DenyRead,
     }
@@ -85,11 +86,12 @@ pub mod storage {
         STORE.with_borrow_mut(|store| {
             store.events.push(op);
             match op {
-                Op::Create | Op::Resize | Op::Write | Op::Commit
-                    if store.mode != Mode::Initialize =>
+                Op::Create | Op::Resize | Op::Write
+                    if !matches!(store.mode, Mode::Initialize | Mode::DenyCommit) =>
                 {
                     Err(Error::Denied)
                 }
+                Op::Commit if store.mode != Mode::Initialize => Err(Error::Denied),
                 Op::Connect if store.mode == Mode::DenySession => Err(Error::Denied),
                 Op::Read if store.mode == Mode::DenyRead => Err(Error::Denied),
                 _ => Ok(()),
@@ -174,6 +176,13 @@ pub mod storage {
             buf: &[u8],
         ) -> Result<(), Error> {
             record(Op::Write)?;
+            if offset == FACTORY_RESET_SECRET_POS {
+                assert_eq!(buf.len(), FACTORY_RESET_SECRET_SIZE);
+            } else {
+                assert!(offset >= FACTORY_FIRST_SECURE_DELETION_SECRET_POS);
+                assert_eq!(offset % SECRET_SIZE, 0);
+                assert_eq!(buf, [0; SECRET_SIZE]);
+            }
             self.pending.as_mut().unwrap().0[offset..offset + buf.len()].copy_from_slice(buf);
             Ok(())
         }

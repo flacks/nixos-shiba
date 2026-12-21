@@ -54,8 +54,8 @@ static enum storage_err read_request(const uint8_t *body, size_t n, struct ro_re
 	case RPMB_REQ_DATA_READ:
 		first = rpmb_get_u16(frame.address);
 		count = rpmb_get_u16(frame.block_count);
-		if (!count || count > MAX_PACKET_COUNT || first >= MODEL_BLOCKS ||
-		    count > MODEL_BLOCKS - first)
+		if (!count || count > MAX_PACKET_COUNT || first >= MODEL_RPMB_BLOCKS ||
+		    count > MODEL_RPMB_BLOCKS - first)
 			return STORAGE_ERR_NOT_VALID;
 		expected.address = frame.address;
 		expected.block_count = frame.block_count;

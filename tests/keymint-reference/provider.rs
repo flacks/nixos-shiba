@@ -74,6 +74,27 @@ fn unavailable_on_generation() {
 }
 
 #[test]
+fn refused_initialization_commit() {
+    for empty in [false, true] {
+        reset(empty);
+        let mut expected = vec![Connect, OpenCreate];
+        if !empty {
+            expected.push(Create);
+        }
+        expected.extend([Size, Resize]);
+        // One 32-byte write followed by thirty 16-byte writes.
+        expected.extend([Write; 31]);
+        expected.push(Commit);
+        for _ in 0..2 {
+            let calls = run("storage-error", Mode::DenyCommit, Mode::ReadOnly);
+            // A fresh manager must encounter the same uninitialized state.
+            assert_eq!(calls[1], expected);
+        }
+    }
+    println!("Trusty provider refused commit returned -49 twice for missing and empty files");
+}
+
+#[test]
 fn unavailable_on_reopen() {
     initialize();
     for (mode, expected) in [

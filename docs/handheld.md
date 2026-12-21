@@ -936,6 +936,12 @@ generation or after restart, or failing the first read after restart,
 also returned −49. These are immediate errors. A wait for a missing
 port on the Pixel could still block.
 
+A separate test accepts every in-memory edit and refuses only the
+[initial commit](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/secure_deletion_secret_manager.rs#298).
+For both missing and empty files, the manager requested a resize and 31
+writes before commit. GenerateKey returned −49. A fresh manager saw the
+same starting state and repeated the sequence with the same result.
+
 This establishes the logical file operations for the disposable key.
 It leaves the actual storage port, filesystem startup, recovery writes
 and other RPMB clients unresolved. The fixture uses no Pixel data.
@@ -1094,7 +1100,8 @@ The tests stop at the message boundary, before RPMB authentication. They
 use no Pixel data and make no change to the NixOS storage policy.
 
 The only successful requests are a counter query and a one- or two-block
-UFS read within the 64-block fixture. Each must carry exactly one
+UFS read within 128 RPMB data blocks. The fixture pairs them into 64
+filesystem blocks of 512 bytes each. Each request must carry exactly one
 outbound frame, zero reliable-write bytes, no flags and the expected
 response length. The proxy checks the inner operation and all fields
 of the request frame, treating the nonce as opaque. It reports the
@@ -1129,9 +1136,58 @@ in memory. A smaller device left it read-only. Explicit clear, recovery
 clear after a failed probe and checkpoint restore each queued a write.
 The proxy refused a separate synthetic write in each case.
 
-The tests do not exercise key setup, disk authentication, transaction
-flushes or a live KeyMint client. A clean mount alone cannot establish
-that a complete unlock would run without writes.
+#### Trusty storage transactions in memory
+
+To add the [transaction tests](../tests/keymint-reference/transactions.c)
+to the early storage test, use the same `$storage` directory, tar and the
+OpenSSL development headers and library. The optional
+`OPENSSL_INCLUDE_DIR` and `OPENSSL_LIB_DIR` variables select their paths.
+The runner exports the pinned Git objects into a temporary directory.
+
+```sh
+host=$(mktemp -d)
+trusty=https://android.googlesource.com/trusty
+git init -q "$host/common"
+git -C "$host/common" fetch --depth=1 "$trusty/lk/common" 88d7c8506ad3ef8fc8d80f82fd6259916728e67e
+git init -q "$host/trusty"
+git -C "$host/trusty" fetch --depth=1 "$trusty/lk/trusty" a73ac68f8e38ad281a3dac5361c9360b0c89cf52
+git init -q "$host/lib"
+git -C "$host/lib" fetch --depth=1 "$trusty/lib" c5cb02566cde974ce617a6e4f9ca815901e333ea
+SHIBA_TRUSTY_STORAGE_HOST="$host" python3 -B tests/keymint-reference/storage.py "$storage"
+```
+
+For `tests/handheld.sh`, set both `SHIBA_AOSP_STORAGE` and
+`SHIBA_TRUSTY_STORAGE_HOST`. The test builds the pinned AOSP storage
+service's client handlers, filesystem, block cache and transaction code.
+It seeds an in-memory disk with test bytes, saves a copy and requires an
+exact match at every subsequent unmount. The proxy checks the request
+shape for each block operation. Successful reads use the corresponding
+bytes from the memory disk. Refusals reach the cache through the
+[write error mapping](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#244).
+
+The [provider](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/secure_deletion_secret_manager.rs#266)
+reads 32 bytes from an initialized file and returns without an explicit
+commit. The file handle closes and the Rust [transaction destructor](https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea/lib/storage/rust/src/transaction.rs#221)
+discards the transaction. The filesystem test exercises that sequence
+and an explicit commit as a control.
+
+| Case | Result on the memory disk |
+| --- | --- |
+| Cold mount, open existing file with `Create`, size, read, close | Seven filesystem block reads and zero writes with either ending |
+| Refused data read | The read failed. After discard the same handle read the original bytes. |
+| Cached overwrite | Discard and disconnect issued no writes. Both inline and deferred commits failed on the first write. The original bytes remained readable. |
+| Open missing file with `Create` | Discard issued no writes. Committing the creation alone attempted a write. |
+| Initialize missing or empty file | All 31 edits succeeded in cache. The first write failed at commit. A fresh mount preserved the original state in each case. |
+| Clear requested at mount | Two successive commits each tried the pending superblock first. Neither reached a data write. |
+
+The 32-block control hit the free-space reserve before flushing. It gave
+the same transaction error as the refused write, so the test checks both
+the reserve diagnostic and the actual number of write attempts.
+
+The provider and filesystem tests run separately. Neither uses Pixel
+storage, establishes the installed Trusty layout or tests RPMB
+authentication. The block counts describe this fixture. A successful
+hardware-backed unlock on the handset remains unverified.
 
 #### Early UFS command counts
 

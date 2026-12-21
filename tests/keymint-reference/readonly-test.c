@@ -11,7 +11,6 @@ typedef int handle_t;
 typedef uint64_t ns_handle_t;
 #define NO_ERROR 0
 #define ERR_GENERIC (-1)
-#define ERR_IO (-2)
 #define ERR_NOT_VALID (-3)
 #define ERR_NOT_IMPLEMENTED (-4)
 #define SS_DBG_IO(...) ((void)0)
@@ -65,7 +64,7 @@ int ro_open(int handle, const char *name, uint64_t *file, bool create)
 	return ns_open_file(handle, name, file, create);
 }
 
-static int read_blocks(uint16_t block, unsigned count)
+int ro_read_blocks(uint16_t block, unsigned count)
 {
 	struct rpmb_packet req = {
 		.nonce.byte = { 1, 2, 3 },
@@ -87,17 +86,23 @@ static int read_blocks(uint16_t block, unsigned count)
 
 int ro_probe(uint16_t block)
 {
-	return read_blocks(block, 1);
+	return ro_read_blocks(block, 1);
 }
 
-static int try_write(bool commit)
+int ro_write_blocks(uint16_t block, unsigned count, bool commit)
 {
-	struct rpmb_packet write = { .req_resp = rpmb_u16(RPMB_REQ_DATA_WRITE) };
+	struct rpmb_packet write[MAX_PACKET_COUNT] = {};
 	struct rpmb_packet result = { .req_resp = rpmb_u16(RPMB_REQ_RESULT_READ) };
 	uint8_t data[sizeof(result)];
 
+	assert(count && count <= MAX_PACKET_COUNT);
+	for (unsigned i = 0; i < count; i++) {
+		write[i].req_resp = rpmb_u16(RPMB_REQ_DATA_WRITE);
+		write[i].address = rpmb_u16(block);
+		write[i].block_count = rpmb_u16(count);
+	}
 	memset(data, 0xcc, sizeof(data));
-	int rc = rpmb_send(&channel, &write, sizeof(write), &result, sizeof(result),
+	int rc = rpmb_send(&channel, write, count * sizeof(write[0]), &result, sizeof(result),
 			   data, sizeof(data), commit, false);
 	for (size_t i = 0; i < sizeof(data); i++)
 		assert(data[i] == 0xcc);
@@ -106,7 +111,7 @@ static int try_write(bool commit)
 
 int ro_require_write(void)
 {
-	return try_write(true);
+	return ro_write_blocks(0, 1, true);
 }
 
 struct request {
@@ -207,13 +212,14 @@ void ro_test(void)
 	assert(!rpmb_send(&channel, NULL, 0, &counter, sizeof(counter), data,
 			  sizeof(data), false, false));
 	assert(observed.counter == 1 && data[0] == 0xff);
-	assert(!ro_probe(0) && !read_blocks(MODEL_BLOCKS - 2, 2));
-	assert(ro_probe(MODEL_BLOCKS) < 0 && read_blocks(MODEL_BLOCKS - 1, 2) < 0);
-	assert(ro_require_write() == ERR_GENERIC && try_write(false) == ERR_GENERIC);
+	assert(!ro_probe(0) && !ro_read_blocks(MODEL_RPMB_BLOCKS - 2, 2));
+	assert(ro_probe(MODEL_RPMB_BLOCKS) < 0 && ro_read_blocks(MODEL_RPMB_BLOCKS - 1, 2) < 0);
+	assert(ro_require_write() == ERR_GENERIC && ro_write_blocks(0, 1, false) == ERR_GENERIC);
+	assert(ro_write_blocks(2, 2, true) == ERR_GENERIC && ro_write_blocks(2, 2, false) == ERR_GENERIC);
 	assert(ns_open_file(channel, "0", &file, true) < 0 && file == UINT64_MAX);
 	assert(ns_open_file(channel, "persist/0", &file, true) < 0 && file == UINT64_MAX);
 	assert(ns_open_file(channel, "0/other", &file, true) < 0 && file == UINT64_MAX);
-	assert(observed.absent == 2 && observed.refused == 5 && observed.data == 2);
+	assert(observed.absent == 2 && observed.refused == 7 && observed.data == 2);
 	assert(!ro_probe(0));
 	check_wire();
 	puts("Trusty read-only host proxy passed AOSP requests, refusals and frame checks");

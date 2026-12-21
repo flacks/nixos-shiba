@@ -27,6 +27,9 @@ elif [ -n "${SHIBA_TRUSTY_KEYMINT:-}" ]; then
 fi
 if [ -n "${SHIBA_AOSP_STORAGE:-}" ]; then
     python3 -B tests/keymint-reference/storage.py "$SHIBA_AOSP_STORAGE"
+elif [ -n "${SHIBA_TRUSTY_STORAGE_HOST:-}" ]; then
+    echo "SHIBA_TRUSTY_STORAGE_HOST also needs SHIBA_AOSP_STORAGE" >&2
+    exit 2
 fi
 python3 -B tests/ufs-read-only.py "$kernel"
 python3 -B tests/ufs-root-policy.py "$kernel"

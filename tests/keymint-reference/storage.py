@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the pinned AOSP Trusty early storage control flow with no devices."""
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -74,13 +75,75 @@ def proxy_test(tmp, inputs):
     run(tmp, "ufs.c")
 
 
-def run(tmp, filename, *options):
+def run(tmp, filename, *options, link=(), capture=False):
     subprocess.run([
         "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
         "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=all",
-        *options, "-I", tmp, Path(__file__).with_name(filename), "-o", tmp / "test",
+        *options, "-I", tmp, Path(__file__).with_name(filename), *link, "-o", tmp / "test",
     ], check=True)
-    subprocess.run([tmp / "test"], cwd=tmp, check=True, timeout=5)
+    result = subprocess.run([tmp / "test"], cwd=tmp, timeout=5, text=True,
+                            stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.STDOUT if capture else None)
+    if result.returncode and capture:
+        print(result.stdout, file=sys.stderr)
+    result.check_returncode()
+    return result.stdout
+
+
+def transactions(tmp, inputs, host):
+    """Compile unmodified AOSP filesystem sources against their pinned host headers."""
+    def export(repo, revision, name, *paths):
+        dest = tmp / name
+        dest.mkdir()
+        archive = tmp / "sources.tar"
+        subprocess.run(["git", "--no-replace-objects", "-C", repo, "archive",
+                        "-o", archive, revision, *paths], check=True)
+        subprocess.run(["tar", "-xf", archive, "-C", dest], check=True)
+        return dest
+
+    ta = export(inputs / "ta", REV, "ta")
+    (tmp / "write-result.h").write_text(
+        section(source(inputs, "block_device_tipc.c"), "static inline enum block_write_error translate_write_error(")
+    )
+    common = export(host / "common", "88d7c8506ad3ef8fc8d80f82fd6259916728e67e",
+                    "common", "include/shared")
+    kernel = export(host / "trusty", "a73ac68f8e38ad281a3dac5361c9360b0c89cf52",
+                    "trusty", "include/shared", "include/uapi", "lib/libc-ext/include")
+    lib = export(host / "lib", "c5cb02566cde974ce617a6e4f9ca815901e333ea",
+                 "lib", "lib/system_state/include", "interface/system_state/include")
+    interface = tmp / "interface/storage"
+    interface.mkdir(parents=True)
+    (interface / "storage.h").symlink_to(tmp / "storage.h")
+    includes = [ta, ta / "lib_internal/include", tmp, common / "include/shared",
+                kernel / "include/shared", kernel / "include/uapi", kernel / "lib/libc-ext/include",
+                lib / "lib/system_state/include", lib / "interface/system_state/include"]
+    flags = ["-DBUILD_STORAGE_TEST=1", "-DTRUSTY_SHIPPING_API_LEVEL=202504",
+             "-DTRUSTY_API_LEVEL=202604", *(f"-I{path}" for path in includes)]
+    link = []
+    if "OPENSSL_INCLUDE_DIR" in os.environ:
+        flags.append("-I" + os.environ["OPENSSL_INCLUDE_DIR"])
+    if "OPENSSL_LIB_DIR" in os.environ:
+        link.append("-L" + os.environ["OPENSSL_LIB_DIR"])
+    units = ("block_allocator block_cache block_mac block_map block_set block_tree "
+             "checkpoint crypt file super transaction client").split()
+    subprocess.run([
+        "cc", "-std=gnu11", "-O1", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+        "-Wno-deprecated-declarations", "-Wno-attributes", *flags, "-c",
+        *(ta / f"{unit}.c" for unit in units),
+    ], cwd=tmp, check=True)
+    here = Path(__file__).parent
+    log = run(tmp, "transactions.c", *flags, "-Wno-attributes", here / "readonly.c",
+              here / "readonly-test.c", *(tmp / f"{unit}.o" for unit in units),
+              link=[*link, "-lcrypto", "-lm"], capture=True)
+    # The reserve guard and a refused flush both return STORAGE_ERR_TRANSACT.
+    # Only the small disk control should trigger the former.
+    small, marker, rest = log.partition("Trusty read-only small disk")
+    guard = "transaction would leave fs too full"
+    if not marker or small.count(guard) != 1 or guard in rest:
+        sys.exit(f"unexpected free-space check in transaction tests\n{log}")
+    for line in log.splitlines():
+        if line.startswith("Trusty read-only "):
+            print(line)
 
 
 def wire_headers(tmp, inputs):
@@ -159,3 +222,5 @@ if __name__ == "__main__":
         for dedicated, early in [(0, 0), (1, 0), (1, 1)]:
             run(tmp, "startup.c", here / "readonly.c", here / "readonly-test.c", here / "mount.c",
                 f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}")
+        if host := os.environ.get("SHIBA_TRUSTY_STORAGE_HOST"):
+            transactions(tmp, inputs, Path(host))
