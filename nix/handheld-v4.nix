@@ -15,6 +15,7 @@ kernel.overrideAttrs (old: {
     ++ (if readyTest then [
       ../patches/shiba-ufs-ready.patch
       ../patches/shiba-ufs-owner.patch
+      ../patches/shiba-ufs-upiu.patch
     ] else [ ])
     ++ (if maintenance then [ ../patches/shiba-slot-confirm.patch ../patches/shiba-slot-return.patch ] else [ ])
     ++ (if keymint || keymintTest then [ ../patches/shiba-trusty-keymint.patch ] else [ ])

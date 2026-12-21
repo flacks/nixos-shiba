@@ -11,12 +11,15 @@
 
 #define IS_ENABLED(option) (option)
 #if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+#include <endian.h>
 #include <pthread.h>
-typedef uint16_t u16;
+typedef uint16_t u16, __be16;
+typedef uint32_t __be32;
 typedef uint8_t u8;
+#include <ufs/ufs.h>
 enum {
 	SCSI_W_LUN_BASE = 0xc100, UFS_UPIU_WLUN_ID = 0x80, UFS_UPIU_MAX_UNIT_NUM_ID = 0x7f,
-	UFS_UPIU_RPMB_WLUN = 0xc4, UFSHCD_STATE_OPERATIONAL = 0,
+	UFSHCD_STATE_OPERATIONAL = 0,
 };
 typedef pthread_mutex_t spinlock_t;
 #define spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!pthread_mutex_lock(lock)); } while (0)

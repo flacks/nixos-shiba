@@ -4,6 +4,7 @@
  */
 #include <errno.h>
 #include "ufs-queue.c"
+#include <ufs/ufshci.h>
 
 enum {
 	HZ = 250, REQ_OP_DRV_IN = 1, SAM_STAT_CHECK_CONDITION = 2, UNIT_ATTENTION = 6,
@@ -14,6 +15,9 @@ typedef int atomic_t;
 #define noinline __attribute__((noinline))
 #define READ_ONCE(x) (x)
 #define pr_info printf
+#define be16_to_cpu(x) be16toh(x)
+#define be32_to_cpu(x) be32toh(x)
+#define ufshcd_get_tr_ocs(lrbp, cqe) OCS_SUCCESS
 static int atomic_xchg(int *value, int next)
 {
 	int prior = *value;
@@ -134,6 +138,25 @@ static void scsi_normalize_sense(u8 *buf, int len, struct scsi_sense_hdr *hdr)
 
 static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
+	unsigned len = cmd->result == SAM_STAT_CHECK_CONDITION ?
+		       (cmd->sense_buffer[0] == 0x72 ? 8 : 18) : 0;
+	int task_tag = 9;
+	struct utp_upiu_rsp response = {
+		.header = {
+			.transaction_code = UPIU_TRANSACTION_RESPONSE,
+			.lun = UFS_UPIU_RPMB_WLUN,
+			.task_tag = task_tag,
+			.status = cmd->result,
+			.data_segment_length = htobe16(len ? 2 + len : 0),
+		},
+		.sr = {
+			.residual_transfer_count = htobe32(cmd->resid_len),
+			/* A missing segment must not expose stale descriptor bytes. */
+			.sense_data_len = htobe16(len ? len : 0xff),
+		},
+	};
+	struct { struct utp_upiu_rsp *ucd_rsp_ptr; } lrb = { &response }, *lrbp = &lrb;
+
 #include "ready-completion.h"
 }
 

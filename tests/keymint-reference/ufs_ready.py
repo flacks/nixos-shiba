@@ -27,6 +27,43 @@ def outcome(log):
     return "inconclusive"
 
 
+def upiu_outcome(log):
+    """Cross-check the two no-data response headers against the SCSI records."""
+    result = outcome(log)
+    entries = re.findall(rb"shiba-ufs-(ready|upiu): ([^\r\n]*)", log)
+    if result == "inconclusive" or [kind for kind, _ in entries] != [
+            b"ready", b"upiu", b"ready", b"ready",
+            b"ready", b"upiu", b"ready", b"ready", b"ready"]:
+        return "inconclusive"
+    for start in (0, 4):
+        raw, scsi, end = (fields for _, fields in entries[start + 1:start + 4])
+        match = re.fullmatch(
+            rb"ocs=0 type=21 lun=1 tag=1 set=0 ehs=0 code=0 status=([02]) "
+            rb"flags=0 resid=0 segment=([0-9]{1,5}) sense=([0-9]{1,5})", raw)
+        if not match or scsi != b"completion result=" + match[1]:
+            return "inconclusive"
+        segment, sense = int(match[2]), int(match[3])
+        if match[1] == b"0":
+            if segment or sense:
+                return "inconclusive"
+        else:
+            minimum = 14 if b"sense=70/" in end else 8
+            if not minimum <= sense <= 18 or segment != 2 + sense:
+                return "inconclusive"
+    return result
+
+
+def test_upiu(log):
+    for record in re.findall(rb"shiba-ufs-upiu: [^\r\n]+", log):
+        assert upiu_outcome(log.replace(record, b"", 1)) == "inconclusive"
+        assert upiu_outcome(log.replace(record, record + b"\n" + record, 1)) == "inconclusive"
+        for field in record.split()[1:]:
+            name, value = field.split(b"=")
+            wrong = name + b"=" + (b"1" if value == b"0" else b"0")
+            changed = record.replace(field, wrong, 1)
+            assert upiu_outcome(log.replace(record, changed, 1)) == "inconclusive", field
+
+
 def test_outcome():
     def check(lines):
         return outcome(b"\n".join(b"[ 0.1] shiba-ufs-ready: " + line for line in lines))
@@ -95,15 +132,19 @@ def main(kernel):
             log = subprocess.check_output([exe, str(case)], timeout=5)
             assert log.count(b"shiba-ufs-ready: closed\n") == 1
             assert outcome(log) == expected.get(case, "inconclusive"), case
+            assert upiu_outcome(log) == expected.get(case, "inconclusive"), case
+            if case in expected:
+                test_upiu(log)
         print(f"Shiba readiness passed {count} cases and 100 concurrent claim/reset trials")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--check-log"]:
-        result = outcome(sys.stdin.buffer.read())
+    if sys.argv[1:] in (["--check-log"], ["--check-upiu"]):
+        check = upiu_outcome if sys.argv[1] == "--check-upiu" else outcome
+        result = check(sys.stdin.buffer.read())
         print(result)
         sys.exit(int(result == "inconclusive"))
     if len(sys.argv) != 2:
-        sys.exit("usage: ufs_ready.py linux-shiba-tree | --check-log")
+        sys.exit("usage: ufs_ready.py linux-shiba-tree | --check-log | --check-upiu")
     test_outcome()
     main(Path(sys.argv[1]))

@@ -42,6 +42,35 @@ def between(text, start, stop):
     return text[pos:text.index(stop, pos)]
 
 
+def response_headers(fixture, kernel):
+    """Compile the kernel's response layout without an I/O path."""
+    directory = fixture / "ufs"
+    directory.mkdir()
+    uapi = (kernel / "include/uapi/scsi/scsi_bsg_ufs.h").read_text()
+    ufs = (kernel / "include/ufs/ufs.h").read_text()
+    hci = (kernel / "include/ufs/ufshci.h").read_text()
+
+    def structure(source, name):
+        return between(source, f"struct {name} {{", "\n};") + "\n};\n"
+
+    # The host endian header defines both constants. The kernel defines
+    # only the active one while declaring bitfields in the UAPI.
+    header = structure(uapi, "utp_upiu_header")
+    for order in ("__LITTLE_ENDIAN", "__BIG_ENDIAN"):
+        header = header.replace(f"defined({order})", f"__BYTE_ORDER == {order}")
+    names = ("UFS_UPIU_RPMB_WLUN", "UPIU_TRANSACTION_RESPONSE",
+             "UPIU_RSP_FLAG_UNDERFLOW", "UPIU_RSP_FLAG_OVERFLOW")
+    (directory / "ufs.h").write_text(
+        "typedef uint8_t __u8;\n"
+        + re.search(r"#define UFS_SENSE_SIZE\s+\d+", ufs)[0] + "\n"
+        + "enum {\n"
+        + "".join(re.search(rf"\b{name}\s*=\s*0x[0-9A-Fa-f]+,", ufs)[0] + "\n" for name in names)
+        + "};\n" + header + structure(uapi, "utp_upiu_query") + structure(ufs, "utp_cmd_rsp")
+        + structure(ufs, "utp_upiu_rsp"))
+    (directory / "ufshci.h").write_text(
+        "enum { " + re.search(r"\bOCS_SUCCESS\s*=\s*0x[0-9A-Fa-f]+", hci)[0] + " };\n")
+
+
 def owner_state(kernel, core):
     """Use the same adapter state and transitions for the queue and memory reader."""
     host = (kernel / "include/ufs/ufshcd.h").read_text()
@@ -76,6 +105,7 @@ def prepare(tmp, kernel, config=BASE, *, ready=False):
     owner = ""
     fields = ""
     if "#define CONFIG_SHIBA_UFS_READY_TEST " in options:
+        response_headers(tmp, kernel)
         private = (kernel / "drivers/ufs/core/ufshcd-priv.h").read_text()
         scsi_lun = (kernel / "include/scsi/scsi.h").read_text()
         fields, steps = owner_state(kernel, core)
