@@ -606,7 +606,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`fb6bdcdd339342785916653a559919decbbce4a9`. Verify the v4, maintenance,
+`99ebe5f34df7b01c570382c0a12d559a0271a6b7`. Verify the v4, maintenance,
 KeyMint and reconnect patches separately with
 
 ```sh
@@ -617,6 +617,7 @@ git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/tru
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
+git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
 ```
 
 Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
@@ -885,11 +886,56 @@ or peer disconnects. The counts stayed unchanged through manual unlock.
 This rules out the Linux client overlooking a reply already in its read
 queue on this run. No key blob was returned. In `trusty-virtio.c`,
 `check_all_vqs()` checks both queues on the same worker. It continued
-processing outbound completions after the missing reply. To distinguish
-a pending inbound buffer from silence on the receive queue, compare the
-receive ring's used index with Linux's consumed count during the wait and
-after the subsequent close. Keep the observation read-only and preserve
-the KeyMint port filter and storage restrictions.
+processing outbound completions after the missing reply.
+
+#### Receive queue
+
+On a disposable boot, read both attributes twice at each checkpoint.
+Use matching samples because the driver and Trusty advance separate
+counters. Keep the disk locked until the last sample.
+
+```sh
+for sample in 1 2; do
+  cat /sys/bus/virtio/devices/*/keymint_ipc_counts
+  cat /sys/bus/virtio/devices/*/keymint_rx_ring
+done
+```
+
+Each Shiba receive buffer occupies one descriptor. For this split ring,
+`avail` counts buffers Linux has offered, `used` counts completions Trusty
+has published and `consumed` is the low 16 bits of Linux's `rx` counter.
+Both differences below use 16-bit arithmetic.
+
+* `pending = used - consumed` counts completions Linux has yet to take.
+* `posted = avail - used` counts buffers Linux offered for which Trusty
+  has yet to publish a completion.
+
+In a quiet interval, expect `pending=0` and `posted=size`. Check `callbacks`,
+`refill_errors` and `broken` alongside these values. Reading the attribute
+leaves the queue and its interrupt settings unchanged. It cannot establish
+whether a service is holding a buffer internally.
+
+#### Receive queue result
+
+The Pixel reported 32 receive descriptors. Across 13 paired samples,
+`posted` stayed at 32 and `pending`, `refill_errors` and `broken` stayed
+at zero. The used index, consumed count and callback count agreed at
+each checkpoint.
+
+| Checkpoint | Available index | Used index | Consumed | Data messages delivered |
+| --- | ---: | ---: | ---: | ---: |
+| Startup and idle | 33 | 1 | 1 | 0 |
+| After successful hardware info | 35 | 3 | 3 | 1 |
+| Three samples during GenerateKey | 36 | 4 | 4 | 1 |
+| After its timeout and close | 36 | 4 | 4 | 1 |
+| During and after a new connection attempt | 36 | 4 | 4 | 1 |
+| After manual unlock | 36 | 4 | 4 | 1 |
+
+The connection response accounted for the only new receive completion
+during GenerateKey. No data reply or late connection response was visible
+in the ring. This gives no reason to force a receive interrupt or to retry
+the same command with a longer Linux poll timeout. The measurement does
+not identify a specific missing Trusty dependency.
 
 ### Qualification sequence
 

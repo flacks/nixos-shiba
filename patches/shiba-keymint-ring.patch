@@ -1,0 +1,79 @@
+diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
+index bdd1cdd8de0793c4fce67316b5ccf035add22e99..5e65c4d437056e5f2d9a4ef4420ecbbf940cfacd 100644
+--- a/drivers/trusty/trusty-ipc.c
++++ b/drivers/trusty/trusty-ipc.c
+@@ -23,6 +23,7 @@
+ #include <linux/virtio.h>
+ #include <linux/virtio_ids.h>
+ #include <linux/virtio_config.h>
++#include <linux/virtio_ring.h>
+ 
+ #include <linux/trusty/trusty.h>
+ #include <linux/trusty/trusty_ipc.h>
+@@ -129,6 +130,7 @@ struct tipc_counts {
+ 	atomic_t dropped[TIPC_TX_KINDS];
+ 	atomic_t queue_errors, rx, conn_rsp, connected, peer_close;
+ 	atomic_t data_rx, delivered, connect_timeout;
++	atomic_t rx_callbacks, refill_errors;
+ };
+ 
+ #define tipc_mark_tx(mb, kind) ((mb)->tx_kind = (kind))
+@@ -194,8 +196,42 @@ static ssize_t keymint_ipc_counts_show(struct device *dev,
+ }
+ static DEVICE_ATTR(keymint_ipc_counts, 0400, keymint_ipc_counts_show, NULL);
+ 
++/*
++ * The Shiba transport uses a split ring with one descriptor per RX
++ * buffer. Inspect only the indices. In particular, don't poll, kick,
++ * change callback state or take ownership of a buffer from here.
++ * The indices can change independently, so compare quiescent samples.
++ */
++static ssize_t keymint_rx_ring_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct virtio_device *vdev = dev_to_virtio(dev);
++	struct tipc_virtio_dev *vds = vdev->priv;
++	const struct vring *ring;
++	u16 avail, used, consumed;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (virtio_has_feature(vdev, VIRTIO_F_RING_PACKED))
++		return -EOPNOTSUPP;
++
++	ring = virtqueue_get_vring(vds->rxvq);
++	avail = virtio16_to_cpu(vdev, READ_ONCE(ring->avail->idx));
++	used = virtio16_to_cpu(vdev, READ_ONCE(ring->used->idx));
++	consumed = atomic_read(&vds->counts.rx);
++
++	return sysfs_emit(buf, "size=%u avail=%u used=%u consumed=%u "
++			  "pending=%u posted=%u callbacks=%u refill_errors=%u broken=%u\n",
++			  ring->num, avail, used, consumed, (u16)(used - consumed),
++			  (u16)(avail - used), atomic_read(&vds->counts.rx_callbacks),
++			  atomic_read(&vds->counts.refill_errors),
++			  virtqueue_is_broken(vds->rxvq));
++}
++static DEVICE_ATTR(keymint_rx_ring, 0400, keymint_rx_ring_show, NULL);
++
+ static struct attribute *tipc_test_attrs[] = {
+ 	&dev_attr_keymint_ipc_counts.attr,
++	&dev_attr_keymint_rx_ring.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(tipc_test);
+@@ -1848,6 +1884,7 @@ static int _handle_rxbuf(struct tipc_virtio_dev *vds,
+ 	sg_init_one(&sg, rxbuf, rxbuf->buf_sz);
+ 	err = virtqueue_add_inbuf(vds->rxvq, &sg, 1, rxbuf, GFP_KERNEL);
+ 	if (err < 0) {
++		tipc_count(vds, refill_errors);
+ 		dev_err(dev, "failed to add a virtqueue buffer: %d\n", err);
+ 		return err;
+ 	}
+@@ -1862,6 +1899,7 @@ static void _rxvq_cb(struct virtqueue *rxvq)
+ 	unsigned int msg_cnt = 0;
+ 	struct tipc_virtio_dev *vds = rxvq->vdev->priv;
+ 
++	tipc_count(vds, rx_callbacks);
+ 	while ((mb = virtqueue_get_buf(rxvq, &len)) != NULL) {
+ 		tipc_count(vds, rx);
+ 		if (_handle_rxbuf(vds, mb, len))

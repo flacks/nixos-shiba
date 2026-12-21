@@ -180,6 +180,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Unexpected Trusty log observer")
     if ("dev_attr_keymint_ipc_counts" in symbols) != keymint_test:
         raise ValueError("Unexpected Trusty IPC counters")
+    if ("dev_attr_keymint_rx_ring" in symbols) != keymint_test:
+        raise ValueError("Unexpected Trusty RX ring reader")
     if keymint or keymint_test:
         # An earlier initcall tries to negotiate FF-A before the host proxy
         # owns the interface. Verify the order in this linked image.
