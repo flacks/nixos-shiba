@@ -58,11 +58,11 @@ def response_headers(fixture, kernel):
         return decl
 
     header = structure(uapi, "utp_upiu_header")
-    names = ("UFS_UPIU_RPMB_WLUN", "UPIU_TRANSACTION_RESPONSE",
-             "UPIU_RSP_FLAG_UNDERFLOW", "UPIU_RSP_FLAG_OVERFLOW")
+    names = ("UFS_UPIU_RPMB_WLUN", "UPIU_RSP_FLAG_UNDERFLOW", "UPIU_RSP_FLAG_OVERFLOW")
     (directory / "ufs.h").write_text(
         "typedef uint8_t __u8;\n"
         + re.search(r"#define UFS_SENSE_SIZE\s+\d+", ufs)[0] + "\n"
+        + between(ufs, "enum upiu_response_transaction {", "\n};") + "\n};\n"
         + "enum {\n"
         + "".join(re.search(rf"\b{name}\s*=\s*0x[0-9A-Fa-f]+,", ufs)[0] + "\n" for name in names)
         + "};\n" + header + structure(uapi, "utp_upiu_query") + structure(ufs, "utp_cmd_rsp")
@@ -70,7 +70,8 @@ def response_headers(fixture, kernel):
     host = (kernel / "include/ufs/ufshcd.h").read_text()
     (directory / "ufshci.h").write_text(
         "typedef uint16_t __le16;\ntypedef uint32_t __le32;\ntypedef uint64_t __le64;\n"
-        + "enum {\n" + re.search(r"\bOCS_SUCCESS\s*=\s*0x[0-9A-Fa-f]+,", hci)[0] + "\n"
+        + between(hci, "enum utp_ocs {", "\n};") + "\n};\n"
+        + "enum {\n" + re.search(r"\bMASK_OCS\s*=\s*0x[0-9A-Fa-f]+,", hci)[0] + "\n"
         + re.search(r"\bALIGNED_UPIU_SIZE\s*=\s*\d+,", hci)[0] + "\n"
         + re.search(r"\bUFSHCD_QUIRK_PRDT_BYTE_GRAN\s*=\s*1 << \d+,", host)[0] + "\n};\n"
         + structure(hci, "request_desc_header") + structure(hci, "utp_transfer_req_desc")
@@ -82,7 +83,8 @@ def owner_state(kernel, core):
     host = (kernel / "include/ufs/ufshcd.h").read_text()
     fields = between(host, "#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)\n\tstruct {",
                      "#endif").split("\n", 1)[1]
-    steps = (between(core, "enum shiba_ready_phase {", "\n#else") + "\n"
+    steps = (between(core, "enum shiba_ready_phase {", "static void shiba_ready_revoke(")
+             + between(core, "static void shiba_ready_revoke(", "\n}") + "\n}\n"
              + between(core, "static bool shiba_ready_change(", "static bool shiba_ready_admit("))
     return fields, steps
 

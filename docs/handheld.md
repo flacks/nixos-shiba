@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`7532e818ba54ee892a4ed7f25b4305d36dbb6a0c`. Verify the v4, maintenance,
+`256e13c5b9743b69544ae9816427d43661587d08`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -712,7 +712,7 @@ git -C "$LINUX_SHIBA" diff --full-index d44391269263 8a6cf99aae79 -- drivers/tru
 git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers include | cmp - patches/shiba-usb-reconnect.patch
 git -C "$LINUX_SHIBA" diff --full-index 972550cb5b9d f8358128f150 -- drivers | cmp - patches/shiba-ufs-ready.patch
 git -C "$LINUX_SHIBA" diff --full-index 253db8ce1e22 69617bae2f24 -- drivers include/ufs | cmp - patches/shiba-ufs-owner.patch
-git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 501885bf544d -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
+git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 256e13c5b974 -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -1771,6 +1771,7 @@ The probe runs at most once per boot and leaves no control interface.
 python3 -B tests/keymint-reference/ufs_ready.py --check-log < "$private_uart"
 python3 -B tests/keymint-reference/ufs_ready.py --check-upiu < "$private_uart"
 python3 -B tests/keymint-reference/ufs_ready.py --check-lengths < "$private_uart"
+python3 -B tests/keymint-reference/ufs_ready.py --check-markers < "$private_uart"
 ```
 
 The SCSI checker requires one matching completion per command and a final
@@ -1854,6 +1855,42 @@ path. Using the 512-byte capacity as the count would reject both replies.
 Using the declared size would make the length comparison circular.
 The simulated reader tests both missing counts and capacity substitution.
 The USB diagnostic still submits only the two no-data commands.
+
+The Pixel reported `0x300` in `ufshci_capabilities/version` and bound to
+`google,zumapro-ufs`. The host fixture compiles Linux's completion
+functions and compares the `zumapro` and `gs101` quirk settings. It
+checks all 16 overall command status (OCS) values for clean and reset
+responses in both queue modes. On the Pixel's profile a response size
+mismatch (OCS 4) produces `DID_ERROR`. With the `gs101` workaround a
+nonzero response code or status can override that error during SCSI
+translation. The raw descriptor still contains the error. Neither
+translation gives the reader a byte count.
+
+The marker diagnostic fills the 512-byte response area of each owned
+readiness command before submission. It counts the initial run of
+changed bytes, unchanged bytes within the declared reply, changes
+beyond it and total changes. The log contains only counts. A byte
+written with the same value as its marker appears unchanged.
+
+| Pixel response | Declared bytes | Changed prefix | Unchanged inside | Changed beyond |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed reset notice | 52 | 64 | 0 | 12 |
+| Clean completion | 32 | 32 | 0 | 0 |
+
+The 12 extra changes are consistent with padding. Two observations
+cannot establish the alignment or how a controller handles a short
+reply. A changed marker proves only that the byte changed in memory.
+The [simulated reader](#what-a-successful-completion-can-establish)
+continues to require an independent count.
+
+`--check-markers` checks all 15 records in order. It requires the
+fixed startup notice followed by success, matching raw status and
+unchanged single-queue descriptor lengths. The host tests replay both
+the Pixel's pattern and an exact 52/32-byte copy. They reject a hole,
+a short prefix, an isolated tail change and a full buffer overwrite.
+UART, pre-unlock SSH and the installed system agreed on all 15 records.
+Both reads of the 36 boot ranges and the slot flags matched the
+preboot capture.
 
 This establishes that the readiness check can receive the startup
 notice on this handset. It does not establish that a subsequent

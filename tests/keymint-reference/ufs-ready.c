@@ -3,6 +3,7 @@
  * The SCSI host, replies, and all completions remain in memory.
  */
 #include <errno.h>
+#include <stddef.h>
 #include "ufs-queue.c"
 #include <ufs/ufshci.h>
 
@@ -14,11 +15,11 @@ typedef int atomic_t;
 #define ATOMIC_INIT(x) (x)
 #define noinline __attribute__((noinline))
 #define READ_ONCE(x) (x)
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define pr_info printf
 #define be16_to_cpu(x) be16toh(x)
 #define be32_to_cpu(x) be32toh(x)
 #define le16_to_cpu(x) le16toh(x)
-#define ufshcd_get_tr_ocs(lrbp, cqe) OCS_SUCCESS
 static int atomic_xchg(int *value, int next)
 {
 	int prior = *value;
@@ -141,10 +142,82 @@ struct ufshcd_lrb {
 	struct utp_upiu_rsp *ucd_rsp_ptr;
 	struct utp_transfer_req_desc *utr_descriptor_ptr;
 };
+
+/* Keep the kernel's status and sense conversion. No hardware work, error
+ * dumps or timer updates are needed to exercise these completions.
+ */
+typedef uint32_t u32;
+#define scsi_cmd_priv(cmd) ((cmd)->lrb)
+#define scsi_set_resid(cmd, bytes) ((cmd)->resid_len = (bytes))
+#define fallthrough __attribute__((fallthrough))
+#define ktime_set(s, ns) 0
+#define ufshcd_eh_in_progress(hba) false
+#define schedule_work(work) assert(0)
+#define dev_err(dev, fmt, ...) ((void)0)
+#define dev_warn(dev, ...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define ufshcd_print_evt_hist(hba) ((void)0)
+#define ufshcd_print_host_state(hba) ((void)0)
+#define ufshcd_hex_dump(...) ((void)0)
+#define ufshcd_print_tr(...) ((void)0)
+#define host_byte(result) (((result) >> 16) & 0xff)
+#include "ready-status.h"
+#undef scsi_cmd_priv
+
+static unsigned check_status(void)
+{
+	const unsigned profiles[] = { ZUMAPRO_QUIRKS, GS101_QUIRKS };
+	unsigned tested = 0;
+
+	assert(OCS_SUCCESS == 0 && OCS_MISMATCH_RESP_UPIU_SIZE == 4 && MASK_OCS == 15);
+	assert(!(ZUMAPRO_QUIRKS & UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR));
+	assert(GS101_QUIRKS & UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR);
+	for (unsigned profile = 0; profile < 2; profile++) {
+		struct ufs_hba hba = { .quirks = profiles[profile] };
+
+		for (unsigned mcq = 0; mcq < 2; mcq++) {
+			for (unsigned ocs = 0; ocs <= MASK_OCS; ocs++) {
+				struct utp_transfer_req_desc desc = {};
+				struct cq_entry entry = { .overall_status = 0x80 | ocs };
+				struct cq_entry *cqe = mcq ? &entry : NULL;
+				struct utp_upiu_rsp rsp = {
+					.header.transaction_code = UPIU_TRANSACTION_RESPONSE,
+				};
+				struct ufshcd_lrb lrb = { &rsp, &desc };
+				struct scsi_cmnd cmd = { .lrb = &lrb };
+				int expected = 0;
+
+				/* With a CQE, give the unused UTRD a different status. */
+				desc.header.ocs = 0x80 | (mcq ? ocs ^ MASK_OCS : ocs);
+				if (ocs == OCS_ABORTED || ocs == OCS_INVALID_COMMAND_STATUS)
+					expected = DID_REQUEUE << 16;
+				else if (ocs)
+					expected = DID_ERROR << 16;
+				assert(ufshcd_get_tr_ocs(&lrb, cqe) == ocs);
+				assert(ufshcd_transfer_rsp_status(&hba, &cmd, cqe) == expected);
+				tested++;
+				rsp.header.response = 1;
+				rsp.header.status = SAM_STAT_CHECK_CONDITION;
+				rsp.header.data_segment_length = htobe16(20);
+				rsp.sr.sense_data_len = htobe16(18);
+				rsp.sr.sense_data[0] = 0x70;
+				if (profile || !ocs)
+					expected = SAM_STAT_CHECK_CONDITION;
+				assert(ufshcd_transfer_rsp_status(&hba, &cmd, cqe) == expected);
+				assert(cmd.sense_buffer[0] == (expected == SAM_STAT_CHECK_CONDITION ? 0x70 : 0));
+				assert(ufshcd_get_tr_ocs(&lrb, cqe) == ocs);
+				tested++;
+			}
+		}
+	}
+	return tested;
+}
+
 static struct utp_transfer_req_desc trd;
 static unsigned mode;
 _Static_assert(sizeof(struct utp_transfer_req_desc) == 32, "UTRD layout");
 _Static_assert(sizeof(struct cq_entry) == 32, "CQE layout");
+
+#include "ready-marker.h"
 
 static void issue(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
@@ -182,6 +255,36 @@ static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 	struct cq_entry entry = { .response_upiu_length = trd.response_upiu_length };
 	struct cq_entry *cqe = hba->mcq_enabled ? &entry : NULL;
 	unsigned bytes = 32 + (len ? 2 + len : 0);
+	union {
+		struct utp_upiu_rsp rsp;
+		u8 raw[ALIGNED_UPIU_SIZE];
+	} slot;
+
+	bool owned = hba->shiba_ready.phase == SHIBA_DISPATCHED && hba->shiba_ready.cmd == cmd;
+
+	/* A foreign or revoked command gets the normal response clear. */
+	memset(&slot, 0x55, sizeof(slot));
+	shiba_ready_init_response(hba, cmd, &slot.rsp);
+	for (size_t i = 0; i < sizeof(slot.raw); i++) {
+		u8 expected = owned ? shiba_ready_marker(i) : (i < sizeof(response) ? 0 : 0x55);
+
+		assert(slot.raw[i] == expected);
+	}
+	memcpy(slot.raw, &response, bytes);
+	if (len == 18 && mode >= 5) {
+		/* The Pixel changed 12 additional bytes. Their values are unknown. */
+		memset(slot.raw + bytes, 0, 64 - bytes);
+		if (mode == 6)
+			slot.raw[47] = shiba_ready_marker(47);
+		if (mode == 7)
+			slot.raw[sizeof(slot.raw) - 1] = 0;
+		if (mode == 8)
+			for (size_t i = 51; i < 64; i++)
+				slot.raw[i] = shiba_ready_marker(i);
+		if (mode == 9)
+			memset(slot.raw + 64, 0, sizeof(slot.raw) - 64);
+	}
+	lrb.ucd_rsp_ptr = &slot.rsp;
 
 	if (mode == 3)
 		entry.response_upiu_length = htole16(bytes / 4);
@@ -317,13 +420,13 @@ int main(int argc, char **argv)
 	if (argc == 1) {
 		for (i = 0; i < 100; i++)
 			race();
-		printf("%zu\n", sizeof(cases) / sizeof(*cases));
+		printf("%zu %u\n", sizeof(cases) / sizeof(*cases), check_status());
 		return 0;
 	}
 	assert((argc == 2 || argc == 3) && sscanf(argv[1], "%u", &i) == 1 &&
 	       i < sizeof(cases) / sizeof(*cases));
 	if (argc == 3)
-		assert(sscanf(argv[2], "%u", &mode) == 1 && mode <= 4);
+		assert(sscanf(argv[2], "%u", &mode) == 1 && mode <= 9);
 	hba->quirks = mode == 1 ? UFSHCD_QUIRK_PRDT_BYTE_GRAN : 0;
 	hba->mcq_enabled = mode == 2 || mode == 3;
 	reply = &cases[i];

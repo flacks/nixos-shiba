@@ -96,6 +96,25 @@ def length_outcome(log):
             f"UTRD {capacity} x {unit} bytes {utrd}, CQE {cqe}")
 
 
+def marker_outcome(log):
+    """Match each change count to its own validated legacy command."""
+    if length_outcome(log) != "declared 52/32 bytes, UTRD 128 x 4 bytes unchanged, CQE absent":
+        return "inconclusive"
+    events = re.findall(rb"shiba-ufs-(ready|upiu|length|marker):([^\r\n]*)", log)
+    command = [b"ready", b"length", b"marker", b"length", b"upiu", b"ready", b"ready"]
+    if [kind for kind, _ in events] != command * 2 + [b"ready"]:
+        return "inconclusive"
+    if b"sense=70/" not in events[6][1] or b" code=1 " not in events[4][1]:
+        return "inconclusive"
+    if events[9][1] != b" declared=32 prefix=32 holes=0 tail=0 changed=32":
+        return "inconclusive"
+    if events[2][1] == b" declared=52 prefix=52 holes=0 tail=0 changed=52":
+        return "52/32 changed bytes, both match declared sizes"
+    if events[2][1] == b" declared=52 prefix=64 holes=0 tail=12 changed=64":
+        return "64/32 changed bytes, 12 beyond the first declared size"
+    return "inconclusive"
+
+
 def test_lengths(exe):
     for mode, expected in enumerate((
             "UTRD 128 x 4 bytes unchanged, CQE absent",
@@ -115,6 +134,26 @@ def test_lengths(exe):
             assert length_outcome(log.replace(b"cqe=-1", b"cqe=0")) == "inconclusive"
             assert length_outcome(log.replace(b"done utrd=128", b"done utrd=13", 1)) == "inconclusive"
             assert length_outcome(log.replace(b"unit=4", b"unit=1", 1)) == "inconclusive"
+
+
+def test_markers(log):
+    lines = log.splitlines()
+    assert len(lines) == 15
+    for i, line in enumerate(lines):
+        assert marker_outcome(b"\n".join(lines[:i] + lines[i+1:])) == "inconclusive"
+        assert marker_outcome(b"\n".join(lines[:i+1] + lines[i:])) == "inconclusive"
+    for old, new in ((b"ocs=0", b"ocs=4"), (b"code=1", b"code=0"),
+                     (b"utrd=128", b"utrd=13"), (b"tag=1", b"tag=0")):
+        assert marker_outcome(log.replace(old, new, 1)) == "inconclusive"
+    assert marker_outcome(b"\n".join(lines[2::7])) == "inconclusive"
+    lines[2], lines[3] = lines[3], lines[2]
+    assert marker_outcome(b"\n".join(lines)) == "inconclusive"
+    for record in re.findall(rb"shiba-ufs-marker: [^\r\n]+", log):
+        assert marker_outcome(log.replace(record, record + b" extra", 1)) == "inconclusive"
+        for field in record.split()[1:]:
+            name, value = field.split(b"=")
+            changed = record.replace(field, name + b"=" + str(int(value) + 1).encode(), 1)
+            assert marker_outcome(log.replace(record, changed, 1)) == "inconclusive"
 
 
 def test_upiu(log):
@@ -157,11 +196,40 @@ def function(source, signature):
     return source[start:source.index("\n}", start) + 2] + "\n"
 
 
+def status_header(kernel, core):
+    """Build the real conversion from raw UFS completion to SCSI result."""
+    host = (kernel / "drivers/ufs/host/ufs-exynos.c").read_text()
+    header = (kernel / "include/ufs/ufshcd.h").read_text()
+    constants = ["enum {"]
+    for name in ("zumapro", "gs101"):
+        profile = ufs_queue.between(host, f"static const struct exynos_ufs_drv_data {name}_ufs_drvs = {{", "\n};")
+        flags = re.search(r"\.quirks\s*=\s*([^,]+),", profile)[1]
+        constants.append(f"{name.upper()}_QUIRKS = {flags},")
+    quirks = set(re.findall(r"\bUFSHC[DI]_QUIRK_\w+", "\n".join(constants)))
+    for flag in sorted(quirks - {"UFSHCD_QUIRK_PRDT_BYTE_GRAN"}):
+        constants.insert(1, re.search(rf"\b{flag}\s*=\s*1 << \d+,", header)[0])
+    for source, names in (
+            ("scsi_status.h", ("DID_OK", "DID_ERROR", "DID_REQUEUE")),
+            ("scsi_proto.h", ("SAM_STAT_GOOD", "SAM_STAT_BUSY", "SAM_STAT_TASK_SET_FULL",
+                              "SAM_STAT_TASK_ABORTED"))):
+        text = (kernel / "include/scsi" / source).read_text()
+        constants.extend(re.search(rf"\b{name}\s*=\s*0x[0-9a-fA-F]+,", text)[0] for name in names)
+    constants.append("};")
+    return "\n".join(constants) + "\n" + "".join(function(core, signature) for signature in (
+        "static enum utp_ocs ufshcd_get_tr_ocs(",
+        "static inline enum upiu_response_transaction\nufshcd_get_req_rsp(",
+        "static inline bool ufshcd_is_exception_event(",
+        "static inline void ufshcd_copy_sense_data(",
+        "static inline int ufshcd_scsi_cmd_status(",
+        "static inline int ufshcd_transfer_rsp_status("))
+
+
 def main(kernel):
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         ufs_queue.prepare(tmp, kernel, ready=True)
+        (tmp / "ready-status.h").write_text(status_header(kernel, core))
         # Keep the real callback branch and require recovery to invalidate
         # ownership before each reset, abort or teardown primitive.
         for entry, action in (
@@ -185,6 +253,10 @@ def main(kernel):
         completion = ufs_queue.between(core, "cmd->result = ufshcd_transfer_rsp_status(",
                                        "ufshcd_release_scsi_cmd(")
         (tmp / "ready-completion.h").write_text(completion[completion.index("#if"):])
+        (tmp / "ready-marker.h").write_text(
+            function(core, "static u8 shiba_ready_marker(")
+            + function(core, "static void shiba_ready_init_response(")
+            + function(core, "static void shiba_ready_log_marker("))
         (tmp / "ready-ops.h").write_text(
             function(core, "static int shiba_ready_execute(")
             + function(core, "static noinline void shiba_ufs_ready_test("))
@@ -194,9 +266,17 @@ def main(kernel):
             "-O2", "-pthread", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp,
             Path(__file__).with_name("ufs-ready.c"), "-o", exe,
         ], check=True)
-        count = int(subprocess.check_output([exe], timeout=5))
-        assert count >= 26
+        count, statuses = map(int, subprocess.check_output([exe], timeout=5).split())
+        assert count >= 26 and statuses == 128
         test_lengths(exe)
+        for mode in range(5, 10):
+            log = subprocess.check_output([exe, "1", str(mode)], timeout=5)
+            assert length_outcome(log).startswith("declared 52/32 bytes, ")
+            if mode == 5:
+                assert marker_outcome(log) == "64/32 changed bytes, 12 beyond the first declared size"
+                test_markers(log)
+            else:
+                assert marker_outcome(log) == "inconclusive"
         expected = {0: "ready twice without startup attention",
                     1: "startup attention followed by ready",
                     2: "startup attention followed by ready"}
@@ -217,17 +297,21 @@ def main(kernel):
                 assert upiu_outcome(log.replace(b"code=1", b"code=0")) == expected[case]
                 shorter = log.replace(b"segment=20 sense=18", b"segment=16 sense=14")
                 assert upiu_outcome(shorter) == "inconclusive"
+                assert marker_outcome(log) == "52/32 changed bytes, both match declared sizes"
+                test_markers(log)
         print(f"Shiba readiness passed {count} cases and 100 concurrent claim/reset trials")
         print("Shiba descriptor comparisons passed five legacy and multiqueue controls")
+        print(f"Shiba UFS passed {statuses} raw and translated status checks on zumapro and gs101")
 
 
 if __name__ == "__main__":
-    checks = {"--check-log": outcome, "--check-upiu": upiu_outcome, "--check-lengths": length_outcome}
+    checks = {"--check-log": outcome, "--check-upiu": upiu_outcome,
+              "--check-lengths": length_outcome, "--check-markers": marker_outcome}
     if len(sys.argv) == 2 and sys.argv[1] in checks:
         result = checks[sys.argv[1]](sys.stdin.buffer.read())
         print(result)
         sys.exit(int(result == "inconclusive"))
     if len(sys.argv) != 2:
-        sys.exit("usage: ufs_ready.py linux-shiba-tree | --check-log | --check-upiu | --check-lengths")
+        sys.exit("usage: ufs_ready.py linux-shiba-tree | " + " | ".join(checks))
     test_outcome()
     main(Path(sys.argv[1]))

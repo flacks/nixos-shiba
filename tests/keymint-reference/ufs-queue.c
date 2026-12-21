@@ -34,11 +34,14 @@ struct ufs_hba {
 	unsigned int ufshcd_state;
 	unsigned int quirks;
 	bool mcq_enabled;
+	bool pm_op_in_progress, silence_err_logs;
+	struct { unsigned last_hibern8_exit_tstamp; } ufs_stats;
 #include "queue-fields.h"
 };
 struct Scsi_Host { struct ufs_hba hba; };
 struct scsi_device { u64 lun; unsigned sector_size; void *request_queue; };
 struct scsi_cmnd {
+	struct ufshcd_lrb *lrb;
 	struct scsi_device *device;
 	unsigned char cmnd[16];
 	unsigned cmd_len, sc_data_direction, bytes, sense, done;
