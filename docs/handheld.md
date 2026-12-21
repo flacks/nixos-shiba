@@ -1170,6 +1170,35 @@ with `suffix1` matches the retried read in the host test. These counters
 cannot identify the original request or its caller. Never add them to
 the clean totals.
 
+#### Reset on the first command
+
+On a second temporary boot of `2026121001` on A, the revised observer
+armed at 1.27 seconds. The complete report at the data mount
+(8.59 seconds) repeated the original totals
+of 10 single, zero paired, one error and zero incomplete. The only
+error was power-on/reset unit attention on the first OUT. The discarded
+group then had one successful OUT followed by IN (`suffix1=1`,
+`suffix2=0`). The ten clean singles exclude that group.
+
+This matches the retried read in the proxy test. The reliable-write
+control produced two successful OUTs following the same initial error.
+The observation explains the error on this boot. It cannot identify the
+issuer, prove that the next command retried the same request or assign a
+cause to the earlier boot's error.
+
+At 61.46 seconds the second window repeated all four original totals
+(eight single, three paired, zero errors, zero incomplete). UART cut
+off during the next field. The remaining counters are unavailable.
+Keep this run classified as inconclusive under the clean-window rule.
+The result supports testing a read-only storage service on the host.
+It does not qualify device access or a change to the NixOS UFS guard.
+
+Android still reported the owner updater disabled. Both fastboot
+checks before the diagnostic and both before the NixOS USB return
+agreed on slot state. A stayed confirmed and active. B stayed
+unbootable. After SSH unlock, two readbacks of all 36 boot ranges
+matched the pre-test hashes.
+
 #### Trusty log counters
 
 Only the disposable test kernel includes a reader for the
