@@ -5,20 +5,17 @@
 #include <errno.h>
 #include <stddef.h>
 #include "ufs-queue.c"
-#include <ufs/ufshci.h>
+#include "ufs-status.h"
 
 enum {
-	HZ = 250, REQ_OP_DRV_IN = 1, SAM_STAT_CHECK_CONDITION = 2, UNIT_ATTENTION = 6,
+	HZ = 250, REQ_OP_DRV_IN = 1, UNIT_ATTENTION = 6,
 	RQF_QUIET = 2,
 };
 typedef int atomic_t;
 #define ATOMIC_INIT(x) (x)
 #define noinline __attribute__((noinline))
 #define READ_ONCE(x) (x)
-#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define pr_info printf
-#define be16_to_cpu(x) be16toh(x)
-#define be32_to_cpu(x) be32toh(x)
 #define le16_to_cpu(x) le16toh(x)
 static int atomic_xchg(int *value, int next)
 {
@@ -137,31 +134,6 @@ static void scsi_normalize_sense(u8 *buf, int len, struct scsi_sense_hdr *hdr)
 	assert(!hdr->response_code && len == sizeof(*hdr));
 	memcpy(hdr, buf, sizeof(*hdr));
 }
-
-struct ufshcd_lrb {
-	struct utp_upiu_rsp *ucd_rsp_ptr;
-	struct utp_transfer_req_desc *utr_descriptor_ptr;
-};
-
-/* Keep the kernel's status and sense conversion. No hardware work, error
- * dumps or timer updates are needed to exercise these completions.
- */
-typedef uint32_t u32;
-#define scsi_cmd_priv(cmd) ((cmd)->lrb)
-#define scsi_set_resid(cmd, bytes) ((cmd)->resid_len = (bytes))
-#define fallthrough __attribute__((fallthrough))
-#define ktime_set(s, ns) 0
-#define ufshcd_eh_in_progress(hba) false
-#define schedule_work(work) assert(0)
-#define dev_err(dev, fmt, ...) ((void)0)
-#define dev_warn(dev, ...) do { if (0) printf(__VA_ARGS__); } while (0)
-#define ufshcd_print_evt_hist(hba) ((void)0)
-#define ufshcd_print_host_state(hba) ((void)0)
-#define ufshcd_hex_dump(...) ((void)0)
-#define ufshcd_print_tr(...) ((void)0)
-#define host_byte(result) (((result) >> 16) & 0xff)
-#include "ready-status.h"
-#undef scsi_cmd_priv
 
 static unsigned check_status(void)
 {

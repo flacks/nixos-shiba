@@ -47,7 +47,8 @@ struct scsi_cmnd {
 	unsigned cmd_len, sc_data_direction, bytes, sense, done;
 	bool passthrough;
 	int tag;
-	int result, resid_len, allowed, sense_len;
+	int result, allowed, sense_len;
+	unsigned int resid_len;
 	uint8_t sense_buffer[96];
 };
 static bool armed;

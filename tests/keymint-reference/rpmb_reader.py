@@ -8,14 +8,41 @@ import sys
 import tempfile
 
 import ufs_queue
+import ufs_ready
+
+
+def completion_fixture(fixture, kernel, core):
+    """Compile only the response side of the UFS and SCSI paths."""
+    ufs_queue.prepare(fixture, kernel, ready=True)
+    (fixture / "ready-status.h").write_text(ufs_ready.status_header(kernel, core))
+    # The Linux RPMB caller requests no residual. Flag a change to that
+    # caller instead of silently testing an obsolete return convention.
+    rpmb = (kernel / "drivers/ufs/core/ufs-rpmb.c").read_text()
+    submit = ufs_ready.function(rpmb, "static int ufs_sec_submit(")
+    assert re.search(r"return scsi_execute_cmd\([^;]+,\s*0,\s*NULL\);\s*}", submit)
+    scsi = (kernel / "drivers/scsi/scsi_lib.c").read_text()
+    execute = ufs_ready.function(scsi, "int scsi_execute_cmd(")
+    assert re.search(r"if \(!args\)\s*args = &default_args;", execute)
+    # No request allocation, retries, queue, DMA or device access.
+    tail = ufs_queue.between(execute, "if (unlikely(scmd->resid_len", "\n out:")
+    assert tail.endswith("ret = scmd->result;")
+    device = (kernel / "include/scsi/scsi_device.h").read_text()
+    args = ufs_queue.between(device, "struct scsi_exec_args {", "\n};")
+    (fixture / "return-args.h").write_text(args + "\n};\n")
+    (fixture / "return-tail.h").write_text(tail + "\n")
+    return Path(__file__).with_name("ufs-return.c")
 
 
 def build(tmp, kernel, standalone=False):
     fixture = tmp / "reader"
     headers = fixture / "linux"
     headers.mkdir(parents=True)
-    ufs_queue.response_headers(fixture, kernel)
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
+    extra = []
+    if standalone:
+        extra.append(completion_fixture(fixture, kernel, core))
+    else:
+        ufs_queue.response_headers(fixture, kernel)
     fields, steps = ufs_queue.owner_state(kernel, core)
     markers = ufs_queue.between(core, "static u8 shiba_ready_marker(",
                                 "static void shiba_ready_log_marker(")
@@ -56,7 +83,7 @@ def build(tmp, kernel, standalone=False):
         "cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
         "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", fixture,
         "-I", kernel / "drivers/ufs/core", "-DREADER_TEST" if standalone else "-c",
-        Path(__file__).with_name("rpmb-reader.c"), "-o", output,
+        Path(__file__).with_name("rpmb-reader.c"), *extra, "-o", output,
     ], check=True)
     return output
 

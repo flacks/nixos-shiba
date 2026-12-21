@@ -1537,6 +1537,23 @@ rejects a known short count and classifies the unknown count as
 recorded counts only. Controller success and these marker observations
 alone cannot distinguish the two cases.
 
+The SCSI return fixture compiles the kernel's UFS status translation,
+residual setter and successful return tail together. It also checks the
+current UFS RPMB caller. That caller supplies no `scsi_exec_args`, so it
+does not receive a residual count.
+
+A synthetic 17-byte underflow returned success. Linux zeroed the last
+17 bytes of the data buffer. The count reached the caller only when the
+fixture supplied `scsi_exec_args.resid`. With no residual pointer, the
+caller saw success and the zeroed tail. A raw UPIU overflow flag returned
+success without a residual. Each nonzero OCS returned an error.
+
+These are separate boundaries. The residual describes the RPMB frame
+data in the PRDT. It does not describe how many response UPIU bytes the
+controller wrote. A Shiba transport must request and validate the frame
+residual while also retaining raw OCS, UPIU flags and marker coverage.
+The existing upstream RPMB call shape is insufficient for that contract.
+
 ```sh
 python3 -B tests/keymint-reference/rpmb_reader.py "$LINUX_SHIBA"
 python3 -B tests/keymint-reference/storage.py "$storage" --kernel "$LINUX_SHIBA"

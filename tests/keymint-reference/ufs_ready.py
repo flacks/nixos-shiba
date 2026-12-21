@@ -210,11 +210,13 @@ def status_header(kernel, core):
         constants.insert(1, re.search(rf"\b{flag}\s*=\s*1 << \d+,", header)[0])
     for source, names in (
             ("scsi_status.h", ("DID_OK", "DID_ERROR", "DID_REQUEUE")),
-            ("scsi_proto.h", ("SAM_STAT_GOOD", "SAM_STAT_BUSY", "SAM_STAT_TASK_SET_FULL",
-                              "SAM_STAT_TASK_ABORTED"))):
+            ("scsi_proto.h", ("SAM_STAT_GOOD", "SAM_STAT_CHECK_CONDITION", "SAM_STAT_BUSY",
+                              "SAM_STAT_TASK_SET_FULL", "SAM_STAT_TASK_ABORTED"))):
         text = (kernel / "include/scsi" / source).read_text()
         constants.extend(re.search(rf"\b{name}\s*=\s*0x[0-9a-fA-F]+,", text)[0] for name in names)
     constants.append("};")
+    command = (kernel / "include/scsi/scsi_cmnd.h").read_text()
+    constants.append(function(command, "static inline void scsi_set_resid("))
     return "\n".join(constants) + "\n" + "".join(function(core, signature) for signature in (
         "static enum utp_ocs ufshcd_get_tr_ocs(",
         "static inline enum upiu_response_transaction\nufshcd_get_req_rsp(",

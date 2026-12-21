@@ -474,6 +474,9 @@ void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, 
 #ifdef READER_TEST
 #include "prepare.h"
 
+int shiba_test_scsi_return(struct utp_upiu_rsp *rsp, unsigned int ocs,
+			   void *buffer, unsigned int bufflen, int *reported_resid);
+
 static const struct outcome descriptor = {
 	.result = 2, .received = 42, .sense_len = 8, .sense = { 0x72, 6, 0x29, 0 },
 };
@@ -929,6 +932,48 @@ static void check_lengths(void)
 	}
 }
 
+static void check_scsi_return(void)
+{
+	struct utp_upiu_rsp rsp = {
+		.header = { .transaction_code = UPIU_TRANSACTION_RESPONSE },
+	};
+	u8 data[512], control[512];
+	int reported = -1;
+
+	memset(data, 0xa5, sizeof(data));
+	memcpy(control, data, sizeof(data));
+	assert(!shiba_test_scsi_return(&rsp, OCS_SUCCESS, data, sizeof(data), &reported));
+	assert(!reported && !memcmp(data, control, sizeof(data)));
+
+	/* Linux converts an underflow residual into a zeroed data tail. An
+	 * RPMB caller that omits scsi_exec_args cannot recover the byte count.
+	 */
+	rsp.header.flags = UPIU_RSP_FLAG_UNDERFLOW;
+	rsp.sr.residual_transfer_count = htobe32(17);
+	reported = -1;
+	assert(!shiba_test_scsi_return(&rsp, OCS_SUCCESS, data, sizeof(data), &reported));
+	assert(reported == 17 && !memcmp(data, control, sizeof(data) - 17));
+	assert(!memchr_inv(data + sizeof(data) - 17, 0, 17));
+	memset(data, 0xa5, sizeof(data));
+	assert(!shiba_test_scsi_return(&rsp, OCS_SUCCESS, data, sizeof(data), NULL));
+	assert(!memchr_inv(data + sizeof(data) - 17, 0, 17));
+
+	/* The UFS translation does not turn the raw overflow flag into a
+	 * residual or an error. A transport must retain the raw response.
+	 */
+	rsp.header.flags = UPIU_RSP_FLAG_OVERFLOW;
+	reported = -1;
+	memset(data, 0xa5, sizeof(data));
+	assert(!shiba_test_scsi_return(&rsp, OCS_SUCCESS, data, sizeof(data), &reported));
+	assert(!reported && !memcmp(data, control, sizeof(data)));
+	for (unsigned int ocs = 1; ocs <= MASK_OCS; ocs++) {
+		reported = -1;
+		assert(shiba_test_scsi_return(&rsp, ocs, data, sizeof(data), &reported));
+		assert(!reported);
+	}
+	puts("Shiba SCSI return kept residual only when requested and left overflow out of result");
+}
+
 /* The simulated adapter reports a full transfer and a good UPIU even if
  * part of one frame was never copied. Keep the other frame intact.
  */
@@ -1029,6 +1074,7 @@ int main(void)
 	check_lifetime(&pair);
 	check_adapter(&pair);
 	check_lengths();
+	check_scsi_return();
 	check_delivery();
 	unsigned cases = check_completions(&counter) + check_completions(&read)
 			 + check_completions(&pair);
