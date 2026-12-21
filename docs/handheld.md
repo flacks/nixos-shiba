@@ -774,15 +774,60 @@ minute later did the same. Linux still exposed the IPC device and served
 stage 1 over SSH. No KeyMint status code or key blob came back. Neither
 boot produced a sample, so cross-boot recovery remains untested.
 
-#### Secure storage boundary
+#### Host interoperability test
 
-In the AOSP reference
-implementation, [key blob encryption](https://android.googlesource.com/platform/system/keymint/+/fda4e68d32f8dfc103e0283b4bfc41503ecfb19f/common/src/keyblob.rs#374)
-can use the factory reset secret even for a key without rollback resistance.
-The [Trusty secret manager](https://android.googlesource.com/trusty/app/keymint/+/refs/heads/main/secure_deletion_secret_manager.rs#450)
-can wait for the tamper-proof storage service.
-[Trusty storage](https://android.googlesource.com/trusty/app/storage/+/refs/heads/main/README.md)
-uses a proxy in the normal OS.
+Run the two C clients against the Android 17 QPR2 Rust KeyMint trusted
+application (TA) on a 64-bit Linux host. The test builds a temporary
+copy from the pinned AOSP Git commit and uses the Shiba kernel's
+`shiba-keymint-test.h` on the host socket. It requires Git, a C compiler
+with GNU linker wrapping, Rust, Cargo and OpenSSL development files.
+Cargo uses the checked-in dependency lock. With crates cached, set
+`CARGO_NET_OFFLINE=true` to run without network access.
+
+```sh
+kmr=$(mktemp -d)
+git init -q "$kmr"
+git -C "$kmr" fetch --depth=1 https://android.googlesource.com/platform/system/keymint \
+  aebfc98fa37d83fdfa32ddc998ab2c2cb747a4a0
+bash tests/keymint-reference/run.sh "$LINUX_SHIBA" "$kmr"
+```
+
+To include this test in the handheld suite, set `SHIBA_AOSP_KEYMINT`
+to the path of that Git checkout when running `tests/handheld.sh`.
+
+All five cases passed. Each brackets the test with two successful
+hardware-info queries. The host injects synthetic boot information,
+a randomly generated wrapping key and an in-memory storage provider.
+It discards the first TA after encryption and runs decryption in a fresh
+instance with the same providers. No phone or Android services are needed.
+
+| Case | Result |
+| --- | --- |
+| No boot information | GenerateKey returned `HARDWARE_NOT_YET_AVAILABLE` (−85) before calling storage |
+| Provider returns −49 during generation | GenerateKey returned −49 |
+| Provider returns −49 on reopening | Generation and encryption worked, then decryption Begin returned −49 |
+| Boot information only | Only the boot patch tag was present among the version tags. The public message round-tripped and a changed tag was rejected |
+| Boot information plus HAL metadata and AIDL v5 | All four version tags were present. Both message checks passed |
+
+The injected errors test response handling. They do not predict how a
+missing service responds. Each successful run called the factory-reset
+secret provider once for generation and once per Begin, including both
+decryption attempts. Hardware info used neither provider. This verifies
+the packet format and shows why generating a blob elsewhere would still
+leave a storage dependency at unlock. Persistence on the Pixel remains
+untested.
+
+#### Boot and service order
+
+On the three NixOS diagnostic boots with log, IPC and receive-ring
+counters, UART showed KeyMint waiting for the remaining boot fields,
+then entering the boot-info setter before Linux. These two source
+locations match the Android 17 QPR2 [Trusty handler](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/ipc_manager_common.rs#230)
+and [KeyMint setter](https://android.googlesource.com/platform/system/keymint/+/aebfc98fa37d83fdfa32ddc998ab2c2cb747a4a0/ta/src/lib.rs#630).
+The setter logs before storing the root of trust. The match identifies
+a useful reference revision without proving identical firmware. The
+only early UART line containing `proxy` on those boots named the OTP
+proxy. It gives no evidence for a running storage proxy.
 
 Both audited Shiba releases (2026120601 and 2026121001) start
 `storageproxyd` at `post-fs` after waiting for `/dev/sg1`. Their vendor
@@ -790,6 +835,39 @@ init scripts select UFS, `/dev/trusty-ipc-dev0` and `/data/vendor/ss`.
 Both proxy binaries name `com.android.trusty.storage.proxy`. These checks
 used the signed installer archives offline. A generic SCSI device number
 is specific to enumeration order. Never assume the same path on NixOS.
+
+In both releases, system init starts the `early_hal` class at `late-fs`.
+The default Rust Trusty KeyMint service belongs to that class. Its
+manifest declares AIDL v5, distinct from the hardware-info version 3.
+When the data filesystem type and persist mount properties are set,
+`init.persist.rc` arranges the persistent storage links and restarts
+the proxy. Three existing UART captures from GrapheneOS 2026120601
+showed the first proxy start about 0.59–0.60 seconds before the Trusty
+KeyMint process started. The second proxy start came after
+`vdc keymaster earlyBootEnded` exited successfully. The
+[AOSP proxy documentation](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/README.md#57)
+describes this two-stage start to support KeyMint before mounting
+`/data`. The timestamps establish process order. They cannot show
+which backing store the Pixel's KeyMint actually used.
+
+#### Secure storage boundary
+
+The reference [generation path](https://android.googlesource.com/platform/system/keymint/+/aebfc98fa37d83fdfa32ddc998ab2c2cb747a4a0/ta/src/keys.rs#514)
+requests the hardware-backed wrapping key before
+[blob encryption](https://android.googlesource.com/platform/system/keymint/+/aebfc98fa37d83fdfa32ddc998ab2c2cb747a4a0/common/src/keyblob.rs#374).
+The [Trusty secret manager](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/secure_deletion_secret_manager.rs#389)
+requests a storage session with waiting enabled for creation and lookup.
+Its [build configuration](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/lib.rs#59)
+selects tamper-proof storage by default or tamper-detect persistent storage
+with `ss_use_tdp`. The Pixel's choice is unconfirmed.
+[Trusty storage](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/proxy.c#179)
+sets up client ports on proxy connection. The TEE [dispatcher](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/ipc_manager_tee.rs#121)
+processes [requests synchronously](https://android.googlesource.com/trusty/app/keymint/+/38f01a37c7df556c600f2686cf5ff908eb249da6/ipc_manager_common.rs#116).
+A blocked provider could therefore stall subsequent connections. The
+phone's transport counters cannot distinguish a wait for storage from
+an earlier dependency such as the hardware key service. Keep the
+next measurement passive. Even connecting a substitute proxy can
+trigger [storage initialization](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/block_device_tipc.c#978).
 
 The installed kernel enumerated the RPMB well-known LUN in sysfs
 (`0xc144`, decimal 49476). Both the installed and disposable-key kernel
