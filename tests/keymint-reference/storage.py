@@ -54,6 +54,22 @@ def proxy_test(tmp, inputs):
     ))
     run(tmp, "proxy.c")
 
+    ufs = verified(
+        "rpmb.c", "fe8050f6ae2eac92a0194cae018a3c07093d33256cc6527a7db61f2ab04f2dc2"
+    ).decode()
+    (tmp / "ufs-ops.h").write_text(
+        section(ufs, "#define UFS_RPMB_WRITE_RETRY_COUNT ", "#define UFS_RPMB_READ_RETRY_COUNT 3")
+        + "#define __packed __attribute__((packed))\n"
+        + section(ufs, "struct sec_proto_cdb {", "} __packed;")
+        + section(ufs, "static int send_ufs_rpmb_req(")
+    )
+    observer = Path(__file__).with_name("stock-observer.c").read_text()
+    (tmp / "observer-ops.h").write_text(functions(
+        observer, "static void observe(", "static void start(", "static void done(",
+        "static void rejected(", "static void timed_out(",
+    ))
+    run(tmp, "ufs.c")
+
 
 def run(tmp, filename, *options):
     subprocess.run([

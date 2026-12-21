@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Built-in diagnostic for the reference Android kernel only. */
+#include <linux/dcache.h>
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/mount.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+#include <scsi/scsi.h>
+#include <scsi/scsi_device.h>
+#include <trace/events/scsi.h>
+#include <trace/hooks/blk.h>
+
+#include "ufs-pattern.h"
+
+static DEFINE_SPINLOCK(count_lock);
+static struct ufs_counts counts;
+static bool active, mounted;
+
+static void report(const char *phase, const struct ufs_counts *s)
+{
+	pr_notice("shiba-ufs %s single=%u paired=%u errors=%u incomplete=%u\n",
+		  phase, s->single, s->paired, s->errors, ufs_incomplete(s));
+}
+
+static void observe(struct scsi_cmnd *cmd, bool done, bool failed)
+{
+	unsigned long flags;
+	bool out;
+	enum ufs_event event;
+
+	/* UFS well-known LUN 0xc4, mapped to SCSI 0xc144. Dispatch
+	 * can run in a worker. Do not infer the issuer from current.
+	 */
+	if (cmd->device->lun != (SCSI_W_LUN_BASE | 0x44))
+		return;
+	out = cmd->cmnd[0] == SECURITY_PROTOCOL_OUT;
+	if (!out && cmd->cmnd[0] != SECURITY_PROTOCOL_IN)
+		return;
+
+	if (failed || cmd->cmd_len != 12 || cmd->cmnd[1] != 0xec ||
+	    cmd->cmnd[2] != 0 || cmd->cmnd[3] != 1 ||
+	    cmd->sc_data_direction != (out ? DMA_TO_DEVICE : DMA_FROM_DEVICE) ||
+	    (done && (cmd->result || scsi_get_resid(cmd))))
+		event = IO_FAILURE;
+	else if (done)
+		event = out ? OUT_DONE : IN_DONE;
+	else
+		event = out ? OUT_START : IN_START;
+
+	spin_lock_irqsave(&count_lock, flags);
+	if (active)
+		ufs_event(&counts, event);
+	spin_unlock_irqrestore(&count_lock, flags);
+}
+
+static void start(void *unused, struct scsi_cmnd *cmd)
+{
+	observe(cmd, false, false);
+}
+
+static void done(void *unused, struct scsi_cmnd *cmd)
+{
+	observe(cmd, true, false);
+}
+
+static void rejected(void *unused, struct scsi_cmnd *cmd, int rc)
+{
+	observe(cmd, false, true);
+}
+
+static void timed_out(void *unused, struct scsi_cmnd *cmd)
+{
+	observe(cmd, false, true);
+}
+
+static void mount_done(void *unused, struct path *path, struct vfsmount *mnt)
+{
+	const char *type = mnt->mnt_sb->s_type->name;
+	char buf[sizeof("/data")];
+	char *name;
+	struct ufs_counts before;
+	unsigned long flags;
+	bool first;
+
+	if (strcmp(type, "f2fs") && strcmp(type, "ext4"))
+		return;
+	name = d_absolute_path(path, buf, sizeof(buf));
+	if (IS_ERR(name) || strcmp(name, "/data"))
+		return;
+	spin_lock_irqsave(&count_lock, flags);
+	first = active && !mounted;
+	if (first) {
+		mounted = true;
+		before = counts;
+		counts = (struct ufs_counts){};
+		if (ufs_incomplete(&before))
+			ufs_event(&counts, IO_FAILURE);
+	}
+	spin_unlock_irqrestore(&count_lock, flags);
+	if (first)
+		report("before-data", &before);
+}
+
+static void stop(struct work_struct *work)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&count_lock, flags);
+	active = false;
+	spin_unlock_irqrestore(&count_lock, flags);
+
+	unregister_trace_android_vh_do_new_mount_fc(mount_done, NULL);
+	unregister_trace_scsi_dispatch_cmd_timeout(timed_out, NULL);
+	unregister_trace_scsi_dispatch_cmd_error(rejected, NULL);
+	unregister_trace_scsi_dispatch_cmd_done(done, NULL);
+	unregister_trace_scsi_dispatch_cmd_start(start, NULL);
+	tracepoint_synchronize_unregister();
+	report(mounted ? "after-data" : "no-mount", &counts);
+}
+
+static DECLARE_DELAYED_WORK(finish, stop);
+
+static int __init shiba_ufs_init(void)
+{
+	if (register_trace_scsi_dispatch_cmd_start(start, NULL))
+		goto failed;
+	if (register_trace_scsi_dispatch_cmd_done(done, NULL))
+		goto undo_start;
+	if (register_trace_scsi_dispatch_cmd_error(rejected, NULL))
+		goto undo_done;
+	if (register_trace_scsi_dispatch_cmd_timeout(timed_out, NULL))
+		goto undo_error;
+	if (register_trace_android_vh_do_new_mount_fc(mount_done, NULL))
+		goto undo_timeout;
+	spin_lock_irq(&count_lock);
+	active = true;
+	spin_unlock_irq(&count_lock);
+	pr_notice("shiba-ufs armed\n");
+	schedule_delayed_work(&finish, 60 * HZ);
+	return 0;
+
+undo_timeout:
+	unregister_trace_scsi_dispatch_cmd_timeout(timed_out, NULL);
+undo_error:
+	unregister_trace_scsi_dispatch_cmd_error(rejected, NULL);
+undo_done:
+	unregister_trace_scsi_dispatch_cmd_done(done, NULL);
+undo_start:
+	unregister_trace_scsi_dispatch_cmd_start(start, NULL);
+failed:
+	pr_notice("shiba-ufs unavailable\n");
+	return 0;
+}
+late_initcall(shiba_ufs_init);

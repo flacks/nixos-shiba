@@ -932,18 +932,13 @@ tamper-detect storage.
 All three layouts failed when the simulated TP mount failed. A working
 RPMB service and an absent directory might be enough for early KeyMint.
 The installed Trusty build options, other clients and actual write
-requirements remain unknown. The next useful observation is whether
-the stock proxy receives reliable write requests before Android mounts
-data. Count requests with and without a nonzero
-[`reliable_write_size`](https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea/interface/storage/include/interface/storage/storage.h#441)
-in the first proxy lifetime, tracking the data mount separately.
-Exclude payloads, filenames and addresses. An outbound UFS command
-alone cannot distinguish a read request from a write. The proxy serves
-multiple clients, so a write count alone cannot attribute a request to
-KeyMint.
+requirements remain unknown. A useful first check is whether the device
+sees a reliable-write sequence before Android mounts its data partition.
+An outbound UFS command alone cannot distinguish a read request from a
+write.
 
 Use a separate directory for the public AOSP sources. The test checks
-both downloaded file digests and reads the pinned commit directly.
+the three downloaded file digests and reads the pinned commit directly.
 It needs a Linux host with Python, Git, a C compiler and UBSan.
 
 ```sh
@@ -954,17 +949,63 @@ git -C "$storage/ta" fetch --depth=1 https://android.googlesource.com/trusty/app
 core=https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a
 lib=https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea
 curl -fsSL "$core/trusty/storage/proxy/storage.c?format=TEXT" | base64 -d > "$storage/storage.c"
+curl -fsSL "$core/trusty/storage/proxy/rpmb.c?format=TEXT" | base64 -d > "$storage/rpmb.c"
 curl -fsSL "$lib/interface/storage/include/interface/storage/storage.h?format=TEXT" | base64 -d > "$storage/storage.h"
 python3 -B tests/keymint-reference/storage.py "$storage"
 ```
 
 Set `SHIBA_AOSP_STORAGE` to `$storage` to include the test in
-`tests/handheld.sh`. The first executable uses the reference file
-handlers on a disposable regular file, with an in-process transport.
-The second exercises 60 combinations of backing-file state, persistent
-storage availability, TP mount result and layout. It uses the reference
-startup and port selection functions with simulated I/O. Neither
-executable opens Trusty or a block device.
+`tests/handheld.sh`. The tests exercise the reference file handlers on
+a disposable regular file, UFS command sequencing against a memory-only
+sink, and 60 combinations of backing-file state, persistent storage
+availability, TP mount result and layout. They use simulated transport.
+None opens Trusty or a block device.
+
+#### Early UFS command counts
+
+The [reference proxy](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/rpmb.c#432)
+emits one OUT for a nonzero
+[`reliable_write_size`](https://android.googlesource.com/trusty/lib/+/c5cb02566cde974ce617a6e4f9ca815901e333ea/interface/storage/include/interface/storage/storage.h#441),
+one OUT for a nonzero `write_size` and one IN for a nonzero `read_size`.
+The [reference caller](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/rpmb.c#464)
+requests a result after a reliable write. This gives two common patterns.
+
+| Successful command sequence | Counter | Consistent with |
+| --- | --- | --- |
+| OUT, IN | `single` | Reading the counter or data |
+| OUT, OUT, IN | `paired` | Reliable write followed by the result request |
+
+The host test runs the actual proxy sequencing function and the observer's
+SCSI callbacks. Both one-block and multi-block transfers give the expected
+counts. A failed first OUT followed by a retried read also takes three
+commands. The test verifies that this increments `errors` and leaves
+`paired` unchanged.
+
+The [observer](../tests/keymint-reference/stock-observer.c) is for a
+temporary Android reference kernel only. For the matching Shiba ACK
+revision `514632557abd`, place it and `ufs-pattern.h` under
+`drivers/scsi/` and add `obj-y += stock-observer.o` there. It registers
+existing SCSI and Android mount tracepoints before userspace, leaving
+the signed `sg` module intact. It checks the RPMB well-known LUN, protocol,
+direction and command completion status. It never reads transfer buffers
+or sends storage commands. The NixOS builds do not include the observer.
+
+Require the UART marker `shiba-ufs armed`, then one `before-data` and one
+`after-data` report on the same boot. The split is the first successful
+ext4 or F2FS mount on `/data`. The second report ends the observation
+when delayed work runs after 60 seconds. The two windows can span more
+than one proxy process. Reject a missing marker, `unavailable`, `no-mount`,
+nonzero `errors` or `incomplete`, and an empty early window. An operation
+crossing the split invalidates both windows.
+
+Interpret the counts as transport evidence only. They cover all clients
+on that LUN. They cannot establish who requested a write, whether the
+device accepted it, or whether KeyMint requires it. A clean zero for
+`paired` would support a read-only experiment. It would not establish
+that all boots work without writes. Keep the existing NixOS UFS policy
+and the passphrase fallback in place during qualification. See
+[boot and update policy](#boot-and-update-policy) before considering
+an Android boot with NixOS installed on B.
 
 #### Trusty log counters
 
