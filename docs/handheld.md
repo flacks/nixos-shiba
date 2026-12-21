@@ -9,7 +9,9 @@ Building a new first stage does not upgrade that generation.
 
 **Current recovery path.** After the [GrapheneOS reference boot](#return-from-grapheneos),
 the phone needs the tested v4 NixOS image over USB. Android has replaced
-the NixOS boot image on B. A remains the confirmed Android slot.
+the NixOS boot image on B. A remains the confirmed Android slot. The
+[System Updater client is paused](#system-updater-pause) on the development
+handset.
 
 ## Build
 
@@ -512,7 +514,8 @@ unused slot. Treat B as expendable when Android runs from A. Preserve a
 separate bootable USB recovery image. After an update identify the active
 successful Android slot again and requalify both releases, boot inputs,
 recovery images and the root layout. Never restore a previous release over
-a new update. Keep Android's updater and AVB settings intact.
+a new update. Preserve AVB and rollback protection. Plan any Android
+update as a maintenance window with a tested USB boot available.
 
 [Android boot control](https://source.android.com/docs/core/architecture/bootloader/updating)
 tracks successful boots and remaining attempts. Selecting a slot can clear
@@ -562,10 +565,39 @@ the original version and unexpected differences. It still exits with
 failure for **any** mismatch, even if all changed ranges match the update.
 Identical ranges cannot identify an update stage.
 
-Before considering another installation, let Android finish its own
-update process, verify the successful slot and requalify the resulting
-pair. Preserve the USB boot option through that process. A successful
-boot flag on B does not protect its images from the Android updater.
+#### System Updater pause
+
+On a subsequent normal boot of A, the System Updater path and APK digest
+matched the signed `2026121001` installer. The package was
+`app.seamlessupdate.client` at `/system/priv-app/Updater/Updater.apk`.
+The owner account (user 0) reported `disabled-user` (`enabled=3`) after
+the pause. The package was in the disabled system app list with no
+running process or scheduled jobs at the final check. This check was made
+before leaving Android. The separate update engine service was running.
+Its progress was unavailable over ADB.
+
+The [GrapheneOS instructions](https://grapheneos.org/usage#updates-disabling)
+describe the reversible switch under **Settings → Apps → Show system →
+System Updater**. Choose **Enable** there to resume automatic OS updates,
+including security fixes. Leave the updater enabled on devices that need
+normal security maintenance. To check this handset from an already
+authorized ADB host, use the verified Pixel serial.
+
+```sh
+adb -s "$serial" shell pm list packages -s --user 0 -d app.seamlessupdate.client
+```
+
+While paused, expect exactly `package:app.seamlessupdate.client`. Check
+again on the next Android boot. An empty result alone does not establish
+that the updater is enabled.
+
+After the pause, fastboot still reported A active and successful, B
+unbootable and no snapshot merge. The verified USB kernel started the
+installed encrypted root again. Two further captures matched all 36
+previously measured ranges, including the mixed B above. Pausing the
+client does not repair B. Keep using USB with A selected. At the next
+planned update, let Android complete its update and any merge, then
+requalify both slots before considering another internal installation.
 
 ### Manual B confirmation experiment
 
