@@ -1554,6 +1554,27 @@ controller wrote. A Shiba transport must request and validate the frame
 residual while also retaining raw OCS, UPIU flags and marker coverage.
 The existing upstream RPMB call shape is insufficient for that contract.
 
+The authentication fixture compiles the pinned Trusty
+`rpmb_check_response()` predicate. It recomputes the HMAC-SHA256 over
+the same 284 bytes in each frame. It rejected changes to all 316 bytes
+from `key_mac` through the end of a one-block response, a stale nonce,
+a changed address and a changed first frame in a two-block response.
+The 196 leading pad bytes are outside the authenticated and checked
+fields, as expected.
+
+Of the 512 zero-padded short prefixes, 511 produced a distinct frame and
+failed. A 511-byte copy followed by a one-byte zero fill matched the
+valid frame exactly because the omitted low response-type byte was
+already zero. Trusty accepted that byte-identical frame. Authentication
+therefore cannot establish the transfer length.
+
+The pinned key derivation reads its input without a MAC, derives a
+candidate key and immediately calls `rpmb_verify()`. That second read
+requires the candidate-key MAC and the original content to match. Keep
+that fail-closed sequence intact. The composed Shiba contract needs a
+zero frame residual and Trusty authentication. Neither replaces the
+other.
+
 ```sh
 python3 -B tests/keymint-reference/rpmb_reader.py "$LINUX_SHIBA"
 python3 -B tests/keymint-reference/storage.py "$storage" --kernel "$LINUX_SHIBA"

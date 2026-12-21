@@ -136,6 +136,8 @@ def transactions(tmp, inputs, host):
         flags.append("-I" + os.environ["OPENSSL_INCLUDE_DIR"])
     if "OPENSSL_LIB_DIR" in os.environ:
         link.append("-L" + os.environ["OPENSSL_LIB_DIR"])
+    run(tmp, "rpmb-auth.c", *flags, "-Wno-deprecated-declarations",
+        link=[*link, "-lcrypto"])
     units = ("block_allocator block_cache block_mac block_map block_set block_tree "
              "checkpoint crypt file super transaction client").split()
     subprocess.run([
@@ -163,10 +165,18 @@ def wire_headers(tmp, inputs):
     (tmp / "frames.h").write_text(
         section(source(inputs, "rpmb.h"), "struct rpmb_key {", "\n};")
         + section(source(inputs, "rpmb.c"), "#define MAX_PACKET_COUNT ", "\n")
-        + section(protocol, "struct rpmb_nonce {", "    RPMB_RESP_DATA_READ = 0x0400,\n};")
+        + section(protocol, "struct rpmb_nonce {",
+                  "    RPMB_RES_WRITE_COUNTER_EXPIRED = 0x0080,\n};")
         + functions(protocol, "static inline struct rpmb_u16 rpmb_u16(",
-                    "static inline uint16_t rpmb_get_u16(")
+                    "static inline uint16_t rpmb_get_u16(",
+                    "static inline uint32_t rpmb_get_u32(")
     )
+    (tmp / "rpmb-auth.h").write_text(
+        functions(source(inputs, "rpmb.c"), "static int rpmb_check_response(")
+    )
+    key_derive = section(source(inputs, "rpmb_key.c"), "static int rpmb_key_derive(")
+    assert key_derive.index("rpmb_read_no_mac(") < key_derive.index("hwkey_derive_rpmb_key(")
+    assert key_derive.index("hwkey_derive_rpmb_key(") < key_derive.index("rpmb_verify(")
     (tmp / "wire-client.h").write_text(functions(
         source(inputs, "tipc_ns.c"), "static inline int translate_error(",
         "static inline int check_response(", "int rpmb_send(", "int ns_open_file(",
