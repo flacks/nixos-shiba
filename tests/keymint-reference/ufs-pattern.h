@@ -6,10 +6,18 @@
  * proxy request normally ends with IN. A failed OUT can be retried and
  * look like a reliable write, so discard that group through its next IN.
  */
-enum ufs_event { OUT_START, IN_START, OUT_DONE, IN_DONE, IO_FAILURE };
+enum ufs_stage { UFS_DISPATCH, UFS_COMPLETE, UFS_REJECTED, UFS_TIMED_OUT };
+enum ufs_event {
+	OUT_START, IN_START, OUT_DONE, IN_DONE,
+	UFS_BAD_CMD, UFS_REJECT, UFS_TIMEOUT, UFS_REQUEUE, UFS_STATUS,
+	UFS_RESIDUAL, UFS_ATTENTION, UFS_RESET_OUT, UFS_SPLIT,
+};
 
 struct ufs_counts {
 	unsigned int single, paired, errors;
+	unsigned int bad_cmd, rejected, timed_out, requeue, attention, first_reset;
+	unsigned int status, residual, sequence, split;
+	unsigned int discarded_one, discarded_two;
 	unsigned int outs;
 	enum ufs_event expected;
 	bool busy, discard;
@@ -40,7 +48,15 @@ static inline void ufs_event(struct ufs_counts *s, enum ufs_event event)
 				goto invalid;
 			return;
 		}
-		if (!s->discard) {
+		if (s->discard) {
+			/* Count only the clean suffix after the last error. It
+			 * cannot establish what was attempted before the error.
+			 */
+			if (s->outs == 1)
+				s->discarded_one++;
+			else if (s->outs == 2)
+				s->discarded_two++;
+		} else {
 			if (s->outs == 1)
 				s->single++;
 			else if (s->outs == 2)
@@ -51,10 +67,38 @@ static inline void ufs_event(struct ufs_counts *s, enum ufs_event event)
 		s->outs = 0;
 		s->discard = false;
 		return;
-	case IO_FAILURE:
+	case UFS_BAD_CMD:
+		s->bad_cmd++;
+		break;
+	case UFS_REJECT:
+		s->rejected++;
+		break;
+	case UFS_TIMEOUT:
+		s->timed_out++;
+		break;
+	case UFS_REQUEUE:
+		s->requeue++;
+		break;
+	case UFS_ATTENTION:
+	case UFS_RESET_OUT:
+		s->attention++;
+		if (event == UFS_RESET_OUT && !s->errors && !s->single &&
+		    !s->paired && !s->outs && s->busy && s->expected == OUT_DONE)
+			s->first_reset++;
+		break;
+	case UFS_STATUS:
+		s->status++;
+		break;
+	case UFS_RESIDUAL:
+		s->residual++;
+		break;
+	case UFS_SPLIT:
+		s->split++;
+		break;
+invalid:
+		s->sequence++;
 		break;
 	}
-invalid:
 	s->errors++;
 	s->busy = false;
 	s->outs = 0;

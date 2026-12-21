@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Execute the reference UFS command sequencing against an in-memory sink. */
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,7 +17,12 @@ static unsigned int calls;
 /* Run the observer's real filter and callbacks with synthetic SCSI metadata. */
 static bool active = true;
 enum { SECURITY_PROTOCOL_IN = 0xa2, SECURITY_PROTOCOL_OUT = 0xb5,
-       SCSI_W_LUN_BASE = 0xc100, DMA_TO_DEVICE = 1, DMA_FROM_DEVICE = 2 };
+       SCSI_W_LUN_BASE = 0xc100, DMA_TO_DEVICE = 1, DMA_FROM_DEVICE = 2,
+       DID_OK = 0, DID_REQUEUE = 0x0d, NO_SENSE = 0, UNIT_ATTENTION = 6 };
+struct scsi_sense_hdr {
+	unsigned char sense_key, asc;
+	bool deferred, valid;
+};
 struct scsi_device {
 	unsigned int lun;
 };
@@ -24,17 +30,33 @@ struct scsi_cmnd {
 	struct scsi_device *device;
 	unsigned int cmd_len, sc_data_direction, result, resid;
 	unsigned char cmnd[4];
+	struct scsi_sense_hdr sense;
 };
 static struct scsi_device device = { .lun = 0xc144 };
+#define host_byte(result) (((result) >> 16) & 0xff)
+#define scsi_status_is_check_condition(result) (((result) & 0xfe) == 2)
+#define scsi_sense_is_deferred(hdr) ((hdr)->deferred)
+static bool scsi_command_normalize_sense(const struct scsi_cmnd *cmd,
+					 struct scsi_sense_hdr *hdr)
+{
+	*hdr = cmd->sense;
+	return hdr->valid;
+}
+
 #define scsi_get_resid(cmd) ((cmd)->resid)
 #define spin_lock_irqsave(lock, flags) ((flags) = 0)
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
+static char summary[512];
+#define pr_notice(...) snprintf(summary, sizeof(summary), __VA_ARGS__)
 #include "observer-ops.h"
 
 /* Include neither the ioctl interface nor a real file descriptor. */
-enum { SG_IO, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV, SCSI_RES_OK, SCSI_RES_RETRY };
+enum { SG_IO, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV };
+enum { GOOD = 0, CHECK_CONDITION = 1 };
 typedef struct {
 	struct scsi_cmnd cmd;
+	unsigned int status, masked_status, driver_status, host_status, sb_len_wr, resid;
+	unsigned char sbp[18];
 } sg_io_hdr_t;
 
 static void set_sg_io_hdr(sg_io_hdr_t *h, int direction, unsigned char len,
@@ -44,6 +66,7 @@ static void set_sg_io_hdr(sg_io_hdr_t *h, int direction, unsigned char len,
 	assert(len == 12 && cdb[1] == 0xec && !cdb[2] && cdb[3] == 1);
 	assert(direction == SG_DXFER_TO_DEV || direction == SG_DXFER_FROM_DEV);
 	assert(cdb[0] == (direction == SG_DXFER_TO_DEV ? 0xb5 : 0xa2));
+	*h = (sg_io_hdr_t){};
 	h->cmd = (struct scsi_cmnd){
 		.device = &device, .cmd_len = len,
 		.sc_data_direction = direction == SG_DXFER_TO_DEV ? DMA_TO_DEVICE : DMA_FROM_DEVICE,
@@ -56,23 +79,32 @@ static int sink(int fd, int op, sg_io_hdr_t *h)
 	assert(fd == -1 && op == SG_IO);
 	calls++;
 	start(NULL, &h->cmd);
-	h->cmd.result = retry ? 2 : 0;
+	if (retry) {
+		/* The kernel sees normalized sense. Supply the corresponding
+		 * fixed-format response to the reference proxy's retry policy.
+		 */
+		retry = false;
+		h->cmd.result = h->status = 2;
+		h->masked_status = CHECK_CONDITION;
+		h->cmd.sense.valid = true;
+		h->sb_len_wr = sizeof(h->sbp);
+		h->sbp[0] = 0x70;
+		h->sbp[2] = h->cmd.sense.sense_key = UNIT_ATTENTION;
+		h->sbp[7] = 10;
+		h->sbp[12] = h->cmd.sense.asc = 0x29;
+	}
 	done(NULL, &h->cmd);
 	return 0;
 }
 
-static int check_sg_io_hdr(sg_io_hdr_t *h, int *remaining)
-{
-	if (!retry)
-		return SCSI_RES_OK;
-	assert(*remaining > 0);
-	retry = false;
-	return SCSI_RES_RETRY;
-}
+static void ignore_log(const char *format, ...) {}
 
 #define ioctl sink
 #define TEMP_FAILURE_RETRY(expr) (expr)
-#define ALOGE(...) ((void)0)
+#define ALOGE ignore_log
+#define ALOGD ignore_log
+#define ALOGW ignore_log
+#define log_buf(...) ((void)0)
 #define watch_progress(...) ((void)0)
 #define acquire_wake_lock(...) 0
 #define release_wake_lock(...) 0
@@ -119,8 +151,27 @@ int main(void)
 	request(0, 1);
 	assert(calls == 3 && counts.single == 2 && counts.paired == 2);
 	assert(counts.errors == 1 && !ufs_incomplete(&counts));
+	assert(counts.attention == 1 && !counts.first_reset);
+	assert(counts.discarded_one == 1 && !counts.discarded_two);
 	request(0, 1);
 	assert(counts.single == 3 && counts.errors == 1);
+
+	/* A first-command attention can precede either request pattern.
+	 * Preserve the suffix without treating either as a clean group.
+	 */
+	for (unsigned int reliable = 0; reliable <= 1; reliable++) {
+		counts = (struct ufs_counts){};
+		retry = true;
+		request(reliable, 1);
+		assert(calls == 3 + reliable && counts.errors == 1);
+		assert(counts.attention == 1 && counts.first_reset == 1);
+		assert(counts.discarded_one == !reliable && counts.discarded_two == reliable);
+		assert(!counts.single && !counts.paired && !ufs_incomplete(&counts));
+		report("before-data", &counts);
+		assert(strstr(summary, "single=0 paired=0 errors=1 incomplete=0 "));
+		assert(strstr(summary, "ua=1 first_reset=1 status=0 "));
+		assert(strstr(summary, reliable ? "suffix1=0 suffix2=1\n" : "suffix1=1 suffix2=0\n"));
+	}
 
 	struct scsi_cmnd cmd = {
 		.device = &device, .cmd_len = 12, .sc_data_direction = DMA_TO_DEVICE,
@@ -137,6 +188,55 @@ int main(void)
 	cmd.cmnd[3] = 2;
 	start(NULL, &cmd);
 	assert(counts.errors == 4 && !counts.single && !counts.paired);
+	assert(counts.rejected == 1 && counts.timed_out == 1);
+	assert(counts.residual == 1 && counts.bad_cmd == 1);
+
+	/* Stale, deferred or invalid sense must never count as attention. */
+	cmd.cmnd[3] = 1;
+	cmd.sense.sense_key = UNIT_ATTENTION;
+	cmd.result = 2;
+	start(NULL, &cmd);
+	done(NULL, &cmd);
+	cmd.sense.valid = true;
+	cmd.sense.deferred = true;
+	start(NULL, &cmd);
+	done(NULL, &cmd);
+	cmd.sense.deferred = false;
+	cmd.result = 0x10002;
+	start(NULL, &cmd);
+	done(NULL, &cmd);
+	cmd.result = 8;
+	start(NULL, &cmd);
+	done(NULL, &cmd);
+	cmd.result = 2;
+	cmd.sense.sense_key = 5;
+	start(NULL, &cmd);
+	done(NULL, &cmd);
+	assert(counts.errors == 9 && counts.status == 5 && counts.residual == 1);
+	assert(!counts.attention && !counts.first_reset);
+
+	/* A different unit attention is not the reset retry condition. */
+	counts = (struct ufs_counts){};
+	cmd.sense.sense_key = UNIT_ATTENTION;
+	cmd.sense.asc = 0x28;
+	start(NULL, &cmd);
+	done(NULL, &cmd);
+	const uint8_t other[] = { 0x72, UNIT_ATTENTION, 0x28, 0 };
+	assert(check_scsi_sense(other, sizeof(other)) == SCSI_RES_ERR);
+	assert(counts.attention == 1 && !counts.first_reset);
+	sg_io_hdr_t check = {
+		.status = 2, .masked_status = CHECK_CONDITION,
+		.sb_len_wr = 4, .sbp = { 0x72, UNIT_ATTENTION, 0x29, 0 },
+	};
+	int remaining = 1;
+	assert(check_sg_io_hdr(&check, &remaining) == SCSI_RES_RETRY && !remaining);
+	assert(check_sg_io_hdr(&check, &remaining) == SCSI_RES_ERR);
+	check = (sg_io_hdr_t){ .host_status = DID_REQUEUE };
+	assert(check_sg_io_hdr(&check, &remaining) == SCSI_RES_RETRY);
+	cmd.result = DID_REQUEUE << 16;
+	start(NULL, &cmd);
+	done(NULL, &cmd);
+	assert(counts.requeue == 1 && counts.errors == 2);
 
 	/* Reject overlaps, unmatched completions, missing OUT, and overflow. */
 	const enum ufs_event bad[][6] = {
@@ -152,6 +252,7 @@ int main(void)
 		for (int j = 0; j < lengths[i]; j++)
 			ufs_event(&counts, bad[i][j]);
 		assert(counts.errors && !counts.single && !counts.paired);
+		assert(counts.errors == counts.sequence);
 	}
 	counts = (struct ufs_counts){};
 	ufs_event(&counts, OUT_START);
@@ -160,6 +261,13 @@ int main(void)
 	assert(ufs_incomplete(&counts));
 	ufs_event(&counts, IN_START);
 	assert(ufs_incomplete(&counts));
-	puts("Trusty UFS command patterns, retries and incomplete groups passed");
+	counts = (struct ufs_counts){};
+	ufs_event(&counts, UFS_SPLIT);
+	assert(counts.errors == 1 && counts.split == 1 && ufs_incomplete(&counts));
+	report("after-data", &counts);
+	assert(strstr(summary, "errors=1 incomplete=1 ") && strstr(summary, "split=1 "));
+	request(0, 1);
+	assert(counts.discarded_one == 1 && !counts.single && !ufs_incomplete(&counts));
+	puts("Trusty UFS command patterns, classified errors, retries and split groups passed");
 	return 0;
 }

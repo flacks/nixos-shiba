@@ -8,6 +8,7 @@
 #include <linux/workqueue.h>
 #include <scsi/scsi.h>
 #include <scsi/scsi_device.h>
+#include <scsi/scsi_eh.h>
 #include <trace/events/scsi.h>
 #include <trace/hooks/blk.h>
 
@@ -19,12 +20,18 @@ static bool active, mounted;
 
 static void report(const char *phase, const struct ufs_counts *s)
 {
-	pr_notice("shiba-ufs %s single=%u paired=%u errors=%u incomplete=%u\n",
-		  phase, s->single, s->paired, s->errors, ufs_incomplete(s));
+	pr_notice("shiba-ufs %s single=%u paired=%u errors=%u incomplete=%u "
+		  "bad=%u rejected=%u timeout=%u requeue=%u ua=%u first_reset=%u status=%u "
+		  "residual=%u sequence=%u split=%u suffix1=%u suffix2=%u\n",
+		  phase, s->single, s->paired, s->errors, ufs_incomplete(s),
+		  s->bad_cmd, s->rejected, s->timed_out, s->requeue, s->attention,
+		  s->first_reset, s->status, s->residual, s->sequence,
+		  s->split, s->discarded_one, s->discarded_two);
 }
 
-static void observe(struct scsi_cmnd *cmd, bool done, bool failed)
+static void observe(struct scsi_cmnd *cmd, enum ufs_stage stage)
 {
+	struct scsi_sense_hdr sense;
 	unsigned long flags;
 	bool out;
 	enum ufs_event event;
@@ -38,15 +45,29 @@ static void observe(struct scsi_cmnd *cmd, bool done, bool failed)
 	if (!out && cmd->cmnd[0] != SECURITY_PROTOCOL_IN)
 		return;
 
-	if (failed || cmd->cmd_len != 12 || cmd->cmnd[1] != 0xec ||
-	    cmd->cmnd[2] != 0 || cmd->cmnd[3] != 1 ||
-	    cmd->sc_data_direction != (out ? DMA_TO_DEVICE : DMA_FROM_DEVICE) ||
-	    (done && (cmd->result || scsi_get_resid(cmd))))
-		event = IO_FAILURE;
-	else if (done)
-		event = out ? OUT_DONE : IN_DONE;
-	else
+	if (stage == UFS_REJECTED)
+		event = UFS_REJECT;
+	else if (stage == UFS_TIMED_OUT)
+		event = UFS_TIMEOUT;
+	else if (cmd->cmd_len != 12 || cmd->cmnd[1] != 0xec ||
+		 cmd->cmnd[2] != 0 || cmd->cmnd[3] != 1 ||
+		 cmd->sc_data_direction != (out ? DMA_TO_DEVICE : DMA_FROM_DEVICE))
+		event = UFS_BAD_CMD;
+	else if (stage == UFS_DISPATCH)
 		event = out ? OUT_START : IN_START;
+	else if (host_byte(cmd->result) == DID_REQUEUE)
+		event = UFS_REQUEUE;
+	else if (cmd->result) {
+		event = UFS_STATUS;
+		if (host_byte(cmd->result) == DID_OK &&
+		    scsi_status_is_check_condition(cmd->result) &&
+		    scsi_command_normalize_sense(cmd, &sense) &&
+		    !scsi_sense_is_deferred(&sense) && sense.sense_key == UNIT_ATTENTION)
+			event = out && sense.asc == 0x29 ? UFS_RESET_OUT : UFS_ATTENTION;
+	} else if (scsi_get_resid(cmd))
+		event = UFS_RESIDUAL;
+	else
+		event = out ? OUT_DONE : IN_DONE;
 
 	spin_lock_irqsave(&count_lock, flags);
 	if (active)
@@ -56,22 +77,22 @@ static void observe(struct scsi_cmnd *cmd, bool done, bool failed)
 
 static void start(void *unused, struct scsi_cmnd *cmd)
 {
-	observe(cmd, false, false);
+	observe(cmd, UFS_DISPATCH);
 }
 
 static void done(void *unused, struct scsi_cmnd *cmd)
 {
-	observe(cmd, true, false);
+	observe(cmd, UFS_COMPLETE);
 }
 
 static void rejected(void *unused, struct scsi_cmnd *cmd, int rc)
 {
-	observe(cmd, false, true);
+	observe(cmd, UFS_REJECTED);
 }
 
 static void timed_out(void *unused, struct scsi_cmnd *cmd)
 {
-	observe(cmd, false, true);
+	observe(cmd, UFS_TIMED_OUT);
 }
 
 static void mount_done(void *unused, struct path *path, struct vfsmount *mnt)
@@ -95,7 +116,7 @@ static void mount_done(void *unused, struct path *path, struct vfsmount *mnt)
 		before = counts;
 		counts = (struct ufs_counts){};
 		if (ufs_incomplete(&before))
-			ufs_event(&counts, IO_FAILURE);
+			ufs_event(&counts, UFS_SPLIT);
 	}
 	spin_unlock_irqrestore(&count_lock, flags);
 	if (first)

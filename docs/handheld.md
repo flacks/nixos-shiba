@@ -1098,11 +1098,14 @@ requests a result after a reliable write. This gives two common patterns.
 | OUT, IN | `single` | Reading the counter or data |
 | OUT, OUT, IN | `paired` | Reliable write followed by the result request |
 
-The host test runs the actual proxy sequencing function and the observer's
-SCSI callbacks. Both one-block and multi-block transfers give the expected
-counts. A failed first OUT followed by a retried read also takes three
-commands. The test verifies that this increments `errors` and leaves
-`paired` unchanged.
+The host test runs the proxy sequencing, sense decoding and retry
+functions and the observer's SCSI callbacks. It supplies synthetic
+normalized sense to the kernel callbacks and the corresponding fixed
+format sense to the proxy. Both one-block and multi-block transfers give
+the expected counts. An initial power-on/reset unit attention caused the
+[reference proxy](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/rpmb.c#280)
+to retry the first OUT. A read then took three commands, a reliable write
+four. Both incremented `errors` and left `single` and `paired` unchanged.
 
 The [observer](../tests/keymint-reference/stock-observer.c) is for a
 temporary Android reference kernel only. For the matching Shiba ACK
@@ -1142,9 +1145,30 @@ at 13.77 seconds.
 The second window shows that the observer could detect paired commands.
 The first is inconclusive. The counter discards the affected sequence
 after an error. The available proxy logs did not establish a retry or
-identify the discarded request. A subsequent observer should distinguish
-initial unit attention, dispatch rejection, residual transfer and
-sequence errors before drawing conclusions about read-only operation.
+identify the discarded request. This boot predates the additional
+counters below.
+
+The revised observer keeps the same acceptance criteria. It reports
+aggregate counts only. Each error event increments exactly one of
+the following counters. A single request can produce several events.
+
+| Counter | Event |
+| --- | --- |
+| `bad` | Unexpected command length, protocol, protocol-specific field or direction |
+| `rejected`, `timeout`, `requeue` | Dispatch rejected, command timed out or host returned `DID_REQUEUE` |
+| `ua` | Current unit attention with CHECK CONDITION and a successful host status |
+| `status` | Other nonzero command result, including deferred or invalid sense |
+| `residual` | Nonzero residual length with an otherwise successful result |
+| `sequence` | Overlap, mismatched completion or invalid OUT count |
+| `split` | An unfinished group at the mount boundary carried into the second window |
+
+`first_reset` is a subset of `ua`. It marks power-on/reset (ASC
+`0x29`) on the first OUT of the window. `suffix1` and `suffix2` count
+discarded groups with one or two successful OUTs after the last error
+and before the next successful IN. For example, a lone `first_reset`
+with `suffix1` matches the retried read in the host test. These counters
+cannot identify the original request or its caller. Never add them to
+the clean totals.
 
 #### Trusty log counters
 
