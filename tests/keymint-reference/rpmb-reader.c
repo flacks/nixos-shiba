@@ -73,9 +73,9 @@ struct fixture {
 	struct rpmb_frame expected;
 	struct shiba_rpmb_reply response;
 	ssize_t sent, received;
-	struct shiba_rpmb_status out, retry, in;
-	ssize_t retry_bytes;
-	unsigned sends, receives;
+	struct shiba_rpmb_status ready[2], out, in;
+	int ready_rc[2];
+	unsigned checks, sends, receives;
 	bool contend;
 	int shutdown_phase;
 	pthread_t shutdown_thread;
@@ -121,20 +121,30 @@ static void contention(struct fixture *f, int phase)
 	}
 }
 
+static int test_ready(void *ctx, struct shiba_rpmb_status *status)
+{
+	struct fixture *f = ctx;
+	unsigned int i = f->checks++;
+
+	assert(i < 2 && !f->sends && !f->receives);
+	assert(!memchr_inv(status, 0, sizeof(*status)));
+	contention(f, i ? RETESTING_READY : TESTING_READY);
+	*status = f->ready[i];
+	return f->ready_rc[i];
+}
+
 static ssize_t send_frame(void *ctx, const struct rpmb_frame *frame,
 			  struct shiba_rpmb_status *status)
 {
 	struct fixture *f = ctx;
-	bool retry = atomic_read(&f->port.phase) == RETRYING;
 
 	assert(!memchr_inv(status, 0, sizeof(*status)));
-	if (retry)
-		assert(f->sends == 1 && !f->receives);
+	assert(f->checks && f->sends == f->receives);
 	f->sends++;
 	assert(!memcmp(frame, &f->expected, 512));
-	contention(f, retry ? RETRYING : SENDING);
-	*status = retry ? f->retry : f->out;
-	return retry ? f->retry_bytes : f->sent;
+	contention(f, SENDING);
+	*status = f->out;
+	return f->sent;
 }
 
 static ssize_t receive_frames(void *ctx, struct rpmb_frame *frames, size_t bytes,
@@ -143,7 +153,7 @@ static ssize_t receive_frames(void *ctx, struct rpmb_frame *frames, size_t bytes
 	struct fixture *f = ctx;
 
 	assert(!memchr_inv(status, 0, sizeof(*status)));
-	assert(f->sends > f->receives && f->sends <= f->receives + 2);
+	assert(f->sends == f->receives + 1);
 	f->receives++;
 	assert(bytes == (f->query.blocks == 2 ? 1024 : 512));
 	assert(!memchr_inv(frames, 0, bytes));
@@ -155,13 +165,14 @@ static ssize_t receive_frames(void *ctx, struct rpmb_frame *frames, size_t bytes
 }
 
 static const struct shiba_rpmb_transport transport = {
+	.test_ready = test_ready,
 	.send = send_frame,
 	.receive = receive_frames,
 };
 
 static void init(struct fixture *f, const struct rpmb_frame *wire)
 {
-	*f = (struct fixture){ .expected = *wire, .sent = 512, .retry_bytes = 512 };
+	*f = (struct fixture){ .expected = *wire, .sent = 512 };
 	atomic_init(&f->drained, false);
 	f->query.operation = be16toh(wire->req_resp);
 	f->query.address = be16toh(wire->addr);
@@ -227,17 +238,17 @@ void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, 
 		f.response.frames[0].result = htobe16(4);
 	}
 	exchange(&f, response_bytes);
-	assert(f.sends == 1 && f.receives == 1 && atomic_read(&f.port.phase) == READY);
+	assert(f.checks == 1 && f.sends == 1 && f.receives == 1);
+	assert(atomic_read(&f.port.phase) == READY);
 	finish(&f);
 	if (miss && be16toh(wire.addr) == UINT16_MAX) {
-		/* Repeat the first discovery probe after a startup attention. */
+		/* Replay the observed TUR sequence before the first discovery probe. */
 		init(&f, &wire);
-		f.out = fixed_reset;
-		f.sent = 0;
+		f.ready[0] = fixed_reset;
 		memset(f.response.frames[0].data, 0, 256);
 		f.response.frames[0].result = htobe16(4);
 		exchange(&f, 512);
-		assert(f.sends == 2 && f.receives == 1);
+		assert(f.checks == 2 && f.sends == 1 && f.receives == 1);
 		finish(&f);
 	}
 }
@@ -284,16 +295,16 @@ static void check_inputs(void)
 	f.query.address = UINT16_MAX;
 	f.query.blocks = 2;
 	exchange(&f, -EINVAL);
-	assert(!f.sends && !f.receives && atomic_read(&f.port.phase) == FIRST);
+	assert(!f.checks && !f.sends && !f.receives && atomic_read(&f.port.phase) == FIRST);
 	f.query.address = UINT16_MAX - 1;
 	no_memory = true;
 	exchange(&f, -ENOMEM);
 	no_memory = false;
-	assert(!f.sends && !f.receives && atomic_read(&f.port.phase) == FIRST);
+	assert(!f.checks && !f.sends && !f.receives && atomic_read(&f.port.phase) == FIRST);
 	f.contend = true;
 	exchange(&f, 1024);
 	exchange(&f, 1024);
-	assert(f.sends == 2 && f.receives == 2);
+	assert(f.checks == 1 && f.sends == 2 && f.receives == 2);
 	finish(&f);
 }
 
@@ -303,6 +314,15 @@ static void retired(struct fixture *f, ssize_t error, unsigned receives)
 	assert(atomic_read(&f->port.phase) == REVOKED);
 	exchange(f, -ENODEV);
 	assert(f->sends == 1 && f->receives == receives);
+	finish(f);
+}
+
+static void refused_before_out(struct fixture *f, unsigned int checks)
+{
+	exchange(f, -EIO);
+	assert(atomic_read(&f->port.phase) == REVOKED);
+	exchange(f, -ENODEV);
+	assert(f->checks == checks && !f->sends && !f->receives);
 	finish(f);
 }
 
@@ -316,32 +336,34 @@ static void check_reset(const struct rpmb_frame *wire)
 	for (int i = 0; i < 2; i++) {
 		init(&f, wire);
 		f.contend = true;
-		f.out = i ? descriptor : fixed_reset;
-		f.sent = 0;
+		f.ready[0] = i ? descriptor : fixed_reset;
 		exchange(&f, f.received);
-		assert(f.sends == 2 && f.receives == 1);
-		/* The same attention on a later command cannot trigger a retry. */
+		assert(f.checks == 2 && f.sends == 1 && f.receives == 1);
+		f.out = fixed_reset;
+		f.sent = 0;
 		exchange(&f, -EIO);
-		assert(f.sends == 3 && f.receives == 1);
+		assert(f.checks == 2 && f.sends == 2 && f.receives == 1);
 		exchange(&f, -ENODEV);
 		finish(&f);
 	}
 
 	init(&f, wire);
-	f.sent = f.retry_bytes = 0;
-	f.out = f.retry = fixed_reset;
-	exchange(&f, -EIO);
-	assert(f.sends == 2 && !f.receives);
-	exchange(&f, -ENODEV);
-	finish(&f);
+	f.ready[0] = f.ready[1] = fixed_reset;
+	refused_before_out(&f, 2);
 
 	init(&f, wire);
-	f.out = fixed_reset;
-	f.sent = 0;
-	f.retry_bytes = 511;
-	exchange(&f, -EIO);
-	assert(f.sends == 2 && !f.receives);
-	finish(&f);
+	f.ready[0] = fixed_reset;
+	f.ready_rc[1] = -ETIMEDOUT;
+	refused_before_out(&f, 2);
+
+	/* Even the first frame cannot be replayed after successful readiness. */
+	const int sent[] = { -EAGAIN, 0, 1, 512 };
+	for (unsigned i = 0; i < sizeof(sent) / sizeof(*sent); i++) {
+		init(&f, wire);
+		f.out = fixed_reset;
+		f.sent = sent[i];
+		retired(&f, -EIO, 0);
+	}
 
 	init(&f, wire);
 	f.in = fixed_reset;
@@ -349,25 +371,23 @@ static void check_reset(const struct rpmb_frame *wire)
 
 #define NO_RETRY(field, value) do { \
 	init(&f, wire); \
-	f.out = fixed_reset; \
-	f.sent = 0; \
+	f.ready[0] = fixed_reset; \
 	f.field = (value); \
-	retired(&f, -EIO, 0); \
+	refused_before_out(&f, 1); \
 } while (0)
-	NO_RETRY(sent, -EAGAIN);
-	NO_RETRY(sent, 1);
-	NO_RETRY(sent, 512);
-	NO_RETRY(out.result, 0);
-	NO_RETRY(out.result, 0x10002);
-	NO_RETRY(out.sense[0], 0x71);
-	NO_RETRY(out.sense[0], 0x73);
-	NO_RETRY(out.sense[2], 7);
-	NO_RETRY(out.sense[7], 5);
-	NO_RETRY(out.sense[12], 0x28);
-	NO_RETRY(out.sense[13], 1);
-	NO_RETRY(out.sense_len, SCSI_SENSE_BUFFERSIZE + 1);
+	NO_RETRY(ready_rc[0], -EAGAIN);
+	NO_RETRY(ready_rc[0], 1);
+	NO_RETRY(ready[0].result, 0);
+	NO_RETRY(ready[0].result, 0x10002);
+	NO_RETRY(ready[0].sense[0], 0x71);
+	NO_RETRY(ready[0].sense[0], 0x73);
+	NO_RETRY(ready[0].sense[2], 7);
+	NO_RETRY(ready[0].sense[7], 5);
+	NO_RETRY(ready[0].sense[12], 0x28);
+	NO_RETRY(ready[0].sense[13], 1);
+	NO_RETRY(ready[0].sense_len, SCSI_SENSE_BUFFERSIZE + 1);
 	for (unsigned len = 0; len < fixed_reset.sense_len; len++)
-		NO_RETRY(out.sense_len, len);
+		NO_RETRY(ready[0].sense_len, len);
 #undef NO_RETRY
 }
 
@@ -390,20 +410,18 @@ static void check_lifetime(const struct rpmb_frame *wire)
 	assert(shiba_rpmb_claim(&f.port, &other) == -ENODEV && !other.port);
 	finish(&f);
 
-	const int phases[] = { SENDING, RETRYING, RECEIVING };
+	const int phases[] = { TESTING_READY, RETESTING_READY, SENDING, RECEIVING };
 	for (unsigned i = 0; i < sizeof(phases) / sizeof(phases[0]); i++) {
 		init(&f, wire);
 		f.shutdown_phase = phases[i];
-		if (phases[i] == RETRYING) {
-			f.out = fixed_reset;
-			f.sent = 0;
-		}
+		f.ready[0] = fixed_reset;
 		exchange(&f, -EIO);
 		assert(!pthread_join(f.shutdown_thread, NULL));
 		assert(atomic_load(&f.drained) && atomic_read(&f.port.phase) == REVOKED);
 		assert(!f.port.ctx && !f.port.owner && !f.port.transport);
 		exchange(&f, -ENODEV);
-		assert(f.sends == (phases[i] == RETRYING ? 2U : 1U));
+		assert(f.checks == (phases[i] == TESTING_READY ? 1U : 2U));
+		assert(f.sends == (phases[i] == SENDING || phases[i] == RECEIVING));
 		assert(f.receives == (phases[i] == RECEIVING));
 		assert(shiba_rpmb_claim(&f.port, &other) == -ENODEV && !other.port);
 		finish(&f);
@@ -469,7 +487,7 @@ int main(void)
 	check_reset(&counter);
 	check_reset(&pair);
 	check_lifetime(&pair);
-	puts("Shiba RPMB startup attention, single owner and reset during OUT, retry and IN passed");
+	puts("Shiba RPMB readiness, no OUT retry, single owner and reset in all four phases passed");
 	check_faults(&counter);
 	check_faults(&read);
 	check_faults(&pair);
@@ -483,10 +501,10 @@ int main(void)
 	finish(&f);
 
 	init(&f, &read);
-	const struct shiba_rpmb_transport incomplete = { .send = send_frame };
+	const struct shiba_rpmb_transport incomplete = { .send = send_frame, .receive = receive_frames };
 	f.port.transport = &incomplete;
 	exchange(&f, -ENODEV);
-	assert(!f.sends && !f.receives);
+	assert(!f.checks && !f.sends && !f.receives);
 	finish(&f);
 	puts("Shiba RPMB reader passed operation, bounds, contention, completion and reply checks");
 	return 0;

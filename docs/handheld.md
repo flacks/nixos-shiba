@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`f8358128f1507d825210f8722235064527cbb2de`. Verify the v4, maintenance,
+`253db8ce1e22158686dcd08cee83bc22b85ffdd1`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -1412,12 +1412,15 @@ intact address failure with an empty data field. A transport error
 cannot produce that result. A failed transfer or inconsistent reply
 retires the port and leaves the caller's entire output zeroed.
 
-The one retry in the model covers a [startup notice](#reset-on-the-first-command).
-Only the first OUT can qualify. The transport must report zero bytes
-transferred, exactly CHECK CONDITION and complete current SCSI sense
-(fixed `0x70` or descriptor `0x72`) with UNIT ATTENTION, ASC `0x29`
-and ASCQ `0x00`. The reader resends the same frame once. A second notice,
-missing qualifier, partial transfer or timeout ends the exchange.
+The first valid query on a fresh port must pass a
+[no-data readiness check](#no-data-readiness-test) before sending a frame.
+One clean result suffices. The only retry is a second readiness check
+after exactly CHECK CONDITION and complete current SCSI sense (fixed
+`0x70` or descriptor `0x72`) with UNIT ATTENTION, ASC `0x29` and
+ASCQ `0x00`. A second notice, missing qualifier or transport error
+retires the port before any frame leaves. Later queries on the same
+port reuse readiness. The reader never retries an OUT, even if the
+transport reports zero bytes sent.
 
 A controller reset has a separate path. `shiba_rpmb_revoke()` stops
 admission without taking the transfer mutex. A callback already admitted
@@ -1430,14 +1433,13 @@ The [memory fixture](../tests/keymint-reference/rpmb-reader.c) runs
 the kernel source with host locks and a synthetic transport. With
 `--kernel`, the separate AOSP startup test also compares the reader's
 outgoing frame with all 512 bytes supplied by the pinned client.
-The tests use the kernel's SCSI sense normalizer, repeat the first
-capacity probe with startup attention and race teardown against the
-first OUT, retry and IN. The synthetic replies stay in the fixture.
+The tests use the kernel's SCSI sense normalizer and replay the
+observed startup sequence before the first capacity probe. Two
+readiness checks lead to one OUT and one IN. Teardown races with
+each of those four callbacks. The synthetic replies stay in the fixture.
 Trusty must authenticate real replies. Ownership covers only this
 shared port. No controller reset hook or device-wide exclusion exists
 yet. The phone's response fields on a capacity miss remain unknown.
-The [observed startup notice](#checking-the-startup-retry-conditions)
-does not meet the retry conditions.
 
 The handheld kernel's `ufshcd_transfer_rsp_status()` propagates
 a nonzero residual unless the response indicates overflow. Its
@@ -1639,9 +1641,8 @@ means the zero-code check failed). Neither transfer flag was set,
 and the residual field was zero. This result cannot establish that
 zero bytes were sent. The actual UFS code was not logged. The
 fixture reproduces this combination of flags with a synthetic nonzero
-code. The reader rejects a startup notice with a reported 512-byte
-transfer. Keep that refusal in place. A separate no-data readiness
-test would avoid resending a request with an uncertain outcome.
+code. The reader rejects a startup notice on an OUT for every
+reported transfer length.
 
 #### No-data readiness test
 
@@ -1705,10 +1706,9 @@ ordinary reconnect image. The slot flags and both readbacks of all
 
 This establishes that the readiness check can receive the startup
 notice on this handset. It does not establish that a subsequent
-SECURITY PROTOCOL request will succeed. Keep the queue guard in
-place. The next transport test should require a successful readiness
-check before the first simulated read and revoke that state on reset.
-An ambiguous OUT still ends the exchange.
+SECURITY PROTOCOL request will succeed. The separate memory fixture
+tests the ordering before a simulated read. The USB boot has no
+frame transport and keeps the queue guard in place.
 
 #### UFS response sizes
 
