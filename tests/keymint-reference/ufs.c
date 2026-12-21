@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Execute the reference UFS command sequencing against an in-memory sink. */
 #include <assert.h>
+#include <endian.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -18,9 +19,11 @@ static unsigned int calls;
 static bool active = true;
 enum { SECURITY_PROTOCOL_IN = 0xa2, SECURITY_PROTOCOL_OUT = 0xb5,
        SCSI_W_LUN_BASE = 0xc100, DMA_TO_DEVICE = 1, DMA_FROM_DEVICE = 2,
-       DID_OK = 0, DID_REQUEUE = 0x0d, NO_SENSE = 0, UNIT_ATTENTION = 6 };
+       DID_OK = 0, DID_REQUEUE = 0x0d, NO_SENSE = 0, UNIT_ATTENTION = 6,
+       SAM_STAT_CHECK_CONDITION = 2, UPIU_TRANSACTION_RESPONSE = 0x21,
+       MASK_RSP_UPIU_RESULT = 0xffff, MASK_RSP_UPIU_DATA_SEG_LEN = 0xffff, UFS_SENSE_SIZE = 18 };
 struct scsi_sense_hdr {
-	unsigned char sense_key, asc;
+	unsigned char sense_key, asc, ascq, response_code;
 	bool deferred, valid;
 };
 struct scsi_device {
@@ -30,8 +33,24 @@ struct scsi_cmnd {
 	struct scsi_device *device;
 	unsigned int cmd_len, sc_data_direction, result, resid, bytes;
 	unsigned char cmnd[12];
+	unsigned char *sense_buffer;
 	struct scsi_sense_hdr sense;
 };
+struct ufs_hba;
+struct utp_upiu_rsp {
+	struct { uint32_t dword_0, dword_1, dword_2; } header;
+	struct { uint32_t residual_transfer_count; uint16_t sense_data_len; } sr;
+};
+struct ufshcd_lrb {
+	struct scsi_cmnd *cmd;
+	struct utp_upiu_rsp *ucd_rsp_ptr;
+	int task_tag;
+	uint8_t lun;
+};
+static struct scsi_cmnd *first_out;
+static struct ufs_response pending;
+#define be32_to_cpu(x) be32toh(x)
+#define be16_to_cpu(x) be16toh(x)
 static struct scsi_device device = { .lun = 0xc144 };
 #define host_byte(result) (((result) >> 16) & 0xff)
 #define scsi_status_is_check_condition(result) (((result) & 0xfe) == 2)
@@ -54,6 +73,104 @@ static char summary[512];
 	assert(n > 0 && (size_t)n < sizeof(summary) - used); \
 } while (0)
 #include "observer-ops.h"
+
+static struct utp_upiu_rsp response(unsigned int len, unsigned int resid)
+{
+	return (struct utp_upiu_rsp){
+		.header = { htobe32(0x2120c407), htobe32(2), htobe32(len + 2) },
+		.sr = { htobe32(resid), htobe16(len) },
+	};
+}
+
+static void complete_response(struct scsi_cmnd *cmd, struct utp_upiu_rsp rsp)
+{
+	struct ufshcd_lrb lrb = { .cmd = cmd, .ucd_rsp_ptr = &rsp, .task_tag = 7, .lun = 0xc4 };
+
+	ufs_complete(NULL, NULL, &lrb);
+}
+
+static void first_response(struct scsi_cmnd *cmd, struct utp_upiu_rsp rsp)
+{
+	counts = (struct ufs_counts){};
+	start(NULL, cmd);
+	complete_response(cmd, rsp);
+	done(NULL, cmd);
+	assert(counts.first_reset == 1 && !first_out);
+}
+
+static void reset_controls(void)
+{
+	unsigned char sense[18] = { 0x70, 0, UNIT_ATTENTION, [7] = 10, [12] = 0x29 };
+	struct scsi_cmnd cmd = {
+		.device = &device, .cmd_len = 12, .sc_data_direction = DMA_TO_DEVICE,
+		.cmnd = { 0xb5, 0xec, 0, 1 }, .bytes = 512, .result = 2,
+		.sense_buffer = sense,
+		.sense = { .valid = true, .response_code = 0x70,
+			   .sense_key = UNIT_ATTENTION, .asc = 0x29 },
+	};
+	struct scsi_cmnd other = cmd;
+	struct utp_upiu_rsp rsp = response(18, 0);
+
+	rsp.header.dword_0 = htobe32(0x2100c407);
+	first_response(&cmd, rsp);
+	assert(counts.reset.matched && counts.reset.zero && !counts.reset.full);
+	assert(!counts.reset.underflow && !counts.reset.overflow && counts.reset_q0);
+	start(NULL, &cmd);
+	complete_response(&cmd, response(18, 512));
+	done(NULL, &cmd);
+	assert(counts.attention == 2 && counts.first_reset == 1 && counts.reset.zero);
+
+	first_response(&cmd, response(18, 256));
+	assert(counts.reset.matched && !counts.reset.zero && !counts.reset.full);
+	rsp.header.dword_0 = htobe32(0x2140c407);
+	first_response(&cmd, rsp);
+	assert(counts.reset.overflow && !counts.reset.underflow);
+	for (unsigned int len = 0; len <= 19; len++) {
+		first_response(&cmd, response(len, 512));
+		assert(counts.reset_sense == (len == 18) && counts.reset_q0 == (len == 18));
+	}
+	rsp = response(18, 512);
+	rsp.header.dword_2 = htobe32(19);
+	first_response(&cmd, rsp);
+	assert(counts.reset.matched && !counts.reset_sense && !counts.reset_q0);
+	cmd.sense.ascq = 1;
+	cmd.result = 0x08000002;
+	cmd.bytes = 1024;
+	first_response(&cmd, response(18, 1024));
+	assert(counts.reset_sense && !counts.reset_q0 && !counts.reset_status);
+	assert(!counts.reset_one && counts.reset.full);
+	cmd = other;
+	cmd.sense.response_code = 0x72;
+	sense[7] = 0;
+	first_response(&cmd, response(8, 512));
+	assert(counts.reset_sense && counts.reset_q0);
+	first_response(&cmd, response(7, 512));
+	assert(!counts.reset_sense && !counts.reset_q0);
+
+	/* Neither a stale response nor a different task can supply evidence. */
+	const uint32_t bad[] = { 0x2120c408, 0x2120c507, 0x2220c407 };
+	for (unsigned int i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+		rsp = response(8, 512);
+		rsp.header.dword_0 = htobe32(bad[i]);
+		first_response(&cmd, rsp);
+		assert(!counts.reset.matched && !counts.reset.full && !counts.reset_q0);
+	}
+	rsp = response(8, 512);
+	rsp.header.dword_1 = 0;
+	first_response(&cmd, rsp);
+	assert(!counts.reset.matched);
+	counts = (struct ufs_counts){};
+	start(NULL, &cmd);
+	complete_response(&other, response(8, 512));
+	done(NULL, &cmd);
+	assert(counts.first_reset && !counts.reset.matched && !counts.reset.zero);
+	counts = (struct ufs_counts){};
+	start(NULL, &cmd);
+	complete_response(&cmd, response(8, 512));
+	complete_response(&cmd, response(8, 0));
+	done(NULL, &cmd);
+	assert(counts.first_reset && !counts.reset.matched);
+}
 
 /* Include neither the ioctl interface nor a real file descriptor. */
 enum { SG_IO, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV };
@@ -123,6 +240,9 @@ static int sink(int fd, int op, sg_io_hdr_t *h)
 		h->sbp[2] = h->cmd.sense.sense_key = UNIT_ATTENTION;
 		h->sbp[7] = 10;
 		h->sbp[12] = h->cmd.sense.asc = 0x29;
+		h->cmd.sense.response_code = 0x70;
+		h->cmd.sense_buffer = h->sbp;
+		complete_response(&h->cmd, response(h->sb_len_wr, h->cmd.bytes));
 	}
 	done(NULL, &h->cmd);
 	return 0;
@@ -237,9 +357,12 @@ int main(void)
 		assert(strstr(summary, reliable ? "d=1/0/0\n" : "d=0/1/0\n"));
 		assert(strstr(summary, "single=0 paired=0 errors=1 incomplete=0\n"));
 		assert(strstr(summary, "ua=1 first_reset=1 "));
+		assert(strstr(summary, "reset status=1 sense=1 q0=1 one=1\n"));
+		assert(strstr(summary, "upiu=1 under=1 over=0 full=1 zero=0\n"));
 		assert(strstr(summary, reliable ? "suffix1=0 suffix2=1\n" : "suffix1=1 suffix2=0\n"));
 	}
 
+	reset_controls();
 	struct scsi_cmnd cmd = {
 		.device = &device, .cmd_len = 12, .sc_data_direction = DMA_TO_DEVICE,
 		.cmnd = { 0xb5, 0xec, 0, 1 },

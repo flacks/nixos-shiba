@@ -17,12 +17,19 @@ struct ufs_sizes {
 	unsigned int one, two, larger;
 };
 
+struct ufs_response {
+	unsigned int sense_len;
+	bool matched, underflow, overflow, full, zero;
+};
+
 struct ufs_counts {
 	unsigned int single, paired, errors;
 	struct ufs_sizes singles, pairs, suffixes;
 	unsigned int bad_cmd, rejected, timed_out, requeue, attention, first_reset;
 	unsigned int status, residual, sequence, split;
 	unsigned int discarded_one, discarded_two;
+	struct ufs_response reset;
+	bool reset_status, reset_sense, reset_q0, reset_one;
 	unsigned int outs;
 	enum ufs_event expected;
 	bool busy, discard;

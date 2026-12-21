@@ -4,6 +4,8 @@
 #include <endian.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,8 +17,20 @@ typedef uint16_t u16, __be16;
 typedef uint32_t __be32;
 #define cpu_to_be16(x) htobe16(x)
 #define be16_to_cpu(x) be16toh(x)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+typedef atomic_int atomic_t;
+#define atomic_set(a, v) atomic_init(a, v)
+#define atomic_read(a) atomic_load(a)
+#define atomic_xchg(a, v) atomic_exchange(a, v)
+static int atomic_cmpxchg(atomic_t *p, int old, int value)
+{
+	atomic_compare_exchange_strong(p, &old, value);
+	return old;
+}
+
 struct mutex { pthread_mutex_t native; };
 #define mutex_init(m) assert(!pthread_mutex_init(&(m)->native, NULL))
+#define mutex_lock(m) assert(!pthread_mutex_lock(&(m)->native))
 #define mutex_trylock(m) (!pthread_mutex_trylock(&(m)->native))
 #define mutex_unlock(m) assert(!pthread_mutex_unlock(&(m)->native))
 
@@ -53,58 +67,90 @@ static const void *memchr_inv(const void *data, u8 value, size_t n)
 #include "shiba-rpmb-read.c"
 
 struct fixture {
+	struct shiba_rpmb_port port;
 	struct shiba_rpmb_reader reader;
 	struct shiba_rpmb_query query;
 	struct rpmb_frame expected;
 	struct shiba_rpmb_reply response;
 	ssize_t sent, received;
+	struct shiba_rpmb_status out, retry, in;
+	ssize_t retry_bytes;
 	unsigned sends, receives;
 	bool contend;
+	int shutdown_phase;
+	pthread_t shutdown_thread;
+	atomic_bool drained;
 };
 
 static void *compete(void *arg)
 {
 	struct fixture *f = arg;
 	struct shiba_rpmb_reply reply;
+	struct shiba_rpmb_reader other = {};
 
+	assert(shiba_rpmb_claim(&f->port, &other) == -EBUSY && !other.port);
 	memset(&reply, 0xaa, sizeof(reply));
 	assert(shiba_rpmb_read(&f->reader, &f->query, &reply) == -EBUSY);
 	assert(!memchr_inv(&reply, 0, sizeof(reply)));
 	return NULL;
 }
 
-static void contention(struct fixture *f)
+static void *shutdown_port(void *arg)
+{
+	struct fixture *f = arg;
+
+	shiba_rpmb_shutdown(&f->port);
+	atomic_store(&f->drained, true);
+	return NULL;
+}
+
+static void contention(struct fixture *f, int phase)
 {
 	pthread_t other;
 
+	assert(atomic_read(&f->port.phase) == phase);
 	if (f->contend) {
 		assert(!pthread_create(&other, NULL, compete, f));
 		assert(!pthread_join(other, NULL));
 	}
+	if (f->shutdown_phase == phase) {
+		assert(!pthread_create(&f->shutdown_thread, NULL, shutdown_port, f));
+		while (atomic_read(&f->port.phase) != REVOKED)
+			sched_yield();
+		assert(!atomic_load(&f->drained) && f->port.ctx == f);
+	}
 }
 
-static ssize_t send_frame(void *ctx, const struct rpmb_frame *frame)
+static ssize_t send_frame(void *ctx, const struct rpmb_frame *frame,
+			  struct shiba_rpmb_status *status)
 {
 	struct fixture *f = ctx;
+	bool retry = atomic_read(&f->port.phase) == RETRYING;
 
-	assert(f->sends == f->receives);
+	assert(!memchr_inv(status, 0, sizeof(*status)));
+	if (retry)
+		assert(f->sends == 1 && !f->receives);
 	f->sends++;
 	assert(!memcmp(frame, &f->expected, 512));
-	contention(f);
-	return f->sent;
+	contention(f, retry ? RETRYING : SENDING);
+	*status = retry ? f->retry : f->out;
+	return retry ? f->retry_bytes : f->sent;
 }
 
-static ssize_t receive_frames(void *ctx, struct rpmb_frame *frames, size_t bytes)
+static ssize_t receive_frames(void *ctx, struct rpmb_frame *frames, size_t bytes,
+			      struct shiba_rpmb_status *status)
 {
 	struct fixture *f = ctx;
 
-	assert(f->sends == f->receives + 1);
+	assert(!memchr_inv(status, 0, sizeof(*status)));
+	assert(f->sends > f->receives && f->sends <= f->receives + 2);
 	f->receives++;
 	assert(bytes == (f->query.blocks == 2 ? 1024 : 512));
 	assert(!memchr_inv(frames, 0, bytes));
 	/* Fill the private staging buffer even on error to test containment. */
 	memcpy(frames, &f->response, bytes);
-	contention(f);
+	contention(f, RECEIVING);
+	*status = f->in;
 	return f->received;
 }
 
@@ -115,7 +161,8 @@ static const struct shiba_rpmb_transport transport = {
 
 static void init(struct fixture *f, const struct rpmb_frame *wire)
 {
-	*f = (struct fixture){ .expected = *wire, .sent = 512 };
+	*f = (struct fixture){ .expected = *wire, .sent = 512, .retry_bytes = 512 };
+	atomic_init(&f->drained, false);
 	f->query.operation = be16toh(wire->req_resp);
 	f->query.address = be16toh(wire->addr);
 	f->query.blocks = be16toh(wire->block_count);
@@ -134,13 +181,15 @@ static void init(struct fixture *f, const struct rpmb_frame *wire)
 			r->write_counter = htobe32(17);
 	}
 	memset(f->response.frames[f->received / 512 - 1].key_mac, 0x55, 32);
-	shiba_rpmb_reader_init(&f->reader, &transport, f);
+	shiba_rpmb_port_init(&f->port, &transport, f);
+	assert(!shiba_rpmb_claim(&f->port, &f->reader));
 }
 
 static void finish(struct fixture *f)
 {
 	assert(!allocated);
-	assert(!pthread_mutex_destroy(&f->reader.lock.native));
+	shiba_rpmb_shutdown(&f->port);
+	assert(!pthread_mutex_destroy(&f->port.lock.native));
 }
 
 static void exchange(struct fixture *f, ssize_t expected)
@@ -155,6 +204,11 @@ static void exchange(struct fixture *f, ssize_t expected)
 		assert(!memchr_inv(&reply, 0, sizeof(reply)));
 	assert(!allocated);
 }
+
+static const struct shiba_rpmb_status fixed_reset = {
+	.result = 2, .sense_len = 18,
+	.sense = { 0x70, [2] = 6, [7] = 10, [12] = 0x29 },
+};
 
 /* The AOSP client supplies an independent, complete reference request.
  * No bytes from the fixture are used as the client's authenticated data.
@@ -173,8 +227,19 @@ void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, 
 		f.response.frames[0].result = htobe16(4);
 	}
 	exchange(&f, response_bytes);
-	assert(f.sends == 1 && f.receives == 1 && !f.reader.failed);
+	assert(f.sends == 1 && f.receives == 1 && atomic_read(&f.port.phase) == READY);
 	finish(&f);
+	if (miss && be16toh(wire.addr) == UINT16_MAX) {
+		/* Repeat the first discovery probe after a startup attention. */
+		init(&f, &wire);
+		f.out = fixed_reset;
+		f.sent = 0;
+		memset(f.response.frames[0].data, 0, 256);
+		f.response.frames[0].result = htobe16(4);
+		exchange(&f, 512);
+		assert(f.sends == 2 && f.receives == 1);
+		finish(&f);
+	}
 }
 
 #ifdef READER_TEST
@@ -219,12 +284,12 @@ static void check_inputs(void)
 	f.query.address = UINT16_MAX;
 	f.query.blocks = 2;
 	exchange(&f, -EINVAL);
-	assert(!f.sends && !f.receives && !f.reader.failed);
+	assert(!f.sends && !f.receives && atomic_read(&f.port.phase) == FIRST);
 	f.query.address = UINT16_MAX - 1;
 	no_memory = true;
 	exchange(&f, -ENOMEM);
 	no_memory = false;
-	assert(!f.sends && !f.receives && !f.reader.failed);
+	assert(!f.sends && !f.receives && atomic_read(&f.port.phase) == FIRST);
 	f.contend = true;
 	exchange(&f, 1024);
 	exchange(&f, 1024);
@@ -235,10 +300,114 @@ static void check_inputs(void)
 static void retired(struct fixture *f, ssize_t error, unsigned receives)
 {
 	exchange(f, error);
-	assert(f->reader.failed);
+	assert(atomic_read(&f->port.phase) == REVOKED);
 	exchange(f, -ENODEV);
 	assert(f->sends == 1 && f->receives == receives);
 	finish(f);
+}
+
+static void check_reset(const struct rpmb_frame *wire)
+{
+	const struct shiba_rpmb_status descriptor = {
+		.result = 2, .sense_len = 8, .sense = { 0x72, 6, 0x29, 0 },
+	};
+	struct fixture f;
+
+	for (int i = 0; i < 2; i++) {
+		init(&f, wire);
+		f.contend = true;
+		f.out = i ? descriptor : fixed_reset;
+		f.sent = 0;
+		exchange(&f, f.received);
+		assert(f.sends == 2 && f.receives == 1);
+		/* The same attention on a later command cannot trigger a retry. */
+		exchange(&f, -EIO);
+		assert(f.sends == 3 && f.receives == 1);
+		exchange(&f, -ENODEV);
+		finish(&f);
+	}
+
+	init(&f, wire);
+	f.sent = f.retry_bytes = 0;
+	f.out = f.retry = fixed_reset;
+	exchange(&f, -EIO);
+	assert(f.sends == 2 && !f.receives);
+	exchange(&f, -ENODEV);
+	finish(&f);
+
+	init(&f, wire);
+	f.out = fixed_reset;
+	f.sent = 0;
+	f.retry_bytes = 511;
+	exchange(&f, -EIO);
+	assert(f.sends == 2 && !f.receives);
+	finish(&f);
+
+	init(&f, wire);
+	f.in = fixed_reset;
+	retired(&f, -EIO, 1);
+
+#define NO_RETRY(field, value) do { \
+	init(&f, wire); \
+	f.out = fixed_reset; \
+	f.sent = 0; \
+	f.field = (value); \
+	retired(&f, -EIO, 0); \
+} while (0)
+	NO_RETRY(sent, -EAGAIN);
+	NO_RETRY(sent, 1);
+	NO_RETRY(sent, 512);
+	NO_RETRY(out.result, 0);
+	NO_RETRY(out.result, 0x10002);
+	NO_RETRY(out.sense[0], 0x71);
+	NO_RETRY(out.sense[0], 0x73);
+	NO_RETRY(out.sense[2], 7);
+	NO_RETRY(out.sense[7], 5);
+	NO_RETRY(out.sense[12], 0x28);
+	NO_RETRY(out.sense[13], 1);
+	NO_RETRY(out.sense_len, SCSI_SENSE_BUFFERSIZE + 1);
+	for (unsigned len = 0; len < fixed_reset.sense_len; len++)
+		NO_RETRY(out.sense_len, len);
+#undef NO_RETRY
+}
+
+static void check_lifetime(const struct rpmb_frame *wire)
+{
+	struct shiba_rpmb_reader other = {};
+	struct shiba_rpmb_reply reply;
+	struct fixture f;
+
+	init(&f, wire);
+	assert(shiba_rpmb_claim(&f.port, &other) == -EBUSY && !other.port);
+	/* A copied handle isn't the owner, even while the port is idle. */
+	struct shiba_rpmb_reader copy = f.reader;
+	memset(&reply, 0xaa, sizeof(reply));
+	assert(shiba_rpmb_read(&copy, &f.query, &reply) == -ENODEV);
+	assert(!memchr_inv(&reply, 0, sizeof(reply)));
+	shiba_rpmb_revoke(&f.port);
+	exchange(&f, -ENODEV);
+	assert(!f.sends && !f.receives);
+	assert(shiba_rpmb_claim(&f.port, &other) == -ENODEV && !other.port);
+	finish(&f);
+
+	const int phases[] = { SENDING, RETRYING, RECEIVING };
+	for (unsigned i = 0; i < sizeof(phases) / sizeof(phases[0]); i++) {
+		init(&f, wire);
+		f.shutdown_phase = phases[i];
+		if (phases[i] == RETRYING) {
+			f.out = fixed_reset;
+			f.sent = 0;
+		}
+		exchange(&f, -EIO);
+		assert(!pthread_join(f.shutdown_thread, NULL));
+		assert(atomic_load(&f.drained) && atomic_read(&f.port.phase) == REVOKED);
+		assert(!f.port.ctx && !f.port.owner && !f.port.transport);
+		exchange(&f, -ENODEV);
+		assert(f.sends == (phases[i] == RETRYING ? 2U : 1U));
+		assert(f.receives == (phases[i] == RECEIVING));
+		assert(shiba_rpmb_claim(&f.port, &other) == -ENODEV && !other.port);
+		finish(&f);
+	}
 }
 
 static void check_faults(const struct rpmb_frame *wire)
@@ -297,6 +466,10 @@ int main(void)
 	struct fixture f;
 
 	check_inputs();
+	check_reset(&counter);
+	check_reset(&pair);
+	check_lifetime(&pair);
+	puts("Shiba RPMB startup attention, single owner and reset during OUT, retry and IN passed");
 	check_faults(&counter);
 	check_faults(&read);
 	check_faults(&pair);
@@ -304,14 +477,14 @@ int main(void)
 	memset(f.response.frames[0].data, 0, 256);
 	f.response.frames[0].result = htobe16(4);
 	exchange(&f, 512);
-	assert(!f.reader.failed);
+	assert(atomic_read(&f.port.phase) == READY);
 	f.response.frames[0].result = 0;
 	exchange(&f, 512);
 	finish(&f);
 
 	init(&f, &read);
 	const struct shiba_rpmb_transport incomplete = { .send = send_frame };
-	f.reader.transport = &incomplete;
+	f.port.transport = &incomplete;
 	exchange(&f, -ENODEV);
 	assert(!f.sends && !f.receives);
 	finish(&f);

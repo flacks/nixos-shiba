@@ -10,13 +10,17 @@
 #include <scsi/scsi.h>
 #include <scsi/scsi_device.h>
 #include <scsi/scsi_eh.h>
+#include <ufs/ufshcd.h>
 #include <trace/events/scsi.h>
 #include <trace/hooks/blk.h>
+#include <trace/hooks/ufshcd.h>
 
 #include "ufs-pattern.h"
 
 static DEFINE_SPINLOCK(count_lock);
 static struct ufs_counts counts;
+static struct scsi_cmnd *first_out;
+static struct ufs_response pending;
 static struct shiba_open_counts opens;
 static bool active, mounted;
 
@@ -47,14 +51,14 @@ void shiba_proxy_end(enum shiba_backing id, int rc)
 
 static void report_opens(const char *phase, const struct shiba_open_counts *s)
 {
-#define RESULTS(id) s->file[id].ok, s->file[id].absent, s->file[id].other
 	pr_notice("shiba-ss %s first=%u pending=%u overlap=%u\n",
 		  phase, s->first, s->pending, s->overlap);
-	pr_notice("shiba-ss %s data=%u/%u/%u alt=%u/%u/%u\n",
-		  phase, RESULTS(SS_DATA), RESULTS(SS_ALT));
-	pr_notice("shiba-ss %s persist=%u/%u/%u nsp=%u/%u/%u\n",
-		  phase, RESULTS(SS_PERSIST), RESULTS(SS_NSP));
-#undef RESULTS
+	pr_notice("shiba-ss %s data=%u/%u/%u alt=%u/%u/%u\n", phase,
+		  s->file[SS_DATA].ok, s->file[SS_DATA].absent, s->file[SS_DATA].other,
+		  s->file[SS_ALT].ok, s->file[SS_ALT].absent, s->file[SS_ALT].other);
+	pr_notice("shiba-ss %s persist=%u/%u/%u nsp=%u/%u/%u\n", phase,
+		  s->file[SS_PERSIST].ok, s->file[SS_PERSIST].absent, s->file[SS_PERSIST].other,
+		  s->file[SS_NSP].ok, s->file[SS_NSP].absent, s->file[SS_NSP].other);
 }
 
 static void report(const char *phase, const struct ufs_counts *s)
@@ -67,6 +71,14 @@ static void report(const char *phase, const struct ufs_counts *s)
 	pr_notice("shiba-ufs %s single=%u paired=%u errors=%u incomplete=%u\n",
 		  phase, s->single, s->paired, s->errors, ufs_incomplete(s));
 	if (s->errors) {
+		if (s->first_reset) {
+			pr_notice("shiba-ufs %s reset status=%u sense=%u q0=%u one=%u\n",
+				  phase, s->reset_status, s->reset_sense, s->reset_q0,
+				  s->reset_one);
+			pr_notice("shiba-ufs %s upiu=%u under=%u over=%u full=%u zero=%u\n",
+				  phase, s->reset.matched, s->reset.underflow, s->reset.overflow,
+				  s->reset.full, s->reset.zero);
+		}
 		pr_notice("shiba-ufs %s ua=%u first_reset=%u suffix1=%u suffix2=%u\n",
 			  phase, s->attention, s->first_reset, s->discarded_one,
 			  s->discarded_two);
@@ -77,9 +89,49 @@ static void report(const char *phase, const struct ufs_counts *s)
 	}
 }
 
+/*
+ * At SCSI dispatch completion this Android tree has not set sense_len
+ * and its UFS driver does not propagate the residual count. Sample only
+ * response metadata before the driver releases the local reference block.
+ */
+static void ufs_complete(void *unused, struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
+{
+	const struct utp_upiu_rsp *rsp = lrbp->ucd_rsp_ptr;
+	unsigned int dw0, segment, len, bytes, resid;
+	unsigned long flags;
+
+	if (lrbp->lun != 0xc4 || !lrbp->cmd || !rsp)
+		return;
+	spin_lock_irqsave(&count_lock, flags);
+	if (!active || first_out != lrbp->cmd)
+		goto out;
+	if (pending.matched) {
+		first_out = NULL;
+		goto out;
+	}
+	dw0 = be32_to_cpu(rsp->header.dword_0);
+	if (dw0 >> 24 != UPIU_TRANSACTION_RESPONSE ||
+	    ((dw0 >> 8) & 0xff) != lrbp->lun || (int)(dw0 & 0xff) != lrbp->task_tag ||
+	    (be32_to_cpu(rsp->header.dword_1) & MASK_RSP_UPIU_RESULT) != SAM_STAT_CHECK_CONDITION)
+		goto out;
+
+	bytes = scsi_bufflen(lrbp->cmd);
+	resid = be32_to_cpu(rsp->sr.residual_transfer_count);
+	segment = be32_to_cpu(rsp->header.dword_2) & MASK_RSP_UPIU_DATA_SEG_LEN;
+	len = be16_to_cpu(rsp->sr.sense_data_len);
+	pending.matched = true;
+	pending.underflow = dw0 & (0x20U << 16);
+	pending.overflow = dw0 & (0x40U << 16);
+	pending.full = bytes && bytes == resid;
+	pending.zero = !resid;
+	pending.sense_len = len <= UFS_SENSE_SIZE && segment == len + 2 ? len : 0;
+out:
+	spin_unlock_irqrestore(&count_lock, flags);
+}
+
 static void observe(struct scsi_cmnd *cmd, enum ufs_stage stage)
 {
-	struct scsi_sense_hdr sense;
+	struct scsi_sense_hdr sense = {};
 	unsigned long flags;
 	bool out;
 	enum ufs_event event;
@@ -118,8 +170,29 @@ static void observe(struct scsi_cmnd *cmd, enum ufs_stage stage)
 		event = out ? OUT_DONE : IN_DONE;
 
 	spin_lock_irqsave(&count_lock, flags);
-	if (active)
+	if (active) {
+		unsigned int prior = counts.first_reset;
+
 		ufs_event(&counts, event, event == IN_DONE ? scsi_bufflen(cmd) : 0);
+		if (counts.first_reset != prior && first_out == cmd) {
+			unsigned int len = pending.sense_len;
+
+			counts.reset = pending;
+			counts.reset_status = cmd->result == SAM_STAT_CHECK_CONDITION;
+			counts.reset_sense = cmd->sense_buffer && len >= 8 &&
+				cmd->sense_buffer[7] + 8U <= len &&
+				(sense.response_code == 0x72 ||
+				 (sense.response_code == 0x70 && cmd->sense_buffer[7] >= 6));
+			counts.reset_q0 = counts.reset_sense && !sense.ascq;
+			counts.reset_one = scsi_bufflen(cmd) == 512;
+		}
+		first_out = NULL;
+		if (event == OUT_START && !counts.errors && !counts.single &&
+		    !counts.paired && !counts.outs) {
+			first_out = cmd;
+			pending = (struct ufs_response){};
+		}
+	}
 	spin_unlock_irqrestore(&count_lock, flags);
 }
 
@@ -165,6 +238,7 @@ static void mount_done(void *unused, struct path *path, struct vfsmount *mnt)
 		prior = opens;
 		opens = (struct shiba_open_counts){ .overlap = !!prior.pending };
 		before = counts;
+		first_out = NULL;
 		counts = (struct ufs_counts){};
 		if (ufs_incomplete(&before))
 			ufs_event(&counts, UFS_SPLIT, 0);
@@ -182,9 +256,11 @@ static void stop(struct work_struct *work)
 
 	spin_lock_irqsave(&count_lock, flags);
 	WRITE_ONCE(active, false);
+	first_out = NULL;
 	spin_unlock_irqrestore(&count_lock, flags);
 
 	unregister_trace_android_vh_do_new_mount_fc(mount_done, NULL);
+	unregister_trace_android_vh_ufs_compl_command(ufs_complete, NULL);
 	unregister_trace_scsi_dispatch_cmd_timeout(timed_out, NULL);
 	unregister_trace_scsi_dispatch_cmd_error(rejected, NULL);
 	unregister_trace_scsi_dispatch_cmd_done(done, NULL);
@@ -206,8 +282,10 @@ static int __init shiba_ufs_init(void)
 		goto undo_done;
 	if (register_trace_scsi_dispatch_cmd_timeout(timed_out, NULL))
 		goto undo_error;
-	if (register_trace_android_vh_do_new_mount_fc(mount_done, NULL))
+	if (register_trace_android_vh_ufs_compl_command(ufs_complete, NULL))
 		goto undo_timeout;
+	if (register_trace_android_vh_do_new_mount_fc(mount_done, NULL))
+		goto undo_ufs;
 	spin_lock_irq(&count_lock);
 	WRITE_ONCE(active, true);
 	spin_unlock_irq(&count_lock);
@@ -215,6 +293,8 @@ static int __init shiba_ufs_init(void)
 	schedule_delayed_work(&finish, 60 * HZ);
 	return 0;
 
+undo_ufs:
+	unregister_trace_android_vh_ufs_compl_command(ufs_complete, NULL);
 undo_timeout:
 	unregister_trace_scsi_dispatch_cmd_timeout(timed_out, NULL);
 undo_error:

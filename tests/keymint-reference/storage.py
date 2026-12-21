@@ -77,7 +77,8 @@ def proxy_test(tmp, inputs, kernel):
         + section(ufs, "static int send_ufs_rpmb_req(")
     )
     (tmp / "observer-ops.h").write_text(functions(
-        observer, "static void report(", "static void observe(", "static void start(", "static void done(",
+        observer, "static void report(", "static void ufs_complete(", "static void observe(",
+        "static void start(", "static void done(",
         "static void rejected(", "static void timed_out(",
     ))
     if kernel:

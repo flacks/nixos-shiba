@@ -1392,22 +1392,43 @@ frame. A counter query requires a zero address and count. A data read
 requires one or two blocks inside the 16-bit address space. The caller
 cannot supply a raw frame, a command descriptor or write data.
 
-One reader owns both transfer phases. A competing caller gets
-`-EBUSY`. Both byte counts must match exactly. Before copying any
+Each transport lifetime has one shared port. A freshly zeroed reader
+can claim it once. A second claim or a concurrent exchange gets
+`-EBUSY`. Copying the reader does not transfer ownership. The same
+reader holds the port from request construction through reply validation.
+Both byte counts must match exactly on a successful exchange. Before copying any
 response, the reader checks every frame's type, nonce, starting
 address, count and result. Even the second frame must report the
 original starting address. A one-block data probe can return an
 intact address failure with an empty data field. A transport error
 cannot produce that result. A failed transfer or inconsistent reply
-retires the reader and leaves the caller's entire output zeroed.
+retires the port and leaves the caller's entire output zeroed.
+
+The one retry in the model covers a [startup notice](#reset-on-the-first-command).
+Only the first OUT can qualify. The transport must report zero bytes
+transferred, exactly CHECK CONDITION and complete current SCSI sense
+(fixed `0x70` or descriptor `0x72`) with UNIT ATTENTION, ASC `0x29`
+and ASCQ `0x00`. The reader resends the same frame once. A second notice,
+missing qualifier, partial transfer or timeout ends the exchange.
+
+A controller reset has a separate path. `shiba_rpmb_revoke()` stops
+admission without taking the transfer mutex. A callback already admitted
+may finish. If revocation wins the race with the final commit, the caller
+gets no reply. `shiba_rpmb_shutdown()` drains callbacks in process context
+outside reset and I/O locks. Keep the reader and port alive until all
+callers have stopped. A revoked port stays closed.
 
 The [memory fixture](../tests/keymint-reference/rpmb-reader.c) runs
 the kernel source with host locks and a synthetic transport. With
 `--kernel`, the separate AOSP startup test also compares the reader's
 outgoing frame with all 512 bytes supplied by the pinned client.
-The synthetic replies stay in the fixture. Trusty must authenticate
-real replies. The phone's response fields on a capacity miss, reset
-handling and exclusion of other RPMB users remain unverified.
+The tests use the kernel's SCSI sense normalizer, repeat the first
+capacity probe with startup attention and race teardown against the
+first OUT, retry and IN. The synthetic replies stay in the fixture.
+Trusty must authenticate real replies. Ownership covers only this
+shared port. No controller reset hook or device-wide exclusion exists
+yet. The phone's response fields on a capacity miss and the actual
+transfer count on startup attention still need qualification.
 
 ```sh
 python3 -B tests/keymint-reference/rpmb_reader.py "$LINUX_SHIBA"
@@ -1443,7 +1464,7 @@ revision `514632557abd`, use a disposable source tree. Place it and
 `ufs-pattern.h` under `drivers/scsi/` and add `obj-y += stock-observer.o`
 there. The current observer also needs the [open counters](#storage-proxy-open-order)
 and their header in that tree. It registers
-existing SCSI and Android mount tracepoints before userspace, leaving
+existing SCSI, UFS completion and Android mount tracepoints before userspace, leaving
 the signed `sg` module intact. It checks the RPMB well-known LUN, protocol,
 direction and command completion status. It never reads transfer buffers
 or sends storage commands. The NixOS builds do not include the observer.
@@ -1530,6 +1551,41 @@ checks before the diagnostic and both before the NixOS USB return
 agreed on slot state. A stayed confirmed and active. B stayed
 unbootable. After SSH unlock, two readbacks of all 36 boot ranges
 matched the pre-test hashes.
+
+#### Checking the startup retry conditions
+
+The earlier `first_reset` counter identified the sense key and ASC.
+It did not establish ASCQ or the number of bytes transferred. In this
+Android kernel, `scsi_dispatch_cmd_done` precedes the update to
+`cmd->sense_len`. The UFS driver also leaves the SCSI residual count
+at its initial value. A zero there cannot establish what the device
+reported.
+
+The revised observer pairs the first OUT with
+`android_vh_ufs_compl_command` before SCSI completion. It checks
+the command identity, UFS response type, LUN, task tag and status.
+It records only flags derived from the UFS response header, length
+fields and SCSI completion metadata. A missing or mismatched response
+leaves `upiu=0`. The host fixture covers those cases, duplicate
+completions, short sense, nonzero ASCQ, both residual flags and
+partial, full and zero residual counts.
+
+For a future reference boot, save both extra lines for the same
+`before-data` reset. The following is an example of an unambiguous
+full residual for a one-frame OUT.
+
+```text
+reset status=1 sense=1 q0=1 one=1
+upiu=1 under=1 over=0 full=1 zero=0
+```
+
+`status` requires the exact SCSI result. `sense` requires complete
+current sense data and `q0` confirms ASCQ zero. `one` means 512 bytes
+requested. `under` and `over` reflect the UFS underflow and overflow
+flags. `full` means all requested bytes were reported as residual.
+`zero` means a zero residual, which cannot justify the retry. Keep
+missing or contradictory evidence inconclusive. These fields have
+only been tested on the host.
 
 #### UFS response sizes
 
