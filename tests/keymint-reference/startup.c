@@ -251,6 +251,27 @@ static void check(enum backing backing, bool persist, enum tp_fault fault)
 	       !ctx.tr_state_ns_tdp.active && !ctx.tr_state_ns_nsp.active);
 }
 
+/* Count one-frame probes only. No counter reads or filesystem traffic.
+ * Check the full nonempty address space against the pinned search.
+ */
+static void probe_counts(void)
+{
+	unsigned histogram[33] = {};
+
+	for (unsigned capacity = 1; capacity <= UINT16_MAX + 1u; capacity++) {
+		run = (typeof(run)){ .discover = true, .capacity = capacity };
+		assert(rpmb_search_size(NULL, 0) == capacity);
+		assert(run.size_probes && run.size_probes < sizeof(histogram) / sizeof(*histogram));
+		histogram[run.size_probes]++;
+		if (capacity < UINT16_MAX + 1u)
+			assert(run.size_misses && run.size_probes >= 3);
+	}
+	/* Eleven probes, for example, cannot identify a unique capacity. */
+	assert(histogram[1] == 1 && !histogram[2] && histogram[3] == 1);
+	assert(histogram[11] == 34);
+	puts("Trusty storage size search passed all 65536 nonempty capacities");
+}
+
 static void discover_size(unsigned capacity)
 {
 	struct block_device_tipc ctx = {};
@@ -314,6 +335,8 @@ int main(void)
 	       HAS_FS_TDP, USE_EARLY_TDP, HAS_FS_NSP);
 	if (HAS_FS_NSP) {
 		missing_nsp();
+		if (!USE_EARLY_TDP)
+			probe_counts();
 		discover_size(0);
 		discover_size(MODEL_RPMB_BLOCKS);
 		discover_size(UINT16_MAX + 1u);

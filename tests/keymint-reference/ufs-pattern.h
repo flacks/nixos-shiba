@@ -2,7 +2,7 @@
 #ifndef SHIBA_UFS_PATTERN_H
 #define SHIBA_UFS_PATTERN_H
 
-/* Input is command direction and transport outcome only. One synchronous
+/* Only command direction, transfer length and transport outcome. One synchronous
  * proxy request normally ends with IN. A failed OUT can be retried and
  * look like a reliable write, so discard that group through its next IN.
  */
@@ -13,8 +13,13 @@ enum ufs_event {
 	UFS_RESIDUAL, UFS_ATTENTION, UFS_RESET_OUT, UFS_SPLIT,
 };
 
+struct ufs_sizes {
+	unsigned int one, two, larger;
+};
+
 struct ufs_counts {
 	unsigned int single, paired, errors;
+	struct ufs_sizes singles, pairs, suffixes;
 	unsigned int bad_cmd, rejected, timed_out, requeue, attention, first_reset;
 	unsigned int status, residual, sequence, split;
 	unsigned int discarded_one, discarded_two;
@@ -28,7 +33,18 @@ static inline bool ufs_incomplete(const struct ufs_counts *s)
 	return s->busy || s->outs || s->discard;
 }
 
-static inline void ufs_event(struct ufs_counts *s, enum ufs_event event)
+static inline void ufs_count_size(struct ufs_sizes *sizes, unsigned int bytes)
+{
+	if (bytes == 512)
+		sizes->one++;
+	else if (bytes == 1024)
+		sizes->two++;
+	else
+		sizes->larger++;
+}
+
+static inline void ufs_event(struct ufs_counts *s, enum ufs_event event,
+			     unsigned int in_bytes)
 {
 	switch (event) {
 	case OUT_START:
@@ -48,6 +64,10 @@ static inline void ufs_event(struct ufs_counts *s, enum ufs_event event)
 				goto invalid;
 			return;
 		}
+		if (!in_bytes || in_bytes % 512) {
+			s->bad_cmd++;
+			break;
+		}
 		if (s->discard) {
 			/* Count only the clean suffix after the last error. It
 			 * cannot establish what was attempted before the error.
@@ -56,14 +76,16 @@ static inline void ufs_event(struct ufs_counts *s, enum ufs_event event)
 				s->discarded_one++;
 			else if (s->outs == 2)
 				s->discarded_two++;
-		} else {
-			if (s->outs == 1)
-				s->single++;
-			else if (s->outs == 2)
-				s->paired++;
-			else
-				goto invalid;
-		}
+			if (s->outs)
+				ufs_count_size(&s->suffixes, in_bytes);
+		} else if (s->outs == 1) {
+			s->single++;
+			ufs_count_size(&s->singles, in_bytes);
+		} else if (s->outs == 2) {
+			s->paired++;
+			ufs_count_size(&s->pairs, in_bytes);
+		} else
+			goto invalid;
 		s->outs = 0;
 		s->discard = false;
 		return;

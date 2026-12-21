@@ -28,7 +28,7 @@ struct scsi_device {
 };
 struct scsi_cmnd {
 	struct scsi_device *device;
-	unsigned int cmd_len, sc_data_direction, result, resid;
+	unsigned int cmd_len, sc_data_direction, result, resid, bytes;
 	unsigned char cmnd[4];
 	struct scsi_sense_hdr sense;
 };
@@ -44,10 +44,15 @@ static bool scsi_command_normalize_sense(const struct scsi_cmnd *cmd,
 }
 
 #define scsi_get_resid(cmd) ((cmd)->resid)
+#define scsi_bufflen(cmd) ((cmd)->bytes)
 #define spin_lock_irqsave(lock, flags) ((flags) = 0)
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
 static char summary[512];
-#define pr_notice(...) snprintf(summary, sizeof(summary), __VA_ARGS__)
+#define pr_notice(...) do { \
+	size_t used = strlen(summary); \
+	int n = snprintf(summary + used, sizeof(summary) - used, __VA_ARGS__); \
+	assert(n > 0 && (size_t)n < sizeof(summary) - used); \
+} while (0)
 #include "observer-ops.h"
 
 /* Include neither the ioctl interface nor a real file descriptor. */
@@ -68,7 +73,7 @@ static void set_sg_io_hdr(sg_io_hdr_t *h, int direction, unsigned char len,
 	assert(cdb[0] == (direction == SG_DXFER_TO_DEV ? 0xb5 : 0xa2));
 	*h = (sg_io_hdr_t){};
 	h->cmd = (struct scsi_cmnd){
-		.device = &device, .cmd_len = len,
+		.device = &device, .cmd_len = len, .bytes = size,
 		.sc_data_direction = direction == SG_DXFER_TO_DEV ? DMA_TO_DEVICE : DMA_FROM_DEVICE,
 	};
 	memcpy(h->cmd.cmnd, cdb, sizeof(h->cmd.cmnd));
@@ -144,17 +149,25 @@ int main(void)
 	assert(calls == 3 && counts.paired == 1);
 	request(4, 1);
 	assert(calls == 3 && counts.paired == 2);
+	request(0, 2);
+	assert(calls == 2 && counts.single == 3);
+	assert(counts.singles.one == 1 && counts.singles.two == 1 && counts.singles.larger == 1);
+	assert(counts.pairs.one == 2 && !counts.pairs.two && !counts.pairs.larger);
 	assert(!counts.errors && !ufs_incomplete(&counts));
+	report("after-data", &counts);
+	assert(!strcmp(summary, "shiba-ufs after-data s=1/1/1 p=2/0/0 d=0/0/0\n"
+		       "shiba-ufs after-data single=3 paired=2 errors=0 incomplete=0\n"));
 
 	/* Retrying the first OUT of a read also takes three commands. */
 	retry = true;
 	request(0, 1);
-	assert(calls == 3 && counts.single == 2 && counts.paired == 2);
+	assert(calls == 3 && counts.single == 3 && counts.paired == 2);
 	assert(counts.errors == 1 && !ufs_incomplete(&counts));
 	assert(counts.attention == 1 && !counts.first_reset);
 	assert(counts.discarded_one == 1 && !counts.discarded_two);
 	request(0, 1);
-	assert(counts.single == 3 && counts.errors == 1);
+	assert(counts.single == 4 && counts.errors == 1);
+	assert(counts.singles.one == 2 && counts.suffixes.one == 1);
 
 	/* A first-command attention can precede either request pattern.
 	 * Preserve the suffix without treating either as a clean group.
@@ -162,14 +175,17 @@ int main(void)
 	for (unsigned int reliable = 0; reliable <= 1; reliable++) {
 		counts = (struct ufs_counts){};
 		retry = true;
-		request(reliable, 1);
+		request(reliable, reliable ? 1 : 2);
 		assert(calls == 3 + reliable && counts.errors == 1);
 		assert(counts.attention == 1 && counts.first_reset == 1);
 		assert(counts.discarded_one == !reliable && counts.discarded_two == reliable);
 		assert(!counts.single && !counts.paired && !ufs_incomplete(&counts));
+		summary[0] = 0;
 		report("before-data", &counts);
-		assert(strstr(summary, "single=0 paired=0 errors=1 incomplete=0 "));
-		assert(strstr(summary, "ua=1 first_reset=1 status=0 "));
+		assert(strstr(summary, "before-data s=0/0/0 p=0/0/0 "));
+		assert(strstr(summary, reliable ? "d=1/0/0\n" : "d=0/1/0\n"));
+		assert(strstr(summary, "single=0 paired=0 errors=1 incomplete=0\n"));
+		assert(strstr(summary, "ua=1 first_reset=1 "));
 		assert(strstr(summary, reliable ? "suffix1=0 suffix2=1\n" : "suffix1=1 suffix2=0\n"));
 	}
 
@@ -250,24 +266,45 @@ int main(void)
 	for (unsigned int i = 0; i < sizeof(lengths) / sizeof(*lengths); i++) {
 		counts = (struct ufs_counts){};
 		for (int j = 0; j < lengths[i]; j++)
-			ufs_event(&counts, bad[i][j]);
+			ufs_event(&counts, bad[i][j], 512);
 		assert(counts.errors && !counts.single && !counts.paired);
 		assert(counts.errors == counts.sequence);
 	}
 	counts = (struct ufs_counts){};
-	ufs_event(&counts, OUT_START);
+	ufs_event(&counts, OUT_START, 0);
 	assert(ufs_incomplete(&counts));
-	ufs_event(&counts, OUT_DONE);
+	ufs_event(&counts, OUT_DONE, 0);
 	assert(ufs_incomplete(&counts));
-	ufs_event(&counts, IN_START);
+	ufs_event(&counts, IN_START, 0);
 	assert(ufs_incomplete(&counts));
 	counts = (struct ufs_counts){};
-	ufs_event(&counts, UFS_SPLIT);
+	ufs_event(&counts, UFS_SPLIT, 0);
 	assert(counts.errors == 1 && counts.split == 1 && ufs_incomplete(&counts));
+	summary[0] = 0;
 	report("after-data", &counts);
-	assert(strstr(summary, "errors=1 incomplete=1 ") && strstr(summary, "split=1 "));
+	assert(strstr(summary, "errors=1 incomplete=1\n") && strstr(summary, "split=1\n"));
 	request(0, 1);
 	assert(counts.discarded_one == 1 && !counts.single && !ufs_incomplete(&counts));
-	puts("Trusty UFS command patterns, classified errors, retries and split groups passed");
+	assert(counts.suffixes.one == 1 && !counts.singles.one);
+
+	/* A short transfer cannot be reclassified by subtracting its residual. */
+	const unsigned int lengths_in[] = { 0, 513, 1024 };
+	for (unsigned int i = 0; i < sizeof(lengths_in) / sizeof(*lengths_in); i++) {
+		counts = (struct ufs_counts){};
+		ufs_event(&counts, OUT_START, 0);
+		ufs_event(&counts, OUT_DONE, 0);
+		cmd = (struct scsi_cmnd){
+			.device = &device, .cmd_len = 12, .sc_data_direction = DMA_FROM_DEVICE,
+			.cmnd = { 0xa2, 0xec, 0, 1 }, .bytes = lengths_in[i],
+			.resid = lengths_in[i] == 1024 ? 512 : 0,
+		};
+		start(NULL, &cmd);
+		done(NULL, &cmd);
+		assert(counts.errors == 1 && ufs_incomplete(&counts));
+		assert(cmd.resid ? counts.residual == 1 : counts.bad_cmd == 1);
+		assert(!counts.single && !counts.paired);
+		assert(!counts.singles.one && !counts.singles.two && !counts.singles.larger);
+	}
+	puts("Trusty UFS command patterns, response sizes, errors, retries and split groups passed");
 	return 0;
 }

@@ -20,13 +20,22 @@ static bool active, mounted;
 
 static void report(const char *phase, const struct ufs_counts *s)
 {
-	pr_notice("shiba-ufs %s single=%u paired=%u errors=%u incomplete=%u "
-		  "bad=%u rejected=%u timeout=%u requeue=%u ua=%u first_reset=%u status=%u "
-		  "residual=%u sequence=%u split=%u suffix1=%u suffix2=%u\n",
-		  phase, s->single, s->paired, s->errors, ufs_incomplete(s),
-		  s->bad_cmd, s->rejected, s->timed_out, s->requeue, s->attention,
-		  s->first_reset, s->status, s->residual, s->sequence,
-		  s->split, s->discarded_one, s->discarded_two);
+	/* One, two or more 512-byte frames. Keep the first UART line short. */
+	pr_notice("shiba-ufs %s s=%u/%u/%u p=%u/%u/%u d=%u/%u/%u\n",
+		  phase, s->singles.one, s->singles.two, s->singles.larger,
+		  s->pairs.one, s->pairs.two, s->pairs.larger,
+		  s->suffixes.one, s->suffixes.two, s->suffixes.larger);
+	pr_notice("shiba-ufs %s single=%u paired=%u errors=%u incomplete=%u\n",
+		  phase, s->single, s->paired, s->errors, ufs_incomplete(s));
+	if (s->errors) {
+		pr_notice("shiba-ufs %s ua=%u first_reset=%u suffix1=%u suffix2=%u\n",
+			  phase, s->attention, s->first_reset, s->discarded_one,
+			  s->discarded_two);
+		pr_notice("shiba-ufs %s bad=%u rejected=%u timeout=%u requeue=%u\n",
+			  phase, s->bad_cmd, s->rejected, s->timed_out, s->requeue);
+		pr_notice("shiba-ufs %s status=%u residual=%u sequence=%u split=%u\n",
+			  phase, s->status, s->residual, s->sequence, s->split);
+	}
 }
 
 static void observe(struct scsi_cmnd *cmd, enum ufs_stage stage)
@@ -71,7 +80,7 @@ static void observe(struct scsi_cmnd *cmd, enum ufs_stage stage)
 
 	spin_lock_irqsave(&count_lock, flags);
 	if (active)
-		ufs_event(&counts, event);
+		ufs_event(&counts, event, event == IN_DONE ? scsi_bufflen(cmd) : 0);
 	spin_unlock_irqrestore(&count_lock, flags);
 }
 
@@ -116,7 +125,7 @@ static void mount_done(void *unused, struct path *path, struct vfsmount *mnt)
 		before = counts;
 		counts = (struct ufs_counts){};
 		if (ufs_incomplete(&before))
-			ufs_event(&counts, UFS_SPLIT);
+			ufs_event(&counts, UFS_SPLIT, 0);
 	}
 	spin_unlock_irqrestore(&count_lock, flags);
 	if (first)

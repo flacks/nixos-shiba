@@ -1318,7 +1318,7 @@ the following counters. A single request can produce several events.
 
 | Counter | Event |
 | --- | --- |
-| `bad` | Unexpected command length, protocol, protocol-specific field or direction |
+| `bad` | Unexpected command length, protocol, protocol-specific field, direction or invalid IN size |
 | `rejected`, `timeout`, `requeue` | Dispatch rejected, command timed out or host returned `DID_REQUEUE` |
 | `ua` | Current unit attention with CHECK CONDITION and a successful host status |
 | `status` | Other nonzero command result, including deferred or invalid sense |
@@ -1362,6 +1362,35 @@ checks before the diagnostic and both before the NixOS USB return
 agreed on slot state. A stayed confirmed and active. B stayed
 unbootable. After SSH unlock, two readbacks of all 36 boot ranges
 matched the pre-test hashes.
+
+#### UFS response sizes
+
+The first line for each window reports `s` for single groups, `p` for
+paired groups and `d` for discarded suffixes with one or two successful
+OUTs. Each triple counts IN completions of 512 bytes, 1,024 bytes and
+larger multiples of 512 bytes, in that order. Require the triples to
+sum to `single`, `paired` and `suffix1 + suffix2` respectively. The three
+error detail lines are only emitted for a nonzero error count.
+
+The [observer](../tests/keymint-reference/stock-observer.c) uses the
+SCSI buffer length on successful IN completion with zero residual.
+It rejects zero and unaligned lengths. The host test verifies that a
+1,024-byte request with a 512-byte residual contributes to neither size
+bucket. A retry after an initial reset stays in the discarded group.
+
+The [reference counter read](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/rpmb.c#239)
+and a single-block capacity probe each request one 512-byte response
+frame. A frame holds 256 bytes of block data. Reading one 512-byte
+filesystem block therefore takes two frames in the reference model.
+These lengths cannot identify a caller, address or device result.
+
+The [host sweep](../tests/keymint-reference/startup.c) runs the pinned
+zero-hint capacity search with synthetic device statuses for every
+capacity from 1 through 65,536 blocks. Only the largest completes in
+one probe. Every smaller capacity takes at least three probes, and
+34 different capacities take 11. These counts exclude the counter read,
+filesystem reads and retries. They apply only to a complete search
+using that algorithm.
 
 #### Trusty log counters
 
