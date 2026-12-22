@@ -14,17 +14,19 @@ case "$#:$*" in
     *) fail 'usage: shiba-wlan-pcie.sh [--baseline]' ;;
 esac
 
-# The PHY sample is printed before PERST returns to input mode.
-# Accept it only with the subsequent completion and one boot snapshot.
+# PLL and PHY reports precede the return of PERST to input mode.
+# Require the completion and the original boot snapshot in order.
 check_snapshot() {
     result=$(sed -n 's/^.*shiba-wlan-pcie: //p' |
         sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
+                s/^PLL locked, gate=00010141 status=[0-9a-f]{7}[4567cdef] level=00000000 source=00000007, gate restored$/pll/
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/')
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
-        "$isolated/"|"$isolated/perst/"|"$isolated/phy/perst/") printf '%s\n' "$isolated" ;;
+        "$isolated/"|"$isolated/perst/"|"$isolated/phy/perst/"|"$isolated/pll/phy/perst/")
+            printf '%s\n' "$isolated" ;;
         "$bypassed/") printf '%s\n' "$bypassed" ;;
         *) fail 'expected one channel 1 snapshot and complete test reports' ;;
     esac

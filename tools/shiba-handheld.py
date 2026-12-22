@@ -217,11 +217,13 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         offset(name)
     if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
         raise ValueError("Unexpected slot confirmation interface")
-    if (("shiba_wlan_phy_set" in symbols) != wlan_phy_test or
-            (b"shiba-wlan-phy\0" in raw) != wlan_phy_test):
-        raise ValueError("Unexpected WLAN PHY test")
-    if wlan_phy_test:
-        offset("shiba_wlan_phy_set")
+    for name in ("phy", "pll"):
+        symbol = f"shiba_wlan_{name}_set"
+        if ((symbol in symbols) != wlan_phy_test or
+                (f"shiba-wlan-{name}\0".encode() in raw) != wlan_phy_test):
+            raise ValueError("Unexpected WLAN PHY test")
+        if wlan_phy_test:
+            offset(symbol)
     if (("shiba_wlan_init" in symbols) != development_root or
             ("shiba_wlan_clocks_show" in symbols) != development_root or
             ("shiba_wlan_elbi_show" in symbols) != development_root or
@@ -414,7 +416,7 @@ if __name__ == "__main__":
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--wlan-phy-test", action="store_true",
-                         help="USB-only development root with a one-shot PHY isolation test")
+                         help="USB-only development root with one-shot PHY isolation and PLL tests")
     profile.add_argument("--development-root", action="store_true",
                          help="USB-only developer KeyMint unlock with interactive passphrase fallback")
     profile.add_argument("--keymint-stage", action="store_true",

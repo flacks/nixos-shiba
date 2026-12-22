@@ -9,10 +9,13 @@ kernel = Path(sys.argv[1])
 source = (kernel / "drivers/soc/samsung/shiba-wlan-pcie-snapshot.c").read_text()
 trial = source[source.index("enum shiba_wlan_action {"):source.index("static int shiba_wlan_capture(")]
 assert 'debugfs_create_file("shiba-wlan-phy", 0200,' in source
-assert "writel" not in trial and "regmap_write(" not in trial
+assert 'debugfs_create_file("shiba-wlan-pll", 0200,' in source
+assert "regmap_write(" not in trial
+assert all(line.endswith(", udbg);") for line in trial.splitlines() if "writel" in line)
 
 model = r"""
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +24,7 @@ model = r"""
 #define __iomem
 #define ZUMA_PHY_CTRL_PCIE_GEN3A_1 0x3ec8
 #define ZUMA_PCIE_PHY_BYPASS 1U
+#define BIT(n) (1U << (n))
 #define GPIO_LINE_DIRECTION_IN 1
 #define GPIO_LINE_DIRECTION_OUT 0
 #define GPIOD_ASIS 0
@@ -28,9 +32,9 @@ model = r"""
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
 #define pr_info(...) (reports++)
-static char messages[3][192];
+static char messages[4][192];
 #define pr_err(...) do { \
-    assert(errors < 3); \
+    assert(errors < 4); \
     snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
 } while (0)
 typedef uint32_t u32;
@@ -48,10 +52,15 @@ enum fault {
     OK, CLOCK, RESET, NO_PMU, SOC_RANGE, DBG_RANGE, CLAIM_SOC, CLAIM_DBG, MAP_SOC, MAP_DBG,
     BUSY, BASE_ERR, PIN_CHANGED, SET_ERR, SET_AFTER, NO_LATCH, WRONG_BITS, VERIFY_ERR,
     ALL_ONES, CHANGE, CLEAR_AFTER, CLEAR_ONCE, CLEAR_STUCK, FINAL_ERR, READBACK_ERR,
-    LATE_PIN, OTHER_BASE, STALE_STATUS, SECOND_CHANGE
+    LATE_PIN, OTHER_BASE, STALE_STATUS, SECOND_CHANGE,
+    PLL_OK, BASE_GATE, BASE_LOCK, BASE_LEVEL, BASE_SOURCE, RECHECK, RADIO,
+    NO_GATE, NO_LOCK, LATE_LOCK, LOST_LOCK, BAD_LOCK, LEVEL_CHANGE, SOURCE_CHANGE,
+    STOP_READ, STOP_ONCE, STOP_STUCK, LOCK_STUCK, STOP_DRIFT
 };
 static enum fault fault;
 static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
+static unsigned writes, polls, delays;
+static u32 gate;
 static int shiba_wlan_gpio_layout(int *node) { return node == port.of_node; }
 static struct gpio_desc *gpiod_get(struct device *dev, const char *name, int flags)
 {
@@ -83,6 +92,7 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (fault == RADIO && d == &en && samples == 8) return -EBUSY;
     if (d == &en && ((fault == PIN_CHANGED && reads) || (fault == LATE_PIN && clears)))
         return -EBUSY;
     return 0;
@@ -158,6 +168,7 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
         return fault == SET_AFTER ? -EIO : 0;
     }
     assert(sets && clears < 2);
+    if (writes) assert(writes >= 2 && (gate == 0x10140 || fault == STOP_STUCK));
     clears++;
     if (fault == CLEAR_STUCK || (fault == CLEAR_ONCE && clears == 1)) return -EIO;
     m->value = (m->value & ~mask) | 0xc0;
@@ -174,16 +185,72 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
     *v = m->value;
     return 0;
 }
-static void udelay(int us) { assert(us == 10 && low && sets && !clears); }
+static void udelay(int us)
+{
+    assert(low && sets && !clears);
+    if (us == 100) {
+        assert(writes == 1 && !polls && !delays);
+        delays++;
+    } else assert(us == 10);
+}
+static void writel(u32 value, void *address)
+{
+    assert(address == status && fault >= PLL_OK && samples == 8);
+    assert(low && en.taken && rst.taken && pmu.value == 1 && mapped == 2 && !clears);
+    if (!writes) {
+        assert(gate == 0x10140 && value == 0x10141);
+        if (fault != NO_GATE) gate = value;
+    } else {
+        assert(value == 0x10140 && writes <= 2 && delays == 1);
+        if (fault != STOP_STUCK && (fault != STOP_ONCE || writes == 2)) gate = value;
+    }
+    writes++;
+}
+static u32 pll_read(void *p)
+{
+    if (p == status) {
+        if (!writes && fault == RECHECK) return gate ^ 2;
+        if (writes == 1 && fault == STOP_READ && polls == 2) return ~0U;
+        return gate;
+    }
+    if (p == status + 0x34) {
+        assert(writes && delays == 1);
+        polls++;
+        if (writes > 1) return fault == LOCK_STUCK ? 4 : 0;
+        if (fault == BAD_LOCK) return ~0U;
+        if (fault == NO_LOCK || (fault == LATE_LOCK && polls < 3)) return 0;
+        return fault == LOST_LOCK && polls > 1 ? 0 : 4;
+    }
+    if (p == window) return writes == 1 && fault == LEVEL_CHANGE ? 1 : 0;
+    assert(p == window + 4);
+    if (writes > 1 && fault == STOP_DRIFT) return 6;
+    return writes == 1 && fault == SOURCE_CHANGE ? 3 : 7;
+}
 static u32 readl(void *p)
 {
     void *addresses[] = {status, status + 0x34, window, window + 4};
     assert(low && pmu.value == 1 && mapped == 2 && sets == 1 && !clears);
+    if (fault >= PLL_OK && samples == 8) return pll_read(p);
     assert(reads == 2 + samples / 4 && samples < 8 && p == addresses[samples % 4]);
     samples++;
+    if (fault >= PLL_OK) {
+        if (p == status) return gate;
+        if (p == status + 0x34) return fault == BASE_LOCK ? 4 : 0;
+        if (p == window) return fault == BASE_LEVEL ? 1 : 0;
+        return fault == BASE_SOURCE ? 3 : 7;
+    }
     if (fault == ALL_ONES && samples == 3) return ~0U;
     return fault == CHANGE && samples == 6 ? 4 : 0;
 }
+#define readl_poll_timeout(addr, val, condition, delay, limit) ({ \
+    assert((addr) == udbg + 0x34 && delay == 10 && limit == 100000); \
+    int err = -ETIMEDOUT; \
+    for (int i = 0; i < 4; i++) { \
+        (val) = readl(addr); \
+        if (condition) { err = 0; break; } \
+    } \
+    err; \
+})
 """
 cases = r"""
 static void test(enum fault which, int result, unsigned set, unsigned clear, unsigned words)
@@ -214,6 +281,20 @@ static void test(enum fault which, int result, unsigned set, unsigned clear, uns
     if (fault == BUSY || fault == CLEAR_STUCK) assert(pmu.value == 1);
     else if (fault == OTHER_BASE) assert(pmu.value == 0x400);
     else assert(pmu.value == (fault == WRONG_BITS ? 0x8c0 : 0xc0));
+}
+static void pll_test(enum fault which, int result, unsigned expected)
+{
+    const struct shiba_wlan_elbi elbi = {0, 0, 15};
+    fault = which;
+    sets = clears = reads = waited = samples = reports = errors = 0;
+    writes = delays = polls = 0;
+    gate = fault == BASE_GATE ? 0x10141 : 0x10140;
+    pmu.value = 0xc0;
+    assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_PLL) == result);
+    assert(sets == 1 && clears == 1 && samples == 8 && waited == 1);
+    assert(writes == expected && delays == !!expected && polls <= 8);
+    assert(!rst.taken && !en.taken && !claims && !mapped && !low && pmu.value == 0xc0);
+    assert(reports == (result ? 0 : 2) && !!errors == !!result);
 }
 int main(void)
 {
@@ -246,6 +327,25 @@ int main(void)
     test(READBACK_ERR, -EIO, 1, 2, 8);
     test(LATE_PIN, -EBUSY, 1, 1, 8);
     test(OK, 0, 1, 1, 8);
+    pll_test(PLL_OK, 0, 2);
+    pll_test(LATE_LOCK, 0, 2);
+    pll_test(BASE_GATE, -EBUSY, 0);
+    pll_test(BASE_LOCK, -EBUSY, 0);
+    pll_test(BASE_LEVEL, -EBUSY, 0);
+    pll_test(BASE_SOURCE, -EBUSY, 0);
+    pll_test(RECHECK, -EBUSY, 0);
+    pll_test(RADIO, -EBUSY, 0);
+    pll_test(NO_GATE, -EIO, 2);
+    pll_test(NO_LOCK, -ETIMEDOUT, 2);
+    pll_test(LOST_LOCK, -EAGAIN, 2);
+    pll_test(BAD_LOCK, -EIO, 2);
+    pll_test(LEVEL_CHANGE, -EAGAIN, 2);
+    pll_test(SOURCE_CHANGE, -EAGAIN, 2);
+    pll_test(STOP_READ, -EAGAIN, 2);
+    pll_test(STOP_ONCE, -EAGAIN, 3);
+    pll_test(STOP_STUCK, -EIO, 3);
+    pll_test(LOCK_STUCK, -ETIMEDOUT, 2);
+    pll_test(STOP_DRIFT, -EIO, 2);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -254,17 +354,23 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=model + trial + cases, text=True, check=True)
     subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 28 refusal or rollback cases passed.")
+print("WLAN PLL gate passed immediate and delayed lock plus 17 refusal or rollback cases.")
 
 # Exercise the same log checks without needing the handset's sysfs tree.
 report = (Path(__file__).resolve().parents[1] / "tools/shiba-wlan-pcie.sh").read_text()
 check = report[:report.index("dt=/sys/firmware/")] + "check_snapshot\n"
 isolated = "channel 1 resources verified, PHY isolation enabled"
 bypassed = isolated.replace("enabled", "bypassed")
-phy = "PHY isolated again, pll=0000000a status=00000000 level=00000010 source=00000004"
+phy = "PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007"
+pll = "PLL locked, gate=00010141 status=00000004 level=00000000 source=00000007, gate restored"
 perst = "PERST input-low, output-low, input-low verified"
-valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst])
+valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
+         [isolated, pll, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, phy[:-1], perst], [bypassed, phy, perst],
+           [isolated, pll, perst], [isolated, pll, phy],
+           [isolated, pll.replace("00000004", "00000000"), phy, perst],
+           [isolated, pll.replace("00000007", "00000003"), phy, perst],
            [isolated, "channel 1 isolation restore unconfirmed"])
 for lines in valid + invalid:
     log = "".join(f"[ 1.0] shiba-wlan-pcie: {line}\n" for line in lines)

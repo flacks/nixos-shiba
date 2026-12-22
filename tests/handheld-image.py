@@ -117,9 +117,10 @@ with tempfile.TemporaryDirectory() as tmp:
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         if phy:
-            missing = [s for s in symbols if not s.endswith(" shiba_wlan_phy_set")]
-            (altered / "System.map").write_text("\n".join(missing) + "\n")
-            pack(dest, "Unexpected WLAN PHY test", kernel=altered)
+            for name in ("phy", "pll"):
+                missing = [s for s in symbols if not s.endswith(f" shiba_wlan_{name}_set")]
+                (altered / "System.map").write_text("\n".join(missing) + "\n")
+                pack(dest, "Unexpected WLAN PHY test", kernel=altered)
             shutil.copyfile(kernel / "System.map", altered / "System.map")
         if development:
             for symbol in ("shiba_wlan_init", "shiba_wlan_clocks_show", "shiba_wlan_elbi_show",

@@ -254,9 +254,10 @@ update of bit 0 through the Zuma PMU regmap. Full writes remain
 disabled. The neighboring channel and the HSI2 registers shared with
 UFS are outside the test.
 
-Run the read-only checks above first. The two reset commands share
-one attempt per boot. On the temporary image, use **only** the
-following command to hold PERST low and briefly remove PHY isolation.
+Run the read-only checks above first. The PERST, PHY and PLL commands
+share one attempt per boot. To check isolation alone on the temporary
+image, use the following command. It holds PERST low and briefly
+removes PHY isolation.
 
 ```sh
 ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-phy'
@@ -304,13 +305,57 @@ unchanged and USB passed a 1 MiB echo. No PCI devices appeared.
 [pll]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#321
 [level]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4059
 
+## External PLL lock with the oscillator selected
+
+Use a fresh boot of the same temporary profile. This command **starts
+and stops the external PLL** while holding PERST low. The radio enable
+pin stays a low input. The regular development image has no PLL trigger.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pll'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The test requires the two matching samples above and checks both pins
+again. It follows the [channel 1 gate sequence](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#162)
+by setting bit 0 of `udbg + 0xc700` and waiting 100 µs. Bit 1 must
+already be clear. The kernel polls bit 2 of `udbg + 0xc734` for up to
+100 ms, then checks it again 10 µs after seeing lock. Both clock
+selectors must still match their initial readings.
+
+Every gate request takes the [shutdown path](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#74),
+including a timeout or failed readback. Before restoring isolation, the
+test clears bit 0, waits for the lock indication to clear and compares
+all four registers with the original sample. A second clear counts as
+a failure even if it succeeds. The host requires the PLL, isolation and
+PERST completion messages in order.
+
+Two unattended USB boots of the same image produced identical reports.
+The lock bit was set at the end of the poll and still set in the second
+read. The table shows the full status word from the second read. The
+driver checks bit 2 for lock. Other status bits may vary.
+
+| Register | Before | Locked | After shutdown |
+| --- | --- | --- | --- |
+| `udbg + 0xc700` | `00010140` | `00010141` | `00010140` |
+| `udbg + 0xc734` | `00000000` | `00000a0d` | `00000000` |
+| `soc + 0x4000` | `00000000` | `00000000` | `00000000` |
+| `soc + 0x4004` | `00000007` | `00000007` | `00000007` |
+
+Each boot recorded five samples with PERST driven low and 57 with the
+original input configuration. All other observed pins stayed at their
+original levels. Eight follow-up sets per boot matched all 27 clock
+settings and three ELBI registers. Isolation, the encrypted header
+digest and USB data transfer checks passed on both boots. The PHY
+input clock and PCIe link still need separate tests.
+
 ## Remaining work
 
-1. Test whether the external PLL locks when channel 1 requests it.
-   Keep PERST low and leave the clock selectors at their measured
-   values. Check the [channel 1 gate sequence](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#162)
-   and its [shutdown counterpart](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#74).
-   Bound the lock wait and restore the original gate even on timeout.
+1. Check the channel 1 PHY input clock gate at `phy + 0x032c` and
+   the power-down state before trying to switch clock sources. Keep
+   PERST low and the radio disabled. The [stock setup][pll] opens
+   the input gate before selecting the external PLL at `soc + 0x4004`.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
