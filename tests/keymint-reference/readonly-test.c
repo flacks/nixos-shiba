@@ -26,6 +26,7 @@ static handle_t channel = 1;
 static unsigned capacity, fail_probe;
 static bool external, adapter;
 #ifdef SHIBA_ADAPTER_AUTH
+#include "../handheld-storage-kind.h"
 static struct adapter_test device;
 
 void ro_use_adapter(unsigned int blocks, unsigned int fail_at)
@@ -37,12 +38,28 @@ void ro_use_adapter(unsigned int blocks, unsigned int fail_at)
 	};
 }
 
+/* Check the observer against the actual AOSP packet before the independent
+ * proxy decoder passes the typed operation to the simulated device.
+ */
+static int classified_read(void *category, const struct model_query *query, uint8_t *response)
+{
+	const char *expected = query->kind == RO_COUNTER ? "counter" :
+		query->count == 2 ? "read-pair" :
+		query->first == UINT16_MAX ? "read-last" : "read-single";
+
+	assert(!strcmp(category, expected));
+	return test_ufs_read(&device, query, response);
+}
+
 static size_t adapter_serve(const void *wire, size_t size, struct ro_reply *reply)
 {
 	struct model_reply packet;
+	const char *category = shiba_storage_kind(wire, size);
 
 	assert(capacity == device.capacity);
-	size_t n = shiba_storage_dispatch(wire, size, &packet, capacity, test_ufs_read, &device);
+	size_t n = shiba_storage_dispatch(wire, size, &packet, capacity, classified_read, (void *)category);
+	if (packet.header.result == MODEL_ABSENT)
+		assert(!strcmp(category, "file-open"));
 	memcpy(reply, &packet, sizeof(*reply));
 	if (reply->header.result) {
 		assert(n == sizeof(reply->header));

@@ -33,6 +33,21 @@ with tempfile.TemporaryDirectory() as tmp:
                     Path(__file__).with_name("shiba-keymint-test.c"), "-o", exe], check=True)
     subprocess.run([exe], cwd=tmp, timeout=12, check=True)
     trusty = Path(sys.argv[1]) / "drivers/trusty"
+    # The probe uses a private kernel channel. No storage request, response
+    # or caller-supplied port name crosses the character device.
+    probe = (trusty / "shiba-storage-probe.h").read_text()
+    assert 'tipc_chan_connect(chan, "com.android.trusty.storage.proxy")' in probe
+    assert 'DEVICE_ATTR_ADMIN_RW(storage_probe)' in probe
+    assert not any(word in probe for word in ("tipc_chan_queue_msg", "scsi_", "filp_open", "pr_info"))
+    boundary = probe.index("static DEFINE_MUTEX(storage_lock)")
+    (Path(tmp) / "storage-kind.h").write_text(probe[probe.index("static const char *shiba_storage_kind"):boundary])
+    (Path(tmp) / "probe.h").write_text(
+        extract("struct tipc_msg_hdr {", "enum tipc_ctrl_msg_types")
+        + probe[boundary:probe.index("static DEVICE_ATTR_ADMIN_RW")])
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-Wno-unused-parameter",
+                    "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp,
+                    Path(__file__).with_name("handheld-storage-probe.c"), "-o", exe], check=True)
+    subprocess.run([exe], timeout=10, check=True)
     reader = (trusty / "shiba-keymint-log.c").read_text()
     assert "DEVICE_ATTR(keymint_counts, 0400" in reader and "capable(CAP_SYS_ADMIN)" in reader
     assert "misc_register" not in reader and "tipc_chan_connect" not in reader

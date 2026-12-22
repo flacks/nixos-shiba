@@ -72,6 +72,16 @@ class Capture(unittest.TestCase):
         self.check(geometry + b"shiba.ufs_ready=1\n", locked=True, trial="ufs-geometry-1")
         self.check(regular + b"shiba.ufs_geometry=1\n", locked=True, trial="ufs-geometry-1")
 
+    def test_storage_probe_marker(self):
+        regular = LOCKED.replace(b"handheld-2", b"usb-reconnect-2")
+        probe = regular.replace(b"usb-reconnect-2",
+                                b"usb-reconnect-2 kvm-arm.mode=protected shiba.storage_probe=1")
+        self.check(probe, locked=True, trial="storage-probe-1", success=True)
+        self.check(probe, locked=True, trial="usb-reconnect-2")
+        for bad in (regular, probe.replace(b"protected", b"nvhe"), probe + b"shiba.ufs_geometry=1\n",
+                    probe + b"shiba.storage_probe=0\n", regular + b"shiba.storage_probe=1\n"):
+            self.check(bad, locked=True, trial="storage-probe-1")
+
     def test_dropbear_client_authentication_fingerprints_are_not_host_keys(self):
         auth = b"Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:" + DIGEST + b" \n"
         self.check(LOCKED + auth, locked=True, success=True)

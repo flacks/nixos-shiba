@@ -2,14 +2,16 @@
 # Android v4 supplies an external init_boot. Keep the validated first stage
 # with the kernel instead, so this trial needs only a temporary boot.img.
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
-, reconnect ? false, readyTest ? false, geometryTest ? false }:
+, reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false }:
 let
-  usb = reconnect || readyTest || geometryTest;
-  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest ];
+  usb = reconnect || readyTest || geometryTest || storageProbe;
+  trusty = keymint || keymintTest || storageProbe;
+  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe ];
 in
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 kernel.overrideAttrs (old: {
   pname = if maintenance then "shiba-slot-maintenance"
+    else if storageProbe then "shiba-storage-probe"
     else if geometryTest then "shiba-ufs-geometry"
     else if readyTest then "shiba-ufs-ready"
     else if reconnect then "shiba-usb-reconnect"
@@ -24,7 +26,8 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-ufs-upiu.patch
     ] else [ ])
     ++ (if maintenance then [ ../patches/shiba-slot-confirm.patch ../patches/shiba-slot-return.patch ] else [ ])
-    ++ (if keymint || keymintTest then [ ../patches/shiba-trusty-keymint.patch ] else [ ])
+    ++ (if trusty then [ ../patches/shiba-trusty-keymint.patch ] else [ ])
+    ++ (if storageProbe then [ ../patches/shiba-storage-probe.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -47,10 +50,11 @@ kernel.overrideAttrs (old: {
     ${if usb then "bash scripts/config --enable TYPEC --enable TYPEC_TCPM --enable TYPEC_TCPCI --enable SHIBA_USB_RECONNECT" else ""}
     ${if geometryTest then "bash scripts/config --enable SHIBA_UFS_GEOMETRY_TEST" else ""}
     ${if readyTest then "bash scripts/config --enable SHIBA_UFS_READY_TEST" else ""}
-    ${if keymint || keymintTest then "bash scripts/config --enable VIRTUALIZATION --enable KVM --enable SHIBA_TRUSTY_TRANSPORT" else ""}
+    ${if trusty then "bash scripts/config --enable VIRTUALIZATION --enable KVM --enable SHIBA_TRUSTY_TRANSPORT" else ""}
+    ${if storageProbe then "bash scripts/config --enable SHIBA_STORAGE_PROBE" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data

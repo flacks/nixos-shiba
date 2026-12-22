@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`01bdeeb1eeded426acd23ed618bfddfeff16ef03`. Verify the v4, maintenance,
+`622b3844b5f49d1a801ade9f202043e1dceb11ae`. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
 ```sh
@@ -714,6 +714,7 @@ git -C "$LINUX_SHIBA" diff --full-index 972550cb5b9d f8358128f150 -- drivers | c
 git -C "$LINUX_SHIBA" diff --full-index 253db8ce1e22 69617bae2f24 -- drivers include/ufs | cmp - patches/shiba-ufs-owner.patch
 git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 256e13c5b974 -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 064257098e00 e6b13f98e185 -- drivers | cmp - patches/shiba-ufs-geometry.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 622b3844b5f4 -- drivers/trusty | cmp - patches/shiba-storage-probe.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2153,8 +2154,9 @@ three probes and a 65,536-block model takes one. The latter leaves two
 other one-frame completions to explain. The
 [startup path](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/rpmb_key.c#134)
 can also issue a one-block read, and other clients share the LUN.
-The trace leaves the physical capacity unresolved. The NixOS RPMB
-policy remains unchanged.
+The trace alone leaves the physical capacity unresolved. The later
+[cached UFS geometry test](#cached-ufs-geometry-test) measured the
+65,536-block case. The NixOS RPMB policy remains unchanged.
 
 #### Storage proxy open order
 
@@ -2216,6 +2218,57 @@ Both [UFS response-size windows](#ufs-response-sizes) matched the
 previous boot, including the initial reset. Keep the RPMB guard in place.
 The updater remained disabled. Two readbacks after the NixOS USB return
 matched all 36 opening ranges, and both slot states were unchanged.
+
+#### First Trusty storage request
+
+The temporary `storage-probe-1` profile connects once to the fixed
+`com.android.trusty.storage.proxy` port from inside the kernel. It
+classifies the first message, returns the receive buffer to Trusty and
+disconnects without sending a storage reply. The probe exposes only the
+category. It never returns a frame, file name, nonce or counter value.
+It has no UFS or file backend. The usual character
+device still accepts only the KeyMint hardware-info request.
+
+Build with the [handheld profile](#build) variables, the v4 factory
+audit and the automatic USB reconnect initrd.
+
+```sh
+probe=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageProbeKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-probe-1.img"
+python3 -B tests/handheld-image.py --storage-probe "$probe" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-probe --kernel "$probe" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use the temporary USB boot procedure with `--trial storage-probe-1`.
+The UART verifier requires `shiba_trial=usb-reconnect-2`,
+`shiba.storage_probe=1` and `kvm-arm.mode=protected`. Before unlocking,
+verify the live kernel and stage 1 identity. Run the hardware-info client
+before and after the following commands from the privileged stage 1 shell.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/virtio/devices/*/storage_probe
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'observe\n' > "$1"
+cat "$1"
+```
+
+Reading the attribute has no side effects. The write consumes the
+only attempt for this boot, including on timeout or disconnect. The
+five-second observation window starts after the connection request
+is queued. Channel setup and shutdown have their own transport timeouts.
+Read the attribute again if the write reported an error.
+
+The [test](../tests/handheld-storage-probe.c) runs the probe with a
+simulated channel, including late messages, wrong peers, refused
+connections and repeated triggers. The [reference storage test](#direct-storage-request-test)
+compares the classifier with the independent proxy decoder on AOSP
+client messages. A request category alone cannot establish that Trusty
+mounted storage or that KeyMint can generate a key.
 
 #### Trusty log counters
 

@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as tmp:
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         wrong = [s for s in symbols if not s.endswith(" shiba_tcpm_driver")]
-        if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry"):
+        if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry", "--storage-probe"):
             wrong.append(f"{base} d shiba_tcpm_driver")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected USB reconnect driver", kernel=altered)
@@ -95,10 +95,15 @@ with tempfile.TemporaryDirectory() as tmp:
         (altered / "System.map").write_text("\n".join(symbols + [f"{base} T shiba_ufs_rpmb_open"]) + "\n")
         pack(dest, "Unexpected RPMB reader", kernel=altered)
         wrong = [s for s in symbols if not s.endswith(" trusty_driver_init")]
-        if mode not in ("--keymint", "--keymint-test"):
+        if mode not in ("--keymint", "--keymint-test", "--storage-probe"):
             wrong.append(f"{base} t trusty_driver_init")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected Trusty transport", kernel=altered)
+        wrong = [s for s in symbols if not s.endswith(" dev_attr_storage_probe")]
+        if mode != "--storage-probe":
+            wrong.append(f"{base} d dev_attr_storage_probe")
+        (altered / "System.map").write_text("\n".join(wrong) + "\n")
+        pack(dest, "Unexpected Trusty storage probe", kernel=altered)
         wrong = [s for s in symbols if not s.endswith(" dev_attr_keymint_counts")]
         if mode != "--keymint-test":
             wrong.append(f"{base} d dev_attr_keymint_counts")
@@ -114,7 +119,7 @@ with tempfile.TemporaryDirectory() as tmp:
             wrong.append(f"{base} d dev_attr_keymint_rx_ring")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected Trusty RX ring reader", kernel=altered)
-        if mode in ("--keymint", "--keymint-test"):
+        if mode in ("--keymint", "--keymint-test", "--storage-probe"):
             wrong = [f"{base} d {s.split()[2]}" if s.endswith("_trusty_driver_init7") else s
                      for s in symbols]
             (altered / "System.map").write_text("\n".join(wrong) + "\n")
@@ -127,6 +132,10 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit("Incorrect UFS readiness marker")
     if v4 and (b"shiba.ufs_geometry=1" in dest.read_bytes()[:4096]) != (mode == "--ufs-geometry"):
         sys.exit("Incorrect UFS geometry marker")
+    if v4 and (b"shiba.storage_probe=1" in dest.read_bytes()[:4096]) != (mode == "--storage-probe"):
+        sys.exit("Incorrect storage probe marker")
+    if mode == "--storage-probe" and b"kvm-arm.mode=protected" not in dest.read_bytes()[:4096]:
+        sys.exit("Missing protected KVM mode")
     if (dest.stat().st_mode & 0o777) != 0o600:
         sys.exit("Wrong output mode")
     dest.write_bytes(b"preserve")
