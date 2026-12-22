@@ -33,6 +33,7 @@ void ro_use_simulator(void);
 void ro_use_queue(void);
 void check_denied_probe(const void *body, size_t length);
 void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, bool miss);
+void check_ufs_session_end(unsigned int expected);
 #endif
 void ro_test_session(void);
 void ro_configure(unsigned capacity, unsigned fail_probe);

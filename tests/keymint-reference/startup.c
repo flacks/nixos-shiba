@@ -371,6 +371,15 @@ int main(int argc, char **argv)
 
 				if (external && ready)
 					ro_test_session();
+#ifdef SHIBA_QUEUE_CLIENT
+				if (external) {
+					/* Mirror only replies received intact. A ready
+					 * session adds a counter, a pair and a single.
+					 */
+					unsigned int n = scenarios[i].probes - !!scenarios[i].fail_at;
+					check_ufs_session_end(n + (ready ? 3 : 0));
+				}
+#endif
 				puts(ready ? "TP" : "unavailable");
 				return 0;
 			}

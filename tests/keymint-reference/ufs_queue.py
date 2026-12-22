@@ -13,7 +13,7 @@ BASE = HERE.parents[1] / "pkgs/kernel-handheld/config"
 REQUIRED = {"SHIBA_UFS_HANDOFF", "SHIBA_UFS_ROOT_WRITE", "SCSI_UFSHCD"}
 DISABLED = {
     "MODULES", "CHR_DEV_SG", "BLK_DEV_BSG", "BLK_DEV_BSGLIB", "SCSI_UFS_BSG", "RPMB",
-    "SHIBA_SLOT_CONFIRM", "SHIBA_UFS_GPT_ROLLBACK_TEST",
+    "SHIBA_SLOT_CONFIRM", "SHIBA_UFS_GPT_ROLLBACK_TEST", "SHIBA_UFS_TRUSTY_READ",
     "SHIBA_UFS_PREFIX_WRITE_TEST", "SHIBA_UFS_BLOCK_WRITE_TEST", "SHIBA_UFS_FILESYSTEM_TEST",
     "SHIBA_UFS_IMAGE_RESTORE_TEST", "SHIBA_UFS_GPT_TEST", "SHIBA_UFS_GPT_REPAIR_TEST",
 }
@@ -60,7 +60,7 @@ def response_headers(fixture, kernel):
     header = structure(uapi, "utp_upiu_header")
     names = ("UFS_UPIU_RPMB_WLUN", "UPIU_RSP_FLAG_UNDERFLOW", "UPIU_RSP_FLAG_OVERFLOW")
     (directory / "ufs.h").write_text(
-        "typedef uint8_t __u8;\n"
+        "#pragma once\ntypedef uint8_t __u8;\n"
         + re.search(r"#define UFS_SENSE_SIZE\s+\d+", ufs)[0] + "\n"
         + between(ufs, "enum upiu_response_transaction {", "\n};") + "\n};\n"
         + "enum {\n"
@@ -89,7 +89,7 @@ def owner_state(kernel, core):
     return fields, steps
 
 
-def prepare(tmp, kernel, config=BASE, *, ready=False):
+def prepare(tmp, kernel, config=BASE, *, ready=False, adapter=False):
     policy = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
     scsi = (kernel / "include/scsi/scsi_proto.h").read_text()
@@ -110,21 +110,31 @@ def prepare(tmp, kernel, config=BASE, *, ready=False):
     options = profile(config.read_text())
     if ready and "#define CONFIG_SHIBA_UFS_READY_TEST " not in options:
         options += "#define CONFIG_SHIBA_UFS_READY_TEST 1\n"
+    if adapter:
+        assert "#define CONFIG_SHIBA_UFS_READY_TEST " not in options
+        options += "#define CONFIG_SHIBA_UFS_TRUSTY_READ 1\n"
     owner = ""
     fields = ""
-    if "#define CONFIG_SHIBA_UFS_READY_TEST " in options:
+    if adapter or "#define CONFIG_SHIBA_UFS_READY_TEST " in options:
         response_headers(tmp, kernel)
         private = (kernel / "drivers/ufs/core/ufshcd-priv.h").read_text()
         scsi_lun = (kernel / "include/scsi/scsi.h").read_text()
-        fields, steps = owner_state(kernel, core)
         owner = (
             between(scsi_lun, "static inline int scsi_is_wlun(", "\n}") + "\n}\n"
             + between(private, "static inline u8 ufshcd_scsi_to_upiu_lun(", "\n}") + "\n}\n"
-            + steps
             + between(core, "static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(", "\n}") + "\n}\n"
-            + between(core, "static bool shiba_ready_admit(", "\n}") + "\n}\n"
         )
-        assert queue.index("!shiba_ready_admit(hba, cmd)") < queue.index("shiba_ufs_data_guard_active()")
+        if adapter:
+            host = (kernel / "include/ufs/ufshcd.h").read_text()
+            fields = between(host, "#if IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)\n\tstruct {",
+                             "#endif").split("\n", 1)[1]
+            owner += '#include "shiba-rpmb-ufs.h"\n'
+            assert queue.index("!shiba_ufs_rpmb_admit(") < cutoff
+            assert queue.index("shiba_ufs_rpmb_prepare(") < queue.index("ufshcd_map_sg(")
+        else:
+            fields, steps = owner_state(kernel, core)
+            owner += steps + between(core, "static bool shiba_ready_admit(", "\n}") + "\n}\n"
+            assert queue.index("!shiba_ready_admit(hba, cmd)") < queue.index("shiba_ufs_data_guard_active()")
     (tmp / "queue-config.h").write_text(options)
     (tmp / "queue-fields.h").write_text(fields)
     # Both the flake input and the handheld worktree are supported. The

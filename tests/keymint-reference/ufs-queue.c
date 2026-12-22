@@ -10,7 +10,7 @@
 #include "queue-config.h"
 
 #define IS_ENABLED(option) (option)
-#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST) || IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
 #include <endian.h>
 #include <pthread.h>
 typedef uint16_t u16, __be16;
@@ -36,6 +36,11 @@ struct ufs_hba {
 	bool mcq_enabled;
 	bool pm_op_in_progress, silence_err_logs;
 	struct { unsigned last_hibern8_exit_tstamp; } ufs_stats;
+#if IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
+	struct Scsi_Host *host;
+	struct scsi_device *ufs_rpmb_wlun;
+	struct { bool b_advanced_rpmb_en; u8 rpmb_region_size[4]; } dev_info;
+#endif
 #include "queue-fields.h"
 };
 struct Scsi_Host { struct ufs_hba hba; };
@@ -100,11 +105,15 @@ static bool rejected(const uint8_t *cdb, unsigned len, unsigned dir, unsigned by
 	armed = root;
 #if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
 	assert(!pthread_mutex_init(&host.hba.shiba_ready.lock, NULL));
+#elif IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
+	assert(!pthread_mutex_init(&host.hba.shiba_rpmb.lock, NULL));
 #endif
 	int result = ufshcd_queuecommand(&host, &cmd);
 #if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
 	shiba_ready_revoke(&host.hba);
 	assert(!pthread_mutex_destroy(&host.hba.shiba_ready.lock));
+#elif IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
+	assert(!pthread_mutex_destroy(&host.hba.shiba_rpmb.lock));
 #endif
 
 	assert(result == 0 || result == REACHED_CONTROLLER);
@@ -141,7 +150,7 @@ void check_queue_controls(void)
 	/* Check the existing no-data readiness path before considering a
 	 * transport. This fixture stops before any device command.
 	 */
-#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
+#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST) || IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
 	assert(rejected(ready, 6, DMA_NONE, 0, 0xc144, true, false));
 #else
 	assert(!rejected(ready, 6, DMA_NONE, 0, 0xc144, true, false));

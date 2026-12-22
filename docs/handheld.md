@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`cffc82c726710011bf49a742bf622339a4176721`. Verify the v4, maintenance,
+`064257098e00b86226af36cfc664d9d4d5680015`. Verify the v4, maintenance,
 KeyMint, readiness and reconnect patches separately with
 
 ```sh
@@ -1390,11 +1390,13 @@ behavior. The tests use no live SG ioctl or Trusty connection.
 
 #### Kernel read transaction prototype
 
-The `linux-shiba` handheld branch contains
-`drivers/ufs/core/shiba-rpmb-read.c` and its private header. The object
-is built only when explicitly requested. It has no hardware backend,
-device node, exported symbol or boot image integration. The UFS queue
-guard above stays in effect.
+The `linux-shiba` handheld branch contains the transaction reader in
+`drivers/ufs/core/shiba-rpmb-read.c` and the UFS transport in
+`drivers/ufs/core/shiba-rpmb-ufs.c`. Only the opt-in
+`CONFIG_SHIBA_UFS_TRUSTY_READ` build links them. No client opens the
+transport. It has no registered device, exported symbol, userspace
+interface or automatic startup request. The packaged kernels keep the
+queue policy above. All adapter tests below run on the host.
 
 The caller supplies an operation, a starting address, a block count
 and a 16-byte nonce. The kernel constructs a zero-initialized request
@@ -1457,7 +1459,7 @@ The tests use the kernel's SCSI sense normalizer and replay the
 observed startup sequence before the first capacity probe. Two
 readiness checks lead to one OUT and one IN. Teardown races with
 each of those four callbacks. The synthetic replies stay in the fixture.
-Trusty must authenticate real replies. The fixture compiles the adapter
+Trusty must verify successful reads. The fixture compiles the adapter
 lock and ownership transitions from the [USB test](#no-data-readiness-test).
 It uses opaque command tokens, with no SCSI submission path. The phone’s
 response fields on a capacity miss remain unknown.
@@ -1491,8 +1493,9 @@ When the adapter has no independent count, it leaves
 
 `SHIBA_RPMB_TRUSTY_AUTHENTICATES` admits those two results for the
 read-only counter and data operations. It still requires the frame
-callback's exact byte count. Its caller must pass every returned frame
-to Trusty for authentication before use. A contradiction in the
+callback's exact byte count. Trusty must verify successful data and
+counters before relying on them. The UFS transport independently checks
+address failures against region zero. A contradiction in the
 controller status, header, sense, coverage or count gives
 `SHIBA_INVALID` and closes the port under either policy.
 
@@ -1502,6 +1505,43 @@ the receipt count held fixed. They inject 363 completion failures
 across the counter query and one- and two-block reads. Each failure
 closes the adapter, returns an empty output buffer and prevents any
 retry on the same port.
+
+#### Opt-in UFS transport
+
+The adapter takes a SCSI device reference and claims the Shiba host's
+RPMB logical unit once. It requires the single-queue controller and
+legacy RPMB mode. The ordinary guard still checks discovery INQUIRY.
+After the claim, the queue checks the command pointer, exact device,
+passthrough flag, CDB, direction and buffer length before DMA. A second
+dispatch of the same command closes the port. The only OUT payload is
+the reader's own zero-initialized counter or data query.
+
+The transport maps the reader's aligned heap buffers directly. It
+fills the response slot with markers before submission and snapshots
+the raw controller status, task tag, UPIU, marker coverage, SCSI result
+and residual before descriptor reuse. It checks the result and residual
+again after synchronous completion. The IN stays pending until the
+reader validates every frame. Reset, abort and removal revoke ownership.
+The caller must keep the host alive and stop new callers before closing.
+
+The pinned Trusty storage code returns `-ENOENT` for an address failure
+before comparing the MAC or nonce. The adapter therefore uses the UFS
+descriptor's cached region-zero size, in units of 512 data blocks. It
+rejects missing or unrepresentable geometry, an in-range address failure,
+a successful out-of-range read and any pair crossing the boundary. Only
+an intact one-block miss outside the region can reach the caller. This
+is a consistency check. It cannot authenticate an error response.
+
+The [host test](../tests/keymint-reference/ufs-adapter.c) runs the
+kernel adapter, queue gate and completion conversion with simulated
+block requests and descriptor memory. It checks counter, single, pair,
+last-block and capacity-miss handling plus 34 fault cases. The AOSP
+startup test mirrors the accepted requests from each 32,768-block
+simulator session on a single adapter. It compares every generated
+request byte, response size and miss decision. Three interrupted
+sessions stop after zero, one and two complete probes. The simulator
+supplies the client replies throughout. Actual DMA, response fields on
+the Pixel and a live Trusty storage connection remain untested.
 
 #### What a successful completion can establish
 
@@ -1942,8 +1982,9 @@ written with the same value as its marker appears unchanged.
 The 12 extra changes are consistent with padding. Two observations
 cannot establish the alignment or how a controller handles a short
 reply. A changed marker proves only that the byte changed in memory.
-The [simulated reader](#what-a-successful-completion-can-establish)
-continues to require an independent count.
+The strict reader policy requires an independent count. The
+[opt-in UFS transport](#opt-in-ufs-transport) leaves that count unknown
+and applies the read-only Trusty policy.
 
 `--check-markers` checks all 15 records in order. It requires the
 fixed startup notice followed by success, matching raw status and

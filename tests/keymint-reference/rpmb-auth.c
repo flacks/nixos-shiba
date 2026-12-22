@@ -65,6 +65,13 @@ int main(void)
 	good.key_mac = mac;
 	assert(!rpmb_check_response("read", RPMB_RESP_DATA_READ, &good, 1,
 				    &mac, &nonce, &address, 0));
+	/* Capacity discovery consumes an address failure before the MAC check. */
+	changed = good;
+	memset(changed.data, 0, sizeof(changed.data));
+	changed.result = rpmb_u16(RPMB_RES_ADDR_FAILURE);
+	assert(rpmb_check_response("read", RPMB_RESP_DATA_READ, &changed, 1,
+				   &mac, &nonce, &address, 0) == -ENOENT);
+	assert(!mac_errors);
 
 	for (size_t cut = 0; cut < sizeof(good); cut++) {
 		memset(&changed, 0, sizeof(changed));

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Replay a supplied response and data buffer after synthetic completion.
- * No command is created or submitted. The two lengths are independent.
- */
+/* Replay supplied responses and run the opt-in queue in memory. */
 #include <stddef.h>
 #include <scsi/scsi_device.h>
 
+/* The startup binary also links the ordinary handheld queue controls. */
+#define shiba_ufs_root_write_enabled adapter_root_write_enabled
+#define check_security_cdb adapter_security_cdb
+#define check_queue_controls adapter_queue_controls
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "ufs-queue.c"
@@ -31,3 +33,5 @@ int shiba_test_scsi_return(struct utp_upiu_rsp *rsp, unsigned int ocs,
 #include "return-tail.h"
 	return ret;
 }
+
+#include "ufs-adapter.c"

@@ -196,6 +196,11 @@ def function(source, signature):
     return source[start:source.index("\n}", start) + 2] + "\n"
 
 
+def marker(kernel):
+    header = (kernel / "drivers/ufs/core/shiba-rpmb-ufs.h").read_text()
+    return function(header, "static inline u8 shiba_ready_marker(")
+
+
 def status_header(kernel, core):
     """Build the real conversion from raw UFS completion to SCSI result."""
     host = (kernel / "drivers/ufs/host/ufs-exynos.c").read_text()
@@ -256,7 +261,7 @@ def main(kernel):
                                        "ufshcd_release_scsi_cmd(")
         (tmp / "ready-completion.h").write_text(completion[completion.index("#if"):])
         (tmp / "ready-marker.h").write_text(
-            function(core, "static u8 shiba_ready_marker(")
+            marker(kernel)
             + function(core, "static void shiba_ready_init_response(")
             + function(core, "static void shiba_ready_log_marker("))
         (tmp / "ready-ops.h").write_text(

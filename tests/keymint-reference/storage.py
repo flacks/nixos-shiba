@@ -251,7 +251,7 @@ if __name__ == "__main__":
         headers(tmp, inputs)
         here = Path(__file__).parent
         exe = simulator.executable(tmp)
-        reader = rpmb_reader.build(tmp, args.kernel) if args.kernel else None
+        reader = rpmb_reader.build(tmp, args.kernel) if args.kernel else []
         if models:
             shutil.copy(exe, models / "shiba-storage-proxy-test")
             shutil.copy(here / "simulator.py", models)
@@ -263,7 +263,7 @@ if __name__ == "__main__":
             queue = []
             if args.kernel and alternate:
                 queue = ["-DSHIBA_QUEUE_TEST", "-DSHIBA_QUEUE_CLIENT", "-pthread",
-                         here / "ufs-queue.c", here / "ufs.c", reader]
+                         here / "ufs-queue.c", here / "ufs.c", *reader]
             run(tmp, "startup.c", here / "readonly.c", MODEL, here / "readonly-test.c", here / "mount.c",
                 *queue,
                 f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}",

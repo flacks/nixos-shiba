@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the unlinked Shiba RPMB read transaction with in-memory callbacks."""
+"""Run Shiba RPMB transactions and the UFS adapter against memory fixtures."""
 from pathlib import Path
 import re
 import subprocess
@@ -12,9 +12,20 @@ import ufs_ready
 
 
 def completion_fixture(fixture, kernel, core):
-    """Compile only the response side of the UFS and SCSI paths."""
-    ufs_queue.prepare(fixture, kernel, ready=True)
+    """Compile the guarded UFS queue and both response paths."""
+    ufs_queue.prepare(fixture, kernel, adapter=True)
     (fixture / "ready-status.h").write_text(ufs_ready.status_header(kernel, core))
+    for path in ("linux/blk-mq.h", "linux/soc/samsung/shiba-ufs.h", "linux/unaligned.h",
+                 "scsi/scsi.h", "ufs/ufshcd.h"):
+        (fixture / path).parent.mkdir(parents=True, exist_ok=True)
+        (fixture / path).touch()
+    header = (kernel / "include/scsi/scsi_cmnd.h").read_text()
+    (fixture / "scsi/scsi_cmnd.h").write_text(
+        ufs_ready.function(header, "static inline unsigned int scsi_get_resid("))
+    completion = ufs_queue.between(core, "cmd->result = ufshcd_transfer_rsp_status(",
+                                   "ufshcd_release_scsi_cmd(")
+    assert "shiba_ufs_rpmb_complete(hba, cmd, ufshcd_get_tr_ocs(lrbp, cqe));" in completion
+    (fixture / "adapter-completion.h").write_text(completion)
     # The Linux RPMB caller requests no residual. Flag a change to that
     # caller instead of silently testing an obsolete return convention.
     rpmb = (kernel / "drivers/ufs/core/ufs-rpmb.c").read_text()
@@ -38,14 +49,9 @@ def build(tmp, kernel, standalone=False):
     headers = fixture / "linux"
     headers.mkdir(parents=True)
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
-    extra = []
-    if standalone:
-        extra.append(completion_fixture(fixture, kernel, core))
-    else:
-        ufs_queue.response_headers(fixture, kernel)
+    adapter = completion_fixture(fixture, kernel, core)
     fields, steps = ufs_queue.owner_state(kernel, core)
-    markers = ufs_queue.between(core, "static u8 shiba_ready_marker(",
-                                "static void shiba_ready_log_marker(")
+    markers = ufs_ready.marker(kernel) + ufs_ready.function(core, "static void shiba_ready_init_response(")
     (fixture / "owner.h").write_text("struct ufs_hba {\n" + fields + "};\n" + steps + markers)
     if standalone:
         # Replay the SCSI path's response-slot initialization before each short copy.
@@ -64,7 +70,7 @@ def build(tmp, kernel, standalone=False):
         (headers / header).touch()
     # Exercise the same sense normalization used by the kernel object.
     scsi = fixture / "scsi"
-    scsi.mkdir()
+    scsi.mkdir(exist_ok=True)
     common = (kernel / "include/scsi/scsi_common.h").read_text()
     proto = (kernel / "include/scsi/scsi_proto.h").read_text()
     device = (kernel / "include/scsi/scsi_device.h").read_text()
@@ -78,14 +84,22 @@ def build(tmp, kernel, standalone=False):
         + re.search(r"#define UNIT_ATTENTION\s+0x[0-9a-f]+", proto)[0] + "\n"
         + common[common.index("struct scsi_sense_hdr {"):common.index("extern bool scsi_normalize_sense")]
         + source[start:stop] + "\n")
-    output = fixture / ("test" if standalone else "reader.o")
-    subprocess.run([
+    flags = [
         "cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
         "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", fixture,
-        "-I", kernel / "drivers/ufs/core", "-DREADER_TEST" if standalone else "-c",
-        Path(__file__).with_name("rpmb-reader.c"), *extra, "-o", output,
-    ], check=True)
-    return output
+        "-I", kernel / "drivers/ufs/core",
+    ]
+    reader = Path(__file__).with_name("rpmb-reader.c")
+    if standalone:
+        output = fixture / "test"
+        subprocess.run([*flags, "-DREADER_TEST", reader, adapter, "-o", output], check=True)
+        return output
+    objects = []
+    for source in (reader, adapter):
+        obj = fixture / (source.stem + ".o")
+        subprocess.run([*flags, "-c", source, "-o", obj], check=True)
+        objects.append(obj)
+    return objects
 
 
 if __name__ == "__main__":

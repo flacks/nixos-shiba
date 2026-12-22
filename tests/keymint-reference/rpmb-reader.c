@@ -448,6 +448,9 @@ static const struct outcome fixed_reset = {
 	.sense = { 0x70, [2] = 6, [7] = 10, [12] = 0x29 },
 };
 
+void check_ufs_query(const struct shiba_rpmb_query *query, const struct rpmb_frame *wire,
+		     size_t bytes, bool miss);
+
 /* The AOSP client supplies an independent, complete reference request.
  * No bytes from the fixture are used as the client's authenticated data.
  */
@@ -468,6 +471,7 @@ void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, 
 	assert(f.checks == 1 && f.sends == 1 && f.receives == 1);
 	assert(atomic_read(&f.port.phase) == READY);
 	finish(&f);
+	check_ufs_query(&f.query, &wire, response_bytes, miss);
 	if (miss && be16toh(wire.addr) == UINT16_MAX) {
 		/* Replay the observed TUR sequence before the first discovery probe. */
 		init(&f, &wire);
@@ -482,6 +486,8 @@ void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, 
 
 #ifdef READER_TEST
 #include "prepare.h"
+
+void check_ufs_adapter(void);
 
 int shiba_test_scsi_return(struct utp_upiu_rsp *rsp, unsigned int ocs,
 			   void *buffer, unsigned int bufflen, int *reported_resid);
@@ -1107,6 +1113,7 @@ int main(void)
 	struct fixture f;
 
 	check_inputs();
+	check_ufs_adapter();
 	check_reset(&counter);
 	check_reset(&pair);
 	check_lifetime(&pair);
