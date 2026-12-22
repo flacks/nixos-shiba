@@ -26,7 +26,6 @@ static handle_t channel = 1;
 static unsigned capacity, fail_probe;
 static bool external, adapter;
 #ifdef SHIBA_ADAPTER_AUTH
-#include "../handheld-storage-kind.h"
 static struct adapter_test device;
 
 void ro_use_adapter(unsigned int blocks, unsigned int fail_at)
@@ -38,34 +37,14 @@ void ro_use_adapter(unsigned int blocks, unsigned int fail_at)
 	};
 }
 
-/* Check the observer against the actual AOSP packet before the independent
- * proxy decoder passes the typed operation to the simulated device.
- */
-static int classified_read(void *category, const struct model_query *query, uint8_t *response)
-{
-	const char *expected = query->kind == RO_COUNTER ? "counter" :
-		query->count == 2 ? "read-pair" :
-		query->first == UINT16_MAX ? "read-last" : "read-single";
-
-	assert(!strcmp(category, expected));
-	return test_ufs_read(&device, query, response);
-}
-
 static size_t adapter_serve(const void *wire, size_t size, struct ro_reply *reply)
 {
 	struct model_reply packet;
-	const char *category = shiba_storage_kind(wire, size);
 
 	assert(capacity == device.capacity);
-	size_t n = shiba_storage_dispatch(wire, size, &packet, capacity, classified_read, (void *)category);
-	if (packet.header.result == MODEL_ABSENT)
-		assert(!strcmp(category, "file-open"));
+	size_t n = test_ufs_exchange(&device, wire, size, &packet);
+
 	memcpy(reply, &packet, sizeof(*reply));
-	if (reply->header.result) {
-		assert(n == sizeof(reply->header));
-		for (size_t i = 0; i < sizeof(reply->payload); i++)
-			assert(!reply->payload[i]);
-	}
 	return n;
 }
 
@@ -119,9 +98,13 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 
 	size_t n;
 #ifdef SHIBA_ADAPTER_AUTH
-	if (adapter)
+	if (adapter) {
 		n = adapter_serve(wire, size, &reply);
-	else
+		if (!n) {
+			observed.refused++;
+			return ERR_IO;
+		}
+	} else
 #endif
 		n = ro_serve(wire, size, &reply, capacity);
 #ifdef SHIBA_QUEUE_CLIENT
@@ -307,6 +290,14 @@ static void denied(const void *wire, size_t size)
 
 	memset(&reply, 0xaa, sizeof(reply));
 	size_t n = shiba_storage_dispatch(wire, size, &reply, capacity, should_not_dispatch, NULL);
+#ifdef SHIBA_ADAPTER_AUTH
+	if (adapter) {
+		struct model_reply actual;
+
+		assert(test_ufs_exchange(&device, wire, size, &actual) == n);
+		assert(!memcmp(&actual, &reply, sizeof(reply)));
+	}
+#endif
 	if (size < sizeof(reply.header)) {
 		assert(!n);
 	} else {
@@ -433,6 +424,38 @@ static void test_counter(void)
 #endif
 	assert(observed.counter == 1 && data[0] == RO_COUNTER);
 }
+
+#ifdef SHIBA_ADAPTER_AUTH
+void ro_first_read(bool fail)
+{
+	uint64_t file = UINT64_MAX;
+	unsigned blocks = UINT16_MAX + 1u;
+
+	/* Only the request class was observed. Use a synthetic address. */
+	ro_use_adapter(blocks, fail ? 1 : 0);
+	device.first = true;
+	ro_configure(blocks, 0);
+	if (fail) {
+		assert(ro_probe(4) == -EIO);
+		assert(!observed.data && observed.refused == 1 && !observed.misses);
+		check_ufs_session_end(1);
+		return;
+	}
+	assert(!ro_probe(4) && observed.data == 1);
+	check_wire();
+	assert(ro_write_blocks(4, 1, false) == ERR_GENERIC);
+	assert(ro_write_blocks(4, 2, true) == ERR_GENERIC);
+	assert(ns_open_file(channel, "0", &file, true) < 0 && file == UINT64_MAX);
+	assert(ns_open_file(channel, "alternate/0", &file, true) < 0 && file == UINT64_MAX);
+	assert(ns_open_file(channel, "persist/0", &file, true) < 0 && file == UINT64_MAX);
+	assert(ns_open_file(channel, "0/other", &file, true) < 0 && file == UINT64_MAX);
+	assert(ns_open_file(channel, "alternate/0", &file, false) < 0 && file == UINT64_MAX);
+	assert(observed.absent == 3 && observed.refused == 4);
+	assert(!ro_probe(UINT16_MAX) && observed.data == 2 && !observed.misses);
+	test_counter();
+	check_ufs_session_end(3);
+}
+#endif
 
 void ro_test_session(unsigned blocks)
 {

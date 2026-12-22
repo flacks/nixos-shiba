@@ -700,7 +700,8 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`9409ea8672e6d82cb5010bcf80052a9b396704d7`. Verify the v4, maintenance,
+`0feef73fce8a6fe5ce44e55b4c7ea2082fa7f171`. The packaged storage observer
+remains pinned to the no-reply build tested on the Pixel. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
 ```sh
@@ -1562,7 +1563,9 @@ SHIBA_TRUSTY_STORAGE_HOST="$host" python3 -B tests/keymint-reference/storage.py 
 ```
 
 In this mode the pinned AOSP client receives the actual frames returned
-by the simulated UFS adapter. The decoder passes only the validated read
+by the simulated UFS adapter. Linux uses the same decoder for the
+category-only observer and `drivers/trusty/shiba-storage.c`. The decoder
+passes only the validated read
 operation, start address, frame count and nonce to the adapter. A counter
 query requests one response and carries a block count of zero on the wire.
 Writes, malformed packets and pairs crossing the capacity limit stop
@@ -1587,9 +1590,44 @@ the UFS padding mask of 3. Every data phase uses a bounce buffer.
 | Either size, dedicated TDP required early | Size discovery passed. The missing persistent file stopped registration. |
 | Underflow on the only probe, or probe 1, 2 or 3 of the smaller device | Each layout stopped on the failed probe and registered no client ports. |
 
-The test never sends packets to the Pixel. Physical DMA, the handset's
-response fields on a capacity miss and a live Trusty storage connection
-remain untested.
+The host test never sends packets to the Pixel. The [USB observer](#first-trusty-storage-request)
+connected to the live storage port without replying. These tests cover
+neither physical frame DMA nor the handset's response on a capacity miss.
+
+#### One Trusty read on the host
+
+The built-in kernel experiment pairs `CONFIG_SHIBA_TRUSTY_TRANSPORT`
+and `CONFIG_SHIBA_UFS_TRUSTY_READ` with `CONFIG_SHIBA_STORAGE_PROBE`
+disabled. The private `shiba_storage_first_read()` entry in
+`drivers/trusty/shiba-storage-first.h` requires a caller that holds both
+devices and an exclusive reader. It has no automatic invocation or
+userspace interface. The host tests use a simulated channel and devices.
+
+Only the 65,536-block geometry and the observed `read-single` class
+qualify. The callback checks the connected endpoints and copies one
+552-byte request before returning the receive buffer. The waiting thread
+validates the private copy and reserves a transmit buffer before device
+I/O. A successful reply consists of the 24-byte storage header and one
+512-byte frame. An incomplete transfer yields no reply. Linux wipes the
+private request and reply, and clears returned transmit buffers before
+reuse. The next request contributes only a category. The call consumes
+the single attempt even on error.
+
+The [channel fixture](../tests/keymint-reference/storage-first.c) runs
+18 cases plus a wrong-capacity control. It includes premature, duplicate
+and late messages, disconnect during a read, a failed submission and a
+missing follow-up. The pinned client starts with a single read at a
+synthetic address. The fixture submits the kernel's reply to the client's
+response check and injects a synthetic follow-up to test classification.
+The first-underflow case sends no reply. Separate startup tests exercise
+the kernel message handler directly across several requests on the same
+simulated UFS adapter. They compare malformed-message replies with the
+independent host model. They also check the exact outgoing query and
+refuse writes before queue allocation.
+
+The simulated follow-up cannot establish how the Pixel's Trusty service
+will react to a reply. A second request alone would not establish
+storage authentication, a successful mount or KeyMint availability.
 
 #### What a successful completion can establish
 

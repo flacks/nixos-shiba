@@ -357,6 +357,10 @@ int main(int argc, char **argv)
 		bool direct = false;
 #ifdef SHIBA_ADAPTER_AUTH
 		direct = argc == 3 && !strcmp(argv[1], "--ufs-adapter");
+		if (direct && (!strcmp(argv[2], "first-read") || !strcmp(argv[2], "first-underflow"))) {
+			ro_first_read(!strcmp(argv[2], "first-underflow"));
+			return 0;
+		}
 #endif
 		assert(HAS_FS_NSP && (argc == 2 || external || direct));
 #ifdef SHIBA_QUEUE_CLIENT

@@ -4,10 +4,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/types.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint16_t __be16;
+typedef uint32_t __be32;
 #define U16_MAX UINT16_MAX
 
 static u32 get_unaligned_le32(const void *p)
@@ -39,4 +42,4 @@ static bool memchr_inv(const u8 *p, u8 value, size_t len)
 	return false;
 }
 
-#include "storage-kind.h"
+#include "shiba-storage-message.h"

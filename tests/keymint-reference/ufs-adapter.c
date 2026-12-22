@@ -99,6 +99,11 @@ static void blk_mq_free_request(struct request *rq);
 static void kfree_sensitive(struct shiba_ufs_rpmb *ctx);
 static int blk_execute_rq(struct request *rq, bool head);
 #include "shiba-rpmb-ufs.c"
+#include "../handheld-storage-kind.h"
+#define cpu_to_le32(x) htole32(x)
+#define memzero_explicit explicit_bzero
+#include "shiba-storage.c"
+
 
 static void kfree_sensitive(struct shiba_ufs_rpmb *ctx)
 {
@@ -328,41 +333,51 @@ static void open_session(unsigned int blocks)
 	assert(session->capacity == blocks);
 }
 
-int test_ufs_read(void *data, const struct model_query *query, uint8_t *response)
-{
-	const struct adapter_test *test = data;
-	struct shiba_rpmb_query q = {};
-	struct shiba_rpmb_reply reply;
+#include "storage-first.c"
 
-	switch (query->kind) {
-	case RO_COUNTER:
-		assert(!query->first && query->count == 1);
-		q.operation = RPMB_GET_WRITE_COUNTER;
-		break;
-	case RO_DATA:
-		assert(query->first <= UINT16_MAX && (query->count == 1 || query->count == 2));
-		q.operation = RPMB_READ_DATA;
-		q.address = query->first;
-		q.blocks = query->count;
-		break;
-	default:
-		assert(0);
-	}
-	memcpy(q.nonce, query->nonce, sizeof(q.nonce));
+/* Send the private IPC packet straight to the kernel code. Only the
+ * emulated device below the UFS queue supplies data and completions.
+ */
+size_t test_ufs_exchange(const struct adapter_test *test, const void *wire, size_t size,
+			 struct model_reply *reply)
+{
+	struct shiba_storage_reply packet;
+
 	open_session(test->capacity);
 	sim.seal = test->seal;
-	unsigned int before = sim.sends;
+	unsigned int before = sim.sends, allocated = sim.allocated;
 	bool fail = test->fail_at == before + 1;
 
 	sim.fault = fail ? UNDERFLOW : CLEAN;
-	int bytes = shiba_ufs_rpmb_read(session, &q, &reply);
-	assert(sim.checks == 2 && sim.sends == before + 1 && sim.receives == sim.sends);
-	if (fail) {
-		assert(bytes < 0 && sim.host.hba.shiba_rpmb.closed);
-		return bytes;
+	memset(&packet, 0xee, sizeof(packet));
+	size_t bytes;
+
+	if (test->first && !before)
+		bytes = first_exchange(wire, size, &packet, fail ? F_UNDERFLOW : F_OK);
+	else
+		bytes = shiba_storage_exchange(session, wire, size, &packet);
+
+	static_assert(sizeof(packet) == sizeof(*reply));
+	memcpy(reply, &packet, sizeof(packet));
+	assert(bytes <= sizeof(packet) && bytes == reply->header.size);
+	for (size_t i = bytes; i < sizeof(packet); i++)
+		assert(!((const u8 *)&packet)[i]);
+	if (sim.sends == before) {
+		assert(sim.allocated == allocated);
+		assert(!bytes || (bytes == sizeof(reply->header) && reply->header.result));
+	} else {
+		const size_t offset = sizeof(struct model_header) + sizeof(struct model_transfer);
+
+		assert(sim.checks == 2 && sim.sends == before + 1 && sim.receives == sim.sends);
+		assert(size == offset + sizeof(sim.query));
+		assert(!memcmp((const u8 *)wire + offset, &sim.query, sizeof(sim.query)));
+		if (fail && test->first)
+			assert(!bytes && sim.host.hba.shiba_rpmb.closed);
+		else if (fail)
+			assert(reply->header.result == MODEL_IO && sim.host.hba.shiba_rpmb.closed);
+		else
+			assert(!reply->header.result && bytes > sizeof(reply->header));
 	}
-	assert(bytes == (int)(query->count * sizeof(struct rpmb_frame)));
-	memcpy(response, &reply, bytes);
 	return bytes;
 }
 
@@ -516,6 +531,7 @@ void check_ufs_adapter(void)
 {
 	check_queue_controls();
 	check_claim();
+	check_first_channel();
 	check_mapping(false);
 	check_mapping(true);
 }

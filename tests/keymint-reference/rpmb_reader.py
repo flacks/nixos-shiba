@@ -58,6 +58,23 @@ def completion_fixture(fixture, kernel, core):
     return Path(__file__).with_name("ufs-return.c")
 
 
+def storage_headers(fixture, kernel):
+    """Use the same message decoder and RPMB types on both sides of the bridge."""
+    headers = fixture / "linux"
+    headers.mkdir(exist_ok=True)
+    ipc = (kernel / "drivers/trusty/trusty-ipc.c").read_text()
+    (fixture / "tipc-header.h").write_text(
+        ufs_queue.between(ipc, "struct tipc_msg_hdr {", "enum tipc_ctrl_msg_types"))
+    (fixture / "ufs").mkdir(exist_ok=True)
+    (fixture / "ufs/shiba-rpmb.h").write_bytes((kernel / "include/ufs/shiba-rpmb.h").read_bytes())
+    rpmb = (kernel / "include/linux/rpmb.h").read_text()
+    start = rpmb.index("struct rpmb_frame {")
+    stop = rpmb.index("#if IS_ENABLED(CONFIG_RPMB)", start)
+    (headers / "rpmb.h").write_text(rpmb[start:stop])
+    for header in ("build_bug.h", "stddef.h", "string.h", "unaligned.h"):
+        (headers / header).touch()
+
+
 def build(tmp, kernel, standalone=False):
     fixture = tmp / "reader"
     headers = fixture / "linux"
@@ -76,11 +93,8 @@ def build(tmp, kernel, standalone=False):
             + clear.replace("lrbp->ucd_rsp_ptr", "rsp") + "\n}\n")
     # Use the kernel frame layout and operation numbers verbatim. The
     # host fixture supplies allocation, locking and byte-order helpers.
-    rpmb = (kernel / "include/linux/rpmb.h").read_text()
-    start = rpmb.index("struct rpmb_frame {")
-    stop = rpmb.index("#if IS_ENABLED(CONFIG_RPMB)", start)
-    (headers / "rpmb.h").write_text(rpmb[start:stop])
-    for header in ("slab.h", "string.h", "mutex.h", "atomic.h", "highmem.h"):
+    storage_headers(fixture, kernel)
+    for header in ("slab.h", "mutex.h", "atomic.h", "highmem.h"):
         (headers / header).touch()
     # Exercise the same sense normalization used by the kernel object.
     scsi = fixture / "scsi"
@@ -101,7 +115,7 @@ def build(tmp, kernel, standalone=False):
     flags = [
         "cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
         "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", fixture,
-        "-I", kernel / "drivers/ufs/core",
+        "-I", kernel / "drivers/ufs/core", "-I", kernel / "drivers/trusty",
     ]
     reader = Path(__file__).with_name("rpmb-reader.c")
     if standalone:

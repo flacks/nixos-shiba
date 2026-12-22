@@ -6,6 +6,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).parent / "keymint-reference"))
+import rpmb_reader
+
 source = (Path(sys.argv[1]) / "drivers/trusty/trusty-ipc.c").read_text()
 
 
@@ -40,12 +43,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'DEVICE_ATTR_ADMIN_RW(storage_probe)' in probe
     assert not any(word in probe for word in ("tipc_chan_queue_msg", "scsi_", "filp_open", "pr_info"))
     boundary = probe.index("static DEFINE_MUTEX(storage_lock)")
+    rpmb_reader.storage_headers(Path(tmp), Path(sys.argv[1]))
     (Path(tmp) / "storage-kind.h").write_text(probe[probe.index("static const char *shiba_storage_kind"):boundary])
-    (Path(tmp) / "probe.h").write_text(
-        extract("struct tipc_msg_hdr {", "enum tipc_ctrl_msg_types")
-        + probe[boundary:probe.index("static DEVICE_ATTR_ADMIN_RW")])
+    (Path(tmp) / "probe.h").write_text(probe[boundary:probe.index("static DEVICE_ATTR_ADMIN_RW")])
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-Wno-unused-parameter",
-                    "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp,
+                    "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp, "-I", trusty,
                     Path(__file__).with_name("handheld-storage-probe.c"), "-o", exe], check=True)
     subprocess.run([exe], timeout=10, check=True)
     reader = (trusty / "shiba-keymint-log.c").read_text()

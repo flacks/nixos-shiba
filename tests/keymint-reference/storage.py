@@ -267,8 +267,6 @@ if __name__ == "__main__":
                 queue = ["-DSHIBA_QUEUE_TEST", "-DSHIBA_QUEUE_CLIENT", "-pthread",
                          here / "ufs-queue.c", here / "ufs.c", *reader]
             if direct:
-                probe = (args.kernel / "drivers/trusty/shiba-storage-probe.h").read_text()
-                (tmp / "storage-kind.h").write_text(section(probe, "static const char *shiba_storage_kind("))
                 queue.extend(["-DSHIBA_ADAPTER_AUTH", here / "rpmb-auth.c"])
                 if "OPENSSL_INCLUDE_DIR" in os.environ:
                     queue.append("-I" + os.environ["OPENSSL_INCLUDE_DIR"])
@@ -281,6 +279,9 @@ if __name__ == "__main__":
                 f"-DSTORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED={alternate}", link=link)
             if alternate:
                 if direct:
+                    for scenario in ("first-read", "first-underflow"):
+                        subprocess.run([tmp / "test", "--ufs-adapter", scenario], timeout=10, check=True)
+                    print("Shiba kernel bridge passed first single read, malformed messages, write refusal and first underflow")
                     sizes = ("one", "three")
                     for scenario in (*sizes, "io-only", *simulator.FAULTS):
                         status = subprocess.check_output([tmp / "test", "--ufs-adapter", scenario],
