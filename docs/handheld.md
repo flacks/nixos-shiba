@@ -729,6 +729,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 5e3d0f317745 2eb77382e8e0 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 2eb77382e8e0 448e073bf6a7 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-missing.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 448e073bf6a7 32aab3b25e5d -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-fallback.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 32aab3b25e5d 641f6a1f2ccf -- drivers/trusty | cmp - patches/shiba-storage-command.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 641f6a1f2ccf 2de9c77f2b05 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-ready.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2994,6 +2995,69 @@ slot flags and no boot-component writes. No kernel faults, failed
 units or USB controller errors were found; a 1 MiB USB round trip
 matched. The complete command report stayed unchanged after unlock.
 UART capture ended with zero transmitted bytes and no errors.
+
+#### Ready acknowledgement and bounded connection
+
+The temporary `storage-ready-1` profile adds the standard response to
+the observed notification. The pinned
+[AOSP handler](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/proxy.c#213)
+sets a successful result and sends only the header. Its
+[response helper](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/trusty/storage/proxy/ipc.c#96)
+sets the response bit and preserves the operation ID. The trial
+matches that response only for a complete 24-byte request with
+command 30, zero flags, zero result and zero reserved field, after
+both missing-file responses. The reply is command 31, result zero
+and size 24, with the original operation ID.
+
+Build `$profile.storageReadyKernel` and use `--storage-ready` for
+packing and image tests. The UART profile is `storage-ready-1`,
+the boot marker is `shiba.storage_ready=1`, and the trigger is
+`ready-once`. Verify the exact running kernel, stage 1 SSH key and
+closed encrypted root as above. This remains a USB-only diagnostic.
+
+The root-only `shiba_storage_ready` attribute reports `idle`,
+`starting`, `ready` or `closed` without waiting for the trial's
+write callback to finish. `ready` means the acknowledgement was
+queued and the connection is still open. This lets a host start a
+hardware-info query after that point and check that the connection
+stayed ready until the query returned. It does not establish that
+a storage-backed KeyMint operation will succeed.
+
+The connection closes after its first subsequent request or after
+twenty seconds, whichever comes first. No subsequent request receives
+a reply. The maximum is twelve read/counter replies, two missing-file
+responses and one ready acknowledgement. The summary adds
+`ready=0|1`; `replies` includes that acknowledgement while `missing`
+still counts only the two file errors. `ready-timeout` with `ready=1`
+records expiry of the observation window, not failure of the preceding
+acknowledgement. Other failures use `ready-error`, `ready-refused`
+or `ready-channel-error`.
+
+The first control queries KeyMint hardware info before the trial,
+during the ready window and after the connection closes. No file I/O,
+RPMB data write, key generation or disk enrollment is enabled. The
+host fixture covers 124 outcomes, including early and repeated ready
+notifications, allocation and queue errors, disconnect, the twenty-second
+deadline, and read/write requests that must remain observation only.
+It verifies the exact acknowledgement bytes, no additional UFS command,
+admin-only status access, and the ready/closed state transitions.
+
+The first physical ready control reported
+`ready-timeout replies=11 pairs=4 distinct=4 repeats=0 file=none open=none msgflags=0 missing=2 command=none bytes=0 flags=0 ready=1`.
+The acknowledgement was the eleventh reply. No subsequent storage request
+arrived during the twenty-second window. KeyMint hardware info returned
+the same TEE version 3 result before, during and after it; the independent
+status attribute read `ready` immediately before and after the middle
+query, then `closed` after the bounded trial completed. All three queries
+ran on the same boot with the encrypted root closed. This establishes
+the connection control, not successful key generation or automatic unlock.
+
+SSH passphrase unlock reached the installed NixOS generation on that
+same boot. Two fresh readbacks matched all 36 opening ranges, with
+unchanged slot flags and no boot-component writes. Kernel, service and
+USB error checks passed, and a 1 MiB USB round trip matched. The trial
+summary remained unchanged after unlock. UART capture ended with zero
+transmitted bytes and no errors.
 
 #### Trusty log counters
 

@@ -75,7 +75,7 @@ def storage_headers(fixture, kernel):
         (headers / header).touch()
 
 
-def build(tmp, kernel, standalone=False, counter=False, third=False, last=False, pair=False, walk=False, open_probe=False, missing=False, fallback=False):
+def build(tmp, kernel, standalone=False, counter=False, third=False, last=False, pair=False, walk=False, open_probe=False, missing=False, fallback=False, ready=False):
     fixture = tmp / "reader"
     headers = fixture / "linux"
     headers.mkdir(parents=True)
@@ -120,21 +120,23 @@ def build(tmp, kernel, standalone=False, counter=False, third=False, last=False,
     reader = Path(__file__).with_name("rpmb-reader.c")
     if standalone:
         output = fixture / "test"
-        if counter or third or last or pair or walk or open_probe or missing or fallback:
+        if counter or third or last or pair or walk or open_probe or missing or fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_COUNTER_TEST=1")
-        if third or last or pair or walk or open_probe or missing or fallback:
+        if third or last or pair or walk or open_probe or missing or fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_THIRD_TEST=1")
-        if last or pair or walk or open_probe or missing or fallback:
+        if last or pair or walk or open_probe or missing or fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_LAST_TEST=1")
-        if pair or walk or open_probe or missing or fallback:
+        if pair or walk or open_probe or missing or fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_PAIR_TEST=1")
-        if walk or open_probe or missing or fallback:
+        if walk or open_probe or missing or fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_WALK_TEST=1")
-        if open_probe or missing or fallback:
+        if open_probe or missing or fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_OPEN_TEST=1")
-        if fallback:
+        if ready:
+            flags.append("-DCONFIG_SHIBA_STORAGE_READY_TEST=1")
+        if fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_FALLBACK_TEST=1")
-        if missing or fallback:
+        if missing or fallback or ready:
             flags.append("-DCONFIG_SHIBA_STORAGE_MISSING_TEST=1")
         subprocess.run([*flags, "-DREADER_TEST", reader, adapter, "-o", output], check=True)
         return output
@@ -147,7 +149,7 @@ def build(tmp, kernel, standalone=False, counter=False, third=False, last=False,
 
 
 if __name__ == "__main__":
-    for options in (tuple(i < j for i in range(8)) for j in range(9)):
+    for options in (tuple(i < j for i in range(9)) for j in range(10)):
         with tempfile.TemporaryDirectory() as work:
             binary = build(Path(work), Path(sys.argv[1]), True, *options)
             subprocess.run([binary], timeout=10, check=True)

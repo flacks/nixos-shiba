@@ -26,6 +26,8 @@ static void check(u32 command, const char *name, u32 flags, size_t len)
 	assert(bytes && len >= sizeof(header));
 	memset(bytes, 0xa5, len);
 	memcpy(bytes, &header, sizeof(header));
+	assert(shiba_command_ready(bytes, len) ==
+	       (command == STORAGE_READY_FOR_CLIENTS && len == sizeof(header) && !flags));
 	shiba_command_decode(bytes, len, &info);
 	memset(bytes, 0xee, len);
 	free(bytes);
@@ -37,6 +39,7 @@ static void invalid(const u8 *bytes, size_t len)
 {
 	struct shiba_command_info info = { "stale", 99, 99 };
 
+	assert(!shiba_command_ready(bytes, len));
 	shiba_command_decode(bytes, len, &info);
 	assert(!strcmp(info.name, "invalid") && !info.bytes && !info.flags);
 }

@@ -1,0 +1,196 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 4c508b5b8bd4eac1163844d2b4904ce29e849f8d..64274cd65aafbe2886f7606db0c3fed9b9eea4c2 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -79,2 +79,11 @@ config SHIBA_STORAGE_FALLBACK_TEST
+ 
++config SHIBA_STORAGE_READY_TEST
++	bool "Shiba acknowledge the storage-ready notification"
++	depends on SHIBA_STORAGE_FALLBACK_TEST
++	help
++	  Require ready-once. After the two missing-file responses, acknowledge
++	  exactly one header-only, unflagged ready notification. Hold the
++	  connection for at most twenty seconds and classify its next request.
++	  No file I/O, RPMB data writes or later replies are enabled.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-storage-command.h b/drivers/trusty/shiba-storage-command.h
+index 279b85b1ce7a9461f77c4f9583d80db1a270db01..66b88b9e4327c8a4b3573a7e4d1b0d7aa559e081 100644
+--- a/drivers/trusty/shiba-storage-command.h
++++ b/drivers/trusty/shiba-storage-command.h
+@@ -40,2 +40,10 @@ static inline void shiba_command_decode(const u8 *msg, size_t len,
+ }
++static inline bool shiba_command_ready(const u8 *msg, size_t len)
++{
++	struct shiba_command_info info;
++
++	shiba_command_decode(msg, len, &info);
++	return info.bytes == SHIBA_STORAGE_HEADER && !info.flags &&
++		!strcmp(info.name, "ready-for-clients");
++}
+ #endif
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 9ed8a0087d48a6fa7fa753bb06c57926c88857a1..086043be86209cee41fd99559fd4e7e8879a4dd5 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -15,2 +15,5 @@ static DEFINE_MUTEX(first_lock);
+ static DECLARE_COMPLETION(first_event);
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++enum { FIRST_READY_TIMEOUT = 20000 };
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+@@ -34,2 +37,5 @@ static struct {
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	bool ready_seen, ready_sent;
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+@@ -45,2 +51,15 @@ static struct {
+ 
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++const char *shiba_storage_ready_phase(void)
++{
++	const char *phase;
++
++	mutex_lock(&first_lock);
++	phase = first.phase == FIRST_DONE ? "closed" :
++		first.ready_sent ? "ready" : first.phase == FIRST_IDLE ? "idle" : "starting";
++	mutex_unlock(&first_lock);
++	return phase;
++}
++#endif
++
+ static void first_finish(int error)
+@@ -90,2 +109,12 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 		first_finish(-EPROTO);
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	} else if (first.phase == FIRST_FOLLOWUP && first.fallback_seen &&
++		   !first.ready_seen && shiba_command_ready(hdr->data, mb_avail_data(mb))) {
++		memzero_explicit(first.request, sizeof(first.request));
++		memcpy(first.request, hdr->data, SHIBA_STORAGE_HEADER);
++		shiba_command_decode(hdr->data, mb_avail_data(mb), &first.command);
++		first.ready_seen = true;
++		first.phase = FIRST_PENDING;
++		complete(&first_event);
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
+@@ -148,2 +177,11 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 	int ret;
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	bool ready = expected == SHIBA_OTHER_CMD;
++
++	if (ready) {
++		request_size = reply_size = SHIBA_STORAGE_HEADER;
++		if (!shiba_command_ready(first.request, request_size))
++			return -EACCES;
++	}
++#endif
+ 
+@@ -185,3 +223,12 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 		goto free;
+-	len = shiba_storage_exchange(ctx, first.request, request_size, reply);
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	if (ready) {
++		/* Matches AOSP's header-only success response; no UFS operation. */
++		reply->cmd = cpu_to_le32(31);
++		reply->op_id = cpu_to_le32(get_unaligned_le32(first.request + 4));
++		reply->size = cpu_to_le32(SHIBA_STORAGE_HEADER);
++		len = SHIBA_STORAGE_HEADER;
++	} else
++#endif
++		len = shiba_storage_exchange(ctx, first.request, request_size, reply);
+ 	if (len != reply_size || reply->result != cpu_to_le32(expected_result)) {
+@@ -202,2 +249,6 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 			memset(&first.open, 0, sizeof(first.open));
++#endif
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++		if (ready)
++			memset(&first.command, 0, sizeof(first.command));
+ #endif
+@@ -356,2 +407,17 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		ret = -ETIMEDOUT;
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	mutex_lock(&first_lock);
++	missing = !ret && first.phase == FIRST_PENDING && first.ready_seen && !first.error;
++	mutex_unlock(&first_lock);
++	if (!missing)
++		goto finish;
++	ret = first_send(chan, ctx, SHIBA_OTHER_CMD, false);
++	if (ret)
++		goto finish;
++	mutex_lock(&first_lock);
++	first.ready_sent = true;
++	mutex_unlock(&first_lock);
++	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(FIRST_READY_TIMEOUT)))
++		ret = -ETIMEDOUT;
++#endif
+ #endif
+@@ -381,2 +447,12 @@ static const char *first_status(int ret, enum shiba_storage_kind next)
+ 
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	if (ret && first.ready_seen) {
++		switch (ret) {
++		case -EACCES: return "ready-refused";
++		case -EIO: return "ready-error";
++		case -ETIMEDOUT: return "ready-timeout";
++		default: return "ready-channel-error";
++		}
++	}
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
+@@ -482,3 +558,11 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 
+-#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	snprintf(result, sizeof(result),
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u ready=%u",
++		 status, first.queued + first.missing_sent + first.fallback_sent + first.ready_sent,
++		 first.pairs, first.distinct, first.repeats, first.open.file ?: "none",
++		 first.open.mode ?: "none", first.open.message_flags,
++		 first.missing_sent + first.fallback_sent,
++		 first.command.name ?: "none", first.command.bytes, first.command.flags, first.ready_sent);
++#elif defined(CONFIG_SHIBA_STORAGE_FALLBACK_TEST)
+ 	snprintf(result, sizeof(result),
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index e8fbe47c426736f212ff228643ce47a56eab87b5..9825204d5872997623f4152a270fb930f7ca4972 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -22,3 +22,5 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
+-#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	static const char trigger[] = "ready-once\n";
++#elif defined(CONFIG_SHIBA_STORAGE_FALLBACK_TEST)
+ 	static const char trigger[] = "missing-both\n";
+@@ -67 +69,11 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ static DEVICE_ATTR_ADMIN_RW(shiba_storage_first);
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++static ssize_t shiba_storage_ready_show(struct device *dev, struct device_attribute *attr,
++					char *buf)
++{
++	if (!capable(CAP_SYS_ADMIN))
++		return -EACCES;
++	return sysfs_emit(buf, "%s\n", shiba_storage_ready_phase());
++}
++static DEVICE_ATTR_ADMIN_RO(shiba_storage_ready);
++#endif
+diff --git a/drivers/ufs/core/ufs-sysfs.c b/drivers/ufs/core/ufs-sysfs.c
+index 0c23ee09f2cfb1bc68572d3edfd2f404236c1f3d..a86cc006920d63dbb0f341dc7068e4ab29a7de70 100644
+--- a/drivers/ufs/core/ufs-sysfs.c
++++ b/drivers/ufs/core/ufs-sysfs.c
+@@ -666,2 +666,5 @@ static struct attribute *ufs_sysfs_ufshcd_attrs[] = {
+ 	&dev_attr_shiba_storage_first.attr,
++#endif
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++	&dev_attr_shiba_storage_ready.attr,
+ #endif
+diff --git a/include/ufs/shiba-rpmb.h b/include/ufs/shiba-rpmb.h
+index eea967975b3db0d3e66bb73195825df3050d3cd3..743025c4eff3012cada4095ec41635cc3a1bee55 100644
+--- a/include/ufs/shiba-rpmb.h
++++ b/include/ufs/shiba-rpmb.h
+@@ -31,2 +31,5 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx);
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++const char *shiba_storage_ready_phase(void);
++#endif
+ 

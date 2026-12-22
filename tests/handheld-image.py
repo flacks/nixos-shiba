@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
@@ -76,22 +76,24 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "kernel image", kernel=altered)
     if v4:
         shutil.copyfile(kernel / "Image", altered / "Image")
-        if mode in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback"):
+        if mode in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready"):
             image = (altered / "Image").read_bytes()
-            trigger = (b"missing-both\n\0" if mode == "--storage-fallback"
+            trigger = (b"ready-once\n\0" if mode == "--storage-ready"
+                       else b"missing-both\n\0" if mode == "--storage-fallback"
                        else b"missing-once\n\0" if mode == "--storage-missing"
                        else b"inspect-open\n\0" if mode == "--storage-open"
                        else b"read-walk\n\0" if mode == "--storage-walk"
                        else b"read-pair\n\0" if mode == "--storage-pair"
                        else b"read-last\n\0" if mode == "--storage-last"
                        else b"read-third\n\0" if mode == "--storage-third" else b"read-counter\n\0")
-            if mode in ("--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback"):
+            if mode in ("--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready"):
                 image = image.replace(trigger, b"X" * len(trigger))
             else:
                 image += trigger
             (altered / "Image").write_bytes(image)
             (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
-            error = ("Unexpected Trusty alternate-file trigger" if mode == "--storage-fallback"
+            error = ("Unexpected Trusty ready trigger" if mode == "--storage-ready"
+                     else "Unexpected Trusty alternate-file trigger" if mode == "--storage-fallback"
                      else "Unexpected Trusty missing-file trigger" if mode == "--storage-missing"
                      else "Unexpected Trusty file-classifier trigger" if mode == "--storage-open"
                      else "Unexpected Trusty bounded-read trigger" if mode == "--storage-walk"
@@ -106,7 +108,7 @@ with tempfile.TemporaryDirectory() as tmp:
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         wrong = [s for s in symbols if not s.endswith(" shiba_tcpm_driver")]
         if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry",
-                        "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback"):
+                        "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready"):
             wrong.append(f"{base} d shiba_tcpm_driver")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected USB reconnect driver", kernel=altered)
@@ -122,15 +124,21 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "Unexpected UFS geometry diagnostic", kernel=altered)
         for name in ("shiba_ufs_rpmb_open", "dev_attr_shiba_storage_first", "shiba_storage_trial"):
             wrong = [s for s in symbols if not s.endswith(" " + name)]
-            if mode not in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback"):
+            if mode not in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready"):
                 wrong.append(f"{base} T {name}")
             (altered / "System.map").write_text("\n".join(wrong) + "\n")
             error = "Unexpected Trusty first read"
-            if name == "shiba_ufs_rpmb_open" and mode not in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback"):
+            if name == "shiba_ufs_rpmb_open" and mode not in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready"):
                 error = "Unexpected RPMB reader"
             pack(dest, error, kernel=altered)
+        for name in ("shiba_storage_ready_phase", "dev_attr_shiba_storage_ready"):
+            wrong = [s for s in symbols if not s.endswith(" " + name)]
+            if mode != "--storage-ready":
+                wrong.append(f"{base} T {name}")
+            (altered / "System.map").write_text("\n".join(wrong) + "\n")
+            pack(dest, "Unexpected Trusty ready diagnostic", kernel=altered)
         wrong = [s for s in symbols if not s.endswith(" trusty_driver_init")]
-        if mode not in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback"):
+        if mode not in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready"):
             wrong.append(f"{base} t trusty_driver_init")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected Trusty transport", kernel=altered)
@@ -154,7 +162,7 @@ with tempfile.TemporaryDirectory() as tmp:
             wrong.append(f"{base} d dev_attr_keymint_rx_ring")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected Trusty RX ring reader", kernel=altered)
-        if mode in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback"):
+        if mode in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready"):
             wrong = [f"{base} d {s.split()[2]}" if s.endswith("_trusty_driver_init7") else s
                      for s in symbols]
             (altered / "System.map").write_text("\n".join(wrong) + "\n")
@@ -181,13 +189,15 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit("Unexpected two-block trial marker")
     if v4 and (b"shiba.storage_walk=1" in dest.read_bytes()[:4096]) != (mode == "--storage-walk"):
         sys.exit("Unexpected bounded-read trial marker")
+    if v4 and (b"shiba.storage_ready=1" in dest.read_bytes()[:4096]) != (mode == "--storage-ready"):
+        raise AssertionError("Unexpected storage-ready marker")
     if v4 and (b"shiba.storage_fallback=1" in dest.read_bytes()[:4096]) != (mode == "--storage-fallback"):
         raise AssertionError("Unexpected alternate-file marker")
     if v4 and (b"shiba.storage_missing=1" in dest.read_bytes()[:4096]) != (mode == "--storage-missing"):
         raise AssertionError("Unexpected missing-file marker")
     if v4 and (b"shiba.storage_open=1" in dest.read_bytes()[:4096]) != (mode == "--storage-open"):
         sys.exit("Unexpected file-classifier trial marker")
-    if mode in ("--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback") and b"kvm-arm.mode=protected" not in dest.read_bytes()[:4096]:
+    if mode in ("--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready") and b"kvm-arm.mode=protected" not in dest.read_bytes()[:4096]:
         sys.exit("Missing protected KVM mode")
     if (dest.stat().st_mode & 0o777) != 0o600:
         sys.exit("Wrong output mode")
