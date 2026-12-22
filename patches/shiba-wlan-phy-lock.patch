@@ -1,0 +1,54 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index f2832624ee660c83eb218d0588d8b830353cabf2..c9b1cc3b9a85e27abd2d9e94def7b75c8a1e2e2b 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -406,6 +406,7 @@ struct shiba_phy_state {
+ 	u32 reg_0204;
+ 	u32 reg_0208;
+ 	u32 reg_0580;
++	u32 pll_status;
+ };
+ 
+ static bool shiba_pll_idle(const struct shiba_pll_sample *s)
+@@ -415,7 +416,7 @@ static bool shiba_pll_idle(const struct shiba_pll_sample *s)
+ 
+ static int shiba_phy_read_state(void __iomem *phy, struct shiba_phy_state *s)
+ {
+-	/* Only channel 1 power controls also read by Zuma's register dump. */
++	/* Channel 1 registers also read by Zuma's PHY dump. */
+ 	s->reg_000c = readl(phy + 0x00c);
+ 	s->reg_0204 = readl(phy + 0x204);
+ 	s->reg_0208 = readl(phy + 0x208);
+@@ -423,6 +424,11 @@ static int shiba_phy_read_state(void __iomem *phy, struct shiba_phy_state *s)
+ 	if (s->reg_000c == ~0U || s->reg_0204 == ~0U ||
+ 	    s->reg_0208 == ~0U || s->reg_0580 == ~0U)
+ 		return -EIO;
++
++	/* Bit 0 is the internal lock indication, separate from UDBG's PLL. */
++	s->pll_status = readl(phy + 0xa80);
++	if (s->pll_status == ~0U)
++		return -EIO;
+ 	return 0;
+ }
+ 
+@@ -629,8 +635,9 @@ static int shiba_phy_observe(struct regmap *map, const struct shiba_phy_windows
+ 		pr_info("PLL locked, gate=%08x status=%08x level=%08x source=%08x, gate restored\n",
+ 			running.control, running.status, running.level, running.source);
+ 	if (!ret && regs->phy)
+-		pr_info("PHY state 000c=%08x 0204=%08x 0208=%08x 0580=%08x\n",
+-			state[0].reg_000c, state[0].reg_0204, state[0].reg_0208, state[0].reg_0580);
++		pr_info("PHY state 000c=%08x 0204=%08x 0208=%08x 0580=%08x 0a80=%08x\n",
++			state[0].reg_000c, state[0].reg_0204, state[0].reg_0208,
++			state[0].reg_0580, state[0].pll_status);
+ 	if (!ret)
+ 		pr_info("PHY isolated again, pll=%08x status=%08x level=%08x source=%08x\n",
+ 			first.control, first.status, first.level, first.source);
+@@ -687,7 +694,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	if (!regs.udbg)
+ 		goto unmap_soc;
+ 	if (phy) {
+-		regs.phy = ioremap(phy->start, 0x584);
++		regs.phy = ioremap(phy->start, 0xa84);
+ 		if (!regs.phy)
+ 			goto unmap_udbg;
+ 	}

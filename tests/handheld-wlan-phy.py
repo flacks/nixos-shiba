@@ -54,7 +54,7 @@ struct resource { unsigned start, len; } soc = {0x13130000, 0x5000}, dbg = {0x13
 #define resource_size(r) ((r)->len)
 static unsigned char window[8], status[0x38];
 static struct resource phy = {0x13160000, 0x3000};
-static unsigned char pma[0x584];
+static unsigned char pma[0xa84];
 static unsigned state_words;
 static bool state_trial;
 enum fault {
@@ -66,7 +66,8 @@ enum fault {
     NO_GATE, NO_LOCK, LATE_LOCK, LOST_LOCK, BAD_LOCK, LEVEL_CHANGE, SOURCE_CHANGE,
     STOP_READ, STOP_ONCE, STOP_STUCK, LOCK_STUCK, STOP_DRIFT,
     STATE_OK, STATE_OTHER, NO_PHY, PHY_RANGE, PHY_SIZE, CLAIM_PHY, MAP_PHY,
-    STATE_BAD, STATE_DRIFT, STATE_RADIO, STATE_SOURCE, STATE_AFTER
+    STATE_BAD, STATE_DRIFT, STATE_RADIO, STATE_SOURCE, STATE_AFTER,
+    STATE_PLL_BAD, STATE_PLL_LATE, STATE_PLL_DRIFT
 };
 static enum fault fault;
 static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
@@ -103,7 +104,7 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
-    if (fault == STATE_RADIO && d == &en && state_words == 4) return -EBUSY;
+    if (fault == STATE_RADIO && d == &en && state_words == 5) return -EBUSY;
     if (fault == RADIO && d == &en && samples == 8) return -EBUSY;
     if (d == &en && ((fault == PIN_CHANGED && reads) || (fault == LATE_PIN && clears)))
         return -EBUSY;
@@ -256,15 +257,18 @@ static u32 readl(void *p)
     void *addresses[] = {status, status + 0x34, window, window + 4};
     assert(low && pmu.value == 1 && mapped == 2U + state_trial && sets == 1 && !clears);
     if (state_trial) {
-        void *controls[] = {pma + 0xc, pma + 0x204, pma + 0x208, pma + 0x580};
-        u32 values[] = {10, 3, 255, 10};
+        void *words[] = {pma + 0xc, pma + 0x204, pma + 0x208, pma + 0x580, pma + 0xa80};
+        u32 values[] = {10, 3, 255, 10, 2};
         assert(!writes && en.taken && rst.taken);
-        if (state_words < 8 && p == controls[state_words % 4]) {
-            assert(samples == (state_words < 4 ? 4 : 8) && reads == 2 + state_words / 4);
-            u32 word = values[state_words++ % 4];
+        if (state_words < 10 && p == words[state_words % 5]) {
+            assert(samples == (state_words < 5 ? 4 : 8) && reads == 2 + state_words / 5);
+            u32 word = values[state_words++ % 5];
             if (fault == STATE_BAD && state_words == 2) return ~0U;
-            if (fault == STATE_DRIFT && state_words == 7) return 0;
-            return fault == STATE_OTHER ? 0 : word;
+            if (fault == STATE_DRIFT && state_words == 8) return 0;
+            if (fault == STATE_PLL_BAD && state_words == 5) return ~0U;
+            if (fault == STATE_PLL_LATE && state_words == 10) return ~0U;
+            if (fault == STATE_PLL_DRIFT && state_words == 10) return word ^ 1;
+            return fault == STATE_OTHER ? (p == pma + 0xa80) : word;
         }
         assert(samples < 12 && p == addresses[samples % 4]);
         samples++;
@@ -358,8 +362,8 @@ static void state_test(enum fault which, int result, unsigned expected)
     if (!result) {
         assert(samples == 12);
         assert(!strcmp(info[0], which == STATE_OTHER ?
-               "PHY state 000c=00000000 0204=00000000 0208=00000000 0580=00000000\n" :
-               "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a\n"));
+               "PHY state 000c=00000000 0204=00000000 0208=00000000 0580=00000000 0a80=00000001\n" :
+               "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a 0a80=00000002\n"));
         assert(strstr(info[1], "PHY isolated again"));
     }
 }
@@ -420,16 +424,19 @@ int main(void)
     state_test(MAP_PHY, -ENOMEM, 0);
     state_test(SET_AFTER, -EIO, 0);
     state_test(VERIFY_ERR, -EIO, 0);
-    state_test(SECOND_CHANGE, -EIO, 4);
-    state_test(CLEAR_ONCE, -EAGAIN, 8);
-    state_test(LATE_PIN, -EBUSY, 8);
+    state_test(SECOND_CHANGE, -EIO, 5);
+    state_test(CLEAR_ONCE, -EAGAIN, 10);
+    state_test(LATE_PIN, -EBUSY, 10);
     state_test(STATE_SOURCE, -EBUSY, 0);
-    state_test(STATE_RADIO, -EBUSY, 4);
+    state_test(STATE_RADIO, -EBUSY, 5);
     state_test(STATE_BAD, -EIO, 4);
-    state_test(STATE_DRIFT, -EAGAIN, 8);
-    state_test(STATE_AFTER, -EAGAIN, 8);
-    state_test(STATE_OK, 0, 8);
-    state_test(STATE_OTHER, 0, 8);
+    state_test(STATE_DRIFT, -EAGAIN, 10);
+    state_test(STATE_AFTER, -EAGAIN, 10);
+    state_test(STATE_PLL_BAD, -EIO, 5);
+    state_test(STATE_PLL_LATE, -EIO, 10);
+    state_test(STATE_PLL_DRIFT, -EAGAIN, 10);
+    state_test(STATE_OK, 0, 10);
+    state_test(STATE_OTHER, 0, 10);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -439,7 +446,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 28 refusal or rollback cases passed.")
 print("WLAN PLL gate passed immediate and delayed lock plus 17 refusal or rollback cases.")
-print("WLAN PHY state passed two stable readbacks and 15 refusal or rollback cases.")
+print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
 
 # Exercise the same log checks without needing the handset's sysfs tree.
 report = (Path(__file__).resolve().parents[1] / "tools/shiba-wlan-pcie.sh").read_text()
@@ -450,9 +457,14 @@ phy = "PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00
 pll = "PLL locked, gate=00010141 status=00000004 level=00000000 source=00000007, gate restored"
 perst = "PERST input-low, output-low, input-low verified"
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
+extended = state + " 0a80=00000002"
 valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
-         [isolated, pll, phy, perst], [isolated, state, phy, perst])
+         [isolated, pll, phy, perst], [isolated, state, phy, perst],
+         [isolated, extended, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           [isolated, extended[:-1], phy, perst], [isolated, extended, state, phy, perst],
+           [isolated, state + " 0a80=ffffffff", phy, perst],
+           [isolated, extended + " 0a80=00000001", phy, perst],
            [isolated, state, perst], [isolated, state, phy], [isolated, pll, state, phy, perst],
            [isolated, state[:-1], phy, perst], [isolated, state, state, phy, perst],
            [isolated, state.replace("000000ff", "ffffffff"), phy, perst],
