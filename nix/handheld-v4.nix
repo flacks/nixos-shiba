@@ -91,6 +91,7 @@ kernel.overrideAttrs (old: {
     ++ (if wlanPhyTest then [
       ../patches/shiba-wlan-phy.patch
       ../patches/shiba-wlan-pll.patch
+      ../patches/shiba-wlan-phy-state.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

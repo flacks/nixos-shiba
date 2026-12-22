@@ -217,10 +217,10 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         offset(name)
     if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
         raise ValueError("Unexpected slot confirmation interface")
-    for name in ("phy", "pll"):
+    for name, trigger in (("phy", "phy"), ("pll", "pll"), ("state", "phy-state")):
         symbol = f"shiba_wlan_{name}_set"
         if ((symbol in symbols) != wlan_phy_test or
-                (f"shiba-wlan-{name}\0".encode() in raw) != wlan_phy_test):
+                (f"shiba-wlan-{trigger}\0".encode() in raw) != wlan_phy_test):
             raise ValueError("Unexpected WLAN PHY test")
         if wlan_phy_test:
             offset(symbol)

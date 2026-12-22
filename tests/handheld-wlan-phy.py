@@ -10,6 +10,7 @@ source = (kernel / "drivers/soc/samsung/shiba-wlan-pcie-snapshot.c").read_text()
 trial = source[source.index("enum shiba_wlan_action {"):source.index("static int shiba_wlan_capture(")]
 assert 'debugfs_create_file("shiba-wlan-phy", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pll", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-phy-state", 0200,' in source
 assert "regmap_write(" not in trial
 assert all(line.endswith(", udbg);") for line in trial.splitlines() if "writel" in line)
 
@@ -31,7 +32,11 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-#define pr_info(...) (reports++)
+static char info[2][192];
+#define pr_info(...) do { \
+    assert(reports < 2 && mapped && !(pmu.value & 1)); \
+    snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
+} while (0)
 static char messages[4][192];
 #define pr_err(...) do { \
     assert(errors < 4); \
@@ -48,6 +53,10 @@ struct gpio_desc { int taken; } rst, en;
 struct resource { unsigned start, len; } soc = {0x13130000, 0x5000}, dbg = {0x13150000, 0xd000};
 #define resource_size(r) ((r)->len)
 static unsigned char window[8], status[0x38];
+static struct resource phy = {0x13160000, 0x3000};
+static unsigned char pma[0x584];
+static unsigned state_words;
+static bool state_trial;
 enum fault {
     OK, CLOCK, RESET, NO_PMU, SOC_RANGE, DBG_RANGE, CLAIM_SOC, CLAIM_DBG, MAP_SOC, MAP_DBG,
     BUSY, BASE_ERR, PIN_CHANGED, SET_ERR, SET_AFTER, NO_LATCH, WRONG_BITS, VERIFY_ERR,
@@ -55,7 +64,9 @@ enum fault {
     LATE_PIN, OTHER_BASE, STALE_STATUS, SECOND_CHANGE,
     PLL_OK, BASE_GATE, BASE_LOCK, BASE_LEVEL, BASE_SOURCE, RECHECK, RADIO,
     NO_GATE, NO_LOCK, LATE_LOCK, LOST_LOCK, BAD_LOCK, LEVEL_CHANGE, SOURCE_CHANGE,
-    STOP_READ, STOP_ONCE, STOP_STUCK, LOCK_STUCK, STOP_DRIFT
+    STOP_READ, STOP_ONCE, STOP_STUCK, LOCK_STUCK, STOP_DRIFT,
+    STATE_OK, STATE_OTHER, NO_PHY, PHY_RANGE, PHY_SIZE, CLAIM_PHY, MAP_PHY,
+    STATE_BAD, STATE_DRIFT, STATE_RADIO, STATE_SOURCE, STATE_AFTER
 };
 static enum fault fault;
 static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
@@ -92,6 +103,7 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (fault == STATE_RADIO && d == &en && state_words == 4) return -EBUSY;
     if (fault == RADIO && d == &en && samples == 8) return -EBUSY;
     if (d == &en && ((fault == PIN_CHANGED && reads) || (fault == LATE_PIN && clears)))
         return -EBUSY;
@@ -114,6 +126,10 @@ static struct resource *platform_get_resource_byname(struct platform_device *p, 
 {
     assert(p == &host && type == IORESOURCE_MEM);
     if (!strcmp(name, "soc")) return &soc;
+    if (!strcmp(name, "phy")) {
+        assert(state_trial);
+        return fault == NO_PHY ? NULL : &phy;
+    }
     assert(!strcmp(name, "udbg"));
     return &dbg;
 }
@@ -123,27 +139,36 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
     if (!claims) {
         assert(base == 0x13130000 && len == 0x5000);
         if (fault == CLAIM_SOC) return 0;
-    } else {
+    } else if (claims == 1) {
         assert(claims == 1 && base == 0x13150000 && len == 0xd000);
         if (fault == CLAIM_DBG) return 0;
+    } else {
+        assert(state_trial && claims == 2 && base == 0x13160000 && len == 0x3000);
+        if (fault == CLAIM_PHY) return 0;
     }
     return ++claims;
 }
 static void release_mem_region(unsigned base, unsigned len)
 {
     assert(low && !mapped && claims);
-    assert(base == (claims == 2 ? dbg.start : soc.start));
-    assert(len == (claims == 2 ? dbg.len : soc.len));
+    struct resource *r = claims == 3 ? &phy : claims == 2 ? &dbg : &soc;
+    assert(base == r->start && len == r->len);
     claims--;
 }
 static void *ioremap(unsigned base, unsigned len)
 {
-    assert(low && claims == 2 && !sets);
+    assert(low && claims == 2U + state_trial && !sets);
     if (!mapped) {
         assert(base == 0x13134000 && len == 8);
         if (fault == MAP_SOC) return NULL;
         mapped++;
         return window;
+    }
+    if (mapped == 2) {
+        assert(state_trial && base == 0x13160000 && len == sizeof(pma));
+        if (fault == MAP_PHY) return NULL;
+        mapped++;
+        return pma;
     }
     assert(mapped == 1 && base == 0x1315c700 && len == 0x38);
     if (fault == MAP_DBG) return NULL;
@@ -152,13 +177,13 @@ static void *ioremap(unsigned base, unsigned len)
 }
 static void iounmap(void *ptr)
 {
-    assert(low && mapped && ptr == (mapped == 2 ? status : window));
+    assert(low && mapped && ptr == (mapped == 3 ? pma : mapped == 2 ? status : window));
     mapped--;
 }
 static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, unsigned v)
 {
     assert(m == &pmu && reg == 0x3ec8 && mask == 1 && v <= 1);
-    assert(low && claims == 2 && mapped == 2 && en.taken && rst.taken);
+    assert(low && claims == 2U + state_trial && mapped == claims && en.taken && rst.taken);
     if (v) {
         assert(!sets && !clears && reads == 1 && m->value == 0xc0);
         sets++;
@@ -176,7 +201,7 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
 }
 static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
 {
-    assert(m == &pmu && reg == 0x3ec8 && mapped == 2 && low);
+    assert(m == &pmu && reg == 0x3ec8 && mapped == 2U + state_trial && low);
     reads++;
     if ((fault == BASE_ERR && reads == 1) || (fault == VERIFY_ERR && reads == 2)
         || (fault == FINAL_ERR && reads == 5) || (fault == READBACK_ERR && reads >= 5))
@@ -229,7 +254,25 @@ static u32 pll_read(void *p)
 static u32 readl(void *p)
 {
     void *addresses[] = {status, status + 0x34, window, window + 4};
-    assert(low && pmu.value == 1 && mapped == 2 && sets == 1 && !clears);
+    assert(low && pmu.value == 1 && mapped == 2U + state_trial && sets == 1 && !clears);
+    if (state_trial) {
+        void *controls[] = {pma + 0xc, pma + 0x204, pma + 0x208, pma + 0x580};
+        u32 values[] = {10, 3, 255, 10};
+        assert(!writes && en.taken && rst.taken);
+        if (state_words < 8 && p == controls[state_words % 4]) {
+            assert(samples == (state_words < 4 ? 4 : 8) && reads == 2 + state_words / 4);
+            u32 word = values[state_words++ % 4];
+            if (fault == STATE_BAD && state_words == 2) return ~0U;
+            if (fault == STATE_DRIFT && state_words == 7) return 0;
+            return fault == STATE_OTHER ? 0 : word;
+        }
+        assert(samples < 12 && p == addresses[samples % 4]);
+        samples++;
+        if (p == status) return 0x10140;
+        if (p == window + 4)
+            return fault == STATE_SOURCE || (fault == STATE_AFTER && samples == 12) ? 3 : 7;
+        return 0;
+    }
     if (fault >= PLL_OK && samples == 8) return pll_read(p);
     assert(reads == 2 + samples / 4 && samples < 8 && p == addresses[samples % 4]);
     samples++;
@@ -296,6 +339,30 @@ static void pll_test(enum fault which, int result, unsigned expected)
     assert(!rst.taken && !en.taken && !claims && !mapped && !low && pmu.value == 0xc0);
     assert(reports == (result ? 0 : 2) && !!errors == !!result);
 }
+static void state_test(enum fault which, int result, unsigned expected)
+{
+    const struct shiba_wlan_elbi elbi = {0, 0, 15};
+    state_trial = true;
+    fault = which;
+    phy.start = fault == PHY_RANGE ? 0x131b0000 : 0x13160000;
+    phy.len = fault == PHY_SIZE ? 0x2000 : 0x3000;
+    sets = clears = reads = waited = samples = reports = errors = 0;
+    state_words = writes = delays = polls = 0;
+    pmu.value = 0xc0;
+    assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_PHY_STATE) == result);
+    assert(!rst.taken && !en.taken && !claims && !mapped && !low);
+    assert(!writes && !polls && !delays && state_words == expected);
+    assert(sets == (which < NO_PHY || which > MAP_PHY));
+    assert(clears == (which == CLEAR_ONCE ? 2 : sets));
+    assert(pmu.value == 0xc0 && reports == (result ? 0 : 2));
+    if (!result) {
+        assert(samples == 12);
+        assert(!strcmp(info[0], which == STATE_OTHER ?
+               "PHY state 000c=00000000 0204=00000000 0208=00000000 0580=00000000\n" :
+               "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a\n"));
+        assert(strstr(info[1], "PHY isolated again"));
+    }
+}
 int main(void)
 {
     test(CLOCK, -EAGAIN, 0, 0, 0);
@@ -346,6 +413,23 @@ int main(void)
     pll_test(STOP_STUCK, -EIO, 3);
     pll_test(LOCK_STUCK, -ETIMEDOUT, 2);
     pll_test(STOP_DRIFT, -EIO, 2);
+    state_test(NO_PHY, -ENODEV, 0);
+    state_test(PHY_RANGE, -ENODEV, 0);
+    state_test(PHY_SIZE, -ENODEV, 0);
+    state_test(CLAIM_PHY, -EBUSY, 0);
+    state_test(MAP_PHY, -ENOMEM, 0);
+    state_test(SET_AFTER, -EIO, 0);
+    state_test(VERIFY_ERR, -EIO, 0);
+    state_test(SECOND_CHANGE, -EIO, 4);
+    state_test(CLEAR_ONCE, -EAGAIN, 8);
+    state_test(LATE_PIN, -EBUSY, 8);
+    state_test(STATE_SOURCE, -EBUSY, 0);
+    state_test(STATE_RADIO, -EBUSY, 4);
+    state_test(STATE_BAD, -EIO, 4);
+    state_test(STATE_DRIFT, -EAGAIN, 8);
+    state_test(STATE_AFTER, -EAGAIN, 8);
+    state_test(STATE_OK, 0, 8);
+    state_test(STATE_OTHER, 0, 8);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -355,6 +439,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 28 refusal or rollback cases passed.")
 print("WLAN PLL gate passed immediate and delayed lock plus 17 refusal or rollback cases.")
+print("WLAN PHY state passed two stable readbacks and 15 refusal or rollback cases.")
 
 # Exercise the same log checks without needing the handset's sysfs tree.
 report = (Path(__file__).resolve().parents[1] / "tools/shiba-wlan-pcie.sh").read_text()
@@ -364,9 +449,13 @@ bypassed = isolated.replace("enabled", "bypassed")
 phy = "PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007"
 pll = "PLL locked, gate=00010141 status=00000004 level=00000000 source=00000007, gate restored"
 perst = "PERST input-low, output-low, input-low verified"
+state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
-         [isolated, pll, phy, perst])
+         [isolated, pll, phy, perst], [isolated, state, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           [isolated, state, perst], [isolated, state, phy], [isolated, pll, state, phy, perst],
+           [isolated, state[:-1], phy, perst], [isolated, state, state, phy, perst],
+           [isolated, state.replace("000000ff", "ffffffff"), phy, perst],
            [isolated, phy[:-1], perst], [bypassed, phy, perst],
            [isolated, pll, perst], [isolated, pll, phy],
            [isolated, pll.replace("00000004", "00000000"), phy, perst],

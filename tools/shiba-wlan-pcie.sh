@@ -19,13 +19,15 @@ esac
 check_snapshot() {
     result=$(sed -n 's/^.*shiba-wlan-pcie: //p' |
         sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
+                /^PHY state .*=[f]{8}( |$)/b
+                s/^PHY state 000c=[0-9a-f]{8} 0204=[0-9a-f]{8} 0208=[0-9a-f]{8} 0580=[0-9a-f]{8}$/state/
                 s/^PLL locked, gate=00010141 status=[0-9a-f]{7}[4567cdef] level=00000000 source=00000007, gate restored$/pll/
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/')
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
-        "$isolated/"|"$isolated/perst/"|"$isolated/phy/perst/"|"$isolated/pll/phy/perst/")
+        "$isolated/"|"$isolated/perst/"|"$isolated/phy/perst/"|"$isolated/pll/phy/perst/"|"$isolated/state/phy/perst/")
             printf '%s\n' "$isolated" ;;
         "$bypassed/") printf '%s\n' "$bypassed" ;;
         *) fail 'expected one channel 1 snapshot and complete test reports' ;;

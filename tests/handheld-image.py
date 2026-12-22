@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory() as tmp:
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         if phy:
-            for name in ("phy", "pll"):
+            for name in ("phy", "pll", "state"):
                 missing = [s for s in symbols if not s.endswith(f" shiba_wlan_{name}_set")]
                 (altered / "System.map").write_text("\n".join(missing) + "\n")
                 pack(dest, "Unexpected WLAN PHY test", kernel=altered)

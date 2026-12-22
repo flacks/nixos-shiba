@@ -415,6 +415,7 @@ action = source[source.index("enum shiba_wlan_action {"):source.index("#ifdef CO
 setter = source[source.index("static int shiba_wlan_trigger"):source.index("DEFINE_DEBUGFS_ATTRIBUTE")]
 phy_setter = source[source.index("static int shiba_wlan_phy_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_phy_fops")]
 pll_setter = source[source.index("static int shiba_wlan_pll_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_pll_fops")]
+state_setter = source[source.index("static int shiba_wlan_state_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_state_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -441,7 +442,10 @@ int main(void)
     assert(!calls);
     assert(shiba_wlan_phy_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_pll_set(NULL, 2) == -EINVAL);
-    if (ACTION == SHIBA_WLAN_PLL)
+    assert(shiba_wlan_state_set(NULL, 0) == -EINVAL);
+    if (ACTION == SHIBA_WLAN_PHY_STATE)
+        assert(shiba_wlan_state_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_PLL)
         assert(shiba_wlan_pll_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_PHY)
         assert(shiba_wlan_phy_set(NULL, 1) == RESULT);
@@ -449,6 +453,7 @@ int main(void)
         assert(shiba_wlan_perst_set(NULL, 1) == RESULT);
     assert(shiba_wlan_phy_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_pll_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_state_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -458,10 +463,11 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "trigger"
     for result, selected in (("0", "SHIBA_WLAN_PERST"), ("-EBUSY", "SHIBA_WLAN_PERST"),
                              ("0", "SHIBA_WLAN_PHY"), ("-EBUSY", "SHIBA_WLAN_PHY"),
-                             ("0", "SHIBA_WLAN_PLL"), ("-EBUSY", "SHIBA_WLAN_PLL")):
+                             ("0", "SHIBA_WLAN_PLL"), ("-EBUSY", "SHIBA_WLAN_PLL"),
+                             ("0", "SHIBA_WLAN_PHY_STATE"), ("-EIO", "SHIBA_WLAN_PHY_STATE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
                         f"-DRESULT={result}", f"-DACTION={selected}"],
-                       input=types + action + once + setter + phy_setter + pll_setter + trigger,
+                       input=types + action + once + setter + phy_setter + pll_setter + state_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("PERST, PHY and PLL tests share one request and never retry after an error.")
+print("PERST, PHY, PLL and PHY state share one request and never retry after an error.")
