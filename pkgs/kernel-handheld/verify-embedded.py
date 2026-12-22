@@ -14,8 +14,8 @@ def enabled(raw):
 
 
 def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=False, reconnect=False,
-           ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False):
-    if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready, ufs_geometry, storage_probe, storage_first, storage_counter, storage_third, storage_last, storage_pair, storage_walk, storage_open, storage_missing, storage_fallback, storage_ready, storage_generate)) > 1:
+           ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False):
+    if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready, ufs_geometry, storage_probe, storage_first, storage_counter, storage_third, storage_last, storage_pair, storage_walk, storage_open, storage_missing, storage_fallback, storage_ready, storage_generate, storage_follow)) > 1:
         raise ValueError("Separate maintenance, USB reconnect, UFS and KeyMint profiles required")
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
@@ -36,37 +36,39 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
         expected["CONFIG_SHIBA_UFS_READY_TEST"] = "y"
     if ufs_geometry:
         expected["CONFIG_SHIBA_UFS_GEOMETRY_TEST"] = "y"
-    if storage_generate:
+    if storage_follow:
+        expected["CONFIG_SHIBA_STORAGE_FOLLOW_TEST"] = "y"
+    if storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_GENERATE_TEST"] = "y"
-    if storage_ready or storage_generate:
+    if storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_READY_TEST"] = "y"
-    if storage_fallback or storage_ready or storage_generate:
+    if storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_FALLBACK_TEST"] = "y"
-    if storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_MISSING_TEST"] = "y"
-    if storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_OPEN_TEST"] = "y"
-    if storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_WALK_TEST"] = "y"
-    if storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_PAIR_TEST"] = "y"
-    if storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_LAST_TEST"] = "y"
-    if storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_THIRD_TEST"] = "y"
-    if storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_COUNTER_TEST"] = "y"
-    if storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         expected["CONFIG_SHIBA_STORAGE_FIRST_TEST"] = "y"
         expected["CONFIG_SHIBA_UFS_TRUSTY_READ"] = "y"
     if storage_probe:
         expected["CONFIG_SHIBA_STORAGE_PROBE"] = "y"
-    if reconnect or ufs_ready or ufs_geometry or storage_probe or storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if reconnect or ufs_ready or ufs_geometry or storage_probe or storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         for option in ("TYPEC", "TYPEC_TCPM", "TYPEC_TCPCI", "USB_ROLE_SWITCH", "SHIBA_USB_RECONNECT"):
             expected["CONFIG_" + option] = "y"
     if keymint_test:
         expected["CONFIG_SHIBA_KEYMINT_TEST"] = "y"
-    if keymint or keymint_test or storage_probe or storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate:
+    if keymint or keymint_test or storage_probe or storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow:
         # Complete delta selected by KVM and the diagnostic transport.
         options = """
             KVM_COMMON HAVE_KVM_IRQCHIP HAVE_KVM_IRQ_ROUTING HAVE_KVM_DIRTY_RING
@@ -87,7 +89,7 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
 
 if __name__ == "__main__":
     if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"], ["--keymint-test"], ["--reconnect"],
-                            ["--ufs-ready"], ["--ufs-geometry"], ["--storage-probe"], ["--storage-first"], ["--storage-counter"], ["--storage-third"], ["--storage-last"], ["--storage-pair"], ["--storage-walk"], ["--storage-open"], ["--storage-missing"], ["--storage-fallback"], ["--storage-ready"], ["--storage-generate"]):
+                            ["--ufs-ready"], ["--ufs-geometry"], ["--storage-probe"], ["--storage-first"], ["--storage-counter"], ["--storage-third"], ["--storage-last"], ["--storage-pair"], ["--storage-walk"], ["--storage-open"], ["--storage-missing"], ["--storage-fallback"], ["--storage-ready"], ["--storage-generate"], ["--storage-follow"]):
         raise ValueError("Unexpected profile")
     verify(*(Path(path).read_bytes() for path in sys.argv[1:3]),
            maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"],
@@ -103,5 +105,6 @@ if __name__ == "__main__":
            storage_missing=sys.argv[3:] == ["--storage-missing"],
            storage_fallback=sys.argv[3:] == ["--storage-fallback"],
            storage_ready=sys.argv[3:] == ["--storage-ready"],
-           storage_generate=sys.argv[3:] == ["--storage-generate"])
+           storage_generate=sys.argv[3:] == ["--storage-generate"],
+           storage_follow=sys.argv[3:] == ["--storage-follow"])
     print("PASS embedded initramfs and stock-tree display on the handheld profile")

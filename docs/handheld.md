@@ -731,6 +731,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 448e073bf6a7 32aab3b25e5d --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 32aab3b25e5d 641f6a1f2ccf -- drivers/trusty | cmp - patches/shiba-storage-command.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 641f6a1f2ccf 2de9c77f2b05 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-ready.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 2de9c77f2b05 93d1c7524721 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-generate.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 93d1c7524721 34036a9a7aef -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-follow.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -3116,6 +3117,53 @@ passed, as did a 1 MiB USB round trip. The request summary stayed unchanged
 after unlock. UART capture ended with zero transmitted bytes and no errors.
 The phone remained in unlocked NixOS; KeyMint had not recovered in the
 post-unlock retry, so the next generation trial requires a fresh boot.
+
+#### One read after generation admission
+
+The temporary `storage-follow-1` profile uses `storageFollowKernel`,
+packer option `--storage-follow`, marker `shiba.storage_follow=1` and
+trigger `generate-read`. It keeps the preceding startup sequence and
+one fixed disposable GenerateKey admission. After admission, it can
+answer exactly one canonical two-block read from the same Trusty peer.
+It then classifies the next request without replying, or closes after
+the existing five-second follow-up timeout. The ready window before that
+read remains twenty seconds.
+
+The summary adds `follow=0|1` for the extra reply. Startup pair counts and
+address statistics exclude it. Total replies include it, with a maximum
+of sixteen: twelve startup reads or counter queries, two missing-file
+responses, one ready acknowledgement and the extra read. A reply count
+does not establish that generation succeeded; use the client's result.
+No RPMB data writes, backing-file operations, Begin/Finish or enrollment
+are added. The client validates any returned authorizations and discards
+the opaque blob in RAM.
+
+The host fixture covers 140 channel and storage outcomes, including the
+one-reply limit, a request before admission, peer changes, unsupported
+requests, duplicates, disconnects, buffer allocation failures, short
+transfers and queue failures. The production C paths pass both address
+and undefined-behavior sanitizers. All twelve storage profiles and the
+existing provider, passphrase and UART checks pass the full host suite.
+
+The first physical trial reported
+`read-pair replies=12 pairs=4 distinct=4 repeats=0 file=none open=none msgflags=0 missing=2 command=none bytes=0 flags=0 ready=1 keymint=1 follow=1`.
+The extra read completed and its reply was queued. Trusty then requested
+another canonical two-block read; the proxy closed without answering it.
+The new request's address was not recorded, so this does not establish
+whether it repeated the previous address.
+
+GenerateKey again timed out after twelve seconds without returning a key.
+The hardware-info precheck returned TEE version 3; the postcheck was
+unavailable. This establishes one more serviced storage request, not
+functional key generation. A hardware-info retry after SSH disk unlock
+also failed to connect, so a fresh boot is needed for the next control.
+
+SSH unlock reached the installed generation on the same boot. Both fresh
+readbacks matched all 36 opening ranges, with unchanged slot flags and no
+boot-component writes. Kernel, service and USB error checks passed,
+including a 1 MiB USB round trip. The request summary stayed unchanged
+after unlock. UART capture ended with zero transmitted bytes and no errors.
+The phone remained in unlocked NixOS.
 
 #### Trusty log counters
 

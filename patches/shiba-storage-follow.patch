@@ -1,0 +1,93 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index b1f8816a9245f1cb1748bacdf9d1b51bb5c2771f..8d70785ff03a7b74afafe45c2bae23764fc12d5b 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -97,2 +97,11 @@ config SHIBA_STORAGE_GENERATE_TEST
+ 
++config SHIBA_STORAGE_FOLLOW_TEST
++	bool "Shiba answer one read after generation admission"
++	depends on SHIBA_STORAGE_GENERATE_TEST
++	help
++	  Require generate-read. After admitting the fixed GenerateKey request,
++	  answer one canonical two-block read from the same Trusty peer. Stop
++	  at its following request or the five-second follow-up timeout.
++	  No other storage replies, file I/O or RPMB data writes are enabled.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 4c884875ae0ea5fe86844e3088f0b16fa0d04a5e..48c44f76a7b057864a140522bd4551cfc7fe2b4a 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -46,2 +46,5 @@ static struct {
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++	bool follow_seen, follow_sent;
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+@@ -133,2 +136,11 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 		first_finish(-EPROTO);
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++	} else if (first.phase == FIRST_FOLLOWUP && first.ready_sent &&
++		   first.generate_claimed && !first.follow_seen &&
++		   shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL) == SHIBA_PAIR) {
++		memcpy(first.request, hdr->data, sizeof(first.request));
++		first.follow_seen = true;
++		first.phase = FIRST_PENDING;
++		complete(&first_event);
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_READY_TEST
+@@ -445,2 +457,16 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		ret = -ETIMEDOUT;
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++	mutex_lock(&first_lock);
++	missing = !ret && first.phase == FIRST_PENDING && first.follow_seen && !first.error;
++	mutex_unlock(&first_lock);
++	if (!missing)
++		goto finish;
++	/* Only this read follows admission; no path returns to the startup loop. */
++	ret = first_send(chan, ctx, SHIBA_PAIR, false);
++	if (ret)
++		goto finish;
++	first.follow_sent = true;
++	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
++		ret = -ETIMEDOUT;
++#endif
+ #endif
+@@ -471,2 +497,12 @@ static const char *first_status(int ret, enum shiba_storage_kind next)
+ 
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++	if (ret && first.follow_seen) {
++		switch (ret) {
++		case -EACCES: return "follow-refused";
++		case -EIO: return "follow-error";
++		case -ETIMEDOUT: return "follow-timeout";
++		default: return "follow-channel-error";
++		}
++	}
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_READY_TEST
+@@ -582,3 +618,12 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 
+-#if defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
++#if defined(CONFIG_SHIBA_STORAGE_FOLLOW_TEST)
++	snprintf(result, sizeof(result),
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u ready=%u keymint=%u follow=%u",
++		 status, first.queued + first.missing_sent + first.fallback_sent + first.ready_sent + first.follow_sent,
++		 first.pairs, first.distinct, first.repeats, first.open.file ?: "none",
++		 first.open.mode ?: "none", first.open.message_flags,
++		 first.missing_sent + first.fallback_sent,
++		 first.command.name ?: "none", first.command.bytes, first.command.flags,
++		 first.ready_sent, first.generate_claimed, first.follow_sent);
++#elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
+ 	snprintf(result, sizeof(result),
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index bc331c0e4b2a702235eecfcadefa8bc4b392b22f..1e1bb9c4261b383c2fa0ebf082fdc799f3fa55e4 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -22,3 +22,5 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
+-#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++	static const char trigger[] = "generate-read\n";
++#elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
+ 	static const char trigger[] = "ready-generate\n";

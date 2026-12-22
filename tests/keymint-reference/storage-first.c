@@ -15,7 +15,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+enum { reply_limit = 12, follow_limit = 1 };
+static const char trigger[] = "generate-read\n", wrong_trigger[] = "ready-generate\n";
+#elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
 enum { reply_limit = 12 };
 static const char trigger[] = "ready-generate\n", wrong_trigger[] = "ready-once\n";
 #elif defined(CONFIG_SHIBA_STORAGE_READY_TEST)
@@ -50,6 +53,9 @@ enum { reply_limit = 1 };
 static const char trigger[] = "read\n", wrong_trigger[] = "read-counter\n";
 #endif
 #include "shiba-storage-first.h"
+#ifndef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+enum { follow_limit = 0 };
+#endif
 static bool admin, resume_fail;
 static int pm_refs;
 static void unlock_trial(bool **held)
@@ -107,16 +113,25 @@ enum first_fault {
 	F_READY_IDLE, F_READY_READ, F_READY_WRITE, F_READY_EARLY, F_READY_CAP,
 	F_READY_ALLOC, F_READY_SHORT_TX, F_READY_TX_FAIL, F_READY_DUP, F_READY_PEER,
 	F_READY_DROP, F_READY_LATE,
+	F_FOLLOW_OK, F_FOLLOW_IDLE, F_FOLLOW_WRITE, F_FOLLOW_COMMAND, F_FOLLOW_CAP,
+	F_FOLLOW_PRECLAIM, F_FOLLOW_PEER, F_FOLLOW_FLAGS, F_FOLLOW_SINGLE,
+	F_FOLLOW_WRITE_FIRST, F_FOLLOW_ALLOC, F_FOLLOW_SHORT_TX, F_FOLLOW_TX_FAIL,
+	F_FOLLOW_IO_SHORT, F_FOLLOW_DUP, F_FOLLOW_DROP,
 };
+
+static bool follow_case(enum first_fault fault)
+{
+	return fault >= F_FOLLOW_OK && fault <= F_FOLLOW_DROP;
+}
 
 static bool missing_case(enum first_fault fault)
 {
-	return fault >= F_MISSING_OK && fault <= F_READY_LATE;
+	return fault >= F_MISSING_OK && fault <= F_FOLLOW_DROP;
 }
 
 static bool fallback_case(enum first_fault fault)
 {
-	return fault >= F_FALLBACK_OK && fault <= F_READY_LATE;
+	return fault >= F_FALLBACK_OK && fault <= F_FOLLOW_DROP;
 }
 
 static unsigned missing_limit(enum first_fault fault)
@@ -131,7 +146,7 @@ static unsigned missing_limit(enum first_fault fault)
 static unsigned missing_at(enum first_fault fault)
 {
 	return fault == F_MISSING_EARLY || fault == F_FALLBACK_EARLY ? 4 :
-		fault == F_MISSING_CAP || fault == F_FALLBACK_CAP || fault == F_READY_CAP ? 12 : 8;
+		fault == F_MISSING_CAP || fault == F_FALLBACK_CAP || fault == F_READY_CAP || fault == F_FOLLOW_CAP ? 12 : 8;
 }
 
 static struct {
@@ -143,7 +158,8 @@ static struct {
 	struct tipc_msg_buf mb;
 	struct shiba_storage_reply packet;
 	size_t queued;
-	unsigned int allocated, returned, replies, shutdown, destroyed, absent, ready;
+	unsigned int allocated, returned, replies, shutdown, destroyed, absent, ready, follow;
+	bool follow_requested;
 } ipc;
 
 static struct tipc_chan *tipc_create_channel(struct device *dev, const struct tipc_chan_ops *ops,
@@ -309,7 +325,7 @@ static void deliver(bool next)
 			memset(hdr->data + 24, 0x6b, hdr->len - 24);
 		mb.wpos = sizeof(*hdr) + hdr->len;
 	}
-	if (!ipc.ready && ipc.fault >= F_READY_IDLE && ipc.fault <= F_READY_LATE &&
+	if (!ipc.ready && ipc.fault >= F_READY_IDLE && ipc.fault <= F_FOLLOW_DROP &&
 	    (ipc.absent == 2 || (ipc.absent == 1 && ipc.fault == F_READY_EARLY))) {
 		memset(hdr->data, 0, sizeof(first.request));
 		hdr->len = 24;
@@ -319,6 +335,36 @@ static void deliver(bool next)
 		mb.wpos = sizeof(*hdr) + hdr->len;
 		if (ipc.fault == F_READY_PEER)
 			hdr->src = ipc.chan.remote + 1;
+	}
+	if (ipc.ready && follow_case(ipc.fault)) {
+		/* A new peer request, copied from a buffer poisoned after this call. */
+		memcpy(hdr->data, ipc.input, sizeof(first.request));
+		hdr->data[4] = 117;
+		hdr->data[524] = 11;
+		hdr->data[33] = 4;
+		hdr->data[544] = 0;
+		hdr->data[545] = 16;
+		hdr->data[547] = 2;
+		hdr->len = sizeof(first.request);
+		mb.wpos = sizeof(*hdr) + hdr->len;
+		if (!ipc.follow && ipc.fault == F_FOLLOW_PEER)
+			hdr->src++;
+		if (!ipc.follow && ipc.fault == F_FOLLOW_FLAGS)
+			hdr->data[8] = 1;
+		if (!ipc.follow && ipc.fault == F_FOLLOW_SINGLE) {
+			hdr->data[33] = 2;
+			hdr->data[547] = 1;
+		}
+		if ((!ipc.follow && ipc.fault == F_FOLLOW_WRITE_FIRST) ||
+		    (ipc.follow && ipc.fault == F_FOLLOW_WRITE))
+			hdr->data[551] = RPMB_WRITE_DATA;
+		if (ipc.follow && ipc.fault == F_FOLLOW_COMMAND) {
+			memset(hdr->data, 0, sizeof(first.request));
+			hdr->data[0] = 8;
+			hdr->data[12] = hdr->len = 41;
+			memset(hdr->data + 24, 0x6b, 17);
+			mb.wpos = sizeof(*hdr) + hdr->len;
+		}
 	}
 	if (ipc.fault == F_WRITE)
 		hdr->data[551] = RPMB_WRITE_DATA;
@@ -349,15 +395,28 @@ static int wait_for_completion_timeout(int *event, long timeout)
 #ifdef CONFIG_SHIBA_STORAGE_READY_TEST
 	if (first.ready_sent) {
 		char phase[32];
-		assert(timeout == FIRST_READY_TIMEOUT);
+		assert(timeout == (ipc.follow ? REPLY_TIMEOUT : FIRST_READY_TIMEOUT));
 		assert(shiba_storage_ready_show(NULL, NULL, phase) > 0);
 		assert(!strcmp(phase, first.phase == FIRST_DONE ? "closed\n" : "ready\n"));
 #ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
-		bool live = first.phase == FIRST_FOLLOWUP;
+		bool live = first.phase == FIRST_FOLLOWUP && !first.generate_claimed;
 		assert(shiba_storage_generate_claim(shiba_generate_request,
 			       sizeof(shiba_generate_request) - 1) == live);
 		assert(!shiba_storage_generate_claim(shiba_generate_request,
 			        sizeof(shiba_generate_request) - 1));
+#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+		if (follow_case(ipc.fault) && first.phase == FIRST_FOLLOWUP &&
+		    first.generate_claimed && !ipc.follow_requested) {
+			ipc.follow_requested = true;
+			if (ipc.fault == F_FOLLOW_IO_SHORT)
+				sim.fault = PAIR_LAST;
+			deliver(true);
+			if (ipc.fault == F_FOLLOW_DUP)
+				deliver(true);
+			if (ipc.fault == F_FOLLOW_DROP)
+				first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
+		}
+#endif
 #endif
 	} else
 #endif
@@ -399,11 +458,12 @@ static struct tipc_msg_buf *tipc_chan_get_txbuf_timeout(struct tipc_chan *chan, 
 	if (ipc.fault == F_TX_ALLOC ||
 	    (ipc.fault == F_MISSING_ALLOC && ipc.replies == missing_at(ipc.fault)) ||
 	    (ipc.absent == 1 && ipc.fault == F_FALLBACK_ALLOC) ||
-	    (ipc.absent == 2 && !ipc.ready && ipc.fault == F_READY_ALLOC))
+	    (ipc.absent == 2 && !ipc.ready && ipc.fault == F_READY_ALLOC) ||
+	    (ipc.ready && ipc.fault == F_FOLLOW_ALLOC))
 		return ERR_PTR(-ENOMEM);
 	if (ipc.fault == F_DETACH)
 		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
-	assert(ipc.allocated == ipc.returned && ipc.allocated < reply_limit + missing_limit(ipc.fault) + (ipc.fault >= F_COMMAND_READY ? 1u : 0u));
+	assert(ipc.allocated == ipc.returned && ipc.allocated < reply_limit + missing_limit(ipc.fault) + (ipc.fault >= F_COMMAND_READY ? 1u : 0u) + follow_limit);
 	ipc.allocated++;
 	ipc.mb = (struct tipc_msg_buf){ ipc.tx, 0, sizeof(struct tipc_msg_hdr), sizeof(ipc.tx) };
 	if (ipc.fault == F_TX_SHORT)
@@ -414,6 +474,8 @@ static struct tipc_msg_buf *tipc_chan_get_txbuf_timeout(struct tipc_chan *chan, 
 	    (ipc.absent == 1 && ipc.fault == F_FALLBACK_SHORT_TX) ||
 	    (ipc.absent == 2 && !ipc.ready && ipc.fault == F_READY_SHORT_TX))
 		ipc.mb.buf_sz = sizeof(struct tipc_msg_hdr) + 23;
+	if (ipc.ready && ipc.fault == F_FOLLOW_SHORT_TX)
+		ipc.mb.buf_sz = sizeof(struct tipc_msg_hdr) + 1047;
 	return &ipc.mb;
 }
 
@@ -433,7 +495,9 @@ static void tipc_chan_put_txbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 
 static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
-	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit + missing_limit(ipc.fault) + (ipc.fault >= F_COMMAND_READY ? 1u : 0u));
+	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit + missing_limit(ipc.fault) + (ipc.fault >= F_COMMAND_READY ? 1u : 0u) + follow_limit);
+	if (ipc.ready && ipc.fault == F_FOLLOW_TX_FAIL)
+		return -EIO;
 	if ((ipc.fault == F_MISSING_TX_FAIL || (ipc.absent == 1 && ipc.fault == F_FALLBACK_TX_FAIL) ||
 	     (ipc.absent == 2 && !ipc.ready && ipc.fault == F_READY_TX_FAIL)) &&
 	    mb->wpos - sizeof(struct tipc_msg_hdr) == 24)
@@ -461,6 +525,20 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 			assert(!header.flags && !header.reserved);
 			ipc.absent++;
 		}
+	} else if (ipc.ready) {
+		struct shiba_storage_reply data = {};
+		assert(follow_limit == 1 && follow_case(ipc.fault) && !ipc.follow);
+		assert(ipc.queued == 1048 && ipc.absent == 2);
+		memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+		assert(!data.result && data.op_id == htole32(117) && data.size == htole32(1048));
+		for (unsigned i = 0; i < 2; i++) {
+			const struct rpmb_frame *frame = &data.payload.frames[i];
+			assert(frame->req_resp == htobe16(RPMB_READ_DATA << 8));
+			assert(frame->nonce[0] == 11 && !memchr_inv(frame->nonce + 1, 0, 15));
+			assert(frame->addr == htobe16(16) && frame->block_count == htobe16(2));
+			assert(!memchr_inv(frame->data, 0x51 + i, sizeof(frame->data)));
+		}
+		ipc.follow++;
 	} else {
 		assert(!ipc.absent && !ipc.ready && ipc.queued == 24 + (ipc.replies >= 4 ? 1024 : 512));
 		if (!ipc.replies) {
@@ -542,6 +620,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		return 0;
 	}
 	if (ipc.ready && (ipc.fault == F_READY_IDLE || ipc.fault == F_READY_LATE))
+		return 0;
+	if (ipc.ready && follow_case(ipc.fault) &&
+	    ((!ipc.follow && ipc.fault != F_FOLLOW_PRECLAIM) ||
+	     (ipc.follow && ipc.fault == F_FOLLOW_IDLE)))
 		return 0;
 	if (ipc.fault != F_NO_NEXT && ipc.fault != F_LATE_NEXT)
 		deliver(true);
@@ -713,7 +795,27 @@ static void check_first_trigger(const void *msg)
 		{ F_READY_DUP, "ready-channel-error\n", 8, 10 },
 		{ F_READY_PEER, "missing-channel-error\n", 8, 10 },
 		{ F_READY_DROP, "ready-channel-error\n", 8, 11 },
+#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+		{ F_READY_LATE, "follow-timeout\n", 8, 11 },
+		{ F_FOLLOW_OK, "read-pair\n", 9, 12 },
+		{ F_FOLLOW_IDLE, "follow-timeout\n", 9, 12 },
+		{ F_FOLLOW_WRITE, "other-frame\n", 9, 12 },
+		{ F_FOLLOW_COMMAND, "other\n", 9, 12 },
+		{ F_FOLLOW_CAP, "read-pair\n", 13, 16 },
+		{ F_FOLLOW_PRECLAIM, "read-pair\n", 8, 11 },
+		{ F_FOLLOW_PEER, "ready-channel-error\n", 8, 11 },
+		{ F_FOLLOW_FLAGS, "flagged\n", 8, 11 },
+		{ F_FOLLOW_SINGLE, "read-single\n", 8, 11 },
+		{ F_FOLLOW_WRITE_FIRST, "other-frame\n", 8, 11 },
+		{ F_FOLLOW_ALLOC, "follow-channel-error\n", 8, 11 },
+		{ F_FOLLOW_SHORT_TX, "follow-channel-error\n", 8, 11 },
+		{ F_FOLLOW_TX_FAIL, "follow-error\n", 9, 11 },
+		{ F_FOLLOW_IO_SHORT, "follow-error\n", 9, 11 },
+		{ F_FOLLOW_DUP, "follow-channel-error\n", 8, 11 },
+		{ F_FOLLOW_DROP, "follow-channel-error\n", 8, 11 },
+#else
 		{ F_READY_LATE, "ready-timeout\n", 8, 11 },
+#endif
 #endif
 #endif
 #endif
@@ -815,20 +917,31 @@ static void check_first_trigger(const void *msg)
 	assert(!strcmp(trial_attribute, "shiba_storage_first"));
 	for (size_t i = 0; i < sizeof(trials) / sizeof(trials[0]); i++) {
 		const char *result = trials[i].result;
-		unsigned ready = 0;
+		unsigned ready = 0, follow = 0;
 #ifdef CONFIG_SHIBA_STORAGE_READY_TEST
 		switch (trials[i].fault) {
 		case F_COMMAND_READY: case F_READY_IDLE: case F_READY_READ: case F_READY_WRITE:
 		case F_READY_CAP: case F_READY_DROP: case F_READY_LATE: ready = 1; break;
 		default: break;
 		}
+#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+		if (follow_case(trials[i].fault))
+			ready = 1;
+		switch (trials[i].fault) {
+		case F_FOLLOW_OK: case F_FOLLOW_IDLE: case F_FOLLOW_WRITE:
+		case F_FOLLOW_COMMAND: case F_FOLLOW_CAP: follow = 1; break;
+		default: break;
+		}
+#endif
 #endif
 		unsigned missing = trials[i].replies > trials[i].reads ? trials[i].replies - trials[i].reads - ready : 0;
+		if (follow_case(trials[i].fault))
+			missing = 2;
 #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
 		char summary[256];
 
 		if (strcmp(result, "open-error\n") && strcmp(result, "resume-error\n")) {
-			unsigned read_replies = trials[i].replies - missing - ready;
+			unsigned read_replies = trials[i].replies - missing - ready - follow;
 			unsigned pairs = read_replies > 4 ? read_replies - 4 : 0;
 			unsigned distinct = trials[i].fault == F_WALK_DISTINCT ? pairs :
 				trials[i].fault == F_WALK_SAME ? (pairs != 0) : (pairs > 1 ? 2 : pairs);
@@ -885,6 +998,7 @@ static void check_first_trigger(const void *msg)
 				command = "ready-for-clients"; bytes = 24; break;
 			case F_COMMAND_TRANSACTION: command = "end-transaction"; bytes = 24; break;
 			case F_COMMAND_WRITE: command = "file-write"; bytes = 41; break;
+			case F_FOLLOW_COMMAND: command = "file-read"; bytes = 41; break;
 			case F_COMMAND_UNKNOWN: command = "other"; bytes = 24; break;
 			case F_COMMAND_FLAGS: command = "ready-for-clients"; bytes = 24; flags = 128; break;
 			default: break;
@@ -899,9 +1013,14 @@ static void check_first_trigger(const void *msg)
 #endif
 #ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
 			size_t generation_pos = strlen(summary) - 1;
-			unsigned claimed = trials[i].fault == F_READY_IDLE || trials[i].fault == F_READY_LATE;
+			unsigned claimed = trials[i].fault == F_READY_IDLE || trials[i].fault == F_READY_LATE ||
+				(follow_case(trials[i].fault) && trials[i].fault != F_FOLLOW_PRECLAIM);
 			snprintf(summary + generation_pos, sizeof(summary) - generation_pos,
 				 " keymint=%u\n", claimed);
+#endif
+#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+			size_t follow_pos = strlen(summary) - 1;
+			snprintf(summary + follow_pos, sizeof(summary) - follow_pos, " follow=%u\n", follow);
 #endif
 			result = summary;
 		}
@@ -943,7 +1062,10 @@ static void check_first_trigger(const void *msg)
 		assert(shown == (ssize_t)strlen(result));
 		assert(!strcmp(buf, result) && !pm_refs && !sim.refs && !trial_lock);
 		assert(sim.sends == trials[i].reads && sim.receives == sim.sends);
-		assert(ipc.replies == trials[i].replies && first.queued == ipc.replies - missing - ready);
+		assert(ipc.replies == trials[i].replies && first.queued == ipc.replies - missing - ready - follow);
+#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+		assert(first.follow_sent == follow && ipc.follow == follow);
+#endif
 #ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
 		assert(first.missing_sent == (missing != 0) && ipc.absent == missing);
 #ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
@@ -963,7 +1085,7 @@ static void check_first_trigger(const void *msg)
 		assert(!memchr_inv((const u8 *)first.addresses, 0, sizeof(first.addresses)));
 #endif
 		if (ipc.replies)
-			assert(ipc.queued == (ipc.absent ? 24u : ipc.replies >= 5 ? 1048u : 536u) && ipc.shutdown == 1 && ipc.destroyed == 1);
+			assert(ipc.queued == (ipc.follow ? 1048u : ipc.absent ? 24u : ipc.replies >= 5 ? 1048u : 536u) && ipc.shutdown == 1 && ipc.destroyed == 1);
 		if (cannot_open || resume_fail) {
 			/* The trigger was consumed before a UFS claim existed. */
 			assert(!hba->shiba_rpmb.owner && !hba->shiba_rpmb.closed);
