@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Temporary USB boot only. Keep the real root exclusively passphrase-based.
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 let
   client = pkgs.callPackage ../pkgs/keymint-info { disposable = true; };
   script = name: {
@@ -10,14 +10,7 @@ let
 in {
   imports = [
     ./handheld-usb-reconnect.nix
-    # Mobile consumes this field, but this nixpkgs LUKS submodule lacks it.
-    {
-      options.boot.initrd.luks.devices = lib.mkOption {
-        type = lib.types.attrsOf (lib.types.submodule {
-          options.fallbackToPassword = lib.mkEnableOption "Mobile LUKS recovery after provider failure";
-        });
-      };
-    }
+    ./handheld-luks-recovery.nix
   ];
   boot.initrd.luks.devices.shiba-km-ram = {
     device = "/dev/loop0";

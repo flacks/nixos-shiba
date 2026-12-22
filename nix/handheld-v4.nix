@@ -3,7 +3,7 @@
 # with the kernel instead, so this trial needs only a temporary boot.img.
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
 , reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false, storageFirst ? false
-, storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false, storageMissing ? false, storageFallback ? false, storageReady ? false, storageGenerate ? false, storageFollow ? false }:
+, storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false, storageMissing ? false, storageFallback ? false, storageReady ? false, storageGenerate ? false, storageFollow ? false, developmentRoot ? false }:
 let
   generate = storageGenerate || storageFollow;
   ready = storageReady || generate;
@@ -20,6 +20,7 @@ let
   trusty = keymint || keymintTest || storageProbe || reader;
   profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter storageThird storageLast storagePair storageWalk storageOpen storageMissing storageFallback storageReady storageGenerate storageFollow ];
 in
+assert !developmentRoot || storageFollow;
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 kernel.overrideAttrs (old: {
   pname = if maintenance then "shiba-slot-maintenance"
@@ -33,6 +34,7 @@ kernel.overrideAttrs (old: {
     else if storageOpen then "shiba-storage-open"
     else if storageMissing then "shiba-storage-missing"
     else if storageFallback then "shiba-storage-fallback"
+    else if developmentRoot then "shiba-development-root"
     else if storageFollow then "shiba-storage-follow"
     else if storageGenerate then "shiba-storage-generate"
     else if storageReady then "shiba-storage-ready"
@@ -75,6 +77,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-storage-crypt.patch
       ../patches/shiba-storage-luks.patch
     ] else [ ])
+    ++ (if developmentRoot then [ ../patches/shiba-development-unlock.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -113,9 +116,10 @@ kernel.overrideAttrs (old: {
     ${if ready then "bash scripts/config --enable SHIBA_STORAGE_READY_TEST" else ""}
     ${if generate then "bash scripts/config --enable SHIBA_STORAGE_GENERATE_TEST" else ""}
     ${if storageFollow then "bash scripts/config --enable SHIBA_STORAGE_FOLLOW_TEST" else ""}
+    ${if developmentRoot then "bash scripts/config --enable SHIBA_DEVELOPMENT_UNLOCK" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data

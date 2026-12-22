@@ -269,6 +269,17 @@ class Capture(unittest.TestCase):
                     counter.replace(b"storage_follow", b"storage_first"), counter + b"shiba.storage_follow=0\n"):
             self.check(bad, locked=True, trial="storage-follow-6")
 
+    def test_storage_follow_development_marker(self):
+        regular = LOCKED.replace(b"handheld-2", b"usb-reconnect-2")
+        counter = regular.replace(b"usb-reconnect-2",
+                                  b"usb-reconnect-2 kvm-arm.mode=protected shiba.storage_follow=7")
+        self.check(counter, locked=True, trial="storage-follow-7", success=True)
+        for trial in ("storage-follow-6", "storage-follow-5", "storage-follow-4", "storage-follow-3", "storage-follow-2", "storage-follow-1", "storage-generate-1", "storage-ready-1", "storage-fallback-1", "storage-missing-1", "storage-open-1", "storage-walk-1", "storage-pair-1", "storage-last-1", "storage-third-1", "storage-counter-1", "storage-first-1", "storage-probe-1", "usb-reconnect-2"):
+            self.check(counter, locked=True, trial=trial)
+        for bad in (regular, counter.replace(b"protected", b"nvhe"), counter + b"shiba.storage_first=1\n",
+                    counter.replace(b"storage_follow", b"storage_first"), counter + b"shiba.storage_follow=0\n"):
+            self.check(bad, locked=True, trial="storage-follow-7")
+
     def test_dropbear_client_authentication_fingerprints_are_not_host_keys(self):
         auth = b"Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:" + DIGEST + b" \n"
         self.check(LOCKED + auth, locked=True, success=True)
@@ -338,6 +349,13 @@ class Unlock(unittest.TestCase):
             self.assertIn("StrictHostKeyChecking=yes", args)
             self.assertIn(f"UserKnownHostsFile={pin}", args)
             self.assertEqual(args[-3:], ["root@172.16.88.2", "/bin/mobile-luks-unlock", "mobile-root"])
+            self.assertNotEqual(run("--enroll-keymint"), 0)
+            self.assertEqual(run("--enroll-keymint", tty=True), 0)
+            args = (root / "invoked").read_text().splitlines()
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertIn(f"UserKnownHostsFile={pin}", args)
+            self.assertEqual(args[-4:], ["root@172.16.88.2", "/bin/sh",
+                                        "/etc/boot/shiba-keymint-root.sh", "enroll"])
             (root / "scan").write_bytes(HOST + OTHER + b"\n")
             self.assertNotEqual(run(*prepare), 0)
             self.assertFalse(pin.exists())

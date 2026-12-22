@@ -1,0 +1,52 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index bcc52dfc34e984bff7f949ea1c799a0fa8991921..867d56a859079872fbea33c634dac4786a0ca615 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -109,0 +110,9 @@ config SHIBA_STORAGE_FOLLOW_TEST
++config SHIBA_DEVELOPMENT_UNLOCK
++	bool "Shiba development root KeyMint namespace"
++	depends on SHIBA_STORAGE_FOLLOW_TEST && SHIBA_UFS_ROOT_WRITE
++	help
++	  Select a different application ID and trigger for development root
++	  unlock. The bounded one-channel transport and read-only RPMB rules
++	  still apply. This is not an approved-boot check. Leave off for
++	  disposable trials, passphrase recovery and production builds.
++
+diff --git a/drivers/trusty/shiba-keymint-generate.h b/drivers/trusty/shiba-keymint-generate.h
+index d66118cd1f84aee7f3214fa7d356104f9f148305..5991089865851d984c4229cfc1b1ca2d4373a66b 100644
+--- a/drivers/trusty/shiba-keymint-generate.h
++++ b/drivers/trusty/shiba-keymint-generate.h
+@@ -5 +5 @@
+-/* The existing disposable client's complete GenerateKey request. */
++/* Both profiles use a 19-byte application ID. Admit only the selected one. */
+@@ -16 +16,7 @@ static const u8 shiba_generate_request[] =
+-	"\x82\x3a\x6f\xff\xfd\xa6\x53" "shiba-disposable-v1" "\x80";
++	"\x82\x3a\x6f\xff\xfd\xa6\x53"
++#ifdef CONFIG_SHIBA_DEVELOPMENT_UNLOCK
++	"shiba-devel-root-v1"
++#else
++	"shiba-disposable-v1"
++#endif
++	"\x80";
+diff --git a/drivers/trusty/shiba-keymint-test.h b/drivers/trusty/shiba-keymint-test.h
+index 32ec993df56d6cc16c461dead6ef8edecbea9694..671e9fdb59ddf1bf0e21806dda06b98e5e064edc 100644
+--- a/drivers/trusty/shiba-keymint-test.h
++++ b/drivers/trusty/shiba-keymint-test.h
+@@ -2 +2 @@
+-/* Restricted to the disposable AES-GCM test. All offsets are CBOR wire bytes. */
++/* Restricted AES-GCM interface. All offsets are CBOR wire bytes. */
+@@ -6,0 +7,3 @@
++#ifdef CONFIG_SHIBA_DEVELOPMENT_UNLOCK
++#define KM_APP "\x82\x3a\x6f\xff\xfd\xa6\x53" "shiba-devel-root-v1"
++#else
+@@ -7,0 +11 @@
++#endif
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index a8d6f8104082832ec44ebf47a8f18836d13ed5a7..62360d1c4971fac000d274a08d429f5a7459013d 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -23 +23,3 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+-#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++#ifdef CONFIG_SHIBA_DEVELOPMENT_UNLOCK
++	static const char trigger[] = "development-luks\n";
++#elif defined(CONFIG_SHIBA_STORAGE_FOLLOW_TEST)

@@ -9,6 +9,7 @@ let
   release = "7.3.0-rc7-shiba-mobile-root1";
 in {
   options.mobile.boot.stage-1.shibaPhysicalRoot = {
+    developmentUnlock = lib.mkEnableOption "development-only KeyMint root unlock with passphrase recovery";
     enable = lib.mkEnableOption "reviewed Shiba GPT verification before physical LUKS root unlock";
     layoutDigest = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "[0-9a-f]{64}");
@@ -35,7 +36,16 @@ in {
         message = "Physical Shiba root requires SSH or on-screen unlock with authenticated SSH fallback.";
       }
       {
-        assertion = !(stage1.luks.unlockProviders ? mobile-root);
+        assertion = if !cfg.developmentUnlock then !(stage1.luks.unlockProviders ? mobile-root)
+          else touchUnlock && builtins.attrNames devices == [ "mobile-root" ] &&
+            devices.mobile-root.fallbackToPassword && !devices.mobile-root.bypassWorkqueues &&
+            (stage1.bootConfig.shibaDevelopmentRoot.enabled or false) &&
+            stage1.bootConfig.luksUnlockProviders == {
+              mobile-root = {
+                command = [ "/bin/sh" "/etc/boot/shiba-keymint-root.sh" "open" ];
+                mounts = [ ];
+              };
+            };
         message = "Shiba does not yet have a qualified hardware unlock provider.";
       }
       {

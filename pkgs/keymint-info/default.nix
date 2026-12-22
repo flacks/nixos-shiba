@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: GPL-2.0-only
-{ lib, stdenv, disposable ? false }:
+{ lib, stdenv, disposable ? false, developmentRoot ? false }:
 
 assert stdenv.hostPlatform.system == "aarch64-linux";
+assert !(disposable && developmentRoot);
 let
-  name = if disposable then "shiba-keymint-test" else "shiba-keymint-info";
+  name = if developmentRoot then "shiba-keymint-root"
+    else if disposable then "shiba-keymint-test" else "shiba-keymint-info";
 in
 stdenv.mkDerivation {
   pname = name;
   version = "1";
   src = lib.fileset.toSource {
     root = ../..;
-    fileset = lib.fileset.unions [
+    fileset = lib.fileset.unions ([
       ../../tools/${name}.c
       ../../tests/${name}.c
-    ];
+    ] ++ lib.optional (disposable || developmentRoot) ../../tools/shiba-keymint-wire.h);
   };
   strictDeps = true;
   buildInputs = [ stdenv.cc.libc.static ];

@@ -42,7 +42,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=False):
+def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=False, development_root=False):
     files, _ = read_archive(lzma.decompress(ramdisk.read_bytes(), format=lzma.FORMAT_XZ))
 
     def target(name):
@@ -101,6 +101,24 @@ def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=Fa
     elif ("shibaKeymintStage" in cfg or "bin/shiba-keymint-test" in files
           or any("etc/boot/" + name in files for name in stage_scripts)):
         raise ValueError("Unexpected v4 settings for an image without a KeyMint provider")
+    root_script = "etc/boot/shiba-keymint-root.sh"
+    if development_root:
+        providers["mobile-root"] = {
+            "command": ["/bin/sh", "/" + root_script, "open"], "mounts": []}
+        if (keymint_stage or not auto_reconnect or cfg.get("shibaDevelopmentRoot") != {"enabled": True}
+                or cfg["luksDevices"]["mobile-root"].get("fallbackToPassword") is not True
+                or cfg["luksDevices"]["mobile-root"].get("bypassWorkqueues") is not False
+                or root_script not in files or "bin/shiba-keymint-root" not in files
+                or not any(name.endswith("/bin/jq") for name in files)
+                or files[target(root_script)].content() != Path(__file__).with_name("shiba-keymint-root.sh").read_bytes()):
+            raise ValueError("Unexpected v4 settings for development root")
+        client = files[target("bin/shiba-keymint-root")]
+        if (not stat.S_ISREG(client.mode) or not client.mode & 0o111 or
+                client.content()[:6] != b"\x7fELF\x02\x01" or client.content()[18:20] != b"\xb7\0"
+                or b"shiba-devel-root-v1" not in client.content()):
+            raise ValueError("Missing ARM64 KeyMint development client")
+    elif ("shibaDevelopmentRoot" in cfg or "bin/shiba-keymint-root" in files or root_script in files):
+        raise ValueError("Unexpected v4 settings for an image without development unlock")
     if (cfg["stage"] != 1 or cfg["device"]["name"] != "google-shiba"
             or cfg.get("ramRoot", {}).get("enabled") or cfg["luksPasswordInput"] != "gui-or-ssh"
             or cfg["luksUnlockProviders"] != providers or not cfg["ssh"]["enabled"]
@@ -171,14 +189,14 @@ def verify_stock(audit):
 
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
-                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False):
+                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
     runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
                                           reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow)
+                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -235,7 +253,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected KeyMint generation gate")
     if storage_generate or storage_follow:
         offset("shiba_storage_generate_claim")
-    if (b"disposable-luks\n\0" in raw) != storage_follow:
+    if ((b"disposable-luks\n\0" in raw) != (storage_follow and not development_root)
+            or (b"development-luks\n\0" in raw) != development_root):
         raise ValueError("Unexpected Trusty follow-up trigger")
     if (b"ready-generate\n\0" in raw) != storage_generate:
         raise ValueError("Unexpected Trusty generation trigger")
@@ -280,7 +299,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Trusty initialization precedes protected KVM")
         if b"com.android.trusty.keymint\0" not in raw:
             raise ValueError("Missing KeyMint service filter")
-        if (b"shiba-disposable-v1" in raw) != (keymint_test or storage_generate or storage_follow):
+        if ((b"shiba-disposable-v1" in raw) != (keymint_test or storage_generate or
+                                                 (storage_follow and not development_root))
+                or (b"shiba-devel-root-v1" in raw) != development_root):
             raise ValueError("Unexpected disposable KeyMint filter")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
         raise ValueError("Embedded kernel config mismatch")
@@ -320,16 +341,16 @@ def write_legacy_kernel(stream, raw):
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
              keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
-             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False):
-    storage_follow = storage_follow or keymint_stage
+             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False):
+    storage_follow = storage_follow or keymint_stage or development_root
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     verify_stock(json.loads(audit.read_bytes()))
-    check_initrd(ramdisk, layout, key, keymint_stage=keymint_stage,
+    check_initrd(ramdisk, layout, key, keymint_stage=keymint_stage, development_root=development_root,
                  auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry or storage_probe or reader)
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                         storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow)
+                         storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
@@ -347,7 +368,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         trial = "usb-reconnect-2"
         marker = ("storage_follow" if storage_follow else "storage_generate" if storage_generate else "storage_ready" if storage_ready else "storage_fallback" if storage_fallback else "storage_missing" if storage_missing else "storage_open" if storage_open else "storage_walk" if storage_walk else "storage_pair" if storage_pair else "storage_last" if storage_last else "storage_third" if storage_third else "storage_counter" if storage_counter
                   else "storage_first" if storage_first else "storage_probe")
-        cmdline += f" kvm-arm.mode=protected shiba.{marker}={6 if keymint_stage else 5 if storage_follow else 1}"
+        cmdline += f" kvm-arm.mode=protected shiba.{marker}={7 if development_root else 6 if keymint_stage else 5 if storage_follow else 1}"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -371,6 +392,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--development-root", action="store_true",
+                         help="USB-only developer KeyMint unlock with interactive passphrase fallback")
     profile.add_argument("--keymint-stage", action="store_true",
                          help="USB-only v4 disposable RAM volume via Mobile's LUKS provider")
     profile.add_argument("--storage-follow", action="store_true",
@@ -416,7 +439,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.maintenance or args.keymint or args.keymint_test or args.reconnect or
             args.auto_reconnect or args.ufs_ready or args.ufs_geometry or
-            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage) and not args.v4_audit:
+            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage or args.development_root) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
     options = dict(maintenance=args.maintenance, keymint=args.keymint,
@@ -425,7 +448,7 @@ if __name__ == "__main__":
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,
                    storage_first=args.storage_first, storage_counter=args.storage_counter,
                    storage_third=args.storage_third, storage_last=args.storage_last, storage_pair=args.storage_pair, storage_walk=args.storage_walk, storage_open=args.storage_open, storage_missing=args.storage_missing, storage_fallback=args.storage_fallback, storage_ready=args.storage_ready, storage_generate=args.storage_generate, storage_follow=args.storage_follow,
-                   keymint_stage=args.keymint_stage) if args.v4_audit else {}
+                   keymint_stage=args.keymint_stage, development_root=args.development_root) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

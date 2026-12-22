@@ -3667,7 +3667,7 @@ not identify a specific missing Trusty dependency.
 
 ### Physical root enrollment readiness
 
-**Keep the installed root passphrase-only.** On the successful second
+**Release qualification remains open.** On the successful second
 `storage-follow-6` boot, both bootloader preflights reported
 `unlocked=yes`, slot A. The USB image booted into the installed NixOS
 system. Linux had `CONFIG_BOOT_CONFIG` disabled and no
@@ -3712,19 +3712,19 @@ exercise a passphrase. The two preceding independent SSH unlocks did.
 
 Exit 3 means the inspection completed and unattended enrollment is
 blocked. Exit 1 means the evidence could not be verified. There is no
-enrollment command or permissive result here. The NixOS physical-root
-module rejects a provider for `mobile-root` independently of this report.
+enrollment command or permissive result in the readiness tool. The
+standard and disposable images still reject a provider for `mobile-root`.
 To exercise that assertion, set the same public key input as for the
 handheld build and run the following from the repository root. This
-evaluates both touch profiles with and without a test provider for
-`mobile-root`. It uses a synthetic layout and needs no phone.
+evaluates those profiles and checks that the opt-in development image
+requires its fixed provider and passphrase fallback. It uses a synthetic
+layout and needs no phone.
 
 ```sh
 nix eval --offline --impure --raw --file tests/handheld-keymint-policy.nix
 ```
 
-Before considering enrollment, establish the following on a separately
-planned release path.
+Before relying on automatic unlock for a release, establish the following.
 
 1. Verify a signed boot chain under the intended trusted key, including
    the kernel, embedded stage 1, boot policy and vendor device tree.
@@ -3739,6 +3739,99 @@ planned release path.
    keyslot. Any device lock change or disk modification requires its own
    migration plan. Keep the current slots and header intact in this test.
 
+### Development root unlock
+
+This is an opt-in USB boot for a development handset. It boots the installed
+encrypted NixOS system from `nixos-root`. **Someone with the unlocked
+handset may be able to boot another image and request the same key.**
+The application ID separates test and development requests. It is public
+and provides no proof of boot identity. Treat the enrolled handset as
+capable of unlocking itself regardless of which image was last used.
+Booting the passphrase-only image does not revoke enrollment.
+
+The kernel change is linux-shiba `0594e36830966bd6993efd2b9c4eea1c452af966`.
+Only the development image selects `CONFIG_SHIBA_DEVELOPMENT_UNLOCK`.
+It retains the bounded read-only RPMB path and one KeyMint session per
+boot. The dedicated client generates a random 32-byte LUKS input,
+encrypts it with a TEE AES-256-GCM key and verifies decryption before
+calling cryptsetup. Plaintext travels into cryptsetup through a pipe.
+The LUKS2 header carries the wrapped key, nonce, ciphertext and tag in
+`shiba-keymint-dev` token 0 bound to slot 1. No workstation file or
+network request participates in unsealing. The passphrase stays in slot 0.
+
+Build with the [handheld inputs](#disposable-mobile-nixos-provider-across-boots)
+and the same private audit and layout. Keep the resulting images private.
+
+```sh
+rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.developmentRootRamdisk")
+kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.developmentRootKernel")
+python3 -B tests/handheld-image.py --development-root "$kernel" "$rd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --development-root --kernel "$kernel" --ramdisk "$rd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$HOME/shiba-private/development-root.img"
+```
+
+#### Enroll once
+
+1. Verify the normal passphrase and a separate passphrase-only USB
+   recovery image. Check the physical partition and slot layout against
+   the reviewed device. Save a private `cryptsetup luksHeaderBackup`
+   outside the phone, verify its metadata and compare the complete backup
+   against the start of that same partition. Keep this backup protected.
+   It preserves the old unlock state even if credentials later change.
+2. Follow the [USB preflight](#boot-over-usb-and-verify) with UART profile
+   `storage-follow-7`. The first boot has no token and must reach manual
+   recovery with the storage worker still idle. Check the backup against
+   the locked volume again and verify the current SSH pin against UART.
+3. Run `shiba-unlock --enroll-keymint` in a private terminal. This is the
+   only enrollment step. It asks for the current passphrase on the handset's
+   SSH TTY. Keep power connected. The two header operations are separate.
+   [Adding the key](https://man7.org/linux/man-pages/man8/cryptsetup-luksAddKey.8.html)
+   and testing slot 1 precede
+   [importing the token](https://man7.org/linux/man-pages/man8/cryptsetup-token.8.html)
+   and reading it back. If interrupted, use slot 0 and inspect the header
+   privately. The tool refuses to overwrite an existing slot or token.
+   Do not automatically remove a slot or restore an old header.
+4. Use ordinary `shiba-unlock` to finish that boot and verify recovery.
+   Boot the identical image again with no input. Verify the installed
+   system over pinned SSH, check the new boot ID and root mapping and
+   compare the boot ranges. On a provider failure use the on-screen
+   keyboard or prepare a fresh UART pin for `shiba-unlock`.
+
+#### Repeat USB boots
+
+`tools/shiba-boot.py` loads one local image when the paired phone is
+in fastboot. It performs no flash, slot selection or restart. Keep
+`~/.local/share/pixel8-shiba-usb/development-root-1` private (0700).
+It contains the checked `boot.img` and a private `binding.json` (0400
+each). Copy `image` and `bytes` from the packer report, `usb_port` and
+`version-bootloader` from the confirmed bootloader preflight and set
+`serial_sha256` to the SHA-256 of the handset's fastboot serial without
+a newline. Run `shiba-boot --check` offline, then `shiba-boot` to wait
+up to two minutes for that phone. Recheck the pairing after changing
+ports or updating firmware. The host still needs the handset to enter
+bootloader fastboot. An ordinary power-on still selects GrapheneOS A.
+
+#### Installed root test
+
+With no token, stage 1 offered recovery and left the storage worker idle.
+The verified 16 MiB header backup matched the locked partition. After
+interactive enrollment, both the slot 0 metadata and its entire keyslot
+area matched the backup. Ordinary SSH passphrase recovery completed that
+boot. On a second boot with the same 28,323,840-byte USB image and a new
+boot ID, the provider opened `mobile-root` without input. The installed
+system mounted ext4 over dm-crypt on the expected partition. The complete
+enrolled header was unchanged across that restart.
+
+Both boots reported 14 storage replies, three follow-up reads, one
+KeyMint claim and a closed worker. The diagnostic `follow-timeout`
+describes the idle wait for another storage request after those replies.
+The successful mapper open and installed-system checks establish the
+unlock result. The UART and SSH identities matched, both readbacks of
+all 36 boot ranges matched the baseline, and the USB data check passed.
+No boot partition was flashed. Only a disposable
+sample has been tested across power-off.
+
 ### Qualification sequence
 
 1. Generation, encryption, authenticated decryption and rejection of a
@@ -3751,10 +3844,11 @@ planned release path.
    boots. Missing-device and timeout paths still need handset checks.
    Keep the wrapped envelope outside the public source and the plaintext
    outside the store, arguments, logs and persistent files.
-4. Treat real enrollment as a separate operation. Preserve and test the
-   recovery passphrase before changing any existing keyslot.
+4. The [development profile](#development-root-unlock) passed enrollment,
+   independent recovery and unattended unlock of the installed root.
+   Preserve the recovery passphrase when testing kernel or firmware changes.
 
-The next boot milestones are hardware-assisted unlock and a verified
-return to Android. Then bring up Wi-Fi, a touch-oriented
+The next boot milestones are a clean, hands-free return to fastboot and
+a verified return to Android. Then bring up Wi-Fi, a touch-oriented
 Wayland session, charging and audio. Keep deep sleep experiments on the
 recovery profile until wake is reliable.

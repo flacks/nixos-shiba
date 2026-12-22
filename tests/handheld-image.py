@@ -10,11 +10,12 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
-if stage:
+development = mode == "--development-root"
+if stage or development:
     mode = "--storage-follow"  # Same kernel settings, different stage 1 and marker.
 v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
@@ -82,7 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
         shutil.copyfile(kernel / "Image", altered / "Image")
         if mode in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow"):
             image = (altered / "Image").read_bytes()
-            trigger = (b"disposable-luks\n\0" if mode == "--storage-follow"
+            trigger = (b"development-luks\n\0" if development else b"disposable-luks\n\0" if mode == "--storage-follow"
                        else b"ready-generate\n\0" if mode == "--storage-generate"
                        else b"ready-once\n\0" if mode == "--storage-ready"
                        else b"missing-both\n\0" if mode == "--storage-fallback"
@@ -215,7 +216,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit("Unexpected two-block trial marker")
     if v4 and (b"shiba.storage_walk=1" in dest.read_bytes()[:4096]) != (mode == "--storage-walk"):
         sys.exit("Unexpected bounded-read trial marker")
-    follow = b"shiba.storage_follow=6" if stage else b"shiba.storage_follow=5"
+    follow = b"shiba.storage_follow=7" if development else b"shiba.storage_follow=6" if stage else b"shiba.storage_follow=5"
     if v4 and (follow in dest.read_bytes()[:4096]) != (mode == "--storage-follow"):
         raise AssertionError("Unexpected storage-follow marker")
     if v4 and (b"shiba.storage_generate=1" in dest.read_bytes()[:4096]) != (mode == "--storage-generate"):

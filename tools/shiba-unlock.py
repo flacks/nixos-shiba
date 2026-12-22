@@ -20,6 +20,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--prepare", dest="capture", type=Path, help="verify this boot's private UART capture")
+    action.add_argument("--enroll-keymint", action="store_true",
+                        help="add development slot 1 and token 0 on the verified USB image")
     action.add_argument("--forget", action="store_true", help="remove the temporary public host key")
     parser.add_argument("--trial", choices=uart["TRIALS"], default="usb-reconnect-2")
     parser.add_argument("--installed-known-hosts", type=Path,
@@ -60,12 +62,14 @@ def main():
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         parser.error("run in an interactive terminal without pipes or redirection")
     # Hand the terminal directly to OpenSSH. Only the phone prompts for LUKS.
+    command = (["/bin/sh", "/etc/boot/shiba-keymint-root.sh", "enroll"] if args.enroll_keymint else
+               ["/bin/mobile-luks-unlock", "mobile-root"])
     os.execvp("ssh", ["ssh", "-F", "/dev/null", "-t", "-e", "none", "-b", "172.16.88.1",
                       "-i", str(Path.home() / ".ssh/id_ed25519"), "-o", "IdentitiesOnly=yes",
                       "-o", "PreferredAuthentications=publickey", "-o", "ConnectTimeout=5",
                       "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
                       "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"UserKnownHostsFile={pin}",
-                      f"root@{HOST}", "/bin/mobile-luks-unlock", "mobile-root"])
+                      f"root@{HOST}", *command])
 
 
 if __name__ == "__main__":

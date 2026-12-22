@@ -30,7 +30,18 @@ let
     assert prohibited.providers == [ "mobile-root" ] ++ providers;
     assert prohibited.failures == [ "Shiba does not yet have a qualified hardware unlock provider." ];
     true;
+  development = evaluate ../profiles/handheld-development-root.nix false;
+  withoutRecovery = evaluate ({ lib, ... }: {
+    imports = [ ../profiles/handheld-development-root.nix ];
+    boot.initrd.luks.devices.mobile-root.fallbackToPassword = lib.mkForce false;
+  }) false;
+  differentCommand = evaluate ({ lib, ... }: {
+    imports = [ ../profiles/handheld-development-root.nix ];
+    mobile.boot.stage-1.luks.unlockProviders.mobile-root.command = lib.mkForce [ "/bin/false" ];
+  }) false;
 in
 assert check ../profiles/handheld-usb-reconnect.nix [ ];
 assert check ../profiles/handheld-keymint-stage.nix [ "shiba-km-ram" ];
-"Both touch profiles reject automatic physical-root unlock"
+assert development == { providers = [ "mobile-root" ]; failures = [ ]; };
+assert withoutRecovery.failures != [ ] && differentCommand.failures != [ ];
+"Only the development USB profile accepts the fixed provider with recovery"

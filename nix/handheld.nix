@@ -26,6 +26,13 @@ assert lib.assertMsg (builtins.length hashes == 1 && builtins.match "[a-f0-9]{64
 rec {
   initialRamdisk = ramdisk { };
   autoReconnectRamdisk = ramdisk ../profiles/handheld-usb-reconnect.nix;
+  developmentRootRamdisk = ramdisk ../profiles/handheld-development-root.nix;
+  developmentRootKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+  };
   keymintStageRamdisk = ramdisk ../profiles/handheld-keymint-stage.nix;
   keymintStageKernel = import ./handheld-v4.nix {
     inherit kernel;
