@@ -10,8 +10,12 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
+profile_name = mode
+stage = mode == "--keymint-stage"
+if stage:
+    mode = "--storage-follow"  # Same kernel settings, different stage 1 and marker.
 v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
     sys.exit(f"usage: {sys.argv[0]} [{'|'.join(profiles)}] KERNEL INITRD DTB_OR_AUDIT REVIEWED_LAYOUT PUBLIC_KEY")
@@ -20,7 +24,7 @@ kernel, ramdisk, board, layout, key = map(Path, sys.argv[-5:])
 packer = Path(__file__).resolve().parents[1] / "tools/shiba-handheld.py"
 
 
-def pack(dest, expected=None, *, profile=mode, **inputs):
+def pack(dest, expected=None, *, profile=profile_name, **inputs):
     parts = dict(kernel=kernel, ramdisk=ramdisk, layout=layout, public_key=key,
                  output=dest)
     parts["v4_audit" if v4 else "dtb"] = board
@@ -49,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "SSH public key mismatch", public_key=bad)
     if v4:
         for other in profiles:
-            if other != mode:
+            if other != profile_name:
                 pack(dest, "Unexpected v4 settings", profile=other)
         altered_audit = json.loads(board.read_bytes())
         altered_audit["device_tree"]["overlay_index"] = 0
@@ -211,7 +215,8 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit("Unexpected two-block trial marker")
     if v4 and (b"shiba.storage_walk=1" in dest.read_bytes()[:4096]) != (mode == "--storage-walk"):
         sys.exit("Unexpected bounded-read trial marker")
-    if v4 and (b"shiba.storage_follow=5" in dest.read_bytes()[:4096]) != (mode == "--storage-follow"):
+    follow = b"shiba.storage_follow=6" if stage else b"shiba.storage_follow=5"
+    if v4 and (follow in dest.read_bytes()[:4096]) != (mode == "--storage-follow"):
         raise AssertionError("Unexpected storage-follow marker")
     if v4 and (b"shiba.storage_generate=1" in dest.read_bytes()[:4096]) != (mode == "--storage-generate"):
         raise AssertionError("Unexpected storage-generate marker")

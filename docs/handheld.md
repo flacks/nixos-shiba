@@ -1371,8 +1371,9 @@ the reserve diagnostic and the actual number of write attempts.
 
 The provider and filesystem tests run separately. Neither uses Pixel
 storage, establishes the installed Trusty layout or tests RPMB
-authentication. The block counts describe this fixture. A successful
-hardware-backed unlock on the handset remains unverified.
+authentication. The block counts describe this fixture. The separate
+[handset test](#disposable-mobile-nixos-provider-across-boots) uses
+a disposable volume.
 
 #### UFS queue protection
 
@@ -3398,7 +3399,7 @@ the 1 MiB USB echo and receive-only UART checks passed on both boots.
 
 #### Disposable LUKS2 volume
 
-The current USB-only trial is `storage-follow-5`, with marker
+The standalone USB trial is `storage-follow-5`, with marker
 `shiba.storage_follow=5` and trigger `disposable-luks`. Use the
 [build above](#disposable-keymint-round-trip-across-boots) and the
 [USB preflight](#boot-over-usb-and-verify). Keep the physical disk locked
@@ -3453,9 +3454,80 @@ an unexpected timeout and incorrect data after recovery.
 
 The test harness launched over SSH and drove the fallback itself.
 Mobile NixOS still requires the usual passphrase for the physical root.
-Starting a provider from the boot task, reopening a test volume on a
-fresh boot and establishing which boot states may release a key remain
-separate checks.
+
+#### Disposable Mobile NixOS provider across boots
+
+Build `keymintStageKernel` and `keymintStageRamdisk` from the same
+handheld expression and package them with `--keymint-stage`. This is a
+temporary USB diagnostic with UART profile `storage-follow-6`. The packer
+checks the test scripts and limits the provider to `shiba-km-ram` on
+`/dev/loop0`. The physical root has no provider. Never install this image
+as a default boot. It waits for a workstation before unlocking the disk.
+
+Use the [v4 build inputs](#hardware-info-probe) and the
+[USB preflight](#boot-over-usb-and-verify). Keep all build outputs private.
+
+```sh
+rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.keymintStageRamdisk")
+kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.keymintStageKernel")
+python3 -B tests/handheld-image.py --keymint-stage "$kernel" "$rd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --keymint-stage --kernel "$kernel" --ramdisk "$rd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$HOME/shiba-private/storage-follow-6.img"
+```
+
+Use the identical verified image twice. Keep both USB-Cereal leads
+attached. On each boot verify the new SSH key against serial, check the
+kernel and client, and wait for `/run/shiba-km-stage/ready`. The control
+directory is `/run/shiba-km-stage` and the private volume directory is
+`/run/shiba-km-ram`. Publish each mode by renaming a complete file to
+`mode` inside the control directory. Each host wait lasts up to five
+minutes. Leave the keyboard untouched during the trial.
+
+1. Publish `create`. The setup task formats a regular file in tmpfs and
+   verifies the loop attachment. Mobile's LUKS task runs the provider.
+   It adds a disposable hardware-wrapped key to the test volume and
+   attempts to open it with an altered tag.
+2. Require both the control file `refused` and Mobile's
+   `/run/mobile-luks-unlock/shiba-km-ram.ready`. Run
+   `/bin/sh /etc/boot/shiba-keymint-stage.sh recover` over the verified
+   SSH session. This supplies the disposable recovery phrase directly
+   to Mobile's locked-open wrapper. No user passphrase is needed here.
+3. Wait for `export`. The task has removed the recovery phrase, written
+   a public marker through the checked mapping, closed it and detached
+   the loop. Copy only `backing.luks` and `envelope` to a fresh private
+   workstation tmpfs directory. Check sizes, ownership, mode 0600 and
+   both hashes before creating `exported` in the control directory.
+4. After the normal disk unlock and a clean restart into the same image,
+   copy both files into the new private volume directory. Verify the
+   same hashes and permissions before publishing `restore`. The provider
+   now connects on a fresh channel. It can open only test slot 1.
+   Require `opened`, then `done` after the marker comparison and cleanup.
+   Remove both host copies and their directory.
+
+On **each** boot, require `done`, an absent test mapping, a detached
+loop, removal of the private mount, unchanged UFS write counters and
+the normal `mobile-root.ready` before using `shiba-unlock`. The
+physical layout task depends on successful test cleanup. On an
+unexpected prompt or missing checkpoint, keep the real passphrase out
+of the test and return to the known-good USB boot.
+
+On the Pixel the first transfer succeeded but the bootloader rejected
+an 8,419,680-byte compressed LZ4 block and returned to fastboot before
+Linux started. The packer now splits oversized blocks in the legacy
+frame and checks the decompressed kernel. The same kernel and initrd
+then booted twice. The earlier revision 5 kernel still produced its
+original compressed bytes.
+
+The first boot reported KeyMint verification failure (−30), published
+the test recovery prompt and opened slot 0 through the recovery wrapper.
+The second boot opened slot 1 automatically and recovered the marker
+without the temporary recovery phrase. Both runs recorded 14 storage
+replies and three distinct follow-up reads. All 67 UFS nodes had zero
+completed writes before the physical disk unlock. KeyMint reported TEE
+version 3 before and after each run. The two readbacks on each installed
+boot matched all 36 starting ranges. Slot flags, USB data, UART identity,
+kernel and service checks passed on both boots.
 
 #### Trusty log counters
 
@@ -3601,12 +3673,11 @@ not identify a specific missing Trusty dependency.
    describes the unlocked boot state. Hardware custody alone does not establish
    an authorized boot image. Record which boot, rollback and update states
    permit release before using a disk key.
-3. The [RAM test](#disposable-luks2-volume) verified mapping and recovery
-   on one boot. Exercise the Mobile NixOS provider task with a disposable
-   volume across boots and check fallback after a missing device, timeout
-   or unusable envelope. Keep the wrapped envelope outside the public
-   source and the plaintext outside the store, arguments, logs and
-   persistent files.
+3. The [stage 1 provider](#disposable-mobile-nixos-provider-across-boots)
+   passed an altered-envelope recovery and an automatic open across
+   boots. Missing-device and timeout paths still need handset checks.
+   Keep the wrapped envelope outside the public source and the plaintext
+   outside the store, arguments, logs and persistent files.
 4. Treat real enrollment as a separate operation. Preserve and test the
    recovery passphrase before changing any existing keyslot.
 

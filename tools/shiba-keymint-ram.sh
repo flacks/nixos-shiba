@@ -18,8 +18,6 @@ locked() {
 }
 preflight() {
     test "$(id -u)" = 0
-    test "$(stat -c '%u:%a' .)" = 0:700
-    grep -Fqw shiba.storage_follow=5 /proc/cmdline
     grep -Fqw shiba_trial=usb-reconnect-2 /proc/cmdline
     grep -Fqw kvm-arm.mode=protected /proc/cmdline
     test -c /dev/trusty-ipc-dev0
@@ -56,9 +54,12 @@ cleanup() {
     echo "cleanup=passed"
     exit "$result"
 }
-prepare_volume() {
+mount_work() {
     mount -t tmpfs -o size=80m,mode=0700,nodev,nosuid,noexec tmpfs "$rc_work"
     mounted=yes
+    ramcrypto_work_mount_ok
+}
+prepare_volume() {
     ramcrypto_work_mount_ok
     (set -C; : >"$rc_backing")
     truncate -s 67108864 "$rc_backing"
@@ -72,6 +73,9 @@ prepare_volume() {
         --cipher aes-xts-plain64 --key-size 512 --pbkdf argon2id \
         --pbkdf-memory 32768 --pbkdf-parallel 1 --pbkdf-force-iterations 4 \
         --key-file "$rc_work/recovery" "$rc_backing"
+    attach_volume
+}
+attach_volume() {
     ramcrypto_backing_ok "$rc_backing"
     test ! -e /sys/block/loop0/loop/backing_file
     losetup "$rc_loop" "$rc_backing"
@@ -135,19 +139,15 @@ exercise_volume() {
 }
 main() {
     test "$#" = 0
-    . ./crypto-ram-policy.sh
-    . ./crypto-ram-device.sh
-    # The shared map check uses the original RAM image's absolute tool path.
-    rc_exec() {
-        test "$1" = /bin/dmsetup || return 1
-        shift
-        timeout 5 dmsetup "$@"
-    }
+    test "$(stat -c '%u:%a' .)" = 0:700
+    grep -Fqw shiba.storage_follow=5 /proc/cmdline
+    load_guards .
     preflight
     worker='' mounted=no attached=no
     mkdir -m 700 "$rc_work"
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
+    mount_work
     prepare_volume
     start_storage
     # FD 8 keeps the one admitted channel across the three short-lived clients.
@@ -159,4 +159,14 @@ main() {
     test "$(cat "$ufs/shiba_storage_ready")" = closed
     locked
 }
-main "$@"
+load_guards() {
+    . "$1/crypto-ram-policy.sh"
+    . "$1/crypto-ram-device.sh"
+    # The shared map check uses the original RAM image's absolute tool path.
+    rc_exec() {
+        test "$1" = /bin/dmsetup || return 1
+        shift
+        timeout 5 dmsetup "$@"
+    }
+}
+if test "$0" != /etc/boot/shiba-keymint-stage.sh; then main "$@"; fi

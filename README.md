@@ -29,7 +29,10 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   in both tests. In the [RAM volume test](docs/handheld.md#disposable-luks2-volume),
   KeyMint opened a temporary LUKS2 volume. A separate recovery passphrase
   reopened it after a changed tag caused KeyMint to refuse the request.
-  Disk unlock still requires the passphrase.
+  The [Mobile NixOS provider](docs/handheld.md#disposable-mobile-nixos-provider-across-boots)
+  also passed recovery on the first boot and automatically reopened the
+  same disposable volume after a restart. The installed root still
+  requires the passphrase.
 - The read-only RAM profiles remain available for recovery and experiments.
 
 **The development handset currently uses USB boot for NixOS.** A GrapheneOS

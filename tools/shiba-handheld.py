@@ -42,7 +42,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def check_initrd(ramdisk, layout, key, *, auto_reconnect=False):
+def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=False):
     files, _ = read_archive(lzma.decompress(ramdisk.read_bytes(), format=lzma.FORMAT_XZ))
 
     def target(name):
@@ -74,9 +74,36 @@ def check_initrd(ramdisk, layout, key, *, auto_reconnect=False):
             raise ValueError("Missing automatic USB task")
     elif policy is not None or helper in files:
         raise ValueError("Unexpected v4 settings for manual USB activation")
+    devices = {"mobile-root"}
+    providers = {}
+    stage_scripts = ("crypto-ram-policy.sh", "crypto-ram-device.sh",
+                     "shiba-keymint-ram.sh", "shiba-keymint-stage.sh")
+    if keymint_stage:
+        devices.add("shiba-km-ram")
+        providers["shiba-km-ram"] = {
+            "command": ["/bin/sh", "/etc/boot/shiba-keymint-stage.sh", "open"], "mounts": []}
+        if (not auto_reconnect or cfg.get("shibaKeymintStage") != {"enabled": True}
+                or cfg["luksDevices"].get("shiba-km-ram") != {
+                    "device": "/dev/loop0", "allowDiscards": False,
+                    "bypassWorkqueues": False, "fallbackToPassword": True}
+                or not all(name in init for name in (b"ShibaKeymintPrepare", b"ShibaKeymintStage"))
+                or "bin/shiba-keymint-test" not in files):
+            raise ValueError("Unexpected v4 settings for disposable KeyMint provider")
+        for name in stage_scripts:
+            path = "etc/boot/" + name
+            if path not in files or files[target(path)].content() != Path(__file__).with_name(name).read_bytes():
+                raise ValueError("Unexpected KeyMint provider script")
+        client = files[target("bin/shiba-keymint-test")]
+        if (not stat.S_ISREG(client.mode) or not client.mode & 0o111 or
+                client.content()[:6] != b"\x7fELF\x02\x01" or client.content()[18:20] != b"\xb7\0"
+                or b"--ram-reopen\0" not in client.content()):
+            raise ValueError("Missing ARM64 KeyMint test client")
+    elif ("shibaKeymintStage" in cfg or "bin/shiba-keymint-test" in files
+          or any("etc/boot/" + name in files for name in stage_scripts)):
+        raise ValueError("Unexpected v4 settings for an image without a KeyMint provider")
     if (cfg["stage"] != 1 or cfg["device"]["name"] != "google-shiba"
             or cfg.get("ramRoot", {}).get("enabled") or cfg["luksPasswordInput"] != "gui-or-ssh"
-            or cfg["luksUnlockProviders"] or not cfg["ssh"]["enabled"]
+            or cfg["luksUnlockProviders"] != providers or not cfg["ssh"]["enabled"]
             or not cfg["ssh"]["retireWithCgroup"] or not cfg["shibaWatchdog"]["enabled"]):
         raise ValueError("Unexpected unlock, SSH or watchdog configuration")
     policy = cfg["shibaPhysicalRoot"]
@@ -84,7 +111,7 @@ def check_initrd(ramdisk, layout, key, *, auto_reconnect=False):
             or len(layout) != 64 or policy["layoutDigest"] != layout):
         raise ValueError("Physical-root policy mismatch")
     root = cfg["luksDevices"]["mobile-root"]
-    if (set(cfg["luksDevices"]) != {"mobile-root"} or root["allowDiscards"]
+    if (set(cfg["luksDevices"]) != devices or root["allowDiscards"]
             or root["device"] != "/dev/disk/by-partlabel/nixos-root"):
         raise ValueError("Wrong encrypted root")
     return cfg
@@ -291,11 +318,13 @@ def write_legacy_kernel(stream, raw):
 
 
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
+             keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False):
+    storage_follow = storage_follow or keymint_stage
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     verify_stock(json.loads(audit.read_bytes()))
-    check_initrd(ramdisk, layout, key,
+    check_initrd(ramdisk, layout, key, keymint_stage=keymint_stage,
                  auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry or storage_probe or reader)
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
@@ -318,7 +347,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         trial = "usb-reconnect-2"
         marker = ("storage_follow" if storage_follow else "storage_generate" if storage_generate else "storage_ready" if storage_ready else "storage_fallback" if storage_fallback else "storage_missing" if storage_missing else "storage_open" if storage_open else "storage_walk" if storage_walk else "storage_pair" if storage_pair else "storage_last" if storage_last else "storage_third" if storage_third else "storage_counter" if storage_counter
                   else "storage_first" if storage_first else "storage_probe")
-        cmdline += f" kvm-arm.mode=protected shiba.{marker}={5 if storage_follow else 1}"
+        cmdline += f" kvm-arm.mode=protected shiba.{marker}={6 if keymint_stage else 5 if storage_follow else 1}"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -342,6 +371,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--keymint-stage", action="store_true",
+                         help="USB-only v4 disposable RAM volume via Mobile's LUKS provider")
     profile.add_argument("--storage-follow", action="store_true",
                          help="USB-only v4 disposable KeyMint RAM volume with bounded storage reads")
     profile.add_argument("--storage-generate", action="store_true",
@@ -385,7 +416,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.maintenance or args.keymint or args.keymint_test or args.reconnect or
             args.auto_reconnect or args.ufs_ready or args.ufs_geometry or
-            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow) and not args.v4_audit:
+            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
     options = dict(maintenance=args.maintenance, keymint=args.keymint,
@@ -393,7 +424,8 @@ if __name__ == "__main__":
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,
                    storage_first=args.storage_first, storage_counter=args.storage_counter,
-                   storage_third=args.storage_third, storage_last=args.storage_last, storage_pair=args.storage_pair, storage_walk=args.storage_walk, storage_open=args.storage_open, storage_missing=args.storage_missing, storage_fallback=args.storage_fallback, storage_ready=args.storage_ready, storage_generate=args.storage_generate, storage_follow=args.storage_follow) if args.v4_audit else {}
+                   storage_third=args.storage_third, storage_last=args.storage_last, storage_pair=args.storage_pair, storage_walk=args.storage_walk, storage_open=args.storage_open, storage_missing=args.storage_missing, storage_fallback=args.storage_fallback, storage_ready=args.storage_ready, storage_generate=args.storage_generate, storage_follow=args.storage_follow,
+                   keymint_stage=args.keymint_stage) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

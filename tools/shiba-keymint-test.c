@@ -445,7 +445,7 @@ static bool ram_stdin(byte input[TEXT])
 	return ok;
 }
 
-static int ram_client(bool enroll)
+static int ram_client(bool enroll, bool fresh_channel)
 {
 	struct envelope e = { 0 };
 	struct stat st, dev;
@@ -454,10 +454,9 @@ static int ram_client(bool enroll)
 	if (!ram_device() || stat(IPC_DEVICE, &dev) || fstat(RAM_CHANNEL, &st) ||
 	    !S_ISCHR(st.st_mode) || st.st_rdev != dev.st_rdev)
 		return 1;
-	if (enroll) {
-		if (ioctl(RAM_CHANNEL, TIPC_IOC_CONNECT, IPC_SERVICE))
-			return 1;
-	} else if (!load(RAM_DIR "/envelope", &e))
+	if (!enroll && !load(RAM_DIR "/envelope", &e))
+		return 1;
+	if (fresh_channel && ioctl(RAM_CHANNEL, TIPC_IOC_CONNECT, IPC_SERVICE))
 		return 1;
 
 	bool ok = ram_exchange(RAM_CHANNEL, &e, input, enroll);
@@ -490,10 +489,13 @@ int main(int argc, char **argv)
 	struct stat st;
 	bool generate_only = argc == 2 && !strcmp(argv[1], "--generate-only");
 	if (argc == 2 && !strcmp(argv[1], "--ram-enroll"))
-		return ram_client(true);
-	if (argc == 4 && !strcmp(argv[1], "--ram-open") &&
-	    !strcmp(argv[2], RAM_LOOP) && !strcmp(argv[3], RAM_NAME))
-		return ram_client(false);
+		return ram_client(true, true);
+	if (argc == 4 && !strcmp(argv[2], RAM_LOOP) && !strcmp(argv[3], RAM_NAME)) {
+		if (!strcmp(argv[1], "--ram-open"))
+			return ram_client(false, false);
+		if (!strcmp(argv[1], "--ram-reopen"))
+			return ram_client(false, true);
+	}
 	if (!generate_only && (argc != 3 || (strcmp(argv[1], "--create") && strcmp(argv[1], "--check")))) {
 		fputs("usage: shiba-keymint-test --generate-only | --create|--check PRIVATE_TEST_FILE\n", stderr);
 		return 2;
