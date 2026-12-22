@@ -18,7 +18,8 @@ struct mutex { pthread_mutex_t native; };
 #define kzalloc_obj(obj) calloc(1, sizeof(obj))
 #define blk_mq_rq_to_pdu(rq) (&(rq)->cmd)
 typedef int blk_status_t;
-enum { BLK_STS_IOERR = 1, REQ_OP_DRV_OUT = 2, REQ_OP_DRV_IN, RQF_QUIET, GFP_NOIO, HZ = 100 };
+enum req_op { REQ_OP_DRV_OUT = 2, REQ_OP_DRV_IN };
+enum { BLK_STS_IOERR = 1, RQF_QUIET = 4, GFP_NOIO = 8, HZ = 100 };
 
 static void put_unaligned_be32(unsigned int value, u8 *p)
 {
@@ -28,25 +29,32 @@ static void put_unaligned_be32(unsigned int value, u8 *p)
 
 enum fault {
 	CLEAN, CDB, SHORT_CDB, OTHER_DEVICE, WRONG_DIR, SHORT_MAP, BLOCK_IO, REPLAY,
-	UNALIGNED, MAPPING, ALLOCATION, BEFORE_QUEUE, BEFORE_PREPARE, BEFORE_DONE,
+	REPLY_ALLOCATION, PADDED, MAPPING, ALLOCATION, BEFORE_QUEUE, BEFORE_PREPARE, BEFORE_DONE,
 	AFTER_DONE, BEFORE_COMMIT, MISSING, DUPLICATE, BAD_TAG, TAG_CHANGED,
 	BAD_LENGTH, BAD_REQUEST_TAG, LENGTH_CHANGED, UNDERFLOW, OVERFLOW, RESIDUAL, RESULT, BLOCK_ERROR,
-	OCS, MASKED_OCS, HOLE, STRAY, TAIL, IN_RANGE_MISS, OUTSIDE_SUCCESS, FAULTS
+	OCS, MASKED_OCS, HOLE, STRAY, TAIL, PAIR_FIRST, PAIR_LAST, COUNTER_TAIL,
+	MISS_TAIL, IN_RANGE_MISS, OUTSIDE_SUCCESS, FAULTS
 };
 
+struct queue_limits { unsigned int dma_alignment, dma_pad_mask; };
+struct request_queue { struct queue_limits limits; };
 struct request {
 	struct scsi_cmnd cmd;
-	void *q, *buffer;
-	unsigned int timeout, rq_flags, op;
+	struct request_queue *q;
+	struct bio *bio;
+	void *buffer;
+	unsigned int timeout, rq_flags;
+	enum req_op op;
 };
 
 static struct {
 	struct Scsi_Host host;
 	struct scsi_device sdev;
+	struct request_queue queue;
 	struct request rq;
 	struct rpmb_frame query;
 	enum fault fault;
-	unsigned int refs, checks, sends, receives, allocated, freed;
+	unsigned int refs, checks, sends, receives, allocated, freed, direct, bounced;
 	bool busy, reset_notice;
 	void (*seal)(void *frames, size_t count);
 } sim;
@@ -73,34 +81,19 @@ static bool scsi_device_busy(struct scsi_device *sdev)
 
 static struct request *scsi_alloc_request(void *q, unsigned int op, unsigned int flags)
 {
-	assert(q == &sim.sdev && !flags && sim.allocated == sim.freed);
+	assert(q == &sim.queue && !flags && sim.allocated == sim.freed);
 	if (sim.fault == ALLOCATION && op == REQ_OP_DRV_OUT)
 		return ERR_PTR(-ENOMEM);
 	sim.allocated++;
 	sim.rq = (struct request){
 		.q = q, .op = op,
-		.cmd = { .device = q, .passthrough = true, .sc_data_direction = DMA_NONE,
+		.cmd = { .device = &sim.sdev, .passthrough = true, .sc_data_direction = DMA_NONE,
 			 .tag = 13, .allowed = -1 },
 	};
 	return &sim.rq;
 }
 
-static bool blk_rq_aligned(void *q, unsigned long addr, unsigned int bytes)
-{
-	assert(q == &sim.sdev && addr && (bytes == 512 || bytes == 1024));
-	return sim.fault != UNALIGNED;
-}
-
-static int blk_rq_map_kern(struct request *rq, void *addr, unsigned int size, int flags)
-{
-	assert(rq == &sim.rq && flags == GFP_NOIO && !rq->buffer);
-	if (sim.fault == MAPPING)
-		return -EIO;
-	rq->buffer = addr;
-	rq->cmd.bytes = size;
-	rq->cmd.sc_data_direction = rq->op == REQ_OP_DRV_OUT ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
-	return 0;
-}
+#include "ufs-map.c"
 
 static void blk_mq_free_request(struct request *rq);
 static void kfree_sensitive(struct shiba_ufs_rpmb *ctx);
@@ -119,7 +112,7 @@ static void blk_mq_free_request(struct request *rq)
 {
 	struct shiba_ufs_rpmb *owner = sim.host.hba.shiba_rpmb.owner;
 
-	assert(rq == &sim.rq && ++sim.freed == sim.allocated);
+	assert(rq == &sim.rq && !rq->bio && ++sim.freed == sim.allocated);
 	assert(!owner || !owner->cmd);
 	if (sim.fault == BEFORE_COMMIT && owner && owner->phase == IO_PENDING)
 		shiba_ufs_rpmb_revoke(&sim.host.hba);
@@ -146,7 +139,10 @@ static void data_reply(struct request *rq)
 			frame.write_counter = htobe32(17);
 		else
 			memset(frame.data, 0x51 + i, sizeof(frame.data));
-		memcpy(&frames[i], &frame, sizeof(frame) - (sim.fault == TAIL));
+		bool short_copy = sim.fault == TAIL || sim.fault == COUNTER_TAIL ||
+			sim.fault == MISS_TAIL || (sim.fault == PAIR_FIRST && i == 0) ||
+			(sim.fault == PAIR_LAST && i == 1);
+		memcpy(&frames[i], &frame, sizeof(frame) - short_copy);
 	}
 	if (sim.seal)
 		sim.seal(frames, rq->cmd.bytes / sizeof(*frames));
@@ -159,7 +155,7 @@ static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 #include "adapter-completion.h"
 }
 
-static int blk_execute_rq(struct request *rq, bool head)
+static int dispatch_request(struct request *rq, bool head)
 {
 	struct ufs_hba *hba = &sim.host.hba;
 	struct scsi_cmnd *cmd = &rq->cmd;
@@ -277,6 +273,17 @@ static int blk_execute_rq(struct request *rq, bool head)
 	return notice || f == BLOCK_ERROR ? BLK_STS_IOERR : 0;
 }
 
+static int blk_execute_rq(struct request *rq, bool head)
+{
+	int result = dispatch_request(rq, head);
+
+	if (rq->bio) {
+		rq->bio->bi_end_io(rq->bio);
+		rq->bio = NULL;
+	}
+	return result;
+}
+
 static struct ufs_hba *setup(enum fault fault)
 {
 	static struct device dev = { "/shiba-ufs-handoff/ufs@13200000" };
@@ -286,7 +293,8 @@ static struct ufs_hba *setup(enum fault fault)
 	sim.fault = fault;
 	sim.reset_notice = true;
 	sim.sdev.lun = SHIBA_RPMB_LUN;
-	sim.sdev.request_queue = &sim.sdev;
+	sim.sdev.request_queue = &sim.queue;
+	sim.queue.limits = (struct queue_limits){ .dma_alignment = 4095, .dma_pad_mask = 3 };
 	hba->ufs_rpmb_wlun = &sim.sdev;
 	hba->dev = &dev;
 	hba->host = &sim.host;
@@ -307,15 +315,17 @@ static void teardown(struct ufs_hba *hba)
 /* The external mirror and direct packet tests each own one synthetic host. */
 static struct shiba_ufs_rpmb *session;
 
-static void open_session(void)
+static void open_session(unsigned int blocks)
 {
+	assert(blocks && blocks <= UINT16_MAX + 1u && !(blocks % 512));
 	if (!session) {
 		struct ufs_hba *hba = setup(CLEAN);
 
-		hba->dev_info.rpmb_region_size[0] = 64;
+		hba->dev_info.rpmb_region_size[0] = blocks / 512;
 		session = shiba_ufs_rpmb_open(hba);
 		assert(!IS_ERR(session));
 	}
+	assert(session->capacity == blocks);
 }
 
 int test_ufs_read(void *data, const struct model_query *query, uint8_t *response)
@@ -339,7 +349,7 @@ int test_ufs_read(void *data, const struct model_query *query, uint8_t *response
 		assert(0);
 	}
 	memcpy(q.nonce, query->nonce, sizeof(q.nonce));
-	open_session();
+	open_session(test->capacity);
 	sim.seal = test->seal;
 	unsigned int before = sim.sends;
 	bool fail = test->fail_at == before + 1;
@@ -361,7 +371,7 @@ void check_ufs_query(const struct shiba_rpmb_query *query, const struct rpmb_fra
 {
 	struct shiba_rpmb_reply reply;
 
-	open_session();
+	open_session(32768);
 	unsigned int before = sim.sends;
 	assert(shiba_ufs_rpmb_read(session, query, &reply) == (ssize_t)bytes);
 	assert(sim.checks == 2 && sim.sends == before + 1 && sim.receives == sim.sends);
@@ -374,6 +384,7 @@ void check_ufs_session_end(unsigned int expected)
 	assert(sim.sends == expected && !!session == !!expected);
 	if (!session)
 		return;
+	assert(!sim.direct && sim.bounced == 2 * expected);
 	shiba_ufs_rpmb_close(session);
 	session = NULL;
 	teardown(&sim.host.hba);
@@ -433,16 +444,16 @@ static void check_claim(void)
 	teardown(hba);
 }
 
-void check_ufs_adapter(void)
+static void check_mapping(bool bounce)
 {
 	struct shiba_rpmb_reply reply, empty = {};
 	struct shiba_rpmb_query q = { .nonce = { 0x12, 0x34 } };
 	struct ufs_hba *hba;
 	struct shiba_ufs_rpmb *ctx;
 
-	check_queue_controls();
-	check_claim();
 	hba = setup(CLEAN);
+	if (!bounce)
+		sim.queue.limits = (struct queue_limits){};
 	ctx = shiba_ufs_rpmb_open(hba);
 	assert(!IS_ERR(ctx) && IS_ERR(shiba_ufs_rpmb_open(hba)) && sim.refs == 1);
 	for (unsigned int op = 0; op < 8; op++) {
@@ -466,16 +477,22 @@ void check_ufs_adapter(void)
 	q.blocks = 2;
 	assert(shiba_ufs_rpmb_read(ctx, &q, &reply) < 0 && !memcmp(&reply, &empty, sizeof(reply)));
 	assert(sim.checks == 2 && sim.sends == 4 && sim.receives == 4);
+	assert(sim.direct == (bounce ? 0 : 8) && sim.bounced == (bounce ? 8 : 0));
 	shiba_ufs_rpmb_close(ctx);
 	teardown(hba);
 
-	q.blocks = 1;
 	for (enum fault f = CLEAN; f < FAULTS; f++) {
 		hba = setup(f);
+		if (!bounce)
+			sim.queue.limits = (struct queue_limits){};
+		if (f == PADDED)
+			sim.queue.limits.dma_pad_mask = 1023;
 		sim.reset_notice = f != CLEAN;
 		ctx = shiba_ufs_rpmb_open(hba);
 		assert(!IS_ERR(ctx));
-		q.address = f == OUTSIDE_SUCCESS ? 1024 : 0;
+		q.operation = f == COUNTER_TAIL ? RPMB_GET_WRITE_COUNTER : RPMB_READ_DATA;
+		q.address = f == OUTSIDE_SUCCESS || f == MISS_TAIL ? 1024 : 0;
+		q.blocks = f == COUNTER_TAIL ? 0 : (f == PAIR_FIRST || f == PAIR_LAST ? 2 : 1);
 		memset(&reply, 0xee, sizeof(reply));
 		ssize_t ret = shiba_ufs_rpmb_read(ctx, &q, &reply);
 		if (f == CLEAN) {
@@ -491,5 +508,14 @@ void check_ufs_adapter(void)
 		shiba_ufs_rpmb_close(ctx);
 		teardown(hba);
 	}
-	printf("Shiba UFS adapter passed counter, data, capacity and %u fault controls\n", FAULTS - 1);
+	printf("Shiba UFS %s passed counter, data, capacity and %u fault controls\n",
+	       bounce ? "bounce" : "direct map", FAULTS - 1);
+}
+
+void check_ufs_adapter(void)
+{
+	check_queue_controls();
+	check_claim();
+	check_mapping(false);
+	check_mapping(true);
 }

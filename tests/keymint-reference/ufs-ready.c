@@ -105,13 +105,13 @@ static void geometry(void)
 		hba.dev_info.rpmb_region_size[0] = i;
 		shiba_ufs_geometry_test(&hba, &sdev);
 	}
-	hba.dev_info.rpmb_region_size[0] = 64;
+	hba.dev_info.rpmb_region_size[0] = 128;
 	for (unsigned int i = 0; i < 5; i++) {
 		hba.dev_info.b_advanced_rpmb_en = i == 0;
 		hba.mcq_enabled = i == 1;
 		hba.quirks = i == 2 ? UFSHCD_QUIRK_PRDT_BYTE_GRAN : ZUMAPRO_QUIRKS;
-		q.limits.dma_alignment = i == 3 ? 1023 : 511;
-		q.limits.dma_pad_mask = i == 4 ? 1023 : 0;
+		q.limits.dma_alignment = i == 3 ? 4095 : 511;
+		q.limits.dma_pad_mask = i == 4 ? 1023 : 3;
 		shiba_ufs_geometry_test(&hba, &sdev);
 	}
 	assert(!allocated && !calls);

@@ -35,7 +35,7 @@ void check_denied_probe(const void *body, size_t length);
 void check_reader_query(const void *frame, size_t bytes, size_t response_bytes, bool miss);
 void check_ufs_session_end(unsigned int expected);
 #endif
-void ro_test_session(void);
+void ro_test_session(unsigned blocks);
 void ro_configure(unsigned capacity, unsigned fail_probe);
 int ro_open(int handle, const char *name, uint64_t *file, bool create);
 int ro_read_blocks(uint16_t block, unsigned count);

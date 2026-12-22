@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`e6b13f98e1859150ffd23972d534f6f73a004ecd`. Verify the v4, maintenance,
+`01bdeeb1eeded426acd23ed618bfddfeff16ef03`. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
 ```sh
@@ -1518,9 +1518,13 @@ passthrough flag, CDB, direction and buffer length before DMA. A second
 dispatch of the same command closes the port. The only OUT payload is
 the reader's own zero-initialized counter or data query.
 
-The transport maps the reader's aligned heap buffers directly. It
-fills the response slot with markers before submission and snapshots
-the raw controller status, task tag, UPIU, marker coverage, SCSI result
+The transport lets Linux choose a direct mapping or a bounce buffer.
+It marks every mapped receive segment before submission so a zeroed
+bounce page cannot conceal an incomplete frame when Linux copies it back.
+The CDB and mapped length stay at 512 or 1,024 bytes. Requests requiring
+extra DMA padding are rejected. It also fills the response slot with
+markers before submission and snapshots the raw controller status,
+task tag, UPIU, marker coverage, SCSI result
 and residual before descriptor reuse. It checks the result and residual
 again after synchronous completion. The IN stays pending until the
 reader validates every frame. Reset, abort and removal revoke ownership.
@@ -1536,8 +1540,12 @@ is a consistency check. It cannot authenticate an error response.
 
 The [host test](../tests/keymint-reference/ufs-adapter.c) runs the
 kernel adapter, queue gate and completion conversion with simulated
-block requests and descriptor memory. It checks counter, single, pair,
-last-block and capacity-miss handling plus 34 fault cases. The AOSP
+block requests and descriptor memory. It runs the kernel's alignment
+decision, bounce allocation and completion copy with memory-only pages.
+Direct and 4 KiB-aligned bounce mappings each pass counter, single, pair,
+last-block and capacity-miss handling plus 39 fault cases. These include
+a missing final byte in a counter, a miss and either frame of a pair,
+reply allocation failure, and a queue requiring padded transfers. The AOSP
 startup test mirrors the accepted requests from each 32,768-block
 simulator session on a single adapter. It compares every generated
 request byte, response size and miss decision. Three interrupted
@@ -1568,11 +1576,15 @@ failure still follows the separate geometry check. The early file opens
 use the existing missing-file fixture. Key setup and filesystem mounts
 remain modeled.
 
-| Synthetic 32,768-block device | Result |
+Both device sizes below use the Exynos alignment mask of 4,095 and
+the UFS padding mask of 3. Every data phase uses a bounce buffer.
+
+| Synthetic device and startup mode | Result |
 | --- | --- |
-| Dedicated TDP deferred | Three size probes registered TP and TDEA. A counter, a pair and a single read then passed on the same adapter. |
-| Dedicated TDP required early | Three size probes passed. The missing persistent file stopped registration. |
-| Underflow on probe 1, 2 or 3 | Each layout stopped on the failed probe and registered no client ports. |
+| 65,536 blocks, dedicated TDP deferred | One size probe registered TP and TDEA. A counter, the final pair and a single read then passed on the same adapter. |
+| 32,768 blocks, dedicated TDP deferred | Three size probes registered TP and TDEA. The same subsequent reads passed. |
+| Either size, dedicated TDP required early | Size discovery passed. The missing persistent file stopped registration. |
+| Underflow on the only probe, or probe 1, 2 or 3 of the smaller device | Each layout stopped on the failed probe and registered no client ports. |
 
 The test never sends packets to the Pixel. Physical DMA, the handset's
 response fields on a capacity miss and a live Trusty storage connection
@@ -1878,9 +1890,25 @@ python3 -B tests/keymint-reference/ufs_ready.py --check-geometry < "$private_uar
 
 The checker requires one report with a region size of 1 through 128
 units, legacy RPMB mode, a single hardware queue, lengths in 32-bit
-words and support for 512-byte alignment. Each unit holds 512 data
-blocks. A zero size leaves capacity unknown. These checks establish
-only the cached prerequisites for the reader.
+words and a valid alignment result. It reports the alignment result
+separately because the combined check cannot distinguish address
+alignment from padding. Each unit holds 512 data blocks. A zero size
+leaves capacity unknown. These checks describe cached state and cannot
+establish that a data transfer will work.
+
+The physical USB trial reported region zero as 128 units, legacy mode,
+a single queue and descriptor lengths in words. The 512-byte alignment
+check failed. The four ordinary logical units reported an alignment
+mask of 4,095 after unlock, matching the Exynos driver. The UFS source
+sets the padding mask to 3. The region holds 65,536 data blocks, which
+the reference client's size search discovers with one successful
+read at address 65,535 in the simulation.
+
+The geometry diagnostic issued no extra commands and kept the hardware reader disabled.
+SSH unlock, encrypted root, display and touch passed. Two fresh readbacks
+matched all 36 boot ranges, and the slot flags were unchanged. The bounce
+buffer fix passed host simulation and an ARM64 build. Physical frame
+transfer and a live Trusty storage connection remain untested.
 
 #### No-data readiness test
 

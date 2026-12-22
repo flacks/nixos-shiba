@@ -26,9 +26,11 @@ def geometry_outcome(log):
     if not match or int(match[1]) > 255:
         return "inconclusive"
     units, advanced, mcq, byte_units, aligned = map(int, match.groups())
-    if not 1 <= units <= 128 or advanced or mcq or byte_units or not aligned:
+    if not 1 <= units <= 128 or advanced or mcq or byte_units:
         return "unsupported cached geometry"
-    return f"legacy region zero, {units * 512} data blocks, single queue, 512-byte alignment allowed"
+    mapping = ("512-byte alignment allowed" if aligned else
+               "512-byte alignment or padding check failed")
+    return f"legacy region zero, {units * 512} data blocks, single queue, {mapping}"
 
 
 def test_geometry(exe):
@@ -38,14 +40,18 @@ def test_geometry(exe):
     line = b"[2] " + records[64] + b"\r\n"
     log = marker + line
     assert "32768 data blocks" in geometry_outcome(log)
+    assert "512-byte alignment allowed" in geometry_outcome(log)
     for units in range(256):
         value = geometry_outcome(marker + records[units])
         if 1 <= units <= 128:
             assert f"{units * 512} data blocks" in value
         else:
             assert value == "unsupported cached geometry"
-    for record in records[256:]:
+    for record in records[256:259]:
         assert geometry_outcome(marker + record) == "unsupported cached geometry"
+    for record in records[259:]:
+        assert "alignment or padding check failed" in geometry_outcome(marker + record)
+        assert geometry_outcome(marker + record.replace(b"mcq=0", b"mcq=1")) == "unsupported cached geometry"
     for bad in (line, marker, line + marker, log + line, log[:-3], log.replace(b"=64", b"=256"),
                 log.replace(b"usb-reconnect-2", b"usb-reconnect-1"),
                 log + b"shiba.ufs_ready=1\n", log + b"shiba-ufs-ready: begin=1\n"):

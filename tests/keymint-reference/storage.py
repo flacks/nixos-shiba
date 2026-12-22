@@ -279,12 +279,13 @@ if __name__ == "__main__":
                 f"-DSTORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED={alternate}", link=link)
             if alternate:
                 if direct:
-                    for scenario in ("three", *simulator.FAULTS):
+                    sizes = ("one", "three")
+                    for scenario in (*sizes, "io-only", *simulator.FAULTS):
                         status = subprocess.check_output([tmp / "test", "--ufs-adapter", scenario],
                                                          timeout=5)
-                        expected = b"TP\n" if not early and scenario == "three" else b"unavailable\n"
+                        expected = b"TP\n" if not early and scenario in sizes else b"unavailable\n"
                         assert status == expected
-                    print(f"Shiba UFS direct early TDP={early} passed verified startup and three underflows")
+                    print(f"Shiba UFS direct early TDP={early} passed 65536 and 32768 blocks and four underflows")
                 simulator.check_startup(exe, tmp / "test", early)
                 if queue:
                     status = subprocess.check_output([tmp / "test", "queue"], timeout=5)

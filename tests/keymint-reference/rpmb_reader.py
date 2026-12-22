@@ -11,9 +11,23 @@ import ufs_queue
 import ufs_ready
 
 
+def block_fixture(fixture, kernel):
+    """Use Linux's alignment decision, bounce allocation and completion copy."""
+    limits = (kernel / "include/linux/blkdev.h").read_text()
+    mapping = (kernel / "block/blk-map.c").read_text()
+    (fixture / "block-map.h").write_text(
+        ufs_ready.function(limits, "static inline unsigned int\nblk_lim_dma_alignment_and_pad(")
+        + ufs_ready.function(limits, "static inline bool blk_rq_aligned(")
+        + ufs_ready.function(mapping, "static void bio_copy_kern_endio(")
+        + ufs_ready.function(mapping, "static void bio_copy_kern_endio_read(")
+        + ufs_ready.function(mapping, "static struct bio *bio_copy_kern(")
+        + ufs_ready.function(mapping, "int blk_rq_map_kern("))
+
+
 def completion_fixture(fixture, kernel, core):
     """Compile the guarded UFS queue and both response paths."""
     ufs_queue.prepare(fixture, kernel, adapter=True)
+    block_fixture(fixture, kernel)
     (fixture / "ready-status.h").write_text(ufs_ready.status_header(kernel, core))
     for path in ("linux/blk-mq.h", "linux/soc/samsung/shiba-ufs.h", "linux/unaligned.h",
                  "scsi/scsi.h", "ufs/ufshcd.h"):
@@ -66,7 +80,7 @@ def build(tmp, kernel, standalone=False):
     start = rpmb.index("struct rpmb_frame {")
     stop = rpmb.index("#if IS_ENABLED(CONFIG_RPMB)", start)
     (headers / "rpmb.h").write_text(rpmb[start:stop])
-    for header in ("slab.h", "string.h", "mutex.h", "atomic.h"):
+    for header in ("slab.h", "string.h", "mutex.h", "atomic.h", "highmem.h"):
         (headers / header).touch()
     # Exercise the same sense normalization used by the kernel object.
     scsi = fixture / "scsi"

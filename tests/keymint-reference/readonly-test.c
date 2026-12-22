@@ -28,18 +28,20 @@ static bool external, adapter;
 #ifdef SHIBA_ADAPTER_AUTH
 static struct adapter_test device;
 
-void ro_use_adapter(unsigned int fail_at)
+void ro_use_adapter(unsigned int blocks, unsigned int fail_at)
 {
 	assert(!external && !adapter);
 	adapter = true;
-	device = (struct adapter_test){ .fail_at = fail_at, .seal = test_seal_frames };
+	device = (struct adapter_test){
+		.capacity = blocks, .fail_at = fail_at, .seal = test_seal_frames,
+	};
 }
 
 static size_t adapter_serve(const void *wire, size_t size, struct ro_reply *reply)
 {
 	struct model_reply packet;
 
-	assert(capacity == 32768);
+	assert(capacity == device.capacity);
 	size_t n = shiba_storage_dispatch(wire, size, &packet, capacity, test_ufs_read, &device);
 	memcpy(reply, &packet, sizeof(*reply));
 	if (reply->header.result) {
@@ -415,12 +417,13 @@ static void test_counter(void)
 	assert(observed.counter == 1 && data[0] == RO_COUNTER);
 }
 
-void ro_test_session(void)
+void ro_test_session(unsigned blocks)
 {
-	ro_configure(32768, 0);
+	assert(blocks >= 2 && blocks <= UINT16_MAX + 1u);
+	ro_configure(blocks, 0);
 	test_counter();
-	assert(!ro_read_blocks(32766, 2));
-	assert(ro_read_blocks(32767, 2) == -EIO);
+	assert(!ro_read_blocks(blocks - 2, 2));
+	assert(ro_read_blocks(blocks - 1, 2) == -EIO);
 	assert(ro_write_blocks(2, 2, false) == ERR_GENERIC);
 	assert(ro_require_write() == ERR_GENERIC);
 	assert(!ro_probe(0) && observed.refused == 3);

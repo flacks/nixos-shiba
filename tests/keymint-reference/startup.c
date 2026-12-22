@@ -301,6 +301,7 @@ static const struct discovery scenarios[] = {
 	{ "four", 16384, 4, 3, 0 },
 	{ "three", 32768, 3, 2, 0 },
 	{ "one", UINT16_MAX + 1u, 1, 0, 0 },
+	{ "io-only", UINT16_MAX + 1u, 1, 0, 1 },
 	{ "io-first", 32768, 1, 0, 1 },
 	{ "io-after-miss", 32768, 2, 1, 2 },
 	{ "io-after-hit", 32768, 3, 1, 3 },
@@ -374,12 +375,12 @@ int main(int argc, char **argv)
 			if (!strcmp(argv[argc - 1], scenarios[i].name)) {
 #ifdef SHIBA_ADAPTER_AUTH
 				if (direct)
-					ro_use_adapter(scenarios[i].fail_at);
+					ro_use_adapter(scenarios[i].capacity, scenarios[i].fail_at);
 #endif
 				bool ready = discover_size(&scenarios[i]);
 
 				if ((external || direct) && ready)
-					ro_test_session();
+					ro_test_session(scenarios[i].capacity);
 #ifdef SHIBA_QUEUE_CLIENT
 				if (external || direct) {
 					/* A failed socket reply never reaches the mirror.
