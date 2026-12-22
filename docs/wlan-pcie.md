@@ -254,8 +254,8 @@ update of bit 0 through the Zuma PMU regmap. Full writes remain
 disabled. The neighboring channel and the HSI2 registers shared with
 UFS are outside the test.
 
-Run the read-only checks above first. The PERST, PHY and PLL commands
-share one attempt per boot. To check isolation alone on the temporary
+Run the read-only checks above first. The PERST, PHY, PLL and PHY state
+commands share one attempt per boot. To check isolation alone on the temporary
 image, use the following command. It holds PERST low and briefly
 removes PHY isolation.
 
@@ -350,29 +350,50 @@ settings and three ELBI registers. Isolation, the encrypted header
 digest and USB data transfer checks passed on both boots. The PHY
 input clock and PCIe link still need separate tests.
 
-## Channel 1 PHY readback plan
+## Channel 1 PHY power controls
 
-The external PLL locked while the PHY clock source stayed on TCXO.
-To check the inherited PHY state, start with the four offsets common
-to the [stock register dump][phy-dump] and the channel 1
-[power-down sequence][phy-down]. Offsets are relative to the PHY base
-at `0x13160000`. The values below are **stock driver writes**. The
-Pixel's initial values under NixOS are still unknown.
+Use a fresh USB boot of `wlanPhyTestKernel`. Run the read-only checks
+first. The following command **asserts PERST and temporarily bypasses
+isolation**. It leaves WL_REG_ON low, the external PLL gated and TCXO
+selected. It does not write to the PHY.
 
-| PHY offset | Power down | [Clear power-down][phy-clear] |
-| --- | --- | --- |
-| `0x000c` | `0x0a` | `0x00` |
-| `0x0204` | Clear bits 3 and 2, preserve the rest | No write |
-| `0x0208` | `0xff` | `0x00` |
-| `0x0580` | `0x0a` | `0x02` |
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-phy-state'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
 
-These reads are untested on the NixOS boot path. For the first
-test, use the temporary profile's isolation cycle with
-PERST low, WL_REG_ON low and UFS held active. Take two samples after
-verifying isolation bypass. Record the raw words even if they differ
-from both columns. Restore isolation and verify the controller, pins
-and UFS afterward. Leave the PLL, clock selectors and PHY registers
-unchanged.
+The driver checks the monitored clock and reset controls, holds UFS
+active and claims the channel 1 PHY window. Before each sample it
+checks the isolation bypass, the PLL and clock source, and the
+physical levels of PERST and WL_REG_ON. It rejects all-ones reads,
+disagreement between samples or a final PLL or source change. Require
+the PHY state line, the isolation report and the PERST completion in
+that order.
+
+Two unattended boots of the same USB image produced identical reports.
+The four offsets occur in both the [stock register dump][phy-dump] and
+the channel 1 [power-down sequence][phy-down]. Offsets are relative to
+`0x13160000`. The last two columns show stock driver writes.
+
+| PHY offset | NixOS readback | Power down | [Clear power-down][phy-clear] |
+| --- | --- | --- | --- |
+| `0x000c` | `0x00` | `0x0a` | `0x00` |
+| `0x0204` | `0x00` | Clear bits 3 and 2, preserve the rest | No write |
+| `0x0208` | `0x00` | `0xff` | `0x00` |
+| `0x0580` | `0x02` | `0x0a` | `0x02` |
+
+Three words match the values used to clear power-down. Bits 3 and 2 of
+`0x0204` are clear, which is consistent with either state. These reads
+leave the history of calibration and the state of the internal PLL
+unresolved.
+
+On each boot, four of 62 pin samples caught PERST driven low. The
+remaining 58 matched its original input state. WL_REG_ON stayed low
+in all samples. After isolation and PERST were restored, eight sets of
+27 clock and three ELBI readings matched the baseline on each boot.
+UFS remained active, the encrypted header digest matched and a 1 MiB
+USB echo passed. The controller stayed unbound.
 
 The [stock setup][pll] writes `3` to `phy + 0x032c` before polling
 the external PLL and selecting it at `soc + 0x4004`. It [writes zero
@@ -389,8 +410,11 @@ neither readback behavior nor the idle value is established.
 
 ## Remaining work
 
-1. Measure the four channel 1 controls above, then check the input
-   clock gate separately before trying to switch clock sources.
+1. Sample bit 0 of `phy + 0x0a80` before switching clock sources. The
+   [channel 1 calibration code](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#520)
+   checks the PHY PLL there. The external PLL lock at `udbg + 0xc734`
+   is a separate signal. Keep the input gate at `phy + 0x032c` untouched
+   until its access conditions and restoration sequence are understood.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1

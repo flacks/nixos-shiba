@@ -60,6 +60,9 @@ reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
 local reset controls. On two USB boots the temporary kernel started
 the external PLL, verified lock and restored the original state.
 The oscillator stayed selected and the endpoint stayed in reset.
+On two more boots, three [PHY power controls](docs/wlan-pcie.md#channel-1-phy-power-controls)
+matched the stock values for clearing power-down. Internal PLL lock
+and link training remain unverified.
 The regular development image keeps isolation read-only. Wi-Fi remains
 offline.
 
