@@ -726,6 +726,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 b527d595c090 7ba1fd5a9e27 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 7ba1fd5a9e27 72aafb2a7a46 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-pair.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 72aafb2a7a46 5e3d0f317745 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-walk.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 5e3d0f317745 2eb77382e8e0 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-open.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 2eb77382e8e0 448e073bf6a7 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-missing.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2834,6 +2835,60 @@ were no kernel faults, failed units or USB controller errors, and
 a 1 MiB USB round trip matched. The category, counts and file metadata
 were unchanged after unlock. UART recording ended with no transmitted
 bytes or errors.
+
+#### One missing-file response
+
+The temporary `storage-missing-1` profile follows the bounded read
+sequence and can return one standard `STORAGE_ERR_NOT_FOUND` response.
+It accepts only the observed open request: exact name `0`, create flag
+alone and zero message flags. Other names and modes remain observation
+only. This response does not check, open or create a host file.
+
+Build `$profile.storageMissingKernel` and pack it with
+`--storage-missing`, using the same ramdisk and v4 audit as above.
+Use `--trial storage-missing-1` for UART verification. The boot marker
+is `shiba.storage_missing=1`; the explicit sysfs trigger is
+`missing-once`. Verify the running image, UART-matched SSH key and
+closed encrypted root before triggering it.
+
+The response contains only the 24-byte protocol header, with the
+original operation ID, response command and error code 5. The next
+request is classified and the channel closes. The code cannot return
+to the read loop after sending this response. Its limits are twelve
+read/counter replies and one absent-file reply, with five seconds per
+request. No filesystem access, RPMB data write, key generation or disk
+enrollment is enabled.
+
+The summary adds `missing=0|1`. The `replies` count includes the
+absent-file response; `pairs`, `distinct` and `repeats` count only
+the preceding reads. File metadata describes the next request once
+the absent-file response is queued. Missing-response failures have
+`missing-error`, `missing-refused`, `missing-timeout` or
+`missing-channel-error` status.
+
+The host fixture covers 89 outcomes for this profile, including early
+and capped opens, a repeated open, alternate names, a following write,
+short buffers, timeout, disconnect and queue failure. It checks that
+the missing response causes no additional UFS command. The predicate
+and protocol constants are also checked against the pinned AOSP
+header across 4,096 name/flag combinations.
+
+The first physical trial returned
+`file-open replies=9 pairs=4 distinct=4 repeats=0 file=alternate open=create msgflags=0 missing=1`
+before disk unlock. The eight read/counter replies matched the
+previous sequence. Trusty accepted the error for `0` and next requested
+the exact name `alternate/0` with create-if-missing and no message
+flags. That request received no reply. KeyMint hardware info returned
+TEE version 3 before and after; the same encrypted root stayed closed.
+This establishes the next backing-file request, not successful key
+generation or automatic unlock.
+
+SSH passphrase unlock reached the installed system on the same boot.
+Two fresh readbacks matched all 36 opening ranges; slot flags and
+boot components stayed unchanged. There were no kernel faults,
+failed units or USB controller errors, and a 1 MiB USB round trip
+matched. The request summary stayed unchanged after unlock. UART
+recording completed with no transmitted bytes or errors.
 
 #### Trusty log counters
 

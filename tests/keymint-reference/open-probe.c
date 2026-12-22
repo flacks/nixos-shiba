@@ -14,6 +14,8 @@ SAME(SHIBA_OPEN_CREATE, STORAGE_FILE_OPEN_CREATE);
 SAME(SHIBA_OPEN_EXCLUSIVE, STORAGE_FILE_OPEN_CREATE_EXCLUSIVE);
 SAME(SHIBA_OPEN_TRUNCATE, STORAGE_FILE_OPEN_TRUNCATE);
 SAME(SHIBA_OPEN_MASK, STORAGE_FILE_OPEN_MASK);
+SAME(SHIBA_OPEN_NOT_FOUND, STORAGE_ERR_NOT_FOUND);
+SAME(SHIBA_OPEN_DATA_SIZE, sizeof(struct storage_msg) + sizeof(struct storage_file_open_req) + 1);
 SAME(SHIBA_OPEN_MSG_MASK, STORAGE_MSG_FLAG_BATCH | STORAGE_MSG_FLAG_PRE_COMMIT |
      STORAGE_MSG_FLAG_POST_COMMIT | STORAGE_MSG_FLAG_PRE_COMMIT_CHECKPOINT |
      STORAGE_MSG_FLAG_TRANSACT_CHECKPOINT | STORAGE_MSG_FLAG_FS_REPAIRED_ACK |
@@ -43,6 +45,8 @@ static void check(const char *name, size_t size, u32 flags, u32 message,
 	u8 bytes[128];
 	size_t len = request(bytes, name, size, flags, message);
 
+	assert(shiba_open_data_create(bytes, len) ==
+	       (size == 1 && name[0] == '0' && flags == STORAGE_FILE_OPEN_CREATE && !message));
 	shiba_open_decode(bytes, len, &info);
 	memset(bytes, 0xee, sizeof(bytes));
 	assert(!strcmp(info.file, file) && !strcmp(info.mode, mode));
@@ -87,6 +91,7 @@ int main(void)
 
 		assert(short_msg);
 		memcpy(short_msg, bytes, n);
+		assert(!shiba_open_data_create(short_msg, n));
 		shiba_open_decode(short_msg, n, &info);
 		assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
 		free(short_msg);
@@ -95,6 +100,7 @@ int main(void)
 		u32 wire = htole32(n);
 
 		memcpy(bytes + 12, &wire, 4);
+		assert(!shiba_open_data_create(bytes, n));
 		shiba_open_decode(bytes, n, &info);
 		assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
 	}
@@ -103,6 +109,7 @@ int main(void)
 		static const unsigned offsets[] = { 0, 12, 16, 20, 1, 13 };
 
 		bytes[offsets[field]] ^= 1;
+		assert(!shiba_open_data_create(bytes, n));
 		shiba_open_decode(bytes, n, &info);
 		assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
 	}

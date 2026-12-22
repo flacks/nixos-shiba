@@ -15,7 +15,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
+enum { reply_limit = 12 };
+static const char trigger[] = "missing-once\n", wrong_trigger[] = "inspect-open\n";
+#elif defined(CONFIG_SHIBA_STORAGE_OPEN_TEST)
 enum { reply_limit = 12 };
 static const char trigger[] = "inspect-open\n", wrong_trigger[] = "read-walk\n";
 #elif defined(CONFIG_SHIBA_STORAGE_WALK_TEST)
@@ -81,7 +84,21 @@ enum first_fault {
 	F_WALK_MIDDLE_SHORT, F_WALK_MIDDLE_PEER, F_WALK_MIDDLE_WRITE,
 	F_WALK_LAST_PAIR_SHORT,
 	F_OPEN_PERSIST, F_OPEN_ALT, F_OPEN_OTHER, F_OPEN_DATA_END, F_OPEN_NSP_EARLY,
+	F_MISSING_OK, F_MISSING_EARLY, F_MISSING_CAP, F_MISSING_REPEAT, F_MISSING_ALT,
+	F_MISSING_WRITE, F_MISSING_TIMEOUT, F_MISSING_LATE, F_MISSING_BAD,
+	F_MISSING_SHORT_TX, F_MISSING_ALLOC, F_MISSING_TX_FAIL, F_MISSING_DUP,
+	F_MISSING_PEER, F_MISSING_DROP,
 };
+
+static bool missing_case(enum first_fault fault)
+{
+	return fault >= F_MISSING_OK && fault <= F_MISSING_DROP;
+}
+
+static unsigned missing_at(enum first_fault fault)
+{
+	return fault == F_MISSING_EARLY ? 4 : fault == F_MISSING_CAP ? 12 : 8;
+}
 
 static struct {
 	struct tipc_chan chan;
@@ -92,7 +109,7 @@ static struct {
 	struct tipc_msg_buf mb;
 	struct shiba_storage_reply packet;
 	size_t queued;
-	unsigned int allocated, returned, replies, shutdown, destroyed;
+	unsigned int allocated, returned, replies, shutdown, destroyed, absent;
 } ipc;
 
 static struct tipc_chan *tipc_create_channel(struct device *dev, const struct tipc_chan_ops *ops,
@@ -215,6 +232,31 @@ static void deliver(bool next)
 		memcpy(hdr->data + 28, name, strlen(name));
 		mb.wpos = sizeof(*hdr) + hdr->len;
 	}
+	if (missing_case(ipc.fault) && ipc.absent) {
+		hdr->data[33] = 4;
+		hdr->data[544] = 0;
+		hdr->data[545] = 8;
+		hdr->data[547] = 2;
+		if (ipc.fault == F_MISSING_WRITE)
+			hdr->data[551] = RPMB_WRITE_DATA;
+		if (ipc.fault == F_MISSING_BAD)
+			hdr->flags = 1;
+	}
+	if (missing_case(ipc.fault) &&
+	    ((!ipc.absent && ipc.replies == missing_at(ipc.fault)) ||
+	     (ipc.absent && (ipc.fault == F_MISSING_REPEAT || ipc.fault == F_MISSING_ALT)))) {
+		const char *name = ipc.absent && ipc.fault == F_MISSING_ALT ? "alternate/0" : "0";
+
+		memset(hdr->data, 0, sizeof(first.request));
+		hdr->data[0] = 4;
+		hdr->data[4] = 77;
+		hdr->data[12] = hdr->len = 28 + strlen(name);
+		hdr->data[24] = 1;
+		memcpy(hdr->data + 28, name, strlen(name));
+		mb.wpos = sizeof(*hdr) + hdr->len;
+		if (ipc.fault == F_MISSING_PEER)
+			hdr->src = ipc.chan.remote + 1;
+	}
 	if (ipc.fault == F_WRITE)
 		hdr->data[551] = RPMB_WRITE_DATA;
 	if (next && ipc.fault == F_BAD_NEXT)
@@ -264,23 +306,28 @@ static int wait_for_completion_timeout(int *event, long timeout)
 		assert(ipc.replies == 12);
 		deliver(true);
 	}
+	if (ipc.absent && ipc.fault == F_MISSING_LATE)
+		deliver(true);
 	return 0;
 }
 
 static struct tipc_msg_buf *tipc_chan_get_txbuf_timeout(struct tipc_chan *chan, long timeout)
 {
 	assert(!first_lock && chan == &ipc.chan && timeout == REPLY_TIMEOUT);
-	if (ipc.fault == F_TX_ALLOC)
+	if (ipc.fault == F_TX_ALLOC ||
+	    (ipc.fault == F_MISSING_ALLOC && ipc.replies == missing_at(ipc.fault)))
 		return ERR_PTR(-ENOMEM);
 	if (ipc.fault == F_DETACH)
 		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
-	assert(ipc.allocated == ipc.returned && ipc.allocated < reply_limit);
+	assert(ipc.allocated == ipc.returned && ipc.allocated < reply_limit + (missing_case(ipc.fault) ? 1u : 0u));
 	ipc.allocated++;
 	ipc.mb = (struct tipc_msg_buf){ ipc.tx, 0, sizeof(struct tipc_msg_hdr), sizeof(ipc.tx) };
 	if (ipc.fault == F_TX_SHORT)
 		ipc.mb.buf_sz -= 513;
 	if (ipc.replies == 4 && ipc.fault == F_FIFTH_TX_SMALL)
 		ipc.mb.buf_sz--;
+	if (ipc.fault == F_MISSING_SHORT_TX && ipc.replies == missing_at(ipc.fault))
+		ipc.mb.buf_sz = sizeof(struct tipc_msg_hdr) + 23;
 	return &ipc.mb;
 }
 
@@ -300,49 +347,62 @@ static void tipc_chan_put_txbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 
 static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
-	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit);
+	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit + (missing_case(ipc.fault) ? 1u : 0u));
+	if (ipc.fault == F_MISSING_TX_FAIL && mb->wpos - sizeof(struct tipc_msg_hdr) == 24)
+		return -EIO;
 	if (ipc.fault == F_TX_FAIL || (ipc.replies == 1 && ipc.fault == F_COUNTER_TX_FAIL) ||
 	    (ipc.replies == 2 && ipc.fault == F_THIRD_TX_FAIL) ||
 	    (ipc.replies == 3 && ipc.fault == F_FOURTH_TX_FAIL) ||
 	    (ipc.replies == 4 && ipc.fault == F_FIFTH_TX_FAIL))
 		return -EIO;
 	ipc.queued = mb->wpos - sizeof(struct tipc_msg_hdr);
-	assert(ipc.queued == 24 + (ipc.replies >= 4 ? 1024 : 512));
-	if (!ipc.replies) {
-		memcpy(&ipc.packet, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
-	} else if (ipc.replies == 1) {
-		struct shiba_storage_reply counter = {};
-		const struct rpmb_frame *frame = &counter.payload.frames[0];
+	if (ipc.queued == 24) {
+		struct shiba_storage_reply header = {};
 
-		memcpy(&counter, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
-		assert(!counter.result && counter.op_id == htole32(8) && counter.size == htole32(536));
-		assert(frame->req_resp == htobe16(RPMB_GET_WRITE_COUNTER << 8));
-		assert(frame->nonce[0] == 6 && frame->write_counter == htobe32(17));
-		assert(!frame->addr && !frame->block_count);
-	} else if (ipc.replies < 4) {
-		struct shiba_storage_reply data = {};
-		const struct rpmb_frame *frame = &data.payload.frames[0];
-
-		memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
-		assert(!data.result && data.op_id == htole32(ipc.replies == 2 ? 9 : 10) && data.size == htole32(536));
-		assert(frame->req_resp == htobe16(RPMB_READ_DATA << 8));
-		assert(frame->nonce[0] == (ipc.replies == 2 ? 7 : 8));
-		assert(frame->addr == htobe16(ipc.replies == 2 ? 8 : UINT16_MAX));
-		assert(frame->block_count == htobe16(1) && frame->data[0] == 0x51);
+		memcpy(&header, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+		assert(missing_case(ipc.fault) && !ipc.absent && sim.sends == ipc.replies);
+		assert(header.cmd == htole32(5) && header.op_id == htole32(77));
+		assert(header.size == htole32(24) && header.result == htole32(5));
+		assert(!header.flags && !header.reserved);
+		ipc.absent++;
 	} else {
-		struct shiba_storage_reply data = {};
+		assert(!ipc.absent && ipc.queued == 24 + (ipc.replies >= 4 ? 1024 : 512));
+		if (!ipc.replies) {
+			memcpy(&ipc.packet, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+		} else if (ipc.replies == 1) {
+			struct shiba_storage_reply counter = {};
+			const struct rpmb_frame *frame = &counter.payload.frames[0];
 
-		memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
-		assert(!data.result && data.op_id == htole32(7 + ipc.replies) && data.size == htole32(1048));
-		for (unsigned i = 0; i < 2; i++) {
-			const struct rpmb_frame *frame = &data.payload.frames[i];
+			memcpy(&counter, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+			assert(!counter.result && counter.op_id == htole32(8) && counter.size == htole32(536));
+			assert(frame->req_resp == htobe16(RPMB_GET_WRITE_COUNTER << 8));
+			assert(frame->nonce[0] == 6 && frame->write_counter == htobe32(17));
+			assert(!frame->addr && !frame->block_count);
+		} else if (ipc.replies < 4) {
+			struct shiba_storage_reply data = {};
+			const struct rpmb_frame *frame = &data.payload.frames[0];
 
+			memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+			assert(!data.result && data.op_id == htole32(ipc.replies == 2 ? 9 : 10) && data.size == htole32(536));
 			assert(frame->req_resp == htobe16(RPMB_READ_DATA << 8));
-			assert(frame->nonce[0] == 5 + ipc.replies && !memchr_inv(frame->nonce + 1, 0, 15));
-			unsigned address = ipc.fault == F_WALK_SAME ? 8 :
-				8 + 2 * ((ipc.replies - 4) % (ipc.fault == F_WALK_DISTINCT ? 8 : 2));
-			assert(frame->addr == htobe16(address) && frame->block_count == htobe16(2));
-			assert(!memchr_inv(frame->data, 0x51 + i, sizeof(frame->data)));
+			assert(frame->nonce[0] == (ipc.replies == 2 ? 7 : 8));
+			assert(frame->addr == htobe16(ipc.replies == 2 ? 8 : UINT16_MAX));
+			assert(frame->block_count == htobe16(1) && frame->data[0] == 0x51);
+		} else {
+			struct shiba_storage_reply data = {};
+
+			memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+			assert(!data.result && data.op_id == htole32(7 + ipc.replies) && data.size == htole32(1048));
+			for (unsigned i = 0; i < 2; i++) {
+				const struct rpmb_frame *frame = &data.payload.frames[i];
+
+				assert(frame->req_resp == htobe16(RPMB_READ_DATA << 8));
+				assert(frame->nonce[0] == 5 + ipc.replies && !memchr_inv(frame->nonce + 1, 0, 15));
+				unsigned address = ipc.fault == F_WALK_SAME ? 8 :
+					8 + 2 * ((ipc.replies - 4) % (ipc.fault == F_WALK_DISTINCT ? 8 : 2));
+				assert(frame->addr == htobe16(address) && frame->block_count == htobe16(2));
+				assert(!memchr_inv(frame->data, 0x51 + i, sizeof(frame->data)));
+			}
 		}
 	}
 	ipc.replies++;
@@ -373,12 +433,19 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		return 0;
 	if (ipc.replies == 12 && (ipc.fault == F_WALK_END_TIMEOUT || ipc.fault == F_WALK_END_LATE))
 		return 0;
+	if (ipc.absent && ipc.fault == F_MISSING_DROP) {
+		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
+		return 0;
+	}
+	if (ipc.absent && (ipc.fault == F_MISSING_TIMEOUT || ipc.fault == F_MISSING_LATE))
+		return 0;
 	if (ipc.fault != F_NO_NEXT && ipc.fault != F_LATE_NEXT)
 		deliver(true);
 	if (ipc.fault == F_COUNTER_DUP || (ipc.replies == 2 && ipc.fault == F_THIRD_DUP) ||
 	    (ipc.replies == 3 && ipc.fault == F_FOURTH_DUP) ||
 	    (ipc.replies == 4 && ipc.fault == F_FIFTH_DUP) ||
-	    (ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_DUP))
+	    (ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_DUP) ||
+	    (!ipc.absent && ipc.replies == missing_at(ipc.fault) && ipc.fault == F_MISSING_DUP))
 		deliver(true);
 	return 0;
 }
@@ -480,6 +547,23 @@ static void check_first_trigger(const void *msg)
 		{ F_OPEN_OTHER, "file-open\n", 8, 8 },
 		{ F_OPEN_DATA_END, "file-open\n", 12, 12 },
 		{ F_OPEN_NSP_EARLY, "file-open\n", 4, 4 },
+#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
+		{ F_MISSING_OK, "read-pair\n", 8, 9 },
+		{ F_MISSING_EARLY, "read-pair\n", 4, 5 },
+		{ F_MISSING_CAP, "read-pair\n", 12, 13 },
+		{ F_MISSING_REPEAT, "file-open\n", 8, 9 },
+		{ F_MISSING_ALT, "file-open\n", 8, 9 },
+		{ F_MISSING_WRITE, "other-frame\n", 8, 9 },
+		{ F_MISSING_TIMEOUT, "missing-timeout\n", 8, 9 },
+		{ F_MISSING_LATE, "missing-timeout\n", 8, 9 },
+		{ F_MISSING_BAD, "missing-channel-error\n", 8, 9 },
+		{ F_MISSING_SHORT_TX, "missing-channel-error\n", 8, 8 },
+		{ F_MISSING_ALLOC, "missing-channel-error\n", 8, 8 },
+		{ F_MISSING_TX_FAIL, "missing-error\n", 8, 8 },
+		{ F_MISSING_DUP, "missing-channel-error\n", 8, 8 },
+		{ F_MISSING_PEER, "pair-channel-error\n", 8, 8 },
+		{ F_MISSING_DROP, "missing-channel-error\n", 8, 9 },
+#endif
 #endif
 #else
 		{ F_OK, "read-last\n", 5, 5 },
@@ -578,11 +662,13 @@ static void check_first_trigger(const void *msg)
 	assert(!strcmp(trial_attribute, "shiba_storage_first"));
 	for (size_t i = 0; i < sizeof(trials) / sizeof(trials[0]); i++) {
 		const char *result = trials[i].result;
+		unsigned missing = trials[i].replies > trials[i].reads;
 #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
 		char summary[256];
 
 		if (strcmp(result, "open-error\n") && strcmp(result, "resume-error\n")) {
-			unsigned pairs = trials[i].replies > 4 ? trials[i].replies - 4 : 0;
+			unsigned read_replies = trials[i].replies - missing;
+			unsigned pairs = read_replies > 4 ? read_replies - 4 : 0;
 			unsigned distinct = trials[i].fault == F_WALK_DISTINCT ? pairs :
 				trials[i].fault == F_WALK_SAME ? (pairs != 0) : (pairs > 1 ? 2 : pairs);
 
@@ -601,9 +687,25 @@ static void check_first_trigger(const void *msg)
 			case F_OPEN_NSP_EARLY: file = "nsp"; mode = "truncate"; message = 64; break;
 			default: break;
 			}
+			if (missing_case(trials[i].fault)) {
+				file = mode = "none";
+				if (trials[i].fault == F_MISSING_REPEAT ||
+				    trials[i].fault == F_MISSING_SHORT_TX || trials[i].fault == F_MISSING_ALLOC ||
+				    trials[i].fault == F_MISSING_DUP) {
+					file = "data";
+					mode = "create";
+				} else if (trials[i].fault == F_MISSING_ALT) {
+					file = "alternate";
+					mode = "create";
+				}
+			}
 			size_t used = strlen(summary) - 1;
 			snprintf(summary + used, sizeof(summary) - used,
 				 " file=%s open=%s msgflags=%u\n", file, mode, message);
+#endif
+#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
+			size_t suffix = strlen(summary) - 1;
+			snprintf(summary + suffix, sizeof(summary) - suffix, " missing=%u\n", missing);
 #endif
 			result = summary;
 		}
@@ -636,14 +738,17 @@ static void check_first_trigger(const void *msg)
 		assert(shiba_storage_first_show(dev, NULL, buf) == (ssize_t)strlen(result));
 		assert(!strcmp(buf, result) && !pm_refs && !sim.refs && !trial_lock);
 		assert(sim.sends == trials[i].reads && sim.receives == sim.sends);
-		assert(ipc.replies == trials[i].replies && first.queued == ipc.replies);
+		assert(ipc.replies == trials[i].replies && first.queued == ipc.replies - missing);
+#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
+		assert(first.missing_sent == missing && ipc.absent == missing);
+#endif
 		assert(ipc.returned == ipc.allocated && !memchr_inv(ipc.tx, 0, sizeof(ipc.tx)));
 		assert(!memchr_inv(first.request, 0, sizeof(first.request)));
 #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
 		assert(!memchr_inv((const u8 *)first.addresses, 0, sizeof(first.addresses)));
 #endif
 		if (ipc.replies)
-			assert(ipc.queued == (ipc.replies >= 5 ? 1048u : 536u) && ipc.shutdown == 1 && ipc.destroyed == 1);
+			assert(ipc.queued == (ipc.absent ? 24u : ipc.replies >= 5 ? 1048u : 536u) && ipc.shutdown == 1 && ipc.destroyed == 1);
 		if (cannot_open || resume_fail) {
 			/* The trigger was consumed before a UFS claim existed. */
 			assert(!hba->shiba_rpmb.owner && !hba->shiba_rpmb.closed);

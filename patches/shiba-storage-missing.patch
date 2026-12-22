@@ -1,0 +1,176 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 68252567f2c25a87c4a7789a5b6f80523eae67d6..32d2a2f4e409e131f3d1e5c98b5f23cabf487bef 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -61,2 +61,11 @@ config SHIBA_STORAGE_OPEN_TEST
+ 
++config SHIBA_STORAGE_MISSING_TEST
++	bool "Shiba return one missing backing-file response"
++	depends on SHIBA_STORAGE_OPEN_TEST
++	help
++	  Require the distinct missing-once trigger. After bounded reads,
++	  answer only the observed create-if-missing request for file 0
++	  with the standard not-found response. Classify the following
++	  request without servicing it. USB trials only; no file I/O.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index d0b6c78c72ded455f14896006fc7ef605d652856..54f019379ce1fde383f74f51bde739a71aaa096a 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -24,2 +24,5 @@ static struct {
+ 	unsigned int queued;
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	bool missing_seen, missing_sent;
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+@@ -76,2 +79,13 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 		first_finish(-EPROTO);
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	} else if (((first.phase == FIRST_WAIT && first.walking) ||
++		    first.phase == FIRST_FOLLOWUP) && !first.missing_seen &&
++		   shiba_open_data_create(hdr->data, mb_avail_data(mb))) {
++		memzero_explicit(first.request, sizeof(first.request));
++		memcpy(first.request, hdr->data, SHIBA_OPEN_DATA_SIZE);
++		shiba_open_decode(hdr->data, mb_avail_data(mb), &first.open);
++		first.missing_seen = true;
++		first.phase = FIRST_PENDING;
++		complete(&first_event);
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+@@ -109,5 +123,16 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 		(expected == SHIBA_PAIR ? 2 : 1) * SHIBA_STORAGE_FRAME;
++	size_t request_size = sizeof(first.request);
++	u32 expected_result = 0;
+ 	int ret;
+ 
+-	if (shiba_storage_decode(first.request, sizeof(first.request), NULL) != expected)
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	if (expected == SHIBA_FILE_OPEN) {
++		if (!shiba_open_data_create(first.request, SHIBA_OPEN_DATA_SIZE))
++			return -EACCES;
++		request_size = SHIBA_OPEN_DATA_SIZE;
++		reply_size = SHIBA_STORAGE_HEADER;
++		expected_result = SHIBA_OPEN_NOT_FOUND;
++	}
++#endif
++	if (shiba_storage_decode(first.request, request_size, NULL) != expected)
+ 		return -EACCES;
+@@ -129,4 +154,4 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 		goto free;
+-	len = shiba_storage_exchange(ctx, first.request, sizeof(first.request), reply);
+-	if (len != reply_size || reply->result) {
++	len = shiba_storage_exchange(ctx, first.request, request_size, reply);
++	if (len != reply_size || reply->result != cpu_to_le32(expected_result)) {
+ 		ret = -EIO;
+@@ -142,2 +167,6 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 		first.walking = first.queued >= 3;
++#endif
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++		if (expected == SHIBA_FILE_OPEN)
++			memset(&first.open, 0, sizeof(first.open));
+ #endif
+@@ -198,2 +227,5 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 	bool connected = false;
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	bool missing;
++#endif
+ 	int ret;
+@@ -237,2 +269,5 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		ret = first.error;
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++		missing = first.missing_seen;
++#endif
+ 		mutex_unlock(&first_lock);
+@@ -240,2 +275,6 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 			goto finish;
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++		if (missing)
++			goto missing_request;
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+@@ -254,5 +293,22 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 	}
+-	/* The last message is only classified. It cannot reach first_send(). */
++	/* Reads stop here. The missing-file trial may send its single error reply. */
++	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
++		ret = -ETIMEDOUT;
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	mutex_lock(&first_lock);
++	missing = !ret && first.phase == FIRST_PENDING && first.missing_seen && !first.error;
++	mutex_unlock(&first_lock);
++	if (missing)
++		goto missing_request;
++	goto finish;
++
++missing_request:
++	/* This branch cannot return to the UFS read loop. */
++	ret = first_send(chan, ctx, SHIBA_FILE_OPEN, false);
++	if (ret)
++		goto finish;
++	first.missing_sent = true;
+ 	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
+ 		ret = -ETIMEDOUT;
++#endif
+ finish:
+@@ -280,2 +336,17 @@ static const char *first_status(int ret, enum shiba_storage_kind next)
+ 
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	if (ret && first.missing_seen) {
++		switch (ret) {
++		case -EACCES:
++			return "missing-refused";
++		case -EIO:
++			return "missing-error";
++		case -ETIMEDOUT:
++			return "missing-timeout";
++		default:
++			return "missing-channel-error";
++		}
++	}
++#endif
++
+ #ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
+@@ -366,3 +437,9 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 
+-#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	snprintf(result, sizeof(result),
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u",
++		 status, first.queued + first.missing_sent, first.pairs, first.distinct, first.repeats,
++		 first.open.file ?: "none", first.open.mode ?: "none", first.open.message_flags,
++		 first.missing_sent);
++#elif defined(CONFIG_SHIBA_STORAGE_OPEN_TEST)
+ 	snprintf(result, sizeof(result),
+diff --git a/drivers/trusty/shiba-storage-open.h b/drivers/trusty/shiba-storage-open.h
+index dcf3d137c1f3f4357db90d188e2a26b2b92f1f3b..5fdace4cb72486687d73fdf035462ee34210505e 100644
+--- a/drivers/trusty/shiba-storage-open.h
++++ b/drivers/trusty/shiba-storage-open.h
+@@ -13,4 +13,16 @@ enum {
+ 	SHIBA_OPEN_MSG_OTHER = 0x80,
++	SHIBA_OPEN_DATA_SIZE = SHIBA_STORAGE_HEADER + sizeof(u32) + 1,
++	SHIBA_OPEN_NOT_FOUND = 5,
+ };
+ 
++/* Only the exact observed request is eligible for the missing-file trial. */
++static inline bool shiba_open_data_create(const u8 *msg, size_t len)
++{
++	return len == SHIBA_OPEN_DATA_SIZE &&
++		shiba_storage_decode(msg, len, NULL) == SHIBA_FILE_OPEN &&
++		!get_unaligned_le32(msg + 8) &&
++		get_unaligned_le32(msg + SHIBA_STORAGE_HEADER) == SHIBA_OPEN_CREATE &&
++		msg[SHIBA_OPEN_DATA_SIZE - 1] == '0';
++}
++
+ struct shiba_open_info {
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index c14c0c5dd8ebab383449d2f298fba40b1f8a42c8..99d8c2bbcc5d9983bd5e2fadc42f5a1c4150e245 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -22,3 +22,5 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
+-#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
++#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
++	static const char trigger[] = "missing-once\n";
++#elif defined(CONFIG_SHIBA_STORAGE_OPEN_TEST)
+ 	static const char trigger[] = "inspect-open\n";

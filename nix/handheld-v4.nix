@@ -3,9 +3,10 @@
 # with the kernel instead, so this trial needs only a temporary boot.img.
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
 , reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false, storageFirst ? false
-, storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false }:
+, storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false, storageMissing ? false }:
 let
-  walk = storageWalk || storageOpen;
+  opened = storageOpen || storageMissing;
+  walk = storageWalk || opened;
   pair = storagePair || walk;
   last = storageLast || pair;
   third = storageThird || last;
@@ -13,7 +14,7 @@ let
   reader = storageFirst || counter;
   usb = reconnect || readyTest || geometryTest || storageProbe || reader;
   trusty = keymint || keymintTest || storageProbe || reader;
-  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter storageThird storageLast storagePair storageWalk storageOpen ];
+  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter storageThird storageLast storagePair storageWalk storageOpen storageMissing ];
 in
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 kernel.overrideAttrs (old: {
@@ -26,6 +27,7 @@ kernel.overrideAttrs (old: {
     else if storagePair then "shiba-storage-pair"
     else if storageWalk then "shiba-storage-walk"
     else if storageOpen then "shiba-storage-open"
+    else if storageMissing then "shiba-storage-missing"
     else if geometryTest then "shiba-ufs-geometry"
     else if readyTest then "shiba-ufs-ready"
     else if reconnect then "shiba-usb-reconnect"
@@ -48,7 +50,8 @@ kernel.overrideAttrs (old: {
     ++ (if last then [ ../patches/shiba-storage-last.patch ] else [ ])
     ++ (if pair then [ ../patches/shiba-storage-pair.patch ] else [ ])
     ++ (if walk then [ ../patches/shiba-storage-walk.patch ] else [ ])
-    ++ (if storageOpen then [ ../patches/shiba-storage-open.patch ] else [ ])
+    ++ (if opened then [ ../patches/shiba-storage-open.patch ] else [ ])
+    ++ (if storageMissing then [ ../patches/shiba-storage-missing.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -81,10 +84,11 @@ kernel.overrideAttrs (old: {
     ${if last then "bash scripts/config --enable SHIBA_STORAGE_LAST_TEST" else ""}
     ${if pair then "bash scripts/config --enable SHIBA_STORAGE_PAIR_TEST" else ""}
     ${if walk then "bash scripts/config --enable SHIBA_STORAGE_WALK_TEST" else ""}
-    ${if storageOpen then "bash scripts/config --enable SHIBA_STORAGE_OPEN_TEST" else ""}
+    ${if opened then "bash scripts/config --enable SHIBA_STORAGE_OPEN_TEST" else ""}
+    ${if storageMissing then "bash scripts/config --enable SHIBA_STORAGE_MISSING_TEST" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data
