@@ -15,7 +15,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
+#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
+enum { reply_limit = 12 };
+static const char trigger[] = "missing-both\n", wrong_trigger[] = "missing-once\n";
+#elif defined(CONFIG_SHIBA_STORAGE_MISSING_TEST)
 enum { reply_limit = 12 };
 static const char trigger[] = "missing-once\n", wrong_trigger[] = "inspect-open\n";
 #elif defined(CONFIG_SHIBA_STORAGE_OPEN_TEST)
@@ -88,16 +91,35 @@ enum first_fault {
 	F_MISSING_WRITE, F_MISSING_TIMEOUT, F_MISSING_LATE, F_MISSING_BAD,
 	F_MISSING_SHORT_TX, F_MISSING_ALLOC, F_MISSING_TX_FAIL, F_MISSING_DUP,
 	F_MISSING_PEER, F_MISSING_DROP,
+	F_FALLBACK_OK, F_FALLBACK_EARLY, F_FALLBACK_CAP, F_FALLBACK_PRIMARY,
+	F_FALLBACK_FLAGS, F_FALLBACK_WRITE, F_FALLBACK_BAD, F_FALLBACK_PEER,
+	F_FALLBACK_TIMEOUT, F_FALLBACK_LATE, F_FALLBACK_DROP, F_FALLBACK_DUP,
+	F_FALLBACK_ALLOC, F_FALLBACK_SHORT_TX, F_FALLBACK_TX_FAIL,
 };
 
 static bool missing_case(enum first_fault fault)
 {
-	return fault >= F_MISSING_OK && fault <= F_MISSING_DROP;
+	return fault >= F_MISSING_OK && fault <= F_FALLBACK_TX_FAIL;
+}
+
+static bool fallback_case(enum first_fault fault)
+{
+	return fault >= F_FALLBACK_OK && fault <= F_FALLBACK_TX_FAIL;
+}
+
+static unsigned missing_limit(enum first_fault fault)
+{
+#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
+	if (fallback_case(fault) || fault == F_MISSING_ALT)
+		return 2;
+#endif
+	return missing_case(fault) ? 1 : 0;
 }
 
 static unsigned missing_at(enum first_fault fault)
 {
-	return fault == F_MISSING_EARLY ? 4 : fault == F_MISSING_CAP ? 12 : 8;
+	return fault == F_MISSING_EARLY || fault == F_FALLBACK_EARLY ? 4 :
+		fault == F_MISSING_CAP || fault == F_FALLBACK_CAP ? 12 : 8;
 }
 
 static struct {
@@ -237,24 +259,26 @@ static void deliver(bool next)
 		hdr->data[544] = 0;
 		hdr->data[545] = 8;
 		hdr->data[547] = 2;
-		if (ipc.fault == F_MISSING_WRITE)
+		if (ipc.fault == F_MISSING_WRITE || (ipc.absent == 2 && ipc.fault == F_FALLBACK_WRITE))
 			hdr->data[551] = RPMB_WRITE_DATA;
-		if (ipc.fault == F_MISSING_BAD)
+		if (ipc.fault == F_MISSING_BAD || (ipc.absent == 2 && ipc.fault == F_FALLBACK_BAD))
 			hdr->flags = 1;
 	}
 	if (missing_case(ipc.fault) &&
 	    ((!ipc.absent && ipc.replies == missing_at(ipc.fault)) ||
-	     (ipc.absent && (ipc.fault == F_MISSING_REPEAT || ipc.fault == F_MISSING_ALT)))) {
-		const char *name = ipc.absent && ipc.fault == F_MISSING_ALT ? "alternate/0" : "0";
+	     (ipc.absent && (ipc.fault == F_MISSING_REPEAT || ipc.fault == F_MISSING_ALT)) ||
+	     (ipc.absent == 1 && fallback_case(ipc.fault)))) {
+		const char *name = ipc.absent && (ipc.fault == F_MISSING_ALT ||
+			(fallback_case(ipc.fault) && ipc.fault != F_FALLBACK_PRIMARY)) ? "alternate/0" : "0";
 
 		memset(hdr->data, 0, sizeof(first.request));
 		hdr->data[0] = 4;
-		hdr->data[4] = 77;
+		hdr->data[4] = 77 + ipc.absent;
 		hdr->data[12] = hdr->len = 28 + strlen(name);
-		hdr->data[24] = 1;
+		hdr->data[24] = ipc.absent && ipc.fault == F_FALLBACK_FLAGS ? 3 : 1;
 		memcpy(hdr->data + 28, name, strlen(name));
 		mb.wpos = sizeof(*hdr) + hdr->len;
-		if (ipc.fault == F_MISSING_PEER)
+		if (ipc.fault == F_MISSING_PEER || (ipc.absent == 1 && ipc.fault == F_FALLBACK_PEER))
 			hdr->src = ipc.chan.remote + 1;
 	}
 	if (ipc.fault == F_WRITE)
@@ -306,7 +330,8 @@ static int wait_for_completion_timeout(int *event, long timeout)
 		assert(ipc.replies == 12);
 		deliver(true);
 	}
-	if (ipc.absent && ipc.fault == F_MISSING_LATE)
+	if ((ipc.absent && ipc.fault == F_MISSING_LATE) ||
+	    (ipc.absent == 2 && ipc.fault == F_FALLBACK_LATE))
 		deliver(true);
 	return 0;
 }
@@ -315,18 +340,20 @@ static struct tipc_msg_buf *tipc_chan_get_txbuf_timeout(struct tipc_chan *chan, 
 {
 	assert(!first_lock && chan == &ipc.chan && timeout == REPLY_TIMEOUT);
 	if (ipc.fault == F_TX_ALLOC ||
-	    (ipc.fault == F_MISSING_ALLOC && ipc.replies == missing_at(ipc.fault)))
+	    (ipc.fault == F_MISSING_ALLOC && ipc.replies == missing_at(ipc.fault)) ||
+	    (ipc.absent == 1 && ipc.fault == F_FALLBACK_ALLOC))
 		return ERR_PTR(-ENOMEM);
 	if (ipc.fault == F_DETACH)
 		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
-	assert(ipc.allocated == ipc.returned && ipc.allocated < reply_limit + (missing_case(ipc.fault) ? 1u : 0u));
+	assert(ipc.allocated == ipc.returned && ipc.allocated < reply_limit + missing_limit(ipc.fault));
 	ipc.allocated++;
 	ipc.mb = (struct tipc_msg_buf){ ipc.tx, 0, sizeof(struct tipc_msg_hdr), sizeof(ipc.tx) };
 	if (ipc.fault == F_TX_SHORT)
 		ipc.mb.buf_sz -= 513;
 	if (ipc.replies == 4 && ipc.fault == F_FIFTH_TX_SMALL)
 		ipc.mb.buf_sz--;
-	if (ipc.fault == F_MISSING_SHORT_TX && ipc.replies == missing_at(ipc.fault))
+	if ((ipc.fault == F_MISSING_SHORT_TX && ipc.replies == missing_at(ipc.fault)) ||
+	    (ipc.absent == 1 && ipc.fault == F_FALLBACK_SHORT_TX))
 		ipc.mb.buf_sz = sizeof(struct tipc_msg_hdr) + 23;
 	return &ipc.mb;
 }
@@ -347,8 +374,9 @@ static void tipc_chan_put_txbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 
 static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
-	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit + (missing_case(ipc.fault) ? 1u : 0u));
-	if (ipc.fault == F_MISSING_TX_FAIL && mb->wpos - sizeof(struct tipc_msg_hdr) == 24)
+	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit + missing_limit(ipc.fault));
+	if ((ipc.fault == F_MISSING_TX_FAIL || (ipc.absent == 1 && ipc.fault == F_FALLBACK_TX_FAIL)) &&
+	    mb->wpos - sizeof(struct tipc_msg_hdr) == 24)
 		return -EIO;
 	if (ipc.fault == F_TX_FAIL || (ipc.replies == 1 && ipc.fault == F_COUNTER_TX_FAIL) ||
 	    (ipc.replies == 2 && ipc.fault == F_THIRD_TX_FAIL) ||
@@ -360,8 +388,9 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		struct shiba_storage_reply header = {};
 
 		memcpy(&header, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
-		assert(missing_case(ipc.fault) && !ipc.absent && sim.sends == ipc.replies);
-		assert(header.cmd == htole32(5) && header.op_id == htole32(77));
+		assert(missing_case(ipc.fault) && ipc.absent < missing_limit(ipc.fault));
+		assert(sim.sends == ipc.replies - ipc.absent);
+		assert(header.cmd == htole32(5) && header.op_id == htole32(77 + ipc.absent));
 		assert(header.size == htole32(24) && header.result == htole32(5));
 		assert(!header.flags && !header.reserved);
 		ipc.absent++;
@@ -433,11 +462,13 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		return 0;
 	if (ipc.replies == 12 && (ipc.fault == F_WALK_END_TIMEOUT || ipc.fault == F_WALK_END_LATE))
 		return 0;
-	if (ipc.absent && ipc.fault == F_MISSING_DROP) {
+	if ((ipc.absent && ipc.fault == F_MISSING_DROP) ||
+	    (ipc.absent == 2 && ipc.fault == F_FALLBACK_DROP)) {
 		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
 		return 0;
 	}
-	if (ipc.absent && (ipc.fault == F_MISSING_TIMEOUT || ipc.fault == F_MISSING_LATE))
+	if ((ipc.absent && (ipc.fault == F_MISSING_TIMEOUT || ipc.fault == F_MISSING_LATE)) ||
+	    (ipc.absent == 2 && (ipc.fault == F_FALLBACK_TIMEOUT || ipc.fault == F_FALLBACK_LATE)))
 		return 0;
 	if (ipc.fault != F_NO_NEXT && ipc.fault != F_LATE_NEXT)
 		deliver(true);
@@ -445,7 +476,8 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 	    (ipc.replies == 3 && ipc.fault == F_FOURTH_DUP) ||
 	    (ipc.replies == 4 && ipc.fault == F_FIFTH_DUP) ||
 	    (ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_DUP) ||
-	    (!ipc.absent && ipc.replies == missing_at(ipc.fault) && ipc.fault == F_MISSING_DUP))
+	    (!ipc.absent && ipc.replies == missing_at(ipc.fault) && ipc.fault == F_MISSING_DUP) ||
+	    (ipc.absent == 1 && ipc.fault == F_FALLBACK_DUP))
 		deliver(true);
 	return 0;
 }
@@ -552,7 +584,11 @@ static void check_first_trigger(const void *msg)
 		{ F_MISSING_EARLY, "read-pair\n", 4, 5 },
 		{ F_MISSING_CAP, "read-pair\n", 12, 13 },
 		{ F_MISSING_REPEAT, "file-open\n", 8, 9 },
+#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
+		{ F_MISSING_ALT, "file-open\n", 8, 10 },
+#else
 		{ F_MISSING_ALT, "file-open\n", 8, 9 },
+#endif
 		{ F_MISSING_WRITE, "other-frame\n", 8, 9 },
 		{ F_MISSING_TIMEOUT, "missing-timeout\n", 8, 9 },
 		{ F_MISSING_LATE, "missing-timeout\n", 8, 9 },
@@ -563,6 +599,23 @@ static void check_first_trigger(const void *msg)
 		{ F_MISSING_DUP, "missing-channel-error\n", 8, 8 },
 		{ F_MISSING_PEER, "pair-channel-error\n", 8, 8 },
 		{ F_MISSING_DROP, "missing-channel-error\n", 8, 9 },
+#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
+		{ F_FALLBACK_OK, "read-pair\n", 8, 10 },
+		{ F_FALLBACK_EARLY, "read-pair\n", 4, 6 },
+		{ F_FALLBACK_CAP, "read-pair\n", 12, 14 },
+		{ F_FALLBACK_PRIMARY, "file-open\n", 8, 9 },
+		{ F_FALLBACK_FLAGS, "file-open\n", 8, 9 },
+		{ F_FALLBACK_WRITE, "other-frame\n", 8, 10 },
+		{ F_FALLBACK_BAD, "missing-channel-error\n", 8, 10 },
+		{ F_FALLBACK_PEER, "missing-channel-error\n", 8, 9 },
+		{ F_FALLBACK_TIMEOUT, "missing-timeout\n", 8, 10 },
+		{ F_FALLBACK_LATE, "missing-timeout\n", 8, 10 },
+		{ F_FALLBACK_DROP, "missing-channel-error\n", 8, 10 },
+		{ F_FALLBACK_DUP, "missing-channel-error\n", 8, 9 },
+		{ F_FALLBACK_ALLOC, "missing-channel-error\n", 8, 9 },
+		{ F_FALLBACK_SHORT_TX, "missing-channel-error\n", 8, 9 },
+		{ F_FALLBACK_TX_FAIL, "missing-error\n", 8, 9 },
+#endif
 #endif
 #endif
 #else
@@ -662,7 +715,7 @@ static void check_first_trigger(const void *msg)
 	assert(!strcmp(trial_attribute, "shiba_storage_first"));
 	for (size_t i = 0; i < sizeof(trials) / sizeof(trials[0]); i++) {
 		const char *result = trials[i].result;
-		unsigned missing = trials[i].replies > trials[i].reads;
+		unsigned missing = trials[i].replies > trials[i].reads ? trials[i].replies - trials[i].reads : 0;
 #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
 		char summary[256];
 
@@ -694,7 +747,14 @@ static void check_first_trigger(const void *msg)
 				    trials[i].fault == F_MISSING_DUP) {
 					file = "data";
 					mode = "create";
-				} else if (trials[i].fault == F_MISSING_ALT) {
+				} else if (trials[i].fault == F_FALLBACK_PRIMARY) {
+					file = "data"; mode = "create";
+				} else if (trials[i].fault == F_FALLBACK_FLAGS) {
+					file = "alternate"; mode = "create-exclusive";
+				} else if (trials[i].fault == F_FALLBACK_DUP ||
+				           trials[i].fault == F_FALLBACK_ALLOC ||
+				           trials[i].fault == F_FALLBACK_SHORT_TX ||
+				           trials[i].fault == F_MISSING_ALT) {
 					file = "alternate";
 					mode = "create";
 				}
@@ -740,7 +800,10 @@ static void check_first_trigger(const void *msg)
 		assert(sim.sends == trials[i].reads && sim.receives == sim.sends);
 		assert(ipc.replies == trials[i].replies && first.queued == ipc.replies - missing);
 #ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
-		assert(first.missing_sent == missing && ipc.absent == missing);
+		assert(first.missing_sent == (missing != 0) && ipc.absent == missing);
+#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
+		assert(first.fallback_sent == (missing == 2));
+#endif
 #endif
 		assert(ipc.returned == ipc.allocated && !memchr_inv(ipc.tx, 0, sizeof(ipc.tx)));
 		assert(!memchr_inv(first.request, 0, sizeof(first.request)));

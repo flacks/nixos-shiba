@@ -15,6 +15,7 @@ SAME(SHIBA_OPEN_EXCLUSIVE, STORAGE_FILE_OPEN_CREATE_EXCLUSIVE);
 SAME(SHIBA_OPEN_TRUNCATE, STORAGE_FILE_OPEN_TRUNCATE);
 SAME(SHIBA_OPEN_MASK, STORAGE_FILE_OPEN_MASK);
 SAME(SHIBA_OPEN_NOT_FOUND, STORAGE_ERR_NOT_FOUND);
+SAME(SHIBA_OPEN_ALTERNATE_SIZE, sizeof(struct storage_msg) + sizeof(struct storage_file_open_req) + sizeof("alternate/0") - 1);
 SAME(SHIBA_OPEN_DATA_SIZE, sizeof(struct storage_msg) + sizeof(struct storage_file_open_req) + 1);
 SAME(SHIBA_OPEN_MSG_MASK, STORAGE_MSG_FLAG_BATCH | STORAGE_MSG_FLAG_PRE_COMMIT |
      STORAGE_MSG_FLAG_POST_COMMIT | STORAGE_MSG_FLAG_PRE_COMMIT_CHECKPOINT |
@@ -47,6 +48,8 @@ static void check(const char *name, size_t size, u32 flags, u32 message,
 
 	assert(shiba_open_data_create(bytes, len) ==
 	       (size == 1 && name[0] == '0' && flags == STORAGE_FILE_OPEN_CREATE && !message));
+	assert(shiba_open_alternate_create(bytes, len) ==
+	       (size == 11 && !memcmp(name, "alternate/0", 11) && flags == STORAGE_FILE_OPEN_CREATE && !message));
 	shiba_open_decode(bytes, len, &info);
 	memset(bytes, 0xee, sizeof(bytes));
 	assert(!strcmp(info.file, file) && !strcmp(info.mode, mode));
@@ -78,6 +81,7 @@ int main(void)
 	for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++)
 		check(other[i], strlen(other[i]), 1, 0, "other", "create", 0);
 	check("0", 2, 1, 0, "other", "create", 0);
+	check("alternate/0", 12, 1, 0, "other", "create", 0);
 	check("persist/0\0extra", 15, 1, 0, "other", "create", 0);
 	check("", 0, 1, 0, "invalid", "invalid", 0);
 	check("0", 1, 8, 0, "data", "other", 0);
@@ -85,33 +89,39 @@ int main(void)
 	check("0", 1, 1, 0x80000000u, "data", "create", SHIBA_OPEN_MSG_OTHER);
 	check("0", 1, 1, UINT32_MAX, "data", "create", SHIBA_OPEN_MSG_OTHER);
 
-	size_t full = request(bytes, "persist/0", 9, 1, 0);
-	for (size_t n = 0; n < full; n++) {
-		u8 *short_msg = malloc(n ? n : 1);
+	for (size_t name = 0; name < sizeof(names) / sizeof(names[0]); name++) {
+		size_t full = request(bytes, names[name].name, strlen(names[name].name), 1, 0);
 
-		assert(short_msg);
-		memcpy(short_msg, bytes, n);
-		assert(!shiba_open_data_create(short_msg, n));
-		shiba_open_decode(short_msg, n, &info);
-		assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
-		free(short_msg);
-	}
-	for (size_t n = 24; n <= 28; n++) {
-		u32 wire = htole32(n);
+		for (size_t n = 0; n < full; n++) {
+			u8 *short_msg = malloc(n ? n : 1);
 
-		memcpy(bytes + 12, &wire, 4);
-		assert(!shiba_open_data_create(bytes, n));
-		shiba_open_decode(bytes, n, &info);
-		assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
-	}
-	for (unsigned field = 0; field < 6; field++) {
-		size_t n = request(bytes, "0", 1, 1, 0);
-		static const unsigned offsets[] = { 0, 12, 16, 20, 1, 13 };
+			assert(short_msg);
+			memcpy(short_msg, bytes, n);
+			assert(!shiba_open_data_create(short_msg, n));
+			assert(!shiba_open_alternate_create(short_msg, n));
+			shiba_open_decode(short_msg, n, &info);
+			assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
+			free(short_msg);
+		}
+		for (size_t n = 24; n <= 28; n++) {
+			u32 wire = htole32(n);
 
-		bytes[offsets[field]] ^= 1;
-		assert(!shiba_open_data_create(bytes, n));
-		shiba_open_decode(bytes, n, &info);
-		assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
+			memcpy(bytes + 12, &wire, 4);
+			assert(!shiba_open_data_create(bytes, n));
+			assert(!shiba_open_alternate_create(bytes, n));
+			shiba_open_decode(bytes, n, &info);
+			assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
+		}
+		for (unsigned field = 0; field < 6; field++) {
+			size_t n = request(bytes, names[name].name, strlen(names[name].name), 1, 0);
+			static const unsigned offsets[] = { 0, 12, 16, 20, 1, 13 };
+
+			bytes[offsets[field]] ^= 1;
+			assert(!shiba_open_data_create(bytes, n));
+			assert(!shiba_open_alternate_create(bytes, n));
+			shiba_open_decode(bytes, n, &info);
+			assert(!strcmp(info.file, "invalid") && !strcmp(info.mode, "invalid"));
+		}
 	}
 	puts("Shiba open categories passed 4096 AOSP flag combinations, unknown names and malformed messages");
 	return 0;

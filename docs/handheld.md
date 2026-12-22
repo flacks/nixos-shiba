@@ -727,6 +727,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 7ba1fd5a9e27 72aafb2a7a46 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 72aafb2a7a46 5e3d0f317745 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-walk.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 5e3d0f317745 2eb77382e8e0 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-open.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 2eb77382e8e0 448e073bf6a7 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-missing.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 448e073bf6a7 32aab3b25e5d -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-fallback.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2889,6 +2890,64 @@ boot components stayed unchanged. There were no kernel faults,
 failed units or USB controller errors, and a 1 MiB USB round trip
 matched. The request summary stayed unchanged after unlock. UART
 recording completed with no transmitted bytes or errors.
+
+#### Alternate backing-file fallback
+
+The temporary `storage-fallback-1` profile extends the missing-file trial
+by one reply. After answering `0`, it can answer exactly `alternate/0`
+with the same standard not-found error. Both requests must have only
+the create-if-missing flag and zero message flags. An alternate request
+before the primary, a repeated name or another open mode is classified
+without a reply.
+
+This follows the primary/alternate sequence in the reference service's
+`block_device_ns_open_file_with_alternate()`. If both opens fail,
+`init_ns_fs()` reports that host-backed storage is not ready. Opening
+an empty replacement file instead requests initialization, so file
+creation remains a separate integration step. The physical trial
+checks the next request; it does not assume the installed service's
+remaining behavior matches the reference source.
+
+Build `$profile.storageFallbackKernel` and use `--storage-fallback`
+for packing and image tests. The UART profile is
+`--trial storage-fallback-1`, the boot marker is
+`shiba.storage_fallback=1`, and the sysfs trigger is `missing-both`.
+Use the same verified stage 1 and closed-root checks as the preceding
+trial. The profile remains a temporary USB boot.
+
+At most twelve read/counter replies precede the two missing-file
+responses. After those responses the code cannot issue another UFS
+command or file reply. Each wait is bounded to five seconds. The
+summary's `missing` field can now reach 2; `replies` includes those
+responses, while the other counts describe only the reads. No host
+file is opened or created, and no RPMB data write, key generation or
+disk enrollment is enabled.
+
+The host fixture checks 104 channel outcomes, including early and
+capped sequences, repeated primary and alternate names, changed open
+flags, a following write request, peer mismatch, buffer allocation
+failure, short buffers, queue errors, duplicate messages, timeout and
+disconnect. Both replies must echo their respective operation IDs;
+neither may produce a UFS command. The exact alternate-name predicate
+is also checked against the pinned AOSP header with the existing
+4,096 name/flag combinations and malformed-message cases.
+
+The first physical trial returned
+`other replies=10 pairs=4 distinct=4 repeats=0 file=none open=none msgflags=0 missing=2`
+while the encrypted root was closed. Trusty received both not-found
+responses and then sent a request outside the current classifier's
+named categories. That request received no reply, and its body was
+not retained. The result does not identify the operation or prove
+that storage initialization completed. KeyMint hardware info returned
+TEE version 3 before and after on the same locked boot.
+
+SSH passphrase unlock reached the installed NixOS generation on that
+boot. Two fresh captures matched all 36 opening ranges, with unchanged
+slot flags and no boot-component writes. Kernel, service and USB error
+checks passed, as did a 1 MiB USB round trip. The request summary was
+unchanged after unlock. UART capture ended with zero transmitted bytes
+and no errors. The next diagnostic needs a protocol-command category
+for the unrecognized request, without retaining its payload.
 
 #### Trusty log counters
 

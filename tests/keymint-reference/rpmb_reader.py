@@ -75,7 +75,7 @@ def storage_headers(fixture, kernel):
         (headers / header).touch()
 
 
-def build(tmp, kernel, standalone=False, counter=False, third=False, last=False, pair=False, walk=False, open_probe=False, missing=False):
+def build(tmp, kernel, standalone=False, counter=False, third=False, last=False, pair=False, walk=False, open_probe=False, missing=False, fallback=False):
     fixture = tmp / "reader"
     headers = fixture / "linux"
     headers.mkdir(parents=True)
@@ -120,19 +120,21 @@ def build(tmp, kernel, standalone=False, counter=False, third=False, last=False,
     reader = Path(__file__).with_name("rpmb-reader.c")
     if standalone:
         output = fixture / "test"
-        if counter or third or last or pair or walk or open_probe or missing:
+        if counter or third or last or pair or walk or open_probe or missing or fallback:
             flags.append("-DCONFIG_SHIBA_STORAGE_COUNTER_TEST=1")
-        if third or last or pair or walk or open_probe or missing:
+        if third or last or pair or walk or open_probe or missing or fallback:
             flags.append("-DCONFIG_SHIBA_STORAGE_THIRD_TEST=1")
-        if last or pair or walk or open_probe or missing:
+        if last or pair or walk or open_probe or missing or fallback:
             flags.append("-DCONFIG_SHIBA_STORAGE_LAST_TEST=1")
-        if pair or walk or open_probe or missing:
+        if pair or walk or open_probe or missing or fallback:
             flags.append("-DCONFIG_SHIBA_STORAGE_PAIR_TEST=1")
-        if walk or open_probe or missing:
+        if walk or open_probe or missing or fallback:
             flags.append("-DCONFIG_SHIBA_STORAGE_WALK_TEST=1")
-        if open_probe or missing:
+        if open_probe or missing or fallback:
             flags.append("-DCONFIG_SHIBA_STORAGE_OPEN_TEST=1")
-        if missing:
+        if fallback:
+            flags.append("-DCONFIG_SHIBA_STORAGE_FALLBACK_TEST=1")
+        if missing or fallback:
             flags.append("-DCONFIG_SHIBA_STORAGE_MISSING_TEST=1")
         subprocess.run([*flags, "-DREADER_TEST", reader, adapter, "-o", output], check=True)
         return output
@@ -145,15 +147,7 @@ def build(tmp, kernel, standalone=False, counter=False, third=False, last=False,
 
 
 if __name__ == "__main__":
-    for counter, third, last, pair, walk, open_probe, missing in (
-            (False, False, False, False, False, False, False),
-            (True, False, False, False, False, False, False),
-            (True, True, False, False, False, False, False),
-            (True, True, True, False, False, False, False),
-            (True, True, True, True, False, False, False),
-            (True, True, True, True, True, False, False),
-            (True, True, True, True, True, True, False),
-            (True, True, True, True, True, True, True)):
+    for options in (tuple(i < j for i in range(8)) for j in range(9)):
         with tempfile.TemporaryDirectory() as work:
-            binary = build(Path(work), Path(sys.argv[1]), standalone=True, counter=counter, third=third, last=last, pair=pair, walk=walk, open_probe=open_probe, missing=missing)
+            binary = build(Path(work), Path(sys.argv[1]), True, *options)
             subprocess.run([binary], timeout=10, check=True)
