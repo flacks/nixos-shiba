@@ -48,6 +48,7 @@ enum first_fault {
 static struct {
 	struct tipc_chan chan;
 	enum first_fault fault;
+	bool counter_next;
 	const void *input;
 	u8 tx[sizeof(struct tipc_msg_hdr) + sizeof(struct shiba_storage_reply)];
 	struct tipc_msg_buf mb;
@@ -74,8 +75,14 @@ static void deliver(bool next)
 	hdr->dst = ipc.chan.local + (ipc.fault == F_WRONG_DST);
 	hdr->len = sizeof(first.request);
 	memcpy(hdr->data, ipc.input, hdr->len);
-	if (next || ipc.fault == F_LAST)
+	if (next && ipc.counter_next) {
+		/* Synthetic follow-up of the class seen on the single-reply boot. */
+		hdr->data[4]++;
+		memset(hdr->data + 544, 0, 4);
+		hdr->data[551] = RPMB_GET_WRITE_COUNTER;
+	} else if (next || ipc.fault == F_LAST) {
 		hdr->data[544] = hdr->data[545] = 255;
+	}
 	if (ipc.fault == F_WRITE)
 		hdr->data[551] = RPMB_WRITE_DATA;
 	if (next && ipc.fault == F_BAD_NEXT)
@@ -206,7 +213,7 @@ static void check_first_trigger(const void *msg)
 		const char *result;
 		unsigned int reads;
 	} trials[] = {
-		{ F_OK, "read-last\n", 1 },
+		{ F_OK, "counter\n", 1 },
 		{ F_NO_NEXT, "reply-timeout\n", 1 },
 		{ F_BAD_NEXT, "followup-error\n", 1 },
 		{ F_UNDERFLOW, "read-error\n", 1 },
@@ -229,7 +236,7 @@ static void check_first_trigger(const void *msg)
 		first = (typeof(first)){};
 		first_event = 0;
 		trial_result = NULL;
-		ipc = (typeof(ipc)){ .input = msg, .fault = trials[i].fault };
+		ipc = (typeof(ipc)){ .input = msg, .fault = trials[i].fault, .counter_next = true };
 		resume_fail = !strcmp(result, "resume-error\n");
 		hba->mcq_enabled = cannot_open;
 		hba->dev_info.rpmb_region_size[0] = !strcmp(result, "invalid-setup\n") ? 64 : 128;
@@ -248,6 +255,8 @@ static void check_first_trigger(const void *msg)
 		assert(shiba_storage_first_show(dev, NULL, buf) == (ssize_t)strlen(result));
 		assert(!strcmp(buf, result) && !pm_refs && !sim.refs && !trial_lock);
 		assert(sim.sends == trials[i].reads && sim.receives == sim.sends);
+		if (!strcmp(result, "counter\n"))
+			assert(ipc.queued == 536 && ipc.shutdown == 1 && ipc.destroyed == 1);
 		if (cannot_open || resume_fail) {
 			/* The trigger was consumed before a UFS claim existed. */
 			assert(!hba->shiba_rpmb.owner && !hba->shiba_rpmb.closed);

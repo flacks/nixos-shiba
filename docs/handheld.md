@@ -1633,9 +1633,10 @@ USB trial's actual trigger with a simulated host, including failed
 power management, unavailable reader, refusal and timeouts. Each case
 checks access control, command syntax and rejection of a second attempt.
 
-The simulated follow-up cannot establish how the Pixel's Trusty service
-will react to a reply. A second request alone would not establish
-storage authentication, a successful mount or KeyMint availability.
+The trigger fixture models the [observed counter follow-up](#single-trusty-storage-reply)
+with synthetic data. It checks for one UFS request and response, one
+storage reply and channel shutdown. The channel fixture also covers a
+different follow-up requesting the final block.
 
 #### What a successful completion can establish
 
@@ -2390,6 +2391,23 @@ servicing it, disconnects and releases the reader. The attribute
 returns a category or error. Reading it again cannot start another
 operation. The five-second waits for the first request and the
 follow-up are separate from device I/O and channel setup.
+
+On the first physical trial, the Pixel reported `counter` while the
+encrypted root was closed. This means the initial single-block read
+completed, Linux queued its 536-byte reply to Trusty, and the next
+message requested the RPMB write counter. Linux did not issue a
+counter query to UFS or send a second reply. The report contains no
+counter value or frame data. The transport advanced one step. This
+does not establish that Trusty authenticated the block, mounted its
+storage or can generate a key.
+
+KeyMint hardware info returned TEE version 3 before and after the
+exchange. SSH passphrase unlock then reached the installed NixOS
+generation on the same boot. Both readbacks matched all 36 opening
+ranges, slot flags were unchanged and the boot write checks passed.
+There were no kernel faults, failed units or USB controller errors.
+The USB link passed a 1 MiB round trip. The trigger still reported
+`counter` after unlock.
 
 #### Trusty log counters
 
