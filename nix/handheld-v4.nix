@@ -80,6 +80,7 @@ kernel.overrideAttrs (old: {
     ++ (if developmentRoot then [
       ../patches/shiba-development-unlock.patch
       ../patches/shiba-bootloader-reboot.patch
+      ../patches/shiba-wlan-pcie-snapshot.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
@@ -89,6 +90,7 @@ kernel.overrideAttrs (old: {
     ] else [ ]);
   NIX_NO_SELF_RPATH = "1";
   makeFlags = old.makeFlags ++ [ "CFLAGS_shiba-stock-simplefb.o=-Werror" ]
+    ++ (if developmentRoot then [ "CFLAGS_shiba-wlan-pcie-snapshot.o=-Werror" ] else [ ])
     ++ (if usb then [ "CFLAGS_shiba-tcpm.o=-Werror" ] else [ ])
     ++ (if readyTest || geometryTest || reader then [ "CFLAGS_ufshcd.o=-Werror" ] else [ ])
     ++ (if reader then [ "CFLAGS_ufs-sysfs.o=-Werror" "CFLAGS_shiba-storage.o=-Werror"
@@ -120,6 +122,7 @@ kernel.overrideAttrs (old: {
     ${if generate then "bash scripts/config --enable SHIBA_STORAGE_GENERATE_TEST" else ""}
     ${if storageFollow then "bash scripts/config --enable SHIBA_STORAGE_FOLLOW_TEST" else ""}
     ${if developmentRoot then "bash scripts/config --enable SHIBA_DEVELOPMENT_UNLOCK --enable SYSCON_REBOOT_MODE --enable SHIBA_BOOTLOADER_REBOOT" else ""}
+    ${if developmentRoot then "bash scripts/config --enable PCI --enable PCI_MSI --disable USB_PCI --disable VGA_ARB --disable PCIEPORTBUS --disable VIRTIO_PCI --disable PCI_HOST_GENERIC --enable SHIBA_WLAN_PCIE_SNAPSHOT" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
     python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}

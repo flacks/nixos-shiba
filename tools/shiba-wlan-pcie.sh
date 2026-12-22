@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Read the five WLAN pins on the inherited Shiba device tree. Never claim a GPIO.
+set -eu
+
+fail() {
+    printf 'WLAN PCIe check failed at %s\n' "$1" >&2
+    exit 1
+}
+
+case "$#:$*" in
+    0:) baseline=no ;;
+    1:--baseline) baseline=yes ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline]' ;;
+esac
+
+dt=/sys/firmware/devicetree/base
+port=/sys/bus/platform/devices/13120000.pcie
+pins=/sys/kernel/debug/pinctrl
+tr '\000' '\n' < "$dt/compatible" | grep -Fxq 'google,ZUMA SHIBA' || fail machine
+[ "$(readlink -f "$port/of_node")" = "$dt/pcie@13120000" ] || fail port
+[ ! -L "$port/driver" ] || fail 'controller already bound'
+[ "$(cat "$port/waiting_for_supplier")" = 0 ] || fail 'pending supplier'
+[ "$(tr -d '\000' < "$port/of_node/wlan/compatible")" = android,bcmdhd_wlan ] || fail endpoint
+if [ "$baseline" = no ]; then
+    [ -d /sys/bus/pci/devices ] || fail 'PCI core'
+    result=$(dmesg | sed -n 's/^.*shiba-wlan-pcie: //p')
+    case "$result" in
+        'channel 1 resources verified, PHY isolation enabled'|\
+        'channel 1 resources verified, PHY isolation bypassed') printf '%s\n' "$result" ;;
+        *) fail 'expected one channel 1 snapshot' ;;
+    esac
+fi
+
+show_pin() {
+    bank=$pins/$1.pinctrl-samsung-pinctrl
+    state=$(grep -F "($2)" "$bank/pinmux-pins") || fail "$2 ownership"
+    case "$state" in
+        *' (MUX UNCLAIMED) (GPIO UNCLAIMED)') ;;
+        *) fail "$2 already claimed" ;;
+    esac
+    fields=$(grep -F "($2)" "$bank/pins" | sed -n \
+        's/.* CON(\(0x[0-9a-f]*\)) DAT(\(0x[01]\)) .*/mux=\1 level=\2/p')
+    [ -n "$fields" ] || fail "$2 readback"
+    printf '%s %s %s\n' "$3" "$2" "$fields"
+}
+
+show_pin 13040000 gph3-0 PERST
+show_pin 13040000 gph3-1 CLKREQ
+show_pin 13040000 gph3-4 WL_REG_ON
+show_pin 13040000 gph3-5 WL_DEV_WAKE
+show_pin 154e0000 gpa5-1 WL_HOST_WAKE

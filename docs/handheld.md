@@ -3935,6 +3935,6 @@ sample has been tested across power-off.
 5. [Return from GrapheneOS A](#return-from-grapheneos-a) passed with the
    same enrolled root and USB development image.
 
-The next milestone is Wi-Fi, followed by a touch-oriented Wayland
+The next milestone is [Wi-Fi](wlan-pcie.md), followed by a touch-oriented Wayland
 session, charging and audio. Keep deep sleep experiments on the
 recovery profile until wake is reliable.

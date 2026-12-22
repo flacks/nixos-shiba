@@ -55,6 +55,10 @@ after unlocking the reviewed GrapheneOS build for USB debugging.
 Review the [slot status and update notes](docs/handheld.md#slot-ownership)
 before changing images.
 
+The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
+reference, PCIe channel 1 resource checks and the measured PHY
+isolation state. Wi-Fi connectivity is still pending.
+
 ## How it fits together
 
 Everything is composed in layers over a few shared sources:

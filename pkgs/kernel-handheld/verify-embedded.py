@@ -43,6 +43,14 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
         expected["CONFIG_SHIBA_BOOTLOADER_REBOOT"] = "y"
         expected["CONFIG_SYSCON_REBOOT_MODE"] = "y"
         expected["CONFIG_REBOOT_MODE"] = "y"
+        # PCI core and the read-only channel 1 check. No PCI host driver.
+        del expected["CONFIG_NO_IOPORT_MAP"]
+        pci = """
+            PCI PCI_DOMAINS PCI_DOMAINS_GENERIC PCI_SYSCALL PCIEASPM
+            PCIEASPM_DEFAULT PCI_MSI PCI_QUIRKS PCI_LABEL ARM_GIC_V2M
+            HAS_IOPORT_MAP SHIBA_WLAN_PCIE_SNAPSHOT
+        """
+        expected.update(("CONFIG_" + name, "y") for name in pci.split())
     if storage_follow:
         expected["CONFIG_SHIBA_STORAGE_FOLLOW_TEST"] = "y"
     if storage_generate or storage_follow:

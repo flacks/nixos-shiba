@@ -115,6 +115,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        if development:
+            missing = [s for s in symbols if not s.endswith(" shiba_wlan_init")]
+            (altered / "System.map").write_text("\n".join(missing) + "\n")
+            pack(dest, "Unexpected WLAN PCIe snapshot", kernel=altered)
+            shutil.copyfile(kernel / "System.map", altered / "System.map")
         wrong = [s for s in symbols if not s.endswith(" shiba_tcpm_driver")]
         if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry",
                         "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow"):
