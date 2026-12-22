@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`b527d595c090775c0b3ba969abae96dfd52b2823`. The packaged storage observer
+`147b6ef98d3c3829da948d4c556f169550bb3037`. The packaged storage observer
 remains pinned to the no-reply build tested on the Pixel. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
@@ -741,7 +741,7 @@ git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/tru
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
 ```
 
-Use a matching Linux checkout for the host tests, plus Python, Ruby, a C
+Use a matching Linux checkout for the host tests, plus Python, Ruby, Bash, jq, a C
 compiler and UBSan. The last build checks the Mobile NixOS adapter against
 its own reference, including built-in driver metadata. The boot packer takes
 the plain `kernel-handheld` output.
@@ -756,8 +756,10 @@ recovered a message before disk unlock across a restart and a separate
 [power-off test](#recovery-after-power-off) with the same USB image.
 The [RAM volume trial](#disposable-luks2-volume) verified a real LUKS2
 mapping and recovery with a separate passphrase during a single boot.
-Release under other boot conditions remains unqualified. The handheld
-profile still rejects automatic providers and requires the passphrase.
+The [stage 1 provider](#disposable-mobile-nixos-provider-across-boots)
+then reopened a disposable volume across boots. The
+[enrollment check](#physical-root-enrollment-readiness) found an unlocked
+bootloader. The physical root still requires the passphrase.
 
 ### Hardware-info probe
 
@@ -3663,16 +3665,87 @@ in the ring. This gives no reason to force a receive interrupt or to retry
 the same command with a longer Linux poll timeout. The measurement does
 not identify a specific missing Trusty dependency.
 
+### Physical root enrollment readiness
+
+**Keep the installed root passphrase-only.** On the successful second
+`storage-follow-6` boot, both bootloader preflights reported
+`unlocked=yes`, slot A. The USB image booted into the installed NixOS
+system. Linux had `CONFIG_BOOT_CONFIG` disabled and no
+`androidboot.verifiedbootstate` field on the command line. These are
+observations from fastboot and Linux. We have no hardware attestation
+for this boot.
+
+Android classifies an unlocked device as
+[Unverified (orange)](https://source.android.com/docs/security/features/keystore/attestation).
+The [KeyMint root of trust](https://source.android.com/docs/security/features/keystore/features#root_of_trust_binding)
+includes the verification key and lock state. The successful disposable
+open establishes that the TEE can use this key across restarts. It gives
+no assurance that only an approved NixOS boot can use it. A kernel-side
+check of the command line or a match against the UART log cannot supply
+that assurance. **Do not relock this development phone.** Android's
+[boot flow](https://source.android.com/docs/security/features/verifiedboot/boot-flow)
+requires data deletion when locking.
+
+After a single successful USB boot of the provider image, finish the
+ordinary passphrase unlock. Keep USB connected. Use the private serial
+capture starting before the two fastboot preflights and ending after
+the installed SSH banner. Supply the independently pinned installed SSH
+entry, never the temporary stage 1 pin.
+
+```sh
+python3 -B tools/shiba-keymint-readiness.py "$capture" \
+  --installed-known-hosts "$SHIBA_KNOWN_HOSTS"
+```
+
+The checker verifies one accepted USB boot, matching preflight answers,
+both SSH identities, the early public host record from this boot and
+the test cleanup markers. Multiple USB boot attempts in a single log
+are ambiguous. The checker rejected both an older trial and the first
+provider log containing a bootloader retry. The installed system checks
+the active mapper and its
+sole physical backing before and after reading
+[LUKS2 metadata](https://man7.org/linux/man-pages/man8/cryptsetup-luksDump.8.html).
+Only the summary and public SSH record cross the link. On the development
+Pixel, slot 0 was the only keyslot, used Argon2id and was bound to the
+data segment. No tokens were present. This metadata check does not
+exercise a passphrase. The two preceding independent SSH unlocks did.
+
+Exit 3 means the inspection completed and unattended enrollment is
+blocked. Exit 1 means the evidence could not be verified. There is no
+enrollment command or permissive result here. The NixOS physical-root
+module rejects a provider for `mobile-root` independently of this report.
+To exercise that assertion, set the same public key input as for the
+handheld build and run the following from the repository root. This
+evaluates both touch profiles with and without a test provider for
+`mobile-root`. It uses a synthetic layout and needs no phone.
+
+```sh
+nix eval --offline --impure --raw --file tests/handheld-keymint-policy.nix
+```
+
+Before considering enrollment, establish the following on a separately
+planned release path.
+
+1. Verify a signed boot chain under the intended trusted key, including
+   the kernel, embedded stage 1, boot policy and vendor device tree.
+   Review pre-unlock access and keep the diagnostic provider out of that
+   release image.
+2. Establish hardware-enforced release for the intended boot identity
+   and [rollback policy](https://source.android.com/docs/security/features/verifiedboot/verified-boot#rollback-protection).
+   Qualify disposable key recovery on an approved update and recovery
+   after interrupted updates. Do not count a reported lock flag alone.
+3. Retest independent recovery with the existing passphrase. Plan a
+   private header backup and restoration test before adding a separate
+   keyslot. Any device lock change or disk modification requires its own
+   migration plan. Keep the current slots and header intact in this test.
+
 ### Qualification sequence
 
 1. Generation, encryption, authenticated decryption and rejection of a
    modified tag passed before disk unlock across a [clean restart](#disposable-keymint-round-trip-across-boots)
    and a separate [fastboot power off](#recovery-after-power-off).
-2. Determine whether an untrusted replacement kernel can also request release.
-   The [Android attestation specification](https://source.android.com/docs/security/features/keystore/attestation)
-   describes the unlocked boot state. Hardware custody alone does not establish
-   an authorized boot image. Record which boot, rollback and update states
-   permit release before using a disk key.
+2. [Boot authorization](#physical-root-enrollment-readiness) remains open.
+   The measured USB boot does not meet the physical-root release policy.
 3. The [stage 1 provider](#disposable-mobile-nixos-provider-across-boots)
    passed an altered-envelope recovery and an automatic open across
    boots. Missing-device and timeout paths still need handset checks.

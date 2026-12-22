@@ -31,8 +31,9 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   reopened it after a changed tag caused KeyMint to refuse the request.
   The [Mobile NixOS provider](docs/handheld.md#disposable-mobile-nixos-provider-across-boots)
   also passed recovery on the first boot and automatically reopened the
-  same disposable volume after a restart. The installed root still
-  requires the passphrase.
+  same disposable volume after a restart. The [enrollment check](docs/handheld.md#physical-root-enrollment-readiness)
+  confirmed an unlocked bootloader on the USB test. Keep the installed
+  root passphrase-only during development.
 - The read-only RAM profiles remain available for recovery and experiments.
 
 **The development handset currently uses USB boot for NixOS.** A GrapheneOS

@@ -22,6 +22,8 @@ python3 -B tests/handheld-keymint.py "$kernel"
 python3 -B tests/handheld-keymint-ram.py
 "$ruby" tests/handheld-keymint-stage.rb "$mobile"
 python3 -B tests/handheld-keymint-stage.py
+bash -n tools/shiba-keymint-inventory.sh
+python3 -B tests/handheld-keymint-readiness.py
 python3 -B tests/keymint-reference/simulator.py
 python3 -B tests/keymint-reference/ufs_queue.py "$kernel"
 python3 -B tests/keymint-reference/ufs_ready.py "$kernel"

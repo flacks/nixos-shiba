@@ -69,8 +69,15 @@ def stage1(record):
 def check(args):
     log = private_file(args.capture, 16 * 1024 * 1024)
     installed = known(args.installed_known_hosts)
-    markers = [b"Linux version ", b"* Mobile NixOS stage-1 *", b"Public key portion is:\n"]
     if args.boot_record is not None:
+        return check_capture(log, installed, args.trial, boot_record=private_file(args.boot_record))
+    return check_capture(log, installed, args.trial, locked_known_hosts=args.locked_known_hosts)
+
+
+def check_capture(log, installed, trial, *, boot_record=None, locked_known_hosts=None):
+    require((boot_record is None) != (locked_known_hosts is None), "expected one SSH record")
+    markers = [b"Linux version ", b"* Mobile NixOS stage-1 *", b"Public key portion is:\n"]
+    if boot_record is not None:
         markers.extend([BANNER, STAGE2])
     else:
         require(BANNER not in log and STAGE2 not in log, "capture has reached stage 2")
@@ -82,12 +89,12 @@ def check(args):
                   "storage-probe-1": b"storage_probe", "storage-first-1": b"storage_first",
                   "storage-counter-1": b"storage_counter", "storage-third-1": b"storage_third",
                   "storage-last-1": b"storage_last", "storage-pair-1": b"storage_pair",
-                  "storage-walk-1": b"storage_walk", "storage-open-1": b"storage_open", "storage-missing-1": b"storage_missing", "storage-fallback-1": b"storage_fallback", "storage-ready-1": b"storage_ready", "storage-generate-1": b"storage_generate", "storage-follow-1": b"storage_follow", "storage-follow-2": b"storage_follow", "storage-follow-3": b"storage_follow", "storage-follow-4": b"storage_follow", "storage-follow-5": b"storage_follow", "storage-follow-6": b"storage_follow"}.get(args.trial)
-    expected = b"usb-reconnect-2" if diagnostic else args.trial.encode()
+                  "storage-walk-1": b"storage_walk", "storage-open-1": b"storage_open", "storage-missing-1": b"storage_missing", "storage-fallback-1": b"storage_fallback", "storage-ready-1": b"storage_ready", "storage-generate-1": b"storage_generate", "storage-follow-1": b"storage_follow", "storage-follow-2": b"storage_follow", "storage-follow-3": b"storage_follow", "storage-follow-4": b"storage_follow", "storage-follow-5": b"storage_follow", "storage-follow-6": b"storage_follow"}.get(trial)
+    expected = b"usb-reconnect-2" if diagnostic else trial.encode()
     require(trials and all(t == expected for t in trials)
             and offsets[0] < log.index(b"shiba_trial=") < offsets[1], "unexpected trial")
     markers = re.findall(rb"shiba\.(ufs_ready|ufs_geometry|storage_probe|storage_first|storage_counter|storage_third|storage_last|storage_pair|storage_walk|storage_open|storage_missing|storage_fallback|storage_ready|storage_generate|storage_follow)=(\S*)", log)
-    revision = args.trial.rsplit("-", 1)[1].encode() if diagnostic == b"storage_follow" else b"1"
+    revision = trial.rsplit("-", 1)[1].encode() if diagnostic == b"storage_follow" else b"1"
     require(bool(markers) == bool(diagnostic) and all(m == (diagnostic, revision) for m in markers),
             "unexpected diagnostic marker")
     if diagnostic:
@@ -105,13 +112,13 @@ def check(args):
     # Dropbear also logs the client's fingerprint on every successful login.
     # Keep counting unexpected public keys, including duplicates.
     keys = len(re.findall(rb"ssh-ed25519 (?!key SHA256:[A-Za-z0-9+/]{43}\s)", log))
-    if args.boot_record is not None:
+    if boot_record is not None:
         require(keys == 2 and b"\n" + STAGE2 in log, "ambiguous stage 2 key")
-        require(early == stage1(private_file(args.boot_record)), "stage 1 record mismatch")
+        require(early == stage1(boot_record), "stage 1 record mismatch")
         final = log.split(STAGE2, 1)[1].split(b"\n", 1)[0]
         require(public(final) == installed, "installed host mismatch")
         return "stage 1 record and installed SSH pin match UART"
-    require(keys == 1 and early == known(args.locked_known_hosts), "stage 1 SSH candidate mismatch")
+    require(keys == 1 and early == known(locked_known_hosts), "stage 1 SSH candidate mismatch")
     return "stage 1 SSH candidate matches UART and differs from installed pin"
 
 

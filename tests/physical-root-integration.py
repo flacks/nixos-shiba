@@ -22,7 +22,7 @@ def main():
     parser.add_argument('--ruby', type=Path, required=True)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
-    canonical = Path('/home/jean/Sources/nixos-shiba')
+    canonical = Path.home() / 'Sources/nixos-shiba'
     args.evidence.mkdir(mode=0o700)
     records = []
 
@@ -64,7 +64,7 @@ def main():
       'wrong-source': ('boot.initrd.luks.devices.mobile-root.device=lib.mkOverride 0 "/unbound";', 'without discards'),
       'discards': ('boot.initrd.luks.devices.mobile-root.allowDiscards=lib.mkOverride 0 true;', 'without discards'),
       'unowned-ssh': ('mobile.boot.stage-1.ssh.retireWithCgroup=lib.mkOverride 0 false;', 'owned session retirement'),
-      'automatic-key': ('mobile.boot.stage-1.luks.unlockProviders.mobile-root.command=[ "/no-auto" ];', 'automatic unlock provider'),
+      'automatic-key': ('mobile.boot.stage-1.luks.unlockProviders.mobile-root.command=[ "/no-auto" ];', 'qualified hardware unlock provider'),
       'no-watchdog': ('mobile.boot.stage-1.shibaWatchdog.enable=lib.mkOverride 0 false;', 'PID 1 watchdog handoff'),
       'no-digest': ('mobile.boot.stage-1.shibaPhysicalRoot.layoutDigest=lib.mkOverride 0 null;', 'reviewed GPT layout digest'),
       'automatic-resize': ('fileSystems."/".autoResize=lib.mkOverride 0 true;', 'without automatic formatting or resizing'),
