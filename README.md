@@ -26,7 +26,9 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   it before disk unlock. Recovery worked after a clean restart and
   after [powering off in fastboot](docs/handheld.md#recovery-after-power-off)
   and starting the same USB image again. KeyMint rejected an altered tag
-  in both tests.
+  in both tests. In the [RAM volume test](docs/handheld.md#disposable-luks2-volume),
+  KeyMint opened a temporary LUKS2 volume. A separate recovery passphrase
+  reopened it after a changed tag caused KeyMint to refuse the request.
   Disk unlock still requires the passphrase.
 - The read-only RAM profiles remain available for recovery and experiments.
 

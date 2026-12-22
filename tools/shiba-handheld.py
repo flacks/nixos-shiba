@@ -208,7 +208,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected KeyMint generation gate")
     if storage_generate or storage_follow:
         offset("shiba_storage_generate_claim")
-    if (b"disposable-crypt\n\0" in raw) != storage_follow:
+    if (b"disposable-luks\n\0" in raw) != storage_follow:
         raise ValueError("Unexpected Trusty follow-up trigger")
     if (b"ready-generate\n\0" in raw) != storage_generate:
         raise ValueError("Unexpected Trusty generation trigger")
@@ -292,7 +292,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         trial = "usb-reconnect-2"
         marker = ("storage_follow" if storage_follow else "storage_generate" if storage_generate else "storage_ready" if storage_ready else "storage_fallback" if storage_fallback else "storage_missing" if storage_missing else "storage_open" if storage_open else "storage_walk" if storage_walk else "storage_pair" if storage_pair else "storage_last" if storage_last else "storage_third" if storage_third else "storage_counter" if storage_counter
                   else "storage_first" if storage_first else "storage_probe")
-        cmdline += f" kvm-arm.mode=protected shiba.{marker}={4 if storage_follow else 1}"
+        cmdline += f" kvm-arm.mode=protected shiba.{marker}={5 if storage_follow else 1}"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -317,7 +317,7 @@ if __name__ == "__main__":
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--storage-follow", action="store_true",
-                         help="USB-only v4 disposable KeyMint round trip with bounded storage reads")
+                         help="USB-only v4 disposable KeyMint RAM volume with bounded storage reads")
     profile.add_argument("--storage-generate", action="store_true",
                          help="USB-only v4 one disposable generation during the ready window")
     profile.add_argument("--storage-ready", action="store_true",

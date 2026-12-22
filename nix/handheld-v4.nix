@@ -73,6 +73,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-storage-next.patch
       ../patches/shiba-storage-sequence.patch
       ../patches/shiba-storage-crypt.patch
+      ../patches/shiba-storage-luks.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Host stubs for the USB-only KeyMint diagnostic. */
 #include <assert.h>
+#define memzero_explicit(p, n) memset(p, 0, n)
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>

@@ -1,0 +1,91 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index d611bdb4b1b90a43bde29e038e152bad21a0805f..bcc52dfc34e984bff7f949ea1c799a0fa8991921 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -101,4 +101,5 @@ config SHIBA_STORAGE_FOLLOW_TEST
+ 	help
+-	  Require disposable-crypt. Admit one disposable generation and round
+-	  trip, or one reopen check, while the storage proxy is ready. Answer
++	  Require disposable-luks. Admit one disposable generation and round
++	  trip, or one reopen check, while the storage proxy is ready. The
++	  single encrypt Finish accepts a 32-byte random test input. Answer
+ 	  at most sixteen canonical two-block reads from the same peer.
+diff --git a/drivers/trusty/shiba-keymint-test.h b/drivers/trusty/shiba-keymint-test.h
+index b7a589d163c62a72226bf46ea5cbe52bff03eef8..32ec993df56d6cc16c461dead6ef8edecbea9694 100644
+--- a/drivers/trusty/shiba-keymint-test.h
++++ b/drivers/trusty/shiba-keymint-test.h
+@@ -111,3 +111,4 @@ static bool km_test_begin(const u8 *p, const u8 *end)
+ 
+-static bool km_test_allow(struct shiba_km_test *test, const u8 *p, size_t size)
++static bool km_test_packet(struct shiba_km_test *test, const u8 *p, size_t size,
++			   bool disposable_input)
+ {
+@@ -135,4 +136,7 @@ static bool km_test_allow(struct shiba_km_test *test, const u8 *p, size_t size)
+ 	if (test->encrypt) {
+-		if (!KM_MATCH("\x81\x58\x20" KM_TEXT))
++		if (!KM_MATCH("\x81\x58\x20") || end - p < 32)
+ 			return false;
++		if (!disposable_input && memcmp(p, KM_TEXT, 32))
++			return false;
++		p += 32;
+ 	} else {
+@@ -148,2 +152,7 @@ static bool km_test_allow(struct shiba_km_test *test, const u8 *p, size_t size)
+ 
++static inline bool km_test_allow(struct shiba_km_test *test, const u8 *p, size_t size)
++{
++	return km_test_packet(test, p, size, false);
++}
++
+ #undef KM_MATCH
+diff --git a/drivers/trusty/shiba-storage-crypt.h b/drivers/trusty/shiba-storage-crypt.h
+index 5829b43fb659b5310b443d073e83ce411eae21a9..f302413f5cb01c16bf19f0f1b58567bce286f759 100644
+--- a/drivers/trusty/shiba-storage-crypt.h
++++ b/drivers/trusty/shiba-storage-crypt.h
+@@ -40,3 +40,3 @@ static bool shiba_storage_crypt_allow(struct shiba_km_test *test, const u8 *data
+ 		    test->encrypt != (step == ENC_FINISH) ||
+-		    !km_test_allow(test, data, len))
++		    !km_test_packet(test, data, len, step == ENC_FINISH))
+ 			goto out;
+diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
+index ed95566170f40add47739897aea3563d5cb8d5ff..51df0b9c2296a43c8d4b0cb22577222712d6dea6 100644
+--- a/drivers/trusty/trusty-ipc.c
++++ b/drivers/trusty/trusty-ipc.c
+@@ -1400,4 +1400,6 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 		return -EPERM;
+-	if (copy_from_iter(payload, len, iter) != len)
++	if (copy_from_iter(payload, len, iter) != len) {
++		memzero_explicit(payload, len);
+ 		return -EFAULT;
++	}
+ 	if (len != sizeof(request) || memcmp(payload, request, sizeof(request))) {
+@@ -1407,4 +1409,6 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 		mutex_unlock(&dn->lock);
+-		if (!allowed)
++		if (!allowed) {
++			memzero_explicit(payload, len);
+ 			return -EPERM;
++		}
+ #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
+@@ -1425,5 +1429,8 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 			(filp->f_flags & O_NONBLOCK) ? 0 : TXBUF_TIMEOUT);
+-	if (IS_ERR(txbuf))
++	if (IS_ERR(txbuf)) {
++		memzero_explicit(payload, len);
+ 		return PTR_ERR(txbuf);
++	}
+ 	if (mb_avail_space(txbuf) < len) {
++		memzero_explicit(payload, len);
+ 		ret = -EMSGSIZE;
+@@ -1432,2 +1439,3 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	memcpy(mb_put_data(txbuf, len), payload, len);
++	memzero_explicit(payload, len);
+ 	ret = tipc_chan_queue_msg(dn->chan, txbuf);
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index 058268d69e3036dc5a53bf22858b9d7eb04c07eb..a8d6f8104082832ec44ebf47a8f18836d13ed5a7 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -23,3 +23,3 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-	static const char trigger[] = "disposable-crypt\n";
++	static const char trigger[] = "disposable-luks\n";
+ #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)

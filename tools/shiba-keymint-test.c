@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Disposable Shiba diagnostic only. No HAL provisioning, imports or disk keys. */
+/* Disposable Shiba diagnostic only. No HAL provisioning or physical volumes. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,7 +10,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) return false; } while (0)
@@ -132,10 +135,11 @@ static bool begin_request(struct packet *m, const struct envelope *e, bool encry
 	return octet(m, 0x80);
 }
 
-static bool finish_request(struct packet *m, const struct envelope *e, bool encrypt, int64_t handle)
+static bool finish_request(struct packet *m, const struct envelope *e, bool encrypt,
+			   int64_t handle, const byte plain[TEXT])
 {
 	CHECK(start(m, FINISH, 6) && integer(m, handle) && octet(m, 0x81));
-	CHECK(encrypt ? bytes(m, message, TEXT) : bytes(m, e->ciphertext, TEXT + TAG));
+	CHECK(encrypt ? bytes(m, plain, TEXT) : bytes(m, e->ciphertext, TEXT + TAG));
 	for (int i = 0; i < 4; i++)
 		CHECK(octet(m, 0x80));
 	return true;
@@ -320,21 +324,28 @@ static bool generate_discard(int fd)
 	return ok;
 }
 
-static bool crypt_test(int fd, struct envelope *e, bool encrypt, bool damaged)
+static bool transfer(int fd, struct envelope *e, bool encrypt, bool damaged, byte plain[TEXT])
 {
 	struct packet m;
 	struct cursor c;
 	int64_t handle;
-	byte plain[TEXT];
 	CHECK(begin_request(&m, e, encrypt) && exchange(fd, &m, BEGIN, &c, 0));
 	CHECK(begun(&c, e, encrypt, &handle));
-	CHECK(finish_request(&m, e, encrypt, handle));
-	CHECK(exchange(fd, &m, FINISH, &c, damaged ? -30 : 0)); /* VERIFICATION_FAILED */
-	if (damaged)
-		return true;
-	if (encrypt)
-		return read_bytes(&c, e->ciphertext, TEXT + TAG, TEXT + TAG, NULL) && !c.left;
-	return read_bytes(&c, plain, TEXT, TEXT, NULL) && !c.left && !memcmp(plain, message, TEXT);
+	bool ok = finish_request(&m, e, encrypt, handle, plain) &&
+		  exchange(fd, &m, FINISH, &c, damaged ? -30 : 0);
+	if (ok && !damaged)
+		ok = read_bytes(&c, encrypt ? e->ciphertext : plain, encrypt ? TEXT + TAG : TEXT,
+				encrypt ? TEXT + TAG : TEXT, NULL) && !c.left;
+	explicit_bzero(&m, sizeof(m));
+	return ok;
+}
+
+static bool crypt_test(int fd, struct envelope *e, bool encrypt, bool damaged)
+{
+	byte plain[TEXT];
+	memcpy(plain, message, TEXT);
+	return transfer(fd, e, encrypt, damaged, plain) &&
+	       (encrypt || damaged || !memcmp(plain, message, TEXT));
 }
 
 static bool verify(int fd, struct envelope *e)
@@ -380,11 +391,109 @@ static bool load(const char *path, struct envelope *e)
 	return true;
 }
 
+#define RAM_DIR "/run/shiba-km-ram"
+#define RAM_LOOP "/dev/loop0"
+#define RAM_NAME "shiba-km-ram"
+#define RAM_CHANNEL 8
+
+/* The test harness owns a fresh private tmpfs directory and the only
+ * connection. Recheck the loop identity before each cryptsetup exec.
+ */
+static bool ram_device(void)
+{
+	struct stat st;
+	struct statfs fs;
+	char path[128];
+	CHECK(!lstat(RAM_DIR, &st) && S_ISDIR(st.st_mode) && !st.st_uid &&
+	      (st.st_mode & 0777) == 0700);
+	CHECK(!statfs(RAM_DIR, &fs) && fs.f_type == 0x01021994); /* TMPFS_MAGIC */
+	CHECK(!lstat(RAM_DIR "/backing.luks", &st) && S_ISREG(st.st_mode) &&
+	      !st.st_uid && st.st_nlink == 1 && (st.st_mode & 0777) == 0600 &&
+	      st.st_size == 67108864);
+	CHECK(!lstat(RAM_LOOP, &st) && S_ISBLK(st.st_mode) && st.st_rdev == makedev(7, 0));
+	CHECK(lstat("/dev/mapper/mobile-root", &st) && errno == ENOENT);
+	CHECK(lstat("/dev/mapper/" RAM_NAME, &st) && errno == ENOENT);
+	int fd = open("/sys/block/loop0/loop/backing_file", O_RDONLY | O_CLOEXEC);
+	CHECK(fd >= 0);
+	ssize_t n = read(fd, path, sizeof(path));
+	close(fd);
+	static const char backing[] = RAM_DIR "/backing.luks\n";
+	return n == sizeof(backing) - 1 && !memcmp(path, backing, n);
+}
+
+static bool ram_exchange(int fd, struct envelope *e, byte input[TEXT], bool enroll)
+{
+	if (enroll)
+		return getrandom(input, TEXT, 0) == TEXT && create(fd, e) &&
+		       transfer(fd, e, true, false, input);
+	return transfer(fd, e, false, false, input);
+}
+
+/* Pass the complete binary input directly to cryptsetup. No caller-supplied
+ * destination, stdout key stream, key argument or plaintext key file.
+ */
+static bool ram_stdin(byte input[TEXT])
+{
+	int fds[2];
+	CHECK(!pipe(fds));
+	bool ok = write(fds[1], input, TEXT) == TEXT;
+	close(fds[1]);
+	if (ok)
+		ok = dup2(fds[0], STDIN_FILENO) == STDIN_FILENO;
+	if (fds[0] != STDIN_FILENO)
+		close(fds[0]);
+	return ok;
+}
+
+static int ram_client(bool enroll)
+{
+	struct envelope e = { 0 };
+	struct stat st, dev;
+	byte input[TEXT] = { 0 };
+	alarm(25);
+	if (!ram_device() || stat(IPC_DEVICE, &dev) || fstat(RAM_CHANNEL, &st) ||
+	    !S_ISCHR(st.st_mode) || st.st_rdev != dev.st_rdev)
+		return 1;
+	if (enroll) {
+		if (ioctl(RAM_CHANNEL, TIPC_IOC_CONNECT, IPC_SERVICE))
+			return 1;
+	} else if (!load(RAM_DIR "/envelope", &e))
+		return 1;
+
+	bool ok = ram_exchange(RAM_CHANNEL, &e, input, enroll);
+	close(RAM_CHANNEL);
+	if (ok && enroll) {
+		ok = store(RAM_DIR "/envelope", &e);
+		e.ciphertext[TEXT + TAG - 1] ^= 1;
+		ok = ok && store(RAM_DIR "/altered", &e);
+	}
+	explicit_bzero(&e, sizeof(e));
+	ok = ok && ram_device() && ram_stdin(input);
+	explicit_bzero(input, sizeof(input));
+	if (!ok)
+		return 1;
+	if (enroll)
+		execlp("cryptsetup", "cryptsetup", "luksAddKey", "--batch-mode",
+		       "--pbkdf", "argon2id", "--pbkdf-memory", "32768",
+		       "--pbkdf-parallel", "1", "--pbkdf-force-iterations", "4",
+		       "--key-file", RAM_DIR "/recovery", "--new-key-slot", "1",
+		       RAM_LOOP, "-", (char *)NULL);
+	else
+		execlp("cryptsetup", "cryptsetup", "open", "--type", "luks2",
+		       "--key-slot", "1", "--key-file", "-", RAM_LOOP, RAM_NAME, (char *)NULL);
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	struct envelope e = { 0 };
 	struct stat st;
 	bool generate_only = argc == 2 && !strcmp(argv[1], "--generate-only");
+	if (argc == 2 && !strcmp(argv[1], "--ram-enroll"))
+		return ram_client(true);
+	if (argc == 4 && !strcmp(argv[1], "--ram-open") &&
+	    !strcmp(argv[2], RAM_LOOP) && !strcmp(argv[3], RAM_NAME))
+		return ram_client(false);
 	if (!generate_only && (argc != 3 || (strcmp(argv[1], "--create") && strcmp(argv[1], "--check")))) {
 		fputs("usage: shiba-keymint-test --generate-only | --create|--check PRIVATE_TEST_FILE\n", stderr);
 		return 2;

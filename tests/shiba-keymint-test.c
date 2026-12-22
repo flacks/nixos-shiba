@@ -65,9 +65,11 @@ static void exchange_mock(int fd, const struct packet *request, const struct pac
 	assert(write(fd, answer->data, answer->n) == (ssize_t)answer->n);
 }
 
-static void simulate(int fd, struct envelope e)
+static void simulate(int fd, struct envelope e, bool ram)
 {
 	struct packet request, answer;
+	byte input[TEXT];
+	memcpy(input, message, TEXT);
 #ifdef FILTER_TEST
 	first = (typeof(first)){ .phase = FIRST_FOLLOWUP, .ready_sent = true };
 #endif
@@ -82,7 +84,14 @@ static void simulate(int fd, struct envelope e)
 		exchange_mock(fd, &request, &answer);
 		if (i == 2)
 			e.ciphertext[TEXT + TAG - 1] ^= 1;
-		assert(finish_request(&request, &e, encrypt, handle));
+		if (ram && encrypt) {
+			byte peek[4096];
+			ssize_t n = recv(fd, peek, sizeof(peek), MSG_PEEK);
+			assert(n > TEXT + 4);
+			memcpy(input, peek + n - 4 - TEXT, TEXT);
+			assert(memcmp(input, message, TEXT));
+		}
+		assert(finish_request(&request, &e, encrypt, handle, input));
 		reply(&answer, FINISH);
 		if (i == 2) {
 			answer.n = 0;
@@ -90,7 +99,7 @@ static void simulate(int fd, struct envelope e)
 		} else if (encrypt) {
 			assert(bytes(&answer, e.ciphertext, TEXT + TAG));
 		} else {
-			assert(bytes(&answer, message, TEXT));
+			assert(bytes(&answer, input, TEXT));
 		}
 		exchange_mock(fd, &request, &answer);
 	}
@@ -101,6 +110,43 @@ static void simulate(int fd, struct envelope e)
 	assert(read(fd, &extra, 1) == 0);
 }
 
+static void check_ram_client(struct envelope sample)
+{
+	struct envelope e = {};
+	int pair[2], status;
+	byte original[TEXT], recovered[TEXT] = {};
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		close(pair[0]);
+		simulate(pair[1], sample, true);
+		_exit(0);
+	}
+	close(pair[1]);
+	assert(ram_exchange(pair[0], &e, original, true));
+	assert(ram_exchange(pair[0], &e, recovered, false));
+	assert(!memcmp(original, recovered, TEXT));
+	e.ciphertext[TEXT + TAG - 1] ^= 1;
+	memset(recovered, 0, TEXT);
+	assert(!ram_exchange(pair[0], &e, recovered, false));
+	assert(!memcmp(recovered, (byte[TEXT]){}, TEXT));
+	close(pair[0]);
+	assert(waitpid(child, &status, 0) == child && !status);
+	child = fork();
+	assert(child >= 0);
+	if (!child) {
+		original[0] = 0;
+		original[TEXT - 1] = '\n';
+		assert(ram_stdin(original));
+		assert(read(0, recovered, TEXT) == TEXT && !memcmp(original, recovered, TEXT));
+		assert(!read(0, recovered, 1));
+		_exit(0);
+	}
+	assert(waitpid(child, &status, 0) == child && !status);
+	puts("Simulated RAM key delivery, rejected tag and binary stdin passed");
+}
+
 #ifdef FILTER_TEST
 static void check_window(const struct envelope *e)
 {
@@ -108,7 +154,7 @@ static void check_window(const struct envelope *e)
 	struct shiba_km_test owner = {}, other = {};
 
 	assert(generate_request(&gen) && begin_request(&enc, e, true));
-	assert(begin_request(&dec, e, false) && finish_request(&finish, e, false, -400));
+	assert(begin_request(&dec, e, false) && finish_request(&finish, e, false, -400, NULL));
 	begin_reply(&reply, e, false, -400);
 	first = (typeof(first)){};
 	assert(!shiba_storage_crypt_allow(&owner, dec.data, dec.n));
@@ -139,6 +185,18 @@ static void check_window(const struct envelope *e)
 	assert(!shiba_storage_crypt_allow(&other, dec.data, dec.n));
 	first.phase = FIRST_DONE;
 	assert(!shiba_storage_crypt_allow(&other, enc.data, enc.n));
+	first.phase = FIRST_FOLLOWUP;
+	assert(shiba_storage_crypt_allow(&other, enc.data, enc.n));
+	begin_reply(&reply, e, true, -400);
+	km_test_reply(&other, reply.data, reply.n);
+	byte test[TEXT] = { 0xa5 };
+	assert(finish_request(&finish, e, true, -400, test));
+	assert(!km_test_allow(&other, finish.data, finish.n));
+	for (size_t n = 0; n < finish.n; n++)
+		assert(!shiba_storage_crypt_allow(&other, finish.data, n));
+	assert(!shiba_storage_crypt_allow(&other, finish.data, finish.n + 1));
+	assert(shiba_storage_crypt_allow(&other, finish.data, finish.n));
+	assert(!shiba_storage_crypt_allow(&other, finish.data, finish.n));
 	assert(!first_lock);
 	puts("Disposable storage window passed cold reopen, channel ownership, order and closure");
 }
@@ -171,7 +229,7 @@ static void inspect(struct envelope *e)
 			assert(id);
 			*id ^= 1;
 			assert(!km_test_allow(&filter, m.data, m.n));
-			assert(finish_request(&m, e, enc, -400));
+			assert(finish_request(&m, e, enc, -400, message));
 			assert(!shiba_generate_matches(m.data, m.n));
 			assert(!km_test_allow(&filter, m.data, m.n));
 			begin_reply(&result, e, enc, -400);
@@ -216,6 +274,7 @@ int main(void)
 	alarm(10);
 	struct envelope sample = { .size = 300, .blob = { 0x42 },
 		.nonce = { 1, 2, 3 }, .ciphertext = { 4, 5, 6 } };
+	check_ram_client(sample);
 	struct envelope e = { 0 };
 	struct packet m;
 	/* Generation-only sends exactly one request and returns no envelope. */
@@ -252,7 +311,7 @@ int main(void)
 	assert(child >= 0);
 	if (!child) {
 		close(pair[0]);
-		simulate(pair[1], sample);
+		simulate(pair[1], sample, false);
 		_exit(0);
 	}
 	close(pair[1]);

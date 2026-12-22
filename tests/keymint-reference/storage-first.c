@@ -17,7 +17,7 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
 enum { reply_limit = 12, follow_limit = 16 };
-static const char trigger[] = "disposable-crypt\n", wrong_trigger[] = "generate-read-sequence\n";
+static const char trigger[] = "disposable-luks\n", wrong_trigger[] = "disposable-crypt\n";
 #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
 enum { reply_limit = 12 };
 static const char trigger[] = "ready-generate\n", wrong_trigger[] = "ready-once\n";

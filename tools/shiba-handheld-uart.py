@@ -15,7 +15,7 @@ import sys
 
 TRIALS = ("handheld-1", "handheld-2", "slot-maintenance-1", "keymint-info-1", "keymint-test-1",
           "usb-reconnect-1", "usb-reconnect-2", "ufs-ready-1", "ufs-geometry-1", "storage-probe-1", "storage-first-1",
-          "storage-counter-1", "storage-third-1", "storage-last-1", "storage-pair-1", "storage-walk-1", "storage-open-1", "storage-missing-1", "storage-fallback-1", "storage-ready-1", "storage-generate-1", "storage-follow-1", "storage-follow-2", "storage-follow-3", "storage-follow-4")
+          "storage-counter-1", "storage-third-1", "storage-last-1", "storage-pair-1", "storage-walk-1", "storage-open-1", "storage-missing-1", "storage-fallback-1", "storage-ready-1", "storage-generate-1", "storage-follow-1", "storage-follow-2", "storage-follow-3", "storage-follow-4", "storage-follow-5")
 PREFIX = b"172.16.88.2 "
 STAGE2 = b"SHIBA_STAGE2_SSH_HOST_KEY "
 BANNER = b"<<< NixOS Stage 2 >>>"
@@ -82,7 +82,7 @@ def check(args):
                   "storage-probe-1": b"storage_probe", "storage-first-1": b"storage_first",
                   "storage-counter-1": b"storage_counter", "storage-third-1": b"storage_third",
                   "storage-last-1": b"storage_last", "storage-pair-1": b"storage_pair",
-                  "storage-walk-1": b"storage_walk", "storage-open-1": b"storage_open", "storage-missing-1": b"storage_missing", "storage-fallback-1": b"storage_fallback", "storage-ready-1": b"storage_ready", "storage-generate-1": b"storage_generate", "storage-follow-1": b"storage_follow", "storage-follow-2": b"storage_follow", "storage-follow-3": b"storage_follow", "storage-follow-4": b"storage_follow"}.get(args.trial)
+                  "storage-walk-1": b"storage_walk", "storage-open-1": b"storage_open", "storage-missing-1": b"storage_missing", "storage-fallback-1": b"storage_fallback", "storage-ready-1": b"storage_ready", "storage-generate-1": b"storage_generate", "storage-follow-1": b"storage_follow", "storage-follow-2": b"storage_follow", "storage-follow-3": b"storage_follow", "storage-follow-4": b"storage_follow", "storage-follow-5": b"storage_follow"}.get(args.trial)
     expected = b"usb-reconnect-2" if diagnostic else args.trial.encode()
     require(trials and all(t == expected for t in trials)
             and offsets[0] < log.index(b"shiba_trial=") < offsets[1], "unexpected trial")

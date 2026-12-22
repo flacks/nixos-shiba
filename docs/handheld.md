@@ -735,6 +735,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 93d1c7524721 34036a9a7aef --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 34036a9a7aef b91f533158bd -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-next.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 b91f533158bd a3dd6391eea2 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-sequence.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 a3dd6391eea2 7cb5ff6c6f89 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-crypt.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 7cb5ff6c6f89 147b6ef98d3c -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-luks.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -753,6 +754,8 @@ as the default instance and Citadel as StrongBox. The USB diagnostic reached
 Trusty KeyMint in stage 1. A [disposable AES-256-GCM test](#disposable-keymint-round-trip-across-boots)
 recovered a message before disk unlock across a restart and a separate
 [power-off test](#recovery-after-power-off) with the same USB image.
+The [RAM volume trial](#disposable-luks2-volume) verified a real LUKS2
+mapping and recovery with a separate passphrase during a single boot.
 Release under other boot conditions remains unqualified. The handheld
 profile still rejects automatic providers and requires the passphrase.
 
@@ -3280,16 +3283,18 @@ and no errors. The phone remained in unlocked NixOS.
 
 #### Disposable KeyMint round trip across boots
 
-The current `storageFollowKernel` and `--storage-follow` image use
-`storage-follow-4`, marker `shiba.storage_follow=4` and the one-shot
-trigger `disposable-crypt`. Use the v4 build variables from the
+The two-boot measurements below used `storage-follow-4`, marker
+`shiba.storage_follow=4` and the one-shot trigger `disposable-crypt`.
+The current `storageFollowKernel` and `--storage-follow` build produces
+the [RAM volume revision](#disposable-luks2-volume). It also supports
+the fixed-message test. Use the v4 build variables from the
 [hardware-info probe](#hardware-info-probe) and the same preflight.
 
 ```sh
 testclient=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-keymint-test)
 testkernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageFollowKernel")
 python3 -B tests/handheld-image.py --storage-follow "$testkernel" "$initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
-testimage="$HOME/shiba-private/storage-follow-4.img"
+testimage="$HOME/shiba-private/storage-follow-5.img"
 python3 -B tools/shiba-handheld.py --storage-follow --kernel "$testkernel" --ramdisk "$initrd/initrd" \
   --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$testimage"
 sha256sum "$testclient/bin/shiba-keymint-test"
@@ -3297,7 +3302,8 @@ sha256sum "$testclient/bin/shiba-keymint-test"
 
 On each verified USB boot, prepare the checked client in a private
 directory under `/run` before starting the storage trial. With the root
-still locked, write `disposable-crypt` followed by a newline to
+still locked, write the matching trigger (`disposable-luks` for
+revision 5, `disposable-crypt` for revision 4) followed by a newline to
 `/sys/bus/platform/devices/13200000.ufs/shiba_storage_first` from a
 background job. This write blocks until the trial closes. Wait up to
 15 seconds for the adjacent `shiba_storage_ready` attribute to report
@@ -3390,11 +3396,66 @@ ranges. A remained active and confirmed, B remained marked unbootable,
 and no boot-component writes were recorded. Kernel and service checks,
 the 1 MiB USB echo and receive-only UART checks passed on both boots.
 
-The locked environment had `cryptsetup`, `losetup`, `dmsetup`,
-`timeout` and `/dev/loop-control` available for a future RAM-only
-mapping test. These tests used a public fixed message and the same
-USB image throughout. Boot authorization and update behavior remain
-open questions.
+#### Disposable LUKS2 volume
+
+The current USB-only trial is `storage-follow-5`, with marker
+`shiba.storage_follow=5` and trigger `disposable-luks`. Use the
+[build above](#disposable-keymint-round-trip-across-boots) and the
+[USB preflight](#boot-over-usb-and-verify). Keep the physical disk locked
+until the test finishes. Each boot has one storage window. Choose either
+the RAM volume trial or the earlier fixed-message client for that boot.
+
+From the verified stage 1 SSH session, use a fresh mode 0700 directory
+under `/run`. Copy the native static `shiba-keymint-test` binary and the
+three scripts `tools/shiba-keymint-ram.sh`, `tools/crypto-ram-device.sh`
+and `tools/crypto-ram-policy.sh` into it. Verify all four SHA256 digests
+against the workstation copies. From that directory, run
+`sh ./shiba-keymint-ram.sh` with no arguments. It starts the storage
+window itself. After cleanup, remove these four files and the directory.
+
+The harness creates a new private tmpfs with an 80 MiB limit. It formats
+only a 64 MiB regular file there, before attaching it to the unused
+`/dev/loop0`. It checks the backing path, loop geometry, mapping name,
+LUKS2 UUID prefix, sole slave and dm-crypt target. The provider accepts
+only the source `/dev/loop0` and mapper `shiba-km-ram`. It rechecks the
+loop identity and requires the physical root to remain closed.
+
+| Step | Check on the Pixel |
+| --- | --- |
+| Recovery setup | Slot 0 uses an independent throwaway passphrase generated in tmpfs. |
+| KeyMint enrollment | The client wraps 32 fresh random bytes with a disposable TEE AES-256-GCM key and supplies the bytes to slot 1 through a pipe. |
+| Provider open | A new process decrypts the envelope and passes the result to `cryptsetup` on stdin. The verified mapping accepts a public marker and closes. |
+| Authentication failure | Changing one bit of the tag produces `VERIFICATION_FAILED` (−30) and no mapping. |
+| Recovery | The harness opens slot 0 and reads the original marker through the verified mapping. |
+| Cleanup | The mapping closes, the loop detaches, the tmpfs unmounts and the real disk stays locked. |
+
+The shell keeps one Trusty channel on descriptor 8 across the three
+client processes. Only the single encrypt Finish in this window accepts
+a variable 32-byte input. The older standalone KeyMint test still
+requires its fixed public message. No plaintext KeyMint input goes into
+an argument, log or key file. The recovery phrase and both envelopes
+live only in the temporary filesystem.
+
+All six checks passed on the handset. KeyMint reported TEE version 3
+before and after. The storage summary matched the fixed-message test
+with 14 replies and three distinct follow-up reads. The proxy closed
+after its normal idle timeout. All 67 internal storage nodes showed
+zero completed writes before and after the test while LUKS was locked.
+After the independent SSH passphrase unlock, the installed generation
+started on the same boot. Both readbacks matched all 36 opening ranges
+and the slot flags stayed unchanged. The kernel and service checks,
+the 1 MiB USB echo and receive-only UART capture passed.
+
+The native ARM64 and host client tests exercise binary key delivery
+and the changed-tag error. The host transaction fixture covers ten
+failures including an incorrect backing device, a missing mapping,
+an unexpected timeout and incorrect data after recovery.
+
+The test harness launched over SSH and drove the fallback itself.
+Mobile NixOS still requires the usual passphrase for the physical root.
+Starting a provider from the boot task, reopening a test volume on a
+fresh boot and establishing which boot states may release a key remain
+separate checks.
 
 #### Trusty log counters
 
@@ -3540,11 +3601,12 @@ not identify a specific missing Trusty dependency.
    describes the unlocked boot state. Hardware custody alone does not establish
    an authorized boot image. Record which boot, rollback and update states
    permit release before using a disk key.
-3. Test a bounded provider on a disposable LUKS image. Require a genuine
-   mapping and automatic fallback to the independent passphrase on failure,
-   including a missing device, timeout or unusable envelope. Keep the wrapped
-   envelope outside the public source and the plaintext outside the store,
-   arguments, logs and persistent files.
+3. The [RAM test](#disposable-luks2-volume) verified mapping and recovery
+   on one boot. Exercise the Mobile NixOS provider task with a disposable
+   volume across boots and check fallback after a missing device, timeout
+   or unusable envelope. Keep the wrapped envelope outside the public
+   source and the plaintext outside the store, arguments, logs and
+   persistent files.
 4. Treat real enrollment as a separate operation. Preserve and test the
    recovery passphrase before changing any existing keyslot.
 

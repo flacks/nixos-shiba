@@ -19,6 +19,7 @@ python3 -B tests/handheld-early-usb.py
 sh -n tools/shiba-handheld-usb.sh
 python3 -B tests/handheld-confirm.py "$kernel"
 python3 -B tests/handheld-keymint.py "$kernel"
+python3 -B tests/handheld-keymint-ram.py
 python3 -B tests/keymint-reference/simulator.py
 python3 -B tests/keymint-reference/ufs_queue.py "$kernel"
 python3 -B tests/keymint-reference/ufs_ready.py "$kernel"
