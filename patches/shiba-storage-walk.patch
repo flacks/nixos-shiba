@@ -1,0 +1,161 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index e3b398b52fae94c69986e46903e03c256d5db0bd..65b7da9a30b17467eb83532c8c60bd0fac5dabaa 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -44,2 +44,11 @@ config SHIBA_STORAGE_PAIR_TEST
+ 
++config SHIBA_STORAGE_WALK_TEST
++	bool "Shiba follow up to eight two-block reads"
++	depends on SHIBA_STORAGE_PAIR_TEST
++	help
++	  Require the distinct read-walk trigger. After the fixed four
++	  startup replies, answer at most eight two-block reads. Stop at
++	  any other request and report only its category and aggregate
++	  address-reuse counts. USB trials only.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 3e0887696013829369c39a3ff4486ebbe4129b71..6b6d661de620b26ba69e5412e597a908d491af60 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -9,2 +9,5 @@ static DEFINE_MUTEX(first_lock);
+ static DECLARE_COMPLETION(first_event);
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++enum { FIRST_WALK_PAIRS = 8 };
++#endif
+ static struct {
+@@ -18,2 +21,7 @@ static struct {
+ 	unsigned int queued;
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++	bool walking;
++	u16 addresses[FIRST_WALK_PAIRS];
++	unsigned int pairs, distinct, repeats;
++#endif
+ 	int error;
+@@ -52,2 +60,8 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 		first_finish(-EPROTO);
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++	} else if (first.phase == FIRST_WAIT && first.walking &&
++		   shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL) != SHIBA_PAIR) {
++		first.next = shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL);
++		first_finish(first.next == SHIBA_INVALID_MSG ? -EPROTO : 0);
++#endif
+ 	} else if (first.phase == FIRST_WAIT && mb_avail_data(mb) == sizeof(first.request)) {
+@@ -111,2 +125,6 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 		memzero_explicit(first.request, sizeof(first.request));
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++		/* Publish before queueing: the next request may arrive immediately. */
++		first.walking = first.queued >= 3;
++#endif
+ 		first.phase = more ? FIRST_WAIT : FIRST_FOLLOWUP;
+@@ -126,2 +144,17 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++static void first_walk_record(u16 address)
++{
++	bool seen = false;
++
++	for (unsigned int i = 0; i < first.pairs; i++)
++		seen |= first.addresses[i] == address;
++	if (seen)
++		first.repeats++;
++	else
++		first.distinct++;
++	first.addresses[first.pairs++] = address;
++}
++#endif
++
+ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+@@ -143,2 +176,6 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		SHIBA_PAIR,
++#endif
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++		SHIBA_PAIR, SHIBA_PAIR, SHIBA_PAIR, SHIBA_PAIR,
++		SHIBA_PAIR, SHIBA_PAIR, SHIBA_PAIR,
+ #endif
+@@ -172,2 +209,7 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(sequence); i++) {
++		bool done;
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++		u16 address = 0;
++#endif
++
+ 		if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT))) {
+@@ -177,3 +219,4 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		mutex_lock(&first_lock);
+-		if (first.phase != FIRST_PENDING)
++		done = first.phase == FIRST_DONE;
++		if (!done && first.phase != FIRST_PENDING)
+ 			first_finish(-EPROTO);
+@@ -181,4 +224,9 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		mutex_unlock(&first_lock);
+-		if (ret)
++		if (ret || done)
+ 			goto finish;
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++		if (i >= 4)
++			address = get_unaligned_be16(first.request + SHIBA_STORAGE_HEADER +
++						    SHIBA_STORAGE_TRANSFER + 504);
++#endif
+ 		ret = first_send(chan, ctx, sequence[i], i + 1 < ARRAY_SIZE(sequence));
+@@ -187,2 +235,6 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		first.queued++;
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++		if (i >= 4)
++			first_walk_record(address);
++#endif
+ 	}
+@@ -199,2 +251,5 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 	first.chan = NULL;
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++	memzero_explicit(first.addresses, sizeof(first.addresses));
++#endif
+ 	mutex_unlock(&first_lock);
+@@ -208,10 +263,11 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ #ifdef CONFIG_SHIBA_STORAGE_FIRST_TEST
+-/* Use the default channel device pinned by tipc_create_channel(). */
+-const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
++static const char *first_status(int ret, enum shiba_storage_kind next)
+ {
+-	enum shiba_storage_kind next;
+-	int ret = shiba_storage_first_read(NULL, ctx, &next);
+ 
+ #ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++	if (ret && first.queued >= 4 && first.queued < 4 + FIRST_WALK_PAIRS) {
++#else
+ 	if (first.queued == 4) {
++#endif
+ 		switch (ret) {
+@@ -285,2 +341,20 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ }
++/* Use the default channel device pinned by tipc_create_channel(). */
++const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
++{
++	enum shiba_storage_kind next = SHIBA_INVALID_MSG;
++	int ret = shiba_storage_first_read(NULL, ctx, &next);
++	const char *status = first_status(ret, next);
++
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++	/* The one-shot sysfs callback serializes this buffer and its readers. */
++	static char result[128];
++
++	snprintf(result, sizeof(result), "%s replies=%u pairs=%u distinct=%u repeats=%u",
++		 status, first.queued, first.pairs, first.distinct, first.repeats);
++	return result;
++#else
++	return status;
++#endif
++}
+ #endif
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index db739e9ad68b707da413fe81447e6420454af224..0c89fc09a886884aae1dc7458aa1d5cbac724326 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -22,3 +22,5 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
+-#ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
++#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++	static const char trigger[] = "read-walk\n";
++#elif defined(CONFIG_SHIBA_STORAGE_PAIR_TEST)
+ 	static const char trigger[] = "read-pair\n";

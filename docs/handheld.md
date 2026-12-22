@@ -724,6 +724,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 68add466f3b2 11a671e063c2 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 11a671e063c2 b527d595c090 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-third.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 b527d595c090 7ba1fd5a9e27 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-last.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 7ba1fd5a9e27 72aafb2a7a46 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-pair.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 72aafb2a7a46 5e3d0f317745 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-walk.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2676,6 +2677,85 @@ were no kernel faults, failed units or USB controller errors, and
 a 1 MiB USB round trip matched. The trigger still reported
 `read-pair` after unlock. UART recording ended with no transmitted
 bytes or errors.
+
+#### Bounded two-block read sequence
+
+The temporary `storage-walk-1` profile preserves the four startup
+replies, then answers at most eight two-block reads from the same
+Trusty peer. A different request is classified without being serviced.
+The thirteenth request is also only classified if the read cap is
+reached. The kernel requires `CONFIG_SHIBA_STORAGE_WALK_TEST` and the
+distinct `read-walk` trigger. Earlier profiles retain their fixed
+limits.
+
+```sh
+walk=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageWalkKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-walk-1.img"
+python3 -B tests/handheld-image.py --storage-walk "$walk" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-walk --kernel "$walk" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use `--trial storage-walk-1` for the UART check. The diagnostic marker
+is `shiba.storage_walk=1`. Verify the running kernel, stage 1 SSH key
+and closed encrypted root before issuing the command.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/platform/devices/*/shiba_storage_first
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'read-walk\n' > "$1"
+cat "$1"
+```
+
+After a channel attempt, the status adds `replies`, `pairs`,
+`distinct` and `repeats` counts. The last three count only two-block
+reads whose replies were queued. A repeated address is one that
+appeared in an earlier answered pair request; it can be a legitimate
+reread and does not by itself prove a retry. The private comparison
+array is erased at completion. The summary never contains addresses,
+nonces or block contents. Opening or resuming the UFS device can fail
+before a channel attempt; those errors retain their plain labels.
+
+The transition to the variable read sequence is published before
+queueing the fourth reply. This handles a different operation that
+arrives immediately, including a shorter file-open message. Malformed
+messages, wrong peers, duplicate messages, I/O failures and timeouts
+still terminate the attempt. The channel and read claim close before
+the sysfs call returns. No file operation, RPMB data write, key
+generation or enrollment is enabled.
+
+The host fixture checks 69 trigger outcomes for this profile and 18
+channel cases for each of the six limits. It verifies distinct,
+alternating and repeated synthetic addresses, stops after zero, one,
+four or eight pairs, and checks both-frame truncation and timeout
+races. Counts exclude failed replies. The full-cap case queues exactly
+12 replies and makes no thirteenth UFS request. The private comparison
+array is zero after each completed attempt.
+
+The first physical trial returned
+`file-open replies=8 pairs=4 distinct=4 repeats=0` while the encrypted
+root was closed. The four startup replies and four two-block reads
+completed. Each pair request used a distinct address. Trusty then
+requested a file open, so the trial ended before the read cap without
+servicing that file operation.
+
+KeyMint hardware info returned TEE version 3 before and after the
+exchange. These reads progressed to the file-storage stage without
+revisiting an address. No backing file was opened or created, and the
+trial does not establish a completed storage mount or working key
+generation.
+
+SSH passphrase unlock reached the installed NixOS generation on the
+same boot. Both fresh readbacks matched all 36 opening ranges, and
+the slot flags stayed unchanged. Boot write checks passed. There
+were no kernel faults, failed units or USB controller errors, and
+a 1 MiB USB round trip matched. The category and counts were unchanged
+after unlock. UART recording ended with no transmitted bytes or
+errors.
 
 #### Trusty log counters
 

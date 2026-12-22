@@ -15,7 +15,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
+#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+enum { reply_limit = 12 };
+static const char trigger[] = "read-walk\n", wrong_trigger[] = "read-pair\n";
+#elif defined(CONFIG_SHIBA_STORAGE_PAIR_TEST)
 enum { reply_limit = 5 };
 static const char trigger[] = "read-pair\n", wrong_trigger[] = "read-last\n";
 #elif defined(CONFIG_SHIBA_STORAGE_LAST_TEST)
@@ -48,7 +51,7 @@ static bool *lock_trial(bool *held)
 #define guard(type) bool *held __attribute__((cleanup(unlock_trial))) = lock_trial
 #define dev_get_drvdata(dev) (&sim.host.hba)
 #define capable(cap) admin
-#define sysfs_emit(buf, ...) snprintf(buf, 64, __VA_ARGS__)
+#define sysfs_emit(buf, ...) snprintf(buf, 128, __VA_ARGS__)
 #define ufshcd_rpm_get_sync(hba) (pm_refs++, resume_fail ? -EIO : 0)
 #define ufshcd_rpm_put_sync(hba) do { assert(pm_refs-- == 1); } while (0)
 #define DEVICE_ATTR_ADMIN_RW(name) const char trial_attribute[] = #name
@@ -70,6 +73,10 @@ enum first_fault {
 	F_FIFTH_LAST, F_FIFTH_SHORT, F_FIFTH_PARTIAL, F_FIFTH_TX_SMALL, F_FIFTH_TX_FAIL,
 	F_FIFTH_PEER, F_FIFTH_DUP, F_SIXTH_TIMEOUT, F_SIXTH_LATE, F_SIXTH_BAD,
 	F_SIXTH_WRITE, F_SIXTH_PAIR, F_SIXTH_FILE,
+	F_WALK_SAME, F_WALK_DISTINCT, F_WALK_EARLY_FILE, F_WALK_MIDDLE_FILE,
+	F_WALK_END_FILE, F_WALK_END_TIMEOUT, F_WALK_END_LATE, F_WALK_MIDDLE_DUP,
+	F_WALK_MIDDLE_SHORT, F_WALK_MIDDLE_PEER, F_WALK_MIDDLE_WRITE,
+	F_WALK_LAST_PAIR_SHORT,
 };
 
 static struct {
@@ -136,14 +143,16 @@ static void deliver(bool next)
 			hdr->data[545] = 8;
 		}
 		if ((ipc.replies == 4 && (ipc.fault == F_FIFTH_PAIR ||
-		     (reply_limit == 5 && ipc.fault != F_FIFTH_LAST && ipc.fault != F_FIFTH_SINGLE))) ||
-		    (ipc.replies == 5 && ipc.fault == F_SIXTH_PAIR)) {
+		     (reply_limit >= 5 && ipc.fault != F_FIFTH_LAST && ipc.fault != F_FIFTH_SINGLE))) ||
+		    (ipc.replies == 5 && ipc.fault == F_SIXTH_PAIR) ||
+		    (reply_limit == 12 && ipc.replies >= 5 && ipc.replies < 12)) {
 			/* Match the observed fifth category, using synthetic fields. */
-			hdr->data[4] = 11;
-			hdr->data[524] = 9;
+			hdr->data[4] = 7 + ipc.replies;
+			hdr->data[524] = 5 + ipc.replies;
 			hdr->data[33] = 4;
 			hdr->data[544] = 0;
-			hdr->data[545] = 8;
+			hdr->data[545] = ipc.fault == F_WALK_SAME ? 8 :
+				8 + 2 * ((ipc.replies - 4) % (ipc.fault == F_WALK_DISTINCT ? 8 : 2));
 			hdr->data[547] = 2;
 		}
 		if (ipc.fault == F_THIRD_BAD)
@@ -166,7 +175,14 @@ static void deliver(bool next)
 		    (ipc.replies == 5 && ipc.fault == F_SIXTH_WRITE))
 			hdr->data[551] = RPMB_WRITE_DATA;
 	}
-	if (ipc.replies == 5 && ipc.fault == F_SIXTH_FILE) {
+	if (ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_PEER)
+		hdr->src = ipc.chan.remote + 1;
+	if (ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_WRITE)
+		hdr->data[551] = RPMB_WRITE_DATA;
+	if ((ipc.replies == 5 && ipc.fault == F_SIXTH_FILE) ||
+	    (ipc.replies == 4 && ipc.fault == F_WALK_EARLY_FILE) ||
+	    (ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_FILE) ||
+	    (ipc.replies == 12 && ipc.fault == F_WALK_END_FILE)) {
 		hdr->data[0] = 4;
 		hdr->data[12] = hdr->len = SHIBA_STORAGE_HEADER;
 		hdr->data[13] = 0;
@@ -217,6 +233,10 @@ static int wait_for_completion_timeout(int *event, long timeout)
 		assert(ipc.replies == 5);
 		deliver(true);
 	}
+	if (ipc.fault == F_WALK_END_LATE) {
+		assert(ipc.replies == 12);
+		deliver(true);
+	}
 	return 0;
 }
 
@@ -260,7 +280,7 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 	    (ipc.replies == 4 && ipc.fault == F_FIFTH_TX_FAIL))
 		return -EIO;
 	ipc.queued = mb->wpos - sizeof(struct tipc_msg_hdr);
-	assert(ipc.queued == 24 + (ipc.replies == 4 ? 1024 : 512));
+	assert(ipc.queued == 24 + (ipc.replies >= 4 ? 1024 : 512));
 	if (!ipc.replies) {
 		memcpy(&ipc.packet, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
 	} else if (ipc.replies == 1) {
@@ -286,13 +306,15 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		struct shiba_storage_reply data = {};
 
 		memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
-		assert(!data.result && data.op_id == htole32(11) && data.size == htole32(1048));
+		assert(!data.result && data.op_id == htole32(7 + ipc.replies) && data.size == htole32(1048));
 		for (unsigned i = 0; i < 2; i++) {
 			const struct rpmb_frame *frame = &data.payload.frames[i];
 
 			assert(frame->req_resp == htobe16(RPMB_READ_DATA << 8));
-			assert(frame->nonce[0] == 9 && !memchr_inv(frame->nonce + 1, 0, 15));
-			assert(frame->addr == htobe16(8) && frame->block_count == htobe16(2));
+			assert(frame->nonce[0] == 5 + ipc.replies && !memchr_inv(frame->nonce + 1, 0, 15));
+			unsigned address = ipc.fault == F_WALK_SAME ? 8 :
+				8 + 2 * ((ipc.replies - 4) % (ipc.fault == F_WALK_DISTINCT ? 8 : 2));
+			assert(frame->addr == htobe16(address) && frame->block_count == htobe16(2));
 			assert(!memchr_inv(frame->data, 0x51 + i, sizeof(frame->data)));
 		}
 	}
@@ -307,6 +329,9 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		sim.fault = PAIR_LAST;
 	if (ipc.replies == 4 && ipc.fault == F_FIFTH_PARTIAL)
 		sim.fault = PAIR_FIRST;
+	if ((ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_SHORT) ||
+	    (ipc.replies == 11 && ipc.fault == F_WALK_LAST_PAIR_SHORT))
+		sim.fault = PAIR_LAST;
 	if (ipc.replies == 1 && ipc.fault == F_COUNTER_LOST) {
 		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
 		return 0;
@@ -319,11 +344,14 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		return 0;
 	if (ipc.replies == 5 && (ipc.fault == F_SIXTH_TIMEOUT || ipc.fault == F_SIXTH_LATE))
 		return 0;
+	if (ipc.replies == 12 && (ipc.fault == F_WALK_END_TIMEOUT || ipc.fault == F_WALK_END_LATE))
+		return 0;
 	if (ipc.fault != F_NO_NEXT && ipc.fault != F_LATE_NEXT)
 		deliver(true);
 	if (ipc.fault == F_COUNTER_DUP || (ipc.replies == 2 && ipc.fault == F_THIRD_DUP) ||
 	    (ipc.replies == 3 && ipc.fault == F_FOURTH_DUP) ||
-	    (ipc.replies == 4 && ipc.fault == F_FIFTH_DUP))
+	    (ipc.replies == 4 && ipc.fault == F_FIFTH_DUP) ||
+	    (ipc.replies == 8 && ipc.fault == F_WALK_MIDDLE_DUP))
 		deliver(true);
 	return 0;
 }
@@ -386,6 +414,40 @@ static void check_first_trigger(const void *msg)
 #ifdef CONFIG_SHIBA_STORAGE_THIRD_TEST
 #ifdef CONFIG_SHIBA_STORAGE_LAST_TEST
 #ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
+#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+		{ F_OK, "read-last\n", 12, 12 },
+		{ F_FIFTH_TIMEOUT, "pair-timeout\n", 4, 4 },
+		{ F_FIFTH_LATE, "pair-timeout\n", 4, 4 },
+		{ F_FIFTH_BAD, "pair-channel-error\n", 4, 4 },
+		{ F_FIFTH_WRITE, "other-frame\n", 4, 4 },
+		{ F_FIFTH_SINGLE, "read-single\n", 4, 4 },
+		{ F_FIFTH_COUNTER, "counter\n", 4, 4 },
+		{ F_FIFTH_LAST, "read-last\n", 4, 4 },
+		{ F_FIFTH_PEER, "pair-channel-error\n", 4, 4 },
+		{ F_FIFTH_DUP, "pair-channel-error\n", 4, 4 },
+		{ F_FIFTH_TX_SMALL, "pair-channel-error\n", 4, 4 },
+		{ F_FIFTH_SHORT, "pair-error\n", 5, 4 },
+		{ F_FIFTH_PARTIAL, "pair-error\n", 5, 4 },
+		{ F_FIFTH_TX_FAIL, "pair-error\n", 5, 4 },
+		{ F_SIXTH_TIMEOUT, "pair-timeout\n", 5, 5 },
+		{ F_SIXTH_LATE, "pair-timeout\n", 5, 5 },
+		{ F_SIXTH_BAD, "pair-channel-error\n", 5, 5 },
+		{ F_SIXTH_WRITE, "other-frame\n", 5, 5 },
+		{ F_SIXTH_PAIR, "read-last\n", 12, 12 },
+		{ F_SIXTH_FILE, "file-open\n", 5, 5 },
+		{ F_WALK_SAME, "read-last\n", 12, 12 },
+		{ F_WALK_DISTINCT, "read-last\n", 12, 12 },
+		{ F_WALK_EARLY_FILE, "file-open\n", 4, 4 },
+		{ F_WALK_MIDDLE_FILE, "file-open\n", 8, 8 },
+		{ F_WALK_END_FILE, "file-open\n", 12, 12 },
+		{ F_WALK_END_TIMEOUT, "reply-timeout\n", 12, 12 },
+		{ F_WALK_END_LATE, "reply-timeout\n", 12, 12 },
+		{ F_WALK_MIDDLE_DUP, "pair-channel-error\n", 8, 8 },
+		{ F_WALK_MIDDLE_SHORT, "pair-error\n", 9, 8 },
+		{ F_WALK_MIDDLE_PEER, "pair-channel-error\n", 8, 8 },
+		{ F_WALK_MIDDLE_WRITE, "other-frame\n", 8, 8 },
+		{ F_WALK_LAST_PAIR_SHORT, "pair-error\n", 12, 11 },
+#else
 		{ F_OK, "read-last\n", 5, 5 },
 		{ F_FIFTH_TIMEOUT, "pair-timeout\n", 4, 4 },
 		{ F_FIFTH_LATE, "pair-timeout\n", 4, 4 },
@@ -406,6 +468,7 @@ static void check_first_trigger(const void *msg)
 		{ F_SIXTH_WRITE, "other-frame\n", 5, 5 },
 		{ F_SIXTH_PAIR, "read-pair\n", 5, 5 },
 		{ F_SIXTH_FILE, "file-open\n", 5, 5 },
+#endif
 #else
 		{ F_OK, "read-last\n", 4, 4 },
 		{ F_FIFTH_TIMEOUT, "reply-timeout\n", 4, 4 },
@@ -476,11 +539,24 @@ static void check_first_trigger(const void *msg)
 		{ F_OK, "open-error\n", 0, 0 },
 		{ F_OK, "resume-error\n", 0, 0 },
 	};
-	char buf[64];
+	char buf[128];
 
 	assert(!strcmp(trial_attribute, "shiba_storage_first"));
 	for (size_t i = 0; i < sizeof(trials) / sizeof(trials[0]); i++) {
 		const char *result = trials[i].result;
+#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+		char summary[128];
+
+		if (strcmp(result, "open-error\n") && strcmp(result, "resume-error\n")) {
+			unsigned pairs = trials[i].replies > 4 ? trials[i].replies - 4 : 0;
+			unsigned distinct = trials[i].fault == F_WALK_DISTINCT ? pairs :
+				trials[i].fault == F_WALK_SAME ? (pairs != 0) : (pairs > 1 ? 2 : pairs);
+
+			snprintf(summary, sizeof(summary), "%.*s replies=%u pairs=%u distinct=%u repeats=%u\n",
+				 (int)strlen(result) - 1, result, trials[i].replies, pairs, distinct, pairs - distinct);
+			result = summary;
+		}
+#endif
 		bool cannot_open = !strcmp(result, "open-error\n");
 		struct ufs_hba *hba = setup(trials[i].fault == F_UNDERFLOW ? UNDERFLOW : CLEAN);
 		struct device *dev = hba->dev;
@@ -491,7 +567,7 @@ static void check_first_trigger(const void *msg)
 		ipc = (typeof(ipc)){ .input = msg, .fault = trials[i].fault, .counter_next = true };
 		resume_fail = !strcmp(result, "resume-error\n");
 		hba->mcq_enabled = cannot_open;
-		hba->dev_info.rpmb_region_size[0] = !strcmp(result, "invalid-setup\n") ? 64 : 128;
+		hba->dev_info.rpmb_region_size[0] = !strcmp(trials[i].result, "invalid-setup\n") ? 64 : 128;
 		admin = false;
 		assert(shiba_storage_first_show(dev, NULL, buf) == -EACCES);
 		assert(shiba_storage_first_store(dev, NULL, trigger, strlen(trigger)) == -EACCES);
@@ -512,8 +588,11 @@ static void check_first_trigger(const void *msg)
 		assert(ipc.replies == trials[i].replies && first.queued == ipc.replies);
 		assert(ipc.returned == ipc.allocated && !memchr_inv(ipc.tx, 0, sizeof(ipc.tx)));
 		assert(!memchr_inv(first.request, 0, sizeof(first.request)));
+#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+		assert(!memchr_inv((const u8 *)first.addresses, 0, sizeof(first.addresses)));
+#endif
 		if (ipc.replies)
-			assert(ipc.queued == (ipc.replies == 5 ? 1048u : 536u) && ipc.shutdown == 1 && ipc.destroyed == 1);
+			assert(ipc.queued == (ipc.replies >= 5 ? 1048u : 536u) && ipc.shutdown == 1 && ipc.destroyed == 1);
 		if (cannot_open || resume_fail) {
 			/* The trigger was consumed before a UFS claim existed. */
 			assert(!hba->shiba_rpmb.owner && !hba->shiba_rpmb.closed);
