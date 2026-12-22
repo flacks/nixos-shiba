@@ -44,6 +44,44 @@ static struct rpmb_key calculate(const struct rpmb_key *key,
 	return mac;
 }
 
+#ifdef SHIBA_ADAPTER_AUTH
+#include "adapter-test.h"
+
+static struct rpmb_key fixture_mac(struct rpmb_packet *packet, size_t count)
+{
+	struct rpmb_key key;
+
+	memset(&key, 0x19, sizeof(key));
+	return calculate(&key, packet, count);
+}
+
+void test_seal_frames(void *frames, size_t count)
+{
+	struct rpmb_packet packet[2];
+
+	assert(count == 1 || count == 2);
+	memcpy(packet, frames, count * sizeof(*packet));
+	if (rpmb_get_u16(packet[0].result) != RPMB_RES_OK)
+		return;
+	packet[count - 1].key_mac = fixture_mac(packet, count);
+	memcpy(frames, packet, count * sizeof(*packet));
+}
+
+int test_verify_frames(const void *frames, size_t count, uint16_t type,
+		       const void *nonce, uint16_t address)
+{
+	struct rpmb_packet packet[2];
+	struct rpmb_nonce expected;
+
+	assert(count == 1 || count == 2);
+	memcpy(packet, frames, count * sizeof(*packet));
+	memcpy(&expected, nonce, sizeof(expected));
+	struct rpmb_key mac = fixture_mac(packet, count);
+
+	return rpmb_check_response("synthetic UFS", type, packet, count, &mac, &expected,
+				   type == RPMB_RESP_GET_COUNTER ? NULL : &address, 0);
+}
+#else
 int main(void)
 {
 	struct rpmb_key key, mac, trial_mac;
@@ -130,3 +168,4 @@ int main(void)
 	puts("Trusty RPMB authenticated both frames in a two-block reply");
 	return 0;
 }
+#endif

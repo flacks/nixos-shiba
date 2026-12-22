@@ -9,6 +9,7 @@
 
 #include "declarations.h"
 #include "readonly.h"
+#include "adapter-test.h"
 
 #define HAS_RPMB 1
 #define RPMB_BUF_SIZE sizeof(((struct rpmb_packet *)0)->data)
@@ -352,7 +353,11 @@ int main(int argc, char **argv)
 	/* The provider test consumes just the measured TP registration bit. */
 	if (argc != 1) {
 		bool external = argc == 3 && !strcmp(argv[1], "--simulate");
-		assert(HAS_FS_NSP && (argc == 2 || external));
+		bool direct = false;
+#ifdef SHIBA_ADAPTER_AUTH
+		direct = argc == 3 && !strcmp(argv[1], "--ufs-adapter");
+#endif
+		assert(HAS_FS_NSP && (argc == 2 || external || direct));
 #ifdef SHIBA_QUEUE_CLIENT
 		if (!external && !strcmp(argv[1], "queue")) {
 			const struct discovery denied = { "queue", 32768, 1, 0, 0 };
@@ -367,16 +372,20 @@ int main(int argc, char **argv)
 			ro_use_simulator();
 		for (size_t i = 0; i < sizeof(scenarios) / sizeof(*scenarios); i++) {
 			if (!strcmp(argv[argc - 1], scenarios[i].name)) {
+#ifdef SHIBA_ADAPTER_AUTH
+				if (direct)
+					ro_use_adapter(scenarios[i].fail_at);
+#endif
 				bool ready = discover_size(&scenarios[i]);
 
-				if (external && ready)
+				if ((external || direct) && ready)
 					ro_test_session();
 #ifdef SHIBA_QUEUE_CLIENT
-				if (external) {
-					/* Mirror only replies received intact. A ready
-					 * session adds a counter, a pair and a single.
+				if (external || direct) {
+					/* A failed socket reply never reaches the mirror.
+					 * A UFS failure consumes the attempt on the device.
 					 */
-					unsigned int n = scenarios[i].probes - !!scenarios[i].fail_at;
+					unsigned int n = scenarios[i].probes - (external && scenarios[i].fail_at);
 					check_ufs_session_end(n + (ready ? 3 : 0));
 				}
 #endif

@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "readonly.h"
+#include "adapter-test.h"
 
 typedef int handle_t;
 typedef uint64_t ns_handle_t;
@@ -23,7 +24,43 @@ typedef uint64_t ns_handle_t;
 struct ro_counts observed;
 static handle_t channel = 1;
 static unsigned capacity, fail_probe;
-static bool external;
+static bool external, adapter;
+#ifdef SHIBA_ADAPTER_AUTH
+static struct adapter_test device;
+
+void ro_use_adapter(unsigned int fail_at)
+{
+	assert(!external && !adapter);
+	adapter = true;
+	device = (struct adapter_test){ .fail_at = fail_at, .seal = test_seal_frames };
+}
+
+static size_t adapter_serve(const void *wire, size_t size, struct ro_reply *reply)
+{
+	struct model_reply packet;
+
+	assert(capacity == 32768);
+	size_t n = shiba_storage_dispatch(wire, size, &packet, capacity, test_ufs_read, &device);
+	memcpy(reply, &packet, sizeof(*reply));
+	if (reply->header.result) {
+		assert(n == sizeof(reply->header));
+		for (size_t i = 0; i < sizeof(reply->payload); i++)
+			assert(!reply->payload[i]);
+	}
+	return n;
+}
+
+static unsigned frame_kind(const struct ro_reply *reply)
+{
+	struct rpmb_packet frame;
+
+	memcpy(&frame, reply->payload, sizeof(frame));
+	if (rpmb_get_u16(frame.req_resp) == RPMB_RESP_GET_COUNTER)
+		return RO_COUNTER;
+	assert(rpmb_get_u16(frame.req_resp) == RPMB_RESP_DATA_READ);
+	return rpmb_get_u16(frame.result) == RPMB_RES_ADDR_FAILURE ? RO_MISS : RO_DATA;
+}
+#endif
 #ifdef SHIBA_QUEUE_CLIENT
 static bool queue_test;
 
@@ -61,7 +98,13 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 		size += tx[i].iov_len;
 	}
 
-	size_t n = ro_serve(wire, size, &reply, capacity);
+	size_t n;
+#ifdef SHIBA_ADAPTER_AUTH
+	if (adapter)
+		n = adapter_serve(wire, size, &reply);
+	else
+#endif
+		n = ro_serve(wire, size, &reply, capacity);
 #ifdef SHIBA_QUEUE_CLIENT
 	if (queue_test) {
 		assert(!external && !fail_probe && !reply.header.result);
@@ -107,18 +150,23 @@ static int sync_ipc_send_msg(handle_t session, struct iovec *tx, unsigned nt,
 			observed.refused++;
 	} else {
 		assert(bytes == sizeof(struct rpmb_packet) || bytes == 2 * sizeof(struct rpmb_packet));
-		if (!external && fail_probe && reply.payload[0] != RO_COUNTER &&
+		unsigned kind = reply.payload[0];
+#ifdef SHIBA_ADAPTER_AUTH
+		if (adapter)
+			kind = frame_kind(&reply);
+#endif
+		if (!external && !adapter && fail_probe && kind != RO_COUNTER &&
 		    observed.data + observed.misses + 1 == fail_probe) {
 			observed.refused++;
 			return ERR_IO;
 		}
 		memcpy(rx[1].iov_base, reply.payload, bytes);
-		if (reply.payload[0] == RO_COUNTER)
+		if (kind == RO_COUNTER)
 			observed.counter++;
-		else if (reply.payload[0] == RO_MISS)
+		else if (kind == RO_MISS)
 			observed.misses++;
 		else {
-			assert(reply.payload[0] == RO_DATA);
+			assert(kind == RO_DATA);
 			observed.data++;
 		}
 	}
@@ -160,6 +208,24 @@ int ro_read_blocks(uint16_t block, unsigned count)
 
 		assert(!memcmp(data[1], untouched, sizeof(untouched)));
 	}
+#ifdef SHIBA_ADAPTER_AUTH
+	if (adapter) {
+		int result = test_verify_frames(data, count, RPMB_RESP_DATA_READ, &req.nonce, block);
+
+		if (block >= capacity) {
+			assert(count == 1 && result == -ENOENT);
+			return -ENOENT;
+		}
+		assert(!result && block + count <= capacity);
+		for (unsigned i = 0; i < count; i++) {
+			struct rpmb_packet frame;
+
+			memcpy(&frame, data[i], sizeof(frame));
+			assert(frame.data[0] == 0x51 + i && rpmb_get_u16(frame.block_count) == count);
+		}
+		return 0;
+	}
+#endif
 	for (unsigned i = 0; i < count; i++) {
 		struct ro_marker marker;
 
@@ -210,12 +276,18 @@ struct request {
 	struct rpmb_packet frame;
 };
 
+static int should_not_dispatch(void *ctx, const struct model_query *query, uint8_t *response)
+{
+	assert(0);
+	return -EIO;
+}
+
 static void denied(const void *wire, size_t size)
 {
-	struct ro_reply reply;
+	struct model_reply reply;
 
 	memset(&reply, 0xaa, sizeof(reply));
-	size_t n = ro_serve(wire, size, &reply, capacity);
+	size_t n = shiba_storage_dispatch(wire, size, &reply, capacity, should_not_dispatch, NULL);
 	if (size < sizeof(reply.header)) {
 		assert(!n);
 	} else {
@@ -224,6 +296,13 @@ static void denied(const void *wire, size_t size)
 	}
 	for (size_t i = 0; i < sizeof(reply.payload); i++)
 		assert(!reply.payload[i]);
+}
+
+static int partial_reply(void *ctx, const struct model_query *query, uint8_t *response)
+{
+	assert(query->kind == RO_DATA && query->first == 4 && query->count == 1);
+	memset(response, 0xaa, sizeof(struct model_frame));
+	return *(int *)ctx;
 }
 
 static void check_wire(void)
@@ -245,6 +324,17 @@ static void check_wire(void)
 	assert(n == sizeof(reply.header) + sizeof(good.frame));
 	assert(reply.header.op_id == 7 && !reply.header.result);
 	assert(!memcmp(reply.payload, expected, sizeof(expected)));
+	for (int result = -1; result <= 1024; result++) {
+		struct model_reply out;
+
+		if (result == 512)
+			continue;
+		n = shiba_storage_dispatch(&good, sizeof(good), &out, 32768, partial_reply, &result);
+		assert(n == sizeof(out.header) && out.header.size == n && out.header.op_id == 7);
+		assert(out.header.result == STORAGE_ERR_GENERIC);
+		for (size_t i = 0; i < sizeof(out.payload); i++)
+			assert(!out.payload[i]);
+	}
 	for (size_t n = 0; n < sizeof(good); n++)
 		denied(raw + 1, n);
 	denied(raw + 1, sizeof(good) + 1);
@@ -304,11 +394,24 @@ static void check_wire(void)
 
 static void test_counter(void)
 {
-	struct rpmb_packet counter = { .req_resp = rpmb_u16(RPMB_REQ_GET_COUNTER) };
+	struct rpmb_packet counter = {
+		.req_resp = rpmb_u16(RPMB_REQ_GET_COUNTER),
+		.nonce.byte = { [0] = 0x12, [15] = 0x34 },
+	};
 	uint8_t data[sizeof(counter)];
 
 	assert(!rpmb_send(&channel, NULL, 0, &counter, sizeof(counter), data,
 			  sizeof(data), false, false));
+#ifdef SHIBA_ADAPTER_AUTH
+	if (adapter) {
+		struct rpmb_packet frame;
+
+		memcpy(&frame, data, sizeof(frame));
+		assert(!test_verify_frames(data, 1, RPMB_RESP_GET_COUNTER, &counter.nonce, 0));
+		assert(observed.counter == 1 && rpmb_get_u32(frame.write_counter) == 17);
+		return;
+	}
+#endif
 	assert(observed.counter == 1 && data[0] == RO_COUNTER);
 }
 

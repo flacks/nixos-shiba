@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready")
+            "--ufs-ready", "--ufs-geometry")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as tmp:
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         wrong = [s for s in symbols if not s.endswith(" shiba_tcpm_driver")]
-        if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready"):
+        if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry"):
             wrong.append(f"{base} d shiba_tcpm_driver")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected USB reconnect driver", kernel=altered)
@@ -87,6 +87,13 @@ with tempfile.TemporaryDirectory() as tmp:
             wrong.append(f"{base} t shiba_ufs_ready_test")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected UFS readiness diagnostic", kernel=altered)
+        wrong = [s for s in symbols if not s.endswith(" shiba_ufs_geometry_test")]
+        if mode != "--ufs-geometry":
+            wrong.append(f"{base} t shiba_ufs_geometry_test")
+        (altered / "System.map").write_text("\n".join(wrong) + "\n")
+        pack(dest, "Unexpected UFS geometry diagnostic", kernel=altered)
+        (altered / "System.map").write_text("\n".join(symbols + [f"{base} T shiba_ufs_rpmb_open"]) + "\n")
+        pack(dest, "Unexpected RPMB reader", kernel=altered)
         wrong = [s for s in symbols if not s.endswith(" trusty_driver_init")]
         if mode not in ("--keymint", "--keymint-test"):
             wrong.append(f"{base} t trusty_driver_init")
@@ -118,6 +125,8 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest)
     if v4 and (b"shiba.ufs_ready=1" in dest.read_bytes()[:4096]) != (mode == "--ufs-ready"):
         sys.exit("Incorrect UFS readiness marker")
+    if v4 and (b"shiba.ufs_geometry=1" in dest.read_bytes()[:4096]) != (mode == "--ufs-geometry"):
+        sys.exit("Incorrect UFS geometry marker")
     if (dest.stat().st_mode & 0o777) != 0o600:
         sys.exit("Wrong output mode")
     dest.write_bytes(b"preserve")

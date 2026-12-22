@@ -82,6 +82,41 @@ static struct Scsi_Host host = { .hba.dev = &controller };
 static struct scsi_device dev = { .request_queue = &dev };
 static struct request request;
 
+struct queue_limits { unsigned int dma_alignment, dma_pad_mask; };
+struct request_queue { struct queue_limits limits; };
+#include "geometry.h"
+
+static void geometry(void)
+{
+	struct request_queue q = { .limits.dma_alignment = 511 };
+	struct device other = { "/wrong-controller" };
+	struct ufs_hba hba = { .dev = &controller, .quirks = ZUMAPRO_QUIRKS };
+	struct scsi_device sdev = { .request_queue = &q };
+
+	/* Wrong LUN, alias and wrong controller must all be silent. */
+	shiba_ufs_geometry_test(&hba, &sdev);
+	sdev.lun = ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) | 0x80;
+	shiba_ufs_geometry_test(&hba, &sdev);
+	sdev.lun &= ~0x80;
+	hba.dev = &other;
+	shiba_ufs_geometry_test(&hba, &sdev);
+	hba.dev = &controller;
+	for (unsigned int i = 0; i <= UINT8_MAX; i++) {
+		hba.dev_info.rpmb_region_size[0] = i;
+		shiba_ufs_geometry_test(&hba, &sdev);
+	}
+	hba.dev_info.rpmb_region_size[0] = 64;
+	for (unsigned int i = 0; i < 5; i++) {
+		hba.dev_info.b_advanced_rpmb_en = i == 0;
+		hba.mcq_enabled = i == 1;
+		hba.quirks = i == 2 ? UFSHCD_QUIRK_PRDT_BYTE_GRAN : ZUMAPRO_QUIRKS;
+		q.limits.dma_alignment = i == 3 ? 1023 : 511;
+		q.limits.dma_pad_mask = i == 4 ? 1023 : 0;
+		shiba_ufs_geometry_test(&hba, &sdev);
+	}
+	assert(!allocated && !calls);
+}
+
 static int scsi_device_busy(struct scsi_device *sdev)
 {
 	assert(sdev == &dev);
@@ -389,6 +424,10 @@ int main(int argc, char **argv)
 	};
 	unsigned int i;
 
+	if (argc == 2 && !strcmp(argv[1], "geometry")) {
+		geometry();
+		return 0;
+	}
 	if (argc == 1) {
 		for (i = 0; i < 100; i++)
 			race();

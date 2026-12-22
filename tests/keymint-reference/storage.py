@@ -261,14 +261,30 @@ if __name__ == "__main__":
                    (1, 1, 1, 0), (1, 0, 1, 1), (1, 1, 1, 1)]
         for dedicated, early, nsp, alternate in layouts:
             queue = []
+            link = []
+            direct = args.kernel and alternate and os.environ.get("SHIBA_TRUSTY_STORAGE_HOST")
             if args.kernel and alternate:
                 queue = ["-DSHIBA_QUEUE_TEST", "-DSHIBA_QUEUE_CLIENT", "-pthread",
                          here / "ufs-queue.c", here / "ufs.c", *reader]
+            if direct:
+                queue.extend(["-DSHIBA_ADAPTER_AUTH", here / "rpmb-auth.c"])
+                if "OPENSSL_INCLUDE_DIR" in os.environ:
+                    queue.append("-I" + os.environ["OPENSSL_INCLUDE_DIR"])
+                if "OPENSSL_LIB_DIR" in os.environ:
+                    link.append("-L" + os.environ["OPENSSL_LIB_DIR"])
+                link.append("-lcrypto")
             run(tmp, "startup.c", here / "readonly.c", MODEL, here / "readonly-test.c", here / "mount.c",
                 *queue,
                 f"-DHAS_FS_TDP={dedicated}", f"-DUSE_EARLY_TDP={early}", f"-DHAS_FS_NSP={nsp}",
-                f"-DSTORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED={alternate}")
+                f"-DSTORAGE_NS_ALTERNATE_SUPERBLOCK_ALLOWED={alternate}", link=link)
             if alternate:
+                if direct:
+                    for scenario in ("three", *simulator.FAULTS):
+                        status = subprocess.check_output([tmp / "test", "--ufs-adapter", scenario],
+                                                         timeout=5)
+                        expected = b"TP\n" if not early and scenario == "three" else b"unavailable\n"
+                        assert status == expected
+                    print(f"Shiba UFS direct early TDP={early} passed verified startup and three underflows")
                 simulator.check_startup(exe, tmp / "test", early)
                 if queue:
                     status = subprocess.check_output([tmp / "test", "queue"], timeout=5)

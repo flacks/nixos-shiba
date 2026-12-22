@@ -30,12 +30,7 @@ static unsigned be16(const uint8_t field[2])
 	return ((unsigned)field[0] << 8) | field[1];
 }
 
-struct query {
-	enum ro_kind kind;
-	unsigned first, count;
-};
-
-static unsigned decode(const uint8_t *body, size_t n, struct query *query)
+static unsigned decode(const uint8_t *body, size_t n, struct model_query *query)
 {
 	struct model_transfer transfer;
 	struct model_frame frame, expected = { 0 };
@@ -55,10 +50,12 @@ static unsigned decode(const uint8_t *body, size_t n, struct query *query)
 	memcpy(expected.operation, frame.operation, sizeof(frame.operation));
 	switch (be16(frame.operation)) {
 	case MODEL_COUNTER:
-		*query = (struct query){ RO_COUNTER, 0, 1 };
+		*query = (struct model_query){ .kind = RO_COUNTER, .count = 1 };
 		break;
 	case MODEL_READ:
-		*query = (struct query){ RO_DATA, be16(frame.address), be16(frame.count) };
+		*query = (struct model_query){
+			.kind = RO_DATA, .first = be16(frame.address), .count = be16(frame.count),
+		};
 		if (!query->count || query->count > 2 || query->first + query->count > 65536u)
 			return MODEL_INVALID;
 		memcpy(expected.address, frame.address, sizeof(frame.address));
@@ -70,39 +67,53 @@ static unsigned decode(const uint8_t *body, size_t n, struct query *query)
 	if (transfer.read_size != query->count * sizeof(frame) ||
 	    memcmp(&frame, &expected, sizeof(frame)))
 		return MODEL_INVALID;
+	memcpy(query->nonce, frame.nonce, sizeof(query->nonce));
 	return MODEL_OK;
 }
 
-static unsigned simulate(struct query query, struct model_reply *reply, unsigned capacity)
+static int simulate(void *ctx, const struct model_query *query, uint8_t *response)
 {
+	unsigned capacity = *(const unsigned *)ctx;
+
+	for (unsigned i = 0; i < query->count; i++) {
+		uint8_t *tag = response + i * sizeof(struct model_frame);
+
+		tag[0] = capacity && query->first >= capacity ? RO_MISS : query->kind;
+		tag[1] = (query->first + i) >> 8;
+		tag[2] = query->first + i;
+	}
+	return query->count * sizeof(struct model_frame);
+}
+
+static unsigned transfer(const uint8_t *body, size_t n, struct model_reply *reply,
+			 unsigned capacity, model_read_fn *read, void *ctx)
+{
+	struct model_query query;
 	unsigned limit = capacity ? capacity : MODEL_RPMB_BLOCKS;
+	unsigned error = decode(body, n, &query);
 
-	if (limit > 65536u)
+	if (error)
+		return error;
+	/* A single probe beyond the end needs an explicit device reply.
+	 * A pair crossing the boundary must never return partial data.
+	 */
+	if (limit > 65536u || (query.first + query.count > limit &&
+			       (!capacity || query.count != 1)))
 		return MODEL_INVALID;
-	if (query.first + query.count > limit) {
-		/* Only a one-block probe can report a synthetic device miss.
-		 * A pair crossing the end must fail without partial data.
-		 */
-		if (!capacity || query.count != 1)
-			return MODEL_INVALID;
-		query.kind = RO_MISS;
-	}
-	for (unsigned i = 0; i < query.count; i++) {
-		uint8_t *tag = reply->payload + i * sizeof(struct model_frame);
+	int expected = query.count * sizeof(struct model_frame);
 
-		tag[0] = query.kind;
-		tag[1] = (query.first + i) >> 8;
-		tag[2] = query.first + i;
+	if (!read || read(ctx, &query, reply->payload) != expected) {
+		memset(reply->payload, 0, sizeof(reply->payload));
+		return MODEL_IO;
 	}
-	reply->header.size += query.count * sizeof(struct model_frame);
+	reply->header.size += expected;
 	return MODEL_OK;
 }
 
-size_t shiba_storage_model(const void *request, size_t length, struct model_reply *reply,
-			   unsigned capacity)
+size_t shiba_storage_dispatch(const void *request, size_t length, struct model_reply *reply,
+			      unsigned capacity, model_read_fn *read, void *ctx)
 {
 	struct model_header msg;
-	struct query query;
 
 	*reply = (struct model_reply){ 0 };
 	if (length < sizeof(msg))
@@ -120,11 +131,15 @@ size_t shiba_storage_model(const void *request, size_t length, struct model_repl
 		reply->header.result = MODEL_DENIED;
 	else if (msg.cmd == MODEL_OPEN)
 		reply->header.result = absent_file(body, n);
-	else if (msg.cmd == MODEL_SEND) {
-		reply->header.result = decode(body, n, &query);
-		if (reply->header.result == MODEL_OK)
-			reply->header.result = simulate(query, reply, capacity);
-	} else
+	else if (msg.cmd == MODEL_SEND)
+		reply->header.result = transfer(body, n, reply, capacity, read, ctx);
+	else
 		reply->header.result = MODEL_DENIED;
 	return reply->header.size;
+}
+
+size_t shiba_storage_model(const void *request, size_t length, struct model_reply *reply,
+			   unsigned capacity)
+{
+	return shiba_storage_dispatch(request, length, reply, capacity, simulate, &capacity);
 }

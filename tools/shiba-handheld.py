@@ -144,12 +144,12 @@ def verify_stock(audit):
 
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
-                   reconnect=False, ufs_ready=False):
+                   reconnect=False, ufs_ready=False, ufs_geometry=False):
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
     runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
-                                          reconnect=reconnect, ufs_ready=ufs_ready)
+                                          reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -171,12 +171,19 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
         raise ValueError("Unexpected slot confirmation interface")
     for name in ("shiba_tcpm_driver", "dwc3_handoff_set_role", "shiba_tcpc_irq_thread"):
-        if (name in symbols) != (reconnect or ufs_ready):
+        if (name in symbols) != (reconnect or ufs_ready or ufs_geometry):
             raise ValueError("Unexpected USB reconnect driver")
     if ("shiba_ufs_ready_test" in symbols) != ufs_ready or (b"shiba-ufs-ready: begin=" in raw) != ufs_ready:
         raise ValueError("Unexpected UFS readiness diagnostic")
     if ufs_ready:
         offset("shiba_ufs_ready_test")
+    if (("shiba_ufs_geometry_test" in symbols) != ufs_geometry or
+            (b"shiba-ufs-geometry: region0=" in raw) != ufs_geometry):
+        raise ValueError("Unexpected UFS geometry diagnostic")
+    if ufs_geometry:
+        offset("shiba_ufs_geometry_test")
+    if any(name.startswith(("shiba_ufs_rpmb_", "shiba_rpmb_")) for name in symbols):
+        raise ValueError("Unexpected RPMB reader")
     for name in ("trusty_driver_init", "virtio_tipc_driver"):
         if (name in symbols) != (keymint or keymint_test):
             raise ValueError("Unexpected Trusty transport")
@@ -213,22 +220,23 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
 
 
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
-             keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False):
+             keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
+             ufs_geometry=False):
     verify_stock(json.loads(audit.read_bytes()))
-    check_initrd(ramdisk, layout, key, auto_reconnect=auto_reconnect or ufs_ready)
+    check_initrd(ramdisk, layout, key, auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry)
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
-                         ufs_ready=ufs_ready)
+                         ufs_ready=ufs_ready, ufs_geometry=ufs_geometry)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
     trial = "slot-maintenance-1" if maintenance else "handheld-2"
     if reconnect or auto_reconnect:
         trial = "usb-reconnect-2" if auto_reconnect else "usb-reconnect-1"
-    if ufs_ready:
+    if ufs_ready or ufs_geometry:
         # Preserve the exact stage 1 USB task. The UART checker requires both markers.
         trial = "usb-reconnect-2"
-        cmdline += " shiba.ufs_ready=1"
+        cmdline += " shiba.ufs_ready=1" if ufs_ready else " shiba.ufs_geometry=1"
     if keymint or keymint_test:
         trial = "keymint-test-1" if keymint_test else "keymint-info-1"
         cmdline += " kvm-arm.mode=protected"
@@ -255,6 +263,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--ufs-geometry", action="store_true",
+                         help="USB-only v4 cached UFS geometry check with automatic reconnect")
     profile.add_argument("--ufs-ready", action="store_true",
                          help="USB-only v4 no-data UFS readiness test with automatic reconnect")
     profile.add_argument("--auto-reconnect", action="store_true",
@@ -269,12 +279,13 @@ if __name__ == "__main__":
                          help="USB-only v4 profile for disposable KeyMint data")
     args = parser.parse_args()
     if (args.maintenance or args.keymint or args.keymint_test or args.reconnect or
-            args.auto_reconnect or args.ufs_ready) and not args.v4_audit:
+            args.auto_reconnect or args.ufs_ready or args.ufs_geometry) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
     options = dict(maintenance=args.maintenance, keymint=args.keymint,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
-                   auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready) if args.v4_audit else {}
+                   auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
+                   ufs_geometry=args.ufs_geometry) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

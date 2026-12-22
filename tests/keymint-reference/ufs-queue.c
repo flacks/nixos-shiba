@@ -39,6 +39,8 @@ struct ufs_hba {
 #if IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
 	struct Scsi_Host *host;
 	struct scsi_device *ufs_rpmb_wlun;
+#endif
+#if IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ) || IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
 	struct { bool b_advanced_rpmb_en; u8 rpmb_region_size[4]; } dev_info;
 #endif
 #include "queue-fields.h"

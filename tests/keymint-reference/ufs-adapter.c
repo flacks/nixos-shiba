@@ -7,6 +7,7 @@
 typedef atomic_int atomic_t;
 struct mutex { pthread_mutex_t native; };
 #include "shiba-rpmb-read.h"
+#include "adapter-test.h"
 
 #define scsi_cmd_priv(cmd) ((cmd)->lrb)
 #define le16_to_cpu(x) le16toh(x)
@@ -47,6 +48,7 @@ static struct {
 	enum fault fault;
 	unsigned int refs, checks, sends, receives, allocated, freed;
 	bool busy, reset_notice;
+	void (*seal)(void *frames, size_t count);
 } sim;
 
 static struct scsi_device *scsi_device_lookup(struct Scsi_Host *host, int channel,
@@ -146,6 +148,8 @@ static void data_reply(struct request *rq)
 			memset(frame.data, 0x51 + i, sizeof(frame.data));
 		memcpy(&frames[i], &frame, sizeof(frame) - (sim.fault == TAIL));
 	}
+	if (sim.seal)
+		sim.seal(frames, rq->cmd.bytes / sizeof(*frames));
 }
 
 static void complete(struct ufs_hba *hba, struct scsi_cmnd *cmd)
@@ -300,17 +304,11 @@ static void teardown(struct ufs_hba *hba)
 	assert(!pthread_mutex_destroy(&hba->shiba_rpmb.lock));
 }
 
-/* Mirror the external 32,768-block simulator on one synthetic host. Only
- * compare the reference requests and outcomes. No simulated reply enters
- * the Trusty client through this path.
- */
+/* The external mirror and direct packet tests each own one synthetic host. */
 static struct shiba_ufs_rpmb *session;
 
-void check_ufs_query(const struct shiba_rpmb_query *query, const struct rpmb_frame *wire,
-		     size_t bytes, bool miss)
+static void open_session(void)
 {
-	struct shiba_rpmb_reply reply;
-
 	if (!session) {
 		struct ufs_hba *hba = setup(CLEAN);
 
@@ -318,6 +316,52 @@ void check_ufs_query(const struct shiba_rpmb_query *query, const struct rpmb_fra
 		session = shiba_ufs_rpmb_open(hba);
 		assert(!IS_ERR(session));
 	}
+}
+
+int test_ufs_read(void *data, const struct model_query *query, uint8_t *response)
+{
+	const struct adapter_test *test = data;
+	struct shiba_rpmb_query q = {};
+	struct shiba_rpmb_reply reply;
+
+	switch (query->kind) {
+	case RO_COUNTER:
+		assert(!query->first && query->count == 1);
+		q.operation = RPMB_GET_WRITE_COUNTER;
+		break;
+	case RO_DATA:
+		assert(query->first <= UINT16_MAX && (query->count == 1 || query->count == 2));
+		q.operation = RPMB_READ_DATA;
+		q.address = query->first;
+		q.blocks = query->count;
+		break;
+	default:
+		assert(0);
+	}
+	memcpy(q.nonce, query->nonce, sizeof(q.nonce));
+	open_session();
+	sim.seal = test->seal;
+	unsigned int before = sim.sends;
+	bool fail = test->fail_at == before + 1;
+
+	sim.fault = fail ? UNDERFLOW : CLEAN;
+	int bytes = shiba_ufs_rpmb_read(session, &q, &reply);
+	assert(sim.checks == 2 && sim.sends == before + 1 && sim.receives == sim.sends);
+	if (fail) {
+		assert(bytes < 0 && sim.host.hba.shiba_rpmb.closed);
+		return bytes;
+	}
+	assert(bytes == (int)(query->count * sizeof(struct rpmb_frame)));
+	memcpy(response, &reply, bytes);
+	return bytes;
+}
+
+void check_ufs_query(const struct shiba_rpmb_query *query, const struct rpmb_frame *wire,
+		     size_t bytes, bool miss)
+{
+	struct shiba_rpmb_reply reply;
+
+	open_session();
 	unsigned int before = sim.sends;
 	assert(shiba_ufs_rpmb_read(session, query, &reply) == (ssize_t)bytes);
 	assert(sim.checks == 2 && sim.sends == before + 1 && sim.receives == sim.sends);

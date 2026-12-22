@@ -2,16 +2,22 @@
 # Android v4 supplies an external init_boot. Keep the validated first stage
 # with the kernel instead, so this trial needs only a temporary boot.img.
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
-, reconnect ? false, readyTest ? false }:
-assert builtins.length (builtins.filter (x: x) [ maintenance keymint keymintTest reconnect readyTest ]) <= 1;
+, reconnect ? false, readyTest ? false, geometryTest ? false }:
+let
+  usb = reconnect || readyTest || geometryTest;
+  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest ];
+in
+assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 kernel.overrideAttrs (old: {
   pname = if maintenance then "shiba-slot-maintenance"
+    else if geometryTest then "shiba-ufs-geometry"
     else if readyTest then "shiba-ufs-ready"
     else if reconnect then "shiba-usb-reconnect"
     else if keymintTest then "shiba-keymint-test"
     else if keymint then "shiba-keymint-probe" else "shiba-handheld-v4";
   patches = old.patches ++ [ ../patches/shiba-v4-handheld.patch ]
-    ++ (if reconnect || readyTest then [ ../patches/shiba-usb-reconnect.patch ] else [ ])
+    ++ (if usb then [ ../patches/shiba-usb-reconnect.patch ] else [ ])
+    ++ (if geometryTest then [ ../patches/shiba-ufs-geometry.patch ] else [ ])
     ++ (if readyTest then [
       ../patches/shiba-ufs-ready.patch
       ../patches/shiba-ufs-owner.patch
@@ -27,8 +33,8 @@ kernel.overrideAttrs (old: {
     ] else [ ]);
   NIX_NO_SELF_RPATH = "1";
   makeFlags = old.makeFlags ++ [ "CFLAGS_shiba-stock-simplefb.o=-Werror" ]
-    ++ (if reconnect || readyTest then [ "CFLAGS_shiba-tcpm.o=-Werror" ] else [ ])
-    ++ (if readyTest then [ "CFLAGS_ufshcd.o=-Werror" ] else [ ])
+    ++ (if usb then [ "CFLAGS_shiba-tcpm.o=-Werror" ] else [ ])
+    ++ (if readyTest || geometryTest then [ "CFLAGS_ufshcd.o=-Werror" ] else [ ])
     ++ (if maintenance then [ "CFLAGS_sd-shiba-confirm.o=-Werror" ] else [ ]);
   postConfigure = old.postConfigure + ''
     # old.postConfigure has checked the entire original handheld profile.
@@ -38,12 +44,13 @@ kernel.overrideAttrs (old: {
       --set-str CMDLINE rdinit=/init --enable CMDLINE_EXTEND \
       --enable SHIBA_STOCK_SIMPLEFB
     ${if maintenance then "bash scripts/config --enable SHIBA_SLOT_CONFIRM" else ""}
-    ${if reconnect || readyTest then "bash scripts/config --enable TYPEC --enable TYPEC_TCPM --enable TYPEC_TCPCI --enable SHIBA_USB_RECONNECT" else ""}
+    ${if usb then "bash scripts/config --enable TYPEC --enable TYPEC_TCPM --enable TYPEC_TCPCI --enable SHIBA_USB_RECONNECT" else ""}
+    ${if geometryTest then "bash scripts/config --enable SHIBA_UFS_GEOMETRY_TEST" else ""}
     ${if readyTest then "bash scripts/config --enable SHIBA_UFS_READY_TEST" else ""}
     ${if keymint || keymintTest then "bash scripts/config --enable VIRTUALIZATION --enable KVM --enable SHIBA_TRUSTY_TRANSPORT" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if readyTest then "--ufs-ready" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data

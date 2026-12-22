@@ -10,6 +10,49 @@ import tempfile
 import ufs_queue
 
 
+def geometry_outcome(log):
+    """Report cached properties only for a single, unmixed geometry trial."""
+    prefix = b"shiba-ufs-geometry: "
+    trials = set(re.findall(rb"shiba_trial=(\S*)", log))
+    marks = set(re.findall(rb"shiba\.ufs_(\w+)=(\S*)", log))
+    if trials != {b"usb-reconnect-2"} or marks != {(b"geometry", b"1")}:
+        return "inconclusive"
+    if (b"shiba-ufs-ready:" in log or log.count(prefix) != 1 or
+            log.index(b"shiba.ufs_geometry=1") > log.index(prefix)):
+        return "inconclusive"
+    match = re.fullmatch(
+        rb"region0=(0|[1-9]\d{0,2}) advanced=([01]) mcq=([01]) byte_units=([01]) aligned512=([01])",
+        log.partition(prefix)[2].split(b"\n", 1)[0].rstrip(b"\r"))
+    if not match or int(match[1]) > 255:
+        return "inconclusive"
+    units, advanced, mcq, byte_units, aligned = map(int, match.groups())
+    if not 1 <= units <= 128 or advanced or mcq or byte_units or not aligned:
+        return "unsupported cached geometry"
+    return f"legacy region zero, {units * 512} data blocks, single queue, 512-byte alignment allowed"
+
+
+def test_geometry(exe):
+    marker = b"Kernel command line: shiba_trial=usb-reconnect-2 shiba.ufs_geometry=1\r\n"
+    records = subprocess.check_output([exe, "geometry"], timeout=5).splitlines()
+    assert len(records) == 261
+    line = b"[2] " + records[64] + b"\r\n"
+    log = marker + line
+    assert "32768 data blocks" in geometry_outcome(log)
+    for units in range(256):
+        value = geometry_outcome(marker + records[units])
+        if 1 <= units <= 128:
+            assert f"{units * 512} data blocks" in value
+        else:
+            assert value == "unsupported cached geometry"
+    for record in records[256:]:
+        assert geometry_outcome(marker + record) == "unsupported cached geometry"
+    for bad in (line, marker, line + marker, log + line, log[:-3], log.replace(b"=64", b"=256"),
+                log.replace(b"usb-reconnect-2", b"usb-reconnect-1"),
+                log + b"shiba.ufs_ready=1\n", log + b"shiba-ufs-ready: begin=1\n"):
+        assert geometry_outcome(bad) == "inconclusive"
+    print("Shiba cached geometry passed 256 sizes, five queue controls and three exclusions")
+
+
 def outcome(log):
     """Require one controller completion and one matching result per request."""
     prefix = b"shiba-ufs-ready: "
@@ -267,6 +310,11 @@ def main(kernel):
         (tmp / "ready-ops.h").write_text(
             function(core, "static int shiba_ready_execute(")
             + function(core, "static noinline void shiba_ufs_ready_test("))
+        blk = (kernel / "include/linux/blkdev.h").read_text()
+        (tmp / "geometry.h").write_text(
+            function(blk, "static inline unsigned int\nblk_lim_dma_alignment_and_pad(")
+            + function(blk, "static inline bool blk_rq_aligned(")
+            + function(core, "static noinline void shiba_ufs_geometry_test("))
         exe = tmp / "ready"
         subprocess.run([
             "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -275,6 +323,7 @@ def main(kernel):
         ], check=True)
         count, statuses = map(int, subprocess.check_output([exe], timeout=5).split())
         assert count >= 26 and statuses == 128
+        test_geometry(exe)
         test_lengths(exe)
         for mode in range(5, 10):
             log = subprocess.check_output([exe, "1", str(mode)], timeout=5)
@@ -312,12 +361,12 @@ def main(kernel):
 
 
 if __name__ == "__main__":
-    checks = {"--check-log": outcome, "--check-upiu": upiu_outcome,
+    checks = {"--check-geometry": geometry_outcome, "--check-log": outcome, "--check-upiu": upiu_outcome,
               "--check-lengths": length_outcome, "--check-markers": marker_outcome}
     if len(sys.argv) == 2 and sys.argv[1] in checks:
         result = checks[sys.argv[1]](sys.stdin.buffer.read())
         print(result)
-        sys.exit(int(result == "inconclusive"))
+        sys.exit(int(result in ("inconclusive", "unsupported cached geometry")))
     if len(sys.argv) != 2:
         sys.exit("usage: ufs_ready.py linux-shiba-tree | " + " | ".join(checks))
     test_outcome()

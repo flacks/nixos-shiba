@@ -700,8 +700,8 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`064257098e00b86226af36cfc664d9d4d5680015`. Verify the v4, maintenance,
-KeyMint, readiness and reconnect patches separately with
+`e6b13f98e1859150ffd23972d534f6f73a004ecd`. Verify the v4, maintenance,
+KeyMint, UFS and reconnect patches separately with
 
 ```sh
 git -C "$LINUX_SHIBA" diff --full-index 653d64d4830a a3746773507d | cmp - patches/shiba-v4-handheld.patch
@@ -713,6 +713,7 @@ git -C "$LINUX_SHIBA" diff --full-index 8a6cf99aae79 d669020f1945 -- drivers inc
 git -C "$LINUX_SHIBA" diff --full-index 972550cb5b9d f8358128f150 -- drivers | cmp - patches/shiba-ufs-ready.patch
 git -C "$LINUX_SHIBA" diff --full-index 253db8ce1e22 69617bae2f24 -- drivers include/ufs | cmp - patches/shiba-ufs-owner.patch
 git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 256e13c5b974 -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 064257098e00 e6b13f98e185 -- drivers | cmp - patches/shiba-ufs-geometry.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -1143,9 +1144,10 @@ The same `storage.py` command runs a [synthetic proxy](../tools/shiba-storage-mo
 against the pinned AOSP [message builders and response checks](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/tipc_ns.c#67).
 The [adapter](../tests/keymint-reference/readonly.c) checks the field
 offsets, sizes and operation numbers against the pinned headers.
-The proxy has no file or device backend. It returns opaque test patterns.
-The tests stop at the message boundary, before RPMB authentication. They
-use no Pixel data and make no change to the NixOS storage policy.
+The proxy has no file or device backend. Its default mode returns
+opaque test patterns and stops at the message boundary. A separate
+[direct test](#direct-storage-request-test) uses the same decoder to
+drive the simulated UFS queue. Both use synthetic data.
 
 The proxy accepts a counter query and one- or two-block UFS reads.
 The fixed fixture pairs 128 RPMB data blocks into 64 filesystem blocks
@@ -1540,8 +1542,41 @@ startup test mirrors the accepted requests from each 32,768-block
 simulator session on a single adapter. It compares every generated
 request byte, response size and miss decision. Three interrupted
 sessions stop after zero, one and two complete probes. The simulator
-supplies the client replies throughout. Actual DMA, response fields on
-the Pixel and a live Trusty storage connection remain untested.
+supplies the client replies throughout this comparison.
+
+#### Direct storage request test
+
+Set `SHIBA_TRUSTY_STORAGE_HOST` as described above and run
+
+```sh
+SHIBA_TRUSTY_STORAGE_HOST="$host" python3 -B tests/keymint-reference/storage.py "$storage" --kernel "$LINUX_SHIBA"
+```
+
+In this mode the pinned AOSP client receives the actual frames returned
+by the simulated UFS adapter. The decoder passes only the validated read
+operation, start address, frame count and nonce to the adapter. A counter
+query requests one response and carries a block count of zero on the wire.
+Writes, malformed packets and pairs crossing the capacity limit stop
+before dispatch. A callback error or incorrect length produces a generic
+storage error with a cleared payload. The test covers every return value
+from -1 through 1,024 for a 512-byte request.
+
+The simulated device uses a fixed test key to authenticate successful
+responses. After the IPC round trip the test runs the pinned
+`rpmb_check_response()` on the received bytes. An out-of-range address
+failure still follows the separate geometry check. The early file opens
+use the existing missing-file fixture. Key setup and filesystem mounts
+remain modeled.
+
+| Synthetic 32,768-block device | Result |
+| --- | --- |
+| Dedicated TDP deferred | Three size probes registered TP and TDEA. A counter, a pair and a single read then passed on the same adapter. |
+| Dedicated TDP required early | Three size probes passed. The missing persistent file stopped registration. |
+| Underflow on probe 1, 2 or 3 | Each layout stopped on the failed probe and registered no client ports. |
+
+The test never sends packets to the Pixel. Physical DMA, the handset's
+response fields on a capacity miss and a live Trusty storage connection
+remain untested.
 
 #### What a successful completion can establish
 
@@ -1814,6 +1849,38 @@ zero bytes were sent. The actual UFS code was not logged. The
 fixture reproduces this combination of flags with a synthetic nonzero
 code. The reader rejects a startup notice on an OUT for every
 reported transfer length.
+
+#### Cached UFS geometry test
+
+The separate `ufs-geometry-1` USB image reports the UFS driver's cached
+region-zero size and mode during ordinary logical unit discovery. It
+also checks the queue's alignment and padding masks with a representative
+512-byte boundary. It issues no extra SCSI or RPMB commands. The adapter,
+Trusty transport, readiness probe and slot controls are excluded. The
+embedded unlock environment is the automatic USB reconnect profile.
+
+```sh
+geometry=$(nix build --no-link --print-out-paths --impure --expr "$profile.ufsGeometryKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/ufs-geometry-1.img"
+python3 -B tests/handheld-image.py --ufs-geometry "$geometry" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --ufs-geometry --kernel "$geometry" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use the USB boot checks above with `--trial ufs-geometry-1`. The serial
+verifier requires `shiba_trial=usb-reconnect-2` and `shiba.ufs_geometry=1`.
+Check the private capture with
+
+```sh
+python3 -B tests/keymint-reference/ufs_ready.py --check-geometry < "$private_uart"
+```
+
+The checker requires one report with a region size of 1 through 128
+units, legacy RPMB mode, a single hardware queue, lengths in 32-bit
+words and support for 512-byte alignment. Each unit holds 512 data
+blocks. A zero size leaves capacity unknown. These checks establish
+only the cached prerequisites for the reader.
 
 #### No-data readiness test
 

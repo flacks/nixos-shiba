@@ -1,0 +1,46 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index bc7bd762fbd92731622d4fd4a1e27627c0cc2f0d..680344d7a09d3f6d690724f019b93dc0a21a099c 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -41,2 +41,13 @@ config SHIBA_USB_RECONNECT
+ 
++config SHIBA_UFS_GEOMETRY_TEST
++	bool "Shiba cached UFS geometry observation"
++	depends on SHIBA_USB_RECONNECT && SHIBA_UFS_ROOT_WRITE && !MODULES
++	depends on !SHIBA_UFS_READY_TEST && !SHIBA_UFS_TRUSTY_READ && !SHIBA_SLOT_CONFIRM
++	depends on !RPMB && !CHR_DEV_SG && !BLK_DEV_BSG && !SCSI_UFS_BSG
++	help
++	  Report the region zero size, RPMB mode and queue properties
++	  already available during ordinary discovery. Check whether the
++	  queue accepts 512-byte alignment without issuing any commands
++	  or registering a client. Leave disabled on normal boots.
++
+ config SHIBA_PMIC_LDO19_REWRITE
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 990a78562a19687a035f3c777f47dc21e1762380..e1e2b62b2eec36d56742649d457e76d3aa48402b 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -8944,2 +8944,17 @@ static void ufshcd_set_active_icc_lvl(struct ufs_hba *hba)
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_GEOMETRY_TEST)
++/* Sample only cached discovery state while the SCSI reference is held. */
++static noinline void shiba_ufs_geometry_test(struct ufs_hba *hba, struct scsi_device *sdev)
++{
++	if (!shiba_ufs_data_guard_active() || !shiba_ufs_controller_matches(hba->dev) ||
++	    sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
++		return;
++
++	pr_info("shiba-ufs-geometry: region0=%u advanced=%u mcq=%u byte_units=%u aligned512=%u\n",
++		hba->dev_info.rpmb_region_size[0], !!hba->dev_info.b_advanced_rpmb_en,
++		!!hba->mcq_enabled, !!(hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN),
++		blk_rq_aligned(sdev->request_queue, 512, 512));
++}
++#endif
++
+ static inline void ufshcd_blk_pm_runtime_init(struct scsi_device *sdev)
+@@ -9091,2 +9106,5 @@ static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)
+ 	ufshcd_blk_pm_runtime_init(sdev_rpmb);
++#if IS_ENABLED(CONFIG_SHIBA_UFS_GEOMETRY_TEST)
++	shiba_ufs_geometry_test(hba, sdev_rpmb);
++#endif
+ 	scsi_device_put(sdev_rpmb);

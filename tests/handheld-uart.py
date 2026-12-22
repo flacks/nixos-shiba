@@ -64,6 +64,13 @@ class Capture(unittest.TestCase):
         self.check(ready, locked=True, trial="usb-reconnect-2")
         self.check(ready + b"shiba.ufs_ready=0\n", locked=True, trial="ufs-ready-1")
         self.check(regular + b"shiba.ufs_ready=1\n", locked=True, trial="ufs-ready-1")
+        geometry = ready.replace(b"ufs_ready", b"ufs_geometry")
+        self.check(geometry, locked=True, trial="ufs-geometry-1", success=True)
+        self.check(geometry, locked=True, trial="ufs-ready-1")
+        self.check(ready, locked=True, trial="ufs-geometry-1")
+        self.check(geometry, locked=True, trial="usb-reconnect-2")
+        self.check(geometry + b"shiba.ufs_ready=1\n", locked=True, trial="ufs-geometry-1")
+        self.check(regular + b"shiba.ufs_geometry=1\n", locked=True, trial="ufs-geometry-1")
 
     def test_dropbear_client_authentication_fingerprints_are_not_host_keys(self):
         auth = b"Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:" + DIGEST + b" \n"

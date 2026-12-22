@@ -14,9 +14,9 @@ def enabled(raw):
 
 
 def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=False, reconnect=False,
-           ufs_ready=False):
-    if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready)) > 1:
-        raise ValueError("Separate maintenance, USB reconnect, readiness and KeyMint profiles required")
+           ufs_ready=False, ufs_geometry=False):
+    if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready, ufs_geometry)) > 1:
+        raise ValueError("Separate maintenance, USB reconnect, UFS and KeyMint profiles required")
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
     expected = enabled(base)
@@ -34,7 +34,9 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
         expected["CONFIG_SHIBA_SLOT_CONFIRM"] = "y"
     if ufs_ready:
         expected["CONFIG_SHIBA_UFS_READY_TEST"] = "y"
-    if reconnect or ufs_ready:
+    if ufs_geometry:
+        expected["CONFIG_SHIBA_UFS_GEOMETRY_TEST"] = "y"
+    if reconnect or ufs_ready or ufs_geometry:
         for option in ("TYPEC", "TYPEC_TCPM", "TYPEC_TCPCI", "USB_ROLE_SWITCH", "SHIBA_USB_RECONNECT"):
             expected["CONFIG_" + option] = "y"
     if keymint_test:
@@ -60,10 +62,10 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
 
 if __name__ == "__main__":
     if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"], ["--keymint-test"], ["--reconnect"],
-                            ["--ufs-ready"]):
+                            ["--ufs-ready"], ["--ufs-geometry"]):
         raise ValueError("Unexpected profile")
     verify(*(Path(path).read_bytes() for path in sys.argv[1:3]),
            maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"],
            keymint_test=sys.argv[3:] == ["--keymint-test"], reconnect=sys.argv[3:] == ["--reconnect"],
-           ufs_ready=sys.argv[3:] == ["--ufs-ready"])
+           ufs_ready=sys.argv[3:] == ["--ufs-ready"], ufs_geometry=sys.argv[3:] == ["--ufs-geometry"])
     print("PASS embedded initramfs and stock-tree display on the handheld profile")

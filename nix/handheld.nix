@@ -26,6 +26,11 @@ assert lib.assertMsg (builtins.length hashes == 1 && builtins.match "[a-f0-9]{64
 rec {
   initialRamdisk = ramdisk { };
   autoReconnectRamdisk = ramdisk ../profiles/handheld-usb-reconnect.nix;
+  ufsGeometryKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = autoReconnectRamdisk;
+    geometryTest = true;
+  };
   ufsReadyKernel = import ./handheld-v4.nix {
     inherit kernel;
     initialRamdisk = autoReconnectRamdisk;
