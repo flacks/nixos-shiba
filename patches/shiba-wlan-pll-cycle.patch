@@ -1,0 +1,240 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index c9b1cc3b9a85e27abd2d9e94def7b75c8a1e2e2b..cc8de459e35c99adaf99a982498c3e61f4c24987 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -387,6 +387,7 @@ enum shiba_wlan_action {
+ #define SHIBA_PHY_ACTIVE	0x01
+ #define SHIBA_PLL_INIT		BIT(0)
+ #define SHIBA_PLL_LOCK		BIT(2)
++#define SHIBA_PHY_PLL_STATUS	0xa80
+ 
+ struct shiba_pll_sample {
+ 	u32 control;
+@@ -395,10 +396,19 @@ struct shiba_pll_sample {
+ 	u32 source;
+ };
+ 
+-struct shiba_phy_windows {
++struct shiba_phy_io {
+ 	void __iomem *soc;
+ 	void __iomem *udbg;
+ 	void __iomem *phy;
++	struct regmap *map;
++	struct gpio_desc *perst;
++	struct gpio_desc *enable;
++};
++
++struct shiba_phy_pll_trace {
++	u32 before;
++	u32 locked;
++	u32 after;
+ };
+ 
+ struct shiba_phy_state {
+@@ -426,7 +436,7 @@ static int shiba_phy_read_state(void __iomem *phy, struct shiba_phy_state *s)
+ 		return -EIO;
+ 
+ 	/* Bit 0 is the internal lock indication, separate from UDBG's PLL. */
+-	s->pll_status = readl(phy + 0xa80);
++	s->pll_status = readl(phy + SHIBA_PHY_PLL_STATUS);
+ 	if (s->pll_status == ~0U)
+ 		return -EIO;
+ 	return 0;
+@@ -490,15 +500,62 @@ static int shiba_pll_stop(void __iomem *soc, void __iomem *udbg,
+ 	return invalid || retry ? -EAGAIN : 0;
+ }
+ 
+-static int shiba_pll_cycle(void __iomem *soc, void __iomem *udbg,
++/* The caller verified the external PLL and both selectors before this pair. */
++static int shiba_phy_pll_pair(const struct shiba_phy_io *regs,
++			      const struct shiba_pll_sample *expected, u32 *word)
++{
++	struct shiba_pll_sample check;
++	unsigned int active;
++	u32 sample[2];
++	int i, ret;
++
++	for (i = 0; i < 2; i++) {
++		if (i)
++			usleep_range(10, 20);
++		ret = shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT);
++		if (!ret)
++			ret = shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN);
++		if (!ret)
++			ret = regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &active);
++		if (ret)
++			return ret;
++		if (active != SHIBA_PHY_ACTIVE)
++			return -EIO;
++
++		sample[i] = readl(regs->phy + SHIBA_PHY_PLL_STATUS);
++		if (sample[i] == ~0U)
++			return -EIO;
++		ret = shiba_pll_read(regs->soc, regs->udbg, &check);
++		if (ret)
++			return ret;
++		/* Other UDBG status bits can change while the external PLL runs. */
++		if (check.control != expected->control || check.level != expected->level ||
++		    check.source != expected->source ||
++		    ((check.status ^ expected->status) & SHIBA_PLL_LOCK) ||
++		    (!(expected->control & SHIBA_PLL_INIT) && !shiba_pll_idle(&check)))
++			return -EAGAIN;
++	}
++	if (sample[0] != sample[1])
++		return -EAGAIN;
++	*word = sample[0];
++	return 0;
++}
++
++static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 			   const struct shiba_pll_sample *before,
+-			   struct shiba_pll_sample *running)
++			   struct shiba_pll_sample *running, struct shiba_phy_pll_trace *trace)
+ {
++	void __iomem *udbg = regs->udbg;
+ 	u32 control, status = 0;
+ 	int ret, stop;
+ 
+ 	/* Only the measured channel 1 state, with both selectors on the oscillator. */
+-	if (!shiba_pll_idle(before) || readl(udbg) != before->control)
++	if (!shiba_pll_idle(before))
++		return -EBUSY;
++	ret = shiba_phy_pll_pair(regs, before, &trace->before);
++	if (ret)
++		return ret;
++	if (trace->before || readl(udbg) != before->control)
+ 		return -EBUSY;
+ 
+ 	/* Zuma phy_all_pwrdn_clear sets bit 0 and waits 100 us. Bit 1 is clear. */
+@@ -510,14 +567,22 @@ static int shiba_pll_cycle(void __iomem *soc, void __iomem *udbg,
+ 		ret = shiba_pll_wait(udbg, true, &status);
+ 	if (!ret) {
+ 		udelay(10);
+-		ret = shiba_pll_read(soc, udbg, running);
++		ret = shiba_pll_read(regs->soc, udbg, running);
+ 		if (!ret && (running->control != control || !(running->status & SHIBA_PLL_LOCK) ||
+ 			     running->level != before->level || running->source != before->source))
+ 			ret = -EAGAIN;
+ 	}
+ 
++	if (!ret)
++		ret = shiba_phy_pll_pair(regs, running, &trace->locked);
++
+ 	/* Even a failed readback may have started the PLL. */
+-	stop = shiba_pll_stop(soc, udbg, before);
++	stop = shiba_pll_stop(regs->soc, udbg, before);
++	if (!stop && !ret) {
++		ret = shiba_phy_pll_pair(regs, before, &trace->after);
++		if (!ret && trace->after != trace->before)
++			ret = -EAGAIN;
++	}
+ 	if (ret || stop)
+ 		pr_err("PLL error=%d stop=%d gate=%08x lock=%08x repeat=%08x\n",
+ 		       ret, stop, control, status, running->status);
+@@ -549,11 +614,14 @@ static int shiba_phy_restore(struct regmap *map, unsigned int before)
+ 	return val == before ? ret : -EIO;
+ }
+ 
+-static int shiba_phy_observe(struct regmap *map, const struct shiba_phy_windows *regs,
+-			     struct gpio_desc *perst, struct gpio_desc *enable, bool test_pll)
++static int shiba_phy_observe(const struct shiba_phy_io *regs, bool test_pll)
+ {
+ 	struct shiba_pll_sample first = {}, second = {}, running = {};
++	struct gpio_desc *perst = regs->perst, *enable = regs->enable;
++	struct shiba_phy_pll_trace trace = {};
+ 	struct shiba_phy_state state[2] = {};
++	struct regmap *map = regs->map;
++	bool test_state = regs->phy && !test_pll;
+ 	const char *stage = "set";
+ 	unsigned int before, active = 0;
+ 	unsigned int samples = 0;
+@@ -586,7 +654,7 @@ static int shiba_phy_observe(struct regmap *map, const struct shiba_phy_windows
+ 		}
+ 		stage = samples ? "second sample" : "first sample";
+ 		ret = shiba_pll_read(regs->soc, regs->udbg, pll);
+-		if (!ret && regs->phy) {
++		if (!ret && test_state) {
+ 			stage = samples ? "second PHY state" : "first PHY state";
+ 			if (!shiba_pll_idle(pll))
+ 				ret = -EBUSY;
+@@ -603,7 +671,7 @@ static int shiba_phy_observe(struct regmap *map, const struct shiba_phy_windows
+ 		stage = "unstable sample";
+ 		ret = -EAGAIN;
+ 	}
+-	if (!ret && regs->phy) {
++	if (!ret && test_state) {
+ 		stage = "PHY state recheck";
+ 		ret = shiba_pll_read(regs->soc, regs->udbg, &running);
+ 		if (!ret && (!shiba_pll_idle(&running) ||
+@@ -612,11 +680,7 @@ static int shiba_phy_observe(struct regmap *map, const struct shiba_phy_windows
+ 	}
+ 	if (!ret && test_pll) {
+ 		stage = "PLL gate";
+-		ret = shiba_wlan_low(perst, GPIO_LINE_DIRECTION_OUT);
+-		if (!ret)
+-			ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_IN);
+-		if (!ret)
+-			ret = shiba_pll_cycle(regs->soc, regs->udbg, &first, &running);
++		ret = shiba_pll_cycle(regs, &first, &running, &trace);
+ 	}
+ 	restore = shiba_phy_restore(map, before);
+ 	if (restore || ret) {
+@@ -632,9 +696,10 @@ static int shiba_phy_observe(struct regmap *map, const struct shiba_phy_windows
+ 	if (!ret)
+ 		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_IN);
+ 	if (!ret && test_pll)
+-		pr_info("PLL locked, gate=%08x status=%08x level=%08x source=%08x, gate restored\n",
+-			running.control, running.status, running.level, running.source);
+-	if (!ret && regs->phy)
++		pr_info("PLL locked, gate=%08x status=%08x level=%08x source=%08x, gate restored, 0a80=%08x/%08x/%08x\n",
++			running.control, running.status, running.level, running.source,
++			trace.before, trace.locked, trace.after);
++	if (!ret && test_state)
+ 		pr_info("PHY state 000c=%08x 0204=%08x 0208=%08x 0580=%08x 0a80=%08x\n",
+ 			state[0].reg_000c, state[0].reg_0204, state[0].reg_0208,
+ 			state[0].reg_0580, state[0].pll_status);
+@@ -651,8 +716,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	struct shiba_wlan_clocks clocks;
+ 	struct shiba_wlan_elbi elbi;
+ 	struct resource *soc, *udbg, *phy = NULL;
+-	struct shiba_phy_windows regs = {};
+-	struct regmap *map;
++	struct shiba_phy_io regs = { .perst = perst, .enable = enable };
+ 	int ret;
+ 
+ 	/* Recheck the controller after the PERST settling interval. */
+@@ -663,16 +727,16 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	}
+ 	if (elbi.ltssm_enable || elbi.linkdown_reset || elbi.soft_reset != 0xf)
+ 		return -EBUSY;
+-	map = exynos_get_pmu_regmap_by_phandle(port->of_node, "samsung,syscon-phandle");
+-	if (IS_ERR(map))
+-		return PTR_ERR(map);
++	regs.map = exynos_get_pmu_regmap_by_phandle(port->of_node, "samsung,syscon-phandle");
++	if (IS_ERR(regs.map))
++		return PTR_ERR(regs.map);
+ 	soc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "soc");
+ 	udbg = platform_get_resource_byname(pdev, IORESOURCE_MEM, "udbg");
+ 	if (!soc || soc->start != 0x13130000 || resource_size(soc) != 0x5000 ||
+ 	    !udbg || udbg->start != 0x13150000 || resource_size(udbg) != 0xd000)
+ 		return -ENODEV;
+ 
+-	if (action == SHIBA_WLAN_PHY_STATE) {
++	if (action == SHIBA_WLAN_PHY_STATE || action == SHIBA_WLAN_PLL) {
+ 		phy = platform_get_resource_byname(pdev, IORESOURCE_MEM, "phy");
+ 		if (!phy || phy->start != 0x13160000 || resource_size(phy) != 0x3000)
+ 			return -ENODEV;
+@@ -694,11 +758,11 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	if (!regs.udbg)
+ 		goto unmap_soc;
+ 	if (phy) {
+-		regs.phy = ioremap(phy->start, 0xa84);
++		regs.phy = ioremap(phy->start, SHIBA_PHY_PLL_STATUS + sizeof(u32));
+ 		if (!regs.phy)
+ 			goto unmap_udbg;
+ 	}
+-	ret = shiba_phy_observe(map, &regs, perst, enable, action == SHIBA_WLAN_PLL);
++	ret = shiba_phy_observe(&regs, action == SHIBA_WLAN_PLL);
+ 	if (regs.phy)
+ 		iounmap(regs.phy);
+ unmap_udbg:
