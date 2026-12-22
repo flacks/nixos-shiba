@@ -302,7 +302,7 @@ levels. Eight repeat reads of all 27 clock settings and three ELBI
 controls matched. UFS stayed active, the encrypted header digest was
 unchanged and USB passed a 1 MiB echo. No PCI devices appeared.
 
-[pll]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#321
+[pll]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#320
 [level]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4059
 
 ## External PLL lock with the oscillator selected
@@ -350,12 +350,47 @@ settings and three ELBI registers. Isolation, the encrypted header
 digest and USB data transfer checks passed on both boots. The PHY
 input clock and PCIe link still need separate tests.
 
+## Channel 1 PHY readback plan
+
+The external PLL locked while the PHY clock source stayed on TCXO.
+To check the inherited PHY state, start with the four offsets common
+to the [stock register dump][phy-dump] and the channel 1
+[power-down sequence][phy-down]. Offsets are relative to the PHY base
+at `0x13160000`. The values below are **stock driver writes**. The
+Pixel's initial values under NixOS are still unknown.
+
+| PHY offset | Power down | [Clear power-down][phy-clear] |
+| --- | --- | --- |
+| `0x000c` | `0x0a` | `0x00` |
+| `0x0204` | Clear bits 3 and 2, preserve the rest | No write |
+| `0x0208` | `0xff` | `0x00` |
+| `0x0580` | `0x0a` | `0x02` |
+
+These reads are untested on the NixOS boot path. For the first
+test, use the temporary profile's isolation cycle with
+PERST low, WL_REG_ON low and UFS held active. Take two samples after
+verifying isolation bypass. Record the raw words even if they differ
+from both columns. Restore isolation and verify the controller, pins
+and UFS afterward. Leave the PLL, clock selectors and PHY registers
+unchanged.
+
+The [stock setup][pll] writes `3` to `phy + 0x032c` before polling
+the external PLL and selecting it at `soc + 0x4004`. It [writes zero
+after calibration][phy-gate-end]. The [link sequence][phy-link] writes
+zero again before releasing PERST. Both calibration writes carry the
+same comment about clock ungating. The dump skips this offset, so
+neither readback behavior nor the idle value is established.
+
+[phy-dump]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2681
+[phy-down]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#49
+[phy-clear]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#162
+[phy-gate-end]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#537
+[phy-link]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3578
+
 ## Remaining work
 
-1. Check the channel 1 PHY input clock gate at `phy + 0x032c` and
-   the power-down state before trying to switch clock sources. Keep
-   PERST low and the radio disabled. The [stock setup][pll] opens
-   the input gate before selecting the external PLL at `soc + 0x4004`.
+1. Measure the four channel 1 controls above, then check the input
+   clock gate separately before trying to switch clock sources.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
