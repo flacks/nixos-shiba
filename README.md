@@ -61,10 +61,11 @@ local reset controls. On two USB boots the temporary kernel started
 the external PLL, verified lock and restored the original state.
 The oscillator stayed selected and the endpoint stayed in reset.
 On two more boots, three [PHY power controls](docs/wlan-pcie.md#channel-1-phy-power-controls)
-matched the stock values for clearing power-down. Internal PLL lock
-and link training remain unverified.
-The regular development image keeps isolation read-only. Wi-Fi remains
-offline.
+matched the stock values for clearing power-down. With the oscillator
+selected and the external PLL gated, the [internal PHY PLL](docs/wlan-pcie.md#internal-phy-pll-lock)
+reported no lock in four samples across two boots. Link training
+remains untested. The regular development image keeps isolation
+read-only. Wi-Fi remains offline.
 
 ## How it fits together
 

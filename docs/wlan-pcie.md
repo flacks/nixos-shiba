@@ -385,8 +385,7 @@ the channel 1 [power-down sequence][phy-down]. Offsets are relative to
 
 Three words match the values used to clear power-down. Bits 3 and 2 of
 `0x0204` are clear, which is consistent with either state. These reads
-leave the history of calibration and the state of the internal PLL
-unresolved.
+alone cannot establish whether calibration has run.
 
 On each boot, four of 62 pin samples caught PERST driven low. The
 remaining 58 matched its original input state. WL_REG_ON stayed low
@@ -402,6 +401,38 @@ zero again before releasing PERST. Both calibration writes carry the
 same comment about clock ungating. The dump skips this offset, so
 neither readback behavior nor the idle value is established.
 
+## Internal PHY PLL lock
+
+Use the same `shiba-wlan-phy-state` command on a fresh temporary boot.
+Require the final `0a80` field in the PHY state line for this test.
+The snapshot tool also accepts the older four-field reports. The
+driver reads the entire word twice and rejects any change, including
+changes outside the lock bit.
+
+The [stock driver][phy-lock] checks bit 0 at `phy + 0x0a80` after
+selecting the external clock, configuring the PHY and releasing the
+PMA resets. It separately checks clock and data recovery at
+`phy + 0x15c0` bit 4 and offset calibration at `phy + 0x140c` bit 7.
+This test keeps TCXO selected, leaves the PMA resets untouched and
+holds the endpoint in reset. It samples only the first of those three
+status registers. The external PLL has its own lock indication at
+`udbg + 0xc734` bit 2.
+
+Two unattended boots of the same USB image each returned
+`0a80=00000000` in both samples. The internal PLL therefore reported
+no lock in this configuration. The four power controls matched the
+table above on both boots. These values give a baseline for testing
+clock selection and calibration. They do not establish whether the
+internal PLL can lock with the external clock selected.
+
+PERST was driven low in 4 of 62 pin samples on the first boot and
+6 of 62 on the second. The remaining samples matched the original
+inputs. WL_REG_ON stayed low. On both boots, isolation returned to
+its initial state and eight follow-up reads matched all 27 clock
+settings and three ELBI controls. The encrypted header digest and
+36 boot ranges were unchanged. A 1 MiB USB echo passed on each boot.
+
+[phy-lock]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#520
 [phy-dump]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2681
 [phy-down]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#49
 [phy-clear]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#162
@@ -410,11 +441,14 @@ neither readback behavior nor the idle value is established.
 
 ## Remaining work
 
-1. Sample bit 0 of `phy + 0x0a80` before switching clock sources. The
-   [channel 1 calibration code](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#520)
-   checks the PHY PLL there. The external PLL lock at `udbg + 0xc734`
-   is a separate signal. Keep the input gate at `phy + 0x032c` untouched
-   until its access conditions and restoration sequence are understood.
+1. Sample the internal lock before, during and after the tested
+   external PLL cycle with TCXO still selected. This separates the
+   effect of starting the external PLL from changing the PHY source.
+   From the measured `soc + 0x4004` value of `0x07`, the [stock
+   selection sequence][pll] would write `0x03` and then `0x33`.
+   The [power-down path][level] switches a different register at
+   `soc + 0x4000`. Establish how to restore the source and input
+   gate before writing `soc + 0x4004` or `phy + 0x032c`.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
