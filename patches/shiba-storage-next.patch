@@ -1,0 +1,105 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 8d70785ff03a7b74afafe45c2bae23764fc12d5b..1e84ae46b31e5631d452f292267c150f92597d6f 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -98,8 +98,9 @@ config SHIBA_STORAGE_GENERATE_TEST
+ config SHIBA_STORAGE_FOLLOW_TEST
+-	bool "Shiba answer one read after generation admission"
++	bool "Shiba answer two reads after generation admission"
+ 	depends on SHIBA_STORAGE_GENERATE_TEST
+ 	help
+-	  Require generate-read. After admitting the fixed GenerateKey request,
+-	  answer one canonical two-block read from the same Trusty peer. Stop
+-	  at its following request or the five-second follow-up timeout.
++	  Require generate-read-two. After admitting the fixed GenerateKey request,
++	  answer up to two canonical two-block reads from the same Trusty peer.
++	  Stop at any other request or the five-second follow-up timeout.
++	  Report whether the two admitted reads requested the same address.
+ 	  No other storage replies, file I/O or RPMB data writes are enabled.
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 48c44f76a7b057864a140522bd4551cfc7fe2b4a..2c6492c152a1d5e1cc21cfb3c9f6a5c7de83dfcf 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -24,2 +24,5 @@ enum { FIRST_WALK_PAIRS = 8 };
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++enum { FIRST_FOLLOW_LIMIT = 2 };
++#endif
+ static struct {
+@@ -47,3 +50,5 @@ static struct {
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-	bool follow_seen, follow_sent;
++	unsigned int follow_seen, follow_sent;
++	u16 follow_address;
++	bool follow_same;
+ #endif
+@@ -138,6 +143,13 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 	} else if (first.phase == FIRST_FOLLOWUP && first.ready_sent &&
+-		   first.generate_claimed && !first.follow_seen &&
++		   first.generate_claimed && first.follow_seen < FIRST_FOLLOW_LIMIT &&
+ 		   shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL) == SHIBA_PAIR) {
++		u16 address = get_unaligned_be16(hdr->data + SHIBA_STORAGE_HEADER +
++					       SHIBA_STORAGE_TRANSFER + 504);
++
+ 		memcpy(first.request, hdr->data, sizeof(first.request));
+-		first.follow_seen = true;
++		if (first.follow_seen)
++			first.follow_same = first.follow_address == address;
++		else
++			first.follow_address = address;
++		first.follow_seen++;
+ 		first.phase = FIRST_PENDING;
+@@ -458,14 +470,16 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-	mutex_lock(&first_lock);
+-	missing = !ret && first.phase == FIRST_PENDING && first.follow_seen && !first.error;
+-	mutex_unlock(&first_lock);
+-	if (!missing)
+-		goto finish;
+-	/* Only this read follows admission; no path returns to the startup loop. */
+-	ret = first_send(chan, ctx, SHIBA_PAIR, false);
+-	if (ret)
+-		goto finish;
+-	first.follow_sent = true;
+-	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
+-		ret = -ETIMEDOUT;
++	for (unsigned int i = 0; i < FIRST_FOLLOW_LIMIT; i++) {
++		mutex_lock(&first_lock);
++		missing = !ret && first.phase == FIRST_PENDING &&
++			  first.follow_seen == i + 1 && !first.error;
++		mutex_unlock(&first_lock);
++		if (!missing)
++			goto finish;
++		ret = first_send(chan, ctx, SHIBA_PAIR, false);
++		if (ret)
++			goto finish;
++		first.follow_sent++;
++		if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
++			ret = -ETIMEDOUT;
++	}
+ #endif
+@@ -482,2 +496,5 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 	first.chan = NULL;
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++	first.follow_address = 0;
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+@@ -620,3 +637,3 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 	snprintf(result, sizeof(result),
+-		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u ready=%u keymint=%u follow=%u",
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u ready=%u keymint=%u follow=%u follow_same=%u",
+ 		 status, first.queued + first.missing_sent + first.fallback_sent + first.ready_sent + first.follow_sent,
+@@ -626,3 +643,3 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 		 first.command.name ?: "none", first.command.bytes, first.command.flags,
+-		 first.ready_sent, first.generate_claimed, first.follow_sent);
++		 first.ready_sent, first.generate_claimed, first.follow_sent, first.follow_same);
+ #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index 1e1bb9c4261b383c2fa0ebf082fdc799f3fa55e4..2644f2bf7cf59eb71bc8ab3316a3c2c2e24f19e0 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -23,3 +23,3 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-	static const char trigger[] = "generate-read\n";
++	static const char trigger[] = "generate-read-two\n";
+ #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)

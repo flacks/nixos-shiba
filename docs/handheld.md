@@ -732,6 +732,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 32aab3b25e5d 641f6a1f2ccf --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 641f6a1f2ccf 2de9c77f2b05 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-ready.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 2de9c77f2b05 93d1c7524721 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-generate.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 93d1c7524721 34036a9a7aef -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-follow.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 34036a9a7aef b91f533158bd -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-next.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -3120,7 +3121,7 @@ post-unlock retry, so the next generation trial requires a fresh boot.
 
 #### One read after generation admission
 
-The temporary `storage-follow-1` profile uses `storageFollowKernel`,
+The first revision, `storage-follow-1`, used `storageFollowKernel`,
 packer option `--storage-follow`, marker `shiba.storage_follow=1` and
 trigger `generate-read`. It keeps the preceding startup sequence and
 one fixed disposable GenerateKey admission. After admission, it can
@@ -3164,6 +3165,55 @@ boot-component writes. Kernel, service and USB error checks passed,
 including a 1 MiB USB round trip. The request summary stayed unchanged
 after unlock. UART capture ended with zero transmitted bytes and no errors.
 The phone remained in unlocked NixOS.
+
+#### Two reads after generation admission
+
+The current `storageFollowKernel` and `--storage-follow` image use trial
+`storage-follow-2`, marker `shiba.storage_follow=2` and trigger
+`generate-read-two`. The extra patch follows the one-read revision.
+The UART checker recognizes both revisions and requires their matching
+marker values.
+
+This revision answers up to two canonical two-block reads after the
+single fixed GenerateKey admission. It stops at any other request, at
+the request following the second reply, or after the five-second
+follow-up timeout. The initial ready window remains twenty seconds.
+Total replies can reach seventeen. Startup pair statistics still
+exclude these two reads, while `follow=0|1|2` counts their queued replies.
+
+The added `follow_same=0|1` compares the addresses of the two admitted
+reads. A value of one means both addresses matched. Interpret zero
+alongside the reply count, since the second request may never arrive.
+Raw addresses are cleared when the connection closes, and data contents
+are passed only to Trusty. The existing read-only UFS operations, fixed
+GenerateKey packet and disposable client remain in use.
+
+The host fixture now covers 144 channel and storage outcomes. Added
+cases cover repeated addresses and a peer change, short transfer or
+duplicate request during the second read. The same C paths pass address
+and undefined-behavior sanitizers.
+All twelve storage profiles and the existing provider, UART and passphrase
+checks pass the full host suite. The ARM64 driver compile also passed.
+
+The first physical two-read trial reported
+`read-pair replies=13 pairs=4 distinct=4 repeats=0 file=none open=none msgflags=0 missing=2 command=none bytes=0 flags=0 ready=1 keymint=1 follow=2 follow_same=0`.
+Both additional replies completed. Their requested addresses differed.
+Trusty then requested another canonical two-block read, and the proxy
+closed without answering it. The third address was not recorded.
+
+The generation client timed out after twelve seconds without receiving a
+key. Hardware info returned TEE version 3 before the trial and was
+unavailable afterward. The two distinct addresses establish that these
+requests covered different block ranges. They do not identify the
+logical objects being read or how many reads generation requires.
+
+SSH passphrase unlock reached the installed generation on the same boot.
+A hardware-info retry still failed to connect after unlock. Both fresh
+readbacks matched all 36 opening ranges, with unchanged slot flags and
+no boot-component writes. Kernel, service and USB error checks passed,
+including a 1 MiB USB round trip. The request summary stayed unchanged.
+UART capture ended with zero transmitted bytes and no errors. The phone
+remained in unlocked NixOS, ready for a fresh boot of the next control.
 
 #### Trusty log counters
 

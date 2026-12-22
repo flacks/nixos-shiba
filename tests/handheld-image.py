@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as tmp:
         shutil.copyfile(kernel / "Image", altered / "Image")
         if mode in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow"):
             image = (altered / "Image").read_bytes()
-            trigger = (b"generate-read\n\0" if mode == "--storage-follow"
+            trigger = (b"generate-read-two\n\0" if mode == "--storage-follow"
                        else b"ready-generate\n\0" if mode == "--storage-generate"
                        else b"ready-once\n\0" if mode == "--storage-ready"
                        else b"missing-both\n\0" if mode == "--storage-fallback"
@@ -200,7 +200,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit("Unexpected two-block trial marker")
     if v4 and (b"shiba.storage_walk=1" in dest.read_bytes()[:4096]) != (mode == "--storage-walk"):
         sys.exit("Unexpected bounded-read trial marker")
-    if v4 and (b"shiba.storage_follow=1" in dest.read_bytes()[:4096]) != (mode == "--storage-follow"):
+    if v4 and (b"shiba.storage_follow=2" in dest.read_bytes()[:4096]) != (mode == "--storage-follow"):
         raise AssertionError("Unexpected storage-follow marker")
     if v4 and (b"shiba.storage_generate=1" in dest.read_bytes()[:4096]) != (mode == "--storage-generate"):
         raise AssertionError("Unexpected storage-generate marker")
