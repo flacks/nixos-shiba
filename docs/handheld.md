@@ -3812,6 +3812,51 @@ up to two minutes for that phone. Recheck the pairing after changing
 ports or updating firmware. The host still needs the handset to enter
 bootloader fastboot. An ordinary power-on still selects GrapheneOS A.
 
+#### Button-free restart from NixOS
+
+With the paired workstation connected, use `shiba-boot --ready` for a
+read-only check. Run `shiba-boot --restart` to perform one complete cycle.
+Leave USB attached throughout the restart. The command succeeds only
+when it sees a new boot ID over the installed system's pinned SSH link
+with the expected kernel configuration, active watchdog, KeyMint activity
+and encrypted root mounted.
+
+Use the current `--development-root` image for both the running phone and
+the next USB boot. In the same private directory, install the independently
+verified installed-system SSH host entry as `installed-known-hosts` (0400).
+Use the installed pin even when the initrd offers SSH. Add `config_sha256`
+to `binding.json` with the SHA-256 of the kernel derivation's `config`.
+Keep the workstation's USB network configuration active across disconnects.
+An older cold-reboot kernel still needs the Volume Down shortcut for the
+first boot into this profile.
+
+The [kernel change](https://git.4ray.co/jean/linux-shiba/commit/dd16fc3b7ea171f98335bcf95137258293747086)
+uses the existing secure Zuma PMU and Linux syscon reboot-mode driver.
+The bootloader supplies a stock `/pixel-reboot` node. The early Shiba
+device-tree handoff checks its PMU reference and command offset, disables
+that node in memory and supplies only `mode-bootloader` on the PMU child.
+The development image requests `reboot=warm`. No userspace register
+write, Android boot control message or slot switch is involved.
+
+To stop in Fastboot Mode, run `systemctl --reboot-argument=bootloader reboot`
+as root on the qualified Pixel with no host loader waiting. An ordinary
+reboot still follows the selected slot. To load NixOS from Fastboot Mode,
+run plain `shiba-boot` on the paired workstation. If the phone stays in
+fastboot, check the cable and port. If it stops at recovery, use the
+keyboard or verify the new UART key and run `shiba-unlock`. A timeout
+never triggers another restart or another image transfer.
+
+The initial boot into this kernel needed Volume Down. Two subsequent
+`shiba-boot --restart` cycles completed with USB-Cereal attached and
+no manual input. Each UART capture showed one Linux bootloader request,
+the firmware reason `reboot bootloader`, fastboot, one new kernel and
+one switch to the installed root. The installed system answered over
+pinned SSH with distinct boot IDs. From the restart request through the
+independent health report took about 65 seconds in each run. The LUKS
+header, both readbacks of all 36 boot ranges and the slot flags matched
+the baseline. A stayed selected. These tests covered an orderly restart
+with a connected host. Watchdog resets and power-on follow separate paths.
+
 #### Installed root test
 
 With no token, stage 1 offered recovery and left the storage worker idle.
@@ -3848,7 +3893,6 @@ sample has been tested across power-off.
    independent recovery and unattended unlock of the installed root.
    Preserve the recovery passphrase when testing kernel or firmware changes.
 
-The next boot milestones are a clean, hands-free return to fastboot and
-a verified return to Android. Then bring up Wi-Fi, a touch-oriented
-Wayland session, charging and audio. Keep deep sleep experiments on the
-recovery profile until wake is reliable.
+The next boot milestone is a verified return to Android. Then bring up
+Wi-Fi, a touch-oriented Wayland session, charging and audio. Keep deep
+sleep experiments on the recovery profile until wake is reliable.

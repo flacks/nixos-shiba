@@ -68,7 +68,100 @@ def transfer(directory, fd, binding, runner, *, wait=120):
         record.write(b"Fastboot accepted image\n")
 
 
-def launch(directory, check, runner=run, wait=120):
+# Require the installed SSH identity, USB route and live driver binding on
+# both sides of a restart. A connection to the earlier stage 1 is insufficient.
+LIVE = r"""set -eu
+test "$(cat /proc/1/comm)" = systemd
+test "$(systemctl is-system-running)" = running
+test "$(findmnt -nr -o SOURCE,FSTYPE /)" = "/dev/mapper/mobile-root ext4"
+test "$(readlink -f /dev/disk/by-partlabel/nixos-root)" = /dev/sda35
+test -e "/sys/class/block/$(basename "$(readlink -f /dev/mapper/mobile-root)")/slaves/sda35"
+test "$(cat /sys/class/watchdog/watchdog0/state)" = active
+test "$(cat /sys/kernel/reboot/mode)" = warm
+test "$(cat /sys/bus/platform/devices/13200000.ufs/shiba_storage_ready)" = closed
+grep -Fqw 'keymint=1' /sys/bus/platform/devices/13200000.ufs/shiba_storage_first
+test "$(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=')" = shiba.storage_follow=7
+test "$(tr ' ' '\n' </proc/cmdline | grep '^reboot=')" = reboot=warm
+test "$(zcat /proc/config.gz | sha256sum | cut -d' ' -f1)" = @CONFIG@
+base=/sys/firmware/devicetree/base
+pmu=$base/system-controller@15460000
+node=$pmu/reboot-mode
+word() { od -An -tx1 "$1" | tr -d ' \n'; }
+test "$(tr -d '\000' <"$base/pixel-reboot/status")" = disabled
+test "$(tr -d '\000' <"$node/compatible")" = syscon-reboot-mode
+test "$(word "$node/offset")" = 00000810
+test "$(word "$node/mask")" = ffffffff
+test "$(word "$node/mode-bootloader")" = 000000fc
+test "$(readlink -f /sys/bus/platform/drivers/exynos-pmu/15460000.system-controller/of_node)" = "$pmu"
+set -- /sys/bus/platform/drivers/syscon-reboot-mode/*/of_node
+test "$#" = 1 && test "$(readlink -f "$1")" = "$node" || exit 1
+test "$(tr -d '\000\n' </sys/class/reboot-mode/syscon-reboot-mode/reboot_modes)" = bootloader
+boot=$(cat /proc/sys/kernel/random/boot_id)
+"""
+
+
+def installed(directory, binding, runner, *, restart_id=None):
+    port = Path("/sys/bus/usb/devices") / binding["usb_port"]
+    try:
+        if ((port / "serial").read_text().strip() != "shiba-mobile" or
+                (port / "product").read_text().strip() != "google-shiba"):
+            return None
+    except FileNotFoundError:
+        return None
+    route = runner(["ip", "-j", "-4", "route", "get", "172.16.88.2", "from", "172.16.88.1"], timeout=4)
+    if route.returncode:
+        return None
+    routes = json.loads(route.stdout)
+    if len(routes) != 1 or not (port / (port.name + ":1.0") / "net" / routes[0]["dev"]).exists():
+        return None
+    pin = directory / "installed-known-hosts"
+    command = LIVE.replace("@CONFIG@", binding["config_sha256"])
+    if restart_id is None:
+        command += 'printf "%s\\n" "$boot"\n'
+    else:
+        require(re.fullmatch(r"[0-9a-f-]{36}", restart_id), "Invalid boot ID")
+        command += ('test "$boot" = ' + restart_id + '\nsync\n'
+                    'systemctl --no-block --reboot-argument=bootloader reboot\n')
+    result = runner(["ssh", "-F", "/dev/null", "-T", "-b", "172.16.88.1",
+                     "-i", str(Path.home() / ".ssh/id_ed25519"), "-o", "IdentitiesOnly=yes",
+                     "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes",
+                     "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "GlobalKnownHostsFile=/dev/null",
+                     "-o", "UserKnownHostsFile=" + str(pin), "root@172.16.88.2", command], timeout=25)
+    if restart_id is not None:
+        # SSH can drop on shutdown. Never reissue the request. Only a matching
+        # fastboot device can advance this attempt.
+        require(result.returncode in (0, 255), "Installed system refused the restart")
+        return True
+    if result.returncode:
+        return None
+    require(re.fullmatch(rb"[0-9a-f-]{36}\n", result.stdout), "Invalid installed boot ID")
+    return result.stdout.decode().strip()
+
+
+def ready(directory, binding, runner, header):
+    require([x for x in header[44:1580].split(b"\0")[0].split() if x.startswith(b"reboot=")]
+            == [b"reboot=warm"], "A warm reboot image is required")
+    require(re.fullmatch(r"[a-f0-9]{64}", binding["config_sha256"]), "Invalid kernel configuration pin")
+    pin = (directory / "installed-known-hosts").lstat()
+    require(stat.S_ISREG(pin.st_mode) and pin.st_uid == os.getuid()
+            and stat.S_IMODE(pin.st_mode) == 0o400, "Expected private installed SSH pin")
+    old = installed(directory, binding, runner)
+    require(old, "Expected paired, healthy NixOS with the warm bootloader driver")
+    return old
+
+
+def wait_installed(directory, binding, runner, old, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        current = installed(directory, binding, runner)
+        if current and current != old:
+            return
+        require(time.monotonic() < deadline,
+                "New NixOS boot unconfirmed. Check the screen and USB link. No retry sent.")
+        time.sleep(2)
+
+
+def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=False):
     for path, kind, mode in ((directory, stat.S_ISDIR, 0o700),
                              (directory / "binding.json", stat.S_ISREG, 0o400)):
         info = path.lstat()
@@ -85,16 +178,36 @@ def launch(directory, check, runner=run, wait=120):
                 and header.count(b"shiba.storage_follow=") == 1
                 and b"shiba.storage_follow=7" in header[44:1580].split(b"\0")[0].split()
                 and b"kvm-arm.mode=protected" in header, "Expected development root v4 image")
-        if not check:
-            transfer(directory, fd, binding, runner, wait=wait)
+        require(sum((check, restart, preflight)) <= 1, "Choose one action")
+        if check:
+            return
+        if restart or preflight:
+            old = ready(directory, binding, runner, header)
+            if preflight:
+                return
+            print("Image, USB, installed SSH and reboot driver verified. Requesting restart.", flush=True)
+            require(installed(directory, binding, runner, restart_id=old), "USB endpoint changed")
+        transfer(directory, fd, binding, runner, wait=wait)
+        if restart:
+            print("Fastboot accepted the image. Checking for a new installed NixOS boot.", flush=True)
+            wait_installed(directory, binding, runner, old, wait)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="verify the image offline and exit")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--restart", action="store_true", help="restart installed NixOS once and verify its return")
+    action.add_argument("--ready", action="store_true", help="check restart prerequisites without rebooting")
+    action.add_argument("--check", action="store_true", help="verify the image offline and exit")
     args = parser.parse_args()
     try:
-        launch(Path.home() / ".local/share/pixel8-shiba-usb/development-root-1", args.check)
+        launch(Path.home() / ".local/share/pixel8-shiba-usb/development-root-1", args.check,
+               restart=args.restart, preflight=args.ready)
     except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
         sys.exit("shiba-boot failed (" + str(error) + ")")
-    print("Private image verified" if args.check else "Fastboot accepted the USB image. The Pixel is starting NixOS.")
+    if args.restart:
+        print("New installed NixOS boot verified over USB SSH.")
+    elif args.ready:
+        print("Restart prerequisites verified. No restart requested.")
+    else:
+        print("Private image verified" if args.check else "Fastboot accepted the USB image. The Pixel is starting NixOS.")

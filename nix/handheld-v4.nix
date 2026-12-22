@@ -77,7 +77,10 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-storage-crypt.patch
       ../patches/shiba-storage-luks.patch
     ] else [ ])
-    ++ (if developmentRoot then [ ../patches/shiba-development-unlock.patch ] else [ ])
+    ++ (if developmentRoot then [
+      ../patches/shiba-development-unlock.patch
+      ../patches/shiba-bootloader-reboot.patch
+    ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -116,7 +119,7 @@ kernel.overrideAttrs (old: {
     ${if ready then "bash scripts/config --enable SHIBA_STORAGE_READY_TEST" else ""}
     ${if generate then "bash scripts/config --enable SHIBA_STORAGE_GENERATE_TEST" else ""}
     ${if storageFollow then "bash scripts/config --enable SHIBA_STORAGE_FOLLOW_TEST" else ""}
-    ${if developmentRoot then "bash scripts/config --enable SHIBA_DEVELOPMENT_UNLOCK" else ""}
+    ${if developmentRoot then "bash scripts/config --enable SHIBA_DEVELOPMENT_UNLOCK --enable SYSCON_REBOOT_MODE --enable SHIBA_BOOTLOADER_REBOOT" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
     python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}

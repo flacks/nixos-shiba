@@ -217,6 +217,10 @@ with tempfile.TemporaryDirectory() as tmp:
     if v4 and (b"shiba.storage_walk=1" in dest.read_bytes()[:4096]) != (mode == "--storage-walk"):
         sys.exit("Unexpected bounded-read trial marker")
     follow = b"shiba.storage_follow=7" if development else b"shiba.storage_follow=6" if stage else b"shiba.storage_follow=5"
+    if v4:
+        command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
+        if [x for x in command if x.startswith(b"reboot=")] != ([b"reboot=warm"] if development else []):
+            raise AssertionError("Unexpected reboot mode")
     if v4 and (follow in dest.read_bytes()[:4096]) != (mode == "--storage-follow"):
         raise AssertionError("Unexpected storage-follow marker")
     if v4 and (b"shiba.storage_generate=1" in dest.read_bytes()[:4096]) != (mode == "--storage-generate"):

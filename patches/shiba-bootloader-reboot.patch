@@ -1,0 +1,74 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 1e9e649ca0df93a0e8d590a5cc9f88753b6d1bc0..cb357425e1432940894afe60c5b81eadf1f07a5f 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -30,2 +30,12 @@ config SHIBA_USB_HANDOFF
+ 
++config SHIBA_BOOTLOADER_REBOOT
++	bool "Shiba bootloader reboot on the inherited device tree"
++	depends on SHIBA_USB_HANDOFF && SYSCON_REBOOT_MODE=y
++	depends on !NVMEM_REBOOT_MODE
++	help
++	  Translate the stock Shiba reboot command register into a single
++	  bootloader mode on the secure Zuma PMU. Only the explicit bootloader
++	  reboot command selects this destination. Leave disabled for other
++	  device trees and selector tests.
++
+ config SHIBA_USB_RECONNECT
+diff --git a/drivers/soc/samsung/shiba-usb-handoff.c b/drivers/soc/samsung/shiba-usb-handoff.c
+index 84488ae71f04c5678d4e95bda6c3557fe295e2e5..aae68ae1bce224ee2fd83f62fd4c219e95d64a14 100644
+--- a/drivers/soc/samsung/shiba-usb-handoff.c
++++ b/drivers/soc/samsung/shiba-usb-handoff.c
+@@ -334,2 +334,47 @@ static int __init shiba_usb_add(struct device_node *pmu,
+ 
++/*
++ * The v4 bootloader supplies /pixel-reboot, not a syscon-reboot-mode
++ * child. Reuse the PMU regmap registered by exynos-pmu before it populates
++ * its children. Only translate the known command word on this board.
++ */
++static int __init shiba_bootloader_mode(struct device_node *pmu)
++{
++	struct of_changeset *cs = &shiba_usb_changes;
++	struct device_node *stock __free(device_node) = of_find_node_by_path("/pixel-reboot");
++	struct device_node *other __free(device_node) = NULL;
++	struct device_node *mode __free(device_node) = NULL;
++	u32 handle, offset;
++	int ret;
++
++	if (!stock || !of_device_is_available(stock) ||
++	    !of_device_is_compatible(stock, "google,pixel-reboot") ||
++	    of_node_check_flag(stock, OF_POPULATED) ||
++	    of_property_count_u32_elems(stock, "syscon") != 1 ||
++	    of_property_read_u32(stock, "syscon", &handle) ||
++	    handle != pmu->phandle ||
++	    of_property_count_u32_elems(stock, "reboot-cmd-offset") != 1 ||
++	    of_property_read_u32(stock, "reboot-cmd-offset", &offset) ||
++	    offset != 0x810)
++		return -EINVAL;
++
++	other = of_find_compatible_node(NULL, NULL, "syscon-reboot-mode");
++	if (other || of_get_child_count(pmu))
++		return -EEXIST;
++
++	ret = shiba_usb_disable(stock);
++	if (ret)
++		return ret;
++	mode = of_changeset_create_node(cs, pmu, "/system-controller@15460000/reboot-mode");
++	if (!mode)
++		return -ENOMEM;
++	ret = of_changeset_add_prop_string(cs, mode, "compatible", "syscon-reboot-mode");
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, mode, "offset", offset);
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, mode, "mask", U32_MAX);
++	if (!ret)
++		ret = of_changeset_add_prop_u32(cs, mode, "mode-bootloader", 0xfc);
++	return ret;
++}
++
+ static int __init shiba_usb_handoff_init(void)
+@@ -390,2 +435,4 @@ static int __init shiba_usb_handoff_init(void)
+ 		ret = shiba_usb_add(pmu, gic, max_handle + 1);
++	if (!ret && IS_ENABLED(CONFIG_SHIBA_BOOTLOADER_REBOOT))
++		ret = shiba_bootloader_mode(pmu);
+ 	if (ret) {

@@ -19,6 +19,11 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   direct cable and USB-Cereal. The host must restore its RNDIS address.
 - Stage 2 runs systemd with the inherited display, Shoreline backlight,
   USB networking and watchdog handoff.
+- On the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
+  runs one unattended restart from the paired workstation. It requests
+  fastboot over SSH, boots the verified image and checks that the installed
+  NixOS system returns with a new boot ID. Use `shiba-boot --ready` to
+  check the live prerequisites without restarting the phone.
 - A separate [USB diagnostic](docs/handheld.md#hardware-info-probe) reached
   Trusty KeyMint before LUKS unlock and again in the installed system.
   The [two-boot test](docs/handheld.md#disposable-keymint-round-trip-across-boots)

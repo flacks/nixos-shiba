@@ -14,6 +14,7 @@ cd "$(dirname "$0")/.."
 python3 -B tests/handheld-slots.py
 python3 -B tests/handheld-uart.py
 python3 -B tests/handheld-boot.py
+python3 -B tests/handheld-reboot-mode.py "$kernel"
 python3 -B tests/handheld-reconnect.py "$kernel"
 python3 -B tests/handheld-early-usb.py
 "$ruby" tests/handheld-early-usb.rb "$mobile"

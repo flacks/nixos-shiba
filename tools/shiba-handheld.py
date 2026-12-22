@@ -369,6 +369,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         marker = ("storage_follow" if storage_follow else "storage_generate" if storage_generate else "storage_ready" if storage_ready else "storage_fallback" if storage_fallback else "storage_missing" if storage_missing else "storage_open" if storage_open else "storage_walk" if storage_walk else "storage_pair" if storage_pair else "storage_last" if storage_last else "storage_third" if storage_third else "storage_counter" if storage_counter
                   else "storage_first" if storage_first else "storage_probe")
         cmdline += f" kvm-arm.mode=protected shiba.{marker}={7 if development_root else 6 if keymint_stage else 5 if storage_follow else 1}"
+    if development_root:
+        cmdline += " reboot=warm"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:

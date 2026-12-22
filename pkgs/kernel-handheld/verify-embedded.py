@@ -40,6 +40,9 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
         if not storage_follow:
             raise ValueError("Unexpected v4 settings for development root")
         expected["CONFIG_SHIBA_DEVELOPMENT_UNLOCK"] = "y"
+        expected["CONFIG_SHIBA_BOOTLOADER_REBOOT"] = "y"
+        expected["CONFIG_SYSCON_REBOOT_MODE"] = "y"
+        expected["CONFIG_REBOOT_MODE"] = "y"
     if storage_follow:
         expected["CONFIG_SHIBA_STORAGE_FOLLOW_TEST"] = "y"
     if storage_generate or storage_follow:
