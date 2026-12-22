@@ -21,16 +21,20 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   USB networking and watchdog handoff.
 - A separate [USB diagnostic](docs/handheld.md#hardware-info-probe) reached
   Trusty KeyMint before LUKS unlock and again in the installed system.
-  The [disposable key test](docs/handheld.md#disposable-keymint-test)
-  timed out on key generation. Disk unlock still requires the passphrase.
+  The [bounded storage trial](docs/handheld.md#bounded-reads-after-generation-admission)
+  generated a disposable TEE AES-256-GCM key before LUKS unlock after
+  servicing three distinct two-block reads. Encryption, cross-boot key reuse
+  and automatic unlock remain untested on hardware. Disk unlock still
+  requires the passphrase.
 - The read-only RAM profiles remain available for recovery and experiments.
 
-**Slot B is confirmed.** The development handset rebooted from storage
-after a one-time confirmation in a separate USB maintenance kernel. The
-bootloader retained B's successful flag and retry count. GrapheneOS A is
-still marked successful. Returning to A may require manual selection, and
-an Android update can reuse B. Review the
-[slot status and update notes](docs/handheld.md#slot-ownership) before changing images.
+**The development handset currently uses USB boot for NixOS.** A GrapheneOS
+reference boot replaced the NixOS image on B with a partial Android update.
+A remains the confirmed Android slot, and B is marked unbootable. The
+System Updater client is paused on this development device. Keep A selected
+and use the tested NixOS USB image to reach the installed encrypted root.
+Review the [slot status and update notes](docs/handheld.md#slot-ownership)
+before changing images.
 
 ## How it fits together
 

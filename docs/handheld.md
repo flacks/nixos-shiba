@@ -733,6 +733,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 641f6a1f2ccf 2de9c77f2b05 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 2de9c77f2b05 93d1c7524721 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-generate.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 93d1c7524721 34036a9a7aef -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-follow.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 34036a9a7aef b91f533158bd -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-next.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 b91f533158bd a3dd6391eea2 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-sequence.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -748,8 +749,10 @@ the plain `kernel-handheld` output.
 Reuse the Mobile NixOS LUKS provider interface used on OnePlus 8. Shiba needs
 a Pixel-specific key service. The vendor manifests identify Trusty KeyMint
 as the default instance and Citadel as StrongBox. The USB diagnostic reached
-Trusty KeyMint in stage 1. The handheld profile still rejects automatic
-providers.
+Trusty KeyMint in stage 1. The bounded storage trial now verifies one
+disposable AES-256-GCM generation before disk unlock. Hardware encryption,
+cross-boot key reuse and automatic unlock remain untested. The handheld
+profile still rejects automatic providers.
 
 ### Hardware-info probe
 
@@ -878,6 +881,8 @@ timed out at the driver's five-second limit, and another attempt over a
 minute later did the same. Linux still exposed the IPC device and served
 stage 1 over SSH. No KeyMint status code or key blob came back. Neither
 boot produced a sample, so cross-boot recovery remains untested.
+The later [bounded storage trial](#bounded-reads-after-generation-admission)
+completed generation after servicing three additional reads.
 
 #### Host interoperability test
 
@@ -3168,7 +3173,7 @@ The phone remained in unlocked NixOS.
 
 #### Two reads after generation admission
 
-The current `storageFollowKernel` and `--storage-follow` image use trial
+The second revision of `storageFollowKernel` and `--storage-follow` used trial
 `storage-follow-2`, marker `shiba.storage_follow=2` and trigger
 `generate-read-two`. The extra patch follows the one-read revision.
 The UART checker recognizes both revisions and requires their matching
@@ -3214,6 +3219,62 @@ no boot-component writes. Kernel, service and USB error checks passed,
 including a 1 MiB USB round trip. The request summary stayed unchanged.
 UART capture ended with zero transmitted bytes and no errors. The phone
 remained in unlocked NixOS, ready for a fresh boot of the next control.
+
+#### Bounded reads after generation admission
+
+The current `storageFollowKernel` and `--storage-follow` image use trial
+`storage-follow-3`, marker `shiba.storage_follow=3` and trigger
+`generate-read-sequence`. The extra patch extends the preceding limit
+to eight canonical two-block reads after the fixed GenerateKey admission.
+The loop stops at any other request, at the request after the eighth
+reply, or at the five-second follow-up timeout. The initial ready window
+remains twenty seconds.
+
+The summary retains `follow` for queued replies and adds `follow_seen`,
+`follow_distinct` and `follow_repeats`. These three counters describe
+admitted requests, including a request whose transfer or reply failed.
+Their counts cannot exceed eight. Distinct and repeated counts sum to
+the admitted count. Addresses are cleared on closure and never printed.
+Startup counters remain separate, with at most twenty-three total
+storage replies across startup and the generation window.
+
+The client still sends only the fixed disposable GenerateKey request.
+The existing read-only storage exchange and missing-file responses are
+unchanged. This profile adds no file operations, RPMB data writes,
+Begin/Finish or disk enrollment.
+
+The host fixture covers 148 outcomes. It checks the eight-read limit,
+an all-repeated sequence, three-address cycles, failures at the last
+read, and a different command partway through. The actual C paths pass
+address and undefined-behavior sanitizers, and the ARM64 compile passed.
+All twelve storage profiles and the existing provider, UART and passphrase
+checks passed the full host suite. Two packaged images were identical.
+
+The first physical bounded-sequence trial generated a disposable
+TEE AES-256-GCM key before the encrypted disk was unlocked. The client
+validated the reply and authorizations, reported success and discarded
+the opaque key blob in RAM. Its version-tag presence report was
+`os=0 patch=0 vendor=0 boot=1`.
+
+The storage result was
+`follow-timeout replies=14 pairs=4 distinct=4 repeats=0 file=none open=none msgflags=0 missing=2 command=none bytes=0 flags=0 ready=1 keymint=1 follow=3 follow_seen=3 follow_distinct=3 follow_repeats=0`.
+Three additional two-block reads completed at distinct addresses, with
+no repeats. The proxy then reached its five-second follow-up timeout
+without receiving another storage request. GenerateKey had already
+returned successfully. Both the precheck and postcheck returned matching
+TEE version 3 hardware information.
+
+This verifies one live generation request with read-only storage support
+before LUKS unlock. It does not yet verify encryption, decryption,
+cross-boot reuse of a key blob or automatic disk unlock. No backing-file
+operation, RPMB data write or disk enrollment was enabled.
+
+SSH passphrase unlock reached the installed generation on the same boot.
+Both fresh readbacks matched all 36 opening ranges, with unchanged slot
+flags and no boot-component writes. Kernel, service and USB error checks
+passed, including a 1 MiB USB round trip. The storage summary remained
+unchanged after unlock. UART capture ended with zero transmitted bytes
+and no errors. The phone remained in unlocked NixOS.
 
 #### Trusty log counters
 

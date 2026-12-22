@@ -1,0 +1,76 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 1e84ae46b31e5631d452f292267c150f92597d6f..5af7352247e29349bd19db5c2babc4ededff055d 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -98,9 +98,9 @@ config SHIBA_STORAGE_GENERATE_TEST
+ config SHIBA_STORAGE_FOLLOW_TEST
+-	bool "Shiba answer two reads after generation admission"
++	bool "Shiba bounded reads after generation admission"
+ 	depends on SHIBA_STORAGE_GENERATE_TEST
+ 	help
+-	  Require generate-read-two. After admitting the fixed GenerateKey request,
+-	  answer up to two canonical two-block reads from the same Trusty peer.
++	  Require generate-read-sequence. After admitting the fixed GenerateKey
++	  request, answer up to eight canonical two-block reads from the same peer.
+ 	  Stop at any other request or the five-second follow-up timeout.
+-	  Report whether the two admitted reads requested the same address.
++	  Count distinct and repeated addresses among the admitted reads.
+ 	  No other storage replies, file I/O or RPMB data writes are enabled.
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 2c6492c152a1d5e1cc21cfb3c9f6a5c7de83dfcf..14a0675c6984ded9ba3578067d2397bd495eb7b1 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -25,3 +25,3 @@ enum { FIRST_WALK_PAIRS = 8 };
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-enum { FIRST_FOLLOW_LIMIT = 2 };
++enum { FIRST_FOLLOW_LIMIT = 8 };
+ #endif
+@@ -51,4 +51,4 @@ static struct {
+ 	unsigned int follow_seen, follow_sent;
+-	u16 follow_address;
+-	bool follow_same;
++	u16 follow_addresses[FIRST_FOLLOW_LIMIT];
++	unsigned int follow_distinct, follow_repeats;
+ #endif
+@@ -147,9 +147,12 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 					       SHIBA_STORAGE_TRANSFER + 504);
++		bool seen = false;
+ 
+ 		memcpy(first.request, hdr->data, sizeof(first.request));
+-		if (first.follow_seen)
+-			first.follow_same = first.follow_address == address;
++		for (unsigned int i = 0; i < first.follow_seen; i++)
++			seen |= first.follow_addresses[i] == address;
++		if (seen)
++			first.follow_repeats++;
+ 		else
+-			first.follow_address = address;
+-		first.follow_seen++;
++			first.follow_distinct++;
++		first.follow_addresses[first.follow_seen++] = address;
+ 		first.phase = FIRST_PENDING;
+@@ -497,3 +500,3 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-	first.follow_address = 0;
++	memzero_explicit(first.follow_addresses, sizeof(first.follow_addresses));
+ #endif
+@@ -637,3 +640,3 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 	snprintf(result, sizeof(result),
+-		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u ready=%u keymint=%u follow=%u follow_same=%u",
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u ready=%u keymint=%u follow=%u follow_seen=%u follow_distinct=%u follow_repeats=%u",
+ 		 status, first.queued + first.missing_sent + first.fallback_sent + first.ready_sent + first.follow_sent,
+@@ -643,3 +646,4 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 		 first.command.name ?: "none", first.command.bytes, first.command.flags,
+-		 first.ready_sent, first.generate_claimed, first.follow_sent, first.follow_same);
++		 first.ready_sent, first.generate_claimed, first.follow_sent,
++		 first.follow_seen, first.follow_distinct, first.follow_repeats);
+ #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index 2644f2bf7cf59eb71bc8ab3316a3c2c2e24f19e0..0cd08fe64c85b6c590e1b9fc28ed8072eabd47c9 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -23,3 +23,3 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-	static const char trigger[] = "generate-read-two\n";
++	static const char trigger[] = "generate-read-sequence\n";
+ #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)

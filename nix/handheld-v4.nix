@@ -68,7 +68,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-storage-generate.patch
     ] else [ ])
-    ++ (if storageFollow then [ ../patches/shiba-storage-follow.patch ../patches/shiba-storage-next.patch ] else [ ])
+    ++ (if storageFollow then [ ../patches/shiba-storage-follow.patch ../patches/shiba-storage-next.patch ../patches/shiba-storage-sequence.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch

@@ -225,6 +225,17 @@ class Capture(unittest.TestCase):
                     counter.replace(b"storage_follow", b"storage_first"), counter + b"shiba.storage_follow=0\n"):
             self.check(bad, locked=True, trial="storage-follow-2")
 
+    def test_storage_follow_sequence_marker(self):
+        regular = LOCKED.replace(b"handheld-2", b"usb-reconnect-2")
+        counter = regular.replace(b"usb-reconnect-2",
+                                  b"usb-reconnect-2 kvm-arm.mode=protected shiba.storage_follow=3")
+        self.check(counter, locked=True, trial="storage-follow-3", success=True)
+        for trial in ("storage-follow-2", "storage-follow-1", "storage-generate-1", "storage-ready-1", "storage-fallback-1", "storage-missing-1", "storage-open-1", "storage-walk-1", "storage-pair-1", "storage-last-1", "storage-third-1", "storage-counter-1", "storage-first-1", "storage-probe-1", "usb-reconnect-2"):
+            self.check(counter, locked=True, trial=trial)
+        for bad in (regular, counter.replace(b"protected", b"nvhe"), counter + b"shiba.storage_first=1\n",
+                    counter.replace(b"storage_follow", b"storage_first"), counter + b"shiba.storage_follow=0\n"):
+            self.check(bad, locked=True, trial="storage-follow-3")
+
     def test_dropbear_client_authentication_fingerprints_are_not_host_keys(self):
         auth = b"Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:" + DIGEST + b" \n"
         self.check(LOCKED + auth, locked=True, success=True)
