@@ -90,12 +90,14 @@ nix build --max-jobs 0 --builders '@/etc/nix/machines' \
   .#packages.aarch64-linux.kernel-root-mobile
 ```
 
-Host-only checks take a checkout path:
+Run the host checks from the root of this repository. Set `linux_shiba` to
+your local `linux-shiba` checkout on `master`.
 
 ```sh
+linux_shiba=../linux/pixel8-shiba/linux
 python3 -B tests/display-probe-kernel-config.py
-python3 -B tests/hsi2c11-topology.py ../linux/pixel8-shiba/worktrees/shiba-display-handoff-probe
-python3 -B tests/spi20-topology.py ../linux/pixel8-shiba/worktrees/shiba-display-handoff-probe
+python3 -B tests/hsi2c11-topology.py "$linux_shiba"
+python3 -B tests/spi20-topology.py "$linux_shiba"
 ```
 
 Stock boot audit and image reproduction are in
