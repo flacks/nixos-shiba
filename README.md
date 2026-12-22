@@ -49,6 +49,9 @@ reference boot replaced the NixOS image on B with a partial Android update.
 A remains the confirmed Android slot, and B is marked unbootable. The
 System Updater client is paused on this development device. Keep A selected
 and use the tested NixOS USB image to reach the installed encrypted root.
+On the paired workstation, use [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
+for unattended NixOS restarts or [`shiba-boot --from-android`](docs/handheld.md#return-from-grapheneos-a)
+after unlocking the reviewed GrapheneOS build for USB debugging.
 Review the [slot status and update notes](docs/handheld.md#slot-ownership)
 before changing images.
 

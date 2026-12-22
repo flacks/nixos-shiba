@@ -3800,8 +3800,9 @@ python3 -B tools/shiba-handheld.py --development-root --kernel "$kernel" --ramdi
 
 #### Repeat USB boots
 
-`tools/shiba-boot.py` loads one local image when the paired phone is
-in fastboot. It performs no flash, slot selection or restart. Keep
+With no options, `tools/shiba-boot.py` waits for the paired phone in
+fastboot and loads one local image. Only `--restart` and `--from-android`
+request a reboot. None of these commands flash or select a slot. Keep
 `~/.local/share/pixel8-shiba-usb/development-root-1` private (0700).
 It contains the checked `boot.img` and a private `binding.json` (0400
 each). Copy `image` and `bytes` from the packer report, `usb_port` and
@@ -3857,6 +3858,45 @@ header, both readbacks of all 36 boot ranges and the slot flags matched
 the baseline. A stayed selected. These tests covered an orderly restart
 with a connected host. Watchdog resets and power-on follow separate paths.
 
+#### Return from GrapheneOS A
+
+With A selected, a plain `systemctl reboot` on the Pixel starts the
+installed GrapheneOS build. To return to NixOS, unlock Android once
+on the handset, keep USB attached and run `shiba-boot --from-android`
+on the paired workstation. This path needs an already authorized ADB
+connection. For NixOS development cycles, `shiba-boot --restart` skips
+the Android boot and its interactive unlock.
+
+The Android path uses the same warm USB image and installed SSH pin.
+Add an `android` object to the private `binding.json` with four string
+fields from the reviewed GrapheneOS installation.
+
+| Field | Expected value |
+| --- | --- |
+| `build` | `ro.build.version.incremental` |
+| `release` | Android kernel release from `uname -r` |
+| `vbmeta` | `ro.boot.vbmeta.digest` |
+| `updater_sha256` | SHA-256 of the System Updater APK in the signed release |
+
+The host checks the paired USB port and serial, completed Android boot,
+slot A, build identity and [System Updater pause](#system-updater-pause)
+twice before requesting bootloader fastboot over ADB. It checks the APK
+path and digest, the disabled state for user 0, and absence of the client
+process and scheduled jobs. These checks cannot establish whether
+`update_engine` has work in progress. Avoid this route during an update.
+If a check fails, inspect the phone before retrying. The tool never
+changes the updater state. In fastboot it applies the usual USB image
+and slot checks, then waits for the installed NixOS system over SSH.
+
+On the development Pixel, a normal restart from the warm kernel reached
+GrapheneOS A (`2026121001`). After one Android unlock, the return command
+took about 75 seconds to reach the installed NixOS system. UART recorded
+one bootloader request, one new kernel and one switch to the installed
+root. KeyMint unlocked the root without a passphrase. Independent checks
+confirmed a new boot ID, the expected SSH identities, the same LUKS
+header and two matching readbacks of all 36 boot ranges. Both slots
+retained their flags. B remains mixed and marked unbootable.
+
 #### Installed root test
 
 With no token, stage 1 offered recovery and left the storage worker idle.
@@ -3892,7 +3932,9 @@ sample has been tested across power-off.
 4. The [development profile](#development-root-unlock) passed enrollment,
    independent recovery and unattended unlock of the installed root.
    Preserve the recovery passphrase when testing kernel or firmware changes.
+5. [Return from GrapheneOS A](#return-from-grapheneos-a) passed with the
+   same enrolled root and USB development image.
 
-The next boot milestone is a verified return to Android. Then bring up
-Wi-Fi, a touch-oriented Wayland session, charging and audio. Keep deep
-sleep experiments on the recovery profile until wake is reliable.
+The next milestone is Wi-Fi, followed by a touch-oriented Wayland
+session, charging and audio. Keep deep sleep experiments on the
+recovery profile until wake is reliable.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""One-shot loader tests use only a sealed synthetic file and fake fastboot."""
+"""One-shot loader tests use a sealed synthetic file and simulated USB transports."""
 import hashlib
 import json
 import os
@@ -170,4 +170,58 @@ with tempfile.TemporaryDirectory() as private:
         run_case("good", ok=True)
         pin.chmod(0o644)
         run_case("public-pin")
+
+    pin.chmod(0o400)
+    binding["android"] = {"build": "2026121001", "release": "test-kernel",
+                          "vbmeta": "d" * 64, "updater_sha256": "e" * 64}
+    provision(header + b" reboot=warm")
+    report = ["shiba", "_a", "1", "2026121001", "d" * 64, "test-kernel",
+              "package:/system/priv-app/Updater/Updater.apk", "e" * 64,
+              "package:app.seamlessupdate.client", "enabled=3", "no-updater-jobs"]
+
+    def android_runner(argv, **kw):
+        if argv[0] != "adb":
+            return machine(argv, **kw)
+        assert argv[:3] == ["adb", "-s", serial]
+        if argv[3:] == ["get-state"]:
+            answer = b"offline\n" if case == "offline" else b"device\n"
+        elif argv[3:] == ["shell", boot["ANDROID"]]:
+            assert "pm disable" not in argv[4] and "pm enable" not in argv[4]
+            reports.append(True)
+            lines = report.copy()
+            if isinstance(case, int) and len(reports) == 2:
+                lines[case] = "changed"
+            answer = ("\n".join(lines) + "\n").encode()
+            if case == "shell-error":
+                return subprocess.CompletedProcess(argv, 1, answer, b"")
+        else:
+            assert argv[3:] == ["reboot", "bootloader"] and len(reports) == 2
+            requested.append(True)
+            if case == "reboot-error":
+                return subprocess.CompletedProcess(argv, 1, b"", b"")
+            answer = b""
+        return subprocess.CompletedProcess(argv, 0, answer, b"")
+
+    def android_usb(path, *args, **kwargs):
+        if path == Path("/sys/bus/usb/devices/2-2/serial") and not requested:
+            if case == "wrong" or (case == "swapped" and len(reports) == 2):
+                return "3otherpixel"
+            return serial
+        return paired(path, *args, **kwargs)
+
+    scenario = "good"
+    with patch.object(Path, "read_text", android_usb), patch.object(Path, "exists", link):
+        for case in ["offline", "wrong", "swapped", "shell-error", "reboot-error",
+                     *range(len(report)), "pass"]:
+            sent.clear()
+            requested.clear()
+            reports = []
+            try:
+                boot["launch"](root, False, android_runner, wait=0, from_android=True)
+            except ValueError:
+                assert case != "pass" and not sent
+                assert requested == ([True] if case == "reboot-error" else [])
+            else:
+                assert case == "pass" and requested == sent == [True]
+print("ADB return checked pairing, boot evidence and updater state before the single reboot.")
 print("Restart checks passed for cold, conflicting, unavailable, preview, stale and new boots and unsafe pins.")

@@ -138,13 +138,71 @@ def installed(directory, binding, runner, *, restart_id=None):
     return result.stdout.decode().strip()
 
 
-def ready(directory, binding, runner, header):
+# The installed GrapheneOS reference may run the updater against the other
+# slot. Only request a return on the reviewed build with the client paused.
+# This does not establish the internal state of update_engine.
+ANDROID = r"""set -eu
+getprop ro.product.device
+getprop ro.boot.slot_suffix
+getprop sys.boot_completed
+getprop ro.build.version.incremental
+getprop ro.boot.vbmeta.digest
+uname -r
+pkg=app.seamlessupdate.client
+apk=/system/priv-app/Updater/Updater.apk
+pm path --user 0 "$pkg"
+sha256sum "$apk" | cut -d' ' -f1
+pm list packages -s -d --user 0 "$pkg"
+dumpsys package "$pkg" | grep -E '^[[:space:]]*User 0:' | grep -Eo 'enabled=[0-9]+'
+if pidof "$pkg" >/dev/null; then exit 1; fi
+dumpsys jobscheduler | awk '
+    /Job ?Scheduler|Registered .*jobs/ { seen=1 }
+    /JOB #[^ ]+ .*app[.]seamlessupdate[.]client\// { found=1 }
+    END { if (!seen || found) exit 1; print "no-updater-jobs" }'
+"""
+
+
+def android_bootloader(binding, runner):
+    reference = binding["android"]
+    require(re.fullmatch(r"[0-9]{10}", reference["build"])
+            and re.fullmatch(r"[0-9a-f]{64}", reference["vbmeta"])
+            and re.fullmatch(r"[0-9a-f]{64}", reference["updater_sha256"])
+            and re.fullmatch(r"[a-zA-Z0-9._+-]{1,128}", reference["release"]),
+            "Invalid GrapheneOS reference")
+    expected = ["shiba", "_a", "1", reference["build"], reference["vbmeta"], reference["release"],
+                "package:/system/priv-app/Updater/Updater.apk",
+                reference["updater_sha256"],
+                "package:app.seamlessupdate.client", "enabled=3", "no-updater-jobs"]
+    port = Path("/sys/bus/usb/devices") / binding["usb_port"] / "serial"
+    serial = port.read_text().strip()
+    require(re.fullmatch(r"3[A-Za-z0-9]{5,63}", serial)
+            and hashlib.sha256(serial.encode()).hexdigest() == binding["serial_sha256"],
+            "Expected the paired Pixel in Android on its USB port")
+    adb = ["adb", "-s", serial]
+    for _ in range(2):
+        require(port.read_text().strip() == serial, "Pixel USB endpoint changed")
+        state = runner([*adb, "get-state"], timeout=8)
+        require(not state.returncode and state.stdout.strip() == b"device", "Expected authorized USB ADB")
+        result = runner([*adb, "shell", ANDROID], timeout=25)
+        require(not result.returncode and result.stdout.decode().splitlines() == expected,
+                "GrapheneOS A identity or paused System Updater checks failed")
+    require(port.read_text().strip() == serial, "Pixel USB endpoint changed")
+    print("GrapheneOS A and paused System Updater verified. Requesting fastboot.", flush=True)
+    result = runner([*adb, "reboot", "bootloader"], timeout=40)
+    require(result.returncode == 0, "Android restart unconfirmed. Check the phone before retrying.")
+
+
+def return_image(directory, binding, header):
     require([x for x in header[44:1580].split(b"\0")[0].split() if x.startswith(b"reboot=")]
             == [b"reboot=warm"], "A warm reboot image is required")
     require(re.fullmatch(r"[a-f0-9]{64}", binding["config_sha256"]), "Invalid kernel configuration pin")
     pin = (directory / "installed-known-hosts").lstat()
     require(stat.S_ISREG(pin.st_mode) and pin.st_uid == os.getuid()
             and stat.S_IMODE(pin.st_mode) == 0o400, "Expected private installed SSH pin")
+
+
+def ready(directory, binding, runner, header):
+    return_image(directory, binding, header)
     old = installed(directory, binding, runner)
     require(old, "Expected paired, healthy NixOS with the warm bootloader driver")
     return old
@@ -161,7 +219,7 @@ def wait_installed(directory, binding, runner, old, seconds):
         time.sleep(2)
 
 
-def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=False):
+def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=False, from_android=False):
     for path, kind, mode in ((directory, stat.S_ISDIR, 0o700),
                              (directory / "binding.json", stat.S_ISREG, 0o400)):
         info = path.lstat()
@@ -178,17 +236,21 @@ def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=F
                 and header.count(b"shiba.storage_follow=") == 1
                 and b"shiba.storage_follow=7" in header[44:1580].split(b"\0")[0].split()
                 and b"kvm-arm.mode=protected" in header, "Expected development root v4 image")
-        require(sum((check, restart, preflight)) <= 1, "Choose one action")
+        require(sum((check, restart, preflight, from_android)) <= 1, "Choose one action")
         if check:
             return
-        if restart or preflight:
+        if from_android:
+            return_image(directory, binding, header)
+            android_bootloader(binding, runner)
+            old = None
+        elif restart or preflight:
             old = ready(directory, binding, runner, header)
             if preflight:
                 return
             print("Image, USB, installed SSH and reboot driver verified. Requesting restart.", flush=True)
             require(installed(directory, binding, runner, restart_id=old), "USB endpoint changed")
         transfer(directory, fd, binding, runner, wait=wait)
-        if restart:
+        if restart or from_android:
             print("Fastboot accepted the image. Checking for a new installed NixOS boot.", flush=True)
             wait_installed(directory, binding, runner, old, wait)
 
@@ -196,16 +258,18 @@ def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=F
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--from-android", action="store_true",
+                        help="return from the paired GrapheneOS A build over authorized USB ADB")
     action.add_argument("--restart", action="store_true", help="restart installed NixOS once and verify its return")
     action.add_argument("--ready", action="store_true", help="check restart prerequisites without rebooting")
     action.add_argument("--check", action="store_true", help="verify the image offline and exit")
     args = parser.parse_args()
     try:
         launch(Path.home() / ".local/share/pixel8-shiba-usb/development-root-1", args.check,
-               restart=args.restart, preflight=args.ready)
+               restart=args.restart, preflight=args.ready, from_android=args.from_android)
     except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
         sys.exit("shiba-boot failed (" + str(error) + ")")
-    if args.restart:
+    if args.restart or args.from_android:
         print("New installed NixOS boot verified over USB SSH.")
     elif args.ready:
         print("Restart prerequisites verified. No restart requested.")
