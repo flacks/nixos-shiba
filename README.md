@@ -57,8 +57,9 @@ before changing images.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
-local reset controls. On the development kernel, the controller reports
-link training disabled. Wi-Fi connectivity is still pending.
+local reset controls. The development kernel can now assert the
+endpoint reset line and restore its input mode with the radio disabled.
+Wi-Fi connectivity is still pending.
 
 ## How it fits together
 

@@ -24,7 +24,8 @@ tr '\000' '\n' < "$dt/compatible" | grep -Fxq 'google,ZUMA SHIBA' || fail machin
 [ "$(tr -d '\000' < "$port/of_node/wlan/compatible")" = android,bcmdhd_wlan ] || fail endpoint
 if [ "$baseline" = no ]; then
     [ -d /sys/bus/pci/devices ] || fail 'PCI core'
-    result=$(dmesg | sed -n 's/^.*shiba-wlan-pcie: //p')
+    result=$(dmesg | sed -n 's/^.*shiba-wlan-pcie: //p' |
+        sed '/^PERST input-low, output-low, input-low verified$/d')
     case "$result" in
         'channel 1 resources verified, PHY isolation enabled'|\
         'channel 1 resources verified, PHY isolation bypassed') printf '%s\n' "$result" ;;

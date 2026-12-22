@@ -101,14 +101,14 @@ ssh "$pixel" 'cat /sys/kernel/debug/shiba-wlan-clocks'
 
 The root-only file appears after a successful channel 1 snapshot. Each
 read samples six TOP registers through the existing clock driver and
-18 fixed HSI2 registers in the first 16 KiB at `0x13000000`. The port
+21 fixed HSI2 registers in the first 16 KiB at `0x13000000`. The port
 must still be unbound. The reader holds an active runtime PM reference
 on the bound Exynos UFS device without waking it. It refuses contention,
 busy muxes or dividers, and differences between two consecutive samples.
 If a read fails, check UFS activity and device ownership before retrying.
 
-The Pixel returned these values on two unattended USB boots. Each boot
-included 16 spaced reads followed by 16 more alongside a direct read
+The Pixel returned the original 24 values below on two unattended USB
+boots. Each included 16 spaced reads followed by 16 more alongside a direct read
 of the encrypted volume header. All 64 reports matched, and the header
 digest and five pin readings stayed unchanged.
 
@@ -131,6 +131,14 @@ or confirmation that the controller has left reset. The synchronizer
 gates are shared HSI2 clocks. They do not expose the local PCIe reset
 bits or drive the endpoint's PERST pin.
 
+The PERST test kernel also checks three additional HSI2 fields before
+accessing ELBI. The [channel 1 gate list][gates] includes a separate
+APB clock for the PHY debug interface. On the Pixel, `udbg_apb`
+(`0x2098`) read `00200000`. Both `qch_dbg` (`0x3068`) and `qch_udbg`
+(`0x3074`) read `00000002`. These are CMU controls. The external PLL
+lock status lives in a different block behind the PHY interface.
+
+[gates]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/zuma/cmucal-vclk.c#2620
 [parents]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/zuma/cmucal-node.c#385
 [fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/zuma/cmucal-sfr.c#6273
 [gate]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/ra.c#438
@@ -150,7 +158,7 @@ The following separate request reads the controller on demand.
 ssh "$pixel" 'cat /sys/kernel/debug/shiba-wlan-elbi'
 ```
 
-The reader requires an unbound channel 1, active UFS and the exact 24
+The reader requires an unbound channel 1, active UFS and the exact 27
 clock values above. It checks the platform resources and PMU isolation
 before mapping ELBI. A nonzero link training control stops the read
 before either reset control. The kernel requires two matching samples
@@ -186,6 +194,51 @@ stage than the inherited state measured here.
 [dbi]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1559
 [elbi]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#44
 [pulse]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#343
+
+## Endpoint reset with the radio disabled
+
+On the inherited device tree, the controller's `gpios` property names
+GPH3-0 (PERST). Both `pcie,wlan-gpio` and `wlan/wl_reg_on` name
+GPH3-4. All three specifiers carry flag 1. The [stock driver][perst]
+requests PERST as a low output. The development test uses raw physical
+levels so polarity conversion cannot turn an assertion into a release.
+
+Both lines start as low inputs. To distinguish a low input from an
+asserted output, the Samsung GPIO driver reads the mux through its
+existing pin configuration callback. GPIO registration queries the
+direction of each line, so the development build enables this callback
+only on Shiba's six-pin GPH3 bank. Other mux functions return an error.
+
+The following optional command **drives PERST low for about 100 ms**. Run
+it only after checking the unclaimed pins and the reports above.
+Booting or reading either report leaves the pins alone.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-perst'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+One request is available per boot, including a failed attempt. The
+kernel requires the measured clocks and ELBI controls, PHY isolation,
+matching GPIO assignments and two low inputs. It claims both lines,
+leaves WL_REG_ON as an input and checks PERST as a low output before
+and after the hold. Even if setting the output fails, the test attempts
+to restore input mode before releasing the lines. The success message
+is `PERST input-low, output-low, input-low verified`.
+
+On two unattended USB boots, an independent poll of the pinctrl
+`pins` file captured 62 snapshots per run. The first run showed four
+consecutive output-low samples and the second showed five. All other
+PERST samples were input-low. The sampled CLKREQ, WL_REG_ON and
+WL_DEV_WAKE configurations stayed unchanged. This measures GPIO
+registers, so it cannot exclude brief electrical glitches between reads.
+
+All five pins were unclaimed afterward. On each boot, eight further
+clock and ELBI reports matched the baseline, UFS remained active and
+a 1 MiB USB echo passed. The PHY remained isolated throughout the
+checks. No PLL lock or radio startup was tested.
+
+[perst]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2353
 
 ## Remaining work
 

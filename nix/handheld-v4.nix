@@ -83,6 +83,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-pcie-snapshot.patch
       ../patches/shiba-wlan-clocks.patch
       ../patches/shiba-wlan-elbi.patch
+      ../patches/shiba-wlan-perst.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
@@ -95,6 +96,7 @@ kernel.overrideAttrs (old: {
     ++ (if developmentRoot then [
       "CFLAGS_shiba-wlan-pcie-snapshot.o=-Werror"
       "CFLAGS_clk-shiba-peric1.o=-Werror"
+      "CFLAGS_pinctrl-samsung.o=-Werror"
     ] else [ ])
     ++ (if usb then [ "CFLAGS_shiba-tcpm.o=-Werror" ] else [ ])
     ++ (if readyTest || geometryTest || reader then [ "CFLAGS_ufshcd.o=-Werror" ] else [ ])

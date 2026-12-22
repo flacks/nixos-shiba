@@ -220,6 +220,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     if (("shiba_wlan_init" in symbols) != development_root or
             ("shiba_wlan_clocks_show" in symbols) != development_root or
             ("shiba_wlan_elbi_show" in symbols) != development_root or
+            ("shiba_wlan_perst_set" in symbols) != development_root or
+            (b"shiba-wlan-perst\0" in raw) != development_root or
             (b"shiba-wlan-clocks\0" in raw) != development_root or
             (b"shiba-wlan-elbi\0" in raw) != development_root or
             (b"shiba-wlan-pcie: channel 1 resources verified" in raw) != development_root):
@@ -228,6 +230,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         offset("shiba_wlan_init")
         offset("shiba_wlan_clocks_show")
         offset("shiba_wlan_elbi_show")
+        offset("shiba_wlan_perst_set")
     for name in ("shiba_tcpm_driver", "dwc3_handoff_set_role", "shiba_tcpc_irq_thread"):
         if (name in symbols) != (reconnect or ufs_ready or ufs_geometry or storage_probe or reader):
             raise ValueError("Unexpected USB reconnect driver")

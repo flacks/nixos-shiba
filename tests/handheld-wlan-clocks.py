@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the development WLAN clock and ELBI captures against fake PM and MMIO."""
+"""Run the development WLAN clock, ELBI and PERST checks against fake PM, MMIO and GPIOs."""
 from pathlib import Path
 import re
 import subprocess
@@ -17,6 +17,7 @@ assert re.findall(r"readl\(cmu->top \+ (0x[0-9a-f]+)\)", helper) == [
     "0x10b0", "0x18a8", "0x20d8", "0x10b4", "0x18ac", "0x20dc"]
 assert 'debugfs_create_file("shiba-wlan-clocks", 0400,' in source
 assert 'debugfs_create_file("shiba-wlan-elbi", 0400,' in source
+assert 'debugfs_create_file("shiba-wlan-perst", 0200,' in source
 assert "writel" not in helper + source
 
 types = r"""
@@ -33,7 +34,7 @@ typedef uint32_t u32;
 """
 model = r"""
 struct driver { const char *name; } host = {"exynos-ufshc"}, other = {"other"};
-struct device_node { int dummy; } node;
+struct device_node { u32 phandle; } node, bank = {91}, wlan;
 struct device { struct driver *driver; int locked; struct device_node *of_node; } ufs;
 struct platform_device { struct device dev; } pci = { .dev.of_node = &node };
 #define to_platform_device(d) ((struct platform_device *)(d))
@@ -45,6 +46,9 @@ enum fault {
     NORMAL, CLAIM, MAP, TOP_ERR, TOP_BUSY, LOCAL_BUSY, TOP_DIFF, LOCAL_DIFF,
     PORT_CLOCK, PHY_CLOCK, HANDLES, DOMAIN, BAD_PMU, BYPASS, NO_ELBI,
     ELBI_CLAIM, ELBI_MAP, LIVE, BAD_SEL, BAD_SOFT, RESET_DIFF, PMU_DIFF, CLOCK_DIFF,
+    PIN_BANK, PIN_NR, PIN_FLAGS, ALIAS, WRONG_RESET, PERST_BUSY, ENABLE_BUSY,
+    EARLY_HIGH, EARLY_OUTPUT, EN_HIGH, OUT_FAIL, READ_FAIL, BAD_DIR, LATE_HIGH,
+    LATE_ENABLE, RESTORE_FAIL, INPUT_HIGH,
 };
 static enum fault fault;
 static int active, refs, claimed, mapped, passes, reads, checks, reserved, attached, controls;
@@ -52,6 +56,7 @@ static unsigned char mem[0x4000], regs[0x2000];
 static int changed = -1;
 static bool shiba_cell(struct device_node *np, const char *key, u32 want)
 {
+    if (np == &bank) return !strcmp(key, "#gpio-cells") && want == 2;
     assert(np == &node && !want);
     if (!strcmp(key, "pcie-clk-num")) return fault != PORT_CLOCK;
     assert(!strcmp(key, "phy-clk-num"));
@@ -59,7 +64,9 @@ static bool shiba_cell(struct device_node *np, const char *key, u32 want)
 }
 static bool of_property_present(struct device_node *np, const char *key)
 {
+    if (np == &bank) return !strcmp(key, "gpio-controller");
     assert(np == &node);
+    if (!strcmp(key, "pcie,wlan-gpios")) return fault == ALIAS;
     if (!strcmp(key, "clocks")) return fault == HANDLES;
     assert(!strcmp(key, "power-domains"));
     return fault == DOMAIN;
@@ -67,7 +74,7 @@ static bool of_property_present(struct device_node *np, const char *key)
 static int shiba_wlan_check(struct platform_device *p, unsigned *val)
 {
     assert(p == &pci && pci.dev.locked && ufs.locked && refs && !reserved && !attached);
-    assert(mapped && claimed && reads == 36);
+    assert(mapped && claimed && reads == 42);
     checks++;
     *val = fault == BYPASS || (fault == PMU_DIFF && checks == 2);
     return fault == BAD_PMU ? -EIO : 0;
@@ -167,23 +174,116 @@ static u32 readl(void *p)
         assert(p == regs + local[controls % 3]);
         controls++;
         if (controls % 3 == 1) return fault == LIVE;
-        if (controls % 3 == 2) return fault == BAD_SEL ? ~0U : 2;
+        if (controls % 3 == 2) return fault == BAD_SEL ? ~0U : fault == WRONG_RESET ? 2 : 0;
         if (fault == BAD_SOFT) return ~0U;
         return fault == RESET_DIFF && controls == 6 ? 13 : 15;
     }
-    const unsigned offsets[18] = {
+    const unsigned offsets[21] = {
         0x610, 0x620, 0x1800, 0x201c, 0x2020, 0x2088, 0x208c, 0x2090,
         0x2094, 0x209c, 0x20d4, 0x20d8, 0x20dc, 0x3000, 0x3058,
-        0x3060, 0x306c, 0x3070,
+        0x3060, 0x306c, 0x3070, 0x2098, 0x3068, 0x3074,
     };
-    unsigned offset = offsets[reads % 18];
-    assert(mapped && refs && reads / 18 + 1 == passes && p == mem + offset);
+    unsigned offset = offsets[reads % 21];
+    assert(mapped && refs && reads / 21 + 1 == passes && p == mem + offset);
     reads++;
     if (fault == LOCAL_BUSY && offset == 0x620)
         return BIT(16);
     u32 value = offset < 0x1800 ? 0x10 : offset == 0x1800 ? 1 : offset < 0x3000 ? BIT(21) : 2;
-    return value ^ (changed == 6 + (reads - 1) % 18 || (fault == LOCAL_DIFF && reads == 36)
-                    || (fault == CLOCK_DIFF && reads == 54));
+    return value ^ (changed == 6 + (reads - 1) % 21 || (fault == LOCAL_DIFF && reads == 42)
+                    || (fault == CLOCK_DIFF && reads == 63));
+}
+"""
+pins = r"""
+#define __free(x)
+#define IS_ERR(d) ((d) == NULL)
+#define PTR_ERR(d) (-EBUSY)
+#define pr_err(...) ((void)0)
+#define GPIO_LINE_DIRECTION_IN 1
+#define GPIO_LINE_DIRECTION_OUT 0
+#define GPIOD_ASIS 0
+struct gpio_desc { int taken; } reset, enable;
+static int output, restored, slept, gets;
+static struct device_node *of_find_node_by_path(const char *path)
+{
+    assert(!strcmp(path, "/pinctrl@13040000/gph3"));
+    return &bank;
+}
+static struct device_node *of_get_child_by_name(struct device_node *np, const char *name)
+{
+    assert(np == &node && !strcmp(name, "wlan"));
+    return &wlan;
+}
+static int of_property_count_u32_elems(struct device_node *np, const char *key)
+{
+    assert(np == &node || np == &wlan);
+    assert(key);
+    return 3;
+}
+static int of_property_read_u32_array(struct device_node *np, const char *key, u32 *v, int n)
+{
+    assert(n == 3);
+    assert((np == &node && (!strcmp(key, "gpios") || !strcmp(key, "pcie,wlan-gpio"))) ||
+           (np == &wlan && !strcmp(key, "wl_reg_on")));
+    v[0] = bank.phandle + (fault == PIN_BANK && np == &wlan);
+    v[1] = !strcmp(key, "gpios") ? (fault == PIN_NR) : 4;
+    v[2] = fault != PIN_FLAGS;
+    return 0;
+}
+static struct gpio_desc *gpiod_get(struct device *dev, const char *id, int flags)
+{
+    assert(dev == &pci.dev && pci.dev.locked && ufs.locked && refs);
+    assert(!mapped && !attached && checks == 2 && passes == 3 && controls == 6);
+    assert(flags == GPIOD_ASIS);
+    gets++;
+    if (id) {
+        assert(!strcmp(id, "pcie,wlan") && !enable.taken);
+        if (fault == ENABLE_BUSY) return NULL;
+        enable.taken = 1;
+        return &enable;
+    }
+    assert(enable.taken && !reset.taken);
+    if (fault == PERST_BUSY) return NULL;
+    reset.taken = 1;
+    return &reset;
+}
+static void gpiod_put(struct gpio_desc *d)
+{
+    assert(d->taken && (d == &reset || !reset.taken));
+    d->taken = 0;
+}
+static int gpiod_get_direction(struct gpio_desc *d)
+{
+    assert(d->taken);
+    if (d == &enable) return 1;
+    if (fault == EARLY_OUTPUT) return 0;
+    if (output && !restored) return fault == BAD_DIR;
+    return 1;
+}
+static int gpiod_get_raw_value_cansleep(struct gpio_desc *d)
+{
+    assert(d->taken);
+    if (d == &enable) return fault == EN_HIGH || (slept && fault == LATE_ENABLE);
+    if (!output) return fault == EARLY_HIGH;
+    if (restored) return fault == INPUT_HIGH;
+    if (fault == READ_FAIL) return -EIO;
+    return slept && fault == LATE_HIGH;
+}
+static int gpiod_direction_output_raw(struct gpio_desc *d, int level)
+{
+    assert(d == &reset && reset.taken && enable.taken && !output && level == 0);
+    output++;
+    return fault == OUT_FAIL ? -EIO : 0;
+}
+static void msleep(int delay)
+{
+    assert(delay == 100 && output && !restored && !slept);
+    slept++;
+}
+static int gpiod_direction_input(struct gpio_desc *d)
+{
+    assert(d == &reset && reset.taken && output && !restored);
+    restored++;
+    return fault == RESTORE_FAIL ? -EIO : 0;
 }
 """
 cases = r"""
@@ -193,7 +293,7 @@ static void test(enum fault mode, int error, int expected)
     struct shiba_wlan_clocks s;
     fault = mode;
     passes = reads = 0;
-    assert(shiba_wlan_capture(&pci.dev, &ufs, &s, NULL) == error);
+    assert(shiba_wlan_capture(&pci.dev, &ufs, &s, NULL, false) == error);
     assert(!checks && !reserved && !attached && !controls);
     assert(pci.dev.locked == plock && ufs.locked == ulock);
     assert(!refs && !mapped && !claimed && reads == expected);
@@ -206,14 +306,25 @@ static void test_elbi(enum fault mode, int error, int expected)
     struct shiba_wlan_elbi result;
     fault = mode;
     checks = controls = reads = passes = 0;
-    assert(shiba_wlan_capture(&pci.dev, &ufs, &s, &result) == error);
+    assert(shiba_wlan_capture(&pci.dev, &ufs, &s, &result, false) == error);
     assert(!refs && !mapped && !claimed && !reserved && !attached);
     assert(!pci.dev.locked && !ufs.locked && controls == expected);
     if (changed >= 0) assert(!checks);
     if (!error) {
-        assert(checks == 2 && passes == 3 && reads == 54);
-        assert(!result.ltssm_enable && result.linkdown_reset == 2 && result.soft_reset == 15);
+        assert(checks == 2 && passes == 3 && reads == 63);
+        assert(!result.ltssm_enable && !result.linkdown_reset && result.soft_reset == 15);
     }
+}
+static void test_perst(enum fault mode, int error, int count, int drives, int holds)
+{
+    struct shiba_wlan_clocks s;
+    struct shiba_wlan_elbi result;
+    fault = mode;
+    checks = controls = reads = passes = gets = output = slept = restored = 0;
+    assert(shiba_wlan_capture(&pci.dev, &ufs, &s, &result, true) == error);
+    assert(!pci.dev.locked && !ufs.locked && !refs && !mapped && !reserved);
+    assert(!reset.taken && !enable.taken && gets == count);
+    assert(output == drives && restored == drives && slept == holds);
 }
 int main(void)
 {
@@ -240,14 +351,14 @@ int main(void)
     test(MAP, -ENOMEM, 0);
     test(TOP_ERR, -ENODEV, 0);
     test(TOP_BUSY, -EAGAIN, 0);
-    test(LOCAL_BUSY, -EAGAIN, 18);
-    test(TOP_DIFF, -EAGAIN, 36);
-    test(LOCAL_DIFF, -EAGAIN, 36);
-    test(NORMAL, 0, 36);
+    test(LOCAL_BUSY, -EAGAIN, 21);
+    test(TOP_DIFF, -EAGAIN, 42);
+    test(LOCAL_DIFF, -EAGAIN, 42);
+    test(NORMAL, 0, 42);
     active = 0;
     test_elbi(NORMAL, -EAGAIN, 0);
     active = 1;
-    for (changed = 0; changed < 24; changed++) test_elbi(NORMAL, -EAGAIN, 0);
+    for (changed = 0; changed < 27; changed++) test_elbi(NORMAL, -EAGAIN, 0);
     changed = -1;
     test_elbi(PORT_CLOCK, -ENODEV, 0);
     test_elbi(PHY_CLOCK, -ENODEV, 0);
@@ -265,11 +376,74 @@ int main(void)
     test_elbi(PMU_DIFF, -EAGAIN, 6);
     test_elbi(CLOCK_DIFF, -EAGAIN, 6);
     test_elbi(NORMAL, 0, 6);
+    assert(!gets);
+    for (changed = 0; changed < 27; changed++) test_perst(NORMAL, -EAGAIN, 0, 0, 0);
+    changed = -1;
+    test_perst(BYPASS, -EBUSY, 0, 0, 0);
+    test_perst(LIVE, -EBUSY, 0, 0, 0);
+    test_perst(CLOCK_DIFF, -EAGAIN, 0, 0, 0);
+    test_perst(PMU_DIFF, -EAGAIN, 0, 0, 0);
+    test_perst(WRONG_RESET, -ENODEV, 0, 0, 0);
+    test_perst(PIN_BANK, -ENODEV, 0, 0, 0);
+    test_perst(PIN_NR, -ENODEV, 0, 0, 0);
+    test_perst(PIN_FLAGS, -ENODEV, 0, 0, 0);
+    test_perst(ALIAS, -ENODEV, 0, 0, 0);
+    test_perst(ENABLE_BUSY, -EBUSY, 1, 0, 0);
+    test_perst(PERST_BUSY, -EBUSY, 2, 0, 0);
+    test_perst(EARLY_OUTPUT, -EBUSY, 2, 0, 0);
+    test_perst(EARLY_HIGH, -EBUSY, 2, 0, 0);
+    test_perst(EN_HIGH, -EBUSY, 2, 0, 0);
+    test_perst(OUT_FAIL, -EIO, 2, 1, 0);
+    test_perst(BAD_DIR, -EBUSY, 2, 1, 0);
+    test_perst(READ_FAIL, -EIO, 2, 1, 0);
+    test_perst(LATE_HIGH, -EBUSY, 2, 1, 1);
+    test_perst(LATE_ENABLE, -EBUSY, 2, 1, 1);
+    test_perst(RESTORE_FAIL, -EIO, 2, 1, 1);
+    test_perst(INPUT_HIGH, -EBUSY, 2, 1, 1);
+    test_perst(NORMAL, 0, 2, 1, 1);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "clocks"
     subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", "-x", "c", "-", "-o", exe],
-                   input=types + top + model + body + cases, text=True, check=True)
+                   input=types + top + model + pins + body + cases, text=True, check=True)
     subprocess.run([exe], check=True)
-print("WLAN clock and ELBI reads passed ownership, PM, 24 clock changes, isolation and stability tests.")
+print("WLAN clock and ELBI reads passed ownership, PM, 27 clock changes, isolation and PERST rollback tests.")
+
+setter = source[source.index("static int shiba_wlan_perst_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE")]
+once = r"""
+#include <stdatomic.h>
+typedef uint64_t u64;
+typedef atomic_int atomic_t;
+#define ATOMIC_INIT(x) (x)
+#define atomic_xchg atomic_exchange
+#define pr_info(...) (successes++)
+static int calls, successes;
+struct shiba_wlan_clocks { u32 dummy; };
+struct shiba_wlan_elbi { u32 dummy; };
+static int shiba_wlan_sample(struct shiba_wlan_clocks *c, struct shiba_wlan_elbi *e, bool test)
+{
+    assert(c && e && test && !calls);
+    calls++;
+    return RESULT;
+}
+"""
+trigger = r"""
+int main(void)
+{
+    assert(shiba_wlan_perst_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_perst_set(NULL, 2) == -EINVAL);
+    assert(!calls);
+    assert(shiba_wlan_perst_set(NULL, 1) == RESULT);
+    assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
+    assert(calls == 1 && successes == (RESULT == 0));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / "trigger"
+    for result in ("0", "-EBUSY"):
+        subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
+                        f"-DRESULT={result}"], input=types + once + setter + trigger,
+                       text=True, check=True)
+        subprocess.run([exe], check=True)
+print("PERST test accepts one request and never retries after an error.")
