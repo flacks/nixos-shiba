@@ -86,11 +86,60 @@ All five pin readings matched the baseline. The slot flags, LUKS
 header digest and both readbacks of all 36 boot ranges matched as
 well. USB SSH passed a 1 MiB echo check.
 
+## Clock paths with the installed root active
+
+UFS shares HSI2 and can still be starting at the PCIe late initcall.
+On a development boot, wait for the installed system and run the
+following over the same verified SSH connection.
+
+```sh
+ssh "$pixel" 'cat /sys/kernel/debug/shiba-wlan-clocks'
+```
+
+The root-only file appears after a successful channel 1 snapshot. Each
+read samples six TOP registers through the existing clock driver and
+18 fixed HSI2 registers in the first 16 KiB at `0x13000000`. The port
+must still be unbound. The reader holds an active runtime PM reference
+on the bound Exynos UFS device without waking it. It refuses contention,
+busy muxes or dividers, and differences between two consecutive samples.
+If a read fails, check UFS activity and device ownership before retrying.
+
+The Pixel returned these values on two unattended USB boots. Each boot
+included 16 spaced reads followed by 16 more alongside a direct read
+of the encrypted volume header. All 64 reports matched, and the header
+digest and five pin readings stayed unchanged.
+
+| Register group | Readback (hex) | Configuration |
+| --- | --- | --- |
+| TOP HSI2 NOC mux, divider, gate | `0 1 00200000` | `PLL_SHARED0_D4` divided by 2 |
+| TOP HSI2 PCIe mux, divider, gate | `0 0 00200000` | `OSCCLK_CMU` divided by 1 |
+| NOC and PCIe user muxes | `10` each | Both select their TOP path |
+| NOCP divider | `1` | Local NOC divided by 2 |
+| Reference, PMA APB, DBI, master, slave, APB and PCS APB gates | `00200000` each | Automatic gating disabled |
+| NOCP, NOC and oscillator reset synchronizer gates | `00200000` each | Automatic gating disabled |
+| Reference, APB, AXI, PCS and PMA Q-channel controls | `2` each | Request set, handshake enable clear |
+
+The [Zuma parent tables][parents] give the mux selections. For
+`0x00200000`, [MANUAL and ENABLE_AUTOMATIC_CLKGATING][fields] are
+both clear. The [downstream gate reader][gate] interprets that as
+pass-through. Bit 21 alone does not establish a running clock.
+These controls give no frequency measurement, PLL lock indication
+or confirmation that the controller has left reset. The synchronizer
+gates are shared HSI2 clocks. They do not expose the local PCIe reset
+bits or drive the endpoint's PERST pin.
+
+[parents]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/zuma/cmucal-node.c#385
+[fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/zuma/cmucal-sfr.c#6273
+[gate]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/ra.c#438
+
 ## Remaining work
 
-1. Establish controller clock and local reset state before accessing
-   ELBI or DBI. Keep the endpoint held in reset during controller
-   checks. Preserve UFS access and USB recovery throughout.
+1. Confirm channel 1 ELBI access is safe with the PHY isolated.
+   The [downstream probe](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3142)
+   accesses interrupt controls before it bypasses isolation. Check
+   the prerequisites for reading local link training control (`0x054`),
+   link-down reset selection (`0x3a0`) and soft reset (`0x3a4`).
+   Leave DBI, PHY, GPIOs and the shared SYSREG block alone for that test.
 2. Bring up the channel 1 PHY, endpoint power and reset sequence.
    Check link training and read the PCI ID before attempting DMA or
    loading firmware. Verify interrupt routing and HSI2 DMA constraints

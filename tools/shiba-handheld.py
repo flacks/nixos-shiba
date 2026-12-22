@@ -218,10 +218,13 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
         raise ValueError("Unexpected slot confirmation interface")
     if (("shiba_wlan_init" in symbols) != development_root or
+            ("shiba_wlan_clocks_show" in symbols) != development_root or
+            (b"shiba-wlan-clocks\0" in raw) != development_root or
             (b"shiba-wlan-pcie: channel 1 resources verified" in raw) != development_root):
         raise ValueError("Unexpected WLAN PCIe snapshot")
     if development_root:
         offset("shiba_wlan_init")
+        offset("shiba_wlan_clocks_show")
     for name in ("shiba_tcpm_driver", "dwc3_handoff_set_role", "shiba_tcpc_irq_thread"):
         if (name in symbols) != (reconnect or ufs_ready or ufs_geometry or storage_probe or reader):
             raise ValueError("Unexpected USB reconnect driver")

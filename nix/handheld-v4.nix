@@ -81,6 +81,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-development-unlock.patch
       ../patches/shiba-bootloader-reboot.patch
       ../patches/shiba-wlan-pcie-snapshot.patch
+      ../patches/shiba-wlan-clocks.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
@@ -90,7 +91,10 @@ kernel.overrideAttrs (old: {
     ] else [ ]);
   NIX_NO_SELF_RPATH = "1";
   makeFlags = old.makeFlags ++ [ "CFLAGS_shiba-stock-simplefb.o=-Werror" ]
-    ++ (if developmentRoot then [ "CFLAGS_shiba-wlan-pcie-snapshot.o=-Werror" ] else [ ])
+    ++ (if developmentRoot then [
+      "CFLAGS_shiba-wlan-pcie-snapshot.o=-Werror"
+      "CFLAGS_clk-shiba-peric1.o=-Werror"
+    ] else [ ])
     ++ (if usb then [ "CFLAGS_shiba-tcpm.o=-Werror" ] else [ ])
     ++ (if readyTest || geometryTest || reader then [ "CFLAGS_ufshcd.o=-Werror" ] else [ ])
     ++ (if reader then [ "CFLAGS_ufs-sysfs.o=-Werror" "CFLAGS_shiba-storage.o=-Werror"

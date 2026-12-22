@@ -7,7 +7,7 @@ import tempfile
 
 kernel = Path(sys.argv[1])
 source = (kernel / "drivers/soc/samsung/shiba-wlan-pcie-snapshot.c").read_text()
-body = source[source.index("#define ZUMA_PCIE_PHY_BYPASS"):source.index("static int __init shiba_wlan_init")]
+body = source[source.index("#define ZUMA_PCIE_PHY_BYPASS"):source.index("static const struct file_operations shiba_wlan_clocks_fops;")]
 model = r"""
 #include <assert.h>
 #include <errno.h>
