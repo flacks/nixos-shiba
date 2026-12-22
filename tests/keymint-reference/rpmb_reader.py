@@ -75,7 +75,7 @@ def storage_headers(fixture, kernel):
         (headers / header).touch()
 
 
-def build(tmp, kernel, standalone=False, counter=False, third=False, last=False):
+def build(tmp, kernel, standalone=False, counter=False, third=False, last=False, pair=False):
     fixture = tmp / "reader"
     headers = fixture / "linux"
     headers.mkdir(parents=True)
@@ -120,12 +120,14 @@ def build(tmp, kernel, standalone=False, counter=False, third=False, last=False)
     reader = Path(__file__).with_name("rpmb-reader.c")
     if standalone:
         output = fixture / "test"
-        if counter or third or last:
+        if counter or third or last or pair:
             flags.append("-DCONFIG_SHIBA_STORAGE_COUNTER_TEST=1")
-        if third or last:
+        if third or last or pair:
             flags.append("-DCONFIG_SHIBA_STORAGE_THIRD_TEST=1")
-        if last:
+        if last or pair:
             flags.append("-DCONFIG_SHIBA_STORAGE_LAST_TEST=1")
+        if pair:
+            flags.append("-DCONFIG_SHIBA_STORAGE_PAIR_TEST=1")
         subprocess.run([*flags, "-DREADER_TEST", reader, adapter, "-o", output], check=True)
         return output
     objects = []
@@ -137,8 +139,9 @@ def build(tmp, kernel, standalone=False, counter=False, third=False, last=False)
 
 
 if __name__ == "__main__":
-    for counter, third, last in ((False, False, False), (True, False, False),
-                                 (True, True, False), (True, True, True)):
+    for counter, third, last, pair in ((False, False, False, False), (True, False, False, False),
+                                       (True, True, False, False), (True, True, True, False),
+                                       (True, True, True, True)):
         with tempfile.TemporaryDirectory() as work:
-            binary = build(Path(work), Path(sys.argv[1]), standalone=True, counter=counter, third=third, last=last)
+            binary = build(Path(work), Path(sys.argv[1]), standalone=True, counter=counter, third=third, last=last, pair=pair)
             subprocess.run([binary], timeout=10, check=True)

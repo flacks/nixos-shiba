@@ -126,6 +126,17 @@ class Capture(unittest.TestCase):
                     counter.replace(b"storage_last", b"storage_first"), counter + b"shiba.storage_last=0\n"):
             self.check(bad, locked=True, trial="storage-last-1")
 
+    def test_storage_pair_marker(self):
+        regular = LOCKED.replace(b"handheld-2", b"usb-reconnect-2")
+        counter = regular.replace(b"usb-reconnect-2",
+                                  b"usb-reconnect-2 kvm-arm.mode=protected shiba.storage_pair=1")
+        self.check(counter, locked=True, trial="storage-pair-1", success=True)
+        for trial in ("storage-last-1", "storage-third-1", "storage-counter-1", "storage-first-1", "storage-probe-1", "usb-reconnect-2"):
+            self.check(counter, locked=True, trial=trial)
+        for bad in (regular, counter.replace(b"protected", b"nvhe"), counter + b"shiba.storage_first=1\n",
+                    counter.replace(b"storage_pair", b"storage_first"), counter + b"shiba.storage_pair=0\n"):
+            self.check(bad, locked=True, trial="storage-pair-1")
+
     def test_dropbear_client_authentication_fingerprints_are_not_host_keys(self):
         auth = b"Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:" + DIGEST + b" \n"
         self.check(LOCKED + auth, locked=True, success=True)

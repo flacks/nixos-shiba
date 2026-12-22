@@ -1,0 +1,69 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 952226290c09c60438d0ed3e69cd7e8d57bc47b0..e3b398b52fae94c69986e46903e03c256d5db0bd 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -36,2 +36,10 @@ config SHIBA_STORAGE_LAST_TEST
+ 
++config SHIBA_STORAGE_PAIR_TEST
++	bool "Shiba answer one two-block read after the final-block reply"
++	depends on SHIBA_STORAGE_LAST_TEST
++	help
++	  Require the distinct read-pair trigger. After the first four
++	  replies, answer only one two-block read from the same peer.
++	  Classify the sixth request without servicing it. USB trials only.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index b484e469d82e980d6dfbc504bc37cf73098f87a1..3e0887696013829369c39a3ff4486ebbe4129b71 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -79,3 +79,4 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 	struct tipc_msg_buf *tx;
+-	size_t len;
++	size_t len, reply_size = SHIBA_STORAGE_HEADER +
++		(expected == SHIBA_PAIR ? 2 : 1) * SHIBA_STORAGE_FRAME;
+ 	int ret;
+@@ -88,3 +89,3 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 	ret = -EMSGSIZE;
+-	if (mb_avail_space(tx) < SHIBA_STORAGE_HEADER + SHIBA_STORAGE_FRAME)
++	if (mb_avail_space(tx) < reply_size)
+ 		goto put;
+@@ -101,3 +102,3 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
+ 	len = shiba_storage_exchange(ctx, first.request, sizeof(first.request), reply);
+-	if (len != SHIBA_STORAGE_HEADER + SHIBA_STORAGE_FRAME || reply->result) {
++	if (len != reply_size || reply->result) {
+ 		ret = -EIO;
+@@ -139,2 +140,5 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 		SHIBA_LAST,
++#endif
++#ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
++		SHIBA_PAIR,
+ #endif
+@@ -210,2 +214,16 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 
++#ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
++	if (first.queued == 4) {
++		switch (ret) {
++		case -EACCES:
++			return "pair-refused";
++		case -EIO:
++			return "pair-error";
++		case -ETIMEDOUT:
++			return "pair-timeout";
++		default:
++			return "pair-channel-error";
++		}
++	}
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_LAST_TEST
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index eeadb0360e619a6879259515eadd0243314d97d4..db739e9ad68b707da413fe81447e6420454af224 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -22,3 +22,5 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
+-#ifdef CONFIG_SHIBA_STORAGE_LAST_TEST
++#ifdef CONFIG_SHIBA_STORAGE_PAIR_TEST
++	static const char trigger[] = "read-pair\n";
++#elif defined(CONFIG_SHIBA_STORAGE_LAST_TEST)
+ 	static const char trigger[] = "read-last\n";

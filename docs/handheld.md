@@ -723,6 +723,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 9409ea8672e6 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 68add466f3b2 11a671e063c2 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-counter.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 11a671e063c2 b527d595c090 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-third.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 b527d595c090 7ba1fd5a9e27 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-last.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 7ba1fd5a9e27 72aafb2a7a46 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-pair.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2601,6 +2602,72 @@ also checks that the UFS and reply counts remain four.
 KeyMint hardware info returned TEE version 3 before and after the
 exchange. Trusty advanced past the final-address probe. This does not
 establish a completed storage mount or working key generation.
+
+SSH passphrase unlock reached the installed NixOS generation on the
+same boot. Both fresh readbacks matched all 36 opening ranges, and
+the slot flags stayed unchanged. Boot write checks passed. There
+were no kernel faults, failed units or USB controller errors, and
+a 1 MiB USB round trip matched. The trigger still reported
+`read-pair` after unlock. UART recording ended with no transmitted
+bytes or errors.
+
+#### Fifth storage reply
+
+The temporary `storage-pair-1` profile completes the four exchanges
+above, then answers one two-block read from the same Trusty peer.
+It classifies the sixth request without replying. The kernel requires
+`CONFIG_SHIBA_STORAGE_PAIR_TEST` and the distinct `read-pair` trigger.
+The previous profiles retain their original limits.
+
+```sh
+pair=$(nix build --no-link --print-out-paths --impure --expr "$profile.storagePairKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-pair-1.img"
+python3 -B tests/handheld-image.py --storage-pair "$pair" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-pair --kernel "$pair" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use `--trial storage-pair-1` for the UART check. The diagnostic marker
+is `shiba.storage_pair=1`. Verify the running kernel, stage 1 SSH key
+and closed encrypted root before issuing the command.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/platform/devices/*/shiba_storage_first
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'read-pair\n' > "$1"
+cat "$1"
+```
+
+The fifth reply requires 1,048 bytes: a 24-byte header and two
+512-byte RPMB frames. The sender checks transmit capacity before the
+UFS exchange and requires the complete result before queueing it.
+Both frames go only to Trusty. Userspace receives a category or error.
+The channel and read claim close before the call returns, and a
+second trigger is rejected. This profile does not enable RPMB data
+writes, key generation or disk enrollment.
+
+The host fixture checks 57 trigger outcomes for this profile and 18
+channel cases for each of the five limits. It checks both frames'
+synthetic nonces, address, block count, operation ID and complete data
+fields. An undersized transmit buffer stops before the fifth UFS
+request. Truncation in either response frame prevents a reply. Wrong
+categories, peers, duplicates, submission failures and timeout races
+also stop the exchange. Sixth reads and file-open requests receive no
+reply.
+
+The first physical trial reported `read-pair` while the encrypted
+root was closed. All five replies completed, including the two-block
+read. Trusty then requested another two-block read. Linux classified
+that sixth message and disconnected without issuing it.
+
+KeyMint hardware info returned TEE version 3 before and after the
+exchange. This confirms the larger reply path works with the shipped
+Trusty service. It does not establish a completed storage mount or
+working key generation.
 
 SSH passphrase unlock reached the installed NixOS generation on the
 same boot. Both fresh readbacks matched all 36 opening ranges, and

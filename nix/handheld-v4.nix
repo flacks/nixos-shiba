@@ -3,14 +3,15 @@
 # with the kernel instead, so this trial needs only a temporary boot.img.
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
 , reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false, storageFirst ? false
-, storageCounter ? false, storageThird ? false, storageLast ? false }:
+, storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false }:
 let
-  third = storageThird || storageLast;
+  last = storageLast || storagePair;
+  third = storageThird || last;
   counter = storageCounter || third;
   reader = storageFirst || counter;
   usb = reconnect || readyTest || geometryTest || storageProbe || reader;
   trusty = keymint || keymintTest || storageProbe || reader;
-  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter storageThird storageLast ];
+  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter storageThird storageLast storagePair ];
 in
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 kernel.overrideAttrs (old: {
@@ -20,6 +21,7 @@ kernel.overrideAttrs (old: {
     else if storageCounter then "shiba-storage-counter"
     else if storageThird then "shiba-storage-third"
     else if storageLast then "shiba-storage-last"
+    else if storagePair then "shiba-storage-pair"
     else if geometryTest then "shiba-ufs-geometry"
     else if readyTest then "shiba-ufs-ready"
     else if reconnect then "shiba-usb-reconnect"
@@ -39,7 +41,8 @@ kernel.overrideAttrs (old: {
     ++ (if reader then [ ../patches/shiba-storage-first.patch ] else [ ])
     ++ (if counter then [ ../patches/shiba-storage-counter.patch ] else [ ])
     ++ (if third then [ ../patches/shiba-storage-third.patch ] else [ ])
-    ++ (if storageLast then [ ../patches/shiba-storage-last.patch ] else [ ])
+    ++ (if last then [ ../patches/shiba-storage-last.patch ] else [ ])
+    ++ (if storagePair then [ ../patches/shiba-storage-pair.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -69,10 +72,11 @@ kernel.overrideAttrs (old: {
     ${if reader then "bash scripts/config --enable SHIBA_UFS_TRUSTY_READ --enable SHIBA_STORAGE_FIRST_TEST" else ""}
     ${if counter then "bash scripts/config --enable SHIBA_STORAGE_COUNTER_TEST" else ""}
     ${if third then "bash scripts/config --enable SHIBA_STORAGE_THIRD_TEST" else ""}
-    ${if storageLast then "bash scripts/config --enable SHIBA_STORAGE_LAST_TEST" else ""}
+    ${if last then "bash scripts/config --enable SHIBA_STORAGE_LAST_TEST" else ""}
+    ${if storagePair then "bash scripts/config --enable SHIBA_STORAGE_PAIR_TEST" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data
