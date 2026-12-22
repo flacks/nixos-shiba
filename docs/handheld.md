@@ -751,7 +751,8 @@ Reuse the Mobile NixOS LUKS provider interface used on OnePlus 8. Shiba needs
 a Pixel-specific key service. The vendor manifests identify Trusty KeyMint
 as the default instance and Citadel as StrongBox. The USB diagnostic reached
 Trusty KeyMint in stage 1. A [disposable AES-256-GCM test](#disposable-keymint-round-trip-across-boots)
-recovered a message before disk unlock on two boots of the same USB image.
+recovered a message before disk unlock across a restart and a separate
+[power-off test](#recovery-after-power-off) with the same USB image.
 Release under other boot conditions remains unqualified. The handheld
 profile still rejects automatic providers and requires the passphrase.
 
@@ -3343,9 +3344,8 @@ follow-up reads. KeyMint reported TEE version 3 before and after each
 test. Both copies of the disposable sample were removed.
 
 This establishes reuse across a clean restart into the same image.
-It leaves a full power cycle, boot authorization and update behavior
-untested. Neither run used a disk key, opened a backing file, wrote RPMB
-data or changed LUKS enrollment.
+Neither run used a disk key, opened a backing file, wrote RPMB data
+or changed LUKS enrollment.
 
 After each SSH passphrase unlock the installed generation started on
 the same boot. Two readbacks matched all 36 opening ranges each time.
@@ -3353,6 +3353,48 @@ Slot flags were unchanged and no boot-component writes were recorded.
 Both runs passed the kernel, service, display, touch and USB checks,
 including a 1 MiB echo. UART capture reported no errors and transmitted
 zero bytes on both runs.
+
+#### Recovery after power off
+
+For a separate test, create a fresh sample as above. After the manual
+unlock and readbacks, restart cleanly into bootloader fastboot. Verify
+the slot state and pause there. Leave the USB-Cereal adapter on the
+phone and the serial lead on the host.
+
+1. Disconnect the host-facing USB data lead and keep the phone off
+   wireless power. Select **Power off** in fastboot.
+2. Wait 20 seconds with the screen dark. Hold Volume Down and Power
+   until Fastboot Mode appears, release both and reconnect the data
+   lead to the same port.
+3. Check the device identity, slot state and image digest again. Boot
+   the identical USB image. Match the SSH host key to the new stage 1
+   serial record and check that the Linux boot ID changed. Run `--check`
+   before disk unlock.
+
+On the Pixel the operator confirmed shutdown and a manual power-button
+start. USB data was absent for 42.6 seconds. The last bootloader
+timestamp before the pause was 12.1 seconds. Serial resumed at 8.1
+seconds in the new bootloader session. The early PMIC messages were
+missing while the data lead was out. No boot reason was visible in
+the kernel command line or bootconfig. This tests the fastboot
+power-off procedure. It does not establish which power rails lost power.
+
+KeyMint recovered the original 32 bytes without regenerating the key
+and returned `VERIFICATION_FAILED` for the altered tag. Both boots
+reported 14 storage replies including three distinct follow-up reads.
+The storage connection closed with LUKS still locked. The client and
+sample were removed. No RPMB data writes or LUKS enrollment occurred.
+
+After each manual SSH unlock, both readbacks matched all 36 opening
+ranges. A remained active and confirmed, B remained marked unbootable,
+and no boot-component writes were recorded. Kernel and service checks,
+the 1 MiB USB echo and receive-only UART checks passed on both boots.
+
+The locked environment had `cryptsetup`, `losetup`, `dmsetup`,
+`timeout` and `/dev/loop-control` available for a future RAM-only
+mapping test. These tests used a public fixed message and the same
+USB image throughout. Boot authorization and update behavior remain
+open questions.
 
 #### Trusty log counters
 
@@ -3490,10 +3532,9 @@ not identify a specific missing Trusty dependency.
 
 ### Qualification sequence
 
-1. Repeat the [two-boot test](#disposable-keymint-round-trip-across-boots)
-   across a full power cycle. The clean-restart test already covers
-   generation, encryption, authenticated decryption and rejection of a
-   modified tag before Android initialization.
+1. Generation, encryption, authenticated decryption and rejection of a
+   modified tag passed before disk unlock across a [clean restart](#disposable-keymint-round-trip-across-boots)
+   and a separate [fastboot power off](#recovery-after-power-off).
 2. Determine whether an untrusted replacement kernel can also request release.
    The [Android attestation specification](https://source.android.com/docs/security/features/keystore/attestation)
    describes the unlocked boot state. Hardware custody alone does not establish

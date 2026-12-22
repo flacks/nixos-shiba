@@ -23,8 +23,10 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   Trusty KeyMint before LUKS unlock and again in the installed system.
   The [two-boot test](docs/handheld.md#disposable-keymint-round-trip-across-boots)
   encrypted a disposable message with a TEE AES-256-GCM key and recovered
-  it before disk unlock, both immediately and after a clean restart into
-  the same USB image. KeyMint rejected an altered tag on both boots.
+  it before disk unlock. Recovery worked after a clean restart and
+  after [powering off in fastboot](docs/handheld.md#recovery-after-power-off)
+  and starting the same USB image again. KeyMint rejected an altered tag
+  in both tests.
   Disk unlock still requires the passphrase.
 - The read-only RAM profiles remain available for recovery and experiments.
 
