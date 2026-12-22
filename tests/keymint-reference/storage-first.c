@@ -15,7 +15,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+enum { reply_limit = 12 };
+static const char trigger[] = "inspect-open\n", wrong_trigger[] = "read-walk\n";
+#elif defined(CONFIG_SHIBA_STORAGE_WALK_TEST)
 enum { reply_limit = 12 };
 static const char trigger[] = "read-walk\n", wrong_trigger[] = "read-pair\n";
 #elif defined(CONFIG_SHIBA_STORAGE_PAIR_TEST)
@@ -51,7 +54,7 @@ static bool *lock_trial(bool *held)
 #define guard(type) bool *held __attribute__((cleanup(unlock_trial))) = lock_trial
 #define dev_get_drvdata(dev) (&sim.host.hba)
 #define capable(cap) admin
-#define sysfs_emit(buf, ...) snprintf(buf, 128, __VA_ARGS__)
+#define sysfs_emit(buf, ...) snprintf(buf, 256, __VA_ARGS__)
 #define ufshcd_rpm_get_sync(hba) (pm_refs++, resume_fail ? -EIO : 0)
 #define ufshcd_rpm_put_sync(hba) do { assert(pm_refs-- == 1); } while (0)
 #define DEVICE_ATTR_ADMIN_RW(name) const char trial_attribute[] = #name
@@ -77,6 +80,7 @@ enum first_fault {
 	F_WALK_END_FILE, F_WALK_END_TIMEOUT, F_WALK_END_LATE, F_WALK_MIDDLE_DUP,
 	F_WALK_MIDDLE_SHORT, F_WALK_MIDDLE_PEER, F_WALK_MIDDLE_WRITE,
 	F_WALK_LAST_PAIR_SHORT,
+	F_OPEN_PERSIST, F_OPEN_ALT, F_OPEN_OTHER, F_OPEN_DATA_END, F_OPEN_NSP_EARLY,
 };
 
 static struct {
@@ -186,6 +190,29 @@ static void deliver(bool next)
 		hdr->data[0] = 4;
 		hdr->data[12] = hdr->len = SHIBA_STORAGE_HEADER;
 		hdr->data[13] = 0;
+		mb.wpos = sizeof(*hdr) + hdr->len;
+	}
+	if ((ipc.replies == 8 && (ipc.fault == F_OPEN_PERSIST ||
+	     ipc.fault == F_OPEN_ALT || ipc.fault == F_OPEN_OTHER)) ||
+	    (ipc.replies == 12 && ipc.fault == F_OPEN_DATA_END) ||
+	    (ipc.replies == 4 && ipc.fault == F_OPEN_NSP_EARLY)) {
+		const char *name = ipc.fault == F_OPEN_PERSIST ? "persist/0" :
+			ipc.fault == F_OPEN_ALT ? "alternate/0" :
+			ipc.fault == F_OPEN_DATA_END ? "0" :
+			ipc.fault == F_OPEN_NSP_EARLY ? "persist/nsp" : "unlisted-object";
+		u32 flags = htole32(ipc.fault == F_OPEN_OTHER ? 0x80000000u :
+			ipc.fault == F_OPEN_ALT ? 3 : ipc.fault == F_OPEN_DATA_END ? 0 :
+			ipc.fault == F_OPEN_NSP_EARLY ? 4 : 1);
+		u32 message = htole32(ipc.fault == F_OPEN_OTHER ? 0x80000000u :
+			ipc.fault == F_OPEN_ALT ? 6 : ipc.fault == F_OPEN_DATA_END ? 1 :
+			ipc.fault == F_OPEN_NSP_EARLY ? 64 : 0);
+
+		memset(hdr->data, 0, sizeof(first.request));
+		hdr->data[0] = 4;
+		hdr->data[12] = hdr->len = 28 + strlen(name);
+		memcpy(hdr->data + 8, &message, sizeof(message));
+		memcpy(hdr->data + 24, &flags, sizeof(flags));
+		memcpy(hdr->data + 28, name, strlen(name));
 		mb.wpos = sizeof(*hdr) + hdr->len;
 	}
 	if (ipc.fault == F_WRITE)
@@ -447,6 +474,13 @@ static void check_first_trigger(const void *msg)
 		{ F_WALK_MIDDLE_PEER, "pair-channel-error\n", 8, 8 },
 		{ F_WALK_MIDDLE_WRITE, "other-frame\n", 8, 8 },
 		{ F_WALK_LAST_PAIR_SHORT, "pair-error\n", 12, 11 },
+#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+		{ F_OPEN_PERSIST, "file-open\n", 8, 8 },
+		{ F_OPEN_ALT, "file-open\n", 8, 8 },
+		{ F_OPEN_OTHER, "file-open\n", 8, 8 },
+		{ F_OPEN_DATA_END, "file-open\n", 12, 12 },
+		{ F_OPEN_NSP_EARLY, "file-open\n", 4, 4 },
+#endif
 #else
 		{ F_OK, "read-last\n", 5, 5 },
 		{ F_FIFTH_TIMEOUT, "pair-timeout\n", 4, 4 },
@@ -539,13 +573,13 @@ static void check_first_trigger(const void *msg)
 		{ F_OK, "open-error\n", 0, 0 },
 		{ F_OK, "resume-error\n", 0, 0 },
 	};
-	char buf[128];
+	char buf[256];
 
 	assert(!strcmp(trial_attribute, "shiba_storage_first"));
 	for (size_t i = 0; i < sizeof(trials) / sizeof(trials[0]); i++) {
 		const char *result = trials[i].result;
 #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
-		char summary[128];
+		char summary[256];
 
 		if (strcmp(result, "open-error\n") && strcmp(result, "resume-error\n")) {
 			unsigned pairs = trials[i].replies > 4 ? trials[i].replies - 4 : 0;
@@ -554,6 +588,23 @@ static void check_first_trigger(const void *msg)
 
 			snprintf(summary, sizeof(summary), "%.*s replies=%u pairs=%u distinct=%u repeats=%u\n",
 				 (int)strlen(result) - 1, result, trials[i].replies, pairs, distinct, pairs - distinct);
+#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+			const char *file = !strcmp(result, "file-open\n") ? "invalid" : "none";
+			const char *mode = file;
+			unsigned message = 0;
+
+			switch (trials[i].fault) {
+			case F_OPEN_PERSIST: file = "persist"; mode = "create"; break;
+			case F_OPEN_ALT: file = "alternate"; mode = "create-exclusive"; message = 6; break;
+			case F_OPEN_OTHER: file = mode = "other"; message = 128; break;
+			case F_OPEN_DATA_END: file = "data"; mode = "existing"; message = 1; break;
+			case F_OPEN_NSP_EARLY: file = "nsp"; mode = "truncate"; message = 64; break;
+			default: break;
+			}
+			size_t used = strlen(summary) - 1;
+			snprintf(summary + used, sizeof(summary) - used,
+				 " file=%s open=%s msgflags=%u\n", file, mode, message);
+#endif
 			result = summary;
 		}
 #endif

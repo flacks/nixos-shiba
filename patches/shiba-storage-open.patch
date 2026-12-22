@@ -1,0 +1,143 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 65b7da9a30b17467eb83532c8c60bd0fac5dabaa..68252567f2c25a87c4a7789a5b6f80523eae67d6 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -53,2 +53,10 @@ config SHIBA_STORAGE_WALK_TEST
+ 
++config SHIBA_STORAGE_OPEN_TEST
++	bool "Shiba classify the backing-file request after bounded reads"
++	depends on SHIBA_STORAGE_WALK_TEST
++	help
++	  Require the distinct inspect-open trigger. Keep the read limits
++	  and stop before the file operation. Report only a fixed name
++	  category, open mode and known message flags. USB trials only.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 6b6d661de620b26ba69e5412e597a908d491af60..d0b6c78c72ded455f14896006fc7ef605d652856 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -3,2 +3,5 @@
+ #include "shiba-storage.h"
++#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
++#include "shiba-storage-open.h"
++#endif
+ 
+@@ -21,2 +24,5 @@ static struct {
+ 	unsigned int queued;
++#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
++	struct shiba_open_info open;
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
+@@ -53,2 +59,12 @@ static void first_notify(void *arg, int event)
+ 
++static void first_followup(const u8 *msg, size_t len)
++{
++	first.next = shiba_storage_decode(msg, len, NULL);
++#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
++	if (first.next == SHIBA_FILE_OPEN)
++		shiba_open_decode(msg, len, &first.open);
++#endif
++	first_finish(first.next == SHIBA_INVALID_MSG ? -EPROTO : 0);
++}
++
+ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+@@ -63,4 +79,3 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 		   shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL) != SHIBA_PAIR) {
+-		first.next = shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL);
+-		first_finish(first.next == SHIBA_INVALID_MSG ? -EPROTO : 0);
++		first_followup(hdr->data, mb_avail_data(mb));
+ #endif
+@@ -71,4 +86,3 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 	} else if (first.phase == FIRST_FOLLOWUP) {
+-		first.next = shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL);
+-		first_finish(first.next == SHIBA_INVALID_MSG ? -EPROTO : 0);
++		first_followup(hdr->data, mb_avail_data(mb));
+ 	} else {
+@@ -350,6 +364,13 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 	/* The one-shot sysfs callback serializes this buffer and its readers. */
+-	static char result[128];
++	static char result[256];
+ 
++#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
++	snprintf(result, sizeof(result),
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u",
++		 status, first.queued, first.pairs, first.distinct, first.repeats,
++		 first.open.file ?: "none", first.open.mode ?: "none", first.open.message_flags);
++#else
+ 	snprintf(result, sizeof(result), "%s replies=%u pairs=%u distinct=%u repeats=%u",
+ 		 status, first.queued, first.pairs, first.distinct, first.repeats);
++#endif
+ 	return result;
+diff --git a/drivers/trusty/shiba-storage-open.h b/drivers/trusty/shiba-storage-open.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcf3d137c1f3f4357db90d188e2a26b2b92f1f3b
+--- /dev/null
++++ b/drivers/trusty/shiba-storage-open.h
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _SHIBA_STORAGE_OPEN_H
++#define _SHIBA_STORAGE_OPEN_H
++
++#include "shiba-storage-message.h"
++
++enum {
++	SHIBA_OPEN_CREATE = 1,
++	SHIBA_OPEN_EXCLUSIVE = 2,
++	SHIBA_OPEN_TRUNCATE = 4,
++	SHIBA_OPEN_MASK = 7,
++	SHIBA_OPEN_MSG_MASK = 0x7f,
++	SHIBA_OPEN_MSG_OTHER = 0x80,
++};
++
++struct shiba_open_info {
++	const char *file;
++	const char *mode;
++	unsigned int message_flags;
++};
++
++/* Classify public protocol names and flags; retain no request bytes. */
++static inline void shiba_open_decode(const u8 *msg, size_t len,
++				     struct shiba_open_info *info)
++{
++	static const char *const modes[] = {
++		"existing", "create", "exclusive", "create-exclusive",
++		"truncate", "create-truncate", "exclusive-truncate",
++		"create-exclusive-truncate",
++	};
++	const u8 *name;
++	u32 flags;
++
++	*info = (struct shiba_open_info){ .file = "invalid", .mode = "invalid" };
++	if (shiba_storage_decode(msg, len, NULL) != SHIBA_FILE_OPEN)
++		return;
++	flags = get_unaligned_le32(msg + 8);
++	info->message_flags = flags & ~SHIBA_OPEN_MSG_MASK ? SHIBA_OPEN_MSG_OTHER : flags;
++	if (len <= SHIBA_STORAGE_HEADER + sizeof(u32))
++		return;
++	flags = get_unaligned_le32(msg + SHIBA_STORAGE_HEADER);
++	info->mode = flags & ~SHIBA_OPEN_MASK ? "other" : modes[flags];
++	name = msg + SHIBA_STORAGE_HEADER + sizeof(u32);
++	len -= SHIBA_STORAGE_HEADER + sizeof(u32);
++	info->file = "other";
++	if (len == 1 && name[0] == '0')
++		info->file = "data";
++	else if (len == sizeof("alternate/0") - 1 && !memcmp(name, "alternate/0", len))
++		info->file = "alternate";
++	else if (len == sizeof("persist/0") - 1 && !memcmp(name, "persist/0", len))
++		info->file = "persist";
++	else if (len == sizeof("persist/nsp") - 1 && !memcmp(name, "persist/nsp", len))
++		info->file = "nsp";
++}
++#endif
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index 0c89fc09a886884aae1dc7458aa1d5cbac724326..c14c0c5dd8ebab383449d2f298fba40b1f8a42c8 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -22,3 +22,5 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
+-#ifdef CONFIG_SHIBA_STORAGE_WALK_TEST
++#ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
++	static const char trigger[] = "inspect-open\n";
++#elif defined(CONFIG_SHIBA_STORAGE_WALK_TEST)
+ 	static const char trigger[] = "read-walk\n";

@@ -725,6 +725,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 11a671e063c2 b527d595c090 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 b527d595c090 7ba1fd5a9e27 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-last.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 7ba1fd5a9e27 72aafb2a7a46 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-pair.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 72aafb2a7a46 5e3d0f317745 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-walk.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 5e3d0f317745 2eb77382e8e0 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-open.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2756,6 +2757,83 @@ were no kernel faults, failed units or USB controller errors, and
 a 1 MiB USB round trip matched. The category and counts were unchanged
 after unlock. UART recording ended with no transmitted bytes or
 errors.
+
+#### Backing-file request classification
+
+The temporary `storage-open-1` profile keeps the bounded read sequence
+above and adds metadata for the file request that ends it. It requires
+`CONFIG_SHIBA_STORAGE_OPEN_TEST` and the distinct `inspect-open` trigger.
+The file request receives no reply and cannot reach a filesystem API.
+
+```sh
+opened=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageOpenKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-open-1.img"
+python3 -B tests/handheld-image.py --storage-open "$opened" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-open --kernel "$opened" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use `--trial storage-open-1` for the UART check. The diagnostic marker
+is `shiba.storage_open=1`. Verify the running kernel, stage 1 SSH key
+and closed encrypted root before issuing the command.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/platform/devices/*/shiba_storage_first
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'inspect-open\n' > "$1"
+cat "$1"
+```
+
+The summary retains the read counts and adds three fields:
+
+| Field | Meaning |
+| --- | --- |
+| `file` | `data` for the exact protocol name `0`, `alternate` for `alternate/0`, `persist` for `persist/0`, or `nsp` for `persist/nsp`. Other names become `other`; short bodies become `invalid`. |
+| `open` | `existing`, create/exclusive/truncate combinations, or `other` for unknown flag bits. |
+| `msgflags` | Known message flag bits, bounded to 0–127. Value 128 means unknown bits were present; their value is discarded. |
+
+If no file request was observed, these fields read
+`file=none open=none msgflags=0`.
+Open flags are create=1, exclusive=2 and truncate=4. Known message
+bits are batch=1, pre-commit=2, post-commit=4, pre-commit checkpoint=8,
+transaction checkpoint=16, repair acknowledgement=32 and stage-if-checkpoint=64.
+These are protocol flags, not Linux `open(2)` flags. They are observed,
+not executed. Names are matched exactly without a terminating NUL.
+Unknown name bytes are never retained or printed.
+
+The classifier is compiled against the pinned AOSP protocol header in
+the host suite. Static assertions check flag values and field sizes.
+The tests exercise 4,096 known name/flag combinations, unknown names,
+unknown flag bits, partial bodies and malformed headers. Buffer reuse
+checks ensure the saved categories do not reference the incoming
+message. The channel fixture checks 74 outcomes for this profile,
+including file requests before, within and after the bounded sequence.
+
+The first physical trial returned
+`file-open replies=8 pairs=4 distinct=4 repeats=0 file=data open=create msgflags=0`
+while the encrypted root was closed. Trusty requested the exact
+protocol name `0`, with create-if-missing and no exclusive, truncate
+or message flags. The four pair requests again used four distinct
+addresses.
+
+The pinned AOSP proxy resolves that name below its configured storage
+directory and opens it read-write, adding creation only when the file
+is absent. The diagnostic stopped before replying to the open request.
+It did not check whether a backing file exists, open one or create one.
+KeyMint hardware info returned TEE version 3 before and after the
+exchange; key generation and automatic disk unlock remain unverified.
+
+SSH passphrase unlock reached the installed NixOS generation on the
+same boot. Both fresh readbacks matched all 36 opening ranges, and
+the slot flags stayed unchanged. Boot write checks passed. There
+were no kernel faults, failed units or USB controller errors, and
+a 1 MiB USB round trip matched. The category, counts and file metadata
+were unchanged after unlock. UART recording ended with no transmitted
+bytes or errors.
 
 #### Trusty log counters
 
