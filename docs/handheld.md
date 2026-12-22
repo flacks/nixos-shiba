@@ -2455,11 +2455,31 @@ frame through UFS, then returns the response only to Trusty. No
 counter value or frame contents appear in the report.
 
 The host fixture runs 18 channel cases for each reply limit,
-10 first-read trigger outcomes and 23 counter-trial outcomes.
+10 first-read trigger outcomes and 24 counter-trial outcomes.
 Counter cases cover wrong peers, duplicate messages, short frames,
 failed submission, disconnect, invalid ordering and timeouts.
 The fixture checks distinct synthetic nonces and operation IDs in
 both replies, then verifies that the third request remains unanswered.
+
+On the physical trial, the Pixel reported `read-single` before disk
+unlock. Linux completed the initial data read and the counter query,
+queued both replies to Trusty, then classified another single-block
+read below the final address. It disconnected without servicing that
+third request. The report exposes neither a counter value nor a block
+address. The new synthetic single-read follow-up verifies this stopping
+point.
+
+KeyMint hardware info returned TEE version 3 before and after the
+exchange, and the encrypted root remained closed. The third request
+shows further progress through the storage protocol. It does not
+establish a completed storage mount or working KeyMint key generation.
+
+The installed NixOS generation started after SSH passphrase unlock on
+the same boot. Both fresh readbacks matched all 36 opening ranges,
+and the slot flags stayed unchanged. The boot write checks passed.
+There were no kernel faults, failed units or USB controller errors,
+and a 1 MiB USB round trip matched. The trigger continued to report
+`read-single` after unlock.
 
 #### Trusty log counters
 

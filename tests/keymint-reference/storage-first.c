@@ -53,7 +53,7 @@ enum first_fault {
 	F_DISCONNECT_READ, F_TX_FAIL, F_NO_NEXT, F_BAD_NEXT, F_LATE_NEXT, F_TOTAL,
 	F_COUNTER_WRITE, F_COUNTER_RANGE, F_COUNTER_READ, F_COUNTER_DUP, F_COUNTER_SHORT,
 	F_COUNTER_TX_FAIL, F_COUNTER_LOST, F_THIRD_TIMEOUT, F_THIRD_BAD, F_THIRD_COUNTER,
-	F_THIRD_WRITE, F_COUNTER_PEER, F_THIRD_LATE,
+	F_THIRD_WRITE, F_COUNTER_PEER, F_THIRD_LATE, F_THIRD_SINGLE,
 };
 
 static struct {
@@ -104,6 +104,12 @@ static void deliver(bool next)
 		}
 	} else if (next || ipc.fault == F_LAST) {
 		hdr->data[544] = hdr->data[545] = 255;
+		if (ipc.fault == F_THIRD_SINGLE) {
+			/* Reproduce the observed category using a synthetic address. */
+			hdr->data[4] += 2;
+			hdr->data[544] = 0;
+			hdr->data[545] = 8;
+		}
 		if (ipc.fault == F_THIRD_BAD)
 			hdr->dst++;
 		if (ipc.fault == F_THIRD_WRITE)
@@ -285,6 +291,7 @@ static void check_first_trigger(const void *msg)
 		{ F_THIRD_BAD, "followup-error\n", 2, 2 },
 		{ F_THIRD_COUNTER, "counter\n", 2, 2 },
 		{ F_THIRD_WRITE, "other-frame\n", 2, 2 },
+		{ F_THIRD_SINGLE, "read-single\n", 2, 2 },
 #else
 		{ F_OK, "counter\n", 1, 1 },
 		{ F_NO_NEXT, "reply-timeout\n", 1, 1 },
