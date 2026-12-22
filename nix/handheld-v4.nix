@@ -82,6 +82,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-bootloader-reboot.patch
       ../patches/shiba-wlan-pcie-snapshot.patch
       ../patches/shiba-wlan-clocks.patch
+      ../patches/shiba-wlan-elbi.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

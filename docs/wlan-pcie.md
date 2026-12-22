@@ -17,8 +17,11 @@ root depends on UFS, so leave shared registers and resets alone.
 | Channel 1 resource | Base | Size |
 | --- | --- | --- |
 | ELBI | `13120000` | `2000` |
+| SoC control (`soc`) | `13130000` | `5000` |
 | PHY PCS | `13140000` | `5000` |
+| External PLL controls (`udbg`) | `13150000` | `d000` |
 | PHY | `13160000` | `3000` |
+| Shared SYSREG | `13020000` | `2000` |
 | DesignWare DBI | `13400000` | `381000` |
 | PCI memory window | `60000000` | `ff0000` |
 | Configuration aperture | `60ffe000` | `2000` |
@@ -34,9 +37,9 @@ The [development USB profile](handheld.md#development-root-unlock)
 enables the PCI core, MSI and `CONFIG_SHIBA_WLAN_PCIE_SNAPSHOT`.
 The late initcall checks the unbound platform device, its named
 resources, the PCI range decoded by Linux, the WLAN child and the
-Zuma PMU. It samples bit 0 of PMU offset `0x3ec8` once through the
-existing Exynos PMU regmap. No host bridge is registered. The check
-leaves the controller and PHY register windows unmapped.
+Zuma PMU. At boot it samples bit 0 of PMU offset `0x3ec8` once through
+the Exynos PMU regmap. The boot path leaves the controller and PHY
+register windows unmapped and registers no host bridge.
 
 Run the following from the checkout on the workstation, using the
 installed system's verified SSH connection. On the earlier kernel
@@ -132,14 +135,68 @@ bits or drive the endpoint's PERST pin.
 [fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/zuma/cmucal-sfr.c#6273
 [gate]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/soc/google/cal-if/ra.c#438
 
+## Channel 1 reset controls
+
+The [stock probe][probe] disables interrupts through ELBI before
+bypassing PHY isolation. The [stock DBI read path][dbi] refuses
+configuration reads while the PHY is isolated. The inherited
+port lists zero controller and PHY clock handles and no power domain.
+This justified a limited test of the ELBI controls on this Pixel.
+
+On the installed system, first check the five pins and clocks as above.
+The following separate request reads the controller on demand.
+
+```sh
+ssh "$pixel" 'cat /sys/kernel/debug/shiba-wlan-elbi'
+```
+
+The reader requires an unbound channel 1, active UFS and the exact 24
+clock values above. It checks the platform resources and PMU isolation
+before mapping ELBI. A nonzero link training control stops the read
+before either reset control. The kernel requires two matching samples
+and checks isolation and clocks again before returning the result.
+The reader never accesses DBI, PHY, PCS or shared SYSREG. It leaves
+pin ownership, reset levels and radio power unchanged.
+
+All 66 reports matched across two unattended USB boots. Each boot
+included a first read, 16 spaced repeats and 16 repeats alongside a
+direct check of the encrypted volume header. All five pins, the header
+digest, slot flags and both readbacks of all 36 boot ranges matched
+the baseline. UFS remained active and USB SSH passed a 1 MiB echo.
+
+| ELBI offset | Debugfs field | Pixel 8 value | Interpretation |
+| --- | --- | --- | --- |
+| `0x054` | `ltssm_enable` | `00000000` | Link training disabled |
+| `0x3a0` | `linkdown_reset` | `00000000` | Manual and FSM selection bits both clear |
+| `0x3a4` | `soft_reset` | `0000000f` | Bits 0–3 set, bit 4 clear |
+
+The [controller header][elbi] names the control bits. For channel 1,
+the [Zuma initialization sequence][pulse] pulses bit 1 by writing
+`0xf`, `0xd`, then `0xf`. It also drives separate PMA reset controls.
+The value above matches the last step of the pulse. It cannot tell us
+whether that sequence ran, whether the PHY is ready or who drives PERST.
+
+The [stock link sequence][link] drives PERST high before selecting
+manual link-down reset. The device tree gives a 15 ms PERST delay
+and the driver allows another 2 ms. That selection belongs to a later
+stage than the inherited state measured here.
+
+[probe]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3133
+[link]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3584
+[dbi]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1559
+[elbi]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#44
+[pulse]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#343
+
 ## Remaining work
 
-1. Confirm channel 1 ELBI access is safe with the PHY isolated.
-   The [downstream probe](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3142)
-   accesses interrupt controls before it bypasses isolation. Check
-   the prerequisites for reading local link training control (`0x054`),
-   link-down reset selection (`0x3a0`) and soft reset (`0x3a4`).
-   Leave DBI, PHY, GPIOs and the shared SYSREG block alone for that test.
+1. Establish the prerequisites for a reversible channel 1 power sequence
+   with the endpoint held in reset. The [PLL setup](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#321)
+   uses `udbg + 0xc700`, polls bit 2 of `udbg + 0xc734` and selects
+   the input clock at `soc + 0x4004`. The ELBI test never mapped either
+   window. The [stock probe][probe] also invokes a separate
+   [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
+   using PMU offset `0x3ecc`. Keep that separate from the channel 1
+   isolation control at `0x3ec8`.
 2. Bring up the channel 1 PHY, endpoint power and reset sequence.
    Check link training and read the PCI ID before attempting DMA or
    loading firmware. Verify interrupt routing and HSI2 DMA constraints

@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory() as tmp:
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         if development:
-            for symbol in ("shiba_wlan_init", "shiba_wlan_clocks_show"):
+            for symbol in ("shiba_wlan_init", "shiba_wlan_clocks_show", "shiba_wlan_elbi_show"):
                 missing = [s for s in symbols if not s.endswith(" " + symbol)]
                 (altered / "System.map").write_text("\n".join(missing) + "\n")
                 pack(dest, "Unexpected WLAN PCIe snapshot", kernel=altered)

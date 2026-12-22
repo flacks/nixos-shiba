@@ -56,9 +56,9 @@ Review the [slot status and update notes](docs/handheld.md#slot-ownership)
 before changing images.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
-reference, PCIe channel 1 resources, PHY isolation and both HSI2
-clock paths. The development kernel can sample the clocks with UFS
-active. Wi-Fi connectivity is still pending.
+reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
+local reset controls. On the development kernel, the controller reports
+link training disabled. Wi-Fi connectivity is still pending.
 
 ## How it fits together
 
