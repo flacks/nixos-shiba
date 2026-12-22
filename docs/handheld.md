@@ -2527,6 +2527,27 @@ payload, and verifies that no fourth UFS exchange occurs. Fault cases
 cover a short third read, submission failure, wrong peers, duplicate
 messages, invalid ordering and late replies.
 
+The first physical trial reported `read-last` while the encrypted root
+was closed. The initial single-block read, counter query and third
+single-block read all completed, and Linux queued their three replies
+to Trusty. The fourth message requested one block at the final
+16-bit address. Linux classified it and disconnected without a fourth
+UFS exchange. This matches the successful host fixture's stopping
+point.
+
+KeyMint hardware info returned TEE version 3 before and after the
+trial. The new request is consistent with the start of the reference
+capacity search. Its category alone does not establish the purpose
+of the preceding reads, a completed storage mount or working key
+generation.
+
+SSH passphrase unlock reached the installed NixOS generation on the
+same boot. Both fresh readbacks matched all 36 opening ranges and
+the slot flags were unchanged. The boot write checks passed. There
+were no kernel faults, failed units or USB controller errors, and
+a 1 MiB USB round trip matched. The trigger still reported
+`read-last` after unlock.
+
 #### Trusty log counters
 
 Only the disposable test kernel includes a reader for the
