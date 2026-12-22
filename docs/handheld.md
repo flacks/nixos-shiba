@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`11a671e063c2d22eef338735d1279fe28857d19f`. The packaged storage observer
+`b527d595c090775c0b3ba969abae96dfd52b2823`. The packaged storage observer
 remains pinned to the no-reply build tested on the Pixel. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
@@ -721,6 +721,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 9409ea8672e6 --
   git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 68add466f3b2 -- drivers/trusty
 } | cmp - patches/shiba-storage-first.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 68add466f3b2 11a671e063c2 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-counter.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 11a671e063c2 b527d595c090 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-third.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2480,6 +2481,51 @@ and the slot flags stayed unchanged. The boot write checks passed.
 There were no kernel faults, failed units or USB controller errors,
 and a 1 MiB USB round trip matched. The trigger continued to report
 `read-single` after unlock.
+
+#### Third storage reply
+
+The temporary `storage-third-1` profile answers a single-block read,
+a counter query and another single-block read in that order. The
+fourth message is classified without a reply. The kernel requires
+`CONFIG_SHIBA_STORAGE_THIRD_TEST`, which depends on the counter trial,
+and the distinct `read-third` trigger. The first-read and counter
+profiles keep their original limits.
+
+```sh
+third=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageThirdKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-third-1.img"
+python3 -B tests/handheld-image.py --storage-third "$third" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-third --kernel "$third" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use `--trial storage-third-1` for the UART check. The diagnostic marker
+is `shiba.storage_third=1`. Verify the running kernel, stage 1 SSH key
+and closed encrypted root before issuing the command.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/platform/devices/*/shiba_storage_first
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'read-third\n' > "$1"
+cat "$1"
+```
+
+The three exchanges return their frames only to Trusty. Userspace
+receives a category or error. The channel closes after the fourth
+message, a failed exchange or a timeout. The trigger consumes the
+single attempt and the read claim closes before the sysfs call returns.
+No key generation or enrollment is part of this profile.
+
+The host fixture runs 18 channel cases for each reply limit and
+33 trigger outcomes for the third-read profile. It checks the actual
+third response against a synthetic nonce, address, operation ID and
+payload, and verifies that no fourth UFS exchange occurs. Fault cases
+cover a short third read, submission failure, wrong peers, duplicate
+messages, invalid ordering and late replies.
 
 #### Trusty log counters
 

@@ -15,7 +15,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#ifdef CONFIG_SHIBA_STORAGE_COUNTER_TEST
+#ifdef CONFIG_SHIBA_STORAGE_THIRD_TEST
+enum { reply_limit = 3 };
+static const char trigger[] = "read-third\n", wrong_trigger[] = "read-counter\n";
+#elif defined(CONFIG_SHIBA_STORAGE_COUNTER_TEST)
 enum { reply_limit = 2 };
 static const char trigger[] = "read-counter\n", wrong_trigger[] = "read\n";
 #else
@@ -54,6 +57,8 @@ enum first_fault {
 	F_COUNTER_WRITE, F_COUNTER_RANGE, F_COUNTER_READ, F_COUNTER_DUP, F_COUNTER_SHORT,
 	F_COUNTER_TX_FAIL, F_COUNTER_LOST, F_THIRD_TIMEOUT, F_THIRD_BAD, F_THIRD_COUNTER,
 	F_THIRD_WRITE, F_COUNTER_PEER, F_THIRD_LATE, F_THIRD_SINGLE,
+	F_THIRD_LAST, F_THIRD_SHORT, F_THIRD_TX_FAIL, F_THIRD_DUP, F_THIRD_PEER,
+	F_FOURTH_TIMEOUT, F_FOURTH_LATE, F_FOURTH_BAD, F_FOURTH_WRITE, F_FOURTH_SINGLE,
 };
 
 static struct {
@@ -104,15 +109,23 @@ static void deliver(bool next)
 		}
 	} else if (next || ipc.fault == F_LAST) {
 		hdr->data[544] = hdr->data[545] = 255;
-		if (ipc.fault == F_THIRD_SINGLE) {
+		if (ipc.fault == F_THIRD_SINGLE || ipc.fault == F_FOURTH_SINGLE ||
+		    (reply_limit == 3 && ipc.replies == 2 && ipc.fault != F_THIRD_LAST)) {
 			/* Reproduce the observed category using a synthetic address. */
 			hdr->data[4] += 2;
+			hdr->data[524] += 2;
 			hdr->data[544] = 0;
 			hdr->data[545] = 8;
 		}
 		if (ipc.fault == F_THIRD_BAD)
 			hdr->dst++;
 		if (ipc.fault == F_THIRD_WRITE)
+			hdr->data[551] = RPMB_WRITE_DATA;
+		if (ipc.replies == 2 && ipc.fault == F_THIRD_PEER)
+			hdr->src = ipc.chan.remote + 1;
+		if (ipc.replies == 3 && ipc.fault == F_FOURTH_BAD)
+			hdr->flags = 1;
+		if (ipc.replies == 3 && ipc.fault == F_FOURTH_WRITE)
 			hdr->data[551] = RPMB_WRITE_DATA;
 	}
 	if (ipc.fault == F_WRITE)
@@ -152,6 +165,10 @@ static int wait_for_completion_timeout(int *event, long timeout)
 		assert(ipc.replies == 2);
 		deliver(true);
 	}
+	if (ipc.fault == F_FOURTH_LATE) {
+		assert(ipc.replies == 3);
+		deliver(true);
+	}
 	return 0;
 }
 
@@ -187,13 +204,14 @@ static void tipc_chan_put_txbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
 	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit);
-	if (ipc.fault == F_TX_FAIL || (ipc.replies == 1 && ipc.fault == F_COUNTER_TX_FAIL))
+	if (ipc.fault == F_TX_FAIL || (ipc.replies == 1 && ipc.fault == F_COUNTER_TX_FAIL) ||
+	    (ipc.replies == 2 && ipc.fault == F_THIRD_TX_FAIL))
 		return -EIO;
 	ipc.queued = mb->wpos - sizeof(struct tipc_msg_hdr);
 	assert(ipc.queued == 24 + 512);
 	if (!ipc.replies) {
 		memcpy(&ipc.packet, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
-	} else {
+	} else if (ipc.replies == 1) {
 		struct shiba_storage_reply counter = {};
 		const struct rpmb_frame *frame = &counter.payload.frames[0];
 
@@ -202,20 +220,33 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		assert(frame->req_resp == htobe16(RPMB_GET_WRITE_COUNTER << 8));
 		assert(frame->nonce[0] == 6 && frame->write_counter == htobe32(17));
 		assert(!frame->addr && !frame->block_count);
+	} else {
+		struct shiba_storage_reply data = {};
+		const struct rpmb_frame *frame = &data.payload.frames[0];
+
+		memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+		assert(!data.result && data.op_id == htole32(9) && data.size == htole32(536));
+		assert(frame->req_resp == htobe16(RPMB_READ_DATA << 8));
+		assert(frame->nonce[0] == 7 && frame->addr == htobe16(8));
+		assert(frame->block_count == htobe16(1) && frame->data[0] == 0x51);
 	}
 	ipc.replies++;
 	tipc_chan_put_txbuf(chan, mb);
 	if (ipc.replies == 1 && ipc.fault == F_COUNTER_SHORT)
 		sim.fault = COUNTER_TAIL;
+	if (ipc.replies == 2 && ipc.fault == F_THIRD_SHORT)
+		sim.fault = TAIL;
 	if (ipc.replies == 1 && ipc.fault == F_COUNTER_LOST) {
 		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
 		return 0;
 	}
 	if (ipc.replies == 2 && (ipc.fault == F_THIRD_TIMEOUT || ipc.fault == F_THIRD_LATE))
 		return 0;
+	if (ipc.replies == 3 && (ipc.fault == F_FOURTH_TIMEOUT || ipc.fault == F_FOURTH_LATE))
+		return 0;
 	if (ipc.fault != F_NO_NEXT && ipc.fault != F_LATE_NEXT)
 		deliver(true);
-	if (ipc.fault == F_COUNTER_DUP)
+	if (ipc.fault == F_COUNTER_DUP || (ipc.replies == 2 && ipc.fault == F_THIRD_DUP))
 		deliver(true);
 	return 0;
 }
@@ -242,7 +273,7 @@ static size_t first_exchange(const void *input, size_t size, struct shiba_storag
 	assert(size == sizeof(first.request));
 	first = (typeof(first)){};
 	first_event = 0;
-	ipc = (typeof(ipc)){ .input = input, .fault = fault, .counter_next = reply_limit == 2 };
+	ipc = (typeof(ipc)){ .input = input, .fault = fault, .counter_next = reply_limit >= 2 };
 	int ret = shiba_storage_first_read(dev, session, &next);
 
 	assert(first.phase == FIRST_DONE && !first_lock && !first.chan);
@@ -275,7 +306,32 @@ static void check_first_trigger(const void *msg)
 		unsigned int replies;
 	} trials[] = {
 #ifdef CONFIG_SHIBA_STORAGE_COUNTER_TEST
+#ifdef CONFIG_SHIBA_STORAGE_THIRD_TEST
+		{ F_OK, "read-last\n", 3, 3 },
+		{ F_THIRD_TIMEOUT, "third-timeout\n", 2, 2 },
+		{ F_THIRD_LATE, "third-timeout\n", 2, 2 },
+		{ F_THIRD_BAD, "third-channel-error\n", 2, 2 },
+		{ F_THIRD_COUNTER, "third-refused\n", 2, 2 },
+		{ F_THIRD_WRITE, "third-refused\n", 2, 2 },
+		{ F_THIRD_LAST, "third-refused\n", 2, 2 },
+		{ F_THIRD_PEER, "third-channel-error\n", 2, 2 },
+		{ F_THIRD_DUP, "third-channel-error\n", 2, 2 },
+		{ F_THIRD_SHORT, "third-error\n", 3, 2 },
+		{ F_THIRD_TX_FAIL, "third-error\n", 3, 2 },
+		{ F_FOURTH_TIMEOUT, "reply-timeout\n", 3, 3 },
+		{ F_FOURTH_LATE, "reply-timeout\n", 3, 3 },
+		{ F_FOURTH_BAD, "followup-error\n", 3, 3 },
+		{ F_FOURTH_WRITE, "other-frame\n", 3, 3 },
+		{ F_FOURTH_SINGLE, "read-single\n", 3, 3 },
+#else
 		{ F_OK, "read-last\n", 2, 2 },
+		{ F_THIRD_TIMEOUT, "reply-timeout\n", 2, 2 },
+		{ F_THIRD_LATE, "reply-timeout\n", 2, 2 },
+		{ F_THIRD_BAD, "followup-error\n", 2, 2 },
+		{ F_THIRD_COUNTER, "counter\n", 2, 2 },
+		{ F_THIRD_WRITE, "other-frame\n", 2, 2 },
+		{ F_THIRD_SINGLE, "read-single\n", 2, 2 },
+#endif
 		{ F_NO_NEXT, "counter-timeout\n", 1, 1 },
 		{ F_BAD_NEXT, "counter-channel-error\n", 1, 1 },
 		{ F_COUNTER_WRITE, "counter-refused\n", 1, 1 },
@@ -286,12 +342,6 @@ static void check_first_trigger(const void *msg)
 		{ F_COUNTER_TX_FAIL, "counter-error\n", 2, 1 },
 		{ F_COUNTER_LOST, "counter-channel-error\n", 1, 1 },
 		{ F_COUNTER_PEER, "counter-channel-error\n", 1, 1 },
-		{ F_THIRD_TIMEOUT, "reply-timeout\n", 2, 2 },
-		{ F_THIRD_LATE, "reply-timeout\n", 2, 2 },
-		{ F_THIRD_BAD, "followup-error\n", 2, 2 },
-		{ F_THIRD_COUNTER, "counter\n", 2, 2 },
-		{ F_THIRD_WRITE, "other-frame\n", 2, 2 },
-		{ F_THIRD_SINGLE, "read-single\n", 2, 2 },
 #else
 		{ F_OK, "counter\n", 1, 1 },
 		{ F_NO_NEXT, "reply-timeout\n", 1, 1 },

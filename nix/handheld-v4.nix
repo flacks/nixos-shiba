@@ -3,12 +3,13 @@
 # with the kernel instead, so this trial needs only a temporary boot.img.
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
 , reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false, storageFirst ? false
-, storageCounter ? false }:
+, storageCounter ? false, storageThird ? false }:
 let
-  reader = storageFirst || storageCounter;
+  counter = storageCounter || storageThird;
+  reader = storageFirst || counter;
   usb = reconnect || readyTest || geometryTest || storageProbe || reader;
   trusty = keymint || keymintTest || storageProbe || reader;
-  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter ];
+  profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter storageThird ];
 in
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 kernel.overrideAttrs (old: {
@@ -16,6 +17,7 @@ kernel.overrideAttrs (old: {
     else if storageProbe then "shiba-storage-probe"
     else if storageFirst then "shiba-storage-first"
     else if storageCounter then "shiba-storage-counter"
+    else if storageThird then "shiba-storage-third"
     else if geometryTest then "shiba-ufs-geometry"
     else if readyTest then "shiba-ufs-ready"
     else if reconnect then "shiba-usb-reconnect"
@@ -33,7 +35,8 @@ kernel.overrideAttrs (old: {
     ++ (if trusty then [ ../patches/shiba-trusty-keymint.patch ] else [ ])
     ++ (if storageProbe then [ ../patches/shiba-storage-probe.patch ] else [ ])
     ++ (if reader then [ ../patches/shiba-storage-first.patch ] else [ ])
-    ++ (if storageCounter then [ ../patches/shiba-storage-counter.patch ] else [ ])
+    ++ (if counter then [ ../patches/shiba-storage-counter.patch ] else [ ])
+    ++ (if storageThird then [ ../patches/shiba-storage-third.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -61,10 +64,11 @@ kernel.overrideAttrs (old: {
     ${if trusty then "bash scripts/config --enable VIRTUALIZATION --enable KVM --enable SHIBA_TRUSTY_TRANSPORT" else ""}
     ${if storageProbe then "bash scripts/config --enable SHIBA_STORAGE_PROBE" else ""}
     ${if reader then "bash scripts/config --enable SHIBA_UFS_TRUSTY_READ --enable SHIBA_STORAGE_FIRST_TEST" else ""}
-    ${if storageCounter then "bash scripts/config --enable SHIBA_STORAGE_COUNTER_TEST" else ""}
+    ${if counter then "bash scripts/config --enable SHIBA_STORAGE_COUNTER_TEST" else ""}
+    ${if storageThird then "bash scripts/config --enable SHIBA_STORAGE_THIRD_TEST" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data

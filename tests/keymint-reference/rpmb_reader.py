@@ -75,7 +75,7 @@ def storage_headers(fixture, kernel):
         (headers / header).touch()
 
 
-def build(tmp, kernel, standalone=False, counter=False):
+def build(tmp, kernel, standalone=False, counter=False, third=False):
     fixture = tmp / "reader"
     headers = fixture / "linux"
     headers.mkdir(parents=True)
@@ -120,8 +120,10 @@ def build(tmp, kernel, standalone=False, counter=False):
     reader = Path(__file__).with_name("rpmb-reader.c")
     if standalone:
         output = fixture / "test"
-        if counter:
+        if counter or third:
             flags.append("-DCONFIG_SHIBA_STORAGE_COUNTER_TEST=1")
+        if third:
+            flags.append("-DCONFIG_SHIBA_STORAGE_THIRD_TEST=1")
         subprocess.run([*flags, "-DREADER_TEST", reader, adapter, "-o", output], check=True)
         return output
     objects = []
@@ -133,7 +135,7 @@ def build(tmp, kernel, standalone=False, counter=False):
 
 
 if __name__ == "__main__":
-    for counter in (False, True):
+    for counter, third in ((False, False), (True, False), (True, True)):
         with tempfile.TemporaryDirectory() as work:
-            binary = build(Path(work), Path(sys.argv[1]), standalone=True, counter=counter)
+            binary = build(Path(work), Path(sys.argv[1]), standalone=True, counter=counter, third=third)
             subprocess.run([binary], timeout=10, check=True)
