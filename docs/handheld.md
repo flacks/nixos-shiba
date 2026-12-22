@@ -734,6 +734,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 2de9c77f2b05 93d1c7524721 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 93d1c7524721 34036a9a7aef -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-follow.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 34036a9a7aef b91f533158bd -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-next.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 b91f533158bd a3dd6391eea2 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-sequence.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 a3dd6391eea2 7cb5ff6c6f89 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-crypt.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -749,10 +750,10 @@ the plain `kernel-handheld` output.
 Reuse the Mobile NixOS LUKS provider interface used on OnePlus 8. Shiba needs
 a Pixel-specific key service. The vendor manifests identify Trusty KeyMint
 as the default instance and Citadel as StrongBox. The USB diagnostic reached
-Trusty KeyMint in stage 1. The bounded storage trial now verifies one
-disposable AES-256-GCM generation before disk unlock. Hardware encryption,
-cross-boot key reuse and automatic unlock remain untested. The handheld
-profile still rejects automatic providers.
+Trusty KeyMint in stage 1. A [disposable AES-256-GCM test](#disposable-keymint-round-trip-across-boots)
+recovered a message before disk unlock on two boots of the same USB image.
+Release under other boot conditions remains unqualified. The handheld
+profile still rejects automatic providers and requires the passphrase.
 
 ### Hardware-info probe
 
@@ -880,9 +881,10 @@ Polling for 12 seconds yielded no event. A fresh hardware-info connection
 timed out at the driver's five-second limit, and another attempt over a
 minute later did the same. Linux still exposed the IPC device and served
 stage 1 over SSH. No KeyMint status code or key blob came back. Neither
-boot produced a sample, so cross-boot recovery remains untested.
-The later [bounded storage trial](#bounded-reads-after-generation-admission)
-completed generation after servicing three additional reads.
+boot produced a sample. The [bounded storage trial](#bounded-reads-after-generation-admission)
+completed generation after servicing three additional reads. The
+[two-boot trial](#disposable-keymint-round-trip-across-boots) then
+exercised both client modes with that storage service.
 
 #### Host interoperability test
 
@@ -924,8 +926,8 @@ missing service responds. Each successful run called the factory-reset
 secret provider once for generation and once per Begin, including both
 decryption attempts. Hardware info used neither provider. This verifies
 the packet format and shows why generating a blob elsewhere would still
-leave a storage dependency at unlock. Persistence on the Pixel remains
-untested.
+leave a storage dependency at unlock. See the [hardware trial](#disposable-keymint-round-trip-across-boots)
+for the separate test on the Pixel.
 
 #### Read-only provider test
 
@@ -3222,7 +3224,7 @@ remained in unlocked NixOS, ready for a fresh boot of the next control.
 
 #### Bounded reads after generation admission
 
-The current `storageFollowKernel` and `--storage-follow` image use trial
+The third revision of `storageFollowKernel` and `--storage-follow` used trial
 `storage-follow-3`, marker `shiba.storage_follow=3` and trigger
 `generate-read-sequence`. The extra patch extends the preceding limit
 to eight canonical two-block reads after the fixed GenerateKey admission.
@@ -3264,10 +3266,9 @@ without receiving another storage request. GenerateKey had already
 returned successfully. Both the precheck and postcheck returned matching
 TEE version 3 hardware information.
 
-This verifies one live generation request with read-only storage support
-before LUKS unlock. It does not yet verify encryption, decryption,
-cross-boot reuse of a key blob or automatic disk unlock. No backing-file
-operation, RPMB data write or disk enrollment was enabled.
+This revision verified one live generation request with read-only storage
+support before LUKS unlock. It stopped before encryption or decryption.
+No backing-file operation, RPMB data write or disk enrollment was enabled.
 
 SSH passphrase unlock reached the installed generation on the same boot.
 Both fresh readbacks matched all 36 opening ranges, with unchanged slot
@@ -3275,6 +3276,83 @@ flags and no boot-component writes. Kernel, service and USB error checks
 passed, including a 1 MiB USB round trip. The storage summary remained
 unchanged after unlock. UART capture ended with zero transmitted bytes
 and no errors. The phone remained in unlocked NixOS.
+
+#### Disposable KeyMint round trip across boots
+
+The current `storageFollowKernel` and `--storage-follow` image use
+`storage-follow-4`, marker `shiba.storage_follow=4` and the one-shot
+trigger `disposable-crypt`. Use the v4 build variables from the
+[hardware-info probe](#hardware-info-probe) and the same preflight.
+
+```sh
+testclient=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-keymint-test)
+testkernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageFollowKernel")
+python3 -B tests/handheld-image.py --storage-follow "$testkernel" "$initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+testimage="$HOME/shiba-private/storage-follow-4.img"
+python3 -B tools/shiba-handheld.py --storage-follow --kernel "$testkernel" --ramdisk "$initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$testimage"
+sha256sum "$testclient/bin/shiba-keymint-test"
+```
+
+On each verified USB boot, prepare the checked client in a private
+directory under `/run` before starting the storage trial. With the root
+still locked, write `disposable-crypt` followed by a newline to
+`/sys/bus/platform/devices/13200000.ufs/shiba_storage_first` from a
+background job. This write blocks until the trial closes. Wait up to
+15 seconds for the adjacent `shiba_storage_ready` attribute to report
+`ready`, stopping on `closed` or a failed trigger. Run the client once
+during readiness, wait for the job and read the summary from
+`shiba_storage_first`. Check the client result independently. The proxy
+may time out waiting for another request after the client has exited
+successfully.
+
+One channel per boot can use either of two paths. The first starts with
+the fixed GenerateKey request, encrypts the public test message, then
+decrypts twice. The second starts with the two decryptions. Each Finish
+must match its Begin handle. The client checks the recovered plaintext
+and requires `VERIFICATION_FAILED` after changing the tag. The kernel
+checks the request order and format.
+The `keymint=1` field records admission on either path.
+
+The follow-up window allows at most sixteen two-block reads across all
+operations, with up to 31 storage replies including startup. The existing
+UFS and missing-file restrictions still apply. The host tests cover both
+paths, out-of-order requests, a competing channel and exhausted budgets.
+
+Run `shiba-keymint-test --create sample` and then `--check sample` on a
+fresh boot of the identical USB image. Use the [disposable sample
+procedure](#disposable-keymint-test) for transfer and cleanup. Keep the
+disk closed until the client exits and the storage connection closes.
+Unlock with the independent passphrase after each test.
+
+On the first USB boot, the client generated a TEE AES-256-GCM key with
+version-tag presence `os=0 patch=0 vendor=0 boot=1`. It encrypted the fixed
+32-byte message, recovered it and observed `VERIFICATION_FAILED` for the
+changed tag. The storage summary matched the generation-only run, with
+four distinct startup pairs and three more distinct two-block reads
+during the trial. The client succeeded before the five-second storage
+timeout. The phone-side copy was removed after transfer to private
+RAM-backed storage on the workstation.
+
+After a clean restart, the boot ID changed and the USB image was
+byte-identical. With LUKS still closed, `--check` recovered the original
+message using the saved envelope without issuing GenerateKey or encrypting
+again. KeyMint again rejected the modified tag. The storage summary
+matched the first boot exactly, including 14 replies and three distinct
+follow-up reads. KeyMint reported TEE version 3 before and after each
+test. Both copies of the disposable sample were removed.
+
+This establishes reuse across a clean restart into the same image.
+It leaves a full power cycle, boot authorization and update behavior
+untested. Neither run used a disk key, opened a backing file, wrote RPMB
+data or changed LUKS enrollment.
+
+After each SSH passphrase unlock the installed generation started on
+the same boot. Two readbacks matched all 36 opening ranges each time.
+Slot flags were unchanged and no boot-component writes were recorded.
+Both runs passed the kernel, service, display, touch and USB checks,
+including a 1 MiB echo. UART capture reported no errors and transmitted
+zero bytes on both runs.
 
 #### Trusty log counters
 
@@ -3412,9 +3490,10 @@ not identify a specific missing Trusty dependency.
 
 ### Qualification sequence
 
-1. In a separate isolated test, check which KeyMint operations are available
-   before Android initialization. Test wrapping and releasing disposable data
-   across cold boots.
+1. Repeat the [two-boot test](#disposable-keymint-round-trip-across-boots)
+   across a full power cycle. The clean-restart test already covers
+   generation, encryption, authenticated decryption and rejection of a
+   modified tag before Android initialization.
 2. Determine whether an untrusted replacement kernel can also request release.
    The [Android attestation specification](https://source.android.com/docs/security/features/keystore/attestation)
    describes the unlocked boot state. Hardware custody alone does not establish

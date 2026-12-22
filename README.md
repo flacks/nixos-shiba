@@ -21,11 +21,11 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   USB networking and watchdog handoff.
 - A separate [USB diagnostic](docs/handheld.md#hardware-info-probe) reached
   Trusty KeyMint before LUKS unlock and again in the installed system.
-  The [bounded storage trial](docs/handheld.md#bounded-reads-after-generation-admission)
-  generated a disposable TEE AES-256-GCM key before LUKS unlock after
-  servicing three distinct two-block reads. Encryption, cross-boot key reuse
-  and automatic unlock remain untested on hardware. Disk unlock still
-  requires the passphrase.
+  The [two-boot test](docs/handheld.md#disposable-keymint-round-trip-across-boots)
+  encrypted a disposable message with a TEE AES-256-GCM key and recovered
+  it before disk unlock, both immediately and after a clean restart into
+  the same USB image. KeyMint rejected an altered tag on both boots.
+  Disk unlock still requires the passphrase.
 - The read-only RAM profiles remain available for recovery and experiments.
 
 **The development handset currently uses USB boot for NixOS.** A GrapheneOS

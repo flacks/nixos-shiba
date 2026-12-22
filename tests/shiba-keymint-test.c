@@ -11,8 +11,18 @@
 
 #ifdef FILTER_TEST
 typedef uint8_t u8;
+#define CONFIG_SHIBA_STORAGE_FOLLOW_TEST 1
 #include "shiba-keymint-test.h"
 #include "shiba-keymint-generate.h"
+static struct {
+	enum { FIRST_IDLE, FIRST_FOLLOWUP, FIRST_DONE } phase;
+	bool ready_sent, keymint_claimed;
+} first;
+static bool first_lock;
+#define mutex_lock(p) do { assert(!*(p)); *(p) = true; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = false; } while (0)
+#include "claim.h"
+#include "shiba-storage-crypt.h"
 static struct shiba_km_test filter;
 #endif
 
@@ -49,7 +59,7 @@ static void exchange_mock(int fd, const struct packet *request, const struct pac
 	assert(read(fd, actual, sizeof(actual)) == (ssize_t)request->n);
 	assert(!memcmp(actual, request->data, request->n));
 #ifdef FILTER_TEST
-	assert(km_test_allow(&filter, actual, request->n));
+	assert(shiba_storage_crypt_allow(&filter, actual, request->n));
 	km_test_reply(&filter, answer->data, answer->n);
 #endif
 	assert(write(fd, answer->data, answer->n) == (ssize_t)answer->n);
@@ -58,6 +68,9 @@ static void exchange_mock(int fd, const struct packet *request, const struct pac
 static void simulate(int fd, struct envelope e)
 {
 	struct packet request, answer;
+#ifdef FILTER_TEST
+	first = (typeof(first)){ .phase = FIRST_FOLLOWUP, .ready_sent = true };
+#endif
 	assert(generate_request(&request));
 	creation(&answer, &e);
 	exchange_mock(fd, &request, &answer);
@@ -89,6 +102,47 @@ static void simulate(int fd, struct envelope e)
 }
 
 #ifdef FILTER_TEST
+static void check_window(const struct envelope *e)
+{
+	struct packet gen, enc, dec, finish, reply;
+	struct shiba_km_test owner = {}, other = {};
+
+	assert(generate_request(&gen) && begin_request(&enc, e, true));
+	assert(begin_request(&dec, e, false) && finish_request(&finish, e, false, -400));
+	begin_reply(&reply, e, false, -400);
+	first = (typeof(first)){};
+	assert(!shiba_storage_crypt_allow(&owner, dec.data, dec.n));
+	first.phase = FIRST_FOLLOWUP;
+	assert(!shiba_storage_crypt_allow(&owner, dec.data, dec.n));
+	first.ready_sent = true;
+	assert(!shiba_storage_crypt_allow(&owner, enc.data, enc.n));
+	for (size_t n = 0; n < dec.n; ++n)
+		assert(!shiba_storage_crypt_allow(&owner, dec.data, n));
+	assert(!owner.step && !first.keymint_claimed);
+	for (int pass = 0; pass < 2; pass++) {
+		assert(shiba_storage_crypt_allow(&owner, dec.data, dec.n));
+		assert(!shiba_storage_crypt_allow(&owner, dec.data, dec.n));
+		assert(!shiba_storage_crypt_allow(&owner, gen.data, gen.n));
+		assert(!shiba_storage_crypt_allow(&other, gen.data, gen.n));
+		assert(!shiba_storage_crypt_allow(&other, dec.data, dec.n));
+		assert(!shiba_storage_crypt_allow(&owner, finish.data, finish.n));
+		km_test_reply(&owner, reply.data, reply.n);
+		assert(!shiba_storage_crypt_allow(&other, finish.data, finish.n));
+		assert(!shiba_storage_crypt_allow(&owner, enc.data, enc.n));
+		assert(shiba_storage_crypt_allow(&owner, finish.data, finish.n));
+		assert(!shiba_storage_crypt_allow(&owner, finish.data, finish.n));
+	}
+	assert(!shiba_storage_crypt_allow(&owner, dec.data, dec.n));
+	assert(!shiba_storage_crypt_allow(&other, gen.data, gen.n));
+	first.keymint_claimed = false;
+	assert(shiba_storage_crypt_allow(&other, gen.data, gen.n));
+	assert(!shiba_storage_crypt_allow(&other, dec.data, dec.n));
+	first.phase = FIRST_DONE;
+	assert(!shiba_storage_crypt_allow(&other, enc.data, enc.n));
+	assert(!first_lock);
+	puts("Disposable storage window passed cold reopen, channel ownership, order and closure");
+}
+
 static void inspect(struct envelope *e)
 {
 	struct packet m, result;
@@ -219,6 +273,7 @@ int main(void)
 	assert(!chmod("envelope", 0600) && !truncate("envelope", 12) && !load("envelope", &e));
 	assert(!unlink("envelope") && !chdir("..") && !rmdir(dir));
 #ifdef FILTER_TEST
+	check_window(&sample);
 	inspect(&sample);
 #endif
 	puts("Disposable KeyMint protocol and private file checks passed (simulated)");

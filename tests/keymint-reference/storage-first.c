@@ -16,8 +16,8 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
-enum { reply_limit = 12, follow_limit = 8 };
-static const char trigger[] = "generate-read-sequence\n", wrong_trigger[] = "generate-read-two\n";
+enum { reply_limit = 12, follow_limit = 16 };
+static const char trigger[] = "disposable-crypt\n", wrong_trigger[] = "generate-read-sequence\n";
 #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
 enum { reply_limit = 12 };
 static const char trigger[] = "ready-generate\n", wrong_trigger[] = "ready-once\n";
@@ -118,7 +118,7 @@ enum first_fault {
 	F_FOLLOW_WRITE_FIRST, F_FOLLOW_ALLOC, F_FOLLOW_SHORT_TX, F_FOLLOW_TX_FAIL,
 	F_FOLLOW_IO_SHORT, F_FOLLOW_DUP, F_FOLLOW_DROP,
 	F_FOLLOW_SAME, F_FOLLOW_SECOND_PEER, F_FOLLOW_SECOND_SHORT, F_FOLLOW_SECOND_DUP,
-	F_FOLLOW_CYCLE, F_FOLLOW_EIGHTH_SHORT, F_FOLLOW_EIGHTH_PEER, F_FOLLOW_MIDDLE_COMMAND,
+	F_FOLLOW_CYCLE, F_FOLLOW_FINAL_SHORT, F_FOLLOW_FINAL_PEER, F_FOLLOW_MIDDLE_COMMAND,
 };
 
 static bool follow_case(enum first_fault fault)
@@ -351,7 +351,7 @@ static void deliver(bool next)
 		mb.wpos = sizeof(*hdr) + hdr->len;
 		if ((!ipc.follow && ipc.fault == F_FOLLOW_PEER) ||
 		    (ipc.follow == 1 && ipc.fault == F_FOLLOW_SECOND_PEER) ||
-		    (ipc.follow == 7 && ipc.fault == F_FOLLOW_EIGHTH_PEER))
+		    (ipc.follow == 15 && ipc.fault == F_FOLLOW_FINAL_PEER))
 			hdr->src++;
 		if (!ipc.follow && ipc.fault == F_FOLLOW_FLAGS)
 			hdr->data[8] = 1;
@@ -404,14 +404,14 @@ static int wait_for_completion_timeout(int *event, long timeout)
 		assert(shiba_storage_ready_show(NULL, NULL, phase) > 0);
 		assert(!strcmp(phase, first.phase == FIRST_DONE ? "closed\n" : "ready\n"));
 #ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
-		bool live = first.phase == FIRST_FOLLOWUP && !first.generate_claimed;
+		bool live = first.phase == FIRST_FOLLOWUP && !first.keymint_claimed;
 		assert(shiba_storage_generate_claim(shiba_generate_request,
 			       sizeof(shiba_generate_request) - 1) == live);
 		assert(!shiba_storage_generate_claim(shiba_generate_request,
 			        sizeof(shiba_generate_request) - 1));
 #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
 		if (follow_case(ipc.fault) && first.phase == FIRST_FOLLOWUP &&
-		    first.generate_claimed && !ipc.follow_requested) {
+		    first.keymint_claimed && !ipc.follow_requested) {
 			ipc.follow_requested = true;
 			if (ipc.fault == F_FOLLOW_IO_SHORT)
 				sim.fault = PAIR_LAST;
@@ -532,7 +532,7 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		}
 	} else if (ipc.ready) {
 		struct shiba_storage_reply data = {};
-		assert(follow_limit == 8 && follow_case(ipc.fault) && ipc.follow < 8);
+		assert(follow_limit == 16 && follow_case(ipc.fault) && ipc.follow < 16);
 		assert(ipc.queued == 1048 && ipc.absent == 2);
 		memcpy(&data, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
 		assert(!data.result && data.op_id == htole32(117 + ipc.follow) && data.size == htole32(1048));
@@ -631,7 +631,7 @@ static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 	     (ipc.follow == follow_limit && ipc.fault == F_FOLLOW_IDLE)))
 		return 0;
 	if ((ipc.follow == 1 && ipc.fault == F_FOLLOW_SECOND_SHORT) ||
-	    (ipc.follow == 7 && ipc.fault == F_FOLLOW_EIGHTH_SHORT))
+	    (ipc.follow == 15 && ipc.fault == F_FOLLOW_FINAL_SHORT))
 		sim.fault = PAIR_LAST;
 	if (ipc.fault != F_NO_NEXT && ipc.fault != F_LATE_NEXT)
 		deliver(true);
@@ -805,11 +805,11 @@ static void check_first_trigger(const void *msg)
 		{ F_READY_DROP, "ready-channel-error\n", 8, 11 },
 #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
 		{ F_READY_LATE, "follow-timeout\n", 8, 11 },
-		{ F_FOLLOW_OK, "read-pair\n", 16, 19 },
-		{ F_FOLLOW_IDLE, "follow-timeout\n", 16, 19 },
+		{ F_FOLLOW_OK, "read-pair\n", 24, 27 },
+		{ F_FOLLOW_IDLE, "follow-timeout\n", 24, 27 },
 		{ F_FOLLOW_WRITE, "other-frame\n", 9, 12 },
 		{ F_FOLLOW_COMMAND, "other\n", 9, 12 },
-		{ F_FOLLOW_CAP, "read-pair\n", 20, 23 },
+		{ F_FOLLOW_CAP, "read-pair\n", 28, 31 },
 		{ F_FOLLOW_PRECLAIM, "read-pair\n", 8, 11 },
 		{ F_FOLLOW_PEER, "ready-channel-error\n", 8, 11 },
 		{ F_FOLLOW_FLAGS, "flagged\n", 8, 11 },
@@ -821,13 +821,13 @@ static void check_first_trigger(const void *msg)
 		{ F_FOLLOW_IO_SHORT, "follow-error\n", 9, 11 },
 		{ F_FOLLOW_DUP, "follow-channel-error\n", 8, 11 },
 		{ F_FOLLOW_DROP, "follow-channel-error\n", 8, 11 },
-		{ F_FOLLOW_SAME, "read-pair\n", 16, 19 },
+		{ F_FOLLOW_SAME, "read-pair\n", 24, 27 },
 		{ F_FOLLOW_SECOND_PEER, "follow-channel-error\n", 9, 12 },
 		{ F_FOLLOW_SECOND_SHORT, "follow-error\n", 10, 12 },
 		{ F_FOLLOW_SECOND_DUP, "follow-channel-error\n", 9, 12 },
-		{ F_FOLLOW_CYCLE, "read-pair\n", 16, 19 },
-		{ F_FOLLOW_EIGHTH_SHORT, "follow-error\n", 16, 18 },
-		{ F_FOLLOW_EIGHTH_PEER, "follow-channel-error\n", 15, 18 },
+		{ F_FOLLOW_CYCLE, "read-pair\n", 24, 27 },
+		{ F_FOLLOW_FINAL_SHORT, "follow-error\n", 24, 26 },
+		{ F_FOLLOW_FINAL_PEER, "follow-channel-error\n", 23, 26 },
 		{ F_FOLLOW_MIDDLE_COMMAND, "other\n", 12, 15 },
 #else
 		{ F_READY_LATE, "ready-timeout\n", 8, 11 },
@@ -945,8 +945,8 @@ static void check_first_trigger(const void *msg)
 			ready = 1;
 		switch (trials[i].fault) {
 		case F_FOLLOW_OK: case F_FOLLOW_IDLE: case F_FOLLOW_CAP:
-		case F_FOLLOW_SAME: case F_FOLLOW_CYCLE: follow = 8; break;
-		case F_FOLLOW_EIGHTH_SHORT: case F_FOLLOW_EIGHTH_PEER: follow = 7; break;
+		case F_FOLLOW_SAME: case F_FOLLOW_CYCLE: follow = 16; break;
+		case F_FOLLOW_FINAL_SHORT: case F_FOLLOW_FINAL_PEER: follow = 15; break;
 		case F_FOLLOW_MIDDLE_COMMAND: follow = 4; break;
 		case F_FOLLOW_WRITE: case F_FOLLOW_COMMAND: case F_FOLLOW_SECOND_PEER:
 		case F_FOLLOW_SECOND_SHORT: case F_FOLLOW_SECOND_DUP: follow = 1; break;
@@ -961,7 +961,7 @@ static void check_first_trigger(const void *msg)
 		case F_FOLLOW_TX_FAIL: case F_FOLLOW_IO_SHORT: case F_FOLLOW_DUP:
 		case F_FOLLOW_DROP: seen = 1; break;
 		case F_FOLLOW_SECOND_SHORT: case F_FOLLOW_SECOND_DUP: seen = 2; break;
-		case F_FOLLOW_EIGHTH_SHORT: seen = 8; break;
+		case F_FOLLOW_FINAL_SHORT: seen = 16; break;
 		default: break;
 		}
 		unsigned unique = trials[i].fault == F_FOLLOW_SAME ? 1 :
@@ -1158,7 +1158,7 @@ static void check_first_channel(void)
 		altered[n] ^= 1;
 	}
 	assert(!shiba_storage_generate_claim(altered, sizeof(altered)));
-	assert(!first.generate_claimed);
+	assert(!first.keymint_claimed);
 	assert(shiba_storage_generate_claim(altered, sizeof(altered) - 1));
 	assert(!shiba_storage_generate_claim(altered, sizeof(altered) - 1));
 	first = (typeof(first)){};

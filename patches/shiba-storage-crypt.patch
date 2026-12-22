@@ -1,0 +1,176 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 5af7352247e29349bd19db5c2babc4ededff055d..d611bdb4b1b90a43bde29e038e152bad21a0805f 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -98,7 +98,8 @@ config SHIBA_STORAGE_GENERATE_TEST
+ config SHIBA_STORAGE_FOLLOW_TEST
+-	bool "Shiba bounded reads after generation admission"
++	bool "Shiba bounded storage for disposable KeyMint round trips"
+ 	depends on SHIBA_STORAGE_GENERATE_TEST
+ 	help
+-	  Require generate-read-sequence. After admitting the fixed GenerateKey
+-	  request, answer up to eight canonical two-block reads from the same peer.
++	  Require disposable-crypt. Admit one disposable generation and round
++	  trip, or one reopen check, while the storage proxy is ready. Answer
++	  at most sixteen canonical two-block reads from the same peer.
+ 	  Stop at any other request or the five-second follow-up timeout.
+diff --git a/drivers/trusty/shiba-keymint-test.h b/drivers/trusty/shiba-keymint-test.h
+index 7240589bc27935454f71030199ca97d4f3dc951a..b7a589d163c62a72226bf46ea5cbe52bff03eef8 100644
+--- a/drivers/trusty/shiba-keymint-test.h
++++ b/drivers/trusty/shiba-keymint-test.h
+@@ -17,2 +17,5 @@ struct shiba_km_test {
+ 	bool encrypt;
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++	u8 step;
++#endif
+ };
+diff --git a/drivers/trusty/shiba-storage-crypt.h b/drivers/trusty/shiba-storage-crypt.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5829b43fb659b5310b443d073e83ce411eae21a9
+--- /dev/null
++++ b/drivers/trusty/shiba-storage-crypt.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included after the one-shot storage client. The caller holds dn->lock.
++ * One channel per boot can create the disposable sample or reopen it.
++ * Advance before TX allocation, including when that allocation fails.
++ */
++static bool shiba_storage_crypt_allow(struct shiba_km_test *test, const u8 *data, size_t len)
++{
++	enum { START, ENC_BEGIN, ENC_FINISH, DEC_BEGIN, DEC_FINISH,
++	       TAG_BEGIN, TAG_FINISH, DONE };
++	bool allowed = false;
++	u8 step = test->step;
++
++	if (step == START && shiba_storage_generate_claim(data, len)) {
++		test->step = ENC_BEGIN;
++		return true;
++	}
++	mutex_lock(&first_lock);
++	if (!first.ready_sent || first.phase != FIRST_FOLLOWUP ||
++	    first.keymint_claimed != (step != START))
++		goto out;
++
++	/* Reopening omits generation and encryption. Both paths end with
++	 * decryption followed by the client's changed-tag control.
++	 */
++	if (step == START)
++		step = DEC_BEGIN;
++	switch (step) {
++	case ENC_BEGIN:
++	case DEC_BEGIN:
++	case TAG_BEGIN:
++		if (len < 5 || data[4] != (step != ENC_BEGIN) ||
++		    !km_test_begin(data, data + len))
++			goto out;
++		test->len = 0;
++		break;
++	case ENC_FINISH:
++	case DEC_FINISH:
++	case TAG_FINISH:
++		if (len < 4 || memcmp(data, "\x82\x18\x33\x86", 4) ||
++		    test->encrypt != (step == ENC_FINISH) ||
++		    !km_test_allow(test, data, len))
++			goto out;
++		break;
++	default:
++		goto out;
++	}
++	first.keymint_claimed = true;
++	test->step = step + 1;
++	allowed = true;
++out:
++	mutex_unlock(&first_lock);
++	return allowed;
++}
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 14a0675c6984ded9ba3578067d2397bd495eb7b1..9fa84b5f20f297f5732b663d7f68fb8370c6600d 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -25,3 +25,3 @@ enum { FIRST_WALK_PAIRS = 8 };
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-enum { FIRST_FOLLOW_LIMIT = 8 };
++enum { FIRST_FOLLOW_LIMIT = 16 };
+ #endif
+@@ -47,3 +47,3 @@ static struct {
+ #ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+-	bool generate_claimed;
++	bool keymint_claimed;
+ #endif
+@@ -97,4 +97,4 @@ bool shiba_storage_generate_claim(const u8 *data, size_t len)
+ 	if (first.phase == FIRST_FOLLOWUP && first.ready_sent &&
+-	    !first.generate_claimed) {
+-		first.generate_claimed = true;
++	    !first.keymint_claimed) {
++		first.keymint_claimed = true;
+ 		allowed = true;
+@@ -143,3 +143,3 @@ static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
+ 	} else if (first.phase == FIRST_FOLLOWUP && first.ready_sent &&
+-		   first.generate_claimed && first.follow_seen < FIRST_FOLLOW_LIMIT &&
++		   first.keymint_claimed && first.follow_seen < FIRST_FOLLOW_LIMIT &&
+ 		   shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL) == SHIBA_PAIR) {
+@@ -646,3 +646,3 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 		 first.command.name ?: "none", first.command.bytes, first.command.flags,
+-		 first.ready_sent, first.generate_claimed, first.follow_sent,
++		 first.ready_sent, first.keymint_claimed, first.follow_sent,
+ 		 first.follow_seen, first.follow_distinct, first.follow_repeats);
+@@ -656,3 +656,3 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 		 first.command.name ?: "none", first.command.bytes, first.command.flags,
+-		 first.ready_sent, first.generate_claimed);
++		 first.ready_sent, first.keymint_claimed);
+ #elif defined(CONFIG_SHIBA_STORAGE_READY_TEST)
+diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
+index 47930f1a49738a4277d7060ca3e31b8bfd647a47..ed95566170f40add47739897aea3563d5cb8d5ff 100644
+--- a/drivers/trusty/trusty-ipc.c
++++ b/drivers/trusty/trusty-ipc.c
+@@ -1013,3 +1013,3 @@ EXPORT_SYMBOL(tipc_chan_destroy);
+ 
+-#ifdef CONFIG_SHIBA_KEYMINT_TEST
++#if defined(CONFIG_SHIBA_KEYMINT_TEST) || defined(CONFIG_SHIBA_STORAGE_FOLLOW_TEST)
+ #include "shiba-keymint-test.h"
+@@ -1021,4 +1021,8 @@ EXPORT_SYMBOL(tipc_chan_destroy);
+ 
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++static bool shiba_storage_crypt_allow(struct shiba_km_test *test, const u8 *data, size_t len);
++#endif
++
+ struct tipc_dn_chan {
+-#ifdef CONFIG_SHIBA_KEYMINT_TEST
++#if defined(CONFIG_SHIBA_KEYMINT_TEST) || defined(CONFIG_SHIBA_STORAGE_FOLLOW_TEST)
+ 	struct shiba_km_test test;
+@@ -1358,3 +1362,3 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 
+-#ifdef CONFIG_SHIBA_KEYMINT_TEST
++#if defined(CONFIG_SHIBA_KEYMINT_TEST) || defined(CONFIG_SHIBA_STORAGE_FOLLOW_TEST)
+ 	km_test_reply(&dn->test, (u8 *)mb->buf_va + mb->rpos, len);
+@@ -1384,3 +1388,3 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	size_t len = iov_iter_count(iter);
+-#ifdef CONFIG_SHIBA_KEYMINT_TEST
++#if defined(CONFIG_SHIBA_KEYMINT_TEST) || defined(CONFIG_SHIBA_STORAGE_FOLLOW_TEST)
+ 	u8 payload[KM_TEST_MAX];
+@@ -1399,3 +1403,9 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	if (len != sizeof(request) || memcmp(payload, request, sizeof(request))) {
+-#if defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
++#if defined(CONFIG_SHIBA_STORAGE_FOLLOW_TEST)
++		mutex_lock(&dn->lock);
++		allowed = shiba_storage_crypt_allow(&dn->test, payload, len);
++		mutex_unlock(&dn->lock);
++		if (!allowed)
++			return -EPERM;
++#elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
+ 		if (!shiba_storage_generate_claim(payload, len))
+@@ -2078,2 +2088,5 @@ static const unsigned int features[] = {
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
++#include "shiba-storage-crypt.h"
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_PROBE
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index 0cd08fe64c85b6c590e1b9fc28ed8072eabd47c9..058268d69e3036dc5a53bf22858b9d7eb04c07eb 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -23,3 +23,3 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ #ifdef CONFIG_SHIBA_STORAGE_FOLLOW_TEST
+-	static const char trigger[] = "generate-read-sequence\n";
++	static const char trigger[] = "disposable-crypt\n";
+ #elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)

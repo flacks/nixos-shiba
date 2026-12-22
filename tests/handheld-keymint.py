@@ -30,9 +30,12 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], timeout=10, check=True)
     # Exercise the separate AES test filter with messages from the actual
     # diagnostic client. Keep the hardware-info profile tests above unchanged.
+    storage = (Path(sys.argv[1]) / "drivers/trusty/shiba-storage-first.h").read_text()
+    begin = storage.index("bool shiba_storage_generate_claim(")
+    (Path(tmp) / "claim.h").write_text(storage[begin:storage.index("\n}", begin) + 2])
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                     "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                    "-DFILTER_TEST", "-I", Path(sys.argv[1]) / "drivers/trusty",
+                    "-DFILTER_TEST", "-I", tmp, "-I", Path(sys.argv[1]) / "drivers/trusty",
                     Path(__file__).with_name("shiba-keymint-test.c"), "-o", exe], check=True)
     subprocess.run([exe], cwd=tmp, timeout=12, check=True)
     trusty = Path(sys.argv[1]) / "drivers/trusty"
