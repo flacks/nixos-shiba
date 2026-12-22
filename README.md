@@ -57,9 +57,11 @@ before changing images.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
-local reset controls. The development kernel can now assert the
-endpoint reset line and restore its input mode with the radio disabled.
-Wi-Fi connectivity is still pending.
+local reset controls. With the radio disabled and the endpoint in reset,
+a temporary kernel opened and restored channel 1 PHY isolation. Both
+samples showed the oscillator selected and the external PLL unlocked.
+The regular development image keeps isolation read-only. Wi-Fi remains
+offline.
 
 ## How it fits together
 

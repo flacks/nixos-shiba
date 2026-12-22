@@ -14,6 +14,22 @@ case "$#:$*" in
     *) fail 'usage: shiba-wlan-pcie.sh [--baseline]' ;;
 esac
 
+# The PHY sample is printed before PERST returns to input mode.
+# Accept it only with the subsequent completion and one boot snapshot.
+check_snapshot() {
+    result=$(sed -n 's/^.*shiba-wlan-pcie: //p' |
+        sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
+                s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
+        tr '\n' '/')
+    isolated='channel 1 resources verified, PHY isolation enabled'
+    bypassed='channel 1 resources verified, PHY isolation bypassed'
+    case "$result" in
+        "$isolated/"|"$isolated/perst/"|"$isolated/phy/perst/") printf '%s\n' "$isolated" ;;
+        "$bypassed/") printf '%s\n' "$bypassed" ;;
+        *) fail 'expected one channel 1 snapshot and complete test reports' ;;
+    esac
+}
+
 dt=/sys/firmware/devicetree/base
 port=/sys/bus/platform/devices/13120000.pcie
 pins=/sys/kernel/debug/pinctrl
@@ -24,13 +40,7 @@ tr '\000' '\n' < "$dt/compatible" | grep -Fxq 'google,ZUMA SHIBA' || fail machin
 [ "$(tr -d '\000' < "$port/of_node/wlan/compatible")" = android,bcmdhd_wlan ] || fail endpoint
 if [ "$baseline" = no ]; then
     [ -d /sys/bus/pci/devices ] || fail 'PCI core'
-    result=$(dmesg | sed -n 's/^.*shiba-wlan-pcie: //p' |
-        sed '/^PERST input-low, output-low, input-low verified$/d')
-    case "$result" in
-        'channel 1 resources verified, PHY isolation enabled'|\
-        'channel 1 resources verified, PHY isolation bypassed') printf '%s\n' "$result" ;;
-        *) fail 'expected one channel 1 snapshot' ;;
-    esac
+    dmesg | check_snapshot
 fi
 
 show_pin() {

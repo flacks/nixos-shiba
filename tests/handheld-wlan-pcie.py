@@ -163,6 +163,15 @@ static int tensor_sec_update_bits(void *ctx, unsigned int reg, unsigned int mask
 {
     return 0;
 }
+#ifdef CONFIG_SHIBA_WLAN_PHY_TEST
+static int calls;
+static int tensor_sec_reg_rmw(void *ctx, unsigned int reg, unsigned int mask, unsigned int val)
+{
+    assert(reg == 0x3ec8 && mask == 1 && val <= 1);
+    calls++;
+    return -EIO;
+}
+#endif
 """
 checks = r"""
 int main(void) {
@@ -170,7 +179,24 @@ int main(void) {
     assert(ZUMA_PHY_CTRL_PCIE_GEN3A_1 == target);
     assert(regmap_check_range_table(NULL, target, &zuma_pmu_rd_table) == EXPECT_READ);
     assert(!regmap_check_range_table(NULL, target, &zuma_pmu_wr_table));
+    for (unsigned int i = 0; i < 32; i++) {
+        unsigned int bit = 1U << i;
+        if (i) {
+            assert(zuma_pmu_update_bits(NULL, target, bit, bit) == -EACCES);
+            assert(zuma_pmu_update_bits(NULL, target, 1, bit) == -EACCES);
+        }
+        assert(zuma_pmu_update_bits(NULL, target + 4, bit, bit) == -EACCES);
+    }
+    assert(zuma_pmu_update_bits(NULL, target, 0, 0) == -EACCES);
+    assert(zuma_pmu_update_bits(NULL, target, ~0U, 0) == -EACCES);
+#ifdef CONFIG_SHIBA_WLAN_PHY_TEST
+    assert(zuma_pmu_update_bits(NULL, target, 1, 1) == -EIO);
+    assert(zuma_pmu_update_bits(NULL, target, 1, 0) == -EIO);
+    assert(calls == 2);
+#else
     assert(zuma_pmu_update_bits(NULL, target, 1, 1) == -EACCES);
+    assert(zuma_pmu_update_bits(NULL, target, 1, 0) == -EACCES);
+#endif
     assert(!regmap_check_range_table(NULL, target - 4, &zuma_pmu_rd_table));
     assert(!regmap_check_range_table(NULL, target + 4, &zuma_pmu_rd_table));
     assert(regmap_check_range_table(NULL, ZUMA_PHY_CTRL_UFS, &zuma_pmu_wr_table));
@@ -179,12 +205,14 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "policy"
-    for enabled in (0, 1):
+    for enabled, phy in ((0, False), (1, False), (1, True)):
         flags = ["cc", "-Wall", "-Werror", "-O2", "-idirafter", kernel / "include",
                  f"-DEXPECT_READ={enabled}"]
         if enabled:
             flags.append("-DCONFIG_SHIBA_WLAN_PCIE_SNAPSHOT")
+        if phy:
+            flags.append("-DCONFIG_SHIBA_WLAN_PHY_TEST")
         subprocess.run([*flags, "-x", "c", "-", "-o", exe],
                        input=policy + regmap + pmu + checks, text=True, check=True)
         subprocess.run([exe], check=True)
-print("Zuma PCIe read restricted to the snapshot build. Writes and fast updates refused in both builds.")
+print("Zuma full writes refused in three builds. Only the PHY test allows channel 1 bit 0 updates.")

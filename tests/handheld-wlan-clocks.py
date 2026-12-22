@@ -410,7 +410,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
 print("WLAN clock and ELBI reads passed ownership, PM, 27 clock changes, isolation and PERST rollback tests.")
 
-setter = source[source.index("static int shiba_wlan_perst_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE")]
+action = source[source.index("enum shiba_wlan_action {"):source.index("#ifdef CONFIG_SHIBA_WLAN_PHY_TEST", source.index("enum shiba_wlan_action {"))]
+setter = source[source.index("static int shiba_wlan_trigger"):source.index("DEFINE_DEBUGFS_ATTRIBUTE")]
+phy_setter = source[source.index("static int shiba_wlan_phy_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_phy_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -418,12 +420,13 @@ typedef atomic_int atomic_t;
 #define ATOMIC_INIT(x) (x)
 #define atomic_xchg atomic_exchange
 #define pr_info(...) (successes++)
-static int calls, successes;
+#define pr_err(...) (errors++)
+static int calls, successes, errors;
 struct shiba_wlan_clocks { u32 dummy; };
 struct shiba_wlan_elbi { u32 dummy; };
-static int shiba_wlan_sample(struct shiba_wlan_clocks *c, struct shiba_wlan_elbi *e, bool test)
+static int shiba_wlan_sample(struct shiba_wlan_clocks *c, struct shiba_wlan_elbi *e, enum shiba_wlan_action test)
 {
-    assert(c && e && test && !calls);
+    assert(c && e && test == ACTION && !calls);
     calls++;
     return RESULT;
 }
@@ -434,16 +437,24 @@ int main(void)
     assert(shiba_wlan_perst_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_perst_set(NULL, 2) == -EINVAL);
     assert(!calls);
-    assert(shiba_wlan_perst_set(NULL, 1) == RESULT);
+    assert(shiba_wlan_phy_set(NULL, 0) == -EINVAL);
+    if (ACTION == SHIBA_WLAN_PHY)
+        assert(shiba_wlan_phy_set(NULL, 1) == RESULT);
+    else
+        assert(shiba_wlan_perst_set(NULL, 1) == RESULT);
+    assert(shiba_wlan_phy_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
+    assert(errors == (ACTION == SHIBA_WLAN_PHY && RESULT != 0));
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "trigger"
-    for result in ("0", "-EBUSY"):
+    for result, selected in (("0", "SHIBA_WLAN_PERST"), ("-EBUSY", "SHIBA_WLAN_PERST"),
+                             ("0", "SHIBA_WLAN_PHY"), ("-EBUSY", "SHIBA_WLAN_PHY")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
-                        f"-DRESULT={result}"], input=types + once + setter + trigger,
+                        f"-DRESULT={result}", f"-DACTION={selected}"],
+                       input=types + action + once + setter + phy_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("PERST test accepts one request and never retries after an error.")
+print("PERST and PHY tests share one request and never retry after an error.")

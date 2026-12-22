@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the real one-shot isolation sequence with injected PMU and MMIO faults."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+kernel = Path(sys.argv[1])
+source = (kernel / "drivers/soc/samsung/shiba-wlan-pcie-snapshot.c").read_text()
+trial = source[source.index("enum shiba_wlan_action {"):source.index("static int shiba_wlan_capture(")]
+assert 'debugfs_create_file("shiba-wlan-phy", 0200,' in source
+assert "writel" not in trial and "regmap_write(" not in trial
+
+model = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#define CONFIG_SHIBA_WLAN_PHY_TEST 1
+#define __iomem
+#define ZUMA_PHY_CTRL_PCIE_GEN3A_1 0x3ec8
+#define ZUMA_PCIE_PHY_BYPASS 1U
+#define GPIO_LINE_DIRECTION_IN 1
+#define GPIO_LINE_DIRECTION_OUT 0
+#define GPIOD_ASIS 0
+#define IORESOURCE_MEM 0x200
+#define IS_ERR(x) (!(x))
+#define PTR_ERR(x) (-ENODEV)
+#define pr_info(...) (reports++)
+static char messages[3][192];
+#define pr_err(...) do { \
+    assert(errors < 3); \
+    snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
+} while (0)
+typedef uint32_t u32;
+struct device { int *of_node; } port;
+struct platform_device { int unused; } host;
+#define to_platform_device(dev) (&host)
+struct shiba_wlan_clocks { u32 dummy; };
+struct shiba_wlan_elbi { u32 ltssm_enable, linkdown_reset, soft_reset; };
+struct regmap { u32 value; } pmu;
+struct gpio_desc { int taken; } rst, en;
+struct resource { unsigned start, len; } soc = {0x13130000, 0x5000}, dbg = {0x13150000, 0xd000};
+#define resource_size(r) ((r)->len)
+static unsigned char window[8], status[0x38];
+enum fault {
+    OK, CLOCK, RESET, NO_PMU, SOC_RANGE, DBG_RANGE, CLAIM_SOC, CLAIM_DBG, MAP_SOC, MAP_DBG,
+    BUSY, BASE_ERR, PIN_CHANGED, SET_ERR, SET_AFTER, NO_LATCH, WRONG_BITS, VERIFY_ERR,
+    ALL_ONES, CHANGE, CLEAR_AFTER, CLEAR_ONCE, CLEAR_STUCK, FINAL_ERR, READBACK_ERR,
+    LATE_PIN, OTHER_BASE, STALE_STATUS, SECOND_CHANGE
+};
+static enum fault fault;
+static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
+static int shiba_wlan_gpio_layout(int *node) { return node == port.of_node; }
+static struct gpio_desc *gpiod_get(struct device *dev, const char *name, int flags)
+{
+    assert(dev == &port && flags == GPIOD_ASIS);
+    struct gpio_desc *d = name ? &en : &rst;
+    assert(!d->taken);
+    d->taken = 1;
+    return d;
+}
+static void gpiod_put(struct gpio_desc *d)
+{
+    assert(d->taken && !low && !mapped && !claims);
+    d->taken = 0;
+}
+static int gpiod_direction_output_raw(struct gpio_desc *d, int val)
+{
+    assert(d == &rst && !val && rst.taken && en.taken && !low);
+    low = 1;
+    return 0;
+}
+static void msleep(unsigned ms) { assert(low && ms == 100); waited++; }
+static int gpiod_direction_input(struct gpio_desc *d)
+{
+    assert(d == &rst && low && !mapped && !claims);
+    if (fault != BUSY && fault != CLEAR_STUCK) assert(!(pmu.value & 1));
+    low = 0;
+    return 0;
+}
+static int shiba_wlan_low(struct gpio_desc *d, int dir)
+{
+    assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (d == &en && ((fault == PIN_CHANGED && reads) || (fault == LATE_PIN && clears)))
+        return -EBUSY;
+    return 0;
+}
+static int shiba_wlan_clock_pair(struct device *dev, struct shiba_wlan_clocks *clocks,
+                                 struct shiba_wlan_elbi *elbi)
+{
+    assert(low && waited == 1 && dev == &port && clocks);
+    *elbi = (struct shiba_wlan_elbi){0, 0, fault == RESET ? 13 : 15};
+    return fault == CLOCK ? -EAGAIN : 0;
+}
+static struct regmap *exynos_get_pmu_regmap_by_phandle(int *np, const char *prop)
+{
+    assert(np == port.of_node && !strcmp(prop, "samsung,syscon-phandle"));
+    return fault == NO_PMU ? NULL : &pmu;
+}
+static struct resource *platform_get_resource_byname(struct platform_device *p, int type,
+                                                      const char *name)
+{
+    assert(p == &host && type == IORESOURCE_MEM);
+    if (!strcmp(name, "soc")) return &soc;
+    assert(!strcmp(name, "udbg"));
+    return &dbg;
+}
+static int request_mem_region(unsigned base, unsigned len, const char *name)
+{
+    assert(low && !sets && !strcmp(name, "shiba-wlan-phy"));
+    if (!claims) {
+        assert(base == 0x13130000 && len == 0x5000);
+        if (fault == CLAIM_SOC) return 0;
+    } else {
+        assert(claims == 1 && base == 0x13150000 && len == 0xd000);
+        if (fault == CLAIM_DBG) return 0;
+    }
+    return ++claims;
+}
+static void release_mem_region(unsigned base, unsigned len)
+{
+    assert(low && !mapped && claims);
+    assert(base == (claims == 2 ? dbg.start : soc.start));
+    assert(len == (claims == 2 ? dbg.len : soc.len));
+    claims--;
+}
+static void *ioremap(unsigned base, unsigned len)
+{
+    assert(low && claims == 2 && !sets);
+    if (!mapped) {
+        assert(base == 0x13134000 && len == 8);
+        if (fault == MAP_SOC) return NULL;
+        mapped++;
+        return window;
+    }
+    assert(mapped == 1 && base == 0x1315c700 && len == 0x38);
+    if (fault == MAP_DBG) return NULL;
+    mapped++;
+    return status;
+}
+static void iounmap(void *ptr)
+{
+    assert(low && mapped && ptr == (mapped == 2 ? status : window));
+    mapped--;
+}
+static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, unsigned v)
+{
+    assert(m == &pmu && reg == 0x3ec8 && mask == 1 && v <= 1);
+    assert(low && claims == 2 && mapped == 2 && en.taken && rst.taken);
+    if (v) {
+        assert(!sets && !clears && reads == 1 && m->value == 0xc0);
+        sets++;
+        if (fault == SET_ERR) return -EIO;
+        if (fault != NO_LATCH) m->value = fault == STALE_STATUS ? 0xc1 : 1;
+        if (fault == WRONG_BITS) m->value |= 0x800;
+        return fault == SET_AFTER ? -EIO : 0;
+    }
+    assert(sets && clears < 2);
+    clears++;
+    if (fault == CLEAR_STUCK || (fault == CLEAR_ONCE && clears == 1)) return -EIO;
+    m->value = (m->value & ~mask) | 0xc0;
+    return fault == CLEAR_AFTER ? -EIO : 0;
+}
+static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
+{
+    assert(m == &pmu && reg == 0x3ec8 && mapped == 2 && low);
+    reads++;
+    if ((fault == BASE_ERR && reads == 1) || (fault == VERIFY_ERR && reads == 2)
+        || (fault == FINAL_ERR && reads == 5) || (fault == READBACK_ERR && reads >= 5))
+        return -EIO;
+    if (fault == SECOND_CHANGE && reads == 3) m->value |= 0x40;
+    *v = m->value;
+    return 0;
+}
+static void udelay(int us) { assert(us == 10 && low && sets && !clears); }
+static u32 readl(void *p)
+{
+    void *addresses[] = {status, status + 0x34, window, window + 4};
+    assert(low && pmu.value == 1 && mapped == 2 && sets == 1 && !clears);
+    assert(reads == 2 + samples / 4 && samples < 8 && p == addresses[samples % 4]);
+    samples++;
+    if (fault == ALL_ONES && samples == 3) return ~0U;
+    return fault == CHANGE && samples == 6 ? 4 : 0;
+}
+"""
+cases = r"""
+static void test(enum fault which, int result, unsigned set, unsigned clear, unsigned words)
+{
+    const struct shiba_wlan_elbi elbi = {0, 0, 15};
+    fault = which;
+    soc.start = 0x13130000 + (fault == SOC_RANGE ? 4 : 0);
+    dbg.len = fault == DBG_RANGE ? 0xc000 : 0xd000;
+    sets = clears = reads = waited = samples = reports = errors = 0;
+    pmu.value = fault == BUSY ? 1 : fault == OTHER_BASE ? 0x400 : 0xc0;
+    assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_PHY) == result);
+    assert(sets == set && clears == clear && samples == words && waited == 1);
+    assert(!rst.taken && !en.taken && !claims && !mapped && !low);
+    assert(reports == (result == 0));
+    if (fault == CLEAR_STUCK || fault == READBACK_ERR)
+        assert(errors == 3 && strstr(messages[0], "isolation restore unconfirmed"));
+    else if (fault == CHANGE)
+        assert(errors == 2 && strstr(messages[0], "unstable sample") &&
+               strstr(messages[1], "samples=2") && strstr(messages[1], "00000000/00000004"));
+    else if (fault == NO_LATCH)
+        assert(errors == 1 && strstr(messages[0], "readback") &&
+               strstr(messages[0], "000000c0/000000c0"));
+    else if (fault == ALL_ONES)
+        assert(errors == 2 && strstr(messages[0], "first sample") &&
+               strstr(messages[1], "samples=1"));
+    else if (fault == OK)
+        assert(!errors);
+    if (fault == BUSY || fault == CLEAR_STUCK) assert(pmu.value == 1);
+    else if (fault == OTHER_BASE) assert(pmu.value == 0x400);
+    else assert(pmu.value == (fault == WRONG_BITS ? 0x8c0 : 0xc0));
+}
+int main(void)
+{
+    test(CLOCK, -EAGAIN, 0, 0, 0);
+    test(RESET, -EBUSY, 0, 0, 0);
+    test(NO_PMU, -ENODEV, 0, 0, 0);
+    test(SOC_RANGE, -ENODEV, 0, 0, 0);
+    test(DBG_RANGE, -ENODEV, 0, 0, 0);
+    test(CLAIM_SOC, -EBUSY, 0, 0, 0);
+    test(CLAIM_DBG, -EBUSY, 0, 0, 0);
+    test(MAP_SOC, -ENOMEM, 0, 0, 0);
+    test(MAP_DBG, -ENOMEM, 0, 0, 0);
+    test(BUSY, -EBUSY, 0, 0, 0);
+    test(OTHER_BASE, -EBUSY, 0, 0, 0);
+    test(BASE_ERR, -EIO, 0, 0, 0);
+    test(PIN_CHANGED, -EBUSY, 0, 0, 0);
+    test(SET_ERR, -EIO, 1, 0, 0);
+    test(SET_AFTER, -EIO, 1, 1, 0);
+    test(NO_LATCH, -EIO, 1, 0, 0);
+    test(STALE_STATUS, -EIO, 1, 1, 0);
+    test(SECOND_CHANGE, -EIO, 1, 1, 4);
+    test(WRONG_BITS, -EIO, 1, 1, 0);
+    test(VERIFY_ERR, -EIO, 1, 1, 0);
+    test(ALL_ONES, -EIO, 1, 1, 4);
+    test(CHANGE, -EAGAIN, 1, 1, 8);
+    test(CLEAR_AFTER, -EIO, 1, 1, 8);
+    test(CLEAR_ONCE, -EAGAIN, 1, 2, 8);
+    test(CLEAR_STUCK, -EIO, 1, 2, 8);
+    test(FINAL_ERR, -EAGAIN, 1, 2, 8);
+    test(READBACK_ERR, -EIO, 1, 2, 8);
+    test(LATE_PIN, -EBUSY, 1, 1, 8);
+    test(OK, 0, 1, 1, 8);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / "trial"
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", "-x", "c", "-", "-o", exe],
+                   input=model + trial + cases, text=True, check=True)
+    subprocess.run([exe], check=True)
+print("WLAN PHY isolation, four fixed PLL registers and 28 refusal or rollback cases passed.")
+
+# Exercise the same log checks without needing the handset's sysfs tree.
+report = (Path(__file__).resolve().parents[1] / "tools/shiba-wlan-pcie.sh").read_text()
+check = report[:report.index("dt=/sys/firmware/")] + "check_snapshot\n"
+isolated = "channel 1 resources verified, PHY isolation enabled"
+bypassed = isolated.replace("enabled", "bypassed")
+phy = "PHY isolated again, pll=0000000a status=00000000 level=00000010 source=00000004"
+perst = "PERST input-low, output-low, input-low verified"
+valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst])
+invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           [isolated, phy[:-1], perst], [bypassed, phy, perst],
+           [isolated, "channel 1 isolation restore unconfirmed"])
+for lines in valid + invalid:
+    log = "".join(f"[ 1.0] shiba-wlan-pcie: {line}\n" for line in lines)
+    proc = subprocess.run(["sh", "-c", check], text=True, input=log, capture_output=True)
+    if lines in valid:
+        assert proc.returncode == 0 and proc.stdout == lines[0] + "\n"
+    else:
+        assert proc.returncode != 0 and not proc.stdout
+print("WLAN boot snapshots and complete reset reports accepted, partial reports rejected.")

@@ -33,6 +33,13 @@ rec {
     storageFollow = true;
     developmentRoot = true;
   };
+  wlanPhyTestKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+    wlanPhyTest = true;
+  };
   keymintStageRamdisk = ramdisk ../profiles/handheld-keymint-stage.nix;
   keymintStageKernel = import ./handheld-v4.nix {
     inherit kernel;

@@ -10,11 +10,12 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--wlan-phy-test")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
-development = mode == "--development-root"
+phy = mode == "--wlan-phy-test"
+development = mode == "--development-root" or phy
 if stage or development:
     mode = "--storage-follow"  # Same kernel settings, different stage 1 and marker.
 v4 = mode is not None
@@ -115,6 +116,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        if phy:
+            missing = [s for s in symbols if not s.endswith(" shiba_wlan_phy_set")]
+            (altered / "System.map").write_text("\n".join(missing) + "\n")
+            pack(dest, "Unexpected WLAN PHY test", kernel=altered)
+            shutil.copyfile(kernel / "System.map", altered / "System.map")
         if development:
             for symbol in ("shiba_wlan_init", "shiba_wlan_clocks_show", "shiba_wlan_elbi_show",
                            "shiba_wlan_perst_set"):
