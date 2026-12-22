@@ -264,6 +264,32 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     return raw
 
 
+LEGACY_MAGIC = b"\x02\x21\x4c\x18"
+LEGACY_BLOCK = 8 * 1024 * 1024
+
+
+def write_legacy_kernel(stream, raw):
+    # The Pixel loader rejects a compressed legacy block larger than 8 MiB.
+    # A full block of already compressed initrd data can expand beyond that.
+    # Keep a single legacy frame and split only blocks which would overflow.
+    def block(chunk):
+        encoded = subprocess.check_output(["lz4", "-l", "-12", "-c"], input=chunk)
+        length = int.from_bytes(encoded[4:8], "little")
+        if encoded[:4] != LEGACY_MAGIC or not length or length != len(encoded) - 8:
+            raise ValueError("Expected one legacy LZ4 block")
+        if length <= LEGACY_BLOCK:
+            stream.write(encoded[4:])
+        elif len(chunk) > LEGACY_BLOCK // 2:
+            block(chunk[:LEGACY_BLOCK // 2])
+            block(chunk[LEGACY_BLOCK // 2:])
+        else:
+            raise ValueError("Oversized legacy LZ4 block")
+
+    stream.write(LEGACY_MAGIC)
+    for offset in range(0, len(raw), LEGACY_BLOCK):
+        block(raw[offset:offset + LEGACY_BLOCK])
+
+
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False):
@@ -300,7 +326,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         empty = Path(directory) / "empty"
         empty.touch()
         with payload.open("xb") as stream:
-            subprocess.run(["lz4", "-l", "-12", "-c"], input=raw, stdout=stream, check=True)
+            write_legacy_kernel(stream, raw)
         if subprocess.check_output(["lz4", "-dc", payload]) != raw:
             raise ValueError("Kernel compression did not round trip")
         report = publish(header, {"--kernel": payload, "--ramdisk": empty}, output)

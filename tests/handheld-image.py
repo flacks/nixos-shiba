@@ -182,6 +182,17 @@ with tempfile.TemporaryDirectory() as tmp:
         (altered / "System.map").write_text("\n".join(symbols) + "\n")
         pack(dest, "Embedded initrd mismatch", kernel=altered)
     pack(dest)
+    if v4:
+        boot = dest.read_bytes()
+        size = int.from_bytes(boot[8:12], "little")
+        kernel_frame = boot[4096:4096 + size]
+        assert kernel_frame[:4] == b"\x02\x21\x4c\x18"
+        offset = 4
+        while offset < size:
+            block = int.from_bytes(kernel_frame[offset:offset + 4], "little")
+            assert 0 < block <= 8 * 1024 * 1024
+            offset += 4 + block
+        assert offset == size and size > 4
     if v4 and (b"shiba.ufs_ready=1" in dest.read_bytes()[:4096]) != (mode == "--ufs-ready"):
         sys.exit("Incorrect UFS readiness marker")
     if v4 and (b"shiba.ufs_geometry=1" in dest.read_bytes()[:4096]) != (mode == "--ufs-geometry"):
