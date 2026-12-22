@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`68add466f3b23750690e27c5ff0dcea1240f59df`. The packaged storage observer
+`11a671e063c2d22eef338735d1279fe28857d19f`. The packaged storage observer
 remains pinned to the no-reply build tested on the Pixel. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
@@ -720,6 +720,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 9409ea8672e6 --
   git -C "$LINUX_SHIBA" diff --full-index --unified=1 d669020f1945 68add466f3b2 -- drivers/soc/samsung/Kconfig drivers/ufs/core include/ufs
   git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 68add466f3b2 -- drivers/trusty
 } | cmp - patches/shiba-storage-first.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 68add466f3b2 11a671e063c2 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-counter.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2408,6 +2409,57 @@ ranges, slot flags were unchanged and the boot write checks passed.
 There were no kernel faults, failed units or USB controller errors.
 The USB link passed a 1 MiB round trip. The trigger still reported
 `counter` after unlock.
+
+#### Single read followed by a counter query
+
+The `storage-counter-1` USB trial answers the observed initial
+single-block request and one subsequent counter query on the same
+Trusty channel. The kernel's build-time sequence fixes both their
+order and the two-reply limit. A third message contributes only its
+category. Repeated data reads, writes and malformed counter requests
+stop the trial before another UFS transfer.
+
+The separate `CONFIG_SHIBA_STORAGE_COUNTER_TEST` option requires
+the first-read trial. The default first-read build retains its
+one-reply limit. The image packer checks the additional option,
+the literal trigger in the image and the distinct boot marker.
+Both variants preserve the passphrase unlock environment.
+
+```sh
+counter=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageCounterKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-counter-1.img"
+python3 -B tests/handheld-image.py --storage-counter "$counter" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-counter --kernel "$counter" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use `--trial storage-counter-1` to verify UART. Require
+`shiba.storage_counter=1` alongside the reconnect and protected KVM
+markers. Verify the live kernel and stage 1 SSH identity before
+running the trial on the closed encrypted root.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/platform/devices/*/shiba_storage_first
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'read-counter\n' > "$1"
+cat "$1"
+```
+
+The trigger rejects the original `read` command and consumes the
+only attempt even on failure. A counter request transmits a query
+frame through UFS, then returns the response only to Trusty. No
+counter value or frame contents appear in the report.
+
+The host fixture runs 18 channel cases for each reply limit,
+10 first-read trigger outcomes and 23 counter-trial outcomes.
+Counter cases cover wrong peers, duplicate messages, short frames,
+failed submission, disconnect, invalid ordering and timeouts.
+The fixture checks distinct synthetic nonces and operation IDs in
+both replies, then verifies that the third request remains unanswered.
 
 #### Trusty log counters
 

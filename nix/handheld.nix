@@ -36,6 +36,11 @@ rec {
     initialRamdisk = autoReconnectRamdisk;
     storageFirst = true;
   };
+  storageCounterKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = autoReconnectRamdisk;
+    storageCounter = true;
+  };
   ufsGeometryKernel = import ./handheld-v4.nix {
     inherit kernel;
     initialRamdisk = autoReconnectRamdisk;

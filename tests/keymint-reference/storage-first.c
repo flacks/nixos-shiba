@@ -14,6 +14,14 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#ifdef CONFIG_SHIBA_STORAGE_COUNTER_TEST
+enum { reply_limit = 2 };
+static const char trigger[] = "read-counter\n", wrong_trigger[] = "read\n";
+#else
+enum { reply_limit = 1 };
+static const char trigger[] = "read\n", wrong_trigger[] = "read-counter\n";
+#endif
 #include "shiba-storage-first.h"
 static bool admin, resume_fail;
 static int pm_refs;
@@ -43,6 +51,9 @@ enum first_fault {
 	F_OK, F_CONNECT, F_SILENT, F_EARLY, F_WRONG_DST, F_DUPLICATE, F_WRITE,
 	F_LAST, F_TX_ALLOC, F_TX_SHORT, F_DETACH, F_LATE_REQUEST, F_UNDERFLOW,
 	F_DISCONNECT_READ, F_TX_FAIL, F_NO_NEXT, F_BAD_NEXT, F_LATE_NEXT, F_TOTAL,
+	F_COUNTER_WRITE, F_COUNTER_RANGE, F_COUNTER_READ, F_COUNTER_DUP, F_COUNTER_SHORT,
+	F_COUNTER_TX_FAIL, F_COUNTER_LOST, F_THIRD_TIMEOUT, F_THIRD_BAD, F_THIRD_COUNTER,
+	F_THIRD_WRITE, F_COUNTER_PEER, F_THIRD_LATE,
 };
 
 static struct {
@@ -54,7 +65,7 @@ static struct {
 	struct tipc_msg_buf mb;
 	struct shiba_storage_reply packet;
 	size_t queued;
-	unsigned int allocated, returned, shutdown, destroyed;
+	unsigned int allocated, returned, replies, shutdown, destroyed;
 } ipc;
 
 static struct tipc_chan *tipc_create_channel(struct device *dev, const struct tipc_chan_ops *ops,
@@ -75,13 +86,28 @@ static void deliver(bool next)
 	hdr->dst = ipc.chan.local + (ipc.fault == F_WRONG_DST);
 	hdr->len = sizeof(first.request);
 	memcpy(hdr->data, ipc.input, hdr->len);
-	if (next && ipc.counter_next) {
+	if (next && ipc.counter_next && (ipc.replies == 1 || ipc.fault == F_THIRD_COUNTER)) {
 		/* Synthetic follow-up of the class seen on the single-reply boot. */
 		hdr->data[4]++;
+		hdr->data[524]++;
 		memset(hdr->data + 544, 0, 4);
 		hdr->data[551] = RPMB_GET_WRITE_COUNTER;
+		if (ipc.fault == F_COUNTER_PEER)
+			hdr->src = ipc.chan.remote + 1;
+		if (ipc.fault == F_COUNTER_WRITE)
+			hdr->data[551] = RPMB_WRITE_DATA;
+		if (ipc.fault == F_COUNTER_RANGE)
+			hdr->data[545] = 1;
+		if (ipc.fault == F_COUNTER_READ) {
+			hdr->data[547] = 1;
+			hdr->data[551] = RPMB_READ_DATA;
+		}
 	} else if (next || ipc.fault == F_LAST) {
 		hdr->data[544] = hdr->data[545] = 255;
+		if (ipc.fault == F_THIRD_BAD)
+			hdr->dst++;
+		if (ipc.fault == F_THIRD_WRITE)
+			hdr->data[551] = RPMB_WRITE_DATA;
 	}
 	if (ipc.fault == F_WRITE)
 		hdr->data[551] = RPMB_WRITE_DATA;
@@ -116,6 +142,10 @@ static int wait_for_completion_timeout(int *event, long timeout)
 	/* A callback can run after expiry but before the waiter retakes the lock. */
 	if (ipc.fault == F_LATE_REQUEST || ipc.fault == F_LATE_NEXT)
 		deliver(ipc.fault == F_LATE_NEXT);
+	if (ipc.fault == F_THIRD_LATE) {
+		assert(ipc.replies == 2);
+		deliver(true);
+	}
 	return 0;
 }
 
@@ -126,7 +156,8 @@ static struct tipc_msg_buf *tipc_chan_get_txbuf_timeout(struct tipc_chan *chan, 
 		return ERR_PTR(-ENOMEM);
 	if (ipc.fault == F_DETACH)
 		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
-	assert(!ipc.allocated++);
+	assert(ipc.allocated == ipc.returned && ipc.allocated < reply_limit);
+	ipc.allocated++;
 	ipc.mb = (struct tipc_msg_buf){ ipc.tx, 0, sizeof(struct tipc_msg_hdr), sizeof(ipc.tx) };
 	if (ipc.fault == F_TX_SHORT)
 		ipc.mb.buf_sz -= 513;
@@ -142,20 +173,43 @@ static void *mb_put_data(struct tipc_msg_buf *mb, size_t len)
 
 static void tipc_chan_put_txbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
-	assert(chan == &ipc.chan && mb == &ipc.mb && !ipc.returned++);
+	assert(chan == &ipc.chan && mb == &ipc.mb && ipc.returned < ipc.allocated);
+	ipc.returned++;
 	memset(ipc.tx, 0, sizeof(ipc.tx));
 }
 
 static int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
-	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && !ipc.queued);
-	if (ipc.fault == F_TX_FAIL)
+	assert(!first_lock && chan == &ipc.chan && mb == &ipc.mb && ipc.replies < reply_limit);
+	if (ipc.fault == F_TX_FAIL || (ipc.replies == 1 && ipc.fault == F_COUNTER_TX_FAIL))
 		return -EIO;
 	ipc.queued = mb->wpos - sizeof(struct tipc_msg_hdr);
 	assert(ipc.queued == 24 + 512);
-	memcpy(&ipc.packet, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+	if (!ipc.replies) {
+		memcpy(&ipc.packet, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+	} else {
+		struct shiba_storage_reply counter = {};
+		const struct rpmb_frame *frame = &counter.payload.frames[0];
+
+		memcpy(&counter, ipc.tx + sizeof(struct tipc_msg_hdr), ipc.queued);
+		assert(!counter.result && counter.op_id == htole32(8) && counter.size == htole32(536));
+		assert(frame->req_resp == htobe16(RPMB_GET_WRITE_COUNTER << 8));
+		assert(frame->nonce[0] == 6 && frame->write_counter == htobe32(17));
+		assert(!frame->addr && !frame->block_count);
+	}
+	ipc.replies++;
 	tipc_chan_put_txbuf(chan, mb);
+	if (ipc.replies == 1 && ipc.fault == F_COUNTER_SHORT)
+		sim.fault = COUNTER_TAIL;
+	if (ipc.replies == 1 && ipc.fault == F_COUNTER_LOST) {
+		first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
+		return 0;
+	}
+	if (ipc.replies == 2 && (ipc.fault == F_THIRD_TIMEOUT || ipc.fault == F_THIRD_LATE))
+		return 0;
 	if (ipc.fault != F_NO_NEXT && ipc.fault != F_LATE_NEXT)
+		deliver(true);
+	if (ipc.fault == F_COUNTER_DUP)
 		deliver(true);
 	return 0;
 }
@@ -182,7 +236,7 @@ static size_t first_exchange(const void *input, size_t size, struct shiba_storag
 	assert(size == sizeof(first.request));
 	first = (typeof(first)){};
 	first_event = 0;
-	ipc = (typeof(ipc)){ .input = input, .fault = fault };
+	ipc = (typeof(ipc)){ .input = input, .fault = fault, .counter_next = reply_limit == 2 };
 	int ret = shiba_storage_first_read(dev, session, &next);
 
 	assert(first.phase == FIRST_DONE && !first_lock && !first.chan);
@@ -190,7 +244,7 @@ static size_t first_exchange(const void *input, size_t size, struct shiba_storag
 	assert(ipc.destroyed && ipc.shutdown == (fault != F_CONNECT));
 	assert(ipc.allocated == ipc.returned && !memchr_inv(ipc.tx, 0, sizeof(ipc.tx)));
 	assert(shiba_storage_first_read(dev, session, &next) == -EALREADY);
-	assert(sim.sends == before + (fault == F_OK || fault >= F_UNDERFLOW));
+	assert(sim.sends == before + (fault == F_OK ? reply_limit : fault >= F_UNDERFLOW));
 	assert(!!ipc.queued == (fault == F_OK || fault >= F_NO_NEXT));
 	if (fault == F_OK)
 		assert(!ret && next == SHIBA_LAST);
@@ -212,17 +266,37 @@ static void check_first_trigger(const void *msg)
 		enum first_fault fault;
 		const char *result;
 		unsigned int reads;
+		unsigned int replies;
 	} trials[] = {
-		{ F_OK, "counter\n", 1 },
-		{ F_NO_NEXT, "reply-timeout\n", 1 },
-		{ F_BAD_NEXT, "followup-error\n", 1 },
-		{ F_UNDERFLOW, "read-error\n", 1 },
-		{ F_SILENT, "request-timeout\n", 0 },
-		{ F_WRITE, "refused\n", 0 },
-		{ F_CONNECT, "channel-error\n", 0 },
-		{ F_OK, "invalid-setup\n", 0 },
-		{ F_OK, "open-error\n", 0 },
-		{ F_OK, "resume-error\n", 0 },
+#ifdef CONFIG_SHIBA_STORAGE_COUNTER_TEST
+		{ F_OK, "read-last\n", 2, 2 },
+		{ F_NO_NEXT, "counter-timeout\n", 1, 1 },
+		{ F_BAD_NEXT, "counter-channel-error\n", 1, 1 },
+		{ F_COUNTER_WRITE, "counter-refused\n", 1, 1 },
+		{ F_COUNTER_RANGE, "counter-refused\n", 1, 1 },
+		{ F_COUNTER_READ, "counter-refused\n", 1, 1 },
+		{ F_COUNTER_DUP, "counter-channel-error\n", 1, 1 },
+		{ F_COUNTER_SHORT, "counter-error\n", 2, 1 },
+		{ F_COUNTER_TX_FAIL, "counter-error\n", 2, 1 },
+		{ F_COUNTER_LOST, "counter-channel-error\n", 1, 1 },
+		{ F_COUNTER_PEER, "counter-channel-error\n", 1, 1 },
+		{ F_THIRD_TIMEOUT, "reply-timeout\n", 2, 2 },
+		{ F_THIRD_LATE, "reply-timeout\n", 2, 2 },
+		{ F_THIRD_BAD, "followup-error\n", 2, 2 },
+		{ F_THIRD_COUNTER, "counter\n", 2, 2 },
+		{ F_THIRD_WRITE, "other-frame\n", 2, 2 },
+#else
+		{ F_OK, "counter\n", 1, 1 },
+		{ F_NO_NEXT, "reply-timeout\n", 1, 1 },
+		{ F_BAD_NEXT, "followup-error\n", 1, 1 },
+#endif
+		{ F_UNDERFLOW, "read-error\n", 1, 0 },
+		{ F_SILENT, "request-timeout\n", 0, 0 },
+		{ F_WRITE, "refused\n", 0, 0 },
+		{ F_CONNECT, "channel-error\n", 0, 0 },
+		{ F_OK, "invalid-setup\n", 0, 0 },
+		{ F_OK, "open-error\n", 0, 0 },
+		{ F_OK, "resume-error\n", 0, 0 },
 	};
 	char buf[64];
 
@@ -242,20 +316,25 @@ static void check_first_trigger(const void *msg)
 		hba->dev_info.rpmb_region_size[0] = !strcmp(result, "invalid-setup\n") ? 64 : 128;
 		admin = false;
 		assert(shiba_storage_first_show(dev, NULL, buf) == -EACCES);
-		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == -EACCES);
+		assert(shiba_storage_first_store(dev, NULL, trigger, strlen(trigger)) == -EACCES);
 		admin = true;
-		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == -ENODEV);
+		assert(shiba_storage_first_store(dev, NULL, trigger, strlen(trigger)) == -ENODEV);
 		hba->ufs_device_wlun = &sim.sdev;
+		assert(shiba_storage_first_store(dev, NULL, wrong_trigger, strlen(wrong_trigger)) == -EINVAL);
+		assert(shiba_storage_first_store(dev, NULL, trigger, strlen(trigger) - 1) == -EINVAL);
 		assert(shiba_storage_first_store(dev, NULL, "read", 4) == -EINVAL);
 		assert(shiba_storage_first_store(dev, NULL, "read0", 5) == -EINVAL);
 		assert(shiba_storage_first_show(dev, NULL, buf) == 5 && !strcmp(buf, "idle\n"));
 		assert(!sim.sends && !pm_refs && !trial_lock);
-		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == 5);
-		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == -EALREADY);
+		assert(shiba_storage_first_store(dev, NULL, trigger, strlen(trigger)) == (ssize_t)strlen(trigger));
+		assert(shiba_storage_first_store(dev, NULL, trigger, strlen(trigger)) == -EALREADY);
 		assert(shiba_storage_first_show(dev, NULL, buf) == (ssize_t)strlen(result));
 		assert(!strcmp(buf, result) && !pm_refs && !sim.refs && !trial_lock);
 		assert(sim.sends == trials[i].reads && sim.receives == sim.sends);
-		if (!strcmp(result, "counter\n"))
+		assert(ipc.replies == trials[i].replies && first.queued == ipc.replies);
+		assert(ipc.returned == ipc.allocated && !memchr_inv(ipc.tx, 0, sizeof(ipc.tx)));
+		assert(!memchr_inv(first.request, 0, sizeof(first.request)));
+		if (ipc.replies)
 			assert(ipc.queued == 536 && ipc.shutdown == 1 && ipc.destroyed == 1);
 		if (cannot_open || resume_fail) {
 			/* The trigger was consumed before a UFS claim existed. */
@@ -266,7 +345,8 @@ static void check_first_trigger(const void *msg)
 			teardown(hba);
 		}
 	}
-	puts("Trusty single-read trigger passed privilege, syntax, repeat and ten outcome checks");
+	printf("Trusty trigger passed privilege, syntax, repeat and %zu outcomes (limit %u)\n",
+	       ARRAY_SIZE(trials), reply_limit);
 }
 
 static void check_first_channel(void)

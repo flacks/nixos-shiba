@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the v2 or embedded v4 packer without attaching a phone."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -9,7 +10,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 v4 = mode is not None
 if len(sys.argv) != (7 if v4 else 6):
@@ -75,10 +76,23 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "kernel image", kernel=altered)
     if v4:
         shutil.copyfile(kernel / "Image", altered / "Image")
+        if mode in ("--storage-first", "--storage-counter"):
+            image = (altered / "Image").read_bytes()
+            trigger = b"read-counter\n\0"
+            if mode == "--storage-counter":
+                image = image.replace(trigger, b"X" * len(trigger))
+            else:
+                image += trigger
+            (altered / "Image").write_bytes(image)
+            (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+            pack(dest, "Unexpected Trusty counter trigger", kernel=altered)
+            for name in ("Image", "Image.sha256"):
+                shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         wrong = [s for s in symbols if not s.endswith(" shiba_tcpm_driver")]
-        if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first"):
+        if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry",
+                        "--storage-probe", "--storage-first", "--storage-counter"):
             wrong.append(f"{base} d shiba_tcpm_driver")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected USB reconnect driver", kernel=altered)
@@ -94,15 +108,15 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "Unexpected UFS geometry diagnostic", kernel=altered)
         for name in ("shiba_ufs_rpmb_open", "dev_attr_shiba_storage_first", "shiba_storage_trial"):
             wrong = [s for s in symbols if not s.endswith(" " + name)]
-            if mode != "--storage-first":
+            if mode not in ("--storage-first", "--storage-counter"):
                 wrong.append(f"{base} T {name}")
             (altered / "System.map").write_text("\n".join(wrong) + "\n")
             error = "Unexpected Trusty first read"
-            if name == "shiba_ufs_rpmb_open" and mode != "--storage-first":
+            if name == "shiba_ufs_rpmb_open" and mode not in ("--storage-first", "--storage-counter"):
                 error = "Unexpected RPMB reader"
             pack(dest, error, kernel=altered)
         wrong = [s for s in symbols if not s.endswith(" trusty_driver_init")]
-        if mode not in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first"):
+        if mode not in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first", "--storage-counter"):
             wrong.append(f"{base} t trusty_driver_init")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected Trusty transport", kernel=altered)
@@ -126,7 +140,7 @@ with tempfile.TemporaryDirectory() as tmp:
             wrong.append(f"{base} d dev_attr_keymint_rx_ring")
         (altered / "System.map").write_text("\n".join(wrong) + "\n")
         pack(dest, "Unexpected Trusty RX ring reader", kernel=altered)
-        if mode in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first"):
+        if mode in ("--keymint", "--keymint-test", "--storage-probe", "--storage-first", "--storage-counter"):
             wrong = [f"{base} d {s.split()[2]}" if s.endswith("_trusty_driver_init7") else s
                      for s in symbols]
             (altered / "System.map").write_text("\n".join(wrong) + "\n")
@@ -143,7 +157,9 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit("Incorrect storage probe marker")
     if v4 and (b"shiba.storage_first=1" in dest.read_bytes()[:4096]) != (mode == "--storage-first"):
         sys.exit("Unexpected first storage reply marker")
-    if mode in ("--storage-probe", "--storage-first") and b"kvm-arm.mode=protected" not in dest.read_bytes()[:4096]:
+    if v4 and (b"shiba.storage_counter=1" in dest.read_bytes()[:4096]) != (mode == "--storage-counter"):
+        sys.exit("Unexpected counter trial marker")
+    if mode in ("--storage-probe", "--storage-first", "--storage-counter") and b"kvm-arm.mode=protected" not in dest.read_bytes()[:4096]:
         sys.exit("Missing protected KVM mode")
     if (dest.stat().st_mode & 0o777) != 0o600:
         sys.exit("Wrong output mode")

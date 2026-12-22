@@ -1,0 +1,139 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index ef00129e66061cdad0adfc468a43cab36e993eb2..ef2e027bff0ec59c10c98dcd5d9c5fa505e3255d 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -3,3 +3,3 @@
+ config SHIBA_STORAGE_FIRST_TEST
+-	bool "Shiba single Trusty storage reply trial"
++	bool "Shiba bounded Trusty storage reply trial"
+ 	depends on SHIBA_UFS_TRUSTY_READ && SHIBA_TRUSTY_TRANSPORT && SHIBA_USB_RECONNECT && !MODULES
+@@ -9,5 +9,13 @@ config SHIBA_STORAGE_FIRST_TEST
+ 	  Temporary USB boots only. Allow one administrator trigger per boot
+-	  for a single Trusty-requested read. Report only a status or the
++	  for a Trusty-requested read. Report only a status or the
+ 	  next request category. No automatic access or enrollment.
+ 
++config SHIBA_STORAGE_COUNTER_TEST
++	bool "Shiba follow the initial read with one counter query"
++	depends on SHIBA_STORAGE_FIRST_TEST
++	help
++	  Require the distinct read-counter trigger. After the first single
++	  block, answer only a canonical counter request from the same peer.
++	  Classify the third request without servicing it. USB trials only.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 875a24b7f53523a4830267d0593a622fd120b4d5..344b89bb5c1b5876b0a546d38c09eb13d31d6efe 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -17,3 +17,3 @@ static struct {
+ 	enum shiba_storage_kind next;
+-	bool queued;
++	unsigned int queued;
+ 	int error;
+@@ -71,3 +71,7 @@ static const struct tipc_chan_ops first_ops = {
+ 
+-static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx)
++/* The request buffer belongs to this thread while FIRST_PENDING.
++ * Reopen it for the next request only after the UFS exchange has ended.
++ */
++static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx,
++		      enum shiba_storage_kind expected, bool more)
+ {
+@@ -78,3 +82,3 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx)
+ 
+-	if (shiba_storage_decode(first.request, sizeof(first.request), NULL) != SHIBA_SINGLE)
++	if (shiba_storage_decode(first.request, sizeof(first.request), NULL) != expected)
+ 		return -EACCES;
+@@ -105,3 +109,4 @@ static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx)
+ 		memcpy(mb_put_data(tx, len), reply, len);
+-		first.phase = FIRST_FOLLOWUP;
++		memzero_explicit(first.request, sizeof(first.request));
++		first.phase = more ? FIRST_WAIT : FIRST_FOLLOWUP;
+ 	}
+@@ -123,2 +128,9 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ {
++	/* Fixed at build time. Neither endpoint can extend or reorder this list. */
++	static const enum shiba_storage_kind sequence[] = {
++		SHIBA_SINGLE,
++#ifdef CONFIG_SHIBA_STORAGE_COUNTER_TEST
++		SHIBA_COUNTER,
++#endif
++	};
+ 	struct tipc_chan *chan;
+@@ -149,18 +161,22 @@ int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
+ 	connected = true;
+-	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT))) {
+-		ret = -ETIMEDOUT;
+-		goto finish;
+-	}
+-	mutex_lock(&first_lock);
+-	if (first.phase != FIRST_PENDING)
+-		first_finish(-EPROTO);
+-	ret = first.error;
+-	mutex_unlock(&first_lock);
+-	if (!ret)
+-		ret = first_send(chan, ctx);
+-	if (!ret) {
+-		first.queued = true;
+-		if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
++	for (unsigned int i = 0; i < ARRAY_SIZE(sequence); i++) {
++		if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT))) {
+ 			ret = -ETIMEDOUT;
++			goto finish;
++		}
++		mutex_lock(&first_lock);
++		if (first.phase != FIRST_PENDING)
++			first_finish(-EPROTO);
++		ret = first.error;
++		mutex_unlock(&first_lock);
++		if (ret)
++			goto finish;
++		ret = first_send(chan, ctx, sequence[i], i + 1 < ARRAY_SIZE(sequence));
++		if (ret)
++			goto finish;
++		first.queued++;
+ 	}
++	/* The last message is only classified. It cannot reach first_send(). */
++	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
++		ret = -ETIMEDOUT;
+ finish:
+@@ -188,2 +204,16 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 
++#ifdef CONFIG_SHIBA_STORAGE_COUNTER_TEST
++	if (first.queued == 1) {
++		switch (ret) {
++		case -EACCES:
++			return "counter-refused";
++		case -EIO:
++			return "counter-error";
++		case -ETIMEDOUT:
++			return "counter-timeout";
++		default:
++			return "counter-channel-error";
++		}
++	}
++#endif
+ 	switch (ret) {
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index 642c9f1df9501c43f0124ae5270f0c1a2a6ff53e..f2fb9152537ad798019e8a57519eee839fbeaf37 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -1,3 +1,3 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+-/* Included only on temporary one-reply builds. Removing the host sysfs
++/* Included only on temporary diagnostic builds. Removing the host sysfs
+  * group drains active callbacks before the SCSI host is torn down.
+@@ -22,2 +22,7 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
++#ifdef CONFIG_SHIBA_STORAGE_COUNTER_TEST
++	static const char trigger[] = "read-counter\n";
++#else
++	static const char trigger[] = "read\n";
++#endif
+ 	struct ufs_hba *hba = dev_get_drvdata(dev);
+@@ -27,3 +32,3 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ 		return -EACCES;
+-	if (count != 5 || memcmp(buf, "read\n", 5))
++	if (count != sizeof(trigger) - 1 || memcmp(buf, trigger, sizeof(trigger) - 1))
+ 		return -EINVAL;
