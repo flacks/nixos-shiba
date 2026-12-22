@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Temporary Android common kernel test. Build separately from lib/devres.c. */
+#define __DISABLE_TRACE_MMIO__
+#include <linux/device.h>
+#include <linux/init.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/workqueue.h>
+#include <trace/events/rwmmio.h>
+
+#include "clock-observer.h"
+
+enum shiba_window { SOC, UDBG, PHY, NR_WINDOWS };
+static void __iomem *shiba_base[NR_WINDOWS];
+static DEFINE_RAW_SPINLOCK(shiba_lock);
+
+struct shiba_event {
+	u32 value, level, source;
+	u16 offset;
+	char op;
+};
+
+static struct shiba_event shiba_events[128];
+static unsigned int shiba_count;
+static bool shiba_full;
+
+void shiba_map(struct device *dev, const struct resource *res, void __iomem *ptr)
+{
+	unsigned long flags;
+	enum shiba_window win;
+
+	if (IS_ERR_OR_NULL(ptr) || strcmp(dev_name(dev), "13120000.pcie"))
+		return;
+	if (res->start == 0x13130000 && resource_size(res) == 0x5000)
+		win = SOC;
+	else if (res->start == 0x13150000 && resource_size(res) == 0xd000)
+		win = UDBG;
+	else if (res->start == 0x13160000 && resource_size(res) == 0x3000)
+		win = PHY;
+	else
+		return;
+
+	raw_spin_lock_irqsave(&shiba_lock, flags);
+	WRITE_ONCE(shiba_base[win], ptr);
+	raw_spin_unlock_irqrestore(&shiba_lock, flags);
+	pr_notice("shiba-clk mapped %u\n", win);
+}
+
+void shiba_unmap(void __iomem *ptr)
+{
+	unsigned long flags;
+	int i;
+
+	raw_spin_lock_irqsave(&shiba_lock, flags);
+	for (i = 0; i < NR_WINDOWS; i++)
+		if (shiba_base[i] == ptr)
+			WRITE_ONCE(shiba_base[i], NULL);
+	raw_spin_unlock_irqrestore(&shiba_lock, flags);
+}
+
+static void shiba_record(enum shiba_window win, void __iomem *base, char op,
+			 u16 offset, u32 value)
+{
+	struct shiba_event e = { .op = op, .offset = offset, .value = value };
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&shiba_lock, flags);
+	if (!base || base != shiba_base[win] || shiba_full)
+		goto out;
+	if (op == 'R' && shiba_count) {
+		struct shiba_event *last = &shiba_events[shiba_count - 1];
+
+		if (last->op == op && last->offset == offset && last->value == value)
+			goto out;
+	}
+	if (shiba_count == ARRAY_SIZE(shiba_events)) {
+		shiba_full = true;
+		goto out;
+	}
+	/* Only read in the signed driver's own SOC access. Tracing is off for
+	 * this file, so these two reads cannot re-enter the callbacks.
+	 */
+	if (win == SOC) {
+		e.level = readl(base + 0x4000);
+		e.source = readl(base + 0x4004);
+	}
+	shiba_events[shiba_count++] = e;
+out:
+	raw_spin_unlock_irqrestore(&shiba_lock, flags);
+}
+
+static void shiba_write(void *data, unsigned long caller, unsigned long parent,
+			u64 val, u8 width, volatile void __iomem *addr)
+{
+	void __iomem *base;
+	unsigned long off;
+
+	if (width != 32)
+		return;
+	base = READ_ONCE(shiba_base[SOC]);
+	off = (unsigned long)addr - (unsigned long)base;
+	if (off == 0x4000 || off == 0x4004) {
+		shiba_record(SOC, base, data ? 'A' : 'B', off, val);
+		return;
+	}
+	if (!data)
+		return;
+	base = READ_ONCE(shiba_base[UDBG]);
+	if ((unsigned long)addr - (unsigned long)base == 0xc700)
+		shiba_record(UDBG, base, 'W', 0xc700, val);
+	base = READ_ONCE(shiba_base[PHY]);
+	if ((unsigned long)addr - (unsigned long)base == 0x032c)
+		shiba_record(PHY, base, 'W', 0x032c, val);
+}
+
+static void shiba_read(void *data, unsigned long caller, unsigned long parent,
+		       u64 val, u8 width, const volatile void __iomem *addr)
+{
+	void __iomem *base;
+	unsigned long off;
+
+	if (width != 32)
+		return;
+	base = READ_ONCE(shiba_base[UDBG]);
+	if ((unsigned long)addr - (unsigned long)base == 0xc734)
+		shiba_record(UDBG, base, 'R', 0xc734, val & BIT(2));
+	base = READ_ONCE(shiba_base[PHY]);
+	off = (unsigned long)addr - (unsigned long)base;
+	if (off == 0x0a80 || off == 0x15c0 || off == 0x140c)
+		shiba_record(PHY, base, 'R', off,
+			     val & (off == 0x0a80 ? BIT(0) : off == 0x15c0 ? BIT(4) : BIT(7)));
+}
+
+static void shiba_report(struct work_struct *work);
+static DECLARE_DELAYED_WORK(shiba_work, shiba_report);
+
+static void shiba_report(struct work_struct *work)
+{
+	static unsigned int sent, rounds;
+	struct shiba_event e;
+	unsigned long flags;
+	bool done;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&shiba_lock, flags);
+		done = sent == shiba_count;
+		if (!done)
+			e = shiba_events[sent];
+		raw_spin_unlock_irqrestore(&shiba_lock, flags);
+		if (done)
+			break;
+		pr_notice("shiba-clk %03u %c %04x %08x %08x %08x\n",
+			  sent++, e.op, e.offset, e.value, e.level, e.source);
+	}
+	if (++rounds < 600 && sent < ARRAY_SIZE(shiba_events)) {
+		schedule_delayed_work(&shiba_work, HZ);
+		return;
+	}
+	unregister_trace_rwmmio_post_read(shiba_read, NULL);
+	unregister_trace_rwmmio_post_write(shiba_write, &shiba_work);
+	unregister_trace_rwmmio_write(shiba_write, NULL);
+	pr_notice("shiba-clk stopped count=%u\n", sent);
+}
+
+static int __init shiba_clock_init(void)
+{
+	int ret;
+
+	ret = register_trace_rwmmio_write(shiba_write, NULL);
+	if (ret)
+		return ret;
+	ret = register_trace_rwmmio_post_write(shiba_write, &shiba_work);
+	if (ret)
+		goto pre;
+	ret = register_trace_rwmmio_post_read(shiba_read, NULL);
+	if (ret)
+		goto post;
+	pr_notice("shiba-clk armed\n");
+	schedule_delayed_work(&shiba_work, HZ);
+	return 0;
+post:
+	unregister_trace_rwmmio_post_write(shiba_write, &shiba_work);
+pre:
+	unregister_trace_rwmmio_write(shiba_write, NULL);
+	return ret;
+}
+late_initcall(shiba_clock_init);
