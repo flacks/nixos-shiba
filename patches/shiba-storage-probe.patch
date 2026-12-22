@@ -19,10 +19,10 @@ index baf77f2d8d8deba339c5256931f8c6e1ece0e057..b7093f6ba778897c96755fc0407c7c05
  config SHIBA_TRUSTY_TRANSPORT
 diff --git a/drivers/trusty/shiba-storage-probe.h b/drivers/trusty/shiba-storage-probe.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c67c3a23da4fe96b97f4ecb883ceb16409b7c22
+index 0000000000000000000000000000000000000000..7697312a8e84fe852fd7ac985a608e9a120499ea
 --- /dev/null
 +++ b/drivers/trusty/shiba-storage-probe.h
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,186 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included only by the temporary Trusty IPC diagnostic. */
 +#include <linux/unaligned.h>
@@ -82,7 +82,9 @@ index 0000000000000000000000000000000000000000..7c67c3a23da4fe96b97f4ecb883ceb16
 +static DEFINE_MUTEX(storage_lock);
 +static DECLARE_COMPLETION(storage_done);
 +static struct tipc_chan *storage_chan;
++static u32 storage_local;
 +static u32 storage_peer;
++static bool storage_zero_source;
 +static const char *storage_result;
 +static bool storage_started;
 +
@@ -100,10 +102,12 @@ index 0000000000000000000000000000000000000000..7c67c3a23da4fe96b97f4ecb883ceb16
 +	mutex_lock(&storage_lock);
 +	if (!storage_result) {
 +		/* The IPC driver holds the channel lock during this event. */
-+		if (event == TIPC_CHANNEL_CONNECTED && storage_chan && !storage_peer)
++		if (event == TIPC_CHANNEL_CONNECTED && storage_chan && !storage_peer) {
++			storage_local = storage_chan->local;
 +			storage_peer = storage_chan->remote;
-+		else
++		} else {
 +			storage_finish(storage_peer ? "disconnected" : "unavailable");
++		}
 +	}
 +	mutex_unlock(&storage_lock);
 +}
@@ -114,12 +118,21 @@ index 0000000000000000000000000000000000000000..7c67c3a23da4fe96b97f4ecb883ceb16
 +
 +	mutex_lock(&storage_lock);
 +	if (!storage_result) {
-+		if (!storage_peer || mb->rpos != sizeof(*hdr) || mb->wpos < mb->rpos ||
-+		    mb->wpos > mb->buf_sz || hdr->src != storage_peer || hdr->shm_cnt ||
-+		    hdr->flags || hdr->reserved || hdr->len != mb_avail_data(mb))
++		/*
++		 * Trusty's handle_tx_msg() can send data with src == 0.
++		 * Linux dispatches by dst. Require the connected endpoint
++		 * and reject any other nonzero source.
++		 */
++		if (!storage_local || !storage_peer || mb->rpos != sizeof(*hdr) ||
++		    mb->wpos < mb->rpos || mb->wpos > mb->buf_sz ||
++		    hdr->dst != storage_local || (hdr->src && hdr->src != storage_peer) ||
++		    hdr->shm_cnt || hdr->flags || hdr->reserved ||
++		    hdr->len != mb_avail_data(mb)) {
 +			storage_finish("invalid-envelope");
-+		else
++		} else {
++			storage_zero_source = !hdr->src;
 +			storage_finish(shiba_storage_kind(hdr->data, mb_avail_data(mb)));
++		}
 +	}
 +	mutex_unlock(&storage_lock);
 +	return mb;
@@ -179,13 +192,15 @@ index 0000000000000000000000000000000000000000..7c67c3a23da4fe96b97f4ecb883ceb16
 +static ssize_t storage_probe_show(struct device *dev, struct device_attribute *attr, char *buf)
 +{
 +	const char *result;
++	bool zero_source;
 +
 +	if (!capable(CAP_SYS_ADMIN))
 +		return -EACCES;
 +	mutex_lock(&storage_lock);
 +	result = storage_result ?: (storage_started ? "pending" : "idle");
++	zero_source = storage_zero_source;
 +	mutex_unlock(&storage_lock);
-+	return sysfs_emit(buf, "%s\n", result);
++	return sysfs_emit(buf, "%s%s\n", result, zero_source ? " zero-source" : "");
 +}
 +static DEVICE_ATTR_ADMIN_RW(storage_probe);
 +
@@ -195,9 +210,16 @@ index 0000000000000000000000000000000000000000..7c67c3a23da4fe96b97f4ecb883ceb16
 +};
 +ATTRIBUTE_GROUPS(shiba_storage);
 diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
-index 5e65c4d437056e5f2d9a4ef4420ecbbf940cfacd..4700286d0c7d6691960eeeab2dcf809750efb75e 100644
+index 5e65c4d437056e5f2d9a4ef4420ecbbf940cfacd..38f546de48a3902ea12553bb050c30cf3bc2ae6f 100644
 --- a/drivers/trusty/trusty-ipc.c
 +++ b/drivers/trusty/trusty-ipc.c
+@@ -315,4 +315,4 @@ static struct tipc_msg_buf *vds_alloc_msg_buf(struct tipc_virtio_dev *vds,
+ 
+-	/* allocate buffer that can be shared with secure world */
+-	mb->buf_va = _alloc_shareable_mem(sz, GFP_KERNEL);
++	/* Trusty may leave the RX header's shm_cnt field untouched. */
++	mb->buf_va = _alloc_shareable_mem(sz, GFP_KERNEL | __GFP_ZERO);
+ 	if (!mb->buf_va)
 @@ -2056,2 +2056,6 @@ static const unsigned int features[] = {
  
 +#ifdef CONFIG_SHIBA_STORAGE_PROBE

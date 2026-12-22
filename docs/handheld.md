@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`622b3844b5f49d1a801ade9f202043e1dceb11ae`. Verify the v4, maintenance,
+`9409ea8672e6d82cb5010bcf80052a9b396704d7`. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
 ```sh
@@ -714,7 +714,7 @@ git -C "$LINUX_SHIBA" diff --full-index 972550cb5b9d f8358128f150 -- drivers | c
 git -C "$LINUX_SHIBA" diff --full-index 253db8ce1e22 69617bae2f24 -- drivers include/ufs | cmp - patches/shiba-ufs-owner.patch
 git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 256e13c5b974 -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 064257098e00 e6b13f98e185 -- drivers | cmp - patches/shiba-ufs-geometry.patch
-git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 622b3844b5f4 -- drivers/trusty | cmp - patches/shiba-storage-probe.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 9409ea8672e6 -- drivers/trusty | cmp - patches/shiba-storage-probe.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2224,10 +2224,22 @@ matched all 36 opening ranges, and both slot states were unchanged.
 The temporary `storage-probe-1` profile connects once to the fixed
 `com.android.trusty.storage.proxy` port from inside the kernel. It
 classifies the first message, returns the receive buffer to Trusty and
-disconnects without sending a storage reply. The probe exposes only the
-category. It never returns a frame, file name, nonce or counter value.
-It has no UFS or file backend. The usual character
-device still accepts only the KeyMint hardware-info request.
+disconnects without sending a storage reply. The probe reports the
+category and marks data from source address zero with `zero-source`.
+It never returns a frame, file name, nonce or counter value. It has no
+UFS or file backend. The usual character device still accepts only
+the KeyMint hardware-info request.
+
+The first USB boot reported `invalid-envelope`. That build expected the
+data source to match the remote endpoint from connection setup. The
+reference Trusty driver [advertises an endpoint on connection](https://android.googlesource.com/trusty/lk/trusty/+/a1bb76cca18d6297a2732058999d55ec6ac0ca96/lib/trusty/tipc_virtio_dev.c#959)
+and [sends ordinary data with source zero](https://android.googlesource.com/trusty/lk/trusty/+/a1bb76cca18d6297a2732058999d55ec6ac0ca96/lib/trusty/tipc_virtio_dev.c#882).
+The revised probe requires both endpoints to be established and the
+destination to match the local channel. Any nonzero source must still
+match the remote endpoint. Linux zeroes new buffers because the
+[reference sender](https://android.googlesource.com/trusty/lk/trusty/+/a1bb76cca18d6297a2732058999d55ec6ac0ca96/lib/trusty/tipc_virtio_dev.c#1343)
+can leave the shared-memory count untouched. The probe rejects nonzero
+counts, flags and reserved fields.
 
 Build with the [handheld profile](#build) variables, the v4 factory
 audit and the automatic USB reconnect initrd.
@@ -2269,6 +2281,22 @@ connections and repeated triggers. The [reference storage test](#direct-storage-
 compares the classifier with the independent proxy decoder on AOSP
 client messages. A request category alone cannot establish that Trusty
 mounted storage or that KeyMint can generate a key.
+
+Before LUKS unlock on the second USB boot, the Pixel reported
+`read-single zero-source`. The first request on the storage channel
+asked for one RPMB data block below the last address. The source was
+zero and the destination matched the connected Linux endpoint. The
+earlier probe would have rejected this header. The single-block request
+is consistent with [Trusty storage initialization](https://android.googlesource.com/trusty/app/storage/+/b7230939b7263c4908bacef9b43a98eed4e1424f/rpmb_key.c#134).
+Its category alone cannot identify the block's purpose or the caller.
+
+On both boots, the KeyMint hardware-info query returned TEE version 3
+before and after the observation while the encrypted root stayed closed.
+The probe sent no RPMB command and no storage reply. Neither build
+included key generation. Both SSH unlocks reached the installed NixOS
+generation on the same boot as the observation. Each boot passed a
+1 MiB USB transfer and two readbacks of all 36 boot ranges. The ranges
+and slot flags stayed unchanged.
 
 #### Trusty log counters
 
