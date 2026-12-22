@@ -14,7 +14,7 @@ import stat
 import sys
 
 TRIALS = ("handheld-1", "handheld-2", "slot-maintenance-1", "keymint-info-1", "keymint-test-1",
-          "usb-reconnect-1", "usb-reconnect-2", "ufs-ready-1", "ufs-geometry-1", "storage-probe-1")
+          "usb-reconnect-1", "usb-reconnect-2", "ufs-ready-1", "ufs-geometry-1", "storage-probe-1", "storage-first-1")
 PREFIX = b"172.16.88.2 "
 STAGE2 = b"SHIBA_STAGE2_SSH_HOST_KEY "
 BANNER = b"<<< NixOS Stage 2 >>>"
@@ -78,17 +78,17 @@ def check(args):
     require(offsets == sorted(offsets), "boot markers out of order")
     trials = re.findall(rb"shiba_trial=(\S*)", log)
     diagnostic = {"ufs-ready-1": b"ufs_ready", "ufs-geometry-1": b"ufs_geometry",
-                  "storage-probe-1": b"storage_probe"}.get(args.trial)
+                  "storage-probe-1": b"storage_probe", "storage-first-1": b"storage_first"}.get(args.trial)
     expected = b"usb-reconnect-2" if diagnostic else args.trial.encode()
     require(trials and all(t == expected for t in trials)
             and offsets[0] < log.index(b"shiba_trial=") < offsets[1], "unexpected trial")
-    markers = re.findall(rb"shiba\.(ufs_ready|ufs_geometry|storage_probe)=(\S*)", log)
+    markers = re.findall(rb"shiba\.(ufs_ready|ufs_geometry|storage_probe|storage_first)=(\S*)", log)
     require(bool(markers) == bool(diagnostic) and all(m == (diagnostic, b"1") for m in markers),
             "unexpected diagnostic marker")
     if diagnostic:
         require(offsets[0] < log.index(b"shiba." + diagnostic + b"=") < offsets[1],
                 "misplaced diagnostic marker")
-    if diagnostic == b"storage_probe":
+    if diagnostic in (b"storage_probe", b"storage_first"):
         require(set(re.findall(rb"kvm-arm\.mode=(\S*)", log)) == {b"protected"} and
                 offsets[0] < log.index(b"kvm-arm.mode=protected") < offsets[1],
                 "missing or ambiguous protected KVM mode")

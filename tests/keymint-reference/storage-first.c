@@ -13,7 +13,29 @@ static void tipc_chan_put_txbuf(struct tipc_chan *, struct tipc_msg_buf *);
 static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #include "shiba-storage-first.h"
+static bool admin, resume_fail;
+static int pm_refs;
+static void unlock_trial(bool **held)
+{
+	mutex_unlock(*held);
+}
+
+static bool *lock_trial(bool *held)
+{
+	mutex_lock(held);
+	return held;
+}
+
+#define guard(type) bool *held __attribute__((cleanup(unlock_trial))) = lock_trial
+#define dev_get_drvdata(dev) (&sim.host.hba)
+#define capable(cap) admin
+#define sysfs_emit(buf, ...) snprintf(buf, 64, __VA_ARGS__)
+#define ufshcd_rpm_get_sync(hba) (pm_refs++, resume_fail ? -EIO : 0)
+#define ufshcd_rpm_put_sync(hba) do { assert(pm_refs-- == 1); } while (0)
+#define DEVICE_ATTR_ADMIN_RW(name) const char trial_attribute[] = #name
+#include "shiba-storage-trial.h"
 #pragma GCC diagnostic pop
 #undef kfree_sensitive
 
@@ -37,7 +59,8 @@ static struct {
 static struct tipc_chan *tipc_create_channel(struct device *dev, const struct tipc_chan_ops *ops,
 					    void *arg)
 {
-	assert(dev && ops == &first_ops && !arg);
+	assert((dev == sim.host.hba.dev || (!dev && trial_lock && pm_refs == 1)) &&
+	       ops == &first_ops && !arg);
 	ipc.chan = (struct tipc_chan){ .local = 1024, .remote = 1000 };
 	return &ipc.chan;
 }
@@ -176,6 +199,67 @@ static void disconnect_during_read(void *data, size_t count)
 	first_ops.handle_event(NULL, TIPC_CHANNEL_DISCONNECTED);
 }
 
+static void check_first_trigger(const void *msg)
+{
+	static const struct {
+		enum first_fault fault;
+		const char *result;
+		unsigned int reads;
+	} trials[] = {
+		{ F_OK, "read-last\n", 1 },
+		{ F_NO_NEXT, "reply-timeout\n", 1 },
+		{ F_BAD_NEXT, "followup-error\n", 1 },
+		{ F_UNDERFLOW, "read-error\n", 1 },
+		{ F_SILENT, "request-timeout\n", 0 },
+		{ F_WRITE, "refused\n", 0 },
+		{ F_CONNECT, "channel-error\n", 0 },
+		{ F_OK, "invalid-setup\n", 0 },
+		{ F_OK, "open-error\n", 0 },
+		{ F_OK, "resume-error\n", 0 },
+	};
+	char buf[64];
+
+	assert(!strcmp(trial_attribute, "shiba_storage_first"));
+	for (size_t i = 0; i < sizeof(trials) / sizeof(trials[0]); i++) {
+		const char *result = trials[i].result;
+		bool cannot_open = !strcmp(result, "open-error\n");
+		struct ufs_hba *hba = setup(trials[i].fault == F_UNDERFLOW ? UNDERFLOW : CLEAN);
+		struct device *dev = hba->dev;
+
+		first = (typeof(first)){};
+		first_event = 0;
+		trial_result = NULL;
+		ipc = (typeof(ipc)){ .input = msg, .fault = trials[i].fault };
+		resume_fail = !strcmp(result, "resume-error\n");
+		hba->mcq_enabled = cannot_open;
+		hba->dev_info.rpmb_region_size[0] = !strcmp(result, "invalid-setup\n") ? 64 : 128;
+		admin = false;
+		assert(shiba_storage_first_show(dev, NULL, buf) == -EACCES);
+		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == -EACCES);
+		admin = true;
+		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == -ENODEV);
+		hba->ufs_device_wlun = &sim.sdev;
+		assert(shiba_storage_first_store(dev, NULL, "read", 4) == -EINVAL);
+		assert(shiba_storage_first_store(dev, NULL, "read0", 5) == -EINVAL);
+		assert(shiba_storage_first_show(dev, NULL, buf) == 5 && !strcmp(buf, "idle\n"));
+		assert(!sim.sends && !pm_refs && !trial_lock);
+		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == 5);
+		assert(shiba_storage_first_store(dev, NULL, "read\n", 5) == -EALREADY);
+		assert(shiba_storage_first_show(dev, NULL, buf) == (ssize_t)strlen(result));
+		assert(!strcmp(buf, result) && !pm_refs && !sim.refs && !trial_lock);
+		assert(sim.sends == trials[i].reads && sim.receives == sim.sends);
+		if (cannot_open || resume_fail) {
+			/* The trigger was consumed before a UFS claim existed. */
+			assert(!hba->shiba_rpmb.owner && !hba->shiba_rpmb.closed);
+			assert(sim.allocated == sim.freed && first.phase == FIRST_IDLE);
+			assert(!pthread_mutex_destroy(&hba->shiba_rpmb.lock));
+		} else {
+			teardown(hba);
+		}
+	}
+	puts("Trusty single-read trigger passed privilege, syntax, repeat and ten outcome checks");
+}
+
 static void check_first_channel(void)
 {
 	u8 msg[552] = { [0] = 16, [4] = 7, [12] = 40, [13] = 2, [29] = 2, [33] = 2,
@@ -206,4 +290,5 @@ static void check_first_channel(void)
 		teardown(&sim.host.hba);
 	}
 	printf("Trusty first read passed %d channel and UFS scenarios\n", F_TOTAL);
+	check_first_trigger(msg);
 }

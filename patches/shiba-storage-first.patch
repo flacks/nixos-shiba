@@ -1,0 +1,2167 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 99bf5f889869ff16279fd2a616684df8a4a4c9a3..1e9e649ca0df93a0e8d590a5cc9f88753b6d1bc0 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -41,2 +41,13 @@ config SHIBA_USB_RECONNECT
+ 
++config SHIBA_UFS_GEOMETRY_TEST
++	bool "Shiba cached UFS geometry observation"
++	depends on SHIBA_USB_RECONNECT && SHIBA_UFS_ROOT_WRITE && !MODULES
++	depends on !SHIBA_UFS_READY_TEST && !SHIBA_UFS_TRUSTY_READ && !SHIBA_SLOT_CONFIRM
++	depends on !RPMB && !CHR_DEV_SG && !BLK_DEV_BSG && !SCSI_UFS_BSG
++	help
++	  Report the region zero size, RPMB mode and queue properties
++	  already available during ordinary discovery. Check whether the
++	  queue accepts 512-byte alignment without issuing any commands
++	  or registering a client. Leave disabled on normal boots.
++
+ config SHIBA_PMIC_LDO19_REWRITE
+@@ -622,2 +633,24 @@ config SHIBA_UFS_GPT_ROLLBACK_TEST
+ 
++config SHIBA_UFS_TRUSTY_READ
++	bool "Shiba experimental read-only Trusty UFS adapter"
++	depends on SHIBA_UFS_ROOT_WRITE && SHIBA_TRUSTY_TRANSPORT && !MODULES
++	depends on !RPMB && !CHR_DEV_SG && !BLK_DEV_BSG && !SCSI_UFS_BSG
++	depends on !SHIBA_SLOT_CONFIRM && !SHIBA_UFS_READY_TEST
++	help
++	  Build the private, single-owner region zero reader for counter and
++	  data queries. No client is registered and no queries run on boot.
++	  This requires a Trusty consumer that verifies successful responses.
++	  Leave disabled on handheld and diagnostic boots.
++
++config SHIBA_UFS_READY_TEST
++	bool "Shiba temporary UFS readiness observation"
++	depends on SHIBA_UFS_ROOT_WRITE && SHIBA_USB_RECONNECT
++	depends on !RPMB && !CHR_DEV_SG && !BLK_DEV_BSG && !SCSI_UFS_BSG
++	depends on !SHIBA_SLOT_CONFIRM && !SHIBA_TRUSTY_TRANSPORT
++	help
++	  Issue at most two no-data TEST UNIT READY requests on the RPMB
++	  well-known logical unit during discovery. Report the SCSI outcomes
++	  to the kernel log. Restrict this LUN to the probe after discovery.
++	  SECURITY PROTOCOL commands remain blocked. Leave off for normal boots.
++
+ config SHIBA_UFS_ROOT_WRITE
+diff --git a/drivers/ufs/core/Makefile b/drivers/ufs/core/Makefile
+index 67ab9ffbdf5d169cc815f752138d3eee309ac3ed..8ad438d7f3a3f014ebf3fe6c503c02f6866f7271 100644
+--- a/drivers/ufs/core/Makefile
++++ b/drivers/ufs/core/Makefile
+@@ -7,2 +7,3 @@ ufshcd-core-y				+= ufshcd.o ufs-sysfs.o ufs-mcq.o ufs-txeq.o
+ ufshcd-core-$(CONFIG_RPMB)		+= ufs-rpmb.o
++ufshcd-core-$(CONFIG_SHIBA_UFS_TRUSTY_READ) += shiba-rpmb-read.o shiba-rpmb-ufs.o
+ ufshcd-core-$(CONFIG_DEBUG_FS)		+= ufs-debugfs.o
+diff --git a/drivers/ufs/core/shiba-rpmb-read.c b/drivers/ufs/core/shiba-rpmb-read.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3f12d81d14287ea3d2d850dfc16279e5f686370
+--- /dev/null
++++ b/drivers/ufs/core/shiba-rpmb-read.c
+@@ -0,0 +1,374 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Shiba UFS read transactions. Trusty verifies successful responses.
++ */
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <scsi/scsi_common.h>
++#include <ufs/ufshci.h>
++#include "shiba-rpmb-read.h"
++
++#define SHIBA_RPMB_ADDRESS_FAILURE	0x0004
++
++struct shiba_rpmb_transfer {
++	struct rpmb_frame request;
++	struct shiba_rpmb_reply response;
++};
++
++static_assert(sizeof(struct rpmb_frame) == 512);
++
++enum shiba_rpmb_phase {
++	UNCLAIMED, CLAIMING, FIRST, TESTING_READY, RETESTING_READY,
++	READY, SENDING, RECEIVING, REVOKED,
++};
++
++void shiba_rpmb_port_init(struct shiba_rpmb_port *port,
++			  const struct shiba_rpmb_transport *transport, void *ctx,
++			  enum shiba_rpmb_reply_policy policy)
++{
++	mutex_init(&port->lock);
++	atomic_set(&port->phase, UNCLAIMED);
++	port->owner = NULL;
++	port->transport = transport;
++	port->ctx = ctx;
++	port->policy = policy;
++}
++
++/* A fresh reader must be zeroed and private until the claim completes. */
++int shiba_rpmb_claim(struct shiba_rpmb_port *port, struct shiba_rpmb_reader *reader)
++{
++	const struct shiba_rpmb_transport *ops;
++	int phase, ret = -ENODEV;
++
++	if (!port || !reader || reader->port)
++		return -EINVAL;
++	if (!mutex_trylock(&port->lock))
++		return -EBUSY;
++	ops = port->transport;
++	if (!ops || !ops->claim || !ops->commit || !ops->close ||
++	    !ops->test_ready || !ops->send || !ops->receive)
++		goto out;
++	phase = atomic_cmpxchg(&port->phase, UNCLAIMED, CLAIMING);
++	if (phase != UNCLAIMED) {
++		if (phase != REVOKED)
++			ret = -EBUSY;
++		goto out;
++	}
++	if (!ops->claim(port->ctx)) {
++		shiba_rpmb_revoke(port);
++		ret = -EBUSY;
++		goto out;
++	}
++	if (atomic_cmpxchg(&port->phase, CLAIMING, FIRST) != CLAIMING) {
++		ops->close(port->ctx);
++		goto out;
++	}
++	port->owner = reader;
++	reader->port = port;
++	ret = 0;
++out:
++	mutex_unlock(&port->lock);
++	return ret;
++}
++
++/* May race a callback. Never take a sleeping lock in the reset path. */
++void shiba_rpmb_revoke(struct shiba_rpmb_port *port)
++{
++	atomic_xchg(&port->phase, REVOKED);
++}
++
++/* The port mutex serializes close against claim and the entire exchange. */
++static void retire_owner(struct shiba_rpmb_port *port)
++{
++	shiba_rpmb_revoke(port);
++	if (port->owner) {
++		port->transport->close(port->ctx);
++		port->owner = NULL;
++	}
++}
++
++/*
++ * Drain an admitted callback in process context, outside reset/IO locks.
++ * Keep the port and reader alive until all callers have been quiesced.
++ * A revoked port cannot be reclaimed.
++ */
++void shiba_rpmb_shutdown(struct shiba_rpmb_port *port)
++{
++	shiba_rpmb_revoke(port);
++	mutex_lock(&port->lock);
++	retire_owner(port);
++	port->transport = NULL;
++	port->ctx = NULL;
++	mutex_unlock(&port->lock);
++}
++
++enum shiba_completion {
++	SHIBA_INVALID, SHIBA_COVERED_GOOD, SHIBA_COVERED_RESET,
++	SHIBA_GOOD, SHIBA_RESET_NOTICE,
++};
++
++static bool reset_sense(const struct utp_upiu_rsp *rsp, size_t segment)
++{
++	const struct utp_cmd_rsp *sr = &rsp->sr;
++	struct scsi_sense_hdr hdr;
++	unsigned int len;
++	u8 code = rsp->header.response;
++
++	/* Reject truncated fixed or descriptor sense before normalization
++	 * can supply a zero for an absent qualifier.
++	 */
++	if (segment < sizeof(sr->sense_data_len))
++		return false;
++	len = be16_to_cpu(sr->sense_data_len);
++	if (len < 8 || len > sizeof(sr->sense_data) ||
++	    segment != sizeof(sr->sense_data_len) + len || sr->sense_data[7] + 8U > len ||
++	    !scsi_normalize_sense(sr->sense_data, len, &hdr))
++		return false;
++	/* Shiba reported UFS failure with the first no-data command.
++	 * Only the observed 18-byte fixed reset notice permits another
++	 * readiness check. A data transfer always requires code zero.
++	 */
++	if (code && (code != 1 || hdr.response_code != 0x70 || len != 18))
++		return false;
++	if (hdr.response_code == 0x70) {
++		if (sr->sense_data[7] < 6)
++			return false;
++	} else if (hdr.response_code != 0x72) {
++		return false;
++	}
++	return hdr.sense_key == UNIT_ATTENTION && hdr.asc == 0x29 && !hdr.ascq;
++}
++
++/*
++ * Shiba's descriptor retains the programmed capacity. A contiguous run of
++ * changed markers bounds the fields we can inspect, but padding can hide
++ * a short reply. Keep counted and coverage-only outcomes distinct.
++ */
++static enum shiba_completion assess_response(const struct shiba_rpmb_status *status)
++{
++	const struct utp_upiu_rsp *rsp = &status->rsp;
++	const struct utp_upiu_header *hdr = &rsp->header;
++	size_t base = offsetof(struct utp_upiu_rsp, sr.sense_data_len);
++	size_t prefix = status->changed_prefix;
++	size_t bytes = status->received_upiu_bytes;
++	size_t segment, declared;
++
++	if (status->ocs != OCS_SUCCESS || status->resid ||
++	    status->upiu_capacity > ALIGNED_UPIU_SIZE || prefix > status->upiu_capacity ||
++	    prefix < base || prefix != status->changed_bytes ||
++	    (bytes && (bytes < base || bytes > prefix || bytes > sizeof(*rsp))))
++		return SHIBA_INVALID;
++
++	segment = be16_to_cpu(hdr->data_segment_length);
++	declared = base + segment;
++	if (declared > sizeof(*rsp) || declared > prefix || (bytes && bytes != declared) ||
++	    hdr->transaction_code != UPIU_TRANSACTION_RESPONSE ||
++	    hdr->lun != UFS_UPIU_RPMB_WLUN || hdr->task_tag != status->tag ||
++	    hdr->command_set_type || hdr->ehs_length || hdr->status != status->result ||
++	    hdr->flags || rsp->sr.residual_transfer_count)
++		return SHIBA_INVALID;
++
++	if (!status->result) {
++		if (hdr->response || segment || prefix != declared)
++			return SHIBA_INVALID;
++		return bytes ? SHIBA_GOOD : SHIBA_COVERED_GOOD;
++	}
++	if (status->result != SAM_STAT_CHECK_CONDITION || !reset_sense(rsp, segment))
++		return SHIBA_INVALID;
++
++	/* Allow the observed 52/64 fixed reset only. No general rounding rule. */
++	if (prefix != declared && !(hdr->response == 1 && declared == 52 && prefix == 64))
++		return SHIBA_INVALID;
++	return bytes ? SHIBA_RESET_NOTICE : SHIBA_COVERED_RESET;
++}
++
++static bool completion_matches(const struct shiba_rpmb_port *port,
++			       enum shiba_completion completion,
++			       enum shiba_completion counted,
++			       enum shiba_completion covered)
++{
++	return completion == counted ||
++	       (port->policy == SHIBA_RPMB_TRUSTY_AUTHENTICATES &&
++		completion == covered);
++}
++
++static bool advance(struct shiba_rpmb_port *port, int from, int to)
++{
++	return atomic_cmpxchg(&port->phase, from, to) == from;
++}
++
++/*
++ * A startup attention may be consumed by a no-data readiness check.
++ * No frame can be in flight yet. Once admitted, never replay an OUT,
++ * even when the transport reports that it sent zero bytes.
++ */
++static bool admit_send(struct shiba_rpmb_port *port)
++{
++	struct shiba_rpmb_status status = {};
++	enum shiba_completion completion;
++	int phase = TESTING_READY;
++
++	if (atomic_read(&port->phase) == READY)
++		return advance(port, READY, SENDING);
++	if (!advance(port, FIRST, phase) ||
++	    port->transport->test_ready(port->ctx, &status))
++		return false;
++
++	completion = assess_response(&status);
++	if (completion_matches(port, completion, SHIBA_RESET_NOTICE,
++			       SHIBA_COVERED_RESET)) {
++		if (!advance(port, phase, RETESTING_READY))
++			return false;
++		phase = RETESTING_READY;
++		memset(&status, 0, sizeof(status));
++		if (port->transport->test_ready(port->ctx, &status))
++			return false;
++		completion = assess_response(&status);
++	}
++	return completion_matches(port, completion, SHIBA_GOOD,
++				  SHIBA_COVERED_GOOD) &&
++	       advance(port, phase, SENDING);
++}
++
++static bool exchange_frames(struct shiba_rpmb_port *port, struct shiba_rpmb_transfer *transfer,
++			    size_t bytes)
++{
++	const struct shiba_rpmb_transport *ops = port->transport;
++	struct shiba_rpmb_status status = {};
++	ssize_t n;
++
++	if (!admit_send(port))
++		return false;
++	n = ops->send(port->ctx, &transfer->request, &status);
++	if (n != (ssize_t)sizeof(transfer->request) ||
++	    !completion_matches(port, assess_response(&status), SHIBA_GOOD,
++				SHIBA_COVERED_GOOD) ||
++	    !advance(port, SENDING, RECEIVING))
++		return false;
++
++	memset(&status, 0, sizeof(status));
++	n = ops->receive(port->ctx, transfer->response.frames, bytes, &status);
++	return n == (ssize_t)bytes &&
++	       completion_matches(port, assess_response(&status), SHIBA_GOOD,
++				  SHIBA_COVERED_GOOD);
++}
++
++static int response_frames(const struct shiba_rpmb_query *q)
++{
++	switch (q->operation) {
++	case RPMB_GET_WRITE_COUNTER:
++		return q->address || q->blocks ? -EINVAL : 1;
++	case RPMB_READ_DATA:
++		if (!q->blocks || q->blocks > 2 ||
++		    (unsigned int)q->address + q->blocks > 65536)
++			return -EINVAL;
++		return q->blocks;
++	default:
++		return -EACCES;
++	}
++}
++
++static bool matches_query(const struct shiba_rpmb_query *q, const struct rpmb_frame *frame)
++{
++	if (be16_to_cpu(frame->req_resp) != q->operation << 8 ||
++	    be16_to_cpu(frame->addr) != q->address ||
++	    be16_to_cpu(frame->block_count) != q->blocks ||
++	    memcmp(frame->nonce, q->nonce, sizeof(q->nonce)))
++		return false;
++
++	if (!frame->result)
++		return true;
++
++	/* A discovery miss is a complete device reply. Never manufacture
++	 * one from a short transfer, errno or a partially failed pair.
++	 */
++	return q->operation == RPMB_READ_DATA && q->blocks == 1 &&
++	       be16_to_cpu(frame->result) == SHIBA_RPMB_ADDRESS_FAILURE &&
++	       !memchr_inv(frame->data, 0, sizeof(frame->data));
++}
++
++/*
++ * Process context only. A reader owns both phases for the entire exchange.
++ * An ambiguous completion retires it, preventing stale replies from being
++ * consumed by a later caller. The caller owns separate query and reply
++ * storage. On success return the exact number of response bytes, including
++ * an intact one-block address failure. On error the entire reply is zero.
++ */
++ssize_t shiba_rpmb_read(struct shiba_rpmb_reader *reader,
++			const struct shiba_rpmb_query *query, struct shiba_rpmb_reply *reply)
++{
++	struct shiba_rpmb_port *port;
++	struct shiba_rpmb_transfer *transfer;
++	struct shiba_rpmb_query q;
++	size_t bytes;
++	ssize_t ret;
++	int count, i;
++
++	if (!reply)
++		return -EINVAL;
++	memset(reply, 0, sizeof(*reply));
++	if (!reader || !reader->port || !query)
++		return -EINVAL;
++	port = reader->port;
++	q = *query;
++	count = response_frames(&q);
++	if (count < 0)
++		return count;
++
++	if (!mutex_trylock(&port->lock))
++		return -EBUSY;
++	ret = -ENODEV;
++	if (atomic_read(&port->phase) == REVOKED || port->owner != reader)
++		goto unlock;
++
++	transfer = kzalloc_obj(*transfer);
++	if (!transfer) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	transfer->request.req_resp = cpu_to_be16(q.operation);
++	transfer->request.addr = cpu_to_be16(q.address);
++	transfer->request.block_count = cpu_to_be16(q.blocks);
++	memcpy(transfer->request.nonce, q.nonce, sizeof(q.nonce));
++
++	/*
++	 * Both response types end in zero. A short copy into zeroed
++	 * storage could therefore pass even with the last byte missing
++	 * if the transport reported the requested size. Every byte of
++	 * the result and type must change for any accepted response.
++	 */
++	for (i = 0; i < count; i++) {
++		struct rpmb_frame *frame = &transfer->response.frames[i];
++
++		frame->result = cpu_to_be16(0xffff);
++		frame->req_resp = cpu_to_be16(0xffff);
++	}
++
++	bytes = count * sizeof(struct rpmb_frame);
++	ret = -EIO;
++	if (!exchange_frames(port, transfer, bytes))
++		goto retire;
++
++	ret = -EPROTO;
++	for (i = 0; i < count; i++)
++		if (!matches_query(&q, &transfer->response.frames[i]))
++			goto retire;
++
++	/* Consume the pending completion only after every frame matches.
++	 * The host can reject a late completion even before a port reset.
++	 * A concurrent port reset still wins until the final transition.
++	 */
++	ret = -EIO;
++	if (atomic_read(&port->phase) != RECEIVING ||
++	    !port->transport->commit(port->ctx) || !advance(port, RECEIVING, READY))
++		goto retire;
++	memcpy(reply->frames, transfer->response.frames, bytes);
++	ret = bytes;
++retire:
++	if (ret < 0)
++		retire_owner(port);
++	kfree_sensitive(transfer);
++unlock:
++	mutex_unlock(&port->lock);
++	return ret;
++}
+diff --git a/drivers/ufs/core/shiba-rpmb-read.h b/drivers/ufs/core/shiba-rpmb-read.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4c7bc023b04a1372ddb965a49e1dae16901adb4
+--- /dev/null
++++ b/drivers/ufs/core/shiba-rpmb-read.h
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_RPMB_READ_H
++#define SHIBA_RPMB_READ_H
++
++#include <linux/atomic.h>
++#include <linux/mutex.h>
++#include <ufs/shiba-rpmb.h>
++#include <scsi/scsi_device.h>
++#include <ufs/ufs.h>
++
++struct shiba_rpmb_status {
++	unsigned int tag;
++	unsigned int ocs;
++	/*
++	 * Measure the changed prefix and total against the markers in the
++	 * entire response slot. Leave the independent receipt count zero
++	 * if unavailable. All four sizes exclude the separate frame I/O.
++	 */
++	size_t upiu_capacity;
++	size_t changed_prefix;
++	size_t changed_bytes;
++	size_t received_upiu_bytes;
++	struct utp_upiu_rsp rsp;
++	int result;
++	int resid;
++};
++
++/*
++ * Synchronous transport. Claim the shared adapter once. Keep the
++ * final IN completion pending until commit consumes it or close revokes it.
++ * A reset must prevent further dispatch and commit. Callbacks run under
++ * the port mutex, never retry and retain no caller buffers. test_ready
++ * has no transfer buffer. Frame callbacks return bytes or negative errno.
++ * Receive must leave uncopied bytes untouched, including the frame tails.
++ */
++struct shiba_rpmb_transport {
++	bool (*claim)(void *ctx);
++	bool (*commit)(void *ctx);
++	void (*close)(void *ctx);
++	int (*test_ready)(void *ctx, struct shiba_rpmb_status *status);
++	ssize_t (*send)(void *ctx, const struct rpmb_frame *request,
++			struct shiba_rpmb_status *status);
++	ssize_t (*receive)(void *ctx, struct rpmb_frame *frames, size_t bytes,
++			   struct shiba_rpmb_status *status);
++};
++
++enum shiba_rpmb_reply_policy {
++	SHIBA_RPMB_COUNTED_ONLY,
++	/*
++	 * Read-only Trusty requests. Trusty must verify successful data
++	 * and counters. The transport must independently constrain capacity
++	 * misses. Never use this policy for an RPMB write.
++	 */
++	SHIBA_RPMB_TRUSTY_AUTHENTICATES,
++};
++
++/* One shared port per transport lifetime, including across client opens. */
++struct shiba_rpmb_port {
++	struct mutex lock;
++	atomic_t phase;
++	struct shiba_rpmb_reader *owner;
++	const struct shiba_rpmb_transport *transport;
++	void *ctx;
++	enum shiba_rpmb_reply_policy policy;
++};
++
++struct shiba_rpmb_reader {
++	struct shiba_rpmb_port *port;
++};
++
++void shiba_rpmb_port_init(struct shiba_rpmb_port *port,
++			  const struct shiba_rpmb_transport *transport, void *ctx,
++			  enum shiba_rpmb_reply_policy policy);
++int shiba_rpmb_claim(struct shiba_rpmb_port *port, struct shiba_rpmb_reader *reader);
++void shiba_rpmb_revoke(struct shiba_rpmb_port *port);
++void shiba_rpmb_shutdown(struct shiba_rpmb_port *port);
++ssize_t shiba_rpmb_read(struct shiba_rpmb_reader *reader,
++			const struct shiba_rpmb_query *query, struct shiba_rpmb_reply *reply);
++
++#endif
+diff --git a/drivers/ufs/core/shiba-rpmb-ufs.c b/drivers/ufs/core/shiba-rpmb-ufs.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa37c482d6aecb7327de2e6720e1f153c99c0c6b
+--- /dev/null
++++ b/drivers/ufs/core/shiba-rpmb-ufs.c
+@@ -0,0 +1,402 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Private region-zero transport. No registration or userspace entry point. */
++#include <linux/blk-mq.h>
++#include <linux/highmem.h>
++#include <linux/slab.h>
++#include <linux/soc/samsung/shiba-ufs.h>
++#include <linux/unaligned.h>
++#include <scsi/scsi.h>
++#include <scsi/scsi_cmnd.h>
++#include <scsi/scsi_device.h>
++#include <ufs/ufshcd.h>
++#include "shiba-rpmb-read.h"
++#include "shiba-rpmb-ufs.h"
++
++#define SHIBA_RPMB_LUN (SCSI_W_LUN_BASE | (UFS_UPIU_RPMB_WLUN & UFS_UPIU_MAX_UNIT_NUM_ID))
++
++/* Serialize commands with the port mutex. The host lock below protects
++ * ownership and the in-flight command against interrupt and reset paths.
++ */
++struct shiba_ufs_rpmb {
++	struct ufs_hba *hba;
++	struct scsi_device *sdev;
++	struct shiba_rpmb_port port;
++	struct shiba_rpmb_reader reader;
++	unsigned int capacity;
++	unsigned int reply_bytes;
++	bool expect_miss;
++
++	enum { IO_IDLE, IO_ARMED, IO_DISPATCHED, IO_PREPARED, IO_DONE, IO_PENDING } phase;
++	struct scsi_cmnd *cmd;
++	u8 cdb[12];
++	unsigned int bytes;
++	enum dma_data_direction direction;
++	struct shiba_rpmb_status status;
++};
++
++static void revoke_locked(struct shiba_ufs_rpmb *ctx)
++{
++	shiba_rpmb_revoke(&ctx->port);
++	ctx->cmd = NULL;
++	ctx->hba->shiba_rpmb.owner = NULL;
++	ctx->hba->shiba_rpmb.closed = true;
++}
++
++void shiba_ufs_rpmb_revoke(struct ufs_hba *hba)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	if (hba->shiba_rpmb.owner)
++		revoke_locked(hba->shiba_rpmb.owner);
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++}
++
++static bool claim(void *data)
++{
++	struct shiba_ufs_rpmb *ctx = data;
++	struct ufs_hba *hba = ctx->hba;
++	unsigned long flags;
++	bool ok;
++
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	ok = !hba->shiba_rpmb.closed && !hba->shiba_rpmb.owner &&
++	     hba->ufs_rpmb_wlun == ctx->sdev;
++	if (ok) {
++		hba->shiba_rpmb.owner = ctx;
++		/* Discovery may still hold a dispatch budget on the LUN. */
++		if (READ_ONCE(hba->ufshcd_state) != UFSHCD_STATE_OPERATIONAL ||
++		    scsi_device_busy(ctx->sdev)) {
++			revoke_locked(ctx);
++			ok = false;
++		}
++	}
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++	return ok;
++}
++
++static bool commit(void *data)
++{
++	struct shiba_ufs_rpmb *ctx = data;
++	struct ufs_hba *hba = ctx->hba;
++	unsigned long flags;
++	bool ok;
++
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	ok = hba->shiba_rpmb.owner == ctx && ctx->phase == IO_PENDING;
++	if (ok)
++		ctx->phase = IO_IDLE;
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++	return ok;
++}
++
++static void release_owner(void *data)
++{
++	struct shiba_ufs_rpmb *ctx = data;
++
++	shiba_ufs_rpmb_revoke(ctx->hba);
++}
++
++/* All aliases of the RPMB LUN arrive here before the ordinary data guard.
++ * Discovery INQUIRY remains subject to that guard. Only the exact request
++ * constructed below can enter the queue as an owned transfer, once.
++ */
++bool shiba_ufs_rpmb_admit(struct ufs_hba *hba, struct scsi_cmnd *cmd, bool *owned)
++{
++	struct shiba_ufs_rpmb *ctx;
++	unsigned long flags;
++	bool ok = false;
++
++	*owned = false;
++	if (cmd->device->lun != SHIBA_RPMB_LUN)
++		return false;
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	ctx = hba->shiba_rpmb.owner;
++	if (!ctx) {
++		ok = !hba->shiba_rpmb.closed && cmd->cmnd[0] == INQUIRY;
++	} else if (ctx->cmd == cmd) {
++		ok = ctx->phase == IO_ARMED && cmd->device == ctx->sdev &&
++		     blk_rq_is_passthrough(scsi_cmd_to_rq(cmd)) &&
++		     cmd->cmd_len == (ctx->bytes ? sizeof(ctx->cdb) : 6) &&
++		     !memcmp(cmd->cmnd, ctx->cdb, cmd->cmd_len) &&
++		     cmd->sc_data_direction == ctx->direction && scsi_bufflen(cmd) == ctx->bytes;
++		if (ok) {
++			ctx->phase = IO_DISPATCHED;
++			*owned = true;
++		} else {
++			revoke_locked(ctx);
++		}
++	}
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++	return ok;
++}
++
++static bool valid_slot(struct ufs_hba *hba, struct ufshcd_lrb *lrb)
++{
++	return !hba->mcq_enabled && !(hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN) &&
++	       le16_to_cpu(lrb->utr_descriptor_ptr->response_upiu_length) ==
++	       ALIGNED_UPIU_SIZE / sizeof(u32);
++}
++
++bool shiba_ufs_rpmb_prepare(struct ufs_hba *hba, struct scsi_cmnd *cmd)
++{
++	struct ufshcd_lrb *lrb = scsi_cmd_priv(cmd);
++	u8 *slot = (u8 *)lrb->ucd_rsp_ptr;
++	struct shiba_ufs_rpmb *ctx;
++	unsigned long flags;
++	size_t i;
++	bool ok;
++
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	ctx = hba->shiba_rpmb.owner;
++	ok = ctx && ctx->cmd == cmd && ctx->phase == IO_DISPATCHED && valid_slot(hba, lrb) &&
++	     (unsigned int)scsi_cmd_to_rq(cmd)->tag < 256;
++	if (ok) {
++		memset(&ctx->status, 0, sizeof(ctx->status));
++		ctx->status.tag = scsi_cmd_to_rq(cmd)->tag;
++		ctx->status.upiu_capacity = ALIGNED_UPIU_SIZE;
++		for (i = 0; i < ALIGNED_UPIU_SIZE; i++)
++			slot[i] = shiba_ready_marker(i);
++		ctx->phase = IO_PREPARED;
++	}
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++	return ok;
++}
++
++/* Capture raw OCS before the descriptor can be recycled. The SCSI result
++ * alone can hide a controller error on this host. No receipt count exists.
++ */
++void shiba_ufs_rpmb_complete(struct ufs_hba *hba, struct scsi_cmnd *cmd, unsigned int ocs)
++{
++	struct ufshcd_lrb *lrb = scsi_cmd_priv(cmd);
++	const u8 *slot = (const u8 *)lrb->ucd_rsp_ptr;
++	struct shiba_rpmb_status *s;
++	struct shiba_ufs_rpmb *ctx;
++	unsigned long flags;
++	size_t i;
++
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	ctx = hba->shiba_rpmb.owner;
++	if (!ctx || ctx->cmd != cmd)
++		goto out;
++	s = &ctx->status;
++	if (ctx->phase != IO_PREPARED || !valid_slot(hba, lrb) ||
++	    s->tag != (unsigned int)scsi_cmd_to_rq(cmd)->tag) {
++		revoke_locked(ctx);
++		goto out;
++	}
++	s->ocs = ocs;
++	s->result = cmd->result;
++	s->resid = scsi_get_resid(cmd);
++	memcpy(&s->rsp, slot, sizeof(s->rsp));
++	for (i = 0; i < ALIGNED_UPIU_SIZE; i++) {
++		if (slot[i] == shiba_ready_marker(i))
++			continue;
++		if (i == s->changed_prefix)
++			s->changed_prefix++;
++		s->changed_bytes++;
++	}
++	ctx->phase = IO_DONE;
++out:
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++}
++
++/*
++ * Exynos requires 4 KiB alignment. For smaller reads blk_rq_map_kern()
++ * allocates zeroed bounce pages and copies the entire mapping back on
++ * completion. A missing final zero could then look like a complete frame.
++ * Mark the actual receive segments before DMA, including every frame tail.
++ */
++static void mark_receive_buffer(struct request *rq)
++{
++	struct req_iterator iter;
++	struct bio_vec bv;
++
++	rq_for_each_segment(bv, rq, iter)
++		memset_page(bv.bv_page, bv.bv_offset, 0xff, bv.bv_len);
++}
++
++/* The port mutex covers allocation through retirement.
++ * Always drain a mapped request through blk-mq.
++ */
++static int execute(struct shiba_ufs_rpmb *ctx, enum dma_data_direction dir,
++		   void *buffer, unsigned int bytes, struct shiba_rpmb_status *status)
++{
++	struct ufs_hba *hba = ctx->hba;
++	bool send = dir == DMA_TO_DEVICE;
++	struct scsi_cmnd *cmd;
++	unsigned long flags;
++	struct request *rq;
++	blk_status_t block;
++	int ret = -EIO;
++
++	rq = scsi_alloc_request(ctx->sdev->request_queue, send ? REQ_OP_DRV_OUT : REQ_OP_DRV_IN, 0);
++	if (IS_ERR(rq))
++		return PTR_ERR(rq);
++	cmd = blk_mq_rq_to_pdu(rq);
++	cmd->allowed = 0;
++	rq->timeout = 30 * HZ;
++	rq->rq_flags |= RQF_QUIET;
++	/* Bounce pages satisfy address alignment without extending the wire data. */
++	if (bytes & rq->q->limits.dma_pad_mask)
++		goto free;
++
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	if (hba->shiba_rpmb.owner != ctx || ctx->phase != IO_IDLE) {
++		spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++		goto free;
++	}
++	memset(ctx->cdb, 0, sizeof(ctx->cdb));
++	if (bytes) {
++		ctx->cdb[0] = send ? SECURITY_PROTOCOL_OUT : SECURITY_PROTOCOL_IN;
++		ctx->cdb[1] = 0xec; /* JEDEC UFS */
++		ctx->cdb[3] = 1; /* RPMB region zero */
++		put_unaligned_be32(bytes, &ctx->cdb[6]);
++	} else {
++		ctx->cdb[0] = TEST_UNIT_READY;
++	}
++	cmd->cmd_len = bytes ? sizeof(ctx->cdb) : 6;
++	memcpy(cmd->cmnd, ctx->cdb, cmd->cmd_len);
++	ctx->bytes = bytes;
++	ctx->direction = dir;
++	ctx->cmd = cmd;
++	ctx->phase = IO_ARMED;
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++
++	if (bytes && blk_rq_map_kern(rq, buffer, bytes, GFP_NOIO)) {
++		shiba_ufs_rpmb_revoke(hba);
++		goto free;
++	}
++	if (dir == DMA_FROM_DEVICE)
++		mark_receive_buffer(rq);
++	block = blk_execute_rq(rq, true);
++	spin_lock_irqsave(&hba->shiba_rpmb.lock, flags);
++	if (hba->shiba_rpmb.owner == ctx && ctx->cmd == cmd && ctx->phase == IO_DONE &&
++	    cmd->result == ctx->status.result && !scsi_get_resid(cmd) &&
++	    (!block || (!bytes && block == BLK_STS_IOERR &&
++			cmd->result == SAM_STAT_CHECK_CONDITION))) {
++		*status = ctx->status;
++		ctx->cmd = NULL;
++		ctx->phase = dir == DMA_FROM_DEVICE ? IO_PENDING : IO_IDLE;
++		ret = 0;
++	} else if (hba->shiba_rpmb.owner == ctx) {
++		revoke_locked(ctx);
++	}
++	spin_unlock_irqrestore(&hba->shiba_rpmb.lock, flags);
++free:
++	blk_mq_free_request(rq);
++	return ret;
++}
++
++static int test_ready(void *data, struct shiba_rpmb_status *status)
++{
++	return execute(data, DMA_NONE, NULL, 0, status);
++}
++
++static ssize_t send_query(void *data, const struct rpmb_frame *request,
++			  struct shiba_rpmb_status *status)
++{
++	struct shiba_ufs_rpmb *ctx = data;
++	unsigned int address = be16_to_cpu(request->addr);
++	unsigned int count = be16_to_cpu(request->block_count);
++	int ret;
++
++	ctx->expect_miss = false;
++	switch (be16_to_cpu(request->req_resp)) {
++	case RPMB_GET_WRITE_COUNTER:
++		if (address || count)
++			return -EINVAL;
++		ctx->reply_bytes = sizeof(*request);
++		break;
++	case RPMB_READ_DATA:
++		if (count != 1 && count != 2)
++			return -EINVAL;
++		ctx->expect_miss = address >= ctx->capacity;
++		if (count == 2 && address + count > ctx->capacity)
++			return -ERANGE;
++		ctx->reply_bytes = count * sizeof(*request);
++		break;
++	default:
++		return -EACCES;
++	}
++	ret = execute(ctx, DMA_TO_DEVICE, (void *)request, sizeof(*request), status);
++	return ret ? ret : (ssize_t)sizeof(*request);
++}
++
++static ssize_t receive_reply(void *data, struct rpmb_frame *frames, size_t bytes,
++			     struct shiba_rpmb_status *status)
++{
++	struct shiba_ufs_rpmb *ctx = data;
++	int ret;
++
++	if (!bytes || bytes != ctx->reply_bytes)
++		return -EINVAL;
++	ret = execute(ctx, DMA_FROM_DEVICE, frames, bytes, status);
++	if (ret)
++		return ret;
++	/* Trusty consumes an address failure before authenticating a read.
++	 * Require agreement with region zero. The reader checks the exact
++	 * result code, address, count, nonce and empty data before commit.
++	 */
++	if (!!frames->result != ctx->expect_miss)
++		return -EPROTO;
++	return bytes;
++}
++
++static const struct shiba_rpmb_transport transport = {
++	.claim = claim,
++	.commit = commit,
++	.close = release_owner,
++	.test_ready = test_ready,
++	.send = send_query,
++	.receive = receive_reply,
++};
++
++struct shiba_ufs_rpmb *shiba_ufs_rpmb_open(struct ufs_hba *hba)
++{
++	unsigned int units = hba->dev_info.rpmb_region_size[0];
++	struct shiba_ufs_rpmb *ctx;
++	int ret;
++
++	if (!shiba_ufs_data_guard_active() || !shiba_ufs_controller_matches(hba->dev) ||
++	    hba->mcq_enabled || (hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN) ||
++	    hba->dev_info.b_advanced_rpmb_en || !units || units > 128)
++		return ERR_PTR(-ENODEV);
++
++	ctx = kzalloc_obj(*ctx);
++	if (!ctx)
++		return ERR_PTR(-ENOMEM);
++	ctx->hba = hba;
++	ctx->capacity = units * 512; /* 128 KiB per unit, 256 payload bytes per block */
++	ctx->sdev = scsi_device_lookup(hba->host, 0, 0, SHIBA_RPMB_LUN);
++	if (!ctx->sdev) {
++		kfree_sensitive(ctx);
++		return ERR_PTR(-ENODEV);
++	}
++	shiba_rpmb_port_init(&ctx->port, &transport, ctx, SHIBA_RPMB_TRUSTY_AUTHENTICATES);
++	ret = shiba_rpmb_claim(&ctx->port, &ctx->reader);
++	if (ret) {
++		scsi_device_put(ctx->sdev);
++		kfree_sensitive(ctx);
++		return ERR_PTR(ret);
++	}
++	return ctx;
++}
++
++unsigned int shiba_ufs_rpmb_capacity(const struct shiba_ufs_rpmb *ctx)
++{
++	return ctx->capacity;
++}
++
++ssize_t shiba_ufs_rpmb_read(struct shiba_ufs_rpmb *ctx,
++			    const struct shiba_rpmb_query *query, struct shiba_rpmb_reply *reply)
++{
++	return shiba_rpmb_read(&ctx->reader, query, reply);
++}
++
++void shiba_ufs_rpmb_close(struct shiba_ufs_rpmb *ctx)
++{
++	shiba_rpmb_shutdown(&ctx->port);
++	scsi_device_put(ctx->sdev);
++	kfree_sensitive(ctx);
++}
+diff --git a/drivers/ufs/core/shiba-rpmb-ufs.h b/drivers/ufs/core/shiba-rpmb-ufs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ced19c06ee833658867e43e1ca0ee5fea97fce6f
+--- /dev/null
++++ b/drivers/ufs/core/shiba-rpmb-ufs.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_RPMB_UFS_H
++#define SHIBA_RPMB_UFS_H
++
++/* Equality with the marker is indistinguishable from an unwritten byte. */
++static inline u8 shiba_ready_marker(size_t offset)
++{
++	return 0x80 | ((offset * 37 + 1) % 0x7f);
++}
++
++bool shiba_ufs_rpmb_admit(struct ufs_hba *hba, struct scsi_cmnd *cmd, bool *owned);
++bool shiba_ufs_rpmb_prepare(struct ufs_hba *hba, struct scsi_cmnd *cmd);
++void shiba_ufs_rpmb_complete(struct ufs_hba *hba, struct scsi_cmnd *cmd, unsigned int ocs);
++void shiba_ufs_rpmb_revoke(struct ufs_hba *hba);
++
++#endif
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..642c9f1df9501c43f0124ae5270f0c1a2a6ff53e
+--- /dev/null
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included only on temporary one-reply builds. Removing the host sysfs
++ * group drains active callbacks before the SCSI host is torn down.
++ */
++#include <linux/capability.h>
++#include <ufs/shiba-rpmb.h>
++
++static DEFINE_MUTEX(trial_lock);
++static const char *trial_result;
++
++static ssize_t shiba_storage_first_show(struct device *dev, struct device_attribute *attr,
++					char *buf)
++{
++	if (!capable(CAP_SYS_ADMIN))
++		return -EACCES;
++	guard(mutex)(&trial_lock);
++	return sysfs_emit(buf, "%s\n", trial_result ?: "idle");
++}
++
++static ssize_t shiba_storage_first_store(struct device *dev, struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct ufs_hba *hba = dev_get_drvdata(dev);
++	struct shiba_ufs_rpmb *ctx;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EACCES;
++	if (count != 5 || memcmp(buf, "read\n", 5))
++		return -EINVAL;
++	if (!hba || hba->dev != dev || !hba->ufs_device_wlun)
++		return -ENODEV;
++
++	guard(mutex)(&trial_lock);
++	if (trial_result)
++		return -EALREADY;
++	trial_result = "resume-error";
++	if (ufshcd_rpm_get_sync(hba) >= 0) {
++		trial_result = "open-error";
++		ctx = shiba_ufs_rpmb_open(hba);
++		if (!IS_ERR(ctx)) {
++			trial_result = shiba_storage_trial(ctx);
++			shiba_ufs_rpmb_close(ctx);
++		}
++	}
++	ufshcd_rpm_put_sync(hba);
++	return count;
++}
++static DEVICE_ATTR_ADMIN_RW(shiba_storage_first);
+diff --git a/drivers/ufs/core/ufs-sysfs.c b/drivers/ufs/core/ufs-sysfs.c
+index 63e670d1a9d9e104eddb1b152442d3362a95416b..0c23ee09f2cfb1bc68572d3edfd2f404236c1f3d 100644
+--- a/drivers/ufs/core/ufs-sysfs.c
++++ b/drivers/ufs/core/ufs-sysfs.c
+@@ -659,3 +659,10 @@ static DEVICE_ATTR_RW(dme_qos_notification);
+ 
++#ifdef CONFIG_SHIBA_STORAGE_FIRST_TEST
++#include "shiba-storage-trial.h"
++#endif
++
+ static struct attribute *ufs_sysfs_ufshcd_attrs[] = {
++#ifdef CONFIG_SHIBA_STORAGE_FIRST_TEST
++	&dev_attr_shiba_storage_first.attr,
++#endif
+ 	&dev_attr_rpm_lvl.attr,
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index d068492844801114c107de5ad0c3532b718e81e4..e1e2b62b2eec36d56742649d457e76d3aa48402b 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -42,2 +42,3 @@
+ #include "ufshcd-crypto.h"
++#include "shiba-rpmb-ufs.h"
+ #include <linux/unaligned.h>
+@@ -746,2 +747,77 @@ static void ufshcd_print_pwr_info(struct ufs_hba *hba)
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++enum shiba_ready_phase {
++	SHIBA_DISCOVERY,
++	SHIBA_CLAIMED,
++	SHIBA_ARMED,
++	SHIBA_DISPATCHED,
++	SHIBA_COMPLETED,
++	SHIBA_CLOSED,
++};
++
++/* Reset runs during initial bring-up too. Only invalidate an active claim.
++ * The submitting task retains the request until blk_execute_rq() returns.
++ */
++static void shiba_ready_revoke(struct ufs_hba *hba)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&hba->shiba_ready.lock, flags);
++	if (hba->shiba_ready.phase != SHIBA_DISCOVERY) {
++		hba->shiba_ready.phase = SHIBA_CLOSED;
++		hba->shiba_ready.cmd = NULL;
++	}
++	spin_unlock_irqrestore(&hba->shiba_ready.lock, flags);
++}
++
++static void shiba_ready_init_response(struct ufs_hba *hba, struct scsi_cmnd *cmd,
++				      struct utp_upiu_rsp *rsp)
++{
++	unsigned long flags;
++	u8 *bytes = (u8 *)rsp;
++	bool owned;
++	size_t i;
++
++	spin_lock_irqsave(&hba->shiba_ready.lock, flags);
++	owned = hba->shiba_ready.phase == SHIBA_DISPATCHED &&
++		hba->shiba_ready.cmd == cmd;
++	spin_unlock_irqrestore(&hba->shiba_ready.lock, flags);
++	if (!owned) {
++		memset(rsp, 0, sizeof(*rsp));
++		return;
++	}
++	for (i = 0; i < ALIGNED_UPIU_SIZE; i++)
++		bytes[i] = shiba_ready_marker(i);
++}
++
++static void shiba_ready_log_marker(const struct utp_upiu_rsp *rsp, size_t declared)
++{
++	const u8 *bytes = (const u8 *)rsp;
++	size_t bounded = min_t(size_t, declared, ALIGNED_UPIU_SIZE);
++	size_t changed = 0, holes = 0, prefix = 0, tail = 0, i;
++
++	while (prefix < ALIGNED_UPIU_SIZE &&
++	       bytes[prefix] != shiba_ready_marker(prefix))
++		prefix++;
++	for (i = 0; i < ALIGNED_UPIU_SIZE; i++) {
++		bool overwritten = bytes[i] != shiba_ready_marker(i);
++
++		changed += overwritten;
++		if (i < bounded)
++			holes += !overwritten;
++		else
++			tail += overwritten;
++	}
++	pr_info("shiba-ufs-marker: declared=%zu prefix=%zu holes=%zu tail=%zu changed=%zu\n",
++		declared, prefix, holes, tail, changed);
++}
++#elif IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
++static inline void shiba_ready_revoke(struct ufs_hba *hba)
++{
++	shiba_ufs_rpmb_revoke(hba);
++}
++#else
++static inline void shiba_ready_revoke(struct ufs_hba *hba) {}
++#endif
++
+ static void ufshcd_device_reset(struct ufs_hba *hba)
+@@ -750,2 +826,3 @@ static void ufshcd_device_reset(struct ufs_hba *hba)
+ 
++	shiba_ready_revoke(hba);
+ 	err = ufshcd_vops_device_reset(hba);
+@@ -2827,2 +2904,3 @@ ufshcd_prepare_req_desc_hdr(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
+  * for scsi commands
++ * @hba: host controller
+  * @cmd: SCSI command
+@@ -2830,3 +2908,4 @@ ufshcd_prepare_req_desc_hdr(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
+  */
+-static void ufshcd_prepare_utp_scsi_cmd_upiu(struct scsi_cmnd *cmd,
++static void ufshcd_prepare_utp_scsi_cmd_upiu(struct ufs_hba *hba,
++					     struct scsi_cmnd *cmd,
+ 					     u8 upiu_flags)
+@@ -2853,3 +2932,7 @@ static void ufshcd_prepare_utp_scsi_cmd_upiu(struct scsi_cmnd *cmd,
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	shiba_ready_init_response(hba, cmd, lrbp->ucd_rsp_ptr);
++#else
+ 	memset(lrbp->ucd_rsp_ptr, 0, sizeof(struct utp_upiu_rsp));
++#endif
+ }
+@@ -2955,3 +3038,3 @@ static void ufshcd_comp_scsi_upiu(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+ 		upiu_flags |= UPIU_CMD_FLAGS_CP;
+-	ufshcd_prepare_utp_scsi_cmd_upiu(cmd, upiu_flags);
++	ufshcd_prepare_utp_scsi_cmd_upiu(hba, cmd, upiu_flags);
+ }
+@@ -3039,2 +3122,43 @@ static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(u8 upiu_wlun_id)
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++/* Only compare cmd under the lock. No wait, completion or allocation
++ * runs with this lock held. A closed host cannot be claimed again.
++ */
++static bool shiba_ready_change(struct ufs_hba *hba, enum shiba_ready_phase from,
++			       enum shiba_ready_phase to, struct scsi_cmnd *cmd)
++{
++	unsigned long flags;
++	bool ok;
++
++	spin_lock_irqsave(&hba->shiba_ready.lock, flags);
++	ok = hba->shiba_ready.phase == from;
++	if (ok && from >= SHIBA_ARMED)
++		ok = hba->shiba_ready.cmd == cmd;
++	if (ok) {
++		hba->shiba_ready.phase = to;
++		hba->shiba_ready.cmd = to == SHIBA_CLAIMED || to == SHIBA_CLOSED ? NULL : cmd;
++	}
++	spin_unlock_irqrestore(&hba->shiba_ready.lock, flags);
++	return ok;
++}
++
++static bool shiba_ready_admit(struct ufs_hba *hba, struct scsi_cmnd *cmd)
++{
++	const u8 tur[6] = { TEST_UNIT_READY };
++	u64 lun = cmd->device->lun;
++
++	if (ufshcd_scsi_to_upiu_lun(lun) != UFS_UPIU_RPMB_WLUN)
++		return true;
++	if (lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
++		return false;
++	if (cmd->cmnd[0] == INQUIRY)
++		return shiba_ready_change(hba, SHIBA_DISCOVERY, SHIBA_DISCOVERY, NULL);
++
++	return cmd->cmd_len == sizeof(tur) && !memcmp(cmd->cmnd, tur, sizeof(tur)) &&
++		cmd->sc_data_direction == DMA_NONE && !scsi_bufflen(cmd) &&
++		blk_rq_is_passthrough(scsi_cmd_to_rq(cmd)) &&
++		shiba_ready_change(hba, SHIBA_ARMED, SHIBA_DISPATCHED, cmd);
++}
++#endif
++
+ static inline bool is_device_wlun(struct scsi_device *sdev)
+@@ -3355,4 +3479,20 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 	struct ufs_hw_queue *hwq = NULL;
++	bool shiba_owned = false;
+ 
+-	if (shiba_ufs_data_guard_active() &&
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	if (!shiba_ready_admit(hba, cmd)) {
++		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
++		scsi_done(cmd);
++		return 0;
++	}
++#elif IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
++	if (ufshcd_scsi_to_upiu_lun(cmd->device->lun) == UFS_UPIU_RPMB_WLUN &&
++	    shiba_ufs_data_guard_active() && shiba_ufs_controller_matches(hba->dev) &&
++	    !shiba_ufs_rpmb_admit(hba, cmd, &shiba_owned)) {
++		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
++		scsi_done(cmd);
++		return 0;
++	}
++#endif
++	if (shiba_ufs_data_guard_active() && !shiba_owned &&
+ 	    !shiba_ufs_scsi_read_allowed(cmd->cmnd, cmd->cmd_len,
+@@ -3421,2 +3561,10 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
++	if (shiba_owned && !shiba_ufs_rpmb_prepare(hba, cmd)) {
++		ufshcd_release(hba);
++		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
++		scsi_done(cmd);
++		goto out;
++	}
++#endif
+ 	err = ufshcd_map_sg(hba, cmd);
+@@ -3430,2 +3578,17 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	/* The queue gate admitted only the owned readiness command. Record
++	 * the programmed response capacity before handing it to the HBA.
++	 */
++	if (cmd->device->lun == ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) &&
++	    cmd->cmnd[0] == TEST_UNIT_READY) {
++		const struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
++		const struct utp_transfer_req_desc *trd = lrbp->utr_descriptor_ptr;
++
++		pr_info("shiba-ufs-length: issue mcq=%u unit=%u utrd=%u cds=%u ldbc=%u\n",
++			hba->mcq_enabled, hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN ? 1 : 4,
++			le16_to_cpu(trd->response_upiu_length), trd->header.cds,
++			le16_to_cpu(trd->header.ldbc));
++	}
++#endif
+ 	ufshcd_send_command(hba, cmd, hwq);
+@@ -5403,2 +5566,3 @@ void ufshcd_hba_stop(struct ufs_hba *hba)
+ 
++	shiba_ready_revoke(hba);
+ 	ufshcd_disable_irq(hba);
+@@ -5939,2 +6103,5 @@ static void ufshcd_sdev_destroy(struct scsi_device *sdev)
+ 
++	if (ufshcd_scsi_to_upiu_lun(sdev->lun) == UFS_UPIU_RPMB_WLUN)
++		shiba_ready_revoke(hba);
++
+ 	/* Drop the reference as it won't be needed anymore */
+@@ -6219,2 +6386,32 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+ 		cmd->result = ufshcd_transfer_rsp_status(hba, cmd, cqe);
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++		if (cmd->device->lun == ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) &&
++		    shiba_ready_change(hba, SHIBA_DISPATCHED, SHIBA_COMPLETED, cmd)) {
++			const struct utp_transfer_req_desc *trd = lrbp->utr_descriptor_ptr;
++			const struct utp_upiu_rsp *rsp = lrbp->ucd_rsp_ptr;
++			const struct utp_upiu_header *hdr = &rsp->header;
++			u16 segment = be16_to_cpu(hdr->data_segment_length);
++
++			/* Compare raw status with the SCSI result before the
++			 * descriptor is reused. Never log response contents.
++			 */
++			shiba_ready_log_marker(rsp,
++				offsetof(struct utp_upiu_rsp, sr.sense_data_len) + segment);
++			pr_info("shiba-ufs-length: done utrd=%u cqe=%d cds=%u ldbc=%u\n",
++				le16_to_cpu(trd->response_upiu_length),
++				cqe ? (int)le16_to_cpu(cqe->response_upiu_length) : -1,
++				trd->header.cds, le16_to_cpu(trd->header.ldbc));
++			pr_info("shiba-ufs-upiu: ocs=%x type=%x lun=%u tag=%u set=%x ehs=%u code=%x status=%x flags=%x resid=%u segment=%u sense=%u\n",
++				ufshcd_get_tr_ocs(lrbp, cqe), hdr->transaction_code,
++				hdr->lun == UFS_UPIU_RPMB_WLUN, hdr->task_tag == task_tag,
++				hdr->command_set_type, hdr->ehs_length, hdr->response,
++				hdr->status, hdr->flags,
++				be32_to_cpu(rsp->sr.residual_transfer_count), segment,
++				segment >= 2 ? be16_to_cpu(rsp->sr.sense_data_len) : 0);
++			pr_info("shiba-ufs-ready: completion result=%x\n", cmd->result);
++		}
++#elif IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
++		if (cmd->device->lun == ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
++			shiba_ufs_rpmb_complete(hba, cmd, ufshcd_get_tr_ocs(lrbp, cqe));
++#endif
+ 		ufshcd_release_scsi_cmd(hba, cmd);
+@@ -7005,2 +7202,3 @@ void ufshcd_schedule_eh_work(struct ufs_hba *hba)
+ 	lockdep_assert_held(hba->host->host_lock);
++	shiba_ready_revoke(hba);
+ 
+@@ -8199,2 +8397,3 @@ static int ufshcd_eh_device_reset_handler(struct scsi_cmnd *cmd)
+ 
++	shiba_ready_revoke(hba);
+ 	lun = ufshcd_scsi_to_upiu_lun(cmd->device->lun);
+@@ -8335,2 +8534,3 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
+ 
++	shiba_ready_revoke(hba);
+ 	ufshcd_hold(hba);
+@@ -8585,2 +8785,4 @@ static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd)
+ 
++	shiba_ready_revoke(hba);
++
+ 	/*
+@@ -8742,2 +8944,17 @@ static void ufshcd_set_active_icc_lvl(struct ufs_hba *hba)
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_GEOMETRY_TEST)
++/* Sample only cached discovery state while the SCSI reference is held. */
++static noinline void shiba_ufs_geometry_test(struct ufs_hba *hba, struct scsi_device *sdev)
++{
++	if (!shiba_ufs_data_guard_active() || !shiba_ufs_controller_matches(hba->dev) ||
++	    sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
++		return;
++
++	pr_info("shiba-ufs-geometry: region0=%u advanced=%u mcq=%u byte_units=%u aligned512=%u\n",
++		hba->dev_info.rpmb_region_size[0], !!hba->dev_info.b_advanced_rpmb_en,
++		!!hba->mcq_enabled, !!(hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN),
++		blk_rq_aligned(sdev->request_queue, 512, 512));
++}
++#endif
++
+ static inline void ufshcd_blk_pm_runtime_init(struct scsi_device *sdev)
+@@ -8754,2 +8971,84 @@ static inline void ufshcd_blk_pm_runtime_init(struct scsi_device *sdev)
+ 
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++/* Use the same zero-length request as scsi_execute_cmd(), retaining the
++ * identity from allocation to completion. Never retry a dispatched command.
++ */
++static int shiba_ready_execute(struct ufs_hba *hba, struct scsi_device *sdev,
++			       struct scsi_sense_hdr *hdr, int *resid, bool last)
++{
++	struct request *rq;
++	struct scsi_cmnd *cmd;
++	int ret = -ECANCELED;
++
++	rq = scsi_alloc_request(sdev->request_queue, REQ_OP_DRV_IN, 0);
++	if (IS_ERR(rq))
++		return PTR_ERR(rq);
++	cmd = blk_mq_rq_to_pdu(rq);
++	cmd->cmd_len = 6;
++	memset(cmd->cmnd, 0, cmd->cmd_len);
++	cmd->cmnd[0] = TEST_UNIT_READY;
++	cmd->allowed = 0;
++	rq->timeout = 2 * HZ;
++	rq->rq_flags |= RQF_QUIET;
++	if (!shiba_ready_change(hba, SHIBA_CLAIMED, SHIBA_ARMED, cmd))
++		goto out;
++	blk_execute_rq(rq, true);
++	if (shiba_ready_change(hba, SHIBA_COMPLETED,
++			       last ? SHIBA_CLOSED : SHIBA_CLAIMED, cmd)) {
++		scsi_normalize_sense(cmd->sense_buffer, cmd->sense_len, hdr);
++		*resid = cmd->resid_len;
++		ret = cmd->result;
++	} else {
++		shiba_ready_revoke(hba);
++	}
++out:
++	blk_mq_free_request(rq);
++	return ret;
++}
++
++/*
++ * Run while discovery still holds the SCSI device reference. This test
++ * never submits a frame or changes whether the logical unit is added.
++ */
++static noinline void shiba_ufs_ready_test(struct ufs_hba *hba, struct scsi_device *sdev)
++{
++	static atomic_t started = ATOMIC_INIT(0);
++	unsigned int i;
++
++	if (sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN) ||
++	    !shiba_ufs_data_guard_active() || !shiba_ufs_controller_matches(hba->dev) ||
++	    atomic_xchg(&started, 1) ||
++	    !shiba_ready_change(hba, SHIBA_DISCOVERY, SHIBA_CLAIMED, NULL))
++		return;
++
++	/* Admission is closed to discovery now. Fail if any earlier request
++	 * still holds a SCSI dispatch budget on this LUN.
++	 */
++	if (READ_ONCE(hba->ufshcd_state) != UFSHCD_STATE_OPERATIONAL ||
++	    scsi_device_busy(sdev))
++		goto out;
++	for (i = 1; i <= 2; i++) {
++		struct scsi_sense_hdr hdr = {};
++		int resid = 0;
++		int ret;
++
++		pr_info("shiba-ufs-ready: begin=%u\n", i);
++		ret = shiba_ready_execute(hba, sdev, &hdr, &resid, i == 2);
++		pr_info("shiba-ufs-ready: end=%u result=%d resid=%d sense=%02x/%02x/%02x/%02x\n",
++			i, ret, resid, hdr.response_code, hdr.sense_key, hdr.asc, hdr.ascq);
++		if (resid)
++			break;
++		if (!ret && !hdr.response_code)
++			continue;
++		if (ret != SAM_STAT_CHECK_CONDITION ||
++		    (hdr.response_code != 0x70 && hdr.response_code != 0x72) ||
++		    hdr.sense_key != UNIT_ATTENTION || hdr.asc != 0x29 || hdr.ascq)
++			break;
++	}
++out:
++	shiba_ready_revoke(hba);
++	pr_info("shiba-ufs-ready: closed\n");
++}
++#endif
++
+ /**
+@@ -8803,3 +9102,9 @@ static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)
+ 	hba->ufs_rpmb_wlun = sdev_rpmb;
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	shiba_ufs_ready_test(hba, sdev_rpmb);
++#endif
+ 	ufshcd_blk_pm_runtime_init(sdev_rpmb);
++#if IS_ENABLED(CONFIG_SHIBA_UFS_GEOMETRY_TEST)
++	shiba_ufs_geometry_test(hba, sdev_rpmb);
++#endif
+ 	scsi_device_put(sdev_rpmb);
+@@ -11139,2 +11444,3 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
+ 
++	shiba_ready_revoke(hba);
+ 	down(&hba->host_sem);
+@@ -11175,2 +11481,3 @@ void ufshcd_remove(struct ufs_hba *hba)
+ {
++	shiba_ready_revoke(hba);
+ 	if (hba->ufs_device_wlun)
+@@ -11316,2 +11623,7 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
+ 	spin_lock_init(&hba->outstanding_lock);
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	spin_lock_init(&hba->shiba_ready.lock);
++#elif IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
++	spin_lock_init(&hba->shiba_rpmb.lock);
++#endif
+ 
+diff --git a/include/ufs/shiba-rpmb.h b/include/ufs/shiba-rpmb.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eea967975b3db0d3e66bb73195825df3050d3cd3
+--- /dev/null
++++ b/include/ufs/shiba-rpmb.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _UFS_SHIBA_RPMB_H
++#define _UFS_SHIBA_RPMB_H
++
++#include <linux/rpmb.h>
++
++struct ufs_hba;
++struct shiba_ufs_rpmb;
++
++/* Internal to the Shiba experiment. No userspace layout or raw frame input. */
++struct shiba_rpmb_query {
++	u16 operation;
++	u16 address;
++	u16 blocks;
++	u8 nonce[16];
++};
++
++struct shiba_rpmb_reply {
++	struct rpmb_frame frames[2];
++};
++
++/* The caller holds the host alive and stops new reads before close. */
++struct shiba_ufs_rpmb *shiba_ufs_rpmb_open(struct ufs_hba *hba);
++unsigned int shiba_ufs_rpmb_capacity(const struct shiba_ufs_rpmb *ctx);
++ssize_t shiba_ufs_rpmb_read(struct shiba_ufs_rpmb *ctx,
++			    const struct shiba_rpmb_query *query, struct shiba_rpmb_reply *reply);
++void shiba_ufs_rpmb_close(struct shiba_ufs_rpmb *ctx);
++
++#ifdef CONFIG_SHIBA_STORAGE_FIRST_TEST
++const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx);
++#endif
++
++#endif
+diff --git a/include/ufs/ufshcd.h b/include/ufs/ufshcd.h
+index dfd302f2dc7c198a3a0e118f98620769400b772a..2742b57b2d858670928bab108396ec8030fec3cb 100644
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -969,2 +969,4 @@ enum ufshcd_mcq_opr {
+  * @ufs_rpmb_wlun: RPMB WLUN SCSI device
++ * @shiba_ready: Temporary Shiba RPMB LUN readiness probe ownership
++ * @shiba_rpmb: Single-use Shiba read transport ownership and reset barrier
+  * @hwmon_device: device instance registered with the hwmon core.
+@@ -1118,2 +1120,16 @@ struct ufs_hba {
+ 	struct scsi_device *ufs_rpmb_wlun;
++#if IS_ENABLED(CONFIG_SHIBA_UFS_READY_TEST)
++	struct {
++		spinlock_t lock;
++		unsigned int phase;
++		struct scsi_cmnd *cmd;
++	} shiba_ready;
++#endif
++#if IS_ENABLED(CONFIG_SHIBA_UFS_TRUSTY_READ)
++	struct {
++		spinlock_t lock;
++		struct shiba_ufs_rpmb *owner;
++		bool closed;
++	} shiba_rpmb;
++#endif
+ 
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index baf77f2d8d8deba339c5256931f8c6e1ece0e057..ef00129e66061cdad0adfc468a43cab36e993eb2 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -2,2 +2,24 @@
+ 
++config SHIBA_STORAGE_FIRST_TEST
++	bool "Shiba single Trusty storage reply trial"
++	depends on SHIBA_UFS_TRUSTY_READ && SHIBA_TRUSTY_TRANSPORT && SHIBA_USB_RECONNECT && !MODULES
++	depends on !SHIBA_STORAGE_PROBE && !SHIBA_SLOT_CONFIRM && !SHIBA_KEYMINT_TEST
++	depends on !SHIBA_UFS_READY_TEST && !SHIBA_UFS_GEOMETRY_TEST
++	help
++	  Temporary USB boots only. Allow one administrator trigger per boot
++	  for a single Trusty-requested read. Report only a status or the
++	  next request category. No automatic access or enrollment.
++
++config SHIBA_STORAGE_PROBE
++	bool "Observe the first Shiba Trusty storage request"
++	depends on SHIBA_TRUSTY_TRANSPORT && SHIBA_USB_RECONNECT && !MODULES
++	depends on !SHIBA_KEYMINT_TEST && !SHIBA_SLOT_CONFIRM
++	depends on !SHIBA_UFS_TRUSTY_READ && !SHIBA_UFS_READY_TEST && !SHIBA_UFS_GEOMETRY_TEST
++	depends on !RPMB && !CHR_DEV_SG && !BLK_DEV_BSG && !SCSI_UFS_BSG
++	help
++	  Allow one privileged request to connect to the storage proxy port,
++	  report the first message category and disconnect without replying.
++	  There is no file or UFS backend. The diagnostic never forwards
++	  the message to userspace. Only for a temporary Shiba USB boot.
++
+ config SHIBA_TRUSTY_TRANSPORT
+diff --git a/drivers/trusty/Makefile b/drivers/trusty/Makefile
+index 584cf9c3c7ede7eed9992f4e52096ca03c485343..0ad0c9978e6f1e9ea4dd552ca303383670e433c7 100644
+--- a/drivers/trusty/Makefile
++++ b/drivers/trusty/Makefile
+@@ -6 +6,2 @@ obj-$(CONFIG_SHIBA_KEYMINT_TEST) += shiba-keymint-log.o
+ trusty-core-y := trusty.o trusty-mem.o trusty-sched-share.o trusty-smc-arm64.o trusty-irq.o
++obj-$(CONFIG_SHIBA_UFS_TRUSTY_READ) += shiba-storage.o
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..875a24b7f53523a4830267d0593a622fd120b4d5
+--- /dev/null
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -0,0 +1,204 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Private one-shot client. Never connects automatically. */
++#include "shiba-storage.h"
++
++/* Static lifetime covers callbacks already holding a channel reference
++ * at timeout. No callback retains an RX buffer or touches the adapter.
++ */
++static DEFINE_MUTEX(first_lock);
++static DECLARE_COMPLETION(first_event);
++static struct {
++	enum { FIRST_IDLE, FIRST_CONNECT, FIRST_WAIT, FIRST_PENDING,
++	       FIRST_FOLLOWUP, FIRST_DONE } phase;
++	struct tipc_chan *chan;
++	u32 local;
++	u32 remote;
++	u8 request[SHIBA_STORAGE_HEADER + SHIBA_STORAGE_TRANSFER + SHIBA_STORAGE_FRAME];
++	enum shiba_storage_kind next;
++	bool queued;
++	int error;
++} first;
++
++static void first_finish(int error)
++{
++	lockdep_assert_held(&first_lock);
++	if (first.phase != FIRST_DONE) {
++		first.phase = FIRST_DONE;
++		first.error = error;
++		complete(&first_event);
++	}
++}
++
++static void first_notify(void *arg, int event)
++{
++	mutex_lock(&first_lock);
++	if (first.phase == FIRST_CONNECT && event == TIPC_CHANNEL_CONNECTED &&
++	    first.chan && first.chan->local && first.chan->remote) {
++		first.local = first.chan->local;
++		first.remote = first.chan->remote;
++		first.phase = FIRST_WAIT;
++	} else {
++		first_finish(-ENOTCONN);
++	}
++	mutex_unlock(&first_lock);
++}
++
++static struct tipc_msg_buf *first_message(void *arg, struct tipc_msg_buf *mb)
++{
++	const struct tipc_msg_hdr *hdr = mb->buf_va;
++
++	mutex_lock(&first_lock);
++	if (!shiba_storage_from_peer(hdr, mb, first.local, first.remote)) {
++		first_finish(-EPROTO);
++	} else if (first.phase == FIRST_WAIT && mb_avail_data(mb) == sizeof(first.request)) {
++		memcpy(first.request, hdr->data, sizeof(first.request));
++		first.phase = FIRST_PENDING;
++		complete(&first_event);
++	} else if (first.phase == FIRST_FOLLOWUP) {
++		first.next = shiba_storage_decode(hdr->data, mb_avail_data(mb), NULL);
++		first_finish(first.next == SHIBA_INVALID_MSG ? -EPROTO : 0);
++	} else {
++		first_finish(-EPROTO);
++	}
++	mutex_unlock(&first_lock);
++	return mb;
++}
++
++static const struct tipc_chan_ops first_ops = {
++	.handle_event = first_notify,
++	.handle_msg = first_message,
++};
++
++static int first_send(struct tipc_chan *chan, struct shiba_ufs_rpmb *ctx)
++{
++	struct shiba_storage_reply *reply;
++	struct tipc_msg_buf *tx;
++	size_t len;
++	int ret;
++
++	if (shiba_storage_decode(first.request, sizeof(first.request), NULL) != SHIBA_SINGLE)
++		return -EACCES;
++	tx = tipc_chan_get_txbuf_timeout(chan, REPLY_TIMEOUT);
++	if (IS_ERR(tx))
++		return PTR_ERR(tx);
++	ret = -EMSGSIZE;
++	if (mb_avail_space(tx) < SHIBA_STORAGE_HEADER + SHIBA_STORAGE_FRAME)
++		goto put;
++	ret = -ENOMEM;
++	reply = kzalloc_obj(*reply);
++	if (!reply)
++		goto put;
++
++	mutex_lock(&first_lock);
++	ret = first.error;
++	mutex_unlock(&first_lock);
++	if (ret)
++		goto free;
++	len = shiba_storage_exchange(ctx, first.request, sizeof(first.request), reply);
++	if (len != SHIBA_STORAGE_HEADER + SHIBA_STORAGE_FRAME || reply->result) {
++		ret = -EIO;
++		goto free;
++	}
++	mutex_lock(&first_lock);
++	ret = first.error;
++	if (!ret) {
++		memcpy(mb_put_data(tx, len), reply, len);
++		first.phase = FIRST_FOLLOWUP;
++	}
++	mutex_unlock(&first_lock);
++	/* Queueing takes the channel mutex, which is held on notification. */
++	if (!ret)
++		ret = tipc_chan_queue_msg(chan, tx);
++free:
++	kfree_sensitive(reply);
++	if (!ret)
++		return 0;
++put:
++	tipc_chan_put_txbuf(chan, tx);
++	return ret;
++}
++
++int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
++			     enum shiba_storage_kind *next)
++{
++	struct tipc_chan *chan;
++	bool connected = false;
++	int ret;
++
++	if (!ctx || !next || shiba_ufs_rpmb_capacity(ctx) != U16_MAX + 1u)
++		return -EINVAL;
++	mutex_lock(&first_lock);
++	if (first.phase != FIRST_IDLE) {
++		mutex_unlock(&first_lock);
++		return -EALREADY;
++	}
++	first.phase = FIRST_CONNECT;
++	mutex_unlock(&first_lock);
++
++	chan = tipc_create_channel(dev, &first_ops, NULL);
++	if (IS_ERR(chan)) {
++		ret = PTR_ERR(chan);
++		goto finish;
++	}
++	mutex_lock(&first_lock);
++	first.chan = chan;
++	mutex_unlock(&first_lock);
++	ret = tipc_chan_connect(chan, "com.android.trusty.storage.proxy");
++	if (ret)
++		goto finish;
++	connected = true;
++	if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT))) {
++		ret = -ETIMEDOUT;
++		goto finish;
++	}
++	mutex_lock(&first_lock);
++	if (first.phase != FIRST_PENDING)
++		first_finish(-EPROTO);
++	ret = first.error;
++	mutex_unlock(&first_lock);
++	if (!ret)
++		ret = first_send(chan, ctx);
++	if (!ret) {
++		first.queued = true;
++		if (!wait_for_completion_timeout(&first_event, msecs_to_jiffies(REPLY_TIMEOUT)))
++			ret = -ETIMEDOUT;
++	}
++finish:
++	mutex_lock(&first_lock);
++	first_finish(ret ?: -ETIMEDOUT);
++	ret = ret ?: first.error;
++	if (!ret)
++		*next = first.next;
++	memzero_explicit(first.request, sizeof(first.request));
++	first.chan = NULL;
++	mutex_unlock(&first_lock);
++	if (connected)
++		tipc_chan_shutdown(chan);
++	if (!IS_ERR(chan))
++		tipc_chan_destroy(chan);
++	return ret;
++}
++
++#ifdef CONFIG_SHIBA_STORAGE_FIRST_TEST
++/* Use the default channel device pinned by tipc_create_channel(). */
++const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
++{
++	enum shiba_storage_kind next;
++	int ret = shiba_storage_first_read(NULL, ctx, &next);
++
++	switch (ret) {
++	case 0:
++		return shiba_storage_label(next);
++	case -EINVAL:
++		return "invalid-setup";
++	case -EACCES:
++		return "refused";
++	case -EIO:
++		return "read-error";
++	case -ETIMEDOUT:
++		return first.queued ? "reply-timeout" : "request-timeout";
++	default:
++		return first.queued ? "followup-error" : "channel-error";
++	}
++}
++#endif
+diff --git a/drivers/trusty/shiba-storage-ipc.h b/drivers/trusty/shiba-storage-ipc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d83e47df8a85ac3ffc0710854577a6782cc33933
+--- /dev/null
++++ b/drivers/trusty/shiba-storage-ipc.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Called with the endpoint state locked. Trusty's handle_tx_msg() can
++ * send ordinary data with src == 0. Always check the connected destination.
++ */
++static bool shiba_storage_from_peer(const struct tipc_msg_hdr *hdr,
++				    struct tipc_msg_buf *mb, u32 local, u32 remote)
++{
++	return local && remote && mb->rpos == sizeof(*hdr) &&
++	       mb->wpos >= mb->rpos && mb->wpos <= mb->buf_sz &&
++	       hdr->dst == local && (!hdr->src || hdr->src == remote) &&
++	       !hdr->shm_cnt && !hdr->flags && !hdr->reserved &&
++	       hdr->len == mb_avail_data(mb);
++}
+diff --git a/drivers/trusty/shiba-storage-message.h b/drivers/trusty/shiba-storage-message.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..07e6cd8cbb5b6db120d252cd1c11c80a93699caa
+--- /dev/null
++++ b/drivers/trusty/shiba-storage-message.h
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _SHIBA_STORAGE_MESSAGE_H
++#define _SHIBA_STORAGE_MESSAGE_H
++
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <ufs/shiba-rpmb.h>
++
++/* Trusty storage IPC uses little endian headers around big endian frames. */
++enum shiba_storage_kind {
++	SHIBA_INVALID_MSG,
++	SHIBA_FILE_OPEN,
++	SHIBA_OTHER_CMD,
++	SHIBA_RELIABLE,
++	SHIBA_FLAGGED,
++	SHIBA_OTHER_FRAME,
++	SHIBA_COUNTER,
++	SHIBA_SINGLE,
++	SHIBA_LAST,
++	SHIBA_PAIR,
++};
++
++static inline const char *shiba_storage_label(enum shiba_storage_kind kind)
++{
++	static const char *const kinds[] = {
++		[SHIBA_INVALID_MSG] = "invalid",
++		[SHIBA_FILE_OPEN] = "file-open",
++		[SHIBA_OTHER_CMD] = "other",
++		[SHIBA_RELIABLE] = "reliable",
++		[SHIBA_FLAGGED] = "flagged",
++		[SHIBA_OTHER_FRAME] = "other-frame",
++		[SHIBA_COUNTER] = "counter",
++		[SHIBA_SINGLE] = "read-single",
++		[SHIBA_LAST] = "read-last",
++		[SHIBA_PAIR] = "read-pair",
++	};
++
++	return kinds[kind];
++}
++
++enum {
++	SHIBA_STORAGE_HEADER = 24,
++	SHIBA_STORAGE_TRANSFER = 16,
++	SHIBA_STORAGE_FRAME = 512,
++};
++
++/* Only populate a query for a complete canonical read. The diagnostic
++ * passes NULL, so it never takes a copy of the request nonce.
++ */
++static inline enum shiba_storage_kind
++shiba_storage_decode(const u8 *msg, size_t len, struct shiba_rpmb_query *query)
++{
++	const size_t start = SHIBA_STORAGE_HEADER + SHIBA_STORAGE_TRANSFER;
++	enum shiba_storage_kind kind;
++	const u8 *frame;
++	u32 cmd, reply;
++	u16 address, count, op;
++
++	if (len < SHIBA_STORAGE_HEADER || get_unaligned_le32(msg + 12) != len ||
++	    get_unaligned_le32(msg + 16) || get_unaligned_le32(msg + 20))
++		return SHIBA_INVALID_MSG;
++	cmd = get_unaligned_le32(msg);
++	if (cmd & 1)
++		return SHIBA_INVALID_MSG;
++	if (cmd == 4)
++		return SHIBA_FILE_OPEN;
++	if (cmd != 16)
++		return SHIBA_OTHER_CMD;
++	if (get_unaligned_le32(msg + 8))
++		return SHIBA_FLAGGED;
++	if (len < start)
++		return SHIBA_INVALID_MSG;
++	if (get_unaligned_le32(msg + 24))
++		return SHIBA_RELIABLE;
++	if (len != start + SHIBA_STORAGE_FRAME ||
++	    get_unaligned_le32(msg + 28) != SHIBA_STORAGE_FRAME ||
++	    get_unaligned_le32(msg + 36))
++		return SHIBA_INVALID_MSG;
++
++	reply = get_unaligned_le32(msg + 32);
++	frame = msg + start;
++	address = get_unaligned_be16(frame + 504);
++	count = get_unaligned_be16(frame + 506);
++	op = get_unaligned_be16(frame + 510);
++	if (op != RPMB_GET_WRITE_COUNTER && op != RPMB_READ_DATA)
++		return SHIBA_OTHER_FRAME;
++	if (memchr_inv(frame, 0, 484) || get_unaligned_be32(frame + 500) ||
++	    get_unaligned_be16(frame + 508))
++		return SHIBA_INVALID_MSG;
++	if (op == RPMB_GET_WRITE_COUNTER) {
++		if (address || count || reply != SHIBA_STORAGE_FRAME)
++			return SHIBA_INVALID_MSG;
++		kind = SHIBA_COUNTER;
++	} else if (count == 1 && reply == SHIBA_STORAGE_FRAME) {
++		kind = address == U16_MAX ? SHIBA_LAST : SHIBA_SINGLE;
++	} else if (count == 2 && address < U16_MAX && reply == 2 * SHIBA_STORAGE_FRAME) {
++		kind = SHIBA_PAIR;
++	} else {
++		return SHIBA_INVALID_MSG;
++	}
++
++	if (query) {
++		query->operation = op;
++		query->address = address;
++		query->blocks = count;
++		memcpy(query->nonce, frame + 484, sizeof(query->nonce));
++	}
++	return kind;
++}
++
++#endif
+diff --git a/drivers/trusty/shiba-storage-probe.h b/drivers/trusty/shiba-storage-probe.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..54fe5611c4d8e86fa5230b7503481b5d990a8458
+--- /dev/null
++++ b/drivers/trusty/shiba-storage-probe.h
+@@ -0,0 +1,131 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included only by the temporary Trusty IPC diagnostic. */
++#include "shiba-storage-message.h"
++
++static const char *shiba_storage_kind(const u8 *msg, size_t len)
++{
++	return shiba_storage_label(shiba_storage_decode(msg, len, NULL));
++}
++
++/* Static lifetime covers an RX callback already running at timeout. */
++static DEFINE_MUTEX(storage_lock);
++static DECLARE_COMPLETION(storage_done);
++static struct tipc_chan *storage_chan;
++static u32 storage_local;
++static u32 storage_peer;
++static bool storage_zero_source;
++static const char *storage_result;
++static bool storage_started;
++
++static void storage_finish(const char *result)
++{
++	lockdep_assert_held(&storage_lock);
++	if (!storage_result) {
++		storage_result = result;
++		complete(&storage_done);
++	}
++}
++
++static void storage_event(void *arg, int event)
++{
++	mutex_lock(&storage_lock);
++	if (!storage_result) {
++		/* The IPC driver holds the channel lock during this event. */
++		if (event == TIPC_CHANNEL_CONNECTED && storage_chan && !storage_peer) {
++			storage_local = storage_chan->local;
++			storage_peer = storage_chan->remote;
++		} else {
++			storage_finish(storage_peer ? "disconnected" : "unavailable");
++		}
++	}
++	mutex_unlock(&storage_lock);
++}
++
++static struct tipc_msg_buf *storage_message(void *arg, struct tipc_msg_buf *mb)
++{
++	const struct tipc_msg_hdr *hdr = mb->buf_va;
++
++	mutex_lock(&storage_lock);
++	if (!storage_result) {
++		if (!shiba_storage_from_peer(hdr, mb, storage_local, storage_peer)) {
++			storage_finish("invalid-envelope");
++		} else {
++			storage_zero_source = !hdr->src;
++			storage_finish(shiba_storage_kind(hdr->data, mb_avail_data(mb)));
++		}
++	}
++	mutex_unlock(&storage_lock);
++	return mb;
++}
++
++static const struct tipc_chan_ops storage_ops = {
++	.handle_event = storage_event,
++	.handle_msg = storage_message,
++};
++
++static ssize_t storage_probe_store(struct device *dev, struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct tipc_chan *chan;
++	int ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EACCES;
++	if (count != 8 || memcmp(buf, "observe\n", 8))
++		return -EINVAL;
++
++	mutex_lock(&storage_lock);
++	if (storage_started) {
++		mutex_unlock(&storage_lock);
++		return -EALREADY;
++	}
++	storage_started = true;
++	mutex_unlock(&storage_lock);
++
++	chan = tipc_create_channel(dev, &storage_ops, NULL);
++	mutex_lock(&storage_lock);
++	if (IS_ERR(chan)) {
++		storage_finish("no-channel");
++		mutex_unlock(&storage_lock);
++		return PTR_ERR(chan);
++	}
++	storage_chan = chan;
++	mutex_unlock(&storage_lock);
++
++	ret = tipc_chan_connect(chan, "com.android.trusty.storage.proxy");
++	if (!ret)
++		wait_for_completion_timeout(&storage_done, msecs_to_jiffies(REPLY_TIMEOUT));
++
++	mutex_lock(&storage_lock);
++	if (ret)
++		storage_finish("connect-error");
++	else
++		storage_finish(storage_peer ? "request-timeout" : "connect-timeout");
++	storage_chan = NULL;
++	mutex_unlock(&storage_lock);
++	if (!ret)
++		tipc_chan_shutdown(chan);
++	tipc_chan_destroy(chan);
++	return ret ? ret : (ssize_t)count;
++}
++
++static ssize_t storage_probe_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	const char *result;
++	bool zero_source;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EACCES;
++	mutex_lock(&storage_lock);
++	result = storage_result ?: (storage_started ? "pending" : "idle");
++	zero_source = storage_zero_source;
++	mutex_unlock(&storage_lock);
++	return sysfs_emit(buf, "%s%s\n", result, zero_source ? " zero-source" : "");
++}
++static DEVICE_ATTR_ADMIN_RW(storage_probe);
++
++static struct attribute *shiba_storage_attrs[] = {
++	&dev_attr_storage_probe.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(shiba_storage);
+diff --git a/drivers/trusty/shiba-storage.c b/drivers/trusty/shiba-storage.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..cee8f8d2e8e8efffa2dfaad93f407e4c363f474f
+--- /dev/null
++++ b/drivers/trusty/shiba-storage.c
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Read-only Trusty storage messages. No file, IPC or device registration. */
++#include <linux/build_bug.h>
++#include <linux/stddef.h>
++#include "shiba-storage.h"
++
++enum {
++	STORAGE_OK = 0,
++	STORAGE_IO = 1,
++	STORAGE_INVALID = 2,
++	STORAGE_DENIED = 4,
++	STORAGE_ABSENT = 5,
++};
++
++static_assert(offsetof(struct shiba_storage_reply, payload) == SHIBA_STORAGE_HEADER);
++static_assert(sizeof(struct rpmb_frame) == SHIBA_STORAGE_FRAME);
++static_assert(sizeof(struct shiba_storage_reply) == SHIBA_STORAGE_HEADER + 2 * SHIBA_STORAGE_FRAME);
++
++/* Match only the reference client's early create-if-missing opens. */
++static u32 absent_file(const u8 *body, size_t len)
++{
++	if (len < sizeof(u32))
++		return STORAGE_INVALID;
++	if (get_unaligned_le32(body) != 1)
++		return STORAGE_DENIED;
++	body += sizeof(u32);
++	len -= sizeof(u32);
++	if ((len == 1 && body[0] == '0') ||
++	    (len == sizeof("alternate/0") - 1 && !memcmp(body, "alternate/0", len)) ||
++	    (len == sizeof("persist/0") - 1 && !memcmp(body, "persist/0", len)))
++		return STORAGE_ABSENT;
++	return STORAGE_DENIED;
++}
++
++size_t shiba_storage_exchange(struct shiba_ufs_rpmb *ctx, const u8 *msg,
++			      size_t len, struct shiba_storage_reply *reply)
++{
++	struct shiba_rpmb_query query = {};
++	size_t bytes = SHIBA_STORAGE_HEADER;
++	enum shiba_storage_kind kind;
++	u32 result, expected;
++
++	if (!reply)
++		return 0;
++	memset(reply, 0, sizeof(*reply));
++	if (!ctx || !msg || len < SHIBA_STORAGE_HEADER)
++		return 0;
++	reply->cmd = cpu_to_le32(get_unaligned_le32(msg) | 1);
++	reply->op_id = cpu_to_le32(get_unaligned_le32(msg + 4));
++	kind = shiba_storage_decode(msg, len, &query);
++	switch (kind) {
++	case SHIBA_INVALID_MSG:
++		result = STORAGE_INVALID;
++		break;
++	case SHIBA_FILE_OPEN:
++		result = get_unaligned_le32(msg + 8) ? STORAGE_DENIED :
++			 absent_file(msg + SHIBA_STORAGE_HEADER, len - SHIBA_STORAGE_HEADER);
++		break;
++	case SHIBA_COUNTER:
++	case SHIBA_SINGLE:
++	case SHIBA_LAST:
++	case SHIBA_PAIR:
++		/* Only a one-block discovery probe may miss the device. */
++		if (kind == SHIBA_PAIR &&
++		    query.address + 2u > shiba_ufs_rpmb_capacity(ctx)) {
++			result = STORAGE_INVALID;
++			break;
++		}
++		expected = kind == SHIBA_PAIR ? 2 * SHIBA_STORAGE_FRAME : SHIBA_STORAGE_FRAME;
++		if (shiba_ufs_rpmb_read(ctx, &query, &reply->payload) != expected) {
++			memzero_explicit(&reply->payload, sizeof(reply->payload));
++			result = STORAGE_IO;
++			break;
++		}
++		result = STORAGE_OK;
++		bytes += expected;
++		break;
++	default:
++		result = STORAGE_DENIED;
++		break;
++	}
++	memzero_explicit(&query, sizeof(query));
++	reply->size = cpu_to_le32(bytes);
++	reply->result = cpu_to_le32(result);
++	return bytes;
++}
+diff --git a/drivers/trusty/shiba-storage.h b/drivers/trusty/shiba-storage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c913729e046aa6c0c661df2982764af4492f0fc4
+--- /dev/null
++++ b/drivers/trusty/shiba-storage.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _SHIBA_STORAGE_H
++#define _SHIBA_STORAGE_H
++
++#include "shiba-storage-message.h"
++
++struct device;
++
++struct shiba_storage_reply {
++	__le32 cmd, op_id, flags, size, result, reserved;
++	struct shiba_rpmb_reply payload;
++};
++
++/*
++ * Process context only. The caller owns an immutable, private request
++ * and separate reply storage for one connected Trusty session. Send
++ * only the returned prefix to that channel and wipe the reply after use.
++ * Zero means drop the packet without replying.
++ */
++size_t shiba_storage_exchange(struct shiba_ufs_rpmb *ctx, const u8 *msg,
++			      size_t len, struct shiba_storage_reply *reply);
++
++/* One attempt per boot. Hold the host and exclusive reader for the call.
++ * Pass a live Trusty device or NULL to select the default channel device.
++ * Only success populates the next category.
++ */
++int shiba_storage_first_read(struct device *dev, struct shiba_ufs_rpmb *ctx,
++			     enum shiba_storage_kind *next);
++#endif
+diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
+index 5e65c4d437056e5f2d9a4ef4420ecbbf940cfacd..88e7dcbcdee8e13e17ec80f6ee6d72e7eb191761 100644
+--- a/drivers/trusty/trusty-ipc.c
++++ b/drivers/trusty/trusty-ipc.c
+@@ -315,4 +315,4 @@ static struct tipc_msg_buf *vds_alloc_msg_buf(struct tipc_virtio_dev *vds,
+ 
+-	/* allocate buffer that can be shared with secure world */
+-	mb->buf_va = _alloc_shareable_mem(sz, GFP_KERNEL);
++	/* Trusty may leave the RX header's shm_cnt field untouched. */
++	mb->buf_va = _alloc_shareable_mem(sz, GFP_KERNEL | __GFP_ZERO);
+ 	if (!mb->buf_va)
+@@ -358,2 +358,5 @@ static void vds_free_msg_buf(struct tipc_virtio_dev *vds,
+ 	} else {
++#ifdef CONFIG_SHIBA_UFS_TRUSTY_READ
++		memzero_explicit(mb->buf_va, mb->buf_sz);
++#endif
+ 		_free_shareable_mem(mb->buf_sz, mb->buf_va);
+@@ -416,2 +419,6 @@ static bool _put_txbuf_locked(struct tipc_virtio_dev *vds,
+ {
++#ifdef CONFIG_SHIBA_UFS_TRUSTY_READ
++	/* Includes failed submissions and the TX virtqueue return path. */
++	memzero_explicit(mb->buf_va, mb->buf_sz);
++#endif
+ 	list_add_tail(&mb->node, &vds->free_buf_list);
+@@ -2056,2 +2063,12 @@ static const unsigned int features[] = {
+ 
++#if defined(CONFIG_SHIBA_STORAGE_PROBE) || defined(CONFIG_SHIBA_UFS_TRUSTY_READ)
++#include "shiba-storage-ipc.h"
++#endif
++#ifdef CONFIG_SHIBA_UFS_TRUSTY_READ
++#include "shiba-storage-first.h"
++#endif
++#ifdef CONFIG_SHIBA_STORAGE_PROBE
++#include "shiba-storage-probe.h"
++#endif
++
+ static struct virtio_driver virtio_tipc_driver = {
+@@ -2059,2 +2076,5 @@ static struct virtio_driver virtio_tipc_driver = {
+ 	.feature_table_size = ARRAY_SIZE(features),
++#ifdef CONFIG_SHIBA_STORAGE_PROBE
++	.driver.dev_groups = shiba_storage_groups,
++#endif
+ 	.driver.name	= KBUILD_MODNAME,

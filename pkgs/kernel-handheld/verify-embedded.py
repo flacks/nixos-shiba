@@ -14,8 +14,8 @@ def enabled(raw):
 
 
 def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=False, reconnect=False,
-           ufs_ready=False, ufs_geometry=False, storage_probe=False):
-    if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready, ufs_geometry, storage_probe)) > 1:
+           ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False):
+    if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready, ufs_geometry, storage_probe, storage_first)) > 1:
         raise ValueError("Separate maintenance, USB reconnect, UFS and KeyMint profiles required")
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
@@ -36,14 +36,17 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
         expected["CONFIG_SHIBA_UFS_READY_TEST"] = "y"
     if ufs_geometry:
         expected["CONFIG_SHIBA_UFS_GEOMETRY_TEST"] = "y"
+    if storage_first:
+        expected["CONFIG_SHIBA_STORAGE_FIRST_TEST"] = "y"
+        expected["CONFIG_SHIBA_UFS_TRUSTY_READ"] = "y"
     if storage_probe:
         expected["CONFIG_SHIBA_STORAGE_PROBE"] = "y"
-    if reconnect or ufs_ready or ufs_geometry or storage_probe:
+    if reconnect or ufs_ready or ufs_geometry or storage_probe or storage_first:
         for option in ("TYPEC", "TYPEC_TCPM", "TYPEC_TCPCI", "USB_ROLE_SWITCH", "SHIBA_USB_RECONNECT"):
             expected["CONFIG_" + option] = "y"
     if keymint_test:
         expected["CONFIG_SHIBA_KEYMINT_TEST"] = "y"
-    if keymint or keymint_test or storage_probe:
+    if keymint or keymint_test or storage_probe or storage_first:
         # Complete delta selected by KVM and the diagnostic transport.
         options = """
             KVM_COMMON HAVE_KVM_IRQCHIP HAVE_KVM_IRQ_ROUTING HAVE_KVM_DIRTY_RING
@@ -64,11 +67,11 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
 
 if __name__ == "__main__":
     if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"], ["--keymint-test"], ["--reconnect"],
-                            ["--ufs-ready"], ["--ufs-geometry"], ["--storage-probe"]):
+                            ["--ufs-ready"], ["--ufs-geometry"], ["--storage-probe"], ["--storage-first"]):
         raise ValueError("Unexpected profile")
     verify(*(Path(path).read_bytes() for path in sys.argv[1:3]),
            maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"],
            keymint_test=sys.argv[3:] == ["--keymint-test"], reconnect=sys.argv[3:] == ["--reconnect"],
            ufs_ready=sys.argv[3:] == ["--ufs-ready"], ufs_geometry=sys.argv[3:] == ["--ufs-geometry"],
-           storage_probe=sys.argv[3:] == ["--storage-probe"])
+           storage_probe=sys.argv[3:] == ["--storage-probe"], storage_first=sys.argv[3:] == ["--storage-first"])
     print("PASS embedded initramfs and stock-tree display on the handheld profile")

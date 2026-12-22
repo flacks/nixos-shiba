@@ -144,13 +144,13 @@ def verify_stock(audit):
 
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
-                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False):
+                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False):
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
     runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
                                           reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                                          storage_probe=storage_probe)
+                                          storage_probe=storage_probe, storage_first=storage_first)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -172,7 +172,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
         raise ValueError("Unexpected slot confirmation interface")
     for name in ("shiba_tcpm_driver", "dwc3_handoff_set_role", "shiba_tcpc_irq_thread"):
-        if (name in symbols) != (reconnect or ufs_ready or ufs_geometry or storage_probe):
+        if (name in symbols) != (reconnect or ufs_ready or ufs_geometry or storage_probe or storage_first):
             raise ValueError("Unexpected USB reconnect driver")
     if ("shiba_ufs_ready_test" in symbols) != ufs_ready or (b"shiba-ufs-ready: begin=" in raw) != ufs_ready:
         raise ValueError("Unexpected UFS readiness diagnostic")
@@ -183,13 +183,20 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected UFS geometry diagnostic")
     if ufs_geometry:
         offset("shiba_ufs_geometry_test")
-    if any(name.startswith(("shiba_ufs_rpmb_", "shiba_rpmb_")) for name in symbols):
+    if any(name.startswith(("shiba_ufs_rpmb_", "shiba_rpmb_")) for name in symbols) != storage_first:
         raise ValueError("Unexpected RPMB reader")
+    for name in ("shiba_ufs_rpmb_open", "shiba_ufs_rpmb_read", "shiba_ufs_rpmb_close",
+                 "shiba_storage_trial", "shiba_storage_exchange", "shiba_storage_first_read",
+                 "dev_attr_shiba_storage_first"):
+        if (name in symbols) != storage_first:
+            raise ValueError("Unexpected Trusty first read")
+        if storage_first:
+            offset(name)
     for name in ("trusty_driver_init", "virtio_tipc_driver"):
-        if (name in symbols) != (keymint or keymint_test or storage_probe):
+        if (name in symbols) != (keymint or keymint_test or storage_probe or storage_first):
             raise ValueError("Unexpected Trusty transport")
     if (("dev_attr_storage_probe" in symbols) != storage_probe or
-            (b"com.android.trusty.storage.proxy\0" in raw) != storage_probe):
+            (b"com.android.trusty.storage.proxy\0" in raw) != (storage_probe or storage_first)):
         raise ValueError("Unexpected Trusty storage probe")
     if storage_probe:
         offset("dev_attr_storage_probe")
@@ -200,7 +207,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected Trusty IPC counters")
     if ("dev_attr_keymint_rx_ring" in symbols) != keymint_test:
         raise ValueError("Unexpected Trusty RX ring reader")
-    if keymint or keymint_test or storage_probe:
+    if keymint or keymint_test or storage_probe or storage_first:
         # An earlier initcall tries to negotiate FF-A before the host proxy
         # owns the interface. Verify the order in this linked image.
         def initcall(suffix):
@@ -227,13 +234,14 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
 
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
-             ufs_geometry=False, storage_probe=False):
+             ufs_geometry=False, storage_probe=False, storage_first=False):
     verify_stock(json.loads(audit.read_bytes()))
     check_initrd(ramdisk, layout, key,
-                 auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry or storage_probe)
+                 auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry or storage_probe or storage_first)
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
-                         ufs_ready=ufs_ready, ufs_geometry=ufs_geometry, storage_probe=storage_probe)
+                         ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
+                         storage_probe=storage_probe, storage_first=storage_first)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
@@ -247,9 +255,10 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
     if keymint or keymint_test:
         trial = "keymint-test-1" if keymint_test else "keymint-info-1"
         cmdline += " kvm-arm.mode=protected"
-    if storage_probe:
+    if storage_probe or storage_first:
         trial = "usb-reconnect-2"
-        cmdline += " kvm-arm.mode=protected shiba.storage_probe=1"
+        marker = "storage_first" if storage_first else "storage_probe"
+        cmdline += f" kvm-arm.mode=protected shiba.{marker}=1"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -273,6 +282,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--storage-first", action="store_true",
+                         help="USB-only v4 single Trusty storage reply experiment")
     profile.add_argument("--storage-probe", action="store_true",
                          help="USB-only v4 first Trusty storage request diagnostic")
     profile.add_argument("--ufs-geometry", action="store_true",
@@ -291,13 +302,15 @@ if __name__ == "__main__":
                          help="USB-only v4 profile for disposable KeyMint data")
     args = parser.parse_args()
     if (args.maintenance or args.keymint or args.keymint_test or args.reconnect or
-            args.auto_reconnect or args.ufs_ready or args.ufs_geometry or args.storage_probe) and not args.v4_audit:
+            args.auto_reconnect or args.ufs_ready or args.ufs_geometry or
+            args.storage_probe or args.storage_first) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
     options = dict(maintenance=args.maintenance, keymint=args.keymint,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
-                   ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe) if args.v4_audit else {}
+                   ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,
+                   storage_first=args.storage_first) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

@@ -94,7 +94,7 @@ def build(tmp, kernel, standalone=False):
     # Use the kernel frame layout and operation numbers verbatim. The
     # host fixture supplies allocation, locking and byte-order helpers.
     storage_headers(fixture, kernel)
-    for header in ("slab.h", "mutex.h", "atomic.h", "highmem.h"):
+    for header in ("slab.h", "mutex.h", "atomic.h", "highmem.h", "capability.h"):
         (headers / header).touch()
     # Exercise the same sense normalization used by the kernel object.
     scsi = fixture / "scsi"

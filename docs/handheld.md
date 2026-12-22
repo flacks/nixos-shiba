@@ -700,7 +700,7 @@ nix build --no-link .#packages.aarch64-linux.kernel-handheld-mobile
 ```
 
 For the complete host tests use linux-shiba at
-`0feef73fce8a6fe5ce44e55b4c7ea2082fa7f171`. The packaged storage observer
+`68add466f3b23750690e27c5ff0dcea1240f59df`. The packaged storage observer
 remains pinned to the no-reply build tested on the Pixel. Verify the v4, maintenance,
 KeyMint, UFS and reconnect patches separately with
 
@@ -716,6 +716,10 @@ git -C "$LINUX_SHIBA" diff --full-index 253db8ce1e22 69617bae2f24 -- drivers inc
 git -C "$LINUX_SHIBA" diff --full-index f43fac9a45f8 256e13c5b974 -- drivers/ufs/core/ufshcd.c | cmp - patches/shiba-ufs-upiu.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 064257098e00 e6b13f98e185 -- drivers | cmp - patches/shiba-ufs-geometry.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 9409ea8672e6 -- drivers/trusty | cmp - patches/shiba-storage-probe.patch
+{
+  git -C "$LINUX_SHIBA" diff --full-index --unified=1 d669020f1945 68add466f3b2 -- drivers/soc/samsung/Kconfig drivers/ufs/core include/ufs
+  git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 68add466f3b2 -- drivers/trusty
+} | cmp - patches/shiba-storage-first.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -1397,10 +1401,11 @@ behavior. The tests use no live SG ioctl or Trusty connection.
 The `linux-shiba` handheld branch contains the transaction reader in
 `drivers/ufs/core/shiba-rpmb-read.c` and the UFS transport in
 `drivers/ufs/core/shiba-rpmb-ufs.c`. Only the opt-in
-`CONFIG_SHIBA_UFS_TRUSTY_READ` build links them. No client opens the
-transport. It has no registered device, exported symbol, userspace
-interface or automatic startup request. The packaged kernels keep the
-queue policy above. All adapter tests below run on the host.
+`CONFIG_SHIBA_UFS_TRUSTY_READ` build links them. The transport has no
+registered device, exported symbol, userspace frame interface or automatic
+startup request. Only the [single-reply trial](#single-trusty-storage-reply)
+can open it on a physical device. The other packaged kernels keep the
+queue policy above. The adapter tests below run on the host.
 
 The caller supplies an operation, a starting address, a block count
 and a 16-byte nonce. The kernel constructs a zero-initialized request
@@ -1599,9 +1604,9 @@ neither physical frame DMA nor the handset's response on a capacity miss.
 The built-in kernel experiment pairs `CONFIG_SHIBA_TRUSTY_TRANSPORT`
 and `CONFIG_SHIBA_UFS_TRUSTY_READ` with `CONFIG_SHIBA_STORAGE_PROBE`
 disabled. The private `shiba_storage_first_read()` entry in
-`drivers/trusty/shiba-storage-first.h` requires a caller that holds both
-devices and an exclusive reader. It has no automatic invocation or
-userspace interface. The host tests use a simulated channel and devices.
+`drivers/trusty/shiba-storage-first.h` requires the caller to hold the
+UFS host and an exclusive reader. The channel pins the default Trusty
+device if the caller passes NULL. The host tests use simulated devices.
 
 Only the 65,536-block geometry and the observed `read-single` class
 qualify. The callback checks the connected endpoints and copies one
@@ -1623,7 +1628,10 @@ The first-underflow case sends no reply. Separate startup tests exercise
 the kernel message handler directly across several requests on the same
 simulated UFS adapter. They compare malformed-message replies with the
 independent host model. They also check the exact outgoing query and
-refuse writes before queue allocation.
+refuse writes before queue allocation. Ten further cases exercise the
+USB trial's actual trigger with a simulated host, including failed
+power management, unavailable reader, refusal and timeouts. Each case
+checks access control, command syntax and rejection of a second attempt.
 
 The simulated follow-up cannot establish how the Pixel's Trusty service
 will react to a reply. A second request alone would not establish
@@ -2335,6 +2343,53 @@ included key generation. Both SSH unlocks reached the installed NixOS
 generation on the same boot as the observation. Each boot passed a
 1 MiB USB transfer and two readbacks of all 36 boot ranges. The ranges
 and slot flags stayed unchanged.
+
+#### Single Trusty storage reply
+
+The temporary `storage-first-1` USB profile uses the same initrd as
+`storage-probe-1`. It adds a private kernel reader and a separate
+administrator trigger. No request runs at boot. The administrator
+cannot supply an address, nonce, frame or file name. The ordinary
+Trusty character device still accepts only KeyMint hardware info.
+The trial has no facility for programming an RPMB key, modifying RPMB
+data, generating KeyMint keys or enrolling a disk.
+
+Build a private image using the [handheld profile](#build)
+and the verified v4 audit.
+
+```sh
+first=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageFirstKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-first-1.img"
+python3 -B tests/handheld-image.py --storage-first "$first" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-first --kernel "$first" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use a temporary USB boot with `--trial storage-first-1`. Check
+`shiba_trial=usb-reconnect-2`, `shiba.storage_first=1` and
+`kvm-arm.mode=protected` on UART, then verify the stage 1 SSH key,
+running kernel and closed encrypted root. The following stage 1
+command initiates a real RPMB read only when Trusty requests one
+qualifying block on the measured 65,536-block geometry.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/platform/devices/*/shiba_storage_first
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'read\n' > "$1"
+cat "$1"
+```
+
+UFS sends a request frame through SECURITY PROTOCOL OUT before
+receiving the block through SECURITY PROTOCOL IN. Only Trusty receives
+the storage reply. The kernel classifies the next request without
+servicing it, disconnects and releases the reader. The attribute
+returns a category or error. Reading it again cannot start another
+operation. The five-second waits for the first request and the
+follow-up are separate from device I/O and channel setup.
 
 #### Trusty log counters
 
