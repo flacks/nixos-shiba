@@ -324,6 +324,11 @@ already be clear. The kernel polls bit 2 of `udbg + 0xc734` for up to
 100 ms, then checks it again 10 µs after seeing lock. Both clock
 selectors must still match their initial readings.
 
+The current test also requires the [internal PLL baseline](#internal-phy-pll-lock)
+before starting the external PLL. It reserves the channel 1 PHY window
+and reads only the internal status word there. See the [paired
+measurements](#internal-lock-during-external-pll-startup) below.
+
 Every gate request takes the [shutdown path](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#74),
 including a timeout or failed readback. Before restoring isolation, the
 test clears bit 0, waits for the lock indication to clear and compares
@@ -439,16 +444,62 @@ settings and three ELBI controls. The encrypted header digest and
 [phy-gate-end]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#537
 [phy-link]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3578
 
+## Internal lock during external PLL startup
+
+Run `shiba-wlan-pll` once on a fresh temporary boot as described
+[above](#external-pll-lock-with-the-oscillator-selected). Require
+the three `0a80` words on the PLL line, followed by the isolation
+and PERST completion messages. Earlier kernels reported only the
+external PLL.
+
+The words give the internal status before opening the external gate,
+while the external PLL reports lock, and after the original gate and
+clock state are restored. Each word represents two identical samples.
+Before each read the kernel checks PERST, WL_REG_ON and the isolation
+bypass. After each read it checks the gate, external lock and both
+selectors. Starting the cycle requires a zero internal status word.
+The final word must match it. Either lock state is valid in the middle.
+
+Two unattended boots produced identical reports with TCXO selected.
+All 12 internal status reads returned zero, including four with the
+external lock bit set. The external status shown here is the second
+read after startup.
+
+| Register | Before | External PLL locked | After |
+| --- | --- | --- | --- |
+| External status at `udbg + 0xc734` | `00000000` | `00000a0d` | `00000000` |
+| Internal status at `phy + 0x0a80` | `00000000` | `00000000` | `00000000` |
+
+Starting the external PLL alone produced no internal lock in this
+configuration. The PHY still had its original input selection and
+the test did not run calibration. Each boot recorded five PERST
+output-low samples and 57 input samples. WL_REG_ON stayed low.
+All eight follow-up checks per boot matched the original 27 clock
+settings and three ELBI controls. The header digest and 36 boot ranges
+were unchanged, and each boot passed a 1 MiB USB echo.
+
+## Clock selection and shutdown
+
+The stock driver changes two separate words in the SOC window.
+The table predicts its writes by applying the masks to the measured
+NixOS starting values. Stock readback is still needed.
+
+| Offset | NixOS baseline | Stock startup | Stock shutdown |
+| --- | --- | --- | --- |
+| `0x4000` | `0x00` | [Write `0x15` before clearing PHY power-down][level-start] | [Clear bits 1:0][level], leaving `0x14` if other bits hold |
+| `0x4004` | `0x07` | [Clear bit 2 then set bits 5:4][pll], giving `0x03` then `0x33` | No matching write in the channel 1 power-down sequence |
+
+Neither mask establishes a return to the observed NixOS baseline.
+The [shutdown code][level] also pulses soft reset and gates clocks.
+Read back both words across a stock power cycle to determine which
+state survives shutdown before attempting a source switch on NixOS.
+
+[level-start]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3879
+
 ## Remaining work
 
-1. Sample the internal lock before, during and after the tested
-   external PLL cycle with TCXO still selected. This separates the
-   effect of starting the external PLL from changing the PHY source.
-   From the measured `soc + 0x4004` value of `0x07`, the [stock
-   selection sequence][pll] would write `0x03` and then `0x33`.
-   The [power-down path][level] switches a different register at
-   `soc + 0x4000`. Establish how to restore the source and input
-   gate before writing `soc + 0x4004` or `phy + 0x032c`.
+1. Establish how to restore the level clock, PHY source and input
+   gate before writing `soc + 0x4000`, `soc + 0x4004` or `phy + 0x032c`.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
