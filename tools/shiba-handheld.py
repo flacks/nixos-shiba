@@ -144,14 +144,14 @@ def verify_stock(audit):
 
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
-                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False):
-    reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready
+                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False):
+    reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
     runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
                                           reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready)
+                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -200,10 +200,16 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             (b"com.android.trusty.storage.proxy\0" in raw) != (storage_probe or reader)):
         raise ValueError("Unexpected Trusty storage probe")
     for name in ("shiba_storage_ready_phase", "dev_attr_shiba_storage_ready"):
-        if (name in symbols) != storage_ready:
+        if (name in symbols) != (storage_ready or storage_generate):
             raise ValueError("Unexpected Trusty ready diagnostic")
-        if storage_ready:
+        if storage_ready or storage_generate:
             offset(name)
+    if ("shiba_storage_generate_claim" in symbols) != storage_generate:
+        raise ValueError("Unexpected KeyMint generation gate")
+    if storage_generate:
+        offset("shiba_storage_generate_claim")
+    if (b"ready-generate\n\0" in raw) != storage_generate:
+        raise ValueError("Unexpected Trusty generation trigger")
     if (b"ready-once\n\0" in raw) != storage_ready:
         raise ValueError("Unexpected Trusty ready trigger")
     if (b"missing-both\n\0" in raw) != storage_fallback:
@@ -245,7 +251,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Trusty initialization precedes protected KVM")
         if b"com.android.trusty.keymint\0" not in raw:
             raise ValueError("Missing KeyMint service filter")
-        if (b"shiba-disposable-v1" in raw) != keymint_test:
+        if (b"shiba-disposable-v1" in raw) != (keymint_test or storage_generate):
             raise ValueError("Unexpected disposable KeyMint filter")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
         raise ValueError("Embedded kernel config mismatch")
@@ -258,15 +264,15 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
 
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
-             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False):
-    reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready
+             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False):
+    reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate
     verify_stock(json.loads(audit.read_bytes()))
     check_initrd(ramdisk, layout, key,
                  auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry or storage_probe or reader)
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                         storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready)
+                         storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
@@ -282,7 +288,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         cmdline += " kvm-arm.mode=protected"
     if storage_probe or reader:
         trial = "usb-reconnect-2"
-        marker = ("storage_ready" if storage_ready else "storage_fallback" if storage_fallback else "storage_missing" if storage_missing else "storage_open" if storage_open else "storage_walk" if storage_walk else "storage_pair" if storage_pair else "storage_last" if storage_last else "storage_third" if storage_third else "storage_counter" if storage_counter
+        marker = ("storage_generate" if storage_generate else "storage_ready" if storage_ready else "storage_fallback" if storage_fallback else "storage_missing" if storage_missing else "storage_open" if storage_open else "storage_walk" if storage_walk else "storage_pair" if storage_pair else "storage_last" if storage_last else "storage_third" if storage_third else "storage_counter" if storage_counter
                   else "storage_first" if storage_first else "storage_probe")
         cmdline += f" kvm-arm.mode=protected shiba.{marker}=1"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
@@ -308,6 +314,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--storage-generate", action="store_true",
+                         help="USB-only v4 one disposable generation during the ready window")
     profile.add_argument("--storage-ready", action="store_true",
                          help="USB-only v4 one ready acknowledgement and bounded connection")
     profile.add_argument("--storage-fallback", action="store_true",
@@ -347,7 +355,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.maintenance or args.keymint or args.keymint_test or args.reconnect or
             args.auto_reconnect or args.ufs_ready or args.ufs_geometry or
-            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready) and not args.v4_audit:
+            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
     options = dict(maintenance=args.maintenance, keymint=args.keymint,
@@ -355,7 +363,7 @@ if __name__ == "__main__":
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,
                    storage_first=args.storage_first, storage_counter=args.storage_counter,
-                   storage_third=args.storage_third, storage_last=args.storage_last, storage_pair=args.storage_pair, storage_walk=args.storage_walk, storage_open=args.storage_open, storage_missing=args.storage_missing, storage_fallback=args.storage_fallback, storage_ready=args.storage_ready) if args.v4_audit else {}
+                   storage_third=args.storage_third, storage_last=args.storage_last, storage_pair=args.storage_pair, storage_walk=args.storage_walk, storage_open=args.storage_open, storage_missing=args.storage_missing, storage_fallback=args.storage_fallback, storage_ready=args.storage_ready, storage_generate=args.storage_generate) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

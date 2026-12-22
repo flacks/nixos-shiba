@@ -1,0 +1,141 @@
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index 64274cd65aafbe2886f7606db0c3fed9b9eea4c2..b1f8816a9245f1cb1748bacdf9d1b51bb5c2771f 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -88,2 +88,11 @@ config SHIBA_STORAGE_READY_TEST
+ 
++config SHIBA_STORAGE_GENERATE_TEST
++	bool "Shiba one KeyMint generation during the storage-ready window"
++	depends on SHIBA_STORAGE_READY_TEST
++	help
++	  Require ready-generate. Admit the fixed disposable GenerateKey request
++	  once while the acknowledged storage connection remains open. Stop at
++	  the next storage request without replying, or after twenty seconds.
++	  No Begin/Finish, file I/O, RPMB data writes or enrollment are enabled.
++
+ config SHIBA_STORAGE_PROBE
+diff --git a/drivers/trusty/shiba-keymint-generate.h b/drivers/trusty/shiba-keymint-generate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d66118cd1f84aee7f3214fa7d356104f9f148305
+--- /dev/null
++++ b/drivers/trusty/shiba-keymint-generate.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_KEYMINT_GENERATE_H
++#define SHIBA_KEYMINT_GENERATE_H
++
++/* The existing disposable client's complete GenerateKey request. */
++static const u8 shiba_generate_request[] =
++	"\x82\x13\x82\x89"
++	"\x82\x1a\x20\x00\x00\x01\x00"
++	"\x82\x1a\x20\x00\x00\x01\x01"
++	"\x82\x1a\x10\x00\x00\x02\x18\x20"
++	"\x82\x1a\x30\x00\x00\x03\x19\x01\x00"
++	"\x82\x1a\x20\x00\x00\x04\x18\x20"
++	"\x82\x1a\x20\x00\x00\x06\x01"
++	"\x82\x1a\x30\x00\x00\x08\x18\x80"
++	"\x82\x1a\x70\x00\x01\xf7\xf5"
++	"\x82\x3a\x6f\xff\xfd\xa6\x53" "shiba-disposable-v1" "\x80";
++
++static inline bool shiba_generate_matches(const u8 *data, size_t len)
++{
++	return len == sizeof(shiba_generate_request) - 1 &&
++		!memcmp(data, shiba_generate_request, len);
++}
++#endif
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 086043be86209cee41fd99559fd4e7e8879a4dd5..4c884875ae0ea5fe86844e3088f0b16fa0d04a5e 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -15,2 +15,5 @@ static DEFINE_MUTEX(first_lock);
+ static DECLARE_COMPLETION(first_event);
++#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
++#include "shiba-keymint-generate.h"
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_READY_TEST
+@@ -40,2 +43,5 @@ static struct {
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
++	bool generate_claimed;
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+@@ -74,2 +80,20 @@ static void first_finish(int error)
+ 
++#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
++bool shiba_storage_generate_claim(const u8 *data, size_t len)
++{
++	bool allowed = false;
++
++	if (!shiba_generate_matches(data, len))
++		return false;
++	mutex_lock(&first_lock);
++	if (first.phase == FIRST_FOLLOWUP && first.ready_sent &&
++	    !first.generate_claimed) {
++		first.generate_claimed = true;
++		allowed = true;
++	}
++	mutex_unlock(&first_lock);
++	return allowed;
++}
++#endif
++
+ static void first_notify(void *arg, int event)
+@@ -558,3 +582,12 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 
+-#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++#if defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
++	snprintf(result, sizeof(result),
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u ready=%u keymint=%u",
++		 status, first.queued + first.missing_sent + first.fallback_sent + first.ready_sent,
++		 first.pairs, first.distinct, first.repeats, first.open.file ?: "none",
++		 first.open.mode ?: "none", first.open.message_flags,
++		 first.missing_sent + first.fallback_sent,
++		 first.command.name ?: "none", first.command.bytes, first.command.flags,
++		 first.ready_sent, first.generate_claimed);
++#elif defined(CONFIG_SHIBA_STORAGE_READY_TEST)
+ 	snprintf(result, sizeof(result),
+diff --git a/drivers/trusty/trusty-ipc.c b/drivers/trusty/trusty-ipc.c
+index 88e7dcbcdee8e13e17ec80f6ee6d72e7eb191761..47930f1a49738a4277d7060ca3e31b8bfd647a47 100644
+--- a/drivers/trusty/trusty-ipc.c
++++ b/drivers/trusty/trusty-ipc.c
+@@ -1016,2 +1016,6 @@ EXPORT_SYMBOL(tipc_chan_destroy);
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
++#include <ufs/shiba-rpmb.h>
++#include "shiba-keymint-generate.h"
++#endif
+ 
+@@ -1383,2 +1387,4 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	bool allowed;
++#elif defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
++	u8 payload[sizeof(shiba_generate_request) - 1];
+ #else
+@@ -1393,3 +1399,6 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	if (len != sizeof(request) || memcmp(payload, request, sizeof(request))) {
+-#ifdef CONFIG_SHIBA_KEYMINT_TEST
++#if defined(CONFIG_SHIBA_STORAGE_GENERATE_TEST)
++		if (!shiba_storage_generate_claim(payload, len))
++			return -EPERM;
++#elif defined(CONFIG_SHIBA_KEYMINT_TEST)
+ 		mutex_lock(&dn->lock);
+diff --git a/drivers/ufs/core/shiba-storage-trial.h b/drivers/ufs/core/shiba-storage-trial.h
+index 9825204d5872997623f4152a270fb930f7ca4972..bc331c0e4b2a702235eecfcadefa8bc4b392b22f 100644
+--- a/drivers/ufs/core/shiba-storage-trial.h
++++ b/drivers/ufs/core/shiba-storage-trial.h
+@@ -22,3 +22,5 @@ static ssize_t shiba_storage_first_store(struct device *dev, struct device_attri
+ {
+-#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
++#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
++	static const char trigger[] = "ready-generate\n";
++#elif defined(CONFIG_SHIBA_STORAGE_READY_TEST)
+ 	static const char trigger[] = "ready-once\n";
+diff --git a/include/ufs/shiba-rpmb.h b/include/ufs/shiba-rpmb.h
+index 743025c4eff3012cada4095ec41635cc3a1bee55..27885437a3e166cd1057048935d159983516bf23 100644
+--- a/include/ufs/shiba-rpmb.h
++++ b/include/ufs/shiba-rpmb.h
+@@ -34,2 +34,5 @@ const char *shiba_storage_ready_phase(void);
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
++bool shiba_storage_generate_claim(const u8 *data, size_t len);
++#endif
+ 

@@ -76,6 +76,11 @@ rec {
     initialRamdisk = autoReconnectRamdisk;
     storageFallback = true;
   };
+  storageGenerateKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = autoReconnectRamdisk;
+    storageGenerate = true;
+  };
   storageReadyKernel = import ./handheld-v4.nix {
     inherit kernel;
     initialRamdisk = autoReconnectRamdisk;

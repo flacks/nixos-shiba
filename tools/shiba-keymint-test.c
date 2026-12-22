@@ -312,6 +312,14 @@ static bool create(int fd, struct envelope *e)
 	return true;
 }
 
+static bool generate_discard(int fd)
+{
+	struct envelope e = { 0 };
+	bool ok = create(fd, &e);
+	explicit_bzero(&e, sizeof(e));
+	return ok;
+}
+
 static bool crypt_test(int fd, struct envelope *e, bool encrypt, bool damaged)
 {
 	struct packet m;
@@ -376,13 +384,14 @@ int main(int argc, char **argv)
 {
 	struct envelope e = { 0 };
 	struct stat st;
-	if (argc != 3 || (strcmp(argv[1], "--create") && strcmp(argv[1], "--check"))) {
-		fputs("usage: shiba-keymint-test --create|--check PRIVATE_TEST_FILE\n", stderr);
+	bool generate_only = argc == 2 && !strcmp(argv[1], "--generate-only");
+	if (!generate_only && (argc != 3 || (strcmp(argv[1], "--create") && strcmp(argv[1], "--check")))) {
+		fputs("usage: shiba-keymint-test --generate-only | --create|--check PRIVATE_TEST_FILE\n", stderr);
 		return 2;
 	}
 	bool fresh = !strcmp(argv[1], "--create");
 	alarm(25);
-	if (fresh ? (!lstat(argv[2], &st) || errno != ENOENT) : !load(argv[2], &e)) {
+	if (!generate_only && (fresh ? (!lstat(argv[2], &st) || errno != ENOENT) : !load(argv[2], &e))) {
 		fputs("Refusing existing output or invalid test file\n", stderr);
 		return 1;
 	}
@@ -397,6 +406,11 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (generate_only) {
+		bool ok = generate_discard(fd);
+		close(fd);
+		return ok ? 0 : 1;
+	}
 	const char *step = "generate";
 	if (fresh) {
 		if (!create(fd, &e))

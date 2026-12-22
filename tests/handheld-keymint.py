@@ -59,6 +59,12 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", tmp, "-I", trusty,
                     Path(__file__).with_name("handheld-keymint-log.c"), "-o", exe], check=True)
     subprocess.run([exe], timeout=10, check=True)
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                    "-DCONFIG_SHIBA_STORAGE_GENERATE_TEST=1", "-I", tmp,
+                    "-I", Path(sys.argv[1]) / "drivers/trusty",
+                    Path(__file__).with_suffix(".c"), "-o", exe], check=True)
+    subprocess.run([exe], timeout=10, check=True)
 
     # The tracking tag lives in Linux descriptor metadata. Use the actual
     # callbacks so a returned TX buffer cannot masquerade as a received reply.

@@ -4,17 +4,32 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
 
 typedef uint8_t u8;
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+#include "shiba-keymint-generate.h"
+static bool gate_open, gate_used;
+static bool shiba_storage_generate_claim(const u8 *data, size_t len)
+{
+	if (!gate_open || gate_used || !shiba_generate_matches(data, len))
+		return false;
+	gate_used = true;
+	return true;
+}
+struct tipc_msg_buf { u8 bytes[sizeof(shiba_generate_request)]; };
+#else
 struct tipc_msg_buf { u8 bytes[3]; };
+#endif
 struct tipc_dn_chan { int chan; };
 struct file { void *private_data; int f_flags; };
 struct kiocb { struct file *ki_filp; };
 struct iov_iter { u8 *data; size_t count, copied; };
 static struct tipc_msg_buf buffer;
+static size_t copied_bytes;
 static unsigned connects, allocations, sends, releases;
 static int wait_result, queue_result, no_buffer;
 static size_t space = sizeof(buffer.bytes);
@@ -30,7 +45,7 @@ static const u8 allowed[] = { 0x82, 0x11, 0x80 };
 #define IS_ERR(ptr) (!(ptr))
 #define PTR_ERR(ptr) (-ETIMEDOUT)
 #define mb_avail_space(buf) space
-#define mb_put_data(buf, len) ((buf)->bytes)
+#define mb_put_data(buf, len) (copied_bytes = (len), (buf)->bytes)
 #define tipc_chan_put_txbuf(channel, buf) (++releases)
 
 static int strncpy_from_user(char *dst, const char *src, size_t limit)
@@ -67,7 +82,13 @@ static struct tipc_msg_buf *tipc_chan_get_txbuf_timeout(int channel, int timeout
 
 static int tipc_chan_queue_msg(int channel, struct tipc_msg_buf *buf)
 {
-	assert(channel == 1 && !memcmp(buf->bytes, allowed, sizeof(allowed)));
+	assert(channel == 1);
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+	assert((copied_bytes == sizeof(allowed) && !memcmp(buf->bytes, allowed, sizeof(allowed))) ||
+	       shiba_generate_matches(buf->bytes, copied_bytes));
+#else
+	assert(copied_bytes == sizeof(allowed) && !memcmp(buf->bytes, allowed, sizeof(allowed)));
+#endif
 	++sends;
 	return queue_result;
 }
@@ -102,7 +123,11 @@ int main(void)
 	assert(!dn_connect_ioctl(&dn, "com.android.trusty.keymint") && connects == 2);
 	assert(send_test(&io, 0, 0) == -EPERM);
 	assert(send_test(&io, 2, 2) == -EPERM);
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+	assert(send_test(&io, 4, 3) == -EFAULT);
+#else
 	assert(send_test(&io, 4, 3) == -EPERM);
+#endif
 	assert(send_test(&io, 3, 2) == -EFAULT);
 	for (size_t i = 0; i < sizeof(allowed); ++i) {
 		for (int byte = 0; byte < 256; ++byte) {
@@ -127,5 +152,24 @@ int main(void)
 	queue_result = 0;
 	assert(send_test(&io, 3, 3) == 3 && sends == 2 && releases == 2);
 	puts("KeyMint diagnostic accepts hardware info and rejects all 765 single-byte mutations");
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+	for (int fault = 0; fault < 4; fault++) {
+		u8 data[sizeof(shiba_generate_request)];
+		struct iov_iter it = { data, sizeof(data) - 1, sizeof(data) - 1 };
+		gate_open = gate_used = false;
+		memcpy(data, shiba_generate_request, sizeof(data));
+		assert(tipc_write_iter(&io, &it) == -EPERM && !gate_used);
+		gate_open = true;
+		memcpy(data, shiba_generate_request, sizeof(data));
+		no_buffer = fault == 1;
+		space = fault == 2 ? 3 : sizeof(buffer.bytes);
+		queue_result = fault == 3 ? -EIO : 0;
+		ssize_t expected = fault == 1 ? -ETIMEDOUT : fault == 2 ? -EMSGSIZE : fault == 3 ? -EIO : (ssize_t)sizeof(data) - 1;
+		assert(tipc_write_iter(&io, &it) == expected && gate_used);
+		memcpy(data, shiba_generate_request, sizeof(data));
+		assert(tipc_write_iter(&io, &it) == -EPERM);
+	}
+	puts("Ready-window IPC gate preserves the private request and consumes failures without retry");
+#endif
 	return 0;
 }

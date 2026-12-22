@@ -730,6 +730,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 2eb77382e8e0 448e073bf6a7 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 448e073bf6a7 32aab3b25e5d -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-fallback.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 32aab3b25e5d 641f6a1f2ccf -- drivers/trusty | cmp - patches/shiba-storage-command.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 641f6a1f2ccf 2de9c77f2b05 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-ready.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 2de9c77f2b05 93d1c7524721 -- drivers/trusty drivers/ufs/core include/ufs | cmp - patches/shiba-storage-generate.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -3058,6 +3059,63 @@ unchanged slot flags and no boot-component writes. Kernel, service and
 USB error checks passed, and a 1 MiB USB round trip matched. The trial
 summary remained unchanged after unlock. UART capture ended with zero
 transmitted bytes and no errors.
+
+#### One generation request during storage readiness
+
+The temporary `storage-generate-1` profile uses `storageGenerateKernel`,
+the packer's `--storage-generate` option, marker
+`shiba.storage_generate=1` and trigger `ready-generate`. It inherits
+the preceding read limits, missing-file responses, ready acknowledgement
+and twenty-second window. It still closes at the first subsequent storage
+request without answering it.
+
+While that connection is ready, the kernel admits the existing disposable
+client's exact GenerateKey packet once per boot. The claim is consumed
+before allocating a shared TX buffer, including on allocation or queue
+failure. A different packet, repeat, request before readiness or request
+after closure is rejected. Hardware-info queries remain available. This
+profile does not enable the older Begin/Finish filter or log observers.
+The summary adds `keymint=0|1`, which records admission of the one attempt,
+not successful key creation or even successful queueing.
+
+Run the native client's `--generate-only` mode during the reported ready
+window. It validates the returned authorizations and discards any opaque
+blob in RAM. It takes no file argument, saves no envelope and performs
+no encryption, decryption or disk enrollment. Record its status and the
+next storage-request category, then query hardware info again. An error
+or timeout is a measurement, not evidence of a usable key.
+
+Host checks exercise the actual admission predicate in every channel
+phase, packet truncations and mutations, repeats, allocation and queue
+failures, and the private-copy boundary. The storage fixture retains all
+124 scenarios under undefined-behavior and address sanitizers. The client
+fixture requires generation-only to emit one packet and no follow-up on
+both successful and failed synthetic replies.
+
+The first physical trial admitted the fixed GenerateKey request and
+then reported
+`read-pair replies=11 pairs=4 distinct=4 repeats=0 file=none open=none msgflags=0 missing=2 command=none bytes=0 flags=0 ready=1 keymint=1`.
+Trusty requested another canonical two-block read after the ready
+acknowledgement. The proxy closed without servicing it. The eleven
+replies remained the startup reads, two missing-file responses and
+ready acknowledgement; the new read received no reply.
+
+The client waited twelve seconds for GenerateKey and timed out without
+receiving a key. Hardware info had returned TEE version 3 before the
+trial, but was unavailable afterward. A further query after SSH disk
+unlock failed at connection with `Connection timed out`. The recorded
+category does not identify a logical file or prove which internal
+KeyMint dependency was waiting. It gives the next bounded control:
+answer one such read after generation admission and observe what follows.
+No RPMB data write, backing-file operation or disk enrollment was enabled.
+
+SSH passphrase unlock reached the installed generation on the same boot.
+Two fresh readbacks matched all 36 opening ranges, with unchanged slot
+flags and no boot-component writes. Kernel, service and USB error checks
+passed, as did a 1 MiB USB round trip. The request summary stayed unchanged
+after unlock. UART capture ended with zero transmitted bytes and no errors.
+The phone remained in unlocked NixOS; KeyMint had not recovered in the
+post-unlock retry, so the next generation trial requires a fresh boot.
 
 #### Trusty log counters
 

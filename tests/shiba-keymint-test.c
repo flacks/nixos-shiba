@@ -12,6 +12,7 @@
 #ifdef FILTER_TEST
 typedef uint8_t u8;
 #include "shiba-keymint-test.h"
+#include "shiba-keymint-generate.h"
 static struct shiba_km_test filter;
 #endif
 
@@ -93,17 +94,22 @@ static void inspect(struct envelope *e)
 	struct packet m, result;
 	assert(generate_request(&m));
 	for (size_t n = 0; n < m.n; n++) {
+		assert(!shiba_generate_matches(m.data, n));
 		assert(!km_test_allow(&filter, m.data, n));
 		m.data[n] ^= 1;
+		assert(!shiba_generate_matches(m.data, m.n));
 		assert(!km_test_allow(&filter, m.data, m.n));
 		m.data[n] ^= 1;
 	}
 	assert(km_test_allow(&filter, m.data, m.n));
+	assert(shiba_generate_matches(m.data, m.n));
+	assert(!shiba_generate_matches(m.data, m.n + 1));
 	size_t sizes[] = { MIN_BLOB, 255, 256, MAX_BLOB };
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
 		e->size = sizes[i];
 		for (int enc = 0; enc < 2; enc++) {
 			assert(begin_request(&m, e, enc));
+			assert(!shiba_generate_matches(m.data, m.n));
 			assert(m.n <= KM_TEST_MAX && km_test_allow(&filter, m.data, m.n));
 			for (size_t n = 0; n < m.n; n++)
 				assert(!km_test_allow(&filter, m.data, n));
@@ -112,6 +118,7 @@ static void inspect(struct envelope *e)
 			*id ^= 1;
 			assert(!km_test_allow(&filter, m.data, m.n));
 			assert(finish_request(&m, e, enc, -400));
+			assert(!shiba_generate_matches(m.data, m.n));
 			assert(!km_test_allow(&filter, m.data, m.n));
 			begin_reply(&result, e, enc, -400);
 			km_test_reply(&filter, result.data, result.n);
@@ -135,14 +142,13 @@ static void inspect(struct envelope *e)
 static void failed_generation(const byte *data, size_t len)
 {
 	int pair[2];
-	struct envelope e = { 0 };
 	struct packet expected;
 	byte request[256];
 
 	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
 	if (data)
 		assert(write(pair[1], data, len) == (ssize_t)len);
-	assert(!create(pair[0], &e));
+	assert(!generate_discard(pair[0]));
 	assert(generate_request(&expected));
 	assert(read(pair[1], request, sizeof(request)) == (ssize_t)expected.n);
 	assert(!memcmp(request, expected.data, expected.n));
@@ -158,6 +164,20 @@ int main(void)
 		.nonce = { 1, 2, 3 }, .ciphertext = { 4, 5, 6 } };
 	struct envelope e = { 0 };
 	struct packet m;
+	/* Generation-only sends exactly one request and returns no envelope. */
+	int generation_pair[2];
+	byte generation_bytes[4096];
+	struct packet generation_request;
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, generation_pair));
+	creation(&m, &sample);
+	assert(write(generation_pair[1], m.data, m.n) == (ssize_t)m.n);
+	assert(generate_discard(generation_pair[0]));
+	assert(generate_request(&generation_request));
+	assert(recv(generation_pair[1], generation_bytes, sizeof(generation_bytes), 0) == (ssize_t)generation_request.n);
+	assert(!memcmp(generation_bytes, generation_request.data, generation_request.n));
+	assert(recv(generation_pair[1], generation_bytes, sizeof(generation_bytes), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+	close(generation_pair[0]);
+	close(generation_pair[1]);
 	static const byte unavailable[] = { 0, 0x82, 0x38, 0x54, 0x80 };
 	failed_generation(NULL, 0);
 	failed_generation(unavailable, sizeof(unavailable));

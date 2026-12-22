@@ -15,7 +15,10 @@ static int tipc_chan_queue_msg(struct tipc_chan *, struct tipc_msg_buf *);
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #define CONFIG_SHIBA_STORAGE_FIRST_TEST 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#ifdef CONFIG_SHIBA_STORAGE_READY_TEST
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+enum { reply_limit = 12 };
+static const char trigger[] = "ready-generate\n", wrong_trigger[] = "ready-once\n";
+#elif defined(CONFIG_SHIBA_STORAGE_READY_TEST)
 enum { reply_limit = 12 };
 static const char trigger[] = "ready-once\n", wrong_trigger[] = "missing-both\n";
 #elif defined(CONFIG_SHIBA_STORAGE_FALLBACK_TEST)
@@ -349,6 +352,13 @@ static int wait_for_completion_timeout(int *event, long timeout)
 		assert(timeout == FIRST_READY_TIMEOUT);
 		assert(shiba_storage_ready_show(NULL, NULL, phase) > 0);
 		assert(!strcmp(phase, first.phase == FIRST_DONE ? "closed\n" : "ready\n"));
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+		bool live = first.phase == FIRST_FOLLOWUP;
+		assert(shiba_storage_generate_claim(shiba_generate_request,
+			       sizeof(shiba_generate_request) - 1) == live);
+		assert(!shiba_storage_generate_claim(shiba_generate_request,
+			        sizeof(shiba_generate_request) - 1));
+#endif
 	} else
 #endif
 		assert(timeout == REPLY_TIMEOUT);
@@ -887,6 +897,12 @@ static void check_first_trigger(const void *msg)
 			size_t ready_pos = strlen(summary) - 1;
 			snprintf(summary + ready_pos, sizeof(summary) - ready_pos, " ready=%u\n", ready);
 #endif
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+			size_t generation_pos = strlen(summary) - 1;
+			unsigned claimed = trials[i].fault == F_READY_IDLE || trials[i].fault == F_READY_LATE;
+			snprintf(summary + generation_pos, sizeof(summary) - generation_pos,
+				 " keymint=%u\n", claimed);
+#endif
 			result = summary;
 		}
 #endif
@@ -963,6 +979,31 @@ static void check_first_trigger(const void *msg)
 
 static void check_first_channel(void)
 {
+#ifdef CONFIG_SHIBA_STORAGE_GENERATE_TEST
+	u8 altered[sizeof(shiba_generate_request)];
+	/* Every non-ready phase, wrong packet and repeat must leave this closed. */
+	for (int phase = FIRST_IDLE; phase <= FIRST_DONE; phase++) {
+		first = (typeof(first)){ .phase = phase };
+		assert(!shiba_storage_generate_claim(shiba_generate_request, sizeof(shiba_generate_request) - 1));
+		first.ready_sent = true;
+		assert(shiba_storage_generate_claim(shiba_generate_request, sizeof(shiba_generate_request) - 1) ==
+		       (phase == FIRST_FOLLOWUP));
+		assert(!shiba_storage_generate_claim(shiba_generate_request, sizeof(shiba_generate_request) - 1));
+	}
+	first = (typeof(first)){ .phase = FIRST_FOLLOWUP, .ready_sent = true };
+	memcpy(altered, shiba_generate_request, sizeof(altered));
+	for (size_t n = 0; n < sizeof(altered) - 1; n++) {
+		assert(!shiba_storage_generate_claim(altered, n));
+		altered[n] ^= 1;
+		assert(!shiba_storage_generate_claim(altered, sizeof(altered) - 1));
+		altered[n] ^= 1;
+	}
+	assert(!shiba_storage_generate_claim(altered, sizeof(altered)));
+	assert(!first.generate_claimed);
+	assert(shiba_storage_generate_claim(altered, sizeof(altered) - 1));
+	assert(!shiba_storage_generate_claim(altered, sizeof(altered) - 1));
+	first = (typeof(first)){};
+#endif
 	u8 msg[552] = { [0] = 16, [4] = 7, [12] = 40, [13] = 2, [29] = 2, [33] = 2,
 			[524] = 5, [545] = 4, [547] = 1, [551] = RPMB_READ_DATA };
 	struct shiba_storage_reply packet;
