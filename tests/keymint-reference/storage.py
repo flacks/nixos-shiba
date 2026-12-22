@@ -254,6 +254,7 @@ if __name__ == "__main__":
         reader = rpmb_reader.build(tmp, args.kernel) if args.kernel else []
         if args.kernel:
             run(tmp, "open-probe.c", "-I", tmp / "reader", "-I", args.kernel / "drivers/trusty")
+            run(tmp, "command-probe.c", "-I", tmp / "reader", "-I", args.kernel / "drivers/trusty")
         if models:
             shutil.copy(exe, models / "shiba-storage-proxy-test")
             shutil.copy(here / "simulator.py", models)

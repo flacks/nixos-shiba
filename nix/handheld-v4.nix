@@ -55,6 +55,7 @@ kernel.overrideAttrs (old: {
     ++ (if opened then [ ../patches/shiba-storage-open.patch ] else [ ])
     ++ (if missing then [ ../patches/shiba-storage-missing.patch ] else [ ])
     ++ (if storageFallback then [ ../patches/shiba-storage-fallback.patch ] else [ ])
+    ++ (if storageFallback then [ ../patches/shiba-storage-command.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch

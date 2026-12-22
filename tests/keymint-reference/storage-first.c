@@ -95,16 +95,18 @@ enum first_fault {
 	F_FALLBACK_FLAGS, F_FALLBACK_WRITE, F_FALLBACK_BAD, F_FALLBACK_PEER,
 	F_FALLBACK_TIMEOUT, F_FALLBACK_LATE, F_FALLBACK_DROP, F_FALLBACK_DUP,
 	F_FALLBACK_ALLOC, F_FALLBACK_SHORT_TX, F_FALLBACK_TX_FAIL,
+	F_COMMAND_READY, F_COMMAND_TRANSACTION, F_COMMAND_WRITE, F_COMMAND_UNKNOWN,
+	F_COMMAND_FLAGS, F_COMMAND_BAD_SIZE, F_COMMAND_RESPONSE, F_COMMAND_SHORT,
 };
 
 static bool missing_case(enum first_fault fault)
 {
-	return fault >= F_MISSING_OK && fault <= F_FALLBACK_TX_FAIL;
+	return fault >= F_MISSING_OK && fault <= F_COMMAND_SHORT;
 }
 
 static bool fallback_case(enum first_fault fault)
 {
-	return fault >= F_FALLBACK_OK && fault <= F_FALLBACK_TX_FAIL;
+	return fault >= F_FALLBACK_OK && fault <= F_COMMAND_SHORT;
 }
 
 static unsigned missing_limit(enum first_fault fault)
@@ -280,6 +282,22 @@ static void deliver(bool next)
 		mb.wpos = sizeof(*hdr) + hdr->len;
 		if (ipc.fault == F_MISSING_PEER || (ipc.absent == 1 && ipc.fault == F_FALLBACK_PEER))
 			hdr->src = ipc.chan.remote + 1;
+	}
+	if (ipc.absent == 2 && ipc.fault >= F_COMMAND_READY && ipc.fault <= F_COMMAND_SHORT) {
+		unsigned cmd = ipc.fault == F_COMMAND_TRANSACTION ? 18 :
+			ipc.fault == F_COMMAND_WRITE ? 10 : ipc.fault == F_COMMAND_UNKNOWN ? 28 :
+			ipc.fault == F_COMMAND_RESPONSE ? 31 : 30;
+
+		memset(hdr->data, 0, sizeof(first.request));
+		hdr->len = ipc.fault == F_COMMAND_WRITE ? 41 : ipc.fault == F_COMMAND_SHORT ? 23 : 24;
+		hdr->data[0] = cmd;
+		hdr->data[4] = 99;
+		hdr->data[12] = hdr->len + (ipc.fault == F_COMMAND_BAD_SIZE);
+		if (ipc.fault == F_COMMAND_FLAGS)
+			hdr->data[11] = 0x80;
+		if (hdr->len > 24)
+			memset(hdr->data + 24, 0x6b, hdr->len - 24);
+		mb.wpos = sizeof(*hdr) + hdr->len;
 	}
 	if (ipc.fault == F_WRITE)
 		hdr->data[551] = RPMB_WRITE_DATA;
@@ -615,6 +633,14 @@ static void check_first_trigger(const void *msg)
 		{ F_FALLBACK_ALLOC, "missing-channel-error\n", 8, 9 },
 		{ F_FALLBACK_SHORT_TX, "missing-channel-error\n", 8, 9 },
 		{ F_FALLBACK_TX_FAIL, "missing-error\n", 8, 9 },
+		{ F_COMMAND_READY, "other\n", 8, 10 },
+		{ F_COMMAND_TRANSACTION, "other\n", 8, 10 },
+		{ F_COMMAND_WRITE, "other\n", 8, 10 },
+		{ F_COMMAND_UNKNOWN, "other\n", 8, 10 },
+		{ F_COMMAND_FLAGS, "other\n", 8, 10 },
+		{ F_COMMAND_BAD_SIZE, "missing-channel-error\n", 8, 10 },
+		{ F_COMMAND_RESPONSE, "missing-channel-error\n", 8, 10 },
+		{ F_COMMAND_SHORT, "missing-channel-error\n", 8, 10 },
 #endif
 #endif
 #endif
@@ -766,6 +792,22 @@ static void check_first_trigger(const void *msg)
 #ifdef CONFIG_SHIBA_STORAGE_MISSING_TEST
 			size_t suffix = strlen(summary) - 1;
 			snprintf(summary + suffix, sizeof(summary) - suffix, " missing=%u\n", missing);
+#endif
+#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
+			const char *command = "none";
+			unsigned bytes = 0, flags = 0;
+
+			switch (trials[i].fault) {
+			case F_COMMAND_READY: command = "ready-for-clients"; bytes = 24; break;
+			case F_COMMAND_TRANSACTION: command = "end-transaction"; bytes = 24; break;
+			case F_COMMAND_WRITE: command = "file-write"; bytes = 41; break;
+			case F_COMMAND_UNKNOWN: command = "other"; bytes = 24; break;
+			case F_COMMAND_FLAGS: command = "ready-for-clients"; bytes = 24; flags = 128; break;
+			default: break;
+			}
+			size_t command_pos = strlen(summary) - 1;
+			snprintf(summary + command_pos, sizeof(summary) - command_pos,
+				 " command=%s bytes=%u flags=%u\n", command, bytes, flags);
 #endif
 			result = summary;
 		}

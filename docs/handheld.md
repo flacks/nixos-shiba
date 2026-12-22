@@ -728,6 +728,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 72aafb2a7a46 5e3d0f317745 --
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 5e3d0f317745 2eb77382e8e0 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-open.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 2eb77382e8e0 448e073bf6a7 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-missing.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 448e073bf6a7 32aab3b25e5d -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-fallback.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 32aab3b25e5d 641f6a1f2ccf -- drivers/trusty | cmp - patches/shiba-storage-command.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2923,7 +2924,7 @@ responses, while the other counts describe only the reads. No host
 file is opened or created, and no RPMB data write, key generation or
 disk enrollment is enabled.
 
-The host fixture checks 104 channel outcomes, including early and
+The host fixture checks 112 channel outcomes, including early and
 capped sequences, repeated primary and alternate names, changed open
 flags, a following write request, peer mismatch, buffer allocation
 failure, short buffers, queue errors, duplicate messages, timeout and
@@ -2946,8 +2947,53 @@ boot. Two fresh captures matched all 36 opening ranges, with unchanged
 slot flags and no boot-component writes. Kernel, service and USB error
 checks passed, as did a 1 MiB USB round trip. The request summary was
 unchanged after unlock. UART capture ended with zero transmitted bytes
-and no errors. The next diagnostic needs a protocol-command category
-for the unrecognized request, without retaining its payload.
+and no errors. That trial did not retain the unrecognized command;
+the following metadata extension addresses that limit.
+
+The same `storage-fallback-1` profile now adds three fields when
+classifying a request outside the existing file-open/RPMB categories:
+
+| Field | Meaning |
+| --- | --- |
+| `command` | A fixed name from the pinned AOSP command enum, `other` for an unknown command, or `none` if no such request was classified. Invalid envelopes become `invalid`. |
+| `bytes` | Validated message length including the 24-byte header, at most 65,535. Zero when absent or invalid. |
+| `flags` | Known protocol flag bits, 0–127. Value 128 means unknown bits were present; those bits are discarded. |
+
+This is header metadata, not validation of a command's payload. It
+retains no operation ID, file handle, unknown command number or body
+bytes. It does not add a reply or UFS operation. The trigger, marker,
+configuration and two-error-response limit are unchanged; verify the
+exact new image and running kernel notes when collecting this report.
+
+The host metadata test uses all 14 command constants from the pinned
+AOSP header. It checks unknown commands and flags, short prefixes,
+incorrect lengths, response messages, error/reserved fields and
+the 16-bit length boundary under address and undefined-behavior
+sanitizers. Buffer-reuse checks ensure the saved label does not point
+into an incoming message. Channel tests confirm that ready, transaction,
+write and unknown commands after both missing-file replies remain
+observation only, including malformed follow-ups.
+
+The first metadata-enabled physical trial reported
+`other replies=10 pairs=4 distinct=4 repeats=0 file=none open=none msgflags=0 missing=2 command=ready-for-clients bytes=24 flags=0`.
+The ten replies were the previous eight read/counter responses and
+two missing-file responses. The following request was
+`STORAGE_READY_FOR_CLIENTS`, whose protocol definition indicates that
+the storage client ports have been created. It contained only the
+24-byte header and no message flags. The trial did not acknowledge
+the notification or retain a payload.
+
+KeyMint hardware info returned TEE version 3 before and after on the
+same locked boot. This identifies the storage-ready stage; it does
+not yet establish a usable long-lived proxy, successful key generation
+or automatic disk unlock.
+
+SSH passphrase unlock reached the installed system on that same boot.
+Both fresh readbacks matched all 36 opening ranges, with unchanged
+slot flags and no boot-component writes. No kernel faults, failed
+units or USB controller errors were found; a 1 MiB USB round trip
+matched. The complete command report stayed unchanged after unlock.
+UART capture ended with zero transmitted bytes and no errors.
 
 #### Trusty log counters
 

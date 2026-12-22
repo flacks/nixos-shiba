@@ -1,0 +1,79 @@
+diff --git a/drivers/trusty/shiba-storage-command.h b/drivers/trusty/shiba-storage-command.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..279b85b1ce7a9461f77c4f9583d80db1a270db01
+--- /dev/null
++++ b/drivers/trusty/shiba-storage-command.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _SHIBA_STORAGE_COMMAND_H
++#define _SHIBA_STORAGE_COMMAND_H
++
++#include "shiba-storage-message.h"
++
++struct shiba_command_info {
++	const char *name;
++	unsigned int bytes;
++	unsigned int flags;
++};
++
++/* Name a protocol command, not its payload. Unknown bits/commands stay opaque. */
++static inline void shiba_command_decode(const u8 *msg, size_t len,
++					struct shiba_command_info *info)
++{
++	static const char *const names[] = {
++		[1] = "file-delete", [2] = "file-open", [3] = "file-close",
++		[4] = "file-read", [5] = "file-write", [6] = "file-get-size",
++		[7] = "file-set-size", [8] = "rpmb", [9] = "end-transaction",
++		[10] = "file-move", [11] = "file-list", [12] = "file-get-max-size",
++		[13] = "checkpointing-state", [15] = "ready-for-clients",
++	};
++	u32 command, flags;
++
++	*info = (struct shiba_command_info){ .name = "invalid" };
++	if (len < SHIBA_STORAGE_HEADER || len > U16_MAX ||
++	    get_unaligned_le32(msg + 12) != len ||
++	    get_unaligned_le32(msg + 16) || get_unaligned_le32(msg + 20))
++		return;
++	command = get_unaligned_le32(msg);
++	if (command & 1)
++		return;
++	command >>= 1;
++	info->name = command < sizeof(names) / sizeof(names[0]) && names[command] ?
++		names[command] : "other";
++	info->bytes = len;
++	flags = get_unaligned_le32(msg + 8);
++	info->flags = flags & ~0x7fu ? 128 : flags;
++}
++#endif
+diff --git a/drivers/trusty/shiba-storage-first.h b/drivers/trusty/shiba-storage-first.h
+index 307aac41c915ebeb0838e1d19863e19313c214a0..9ed8a0087d48a6fa7fa753bb06c57926c88857a1 100644
+--- a/drivers/trusty/shiba-storage-first.h
++++ b/drivers/trusty/shiba-storage-first.h
+@@ -6,2 +6,5 @@
+ #endif
++#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
++#include "shiba-storage-command.h"
++#endif
+ 
+@@ -29,2 +32,3 @@ static struct {
+ 	bool fallback_seen, fallback_sent;
++	struct shiba_command_info command;
+ #endif
+@@ -68,2 +72,6 @@ static void first_followup(const u8 *msg, size_t len)
+ 	first.next = shiba_storage_decode(msg, len, NULL);
++#ifdef CONFIG_SHIBA_STORAGE_FALLBACK_TEST
++	if (first.next == SHIBA_OTHER_CMD)
++		shiba_command_decode(msg, len, &first.command);
++#endif
+ #ifdef CONFIG_SHIBA_STORAGE_OPEN_TEST
+@@ -476,3 +484,3 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 	snprintf(result, sizeof(result),
+-		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u",
++		 "%s replies=%u pairs=%u distinct=%u repeats=%u file=%s open=%s msgflags=%u missing=%u command=%s bytes=%u flags=%u",
+ 		 status, first.queued + first.missing_sent + first.fallback_sent,
+@@ -480,3 +488,4 @@ const char *shiba_storage_trial(struct shiba_ufs_rpmb *ctx)
+ 		 first.open.mode ?: "none", first.open.message_flags,
+-		 first.missing_sent + first.fallback_sent);
++		 first.missing_sent + first.fallback_sent,
++		 first.command.name ?: "none", first.command.bytes, first.command.flags);
+ #elif defined(CONFIG_SHIBA_STORAGE_MISSING_TEST)
