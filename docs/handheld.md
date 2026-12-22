@@ -722,6 +722,7 @@ git -C "$LINUX_SHIBA" diff --full-index --unified=1 01bdeeb1eede 9409ea8672e6 --
 } | cmp - patches/shiba-storage-first.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 68add466f3b2 11a671e063c2 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-counter.patch
 git -C "$LINUX_SHIBA" diff --full-index --unified=1 11a671e063c2 b527d595c090 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-third.patch
+git -C "$LINUX_SHIBA" diff --full-index --unified=1 b527d595c090 7ba1fd5a9e27 -- drivers/trusty drivers/ufs/core | cmp - patches/shiba-storage-last.patch
 git -C "$LINUX_SHIBA" diff --full-index d669020f1945 a036e3f83630 -- drivers/trusty | cmp - patches/shiba-keymint-log.patch
 git -C "$LINUX_SHIBA" diff --full-index a036e3f83630 fb6bdcdd3393 -- drivers/trusty include/linux/trusty | cmp - patches/shiba-keymint-ipc.patch
 git -C "$LINUX_SHIBA" diff --full-index fb6bdcdd3393 99ebe5f34df7 -- drivers/trusty | cmp - patches/shiba-keymint-ring.patch
@@ -2547,6 +2548,67 @@ the slot flags were unchanged. The boot write checks passed. There
 were no kernel faults, failed units or USB controller errors, and
 a 1 MiB USB round trip matched. The trigger still reported
 `read-last` after unlock.
+
+#### Fourth storage reply
+
+The temporary `storage-last-1` profile completes the three exchanges
+above, then answers only a single-block read at the final address.
+It classifies the fifth message without replying. The kernel requires
+`CONFIG_SHIBA_STORAGE_LAST_TEST` and the distinct `read-last` trigger.
+The previous profiles retain their one-, two- and three-reply limits.
+
+```sh
+last=$(nix build --no-link --print-out-paths --impure --expr "$profile.storageLastKernel")
+auto_initrd=$(nix build --no-link --print-out-paths --impure --expr "$profile.autoReconnectRamdisk")
+image="$HOME/shiba-private/storage-last-1.img"
+python3 -B tests/handheld-image.py --storage-last "$last" "$auto_initrd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --storage-last --kernel "$last" --ramdisk "$auto_initrd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" --output "$image"
+```
+
+Use `--trial storage-last-1` for the UART check. The diagnostic marker
+is `shiba.storage_last=1`. Verify the running kernel, stage 1 SSH key
+and closed encrypted root before issuing the command.
+
+```sh
+set -eu
+test ! -e /dev/mapper/mobile-root
+set -- /sys/bus/platform/devices/*/shiba_storage_first
+test "$#" = 1
+test "$(cat "$1")" = idle
+printf 'read-last\n' > "$1"
+cat "$1"
+```
+
+Only Trusty receives the four replies. Userspace receives a request
+category or error. The channel and read claim close before the call
+returns, and another trigger on the same boot is rejected. This profile
+does not enable RPMB data writes, key generation or disk enrollment.
+
+The host fixture checks 45 trigger outcomes for this profile and 18
+channel cases for each of the four limits. It verifies the fourth
+response's synthetic nonce, operation ID, final address and payload.
+Wrong categories, peers, duplicates, short replies, submission failures
+and timeout races stop the exchange. Fifth requests receive no reply,
+including valid reads and counter queries.
+
+The first physical trial reported `read-pair` while the encrypted root
+was closed. All four exchanges completed, including the final-block
+read. Linux classified the fifth message as a two-block read and
+disconnected without issuing that read. A synthetic fifth-pair case
+also checks that the UFS and reply counts remain four.
+
+KeyMint hardware info returned TEE version 3 before and after the
+exchange. Trusty advanced past the final-address probe. This does not
+establish a completed storage mount or working key generation.
+
+SSH passphrase unlock reached the installed NixOS generation on the
+same boot. Both fresh readbacks matched all 36 opening ranges, and
+the slot flags stayed unchanged. Boot write checks passed. There
+were no kernel faults, failed units or USB controller errors, and
+a 1 MiB USB round trip matched. The trigger still reported
+`read-pair` after unlock. UART recording ended with no transmitted
+bytes or errors.
 
 #### Trusty log counters
 
