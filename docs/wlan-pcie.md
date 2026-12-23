@@ -1152,9 +1152,20 @@ the stock link teardown.
 After the final write, the driver waits 50–100 µs and checks PMU
 `0x3ec8` before accessing the PHY again. A read error or a value other
 than the measured active word `0x01` triggers a second PMU read after
-1–1.5 ms. Two failures stop further controller and PHY access. The
-driver leaves the external PLL alone, restores isolation and releases
-PERST. A successful trial requires the power controls, input and source
+1–1.5 ms. If the second read also fails or differs from `0x01`,
+the driver stops controller and PHY access. It leaves the external
+PLL alone, restores isolation and releases PERST.
+
+The shutdown-only test permits one diagnostic read of UDBG `0xc700`
+in this path. Both PMU reads must have succeeded with exactly `0xc1`,
+the value [observed during stock probe](#stock-pmu-results). Earlier
+steps must have succeeded. The driver checks that PERST is still an
+output low and WL_REG_ON an input low before reading the gate. It
+reports the word and returns `-EHOSTDOWN` even if the value looks
+valid. It never retries that read, polls lock status, or writes the
+gate in this path. The calibration action skips this diagnostic.
+
+A successful shutdown requires the power controls, input and source
 to match the expected shutdown values, the external PLL to stop and the
 level word, isolation and pins to return to their original settings.
 Reboot before the next trial.
@@ -1187,7 +1198,11 @@ passed 210 simulated register read errors and 34 PMU errors.
 Calibration passed 221 and 39 respectively. Targeted cases cover
 missing resources, stalled status bits, loss of PLL lock, dropped
 writes to the pending control, an input change after power-down and
-loss of access after shutdown. The last case forbids further MMIO.
+loss of access after shutdown. The model checks the single UDBG read
+at stable `0xc1`, including an all-ones result. It forbids the read
+on changed pin levels, failed or mismatched PMU reads, stable `0x4c1`
+and in the calibration action. It also rejects every other device
+access after loss of PHY access apart from PMU and pin cleanup.
 
 ### NixOS shutdown results
 
@@ -1239,6 +1254,35 @@ slot flags and encrypted header digest, and passed a 1 MiB USB echo.
 Each return boot matched the original pin, clock and controller
 readings. Those readings cannot verify the state of the external PLL
 before the restart.
+
+### External PLL gate after power-down
+
+A fourth shutdown-only USB boot added the guarded gate read. The
+kernel and UART agreed on all seven diagnostic lines, including
+these three in order.
+
+```text
+PMA shutdown UDBG c700=00010141
+PMA shutdown PMU=000000c1/000000c1 errors=0/0
+PMA pll=0 cdr=0 offset=0 calibration=0 shutdown=-112
+```
+
+Both PMU reads preceded the gate read. The driver logged the PMU pair
+afterward. The external PLL request was still set at UDBG `0xc700`
+and the remaining bits matched the initial `0x10140`. The diagnostic
+returned `-EHOSTDOWN` as intended and restored isolation. It did not
+try to clear the request or read lock status. The request bit alone
+cannot establish whether the PLL was locked.
+
+PERST was output-low in six consecutive samples out of 62. The other
+56 matched the input baseline and WL_REG_ON stayed low. The controller
+remained unbound and the trial ran no calibration or link training.
+The host then booted the regular paired NixOS image over USB. Its five
+pin levels, 27 clock readings, three ELBI words and isolation state
+matched the pre-test report. Both boots unlocked automatically,
+matched all 36 boot ranges twice and passed a 1 MiB USB echo. Slot
+flags and the encrypted header digest were unchanged. The return
+boot provides no evidence of lock status before the restart.
 
 ## Stock PMU observer
 
@@ -1322,12 +1366,13 @@ NixOS has yet to verify that transition with bit 10 clear.
 
 ## Remaining work
 
-1. With the endpoint still in reset, test a read of UDBG `0xc700`
-   after analog power-down at a stable PMU value of `0xc1`. Keep
-   the full active-word check for PHY accesses. Determine how to
-   verify external PLL shutdown and restore the level clock without
-   assuming general access to UDBG or SOC. Confirm isolation and
-   the original pins before trying calibration.
+1. Model clearing only bit 0 of UDBG `0xc700` under reset after
+   the [guarded read](#external-pll-gate-after-power-down) returns
+   exactly `0x10141`. Check the request by reading the same word
+   again. Keep the full active-word check for PHY accesses. Verify
+   lock loss and level restoration separately before calibration.
+   The gate read provides no evidence for accessing UDBG `0xc734`
+   or writing the inherited level value to SOC `0x4000`.
 2. Establish the inherited settings for the next part of
    [link setup][after-config] while keeping PERST low. After calibration
    the stock driver writes `1` to [ELBI `0x1078`][dbi-exit] to disable
