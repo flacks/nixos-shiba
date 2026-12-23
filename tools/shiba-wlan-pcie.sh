@@ -30,6 +30,8 @@ check_snapshot() {
                 /^PMA settings .*ffffffff/b
                 /^PMA gating .*ffffffff/b
                 s/^DBI capability 0034=[4-9a-f][048c] samples=2$/cap/
+                /^DBI Gen3 0890=ffffffff /b
+                s/^DBI Gen3 0890=[0-9a-f]{8} samples=2 0034=40 checks=4$/eq/
                 s|^PMA gating c800=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} pairs=4$|gating|
                 s|^PMA settings c710=00000c00/00000c00/00000c00 1078=00000000/00000000/00000000 pairs=3$|baseline|
                 s|^PMA cycle c710=00000f00/00000c00 1078=00000000/00000000 input=07 source=33$|cycle|
@@ -60,6 +62,7 @@ check_snapshot() {
     case "$result" in
         "$isolated/clocks/isolated/perst/"|\
         "$isolated/cap/idle/perst/"|\
+        "$isolated/eq/idle/perst/"|\
         "$isolated/settings/gating/locks/clocks/cal-isolated/perst/"|\
         "$isolated/baseline/gating/locks/clocks/cal-isolated/perst/"|\
         "$isolated/baseline/cycle/locks/clocks/cal-isolated/perst/"|\

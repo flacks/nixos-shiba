@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all fifteen PHY test triggers in the test
+The image packer requires all sixteen PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -895,8 +895,9 @@ training disabled, link-down reset selection zero and soft reset
 `0x0f`. Both five-word samples must agree. The existing checks on
 controller ownership, active UFS, clocks and PHY isolation still
 apply. The [controller reset test](#controller-power-reset-under-perst),
-[PMA tests](#channel-1-phy-shutdown-and-calibration) and
-[DBI read](#root-port-capability-pointer) also check
+[PMA tests](#channel-1-phy-shutdown-and-calibration),
+[capability read](#root-port-capability-pointer) and
+[Gen3 read](#root-port-gen3-equalization) also check
 these five words. The normal ELBI reader and the other one-shot
 controls still read only the three original controls.
 The packer checks for the additional reader only in the
@@ -1826,14 +1827,14 @@ serve as a baseline for an unconfigured controller.
 The [stock DBI helper][dbi] rejects reads during isolation. With the
 link down it brackets local configuration reads with clock and RX
 electrical idle callbacks. The [Zuma electrical idle callback][rx-idle]
-in this revision is empty. The NixOS test below covers only one
-register at a single clock setting.
+in this revision is empty. The NixOS tests below cover two local
+registers at a single clock setting.
 
 The Linux DesignWare header names offset `0x890` as `GEN3_RELATED_OFF`.
 The [stock write][dbi-write] of `0x12000` sets bits 16 and 13
 (`GEN3_EQ_DISABLE` and `RXEQ_RGRDLESS_RXTS` in that header) and
-clears every other bit in the written word. Check the inherited
-value before considering that write.
+clears every other bit in the written word. Compare the complete
+word before deciding which fields to change.
 
 ## Root port capability pointer
 
@@ -1895,21 +1896,93 @@ and two readbacks of all 36 boot ranges. The slot flags and encrypted
 header matched the baseline. The regular paired image booted with the
 temporary DBI and PHY controls absent.
 
+## Root port Gen3 equalization
+
+Start a fresh [temporary PHY boot](#one-channel-1-isolation-cycle)
+and perform the same [read-only](#read-only-check) and
+[controller setup](#inherited-controller-setup) checks. The Gen3
+action includes its own capability checks and consumes the single
+PERST attempt. Do not run the standalone capability action first.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-dbi-eq'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shiba-wlan-setup'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The driver reserves the same DBI window and requests two four-byte
+mappings at `0x13400034` and `0x13400890` before lifting isolation.
+With PERST asserted, WL_REG_ON low and the external PLL gated, each
+sample reads `0x34`, `0x890` and `0x34` in that order. Each DBI
+access requires both low pins and PMU `0x01`. The first pointer must
+match the [measured value](#pixel-8-capability-result) of `0x40`.
+All four capability words must agree, including their upper bytes.
+
+The driver checks idle clocks before each sample and after both.
+An all-ones Gen3 word or any change between the two readings fails
+the test. Zero is a valid observation. The driver restores isolation
+before reporting success. Require the Gen3 record between the initial
+snapshot and the idle clock report, then the PERST completion.
+The host model checks the exact access order, three stable Gen3
+values and 60 failure cases, including faults on each guard read.
+
+### Pixel 8 Gen3 result
+
+Both reads returned `0x00002001` before controller reset or PHY
+calibration. The four capability checks agreed. The UART and
+kernel log recorded the same sequence.
+
+```text
+channel 1 resources verified, PHY isolation enabled
+DBI Gen3 0890=00002001 samples=2 0034=40 checks=4
+PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007
+PERST input-low, output-low, input-low verified
+```
+
+The [stock driver][dbi-write] requests `0x00012000` later, after
+calibration and before releasing PERST. Its requested word differs
+from this early reading by `0x00010001`. The field names below follow
+`GEN3_RELATED_OFF` in `drivers/pci/controller/dwc/pcie-designware.h`.
+
+| Bit | Field | Early NixOS read | Stock write request |
+| --- | --- | --- | --- |
+| 16 | `GEN3_EQ_DISABLE` | 0 | 1 |
+| 13 | `RXEQ_RGRDLESS_RXTS` | 1 | 1 |
+| 0 | `GEN3_ZRXDC_NONCOMPL` | 1 | 0 |
+
+Simply ORing the requested bits into the early value would give
+`0x00012001`. This trial made no DBI writes. It leaves open whether
+reset or calibration changes the starting word and which bits the
+controller will accept.
+
+Independent pin sampling recorded five consecutive PERST output-low
+samples and 57 input-low samples. WL_REG_ON stayed low. All eight
+follow-up sets of 27 clocks and five ELBI controls matched the
+baseline. PMU bit 10 stayed clear at the sampled checkpoints.
+
+Both USB boots passed automatic unlock, a 1 MiB echo and two
+readbacks of all 36 boot ranges. The slot flags and encrypted
+header matched the original boot. The regular paired image came
+back with the temporary PHY controls absent.
+
 ## Remaining work
 
-1. Use the [measured pointer](#pixel-8-capability-result) as a
-   control for paired reads of local DBI `0x890`. Keep the radio
-   disabled and PERST low. Do not follow the capability pointer or
-   access endpoint configuration space. Preserve the
-   [measured gating value](#power-gating-on-the-pixel-8).
+1. Repeat the [guarded Gen3 read](#root-port-gen3-equalization)
+   after calibration, first with the input open and PLL selected,
+   then with the input closed and TCXO selected before shutdown.
+   Keep the radio off, PERST asserted and PMU bit 10 clear. Compare
+   both results with the [early reading](#pixel-8-gen3-result)
+   before testing any DBI write.
 2. During [link setup][after-config] the driver then requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
    the isolation control at bit 0. The stock driver closes the PHY
    input again and requests a local [DBI write][dbi-write] of
-   `0x12000` at `0x890` before releasing PERST. The offset trace
-   did not verify the PMU or DBI changes. Establish how to restore
-   each change before attempting it.
+   `0x12000` at `0x890` before releasing PERST. The
+   [stock PMU trace](#stock-pmu-results) showed bit 10 set. The
+   DBI readback after the write is unknown. Establish how to
+   restore each change before attempting it.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1

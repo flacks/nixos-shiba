@@ -114,7 +114,9 @@ while the endpoint stays in reset. [Eight reads of UDBG `0xc800`](docs/wlan-pcie
 matched the stock target `0x421` with PMU bit 10 clear.
 Two [local PCIe configuration reads](docs/wlan-pcie.md#root-port-capability-pointer)
 returned the root port capability pointer `0x40` with the external
-PLL gated and the radio disabled.
+PLL gated and the radio disabled. The [Gen3 register](docs/wlan-pcie.md#pixel-8-gen3-result)
+read `0x2001` twice before calibration. Google's later `0x12000`
+write would set bit 16 and clear bit 0 from that starting value.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

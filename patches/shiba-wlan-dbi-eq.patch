@@ -1,0 +1,181 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 3982ac876d191010b5fbc44fd75fb3d155e9477c..623a1bde94e52c6bcd3580500dd9ff31c488a0cc 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -70,8 +70,9 @@ config SHIBA_WLAN_PHY_TEST
+ 	  Two more calibration tests cycle the L2 gating or L1 exit setting
+ 	  individually. A separate test samples the power gating register
+ 	  around reset and calibration without changing any of these settings.
+-	  The DBI test reads only the root port capability pointer with
+-	  the endpoint in reset and the external PLL gated.
++	  The DBI tests read the root port capability pointer alone or
++	  around reads of the Gen3 equalization register. Both keep the
++	  endpoint in reset and the external PLL gated.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 31042ace7cf721a3759e10eb09124d93f909ea38..29412e35f3a9a6f3b7240b1dc29ff6925e2b5742 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -141,6 +141,7 @@ static const struct file_operations shiba_wlan_l2_fops;
+ static const struct file_operations shiba_wlan_exit_fops;
+ static const struct file_operations shiba_wlan_gating_fops;
+ static const struct file_operations shiba_wlan_cap_fops;
++static const struct file_operations shiba_wlan_eq_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -198,6 +199,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_gating_fops);
+ 		debugfs_create_file("shiba-wlan-dbi-cap", 0200, NULL, NULL,
+ 				    &shiba_wlan_cap_fops);
++		debugfs_create_file("shiba-wlan-dbi-eq", 0200, NULL, NULL,
++				    &shiba_wlan_eq_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -450,6 +453,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_EXIT,
+ 	SHIBA_WLAN_GATING,
+ 	SHIBA_WLAN_DBI_CAP,
++	SHIBA_WLAN_DBI_EQ,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -471,6 +475,7 @@ enum shiba_wlan_action {
+ #define SHIBA_SOURCE_TCXO	0x07U
+ #define SHIBA_SOURCE_MID	0x03U
+ #define SHIBA_SOURCE_PLL	0x33U
++#define SHIBA_GEN3_RELATED_OFF	0x890
+ 
+ struct shiba_pll_sample {
+ 	u32 control;
+@@ -486,6 +491,7 @@ struct shiba_phy_io {
+ 	void __iomem *udbg;
+ 	void __iomem *gating;
+ 	void __iomem *dbi_cap;
++	void __iomem *dbi_eq;
+ 	void __iomem *phy;
+ 	struct regmap *map;
+ 	struct gpio_desc *perst;
+@@ -1231,6 +1237,26 @@ static int shiba_dbi_cap_read(const struct shiba_phy_io *regs, u32 *word)
+ 	return 0;
+ }
+ 
++/* Bracket the fixed Gen3 register with the known Shiba DBI response. */
++static int shiba_dbi_eq_read(const struct shiba_phy_io *regs, u32 cap, u32 *word)
++{
++	u32 after;
++	int ret;
++
++	if ((cap & 0xff) != 0x40)
++		return -EAGAIN;
++	ret = shiba_phy_active(regs);
++	if (ret)
++		return ret;
++	*word = readl(regs->dbi_eq);
++	if (*word == ~0U)
++		return -EIO;
++	ret = shiba_dbi_cap_read(regs, &after);
++	if (ret)
++		return ret;
++	return cap == after ? 0 : -EAGAIN;
++}
++
+ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_action action)
+ {
+ 	struct shiba_pll_sample first = {}, second = {}, running = {};
+@@ -1244,6 +1270,7 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	bool joint = action == SHIBA_WLAN_JOINT || input;
+ 	u32 gates[4];
+ 	u32 cap[2] = {};
++	u32 eq[2] = {};
+ 	u32 levels[3] = {};
+ 	const char *stage = "set";
+ 	unsigned int before, active = 0;
+@@ -1284,6 +1311,13 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 			else
+ 				ret = shiba_dbi_cap_read(regs, &cap[samples]);
+ 		}
++		if (!ret && regs->dbi_eq) {
++			stage = samples ? "second DBI Gen3" : "first DBI Gen3";
++			if (cap[samples] != cap[0])
++				ret = -EAGAIN;
++			else
++				ret = shiba_dbi_eq_read(regs, cap[0], &eq[samples]);
++		}
+ 		if (!ret && test_state) {
+ 			stage = samples ? "second PHY state" : "first PHY state";
+ 			if (!shiba_pll_idle(pll))
+@@ -1302,11 +1336,11 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 		ret = -EAGAIN;
+ 	}
+ 	if (!ret && regs->dbi_cap) {
+-		stage = "DBI capability recheck";
++		stage = "DBI recheck";
+ 		ret = shiba_phy_active(regs);
+ 		if (!ret)
+ 			ret = shiba_pll_read(regs->soc, regs->udbg, &running);
+-		if (!ret && (!shiba_pll_idle(&running) || cap[0] != cap[1]))
++		if (!ret && (!shiba_pll_idle(&running) || cap[0] != cap[1] || eq[0] != eq[1]))
+ 			ret = -EAGAIN;
+ 	}
+ 	if (!ret && test_state) {
+@@ -1342,7 +1376,9 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	ret = shiba_wlan_low(perst, GPIO_LINE_DIRECTION_OUT);
+ 	if (!ret)
+ 		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_IN);
+-	if (!ret && regs->dbi_cap)
++	if (!ret && regs->dbi_eq)
++		pr_info("DBI Gen3 0890=%08x samples=2 0034=40 checks=4\n", eq[0]);
++	else if (!ret && regs->dbi_cap)
+ 		pr_info("DBI capability 0034=%02x samples=2\n", cap[0] & 0xff);
+ 	if (!ret && regs->pcs)
+ 		pr_info("PMA settings c710=%08x/%08x/%08x 1078=%08x/%08x/%08x pairs=3\n",
+@@ -1421,7 +1457,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	struct resource *soc, *udbg, *phy = NULL, *ctrl = NULL;
+ 	struct resource *pcs = NULL, *dbi = NULL;
+ 	struct shiba_phy_io regs = { .perst = perst, .enable = enable };
+-	bool setup = shiba_reset_test(action) || action == SHIBA_WLAN_DBI_CAP;
++	bool dbi_test = action == SHIBA_WLAN_DBI_CAP || action == SHIBA_WLAN_DBI_EQ;
++	bool setup = shiba_reset_test(action) || dbi_test;
+ 	int ret;
+ 
+ 	/* Recheck the controller after the PERST settling interval. */
+@@ -1450,7 +1487,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 
+ 	if (setup && (elbi.device_type != 4 || elbi.slv_pend_sel_nak))
+ 		return -EBUSY;
+-	if (action == SHIBA_WLAN_DBI_CAP) {
++	if (dbi_test) {
+ 		dbi = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dbi");
+ 		if (!dbi || dbi->start != 0x13400000 || resource_size(dbi) != 0x381000)
+ 			return -ENODEV;
+@@ -1519,7 +1556,15 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 		if (!regs.dbi_cap)
+ 			goto unmap_pcs;
+ 	}
++	if (action == SHIBA_WLAN_DBI_EQ) {
++		regs.dbi_eq = ioremap(dbi->start + SHIBA_GEN3_RELATED_OFF, sizeof(u32));
++		if (!regs.dbi_eq)
++			goto unmap_cap;
++	}
+ 	ret = shiba_phy_observe(&regs, action);
++	if (regs.dbi_eq)
++		iounmap(regs.dbi_eq);
++unmap_cap:
+ 	if (regs.dbi_cap)
+ 		iounmap(regs.dbi_cap);
+ unmap_pcs:
+@@ -1829,4 +1874,10 @@ static int shiba_wlan_cap_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_DBI_CAP, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_cap_fops, NULL, shiba_wlan_cap_set, "%llu\n");
++
++static int shiba_wlan_eq_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_DBI_EQ, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_eq_fops, NULL, shiba_wlan_eq_set, "%llu\n");
+ #endif

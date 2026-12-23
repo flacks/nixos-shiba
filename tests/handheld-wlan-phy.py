@@ -25,6 +25,7 @@ assert 'debugfs_create_file("shiba-wlan-pma-l2", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-exit", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-gating", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-dbi-cap", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-dbi-eq", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
 fixed = [(int(o, 16), int(v, 16)) for o, v in re.findall(r"{ (0x\w+), (0x\w+) }", pma)]
@@ -83,9 +84,10 @@ static unsigned char window[8], status[0x104];
 static struct resource phy = {0x13160000, 0x3000};
 static unsigned char pma[0x1ca8], pcs[0x194];
 static bool pma_trial, cal_trial;
-static bool dbi_trial;
+static bool dbi_trial, eq_trial;
 static struct resource dbi_res = {0x13400000, 0x381000};
-static u32 dbi_word[2];
+static u32 dbi_word[4], eq_word[2];
+static unsigned eq_reads;
 static unsigned dbi_reads, dbi_waits, dbi_checks;
 static struct resource pcs_res = {0x13140000, 0x5000};
 static unsigned resets, programmed, down_writes, down_delays, settle, nak, nak_clears, state204;
@@ -154,7 +156,7 @@ enum fault {
     DOWN_PMU, DOWN_IO, DOWN_OTHER, DOWN_FIRST_IO, DOWN_SECOND_IO,
     DOWN_CHANGE, DOWN_RESET_HIGH, DOWN_RADIO_HIGH, DOWN_INVALID, DOWN_ALREADY_OFF,
     DOWN_CTRL_DRIFT, DOWN_NO_CLEAR, DOWN_BAD_READBACK, DOWN_READBACK_DRIFT, DOWN_END,
-    NO_DBI, DBI_BASE, DBI_SIZE, CLAIM_DBI, MAP_DBI, DBI_PMU, DBI_RESET, DBI_RADIO, DBI_CLOCK
+    NO_DBI, DBI_BASE, DBI_SIZE, CLAIM_DBI, MAP_DBI, MAP_EQ, DBI_PMU, DBI_RESET, DBI_RADIO, DBI_CLOCK
 };
 static enum fault fault;
 static enum fault cal_fault;
@@ -327,13 +329,17 @@ static void release_mem_region(unsigned base, unsigned len)
     assert(base == r->start && len == r->len);
     claims--;
 }
-static unsigned windows(void)
+static unsigned regions(void)
 {
     return 2U + uses_phy + reset_trial + cal_trial + dbi_trial;
 }
+static unsigned windows(void)
+{
+    return regions() + eq_trial;
+}
 static void *ioremap(unsigned base, unsigned len)
 {
-    assert(low && claims == windows() && !sets);
+    assert(low && claims == regions() && !sets);
     if (!mapped) {
         assert(base == 0x13134000 && len == 8);
         if (fault == MAP_SOC) return NULL;
@@ -345,6 +351,12 @@ static void *ioremap(unsigned base, unsigned len)
         if (fault == MAP_PCS) return NULL;
         mapped++;
         return pcs;
+    }
+    if (eq_trial && mapped == 3) {
+        assert(base == 0x13400890 && len == 4);
+        if (fault == MAP_EQ) return NULL;
+        mapped++;
+        return eq_word;
     }
     if (mapped == 3) {
         assert(reset_trial && base == 0x13120000 && len == (cal_trial ? sizeof(apb) : 0x3dc));
@@ -371,14 +383,14 @@ static void *ioremap(unsigned base, unsigned len)
 }
 static void iounmap(void *ptr)
 {
-    assert(low && mapped && ptr == (mapped == 5 ? pcs : mapped == 4 ? apb :
+    assert(low && mapped && ptr == (mapped == 5 ? pcs : mapped == 4 ? (eq_trial ? (void *)eq_word : apb) :
            mapped == 3 ? (dbi_trial ? (void *)dbi_word : pma) : mapped == 2 ? status : window));
     mapped--;
 }
 static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, unsigned v)
 {
     assert(m == &pmu && reg == 0x3ec8 && mask == 1 && v <= 1);
-    assert(low && claims == windows() && mapped == claims && en.taken && rst.taken);
+    assert(low && claims == regions() && mapped == windows() && en.taken && rst.taken);
     if (v) {
         assert(!sets && !clears && reads == 1 && m->value == 0xc0);
         sets++;
@@ -750,13 +762,18 @@ static u32 readl(void *p)
     void *addresses[] = {status, status + 0x34, window, window + 4};
     assert(low && pmu.value == 1 && mapped == windows() && sets == 1 && !clears);
     if (dbi_trial) {
-        if (p == dbi_word) {
-            assert(dbi_reads < 2 && dbi_checks == dbi_reads + 1 && dbi_waits == dbi_checks);
-            assert(samples == dbi_checks * 4 && reads == dbi_reads * 2 + 3);
+        unsigned access = dbi_reads + eq_reads;
+        unsigned width = eq_trial ? 3 : 1;
+        if (p == dbi_word || p == eq_word) {
+            unsigned phase = access / width;
+            assert(phase < 2 && (p == eq_word) == (access % width == 1));
+            assert(dbi_checks == access + 1 && dbi_waits == phase + 1);
+            assert(samples == 4 * (phase + 1) && reads == 3 + access + phase);
+            if (p == eq_word) return eq_word[eq_reads++];
             return dbi_word[dbi_reads++];
         }
-        assert(samples < 12 && p == addresses[samples % 4] && dbi_reads == samples / 4);
-        assert(reads == (dbi_reads == 2 ? 6 : 2 + dbi_reads * 2));
+        assert(samples < 12 && p == addresses[samples % 4] && access == samples / 4 * width);
+        assert(reads == 2 + samples / 4 * (width + 1));
         samples++;
         u32 value = p == status ? 0x10140 : p == window + 4 ? 7 : 0;
         return fault == DBI_CLOCK && samples == inject ? value ^ 1 : value;
@@ -1008,33 +1025,87 @@ static bool valid_poll(void *p)
 })
 """
 cases = r"""
-static void dbi_test(enum fault which, u32 a, u32 b, int result, unsigned count)
+static void dbi_run(enum fault which, int result, unsigned count)
 {
     const struct shiba_wlan_elbi elbi = {.soft_reset = 15, .device_type = 4};
     dbi_trial = true;
     fault = which;
     dbi_res.start = which == DBI_BASE ? 0x13400004 : 0x13400000;
     dbi_res.len = which == DBI_SIZE ? 0x380000 : 0x381000;
-    dbi_word[0] = a;
-    dbi_word[1] = b;
-    dbi_reads = dbi_checks = dbi_waits = 0;
+    dbi_reads = eq_reads = dbi_checks = dbi_waits = 0;
     sets = clears = reads = waited = samples = reports = errors = 0;
     pmu.value = 0xc0;
-    assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_DBI_CAP) == result);
+    enum shiba_wlan_action action = eq_trial ? SHIBA_WLAN_DBI_EQ : SHIBA_WLAN_DBI_CAP;
+    assert(shiba_wlan_perst_test(&port, &elbi, action) == result);
     assert(!rst.taken && !en.taken && !claims && !mapped && !low && waited == 1);
-    assert(dbi_reads == count && pmu.value == 0xc0);
+    assert(dbi_reads + eq_reads == count && pmu.value == 0xc0);
     assert(reports == (result ? 0 : 2));
     if (!result) {
         char line[80];
-        snprintf(line, sizeof(line), "DBI capability 0034=%02x samples=2\n", a & 0xff);
-        assert(dbi_checks == 3 && samples == 12 && !errors && !strcmp(info[0], line));
+        if (eq_trial)
+            snprintf(line, sizeof(line), "DBI Gen3 0890=%08x samples=2 0034=40 checks=4\n", eq_word[0]);
+        else
+            snprintf(line, sizeof(line), "DBI capability 0034=%02x samples=2\n", dbi_word[0] & 0xff);
+        assert(dbi_checks == count + 1 && samples == 12 && !errors && !strcmp(info[0], line));
         assert(!strcmp(info[1], "PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007\n"));
     }
-    if (which == BASE_TYPE || which == BASE_NAK || (which >= NO_DBI && which <= MAP_DBI))
+    if (which == BASE_TYPE || which == BASE_NAK || (which >= NO_DBI && which <= MAP_EQ))
         assert(!sets && !clears);
     else
         assert(sets == 1 && clears == (which == CLEAR_ONCE ? 2U : 1U));
     dbi_trial = false;
+}
+static void dbi_test(enum fault which, u32 a, u32 b, int result, unsigned count)
+{
+    dbi_word[0] = a;
+    dbi_word[1] = b;
+    dbi_run(which, result, count);
+}
+static void eq_test(void)
+{
+    eq_trial = true;
+    for (unsigned i = 0; i < 4; i++) dbi_word[i] = 0x12340040;
+    const u32 values[] = {0, 0x12000, 0x81000200};
+    for (unsigned i = 0; i < 3; i++) {
+        eq_word[0] = eq_word[1] = values[i];
+        dbi_run(OK, 0, 6);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned count = 1 + i + (i + 1) / 2;
+        dbi_word[i] = ~0U;
+        dbi_run(OK, -EIO, count);
+        dbi_word[i] = 0;
+        dbi_run(OK, -EINVAL, count);
+        dbi_word[i] = i ? 0x12340140 : 0x12340044;
+        dbi_run(OK, -EAGAIN, count);
+        dbi_word[i] = 0x12340040;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        eq_word[i] = ~0U;
+        dbi_run(OK, -EIO, 2 + 3 * i);
+        eq_word[i] = 0x12000;
+    }
+    eq_word[1] |= 1U << 31;
+    dbi_run(OK, -EAGAIN, 6);
+    eq_word[1] = eq_word[0];
+    dbi_run(BASE_TYPE, -EBUSY, 0);
+    dbi_run(BASE_NAK, -EBUSY, 0);
+    for (enum fault f = NO_DBI; f <= MAP_EQ; f++)
+        dbi_run(f, f == CLAIM_DBI ? -EBUSY : f >= MAP_DBI ? -ENOMEM : -ENODEV, 0);
+    for (inject = 1; inject <= 7; inject++) {
+        dbi_run(DBI_RESET, -EBUSY, inject - 1);
+        dbi_run(DBI_RADIO, -EBUSY, inject - 1);
+    }
+    /* PMU reads guard the clocks, three DBI accesses, then repeat and recheck. */
+    const unsigned before_fault[] = {0, 0, 1, 2, 3, 3, 4, 5, 6};
+    for (inject = 2; inject <= 10; inject++)
+        dbi_run(DBI_PMU, -EIO, before_fault[inject - 2]);
+    for (inject = 1; inject <= 12; inject++)
+        dbi_run(DBI_CLOCK, inject > 8 ? -EAGAIN : -EBUSY, (inject - 1) / 4 * 3);
+    dbi_run(CLEAR_ONCE, -EAGAIN, 6);
+    dbi_run(LATE_PIN, -EBUSY, 6);
+    eq_trial = false;
+    printf("DBI Gen3 bracketed reads passed three stable values and 60 fault cases.\n");
 }
 static void test(enum fault which, int result, unsigned set, unsigned clear, unsigned words)
 {
@@ -1465,6 +1536,7 @@ int main(void)
     dbi_test(CLEAR_ONCE, 0x40, 0x40, -EAGAIN, 2);
     dbi_test(LATE_PIN, 0x40, 0x40, -EBUSY, 2);
     printf("DBI fixed capability read passed 256 pointer values and 37 fault cases.\n");
+    eq_test();
     pll_test(PLL_OK, 0, 2);
     pll_test(LATE_LOCK, 0, 2);
     pll_test(BASE_GATE, -EBUSY, 0);
@@ -1893,6 +1965,16 @@ invalid += ([isolated, cap, perst], [isolated, cap, phy], [isolated, phy, cap, p
             [isolated, cap.replace("0034", "0038"), phy, perst],
             [isolated, cap.replace("=40", "=040"), phy, perst],
             [isolated, cap[:-1] + "1", phy, perst], [isolated, cap, *locks[1:]])
+eq = "DBI Gen3 0890=00012000 samples=2 0034=40 checks=4"
+for word in ("00000000", "00012000", "81000200"):
+    valid += ([isolated, eq.replace("00012000", word), phy, perst],)
+for field, bad in (("0890", "0894"), ("00012000", "ffffffff"), ("00012000", "12000"),
+                   ("samples=2", "samples=1"), ("0034=40", "0034=44"), ("checks=4", "checks=3")):
+    invalid += ([isolated, eq.replace(field, bad), phy, perst],)
+invalid += ([isolated, eq, perst], [isolated, eq, phy], [isolated, phy, eq, perst],
+            [bypassed, eq, phy, perst], [isolated, eq, eq, phy, perst],
+            [isolated, eq, phy.replace("00010140", "00010141"), perst],
+            [isolated, cap, eq, phy, perst], [isolated, eq, *locks[1:]])
 for lines in valid + invalid:
     log = "".join(f"[ 1.0] shiba-wlan-pcie: {line}\n" for line in lines)
     proc = subprocess.run(["sh", "-c", check], text=True, input=log, capture_output=True)
