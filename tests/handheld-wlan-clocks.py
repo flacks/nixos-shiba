@@ -464,6 +464,7 @@ cal_setter = source[source.index("static int shiba_wlan_cal_set"):source.index("
 l2_setter = source[source.index("static int shiba_wlan_l2_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_l2_fops")]
 exit_setter = source[source.index("static int shiba_wlan_exit_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_exit_fops")]
 gating_setter = source[source.index("static int shiba_wlan_gating_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_gating_fops")]
+cap_setter = source[source.index("static int shiba_wlan_cap_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_cap_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -504,6 +505,7 @@ int main(void)
     assert(shiba_wlan_l2_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_exit_set(NULL, 2) == -EINVAL);
     assert(shiba_wlan_gating_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_cap_set(NULL, 2) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -520,6 +522,8 @@ int main(void)
         assert(shiba_wlan_exit_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_GATING)
         assert(shiba_wlan_gating_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_DBI_CAP)
+        assert(shiba_wlan_cap_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
         assert(shiba_wlan_input_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_JOINT)
@@ -548,6 +552,7 @@ int main(void)
     assert(shiba_wlan_l2_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_exit_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_gating_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_cap_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -569,13 +574,14 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_CAL"), ("-EIO", "SHIBA_WLAN_CAL"),
                              ("0", "SHIBA_WLAN_L2"), ("-EIO", "SHIBA_WLAN_L2"),
                              ("0", "SHIBA_WLAN_EXIT"), ("-EIO", "SHIBA_WLAN_EXIT"),
-                             ("0", "SHIBA_WLAN_GATING"), ("-EIO", "SHIBA_WLAN_GATING")):
+                             ("0", "SHIBA_WLAN_GATING"), ("-EIO", "SHIBA_WLAN_GATING"),
+                             ("0", "SHIBA_WLAN_DBI_CAP"), ("-EIO", "SHIBA_WLAN_DBI_CAP")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
                         f"-DRESULT={result}", f"-DACTION={selected}"],
                        input=types + action + once + setter + phy_setter + pll_setter +
                        state_setter + level_setter + joint_setter + input_setter +
                        gate_setter + source_setter + reset_setter + down_setter + cal_setter +
-                       l2_setter + exit_setter + gating_setter + trigger,
+                       l2_setter + exit_setter + gating_setter + cap_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All fifteen WLAN triggers share one request even after an error.")
+print("All sixteen WLAN triggers share one request even after an error.")

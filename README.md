@@ -112,6 +112,9 @@ through controller reset and calibration. [Two more boots](docs/wlan-pcie.md#reg
 verified that NixOS can change and restore each setting independently
 while the endpoint stays in reset. [Eight reads of UDBG `0xc800`](docs/wlan-pcie.md#power-gating-on-the-pixel-8)
 matched the stock target `0x421` with PMU bit 10 clear.
+Two [local PCIe configuration reads](docs/wlan-pcie.md#root-port-capability-pointer)
+returned the root port capability pointer `0x40` with the external
+PLL gated and the radio disabled.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

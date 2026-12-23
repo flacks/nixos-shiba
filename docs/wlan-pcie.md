@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all fourteen PHY test triggers in the test
+The image packer requires all fifteen PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -894,8 +894,9 @@ before each pair of additional register reads. It requires link
 training disabled, link-down reset selection zero and soft reset
 `0x0f`. Both five-word samples must agree. The existing checks on
 controller ownership, active UFS, clocks and PHY isolation still
-apply. The [controller reset test](#controller-power-reset-under-perst)
-and [PMA tests](#channel-1-phy-shutdown-and-calibration) also check
+apply. The [controller reset test](#controller-power-reset-under-perst),
+[PMA tests](#channel-1-phy-shutdown-and-calibration) and
+[DBI read](#root-port-capability-pointer) also check
 these five words. The normal ELBI reader and the other one-shot
 controls still read only the three original controls.
 The packer checks for the additional reader only in the
@@ -1815,8 +1816,7 @@ checking its result. The stock PMU trace showed bit 10 set, but no
 corresponding clear was observed. The current NixOS test touches only
 bit 0 and requires the complete PMU word to match at each checkpoint.
 
-There is a candidate for a first local configuration read before
-link setup. The [probe sequence][dbi-probe] builds the capability
+The [stock probe sequence][dbi-probe] builds the capability
 table before adding the port. The table builder starts with a
 [direct read][dbi-caps] of the root controller's `PCI_CAPABILITY_LIST`
 at DBI offset `0x34`. The later vendor and device ID read follows
@@ -1826,18 +1826,81 @@ serve as a baseline for an unconfigured controller.
 The [stock DBI helper][dbi] rejects reads during isolation. With the
 link down it brackets local configuration reads with clock and RX
 electrical idle callbacks. The [Zuma electrical idle callback][rx-idle]
-in this revision is empty. This does not establish when the DBI window
-is accessible on NixOS. The DesignWare header in the Linux tree names
-offset `0x890` as `GEN3_RELATED_OFF`. The [stock write][dbi-write]
-of `0x12000` sets bits 16 and 13 and clears every other bit in the
-written word. Check the inherited value before considering that write.
+in this revision is empty. The NixOS test below covers only one
+register at a single clock setting.
+
+The Linux DesignWare header names offset `0x890` as `GEN3_RELATED_OFF`.
+The [stock write][dbi-write] of `0x12000` sets bits 16 and 13
+(`GEN3_EQ_DISABLE` and `RXEQ_RGRDLESS_RXTS` in that header) and
+clears every other bit in the written word. Check the inherited
+value before considering that write.
+
+## Root port capability pointer
+
+Use a fresh [temporary PHY boot](#one-channel-1-isolation-cycle)
+and complete the [read-only checks](#read-only-check) and
+[controller setup check](#inherited-controller-setup). The DBI
+action shares the single attempt with all other PERST tests.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-dbi-cap'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shiba-wlan-setup'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The driver keeps PERST asserted and WL_REG_ON low. After the 100 ms
+hold it verifies the 27 clock settings and five ELBI controls. It
+reserves the complete channel 1 DBI resource at `0x13400000` (size
+`0x381000`) and requests a four-byte mapping at `0x13400034`. Only
+the temporary isolation bypass changes the PMU. The external PLL
+remains gated, the level clock stays at zero and the source stays
+on TCXO. There is no controller reset pulse or PHY calibration.
+
+Each of the two samples requires the idle clock values, both low
+pins and PMU `0x3ec8` equal to `0x01`. The driver waits 10 µs before
+each sample. It rejects an all-ones read or a pointer outside the
+four-byte-aligned range `0x40` through `0xfc`. Both full words must
+agree, including the upper bytes. A final check covers the pins,
+PMU and clock state. The driver never follows the pointer, writes
+DBI or accesses endpoint configuration space.
+
+Require the `DBI capability` line after the initial snapshot, followed
+by the idle clock and isolation report and the PERST completion.
+The host model checks all 256 low-byte values and 37 failure cases,
+including resource contention, invalid or unstable words, pin and
+clock changes, PMU drift and a failed isolation clear.
+
+### Pixel 8 capability result
+
+The two full reads matched and the low byte was `0x40`. The serial
+and kernel reports agreed on all four records.
+
+```text
+channel 1 resources verified, PHY isolation enabled
+DBI capability 0034=40 samples=2
+PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007
+PERST input-low, output-low, input-low verified
+```
+
+Independent pin sampling saw four consecutive PERST output-low
+observations and 58 input-low observations. WL_REG_ON stayed low.
+All eight follow-up checks of the 27 clock settings and five ELBI
+controls matched the pre-test readings. This confirms access to the
+root port pointer while the PHY isolation switch is open. No read
+was made at `0x40`. The Wi-Fi endpoint remains unenumerated.
+
+The test and return boots passed automatic unlock, a 1 MiB USB echo
+and two readbacks of all 36 boot ranges. The slot flags and encrypted
+header matched the baseline. The regular paired image booted with the
+temporary DBI and PHY controls absent.
 
 ## Remaining work
 
-1. Check whether the root controller's DBI window is accessible under
-   PERST with the radio disabled. Start with the fixed capability
-   pointer at `0x34`. Leave the capability list untraversed and
-   the endpoint configuration window untouched. Preserve the
+1. Use the [measured pointer](#pixel-8-capability-result) as a
+   control for paired reads of local DBI `0x890`. Keep the radio
+   disabled and PERST low. Do not follow the capability pointer or
+   access endpoint configuration space. Preserve the
    [measured gating value](#power-gating-on-the-pixel-8).
 2. During [link setup][after-config] the driver then requests bit 10
    of PMU `0x3ec8` and writes

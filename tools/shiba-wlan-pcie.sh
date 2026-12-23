@@ -29,6 +29,7 @@ check_snapshot() {
                 s|^PMA down isolation=000000c0 analog=skipped$|isolated|
                 /^PMA settings .*ffffffff/b
                 /^PMA gating .*ffffffff/b
+                s/^DBI capability 0034=[4-9a-f][048c] samples=2$/cap/
                 s|^PMA gating c800=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} pairs=4$|gating|
                 s|^PMA settings c710=00000c00/00000c00/00000c00 1078=00000000/00000000/00000000 pairs=3$|baseline|
                 s|^PMA cycle c710=00000f00/00000c00 1078=00000000/00000000 input=07 source=33$|cycle|
@@ -58,6 +59,7 @@ check_snapshot() {
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
         "$isolated/clocks/isolated/perst/"|\
+        "$isolated/cap/idle/perst/"|\
         "$isolated/settings/gating/locks/clocks/cal-isolated/perst/"|\
         "$isolated/baseline/gating/locks/clocks/cal-isolated/perst/"|\
         "$isolated/baseline/cycle/locks/clocks/cal-isolated/perst/"|\
