@@ -54,9 +54,9 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[6][192];
+static char info[7][192];
 #define pr_info(...) do { \
-    assert(reports < 6 && mapped && !(pmu.value & 1)); \
+    assert(reports < 7 && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
 static char messages[8][192];
@@ -81,6 +81,9 @@ static bool pma_trial, cal_trial;
 static struct resource pcs_res = {0x13140000, 0x5000};
 static unsigned resets, programmed, down_writes, down_delays, settle, nak, nak_clears, state204;
 static unsigned lock_polls[3];
+static unsigned settings_reads, settings_delay, settings_drift, settings_check;
+static const char settings_log[] =
+    "PMA settings c710=00112233/11223344/22334455 1078=00000000/00000001/00000002 pairs=3\n";
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
 static unsigned state_words;
 static bool input_trial;
@@ -129,7 +132,7 @@ enum fault {
     RESET_RADIO, RESET_DROP, RESET_STUCK, RESET_DRIFT, RESET_LOCK,
     OTHER_EP, DEEMPH, DEEMPH_VALUE, NO_PCS, PCS_RANGE, PCS_SIZE, CLAIM_PCS, MAP_PCS,
     PMA_BUSY, PLL_TIMEOUT, CDR_TIMEOUT, OC_TIMEOUT, CAL_RADIO, DROP_NAK, DROP_CLEAR_NAK,
-    DOWN_BAD, STALE_LOCK, LATE_PLL_LOSS, RETRY_NAK, DOWN_GATE,
+    DOWN_BAD, STALE_LOCK, LATE_PLL_LOSS, RETRY_NAK, DOWN_GATE, SETTINGS_DRIFT,
     DOWN_PMU, DOWN_IO, DOWN_OTHER, DOWN_FIRST_IO, DOWN_SECOND_IO,
     DOWN_CHANGE, DOWN_RESET_HIGH, DOWN_RADIO_HIGH, DOWN_INVALID, DOWN_ALREADY_OFF,
     DOWN_CTRL_DRIFT, DOWN_NO_CLEAR, DOWN_BAD_READBACK, DOWN_READBACK_DRIFT, DOWN_END
@@ -418,6 +421,8 @@ static void usleep_range(int min, int max)
         return;
     }
     assert(min == 10 && max == 20);
+    if (cal_trial && settings_reads % 4 == 2 && input == 7 && source == 0x33)
+        settings_delay++;
     assert(joint_trial || level_trial || (cycle_trial && (state_words & 1)));
     assert(low && pmu.value == 1 && !clears);
 }
@@ -445,6 +450,7 @@ static void udelay(int us)
 }
 static void writel(u32 value, void *address)
 {
+    assert(address != status + 0x10 && address != apb + 0x1078);
     if (joint_trial) {
         assert(mapped == 3U + reset_trial + cal_trial && low && en.taken && rst.taken && pmu.value == 1 && !clears);
         assert(steps < sizeof(order) - 1);
@@ -697,6 +703,24 @@ static u32 readl(void *p)
         assert(!access_lost);
         assert(++accesses < 320);
         if (pulse) assert(pulse >= 3 && dwell == pulse - 1 + (resets >= 7));
+        if (p == status + 0x10 || p == apb + 0x1078) {
+            unsigned phase = settings_reads / 4;
+            assert(cal_trial && !down_writes && !settle && phase < 3);
+            assert(gate == 0x10141 && level == 0x15 && source == 0x33 && input == 7);
+            assert(ctrl_reads == (phase == 0 ? 10U : phase == 1 ? 21U : 22U));
+            assert(pulse == (phase ? 3U : 0U) && soft == 15);
+            assert(resets == (phase == 2 ? 9U : 0U) && nak == (phase == 2));
+            if (phase == 2)
+                assert(programmed == 83 && lock_polls[0] == 3 && lock_polls[1] == 2 && lock_polls[2] == 2);
+            assert(p == (settings_reads % 2 ? apb + 0x1078 : status + 0x10));
+            assert(pmu_checks > settings_check);
+            settings_check = pmu_checks;
+            assert(settings_delay == (settings_reads + 2) / 4);
+            settings_reads++;
+            if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
+            u32 value = p == status + 0x10 ? 0x112233 + phase * 0x11111111 : phase;
+            return settings_reads == settings_drift ? value ^ 1 : value;
+        }
         if (p == apb + 0x54 || p == apb + 0x80 || p == apb + 0x3a0 ||
             p == apb + 0x3a4 || p == apb + 0x3d8) {
             bool early_clear = cal_trial && resets == 9 && p == apb + 0x3d8 && !settle;
@@ -983,6 +1007,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     down_samples = post_down_reads = post_down_delay = 0;
     post_step = post_gap = restore_writes = 0;
     memset(lock_polls, 0, sizeof(lock_polls));
+    settings_reads = settings_delay = settings_check = 0;
     pcs_res.start = which == PCS_RANGE ? 0x13150000 : 0x13140000;
     pcs_res.len = which == PCS_SIZE ? 0x1000 : 0x5000;
     bool success = which == INPUT_OK || (!reset_trial && which == INPUT_LOCK);
@@ -1013,6 +1038,22 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         return;
     }
     assert(sets == 1 && clears && waited == 1);
+    if (settings_drift) {
+        assert(ret == -EAGAIN && !reports && errors);
+        assert(settings_reads == settings_drift);
+        assert(pulse == (settings_drift > 4 ? 3U : 0U));
+        assert(!nak && !level && gate == 0x10140 && source == 7 && input == 4);
+        assert(resets == (settings_drift > 8 ? 9U : 0U));
+        assert(down_writes == (settings_drift > 8 ? 10U : 0U));
+        if (restored) assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT);
+        joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = false;
+        return;
+    }
+    if (cal_trial && (success || (restored && !cal_fault))) {
+        assert(settings_reads == 12 && settings_delay == 3);
+        if (reports) assert(!strcmp(info[0], settings_log));
+    }
+    if (!cal_trial) assert(!settings_reads);
     if (restored) {
         assert(access_lost && !nak && down_writes == 10 && input_writes == 2);
         assert(programmed == (cal_trial ? 83U : 0U) && resets == (cal_trial ? 9U : 0U));
@@ -1028,12 +1069,12 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
             assert(ret == -ETIMEDOUT && !reports && errors);
             assert(strstr(messages[0], "calibration=-110 clocks=restored"));
         } else if (cleanup == CLEAN || cleanup == RELEASE_FAILED) {
-            assert(reports == 2U + cal_trial);
+            assert(reports == 2U + 2 * cal_trial);
             if (cal_trial)
-                assert(!strcmp(info[0], "PMA calibration pll=1 cdr=10 offset=80 pending=0\n"));
-            assert(!strcmp(info[cal_trial], "PMA clocks pmu=000000c1 gate=00010140 status=00000000 "
+                assert(!strcmp(info[1], "PMA calibration pll=1 cdr=10 offset=80 pending=0\n"));
+            assert(!strcmp(info[2 * cal_trial], "PMA clocks pmu=000000c1 gate=00010140 status=00000000 "
                                             "level=00000014/00000000 source=00000007 samples=2+2\n"));
-            assert(!strcmp(info[1 + cal_trial], cal_trial ? "PMA cal isolation=000000c0 analog=skipped\n" :
+            assert(!strcmp(info[1 + 2 * cal_trial], cal_trial ? "PMA cal isolation=000000c0 analog=skipped\n" :
                                                            "PMA down isolation=000000c0 analog=skipped\n"));
         } else {
             assert(!reports);
@@ -1042,7 +1083,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         return;
     }
     assert(success ? !ret : ret < 0);
-    assert(reports == (success ? 4U + reset_trial + pma_trial : 0) && !!errors == !success);
+    assert(reports == (success ? 4U + reset_trial + pma_trial + cal_trial : 0) && !!errors == !success);
     assert(soft == (which == RESET_STUCK ? 13U : 15U));
     if (which == RESET_STUCK) assert(strstr(messages[0], "reset release unconfirmed"));
     if (pma_trial && (which == STUCK_SOURCE || which == STUCK_INPUT)) {
@@ -1059,9 +1100,9 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         if (cal_trial)
             assert(nak_clears == 1 && lock_polls[0] == 3 &&
                    lock_polls[1] == 2 && lock_polls[2] == 2);
-        assert(strstr(info[4], cal_trial ? "PMA cal pll=1 cdr=10 offset=80 down=0a/03/ff/0a lock=0" :
+        assert(strstr(info[4 + cal_trial], cal_trial ? "PMA cal pll=1 cdr=10 offset=80 down=0a/03/ff/0a lock=0" :
                                           "PMA down pll=0 cdr=0 offset=0 down=0a/00/ff/0a lock=0"));
-        assert(strstr(info[5], "PHY isolated again"));
+        assert(strstr(info[5 + cal_trial], "PHY isolated again"));
     } else if (reset_trial && success) {
         assert(pulse == 3 && dwell == 2 && ctrl_reads == 21);
         assert(strstr(info[3], "ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=00000000"));
@@ -1389,6 +1430,15 @@ int main(void)
     input_test(SHIBA_WLAN_CAL, DOWN_PMU, "LGIABFDFRTCO");
     cal_fault = OK;
     printf("PMA calibration preserved four poll timeouts and refused pin and pending-control faults.\n");
+    for (unsigned phase = 0; phase < 3; phase++) {
+        for (unsigned word = 0; word < 2; word++) {
+            settings_drift = phase * 4 + word + 3;
+            input_test(SHIBA_WLAN_CAL, SETTINGS_DRIFT, NULL);
+            if (phase == 2) input_test(SHIBA_WLAN_CAL, DOWN_PMU, NULL);
+        }
+    }
+    settings_drift = 0;
+    printf("PMA settings checked three ordered pairs, six mismatches and both late cleanup paths.\n");
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
@@ -1437,9 +1487,12 @@ cleanup = [isolated, clocks, skipped, perst]
 calibrated = "PMA calibration pll=1 cdr=10 offset=80 pending=0"
 cal_end = skipped.replace("down", "cal")
 cal_cleanup = [isolated, calibrated, clocks, cal_end, perst]
+settings = "PMA settings c710=00112233/11223344/22334455 1078=00000000/00000001/00000002 pairs=3"
+measured = [isolated, settings, *cal_cleanup[1:]]
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
-valid = (power, locks, cleanup, cal_cleanup, [isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
+valid = (power, locks, cleanup, cal_cleanup, measured, [isolated, settings, *locks[1:]],
+         [isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, pll, phy, perst], [isolated, state, phy, perst],
          [isolated, extended, phy, perst], [isolated, cycle, phy, perst],
          [isolated, level, phy, perst], [isolated, joint, phy, perst],
@@ -1449,6 +1502,12 @@ valid = (power, locks, cleanup, cal_cleanup, [isolated], [bypassed], [isolated, 
          [isolated, quiet, gates, running, reset, phy, perst],
          [isolated, source_cycle, gates, running, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           measured[:-1], [isolated, settings, perst], [isolated, settings, *cleanup[1:]],
+           [isolated, settings, *power[1:]], [isolated, settings, *measured[1:]],
+           [isolated, calibrated, settings, clocks, cal_end, perst],
+           [isolated, settings[:-1] + "2", *cal_cleanup[1:]],
+           [isolated, settings.replace("c710", "c700"), *cal_cleanup[1:]],
+           [isolated, settings.replace("1078", "1408"), *cal_cleanup[1:]],
            cleanup[:-1], [isolated, clocks, perst], [isolated, skipped, perst],
            cal_cleanup[:-1], [isolated, clocks, cal_end, perst],
            [isolated, calibrated, clocks, skipped, perst], [isolated, calibrated, cal_end, perst],
@@ -1516,6 +1575,9 @@ invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, pll.replace("00000004", "00000000"), phy, perst],
            [isolated, pll.replace("00000007", "00000003"), phy, perst],
            [isolated, "channel 1 isolation restore unconfirmed"])
+for value in re.findall("[0-9a-f]{8}", settings):
+    for bad in ("ffffffff", "0000000", ""):
+        invalid += ([isolated, settings.replace(value, bad), *cal_cleanup[1:]],)
 for field in ("pll", "cdr", "offset", "pending"):
     changed = re.sub(field + r"=\S+", field + "=ff", calibrated)
     invalid += ([isolated, changed, clocks, cal_end, perst],)

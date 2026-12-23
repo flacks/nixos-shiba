@@ -106,6 +106,9 @@ skipped the analog reads at `0xc1`. A temporary NixOS kernel then
 under reset on the Pixel 8. Internal PLL lock, clock recovery and
 offset calibration passed. The driver restored the pending control,
 clocks and isolation while the Wi-Fi chip stayed disabled.
+On a [second calibration boot](docs/wlan-pcie.md#settings-on-the-pixel-8),
+UDBG `0xc710` stayed at `0x0c00` and ELBI `0x1078` stayed at zero
+through controller reset and calibration. Neither setting was written.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

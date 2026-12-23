@@ -1,0 +1,129 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 09827d620e29b10b06dbdc373f99b2a6c1e390d6..2304bb2bea889b744dcf66a9daf06f8835c77bef 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -472,7 +472,15 @@ struct shiba_phy_io {
+ 	struct gpio_desc *enable;
+ };
+ 
++struct shiba_pma_settings {
++	u32 l2_gate;
++	u32 dbi_exit;
++};
++
+ struct shiba_phy_pll_trace {
++	struct shiba_pma_settings before_reset;
++	struct shiba_pma_settings before_cal;
++	struct shiba_pma_settings after_cal;
+ 	struct shiba_pll_sample down_clocks;
+ 	u32 before;
+ 	u32 locked;
+@@ -844,6 +852,38 @@ static int shiba_reset_check(const struct shiba_phy_io *regs)
+ 	return 0;
+ }
+ 
++/* UDBG starts at 0xc700. Only the calibration test maps ELBI through 0x1078. */
++static int shiba_pma_settings_pair(const struct shiba_phy_io *regs,
++				   struct shiba_pma_settings *settings)
++{
++	struct shiba_pma_settings s;
++	int i, ret;
++
++	for (i = 0; i < 2; i++) {
++		if (i)
++			usleep_range(10, 20);
++		ret = shiba_phy_active(regs);
++		if (ret)
++			return ret;
++		s.l2_gate = readl(regs->udbg + 0x10);
++		if (s.l2_gate == ~0U)
++			return -EIO;
++		if (i && s.l2_gate != settings->l2_gate)
++			return -EAGAIN;
++
++		ret = shiba_phy_active(regs);
++		if (ret)
++			return ret;
++		s.dbi_exit = readl(regs->elbi + 0x1078);
++		if (s.dbi_exit == ~0U)
++			return -EIO;
++		if (i && s.dbi_exit != settings->dbi_exit)
++			return -EAGAIN;
++		*settings = s;
++	}
++	return 0;
++}
++
+ static int shiba_controller_reset(const struct shiba_phy_io *regs,
+ 				  const struct shiba_pll_sample *selected,
+ 				  struct shiba_phy_pll_trace *trace)
+@@ -856,6 +896,11 @@ static int shiba_controller_reset(const struct shiba_phy_io *regs,
+ 	ret = shiba_reset_check(regs);
+ 	if (ret)
+ 		return ret;
++	if (regs->pcs) {
++		ret = shiba_pma_settings_pair(regs, &trace->before_reset);
++		if (ret)
++			return ret;
++	}
+ 	ret = shiba_phy_pll_pair(regs, selected, &trace->selected, &gate);
+ 	if (ret)
+ 		return ret;
+@@ -900,7 +945,7 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 	bool switched = false;
+ 	bool pma = false;
+ 	u32 gate;
+-	int ret;
++	int ret, sample = 0;
+ 
+ 	/* A failed readback cannot tell us whether the write took effect. */
+ 	trace->gate_pending = true;
+@@ -924,11 +969,17 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 
+ 	if (!ret && shiba_reset_test(action))
+ 		ret = shiba_controller_reset(regs, &check, trace);
++	if (!ret && regs->pcs)
++		ret = shiba_pma_settings_pair(regs, &trace->before_cal);
+ 	if (!ret && shiba_pma_test(action)) {
+ 		ret = shiba_pma_state(regs, false, false);
+ 		pma = !ret;
+-		if (pma && regs->pcs)
++		if (pma && regs->pcs) {
+ 			ret = shiba_pma_calibrate(regs, trace);
++			/* A failed observation must not suppress clock cleanup. */
++			if (!ret)
++				sample = shiba_pma_settings_pair(regs, &trace->after_cal);
++		}
+ 	}
+ 
+ 	/* Restore the source and close the input while the PHY is still live. */
+@@ -951,7 +1002,7 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 			if (ret)
+ 				pr_err("PMA pll=%x cdr=%x offset=%x calibration=%d clocks=restored\n",
+ 				       trace->pll, trace->cdr, trace->offset_done, ret);
+-			return ret;
++			return ret ?: sample;
+ 		}
+ 		if (ret || shutdown)
+ 			pr_err("PMA pll=%x cdr=%x offset=%x calibration=%d shutdown=%d\n",
+@@ -976,7 +1027,7 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 			goto unconfirmed;
+ 	}
+ 	trace->gate_pending = false;
+-	return ret;
++	return ret ?: sample;
+ 
+ unconfirmed:
+ 	pr_err("PHY input restore unconfirmed, skipping clock shutdown\n");
+@@ -1191,6 +1242,11 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	ret = shiba_wlan_low(perst, GPIO_LINE_DIRECTION_OUT);
+ 	if (!ret)
+ 		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_IN);
++	if (!ret && regs->pcs)
++		pr_info("PMA settings c710=%08x/%08x/%08x 1078=%08x/%08x/%08x pairs=3\n",
++			trace.before_reset.l2_gate, trace.before_cal.l2_gate,
++			trace.after_cal.l2_gate, trace.before_reset.dbi_exit,
++			trace.before_cal.dbi_exit, trace.after_cal.dbi_exit);
+ 	if (trace.down_clocks_restored) {
+ 		if (ret)
+ 			return ret;

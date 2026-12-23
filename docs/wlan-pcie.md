@@ -947,7 +947,8 @@ driver evidence. The initial NixOS setup probe only read the controls.
 The stock trace filter omitted `0xc710`. The public source identifies
 the operation, but the trace cannot establish the inherited value or
 whether the installed driver changed it. The NixOS calibration test
-leaves both `0xc710` and `0x1078` alone.
+[samples both settings](#settings-around-reset-and-calibration) without
+writing either register.
 
 Running the channel 1 branch of the public routine against host
 memory with these board settings and successful simulated polls
@@ -1257,10 +1258,12 @@ ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shib
 ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
 ```
 
-At PMU `0xc1`, require the calibration record before the clock
-record, then the `PMA cal` isolation and PERST records. The poll
-values are hexadecimal masks sampled before power-down. The pending
-control must read back zero before the driver shuts down the PHY.
+The current image records [three settings pairs](#settings-around-reset-and-calibration)
+before the calibration result. At PMU `0xc1`, require the calibration
+record before the clock record, then the `PMA cal` isolation and PERST
+records. The poll values are hexadecimal masks sampled before
+power-down. The pending control must read back zero before the driver
+shuts down the PHY.
 The final analog state is still unobserved.
 
 ```text
@@ -1274,7 +1277,7 @@ The host model compares the programmed offsets with the
 [stock trace](#stock-reset-and-shutdown-results) and checks the fixed
 values against a digest derived from the public driver. Shutdown
 passed 210 simulated register read errors and 34 PMU errors.
-Calibration passed 221 and 39 respectively. Targeted cases cover
+Calibration passed 233 and 51 respectively. Targeted cases cover
 missing resources, stalled status bits, loss of PLL lock, dropped
 writes to the pending control, an input change after power-down and
 loss of access after shutdown. The model checks the gate read,
@@ -1294,6 +1297,39 @@ PERST release. The calibration model also forces four different
 poll timeouts. All four must return `-ETIMEDOUT` despite successful
 clock cleanup. A separate GPIO timeout must prevent the gate access.
 The report checker rejects partial and mixed results.
+
+### Settings around reset and calibration
+
+Only the calibration action maps both UDBG `0xc710` and ELBI `0x1078`.
+The first word includes [external PLL gating in L2][l2-gating]. The
+second controls [DBI L1 exit][dbi-exit]. The diagnostic reads both
+from the existing mappings, with UDBG starting at `0xc700`.
+
+| Position in each three-word report | When the sample is taken |
+| --- | --- |
+| First | External PLL selected, before the controller reset pulse |
+| Second | After release and the controller checks, before PMA programming |
+| Third | After the second internal PLL lock check, before clock cleanup |
+
+At each point, the driver reads UDBG then ELBI, waits 10–20 µs and
+repeats both reads. Each individual read requires PERST output low,
+WL_REG_ON input low and PMU `0x3ec8` at `0x01`. All-ones reads and
+disagreement within a pair fail the test. Differences across the
+three points are valid observations. A failure in the first two
+pairs prevents calibration. A failure in the last pair fails the
+test even if shutdown succeeds.
+
+Look for a single `PMA settings` line immediately after the boot
+snapshot. Each field contains three slash-separated hexadecimal
+words in the order above. The driver defers the line until isolation
+is restored and both pins have been checked. The report tool also
+recognizes earlier images without this line. Require the line to
+use a run as evidence for either setting.
+
+The host model supplies distinct words at each point and rejects
+writes to either offset. It changes the second read of each of the
+six words in turn. Both late mismatches also run with the PMU moving
+to `0xc1`, so the model checks that clock restoration still runs.
 
 ### NixOS shutdown results
 
@@ -1502,6 +1538,43 @@ header, slot flags and all 36 measured boot ranges. Both return
 boots matched the original clock and controller reports with the
 temporary PHY controls absent.
 
+### Settings on the Pixel 8
+
+The second calibration boot produced six matching serial and kernel
+records. The only addition to the [first calibration](#nixos-calibration-result)
+was the settings record.
+
+```text
+PMA settings c710=00000c00/00000c00/00000c00 1078=00000000/00000000/00000000 pairs=3
+```
+
+| Register | Before reset | After reset | After calibration | Public driver target |
+| --- | --- | --- | --- | --- |
+| UDBG `0xc710` | `0x0c00` | `0x0c00` | `0x0c00` | `0x0f00` |
+| ELBI `0x1078` | `0` | `0` | `0` | `1` |
+
+The last column is calculated from the public driver. At UDBG
+`0xc710`, [setting bits 9 and 8][l2-gating] would preserve bits 11
+and 10 and change `0x0c00` to `0x0f00`. The driver then closes the
+PHY input before [writing 1 to ELBI][dbi-exit]. The NixOS test
+wrote neither setting. Both registers were stable at all three
+checkpoints. The first checkpoint is already after clock selection,
+so these samples cannot establish their values at power-on.
+
+PERST was output low for eight consecutive samples out of 62. The
+other 54 matched the input baseline. WL_REG_ON stayed low. Calibration,
+clock restoration and isolation passed again. All five pins and each
+of eight checks of the 27 clocks and five ELBI settings matched the
+first calibration run. This establishes a baseline for a reversible
+test. The observations do not establish whether the two changes
+are necessary for link training.
+
+Both calibration boots and both returns to the regular USB image
+passed automatic unlock and a 1 MiB USB echo. The encrypted header,
+slot flags and two readbacks of all 36 boot ranges per boot matched
+the baseline. Both returns had the original controller and clock
+reports and no temporary PHY triggers.
+
 ## Stock PMU observer
 
 Use the [stock clock observer](#stock-clock-observer) overlay with
@@ -1583,16 +1656,35 @@ The four later shutdowns cleared a running request with bit 10 set.
 The [NixOS test](#external-pll-request-clear) verified the request
 clear after two PMU samples with bit 10 clear.
 
+## Link setup constraints
+
+The public driver uses different paths to change two bits in PMU
+`0x3ec8`. The [isolation helper](#channel-1-on-the-inherited-device-tree)
+has a regmap fallback for bit 0. The [bit 10 request][power-gating]
+uses the privileged register helper once and continues without
+checking its result. The stock PMU trace showed bit 10 set, but no
+corresponding clear was observed. The current NixOS test touches only
+bit 0 and requires the complete PMU word to match at each checkpoint.
+
+The [stock DBI helper][dbi] rejects reads during isolation. With the
+link down it brackets local configuration reads with clock and RX
+electrical idle callbacks. The [Zuma electrical idle callback][rx-idle]
+in this revision is empty. This does not establish when the DBI window
+is accessible on NixOS. The DesignWare header in the Linux tree names
+offset `0x890` as `GEN3_RELATED_OFF`. The [stock write][dbi-write]
+of `0x12000` sets bits 16 and 13 and clears every other bit in the
+written word. Check the inherited value before considering that write.
+
 ## Remaining work
 
-1. Establish the inherited settings for the next part of
-   [link setup][after-config] while keeping PERST low. First check
-   [UDBG `0xc710`][l2-gating] and [ELBI `0x1078`][dbi-exit]
-   before changing either. Repeat the [calibration](#nixos-calibration-result)
-   and compare the two settings while the PHY is still accessible.
-   After calibration, the public driver sets the L2 clock gating
-   bits and writes `1` at `0x1078` to disable DBI L1 exit.
-2. The driver then requests bit 10 of PMU `0x3ec8` and writes
+1. Verify that the [two measured settings](#settings-on-the-pixel-8)
+   can be changed and restored under PERST. Start with just bits 9
+   and 8 at UDBG `0xc710`. Require the measured baseline and confirm
+   restoration while the PHY is still accessible. Test ELBI `0x1078`
+   separately, respecting the [stock order][l2-gating] around closure
+   of the PHY input.
+2. During [link setup][after-config] the driver then requests bit 10
+   of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
    the isolation control at bit 0. The stock driver closes the PHY
    input again and requests a local [DBI write][dbi-write] of
@@ -1618,3 +1710,4 @@ clear after two PMU samples with bit 10 clear.
 [dbi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#721
 [power-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3567
 [dbi-write]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3581
+[rx-idle]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#29
