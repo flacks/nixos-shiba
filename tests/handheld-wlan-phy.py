@@ -11,8 +11,9 @@ trial = source[source.index("enum shiba_wlan_action {"):source.index("static int
 assert 'debugfs_create_file("shiba-wlan-phy", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pll", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-phy-state", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-level", 0200,' in source
 assert "regmap_write(" not in trial
-assert all(line.endswith(", udbg);") for line in trial.splitlines() if "writel" in line)
+assert all(line.endswith((", udbg);", ", regs->soc);")) for line in trial.splitlines() if "writel" in line)
 
 model = r"""
 #include <assert.h>
@@ -56,7 +57,9 @@ static unsigned char window[8], status[0x38];
 static struct resource phy = {0x13160000, 0x3000};
 static unsigned char pma[0xa84];
 static unsigned state_words;
-static bool uses_phy, cycle_trial;
+static bool uses_phy, cycle_trial, level_trial;
+static u32 level;
+static unsigned inject, accesses, level_samples[4];
 enum fault {
     OK, CLOCK, RESET, NO_PMU, SOC_RANGE, DBG_RANGE, CLAIM_SOC, CLAIM_DBG, MAP_SOC, MAP_DBG,
     BUSY, BASE_ERR, PIN_CHANGED, SET_ERR, SET_AFTER, NO_LATCH, WRONG_BITS, VERIFY_ERR,
@@ -69,7 +72,9 @@ enum fault {
     STATE_BAD, STATE_DRIFT, STATE_RADIO, STATE_SOURCE, STATE_AFTER,
     STATE_PLL_BAD, STATE_PLL_LATE, STATE_PLL_DRIFT,
     INNER_BUSY, INNER_BAD, INNER_LOCK, INNER_AUX, INNER_DRIFT, INNER_FAILED,
-    INNER_STUCK, INNER_FINAL, RUN_RADIO, RUN_PMU, RUN_SOURCE, RUN_UNLOCK, END_DRIFT
+    INNER_STUCK, INNER_FINAL, RUN_RADIO, RUN_PMU, RUN_SOURCE, RUN_UNLOCK, END_DRIFT,
+    LEVEL_OK, DROP_ON, DROP_OSC, DROP_CLEAR, LEVEL_STUCK, LEVEL_AUX,
+    LEVEL_GATE, LEVEL_STATUS, LEVEL_SOURCE, LEVEL_LATE, LEVEL_PMU, LEVEL_LOST, LEVEL_INVALID
 };
 static enum fault fault;
 static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
@@ -197,7 +202,11 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
         return fault == SET_AFTER ? -EIO : 0;
     }
     assert(sets && clears < 2);
-    if (writes) assert(writes >= 2 && (gate == 0x10140 || fault == STOP_STUCK));
+    if (level_trial) {
+        assert(gate == 0x10140 || fault == BASE_GATE);
+        if (writes) assert(level == (fault == LEVEL_STUCK || fault == LEVEL_LOST ? 0x14 :
+                                    fault == LEVEL_AUX ? 0x80 : 0));
+    } else if (writes) assert(writes >= 2 && (gate == 0x10140 || fault == STOP_STUCK));
     clears++;
     if (fault == CLEAR_STUCK || (fault == CLEAR_ONCE && clears == 1)) return -EIO;
     m->value = (m->value & ~mask) | 0xc0;
@@ -212,12 +221,15 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
         return -EIO;
     if (fault == SECOND_CHANGE && reads == 3) m->value |= 0x40;
     *v = m->value;
+    if (fault == LEVEL_LOST && writes == 2) return -EIO;
+    if (fault == LEVEL_PMU && writes == 2 && reads == 8) return -EIO;
     if (fault == RUN_PMU && writes == 1) *v = 0xc0;
     return 0;
 }
 static void usleep_range(int min, int max)
 {
-    assert(cycle_trial && min == 10 && max == 20 && (state_words & 1));
+    assert(min == 10 && max == 20);
+    assert(level_trial || (cycle_trial && (state_words & 1)));
     assert(low && pmu.value == 1 && !clears);
 }
 static void udelay(int us)
@@ -230,6 +242,22 @@ static void udelay(int us)
 }
 static void writel(u32 value, void *address)
 {
+    if (level_trial) {
+        assert(address == window && low && en.taken && rst.taken);
+        assert(mapped == 2 && pmu.value == 1 && !clears && writes < 4);
+        if (!writes) {
+            assert(level_samples[0] >= 2 && !level && value == 0x15);
+            if (fault != DROP_ON) level = value;
+        } else if (value == 0x14) {
+            assert(writes == 1 && level == 0x15 && level_samples[1] == 2);
+            if (fault != DROP_OSC) level = value;
+        } else {
+            assert(value == (level & ~0x15U));
+            if (fault != LEVEL_STUCK && (fault != DROP_CLEAR || writes > 2)) level = value;
+        }
+        writes++;
+        return;
+    }
     assert(address == status && cycle_trial && samples == 8);
     assert(low && en.taken && rst.taken && pmu.value == 1 && mapped == 3 && !clears);
     if (!writes) {
@@ -289,6 +317,24 @@ static u32 readl(void *p)
 {
     void *addresses[] = {status, status + 0x34, window, window + 4};
     assert(low && pmu.value == 1 && mapped == 2U + uses_phy && sets == 1 && !clears);
+    if (level_trial) {
+        assert(p == status || p == status + 0x34 || p == window || p == window + 4);
+        assert(!uses_phy && gate == (fault == BASE_GATE ? 0x10141 : 0x10140));
+        assert(fault != LEVEL_LOST || writes != 2);
+        accesses++;
+        if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
+        if (p == status) return fault == LEVEL_GATE && writes == 1 ? 0x10141 : gate;
+        if (p == status + 0x34)
+            return fault == BASE_LOCK || (fault == LEVEL_STATUS && writes == 2) ? 4 : 0;
+        if (p == window) {
+            if (fault == LEVEL_AUX && writes == 1) level |= 0x80;
+            return level;
+        }
+        if (writes < 4) level_samples[writes]++;
+        if (fault == BASE_SOURCE || (fault == LEVEL_SOURCE && writes == 1 && level_samples[1] == 2)
+            || (fault == LEVEL_LATE && writes >= 3)) return 3;
+        return 7;
+    }
     if (uses_phy && !cycle_trial) {
         void *words[] = {pma + 0xc, pma + 0x204, pma + 0x208, pma + 0x580, pma + 0xa80};
         u32 values[] = {10, 3, 255, 10, 2};
@@ -384,6 +430,38 @@ static void pll_test(enum fault which, int result, unsigned expected)
         assert(strstr(info[1], "PHY isolated again"));
     }
     cycle_trial = false;
+}
+static void level_test(enum fault which, int expected_writes)
+{
+    const struct shiba_wlan_elbi elbi = {0, 0, 15};
+    uses_phy = cycle_trial = false;
+    level_trial = true;
+    fault = which;
+    sets = clears = reads = waited = samples = reports = errors = 0;
+    accesses = writes = delays = polls = 0;
+    memset(level_samples, 0, sizeof(level_samples));
+    level = fault == BASE_LEVEL ? 0x14 : 0;
+    gate = fault == BASE_GATE ? 0x10141 : 0x10140;
+    pmu.value = 0xc0;
+    int ret = shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_LEVEL);
+    assert(!rst.taken && !en.taken && !claims && !mapped && !low);
+    assert(sets == 1 && clears == (fault == CLEAR_ONCE || fault == LEVEL_LOST ? 2U : 1U));
+    assert(pmu.value == 0xc0);
+    if (fault == LEVEL_LOST) {
+        assert(errors == 4 && strstr(messages[0], "level clock restore unconfirmed"));
+        assert(strstr(messages[1], "isolation restore unconfirmed"));
+    }
+    assert(!polls && !delays && waited == 1);
+    if (expected_writes >= 0) assert(writes == (unsigned)expected_writes);
+    assert((ret < 0) == (which != LEVEL_OK));
+    assert(reports == (ret ? 0 : 2) && !!errors == (ret && which != LATE_PIN));
+    if (fault == LEVEL_INVALID) assert(accesses >= inject);
+    if (!ret) {
+        assert(!level && level_samples[1] == 2 && level_samples[2] == 2 && level_samples[3] == 2);
+        assert(!strcmp(info[0], "Level clock 00000015/00000014/00000000 source=00000007\n"));
+        assert(strstr(info[1], "PHY isolated again"));
+    }
+    level_trial = false;
 }
 static void state_test(enum fault which, int result, unsigned expected)
 {
@@ -492,6 +570,28 @@ int main(void)
     state_test(STATE_PLL_DRIFT, -EAGAIN, 10);
     state_test(STATE_OK, 0, 10);
     state_test(STATE_OTHER, 0, 10);
+    level_test(LEVEL_OK, 3);
+    unsigned total = accesses;
+    for (inject = 1; inject <= total; inject++) level_test(LEVEL_INVALID, -1);
+    level_test(BASE_GATE, 0);
+    level_test(BASE_LOCK, 0);
+    level_test(BASE_LEVEL, 0);
+    level_test(BASE_SOURCE, 0);
+    level_test(DROP_ON, 1);
+    level_test(DROP_OSC, 3);
+    level_test(DROP_CLEAR, 4);
+    level_test(LEVEL_STUCK, 4);
+    level_test(LEVEL_AUX, 2);
+    level_test(LEVEL_GATE, 2);
+    level_test(LEVEL_STATUS, 3);
+    level_test(LEVEL_SOURCE, 2);
+    level_test(LEVEL_LATE, 3);
+    level_test(RUN_RADIO, 2);
+    level_test(LEVEL_PMU, 3);
+    level_test(LEVEL_LOST, 2);
+    level_test(CLEAR_ONCE, 3);
+    level_test(LATE_PIN, 3);
+    printf("WLAN level clock passed restoration, %u bad reads and 18 refusal or cleanup cases.\n", total);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -511,13 +611,19 @@ bypassed = isolated.replace("enabled", "bypassed")
 phy = "PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007"
 pll = "PLL locked, gate=00010141 status=00000004 level=00000000 source=00000007, gate restored"
 cycle = pll + ", 0a80=00000000/00000001/00000000"
+level = "Level clock 00000015/00000014/00000000 source=00000007"
 perst = "PERST input-low, output-low, input-low verified"
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
 valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, pll, phy, perst], [isolated, state, phy, perst],
-         [isolated, extended, phy, perst], [isolated, cycle, phy, perst])
+         [isolated, extended, phy, perst], [isolated, cycle, phy, perst],
+         [isolated, level, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           [isolated, level, phy], [isolated, level, perst], [isolated, level, pll, phy, perst],
+           [isolated, level.replace("/00000000", "/00000014"), phy, perst],
+           [isolated, level, phy.replace("source=00000007", "source=00000033"), perst],
+           [isolated, level[:-1] + "3", phy, perst],
            [isolated, cycle[:-1], phy, perst], [isolated, cycle, phy],
            [isolated, cycle.replace("00000004", "ffffffff"), phy, perst],
            [isolated, cycle.replace("00000001", "ffffffff"), phy, perst],

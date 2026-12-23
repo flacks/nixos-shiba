@@ -65,9 +65,10 @@ PLL locked and returned to its original state. Internal status stayed
 zero throughout the samples. In [six stock clock cycles](docs/wlan-pcie.md#clock-selection-and-shutdown)
 the PHY locked after source selection and kept the external source
 selected at shutdown. A later NixOS probe found the original oscillator
-selected again. The regular development image keeps isolation
-read-only. PCIe link training remains untested on NixOS and Wi-Fi is
-offline.
+selected again. Two NixOS USB boots then [cycled the level clock](docs/wlan-pcie.md#level-clock-with-the-phy-on-the-oscillator)
+and restored its original setting with the PHY still on the oscillator.
+The regular development image keeps isolation read-only. PCIe link
+training remains untested on NixOS and Wi-Fi is offline.
 
 ## How it fits together
 

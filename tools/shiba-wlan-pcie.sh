@@ -14,22 +14,26 @@ case "$#:$*" in
     *) fail 'usage: shiba-wlan-pcie.sh [--baseline]' ;;
 esac
 
-# PLL and PHY reports precede the return of PERST to input mode.
+# Clock and PHY reports precede the return of PERST to input mode.
 # Require the completion and the original boot snapshot in order.
 check_snapshot() {
     result=$(sed -n 's/^.*shiba-wlan-pcie: //p' |
         sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
+                s|^Level clock 00000015/00000014/00000000 source=00000007$|level|
                 /^PHY state .*=[f]{8}( |$)/b
                 s/^PHY state 000c=[0-9a-f]{8} 0204=[0-9a-f]{8} 0208=[0-9a-f]{8} 0580=[0-9a-f]{8}( 0a80=[0-9a-f]{8})?$/state/
                 /^PLL locked, .*status=ffffffff /b
                 /^PLL locked, .*\/ffffffff\//b
                 s|^PLL locked, gate=00010141 status=[0-9a-f]{7}[4567cdef] level=00000000 source=00000007, gate restored(, 0a80=00000000/[0-9a-f]{8}/00000000)?$|pll|
+                s/^PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007$/idle/
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/')
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
-        "$isolated/"|"$isolated/perst/"|"$isolated/phy/perst/"|"$isolated/pll/phy/perst/"|"$isolated/state/phy/perst/")
+        "$isolated/"|"$isolated/perst/"|"$isolated/level/idle/perst/"|\
+        "$isolated/idle/perst/"|"$isolated/pll/idle/perst/"|"$isolated/state/idle/perst/"|\
+        "$isolated/phy/perst/"|"$isolated/pll/phy/perst/"|"$isolated/state/phy/perst/")
             printf '%s\n' "$isolated" ;;
         "$bypassed/") printf '%s\n' "$bypassed" ;;
         *) fail 'expected one channel 1 snapshot and complete test reports' ;;

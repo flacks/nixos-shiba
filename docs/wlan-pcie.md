@@ -250,14 +250,14 @@ ramdisk, v4 audit and separate recovery image. Use a temporary USB boot
 and keep the workstation paired with the regular development image.
 
 The regular profile keeps `0x3ec8` read-only. The trial allows a masked
-update of bit 0 through the Zuma PMU regmap. Full writes remain
+update of bit 0 through the Zuma PMU regmap. Full PMU writes remain
 disabled. The neighboring channel and the HSI2 registers shared with
 UFS are outside the test.
 
-Run the read-only checks above first. The PERST, PHY, PLL and PHY state
-commands share one attempt per boot. To check isolation alone on the temporary
-image, use the following command. It holds PERST low and briefly
-removes PHY isolation.
+Run the read-only checks above first. The PERST, PHY, PLL, PHY state and
+level clock commands share one attempt per boot. To check isolation
+on the temporary image, use the following command. It holds PERST low
+and briefly removes PHY isolation.
 
 ```sh
 ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-phy'
@@ -576,12 +576,67 @@ buffers up to 128 events and prints from a worker once per second
 for up to 600 rounds. Use sequence numbers for ordering. Serial
 timestamps reflect delivery and cannot measure lock latency.
 
+## Level clock with the PHY on the oscillator
+
+Use the [temporary USB profile](#one-channel-1-isolation-cycle) and
+complete the read-only checks first. This command **writes the level
+clock** at channel 1 SOC `0x4000`. It leaves the PHY source at
+`0x4004` untouched and never maps the PHY input gate.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-level'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The kernel requires a zero level word before it starts. It applies
+the stock startup value `0x15`, checks it, then applies the stock
+shutdown value `0x14`. Cleanup clears only the bits that the startup
+write could have set. Each step requires two matching samples with
+PERST low, WL_REG_ON a low input, the isolation bypass active, the
+external PLL gated, its status zero and the PHY source still `0x07`.
+
+Once the first write is issued, cleanup runs even on a failed readback.
+It checks the bypass before touching the level word and allows one
+retry. A retry always fails the trial, even if recovery succeeds. A
+missing confirmation of clock restoration requires a fresh boot and
+baseline check. Isolation and PERST restoration are attempted separately.
+Require the level report followed by isolation and PERST completion.
+
+The host test runs the driver code with each of the 41 MMIO reads
+individually returning all ones. It also covers 18 other failure
+cases, including a dropped startup write, a stuck level word, a
+changed source, loss of PMU access and a changed enable pin.
+
+Two unattended boots of the same USB image produced the following
+sequence in both the serial capture and the kernel log.
+
+```text
+Level clock 00000015/00000014/00000000 source=00000007
+PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007
+PERST input-low, output-low, input-low verified
+```
+
+Both runs returned the level word to zero during the same boot.
+The PHY source stayed at `0x07` and external lock stayed clear at
+every check. On each run, PERST was driven low for five consecutive
+pin samples out of 62. All other samples matched the initial input
+state. WL_REG_ON stayed low. All five pins were unclaimed afterward.
+
+Across both runs all 16 follow-up sets of 27 clock settings and
+three ELBI controls matched. UFS remained active, the encrypted
+header digest and 36 boot ranges were unchanged, and each boot
+passed a 1 MiB USB echo. These register readings establish that
+we can restore the level word with the external PLL gated. They
+give no measurement of the clock frequency.
+
 ## Remaining work
 
-1. Model a bounded level clock cycle at `soc + 0x4000` with the PHY
-   source fixed at `0x07`. Test restoration to `0x00` on success and
-   on injected failures before a hardware trial. Establish separate
-   recovery paths for `soc + 0x4004` and `phy + 0x032c` before changing them.
+1. Combine the level clock and external PLL tests under reset. Check
+   lock while the level is `0x15` and the PHY still uses TCXO. Verify
+   shutdown in stock order and restore the initial level word. Establish
+   separate recovery paths for the PHY source at `soc + 0x4004` and
+   the input gate at `phy + 0x032c` before changing them.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
