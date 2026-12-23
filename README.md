@@ -98,9 +98,11 @@ at `0xc1` returned `0x10141`, with the request still set. A further
 bit 0 and read back `0x10140`. [Two samples after the clear](docs/wlan-pcie.md#clock-readback-after-the-clear)
 showed zero lock status and the level clock still at `0x14`.
 The [level restore test](docs/wlan-pcie.md#level-restoration-after-power-down)
-returned it to zero and verified all four clock words twice. The
-PHY remains inaccessible to the diagnostic at `0xc1`. Calibration
-has run only in the host model.
+returned it to zero and verified all four clock words twice.
+The [shutdown repeat](docs/wlan-pcie.md#clock-and-isolation-recovery)
+passed with eight matching controller and clock checks. The driver
+skipped the analog reads at `0xc1`. Calibration has run only in
+the host model.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

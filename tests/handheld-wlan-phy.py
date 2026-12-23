@@ -99,6 +99,9 @@ static bool access_lost;
 static unsigned down_samples, post_down_reads, post_down_delay;
 static unsigned post_step, post_fail, post_gap, restore_writes;
 static bool post_invalid, drop_restore;
+enum cleanup_fault { CLEAN, ISOLATION_WRITE, ISOLATION_RETRY, ISOLATION_DRIFT,
+                     RESET_CHANGED, ENABLE_CHANGED, RELEASE_FAILED };
+static enum cleanup_fault cleanup;
 static unsigned pmu_checks;
 static u32 level;
 static unsigned inject, accesses, level_samples[4];
@@ -198,11 +201,13 @@ static int gpiod_direction_input(struct gpio_desc *d)
     assert(d == &rst && low && !mapped && !claims);
     if (fault != BUSY && fault != CLEAR_STUCK) assert(!(pmu.value & 1));
     low = 0;
-    return 0;
+    return cleanup == RELEASE_FAILED ? -EIO : 0;
 }
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (clears && low && ((d == &rst && cleanup == RESET_CHANGED) ||
+                          (d == &en && cleanup == ENABLE_CHANGED))) return -EBUSY;
     if (post_pending() && post_check(d == &rst ? POST_RESET : POST_ENABLE))
         return post_invalid ? -EIO : -EBUSY;
     if (down_samples == 2 && !clears &&
@@ -349,9 +354,10 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
                                     fault == LEVEL_AUX ? 0x80 : 0));
     } else if (writes) assert(writes >= 2 && (gate == 0x10140 || fault == STOP_STUCK));
     clears++;
-    if (fault == CLEAR_STUCK || (fault == CLEAR_ONCE && clears == 1)) return -EIO;
+    if (fault == CLEAR_STUCK || ((fault == CLEAR_ONCE || cleanup == ISOLATION_RETRY) &&
+                                 clears == 1)) return -EIO;
     m->value = (m->value & ~mask) | 0xc0;
-    return fault == CLEAR_AFTER ? -EIO : 0;
+    return fault == CLEAR_AFTER || cleanup == ISOLATION_WRITE ? -EIO : 0;
 }
 static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
 {
@@ -362,6 +368,7 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
         return -EIO;
     if (fault == SECOND_CHANGE && reads == 3) m->value |= 0x40;
     *v = m->value;
+    if (clears && cleanup == ISOLATION_DRIFT) *v |= 0x400;
     if (down_fault() && settle && !clears) {
         access_lost = true;
         down_samples++;
@@ -973,6 +980,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     pcs_res.start = which == PCS_RANGE ? 0x13150000 : 0x13140000;
     pcs_res.len = which == PCS_SIZE ? 0x1000 : 0x5000;
     bool success = which == INPUT_OK || (!reset_trial && which == INPUT_LOCK);
+    bool restored = mode == SHIBA_WLAN_DOWN && which == DOWN_PMU && !post_fail;
     pulse = ctrl_reads = dwell = 0;
     soft = 15;
     ctrl.start = which == CTRL_RANGE ? 0x131b0000 : 0x13120000;
@@ -999,6 +1007,24 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         return;
     }
     assert(sets == 1 && clears && waited == 1);
+    if (restored) {
+        assert(access_lost && !programmed && !resets && !nak && down_writes == 10);
+        assert(post_step == 4 * POST_COUNT && restore_writes == 1 && down_samples == 7);
+        assert(post_down_reads == 2 && post_down_delay == 1 && !level && gate == 0x10140);
+        assert(sequence && !strcmp(order, sequence));
+        assert(clears == (cleanup == ISOLATION_RETRY ? 2U : 1U));
+        assert(cleanup == CLEAN ? !ret && !errors : ret < 0);
+        if (cleanup == CLEAN || cleanup == RELEASE_FAILED) {
+            assert(reports == 2);
+            assert(!strcmp(info[0], "PMA clocks pmu=000000c1 gate=00010140 status=00000000 "
+                                   "level=00000014/00000000 source=00000007 samples=2+2\n"));
+            assert(!strcmp(info[1], "PMA down isolation=000000c0 analog=skipped\n"));
+        } else {
+            assert(!reports);
+        }
+        joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = false;
+        return;
+    }
     assert(success ? !ret : ret < 0);
     assert(reports == (success ? 4U + reset_trial + pma_trial : 0) && !!errors == !success);
     assert(soft == (which == RESET_STUCK ? 13U : 15U));
@@ -1046,18 +1072,14 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
             assert(strstr(messages[checked], expected));
             if (checked) {
                 assert(strstr(messages[0], "PMA after clear"));
-                if (post_fail) {
-                    const char *ops[] = { "pmu", "perst", "enable", "gate", "status", "level", "source" };
-                    char stopped[64];
-                    snprintf(stopped, sizeof(stopped), "stopped target=%08x sample=%u step=%s ",
-                             restore_writes ? 0U : 0x14U, 1 + (post_fail - 1) / POST_COUNT % 2,
-                             ops[(post_fail - 1) % POST_COUNT]);
-                    assert(strstr(messages[0], stopped));
-                    if (drop_restore) assert(strstr(messages[0], "level=00000014"));
-                } else {
-                    assert(strstr(messages[0], "pmu=000000c1 gate=00010140 status=00000000 "
-                                               "level=00000014/00000000 source=00000007 samples=2+2"));
-                }
+                assert(post_fail);
+                const char *ops[] = { "pmu", "perst", "enable", "gate", "status", "level", "source" };
+                char stopped[64];
+                snprintf(stopped, sizeof(stopped), "stopped target=%08x sample=%u step=%s ",
+                         restore_writes ? 0U : 0x14U, 1 + (post_fail - 1) / POST_COUNT % 2,
+                         ops[(post_fail - 1) % POST_COUNT]);
+                assert(strstr(messages[0], stopped));
+                if (drop_restore) assert(strstr(messages[0], "level=00000014"));
             }
         } else if (down_gate_read()) {
             assert(strstr(messages[0], "clear skipped"));
@@ -1333,6 +1355,11 @@ int main(void)
     input_test(SHIBA_WLAN_DOWN, DOWN_PMU, "LGIABFDFRTCOS");
     drop_restore = false;
     post_fail = 0;
+    for (cleanup = ISOLATION_WRITE; cleanup <= RELEASE_FAILED; cleanup++)
+        input_test(SHIBA_WLAN_DOWN, DOWN_PMU, "LGIABFDFRTCOS");
+    cleanup = CLEAN;
+    input_test(SHIBA_WLAN_DOWN, DOWN_PMU, "LGIABFDFRTCOS");
+    printf("PMA clock-only cleanup passed with six isolation and pin fault cases.\n");
     printf("PMA after clear passed four samples, %u injected failures and a dropped restore.\n",
            8 * POST_COUNT);
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
@@ -1376,9 +1403,13 @@ down = "PMA down pll=0 cdr=0 offset=0 down=0a/00/ff/0a lock=0"
 cal = "PMA cal pll=1 cdr=10 offset=80 down=0a/03/ff/0a lock=0"
 power = [isolated, quiet.replace("reset", "down"), gates, running, reset, down, phy, perst]
 locks = [isolated, quiet.replace("reset", "cal"), gates, running, reset, cal, phy, perst]
+clocks = ("PMA clocks pmu=000000c1 gate=00010140 status=00000000 "
+          "level=00000014/00000000 source=00000007 samples=2+2")
+skipped = "PMA down isolation=000000c0 analog=skipped"
+cleanup = [isolated, clocks, skipped, perst]
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
-valid = (power, locks, [isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
+valid = (power, locks, cleanup, [isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, pll, phy, perst], [isolated, state, phy, perst],
          [isolated, extended, phy, perst], [isolated, cycle, phy, perst],
          [isolated, level, phy, perst], [isolated, joint, phy, perst],
@@ -1388,6 +1419,12 @@ valid = (power, locks, [isolated], [bypassed], [isolated, perst], [isolated, phy
          [isolated, quiet, gates, running, reset, phy, perst],
          [isolated, source_cycle, gates, running, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           cleanup[:-1], [isolated, clocks, perst], [isolated, skipped, perst],
+           [isolated, skipped, clocks, perst], [isolated, clocks, skipped, phy, perst],
+           [isolated, clocks, down, perst], [isolated, clocks, cal, perst],
+           [isolated, clocks, skipped.replace("c0", "c1"), perst],
+           [isolated, clocks, skipped.replace("skipped", "verified"), perst],
+           [isolated, clocks, skipped, "PERST input restore failed: -5"],
            power[:5] + locks[5:], locks[:5] + power[5:], locks[:-1], power[:-1],
            locks[:5] + locks[6:], power[:4] + power[5:],
            locks[:5] + [cal.replace("pll=1", "pll=0"), phy, perst],
@@ -1446,6 +1483,9 @@ invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, pll.replace("00000004", "00000000"), phy, perst],
            [isolated, pll.replace("00000007", "00000003"), phy, perst],
            [isolated, "channel 1 isolation restore unconfirmed"])
+for field in ("pmu", "gate", "status", "level", "source", "samples"):
+    changed = re.sub(field + r"=\S+", field + "=ffffffff", clocks)
+    invalid += ([isolated, changed, skipped, perst],)
 for lines in valid + invalid:
     log = "".join(f"[ 1.0] shiba-wlan-pcie: {line}\n" for line in lines)
     proc = subprocess.run(["sh", "-c", check], text=True, input=log, capture_output=True)

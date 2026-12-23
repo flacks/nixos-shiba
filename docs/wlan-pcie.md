@@ -1119,11 +1119,13 @@ controls, unchanged boot ranges and slot flags, and working USB SSH.
 
 ## Channel 1 PHY shutdown and calibration
 
-**The shutdown diagnostic [restores the level clock](#level-restoration-after-power-down)
-but still returns `-EHOSTDOWN` at PMU `0xc1`.** The driver keeps
-the analog register checks restricted to PMU `0x01`.
+The shutdown diagnostic checks the external clocks and isolation
+at PMU `0xc1`. It can check the analog registers only if the PMU
+stays at `0x01`. A successful clock check leaves the final analog
+state unknown.
 Plan a clean restart to the regular image immediately after collecting
-the result. Keep calibration in the host model until shutdown passes.
+the result. Keep calibration in the host model until it can restore
+the clocks in the same PMU state.
 
 Both actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
 Boot it afresh for each action and run the [read-only checks](#read-only-check)
@@ -1164,8 +1166,8 @@ steps must have succeeded. The driver checks that PERST is still an
 output low and WL_REG_ON an input low before reading the gate.
 
 Only an exact `0x10141` permits the write. The driver clears bit 0,
-reads the same register to flush the write and waits 10 µs. It reports
-`cleared` only for an exact `0x10140` readback. An unexpected initial
+reads the same register to flush the write and waits 10 µs. Only an
+exact `0x10140` readback permits further checks. An unexpected initial
 word gives `clear skipped` and an unexpected readback gives
 `unconfirmed`. The driver never retries the write. The calibration
 action skips the request clear and the following checks.
@@ -1188,18 +1190,30 @@ level to be zero. The driver writes SOC `0x4000` once and takes two
 more samples with the same checks and delay. It never retries a failed
 restore or reads PHY, PCS or ELBI registers in this path.
 
-A report of `samples=2+2` means both pairs passed. A `stopped`
-report identifies the target level, sample and step. The target is
-`0x14` before the write and zero afterward. Ignore fields after that step.
-An access error also invalidates the failing field. The driver prints
-the sample report before the earlier gate and PMU results so serial
-logging stays outside the measurement interval. It still returns
-`-EHOSTDOWN` to block further access to the powered-down PHY.
+At `0xc1`, the access check still returns `-EHOSTDOWN` internally
+to prevent further PHY reads. The shutdown action accepts this result
+only after both pairs pass. It restores isolation to `0xc0` and checks
+the pins before printing the clock and isolation records. The separate
+PERST record follows only when the pin has returned to input low.
+Require all three lines in order after the initial boot snapshot.
 
-A successful shutdown requires the power controls, input and source
-to match the expected shutdown values, the external PLL to stop and the
-level word, isolation and pins to return to their original settings.
-Reboot before the next trial.
+```text
+PMA clocks pmu=000000c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2+2
+PMA down isolation=000000c0 analog=skipped
+PERST input-low, output-low, input-low verified
+```
+
+A `stopped` report identifies the target level, sample and step.
+The target is `0x14` before the write and zero afterward. Ignore
+fields after that step. An access error also invalidates the failing
+field. On failure the driver prints the sample report before the
+earlier gate and PMU results to keep serial output outside the
+measurement interval.
+
+If the PHY remains accessible at `0x01`, the driver checks the power
+controls, internal PLL, input and source before stopping the external
+PLL. This path requires the full analog report. Neither path permits
+a second action on the same boot.
 
 The separate `shiba-wlan-pma-cal` action is untested on the Pixel.
 It also checks the Broadcom device type, the absence of both
@@ -1239,7 +1253,9 @@ of all four samples after the clear. It injects an error and a changed
 value at each of seven steps in each sample, 56 cases in total.
 It also drops the level write and checks that the driver reports the
 stale level without retrying. It rejects other PCIe register accesses
-after loss of PHY access.
+after loss of PHY access. Six more tests cover an isolation write
+error, a retry, readback drift, either pin changing and a failed
+PERST release. The report checker rejects partial and mixed results.
 
 ### NixOS shutdown results
 
@@ -1397,6 +1413,22 @@ matched the baseline. Both return boots had the original isolation
 state, five GPIOs, 27 clocks and three ELBI registers. The temporary
 PHY controls were absent.
 
+### Clock and isolation recovery
+
+On a fresh USB boot, the shutdown action returned success with the
+three [clock and isolation records](#channel-1-phy-shutdown-and-calibration).
+UART and the kernel log agreed. With PERST held low, two samples at
+level `0x14` and two at zero showed the external PLL gated and lock
+status zero. The PMU returned to `0xc0`. The driver skipped the final
+analog reads. Neither internal PLL state after shutdown nor rail power
+was measured.
+
+PERST was output low in six consecutive samples out of 62. The other
+56 matched the input baseline and WL_REG_ON stayed low. The five
+pins returned to their original state. All eight follow-up checks
+matched the original 27 clocks and five ELBI settings. A 1 MiB USB
+echo, automatic unlock and the encrypted header check passed.
+
 ## Stock PMU observer
 
 Use the [stock clock observer](#stock-clock-observer) overlay with
@@ -1480,11 +1512,10 @@ clear after two PMU samples with bit 10 clear.
 
 ## Remaining work
 
-1. Separate the [verified clock cleanup](#level-restoration-after-power-down)
-   at PMU `0xc1` from the analog checks at `0x01`. Report the
-   measured result for each path without claiming skipped PHY reads.
-   Test shutdown and isolation recovery again under reset before
-   enabling the same cleanup for calibration.
+1. Extend the [verified clock cleanup](#clock-and-isolation-recovery)
+   at PMU `0xc1` to the calibration action. Check internal lock, clock
+   recovery and offset calibration under reset before shutdown. Keep
+   the post-shutdown analog checks restricted to `0x01`.
 2. Establish the inherited settings for the next part of
    [link setup][after-config] while keeping PERST low. After calibration
    the stock driver writes `1` to [ELBI `0x1078`][dbi-exit] to disable

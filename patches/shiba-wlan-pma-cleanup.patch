@@ -1,0 +1,144 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 51f2abfc662cbdbc881cb7207ba2ce99c06fd826..f1f9d98bdaa474d2a4887e5d99e4d8d9226fb2e9 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -473,6 +473,7 @@ struct shiba_phy_io {
+ };
+ 
+ struct shiba_phy_pll_trace {
++	struct shiba_pll_sample down_clocks;
+ 	u32 before;
+ 	u32 locked;
+ 	u32 osc;
+@@ -487,6 +488,7 @@ struct shiba_phy_pll_trace {
+ 	u32 offset_done;
+ 	bool oscillator;
+ 	bool gate_pending;
++	bool down_clocks_restored;
+ };
+ 
+ static bool shiba_pma_test(enum shiba_wlan_action action)
+@@ -940,6 +942,11 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 	if (pma) {
+ 		int shutdown = shiba_pma_shutdown(regs, trace, !ret && action == SHIBA_WLAN_DOWN);
+ 
++		/* Clock cleanup completed without reopening the powered-down PHY. */
++		if (shutdown == -EHOSTDOWN && trace->down_clocks_restored) {
++			trace->gate_pending = false;
++			return ret;
++		}
+ 		if (ret || shutdown)
+ 			pr_err("PMA pll=%x cdr=%x offset=%x calibration=%d shutdown=%d\n",
+ 			       trace->pll, trace->cdr, trace->offset_done, ret, shutdown);
+@@ -1004,7 +1011,7 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 		ret = -EBUSY;
+ 	if (!ret && gate) {
+ 		ret = shiba_gate_cycle(regs, running, trace, action);
+-		if (trace->gate_pending)
++		if (trace->gate_pending || trace->down_clocks_restored)
+ 			return ret;
+ 		cycled = true;
+ 	}
+@@ -1178,6 +1185,16 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	ret = shiba_wlan_low(perst, GPIO_LINE_DIRECTION_OUT);
+ 	if (!ret)
+ 		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_IN);
++	if (trace.down_clocks_restored) {
++		if (ret)
++			return ret;
++		/* Only the external clocks and isolation have final readbacks. */
++		pr_info("PMA clocks pmu=%08x gate=%08x status=%08x level=%08x/%08x source=%08x samples=2+2\n",
++			SHIBA_PMA_DOWN_BYPASS, trace.down_clocks.control, trace.down_clocks.status,
++			SHIBA_LEVEL_OSC, trace.down_clocks.level, trace.down_clocks.source);
++		pr_info("PMA down isolation=%08x analog=skipped\n", before);
++		return 0;
++	}
+ 	if (!ret && action == SHIBA_WLAN_LEVEL)
+ 		pr_info("Level clock %08x/%08x/%08x source=%08x\n",
+ 			levels[0], levels[1], levels[2], first.source);
+diff --git a/drivers/soc/samsung/shiba-wlan-pma.h b/drivers/soc/samsung/shiba-wlan-pma.h
+index baa4e6b0583b11ebc4d16a4ca4a9b3ee43d3683d..75a401ae7707a13c553c725f0e6536d0b84ca68d 100644
+--- a/drivers/soc/samsung/shiba-wlan-pma.h
++++ b/drivers/soc/samsung/shiba-wlan-pma.h
+@@ -180,7 +180,8 @@ static int shiba_pma_restore_nak(const struct shiba_phy_io *regs)
+  * single level restore. The initial PLL idle check required a zero
+  * level. Do not touch PHY, PCS or ELBI, even after a successful restore.
+  */
+-static void shiba_pma_restore_level(const struct shiba_phy_io *regs)
++static bool shiba_pma_restore_level(const struct shiba_phy_io *regs,
++				    struct shiba_pll_sample *restored)
+ {
+ 	struct shiba_pll_sample s;
+ 	u32 target = SHIBA_LEVEL_OSC;
+@@ -228,17 +229,18 @@ static void shiba_pma_restore_level(const struct shiba_phy_io *regs)
+ 			writel(target, regs->soc);
+ 		}
+ 	}
+-	pr_err("PMA after clear pmu=%08x gate=%08x status=%08x level=%08x/%08x source=%08x samples=2+2\n",
+-	       pmu, s.control, s.status, SHIBA_LEVEL_OSC, s.level, s.source);
+-	return;
++	*restored = s;
++	return true;
+ 
+ stop:
+ 	pr_err("PMA after clear stopped target=%08x sample=%d step=%s error=%d pmu=%08x gate=%08x status=%08x level=%08x source=%08x\n",
+ 	       target, i % 2 + 1, step, ret, pmu, s.control, s.status, s.level, s.source);
++	return false;
+ }
+ 
+ /* Flush the request clear and allow the stock 10 us delay before sampling. */
+-static void shiba_pma_clear_request(const struct shiba_phy_io *regs)
++static bool shiba_pma_clear_request(const struct shiba_phy_io *regs,
++				    struct shiba_pll_sample *restored)
+ {
+ 	void __iomem *udbg = regs->udbg;
+ 	u32 control = readl(udbg);
+@@ -246,18 +248,20 @@ static void shiba_pma_clear_request(const struct shiba_phy_io *regs)
+ 
+ 	if (control != (SHIBA_PLL_CTRL_GATED | SHIBA_PLL_INIT)) {
+ 		pr_err("PMA shutdown UDBG c700=%08x clear skipped\n", control);
+-		return;
++		return false;
+ 	}
+ 	writel(control & ~SHIBA_PLL_INIT, udbg);
+ 	after = readl(udbg);
+ 	udelay(10);
+-	if (after == SHIBA_PLL_CTRL_GATED)
+-		shiba_pma_restore_level(regs);
++	if (after == SHIBA_PLL_CTRL_GATED && shiba_pma_restore_level(regs, restored))
++		return true;
+ 	pr_err("PMA shutdown UDBG c700=%08x/%08x %s\n", control, after,
+ 	       after == SHIBA_PLL_CTRL_GATED ? "cleared" : "unconfirmed");
++	return false;
+ }
+ 
+-static int shiba_pma_check_access(const struct shiba_phy_io *regs, bool clear_request)
++static int shiba_pma_check_access(const struct shiba_phy_io *regs,
++				  struct shiba_phy_pll_trace *t, bool clear_request)
+ {
+ 	unsigned int first = ~0U, last = ~0U;
+ 	int ret, retry;
+@@ -271,8 +275,12 @@ static int shiba_pma_check_access(const struct shiba_phy_io *regs, bool clear_re
+ 	retry = regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &last);
+ 	if (clear_request && !ret && !retry && first == SHIBA_PMA_DOWN_BYPASS &&
+ 	    last == first && !shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT) &&
+-	    !shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN))
+-		shiba_pma_clear_request(regs);
++	    !shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN) &&
++	    shiba_pma_clear_request(regs, &t->down_clocks)) {
++		/* Keep the access guard even after a successful clock restore. */
++		t->down_clocks_restored = true;
++		return -EHOSTDOWN;
++	}
+ 
+ 	pr_err("PMA shutdown PMU=%08x/%08x errors=%d/%d\n", first, last, ret, retry);
+ 	if (retry || last != SHIBA_PHY_ACTIVE)
+@@ -312,7 +320,7 @@ static int shiba_pma_shutdown(const struct shiba_phy_io *regs, struct shiba_phy_
+ 	}
+ 	if (shiba_pma_power_down(regs))
+ 		ret = -EIO;
+-	access = shiba_pma_check_access(regs, clear_request && !ret);
++	access = shiba_pma_check_access(regs, t, clear_request && !ret);
+ 	if (access == -EHOSTDOWN)
+ 		return access;
+ 	if (access)
