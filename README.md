@@ -122,6 +122,9 @@ reset. Both changed bits read back correctly with PMU bit 10 clear.
 The [combined test](docs/wlan-pcie.md#ordered-settings-on-the-pixel-8)
 kept L2 gating set across PHY input closure, verified L1 exit and
 Gen3 alongside it, then restored all three in reverse order.
+The [stock power trace](docs/wlan-pcie.md#pixel-8-endpoint-timing)
+captured 16 link starts. Both power-ups gave the chip over 200 ms
+before the first controller clock request.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

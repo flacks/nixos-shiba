@@ -2210,12 +2210,95 @@ two readbacks of all 36 boot ranges. The encrypted header and
 slot flags stayed unchanged. The regular development image passed
 the same checks on return with all temporary PHY controls absent.
 
+## Stock endpoint timing
+
+The [power observer](../tests/wlan-reference/power-observer.c) timestamps
+completed 32-bit accesses by the signed drivers. It registers only
+post-read and post-write callbacks and issues no MMIO accesses.
+Use a separate build of the [stock observer](#stock-clock-observer).
+Use the same signed-module and image checks and only the matching A
+installation. A temporary Android boot mounts Android storage.
+
+```sh
+python3 -B tests/wlan-reference/overlay.py --power < "$ack/lib/devres.c" > "$overlay/lib/devres.c"
+cp tests/wlan-reference/power-observer.c "$overlay/lib/clock-observer.c"
+cp tests/wlan-reference/clock-observer.h "$overlay/lib/"
+cat "$ack/lib/Makefile" > "$overlay/lib/Makefile"
+printf '\nobj-y += clock-observer.o\n' >> "$overlay/lib/Makefile"
+python3 -B tests/wlan-reference/test-power.py
+```
+
+The [pin controller][pin-mapping] uses `devm_ioremap` directly.
+The overlay follows the lifetime of the 4 KiB mapping at
+`0x13040000`. The [Zuma GPH3 bank][pin-bank] starts at offset zero.
+The observer keeps fields for pins 0, 1, 4 and 5 only. It masks
+the two GPS pins before recording any data. It also follows the
+three channel 1 PCIe mappings below and drops each on unmap.
+
+| Window | Recorded offsets in hex | Access |
+| --- | --- | --- |
+| GPH3 | 0000 mux, 0004 data | Read and write |
+| GPH3 | 0008 pull, 000c drive | Write |
+| SOC | 4000 level clock | Write |
+| PHY | 032c input, 000c final shutdown word | Write, only 0xa at 000c |
+| ELBI | 03a4 reset, 1078 L1 exit, 0054 training | Write |
+
+Use the callback timestamps in nanoseconds. Serial output is batched
+and may arrive much later. Consecutive identical reads collapse to one.
+The worker stops after 90 rounds or 384 records. Check the final
+counts, the four mappings and the complete sequence before using
+any interval. The [checker](../tests/wlan-reference/power_trace.py)
+prints timing and counts only.
+
+```sh
+python3 -B tests/wlan-reference/power_trace.py < "$private_serial_log"
+```
+
+### Pixel 8 endpoint timing
+
+The 384-record buffer filled after 16 starts and 15 shutdowns.
+These counts cover the captured interval only. The stock driver
+configured WL_REG_ON as a low output and PERST as a low output
+24.943 µs later. Both remained low until the first enable request.
+
+| Interval | First enable | Second enable |
+| --- | ---: | ---: |
+| WL_REG_ON high to SOC 4000 clock request | 228.967 ms | 213.168 ms |
+| WL_REG_ON high to PERST high | 236.380 ms | 220.440 ms |
+
+On the first start the driver selected CLKREQ function 2 at
+228.714 ms after WL_REG_ON went high. It left the mux selected
+across the first power-off. The DAT read immediately before
+each of the 16 PERST releases showed WL_REG_ON high, PERST low
+and the CLKREQ bit clear. DAT on a muxed pin does not establish
+the time of an electrical transition. The pull and drive words
+after setup were `0x100031` and `0x33` after masking.
+
+The first power-off drove PERST low, stopped link training,
+pulsed soft reset and powered down the PHY. WL_REG_ON went low
+19.278 ms after PERST and stayed low for 204.316 ms. The signed
+Wi-Fi driver logged requested sleeps of 10 ms on power-off and
+200 ms on power-on. These are separate from the observed spacing
+between requests.
+
+For the next 14 shutdowns WL_REG_ON stayed high. Two additional
+PHY power-down writes followed reapplication of the pin state.
+Across all starts, the interval from the clock request to PERST
+high was 7.144–14.584 ms. The [stock driver][link] then waited
+15.660–20.909 ms from PERST high to enabling link training.
+These are observed intervals on one handset, including scheduling
+delays. They do not establish hardware minimum times.
+
+[pin-mapping]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pinctrl/gs/pinctrl-samsung.c#1142
+[pin-bank]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pinctrl/gs/pinctrl-gs.c#281
+
 ## Remaining work
 
-1. Establish the stock timing of WL_REG_ON relative to PERST,
-   CLKREQ and PHY calibration during power-up and shutdown. Check
-   pin ownership and the off state before testing endpoint power
-   under reset. The ordered settings test kept WL_REG_ON low.
+1. Test WL_REG_ON with PERST held low and the PHY isolated.
+   The [stock timing](#pixel-8-endpoint-timing) leaves a window
+   before the first mux and clock changes. Check both outputs and
+   the return to the original pin state before combining endpoint
+   power with controller setup.
 2. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
