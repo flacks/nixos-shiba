@@ -1,0 +1,264 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index a2b15fc394a5781c183e4705526c92e05ca4e8d5..894544ba5927e03d3019ad244f996ad4da9bc8e4 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -53,6 +53,8 @@ config SHIBA_WLAN_PHY_TEST
+ 	  restore isolation. A separate trigger also exercises the external
+ 	  PLL gate without switching clock sources. A level clock test keeps
+ 	  the PHY on the oscillator and restores the original level word.
++	  A combined test switches the level clock back before closing the
++	  external PLL gate, leaving the PHY source untouched throughout.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index df03e6e4b8c988a848838040855cd5ddff4b130d..3187322d66bff1f37b1ef902be8be12c6426fc85 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -128,6 +128,7 @@ static const struct file_operations shiba_wlan_phy_fops;
+ static const struct file_operations shiba_wlan_pll_fops;
+ static const struct file_operations shiba_wlan_state_fops;
+ static const struct file_operations shiba_wlan_level_fops;
++static const struct file_operations shiba_wlan_joint_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -161,6 +162,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_state_fops);
+ 		debugfs_create_file("shiba-wlan-level", 0200, NULL, NULL,
+ 				    &shiba_wlan_level_fops);
++		debugfs_create_file("shiba-wlan-level-pll", 0200, NULL, NULL,
++				    &shiba_wlan_joint_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -383,6 +386,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_PLL,
+ 	SHIBA_WLAN_PHY_STATE,
+ 	SHIBA_WLAN_LEVEL,
++	SHIBA_WLAN_JOINT,
+ };
+ 
+ #ifdef CONFIG_SHIBA_WLAN_PHY_TEST
+@@ -414,6 +418,7 @@ struct shiba_phy_io {
+ struct shiba_phy_pll_trace {
+ 	u32 before;
+ 	u32 locked;
++	u32 osc;
+ 	u32 after;
+ };
+ 
+@@ -560,22 +565,13 @@ static int shiba_phy_pll_pair(const struct shiba_phy_io *regs,
+ 	return 0;
+ }
+ 
+-static int shiba_pll_cycle(const struct shiba_phy_io *regs,
++static int shiba_pll_start(const struct shiba_phy_io *regs,
+ 			   const struct shiba_pll_sample *before,
+ 			   struct shiba_pll_sample *running, struct shiba_phy_pll_trace *trace)
+ {
+ 	void __iomem *udbg = regs->udbg;
+ 	u32 control, status = 0;
+-	int ret, stop;
+-
+-	/* Only the measured channel 1 state, with both selectors on the oscillator. */
+-	if (!shiba_pll_idle(before))
+-		return -EBUSY;
+-	ret = shiba_phy_pll_pair(regs, before, &trace->before);
+-	if (ret)
+-		return ret;
+-	if (trace->before || readl(udbg) != before->control)
+-		return -EBUSY;
++	int ret;
+ 
+ 	/* Zuma phy_all_pwrdn_clear sets bit 0 and waits 100 us. Bit 1 is clear. */
+ 	writel(before->control | SHIBA_PLL_INIT, udbg);
+@@ -595,17 +591,10 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 	if (!ret)
+ 		ret = shiba_phy_pll_pair(regs, running, &trace->locked);
+ 
+-	/* Even a failed readback may have started the PLL. */
+-	stop = shiba_pll_stop(regs->soc, udbg, before);
+-	if (!stop && !ret) {
+-		ret = shiba_phy_pll_pair(regs, before, &trace->after);
+-		if (!ret && trace->after != trace->before)
+-			ret = -EAGAIN;
+-	}
+-	if (ret || stop)
+-		pr_err("PLL error=%d stop=%d gate=%08x lock=%08x repeat=%08x\n",
+-		       ret, stop, control, status, running->status);
+-	return stop ? stop : ret;
++	if (ret)
++		pr_err("PLL error=%d gate=%08x lock=%08x repeat=%08x\n",
++		       ret, control, status, running->status);
++	return ret;
+ }
+ 
+ /* Only the channel 1 level clock changes. Keep the external PLL gated. */
+@@ -630,16 +619,23 @@ static int shiba_level_pair(const struct shiba_phy_io *regs, u32 level, u32 *wor
+ 	return 0;
+ }
+ 
+-static int shiba_level_restore(const struct shiba_phy_io *regs, u32 *word)
++/* Cleanup must still run if a pin check failed, but needs a live SOC window. */
++static bool shiba_phy_accessible(const struct shiba_phy_io *regs)
+ {
+ 	unsigned int active;
++
++	return !regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &active) &&
++	       active == SHIBA_PHY_ACTIVE;
++}
++
++static int shiba_level_restore(const struct shiba_phy_io *regs, u32 *word)
++{
+ 	u32 value;
+ 	int i;
+ 
+ 	/* The initial word was zero. Undo only the bits we could have set. */
+ 	for (i = 0; i < 2; i++) {
+-		if (regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &active) ||
+-		    active != SHIBA_PHY_ACTIVE)
++		if (!shiba_phy_accessible(regs))
+ 			continue;
+ 		value = readl(regs->soc);
+ 		if (value == ~0U)
+@@ -680,6 +676,86 @@ static int shiba_level_cycle(const struct shiba_phy_io *regs,
+ 	return restore ? restore : ret;
+ }
+ 
++/* Switch the level clock back to the oscillator before closing the PLL gate. */
++static int shiba_level_shutdown(const struct shiba_phy_io *regs, u32 *word)
++{
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		if (!shiba_phy_accessible(regs))
++			continue;
++		if (readl(regs->soc) != SHIBA_LEVEL_ON)
++			continue;
++		writel(SHIBA_LEVEL_OSC, regs->soc);
++		*word = readl(regs->soc);
++		if (*word == SHIBA_LEVEL_OSC)
++			return i ? -EAGAIN : 0;
++	}
++	return -EIO;
++}
++
++static int shiba_pll_cycle(const struct shiba_phy_io *regs,
++			   const struct shiba_pll_sample *before,
++			   struct shiba_pll_sample *running, struct shiba_phy_pll_trace *trace,
++			   u32 *levels)
++{
++	struct shiba_pll_sample expected = *before;
++	int ret, shutdown = 0, stop, restore;
++
++	if (!shiba_pll_idle(before))
++		return -EBUSY;
++	ret = shiba_phy_pll_pair(regs, before, &trace->before);
++	if (ret)
++		return ret;
++	if (trace->before || readl(regs->udbg) != before->control)
++		return -EBUSY;
++
++	if (levels) {
++		writel(SHIBA_LEVEL_ON, regs->soc);
++		ret = shiba_level_pair(regs, SHIBA_LEVEL_ON, &levels[0]);
++		if (ret)
++			goto restore_level;
++		expected.level = levels[0];
++	}
++
++	/* Even a failed readback may have started the PLL. */
++	ret = shiba_pll_start(regs, &expected, running, trace);
++	if (levels) {
++		shutdown = shiba_level_shutdown(regs, &levels[1]);
++		if (!ret && !shutdown) {
++			struct shiba_pll_sample osc = *running;
++
++			osc.level = levels[1];
++			ret = shiba_phy_pll_pair(regs, &osc, &trace->osc);
++		}
++		expected.level = SHIBA_LEVEL_OSC;
++		if (!shiba_phy_accessible(regs)) {
++			ret = -EIO;
++			if (!shiba_phy_accessible(regs)) {
++				pr_err("PLL stop unconfirmed, level restore skipped after PHY access loss\n");
++				return -EIO;
++			}
++		}
++	}
++	stop = shiba_pll_stop(regs->soc, regs->udbg, &expected);
++	if (stop || shutdown) {
++		pr_err("PLL stop=%d level shutdown=%d\n", stop, shutdown);
++		ret = stop ? stop : shutdown;
++	}
++restore_level:
++	if (levels) {
++		restore = shiba_level_restore(regs, &levels[2]);
++		if (restore)
++			return restore;
++	}
++	if (ret)
++		return ret;
++	ret = shiba_phy_pll_pair(regs, before, &trace->after);
++	if (!ret && trace->after != trace->before)
++		return -EAGAIN;
++	return ret;
++}
++
+ static int shiba_phy_restore(struct regmap *map, unsigned int before)
+ {
+ 	unsigned int val;
+@@ -714,6 +790,7 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	struct regmap *map = regs->map;
+ 	bool test_state = action == SHIBA_WLAN_PHY_STATE;
+ 	bool test_pll = action == SHIBA_WLAN_PLL;
++	bool joint = action == SHIBA_WLAN_JOINT;
+ 	u32 levels[3] = {};
+ 	const char *stage = "set";
+ 	unsigned int before, active = 0;
+@@ -771,9 +848,9 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 			     memcmp(&state[0], &state[1], sizeof(state[0]))))
+ 			ret = -EAGAIN;
+ 	}
+-	if (!ret && test_pll) {
+-		stage = "PLL gate";
+-		ret = shiba_pll_cycle(regs, &first, &running, &trace);
++	if (!ret && (test_pll || joint)) {
++		stage = joint ? "level and PLL" : "PLL gate";
++		ret = shiba_pll_cycle(regs, &first, &running, &trace, joint ? levels : NULL);
+ 	}
+ 	if (!ret && action == SHIBA_WLAN_LEVEL) {
+ 		stage = "level clock";
+@@ -795,6 +872,10 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	if (!ret && action == SHIBA_WLAN_LEVEL)
+ 		pr_info("Level clock %08x/%08x/%08x source=%08x\n",
+ 			levels[0], levels[1], levels[2], first.source);
++	if (!ret && joint)
++		pr_info("Level PLL gate=%08x status=%08x source=%08x level=%08x/%08x/%08x 0a80=%08x/%08x/%08x/%08x\n",
++			running.control, running.status, running.source, levels[0], levels[1],
++			levels[2], trace.before, trace.locked, trace.osc, trace.after);
+ 	if (!ret && test_pll)
+ 		pr_info("PLL locked, gate=%08x status=%08x level=%08x source=%08x, gate restored, 0a80=%08x/%08x/%08x\n",
+ 			running.control, running.status, running.level, running.source,
+@@ -836,7 +917,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	    !udbg || udbg->start != 0x13150000 || resource_size(udbg) != 0xd000)
+ 		return -ENODEV;
+ 
+-	if (action == SHIBA_WLAN_PHY_STATE || action == SHIBA_WLAN_PLL) {
++	if (action == SHIBA_WLAN_PHY_STATE || action == SHIBA_WLAN_PLL ||
++	    action == SHIBA_WLAN_JOINT) {
+ 		phy = platform_get_resource_byname(pdev, IORESOURCE_MEM, "phy");
+ 		if (!phy || phy->start != 0x13160000 || resource_size(phy) != 0x3000)
+ 			return -ENODEV;
+@@ -1071,4 +1153,10 @@ static int shiba_wlan_level_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_LEVEL, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_level_fops, NULL, shiba_wlan_level_set, "%llu\n");
++
++static int shiba_wlan_joint_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_JOINT, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_joint_fops, NULL, shiba_wlan_joint_set, "%llu\n");
+ #endif
