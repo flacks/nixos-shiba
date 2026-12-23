@@ -128,6 +128,9 @@ before the first controller clock request.
 On NixOS, a [Wi-Fi enable pulse](docs/wlan-pcie.md#pixel-8-enable-result)
 with PERST held low and the PHY isolated brought CLKREQ low in
 10 consecutive samples. It returned high when enable went low.
+The [CLKREQ test](docs/wlan-pcie.md#pixel-8-clkreq-result) then
+selected PCIe function 2 with Wi-Fi enabled, checked all five pin
+settings under reset and restored them before power-off.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

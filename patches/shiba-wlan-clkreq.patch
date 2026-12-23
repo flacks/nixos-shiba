@@ -1,0 +1,329 @@
+diff --git a/drivers/pinctrl/samsung/pinctrl-samsung.c b/drivers/pinctrl/samsung/pinctrl-samsung.c
+index b0a0aee7c2bf7fa19552e0fad35b83f29c8c83cf..dc7e57cf9da4494d5f4a7d535588c7c8876e4966 100644
+--- a/drivers/pinctrl/samsung/pinctrl-samsung.c
++++ b/drivers/pinctrl/samsung/pinctrl-samsung.c
+@@ -17,7 +17,9 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/err.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/gpio/driver.h>
++#include <linux/gpio/machine.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/irqdomain.h>
+@@ -26,6 +28,7 @@
+ #include <linux/property.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/soc/samsung/shiba.h>
+ #include <linux/spinlock.h>
+ 
+ #include "../core.h"
+@@ -1084,6 +1087,114 @@ static int samsung_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
+ 	}
+ }
+ 
++#ifdef CONFIG_SHIBA_WLAN_PHY_TEST
++/*
++ * The inherited active state also changes wake IRQs and sleep settings.
++ * Use only the five fields below on the three claimed GPH3 pins, in the
++ * order observed on Shiba. The provider serializes each bank RMW.
++ */
++static const struct shiba_pin_change {
++	unsigned int line;
++	enum pincfg_type type;
++	unsigned int idle, active;
++} shiba_clkreq_fields[] = {
++	{ 1, PINCFG_TYPE_FUNC, 0, 2 },
++	{ 1, PINCFG_TYPE_PUD,  1, 3 },
++	{ 1, PINCFG_TYPE_DRV,  0, 3 },
++	{ 0, PINCFG_TYPE_DRV,  0, 3 },
++	{ 4, PINCFG_TYPE_PUD,  1, 0 },
++};
++
++static bool shiba_pin_state(struct device *port, struct gpio_chip *gc, int index,
++			    const char *pin, u32 function, int pull, u32 drive)
++{
++	struct device_node *np __free(device_node) =
++		of_parse_phandle(port->of_node, "pinctrl-0", index);
++	const char *name;
++	u32 val;
++
++	return np && np->parent == gc->parent->of_node &&
++	       of_property_count_strings(np, "samsung,pins") == 1 &&
++	       !of_property_read_string(np, "samsung,pins", &name) && !strcmp(name, pin) &&
++	       !of_property_read_u32(np, "samsung,pin-function", &val) && val == function &&
++	       !of_property_read_u32(np, "samsung,pin-drv", &val) && val == drive &&
++	       (pull < 0 ? !of_property_present(np, "samsung,pin-pud") :
++		!of_property_read_u32(np, "samsung,pin-pud", &val) && val == pull);
++}
++
++struct gpio_desc *shiba_clkreq_claim(struct device *port, struct gpio_desc *perst,
++				     struct gpio_desc *enable)
++{
++	struct gpio_device *gdev = gpiod_to_gpio_device(perst);
++	struct gpio_chip *gc = gpiod_to_chip(perst);
++
++	if (!gc || gc->get_direction != samsung_gpio_get_direction ||
++	    gc->ngpio != 6 || strcmp(gc->label, "gph3") ||
++	    gpio_device_get_desc(gdev, 0) != perst || gpio_device_get_desc(gdev, 4) != enable ||
++	    gpiochip_line_is_irq(gc, 1) ||
++	    !shiba_pin_state(port, gc, 0, "gph3-1", 2, 3, 3) ||
++	    !shiba_pin_state(port, gc, 1, "gph3-0", 1, -1, 3) ||
++	    !shiba_pin_state(port, gc, 2, "gph3-4", 1, 0, 0))
++		return ERR_PTR(-ENODEV);
++	return gpiochip_request_own_desc(gc, 1, "shiba-clkreq", GPIO_ACTIVE_HIGH, GPIOD_ASIS);
++}
++
++static int shiba_clkreq_field(struct samsung_pin_bank *bank, const struct shiba_pin_change *f,
++			      bool active, bool write)
++{
++	struct pinctrl_dev *pctldev = bank->drvdata->pctl_dev;
++	unsigned int pin = bank->pin_base + f->line;
++	unsigned int want = active ? f->active : f->idle;
++	unsigned long cfg = PINCFG_PACK(f->type, 0);
++	int ret;
++
++	ret = samsung_pinconf_get(pctldev, pin, &cfg);
++	if (ret || PINCFG_UNPACK_VALUE(cfg) == want)
++		return ret;
++	if (!write || PINCFG_UNPACK_VALUE(cfg) != (active ? f->idle : f->active))
++		return -EBUSY;
++	cfg = PINCFG_PACK(f->type, want);
++	ret = samsung_pinconf_set(pctldev, pin, &cfg, 1);
++	if (ret)
++		return ret;
++	ret = samsung_pinconf_get(pctldev, pin, &cfg);
++	if (ret)
++		return ret;
++	return PINCFG_UNPACK_VALUE(cfg) == want ? 0 : -EIO;
++}
++
++int shiba_clkreq_check(struct gpio_desc *clkreq, bool active)
++{
++	struct samsung_pin_bank *bank = gpiochip_get_data(gpiod_to_chip(clkreq));
++	int ret, i;
++
++	for (i = 0; i < ARRAY_SIZE(shiba_clkreq_fields); i++) {
++		ret = shiba_clkreq_field(bank, &shiba_clkreq_fields[i], active, false);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++int shiba_clkreq_switch(struct gpio_desc *clkreq, bool active)
++{
++	struct samsung_pin_bank *bank = gpiochip_get_data(gpiod_to_chip(clkreq));
++	int first = 0, i;
++
++	/* Unwind in reverse, continuing past a failed restore. */
++	for (i = 0; i < ARRAY_SIZE(shiba_clkreq_fields); i++) {
++		int idx = active ? i : ARRAY_SIZE(shiba_clkreq_fields) - 1 - i;
++		int ret = shiba_clkreq_field(bank, &shiba_clkreq_fields[idx], active, true);
++
++		if (ret && active)
++			return ret;
++		if (ret && !first)
++			first = ret;
++	}
++	return first;
++}
++#endif
++
+ static const struct gpio_chip samsung_gpiolib_chip = {
+ 	.request = gpiochip_generic_request,
+ 	.free = gpiochip_generic_free,
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 3e29d67608da0d87375f12bbc74c0be79c80bbec..26dc5167bc81ad0c604a1fa5168dbacd75400288 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -80,7 +80,9 @@ config SHIBA_WLAN_PHY_TEST
+ 	  input closure, either alone or while applying L1 exit and Gen3
+ 	  in turn and restoring all three settings in reverse order.
+ 	  A separate power test pulses WL_REG_ON for about 200 ms with
+-	  the PHY isolated. All actions keep the endpoint in reset.
++	  the PHY isolated. Another test selects and restores the CLKREQ
++	  mux, pull and drive settings during the pulse, leaving both
++	  wake pins alone. All actions keep the endpoint in reset.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index f59a3f11fb7a96f36029e952690f5f3976ca89de..149e33760ab64e285f83ccaba703d016cc1db15e 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -147,6 +147,7 @@ static const struct file_operations shiba_wlan_eq_cycle_fops;
+ static const struct file_operations shiba_wlan_hold_fops;
+ static const struct file_operations shiba_wlan_sequence_fops;
+ static const struct file_operations shiba_wlan_power_fops;
++static const struct file_operations shiba_wlan_clkreq_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -216,6 +217,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_sequence_fops);
+ 		debugfs_create_file("shiba-wlan-power", 0200, NULL, NULL,
+ 				    &shiba_wlan_power_fops);
++		debugfs_create_file("shiba-wlan-clkreq", 0200, NULL, NULL,
++				    &shiba_wlan_clkreq_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -474,6 +477,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_L2_HOLD,
+ 	SHIBA_WLAN_SEQUENCE,
+ 	SHIBA_WLAN_POWER,
++	SHIBA_WLAN_CLKREQ,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -1871,8 +1875,49 @@ static int shiba_power_low(struct gpio_desc *pin, int dir, int *result)
+ 	return ret;
+ }
+ 
++static int shiba_clkreq_input(struct gpio_desc *clkreq, int level)
++{
++	int ret = shiba_clkreq_check(clkreq, false);
++
++	if (ret)
++		return ret;
++	ret = gpiod_get_raw_value_cansleep(clkreq);
++	if (ret < 0)
++		return ret;
++	return ret == level ? 0 : -EBUSY;
++}
++
++static int shiba_clkreq_cycle(struct regmap *map, struct gpio_desc *perst,
++			      struct gpio_desc *enable, struct gpio_desc *clkreq)
++{
++	int i, ret, restore;
++
++	/* Sample the request as a GPIO only while the mux is in input mode. */
++	ret = shiba_clkreq_input(clkreq, 0);
++	if (ret)
++		return ret;
++	ret = shiba_clkreq_switch(clkreq, true);
++	for (i = 0; !ret && i <= 12; i++) {
++		if (i)
++			usleep_range(10000, 11000);
++		ret = shiba_power_check(map, perst, enable, true);
++		if (!ret)
++			ret = shiba_clkreq_check(clkreq, true);
++	}
++
++	restore = shiba_clkreq_switch(clkreq, false);
++	if (restore) {
++		/* Retry even an incomplete mux write, preserving the error. */
++		ret = restore;
++		restore = shiba_clkreq_switch(clkreq, false);
++	}
++	if (!restore)
++		restore = shiba_clkreq_input(clkreq, 0);
++	return restore ? restore : ret;
++}
++
+ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+-				  struct gpio_desc *enable)
++				  struct gpio_desc *enable, struct gpio_desc *clkreq)
+ {
+ 	struct regmap *map;
+ 	int i, ret;
+@@ -1884,7 +1929,13 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Follow the stock GPIO order. Do not select CLKREQ or start the PHY. */
++	if (clkreq) {
++		ret = shiba_clkreq_input(clkreq, 1);
++		if (ret)
++			return ret;
++	}
++
++	/* Follow the stock GPIO order. Keep the PHY isolated throughout. */
+ 	ret = gpiod_direction_output_raw(enable, 0);
+ 	if (!ret)
+ 		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_OUT);
+@@ -1905,6 +1956,8 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 		usleep_range(10000, 11000);
+ 		ret = shiba_power_check(map, perst, enable, true);
+ 	}
++	if (!ret && clkreq)
++		ret = shiba_clkreq_cycle(map, perst, enable, clkreq);
+ 
+ 	/* Even a failed output request may have changed the pin. */
+ 	shiba_power_low(enable, GPIO_LINE_DIRECTION_OUT, &ret);
+@@ -1917,9 +1970,19 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 		return ret;
+ 	}
+ 	shiba_power_low(perst, GPIO_LINE_DIRECTION_IN, &ret);
++	if (clkreq) {
++		int err = shiba_clkreq_input(clkreq, 1);
++
++		if (err) {
++			pr_err("CLKREQ input restore failed: %d\n", err);
++			return err;
++		}
++	}
+ 	if (!ret)
+ 		ret = shiba_power_idle(port);
+-	if (!ret)
++	if (!ret && clkreq)
++		pr_info("CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 checks=13 PERST=0 pmu=000000c0\n");
++	else if (!ret)
+ 		pr_info("WL_REG_ON output=0/1/0 input=0 PERST=0 pmu=000000c0 checks=21\n");
+ 	return ret;
+ }
+@@ -1955,8 +2018,19 @@ static int shiba_wlan_perst_test(struct device *port, const struct shiba_wlan_el
+ 		goto put_perst;
+ 
+ #ifdef CONFIG_SHIBA_WLAN_PHY_TEST
+-	if (action == SHIBA_WLAN_POWER) {
+-		ret = shiba_wlan_power_trial(port, perst, enable);
++	if (action == SHIBA_WLAN_POWER || action == SHIBA_WLAN_CLKREQ) {
++		struct gpio_desc *clkreq = NULL;
++
++		if (action == SHIBA_WLAN_CLKREQ) {
++			clkreq = shiba_clkreq_claim(port, perst, enable);
++			if (IS_ERR(clkreq)) {
++				ret = PTR_ERR(clkreq);
++				goto put_perst;
++			}
++		}
++		ret = shiba_wlan_power_trial(port, perst, enable, clkreq);
++		if (clkreq)
++			gpiochip_free_own_desc(clkreq);
+ 		goto put_perst;
+ 	}
+ #endif
+@@ -2241,4 +2315,10 @@ static int shiba_wlan_power_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_POWER, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_power_fops, NULL, shiba_wlan_power_set, "%llu\n");
++
++static int shiba_wlan_clkreq_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_CLKREQ, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_clkreq_fops, NULL, shiba_wlan_clkreq_set, "%llu\n");
+ #endif
+diff --git a/include/linux/soc/samsung/shiba.h b/include/linux/soc/samsung/shiba.h
+index 1121a7466e13fbb6636af9b997fd3209b9f54add..e92fdb9bee5aedd1dd17e9cc03d4978f6c969a5a 100644
+--- a/include/linux/soc/samsung/shiba.h
++++ b/include/linux/soc/samsung/shiba.h
+@@ -51,6 +51,14 @@ struct shiba_wlan_top {
+ int shiba_wlan_top_sample(struct shiba_wlan_top *sample);
+ #endif
+ 
++#ifdef CONFIG_SHIBA_WLAN_PHY_TEST
++struct gpio_desc;
++struct gpio_desc *shiba_clkreq_claim(struct device *port, struct gpio_desc *perst,
++				     struct gpio_desc *enable);
++int shiba_clkreq_check(struct gpio_desc *clkreq, bool active);
++int shiba_clkreq_switch(struct gpio_desc *clkreq, bool active);
++#endif
++
+ struct shiba_spi20_top_snapshot {
+ 	u32 mux, div, gate;
+ 	u32 pll_con3, pll_con8;

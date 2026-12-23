@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all twenty-one PHY test triggers in the test
+The image packer requires all twenty-two PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -2373,13 +2373,84 @@ checks matched the original state. UFS stayed active and USB passed
 a 1 MiB echo. No PCI device appeared. The test never released PERST,
 started link training or loaded Wi-Fi firmware.
 
+## CLKREQ selection under reset
+
+The inherited controller has just one pinctrl state, `active`. It
+selects five groups including both wake lines and carries power-down
+settings. It has no matching state to return those pins to their
+inherited values. This USB-only test uses the Samsung provider's
+per-pin configuration operations on three claimed lines. It checks
+the first three state references against the live device tree and
+uses the [observed order](#pixel-8-endpoint-timing) for five changes.
+
+| Line | Field | Before | Selected | Restored |
+| --- | --- | ---: | ---: | ---: |
+| GPH3-1 CLKREQ | Function | 0 | 2 | 0 |
+| GPH3-1 CLKREQ | Pull | 1 | 3 | 1 |
+| GPH3-1 CLKREQ | Drive | 0 | 3 | 0 |
+| GPH3-0 PERST | Drive | 0 | 3 | 0 |
+| GPH3-4 WL_REG_ON | Pull | 1 | 0 | 1 |
+
+Use a fresh PHY test boot after verifying the isolated enable pulse.
+The trigger accepts one attempt and shares that limit with every
+other write control.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-clkreq'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+CLKREQ must start high and read low after the initial 200 ms enable
+interval. The test reads back each change and checks all five fields,
+both output levels and PHY isolation immediately and after each of
+twelve 10–11 ms waits. It then restores the fields in reverse order
+with PERST asserted and the chip still enabled. It checks for a low
+GPIO input again before removing power, then a high input after
+shutdown. A muxed DAT sample plays no part in these input checks.
+
+The host model checks the write order, partial updates and cleanup
+with 698 injected faults. It also drops each of the ten writes in
+turn and simulates seven persistent shutdown failures. A failed
+field restore leaves the test failed even if its retry succeeds.
+Cleanup continues on the other fields and the power-down path.
+
+### Pixel 8 CLKREQ result
+
+The new action on the USB kernel completed with the BCM4398 held in
+reset. The kernel log and serial capture agreed.
+
+```text
+CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 checks=13 PERST=0 pmu=000000c0
+PERST input-low, output-low, input-low verified
+```
+
+The driver read CLKREQ high before enabling Wi-Fi, low before
+switching to PCIe, low after switching back to GPIO and high after
+power-off. All 13 checks during selection found the five target
+settings, WL_REG_ON high, PERST low and the PHY isolated.
+
+A separate loop read the pinctrl debug file 102 times. After enable
+it saw one high CLKREQ input, ten low inputs, then seven consecutive
+samples with function 2 and all four pull and drive fields selected.
+The next two samples showed the restored fields and both outputs low.
+The loop missed the short interval between mux restoration and
+power-off. Only the driver sampled the GPIO level in that interval.
+The first three and last 74 samples matched the inherited input
+state. WL_DEV_WAKE and the sampled sleep settings stayed unchanged.
+
+All eight follow-up clock and ELBI checks matched. UFS remained
+active and a 1 MiB USB transfer matched. The test did not supply a
+PCIe reference clock or attempt to train a link.
+
 ## Remaining work
 
-1. Map the [observed pin writes](#pixel-8-endpoint-timing) to pinctrl
-   settings and verify restoration of mux, pull and drive. Test that switch
-   under reset before combining endpoint power with controller setup.
-   Keep PERST asserted through PHY shutdown and recheck CLKREQ as
-   a GPIO input when powering off.
+1. Combine the [CLKREQ test](#pixel-8-clkreq-result) with a controller
+   clock cycle while PERST stays asserted. The existing controller
+   tests require WL_REG_ON to be a low input. Keep those checks for
+   the unpowered path. On the powered path require a high enable
+   output and the selected pin settings, then restore PHY isolation
+   before restoring the GPIOs and removing power.
 2. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from

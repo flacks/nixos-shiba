@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the isolated WLAN enable pulse against GPIO and PMU fault injection."""
+"""Run the isolated WLAN enable and CLKREQ tests with GPIO, pinctrl and PMU faults."""
 from pathlib import Path
 import subprocess
 import sys
@@ -8,6 +8,9 @@ import tempfile
 src = (Path(sys.argv[1]) / "drivers/soc/samsung/shiba-wlan-pcie-snapshot.c").read_text()
 common = src[src.index("static int shiba_wlan_low("):src.index("#define SHIBA_PHY_ISOLATED")]
 trial = src[src.index("static int shiba_power_idle("):src.index("static int shiba_wlan_capture(")]
+provider = (Path(sys.argv[1]) / "drivers/pinctrl/samsung/pinctrl-samsung.c").read_text()
+start = provider.index("static const struct shiba_pin_change {")
+provider = provider[start:provider.index("#endif", start)]
 harness = r'''
 #include <assert.h>
 #include <errno.h>
@@ -26,7 +29,9 @@ harness = r'''
 #define pr_err(...) do {} while (0)
 
 struct device { int of_node; } port = {1};
-struct gpio_desc { bool claimed, input, level; } rst, en;
+struct gpio_desc { bool claimed, input, level; } rst, en, clk;
+static bool mux;
+static int fields[5], writes, reads, drop;
 struct shiba_wlan_elbi { int ltssm_enable, linkdown_reset, soft_reset, device_type, slv_pend_sel_nak; };
 struct shiba_wlan_clocks { int unused; };
 struct regmap { int unused; } pmu;
@@ -55,6 +60,11 @@ static int gpiod_get_direction(struct gpio_desc *pin)
 static int gpiod_get_raw_value_cansleep(struct gpio_desc *pin)
 {
     assert(pin->claimed);
+    if (pin == &clk) {
+        assert(!fields[0] && !fields[1] && !fields[2] && !fields[3] && !fields[4]);
+        reads++;
+        pin->level = !en.level;
+    }
     return fault() ? (mode ? !pin->level : -EIO) : pin->level;
 }
 static int gpiod_direction_output_raw(struct gpio_desc *pin, int high)
@@ -119,7 +129,130 @@ static void msleep(int ms)
 static void usleep_range(int a, int b)
 {
     assert(a == 10000 && b == 11000 && !rst.input && !rst.level && !en.input && en.level);
-    assert(++ticks == checks);
+    ticks++;
+    assert(ticks + (ticks > 20) == checks);
+    if (ticks > 20) assert(mux && writes == 5 && clk.claimed);
+}
+'''
+pins = r'''
+#define __free(type)
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof(x[0]))
+#define ERR_PTR(err) NULL
+#define GPIO_ACTIVE_HIGH 0
+typedef unsigned u32;
+struct device_node { int parent, index; } nodes[] = {{2,0}, {2,1}, {2,2}};
+struct gpio_device { int unused; } gdev;
+struct gpio_chip { int get_direction, ngpio; const char *label; struct device *parent; };
+struct device parent = {2};
+#define samsung_gpio_get_direction 4
+static struct gpio_chip gc = {4, 6, "gph3", &parent};
+static struct gpio_device *gpiod_to_gpio_device(struct gpio_desc *d)
+{
+    assert(d == &rst && d->claimed);
+    return &gdev;
+}
+static struct gpio_chip *gpiod_to_chip(struct gpio_desc *d)
+{
+    assert(d->claimed && (d == &rst || d == &clk));
+    return &gc;
+}
+static struct gpio_desc *gpio_device_get_desc(struct gpio_device *g, int offset)
+{
+    assert(g == &gdev && (offset == 0 || offset == 4));
+    if (fault()) return NULL;
+    return offset ? &en : &rst;
+}
+static bool gpiochip_line_is_irq(struct gpio_chip *g, int offset)
+{
+    assert(g == &gc && offset == 1);
+    return fault();
+}
+static struct device_node *of_parse_phandle(int p, const char *key, int index)
+{
+    assert(p == 1 && !strcmp(key,"pinctrl-0") && index >= 0 && index < 3);
+    return fault() ? NULL : &nodes[index];
+}
+static int of_property_count_strings(struct device_node *np, const char *name)
+{
+    assert(!strcmp(name, "samsung,pins"));
+    return fault() ? 2 : 1;
+}
+static int of_property_read_string(struct device_node *np, const char *name, const char **out)
+{
+    const char *pins[] = {"gph3-1","gph3-0","gph3-4"};
+    assert(!strcmp(name, "samsung,pins"));
+    *out = fault() ? "gph3-2" : pins[np->index];
+    return 0;
+}
+static int of_property_read_u32(struct device_node *np, const char *name, u32 *out)
+{
+    int i = np->index;
+    if (!strcmp(name, "samsung,pin-function")) *out = i ? 1 : 2;
+    else if (!strcmp(name, "samsung,pin-drv")) *out = i == 2 ? 0 : 3;
+    else {
+        assert(i != 1 && !strcmp(name, "samsung,pin-pud"));
+        *out = i ? 0 : 3;
+    }
+    if (fault()) *out = 15;
+    return 0;
+}
+static bool of_property_present(struct device_node *np, const char *name)
+{
+    assert(np->index == 1 && !strcmp(name,"samsung,pin-pud"));
+    return fault();
+}
+static struct gpio_desc *gpiochip_request_own_desc(struct gpio_chip *g, int pin, const char *name,
+                                                   int flags, int dir)
+{
+    assert(g == &gc && pin == 1 && !flags && dir == GPIOD_ASIS && !clk.claimed);
+    assert(mux && en.claimed && rst.claimed && !strcmp(name,"shiba-clkreq"));
+    if (fault()) return NULL;
+    clk.claimed = true;
+    return &clk;
+}
+static void gpiochip_free_own_desc(struct gpio_desc *d)
+{
+    assert(d == &clk && clk.claimed && rst.claimed && en.claimed && !en.level);
+    clk.claimed = false;
+}
+struct pinctrl_dev { int unused; } ctl;
+struct drvdata { struct pinctrl_dev *pctl_dev; } drv = {&ctl};
+struct samsung_pin_bank { struct drvdata *drvdata; unsigned pin_base; } bank = {&drv, 64};
+static struct samsung_pin_bank *gpiochip_get_data(struct gpio_chip *g)
+{
+    assert(g == &gc && clk.claimed);
+    return &bank;
+}
+enum pincfg_type { PINCFG_TYPE_FUNC, PINCFG_TYPE_DAT, PINCFG_TYPE_PUD, PINCFG_TYPE_DRV };
+#define PINCFG_PACK(type, value) (((value) << 8) | (type))
+#define PINCFG_UNPACK_VALUE(cfg) ((cfg) >> 8)
+static const int line[] = {1,1,1,0,4}, type[] = {0,2,3,3,2};
+static const int original[] = {0,1,0,0,1}, selected[] = {2,3,3,3,0};
+static int field(struct pinctrl_dev *dev, int pin, unsigned long cfg)
+{
+    assert(dev == &ctl && clk.claimed && en.claimed && rst.claimed);
+    for (int i = 0; i < 5; i++)
+        if (pin == 64 + line[i] && (cfg & 255) == type[i]) return i;
+    assert(0);
+}
+static int samsung_pinconf_get(struct pinctrl_dev *dev, int pin, unsigned long *cfg)
+{
+    int i = field(dev, pin, *cfg);
+    bool fail = fault();
+    *cfg = PINCFG_PACK(type[i], fail ? 15 : fields[i] ? selected[i] : original[i]);
+    return fail && !mode ? -EIO : 0;
+}
+static int samsung_pinconf_set(struct pinctrl_dev *dev, int pin, unsigned long *cfg, int count)
+{
+    int i = field(dev, pin, *cfg), value = PINCFG_UNPACK_VALUE(*cfg);
+    assert(count == 1 && en.level && !rst.input && !rst.level && ticks >= 20);
+    assert(value == (fields[i] ? original[i] : selected[i]));
+    if (!inject && !stuck && !drop) assert(i == (writes < 5 ? writes : 9-writes));
+    if (stuck == i+3 && fields[i]) return -EIO;
+    if (++writes == drop) return 0;
+    bool fail = fault();
+    if (!fail || mode) fields[i] ^= 1;
+    return fail ? -EIO : 0;
 }
 '''
 stub = r'''
@@ -138,16 +271,21 @@ static int run(int at, int kind, int persistent)
     mode = kind;
     stuck = persistent;
     steps = reports = checks = idle = highs = ticks = settle = off = 0;
+    memset(fields, 0, sizeof(fields));
+    writes = reads = 0;
     en = rst = (struct gpio_desc){.input = true};
-    int rc = shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_POWER);
+    int rc = shiba_wlan_perst_test(&port, &elbi, mux ? SHIBA_WLAN_CLKREQ : SHIBA_WLAN_POWER);
+    assert(!clk.claimed);
+    for (int i = 0; i < 5; i++) assert(fields[i] == (persistent == i+3));
     assert(!rst.claimed && !en.claimed && !en.level && !rst.level);
     if (persistent == 2) assert(!rst.input);
     else assert(rst.input && en.input);
-    if (at || persistent) {
+    if (at || persistent || drop) {
         assert(rc < 0 && !reports);
     } else {
         assert(!rc && reports == 1 && idle == 2 && highs == 1 && settle == 1 && off == 1);
-        assert(ticks == 20 && checks == 21);
+        if (mux) assert(ticks == 32 && checks == 34 && writes == 10 && reads == 4);
+        else assert(ticks == 20 && checks == 21 && !writes && !reads);
     }
     return steps;
 }
@@ -161,10 +299,20 @@ int main(void)
     run(0, 0, 1);
     run(0, 0, 2);
     printf("WLAN enable under PERST passed %d single faults and two stuck shutdowns.\n", count*2);
+    mux = true;
+    count = run(0, 0, 0);
+    for (int i = 1; i <= count; i++) {
+        run(i, 0, 0);
+        run(i, 1, 0);
+    }
+    for (int i = 1; i <= 7; i++) run(0, 0, i);
+    for (drop = 1; drop <= 10; drop++) run(0, 0, 0);
+    printf("WLAN CLKREQ passed %d single faults, ten dropped writes and seven stuck shutdowns.\n",
+           count*2);
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "pulse"
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", exe],
-                   input=harness + common + stub + trial + test, text=True, check=True)
+                   input=harness + pins + provider + common + stub + trial + test, text=True, check=True)
     subprocess.run([exe], check=True)
