@@ -1,0 +1,91 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pma.h b/drivers/soc/samsung/shiba-wlan-pma.h
+index 7e06b370df374def29730714a5f2243245ef5aeb..0c530791901097c2bf12167f45d4fa2b0fe94d76 100644
+--- a/drivers/soc/samsung/shiba-wlan-pma.h
++++ b/drivers/soc/samsung/shiba-wlan-pma.h
+@@ -176,12 +176,64 @@ static int shiba_pma_restore_nak(const struct shiba_phy_io *regs)
+ #define SHIBA_PMA_DOWN_BYPASS	0xc1
+ 
+ /*
+- * Restrict this path to UDBG + 0xc700. Clear our request once, flush
+- * it with the same register and allow the stock 10 us delay.
+- * The readback says nothing about lock status at +0xc734.
++ * Shutdown-only diagnostic. Qualify each UDBG and SOC snapshot without
++ * touching PHY, PCS or ELBI. Stop at the first unexpected word, including
++ * a nonzero status with the lock bit clear.
+  */
+-static void shiba_pma_clear_request(void __iomem *udbg)
++static void shiba_pma_after_clear(const struct shiba_phy_io *regs)
+ {
++	struct shiba_pll_sample s;
++	const char *step;
++	unsigned int pmu;
++	int i, ret;
++
++	for (i = 0; i < 2; i++) {
++		if (i)
++			usleep_range(10, 20);
++		step = "pmu";
++		pmu = 0;
++		s = (struct shiba_pll_sample){};
++		ret = regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &pmu);
++		if (ret || pmu != SHIBA_PMA_DOWN_BYPASS)
++			goto stop;
++		step = "perst";
++		ret = shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT);
++		if (ret)
++			goto stop;
++		step = "enable";
++		ret = shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN);
++		if (ret)
++			goto stop;
++		step = "gate";
++		s.control = readl(regs->udbg);
++		if (s.control != SHIBA_PLL_CTRL_GATED)
++			goto stop;
++		step = "status";
++		s.status = readl(regs->udbg + 0x34);
++		if (s.status)
++			goto stop;
++		step = "level";
++		s.level = readl(regs->soc);
++		if (s.level != SHIBA_LEVEL_OSC)
++			goto stop;
++		step = "source";
++		s.source = readl(regs->soc + 4);
++		if (s.source != SHIBA_SOURCE_TCXO)
++			goto stop;
++	}
++	pr_err("PMA after clear pmu=%08x gate=%08x status=%08x level=%08x source=%08x samples=2\n",
++	       pmu, s.control, s.status, s.level, s.source);
++	return;
++
++stop:
++	pr_err("PMA after clear stopped sample=%d step=%s error=%d pmu=%08x gate=%08x status=%08x level=%08x source=%08x\n",
++	       i + 1, step, ret, pmu, s.control, s.status, s.level, s.source);
++}
++
++/* Flush the request clear and allow the stock 10 us delay before sampling. */
++static void shiba_pma_clear_request(const struct shiba_phy_io *regs)
++{
++	void __iomem *udbg = regs->udbg;
+ 	u32 control = readl(udbg);
+ 	u32 after;
+ 
+@@ -192,6 +244,8 @@ static void shiba_pma_clear_request(void __iomem *udbg)
+ 	writel(control & ~SHIBA_PLL_INIT, udbg);
+ 	after = readl(udbg);
+ 	udelay(10);
++	if (after == SHIBA_PLL_CTRL_GATED)
++		shiba_pma_after_clear(regs);
+ 	pr_err("PMA shutdown UDBG c700=%08x/%08x %s\n", control, after,
+ 	       after == SHIBA_PLL_CTRL_GATED ? "cleared" : "unconfirmed");
+ }
+@@ -211,7 +265,7 @@ static int shiba_pma_check_access(const struct shiba_phy_io *regs, bool clear_re
+ 	if (clear_request && !ret && !retry && first == SHIBA_PMA_DOWN_BYPASS &&
+ 	    last == first && !shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT) &&
+ 	    !shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN))
+-		shiba_pma_clear_request(regs->udbg);
++		shiba_pma_clear_request(regs);
+ 
+ 	pr_err("PMA shutdown PMU=%08x/%08x errors=%d/%d\n", first, last, ret, retry);
+ 	if (retry || last != SHIBA_PHY_ACTIVE)

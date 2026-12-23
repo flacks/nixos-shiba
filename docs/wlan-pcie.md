@@ -1119,8 +1119,8 @@ controls, unchanged boot ranges and slot flags, and working USB SSH.
 
 ## Channel 1 PHY shutdown and calibration
 
-**The shutdown diagnostic cannot yet confirm loss of PLL lock or
-restore the level clock after the [PMU transition](#nixos-shutdown-results).**
+**The shutdown diagnostic leaves the level clock at `0x14` after the
+[PMU transition](#nixos-shutdown-results).**
 Plan a clean restart to the regular image immediately after collecting
 the result. Keep calibration in the host model until shutdown passes.
 
@@ -1166,9 +1166,28 @@ Only an exact `0x10141` permits the write. The driver clears bit 0,
 reads the same register to flush the write and waits 10 µs. It reports
 `cleared` only for an exact `0x10140` readback. An unexpected initial
 word gives `clear skipped` and an unexpected readback gives
-`unconfirmed`. The driver never retries, polls lock status or changes
-the level clock in this path. It still returns `-EHOSTDOWN` to prevent
-further access. The calibration action skips the request clear.
+`unconfirmed`. The driver never retries the write or changes the
+level clock in this path. The calibration action skips the request
+clear and the following checks.
+
+After the 10 µs delay, an exact readback allows two ordered samples
+separated by a 10–20 µs sleep. The driver stops at the first mismatch.
+
+| Check | Required result |
+| --- | --- |
+| PMU `0x3ec8` | `0xc1` |
+| PERST, WL_REG_ON | Output low, input low |
+| UDBG `0xc700` | `0x10140` |
+| UDBG `0xc734` | Entire status word zero, including lock bit 2 |
+| SOC `0x4000` | `0x14` |
+| SOC `0x4004` | `0x07` |
+
+A report of `samples=2` means both samples passed. A `stopped`
+report identifies the sample and step. Ignore fields after that step.
+An access error also invalidates the failing field. The driver prints
+the sample report before the earlier gate and PMU results so serial
+logging stays outside the measurement interval. It still returns
+`-EHOSTDOWN` to block further access to the powered-down PHY.
 
 A successful shutdown requires the power controls, input and source
 to match the expected shutdown values, the external PLL to stop and the
@@ -1208,8 +1227,10 @@ conditional write, readback and delay at stable `0xc1`. It tests a
 dropped write, unexpected control bits, an already clear request and
 all-ones reads before and after the write. It forbids the gate read
 on changed pin levels, failed or mismatched PMU reads, stable `0x4c1`
-and in the calibration action. It rejects all other PCIe register
-accesses after loss of PHY access.
+and in the calibration action. The model checks the order and delay
+of both samples after the clear. It injects an error and a changed
+value at each of seven steps in each sample, 28 cases in total.
+It rejects other PCIe register accesses after loss of PHY access.
 
 ### NixOS shutdown results
 
@@ -1318,6 +1339,25 @@ words as before the test. Both boots unlocked automatically, matched
 all 36 boot ranges twice and passed a 1 MiB USB echo. Slot flags and
 the encrypted header digest were unchanged.
 
+### Clock readback after the clear
+
+On the sixth shutdown-only boot, the external PLL had reported lock
+during startup. After the request clear and 10 µs delay the kernel
+logged the following result. UART matched all eight diagnostic lines.
+
+```text
+PMA after clear pmu=000000c1 gate=00010140 status=00000000 level=00000014 source=00000007 samples=2
+```
+
+Both UDBG status samples matched the original zero word. This confirms
+that bit 2 no longer indicated lock. The PMU stayed at `0xc1` and the
+source was back on TCXO. SOC `0x4000` had started at zero and still
+held the stock shutdown value `0x14`. The driver made no further
+clock writes and exited with `-EHOSTDOWN` after restoring isolation.
+PERST was output-low in seven consecutive samples out of 62 and the
+other 55 matched the input baseline. WL_REG_ON stayed low throughout.
+The test measured register state only. It did not measure rail power.
+
 ## Stock PMU observer
 
 Use the [stock clock observer](#stock-clock-observer) overlay with
@@ -1401,11 +1441,9 @@ clear after two PMU samples with bit 10 clear.
 
 ## Remaining work
 
-1. Sample PMU `0x3ec8` after the [request clear](#external-pll-request-clear)
-   and 10 µs delay. Keep the full active-word check for PHY accesses.
-   Verify PLL lock loss and level restoration separately before
-   calibration. The request readback alone cannot establish access to
-   UDBG `0xc734` or justify writing the inherited level to SOC `0x4000`.
+1. Restore the inherited zero level only after both [clock
+   samples](#clock-readback-after-the-clear) match. Verify it twice
+   with the same guards. Keep the full active-word check for PHY accesses.
 2. Establish the inherited settings for the next part of
    [link setup][after-config] while keeping PERST low. After calibration
    the stock driver writes `1` to [ELBI `0x1078`][dbi-exit] to disable

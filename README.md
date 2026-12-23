@@ -95,8 +95,9 @@ read and wrote the external PLL gate at `0xc1` during probe and at
 `0x4c1` on four later shutdowns. A [single NixOS read](docs/wlan-pcie.md#external-pll-gate-after-power-down)
 at `0xc1` returned `0x10141`, with the request still set. A further
 [shutdown test](docs/wlan-pcie.md#external-pll-request-clear) cleared
-bit 0 and read back `0x10140`. PLL lock loss and level clock restoration
-remain unverified. Keep calibration in the host model for now.
+bit 0 and read back `0x10140`. [Two samples after the clear](docs/wlan-pcie.md#clock-readback-after-the-clear)
+showed zero lock status and the level clock still at `0x14`. Level
+restoration remains unverified. Keep calibration in the host model for now.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 
