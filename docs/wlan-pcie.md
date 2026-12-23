@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all twenty-five PHY test triggers in the test
+The image packer requires all twenty-six PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -1809,6 +1809,30 @@ The four later shutdowns cleared a running request with bit 10 set.
 The [NixOS test](#external-pll-request-clear) verified the request
 clear after two PMU samples with bit 10 clear.
 
+### Where to sample isolation
+
+All 128 PMU samples had bit 0 set. Bit 10 was clear through event
+24 and set in all 103 samples from event 25 through event 127.
+The capture contains no sample with the PHY isolated. The last
+recorded operation of each shutdown was the external PLL request
+write, which precedes the driver's [conditional isolation call][poweroff-isolation].
+
+On the restored NixOS boot, the inherited `pcie@13120000` node had
+`pmu-offset` equal to `0x3ec8`, no `use-phy-isol-en` property and
+`use-pcieon-sleep` set to `"false"`. With those properties, the
+[public driver defaults][isolation-default] leave dynamic isolation
+disabled during ordinary power-off. Separately, when the link is down
+the [suspend callback][suspend-isolation] requests isolation. The
+[resume callback][resume-isolation] runs the [PHY power-down helper][resume-phydown],
+which first requests bypass.
+
+Check the PMU word before and after the channel 1 suspend callback
+and again before and after the resume callback on a stock boot. A
+useful sample must start with bit 10 set and show bit 0 clear after
+isolation. This can distinguish a change during isolation from a
+change during sleep or resume. It does not establish that an explicit
+bit 10 clear is safe.
+
 ## Link setup constraints
 
 The public driver uses different paths to change two bits in PMU
@@ -2458,9 +2482,9 @@ ssh "$pixel" sh -s -- --expect powered-source < tools/shiba-wlan-pcie.sh
 The driver first repeats the enable and pin selection sequence.
 With PERST low, WL_REG_ON high and CLKREQ on function 2, it runs
 the [clock source cycle](#gate-and-source-tests-under-reset).
-Only the powered source, reset and calibration actions enter the
-PHY tests with WL_REG_ON high. The powered source action changes
-only bit 0 of the channel 1 PMU control.
+Only the powered source, reset, calibration and ordered settings
+actions enter the PHY tests with WL_REG_ON high. The powered source
+action changes only bit 0 of the channel 1 PMU control.
 It leaves bit 10, the shared UFS registers, controller reset,
 calibration and link training alone.
 
@@ -2588,36 +2612,87 @@ active UFS and a matching 1 MiB USB echo. UART matched all eight
 reset records and all seven calibration records. Link training
 remained disabled and no PCI devices appeared.
 
+## Ordered settings with Wi-Fi powered
+
+After [powered reset and calibration](#pixel-8-powered-reset-and-calibration-results),
+boot the temporary PHY test image again and repeat the read-only
+checks. Run this action once, with the endpoint held in reset.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-powered-sequence'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect powered-sequence < tools/shiba-wlan-pcie.sh
+```
+
+The driver repeats the [ordered settings test](#ordered-settings-on-the-pixel-8)
+with WL_REG_ON high and CLKREQ on function 2. It applies L2 gating
+with the PHY input open, keeps it set while closing the input, then
+applies L1 exit and Gen3. It restores Gen3, L1 exit and L2 gating
+in that order before shutting down the PHY. PMU bit 10 must stay
+clear. The checker requires both the three settings with 24 capability
+checks and the powered completion line. A report for L2 alone fails.
+
+The host model injects 995 faults into the powered sequence across
+both PHY shutdown paths. These include 544 pin failures and 136
+unexpected observations of PMU bit 10. The latter change only the
+simulated read result. The separate GPIO model exercises the same
+722 failures, ten dropped writes and seven stuck shutdowns as the
+other powered actions.
+
+### Pixel 8 powered settings result
+
+The three settings matched the [unpowered run](#ordered-settings-on-the-pixel-8)
+during both application and rollback. The controller passed all 24
+capability checks. It restored Gen3 to `0x2001`, L1 exit to zero
+and L2 gating to `0x0c00`. All three calibration flags were set.
+
+```text
+PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24
+PMA calibration pll=1 cdr=10 offset=80 pending=0
+PMA clocks pmu=000000c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2+2
+PMA cal isolation=000000c0 analog=skipped
+Powered sequence CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0
+```
+
+PERST read low in all 102 pin samples. Sixteen consecutive samples
+showed WL_REG_ON high with CLKREQ on function 2. The original pin
+settings returned, and all eight controller and clock checks matched
+the idle readings. UART and the kernel log agreed on all eight
+records. UFS remained active and a 1 MiB USB echo matched. The
+endpoint stayed in reset with link training disabled.
+
 ## Remaining work
 
-1. Repeat the [ordered settings test](#ordered-settings-on-the-pixel-8)
-   with WL_REG_ON high, CLKREQ selected and PERST low. Check L2
-   gating, L1 exit and Gen3 readback, then verify restoration in
-   reverse order. Leave PMU bit 10 clear for this comparison.
-2. During [link setup][after-config] the stock driver requests bit 10
+1. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
    the isolation control at bit 0. The stock driver closes the PHY
    input again and requests a local [DBI write][dbi-write] of
    `0x12000` at `0x890` before releasing PERST. The
    [stock PMU trace](#stock-pmu-results) showed bit 10 set. The
-   trace did not show the corresponding clear. Establish how to
-   restore bit 10 before attempting to change it.
+   trace did not show the corresponding clear. Check the
+   [suspend and resume boundaries](#where-to-sample-isolation)
+   before attempting to change bit 10.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-3. After checking endpoint power and reset timing, test link
+2. After checking endpoint power and reset timing, test link
    training and read the PCI ID before attempting DMA or
    loading firmware. Verify interrupt routing and HSI2 DMA constraints
    independently.
-4. Resolve radio support. The current kernel's
+3. Resolve radio support. The current kernel's
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
+[poweroff-isolation]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4106
+[isolation-default]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2262
+[suspend-isolation]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5823
+[resume-isolation]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5872
+[resume-phydown]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3133
 [l2-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#714
 [gating-dump]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2798
 [dbi-probe]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5726

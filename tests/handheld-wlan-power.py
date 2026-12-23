@@ -32,7 +32,7 @@ harness = r'''
 struct device { int of_node; } port = {1};
 struct gpio_desc { bool claimed, input, level; } rst, en, clk;
 static bool mux;
-static int powered;
+static unsigned int powered;
 static int cycles, post;
 static int fields[5], writes, reads, drop;
 struct shiba_wlan_elbi { int ltssm_enable, linkdown_reset, soft_reset, device_type, slv_pend_sel_nak; };
@@ -265,12 +265,21 @@ static int samsung_pinconf_set(struct pinctrl_dev *dev, int pin, unsigned long *
 }
 '''
 stub = r'''
+static const struct {
+    const char *name;
+    enum shiba_wlan_action request, inner;
+} trials[] = {
+    {"CLKREQ", SHIBA_WLAN_CLKREQ, SHIBA_WLAN_OBSERVE},
+    {"powered source", SHIBA_WLAN_POWERED_SOURCE, SHIBA_WLAN_SOURCE},
+    {"powered reset", SHIBA_WLAN_POWERED_RESET, SHIBA_WLAN_RESET},
+    {"powered calibration", SHIBA_WLAN_POWERED_CAL, SHIBA_WLAN_CAL},
+    {"powered sequence", SHIBA_WLAN_POWERED_SEQUENCE, SHIBA_WLAN_SEQUENCE},
+};
 static int shiba_wlan_phy_trial(struct device *dev, struct gpio_desc *p, struct gpio_desc *e,
                                 struct gpio_desc *c, enum shiba_wlan_action action)
 {
     assert(powered && dev == &port);
-    assert(action == (powered == 3 ? SHIBA_WLAN_CAL :
-                      powered == 2 ? SHIBA_WLAN_RESET : SHIBA_WLAN_SOURCE));
+    assert(action == trials[powered].inner);
     assert(c == &clk && p == &rst && e == &en && clk.claimed && rst.claimed && en.claimed);
     assert(!rst.input && !rst.level && !en.input && en.level && ticks == 32 && checks == 34);
     for (int i = 0; i < 5; i++) assert(fields[i]);
@@ -290,10 +299,7 @@ static int run(int at, int kind, int persistent)
     memset(fields, 0, sizeof(fields));
     cycles = post = writes = reads = 0;
     en = rst = (struct gpio_desc){.input = true};
-    int rc = shiba_wlan_perst_test(&port, &elbi, powered == 3 ? SHIBA_WLAN_POWERED_CAL :
-                                   powered == 2 ? SHIBA_WLAN_POWERED_RESET :
-                                   powered == 1 ? SHIBA_WLAN_POWERED_SOURCE :
-                                   mux ? SHIBA_WLAN_CLKREQ : SHIBA_WLAN_POWER);
+    int rc = shiba_wlan_perst_test(&port, &elbi, mux ? trials[powered].request : SHIBA_WLAN_POWER);
     assert(!clk.claimed);
     for (int i = 0; i < 5; i++) assert(fields[i] == (persistent == i+3));
     assert(!rst.claimed && !en.claimed && !en.level && !rst.level);
@@ -320,9 +326,7 @@ int main(void)
     run(0, 0, 2);
     printf("WLAN enable under PERST passed %d single faults and two stuck shutdowns.\n", count*2);
     mux = true;
-    const char *names[] = {"CLKREQ", "powered source", "powered reset", "powered calibration"};
-    for (int which = 0; which <= 3; which++) {
-        powered = which;
+    for (powered = 0; powered < sizeof(trials) / sizeof(trials[0]); powered++) {
         drop = 0;
         count = run(0, 0, 0);
         for (int i = 1; i <= count; i++) {
@@ -332,7 +336,7 @@ int main(void)
         for (int i = 1; i <= 7; i++) run(0, 0, i);
         for (drop = 1; drop <= 10; drop++) run(0, 0, 0);
         printf("WLAN %s passed %d single faults, ten dropped writes and seven stuck shutdowns.\n",
-               names[which], count*2);
+               trials[powered].name, count*2);
     }
 }
 '''

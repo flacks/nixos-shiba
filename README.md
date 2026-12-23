@@ -137,6 +137,9 @@ The observed clock values matched the run with the chip disabled.
 On two more USB boots, the Pixel completed [controller reset and
 PHY calibration](docs/wlan-pcie.md#pixel-8-powered-reset-and-calibration-results)
 with Wi-Fi enabled. PERST stayed low throughout both tests.
+The [powered settings test](docs/wlan-pcie.md#pixel-8-powered-settings-result)
+then applied L2 gating, L1 exit and Gen3 together and restored
+all three in reverse order.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

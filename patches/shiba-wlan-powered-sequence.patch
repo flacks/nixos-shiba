@@ -1,0 +1,81 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 4d3a96d397e3608730c7a802b20b6fd34d88b9a2..c3302543ccf4bf80c5668d8e144eb88e4fec54d4 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -85,7 +85,8 @@ config SHIBA_WLAN_PHY_TEST
+ 	  wake pins alone. A further action runs the external PLL and
+ 	  clock source cycle with CLKREQ selected and the chip enabled,
+ 	  restoring isolation before the pins. Separate powered tests
+-	  extend that cycle through controller reset or PHY calibration.
++	  extend that cycle through controller reset, PHY calibration or
++	  the ordered L2 gating, L1 exit and Gen3 settings and rollback.
+ 	  All actions keep the endpoint in reset.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 7070436374621fa3a3ccfa2b34d48a885aac3f71..8e04545c8c405ac27bd292187885076f6a5a4e6a 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -151,6 +151,7 @@ static const struct file_operations shiba_wlan_clkreq_fops;
+ static const struct file_operations shiba_wlan_powered_fops;
+ static const struct file_operations shiba_wlan_powered_reset_fops;
+ static const struct file_operations shiba_wlan_powered_cal_fops;
++static const struct file_operations shiba_wlan_powered_sequence_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -228,6 +229,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_powered_reset_fops);
+ 		debugfs_create_file("shiba-wlan-powered-cal", 0200, NULL, NULL,
+ 				    &shiba_wlan_powered_cal_fops);
++		debugfs_create_file("shiba-wlan-powered-sequence", 0200, NULL, NULL,
++				    &shiba_wlan_powered_sequence_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -490,6 +493,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_POWERED_SOURCE,
+ 	SHIBA_WLAN_POWERED_RESET,
+ 	SHIBA_WLAN_POWERED_CAL,
++	SHIBA_WLAN_POWERED_SEQUENCE,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -1721,7 +1725,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	int ret;
+ 
+ 	if (clkreq && action != SHIBA_WLAN_SOURCE && action != SHIBA_WLAN_RESET &&
+-	    action != SHIBA_WLAN_CAL)
++	    action != SHIBA_WLAN_CAL && action != SHIBA_WLAN_SEQUENCE)
+ 		return -EINVAL;
+ 
+ 	/* Recheck the controller after the PERST settling interval. */
+@@ -1978,6 +1982,8 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 		return SHIBA_WLAN_RESET;
+ 	case SHIBA_WLAN_POWERED_CAL:
+ 		return SHIBA_WLAN_CAL;
++	case SHIBA_WLAN_POWERED_SEQUENCE:
++		return SHIBA_WLAN_SEQUENCE;
+ 	default:
+ 		return SHIBA_WLAN_OBSERVE;
+ 	}
+@@ -2050,6 +2056,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 		ret = shiba_power_idle(port);
+ 	if (!ret && action != SHIBA_WLAN_OBSERVE)
+ 		pr_info("Powered %sCLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0\n",
++			action == SHIBA_WLAN_SEQUENCE ? "sequence " :
+ 			action == SHIBA_WLAN_RESET ? "reset " :
+ 			action == SHIBA_WLAN_CAL ? "cal " : "");
+ 	else if (!ret && clkreq)
+@@ -2415,4 +2422,11 @@ static int shiba_wlan_powered_cal_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_powered_cal_fops, NULL,
+ 			 shiba_wlan_powered_cal_set, "%llu\n");
++
++static int shiba_wlan_powered_sequence_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_POWERED_SEQUENCE, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_powered_sequence_fops, NULL,
++			 shiba_wlan_powered_sequence_set, "%llu\n");
+ #endif

@@ -119,6 +119,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-clkreq.patch
       ../patches/shiba-wlan-powered-source.patch
       ../patches/shiba-wlan-powered-reset.patch
+      ../patches/shiba-wlan-powered-sequence.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

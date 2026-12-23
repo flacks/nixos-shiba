@@ -34,6 +34,7 @@ assert 'debugfs_create_file("shiba-wlan-clkreq", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-source", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-reset", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-cal", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-powered-sequence", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -125,10 +126,11 @@ static unsigned bad_baseline;
 static bool hold_trial, seq_trial, hold_injected;
 static char hold_order[12];
 static unsigned hold_open, hold_closed;
-static unsigned hold_reads, hold_pmu[96], hold_writes, hold_seen[8][4], hold_retries;
+static unsigned hold_reads, hold_writes, hold_seen[8][4], hold_retries;
+static unsigned hold_pmu[96], hold_pins[96];
 static u32 hold_l2, hold_exit;
 static enum { HOLD_OK, HOLD_DROP, HOLD_FOREIGN, HOLD_RETRY, HOLD_STUCK,
-              HOLD_PARTIAL, HOLD_MMIO, HOLD_PMU } hold_fault;
+              HOLD_PARTIAL, HOLD_MMIO, HOLD_PMU, HOLD_BIT10, HOLD_PIN } hold_fault;
 static const char settings_log[] =
     "PMA settings c710=00112233/11223344/22334455 1078=00000000/00000001/00000002 pairs=3\n";
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
@@ -256,7 +258,13 @@ static unsigned pin_step, pin_fail;
 static bool bad_pin(void)
 {
     assert(powered && low && en.taken && rst.taken && clkreq.taken);
-    return ++pin_step == pin_fail;
+    pin_step++;
+    if (seq_trial && hold_fault == HOLD_PIN &&
+        pin_step + (inject - 1) % 4 == hold_pins[(inject - 1) / 4]) {
+        hold_injected = true;
+        return true;
+    }
+    return pin_step == pin_fail;
 }
 static struct gpio_desc *shiba_clkreq_claim(struct device *p, struct gpio_desc *r, struct gpio_desc *e)
 {
@@ -292,6 +300,7 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if ((dbi_trial || cal_eq_trial) && sets && !clears && d == &rst) dbi_checks++;
     if (powered) {
         assert(d == &rst && dir == GPIO_LINE_DIRECTION_OUT);
         if (post_pending() && post_check(POST_RESET))
@@ -311,7 +320,6 @@ static int shiba_wlan_low(struct gpio_desc *d, int dir)
         gen3_pending = d == &en;
     }
     if ((dbi_trial || cal_eq_trial) && sets && !clears) {
-        if (d == &rst) dbi_checks++;
         if (dbi_checks == inject && ((d == &rst && fault == DBI_RESET) ||
                                      (d == &en && fault == DBI_RADIO))) return -EBUSY;
     }
@@ -550,9 +558,11 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
     }
     if (joint_trial && steps && (gate_trial ? level != 0 : state_words < 8) && !clears) {
         pmu_checks++;
-        if (hold_trial && hold_fault == HOLD_PMU && pmu_checks == hold_pmu[inject - 1]) {
+        if (hold_trial && (hold_fault == HOLD_PMU || hold_fault == HOLD_BIT10) &&
+            pmu_checks == hold_pmu[inject - 1]) {
             hold_injected = true;
-            return -EIO;
+            if (hold_fault == HOLD_PMU) return -EIO;
+            *v |= 0x400;
         }
         if (cal_eq_trial && eq_fault == EQ_PMU && pmu_checks == cal_pmu[inject - 1]) {
             eq_failed = true;
@@ -651,6 +661,11 @@ static u32 hold_read(void *p)
     settings_check = pmu_checks;
     if (hold_fault == HOLD_OK && !bad_baseline) {
         hold_pmu[hold_reads] = pmu_checks;
+        if (powered) {
+            assert(!(pin_step % 4) && pin_step >= 4);
+            if (hold_reads) assert(pin_step >= hold_pins[hold_reads - 1] + 4);
+            hold_pins[hold_reads] = pin_step;
+        }
         assert(hold_writes < ARRAY_SIZE(hold_seen));
         hold_seen[hold_writes][index]++;
         if (hold_writes == 1 && index == 1) {
@@ -1610,7 +1625,8 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     pmu.value = 0xc0;
     int ret;
     if (powered) {
-        assert(mode == SHIBA_WLAN_SOURCE || mode == SHIBA_WLAN_RESET || mode == SHIBA_WLAN_CAL);
+        assert(mode == SHIBA_WLAN_SOURCE || mode == SHIBA_WLAN_RESET ||
+               mode == SHIBA_WLAN_CAL || mode == SHIBA_WLAN_SEQUENCE);
         assert(!clkreq.taken && !rst.taken && !en.taken);
         clkreq.taken = rst.taken = en.taken = low = waited = 1;
         pin_step = 0;
@@ -2297,11 +2313,13 @@ int main(void)
     }
     gen3_fault = GEN3_OK;
     printf("PMA Gen3 cycle checked both shutdown paths and 372 faults including partial writes.\n");
-    unsigned failures = 0;
+    unsigned failures = 0, powered_failures = 0;
     for (int down = 0; down <= 1; down++) {
         enum fault f = down ? DOWN_PMU : INPUT_OK;
         const char *sequence = down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ";
-        for (int combined = 0; combined <= 1; combined++) {
+        for (int combined = 0; combined <= 2; combined++) {
+            powered = combined == 2;
+            unsigned before = failures;
             enum shiba_wlan_action action = combined ? SHIBA_WLAN_SEQUENCE : SHIBA_WLAN_L2_HOLD;
             hold_fault = HOLD_OK;
             if (!down) {
@@ -2325,9 +2343,27 @@ int main(void)
                     failures++;
                 }
             }
+            if (powered) {
+                /* A successful PMU read with bit 10 set must also stop the sequence. */
+                hold_fault = HOLD_BIT10;
+                for (inject = 1; inject <= limit; inject++) {
+                    input_test(action, f, sequence);
+                    failures++;
+                }
+                /* Fail PERST, enable direction, enable level and CLKREQ at each read. */
+                hold_fault = HOLD_PIN;
+                for (inject = 1; inject <= limit * 4; inject++) {
+                    input_test(action, f, sequence);
+                    failures++;
+                }
+                powered_failures += failures - before;
+            }
+            powered = false;
         }
     }
-    printf("PMA hold and sequence checked both shutdown paths and %u faults.\n", failures);
+    hold_fault = HOLD_OK;
+    printf("PMA hold and sequence checked both shutdown paths and %u faults, %u powered.\n",
+           failures, powered_failures);
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
@@ -2501,6 +2537,18 @@ gen3 = "PMA Gen3 0890=00002001/00000000/81002001 pairs=3 0034=40 checks=12"
 eq_cycle = "PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24"
 hold = "PMA hold c710=00000f00/00000f00/00000c00 1078=00000000/00000000 input=07/04"
 sequence = "PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24"
+sequence_done = done.replace("Powered ", "Powered sequence ")
+powered_sequences = []
+for report_lines in (powered_cal, powered_cleanup):
+    tail = [*report_lines[2:-2], sequence_done, perst]
+    complete = [isolated, baseline, sequence, *tail]
+    powered_sequences.append(complete)
+    valid += (complete,)
+    for wrong in (hold, eq_cycle, sequence.replace("checks=24", "checks=23"),
+                  sequence.replace("00002001", "00012000")):
+        invalid += ([isolated, baseline, wrong, *tail],)
+    invalid += ([isolated, settings, sequence, *tail], [isolated, baseline, *tail],
+                [*complete[:-2], cal_done, perst])
 for tail in (locks[1:], cal_cleanup[1:]):
     for line in (hold, sequence):
         valid += ([isolated, baseline, line, *tail],)
@@ -2595,14 +2643,16 @@ for lines in valid + invalid:
         assert proc.returncode == 0 and proc.stdout == lines[0] + "\n"
     else:
         assert proc.returncode != 0 and not proc.stdout
-for kind, lines in (("powered-source", powered), ("powered-reset", powered_reset),
-                    ("powered-cal", powered_cal), ("powered-cal", powered_cleanup)):
-    for expected in ("powered-source", "powered-reset", "powered-cal"):
-        proc = check_report(lines, "--expect", expected)
-        assert (proc.returncode == 0) == (kind == expected)
-        assert proc.stdout == (isolated + "\n" if kind == expected else "")
-    for i in range(len(lines)):
-        proc = check_report(lines[:i] + lines[i+1:], "--expect", kind)
-        assert proc.returncode and not proc.stdout
+powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
+                   "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences}
+for kind, reports in powered_reports.items():
+    for lines in reports:
+        for expected in powered_reports:
+            proc = check_report(lines, "--expect", expected)
+            assert (proc.returncode == 0) == (kind == expected)
+            assert proc.stdout == (isolated + "\n" if kind == expected else "")
+        for i in range(len(lines)):
+            proc = check_report(lines[:i] + lines[i+1:], "--expect", kind)
+            assert proc.returncode and not proc.stdout
 assert check_report(powered_cleanup, "--expect", "cal").returncode
 print("WLAN snapshots accepted, incomplete or mismatched powered reports rejected.")
