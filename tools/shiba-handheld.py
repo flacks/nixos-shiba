@@ -227,7 +227,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("eq_cycle_set", "pma-eq-cycle"),
                           ("hold_set", "pma-l2-hold"), ("sequence_set", "pma-sequence"),
                           ("power_set", "power"), ("clkreq_set", "clkreq"),
-                          ("powered_set", "powered-source")):
+                          ("powered_set", "powered-source"), ("powered_reset_set", "powered-reset"),
+                          ("powered_cal_set", "powered-cal")):
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != wlan_phy_test or
                 (f"shiba-wlan-{trigger}\0".encode() in raw) != wlan_phy_test):

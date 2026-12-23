@@ -134,6 +134,9 @@ settings under reset and restored them before power-off.
 With the same pins selected, the [powered clock test](docs/wlan-pcie.md#pixel-8-powered-source-result)
 locked the external PLL, selected it and returned to the oscillator.
 The observed clock values matched the run with the chip disabled.
+On two more USB boots, the Pixel completed [controller reset and
+PHY calibration](docs/wlan-pcie.md#pixel-8-powered-reset-and-calibration-results)
+with Wi-Fi enabled. PERST stayed low throughout both tests.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

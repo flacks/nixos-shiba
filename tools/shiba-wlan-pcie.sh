@@ -8,10 +8,14 @@ fail() {
     exit 1
 }
 
+expected=
 case "$#:$*" in
     0:) baseline=no ;;
     1:--baseline) baseline=yes ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline]' ;;
+    '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal')
+        baseline=no
+        expected=$2 ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect powered-{source,reset,cal}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -21,7 +25,9 @@ check_snapshot() {
         sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
                 s|^WL_REG_ON output=0/1/0 input=0 PERST=0 pmu=000000c0 checks=21$|power|
                 s|^CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 checks=13 PERST=0 pmu=000000c0$|clkreq|
-                s|^Powered CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered|
+                s|^Powered CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-source|
+                s|^Powered reset CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-reset|
+                s|^Powered cal CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-cal|
                 s|^PHY powered gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000$|powered-gate|
                 s|^Level clock 00000015/00000014/00000000 source=00000007$|level|
                 /^PHY gate .*ffffffff/b
@@ -68,10 +74,20 @@ check_snapshot() {
         tr '\n' '/')
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
+    # A missing powered completion can otherwise look like an unpowered run.
+    if [ -n "$expected" ]; then
+        case "$result" in
+            *"/$expected/perst/") ;;
+            *) fail "missing $expected completion" ;;
+        esac
+    fi
     case "$result" in
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
-        "$isolated/powered-gate/closed/unlocked/idle/powered/perst/"|\
+        "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\
+        "$isolated/powered-gate/closed/unlocked/reset/idle/powered-reset/perst/"|\
+        "$isolated/baseline/locks/clocks/cal-isolated/powered-cal/perst/"|\
+        "$isolated/baseline/powered-gate/closed/unlocked/reset/calibrated/idle/powered-cal/perst/"|\
         "$isolated/clocks/isolated/perst/"|\
         "$isolated/cap/idle/perst/"|\
         "$isolated/eq/idle/perst/"|\

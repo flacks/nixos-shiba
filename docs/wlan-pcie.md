@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all twenty-three PHY test triggers in the test
+The image packer requires all twenty-five PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -2452,14 +2452,15 @@ checks. Use its single attempt for the powered source cycle.
 ```sh
 ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-powered-source'
 ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
-ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+ssh "$pixel" sh -s -- --expect powered-source < tools/shiba-wlan-pcie.sh
 ```
 
 The driver first repeats the enable and pin selection sequence.
 With PERST low, WL_REG_ON high and CLKREQ on function 2, it runs
 the [clock source cycle](#gate-and-source-tests-under-reset).
-All other PHY tests still require WL_REG_ON to be a low input.
-The powered action changes only bit 0 of the channel 1 PMU control.
+Only the powered source, reset and calibration actions enter the
+PHY tests with WL_REG_ON high. The powered source action changes
+only bit 0 of the channel 1 PMU control.
 It leaves bit 10, the shared UFS registers, controller reset,
 calibration and link training alone.
 
@@ -2508,12 +2509,91 @@ confirm that a reference clock reached the chip. The test kept
 link training disabled and did not access endpoint configuration
 space or load firmware.
 
+## Powered controller reset and PHY calibration
+
+After the [powered source test](#pixel-8-powered-source-result),
+boot the temporary PHY test kernel again. Repeat the read-only
+checks and use the single attempt for controller reset.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-powered-reset'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect powered-reset < tools/shiba-wlan-pcie.sh
+```
+
+The [controller reset](#controller-power-reset-under-perst)
+pulses ELBI `0x03a4` while the endpoint stays in reset. Check for
+`0f/0d/0f`, a released value of `0f`, restored clocks and isolation,
+and the `Powered reset CLKREQ` and PERST completion records.
+Verify the original pin settings and idle controller before proceeding.
+Use a separate boot of the same image for calibration.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-powered-cal'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect powered-cal < tools/shiba-wlan-pcie.sh
+```
+
+Calibration repeats the reset, programs the PHY, checks lock and
+offset calibration, then runs the [shutdown sequence](#channel-1-phy-shutdown-and-calibration).
+If PMU `0x3ec8` reads `0xc1` twice after shutdown, the driver skips
+further analog access. It checks PERST low, WL_REG_ON high and the
+CLKREQ settings before each external clock sample. After restoring
+isolation and the pins it reports `Powered cal CLKREQ`. Use `--expect`
+to require the matching completion record. Without that option,
+the checker accepts any known complete sequence. Dropping the powered
+completion line from the isolated calibration report would leave
+a valid unpowered report.
+
+The host GPIO model applies the same 722 faults, ten dropped writes
+and seven stuck shutdowns to each powered action. The controller
+model also exercises the following faults with all three pins claimed.
+
+| Action | Pin checks | MMIO accesses | PMU accesses |
+| --- | ---: | ---: | ---: |
+| Powered reset | 112 | 176 | 25 |
+| Powered calibration | 200 | 233 | 51 |
+
+### Pixel 8 powered reset and calibration results
+
+The Pixel completed both actions on separate USB boots of the same
+image. With WL_REG_ON high and CLKREQ selected, the controller reset
+matched the [unpowered reset](#nixos-reset-results). The external
+PLL status was `0x00000a0d` and the internal lock bit was clear at
+all four clock checkpoints. The controller returned to `0x0f`.
+
+```text
+ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=00000000
+Powered reset CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0
+```
+
+On the second boot, all three calibration flags and the shutdown
+readings matched the [unpowered calibration](#nixos-calibration-result).
+UDBG `0xc710` stayed at `0x0c00` and ELBI `0x1078` at zero in all
+three pairs. The driver restored the level clock before restoring
+isolation.
+
+```text
+PMA calibration pll=1 cdr=10 offset=80 pending=0
+PMA clocks pmu=000000c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2+2
+PMA cal isolation=000000c0 analog=skipped
+Powered cal CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0
+```
+
+PERST read low in all 102 independent pin samples on each boot.
+Twelve samples during reset and eleven during calibration showed
+WL_REG_ON high with CLKREQ on function 2. Each run ended with the
+original pin settings, eight matching controller and clock checks,
+active UFS and a matching 1 MiB USB echo. UART matched all eight
+reset records and all seven calibration records. Link training
+remained disabled and no PCI devices appeared.
+
 ## Remaining work
 
-1. Add the [controller power reset](#controller-power-reset-under-perst)
-   to the powered clock cycle. Verify ELBI `0x03a4` returns to
-   `0x0f` while the BCM4398 remains in reset. Check cleanup before
-   attempting PHY calibration with the chip enabled.
+1. Repeat the [ordered settings test](#ordered-settings-on-the-pixel-8)
+   with WL_REG_ON high, CLKREQ selected and PERST low. Check L2
+   gating, L1 exit and Gen3 readback, then verify restoration in
+   reverse order. Leave PMU bit 10 clear for this comparison.
 2. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
