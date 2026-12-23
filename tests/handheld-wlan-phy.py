@@ -27,6 +27,7 @@ assert 'debugfs_create_file("shiba-wlan-pma-gating", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-dbi-cap", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-dbi-eq", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
 fixed = [(int(o, 16), int(v, 16)) for o, v in re.findall(r"{ (0x\w+), (0x\w+) }", pma)]
@@ -40,7 +41,9 @@ elbi = source[source.index("#define SHIBA_APP_LTSSM_ENABLE"):source.index("stati
 elbi_read = source[source.index("static int shiba_wlan_elbi_read"):source.index("static int shiba_wlan_elbi_pair")]
 assert "regmap_write(" not in trial
 assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
-                          ", regs->phy + SHIBA_PHY_INPUT);", ", regs->elbi + SHIBA_SOFT_RESET);")) for line in trial.splitlines() if "writel" in line)
+                          ", regs->phy + SHIBA_PHY_INPUT);", ", regs->elbi + SHIBA_SOFT_RESET);"))
+           or line.strip() in ("writel(SHIBA_GEN3_TARGET, regs->dbi_eq);", "writel(SHIBA_GEN3_IDLE, regs->dbi_eq);")
+           for line in trial.splitlines() if "writel" in line)
 
 model = r"""
 #include <assert.h>
@@ -93,6 +96,12 @@ static unsigned dbi_reads, dbi_waits, dbi_checks;
 static bool cal_eq_trial, eq_failed;
 static unsigned cal_reads, cal_waits, cal_guards, cal_pmu[18], cal_gpio[18];
 static enum { EQ_OK, EQ_BASE, EQ_MMIO, EQ_CAP, EQ_CHANGE, EQ_PMU, EQ_RADIO } eq_fault;
+static bool gen3_trial, gen3_pending, gen3_active, gen3_injected;
+static unsigned gen3_reads, gen3_writes, gen3_guards, gen3_delays;
+static u32 gen3_live;
+static enum { GEN3_OK, GEN3_DROP, GEN3_BIT0, GEN3_BIT16, GEN3_FOREIGN,
+              GEN3_RETRY, GEN3_STUCK, GEN3_REVERT, GEN3_MMIO, GEN3_CAP,
+              GEN3_PMU, GEN3_PERST, GEN3_RADIO } gen3_fault;
 static struct resource pcs_res = {0x13140000, 0x5000};
 static unsigned resets, programmed, down_writes, down_delays, settle, nak, nak_clears, state204;
 static unsigned lock_polls[3];
@@ -236,6 +245,18 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (gen3_trial && cal_reads == 48 && nak && !nak_clears) {
+        if (d == &rst) {
+            gen3_guards++;
+            gen3_active = false;
+        }
+        if (gen3_guards == inject && ((d == &rst && gen3_fault == GEN3_PERST) ||
+                                      (d == &en && gen3_fault == GEN3_RADIO))) {
+            gen3_injected = true;
+            return -EBUSY;
+        }
+        gen3_pending = d == &en;
+    }
     if ((dbi_trial || cal_eq_trial) && sets && !clears) {
         if (d == &rst) dbi_checks++;
         if (dbi_checks == inject && ((d == &rst && fault == DBI_RESET) ||
@@ -444,6 +465,14 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
 {
     assert(m == &pmu && reg == 0x3ec8 && mapped == windows() && low);
     reads++;
+    gen3_active = gen3_pending;
+    gen3_pending = false;
+    if (gen3_active && gen3_fault == GEN3_PMU && gen3_guards == inject) {
+        gen3_active = false;
+        gen3_injected = true;
+        *v = 0x401;
+        return 0;
+    }
     if ((fault == BASE_ERR && reads == 1) || (fault == VERIFY_ERR && reads == 2)
         || (fault == FINAL_ERR && reads == 5) || (fault == READBACK_ERR && reads >= 5))
         return -EIO;
@@ -506,6 +535,10 @@ static void usleep_range(int min, int max)
     assert(min == 10 && max == 20);
     if (gating_trial && gating_reads % 2) gating_waits++;
     if (cal_eq_trial && !eq_failed && cal_reads % 24 == 9) cal_waits++;
+    if (gen3_active) {
+        if (!gen3_injected) assert(gen3_reads % 24 == 9);
+        gen3_delays++;
+    }
     if (cal_trial && settings_reads % 4 == 2 && input == 7 && source == 0x33)
         settings_delay++;
     assert(joint_trial || level_trial || (cycle_trial && (state_words & 1)));
@@ -534,9 +567,36 @@ static void udelay(int us)
         if (pulse && source == 0x33) assert(++dwell == pulse - 1);
     }
 }
+static void gen3_state(void)
+{
+    assert(gen3_trial && gen3_active && !access_lost && !down_writes && !settle);
+    assert(mapped == 7 && low && en.taken && rst.taken && pmu.value == 1 && !clears);
+    assert(cal_reads == 48 && cal_guards == 18 && settings_reads == 12 && !bad_baseline);
+    assert(resets == 9 && programmed == 83 && nak && input == 4 && source == 7);
+    assert(soft == 15 && level == 0x15 && gate == 0x10141 && pmu_checks > settings_check);
+    settings_check = pmu_checks;
+}
 static void writel(u32 value, void *address)
 {
-    assert(!dbi_trial && address != dbi_word && address != eq_word);
+    assert(!dbi_trial && address != dbi_word);
+    if (address == eq_word) {
+        gen3_state();
+        assert(++gen3_writes <= 3);
+        if (gen3_writes == 1) {
+            assert(gen3_live == 0x2001 && value == 0x12000 && !gen3_reads && gen3_guards == 1);
+            if (gen3_fault == GEN3_DROP) return;
+            if (gen3_fault == GEN3_BIT0) value = 0x2000;
+            if (gen3_fault == GEN3_BIT16) value = 0x12001;
+            if (gen3_fault == GEN3_FOREIGN) value |= 0x80;
+        } else {
+            assert(value == 0x2001 && gen3_live != value && !(gen3_live & ~0x12001U));
+            if (!gen3_injected) assert(gen3_reads == (gen3_writes == 2 ? 48U : 96U));
+            if (gen3_fault == GEN3_STUCK || (gen3_fault == GEN3_RETRY && gen3_writes == 2))
+                return;
+        }
+        gen3_live = value;
+        return;
+    }
     assert(address != status + 0x100);
     if (address == status + 0x10 || address == apb + 0x1078) {
         assert(joint_trial && option_trial && address == (l2_trial ? status + 0x10 : apb + 0x1078));
@@ -785,6 +845,7 @@ static u32 calibrated_read(void *p)
                         apb + 0x3d8, dbi_word, eq_word, dbi_word};
     u32 values[] = {gate, 0xa0d, level, source, input, nak, 0x12340040,
                     phase ? 0x81002001 : 0, 0x12340040};
+    if (gen3_trial) values[7] = bad_baseline == 7 + phase ? 0x12000 : 0x2001;
     assert(phase < 2 && !access_lost && !settle && !down_writes);
     assert(pulse == 3 && soft == 15 && programmed == 83 && resets == 9 && nak);
     assert(lock_polls[0] == 3 && lock_polls[1] == 2 && lock_polls[2] == 2);
@@ -816,6 +877,33 @@ static u32 calibrated_read(void *p)
     }
     return values[offset];
 }
+/* Observe the target, recheck before restoring, then verify the original word. */
+static u32 gen3_read(void *p)
+{
+    void *expected[] = {status, status + 0x34, window, window + 4, pma + 0x32c,
+                        apb + 0x3d8, dbi_word, eq_word, dbi_word};
+    u32 values[] = {gate, 0xa0d, level, source, input, nak, 0x12340040, gen3_live, 0x12340040};
+    unsigned pos = gen3_reads % 24, offset = pos % 9;
+    assert(gen3_writes && gen3_reads < 144);
+    if (!gen3_injected) {
+        assert(p == expected[offset] && gen3_delays == gen3_reads / 24 + (pos >= 9));
+        if (!offset || offset >= 6) gen3_state();
+    }
+    gen3_reads++;
+    if (gen3_fault == GEN3_MMIO && gen3_reads == inject) {
+        gen3_injected = true;
+        return ~0U;
+    }
+    if (p == dbi_word && gen3_fault == GEN3_CAP && gen3_reads == inject) {
+        gen3_injected = true;
+        return 0x12340140;
+    }
+    if (gen3_fault == GEN3_REVERT && gen3_reads == 24) gen3_live = 0x2001;
+    for (unsigned i = 0; i < ARRAY_SIZE(expected); i++)
+        if (p == expected[i]) return values[i];
+    assert(0);
+    return 0;
+}
 static u32 readl(void *p)
 {
     void *addresses[] = {status, status + 0x34, window, window + 4};
@@ -840,6 +928,7 @@ static u32 readl(void *p)
     if (cal_eq_trial && settings_reads == 12 && cal_reads < 48 && !eq_failed &&
         (cal_reads != 24 || (input == 4 && p == status)))
         return calibrated_read(p);
+    if (gen3_active) return gen3_read(p);
     assert(p != dbi_word && p != eq_word);
     if (access_lost && down_fault()) {
         if (post_pending()) {
@@ -924,7 +1013,7 @@ static u32 readl(void *p)
             assert(settings_delay == (settings_reads + 2) / 4);
             settings_reads++;
             if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
-            if (option_trial) {
+            if (option_trial || gen3_trial) {
                 u32 base = p == status + 0x10 ? 0xc00 : 0;
                 return bad_baseline == 2 * phase + 1 + (p == apb + 0x1078) ? base ^ 1 : base;
             }
@@ -1293,6 +1382,38 @@ static void joint_test(enum fault which, const char *sequence)
     }
     joint_trial = false;
 }
+static void check_gen3_cycle(int ret, bool restored)
+{
+    if (bad_baseline) {
+        assert(ret == -EBUSY && !gen3_writes && !gen3_guards);
+    } else if (gen3_fault == GEN3_OK) {
+        assert(!ret && !errors && reports == (restored ? 5U : 8U));
+        assert(gen3_writes == 2 && gen3_live == 0x2001);
+        assert(gen3_guards == 29 && gen3_reads == 72 && gen3_delays == 3);
+        assert(!strcmp(info[0], "PMA settings c710=00000c00/00000c00/00000c00 "
+                                "1078=00000000/00000000/00000000 pairs=3\n"));
+        assert(!strcmp(info[1], "PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24\n"));
+        if (restored) assert(!strcmp(info[4], "PMA cal isolation=000000c0 analog=skipped\n"));
+        return;
+    } else if (gen3_fault == GEN3_FOREIGN) {
+        assert(ret == -EIO && gen3_writes == 1 && gen3_live == 0x12080);
+    } else if (gen3_fault == GEN3_STUCK) {
+        assert(ret == -EIO && gen3_writes == 3 && gen3_live == 0x12000);
+    } else {
+        assert(gen3_live == 0x2001);
+        if (gen3_fault == GEN3_RETRY)
+            assert(ret == -EAGAIN && gen3_writes == 3);
+        else if (gen3_fault == GEN3_DROP || gen3_fault == GEN3_REVERT)
+            assert(gen3_writes == 1);
+        else if (gen3_fault == GEN3_BIT0 || gen3_fault == GEN3_BIT16)
+            assert(ret == -EIO && gen3_writes == 2 && gen3_reads == 72);
+        else {
+            assert(gen3_injected);
+            assert(gen3_writes == (gen3_fault >= GEN3_PMU && inject == 1 ? 0U : 2U));
+        }
+    }
+    assert(ret < 0 && errors && !reports);
+}
 static void input_test(enum shiba_wlan_action mode, enum fault which, const char *sequence)
 {
     const struct shiba_wlan_elbi elbi = {.soft_reset = 15, .device_type = 4};
@@ -1302,7 +1423,11 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     option_writes = option_start = option_end = pmu_start = pmu_end = 0;
     gating_trial = mode == SHIBA_WLAN_GATING;
     gating_reads = gating_waits = enable_checks = 0;
-    cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ;
+    gen3_trial = mode == SHIBA_WLAN_EQ_CYCLE;
+    gen3_pending = gen3_active = gen3_injected = false;
+    gen3_reads = gen3_writes = gen3_guards = gen3_delays = 0;
+    gen3_live = 0x2001;
+    cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ || gen3_trial;
     if (cal_eq_trial) {
         dbi_res.start = which == DBI_BASE ? 0x13400004 : 0x13400000;
         dbi_res.len = which == DBI_SIZE ? 0x380000 : 0x381000;
@@ -1363,7 +1488,10 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
             assert(nak_clears == 1 && programmed == 83 && down_writes == 10 && settle == 1);
             if (restored)
                 assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
-            if (eq_fault == EQ_OK) {
+            if (gen3_trial) {
+                assert(cal_reads == 48 && cal_guards == 18 && cal_waits == 2);
+                check_gen3_cycle(ret, restored);
+            } else if (eq_fault == EQ_OK) {
                 assert(!ret && !errors && reports == (restored ? 5U : 8U));
                 assert(cal_reads == 48 && cal_guards == 18 && cal_waits == 2);
                 assert(!strcmp(info[0], settings_log));
@@ -1904,6 +2032,26 @@ int main(void)
     }
     eq_fault = EQ_OK;
     printf("PMA Gen3 checked three pairs, both shutdown paths and 195 faults.\n");
+    for (int down = 0; down <= 1; down++) {
+        enum fault f = down ? DOWN_PMU : INPUT_OK;
+        const char *sequence = down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ";
+        gen3_fault = GEN3_OK;
+        for (bad_baseline = 1; bad_baseline <= 8; bad_baseline++)
+            input_test(SHIBA_WLAN_EQ_CYCLE, f, sequence);
+        bad_baseline = 0;
+        for (gen3_fault = GEN3_OK; gen3_fault < GEN3_MMIO; gen3_fault++)
+            input_test(SHIBA_WLAN_EQ_CYCLE, f, sequence);
+        for (gen3_fault = GEN3_MMIO; gen3_fault <= GEN3_RADIO; gen3_fault++) {
+            unsigned limit = gen3_fault >= GEN3_PMU ? 29 : 72;
+            for (inject = 1; inject <= limit; inject++) {
+                unsigned offset = ((inject - 1) % 24) % 9;
+                if (gen3_fault == GEN3_CAP && offset != 6 && offset != 8) continue;
+                input_test(SHIBA_WLAN_EQ_CYCLE, f, sequence);
+            }
+        }
+    }
+    gen3_fault = GEN3_OK;
+    printf("PMA Gen3 cycle checked both shutdown paths and 372 faults including partial writes.\n");
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
@@ -2045,7 +2193,18 @@ invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, pll.replace("00000007", "00000003"), phy, perst],
            [isolated, "channel 1 isolation restore unconfirmed"])
 gen3 = "PMA Gen3 0890=00002001/00000000/81002001 pairs=3 0034=40 checks=12"
+eq_cycle = "PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24"
 for tail in (locks[1:], cal_cleanup[1:]):
+    valid += ([isolated, baseline, eq_cycle, *tail],)
+    invalid += ([isolated, eq_cycle, *tail], [isolated, settings, eq_cycle, *tail],
+                [isolated, eq_cycle, baseline, *tail], [isolated, baseline, eq_cycle, *tail[:-1]],
+                [isolated, baseline, eq_cycle, eq_cycle, *tail], [isolated, baseline, eq_cycle, *cleanup[1:]],
+                [isolated, baseline, gen3, eq_cycle, *tail], [bypassed, baseline, eq_cycle, *tail])
+    for word in ("00002000", "00012001", "00002001", "ffffffff"):
+        invalid += ([isolated, baseline, eq_cycle.replace("00012000", word), *tail],)
+    for field, bad in (("0890", "0894"), ("=00002001", "=00002000"), ("/00002001", "/00012000"),
+                       ("0034=40", "0034=44"), ("checks=24", "checks=23")):
+        invalid += ([isolated, baseline, eq_cycle.replace(field, bad), *tail],)
     valid += ([isolated, baseline, *tail],)
     for sample in (baseline, settings):
         valid += ([isolated, sample, gen3, *tail],)

@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all seventeen PHY test triggers in the test
+The image packer requires all eighteen PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -896,8 +896,9 @@ training disabled, link-down reset selection zero and soft reset
 controller ownership, active UFS, clocks and PHY isolation still
 apply. The [controller reset test](#controller-power-reset-under-perst),
 [PMA tests](#channel-1-phy-shutdown-and-calibration),
-[capability read](#root-port-capability-pointer) and
-[Gen3 read](#root-port-gen3-equalization) also check
+[capability read](#root-port-capability-pointer),
+[Gen3 read](#root-port-gen3-equalization) and
+[Gen3 cycle](#gen3-setting-and-restoration) also check
 these five words. The normal ELBI reader and the other one-shot
 controls still read only the three original controls.
 The packer checks for the additional reader only in the
@@ -1137,11 +1138,11 @@ Plan a clean restart to the regular image immediately after collecting
 the result. Check [shutdown and recovery](#clock-and-isolation-recovery)
 on the handset before testing calibration.
 
-The five PMA actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
+The PMA actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
 Boot it afresh for each action and run the [read-only checks](#read-only-check)
 and [controller setup check](#inherited-controller-setup). Keep the
 radio disabled, PERST asserted and the controller unbound throughout
-the register sequence. All five leave link training disabled and
+the register sequence. All of them leave link training disabled and
 skip firmware loading. They share the same single attempt as the earlier
 tests, including on failure.
 
@@ -1154,7 +1155,7 @@ ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
 ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
 ```
 
-Each action begins with the [controller pulse](#controller-power-reset-under-perst)
+Each action includes the [controller pulse](#controller-power-reset-under-perst)
 and requires two matching reads of the four [power controls](#channel-1-phy-power-controls)
 and the internal PLL status. The driver restores the source to TCXO,
 closes the PHY input and selects the oscillator for the level clock
@@ -1169,7 +1170,7 @@ than the measured active word `0x01` triggers a second PMU read after
 the driver stops controller and PHY access. Cleanup restores isolation
 and releases PERST.
 
-All five actions permit a request clear at UDBG `0xc700` in this path.
+All PMA actions permit a request clear at UDBG `0xc700` in this path.
 Both PMU reads must have succeeded with exactly `0xc1`, the value
 [observed during stock probe](#stock-pmu-results). The source, PHY
 input, pending control, level clock and power-down sequence must all
@@ -1302,7 +1303,7 @@ The report checker rejects partial and mixed results.
 
 ### Settings around reset and calibration
 
-Only the four actions that calibrate the PHY map both UDBG
+Only the actions that calibrate the PHY map both UDBG
 `0xc710` and ELBI `0x1078`.
 The first word includes [external PLL gating in L2][l2-gating]. The
 second controls [DBI L1 exit][dbi-exit]. The diagnostic reads both
@@ -2042,15 +2043,95 @@ happens between checkpoints or with PMU bit 10 set. The stock
 checking the return code or reading the word back. NixOS kept DBI
 read-only, the radio off and link training disabled.
 
+## Gen3 setting and restoration
+
+Use a fresh temporary PHY boot and complete the
+[calibration prerequisites](#channel-1-phy-shutdown-and-calibration).
+This action writes the local root port's Gen3 register. Run it only
+after confirming the [read-only baseline](#pixel-8-gen3-calibration-result)
+on the same hardware. It consumes the shared one-shot attempt.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pma-eq-cycle'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shiba-wlan-setup'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The action repeats the three Gen3 pairs and requires `0x2001` at
+all three checkpoints. The L2 and L1 controls must read `0x0c00`
+and zero respectively before reset, after reset and after calibration.
+With TCXO selected, the PHY input closed, the external PLL running
+and the radio held off under PERST, it writes the
+[stock value][dbi-write] `0x12000` once to DBI `0x890`.
+It leaves DBI write permissions and PMU bit 10 unchanged.
+
+The driver reads a guarded pair after the request and another before
+restoration, even if the first pair failed. Only bits 16 and 0 may
+differ from the original word. If either or both changed, the
+driver writes back `0x2001` and verifies a final pair. It skips
+the restore write if the word already equals the original and
+refuses to overwrite any unrelated bit change. A second cleanup
+attempt can recover from a transient failure, but the action still
+reports an error. The normal PHY shutdown path runs in either case.
+
+Require the full `PMA settings` baseline, the `PMA Gen3 cycle`
+record with 24 matching capability checks, and the calibration,
+shutdown and PERST completions. An ignored request, partial change,
+unstable read or failed restore cannot pass. On error, inspect
+the kernel and serial reports before another boot. In the error
+record, `ffffffff` denotes an unconfirmed pair.
+
+The host model exercises 372 faults across the two shutdown paths.
+Each path covers eight unexpected baselines, seven write and
+restoration failures, all 72 register reads during the cycle,
+12 capability mismatches and 29 checks each of PMU, PERST and
+WL_REG_ON.
+
+### Pixel 8 Gen3 cycle result
+
+The Pixel accepted both bit changes at DBI `0x890`. Bit 16 went
+high, bit 0 went low and bit 13 stayed high. The two target pairs
+agreed, and both reads after restoration matched the complete
+original word. All 24 capability readings agreed. UART and the
+kernel log matched on all seven records.
+
+```text
+channel 1 resources verified, PHY isolation enabled
+PMA settings c710=00000c00/00000c00/00000c00 1078=00000000/00000000/00000000 pairs=3
+PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24
+PMA calibration pll=1 cdr=10 offset=80 pending=0
+PMA clocks pmu=000000c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2+2
+PMA cal isolation=000000c0 analog=skipped
+PERST input-low, output-low, input-low verified
+```
+
+The other six records matched the [read-only Gen3 trial](#pixel-8-gen3-calibration-result).
+Independent polling recorded eight consecutive PERST output-low
+samples and 54 input-low samples. WL_REG_ON stayed low. All eight
+follow-up sets of 27 clocks and five ELBI controls matched the
+baseline. The driver skipped analog reads at PMU `0xc1` and verified
+isolation at `0xc0`.
+
+Both USB boots passed automatic unlock, the 1 MiB echo and two
+readbacks of all 36 boot ranges. The encrypted header and slot
+flags stayed unchanged. The regular paired image returned with
+the temporary controls absent.
+
+The local register accepted the stock word with the inherited DBI
+permissions and PMU bit 10 clear. This establishes register access
+in the tested clock state. Link training and the effect of the
+setting on a live endpoint remain untested.
+
 ## Remaining work
 
-1. Test a reversible local DBI change at `0x890` with the input
-   closed, the radio off, PERST low and PMU bit 10 clear. Require
-   the [measured baseline](#pixel-8-gen3-calibration-result) and
-   stable capability guards. Check both changed bits independently
-   on readback. Account for ignored and partially accepted writes
-   in restoration tests. Verify the full original word before
-   shutdown. Keep DBI write permissions unchanged.
+1. Test the [two clock controls](#register-restoration-on-the-pixel-8)
+   and Gen3 together under PERST. Start with [L2 clock gating][l2-gating]
+   while the input is open, then check [L1 exit][dbi-exit] and the
+   [Gen3 setting](#pixel-8-gen3-cycle-result) with the input closed.
+   Verify the earlier settings after each change. Establish how to
+   restore L2 gating after input closure before combining the three.
+   Keep the radio off and PMU bit 10 clear.
 2. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from

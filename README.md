@@ -116,8 +116,9 @@ Two [local PCIe configuration reads](docs/wlan-pcie.md#root-port-capability-poin
 returned the root port capability pointer `0x40` with the external
 PLL gated and the radio disabled. [Six Gen3 register reads](docs/wlan-pcie.md#pixel-8-gen3-calibration-result)
 returned `0x2001` before calibration, after lock and after switching
-back to TCXO. Google's `0x12000` request would set bit 16 and clear
-bit 0 from that starting value. NixOS has only read this register.
+back to TCXO. The [Gen3 cycle](docs/wlan-pcie.md#pixel-8-gen3-cycle-result)
+then verified `0x2001 → 0x12000 → 0x2001` with the radio held in
+reset. Both changed bits read back correctly with PMU bit 10 clear.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

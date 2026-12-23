@@ -30,6 +30,7 @@ check_snapshot() {
                 /^PMA settings .*ffffffff/b
                 /^PMA gating .*ffffffff/b
                 /^PMA Gen3 .*ffffffff/b
+                s|^PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24$|eq-cycle|
                 s|^PMA Gen3 0890=00002001/[0-9a-f]{8}/[0-9a-f]{8} pairs=3 0034=40 checks=12$|gen3|
                 s/^DBI capability 0034=[4-9a-f][048c] samples=2$/cap/
                 /^DBI Gen3 0890=ffffffff /b
@@ -65,6 +66,7 @@ check_snapshot() {
         "$isolated/clocks/isolated/perst/"|\
         "$isolated/cap/idle/perst/"|\
         "$isolated/eq/idle/perst/"|\
+        "$isolated/baseline/eq-cycle/locks/clocks/cal-isolated/perst/"|\
         "$isolated/settings/gen3/locks/clocks/cal-isolated/perst/"|\
         "$isolated/baseline/gen3/locks/clocks/cal-isolated/perst/"|\
         "$isolated/settings/gating/locks/clocks/cal-isolated/perst/"|\
@@ -74,6 +76,7 @@ check_snapshot() {
         "$isolated/settings/locks/clocks/cal-isolated/perst/"|\
         "$isolated/locks/clocks/cal-isolated/perst/"|\
         "$isolated/down/closed/unlocked/reset/off/idle/perst/"|\
+        "$isolated/baseline/eq-cycle/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/settings/gen3/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/baseline/gen3/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/settings/gating/cal/closed/unlocked/reset/calibrated/idle/perst/"|\

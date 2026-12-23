@@ -20,7 +20,13 @@ assert 'debugfs_create_file("shiba-wlan-elbi", 0400,' in source
 assert 'debugfs_create_file("shiba-wlan-setup", 0400,' in source
 assert 'debugfs_create_file("shiba-wlan-perst", 0200,' in source
 pll = source[source.index("static int shiba_pll_stop"):source.index("static int shiba_phy_restore")]
-assert "writel" not in helper + source.replace(pll, "")
+restore = source.index("static int shiba_eq_restore")
+cycle = source.index("static int shiba_eq_cycle", restore)
+observe = source.index("static int shiba_phy_observe", cycle)
+for fn, value in ((source[restore:cycle], "IDLE"), (source[cycle:observe], "TARGET")):
+    assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
+        f"writel(SHIBA_GEN3_{value}, regs->dbi_eq);"]
+assert "writel" not in helper + source.replace(pll, "").replace(source[restore:observe], "")
 
 types = r"""
 #include <assert.h>
@@ -467,6 +473,7 @@ gating_setter = source[source.index("static int shiba_wlan_gating_set"):source.i
 cap_setter = source[source.index("static int shiba_wlan_cap_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_cap_fops")]
 eq_setter = source[source.index("static int shiba_wlan_eq_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_eq_fops")]
 cal_eq_setter = source[source.index("static int shiba_wlan_cal_eq_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_cal_eq_fops")]
+eq_cycle_setter = source[source.index("static int shiba_wlan_eq_cycle_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_eq_cycle_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -510,6 +517,7 @@ int main(void)
     assert(shiba_wlan_cap_set(NULL, 2) == -EINVAL);
     assert(shiba_wlan_eq_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_cal_eq_set(NULL, 2) == -EINVAL);
+    assert(shiba_wlan_eq_cycle_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -532,6 +540,8 @@ int main(void)
         assert(shiba_wlan_eq_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_CAL_EQ)
         assert(shiba_wlan_cal_eq_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_EQ_CYCLE)
+        assert(shiba_wlan_eq_cycle_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
         assert(shiba_wlan_input_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_JOINT)
@@ -563,6 +573,7 @@ int main(void)
     assert(shiba_wlan_cap_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_eq_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_cal_eq_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_eq_cycle_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -587,13 +598,15 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_GATING"), ("-EIO", "SHIBA_WLAN_GATING"),
                              ("0", "SHIBA_WLAN_DBI_CAP"), ("-EIO", "SHIBA_WLAN_DBI_CAP"),
                              ("0", "SHIBA_WLAN_DBI_EQ"), ("-EIO", "SHIBA_WLAN_DBI_EQ"),
-                             ("0", "SHIBA_WLAN_CAL_EQ"), ("-EIO", "SHIBA_WLAN_CAL_EQ")):
+                             ("0", "SHIBA_WLAN_CAL_EQ"), ("-EIO", "SHIBA_WLAN_CAL_EQ"),
+                             ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
                         f"-DRESULT={result}", f"-DACTION={selected}"],
                        input=types + action + once + setter + phy_setter + pll_setter +
                        state_setter + level_setter + joint_setter + input_setter +
                        gate_setter + source_setter + reset_setter + down_setter + cal_setter +
-                       l2_setter + exit_setter + gating_setter + cap_setter + eq_setter + cal_eq_setter + trigger,
+                       l2_setter + exit_setter + gating_setter + cap_setter + eq_setter + cal_eq_setter +
+                       eq_cycle_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All eighteen WLAN triggers share one request even after an error.")
+print("All nineteen WLAN triggers share one request even after an error.")
