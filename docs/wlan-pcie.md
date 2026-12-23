@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all thirteen PHY test triggers in the test
+The image packer requires all fourteen PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -1135,11 +1135,11 @@ Plan a clean restart to the regular image immediately after collecting
 the result. Check [shutdown and recovery](#clock-and-isolation-recovery)
 on the handset before testing calibration.
 
-The four PMA actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
+The five PMA actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
 Boot it afresh for each action and run the [read-only checks](#read-only-check)
 and [controller setup check](#inherited-controller-setup). Keep the
 radio disabled, PERST asserted and the controller unbound throughout
-the register sequence. All four leave link training disabled and
+the register sequence. All five leave link training disabled and
 skip firmware loading. They share the same single attempt as the earlier
 tests, including on failure.
 
@@ -1167,7 +1167,7 @@ than the measured active word `0x01` triggers a second PMU read after
 the driver stops controller and PHY access. Cleanup restores isolation
 and releases PERST.
 
-All four actions permit a request clear at UDBG `0xc700` in this path.
+All five actions permit a request clear at UDBG `0xc700` in this path.
 Both PMU reads must have succeeded with exactly `0xc1`, the value
 [observed during stock probe](#stock-pmu-results). The source, PHY
 input, pending control, level clock and power-down sequence must all
@@ -1300,7 +1300,7 @@ The report checker rejects partial and mixed results.
 
 ### Settings around reset and calibration
 
-Only the three actions that calibrate the PHY map both UDBG
+Only the four actions that calibrate the PHY map both UDBG
 `0xc710` and ELBI `0x1078`.
 The first word includes [external PLL gating in L2][l2-gating]. The
 second controls [DBI L1 exit][dbi-exit]. The diagnostic reads both
@@ -1369,6 +1369,48 @@ each of the 33 MMIO reads and 18 PMU checks per cycle. It also tests
 unexpected baselines, changes to the other register, dropped writes,
 an unexpected target word, a stuck restore and a value that changes
 after the initial restore readback.
+
+### Sampling the power gating register
+
+The [stock dump][gating-dump] reads UDBG `0xc800`. During
+[link setup][power-gating], the channel 1 driver requests PMU bit
+10 and writes `0x421` to this register without first sampling it.
+The channel 0 read-modify-write uses a different sequence.
+
+On a fresh temporary boot, run the [same checks as for calibration](#channel-1-phy-shutdown-and-calibration).
+Use this action instead of the other one-shot controls.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pma-gating'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shiba-wlan-setup'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+Only this action extends the requested UDBG mapping from `0xc700–0xc737`
+through `0xc803`. It adds eight reads of `0xc800` to the basic calibration
+sequence. It leaves PMU bit 10, UDBG `0xc710` and ELBI `0x1078` alone.
+Each read requires PERST output low, WL_REG_ON input low and the
+complete PMU word `0x01`. Each pair must agree across a 10–20 µs
+delay. An all-ones word fails the test. The four pairs can differ
+from one another.
+
+Read the four words in the `PMA gating` line in this order.
+
+| Position | Checkpoint | PHY input | Source |
+| --- | --- | --- | --- |
+| 1 | Before controller reset | Open | External PLL |
+| 2 | After reset, before calibration | Open | External PLL |
+| 3 | After final PLL lock check | Open | External PLL |
+| 4 | After input closure, before power-down | Closed | TCXO |
+
+A failure in either early pair stops before calibration. A late
+failure still allows normal shutdown and fails the action. The
+report follows `PMA settings` only after isolation has been restored.
+Require the calibration, clock, isolation and PERST completion records.
+The host model checks the four positions and injects 42 failures
+covering invalid reads, unstable pairs, a radio enable signal and
+an unexpected PMU bit 10. Late failures exercise both shutdown paths.
 
 ### NixOS shutdown results
 
@@ -1650,6 +1692,38 @@ These tests establish reversible register access under reset.
 They leave the interaction of the two settings, actual L2 clock
 gating and L1 exit behavior on a live PCIe link untested.
 
+### Power gating on the Pixel 8
+
+All eight [power gating reads](#sampling-the-power-gating-register)
+returned `0x421` on a temporary USB boot. Serial and dmesg agreed on
+the seven records. The additional line was
+
+```text
+PMA gating c800=00000421/00000421/00000421/00000421 pairs=4
+```
+
+The word already matched the channel 1 [link setup value][power-gating]
+before the reset pulse. It remained the same after reset, after
+calibration and after switching back to TCXO and closing the input.
+PMU `0x3ec8` read `0x01` immediately before each read. UDBG `0xc710`
+and ELBI `0x1078` retained their earlier baselines.
+
+The other six records matched the [basic calibration](#settings-on-the-pixel-8).
+Nine consecutive pin samples showed PERST output low and the other 53
+matched the input baseline. WL_REG_ON stayed low. All eight follow-up
+checks of the isolated clocks and ELBI controls matched. The driver
+skipped analog reads at PMU `0xc1`.
+
+The temporary image and the return to regular NixOS each passed
+automatic unlock, the 1 MiB USB echo and two readbacks of all 36
+boot ranges. The slot flags and encrypted header matched. The
+regular image exposed none of the temporary PHY controls.
+
+This gives a baseline for skipping the `0xc800` write on this boot
+path when the word matches. There is no evidence yet about possible
+write side effects, the power-on default or behavior with PMU bit 10
+set. Equal readback alone cannot establish that power gating works.
+
 ## Stock PMU observer
 
 Use the [stock clock observer](#stock-clock-observer) overlay with
@@ -1741,6 +1815,14 @@ checking its result. The stock PMU trace showed bit 10 set, but no
 corresponding clear was observed. The current NixOS test touches only
 bit 0 and requires the complete PMU word to match at each checkpoint.
 
+There is a candidate for a first local configuration read before
+link setup. The [probe sequence][dbi-probe] builds the capability
+table before adding the port. The table builder starts with a
+[direct read][dbi-caps] of the root controller's `PCI_CAPABILITY_LIST`
+at DBI offset `0x34`. The later vendor and device ID read follows
+[writes to those IDs][dbi-id] during port setup. Those IDs cannot
+serve as a baseline for an unconfigured controller.
+
 The [stock DBI helper][dbi] rejects reads during isolation. With the
 link down it brackets local configuration reads with clock and RX
 electrical idle callbacks. The [Zuma electrical idle callback][rx-idle]
@@ -1752,12 +1834,11 @@ written word. Check the inherited value before considering that write.
 
 ## Remaining work
 
-1. Measure the inherited UDBG `0xc800` word under PERST while
-   PMU `0x3ec8` reads `0x01`. The [public register dump][gating-dump]
-   reads this word. Channel 1 writes it without first sampling it.
-   Start with paired reads only, keep PMU bit 10 clear and end the
-   sampling before analog power-down. The temporary driver maps
-   just `0xc700` through `0xc737` in UDBG.
+1. Check whether the root controller's DBI window is accessible under
+   PERST with the radio disabled. Start with the fixed capability
+   pointer at `0x34`. Leave the capability list untraversed and
+   the endpoint configuration window untouched. Preserve the
+   [measured gating value](#power-gating-on-the-pixel-8).
 2. During [link setup][after-config] the driver then requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
@@ -1783,6 +1864,9 @@ written word. Check the inherited value before considering that write.
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
 [l2-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#714
 [gating-dump]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2798
+[dbi-probe]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5726
+[dbi-caps]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5404
+[dbi-id]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3178
 [dbi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#721
 [power-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3567
 [dbi-write]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3581

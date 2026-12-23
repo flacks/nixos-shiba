@@ -23,6 +23,7 @@ assert 'debugfs_create_file("shiba-wlan-pma-down", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-l2", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-exit", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-gating", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
 fixed = [(int(o, 16), int(v, 16)) for o, v in re.findall(r"{ (0x\w+), (0x\w+) }", pma)]
@@ -76,7 +77,7 @@ struct regmap { u32 value; } pmu;
 struct gpio_desc { int taken; } rst, en;
 struct resource { unsigned start, len; } soc = {0x13130000, 0x5000}, dbg = {0x13150000, 0xd000};
 #define resource_size(r) ((r)->len)
-static unsigned char window[8], status[0x38];
+static unsigned char window[8], status[0x104];
 static struct resource phy = {0x13160000, 0x3000};
 static unsigned char pma[0x1ca8], pcs[0x194];
 static bool pma_trial, cal_trial;
@@ -84,6 +85,9 @@ static struct resource pcs_res = {0x13140000, 0x5000};
 static unsigned resets, programmed, down_writes, down_delays, settle, nak, nak_clears, state204;
 static unsigned lock_polls[3];
 static unsigned settings_reads, settings_delay, settings_drift, settings_check;
+static bool gating_trial;
+static unsigned gating_reads, gating_waits, gating_pmu[8], gating_gpio[8], enable_checks;
+static enum { GATING_OK, GATING_INVALID, GATING_DRIFT, GATING_PMU, GATING_RADIO } gating_fault;
 static bool option_trial, l2_trial;
 static u32 option_value;
 static unsigned option_writes, option_start, option_end, pmu_start, pmu_end;
@@ -219,6 +223,11 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (gating_trial && d == &en) {
+        enable_checks++;
+        if (gating_fault == GATING_RADIO && enable_checks == gating_gpio[inject - 1])
+            return -EBUSY;
+    }
     if (clears && low && ((d == &rst && cleanup == RESET_CHANGED) ||
                           (d == &en && cleanup == ENABLE_CHANGED))) return -EBUSY;
     if (post_pending() && post_check(d == &rst ? POST_RESET : POST_ENABLE))
@@ -325,7 +334,7 @@ static void *ioremap(unsigned base, unsigned len)
         mapped++;
         return pma;
     }
-    assert(mapped == 1 && base == 0x1315c700 && len == 0x38);
+    assert(mapped == 1 && base == 0x1315c700 && len == (gating_trial ? 0x104 : 0x38));
     if (fault == MAP_DBG) return NULL;
     mapped++;
     return status;
@@ -400,6 +409,8 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
     }
     if (joint_trial && steps && (gate_trial ? level != 0 : state_words < 8) && !clears) {
         pmu_checks++;
+        if (gating_trial && gating_fault == GATING_PMU && pmu_checks == gating_pmu[inject - 1])
+            *v |= 0x400;
         if (option_trial && option_fault == BAD_PMU && pmu_checks == inject) return -EIO;
         if (fault == JOINT_PMU && pmu_checks == inject) return -EIO;
     }
@@ -430,6 +441,7 @@ static void usleep_range(int min, int max)
         return;
     }
     assert(min == 10 && max == 20);
+    if (gating_trial && gating_reads % 2) gating_waits++;
     if (cal_trial && settings_reads % 4 == 2 && input == 7 && source == 0x33)
         settings_delay++;
     assert(joint_trial || level_trial || (cycle_trial && (state_words & 1)));
@@ -459,6 +471,7 @@ static void udelay(int us)
 }
 static void writel(u32 value, void *address)
 {
+    assert(address != status + 0x100);
     if (address == status + 0x10 || address == apb + 0x1078) {
         assert(joint_trial && option_trial && address == (l2_trial ? status + 0x10 : apb + 0x1078));
         assert(mapped == 5 && low && en.taken && rst.taken && pmu.value == 1 && !clears);
@@ -732,6 +745,25 @@ static u32 readl(void *p)
         assert(++accesses < 320);
         if (option_trial && option_fault == BAD_MMIO && accesses == inject) return ~0U;
         if (pulse) assert(pulse >= 3 && dwell == pulse - 1 + (resets >= 7));
+        if (p == status + 0x100) {
+            unsigned phase = gating_reads / 2;
+            assert(gating_trial && phase < 4 && !down_writes && !settle);
+            assert(gate == 0x10141 && level == 0x15 && soft == 15);
+            assert(input == (phase == 3 ? 4U : 7U) && source == (phase == 3 ? 7U : 0x33U));
+            assert(settings_reads == (phase < 3 ? 4 * (phase + 1) : 12));
+            assert(gating_waits == (gating_reads + 1) / 2 && pmu_checks > settings_check);
+            assert(pulse == (phase ? 3U : 0U) && resets == (phase < 2 ? 0U : 9U));
+            assert(nak == (phase >= 2) && programmed == (phase < 2 ? 0U : 83U));
+            settings_check = pmu_checks;
+            if (gating_fault == GATING_OK) {
+                gating_pmu[gating_reads] = pmu_checks;
+                gating_gpio[gating_reads] = enable_checks;
+            }
+            gating_reads++;
+            if (gating_reads == inject && gating_fault == GATING_INVALID) return ~0U;
+            u32 v = (u32[]){0, 0x421, 0x22, 0x300}[phase];
+            return gating_reads == inject && gating_fault == GATING_DRIFT ? v ^ 1 : v;
+        }
         if (p == status + 0x10 || p == apb + 0x1078) {
             unsigned phase = settings_reads / 4;
             if (option_trial && phase >= 3) {
@@ -1060,7 +1092,9 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     option_trial = l2_trial || mode == SHIBA_WLAN_EXIT;
     option_value = l2_trial ? 0xc00 : 0;
     option_writes = option_start = option_end = pmu_start = pmu_end = 0;
-    cal_trial = mode == SHIBA_WLAN_CAL || option_trial;
+    gating_trial = mode == SHIBA_WLAN_GATING;
+    gating_reads = gating_waits = enable_checks = 0;
+    cal_trial = mode == SHIBA_WLAN_CAL || option_trial || gating_trial;
     pma_trial = cal_trial || mode == SHIBA_WLAN_DOWN;
     reset_trial = mode == SHIBA_WLAN_RESET || pma_trial;
     resets = programmed = down_writes = down_delays = settle = nak = nak_clears = state204 = 0;
@@ -1098,6 +1132,27 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         return;
     }
     assert(sets == 1 && clears && waited == 1);
+    if (gating_trial) {
+        assert(!nak && !level && gate == 0x10140 && input == 4 && source == 7);
+        if (gating_fault == GATING_OK) {
+            assert(!ret && !errors && reports == (restored ? 5U : 8U));
+            assert(gating_reads == 8 && gating_waits == 4 && !strcmp(order, sequence));
+            assert(!strcmp(info[0], settings_log));
+            assert(!strcmp(info[1], "PMA gating c800=00000000/00000421/00000022/00000300 pairs=4\n"));
+            if (restored) assert(!strcmp(info[4], "PMA cal isolation=000000c0 analog=skipped\n"));
+        } else {
+            int error = gating_fault == GATING_DRIFT ? -EAGAIN : gating_fault == GATING_RADIO ? -EBUSY : -EIO;
+            assert(ret == error && errors && !reports);
+            assert(gating_reads == inject - (gating_fault == GATING_PMU || gating_fault == GATING_RADIO));
+            assert(pulse == (inject <= 2 ? 0U : 3U));
+        }
+        bool calibrated = gating_fault == GATING_OK || inject > 4;
+        assert(nak_clears == calibrated && down_writes == (calibrated ? 10U : 0U));
+        if (restored && calibrated)
+            assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
+        joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = gating_trial = false;
+        return;
+    }
     if (option_trial) {
         assert(!nak && nak_clears == 1 && input == 4 && source == 7 && !level && gate == 0x10140);
         assert(down_writes == 10 && input_writes == 2 && !strcmp(order, sequence));
@@ -1542,6 +1597,19 @@ int main(void)
         option_fault = NORMAL;
     }
     printf("PMA cycles checked both settings, both shutdown paths and all in-cycle MMIO and PMU faults.\n");
+    for (int down = 0; down <= 1; down++) {
+        enum fault f = down ? DOWN_PMU : INPUT_OK;
+        input_test(SHIBA_WLAN_GATING, f, down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ");
+        for (gating_fault = GATING_INVALID; gating_fault <= GATING_RADIO; gating_fault++) {
+            /* Early failures stop before calibration, so there is no PMA shutdown. */
+            for (inject = down ? 5 : 1; inject <= 8; inject++) {
+                if (gating_fault == GATING_DRIFT && (inject & 1)) continue;
+                input_test(SHIBA_WLAN_GATING, f, NULL);
+            }
+        }
+        gating_fault = GATING_OK;
+    }
+    printf("PMA gating pairs passed four checkpoints and 42 faults across both shutdown paths.\n");
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
@@ -1595,6 +1663,7 @@ measured = [isolated, settings, *cal_cleanup[1:]]
 baseline = "PMA settings c710=00000c00/00000c00/00000c00 1078=00000000/00000000/00000000 pairs=3"
 l2 = "PMA cycle c710=00000f00/00000c00 1078=00000000/00000000 input=07 source=33"
 dbi_exit = "PMA cycle c710=00000c00/00000c00 1078=00000001/00000000 input=04 source=07"
+gating = "PMA gating c800=00000000/00000421/00000022/00000300 pairs=4"
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
 valid = (power, locks, cleanup, cal_cleanup, measured, [isolated, settings, *locks[1:]],
@@ -1683,6 +1752,16 @@ invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, "channel 1 isolation restore unconfirmed"])
 for tail in (locks[1:], cal_cleanup[1:]):
     valid += ([isolated, baseline, *tail],)
+    for sample in (baseline, settings):
+        valid += ([isolated, sample, gating, *tail],)
+        invalid += ([isolated, sample, gating, *tail[:-1]], [isolated, gating, sample, *tail],
+                    [isolated, sample, gating, gating, *tail], [isolated, sample, gating, l2, *tail],
+                    [isolated, sample, dbi_exit, gating, *tail], [isolated, sample, gating, *cleanup[1:]])
+    invalid += ([isolated, gating, *tail], [isolated, baseline, gating[:-1] + "3", *tail],
+                [isolated, baseline, gating.replace("c800", "c804"), *tail])
+    for value in re.findall(r"[0-9a-f]{8}", gating):
+        for bad in ("ffffffff", "0000000", ""):
+            invalid += ([isolated, baseline, gating.replace(value, bad), *tail],)
     for change in (l2, dbi_exit):
         valid += ([isolated, baseline, change, *tail],)
         invalid += ([isolated, change, *tail], [isolated, baseline, change, *tail[:-1]],

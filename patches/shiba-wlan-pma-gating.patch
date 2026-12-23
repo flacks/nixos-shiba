@@ -1,0 +1,179 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index b8cc7d1e164ca480f2bed4c0f58caf94ce8d94db..04501b0a9d9e33af37635c01b1d86b65a94ddec2 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -67,6 +67,9 @@ config SHIBA_WLAN_PHY_TEST
+ 	  Two actions test channel 1 power-down, first alone and then
+ 	  after one-lane Broadcom PHY and PCS calibration. Both keep the
+ 	  endpoint disabled under PERST and leave the PHY powered down.
++	  Two more calibration tests cycle the L2 gating or L1 exit setting
++	  individually. A separate test samples the power gating register
++	  around reset and calibration without changing any of these settings.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 3d509a52f60352a12c74b942c8f8ce852372c6f4..e7640e0ba82952ec154e375c0e4a02e2377f5905 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -138,6 +138,7 @@ static const struct file_operations shiba_wlan_down_fops;
+ static const struct file_operations shiba_wlan_cal_fops;
+ static const struct file_operations shiba_wlan_l2_fops;
+ static const struct file_operations shiba_wlan_exit_fops;
++static const struct file_operations shiba_wlan_gating_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -191,6 +192,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_l2_fops);
+ 		debugfs_create_file("shiba-wlan-pma-exit", 0200, NULL, NULL,
+ 				    &shiba_wlan_exit_fops);
++		debugfs_create_file("shiba-wlan-pma-gating", 0200, NULL, NULL,
++				    &shiba_wlan_gating_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -441,6 +444,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_CAL,
+ 	SHIBA_WLAN_L2,
+ 	SHIBA_WLAN_EXIT,
++	SHIBA_WLAN_GATING,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -452,6 +456,7 @@ enum shiba_wlan_action {
+ #define SHIBA_PLL_INIT		BIT(0)
+ #define SHIBA_PLL_LOCK		BIT(2)
+ #define SHIBA_PHY_PLL_STATUS	0xa80
++#define SHIBA_UDBG_GATING	(0xc800 - 0xc700)
+ #define SHIBA_LEVEL_ON		0x15U
+ #define SHIBA_LEVEL_OSC		0x14U
+ #define SHIBA_PHY_INPUT		0x32c
+@@ -474,6 +479,7 @@ struct shiba_phy_io {
+ 	void __iomem *elbi;
+ 	void __iomem *soc;
+ 	void __iomem *udbg;
++	void __iomem *gating;
+ 	void __iomem *phy;
+ 	struct regmap *map;
+ 	struct gpio_desc *perst;
+@@ -491,6 +497,7 @@ struct shiba_phy_pll_trace {
+ 	struct shiba_pma_settings after_cal;
+ 	struct shiba_pma_settings changed;
+ 	struct shiba_pma_settings reverted;
++	u32 gating[4];
+ 	struct shiba_pll_sample down_clocks;
+ 	u32 before;
+ 	u32 locked;
+@@ -513,7 +520,7 @@ struct shiba_phy_pll_trace {
+ static bool shiba_cal_test(enum shiba_wlan_action action)
+ {
+ 	return action == SHIBA_WLAN_CAL || action == SHIBA_WLAN_L2 ||
+-	       action == SHIBA_WLAN_EXIT;
++	       action == SHIBA_WLAN_EXIT || action == SHIBA_WLAN_GATING;
+ }
+ 
+ static bool shiba_pma_test(enum shiba_wlan_action action)
+@@ -900,6 +907,31 @@ static int shiba_pma_settings_pair(const struct shiba_phy_io *regs,
+ 	return 0;
+ }
+ 
++/* Channel 1 writes 0x421 after requesting PMU bit 10. Observe only, before either. */
++static int shiba_gating_pair(const struct shiba_phy_io *regs, u32 *word)
++{
++	u32 first, second;
++	int ret;
++
++	ret = shiba_phy_active(regs);
++	if (ret)
++		return ret;
++	first = readl(regs->gating);
++	if (first == ~0U)
++		return -EIO;
++	usleep_range(10, 20);
++	ret = shiba_phy_active(regs);
++	if (ret)
++		return ret;
++	second = readl(regs->gating);
++	if (second == ~0U)
++		return -EIO;
++	if (second != first)
++		return -EAGAIN;
++	*word = first;
++	return 0;
++}
++
+ static int shiba_controller_reset(const struct shiba_phy_io *regs,
+ 				  const struct shiba_pll_sample *selected,
+ 				  struct shiba_phy_pll_trace *trace)
+@@ -914,6 +946,8 @@ static int shiba_controller_reset(const struct shiba_phy_io *regs,
+ 		return ret;
+ 	if (regs->pcs) {
+ 		ret = shiba_pma_settings_pair(regs, &trace->before_reset);
++		if (!ret && regs->gating)
++			ret = shiba_gating_pair(regs, &trace->gating[0]);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -987,6 +1021,8 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 		ret = shiba_controller_reset(regs, &check, trace);
+ 	if (!ret && regs->pcs)
+ 		ret = shiba_pma_settings_pair(regs, &trace->before_cal);
++	if (!ret && regs->gating)
++		ret = shiba_gating_pair(regs, &trace->gating[1]);
+ 	if (!ret && shiba_pma_test(action)) {
+ 		ret = shiba_pma_state(regs, false, false);
+ 		pma = !ret;
+@@ -995,6 +1031,8 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 			/* A failed observation must not suppress clock cleanup. */
+ 			if (!ret)
+ 				sample = shiba_pma_settings_pair(regs, &trace->after_cal);
++			if (!ret && !sample && regs->gating)
++				sample = shiba_gating_pair(regs, &trace->gating[2]);
+ 			if (!ret && !sample && action == SHIBA_WLAN_L2)
+ 				sample = shiba_pma_setting_cycle(regs, trace, true);
+ 		}
+@@ -1011,6 +1049,8 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 	}
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_EXIT)
+ 		sample = shiba_pma_setting_cycle(regs, trace, false);
++	if (pma && !ret && !sample && regs->gating)
++		sample = shiba_gating_pair(regs, &trace->gating[3]);
+ 	if (pma) {
+ 		/* A lock timeout still needs clock cleanup. Keep the poll error. */
+ 		bool clear = !ret || (ret == -ETIMEDOUT && trace->poll_timeout);
+@@ -1267,6 +1307,9 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 			trace.before_reset.l2_gate, trace.before_cal.l2_gate,
+ 			trace.after_cal.l2_gate, trace.before_reset.dbi_exit,
+ 			trace.before_cal.dbi_exit, trace.after_cal.dbi_exit);
++	if (!ret && regs->gating)
++		pr_info("PMA gating c800=%08x/%08x/%08x/%08x pairs=4\n",
++			trace.gating[0], trace.gating[1], trace.gating[2], trace.gating[3]);
+ 	if (!ret && (action == SHIBA_WLAN_L2 || action == SHIBA_WLAN_EXIT))
+ 		pr_info("PMA cycle c710=%08x/%08x 1078=%08x/%08x input=%02x source=%02x\n",
+ 			trace.changed.l2_gate, trace.reverted.l2_gate,
+@@ -1396,9 +1439,12 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	regs.soc = ioremap(soc->start + 0x4000, 8);
+ 	if (!regs.soc)
+ 		goto release_pcs;
+-	regs.udbg = ioremap(udbg->start + 0xc700, 0x38);
++	regs.udbg = ioremap(udbg->start + 0xc700, action == SHIBA_WLAN_GATING ?
++			    SHIBA_UDBG_GATING + sizeof(u32) : 0x38);
+ 	if (!regs.udbg)
+ 		goto unmap_soc;
++	if (action == SHIBA_WLAN_GATING)
++		regs.gating = regs.udbg + SHIBA_UDBG_GATING;
+ 	if (phy) {
+ 		u32 last = pcs ? 0x1ca4 : shiba_pma_test(action) ? 0x185c : SHIBA_PHY_PLL_STATUS;
+ 
+@@ -1710,4 +1756,10 @@ static int shiba_wlan_exit_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_EXIT, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_exit_fops, NULL, shiba_wlan_exit_set, "%llu\n");
++
++static int shiba_wlan_gating_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_GATING, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_gating_fops, NULL, shiba_wlan_gating_set, "%llu\n");
+ #endif
