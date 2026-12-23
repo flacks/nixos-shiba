@@ -940,7 +940,14 @@ driver evidence. The initial NixOS setup probe only read the controls.
    waiting 10 µs, then writing `1` to `0x1408` and `0x1400`.
 4. Poll PHY `0x0a80` bit 0, `0x15c0` bit 4 and `0x140c` bit 7
    for PLL lock, clock recovery and offset calibration respectively.
-   Close the PHY input gate and write `1` to ELBI `0x1078`.
+   The [public channel 1 code][l2-gating] then sets bits 9 and 8 at
+   UDBG `0xc710` for external PLL gating on entry to L2. It closes the
+   PHY input gate and writes `1` to ELBI `0x1078`.
+
+The stock trace filter omitted `0xc710`. The public source identifies
+the operation, but the trace cannot establish the inherited value or
+whether the installed driver changed it. The NixOS calibration test
+leaves both `0xc710` and `0x1078` alone.
 
 Running the channel 1 branch of the public routine against host
 memory with these board settings and successful simulated polls
@@ -1124,8 +1131,8 @@ at PMU `0xc1`. It can check the analog registers only if the PMU
 stays at `0x01`. A successful clock check leaves the final analog
 state unknown.
 Plan a clean restart to the regular image immediately after collecting
-the result. Keep calibration in the host model until it can restore
-the clocks in the same PMU state.
+the result. Check [shutdown and recovery](#clock-and-isolation-recovery)
+on the handset before testing calibration.
 
 Both actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
 Boot it afresh for each action and run the [read-only checks](#read-only-check)
@@ -1159,18 +1166,18 @@ than the measured active word `0x01` triggers a second PMU read after
 the driver stops controller and PHY access. Cleanup restores isolation
 and releases PERST.
 
-The shutdown-only test permits a request clear at UDBG `0xc700`
-in this path. Both PMU reads must have succeeded with exactly `0xc1`,
-the value [observed during stock probe](#stock-pmu-results). Earlier
-steps must have succeeded. The driver checks that PERST is still an
-output low and WL_REG_ON an input low before reading the gate.
+Both actions permit a request clear at UDBG `0xc700` in this path.
+Both PMU reads must have succeeded with exactly `0xc1`, the value
+[observed during stock probe](#stock-pmu-results). The source, PHY
+input, pending control, level clock and power-down sequence must all
+have passed without a retry. The driver checks that PERST is still
+an output low and WL_REG_ON an input low before reading the gate.
 
 Only an exact `0x10141` permits the write. The driver clears bit 0,
 reads the same register to flush the write and waits 10 µs. Only an
 exact `0x10140` readback permits further checks. An unexpected initial
 word gives `clear skipped` and an unexpected readback gives
-`unconfirmed`. The driver never retries the write. The calibration
-action skips the request clear and the following checks.
+`unconfirmed`. The driver never retries the write.
 
 After the 10 µs delay, an exact readback allows two ordered samples
 separated by a 10–20 µs sleep. The driver stops at the first mismatch.
@@ -1195,7 +1202,8 @@ to prevent further PHY reads. The shutdown action accepts this result
 only after both pairs pass. It restores isolation to `0xc0` and checks
 the pins before printing the clock and isolation records. The separate
 PERST record follows only when the pin has returned to input low.
-Require all three lines in order after the initial boot snapshot.
+For shutdown alone, require all three lines in order after the
+initial boot snapshot.
 
 ```text
 PMA clocks pmu=000000c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2+2
@@ -1215,8 +1223,8 @@ controls, internal PLL, input and source before stopping the external
 PLL. This path requires the full analog report. Neither path permits
 a second action on the same boot.
 
-The separate `shiba-wlan-pma-cal` action is untested on the Pixel.
-It also checks the Broadcom device type, the absence of both
+On a fresh temporary boot, the separate `shiba-wlan-pma-cal` action
+also checks the Broadcom device type, the absence of both
 de-emphasis properties and the exact PCS window. It uses the
 [public Zuma sequence][pulse] for the single lane. The three ELBI
 reset outputs are write-only in this test. Between assertion and
@@ -1227,7 +1235,10 @@ individual handset calibration data is needed.
 
 Each poll has a 100 ms limit. The checks cover PLL lock, clock and
 data recovery, offset calibration and a second PLL lock observation.
-A timeout fails the action and still attempts shutdown. If the driver
+A status poll timeout fails the action and still attempts shutdown.
+Only a timeout in the bounded register poll itself allows the driver
+to continue through clock cleanup with an error pending. A GPIO or
+PMU access timeout does not qualify. If the driver
 cannot verify the source and input on either attempt it skips analog
 and external PLL shutdown. It attempts to restore the pending control
 to zero on both paths. A cleanup retry fails the trial even if it
@@ -1235,6 +1246,29 @@ recovers the setting. Confirm the full ordered report and
 compare the isolated clocks, five ELBI words and five pins with the
 pre-test readings. These checks cannot prove the reset writes latched
 individually or establish a PCIe link.
+
+After checking the same preconditions as for shutdown, run the
+calibration action once.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pma-cal'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shiba-wlan-setup'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+At PMU `0xc1`, require the calibration record before the clock
+record, then the `PMA cal` isolation and PERST records. The poll
+values are hexadecimal masks sampled before power-down. The pending
+control must read back zero before the driver shuts down the PHY.
+The final analog state is still unobserved.
+
+```text
+PMA calibration pll=1 cdr=10 offset=80 pending=0
+PMA clocks pmu=000000c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2+2
+PMA cal isolation=000000c0 analog=skipped
+PERST input-low, output-low, input-low verified
+```
 
 The host model compares the programmed offsets with the
 [stock trace](#stock-reset-and-shutdown-results) and checks the fixed
@@ -1248,14 +1282,18 @@ conditional write, readback and delay at stable `0xc1`. It tests a
 dropped write, unexpected control bits, an already clear request and
 all-ones reads before and after the write. It forbids the gate read
 on changed pin levels, failed or mismatched PMU reads, stable `0x4c1`
-and in the calibration action. The model checks the order and delay
-of all four samples after the clear. It injects an error and a changed
-value at each of seven steps in each sample, 56 cases in total.
+and a retry when restoring the pending control. The model checks the
+order and delay of all four samples after the clear. It injects an
+error and a changed value at each of seven steps in each sample,
+56 cases per action.
 It also drops the level write and checks that the driver reports the
 stale level without retrying. It rejects other PCIe register accesses
 after loss of PHY access. Six more tests cover an isolation write
 error, a retry, readback drift, either pin changing and a failed
-PERST release. The report checker rejects partial and mixed results.
+PERST release. The calibration model also forces four different
+poll timeouts. All four must return `-ETIMEDOUT` despite successful
+clock cleanup. A separate GPIO timeout must prevent the gate access.
+The report checker rejects partial and mixed results.
 
 ### NixOS shutdown results
 
@@ -1429,6 +1467,41 @@ pins returned to their original state. All eight follow-up checks
 matched the original 27 clocks and five ELBI settings. A 1 MiB USB
 echo, automatic unlock and the encrypted header check passed.
 
+### NixOS calibration result
+
+The first calibration attempt on a temporary NixOS USB boot returned
+success. UART and the kernel log agreed on all five records, including
+the initial isolation report and the [four calibration and cleanup
+records](#channel-1-phy-shutdown-and-calibration).
+
+| Measured before power-down | Masked result |
+| --- | --- |
+| Internal PLL lock at PHY `0x0a80`, bit 0 | `0x01` |
+| Clock and data recovery at PHY `0x15c0`, bit 4 | `0x10` |
+| Offset calibration at PHY `0x140c`, bit 7 | `0x80` |
+| Internal PLL lock at PHY `0x0a80`, bit 0, repeated | `0x01` |
+
+The driver restored ELBI `0x03d8` to zero. After the ten power-down
+writes, PMU `0x3ec8` was `0xc1`. The driver verified external PLL
+shutdown and restored the level clock to zero, then restored isolation
+to `0xc0`. The analog registers were inaccessible to the diagnostic
+after power-down. The lock observations in the table apply only to
+the running PHY.
+
+PERST was output low in seven consecutive samples out of 62. The
+other 55 matched the input baseline. WL_REG_ON stayed low. All five
+pins returned to baseline and all eight follow-up checks matched
+the 27 clock and five ELBI settings. No PCI devices appeared. The
+test left the endpoint disabled and did not start link training,
+request firmware or program the radio.
+
+The shutdown and calibration boots each returned to the same
+regular development image over USB. All four boots unlocked
+automatically, passed the 1 MiB USB echo and preserved the encrypted
+header, slot flags and all 36 measured boot ranges. Both return
+boots matched the original clock and controller reports with the
+temporary PHY controls absent.
+
 ## Stock PMU observer
 
 Use the [stock clock observer](#stock-clock-observer) overlay with
@@ -1512,14 +1585,14 @@ clear after two PMU samples with bit 10 clear.
 
 ## Remaining work
 
-1. Extend the [verified clock cleanup](#clock-and-isolation-recovery)
-   at PMU `0xc1` to the calibration action. Check internal lock, clock
-   recovery and offset calibration under reset before shutdown. Keep
-   the post-shutdown analog checks restricted to `0x01`.
-2. Establish the inherited settings for the next part of
-   [link setup][after-config] while keeping PERST low. After calibration
-   the stock driver writes `1` to [ELBI `0x1078`][dbi-exit] to disable
-   DBI L1 exit. It then requests bit 10 of PMU `0x3ec8` and writes
+1. Establish the inherited settings for the next part of
+   [link setup][after-config] while keeping PERST low. First check
+   [UDBG `0xc710`][l2-gating] and [ELBI `0x1078`][dbi-exit]
+   before changing either. Repeat the [calibration](#nixos-calibration-result)
+   and compare the two settings while the PHY is still accessible.
+   After calibration, the public driver sets the L2 clock gating
+   bits and writes `1` at `0x1078` to disable DBI L1 exit.
+2. The driver then requests bit 10 of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
    the isolation control at bit 0. The stock driver closes the PHY
    input again and requests a local [DBI write][dbi-write] of
@@ -1541,6 +1614,7 @@ clear after two PMU samples with bit 10 clear.
    binding a driver. Keep device firmware and calibration data private.
 
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
-[dbi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3614
-[power-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2798
-[dbi-write]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1595
+[l2-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#714
+[dbi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#721
+[power-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3567
+[dbi-write]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3581

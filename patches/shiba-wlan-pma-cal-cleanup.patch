@@ -1,0 +1,96 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index f1f9d98bdaa474d2a4887e5d99e4d8d9226fb2e9..09827d620e29b10b06dbdc373f99b2a6c1e390d6 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -489,6 +489,7 @@ struct shiba_phy_pll_trace {
+ 	bool oscillator;
+ 	bool gate_pending;
+ 	bool down_clocks_restored;
++	bool poll_timeout;
+ };
+ 
+ static bool shiba_pma_test(enum shiba_wlan_action action)
+@@ -940,11 +941,16 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 		ret = -EAGAIN;
+ 	}
+ 	if (pma) {
+-		int shutdown = shiba_pma_shutdown(regs, trace, !ret && action == SHIBA_WLAN_DOWN);
++		/* A lock timeout still needs clock cleanup. Keep the poll error. */
++		bool clear = !ret || (ret == -ETIMEDOUT && trace->poll_timeout);
++		int shutdown = shiba_pma_shutdown(regs, trace, clear);
+ 
+ 		/* Clock cleanup completed without reopening the powered-down PHY. */
+ 		if (shutdown == -EHOSTDOWN && trace->down_clocks_restored) {
+ 			trace->gate_pending = false;
++			if (ret)
++				pr_err("PMA pll=%x cdr=%x offset=%x calibration=%d clocks=restored\n",
++				       trace->pll, trace->cdr, trace->offset_done, ret);
+ 			return ret;
+ 		}
+ 		if (ret || shutdown)
+@@ -1188,11 +1194,15 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	if (trace.down_clocks_restored) {
+ 		if (ret)
+ 			return ret;
++		if (regs->pcs)
++			pr_info("PMA calibration pll=%x cdr=%x offset=%x pending=0\n",
++				trace.pll, trace.cdr, trace.offset_done);
+ 		/* Only the external clocks and isolation have final readbacks. */
+ 		pr_info("PMA clocks pmu=%08x gate=%08x status=%08x level=%08x/%08x source=%08x samples=2+2\n",
+ 			SHIBA_PMA_DOWN_BYPASS, trace.down_clocks.control, trace.down_clocks.status,
+ 			SHIBA_LEVEL_OSC, trace.down_clocks.level, trace.down_clocks.source);
+-		pr_info("PMA down isolation=%08x analog=skipped\n", before);
++		pr_info("PMA %s isolation=%08x analog=skipped\n",
++			regs->pcs ? "cal" : "down", before);
+ 		return 0;
+ 	}
+ 	if (!ret && action == SHIBA_WLAN_LEVEL)
+diff --git a/drivers/soc/samsung/shiba-wlan-pma.h b/drivers/soc/samsung/shiba-wlan-pma.h
+index 75a401ae7707a13c553c725f0e6536d0b84ca68d..0551b0d995dd270f9a15c4972b9c1f3420cd5ad8 100644
+--- a/drivers/soc/samsung/shiba-wlan-pma.h
++++ b/drivers/soc/samsung/shiba-wlan-pma.h
+@@ -61,7 +61,8 @@ static void shiba_pma_reset(void __iomem *elbi, u32 value, bool release)
+ 	writel(value, elbi + 0x1400);
+ }
+ 
+-static int shiba_pma_wait(const struct shiba_phy_io *regs, u32 offset, u32 mask, u32 *out)
++static int shiba_pma_wait(const struct shiba_phy_io *regs, u32 offset, u32 mask, u32 *out,
++			  bool *poll_timeout)
+ {
+ 	u32 status;
+ 	int ret;
+@@ -72,6 +73,7 @@ static int shiba_pma_wait(const struct shiba_phy_io *regs, u32 offset, u32 mask,
+ 	usleep_range(10, 20);
+ 	ret = readl_poll_timeout(regs->phy + offset, status,
+ 				 status == ~0U || (status & mask), 10, 100000);
++	*poll_timeout = ret == -ETIMEDOUT;
+ 	if (status == ~0U)
+ 		return -EIO;
+ 	*out = status & mask;
+@@ -96,13 +98,13 @@ static int shiba_pma_calibrate(const struct shiba_phy_io *regs, struct shiba_phy
+ 	if (val == ~0U || readl(regs->elbi + SHIBA_SLV_PEND_SEL_NAK) != 1)
+ 		return -EIO;
+ 
+-	ret = shiba_pma_wait(regs, SHIBA_PHY_PLL_STATUS, BIT(0), &t->pll);
++	ret = shiba_pma_wait(regs, SHIBA_PHY_PLL_STATUS, BIT(0), &t->pll, &t->poll_timeout);
+ 	if (!ret)
+-		ret = shiba_pma_wait(regs, 0x15c0, BIT(4), &t->cdr);
++		ret = shiba_pma_wait(regs, 0x15c0, BIT(4), &t->cdr, &t->poll_timeout);
+ 	if (!ret)
+-		ret = shiba_pma_wait(regs, 0x140c, BIT(7), &t->offset_done);
++		ret = shiba_pma_wait(regs, 0x140c, BIT(7), &t->offset_done, &t->poll_timeout);
+ 	if (!ret)
+-		ret = shiba_pma_wait(regs, SHIBA_PHY_PLL_STATUS, BIT(0), &t->pll);
++		ret = shiba_pma_wait(regs, SHIBA_PHY_PLL_STATUS, BIT(0), &t->pll, &t->poll_timeout);
+ 	return ret;
+ }
+ 
+@@ -176,7 +178,7 @@ static int shiba_pma_restore_nak(const struct shiba_phy_io *regs)
+ #define SHIBA_PMA_DOWN_BYPASS	0xc1
+ 
+ /*
+- * Shutdown-only diagnostic. Two matching gated snapshots qualify a
++ * After power-down, two matching gated snapshots qualify a
+  * single level restore. The initial PLL idle check required a zero
+  * level. Do not touch PHY, PCS or ELBI, even after a successful restore.
+  */

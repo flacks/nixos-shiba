@@ -101,8 +101,11 @@ The [level restore test](docs/wlan-pcie.md#level-restoration-after-power-down)
 returned it to zero and verified all four clock words twice.
 The [shutdown repeat](docs/wlan-pcie.md#clock-and-isolation-recovery)
 passed with eight matching controller and clock checks. The driver
-skipped the analog reads at `0xc1`. Calibration has run only in
-the host model.
+skipped the analog reads at `0xc1`. A temporary NixOS kernel then
+[calibrated the PCIe PHY](docs/wlan-pcie.md#nixos-calibration-result)
+under reset on the Pixel 8. Internal PLL lock, clock recovery and
+offset calibration passed. The driver restored the pending control,
+clocks and isolation while the Wi-Fi chip stayed disabled.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 
