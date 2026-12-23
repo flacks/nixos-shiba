@@ -17,6 +17,7 @@ assert re.findall(r"readl\(cmu->top \+ (0x[0-9a-f]+)\)", helper) == [
     "0x10b0", "0x18a8", "0x20d8", "0x10b4", "0x18ac", "0x20dc"]
 assert 'debugfs_create_file("shiba-wlan-clocks", 0400,' in source
 assert 'debugfs_create_file("shiba-wlan-elbi", 0400,' in source
+assert 'debugfs_create_file("shiba-wlan-setup", 0400,' in source
 assert 'debugfs_create_file("shiba-wlan-perst", 0200,' in source
 pll = source[source.index("static int shiba_pll_stop"):source.index("static int shiba_phy_restore")]
 assert "writel" not in helper + source.replace(pll, "")
@@ -49,12 +50,14 @@ enum fault {
     ELBI_CLAIM, ELBI_MAP, LIVE, BAD_SEL, BAD_SOFT, RESET_DIFF, PMU_DIFF, CLOCK_DIFF,
     PIN_BANK, PIN_NR, PIN_FLAGS, ALIAS, WRONG_RESET, PERST_BUSY, ENABLE_BUSY,
     EARLY_HIGH, EARLY_OUTPUT, EN_HIGH, OUT_FAIL, READ_FAIL, BAD_DIR, LATE_HIGH,
-    LATE_ENABLE, RESTORE_FAIL, INPUT_HIGH,
+    LATE_ENABLE, RESTORE_FAIL, INPUT_HIGH, SOFT_ACTIVE, SETUP_OTHER,
 };
 static enum fault fault;
 static int active, refs, claimed, mapped, passes, reads, checks, reserved, attached, controls;
 static unsigned char mem[0x4000], regs[0x2000];
 static int changed = -1;
+static int bad_control, unstable_control;
+static bool setup;
 static bool shiba_cell(struct device_node *np, const char *key, u32 want)
 {
     if (np == &bank) return !strcmp(key, "#gpio-cells") && want == 2;
@@ -170,14 +173,22 @@ static int shiba_wlan_top_sample(struct shiba_wlan_top *s)
 static u32 readl(void *p)
 {
     if (attached) {
-        const unsigned local[3] = {0x54, 0x3a0, 0x3a4};
-        assert(checks == 1 && controls < 6 && reserved && mapped && refs);
-        assert(p == regs + local[controls % 3]);
+        const unsigned local[] = {0x54, 0x3a0, 0x3a4, 0x80, 0x3d8};
+        const int count = setup ? 5 : 3;
+        const int index = controls % count;
+        assert(checks == 1 && controls < 2 * count && reserved && mapped && refs);
+        assert(p == regs + local[index]);
         controls++;
-        if (controls % 3 == 1) return fault == LIVE;
-        if (controls % 3 == 2) return fault == BAD_SEL ? ~0U : fault == WRONG_RESET ? 2 : 0;
+        if (controls == bad_control) return ~0U;
+        if (!index) return fault == LIVE;
+        if (index == 1) return fault == BAD_SEL ? ~0U : fault == WRONG_RESET ? 2 : 0;
+        if (index >= 3) {
+            assert(setup);
+            u32 val = fault == SETUP_OTHER ? 0 : index == 3 ? 4 : 1;
+            return val ^ (controls == unstable_control);
+        }
         if (fault == BAD_SOFT) return ~0U;
-        return fault == RESET_DIFF && controls == 6 ? 13 : 15;
+        return fault == SOFT_ACTIVE || (fault == RESET_DIFF && controls > count) ? 13 : 15;
     }
     const unsigned offsets[21] = {
         0x610, 0x620, 0x1800, 0x201c, 0x2020, 0x2088, 0x208c, 0x2090,
@@ -306,14 +317,20 @@ static void test_elbi(enum fault mode, int error, int expected)
     struct shiba_wlan_clocks s;
     struct shiba_wlan_elbi result;
     fault = mode;
-    checks = controls = reads = passes = 0;
-    assert(shiba_wlan_capture(&pci.dev, &ufs, &s, &result, false) == error);
+    checks = controls = reads = passes = gets = 0;
+    enum shiba_wlan_action action = setup ? SHIBA_WLAN_SETUP : SHIBA_WLAN_OBSERVE;
+    assert(shiba_wlan_capture(&pci.dev, &ufs, &s, &result, action) == error);
+    assert(!gets);
     assert(!refs && !mapped && !claimed && !reserved && !attached);
     assert(!pci.dev.locked && !ufs.locked && controls == expected);
     if (changed >= 0) assert(!checks);
     if (!error) {
         assert(checks == 2 && passes == 3 && reads == 63);
         assert(!result.ltssm_enable && !result.linkdown_reset && result.soft_reset == 15);
+        if (setup) {
+            assert(result.device_type == (mode == SETUP_OTHER ? 0 : 4));
+            assert(result.slv_pend_sel_nak == (mode == SETUP_OTHER ? 0 : 1));
+        }
     }
 }
 static void test_perst(enum fault mode, int error, int count, int drives, int holds)
@@ -377,6 +394,25 @@ int main(void)
     test_elbi(PMU_DIFF, -EAGAIN, 6);
     test_elbi(CLOCK_DIFF, -EAGAIN, 6);
     test_elbi(NORMAL, 0, 6);
+    setup = true;
+    test_elbi(NORMAL, 0, 10);
+    test_elbi(SETUP_OTHER, 0, 10);
+    test_elbi(BYPASS, -EBUSY, 0);
+    test_elbi(LIVE, -EBUSY, 1);
+    test_elbi(WRONG_RESET, -EBUSY, 3);
+    test_elbi(SOFT_ACTIVE, -EBUSY, 3);
+    test_elbi(RESET_DIFF, -EBUSY, 8);
+    test_elbi(PMU_DIFF, -EAGAIN, 10);
+    test_elbi(CLOCK_DIFF, -EAGAIN, 10);
+    for (changed = 0; changed < 27; changed++) test_elbi(NORMAL, -EAGAIN, 0);
+    changed = -1;
+    for (bad_control = 1; bad_control <= 10; bad_control++)
+        test_elbi(NORMAL, bad_control == 1 || bad_control == 6 ? -EBUSY : -EIO, bad_control);
+    bad_control = 0;
+    for (unstable_control = 9; unstable_control <= 10; unstable_control++)
+        test_elbi(NORMAL, -EAGAIN, 10);
+    unstable_control = 0;
+    setup = false;
     assert(!gets);
     for (changed = 0; changed < 27; changed++) test_perst(NORMAL, -EAGAIN, 0, 0, 0);
     changed = -1;
@@ -410,6 +446,7 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=types + top + model + pins + body + cases, text=True, check=True)
     subprocess.run([exe], check=True)
 print("WLAN clock and ELBI reads passed ownership, PM, 27 clock changes, isolation and PERST rollback tests.")
+print("Paired ELBI setup reads passed 10 register failures, two unstable values and reset checks.")
 
 action = source[source.index("enum shiba_wlan_action {"):source.index("#ifdef CONFIG_SHIBA_WLAN_PHY_TEST", source.index("enum shiba_wlan_action {"))]
 setter = source[source.index("static int shiba_wlan_trigger"):source.index("DEFINE_DEBUGFS_ATTRIBUTE")]

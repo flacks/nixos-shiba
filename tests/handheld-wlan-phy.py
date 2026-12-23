@@ -137,9 +137,9 @@ static int shiba_wlan_low(struct gpio_desc *d, int dir)
     return 0;
 }
 static int shiba_wlan_clock_pair(struct device *dev, struct shiba_wlan_clocks *clocks,
-                                 struct shiba_wlan_elbi *elbi)
+                                 struct shiba_wlan_elbi *elbi, bool setup)
 {
-    assert(low && waited == 1 && dev == &port && clocks);
+    assert(!setup && low && waited == 1 && dev == &port && clocks);
     *elbi = (struct shiba_wlan_elbi){0, 0, fault == RESET ? 13 : 15};
     return fault == CLOCK ? -EAGAIN : 0;
 }

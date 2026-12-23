@@ -879,13 +879,93 @@ checked dropped writes, stuck controls and unexpected readbacks.
 The image packer requires all eight PHY test controls in the test
 profile and rejects any of them in the regular development image.
 
+## Inherited controller setup
+
+Use the [temporary USB image](#one-channel-1-isolation-cycle) and
+complete the [read-only checks](#read-only-check). The additional
+file is read-only and independent of the one-shot actions.
+
+```sh
+ssh "$pixel" 'cat /sys/kernel/debug/shiba-wlan-setup'
+```
+
+The reader repeats the [three ELBI checks](#channel-1-reset-controls)
+before each pair of additional register reads. It requires link
+training disabled, link-down reset selection zero and soft reset
+`0x0f`. Both five-word samples must agree. The existing checks on
+controller ownership, active UFS, clocks and PHY isolation still
+apply. The normal ELBI reader and the one-shot controls make no
+additional reads. The packer checks for the new reader only in the
+temporary PHY profile and rejects it in the regular image.
+
+| Channel 1 ELBI | Field | Inherited value | Stock initialization write |
+| --- | --- | --- | --- |
+| `0x0080` | `device_type` | `00000004` | `4` before soft reset |
+| `0x03d8` | `slv_pend_sel_nak` | `00000000` | `1` after PMA reset assertion |
+
+Both unattended USB boots of the same test image returned these
+values in all 66 reports. Each boot included one initial report,
+16 spaced repeats and 16 more alongside a direct encrypted header
+check. All 27 clock settings, three reset controls and five pins
+matched the baseline. UFS stayed active at the checkpoints. The
+two boots and the return to the regular image passed automatic
+unlock, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
+The host model rejected errors at all ten register reads, changes
+in either setup word and a reset change during the second sample.
+
+The stock [ELBI dump][dump] covers both words through `0x047c`.
+The slave pending control differs from the [master pending control][master-pend]
+at `0x0474`, set later during link establishment. A zero at boot
+does not establish that either control affects internal PLL lock.
+
+## Channel 1 reset and calibration order
+
+The live device tree selects channel 1, one lane and
+[`EP_BCM_WIFI`][bcm] (`ep-device-type = 1`). Both optional
+de-emphasis properties are absent. The public [Zuma routine][pulse]
+and the signed `pcie-exynos-zuma-rc-cal` module in GrapheneOS A
+build `2026121001` agree on the following reset order. This is
+driver evidence. The NixOS probe left all these registers untouched.
+
+1. After selecting the external clock, write device type `4`.
+   Pulse ELBI `0x03a4` through `0x0f → 0x0d → 0x0f`, waiting
+   10 µs after each of the last two writes.
+2. Write `1` to ELBI `0x1404`, `0x1408`, `0x1400` in order.
+   Write `0` to the same three registers in the same order.
+   Set ELBI `0x03d8` to `1` before PHY and PCS programming.
+3. [Release PMA reset][release-pma] by writing `1` to `0x1404`,
+   waiting 10 µs, then writing `1` to `0x1408` and `0x1400`.
+4. Poll PHY `0x0a80` bit 0, `0x15c0` bit 4 and `0x140c` bit 7
+   for PLL lock, clock recovery and offset calibration respectively.
+   Close the PHY input gate and write `1` to ELBI `0x1078`.
+
+Running the channel 1 branch of the public routine against host
+memory with these board settings and successful simulated polls
+produced 73 PHY writes to 70 locations and 10 PCS writes between
+steps 2 and 3. Preserve the order. PHY `0x0514` changes from
+`0x59` to `0x5b`, `0x0644` from `0x22` to `0x23`, and `0x0688`
+receives `3` twice. The [Broadcom path][bcm-settings] also reads
+PHY `0x1350` to set bit 0 while preserving the other bits.
+
+The three ELBI PMA reset offsets lie outside the stock dump.
+The stock driver's [read of PHY `0x1408`][phy-debug] accesses
+a different register window. Neither establishes safe readback
+for ELBI `0x1408`.
+
+[dump]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2668
+[master-pend]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3609
+[bcm]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/include/dt-bindings/pci/pci.h#16
+[release-pma]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#514
+[bcm-settings]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#451
+[phy-debug]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3729
+
 ## Remaining work
 
-1. Check channel 1 reset state before calibration. The stock
-   [ELBI dump](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2668)
-   covers the device type at `0x0080` and pending-request control
-   at `0x03d8`. It stops at `0x047c`, well before the three
-   [PMA reset writes][pulse] at `0x1404`, `0x1408` and `0x1400`.
+1. Observe the stock driver's channel 1 ELBI writes around reset
+   and shutdown without introducing reads of the PMA reset controls.
+   Establish how to restore the idle state before testing reset on
+   NixOS. Keep the later [PMU bit 10 and UDBG updates][after-config]
+   separate from calibration.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -899,3 +979,5 @@ profile and rejects any of them in the regular development image.
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
+
+[after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564

@@ -76,6 +76,9 @@ writing `3` gave `0x07` and writing `0` restored `0x04`.
 NixOS reproduced that [gate cycle on three boots](docs/wlan-pcie.md#gate-and-source-tests-under-reset)
 and switched to the external PLL and back on two of them.
 Internal lock stayed clear in all four samples with that source selected.
+On two further boots the [controller type and pending-request setting](docs/wlan-pcie.md#inherited-controller-setup)
+read `4` and `0` in all 66 reports. The stock driver sets the latter
+to `1` between reset assertion and PHY programming.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 
