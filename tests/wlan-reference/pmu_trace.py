@@ -59,6 +59,15 @@ def compare(events):
     return cycles, cursor
 
 
+def status_changes(events):
+    """Include the first sample and each observed change, even in a partial cycle."""
+    previous = None
+    for index, (op, _, status) in enumerate(events):
+        if status != previous:
+            yield index, op, status
+            previous = status
+
+
 def report(events):
     cycles, end = compare(events)
     if len(cycles) < 3:
@@ -72,6 +81,9 @@ def report(events):
         print(f"Events {start}–{stop - 1} startup", pmu(events[start:start + 4]))
         print("Shutdown", pmu(events[stop - 6:stop]))
     print(f"Checked {len(events) - end} trailing events")
+    print("First sample and changes in the recorded PMU word")
+    for index, op, status in status_changes(events):
+        print(f"{index:03d} {op} {status:08x}")
 
 
 if __name__ == "__main__":

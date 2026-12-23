@@ -90,7 +90,10 @@ The [shutdown diagnostic](docs/wlan-pcie.md#nixos-shutdown-results)
 then found a second PMU state. After the ten PHY power-down writes,
 PMU `0x3ec8` read `0xc1` twice, outside the active-state check for
 `0x01`. The driver restored isolation but could not verify full
-shutdown. Keep calibration in the host model until shutdown works.
+shutdown. The [stock driver](docs/wlan-pcie.md#stock-pmu-results)
+read and wrote the external PLL gate at `0xc1` during probe and at
+`0x4c1` on four later shutdowns. Test that gate separately under
+reset before attempting PHY calibration.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

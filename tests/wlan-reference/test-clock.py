@@ -467,6 +467,13 @@ def check_pmu():
     cycles, end = pmu_trace.compare(events)
     assert len(cycles) >= 3 and cycles[-1][1] == end < 128
     assert [status for _, _, status in events] == list(range(128))
+    assert list(pmu_trace.status_changes(events[:4])) == [
+        (0, "R0204", 0), (1, "W000c", 1), (2, "Rc700", 2), (3, "Wc700", 3)]
+    # Equal PMU samples can span several different driver operations.
+    samples = [1, 0xc1, 0xc1, 0xc1, 0xc1, 0xc1, 0xc1, 0xc1, 1]
+    probe = [(op, value, pmu) for (op, value, _), pmu in zip(events, samples)]
+    assert list(pmu_trace.status_changes(probe)) == [
+        (0, "R0204", 1), (1, "W000c", 0xc1), (8, "W032c", 1)]
     for start, stop in cycles:
         assert events[start][:2] == ("W4000", 0x15)
         assert events[stop - 2][:2] == ("Rc700", 0x10141)

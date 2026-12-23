@@ -1254,9 +1254,7 @@ The observer checks the Shiba root and the PMU phandle of
 boot image use `samsung,gs101-pmu` for the PMU at `0x15460000`.
 NixOS [changes that compatible](https://git.4ray.co/jean/linux-shiba/src/commit/eb26ddbf8a6f45f3ad11b70576d586e273f1f072/drivers/soc/samsung/shiba-usb-handoff.c#L433)
 to `google,zuma-pmu` during handoff. The first Android trial checked
-for the NixOS name and reported only three mappings. The corrected
-image passed the build, module and host checks. A stock reading
-still requires a hardware capture. Require both
+for the NixOS name and reported only three mappings. Require both
 `shiba-clk armed` and `shiba-clk pmu 3ec8` before interpreting a trace.
 
 The observer maps only the 32-bit PMU word at `0x15463ec8`. It reads
@@ -1275,22 +1273,61 @@ data. Consecutive identical polls share one record. The PMU mapping
 is released after unregistering and synchronizing the tracepoints.
 
 Run the [PMU checker](../tests/wlan-reference/pmu_trace.py) on a
-complete private capture. It checks register order and values, allows
-variable lock polling, and prints the PMU readings without echoing
-unrelated serial data.
+complete private capture. It checks register order and driver values,
+allows variable lock polling, and prints the first PMU sample and
+each change, including any in the last partial cycle. The checker
+reports the measured PMU words without assuming their values.
 
 ```sh
 python3 -B tests/wlan-reference/pmu_trace.py < "$private_serial_log"
 ```
 
+## Stock PMU results
+
+The corrected USB image recorded 128 operations on GrapheneOS A.
+Events 0–3 cover the initial [power-down sequence][powerdown-writes].
+PMU `0x3ec8` read `0x01` at the PHY `0x0204` read and `0xc1` at the
+last PHY write, offset `0x000c`. Both the read and the write of UDBG
+`0xc700` then showed `0xc1`. The driver read and wrote `0x10140`,
+so the external PLL request was already clear.
+
+The first startup wrote `0x15` to SOC `0x4000` and changed UDBG
+`0xc700` from `0x10140` to `0x10141` while the PMU still read
+`0xc1`. It read `0x01` again at the first PHY input write. The first
+sample with bit 10 set was at the write of `0x421` to UDBG `0xc800`,
+consistent with the [stock power gating request][power-gating].
+
+The checker found four complete cycles at events 4–32, 33–60, 61–89
+and 90–117. All four shutdowns had the same six samples.
+
+| Driver operation | Driver value | PMU `0x3ec8` |
+| --- | --- | --- |
+| Read SOC `0x4000` | `0x15` | `0x6c1` |
+| Write SOC `0x4000` | `0x14` | `0x6c1` |
+| Read PHY `0x0204` | Omitted | `0x401` |
+| Write PHY `0x000c` | Omitted | `0x4c1` |
+| Read UDBG `0xc700` | `0x10141` | `0x4c1` |
+| Write UDBG `0xc700` | `0x10140` | `0x4c1` |
+
+Each following startup, including the ten-event tail, showed
+`0x4c1` at the level and PLL request writes and `0x401` at the first
+PHY input write. The trace does not establish what bits 6, 7 or 9
+mean. No shutdown sampled UDBG lock status at `0xc734` after the
+request cleared.
+
+The initial shutdown matches the [NixOS PMU readings](#nixos-shutdown-results).
+It provides a precedent for reading UDBG `0xc700` at `0xc1`.
+The four later shutdowns cleared a running request with bit 10 set.
+NixOS has yet to verify that transition with bit 10 clear.
+
 ## Remaining work
 
-1. Check the PMU word on stock channel 1 shutdown at the [external
-   PLL gate access][powerdown-writes]. Determine whether the UDBG
-   and SOC windows can be used independently of the analog block.
-   Keep the full active-word check for PHY accesses. Verify external
-   PLL shutdown, level restoration and isolation before trying
-   calibration with the endpoint still in reset.
+1. With the endpoint still in reset, test a read of UDBG `0xc700`
+   after analog power-down at a stable PMU value of `0xc1`. Keep
+   the full active-word check for PHY accesses. Determine how to
+   verify external PLL shutdown and restore the level clock without
+   assuming general access to UDBG or SOC. Confirm isolation and
+   the original pins before trying calibration.
 2. Establish the inherited settings for the next part of
    [link setup][after-config] while keeping PERST low. After calibration
    the stock driver writes `1` to [ELBI `0x1078`][dbi-exit] to disable
