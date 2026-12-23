@@ -27,6 +27,8 @@ assert 'debugfs_create_file("shiba-wlan-pma-gating", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-dbi-cap", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-dbi-eq", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-l2-hold", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-sequence", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -115,6 +117,13 @@ static unsigned option_writes, option_start, option_end, pmu_start, pmu_end;
 static enum { NORMAL, DROP_SET, RETRY_REVERT, STUCK_REVERT, FOREIGN_WORD,
               PEER_CHANGED, REVERT_DRIFT, BAD_MMIO, BAD_PMU } option_fault;
 static unsigned bad_baseline;
+static bool hold_trial, seq_trial, hold_injected;
+static char hold_order[12];
+static unsigned hold_open, hold_closed;
+static unsigned hold_reads, hold_pmu[96], hold_writes, hold_seen[8][4], hold_retries;
+static u32 hold_l2, hold_exit;
+static enum { HOLD_OK, HOLD_DROP, HOLD_FOREIGN, HOLD_RETRY, HOLD_STUCK,
+              HOLD_PARTIAL, HOLD_MMIO, HOLD_PMU } hold_fault;
 static const char settings_log[] =
     "PMA settings c710=00112233/11223344/22334455 1078=00000000/00000001/00000002 pairs=3\n";
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
@@ -497,6 +506,10 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
     }
     if (joint_trial && steps && (gate_trial ? level != 0 : state_words < 8) && !clears) {
         pmu_checks++;
+        if (hold_trial && hold_fault == HOLD_PMU && pmu_checks == hold_pmu[inject - 1]) {
+            hold_injected = true;
+            return -EIO;
+        }
         if (cal_eq_trial && eq_fault == EQ_PMU && pmu_checks == cal_pmu[inject - 1]) {
             eq_failed = true;
             *v |= 0x400;
@@ -576,9 +589,80 @@ static void gen3_state(void)
     assert(soft == 15 && level == 0x15 && gate == 0x10141 && pmu_checks > settings_check);
     settings_check = pmu_checks;
 }
+static void hold_state(void)
+{
+    assert(!access_lost && !down_writes && !settle && nak && !nak_clears);
+    assert(low && rst.taken && en.taken && pmu.value == 1 && !clears && mapped == windows());
+    assert(settings_reads == 12 && resets == 9 && programmed == 83 && pulse == 3);
+    assert(soft == 15 && level == 0x15 && gate == 0x10141);
+    assert((input == 7 && source == 0x33) || (input == 4 && source == 7) ||
+           (fault == STUCK_INPUT && input == 7 && source == 7));
+}
+static u32 hold_read(void *p)
+{
+    unsigned index = p == status + 0x10 ? 0 : p == apb + 0x1078 ? 1 : p == eq_word ? 2 : 3;
+    hold_state();
+    assert(index < 2 || seq_trial);
+    assert(pmu_checks > settings_check && hold_reads < ARRAY_SIZE(hold_pmu));
+    settings_check = pmu_checks;
+    if (hold_fault == HOLD_OK && !bad_baseline) {
+        hold_pmu[hold_reads] = pmu_checks;
+        assert(hold_writes < ARRAY_SIZE(hold_seen));
+        hold_seen[hold_writes][index]++;
+        if (hold_writes == 1 && index == 1) {
+            if (input == 7) hold_open++;
+            else hold_closed++;
+        }
+    }
+    if (++hold_reads == inject && hold_fault == HOLD_MMIO) {
+        hold_injected = true;
+        return ~0U;
+    }
+    return (u32[]){hold_l2, hold_exit, gen3_live, 0x12340040}[index];
+}
+static void hold_write(void *p, u32 value)
+{
+    unsigned index = p == status + 0x10 ? 0 : p == apb + 0x1078 ? 1 : 2;
+    u32 *live = (u32 *[]){&hold_l2, &hold_exit, &gen3_live}[index];
+    u32 before = (u32[]){0xc00, 0, 0x2001}[index], target = (u32[]){0xf00, 1, 0x12000}[index];
+    bool apply = value == target;
+    hold_state();
+    assert(!bad_baseline && (seq_trial || !index));
+    bool stuck = fault == STUCK_SOURCE || fault == STUCK_INPUT;
+    assert(input == (!index && (apply || stuck) ? 7U : 4U));
+    assert(index == 2 ? pmu_checks > settings_check : pmu_checks == settings_check);
+    settings_check = pmu_checks;
+    assert(hold_writes + 1 < sizeof(hold_order));
+    hold_order[hold_writes++] = (apply ? "LXG" : "lxg")[index];
+    if (apply) {
+        assert(*live == before && !hold_injected);
+        assert(hold_l2 == (index ? 0xf00U : 0xc00U) && hold_exit == (index == 2));
+        if (inject == index + 1 && (hold_fault == HOLD_DROP || hold_fault == HOLD_FOREIGN)) {
+            hold_injected = true;
+            if (hold_fault == HOLD_DROP) return;
+            value ^= 0x80;
+        }
+        if (hold_fault == HOLD_PARTIAL && !index) {
+            hold_injected = true;
+            value = inject == 1 ? 0xd00 : 0xe00;
+        }
+    } else {
+        assert(value == before && (*live == target || (!index && hold_fault == HOLD_PARTIAL)));
+        if (inject == index + 1 && (hold_fault == HOLD_STUCK || hold_fault == HOLD_RETRY)) {
+            hold_injected = true;
+            assert(++hold_retries <= 2);
+            if (hold_fault == HOLD_STUCK || hold_retries == 1) return;
+        }
+    }
+    *live = value;
+}
 static void writel(u32 value, void *address)
 {
     assert(!dbi_trial && address != dbi_word);
+    if (hold_trial && (address == eq_word || address == status + 0x10 || address == apb + 0x1078)) {
+        hold_write(address, value);
+        return;
+    }
     if (address == eq_word) {
         gen3_state();
         assert(++gen3_writes <= 3);
@@ -710,6 +794,8 @@ static void writel(u32 value, void *address)
                     if (fault != DROP_OPEN) input = 7;
                 } else {
                     assert(!value && input_writes && source == 7);
+                    if (hold_trial && !hold_injected && !bad_baseline)
+                        assert(hold_l2 == 0xf00 && !hold_exit && gen3_live == 0x2001);
                     order[steps++] = 'C';
                     if (fault != STUCK_INPUT && (fault != DROP_CLOSE || input_writes > 1))
                         input = 4;
@@ -925,7 +1011,10 @@ static u32 readl(void *p)
         u32 value = p == status ? 0x10140 : p == window + 4 ? 7 : 0;
         return fault == DBI_CLOCK && samples == inject ? value ^ 1 : value;
     }
-    if (cal_eq_trial && settings_reads == 12 && cal_reads < 48 && !eq_failed &&
+    if (hold_trial && settings_reads == 12 &&
+        (p == dbi_word || p == eq_word || p == status + 0x10 || p == apb + 0x1078))
+        return hold_read(p);
+    if (!hold_trial && cal_eq_trial && settings_reads == 12 && cal_reads < 48 && !eq_failed &&
         (cal_reads != 24 || (input == 4 && p == status)))
         return calibrated_read(p);
     if (gen3_active) return gen3_read(p);
@@ -957,7 +1046,7 @@ static u32 readl(void *p)
     }
     if (joint_trial) {
         assert(!access_lost);
-        assert(++accesses < 320);
+        assert(++accesses < (seq_trial ? 480U : 320U));
         if (option_trial && option_fault == BAD_MMIO && accesses == inject) return ~0U;
         if (pulse) assert(pulse >= 3 && dwell == pulse - 1 + (resets >= 7));
         if (p == status + 0x100) {
@@ -1013,7 +1102,7 @@ static u32 readl(void *p)
             assert(settings_delay == (settings_reads + 2) / 4);
             settings_reads++;
             if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
-            if (option_trial || gen3_trial) {
+            if (option_trial || gen3_trial || hold_trial) {
                 u32 base = p == status + 0x10 ? 0xc00 : 0;
                 return bad_baseline == 2 * phase + 1 + (p == apb + 0x1078) ? base ^ 1 : base;
             }
@@ -1427,7 +1516,15 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     gen3_pending = gen3_active = gen3_injected = false;
     gen3_reads = gen3_writes = gen3_guards = gen3_delays = 0;
     gen3_live = 0x2001;
-    cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ || gen3_trial;
+    seq_trial = mode == SHIBA_WLAN_SEQUENCE;
+    hold_trial = mode == SHIBA_WLAN_L2_HOLD || seq_trial;
+    hold_l2 = 0xc00;
+    hold_open = hold_closed = 0;
+    hold_exit = hold_writes = hold_reads = hold_retries = 0;
+    hold_injected = false;
+    memset(hold_order, 0, sizeof(hold_order));
+    memset(hold_seen, 0, sizeof(hold_seen));
+    cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ || gen3_trial || seq_trial;
     if (cal_eq_trial) {
         dbi_res.start = which == DBI_BASE ? 0x13400004 : 0x13400000;
         dbi_res.len = which == DBI_SIZE ? 0x380000 : 0x381000;
@@ -1437,7 +1534,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         eq_failed = false;
         cal_reads = cal_waits = cal_guards = 0;
     }
-    cal_trial = mode == SHIBA_WLAN_CAL || option_trial || gating_trial || cal_eq_trial;
+    cal_trial = mode == SHIBA_WLAN_CAL || option_trial || gating_trial || cal_eq_trial || hold_trial;
     pma_trial = cal_trial || mode == SHIBA_WLAN_DOWN;
     reset_trial = mode == SHIBA_WLAN_RESET || pma_trial;
     resets = programmed = down_writes = down_delays = settle = nak = nak_clears = state204 = 0;
@@ -1478,6 +1575,50 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         return;
     }
     assert(sets == 1 && clears && waited == 1);
+    if (hold_trial) {
+        if (which == STUCK_SOURCE || which == STUCK_INPUT || which == DROP_CLOSE) {
+            assert(ret < 0 && errors && !reports && !strcmp(order, sequence));
+            assert(!strcmp(hold_order, "Ll") && hold_l2 == 0xc00 && !hold_exit && gen3_live == 0x2001);
+            assert(!nak && nak_clears == 1 && programmed == 83);
+            if (which == DROP_CLOSE) assert(down_writes == 10 && settle == 1);
+            else assert(!down_writes && !settle);
+            joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = false;
+            cal_eq_trial = hold_trial = seq_trial = false;
+            return;
+        }
+        assert(!nak && !level && gate == 0x10140 && input == 4 && source == 7);
+        assert(steps && sequence && !strcmp(order, sequence));
+        assert(nak_clears == 1 && programmed == 83 && down_writes == 10 && settle == 1);
+        if (restored)
+            assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
+        if (seq_trial) assert(dbi_reads == 4 && eq_reads == 2 && dbi_waits == 2);
+        if (hold_fault == HOLD_OK && !bad_baseline) {
+            assert(!ret && !errors && reports == (restored ? 5U : 8U));
+            assert(!strcmp(hold_order, seq_trial ? "LXGgxl" : "Ll"));
+            assert(hold_open == 2 && hold_closed == (seq_trial ? 3U : 2U));
+            for (unsigned i = 0; i <= hold_writes; i++) {
+                assert(hold_seen[i][0] >= 2 && hold_seen[i][1] >= 2);
+                if (seq_trial && (i == 0 || (i >= 2 && i <= 4)))
+                    assert(hold_seen[i][2] >= 2 && hold_seen[i][3] >= 4);
+            }
+            assert(!strcmp(info[1], seq_trial ?
+                "PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24\n" :
+                "PMA hold c710=00000f00/00000f00/00000c00 1078=00000000/00000000 input=07/04\n"));
+        } else {
+            assert(ret < 0 && errors && !reports && (bad_baseline || hold_injected));
+            if (bad_baseline) assert(!hold_writes);
+            if (hold_fault == HOLD_STUCK || hold_fault == HOLD_RETRY) assert(hold_retries == 2);
+        }
+        for (unsigned i = 0; i < 3; i++) {
+            u32 expected = (u32[]){0xc00, 0, 0x2001}[i];
+            if (inject == i + 1 && (hold_fault == HOLD_STUCK || hold_fault == HOLD_FOREIGN))
+                expected = (u32[]){0xf00, 1, 0x12000}[i] ^ (hold_fault == HOLD_FOREIGN ? 0x80 : 0);
+            assert(((u32[]){hold_l2, hold_exit, gen3_live})[i] == expected);
+        }
+        joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = false;
+        cal_eq_trial = hold_trial = seq_trial = false;
+        return;
+    }
     if (cal_eq_trial) {
         assert(!nak && !level && gate == 0x10140 && input == 4 && source == 7);
         assert(dbi_reads == 4 && eq_reads == 2 && dbi_waits == 2);
@@ -2052,6 +2193,37 @@ int main(void)
     }
     gen3_fault = GEN3_OK;
     printf("PMA Gen3 cycle checked both shutdown paths and 372 faults including partial writes.\n");
+    unsigned failures = 0;
+    for (int down = 0; down <= 1; down++) {
+        enum fault f = down ? DOWN_PMU : INPUT_OK;
+        const char *sequence = down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ";
+        for (int combined = 0; combined <= 1; combined++) {
+            enum shiba_wlan_action action = combined ? SHIBA_WLAN_SEQUENCE : SHIBA_WLAN_L2_HOLD;
+            hold_fault = HOLD_OK;
+            if (!down) {
+                input_test(action, STUCK_INPUT, "LGIABFDFRTCC");
+                input_test(action, STUCK_SOURCE, "LGIABFDFRR");
+                input_test(action, DROP_CLOSE, "LGIABFDFRTCCOSZ");
+                failures += 3;
+            }
+            input_test(action, f, sequence);
+            unsigned limit = hold_reads;
+            for (bad_baseline = 1; bad_baseline <= 6; bad_baseline++) {
+                input_test(action, f, sequence);
+                failures++;
+            }
+            bad_baseline = 0;
+            for (hold_fault = HOLD_DROP; hold_fault <= HOLD_PMU; hold_fault++) {
+                unsigned count = hold_fault >= HOLD_MMIO ? limit :
+                                 hold_fault == HOLD_PARTIAL ? 2 : combined ? 3 : 1;
+                for (inject = 1; inject <= count; inject++) {
+                    input_test(action, f, sequence);
+                    failures++;
+                }
+            }
+        }
+    }
+    printf("PMA hold and sequence checked both shutdown paths and %u faults.\n", failures);
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
@@ -2194,7 +2366,17 @@ invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, "channel 1 isolation restore unconfirmed"])
 gen3 = "PMA Gen3 0890=00002001/00000000/81002001 pairs=3 0034=40 checks=12"
 eq_cycle = "PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24"
+hold = "PMA hold c710=00000f00/00000f00/00000c00 1078=00000000/00000000 input=07/04"
+sequence = "PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24"
 for tail in (locks[1:], cal_cleanup[1:]):
+    for line in (hold, sequence):
+        valid += ([isolated, baseline, line, *tail],)
+        invalid += ([isolated, settings, line, *tail], [isolated, line, *tail],
+                    [isolated, baseline, line, *tail[:-1]], [isolated, baseline, line, eq_cycle, *tail],
+                    [isolated, baseline, hold, line, *tail], [bypassed, baseline, line, *tail])
+        for word in re.finditer(r"[=/]([0-9a-f]+)", line):
+            bad = line[:word.start(1)] + "f" * len(word[1]) + line[word.end(1):]
+            invalid += ([isolated, baseline, bad, *tail],)
     valid += ([isolated, baseline, eq_cycle, *tail],)
     invalid += ([isolated, eq_cycle, *tail], [isolated, settings, eq_cycle, *tail],
                 [isolated, eq_cycle, baseline, *tail], [isolated, baseline, eq_cycle, *tail[:-1]],

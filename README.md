@@ -119,6 +119,9 @@ returned `0x2001` before calibration, after lock and after switching
 back to TCXO. The [Gen3 cycle](docs/wlan-pcie.md#pixel-8-gen3-cycle-result)
 then verified `0x2001 → 0x12000 → 0x2001` with the radio held in
 reset. Both changed bits read back correctly with PMU bit 10 clear.
+The [combined test](docs/wlan-pcie.md#ordered-settings-on-the-pixel-8)
+kept L2 gating set across PHY input closure, verified L1 exit and
+Gen3 alongside it, then restored all three in reverse order.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

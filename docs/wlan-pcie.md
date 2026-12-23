@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all eighteen PHY test triggers in the test
+The image packer requires all twenty PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -897,8 +897,9 @@ controller ownership, active UFS, clocks and PHY isolation still
 apply. The [controller reset test](#controller-power-reset-under-perst),
 [PMA tests](#channel-1-phy-shutdown-and-calibration),
 [capability read](#root-port-capability-pointer),
-[Gen3 read](#root-port-gen3-equalization) and
-[Gen3 cycle](#gen3-setting-and-restoration) also check
+[Gen3 read](#root-port-gen3-equalization),
+[Gen3 cycle](#gen3-setting-and-restoration) and
+[ordered settings](#ordered-controller-settings) also check
 these five words. The normal ELBI reader and the other one-shot
 controls still read only the three original controls.
 The packer checks for the additional reader only in the
@@ -2123,15 +2124,98 @@ permissions and PMU bit 10 clear. This establishes register access
 in the tested clock state. Link training and the effect of the
 setting on a live endpoint remain untested.
 
+## Ordered controller settings
+
+These two actions share the one-shot limit with the other tests.
+Use the [temporary USB image](#one-channel-1-isolation-cycle) and
+[read-only checks](#read-only-check) for each boot. Leave the radio
+off and PERST asserted throughout each operation. Check the
+[individual settings](#register-restoration-on-the-pixel-8) and
+[Gen3 cycle](#pixel-8-gen3-cycle-result) first.
+
+On the first boot, check that L2 gating can span the clock change.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pma-l2-hold'
+```
+
+The driver requires three pairs of matching baselines across reset
+and calibration. It then checks the clocks, PHY input, pending control
+and both settings again before setting [L2 gating][l2-gating]. It reads
+both settings twice with the input open and twice after switching back
+to TCXO and closing the input. It restores the original L2 word with
+the input closed and verifies the pair before shutdown. The test can
+also restore a partial latch of bits 9 and 8. A partial latch still
+fails the test. A change outside those bits blocks the restore write.
+
+Only after a complete hold report and successful shutdown, boot
+the same image again and request the combined test.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pma-sequence'
+```
+
+The second action adds [L1 exit][dbi-exit] after input closure,
+then the [Gen3 setting][dbi-write]. It checks the earlier settings
+with the Gen3 target in effect and again after Gen3 restoration.
+Cleanup proceeds in reverse order, including after a failed readback.
+Require the complete baseline, one action report, calibration,
+shutdown and PERST records in order. Inspect any error before retrying
+on a new boot.
+
+The order of these three settings follows the stock driver.
+NixOS still switches the source back to TCXO before closing the
+input and leaves PMU bit 10 and DBI permissions alone. Neither
+action releases the endpoint or starts link training.
+
+The host model checks both shutdown paths and 418 faults, including
+failed source and input transitions, a dropped first restore, stuck
+bits, unrelated changes and both partial L2 values.
+
+### Ordered settings on the Pixel 8
+
+The Pixel ran the same USB image twice. On the first boot, L2
+gating read back as `0x0f00` with the PHY input both open and closed.
+It returned to `0x0c00` with the input closed. L1 exit stayed at zero.
+
+```text
+PMA hold c710=00000f00/00000f00/00000c00 1078=00000000/00000000 input=07/04
+```
+
+The second boot verified all three settings together. Each row
+shows the requested word read back while all three were active and
+the value verified during cleanup. The 24 capability checks at DBI
+`0x34` matched the original pointer `0x40`.
+
+| Setting | Active | Restored | Restore order |
+| --- | --- | --- | --- |
+| UDBG `0xc710` | `0x0f00` | `0x0c00` | 3 |
+| ELBI `0x1078` | `0x1` | `0x0` | 2 |
+| DBI `0x890` | `0x12000` | `0x02001` | 1 |
+
+```text
+PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24
+```
+
+Both reports matched the [Gen3 cycle](#pixel-8-gen3-cycle-result)
+on the other six lines. Serial and the kernel log agreed. Independent
+polling saw PERST driven low for 9 and 11 consecutive samples out
+of 62 respectively. All other samples matched the original low
+input state. WL_REG_ON stayed low. The PHY returned to isolation
+at `0xc0`. Eight checks per boot matched the original 27 clocks and
+five ELBI controls.
+
+Both test boots passed automatic unlock, a 1 MiB USB echo and
+two readbacks of all 36 boot ranges. The encrypted header and
+slot flags stayed unchanged. The regular development image passed
+the same checks on return with all temporary PHY controls absent.
+
 ## Remaining work
 
-1. Test the [two clock controls](#register-restoration-on-the-pixel-8)
-   and Gen3 together under PERST. Start with [L2 clock gating][l2-gating]
-   while the input is open, then check [L1 exit][dbi-exit] and the
-   [Gen3 setting](#pixel-8-gen3-cycle-result) with the input closed.
-   Verify the earlier settings after each change. Establish how to
-   restore L2 gating after input closure before combining the three.
-   Keep the radio off and PMU bit 10 clear.
+1. Establish the stock timing of WL_REG_ON relative to PERST,
+   CLKREQ and PHY calibration during power-up and shutdown. Check
+   pin ownership and the off state before testing endpoint power
+   under reset. The ordered settings test kept WL_REG_ON low.
 2. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
@@ -2145,8 +2229,8 @@ setting on a live endpoint remain untested.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-3. Establish the endpoint power and reset sequence.
-   Check link training and read the PCI ID before attempting DMA or
+3. After checking endpoint power and reset timing, test link
+   training and read the PCI ID before attempting DMA or
    loading firmware. Verify interrupt routing and HSI2 DMA constraints
    independently.
 4. Resolve radio support. The current kernel's
