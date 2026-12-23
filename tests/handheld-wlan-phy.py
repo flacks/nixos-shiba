@@ -26,6 +26,7 @@ assert 'debugfs_create_file("shiba-wlan-pma-exit", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-gating", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-dbi-cap", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-dbi-eq", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-eq", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
 fixed = [(int(o, 16), int(v, 16)) for o, v in re.findall(r"{ (0x\w+), (0x\w+) }", pma)]
@@ -89,6 +90,9 @@ static struct resource dbi_res = {0x13400000, 0x381000};
 static u32 dbi_word[4], eq_word[2];
 static unsigned eq_reads;
 static unsigned dbi_reads, dbi_waits, dbi_checks;
+static bool cal_eq_trial, eq_failed;
+static unsigned cal_reads, cal_waits, cal_guards, cal_pmu[18], cal_gpio[18];
+static enum { EQ_OK, EQ_BASE, EQ_MMIO, EQ_CAP, EQ_CHANGE, EQ_PMU, EQ_RADIO } eq_fault;
 static struct resource pcs_res = {0x13140000, 0x5000};
 static unsigned resets, programmed, down_writes, down_delays, settle, nak, nak_clears, state204;
 static unsigned lock_polls[3];
@@ -232,10 +236,17 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
-    if (dbi_trial && sets && !clears) {
+    if ((dbi_trial || cal_eq_trial) && sets && !clears) {
         if (d == &rst) dbi_checks++;
         if (dbi_checks == inject && ((d == &rst && fault == DBI_RESET) ||
                                      (d == &en && fault == DBI_RADIO))) return -EBUSY;
+    }
+    if (cal_eq_trial && d == &en) {
+        enable_checks++;
+        if (eq_fault == EQ_RADIO && enable_checks == cal_gpio[inject - 1]) {
+            eq_failed = true;
+            return -EBUSY;
+        }
     }
     if (gating_trial && d == &en) {
         enable_checks++;
@@ -278,7 +289,7 @@ static struct resource *platform_get_resource_byname(struct platform_device *p, 
 {
     assert(p == &host && type == IORESOURCE_MEM);
     if (!strcmp(name, "dbi")) {
-        assert(dbi_trial);
+        assert(dbi_trial || cal_eq_trial);
         return fault == NO_DBI ? NULL : &dbi_res;
     }
     if (!strcmp(name, "pcs")) {
@@ -306,8 +317,8 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
     } else if (claims == 1) {
         assert(claims == 1 && base == 0x13150000 && len == 0xd000);
         if (fault == CLAIM_DBG) return 0;
-    } else if (dbi_trial) {
-        assert(claims == 2 && base == 0x13400000 && len == 0x381000);
+    } else if (dbi_trial || (cal_eq_trial && claims == 5)) {
+        assert(claims == (cal_eq_trial ? 5U : 2U) && base == 0x13400000 && len == 0x381000);
         if (fault == CLAIM_DBI) return 0;
     } else if (claims == 4) {
         assert(cal_trial && base == 0x13140000 && len == 0x5000);
@@ -324,18 +335,18 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
 static void release_mem_region(unsigned base, unsigned len)
 {
     assert(low && !mapped && claims);
-    struct resource *r = claims == 5 ? &pcs_res : claims == 4 ? &ctrl :
+    struct resource *r = claims == 6 ? &dbi_res : claims == 5 ? &pcs_res : claims == 4 ? &ctrl :
                          claims == 3 ? (dbi_trial ? &dbi_res : &phy) : claims == 2 ? &dbg : &soc;
     assert(base == r->start && len == r->len);
     claims--;
 }
 static unsigned regions(void)
 {
-    return 2U + uses_phy + reset_trial + cal_trial + dbi_trial;
+    return 2U + uses_phy + reset_trial + cal_trial + dbi_trial + cal_eq_trial;
 }
 static unsigned windows(void)
 {
-    return regions() + eq_trial;
+    return regions() + eq_trial + cal_eq_trial;
 }
 static void *ioremap(unsigned base, unsigned len)
 {
@@ -352,7 +363,7 @@ static void *ioremap(unsigned base, unsigned len)
         mapped++;
         return pcs;
     }
-    if (eq_trial && mapped == 3) {
+    if ((eq_trial && mapped == 3) || (cal_eq_trial && mapped == 6)) {
         assert(base == 0x13400890 && len == 4);
         if (fault == MAP_EQ) return NULL;
         mapped++;
@@ -364,7 +375,7 @@ static void *ioremap(unsigned base, unsigned len)
         mapped++;
         return apb;
     }
-    if (dbi_trial && mapped == 2) {
+    if ((dbi_trial && mapped == 2) || (cal_eq_trial && mapped == 5)) {
         assert(base == 0x13400034 && len == 4);
         if (fault == MAP_DBI) return NULL;
         mapped++;
@@ -383,8 +394,12 @@ static void *ioremap(unsigned base, unsigned len)
 }
 static void iounmap(void *ptr)
 {
-    assert(low && mapped && ptr == (mapped == 5 ? pcs : mapped == 4 ? (eq_trial ? (void *)eq_word : apb) :
-           mapped == 3 ? (dbi_trial ? (void *)dbi_word : pma) : mapped == 2 ? status : window));
+    void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word};
+    if (dbi_trial) {
+        stack[2] = dbi_word;
+        stack[3] = eq_word;
+    }
+    assert(low && mapped && mapped <= windows() && ptr == stack[mapped - 1]);
     mapped--;
 }
 static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, unsigned v)
@@ -453,6 +468,10 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
     }
     if (joint_trial && steps && (gate_trial ? level != 0 : state_words < 8) && !clears) {
         pmu_checks++;
+        if (cal_eq_trial && eq_fault == EQ_PMU && pmu_checks == cal_pmu[inject - 1]) {
+            eq_failed = true;
+            *v |= 0x400;
+        }
         if (gating_trial && gating_fault == GATING_PMU && pmu_checks == gating_pmu[inject - 1])
             *v |= 0x400;
         if (option_trial && option_fault == BAD_PMU && pmu_checks == inject) return -EIO;
@@ -486,6 +505,7 @@ static void usleep_range(int min, int max)
     }
     assert(min == 10 && max == 20);
     if (gating_trial && gating_reads % 2) gating_waits++;
+    if (cal_eq_trial && !eq_failed && cal_reads % 24 == 9) cal_waits++;
     if (cal_trial && settings_reads % 4 == 2 && input == 7 && source == 0x33)
         settings_delay++;
     assert(joint_trial || level_trial || (cycle_trial && (state_words & 1)));
@@ -494,7 +514,7 @@ static void usleep_range(int min, int max)
 static void udelay(int us)
 {
     assert(low && sets && !clears);
-    if (dbi_trial) assert(us == 10 && ++dbi_waits <= 2);
+    if (dbi_trial || (cal_eq_trial && samples < 12)) assert(us == 10 && ++dbi_waits <= 2);
     if (access_lost && down_fault()) {
         assert(down_gate_clear() && us == 10 && post_down_reads == 2 && !post_down_delay);
         post_down_delay++;
@@ -516,7 +536,7 @@ static void udelay(int us)
 }
 static void writel(u32 value, void *address)
 {
-    assert(!dbi_trial);
+    assert(!dbi_trial && address != dbi_word && address != eq_word);
     assert(address != status + 0x100);
     if (address == status + 0x10 || address == apb + 0x1078) {
         assert(joint_trial && option_trial && address == (l2_trial ? status + 0x10 : apb + 0x1078));
@@ -539,7 +559,7 @@ static void writel(u32 value, void *address)
         return;
     }
     if (joint_trial) {
-        assert(mapped == 3U + reset_trial + cal_trial && low && en.taken && rst.taken && pmu.value == 1 && !clears);
+        assert(mapped == windows() && low && en.taken && rst.taken && pmu.value == 1 && !clears);
         assert(steps < sizeof(order) - 1);
         if (access_lost && down_fault()) {
             if (address == window) {
@@ -757,13 +777,52 @@ static u32 pll_read(void *p)
     if (writes == 2 && fault == END_DRIFT && state_words == 6) return 3;
     return writes == 1 && fault == SOURCE_CHANGE ? 3 : 7;
 }
+/* Two six-register state checks followed by cap/Gen3/cap, then a final state check. */
+static u32 calibrated_read(void *p)
+{
+    unsigned phase = cal_reads / 24, pos = cal_reads % 24, offset = pos % 9;
+    void *expected[] = {status, status + 0x34, window, window + 4, pma + 0x32c,
+                        apb + 0x3d8, dbi_word, eq_word, dbi_word};
+    u32 values[] = {gate, 0xa0d, level, source, input, nak, 0x12340040,
+                    phase ? 0x81002001 : 0, 0x12340040};
+    assert(phase < 2 && !access_lost && !settle && !down_writes);
+    assert(pulse == 3 && soft == 15 && programmed == 83 && resets == 9 && nak);
+    assert(lock_polls[0] == 3 && lock_polls[1] == 2 && lock_polls[2] == 2);
+    assert(gate == 0x10141 && level == 0x15 && input == (phase ? 4U : 7U));
+    assert(source == (phase ? 7U : 0x33U) && cal_waits == phase + (pos >= 9));
+    assert(p == expected[offset]);
+    if (!offset || offset >= 6) {
+        assert(pmu_checks > settings_check && cal_guards < 18);
+        settings_check = pmu_checks;
+        if (eq_fault == EQ_OK) {
+            cal_pmu[cal_guards] = pmu_checks;
+            cal_gpio[cal_guards] = enable_checks;
+        }
+        cal_guards++;
+    }
+    cal_reads++;
+    if (eq_fault == EQ_MMIO && cal_reads == inject) {
+        eq_failed = true;
+        return ~0U;
+    }
+    if (eq_fault == EQ_CAP && cal_reads == inject) {
+        assert(offset == 6 || offset == 8);
+        eq_failed = true;
+        return values[offset] ^ 0x100;
+    }
+    if (eq_fault == EQ_CHANGE && phase + 1 == inject) {
+        if (pos == 16) return values[offset] ^ 0x80000000;
+        if (pos == 23) eq_failed = true;
+    }
+    return values[offset];
+}
 static u32 readl(void *p)
 {
     void *addresses[] = {status, status + 0x34, window, window + 4};
     assert(low && pmu.value == 1 && mapped == windows() && sets == 1 && !clears);
-    if (dbi_trial) {
+    if (dbi_trial || (cal_eq_trial && samples < 12)) {
         unsigned access = dbi_reads + eq_reads;
-        unsigned width = eq_trial ? 3 : 1;
+        unsigned width = eq_trial || cal_eq_trial ? 3 : 1;
         if (p == dbi_word || p == eq_word) {
             unsigned phase = access / width;
             assert(phase < 2 && (p == eq_word) == (access % width == 1));
@@ -778,6 +837,10 @@ static u32 readl(void *p)
         u32 value = p == status ? 0x10140 : p == window + 4 ? 7 : 0;
         return fault == DBI_CLOCK && samples == inject ? value ^ 1 : value;
     }
+    if (cal_eq_trial && settings_reads == 12 && cal_reads < 48 && !eq_failed &&
+        (cal_reads != 24 || (input == 4 && p == status)))
+        return calibrated_read(p);
+    assert(p != dbi_word && p != eq_word);
     if (access_lost && down_fault()) {
         if (post_pending()) {
             assert(writes == 2 && down_samples == 3 + post_step / POST_COUNT);
@@ -1239,7 +1302,17 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     option_writes = option_start = option_end = pmu_start = pmu_end = 0;
     gating_trial = mode == SHIBA_WLAN_GATING;
     gating_reads = gating_waits = enable_checks = 0;
-    cal_trial = mode == SHIBA_WLAN_CAL || option_trial || gating_trial;
+    cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ;
+    if (cal_eq_trial) {
+        dbi_res.start = which == DBI_BASE ? 0x13400004 : 0x13400000;
+        dbi_res.len = which == DBI_SIZE ? 0x380000 : 0x381000;
+        for (unsigned i = 0; i < 4; i++) dbi_word[i] = 0x12340040;
+        eq_word[0] = eq_word[1] = eq_fault == EQ_BASE ? 0x12000 : 0x2001;
+        dbi_reads = dbi_waits = dbi_checks = eq_reads = 0;
+        eq_failed = false;
+        cal_reads = cal_waits = cal_guards = 0;
+    }
+    cal_trial = mode == SHIBA_WLAN_CAL || option_trial || gating_trial || cal_eq_trial;
     pma_trial = cal_trial || mode == SHIBA_WLAN_DOWN;
     reset_trial = mode == SHIBA_WLAN_RESET || pma_trial;
     resets = programmed = down_writes = down_delays = settle = nak = nak_clears = state204 = 0;
@@ -1271,12 +1344,43 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     pmu.value = 0xc0;
     int ret = shiba_wlan_perst_test(&port, &elbi, mode);
     assert(!rst.taken && !en.taken && !claims && !mapped && !low && pmu.value == 0xc0);
-    if ((which >= BASE_TYPE && which <= MAP_CTRL) || (which >= OTHER_EP && which <= MAP_PCS)) {
+    if ((which >= BASE_TYPE && which <= MAP_CTRL) || (which >= OTHER_EP && which <= MAP_PCS) ||
+        (cal_eq_trial && which >= NO_DBI && which <= MAP_EQ)) {
         assert(ret < 0 && !sets && !clears && !steps && !pulse && !reports);
+        if (cal_eq_trial) assert(!dbi_reads && !eq_reads && !cal_reads);
+        cal_eq_trial = false;
         joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = false;
         return;
     }
     assert(sets == 1 && clears && waited == 1);
+    if (cal_eq_trial) {
+        assert(!nak && !level && gate == 0x10140 && input == 4 && source == 7);
+        assert(dbi_reads == 4 && eq_reads == 2 && dbi_waits == 2);
+        if (eq_fault == EQ_BASE) {
+            assert(ret == -EAGAIN && errors && !reports && !cal_reads && !steps && !pulse);
+        } else {
+            assert(steps && sequence && !strcmp(order, sequence));
+            assert(nak_clears == 1 && programmed == 83 && down_writes == 10 && settle == 1);
+            if (restored)
+                assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
+            if (eq_fault == EQ_OK) {
+                assert(!ret && !errors && reports == (restored ? 5U : 8U));
+                assert(cal_reads == 48 && cal_guards == 18 && cal_waits == 2);
+                assert(!strcmp(info[0], settings_log));
+                assert(!strcmp(info[1], "PMA Gen3 0890=00002001/00000000/81002001 pairs=3 0034=40 checks=12\n"));
+                if (restored) assert(!strcmp(info[4], "PMA cal isolation=000000c0 analog=skipped\n"));
+            } else {
+                int offset = ((inject - 1) % 24) % 9;
+                bool busy = eq_fault == EQ_RADIO || (eq_fault == EQ_MMIO && (offset == 4 || offset == 5));
+                int error = eq_fault == EQ_CAP || eq_fault == EQ_CHANGE ? -EAGAIN : busy ? -EBUSY : -EIO;
+                assert(ret == error && eq_failed && errors && !reports);
+                if (eq_fault == EQ_PMU || eq_fault == EQ_RADIO) assert(cal_guards == inject - 1);
+                else assert(cal_reads == (eq_fault == EQ_CHANGE ? inject * 24 : inject));
+            }
+        }
+        joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = cal_eq_trial = false;
+        return;
+    }
     if (gating_trial) {
         assert(!nak && !level && gate == 0x10140 && input == 4 && source == 7);
         if (gating_fault == GATING_OK) {
@@ -1781,6 +1885,25 @@ int main(void)
         gating_fault = GATING_OK;
     }
     printf("PMA gating pairs passed four checkpoints and 42 faults across both shutdown paths.\n");
+    for (enum fault f = NO_DBI; f <= MAP_EQ; f++) input_test(SHIBA_WLAN_CAL_EQ, f, NULL);
+    eq_fault = EQ_BASE;
+    input_test(SHIBA_WLAN_CAL_EQ, INPUT_OK, NULL);
+    for (int down = 0; down <= 1; down++) {
+        enum fault f = down ? DOWN_PMU : INPUT_OK;
+        const char *sequence = down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ";
+        eq_fault = EQ_OK;
+        input_test(SHIBA_WLAN_CAL_EQ, f, sequence);
+        for (eq_fault = EQ_MMIO; eq_fault <= EQ_RADIO; eq_fault++) {
+            unsigned limit = eq_fault == EQ_CHANGE ? 2 : eq_fault >= EQ_PMU ? 18 : 48;
+            for (inject = 1; inject <= limit; inject++) {
+                unsigned offset = ((inject - 1) % 24) % 9;
+                if (eq_fault == EQ_CAP && offset != 6 && offset != 8) continue;
+                input_test(SHIBA_WLAN_CAL_EQ, f, sequence);
+            }
+        }
+    }
+    eq_fault = EQ_OK;
+    printf("PMA Gen3 checked three pairs, both shutdown paths and 195 faults.\n");
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
@@ -1921,13 +2044,24 @@ invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, pll.replace("00000004", "00000000"), phy, perst],
            [isolated, pll.replace("00000007", "00000003"), phy, perst],
            [isolated, "channel 1 isolation restore unconfirmed"])
+gen3 = "PMA Gen3 0890=00002001/00000000/81002001 pairs=3 0034=40 checks=12"
 for tail in (locks[1:], cal_cleanup[1:]):
     valid += ([isolated, baseline, *tail],)
     for sample in (baseline, settings):
+        valid += ([isolated, sample, gen3, *tail],)
+        invalid += ([isolated, sample, gen3, *tail[:-1]], [isolated, gen3, sample, *tail],
+                    [isolated, sample, gen3, gen3, *tail], [isolated, sample, gating, gen3, *tail],
+                    [isolated, sample, gen3, *cleanup[1:]])
         valid += ([isolated, sample, gating, *tail],)
         invalid += ([isolated, sample, gating, *tail[:-1]], [isolated, gating, sample, *tail],
                     [isolated, sample, gating, gating, *tail], [isolated, sample, gating, l2, *tail],
                     [isolated, sample, dbi_exit, gating, *tail], [isolated, sample, gating, *cleanup[1:]])
+    valid += ([isolated, baseline, gen3.replace("00000000/81002001", "00002001/00002001"), *tail],)
+    invalid += ([isolated, gen3, *tail], [bypassed, baseline, gen3, *tail])
+    for field, bad in (("0890", "0894"), ("00002001", "00012000"), ("00000000", "ffffffff"),
+                       ("81002001", "ffffffff"), ("pairs=3", "pairs=2"), ("0034=40", "0034=44"),
+                       ("checks=12", "checks=11")):
+        invalid += ([isolated, baseline, gen3.replace(field, bad), *tail],)
     invalid += ([isolated, gating, *tail], [isolated, baseline, gating[:-1] + "3", *tail],
                 [isolated, baseline, gating.replace("c800", "c804"), *tail])
     for value in re.findall(r"[0-9a-f]{8}", gating):
