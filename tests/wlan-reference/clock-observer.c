@@ -15,7 +15,12 @@ static void __iomem *shiba_base[NR_WINDOWS];
 static DEFINE_RAW_SPINLOCK(shiba_lock);
 
 struct shiba_event {
-	u32 value, level, source;
+	u32 value;
+	union {
+		u32 level;
+		u32 gate;
+	};
+	u32 source;
 	u16 offset;
 	char op;
 };
@@ -77,13 +82,18 @@ static void shiba_record(enum shiba_window win, void __iomem *base, char op,
 		shiba_full = true;
 		goto out;
 	}
-	/* Only read in the signed driver's own SOC access. Tracing is off for
-	 * this file, so these two reads cannot re-enter the callbacks.
+	/*
+	 * Read only during the driver's own write to this window. Tracing
+	 * is off for this file so the reads cannot re-enter the callbacks.
 	 */
 	if (win == SOC) {
 		e.level = readl(base + 0x4000);
 		e.source = readl(base + 0x4004);
 	}
+#ifdef SHIBA_PHY_GATE_READBACK
+	if (win == PHY && offset == 0x032c && (op == 'B' || op == 'A'))
+		e.gate = readl(base + 0x032c);
+#endif
 	shiba_events[shiba_count++] = e;
 out:
 	raw_spin_unlock_irqrestore(&shiba_lock, flags);
@@ -103,14 +113,18 @@ static void shiba_write(void *data, unsigned long caller, unsigned long parent,
 		shiba_record(SOC, base, data ? 'A' : 'B', off, val);
 		return;
 	}
-	if (!data)
-		return;
 	base = READ_ONCE(shiba_base[UDBG]);
-	if ((unsigned long)addr - (unsigned long)base == 0xc700)
+	if (data && (unsigned long)addr - (unsigned long)base == 0xc700)
 		shiba_record(UDBG, base, 'W', 0xc700, val);
 	base = READ_ONCE(shiba_base[PHY]);
-	if ((unsigned long)addr - (unsigned long)base == 0x032c)
+	if ((unsigned long)addr - (unsigned long)base != 0x032c)
+		return;
+#ifdef SHIBA_PHY_GATE_READBACK
+	shiba_record(PHY, base, data ? 'A' : 'B', 0x032c, val);
+#else
+	if (data)
 		shiba_record(PHY, base, 'W', 0x032c, val);
+#endif
 }
 
 static void shiba_read(void *data, unsigned long caller, unsigned long parent,
@@ -176,6 +190,9 @@ static int __init shiba_clock_init(void)
 	if (ret)
 		goto post;
 	pr_notice("shiba-clk armed\n");
+#ifdef SHIBA_PHY_GATE_READBACK
+	pr_notice("shiba-clk gate readback\n");
+#endif
 	schedule_delayed_work(&shiba_work, HZ);
 	return 0;
 post:

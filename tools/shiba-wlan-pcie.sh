@@ -20,6 +20,8 @@ check_snapshot() {
     result=$(sed -n 's/^.*shiba-wlan-pcie: //p' |
         sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
                 s|^Level clock 00000015/00000014/00000000 source=00000007$|level|
+                /^PHY input .*ffffffff/b
+                s|^PHY input 032c=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8}$|input|
                 /^Level PLL .*status=ffffffff /b
                 /^Level PLL .*\/ffffffff\//b
                 s|^Level PLL gate=00010141 status=[0-9a-f]{7}[4567cdef] source=00000007 level=00000015/00000014/00000000 0a80=00000000/[0-9a-f]{8}/[0-9a-f]{8}/00000000$|joint|
@@ -34,7 +36,7 @@ check_snapshot() {
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
-        "$isolated/joint/idle/perst/"|\
+        "$isolated/input/joint/idle/perst/"|"$isolated/joint/idle/perst/"|\
         "$isolated/"|"$isolated/perst/"|"$isolated/level/idle/perst/"|\
         "$isolated/idle/perst/"|"$isolated/pll/idle/perst/"|"$isolated/state/idle/perst/"|\
         "$isolated/phy/perst/"|"$isolated/pll/phy/perst/"|"$isolated/state/phy/perst/")

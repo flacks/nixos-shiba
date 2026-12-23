@@ -1,0 +1,184 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 894544ba5927e03d3019ad244f996ad4da9bc8e4..9461a36807a39332319a6cab9cc9cbe74e7cc5f9 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -55,6 +55,8 @@ config SHIBA_WLAN_PHY_TEST
+ 	  the PHY on the oscillator and restores the original level word.
+ 	  A combined test switches the level clock back before closing the
+ 	  external PLL gate, leaving the PHY source untouched throughout.
++	  A separate one-shot action also samples the input gate at four
++	  points in the same sequence without writing the gate or source.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 3187322d66bff1f37b1ef902be8be12c6426fc85..0008db8fdc727cc37a0119ab14ac2c41852be541 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -129,6 +129,7 @@ static const struct file_operations shiba_wlan_pll_fops;
+ static const struct file_operations shiba_wlan_state_fops;
+ static const struct file_operations shiba_wlan_level_fops;
+ static const struct file_operations shiba_wlan_joint_fops;
++static const struct file_operations shiba_wlan_input_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -164,6 +165,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_level_fops);
+ 		debugfs_create_file("shiba-wlan-level-pll", 0200, NULL, NULL,
+ 				    &shiba_wlan_joint_fops);
++		debugfs_create_file("shiba-wlan-input", 0200, NULL, NULL,
++				    &shiba_wlan_input_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -387,6 +390,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_PHY_STATE,
+ 	SHIBA_WLAN_LEVEL,
+ 	SHIBA_WLAN_JOINT,
++	SHIBA_WLAN_INPUT,
+ };
+ 
+ #ifdef CONFIG_SHIBA_WLAN_PHY_TEST
+@@ -398,6 +402,7 @@ enum shiba_wlan_action {
+ #define SHIBA_PHY_PLL_STATUS	0xa80
+ #define SHIBA_LEVEL_ON		0x15U
+ #define SHIBA_LEVEL_OSC		0x14U
++#define SHIBA_PHY_INPUT		0x32c
+ 
+ struct shiba_pll_sample {
+ 	u32 control;
+@@ -420,6 +425,7 @@ struct shiba_phy_pll_trace {
+ 	u32 locked;
+ 	u32 osc;
+ 	u32 after;
++	u32 *input;
+ };
+ 
+ struct shiba_phy_state {
+@@ -533,10 +539,10 @@ static int shiba_phy_active(const struct shiba_phy_io *regs)
+ 
+ /* The caller verified the external PLL and both selectors before this pair. */
+ static int shiba_phy_pll_pair(const struct shiba_phy_io *regs,
+-			      const struct shiba_pll_sample *expected, u32 *word)
++			      const struct shiba_pll_sample *expected, u32 *word, u32 *input)
+ {
+ 	struct shiba_pll_sample check;
+-	u32 sample[2];
++	u32 sample[2], gate[2];
+ 	int i, ret;
+ 
+ 	for (i = 0; i < 2; i++) {
+@@ -546,6 +552,11 @@ static int shiba_phy_pll_pair(const struct shiba_phy_io *regs,
+ 		if (ret)
+ 			return ret;
+ 
++		if (input) {
++			gate[i] = readl(regs->phy + SHIBA_PHY_INPUT);
++			if (gate[i] == ~0U)
++				return -EIO;
++		}
+ 		sample[i] = readl(regs->phy + SHIBA_PHY_PLL_STATUS);
+ 		if (sample[i] == ~0U)
+ 			return -EIO;
+@@ -561,6 +572,11 @@ static int shiba_phy_pll_pair(const struct shiba_phy_io *regs,
+ 	}
+ 	if (sample[0] != sample[1])
+ 		return -EAGAIN;
++	if (input) {
++		if (gate[0] != gate[1])
++			return -EAGAIN;
++		*input = gate[0];
++	}
+ 	*word = sample[0];
+ 	return 0;
+ }
+@@ -589,7 +605,8 @@ static int shiba_pll_start(const struct shiba_phy_io *regs,
+ 	}
+ 
+ 	if (!ret)
+-		ret = shiba_phy_pll_pair(regs, running, &trace->locked);
++		ret = shiba_phy_pll_pair(regs, running, &trace->locked,
++					 trace->input ? &trace->input[1] : NULL);
+ 
+ 	if (ret)
+ 		pr_err("PLL error=%d gate=%08x lock=%08x repeat=%08x\n",
+@@ -704,7 +721,7 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 
+ 	if (!shiba_pll_idle(before))
+ 		return -EBUSY;
+-	ret = shiba_phy_pll_pair(regs, before, &trace->before);
++	ret = shiba_phy_pll_pair(regs, before, &trace->before, trace->input);
+ 	if (ret)
+ 		return ret;
+ 	if (trace->before || readl(regs->udbg) != before->control)
+@@ -726,7 +743,8 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 			struct shiba_pll_sample osc = *running;
+ 
+ 			osc.level = levels[1];
+-			ret = shiba_phy_pll_pair(regs, &osc, &trace->osc);
++			ret = shiba_phy_pll_pair(regs, &osc, &trace->osc,
++						 trace->input ? &trace->input[2] : NULL);
+ 		}
+ 		expected.level = SHIBA_LEVEL_OSC;
+ 		if (!shiba_phy_accessible(regs)) {
+@@ -750,7 +768,8 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 	}
+ 	if (ret)
+ 		return ret;
+-	ret = shiba_phy_pll_pair(regs, before, &trace->after);
++	ret = shiba_phy_pll_pair(regs, before, &trace->after,
++				 trace->input ? &trace->input[3] : NULL);
+ 	if (!ret && trace->after != trace->before)
+ 		return -EAGAIN;
+ 	return ret;
+@@ -790,7 +809,9 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	struct regmap *map = regs->map;
+ 	bool test_state = action == SHIBA_WLAN_PHY_STATE;
+ 	bool test_pll = action == SHIBA_WLAN_PLL;
+-	bool joint = action == SHIBA_WLAN_JOINT;
++	bool input = action == SHIBA_WLAN_INPUT;
++	bool joint = action == SHIBA_WLAN_JOINT || input;
++	u32 gates[4];
+ 	u32 levels[3] = {};
+ 	const char *stage = "set";
+ 	unsigned int before, active = 0;
+@@ -850,6 +871,8 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	}
+ 	if (!ret && (test_pll || joint)) {
+ 		stage = joint ? "level and PLL" : "PLL gate";
++		if (input)
++			trace.input = gates;
+ 		ret = shiba_pll_cycle(regs, &first, &running, &trace, joint ? levels : NULL);
+ 	}
+ 	if (!ret && action == SHIBA_WLAN_LEVEL) {
+@@ -872,6 +895,9 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	if (!ret && action == SHIBA_WLAN_LEVEL)
+ 		pr_info("Level clock %08x/%08x/%08x source=%08x\n",
+ 			levels[0], levels[1], levels[2], first.source);
++	if (!ret && input)
++		pr_info("PHY input 032c=%08x/%08x/%08x/%08x\n",
++			gates[0], gates[1], gates[2], gates[3]);
+ 	if (!ret && joint)
+ 		pr_info("Level PLL gate=%08x status=%08x source=%08x level=%08x/%08x/%08x 0a80=%08x/%08x/%08x/%08x\n",
+ 			running.control, running.status, running.source, levels[0], levels[1],
+@@ -918,7 +944,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 		return -ENODEV;
+ 
+ 	if (action == SHIBA_WLAN_PHY_STATE || action == SHIBA_WLAN_PLL ||
+-	    action == SHIBA_WLAN_JOINT) {
++	    action == SHIBA_WLAN_JOINT || action == SHIBA_WLAN_INPUT) {
+ 		phy = platform_get_resource_byname(pdev, IORESOURCE_MEM, "phy");
+ 		if (!phy || phy->start != 0x13160000 || resource_size(phy) != 0x3000)
+ 			return -ENODEV;
+@@ -1159,4 +1185,10 @@ static int shiba_wlan_joint_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_JOINT, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_joint_fops, NULL, shiba_wlan_joint_set, "%llu\n");
++
++static int shiba_wlan_input_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_INPUT, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_input_fops, NULL, shiba_wlan_input_set, "%llu\n");
+ #endif

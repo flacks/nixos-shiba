@@ -403,8 +403,9 @@ The [stock setup][pll] writes `3` to `phy + 0x032c` before polling
 the external PLL and selecting it at `soc + 0x4004`. It [writes zero
 after calibration][phy-gate-end]. The [link sequence][phy-link] writes
 zero again before releasing PERST. Both calibration writes carry the
-same comment about clock ungating. The dump skips this offset, so
-neither readback behavior nor the idle value is established.
+same comment about clock ungating. The dump skips this offset.
+See the later [input gate readings](#phy-input-gate-across-the-clock-cycle)
+for the state inherited by NixOS.
 
 ## Internal PHY PLL lock
 
@@ -546,6 +547,12 @@ cat "$ack/lib/Makefile" > "$overlay/lib/Makefile"
 printf '\nobj-y += clock-observer.o\n' >> "$overlay/lib/Makefile"
 ```
 
+Use a matching source tree without earlier observers. In particular,
+check `drivers/scsi/Makefile` against the matching release. An old
+object can still link even when all four files above are correct.
+Check the final symbol map for the expected clock observer and the
+absence of other diagnostic initializers before packing.
+
 Build with these four files overlaid on the matching tree and
 `CONFIG_TRACE_MMIO_ACCESS=y` in the reference configuration. Compile
 the observer separately so its trace headers do not change the
@@ -561,9 +568,9 @@ reads both selectors immediately before and after each matching
 SOC write. The observer disables MMIO tracing for its own reads to
 prevent recursion.
 
-Each `shiba-clk` line gives a sequence number, operation, offset,
-value, level and source. The last two fields contain SOC readbacks
-only for B and A records. The other records have zero placeholders.
+Each numbered `shiba-clk` line gives a sequence number, operation,
+offset, value and two readback fields. The default observer uses
+the following format.
 
 | Operation | Meaning |
 | --- | --- |
@@ -575,6 +582,21 @@ The recorder suppresses consecutive identical poll results. It
 buffers up to 128 events and prints from a worker once per second
 for up to 600 rounds. Use sequence numbers for ordering. Serial
 timestamps reflect delivery and cannot measure lock latency.
+
+For a separate build with input gate readback, append one line to
+the overlay before building.
+
+```sh
+printf 'CFLAGS_clock-observer.o += -DSHIBA_PHY_GATE_READBACK\n' >> "$overlay/lib/Makefile"
+```
+
+Require the `shiba-clk gate readback` marker. This variant replaces
+each PHY `032c` W record with a B and A pair. Both records contain
+the driver's requested value, a read of `phy + 0x032c` and a zero
+placeholder. The observer reads only in the driver's own 32-bit
+write callbacks, while the same mapping is live and there is space
+in the recorder. As with the SOC samples, readbacks can affect
+timing. Discard incomplete pairs and cycles cut short by the limit.
 
 ## Level clock with the PHY on the oscillator
 
@@ -695,19 +717,107 @@ state. The 16 subsequent sets of 27 clock and three ELBI readings
 matched the baseline. Both boots passed a 1 MiB USB echo and retained
 the same encrypted header digest, slot flags and 36 boot ranges.
 
+## PHY input gate across the clock cycle
+
+An initial pair of reads at `phy + 0x032c` returned **`0x04`**
+with the external PLL locked, the level word at `0x15` and the
+PHY still on TCXO. That ruled out the proposed zero baseline.
+The stock driver writes `3` and `0`. Both write values have bit 2
+clear, so we measured the readbacks separately in the
+[stock driver](#stock-input-gate-readback).
+
+Use the [temporary USB kernel](#one-channel-1-isolation-cycle) and
+complete the [read-only checks](#read-only-check) first. Run the
+following **once on a fresh boot**. It drives PERST low, temporarily
+removes isolation and runs the [joint clock test](#level-clock-and-external-pll-under-reset).
+WL_REG_ON stays a low input. It leaves the PHY input gate, source
+selector, calibration registers and PMA resets untouched.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-input'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+Each `032c` field corresponds to the same position in the joint
+test's `0a80` report. Each represents two equal reads. The driver
+rejects all ones or a change within a pair and still attempts
+cleanup. Require the joint clock, isolation and PERST completions
+in order. The host model covers instability at all four points,
+89 register read errors and 13 PMU failures.
+
+Two unattended USB boots of the same image produced matching serial
+and kernel reports. The level and external PLL fields matched the
+joint test.
+
+```text
+PHY input 032c=00000004/00000004/00000004/00000004
+Level PLL gate=00010141 status=00000a0d source=00000007 level=00000015/00000014/00000000 0a80=00000000/00000000/00000000/00000000
+```
+
+All 16 input gate samples read `0x04`, including those before the
+level switch and after shutdown. All 16 internal status samples
+were zero. Bit 2 therefore remained set at all four checkpoints
+with TCXO selected. These samples cannot establish its value during
+the transitions.
+
+Independent pinctrl polling caught PERST low as an output in five
+of 62 samples on the first boot and six of 62 on the second.
+All five pins returned to baseline. Each boot passed eight repeat
+checks of 27 clock settings and three ELBI controls, a direct
+encrypted header check, two readbacks of the 36 boot ranges and
+a 1 MiB USB echo.
+
+## Stock input gate readback
+
+One temporary USB boot on GrapheneOS A build `2026121001` used
+the [clock observer](#stock-clock-observer) with gate readback.
+All 128 records arrived in sequence. Event 0 closed the external
+PLL gate. Five complete cycles occupied events 1–24, 25–48, 49–72,
+73–96 and 97–120. We excluded the last seven events because capture
+ended during startup.
+
+Each complete cycle contained the same three pairs of gate samples.
+The middle column shows the word passed to the stock write routine.
+
+| Point in cycle | Word written to PHY `0x032c` | Read before → after |
+| --- | --- | --- |
+| [Before external lock check][pll] | `0x03` | `0x04 → 0x07` |
+| [After lock and calibration][phy-gate-end] | `0x00` | `0x07 → 0x04` |
+| [Before releasing PERST][phy-link] | `0x00` | `0x04 → 0x04` |
+
+All five cycles reported external lock, source selection, internal
+lock, clock recovery and offset calibration before the first zero
+write. The first cycle started with TCXO selected. The other four
+started with the external source selected.
+
+Bit 2 read as one in all 30 samples. The low two bits followed the
+writes. This does not establish whether bit 2 is read-only, what
+it represents, or whether writing a one to it would be safe.
+Use the stock write values and check the complete readbacks
+separately. In particular, avoid writing back a saved `0x04` or
+expecting a zero readback after writing zero.
+
 ## Remaining work
 
-1. Establish separate recovery paths for the PHY source at `soc + 0x4004` and
-   the input gate at `phy + 0x032c` before changing them.
+1. Test the gate alone under PERST with the external PLL locked
+   and TCXO selected. Require `0x04` before the test, `0x07` after
+   writing `3`, and `0x04` after writing `0`. Establish a separate
+   recovery path for the source at `soc + 0x4004`.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Bring up the channel 1 PHY, endpoint power and reset sequence.
+2. Check channel 1 reset state before calibration. The stock
+   [ELBI dump](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2668)
+   covers the device type at `0x0080` and pending-request control
+   at `0x03d8`. It stops at `0x047c`, well before the three
+   [PMA reset writes][pulse] at `0x1404`, `0x1408` and `0x1400`.
+3. Bring up the channel 1 PHY, endpoint power and reset sequence.
    Check link training and read the PCI ID before attempting DMA or
    loading firmware. Verify interrupt routing and HSI2 DMA constraints
    independently.
-3. Resolve radio support. The current kernel's
+4. Resolve radio support. The current kernel's
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
    Check chip initialization and firmware protocol support before

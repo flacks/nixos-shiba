@@ -31,15 +31,26 @@ struct device { const char *name; };
 struct resource { u32 start, len; };
 static unsigned char soc[0x5000], phy[0x3000], dbg[0xd000];
 static u32 level, source = 7, reads;
+#ifdef SHIBA_PHY_GATE_READBACK
+static u32 gate = 4, gate_reads;
+#endif
+static u32 readl(void *p);
+"""
+cases = r"""
 static u32 readl(void *p)
 {
+#ifdef SHIBA_PHY_GATE_READBACK
+    if (p == phy + 0x32c) {
+        assert(shiba_lock && shiba_base[PHY] == phy && shiba_count < ARRAY_SIZE(shiba_events));
+        gate_reads++;
+        return gate;
+    }
+#endif
     assert(p == soc + 0x4000 || p == soc + 0x4004);
     assert((reads % 2 == 0) == (p == soc + 0x4000));
     reads++;
     return p == soc + 0x4000 ? level : source;
 }
-"""
-cases = r"""
 int main(void)
 {
     struct device port = {"13120000.pcie"}, other = {"12100000.pcie"};
@@ -58,7 +69,11 @@ int main(void)
     shiba_write(NULL, 0, 0, 0x15, 16, soc + 0x4000);
     shiba_read(NULL, 0, 0, 1, 32, phy + 0x32c);
     shiba_write(&port, 0, 0, 1, 32, soc + 0x4008);
+    shiba_write(NULL, 0, 0, 3, 16, phy + 0x32c);
+    shiba_write(&port, 0, 0, 3, 32, phy + 0x328);
+#ifndef SHIBA_PHY_GATE_READBACK
     shiba_write(NULL, 0, 0, 3, 32, phy + 0x32c);
+#endif
     assert(!shiba_count && !reads);
     shiba_write(NULL, 0, 0, 0x15, 32, soc + 0x4000);
     level = 0x15;
@@ -73,7 +88,11 @@ int main(void)
     assert(shiba_events[0].op == 'B' && !shiba_events[0].level && shiba_events[0].source == 7);
     assert(shiba_events[1].op == 'A' && shiba_events[1].level == 0x15);
     assert(shiba_events[2].op == 'W' && shiba_events[2].offset == 0xc700);
+#ifdef SHIBA_PHY_GATE_READBACK
+    assert(shiba_events[3].op == 'A' && shiba_events[3].gate == 4 && gate_reads == 1);
+#else
     assert(shiba_events[3].op == 'W' && shiba_events[3].offset == 0x32c);
+#endif
     assert(shiba_events[5].op == 'R' && shiba_events[5].value == 4);
     shiba_write(NULL, 0, 0, 3, 32, soc + 0x4004);
     source = 3;
@@ -88,15 +107,37 @@ int main(void)
     shiba_record(SOC, soc, 'B', 0x4000, 0);
     shiba_write(NULL, 0, 0, 0, 32, soc + 0x4000);
     assert(shiba_count == 11 && reads == 8);
+#ifdef SHIBA_PHY_GATE_READBACK
+    for (unsigned i = 0; i < 2; i++) {
+        u32 value = i ? 0 : 3;
+        unsigned idx = shiba_count;
+        shiba_write(NULL, 0, 0, value, 32, phy + 0x32c);
+        assert(shiba_events[idx].op == 'B' && shiba_events[idx].gate == gate);
+        gate = value;
+        shiba_write(&port, 0, 0, value, 32, phy + 0x32c);
+        assert(shiba_events[idx+1].op == 'A' && shiba_events[idx+1].gate == value);
+        assert(shiba_events[idx].value == value && shiba_events[idx+1].value == value);
+        assert(shiba_events[idx].offset == 0x32c && !shiba_events[idx+1].source);
+    }
+    shiba_unmap(phy);
+    shiba_record(PHY, phy, 'B', 0x32c, 3);
+    shiba_write(&port, 0, 0, 0, 32, phy + 0x32c);
+    assert(shiba_count == 15 && gate_reads == 5);
+    shiba_map(&port, &p, phy);
+#endif
     for (int i = 0; i < 150; i++)
         shiba_write(&port, 0, 0, 0, 32, phy + 0x32c);
     assert(shiba_full && shiba_count == 128 && reads == 8 && !shiba_lock);
+#ifdef SHIBA_PHY_GATE_READBACK
+    assert(gate_reads == 118);
+#endif
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "clock"
-    subprocess.run(["cc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
-                    "-O2", "-x", "c", "-", "-o", exe],
-                   input=model + callbacks + cases, text=True, check=True)
-    subprocess.run([exe], check=True)
-print("Passed mapping, paired readback, poll filtering, detach and capture limit checks.")
+    for flags in ([], ["-DSHIBA_PHY_GATE_READBACK"]):
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+                        *flags, "-O2", "-x", "c", "-", "-o", exe],
+                       input=model + callbacks + cases, text=True, check=True)
+        subprocess.run([exe], check=True)
+print("Both clock observers passed mapping, paired reads, poll filtering, detach and capture limits.")

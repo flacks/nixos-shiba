@@ -13,6 +13,7 @@ assert 'debugfs_create_file("shiba-wlan-pll", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-phy-state", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-level", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-level-pll", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-input", 0200,' in source
 assert "regmap_write(" not in trial
 assert all(line.endswith((", udbg);", ", regs->soc);")) for line in trial.splitlines() if "writel" in line)
 
@@ -34,9 +35,9 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[2][192];
+static char info[3][192];
 #define pr_info(...) do { \
-    assert(reports < 2 && mapped && !(pmu.value & 1)); \
+    assert(reports < 3 && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
 static char messages[8][192];
@@ -58,6 +59,8 @@ static unsigned char window[8], status[0x38];
 static struct resource phy = {0x13160000, 0x3000};
 static unsigned char pma[0xa84];
 static unsigned state_words;
+static bool input_trial;
+static unsigned input_reads;
 static bool uses_phy, cycle_trial, level_trial, joint_trial;
 static char order[10];
 static unsigned steps;
@@ -80,7 +83,8 @@ enum fault {
     INNER_STUCK, INNER_FINAL, RUN_RADIO, RUN_PMU, RUN_SOURCE, RUN_UNLOCK, END_DRIFT,
     LEVEL_OK, DROP_ON, DROP_OSC, DROP_CLEAR, LEVEL_STUCK, LEVEL_AUX,
     LEVEL_GATE, LEVEL_STATUS, LEVEL_SOURCE, LEVEL_LATE, LEVEL_PMU, LEVEL_LOST, LEVEL_INVALID,
-    JOINT_OK, JOINT_INNER, OSC_UNLOCK, OSC_SOURCE, OSC_DRIFT, OSC_RETRY, JOINT_LOST, JOINT_PMU
+    JOINT_OK, JOINT_INNER, OSC_UNLOCK, OSC_SOURCE, OSC_DRIFT, OSC_RETRY, JOINT_LOST, JOINT_PMU,
+    INPUT_DRIFT
 };
 static enum fault fault;
 static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
@@ -373,6 +377,14 @@ static u32 readl(void *p)
         assert(!access_lost);
         assert(++accesses < 160);
         if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
+        if (p == pma + 0x32c) {
+            assert(input_trial && input_reads < 8 && state_words == input_reads);
+            assert((steps == (unsigned[]){0, 2, 3, 5}[input_reads / 2]));
+            input_reads++;
+            if (fault == INPUT_DRIFT && input_reads == inject) return 0;
+            if (fault == JOINT_INNER) return (u32[]){4, 3, 2, 0}[state_words / 2];
+            return 4;
+        }
         if (p == status) return gate;
         if (p == window) return level;
         if (p == window + 4) {
@@ -559,21 +571,28 @@ static void joint_test(enum fault which, const char *sequence)
     level = 0;
     gate = 0x10140;
     pmu.value = 0xc0;
-    int ret = shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_JOINT);
+    input_reads = 0;
+    int ret = shiba_wlan_perst_test(&port, &elbi, input_trial ? SHIBA_WLAN_INPUT : SHIBA_WLAN_JOINT);
     assert(!rst.taken && !en.taken && !claims && !mapped && !low);
     assert(pmu.value == 0xc0 && sets == 1 && clears && waited == 1);
     assert(success ? !ret : ret < 0);
-    assert(reports == (success ? 2 : 0) && !!errors == !success);
+    assert(reports == (success ? 2U + input_trial : 0U) && !!errors == !success);
     if (sequence) assert(!strcmp(order, sequence));
     if (which == JOINT_PMU) assert(pmu_checks >= inject);
     if (which == JOINT_LOST) assert(access_lost && strstr(messages[0], "PLL stop unconfirmed"));
     if (which == LEVEL_INVALID) assert(accesses >= inject);
     if (success) {
         assert(state_words == 8 && gate == 0x10140 && !level);
-        assert(strstr(info[0], "Level PLL gate=00010141 status=00000a0d source=00000007 "));
-        assert(strstr(info[0], "level=00000015/00000014/00000000 "));
-        assert(strstr(info[0], which == JOINT_OK ? "0a80=00000000/00000000/00000000/00000000\n" :
-                                                   "0a80=00000000/00000001/00000000/00000000\n"));
+        assert(input_reads == (input_trial ? 8U : 0U));
+        if (input_trial)
+            assert(!strcmp(info[0], which == JOINT_OK ?
+                 "PHY input 032c=00000004/00000004/00000004/00000004\n" :
+                 "PHY input 032c=00000004/00000003/00000002/00000000\n"));
+        const char *report = info[input_trial];
+        assert(strstr(report, "Level PLL gate=00010141 status=00000a0d source=00000007 "));
+        assert(strstr(report, "level=00000015/00000014/00000000 "));
+        assert(strstr(report, which == JOINT_OK ? "0a80=00000000/00000000/00000000/00000000\n" :
+                                                  "0a80=00000000/00000001/00000000/00000000\n"));
     }
     joint_trial = false;
 }
@@ -735,6 +754,16 @@ int main(void)
     joint_test(CLEAR_ONCE, "LGOSZ");
     printf("WLAN joint clock sequence passed both lock states, %u bad MMIO reads, "
            "%u PMU errors and 20 faults.\n", total, pmu_total);
+    input_trial = true;
+    joint_test(JOINT_OK, "LGOSZ");
+    total = accesses;
+    pmu_total = pmu_checks;
+    joint_test(JOINT_INNER, "LGOSZ");
+    for (inject = 1; inject <= total; inject++) joint_test(LEVEL_INVALID, NULL);
+    for (inject = 1; inject <= pmu_total; inject++) joint_test(JOINT_PMU, NULL);
+    for (inject = 2; inject <= 8; inject += 2) joint_test(INPUT_DRIFT, inject == 2 ? "" : "LGOSZ");
+    printf("PHY input passed four unstable pairs, %u MMIO errors and %u PMU errors.\n",
+           total, pmu_total);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -758,13 +787,20 @@ level = "Level clock 00000015/00000014/00000000 source=00000007"
 joint = ("Level PLL gate=00010141 status=00000a0d source=00000007 level=00000015/00000014/00000000 "
          "0a80=00000000/00000001/00000002/00000000")
 perst = "PERST input-low, output-low, input-low verified"
+gates = "PHY input 032c=00000004/00000004/00000004/00000004"
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
 valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, pll, phy, perst], [isolated, state, phy, perst],
          [isolated, extended, phy, perst], [isolated, cycle, phy, perst],
-         [isolated, level, phy, perst], [isolated, joint, phy, perst])
+         [isolated, level, phy, perst], [isolated, joint, phy, perst],
+         [isolated, gates, joint, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           [isolated, gates, phy, perst], [isolated, joint, gates, phy, perst],
+           [isolated, gates[:-9], joint, phy, perst],
+           [isolated, gates.replace("00000004", "ffffffff", 1), joint, phy, perst],
+           [isolated, gates[:-8] + "ffffffff", joint, phy, perst],
+           [isolated, gates, joint, phy], [isolated, gates, joint, perst],
            [isolated, joint, phy], [isolated, joint, perst], [isolated, joint, level, phy, perst],
            [isolated, joint, phy.replace("00010140", "00010141"), perst],
            [isolated, joint.replace("00000a0d", "00000a09"), phy, perst],

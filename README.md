@@ -69,6 +69,10 @@ selected again. NixOS restored the [level clock](docs/wlan-pcie.md#level-clock-w
 on two boots. Two more [tested both clocks together](docs/wlan-pcie.md#level-clock-and-external-pll-under-reset).
 The external PLL stayed locked across the level switch. All 16 internal
 status samples were zero with the oscillator still selected.
+The [PHY input gate](docs/wlan-pcie.md#phy-input-gate-across-the-clock-cycle)
+read `0x04` at all four checkpoints on two further boots.
+In [five stock cycles](docs/wlan-pcie.md#stock-input-gate-readback),
+writing `3` gave `0x07` and writing `0` restored `0x04`.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 
