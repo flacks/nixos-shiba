@@ -28,6 +28,9 @@ check_snapshot() {
                 s|^PMA clocks pmu=000000c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2\+2$|clocks|
                 s|^PMA down isolation=000000c0 analog=skipped$|isolated|
                 /^PMA settings .*ffffffff/b
+                s|^PMA settings c710=00000c00/00000c00/00000c00 1078=00000000/00000000/00000000 pairs=3$|baseline|
+                s|^PMA cycle c710=00000f00/00000c00 1078=00000000/00000000 input=07 source=33$|cycle|
+                s|^PMA cycle c710=00000c00/00000c00 1078=00000001/00000000 input=04 source=07$|cycle|
                 s|^PMA settings c710=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} 1078=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} pairs=3$|settings|
                 s|^PMA calibration pll=1 cdr=10 offset=80 pending=0$|locks|
                 s|^PMA cal isolation=000000c0 analog=skipped$|cal-isolated|
@@ -53,9 +56,13 @@ check_snapshot() {
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
         "$isolated/clocks/isolated/perst/"|\
+        "$isolated/baseline/cycle/locks/clocks/cal-isolated/perst/"|\
+        "$isolated/baseline/locks/clocks/cal-isolated/perst/"|\
         "$isolated/settings/locks/clocks/cal-isolated/perst/"|\
         "$isolated/locks/clocks/cal-isolated/perst/"|\
         "$isolated/down/closed/unlocked/reset/off/idle/perst/"|\
+        "$isolated/baseline/cycle/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
+        "$isolated/baseline/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/settings/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/quiet/closed/unlocked/reset/idle/perst/"|\

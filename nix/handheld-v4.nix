@@ -108,6 +108,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-pma-cleanup.patch
       ../patches/shiba-wlan-pma-cal-cleanup.patch
       ../patches/shiba-wlan-pma-settings.patch
+      ../patches/shiba-wlan-pma-cycle.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

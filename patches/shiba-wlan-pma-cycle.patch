@@ -1,0 +1,226 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 2304bb2bea889b744dcf66a9daf06f8835c77bef..3d509a52f60352a12c74b942c8f8ce852372c6f4 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -136,6 +136,8 @@ static const struct file_operations shiba_wlan_source_fops;
+ static const struct file_operations shiba_wlan_reset_fops;
+ static const struct file_operations shiba_wlan_down_fops;
+ static const struct file_operations shiba_wlan_cal_fops;
++static const struct file_operations shiba_wlan_l2_fops;
++static const struct file_operations shiba_wlan_exit_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -185,6 +187,10 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_down_fops);
+ 		debugfs_create_file("shiba-wlan-pma-cal", 0200, NULL, NULL,
+ 				    &shiba_wlan_cal_fops);
++		debugfs_create_file("shiba-wlan-pma-l2", 0200, NULL, NULL,
++				    &shiba_wlan_l2_fops);
++		debugfs_create_file("shiba-wlan-pma-exit", 0200, NULL, NULL,
++				    &shiba_wlan_exit_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -433,6 +439,8 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_RESET,
+ 	SHIBA_WLAN_DOWN,
+ 	SHIBA_WLAN_CAL,
++	SHIBA_WLAN_L2,
++	SHIBA_WLAN_EXIT,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -481,6 +489,8 @@ struct shiba_phy_pll_trace {
+ 	struct shiba_pma_settings before_reset;
+ 	struct shiba_pma_settings before_cal;
+ 	struct shiba_pma_settings after_cal;
++	struct shiba_pma_settings changed;
++	struct shiba_pma_settings reverted;
+ 	struct shiba_pll_sample down_clocks;
+ 	u32 before;
+ 	u32 locked;
+@@ -500,9 +510,15 @@ struct shiba_phy_pll_trace {
+ 	bool poll_timeout;
+ };
+ 
++static bool shiba_cal_test(enum shiba_wlan_action action)
++{
++	return action == SHIBA_WLAN_CAL || action == SHIBA_WLAN_L2 ||
++	       action == SHIBA_WLAN_EXIT;
++}
++
+ static bool shiba_pma_test(enum shiba_wlan_action action)
+ {
+-	return action == SHIBA_WLAN_DOWN || action == SHIBA_WLAN_CAL;
++	return action == SHIBA_WLAN_DOWN || shiba_cal_test(action);
+ }
+ 
+ static bool shiba_reset_test(enum shiba_wlan_action action)
+@@ -979,6 +995,8 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 			/* A failed observation must not suppress clock cleanup. */
+ 			if (!ret)
+ 				sample = shiba_pma_settings_pair(regs, &trace->after_cal);
++			if (!ret && !sample && action == SHIBA_WLAN_L2)
++				sample = shiba_pma_setting_cycle(regs, trace, true);
+ 		}
+ 	}
+ 
+@@ -991,6 +1009,8 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 		}
+ 		ret = -EAGAIN;
+ 	}
++	if (pma && !ret && !sample && action == SHIBA_WLAN_EXIT)
++		sample = shiba_pma_setting_cycle(regs, trace, false);
+ 	if (pma) {
+ 		/* A lock timeout still needs clock cleanup. Keep the poll error. */
+ 		bool clear = !ret || (ret == -ETIMEDOUT && trace->poll_timeout);
+@@ -1247,6 +1267,12 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 			trace.before_reset.l2_gate, trace.before_cal.l2_gate,
+ 			trace.after_cal.l2_gate, trace.before_reset.dbi_exit,
+ 			trace.before_cal.dbi_exit, trace.after_cal.dbi_exit);
++	if (!ret && (action == SHIBA_WLAN_L2 || action == SHIBA_WLAN_EXIT))
++		pr_info("PMA cycle c710=%08x/%08x 1078=%08x/%08x input=%02x source=%02x\n",
++			trace.changed.l2_gate, trace.reverted.l2_gate,
++			trace.changed.dbi_exit, trace.reverted.dbi_exit,
++			action == SHIBA_WLAN_L2 ? SHIBA_INPUT_OPEN : SHIBA_INPUT_CLOSED,
++			action == SHIBA_WLAN_L2 ? SHIBA_SOURCE_PLL : SHIBA_SOURCE_TCXO);
+ 	if (trace.down_clocks_restored) {
+ 		if (ret)
+ 			return ret;
+@@ -1269,7 +1295,7 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 			trace.open, trace.restored);
+ 	if (!ret && (action == SHIBA_WLAN_SOURCE || shiba_reset_test(action)))
+ 		pr_info("PHY %sgate 032c=04/07/04 source=07/03/33/03/07 open=%08x selected=%08x restored=%08x\n",
+-			action == SHIBA_WLAN_CAL ? "cal " :
++			regs->pcs ? "cal " :
+ 			action == SHIBA_WLAN_DOWN ? "down " :
+ 			action == SHIBA_WLAN_RESET ? "reset " : "",
+ 			trace.open, trace.selected, trace.restored);
+@@ -1344,7 +1370,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			return -ENODEV;
+ 	}
+ 
+-	if (action == SHIBA_WLAN_CAL) {
++	if (shiba_cal_test(action)) {
+ 		if (!shiba_cell(port->of_node, "ep-device-type", 1) ||
+ 		    of_property_present(port->of_node, "customized-de-emphasis") ||
+ 		    of_property_present(port->of_node, "de-emphasis-value"))
+@@ -1672,4 +1698,16 @@ static int shiba_wlan_cal_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_CAL, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_cal_fops, NULL, shiba_wlan_cal_set, "%llu\n");
++
++static int shiba_wlan_l2_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_L2, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_l2_fops, NULL, shiba_wlan_l2_set, "%llu\n");
++
++static int shiba_wlan_exit_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_EXIT, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_exit_fops, NULL, shiba_wlan_exit_set, "%llu\n");
+ #endif
+diff --git a/drivers/soc/samsung/shiba-wlan-pma.h b/drivers/soc/samsung/shiba-wlan-pma.h
+index 0551b0d995dd270f9a15c4972b9c1f3420cd5ad8..d3d97382d8f35dbd07da0ebdaf2bbe990f1ed744 100644
+--- a/drivers/soc/samsung/shiba-wlan-pma.h
++++ b/drivers/soc/samsung/shiba-wlan-pma.h
+@@ -108,6 +108,96 @@ static int shiba_pma_calibrate(const struct shiba_phy_io *regs, struct shiba_phy
+ 	return ret;
+ }
+ 
++/* Measured on Shiba before reset, after reset and after calibration. */
++#define SHIBA_L2_BASE	0x0c00U
++#define SHIBA_L2_GATE	(BIT(9) | BIT(8))
++
++static bool shiba_pma_baseline(const struct shiba_pma_settings *s)
++{
++	return s->l2_gate == SHIBA_L2_BASE && !s->dbi_exit;
++}
++
++static int shiba_pma_setting_check(const struct shiba_phy_io *regs, bool l2)
++{
++	struct shiba_pll_sample s;
++	int ret;
++
++	ret = shiba_phy_active(regs);
++	if (ret)
++		return ret;
++	ret = shiba_pll_read(regs->soc, regs->udbg, &s);
++	if (ret)
++		return ret;
++	if (s.control != (SHIBA_PLL_CTRL_GATED | SHIBA_PLL_INIT) ||
++	    !(s.status & SHIBA_PLL_LOCK) || s.level != SHIBA_LEVEL_ON ||
++	    s.source != (l2 ? SHIBA_SOURCE_PLL : SHIBA_SOURCE_TCXO) ||
++	    readl(regs->phy + SHIBA_PHY_INPUT) != (l2 ? SHIBA_INPUT_OPEN : SHIBA_INPUT_CLOSED) ||
++	    readl(regs->elbi + SHIBA_SLV_PEND_SEL_NAK) != 1)
++		return -EBUSY;
++	return 0;
++}
++
++/* Even a failed pair needs cleanup. Never overwrite an unexpected live word. */
++static int shiba_pma_revert(const struct shiba_phy_io *regs, void __iomem *reg,
++			    u32 target, u32 before)
++{
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		if (shiba_phy_active(regs) || readl(reg) != target)
++			continue;
++		writel(before, reg);
++		if (!shiba_phy_active(regs) && readl(reg) == before)
++			return i ? -EAGAIN : 0;
++	}
++	return -EIO;
++}
++
++/* One setting per boot. Test ELBI only after restoring TCXO and closing 032c. */
++static int shiba_pma_setting_cycle(const struct shiba_phy_io *regs,
++				   struct shiba_phy_pll_trace *t, bool l2)
++{
++	void __iomem *reg = l2 ? regs->udbg + 0x10 : regs->elbi + 0x1078;
++	u32 before = l2 ? SHIBA_L2_BASE : 0;
++	u32 target = l2 ? before | SHIBA_L2_GATE : 1;
++	struct shiba_pma_settings s;
++	int ret, restore;
++
++	if (!shiba_pma_baseline(&t->before_reset) || !shiba_pma_baseline(&t->before_cal) ||
++	    !shiba_pma_baseline(&t->after_cal))
++		return -EBUSY;
++	ret = shiba_pma_settings_pair(regs, &s);
++	if (ret)
++		return ret;
++	if (!shiba_pma_baseline(&s))
++		return -EBUSY;
++	ret = shiba_pma_setting_check(regs, l2);
++	if (ret)
++		return ret;
++	if (shiba_phy_active(regs) || readl(reg) != before)
++		return -EIO;
++
++	writel(target, reg);
++	ret = shiba_pma_settings_pair(regs, &t->changed);
++	if (!ret && (t->changed.l2_gate != (l2 ? target : SHIBA_L2_BASE) ||
++		     t->changed.dbi_exit != (l2 ? 0 : target)))
++		ret = -EIO;
++	if (!ret)
++		ret = shiba_pma_setting_check(regs, l2);
++
++	restore = shiba_pma_revert(regs, reg, target, before);
++	if (restore) {
++		pr_err("PMA %s restore error=%d\n", l2 ? "c710" : "1078", restore);
++		return restore;
++	}
++	restore = shiba_pma_settings_pair(regs, &t->reverted);
++	if (restore)
++		return restore;
++	if (!shiba_pma_baseline(&t->reverted))
++		return -EIO;
++	return ret ?: shiba_pma_setting_check(regs, l2);
++}
++
+ static int shiba_pma_state(const struct shiba_phy_io *regs, bool down, bool calibrated)
+ {
+ 	struct shiba_phy_state s;

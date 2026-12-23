@@ -108,7 +108,9 @@ offset calibration passed. The driver restored the pending control,
 clocks and isolation while the Wi-Fi chip stayed disabled.
 On a [second calibration boot](docs/wlan-pcie.md#settings-on-the-pixel-8),
 UDBG `0xc710` stayed at `0x0c00` and ELBI `0x1078` stayed at zero
-through controller reset and calibration. Neither setting was written.
+through controller reset and calibration. [Two more boots](docs/wlan-pcie.md#register-restoration-on-the-pixel-8)
+verified that NixOS can change and restore each setting independently
+while the endpoint stays in reset.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

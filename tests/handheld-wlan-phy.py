@@ -21,6 +21,8 @@ assert 'debugfs_create_file("shiba-wlan-source", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-reset", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-down", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-cal", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-l2", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-exit", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
 fixed = [(int(o, 16), int(v, 16)) for o, v in re.findall(r"{ (0x\w+), (0x\w+) }", pma)]
@@ -54,9 +56,9 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[7][192];
+static char info[8][192];
 #define pr_info(...) do { \
-    assert(reports < 7 && mapped && !(pmu.value & 1)); \
+    assert(reports < 8 && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
 static char messages[8][192];
@@ -82,6 +84,12 @@ static struct resource pcs_res = {0x13140000, 0x5000};
 static unsigned resets, programmed, down_writes, down_delays, settle, nak, nak_clears, state204;
 static unsigned lock_polls[3];
 static unsigned settings_reads, settings_delay, settings_drift, settings_check;
+static bool option_trial, l2_trial;
+static u32 option_value;
+static unsigned option_writes, option_start, option_end, pmu_start, pmu_end;
+static enum { NORMAL, DROP_SET, RETRY_REVERT, STUCK_REVERT, FOREIGN_WORD,
+              PEER_CHANGED, REVERT_DRIFT, BAD_MMIO, BAD_PMU } option_fault;
+static unsigned bad_baseline;
 static const char settings_log[] =
     "PMA settings c710=00112233/11223344/22334455 1078=00000000/00000001/00000002 pairs=3\n";
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
@@ -392,6 +400,7 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
     }
     if (joint_trial && steps && (gate_trial ? level != 0 : state_words < 8) && !clears) {
         pmu_checks++;
+        if (option_trial && option_fault == BAD_PMU && pmu_checks == inject) return -EIO;
         if (fault == JOINT_PMU && pmu_checks == inject) return -EIO;
     }
     if (joint_trial && writes == 1 && state_words >= 4 && fault == JOINT_LOST) {
@@ -450,7 +459,26 @@ static void udelay(int us)
 }
 static void writel(u32 value, void *address)
 {
-    assert(address != status + 0x10 && address != apb + 0x1078);
+    if (address == status + 0x10 || address == apb + 0x1078) {
+        assert(joint_trial && option_trial && address == (l2_trial ? status + 0x10 : apb + 0x1078));
+        assert(mapped == 5 && low && en.taken && rst.taken && pmu.value == 1 && !clears);
+        assert(!access_lost && !settle && !down_writes && resets == 9 && programmed == 83 && nak == 1);
+        assert(lock_polls[0] == 3 && lock_polls[1] == 2 && lock_polls[2] == 2);
+        assert(gate == 0x10141 && level == 0x15 && source == (l2_trial ? 0x33U : 7U));
+        assert(input == (l2_trial ? 7U : 4U) && settings_check == pmu_checks);
+        assert(++option_writes <= 3);
+        if (option_writes == 1) {
+            assert(settings_reads == 17 && value == (l2_trial ? 0xf00U : 1U));
+            if (option_fault == DROP_SET) return;
+            if (option_fault == FOREIGN_WORD) value ^= 2;
+        } else {
+            assert(value == (l2_trial ? 0xc00U : 0U) && option_value == (l2_trial ? 0xf00U : 1U));
+            if (option_fault == STUCK_REVERT || (option_fault == RETRY_REVERT && option_writes == 2))
+                return;
+        }
+        option_value = value;
+        return;
+    }
     if (joint_trial) {
         assert(mapped == 3U + reset_trial + cal_trial && low && en.taken && rst.taken && pmu.value == 1 && !clears);
         assert(steps < sizeof(order) - 1);
@@ -702,9 +730,29 @@ static u32 readl(void *p)
     if (joint_trial) {
         assert(!access_lost);
         assert(++accesses < 320);
+        if (option_trial && option_fault == BAD_MMIO && accesses == inject) return ~0U;
         if (pulse) assert(pulse >= 3 && dwell == pulse - 1 + (resets >= 7));
         if (p == status + 0x10 || p == apb + 0x1078) {
             unsigned phase = settings_reads / 4;
+            if (option_trial && phase >= 3) {
+                assert(!down_writes && !settle && nak && pmu_checks > settings_check);
+                assert(source == (l2_trial ? 0x33U : 7U) && input == (l2_trial ? 7U : 4U));
+                assert(level == 0x15 && gate == 0x10141);
+                if (settings_reads == 12) {
+                    option_start = accesses;
+                    pmu_start = pmu_checks;
+                }
+                settings_check = pmu_checks;
+                settings_reads++;
+                bool target = p == (l2_trial ? status + 0x10 : apb + 0x1078);
+                if (bad_baseline == 7 && settings_reads <= 16 && target) return option_value ^ 1;
+                /* Return a stable but incorrect pair after immediate readback succeeds. */
+                if (option_fault == REVERT_DRIFT && settings_reads > 23 && target)
+                    return option_value ^ 2;
+                if (target) return option_value;
+                if (option_fault == PEER_CHANGED && option_writes == 1) return 2;
+                return l2_trial ? 0 : 0xc00;
+            }
             assert(cal_trial && !down_writes && !settle && phase < 3);
             assert(gate == 0x10141 && level == 0x15 && source == 0x33 && input == 7);
             assert(ctrl_reads == (phase == 0 ? 10U : phase == 1 ? 21U : 22U));
@@ -718,6 +766,10 @@ static u32 readl(void *p)
             assert(settings_delay == (settings_reads + 2) / 4);
             settings_reads++;
             if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
+            if (option_trial) {
+                u32 base = p == status + 0x10 ? 0xc00 : 0;
+                return bad_baseline == 2 * phase + 1 + (p == apb + 0x1078) ? base ^ 1 : base;
+            }
             u32 value = p == status + 0x10 ? 0x112233 + phase * 0x11111111 : phase;
             return settings_reads == settings_drift ? value ^ 1 : value;
         }
@@ -733,6 +785,10 @@ static u32 readl(void *p)
             if (p == apb + 0x3a0) return 0;
             if (p == apb + 0x3a4) return fault == RESET_BUSY ? 13 : soft;
             if (p == apb + 0x80) return fault == TYPE ? 3 : 4;
+            if (option_trial && settings_reads == 27 && !option_end) {
+                option_end = accesses;
+                pmu_end = pmu_checks;
+            }
             return nak || fault == NAK || (fault == RESET_DRIFT && pulse);
         }
         if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
@@ -1000,7 +1056,11 @@ static void joint_test(enum fault which, const char *sequence)
 static void input_test(enum shiba_wlan_action mode, enum fault which, const char *sequence)
 {
     const struct shiba_wlan_elbi elbi = {.soft_reset = 15, .device_type = 4};
-    cal_trial = mode == SHIBA_WLAN_CAL;
+    l2_trial = mode == SHIBA_WLAN_L2;
+    option_trial = l2_trial || mode == SHIBA_WLAN_EXIT;
+    option_value = l2_trial ? 0xc00 : 0;
+    option_writes = option_start = option_end = pmu_start = pmu_end = 0;
+    cal_trial = mode == SHIBA_WLAN_CAL || option_trial;
     pma_trial = cal_trial || mode == SHIBA_WLAN_DOWN;
     reset_trial = mode == SHIBA_WLAN_RESET || pma_trial;
     resets = programmed = down_writes = down_delays = settle = nak = nak_clears = state204 = 0;
@@ -1038,6 +1098,32 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         return;
     }
     assert(sets == 1 && clears && waited == 1);
+    if (option_trial) {
+        assert(!nak && nak_clears == 1 && input == 4 && source == 7 && !level && gate == 0x10140);
+        assert(down_writes == 10 && input_writes == 2 && !strcmp(order, sequence));
+        if (restored)
+            assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
+        if (bad_baseline || option_fault != NORMAL) {
+            assert(ret < 0 && !reports && errors);
+            if (bad_baseline) assert(!option_writes);
+            if (option_fault == DROP_SET || option_fault == FOREIGN_WORD) assert(option_writes == 1);
+            if (option_fault == PEER_CHANGED || option_fault == REVERT_DRIFT) assert(option_writes == 2);
+            if (option_fault == RETRY_REVERT || option_fault == STUCK_REVERT) assert(option_writes == 3);
+        } else {
+            assert(!ret && !errors && reports == (restored ? 5U : 8U));
+            assert(option_writes == 2 && settings_reads == 27 && option_end && pmu_end);
+            assert(!strcmp(info[0], "PMA settings c710=00000c00/00000c00/00000c00 "
+                                    "1078=00000000/00000000/00000000 pairs=3\n"));
+            assert(!strcmp(info[1], l2_trial ?
+                   "PMA cycle c710=00000f00/00000c00 1078=00000000/00000000 input=07 source=33\n" :
+                   "PMA cycle c710=00000c00/00000c00 1078=00000001/00000000 input=04 source=07\n"));
+            if (restored) assert(!strcmp(info[4], "PMA cal isolation=000000c0 analog=skipped\n"));
+        }
+        if (option_fault != STUCK_REVERT && option_fault != FOREIGN_WORD)
+            assert(option_value == (l2_trial ? 0xc00U : 0U));
+        joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = option_trial = false;
+        return;
+    }
     if (settings_drift) {
         assert(ret == -EAGAIN && !reports && errors);
         assert(settings_reads == settings_drift);
@@ -1439,6 +1525,23 @@ int main(void)
     }
     settings_drift = 0;
     printf("PMA settings checked three ordered pairs, six mismatches and both late cleanup paths.\n");
+    for (enum shiba_wlan_action m = SHIBA_WLAN_L2; m <= SHIBA_WLAN_EXIT; m++) {
+        input_test(m, INPUT_OK, "LGIABFDFRTCOSZ");
+        input_test(m, DOWN_PMU, "LGIABFDFRTCOS");
+        unsigned start = option_start, end = option_end, first = pmu_start, last = pmu_end;
+        assert(end - start == 32 && last - first == 17);
+        for (bad_baseline = 1; bad_baseline <= 7; bad_baseline++)
+            input_test(m, DOWN_PMU, "LGIABFDFRTCOS");
+        bad_baseline = 0;
+        for (option_fault = DROP_SET; option_fault <= REVERT_DRIFT; option_fault++)
+            input_test(m, DOWN_PMU, "LGIABFDFRTCOS");
+        option_fault = BAD_MMIO;
+        for (inject = start; inject <= end; inject++) input_test(m, DOWN_PMU, "LGIABFDFRTCOS");
+        option_fault = BAD_PMU;
+        for (inject = first; inject <= last; inject++) input_test(m, DOWN_PMU, "LGIABFDFRTCOS");
+        option_fault = NORMAL;
+    }
+    printf("PMA cycles checked both settings, both shutdown paths and all in-cycle MMIO and PMU faults.\n");
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
@@ -1489,6 +1592,9 @@ cal_end = skipped.replace("down", "cal")
 cal_cleanup = [isolated, calibrated, clocks, cal_end, perst]
 settings = "PMA settings c710=00112233/11223344/22334455 1078=00000000/00000001/00000002 pairs=3"
 measured = [isolated, settings, *cal_cleanup[1:]]
+baseline = "PMA settings c710=00000c00/00000c00/00000c00 1078=00000000/00000000/00000000 pairs=3"
+l2 = "PMA cycle c710=00000f00/00000c00 1078=00000000/00000000 input=07 source=33"
+dbi_exit = "PMA cycle c710=00000c00/00000c00 1078=00000001/00000000 input=04 source=07"
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
 valid = (power, locks, cleanup, cal_cleanup, measured, [isolated, settings, *locks[1:]],
@@ -1575,6 +1681,17 @@ invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
            [isolated, pll.replace("00000004", "00000000"), phy, perst],
            [isolated, pll.replace("00000007", "00000003"), phy, perst],
            [isolated, "channel 1 isolation restore unconfirmed"])
+for tail in (locks[1:], cal_cleanup[1:]):
+    valid += ([isolated, baseline, *tail],)
+    for change in (l2, dbi_exit):
+        valid += ([isolated, baseline, change, *tail],)
+        invalid += ([isolated, change, *tail], [isolated, baseline, change, *tail[:-1]],
+                    [isolated, settings, change, *tail], [isolated, change, baseline, *tail],
+                    [isolated, baseline, change, change, *tail], [isolated, baseline, l2, dbi_exit, *tail],
+                    [isolated, baseline, change, *cleanup[1:]])
+        for field in re.finditer(r"(?<=[=/])[0-9a-f]+", change):
+            bad = change[:field.start()] + "f" * len(field[0]) + change[field.end():]
+            invalid += ([isolated, baseline, bad, *tail],)
 for value in re.findall("[0-9a-f]{8}", settings):
     for bad in ("ffffffff", "0000000", ""):
         invalid += ([isolated, settings.replace(value, bad), *cal_cleanup[1:]],)

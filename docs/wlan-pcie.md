@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all eleven PHY test triggers in the test
+The image packer requires all thirteen PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -946,7 +946,7 @@ driver evidence. The initial NixOS setup probe only read the controls.
 
 The stock trace filter omitted `0xc710`. The public source identifies
 the operation, but the trace cannot establish the inherited value or
-whether the installed driver changed it. The NixOS calibration test
+whether the installed driver changed it. The basic NixOS calibration test
 [samples both settings](#settings-around-reset-and-calibration) without
 writing either register.
 
@@ -1135,12 +1135,12 @@ Plan a clean restart to the regular image immediately after collecting
 the result. Check [shutdown and recovery](#clock-and-isolation-recovery)
 on the handset before testing calibration.
 
-Both actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
+The four PMA actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
 Boot it afresh for each action and run the [read-only checks](#read-only-check)
 and [controller setup check](#inherited-controller-setup). Keep the
 radio disabled, PERST asserted and the controller unbound throughout
-the register sequence. Neither action starts link training or requests
-firmware. The actions share the same single attempt as the earlier
+the register sequence. All four leave link training disabled and
+skip firmware loading. They share the same single attempt as the earlier
 tests, including on failure.
 
 First test shutdown alone. This path leaves the PMA reset outputs,
@@ -1152,8 +1152,8 @@ ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
 ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
 ```
 
-Both actions begin with the [controller pulse](#controller-power-reset-under-perst)
-and require two matching reads of the four [power controls](#channel-1-phy-power-controls)
+Each action begins with the [controller pulse](#controller-power-reset-under-perst)
+and requires two matching reads of the four [power controls](#channel-1-phy-power-controls)
 and the internal PLL status. The driver restores the source to TCXO,
 closes the PHY input and selects the oscillator for the level clock
 before the ten channel 1 [power-down writes][powerdown-writes].
@@ -1167,7 +1167,7 @@ than the measured active word `0x01` triggers a second PMU read after
 the driver stops controller and PHY access. Cleanup restores isolation
 and releases PERST.
 
-Both actions permit a request clear at UDBG `0xc700` in this path.
+All four actions permit a request clear at UDBG `0xc700` in this path.
 Both PMU reads must have succeeded with exactly `0xc1`, the value
 [observed during stock probe](#stock-pmu-results). The source, PHY
 input, pending control, level clock and power-down sequence must all
@@ -1300,7 +1300,8 @@ The report checker rejects partial and mixed results.
 
 ### Settings around reset and calibration
 
-Only the calibration action maps both UDBG `0xc710` and ELBI `0x1078`.
+Only the three actions that calibrate the PHY map both UDBG
+`0xc710` and ELBI `0x1078`.
 The first word includes [external PLL gating in L2][l2-gating]. The
 second controls [DBI L1 exit][dbi-exit]. The diagnostic reads both
 from the existing mappings, with UDBG starting at `0xc700`.
@@ -1326,10 +1327,48 @@ is restored and both pins have been checked. The report tool also
 recognizes earlier images without this line. Require the line to
 use a run as evidence for either setting.
 
-The host model supplies distinct words at each point and rejects
-writes to either offset. It changes the second read of each of the
-six words in turn. Both late mismatches also run with the PMU moving
+For the basic calibration test, the host model supplies distinct
+words at each point and rejects writes to either offset. It changes
+the second read of each of the six words in turn. Both late
+mismatches also run with the PMU moving
 to `0xc1`, so the model checks that clock restoration still runs.
+
+### Changing one setting under reset
+
+Use the [calibration prerequisites](#channel-1-phy-shutdown-and-calibration)
+and a fresh temporary USB boot per row. Each file accepts a single
+`1` and shares the attempt with every other PHY action. Start with
+the first row. Proceed only after the isolated controller, clocks
+and pins match their pre-test readings.
+
+| File under `/sys/kernel/debug/` | Change and restore | PHY input | Source |
+| --- | --- | --- | --- |
+| `shiba-wlan-pma-l2` | UDBG `0xc710` bits 9 and 8 | `0x07` | PLL `0x33` |
+| `shiba-wlan-pma-exit` | ELBI `0x1078` bit 0 | `0x04` | TCXO `0x07` |
+
+Both tests require `0x0c00` and zero at all three paired checkpoints
+and again immediately before the cycle. The second test uses the
+existing NixOS shutdown sequence, which selects TCXO before closing
+the input. It leaves the L2 bits clear. Both tests keep PERST low,
+WL_REG_ON low and the external PLL running. They check the input,
+source, level clock, PLL request and lock, and pending control before
+the write, after the changed pair and after restoration.
+
+The driver checks both words twice after each change. Even if the
+first pair fails, the driver attempts restoration while the PHY is
+active. It writes the original value only when the live word still
+matches the target. A retry or an unexpected readback fails the
+trial. The error survives the normal shutdown and isolation cleanup.
+
+Require one `PMA cycle` line between the baseline `PMA settings`
+and the calibration report. Each register field lists the observed
+target followed by the restored value. Check the whole sequence with
+`tools/shiba-wlan-pcie.sh` and compare the dmesg and serial records.
+The host model checks both shutdown paths and injects a failure at
+each of the 33 MMIO reads and 18 PMU checks per cycle. It also tests
+unexpected baselines, changes to the other register, dropped writes,
+an unexpected target word, a stuck restore and a value that changes
+after the initial restore readback.
 
 ### NixOS shutdown results
 
@@ -1575,6 +1614,42 @@ slot flags and two readbacks of all 36 boot ranges per boot matched
 the baseline. Both returns had the original controller and clock
 reports and no temporary PHY triggers.
 
+### Register restoration on the Pixel 8
+
+Two fresh boots of the same temporary image ran [one change each](#changing-one-setting-under-reset).
+The baseline matched the previous three checkpoints on both boots.
+
+| Register | Before | Changed | Restored | Other register throughout |
+| --- | --- | --- | --- | --- |
+| UDBG `0xc710` | `0x0c00` | `0x0f00` | `0x0c00` | ELBI `0x1078` at zero |
+| ELBI `0x1078` | `0` | `1` | `0` | UDBG `0xc710` at `0x0c00` |
+
+The first boot kept the PHY input open on the external PLL. The
+second boot selected TCXO and closed the input before changing ELBI.
+These are the respective extra records in the seven-line reports.
+
+```text
+PMA cycle c710=00000f00/00000c00 1078=00000000/00000000 input=07 source=33
+PMA cycle c710=00000c00/00000c00 1078=00000001/00000000 input=04 source=07
+```
+
+Serial and dmesg agreed on every record. Each run had nine
+consecutive PERST output-low observations in 62 independent samples.
+The other 53 matched the input baseline and WL_REG_ON stayed low.
+After power-down the PMU read `0xc1`, so both runs skipped analog
+reads. The external clocks, isolation and pins returned to baseline.
+Eight follow-up checks per boot matched all 27 clock settings and
+five ELBI controls.
+
+Both trials and the return to the regular paired USB image passed
+automatic unlock, the 1 MiB USB echo and two readbacks of all 36
+boot ranges. The slot flags and encrypted header were unchanged.
+The regular image had no temporary PHY controls.
+
+These tests establish reversible register access under reset.
+They leave the interaction of the two settings, actual L2 clock
+gating and L1 exit behavior on a live PCIe link untested.
+
 ## Stock PMU observer
 
 Use the [stock clock observer](#stock-clock-observer) overlay with
@@ -1677,12 +1752,12 @@ written word. Check the inherited value before considering that write.
 
 ## Remaining work
 
-1. Verify that the [two measured settings](#settings-on-the-pixel-8)
-   can be changed and restored under PERST. Start with just bits 9
-   and 8 at UDBG `0xc710`. Require the measured baseline and confirm
-   restoration while the PHY is still accessible. Test ELBI `0x1078`
-   separately, respecting the [stock order][l2-gating] around closure
-   of the PHY input.
+1. Measure the inherited UDBG `0xc800` word under PERST while
+   PMU `0x3ec8` reads `0x01`. The [public register dump][gating-dump]
+   reads this word. Channel 1 writes it without first sampling it.
+   Start with paired reads only, keep PMU bit 10 clear and end the
+   sampling before analog power-down. The temporary driver maps
+   just `0xc700` through `0xc737` in UDBG.
 2. During [link setup][after-config] the driver then requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
@@ -1707,6 +1782,7 @@ written word. Check the inherited value before considering that write.
 
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
 [l2-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#714
+[gating-dump]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2798
 [dbi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#721
 [power-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3567
 [dbi-write]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3581
