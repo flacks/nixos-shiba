@@ -22,6 +22,7 @@ python3 -B tests/handheld-wlan-power.py "$kernel"
 python3 -B tests/wlan-reference/test-clock.py
 python3 -B tests/wlan-reference/test-power.py
 python3 -B tests/wlan-reference/test-isolation.py
+python3 -B tests/wlan-reference/test-shutdown.py
 sh -n tools/shiba-wlan-pcie.sh
 python3 -B tests/handheld-reconnect.py "$kernel"
 python3 -B tests/handheld-early-usb.py

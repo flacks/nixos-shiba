@@ -1925,6 +1925,102 @@ diagnostic against a simulated PMU. If a request for bypass returns
 either `0x4c0` or `0x4c1` returns `-EBUSY` before any PMU update.
 None of these tests requests a hardware change to bit 10.
 
+### Stock restart observer
+
+Use a fresh overlay and the [stock build checks](#stock-clock-observer)
+with Android common `514632557abd`. Leave the previous observers
+out of the build. Compile the reader separately. Including the
+device tree and I/O headers directly in `kernel/reboot.c` changed
+the symbol CRC for `devm_register_sys_off_handler` in a rejected
+build.
+
+```sh
+python3 -B tests/wlan-reference/test-shutdown.py
+overlay=$(mktemp -d)
+mkdir -p "$overlay/kernel"
+cp tests/wlan-reference/shutdown-observer.[ch] "$overlay/kernel/"
+cat "${ack:?}/kernel/Makefile" > "$overlay/kernel/Makefile"
+printf '\nobj-y += shutdown-observer.o\n' >> "$overlay/kernel/Makefile"
+python3 -B tests/wlan-reference/shutdown_overlay.py \
+  < "${ack:?}/kernel/reboot.c" > "$overlay/kernel/reboot.c"
+```
+
+The generator verifies the original file digest and inserts reads
+around the [reboot notification chain][reboot-chain] and the
+[last kernel shutdown steps][restart-path]. It keeps the existing
+restart order and accesses only the channel 1 PMU word. The late
+initcall checks the board, node, register offset and PMU mapping.
+Only a restart with the `bootloader` argument triggers the remaining
+four reads.
+
+| Marker | Checkpoint |
+| --- | --- |
+| `init` | Late initcall before the stock Wi-Fi power-on |
+| `enter` | Before the blocking reboot notifiers |
+| `notifiers` | After the notifiers and before device shutdown |
+| `devices` | After device shutdown and before restart preparation handlers |
+| `syscore` | After syscore shutdown, before the final reboot message |
+
+Keep the raw UART capture private. Run
+`python3 -B tests/wlan-reference/shutdown_trace.py < "$uart"`.
+The decoder requires a completed Wi-Fi power-on before `enter`
+and one power-off sequence between `enter` and `notifiers`. It
+also checks that the bootloader restart message follows `syscore`.
+The Wi-Fi messages mark driver requests and delays. They do not
+measure a supply voltage.
+
+For the first NixOS comparison, use the regular image and the
+installed system's pinned SSH key. Run the following before
+any PCIe tests.
+
+```sh
+ssh "$pixel" perl - < tools/shiba-wlan-pmu.pl
+```
+
+The reader requires the Shiba device tree and the expected PMU
+range list. It seeks to the last of ten single-register entries
+and reads one 15-byte line twice, one second apart. It rejects
+unexpected layouts, another register address, short reads and
+invalid values. The first result follows early boot and the
+start of SSH.
+
+### Pixel 8 restart results
+
+The temporary GrapheneOS kernel saw `0xc0` at its late initcall
+before the first Wi-Fi power-on. With Wi-Fi enabled, a clean
+restart to the bootloader produced four identical readings.
+
+| Checkpoint | PMU `0x3ec8` | Time since `enter` |
+| --- | --- | --- |
+| `enter` | `0x4c1` | 0 ms |
+| Wi-Fi power-off request | — | 617.6 ms |
+| End of the driver's power-off delay | — | 637.1 ms |
+| `notifiers` | `0x4c1` | 690.5 ms |
+| `devices` | `0x4c1` | 3,163.3 ms |
+| `syscore` | `0x4c1` | 3,167.0 ms |
+| Kernel restart message | — | 3,171.5 ms |
+
+Times use the kernel log timestamps. The last sample preceded
+the restart message by 4.4 ms. The previous warning about
+`dhdpcie_pm_suspend` and PCI state appeared again during normal
+operation before the restart.
+
+Fastboot loaded the regular NixOS image over USB. The host started
+the register check at 33.64 seconds of NixOS uptime on the first
+verified installed-system SSH connection. Both reads gave `0xc0`.
+The regular kernel had the PCIe snapshot enabled and no PHY test.
+Two more reads after the return checks also gave `0xc0`. Both
+captures of the 36 boot ranges matched. All 27 clocks, ELBI
+controls and pin readings matched the previous NixOS boot.
+
+Together with the [suspend results](#channel-1-isolation-on-the-pixel-8),
+this shows why a driver cannot rely on isolation, Wi-Fi power-off
+or device shutdown to clear bit 10. The last Android sample still
+had bits 10 and 0 set. Both were clear on the following NixOS boot.
+The final restart handler, firmware, bootloader and early NixOS
+boot all fall inside the unobserved interval. These observations
+do not establish a safe software clear or a reset default.
+
 ## Link setup constraints
 
 The public driver uses different paths to change two bits in PMU
@@ -2763,11 +2859,13 @@ endpoint stayed in reset with link training disabled.
    `0x12000` at `0x890` before releasing PERST. The
    [stock PMU trace](#stock-pmu-results) showed bit 10 set, and it
    [remained set across isolation](#channel-1-isolation-on-the-pixel-8).
-   The [regular NixOS boot](#return-to-nixos) saw bit 10 clear.
-   Sample the PMU at stock shutdown, after the Wi-Fi power-off
-   request and as close to restart as the console permits. Check
-   the first NixOS sample before any PHY test. Keep the existing
-   bit 0 write restriction while narrowing down when bit 10 clears.
+   The [restart trace](#pixel-8-restart-results) showed bit 10
+   still set after syscore shutdown and clear on return to NixOS.
+   Model a single channel 1 bit 10 set during link setup with
+   PERST held low. Check both the retained-bit shutdown path and
+   refusal of further tests until a verified restart. Exercise
+   failed writes and readback errors before considering a live
+   request. Leave the regular kernel's read-only policy intact.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -2784,6 +2882,8 @@ endpoint stayed in reset with link training disabled.
 
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
 [machine-trace]: https://android.googlesource.com/kernel/common/+/514632557abd/kernel/power/suspend.c#466
+[reboot-chain]: https://android.googlesource.com/kernel/common/+/514632557abd/kernel/reboot.c#86
+[restart-path]: https://android.googlesource.com/kernel/common/+/514632557abd/kernel/reboot.c#270
 [poweroff-isolation]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4106
 [isolation-default]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2262
 [suspend-isolation]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5823
