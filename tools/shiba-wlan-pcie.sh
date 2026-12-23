@@ -22,12 +22,15 @@ check_snapshot() {
                 s|^Level clock 00000015/00000014/00000000 source=00000007$|level|
                 /^PHY gate .*ffffffff/b
                 s|^PHY gate 032c=04/07/04 source=07 open=[0-9a-f]{8} restored=[0-9a-f]{8}$|gate|
+                s|^PHY reset gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000$|quiet|
                 s|^PHY gate 032c=04/07/04 source=07/03/33/03/07 open=[0-9a-f]{8} selected=[0-9a-f]{8} restored=[0-9a-f]{8}$|gate|
+                s|^ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=00000000$|reset|
                 s|^PHY input 032c=00000004/00000004/00000004/00000004$|closed|
                 /^PHY input .*ffffffff/b
                 s|^PHY input 032c=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8}$|input|
                 /^Level PLL .*status=ffffffff /b
                 /^Level PLL .*\/ffffffff\//b
+                s|^Level PLL gate=00010141 status=[0-9a-f]{7}[4567cdef] source=00000007 level=00000015/00000014/00000000 0a80=00000000/00000000/00000000/00000000$|unlocked|
                 s|^Level PLL gate=00010141 status=[0-9a-f]{7}[4567cdef] source=00000007 level=00000015/00000014/00000000 0a80=00000000/[0-9a-f]{8}/[0-9a-f]{8}/00000000$|joint|
                 /^PHY state .*=[f]{8}( |$)/b
                 s/^PHY state 000c=[0-9a-f]{8} 0204=[0-9a-f]{8} 0208=[0-9a-f]{8} 0580=[0-9a-f]{8}( 0a80=[0-9a-f]{8})?$/state/
@@ -40,6 +43,9 @@ check_snapshot() {
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
+        "$isolated/quiet/closed/unlocked/reset/idle/perst/"|\
+        "$isolated/gate/closed/unlocked/idle/perst/"|"$isolated/closed/unlocked/idle/perst/"|\
+        "$isolated/input/unlocked/idle/perst/"|"$isolated/unlocked/idle/perst/"|\
         "$isolated/gate/closed/joint/idle/perst/"|"$isolated/closed/joint/idle/perst/"|\
         "$isolated/input/joint/idle/perst/"|"$isolated/joint/idle/perst/"|\
         "$isolated/"|"$isolated/perst/"|"$isolated/level/idle/perst/"|\

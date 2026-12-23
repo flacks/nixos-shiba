@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all eight PHY test controls in the test
+The image packer requires all nine PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -894,8 +894,10 @@ before each pair of additional register reads. It requires link
 training disabled, link-down reset selection zero and soft reset
 `0x0f`. Both five-word samples must agree. The existing checks on
 controller ownership, active UFS, clocks and PHY isolation still
-apply. The normal ELBI reader and the one-shot controls make no
-additional reads. The packer checks for the new reader only in the
+apply. The [controller reset test](#controller-power-reset-under-perst)
+also checks these five words. The normal ELBI reader and the other
+one-shot controls still read only the three original controls.
+The packer checks for the additional reader only in the
 temporary PHY profile and rejects it in the regular image.
 
 | Channel 1 ELBI | Field | Inherited value | Stock initialization write |
@@ -925,7 +927,7 @@ The live device tree selects channel 1, one lane and
 de-emphasis properties are absent. The public [Zuma routine][pulse]
 and the signed `pcie-exynos-zuma-rc-cal` module in GrapheneOS A
 build `2026121001` agree on the following reset order. This is
-driver evidence. The NixOS probe left all these registers untouched.
+driver evidence. The initial NixOS setup probe only read the controls.
 
 1. After selecting the external clock, write device type `4`.
    Pulse ELBI `0x03a4` through `0x0f → 0x0d → 0x0f`, waiting
@@ -1040,20 +1042,86 @@ the final write of `0x00010140` to UDBG `0xc700`.
 Those three soft-reset reads were the only observed ELBI reads
 at the selected offsets. The driver issued no further PMA reset,
 device type or slave NAK writes during these shutdowns. The effect
-of the soft reset on those controls remains unknown. In particular,
-the trace provides no evidence that reading the PMA reset registers
+of the soft reset on those controls cannot be inferred from the stock
+trace. It provides no evidence that reading the PMA reset registers
 is safe. GrapheneOS returned to the regular NixOS USB image with
 unchanged slot flags, boot ranges and encrypted header digest.
 
 [power-reset]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4053
 [powerdown-writes]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#49
 
+## Controller power reset under PERST
+
+Use a fresh [PHY test boot](#one-channel-1-isolation-cycle). Run the
+[read-only checks](#read-only-check) and compare both
+[setup words](#inherited-controller-setup) before using the trigger.
+It shares one attempt per boot with the PERST and PHY tests.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-reset'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shiba-wlan-setup'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The action holds PERST low with WL_REG_ON a low input. It reserves
+the channel 1 ELBI window before changing isolation and repeats the
+[external source sequence](#gate-and-source-tests-under-reset).
+With the external PLL selected, it checks all five ELBI words twice,
+then rechecks both GPIOs, PHY access, the input gate and PLLs.
+The inherited device type already matches the stock write of `4`.
+
+The only ELBI writes are to `0x03a4`. The driver issues `0x0f`,
+`0x0d`, waits 10 µs, issues `0x0f` and waits another 10 µs.
+It skips reads during assertion, so the log distinguishes the
+commands from the release readback. A release readback of `0x0d`
+allows one more release write and fails the trial even if the retry
+succeeds. An unexpected value fails without another write.
+The driver checks the five words twice more after release, checks
+the clocks and reverses the source selection and gate sequence.
+Require both the `PHY reset gate` and `ELBI 03a4` lines, followed
+by confirmation of isolation and PERST restoration. After a failure,
+reboot and check the baseline before further tests.
+
+The host model covers 176 register read errors, 25 PMU errors and
+18 targeted cases including loss of lock, changed radio state, a
+dropped release write, stuck reset and a changed pending setting.
+
+### NixOS reset results
+
+Two fresh USB boots of the same image produced identical reports.
+UART matched the seven kernel records on each boot. The two lines
+specific to the reset test were
+
+```text
+PHY reset gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000
+ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=00000000
+```
+
+The external PLL reported lock (`0x00000a0d`). The internal PLL
+status stayed zero before and after the pulse. Device type was
+still `4` and the slave pending setting was still `0`. The pulse
+alone did not produce the `1` that stock explicitly writes later.
+These checks establish the state after release. They cannot show
+whether the controller latched `0x0d` or what happened inside the
+PMA. The test left the three PMA reset controls untouched.
+
+Pinctrl sampling caught PERST driven low in 7 and 8 consecutive
+samples respectively out of 62 per boot. WL_REG_ON stayed low.
+On both boots the five pins returned to their original states, and
+each of eight follow-up checks matched all 27 clock settings and
+five ELBI words. Both boots passed automatic unlock, the direct
+encrypted header check, two readbacks of all 36 boot ranges and
+a 1 MiB USB echo. Neither boot reported a kernel fault. The regular
+image returned with its original clock and ELBI reports, no PHY test
+controls, unchanged boot ranges and slot flags, and working USB SSH.
+
 ## Remaining work
 
-1. Model the controller power-reset pulse under PERST with the radio
-   disabled. Check that the clock source, input gate and five ELBI
-   controls can return to their original state before moving on to
-   PMA programming. Keep the later [PMU bit 10 and UDBG updates][after-config]
+1. Model the channel 1 PMA reset sequence and its cleanup paths
+   under PERST. Establish how to verify recovery without assuming
+   the three ELBI reset registers are readable. Keep the radio off
+   and the later [PMU bit 10 and UDBG updates][after-config]
    separate from calibration.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)

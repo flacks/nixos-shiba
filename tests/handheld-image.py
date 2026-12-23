@@ -118,7 +118,7 @@ with tempfile.TemporaryDirectory() as tmp:
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         if development:
             for name in ("setup_show", "phy_set", "pll_set", "state_set", "level_set",
-                         "joint_set", "input_set", "gate_set", "source_set"):
+                         "joint_set", "input_set", "gate_set", "source_set", "reset_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
                 if not phy:
@@ -126,7 +126,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
                 pack(dest, "Unexpected WLAN PHY test", kernel=altered)
             shutil.copyfile(kernel / "System.map", altered / "System.map")
-            for trigger in (b"shiba-wlan-setup\0", b"shiba-wlan-gate\0", b"shiba-wlan-source\0"):
+            for trigger in (b"shiba-wlan-setup\0", b"shiba-wlan-gate\0", b"shiba-wlan-source\0",
+                            b"shiba-wlan-reset\0"):
                 image = (kernel / "Image").read_bytes()
                 image = image.replace(trigger, b"X" * len(trigger)) if phy else image + trigger
                 (altered / "Image").write_bytes(image)

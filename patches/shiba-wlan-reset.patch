@@ -1,0 +1,282 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index bbe3d69a5fb2381bff4a66f5b5ac6e455323a0f1..8a0b491a23327ee73c993dc5c8734acdf96f39b2 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -62,6 +62,8 @@ config SHIBA_WLAN_PHY_TEST
+ 	  Both check restoration before stopping the upstream clocks.
+ 	  A separate read-only file samples the inherited controller type
+ 	  and slave pending-request setting with the PHY isolated.
++	  One more action pulses the controller power reset under PERST
++	  with the external PLL selected and checks the five ELBI controls.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index b9f2c0359f6f7d4dd18edd81c78839c692da2115..88e3159f72b9242cc9d3d9a73e62546827ea74c8 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -133,6 +133,7 @@ static const struct file_operations shiba_wlan_joint_fops;
+ static const struct file_operations shiba_wlan_input_fops;
+ static const struct file_operations shiba_wlan_gate_fops;
+ static const struct file_operations shiba_wlan_source_fops;
++static const struct file_operations shiba_wlan_reset_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -176,6 +177,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_gate_fops);
+ 		debugfs_create_file("shiba-wlan-source", 0200, NULL, NULL,
+ 				    &shiba_wlan_source_fops);
++		debugfs_create_file("shiba-wlan-reset", 0200, NULL, NULL,
++				    &shiba_wlan_reset_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -421,6 +424,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_INPUT,
+ 	SHIBA_WLAN_GATE,
+ 	SHIBA_WLAN_SOURCE,
++	SHIBA_WLAN_RESET,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -449,6 +453,7 @@ struct shiba_pll_sample {
+ };
+ 
+ struct shiba_phy_io {
++	void __iomem *elbi;
+ 	void __iomem *soc;
+ 	void __iomem *udbg;
+ 	void __iomem *phy;
+@@ -465,13 +470,15 @@ struct shiba_phy_pll_trace {
+ 	u32 *input;
+ 	u32 open;
+ 	u32 selected;
++	u32 released;
+ 	u32 restored;
+ 	bool gate_pending;
+ };
+ 
+ static bool shiba_gate_test(enum shiba_wlan_action action)
+ {
+-	return action == SHIBA_WLAN_GATE || action == SHIBA_WLAN_SOURCE;
++	return action == SHIBA_WLAN_GATE || action == SHIBA_WLAN_SOURCE ||
++	       action == SHIBA_WLAN_RESET;
+ }
+ 
+ struct shiba_phy_state {
+@@ -791,9 +798,74 @@ static bool shiba_gate_restore(const struct shiba_phy_io *regs, bool switched)
+ 	return shiba_gate_idle(regs);
+ }
+ 
++/* Check the five measured ELBI words with the external clock selected. */
++static int shiba_reset_check(const struct shiba_phy_io *regs)
++{
++	struct shiba_wlan_elbi s;
++	int i, ret;
++
++	for (i = 0; i < 2; i++) {
++		ret = shiba_phy_active(regs);
++		if (ret)
++			return ret;
++		ret = shiba_wlan_elbi_read(regs->elbi, &s, true);
++		if (ret)
++			return ret;
++		if (s.device_type != 4 || s.slv_pend_sel_nak)
++			return -EBUSY;
++	}
++	return 0;
++}
++
++static int shiba_controller_reset(const struct shiba_phy_io *regs,
++				  const struct shiba_pll_sample *selected,
++				  struct shiba_phy_pll_trace *trace)
++{
++	u32 gate, released;
++	int ret;
++
++	if (trace->open || trace->selected)
++		return -EBUSY;
++	ret = shiba_reset_check(regs);
++	if (ret)
++		return ret;
++	ret = shiba_phy_pll_pair(regs, selected, &trace->selected, &gate);
++	if (ret)
++		return ret;
++	if (gate != SHIBA_INPUT_OPEN || trace->selected)
++		return -EBUSY;
++
++	/* Zuma channel 1 power reset. Do not read ELBI during assertion. */
++	writel(0x0f, regs->elbi + SHIBA_SOFT_RESET);
++	writel(0x0d, regs->elbi + SHIBA_SOFT_RESET);
++	udelay(10);
++	writel(0x0f, regs->elbi + SHIBA_SOFT_RESET);
++	udelay(10);
++	released = readl(regs->elbi + SHIBA_SOFT_RESET);
++	if (released == 0x0d) {
++		/* Only retry release, and still fail the trial. */
++		writel(0x0f, regs->elbi + SHIBA_SOFT_RESET);
++		udelay(10);
++		released = readl(regs->elbi + SHIBA_SOFT_RESET);
++		if (released == 0x0f)
++			return -EAGAIN;
++	}
++	if (released != 0x0f) {
++		pr_err("controller reset release unconfirmed: %08x\n", released);
++		return -EIO;
++	}
++	ret = shiba_reset_check(regs);
++	if (ret)
++		return ret;
++	ret = shiba_phy_pll_pair(regs, selected, &trace->released, &gate);
++	if (ret)
++		return ret;
++	return gate == SHIBA_INPUT_OPEN && !trace->released ? 0 : -EIO;
++}
++
+ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 			    const struct shiba_pll_sample *running,
+-			    struct shiba_phy_pll_trace *trace, bool select)
++			    struct shiba_phy_pll_trace *trace, enum shiba_wlan_action action)
+ {
+ 	struct shiba_pll_sample check = *running;
+ 	bool switched = false;
+@@ -806,7 +878,7 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 	ret = shiba_phy_pll_pair(regs, running, &trace->open, &gate);
+ 	if (!ret && gate != SHIBA_INPUT_OPEN)
+ 		ret = -EIO;
+-	if (!ret && select) {
++	if (!ret && action != SHIBA_WLAN_GATE) {
+ 		switched = true;
+ 		writel(SHIBA_SOURCE_MID, regs->soc + 4);
+ 		if (readl(regs->soc + 4) != SHIBA_SOURCE_MID) {
+@@ -820,6 +892,9 @@ static int shiba_gate_cycle(const struct shiba_phy_io *regs,
+ 		}
+ 	}
+ 
++	if (!ret && action == SHIBA_WLAN_RESET)
++		ret = shiba_controller_reset(regs, &check, trace);
++
+ 	if (!shiba_gate_restore(regs, switched)) {
+ 		if (!shiba_gate_restore(regs, switched))
+ 			goto unconfirmed;
+@@ -873,7 +948,7 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 	if (!ret && gate && (trace->locked || trace->input[1] != SHIBA_INPUT_CLOSED))
+ 		ret = -EBUSY;
+ 	if (!ret && gate) {
+-		ret = shiba_gate_cycle(regs, running, trace, action == SHIBA_WLAN_SOURCE);
++		ret = shiba_gate_cycle(regs, running, trace, action);
+ 		if (trace->gate_pending)
+ 			return ret;
+ 		cycled = true;
+@@ -920,6 +995,8 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 				 trace->input ? &trace->input[3] : NULL);
+ 	if (!ret && trace->after != trace->before)
+ 		return -EAGAIN;
++	if (!ret && action == SHIBA_WLAN_RESET && (trace->restored || trace->osc))
++		return -EAGAIN;
+ 	if (!ret && gate && trace->input[3] != SHIBA_INPUT_CLOSED)
+ 		return -EIO;
+ 	return ret;
+@@ -1049,8 +1126,9 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 	if (!ret && action == SHIBA_WLAN_GATE)
+ 		pr_info("PHY gate 032c=04/07/04 source=07 open=%08x restored=%08x\n",
+ 			trace.open, trace.restored);
+-	if (!ret && action == SHIBA_WLAN_SOURCE)
+-		pr_info("PHY gate 032c=04/07/04 source=07/03/33/03/07 open=%08x selected=%08x restored=%08x\n",
++	if (!ret && (action == SHIBA_WLAN_SOURCE || action == SHIBA_WLAN_RESET))
++		pr_info("PHY %sgate 032c=04/07/04 source=07/03/33/03/07 open=%08x selected=%08x restored=%08x\n",
++			action == SHIBA_WLAN_RESET ? "reset " : "",
+ 			trace.open, trace.selected, trace.restored);
+ 	if (!ret && input)
+ 		pr_info("PHY input 032c=%08x/%08x/%08x/%08x\n",
+@@ -1059,6 +1137,9 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 		pr_info("Level PLL gate=%08x status=%08x source=%08x level=%08x/%08x/%08x 0a80=%08x/%08x/%08x/%08x\n",
+ 			running.control, running.status, running.source, levels[0], levels[1],
+ 			levels[2], trace.before, trace.locked, trace.osc, trace.after);
++	if (!ret && action == SHIBA_WLAN_RESET)
++		pr_info("ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=%08x\n",
++			trace.released);
+ 	if (!ret && test_pll)
+ 		pr_info("PLL locked, gate=%08x status=%08x level=%08x source=%08x, gate restored, 0a80=%08x/%08x/%08x\n",
+ 			running.control, running.status, running.level, running.source,
+@@ -1079,12 +1160,12 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	struct platform_device *pdev = to_platform_device(port);
+ 	struct shiba_wlan_clocks clocks;
+ 	struct shiba_wlan_elbi elbi;
+-	struct resource *soc, *udbg, *phy = NULL;
++	struct resource *soc, *udbg, *phy = NULL, *ctrl = NULL;
+ 	struct shiba_phy_io regs = { .perst = perst, .enable = enable };
+ 	int ret;
+ 
+ 	/* Recheck the controller after the PERST settling interval. */
+-	ret = shiba_wlan_clock_pair(port, &clocks, &elbi, false);
++	ret = shiba_wlan_clock_pair(port, &clocks, &elbi, action == SHIBA_WLAN_RESET);
+ 	if (ret) {
+ 		pr_err("PHY controller recheck failed: %d\n", ret);
+ 		return ret;
+@@ -1107,6 +1188,14 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			return -ENODEV;
+ 	}
+ 
++	if (action == SHIBA_WLAN_RESET) {
++		if (elbi.device_type != 4 || elbi.slv_pend_sel_nak)
++			return -EBUSY;
++		ctrl = platform_get_resource_byname(pdev, IORESOURCE_MEM, "elbi");
++		if (!ctrl || ctrl->start != 0x13120000 || resource_size(ctrl) != 0x2000)
++			return -ENODEV;
++	}
++
+ 	/* Reserve all requested windows before opening the isolation switch. */
+ 	if (!request_mem_region(soc->start, resource_size(soc), "shiba-wlan-phy"))
+ 		return -EBUSY;
+@@ -1115,10 +1204,12 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 		goto release_soc;
+ 	if (phy && !request_mem_region(phy->start, resource_size(phy), "shiba-wlan-phy"))
+ 		goto release_udbg;
++	if (ctrl && !request_mem_region(ctrl->start, resource_size(ctrl), "shiba-wlan-phy"))
++		goto release_phy;
+ 	ret = -ENOMEM;
+ 	regs.soc = ioremap(soc->start + 0x4000, 8);
+ 	if (!regs.soc)
+-		goto release_phy;
++		goto release_ctrl;
+ 	regs.udbg = ioremap(udbg->start + 0xc700, 0x38);
+ 	if (!regs.udbg)
+ 		goto unmap_soc;
+@@ -1127,13 +1218,24 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 		if (!regs.phy)
+ 			goto unmap_udbg;
+ 	}
++	if (ctrl) {
++		regs.elbi = ioremap(ctrl->start, SHIBA_SLV_PEND_SEL_NAK + sizeof(u32));
++		if (!regs.elbi)
++			goto unmap_phy;
++	}
+ 	ret = shiba_phy_observe(&regs, action);
++	if (regs.elbi)
++		iounmap(regs.elbi);
++unmap_phy:
+ 	if (regs.phy)
+ 		iounmap(regs.phy);
+ unmap_udbg:
+ 	iounmap(regs.udbg);
+ unmap_soc:
+ 	iounmap(regs.soc);
++release_ctrl:
++	if (ctrl)
++		release_mem_region(ctrl->start, resource_size(ctrl));
+ release_phy:
+ 	if (phy)
+ 		release_mem_region(phy->start, resource_size(phy));
+@@ -1377,4 +1479,10 @@ static int shiba_wlan_source_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_SOURCE, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_source_fops, NULL, shiba_wlan_source_set, "%llu\n");
++
++static int shiba_wlan_reset_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_RESET, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_reset_fops, NULL, shiba_wlan_reset_set, "%llu\n");
+ #endif

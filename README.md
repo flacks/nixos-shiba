@@ -82,6 +82,10 @@ to `1` between reset assertion and PHY programming.
 Three [stock reset cycles](docs/wlan-pcie.md#stock-reset-and-shutdown-results)
 matched all 83 calibration offsets in order. Shutdown pulsed the
 controller power reset before the PHY power-down writes.
+NixOS issued the [controller reset sequence](docs/wlan-pcie.md#controller-power-reset-under-perst)
+on two USB boots with the radio off. Both read back `0x0f` after
+release. All five controller settings and 27 clock settings matched
+their starting values on all 16 follow-up checks.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 
