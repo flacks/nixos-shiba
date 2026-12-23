@@ -1240,6 +1240,49 @@ Each return boot matched the original pin, clock and controller
 readings. Those readings cannot verify the state of the external PLL
 before the restart.
 
+## Stock PMU observer
+
+Use the [stock clock observer](#stock-clock-observer) overlay with
+only this additional Makefile line.
+
+```sh
+printf 'CFLAGS_clock-observer.o += -DSHIBA_PMU_TRACE\n' >> "$overlay/lib/Makefile"
+```
+
+The observer checks the Shiba root and the PMU phandle of
+`/pcie@13120000`. All four device trees in the matching vendor kernel
+boot image use `samsung,gs101-pmu` for the PMU at `0x15460000`.
+NixOS [changes that compatible](https://git.4ray.co/jean/linux-shiba/src/commit/eb26ddbf8a6f45f3ad11b70576d586e273f1f072/drivers/soc/samsung/shiba-usb-handoff.c#L433)
+to `google,zuma-pmu` during handoff. The first Android trial checked
+for the NixOS name and reported only three mappings. The corrected
+image passed the build, module and host checks. A stock reading
+still requires a hardware capture. Require both
+`shiba-clk armed` and `shiba-clk pmu 3ec8` before interpreting a trace.
+
+The observer maps only the 32-bit PMU word at `0x15463ec8`. It reads
+that word after selected accesses by the stock driver. It performs no
+writes and does not read the PCIe windows itself. A PMU sample describes
+the instant of the callback. It cannot tell when a status bit first
+changed or confirm that a posted write reached the analog block.
+
+Each numbered record gives the operation, register offset, driver
+value, PMU word and a reserved zero. The callbacks keep SOC clock
+accesses at `0x4000` and `0x4004`, UDBG accesses at `0xc700` and
+`0xc800`, PHY input at `0x032c` and the four masked lock and calibration
+polls. The PHY read at `0x0204` and write at `0x000c` carry zero in
+the driver value field to mark the operation without recording the
+data. Consecutive identical polls share one record. The PMU mapping
+is released after unregistering and synchronizing the tracepoints.
+
+Run the [PMU checker](../tests/wlan-reference/pmu_trace.py) on a
+complete private capture. It checks register order and values, allows
+variable lock polling, and prints the PMU readings without echoing
+unrelated serial data.
+
+```sh
+python3 -B tests/wlan-reference/pmu_trace.py < "$private_serial_log"
+```
+
 ## Remaining work
 
 1. Check the PMU word on stock channel 1 shutdown at the [external

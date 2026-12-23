@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import pmu_trace
 import reset_trace
 
 code = Path(__file__).with_name("clock-observer.c").read_text()
@@ -155,6 +156,134 @@ static int subscriptions, pending, fail_read;
     assert(subscriptions == 2 && !pending && delay == HZ); pending++; \
 } while (0)
 """
+pmu_model = r"""
+#include <errno.h>
+struct device_node { int refs; };
+static struct device_node port_node, pmu_node;
+static unsigned fault, mapped, syncs;
+static u32 status;
+static bool of_machine_is_compatible(const char *s)
+{
+    assert(!strcmp(s, "google,ZUMA SHIBA"));
+    return fault != 1;
+}
+static struct device_node *of_find_node_by_path(const char *s)
+{
+    assert(!strcmp(s, "/pcie@13120000"));
+    if (fault == 2) return NULL;
+    port_node.refs++;
+    return &port_node;
+}
+static struct device_node *of_parse_phandle(struct device_node *p, const char *s, int i)
+{
+    assert(p == &port_node && !i && !strcmp(s, "samsung,syscon-phandle"));
+    if (fault == 3) return NULL;
+    pmu_node.refs++;
+    return &pmu_node;
+}
+static bool of_device_is_compatible(struct device_node *p, const char *s)
+{
+    assert(p == &pmu_node && !strcmp(s, "samsung,gs101-pmu"));
+    return fault != 4;
+}
+static void of_node_put(struct device_node *p)
+{
+    if (p) assert(--p->refs == 0);
+}
+static int of_property_read_u32(struct device_node *p, const char *s, u32 *v)
+{
+    assert(p == &port_node && !strcmp(s, "pmu-offset"));
+    *v = fault == 5 ? 0x3ecc : 0x3ec8;
+    return fault == 6;
+}
+static int of_address_to_resource(struct device_node *p, int i, struct resource *r)
+{
+    assert(p == &pmu_node && !i);
+    *r = (struct resource){fault == 7 ? 0 : 0x15460000, fault == 8 ? 4 : 0x10000};
+    return fault == 9;
+}
+static void *ioremap(u32 address, unsigned size)
+{
+    assert(!mapped && address == 0x15463ec8 && size == 4);
+    if (fault == 10) return NULL;
+    mapped++;
+    return &status;
+}
+static u32 readl(void *p)
+{
+    assert(mapped && p == &status && shiba_lock);
+    reads++;
+    return status;
+}
+static void tracepoint_synchronize_unregister(void)
+{
+    assert(!subscriptions && mapped && !syncs);
+    syncs++;
+}
+static void iounmap(void *p)
+{
+    assert(syncs && p == &status && mapped);
+    mapped = syncs = 0;
+}
+"""
+pmu_cases = r"""
+int main(void)
+{
+    for (fault = 1; fault <= 10; fault++) {
+        assert(shiba_clock_init() && !mapped && !shiba_pmu && !pending && !subscriptions);
+        assert(!port_node.refs && !pmu_node.refs && !reads);
+    }
+    fault = 0;
+    fail_read = 1;
+    assert(shiba_clock_init() && !mapped && !shiba_pmu && !pending && !subscriptions);
+    fail_read = 0;
+    assert(!shiba_clock_init() && mapped && subscriptions == 2 && pending);
+    struct resource s = {0x13130000, sizeof(soc)}, p = {0x13160000, sizeof(phy)};
+    struct resource d = {0x13150000, sizeof(dbg)};
+    struct device port = {"13120000.pcie"}, other = {"12100000.pcie"};
+    shiba_map(&other, &d, dbg);
+    shiba_read(NULL, 0, 0, 0, 32, dbg + 0xc700);
+    shiba_map(&port, &d, dbg);
+    shiba_map(&port, &s, soc);
+    shiba_map(&port, &p, phy);
+    shiba_write(NULL, 0, 0, 0, 32, soc + 0x4000);
+    shiba_write(&port, 0, 0, 0, 32, dbg + 0xc704);
+    shiba_read(NULL, 0, 0, 0, 16, dbg + 0xc700);
+    shiba_write(&port, 0, 0, 0x5a, 32, phy + 0x204);
+    assert(!shiba_count && !reads);
+    status = 0x401;
+    level = 0x15;
+    shiba_read(NULL, 0, 0, level, 32, soc + 0x4000);
+    shiba_write(&port, 0, 0, 0x14, 32, soc + 0x4000);
+    shiba_read(NULL, 0, 0, 0x5a, 32, phy + 0x204);
+    status = 0x4c1;
+    shiba_write(&port, 0, 0, 0x5a, 32, phy + 0xc);
+    shiba_read(NULL, 0, 0, 0x10141, 32, dbg + 0xc700);
+    shiba_write(&port, 0, 0, 0x10140, 32, dbg + 0xc700);
+    assert(shiba_count == 6 && reads == 6);
+    for (unsigned i = 0; i < 6; i++) {
+        struct shiba_event e = shiba_events[i];
+        assert(e.op == (i % 2 ? 'W' : 'R') && !e.source);
+        assert(e.pmu == (i < 3 ? 0x401U : 0x4c1U));
+        if (i == 2 || i == 3) assert(!e.value);
+    }
+    for (unsigned i = 0; i < 1000; i++)
+        shiba_read(NULL, 0, 0, 0x104, 32, dbg + 0xc734);
+    assert(shiba_count == 7 && reads == 7 && shiba_events[6].value == 4);
+    shiba_unmap(dbg);
+    shiba_read(NULL, 0, 0, 0, 32, dbg + 0xc700);
+    assert(shiba_count == 7 && reads == 7);
+    for (unsigned i = 0; i < 200; i++)
+        shiba_read(NULL, 0, 0, source, 32, soc + 0x4004);
+    assert(shiba_count == 128 && reads == 128 && shiba_full && !shiba_lock);
+    for (unsigned i = 0; i < 4; i++) {
+        assert(pending && mapped);
+        pending = 0;
+        shiba_report(&shiba_work);
+    }
+    assert(!mapped && !shiba_pmu && !subscriptions && !pending && !port_node.refs && !pmu_node.refs);
+}
+"""
 passive = r"""
 int main(void)
 {
@@ -249,6 +378,16 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([exe], check=True)
     report = code[code.index("static void shiba_report"):]
     subprocess.run(["cc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+                    "-DSHIBA_PMU_TRACE", "-O2", "-x", "c", "-", "-o", exe],
+                   input=model + callbacks + worker + pmu_model + report + pmu_cases,
+                   text=True, check=True)
+    power = subprocess.check_output([exe], text=True).splitlines()
+    assert power[:2] == ["shiba-clk armed", "shiba-clk pmu 3ec8"]
+    assert power[6:8] == ["shiba-clk 004 R c700 00010141 000004c1 00000000",
+                           "shiba-clk 005 W c700 00010140 000004c1 00000000"]
+    assert power[-1] == "shiba-clk stopped count=128"
+    print("PMU observer passed DT, lifetime, PMU-only reads and bounded reporting.")
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
                     "-DSHIBA_ELBI_TRACE", "-O2", "-x", "c", "-", "-o", exe],
                    input=model + callbacks + worker + report + passive, text=True, check=True)
     lines = subprocess.check_output([exe], text=True).splitlines()
@@ -307,3 +446,44 @@ def check_trace():
 
 check_trace()
 print("Passive trace checker passed three cycles, a partial tail and 11 rejected mutations.")
+
+
+def check_pmu():
+    words = pmu_trace.PROBE.split()
+    for n in range(5):
+        source = "R4004=33 W4004=33 R4004=33 W4004=33" if n else "R4004=7 W4004=3 R4004=3 W4004=33"
+        for phase in (pmu_trace.START, source, pmu_trace.LOCK, pmu_trace.DOWN):
+            words.extend(word.rstrip("?") for word in phase.split() if n % 2 or not word.endswith("?"))
+    rows = ["armed", "pmu 3ec8", "mapped 2", "mapped 0", "mapped 1"]
+    for number, word in enumerate(words[:128]):
+        address, value = word.split("=")
+        rows.append(f"{number:03d} {address[0]} {address[1:]} {int(value, 16):08x} {number:08x} 00000000")
+    rows.append("stopped count=128")
+
+    def decode(lines):
+        return pmu_trace.read_events(b"prefix shiba-clk " + line.encode() + b"\r\n" for line in lines)
+
+    events = decode(rows)
+    cycles, end = pmu_trace.compare(events)
+    assert len(cycles) >= 3 and cycles[-1][1] == end < 128
+    assert [status for _, _, status in events] == list(range(128))
+    for start, stop in cycles:
+        assert events[start][:2] == ("W4000", 0x15)
+        assert events[stop - 2][:2] == ("Rc700", 0x10141)
+        assert events[stop - 1][:2] == ("Wc700", 0x10140)
+    for i, bad in [(1, "passive ELBI"), (3, "mapped 1"), (5, rows[5].replace("000 R", "001 R")),
+                   (6, rows[6].replace("00000001", "ffffffff")),
+                   (7, rows[7][:-1] + "1"), (10, rows[10].replace("R c700", "W c700")),
+                   (end + 4, rows[end + 4].replace("00010140", "00010141")),
+                   (-2, rows[-2].replace(rows[-2][6:10], "ffff")), (-1, "stopped count=127")]:
+        changed = rows.copy()
+        changed[i] = bad
+        try:
+            pmu_trace.compare(decode(changed))
+        except ValueError:
+            continue
+        raise AssertionError(f"Accepted invalid record {i}")
+
+
+check_pmu()
+print("PMU capture checker passed variable polls, trailing events and nine rejected mutations.")
