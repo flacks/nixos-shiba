@@ -254,8 +254,8 @@ update of bit 0 through the Zuma PMU regmap. Full PMU writes remain
 disabled. The neighboring channel and the HSI2 registers shared with
 UFS are outside the test.
 
-Run the read-only checks above first. The PERST, PHY, PLL, PHY state,
-level clock and combined clock commands share one attempt per boot.
+Run the read-only checks above first. All commands that assert PERST,
+including PHY shutdown and calibration, share one attempt per boot.
 To check isolation on the temporary image, use the following command.
 It holds PERST low and briefly removes PHY isolation.
 
@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all nine PHY test triggers in the test
+The image packer requires all eleven PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -895,8 +895,9 @@ training disabled, link-down reset selection zero and soft reset
 `0x0f`. Both five-word samples must agree. The existing checks on
 controller ownership, active UFS, clocks and PHY isolation still
 apply. The [controller reset test](#controller-power-reset-under-perst)
-also checks these five words. The normal ELBI reader and the other
-one-shot controls still read only the three original controls.
+and [PMA tests](#channel-1-phy-shutdown-and-calibration) also check
+these five words. The normal ELBI reader and the other one-shot
+controls still read only the three original controls.
 The packer checks for the additional reader only in the
 temporary PHY profile and rejects it in the regular image.
 
@@ -1116,25 +1117,162 @@ a 1 MiB USB echo. Neither boot reported a kernel fault. The regular
 image returned with its original clock and ELBI reports, no PHY test
 controls, unchanged boot ranges and slot flags, and working USB SSH.
 
+## Channel 1 PHY shutdown and calibration
+
+**The shutdown diagnostic currently stops with the external PLL still
+requested.** See [the observed PMU transition](#nixos-shutdown-results).
+Plan a clean restart to the regular image immediately after collecting
+the result. Keep calibration in the host model until shutdown passes.
+
+Both actions use the [temporary PHY image](#one-channel-1-isolation-cycle).
+Boot it afresh for each action and run the [read-only checks](#read-only-check)
+and [controller setup check](#inherited-controller-setup). Keep the
+radio disabled, PERST asserted and the controller unbound throughout
+the register sequence. Neither action starts link training or requests
+firmware. The actions share the same single attempt as the earlier
+tests, including on failure.
+
+First test shutdown alone. This path leaves the PMA reset outputs,
+calibration table and PCS window untouched.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pma-down'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+Both actions begin with the [controller pulse](#controller-power-reset-under-perst)
+and require two matching reads of the four [power controls](#channel-1-phy-power-controls)
+and the internal PLL status. The driver restores the source to TCXO,
+closes the PHY input and selects the oscillator for the level clock
+before the ten channel 1 [power-down writes][powerdown-writes].
+The controller has never enabled link training, so this test omits
+the stock link teardown.
+
+After the final write, the driver waits 50–100 µs and checks PMU
+`0x3ec8` before accessing the PHY again. A read error or a value other
+than the measured active word `0x01` triggers a second PMU read after
+1–1.5 ms. Two failures stop further controller and PHY access. The
+driver leaves the external PLL alone, restores isolation and releases
+PERST. A successful trial requires the power controls, input and source
+to match the expected shutdown values, the external PLL to stop and the
+level word, isolation and pins to return to their original settings.
+Reboot before the next trial.
+
+The separate `shiba-wlan-pma-cal` action is untested on the Pixel.
+It also checks the Broadcom device type, the absence of both
+de-emphasis properties and the exact PCS window. It uses the
+[public Zuma sequence][pulse] for the single lane. The three ELBI
+reset outputs are write-only in this test. Between assertion and
+release it sets the slave pending control, issues 72 fixed PHY writes,
+sets bit 0 at PHY `0x1350` and issues ten PCS writes. The table
+contains controller settings from the GPL driver. No firmware or
+individual handset calibration data is needed.
+
+Each poll has a 100 ms limit. The checks cover PLL lock, clock and
+data recovery, offset calibration and a second PLL lock observation.
+A timeout fails the action and still attempts shutdown. If the driver
+cannot verify the source and input on either attempt it skips analog
+and external PLL shutdown. It attempts to restore the pending control
+to zero on both paths. A cleanup retry fails the trial even if it
+recovers the setting. Confirm the full ordered report and
+compare the isolated clocks, five ELBI words and five pins with the
+pre-test readings. These checks cannot prove the reset writes latched
+individually or establish a PCIe link.
+
+The host model compares the programmed offsets with the
+[stock trace](#stock-reset-and-shutdown-results) and checks the fixed
+values against a digest derived from the public driver. Shutdown
+passed 210 simulated register read errors and 34 PMU errors.
+Calibration passed 221 and 39 respectively. Targeted cases cover
+missing resources, stalled status bits, loss of PLL lock, dropped
+writes to the pending control, an input change after power-down and
+loss of access after shutdown. The last case forbids further MMIO.
+
+### NixOS shutdown results
+
+The first USB trial closed the input with the external source selected
+and deferred restoring TCXO until after analog power-down. Shutdown
+returned `-EIO`. The driver could not confirm the source and input
+were both back at their initial settings and skipped external PLL
+shutdown. The log did not identify the mismatching register. Isolation
+and the pins recovered. The regular image booted with all 27 clock
+settings and five controller settings unchanged. No calibration ran
+on this build.
+
+The second USB trial reused the [reset trial](#nixos-reset-results)
+clock order. It verified TCXO and the closed input before analog
+power-down and performed no source or input writes afterward. The
+controller recheck failed. The subsequent input check included a
+PMU access check, so that failure alone could not establish that
+the input register changed. The driver again restored isolation
+and the pins and skipped external PLL shutdown.
+
+The third trial checked the PMU directly after the power-down writes.
+UART and the kernel log agreed on the following readings.
+
+| Point | PMU `0x3ec8` |
+| --- | --- |
+| Before bypass | `0x000000c0` |
+| After setting bit 0 | `0x00000001` |
+| After analog power-down | `0x000000c1` |
+| After another 1–1.5 ms wait | `0x000000c1` |
+| After clearing bit 0 | `0x000000c0` |
+
+Both shutdown reads succeeded. Bits 7 and 6 had changed while bit 0
+remained set. Linux wrote only bit 0 of this PMU word. The meaning of
+the other two bits is still unknown. The diagnostic returned
+`-EHOSTDOWN` (`-112`) because both samples differed from `0x01`.
+It issued no subsequent PHY, PCS, ELBI, SOC or UDBG accesses during
+the action. The earlier two builds did not record this PMU value,
+so their cause remains unconfirmed. The `pmu=000000c0/00000001`
+pair on the general error line describes entry and initial bypass.
+The separate `PMA shutdown PMU` line supplies the two later samples.
+
+PERST was output-low in 6, 5 and 6 of 62 samples on the three boots.
+The remaining samples matched the input baseline. WL_REG_ON stayed
+low. None of these tests requested a radio start, calibration, PCIe
+link training or firmware. Each test was followed by a clean restart
+into the regular development image. All six boots unlocked the
+installed root automatically, matched the same 36 boot ranges,
+slot flags and encrypted header digest, and passed a 1 MiB USB echo.
+Each return boot matched the original pin, clock and controller
+readings. Those readings cannot verify the state of the external PLL
+before the restart.
+
 ## Remaining work
 
-1. Model the channel 1 PMA reset sequence and its cleanup paths
-   under PERST. Establish how to verify recovery without assuming
-   the three ELBI reset registers are readable. Keep the radio off
-   and the later [PMU bit 10 and UDBG updates][after-config]
-   separate from calibration.
+1. Check the PMU word on stock channel 1 shutdown at the [external
+   PLL gate access][powerdown-writes]. Determine whether the UDBG
+   and SOC windows can be used independently of the analog block.
+   Keep the full active-word check for PHY accesses. Verify external
+   PLL shutdown, level restoration and isolation before trying
+   calibration with the endpoint still in reset.
+2. Establish the inherited settings for the next part of
+   [link setup][after-config] while keeping PERST low. After calibration
+   the stock driver writes `1` to [ELBI `0x1078`][dbi-exit] to disable
+   DBI L1 exit. It then requests bit 10 of PMU `0x3ec8` and writes
+   `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from
+   the isolation control at bit 0. The stock driver closes the PHY
+   input again and requests a local [DBI write][dbi-write] of
+   `0x12000` at `0x890` before releasing PERST. The offset trace
+   did not verify the PMU or DBI changes. Establish how to restore
+   each change before attempting it.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Bring up the channel 1 PHY, endpoint power and reset sequence.
+3. Establish the endpoint power and reset sequence.
    Check link training and read the PCI ID before attempting DMA or
    loading firmware. Verify interrupt routing and HSI2 DMA constraints
    independently.
-3. Resolve radio support. The current kernel's
+4. Resolve radio support. The current kernel's
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
+[dbi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3614
+[power-gating]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2798
+[dbi-write]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1595

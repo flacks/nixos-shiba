@@ -86,6 +86,11 @@ NixOS issued the [controller reset sequence](docs/wlan-pcie.md#controller-power-
 on two USB boots with the radio off. Both read back `0x0f` after
 release. All five controller settings and 27 clock settings matched
 their starting values on all 16 follow-up checks.
+The [shutdown diagnostic](docs/wlan-pcie.md#nixos-shutdown-results)
+then found a second PMU state. After the ten PHY power-down writes,
+PMU `0x3ec8` read `0xc1` twice, outside the active-state check for
+`0x01`. The driver restored isolation but could not verify full
+shutdown. Keep calibration in the host model until shutdown works.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

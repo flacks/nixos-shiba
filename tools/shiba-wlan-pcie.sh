@@ -23,6 +23,9 @@ check_snapshot() {
                 /^PHY gate .*ffffffff/b
                 s|^PHY gate 032c=04/07/04 source=07 open=[0-9a-f]{8} restored=[0-9a-f]{8}$|gate|
                 s|^PHY reset gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000$|quiet|
+                s#^PHY (cal|down) gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000$#\1#
+                s|^PMA down pll=0 cdr=0 offset=0 down=0a/00/ff/0a lock=0$|off|
+                s|^PMA cal pll=1 cdr=10 offset=80 down=0a/03/ff/0a lock=0$|calibrated|
                 s|^PHY gate 032c=04/07/04 source=07/03/33/03/07 open=[0-9a-f]{8} selected=[0-9a-f]{8} restored=[0-9a-f]{8}$|gate|
                 s|^ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=00000000$|reset|
                 s|^PHY input 032c=00000004/00000004/00000004/00000004$|closed|
@@ -43,6 +46,8 @@ check_snapshot() {
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     case "$result" in
+        "$isolated/down/closed/unlocked/reset/off/idle/perst/"|\
+        "$isolated/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/quiet/closed/unlocked/reset/idle/perst/"|\
         "$isolated/gate/closed/unlocked/idle/perst/"|"$isolated/closed/unlocked/idle/perst/"|\
         "$isolated/input/unlocked/idle/perst/"|"$isolated/unlocked/idle/perst/"|\

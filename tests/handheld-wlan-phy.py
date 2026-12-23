@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the real one-shot isolation sequence with injected PMU and MMIO faults."""
 from pathlib import Path
+import hashlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,17 @@ assert 'debugfs_create_file("shiba-wlan-input", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-gate", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-source", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-reset", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-down", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pma-cal", 0200,' in source
+pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
+# Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
+fixed = [(int(o, 16), int(v, 16)) for o, v in re.findall(r"{ (0x\w+), (0x\w+) }", pma)]
+values = ",".join(f"{o:04x}={v:x}" for o, v in fixed)
+assert len(fixed) == 82
+assert hashlib.sha256(values.encode()).hexdigest() == "ff234983bd1ecb507aa350b1db962d97be0910ed2d68fdcfe0b760e2bedc89e4"
+sys.path.insert(0, str(Path(__file__).parent / "wlan-reference"))
+from reset_trace import PROGRAM
+program = ", ".join(("pma" if s[0] == "P" else "pcs") + " + 0x" + s[1:] for s in PROGRAM.split())
 elbi = source[source.index("#define SHIBA_APP_LTSSM_ENABLE"):source.index("static bool shiba_wlan_clocks_match")]
 elbi_read = source[source.index("static int shiba_wlan_elbi_read"):source.index("static int shiba_wlan_elbi_pair")]
 assert "regmap_write(" not in trial
@@ -41,9 +54,9 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[5][192];
+static char info[6][192];
 #define pr_info(...) do { \
-    assert(reports < 5 && mapped && !(pmu.value & 1)); \
+    assert(reports < 6 && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
 static char messages[8][192];
@@ -63,7 +76,12 @@ struct resource { unsigned start, len; } soc = {0x13130000, 0x5000}, dbg = {0x13
 #define resource_size(r) ((r)->len)
 static unsigned char window[8], status[0x38];
 static struct resource phy = {0x13160000, 0x3000};
-static unsigned char pma[0xa84];
+static unsigned char pma[0x1ca8], pcs[0x194];
+static bool pma_trial, cal_trial;
+static struct resource pcs_res = {0x13140000, 0x5000};
+static unsigned resets, programmed, down_writes, down_delays, settle, nak, nak_clears, state204;
+static unsigned lock_polls[3];
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
 static unsigned state_words;
 static bool input_trial;
 static unsigned input_reads;
@@ -71,7 +89,7 @@ static bool uses_phy, cycle_trial, level_trial, joint_trial;
 static char order[24];
 static bool gate_trial, source_trial, reset_trial;
 static struct resource ctrl = {0x13120000, 0x2000};
-static unsigned char apb[0x3dc];
+static unsigned char apb[0x140c];
 static unsigned pulse, dwell, ctrl_reads;
 static u32 soft;
 static unsigned input_writes;
@@ -102,12 +120,27 @@ enum fault {
     DROP_FIRST, DROP_SELECT, DROP_BACK, DROP_TCXO, STUCK_INPUT, STUCK_SOURCE, SELECT_UNLOCK,
     BASE_TYPE, BASE_NAK, NO_CTRL, CTRL_RANGE, CTRL_SIZE, CLAIM_CTRL, MAP_CTRL,
     TYPE, NAK, ACTIVE, RESET_BUSY,
-    RESET_RADIO, RESET_DROP, RESET_STUCK, RESET_DRIFT, RESET_LOCK
+    RESET_RADIO, RESET_DROP, RESET_STUCK, RESET_DRIFT, RESET_LOCK,
+    OTHER_EP, DEEMPH, DEEMPH_VALUE, NO_PCS, PCS_RANGE, PCS_SIZE, CLAIM_PCS, MAP_PCS,
+    PMA_BUSY, PLL_TIMEOUT, CDR_TIMEOUT, OC_TIMEOUT, CAL_RADIO, DROP_NAK, DROP_CLEAR_NAK,
+    DOWN_BAD, STALE_LOCK, LATE_PLL_LOSS, RETRY_NAK, DOWN_GATE, DOWN_PMU, DOWN_IO
 };
 static enum fault fault;
 static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
 static unsigned writes, polls, delays;
 static u32 gate;
+static bool shiba_cell(int *node, const char *name, unsigned value)
+{
+    assert(cal_trial && node == port.of_node && !strcmp(name, "ep-device-type") && value == 1);
+    return fault != OTHER_EP;
+}
+static bool of_property_present(int *node, const char *name)
+{
+    assert(cal_trial && node == port.of_node);
+    if (!strcmp(name, "customized-de-emphasis")) return fault == DEEMPH;
+    assert(!strcmp(name, "de-emphasis-value"));
+    return fault == DEEMPH_VALUE;
+}
 static int shiba_wlan_gpio_layout(int *node) { return node == port.of_node; }
 static struct gpio_desc *gpiod_get(struct device *dev, const char *name, int flags)
 {
@@ -139,6 +172,7 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (fault == CAL_RADIO && d == &en && resets == 9 && !down_writes) return -EBUSY;
     if (fault == RESET_RADIO && d == &en && ctrl_reads >= 10) return -EBUSY;
     if (fault == STATE_RADIO && d == &en && state_words == 5) return -EBUSY;
     if (fault == RADIO && d == &en && samples == 8) return -EBUSY;
@@ -165,6 +199,10 @@ static struct resource *platform_get_resource_byname(struct platform_device *p, 
                                                       const char *name)
 {
     assert(p == &host && type == IORESOURCE_MEM);
+    if (!strcmp(name, "pcs")) {
+        assert(cal_trial);
+        return fault == NO_PCS ? NULL : &pcs_res;
+    }
     if (!strcmp(name, "elbi")) {
         assert(reset_trial);
         return fault == NO_CTRL ? NULL : &ctrl;
@@ -186,6 +224,9 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
     } else if (claims == 1) {
         assert(claims == 1 && base == 0x13150000 && len == 0xd000);
         if (fault == CLAIM_DBG) return 0;
+    } else if (claims == 4) {
+        assert(cal_trial && base == 0x13140000 && len == 0x5000);
+        if (fault == CLAIM_PCS) return 0;
     } else if (claims == 3) {
         assert(reset_trial && base == 0x13120000 && len == 0x2000);
         if (fault == CLAIM_CTRL) return 0;
@@ -198,27 +239,33 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
 static void release_mem_region(unsigned base, unsigned len)
 {
     assert(low && !mapped && claims);
-    struct resource *r = claims == 4 ? &ctrl : claims == 3 ? &phy : claims == 2 ? &dbg : &soc;
+    struct resource *r = claims == 5 ? &pcs_res : claims == 4 ? &ctrl : claims == 3 ? &phy : claims == 2 ? &dbg : &soc;
     assert(base == r->start && len == r->len);
     claims--;
 }
 static void *ioremap(unsigned base, unsigned len)
 {
-    assert(low && claims == 2U + uses_phy + reset_trial && !sets);
+    assert(low && claims == 2U + uses_phy + reset_trial + cal_trial && !sets);
     if (!mapped) {
         assert(base == 0x13134000 && len == 8);
         if (fault == MAP_SOC) return NULL;
         mapped++;
         return window;
     }
+    if (mapped == 4) {
+        assert(cal_trial && base == 0x13140000 && len == sizeof(pcs));
+        if (fault == MAP_PCS) return NULL;
+        mapped++;
+        return pcs;
+    }
     if (mapped == 3) {
-        assert(reset_trial && base == 0x13120000 && len == sizeof(apb));
+        assert(reset_trial && base == 0x13120000 && len == (cal_trial ? sizeof(apb) : 0x3dc));
         if (fault == MAP_CTRL) return NULL;
         mapped++;
         return apb;
     }
     if (mapped == 2) {
-        assert(uses_phy && base == 0x13160000 && len == sizeof(pma));
+        assert(uses_phy && base == 0x13160000 && len == (cal_trial ? sizeof(pma) : pma_trial ? 0x1860 : 0xa84));
         if (fault == MAP_PHY) return NULL;
         mapped++;
         return pma;
@@ -230,13 +277,13 @@ static void *ioremap(unsigned base, unsigned len)
 }
 static void iounmap(void *ptr)
 {
-    assert(low && mapped && ptr == (mapped == 4 ? apb : mapped == 3 ? pma : mapped == 2 ? status : window));
+    assert(low && mapped && ptr == (mapped == 5 ? pcs : mapped == 4 ? apb : mapped == 3 ? pma : mapped == 2 ? status : window));
     mapped--;
 }
 static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, unsigned v)
 {
     assert(m == &pmu && reg == 0x3ec8 && mask == 1 && v <= 1);
-    assert(low && claims == 2U + uses_phy + reset_trial && mapped == claims && en.taken && rst.taken);
+    assert(low && claims == 2U + uses_phy + reset_trial + cal_trial && mapped == claims && en.taken && rst.taken);
     if (v) {
         assert(!sets && !clears && reads == 1 && m->value == 0xc0);
         sets++;
@@ -247,7 +294,11 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
     }
     assert(sets && clears < 2);
     if (joint_trial) {
-        if (fault == OSC_REOPEN || fault == RETRY_REOPEN) {
+        if (fault == DOWN_PMU || fault == DOWN_IO) {
+            assert(access_lost && gate == 0x10141 && level == 0x14 && source == 7 && input == 4);
+        } else if (fault == DOWN_GATE) {
+            assert(gate == 0x10141 && level == 0x14 && source == 7 && !input);
+        } else if (fault == OSC_REOPEN || fault == RETRY_REOPEN) {
             assert(gate == 0x10141 && level == 0x14 && source == 7 && input == 7);
         } else if (steps && fault != JOINT_LOST && fault != INPUT_LOST &&
             fault != STUCK_INPUT && fault != STUCK_SOURCE && fault != REOPEN && fault != BAD_SOURCE) {
@@ -266,13 +317,18 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
 }
 static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
 {
-    assert(m == &pmu && reg == 0x3ec8 && mapped == 2U + uses_phy + reset_trial && low);
+    assert(m == &pmu && reg == 0x3ec8 && mapped == 2U + uses_phy + reset_trial + cal_trial && low);
     reads++;
     if ((fault == BASE_ERR && reads == 1) || (fault == VERIFY_ERR && reads == 2)
         || (fault == FINAL_ERR && reads == 5) || (fault == READBACK_ERR && reads >= 5))
         return -EIO;
     if (fault == SECOND_CHANGE && reads == 3) m->value |= 0x40;
     *v = m->value;
+    if ((fault == DOWN_PMU || fault == DOWN_IO) && settle && !clears) {
+        access_lost = true;
+        if (fault == DOWN_IO) return -EIO;
+        *v = 0xc1;
+    }
     if (gate_trial && fault == INPUT_LOST && input_writes && !clears) {
         access_lost = true;
         return -EIO;
@@ -292,6 +348,16 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
 }
 static void usleep_range(int min, int max)
 {
+    if (min == 1000) {
+        assert(max == 1500 && pma_trial && settle == 1 && gate == 0x10141);
+        return;
+    }
+    if (min == 50) {
+        assert(max == 100 && pma_trial && down_writes && down_delays == 2);
+        settle++;
+        if (fault == DOWN_GATE) input = 0;
+        return;
+    }
     assert(min == 10 && max == 20);
     assert(joint_trial || level_trial || (cycle_trial && (state_words & 1)));
     assert(low && pmu.value == 1 && !clears);
@@ -299,7 +365,13 @@ static void usleep_range(int min, int max)
 static void udelay(int us)
 {
     assert(low && sets && !clears);
-    if (us == 100) {
+    if (us == 1) {
+        assert(pma_trial && (down_writes == 6 || down_writes == 7));
+        assert(down_delays++ == down_writes - 6);
+    } else if (cal_trial && resets == 7) {
+        assert(us == 10 && dwell == 2);
+        dwell++;
+    } else if (us == 100) {
         assert(writes == 1 && !polls && !delays);
         delays++;
     } else {
@@ -310,7 +382,7 @@ static void udelay(int us)
 static void writel(u32 value, void *address)
 {
     if (joint_trial) {
-        assert(mapped == 3U + reset_trial && low && en.taken && rst.taken && pmu.value == 1 && !clears);
+        assert(mapped == 3U + reset_trial + cal_trial && low && en.taken && rst.taken && pmu.value == 1 && !clears);
         assert(steps < sizeof(order) - 1);
         assert(!access_lost);
         if (address == apb + 0x3a4) {
@@ -325,9 +397,57 @@ static void writel(u32 value, void *address)
             pulse++;
             return;
         }
-        if (pulse) assert(pulse >= 3 && dwell == pulse - 1);
+        if (pulse) assert(pulse >= 3 && dwell == pulse - 1 + (resets >= 7));
+        if (cal_trial && address == apb + 0x3d8) {
+            if (value) {
+                assert(value == 1 && resets == 6 && !programmed);
+                nak = fault != DROP_NAK;
+            } else {
+                assert(nak && resets == 9 && !settle && !down_writes);
+                assert(++nak_clears <= 2);
+                if (fault != DROP_CLEAR_NAK && (fault != RETRY_NAK || nak_clears == 2))
+                    nak = 0;
+            }
+            return;
+        }
+        if (cal_trial && resets < 9 && pulse == 3 && input == 7 && source == 0x33 &&
+            address != pma + 0x32c && address != window + 4) {
+            void *sequence[] = {PROGRAM_OFFSETS};
+            assert(!settle && gate == 0x10141 && level == 0x15 && ctrl_reads == 21);
+            if (address == apb + 0x1400 || address == apb + 0x1404 || address == apb + 0x1408) {
+                assert((address == apb + (unsigned[]){0x1404, 0x1408, 0x1400}[resets % 3]));
+                assert(value == (resets / 3 != 1));
+                if (resets >= 6) assert(programmed == 83);
+                if (resets == 7) assert(dwell == 3);
+                resets++;
+            } else {
+                assert(resets == 6 && programmed < 83);
+                if (programmed == 72 && address == pcs + 0x190) {
+                    assert(fault == LEVEL_INVALID);
+                    programmed++; /* invalid 0x1350 read, skip the write */
+                }
+                assert(sequence[programmed++] == address);
+                if (address == pma + 0x1350) assert(value == 0xa5);
+                if (address == pma + 0x204) state204 = value;
+            }
+            return;
+        }
+        if (pma_trial && input == 4 && !settle && address != status &&
+            address != pma + 0x32c && address != window && address != window + 4) {
+            assert(level == 0x14 && source == 7 && (input_writes == 2 || input_writes == 3));
+            unsigned offsets[] = {0x204, 0x1044, 0x1048, 0x104c, 0x1050, 0x185c, 0x208, 0x580, 0x928, 0xc};
+            u32 values[] = {state204, 0x2a, 0xaa, 0xa8, 0x80, 0xa, 0xff, 0xa, 0xaa, 0xa};
+            assert(!settle && down_writes < 10 && gate == 0x10141);
+            if (address == pma + 0x1044 && !down_writes) {
+                assert(fault == LEVEL_INVALID);
+                down_writes++;
+            }
+            assert(address == pma + offsets[down_writes] && value == values[down_writes]);
+            down_writes++;
+            return;
+        }
         if (address == pma + 0x32c || address == window + 4) {
-            assert(gate_trial && writes == 1 && gate == 0x10141 && level == 0x15);
+            assert(gate_trial && writes == 1 && gate == 0x10141 && level == 0x15 && !settle);
             if (address == pma + 0x32c) {
                 if (value == 3) {
                     assert(!input_writes && input_reads >= 4 && input == 4 && source == 7);
@@ -341,7 +461,7 @@ static void writel(u32 value, void *address)
                 }
                 input_writes++;
             } else {
-                assert(source_trial && input == 7);
+                assert(source_trial && input == (settle ? 4U : 7U));
                 if (source == 7 && value == 3) {
                     order[steps++] = 'A';
                     if (fault != DROP_FIRST) source = 3;
@@ -360,7 +480,7 @@ static void writel(u32 value, void *address)
             return;
         }
         if (gate_trial && writes == 1)
-            assert(source == 7 && input == 4);
+            assert(input == 4 && source == 7);
         if (address == window) {
             if (value == 0x15) {
                 assert(!steps && !level && gate == 0x10140 && state_words == 2);
@@ -465,23 +585,47 @@ static u32 pll_read(void *p)
 static u32 readl(void *p)
 {
     void *addresses[] = {status, status + 0x34, window, window + 4};
-    assert(low && pmu.value == 1 && mapped == 2U + uses_phy + reset_trial && sets == 1 && !clears);
+    assert(low && pmu.value == 1 && mapped == 2U + uses_phy + reset_trial + cal_trial && sets == 1 && !clears);
     if (joint_trial) {
         assert(!access_lost);
-        assert(++accesses < 240);
-        if (pulse) assert(pulse >= 3 && dwell == pulse - 1);
+        assert(++accesses < 320);
+        if (pulse) assert(pulse >= 3 && dwell == pulse - 1 + (resets >= 7));
         if (p == apb + 0x54 || p == apb + 0x80 || p == apb + 0x3a0 ||
             p == apb + 0x3a4 || p == apb + 0x3d8) {
-            assert(reset_trial && source == 0x33 && input == 7 && level == 0x15 && gate == 0x10141);
+            bool early_clear = cal_trial && resets == 9 && p == apb + 0x3d8 && !settle;
+            assert(reset_trial && gate == 0x10141);
+            assert(early_clear || source == (settle ? 7U : 0x33U));
+            assert(early_clear || settle || (input == 7 && level == 0x15));
             ctrl_reads++;
             if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
             if (p == apb + 0x54) return fault == ACTIVE;
             if (p == apb + 0x3a0) return 0;
             if (p == apb + 0x3a4) return fault == RESET_BUSY ? 13 : soft;
             if (p == apb + 0x80) return fault == TYPE ? 3 : 4;
-            return fault == NAK || (fault == RESET_DRIFT && pulse);
+            return nak || fault == NAK || (fault == RESET_DRIFT && pulse);
         }
         if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
+        if (cal_trial && p == pma + 0x1350) {
+            assert(resets == 6 && programmed == 72);
+            return 0xa4;
+        }
+        if (pma_trial) {
+            if (p == pma + 0xc) return settle ? 0xa : fault == PMA_BUSY;
+            if (p == pma + 0x204) return state204;
+            if (p == pma + 0x208) return settle ? (fault == DOWN_BAD ? 0 : 0xff) : 0;
+            if (p == pma + 0x580) return settle ? 0xa : 2;
+            if (p == pma + 0xa80 && settle && fault == STALE_LOCK) return 1;
+            if (cal_trial && resets == 9 && !down_writes) {
+                int index = p == pma + 0xa80 ? 0 : p == pma + 0x15c0 ? 1 : p == pma + 0x140c ? 2 : -1;
+                if (index >= 0) {
+                    assert(input == 7 && nak && source == 0x33);
+                    if (index) assert(lock_polls[index - 1] == 2);
+                    if (index == 0 && lock_polls[2] && fault == LATE_PLL_LOSS) return 0;
+                    if (!lock_polls[index]++ || fault == PLL_TIMEOUT + (unsigned)index) return 0;
+                    return (u32[]){1, 0x10, 0x80}[index];
+                }
+            }
+        }
         if (gate_trial && p == pma + 0x32c) {
             input_reads++;
             if (fault == INPUT_DRIFT && input_reads == 4) return 1;
@@ -581,8 +725,13 @@ static u32 readl(void *p)
     if (fault == ALL_ONES && samples == 3) return ~0U;
     return fault == CHANGE && samples == 6 ? 4 : 0;
 }
+static bool valid_poll(void *p)
+{
+    return p == status + 0x34 || (cal_trial && resets == 9 &&
+            (p == pma + 0xa80 || p == pma + 0x15c0 || p == pma + 0x140c));
+}
 #define readl_poll_timeout(addr, val, condition, delay, limit) ({ \
-    assert((addr) == udbg + 0x34 && delay == 10 && limit == 100000); \
+    assert(valid_poll(addr) && delay == 10 && limit == 100000); \
     int err = -ETIMEDOUT; \
     for (int i = 0; i < 4; i++) { \
         (val) = readl(addr); \
@@ -718,7 +867,13 @@ static void joint_test(enum fault which, const char *sequence)
 static void input_test(enum shiba_wlan_action mode, enum fault which, const char *sequence)
 {
     const struct shiba_wlan_elbi elbi = {.soft_reset = 15, .device_type = 4};
-    reset_trial = mode == SHIBA_WLAN_RESET;
+    cal_trial = mode == SHIBA_WLAN_CAL;
+    pma_trial = cal_trial || mode == SHIBA_WLAN_DOWN;
+    reset_trial = mode == SHIBA_WLAN_RESET || pma_trial;
+    resets = programmed = down_writes = down_delays = settle = nak = nak_clears = state204 = 0;
+    memset(lock_polls, 0, sizeof(lock_polls));
+    pcs_res.start = which == PCS_RANGE ? 0x13150000 : 0x13140000;
+    pcs_res.len = which == PCS_SIZE ? 0x1000 : 0x5000;
     bool success = which == INPUT_OK || (!reset_trial && which == INPUT_LOCK);
     pulse = ctrl_reads = dwell = 0;
     soft = 15;
@@ -740,17 +895,34 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     pmu.value = 0xc0;
     int ret = shiba_wlan_perst_test(&port, &elbi, mode);
     assert(!rst.taken && !en.taken && !claims && !mapped && !low && pmu.value == 0xc0);
-    if (which >= BASE_TYPE && which <= MAP_CTRL) {
+    if ((which >= BASE_TYPE && which <= MAP_CTRL) || (which >= OTHER_EP && which <= MAP_PCS)) {
         assert(ret < 0 && !sets && !clears && !steps && !pulse && !reports);
-        joint_trial = gate_trial = source_trial = reset_trial = false;
+        joint_trial = gate_trial = source_trial = reset_trial = pma_trial = cal_trial = false;
         return;
     }
     assert(sets == 1 && clears && waited == 1);
     assert(success ? !ret : ret < 0);
-    assert(reports == (success ? 4U + reset_trial : 0) && !!errors == !success);
+    assert(reports == (success ? 4U + reset_trial + pma_trial : 0) && !!errors == !success);
     assert(soft == (which == RESET_STUCK ? 13U : 15U));
     if (which == RESET_STUCK) assert(strstr(messages[0], "reset release unconfirmed"));
-    if (reset_trial && success) {
+    if (pma_trial && (which == STUCK_SOURCE || which == STUCK_INPUT)) {
+        assert(!down_writes && !settle && !nak);
+        if (cal_trial) assert(resets == 9 && programmed == 83 && nak_clears == 1);
+    } else if (pma_trial && resets) {
+        assert(resets == 9 && programmed == 83 && down_writes == 10 && settle == 1);
+        assert(!nak || which == DROP_CLEAR_NAK);
+        if (which == RETRY_NAK || which == DROP_CLEAR_NAK) assert(nak_clears == 2);
+    }
+    if (pma_trial && success) {
+        assert(settle == 1 && down_writes == 10 && input_writes == 2 && !nak);
+        assert(resets == (cal_trial ? 9U : 0U));
+        if (cal_trial)
+            assert(nak_clears == 1 && lock_polls[0] == 3 &&
+                   lock_polls[1] == 2 && lock_polls[2] == 2);
+        assert(strstr(info[4], cal_trial ? "PMA cal pll=1 cdr=10 offset=80 down=0a/03/ff/0a lock=0" :
+                                          "PMA down pll=0 cdr=0 offset=0 down=0a/00/ff/0a lock=0"));
+        assert(strstr(info[5], "PHY isolated again"));
+    } else if (reset_trial && success) {
         assert(pulse == 3 && dwell == 2 && ctrl_reads == 21);
         assert(strstr(info[3], "ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=00000000"));
         assert(strstr(info[4], "PHY isolated again"));
@@ -758,7 +930,16 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     if (sequence) assert(!strcmp(order, sequence));
     if (which == LEVEL_INVALID) assert(accesses >= inject);
     if (which == JOINT_PMU) assert(pmu_checks >= inject);
-    if (which == OSC_REOPEN || which == RETRY_REOPEN) {
+    if (which == DOWN_BAD) assert(strstr(messages[0], "0208=0 "));
+    if (which == STALE_LOCK) assert(strstr(messages[0], "0a80=1"));
+    if (which == DOWN_PMU || which == DOWN_IO) {
+        assert(ret == -EHOSTDOWN && access_lost && !nak && down_writes == 10);
+        assert(strstr(messages[0], which == DOWN_PMU ? "PMU=000000c1/000000c1 errors=0/0" :
+                                                       "errors=-5/-5"));
+    } else if (which == DOWN_GATE) {
+        assert(strstr(messages[0], "PMA shutdown input=00000000 source=00000007"));
+        assert(down_writes == 10 && input_writes == 2 && !nak);
+    } else if (which == OSC_REOPEN || which == RETRY_REOPEN) {
         assert(strstr(messages[0], "input changed at level shutdown"));
     } else if (which == INPUT_LOST || which == STUCK_INPUT || which == STUCK_SOURCE ||
         which == REOPEN || which == BAD_SOURCE) {
@@ -767,7 +948,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     } else {
         assert(gate == 0x10140 && !level && source == 7 && input == (which == INPUT_BUSY ? 0U : 4U));
     }
-    if (success) {
+    if (success && !pma_trial) {
         assert(input_reads >= 12 && input_writes == 2);
         assert(strstr(info[0], reset_trial ? "PHY reset gate 032c=04/07/04 source=" :
                                             "PHY gate 032c=04/07/04 source="));
@@ -777,7 +958,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         if (which == INPUT_LOCK) assert(strstr(info[0], "selected=00000001"));
     }
     joint_trial = false;
-    gate_trial = source_trial = reset_trial = false;
+    gate_trial = source_trial = reset_trial = pma_trial = cal_trial = false;
 }
 static void state_test(enum fault which, int result, unsigned expected)
 {
@@ -994,13 +1175,35 @@ int main(void)
     input_test(SHIBA_WLAN_RESET, RESET_STUCK, "LGIABFDFFRTCOSZ");
     input_test(SHIBA_WLAN_RESET, RESET_DRIFT, "LGIABFDFRTCOSZ");
     input_test(SHIBA_WLAN_RESET, RESET_LOCK, "LGIABFDFRTCOSZ");
+    for (int mode = SHIBA_WLAN_DOWN; mode <= SHIBA_WLAN_CAL; mode++) {
+        input_test(mode, INPUT_OK, "LGIABFDFRTCOSZ");
+        unsigned io = accesses, pm = pmu_checks;
+        for (inject = 1; inject <= io; inject++) input_test(mode, LEVEL_INVALID, NULL);
+        for (inject = 1; inject <= pm; inject++) input_test(mode, JOINT_PMU, NULL);
+        input_test(mode, PMA_BUSY, "LGIABFDFRTCOSZ");
+        input_test(mode, DOWN_BAD, "LGIABFDFRTCOSZ");
+        input_test(mode, STALE_LOCK, "LGIABFDFRTCOSZ");
+        input_test(mode, STUCK_INPUT, "LGIABFDFRTCC");
+        input_test(mode, STUCK_SOURCE, "LGIABFDFRR");
+        input_test(mode, DOWN_GATE, "LGIABFDFRTCO");
+        input_test(mode, DOWN_PMU, "LGIABFDFRTCO");
+        input_test(mode, DOWN_IO, "LGIABFDFRTCO");
+        printf("PMA %s passed %u MMIO and %u PMU faults.\n",
+               mode == SHIBA_WLAN_DOWN ? "shutdown" : "calibration", io, pm);
+    }
+    for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
+    for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
+        input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
+    input_test(SHIBA_WLAN_CAL, LATE_PLL_LOSS, "LGIABFDFRTCOSZ");
+    input_test(SHIBA_WLAN_CAL, RETRY_NAK, "LGIABFDFRTCOSZ");
     printf("Controller reset passed %u MMIO and %u PMU faults and 18 targeted cases.\n", total, pmu_total);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "trial"
     subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", "-x", "c", "-", "-o", exe],
-                   input=model + elbi_read + trial + cases, text=True, check=True)
+                   input=model.replace("PROGRAM_OFFSETS", program) + elbi_read +
+                         trial.replace('#include "shiba-wlan-pma.h"', pma) + cases, text=True, check=True)
     subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 28 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
@@ -1025,9 +1228,13 @@ source_cycle = ("PHY gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 "
 running = joint.replace("00000001", "00000000").replace("00000002", "00000000")
 quiet = source_cycle.replace("00000001", "00000000").replace("PHY gate", "PHY reset gate")
 reset = "ELBI 03a4 writes=0f/0d/0f released=0f setup=04/00 0a80=00000000"
+down = "PMA down pll=0 cdr=0 offset=0 down=0a/00/ff/0a lock=0"
+cal = "PMA cal pll=1 cdr=10 offset=80 down=0a/03/ff/0a lock=0"
+power = [isolated, quiet.replace("reset", "down"), gates, running, reset, down, phy, perst]
+locks = [isolated, quiet.replace("reset", "cal"), gates, running, reset, cal, phy, perst]
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
-valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
+valid = (power, locks, [isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, pll, phy, perst], [isolated, state, phy, perst],
          [isolated, extended, phy, perst], [isolated, cycle, phy, perst],
          [isolated, level, phy, perst], [isolated, joint, phy, perst],
@@ -1037,6 +1244,13 @@ valid = ([isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, quiet, gates, running, reset, phy, perst],
          [isolated, source_cycle, gates, running, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           power[:5] + locks[5:], locks[:5] + power[5:], locks[:-1], power[:-1],
+           locks[:5] + locks[6:], power[:4] + power[5:],
+           locks[:5] + [cal.replace("pll=1", "pll=0"), phy, perst],
+           locks[:5] + [cal.replace("cdr=10", "cdr=0"), phy, perst],
+           locks[:5] + [cal.replace("offset=80", "offset=0"), phy, perst],
+           locks[:5] + [cal.replace("lock=0", "lock=1"), phy, perst],
+           power[:5] + [down.replace("00/ff", "03/ff"), phy, perst],
            [isolated, gate_cycle, gates, running, reset, phy, perst],
            [isolated, quiet, gates, running, phy, perst],
            [isolated, quiet, gates, joint, reset, phy, perst],
