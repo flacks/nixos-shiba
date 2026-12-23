@@ -480,26 +480,108 @@ were unchanged, and each boot passed a 1 MiB USB echo.
 
 ## Clock selection and shutdown
 
-The stock driver changes two separate words in the SOC window.
-The table predicts its writes by applying the masks to the measured
-NixOS starting values. Stock readback is still needed.
+One temporary USB boot of the [stock observer](#stock-clock-observer)
+on GrapheneOS A build `2026121001` captured six complete PCIe clock
+cycles during startup, without a manual Wi-Fi toggle. All 128 event
+numbers were present. Event 0 was a gate-off write during probe.
+The six cycles occupied events 1–21, 22–43, 44–64, 65–85, 86–106
+and 107–127. Capture stopped at capacity.
 
-| Offset | NixOS baseline | Stock startup | Stock shutdown |
-| --- | --- | --- | --- |
-| `0x4000` | `0x00` | [Write `0x15` before clearing PHY power-down][level-start] | [Clear bits 1:0][level], leaving `0x14` if other bits hold |
-| `0x4004` | `0x07` | [Clear bit 2 then set bits 5:4][pll], giving `0x03` then `0x33` | No matching write in the channel 1 power-down sequence |
+The table shows actual 32-bit SOC readbacks. Each pair is the level
+clock at `0x4000` followed by the PHY source at `0x4004`.
 
-Neither mask establishes a return to the observed NixOS baseline.
-The [shutdown code][level] also pulses soft reset and gates clocks.
-Read back both words across a stock power cycle to determine which
-state survives shutdown before attempting a source switch on NixOS.
+| Point in the stock sequence | First cycle | Each of the next five |
+| --- | --- | --- |
+| Before [level clock startup][level-start] | `0x00 / 0x07` | `0x14 / 0x33` |
+| After writing `0x15` | `0x15 / 0x07` | `0x15 / 0x33` |
+| After [clearing source bit 2][pll] | `0x15 / 0x03` | `0x15 / 0x33` |
+| After setting source bits 5:4 | `0x15 / 0x33` | `0x15 / 0x33` |
+| Immediately before shutdown's level write | `0x15 / 0x33` | `0x15 / 0x33` |
+| After [clearing level bits 1:0][level] | `0x14 / 0x33` | `0x14 / 0x33` |
+
+All six cycles included the external PLL enable, a write of `3` to
+PHY `0x032c`, and external lock before either source write. After the
+source writes the stock polls saw internal lock change from 0 to 1,
+clock recovery asserted and offset calibration change from 0 to 1.
+Each cycle then had two writes of zero to PHY `0x032c`, the level
+clock shutdown write and an external PLL gate-off write.
+
+The five subsequent startups confirm that the two SOC words retained
+their shutdown values across those gate-off intervals. The PHY source
+can remain selected for the external PLL while that PLL is gated.
+An idle channel after calibration therefore differs from the initial
+boot state. These observations do not establish which calibration
+writes are essential or whether the PHY input gate can be read safely.
+
+After a warm restart into the regular NixOS USB image and another
+into the temporary PHY image, both `shiba-wlan-phy` samples matched
+the original boot state. The level and source read `0x00 / 0x07`,
+the external gate read `0x00010140` and external status was zero.
+The probe held PERST low with WL_REG_ON low and briefly removed
+isolation without writing either selector. All eight follow-up
+checks matched the 27 clock settings and three ELBI controls. The
+encrypted header digest and all 36 boot ranges were unchanged.
+
+The stock trace contains no write restoring `0x00 / 0x07`. The
+reboot test leaves open when the reset happened and how to restore
+the original pair on a running system.
 
 [level-start]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3879
 
+## Stock clock observer
+
+The [clock observer](../tests/wlan-reference/clock-observer.c) runs in
+a temporary Android common kernel with the installed vendor drivers.
+It is separate from the NixOS kernel. The following commands run the
+host model and generate a private overlay. Set `ack` to the Android
+common checkout at `514632557abd`.
+
+```sh
+python3 -B tests/wlan-reference/test-clock.py
+overlay=$(mktemp -d)
+mkdir -p "$overlay/lib"
+python3 -B tests/wlan-reference/overlay.py < "${ack:?}/lib/devres.c" > "$overlay/lib/devres.c"
+cp tests/wlan-reference/clock-observer.[ch] "$overlay/lib/"
+cat "$ack/lib/Makefile" > "$overlay/lib/Makefile"
+printf '\nobj-y += clock-observer.o\n' >> "$overlay/lib/Makefile"
+```
+
+Build with these four files overlaid on the matching tree and
+`CONFIG_TRACE_MMIO_ACCESS=y` in the reference configuration. Compile
+the observer separately so its trace headers do not change the
+symbol versions exported from `lib/devres.c`. Keep the matching
+kernel configuration, module interfaces, signature enforcement and
+installed ramdisks. Use a temporary USB boot with the matching
+GrapheneOS A build. Android mounts its normal storage during this boot.
+
+The observer follows the driver's managed mappings for
+`13120000.pcie` by base and size and drops them on unmap. Only
+32-bit accesses to the offsets below produce records. The observer
+reads both selectors immediately before and after each matching
+SOC write. The observer disables MMIO tracing for its own reads to
+prevent recursion.
+
+Each `shiba-clk` line gives a sequence number, operation, offset,
+value, level and source. The last two fields contain SOC readbacks
+only for B and A records. The other records have zero placeholders.
+
+| Operation | Meaning |
+| --- | --- |
+| B, A | Before and after a write to SOC `0x4000` or `0x4004`. Value is the requested write. Level and source are both read back at each point. |
+| W | Driver write to UDBG `0xc700` or PHY `0x032c`. The observer never reads the input gate. |
+| R | Driver poll result masked to UDBG `0xc734` bit 2 or PHY `0x0a80` bit 0, `0x15c0` bit 4 or `0x140c` bit 7. |
+
+The recorder suppresses consecutive identical poll results. It
+buffers up to 128 events and prints from a worker once per second
+for up to 600 rounds. Use sequence numbers for ordering. Serial
+timestamps reflect delivery and cannot measure lock latency.
+
 ## Remaining work
 
-1. Establish how to restore the level clock, PHY source and input
-   gate before writing `soc + 0x4000`, `soc + 0x4004` or `phy + 0x032c`.
+1. Model a bounded level clock cycle at `soc + 0x4000` with the PHY
+   source fixed at `0x07`. Test restoration to `0x00` on success and
+   on injected failures before a hardware trial. Establish separate
+   recovery paths for `soc + 0x4004` and `phy + 0x032c` before changing them.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
