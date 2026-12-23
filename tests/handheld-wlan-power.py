@@ -19,7 +19,7 @@ harness = r'''
 #include <stdio.h>
 #include <string.h>
 #define CONFIG_SHIBA_WLAN_PHY_TEST 1
-#define SHIBA_PHY_ISOLATED 0xc0
+#define SHIBA_PHY_ISOLATED (0xc0U | expected_bit)
 #define ZUMA_PHY_CTRL_PCIE_GEN3A_1 42
 #define GPIO_LINE_DIRECTION_IN 1
 #define GPIO_LINE_DIRECTION_OUT 0
@@ -33,6 +33,14 @@ struct device { int of_node; } port = {1};
 struct gpio_desc { bool claimed, input, level; } rst, en, clk;
 static bool mux;
 static unsigned int powered;
+/* Only the host stub can return with bit 10 retained. Keep the observed
+ * value separate from the expected value on both sides of radio shutdown. */
+enum retention {
+    NORMAL, RETAINED, ORIGINAL_CHECK, STALE_START, PHY_ERROR,
+    LOST_HIGH, LOST_LOW, DRIFT_HIGH, DRIFT_LOW,
+};
+static enum retention scenario;
+static unsigned int expected_bit, retained_reads;
 static int cycles, post;
 static int fields[5], writes, reads, drop;
 struct shiba_wlan_elbi { int ltssm_enable, linkdown_reset, soft_reset, device_type, slv_pend_sel_nak; };
@@ -105,6 +113,15 @@ static int regmap_read(struct regmap *map, int reg, unsigned *val)
     assert(map == &pmu && reg == ZUMA_PHY_CTRL_PCIE_GEN3A_1 && !rst.input);
     if (en.level) checks++;
     *val = 0xc0;
+    if (scenario == STALE_START)
+        *val = 0x4c0;
+    if (scenario != NORMAL && cycles) {
+        assert(!rst.level && !rst.input && !en.input);
+        assert(retained_reads++ == !en.level);
+        *val = 0x4c0;
+        if (scenario == (en.level ? LOST_HIGH : LOST_LOW)) *val &= ~0x400U;
+        if (scenario == (en.level ? DRIFT_HIGH : DRIFT_LOW)) *val |= 0x200;
+    }
     if (!fault()) return 0;
     *val |= 1;
     return mode ? 0 : -EIO;
@@ -285,6 +302,11 @@ static int shiba_wlan_phy_trial(struct device *dev, struct gpio_desc *p, struct 
     for (int i = 0; i < 5; i++) assert(fields[i]);
     assert(!cycles && !post && writes == 5);
     cycles++;
+    if (scenario != NORMAL) {
+        assert(action == SHIBA_WLAN_SEQUENCE && !expected_bit);
+        if (scenario == PHY_ERROR) return -EIO;
+        if (scenario != ORIGINAL_CHECK) expected_bit = 0x400;
+    }
     return fault() ? -EIO : 0;
 }
 '''
@@ -298,6 +320,7 @@ static int run(int at, int kind, int persistent)
     steps = reports = checks = idle = highs = ticks = settle = off = 0;
     memset(fields, 0, sizeof(fields));
     cycles = post = writes = reads = 0;
+    expected_bit = retained_reads = 0;
     en = rst = (struct gpio_desc){.input = true};
     int rc = shiba_wlan_perst_test(&port, &elbi, mux ? trials[powered].request : SHIBA_WLAN_POWER);
     assert(!clk.claimed);
@@ -305,15 +328,37 @@ static int run(int at, int kind, int persistent)
     assert(!rst.claimed && !en.claimed && !en.level && !rst.level);
     if (persistent == 2) assert(!rst.input);
     else assert(rst.input && en.input);
-    if (at || persistent || drop) {
+    if (scenario != NORMAL && scenario != RETAINED) {
+        assert(!at && !persistent && !drop && !reports && off == 1);
+        assert(rc == (scenario == PHY_ERROR ? -EIO : -EBUSY));
+        assert(cycles == (scenario != STALE_START));
+        assert(highs == cycles);
+        unsigned expected = scenario == PHY_ERROR || scenario == STALE_START ? 0 :
+                            scenario == LOST_LOW || scenario == DRIFT_LOW ? 2 : 1;
+        assert(retained_reads == expected);
+    } else if (at || persistent || drop) {
         assert(rc < 0 && !reports);
     } else {
         assert(!rc && reports == 1 && idle == 2 && highs == 1 && settle == 1 && off == 1);
+        if (scenario == RETAINED) assert(retained_reads == 2 && expected_bit == 0x400);
         assert(cycles == !!powered && post == !!powered);
         if (mux) assert(ticks == 32 && checks == 34 + !!powered && writes == 10 && reads == 4);
         else assert(ticks == 20 && checks == 21 && !writes && !reads);
     }
     return steps;
+}
+static int exercise_mux(void)
+{
+    drop = 0;
+    int count = run(0, 0, 0);
+    for (int i = 1; i <= count; i++) {
+        run(i, 0, 0);
+        run(i, 1, 0);
+    }
+    for (int i = 1; i <= 7; i++) run(0, 0, i);
+    for (drop = 1; drop <= 10; drop++) run(0, 0, 0);
+    drop = 0;
+    return count * 2;
 }
 int main(void)
 {
@@ -326,18 +371,18 @@ int main(void)
     run(0, 0, 2);
     printf("WLAN enable under PERST passed %d single faults and two stuck shutdowns.\n", count*2);
     mux = true;
-    for (powered = 0; powered < sizeof(trials) / sizeof(trials[0]); powered++) {
-        drop = 0;
-        count = run(0, 0, 0);
-        for (int i = 1; i <= count; i++) {
-            run(i, 0, 0);
-            run(i, 1, 0);
-        }
-        for (int i = 1; i <= 7; i++) run(0, 0, i);
-        for (drop = 1; drop <= 10; drop++) run(0, 0, 0);
+    for (powered = 0; powered < ARRAY_SIZE(trials); powered++) {
+        int faults = exercise_mux();
         printf("WLAN %s passed %d single faults, ten dropped writes and seven stuck shutdowns.\n",
-               trials[powered].name, count*2);
+               trials[powered].name, faults);
     }
+    powered = ARRAY_SIZE(trials) - 1;
+    assert(trials[powered].request == SHIBA_WLAN_POWERED_SEQUENCE);
+    for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
+        run(0, 0, 0);
+    scenario = RETAINED;
+    printf("WLAN retained-bit power model passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
+           exercise_mux());
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

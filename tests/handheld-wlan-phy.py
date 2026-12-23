@@ -152,7 +152,7 @@ static unsigned down_samples, post_down_reads, post_down_delay;
 static unsigned post_step, post_fail, post_gap, restore_writes;
 static bool post_invalid, drop_restore;
 enum cleanup_fault { CLEAN, ISOLATION_WRITE, ISOLATION_RETRY, ISOLATION_DRIFT,
-                     RESET_CHANGED, ENABLE_CHANGED, RELEASE_FAILED };
+                     RESET_CHANGED, ENABLE_CHANGED, RELEASE_FAILED, ISOLATION_STUCK };
 static enum cleanup_fault cleanup;
 static unsigned pmu_checks;
 static u32 level;
@@ -500,6 +500,13 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
         return fault == SET_AFTER ? -EIO : 0;
     }
     assert(sets && clears < 2);
+#ifdef HOST_BIT10
+    if (bit10_blocked) {
+        /* No further clock or analog access if the request could not be classified. */
+        assert(!settle && !down_writes && gate == 0x10141 && source == 7 && input == 4);
+        assert(!clears && hold_l2 == 0xf00 && hold_exit == 1 && hold_writes == 2);
+    } else
+#endif
     if (joint_trial) {
         if (down_fault()) {
             assert(access_lost && source == 7 && input == 4);
@@ -520,8 +527,8 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
                                     fault == LEVEL_AUX ? 0x80 : 0));
     } else if (writes) assert(writes >= 2 && (gate == 0x10140 || fault == STOP_STUCK));
     clears++;
-    if (fault == CLEAR_STUCK || ((fault == CLEAR_ONCE || cleanup == ISOLATION_RETRY) &&
-                                 clears == 1)) return -EIO;
+    if (fault == CLEAR_STUCK || cleanup == ISOLATION_STUCK) return -EIO;
+    if ((fault == CLEAR_ONCE || cleanup == ISOLATION_RETRY) && clears == 1) return -EIO;
     m->value = (m->value & ~mask) | 0xc0;
     return fault == CLEAR_AFTER || cleanup == ISOLATION_WRITE ? -EIO : 0;
 }
@@ -665,7 +672,9 @@ static u32 hold_read(void *p)
     if (hold_fault == HOLD_OK && !bad_baseline) {
         hold_pmu[hold_reads] = pmu_checks;
         if (powered) {
-            assert(!(pin_step % 4) && pin_step >= 4);
+            /* A failed pin check ends that group. Cleanup needs a fresh group. */
+            unsigned good_pins = pin_step - (pin_fail <= pin_step ? pin_fail : 0);
+            assert(!(good_pins % 4) && good_pins >= 4);
             if (hold_reads) assert(pin_step >= hold_pins[hold_reads - 1] + 4);
             hold_pins[hold_reads] = pin_step;
         }
@@ -1643,6 +1652,10 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         ret = shiba_wlan_phy_trial(&port, &rst, &en, &clkreq, mode);
         assert(rst.taken && en.taken && clkreq.taken && low);
         clkreq.taken = rst.taken = en.taken = low = 0;
+#ifdef HOST_BIT10
+        bit10_result = ret;
+        return;
+#endif
         if (pin_fail) {
             assert(ret < 0 && pin_step >= pin_fail && !reports && !mapped && !claims);
             assert(pmu.value == 0xc0 && !level && gate == 0x10140 && source == 7 && input == 4);
@@ -2384,13 +2397,43 @@ int main(void)
     input_test(SHIBA_WLAN_CAL, LATE_PLL_LOSS, "LGIABFDFRTCOSZ");
     input_test(SHIBA_WLAN_CAL, RETRY_NAK, "LGIABFDFRTCOSZ");
     printf("Controller reset passed %u MMIO and %u PMU faults and 18 targeted cases.\n", total, pmu_total);
+    return 0;
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "trial"
-    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", "-x", "c", "-", "-o", exe],
-                   input=model.replace("PROGRAM_OFFSETS", program) + elbi_read +
-                         trial.replace('#include "shiba-wlan-pma.h"', pma) + cases, text=True, check=True)
+    cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
+    fixture = model.replace("PROGRAM_OFFSETS", program) + elbi_read
+    driver = trial.replace('#include "shiba-wlan-pma.h"', pma)
+    subprocess.run([*cc, "-x", "c", "-", "-o", exe],
+                   input=fixture + driver + cases, text=True, check=True)
+    subprocess.run([exe], check=True)
+
+    # Build a second host binary. The normal driver above retains its exact
+    # comparisons and the kernel regmap continues to reject bit 10 writes.
+    # Stock closes the input and sets L1 exit before requesting bit 10.
+    # Stop both levels of MMIO cleanup if the active state is unknown.
+    hook = "ret = shiba_hold_apply(regs, false, &pending, &s);"
+    release = "restore = shiba_hold_release(regs);"
+    for anchor, change in (
+        ("#define SHIBA_PHY_ACTIVE\t0x01", "#define SHIBA_PHY_ACTIVE (0x01U | expected_bit)"),
+        ("#define SHIBA_PMA_DOWN_BYPASS\t0xc1", "#define SHIBA_PMA_DOWN_BYPASS (0xc1U | expected_bit)"),
+        (hook, hook + """
+            if (!ret)
+                ret = bit10_transition(regs);
+            if (bit10_blocked)
+                return -EIO;"""),
+        (release, "if (bit10_blocked) return -EIO;\n\t\t" + release),
+        ("shiba_phy_restore(map, before)", "shiba_phy_restore(map, before | expected_bit)"),
+        ('regs->pcs ? "cal" : "down", before', 'regs->pcs ? "cal" : "down", before | expected_bit'),
+    ):
+        assert driver.count(anchor) == 1, anchor
+        driver = driver.replace(anchor, change)
+    trigger = source[source.index("static int shiba_wlan_trigger"):source.index("static int shiba_wlan_perst_set(")]
+    for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
+        (Path(tmp) / f"{name}.h").write_text(text)
+    bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
+    subprocess.run([*cc, "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")

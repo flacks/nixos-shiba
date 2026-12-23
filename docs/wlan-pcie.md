@@ -2849,6 +2849,66 @@ the idle readings. UART and the kernel log agreed on all eight
 records. UFS remained active and a 1 MiB USB echo matched. The
 endpoint stayed in reset with link training disabled.
 
+## Host model of channel 1 PMU bit 10
+
+Run the two tests from this repository with the Linux source tree
+as the argument. Both run on the workstation without a Pixel.
+
+```sh
+python3 -B tests/handheld-wlan-phy.py "$kernel"
+python3 -B tests/handheld-wlan-power.py "$kernel"
+```
+
+The PHY test first runs the existing driver against simulated
+registers. It then builds a second copy with a
+[bit 10 model](../tests/wlan-reference/bit10-model.c). Only that copy can
+set the simulated latch. The kernel PMU permissions remain unchanged.
+The ordinary driver still requires `0xc0` at entry and at isolation.
+
+The first [stock startup](#stock-pmu-results) brackets the change.
+Event 24 wrote zero to PHY `0x032c` with PMU `0x01`. Event 25 wrote
+`0x421` to UDBG `0xc800` with PMU `0x401`. Event 26 closed the input
+again with PMU `0x401`. The stock driver sets [L1 exit][dbi-exit]
+before it [requests bit 10][power-gating]. The model makes one
+request after verifying L1 exit and before checking Gen3. It keeps
+the NixOS TCXO selection, leaves UDBG `0xc800` alone and holds PERST low.
+
+| Checkpoint | Required PMU word on the simulated success path |
+| --- | --- |
+| Entry with PHY isolated | `0xc0` |
+| L2 gating and L1 exit set, PHY input closed | `0x01` |
+| Two reads after the bit 10 request | `0x401` |
+| Two reads after PHY power-down and four clock checks | `0x4c1` |
+| Isolation restored by clearing only bit 0 | `0x4c0` |
+| Before and after lowering WL_REG_ON | `0x4c0` |
+
+This combines observations from separate captures. The Pixel has
+yet to demonstrate these transitions together under reset. In
+particular the stock `0x6c1` at SOC `0x4000` preceded PHY power-down.
+It fails the model's check after power-down. The model compares
+every bit and never clears bit 10.
+
+The PHY test runs 96 simulated boots. A reported write error fails
+the trial even if the bit latched. Two matching reads of `0x01` or
+`0x401` select the cleanup path. If either read fails, the words
+differ or the value is unexpected, one fresh pair can authorize
+cleanup only. The test checks reverse order and the shared one-shot
+guard on both success and failure. A fresh guard still refuses
+`0x4c0` or `0x4c1` at entry.
+
+The GPIO test separately simulates the PHY return. It checks that
+the original power routine rejects a retained bit, then exercises
+both final PMU checks with the new expectation. It covers seven
+refusals, 722 injected faults, ten dropped writes and seven stuck
+shutdowns. A failed PHY call still leads to pin cleanup.
+
+Two failure cases illustrate the limits of a live trial. After
+two inconclusive pairs the model stops accessing the controller
+and clocks, leaving L1 exit and L2 gating set. A mismatch after
+PHY power-down can leave the external PLL request asserted. The
+driver still attempts isolation and pin cleanup. Neither case
+establishes a complete rollback.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -2861,11 +2921,12 @@ endpoint stayed in reset with link training disabled.
    [remained set across isolation](#channel-1-isolation-on-the-pixel-8).
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
-   Model a single channel 1 bit 10 set during link setup with
-   PERST held low. Check both the retained-bit shutdown path and
-   refusal of further tests until a verified restart. Exercise
-   failed writes and readback errors before considering a live
-   request. Leave the regular kernel's read-only policy intact.
+   Before a live request, give the [modeled sequence](#host-model-of-channel-1-pmu-bit-10)
+   its own opt-in test path and distinguish incomplete clock cleanup
+   from successful isolation. The powered completion message currently
+   hardcodes `0xc0`. Report and check the observed word instead.
+   Require a restart and a fresh `0xc0` reading before another
+   attempt. Leave the regular kernel's read-only policy intact.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
