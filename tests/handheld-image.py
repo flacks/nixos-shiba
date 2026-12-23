@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory() as tmp:
                          "joint_set", "input_set", "gate_set", "source_set", "reset_set",
                          "down_set", "cal_set", "l2_set", "exit_set", "gating_set",
                          "cap_set", "eq_set", "cal_eq_set", "eq_cycle_set",
-                         "hold_set", "sequence_set"):
+                         "hold_set", "sequence_set", "power_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
                 if not phy:
@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-pma-gating\0", b"shiba-wlan-dbi-cap\0",
                             b"shiba-wlan-dbi-eq\0", b"shiba-wlan-pma-eq\0",
                             b"shiba-wlan-pma-eq-cycle\0", b"shiba-wlan-pma-l2-hold\0",
-                            b"shiba-wlan-pma-sequence\0"):
+                            b"shiba-wlan-pma-sequence\0", b"shiba-wlan-power\0"):
                 image = (kernel / "Image").read_bytes()
                 image = image.replace(trigger, b"X" * len(trigger)) if phy else image + trigger
                 (altered / "Image").write_bytes(image)

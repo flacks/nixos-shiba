@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all twenty PHY test triggers in the test
+The image packer requires all twenty-one PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -2274,6 +2274,23 @@ and the CLKREQ bit clear. DAT on a muxed pin does not establish
 the time of an electrical transition. The pull and drive words
 after setup were `0x100031` and `0x33` after masking.
 
+The first startup recorded the following writes before the clock
+request. Each word uses mask `0xff00ff`, with four bits each for
+GPH3 pins 0, 1, 4 and 5. The two GPS fields were excluded. Use
+the per-pin settings when reproducing this sequence. Writing a
+masked word to the entire bank would disturb the other pins.
+
+| Register | Masked writes in order | Pin field |
+| --- | --- | --- |
+| Mux | `0x10021` four times | CLKREQ function 2 |
+| Pull | `0x110031` | CLKREQ 3 |
+| Drive | `0x30` then `0x33` | CLKREQ 3 then PERST 3 |
+| Pull then drive | `0x100031` then `0x33`, twice | WL_REG_ON pull 0, no further drive change |
+
+The trace records writes only for pull and drive. In particular,
+it does not give the drive word before the first write. Compare
+against the inherited pin state on each NixOS boot.
+
 The first power-off drove PERST low, stopped link training,
 pulsed soft reset and powered down the PHY. WL_REG_ON went low
 19.278 ms after PERST and stayed low for 204.316 ms. The signed
@@ -2292,13 +2309,77 @@ delays. They do not establish hardware minimum times.
 [pin-mapping]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pinctrl/gs/pinctrl-samsung.c#1142
 [pin-bank]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pinctrl/gs/pinctrl-gs.c#281
 
+## Isolated Wi-Fi enable pulse
+
+Only the temporary PHY test kernel has this control. It shares
+the single attempt with the other triggers. Start on a fresh boot
+with the normal clock, controller and pin reports. Use the stock
+Shiba tree and leave the driver for the PCIe root port unbound.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-power'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+Both lines must start as inputs reading low. The GPIO flags in the
+stock tree describe inverted polarity, so the test uses physical
+levels. Following the [stock order](#pixel-8-endpoint-timing), it
+drives WL_REG_ON low, then drives PERST low. It checks both outputs
+and the isolated PHY before and after a 100 ms settling interval.
+It raises WL_REG_ON and checks both pins and PMU `0x3ec8` immediately
+and after each of twenty 10–11 ms waits. Scheduling can extend these
+waits. CLKREQ remains an input. The test makes no changes to the PMU,
+clocks, PHY or controller.
+
+Shutdown drives WL_REG_ON low even if the high request failed.
+After 30 ms it returns the enable pin to input and checks for low
+before returning PERST to input. A failed shutdown step gets one
+retry and fails the test even if the retry succeeds. If enable
+cannot be confirmed low as an input, the driver skips the PERST
+direction change. Inspect the pin state on any error. Require the
+isolation, enable and PERST messages in order for a successful run.
+
+The host model runs the same GPIO code and injects single failures
+at 143 points, including writes that change the pin before reporting
+an error. Two persistent failures check the input fallback when the
+output cannot be driven low and the reset hold when enable cannot
+be returned to input.
+
+### Pixel 8 enable result
+
+The kernel and UART reports matched. All 21 checks while enabled
+found PERST driven low, WL_REG_ON driven high and PMU `0x3ec8` at
+`0xc0`. Both pins returned to low inputs.
+
+An independent loop read the pinctrl debug file 112 times during
+the same test. The table groups consecutive matching samples.
+
+| PERST | WL_REG_ON | CLKREQ input | Samples |
+| --- | --- | --- | ---: |
+| Input low | Input low | High | 4 |
+| Output low | Output low | High | 4 |
+| Output low | Output high | High | 1 |
+| Output low | Output high | Low | 10 |
+| Output low | Output low | High | 2 |
+| Input low | Input low | High | 91 |
+
+CLKREQ went low only while enable was high. This is consistent with
+the endpoint requesting its reference clock under reset. The pin
+stayed in GPIO input mode throughout. Software samples cannot time
+the electrical edges or confirm the voltage on a supply rail.
+WL_DEV_WAKE read low throughout. All eight later clock and ELBI
+checks matched the original state. UFS stayed active and USB passed
+a 1 MiB echo. No PCI device appeared. The test never released PERST,
+started link training or loaded Wi-Fi firmware.
+
 ## Remaining work
 
-1. Test WL_REG_ON with PERST held low and the PHY isolated.
-   The [stock timing](#pixel-8-endpoint-timing) leaves a window
-   before the first mux and clock changes. Check both outputs and
-   the return to the original pin state before combining endpoint
-   power with controller setup.
+1. Map the [observed pin writes](#pixel-8-endpoint-timing) to pinctrl
+   settings and verify restoration of mux, pull and drive. Test that switch
+   under reset before combining endpoint power with controller setup.
+   Keep PERST asserted through PHY shutdown and recheck CLKREQ as
+   a GPIO input when powering off.
 2. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from

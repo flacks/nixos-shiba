@@ -29,6 +29,7 @@ assert 'debugfs_create_file("shiba-wlan-dbi-eq", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-l2-hold", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-sequence", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-power", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -244,6 +245,9 @@ static int gpiod_direction_output_raw(struct gpio_desc *d, int val)
     return 0;
 }
 static void msleep(unsigned ms) { assert(low && ms == 100); waited++; }
+/* No PHY action may take the powered endpoint path. */
+static int gpiod_get_direction(struct gpio_desc *d) { assert(!d); return -EIO; }
+static int gpiod_get_raw_value_cansleep(struct gpio_desc *d) { assert(!d); return -EIO; }
 static int gpiod_direction_input(struct gpio_desc *d)
 {
     assert(d == &rst && low && !mapped && !claims);
@@ -2280,7 +2284,9 @@ dbi_exit = "PMA cycle c710=00000c00/00000c00 1078=00000001/00000000 input=04 sou
 gating = "PMA gating c800=00000000/00000421/00000022/00000300 pairs=4"
 state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
-valid = (power, locks, cleanup, cal_cleanup, measured, [isolated, settings, *locks[1:]],
+pulse = "WL_REG_ON output=0/1/0 input=0 PERST=0 pmu=000000c0 checks=21"
+valid = ([isolated, pulse, perst], power, locks, cleanup, cal_cleanup, measured,
+         [isolated, settings, *locks[1:]],
          [isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, pll, phy, perst], [isolated, state, phy, perst],
          [isolated, extended, phy, perst], [isolated, cycle, phy, perst],
@@ -2291,6 +2297,10 @@ valid = (power, locks, cleanup, cal_cleanup, measured, [isolated, settings, *loc
          [isolated, quiet, gates, running, reset, phy, perst],
          [isolated, source_cycle, gates, running, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           [isolated, pulse], [isolated, pulse, pulse, perst], [bypassed, pulse, perst],
+           [isolated, pulse.replace("PERST=0", "PERST=1"), perst],
+           [isolated, pulse.replace("0/1/0", "0/1/1"), perst],
+           [isolated, pulse.replace("c0", "c1"), perst], [isolated, pulse[:-1]+"0", perst],
            measured[:-1], [isolated, settings, perst], [isolated, settings, *cleanup[1:]],
            [isolated, settings, *power[1:]], [isolated, settings, *measured[1:]],
            [isolated, calibrated, settings, clocks, cal_end, perst],

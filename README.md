@@ -125,6 +125,9 @@ Gen3 alongside it, then restored all three in reverse order.
 The [stock power trace](docs/wlan-pcie.md#pixel-8-endpoint-timing)
 captured 16 link starts. Both power-ups gave the chip over 200 ms
 before the first controller clock request.
+On NixOS, a [Wi-Fi enable pulse](docs/wlan-pcie.md#pixel-8-enable-result)
+with PERST held low and the PHY isolated brought CLKREQ low in
+10 consecutive samples. It returned high when enable went low.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 
