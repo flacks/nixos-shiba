@@ -162,6 +162,7 @@ enum fault {
     BUSY, BASE_ERR, PIN_CHANGED, SET_ERR, SET_AFTER, NO_LATCH, WRONG_BITS, VERIFY_ERR,
     ALL_ONES, CHANGE, CLEAR_AFTER, CLEAR_ONCE, CLEAR_STUCK, FINAL_ERR, READBACK_ERR,
     LATE_PIN, OTHER_BASE, STALE_STATUS, SECOND_CHANGE,
+    BIT10_ON_BYPASS, BIT10_ISOLATED, BIT10_ACTIVE,
     PLL_OK, BASE_GATE, BASE_LOCK, BASE_LEVEL, BASE_SOURCE, RECHECK, RADIO,
     NO_GATE, NO_LOCK, LATE_LOCK, LOST_LOCK, BAD_LOCK, LEVEL_CHANGE, SOURCE_CHANGE,
     STOP_READ, STOP_ONCE, STOP_STUCK, LOCK_STUCK, STOP_DRIFT,
@@ -293,7 +294,8 @@ static int gpiod_get_raw_value_cansleep(struct gpio_desc *d)
 static int gpiod_direction_input(struct gpio_desc *d)
 {
     assert(d == &rst && low && !mapped && !claims);
-    if (fault != BUSY && fault != CLEAR_STUCK) assert(!(pmu.value & 1));
+    if (fault == BIT10_ACTIVE) assert(pmu.value == 0x4c1 && !sets && !clears);
+    else if (fault != BUSY && fault != CLEAR_STUCK) assert(!(pmu.value & 1));
     low = 0;
     return cleanup == RELEASE_FAILED ? -EIO : 0;
 }
@@ -493,6 +495,7 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
         sets++;
         if (fault == SET_ERR) return -EIO;
         if (fault != NO_LATCH) m->value = fault == STALE_STATUS ? 0xc1 : 1;
+        if (fault == BIT10_ON_BYPASS) m->value = 0x4c1;
         if (fault == WRONG_BITS) m->value |= 0x800;
         return fault == SET_AFTER ? -EIO : 0;
     }
@@ -1415,6 +1418,8 @@ static void test(enum fault which, int result, unsigned set, unsigned clear, uns
     dbg.len = fault == DBG_RANGE ? 0xc000 : 0xd000;
     sets = clears = reads = waited = samples = reports = errors = 0;
     pmu.value = fault == BUSY ? 1 : fault == OTHER_BASE ? 0x400 : 0xc0;
+    if (fault == BIT10_ISOLATED) pmu.value = 0x4c0;
+    if (fault == BIT10_ACTIVE) pmu.value = 0x4c1;
     assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_PHY) == result);
     assert(sets == set && clears == clear && samples == words && waited == 1);
     assert(!rst.taken && !en.taken && !claims && !mapped && !low);
@@ -1433,6 +1438,11 @@ static void test(enum fault which, int result, unsigned set, unsigned clear, uns
     else if (fault == OK)
         assert(!errors);
     if (fault == BUSY || fault == CLEAR_STUCK) assert(pmu.value == 1);
+    else if (fault == BIT10_ON_BYPASS) {
+        assert(pmu.value == 0x4c0 && errors == 1);
+        assert(strstr(messages[0], "restore=-5 pmu=000000c0/000004c1"));
+    } else if (fault == BIT10_ISOLATED) assert(pmu.value == 0x4c0);
+    else if (fault == BIT10_ACTIVE) assert(pmu.value == 0x4c1);
     else if (fault == OTHER_BASE) assert(pmu.value == 0x400);
     else assert(pmu.value == (fault == WRONG_BITS ? 0x8c0 : 0xc0));
 }
@@ -1945,6 +1955,10 @@ int main(void)
     test(MAP_DBG, -ENOMEM, 0, 0, 0);
     test(BUSY, -EBUSY, 0, 0, 0);
     test(OTHER_BASE, -EBUSY, 0, 0, 0);
+    /* The stock suspend trace retains bit 10 when bypass is cleared. */
+    test(BIT10_ON_BYPASS, -EIO, 1, 1, 0);
+    test(BIT10_ISOLATED, -EBUSY, 0, 0, 0);
+    test(BIT10_ACTIVE, -EBUSY, 0, 0, 0);
     test(BASE_ERR, -EIO, 0, 0, 0);
     test(PIN_CHANGED, -EBUSY, 0, 0, 0);
     test(SET_ERR, -EIO, 1, 0, 0);
@@ -2378,7 +2392,7 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=model.replace("PROGRAM_OFFSETS", program) + elbi_read +
                          trial.replace('#include "shiba-wlan-pma.h"', pma) + cases, text=True, check=True)
     subprocess.run([exe], check=True)
-print("WLAN PHY isolation, four fixed PLL registers and 28 refusal or rollback cases passed.")
+print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
 

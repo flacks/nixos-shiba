@@ -1826,12 +1826,104 @@ the [suspend callback][suspend-isolation] requests isolation. The
 [resume callback][resume-isolation] runs the [PHY power-down helper][resume-phydown],
 which first requests bypass.
 
-Check the PMU word before and after the channel 1 suspend callback
-and again before and after the resume callback on a stock boot. A
-useful sample must start with bit 10 set and show bit 0 clear after
-isolation. This can distinguish a change during isolation from a
-change during sleep or resume. It does not establish that an explicit
-bit 10 clear is safe.
+The [noirq observer](#stock-noirq-observer) checks the PMU word
+around the channel 1 callbacks. A useful cycle starts with bit 10
+set and shows bit 0 clear after isolation. Sampling both sides of
+each callback separates changes during the callback from changes
+between the suspend and resume passes.
+
+### Stock noirq observer
+
+Use a fresh private overlay for the matching Android common source
+at `514632557abd`. Follow the [stock build checks](#stock-clock-observer)
+and keep the signed modules and ramdisks unchanged. This build uses
+the existing PM tracepoints. Leave `lib/devres.c` unmodified.
+
+```sh
+python3 -B tests/wlan-reference/test-isolation.py
+overlay=$(mktemp -d)
+mkdir -p "$overlay/lib"
+cp tests/wlan-reference/isolation-observer.c "$overlay/lib/clock-observer.c"
+cat "${ack:?}/lib/Makefile" > "$overlay/lib/Makefile"
+printf '\nobj-y += clock-observer.o\n' >> "$overlay/lib/Makefile"
+```
+
+Check for `shiba-iso armed 3ec8` over UART. The observer maps four
+bytes at PMU offset `0x3ec8` and records up to 32 noirq cycles. It
+filters device callbacks by node and device name and samples the
+PMU word immediately before and after each callback. It buffers
+completed records until the console resumes. Up to four
+`shiba-noirq early` markers indicate that the console resumed
+before the first complete noirq cycle. This USB diagnostic uses
+error priority for the serial reports so a reduced console log
+level can still show them. Check the callback result fields for
+errors. Keep the UART log private and decode the observer records
+locally.
+
+```sh
+python3 -B tests/wlan-reference/isolation_trace.py < "$uart"
+```
+
+| Sample | When the observer reads the PMU word |
+| --- | --- |
+| 1 | Before the noirq suspend pass |
+| 2, 3 | Before and after the channel 1 suspend callback |
+| 4, 5 | After the suspend pass and before the resume pass |
+| 6, 7 | Before and after the channel 1 resume callback |
+| 8 | After the noirq resume pass |
+
+`errors` gives the two callback results. Missing callbacks have
+two `ffffffff` samples and error `-61`. The `mem` counts show entries
+and returns at the [machine suspend tracepoints][machine-trace].
+The observer does no MMIO there. Equal, nonzero counts establish
+that the kernel called the platform suspend operation and it
+returned. Check the stock sleep and wake logs separately to
+establish firmware residency.
+
+### Channel 1 isolation on the Pixel 8
+
+With Wi-Fi enabled, the stock driver isolated the PHY on suspend
+and restored bypass on resume. All 28 complete cycles on the
+temporary GrapheneOS boot gave the same eight samples. All 28
+fell between the Wi-Fi power-on and shutdown messages. Both
+callbacks returned zero and each cycle included one entry and
+one return at the machine suspend tracepoints.
+
+| PMU `0x3ec8` checkpoint | Before | After |
+| --- | --- | --- |
+| Channel 1 suspend callback | `0x4c1` | `0x4c0` |
+| Platform interval between the two noirq passes | `0x4c0` | `0x4c0` |
+| Channel 1 resume callback | `0x4c0` | `0x4c1` |
+
+The outer samples were both `0x4c1`. Bit 0 changed during each
+callback. Bit 10 was set at every checkpoint. The observations
+rule out relying on isolation to clear bit 10. They cannot
+exclude a transient change between samples or establish that
+software can safely clear the bit.
+
+The stock PCI core warned that `dhdpcie_pm_suspend` had not saved
+endpoint state. The same warning appeared on an earlier boot
+that printed only the observer's startup message. Earlier aborts
+without a complete noirq pair do not enter the table.
+
+### Return to NixOS
+
+After a clean Android restart to fastboot and a USB boot of the
+regular NixOS image, two reads one second apart gave `0x000000c0`.
+The boot message reports only bit 0. To check the whole word,
+the host verified the PMU regmap's `range` list and read only
+the line for `0x3ec8` in `15460000.system-controller-pmu_regs`.
+The measurements leave the interval between the last resume and
+the NixOS reads open. Android shutdown, reset and early boot all
+fall within it. All 27 clocks, ELBI controls and GPIOs matched the
+previous idle readings. Both captures of the 36 boot ranges matched.
+
+The [host PHY tests](../tests/handheld-wlan-phy.py) run the Linux
+diagnostic against a simulated PMU. If a request for bypass returns
+`0x4c1`, the driver clears only bit 0, reads `0x4c0` and reports
+`-EIO` because the original `0xc0` was not restored. Starting with
+either `0x4c0` or `0x4c1` returns `-EBUSY` before any PMU update.
+None of these tests requests a hardware change to bit 10.
 
 ## Link setup constraints
 
@@ -2669,10 +2761,13 @@ endpoint stayed in reset with link training disabled.
    the isolation control at bit 0. The stock driver closes the PHY
    input again and requests a local [DBI write][dbi-write] of
    `0x12000` at `0x890` before releasing PERST. The
-   [stock PMU trace](#stock-pmu-results) showed bit 10 set. The
-   trace did not show the corresponding clear. Check the
-   [suspend and resume boundaries](#where-to-sample-isolation)
-   before attempting to change bit 10.
+   [stock PMU trace](#stock-pmu-results) showed bit 10 set, and it
+   [remained set across isolation](#channel-1-isolation-on-the-pixel-8).
+   The [regular NixOS boot](#return-to-nixos) saw bit 10 clear.
+   Sample the PMU at stock shutdown, after the Wi-Fi power-off
+   request and as close to restart as the console permits. Check
+   the first NixOS sample before any PHY test. Keep the existing
+   bit 0 write restriction while narrowing down when bit 10 clears.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -2688,6 +2783,7 @@ endpoint stayed in reset with link training disabled.
    binding a driver. Keep device firmware and calibration data private.
 
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
+[machine-trace]: https://android.googlesource.com/kernel/common/+/514632557abd/kernel/power/suspend.c#466
 [poweroff-isolation]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4106
 [isolation-default]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2262
 [suspend-isolation]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5823
