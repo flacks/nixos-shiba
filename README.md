@@ -73,6 +73,9 @@ The [PHY input gate](docs/wlan-pcie.md#phy-input-gate-across-the-clock-cycle)
 read `0x04` at all four checkpoints on two further boots.
 In [five stock cycles](docs/wlan-pcie.md#stock-input-gate-readback),
 writing `3` gave `0x07` and writing `0` restored `0x04`.
+NixOS reproduced that [gate cycle on three boots](docs/wlan-pcie.md#gate-and-source-tests-under-reset)
+and switched to the external PLL and back on two of them.
+Internal lock stayed clear in all four samples with that source selected.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

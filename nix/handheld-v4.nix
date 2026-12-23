@@ -97,6 +97,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-level.patch
       ../patches/shiba-wlan-level-pll.patch
       ../patches/shiba-wlan-input.patch
+      ../patches/shiba-wlan-gate.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

@@ -798,26 +798,103 @@ Use the stock write values and check the complete readbacks
 separately. In particular, avoid writing back a saved `0x04` or
 expecting a zero readback after writing zero.
 
+## Gate and source tests under reset
+
+The [temporary USB kernel](#one-channel-1-isolation-cycle) has two
+separate one-shot controls. Run the [read-only checks](#read-only-check)
+first. Use a fresh boot for each action. The controls share a single
+attempt, including on error. Both keep PERST low and WL_REG_ON a low
+input. They do not touch endpoint power, PMA resets, calibration or
+link training.
+
+First test the gate with the PHY still on the oscillator.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-gate'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The driver requires the same gate value of `0x04` before startup
+and after external lock. It also requires the internal status word
+to be zero at both points. It writes `3` to PHY `0x032c`, checks
+for `0x07`, writes `0` and checks for `0x04`. It uses the
+[stock write values](#stock-input-gate-readback) but waits for
+external lock before opening the gate.
+
+Only after confirming restoration, reboot into the same temporary
+image and repeat the read-only checks. Use the other control to
+test source selection during the gate cycle.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-source'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+With the gate open and the external PLL locked, this action changes
+SOC `0x4004` from `0x07` through `0x03` to `0x33`, matching the
+[first stock startup](#clock-selection-and-shutdown). The return
+through `0x03` to `0x07` is specific to this test. The stock driver
+leaves the external source selected at shutdown.
+
+The driver reverses only known selector states and requires TCXO
+before closing the input gate. It allows one cleanup retry and
+reports any retry as a failed trial. If it cannot verify restoration,
+it skips upstream clock shutdown and proceeds to isolation and PERST
+cleanup. Reboot and check the baseline before further tests.
+
+In a successful `PHY gate` report, `open`, `selected` and `restored`
+are paired reads of internal PLL status at PHY `0x0a80`. The
+`selected` field appears only in the source test. Require the
+[four gate samples](#phy-input-gate-across-the-clock-cycle), joint
+clock report, isolation confirmation and PERST confirmation in order.
+
+The first USB boot tested the gate alone. Two further boots of the
+same image tested source selection. Serial and kernel logs agreed.
+The first line below is from the gate test. Both source tests
+produced the second line.
+
+```text
+PHY gate 032c=04/07/04 source=07 open=00000000 restored=00000000
+PHY gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000
+```
+
+The gate readbacks matched the stock cycles. The external PLL
+reported lock on each boot. All 40 reads of internal status were
+zero, including the four taken with the external source selected.
+These brief checks leave PMA reset and calibration untouched.
+They do not establish whether the PHY can lock after initialization.
+
+Independent pinctrl polling saw PERST driven low in 6, 8 and 7
+consecutive samples out of 62 per boot. WL_REG_ON stayed low.
+All 24 follow-up checks matched the original five pins, 27 clock
+settings and three ELBI controls. All three boots and the return
+to the regular image passed automatic unlock, the encrypted header
+check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
+
+The host model injected 116 register and 15 PMU faults in the gate
+test and 131 register and 17 PMU faults in the source test. It also
+checked dropped writes, stuck controls and unexpected readbacks.
+The image packer requires all eight PHY test controls in the test
+profile and rejects any of them in the regular development image.
+
 ## Remaining work
 
-1. Test the gate alone under PERST with the external PLL locked
-   and TCXO selected. Require `0x04` before the test, `0x07` after
-   writing `3`, and `0x04` after writing `0`. Establish a separate
-   recovery path for the source at `soc + 0x4004`.
-   The [stock probe][probe] also invokes a separate
-   [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
-   using PMU offset `0x3ecc`. Keep that separate from the channel 1
-   isolation control at `0x3ec8`.
-2. Check channel 1 reset state before calibration. The stock
+1. Check channel 1 reset state before calibration. The stock
    [ELBI dump](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2668)
    covers the device type at `0x0080` and pending-request control
    at `0x03d8`. It stops at `0x047c`, well before the three
    [PMA reset writes][pulse] at `0x1404`, `0x1408` and `0x1400`.
-3. Bring up the channel 1 PHY, endpoint power and reset sequence.
+   The [stock probe][probe] also invokes a separate
+   [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
+   using PMU offset `0x3ecc`. Keep that separate from the channel 1
+   isolation control at `0x3ec8`.
+2. Bring up the channel 1 PHY, endpoint power and reset sequence.
    Check link training and read the PCI ID before attempting DMA or
    loading firmware. Verify interrupt routing and HSI2 DMA constraints
    independently.
-4. Resolve radio support. The current kernel's
+3. Resolve radio support. The current kernel's
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
    Check chip initialization and firmware protocol support before

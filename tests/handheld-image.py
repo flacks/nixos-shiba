@@ -116,13 +116,23 @@ with tempfile.TemporaryDirectory() as tmp:
                 shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
-        if phy:
-            for name in ("phy", "pll", "state"):
-                missing = [s for s in symbols if not s.endswith(f" shiba_wlan_{name}_set")]
-                (altered / "System.map").write_text("\n".join(missing) + "\n")
+        if development:
+            for name in ("phy", "pll", "state", "level", "joint", "input", "gate", "source"):
+                symbol = f"shiba_wlan_{name}_set"
+                wrong = [s for s in symbols if not s.endswith(" " + symbol)]
+                if not phy:
+                    wrong.append(f"{base} t {symbol}")
+                (altered / "System.map").write_text("\n".join(wrong) + "\n")
                 pack(dest, "Unexpected WLAN PHY test", kernel=altered)
             shutil.copyfile(kernel / "System.map", altered / "System.map")
-        if development:
+            for trigger in (b"shiba-wlan-gate\0", b"shiba-wlan-source\0"):
+                image = (kernel / "Image").read_bytes()
+                image = image.replace(trigger, b"X" * len(trigger)) if phy else image + trigger
+                (altered / "Image").write_bytes(image)
+                (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                pack(dest, "Unexpected WLAN PHY test", kernel=altered)
+            for name in ("Image", "Image.sha256"):
+                shutil.copyfile(kernel / name, altered / name)
             for symbol in ("shiba_wlan_init", "shiba_wlan_clocks_show", "shiba_wlan_elbi_show",
                            "shiba_wlan_perst_set"):
                 missing = [s for s in symbols if not s.endswith(" " + symbol)]
