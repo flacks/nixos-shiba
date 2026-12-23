@@ -96,7 +96,7 @@ static unsigned input_writes;
 static u32 input, source;
 static unsigned steps;
 static bool access_lost;
-static unsigned down_samples, post_down_reads;
+static unsigned down_samples, post_down_reads, post_down_delay;
 static unsigned pmu_checks;
 static u32 level;
 static unsigned inject, accesses, level_samples[4];
@@ -126,9 +126,19 @@ enum fault {
     PMA_BUSY, PLL_TIMEOUT, CDR_TIMEOUT, OC_TIMEOUT, CAL_RADIO, DROP_NAK, DROP_CLEAR_NAK,
     DOWN_BAD, STALE_LOCK, LATE_PLL_LOSS, RETRY_NAK, DOWN_GATE,
     DOWN_PMU, DOWN_IO, DOWN_OTHER, DOWN_FIRST_IO, DOWN_SECOND_IO,
-    DOWN_CHANGE, DOWN_RESET_HIGH, DOWN_RADIO_HIGH, DOWN_INVALID
+    DOWN_CHANGE, DOWN_RESET_HIGH, DOWN_RADIO_HIGH, DOWN_INVALID, DOWN_ALREADY_OFF,
+    DOWN_CTRL_DRIFT, DOWN_NO_CLEAR, DOWN_BAD_READBACK, DOWN_READBACK_DRIFT, DOWN_END
 };
 static enum fault fault;
+static bool down_fault(void) { return fault >= DOWN_PMU && fault < DOWN_END; }
+static bool down_gate_read(void)
+{
+    return !cal_trial && (fault == DOWN_PMU || (fault >= DOWN_INVALID && fault < DOWN_END));
+}
+static bool down_gate_clear(void)
+{
+    return down_gate_read() && (fault == DOWN_PMU || fault >= DOWN_NO_CLEAR);
+}
 static unsigned claims, mapped, low, waited, sets, clears, reads, samples, reports, errors;
 static unsigned writes, polls, delays;
 static u32 gate;
@@ -300,8 +310,9 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
     }
     assert(sets && clears < 2);
     if (joint_trial) {
-        if (fault >= DOWN_PMU && fault <= DOWN_INVALID) {
-            assert(access_lost && gate == 0x10141 && level == 0x14 && source == 7 && input == 4);
+        if (down_fault()) {
+            assert(access_lost && level == 0x14 && source == 7 && input == 4);
+            assert(gate == (down_gate_clear() && fault != DOWN_NO_CLEAR ? 0x10140U : 0x10141U));
         } else if (fault == DOWN_GATE) {
             assert(gate == 0x10141 && level == 0x14 && source == 7 && !input);
         } else if (fault == OSC_REOPEN || fault == RETRY_REOPEN) {
@@ -330,7 +341,7 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
         return -EIO;
     if (fault == SECOND_CHANGE && reads == 3) m->value |= 0x40;
     *v = m->value;
-    if (fault >= DOWN_PMU && fault <= DOWN_INVALID && settle && !clears) {
+    if (down_fault() && settle && !clears) {
         access_lost = true;
         down_samples++;
         if (fault == DOWN_IO || (fault == DOWN_FIRST_IO && down_samples == 1) ||
@@ -373,6 +384,11 @@ static void usleep_range(int min, int max)
 static void udelay(int us)
 {
     assert(low && sets && !clears);
+    if (access_lost && down_fault()) {
+        assert(down_gate_clear() && us == 10 && post_down_reads == 2 && !post_down_delay);
+        post_down_delay++;
+        return;
+    }
     if (us == 1) {
         assert(pma_trial && (down_writes == 6 || down_writes == 7));
         assert(down_delays++ == down_writes - 6);
@@ -392,6 +408,15 @@ static void writel(u32 value, void *address)
     if (joint_trial) {
         assert(mapped == 3U + reset_trial + cal_trial && low && en.taken && rst.taken && pmu.value == 1 && !clears);
         assert(steps < sizeof(order) - 1);
+        if (access_lost && down_fault()) {
+            assert(down_gate_clear() && address == status && down_samples == 2);
+            assert(post_down_reads == 1 && writes == 1 && gate == 0x10141 && value == 0x10140);
+            assert(level == 0x14 && source == 7 && input == 4);
+            order[steps++] = 'S';
+            writes++;
+            if (fault != DOWN_NO_CLEAR) gate = value;
+            return;
+        }
         assert(!access_lost);
         if (address == apb + 0x3a4) {
             assert(reset_trial && source == 0x33 && input == 7 && gate == 0x10141 && level == 0x15);
@@ -594,11 +619,21 @@ static u32 readl(void *p)
 {
     void *addresses[] = {status, status + 0x34, window, window + 4};
     assert(low && pmu.value == 1 && mapped == 2U + uses_phy + reset_trial + cal_trial && sets == 1 && !clears);
-    if (access_lost && (fault == DOWN_PMU || fault == DOWN_INVALID)) {
-        assert(!cal_trial && p == status && down_samples == 2 && !post_down_reads);
-        assert(settle && gate == 0x10141 && level == 0x14 && source == 7 && input == 4);
+    if (access_lost && down_fault()) {
+        assert(down_gate_read() && p == status && down_samples == 2);
+        assert(settle && level == 0x14 && source == 7 && input == 4);
         post_down_reads++;
-        return fault == DOWN_INVALID ? ~0U : gate;
+        if (post_down_reads == 1) {
+            assert(writes == 1 && gate == 0x10141);
+            if (fault == DOWN_INVALID) return ~0U;
+            if (fault == DOWN_ALREADY_OFF) return 0x10140;
+            if (fault == DOWN_CTRL_DRIFT) return 0x10143;
+        } else {
+            assert(down_gate_clear() && post_down_reads == 2 && writes == 2);
+            if (fault == DOWN_BAD_READBACK) return ~0U;
+            if (fault == DOWN_READBACK_DRIFT) return 0x10142;
+        }
+        return gate;
     }
     if (joint_trial) {
         assert(!access_lost);
@@ -885,7 +920,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     pma_trial = cal_trial || mode == SHIBA_WLAN_DOWN;
     reset_trial = mode == SHIBA_WLAN_RESET || pma_trial;
     resets = programmed = down_writes = down_delays = settle = nak = nak_clears = state204 = 0;
-    down_samples = post_down_reads = 0;
+    down_samples = post_down_reads = post_down_delay = 0;
     memset(lock_polls, 0, sizeof(lock_polls));
     pcs_res.start = which == PCS_RANGE ? 0x13150000 : 0x13140000;
     pcs_res.len = which == PCS_SIZE ? 0x1000 : 0x5000;
@@ -947,13 +982,21 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     if (which == JOINT_PMU) assert(pmu_checks >= inject);
     if (which == DOWN_BAD) assert(strstr(messages[0], "0208=0 "));
     if (which == STALE_LOCK) assert(strstr(messages[0], "0a80=1"));
-    if (which >= DOWN_PMU && which <= DOWN_INVALID) {
+    if (down_fault()) {
         assert(ret == -EHOSTDOWN && access_lost && !nak && down_writes == 10);
-        bool probe = !cal_trial && (which == DOWN_PMU || which == DOWN_INVALID);
-        assert(post_down_reads == probe && down_samples == 3); /* includes isolation restore */
-        if (probe)
-            assert(strstr(messages[0], which == DOWN_INVALID ? "c700=ffffffff" : "c700=00010141"));
-        if (which == DOWN_PMU) assert(strstr(messages[probe], "PMU=000000c1/000000c1 errors=0/0"));
+        assert(down_samples == 3); /* includes isolation restore */
+        assert(post_down_reads == (unsigned)down_gate_read() + down_gate_clear());
+        assert(post_down_delay == down_gate_clear());
+        if (down_gate_clear()) {
+            const char *expected = which == DOWN_NO_CLEAR ? "00010141/00010141 unconfirmed" :
+                which == DOWN_BAD_READBACK ? "00010141/ffffffff unconfirmed" :
+                which == DOWN_READBACK_DRIFT ? "00010141/00010142 unconfirmed" :
+                "00010141/00010140 cleared";
+            assert(strstr(messages[0], expected));
+        } else if (down_gate_read()) {
+            assert(strstr(messages[0], "clear skipped"));
+        }
+        if (which == DOWN_PMU) assert(strstr(messages[down_gate_read()], "PMU=000000c1/000000c1 errors=0/0"));
         if (which == DOWN_IO) assert(strstr(messages[0], "errors=-5/-5"));
     } else if (which == DOWN_GATE) {
         assert(strstr(messages[0], "PMA shutdown input=00000000 source=00000007"));
@@ -1205,8 +1248,10 @@ int main(void)
         input_test(mode, STUCK_INPUT, "LGIABFDFRTCC");
         input_test(mode, STUCK_SOURCE, "LGIABFDFRR");
         input_test(mode, DOWN_GATE, "LGIABFDFRTCO");
-        for (enum fault f = DOWN_PMU; f <= DOWN_INVALID; f++)
-            input_test(mode, f, "LGIABFDFRTCO");
+        for (enum fault f = DOWN_PMU; f < DOWN_END; f++) {
+            bool clear = mode == SHIBA_WLAN_DOWN && (f == DOWN_PMU || f >= DOWN_NO_CLEAR);
+            input_test(mode, f, clear ? "LGIABFDFRTCOS" : "LGIABFDFRTCO");
+        }
         printf("PMA %s passed %u MMIO and %u PMU faults.\n",
                mode == SHIBA_WLAN_DOWN ? "shutdown" : "calibration", io, pm);
     }

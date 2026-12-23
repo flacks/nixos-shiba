@@ -1,0 +1,101 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 59b1f6d29cde78792a765116e1b5f89e1d953feb..51f2abfc662cbdbc881cb7207ba2ce99c06fd826 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -440,6 +440,7 @@ enum shiba_wlan_action {
+ /* Measured with a bit-0-only RMW on Shiba. Never write bits 7:6. */
+ #define SHIBA_PHY_ISOLATED	0xc0
+ #define SHIBA_PHY_ACTIVE	0x01
++#define SHIBA_PLL_CTRL_GATED	0x00010140U
+ #define SHIBA_PLL_INIT		BIT(0)
+ #define SHIBA_PLL_LOCK		BIT(2)
+ #define SHIBA_PHY_PLL_STATUS	0xa80
+@@ -514,7 +515,7 @@ struct shiba_phy_state {
+ 
+ static bool shiba_pll_gated(const struct shiba_pll_sample *s)
+ {
+-	return s->control == 0x00010140 && !s->status && s->source == SHIBA_SOURCE_TCXO;
++	return s->control == SHIBA_PLL_CTRL_GATED && !s->status && s->source == SHIBA_SOURCE_TCXO;
+ }
+ 
+ static bool shiba_pll_idle(const struct shiba_pll_sample *s)
+diff --git a/drivers/soc/samsung/shiba-wlan-pma.h b/drivers/soc/samsung/shiba-wlan-pma.h
+index c81788df0b43c3b362a106b4e810972e76ef0041..7e06b370df374def29730714a5f2243245ef5aeb 100644
+--- a/drivers/soc/samsung/shiba-wlan-pma.h
++++ b/drivers/soc/samsung/shiba-wlan-pma.h
+@@ -175,7 +175,28 @@ static int shiba_pma_restore_nak(const struct shiba_phy_io *regs)
+ /* Observed at the stock channel 1 gate read after initial power-down. */
+ #define SHIBA_PMA_DOWN_BYPASS	0xc1
+ 
+-static int shiba_pma_check_access(const struct shiba_phy_io *regs, bool probe_gate)
++/*
++ * Restrict this path to UDBG + 0xc700. Clear our request once, flush
++ * it with the same register and allow the stock 10 us delay.
++ * The readback says nothing about lock status at +0xc734.
++ */
++static void shiba_pma_clear_request(void __iomem *udbg)
++{
++	u32 control = readl(udbg);
++	u32 after;
++
++	if (control != (SHIBA_PLL_CTRL_GATED | SHIBA_PLL_INIT)) {
++		pr_err("PMA shutdown UDBG c700=%08x clear skipped\n", control);
++		return;
++	}
++	writel(control & ~SHIBA_PLL_INIT, udbg);
++	after = readl(udbg);
++	udelay(10);
++	pr_err("PMA shutdown UDBG c700=%08x/%08x %s\n", control, after,
++	       after == SHIBA_PLL_CTRL_GATED ? "cleared" : "unconfirmed");
++}
++
++static int shiba_pma_check_access(const struct shiba_phy_io *regs, bool clear_request)
+ {
+ 	unsigned int first = ~0U, last = ~0U;
+ 	int ret, retry;
+@@ -187,18 +208,11 @@ static int shiba_pma_check_access(const struct shiba_phy_io *regs, bool probe_ga
+ 	/* A completed power-down can change status without a software PMU write. */
+ 	usleep_range(1000, 1500);
+ 	retry = regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &last);
+-	/*
+-	 * Sample only UDBG + 0xc700. The stock probe accesses this word
+-	 * with both status bits set. Keep the PHY inaccessible and leave
+-	 * the PLL request alone regardless of the value returned.
+-	 */
+-	if (probe_gate && !ret && !retry && first == SHIBA_PMA_DOWN_BYPASS &&
++	if (clear_request && !ret && !retry && first == SHIBA_PMA_DOWN_BYPASS &&
+ 	    last == first && !shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT) &&
+-	    !shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN)) {
+-		u32 control = readl(regs->udbg);
++	    !shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN))
++		shiba_pma_clear_request(regs->udbg);
+ 
+-		pr_err("PMA shutdown UDBG c700=%08x\n", control);
+-	}
+ 	pr_err("PMA shutdown PMU=%08x/%08x errors=%d/%d\n", first, last, ret, retry);
+ 	if (retry || last != SHIBA_PHY_ACTIVE)
+ 		return -EHOSTDOWN;
+@@ -206,11 +220,11 @@ static int shiba_pma_check_access(const struct shiba_phy_io *regs, bool probe_ga
+ }
+ 
+ /*
+- * The input is closed and TCXO selected. Leave the external PLL running
+- * for the caller to check the gate, including on calibration timeout.
++ * The input is closed and TCXO selected. The caller handles normal PLL
++ * shutdown when the PHY stays accessible, including on calibration timeout.
+  */
+ static int shiba_pma_shutdown(const struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t,
+-			      bool probe_gate)
++			      bool clear_request)
+ {
+ 	u32 level, gate, source;
+ 	int access, ret = 0;
+@@ -237,7 +251,7 @@ static int shiba_pma_shutdown(const struct shiba_phy_io *regs, struct shiba_phy_
+ 	}
+ 	if (shiba_pma_power_down(regs))
+ 		ret = -EIO;
+-	access = shiba_pma_check_access(regs, probe_gate && !ret);
++	access = shiba_pma_check_access(regs, clear_request && !ret);
+ 	if (access == -EHOSTDOWN)
+ 		return access;
+ 	if (access)
