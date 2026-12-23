@@ -79,6 +79,9 @@ Internal lock stayed clear in all four samples with that source selected.
 On two further boots the [controller type and pending-request setting](docs/wlan-pcie.md#inherited-controller-setup)
 read `4` and `0` in all 66 reports. The stock driver sets the latter
 to `1` between reset assertion and PHY programming.
+Three [stock reset cycles](docs/wlan-pcie.md#stock-reset-and-shutdown-results)
+matched all 83 calibration offsets in order. Shutdown pulsed the
+controller power reset before the PHY power-down writes.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

@@ -959,12 +959,101 @@ for ELBI `0x1408`.
 [bcm-settings]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#451
 [phy-debug]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3729
 
+## Passive reset observer
+
+Use the [stock clock observer](#stock-clock-observer) with a fresh
+overlay. Append the following line to the overlay Makefile. This
+mode excludes gate readback. Keep the unmodified stock SCSI Makefile
+and check the built image for unrelated diagnostic initializers.
+
+```sh
+printf 'CFLAGS_clock-observer.o += -DSHIBA_ELBI_TRACE\n' >> "$overlay/lib/Makefile"
+```
+
+Require the `shiba-clk passive ELBI` marker and five distinct mappings.
+The observer subscribes only to completed 32-bit reads and writes.
+It makes no MMIO accesses of its own. It watches the Wi-Fi controller's
+managed mappings, including ELBI at `0x13120000` and PCS at `0x13140000`.
+An offset has meaning only within its register window.
+
+| Record | Window and offsets (hex) | Captured data |
+| --- | --- | --- |
+| W, R | ELBI `0054`, `0080`, `03a0`, `03a4`, `03d8`, `1078`, `1400`, `1404`, `1408` | Driver write or read value |
+| W | SOC `4000`, `4004`, UDBG `c700`, `c800`, PHY `032c` | Driver write value |
+| R | UDBG `c734`, PHY `0a80`, `15c0`, `140c` | Same masked polls as the clock observer |
+| P | Other aligned PHY writes | Offset only |
+| C | Aligned PCS writes | Offset only |
+
+W and R records leave the last two fields zero. P and C records
+end after the offset. Preserve duplicate writes. Only successive
+identical lock and calibration polls are coalesced. The worker emits
+up to 32 events per round from a 512-event buffer. Check sequence
+numbers before comparing cycles. A write event confirms what the
+driver requested. It cannot confirm a register's resulting state.
+
+The [trace checker](../tests/wlan-reference/reset_trace.py) accepts a
+private serial log with one complete passive capture. It compares the
+recorded operations to the [one-lane Broadcom sequence](#channel-1-reset-and-calibration-order).
+It checks the probe, three complete cycles and the prefix at the end
+of the buffer. A first poll may already have the requested bit set.
+The checker prints only event ranges and diagnostics.
+
+```sh
+python3 -B tests/wlan-reference/reset_trace.py < "$private_serial_log"
+```
+
+## Stock reset and shutdown results
+
+One USB boot of the temporary Android kernel with the signed drivers
+from GrapheneOS A build `2026121001` captured all 512 events in order
+during startup. The first 11 events were PHY power-down writes
+followed by external PLL gating. No manual Wi-Fi toggle was needed.
+
+| Cycle | Full event range | Slave NAK write | PHY and PCS writes | PMA release | Shutdown through PLL gate |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 11–152 | 38 | 39–121 | 122–124 | 137–152 |
+| 2 | 153–294 | 180 | 181–263 | 264–266 | 279–294 |
+| 3 | 295–437 | 322 | 323–405 | 406–408 | 422–437 |
+
+All three starts wrote device type `4`, pulsed ELBI `0x03a4` through
+`0x0f → 0x0d → 0x0f` and wrote the three PMA reset controls in the
+expected order, first with `1` then with `0`. Each slave NAK write
+of `1` preceded exactly 73 PHY writes and 10 PCS writes. Every offset,
+including the repeated offsets, matched the host model. Events 438–511
+matched the beginning of a fourth cycle through its first 46 PHY writes.
+The observer captured no calibration data values or delay measurements.
+
+After each PMA release, internal PLL lock and offset calibration
+each changed from clear to set. The first clock recovery poll
+already saw bit 4 set in cycles 1 and 2. Cycle 3 needed a second
+poll. Each cycle then closed the PHY input gate, wrote `1` to ELBI
+`0x1078`, wrote `0x421` to UDBG `0xc800` and closed the gate again.
+After setting link-down reset selection to `2`, the driver wrote
+`1` to ELBI `0x1078` again and enabled link training.
+
+In all three [shutdowns][power-reset], the driver wrote `0x14` to
+the level clock and disabled link training. It read `0x0f` from
+ELBI `0x03a4` and wrote `0x0d` then `0x0f`. Ten more PHY writes
+matched the [channel 1 power-down order][powerdown-writes] before
+the final write of `0x00010140` to UDBG `0xc700`.
+
+Those three soft-reset reads were the only observed ELBI reads
+at the selected offsets. The driver issued no further PMA reset,
+device type or slave NAK writes during these shutdowns. The effect
+of the soft reset on those controls remains unknown. In particular,
+the trace provides no evidence that reading the PMA reset registers
+is safe. GrapheneOS returned to the regular NixOS USB image with
+unchanged slot flags, boot ranges and encrypted header digest.
+
+[power-reset]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4053
+[powerdown-writes]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#49
+
 ## Remaining work
 
-1. Observe the stock driver's channel 1 ELBI writes around reset
-   and shutdown without introducing reads of the PMA reset controls.
-   Establish how to restore the idle state before testing reset on
-   NixOS. Keep the later [PMU bit 10 and UDBG updates][after-config]
+1. Model the controller power-reset pulse under PERST with the radio
+   disabled. Check that the clock source, input gate and five ELBI
+   controls can return to their original state before moving on to
+   PMA programming. Keep the later [PMU bit 10 and UDBG updates][after-config]
    separate from calibration.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)

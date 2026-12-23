@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import reset_trace
+
 code = Path(__file__).with_name("clock-observer.c").read_text()
 callbacks = code[code.index("enum shiba_window"):code.index("static void shiba_report")]
 model = r"""
@@ -34,7 +36,9 @@ static u32 level, source = 7, reads;
 #ifdef SHIBA_PHY_GATE_READBACK
 static u32 gate = 4, gate_reads;
 #endif
+#ifndef SHIBA_ELBI_TRACE
 static u32 readl(void *p);
+#endif
 """
 cases = r"""
 static u32 readl(void *p)
@@ -133,6 +137,109 @@ int main(void)
 #endif
 }
 """
+worker = r"""
+#include <stdio.h>
+#undef pr_notice
+#define pr_notice printf
+#define __init
+#define late_initcall(fn)
+#define HZ 100
+struct work_struct { int unused; };
+#define DECLARE_DELAYED_WORK(name, callback) struct work_struct name
+static int subscriptions, pending, fail_read;
+#define register_trace_rwmmio_post_write(fn, cookie) (++subscriptions, 0)
+#define register_trace_rwmmio_post_read(fn, cookie) (fail_read ? -1 : (++subscriptions, 0))
+#define unregister_trace_rwmmio_post_write(fn, cookie) (--subscriptions)
+#define unregister_trace_rwmmio_post_read(fn, cookie) (--subscriptions)
+#define schedule_delayed_work(work, delay) do { \
+    assert(subscriptions == 2 && !pending && delay == HZ); pending++; \
+} while (0)
+"""
+passive = r"""
+int main(void)
+{
+    fail_read = 1;
+    assert(shiba_clock_init() && !subscriptions && !pending);
+    fail_read = 0;
+    assert(!shiba_clock_init() && subscriptions == 2 && pending);
+    static unsigned char controller[0x2000], pcs[0x5000];
+    struct resource e = {0x13120000, sizeof(controller)}, c = {0x13140000, sizeof(pcs)};
+    struct resource s = {0x13130000, sizeof(soc)}, p = {0x13160000, sizeof(phy)};
+    struct resource d = {0x13150000, sizeof(dbg)};
+    struct device port = {"13120000.pcie"}, other = {"12100000.pcie"};
+    shiba_map(&other, &e, controller);
+    shiba_map(&other, &c, pcs);
+    e.len--; c.len--;
+    shiba_map(&port, &e, controller);
+    shiba_map(&port, &c, pcs);
+    assert(!shiba_base[ELBI] && !shiba_base[PCS]);
+    e.len++; c.len++;
+    shiba_map(&port, &e, controller);
+    shiba_map(&port, &c, pcs);
+    shiba_map(&port, &s, soc);
+    shiba_map(&port, &d, dbg);
+    shiba_map(&port, &p, phy);
+    shiba_write(NULL, 0, 0, 1, 32, controller + 0x1404);
+    shiba_write(&port, 0, 0, 1, 16, controller + 0x1404);
+    shiba_write(&port, 0, 0, 1, 32, soc + 0x1404);
+    shiba_write(&port, 0, 0, 1, 32, phy + 0x113);
+    shiba_write(&port, 0, 0, 1, 32, pcs + 0x113);
+    shiba_write(&port, 0, 0, 1, 32, dbg + 0x1404);
+    shiba_read(NULL, 0, 0, 1, 32, phy + 0x1408);
+    shiba_read(NULL, 0, 0, 1, 32, pcs + 0x1408);
+    assert(!shiba_count);
+    const unsigned allowed[] = {0x54, 0x80, 0x3a0, 0x3a4, 0x3d8, 0x1078, 0x1400, 0x1404, 0x1408};
+    for (unsigned off = 0, j = 0; off < sizeof(controller); off += 4) {
+        unsigned n = shiba_count;
+        shiba_write(&port, 0, 0, 0x1234, 32, controller + off);
+        shiba_read(NULL, 0, 0, 0x4321, 32, controller + off);
+        if (j < ARRAY_SIZE(allowed) && off == allowed[j]) {
+            assert(shiba_count == n + 2);
+            assert(shiba_events[n].op == 'W' && shiba_events[n].offset == off);
+            assert(shiba_events[n+1].op == 'R' && shiba_events[n+1].offset == off);
+            assert(shiba_events[n].value == 0x1234 && shiba_events[n+1].value == 0x4321);
+            j++;
+        } else assert(shiba_count == n);
+    }
+    assert(shiba_count == 2 * ARRAY_SIZE(allowed));
+    unsigned n = shiba_count;
+    shiba_write(&port, 0, 0, source, 32, soc + 0x4004);
+    shiba_write(&port, 0, 0, level, 32, soc + 0x4000);
+    shiba_write(&port, 0, 0, 0x421, 32, dbg + 0xc800);
+    shiba_write(&port, 0, 0, 0x10141, 32, dbg + 0xc700);
+    shiba_write(&port, 0, 0, 3, 32, phy + 0x32c);
+    shiba_write(&port, 0, 0, 0xabcd, 32, phy + 0x1408);
+    shiba_write(&port, 0, 0, 0xabcd, 32, phy + 0x1408);
+    shiba_write(&port, 0, 0, 0xabcd, 32, pcs + 0x110);
+    for (int i = 0; i < 10000; i++)
+        shiba_read(NULL, 0, 0, 0x13, 32, phy + 0xa80);
+    assert(shiba_count == n + 9 && !reads);
+    for (unsigned i = n; i < n+5; i++) assert(shiba_events[i].op == 'W');
+    assert(shiba_events[n+4].value == 3 && shiba_events[n+4].offset == 0x32c);
+    for (unsigned i = n+5; i < n+8; i++) {
+        assert(shiba_events[i].op == (i == n+7 ? 'C' : 'P'));
+        assert(shiba_events[i].offset == (i == n+7 ? 0x110 : 0x1408));
+        assert(!shiba_events[i].value);
+    }
+    assert(shiba_events[n+8].op == 'R' && shiba_events[n+8].value == 1);
+    for (unsigned i = 0; i < shiba_count; i++)
+        assert(!shiba_events[i].level && !shiba_events[i].source);
+    shiba_unmap(controller); shiba_unmap(pcs);
+    shiba_write(&port, 0, 0, 1, 32, controller + 0x1404);
+    shiba_record(ELBI, controller, 'W', 0x1404, 1);
+    shiba_write(&port, 0, 0, 1, 32, pcs + 0x110);
+    assert(shiba_count == n + 9);
+    for (unsigned i = 0; i < 520; i++) shiba_write(&port, 0, 0, 1, 32, phy);
+    assert(shiba_full && shiba_count == 512 && !shiba_lock);
+    for (int i = 0; i < 16; i++) {
+        assert(pending && subscriptions == 2);
+        pending = 0;
+        shiba_report(&shiba_work);
+        printf("batch\n");
+    }
+    assert(!subscriptions && !pending);
+}
+"""
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "clock"
     for flags in ([], ["-DSHIBA_PHY_GATE_READBACK"]):
@@ -140,4 +247,63 @@ with tempfile.TemporaryDirectory() as tmp:
                         *flags, "-O2", "-x", "c", "-", "-o", exe],
                        input=model + callbacks + cases, text=True, check=True)
         subprocess.run([exe], check=True)
-print("Both clock observers passed mapping, paired reads, poll filtering, detach and capture limits.")
+    report = code[code.index("static void shiba_report"):]
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+                    "-DSHIBA_ELBI_TRACE", "-O2", "-x", "c", "-", "-o", exe],
+                   input=model + callbacks + worker + report + passive, text=True, check=True)
+    lines = subprocess.check_output([exe], text=True).splitlines()
+    assert lines[:2] == ["shiba-clk armed", "shiba-clk passive ELBI"]
+    assert lines[-2:] == ["shiba-clk stopped count=512", "batch"]
+    batches = [i for i, line in enumerate(lines) if line == "batch"]
+    assert batches == [34 + 33 * i for i in range(15)] + [530]
+    events = [line.split() for line in lines[2:-2] if line != "batch"]
+    assert len(events) == 512
+    for i, fields in enumerate(events):
+        assert fields[:2] == ["shiba-clk", f"{i:03d}"]
+        assert len(fields) == (4 if fields[2] in ("P", "C") else 7)
+print("Clock and passive reset observers passed mapping, filtering, detach and capture limits.")
+
+
+def check_trace():
+    def cycle(source, cdr):
+        phases = [reset_trace.START, source, reset_trace.RESET, reset_trace.PROGRAM,
+                  reset_trace.RELEASE, reset_trace.SHUTDOWN]
+        return [word.rstrip("?") for phase in phases for word in phase.split()
+                if word != "Rc734=0?" and (cdr or word != "R15c0=0?")]
+
+    first = cycle("W4004=3 W4004=33", False)
+    repeat = cycle("W4004=33 W4004=33", False)
+    extra_poll = cycle("W4004=33 W4004=33", True)
+    events = (reset_trace.POWER_DOWN.split() + first + repeat + extra_poll + repeat)[:512]
+    assert len(first) == 142 and len(extra_poll) == 143
+    assert sum(word.startswith("P") for word in reset_trace.PROGRAM.split()) == 73
+    assert sum(word.startswith("C") for word in reset_trace.PROGRAM.split()) == 10
+    rows = ["armed", "passive ELBI"] + [f"mapped {n}" for n in (3, 0, 1, 2, 4)]
+    for i, event in enumerate(events):
+        op, _, value = event.partition("=")
+        tail = f" {int(value, 16):08x} 00000000 00000000" if value else ""
+        rows.append(f"{i:03d} {op[0]} {op[1:]}{tail}")
+    rows.append("stopped count=512")
+
+    def report(records):
+        serial = [b"unrelated message\n"] + [f"[   1.2] shiba-clk {r}\r\n".encode() for r in records]
+        return reset_trace.compare(reset_trace.read_events(serial))
+
+    assert report(rows) == ([(11, 152), (153, 294), (295, 437)], 438)
+    for i, bad in [(1, "gate readback"), (2, "mapped 4"), (7, rows[8]),
+                   (7 + 32, "032 W 1408 00000001 00000000 00000000"),
+                   (7 + 65, "065 P 0518"), (7 + 112, "112 P 0190"),
+                   (7 + 121, "121 C 0110 00000000"), (7 + 126, "126 R 0a80 00000000 00000000 00000000"),
+                   (7 + 139, "139 R 03a4 0000000d 00000000 00000000"),
+                   (-2, "511 P ffff"), (-1, "stopped count=511")]:
+        changed = rows.copy()
+        changed[i] = bad
+        try:
+            report(changed)
+        except ValueError:
+            continue
+        raise AssertionError(f"Accepted invalid record {i}")
+
+
+check_trace()
+print("Passive trace checker passed three cycles, a partial tail and 11 rejected mutations.")

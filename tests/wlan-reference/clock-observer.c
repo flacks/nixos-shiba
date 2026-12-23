@@ -10,7 +10,7 @@
 
 #include "clock-observer.h"
 
-enum shiba_window { SOC, UDBG, PHY, NR_WINDOWS };
+enum shiba_window { SOC, UDBG, PHY, ELBI, PCS, NR_WINDOWS };
 static void __iomem *shiba_base[NR_WINDOWS];
 static DEFINE_RAW_SPINLOCK(shiba_lock);
 
@@ -25,7 +25,14 @@ struct shiba_event {
 	char op;
 };
 
+#ifdef SHIBA_ELBI_TRACE
+#ifdef SHIBA_PHY_GATE_READBACK
+#error "ELBI tracing must not issue MMIO reads"
+#endif
+static struct shiba_event shiba_events[512];
+#else
 static struct shiba_event shiba_events[128];
+#endif
 static unsigned int shiba_count;
 static bool shiba_full;
 
@@ -42,6 +49,12 @@ void shiba_map(struct device *dev, const struct resource *res, void __iomem *ptr
 		win = UDBG;
 	else if (res->start == 0x13160000 && resource_size(res) == 0x3000)
 		win = PHY;
+#ifdef SHIBA_ELBI_TRACE
+	else if (res->start == 0x13120000 && resource_size(res) == 0x2000)
+		win = ELBI;
+	else if (res->start == 0x13140000 && resource_size(res) == 0x5000)
+		win = PCS;
+#endif
 	else
 		return;
 
@@ -72,7 +85,7 @@ static void shiba_record(enum shiba_window win, void __iomem *base, char op,
 	raw_spin_lock_irqsave(&shiba_lock, flags);
 	if (!base || base != shiba_base[win] || shiba_full)
 		goto out;
-	if (op == 'R' && shiba_count) {
+	if (op == 'R' && win != ELBI && shiba_count) {
 		struct shiba_event *last = &shiba_events[shiba_count - 1];
 
 		if (last->op == op && last->offset == offset && last->value == value)
@@ -82,6 +95,7 @@ static void shiba_record(enum shiba_window win, void __iomem *base, char op,
 		shiba_full = true;
 		goto out;
 	}
+#ifndef SHIBA_ELBI_TRACE
 	/*
 	 * Read only during the driver's own write to this window. Tracing
 	 * is off for this file so the reads cannot re-enter the callbacks.
@@ -94,10 +108,34 @@ static void shiba_record(enum shiba_window win, void __iomem *base, char op,
 	if (win == PHY && offset == 0x032c && (op == 'B' || op == 'A'))
 		e.gate = readl(base + 0x032c);
 #endif
+#endif
 	shiba_events[shiba_count++] = e;
 out:
 	raw_spin_unlock_irqrestore(&shiba_lock, flags);
 }
+
+#ifdef SHIBA_ELBI_TRACE
+/* Observe only the driver's own accesses, including any reset reads. */
+static void shiba_elbi(char op, unsigned long addr, u32 value)
+{
+	void __iomem *base = READ_ONCE(shiba_base[ELBI]);
+	unsigned long off = addr - (unsigned long)base;
+
+	switch (off) {
+	case 0x0054: /* LTSSM */
+	case 0x0080: /* device type */
+	case 0x03a0: /* link-down reset selection */
+	case 0x03a4: /* soft reset */
+	case 0x03d8: /* slave pending NAK */
+	case 0x1078: /* end of PHY setup */
+	case 0x1400:
+	case 0x1404:
+	case 0x1408: /* PMA resets */
+		shiba_record(ELBI, base, op, off, value);
+		break;
+	}
+}
+#endif
 
 static void shiba_write(void *data, unsigned long caller, unsigned long parent,
 			u64 val, u8 width, volatile void __iomem *addr)
@@ -107,6 +145,31 @@ static void shiba_write(void *data, unsigned long caller, unsigned long parent,
 
 	if (width != 32)
 		return;
+#ifdef SHIBA_ELBI_TRACE
+	if (!data)
+		return;
+	shiba_elbi('W', (unsigned long)addr, val);
+	base = READ_ONCE(shiba_base[SOC]);
+	off = (unsigned long)addr - (unsigned long)base;
+	if (off == 0x4000 || off == 0x4004)
+		shiba_record(SOC, base, 'W', off, val);
+	base = READ_ONCE(shiba_base[UDBG]);
+	off = (unsigned long)addr - (unsigned long)base;
+	if (off == 0xc700 || off == 0xc800)
+		shiba_record(UDBG, base, 'W', off, val);
+
+	/* Keep only offsets for calibration, including repeated writes. */
+	base = READ_ONCE(shiba_base[PHY]);
+	off = (unsigned long)addr - (unsigned long)base;
+	if (off == 0x032c)
+		shiba_record(PHY, base, 'W', off, val);
+	else if (off < 0x3000 && !(off & 3))
+		shiba_record(PHY, base, 'P', off, 0);
+	base = READ_ONCE(shiba_base[PCS]);
+	off = (unsigned long)addr - (unsigned long)base;
+	if (off < 0x5000 && !(off & 3))
+		shiba_record(PCS, base, 'C', off, 0);
+#else
 	base = READ_ONCE(shiba_base[SOC]);
 	off = (unsigned long)addr - (unsigned long)base;
 	if (off == 0x4000 || off == 0x4004) {
@@ -125,6 +188,7 @@ static void shiba_write(void *data, unsigned long caller, unsigned long parent,
 	if (data)
 		shiba_record(PHY, base, 'W', 0x032c, val);
 #endif
+#endif
 }
 
 static void shiba_read(void *data, unsigned long caller, unsigned long parent,
@@ -135,6 +199,9 @@ static void shiba_read(void *data, unsigned long caller, unsigned long parent,
 
 	if (width != 32)
 		return;
+#ifdef SHIBA_ELBI_TRACE
+	shiba_elbi('R', (unsigned long)addr, val);
+#endif
 	base = READ_ONCE(shiba_base[UDBG]);
 	if ((unsigned long)addr - (unsigned long)base == 0xc734)
 		shiba_record(UDBG, base, 'R', 0xc734, val & BIT(2));
@@ -151,11 +218,16 @@ static DECLARE_DELAYED_WORK(shiba_work, shiba_report);
 static void shiba_report(struct work_struct *work)
 {
 	static unsigned int sent, rounds;
+	unsigned int limit = ARRAY_SIZE(shiba_events);
 	struct shiba_event e;
 	unsigned long flags;
 	bool done;
 
-	for (;;) {
+#ifdef SHIBA_ELBI_TRACE
+	/* Bound serial traffic per worker invocation during Android startup. */
+	limit = sent + 32;
+#endif
+	while (sent < limit) {
 		raw_spin_lock_irqsave(&shiba_lock, flags);
 		done = sent == shiba_count;
 		if (!done)
@@ -163,6 +235,10 @@ static void shiba_report(struct work_struct *work)
 		raw_spin_unlock_irqrestore(&shiba_lock, flags);
 		if (done)
 			break;
+		if (e.op == 'P' || e.op == 'C') {
+			pr_notice("shiba-clk %03u %c %04x\n", sent++, e.op, e.offset);
+			continue;
+		}
 		pr_notice("shiba-clk %03u %c %04x %08x %08x %08x\n",
 			  sent++, e.op, e.offset, e.value, e.level, e.source);
 	}
@@ -172,7 +248,9 @@ static void shiba_report(struct work_struct *work)
 	}
 	unregister_trace_rwmmio_post_read(shiba_read, NULL);
 	unregister_trace_rwmmio_post_write(shiba_write, &shiba_work);
+#ifndef SHIBA_ELBI_TRACE
 	unregister_trace_rwmmio_write(shiba_write, NULL);
+#endif
 	pr_notice("shiba-clk stopped count=%u\n", sent);
 }
 
@@ -180,9 +258,11 @@ static int __init shiba_clock_init(void)
 {
 	int ret;
 
+#ifndef SHIBA_ELBI_TRACE
 	ret = register_trace_rwmmio_write(shiba_write, NULL);
 	if (ret)
 		return ret;
+#endif
 	ret = register_trace_rwmmio_post_write(shiba_write, &shiba_work);
 	if (ret)
 		goto pre;
@@ -190,6 +270,9 @@ static int __init shiba_clock_init(void)
 	if (ret)
 		goto post;
 	pr_notice("shiba-clk armed\n");
+#ifdef SHIBA_ELBI_TRACE
+	pr_notice("shiba-clk passive ELBI\n");
+#endif
 #ifdef SHIBA_PHY_GATE_READBACK
 	pr_notice("shiba-clk gate readback\n");
 #endif
@@ -198,7 +281,9 @@ static int __init shiba_clock_init(void)
 post:
 	unregister_trace_rwmmio_post_write(shiba_write, &shiba_work);
 pre:
+#ifndef SHIBA_ELBI_TRACE
 	unregister_trace_rwmmio_write(shiba_write, NULL);
+#endif
 	return ret;
 }
 late_initcall(shiba_clock_init);
