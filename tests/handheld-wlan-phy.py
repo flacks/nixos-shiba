@@ -97,8 +97,8 @@ static u32 input, source;
 static unsigned steps;
 static bool access_lost;
 static unsigned down_samples, post_down_reads, post_down_delay;
-static unsigned post_step, post_fail, post_gap;
-static bool post_invalid;
+static unsigned post_step, post_fail, post_gap, restore_writes;
+static bool post_invalid, drop_restore;
 static unsigned pmu_checks;
 static u32 level;
 static unsigned inject, accesses, level_samples[4];
@@ -150,12 +150,13 @@ enum post_op { POST_PMU, POST_RESET, POST_ENABLE, POST_GATE, POST_STATUS,
 static bool post_pending(void)
 {
     return fault == DOWN_PMU && post_down_delay && !clears &&
-           post_step < (post_fail ? post_fail : 2 * POST_COUNT);
+           post_step < (post_fail ? post_fail : 4 * POST_COUNT);
 }
 static bool post_check(enum post_op op)
 {
     assert(post_pending() && post_step % POST_COUNT == op);
-    assert(post_gap == post_step / POST_COUNT && gate == 0x10140);
+    assert(post_gap == (post_step / POST_COUNT + 1) / 2 && gate == 0x10140);
+    assert(restore_writes == (post_step >= 2 * POST_COUNT));
     post_step++;
     return post_step == post_fail;
 }
@@ -330,7 +331,8 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
     assert(sets && clears < 2);
     if (joint_trial) {
         if (down_fault()) {
-            assert(access_lost && level == 0x14 && source == 7 && input == 4);
+            assert(access_lost && source == 7 && input == 4);
+            assert(level == (restore_writes && !drop_restore ? 0U : 0x14U));
             assert(gate == (down_gate_clear() && fault != DOWN_NO_CLEAR ? 0x10140U : 0x10141U));
         } else if (fault == DOWN_GATE) {
             assert(gate == 0x10141 && level == 0x14 && source == 7 && !input);
@@ -391,7 +393,7 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
 static void usleep_range(int min, int max)
 {
     if (post_pending()) {
-        assert(post_step == POST_COUNT && !post_gap && min == 10 && max == 20);
+        assert(post_step == (post_gap * 2 + 1) * POST_COUNT && min == 10 && max == 20);
         post_gap++;
         return;
     }
@@ -437,6 +439,14 @@ static void writel(u32 value, void *address)
         assert(mapped == 3U + reset_trial + cal_trial && low && en.taken && rst.taken && pmu.value == 1 && !clears);
         assert(steps < sizeof(order) - 1);
         if (access_lost && down_fault()) {
+            if (address == window) {
+                assert(post_pending() && post_step == 2 * POST_COUNT && !restore_writes);
+                assert(level == 0x14 && value == 0 && source == 7 && gate == 0x10140);
+                assert(post_gap == 1 && post_down_delay && down_samples == 4);
+                restore_writes++;
+                if (!drop_restore) level = value;
+                return;
+            }
             assert(down_gate_clear() && address == status && down_samples == 2);
             assert(post_down_reads == 1 && writes == 1 && gate == 0x10141 && value == 0x10140);
             assert(level == 0x14 && source == 7 && input == 4);
@@ -649,12 +659,12 @@ static u32 readl(void *p)
     assert(low && pmu.value == 1 && mapped == 2U + uses_phy + reset_trial + cal_trial && sets == 1 && !clears);
     if (access_lost && down_fault()) {
         if (post_pending()) {
-            assert(writes == 2 && down_samples == 3 + post_gap);
+            assert(writes == 2 && down_samples == 3 + post_step / POST_COUNT);
             unsigned i = post_step % POST_COUNT - POST_GATE;
             u32 good[] = { gate, 0, level, source };
             u32 bad[] = { 0x10141, 4, 0x15, 0x33 };
             assert(i < 4 && p == addresses[i]);
-            if (post_check(POST_GATE + i)) return post_invalid ? ~0U : bad[i];
+            if (post_check(POST_GATE + i) && !drop_restore) return post_invalid ? ~0U : bad[i];
             return good[i];
         }
         assert(down_gate_read() && p == status && down_samples == 2);
@@ -958,7 +968,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     reset_trial = mode == SHIBA_WLAN_RESET || pma_trial;
     resets = programmed = down_writes = down_delays = settle = nak = nak_clears = state204 = 0;
     down_samples = post_down_reads = post_down_delay = 0;
-    post_step = post_gap = 0;
+    post_step = post_gap = restore_writes = 0;
     memset(lock_polls, 0, sizeof(lock_polls));
     pcs_res.start = which == PCS_RANGE ? 0x13150000 : 0x13140000;
     pcs_res.len = which == PCS_SIZE ? 0x1000 : 0x5000;
@@ -1023,7 +1033,8 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     if (down_fault()) {
         assert(ret == -EHOSTDOWN && access_lost && !nak && down_writes == 10);
         bool checked = which == DOWN_PMU && !cal_trial;
-        assert(post_step == (checked ? (post_fail ? post_fail : 2 * POST_COUNT) : 0));
+        assert(post_step == (checked ? (post_fail ? post_fail : 4 * POST_COUNT) : 0));
+        assert(restore_writes == (checked && (!post_fail || post_fail > 2 * POST_COUNT)));
         assert(down_samples == 3 + (post_step + POST_COUNT - 1) / POST_COUNT);
         assert(post_down_reads == (unsigned)down_gate_read() + down_gate_clear());
         assert(post_down_delay == down_gate_clear());
@@ -1038,12 +1049,14 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
                 if (post_fail) {
                     const char *ops[] = { "pmu", "perst", "enable", "gate", "status", "level", "source" };
                     char stopped[64];
-                    snprintf(stopped, sizeof(stopped), "stopped sample=%u step=%s ",
-                             1 + (post_fail - 1) / POST_COUNT, ops[(post_fail - 1) % POST_COUNT]);
+                    snprintf(stopped, sizeof(stopped), "stopped target=%08x sample=%u step=%s ",
+                             restore_writes ? 0U : 0x14U, 1 + (post_fail - 1) / POST_COUNT % 2,
+                             ops[(post_fail - 1) % POST_COUNT]);
                     assert(strstr(messages[0], stopped));
+                    if (drop_restore) assert(strstr(messages[0], "level=00000014"));
                 } else {
                     assert(strstr(messages[0], "pmu=000000c1 gate=00010140 status=00000000 "
-                                               "level=00000014 source=00000007 samples=2"));
+                                               "level=00000014/00000000 source=00000007 samples=2+2"));
                 }
             }
         } else if (down_gate_read()) {
@@ -1309,14 +1322,19 @@ int main(void)
         printf("PMA %s passed %u MMIO and %u PMU faults.\n",
                mode == SHIBA_WLAN_DOWN ? "shutdown" : "calibration", io, pm);
     }
-    for (post_fail = 1; post_fail <= 2 * POST_COUNT; post_fail++) {
+    for (post_fail = 1; post_fail <= 4 * POST_COUNT; post_fail++) {
         post_invalid = false;
         input_test(SHIBA_WLAN_DOWN, DOWN_PMU, "LGIABFDFRTCOS");
         post_invalid = true;
         input_test(SHIBA_WLAN_DOWN, DOWN_PMU, "LGIABFDFRTCOS");
     }
+    drop_restore = true;
+    post_fail = 2 * POST_COUNT + POST_LEVEL + 1;
+    input_test(SHIBA_WLAN_DOWN, DOWN_PMU, "LGIABFDFRTCOS");
+    drop_restore = false;
     post_fail = 0;
-    printf("PMA after clear passed two samples and %u injected failures.\n", 4 * POST_COUNT);
+    printf("PMA after clear passed four samples, %u injected failures and a dropped restore.\n",
+           8 * POST_COUNT);
     for (enum fault f = OTHER_EP; f <= MAP_PCS; f++) input_test(SHIBA_WLAN_CAL, f, "");
     for (enum fault f = PLL_TIMEOUT; f <= DROP_CLEAR_NAK; f++)
         input_test(SHIBA_WLAN_CAL, f, "LGIABFDFRTCOSZ");
