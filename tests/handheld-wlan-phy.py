@@ -31,6 +31,7 @@ assert 'debugfs_create_file("shiba-wlan-pma-l2-hold", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-sequence", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-power", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-clkreq", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-powered-source", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -246,17 +247,37 @@ static int gpiod_direction_output_raw(struct gpio_desc *d, int val)
     return 0;
 }
 static void msleep(unsigned ms) { assert(low && ms == 100); waited++; }
-/* No PHY action may take the powered endpoint path. */
+/* The powered test enters with all three lines already claimed. */
+static struct gpio_desc clkreq;
+static bool powered;
+static unsigned pin_step, pin_fail;
+static bool bad_pin(void)
+{
+    assert(powered && low && en.taken && rst.taken && clkreq.taken);
+    return ++pin_step == pin_fail;
+}
 static struct gpio_desc *shiba_clkreq_claim(struct device *p, struct gpio_desc *r, struct gpio_desc *e)
 {
     assert(!p && !r && !e);
     return NULL;
 }
-static int shiba_clkreq_check(struct gpio_desc *d, bool active) { assert(!d && !active); return -EIO; }
+static int shiba_clkreq_check(struct gpio_desc *d, bool active)
+{
+    assert(d == &clkreq && active);
+    return bad_pin() ? -EBUSY : 0;
+}
 static int shiba_clkreq_switch(struct gpio_desc *d, bool active) { assert(!d && !active); return -EIO; }
 static void gpiochip_free_own_desc(struct gpio_desc *d) { assert(!d); }
-static int gpiod_get_direction(struct gpio_desc *d) { assert(!d); return -EIO; }
-static int gpiod_get_raw_value_cansleep(struct gpio_desc *d) { assert(!d); return -EIO; }
+static int gpiod_get_direction(struct gpio_desc *d)
+{
+    assert(d == &en);
+    return bad_pin() ? GPIO_LINE_DIRECTION_IN : GPIO_LINE_DIRECTION_OUT;
+}
+static int gpiod_get_raw_value_cansleep(struct gpio_desc *d)
+{
+    assert(d == &en);
+    return !bad_pin();
+}
 static int gpiod_direction_input(struct gpio_desc *d)
 {
     assert(d == &rst && low && !mapped && !claims);
@@ -267,6 +288,10 @@ static int gpiod_direction_input(struct gpio_desc *d)
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (powered) {
+        assert(d == &rst && dir == GPIO_LINE_DIRECTION_OUT);
+        return bad_pin() ? -EBUSY : 0;
+    }
     if (gen3_trial && cal_reads == 48 && nak && !nak_clears) {
         if (d == &rst) {
             gen3_guards++;
@@ -316,7 +341,7 @@ static int shiba_wlan_low(struct gpio_desc *d, int dir)
 static int shiba_wlan_clock_pair(struct device *dev, struct shiba_wlan_clocks *clocks,
                                  struct shiba_wlan_elbi *elbi, bool setup)
 {
-    assert(setup == (reset_trial || dbi_trial) && low && waited == 1 && dev == &port && clocks);
+    assert(setup == (reset_trial || dbi_trial || powered) && low && waited == 1 && dev == &port && clocks);
     *elbi = (struct shiba_wlan_elbi){.soft_reset = fault == RESET ? 13 : 15, .device_type = 4};
     if (fault == BASE_TYPE) elbi->device_type = 3;
     if (fault == BASE_NAK) elbi->slv_pend_sel_nak = 1;
@@ -1557,7 +1582,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     settings_reads = settings_delay = settings_check = 0;
     pcs_res.start = which == PCS_RANGE ? 0x13150000 : 0x13140000;
     pcs_res.len = which == PCS_SIZE ? 0x1000 : 0x5000;
-    bool success = which == INPUT_OK || (!reset_trial && which == INPUT_LOCK);
+    bool success = which == INPUT_OK || (!powered && !reset_trial && which == INPUT_LOCK);
     bool restored = which == DOWN_PMU && !post_fail && !blocked_cleanup();
     pulse = ctrl_reads = dwell = 0;
     soft = 15;
@@ -1577,7 +1602,23 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     input = fault == INPUT_BUSY ? 0 : 4;
     source = 7;
     pmu.value = 0xc0;
-    int ret = shiba_wlan_perst_test(&port, &elbi, mode);
+    int ret;
+    if (powered) {
+        assert(mode == SHIBA_WLAN_SOURCE && !clkreq.taken && !rst.taken && !en.taken);
+        clkreq.taken = rst.taken = en.taken = low = waited = 1;
+        pin_step = 0;
+        ret = shiba_wlan_phy_trial(&port, &rst, &en, &clkreq, mode);
+        assert(rst.taken && en.taken && clkreq.taken && low);
+        clkreq.taken = rst.taken = en.taken = low = 0;
+        if (pin_fail) {
+            assert(ret < 0 && pin_step >= pin_fail && !reports && !mapped && !claims);
+            assert(pmu.value == 0xc0 && !level && gate == 0x10140 && source == 7 && input == 4);
+            joint_trial = gate_trial = source_trial = false;
+            return;
+        }
+    } else {
+        ret = shiba_wlan_perst_test(&port, &elbi, mode);
+    }
     assert(!rst.taken && !en.taken && !claims && !mapped && !low && pmu.value == 0xc0);
     if ((which >= BASE_TYPE && which <= MAP_CTRL) || (which >= OTHER_EP && which <= MAP_PCS) ||
         (cal_eq_trial && which >= NO_DBI && which <= MAP_EQ)) {
@@ -1832,7 +1873,8 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     }
     if (success && !pma_trial) {
         assert(input_reads >= 12 && input_writes == 2);
-        assert(strstr(info[0], reset_trial ? "PHY reset gate 032c=04/07/04 source=" :
+        assert(strstr(info[0], powered ? "PHY powered gate 032c=04/07/04 source=" :
+                               reset_trial ? "PHY reset gate 032c=04/07/04 source=" :
                                             "PHY gate 032c=04/07/04 source="));
         assert(strstr(info[0], mode == SHIBA_WLAN_GATE ? "source=07 " : "source=07/03/33/03/07 "));
         assert(strstr(info[1], "PHY input 032c=00000004/00000004/00000004/00000004"));
@@ -2070,6 +2112,22 @@ int main(void)
     input_test(SHIBA_WLAN_SOURCE, OSC_REOPEN, "LGIABRTCO");
     input_test(SHIBA_WLAN_SOURCE, RETRY_REOPEN, "LGIABRTCO");
     printf("PHY input and source restoration passed %u MMIO and %u PMU faults.\n", total, pmu_total);
+    powered = true;
+    input_test(SHIBA_WLAN_SOURCE, INPUT_OK, "LGIABRTCOSZ");
+    total = accesses;
+    pmu_total = pmu_checks;
+    unsigned pin_total = pin_step;
+    assert(pin_total >= 4 && !(pin_total % 4));
+    for (pin_fail = 1; pin_fail <= pin_total; pin_fail++) input_test(SHIBA_WLAN_SOURCE, INPUT_OK, NULL);
+    pin_fail = 0;
+    for (inject = 1; inject <= total; inject++) input_test(SHIBA_WLAN_SOURCE, LEVEL_INVALID, NULL);
+    for (inject = 1; inject <= pmu_total; inject++) input_test(SHIBA_WLAN_SOURCE, JOINT_PMU, NULL);
+    input_test(SHIBA_WLAN_SOURCE, INPUT_LOCK, "LGIABRTCOSZ");
+    input_test(SHIBA_WLAN_SOURCE, DROP_SELECT, "LGIABTCOSZ");
+    input_test(SHIBA_WLAN_SOURCE, STUCK_SOURCE, "LGIABRR");
+    input_test(SHIBA_WLAN_SOURCE, STUCK_INPUT, "LGIABRTCC");
+    printf("Powered source passed %u pin, %u MMIO and %u PMU faults.\n", pin_total, total, pmu_total);
+    powered = false;
     input_test(SHIBA_WLAN_RESET, INPUT_OK, "LGIABFDFRTCOSZ");
     total = accesses;
     pmu_total = pmu_checks;
@@ -2295,7 +2353,9 @@ state = "PHY state 000c=0000000a 0204=00000003 0208=000000ff 0580=0000000a"
 extended = state + " 0a80=00000002"
 pulse = "WL_REG_ON output=0/1/0 input=0 PERST=0 pmu=000000c0 checks=21"
 clkreq = "CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 checks=13 PERST=0 pmu=000000c0"
-valid = ([isolated, clkreq, perst], [isolated, pulse, perst], power, locks, cleanup, cal_cleanup, measured,
+done = "Powered CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0"
+powered = [isolated, quiet.replace("reset", "powered"), gates, running, phy, done, perst]
+valid = (powered, [isolated, clkreq, perst], [isolated, pulse, perst], power, locks, cleanup, cal_cleanup, measured,
          [isolated, settings, *locks[1:]],
          [isolated], [bypassed], [isolated, perst], [isolated, phy, perst],
          [isolated, pll, phy, perst], [isolated, state, phy, perst],
@@ -2307,6 +2367,10 @@ valid = ([isolated, clkreq, perst], [isolated, pulse, perst], power, locks, clea
          [isolated, quiet, gates, running, reset, phy, perst],
          [isolated, source_cycle, gates, running, phy, perst])
 invalid = ([], [isolated, isolated], [isolated, phy], [isolated, perst, phy],
+           [isolated, done, perst], [*powered[:5], clkreq, perst], [*powered[:5], perst],
+           [isolated, quiet, *powered[2:]], [*powered[:3], joint, *powered[4:]],
+           [*powered[:4], done, phy, perst], [*powered[:5], done.replace("c0", "c1"), perst],
+           [isolated, powered[1].replace("selected=00000000", "selected=00000001"), *powered[2:]],
            [isolated, clkreq], [isolated, pulse, clkreq, perst], [bypassed, clkreq, perst],
            [isolated, clkreq.replace("0/2/0", "0/2/2"), perst],
            [isolated, clkreq.replace("1/0/0/1", "1/1/1/1"), perst],

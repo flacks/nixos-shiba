@@ -21,6 +21,8 @@ check_snapshot() {
         sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
                 s|^WL_REG_ON output=0/1/0 input=0 PERST=0 pmu=000000c0 checks=21$|power|
                 s|^CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 checks=13 PERST=0 pmu=000000c0$|clkreq|
+                s|^Powered CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered|
+                s|^PHY powered gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000$|powered-gate|
                 s|^Level clock 00000015/00000014/00000000 source=00000007$|level|
                 /^PHY gate .*ffffffff/b
                 s|^PHY gate 032c=04/07/04 source=07 open=[0-9a-f]{8} restored=[0-9a-f]{8}$|gate|
@@ -69,6 +71,7 @@ check_snapshot() {
     case "$result" in
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
+        "$isolated/powered-gate/closed/unlocked/idle/powered/perst/"|\
         "$isolated/clocks/isolated/perst/"|\
         "$isolated/cap/idle/perst/"|\
         "$isolated/eq/idle/perst/"|\

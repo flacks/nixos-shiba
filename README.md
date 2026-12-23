@@ -131,6 +131,9 @@ with PERST held low and the PHY isolated brought CLKREQ low in
 The [CLKREQ test](docs/wlan-pcie.md#pixel-8-clkreq-result) then
 selected PCIe function 2 with Wi-Fi enabled, checked all five pin
 settings under reset and restored them before power-off.
+With the same pins selected, the [powered clock test](docs/wlan-pcie.md#pixel-8-powered-source-result)
+locked the external PLL, selected it and returned to the oscillator.
+The observed clock values matched the run with the chip disabled.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

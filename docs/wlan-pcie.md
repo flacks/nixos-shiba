@@ -876,7 +876,7 @@ check, two readbacks of all 36 boot ranges and a 1 MiB USB echo.
 The host model injected 116 register and 15 PMU faults in the gate
 test and 131 register and 17 PMU faults in the source test. It also
 checked dropped writes, stuck controls and unexpected readbacks.
-The image packer requires all twenty-two PHY test triggers in the test
+The image packer requires all twenty-three PHY test triggers in the test
 profile and rejects any of them in the regular development image.
 
 ## Inherited controller setup
@@ -2443,14 +2443,77 @@ All eight follow-up clock and ELBI checks matched. UFS remained
 active and a 1 MiB USB transfer matched. The test did not supply a
 PCIe reference clock or attempt to train a link.
 
+## Powered clock source test
+
+After the [isolated CLKREQ test](#clkreq-selection-under-reset),
+boot a fresh temporary PHY test kernel and repeat the read-only
+checks. Use its single attempt for the powered source cycle.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-powered-source'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
+```
+
+The driver first repeats the enable and pin selection sequence.
+With PERST low, WL_REG_ON high and CLKREQ on function 2, it runs
+the [clock source cycle](#gate-and-source-tests-under-reset).
+All other PHY tests still require WL_REG_ON to be a low input.
+The powered action changes only bit 0 of the channel 1 PMU control.
+It leaves bit 10, the shared UFS registers, controller reset,
+calibration and link training alone.
+
+The driver checks the direction and level of both outputs and the
+five pin settings before opening isolation, at each active PHY check
+and after restoring isolation. It switches the source back to TCXO
+and closes the PHY input before stopping the external PLL. The test
+requires the internal PLL status to stay zero at the checkpoints.
+Before restoring the pins it verifies isolation, clock and controller
+settings again. On error it still attempts cleanup, including removing
+power under reset. Check the full log and restart before another test.
+
+The host GPIO model covers 722 injected failures, ten dropped pin
+writes and seven persistent shutdown faults with the controller
+call simulated. The controller model runs the actual source cycle
+with the three pins already claimed. It checks 80 pin failures,
+131 register access failures and 17 PMU failures, as well as an
+unexpected internal lock, a dropped source selection and stuck
+source and gate controls.
+
+### Pixel 8 powered source result
+
+The Pixel completed the powered source cycle with PERST held low.
+All seven kernel records matched the serial capture. The clock
+values matched the [unpowered source test](#gate-and-source-tests-under-reset),
+including the external PLL lock status.
+
+| Control | Observed values in hex |
+| --- | --- |
+| Level clock, SOC `0x4000` | `15 → 14 → 00` |
+| External PLL request | `00010141` active, `00010140` restored |
+| External PLL status | `00000a0d` locked, `00000000` restored |
+| PHY input, `0x032c` | `04 → 07 → 04` |
+| Source, SOC `0x4004` | `07 → 03 → 33 → 03 → 07` |
+| Internal PLL status, PHY `0x0a80` | Zero at all checkpoints |
+| PHY isolation, PMU `0x3ec8` | `c0` restored before returning CLKREQ to GPIO |
+
+Of 102 independent pin samples, eleven showed CLKREQ low as an
+input with Wi-Fi enabled and ten showed the selected function and
+all four pull and drive values. The final 70 matched the inherited
+input state. All eight follow-up clock and controller checks matched
+the baseline. UFS stayed active and a 1 MiB USB transfer matched.
+
+These readings establish controller register state. They cannot
+confirm that a reference clock reached the chip. The test kept
+link training disabled and did not access endpoint configuration
+space or load firmware.
+
 ## Remaining work
 
-1. Combine the [CLKREQ test](#pixel-8-clkreq-result) with a controller
-   clock cycle while PERST stays asserted. The existing controller
-   tests require WL_REG_ON to be a low input. Keep those checks for
-   the unpowered path. On the powered path require a high enable
-   output and the selected pin settings, then restore PHY isolation
-   before restoring the GPIOs and removing power.
+1. Add the [controller power reset](#controller-power-reset-under-perst)
+   to the powered clock cycle. Verify ELBI `0x03a4` returns to
+   `0x0f` while the BCM4398 remains in reset. Check cleanup before
+   attempting PHY calibration with the chip enabled.
 2. During [link setup][after-config] the stock driver requests bit 10
    of PMU `0x3ec8` and writes
    `0x421` to [UDBG `0xc800`][power-gating]. Bit 10 is separate from

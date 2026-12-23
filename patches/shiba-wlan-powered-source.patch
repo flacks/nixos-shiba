@@ -1,0 +1,281 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 26dc5167bc81ad0c604a1fa5168dbacd75400288..1f4eeae7b98c0dd03aef90a5ac8333780edf9aef 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -82,7 +82,10 @@ config SHIBA_WLAN_PHY_TEST
+ 	  A separate power test pulses WL_REG_ON for about 200 ms with
+ 	  the PHY isolated. Another test selects and restores the CLKREQ
+ 	  mux, pull and drive settings during the pulse, leaving both
+-	  wake pins alone. All actions keep the endpoint in reset.
++	  wake pins alone. A further action runs the external PLL and
++	  clock source cycle with CLKREQ selected and the chip enabled,
++	  restoring isolation before the pins. All actions keep the
++	  endpoint in reset.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 149e33760ab64e285f83ccaba703d016cc1db15e..e8d69de30534d424e81f3eeaa3791feb039958dd 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -148,6 +148,7 @@ static const struct file_operations shiba_wlan_hold_fops;
+ static const struct file_operations shiba_wlan_sequence_fops;
+ static const struct file_operations shiba_wlan_power_fops;
+ static const struct file_operations shiba_wlan_clkreq_fops;
++static const struct file_operations shiba_wlan_powered_fops;
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -219,6 +220,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_power_fops);
+ 		debugfs_create_file("shiba-wlan-clkreq", 0200, NULL, NULL,
+ 				    &shiba_wlan_clkreq_fops);
++		debugfs_create_file("shiba-wlan-powered-source", 0200, NULL, NULL,
++				    &shiba_wlan_powered_fops);
+ #endif
+ 	}
+ 	return ret;
+@@ -478,6 +481,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_SEQUENCE,
+ 	SHIBA_WLAN_POWER,
+ 	SHIBA_WLAN_CLKREQ,
++	SHIBA_WLAN_POWERED_SOURCE,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -523,6 +527,7 @@ struct shiba_phy_io {
+ 	struct regmap *map;
+ 	struct gpio_desc *perst;
+ 	struct gpio_desc *enable;
++	struct gpio_desc *clkreq;
+ };
+ 
+ struct shiba_pma_settings {
+@@ -685,14 +690,38 @@ static int shiba_pll_stop(void __iomem *soc, void __iomem *udbg,
+ 	return invalid || retry ? -EAGAIN : 0;
+ }
+ 
++static int shiba_wlan_high(struct gpio_desc *enable)
++{
++	int ret = gpiod_get_direction(enable);
++
++	if (ret != GPIO_LINE_DIRECTION_OUT)
++		return ret < 0 ? ret : -EBUSY;
++	ret = gpiod_get_raw_value_cansleep(enable);
++	if (ret < 0)
++		return ret;
++	return ret == 1 ? 0 : -EIO;
++}
++
++static int shiba_phy_pins(const struct shiba_phy_io *regs)
++{
++	int ret = shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT);
++
++	if (ret)
++		return ret;
++	if (!regs->clkreq)
++		return shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN);
++	ret = shiba_wlan_high(regs->enable);
++	if (!ret)
++		ret = shiba_clkreq_check(regs->clkreq, true);
++	return ret;
++}
++
+ static int shiba_phy_active(const struct shiba_phy_io *regs)
+ {
+ 	unsigned int active;
+ 	int ret;
+ 
+-	ret = shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT);
+-	if (!ret)
+-		ret = shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN);
++	ret = shiba_phy_pins(regs);
+ 	if (!ret)
+ 		ret = regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &active);
+ 	if (ret)
+@@ -1298,6 +1327,9 @@ static int shiba_pll_cycle(const struct shiba_phy_io *regs,
+ 		return -EAGAIN;
+ 	if (!ret && shiba_reset_test(action) && (trace->restored || trace->osc))
+ 		return -EAGAIN;
++	if (!ret && regs->clkreq &&
++	    (trace->open || trace->selected || trace->restored || trace->osc))
++		return -EAGAIN;
+ 	if (!ret && gate && trace->input[3] != SHIBA_INPUT_CLOSED)
+ 		return -EIO;
+ 	return ret;
+@@ -1478,9 +1510,7 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 		return ret;
+ 	if (before != SHIBA_PHY_ISOLATED)
+ 		return -EBUSY;
+-	ret = shiba_wlan_low(perst, GPIO_LINE_DIRECTION_OUT);
+-	if (!ret)
+-		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_IN);
++	ret = shiba_phy_pins(regs);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1574,9 +1604,7 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 			       first.level, second.level, first.source, second.source);
+ 		return restore ? restore : ret;
+ 	}
+-	ret = shiba_wlan_low(perst, GPIO_LINE_DIRECTION_OUT);
+-	if (!ret)
+-		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_IN);
++	ret = shiba_phy_pins(regs);
+ 	if (!ret && action == SHIBA_WLAN_DBI_EQ)
+ 		pr_info("DBI Gen3 0890=%08x samples=2 0034=40 checks=4\n", eq[0]);
+ 	else if (!ret && action == SHIBA_WLAN_DBI_CAP)
+@@ -1631,6 +1659,7 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ 			trace.open, trace.restored);
+ 	if (!ret && (action == SHIBA_WLAN_SOURCE || shiba_reset_test(action)))
+ 		pr_info("PHY %sgate 032c=04/07/04 source=07/03/33/03/07 open=%08x selected=%08x restored=%08x\n",
++			regs->clkreq ? "powered " :
+ 			regs->pcs ? "cal " :
+ 			action == SHIBA_WLAN_DOWN ? "down " :
+ 			action == SHIBA_WLAN_RESET ? "reset " : "",
+@@ -1664,19 +1693,24 @@ static int shiba_phy_observe(const struct shiba_phy_io *regs, enum shiba_wlan_ac
+ }
+ 
+ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+-				struct gpio_desc *enable, enum shiba_wlan_action action)
++				struct gpio_desc *enable, struct gpio_desc *clkreq,
++				enum shiba_wlan_action action)
+ {
+ 	struct platform_device *pdev = to_platform_device(port);
+ 	struct shiba_wlan_clocks clocks;
+ 	struct shiba_wlan_elbi elbi;
+ 	struct resource *soc, *udbg, *phy = NULL, *ctrl = NULL;
+ 	struct resource *pcs = NULL, *dbi = NULL;
+-	struct shiba_phy_io regs = { .perst = perst, .enable = enable };
++	struct shiba_phy_io regs = { .perst = perst, .enable = enable, .clkreq = clkreq };
+ 	bool eq_test = action == SHIBA_WLAN_DBI_EQ || shiba_cal_eq_test(action);
+ 	bool dbi_test = action == SHIBA_WLAN_DBI_CAP || eq_test;
+-	bool setup = shiba_reset_test(action) || dbi_test;
++	bool setup = shiba_reset_test(action) || dbi_test || clkreq;
+ 	int ret;
+ 
++	/* Powered operation is limited to the reversible source cycle. */
++	if (clkreq && action != SHIBA_WLAN_SOURCE)
++		return -EINVAL;
++
+ 	/* Recheck the controller after the PERST settling interval. */
+ 	ret = shiba_wlan_clock_pair(port, &clocks, &elbi, setup);
+ 	if (ret) {
+@@ -1846,13 +1880,7 @@ static int shiba_power_check(struct regmap *map, struct gpio_desc *perst,
+ 		return -EBUSY;
+ 	if (!high)
+ 		return shiba_wlan_low(enable, GPIO_LINE_DIRECTION_OUT);
+-	ret = gpiod_get_direction(enable);
+-	if (ret != GPIO_LINE_DIRECTION_OUT)
+-		return ret < 0 ? ret : -EBUSY;
+-	ret = gpiod_get_raw_value_cansleep(enable);
+-	if (ret < 0)
+-		return ret;
+-	return ret == 1 ? 0 : -EIO;
++	return shiba_wlan_high(enable);
+ }
+ 
+ /* Retry a failed shutdown step once, still reporting the original failure. */
+@@ -1887,8 +1915,9 @@ static int shiba_clkreq_input(struct gpio_desc *clkreq, int level)
+ 	return ret == level ? 0 : -EBUSY;
+ }
+ 
+-static int shiba_clkreq_cycle(struct regmap *map, struct gpio_desc *perst,
+-			      struct gpio_desc *enable, struct gpio_desc *clkreq)
++static int shiba_clkreq_cycle(struct device *source_port, struct regmap *map,
++			      struct gpio_desc *perst, struct gpio_desc *enable,
++			      struct gpio_desc *clkreq)
+ {
+ 	int i, ret, restore;
+ 
+@@ -1905,6 +1934,17 @@ static int shiba_clkreq_cycle(struct regmap *map, struct gpio_desc *perst,
+ 			ret = shiba_clkreq_check(clkreq, true);
+ 	}
+ 
++	if (!ret && source_port) {
++		ret = shiba_wlan_phy_trial(source_port, perst, enable, clkreq, SHIBA_WLAN_SOURCE);
++		if (!ret)
++			ret = shiba_power_check(map, perst, enable, true);
++		if (!ret)
++			ret = shiba_clkreq_check(clkreq, true);
++		if (!ret)
++			ret = shiba_power_idle(source_port);
++	}
++
++	/* Keep reset asserted through source, isolation and pin cleanup. */
+ 	restore = shiba_clkreq_switch(clkreq, false);
+ 	if (restore) {
+ 		/* Retry even an incomplete mux write, preserving the error. */
+@@ -1917,7 +1957,8 @@ static int shiba_clkreq_cycle(struct regmap *map, struct gpio_desc *perst,
+ }
+ 
+ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+-				  struct gpio_desc *enable, struct gpio_desc *clkreq)
++				  struct gpio_desc *enable, struct gpio_desc *clkreq,
++				  bool powered_source)
+ {
+ 	struct regmap *map;
+ 	int i, ret;
+@@ -1957,7 +1998,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 		ret = shiba_power_check(map, perst, enable, true);
+ 	}
+ 	if (!ret && clkreq)
+-		ret = shiba_clkreq_cycle(map, perst, enable, clkreq);
++		ret = shiba_clkreq_cycle(powered_source ? port : NULL, map, perst, enable, clkreq);
+ 
+ 	/* Even a failed output request may have changed the pin. */
+ 	shiba_power_low(enable, GPIO_LINE_DIRECTION_OUT, &ret);
+@@ -1980,7 +2021,9 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 	}
+ 	if (!ret)
+ 		ret = shiba_power_idle(port);
+-	if (!ret && clkreq)
++	if (!ret && powered_source)
++		pr_info("Powered CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0\n");
++	else if (!ret && clkreq)
+ 		pr_info("CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 checks=13 PERST=0 pmu=000000c0\n");
+ 	else if (!ret)
+ 		pr_info("WL_REG_ON output=0/1/0 input=0 PERST=0 pmu=000000c0 checks=21\n");
+@@ -2018,17 +2061,19 @@ static int shiba_wlan_perst_test(struct device *port, const struct shiba_wlan_el
+ 		goto put_perst;
+ 
+ #ifdef CONFIG_SHIBA_WLAN_PHY_TEST
+-	if (action == SHIBA_WLAN_POWER || action == SHIBA_WLAN_CLKREQ) {
++	if (action == SHIBA_WLAN_POWER || action == SHIBA_WLAN_CLKREQ ||
++	    action == SHIBA_WLAN_POWERED_SOURCE) {
+ 		struct gpio_desc *clkreq = NULL;
+ 
+-		if (action == SHIBA_WLAN_CLKREQ) {
++		if (action != SHIBA_WLAN_POWER) {
+ 			clkreq = shiba_clkreq_claim(port, perst, enable);
+ 			if (IS_ERR(clkreq)) {
+ 				ret = PTR_ERR(clkreq);
+ 				goto put_perst;
+ 			}
+ 		}
+-		ret = shiba_wlan_power_trial(port, perst, enable, clkreq);
++		ret = shiba_wlan_power_trial(port, perst, enable, clkreq,
++					     action == SHIBA_WLAN_POWERED_SOURCE);
+ 		if (clkreq)
+ 			gpiochip_free_own_desc(clkreq);
+ 		goto put_perst;
+@@ -2045,7 +2090,7 @@ static int shiba_wlan_perst_test(struct device *port, const struct shiba_wlan_el
+ 	}
+ #ifdef CONFIG_SHIBA_WLAN_PHY_TEST
+ 	if (!ret && action != SHIBA_WLAN_PERST)
+-		ret = shiba_wlan_phy_trial(port, perst, enable, action);
++		ret = shiba_wlan_phy_trial(port, perst, enable, NULL, action);
+ #endif
+ 	/* Also restore if the output request failed partway through. */
+ 	restore = gpiod_direction_input(perst);
+@@ -2321,4 +2366,10 @@ static int shiba_wlan_clkreq_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_CLKREQ, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_clkreq_fops, NULL, shiba_wlan_clkreq_set, "%llu\n");
++
++static int shiba_wlan_powered_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_POWERED_SOURCE, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_powered_fops, NULL, shiba_wlan_powered_set, "%llu\n");
+ #endif
