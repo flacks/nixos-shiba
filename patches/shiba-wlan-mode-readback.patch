@@ -1,0 +1,48 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 689f068dfd16f767da8b4dcd1b6e22b2111b624f..b9d796c2b381e2853870295388b30b256f7506d8 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -1684,7 +1684,8 @@ static void shiba_release_report(const char *phase, const u32 *words)
+ }
+ 
+ /* Zuma channel 1. Request hardware L1 exit and master NAK control. */
+-#define SHIBA_MODE_TARGET	(BIT(0) | BIT(4))
++#define SHIBA_MODE_EXIT		BIT(0)
++#define SHIBA_MODE_TARGET	(SHIBA_MODE_EXIT | BIT(4))
+ 
+ static bool shiba_mode_matches(const u32 *words, u32 mode)
+ {
+@@ -1707,13 +1708,22 @@ static void shiba_mode_failure(const char *phase, int status, const u32 *words)
+ /* PERST is confirmed low. Only clear our own change on a known controller. */
+ static int shiba_mode_restore(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
+ {
++	u32 expected = SHIBA_MODE_TARGET;
+ 	int ret;
+ 
++	/*
++	 * Shiba can read back only the exit bit after requesting both.
++	 * Clear that value only if a complete pair already showed it
++	 * with PERST high. Never infer it from an incomplete sample.
++	 */
++	if (!t->changed_status && shiba_mode_matches(t->link_changed, SHIBA_MODE_EXIT))
++		expected = SHIBA_MODE_EXIT;
++
+ 	ret = shiba_release_pair(regs, false, t->link_low);
+ 	t->low_status = ret;
+ 	if (ret)
+ 		return ret;
+-	if (shiba_mode_matches(t->link_low, SHIBA_MODE_TARGET)) {
++	if (shiba_mode_matches(t->link_low, expected)) {
+ 		t->mode_clear = true;
+ 		writel(0, regs->elbi + SHIBA_EXIT_MODE);
+ 	} else if (!shiba_mode_matches(t->link_low, 0)) {
+@@ -1762,7 +1772,8 @@ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 			writel(SHIBA_MODE_TARGET, regs->elbi + SHIBA_EXIT_MODE);
+ 			ret = shiba_release_pair(regs, true, t->link_changed);
+ 			t->changed_status = ret;
+-			if (!ret && !shiba_mode_matches(t->link_changed, SHIBA_MODE_TARGET))
++			if (!ret && !shiba_mode_matches(t->link_changed, SHIBA_MODE_TARGET) &&
++			    !shiba_mode_matches(t->link_changed, SHIBA_MODE_EXIT))
+ 				ret = -EIO;
+ 		}
+ 	}

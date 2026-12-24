@@ -2477,7 +2477,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
-    for flags in ([], ["-DHOST_RELEASE"], ["-DHOST_RELEASE", "-DHOST_MODE"]):
+    for flags in ([], ["-DHOST_RELEASE"], ["-DHOST_RELEASE", "-DHOST_MODE"],
+                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY"]):
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
@@ -2652,8 +2653,8 @@ released = [isolated, active, pulse, *links, *retained[2:-2],
             retained[-2].replace("retain", "release"), perst]
 valid += (released,)
 modes = []
-for low in (0, 0x11):
-    phases = (("before", 0), ("high", 0), ("changed", 0x11), ("low", low), ("restored", 0))
+for changed, low in ((1, 1), (1, 0), (0x11, 0x11), (0x11, 0)):
+    phases = (("before", 0), ("high", 0), ("changed", changed), ("low", low), ("restored", 0))
     words = [f"ELBI {label} 03bc={word:08x} 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2"
              for label, word in phases]
     mode = [isolated, active, pulse.replace("checks=10", "checks=14"), *words,
@@ -2662,6 +2663,10 @@ for low in (0, 0x11):
     valid += (mode,)
     invalid += ([*mode[:2], pulse, *mode[3:]], [*mode[:-2], released[-2], perst],
                 [*mode[:3], *reversed(words), *mode[8:]])
+    # Reset can clear the request, but cannot switch between the two readbacks.
+    for i, wrong in ((5, 0), (6, changed ^ 0x10), (7, changed)):
+        bad = re.sub(r"03bc=[0-9a-f]{8}", f"03bc={wrong:08x}", mode[i])
+        invalid += ([*mode[:i], bad, *mode[i+1:]],)
     for i, line in enumerate(words, 3):
         invalid += (mode[:i] + mode[i-1:], mode[:i] + [line.replace("samples=2", "samples=1")] + mode[i+1:])
         for word in re.finditer(r"=([0-9a-f]{8}) ", line):

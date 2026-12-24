@@ -39,8 +39,7 @@ check_snapshot() {
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=14 delay_us=15000-17000$|mode-pulse|
                 /^mode-pulse$/,/^PMA settings /{
                     s/^ELBI (before|high|restored) 03bc=00000000 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2$/mode-\1/
-                    s/^ELBI changed 03bc=00000011 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2$/mode-changed/
-                    s/^ELBI low 03bc=000000(00|11) 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2$/mode-low/
+                    s/^ELBI (changed|low) 03bc=000000(00|01|11) 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2$/mode-\1-\2/
                 }
                 /^ELBI .*=[f]{8} /b
                 s/^ELBI (before|high|low) 03bc=[0-9a-f]{8} 03a0=[0-9a-f]{8} 0074=[0-9a-f]{8} 03a8=[0-9a-f]{8} 0474=[0-9a-f]{8} samples=2$/link-\1/
@@ -88,7 +87,9 @@ check_snapshot() {
                 s|^PLL locked, gate=00010141 status=[0-9a-f]{7}[4567cdef] level=00000000 source=00000007, gate restored(, 0a80=00000000/[0-9a-f]{8}/00000000)?$|pll|
                 s/^PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007$/idle/
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
-        tr '\n' '/')
+        tr '\n' '/' |
+        sed -E 's@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
+                s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@')
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     # A missing powered completion can otherwise look like an unpowered run.

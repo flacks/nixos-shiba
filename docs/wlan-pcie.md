@@ -3193,12 +3193,23 @@ ssh "$pixel" sh -s -- --expect mode < tools/shiba-wlan-pcie.sh
 ```
 
 The driver requires the [measured baseline](#pixel-8-controller-samples-across-reset)
-before release and after the delay. It sets bits 0 and 4 together
-for hardware L1 exit and master NAK control. After checking the
-write, it drives PERST low again. Only a stable `0x11` and four
-unchanged neighbors permit a write of zero. If reset already
-cleared the mode, the driver skips the write. Both paths require
-two final readings of the baseline before restoring Gen3.
+before release and after the delay. It requests bits 0 and 4
+together for hardware L1 exit and master NAK control. It reads the
+five registers twice, drives PERST low and reads them twice more.
+The four neighboring words must match the baseline. The mode
+readings required for a successful trial are as follows.
+
+| After requesting `0x11` | After asserting reset | Cleanup |
+| --- | --- | --- |
+| `0x11` | `0x11` | Write zero once |
+| `0x01` | `0x01` | Write zero once |
+| `0x11` or `0x01` | `0x00` | Skip the write |
+
+All cases require two final readings of the baseline before
+restoring Gen3. A switch between the two nonzero values stops
+cleanup. If the first pair fails, a clean pair showing the full
+request under reset still permits a rollback attempt. A low
+reading of `0x01` needs a complete matching pair from before reset.
 
 A failed readback after the first write still requires cleanup.
 If the reset state, link training control or restoration cannot
@@ -3209,10 +3220,11 @@ without triggering another action. Return to the regular USB
 image and check the PMU, pins, clocks and storage.
 
 The [mode model](../tests/wlan-reference/mode-model.h) covers 375
-simulated boots. It injects errors and unstable values across 50
-reads, changes each of the five words at all five checkpoints,
-and tests dropped writes, partial changes, reset clearing the mode,
-and failures of the power, pin and link training checks.
+simulated boots for each of the two readbacks. It injects errors
+and unstable values across 50 reads and varies each of the five
+words at all five checkpoints. It also tests dropped writes,
+partial changes, mode changes across reset and failures of the
+power, pin and link training checks.
 
 ### Pixel 8 L1 mode result
 
@@ -3252,7 +3264,70 @@ pairs after the mode request. It logs the five words only for
 completed pairs. A failed or skipped pair has a separate message.
 This uses the saved samples without further hardware reads.
 The same 80 cases produced 21 distinct diagnostic reports in the
-model. The new failure reporting still needs a hardware trial.
+model.
+
+### Pixel 8 L1 mode readback
+
+On the next USB boot, UART and the kernel log agreed on all ten
+records. The four new records showed why the driver stopped.
+
+```text
+ELBI mode requested=11 clear_requested=0
+ELBI mode changed 03bc=00000001 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2
+ELBI mode low 03bc=00000001 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2
+ELBI mode final not sampled
+```
+
+Only bit 0 read back, including after PERST went low. The
+original guard required both bits to read back before writing
+zero. It therefore left the value alone and skipped the final
+pair. The other six records matched the first trial. Eight idle
+checks after restart found the baseline, and the regular image
+read PMU `0x3ec8` as `0xc0` twice.
+
+The stock [Broadcom Wi-Fi L1 exit path][wifi-exit] clears and
+sets bit 0 with read-modify-write operations. Its operating
+conditions differ from this reset test. The readback here leaves
+the effect of the bit 4 request unknown. The [turnoff
+path][turnoff-mode] explicitly sets bit 4 as it clears bit 0.
+
+### Pixel 8 L1 mode restoration
+
+On a fresh USB boot the revised guard allowed one clear after
+both pairs read `0x01`. UART and the kernel log agreed on all
+15 records. The four neighboring words stayed at the
+[measured baseline](#pixel-8-controller-samples-across-reset)
+throughout. Each row represents two identical reads per word.
+
+| Checkpoint | PERST | ELBI `0x03bc` |
+| --- | --- | --- |
+| Before release | Low | `0x00` |
+| After the 15–17 ms delay | High | `0x00` |
+| After requesting `0x11` | High | `0x01` |
+| After asserting reset | Low | `0x01` |
+| After writing zero | Low | `0x00` |
+
+The independent pin sampler caught PERST high once in 182
+samples. All 14 LTSSM enable reads were zero. The driver restored
+Gen3, L1 exit and L2 gating, powered down the radio and reported
+PMU `0x4c0` with bit 10 retained. Eight more checks on that boot
+matched the original mode, controller and 27 clock readings.
+These measurements establish restoration of the readable state.
+They do not establish that master NAK control took effect.
+
+After a clean restart into the same USB image, the eight idle
+checks matched byte for byte without a second powered request.
+The host checker accepted the complete trace and rejected both
+failed trials, all 15 single-record omissions and three altered
+mode values.
+
+The regular USB image had no temporary PHY controls and read
+PMU `0x3ec8` as `0xc0` twice. Across both three-boot trials,
+automatic unlock and a 1 MiB USB echo passed on every boot.
+All 36 boot ranges, slot flags and the encrypted volume header
+matched the original baseline.
+
+[wifi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4233
 
 ## Remaining work
 
@@ -3267,14 +3342,14 @@ model. The new failure reporting still needs a hardware trial.
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
-   target value at both checkpoints under reset. Repeat only
-   the [mode test](#one-l1-mode-change) with failure reporting.
-   Compare the pair after the request with the pair under reset
-   and the final pair. The stock
-   [turnoff path][turnoff-mode] clears bit 0 and sets bit 4.
-   That leaves `0x10` from `0x11`, so it does not demonstrate
-   restoration to zero. Keep link training disabled and defer the
-   other controller writes until same-boot restoration is verified.
+   target value at both checkpoints under reset. After
+   [L1 mode restoration](#pixel-8-l1-mode-restoration), the next
+   stock operation is manual link-down reset selection at ELBI
+   `0x03a0`. The [stock trace](#stock-reset-and-shutdown-results)
+   captured three writes of `0x2` there. Verify the selection and
+   restoration to zero under reset before undoing the mode change.
+   Keep link training disabled and defer the transfer-pending,
+   clock-gating and master NAK writes.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1

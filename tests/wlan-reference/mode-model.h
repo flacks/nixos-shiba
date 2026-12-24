@@ -2,6 +2,11 @@
 /* Included by the release model. Controller state is independent of the driver. */
 static unsigned mode_sets, mode_clears, phase_reads[5], phase_start[5];
 static u32 mode_word;
+#ifdef HOST_EXIT_ONLY
+static const u32 mode_readback = 1;
+#else
+static const u32 mode_readback = 0x11;
+#endif
 
 static unsigned mode_phase(void)
 {
@@ -38,10 +43,11 @@ static void write_mode(u32 v, void *p)
         assert(v == 0x11 && !mode_word && reset_high && waits == 1 && !lowered);
         assert(ltssm == 7 && active_checks == 7 && !mode_sets++);
         assert(phase_reads[0] == 10 && phase_reads[1] == 10 && link_gaps == 2);
-        if (scenario != MODE_DROP) mode_word = v;
-        if (scenario == MODE_PARTIAL) mode_word = position == 1 ? 1 : 0x10;
+        if (scenario != MODE_DROP) mode_word = mode_readback;
+        if (scenario == MODE_NAK_ONLY) mode_word = 0x10;
     } else {
-        assert(!reset_high && lowered && mode_sets == 1 && mode_word == 0x11);
+        assert(!reset_high && lowered && mode_sets == 1 && mode_word == mode_readback);
+        if (mode_word == 1) assert(phase_reads[2] == 10 && scenario != MODE_SWITCH);
         assert(phase_reads[3] == 10 && ltssm == phase_start[3] + 2 && !mode_clears++);
         if (scenario != CLEAR_DROP) mode_word = 0;
     }
@@ -63,7 +69,7 @@ static void check_mode(int ret)
         const char *labels[] = {"before", "high", "changed", "low", "restored"};
         for (unsigned i = 0; i < 5; i++) {
             char expected[192];
-            unsigned word = i == 2 || (i == 3 && scenario != AUTO_CLEAR) ? 0x11 : 0;
+            unsigned word = i == 2 || (i == 3 && scenario != AUTO_CLEAR) ? mode_readback : 0;
             snprintf(expected, sizeof(expected),
                      "ELBI %s 03bc=%08x 03a0=00000000 0074=00000000 "
                      "03a8=00000577 0474=00000000 samples=2\n", labels[i], word);
@@ -79,7 +85,13 @@ static void check_mode(int ret)
                       scenario == LOST_LOW || (scenario == PULSE_PMU && position >= 10) ||
                       (scenario == PULSE_PIN && position >= 44) || (sample && position > 30) ||
                       (scenario == MODE_FOREIGN && position > 15) ||
-                      scenario == MODE_PARTIAL || scenario == CLEAR_DROP;
+                      scenario == MODE_NAK_ONLY || scenario == MODE_SWITCH || scenario == CLEAR_DROP;
+        /* A failed high pair cannot authorize clearing a low value of 1. */
+        if (mode_readback == 1 && ((sample && position > 20) ||
+            (scenario == MODE_FOREIGN && position > 10) ||
+            (scenario == PULSE_PMU && position >= 8) ||
+            (scenario == PULSE_PIN && position >= 33 && position <= 42)))
+            unsafe = true;
         assert(ret < 0 && !reports && errors && bit10_blocked == unsafe);
         assert(raised == !no_high && !!lowered == !!raised && reset_high == (scenario == LOW_STUCK));
         if (sample || scenario == MODE_FOREIGN) {
@@ -87,7 +99,8 @@ static void check_mode(int ret)
             unsigned n = (position - 1) % 10 + 1;
             assert(phase_reads[phase] == (!sample ? 10 :
                    n + (scenario == LINK_DRIFT && n <= 5 ? 5 : 0)));
-            assert(mode_sets == (phase >= 2) && mode_clears == (phase == 2 || phase == 4));
+            assert(mode_sets == (phase >= 2));
+            assert(mode_clears == ((phase == 2 && mode_readback == 0x11) || phase == 4));
         }
         assert(logged("ELBI mode requested=11") == !!mode_sets);
         if (mode_sets) {
@@ -105,15 +118,19 @@ static void check_mode(int ret)
             assert(!logged(expected));
             if (bad == 1) assert(logged("ELBI mode final not sampled"));
         }
-        if (scenario == MODE_PARTIAL) {
-            assert(logged(position == 1 ? "low 03bc=00000001" : "low 03bc=00000010"));
+        if (scenario == MODE_NAK_ONLY || scenario == MODE_SWITCH) {
+            assert(mode_sets && !mode_clears && mode_word);
+            if (scenario == MODE_NAK_ONLY) assert(logged("low 03bc=00000010"));
+            else assert(mode_word == (mode_readback ^ 0x10));
             assert(logged("ELBI mode final not sampled"));
         }
-        if (scenario == CLEAR_DROP) assert(logged("ELBI mode final 03bc=00000011"));
+        if (scenario == CLEAR_DROP) {
+            assert(mode_clears && mode_word == mode_readback);
+            assert(logged(mode_readback == 1 ? "ELBI mode final 03bc=00000001" :
+                                               "ELBI mode final 03bc=00000011"));
+        }
         if (scenario == LOW_STUCK) assert(logged("ELBI mode low not sampled"));
         if (scenario == MODE_DROP) assert(mode_sets && !mode_clears);
-        if (scenario == MODE_PARTIAL) assert(mode_sets && !mode_clears && mode_word);
-        if (scenario == CLEAR_DROP) assert(mode_clears && mode_word == 0x11);
         if (unsafe) {
             assert(!strcmp(hold_order, "LXG") && !down_writes && !restore_writes);
             assert(clears == 1 && pmu.value == 0xc0);

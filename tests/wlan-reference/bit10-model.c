@@ -38,7 +38,7 @@ enum scenario {
     LOW_DROP, LOW_STUCK, LOW_READ, PULSE_PMU, PULSE_PIN, LTSSM_ON, LTSSM_IO,
     LINK_IO, LINK_DRIFT, LOST_LOW,
 #ifdef HOST_MODE
-    IDLE_MODE, MODE_DROP, MODE_PARTIAL, CLEAR_DROP, AUTO_CLEAR, MODE_FOREIGN,
+    IDLE_MODE, MODE_DROP, MODE_NAK_ONLY, CLEAR_DROP, AUTO_CLEAR, MODE_FOREIGN, MODE_SWITCH,
 #endif
 #endif
     SCENARIO_END
@@ -98,6 +98,7 @@ static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
     if (scenario != LOW_DROP || lowered != 1) reset_high = false;
 #ifdef HOST_MODE
     if (!reset_high && scenario == AUTO_CLEAR) mode_word = 0;
+    if (!reset_high && scenario == MODE_SWITCH) mode_word = mode_readback ^ 0x10;
 #endif
     if (scenario == LOW_READ && lowered == 1) pin_fail = pin_step + 1;
     return scenario == LOW_LATE && lowered == 1 ? -EIO : 0;
@@ -542,8 +543,6 @@ int main(void)
             limit = 50;
         else if (scenario == MODE_FOREIGN)
             limit = 25;
-        else if (scenario == MODE_PARTIAL)
-            limit = 2;
 #endif
 #endif
         for (position = 1; position <= limit; position++) {
@@ -562,8 +561,11 @@ int main(void)
             count++;
         }
     }
+    const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
+#ifdef HOST_MODE
+    name = mode_readback == 1 ? "L1 mode (exit bit only)" : "L1 mode (both bits)";
+#endif
     printf("WLAN %s driver passed %u simulated boots with one-shot and retained-bit checks.\n",
-           TEST_ACTION == SHIBA_WLAN_MODE ? "L1 mode" :
-           TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10", count);
+           name, count);
     return 0;
 }
