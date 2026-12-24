@@ -15,10 +15,10 @@ case "$#:$*" in
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
-    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing')
+    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -41,12 +41,19 @@ check_snapshot() {
                 s|^Powered pending CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|pending|
                 s|^Powered qch CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|qch|
                 s|^Powered mnak CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|mnak|
+                s|^Powered link-state CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|link-state|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000$|pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=14 delay_us=15000-17000$|mode-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=18 delay_us=15000-17000$|selector-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=22 delay_us=15000-17000$|pending-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=26 delay_us=15000-17000$|qch-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=30 delay_us=15000-17000$|mnak-pulse|
+                # Preserve one marker per valid pair. Exclude L0 (0x11) while training is disabled.
+                /^ELBI .* samples=2 02e8=[0-3] 02c8=([023][0-9a-f]|1[02-9a-f])$/{
+                    i\
+status
+                    s/ 02e8=. 02c8=..$//
+                }
                 /^mnak-pulse$/,/^PMA settings /{
                     s/^ELBI (mnak|mreset) 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000001 samples=2$/\1-set/
                     s/^ELBI mreset 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000000 samples=2$/mreset-zero/
@@ -124,6 +131,8 @@ check_snapshot() {
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/' |
         sed -E '/\/timing-cycle\//!s@/fixed-@/@g
+                s@/mnak-pulse/((status/[^/]+/){13})baseline/@/state-pulse/\1baseline/@
+                /\/state-pulse\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -174,6 +183,7 @@ check_snapshot() {
         "$isolated/active-retained/pending-pulse/before-000/high-000/changed-100/selected-120/pending-121/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/pending/perst/"|\
         "$isolated/active-retained/qch-pulse/before-000/high-000/changed-100/selected-120/pending-121/qch-zero/qch-restored/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/qch/perst/"|\
         "$isolated/active-retained/mnak-pulse/before-000/high-000/changed-100/selected-120/pending-121/qch-zero/mnak-set/mnak-cleared/qch-restored/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/mnak/perst/"|\
+        "$isolated/active-retained/state-pulse/before-000/high-000/changed-100/selected-120/pending-121/qch-zero/mnak-set/mnak-cleared/qch-restored/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/link-state/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/powered-sequence/perst/"|\
         "$isolated/baseline/sequence/powered-gate/closed/unlocked/reset/calibrated/idle/powered-sequence/perst/"|\
         "$isolated/clocks/isolated/perst/"|\

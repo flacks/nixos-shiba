@@ -3033,9 +3033,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and nine write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and ten write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 37 controls
+and config checker take `--wlan-release-test`. All 38 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3044,6 +3044,8 @@ writes the first two in order and restores them in reverse order.
 The [transfer pending test](#transfer-pending) adds the third word.
 The [Q-channel test](#q-channel-selection) adds the fourth.
 The [master NAK test](#master-nak) adds the fifth.
+The [link state test](#link-state-across-reset) samples two
+status fields alongside those five words.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration)
 and [timing test](#root-port-timing-under-reset) hold PERST low
@@ -3666,6 +3668,63 @@ the baseline.
 This verifies the five settings and their cleanup with training
 disabled. Whether an AXI request elicits a NAK remains untested.
 
+## Link state across reset
+
+Use a fresh temporary USB boot with the [release
+preflight](#one-endpoint-reset-release). Choose only this action.
+It powers Wi-Fi and requests retained PMU bit 10 once, just like
+the [master NAK sequence](#master-nak). Keep link training disabled.
+Restart after every attempt and check that bit 10 cleared.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-link-state'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect link-state < tools/shiba-wlan-pcie.sh
+```
+
+At each of the 13 [setup and cleanup checkpoints](#pixel-8-master-nak-result)
+the driver samples two [status registers][zuma-status] after the five
+setup words in each pass. The two passes are 10–20 µs apart. Each
+report shows the masked D-state at `0x2e8` (bits 1–0) and the link
+training and status state machine (LTSSM) at `0x2c8` (bits 5–0).
+The separate enable register at `0x054` must stay zero.
+
+An all-ones read, a different masked value in the second pass
+or [L0][zuma-l0] (`0x11`) fails the test. The driver stops sampling
+status and skips further setup writes. The original pin, PMU,
+training enable and setup checks still govern rollback. In particular,
+the driver needs a valid pair of L1 mode reads to undo the exit
+bit when a request for `0x11` at `0x3bc` reads back as `1`.
+
+The [host model](../tests/wlan-reference/bit10-model.c) runs 858
+simulated boots. It adds 52 invalid reads, 52 changes within pairs
+and 26 unexpected L0 samples to the master NAK cases. It checks
+restoration after each failure and varies unrelated high bits on
+successful reads.
+
+### Pixel 8 link state result
+
+All 13 pairs read D-state `0` (D0) and LTSSM `0x00`
+([Detect.Quiet][zuma-quiet]). This includes the pair after the
+15–17 ms PERST delay, the pair with all five setup words applied,
+and the first pair after PERST went low again. All 30 reads of
+LTSSM enable returned zero. The status samples establish the
+disabled baseline. They cannot establish receiver presence or
+rule out transitions between samples.
+
+The five setup words matched the [master NAK result](#pixel-8-master-nak-result)
+at every checkpoint. One of 182 independent pin samples caught
+PERST high with WL_REG_ON high and CLKREQ on function 2. UART
+matched all 23 records. The report checker rejected eleven earlier
+traces, every single-record omission and 52 missing or invalid
+status pairs. Eight subsequent clock and ELBI checks matched the
+idle baseline. PMU `0x3ec8` read `0x4c0` after isolation.
+
+After a restart the regular USB image read `0xc0` twice. The
+temporary PHY controls were absent. Both boots passed automatic
+unlock and a 1 MiB USB echo. The encrypted volume header, slot
+flags and all 36 boot ranges matched.
+
 ## Root port setup before link training
 
 The [stock sequence][root-setup] writes `1` to ELBI `0x1078`
@@ -3882,12 +3941,8 @@ training remain unmeasured.
    [master NAK run](#pixel-8-master-nak-result) verified the five
    ELBI words through cleanup. The [timing run](#pixel-8-timing-result)
    verified both dedicated DBI settings with Wi-Fi off.
-   Next sample the [ELBI status fields][zuma-status] around the
-   powered setup, with training still disabled. Compare D-state
-   (`0x2e8`, bits 1–0) and LTSSM state (`0x2c8`, bits 5–0) across
-   PERST release and reassertion. The enable bit at `0x054` alone
-   cannot show whether a link reaches [L0][zuma-l0]. The
-   [stock polling loop][zuma-poll] checks for state `0x11`.
+   The [link state run](#pixel-8-link-state-result) established the
+   powered baseline with training disabled.
    Review L1 exit latency and completion timeout separately because
    the fields share words with other capability and status bits.
    The [stock timeout table][zuma-timeout] gives the same controller
@@ -3896,10 +3951,15 @@ training remain unmeasured.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. After checking endpoint power and reset timing, test link
-   training and read the PCI ID before attempting DMA or
-   loading firmware. Verify interrupt routing and HSI2 DMA constraints
-   independently.
+2. Prepare one bounded training attempt. Check the inherited bridge
+   configuration first. Keep bus mastering disabled and avoid
+   endpoint transactions. Observe transitions at `0x2c8` and look
+   for [L0][zuma-l0] (`0x11`) as in the [stock polling loop][zuma-poll].
+   Test rollback for both an active link and a timeout. The
+   [stock timeout path][zuma-stop] asserts PERST before disabling
+   training at `0x054`. Require a verified stop before undoing
+   controller setup. Read the PCI ID in a separate step. Verify
+   interrupt routing and HSI2 DMA constraints independently.
 3. Resolve radio support. The current kernel's
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
@@ -3921,6 +3981,8 @@ training remain unmeasured.
 [zuma-fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#125
 [zuma-status]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#52
 [zuma-l0]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#89
+[zuma-quiet]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#72
+[zuma-stop]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3694
 [zuma-poll]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3668
 [zuma-timeout]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3211
 [master-nak]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3609

@@ -45,6 +45,7 @@ assert 'debugfs_create_file("shiba-wlan-mnak", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-root-port", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-timing", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-link-state", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -2811,7 +2812,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / f"{name}.h").write_text(text)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
     steps = ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN",
-             "-DHOST_PENDING", "-DHOST_QCH", "-DHOST_MNAK"]
+             "-DHOST_PENDING", "-DHOST_QCH", "-DHOST_MNAK", "-DHOST_LINK_STATE"]
     for length in range(len(steps) + 1):
         flags = steps[:length]
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
@@ -3102,6 +3103,22 @@ for qchannel in qchannels:
                 bad = line.replace(f"{field}={value:08x}", f"{field}={value ^ mask:08x}")
                 invalid += ([*mnak[:i], bad, *mnak[i+1:]],)
 assert len(master_naks) == 6
+state_reports = []
+for setup in master_naks:
+    report = list(setup)
+    for i in range(3, 16):
+        report[i] += f" 02e8={i % 4:x} 02c8={i + 32:02x}"
+    report[-2] = setup[-2].replace("mnak", "link-state")
+    state_reports.append(report)
+    valid += (report,)
+    invalid += ([*report[:-2], setup[-2], perst], [*setup[:-2], report[-2], perst],
+                [*report[:9], report[10], report[9], *report[11:]])
+    for i in range(3, 16):
+        invalid += ([*report[:i], setup[i], *report[i+1:]],)
+        for bad in ("02e8=4 02c8=00", "02e8=1 02c8=40", "02e8=0 02c8=11", "02e8=0 02c8=1",
+                    "02e8=0 02c8=01 02e8=0 02c8=01"):
+            invalid += ([*report[:i], setup[i] + " " + bad, *report[i+1:]],)
+    valid += ([*report[:3], setup[3] + " 02e8=0 02c8=00", *report[4:]],)
 for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
                    ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
@@ -3287,7 +3304,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
-                    "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports}
+                    "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
+                    "link-state": state_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

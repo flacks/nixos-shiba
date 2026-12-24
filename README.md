@@ -166,7 +166,10 @@ cleared the clock gating fields at `0x03a8` and restored `0x577`
 under reset while transfer pending stayed set.
 The [master NAK test](docs/wlan-pcie.md#pixel-8-master-nak-result)
 set `0x0474` to `1`, confirmed it under reset and restored all
-five setup words in reverse order. With Wi-Fi off, the
+five setup words in reverse order. During the [powered link state
+test](docs/wlan-pcie.md#pixel-8-link-state-result), the controller
+reported D0 and Detect.Quiet at all 13 checkpoints with training
+disabled. With Wi-Fi off, the
 [root port](docs/wlan-pcie.md#pixel-8-root-port-result) already
 advertised Gen3 ×1 and targeted Gen3. [Reset and calibration](docs/wlan-pcie.md#pixel-8-calibrated-root-port-result)
 left the single-lane controls and all nine earlier words unchanged.

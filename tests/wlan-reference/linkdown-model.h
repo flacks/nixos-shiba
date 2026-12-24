@@ -56,6 +56,10 @@ static void check_mode(int ret)
             snprintf(expected, sizeof(expected),
                      "ELBI %s 03bc=%08x 03a0=%08x 0074=%08x "
                      "03a8=%08x 0474=%08x samples=2\n", labels[i], mode, sel, pending, qch, mnak);
+#ifdef HOST_LINK_STATE
+            size_t n = strlen(expected) - 1;
+            snprintf(expected + n, sizeof(expected) - n, " 02e8=%x 02c8=%02x\n", i % 4, 0x23 + i);
+#endif
             assert(!strcmp(info[2+i], expected));
         }
     } else {

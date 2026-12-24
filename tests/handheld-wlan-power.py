@@ -361,6 +361,8 @@ static int run(int at, int kind, int persistent)
                 assert(!strcmp(report, "Powered qch CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_MNAK)
                 assert(!strcmp(report, "Powered mnak CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
+            else if (powered_action == SHIBA_WLAN_LINK_STATE)
+                assert(!strcmp(report, "Powered link-state CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else assert(!strcmp(report, "Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
         } else assert(strstr(report, "pmu=000000c0"));
         assert(cycles == !!powered && post == !!powered);
@@ -440,6 +442,12 @@ int main(void)
         run(0, 0, 0);
     scenario = RETAINED;
     printf("WLAN master NAK sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
+           exercise_mux());
+    powered_action = SHIBA_WLAN_LINK_STATE;
+    for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
+        run(0, 0, 0);
+    scenario = RETAINED;
+    printf("WLAN link state sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
            exercise_mux());
 }
 '''

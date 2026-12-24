@@ -10,7 +10,11 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_MNAK
+#ifdef HOST_LINK_STATE
+#define TEST_ACTION SHIBA_WLAN_LINK_STATE
+#else
 #define TEST_ACTION SHIBA_WLAN_MNAK
+#endif
 #define HIGH_CHECKS 17
 #elif defined(HOST_QCH)
 #define TEST_ACTION SHIBA_WLAN_QCH
@@ -63,6 +67,9 @@ enum scenario {
 #ifdef HOST_MNAK
     MNAK_RESET, MNAK_DROP, MNAK_FOREIGN, MNAK_QCH_RESET, MNAK_STUCK, MNAK_CLEAR_MODE,
     MNAK_CLEAR_SELECTOR, MNAK_CLEAR_PENDING, MNAK_CLEAR_QCH,
+#ifdef HOST_LINK_STATE
+    LINK_STATE_IO, LINK_STATE_DRIFT, LINK_STATE_L0,
+#endif
 #endif
 #endif
 #endif
@@ -288,11 +295,36 @@ static void c800_delay(unsigned min, unsigned max)
     usleep_range(min, max);
 }
 
+#ifdef HOST_LINK_STATE
+static unsigned state_phase, state_reads;
+static u32 state_sample(void *p)
+{
+    unsigned n = phase_reads[state_phase];
+    bool link = p == apb + 0x2c8;
+    unsigned step = state_phase * 4 + (n == 10 ? 2 : 0) + link + 1;
+    assert((n == 5 || n == 10) && link == (state_reads % 2));
+    assert(ltssm == phase_start[state_phase] + (n == 10) && !active_ok);
+    assert(reset_high == (state_phase > 0 && state_phase < FIRST_LOW));
+    assert(gen3_live == 0x12000 && latch == 0x400 && requests == 1);
+    assert(hold_l2 == 0xf00 && hold_exit == 1 && source == 7 && input == 4);
+    state_reads++;
+    if (scenario == LINK_STATE_IO && position == step) return ~0U;
+    if (scenario == LINK_STATE_L0 && link && position == step / 2) return 0x11;
+    /* Unrelated high bits can change within a pair. */
+    u32 value = (n == 5 ? 0x4080 : 0x8140) | (link ? 0x23 + state_phase : state_phase % 4);
+    return scenario == LINK_STATE_DRIFT && position == step ? value ^ 1 : value;
+}
+#endif
+
 static u32 read_bit10(void *p)
 {
     assert(!bit10_blocked);
 #ifdef HOST_RELEASE
     if (releasing) {
+#ifdef HOST_LINK_STATE
+        if (p == apb + 0x2e8 || p == apb + 0x2c8) return state_sample(p);
+        if (p != apb + 0x54) state_phase = mode_phase();
+#endif
         if (p != apb + 0x54) return link_sample(p);
         assert(active_ok);
         active_ok = false;
@@ -341,7 +373,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     /* The surrounding hold model counts groups of four low-pin checks.
      * A high PERST check samples direction and level separately. */
     if (scenario == CLEAN_SET)
-        assert(pin_step == pulse_start + (TEST_ACTION == SHIBA_WLAN_MNAK ? 135 :
+        assert(pin_step == pulse_start + (TEST_ACTION == SHIBA_WLAN_MNAK ||
+                                          TEST_ACTION == SHIBA_WLAN_LINK_STATE ? 135 :
                                           TEST_ACTION == SHIBA_WLAN_QCH ? 117 :
                                           TEST_ACTION == SHIBA_WLAN_PENDING ? 99 :
                                           TEST_ACTION == SHIBA_WLAN_LINKDOWN ? 81 :
@@ -448,6 +481,7 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_PORT_CAL, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PORT_TIMING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_MNAK, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_LINK_STATE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, 1) == -EALREADY);
@@ -459,6 +493,26 @@ static void run(void)
     assert(calls == 1 && !mapped && !claims && !low && !en.taken && !rst.taken && !clkreq.taken);
 #ifdef HOST_MODE
     assert(successes == mode_success());
+#ifdef HOST_LINK_STATE
+    if (scenario >= LINK_STATE_IO) {
+        unsigned step = scenario == LINK_STATE_L0 ? position * 2 : position;
+        unsigned phase = (step - 1) / 4;
+        int error = scenario == LINK_STATE_L0 ? -EBUSY : scenario == LINK_STATE_IO ? -EIO : -EAGAIN;
+        assert(ret == error && !reports && logged("ELBI link state error="));
+        assert(state_reads == (scenario == LINK_STATE_DRIFT ? 4 * (phase + 1) : 2 * ((step + 1) / 2)));
+        assert(raised == !!phase && lowered == raised && !reset_high && !bit10_blocked);
+        assert(mode_sets == (phase >= 2) && mode_clears == mode_sets && !mode_word);
+        assert(selections == (phase >= 3) && deselections == selections && !selector);
+        assert(pending_sets == (phase >= 4) && pending_clears == pending_sets && !pending_word);
+        assert(qch_sets == (phase >= 5) && qch_restores == qch_sets && qch_word == 0x577);
+        assert(mnak_sets == (phase >= 6) && mnak_clears == mnak_sets && !mnak_word);
+        assert(requests == 1 && clears == 1 && pmu.value == 0xc0 && latch == 0x400);
+        assert(!strcmp(hold_order, "LXGgxl") && !nak && settle == 1);
+        assert(!level && gate == 0x10140 && down_writes == 10 && restore_writes == 1);
+        return;
+    }
+    if (mode_success()) assert(state_reads == 4 * MODE_PAIRS);
+#endif
     if (scenario == CLEAN_SET || scenario >= HIGH_ERROR) {
         check_mode(ret);
         return;
@@ -603,6 +657,10 @@ int main(void)
             limit = 10 * MODE_PAIRS;
         else if (scenario == MODE_FOREIGN)
             limit = 5 * MODE_PAIRS;
+#ifdef HOST_LINK_STATE
+        else if (scenario >= LINK_STATE_IO)
+            limit = (scenario == LINK_STATE_L0 ? 2 : 4) * MODE_PAIRS;
+#endif
 #endif
 #endif
         for (position = 1; position <= limit; position++) {
@@ -636,6 +694,9 @@ int main(void)
     name = mnak_test ? "master NAK" : qch_test ? "Q-channel" : transferring ? "transfer pending" :
            selecting ? "link-down selector" :
            mode_readback == 1 ? "L1 mode (exit bit only)" : "L1 mode (both bits)";
+#ifdef HOST_LINK_STATE
+    name = "link state";
+#endif
 #endif
     printf("WLAN %s driver passed %u simulated boots with one-shot and retained-bit checks.\n",
            name, count);
