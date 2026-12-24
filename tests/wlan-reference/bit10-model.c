@@ -2,6 +2,7 @@
 /* Workstation only. No device access or kernel write permissions. */
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -9,7 +10,10 @@
 #define CONFIG_SHIBA_WLAN_RETAIN_TEST 1
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
-#ifdef HOST_MNAK
+#ifdef HOST_TRAIN
+#define TEST_ACTION SHIBA_WLAN_TRAIN
+#define HIGH_CHECKS 20
+#elif defined(HOST_MNAK)
 #ifdef HOST_LINK_STATE
 #define TEST_ACTION SHIBA_WLAN_LINK_STATE
 #else
@@ -91,6 +95,12 @@ static unsigned guards, start_pin;
 static bool releasing, active_ok;
 static unsigned raised, lowered, waits, ltssm, active_checks, pulse_start;
 static unsigned link_reads, link_gaps;
+typedef uint64_t u64;
+#ifdef HOST_TRAIN
+#include "train-model.h"
+#else
+static u64 ktime_get_ns(void) { abort(); }
+#endif
 
 #ifdef HOST_MODE
 #include "mode-model.h"
@@ -122,6 +132,9 @@ static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
     assert(hold_l2 == 0xf00 && hold_exit == 1 && gen3_live == 0x12000);
     assert(input == 4 && source == 7 && !strcmp(hold_order, "LXG"));
     assert(latch == 0x400 && requests == 1 && gating_reads == 4);
+#ifdef HOST_TRAIN
+    return train_reset(value);
+#endif
     if (value) {
         assert(value == 1 && ltssm == 3 && link_reads == 10 && !raised++ && !reset_high);
         if (scenario == HIGH_ERROR) return -EIO;
@@ -169,6 +182,9 @@ static int observe(struct regmap *map, unsigned reg, unsigned *word)
         return ret;
     *word |= latch;
 #ifdef HOST_RELEASE
+#ifdef HOST_TRAIN
+    if (releasing) return train_guard(*word);
+#endif
     if (releasing) {
         active_checks++;
         if ((scenario == PULSE_PMU && position == active_checks) ||
@@ -273,6 +289,12 @@ static u32 read_gating(void)
 
 static void c800_delay(unsigned min, unsigned max)
 {
+#ifdef HOST_TRAIN
+    if (releasing) {
+        train_delay(min, max);
+        return;
+    }
+#endif
 #ifdef HOST_RELEASE
     if (releasing) {
         if (min == 10) {
@@ -319,6 +341,11 @@ static u32 state_sample(void *p)
 static u32 read_bit10(void *p)
 {
     assert(!bit10_blocked);
+#ifdef HOST_TRAIN
+    if (releasing) return train_read(p);
+    if (p == bridge_page + 0x34/4) p = dbi_word;
+    if (p == bridge_page + 0x890/4) p = eq_word;
+#endif
 #ifdef HOST_RELEASE
     if (releasing) {
 #ifdef HOST_LINK_STATE
@@ -342,6 +369,13 @@ static u32 read_bit10(void *p)
 static void write_bit10(u32 v, void *p)
 {
     assert(!bit10_blocked && p != status + 0x100);
+#ifdef HOST_TRAIN
+    if (releasing) {
+        train_write(v, p);
+        return;
+    }
+    if (p == bridge_page + 0x890/4) p = eq_word;
+#endif
 #ifdef HOST_RELEASE
 #ifdef HOST_MODE
     if (releasing) {
@@ -372,6 +406,10 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     int ret = shiba_release_cycle(regs, t);
     /* The surrounding hold model counts groups of four low-pin checks.
      * A high PERST check samples direction and level separately. */
+#ifdef HOST_TRAIN
+    assert(regs->train_test && regs->state_test && regs->mnak_test);
+    train_result(ret, regs->uncertain);
+#else
     if (scenario == CLEAN_SET)
         assert(pin_step == pulse_start + (TEST_ACTION == SHIBA_WLAN_MNAK ||
                                           TEST_ACTION == SHIBA_WLAN_LINK_STATE ? 135 :
@@ -379,6 +417,7 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
                                           TEST_ACTION == SHIBA_WLAN_PENDING ? 99 :
                                           TEST_ACTION == SHIBA_WLAN_LINKDOWN ? 81 :
                                           TEST_ACTION == SHIBA_WLAN_MODE ? 63 : 45));
+#endif
     if (scenario == PULSE_PIN) assert(pin_step >= pin_fail);
     pin_step = pulse_start;
     pin_fail = 0;
@@ -483,6 +522,7 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_PORT_TIMING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_MNAK, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINK_STATE, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_TRAIN, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, 1) == -EALREADY);
@@ -492,6 +532,10 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_PERST, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_POWERED_SEQUENCE, 1) == -EALREADY);
     assert(calls == 1 && !mapped && !claims && !low && !en.taken && !rst.taken && !clkreq.taken);
+#ifdef HOST_TRAIN
+    train_cleanup(ret);
+    return;
+#endif
 #ifdef HOST_MODE
     assert(successes == mode_success());
 #ifdef HOST_LINK_STATE
@@ -625,6 +669,11 @@ static void run(void)
 int main(void)
 {
     unsigned count = 0;
+#ifdef HOST_TRAIN
+    train_mapping = true;
+    for (train_case = TRAIN_L0; train_case < TRAIN_END; train_case++) {
+        unsigned limit = train_cases();
+#else
     for (scenario = CLEAN_SET; scenario < SCENARIO_END; scenario++) {
         unsigned limit = 1;
         if (scenario == C800_PIN)
@@ -664,6 +713,7 @@ int main(void)
 #endif
 #endif
 #endif
+#endif
         for (position = 1; position <= limit; position++) {
             pid_t child = fork();
             assert(child >= 0);
@@ -674,13 +724,20 @@ int main(void)
             int status;
             assert(waitpid(child, &status, 0) == child);
             if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+#ifdef HOST_TRAIN
+                fprintf(stderr, "Training case %d position %u failed\n", train_case, position);
+#else
                 fprintf(stderr, "Bit 10 scenario %d position %u failed\n", scenario, position);
+#endif
                 return 1;
             }
             count++;
         }
     }
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
+#ifdef HOST_TRAIN
+    name = "training";
+#endif
 #ifdef HOST_MODE
     /* A stale exit mode must stop the unpowered probe before mapping DBI. */
     const struct shiba_wlan_elbi elbi = {.soft_reset = 15, .device_type = 4};

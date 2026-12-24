@@ -46,6 +46,7 @@ assert 'debugfs_create_file("shiba-wlan-root-port", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-timing", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-link-state", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-train", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
@@ -74,6 +75,8 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(SHIBA_QCH_IDLE, regs->elbi + SHIBA_QCH_SEL);",
                                "writel(1, regs->elbi + SHIBA_MSTR_PEND_SEL_NAK);",
                                "writel(0, regs->elbi + SHIBA_MSTR_PEND_SEL_NAK);",
+                               "writel(1, regs->elbi + SHIBA_APP_LTSSM_ENABLE);",
+                               "writel(0, regs->elbi + SHIBA_APP_LTSSM_ENABLE);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
            for line in trial.splitlines() if "writel" in line)
 
@@ -126,7 +129,7 @@ static u32 dbi_word[(0xb48 - 0x34) / 4], eq_word[2];
 static const unsigned port_order[] = {0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x34};
 static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
-static bool bridge_trial;
+static bool bridge_trial, train_mapping;
 static u32 bridge_page[0xb48 / 4], outbound_page[0x408 / 4];
 static enum { B_OK, B_IO, B_DRIFT, B_TYPE } bridge_fault;
 static unsigned bridge_reads;
@@ -523,13 +526,13 @@ static void *ioremap(unsigned base, unsigned len)
         mapped++;
         return pcs;
     }
-    if (bridge_trial && mapped == 5) {
+    if ((bridge_trial || train_mapping) && mapped == 5) {
         assert(base == 0x13400000 && len == sizeof(bridge_page));
         if (fault == MAP_DBI) return NULL;
         mapped++;
         return bridge_page;
     }
-    if (bridge_trial && mapped == 6) {
+    if ((bridge_trial || train_mapping) && mapped == 6) {
         assert(base == 0x13700000 && len == sizeof(outbound_page));
         if (fault == MAP_EQ) return NULL;
         mapped++;
@@ -571,7 +574,7 @@ static void *ioremap(unsigned base, unsigned len)
 static void iounmap(void *ptr)
 {
     void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word};
-    if (bridge_trial) {
+    if (bridge_trial || train_mapping) {
         stack[5] = bridge_page;
         stack[6] = outbound_page;
     }
@@ -2928,6 +2931,8 @@ with tempfile.TemporaryDirectory() as tmp:
         flags = steps[:length]
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
         subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3230,6 +3235,36 @@ for setup in master_naks:
                     "02e8=0 02c8=01 02e8=0 02c8=01"):
             invalid += ([*report[:i], setup[i] + " " + bad, *report[i+1:]],)
     valid += ([*report[:3], setup[3] + " 02e8=0 02c8=00", *report[4:]],)
+train_reports = {"train": [], "train-timeout": []}
+training = "LTSSM result=L0 polls=6 last=11 changes=5 path=0001020d110000000000000000000000 stop=2 parked=00"
+timeout = "LTSSM result=timeout polls=4800 last=02 changes=1 path=02000000000000000000000000000000 stop=100 parked=00"
+for setup in master_naks:
+    pulse_train = "PERST levels=0/1/1/0 ltssm=0/1/0 checks=36 delay_us=15000-17000"
+    quiet = [line + " 02e8=0 02c8=00" for line in setup[3:16]]
+    for key, record in (("train", training), ("train-timeout", timeout)):
+        report = [*setup[:2], pulse_train, record, *quiet, *setup[16:-2], setup[-2].replace("mnak", "train"), perst]
+        valid += (report,)
+        train_reports[key].append(report)
+        invalid += ([*report[:2], *report[3:]], [*report[:3], *report[4:]],
+                    [*report[:3], record, *report[3:]], [*report[:-2], setup[-2], perst])
+        for i in range(4, 17):
+            invalid += ([*report[:i], report[i].replace("02c8=00", "02c8=02"), *report[i+1:]],)
+parked = [line.replace("stop=2 parked=00", "stop=100 parked=05") if i == 3 else
+          line.replace("02c8=00", "02c8=05") if 11 <= i <= 16 else line
+          for i, line in enumerate(train_reports["train"][0])]
+train_reports["train"].append(parked)
+valid += (parked,)
+for i in range(4, 17):
+    bad = parked[i][:-2] + ("05" if i < 11 else "00")
+    invalid += ([*parked[:i], bad, *parked[i+1:]],)
+for record in (parked[3].replace("stop=100", "stop=99"), timeout.replace("parked=00", "parked=05")):
+    invalid += ([*parked[:3], record, *parked[4:]],)
+for old, new in (("result=L0", "result=timeout"), ("polls=6", "polls=4801"), ("polls=6", "polls=4"),
+                 ("changes=5", "changes=4"), ("stop=2", "stop=1"), ("stop=2", "stop=101"),
+                 ("last=11", "last=10"), ("0102", "1102"), ("0102", "0101"), ("0102", "0140"),
+                 ("0d11", "0d0e"), ("0d1100", "0d1101"), ("path=", "path=0")):
+    report = train_reports["train"][0]
+    invalid += ([*report[:3], training.replace(old, new), *report[4:]],)
 for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
                    ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
@@ -3440,7 +3475,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
-                    "link-state": state_reports, "bridge": bridge_reports}
+                    "link-state": state_reports, "bridge": bridge_reports, **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

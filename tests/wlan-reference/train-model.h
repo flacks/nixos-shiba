@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Workstation model for the powered sequence. The endpoint has no mapping. */
+enum train_case {
+    TRAIN_L0, TRAIN_FIRST, TRAIN_POLLS, TRAIN_TIME, TRAIN_SLOW_STOP, TRAIN_LONG, TRAIN_PRE,
+    TRAIN_DBI, TRAIN_BUS, TRAIN_STATE, TRAIN_START_DROP, TRAIN_START_IO,
+    TRAIN_POLL_IO, TRAIN_DSTATE, TRAIN_PMU, TRAIN_PIN, TRAIN_RESET,
+    TRAIN_STOP_PMU, TRAIN_STOP_DROP, TRAIN_STOP_IO, TRAIN_STOP_BUSY, TRAIN_STOP_D3, TRAIN_STOP_FLAP,
+    TRAIN_PRE_BLIP, TRAIN_PRE_D3, TRAIN_PRE_TIMEOUT, TRAIN_PRE_LOST,
+    TRAIN_END
+};
+static enum train_case train_case;
+static unsigned train_cases(void)
+{
+    switch (train_case) {
+    case TRAIN_DBI: case TRAIN_BUS: return 28;
+    case TRAIN_STATE: return 4;
+    case TRAIN_POLL_IO: case TRAIN_DSTATE: case TRAIN_PMU: case TRAIN_START_IO: return 6;
+    case TRAIN_PIN: return 30;
+    case TRAIN_STOP_IO: return 6;
+    case TRAIN_PRE_BLIP: case TRAIN_PRE_D3: return 100;
+    case TRAIN_PRE_LOST: return 12;
+    default: return 1;
+    }
+}
+
+static const unsigned setup_addr[] = {0x3bc, 0x3a0, 0x74, 0x3a8, 0x474};
+static u32 setup_word[] = {0, 0, 0, 0x577, 0};
+static unsigned setup_count, undo_count, bridge_count, idle_reads, start_count, stop_count;
+static unsigned poll_count, stop_reads, stop_samples, train_guards, last_pin;
+static unsigned restore_samples;
+static u64 now_ns;
+static bool enabled, train_checked, restoring;
+static u64 ktime_get_ns(void) { return now_ns; }
+
+static int train_reset(int high)
+{
+    if (high) {
+        assert(!raised++ && !reset_high && bridge_count == 14 && !setup_count && !start_count);
+        reset_high = true;
+    } else {
+        if (train_case == TRAIN_RESET && lowered) {
+            assert(!reset_high && !stop_count && !undo_count);
+            return 0;
+        }
+        assert(raised && !lowered++ && reset_high && !undo_count && !stop_count);
+        reset_high = false;
+        if (train_case == TRAIN_RESET) return -EIO;
+    }
+    return 0;
+}
+static int train_guard(u32 word)
+{
+    assert(word == 0x401 && powered && low && !settle && latch == 0x400);
+    assert(pin_step >= last_pin + (reset_high ? 5 : 4));
+    last_pin = pin_step;
+    if (start_count && !stop_count) {
+        if (reset_high) {
+            train_guards++;
+            if (train_case == TRAIN_PMU && position == train_guards) return -EIO;
+        } else if (train_case == TRAIN_STOP_PMU) return -EIO;
+    }
+    return 0;
+}
+static void train_delay(unsigned min, unsigned max)
+{
+    if (min == 15000) {
+        assert(reset_high && !waits++ && max == 17000 && !setup_count);
+    } else {
+        assert(min == 10 && max == (enabled ? 12U : 20U));
+    }
+    now_ns += enabled && train_case == TRAIN_TIME ? 50000000U : min * 1000;
+}
+static void train_write(u32 v, void *p)
+{
+    static const u32 target[] = {0x11, 2, 1, 0, 1};
+    if (p == apb + 0x54) {
+        assert(setup_count == 5 && !undo_count && waits == 1 && bridge_count == 28);
+        if (v) {
+            assert(reset_high && v == 1 && !enabled && !start_count++ && !stop_count);
+            enabled = train_case != TRAIN_START_DROP;
+            if (train_case == TRAIN_PIN) pin_fail = pin_step + position;
+        } else {
+            assert(!reset_high && lowered == 1 && start_count == 1 && !stop_count++);
+            enabled = train_case == TRAIN_STOP_DROP;
+        }
+        return;
+    }
+    if (reset_high) {
+        assert(waits == 1 && !start_count && setup_count < 5);
+        unsigned i = setup_count++;
+        assert(p == apb + setup_addr[i] && v == target[i]);
+        setup_word[i] = i ? v : 1;
+    } else {
+        assert(!enabled && setup_count == 5 && undo_count < 5 && lowered);
+        if (start_count) assert(stop_count == 1 && stop_samples >= 2);
+        unsigned i = 4 - undo_count++;
+        assert(p == apb + setup_addr[i] && v == (i == 3 ? 0x577U : 0U));
+        setup_word[i] = v;
+    }
+}
+
+static u32 train_read(void *p)
+{
+    static const unsigned dbi[] = {4, 0xc, 0x18, 0x3c, 0x300004, 0x300204, 0x300404};
+    static const u32 values[] = {0x100000, 0x10000, 0, 0x1ff, 0, 0, 0};
+    static const u32 changed[] = {0x100004, 0, 0x10100, 0x4001ff, BIT(31), BIT(31), BIT(31)};
+    static const u32 path[] = {0, 1, 1, 2, 0xd, 0x11};
+    if (p == apb + 0x54) {
+        if (start_count && !stop_count && train_case == TRAIN_START_IO && position == train_guards)
+            return ~0U;
+        if (stop_count && !undo_count && train_case == TRAIN_STOP_IO && ++stop_reads == position)
+            return ~0U;
+        return enabled;
+    }
+    if (p == apb + 0x2e8 || p == apb + 0x2c8) {
+        bool link = p == apb + 0x2c8;
+        if (enabled) {
+            assert(reset_high && !lowered && !stop_count && train_guards == poll_count + 1);
+            if (!link) return train_case == TRAIN_DSTATE && position == train_guards;
+            assert(poll_count < 4800);
+            unsigned i = poll_count++;
+            if (train_case == TRAIN_POLL_IO && position == poll_count) return ~0U;
+            if (train_case == TRAIN_PRE_TIMEOUT) return 2;
+            if (train_case == TRAIN_L0 || train_case >= TRAIN_DBI) assert(i < ARRAY_SIZE(path));
+            if (train_case == TRAIN_POLLS || train_case == TRAIN_TIME) return 2;
+            if (train_case == TRAIN_FIRST) return 0x11;
+            if (train_case == TRAIN_LONG) return i < 20 ? i % 8 : 0x11;
+            return path[i] | 0x8000;
+        }
+        if (stop_count && (train_case == TRAIN_PRE || train_case >= TRAIN_PRE_BLIP)) {
+            if (!link) return train_case == TRAIN_PRE_D3 && stop_samples + 1 == position ? 3 : 0;
+            if (restoring) {
+                restore_samples++;
+                return train_case == TRAIN_PRE_LOST && restore_samples == position ? 0 : 5;
+            }
+            stop_samples++;
+            return train_case == TRAIN_PRE_BLIP && stop_samples == position ? 1 : 5;
+        }
+        if (stop_count && !restoring) {
+            if (train_case == TRAIN_STOP_IO && ++stop_reads == position) return ~0U;
+            if (!link && train_case == TRAIN_STOP_D3) return 0x803;
+            if (link) {
+                stop_samples++;
+                if (train_case == TRAIN_STOP_BUSY) return 0x11;
+                if (train_case == TRAIN_STOP_FLAP) return stop_samples % 2 ? 0x81 : 0x80;
+                if (train_case == TRAIN_SLOW_STOP && (stop_samples == 1 || stop_samples == 3))
+                    return 1;
+            }
+        }
+        if (link && !start_count && bridge_count && !(bridge_count % 7) &&
+            bridge_count / 7 > idle_reads) {
+            if (++idle_reads == position && train_case == TRAIN_STATE) return 2;
+        }
+        return 0;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(setup_addr); i++) {
+        if (p != apb + setup_addr[i]) continue;
+        assert(!enabled && (!start_count || stop_count));
+        if (stop_count) restoring = true;
+        return setup_word[i];
+    }
+    assert(!start_count && bridge_count < 28 && reset_high == (bridge_count >= 14));
+    assert(setup_count == (reset_high ? 5U : 0U));
+    unsigned i = bridge_count++ % ARRAY_SIZE(dbi);
+    assert(p == (i < 4 ? bridge_page + dbi[i]/4 : outbound_page + (dbi[i]-0x300000)/4));
+    if (position == bridge_count && train_case == TRAIN_DBI) return ~0U;
+    if (position == bridge_count && train_case == TRAIN_BUS) return changed[i];
+    return values[i];
+}
+
+static void train_result(int ret, bool uncertain)
+{
+    assert(!train_checked && !reset_high && lowered == raised);
+    train_checked = true;
+    bool refused = train_case == TRAIN_BUS || train_case == TRAIN_DBI || train_case == TRAIN_STATE;
+    bool blocked = train_case >= TRAIN_STOP_PMU;
+    assert(uncertain == blocked && start_count == !refused);
+    assert(stop_count == (!refused && train_case != TRAIN_STOP_PMU));
+    assert((ret == 0) == (train_case < TRAIN_DBI));
+    if (refused) {
+        assert(ret == -EBUSY);
+        assert(raised == (position > (train_case == TRAIN_STATE ? 2U : 14U)));
+    }
+    assert(setup_count == 5 * raised);
+    if (train_case == TRAIN_PRE_LOST) {
+        assert(restore_samples == position && undo_count == (position - 1) / 2);
+    } else {
+        assert(undo_count == (blocked ? 0 : setup_count));
+    }
+    if (train_case == TRAIN_PRE) assert(stop_samples == 100 && restore_samples == 12);
+    if (train_case == TRAIN_POLLS) assert(poll_count == 4800);
+    if (train_case == TRAIN_TIME) assert(poll_count == 2);
+    if (train_case == TRAIN_SLOW_STOP) assert(stop_samples == 5);
+    if (train_case >= TRAIN_STOP_BUSY) assert(stop_samples == 100);
+    if (train_case == TRAIN_PIN) assert(pin_step >= pin_fail);
+}
+static void train_cleanup(int ret)
+{
+    assert(train_checked && requests == 1 && latch == 0x400 && clears == 1);
+    assert(!mapped && !claims && pmu.value == 0xc0);
+    if (bit10_blocked) {
+        assert(!strcmp(hold_order, "LXG") && !down_writes && !restore_writes);
+    } else {
+        assert(!strcmp(hold_order, "LXGgxl") && down_writes == 10 && restore_writes == 1);
+        assert(!level && gate == 0x10140 && source == 7 && input == 4);
+    }
+    if (train_case >= TRAIN_DBI) {
+        assert(ret < 0 && !successes && errors && !reports);
+        if (train_case >= TRAIN_STOP_BUSY && train_case <= TRAIN_STOP_FLAP) {
+            assert(!strcmp(messages[0], "LTSSM error=0 polls=6 last=11 stop=-110 checks=100\n"));
+            assert(!strcmp(messages[1], "LTSSM changes=5 path=0001020d110000000000000000000000\n"));
+            const char *stop = train_case == TRAIN_STOP_BUSY ? "first=011 last=011 transitions=0 quiet=0" :
+                               train_case == TRAIN_STOP_D3 ? "first=300 last=300 transitions=0 quiet=0" :
+                               "first=001 last=000 transitions=99 quiet=50";
+            assert(strstr(messages[2], stop));
+        }
+        if (train_case == TRAIN_STOP_IO)
+            assert(!!strstr(messages[2], "LTSSM stop first=") == (position > 3));
+        return;
+    }
+    assert(!ret && successes == 1 && !errors && reports == 21);
+    assert(!strcmp(info[1], "PERST levels=0/1/1/0 ltssm=0/1/0 checks=36 delay_us=15000-17000\n"));
+    const char *result = train_case == TRAIN_POLLS ? "timeout polls=4800 last=02 changes=1 path=02000000" :
+                         train_case == TRAIN_TIME ? "timeout polls=2 last=02 changes=1 path=02000000" :
+                         train_case == TRAIN_FIRST ? "L0 polls=1 last=11 changes=1 path=11000000" :
+                         train_case == TRAIN_LONG ? "L0 polls=21 last=11 changes=21 path=00010203040506070001020304050607" :
+                         "L0 polls=6 last=11 changes=5 path=0001020d11000000";
+    const char *stopped = train_case == TRAIN_SLOW_STOP ? " stop=5 parked=00\n" :
+                          train_case == TRAIN_PRE ? " stop=100 parked=05\n" : " stop=2 parked=00\n";
+    assert(strstr(info[2], result) && strstr(info[2], stopped));
+    for (unsigned i = 3; i <= 15; i++)
+        assert(strstr(info[i], train_case == TRAIN_PRE && i >= 10 ? "02c8=05\n" : "02c8=00\n"));
+    assert(strstr(info[20], "isolation=000004c0"));
+}

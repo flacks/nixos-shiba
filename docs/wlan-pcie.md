@@ -1170,7 +1170,7 @@ and requires two matching reads of the four [power controls](#channel-1-phy-powe
 and the internal PLL status. The driver restores the source to TCXO,
 closes the PHY input and selects the oscillator for the level clock
 before the ten channel 1 [power-down writes][powerdown-writes].
-The controller has never enabled link training, so this test omits
+This action leaves link training disabled, so it omits
 the stock link teardown.
 
 After the final write, the driver waits 50–100 µs and checks PMU
@@ -3033,9 +3033,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and eleven write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twelve write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 39 controls
+and config checker take `--wlan-release-test`. All 40 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3046,6 +3046,8 @@ The [Q-channel test](#q-channel-selection) adds the fourth.
 The [master NAK test](#master-nak) adds the fifth.
 The [link state test](#link-state-across-reset) samples two
 status fields alongside those five words.
+Only the [training test](#first-training-attempt) enables the
+link state machine, once per temporary boot.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset) and
@@ -3996,15 +3998,99 @@ question is whether the link can reach L0 without those changes.
 2. Enable training once at ELBI `0x054`. Record transitions in
    the low six bits of `0x2c8`. Use the [stock limit][zuma-limit]
    of 4,800 [polls][zuma-poll] at 10–12 µs requested sleep per
-   poll and an independent elapsed time limit. Stop at [L0][zuma-l0]
+   poll and a 100 ms elapsed time check. Stop at [L0][zuma-l0]
    (`0x11`), a failed check or timeout. Skip retries and all
    endpoint transactions.
 3. Test the same stop procedure for success and failure. Follow
    the [stock timeout ordering][zuma-stop] by asserting PERST
    before disabling training. Verify reset low, enable zero and
-   a quiescent controller before restoring setup. If a stop cannot
-   be verified, keep reset asserted and use the recovery boot.
+   the link state before restoring setup. Accept two consecutive
+   D0 and Detect.Quiet samples. After L0 only, also accept 100
+   identical D0 and [Pre-Detect.Quiet][zuma-pre-detect] samples.
+   Check the accepted state on both passes of each of the six
+   rollback pairs. On an unconfirmed stop,
+   skip setup restoration, shut off the radio and use the recovery boot.
    Check PMU, clocks, pins and UFS again after shutdown.
+
+Use the [release preflight](#one-endpoint-reset-release) with
+USB-Cereal recording, a verified return image and a fresh USB boot.
+The driver checks the local command and status word, header type,
+bus numbers, bridge control and three outbound controls twice under
+reset and twice after the five powered setup writes. It also
+requires D0 and Detect.Quiet at every checkpoint before training.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-train'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect train < tools/shiba-wlan-pcie.sh
+```
+
+`--expect train` requires L0 and a verified stop. A completed
+observation can time out. Use `--expect train-timeout` for that
+report without repeating the action. The packed path records the
+first 16 sampled states with consecutive repeats removed, one byte
+per state, left to right. The count includes the first sample.
+Polling can miss intermediate states. Restore the regular USB image
+after either outcome to clear the retained PMU request.
+
+On failure, the driver reports the last training state separately
+from the stop samples. Each three-digit stop value packs the two
+D-state bits into the first digit and the six LTSSM bits into the
+last two. The transition count excludes the first sample. The quiet
+count includes every D0 and Detect.Quiet pair, even if isolated.
+The error handler uses saved samples only.
+
+The host model runs 347 simulated training boots, including L0
+on the first and later reads, both timeout limits, a truncated path,
+an unstable stop, a stuck controller, and failures in bridge,
+power, pin and status checks. It checks reset before disable and
+blocks setup writes if the stop fails. For Pre-Detect.Quiet it
+injects an LTSSM or D-state mismatch at each of the 100 stop
+samples and a state change at each of the 12 rollback reads.
+It also rejects Pre-Detect.Quiet after a training timeout.
+
+### Pixel 8 training result
+
+With the command word clear and all three sampled outbound controls
+disabled, the Pixel reached [L0][zuma-l0] on the second poll.
+The endpoint was neither enumerated nor configured. The negotiated
+speed, lane width and PCI ID remain unknown.
+
+On the first run the driver asserted PERST and read training
+disabled on all 100 stop checks. It never saw two consecutive
+samples showing both D0 and Detect.Quiet. On timeout it restored
+PMU isolation but skipped controller and PHY clock restoration.
+Independent pin sampling saw PERST high in 3 of 182 samples.
+Both PERST and WL_REG_ON ended low. UART matched all 24 records.
+A fresh regular USB boot restored the original 27 clock readings
+and ELBI state, with PMU `0x3ec8` back at `0xc0` twice.
+
+The first report saved the last training state but omitted the
+stop states. In particular, `last=11` describes training. It
+cannot show whether L0 persisted after disable.
+
+On a fresh boot the same sequence sampled Polling.Active (`02`)
+then L0 (`11`). The added stop report recorded D0 and
+Pre-Detect.Quiet (`005`) in all 100 samples, with zero transitions.
+The enable register read zero throughout. Both [Zuma][zuma-pre-detect]
+and [DesignWare][dw-pre-detect] identify this state as distinct
+from Detect.Quiet (`00`). The original stop check required
+`00`, so it again skipped setup restoration. UART matched all
+26 records. The regular USB reboot restored the baseline.
+
+On the third boot the Pixel again sampled Polling.Active then L0
+in two polls. With PERST asserted and training disabled, all 100
+stop samples and all 12 reads during restoration showed D0 and
+Pre-Detect.Quiet. The driver restored all five ELBI settings,
+returned the PHY to isolation and left PMU `0x3ec8` at `0x4c0`.
+All eight subsequent checks of the 27 clocks and ELBI registers
+matched the isolated baseline on the same boot.
+
+The independent pin capture showed PERST high in 3 of 182 samples.
+PERST and WL_REG_ON ended low. All 24 kernel records matched UART,
+UFS stayed active and a 1 MiB USB transfer passed. The regular
+USB reboot cleared the retained bit. Both reads of PMU `0x3ec8`
+returned `0xc0`. All 36 boot ranges and slot flags were unchanged.
 
 ## Remaining work
 
@@ -4033,16 +4119,25 @@ question is whether the link can reach L0 without those changes.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Test the [bounded training sequence](#first-training-attempt)
-   and rollback in the host model before running it on the Pixel.
-   Read the PCI ID in a separate step after a successful link. Verify
-   interrupt routing and HSI2 DMA constraints independently.
+2. Review the stock [region 0 configuration access][zuma-cfg0]
+   before attempting one read of the endpoint vendor and device ID.
+   Model the bus numbers, translation window and rollback first.
+   Keep memory decoding and bus mastering disabled. Verify interrupt
+   routing and HSI2 DMA constraints independently.
+   The reset-first shutdown above covers an unconfigured endpoint.
+   The stock [power-off path][zuma-link-off] calls a
+   [PME Turn Off helper][turnoff-mode] before asserting reset.
+   It then selects the oscillator, disables training and
+   [pulses soft power reset][power-reset]. These steps remain untested.
 3. Resolve radio support. The current kernel's
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[zuma-pre-detect]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#77
+[dw-pre-detect]: https://git.4ray.co/jean/linux-shiba/src/commit/6c8a777ea2d57383e0d18ba0b08d3ac9308cc76d/drivers/pci/controller/dwc/pcie-designware.h#L385
+[zuma-link-off]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4040
 [zuma-limit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#20
 [zuma-atu]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#300
 [zuma-atu-enable]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#202

@@ -45,7 +45,10 @@ for fn, value, reg in ((source[mnak_restore:qch_restore], "0", "MSTR_PEND_SEL_NA
                        (source[mode_set:cycle], "SHIBA_MODE_TARGET", "EXIT_MODE")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
         f"writel({value}, regs->elbi + SHIBA_{reg});"]
-for fn, value in ((source[restore:mnak_restore], "IDLE"), (source[cycle:observe], "TARGET")):
+train = source.index("static int shiba_train_once", restore)
+assert [line.strip() for line in source[train:mnak_restore].splitlines() if "writel" in line] == [
+    "writel(1, regs->elbi + SHIBA_APP_LTSSM_ENABLE);", "writel(0, regs->elbi + SHIBA_APP_LTSSM_ENABLE);"]
+for fn, value in ((source[restore:train], "IDLE"), (source[cycle:observe], "TARGET")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
         f"writel(SHIBA_GEN3_{value}, regs->dbi_eq);"]
 timing = source[source.index("static int shiba_timing_write("):source.index("static int shiba_timing_restore(")]
@@ -552,6 +555,8 @@ link_state_setter = source[source.index("static int shiba_wlan_link_state_set"):
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_link_state_fops")]
 bridge_setter = source[source.index("static int shiba_wlan_bridge_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_fops")]
+train_setter = source[source.index("static int shiba_wlan_train_set"):source.index(
+    "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_train_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -616,6 +621,7 @@ int main(void)
     assert(shiba_wlan_port_timing_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_link_state_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_bridge_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_train_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -678,6 +684,8 @@ int main(void)
         assert(shiba_wlan_link_state_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_BRIDGE)
         assert(shiba_wlan_bridge_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_TRAIN)
+        assert(shiba_wlan_train_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_SEQUENCE)
         assert(shiba_wlan_powered_sequence_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
@@ -732,6 +740,7 @@ int main(void)
     assert(shiba_wlan_port_timing_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_link_state_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_bridge_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_train_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -776,6 +785,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_PORT_TIMING"), ("-EIO", "SHIBA_WLAN_PORT_TIMING"),
                              ("0", "SHIBA_WLAN_LINK_STATE"), ("-EIO", "SHIBA_WLAN_LINK_STATE"),
                              ("0", "SHIBA_WLAN_BRIDGE"), ("-EIO", "SHIBA_WLAN_BRIDGE"),
+                             ("0", "SHIBA_WLAN_TRAIN"), ("-EIO", "SHIBA_WLAN_TRAIN"),
                              ("0", "SHIBA_WLAN_POWERED_SEQUENCE"), ("-EIO", "SHIBA_WLAN_POWERED_SEQUENCE"),
                              ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
@@ -788,7 +798,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        clkreq_setter + powered_setter + powered_reset_setter + powered_cal_setter +
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
                        linkdown_setter + pending_setter + qch_setter + mnak_setter + port_setter +
-                       cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + trigger,
+                       cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All 39 WLAN triggers share one request even after an error.")
+print("All 40 WLAN triggers share one request even after an error.")

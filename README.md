@@ -180,8 +180,12 @@ The [bridge comparison](docs/wlan-pcie.md#pixel-8-bridge-result)
 found bus mastering, I/O and memory decoding disabled before and
 after calibration. All three sampled outbound controls were zero.
 L1 exit latency and completion timeout remain at their initial values.
-The regular development image keeps isolation read-only. PCIe link
-training remains untested on NixOS and Wi-Fi is offline.
+The [Wi-Fi PCIe link](docs/wlan-pcie.md#pixel-8-training-result)
+reached L0 on three USB boots. The third run verified shutdown and
+restored the controller settings and clocks before reboot. The
+retained PMU request still needs a restart to clear. The regular
+development image keeps isolation read-only. PCI enumeration and
+Wi-Fi remain offline.
 
 ## How it fits together
 

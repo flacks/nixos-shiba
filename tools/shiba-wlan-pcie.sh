@@ -15,16 +15,59 @@ case "$#:$*" in
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
-    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge')
+    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|\
+    '2:--expect train'|'2:--expect train-timeout')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,train,train-timeout}]' ;;
 esac
+
+# Verify the packed path independently of the final status. A timeout
+# remains distinguishable from a successful link even after clean rollback.
+training_records() {
+    awk '
+        function result(    polls,last,n,path,stop,i,state,prev) {
+            if (NF != 8 || $2 !~ /^result=(L0|timeout)$/ || $3 !~ /^polls=[1-9][0-9]*$/ ||
+                $4 !~ /^last=[0-3][0-9a-f]$/ || $5 !~ /^changes=[1-9][0-9]*$/ ||
+                $6 !~ /^path=[0-9a-f]+$/ || $7 !~ /^stop=[1-9][0-9]*$/ ||
+                $8 !~ /^parked=0[05]$/) return "invalid"
+            polls = substr($3,7) + 0
+            last = substr($4,6)
+            n = substr($5,9) + 0
+            path = substr($6,6)
+            stop = substr($7,6) + 0
+            parked = substr($8,8)
+            if (parked == "05" && (last != "11" || stop != 100)) return "invalid"
+            if (polls > 4800 || n > polls || length(path) != 32 || stop < 2 || stop > 100 ||
+                (last == "11") != ($2 == "result=L0")) return "invalid"
+            for (i = 1; i <= 16; i++) {
+                state = substr(path,2*i-1,2)
+                if (i > n && state != "00") return "invalid"
+                if (i <= n && (state !~ /^[0-3]/ || state == prev ||
+                    (state == "11" && i != n) || (i == n && state != last))) return "invalid"
+                prev = state
+            }
+            return last == "11" ? "train-l0" : "train-timeout"
+        }
+        /^PERST levels=0\/1\/1\/0 ltssm=0\/1\/0 checks=36 delay_us=15000-17000$/ {
+            training = 1
+            print "train-pulse"
+            next
+        }
+        training && /^ELBI / {
+            state = ++pairs <= 7 ? "00" : parked
+            if ($0 !~ (" samples=2 02e8=0 02c8=" state "$")) {print "invalid"; next}
+        }
+        /^LTSSM / {print result(); next}
+        {print}
+    '
+}
 
 # Clock and PHY reports precede the return of PERST to input mode.
 # Require the completion and the original boot snapshot in order.
 check_snapshot() {
     result=$(sed -n 's/^.*shiba-wlan-pcie: //p' |
+        training_records |
         sed -E 's/^PERST input-low, output-low, input-low verified$/perst/
                 s|^WL_REG_ON output=0/1/0 input=0 PERST=0 pmu=000000c0 checks=21$|power|
                 s|^CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 checks=13 PERST=0 pmu=000000c0$|clkreq|
@@ -42,6 +85,7 @@ check_snapshot() {
                 s|^Powered qch CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|qch|
                 s|^Powered mnak CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|mnak|
                 s|^Powered link-state CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|link-state|
+                s|^Powered train CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|train|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000$|pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=14 delay_us=15000-17000$|mode-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=18 delay_us=15000-17000$|selector-pulse|
@@ -54,16 +98,16 @@ check_snapshot() {
 status
                     s/ 02e8=. 02c8=..$//
                 }
-                /^mnak-pulse$/,/^PMA settings /{
+                /^(mnak|train)-pulse$/,/^PMA settings /{
                     s/^ELBI (mnak|mreset) 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000001 samples=2$/\1-set/
                     s/^ELBI mreset 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000000 samples=2$/mreset-zero/
                     s/^ELBI mreset 03bc=0000000([01]) 03a0=0000000([02]) 0074=0000000([01]) 03a8=00000577 0474=00000000 samples=2$/mreset-\1\2\3/
                 }
-                /^(qch|mnak)-pulse$/,/^PMA settings /{
+                /^(qch|mnak|train)-pulse$/,/^PMA settings /{
                     s/^ELBI (qch|qreset) 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000000 samples=2$/\1-zero/
                     s/^ELBI qreset 03bc=0000000([01]) 03a0=0000000([02]) 0074=0000000([01]) 03a8=00000577 0474=00000000 samples=2$/qreset-\1\2\3/
                 }
-                /^(pending|qch|mnak)-pulse$/,/^PMA settings /{
+                /^(pending|qch|mnak|train)-pulse$/,/^PMA settings /{
                     s/^ELBI (before|high|changed|selected|pending|held|reset|low|restored) 03bc=0000000([01]) 03a0=0000000([02]) 0074=0000000([01]) 03a8=00000577 0474=00000000 samples=2$/\1-\2\3\4/
                 }
                 /^selector-pulse$/,/^PMA settings /{
@@ -136,7 +180,8 @@ status
         tr '\n' '/' |
         sed -E '/\/timing-cycle\//!s@/fixed-@/@g
                 s@/mnak-pulse/((status/[^/]+/){13})baseline/@/state-pulse/\1baseline/@
-                /\/state-pulse\//s@/status/@/@g
+                s@/train-pulse/(train-l0|train-timeout)/((status/[^/]+/){13})baseline/@/complete-\1/\2baseline/@
+                /\/(state-pulse|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -152,6 +197,9 @@ status
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     port_report="$isolated/port-headers/port-link/port-timing/idle/perst/"
     port_cal="$isolated/baseline/idle-headers/idle-link/idle-timing/idle-lanes/cal-headers/cal-link/cal-timing/cal-lanes"
+    train_tail="before-000/high-000/changed-100/selected-120/pending-121/qch-zero/mnak-set/mnak-cleared/qch-restored/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/train/perst/"
+    trained="$isolated/active-retained/complete-train-l0/$train_tail"
+    timed_out="$isolated/active-retained/complete-train-timeout/$train_tail"
     bridge="$port_cal/idle-bridge/idle-windows/idle-control/idle-outbound/cal-bridge/cal-windows/cal-control/cal-outbound"
     timing="$isolated/baseline/fixed-idle-headers/fixed-idle-link/fixed-idle-timing/fixed-idle-lanes"
     timing="$timing/fixed-cal-headers/fixed-cal-link/fixed-cal-timing/fixed-cal-lanes/timing-cycle"
@@ -173,6 +221,10 @@ status
             "$timing/"*) ;;
             *) fail 'incomplete root port timing cycle' ;;
         esac
+    elif [ "$expected" = train ]; then
+        [ "$result" = "$trained" ] || fail 'missing verified L0 and training stop'
+    elif [ "$expected" = train-timeout ]; then
+        [ "$result" = "$timed_out" ] || fail 'missing training timeout and verified stop'
     elif [ -n "$expected" ]; then
         case "$result" in
             *"/$expected/perst/") ;;
@@ -180,6 +232,7 @@ status
         esac
     fi
     case "$result" in
+        "$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\
