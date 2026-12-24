@@ -23,25 +23,29 @@ pll = source[source.index("static int shiba_pll_stop"):source.index("static int 
 restore = source.index("static int shiba_eq_restore")
 cycle = source.index("static int shiba_eq_cycle", restore)
 observe = source.index("static int shiba_phy_observe", cycle)
-qch_restore = source.index("static int shiba_qch_restore", restore)
+mnak_restore = source.index("static int shiba_mnak_restore", restore)
+qch_restore = source.index("static int shiba_qch_restore", mnak_restore)
 pending_restore = source.index("static int shiba_pending_restore", qch_restore)
 selector_restore = source.index("static int shiba_linkdown_restore", pending_restore)
 mode_restore = source.index("static int shiba_mode_restore", selector_restore)
 selector_set = source.index("static int shiba_linkdown_select", mode_restore)
 pending_set = source.index("static int shiba_pending_request", selector_set)
 qch_set = source.index("static int shiba_qch_select", pending_set)
-mode_set = source.index("static int shiba_release_cycle", qch_set)
-for fn, value, reg in ((source[qch_restore:pending_restore], "SHIBA_QCH_IDLE", "QCH_SEL"),
+mnak_set = source.index("static int shiba_mnak_select", qch_set)
+mode_set = source.index("static int shiba_release_cycle", mnak_set)
+for fn, value, reg in ((source[mnak_restore:qch_restore], "0", "MSTR_PEND_SEL_NAK"),
+                       (source[qch_restore:pending_restore], "SHIBA_QCH_IDLE", "QCH_SEL"),
                        (source[pending_restore:selector_restore], "0", "APP_XFER_PENDING"),
                        (source[selector_restore:mode_restore], "0", "LINKDOWN_RST_CTRL_SEL"),
                        (source[mode_restore:selector_set], "0", "EXIT_MODE"),
                        (source[selector_set:pending_set], "SHIBA_LINKDOWN_MANUAL", "LINKDOWN_RST_CTRL_SEL"),
                        (source[pending_set:qch_set], "1", "APP_XFER_PENDING"),
-                       (source[qch_set:mode_set], "0", "QCH_SEL"),
+                       (source[qch_set:mnak_set], "0", "QCH_SEL"),
+                       (source[mnak_set:mode_set], "1", "MSTR_PEND_SEL_NAK"),
                        (source[mode_set:cycle], "SHIBA_MODE_TARGET", "EXIT_MODE")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
         f"writel({value}, regs->elbi + SHIBA_{reg});"]
-for fn, value in ((source[restore:qch_restore], "IDLE"), (source[cycle:observe], "TARGET")):
+for fn, value in ((source[restore:mnak_restore], "IDLE"), (source[cycle:observe], "TARGET")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
         f"writel(SHIBA_GEN3_{value}, regs->dbi_eq);"]
 assert "writel" not in helper + source.replace(pll, "").replace(source[restore:observe], "")
@@ -533,6 +537,7 @@ mode_setter = source[source.index("static int shiba_wlan_mode_set"):source.index
 linkdown_setter = source[source.index("static int shiba_wlan_linkdown_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_linkdown_fops")]
 pending_setter = source[source.index("static int shiba_wlan_pending_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_pending_fops")]
 qch_setter = source[source.index("static int shiba_wlan_qch_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_qch_fops")]
+mnak_setter = source[source.index("static int shiba_wlan_mnak_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_mnak_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -591,6 +596,7 @@ int main(void)
     assert(shiba_wlan_linkdown_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_pending_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_qch_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_mnak_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -641,6 +647,8 @@ int main(void)
         assert(shiba_wlan_pending_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_QCH)
         assert(shiba_wlan_qch_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_MNAK)
+        assert(shiba_wlan_mnak_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_SEQUENCE)
         assert(shiba_wlan_powered_sequence_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
@@ -689,6 +697,7 @@ int main(void)
     assert(shiba_wlan_linkdown_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_pending_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_qch_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_mnak_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -727,6 +736,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_LINKDOWN"), ("-EIO", "SHIBA_WLAN_LINKDOWN"),
                              ("0", "SHIBA_WLAN_PENDING"), ("-EIO", "SHIBA_WLAN_PENDING"),
                              ("0", "SHIBA_WLAN_QCH"), ("-EIO", "SHIBA_WLAN_QCH"),
+                             ("0", "SHIBA_WLAN_MNAK"), ("-EIO", "SHIBA_WLAN_MNAK"),
                              ("0", "SHIBA_WLAN_POWERED_SEQUENCE"), ("-EIO", "SHIBA_WLAN_POWERED_SEQUENCE"),
                              ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
@@ -738,7 +748,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        eq_cycle_setter + hold_setter + sequence_setter + power_setter +
                        clkreq_setter + powered_setter + powered_reset_setter + powered_cal_setter +
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
-                       linkdown_setter + pending_setter + qch_setter + trigger,
+                       linkdown_setter + pending_setter + qch_setter + mnak_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All 33 WLAN triggers share one request even after an error.")
+print("All 34 WLAN triggers share one request even after an error.")

@@ -41,6 +41,7 @@ assert 'debugfs_create_file("shiba-wlan-mode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-linkdown", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pending", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-qch", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-mnak", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -65,6 +66,8 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(0, regs->elbi + SHIBA_APP_XFER_PENDING);",
                                "writel(0, regs->elbi + SHIBA_QCH_SEL);",
                                "writel(SHIBA_QCH_IDLE, regs->elbi + SHIBA_QCH_SEL);",
+                               "writel(1, regs->elbi + SHIBA_MSTR_PEND_SEL_NAK);",
+                               "writel(0, regs->elbi + SHIBA_MSTR_PEND_SEL_NAK);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
            for line in trial.splitlines() if "writel" in line)
 
@@ -87,12 +90,12 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[18][192];
+static char info[20][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
-static char messages[24][192];
+static char messages[28][192];
 #define pr_err(...) do { \
     assert(errors < ARRAY_SIZE(messages)); \
     snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
@@ -2487,7 +2490,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / f"{name}.h").write_text(text)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
     steps = ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN",
-             "-DHOST_PENDING", "-DHOST_QCH"]
+             "-DHOST_PENDING", "-DHOST_QCH", "-DHOST_MNAK"]
     for length in range(len(steps) + 1):
         flags = steps[:length]
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
@@ -2752,6 +2755,32 @@ for transfer in transfers:
                 value = int(re.search(rf"{field}=([0-9a-f]{{8}})", line)[1], 16)
                 bad = line.replace(f"{field}={value:08x}", f"{field}={value ^ mask:08x}")
                 invalid += ([*qchannel[:i], bad, *qchannel[i+1:]],)
+master_naks = []
+for qchannel in qchannels:
+    request = qchannel[8].replace("ELBI qch ", "ELBI mnak ").replace("0474=00000000", "0474=00000001")
+    # A retained NAK permits clearing only on the original Q-channel setup.
+    reset_words = [qchannel[9].replace("ELBI qreset ", "ELBI mreset ")]
+    qch_unchanged = "03a8=00000000" in qchannel[9]
+    if qch_unchanged:
+        reset_words.append(request.replace("ELBI mnak ", "ELBI mreset "))
+    for mreset in reset_words:
+        mnak = [*qchannel[:2], pulse.replace("checks=10", "checks=30"), *qchannel[3:9],
+                request, mreset, *qchannel[9:-2], retained[-2].replace("retain", "mnak"), perst]
+        master_naks.append(mnak)
+        valid += (mnak,)
+        invalid += ([*mnak[:2], qchannel[2], *mnak[3:]], [*mnak[:-2], qchannel[-2], perst],
+                    [*mnak[:9], mreset, request, *mnak[11:]])
+        for i in range(3, 16):
+            line = mnak[i]
+            invalid += ([*mnak[:i], line.replace("samples=2", "samples=1"), *mnak[i+1:]],)
+            for field, mask in (("03bc", 1), ("03a0", 2), ("0074", 1), ("03a8", 0x577),
+                                ("0474", 1), ("0474", 2)):
+                if i == 10 and qch_unchanged and field == "0474" and mask == 1:
+                    continue  # PERST can clear just master NAK.
+                value = int(re.search(rf"{field}=([0-9a-f]{{8}})", line)[1], 16)
+                bad = line.replace(f"{field}={value:08x}", f"{field}={value ^ mask:08x}")
+                invalid += ([*mnak[:i], bad, *mnak[i+1:]],)
+assert len(master_naks) == 6
 for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
                    ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
@@ -2886,7 +2915,7 @@ for lines in valid + invalid:
 powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
                    "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
-                   "pending": transfers, "qch": qchannels}
+                   "pending": transfers, "qch": qchannels, "mnak": master_naks}
 for kind, reports in powered_reports.items():
     for lines in reports:
         for expected in powered_reports:

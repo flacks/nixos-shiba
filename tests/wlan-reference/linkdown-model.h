@@ -7,7 +7,11 @@ static void check_mode(int ret)
 #ifdef HOST_PENDING
                             "pending",
 #ifdef HOST_QCH
-                            "qch", "qreset",
+                            "qch",
+#ifdef HOST_MNAK
+                            "mnak", "mreset",
+#endif
+                            "qreset",
 #endif
                             "held",
 #endif
@@ -19,12 +23,17 @@ static void check_mode(int ret)
     }
     assert(requests == 1 && clears == 1 && pmu.value == 0xc0 && latch == 0x400);
     if (mode_success()) {
-        unsigned checks = qch_test ? 26 : transferring ? 22 : 18;
+        unsigned checks = mnak_test ? 30 : qch_test ? 26 : transferring ? 22 : 18;
         bool manual = scenario != SELECT_RESET && scenario != AUTO_CLEAR;
-        bool keep_pending = scenario == CLEAN_SET;
+        bool keep_qch = scenario == CLEAN_SET;
+#ifdef HOST_MNAK
+        keep_qch |= scenario == MNAK_RESET;
+        assert(mnak_sets == 1 && mnak_clears == (scenario == CLEAN_SET));
+#endif
+        bool keep_pending = keep_qch;
 #ifdef HOST_QCH
         keep_pending |= scenario == QCH_RESET;
-        assert(qch_sets == 1 && qch_restores == (scenario == CLEAN_SET));
+        assert(qch_sets == 1 && qch_restores == keep_qch);
 #endif
         assert(!ret && !errors && reports == 7 + ARRAY_SIZE(labels) && !reset_high);
         assert(mode_sets == 1 && mode_clears == (scenario != AUTO_CLEAR));
@@ -34,19 +43,19 @@ static void check_mode(int ret)
 #endif
         assert(ltssm == checks && active_checks == checks);
         assert(link_reads == 10 * ARRAY_SIZE(labels) && link_gaps == ARRAY_SIZE(labels));
-        assert(!strcmp(info[1], qch_test ?
-               "PERST levels=0/1/1/0 ltssm=0 checks=26 delay_us=15000-17000\n" : transferring ?
-               "PERST levels=0/1/1/0 ltssm=0 checks=22 delay_us=15000-17000\n" :
-               "PERST levels=0/1/1/0 ltssm=0 checks=18 delay_us=15000-17000\n"));
+        char expected[192];
+        snprintf(expected, sizeof(expected),
+                 "PERST levels=0/1/1/0 ltssm=0 checks=%u delay_us=15000-17000\n", checks);
+        assert(!strcmp(info[1], expected));
         for (unsigned i = 0; i < ARRAY_SIZE(labels); i++) {
             unsigned mode = i >= 2 && i <= reset+1 && (i < FIRST_LOW || scenario != AUTO_CLEAR);
             unsigned sel = i >= 3 && i <= reset && (i < FIRST_LOW || manual) ? 2 : 0;
             unsigned pending = transferring && i >= 4 && i < reset && (i < FIRST_LOW || keep_pending);
-            unsigned qch = qch_test && (i == 5 || (i == 6 && scenario == CLEAN_SET)) ? 0 : 0x577;
-            char expected[192];
+            unsigned qch = qch_test && i >= 5 && i < HELD_PAIR && (i < FIRST_LOW || keep_qch) ? 0 : 0x577;
+            unsigned mnak = mnak_test && (i == 6 || (i == 7 && scenario == CLEAN_SET));
             snprintf(expected, sizeof(expected),
                      "ELBI %s 03bc=%08x 03a0=%08x 0074=%08x "
-                     "03a8=%08x 0474=00000000 samples=2\n", labels[i], mode, sel, pending, qch);
+                     "03a8=%08x 0474=%08x samples=2\n", labels[i], mode, sel, pending, qch, mnak);
             assert(!strcmp(info[2+i], expected));
         }
     } else {
@@ -66,8 +75,21 @@ static void check_mode(int ret)
                                                  position > HIGH_CHECKS)) ||
                       (scenario == PULSE_PIN && ((position >= 33 && position <= 42) ||
                                                  position >= 14 + 10 * FIRST_LOW));
+#ifdef HOST_MNAK
+        if (scenario >= MNAK_FOREIGN) {
+            unsafe = true;
+            assert(mnak_sets && !qch_restores && !pending_clears && !deselections && !mode_clears);
+            assert(mnak_clears == (scenario >= MNAK_STUCK));
+        }
+        if (scenario == MNAK_DROP)
+            assert(mnak_sets && !mnak_clears && qch_restores && pending_clears && deselections && mode_clears);
+        assert(logged("ELBI mnak requested=1") == !!mnak_sets);
+        if (mnak_sets)
+            assert(logged(mnak_clears ? "mnak requested=1 clear_requested=1" :
+                                        "mnak requested=1 clear_requested=0"));
+#endif
 #ifdef HOST_QCH
-        if (scenario >= QCH_FOREIGN) {
+        if (scenario >= QCH_FOREIGN && scenario <= QCH_RESERVED) {
             unsafe = true;
             assert(qch_sets && !pending_clears && !deselections && !mode_clears);
             assert(qch_restores == (scenario == QCH_STUCK || scenario == QCH_RESTORE_PENDING_LOST ||
@@ -109,7 +131,11 @@ static void check_mode(int ret)
 #endif
 #ifdef HOST_QCH
             assert(qch_sets == (phase >= 5));
-            assert(qch_restores == (phase == 5 || phase >= HELD_PAIR));
+            assert(qch_restores == ((high_rollback && phase >= 5) || phase >= HELD_PAIR));
+#endif
+#ifdef HOST_MNAK
+            assert(mnak_sets == (phase >= 6));
+            assert(mnak_clears == (phase == 6 || phase >= QRESET_PAIR));
 #endif
             assert(deselections == (high_rollback || phase > reset));
             assert(mode_clears == (high_rollback || phase == reset+2));
@@ -145,7 +171,7 @@ static void check_mode(int ret)
             return;
         }
     }
-    assert(!mode_word && !selector && !pending_word && qch_word == 0x577);
+    assert(!mode_word && !selector && !pending_word && qch_word == 0x577 && !mnak_word);
     assert(!strcmp(hold_order, "LXGgxl") && !nak && settle == 1);
     assert(!level && gate == 0x10140 && down_writes == 10 && restore_writes == 1);
 }

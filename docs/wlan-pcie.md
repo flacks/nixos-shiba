@@ -3024,9 +3024,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and five write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and six write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 33 controls
+and config checker take `--wlan-release-test`. All 34 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3034,6 +3034,7 @@ also writes the first word. The [selector test](#manual-link-down-reset-selectio
 writes the first two in order and restores them in reverse order.
 The [transfer pending test](#transfer-pending) adds the third word.
 The [Q-channel test](#q-channel-selection) adds the fourth.
+The [master NAK test](#master-nak) adds the fifth.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -3571,6 +3572,120 @@ and had no temporary PHY controls. Automatic unlock and a 1 MiB
 USB echo passed on all three boots. The 36 boot ranges, both
 slot flags and encrypted volume header matched the baseline.
 
+## Master NAK
+
+After [Q-channel selection](#pixel-8-q-channel-result), the
+[stock driver][master-nak] writes [`1`][master-nak-field] at
+ELBI `0x0474` to enable master NAK when an AXI request is pending.
+The slave NAK control at `0x03d8` is a separate register.
+
+Use the [release preflight](#one-endpoint-reset-release) on a
+fresh temporary USB boot. Check the idle controller setup, keep
+UART recording and sample the pins independently. Run only this
+control. Link training stays disabled.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-mnak'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect mnak < tools/shiba-wlan-pcie.sh
+```
+
+The driver requires two matching reads of L1 mode `1`, selector
+`2`, transfer pending `1`, Q-channel `0` and master NAK `0`.
+It writes `1` to master NAK, checks all five words with PERST high,
+asserts reset and takes a fresh pair. The first pair under reset
+determines whether the driver can clear the request.
+
+| Master NAK | First four words under reset | Action |
+| --- | --- | --- |
+| `1` | `1/2/1/0` | Write zero to master NAK |
+| `0` | Any of the five [allowed rollback states](#q-channel-selection) | Skip the write |
+| Other value, combination or unstable pair | — | Stop controller access and report failure |
+
+The next pair must show master NAK clear with all four other
+words unchanged from the first pair under reset. Only then may
+the driver restore the Q-channel fields. Successful cleanup
+preserves an earlier failure in the result. Restart after every
+attempt and verify that PMU bit 10 cleared.
+
+The [host model](../tests/wlan-reference/linkdown-model.h) runs
+728 simulated boots. It covers all six reset outcomes, a dropped
+request, extra bits, a stuck request, premature Q-channel
+restoration and a change to each neighboring word during cleanup.
+
+### Pixel 8 master NAK result
+
+Master NAK stayed set through endpoint reset. The driver
+cleared it while the four earlier settings still matched.
+Each row represents two matching reads of all five ELBI words.
+
+| Checkpoint | PERST | L1 mode | Selector | Pending | Q-channel | Master NAK |
+| --- | --- | --- | --- | --- | --- | --- |
+| Before release | Low | `0` | `0` | `0` | `0x577` | `0` |
+| After delay | High | `0` | `0` | `0` | `0x577` | `0` |
+| After the L1 request | High | `1` | `0` | `0` | `0x577` | `0` |
+| After manual selection | High | `1` | `2` | `0` | `0x577` | `0` |
+| After setting transfer pending | High | `1` | `2` | `1` | `0x577` | `0` |
+| After clearing Q-channel fields | High | `1` | `2` | `1` | `0` | `0` |
+| After setting master NAK | High | `1` | `2` | `1` | `0` | `1` |
+| After asserting reset | Low | `1` | `2` | `1` | `0` | `1` |
+| After clearing master NAK | Low | `1` | `2` | `1` | `0` | `0` |
+| After restoring Q-channel fields | Low | `1` | `2` | `1` | `0x577` | `0` |
+| After clearing transfer pending | Low | `1` | `2` | `0` | `0x577` | `0` |
+| After clearing the selector | Low | `1` | `0` | `0` | `0x577` | `0` |
+| After clearing L1 mode | Low | `0` | `0` | `0` | `0x577` | `0` |
+
+The driver counted 30 checks of LTSSM enable, all zero.
+Two consecutive samples out of 182 caught PERST high. UART
+matched all 23 driver records. The report checker rejected
+six earlier traces, every single-record omission and 65 changes
+to individual register values. The driver restored Gen3, L1
+exit, L2 gating and the clocks. After isolation, PMU `0x3ec8`
+read `0x4c0`. Eight subsequent checks matched the idle baseline.
+
+All eight checks matched again on the same image after a restart
+without powering Wi-Fi. The regular USB image then read `0xc0`
+twice at PMU `0x3ec8` with the temporary controls absent. All
+three boots passed automatic unlock and a 1 MiB USB echo. The
+encrypted volume header, slot flags and 36 boot ranges matched
+the baseline.
+
+This verifies the five settings and their cleanup with training
+disabled. Whether an AXI request elicits a NAK remains untested.
+
+## Root port setup before link training
+
+The [stock sequence][root-setup] writes `1` to ELBI `0x1078`
+after master NAK. The NixOS test already holds this setting
+during the [powered sequence](#controller-setup-after-perst).
+Stock then calls `dw_pcie_setup_rc()` and
+[`exynos_pcie_setup_rc()`][zuma-setup] before enabling LTSSM.
+Channel 1 on the tested Pixel reports `num-lanes = 1` and
+`max-link-speed = 3`. These describe the device tree. No link
+speed or width has been negotiated.
+
+Compare local DBI readbacks with the [stock definitions][zuma-fields]
+first. Check the capability IDs at `0x40` and `0x70` before
+interpreting capability-relative fields. The prior [pointer
+test](#root-port-capability-pointer) verified only the first
+pointer at `0x34`. The following values come from source.
+
+| Local DBI offset | What the stock driver programs |
+| --- | --- |
+| `0x044` | Power management control and status word at PM capability + `0x04` |
+| `0x07c` | Link capabilities at PCIe capability + `0x0c`, including Gen3 and L1 exit latency |
+| `0x098` | Completion timeout encoding `5` at PCIe capability + `0x28` |
+| `0x0a0` | Target speed at PCIe capability + `0x30` |
+| `0x8bc` | Enable writes to normally read-only DBI fields |
+| `0xb40` | Auxiliary clock value `0x1a` for 26 MHz |
+| `0xb44` | L1 substate timing value `0xea` |
+
+Keep this comparison read-only. The [generic DesignWare setup][dw-setup]
+in the NixOS kernel also configures bridge resources and enables
+bus mastering.
+Review those changes separately from speed and timing. Keep
+endpoint configuration space and DMA out of the local DBI test.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -3584,13 +3699,11 @@ slot flags and encrypted volume header matched the baseline.
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
-   target value at both checkpoints under reset. After
-   [Q-channel selection](#pixel-8-q-channel-result), the
-   [stock driver][master-nak] writes [`1`][master-nak-field] at
-   ELBI `0x0474` to enable master NAK with an AXI request pending.
-   Test this last setup word with link training disabled. Verify
-   that it clears before restoring Q-channel selection. Keep the
-   slave NAK register at `0x03d8` separate.
+   target value at both checkpoints under reset. The
+   [master NAK run](#pixel-8-master-nak-result) verified the five
+   ELBI words through cleanup. Next compare the [local root port
+   settings](#root-port-setup-before-link-training) with the stock
+   sequence before deciding which fields need programming.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -3605,6 +3718,10 @@ slot flags and encrypted volume header matched the baseline.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[dw-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/c06b7887e9282085ff31407690deba54c4928283/drivers/pci/controller/dwc/pcie-designware-host.c#L1110
+[root-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3614
+[zuma-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3160
+[zuma-fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#125
 [master-nak]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3609
 [master-nak-field]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#108
 [qch-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3599

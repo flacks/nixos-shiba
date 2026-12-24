@@ -9,7 +9,10 @@
 #define CONFIG_SHIBA_WLAN_RETAIN_TEST 1
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
-#ifdef HOST_QCH
+#ifdef HOST_MNAK
+#define TEST_ACTION SHIBA_WLAN_MNAK
+#define HIGH_CHECKS 17
+#elif defined(HOST_QCH)
 #define TEST_ACTION SHIBA_WLAN_QCH
 #define HIGH_CHECKS 15
 #elif defined(HOST_PENDING)
@@ -57,6 +60,10 @@ enum scenario {
 #ifdef HOST_QCH
     QCH_RESET, QCH_DROP, QCH_FOREIGN, QCH_STUCK, QCH_PENDING_LOST, QCH_RESTORE_PENDING_LOST,
     QCH_RESTORE_MODE_LOST, QCH_RESTORE_SELECTOR_LOST, QCH_RESERVED,
+#ifdef HOST_MNAK
+    MNAK_RESET, MNAK_DROP, MNAK_FOREIGN, MNAK_QCH_RESET, MNAK_STUCK, MNAK_CLEAR_MODE,
+    MNAK_CLEAR_SELECTOR, MNAK_CLEAR_PENDING, MNAK_CLEAR_QCH,
+#endif
 #endif
 #endif
 #endif
@@ -132,6 +139,12 @@ static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
     if (!reset_high && (scenario == AUTO_CLEAR || scenario == SELECT_RESET ||
                         scenario == PENDING_RESET || scenario == QCH_RESET)) qch_word = 0x577;
     if (!reset_high && scenario == QCH_PENDING_LOST) pending_word = 0;
+#ifdef HOST_MNAK
+    if (!reset_high && (scenario == AUTO_CLEAR || scenario == SELECT_RESET ||
+                        scenario == PENDING_RESET || scenario == QCH_RESET ||
+                        scenario == MNAK_RESET)) mnak_word = 0;
+    if (!reset_high && scenario == MNAK_QCH_RESET) qch_word = 0x577;
+#endif
 #endif
 #endif
 #endif
@@ -328,7 +341,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     /* The surrounding hold model counts groups of four low-pin checks.
      * A high PERST check samples direction and level separately. */
     if (scenario == CLEAN_SET)
-        assert(pin_step == pulse_start + (TEST_ACTION == SHIBA_WLAN_QCH ? 117 :
+        assert(pin_step == pulse_start + (TEST_ACTION == SHIBA_WLAN_MNAK ? 135 :
+                                          TEST_ACTION == SHIBA_WLAN_QCH ? 117 :
                                           TEST_ACTION == SHIBA_WLAN_PENDING ? 99 :
                                           TEST_ACTION == SHIBA_WLAN_LINKDOWN ? 81 :
                                           TEST_ACTION == SHIBA_WLAN_MODE ? 63 : 45));
@@ -430,6 +444,7 @@ static void run(void)
     if (scenario == ISOLATE_STUCK) cleanup = ISOLATION_STUCK;
     assert(shiba_wlan_trigger(TEST_ACTION, 0) == -EINVAL && !calls);
     int ret = shiba_wlan_trigger(TEST_ACTION, 1);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_MNAK, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, 1) == -EALREADY);
@@ -605,7 +620,8 @@ int main(void)
     }
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_MODE
-    name = qch_test ? "Q-channel" : transferring ? "transfer pending" : selecting ? "link-down selector" :
+    name = mnak_test ? "master NAK" : qch_test ? "Q-channel" : transferring ? "transfer pending" :
+           selecting ? "link-down selector" :
            mode_readback == 1 ? "L1 mode (exit bit only)" : "L1 mode (both bits)";
 #endif
     printf("WLAN %s driver passed %u simulated boots with one-shot and retained-bit checks.\n",

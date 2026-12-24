@@ -14,10 +14,10 @@ case "$#:$*" in
     1:--baseline) baseline=yes ;;
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
-    '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch')
+    '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -39,16 +39,23 @@ check_snapshot() {
                 s|^Powered linkdown CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|linkdown|
                 s|^Powered pending CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|pending|
                 s|^Powered qch CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|qch|
+                s|^Powered mnak CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|mnak|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000$|pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=14 delay_us=15000-17000$|mode-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=18 delay_us=15000-17000$|selector-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=22 delay_us=15000-17000$|pending-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=26 delay_us=15000-17000$|qch-pulse|
-                /^qch-pulse$/,/^PMA settings /{
+                s|^PERST levels=0/1/1/0 ltssm=0 checks=30 delay_us=15000-17000$|mnak-pulse|
+                /^mnak-pulse$/,/^PMA settings /{
+                    s/^ELBI (mnak|mreset) 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000001 samples=2$/\1-set/
+                    s/^ELBI mreset 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000000 samples=2$/mreset-zero/
+                    s/^ELBI mreset 03bc=0000000([01]) 03a0=0000000([02]) 0074=0000000([01]) 03a8=00000577 0474=00000000 samples=2$/mreset-\1\2\3/
+                }
+                /^(qch|mnak)-pulse$/,/^PMA settings /{
                     s/^ELBI (qch|qreset) 03bc=00000001 03a0=00000002 0074=00000001 03a8=00000000 0474=00000000 samples=2$/\1-zero/
                     s/^ELBI qreset 03bc=0000000([01]) 03a0=0000000([02]) 0074=0000000([01]) 03a8=00000577 0474=00000000 samples=2$/qreset-\1\2\3/
                 }
-                /^(pending|qch)-pulse$/,/^PMA settings /{
+                /^(pending|qch|mnak)-pulse$/,/^PMA settings /{
                     s/^ELBI (before|high|changed|selected|pending|held|reset|low|restored) 03bc=0000000([01]) 03a0=0000000([02]) 0074=0000000([01]) 03a8=00000577 0474=00000000 samples=2$/\1-\2\3\4/
                 }
                 /^selector-pulse$/,/^PMA settings /{
@@ -108,6 +115,8 @@ check_snapshot() {
         sed -E 's@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
+                s@/mreset-(set|zero)/qreset-zero/@/mnak-cleared/qreset-zero/@
+                s@/mreset-(121|120|100|000)/qreset-\1/@/mnak-cleared/qreset-\1/@
                 s@/qreset-zero/held-121/@/qch-restored/held-121/@
                 s@/qreset-(121|120|100|000)/held-\1/@/qch-restored/held-\1/@
                 s@/held-12[01]/reset-120/low-100/@/pending-cleared/@
@@ -136,6 +145,7 @@ check_snapshot() {
         "$isolated/active-retained/selector-pulse/before-0-0/high-0-0/changed-1-0/selected-1-2/selector-cleared/restored-0-0/baseline/sequence/locks/clocks-retained/isolated-retained/linkdown/perst/"|\
         "$isolated/active-retained/pending-pulse/before-000/high-000/changed-100/selected-120/pending-121/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/pending/perst/"|\
         "$isolated/active-retained/qch-pulse/before-000/high-000/changed-100/selected-120/pending-121/qch-zero/qch-restored/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/qch/perst/"|\
+        "$isolated/active-retained/mnak-pulse/before-000/high-000/changed-100/selected-120/pending-121/qch-zero/mnak-set/mnak-cleared/qch-restored/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/mnak/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/powered-sequence/perst/"|\
         "$isolated/baseline/sequence/powered-gate/closed/unlocked/reset/calibrated/idle/powered-sequence/perst/"|\
         "$isolated/clocks/isolated/perst/"|\

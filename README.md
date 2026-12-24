@@ -164,6 +164,10 @@ Clearing it left the selector and L1 mode unchanged.
 The [Q-channel test](docs/wlan-pcie.md#pixel-8-q-channel-result)
 cleared the clock gating fields at `0x03a8` and restored `0x577`
 under reset while transfer pending stayed set.
+The [master NAK test](docs/wlan-pcie.md#pixel-8-master-nak-result)
+set `0x0474` to `1`, confirmed it under reset and restored all
+five setup words in reverse order. The next check covers
+[root port setup](docs/wlan-pcie.md#root-port-setup-before-link-training).
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

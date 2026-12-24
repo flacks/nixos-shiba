@@ -232,10 +232,10 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("powered_sequence_set", "powered-sequence"), ("retain_set", "retain"),
                           ("release_set", "release"), ("mode_set", "mode"),
                           ("linkdown_set", "linkdown"), ("pending_set", "pending"),
-                          ("qch_set", "qch")):
+                          ("qch_set", "qch"), ("mnak_set", "mnak")):
         required = {"release": wlan_release_test, "mode": wlan_release_test,
                     "linkdown": wlan_release_test, "pending": wlan_release_test, "qch": wlan_release_test,
-                    "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
+                    "mnak": wlan_release_test, "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or
                 (f"shiba-wlan-{trigger}\0".encode() in raw) != required):
@@ -434,7 +434,8 @@ if __name__ == "__main__":
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--wlan-release-test", action="store_true",
-                         help="USB-only PERST, L1 mode, link-down reset, transfer pending or Q-channel test without link training")
+                         help="USB-only PERST, L1 mode, link-down reset, transfer pending, Q-channel or "
+                              "master NAK test without link training")
     profile.add_argument("--wlan-retain-test", action="store_true",
                          help="USB-only PHY test with a one-shot channel 1 PMU bit 10 request")
     profile.add_argument("--wlan-phy-test", action="store_true",
