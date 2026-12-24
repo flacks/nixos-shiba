@@ -1,0 +1,288 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index a3c1c1bef977bfee850148a36fee9c5d28819a9d..67743235c9e40a334069e05d044694d585b54c72 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -123,7 +123,10 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  root port capabilities and timing twice under reset with
+ 	  Wi-Fi off. A second root port action includes lane controls
+ 	  and repeats the reads after controller reset and PHY calibration.
+-	  Neither writes DBI. All actions share one attempt.
++	  Neither writes DBI. A separate timing test requests 26 MHz
++	  and L1 substate timing at DBI 0xb40 and 0xb44 under reset,
++	  then checks restoration in reverse order. It leaves the DBI
++	  write override off. All actions share one attempt.
+ 	  Use only on a temporary USB boot with a verified return image.
+ 	  Restart after any attempt, including an error.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 5c21bacc3d2ab706754cd2603719a36a665bb407..01c12e70d13aa03cc7c5eb3d1b471ec91c685868 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -164,6 +164,7 @@ static const struct file_operations shiba_wlan_qch_fops;
+ static const struct file_operations shiba_wlan_mnak_fops;
+ static const struct file_operations shiba_wlan_root_port_fops;
+ static const struct file_operations shiba_wlan_port_cal_fops;
++static const struct file_operations shiba_wlan_port_timing_fops;
+ #endif
+ #endif
+ 
+@@ -265,6 +266,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_root_port_fops);
+ 		debugfs_create_file("shiba-wlan-port-cal", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_cal_fops);
++		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
++				    &shiba_wlan_port_timing_fops);
+ #endif
+ #endif
+ 	}
+@@ -553,6 +556,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_DBI_EQ,
+ 	SHIBA_WLAN_ROOT_PORT,
+ 	SHIBA_WLAN_PORT_CAL,
++	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_CAL_EQ,
+ 	SHIBA_WLAN_EQ_CYCLE,
+ 	SHIBA_WLAN_L2_HOLD,
+@@ -651,6 +655,7 @@ static const u32 shiba_release_offsets[] = {
+ 
+ #define SHIBA_PM_CAP		0x40
+ #define SHIBA_EXP_CAP		0x70
++#define SHIBA_AUX_CLOCK		0xb40
+ #define SHIBA_L1_TIMING		0xb44
+ #define SHIBA_PORT_LINK		0x710
+ #define SHIBA_WIDTH_SPEED	0x80c
+@@ -658,7 +663,7 @@ static const u32 shiba_release_offsets[] = {
+ static const u32 shiba_port_offsets[] = {
+ 	SHIBA_PM_CAP, SHIBA_EXP_CAP, SHIBA_PM_CAP + PCI_PM_CTRL,
+ 	SHIBA_EXP_CAP + PCI_EXP_LNKCAP, SHIBA_EXP_CAP + PCI_EXP_DEVCTL2,
+-	SHIBA_EXP_CAP + PCI_EXP_LNKCTL2, 0x8bc, 0xb40, SHIBA_L1_TIMING,
++	SHIBA_EXP_CAP + PCI_EXP_LNKCTL2, 0x8bc, SHIBA_AUX_CLOCK, SHIBA_L1_TIMING,
+ 	SHIBA_PORT_LINK, SHIBA_WIDTH_SPEED,
+ };
+ 
+@@ -738,9 +743,14 @@ static bool shiba_cal_eq_test(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_SEQUENCE;
+ }
+ 
++static bool shiba_port_cal_test(enum shiba_wlan_action action)
++{
++	return action == SHIBA_WLAN_PORT_CAL || action == SHIBA_WLAN_PORT_TIMING;
++}
++
+ static bool shiba_cal_test(enum shiba_wlan_action action)
+ {
+-	return action == SHIBA_WLAN_CAL || action == SHIBA_WLAN_PORT_CAL ||
++	return action == SHIBA_WLAN_CAL || shiba_port_cal_test(action) ||
+ 	       action == SHIBA_WLAN_L2 ||
+ 	       action == SHIBA_WLAN_EXIT || action == SHIBA_WLAN_GATING ||
+ 	       action == SHIBA_WLAN_L2_HOLD || shiba_cal_eq_test(action);
+@@ -1241,7 +1251,10 @@ static int shiba_controller_reset(const struct shiba_phy_io *regs,
+ 
+ static int shiba_cal_eq_pair(const struct shiba_phy_io *regs, bool open,
+ 			     u32 expected_cap, u32 *word);
+-static int shiba_cal_port_pair(const struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t);
++static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
++			       const struct shiba_phy_pll_trace *t, u32 *words);
++static int shiba_timing_cycle(const struct shiba_phy_io *regs,
++			      const struct shiba_phy_pll_trace *t);
+ static int shiba_eq_cycle(struct shiba_phy_io *regs,
+ 			  struct shiba_phy_pll_trace *t, bool held);
+ 
+@@ -1418,8 +1431,10 @@ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 	}
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_EXIT)
+ 		sample = shiba_pma_setting_cycle(regs, trace, false);
+-	if (pma && !ret && !sample && action == SHIBA_WLAN_PORT_CAL)
+-		sample = shiba_cal_port_pair(regs, trace);
++	if (pma && !ret && !sample && shiba_port_cal_test(action))
++		sample = shiba_cal_port_pair(regs, trace, trace->cal_port);
++	if (pma && !ret && !sample && action == SHIBA_WLAN_PORT_TIMING)
++		sample = shiba_timing_cycle(regs, trace);
+ 	if (pma && !ret && !sample && regs->gating_test)
+ 		sample = shiba_gating_pair(regs, &trace->gating[3]);
+ 	if (l2_pending) {
+@@ -1661,7 +1676,8 @@ static int shiba_port_read(const struct shiba_phy_io *regs, u32 cap, u32 *words,
+ }
+ 
+ /* Sample after reset and calibration with the PHY input closed, before shutdown. */
+-static int shiba_cal_port_pair(const struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
++static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
++			       const struct shiba_phy_pll_trace *t, u32 *words)
+ {
+ 	u32 cap;
+ 	int i, ret;
+@@ -1680,13 +1696,124 @@ static int shiba_cal_port_pair(const struct shiba_phy_io *regs, struct shiba_phy
+ 			return ret;
+ 		if (cap != t->dbi_cap)
+ 			return -EAGAIN;
+-		ret = shiba_port_read(regs, cap, t->cal_port, i != 0, true);
++		ret = shiba_port_read(regs, cap, words, i != 0, true);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 	return shiba_pma_setting_check(regs, false);
+ }
+ 
++#define SHIBA_AUX_IDLE		0x4c
++#define SHIBA_L1_IDLE		0xd2
++#define SHIBA_AUX_26MHZ		0x1a
++#define SHIBA_L1_STOCK		0xea
++
++/* Measured on Shiba in both phases, in shiba_port_offsets order. */
++static const u32 shiba_timing_base[ARRAY_SIZE(shiba_port_offsets)] = {
++	0xc9c35001, 0x00420010, 8, 0x00736813, 0, 0x00010003, 0,
++	SHIBA_AUX_IDLE, SHIBA_L1_IDLE, 0x00010120, 0x000001f0,
++};
++
++/* Check the peer timing word, write override and all other fields in both passes. */
++static int shiba_timing_read(const struct shiba_phy_io *regs,
++			     const struct shiba_phy_pll_trace *t, bool l1, u32 *word)
++{
++	u32 live[ARRAY_SIZE(shiba_port_offsets)];
++	unsigned int i;
++	int ret;
++
++	ret = shiba_cal_port_pair(regs, t, live);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(live); i++) {
++		u32 offset = shiba_port_offsets[i];
++		u32 expected = shiba_timing_base[i];
++
++		if (offset == (l1 ? SHIBA_L1_TIMING : SHIBA_AUX_CLOCK)) {
++			*word = live[i];
++			continue;
++		}
++		if (l1 && offset == SHIBA_AUX_CLOCK)
++			expected = SHIBA_AUX_26MHZ;
++		if (live[i] != expected)
++			return -EBUSY;
++	}
++	return 0;
++}
++
++/* Only the two dedicated timing registers. Never enable DBI write override. */
++static int shiba_timing_write(const struct shiba_phy_io *regs, bool l1, u32 value)
++{
++	u32 offset = l1 ? SHIBA_L1_TIMING : SHIBA_AUX_CLOCK;
++	int ret;
++
++	ret = shiba_phy_active(regs);
++	if (ret)
++		return ret;
++	if (readl(regs->elbi + SHIBA_APP_LTSSM_ENABLE))
++		return -EBUSY;
++	writel(value, regs->dbi_cap + (offset - PCI_CAPABILITY_LIST));
++	return 0;
++}
++
++/* A bad readback can follow a successful write. Requalify before each undo. */
++static int shiba_timing_restore(const struct shiba_phy_io *regs,
++				const struct shiba_phy_pll_trace *t, bool l1)
++{
++	u32 original = l1 ? SHIBA_L1_IDLE : SHIBA_AUX_IDLE;
++	u32 target = l1 ? SHIBA_L1_STOCK : SHIBA_AUX_26MHZ;
++	u32 live = ~0U;
++	int i, ret;
++
++	for (i = 0; i < 2; i++) {
++		if (shiba_timing_read(regs, t, l1, &live))
++			continue;
++		if ((live ^ original) & ~(target ^ original))
++			break;
++		if (live == original)
++			return -EAGAIN;
++		ret = i || live != target ? -EAGAIN : 0;
++		if (shiba_timing_write(regs, l1, original))
++			continue;
++		if (!shiba_timing_read(regs, t, l1, &live) && live == original)
++			return ret;
++	}
++	pr_err("DBI timing %04x restore unconfirmed, last=%08x\n",
++	       l1 ? SHIBA_L1_TIMING : SHIBA_AUX_CLOCK, live);
++	return -EIO;
++}
++
++static int shiba_timing_cycle(const struct shiba_phy_io *regs,
++			      const struct shiba_phy_pll_trace *t)
++{
++	u32 aux = ~0U, l1 = ~0U;
++	int ret, undo_l1 = 0, undo_aux;
++
++	if (memcmp(t->cal_port, shiba_timing_base, sizeof(t->cal_port)))
++		return -EBUSY;
++	ret = shiba_timing_write(regs, false, SHIBA_AUX_26MHZ);
++	if (ret)
++		return ret;
++	ret = shiba_timing_read(regs, t, false, &aux);
++	if (!ret && aux != SHIBA_AUX_26MHZ)
++		ret = -EIO;
++	if (!ret) {
++		ret = shiba_timing_write(regs, true, SHIBA_L1_STOCK);
++		if (!ret) {
++			ret = shiba_timing_read(regs, t, true, &l1);
++			if (!ret && l1 != SHIBA_L1_STOCK)
++				ret = -EIO;
++			undo_l1 = shiba_timing_restore(regs, t, true);
++		}
++	}
++	/* This fresh pair also requires L1 to be back at its original value. */
++	undo_aux = shiba_timing_restore(regs, t, false);
++	if (ret || undo_l1 || undo_aux)
++		pr_err("DBI timing 0b40=%08x 0b44=%08x error=%d undo=%d/%d\n",
++		       aux, l1, ret, undo_l1, undo_aux);
++	return undo_l1 ?: undo_aux ?: ret;
++}
++
+ static void shiba_port_report(const char *phase, const u32 *port, bool lanes)
+ {
+ 	pr_info("DBI %s headers 0040=%08x 0070=%08x 0034=40 samples=2\n",
+@@ -2220,7 +2347,7 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 	struct shiba_phy_state state[2] = {};
+ 	struct regmap *map = regs->map;
+ 	bool test_state = action == SHIBA_WLAN_PHY_STATE;
+-	bool port_cal = action == SHIBA_WLAN_PORT_CAL;
++	bool port_cal = shiba_port_cal_test(action);
+ 	bool test_pll = action == SHIBA_WLAN_PLL;
+ 	bool input = action == SHIBA_WLAN_INPUT || shiba_gate_test(action);
+ 	bool joint = action == SHIBA_WLAN_JOINT || input;
+@@ -2306,6 +2433,9 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 			ret = -EAGAIN;
+ 		if (!ret && shiba_cal_eq_test(action) && eq[0] != SHIBA_GEN3_IDLE)
+ 			ret = -EAGAIN;
++		if (!ret && action == SHIBA_WLAN_PORT_TIMING &&
++		    memcmp(port, shiba_timing_base, sizeof(port)))
++			ret = -EBUSY;
+ 		if (!ret)
+ 			trace.dbi_cap = cap[0];
+ 	}
+@@ -2435,6 +2565,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 		shiba_port_report("idle", port, true);
+ 		shiba_port_report("cal", trace.cal_port, true);
+ 	}
++	if (!ret && action == SHIBA_WLAN_PORT_TIMING)
++		pr_info("DBI timing 0b40=4c/1a/1a/1a/4c 0b44=d2/d2/ea/d2/d2 08bc=0 pairs=7\n");
+ 	if (!ret && regs->gating_test)
+ 		pr_info("PMA gating c800=%08x/%08x/%08x/%08x pairs=4\n",
+ 			trace.gating[0], trace.gating[1], trace.gating[2], trace.gating[3]);
+@@ -2527,7 +2659,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	struct resource *pcs = NULL, *dbi = NULL;
+ 	struct shiba_phy_io regs = { .perst = perst, .enable = enable, .clkreq = clkreq };
+ 	bool eq_test = action == SHIBA_WLAN_DBI_EQ || shiba_cal_eq_test(action);
+-	bool root_port = action == SHIBA_WLAN_ROOT_PORT || action == SHIBA_WLAN_PORT_CAL;
++	bool root_port = action == SHIBA_WLAN_ROOT_PORT || shiba_port_cal_test(action);
+ 	bool dbi_test = action == SHIBA_WLAN_DBI_CAP || eq_test || root_port;
+ 	bool setup = shiba_reset_test(action) || dbi_test || clkreq;
+ 	int ret;
+@@ -3349,5 +3481,11 @@ static int shiba_wlan_port_cal_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_PORT_CAL, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_port_cal_fops, NULL, shiba_wlan_port_cal_set, "%llu\n");
++
++static int shiba_wlan_port_timing_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_PORT_TIMING, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_port_timing_fops, NULL, shiba_wlan_port_timing_set, "%llu\n");
+ #endif
+ #endif

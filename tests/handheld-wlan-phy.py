@@ -44,6 +44,7 @@ assert 'debugfs_create_file("shiba-wlan-qch", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-mnak", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-root-port", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-cal", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-port-timing", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -61,6 +62,7 @@ assert "regmap_write(" not in trial
 assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                           ", regs->phy + SHIBA_PHY_INPUT);", ", regs->elbi + SHIBA_SOFT_RESET);"))
            or line.strip() in ("writel(SHIBA_GEN3_TARGET, regs->dbi_eq);", "writel(SHIBA_GEN3_IDLE, regs->dbi_eq);",
+                               "writel(value, regs->dbi_cap + (offset - PCI_CAPABILITY_LIST));",
                                "writel(SHIBA_MODE_TARGET, regs->elbi + SHIBA_EXIT_MODE);",
                                "writel(SHIBA_LINKDOWN_MANUAL, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);",
                                "writel(0, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);",
@@ -121,14 +123,19 @@ static struct resource dbi_res = {0x13400000, 0x381000};
 static u32 dbi_word[(0xb48 - 0x34) / 4], eq_word[2];
 static const unsigned port_order[] = {0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x34};
 static u32 port_values[22];
-static bool port_cal_trial;
+static bool port_cal_trial, timing_trial, timing_active;
+static enum { T_OK, T_IO, T_GPIO, T_PMU, T_DROP, T_PARTIAL, T_STUCK, T_FOREIGN,
+              T_OVERRIDE, T_IDLE, T_CAL } timing_fault;
+static unsigned timing_reads, timing_pins, timing_pmu, timing_waits, timing_writes;
+static bool timing_hit, training_checked;
+static u32 aux_live, l1_live;
 static unsigned early_lane_fault;
 /* Each set has two capability pointer reads enclosing the same eleven words. */
 static const unsigned lane_order[] = {
     0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x710, 0x80c, 0x34
 };
 static const u32 lane_values[] = {
-    0x12340040, 0xc9c35001, 0x420010, 8, 0x736813, 0, 0x10003, 0, 0x4c, 0xd2, 0x10020, 0x100, 0x12340040
+    0x12340040, 0xc9c35001, 0x420010, 8, 0x736813, 0, 0x10003, 0, 0x4c, 0xd2, 0x10120, 0x1f0, 0x12340040
 };
 static unsigned eq_reads;
 static unsigned dbi_reads, dbi_waits, dbi_checks;
@@ -358,6 +365,10 @@ static int shiba_wlan_low(struct gpio_desc *d, int dir)
         return -EBUSY;
 #endif
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
+    if (timing_active && ++timing_pins == inject && timing_fault == T_GPIO) {
+        timing_hit = true;
+        return -EBUSY;
+    }
     if ((dbi_trial || cal_eq_trial) && sets && !clears && d == &rst) dbi_checks++;
     if (powered) {
         assert(d == &rst && dir == GPIO_LINE_DIRECTION_OUT);
@@ -614,6 +625,10 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
         return -EIO;
     if (fault == SECOND_CHANGE && reads == 3) m->value |= 0x40;
     *v = m->value;
+    if (timing_active && ++timing_pmu == inject && timing_fault == T_PMU) {
+        timing_hit = true;
+        *v |= 0x400;
+    }
     if (dbi_trial && fault == DBI_PMU && reads == inject) *v |= 0x400;
     if (clears && cleanup == ISOLATION_DRIFT) *v |= 0x400;
     if (down_fault() && settle && !clears) {
@@ -659,6 +674,11 @@ static int regmap_read(struct regmap *m, unsigned reg, unsigned *v)
 }
 static void usleep_range(int min, int max)
 {
+    if (timing_active) {
+        assert(min == 10 && max == 20);
+        timing_waits++;
+        return;
+    }
     if (post_pending()) {
         assert(post_step == (post_gap * 2 + 1) * POST_COUNT && min == 10 && max == 20);
         post_gap++;
@@ -792,8 +812,75 @@ static void hold_write(void *p, u32 value)
     }
     *live = value;
 }
+static void timing_state(void)
+{
+    assert(timing_trial && !powered && low && pmu.value == 1 && !down_writes);
+    assert(cal_reads == 44 && programmed == 83 && pulse == 3 && soft == 15);
+    assert(gate == 0x10141 && level == 0x15 && input == 4 && source == 7 && nak == 1);
+}
+
+static void timing_write(void *address, u32 value)
+{
+    timing_state();
+    bool l1 = address == dbi_word + (0xb44 - 0x34) / 4;
+    assert(l1 || address == dbi_word + (0xb40 - 0x34) / 4);
+    assert(training_checked && ++timing_writes <= 5);
+    training_checked = false;
+    u32 *live = l1 ? &l1_live : &aux_live;
+    assert(l1 ? aux_live == 0x1a : l1_live == 0xd2);
+    assert(value != *live && (value == (l1 ? 0xeaU : 0x1aU) || value == (l1 ? 0xd2U : 0x4cU)));
+    if (value == 0x1a || value == 0xea) assert(timing_writes == (l1 ? 2U : 1U));
+    if (timing_fault == T_STUCK && timing_writes >= inject) {
+        timing_hit = true;
+        return;
+    }
+    if (timing_writes == inject) {
+        if (timing_fault == T_DROP) {
+            timing_hit = true;
+            return;
+        }
+        if (timing_fault == T_PARTIAL) {
+            timing_hit = true;
+            value ^= l1 ? 8 : 2;
+        }
+        if (timing_fault == T_FOREIGN) {
+            timing_hit = true;
+            value |= 0x100;
+        }
+    }
+    *live = value;
+}
+
+static u32 timing_read(void *p)
+{
+    timing_state();
+    assert(!training_checked);
+    if (++timing_reads == inject && timing_fault == T_IO) {
+        timing_hit = true;
+        return ~0U;
+    }
+    if (p == apb + 0x54) {
+        training_checked = true;
+        return 0;
+    }
+    void *addresses[] = {status, status + 0x34, window, window + 4, pma + 0x32c, apb + 0x3d8};
+    u32 values[] = {gate, 0xa0d, level, source, input, nak};
+    for (unsigned i = 0; i < ARRAY_SIZE(addresses); i++)
+        if (p == addresses[i]) return values[i];
+    for (unsigned i = 0; i < ARRAY_SIZE(lane_order); i++) {
+        if (p != dbi_word + (lane_order[i] - 0x34) / 4) continue;
+        if (i == 7 && timing_fault == T_OVERRIDE && timing_writes == inject) {
+            timing_hit = true;
+            return 1;
+        }
+        return i == 8 ? aux_live : i == 9 ? l1_live : lane_values[i];
+    }
+    assert(0);
+}
+
 static void writel(u32 value, void *address)
 {
+    if (timing_active) return timing_write(address, value);
     assert(!dbi_trial && address != dbi_word);
     if (hold_trial && (address == eq_word || address == status + 0x10 || address == apb + 0x1078)) {
         hold_write(address, value);
@@ -1080,7 +1167,9 @@ static u32 calibrated_read(void *p)
         unsigned index = offset - 6;
         assert(p == dbi_word + (lane_order[index] - 0x34) / 4);
         /* A stable change between phases is a measurement, not a fault. */
-        value = lane_values[index] ^ (index == 10 ? 0x20 : index == 11 ? 0x100 : 0);
+        value = lane_values[index];
+        if (!timing_trial) value ^= index == 10 ? 0x20 : index == 11 ? 0x100 : 0;
+        if (timing_trial && timing_fault == T_CAL && index == inject) value ^= BIT(30);
     } else {
         assert(p == expected[offset]);
         value = values[offset];
@@ -1144,6 +1233,7 @@ static u32 gen3_read(void *p)
 }
 static u32 readl(void *p)
 {
+    if (timing_active) return timing_read(p);
     void *addresses[] = {status, status + 0x34, window, window + 4};
     assert(low && pmu.value == 1 && mapped == windows() && sets == 1 && !clears);
     if (dbi_trial || (cal_eq_trial && samples < 12)) {
@@ -1159,6 +1249,8 @@ static u32 readl(void *p)
             assert(samples == 4 * (phase + 1) && reads == 3 + access + phase);
             if (port_cal_trial) {
                 u32 value = lane_values[dbi_reads++ % width];
+                if (timing_trial && timing_fault == T_IDLE && (dbi_reads - 1) % width == inject)
+                    value ^= BIT(30);
                 if (dbi_reads == early_lane_fault) return phase ? value ^ 1 : ~0U;
                 return value;
             }
@@ -1434,8 +1526,19 @@ static bool valid_poll(void *p)
     } \
     err; \
 })
+struct shiba_phy_io;
+struct shiba_phy_pll_trace;
+static int measure_timing(const struct shiba_phy_io *, const struct shiba_phy_pll_trace *);
 """
 cases = r"""
+static int measure_timing(const struct shiba_phy_io *regs, const struct shiba_phy_pll_trace *t)
+{
+    timing_active = true;
+    int ret = shiba_timing_cycle(regs, t);
+    timing_active = false;
+    return ret;
+}
+
 static void dbi_run(enum fault which, int result, unsigned count)
 {
     const struct shiba_wlan_elbi elbi = {.soft_reset = 15, .device_type = 4};
@@ -1751,7 +1854,12 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     hold_injected = false;
     memset(hold_order, 0, sizeof(hold_order));
     memset(hold_seen, 0, sizeof(hold_seen));
-    port_cal_trial = mode == SHIBA_WLAN_PORT_CAL;
+    timing_trial = mode == SHIBA_WLAN_PORT_TIMING;
+    timing_hit = training_checked = false;
+    aux_live = 0x4c;
+    l1_live = 0xd2;
+    timing_reads = timing_pins = timing_pmu = timing_waits = timing_writes = 0;
+    port_cal_trial = mode == SHIBA_WLAN_PORT_CAL || timing_trial;
     cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ || gen3_trial || seq_trial || port_cal_trial;
     if (cal_eq_trial) {
         dbi_res.start = which == DBI_BASE ? 0x13400004 : 0x13400000;
@@ -1886,19 +1994,42 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
                 return;
             }
             assert(dbi_reads == 26 && !eq_reads && dbi_waits == 2);
+            if (timing_trial && timing_fault == T_IDLE) {
+                assert(ret == -EBUSY && errors && !reports && !cal_reads && !timing_writes);
+                assert(!steps && !pulse && !programmed && !down_writes);
+                port_cal_trial = cal_eq_trial = cal_trial = pma_trial = reset_trial = false;
+                joint_trial = gate_trial = source_trial = false;
+                return;
+            }
             assert(steps && sequence && !strcmp(order, sequence));
             assert(nak_clears == 1 && programmed == 83 && down_writes == 10 && settle == 1);
             if (restored)
                 assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
-            if (bad_baseline) {
+            if (timing_trial) {
+                assert(cal_reads == 44 && cal_guards == 29 && cal_waits == 1);
+                if (timing_fault == T_OK) {
+                    assert(!ret && !errors && reports == (restored ? 13U : 16U));
+                    assert(timing_reads == 268 && timing_waits == 6 && timing_writes == 4);
+                    assert(timing_pmu == 178 && timing_pins == 356);
+                    assert(!strcmp(info[9], "DBI timing 0b40=4c/1a/1a/1a/4c 0b44=d2/d2/ea/d2/d2 08bc=0 pairs=7\n"));
+                } else {
+                    assert(ret < 0 && errors && !reports);
+                    if (timing_fault == T_CAL) assert(!timing_writes && ret == -EBUSY);
+                    else assert(timing_hit);
+                }
+                if (timing_fault == T_FOREIGN || timing_fault == T_OVERRIDE)
+                    assert(timing_writes == inject);
+                else if (timing_fault == T_STUCK) assert(timing_writes == inject + 1);
+                else assert(aux_live == 0x4c && l1_live == 0xd2);
+            } else if (bad_baseline) {
                 assert(ret == -EBUSY && errors && !reports && !cal_reads);
             } else if (eq_fault == EQ_OK) {
                 assert(!ret && !errors && reports == (restored ? 12U : 15U));
                 assert(cal_reads == 44 && cal_guards == 29 && cal_waits == 1);
                 assert(!strcmp(info[1], "DBI idle headers 0040=c9c35001 0070=00420010 0034=40 samples=2\n"));
-                assert(!strcmp(info[4], "DBI idle lanes 0710=00010020 080c=00000100\n"));
+                assert(!strcmp(info[4], "DBI idle lanes 0710=00010120 080c=000001f0\n"));
                 assert(!strcmp(info[5], "DBI cal headers 0040=c9c35001 0070=00420010 0034=40 samples=2\n"));
-                assert(!strcmp(info[8], "DBI cal lanes 0710=00010000 080c=00000000\n"));
+                assert(!strcmp(info[8], "DBI cal lanes 0710=00010100 080c=000000f0\n"));
             } else {
                 unsigned offset = (inject - 1) % 19;
                 bool busy = eq_fault == EQ_RADIO || (eq_fault == EQ_MMIO && (offset == 4 || offset == 5));
@@ -2526,6 +2657,24 @@ int main(void)
     }
     eq_fault = EQ_OK;
     printf("Calibrated root port tested both shutdown paths and %u faults.\n", port_failures);
+    unsigned timing_failures = 0;
+    for (int down = 0; down <= 1; down++) {
+        enum fault f = down ? DOWN_PMU : INPUT_OK;
+        const char *sequence = down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ";
+        timing_fault = T_OK;
+        input_test(SHIBA_WLAN_PORT_TIMING, f, sequence);
+        for (timing_fault = T_IO; timing_fault <= T_CAL; timing_fault++) {
+            if (timing_fault == T_IDLE && down) continue; /* No shutdown before calibration. */
+            unsigned limit = timing_fault == T_IO ? 268 : timing_fault == T_GPIO ? 356 :
+                             timing_fault == T_PMU ? 178 : timing_fault >= T_IDLE ? 11 : 4;
+            for (inject = timing_fault == T_STUCK ? 3 : 1; inject <= limit; inject++) {
+                input_test(SHIBA_WLAN_PORT_TIMING, f, sequence);
+                timing_failures++;
+            }
+        }
+    }
+    timing_fault = T_OK;
+    printf("Root port timing tested both shutdown paths and %u faults.\n", timing_failures);
     for (enum fault f = NO_DBI; f <= MAP_EQ; f++) input_test(SHIBA_WLAN_CAL_EQ, f, NULL);
     eq_fault = EQ_BASE;
     input_test(SHIBA_WLAN_CAL_EQ, INPUT_OK, NULL);
@@ -2630,6 +2779,9 @@ with tempfile.TemporaryDirectory() as tmp:
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     fixture = model.replace("PROGRAM_OFFSETS", program) + elbi_read
     driver = trial.replace('#include "shiba-wlan-pma.h"', pma)
+    call = "sample = shiba_timing_cycle(regs, trace);"
+    assert driver.count(call) == 1
+    driver = driver.replace(call, "sample = measure_timing(regs, trace);")
     # Exercise every old action in both builds. This mock rejects all
     # masks except bit 0, even when the retention option is compiled in.
     for flags in ([], ["-DCONFIG_SHIBA_WLAN_RETAIN_TEST"]):
@@ -3078,7 +3230,25 @@ idle_port.append("DBI idle lanes 0710=00010020 080c=00000100")
 cal_port = [line.replace("DBI idle ", "DBI cal ") for line in idle_port]
 cal_port[-1] = "DBI cal lanes 0710=00010000 080c=00000000"
 port_pairs = []
+timing_reports = []
+fixed_idle = ["DBI idle headers 0040=c9c35001 0070=00420010 0034=40 samples=2",
+              "DBI idle link 0044=00000008 007c=00736813 0098=00000000 00a0=00010003",
+              "DBI idle timing 08bc=00000000 0b40=0000004c 0b44=000000d2",
+              "DBI idle lanes 0710=00010120 080c=000001f0"]
+fixed_cal = [line.replace("DBI idle ", "DBI cal ") for line in fixed_idle]
+cycle = "DBI timing 0b40=4c/1a/1a/1a/4c 0b44=d2/d2/ea/d2/d2 08bc=0 pairs=7"
 for tail in (locks[1:], cal_cleanup[1:]):
+    fixed_pair = [isolated, baseline, *fixed_idle, *fixed_cal]
+    port_pairs.append([*fixed_pair, *tail])
+    report = [*fixed_pair, cycle, *tail]
+    timing_reports.append(report)
+    valid += (port_pairs[-1], report)
+    invalid += ([*fixed_pair, cycle, cycle, *tail], [isolated, baseline, *fixed_cal, *fixed_idle, cycle, *tail])
+    for i, line in enumerate(report[2:11], 2):
+        for word in re.finditer(r"[=/]([0-9a-f]+)", line):
+            last = word.end() - 1
+            bad = line[:last] + ("1" if line[last] == "0" else "0") + line[last+1:]
+            invalid += ([*report[:i], bad, *report[i+1:]],)
     pair = [isolated, baseline, *idle_port, *cal_port, *tail]
     port_pairs.append(pair)
     valid += (pair,)
@@ -3117,7 +3287,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
-                    "root-port": [root_port], "port-cal": port_pairs}
+                    "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

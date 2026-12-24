@@ -3033,9 +3033,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and eight write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and nine write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 36 controls
+and config checker take `--wlan-release-test`. All 37 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3044,9 +3044,10 @@ writes the first two in order and restores them in reverse order.
 The [transfer pending test](#transfer-pending) adds the third word.
 The [Q-channel test](#q-channel-selection) adds the fourth.
 The [master NAK test](#master-nak) adds the fifth.
-The [root port test](#local-root-port-snapshot) and
+The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration)
-both hold PERST low and leave Wi-Fi off.
+and [timing test](#root-port-timing-under-reset) hold PERST low
+and leave Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -3802,6 +3803,68 @@ fault cases covering resources, early lane reads, the three settings
 pairs, calibrated reads, PMU and pin checks. Both shutdown paths
 rejected incomplete or inconsistent measurements.
 
+### Root port timing under reset
+
+Start a fresh temporary USB boot with the [release
+preflight](#one-endpoint-reset-release) and the [calibration
+prerequisites](#channel-1-phy-shutdown-and-calibration). Choose
+only this action. Restart into the regular USB image after any
+attempt, including a failed write or an incomplete restoration.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-port-timing'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect port-timing < tools/shiba-wlan-pcie.sh
+```
+
+The driver requires all eleven [calibrated root port
+words](#pixel-8-calibrated-root-port-result) to match in both the
+idle and calibrated phases. It keeps the PHY input closed, Wi-Fi
+off and PERST asserted. It checks both pins, PHY isolation bypass
+and LTSSM enable before each write. Only the two dedicated timing
+words may change. The [stock setup][zuma-setup] enables the DBI
+write override earlier. This test requires it to stay clear.
+
+The successful path takes seven pairs of calibrated samples. It
+takes one pair before the first write, one after each of four
+writes and a fresh pair before each restore. Each pair includes all
+eleven words and brackets each pass with the capability pointer.
+If the auxiliary setting fails verification the driver skips the
+L1 request. It unwinds attempted changes in reverse order, even
+after a read error. Each restore gets at most two attempts. A
+changed peer word or an unexpected bit outside the requested
+change blocks the write. A retry counts as a failed trial even
+when the original value returns.
+
+The host model exercised both shutdown paths and 1,673 fault cases,
+including changed baselines, pin and PMU failures, lost reads,
+partial writes, stuck restores and changes to the write override.
+The report checker requires the measured baselines, the timing
+record, a complete shutdown and the final PERST check.
+
+### Pixel 8 timing result
+
+The controller accepted both stock settings with the [DBI write
+override][dw-override] off. The driver verified each transition
+before PHY shutdown. All other sampled words matched the previous
+calibration run.
+
+| After calibration | Auxiliary clock `0xb40` | L1 timing `0xb44` | Override `0x8bc` |
+| --- | --- | --- | --- |
+| Initial pair | `0x4c` | `0xd2` | `0` |
+| Request 26 MHz | `0x1a` | `0xd2` | `0` |
+| Request L1 timing | `0x1a` | `0xea` | `0` |
+| Restore L1 timing | `0x1a` | `0xd2` | `0` |
+| Restore auxiliary setting | `0x4c` | `0xd2` | `0` |
+
+The UART matched all 15 kernel records. Of 182 pin samples, 15
+consecutive samples showed PERST driven low. It stayed input-low
+otherwise. WL_REG_ON stayed input-low. After shutdown the driver
+observed PMU `0xc1`, skipped analog reads and verified isolation at
+`0xc0`. Eight subsequent clock and ELBI checks matched the baseline.
+These are register readbacks. Clock frequency, L1 entry and link
+training remain unmeasured.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -3817,13 +3880,18 @@ rejected incomplete or inconsistent measurements.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
    target value at both checkpoints under reset. The
    [master NAK run](#pixel-8-master-nak-result) verified the five
-   ELBI words through cleanup. The [calibrated readbacks](#pixel-8-calibrated-root-port-result)
-   leave four differences from the stock setup. Next test the
-   auxiliary clock setting at `0xb40` and L1 timing at `0xb44` under
-   reset. Verify readback and restoration before shutdown. Keep
-   the [DBI write override][dw-override] off for this first test.
+   ELBI words through cleanup. The [timing run](#pixel-8-timing-result)
+   verified both dedicated DBI settings with Wi-Fi off.
+   Next sample the [ELBI status fields][zuma-status] around the
+   powered setup, with training still disabled. Compare D-state
+   (`0x2e8`, bits 1–0) and LTSSM state (`0x2c8`, bits 5–0) across
+   PERST release and reassertion. The enable bit at `0x054` alone
+   cannot show whether a link reaches [L0][zuma-l0]. The
+   [stock polling loop][zuma-poll] checks for state `0x11`.
    Review L1 exit latency and completion timeout separately because
-   those fields share words with other capability and status bits.
+   the fields share words with other capability and status bits.
+   The [stock timeout table][zuma-timeout] gives the same controller
+   range of 28–44 ms for the initial encoding `0` and stock `5`.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -3851,6 +3919,10 @@ rejected incomplete or inconsistent measurements.
 [root-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3614
 [zuma-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3160
 [zuma-fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#125
+[zuma-status]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#52
+[zuma-l0]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#89
+[zuma-poll]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3668
+[zuma-timeout]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3211
 [master-nak]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3609
 [master-nak-field]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#108
 [qch-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3599

@@ -170,8 +170,10 @@ five setup words in reverse order. With Wi-Fi off, the
 [root port](docs/wlan-pcie.md#pixel-8-root-port-result) already
 advertised Gen3 ×1 and targeted Gen3. [Reset and calibration](docs/wlan-pcie.md#pixel-8-calibrated-root-port-result)
 left the single-lane controls and all nine earlier words unchanged.
-The auxiliary clock setting, L1 timing, L1 exit latency and completion
-timeout still differ from stock setup.
+The [timing test](docs/wlan-pcie.md#pixel-8-timing-result) applied
+the stock auxiliary clock and L1 timing settings with DBI write
+override off, then verified both original values under reset.
+L1 exit latency and completion timeout remain at their initial values.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

@@ -15,10 +15,10 @@ case "$#:$*" in
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
-    '2:--expect root-port'|'2:--expect port-cal')
+    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -87,6 +87,11 @@ check_snapshot() {
                 s|^PMA Gen3 0890=00002001/[0-9a-f]{8}/[0-9a-f]{8} pairs=3 0034=40 checks=12$|gen3|
                 s/^DBI capability 0034=[4-9a-f][048c] samples=2$/cap/
                 /^DBI (port|idle|cal) .*ffffffff/b
+                s/^DBI (idle|cal) headers 0040=c9c35001 0070=00420010 0034=40 samples=2$/fixed-\1-headers/
+                s/^DBI (idle|cal) link 0044=00000008 007c=00736813 0098=00000000 00a0=00010003$/fixed-\1-link/
+                s/^DBI (idle|cal) timing 08bc=00000000 0b40=0000004c 0b44=000000d2$/fixed-\1-timing/
+                s/^DBI (idle|cal) lanes 0710=00010120 080c=000001f0$/fixed-\1-lanes/
+                s|^DBI timing 0b40=4c/1a/1a/1a/4c 0b44=d2/d2/ea/d2/d2 08bc=0 pairs=7$|timing-cycle|
                 s/^DBI (port|idle|cal) headers 0040=[0-9a-f]{6}01 0070=[0-9a-f]{2}42[0-9a-f]{2}10 0034=40 samples=2$/\1-headers/
                 s/^DBI (port|idle|cal) link 0044=[0-9a-f]{8} 007c=[0-9a-f]{8} 0098=[0-9a-f]{8} 00a0=[0-9a-f]{8}$/\1-link/
                 s/^DBI (port|idle|cal) timing 08bc=[0-9a-f]{8} 0b40=[0-9a-f]{8} 0b44=[0-9a-f]{8}$/\1-timing/
@@ -118,7 +123,8 @@ check_snapshot() {
                 s/^PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007$/idle/
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/' |
-        sed -E 's@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
+        sed -E '/\/timing-cycle\//!s@/fixed-@/@g
+                s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
                 s@/mreset-(set|zero)/qreset-zero/@/mnak-cleared/qreset-zero/@
@@ -133,6 +139,8 @@ check_snapshot() {
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     port_report="$isolated/port-headers/port-link/port-timing/idle/perst/"
     port_cal="$isolated/baseline/idle-headers/idle-link/idle-timing/idle-lanes/cal-headers/cal-link/cal-timing/cal-lanes"
+    timing="$isolated/baseline/fixed-idle-headers/fixed-idle-link/fixed-idle-timing/fixed-idle-lanes"
+    timing="$timing/fixed-cal-headers/fixed-cal-link/fixed-cal-timing/fixed-cal-lanes/timing-cycle"
     # Missing lines can otherwise look like a different test.
     if [ "$expected" = root-port ]; then
         [ "$result" = "$port_report" ] || fail 'incomplete root port snapshot'
@@ -140,6 +148,11 @@ check_snapshot() {
         case "$result" in
             "$port_cal/"*) ;;
             *) fail 'incomplete calibrated root port comparison' ;;
+        esac
+    elif [ "$expected" = port-timing ]; then
+        case "$result" in
+            "$timing/"*) ;;
+            *) fail 'incomplete root port timing cycle' ;;
         esac
     elif [ -n "$expected" ]; then
         case "$result" in
@@ -168,6 +181,8 @@ check_snapshot() {
         "$port_report"|\
         "$port_cal/locks/clocks/cal-isolated/perst/"|\
         "$port_cal/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
+        "$timing/locks/clocks/cal-isolated/perst/"|\
+        "$timing/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/eq/idle/perst/"|\
         "$isolated/baseline/eq-cycle/locks/clocks/cal-isolated/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/perst/"|\

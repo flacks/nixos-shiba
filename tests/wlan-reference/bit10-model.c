@@ -446,6 +446,7 @@ static void run(void)
     int ret = shiba_wlan_trigger(TEST_ACTION, 1);
     assert(shiba_wlan_trigger(SHIBA_WLAN_ROOT_PORT, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PORT_CAL, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_PORT_TIMING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_MNAK, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
@@ -629,6 +630,8 @@ int main(void)
     assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_ROOT_PORT) == -EBUSY);
     waited = 0;
     assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_PORT_CAL) == -EBUSY);
+    waited = 0;
+    assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_PORT_TIMING) == -EBUSY);
     assert(!sets && !dbi_reads && !mapped && !claims && !low && !en.taken && !rst.taken);
     name = mnak_test ? "master NAK" : qch_test ? "Q-channel" : transferring ? "transfer pending" :
            selecting ? "link-down selector" :
