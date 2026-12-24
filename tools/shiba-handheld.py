@@ -233,11 +233,11 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("release_set", "release"), ("mode_set", "mode"),
                           ("linkdown_set", "linkdown"), ("pending_set", "pending"),
                           ("qch_set", "qch"), ("mnak_set", "mnak"),
-                          ("root_port_set", "root-port")):
+                          ("root_port_set", "root-port"), ("port_cal_set", "port-cal")):
         required = {"release": wlan_release_test, "mode": wlan_release_test,
                     "linkdown": wlan_release_test, "pending": wlan_release_test, "qch": wlan_release_test,
                     "mnak": wlan_release_test, "root-port": wlan_release_test,
-                    "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
+                    "port-cal": wlan_release_test, "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or
                 (f"shiba-wlan-{trigger}\0".encode() in raw) != required):

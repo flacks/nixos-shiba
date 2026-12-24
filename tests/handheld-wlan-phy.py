@@ -43,6 +43,7 @@ assert 'debugfs_create_file("shiba-wlan-pending", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-qch", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-mnak", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-root-port", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-port-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -120,10 +121,19 @@ static struct resource dbi_res = {0x13400000, 0x381000};
 static u32 dbi_word[(0xb48 - 0x34) / 4], eq_word[2];
 static const unsigned port_order[] = {0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x34};
 static u32 port_values[22];
+static bool port_cal_trial;
+static unsigned early_lane_fault;
+/* Each set has two capability pointer reads enclosing the same eleven words. */
+static const unsigned lane_order[] = {
+    0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x710, 0x80c, 0x34
+};
+static const u32 lane_values[] = {
+    0x12340040, 0xc9c35001, 0x420010, 8, 0x736813, 0, 0x10003, 0, 0x4c, 0xd2, 0x10020, 0x100, 0x12340040
+};
 static unsigned eq_reads;
 static unsigned dbi_reads, dbi_waits, dbi_checks;
 static bool cal_eq_trial, eq_failed;
-static unsigned cal_reads, cal_waits, cal_guards, cal_pmu[18], cal_gpio[18];
+static unsigned cal_reads, cal_waits, cal_guards, cal_pmu[29], cal_gpio[29];
 static enum { EQ_OK, EQ_BASE, EQ_MMIO, EQ_CAP, EQ_CHANGE, EQ_PMU, EQ_RADIO } eq_fault;
 static bool gen3_trial, gen3_pending, gen3_active, gen3_injected;
 static unsigned gen3_reads, gen3_writes, gen3_guards, gen3_delays;
@@ -479,7 +489,7 @@ static unsigned regions(void)
 }
 static unsigned windows(void)
 {
-    return regions() + eq_trial + cal_eq_trial;
+    return regions() + eq_trial + (cal_eq_trial && !port_cal_trial);
 }
 static void *ioremap(unsigned base, unsigned len)
 {
@@ -509,7 +519,7 @@ static void *ioremap(unsigned base, unsigned len)
         return apb;
     }
     if ((dbi_trial && mapped == 2) || (cal_eq_trial && mapped == 5)) {
-        assert(base == 0x13400034 && len == (port_trial ? sizeof(dbi_word) : 4));
+        assert(base == 0x13400034 && len == (port_trial || port_cal_trial ? sizeof(dbi_word) : 4));
         if (fault == MAP_DBI) return NULL;
         mapped++;
         return dbi_word;
@@ -666,7 +676,7 @@ static void usleep_range(int min, int max)
     }
     assert(min == 10 && max == 20);
     if (gating_trial && gating_reads % 2) gating_waits++;
-    if (cal_eq_trial && !eq_failed && cal_reads % 24 == 9) cal_waits++;
+    if (cal_eq_trial && !eq_failed && (port_cal_trial ? cal_reads == 19 : cal_reads % 24 == 9)) cal_waits++;
     if (gen3_active) {
         if (!gen3_injected) assert(gen3_reads % 24 == 9);
         gen3_delays++;
@@ -1049,10 +1059,12 @@ static u32 pll_read(void *p)
     if (writes == 2 && fault == END_DRIFT && state_words == 6) return 3;
     return writes == 1 && fault == SOURCE_CHANGE ? 3 : 7;
 }
-/* Two six-register state checks followed by cap/Gen3/cap, then a final state check. */
+/* A six-register state check before each DBI pass, then one after both. */
 static u32 calibrated_read(void *p)
 {
-    unsigned phase = cal_reads / 24, pos = cal_reads % 24, offset = pos % 9;
+    unsigned phase = port_cal_trial ? 1 : cal_reads / 24;
+    unsigned pos = port_cal_trial ? cal_reads : cal_reads % 24;
+    unsigned width = port_cal_trial ? 19 : 9, offset = pos % width;
     void *expected[] = {status, status + 0x34, window, window + 4, pma + 0x32c,
                         apb + 0x3d8, dbi_word, eq_word, dbi_word};
     u32 values[] = {gate, 0xa0d, level, source, input, nak, 0x12340040,
@@ -1062,10 +1074,19 @@ static u32 calibrated_read(void *p)
     assert(pulse == 3 && soft == 15 && programmed == 83 && resets == 9 && nak);
     assert(lock_polls[0] == 3 && lock_polls[1] == 2 && lock_polls[2] == 2);
     assert(gate == 0x10141 && level == 0x15 && input == (phase ? 4U : 7U));
-    assert(source == (phase ? 7U : 0x33U) && cal_waits == phase + (pos >= 9));
-    assert(p == expected[offset]);
+    assert(source == (phase ? 7U : 0x33U) && cal_waits == (port_cal_trial ? 0 : phase) + (pos >= width));
+    u32 value;
+    if (port_cal_trial && offset >= 6) {
+        unsigned index = offset - 6;
+        assert(p == dbi_word + (lane_order[index] - 0x34) / 4);
+        /* A stable change between phases is a measurement, not a fault. */
+        value = lane_values[index] ^ (index == 10 ? 0x20 : index == 11 ? 0x100 : 0);
+    } else {
+        assert(p == expected[offset]);
+        value = values[offset];
+    }
     if (!offset || offset >= 6) {
-        assert(pmu_checks > settings_check && cal_guards < 18);
+        assert(pmu_checks > settings_check && cal_guards < ARRAY_SIZE(cal_pmu));
         settings_check = pmu_checks;
         if (eq_fault == EQ_OK) {
             cal_pmu[cal_guards] = pmu_checks;
@@ -1079,15 +1100,20 @@ static u32 calibrated_read(void *p)
         return ~0U;
     }
     if (eq_fault == EQ_CAP && cal_reads == inject) {
-        assert(offset == 6 || offset == 8);
+        assert(offset == 6 || offset == width - 1);
         eq_failed = true;
-        return values[offset] ^ 0x100;
+        return value ^ 0x100;
+    }
+    if (port_cal_trial && eq_fault == EQ_CHANGE && cal_reads == inject) {
+        assert(pos >= width && offset > 6 && offset < width - 1);
+        eq_failed = true;
+        return value ^ BIT(31);
     }
     if (eq_fault == EQ_CHANGE && phase + 1 == inject) {
         if (pos == 16) return values[offset] ^ 0x80000000;
         if (pos == 23) eq_failed = true;
     }
-    return values[offset];
+    return value;
 }
 /* Observe the target, recheck before restoring, then verify the original word. */
 static u32 gen3_read(void *p)
@@ -1122,12 +1148,20 @@ static u32 readl(void *p)
     assert(low && pmu.value == 1 && mapped == windows() && sets == 1 && !clears);
     if (dbi_trial || (cal_eq_trial && samples < 12)) {
         unsigned access = dbi_reads + eq_reads;
-        unsigned width = port_trial ? 11 : eq_trial || cal_eq_trial ? 3 : 1;
-        if (port_trial && p != status && p != status + 0x34 && p != window && p != window + 4) {
+        unsigned width = eq_trial || cal_eq_trial ? 3 : 1;
+        if (port_trial) width = ARRAY_SIZE(port_order);
+        if (port_cal_trial) width = ARRAY_SIZE(lane_order);
+        if ((port_trial || port_cal_trial) && p != status && p != status + 0x34 && p != window && p != window + 4) {
             unsigned phase = access / width;
-            assert(phase < 2 && p == dbi_word + (port_order[access % width] - 0x34) / 4);
+            const unsigned *order = port_cal_trial ? lane_order : port_order;
+            assert(phase < 2 && p == dbi_word + (order[access % width] - 0x34) / 4);
             assert(dbi_checks == access + 1 && dbi_waits == phase + 1);
             assert(samples == 4 * (phase + 1) && reads == 3 + access + phase);
+            if (port_cal_trial) {
+                u32 value = lane_values[dbi_reads++ % width];
+                if (dbi_reads == early_lane_fault) return phase ? value ^ 1 : ~0U;
+                return value;
+            }
             return port_values[dbi_reads++];
         }
         if (p == dbi_word || p == eq_word) {
@@ -1147,8 +1181,11 @@ static u32 readl(void *p)
     if (hold_trial && settings_reads == 12 &&
         (p == dbi_word || p == eq_word || p == status + 0x10 || p == apb + 0x1078))
         return hold_read(p);
-    if (!hold_trial && cal_eq_trial && settings_reads == 12 && cal_reads < 48 && !eq_failed &&
-        (cal_reads != 24 || (input == 4 && p == status)))
+    if (port_cal_trial && !bad_baseline && settings_reads == 12 && cal_reads < 44 && !eq_failed &&
+        input == 4 && (cal_reads || p == status))
+        return calibrated_read(p);
+    if (!port_cal_trial && !hold_trial && cal_eq_trial && settings_reads == 12 && cal_reads < 48 &&
+        !eq_failed && (cal_reads != 24 || (input == 4 && p == status)))
         return calibrated_read(p);
     if (gen3_active) return gen3_read(p);
     assert(p != dbi_word && p != eq_word);
@@ -1235,7 +1272,7 @@ static u32 readl(void *p)
             assert(settings_delay == (settings_reads + 2) / 4);
             settings_reads++;
             if (fault == LEVEL_INVALID && accesses == inject) return ~0U;
-            if (option_trial || gen3_trial || hold_trial) {
+            if (option_trial || gen3_trial || hold_trial || port_cal_trial) {
                 u32 base = p == status + 0x10 ? 0xc00 : 0;
                 return bad_baseline == 2 * phase + 1 + (p == apb + 0x1078) ? base ^ 1 : base;
             }
@@ -1714,7 +1751,8 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     hold_injected = false;
     memset(hold_order, 0, sizeof(hold_order));
     memset(hold_seen, 0, sizeof(hold_seen));
-    cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ || gen3_trial || seq_trial;
+    port_cal_trial = mode == SHIBA_WLAN_PORT_CAL;
+    cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ || gen3_trial || seq_trial || port_cal_trial;
     if (cal_eq_trial) {
         dbi_res.start = which == DBI_BASE ? 0x13400004 : 0x13400000;
         dbi_res.len = which == DBI_SIZE ? 0x380000 : 0x381000;
@@ -1838,6 +1876,41 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     }
     if (cal_eq_trial) {
         assert(!nak && !level && gate == 0x10140 && input == 4 && source == 7);
+        if (port_cal_trial) {
+            if (early_lane_fault) {
+                assert(ret == (early_lane_fault <= ARRAY_SIZE(lane_order) ? -EIO : -EAGAIN));
+                assert(errors && !reports && dbi_reads == early_lane_fault && !eq_reads);
+                assert(!cal_reads && !steps && !pulse && !programmed && !down_writes);
+                port_cal_trial = cal_eq_trial = cal_trial = pma_trial = reset_trial = false;
+                joint_trial = gate_trial = source_trial = false;
+                return;
+            }
+            assert(dbi_reads == 26 && !eq_reads && dbi_waits == 2);
+            assert(steps && sequence && !strcmp(order, sequence));
+            assert(nak_clears == 1 && programmed == 83 && down_writes == 10 && settle == 1);
+            if (restored)
+                assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
+            if (bad_baseline) {
+                assert(ret == -EBUSY && errors && !reports && !cal_reads);
+            } else if (eq_fault == EQ_OK) {
+                assert(!ret && !errors && reports == (restored ? 12U : 15U));
+                assert(cal_reads == 44 && cal_guards == 29 && cal_waits == 1);
+                assert(!strcmp(info[1], "DBI idle headers 0040=c9c35001 0070=00420010 0034=40 samples=2\n"));
+                assert(!strcmp(info[4], "DBI idle lanes 0710=00010020 080c=00000100\n"));
+                assert(!strcmp(info[5], "DBI cal headers 0040=c9c35001 0070=00420010 0034=40 samples=2\n"));
+                assert(!strcmp(info[8], "DBI cal lanes 0710=00010000 080c=00000000\n"));
+            } else {
+                unsigned offset = (inject - 1) % 19;
+                bool busy = eq_fault == EQ_RADIO || (eq_fault == EQ_MMIO && (offset == 4 || offset == 5));
+                int error = eq_fault == EQ_CAP || eq_fault == EQ_CHANGE ? -EAGAIN : busy ? -EBUSY : -EIO;
+                assert(ret == error && eq_failed && errors && !reports);
+                if (eq_fault == EQ_PMU || eq_fault == EQ_RADIO) assert(cal_guards == inject - 1);
+                else assert(cal_reads == inject);
+            }
+            port_cal_trial = cal_eq_trial = cal_trial = pma_trial = reset_trial = false;
+            joint_trial = gate_trial = source_trial = false;
+            return;
+        }
         assert(dbi_reads == 4 && eq_reads == 2 && dbi_waits == 2);
         if (eq_fault == EQ_BASE) {
             assert(ret == -EAGAIN && errors && !reports && !cal_reads && !steps && !pulse);
@@ -2418,6 +2491,41 @@ int main(void)
         gating_fault = GATING_OK;
     }
     printf("PMA gating pairs passed four checkpoints and 42 faults across both shutdown paths.\n");
+    unsigned port_failures = 0;
+    for (unsigned i = 0; i < 2 * ARRAY_SIZE(lane_order); i++) {
+        unsigned reg = lane_order[i % ARRAY_SIZE(lane_order)];
+        if (reg != 0x710 && reg != 0x80c) continue;
+        early_lane_fault = i + 1;
+        input_test(SHIBA_WLAN_PORT_CAL, INPUT_OK, NULL);
+        port_failures++;
+    }
+    early_lane_fault = 0;
+    for (enum fault f = NO_DBI; f <= MAP_DBI; f++) {
+        input_test(SHIBA_WLAN_PORT_CAL, f, NULL);
+        port_failures++;
+    }
+    for (int down = 0; down <= 1; down++) {
+        enum fault f = down ? DOWN_PMU : INPUT_OK;
+        const char *sequence = down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ";
+        eq_fault = EQ_OK;
+        for (bad_baseline = 1; bad_baseline <= 6; bad_baseline++) {
+            input_test(SHIBA_WLAN_PORT_CAL, f, sequence);
+            port_failures++;
+        }
+        bad_baseline = 0;
+        input_test(SHIBA_WLAN_PORT_CAL, f, sequence);
+        for (eq_fault = EQ_MMIO; eq_fault <= EQ_RADIO; eq_fault++) {
+            for (inject = 1; inject <= (eq_fault >= EQ_PMU ? 29U : 44U); inject++) {
+                unsigned offset = (inject - 1) % 19;
+                if (eq_fault == EQ_CAP && offset != 6 && offset != 18) continue;
+                if (eq_fault == EQ_CHANGE && (inject <= 19 || offset <= 6 || offset >= 18)) continue;
+                input_test(SHIBA_WLAN_PORT_CAL, f, sequence);
+                port_failures++;
+            }
+        }
+    }
+    eq_fault = EQ_OK;
+    printf("Calibrated root port tested both shutdown paths and %u faults.\n", port_failures);
     for (enum fault f = NO_DBI; f <= MAP_EQ; f++) input_test(SHIBA_WLAN_CAL_EQ, f, NULL);
     eq_fault = EQ_BASE;
     input_test(SHIBA_WLAN_CAL_EQ, INPUT_OK, NULL);
@@ -2965,6 +3073,25 @@ root_port = [isolated, "DBI port headers 0040=00015001 0070=00420010 0034=40 sam
              "DBI port link 0044=00000000 007c=00000013 0098=00000005 00a0=00000003",
              "DBI port timing 08bc=00000000 0b40=0000001a 0b44=000000ea", phy, perst]
 valid += (root_port,)
+idle_port = [line.replace("DBI port ", "DBI idle ") for line in root_port[1:4]]
+idle_port.append("DBI idle lanes 0710=00010020 080c=00000100")
+cal_port = [line.replace("DBI idle ", "DBI cal ") for line in idle_port]
+cal_port[-1] = "DBI cal lanes 0710=00010000 080c=00000000"
+port_pairs = []
+for tail in (locks[1:], cal_cleanup[1:]):
+    pair = [isolated, baseline, *idle_port, *cal_port, *tail]
+    port_pairs.append(pair)
+    valid += (pair,)
+    invalid += ([isolated, baseline, *cal_port, *idle_port, *tail],
+                [isolated, settings, *idle_port, *cal_port, *tail],
+                [isolated, baseline, *idle_port, *idle_port, *tail])
+    for i, line in enumerate(pair[2:10], 2):
+        for word in re.finditer(r"=[0-9a-f]{8}", line):
+            bad = line[:word.start()] + "=ffffffff" + line[word.end():]
+            invalid += ([*pair[:i], bad, *pair[i+1:]],)
+        if " lanes " in line:
+            for bad in ("0714=", "080c="):
+                invalid += ([*pair[:i], line.replace("0710=", bad), *pair[i+1:]],)
 for i, line in enumerate(root_port[1:4], 1):
     for word in re.findall(r"=[0-9a-f]{8}", line):
         invalid += ([*root_port[:i], line.replace(word, "=ffffffff"), *root_port[i+1:]],)
@@ -2987,9 +3114,10 @@ for lines in valid + invalid:
     else:
         assert proc.returncode != 0 and not proc.stdout
 expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
-                   "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
-                   "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
-                   "pending": transfers, "qch": qchannels, "mnak": master_naks, "root-port": [root_port]}
+                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
+                    "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
+                    "pending": transfers, "qch": qchannels, "mnak": master_naks,
+                    "root-port": [root_port], "port-cal": port_pairs}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

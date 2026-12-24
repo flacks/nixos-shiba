@@ -168,8 +168,10 @@ The [master NAK test](docs/wlan-pcie.md#pixel-8-master-nak-result)
 set `0x0474` to `1`, confirmed it under reset and restored all
 five setup words in reverse order. With Wi-Fi off, the
 [root port](docs/wlan-pcie.md#pixel-8-root-port-result) already
-advertised Gen3 ×1 and targeted Gen3. Its auxiliary clock, L1 timing,
-L1 exit latency and completion timeout differed from stock setup.
+advertised Gen3 ×1 and targeted Gen3. [Reset and calibration](docs/wlan-pcie.md#pixel-8-calibrated-root-port-result)
+left the single-lane controls and all nine earlier words unchanged.
+The auxiliary clock setting, L1 timing, L1 exit latency and completion
+timeout still differ from stock setup.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

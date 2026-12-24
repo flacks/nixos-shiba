@@ -31,6 +31,15 @@ PCI and CPU base address. The configuration aperture is separate.
 The stock tree lists no controller or PHY clock handles on this port.
 That tells us nothing about whether the clocks are running.
 
+On the test Pixel the channel 1 node has `use-msi = "true"` and
+`use-cache-coherency = "false"`. Stock [checks the latter][zuma-iocc-flag]
+before [programming shareability][zuma-iocc] through the shared
+SYSREG. The node also has `use-ia = "false"` and `use-sysmmu = "disabled"`.
+The [stock parser][zuma-sysmmu] accepts only `"true"` and `"false"`
+for the SysMMU flag and falls back to false for this string. These
+properties alone do not establish how Linux will route interrupts
+or translate endpoint DMA.
+
 ## Read-only check
 
 The [development USB profile](handheld.md#development-root-unlock)
@@ -3024,9 +3033,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and seven write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and eight write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 35 controls
+and config checker take `--wlan-release-test`. All 36 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3035,8 +3044,9 @@ writes the first two in order and restores them in reverse order.
 The [transfer pending test](#transfer-pending) adds the third word.
 The [Q-channel test](#q-channel-selection) adds the fourth.
 The [master NAK test](#master-nak) adds the fifth.
-The [root port test](#local-root-port-snapshot) takes a separate
-path that holds PERST low and leaves Wi-Fi off.
+The [root port test](#local-root-port-snapshot) and
+[calibration comparison](#root-port-and-lane-controls-across-calibration)
+both hold PERST low and leave Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -3726,6 +3736,72 @@ otherwise. WL_REG_ON stayed input-low throughout. The driver
 verified isolation restored, and eight subsequent clock and ELBI
 checks matched the idle baseline.
 
+### Root port and lane controls across calibration
+
+Use a fresh temporary release boot. Complete the [release
+preflight](#one-endpoint-reset-release) and the [calibration
+prerequisites](#channel-1-phy-shutdown-and-calibration). Choose
+only this action. It includes the idle snapshot.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-port-cal'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect port-cal < tools/shiba-wlan-pcie.sh
+```
+
+The driver samples the same nine DBI words as the [idle
+test](#local-root-port-snapshot), plus the [DesignWare lane
+controls][dw-lanes]. Each pass begins and ends with a read of the
+capability pointer. The driver checks PERST, WL_REG_ON and PMU
+`0x01` before every DBI access.
+
+| Report | Controller and PHY state | DBI reads |
+| --- | --- | --- |
+| `DBI idle` | Before changing clocks, external PLL gated | Two passes of 13 |
+| `DBI cal` | After controller reset and calibration, external PLL running, TCXO selected and PHY input closed | Two passes of 13 |
+
+The two passes in each phase must agree. The full pointer word must
+match across both phases. Other fields may change between phases.
+The second phase requires the original L2 gate and L1 exit settings
+before reset, before calibration and after calibration. The driver
+checks the PLL, level, source, input and pending control before each
+calibrated pass and once more before shutdown.
+
+The action never writes DBI or releases PERST. Require both reports,
+the [calibration shutdown checks](#pixel-8-gen3-calibration-result)
+and the final PERST input check. Restart into the regular USB kernel
+after any attempt.
+
+### Pixel 8 calibrated root port result
+
+All eleven words matched across controller reset and PHY calibration.
+The nine [earlier readings](#pixel-8-root-port-result) also matched
+the previous boot. The eight reads of the capability pointer returned
+the same word with low byte `0x40`.
+
+| DBI offset | Idle | Calibrated | Fields |
+| --- | --- | --- | --- |
+| `0x710` | `0x00010120` | `0x00010120` | Lane mode `1`, data link enabled, fast link mode off |
+| `0x80c` | `0x000001f0` | `0x000001f0` | Link width `1`, speed change request clear |
+
+The lane fields match [single-lane setup][dw-width] and the data
+link enable matches [DesignWare setup][dw-link]. The generic host
+helper also [requests a speed change][dw-change]. The clear bit
+here is a snapshot before training. The trial left link training
+disabled and did not test endpoint traffic or L1 entry.
+
+The PLL, CDR and offset checks returned `1`, `0x10` and `0x80`.
+The driver cleared the pending control, skipped analog reads after
+PMU `0xc1` and restored isolation to `0xc0`. Of 182 independent pin
+samples, 12 consecutive samples showed PERST driven low and the rest
+showed input-low. WL_REG_ON stayed input-low. UART matched all 14
+kernel records, and eight clock and ELBI checks matched the baseline.
+
+The host model accepts stable changes between phases. It passed 255
+fault cases covering resources, early lane reads, the three settings
+pairs, calibrated reads, PMU and pin checks. Both shutdown paths
+rejected incomplete or inconsistent measurements.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -3741,12 +3817,13 @@ checks matched the idle baseline.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
    target value at both checkpoints under reset. The
    [master NAK run](#pixel-8-master-nak-result) verified the five
-   ELBI words through cleanup. Next repeat the [local reads](#pixel-8-root-port-result)
-   after controller reset and PHY calibration with PERST held low.
-   Check the [DesignWare lane controls][dw-lanes] at `0x710` and
-   `0x80c` in the same run. Compare the data link enable and lane
-   fields with [single-lane setup][dw-width] before programming
-   any differences or attempting link training.
+   ELBI words through cleanup. The [calibrated readbacks](#pixel-8-calibrated-root-port-result)
+   leave four differences from the stock setup. Next test the
+   auxiliary clock setting at `0xb40` and L1 timing at `0xb44` under
+   reset. Verify readback and restoration before shutdown. Keep
+   the [DBI write override][dw-override] off for this first test.
+   Review L1 exit latency and completion timeout separately because
+   those fields share words with other capability and status bits.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -3761,9 +3838,15 @@ checks matched the idle baseline.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[zuma-iocc-flag]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2108
+[zuma-iocc]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1974
+[zuma-sysmmu]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2202
 [pm-csr]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/include/uapi/linux/pci_regs.h#L264
 [dw-lanes]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/drivers/pci/controller/dwc/pcie-designware.h#L90
 [dw-width]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/drivers/pci/controller/dwc/pcie-designware.c#L890
+[dw-link]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/drivers/pci/controller/dwc/pcie-designware.c#L1298
+[dw-change]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/drivers/pci/controller/dwc/pcie-designware-host.c#L1169
+[dw-override]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/drivers/pci/controller/dwc/pcie-designware.h#L216
 [dw-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/c06b7887e9282085ff31407690deba54c4928283/drivers/pci/controller/dwc/pcie-designware-host.c#L1110
 [root-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3614
 [zuma-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3160
