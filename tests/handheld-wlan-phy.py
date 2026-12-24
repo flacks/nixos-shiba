@@ -47,6 +47,8 @@ assert 'debugfs_create_file("shiba-wlan-port-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-timing", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-link-state", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-train", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-route", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-id", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
@@ -77,6 +79,10 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(0, regs->elbi + SHIBA_MSTR_PEND_SEL_NAK);",
                                "writel(1, regs->elbi + SHIBA_APP_LTSSM_ENABLE);",
                                "writel(0, regs->elbi + SHIBA_APP_LTSSM_ENABLE);",
+                               "writel(SHIBA_CFG_BUSES, regs->bridge + PCI_PRIMARY_BUS);",
+                               "writel(0, regs->bridge + PCI_PRIMARY_BUS);",
+                               "writel(shiba_cfg_idle[i], addr);",
+                               "writel(shiba_cfg_live[i], addr);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
            for line in trial.splitlines() if "writel" in line)
 
@@ -129,7 +135,10 @@ static u32 dbi_word[(0xb48 - 0x34) / 4], eq_word[2];
 static const unsigned port_order[] = {0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x34};
 static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
-static bool bridge_trial, train_mapping;
+static bool bridge_trial, train_mapping, id_mapping;
+static struct resource cfg_res = {0x60ffe000, 0x2000};
+static u32 cfg_word;
+static unsigned cfg_resource_fault;
 static u32 bridge_page[0xb48 / 4], outbound_page[0x408 / 4];
 static enum { B_OK, B_IO, B_DRIFT, B_TYPE } bridge_fault;
 static unsigned bridge_reads;
@@ -451,6 +460,10 @@ static struct resource *platform_get_resource_byname(struct platform_device *p, 
                                                       const char *name)
 {
     assert(p == &host && type == IORESOURCE_MEM);
+    if (!strcmp(name, "config")) {
+        assert(id_mapping);
+        return cfg_resource_fault == 1 ? NULL : &cfg_res;
+    }
     if (!strcmp(name, "dbi")) {
         assert(dbi_trial || cal_eq_trial);
         return fault == NO_DBI ? NULL : &dbi_res;
@@ -483,6 +496,9 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
     } else if (dbi_trial || (cal_eq_trial && claims == 5)) {
         assert(claims == (cal_eq_trial ? 5U : 2U) && base == 0x13400000 && len == 0x381000);
         if (fault == CLAIM_DBI) return 0;
+    } else if (claims == 6) {
+        assert(id_mapping && base == 0x60ffe000 && len == 0x2000);
+        if (cfg_resource_fault == 2) return 0;
     } else if (claims == 4) {
         assert(cal_trial && base == 0x13140000 && len == 0x5000);
         if (fault == CLAIM_PCS) return 0;
@@ -498,14 +514,14 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
 static void release_mem_region(unsigned base, unsigned len)
 {
     assert(low && !mapped && claims);
-    struct resource *r = claims == 6 ? &dbi_res : claims == 5 ? &pcs_res : claims == 4 ? &ctrl :
+    struct resource *r = claims == 7 ? &cfg_res : claims == 6 ? &dbi_res : claims == 5 ? &pcs_res : claims == 4 ? &ctrl :
                          claims == 3 ? (dbi_trial ? &dbi_res : &phy) : claims == 2 ? &dbg : &soc;
     assert(base == r->start && len == r->len);
     claims--;
 }
 static unsigned regions(void)
 {
-    return 2U + uses_phy + reset_trial + cal_trial + dbi_trial + cal_eq_trial;
+    return 2U + uses_phy + reset_trial + cal_trial + dbi_trial + cal_eq_trial + id_mapping;
 }
 static unsigned windows(void)
 {
@@ -571,9 +587,16 @@ static void *ioremap(unsigned base, unsigned len)
     mapped++;
     return status;
 }
+static void *pci_remap_cfgspace(unsigned base, unsigned len)
+{
+    assert(id_mapping && base == 0x60ffe000 && len == 4 && claims == 7 && mapped == 7 && !sets);
+    if (cfg_resource_fault == 3) return NULL;
+    mapped++;
+    return &cfg_word;
+}
 static void iounmap(void *ptr)
 {
-    void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word};
+    void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word, &cfg_word};
     if (bridge_trial || train_mapping) {
         stack[5] = bridge_page;
         stack[6] = outbound_page;
@@ -2933,6 +2956,10 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3253,6 +3280,34 @@ parked = [line.replace("stop=2 parked=00", "stop=100 parked=05") if i == 3 else
           line.replace("02c8=00", "02c8=05") if 11 <= i <= 16 else line
           for i, line in enumerate(train_reports["train"][0])]
 train_reports["train"].append(parked)
+route_reports = []
+for original in train_reports["train"]:
+    link = "Route link=10130000 buses=00000000 samples=2 wait_ms=100"
+    atu = "Route ATU0 ctrl=00000000/00000000 base=60000000/00000000 limit=60001fff target=01000000/00000000"
+    routed = [*original[:4], link, atu, *original[4:-2], original[-2].replace("train", "route"), perst]
+    route_reports.append(routed)
+    valid += (routed,)
+    for i, old, new in ((4, "1013", "1014"), (4, "1013", "1023"), (4, "1013", "1813"),
+                        (4, "buses=00", "buses=01"), (4, "100", "10"), (4, "samples=2", "samples=1"),
+                        (5, "60000000", "ffffffff"), (5, "/00000000 base", "/80000000 base"),
+                        (-2, "route", "train")):
+        bad = routed.copy()
+        bad[i] = bad[i].replace(old, new)
+        assert bad != routed
+        invalid += (bad,)
+id_reports = []
+for routed in route_reports:
+    link = "Route link=30110000 buses=00000000 samples=2 wait_ms=100"
+    atu = "Route ATU0 ctrl=00000000/00000000 base=00000000/00000000 limit=00000fff target=00000000/00000000"
+    device = "CFG0 01:00.0 id=444414e4 reads=1 restored=1"
+    found = [*routed[:4], link, atu, device, *routed[6:-2], routed[-2].replace("route", "id"), perst]
+    id_reports.append(found)
+    valid += (found,)
+    for old, new in (("01:00", "02:00"), ("reads=1", "reads=2"), ("restored=1", "restored=0"),
+                     ("444414e4", "ffff0001"), ("444414e4", "ffffffff"), ("444414e4", "88880000")):
+        invalid += ([*found[:6], device.replace(old, new), *found[7:]],)
+    invalid += ([*found[:4], routed[4], *found[5:]], [*found[:5], routed[5], *found[6:]],
+                [*found[:6], device, *found[6:]], [*found[:-2], routed[-2], perst])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3475,7 +3530,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
-                    "link-state": state_reports, "bridge": bridge_reports, **train_reports}
+                    "link-state": state_reports, "bridge": bridge_reports, "route": route_reports, "id": id_reports, **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

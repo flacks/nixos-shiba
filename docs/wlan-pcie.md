@@ -4,6 +4,8 @@ The working GrapheneOS A boot on the development Pixel 8 enumerated
 `0001:01:00.0` as Broadcom `14e4:4444`, class `028000`. The Broadcom
 driver reported chip `0x4398`, revision 3. Use the PCI identity to test
 enumeration. Linux may assign a different domain or bus number.
+The [NixOS ID test](#pixel-8-endpoint-id-result) matched the PCI
+identity with a single temporary configuration transaction.
 
 ## Channel 1 on the inherited device tree
 
@@ -3033,9 +3035,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twelve write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and fourteen write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 40 controls
+and config checker take `--wlan-release-test`. All 42 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3046,8 +3048,10 @@ The [Q-channel test](#q-channel-selection) adds the fourth.
 The [master NAK test](#master-nak) adds the fifth.
 The [link state test](#link-state-across-reset) samples two
 status fields alongside those five words.
-Only the [training test](#first-training-attempt) enables the
-link state machine, once per temporary boot.
+The [training test](#first-training-attempt),
+[route test](#local-link-and-configuration-window) and
+[ID test](#one-endpoint-id-read) each enable the link state machine
+once per temporary boot.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset) and
@@ -4053,8 +4057,8 @@ It also rejects Pre-Detect.Quiet after a training timeout.
 
 With the command word clear and all three sampled outbound controls
 disabled, the Pixel reached [L0][zuma-l0] on the second poll.
-The endpoint was neither enumerated nor configured. The negotiated
-speed, lane width and PCI ID remain unknown.
+The endpoint was neither enumerated nor configured. The later
+[route test](#pixel-8-route-result) measured speed and lane width.
 
 On the first run the driver asserted PERST and read training
 disabled on all 100 stop checks. It never saw two consecutive
@@ -4092,6 +4096,126 @@ UFS stayed active and a 1 MiB USB transfer passed. The regular
 USB reboot cleared the retained bit. Both reads of PMU `0x3ec8`
 returned `0xc0`. All 36 boot ranges and slot flags were unchanged.
 
+### Local link and configuration window
+
+The stock driver [waits for speed negotiation][zuma-speed] before
+it reads [Link Control and Status][zuma-link-stat] at local DBI
+offset `0x80`. Reaching L0 alone does not establish the final speed.
+The [vendor and device ID read][zuma-vendor] uses bus 1, device 0,
+function 0. The driver [asserts transfer pending][zuma-other-read],
+programs [outbound region 0][zuma-cfg0] and reads the configuration
+aperture. The [bus encoding][zuma-bdf] makes the target `0x01000000`.
+Regions 1 and 2 serve memory transactions and are separate.
+
+The route action uses the [training preflight](#first-training-attempt)
+and shares its one attempt per boot. After L0 it waits 100–101 ms
+and checks the **local** side twice. It leaves the bus numbers
+and all translation registers untouched. It never maps the
+configuration aperture.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-route'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect route < tools/shiba-wlan-pcie.sh
+```
+
+Before and after each pass the driver requires D0, L0, transfer
+pending set, a clear command word, no bus assignment and all
+three outbound regions disabled. The two reads of link status
+must agree on Gen1–3, one lane and training complete. Both reads
+of the [seven region 0 words][zuma-atu0-fields] must match. The
+report lists base and target as low/high. The same stop checks
+apply on exit. Return to the regular USB image to clear PMU bit 10.
+
+### Pixel 8 route result
+
+Both local reads of `0x80` returned `0x30110000` after L0. The
+upper half reports Gen1 ×1, training complete and data link active.
+The earlier Gen3 ×1 result describes what the port advertises.
+The test did not request a speed change. Both reads of the
+primary, secondary and subordinate bus numbers returned zero.
+
+| Region 0 fields | Values in both passes |
+| --- | --- |
+| Control 1 and control 2 | `00000000`, `00000000` |
+| Lower and upper base | `00000000`, `00000000` |
+| Limit | `00000fff` |
+| Lower and upper target | `00000000`, `00000000` |
+
+All 100 stop samples and all 12 rollback reads showed D0 and
+Pre-Detect.Quiet. PERST was high in 8 of 182 independent samples.
+All 26 records matched UART. Eight subsequent clock and controller
+checks matched the isolated baseline. The host model covered 79
+boots, including faults at each of 60 local reads.
+
+### One endpoint ID read
+
+Use the [release preflight](#one-endpoint-reset-release) on a fresh
+temporary boot. Keep the regular USB image ready. A failed PCIe
+transaction could hang the phone. The polling deadline for training
+cannot bound a single CPU access to the configuration aperture.
+
+The ID test reserves the `0x2000`-byte configuration resource before
+powering the PHY and requests a PCI configuration mapping for the
+first 32-bit word. It repeats the route test. It requires the
+[measured state](#pixel-8-route-result), including link word
+`0x30110000`, zero bus numbers, region 0 limit `0xfff` and all
+other region 0 words zero.
+
+| Local register | Temporary value | Purpose |
+| --- | --- | --- |
+| DBI `018` | `00010100` | Secondary and subordinate bus 1 |
+| DBI `300008` | `60ffe000` | First page of the aperture |
+| DBI `300010` | `60ffefff` | Inclusive limit for one function |
+| DBI `300014` | `01000000` | Bus 1, device 0, function 0 |
+| DBI `300000` | `00000004` | Type 0 configuration request |
+| DBI `300004` | `80000000` | Enable outbound region 0 |
+
+This narrows the [stock configuration window][zuma-cfg0] to 4 KiB.
+Both upper address words stay zero. The driver verifies every write
+and checks the whole route before enabling it, before the read and
+again after the read. It reads offset zero once. It leaves memory
+decoding and bus mastering off and never writes endpoint registers.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-id'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect id < tools/shiba-wlan-pcie.sh
+```
+
+Rollback covers even a write with failed readback. It disables the
+window first, checks that it is disabled before changing each field
+and restores the bus numbers last. An uncertain disable blocks
+retargeting. Only complete restoration and a verified stop can yield
+a successful report. Reboot to the regular USB image after the test.
+
+The host model runs 274 simulated boots. It checks dropped writes
+at all six setup and six rollback steps, 225 local read failures,
+20 power check failures, absent or busy resources, mapping failure,
+an unexpected initial state and unavailable ID responses.
+
+### Pixel 8 endpoint ID result
+
+The temporary NixOS kernel reached L0 on poll two and reported
+the same Gen1 ×1 link and idle region as the route test. A single
+32-bit read returned `0x444414e4`. The low half is Broadcom vendor
+`14e4` and the high half is device `4444`, matching GrapheneOS.
+
+```text
+CFG0 01:00.0 id=444414e4 reads=1 restored=1
+```
+
+The driver verified the restored bus and window before asserting
+PERST. All 100 stop samples and 12 rollback reads matched D0 and
+Pre-Detect.Quiet. UART matched the 27 kernel records. The pin
+capture showed PERST high in 8 of 182 samples. Eight subsequent
+checks of controller setup and clocks matched the isolated baseline.
+UFS stayed active and a 1 MiB USB transfer passed.
+
+The device address was selected explicitly. Linux did not register
+a host bridge or enumerate the device. The class, chip revision and
+firmware requirements still come from the Android reference.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -4119,10 +4243,11 @@ returned `0xc0`. All 36 boot ranges and slot flags were unchanged.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Review the stock [region 0 configuration access][zuma-cfg0]
-   before attempting one read of the endpoint vendor and device ID.
-   Model the bus numbers, translation window and rollback first.
-   Keep memory decoding and bus mastering disabled. Verify interrupt
+2. Check the endpoint class, revision, command and header type with
+   a fixed list of read-only configuration accesses. Verify that
+   command bits for memory decoding and bus mastering remain clear.
+   Review host bridge registration and BAR sizing separately because
+   a generic scan can write configuration space. Verify interrupt
    routing and HSI2 DMA constraints independently.
    The reset-first shutdown above covers an unconfigured endpoint.
    The stock [power-off path][zuma-link-off] calls a
@@ -4142,6 +4267,12 @@ returned `0xc0`. All 36 boot ranges and slot flags were unchanged.
 [zuma-atu]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#300
 [zuma-atu-enable]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#202
 [zuma-cfg0]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1649
+[zuma-speed]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3741
+[zuma-link-stat]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#127
+[zuma-vendor]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4204
+[zuma-other-read]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1810
+[zuma-bdf]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#212
+[zuma-atu0-fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#299
 [zuma-iocc-flag]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2108
 [zuma-iocc]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1974
 [zuma-sysmmu]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2202

@@ -55,6 +55,12 @@ after unlocking the reviewed GrapheneOS build for USB debugging.
 Review the [slot status and update notes](docs/handheld.md#slot-ownership)
 before changing images.
 
+NixOS [read the Wi-Fi PCI ID](docs/wlan-pcie.md#pixel-8-endpoint-id-result)
+`14e4:4444` at `01:00.0`, matching GrapheneOS. The temporary test
+negotiated Gen1 ×1, read one configuration word and restored the
+bus numbers and outbound window. PCI enumeration, driver binding
+and Wi-Fi networking are still pending.
+
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
 local reset controls. Three [PHY power controls](docs/wlan-pcie.md#channel-1-phy-power-controls)
@@ -184,8 +190,7 @@ The [Wi-Fi PCIe link](docs/wlan-pcie.md#pixel-8-training-result)
 reached L0 on three USB boots. The third run verified shutdown and
 restored the controller settings and clocks before reboot. The
 retained PMU request still needs a restart to clear. The regular
-development image keeps isolation read-only. PCI enumeration and
-Wi-Fi remain offline.
+development image keeps isolation read-only.
 
 ## How it fits together
 

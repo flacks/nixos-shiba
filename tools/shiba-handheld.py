@@ -235,12 +235,14 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("qch_set", "qch"), ("mnak_set", "mnak"),
                           ("root_port_set", "root-port"), ("port_cal_set", "port-cal"),
                           ("port_timing_set", "port-timing"), ("link_state_set", "link-state"),
-                          ("bridge_set", "bridge"), ("train_set", "train")):
+                          ("bridge_set", "bridge"), ("train_set", "train"),
+                          ("route_set", "route"), ("id_set", "id")):
         required = {"release": wlan_release_test, "mode": wlan_release_test,
                     "linkdown": wlan_release_test, "pending": wlan_release_test, "qch": wlan_release_test,
                     "mnak": wlan_release_test, "root-port": wlan_release_test,
                     "port-cal": wlan_release_test, "port-timing": wlan_release_test,
                     "link-state": wlan_release_test, "bridge": wlan_release_test, "train": wlan_release_test,
+                    "route": wlan_release_test, "id": wlan_release_test,
                     "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or
@@ -440,8 +442,8 @@ if __name__ == "__main__":
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--wlan-release-test", action="store_true",
-                         help="USB-only PERST, L1 mode, link-down reset, transfer pending, Q-channel or "
-                              "master NAK test without link training")
+                         help="USB-only single Wi-Fi test, including optional link training "
+                              "or a single endpoint ID read")
     profile.add_argument("--wlan-retain-test", action="store_true",
                          help="USB-only PHY test with a one-shot channel 1 PMU bit 10 request")
     profile.add_argument("--wlan-phy-test", action="store_true",

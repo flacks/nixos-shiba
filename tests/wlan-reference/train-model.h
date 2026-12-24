@@ -9,6 +9,8 @@ enum train_case {
     TRAIN_END
 };
 static enum train_case train_case;
+#ifdef HOST_ROUTE
+#else
 static unsigned train_cases(void)
 {
     switch (train_case) {
@@ -23,6 +25,8 @@ static unsigned train_cases(void)
     }
 }
 
+#endif
+
 static const unsigned setup_addr[] = {0x3bc, 0x3a0, 0x74, 0x3a8, 0x474};
 static u32 setup_word[] = {0, 0, 0, 0x577, 0};
 static unsigned setup_count, undo_count, bridge_count, idle_reads, start_count, stop_count;
@@ -30,6 +34,9 @@ static unsigned poll_count, stop_reads, stop_samples, train_guards, last_pin;
 static unsigned restore_samples;
 static u64 now_ns;
 static bool enabled, train_checked, restoring;
+#ifdef HOST_ROUTE
+#include "route-model.h"
+#endif
 static u64 ktime_get_ns(void) { return now_ns; }
 
 static int train_reset(int high)
@@ -55,6 +62,18 @@ static int train_guard(u32 word)
     last_pin = pin_step;
     if (start_count && !stop_count) {
         if (reset_high) {
+#ifdef HOST_ROUTE
+            if (route_waits) {
+#ifdef HOST_ID
+                if (route_reads == 60) {
+                    id_guards++;
+                    return id_case == ID_PMU && position == id_guards ? -EIO : 0;
+                }
+#endif
+                route_guards++;
+                if (route_case == ROUTE_PMU && position == route_guards) return -EIO;
+            }
+#endif
             train_guards++;
             if (train_case == TRAIN_PMU && position == train_guards) return -EIO;
         } else if (train_case == TRAIN_STOP_PMU) return -EIO;
@@ -63,6 +82,16 @@ static int train_guard(u32 word)
 }
 static void train_delay(unsigned min, unsigned max)
 {
+#ifdef HOST_ROUTE
+    if (min == 100000) {
+        assert(max == 101000 && enabled && reset_high && poll_count == 6 && !route_waits++);
+        return;
+    }
+    if (route_waits && enabled) {
+        assert(min == 10 && max == 20 && !route_gaps++ && route_reads == 30);
+        return;
+    }
+#endif
     if (min == 15000) {
         assert(reset_high && !waits++ && max == 17000 && !setup_count);
     } else {
@@ -72,6 +101,12 @@ static void train_delay(unsigned min, unsigned max)
 }
 static void train_write(u32 v, void *p)
 {
+#ifdef HOST_ID
+    if (enabled && reset_high && route_reads == 60) {
+        id_write(v, p);
+        return;
+    }
+#endif
     static const u32 target[] = {0x11, 2, 1, 0, 1};
     if (p == apb + 0x54) {
         assert(setup_count == 5 && !undo_count && waits == 1 && bridge_count == 28);
@@ -101,6 +136,14 @@ static void train_write(u32 v, void *p)
 
 static u32 train_read(void *p)
 {
+#ifdef HOST_ROUTE
+#ifdef HOST_ID
+    if (enabled && reset_high && route_reads == 60)
+        return id_read(p);
+#endif
+    if (enabled && reset_high && route_waits)
+        return route_read(p);
+#endif
     static const unsigned dbi[] = {4, 0xc, 0x18, 0x3c, 0x300004, 0x300204, 0x300404};
     static const u32 values[] = {0x100000, 0x10000, 0, 0x1ff, 0, 0, 0};
     static const u32 changed[] = {0x100004, 0, 0x10100, 0x4001ff, BIT(31), BIT(31), BIT(31)};
@@ -172,11 +215,24 @@ static void train_result(int ret, bool uncertain)
 {
     assert(!train_checked && !reset_high && lowered == raised);
     train_checked = true;
+#ifdef HOST_ID
+    id_result(ret, uncertain);
+    return;
+#endif
     bool refused = train_case == TRAIN_BUS || train_case == TRAIN_DBI || train_case == TRAIN_STATE;
     bool blocked = train_case >= TRAIN_STOP_PMU;
     assert(uncertain == blocked && start_count == !refused);
     assert(stop_count == (!refused && train_case != TRAIN_STOP_PMU));
+#ifdef HOST_ROUTE
+    assert((ret == 0) == (route_case < ROUTE_BAD_READ));
+    assert(start_count == 1 && stop_count == 1 && route_waits == 1);
+    if (route_case == ROUTE_BAD_READ) assert(position == route_reads);
+    if (route_case == ROUTE_DRIFT) assert(41 + position == route_reads);
+    if (route_case == ROUTE_PMU) assert(route_guards == position);
+    if (route_case == ROUTE_SPEED) assert(route_reads == 12);
+#else
     assert((ret == 0) == (train_case < TRAIN_DBI));
+#endif
     if (refused) {
         assert(ret == -EBUSY);
         assert(raised == (position > (train_case == TRAIN_STATE ? 2U : 14U)));
@@ -204,6 +260,28 @@ static void train_cleanup(int ret)
         assert(!strcmp(hold_order, "LXGgxl") && down_writes == 10 && restore_writes == 1);
         assert(!level && gate == 0x10140 && source == 7 && input == 4);
     }
+#ifdef HOST_ID
+    if (id_case != ID_OK) {
+        assert(ret < 0 && !successes && errors && !reports);
+        return;
+    }
+    assert(!ret && successes == 1 && !errors && reports == 24);
+    assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 reads=1 restored=1\n"));
+    assert(strstr(info[23], "isolation=000004c0"));
+#elif defined(HOST_ROUTE)
+    if (route_case >= ROUTE_BAD_READ) {
+        assert(ret < 0 && !successes && errors && !reports);
+        return;
+    }
+    assert(!ret && successes == 1 && !errors && reports == 23);
+    assert(route_reads == 60 && route_guards == 4 && route_gaps == 1);
+    unsigned speed = route_case == ROUTE_GEN1 ? 1 : route_case == ROUTE_GEN2 ? 2 : 3;
+    char expected[128];
+    snprintf(expected, sizeof(expected), "Route link=101%u0000 buses=00000000 samples=2 wait_ms=100\n", speed);
+    assert(!strcmp(info[3], expected));
+    assert(!strcmp(info[4], "Route ATU0 ctrl=00000000/00000000 base=60000000/00000000 limit=60001fff target=01000000/00000000\n"));
+    assert(strstr(info[22], "isolation=000004c0"));
+#else
     if (train_case >= TRAIN_DBI) {
         assert(ret < 0 && !successes && errors && !reports);
         if (train_case >= TRAIN_STOP_BUSY && train_case <= TRAIN_STOP_FLAP) {
@@ -231,4 +309,5 @@ static void train_cleanup(int ret)
     for (unsigned i = 3; i <= 15; i++)
         assert(strstr(info[i], train_case == TRAIN_PRE && i >= 10 ? "02c8=05\n" : "02c8=00\n"));
     assert(strstr(info[20], "isolation=000004c0"));
+#endif
 }

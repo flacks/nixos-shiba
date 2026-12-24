@@ -11,7 +11,13 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_TRAIN
+#ifdef HOST_ID
+#define TEST_ACTION SHIBA_WLAN_ID
+#elif defined(HOST_ROUTE)
+#define TEST_ACTION SHIBA_WLAN_ROUTE
+#else
 #define TEST_ACTION SHIBA_WLAN_TRAIN
+#endif
 #define HIGH_CHECKS 20
 #elif defined(HOST_MNAK)
 #ifdef HOST_LINK_STATE
@@ -408,6 +414,7 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
      * A high PERST check samples direction and level separately. */
 #ifdef HOST_TRAIN
     assert(regs->train_test && regs->state_test && regs->mnak_test);
+    assert(regs->route_test == (TEST_ACTION == SHIBA_WLAN_ROUTE || TEST_ACTION == SHIBA_WLAN_ID));
     train_result(ret, regs->uncertain);
 #else
     if (scenario == CLEAN_SET)
@@ -515,6 +522,13 @@ static void run(void)
     if (scenario == ISOLATE_RETRY) cleanup = ISOLATION_RETRY;
     if (scenario == ISOLATE_STUCK) cleanup = ISOLATION_STUCK;
     assert(shiba_wlan_trigger(TEST_ACTION, 0) == -EINVAL && !calls);
+#ifdef HOST_ID
+    if (id_case == ID_RESOURCE) {
+        cfg_resource_fault = position;
+        if (position == 4) cfg_res.start += 0x1000;
+        if (position == 5) cfg_res.len /= 2;
+    }
+#endif
     int ret = shiba_wlan_trigger(TEST_ACTION, 1);
     assert(shiba_wlan_trigger(SHIBA_WLAN_ROOT_PORT, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PORT_CAL, 1) == -EALREADY);
@@ -523,6 +537,8 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_MNAK, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINK_STATE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_TRAIN, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_ROUTE, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_ID, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, 1) == -EALREADY);
@@ -533,6 +549,12 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_POWERED_SEQUENCE, 1) == -EALREADY);
     assert(calls == 1 && !mapped && !claims && !low && !en.taken && !rst.taken && !clkreq.taken);
 #ifdef HOST_TRAIN
+#ifdef HOST_ID
+    if (id_case == ID_RESOURCE) {
+        assert(ret < 0 && !sets && !id_transactions && !id_writes && !requests && !successes);
+        return;
+    }
+#endif
     train_cleanup(ret);
     return;
 #endif
@@ -671,8 +693,17 @@ int main(void)
     unsigned count = 0;
 #ifdef HOST_TRAIN
     train_mapping = true;
+#ifdef HOST_ID
+    id_mapping = true;
+    for (id_case = ID_OK; id_case < ID_END; id_case++) {
+        unsigned limit = id_cases();
+#elif defined(HOST_ROUTE)
+    for (route_case = ROUTE_OK; route_case < ROUTE_END; route_case++) {
+        unsigned limit = route_cases();
+#else
     for (train_case = TRAIN_L0; train_case < TRAIN_END; train_case++) {
         unsigned limit = train_cases();
+#endif
 #else
     for (scenario = CLEAN_SET; scenario < SCENARIO_END; scenario++) {
         unsigned limit = 1;
@@ -724,7 +755,9 @@ int main(void)
             int status;
             assert(waitpid(child, &status, 0) == child);
             if (!WIFEXITED(status) || WEXITSTATUS(status)) {
-#ifdef HOST_TRAIN
+#ifdef HOST_ID
+                fprintf(stderr, "ID case %d position %u failed\n", id_case, position);
+#elif defined(HOST_TRAIN)
                 fprintf(stderr, "Training case %d position %u failed\n", train_case, position);
 #else
                 fprintf(stderr, "Bit 10 scenario %d position %u failed\n", scenario, position);
@@ -737,6 +770,11 @@ int main(void)
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_TRAIN
     name = "training";
+#ifdef HOST_ID
+    name = "endpoint ID";
+#elif defined(HOST_ROUTE)
+    name = "route";
+#endif
 #endif
 #ifdef HOST_MODE
     /* A stale exit mode must stop the unpowered probe before mapping DBI. */
