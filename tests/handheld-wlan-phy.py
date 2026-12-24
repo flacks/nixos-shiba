@@ -38,6 +38,7 @@ assert 'debugfs_create_file("shiba-wlan-powered-sequence", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-retain", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-release", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-mode", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-linkdown", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -56,6 +57,8 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                           ", regs->phy + SHIBA_PHY_INPUT);", ", regs->elbi + SHIBA_SOFT_RESET);"))
            or line.strip() in ("writel(SHIBA_GEN3_TARGET, regs->dbi_eq);", "writel(SHIBA_GEN3_IDLE, regs->dbi_eq);",
                                "writel(SHIBA_MODE_TARGET, regs->elbi + SHIBA_EXIT_MODE);",
+                               "writel(SHIBA_LINKDOWN_MANUAL, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);",
+                               "writel(0, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
            for line in trial.splitlines() if "writel" in line)
 
@@ -78,12 +81,12 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[12][192];
+static char info[14][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
-static char messages[12][192];
+static char messages[16][192];
 #define pr_err(...) do { \
     assert(errors < ARRAY_SIZE(messages)); \
     snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
@@ -2478,7 +2481,8 @@ with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / f"{name}.h").write_text(text)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
     for flags in ([], ["-DHOST_RELEASE"], ["-DHOST_RELEASE", "-DHOST_MODE"],
-                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY"]):
+                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY"],
+                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN"]):
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
@@ -2672,6 +2676,27 @@ for changed, low in ((1, 1), (1, 0), (0x11, 0x11), (0x11, 0)):
         for word in re.finditer(r"=([0-9a-f]{8}) ", line):
             bad = line[:word.start(1)] + "00000010" + line[word.end(1):]
             invalid += ([*mode[:i], bad, *mode[i+1:]],)
+selectors = []
+for reset_mode, reset_sel in ((1, 2), (1, 0), (0, 0)):
+    phases = (("before", 0, 0), ("high", 0, 0), ("changed", 1, 0), ("selected", 1, 2),
+              ("reset", reset_mode, reset_sel), ("low", reset_mode, 0), ("restored", 0, 0))
+    words = [f"ELBI {label} 03bc={m:08x} 03a0={s:08x} 0074=00000000 03a8=00000577 0474=00000000 samples=2"
+             for label, m, s in phases]
+    selector = [isolated, active, pulse.replace("checks=10", "checks=18"), *words,
+                *retained[2:-2], retained[-2].replace("retain", "linkdown"), perst]
+    selectors.append(selector)
+    valid += (selector,)
+    invalid += ([*selector[:2], modes[0][2], *selector[3:]], [*selector[:-2], modes[0][-2], perst],
+                [*selector[:3], *reversed(words), *selector[10:]])
+    for i, line in enumerate(words, 3):
+        for field, value in (("03bc", 0x11), ("03a0", 1), ("0074", 1), ("03a8", 0), ("0474", 1)):
+            bad = re.sub(rf"{field}=[0-9a-f]{{8}}", f"{field}={value:08x}", line)
+            invalid += ([*selector[:i], bad, *selector[i+1:]],)
+        invalid += ([*selector[:i], line.replace("samples=2", "samples=1"), *selector[i+1:]],)
+    for i, field, value in ((6, "03a0", 0), (7, "03bc", 1-reset_mode), (8, "03a0", 2),
+                            (8, "03bc", 1-reset_mode), (9, "03bc", 1)):
+        bad = re.sub(rf"{field}=[0-9a-f]{{8}}", f"{field}={value:08x}", selector[i])
+        invalid += ([*selector[:i], bad, *selector[i+1:]],)
 for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
                    ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
@@ -2805,7 +2830,7 @@ for lines in valid + invalid:
         assert proc.returncode != 0 and not proc.stdout
 powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
-                   "retain": [retained], "release": [released], "mode": modes}
+                   "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors}
 for kind, reports in powered_reports.items():
     for lines in reports:
         for expected in powered_reports:

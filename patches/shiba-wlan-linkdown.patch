@@ -1,0 +1,256 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 4a971981b11c287e830fbc484810b1510cf73fec..5e7ad1610405f96f8fb0ea07512ab28a798d6b09 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -111,7 +111,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  An independent one-shot action also tests hardware L1 exit and
+ 	  master NAK control at ELBI 0x3bc. It checks the original mode,
+ 	  writes 0x11 and checks restoration after reasserting reset.
+-	  Both actions share the same attempt.
++	  A third action also selects manual link-down reset at 0x3a0
++	  and verifies its restoration under PERST before clearing L1
++	  mode. All actions share the same attempt.
+ 	  Use only on a temporary USB boot with a verified return image.
+ 	  Restart after any attempt, including an error.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index b9d796c2b381e2853870295388b30b256f7506d8..913f075ed837670a227150a48656b5ebfadb0271 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -158,6 +158,7 @@ static const struct file_operations shiba_wlan_retain_fops;
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ static const struct file_operations shiba_wlan_release_fops;
+ static const struct file_operations shiba_wlan_mode_fops;
++static const struct file_operations shiba_wlan_linkdown_fops;
+ #endif
+ #endif
+ 
+@@ -247,6 +248,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_release_fops);
+ 		debugfs_create_file("shiba-wlan-mode", 0200, NULL, NULL,
+ 				    &shiba_wlan_mode_fops);
++		debugfs_create_file("shiba-wlan-linkdown", 0200, NULL, NULL,
++				    &shiba_wlan_linkdown_fops);
+ #endif
+ #endif
+ 	}
+@@ -543,6 +546,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_RETAIN,
+ 	SHIBA_WLAN_RELEASE,
+ 	SHIBA_WLAN_MODE,
++	SHIBA_WLAN_LINKDOWN,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -550,7 +554,7 @@ enum shiba_wlan_action {
+ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ {
+ 	return action == SHIBA_WLAN_RETAIN || action == SHIBA_WLAN_RELEASE ||
+-	       action == SHIBA_WLAN_MODE;
++	       action == SHIBA_WLAN_MODE || action == SHIBA_WLAN_LINKDOWN;
+ }
+ 
+ /* Measured with a bit-0-only RMW on Shiba. Never write bits 7:6. */
+@@ -598,6 +602,7 @@ struct shiba_phy_io {
+ 	bool retain_test;
+ 	bool release_test;
+ 	bool mode_test;
++	bool linkdown_test;
+ 	bool uncertain;
+ 	u32 retained;
+ };
+@@ -627,10 +632,16 @@ struct shiba_phy_pll_trace {
+ 	u32 link_high[ARRAY_SIZE(shiba_release_offsets)];
+ 	u32 link_low[ARRAY_SIZE(shiba_release_offsets)];
+ 	u32 link_changed[ARRAY_SIZE(shiba_release_offsets)];
++	u32 link_selected[ARRAY_SIZE(shiba_release_offsets)];
++	u32 link_reset[ARRAY_SIZE(shiba_release_offsets)];
+ 	u32 link_restored[ARRAY_SIZE(shiba_release_offsets)];
+ 	bool mode_attempted;
+ 	bool mode_clear;
++	bool linkdown_attempted;
++	bool linkdown_clear;
+ 	int changed_status;
++	int selected_status;
++	int reset_status;
+ 	int low_status;
+ 	int restored_status;
+ #endif
+@@ -1686,13 +1697,19 @@ static void shiba_release_report(const char *phase, const u32 *words)
+ /* Zuma channel 1. Request hardware L1 exit and master NAK control. */
+ #define SHIBA_MODE_EXIT		BIT(0)
+ #define SHIBA_MODE_TARGET	(SHIBA_MODE_EXIT | BIT(4))
++#define SHIBA_LINKDOWN_MANUAL	BIT(1)
+ 
+-static bool shiba_mode_matches(const u32 *words, u32 mode)
++static bool shiba_setup_matches(const u32 *words, u32 mode, u32 linkdown)
+ {
+-	return words[0] == mode && !words[1] && !words[2] &&
++	return words[0] == mode && words[1] == linkdown && !words[2] &&
+ 	       words[3] == 0x577 && !words[4];
+ }
+ 
++static bool shiba_mode_matches(const u32 *words, u32 mode)
++{
++	return shiba_setup_matches(words, mode, 0);
++}
++
+ /* Report only fully guarded pairs. Never read hardware on this error path. */
+ static void shiba_mode_failure(const char *phase, int status, const u32 *words)
+ {
+@@ -1705,12 +1722,37 @@ static void shiba_mode_failure(const char *phase, int status, const u32 *words)
+ 		       phase, words[0], words[1], words[2], words[3], words[4]);
+ }
+ 
++/* PERST is confirmed low. Undo the selector before touching L1 mode. */
++static int shiba_linkdown_restore(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
++{
++	int ret;
++
++	ret = shiba_release_pair(regs, false, t->link_reset);
++	t->reset_status = ret;
++	if (ret)
++		return ret;
++	if (shiba_setup_matches(t->link_reset, SHIBA_MODE_EXIT, SHIBA_LINKDOWN_MANUAL)) {
++		t->linkdown_clear = true;
++		writel(0, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);
++	} else if (!shiba_mode_matches(t->link_reset, SHIBA_MODE_EXIT) &&
++		   !shiba_mode_matches(t->link_reset, 0)) {
++		return -EBUSY;
++	}
++	return 0;
++}
++
+ /* PERST is confirmed low. Only clear our own change on a known controller. */
+ static int shiba_mode_restore(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
+ {
+ 	u32 expected = SHIBA_MODE_TARGET;
+ 	int ret;
+ 
++	if (t->linkdown_attempted) {
++		ret = shiba_linkdown_restore(regs, t);
++		if (ret)
++			return ret;
++	}
++
+ 	/*
+ 	 * Shiba can read back only the exit bit after requesting both.
+ 	 * Clear that value only if a complete pair already showed it
+@@ -1723,6 +1765,8 @@ static int shiba_mode_restore(struct shiba_phy_io *regs, struct shiba_phy_pll_tr
+ 	t->low_status = ret;
+ 	if (ret)
+ 		return ret;
++	if (t->linkdown_attempted && !shiba_mode_matches(t->link_low, t->link_reset[0]))
++		return -EIO;
+ 	if (shiba_mode_matches(t->link_low, expected)) {
+ 		t->mode_clear = true;
+ 		writel(0, regs->elbi + SHIBA_EXIT_MODE);
+@@ -1737,6 +1781,24 @@ static int shiba_mode_restore(struct shiba_phy_io *regs, struct shiba_phy_pll_tr
+ 	return shiba_mode_matches(t->link_restored, 0) ? 0 : -EIO;
+ }
+ 
++static int shiba_linkdown_select(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
++{
++	int ret;
++
++	/* Only extend the L1 mode transition measured on channel 1. */
++	if (!shiba_mode_matches(t->link_changed, SHIBA_MODE_EXIT))
++		return -EBUSY;
++	t->linkdown_attempted = true;
++	t->reset_status = -ENODATA;
++	writel(SHIBA_LINKDOWN_MANUAL, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);
++	ret = shiba_release_pair(regs, true, t->link_selected);
++	t->selected_status = ret;
++	if (ret)
++		return ret;
++	return shiba_setup_matches(t->link_selected, SHIBA_MODE_EXIT,
++				   SHIBA_LINKDOWN_MANUAL) ? 0 : -EIO;
++}
++
+ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
+ {
+ 	int i, ret, low;
+@@ -1775,6 +1837,8 @@ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 			if (!ret && !shiba_mode_matches(t->link_changed, SHIBA_MODE_TARGET) &&
+ 			    !shiba_mode_matches(t->link_changed, SHIBA_MODE_EXIT))
+ 				ret = -EIO;
++			if (!ret && regs->linkdown_test)
++				ret = shiba_linkdown_select(regs, t);
+ 		}
+ 	}
+ 	for (i = 0; i < 2; i++) {
+@@ -1965,6 +2029,13 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 		if (trace.mode_attempted) {
+ 			pr_err("ELBI mode requested=11 clear_requested=%d\n", trace.mode_clear);
+ 			shiba_mode_failure("changed", trace.changed_status, trace.link_changed);
++			if (trace.linkdown_attempted) {
++				pr_err("ELBI linkdown requested=2 clear_requested=%d\n",
++				       trace.linkdown_clear);
++				shiba_mode_failure("selected", trace.selected_status,
++						   trace.link_selected);
++				shiba_mode_failure("reset", trace.reset_status, trace.link_reset);
++			}
+ 			shiba_mode_failure("low", trace.low_status, trace.link_low);
+ 			shiba_mode_failure("final", trace.restored_status, trace.link_restored);
+ 		}
+@@ -1986,11 +2057,15 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ 	if (!ret && trace.release_done) {
+ 		pr_info("PERST levels=0/1/1/0 ltssm=0 checks=%u delay_us=15000-17000\n",
+-			regs->mode_test ? 14U : 10U);
++			regs->linkdown_test ? 18U : regs->mode_test ? 14U : 10U);
+ 		shiba_release_report("before", trace.link_before);
+ 		shiba_release_report("high", trace.link_high);
+ 		if (regs->mode_test)
+ 			shiba_release_report("changed", trace.link_changed);
++		if (regs->linkdown_test) {
++			shiba_release_report("selected", trace.link_selected);
++			shiba_release_report("reset", trace.link_reset);
++		}
+ 		shiba_release_report("low", trace.link_low);
+ 		if (regs->mode_test)
+ 			shiba_release_report("restored", trace.link_restored);
+@@ -2105,12 +2180,13 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ #ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+ 		if (!clkreq)
+ 			return -EINVAL;
+-		if (request == SHIBA_WLAN_RELEASE || request == SHIBA_WLAN_MODE) {
++		if (request != SHIBA_WLAN_RETAIN) {
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ 			if (!shiba_cell(port->of_node, "perst-delay-us", 15000))
+ 				return -ENODEV;
+ 			regs.release_test = true;
+-			regs.mode_test = request == SHIBA_WLAN_MODE;
++			regs.linkdown_test = request == SHIBA_WLAN_LINKDOWN;
++			regs.mode_test = request == SHIBA_WLAN_MODE || regs.linkdown_test;
+ #else
+ 			return -EOPNOTSUPP;
+ #endif
+@@ -2393,6 +2469,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ 	case SHIBA_WLAN_RELEASE:
+ 	case SHIBA_WLAN_MODE:
++	case SHIBA_WLAN_LINKDOWN:
+ 		return action;
+ #endif
+ 	default:
+@@ -2469,6 +2546,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 		ret = shiba_power_idle(port);
+ 	if (!ret && action != SHIBA_WLAN_OBSERVE)
+ 		pr_info("Powered %sCLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=%08x\n",
++			action == SHIBA_WLAN_LINKDOWN ? "linkdown " :
+ 			action == SHIBA_WLAN_MODE ? "mode " :
+ 			action == SHIBA_WLAN_RELEASE ? "release " :
+ 			action == SHIBA_WLAN_RETAIN ? "retain " :
+@@ -2867,5 +2945,11 @@ static int shiba_wlan_mode_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_MODE, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_mode_fops, NULL, shiba_wlan_mode_set, "%llu\n");
++
++static int shiba_wlan_linkdown_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_linkdown_fops, NULL, shiba_wlan_linkdown_set, "%llu\n");
+ #endif
+ #endif

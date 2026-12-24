@@ -23,12 +23,17 @@ pll = source[source.index("static int shiba_pll_stop"):source.index("static int 
 restore = source.index("static int shiba_eq_restore")
 cycle = source.index("static int shiba_eq_cycle", restore)
 observe = source.index("static int shiba_phy_observe", cycle)
-mode_restore = source.index("static int shiba_mode_restore", restore)
-mode_set = source.index("static int shiba_release_cycle", mode_restore)
-for fn, value in ((source[mode_restore:mode_set], "0"), (source[mode_set:cycle], "SHIBA_MODE_TARGET")):
+selector_restore = source.index("static int shiba_linkdown_restore", restore)
+mode_restore = source.index("static int shiba_mode_restore", selector_restore)
+selector_set = source.index("static int shiba_linkdown_select", mode_restore)
+mode_set = source.index("static int shiba_release_cycle", selector_set)
+for fn, value, reg in ((source[selector_restore:mode_restore], "0", "LINKDOWN_RST_CTRL_SEL"),
+                       (source[mode_restore:selector_set], "0", "EXIT_MODE"),
+                       (source[selector_set:mode_set], "SHIBA_LINKDOWN_MANUAL", "LINKDOWN_RST_CTRL_SEL"),
+                       (source[mode_set:cycle], "SHIBA_MODE_TARGET", "EXIT_MODE")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
-        f"writel({value}, regs->elbi + SHIBA_EXIT_MODE);"]
-for fn, value in ((source[restore:mode_restore], "IDLE"), (source[cycle:observe], "TARGET")):
+        f"writel({value}, regs->elbi + SHIBA_{reg});"]
+for fn, value in ((source[restore:selector_restore], "IDLE"), (source[cycle:observe], "TARGET")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
         f"writel(SHIBA_GEN3_{value}, regs->dbi_eq);"]
 assert "writel" not in helper + source.replace(pll, "").replace(source[restore:observe], "")
@@ -517,6 +522,7 @@ powered_sequence_setter = source[source.index("static int shiba_wlan_powered_seq
 retain_setter = source[source.index("static int shiba_wlan_retain_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_retain_fops")]
 release_setter = source[source.index("static int shiba_wlan_release_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_release_fops")]
 mode_setter = source[source.index("static int shiba_wlan_mode_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_mode_fops")]
+linkdown_setter = source[source.index("static int shiba_wlan_linkdown_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_linkdown_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -572,6 +578,7 @@ int main(void)
     assert(shiba_wlan_retain_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_release_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_mode_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_linkdown_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -616,6 +623,8 @@ int main(void)
         assert(shiba_wlan_release_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_MODE)
         assert(shiba_wlan_mode_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_LINKDOWN)
+        assert(shiba_wlan_linkdown_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_SEQUENCE)
         assert(shiba_wlan_powered_sequence_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
@@ -661,6 +670,7 @@ int main(void)
     assert(shiba_wlan_retain_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_release_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_mode_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_linkdown_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -696,6 +706,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_RETAIN"), ("-EIO", "SHIBA_WLAN_RETAIN"),
                              ("0", "SHIBA_WLAN_RELEASE"), ("-EIO", "SHIBA_WLAN_RELEASE"),
                              ("0", "SHIBA_WLAN_MODE"), ("-EIO", "SHIBA_WLAN_MODE"),
+                             ("0", "SHIBA_WLAN_LINKDOWN"), ("-EIO", "SHIBA_WLAN_LINKDOWN"),
                              ("0", "SHIBA_WLAN_POWERED_SEQUENCE"), ("-EIO", "SHIBA_WLAN_POWERED_SEQUENCE"),
                              ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
@@ -706,7 +717,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        l2_setter + exit_setter + gating_setter + cap_setter + eq_setter + cal_eq_setter +
                        eq_cycle_setter + hold_setter + sequence_setter + power_setter +
                        clkreq_setter + powered_setter + powered_reset_setter + powered_cal_setter +
-                       powered_sequence_setter + retain_setter + release_setter + mode_setter + trigger,
+                       powered_sequence_setter + retain_setter + release_setter + mode_setter + linkdown_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All thirty WLAN triggers share one request even after an error.")
+print("All 31 WLAN triggers share one request even after an error.")

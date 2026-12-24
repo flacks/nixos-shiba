@@ -3024,13 +3024,14 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and two write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and three write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 30 controls
+and config checker take `--wlan-release-test`. All 31 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
-also writes the first word.
+also writes the first word. The [selector test](#manual-link-down-reset-selection)
+writes the first two in order and restores them in reverse order.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -3329,6 +3330,87 @@ matched the original baseline.
 
 [wifi-exit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4233
 
+## Manual link-down reset selection
+
+The [stock driver][link] selects manual link-down reset by
+writing `0x2` to ELBI `0x03a0` immediately after the L1 mode
+request. The [stock trace](#stock-reset-and-shutdown-results)
+captured that write on all three starts. The selector test
+stops here, before transfer pending or link training.
+
+Use the [release preflight](#one-endpoint-reset-release) on a
+fresh temporary USB boot. Verify idle `linkdown_reset` and
+`exit_mode` are both zero. With the UART recorder and pin sampler
+running, request one cycle.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-linkdown'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect linkdown < tools/shiba-wlan-pcie.sh
+```
+
+The driver requires the [observed L1 readback](#pixel-8-l1-mode-readback)
+of `0x01` with PERST high and the selector still zero. It
+requests `0x2`, checks the result and asserts PERST again.
+The five words must agree across each pair of reads. The
+three remaining words must hold their original values.
+
+| L1 mode and selector under reset | Cleanup |
+| --- | --- |
+| `0x01`, `0x02` | Write zero to the selector and check for `0x01`, `0x00` |
+| `0x01`, `0x00` | Confirm the selector stayed clear |
+| `0x00`, `0x00` | Confirm both words stayed clear |
+
+Only after confirming the selector is zero and the mode unchanged
+can the driver clear a remaining `0x01` and verify both words are
+zero. If the selected pair failed while PERST was high, a guarded
+pair under reset can still authorize cleanup. The error remains
+visible. If cleanup cannot be confirmed, stop controller access.
+After any attempt, restart and verify that the retained PMU bit
+has cleared.
+
+The [host model](../tests/wlan-reference/linkdown-model.h)
+checks the actual driver in 463 simulated boots, including
+unstable pairs, missed writes, reset clearing one or both words,
+and errors at the power, pin and link training checks.
+
+### Pixel 8 link-down reset result
+
+The Pixel completed the selector test in one pulse. Each row
+below represents two matching reads of all five setup words.
+
+| Checkpoint | PERST | L1 mode `0x03bc` | Selector `0x03a0` |
+| --- | --- | --- | --- |
+| Before release | Low | `0` | `0` |
+| After delay | High | `0` | `0` |
+| After the L1 request | High | `1` | `0` |
+| After manual selection | High | `1` | `2` |
+| After asserting reset | Low | `1` | `2` |
+| After clearing the selector | Low | `1` | `0` |
+| After clearing L1 mode | Low | `0` | `0` |
+
+Asserting PERST left both values in place. Clearing the selector
+left L1 mode unchanged. Transfer pending, Q-channel selection and
+master NAK stayed at `0`, `0x577` and `0` respectively. All 18
+LTSSM enable reads were zero. The independent pin sampler saw
+PERST high once in 182 samples.
+
+UART matched all 17 driver records. The log checker rejected the
+earlier mode-only run, both failed mode trials, each single-record
+omission and seven altered fields. The driver restored Gen3,
+L1 exit, L2 gating and the clocks. After radio power-down PMU
+`0x3ec8` read `0x4c0`. All eight subsequent checks on that boot
+matched the idle clocks and controller settings. This verifies
+selector readback and restoration with link training disabled.
+Handling a link failure remains untested.
+
+The next boot used the same temporary image without a powered
+request. Eight idle checks matched the eight from the first boot
+byte for byte. The regular USB image then reported `0xc0` twice
+at PMU `0x3ec8` with all temporary controls absent. Across all
+three boots, automatic unlock and a 1 MiB USB echo passed. The
+encrypted header, 36 boot ranges and slot flags matched the baseline.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -3343,13 +3425,13 @@ matched the original baseline.
    still set after syscore shutdown and clear on return to NixOS.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
    target value at both checkpoints under reset. After
-   [L1 mode restoration](#pixel-8-l1-mode-restoration), the next
-   stock operation is manual link-down reset selection at ELBI
-   `0x03a0`. The [stock trace](#stock-reset-and-shutdown-results)
-   captured three writes of `0x2` there. Verify the selection and
-   restoration to zero under reset before undoing the mode change.
-   Keep link training disabled and defer the transfer-pending,
-   clock-gating and master NAK writes.
+   [manual link-down reset selection](#pixel-8-link-down-reset-result),
+   the next [stock operation][link] requests transfer pending at
+   ELBI `0x0074`. The driver writes `1` and later writes `0` on
+   [link recovery failure][pending-error] or [after outbound
+   setup][pending-clear]. Test the request with link training
+   disabled and verify its removal before undoing the selector
+   and L1 mode. Keep the Q-channel and master NAK writes separate.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -3364,6 +3446,8 @@ matched the original baseline.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[pending-error]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3713
+[pending-clear]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3803
 [turnoff-mode]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3503
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
 [machine-trace]: https://android.googlesource.com/kernel/common/+/514632557abd/kernel/power/suspend.c#466
