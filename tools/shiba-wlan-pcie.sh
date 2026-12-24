@@ -14,10 +14,11 @@ case "$#:$*" in
     1:--baseline) baseline=yes ;;
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
-    '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak')
+    '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
+    '2:--expect root-port')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -85,6 +86,10 @@ check_snapshot() {
                 s|^PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24$|sequence|
                 s|^PMA Gen3 0890=00002001/[0-9a-f]{8}/[0-9a-f]{8} pairs=3 0034=40 checks=12$|gen3|
                 s/^DBI capability 0034=[4-9a-f][048c] samples=2$/cap/
+                /^DBI port .*ffffffff/b
+                s/^DBI port headers 0040=[0-9a-f]{6}01 0070=[0-9a-f]{2}42[0-9a-f]{2}10 0034=40 samples=2$/port-headers/
+                s/^DBI port link 0044=[0-9a-f]{8} 007c=[0-9a-f]{8} 0098=[0-9a-f]{8} 00a0=[0-9a-f]{8}$/port-link/
+                s/^DBI port timing 08bc=[0-9a-f]{8} 0b40=[0-9a-f]{8} 0b44=[0-9a-f]{8}$/port-timing/
                 /^DBI Gen3 0890=ffffffff /b
                 s/^DBI Gen3 0890=[0-9a-f]{8} samples=2 0034=40 checks=4$/eq/
                 s|^PMA gating c800=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} pairs=4$|gating|
@@ -125,8 +130,11 @@ check_snapshot() {
                 s@/reset-0-0/low-0-0/@/selector-cleared/@')
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
-    # A missing powered completion can otherwise look like an unpowered run.
-    if [ -n "$expected" ]; then
+    port_report="$isolated/port-headers/port-link/port-timing/idle/perst/"
+    # Missing lines can otherwise look like a different test.
+    if [ "$expected" = root-port ]; then
+        [ "$result" = "$port_report" ] || fail 'incomplete root port snapshot'
+    elif [ -n "$expected" ]; then
         case "$result" in
             *"/$expected/perst/") ;;
             *) fail "missing $expected completion" ;;
@@ -150,6 +158,7 @@ check_snapshot() {
         "$isolated/baseline/sequence/powered-gate/closed/unlocked/reset/calibrated/idle/powered-sequence/perst/"|\
         "$isolated/clocks/isolated/perst/"|\
         "$isolated/cap/idle/perst/"|\
+        "$port_report"|\
         "$isolated/eq/idle/perst/"|\
         "$isolated/baseline/eq-cycle/locks/clocks/cal-isolated/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/perst/"|\

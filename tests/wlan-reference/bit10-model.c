@@ -444,6 +444,7 @@ static void run(void)
     if (scenario == ISOLATE_STUCK) cleanup = ISOLATION_STUCK;
     assert(shiba_wlan_trigger(TEST_ACTION, 0) == -EINVAL && !calls);
     int ret = shiba_wlan_trigger(TEST_ACTION, 1);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_ROOT_PORT, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_MNAK, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
@@ -620,6 +621,12 @@ int main(void)
     }
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_MODE
+    /* A stale exit mode must stop the unpowered probe before mapping DBI. */
+    const struct shiba_wlan_elbi elbi = {.soft_reset = 15, .device_type = 4};
+    dbi_trial = true;
+    idle_mode = 1;
+    assert(shiba_wlan_perst_test(&port, &elbi, SHIBA_WLAN_ROOT_PORT) == -EBUSY);
+    assert(!sets && !dbi_reads && !mapped && !claims && !low && !en.taken && !rst.taken);
     name = mnak_test ? "master NAK" : qch_test ? "Q-channel" : transferring ? "transfer pending" :
            selecting ? "link-down selector" :
            mode_readback == 1 ? "L1 mode (exit bit only)" : "L1 mode (both bits)";

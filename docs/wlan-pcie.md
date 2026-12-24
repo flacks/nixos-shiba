@@ -3024,9 +3024,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and six write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and seven write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 34 controls
+and config checker take `--wlan-release-test`. All 35 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3035,6 +3035,8 @@ writes the first two in order and restores them in reverse order.
 The [transfer pending test](#transfer-pending) adds the third word.
 The [Q-channel test](#q-channel-selection) adds the fourth.
 The [master NAK test](#master-nak) adds the fifth.
+The [root port test](#local-root-port-snapshot) takes a separate
+path that holds PERST low and leaves Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -3664,27 +3666,65 @@ Channel 1 on the tested Pixel reports `num-lanes = 1` and
 `max-link-speed = 3`. These describe the device tree. No link
 speed or width has been negotiated.
 
-Compare local DBI readbacks with the [stock definitions][zuma-fields]
-first. Check the capability IDs at `0x40` and `0x70` before
-interpreting capability-relative fields. The prior [pointer
-test](#root-port-capability-pointer) verified only the first
-pointer at `0x34`. The following values come from source.
+The [generic DesignWare setup][dw-setup] in the NixOS kernel also
+configures bridge resources and enables bus mastering. Review those
+changes separately from speed and timing.
 
-| Local DBI offset | What the stock driver programs |
-| --- | --- |
-| `0x044` | Power management control and status word at PM capability + `0x04` |
-| `0x07c` | Link capabilities at PCIe capability + `0x0c`, including Gen3 and L1 exit latency |
-| `0x098` | Completion timeout encoding `5` at PCIe capability + `0x28` |
-| `0x0a0` | Target speed at PCIe capability + `0x30` |
-| `0x8bc` | Enable writes to normally read-only DBI fields |
-| `0xb40` | Auxiliary clock value `0x1a` for 26 MHz |
-| `0xb44` | L1 substate timing value `0xea` |
+### Local root port snapshot
 
-Keep this comparison read-only. The [generic DesignWare setup][dw-setup]
-in the NixOS kernel also configures bridge resources and enables
-bus mastering.
-Review those changes separately from speed and timing. Keep
-endpoint configuration space and DMA out of the local DBI test.
+Use the [release preflight](#one-endpoint-reset-release) on a fresh
+temporary USB boot. Keep the UART recording and sample the pins
+independently. Run this action once.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-root-port'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect root-port < tools/shiba-wlan-pcie.sh
+```
+
+The driver holds PERST low for 100 ms and checks the idle controller
+and clocks again. It opens the PHY isolation switch using bit 0
+only. WL_REG_ON stays input-low and the PLL stays gated. The driver
+makes no DBI writes, requests no retention and never accesses the
+endpoint.
+
+Each pass starts and ends with the [capability pointer](#root-port-capability-pointer)
+at `0x34`. It must point to `0x40`. The driver checks for a PM capability at `0x40` and
+a version 2 PCIe root port capability at `0x70` before reading the
+seven words below. It uses fixed offsets throughout. All 22 reads
+require the expected PMU and pin state. All-ones responses and any
+change between passes fail the test. Require the three DBI records,
+the idle clock report and the final PERST input check in order.
+Restart into the regular USB kernel after any attempt.
+
+### Pixel 8 root port result
+
+Both passes matched before calibration. The PM header at `0x40`
+read `0xc9c35001` and the PCIe header at `0x70` read `0x00420010`.
+The last column describes what the [stock code][zuma-setup] writes
+using the [Zuma definitions][zuma-fields]. The measurements are
+from the temporary NixOS kernel.
+
+| DBI offset | Idle word | Decoded field | Stock setup |
+| --- | --- | --- | --- |
+| `0x044` | `0x00000008` | D0, [No Soft Reset][pm-csr] set | Writes zero to PM control and status |
+| `0x07c` | `0x00736813` | Gen3 ×1, L1 exit encoding `6` | Selects Gen3 and L1 exit encoding `7` |
+| `0x098` | `0x00000000` | Completion timeout encoding `0` | Sets bits 3–0 to `5` |
+| `0x0a0` | `0x00010003` | Target speed Gen3 | Sets bits 3–0 to `3` |
+| `0x8bc` | `0x00000000` | DBI write override off | Enables the override for setup |
+| `0xb40` | `0x0000004c` | Auxiliary clock setting | Writes `0x1a` for 26 MHz |
+| `0xb44` | `0x000000d2` | L1 substate timing | Writes `0xea` |
+
+The speed fields already match. The upper half of `0x0a0` is Link
+Status 2. The auxiliary clock word describes a setting and gives
+no independent measurement of the running clock. The PM word alone
+does not establish whether bit 3 can change on this controller.
+
+The UART matched all six kernel records. Of 182 pin samples, six
+consecutive samples showed PERST driven low. It stayed input-low
+otherwise. WL_REG_ON stayed input-low throughout. The driver
+verified isolation restored, and eight subsequent clock and ELBI
+checks matched the idle baseline.
 
 ## Remaining work
 
@@ -3701,9 +3741,12 @@ endpoint configuration space and DMA out of the local DBI test.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
    target value at both checkpoints under reset. The
    [master NAK run](#pixel-8-master-nak-result) verified the five
-   ELBI words through cleanup. Next compare the [local root port
-   settings](#root-port-setup-before-link-training) with the stock
-   sequence before deciding which fields need programming.
+   ELBI words through cleanup. Next repeat the [local reads](#pixel-8-root-port-result)
+   after controller reset and PHY calibration with PERST held low.
+   Check the [DesignWare lane controls][dw-lanes] at `0x710` and
+   `0x80c` in the same run. Compare the data link enable and lane
+   fields with [single-lane setup][dw-width] before programming
+   any differences or attempting link training.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -3718,6 +3761,9 @@ endpoint configuration space and DMA out of the local DBI test.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[pm-csr]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/include/uapi/linux/pci_regs.h#L264
+[dw-lanes]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/drivers/pci/controller/dwc/pcie-designware.h#L90
+[dw-width]: https://git.4ray.co/jean/linux-shiba/src/commit/64ad6b594984c365d4730e16650b043ae1a98418/drivers/pci/controller/dwc/pcie-designware.c#L890
 [dw-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/c06b7887e9282085ff31407690deba54c4928283/drivers/pci/controller/dwc/pcie-designware-host.c#L1110
 [root-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3614
 [zuma-setup]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3160

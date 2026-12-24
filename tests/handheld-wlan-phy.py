@@ -42,6 +42,7 @@ assert 'debugfs_create_file("shiba-wlan-linkdown", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pending", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-qch", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-mnak", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-root-port", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -114,9 +115,11 @@ static unsigned char window[8], status[0x104];
 static struct resource phy = {0x13160000, 0x3000};
 static unsigned char pma[0x1ca8], pcs[0x194];
 static bool pma_trial, cal_trial;
-static bool dbi_trial, eq_trial;
+static bool dbi_trial, eq_trial, port_trial;
 static struct resource dbi_res = {0x13400000, 0x381000};
-static u32 dbi_word[4], eq_word[2];
+static u32 dbi_word[(0xb48 - 0x34) / 4], eq_word[2];
+static const unsigned port_order[] = {0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x34};
+static u32 port_values[22];
 static unsigned eq_reads;
 static unsigned dbi_reads, dbi_waits, dbi_checks;
 static bool cal_eq_trial, eq_failed;
@@ -506,7 +509,7 @@ static void *ioremap(unsigned base, unsigned len)
         return apb;
     }
     if ((dbi_trial && mapped == 2) || (cal_eq_trial && mapped == 5)) {
-        assert(base == 0x13400034 && len == 4);
+        assert(base == 0x13400034 && len == (port_trial ? sizeof(dbi_word) : 4));
         if (fault == MAP_DBI) return NULL;
         mapped++;
         return dbi_word;
@@ -1119,7 +1122,14 @@ static u32 readl(void *p)
     assert(low && pmu.value == 1 && mapped == windows() && sets == 1 && !clears);
     if (dbi_trial || (cal_eq_trial && samples < 12)) {
         unsigned access = dbi_reads + eq_reads;
-        unsigned width = eq_trial || cal_eq_trial ? 3 : 1;
+        unsigned width = port_trial ? 11 : eq_trial || cal_eq_trial ? 3 : 1;
+        if (port_trial && p != status && p != status + 0x34 && p != window && p != window + 4) {
+            unsigned phase = access / width;
+            assert(phase < 2 && p == dbi_word + (port_order[access % width] - 0x34) / 4);
+            assert(dbi_checks == access + 1 && dbi_waits == phase + 1);
+            assert(samples == 4 * (phase + 1) && reads == 3 + access + phase);
+            return port_values[dbi_reads++];
+        }
         if (p == dbi_word || p == eq_word) {
             unsigned phase = access / width;
             assert(phase < 2 && (p == eq_word) == (access % width == 1));
@@ -1400,11 +1410,19 @@ static void dbi_run(enum fault which, int result, unsigned count)
     sets = clears = reads = waited = samples = reports = errors = 0;
     pmu.value = 0xc0;
     enum shiba_wlan_action action = eq_trial ? SHIBA_WLAN_DBI_EQ : SHIBA_WLAN_DBI_CAP;
+    if (port_trial) action = SHIBA_WLAN_ROOT_PORT;
     assert(shiba_wlan_perst_test(&port, &elbi, action) == result);
     assert(!rst.taken && !en.taken && !claims && !mapped && !low && waited == 1);
     assert(dbi_reads + eq_reads == count && pmu.value == 0xc0);
-    assert(reports == (result ? 0 : 2));
-    if (!result) {
+    assert(reports == (result ? 0 : port_trial ? 4 : 2));
+    if (!result && port_trial) {
+        assert(dbi_checks == 23 && samples == 12 && !errors);
+        assert(!strcmp(info[0], "DBI port headers 0040=00015001 0070=00420010 0034=40 samples=2\n"));
+        assert(!strcmp(info[1], "DBI port link 0044=00000000 007c=00000013 0098=00000005 00a0=00000003\n"));
+        assert(!strcmp(info[2], "DBI port timing 08bc=00000000 0b40=0000001a 0b44=000000ea\n"));
+        assert(!strcmp(info[3], "PHY isolated again, pll=00010140 status=00000000 level=00000000 source=00000007\n"));
+    }
+    if (!result && !port_trial) {
         char line[80];
         if (eq_trial)
             snprintf(line, sizeof(line), "DBI Gen3 0890=%08x samples=2 0034=40 checks=4\n", eq_word[0]);
@@ -1424,6 +1442,48 @@ static void dbi_test(enum fault which, u32 a, u32 b, int result, unsigned count)
     dbi_word[0] = a;
     dbi_word[1] = b;
     dbi_run(which, result, count);
+}
+static void root_port_test(void)
+{
+    const u32 values[] = {0x40, 0x15001, 0x420010, 0, 0x13, 5, 3, 0, 26, 0xea, 0x40};
+    port_trial = true;
+    for (unsigned i = 0; i < 22; i++) port_values[i] = values[i % 11];
+    dbi_run(OK, 0, 22);
+    for (unsigned i = 0; i < 22; i++) {
+        port_values[i] = ~0U;
+        dbi_run(OK, -EIO, i + 1);
+        if (i >= 10) {
+            port_values[i] = values[i % 11] ^ BIT(31);
+            dbi_run(OK, -EAGAIN, i + 1);
+        }
+        port_values[i] = values[i % 11];
+    }
+    port_values[0] = 0x44;
+    dbi_run(OK, -EAGAIN, 1);
+    port_values[0] = values[0];
+    port_values[1] = 0x5005;
+    dbi_run(OK, -ENODEV, 2);
+    port_values[1] = values[1];
+    const u32 wrong_headers[] = {0x420001, 0x410010, 0x020010};
+    for (unsigned i = 0; i < 3; i++) {
+        port_values[2] = wrong_headers[i];
+        dbi_run(OK, -ENODEV, 3);
+    }
+    port_values[2] = values[2];
+    for (inject = 1; inject <= 23; inject++) {
+        dbi_run(DBI_RESET, -EBUSY, inject - 1);
+        dbi_run(DBI_RADIO, -EBUSY, inject - 1);
+    }
+    for (inject = 2; inject <= 26; inject++)
+        dbi_run(DBI_PMU, -EIO, inject == 2 ? 0 : inject - 3 - (inject >= 15));
+    for (inject = 1; inject <= 12; inject++)
+        dbi_run(DBI_CLOCK, inject > 8 ? -EAGAIN : -EBUSY, (inject - 1) / 4 * 11);
+    dbi_run(CLAIM_DBI, -EBUSY, 0);
+    dbi_run(MAP_DBI, -ENOMEM, 0);
+    dbi_run(CLEAR_ONCE, -EAGAIN, 22);
+    dbi_run(LATE_PIN, -EBUSY, 22);
+    port_trial = false;
+    printf("DBI root port passed paired reads and 126 failure cases.\n");
 }
 static void eq_test(void)
 {
@@ -2072,6 +2132,7 @@ int main(void)
     dbi_test(LATE_PIN, 0x40, 0x40, -EBUSY, 2);
     printf("DBI fixed capability read passed 256 pointer values and 37 fault cases.\n");
     eq_test();
+    root_port_test();
     pll_test(PLL_OK, 0, 2);
     pll_test(LATE_LOCK, 0, 2);
     pll_test(BASE_GATE, -EBUSY, 0);
@@ -2900,6 +2961,19 @@ invalid += ([isolated, eq, perst], [isolated, eq, phy], [isolated, phy, eq, pers
             [bypassed, eq, phy, perst], [isolated, eq, eq, phy, perst],
             [isolated, eq, phy.replace("00010140", "00010141"), perst],
             [isolated, cap, eq, phy, perst], [isolated, eq, *locks[1:]])
+root_port = [isolated, "DBI port headers 0040=00015001 0070=00420010 0034=40 samples=2",
+             "DBI port link 0044=00000000 007c=00000013 0098=00000005 00a0=00000003",
+             "DBI port timing 08bc=00000000 0b40=0000001a 0b44=000000ea", phy, perst]
+valid += (root_port,)
+for i, line in enumerate(root_port[1:4], 1):
+    for word in re.findall(r"=[0-9a-f]{8}", line):
+        invalid += ([*root_port[:i], line.replace(word, "=ffffffff"), *root_port[i+1:]],)
+for bad in ("00020010", "00410010", "00420001"):
+    invalid += ([isolated, root_port[1].replace("00420010", bad), *root_port[2:]],)
+invalid += ([*root_port[:2], root_port[3], root_port[2], phy, perst],
+            [isolated, root_port[1].replace("samples=2", "samples=1"), *root_port[2:]])
+
+
 def check_report(lines, *args):
     log = "".join(f"[ 1.0] shiba-wlan-pcie: {line}\n" for line in lines)
     return subprocess.run(["sh", "-c", check, "shiba-wlan-pcie.sh", *args],
@@ -2912,13 +2986,13 @@ for lines in valid + invalid:
         assert proc.returncode == 0 and proc.stdout == lines[0] + "\n"
     else:
         assert proc.returncode != 0 and not proc.stdout
-powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
+expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
                    "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
-                   "pending": transfers, "qch": qchannels, "mnak": master_naks}
-for kind, reports in powered_reports.items():
+                   "pending": transfers, "qch": qchannels, "mnak": master_naks, "root-port": [root_port]}
+for kind, reports in expected_reports.items():
     for lines in reports:
-        for expected in powered_reports:
+        for expected in expected_reports:
             proc = check_report(lines, "--expect", expected)
             assert (proc.returncode == 0) == (kind == expected)
             assert proc.stdout == (isolated + "\n" if kind == expected else "")
@@ -2926,4 +3000,4 @@ for kind, reports in powered_reports.items():
             proc = check_report(lines[:i] + lines[i+1:], "--expect", kind)
             assert proc.returncode and not proc.stdout
 assert check_report(powered_cleanup, "--expect", "cal").returncode
-print("WLAN snapshots accepted, incomplete or mismatched powered reports rejected.")
+print("WLAN snapshots accepted, incomplete or mismatched reports rejected.")

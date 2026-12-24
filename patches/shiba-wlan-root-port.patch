@@ -1,0 +1,177 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index d998df5b58728c5de561891f3210eae2f8344115..8d94073f1c1bfa4681690b4ef75a2f665a788890 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -119,7 +119,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  clock selection at 0x3a8 and checks its restoration before
+ 	  clearing transfer pending. A sixth action requests master
+ 	  NAK at 0x474 and verifies its removal before restoring
+-	  Q-channel selection. All actions share one attempt.
++	  Q-channel selection. A separate action samples the local
++	  root port capabilities and timing twice under reset with
++	  Wi-Fi off. It never writes DBI. All actions share one attempt.
+ 	  Use only on a temporary USB boot with a verified return image.
+ 	  Restart after any attempt, including an error.
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 800e0b1d14e97317827982c9bd7613134697dc1d..5177e12f66d89ab222233c6eb51b2902646de22b 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -162,6 +162,7 @@ static const struct file_operations shiba_wlan_linkdown_fops;
+ static const struct file_operations shiba_wlan_pending_fops;
+ static const struct file_operations shiba_wlan_qch_fops;
+ static const struct file_operations shiba_wlan_mnak_fops;
++static const struct file_operations shiba_wlan_root_port_fops;
+ #endif
+ #endif
+ 
+@@ -259,6 +260,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_qch_fops);
+ 		debugfs_create_file("shiba-wlan-mnak", 0200, NULL, NULL,
+ 				    &shiba_wlan_mnak_fops);
++		debugfs_create_file("shiba-wlan-root-port", 0200, NULL, NULL,
++				    &shiba_wlan_root_port_fops);
+ #endif
+ #endif
+ 	}
+@@ -545,6 +548,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_GATING,
+ 	SHIBA_WLAN_DBI_CAP,
+ 	SHIBA_WLAN_DBI_EQ,
++	SHIBA_WLAN_ROOT_PORT,
+ 	SHIBA_WLAN_CAL_EQ,
+ 	SHIBA_WLAN_EQ_CYCLE,
+ 	SHIBA_WLAN_L2_HOLD,
+@@ -1595,6 +1599,52 @@ static int shiba_dbi_cap_read(const struct shiba_phy_io *regs, u32 *word)
+ 	return 0;
+ }
+ 
++/* Local DBI only. Check the fixed headers before reading capability fields. */
++#define SHIBA_PM_CAP	0x40
++#define SHIBA_EXP_CAP	0x70
++#define SHIBA_L1_TIMING	0xb44
++
++static const u32 shiba_port_offsets[] = {
++	SHIBA_PM_CAP, SHIBA_EXP_CAP, SHIBA_PM_CAP + PCI_PM_CTRL,
++	SHIBA_EXP_CAP + PCI_EXP_LNKCAP, SHIBA_EXP_CAP + PCI_EXP_DEVCTL2,
++	SHIBA_EXP_CAP + PCI_EXP_LNKCTL2, 0x8bc, 0xb40, SHIBA_L1_TIMING,
++};
++
++static int shiba_port_read(const struct shiba_phy_io *regs, u32 cap, u32 *words, bool verify)
++{
++	unsigned int i;
++	u32 after;
++	int ret;
++
++	if ((cap & 0xff) != SHIBA_PM_CAP)
++		return -EAGAIN;
++	for (i = 0; i < ARRAY_SIZE(shiba_port_offsets); i++) {
++		u32 offset = shiba_port_offsets[i];
++		u32 val;
++
++		ret = shiba_phy_active(regs);
++		if (ret)
++			return ret;
++		val = readl(regs->dbi_cap + (offset - PCI_CAPABILITY_LIST));
++		if (val == ~0U)
++			return -EIO;
++		if (offset == SHIBA_PM_CAP && (val & 0xff) != PCI_CAP_ID_PM)
++			return -ENODEV;
++		if (offset == SHIBA_EXP_CAP &&
++		    ((val & 0xff) != PCI_CAP_ID_EXP ||
++		     ((val >> 16) & PCI_EXP_FLAGS_VERS) != 2 ||
++		     ((val >> 16) & PCI_EXP_FLAGS_TYPE) != (PCI_EXP_TYPE_ROOT_PORT << 4)))
++			return -ENODEV;
++		if (verify && words[i] != val)
++			return -EAGAIN;
++		words[i] = val;
++	}
++	ret = shiba_dbi_cap_read(regs, &after);
++	if (ret)
++		return ret;
++	return cap == after ? 0 : -EAGAIN;
++}
++
+ /* Bracket the fixed Gen3 register with the known Shiba DBI response. */
+ static int shiba_dbi_eq_read(const struct shiba_phy_io *regs, u32 cap, u32 *word)
+ {
+@@ -2121,6 +2171,7 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 	bool joint = action == SHIBA_WLAN_JOINT || input;
+ 	u32 gates[4];
+ 	u32 cap[2] = {};
++	u32 port[ARRAY_SIZE(shiba_port_offsets)] = {};
+ 	u32 eq[2] = {};
+ 	u32 levels[3] = {};
+ 	const char *stage = "set";
+@@ -2160,6 +2211,13 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 			else
+ 				ret = shiba_dbi_cap_read(regs, &cap[samples]);
+ 		}
++		if (!ret && action == SHIBA_WLAN_ROOT_PORT) {
++			stage = samples ? "second DBI root port" : "first DBI root port";
++			if (cap[samples] != cap[0])
++				ret = -EAGAIN;
++			else
++				ret = shiba_port_read(regs, cap[0], port, samples != 0);
++		}
+ 		if (!ret && regs->dbi_eq) {
+ 			stage = samples ? "second DBI Gen3" : "first DBI Gen3";
+ 			if (cap[samples] != cap[0])
+@@ -2308,6 +2366,14 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 			shiba_release_report("restored", trace.link_restored);
+ 	}
+ #endif
++	if (!ret && action == SHIBA_WLAN_ROOT_PORT) {
++		pr_info("DBI port headers 0040=%08x 0070=%08x 0034=40 samples=2\n",
++			port[0], port[1]);
++		pr_info("DBI port link 0044=%08x 007c=%08x 0098=%08x 00a0=%08x\n",
++			port[2], port[3], port[4], port[5]);
++		pr_info("DBI port timing 08bc=%08x 0b40=%08x 0b44=%08x\n",
++			port[6], port[7], port[8]);
++	}
+ 	if (!ret && action == SHIBA_WLAN_DBI_EQ)
+ 		pr_info("DBI Gen3 0890=%08x samples=2 0034=40 checks=4\n", eq[0]);
+ 	else if (!ret && action == SHIBA_WLAN_DBI_CAP)
+@@ -2409,7 +2475,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	struct resource *pcs = NULL, *dbi = NULL;
+ 	struct shiba_phy_io regs = { .perst = perst, .enable = enable, .clkreq = clkreq };
+ 	bool eq_test = action == SHIBA_WLAN_DBI_EQ || shiba_cal_eq_test(action);
+-	bool dbi_test = action == SHIBA_WLAN_DBI_CAP || eq_test;
++	bool root_port = action == SHIBA_WLAN_ROOT_PORT;
++	bool dbi_test = action == SHIBA_WLAN_DBI_CAP || eq_test || root_port;
+ 	bool setup = shiba_reset_test(action) || dbi_test || clkreq;
+ 	int ret;
+ 
+@@ -2449,7 +2516,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	if (elbi.ltssm_enable || elbi.linkdown_reset || elbi.soft_reset != 0xf)
+ 		return -EBUSY;
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+-	if (regs.mode_test && elbi.exit_mode)
++	if ((regs.mode_test || root_port) && elbi.exit_mode)
+ 		return -EBUSY;
+ #endif
+ 	regs.map = exynos_get_pmu_regmap_by_phandle(port->of_node, "samsung,syscon-phandle");
+@@ -2534,7 +2601,10 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			goto unmap_ctrl;
+ 	}
+ 	if (dbi) {
+-		regs.dbi_cap = ioremap(dbi->start + PCI_CAPABILITY_LIST, sizeof(u32));
++		u32 last = root_port ? SHIBA_L1_TIMING : PCI_CAPABILITY_LIST;
++
++		regs.dbi_cap = ioremap(dbi->start + PCI_CAPABILITY_LIST,
++				       last - PCI_CAPABILITY_LIST + sizeof(u32));
+ 		if (!regs.dbi_cap)
+ 			goto unmap_pcs;
+ 	}
+@@ -3215,5 +3285,11 @@ static int shiba_wlan_mnak_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_MNAK, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_mnak_fops, NULL, shiba_wlan_mnak_set, "%llu\n");
++
++static int shiba_wlan_root_port_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_ROOT_PORT, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_root_port_fops, NULL, shiba_wlan_root_port_set, "%llu\n");
+ #endif
+ #endif
