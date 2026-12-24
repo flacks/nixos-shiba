@@ -15,10 +15,10 @@ case "$#:$*" in
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
-    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state')
+    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -94,6 +94,10 @@ status
                 s|^PMA Gen3 0890=00002001/[0-9a-f]{8}/[0-9a-f]{8} pairs=3 0034=40 checks=12$|gen3|
                 s/^DBI capability 0034=[4-9a-f][048c] samples=2$/cap/
                 /^DBI (port|idle|cal) .*ffffffff/b
+                s/^DBI (idle|cal) bridge 0004=[0-9a-f]{8} 0008=[0-9a-f]{8} 000c=[0-9a-f]{2}[08]1[0-9a-f]{4} 0010=[0-9a-f]{8} 0014=[0-9a-f]{8} samples=2$/\1-bridge/
+                s/^DBI (idle|cal) windows 0018=[0-9a-f]{8} 001c=[0-9a-f]{8} 0020=[0-9a-f]{8} 0024=[0-9a-f]{8} 0028=[0-9a-f]{8} 002c=[0-9a-f]{8}$/\1-windows/
+                s/^DBI (idle|cal) control 0030=[0-9a-f]{8} 0038=[0-9a-f]{8} 003c=[0-9a-f]{8}$/\1-control/
+                s/^DBI (idle|cal) outbound 300004=[0-9a-f]{8} 300204=[0-9a-f]{8} 300404=[0-9a-f]{8}$/\1-outbound/
                 s/^DBI (idle|cal) headers 0040=c9c35001 0070=00420010 0034=40 samples=2$/fixed-\1-headers/
                 s/^DBI (idle|cal) link 0044=00000008 007c=00736813 0098=00000000 00a0=00010003$/fixed-\1-link/
                 s/^DBI (idle|cal) timing 08bc=00000000 0b40=0000004c 0b44=000000d2$/fixed-\1-timing/
@@ -148,6 +152,7 @@ status
     bypassed='channel 1 resources verified, PHY isolation bypassed'
     port_report="$isolated/port-headers/port-link/port-timing/idle/perst/"
     port_cal="$isolated/baseline/idle-headers/idle-link/idle-timing/idle-lanes/cal-headers/cal-link/cal-timing/cal-lanes"
+    bridge="$port_cal/idle-bridge/idle-windows/idle-control/idle-outbound/cal-bridge/cal-windows/cal-control/cal-outbound"
     timing="$isolated/baseline/fixed-idle-headers/fixed-idle-link/fixed-idle-timing/fixed-idle-lanes"
     timing="$timing/fixed-cal-headers/fixed-cal-link/fixed-cal-timing/fixed-cal-lanes/timing-cycle"
     # Missing lines can otherwise look like a different test.
@@ -155,8 +160,13 @@ status
         [ "$result" = "$port_report" ] || fail 'incomplete root port snapshot'
     elif [ "$expected" = port-cal ]; then
         case "$result" in
-            "$port_cal/"*) ;;
+            "$port_cal/locks/"*|"$port_cal/cal/"*) ;;
             *) fail 'incomplete calibrated root port comparison' ;;
+        esac
+    elif [ "$expected" = bridge ]; then
+        case "$result" in
+            "$bridge/"*) ;;
+            *) fail 'incomplete root port bridge comparison' ;;
         esac
     elif [ "$expected" = port-timing ]; then
         case "$result" in
@@ -191,6 +201,8 @@ status
         "$port_report"|\
         "$port_cal/locks/clocks/cal-isolated/perst/"|\
         "$port_cal/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
+        "$bridge/locks/clocks/cal-isolated/perst/"|\
+        "$bridge/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$timing/locks/clocks/cal-isolated/perst/"|\
         "$timing/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$isolated/eq/idle/perst/"|\

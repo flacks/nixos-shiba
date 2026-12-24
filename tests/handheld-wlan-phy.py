@@ -46,6 +46,7 @@ assert 'debugfs_create_file("shiba-wlan-root-port", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-port-timing", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-link-state", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -95,7 +96,7 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[20][192];
+static char info[24][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
@@ -125,6 +126,10 @@ static u32 dbi_word[(0xb48 - 0x34) / 4], eq_word[2];
 static const unsigned port_order[] = {0x34, 0x40, 0x70, 0x44, 0x7c, 0x98, 0xa0, 0x8bc, 0xb40, 0xb44, 0x34};
 static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
+static bool bridge_trial;
+static u32 bridge_page[0xb48 / 4], outbound_page[0x408 / 4];
+static enum { B_OK, B_IO, B_DRIFT, B_TYPE } bridge_fault;
+static unsigned bridge_reads;
 static enum { T_OK, T_IO, T_GPIO, T_PMU, T_DROP, T_PARTIAL, T_STUCK, T_FOREIGN,
               T_OVERRIDE, T_IDLE, T_CAL } timing_fault;
 static unsigned timing_reads, timing_pins, timing_pmu, timing_waits, timing_writes;
@@ -141,7 +146,7 @@ static const u32 lane_values[] = {
 static unsigned eq_reads;
 static unsigned dbi_reads, dbi_waits, dbi_checks;
 static bool cal_eq_trial, eq_failed;
-static unsigned cal_reads, cal_waits, cal_guards, cal_pmu[29], cal_gpio[29];
+static unsigned cal_reads, cal_waits, cal_guards, cal_pmu[63], cal_gpio[63];
 static enum { EQ_OK, EQ_BASE, EQ_MMIO, EQ_CAP, EQ_CHANGE, EQ_PMU, EQ_RADIO } eq_fault;
 static bool gen3_trial, gen3_pending, gen3_active, gen3_injected;
 static unsigned gen3_reads, gen3_writes, gen3_guards, gen3_delays;
@@ -501,7 +506,7 @@ static unsigned regions(void)
 }
 static unsigned windows(void)
 {
-    return regions() + eq_trial + (cal_eq_trial && !port_cal_trial);
+    return regions() + eq_trial + (cal_eq_trial && !port_cal_trial) + bridge_trial;
 }
 static void *ioremap(unsigned base, unsigned len)
 {
@@ -517,6 +522,18 @@ static void *ioremap(unsigned base, unsigned len)
         if (fault == MAP_PCS) return NULL;
         mapped++;
         return pcs;
+    }
+    if (bridge_trial && mapped == 5) {
+        assert(base == 0x13400000 && len == sizeof(bridge_page));
+        if (fault == MAP_DBI) return NULL;
+        mapped++;
+        return bridge_page;
+    }
+    if (bridge_trial && mapped == 6) {
+        assert(base == 0x13700000 && len == sizeof(outbound_page));
+        if (fault == MAP_EQ) return NULL;
+        mapped++;
+        return outbound_page;
     }
     if ((eq_trial && mapped == 3) || (cal_eq_trial && mapped == 6)) {
         assert(base == 0x13400890 && len == 4);
@@ -554,6 +571,10 @@ static void *ioremap(unsigned base, unsigned len)
 static void iounmap(void *ptr)
 {
     void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word};
+    if (bridge_trial) {
+        stack[5] = bridge_page;
+        stack[6] = outbound_page;
+    }
     if (dbi_trial) {
         stack[2] = dbi_word;
         stack[3] = eq_word;
@@ -697,7 +718,8 @@ static void usleep_range(int min, int max)
     }
     assert(min == 10 && max == 20);
     if (gating_trial && gating_reads % 2) gating_waits++;
-    if (cal_eq_trial && !eq_failed && (port_cal_trial ? cal_reads == 19 : cal_reads % 24 == 9)) cal_waits++;
+    if (cal_eq_trial && !eq_failed &&
+        (port_cal_trial ? cal_reads == (bridge_trial ? 36U : 19U) : cal_reads % 24 == 9)) cal_waits++;
     if (gen3_active) {
         if (!gen3_injected) assert(gen3_reads % 24 == 9);
         gen3_delays++;
@@ -1148,11 +1170,38 @@ static u32 pll_read(void *p)
     return writes == 1 && fault == SOURCE_CHANGE ? 3 : 7;
 }
 /* A six-register state check before each DBI pass, then one after both. */
+static u32 bridge_value(void *p, unsigned index, bool calibrated)
+{
+    static const unsigned offsets[] = {
+        4, 8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x38, 0x3c,
+        0x300004, 0x300204, 0x300404
+    };
+    assert(index < 30 && index == bridge_reads % 30 && calibrated == (bridge_reads >= 60));
+    u32 value;
+    if (index < 12 || index == 29) {
+        unsigned i = index == 29 ? 12 : index;
+        assert(p == bridge_page + lane_order[i] / 4);
+        value = lane_values[i];
+    } else {
+        unsigned off = offsets[index - 12];
+        if (off >= 0x300000) assert(p == outbound_page + (off - 0x300000) / 4);
+        else assert(p == bridge_page + off / 4);
+        value = (calibrated ? 0x80000000 : 0x10000000) | off;
+        if (off == 0xc) value = calibrated ? 0x00810000 : 0x00010000;
+    }
+    if (++bridge_reads == inject && bridge_fault != B_OK) {
+        eq_failed = true;
+        if (bridge_fault == B_IO) return ~0U;
+        if (bridge_fault == B_TYPE) return 0;
+        return value ^ BIT(31);
+    }
+    return value;
+}
 static u32 calibrated_read(void *p)
 {
     unsigned phase = port_cal_trial ? 1 : cal_reads / 24;
     unsigned pos = port_cal_trial ? cal_reads : cal_reads % 24;
-    unsigned width = port_cal_trial ? 19 : 9, offset = pos % width;
+    unsigned width = bridge_trial ? 36 : port_cal_trial ? 19 : 9, offset = pos % width;
     void *expected[] = {status, status + 0x34, window, window + 4, pma + 0x32c,
                         apb + 0x3d8, dbi_word, eq_word, dbi_word};
     u32 values[] = {gate, 0xa0d, level, source, input, nak, 0x12340040,
@@ -1164,7 +1213,9 @@ static u32 calibrated_read(void *p)
     assert(gate == 0x10141 && level == 0x15 && input == (phase ? 4U : 7U));
     assert(source == (phase ? 7U : 0x33U) && cal_waits == (port_cal_trial ? 0 : phase) + (pos >= width));
     u32 value;
-    if (port_cal_trial && offset >= 6) {
+    if (bridge_trial && offset >= 6) {
+        value = bridge_value(p, offset - 6, true);
+    } else if (port_cal_trial && offset >= 6) {
         unsigned index = offset - 6;
         assert(p == dbi_word + (lane_order[index] - 0x34) / 4);
         /* A stable change between phases is a measurement, not a fault. */
@@ -1242,12 +1293,15 @@ static u32 readl(void *p)
         unsigned width = eq_trial || cal_eq_trial ? 3 : 1;
         if (port_trial) width = ARRAY_SIZE(port_order);
         if (port_cal_trial) width = ARRAY_SIZE(lane_order);
+        if (bridge_trial) width = 30;
         if ((port_trial || port_cal_trial) && p != status && p != status + 0x34 && p != window && p != window + 4) {
             unsigned phase = access / width;
             const unsigned *order = port_cal_trial ? lane_order : port_order;
-            assert(phase < 2 && p == dbi_word + (order[access % width] - 0x34) / 4);
+            assert(phase < 2);
             assert(dbi_checks == access + 1 && dbi_waits == phase + 1);
             assert(samples == 4 * (phase + 1) && reads == 3 + access + phase);
+            if (bridge_trial) return bridge_value(p, dbi_reads++ % width, false);
+            assert(p == dbi_word + (order[access % width] - 0x34) / 4);
             if (port_cal_trial) {
                 u32 value = lane_values[dbi_reads++ % width];
                 if (timing_trial && timing_fault == T_IDLE && (dbi_reads - 1) % width == inject)
@@ -1274,7 +1328,8 @@ static u32 readl(void *p)
     if (hold_trial && settings_reads == 12 &&
         (p == dbi_word || p == eq_word || p == status + 0x10 || p == apb + 0x1078))
         return hold_read(p);
-    if (port_cal_trial && !bad_baseline && settings_reads == 12 && cal_reads < 44 && !eq_failed &&
+    if (port_cal_trial && !bad_baseline && settings_reads == 12 &&
+        cal_reads < (bridge_trial ? 78U : 44U) && !eq_failed &&
         input == 4 && (cal_reads || p == status))
         return calibrated_read(p);
     if (!port_cal_trial && !hold_trial && cal_eq_trial && settings_reads == 12 && cal_reads < 48 &&
@@ -1860,7 +1915,9 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
     aux_live = 0x4c;
     l1_live = 0xd2;
     timing_reads = timing_pins = timing_pmu = timing_waits = timing_writes = 0;
-    port_cal_trial = mode == SHIBA_WLAN_PORT_CAL || timing_trial;
+    bridge_trial = mode == SHIBA_WLAN_BRIDGE;
+    bridge_reads = 0;
+    port_cal_trial = mode == SHIBA_WLAN_PORT_CAL || timing_trial || bridge_trial;
     cal_eq_trial = mode == SHIBA_WLAN_CAL_EQ || gen3_trial || seq_trial || port_cal_trial;
     if (cal_eq_trial) {
         dbi_res.start = which == DBI_BASE ? 0x13400004 : 0x13400000;
@@ -1994,7 +2051,15 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
                 joint_trial = gate_trial = source_trial = false;
                 return;
             }
-            assert(dbi_reads == 26 && !eq_reads && dbi_waits == 2);
+            int bridge_error = bridge_fault == B_IO ? -EIO : bridge_fault == B_TYPE ? -ENODEV : -EAGAIN;
+            if (bridge_trial && bridge_fault != B_OK && inject <= 60) {
+                assert(ret == bridge_error && errors && !reports && bridge_reads == inject);
+                assert(!cal_reads && !steps && !pulse && !programmed && !down_writes);
+                bridge_trial = port_cal_trial = cal_eq_trial = cal_trial = pma_trial = reset_trial = false;
+                joint_trial = gate_trial = source_trial = false;
+                return;
+            }
+            assert(dbi_reads == (bridge_trial ? 60U : 26U) && !eq_reads && dbi_waits == 2);
             if (timing_trial && timing_fault == T_IDLE) {
                 assert(ret == -EBUSY && errors && !reports && !cal_reads && !timing_writes);
                 assert(!steps && !pulse && !programmed && !down_writes);
@@ -2006,7 +2071,26 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
             assert(nak_clears == 1 && programmed == 83 && down_writes == 10 && settle == 1);
             if (restored)
                 assert(access_lost && restore_writes == 1 && post_step == 4 * POST_COUNT && down_samples == 7);
-            if (timing_trial) {
+            if (bridge_trial) {
+                if (bridge_fault != B_OK) {
+                    assert(ret == bridge_error && errors && !reports && bridge_reads == inject);
+                } else if (eq_fault != EQ_OK) {
+                    assert(ret == (eq_fault == EQ_RADIO ? -EBUSY : -EIO) && errors && !reports);
+                    assert(eq_failed && cal_guards == inject - 1);
+                } else {
+                    assert(!ret && !errors && reports == (restored ? 20U : 23U));
+                    assert(cal_reads == 78 && cal_guards == 63 && cal_waits == 1 && bridge_reads == 120);
+                    assert(!strcmp(info[9], "DBI idle bridge 0004=10000004 0008=10000008 000c=00010000 0010=10000010 0014=10000014 samples=2\n"));
+                    assert(!strcmp(info[10], "DBI idle windows 0018=10000018 001c=1000001c 0020=10000020 0024=10000024 0028=10000028 002c=1000002c\n"));
+                    assert(!strcmp(info[11], "DBI idle control 0030=10000030 0038=10000038 003c=1000003c\n"));
+                    assert(!strcmp(info[12], "DBI idle outbound 300004=10300004 300204=10300204 300404=10300404\n"));
+                    assert(!strcmp(info[13], "DBI cal bridge 0004=80000004 0008=80000008 000c=00810000 0010=80000010 0014=80000014 samples=2\n"));
+                    assert(!strcmp(info[14], "DBI cal windows 0018=80000018 001c=8000001c 0020=80000020 0024=80000024 0028=80000028 002c=8000002c\n"));
+                    assert(!strcmp(info[15], "DBI cal control 0030=80000030 0038=80000038 003c=8000003c\n"));
+                    assert(!strcmp(info[16], "DBI cal outbound 300004=80300004 300204=80300204 300404=80300404\n"));
+                }
+                bridge_trial = false;
+            } else if (timing_trial) {
                 assert(cal_reads == 44 && cal_guards == 29 && cal_waits == 1);
                 if (timing_fault == T_OK) {
                     assert(!ret && !errors && reports == (restored ? 13U : 16U));
@@ -2658,6 +2742,33 @@ int main(void)
     }
     eq_fault = EQ_OK;
     printf("Calibrated root port tested both shutdown paths and %u faults.\n", port_failures);
+    unsigned bridge_failures = 0;
+    for (enum fault f = NO_DBI; f <= MAP_EQ; f++) {
+        input_test(SHIBA_WLAN_BRIDGE, f, NULL);
+        bridge_failures++;
+    }
+    for (int down = 0; down <= 1; down++) {
+        enum fault f = down ? DOWN_PMU : INPUT_OK;
+        const char *sequence = down ? "LGIABFDFRTCOS" : "LGIABFDFRTCOSZ";
+        input_test(SHIBA_WLAN_BRIDGE, f, sequence);
+        for (eq_fault = EQ_PMU; eq_fault <= EQ_RADIO; eq_fault++) {
+            for (inject = 1; inject <= 63; inject++) {
+                input_test(SHIBA_WLAN_BRIDGE, f, sequence);
+                bridge_failures++;
+            }
+        }
+        eq_fault = EQ_OK;
+        for (bridge_fault = B_IO; bridge_fault <= B_TYPE; bridge_fault++) {
+            for (inject = down ? 61 : 1; inject <= 120; inject++) {
+                if (bridge_fault == B_DRIFT && (inject - 1) % 60 < 30) continue;
+                if (bridge_fault == B_TYPE && (inject - 1) % 30 != 14) continue;
+                input_test(SHIBA_WLAN_BRIDGE, f, sequence);
+                bridge_failures++;
+            }
+        }
+        bridge_fault = B_OK;
+    }
+    printf("Bridge and outbound controls tested both shutdown paths and %u faults.\n", bridge_failures);
     unsigned timing_failures = 0;
     for (int down = 0; down <= 1; down++) {
         enum fault f = down ? DOWN_PMU : INPUT_OK;
@@ -3248,6 +3359,17 @@ cal_port = [line.replace("DBI idle ", "DBI cal ") for line in idle_port]
 cal_port[-1] = "DBI cal lanes 0710=00010000 080c=00000000"
 port_pairs = []
 timing_reports = []
+bridge_reports = []
+bridge_words = [
+    "DBI idle bridge 0004=10000004 0008=10000008 000c=00010000 0010=10000010 0014=10000014 samples=2",
+    "DBI idle windows 0018=10000018 001c=1000001c 0020=10000020 0024=10000024 0028=10000028 002c=1000002c",
+    "DBI idle control 0030=10000030 0038=10000038 003c=1000003c",
+    "DBI idle outbound 300004=10300004 300204=10300204 300404=10300404",
+    "DBI cal bridge 0004=80000004 0008=80000008 000c=00810000 0010=80000010 0014=80000014 samples=2",
+    "DBI cal windows 0018=80000018 001c=8000001c 0020=80000020 0024=80000024 0028=80000028 002c=8000002c",
+    "DBI cal control 0030=80000030 0038=80000038 003c=8000003c",
+    "DBI cal outbound 300004=80300004 300204=80300204 300404=80300404",
+]
 fixed_idle = ["DBI idle headers 0040=c9c35001 0070=00420010 0034=40 samples=2",
               "DBI idle link 0044=00000008 007c=00736813 0098=00000000 00a0=00010003",
               "DBI idle timing 08bc=00000000 0b40=0000004c 0b44=000000d2",
@@ -3256,6 +3378,19 @@ fixed_cal = [line.replace("DBI idle ", "DBI cal ") for line in fixed_idle]
 cycle = "DBI timing 0b40=4c/1a/1a/1a/4c 0b44=d2/d2/ea/d2/d2 08bc=0 pairs=7"
 for tail in (locks[1:], cal_cleanup[1:]):
     fixed_pair = [isolated, baseline, *fixed_idle, *fixed_cal]
+    bridge = [*fixed_pair, *bridge_words, *tail]
+    bridge_reports.append(bridge)
+    valid += (bridge,)
+    invalid += ([*fixed_pair, *bridge_words[4:], *bridge_words[:4], *tail],
+                [*fixed_pair, *bridge_words, *bridge_words, *tail])
+    for i, line in enumerate(bridge_words, len(fixed_pair)):
+        for word in re.finditer(r"=[0-9a-f]{8}", line):
+            bad = line[:word.start()] + "=ffffffff" + line[word.end():]
+            invalid += ([*bridge[:i], bad, *bridge[i+1:]],)
+        for old, new in (("000c=0001", "000c=0000"), ("000c=0081", "000c=0082"),
+                         ("300204=", "300404="), ("samples=2", "samples=1")):
+            if old in line:
+                invalid += ([*bridge[:i], line.replace(old, new), *bridge[i+1:]],)
     port_pairs.append([*fixed_pair, *tail])
     report = [*fixed_pair, cycle, *tail]
     timing_reports.append(report)
@@ -3305,7 +3440,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
-                    "link-state": state_reports}
+                    "link-state": state_reports, "bridge": bridge_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

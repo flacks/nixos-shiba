@@ -176,6 +176,9 @@ left the single-lane controls and all nine earlier words unchanged.
 The [timing test](docs/wlan-pcie.md#pixel-8-timing-result) applied
 the stock auxiliary clock and L1 timing settings with DBI write
 override off, then verified both original values under reset.
+The [bridge comparison](docs/wlan-pcie.md#pixel-8-bridge-result)
+found bus mastering, I/O and memory decoding disabled before and
+after calibration. All three sampled outbound controls were zero.
 L1 exit latency and completion timeout remain at their initial values.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.

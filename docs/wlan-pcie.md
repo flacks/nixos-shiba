@@ -3033,9 +3033,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and ten write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and eleven write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 38 controls
+and config checker take `--wlan-release-test`. All 39 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3047,8 +3047,9 @@ The [master NAK test](#master-nak) adds the fifth.
 The [link state test](#link-state-across-reset) samples two
 status fields alongside those five words.
 The [root port test](#local-root-port-snapshot),
-[calibration comparison](#root-port-and-lane-controls-across-calibration)
-and [timing test](#root-port-timing-under-reset) hold PERST low
+[calibration comparison](#root-port-and-lane-controls-across-calibration),
+[timing test](#root-port-timing-under-reset) and
+[bridge comparison](#bridge-configuration-under-reset) hold PERST low
 and leave Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
@@ -3924,6 +3925,87 @@ observed PMU `0xc1`, skipped analog reads and verified isolation at
 These are register readbacks. Clock frequency, L1 entry and link
 training remain unmeasured.
 
+## Bridge configuration under reset
+
+Use a fresh release test boot and the [release preflight](#one-endpoint-reset-release).
+Keep Wi-Fi off and hold PERST low. This action runs the existing PHY
+reset, calibration and shutdown sequence. All DBI accesses are reads.
+The driver checks the local root port only. It never probes BAR sizes,
+selects a viewport, enumerates devices or enables link training.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-bridge'
+ssh "$pixel" 'dmesg | grep shiba-wlan-pcie'
+ssh "$pixel" sh -s -- --expect bridge < tools/shiba-wlan-pcie.sh
+```
+
+The driver reads the capability pointer, eleven root port words,
+fourteen Type 1 header words, the three [outbound region controls][zuma-atu]
+and the pointer again. It checks isolation and both GPIOs before each
+access. A non-bridge header, an all-ones read or a difference within
+either pair stops the test. The two phases can differ. The first
+pair precedes PHY reset and the second follows calibration with the
+PHY input closed. The [enable bit][zuma-atu-enable] is bit 31.
+The stock driver uses region 0 for [configuration transactions][zuma-cfg0]
+and regions 1 and 2 for memory.
+
+The host model checks the read order and values across both shutdown
+paths. Its 534 failure cases include resource failures, lost isolation
+or radio state checks, all-ones reads, changed samples and incorrect
+header types. The report checker requires all eight bridge records
+in addition to the two root port reports and a complete shutdown.
+
+### Pixel 8 bridge result
+
+All 28 sampled words matched before and after PHY calibration.
+The header type was 1 even though the class code was still zero.
+The command word was zero in all four passes.
+
+| Local DBI offsets | Readback in both phases | Interpretation |
+| --- | --- | --- |
+| `004` | `00100000` | Status `0010`, I/O and memory decoding and bus mastering off |
+| `008`, `00c` | `00000001`, `00010000` | Revision 1, class 0, Type 1 header |
+| `010`, `014` | `00000004`, `00000000` | 64-bit memory BAR with base zero |
+| `018` | `00000000` | Primary, secondary and subordinate bus numbers zero |
+| `01c`, `030` | `00000000`, `00000000` | I/O base and limit fields zero |
+| `020` | `00000000` | Memory base and limit fields zero |
+| `024`, `028`, `02c` | `00010001`, `00000000`, `00000000` | 64-bit prefetchable range, address fields zero |
+| `038`, `03c` | `00000000`, `000001ff` | ROM disabled, bridge control zero |
+| `300004`, `300204`, `300404` | All zero | Three stock outbound regions disabled |
+
+Zero base and limit fields can encode a nonempty range. The command
+bits establish the decode state. This test leaves the inbound address
+translation and endpoint configuration unknown.
+
+UART matched all 22 kernel records. In 182 independent pin samples,
+PERST was driven low for 16 consecutive samples and input-low
+otherwise. WL_REG_ON stayed input-low. Shutdown returned PMU
+`0x3ec8` from `0xc1` to `0xc0`. Eight subsequent clock and
+ELBI checks matched the isolated baseline.
+
+### First training attempt
+
+Keep the [generic host setup][dw-setup] out of this test. It would
+assign buses and enable memory, I/O and bus mastering. The first
+question is whether the link can reach L0 without those changes.
+
+1. Repeat the local bridge checks in the powered sequence under
+   reset and again after release. Stop before training if the
+   command bits, bus numbers or any outbound enable bit has changed.
+   Require D0, Detect.Quiet and training disabled.
+2. Enable training once at ELBI `0x054`. Record transitions in
+   the low six bits of `0x2c8`. Use the [stock limit][zuma-limit]
+   of 4,800 [polls][zuma-poll] at 10–12 µs requested sleep per
+   poll and an independent elapsed time limit. Stop at [L0][zuma-l0]
+   (`0x11`), a failed check or timeout. Skip retries and all
+   endpoint transactions.
+3. Test the same stop procedure for success and failure. Follow
+   the [stock timeout ordering][zuma-stop] by asserting PERST
+   before disabling training. Verify reset low, enable zero and
+   a quiescent controller before restoring setup. If a stop cannot
+   be verified, keep reset asserted and use the recovery boot.
+   Check PMU, clocks, pins and UFS again after shutdown.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -3951,14 +4033,9 @@ training remain unmeasured.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Prepare one bounded training attempt. Check the inherited bridge
-   configuration first. Keep bus mastering disabled and avoid
-   endpoint transactions. Observe transitions at `0x2c8` and look
-   for [L0][zuma-l0] (`0x11`) as in the [stock polling loop][zuma-poll].
-   Test rollback for both an active link and a timeout. The
-   [stock timeout path][zuma-stop] asserts PERST before disabling
-   training at `0x054`. Require a verified stop before undoing
-   controller setup. Read the PCI ID in a separate step. Verify
+2. Test the [bounded training sequence](#first-training-attempt)
+   and rollback in the host model before running it on the Pixel.
+   Read the PCI ID in a separate step after a successful link. Verify
    interrupt routing and HSI2 DMA constraints independently.
 3. Resolve radio support. The current kernel's
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
@@ -3966,6 +4043,10 @@ training remain unmeasured.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[zuma-limit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#20
+[zuma-atu]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#300
+[zuma-atu-enable]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#202
+[zuma-cfg0]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1649
 [zuma-iocc-flag]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2108
 [zuma-iocc]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1974
 [zuma-sysmmu]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2202

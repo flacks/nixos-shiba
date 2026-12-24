@@ -140,6 +140,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-port-cal.patch
       ../patches/shiba-wlan-port-timing.patch
       ../patches/shiba-wlan-link-state.patch
+      ../patches/shiba-wlan-bridge.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

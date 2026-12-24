@@ -126,13 +126,13 @@ with tempfile.TemporaryDirectory() as tmp:
                          "hold_set", "sequence_set", "power_set", "clkreq_set", "powered_set",
                          "powered_reset_set", "powered_cal_set", "powered_sequence_set", "retain_set",
                          "release_set", "mode_set", "linkdown_set", "pending_set", "qch_set", "mnak_set",
-                         "root_port_set", "port_cal_set", "port_timing_set", "link_state_set"):
+                         "root_port_set", "port_cal_set", "port_timing_set", "link_state_set", "bridge_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
                 if not {"release_set": release, "mode_set": release, "linkdown_set": release,
                         "pending_set": release, "qch_set": release, "mnak_set": release,
                         "root_port_set": release, "port_cal_set": release, "port_timing_set": release,
-                        "link_state_set": release,
+                        "link_state_set": release, "bridge_set": release,
                         "retain_set": retain}.get(name, phy):
                     wrong.append(f"{base} t {symbol}")
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
@@ -151,14 +151,14 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-mode\0", b"shiba-wlan-linkdown\0", b"shiba-wlan-pending\0",
                             b"shiba-wlan-qch\0", b"shiba-wlan-mnak\0", b"shiba-wlan-root-port\0",
                             b"shiba-wlan-port-cal\0", b"shiba-wlan-port-timing\0",
-                            b"shiba-wlan-link-state\0"):
+                            b"shiba-wlan-link-state\0", b"shiba-wlan-bridge\0"):
                 image = (kernel / "Image").read_bytes()
                 required = {b"shiba-wlan-retain\0": retain, b"shiba-wlan-release\0": release,
                             b"shiba-wlan-mode\0": release, b"shiba-wlan-linkdown\0": release,
                             b"shiba-wlan-pending\0": release, b"shiba-wlan-qch\0": release,
                             b"shiba-wlan-mnak\0": release, b"shiba-wlan-root-port\0": release,
                             b"shiba-wlan-port-cal\0": release, b"shiba-wlan-port-timing\0": release,
-                            b"shiba-wlan-link-state\0": release}.get(trigger, phy)
+                            b"shiba-wlan-link-state\0": release, b"shiba-wlan-bridge\0": release}.get(trigger, phy)
                 image = image.replace(trigger, b"X" * len(trigger)) if required else image + trigger
                 (altered / "Image").write_bytes(image)
                 (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")

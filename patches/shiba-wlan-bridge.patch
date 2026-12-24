@@ -1,0 +1,275 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 8b89cbde0af78ac2a283231a318441e09723382a..3bd9169af6da0e8e492a6d5f931d3cabc2eb7197 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -126,7 +126,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  root port capabilities and timing twice under reset with
+ 	  Wi-Fi off. A second root port action includes lane controls
+ 	  and repeats the reads after controller reset and PHY calibration.
+-	  Neither writes DBI. A separate timing test requests 26 MHz
++	  A bridge action also samples local Type 1 header fields and
++	  three outbound translation controls across calibration. None
++	  of these actions writes DBI. A separate timing test requests 26 MHz
+ 	  and L1 substate timing at DBI 0xb40 and 0xb44 under reset,
+ 	  then checks restoration in reverse order. It leaves the DBI
+ 	  write override off. All actions share one attempt.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 78ee499f47c442557578fc3f053be50ea2ceb20b..bb9b5bb2790bc5a9d5b5c2881ab4ed738326fbf8 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -164,6 +164,7 @@ static const struct file_operations shiba_wlan_qch_fops;
+ static const struct file_operations shiba_wlan_mnak_fops;
+ static const struct file_operations shiba_wlan_root_port_fops;
+ static const struct file_operations shiba_wlan_port_cal_fops;
++static const struct file_operations shiba_wlan_bridge_fops;
+ static const struct file_operations shiba_wlan_port_timing_fops;
+ static const struct file_operations shiba_wlan_link_state_fops;
+ #endif
+@@ -267,6 +268,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_root_port_fops);
+ 		debugfs_create_file("shiba-wlan-port-cal", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_cal_fops);
++		debugfs_create_file("shiba-wlan-bridge", 0200, NULL, NULL,
++				    &shiba_wlan_bridge_fops);
+ 		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_timing_fops);
+ 		debugfs_create_file("shiba-wlan-link-state", 0200, NULL, NULL,
+@@ -561,6 +564,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_DBI_EQ,
+ 	SHIBA_WLAN_ROOT_PORT,
+ 	SHIBA_WLAN_PORT_CAL,
++	SHIBA_WLAN_BRIDGE,
+ 	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_LINK_STATE,
+ 	SHIBA_WLAN_CAL_EQ,
+@@ -627,6 +631,8 @@ struct shiba_phy_io {
+ 	void __iomem *soc;
+ 	void __iomem *udbg;
+ 	void __iomem *dbi_cap;
++	void __iomem *bridge;
++	void __iomem *outbound;
+ 	void __iomem *dbi_eq;
+ 	void __iomem *phy;
+ 	struct regmap *map;
+@@ -682,7 +688,21 @@ static const u32 shiba_port_offsets[] = {
+ 	SHIBA_PORT_LINK, SHIBA_WIDTH_SPEED,
+ };
+ 
++/* Fixed Type 1 fields and the three outbound controls used by Zuma. */
++#define SHIBA_ATU_OUTBOUND	0x300000
++#define SHIBA_ATU_LAST_CTRL	0x404
++
++static const u32 shiba_bridge_offsets[] = {
++	PCI_COMMAND, PCI_CLASS_REVISION, PCI_CACHE_LINE_SIZE,
++	PCI_BASE_ADDRESS_0, PCI_BASE_ADDRESS_1, PCI_PRIMARY_BUS, PCI_IO_BASE,
++	PCI_MEMORY_BASE, PCI_PREF_MEMORY_BASE, PCI_PREF_BASE_UPPER32,
++	PCI_PREF_LIMIT_UPPER32, PCI_IO_BASE_UPPER16, PCI_ROM_ADDRESS1,
++	PCI_INTERRUPT_LINE, SHIBA_ATU_OUTBOUND + 4, SHIBA_ATU_OUTBOUND + 0x204,
++	SHIBA_ATU_OUTBOUND + SHIBA_ATU_LAST_CTRL,
++};
++
+ struct shiba_phy_pll_trace {
++	u32 cal_bridge[ARRAY_SIZE(shiba_bridge_offsets)];
+ 	u32 cal_port[ARRAY_SIZE(shiba_port_offsets)];
+ 	struct shiba_pma_settings before_reset;
+ 	struct shiba_pma_settings before_cal;
+@@ -760,7 +780,8 @@ static bool shiba_cal_eq_test(enum shiba_wlan_action action)
+ 
+ static bool shiba_port_cal_test(enum shiba_wlan_action action)
+ {
+-	return action == SHIBA_WLAN_PORT_CAL || action == SHIBA_WLAN_PORT_TIMING;
++	return action == SHIBA_WLAN_PORT_CAL || action == SHIBA_WLAN_PORT_TIMING ||
++	       action == SHIBA_WLAN_BRIDGE;
+ }
+ 
+ static bool shiba_cal_test(enum shiba_wlan_action action)
+@@ -1267,7 +1288,7 @@ static int shiba_controller_reset(const struct shiba_phy_io *regs,
+ static int shiba_cal_eq_pair(const struct shiba_phy_io *regs, bool open,
+ 			     u32 expected_cap, u32 *word);
+ static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
+-			       const struct shiba_phy_pll_trace *t, u32 *words);
++			       const struct shiba_phy_pll_trace *t, u32 *words, u32 *bridge);
+ static int shiba_timing_cycle(const struct shiba_phy_io *regs,
+ 			      const struct shiba_phy_pll_trace *t);
+ static int shiba_eq_cycle(struct shiba_phy_io *regs,
+@@ -1447,7 +1468,7 @@ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_EXIT)
+ 		sample = shiba_pma_setting_cycle(regs, trace, false);
+ 	if (pma && !ret && !sample && shiba_port_cal_test(action))
+-		sample = shiba_cal_port_pair(regs, trace, trace->cal_port);
++		sample = shiba_cal_port_pair(regs, trace, trace->cal_port, trace->cal_bridge);
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_PORT_TIMING)
+ 		sample = shiba_timing_cycle(regs, trace);
+ 	if (pma && !ret && !sample && regs->gating_test)
+@@ -1651,9 +1672,40 @@ static int shiba_dbi_cap_read(const struct shiba_phy_io *regs, u32 *word)
+ 	return 0;
+ }
+ 
++/* The endpoint stays in reset. Never select a viewport or probe a BAR size. */
++static int shiba_bridge_read(const struct shiba_phy_io *regs, u32 *words, bool verify)
++{
++	unsigned int i;
++	int ret;
++
++	if (!regs->outbound || !words)
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(shiba_bridge_offsets); i++) {
++		u32 offset = shiba_bridge_offsets[i];
++		u32 val;
++
++		ret = shiba_phy_active(regs);
++		if (ret)
++			return ret;
++		if (offset >= SHIBA_ATU_OUTBOUND)
++			val = readl(regs->outbound + (offset - SHIBA_ATU_OUTBOUND));
++		else
++			val = readl(regs->bridge + offset);
++		if (val == ~0U)
++			return -EIO;
++		if (offset == PCI_CACHE_LINE_SIZE &&
++		    ((val >> 16) & PCI_HEADER_TYPE_MASK) != PCI_HEADER_TYPE_BRIDGE)
++			return -ENODEV;
++		if (verify && words[i] != val)
++			return -EAGAIN;
++		words[i] = val;
++	}
++	return 0;
++}
++
+ /* Local DBI only. Check the fixed headers before reading capability fields. */
+ static int shiba_port_read(const struct shiba_phy_io *regs, u32 cap, u32 *words,
+-			   bool verify, bool lanes)
++			   bool verify, bool lanes, u32 *bridge)
+ {
+ 	unsigned int i;
+ 	u32 after;
+@@ -1684,6 +1736,11 @@ static int shiba_port_read(const struct shiba_phy_io *regs, u32 cap, u32 *words,
+ 			return -EAGAIN;
+ 		words[i] = val;
+ 	}
++	if (regs->bridge) {
++		ret = shiba_bridge_read(regs, bridge, verify);
++		if (ret)
++			return ret;
++	}
+ 	ret = shiba_dbi_cap_read(regs, &after);
+ 	if (ret)
+ 		return ret;
+@@ -1692,7 +1749,7 @@ static int shiba_port_read(const struct shiba_phy_io *regs, u32 cap, u32 *words,
+ 
+ /* Sample after reset and calibration with the PHY input closed, before shutdown. */
+ static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
+-			       const struct shiba_phy_pll_trace *t, u32 *words)
++			       const struct shiba_phy_pll_trace *t, u32 *words, u32 *bridge)
+ {
+ 	u32 cap;
+ 	int i, ret;
+@@ -1711,7 +1768,7 @@ static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
+ 			return ret;
+ 		if (cap != t->dbi_cap)
+ 			return -EAGAIN;
+-		ret = shiba_port_read(regs, cap, words, i != 0, true);
++		ret = shiba_port_read(regs, cap, words, i != 0, true, bridge);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1737,7 +1794,7 @@ static int shiba_timing_read(const struct shiba_phy_io *regs,
+ 	unsigned int i;
+ 	int ret;
+ 
+-	ret = shiba_cal_port_pair(regs, t, live);
++	ret = shiba_cal_port_pair(regs, t, live, NULL);
+ 	if (ret)
+ 		return ret;
+ 	for (i = 0; i < ARRAY_SIZE(live); i++) {
+@@ -1829,6 +1886,17 @@ static int shiba_timing_cycle(const struct shiba_phy_io *regs,
+ 	return undo_l1 ?: undo_aux ?: ret;
+ }
+ 
++static void shiba_bridge_report(const char *phase, const u32 *w)
++{
++	pr_info("DBI %s bridge 0004=%08x 0008=%08x 000c=%08x 0010=%08x 0014=%08x samples=2\n",
++		phase, w[0], w[1], w[2], w[3], w[4]);
++	pr_info("DBI %s windows 0018=%08x 001c=%08x 0020=%08x 0024=%08x 0028=%08x 002c=%08x\n",
++		phase, w[5], w[6], w[7], w[8], w[9], w[10]);
++	pr_info("DBI %s control 0030=%08x 0038=%08x 003c=%08x\n", phase, w[11], w[12], w[13]);
++	pr_info("DBI %s outbound 300004=%08x 300204=%08x 300404=%08x\n",
++		phase, w[14], w[15], w[16]);
++}
++
+ static void shiba_port_report(const char *phase, const u32 *port, bool lanes)
+ {
+ 	pr_info("DBI %s headers 0040=%08x 0070=%08x 0034=40 samples=2\n",
+@@ -2399,6 +2467,7 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 	u32 gates[4];
+ 	u32 cap[2] = {};
+ 	u32 port[ARRAY_SIZE(shiba_port_offsets)] = {};
++	u32 bridge[ARRAY_SIZE(shiba_bridge_offsets)] = {};
+ 	u32 eq[2] = {};
+ 	u32 levels[3] = {};
+ 	const char *stage = "set";
+@@ -2443,7 +2512,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 			if (cap[samples] != cap[0])
+ 				ret = -EAGAIN;
+ 			else
+-				ret = shiba_port_read(regs, cap[0], port, samples != 0, port_cal);
++				ret = shiba_port_read(regs, cap[0], port, samples != 0,
++						      port_cal, bridge);
+ 		}
+ 		if (!ret && regs->dbi_eq) {
+ 			stage = samples ? "second DBI Gen3" : "first DBI Gen3";
+@@ -2610,6 +2680,10 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 		shiba_port_report("idle", port, true);
+ 		shiba_port_report("cal", trace.cal_port, true);
+ 	}
++	if (!ret && action == SHIBA_WLAN_BRIDGE) {
++		shiba_bridge_report("idle", bridge);
++		shiba_bridge_report("cal", trace.cal_bridge);
++	}
+ 	if (!ret && action == SHIBA_WLAN_PORT_TIMING)
+ 		pr_info("DBI timing 0b40=4c/1a/1a/1a/4c 0b44=d2/d2/ea/d2/d2 08bc=0 pairs=7\n");
+ 	if (!ret && regs->gating_test)
+@@ -2830,7 +2904,16 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 		if (!regs.pcs)
+ 			goto unmap_ctrl;
+ 	}
+-	if (dbi) {
++	if (action == SHIBA_WLAN_BRIDGE) {
++		regs.bridge = ioremap(dbi->start, SHIBA_L1_TIMING + sizeof(u32));
++		if (!regs.bridge)
++			goto unmap_pcs;
++		regs.dbi_cap = regs.bridge + PCI_CAPABILITY_LIST;
++		regs.outbound = ioremap(dbi->start + SHIBA_ATU_OUTBOUND,
++					SHIBA_ATU_LAST_CTRL + sizeof(u32));
++		if (!regs.outbound)
++			goto unmap_cap;
++	} else if (dbi) {
+ 		u32 last = root_port ? SHIBA_L1_TIMING : PCI_CAPABILITY_LIST;
+ 
+ 		regs.dbi_cap = ioremap(dbi->start + PCI_CAPABILITY_LIST,
+@@ -2847,7 +2930,11 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	if (regs.dbi_eq)
+ 		iounmap(regs.dbi_eq);
+ unmap_cap:
+-	if (regs.dbi_cap)
++	if (regs.outbound)
++		iounmap(regs.outbound);
++	if (regs.bridge)
++		iounmap(regs.bridge);
++	else if (regs.dbi_cap)
+ 		iounmap(regs.dbi_cap);
+ unmap_pcs:
+ 	if (regs.pcs)
+@@ -3530,6 +3617,12 @@ static int shiba_wlan_port_cal_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_port_cal_fops, NULL, shiba_wlan_port_cal_set, "%llu\n");
+ 
++static int shiba_wlan_bridge_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_BRIDGE, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_fops, NULL, shiba_wlan_bridge_set, "%llu\n");
++
+ static int shiba_wlan_port_timing_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_PORT_TIMING, value);
