@@ -127,7 +127,10 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-retain.patch
       ../patches/shiba-wlan-retain-udbg.patch
     ] else [ ])
-    ++ (if wlanReleaseTest then [ ../patches/shiba-wlan-release.patch ] else [ ])
+    ++ (if wlanReleaseTest then [
+      ../patches/shiba-wlan-release.patch
+      ../patches/shiba-wlan-release-sample.patch
+    ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch

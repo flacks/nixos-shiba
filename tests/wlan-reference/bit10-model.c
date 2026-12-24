@@ -30,6 +30,7 @@ enum scenario {
 #ifdef HOST_RELEASE
     BAD_DELAY, HIGH_ERROR, HIGH_LATE, HIGH_DROP, LOW_ERROR, LOW_LATE,
     LOW_DROP, LOW_STUCK, LOW_READ, PULSE_PMU, PULSE_PIN, LTSSM_ON, LTSSM_IO,
+    LINK_IO, LINK_DRIFT, LOST_LOW,
 #endif
     SCENARIO_END
 };
@@ -45,6 +46,25 @@ static unsigned guards, start_pin;
 #ifdef HOST_RELEASE
 static bool releasing, active_ok;
 static unsigned raised, lowered, waits, ltssm, active_checks, pulse_start;
+static unsigned link_reads, link_gaps;
+
+static u32 link_sample(void *p)
+{
+    static const unsigned offsets[] = {0x3bc, 0x3a0, 0x74, 0x3a8, 0x474};
+    static const unsigned checks[] = {1, 2, 5, 6, 8, 9};
+    unsigned phase = link_reads / 10, i = link_reads % 5;
+
+    assert(phase < 3 && p == apb + offsets[i] && !active_ok);
+    assert(ltssm == checks[link_reads / 5] && active_checks == ltssm);
+    assert(link_gaps == (link_reads + 5) / 10);
+    assert(raised == (phase != 0) && waits == raised && reset_high == (phase == 1));
+    assert(lowered == (phase == 2) && gen3_live == 0x12000 && latch == 0x400);
+    link_reads++;
+    if (scenario == LINK_IO && position == link_reads) return ~0U;
+    /* Distinct synthetic words reveal offset or phase swaps in the report. */
+    u32 value = ((phase + 1) << 16) | offsets[i];
+    return scenario == LINK_DRIFT && position == link_reads ? value ^ 1 : value;
+}
 
 /* Model the driven line separately from a GPIO setter's return code. */
 static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
@@ -54,7 +74,7 @@ static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
     assert(input == 4 && source == 7 && !strcmp(hold_order, "LXG"));
     assert(latch == 0x400 && requests == 1 && gating_reads == 4);
     if (value) {
-        assert(value == 1 && ltssm == 1 && !raised++ && !reset_high);
+        assert(value == 1 && ltssm == 3 && link_reads == 10 && !raised++ && !reset_high);
         if (scenario == HIGH_ERROR) return -EIO;
         if (scenario != HIGH_DROP) reset_high = true;
         return scenario == HIGH_LATE ? -EIO : 0;
@@ -77,7 +97,8 @@ static int observe(struct regmap *map, unsigned reg, unsigned *word)
 #ifdef HOST_RELEASE
     if (releasing) {
         active_checks++;
-        if (scenario == PULSE_PMU && position == active_checks)
+        if ((scenario == PULSE_PMU && position == active_checks) ||
+            (scenario == LOST_LOW && active_checks >= 8 + position))
             *word &= ~0x400U;
         assert(!active_ok);
         active_ok = *word == 0x401;
@@ -152,10 +173,11 @@ static int request(struct regmap *map, unsigned reg, u32 mask, u32 value)
 }
 
 struct shiba_phy_io;
+struct shiba_phy_pll_trace;
 static int measure_retain(struct shiba_phy_io *regs);
 static int measure_gating(const struct shiba_phy_io *regs, u32 *word);
 #ifdef HOST_RELEASE
-static int measure_release(struct shiba_phy_io *regs);
+static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t);
 #endif
 
 static u32 read_gating(void)
@@ -179,7 +201,12 @@ static void c800_delay(unsigned min, unsigned max)
 {
 #ifdef HOST_RELEASE
     if (releasing) {
-        assert(reset_high && ltssm == 2 && !waits++ && min == 15000 && max == 17000);
+        if (min == 10) {
+            assert(max == 20 && link_reads == 5 + 10 * link_gaps);
+            link_gaps++;
+            return;
+        }
+        assert(reset_high && ltssm == 4 && !waits++ && min == 15000 && max == 17000);
         return;
     }
 #endif
@@ -195,10 +222,11 @@ static u32 read_bit10(void *p)
     assert(!bit10_blocked);
 #ifdef HOST_RELEASE
     if (releasing) {
-        assert(p == apb + 0x54 && active_ok);
+        if (p != apb + 0x54) return link_sample(p);
+        assert(active_ok);
         active_ok = false;
         assert(reset_high == (raised && !lowered));
-        assert(!reset_high || ltssm == 1 + waits);
+        assert(!reset_high || (waits ? ltssm >= 4 && ltssm <= 6 : ltssm == 3));
         ltssm++;
         if (ltssm == position && scenario == LTSSM_ON) return 1;
         if (ltssm == position && scenario == LTSSM_IO) return ~0U;
@@ -225,17 +253,17 @@ static void write_bit10(u32 v, void *p)
 #include "driver.h"
 
 #ifdef HOST_RELEASE
-static int measure_release(struct shiba_phy_io *regs)
+static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
 {
     assert(!releasing && regs->release_test && regs->retained == latch);
     assert(!regs->uncertain && delay_checks == 1 && !raised);
     releasing = true;
     pulse_start = pin_step;
     if (scenario == PULSE_PIN) pin_fail = pulse_start + position;
-    int ret = shiba_release_cycle(regs);
+    int ret = shiba_release_cycle(regs, t);
     /* The surrounding hold model counts groups of four low-pin checks.
      * A high PERST check samples direction and level separately. */
-    if (scenario == CLEAN_SET) assert(pin_step == pulse_start + 19);
+    if (scenario == CLEAN_SET) assert(pin_step == pulse_start + 45);
     if (scenario == PULSE_PIN) assert(pin_step >= pin_fail);
     pin_step = pulse_start;
     pin_fail = 0;
@@ -344,11 +372,16 @@ static void run(void)
         return;
     }
     if (scenario >= HIGH_ERROR) {
-        bool no_high = (scenario == PULSE_PIN && position <= 4) ||
-                       (scenario >= PULSE_PMU && scenario != PULSE_PIN && position == 1);
+        bool no_high = (scenario == PULSE_PIN && position <= 12) ||
+                       ((scenario == PULSE_PMU || scenario == LTSSM_ON ||
+                         scenario == LTSSM_IO) && position <= 3) ||
+                       ((scenario == LINK_IO || scenario == LINK_DRIFT) && position <= 10);
         bool unsafe = scenario == LOW_STUCK || scenario == LTSSM_ON || scenario == LTSSM_IO ||
-                      (scenario == PULSE_PMU && position == 4) ||
-                      (scenario == PULSE_PIN && position >= 16);
+                      scenario == LOST_LOW || (scenario == PULSE_PMU && position == 8) ||
+                      (scenario == PULSE_PIN && position >= 34 && position <= 37);
+        if (scenario == LINK_IO) assert(link_reads == position);
+        if (scenario == LINK_DRIFT)
+            assert(link_reads == position + ((position - 1) % 10 < 5 ? 5 : 0));
         assert(raised == !no_high && !!lowered == !!raised);
         assert(reset_high == (scenario == LOW_STUCK));
         assert(bit10_blocked == unsafe && ret < 0 && !reports && errors);
@@ -363,8 +396,17 @@ static void run(void)
     }
     if (scenario == CLEAN_SET) {
         assert(raised == 1 && lowered == 1 && waits == 1 && !reset_high);
-        assert(ltssm == 4 && active_checks == 4 && reports == 7);
-        assert(!strcmp(info[1], "PERST levels=0/1/1/0 ltssm=0/0/0/0 delay_us=15000-17000\n"));
+        assert(ltssm == 10 && active_checks == 10 && reports == 10);
+        assert(link_reads == 30 && link_gaps == 3);
+        assert(!strcmp(info[1], "PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000\n"));
+        const char *labels[] = {"before", "high", "low"};
+        for (unsigned i = 1; i <= 3; i++) {
+            char expected[192];
+            snprintf(expected, sizeof(expected),
+                     "ELBI %s 03bc=%04x03bc 03a0=%04x03a0 0074=%04x0074 "
+                     "03a8=%04x03a8 0474=%04x0474 samples=2\n", labels[i-1], i, i, i, i, i);
+            assert(!strcmp(info[1+i], expected));
+        }
     } else if (scenario < DOWN_BIT_LOST || stale) {
         assert(!raised && !waits && !ltssm);
     }
@@ -390,7 +432,7 @@ static void run(void)
     assert(bit10_blocked == blocked);
     if (scenario == CLEAN_SET) {
         assert(gating_reads == 4 && guards == 4 && gating_waits == 2);
-        unsigned extra = TEST_ACTION == SHIBA_WLAN_RELEASE;
+        unsigned extra = TEST_ACTION == SHIBA_WLAN_RELEASE ? 4 : 0;
         assert(!ret && !errors && reports == 6 + extra);
         assert(!strcmp(info[0], "PMU bit 10 active=00000401 samples=2 "
                                 "c800=00000421/00000421 pairs=2 restart required\n"));
@@ -444,9 +486,13 @@ int main(void)
             limit = 4 * POST_COUNT;
 #ifdef HOST_RELEASE
         else if (scenario == PULSE_PMU || scenario == LTSSM_ON || scenario == LTSSM_IO)
-            limit = 4;
+            limit = 10;
         else if (scenario == PULSE_PIN)
-            limit = 19;
+            limit = 45;
+        else if (scenario == LINK_IO || scenario == LINK_DRIFT)
+            limit = 30;
+        else if (scenario == LOST_LOW)
+            limit = 2;
 #endif
         for (position = 1; position <= limit; position++) {
             pid_t child = fork();

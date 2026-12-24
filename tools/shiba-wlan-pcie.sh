@@ -34,7 +34,9 @@ check_snapshot() {
                 s|^PMA cal isolation=000004c0 analog=skipped$|isolated-retained|
                 s|^Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|retain|
                 s|^Powered release CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|release|
-                s|^PERST levels=0/1/1/0 ltssm=0/0/0/0 delay_us=15000-17000$|pulse|
+                s|^PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000$|pulse|
+                /^ELBI .*=[f]{8} /b
+                s/^ELBI (before|high|low) 03bc=[0-9a-f]{8} 03a0=[0-9a-f]{8} 0074=[0-9a-f]{8} 03a8=[0-9a-f]{8} 0474=[0-9a-f]{8} samples=2$/link-\1/
                 s|^Powered sequence CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-sequence|
                 s|^PHY powered gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000$|powered-gate|
                 s|^Level clock 00000015/00000014/00000000 source=00000007$|level|
@@ -97,7 +99,7 @@ check_snapshot() {
         "$isolated/baseline/locks/clocks/cal-isolated/powered-cal/perst/"|\
         "$isolated/baseline/powered-gate/closed/unlocked/reset/calibrated/idle/powered-cal/perst/"|\
         "$isolated/active-retained/baseline/sequence/locks/clocks-retained/isolated-retained/retain/perst/"|\
-        "$isolated/active-retained/pulse/baseline/sequence/locks/clocks-retained/isolated-retained/release/perst/"|\
+        "$isolated/active-retained/pulse/link-before/link-high/link-low/baseline/sequence/locks/clocks-retained/isolated-retained/release/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/powered-sequence/perst/"|\
         "$isolated/baseline/sequence/powered-gate/closed/unlocked/reset/calibrated/idle/powered-sequence/perst/"|\
         "$isolated/clocks/isolated/perst/"|\

@@ -74,9 +74,9 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[8][192];
+static char info[10][192];
 #define pr_info(...) do { \
-    assert(reports < 8 && mapped && !(pmu.value & 1)); \
+    assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
 static char messages[8][192];
@@ -2460,9 +2460,9 @@ with tempfile.TemporaryDirectory() as tmp:
     pair = "shiba_gating_pair(regs, word)"
     assert driver.count(pair) == 1
     driver = driver.replace(pair, "measure_gating(regs, word)")
-    release = "ret = shiba_release_cycle(regs);"
+    release = "ret = shiba_release_cycle(regs, t);"
     assert driver.count(release) == 1
-    driver = driver.replace(release, "ret = measure_release(regs);")
+    driver = driver.replace(release, "ret = measure_release(regs, t);")
     trigger = source[source.index("static int shiba_wlan_trigger"):source.index("static int shiba_wlan_perst_set(")]
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
@@ -2635,12 +2635,25 @@ retained = [isolated, active, baseline, sequence,
             calibrated, clocks.replace("000000c1", "000004c1"), cal_end.replace("000000c0", "000004c0"),
             done.replace("Powered ", "Powered retain ").replace("000000c0", "000004c0"), perst]
 valid += (retained,)
-pulse = "PERST levels=0/1/1/0 ltssm=0/0/0/0 delay_us=15000-17000"
-released = [isolated, active, pulse, *retained[2:-2], retained[-2].replace("retain", "release"), perst]
+pulse = "PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000"
+links = [f"ELBI {phase} 03bc={i:08x} 03a0=00000000 0074=00000001 03a8=00000fff 0474=00000001 samples=2"
+         for i, phase in enumerate(("before", "high", "low"), 1)]
+released = [isolated, active, pulse, *links, *retained[2:-2],
+            retained[-2].replace("retain", "release"), perst]
 valid += (released,)
-for field, bad in (("0/1/1/0", "0/1/1/1"), ("0/0/0/0", "0/1/0/0"), ("15000", "5000")):
+for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
+                   ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
-invalid += ([isolated, active, pulse, *retained[2:]], [isolated, active, pulse, *released[2:]])
+invalid += ([isolated, active, pulse, *retained[2:]], [isolated, active, pulse, *released[2:]],
+            [*released[:3], *reversed(links), *released[6:]])
+for i, line in enumerate(links, 3):
+    invalid += (released[:i] + released[i+1:], released[:i] + released[i-1:])
+    for wrong in (line.replace("samples=2", "samples=1"), line.replace("03bc", "03c0"),
+                  line.replace(line.split()[1], "unknown")):
+        invalid += ([*released[:i], wrong, *released[i+1:]],)
+    for word in re.finditer(r"=([0-9a-f]{8}) ", line):
+        bad = line[:word.start(1)] + "ffffffff" + line[word.end(1):]
+        invalid += ([*released[:i], bad, *released[i+1:]],)
 for bad in ("00000420/00000421", "00000421/00000420", "ffffffff/00000421",
             "00000421/ffffffff", "00000421", "00000421/00000421/00000421"):
     invalid += ([isolated, active.replace("00000421/00000421", bad), *retained[2:]],)

@@ -147,7 +147,10 @@ With the radio powered, [paired UDBG reads](docs/wlan-pcie.md#udbg-across-the-bi
 returned the stock value `0x421` both before and after setting bit 10.
 A [separate USB test](docs/wlan-pcie.md#pixel-8-reset-release-result)
 released PERST once and verified reset again before restoring Gen3.
-All four link training enable reads were zero.
+On a second boot, [paired reads of five PCIe controller registers](docs/wlan-pcie.md#pixel-8-controller-samples-across-reset)
+showed that releasing reset left all five unchanged. Each still
+differed from the stock driver's next setting. Link training
+stayed disabled throughout both tests.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

@@ -3054,28 +3054,39 @@ still set. The [stock driver][link] releases PERST here.
 | After a requested 15–17 ms sleep | High | `0x401` | 0 |
 | Before restoring Gen3 | Low | `0x401` | 0 |
 
-Each checkpoint also checks WL_REG_ON and CLKREQ. The driver
-never requests link training or reads the endpoint. It drives
+At the first, third and fourth checkpoints the driver reads the
+[five controller words](#controller-setup-after-perst) twice in
+stock order, sleeping 10–20 µs between passes. It checks PERST,
+WL_REG_ON, CLKREQ, the active PMU word and LTSSM enable before,
+between and after the passes. The immediate check after release
+brings the total to ten. An all-ones read or a difference between
+passes fails the attempt. Values can change between checkpoints.
+
+The driver never requests link training or reads the endpoint. It drives
 PERST high at most once. Even a failed high request leads to a
 low request. A failed low request or readback permits one more
-low request, preserving the original failure. An unconfirmed
-reset or unexpected LTSSM value stops further controller and
-clock access. The outer cleanup still attempts PHY isolation,
-pin restoration and radio shutdown. This path can leave clocks on.
+low request, preserving the original failure. A failure during
+the last pair requires another check of the reasserted state
+before restoring Gen3. An unconfirmed reset or unexpected LTSSM
+value stops further controller and clock access. The outer cleanup
+still attempts PHY isolation, pin restoration and radio shutdown.
+This path can leave clocks on.
 Restart through fastboot into the regular USB image after any
 attempt. Require both PMU reads to return `0xc0` again.
 
-The [host model](../tests/wlan-reference/bit10-model.c) runs 168
-simulated boots for the release profile. The 40 additional cases
-cover the device tree delay, eight failed or dropped pin operations,
-four PMU mismatches, 19 pin checks and eight LTSSM faults. The
-power test separately exercises radio and pin cleanup after the PHY
-call. The log checker requires the release and power-off records
-in order.
+The [host model](../tests/wlan-reference/bit10-model.c) runs 274
+simulated boots for the release profile. It injects an all-ones
+value and a mismatch at each of the 30 reads. It also tests the
+device tree delay, failed or dropped pin operations, all 45 pin
+checks, ten PMU checks, persistent loss of the active PMU word
+during the last pair and ten LTSSM checks with two failure modes.
+The power test separately exercises radio and pin cleanup after
+the PHY call. The log checker requires all three pairs in order
+between the release and shutdown records.
 
 ### Pixel 8 reset release result
 
-The temporary NixOS kernel released PERST once and reasserted it
+The first temporary NixOS kernel released PERST once and reasserted it
 before restoring the Gen3 setting. All four LTSSM enable reads were
 zero. The PMU and UDBG pairs matched the powered retention test.
 
@@ -3117,10 +3128,42 @@ source observations. The release test performs none of these writes.
 | `0x1078` | Write `0x1` to disable DBI L1 exit |
 
 The [stock dump][dump] reads the first five offsets. The powered
-sequence already checks `0x1078`. Compare the five controller words
-before release, after the delay and after reassertion before
-considering any changes. A readback alone does not establish that a
-command can be reversed.
+sequence already checks `0x1078`.
+
+### Pixel 8 controller samples across reset
+
+On a second USB boot the driver took two matching samples of each
+word at each checkpoint. The last column applies the [stock
+operations][link] to the measured values using the [channel 1
+masks][elbi]. It predicts the writes. This test only read these
+five registers.
+
+| ELBI | Before release | After delay | Reset reasserted | Stock write |
+| --- | --- | --- | --- | --- |
+| `0x03bc` | `0` | `0` | `0` | `0x11` |
+| `0x03a0` | `0` | `0` | `0` | `0x2` |
+| `0x0074` | `0` | `0` | `0` | `0x1` |
+| `0x03a8` | `0x577` | `0x577` | `0x577` | `0` |
+| `0x0474` | `0` | `0` | `0` | `0x1` |
+
+Releasing PERST alone left all five readings unchanged. The PMU,
+APB and AXI clock gating fields in `0x03a8` stayed at 5, 7 and 7
+respectively. None of the five words matched the requested setup
+at the end of the delay.
+
+All ten LTSSM enable reads were zero. The driver verified PERST
+high immediately after release and around both delayed samples.
+The independent loop captured 182 pin samples, including 18 with
+WL_REG_ON high and CLKREQ on function 2. It missed the high
+interval on PERST. All 13 driver records matched UART and all
+eight follow-up clock and ELBI checks matched the idle state.
+
+After the restart into the regular USB image, PMU `0x3ec8` read
+`0xc0` twice. The 29 temporary controls were absent. Both
+boots passed automatic unlock and a 1 MiB USB echo. All 36 boot
+ranges, the slot flags and the encrypted volume header matched.
+The test did not access endpoint configuration space or establish
+a PCIe link.
 
 [exit-mode]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#43
 
@@ -3137,10 +3180,14 @@ command can be reversed.
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
-   target value at both checkpoints under reset. Build on the
-   [single release](#pixel-8-reset-release-result) by sampling the
-   [controller setup registers](#controller-setup-after-perst) with
-   link training still disabled.
+   target value at both checkpoints under reset. Use the
+   [measured baselines](#pixel-8-controller-samples-across-reset)
+   to test the first change at `0x03bc` in isolation. The stock
+   [turnoff path][turnoff-mode] clears bit 0 and sets bit 4.
+   That leaves `0x10` from `0x11`, so it does not demonstrate
+   restoration to zero. Check both bits on rollback and after
+   restart before combining this with later writes. Keep link
+   training disabled for that test.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
@@ -3155,6 +3202,7 @@ command can be reversed.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[turnoff-mode]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3503
 [after-config]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3564
 [machine-trace]: https://android.googlesource.com/kernel/common/+/514632557abd/kernel/power/suspend.c#466
 [reboot-chain]: https://android.googlesource.com/kernel/common/+/514632557abd/kernel/reboot.c#86
