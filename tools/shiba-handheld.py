@@ -189,14 +189,14 @@ def verify_stock(audit):
 
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
-                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, wlan_phy_test=False, wlan_retain_test=False):
+                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
     runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
                                           reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test)
+                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -229,8 +229,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("power_set", "power"), ("clkreq_set", "clkreq"),
                           ("powered_set", "powered-source"), ("powered_reset_set", "powered-reset"),
                           ("powered_cal_set", "powered-cal"),
-                          ("powered_sequence_set", "powered-sequence"), ("retain_set", "retain")):
-        required = wlan_retain_test if trigger == "retain" else wlan_phy_test
+                          ("powered_sequence_set", "powered-sequence"), ("retain_set", "retain"),
+                          ("release_set", "release")):
+        required = {"release": wlan_release_test, "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or
                 (f"shiba-wlan-{trigger}\0".encode() in raw) != required):
@@ -375,7 +376,7 @@ def write_legacy_kernel(stream, raw):
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
              keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
-             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, wlan_phy_test=False, wlan_retain_test=False):
+             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False):
     storage_follow = storage_follow or keymint_stage or development_root
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     verify_stock(json.loads(audit.read_bytes()))
@@ -384,7 +385,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                         storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test)
+                         storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
@@ -428,6 +429,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--wlan-release-test", action="store_true",
+                         help="USB-only one-shot PERST release with link training disabled")
     profile.add_argument("--wlan-retain-test", action="store_true",
                          help="USB-only PHY test with a one-shot channel 1 PMU bit 10 request")
     profile.add_argument("--wlan-phy-test", action="store_true",
@@ -479,7 +482,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.maintenance or args.keymint or args.keymint_test or args.reconnect or
             args.auto_reconnect or args.ufs_ready or args.ufs_geometry or
-            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage or args.development_root or args.wlan_phy_test or args.wlan_retain_test) and not args.v4_audit:
+            args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage or args.development_root or args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
     options = dict(maintenance=args.maintenance, keymint=args.keymint,
@@ -488,9 +491,10 @@ if __name__ == "__main__":
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,
                    storage_first=args.storage_first, storage_counter=args.storage_counter,
                    storage_third=args.storage_third, storage_last=args.storage_last, storage_pair=args.storage_pair, storage_walk=args.storage_walk, storage_open=args.storage_open, storage_missing=args.storage_missing, storage_fallback=args.storage_fallback, storage_ready=args.storage_ready, storage_generate=args.storage_generate, storage_follow=args.storage_follow,
-                   keymint_stage=args.keymint_stage, development_root=args.development_root or args.wlan_phy_test or args.wlan_retain_test,
-                   wlan_phy_test=args.wlan_phy_test or args.wlan_retain_test,
-                   wlan_retain_test=args.wlan_retain_test) if args.v4_audit else {}
+                   keymint_stage=args.keymint_stage, development_root=args.development_root or args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test,
+                   wlan_phy_test=args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test,
+                   wlan_retain_test=args.wlan_retain_test or args.wlan_release_test,
+                   wlan_release_test=args.wlan_release_test) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

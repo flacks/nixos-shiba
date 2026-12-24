@@ -145,6 +145,9 @@ set channel 1 PMU bit 10 under reset. The bit remained set after
 radio shutdown and was clear on return to the regular USB image.
 With the radio powered, [paired UDBG reads](docs/wlan-pcie.md#udbg-across-the-bit-10-request)
 returned the stock value `0x421` both before and after setting bit 10.
+A [separate USB test](docs/wlan-pcie.md#pixel-8-reset-release-result)
+released PERST once and verified reset again before restoring Gen3.
+All four link training enable reads were zero.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

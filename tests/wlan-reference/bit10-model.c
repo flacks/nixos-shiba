@@ -7,6 +7,12 @@
 
 #define HOST_BIT10
 #define CONFIG_SHIBA_WLAN_RETAIN_TEST 1
+#ifdef HOST_RELEASE
+#define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
+#define TEST_ACTION SHIBA_WLAN_RELEASE
+#else
+#define TEST_ACTION SHIBA_WLAN_RETAIN
+#endif
 static bool bit10_blocked;
 static int bit10_result;
 #include "fixture.h"
@@ -21,6 +27,11 @@ enum scenario {
     ISOLATE_BIT_LOST, ISOLATE_FOREIGN,
     ISOLATE_ERROR, ISOLATE_RETRY, ISOLATE_STUCK,
     RESTART_ISOLATED, RESTART_ACTIVE,
+#ifdef HOST_RELEASE
+    BAD_DELAY, HIGH_ERROR, HIGH_LATE, HIGH_DROP, LOW_ERROR, LOW_LATE,
+    LOW_DROP, LOW_STUCK, LOW_READ, PULSE_PMU, PULSE_PIN, LTSSM_ON, LTSSM_IO,
+#endif
+    SCENARIO_END
 };
 static const u32 unqualified[] = {0, 0xc1, 0x400, 0x4c1, 0x601, 0x6c1, ~0U};
 static enum scenario scenario;
@@ -31,6 +42,31 @@ static bool measuring;
 static bool sampling;
 static unsigned guards, start_pin;
 
+#ifdef HOST_RELEASE
+static bool releasing, active_ok;
+static unsigned raised, lowered, waits, ltssm, active_checks, pulse_start;
+
+/* Model the driven line separately from a GPIO setter's return code. */
+static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
+{
+    assert(releasing && pin == &rst && powered && rst.taken && en.taken && clkreq.taken);
+    assert(hold_l2 == 0xf00 && hold_exit == 1 && gen3_live == 0x12000);
+    assert(input == 4 && source == 7 && !strcmp(hold_order, "LXG"));
+    assert(latch == 0x400 && requests == 1 && gating_reads == 4);
+    if (value) {
+        assert(value == 1 && ltssm == 1 && !raised++ && !reset_high);
+        if (scenario == HIGH_ERROR) return -EIO;
+        if (scenario != HIGH_DROP) reset_high = true;
+        return scenario == HIGH_LATE ? -EIO : 0;
+    }
+    assert(raised && ++lowered <= 2);
+    if (scenario == LOW_STUCK || (scenario == LOW_ERROR && lowered == 1)) return -EIO;
+    if (scenario != LOW_DROP || lowered != 1) reset_high = false;
+    if (scenario == LOW_READ && lowered == 1) pin_fail = pin_step + 1;
+    return scenario == LOW_LATE && lowered == 1 ? -EIO : 0;
+}
+#endif
+
 static int observe(struct regmap *map, unsigned reg, unsigned *word)
 {
     int ret = regmap_read(map, reg, word);
@@ -38,6 +74,15 @@ static int observe(struct regmap *map, unsigned reg, unsigned *word)
     if (ret)
         return ret;
     *word |= latch;
+#ifdef HOST_RELEASE
+    if (releasing) {
+        active_checks++;
+        if (scenario == PULSE_PMU && position == active_checks)
+            *word &= ~0x400U;
+        assert(!active_ok);
+        active_ok = *word == 0x401;
+    }
+#endif
     if (sampling) {
         assert(pin_step == start_pin + 4 * (guards % 2 + 1));
         if (++guards == position && scenario == C800_PMU)
@@ -109,6 +154,9 @@ static int request(struct regmap *map, unsigned reg, u32 mask, u32 value)
 struct shiba_phy_io;
 static int measure_retain(struct shiba_phy_io *regs);
 static int measure_gating(const struct shiba_phy_io *regs, u32 *word);
+#ifdef HOST_RELEASE
+static int measure_release(struct shiba_phy_io *regs);
+#endif
 
 static u32 read_gating(void)
 {
@@ -129,6 +177,12 @@ static u32 read_gating(void)
 
 static void c800_delay(unsigned min, unsigned max)
 {
+#ifdef HOST_RELEASE
+    if (releasing) {
+        assert(reset_high && ltssm == 2 && !waits++ && min == 15000 && max == 17000);
+        return;
+    }
+#endif
     if (sampling) {
         assert(min == 10 && max == 20 && gating_reads == 2 * gating_waits + 1);
         gating_waits++;
@@ -139,12 +193,27 @@ static void c800_delay(unsigned min, unsigned max)
 static u32 read_bit10(void *p)
 {
     assert(!bit10_blocked);
+#ifdef HOST_RELEASE
+    if (releasing) {
+        assert(p == apb + 0x54 && active_ok);
+        active_ok = false;
+        assert(reset_high == (raised && !lowered));
+        assert(!reset_high || ltssm == 1 + waits);
+        ltssm++;
+        if (ltssm == position && scenario == LTSSM_ON) return 1;
+        if (ltssm == position && scenario == LTSSM_IO) return ~0U;
+        return 0;
+    }
+#endif
     return p == status + 0x100 ? read_gating() : readl(p);
 }
 
 static void write_bit10(u32 v, void *p)
 {
     assert(!bit10_blocked && p != status + 0x100);
+#ifdef HOST_RELEASE
+    assert(!releasing && !reset_high && p != apb + 0x54);
+#endif
     writel(v, p);
 }
 
@@ -154,6 +223,27 @@ static void write_bit10(u32 v, void *p)
 #define readl read_bit10
 #define writel write_bit10
 #include "driver.h"
+
+#ifdef HOST_RELEASE
+static int measure_release(struct shiba_phy_io *regs)
+{
+    assert(!releasing && regs->release_test && regs->retained == latch);
+    assert(!regs->uncertain && delay_checks == 1 && !raised);
+    releasing = true;
+    pulse_start = pin_step;
+    if (scenario == PULSE_PIN) pin_fail = pulse_start + position;
+    int ret = shiba_release_cycle(regs);
+    /* The surrounding hold model counts groups of four low-pin checks.
+     * A high PERST check samples direction and level separately. */
+    if (scenario == CLEAN_SET) assert(pin_step == pulse_start + 19);
+    if (scenario == PULSE_PIN) assert(pin_step >= pin_fail);
+    pin_step = pulse_start;
+    pin_fail = 0;
+    releasing = false;
+    bit10_blocked = regs->uncertain;
+    return ret;
+}
+#endif
 
 static int measure_gating(const struct shiba_phy_io *regs, u32 *word)
 {
@@ -187,7 +277,7 @@ static int measure_retain(struct shiba_phy_io *regs)
 static int shiba_wlan_sample(struct shiba_wlan_clocks *c, struct shiba_wlan_elbi *e,
                              enum shiba_wlan_action action)
 {
-    assert(c && e && action == SHIBA_WLAN_RETAIN && !calls);
+    assert(c && e && action == TEST_ACTION && !calls);
     calls++;
     powered = true;
     bool bad_down = scenario >= DOWN_BIT_LOST && scenario <= DOWN_ACTIVE;
@@ -227,7 +317,10 @@ static void run(void)
     bool bad_down = scenario >= DOWN_BIT_LOST && scenario <= DOWN_ACTIVE;
     bool changed = !pre && scenario != WRITE_REJECTED && scenario != WRITE_DROPPED;
 
-    assert(shiba_wlan_phy_trial(&port, &rst, &en, NULL, SHIBA_WLAN_RETAIN) == -EINVAL);
+    assert(shiba_wlan_phy_trial(&port, &rst, &en, NULL, TEST_ACTION) == -EINVAL);
+#ifdef HOST_RELEASE
+    bad_delay = scenario == BAD_DELAY;
+#endif
     latch = stale ? BIT(10) : 0;
     if (scenario == CLOCK_CHANGE || scenario == CLOCK_IO) {
         post_fail = position;
@@ -236,13 +329,46 @@ static void run(void)
     if (scenario == ISOLATE_ERROR) cleanup = ISOLATION_WRITE;
     if (scenario == ISOLATE_RETRY) cleanup = ISOLATION_RETRY;
     if (scenario == ISOLATE_STUCK) cleanup = ISOLATION_STUCK;
-    assert(shiba_wlan_trigger(SHIBA_WLAN_RETAIN, 0) == -EINVAL && !calls);
-    int ret = shiba_wlan_trigger(SHIBA_WLAN_RETAIN, 1);
+    assert(shiba_wlan_trigger(TEST_ACTION, 0) == -EINVAL && !calls);
+    int ret = shiba_wlan_trigger(TEST_ACTION, 1);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_RELEASE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_RETAIN, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PERST, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_POWERED_SEQUENCE, 1) == -EALREADY);
     assert(calls == 1 && !mapped && !claims && !low && !en.taken && !rst.taken && !clkreq.taken);
     assert(successes == (scenario == CLEAN_SET));
+#ifdef HOST_RELEASE
+    assert(delay_checks == 1);
+    if (bad_delay) {
+        assert(ret == -ENODEV && !requests && !sets && !raised && !reports);
+        return;
+    }
+    if (scenario >= HIGH_ERROR) {
+        bool no_high = (scenario == PULSE_PIN && position <= 4) ||
+                       (scenario >= PULSE_PMU && scenario != PULSE_PIN && position == 1);
+        bool unsafe = scenario == LOW_STUCK || scenario == LTSSM_ON || scenario == LTSSM_IO ||
+                      (scenario == PULSE_PMU && position == 4) ||
+                      (scenario == PULSE_PIN && position >= 16);
+        assert(raised == !no_high && !!lowered == !!raised);
+        assert(reset_high == (scenario == LOW_STUCK));
+        assert(bit10_blocked == unsafe && ret < 0 && !reports && errors);
+        assert(requests == 1 && clears == 1 && pmu.value == 0xc0 && latch == 0x400);
+        if (unsafe) {
+            assert(!strcmp(hold_order, "LXG") && !down_writes && !restore_writes);
+        } else {
+            assert(!strcmp(hold_order, "LXGgxl") && !nak && settle == 1);
+            assert(!level && gate == 0x10140 && down_writes == 10);
+        }
+        return;
+    }
+    if (scenario == CLEAN_SET) {
+        assert(raised == 1 && lowered == 1 && waits == 1 && !reset_high);
+        assert(ltssm == 4 && active_checks == 4 && reports == 7);
+        assert(!strcmp(info[1], "PERST levels=0/1/1/0 ltssm=0/0/0/0 delay_us=15000-17000\n"));
+    } else if (scenario < DOWN_BIT_LOST || stale) {
+        assert(!raised && !waits && !ltssm);
+    }
+#endif
     assert(latch == (changed ? 0x400U : 0U));
     if (stale) {
         assert(ret == -EBUSY && !requests && !sets && !clears && !steps && !reports);
@@ -264,12 +390,13 @@ static void run(void)
     assert(bit10_blocked == blocked);
     if (scenario == CLEAN_SET) {
         assert(gating_reads == 4 && guards == 4 && gating_waits == 2);
-        assert(!ret && !errors && reports == 6);
+        unsigned extra = TEST_ACTION == SHIBA_WLAN_RELEASE;
+        assert(!ret && !errors && reports == 6 + extra);
         assert(!strcmp(info[0], "PMU bit 10 active=00000401 samples=2 "
                                 "c800=00000421/00000421 pairs=2 restart required\n"));
-        assert(strstr(info[2], "checks=24\n"));
-        assert(strstr(info[4], "pmu=000004c1"));
-        assert(!strcmp(info[5], "PMA cal isolation=000004c0 analog=skipped\n"));
+        assert(strstr(info[2 + extra], "checks=24\n"));
+        assert(strstr(info[4 + extra], "pmu=000004c1"));
+        assert(!strcmp(info[5 + extra], "PMA cal isolation=000004c0 analog=skipped\n"));
     } else {
         assert(ret < 0 && errors && !reports);
         assert(logged("restart required"));
@@ -300,7 +427,7 @@ static void run(void)
 int main(void)
 {
     unsigned count = 0;
-    for (scenario = CLEAN_SET; scenario <= RESTART_ACTIVE; scenario++) {
+    for (scenario = CLEAN_SET; scenario < SCENARIO_END; scenario++) {
         unsigned limit = 1;
         if (scenario == C800_PIN)
             limit = 16;
@@ -315,6 +442,12 @@ int main(void)
             limit = 2;
         else if (scenario == CLOCK_CHANGE || scenario == CLOCK_IO)
             limit = 4 * POST_COUNT;
+#ifdef HOST_RELEASE
+        else if (scenario == PULSE_PMU || scenario == LTSSM_ON || scenario == LTSSM_IO)
+            limit = 4;
+        else if (scenario == PULSE_PIN)
+            limit = 19;
+#endif
         for (position = 1; position <= limit; position++) {
             pid_t child = fork();
             assert(child >= 0);
@@ -331,6 +464,7 @@ int main(void)
             count++;
         }
     }
-    printf("WLAN bit 10 driver passed %u simulated boots with one-shot and retained-bit checks.\n", count);
+    printf("WLAN %s driver passed %u simulated boots with one-shot and retained-bit checks.\n",
+           TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10", count);
     return 0;
 }

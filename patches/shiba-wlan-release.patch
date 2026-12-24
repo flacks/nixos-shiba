@@ -1,0 +1,295 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index ea4cbc7622562d3c26af541d9eae8fe455734be6..d1168022ae4a6d11506be64001e8b6028320b31e 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -87,7 +87,7 @@ config SHIBA_WLAN_PHY_TEST
+ 	  restoring isolation before the pins. Separate powered tests
+ 	  extend that cycle through controller reset, PHY calibration or
+ 	  the ordered L2 gating, L1 exit and Gen3 settings and rollback.
+-	  All actions keep the endpoint in reset.
++	  These actions keep the endpoint in reset.
+ 	  The triggers share one attempt. Keep disabled on ordinary development
+ 	  and installed kernels.
+ 
+@@ -101,6 +101,16 @@ config SHIBA_WLAN_RETAIN_TEST
+ 	  clear is known. Restart into a verified recovery kernel after
+ 	  the attempt, even on failure. Use only on a temporary USB boot.
+ 
++config SHIBA_WLAN_RELEASE_TEST
++	bool "Shiba one-shot Wi-Fi endpoint reset release"
++	depends on SHIBA_WLAN_RETAIN_TEST
++	help
++	  Add a separate debugfs action to release PERST once after the
++	  powered retention sequence. Leave link training disabled, wait
++	  for the board delay and verify reset before undoing Gen3.
++	  Use only on a temporary USB boot with a verified return image.
++	  Restart after any attempt, including an error.
++
+ config SHIBA_BOOTLOADER_REBOOT
+ 	bool "Shiba bootloader reboot on the inherited device tree"
+ 	depends on SHIBA_USB_HANDOFF && SYSCON_REBOOT_MODE=y
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 305f5fd77f0c4d800ef2491268c18fcf04ef5614..1c17a2680e397797c7db8b7837600faeffa35192 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -155,6 +155,9 @@ static const struct file_operations shiba_wlan_powered_sequence_fops;
+ #ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+ static const struct file_operations shiba_wlan_retain_fops;
+ #endif
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++static const struct file_operations shiba_wlan_release_fops;
++#endif
+ #endif
+ 
+ static int __init shiba_wlan_init(void)
+@@ -238,6 +241,10 @@ static int __init shiba_wlan_init(void)
+ 		debugfs_create_file("shiba-wlan-retain", 0200, NULL, NULL,
+ 				    &shiba_wlan_retain_fops);
+ #endif
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++		debugfs_create_file("shiba-wlan-release", 0200, NULL, NULL,
++				    &shiba_wlan_release_fops);
++#endif
+ #endif
+ 	}
+ 	return ret;
+@@ -502,6 +509,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_POWERED_CAL,
+ 	SHIBA_WLAN_POWERED_SEQUENCE,
+ 	SHIBA_WLAN_RETAIN,
++	SHIBA_WLAN_RELEASE,
+ 	SHIBA_WLAN_SETUP,
+ };
+ 
+@@ -549,6 +557,7 @@ struct shiba_phy_io {
+ 	struct gpio_desc *clkreq;
+ 	bool gating_test;
+ 	bool retain_test;
++	bool release_test;
+ 	bool uncertain;
+ 	u32 retained;
+ };
+@@ -566,6 +575,7 @@ struct shiba_phy_pll_trace {
+ 	struct shiba_pma_settings held;
+ 	struct shiba_pma_settings reverted;
+ 	u32 gating[4];
++	bool release_done;
+ 	u32 dbi_cap;
+ 	u32 eq_open;
+ 	u32 eq_closed;
+@@ -1098,7 +1108,7 @@ static int shiba_controller_reset(const struct shiba_phy_io *regs,
+ 
+ static int shiba_cal_eq_pair(const struct shiba_phy_io *regs, bool open,
+ 			     u32 expected_cap, u32 *word);
+-static int shiba_eq_cycle(const struct shiba_phy_io *regs,
++static int shiba_eq_cycle(struct shiba_phy_io *regs,
+ 			  struct shiba_phy_pll_trace *t, bool held);
+ 
+ static int shiba_hold_start(const struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t,
+@@ -1189,6 +1199,8 @@ static int shiba_hold_sequence(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 		ret = shiba_cal_eq_pair(regs, false, t->dbi_cap, &t->eq_closed);
+ 	if (!ret)
+ 		ret = shiba_eq_cycle(regs, t, true);
++	if (regs->uncertain)
++		return ret;
+ 	if (!ret)
+ 		ret = shiba_hold_check(regs, false, SHIBA_L2_HELD, 1, &s);
+ 	if (!pending)
+@@ -1553,8 +1565,74 @@ static int shiba_eq_restore(const struct shiba_phy_io *regs, struct shiba_phy_pl
+ 	return -EIO;
+ }
+ 
+-/* One stock request after calibration, before shutdown, with PERST held. */
+-static int shiba_eq_cycle(const struct shiba_phy_io *regs,
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++/* Read only LTSSM enable while the endpoint is out of reset. */
++static int shiba_release_check(struct shiba_phy_io *regs, bool high)
++{
++	unsigned int active;
++	int ret;
++
++	if (!high) {
++		ret = shiba_phy_active(regs);
++	} else {
++		ret = shiba_wlan_high(regs->perst);
++		if (!ret)
++			ret = shiba_phy_enable(regs);
++		if (!ret)
++			ret = regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &active);
++		if (!ret && active != (SHIBA_PHY_ACTIVE | BIT(10)))
++			ret = -EIO;
++	}
++	if (ret)
++		return ret;
++	if (readl(regs->elbi + SHIBA_APP_LTSSM_ENABLE)) {
++		regs->uncertain = true;
++		pr_err("LTSSM disable unconfirmed at PERST=%d\n", high);
++		return -EBUSY;
++	}
++	return 0;
++}
++
++static int shiba_release_cycle(struct shiba_phy_io *regs)
++{
++	int i, ret, low;
++
++	if (!regs->clkreq || !regs->retain_test || regs->retained != BIT(10))
++		return -EINVAL;
++	ret = shiba_release_check(regs, false);
++	if (ret)
++		return ret;
++
++	/* An error from the high request does not prove the pin stayed low. */
++	ret = gpiod_set_raw_value_cansleep(regs->perst, 1);
++	if (!ret)
++		ret = shiba_release_check(regs, true);
++	if (!ret) {
++		usleep_range(15000, 17000);
++		ret = shiba_release_check(regs, true);
++	}
++	for (i = 0; i < 2; i++) {
++		low = gpiod_set_raw_value_cansleep(regs->perst, 0);
++		if (!low)
++			low = shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_OUT);
++		if (!low)
++			break;
++		ret = ret ?: low;
++	}
++	if (low || regs->uncertain) {
++		regs->uncertain = true;
++		pr_err("PERST rollback low=%d error=%d\n", low, ret);
++		return ret ?: -EIO;
++	}
++	low = shiba_release_check(regs, false);
++	if (low)
++		regs->uncertain = true;
++	return ret ?: low;
++}
++#endif
++
++/* One stock Gen3 request with the endpoint initially held in reset. */
++static int shiba_eq_cycle(struct shiba_phy_io *regs,
+ 			  struct shiba_phy_pll_trace *t, bool held)
+ {
+ 	int ret, restore;
+@@ -1573,6 +1651,14 @@ static int shiba_eq_cycle(const struct shiba_phy_io *regs,
+ 	ret = shiba_cal_eq_pair(regs, false, t->dbi_cap, &t->eq_changed);
+ 	if (!ret && held)
+ 		ret = shiba_hold_check(regs, false, SHIBA_L2_HELD, 1, &t->held);
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++	if (!ret && held && regs->release_test && t->eq_changed == SHIBA_GEN3_TARGET) {
++		ret = shiba_release_cycle(regs);
++		if (regs->uncertain)
++			return ret;
++		t->release_done = !ret;
++	}
++#endif
+ 	restore = shiba_eq_restore(regs, t);
+ 	if (ret || restore || t->eq_changed != SHIBA_GEN3_TARGET) {
+ 		pr_err("Gen3 0890 read=%d observed=%08x restore=%d final=%08x\n",
+@@ -1691,7 +1777,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 	}
+ 	restore = shiba_phy_restore(map, before | regs->retained);
+ 	if (regs->retain_test) {
+-		if (!regs->retained || !trace.down_clocks_restored)
++		if (!regs->retained || !trace.down_clocks_restored ||
++		    (regs->release_test && !trace.release_done))
+ 			ret = ret ?: -EIO;
+ 		if (ret || restore)
+ 			pr_err("PMU bit 10 retained=%x uncertain=%d clocks_restored=%d isolation=%d restart required\n",
+@@ -1713,6 +1800,10 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 	if (!ret && regs->retain_test)
+ 		pr_info("PMU bit 10 active=%08x samples=2 c800=%08x/%08x pairs=2 restart required\n",
+ 			SHIBA_PHY_ACTIVE | regs->retained, trace.gating[0], trace.gating[1]);
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++	if (!ret && trace.release_done)
++		pr_info("PERST levels=0/1/1/0 ltssm=0/0/0/0 delay_us=15000-17000\n");
++#endif
+ 	if (!ret && action == SHIBA_WLAN_DBI_EQ)
+ 		pr_info("DBI Gen3 0890=%08x samples=2 0034=40 checks=4\n", eq[0]);
+ 	else if (!ret && action == SHIBA_WLAN_DBI_CAP)
+@@ -1805,7 +1896,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 				struct gpio_desc *enable, struct gpio_desc *clkreq,
+ 				enum shiba_wlan_action request)
+ {
+-	bool retain = request == SHIBA_WLAN_RETAIN;
++	bool retain = request == SHIBA_WLAN_RETAIN || request == SHIBA_WLAN_RELEASE;
+ 	enum shiba_wlan_action action = retain ? SHIBA_WLAN_SEQUENCE : request;
+ 	struct platform_device *pdev = to_platform_device(port);
+ 	struct shiba_wlan_clocks clocks;
+@@ -1822,6 +1913,15 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ #ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+ 		if (!clkreq)
+ 			return -EINVAL;
++		if (request == SHIBA_WLAN_RELEASE) {
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++			if (!shiba_cell(port->of_node, "perst-delay-us", 15000))
++				return -ENODEV;
++			regs.release_test = true;
++#else
++			return -EOPNOTSUPP;
++#endif
++		}
+ 		regs.retain_test = true;
+ #else
+ 		return -EOPNOTSUPP;
+@@ -2059,7 +2159,8 @@ static int shiba_clkreq_cycle(struct device *port, struct regmap *map,
+ 		ret = shiba_wlan_phy_trial(port, perst, enable, clkreq, action);
+ 		if (!ret)
+ 			ret = shiba_power_check(map, perst, enable, true,
+-						action == SHIBA_WLAN_RETAIN, NULL);
++						action == SHIBA_WLAN_RETAIN ||
++						action == SHIBA_WLAN_RELEASE, NULL);
+ 		if (!ret)
+ 			ret = shiba_clkreq_check(clkreq, true);
+ 		if (!ret)
+@@ -2092,6 +2193,10 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ #ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+ 	case SHIBA_WLAN_RETAIN:
+ 		return SHIBA_WLAN_RETAIN;
++#endif
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++	case SHIBA_WLAN_RELEASE:
++		return SHIBA_WLAN_RELEASE;
+ #endif
+ 	default:
+ 		return SHIBA_WLAN_OBSERVE;
+@@ -2119,7 +2224,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			return ret;
+ 	}
+ 
+-	/* Follow the stock GPIO order. Keep the PHY isolated throughout. */
++	/* Follow the stock GPIO order before running the selected PHY action. */
+ 	ret = gpiod_direction_output_raw(enable, 0);
+ 	if (!ret)
+ 		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_OUT);
+@@ -2148,7 +2253,8 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 	msleep(30);
+ 	if (!ret)
+ 		ret = shiba_power_check(map, perst, enable, false,
+-					action == SHIBA_WLAN_RETAIN, &final_pmu);
++					action == SHIBA_WLAN_RETAIN ||
++					action == SHIBA_WLAN_RELEASE, &final_pmu);
+ restore_enable:
+ 	if (shiba_power_low(enable, GPIO_LINE_DIRECTION_IN, &ret)) {
+ 		pr_err("WL_REG_ON low unconfirmed, leaving PERST untouched\n");
+@@ -2167,6 +2273,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 		ret = shiba_power_idle(port);
+ 	if (!ret && action != SHIBA_WLAN_OBSERVE)
+ 		pr_info("Powered %sCLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=%08x\n",
++			action == SHIBA_WLAN_RELEASE ? "release " :
+ 			action == SHIBA_WLAN_RETAIN ? "retain " :
+ 			action == SHIBA_WLAN_SEQUENCE ? "sequence " :
+ 			action == SHIBA_WLAN_RESET ? "reset " :
+@@ -2548,4 +2655,11 @@ static int shiba_wlan_retain_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_retain_fops, NULL, shiba_wlan_retain_set, "%llu\n");
+ #endif
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++static int shiba_wlan_release_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_RELEASE, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_release_fops, NULL, shiba_wlan_release_set, "%llu\n");
++#endif
+ #endif

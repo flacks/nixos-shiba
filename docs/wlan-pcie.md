@@ -3021,6 +3021,109 @@ device tree specified `perst-delay-us = 15000`. Both boots passed
 automatic unlock and a 1 MiB USB echo. The slot flags, encrypted
 volume header and all 36 boot ranges matched the baseline.
 
+## One endpoint reset release
+
+The temporary `wlanReleaseTestKernel` profile adds
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and one write-only control to
+the [retention profile](#one-retained-bit-under-perst). The packer
+and config checker take `--wlan-release-test`. All 29 controls
+share one attempt. No action runs on boot. The earlier retention
+control still holds PERST low.
+
+Use the same preflight as for retention. Verify the regular USB
+return image and passphrase recovery image first. Check the paired
+PMU readings, live device tree, idle clocks, ELBI and pins. Record
+the UART and sample the pins independently during the action.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-release'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect release < tools/shiba-wlan-pcie.sh
+```
+
+The driver requires a single `perst-delay-us` cell of 15000 on the
+Wi-Fi controller. It reuses the powered sequence through the
+[paired UDBG checks](#udbg-across-the-bit-10-request), then requires
+the Gen3 readback to equal `0x12000` with L2 gating and L1 exit
+still set. The [stock driver][link] releases PERST here.
+
+| Checkpoint | PERST | PMU | ELBI LTSSM enable |
+| --- | --- | --- | --- |
+| Before release | Low | `0x401` | 0 |
+| Immediately after release | High | `0x401` | 0 |
+| After a requested 15–17 ms sleep | High | `0x401` | 0 |
+| Before restoring Gen3 | Low | `0x401` | 0 |
+
+Each checkpoint also checks WL_REG_ON and CLKREQ. The driver
+never requests link training or reads the endpoint. It drives
+PERST high at most once. Even a failed high request leads to a
+low request. A failed low request or readback permits one more
+low request, preserving the original failure. An unconfirmed
+reset or unexpected LTSSM value stops further controller and
+clock access. The outer cleanup still attempts PHY isolation,
+pin restoration and radio shutdown. This path can leave clocks on.
+Restart through fastboot into the regular USB image after any
+attempt. Require both PMU reads to return `0xc0` again.
+
+The [host model](../tests/wlan-reference/bit10-model.c) runs 168
+simulated boots for the release profile. The 40 additional cases
+cover the device tree delay, eight failed or dropped pin operations,
+four PMU mismatches, 19 pin checks and eight LTSSM faults. The
+power test separately exercises radio and pin cleanup after the PHY
+call. The log checker requires the release and power-off records
+in order.
+
+### Pixel 8 reset release result
+
+The temporary NixOS kernel released PERST once and reasserted it
+before restoring the Gen3 setting. All four LTSSM enable reads were
+zero. The PMU and UDBG pairs matched the powered retention test.
+
+```text
+PERST levels=0/1/1/0 ltssm=0/0/0/0 delay_us=15000-17000
+Powered release CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0
+```
+
+Of 182 independent pin samples, 16 consecutive samples showed
+WL_REG_ON high with CLKREQ on function 2. PERST read low in the
+first twelve, high in one, then low in three. These software
+samples confirm the sequence. The delay in the log is the requested
+sleep range. The electrical pulse width was not measured.
+
+All ten driver records matched UART. All eight follow-up checks of
+the isolated clocks and ELBI matched the idle readings. UFS stayed
+active. The test did not establish endpoint readiness or a PCIe link.
+
+After a clean restart through fastboot the regular kernel reported
+`0xc0` twice and exposed none of the 29 temporary controls. Both
+boots passed automatic unlock and a 1 MiB USB echo. The encrypted
+header, all 36 boot ranges and the slot flags matched the baseline.
+
+### Controller setup after PERST
+
+The live channel 1 device tree reports `ip-ver = 0x986500`.
+The [public driver][link] uses the newer Q-channel branch for
+versions at or above `0x889500`. After the delay it performs these
+operations in order, before setting up the root complex. These are
+source observations. The release test performs none of these writes.
+
+| ELBI offset | Stock operation |
+| --- | --- |
+| `0x03bc` | Set [bit 0][exit-mode] and bit 4 for L1 exit and master NAK control |
+| `0x03a0` | Select manual link-down reset with `0x2` |
+| `0x0074` | Request transfer pending with `0x1` |
+| `0x03a8` | Clear the PMU, APB and AXI clock gating fields in bits 11–0 |
+| `0x0474` | Enable master NAK with `0x1` |
+| `0x1078` | Write `0x1` to disable DBI L1 exit |
+
+The [stock dump][dump] reads the first five offsets. The powered
+sequence already checks `0x1078`. Compare the five controller words
+before release, after the delay and after reassertion before
+considering any changes. A readback alone does not establish that a
+command can be reversed.
+
+[exit-mode]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#43
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -3034,11 +3137,10 @@ volume header and all 36 boot ranges matched the baseline.
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
-   target value at both checkpoints under reset. Model one PERST
-   release with link training disabled. Check the inherited
-   [15 ms delay][link], then verify PERST low again before unwinding
-   Gen3, L1 exit and L2 gating. Include failure paths for an
-   unconfirmed reset assertion before testing on hardware.
+   target value at both checkpoints under reset. Build on the
+   [single release](#pixel-8-reset-release-result) by sampling the
+   [controller setup registers](#controller-setup-after-perst) with
+   link training still disabled.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1

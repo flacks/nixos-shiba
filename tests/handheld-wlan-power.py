@@ -20,6 +20,7 @@ harness = r'''
 #include <string.h>
 #define CONFIG_SHIBA_WLAN_PHY_TEST 1
 #define CONFIG_SHIBA_WLAN_RETAIN_TEST 1
+#define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #define BIT(n) (1U << (n))
 #define SHIBA_PHY_ISOLATED 0xc0
 #define ZUMA_PHY_CTRL_PCIE_GEN3A_1 42
@@ -299,11 +300,12 @@ static const struct {
     {"powered calibration", SHIBA_WLAN_POWERED_CAL, SHIBA_WLAN_CAL},
     {"powered sequence", SHIBA_WLAN_POWERED_SEQUENCE, SHIBA_WLAN_SEQUENCE},
 };
+static enum shiba_wlan_action powered_action = SHIBA_WLAN_RETAIN;
 static int shiba_wlan_phy_trial(struct device *dev, struct gpio_desc *p, struct gpio_desc *e,
                                 struct gpio_desc *c, enum shiba_wlan_action action)
 {
     assert(powered && dev == &port);
-    assert(action == (scenario == NORMAL || scenario == ORIGINAL_CHECK ? trials[powered].inner : SHIBA_WLAN_RETAIN));
+    assert(action == (scenario == NORMAL || scenario == ORIGINAL_CHECK ? trials[powered].inner : powered_action));
     assert(c == &clk && p == &rst && e == &en && clk.claimed && rst.claimed && en.claimed);
     assert(!rst.input && !rst.level && !en.input && en.level && ticks == 32 && checks == 34);
     for (int i = 0; i < 5; i++) assert(fields[i]);
@@ -326,7 +328,7 @@ static int run(int at, int kind, int persistent)
     retained_reads = 0;
     en = rst = (struct gpio_desc){.input = true};
     enum shiba_wlan_action action = mux ? trials[powered].request : SHIBA_WLAN_POWER;
-    if (scenario != NORMAL && scenario != ORIGINAL_CHECK) action = SHIBA_WLAN_RETAIN;
+    if (scenario != NORMAL && scenario != ORIGINAL_CHECK) action = powered_action;
     int rc = shiba_wlan_perst_test(&port, &elbi, action);
     assert(!clk.claimed);
     for (int i = 0; i < 5; i++) assert(fields[i] == (persistent == i+3));
@@ -347,7 +349,9 @@ static int run(int at, int kind, int persistent)
         assert(!rc && reports == 1 && idle == 2 && highs == 1 && settle == 1 && off == 1);
         if (scenario == RETAINED) {
             assert(retained_reads == 2);
-            assert(!strcmp(report, "Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
+            if (powered_action == SHIBA_WLAN_RELEASE)
+                assert(!strcmp(report, "Powered release CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
+            else assert(!strcmp(report, "Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
         } else assert(strstr(report, "pmu=000000c0"));
         assert(cycles == !!powered && post == !!powered);
         if (mux) assert(ticks == 32 && checks == 34 + !!powered && writes == 10 && reads == 4);
@@ -390,6 +394,12 @@ int main(void)
         run(0, 0, 0);
     scenario = RETAINED;
     printf("WLAN retained-bit power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
+           exercise_mux());
+    powered_action = SHIBA_WLAN_RELEASE;
+    for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
+        run(0, 0, 0);
+    scenario = RETAINED;
+    printf("WLAN release power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
            exercise_mux());
 }
 '''

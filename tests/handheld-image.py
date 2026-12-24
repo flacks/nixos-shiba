@@ -10,11 +10,12 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--wlan-phy-test", "--wlan-retain-test")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
-retain = mode == "--wlan-retain-test"
+release = mode == "--wlan-release-test"
+retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
 development = mode == "--development-root" or phy
 if stage or development:
@@ -123,10 +124,10 @@ with tempfile.TemporaryDirectory() as tmp:
                          "down_set", "cal_set", "l2_set", "exit_set", "gating_set",
                          "cap_set", "eq_set", "cal_eq_set", "eq_cycle_set",
                          "hold_set", "sequence_set", "power_set", "clkreq_set", "powered_set",
-                         "powered_reset_set", "powered_cal_set", "powered_sequence_set", "retain_set"):
+                         "powered_reset_set", "powered_cal_set", "powered_sequence_set", "retain_set", "release_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
-                if not (retain if name == "retain_set" else phy):
+                if not {"release_set": release, "retain_set": retain}.get(name, phy):
                     wrong.append(f"{base} t {symbol}")
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
                 pack(dest, "Unexpected WLAN PHY test", kernel=altered)
@@ -140,9 +141,9 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-pma-sequence\0", b"shiba-wlan-power\0",
                             b"shiba-wlan-clkreq\0", b"shiba-wlan-powered-source\0",
                             b"shiba-wlan-powered-reset\0", b"shiba-wlan-powered-cal\0",
-                            b"shiba-wlan-powered-sequence\0", b"shiba-wlan-retain\0"):
+                            b"shiba-wlan-powered-sequence\0", b"shiba-wlan-retain\0", b"shiba-wlan-release\0"):
                 image = (kernel / "Image").read_bytes()
-                required = retain if trigger == b"shiba-wlan-retain\0" else phy
+                required = {b"shiba-wlan-retain\0": retain, b"shiba-wlan-release\0": release}.get(trigger, phy)
                 image = image.replace(trigger, b"X" * len(trigger)) if required else image + trigger
                 (altered / "Image").write_bytes(image)
                 (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")

@@ -36,6 +36,7 @@ assert 'debugfs_create_file("shiba-wlan-powered-reset", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-sequence", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-retain", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-release", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -220,8 +221,18 @@ static bool post_check(enum post_op op)
     post_step++;
     return post_step == post_fail;
 }
+#ifdef HOST_RELEASE
+static bool reset_high, bad_delay;
+static unsigned delay_checks;
+#endif
 static bool shiba_cell(int *node, const char *name, unsigned value)
 {
+#ifdef HOST_RELEASE
+    if (!strcmp(name, "perst-delay-us")) {
+        assert(cal_trial && node == port.of_node && value == 15000 && !delay_checks++);
+        return !bad_delay;
+    }
+#endif
     assert(cal_trial && node == port.of_node && !strcmp(name, "ep-device-type") && value == 1);
     return fault != OTHER_EP;
 }
@@ -282,6 +293,10 @@ static int shiba_clkreq_switch(struct gpio_desc *d, bool active) { assert(!d && 
 static void gpiochip_free_own_desc(struct gpio_desc *d) { assert(!d); }
 static int gpiod_get_direction(struct gpio_desc *d)
 {
+#ifdef HOST_RELEASE
+    if (d == &rst)
+        return bad_pin() ? GPIO_LINE_DIRECTION_IN : GPIO_LINE_DIRECTION_OUT;
+#endif
     assert(d == &en);
     if (post_pending() && post_check(POST_ENABLE))
         return post_invalid ? -EIO : GPIO_LINE_DIRECTION_IN;
@@ -289,6 +304,10 @@ static int gpiod_get_direction(struct gpio_desc *d)
 }
 static int gpiod_get_raw_value_cansleep(struct gpio_desc *d)
 {
+#ifdef HOST_RELEASE
+    if (d == &rst)
+        return bad_pin() ? -EIO : reset_high;
+#endif
     assert(d == &en);
     return !bad_pin();
 }
@@ -302,6 +321,10 @@ static int gpiod_direction_input(struct gpio_desc *d)
 }
 static int shiba_wlan_low(struct gpio_desc *d, int dir)
 {
+#ifdef HOST_RELEASE
+    if (d == &rst && reset_high)
+        return -EBUSY;
+#endif
     assert(rst.taken && en.taken && dir == (d == &rst && low ? 0 : 1));
     if ((dbi_trial || cal_eq_trial) && sets && !clears && d == &rst) dbi_checks++;
     if (powered) {
@@ -507,9 +530,11 @@ static int regmap_update_bits(struct regmap *m, unsigned reg, unsigned mask, uns
     assert(sets && clears < 2);
 #ifdef HOST_BIT10
     if (bit10_blocked) {
-        /* No further clock or analog access if the request could not be classified. */
+        /* An uncertain PMU request stops before Gen3. A failed PERST
+         * assertion stops with Gen3 set. Both must skip clock access. */
         assert(!settle && !down_writes && gate == 0x10141 && source == 7 && input == 4);
-        assert(!clears && hold_l2 == 0xf00 && hold_exit == 1 && hold_writes == 2);
+        assert(!clears && hold_l2 == 0xf00 && hold_exit == 1);
+        assert(hold_writes == (gen3_live == 0x12000 ? 3U : 2U));
     } else
 #endif
     if (joint_trial) {
@@ -1656,7 +1681,7 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         pin_step = 0;
 #ifdef HOST_BIT10
         assert(mode == SHIBA_WLAN_SEQUENCE);
-        mode = SHIBA_WLAN_RETAIN;
+        mode = TEST_ACTION;
 #endif
         ret = shiba_wlan_phy_trial(&port, &rst, &en, &clkreq, mode);
         assert(rst.taken && en.taken && clkreq.taken && low);
@@ -2435,12 +2460,16 @@ with tempfile.TemporaryDirectory() as tmp:
     pair = "shiba_gating_pair(regs, word)"
     assert driver.count(pair) == 1
     driver = driver.replace(pair, "measure_gating(regs, word)")
+    release = "ret = shiba_release_cycle(regs);"
+    assert driver.count(release) == 1
+    driver = driver.replace(release, "ret = measure_release(regs);")
     trigger = source[source.index("static int shiba_wlan_trigger"):source.index("static int shiba_wlan_perst_set(")]
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
-    subprocess.run([*cc, "-I", tmp, bit10, "-o", exe], check=True)
-    subprocess.run([exe], check=True)
+    for flags in ([], ["-DHOST_RELEASE"]):
+        subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
+        subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -2606,6 +2635,12 @@ retained = [isolated, active, baseline, sequence,
             calibrated, clocks.replace("000000c1", "000004c1"), cal_end.replace("000000c0", "000004c0"),
             done.replace("Powered ", "Powered retain ").replace("000000c0", "000004c0"), perst]
 valid += (retained,)
+pulse = "PERST levels=0/1/1/0 ltssm=0/0/0/0 delay_us=15000-17000"
+released = [isolated, active, pulse, *retained[2:-2], retained[-2].replace("retain", "release"), perst]
+valid += (released,)
+for field, bad in (("0/1/1/0", "0/1/1/1"), ("0/0/0/0", "0/1/0/0"), ("15000", "5000")):
+    invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
+invalid += ([isolated, active, pulse, *retained[2:]], [isolated, active, pulse, *released[2:]])
 for bad in ("00000420/00000421", "00000421/00000420", "ffffffff/00000421",
             "00000421/ffffffff", "00000421", "00000421/00000421/00000421"):
     invalid += ([isolated, active.replace("00000421/00000421", bad), *retained[2:]],)
@@ -2726,7 +2761,7 @@ for lines in valid + invalid:
         assert proc.returncode != 0 and not proc.stdout
 powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
-                   "retain": [retained]}
+                   "retain": [retained], "release": [released]}
 for kind, reports in powered_reports.items():
     for lines in reports:
         for expected in powered_reports:
