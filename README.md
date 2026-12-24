@@ -158,6 +158,9 @@ same boot. The effect of bit 4 remains unknown.
 The [manual link-down reset test](docs/wlan-pcie.md#pixel-8-link-down-reset-result)
 selected `0x2` at `0x03a0`, confirmed it under reset and restored
 zero before clearing L1 mode.
+The [transfer pending test](docs/wlan-pcie.md#pixel-8-transfer-pending-result)
+showed that the request at `0x0074` survives endpoint reset.
+Clearing it left the selector and L1 mode unchanged.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

@@ -39,6 +39,7 @@ assert 'debugfs_create_file("shiba-wlan-retain", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-release", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-mode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-linkdown", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pending", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -59,6 +60,8 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(SHIBA_MODE_TARGET, regs->elbi + SHIBA_EXIT_MODE);",
                                "writel(SHIBA_LINKDOWN_MANUAL, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);",
                                "writel(0, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);",
+                               "writel(1, regs->elbi + SHIBA_APP_XFER_PENDING);",
+                               "writel(0, regs->elbi + SHIBA_APP_XFER_PENDING);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
            for line in trial.splitlines() if "writel" in line)
 
@@ -81,12 +84,12 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[14][192];
+static char info[16][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
-static char messages[16][192];
+static char messages[20][192];
 #define pr_err(...) do { \
     assert(errors < ARRAY_SIZE(messages)); \
     snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
@@ -2482,7 +2485,8 @@ with tempfile.TemporaryDirectory() as tmp:
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
     for flags in ([], ["-DHOST_RELEASE"], ["-DHOST_RELEASE", "-DHOST_MODE"],
                   ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY"],
-                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN"]):
+                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN"],
+                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN", "-DHOST_PENDING"]):
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
@@ -2697,6 +2701,28 @@ for reset_mode, reset_sel in ((1, 2), (1, 0), (0, 0)):
                             (8, "03bc", 1-reset_mode), (9, "03bc", 1)):
         bad = re.sub(rf"{field}=[0-9a-f]{{8}}", f"{field}={value:08x}", selector[i])
         invalid += ([*selector[:i], bad, *selector[i+1:]],)
+transfers = []
+for mode_bit, sel, pending in ((1, 2, 1), (1, 2, 0), (1, 0, 0), (0, 0, 0)):
+    phases = (("before", 0, 0, 0), ("high", 0, 0, 0), ("changed", 1, 0, 0), ("selected", 1, 2, 0),
+              ("pending", 1, 2, 1), ("held", mode_bit, sel, pending), ("reset", mode_bit, sel, 0),
+              ("low", mode_bit, 0, 0), ("restored", 0, 0, 0))
+    words = [f"ELBI {label} 03bc={m:08x} 03a0={s:08x} 0074={p:08x} 03a8=00000577 0474=00000000 samples=2"
+             for label, m, s, p in phases]
+    transfer = [isolated, active, pulse.replace("checks=10", "checks=22"), *words,
+                *retained[2:-2], retained[-2].replace("retain", "pending"), perst]
+    transfers.append(transfer)
+    valid += (transfer,)
+    invalid += ([*transfer[:2], selectors[0][2], *transfer[3:]],
+                [*transfer[:-2], selectors[0][-2], perst], [*transfer[:3], *reversed(words), *transfer[12:]])
+    for i, line in enumerate(words, 3):
+        _, m, s, p = phases[i-3]
+        invalid += (transfer[:i] + transfer[i+1:],
+                    [*transfer[:i], line.replace("samples=2", "samples=1"), *transfer[i+1:]])
+        for field, value in (("03bc", 1-m), ("03a0", 2-s), ("0074", 1-p), ("03a8", 0), ("0474", 1)):
+            if i == 8 and field == "0074" and sel == 2:
+                continue  # Reset may clear pending before the first low pair.
+            bad = re.sub(rf"{field}=[0-9a-f]{{8}}", f"{field}={value:08x}", line)
+            invalid += ([*transfer[:i], bad, *transfer[i+1:]],)
 for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
                    ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
@@ -2830,7 +2856,8 @@ for lines in valid + invalid:
         assert proc.returncode != 0 and not proc.stdout
 powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
-                   "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors}
+                   "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
+                   "pending": transfers}
 for kind, reports in powered_reports.items():
     for lines in reports:
         for expected in powered_reports:

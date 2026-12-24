@@ -13,10 +13,10 @@ case "$#:$*" in
     0:) baseline=no ;;
     1:--baseline) baseline=yes ;;
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
-    '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|'2:--expect linkdown')
+    '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|'2:--expect linkdown'|'2:--expect pending')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -36,9 +36,14 @@ check_snapshot() {
                 s|^Powered release CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|release|
                 s|^Powered mode CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|mode|
                 s|^Powered linkdown CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|linkdown|
+                s|^Powered pending CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|pending|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000$|pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=14 delay_us=15000-17000$|mode-pulse|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=18 delay_us=15000-17000$|selector-pulse|
+                s|^PERST levels=0/1/1/0 ltssm=0 checks=22 delay_us=15000-17000$|pending-pulse|
+                /^pending-pulse$/,/^PMA settings /{
+                    s/^ELBI (before|high|changed|selected|pending|held|reset|low|restored) 03bc=0000000([01]) 03a0=0000000([02]) 0074=0000000([01]) 03a8=00000577 0474=00000000 samples=2$/\1-\2\3\4/
+                }
                 /^selector-pulse$/,/^PMA settings /{
                     s/^ELBI (before|high|changed|selected|reset|low|restored) 03bc=0000000([01]) 03a0=0000000([02]) 0074=00000000 03a8=00000577 0474=00000000 samples=2$/\1-\2-\3/
                 }
@@ -96,6 +101,9 @@ check_snapshot() {
         sed -E 's@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
+                s@/held-12[01]/reset-120/low-100/@/pending-cleared/@
+                s@/held-100/reset-100/low-100/@/pending-cleared/@
+                s@/held-000/reset-000/low-000/@/pending-cleared/@
                 s@/reset-0-0/low-0-0/@/selector-cleared/@')
     isolated='channel 1 resources verified, PHY isolation enabled'
     bypassed='channel 1 resources verified, PHY isolation bypassed'
@@ -117,6 +125,7 @@ check_snapshot() {
         "$isolated/active-retained/pulse/link-before/link-high/link-low/baseline/sequence/locks/clocks-retained/isolated-retained/release/perst/"|\
         "$isolated/active-retained/mode-pulse/mode-before/mode-high/mode-changed/mode-low/mode-restored/baseline/sequence/locks/clocks-retained/isolated-retained/mode/perst/"|\
         "$isolated/active-retained/selector-pulse/before-0-0/high-0-0/changed-1-0/selected-1-2/selector-cleared/restored-0-0/baseline/sequence/locks/clocks-retained/isolated-retained/linkdown/perst/"|\
+        "$isolated/active-retained/pending-pulse/before-000/high-000/changed-100/selected-120/pending-121/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/pending/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/powered-sequence/perst/"|\
         "$isolated/baseline/sequence/powered-gate/closed/unlocked/reset/calibrated/idle/powered-sequence/perst/"|\
         "$isolated/clocks/isolated/perst/"|\

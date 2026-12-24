@@ -5,7 +5,15 @@ static const bool selecting = true;
 #else
 static const bool selecting = false;
 #endif
-static unsigned mode_sets, mode_clears, phase_reads[7], phase_start[7];
+#ifdef HOST_PENDING
+static const bool transferring = true;
+static unsigned pending_clears;
+#else
+static const bool transferring = false;
+#endif
+static u32 pending_word;
+static unsigned pending_sets;
+static unsigned mode_sets, mode_clears, phase_reads[9], phase_start[9];
 static unsigned selections;
 #ifdef HOST_LINKDOWN
 static unsigned deselections;
@@ -19,6 +27,9 @@ static const u32 mode_readback = 0x11;
 
 static bool mode_success(void)
 {
+#ifdef HOST_PENDING
+    if (scenario == PENDING_RESET) return true;
+#endif
 #ifdef HOST_LINKDOWN
     if (scenario == SELECT_RESET) return true;
 #endif
@@ -28,11 +39,14 @@ static bool mode_success(void)
 static unsigned mode_phase(void)
 {
     if (!raised) return 0;
+    if (pending_sets && !lowered) return 4;
     if (selections && !lowered) return 3;
     if (!lowered) return mode_sets ? 2 : 1;
     if (selecting) {
-        if (selections && phase_reads[4] < 10) return 4;
-        return phase_reads[5] < 10 ? 5 : 6;
+        unsigned reset = transferring ? 6 : 4;
+        if (pending_sets && phase_reads[5] < 10) return 5;
+        if (selections && phase_reads[reset] < 10) return reset;
+        return phase_reads[reset+1] < 10 ? reset+1 : reset+2;
     }
     return phase_reads[3] < 10 ? 3 : 4;
 }
@@ -44,7 +58,8 @@ static u32 link_sample(void *p)
     unsigned i = n % 5, index = phase * 10 + n + 1;
 
     assert(n < 10 && p == apb + offsets[i] && !active_ok);
-    assert(reset_high == (phase == 1 || phase == 2 || (selecting && phase == 3)));
+    assert(reset_high == (phase == 1 || phase == 2 || (selecting && phase == 3) ||
+                          (transferring && phase == 4)));
     assert(waits == !!phase);
     assert(gen3_live == 0x12000 && latch == 0x400 && requests == 1);
     assert(hold_l2 == 0xf00 && hold_exit == 1 && source == 7 && input == 4);
@@ -52,7 +67,8 @@ static u32 link_sample(void *p)
     assert(ltssm == phase_start[phase] + n / 5);
     link_reads++;
     if (scenario == LINK_IO && position == index) return ~0U;
-    u32 value = i == 0 ? mode_word : i == 1 ? selector : i == 3 ? 0x577 : 0;
+    u32 value = i == 0 ? mode_word : i == 1 ? selector : i == 2 ? pending_word :
+                i == 3 ? 0x577 : 0;
     if (scenario == MODE_FOREIGN && position == phase * 5 + i + 1)
         return value ^ 0x80;
     return scenario == LINK_DRIFT && position == index ? value ^ 1 : value;
@@ -62,6 +78,25 @@ static void write_mode(u32 v, void *p)
 {
     assert(!active_ok && gen3_live == 0x12000);
     assert(latch == 0x400 && hold_l2 == 0xf00 && hold_exit == 1);
+#ifdef HOST_PENDING
+    if (p == apb + 0x74) {
+        assert(mode_sets == 1 && mode_word == 1 && !mode_clears);
+        assert(selections == 1 && selector == 2 && !deselections);
+        if (v) {
+            assert(v == 1 && !pending_word && !pending_sets++ && reset_high && !lowered);
+            assert(ltssm == 11 && active_checks == 11 && phase_reads[3] == 10);
+            if (scenario != PENDING_DROP) pending_word = scenario == PENDING_FOREIGN ? 2 : 1;
+        } else {
+            assert(!reset_high && lowered && pending_word == 1 && !pending_clears++);
+            assert(pending_sets == 1 && phase_reads[5] == 10 && ltssm == phase_start[5] + 2);
+            if (scenario != PENDING_STUCK) pending_word = 0;
+            if (scenario == CLEAR_SELECTOR_LOST) selector = 0;
+            if (scenario == CLEAR_MODE_LOST) mode_word = 0;
+        }
+        return;
+    }
+#endif
+    assert(!pending_word);
 #ifdef HOST_LINKDOWN
     if (p == apb + 0x3a0) {
         assert(mode_sets == 1 && mode_word == 1 && !mode_clears);
@@ -71,7 +106,8 @@ static void write_mode(u32 v, void *p)
             if (scenario != SELECT_DROP) selector = scenario == SELECT_FSM ? 1 : 2;
         } else {
             assert(!reset_high && lowered && selector == 2 && selections == 1 && !deselections++);
-            assert(phase_reads[4] == 10 && ltssm == phase_start[4] + 2);
+            unsigned reset = transferring ? 6 : 4;
+            assert(phase_reads[reset] == 10 && ltssm == phase_start[reset] + 2);
             if (scenario != DESELECT_DROP) selector = 0;
             if (scenario == DESELECT_MODE_LOST) mode_word = 0;
         }
@@ -89,7 +125,7 @@ static void write_mode(u32 v, void *p)
         if (scenario == MODE_FULL) mode_word = 0x11;
 #endif
     } else {
-        unsigned low_phase = selecting ? 5 : 3;
+        unsigned low_phase = transferring ? 7 : selecting ? 5 : 3;
         assert(!reset_high && lowered && mode_sets == 1);
 #ifdef HOST_LINKDOWN
         assert(mode_word == (scenario == MODE_FULL ? 0x11 : 1));
