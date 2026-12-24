@@ -351,6 +351,8 @@ static int run(int at, int kind, int persistent)
             assert(retained_reads == 2);
             if (powered_action == SHIBA_WLAN_RELEASE)
                 assert(!strcmp(report, "Powered release CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
+            else if (powered_action == SHIBA_WLAN_MODE)
+                assert(!strcmp(report, "Powered mode CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else assert(!strcmp(report, "Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
         } else assert(strstr(report, "pmu=000000c0"));
         assert(cycles == !!powered && post == !!powered);
@@ -400,6 +402,12 @@ int main(void)
         run(0, 0, 0);
     scenario = RETAINED;
     printf("WLAN release power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
+           exercise_mux());
+    powered_action = SHIBA_WLAN_MODE;
+    for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
+        run(0, 0, 0);
+    scenario = RETAINED;
+    printf("WLAN mode power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
            exercise_mux());
 }
 '''

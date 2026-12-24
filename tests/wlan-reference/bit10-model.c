@@ -9,7 +9,13 @@
 #define CONFIG_SHIBA_WLAN_RETAIN_TEST 1
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
+#ifdef HOST_MODE
+#define TEST_ACTION SHIBA_WLAN_MODE
+#define HIGH_CHECKS 9
+#else
 #define TEST_ACTION SHIBA_WLAN_RELEASE
+#define HIGH_CHECKS 7
+#endif
 #else
 #define TEST_ACTION SHIBA_WLAN_RETAIN
 #endif
@@ -31,6 +37,9 @@ enum scenario {
     BAD_DELAY, HIGH_ERROR, HIGH_LATE, HIGH_DROP, LOW_ERROR, LOW_LATE,
     LOW_DROP, LOW_STUCK, LOW_READ, PULSE_PMU, PULSE_PIN, LTSSM_ON, LTSSM_IO,
     LINK_IO, LINK_DRIFT, LOST_LOW,
+#ifdef HOST_MODE
+    IDLE_MODE, MODE_DROP, MODE_PARTIAL, CLEAR_DROP, AUTO_CLEAR, MODE_FOREIGN,
+#endif
 #endif
     SCENARIO_END
 };
@@ -48,6 +57,9 @@ static bool releasing, active_ok;
 static unsigned raised, lowered, waits, ltssm, active_checks, pulse_start;
 static unsigned link_reads, link_gaps;
 
+#ifdef HOST_MODE
+#include "mode-model.h"
+#else
 static u32 link_sample(void *p)
 {
     static const unsigned offsets[] = {0x3bc, 0x3a0, 0x74, 0x3a8, 0x474};
@@ -66,6 +78,8 @@ static u32 link_sample(void *p)
     return scenario == LINK_DRIFT && position == link_reads ? value ^ 1 : value;
 }
 
+#endif
+
 /* Model the driven line separately from a GPIO setter's return code. */
 static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
 {
@@ -82,6 +96,9 @@ static int gpiod_set_raw_value_cansleep(struct gpio_desc *pin, int value)
     assert(raised && ++lowered <= 2);
     if (scenario == LOW_STUCK || (scenario == LOW_ERROR && lowered == 1)) return -EIO;
     if (scenario != LOW_DROP || lowered != 1) reset_high = false;
+#ifdef HOST_MODE
+    if (!reset_high && scenario == AUTO_CLEAR) mode_word = 0;
+#endif
     if (scenario == LOW_READ && lowered == 1) pin_fail = pin_step + 1;
     return scenario == LOW_LATE && lowered == 1 ? -EIO : 0;
 }
@@ -202,7 +219,11 @@ static void c800_delay(unsigned min, unsigned max)
 #ifdef HOST_RELEASE
     if (releasing) {
         if (min == 10) {
+#ifdef HOST_MODE
+            assert(max == 20 && phase_reads[mode_phase()] == 5);
+#else
             assert(max == 20 && link_reads == 5 + 10 * link_gaps);
+#endif
             link_gaps++;
             return;
         }
@@ -226,7 +247,7 @@ static u32 read_bit10(void *p)
         assert(active_ok);
         active_ok = false;
         assert(reset_high == (raised && !lowered));
-        assert(!reset_high || (waits ? ltssm >= 4 && ltssm <= 6 : ltssm == 3));
+        assert(!reset_high || (waits ? ltssm >= 4 && ltssm < HIGH_CHECKS : ltssm == 3));
         ltssm++;
         if (ltssm == position && scenario == LTSSM_ON) return 1;
         if (ltssm == position && scenario == LTSSM_IO) return ~0U;
@@ -240,6 +261,12 @@ static void write_bit10(u32 v, void *p)
 {
     assert(!bit10_blocked && p != status + 0x100);
 #ifdef HOST_RELEASE
+#ifdef HOST_MODE
+    if (releasing) {
+        write_mode(v, p);
+        return;
+    }
+#endif
     assert(!releasing && !reset_high && p != apb + 0x54);
 #endif
     writel(v, p);
@@ -263,7 +290,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     int ret = shiba_release_cycle(regs, t);
     /* The surrounding hold model counts groups of four low-pin checks.
      * A high PERST check samples direction and level separately. */
-    if (scenario == CLEAN_SET) assert(pin_step == pulse_start + 45);
+    if (scenario == CLEAN_SET)
+        assert(pin_step == pulse_start + (TEST_ACTION == SHIBA_WLAN_MODE ? 63 : 45));
     if (scenario == PULSE_PIN) assert(pin_step >= pin_fail);
     pin_step = pulse_start;
     pin_fail = 0;
@@ -348,6 +376,9 @@ static void run(void)
     assert(shiba_wlan_phy_trial(&port, &rst, &en, NULL, TEST_ACTION) == -EINVAL);
 #ifdef HOST_RELEASE
     bad_delay = scenario == BAD_DELAY;
+#ifdef HOST_MODE
+    if (scenario == IDLE_MODE) idle_mode = 0x10;
+#endif
 #endif
     latch = stale ? BIT(10) : 0;
     if (scenario == CLOCK_CHANGE || scenario == CLOCK_IO) {
@@ -359,12 +390,21 @@ static void run(void)
     if (scenario == ISOLATE_STUCK) cleanup = ISOLATION_STUCK;
     assert(shiba_wlan_trigger(TEST_ACTION, 0) == -EINVAL && !calls);
     int ret = shiba_wlan_trigger(TEST_ACTION, 1);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_MODE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_RELEASE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_RETAIN, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PERST, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_POWERED_SEQUENCE, 1) == -EALREADY);
     assert(calls == 1 && !mapped && !claims && !low && !en.taken && !rst.taken && !clkreq.taken);
+#ifdef HOST_MODE
+    assert(successes == (scenario == CLEAN_SET || scenario == AUTO_CLEAR));
+    if (scenario == CLEAN_SET || scenario >= HIGH_ERROR) {
+        check_mode(ret);
+        return;
+    }
+#else
     assert(successes == (scenario == CLEAN_SET));
+#endif
 #ifdef HOST_RELEASE
     assert(delay_checks == 1);
     if (bad_delay) {
@@ -493,6 +533,18 @@ int main(void)
             limit = 30;
         else if (scenario == LOST_LOW)
             limit = 2;
+#ifdef HOST_MODE
+        if (scenario == PULSE_PMU || scenario == LTSSM_ON || scenario == LTSSM_IO)
+            limit = 14;
+        else if (scenario == PULSE_PIN)
+            limit = 63;
+        else if (scenario == LINK_IO || scenario == LINK_DRIFT)
+            limit = 50;
+        else if (scenario == MODE_FOREIGN)
+            limit = 25;
+        else if (scenario == MODE_PARTIAL)
+            limit = 2;
+#endif
 #endif
         for (position = 1; position <= limit; position++) {
             pid_t child = fork();
@@ -511,6 +563,7 @@ int main(void)
         }
     }
     printf("WLAN %s driver passed %u simulated boots with one-shot and retained-bit checks.\n",
+           TEST_ACTION == SHIBA_WLAN_MODE ? "L1 mode" :
            TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10", count);
     return 0;
 }

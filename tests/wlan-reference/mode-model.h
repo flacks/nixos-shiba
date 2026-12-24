@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Included by the release model. Controller state is independent of the driver. */
+static unsigned mode_sets, mode_clears, phase_reads[5], phase_start[5];
+static u32 mode_word;
+
+static unsigned mode_phase(void)
+{
+    if (!raised) return 0;
+    if (!lowered) return mode_sets ? 2 : 1;
+    return phase_reads[3] < 10 ? 3 : 4;
+}
+
+static u32 link_sample(void *p)
+{
+    static const unsigned offsets[] = {0x3bc, 0x3a0, 0x74, 0x3a8, 0x474};
+    unsigned phase = mode_phase(), n = phase_reads[phase]++;
+    unsigned i = n % 5, index = phase * 10 + n + 1;
+
+    assert(n < 10 && p == apb + offsets[i] && !active_ok);
+    assert(reset_high == (phase == 1 || phase == 2) && waits == !!phase);
+    assert(gen3_live == 0x12000 && latch == 0x400 && requests == 1);
+    assert(hold_l2 == 0xf00 && hold_exit == 1 && source == 7 && input == 4);
+    if (!n) phase_start[phase] = ltssm;
+    assert(ltssm == phase_start[phase] + n / 5);
+    link_reads++;
+    if (scenario == LINK_IO && position == index) return ~0U;
+    u32 value = i == 0 ? mode_word : i == 3 ? 0x577 : 0;
+    if (scenario == MODE_FOREIGN && position == phase * 5 + i + 1)
+        return value ^ 0x80;
+    return scenario == LINK_DRIFT && position == index ? value ^ 1 : value;
+}
+
+static void write_mode(u32 v, void *p)
+{
+    assert(p == apb + 0x3bc && !active_ok && gen3_live == 0x12000);
+    assert(latch == 0x400 && hold_l2 == 0xf00 && hold_exit == 1);
+    if (v) {
+        assert(v == 0x11 && !mode_word && reset_high && waits == 1 && !lowered);
+        assert(ltssm == 7 && active_checks == 7 && !mode_sets++);
+        assert(phase_reads[0] == 10 && phase_reads[1] == 10 && link_gaps == 2);
+        if (scenario != MODE_DROP) mode_word = v;
+        if (scenario == MODE_PARTIAL) mode_word = position == 1 ? 1 : 0x10;
+    } else {
+        assert(!reset_high && lowered && mode_sets == 1 && mode_word == 0x11);
+        assert(phase_reads[3] == 10 && ltssm == phase_start[3] + 2 && !mode_clears++);
+        if (scenario != CLEAR_DROP) mode_word = 0;
+    }
+}
+
+static bool logged(const char *text);
+
+static void check_mode(int ret)
+{
+    if (scenario == IDLE_MODE) {
+        assert(ret == -EBUSY && !requests && !sets && !raised && !reports);
+        return;
+    }
+    if (scenario == CLEAN_SET || scenario == AUTO_CLEAR) {
+        assert(!ret && !errors && reports == 12 && !reset_high);
+        assert(mode_sets == 1 && mode_clears == (scenario != AUTO_CLEAR) && !mode_word);
+        assert(ltssm == 14 && active_checks == 14 && link_reads == 50 && link_gaps == 5);
+        assert(!strcmp(info[1], "PERST levels=0/1/1/0 ltssm=0 checks=14 delay_us=15000-17000\n"));
+        const char *labels[] = {"before", "high", "changed", "low", "restored"};
+        for (unsigned i = 0; i < 5; i++) {
+            char expected[192];
+            unsigned word = i == 2 || (i == 3 && scenario != AUTO_CLEAR) ? 0x11 : 0;
+            snprintf(expected, sizeof(expected),
+                     "ELBI %s 03bc=%08x 03a0=00000000 0074=00000000 "
+                     "03a8=00000577 0474=00000000 samples=2\n", labels[i], word);
+            assert(!strcmp(info[2+i], expected));
+        }
+    } else {
+        bool sample = scenario == LINK_IO || scenario == LINK_DRIFT;
+        bool no_high = (scenario == PULSE_PIN && position <= 12) ||
+                       ((scenario == PULSE_PMU || scenario == LTSSM_ON ||
+                         scenario == LTSSM_IO) && position <= 3) ||
+                       (sample && position <= 10) || (scenario == MODE_FOREIGN && position <= 5);
+        bool unsafe = scenario == LOW_STUCK || scenario == LTSSM_ON || scenario == LTSSM_IO ||
+                      scenario == LOST_LOW || (scenario == PULSE_PMU && position >= 10) ||
+                      (scenario == PULSE_PIN && position >= 44) || (sample && position > 30) ||
+                      (scenario == MODE_FOREIGN && position > 15) ||
+                      scenario == MODE_PARTIAL || scenario == CLEAR_DROP;
+        assert(ret < 0 && !reports && errors && bit10_blocked == unsafe);
+        assert(raised == !no_high && !!lowered == !!raised && reset_high == (scenario == LOW_STUCK));
+        if (sample || scenario == MODE_FOREIGN) {
+            unsigned phase = (position - 1) / (sample ? 10 : 5);
+            unsigned n = (position - 1) % 10 + 1;
+            assert(phase_reads[phase] == (!sample ? 10 :
+                   n + (scenario == LINK_DRIFT && n <= 5 ? 5 : 0)));
+            assert(mode_sets == (phase >= 2) && mode_clears == (phase == 2 || phase == 4));
+        }
+        assert(logged("ELBI mode requested=11") == !!mode_sets);
+        if (mode_sets) {
+            assert(logged("clear_requested=1") == !!mode_clears);
+            assert(logged("clear_requested=0") == !mode_clears);
+        }
+        if (sample && position > 20) {
+            const char *labels[] = {"changed", "low", "final"};
+            unsigned bad = (position - 21) / 10;
+            char expected[96];
+            snprintf(expected, sizeof(expected), "ELBI mode %s pair error=%d", labels[bad],
+                     scenario == LINK_IO ? -EIO : -EAGAIN);
+            assert(logged(expected));
+            snprintf(expected, sizeof(expected), "ELBI mode %s 03bc=", labels[bad]);
+            assert(!logged(expected));
+            if (bad == 1) assert(logged("ELBI mode final not sampled"));
+        }
+        if (scenario == MODE_PARTIAL) {
+            assert(logged(position == 1 ? "low 03bc=00000001" : "low 03bc=00000010"));
+            assert(logged("ELBI mode final not sampled"));
+        }
+        if (scenario == CLEAR_DROP) assert(logged("ELBI mode final 03bc=00000011"));
+        if (scenario == LOW_STUCK) assert(logged("ELBI mode low not sampled"));
+        if (scenario == MODE_DROP) assert(mode_sets && !mode_clears);
+        if (scenario == MODE_PARTIAL) assert(mode_sets && !mode_clears && mode_word);
+        if (scenario == CLEAR_DROP) assert(mode_clears && mode_word == 0x11);
+        if (unsafe) {
+            assert(!strcmp(hold_order, "LXG") && !down_writes && !restore_writes);
+            assert(clears == 1 && pmu.value == 0xc0);
+            return;
+        }
+    }
+    assert(!mode_word && !strcmp(hold_order, "LXGgxl") && !nak && settle == 1);
+    assert(!level && gate == 0x10140 && down_writes == 10 && restore_writes == 1);
+    assert(requests == 1 && clears == 1 && pmu.value == 0xc0 && latch == 0x400);
+}

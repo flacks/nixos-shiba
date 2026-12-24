@@ -230,8 +230,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("powered_set", "powered-source"), ("powered_reset_set", "powered-reset"),
                           ("powered_cal_set", "powered-cal"),
                           ("powered_sequence_set", "powered-sequence"), ("retain_set", "retain"),
-                          ("release_set", "release")):
-        required = {"release": wlan_release_test, "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
+                          ("release_set", "release"), ("mode_set", "mode")):
+        required = {"release": wlan_release_test, "mode": wlan_release_test,
+                    "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or
                 (f"shiba-wlan-{trigger}\0".encode() in raw) != required):
@@ -430,7 +431,7 @@ if __name__ == "__main__":
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--wlan-release-test", action="store_true",
-                         help="USB-only one-shot PERST release with link training disabled")
+                         help="USB-only one-shot PERST release or L1 mode test with link training disabled")
     profile.add_argument("--wlan-retain-test", action="store_true",
                          help="USB-only PHY test with a one-shot channel 1 PMU bit 10 request")
     profile.add_argument("--wlan-phy-test", action="store_true",

@@ -151,6 +151,10 @@ On a second boot, [paired reads of five PCIe controller registers](docs/wlan-pci
 showed that releasing reset left all five unchanged. Each still
 differed from the stock driver's next setting. Link training
 stayed disabled throughout both tests.
+The [first L1 mode test](docs/wlan-pcie.md#pixel-8-l1-mode-result)
+stopped with an I/O error during reset cleanup. The register and
+clocks matched the idle baseline after a restart. Restoration
+on the same boot remains unverified.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

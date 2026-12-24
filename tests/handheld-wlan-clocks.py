@@ -23,7 +23,12 @@ pll = source[source.index("static int shiba_pll_stop"):source.index("static int 
 restore = source.index("static int shiba_eq_restore")
 cycle = source.index("static int shiba_eq_cycle", restore)
 observe = source.index("static int shiba_phy_observe", cycle)
-for fn, value in ((source[restore:cycle], "IDLE"), (source[cycle:observe], "TARGET")):
+mode_restore = source.index("static int shiba_mode_restore", restore)
+mode_set = source.index("static int shiba_release_cycle", mode_restore)
+for fn, value in ((source[mode_restore:mode_set], "0"), (source[mode_set:cycle], "SHIBA_MODE_TARGET")):
+    assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
+        f"writel({value}, regs->elbi + SHIBA_EXIT_MODE);"]
+for fn, value in ((source[restore:mode_restore], "IDLE"), (source[cycle:observe], "TARGET")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
         f"writel(SHIBA_GEN3_{value}, regs->dbi_eq);"]
 assert "writel" not in helper + source.replace(pll, "").replace(source[restore:observe], "")
@@ -51,6 +56,7 @@ struct platform_device { struct device dev; } pci = { .dev.of_node = &node };
 struct resource { unsigned start, size; } elbi = {0x13120000, 0x2000};
 #define resource_size(r) ((r)->size)
 enum fault {
+    MODE_SET, BAD_NAK,
     NORMAL, CLAIM, MAP, TOP_ERR, TOP_BUSY, LOCAL_BUSY, TOP_DIFF, LOCAL_DIFF,
     PORT_CLOCK, PHY_CLOCK, HANDLES, DOMAIN, BAD_PMU, BYPASS, NO_ELBI,
     ELBI_CLAIM, ELBI_MAP, LIVE, BAD_SEL, BAD_SOFT, RESET_DIFF, PMU_DIFF, CLOCK_DIFF,
@@ -181,6 +187,14 @@ static u32 readl(void *p)
     if (attached) {
         const unsigned local[] = {0x54, 0x3a0, 0x3a4, 0x80, 0x3d8};
         const int count = setup ? 5 : 3;
+#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+        if (setup && controls >= 10) {
+            assert(checks == 1 && controls < 12 && reserved && mapped && refs);
+            assert(p == regs + 0x3bc);
+            if (++controls == bad_control) return ~0U;
+            return (fault == MODE_SET ? 0x11U : 0U) ^ (controls == unstable_control);
+        }
+#endif
         const int index = controls % count;
         assert(checks == 1 && controls < 2 * count && reserved && mapped && refs);
         assert(p == regs + local[index]);
@@ -191,6 +205,9 @@ static u32 readl(void *p)
         if (index >= 3) {
             assert(setup);
             u32 val = fault == SETUP_OTHER ? 0 : index == 3 ? 4 : 1;
+#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+            if (index == 4 && fault != BAD_NAK) val = 0;
+#endif
             return val ^ (controls == unstable_control);
         }
         if (fault == BAD_SOFT) return ~0U;
@@ -335,7 +352,11 @@ static void test_elbi(enum fault mode, int error, int expected)
         assert(!result.ltssm_enable && !result.linkdown_reset && result.soft_reset == 15);
         if (setup) {
             assert(result.device_type == (mode == SETUP_OTHER ? 0 : 4));
+#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+            assert(!result.slv_pend_sel_nak && result.exit_mode == (mode == MODE_SET ? 0x11U : 0U));
+#else
             assert(result.slv_pend_sel_nak == (mode == SETUP_OTHER ? 0 : 1));
+#endif
         }
     }
 }
@@ -401,22 +422,32 @@ int main(void)
     test_elbi(CLOCK_DIFF, -EAGAIN, 6);
     test_elbi(NORMAL, 0, 6);
     setup = true;
-    test_elbi(NORMAL, 0, 10);
+#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+    const int total = 12;
+    test_elbi(MODE_SET, 0, total);
+    test_elbi(SETUP_OTHER, -EBUSY, 10);
+    test_elbi(BAD_NAK, -EBUSY, 10);
+#else
+    const int total = 10;
     test_elbi(SETUP_OTHER, 0, 10);
+#endif
+    test_elbi(NORMAL, 0, total);
     test_elbi(BYPASS, -EBUSY, 0);
     test_elbi(LIVE, -EBUSY, 1);
     test_elbi(WRONG_RESET, -EBUSY, 3);
     test_elbi(SOFT_ACTIVE, -EBUSY, 3);
     test_elbi(RESET_DIFF, -EBUSY, 8);
-    test_elbi(PMU_DIFF, -EAGAIN, 10);
-    test_elbi(CLOCK_DIFF, -EAGAIN, 10);
+    test_elbi(PMU_DIFF, -EAGAIN, total);
+    test_elbi(CLOCK_DIFF, -EAGAIN, total);
     for (changed = 0; changed < 27; changed++) test_elbi(NORMAL, -EAGAIN, 0);
     changed = -1;
-    for (bad_control = 1; bad_control <= 10; bad_control++)
+    for (bad_control = 1; bad_control <= total; bad_control++)
         test_elbi(NORMAL, bad_control == 1 || bad_control == 6 ? -EBUSY : -EIO, bad_control);
     bad_control = 0;
     for (unstable_control = 9; unstable_control <= 10; unstable_control++)
         test_elbi(NORMAL, -EAGAIN, 10);
+    for (unstable_control = 11; unstable_control <= total; unstable_control++)
+        test_elbi(NORMAL, -EAGAIN, total);
     unstable_control = 0;
     setup = false;
     assert(!gets);
@@ -448,11 +479,12 @@ int main(void)
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "clocks"
-    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", "-x", "c", "-", "-o", exe],
-                   input=types + top + model + pins + body + cases, text=True, check=True)
-    subprocess.run([exe], check=True)
+    for flags in ([], ["-DCONFIG_SHIBA_WLAN_RELEASE_TEST"]):
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", *flags, "-x", "c", "-", "-o", exe],
+                       input=types + top + model + pins + body + cases, text=True, check=True)
+        subprocess.run([exe], check=True)
 print("WLAN clock and ELBI reads passed ownership, PM, 27 clock changes, isolation and PERST rollback tests.")
-print("Paired ELBI setup reads passed 10 register failures, two unstable values and reset checks.")
+print("Paired ELBI setup reads passed register failures, unstable values and idle L1 mode checks.")
 
 action = source[source.index("enum shiba_wlan_action {"):source.index("#ifdef CONFIG_SHIBA_WLAN_PHY_TEST", source.index("enum shiba_wlan_action {"))]
 setter = source[source.index("static int shiba_wlan_trigger"):source.index("DEFINE_DEBUGFS_ATTRIBUTE")]
@@ -484,6 +516,7 @@ powered_cal_setter = source[source.index("static int shiba_wlan_powered_cal_set"
 powered_sequence_setter = source[source.index("static int shiba_wlan_powered_sequence_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_powered_sequence_fops")]
 retain_setter = source[source.index("static int shiba_wlan_retain_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_retain_fops")]
 release_setter = source[source.index("static int shiba_wlan_release_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_release_fops")]
+mode_setter = source[source.index("static int shiba_wlan_mode_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_mode_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -538,6 +571,7 @@ int main(void)
     assert(shiba_wlan_powered_sequence_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_retain_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_release_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_mode_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -580,6 +614,8 @@ int main(void)
         assert(shiba_wlan_retain_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_RELEASE)
         assert(shiba_wlan_release_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_MODE)
+        assert(shiba_wlan_mode_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_SEQUENCE)
         assert(shiba_wlan_powered_sequence_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
@@ -624,6 +660,7 @@ int main(void)
     assert(shiba_wlan_powered_sequence_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_retain_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_release_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_mode_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -658,6 +695,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_POWERED_CAL"), ("-EIO", "SHIBA_WLAN_POWERED_CAL"),
                              ("0", "SHIBA_WLAN_RETAIN"), ("-EIO", "SHIBA_WLAN_RETAIN"),
                              ("0", "SHIBA_WLAN_RELEASE"), ("-EIO", "SHIBA_WLAN_RELEASE"),
+                             ("0", "SHIBA_WLAN_MODE"), ("-EIO", "SHIBA_WLAN_MODE"),
                              ("0", "SHIBA_WLAN_POWERED_SEQUENCE"), ("-EIO", "SHIBA_WLAN_POWERED_SEQUENCE"),
                              ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
@@ -668,7 +706,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        l2_setter + exit_setter + gating_setter + cap_setter + eq_setter + cal_eq_setter +
                        eq_cycle_setter + hold_setter + sequence_setter + power_setter +
                        clkreq_setter + powered_setter + powered_reset_setter + powered_cal_setter +
-                       powered_sequence_setter + retain_setter + release_setter + trigger,
+                       powered_sequence_setter + retain_setter + release_setter + mode_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All twenty-nine WLAN triggers share one request even after an error.")
+print("All thirty WLAN triggers share one request even after an error.")

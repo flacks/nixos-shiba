@@ -37,6 +37,7 @@ assert 'debugfs_create_file("shiba-wlan-powered-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-sequence", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-retain", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-release", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-mode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -48,11 +49,14 @@ sys.path.insert(0, str(Path(__file__).parent / "wlan-reference"))
 from reset_trace import PROGRAM
 program = ", ".join(("pma" if s[0] == "P" else "pcs") + " + 0x" + s[1:] for s in PROGRAM.split())
 elbi = source[source.index("#define SHIBA_APP_LTSSM_ENABLE"):source.index("static bool shiba_wlan_clocks_match")]
-elbi_read = source[source.index("static int shiba_wlan_elbi_read"):source.index("static int shiba_wlan_elbi_pair")]
+elbi_read = source[source.index("static int shiba_wlan_elbi_read"):source.index(
+    "#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST", source.index("return s->slv_pend_sel_nak"))]
 assert "regmap_write(" not in trial
 assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                           ", regs->phy + SHIBA_PHY_INPUT);", ", regs->elbi + SHIBA_SOFT_RESET);"))
-           or line.strip() in ("writel(SHIBA_GEN3_TARGET, regs->dbi_eq);", "writel(SHIBA_GEN3_IDLE, regs->dbi_eq);")
+           or line.strip() in ("writel(SHIBA_GEN3_TARGET, regs->dbi_eq);", "writel(SHIBA_GEN3_IDLE, regs->dbi_eq);",
+                               "writel(SHIBA_MODE_TARGET, regs->elbi + SHIBA_EXIT_MODE);",
+                               "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
            for line in trial.splitlines() if "writel" in line)
 
 model = r"""
@@ -74,14 +78,14 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[10][192];
+static char info[12][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
-static char messages[8][192];
+static char messages[12][192];
 #define pr_err(...) do { \
-    assert(errors < 8); \
+    assert(errors < ARRAY_SIZE(messages)); \
     snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
 } while (0)
 typedef uint32_t u32;
@@ -223,6 +227,9 @@ static bool post_check(enum post_op op)
 }
 #ifdef HOST_RELEASE
 static bool reset_high, bad_delay;
+#ifdef HOST_MODE
+static u32 idle_mode;
+#endif
 static unsigned delay_checks;
 #endif
 static bool shiba_cell(int *node, const char *name, unsigned value)
@@ -383,6 +390,9 @@ static int shiba_wlan_clock_pair(struct device *dev, struct shiba_wlan_clocks *c
 {
     assert(setup == (reset_trial || dbi_trial || powered) && low && waited == 1 && dev == &port && clocks);
     *elbi = (struct shiba_wlan_elbi){.soft_reset = fault == RESET ? 13 : 15, .device_type = 4};
+#ifdef HOST_MODE
+    elbi->exit_mode = idle_mode;
+#endif
     if (fault == BASE_TYPE) elbi->device_type = 3;
     if (fault == BASE_NAK) elbi->slv_pend_sel_nak = 1;
     return fault == CLOCK ? -EAGAIN : 0;
@@ -2467,7 +2477,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
-    for flags in ([], ["-DHOST_RELEASE"]):
+    for flags in ([], ["-DHOST_RELEASE"], ["-DHOST_RELEASE", "-DHOST_MODE"]):
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
@@ -2641,6 +2651,22 @@ links = [f"ELBI {phase} 03bc={i:08x} 03a0=00000000 0074=00000001 03a8=00000fff 0
 released = [isolated, active, pulse, *links, *retained[2:-2],
             retained[-2].replace("retain", "release"), perst]
 valid += (released,)
+modes = []
+for low in (0, 0x11):
+    phases = (("before", 0), ("high", 0), ("changed", 0x11), ("low", low), ("restored", 0))
+    words = [f"ELBI {label} 03bc={word:08x} 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2"
+             for label, word in phases]
+    mode = [isolated, active, pulse.replace("checks=10", "checks=14"), *words,
+            *retained[2:-2], retained[-2].replace("retain", "mode"), perst]
+    modes.append(mode)
+    valid += (mode,)
+    invalid += ([*mode[:2], pulse, *mode[3:]], [*mode[:-2], released[-2], perst],
+                [*mode[:3], *reversed(words), *mode[8:]])
+    for i, line in enumerate(words, 3):
+        invalid += (mode[:i] + mode[i-1:], mode[:i] + [line.replace("samples=2", "samples=1")] + mode[i+1:])
+        for word in re.finditer(r"=([0-9a-f]{8}) ", line):
+            bad = line[:word.start(1)] + "00000010" + line[word.end(1):]
+            invalid += ([*mode[:i], bad, *mode[i+1:]],)
 for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
                    ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
@@ -2774,7 +2800,7 @@ for lines in valid + invalid:
         assert proc.returncode != 0 and not proc.stdout
 powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
-                   "retain": [retained], "release": [released]}
+                   "retain": [retained], "release": [released], "mode": modes}
 for kind, reports in powered_reports.items():
     for lines in reports:
         for expected in powered_reports:

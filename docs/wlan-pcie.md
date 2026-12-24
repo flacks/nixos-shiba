@@ -3024,11 +3024,13 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and one write-only control to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and two write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 29 controls
+and config checker take `--wlan-release-test`. All 30 controls
 share one attempt. No action runs on boot. The earlier retention
-control still holds PERST low.
+control still holds PERST low. The release control below only
+samples the five setup words. The [mode test](#one-l1-mode-change)
+also writes the first word.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -3075,7 +3077,7 @@ Restart through fastboot into the regular USB image after any
 attempt. Require both PMU reads to return `0xc0` again.
 
 The [host model](../tests/wlan-reference/bit10-model.c) runs 274
-simulated boots for the release profile. It injects an all-ones
+simulated boots for the reset-only action. It injects an all-ones
 value and a mismatch at each of the 30 reads. It also tests the
 device tree delay, failed or dropped pin operations, all 45 pin
 checks, ten PMU checks, persistent loss of the active PMU word
@@ -3167,6 +3169,91 @@ a PCIe link.
 
 [exit-mode]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#43
 
+## One L1 mode change
+
+The `shiba-wlan-mode` control exercises the first [stock setup
+operation][link] after the PERST delay. It leaves link training
+disabled. Use the [release preflight](#one-endpoint-reset-release)
+on a fresh temporary boot. In this profile `shiba-wlan-setup`
+also reports a pair of matching reads at `0x03bc` after confirming
+isolation, idle clocks, reset state, device type 4 and slave NAK 0.
+Check that `exit_mode` is zero before the powered test.
+
+```sh
+ssh "$pixel" 'cat /sys/kernel/debug/shiba-wlan-setup'
+```
+
+With UART capture and independent pin sampling running, request
+one mode cycle. This uses the same attempt as the release control.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-mode'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect mode < tools/shiba-wlan-pcie.sh
+```
+
+The driver requires the [measured baseline](#pixel-8-controller-samples-across-reset)
+before release and after the delay. It sets bits 0 and 4 together
+for hardware L1 exit and master NAK control. After checking the
+write, it drives PERST low again. Only a stable `0x11` and four
+unchanged neighbors permit a write of zero. If reset already
+cleared the mode, the driver skips the write. Both paths require
+two final readings of the baseline before restoring Gen3.
+
+A failed readback after the first write still requires cleanup.
+If the reset state, link training control or restoration cannot
+be confirmed, stop controller access and restart. As for the
+retention test, the PMU bit can survive shutdown. After a clean
+restart, boot the same temporary image and read the idle setup
+without triggering another action. Return to the regular USB
+image and check the PMU, pins, clocks and storage.
+
+The [mode model](../tests/wlan-reference/mode-model.h) covers 375
+simulated boots. It injects errors and unstable values across 50
+reads, changes each of the five words at all five checkpoints,
+and tests dropped writes, partial changes, reset clearing the mode,
+and failures of the power, pin and link training checks.
+
+### Pixel 8 L1 mode result
+
+The first trial failed. The idle mode read zero before the request.
+Of 182 independent pin samples, two consecutive samples showed
+PERST high during the single pulse. Both WL_REG_ON and PERST
+returned to input low. UART matched the six driver records,
+including these lines.
+
+```text
+PMU bit 10 retained=400 uncertain=1 clocks_restored=0 isolation=0 restart required
+PHY level and PLL error=-5 restore=0 pmu=000000c0/00000001
+PHY trial failed: -5
+```
+
+The isolation helper returned success. The driver stopped before
+restoring the clocks because it could not confirm controller state.
+The high interval places the failure after the initial baseline
+check. Neither a failed PERST rollback nor a nonzero LTSSM enable
+was reported. The driver converts an uncertain state to `-EIO` at
+the L2 cleanup boundary. The original error report omitted the
+controller samples, so it cannot establish whether the write took
+effect or whether the driver cleared it.
+
+After a clean restart into the same temporary image, eight idle
+checks showed `0x03bc = 0` and the original clock and ELBI values.
+There was no second powered request. On return to the regular
+image, PMU `0x3ec8` read `0xc0` twice and the test controls were
+absent. All three boots passed automatic unlock and the 1 MiB USB
+echo. The encrypted header, 36 boot ranges and slot flags matched.
+
+Replaying the original driver in the host model produced the same
+four inner error records in 80 fault cases. Some ended with
+`0x03bc` clear and others with bits still set. The revised driver
+reports whether it requested a clear and the results of the three
+pairs after the mode request. It logs the five words only for
+completed pairs. A failed or skipped pair has a separate message.
+This uses the saved samples without further hardware reads.
+The same 80 cases produced 21 distinct diagnostic reports in the
+model. The new failure reporting still needs a hardware trial.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -3180,14 +3267,14 @@ a PCIe link.
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
    The [paired reads](#udbg-across-the-bit-10-request) confirmed the
-   target value at both checkpoints under reset. Use the
-   [measured baselines](#pixel-8-controller-samples-across-reset)
-   to test the first change at `0x03bc` in isolation. The stock
+   target value at both checkpoints under reset. Repeat only
+   the [mode test](#one-l1-mode-change) with failure reporting.
+   Compare the pair after the request with the pair under reset
+   and the final pair. The stock
    [turnoff path][turnoff-mode] clears bit 0 and sets bit 4.
    That leaves `0x10` from `0x11`, so it does not demonstrate
-   restoration to zero. Check both bits on rollback and after
-   restart before combining this with later writes. Keep link
-   training disabled for that test.
+   restoration to zero. Keep link training disabled and defer the
+   other controller writes until same-boot restoration is verified.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1

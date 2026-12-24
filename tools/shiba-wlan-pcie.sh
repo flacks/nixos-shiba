@@ -13,10 +13,10 @@ case "$#:$*" in
     0:) baseline=no ;;
     1:--baseline) baseline=yes ;;
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
-    '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release')
+    '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -34,7 +34,14 @@ check_snapshot() {
                 s|^PMA cal isolation=000004c0 analog=skipped$|isolated-retained|
                 s|^Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|retain|
                 s|^Powered release CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|release|
+                s|^Powered mode CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|mode|
                 s|^PERST levels=0/1/1/0 ltssm=0 checks=10 delay_us=15000-17000$|pulse|
+                s|^PERST levels=0/1/1/0 ltssm=0 checks=14 delay_us=15000-17000$|mode-pulse|
+                /^mode-pulse$/,/^PMA settings /{
+                    s/^ELBI (before|high|restored) 03bc=00000000 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2$/mode-\1/
+                    s/^ELBI changed 03bc=00000011 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2$/mode-changed/
+                    s/^ELBI low 03bc=000000(00|11) 03a0=00000000 0074=00000000 03a8=00000577 0474=00000000 samples=2$/mode-low/
+                }
                 /^ELBI .*=[f]{8} /b
                 s/^ELBI (before|high|low) 03bc=[0-9a-f]{8} 03a0=[0-9a-f]{8} 0074=[0-9a-f]{8} 03a8=[0-9a-f]{8} 0474=[0-9a-f]{8} samples=2$/link-\1/
                 s|^Powered sequence CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-sequence|
@@ -100,6 +107,7 @@ check_snapshot() {
         "$isolated/baseline/powered-gate/closed/unlocked/reset/calibrated/idle/powered-cal/perst/"|\
         "$isolated/active-retained/baseline/sequence/locks/clocks-retained/isolated-retained/retain/perst/"|\
         "$isolated/active-retained/pulse/link-before/link-high/link-low/baseline/sequence/locks/clocks-retained/isolated-retained/release/perst/"|\
+        "$isolated/active-retained/mode-pulse/mode-before/mode-high/mode-changed/mode-low/mode-restored/baseline/sequence/locks/clocks-retained/isolated-retained/mode/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/powered-sequence/perst/"|\
         "$isolated/baseline/sequence/powered-gate/closed/unlocked/reset/calibrated/idle/powered-sequence/perst/"|\
         "$isolated/clocks/isolated/perst/"|\

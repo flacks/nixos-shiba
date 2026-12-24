@@ -141,9 +141,10 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-pma-sequence\0", b"shiba-wlan-power\0",
                             b"shiba-wlan-clkreq\0", b"shiba-wlan-powered-source\0",
                             b"shiba-wlan-powered-reset\0", b"shiba-wlan-powered-cal\0",
-                            b"shiba-wlan-powered-sequence\0", b"shiba-wlan-retain\0", b"shiba-wlan-release\0"):
+                            b"shiba-wlan-powered-sequence\0", b"shiba-wlan-retain\0", b"shiba-wlan-release\0", b"shiba-wlan-mode\0"):
                 image = (kernel / "Image").read_bytes()
-                required = {b"shiba-wlan-retain\0": retain, b"shiba-wlan-release\0": release}.get(trigger, phy)
+                required = {b"shiba-wlan-retain\0": retain, b"shiba-wlan-release\0": release,
+                            b"shiba-wlan-mode\0": release}.get(trigger, phy)
                 image = image.replace(trigger, b"X" * len(trigger)) if required else image + trigger
                 (altered / "Image").write_bytes(image)
                 (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
