@@ -242,7 +242,7 @@ checks. No PLL lock or radio startup was tested.
 
 ## One channel 1 isolation cycle
 
-Only the temporary `wlanPhyTestKernel` profile includes
+The temporary `wlanPhyTestKernel` profile enables
 `CONFIG_SHIBA_WLAN_PHY_TEST`. Follow the [development root build](handheld.md#development-root-unlock)
 with `wlanPhyTestKernel` in place of `developmentRootKernel` and
 `--wlan-phy-test` in both the image test and packer. Keep the same
@@ -2859,11 +2859,12 @@ python3 -B tests/handheld-wlan-phy.py "$kernel"
 python3 -B tests/handheld-wlan-power.py "$kernel"
 ```
 
-The PHY test first runs the existing driver against simulated
-registers. It then builds a second copy with a
-[bit 10 model](../tests/wlan-reference/bit10-model.c). Only that copy can
-set the simulated latch. The kernel PMU permissions remain unchanged.
-The ordinary driver still requires `0xc0` at entry and at isolation.
+The PHY test runs the driver against simulated registers with the
+retention option off and on. The [bit 10 model](../tests/wlan-reference/bit10-model.c)
+injects read, write and pin faults around the kernel's own transition
+and cleanup functions. It tracks the simulated latch independently of
+the driver's expected PMU word. The ordinary PHY test still requires
+`0xc0` at entry and at isolation.
 
 The first [stock startup](#stock-pmu-results) brackets the change.
 Event 24 wrote zero to PHY `0x032c` with PMU `0x01`. Event 25 wrote
@@ -2882,13 +2883,12 @@ the NixOS TCXO selection, leaves UDBG `0xc800` alone and holds PERST low.
 | Isolation restored by clearing only bit 0 | `0x4c0` |
 | Before and after lowering WL_REG_ON | `0x4c0` |
 
-This combines observations from separate captures. The Pixel has
-yet to demonstrate these transitions together under reset. In
-particular the stock `0x6c1` at SOC `0x4000` preceded PHY power-down.
-It fails the model's check after power-down. The model compares
-every bit and never clears bit 10.
+The expected words combine observations from separate stock captures.
+Timing matters here. The stock `0x6c1` at SOC `0x4000` preceded PHY
+power-down. It fails the model's check after power-down. The model
+compares every bit and never clears bit 10.
 
-The PHY test runs 96 simulated boots. A reported write error fails
+The PHY test runs 98 simulated boots. A reported write error fails
 the trial even if the bit latched. Two matching reads of `0x01` or
 `0x401` select the cleanup path. If either read fails, the words
 differ or the value is unexpected, one fresh pair can authorize
@@ -2909,6 +2909,70 @@ PHY power-down can leave the external PLL request asserted. The
 driver still attempts isolation and pin cleanup. Neither case
 establishes a complete rollback.
 
+## One retained bit under PERST
+
+The `wlanRetainTestKernel` profile adds `CONFIG_SHIBA_WLAN_RETAIN_TEST`
+to the [temporary PHY profile](#one-channel-1-isolation-cycle). Use
+`--wlan-retain-test` for both image verification and packing. The
+packer checks the kernel configuration, setter symbol and debugfs
+name. Only this build permits a bit 10 set with mask and value both
+`0x400` at PMU `0x3ec8`. The PMU rejects a clear, a combined update
+and a full write. Booting the image makes no request.
+
+Prepare a regular USB return image and verify its pairing and the
+passphrase recovery image first. On the regular kernel require two
+`0xc0` samples from [the PMU reader](../tools/shiba-wlan-pmu.pl).
+On the temporary kernel repeat the
+[powered sequence checks](#ordered-settings-with-wi-fi-powered).
+All 28 controls share one attempt. Use only the retention control
+on this boot and record the serial console throughout.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-retain'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect retain < tools/shiba-wlan-pcie.sh
+```
+
+The log checker requires the active pair, ordered settings, calibration,
+external clock restoration, isolation, Wi-Fi power-off and PERST cleanup.
+The powered completion line uses the final PMU read after WL_REG_ON
+went low. On failure inspect the PMU samples, clock and isolation
+results separately. An isolation clear can succeed with clocks still on.
+In either case restart into the regular USB image. Check that the test
+controls disappeared and both PMU reads again give `0xc0`. If either
+check fails, stop before further PHY tests. There is no bit 10 clear
+operation in this driver.
+
+### Pixel 8 retention result
+
+On one USB boot, the two active reads agreed on `0x401`. The
+[powered settings](#pixel-8-powered-settings-result) and calibration
+matched the run with bit 10 clear. The extra bit persisted through
+PHY power-down, isolation and the falling edge of WL_REG_ON.
+
+```text
+PMU bit 10 active=00000401 samples=2 restart required
+PMA clocks pmu=000004c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2+2
+PMA cal isolation=000004c0 analog=skipped
+Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0
+```
+
+PERST read low in all 102 pin samples. Sixteen consecutive samples
+showed WL_REG_ON high with CLKREQ on function 2. The pins returned
+to their original state. All eight follow-up checks of the clocks
+and ELBI controls matched the idle readings. UART and the kernel
+log agreed on all nine records. Link training stayed disabled.
+
+The regular USB image read `0xc0` twice before the trial and twice
+after the clean restart through fastboot. The return kernel exposed
+none of the 28 temporary PHY controls. This verifies recovery on
+that restart path. The point at which bit 10 cleared and its effect
+on power gating remain unknown.
+
+Both boots passed automatic unlock, a 1 MiB USB echo and two
+readbacks of all 36 boot ranges. The encrypted volume header and
+slot flags matched the baseline.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -2921,12 +2985,10 @@ establishes a complete rollback.
    [remained set across isolation](#channel-1-isolation-on-the-pixel-8).
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
-   Before a live request, give the [modeled sequence](#host-model-of-channel-1-pmu-bit-10)
-   its own opt-in test path and distinguish incomplete clock cleanup
-   from successful isolation. The powered completion message currently
-   hardcodes `0xc0`. Report and check the observed word instead.
-   Require a restart and a fresh `0xc0` reading before another
-   attempt. Leave the regular kernel's read-only policy intact.
+   Repeat the [retention test](#one-retained-bit-under-perst) with
+   read-only samples of UDBG `0xc800` bracketing the bit 10 request.
+   Check whether the earlier `0x421` reading holds with the radio
+   powered and bit 10 set. Keep PERST asserted throughout.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1

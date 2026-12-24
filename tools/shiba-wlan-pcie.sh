@@ -13,10 +13,10 @@ case "$#:$*" in
     0:) baseline=no ;;
     1:--baseline) baseline=yes ;;
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
-    '2:--expect powered-sequence')
+    '2:--expect powered-sequence'|'2:--expect retain')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect powered-{source,reset,cal,sequence}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain}]' ;;
 esac
 
 # Clock and PHY reports precede the return of PERST to input mode.
@@ -29,6 +29,10 @@ check_snapshot() {
                 s|^Powered CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-source|
                 s|^Powered reset CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-reset|
                 s|^Powered cal CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-cal|
+                s|^PMU bit 10 active=00000401 samples=2 restart required$|active-retained|
+                s|^PMA clocks pmu=000004c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2\+2$|clocks-retained|
+                s|^PMA cal isolation=000004c0 analog=skipped$|isolated-retained|
+                s|^Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|retain|
                 s|^Powered sequence CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-sequence|
                 s|^PHY powered gate 032c=04/07/04 source=07/03/33/03/07 open=00000000 selected=00000000 restored=00000000$|powered-gate|
                 s|^Level clock 00000015/00000014/00000000 source=00000007$|level|
@@ -90,6 +94,7 @@ check_snapshot() {
         "$isolated/powered-gate/closed/unlocked/reset/idle/powered-reset/perst/"|\
         "$isolated/baseline/locks/clocks/cal-isolated/powered-cal/perst/"|\
         "$isolated/baseline/powered-gate/closed/unlocked/reset/calibrated/idle/powered-cal/perst/"|\
+        "$isolated/active-retained/baseline/sequence/locks/clocks-retained/isolated-retained/retain/perst/"|\
         "$isolated/baseline/sequence/locks/clocks/cal-isolated/powered-sequence/perst/"|\
         "$isolated/baseline/sequence/powered-gate/closed/unlocked/reset/calibrated/idle/powered-sequence/perst/"|\
         "$isolated/clocks/isolated/perst/"|\

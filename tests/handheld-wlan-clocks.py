@@ -482,6 +482,7 @@ powered_setter = source[source.index("static int shiba_wlan_powered_set"):source
 powered_reset_setter = source[source.index("static int shiba_wlan_powered_reset_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_powered_reset_fops")]
 powered_cal_setter = source[source.index("static int shiba_wlan_powered_cal_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_powered_cal_fops")]
 powered_sequence_setter = source[source.index("static int shiba_wlan_powered_sequence_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_powered_sequence_fops")]
+retain_setter = source[source.index("static int shiba_wlan_retain_set"):source.index("DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_retain_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -534,6 +535,7 @@ int main(void)
     assert(shiba_wlan_powered_reset_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_powered_cal_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_powered_sequence_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_retain_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -572,6 +574,8 @@ int main(void)
         assert(shiba_wlan_powered_reset_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_CAL)
         assert(shiba_wlan_powered_cal_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_RETAIN)
+        assert(shiba_wlan_retain_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_SEQUENCE)
         assert(shiba_wlan_powered_sequence_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
@@ -614,6 +618,7 @@ int main(void)
     assert(shiba_wlan_powered_reset_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_powered_cal_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_powered_sequence_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_retain_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -646,6 +651,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_POWERED_SOURCE"), ("-EIO", "SHIBA_WLAN_POWERED_SOURCE"),
                              ("0", "SHIBA_WLAN_POWERED_RESET"), ("-EIO", "SHIBA_WLAN_POWERED_RESET"),
                              ("0", "SHIBA_WLAN_POWERED_CAL"), ("-EIO", "SHIBA_WLAN_POWERED_CAL"),
+                             ("0", "SHIBA_WLAN_RETAIN"), ("-EIO", "SHIBA_WLAN_RETAIN"),
                              ("0", "SHIBA_WLAN_POWERED_SEQUENCE"), ("-EIO", "SHIBA_WLAN_POWERED_SEQUENCE"),
                              ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
@@ -656,7 +662,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        l2_setter + exit_setter + gating_setter + cap_setter + eq_setter + cal_eq_setter +
                        eq_cycle_setter + hold_setter + sequence_setter + power_setter +
                        clkreq_setter + powered_setter + powered_reset_setter + powered_cal_setter +
-                       powered_sequence_setter + trigger,
+                       powered_sequence_setter + retain_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All twenty-seven WLAN triggers share one request even after an error.")
+print("All twenty-eight WLAN triggers share one request even after an error.")

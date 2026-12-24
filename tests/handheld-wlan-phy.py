@@ -35,6 +35,7 @@ assert 'debugfs_create_file("shiba-wlan-powered-source", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-reset", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-cal", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-powered-sequence", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-retain", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -1649,6 +1650,10 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         assert(!clkreq.taken && !rst.taken && !en.taken);
         clkreq.taken = rst.taken = en.taken = low = waited = 1;
         pin_step = 0;
+#ifdef HOST_BIT10
+        assert(mode == SHIBA_WLAN_SEQUENCE);
+        mode = SHIBA_WLAN_RETAIN;
+#endif
         ret = shiba_wlan_phy_trial(&port, &rst, &en, &clkreq, mode);
         assert(rst.taken && en.taken && clkreq.taken && low);
         clkreq.taken = rst.taken = en.taken = low = 0;
@@ -2405,30 +2410,24 @@ with tempfile.TemporaryDirectory() as tmp:
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     fixture = model.replace("PROGRAM_OFFSETS", program) + elbi_read
     driver = trial.replace('#include "shiba-wlan-pma.h"', pma)
-    subprocess.run([*cc, "-x", "c", "-", "-o", exe],
-                   input=fixture + driver + cases, text=True, check=True)
-    subprocess.run([exe], check=True)
+    # Exercise every old action in both builds. This mock rejects all
+    # masks except bit 0, even when the retention option is compiled in.
+    for flags in ([], ["-DCONFIG_SHIBA_WLAN_RETAIN_TEST"]):
+        subprocess.run([*cc, *flags, "-x", "c", "-", "-o", exe],
+                       input=fixture + driver + cases, text=True, check=True)
+        result = subprocess.run([exe], stdout=subprocess.PIPE, text=True, check=True)
+        if not flags:
+            control = result.stdout
+            print(control, end="")
+        else:
+            assert result.stdout == control
+            print("Original PHY cases match with retention support compiled in.")
 
-    # Build a second host binary. The normal driver above retains its exact
-    # comparisons and the kernel regmap continues to reject bit 10 writes.
-    # Stock closes the input and sets L1 exit before requesting bit 10.
-    # Stop both levels of MMIO cleanup if the active state is unknown.
-    hook = "ret = shiba_hold_apply(regs, false, &pending, &s);"
-    release = "restore = shiba_hold_release(regs);"
-    for anchor, change in (
-        ("#define SHIBA_PHY_ACTIVE\t0x01", "#define SHIBA_PHY_ACTIVE (0x01U | expected_bit)"),
-        ("#define SHIBA_PMA_DOWN_BYPASS\t0xc1", "#define SHIBA_PMA_DOWN_BYPASS (0xc1U | expected_bit)"),
-        (hook, hook + """
-            if (!ret)
-                ret = bit10_transition(regs);
-            if (bit10_blocked)
-                return -EIO;"""),
-        (release, "if (bit10_blocked) return -EIO;\n\t\t" + release),
-        ("shiba_phy_restore(map, before)", "shiba_phy_restore(map, before | expected_bit)"),
-        ('regs->pcs ? "cal" : "down", before', 'regs->pcs ? "cal" : "down", before | expected_bit'),
-    ):
-        assert driver.count(anchor) == 1, anchor
-        driver = driver.replace(anchor, change)
+    # Instrument the boundary to count reads and inject errors. Both
+    # builds use the kernel's own transition, guards and cleanup code.
+    hook = "ret = shiba_phy_retain(regs);"
+    assert driver.count(hook) == 1
+    driver = driver.replace(hook, "ret = measure_retain(regs);")
     trigger = source[source.index("static int shiba_wlan_trigger"):source.index("static int shiba_wlan_perst_set(")]
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
@@ -2595,6 +2594,17 @@ eq_cycle = "PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24"
 hold = "PMA hold c710=00000f00/00000f00/00000c00 1078=00000000/00000000 input=07/04"
 sequence = "PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24"
 sequence_done = done.replace("Powered ", "Powered sequence ")
+retained = [isolated, "PMU bit 10 active=00000401 samples=2 restart required", baseline, sequence,
+            calibrated, clocks.replace("000000c1", "000004c1"), cal_end.replace("000000c0", "000004c0"),
+            done.replace("Powered ", "Powered retain ").replace("000000c0", "000004c0"), perst]
+valid += (retained,)
+for i in range(1, len(retained)):
+    invalid += (retained[:i] + retained[i+1:], retained[:i] + retained[i-1:])
+for i in (1, 5, 6, 7):
+    for word in ("000000", "000006"):
+        changed = retained.copy()
+        changed[i] = changed[i].replace("000004", word)
+        invalid += (changed,)
 powered_sequences = []
 for report_lines in (powered_cal, powered_cleanup):
     tail = [*report_lines[2:-2], sequence_done, perst]
@@ -2701,7 +2711,8 @@ for lines in valid + invalid:
     else:
         assert proc.returncode != 0 and not proc.stdout
 powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
-                   "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences}
+                   "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
+                   "retain": [retained]}
 for kind, reports in powered_reports.items():
     for lines in reports:
         for expected in powered_reports:

@@ -149,6 +149,7 @@ policy = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <linux/soc/samsung/exynos-regs-pmu.h>
+#define BIT(n) (1U << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 #define EXPORT_SYMBOL_GPL(name)
 #define regmap_reg_range(a, b) {a, b}
@@ -167,7 +168,12 @@ static int tensor_sec_update_bits(void *ctx, unsigned int reg, unsigned int mask
 static int calls;
 static int tensor_sec_reg_rmw(void *ctx, unsigned int reg, unsigned int mask, unsigned int val)
 {
-    assert(reg == 0x3ec8 && mask == 1 && val <= 1);
+    assert(reg == 0x3ec8);
+#ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+    if (mask == BIT(10)) assert(val == mask);
+    else
+#endif
+        assert(mask == 1 && val <= 1);
     calls++;
     return -EIO;
 }
@@ -182,8 +188,15 @@ int main(void) {
     for (unsigned int i = 0; i < 32; i++) {
         unsigned int bit = 1U << i;
         if (i) {
-            assert(zuma_pmu_update_bits(NULL, target, bit, bit) == -EACCES);
+            int result = -EACCES;
+#ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+            if (i == 10) result = -EIO;
+#endif
+            assert(zuma_pmu_update_bits(NULL, target, bit, 0) == -EACCES);
+            assert(zuma_pmu_update_bits(NULL, target, bit | 1, bit | 1) == -EACCES);
+            assert(zuma_pmu_update_bits(NULL, target, BIT(10), bit | 1) == -EACCES);
             assert(zuma_pmu_update_bits(NULL, target, 1, bit) == -EACCES);
+            assert(zuma_pmu_update_bits(NULL, target, bit, bit) == result);
         }
         assert(zuma_pmu_update_bits(NULL, target + 4, bit, bit) == -EACCES);
     }
@@ -192,7 +205,11 @@ int main(void) {
 #ifdef CONFIG_SHIBA_WLAN_PHY_TEST
     assert(zuma_pmu_update_bits(NULL, target, 1, 1) == -EIO);
     assert(zuma_pmu_update_bits(NULL, target, 1, 0) == -EIO);
+#ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+    assert(calls == 3);
+#else
     assert(calls == 2);
+#endif
 #else
     assert(zuma_pmu_update_bits(NULL, target, 1, 1) == -EACCES);
     assert(zuma_pmu_update_bits(NULL, target, 1, 0) == -EACCES);
@@ -205,14 +222,17 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "policy"
-    for enabled, phy in ((0, False), (1, False), (1, True)):
+    for enabled, phy, retain in ((0, False, False), (1, False, False),
+                                 (1, True, False), (1, True, True)):
         flags = ["cc", "-Wall", "-Werror", "-O2", "-idirafter", kernel / "include",
                  f"-DEXPECT_READ={enabled}"]
         if enabled:
             flags.append("-DCONFIG_SHIBA_WLAN_PCIE_SNAPSHOT")
         if phy:
             flags.append("-DCONFIG_SHIBA_WLAN_PHY_TEST")
+        if retain:
+            flags.append("-DCONFIG_SHIBA_WLAN_RETAIN_TEST")
         subprocess.run([*flags, "-x", "c", "-", "-o", exe],
                        input=policy + regmap + pmu + checks, text=True, check=True)
         subprocess.run([exe], check=True)
-print("Zuma full writes refused in three builds. Only the PHY test allows channel 1 bit 0 updates.")
+print("Four Zuma policies refused full writes. Only the retention test can set channel 1 bit 10.")
