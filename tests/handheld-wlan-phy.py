@@ -40,6 +40,7 @@ assert 'debugfs_create_file("shiba-wlan-release", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-mode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-linkdown", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pending", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-qch", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
 # Fixed entries from GS 057ab18a9cc0. The read-modify-write is checked at runtime.
@@ -62,6 +63,8 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(0, regs->elbi + SHIBA_LINKDOWN_RST_CTRL_SEL);",
                                "writel(1, regs->elbi + SHIBA_APP_XFER_PENDING);",
                                "writel(0, regs->elbi + SHIBA_APP_XFER_PENDING);",
+                               "writel(0, regs->elbi + SHIBA_QCH_SEL);",
+                               "writel(SHIBA_QCH_IDLE, regs->elbi + SHIBA_QCH_SEL);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
            for line in trial.splitlines() if "writel" in line)
 
@@ -84,12 +87,12 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[16][192];
+static char info[18][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
 } while (0)
-static char messages[20][192];
+static char messages[24][192];
 #define pr_err(...) do { \
     assert(errors < ARRAY_SIZE(messages)); \
     snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
@@ -2483,10 +2486,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
-    for flags in ([], ["-DHOST_RELEASE"], ["-DHOST_RELEASE", "-DHOST_MODE"],
-                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY"],
-                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN"],
-                  ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN", "-DHOST_PENDING"]):
+    steps = ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN",
+             "-DHOST_PENDING", "-DHOST_QCH"]
+    for length in range(len(steps) + 1):
+        flags = steps[:length]
         subprocess.run([*cc, *flags, "-I", tmp, bit10, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
@@ -2723,6 +2726,32 @@ for mode_bit, sel, pending in ((1, 2, 1), (1, 2, 0), (1, 0, 0), (0, 0, 0)):
                 continue  # Reset may clear pending before the first low pair.
             bad = re.sub(rf"{field}=[0-9a-f]{{8}}", f"{field}={value:08x}", line)
             invalid += ([*transfer[:i], bad, *transfer[i+1:]],)
+qchannels = []
+for transfer in transfers:
+    selected = transfer[7].replace("ELBI pending ", "ELBI qch ").replace("03a8=00000577", "03a8=00000000")
+    # If Q-channel selection persists across reset, all three earlier words
+    # must persist as well. A reset to idle may also clear those requests.
+    reset_words = [transfer[8].replace("ELBI held ", "ELBI qreset ")]
+    if transfer == transfers[0]:
+        reset_words.append(selected.replace("ELBI qch ", "ELBI qreset "))
+    for qreset in reset_words:
+        qchannel = [*transfer[:2], pulse.replace("checks=10", "checks=26"), *transfer[3:8],
+                    selected, qreset, *transfer[8:-2], retained[-2].replace("retain", "qch"), perst]
+        qchannels.append(qchannel)
+        valid += (qchannel,)
+        invalid += ([*qchannel[:2], transfer[2], *qchannel[3:]],
+                    [*qchannel[:-2], transfer[-2], perst],
+                    [*qchannel[:8], qreset, selected, *qchannel[10:]])
+        for i in range(3, 14):
+            line = qchannel[i]
+            invalid += ([*qchannel[:i], line.replace("samples=2", "samples=1"), *qchannel[i+1:]],)
+            for field, mask in (("03bc", 1), ("03a0", 2), ("0074", 1), ("03a8", 0x1000),
+                                ("03a8", 0x577), ("0474", 1)):
+                if i == 9 and transfer == transfers[0] and field == "03a8" and mask == 0x577:
+                    continue  # Both zero and idle are valid here.
+                value = int(re.search(rf"{field}=([0-9a-f]{{8}})", line)[1], 16)
+                bad = line.replace(f"{field}={value:08x}", f"{field}={value ^ mask:08x}")
+                invalid += ([*qchannel[:i], bad, *qchannel[i+1:]],)
 for field, bad in (("0/1/1/0", "0/1/1/1"), ("ltssm=0", "ltssm=1"),
                    ("checks=10", "checks=9"), ("15000", "5000")):
     invalid += ([isolated, active, pulse.replace(field, bad), *released[3:]],)
@@ -2857,7 +2886,7 @@ for lines in valid + invalid:
 powered_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                    "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
                    "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
-                   "pending": transfers}
+                   "pending": transfers, "qch": qchannels}
 for kind, reports in powered_reports.items():
     for lines in reports:
         for expected in powered_reports:

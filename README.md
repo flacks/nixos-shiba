@@ -161,6 +161,9 @@ zero before clearing L1 mode.
 The [transfer pending test](docs/wlan-pcie.md#pixel-8-transfer-pending-result)
 showed that the request at `0x0074` survives endpoint reset.
 Clearing it left the selector and L1 mode unchanged.
+The [Q-channel test](docs/wlan-pcie.md#pixel-8-q-channel-result)
+cleared the clock gating fields at `0x03a8` and restored `0x577`
+under reset while transfer pending stayed set.
 The regular development image keeps isolation read-only. PCIe link
 training remains untested on NixOS and Wi-Fi is offline.
 

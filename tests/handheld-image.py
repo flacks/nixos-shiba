@@ -125,11 +125,11 @@ with tempfile.TemporaryDirectory() as tmp:
                          "cap_set", "eq_set", "cal_eq_set", "eq_cycle_set",
                          "hold_set", "sequence_set", "power_set", "clkreq_set", "powered_set",
                          "powered_reset_set", "powered_cal_set", "powered_sequence_set", "retain_set",
-                         "release_set", "mode_set", "linkdown_set", "pending_set"):
+                         "release_set", "mode_set", "linkdown_set", "pending_set", "qch_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
                 if not {"release_set": release, "mode_set": release, "linkdown_set": release,
-                        "pending_set": release, "retain_set": retain}.get(name, phy):
+                        "pending_set": release, "qch_set": release, "retain_set": retain}.get(name, phy):
                     wrong.append(f"{base} t {symbol}")
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
                 pack(dest, "Unexpected WLAN PHY test", kernel=altered)
@@ -144,11 +144,12 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-clkreq\0", b"shiba-wlan-powered-source\0",
                             b"shiba-wlan-powered-reset\0", b"shiba-wlan-powered-cal\0",
                             b"shiba-wlan-powered-sequence\0", b"shiba-wlan-retain\0", b"shiba-wlan-release\0",
-                            b"shiba-wlan-mode\0", b"shiba-wlan-linkdown\0", b"shiba-wlan-pending\0"):
+                            b"shiba-wlan-mode\0", b"shiba-wlan-linkdown\0", b"shiba-wlan-pending\0",
+                            b"shiba-wlan-qch\0"):
                 image = (kernel / "Image").read_bytes()
                 required = {b"shiba-wlan-retain\0": retain, b"shiba-wlan-release\0": release,
                             b"shiba-wlan-mode\0": release, b"shiba-wlan-linkdown\0": release,
-                            b"shiba-wlan-pending\0": release}.get(trigger, phy)
+                            b"shiba-wlan-pending\0": release, b"shiba-wlan-qch\0": release}.get(trigger, phy)
                 image = image.replace(trigger, b"X" * len(trigger)) if required else image + trigger
                 (altered / "Image").write_bytes(image)
                 (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
