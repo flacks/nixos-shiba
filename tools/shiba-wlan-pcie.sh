@@ -16,10 +16,10 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect id')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect id'|'2:--expect header')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,train,train-timeout,route,id}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,train,train-timeout,route,id,header}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -93,9 +93,11 @@ check_snapshot() {
                 s|^Powered train CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|train|
                 s|^Powered route CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|route|
                 s|^Powered id CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|id|
+                s|^Powered header CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|header|
                 /^CFG0 /{
                     / id=([0-9a-f]{4}(0000|ffff)|ffff0001) /b
                     s|^CFG0 01:00\.0 id=[0-9a-f]{8} reads=1 restored=1$|cfg-id|
+                    s|^CFG0 01:00\.0 id=444414e4 cmdstat=[0-9a-f]{7}[08] classrev=028000[0-9a-f]{2} misc=[0-9a-f]{2}00[0-9a-f]{4} passes=2 reads=8 restored=1$|cfg-header|
                 }
                 s|^Route link=[0-9a-f][0-3]1[1-3][0-9a-f]{4} buses=00000000 samples=2 wait_ms=100$|route-link|
                 /^Route ATU0 .*ffffffff/b
@@ -197,7 +199,8 @@ status
                 s@/train-pulse/(train-l0|train-timeout)/((status/[^/]+/){13})baseline/@/complete-\1/\2baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/((status/[^/]+/){13})baseline/@/complete-route/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-id/((status/[^/]+/){13})baseline/@/complete-id/\1baseline/@
-                /\/(state-pulse|complete-id|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-header/((status/[^/]+/){13})baseline/@/complete-header/\1baseline/@
+                /\/(state-pulse|complete-header|complete-id|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -216,6 +219,7 @@ status
     train_tail="before-000/high-000/changed-100/selected-120/pending-121/qch-zero/mnak-set/mnak-cleared/qch-restored/pending-cleared/restored-000/baseline/sequence/locks/clocks-retained/isolated-retained/train/perst/"
     routed="$isolated/active-retained/complete-route/${train_tail%train/perst/}route/perst/"
     identified="$isolated/active-retained/complete-id/${train_tail%train/perst/}id/perst/"
+    header_report="$isolated/active-retained/complete-header/${train_tail%train/perst/}header/perst/"
     trained="$isolated/active-retained/complete-train-l0/$train_tail"
     timed_out="$isolated/active-retained/complete-train-timeout/$train_tail"
     bridge="$port_cal/idle-bridge/idle-windows/idle-control/idle-outbound/cal-bridge/cal-windows/cal-control/cal-outbound"
@@ -239,6 +243,8 @@ status
             "$timing/"*) ;;
             *) fail 'incomplete root port timing cycle' ;;
         esac
+    elif [ "$expected" = header ]; then
+        [ "$result" = "$header_report" ] || fail 'missing endpoint header or configuration rollback'
     elif [ "$expected" = id ]; then
         [ "$result" = "$identified" ] || fail 'missing endpoint ID or configuration rollback'
     elif [ "$expected" = route ]; then
@@ -254,7 +260,7 @@ status
         esac
     fi
     case "$result" in
-        "$identified"|"$routed"|"$trained"|"$timed_out"|\
+        "$header_report"|"$identified"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\

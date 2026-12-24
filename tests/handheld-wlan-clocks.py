@@ -53,7 +53,11 @@ assert [line.strip() for line in source[cfg:train].splitlines() if "writel" in l
     "writel(shiba_cfg_idle[i], addr);", "writel(0, regs->bridge + PCI_PRIMARY_BUS);",
     "writel(SHIBA_CFG_BUSES, regs->bridge + PCI_PRIMARY_BUS);", "writel(shiba_cfg_live[i], addr);"]
 assert source.count("readl(regs->cfg") == 1
-assert "t->id = readl(regs->cfg + PCI_VENDOR_ID);" in source[cfg:train]
+assert "u32 word = readl(regs->cfg + offsets[i]);" in source[cfg:train]
+reads = source[source.index("static int shiba_cfg_read"):source.index("static void shiba_cfg_report")]
+assert re.search(r"static const u32 offsets\[\] = \{\s*PCI_VENDOR_ID, PCI_COMMAND, "
+                 r"PCI_CLASS_REVISION, PCI_CACHE_LINE_SIZE,\s*\};", reads)
+assert "writel" not in reads
 for fn, value in ((source[restore:cfg], "IDLE"), (source[cycle:observe], "TARGET")):
     assert [line.strip() for line in fn.splitlines() if "writel" in line] == [
         f"writel(SHIBA_GEN3_{value}, regs->dbi_eq);"]
@@ -567,6 +571,8 @@ route_setter = source[source.index("static int shiba_wlan_route_set"):source.ind
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_route_fops")]
 id_setter = source[source.index("static int shiba_wlan_id_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_id_fops")]
+header_setter = source[source.index("static int shiba_wlan_header_set"):source.index(
+    "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_header_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -634,6 +640,7 @@ int main(void)
     assert(shiba_wlan_train_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_route_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_id_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_header_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -702,6 +709,8 @@ int main(void)
         assert(shiba_wlan_route_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_ID)
         assert(shiba_wlan_id_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_HEADER)
+        assert(shiba_wlan_header_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_SEQUENCE)
         assert(shiba_wlan_powered_sequence_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
@@ -759,6 +768,7 @@ int main(void)
     assert(shiba_wlan_train_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_route_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_id_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_header_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -806,6 +816,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_TRAIN"), ("-EIO", "SHIBA_WLAN_TRAIN"),
                              ("0", "SHIBA_WLAN_ROUTE"), ("-EIO", "SHIBA_WLAN_ROUTE"),
                              ("0", "SHIBA_WLAN_ID"), ("-EIO", "SHIBA_WLAN_ID"),
+                             ("0", "SHIBA_WLAN_HEADER"), ("-EIO", "SHIBA_WLAN_HEADER"),
                              ("0", "SHIBA_WLAN_POWERED_SEQUENCE"), ("-EIO", "SHIBA_WLAN_POWERED_SEQUENCE"),
                              ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
@@ -818,7 +829,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        clkreq_setter + powered_setter + powered_reset_setter + powered_cal_setter +
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
                        linkdown_setter + pending_setter + qch_setter + mnak_setter + port_setter +
-                       cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter + route_setter + id_setter + trigger,
+                       cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter + route_setter + id_setter + header_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All 42 WLAN triggers share one request even after an error.")
+print("All 43 WLAN triggers share one request even after an error.")

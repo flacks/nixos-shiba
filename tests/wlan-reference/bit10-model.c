@@ -11,7 +11,9 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_TRAIN
-#ifdef HOST_ID
+#ifdef HOST_HEADER
+#define TEST_ACTION SHIBA_WLAN_HEADER
+#elif defined(HOST_ID)
 #define TEST_ACTION SHIBA_WLAN_ID
 #elif defined(HOST_ROUTE)
 #define TEST_ACTION SHIBA_WLAN_ROUTE
@@ -414,7 +416,9 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
      * A high PERST check samples direction and level separately. */
 #ifdef HOST_TRAIN
     assert(regs->train_test && regs->state_test && regs->mnak_test);
-    assert(regs->route_test == (TEST_ACTION == SHIBA_WLAN_ROUTE || TEST_ACTION == SHIBA_WLAN_ID));
+    assert(regs->header_test == (TEST_ACTION == SHIBA_WLAN_HEADER));
+    assert(regs->route_test == (TEST_ACTION == SHIBA_WLAN_ROUTE || TEST_ACTION == SHIBA_WLAN_ID ||
+                                TEST_ACTION == SHIBA_WLAN_HEADER));
     train_result(ret, regs->uncertain);
 #else
     if (scenario == CLEAN_SET)
@@ -539,6 +543,7 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_TRAIN, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_ROUTE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_ID, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_HEADER, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, 1) == -EALREADY);
@@ -770,7 +775,9 @@ int main(void)
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_TRAIN
     name = "training";
-#ifdef HOST_ID
+#ifdef HOST_HEADER
+    name = "endpoint header";
+#elif defined(HOST_ID)
     name = "endpoint ID";
 #elif defined(HOST_ROUTE)
     name = "route";

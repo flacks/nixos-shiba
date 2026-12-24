@@ -49,6 +49,7 @@ assert 'debugfs_create_file("shiba-wlan-link-state", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-train", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-route", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-id", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
@@ -137,7 +138,7 @@ static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
 static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
-static u32 cfg_word;
+static u32 cfg_word[4];
 static unsigned cfg_resource_fault;
 static u32 bridge_page[0xb48 / 4], outbound_page[0x408 / 4];
 static enum { B_OK, B_IO, B_DRIFT, B_TYPE } bridge_fault;
@@ -589,14 +590,19 @@ static void *ioremap(unsigned base, unsigned len)
 }
 static void *pci_remap_cfgspace(unsigned base, unsigned len)
 {
-    assert(id_mapping && base == 0x60ffe000 && len == 4 && claims == 7 && mapped == 7 && !sets);
+    assert(id_mapping && base == 0x60ffe000 && claims == 7 && mapped == 7 && !sets);
+#ifdef HOST_HEADER
+    assert(len == 16);
+#else
+    assert(len == 4);
+#endif
     if (cfg_resource_fault == 3) return NULL;
     mapped++;
-    return &cfg_word;
+    return cfg_word;
 }
 static void iounmap(void *ptr)
 {
-    void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word, &cfg_word};
+    void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word, cfg_word};
     if (bridge_trial || train_mapping) {
         stack[5] = bridge_page;
         stack[6] = outbound_page;
@@ -2960,6 +2966,8 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3308,6 +3316,20 @@ for routed in route_reports:
         invalid += ([*found[:6], device.replace(old, new), *found[7:]],)
     invalid += ([*found[:4], routed[4], *found[5:]], [*found[:5], routed[5], *found[6:]],
                 [*found[:6], device, *found[6:]], [*found[:-2], routed[-2], perst])
+header_reports = []
+for found in id_reports:
+    fields = ("CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800001 "
+              "misc=00000000 passes=2 reads=8 restored=1")
+    header = [*found[:6], fields, *found[7:-2], found[-2].replace("Powered id ", "Powered header "), perst]
+    header_reports.append(header)
+    valid += (header,)
+    for old, new in (("01:00", "02:00"), ("444414e4", "444514e4"), ("passes=2", "passes=1"),
+                     ("reads=8", "reads=7"), ("restored=1", "restored=0"),
+                     ("00100000", "00100001"), ("00100000", "00100002"), ("00100000", "00100004"),
+                     ("02800001", "02000001"), ("misc=0000", "misc=0001"), ("misc=0000", "misc=0080")):
+        invalid += ([*header[:6], fields.replace(old, new), *header[7:]],)
+    invalid += ([*found[:7], *header[7:]], [*header[:6], fields, *header[6:]],
+                [*header[:-2], found[-2], perst], [*header[:4], route_reports[0][4], *header[5:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3530,7 +3552,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
-                    "link-state": state_reports, "bridge": bridge_reports, "route": route_reports, "id": id_reports, **train_reports}
+                    "link-state": state_reports, "bridge": bridge_reports, "route": route_reports, "id": id_reports,
+                    "header": header_reports, **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

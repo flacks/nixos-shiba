@@ -5,7 +5,8 @@ The working GrapheneOS A boot on the development Pixel 8 enumerated
 driver reported chip `0x4398`, revision 3. Use the PCI identity to test
 enumeration. Linux may assign a different domain or bus number.
 The [NixOS ID test](#pixel-8-endpoint-id-result) matched the PCI
-identity with a single temporary configuration transaction.
+identity in one read. The [header test](#pixel-8-endpoint-header-result)
+also confirmed the class and recorded the PCI revision.
 
 ## Channel 1 on the inherited device tree
 
@@ -3035,9 +3036,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and fourteen write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and fifteen write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 42 controls
+and config checker take `--wlan-release-test`. All 43 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3049,8 +3050,9 @@ The [master NAK test](#master-nak) adds the fifth.
 The [link state test](#link-state-across-reset) samples two
 status fields alongside those five words.
 The [training test](#first-training-attempt),
-[route test](#local-link-and-configuration-window) and
-[ID test](#one-endpoint-id-read) each enable the link state machine
+[route test](#local-link-and-configuration-window),
+[ID test](#one-endpoint-id-read) and [header test](#endpoint-header-check)
+each enable the link state machine
 once per temporary boot.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
@@ -4212,9 +4214,86 @@ capture showed PERST high in 8 of 182 samples. Eight subsequent
 checks of controller setup and clocks matched the isolated baseline.
 UFS stayed active and a 1 MiB USB transfer passed.
 
-The device address was selected explicitly. Linux did not register
-a host bridge or enumerate the device. The class, chip revision and
-firmware requirements still come from the Android reference.
+The driver selected the device address explicitly. Linux did not
+register a host bridge or enumerate the device.
+
+### Endpoint header check
+
+Use the same [release preflight](#one-endpoint-reset-release)
+and [configuration window](#one-endpoint-id-read) on a fresh USB
+boot. The driver maps the first 16 bytes of function `01:00.0` and
+reads the following four aligned words twice in order. It checks
+the full route before the first read and after each read.
+
+| Offset | Fields | Conditions for continuing |
+| --- | --- | --- |
+| `00` | Device and vendor ID | `444414e4` |
+| `04` | Status and command | I/O, memory decoding and bus mastering all off |
+| `08` | Class and revision | Class `028000` |
+| `0c` | BIST, header type, latency and cache line size | Single-function Type 0 header |
+
+The two samples of each full word must agree. Any failed check
+ends endpoint access and starts the same rollback as the ID test.
+BAR0 starts at `10` and stays outside the read list. The driver
+never writes configuration space on the endpoint.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-header'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect header < tools/shiba-wlan-pcie.sh
+```
+
+Return to the regular USB image after the test to clear the
+retained PMU bit. The host model checks 531 simulated boots,
+including a failure at each of 449 local reads, 34 power checks,
+12 writes and eight endpoint reads. It also exercises mismatches
+on the second pass and checks that no further endpoint access
+follows a failed check.
+
+### Pixel 8 endpoint header result
+
+The temporary NixOS boot reached L0 on the second poll. After
+100 ms the link still reported Gen1 ×1. Both passes returned
+the same four words at `01:00.0`.
+
+| Offset | Value | Interpretation |
+| --- | --- | --- |
+| `00` | `444414e4` | Broadcom `14e4:4444` |
+| `04` | `00100000` | Command zero, status advertises a capability list |
+| `08` | `02800003` | Network controller class `028000`, PCI revision `03` |
+| `0c` | `00000000` | Single-function Type 0 header |
+
+The ID and class match GrapheneOS. The PCI revision is a separate
+field from the chip revision reported by Broadcom's Android driver.
+No capability pointer, capability record or BAR was accessed.
+
+```text
+CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 misc=00000000 passes=2 reads=8 restored=1
+```
+
+The driver restored the bus numbers and outbound window before
+asserting PERST. All 100 stop samples and six pairs of rollback
+reads showed D0 and Pre-Detect.Quiet. The pin capture showed PERST
+high in 8 of 182 samples. UART matched all 27 kernel records.
+Eight checks of controller setup and clocks matched the isolated
+baseline. UFS stayed active and a 1 MiB USB transfer passed.
+
+### Boundary before enumeration
+
+On this kernel, [Type 0 setup][type0-setup] calls
+[`pci_read_bases()`][read-bases] for all six BARs and the expansion
+ROM. [Sizing][size-bars] writes a mask, reads back the result and
+restores the original value. Even with `preserve_config` set,
+[`pci_host_probe()`][host-probe] scans before claiming resources
+and then assigns any that remain unclaimed. Running that scan
+would expand the test to endpoint writes. Reading the current
+BAR values alone can establish their initial contents and type
+bits, but cannot establish the required window sizes.
+
+[type0-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2107
+[read-bases]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L325
+[size-bars]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L166
+[host-probe]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L3262
 
 ## Remaining work
 
@@ -4243,12 +4322,11 @@ firmware requirements still come from the Android reference.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Check the endpoint class, revision, command and header type with
-   a fixed list of read-only configuration accesses. Verify that
-   command bits for memory decoding and bus mastering remain clear.
-   Review host bridge registration and BAR sizing separately because
-   a generic scan can write configuration space. Verify interrupt
-   routing and HSI2 DMA constraints independently.
+2. Read the initial Type 0 BARs, subsystem ID and capability list
+   pointer at fixed offsets. Keep decoding and bus mastering off.
+   Review [BAR sizing and enumeration](#boundary-before-enumeration)
+   separately. Verify interrupt routing and HSI2 DMA constraints
+   independently.
    The reset-first shutdown above covers an unconfigured endpoint.
    The stock [power-off path][zuma-link-off] calls a
    [PME Turn Off helper][turnoff-mode] before asserting reset.

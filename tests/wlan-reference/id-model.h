@@ -1,8 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Model only the measured root port, one 4 KiB CFG0 window and one ID read. */
+/* Model the measured root port and a single 4 KiB CFG0 window. */
+#ifdef HOST_HEADER
+#define CFG_READS 8U
+#else
+#define CFG_READS 1U
+#endif
+/* Each extra transaction adds one full route check, including two guards. */
+#define LOCAL_READS (225U + (CFG_READS - 1) * 32)
+#define LOCAL_GUARDS (20U + (CFG_READS - 1) * 2)
 enum id_case {
     ID_OK, ID_RESOURCE, ID_WRONG_LINK, ID_WRONG_ATU, ID_READ, ID_PMU, ID_DROP,
-    ID_EMPTY, ID_END
+    ID_EMPTY,
+#ifdef HOST_HEADER
+    HEADER_READ_ERROR, HEADER_BAD_FIELD, HEADER_DRIFT,
+#endif
+    ID_END
 };
 static enum id_case id_case;
 static unsigned int id_reads, id_guards, id_writes, id_undos, id_transactions;
@@ -13,10 +25,15 @@ static unsigned id_cases(void)
     switch (id_case) {
     case ID_RESOURCE: return 5;
     case ID_WRONG_ATU: return 6;
-    case ID_READ: return 225;
-    case ID_PMU: return 20;
+    case ID_READ: return LOCAL_READS;
+    case ID_PMU: return LOCAL_GUARDS;
     case ID_DROP: return 12;
     case ID_EMPTY: return 4;
+#ifdef HOST_HEADER
+    case HEADER_READ_ERROR: return 8;
+    case HEADER_BAD_FIELD: return 7;
+    case HEADER_DRIFT: return 4;
+#endif
     default: return 1;
     }
 }
@@ -24,11 +41,28 @@ static u32 id_read(void *p)
 {
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     u32 word;
-    if (p == &cfg_word) {
+    for (unsigned i = 0; i < ARRAY_SIZE(cfg_word); i++) {
+        if (p != cfg_word + i) continue;
         static const u32 unavailable[] = {~0U, 0, 0xffff0001, 0x1234ffff};
-        assert(id_writes == 6 && !id_undos && !id_transactions++);
+        static const u32 header[] = {0x444414e4, 0x00100000, 0x02800001, 0};
+        assert(id_writes == 6 && !id_undos && id_transactions < CFG_READS);
+        assert(i == id_transactions % 4);
+        assert(id_reads == 150 + 32 * id_transactions);
+        assert(id_guards == 10 + 2 * id_transactions);
+        id_transactions++;
         assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
-        return id_case == ID_EMPTY ? unavailable[position-1] : 0x444414e4;
+        if (id_case == ID_EMPTY) return unavailable[position-1];
+#ifdef HOST_HEADER
+        if (id_case == HEADER_READ_ERROR && id_transactions == position) return ~0U;
+        if (id_case == HEADER_BAD_FIELD) {
+            static const unsigned field[] = {0, 1, 1, 1, 2, 3, 3};
+            static const u32 bad[] = {0x444514e4, 1, 2, 4, 0x02000001, 0x10000, 0x800000};
+            if (i == field[position-1]) return bad[position-1];
+        }
+        if (id_case == HEADER_DRIFT && id_transactions == 4 + position)
+            return header[i] ^ (i == 1 ? 0x10000U : 1U);
+#endif
+        return header[i];
     }
     if (p == apb + 0x54 || p == apb + 0x74) word = 1;
     else if (p == apb + 0x2e8) word = 0;
@@ -88,13 +122,23 @@ static void id_result(int ret, bool uncertain)
         for (unsigned i = 0; i < ARRAY_SIZE(id_fields); i++)
             assert(id_fields[i] == (i == 4 ? 0xfffU : 0U));
     }
-    if (id_case == ID_OK || id_case == ID_EMPTY) {
-        assert(!uncertain && id_reads == 225 && id_guards == 20 && id_transactions == 1);
+    if (id_case == ID_OK || id_case >= ID_EMPTY) {
+        unsigned expected = id_case == ID_OK ? CFG_READS : 1;
+#ifdef HOST_HEADER
+        if (id_case == HEADER_READ_ERROR) expected = position;
+        if (id_case == HEADER_BAD_FIELD) {
+            static const unsigned first_bad[] = {1, 2, 2, 2, 3, 4, 4};
+            expected = first_bad[position-1];
+        }
+        if (id_case == HEADER_DRIFT) expected = 4 + position;
+#endif
+        assert(!uncertain && id_reads == 225 + 32 * (expected-1));
+        assert(id_guards == 20 + 2 * (expected-1) && id_transactions == expected);
         assert(id_writes == 6 && id_undos == 6);
     }
     if (id_case == ID_DROP) {
         assert(uncertain == (position > 6));
-        assert(id_transactions == (position > 6));
+        assert(id_transactions == (position > 6 ? CFG_READS : 0));
         if (position == 7) assert(id_fields[1] == BIT(31) && id_undos == 1);
     }
 }
