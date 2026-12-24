@@ -14,6 +14,7 @@ static int bit10_result;
 enum scenario {
     CLEAN_SET, WRITE_REJECTED, WRITE_DROPPED, WRITE_LATE_ERROR,
     PRE_READ_ERROR, PRE_UNEXPECTED, PRE_PIN,
+    C800_IO, C800_DRIFT, C800_WRONG, C800_PMU, C800_PIN,
     REPLY_IO, REPLY_BIT_LOST, REPLY_FOREIGN, REPLY_INVALID,
     REPEATED_IO, REPEATED_MISMATCH, STABLE_INVALID,
     DOWN_BIT_LOST, DOWN_FOREIGN, DOWN_ACTIVE, CLOCK_CHANGE, CLOCK_IO,
@@ -27,6 +28,8 @@ static unsigned position, requests, samples_taken, calls, successes;
 /* The simulated hardware latch is independent of the software expectation. */
 static u32 latch;
 static bool measuring;
+static bool sampling;
+static unsigned guards, start_pin;
 
 static int observe(struct regmap *map, unsigned reg, unsigned *word)
 {
@@ -35,6 +38,11 @@ static int observe(struct regmap *map, unsigned reg, unsigned *word)
     if (ret)
         return ret;
     *word |= latch;
+    if (sampling) {
+        assert(pin_step == start_pin + 4 * (guards % 2 + 1));
+        if (++guards == position && scenario == C800_PMU)
+            *word ^= 0x400;
+    }
     if (scenario == RESTART_ACTIVE)
         *word |= 1;
     if (measuring) {
@@ -85,6 +93,7 @@ static int request(struct regmap *map, unsigned reg, u32 mask, u32 value)
         return regmap_update_bits(map, reg, mask, value);
     assert(map == &pmu && reg == 0x3ec8 && mask == 0x400 && value == mask);
     assert(!requests && !latch && samples_taken == 1);
+    assert(gating_reads == 2 && gating_waits == 1 && guards == 2);
     assert(powered && low && rst.taken && en.taken && clkreq.taken);
     assert(seq_trial && programmed == 83 && nak && hold_l2 == 0xf00);
     assert(hold_exit == 1 && gen3_live == 0x2001 && !strcmp(hold_order, "LX"));
@@ -99,11 +108,65 @@ static int request(struct regmap *map, unsigned reg, u32 mask, u32 value)
 
 struct shiba_phy_io;
 static int measure_retain(struct shiba_phy_io *regs);
+static int measure_gating(const struct shiba_phy_io *regs, u32 *word);
+
+static u32 read_gating(void)
+{
+    assert(sampling && !measuring && gating_reads < 4 && guards == gating_reads + 1);
+    assert(requests == gating_reads / 2 && latch == requests * 0x400);
+    assert(gating_waits == (gating_reads + 1) / 2);
+    assert(powered && low && !settle && !access_lost && nak && programmed == 83);
+    assert(hold_l2 == 0xf00 && hold_exit == 1 && !strcmp(hold_order, "LX"));
+    assert(input == 4 && source == 7 && level == 0x15 && gate == 0x10141);
+    gating_reads++;
+    if (scenario == C800_IO && position == gating_reads)
+        return ~0U;
+    if ((scenario == C800_DRIFT && position == gating_reads) ||
+        (scenario == C800_WRONG && position == (gating_reads + 1) / 2))
+        return 0x420;
+    return 0x421;
+}
+
+static void c800_delay(unsigned min, unsigned max)
+{
+    if (sampling) {
+        assert(min == 10 && max == 20 && gating_reads == 2 * gating_waits + 1);
+        gating_waits++;
+    }
+    usleep_range(min, max);
+}
+
+static u32 read_bit10(void *p)
+{
+    assert(!bit10_blocked);
+    return p == status + 0x100 ? read_gating() : readl(p);
+}
+
+static void write_bit10(u32 v, void *p)
+{
+    assert(!bit10_blocked && p != status + 0x100);
+    writel(v, p);
+}
+
 #define regmap_update_bits request
 #define regmap_read observe
-#define readl(p) (assert(!bit10_blocked), readl(p))
-#define writel(v, p) do { assert(!bit10_blocked); writel(v, p); } while (0)
+#define usleep_range c800_delay
+#define readl read_bit10
+#define writel write_bit10
 #include "driver.h"
+
+static int measure_gating(const struct shiba_phy_io *regs, u32 *word)
+{
+    assert(regs->retain_test && !regs->uncertain && regs->retained == latch);
+    assert(samples_taken == (requests ? 3U : 0U));
+    start_pin = pin_step;
+    if (scenario == C800_PIN && requests == (position - 1) / 8)
+        pin_fail = start_pin + (position - 1) % 8 + 1;
+    sampling = true;
+    int ret = shiba_gating_pair(regs, word);
+    sampling = false;
+    return ret;
+}
 
 static int measure_retain(struct shiba_phy_io *regs)
 {
@@ -154,7 +217,11 @@ static bool logged(const char *text)
 static void run(void)
 {
     bool stale = scenario == RESTART_ISOLATED || scenario == RESTART_ACTIVE;
-    bool pre = scenario >= PRE_READ_ERROR && scenario <= PRE_PIN;
+    bool c800 = scenario >= C800_IO && scenario <= C800_PIN;
+    unsigned affected = scenario == C800_WRONG ? position * 2 :
+                        scenario == C800_DRIFT ? position + (position & 1) :
+                        scenario == C800_PIN ? (position - 1) / 4 + 1 : position;
+    bool pre = (scenario >= PRE_READ_ERROR && scenario <= PRE_PIN) || (c800 && affected <= 2);
     bool recheck = scenario >= REPLY_IO && scenario <= STABLE_INVALID;
     bool blocked = scenario >= REPEATED_IO && scenario <= STABLE_INVALID;
     bool bad_down = scenario >= DOWN_BIT_LOST && scenario <= DOWN_ACTIVE;
@@ -186,14 +253,20 @@ static void run(void)
     assert(pmu.value == (scenario == ISOLATE_STUCK ? 1 : 0xc0));
     if (scenario == ISOLATE_RETRY) assert(ret == -EAGAIN);
     if (scenario == ISOLATE_STUCK || scenario == ISOLATE_ERROR) assert(ret == -EIO);
-    if (pre)
+    if (c800) {
+        assert(samples_taken == (pre ? 0U : 3U));
+        assert(gating_reads == affected - (scenario == C800_PMU || scenario == C800_PIN));
+        assert(logged("unexpected UDBG c800=00000420") == (scenario == C800_WRONG));
+    } else if (pre)
         assert(samples_taken == (scenario != PRE_PIN));
     else
         assert(samples_taken == (recheck ? 5U : 3U));
     assert(bit10_blocked == blocked);
     if (scenario == CLEAN_SET) {
+        assert(gating_reads == 4 && guards == 4 && gating_waits == 2);
         assert(!ret && !errors && reports == 6);
-        assert(!strcmp(info[0], "PMU bit 10 active=00000401 samples=2 restart required\n"));
+        assert(!strcmp(info[0], "PMU bit 10 active=00000401 samples=2 "
+                                "c800=00000421/00000421 pairs=2 restart required\n"));
         assert(strstr(info[2], "checks=24\n"));
         assert(strstr(info[4], "pmu=000004c1"));
         assert(!strcmp(info[5], "PMA cal isolation=000004c0 analog=skipped\n"));
@@ -229,7 +302,12 @@ int main(void)
     unsigned count = 0;
     for (scenario = CLEAN_SET; scenario <= RESTART_ACTIVE; scenario++) {
         unsigned limit = 1;
-        if (scenario == PRE_PIN)
+        if (scenario == C800_PIN)
+            limit = 16;
+        else if (scenario == C800_WRONG)
+            limit = 2;
+        else if (scenario == PRE_PIN || scenario == C800_IO || scenario == C800_PMU ||
+                 scenario == C800_DRIFT)
             limit = 4;
         else if (scenario == STABLE_INVALID)
             limit = ARRAY_SIZE(unqualified);

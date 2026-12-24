@@ -472,7 +472,11 @@ static void *ioremap(unsigned base, unsigned len)
         mapped++;
         return pma;
     }
-    assert(mapped == 1 && base == 0x1315c700 && len == (gating_trial ? 0x104 : 0x38));
+    bool extended = gating_trial;
+#ifdef HOST_BIT10
+    extended = true;
+#endif
+    assert(mapped == 1 && base == 0x1315c700 && len == (extended ? 0x104 : 0x38));
     if (fault == MAP_DBG) return NULL;
     mapped++;
     return status;
@@ -2428,6 +2432,9 @@ with tempfile.TemporaryDirectory() as tmp:
     hook = "ret = shiba_phy_retain(regs);"
     assert driver.count(hook) == 1
     driver = driver.replace(hook, "ret = measure_retain(regs);")
+    pair = "shiba_gating_pair(regs, word)"
+    assert driver.count(pair) == 1
+    driver = driver.replace(pair, "measure_gating(regs, word)")
     trigger = source[source.index("static int shiba_wlan_trigger"):source.index("static int shiba_wlan_perst_set(")]
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
@@ -2594,10 +2601,17 @@ eq_cycle = "PMA Gen3 cycle 0890=00002001/00012000/00002001 0034=40 checks=24"
 hold = "PMA hold c710=00000f00/00000f00/00000c00 1078=00000000/00000000 input=07/04"
 sequence = "PMA sequence c710=00000f00/00000c00 1078=00000001/00000000 0890=00012000/00002001 checks=24"
 sequence_done = done.replace("Powered ", "Powered sequence ")
-retained = [isolated, "PMU bit 10 active=00000401 samples=2 restart required", baseline, sequence,
+active = "PMU bit 10 active=00000401 samples=2 c800=00000421/00000421 pairs=2 restart required"
+retained = [isolated, active, baseline, sequence,
             calibrated, clocks.replace("000000c1", "000004c1"), cal_end.replace("000000c0", "000004c0"),
             done.replace("Powered ", "Powered retain ").replace("000000c0", "000004c0"), perst]
 valid += (retained,)
+for bad in ("00000420/00000421", "00000421/00000420", "ffffffff/00000421",
+            "00000421/ffffffff", "00000421", "00000421/00000421/00000421"):
+    invalid += ([isolated, active.replace("00000421/00000421", bad), *retained[2:]],)
+for bad in (active.replace("pairs=2", "pairs=1"), active.replace("c800", "c804"),
+            active.replace(" c800=00000421/00000421 pairs=2", "")):
+    invalid += ([isolated, bad, *retained[2:]],)
 for i in range(1, len(retained)):
     invalid += (retained[:i] + retained[i+1:], retained[:i] + retained[i-1:])
 for i in (1, 5, 6, 7):

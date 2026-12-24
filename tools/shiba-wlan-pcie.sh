@@ -29,7 +29,7 @@ check_snapshot() {
                 s|^Powered CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-source|
                 s|^Powered reset CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-reset|
                 s|^Powered cal CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000000c0$|powered-cal|
-                s|^PMU bit 10 active=00000401 samples=2 restart required$|active-retained|
+                s|^PMU bit 10 active=00000401 samples=2 c800=00000421/00000421 pairs=2 restart required$|active-retained|
                 s|^PMA clocks pmu=000004c1 gate=00010140 status=00000000 level=00000014/00000000 source=00000007 samples=2\+2$|clocks-retained|
                 s|^PMA cal isolation=000004c0 analog=skipped$|isolated-retained|
                 s|^Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|retain|

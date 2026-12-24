@@ -1391,8 +1391,9 @@ ssh "$pixel" 'cd /sys/kernel/debug && cat shiba-wlan-clocks shiba-wlan-elbi shib
 ssh "$pixel" sh -s -- < tools/shiba-wlan-pcie.sh
 ```
 
-Only this action extends the requested UDBG mapping from `0xc700–0xc737`
-through `0xc803`. It adds eight reads of `0xc800` to the basic calibration
+This action and the [retention test](#one-retained-bit-under-perst)
+extend the UDBG mapping from `0xc700–0xc737` through `0xc803`.
+This action adds eight reads of `0xc800` to the basic calibration
 sequence. It leaves PMU bit 10, UDBG `0xc710` and ELBI `0x1078` alone.
 Each read requires PERST output low, WL_REG_ON input low and the
 complete PMU word `0x01`. Each pair must agree across a 10–20 µs
@@ -1724,9 +1725,9 @@ boot ranges. The slot flags and encrypted header matched. The
 regular image exposed none of the temporary PHY controls.
 
 This gives a baseline for skipping the `0xc800` write on this boot
-path when the word matches. There is no evidence yet about possible
-write side effects, the power-on default or behavior with PMU bit 10
-set. Equal readback alone cannot establish that power gating works.
+path when the word matches. A [later test](#udbg-across-the-bit-10-request)
+also checked it with PMU bit 10 set. Equal readback alone cannot
+establish that power gating works.
 
 ## Stock PMU observer
 
@@ -2872,7 +2873,8 @@ Event 24 wrote zero to PHY `0x032c` with PMU `0x01`. Event 25 wrote
 again with PMU `0x401`. The stock driver sets [L1 exit][dbi-exit]
 before it [requests bit 10][power-gating]. The model makes one
 request after verifying L1 exit and before checking Gen3. It keeps
-the NixOS TCXO selection, leaves UDBG `0xc800` alone and holds PERST low.
+the NixOS TCXO selection, reads UDBG `0xc800` on both sides of the
+request and holds PERST low.
 
 | Checkpoint | Required PMU word on the simulated success path |
 | --- | --- |
@@ -2888,13 +2890,20 @@ Timing matters here. The stock `0x6c1` at SOC `0x4000` preceded PHY
 power-down. It fails the model's check after power-down. The model
 compares every bit and never clears bit 10.
 
-The PHY test runs 98 simulated boots. A reported write error fails
+The PHY test runs 128 simulated boots. A reported write error fails
 the trial even if the bit latched. Two matching reads of `0x01` or
 `0x401` select the cleanup path. If either read fails, the words
 differ or the value is unexpected, one fresh pair can authorize
 cleanup only. The test checks reverse order and the shared one-shot
 guard on both success and failure. A fresh guard still refuses
 `0x4c0` or `0x4c1` at entry.
+
+Thirty of those boots inject faults at the two UDBG checkpoints.
+They cover four all-ones reads, four changing reads, two stable
+but unexpected pairs, four PMU mismatches and sixteen pin failures.
+The model requires the first pair to pass before the sole PMU request
+and the second to pass before the Gen3 change. It rejects any write
+to `0xc800`.
 
 The GPIO test separately simulates the PHY return. It checks that
 the original power routine rejects a retained bit, then exercises
@@ -2943,9 +2952,19 @@ controls disappeared and both PMU reads again give `0xc0`. If either
 check fails, stop before further PHY tests. There is no bit 10 clear
 operation in this driver.
 
+The driver takes two readings of UDBG `0xc800` after L1 exit is set
+and two more once it has confirmed PMU `0x401`. Each read checks
+the pins and the full active PMU word first. The PHY input stays
+closed and the driver waits 10–20 µs between reads in each pair.
+Each pair must agree on the stock value `0x421`. A failure before
+the request skips the set. A failure afterward skips Gen3 and
+starts cleanup with bit 10 retained. The log checker requires both
+pairs in the active report.
+
 ### Pixel 8 retention result
 
-On one USB boot, the two active reads agreed on `0x401`. The
+On the first USB boot, before adding the UDBG reads, the two
+active PMU reads agreed on `0x401`. The
 [powered settings](#pixel-8-powered-settings-result) and calibration
 matched the run with bit 10 clear. The extra bit persisted through
 PHY power-down, isolation and the falling edge of WL_REG_ON.
@@ -2973,6 +2992,35 @@ Both boots passed automatic unlock, a 1 MiB USB echo and two
 readbacks of all 36 boot ranges. The encrypted volume header and
 slot flags matched the baseline.
 
+### UDBG across the bit 10 request
+
+On a second temporary boot with the radio powered and PERST held
+low, the driver read `0x421` twice with PMU `0x01` and twice with
+PMU `0x401`. It made no write to `0xc800`.
+
+```text
+PMU bit 10 active=00000401 samples=2 c800=00000421/00000421 pairs=2 restart required
+```
+
+UART and the kernel log agreed on all nine records. Apart from the
+two new fields the report matched the first trial exactly. This
+includes 24 Gen3 capability checks, PMU `0x4c1` after PHY power-down
+and `0x4c0` after radio shutdown. PERST read low in all 102 samples.
+Sixteen consecutive samples showed WL_REG_ON high with CLKREQ
+on function 2. Eight follow-up checks of clocks and ELBI matched
+the idle baseline.
+
+The stock target value was already present at both checkpoints.
+Keep the read-only check for the next test. These samples cannot
+resolve whether a write of the same value has side effects or
+whether the register changes between reads.
+
+After the clean restart the regular USB kernel read PMU `0xc0`
+twice, and the temporary controls were absent. Its live channel 1
+device tree specified `perst-delay-us = 15000`. Both boots passed
+automatic unlock and a 1 MiB USB echo. The slot flags, encrypted
+volume header and all 36 boot ranges matched the baseline.
+
 ## Remaining work
 
 1. During [link setup][after-config] the stock driver requests bit 10
@@ -2985,10 +3033,12 @@ slot flags matched the baseline.
    [remained set across isolation](#channel-1-isolation-on-the-pixel-8).
    The [restart trace](#pixel-8-restart-results) showed bit 10
    still set after syscore shutdown and clear on return to NixOS.
-   Repeat the [retention test](#one-retained-bit-under-perst) with
-   read-only samples of UDBG `0xc800` bracketing the bit 10 request.
-   Check whether the earlier `0x421` reading holds with the radio
-   powered and bit 10 set. Keep PERST asserted throughout.
+   The [paired reads](#udbg-across-the-bit-10-request) confirmed the
+   target value at both checkpoints under reset. Model one PERST
+   release with link training disabled. Check the inherited
+   [15 ms delay][link], then verify PERST low again before unwinding
+   Gen3, L1 exit and L2 gating. Include failure paths for an
+   unconfirmed reset assertion before testing on hardware.
    The [stock probe][probe] also invokes a separate
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
