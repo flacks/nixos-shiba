@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-two write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-three write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 50 controls
+and config checker take `--wlan-release-test`. All 51 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3057,10 +3057,11 @@ The [training test](#first-training-attempt),
 [memory window test](#bridge-and-outbound-memory-registers),
 [ID test](#one-endpoint-id-read), [header test](#endpoint-header-check),
 [inventory test](#type-0-inventory),
-[capability test](#conventional-capability-list) and
-[BAR sizing test](#sizing-the-memory-bars) each enable the link
-state machine once per temporary boot. Only the sizing test writes
-to the endpoint.
+[capability test](#conventional-capability-list),
+[BAR sizing test](#sizing-the-memory-bars) and
+[BAR assignment test](#temporary-bar-assignment) each enable the link
+state machine once per temporary boot. Only sizing and assignment
+write endpoint configuration words.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
@@ -4839,14 +4840,62 @@ and the original low four attribute bits from the [inventory](#pixel-8-inventory
 | 2 | `18`, `1c` | `60000004` | `00000000` |
 | 4 | `20`, `24` | `6050000c` | `00000000` |
 
-For a future configuration-only test, first verify the same device,
-attributes and zero upper words. Leave memory decoding and bus
-mastering off. Check all six words and the command register after
-each change and after restoring the original addresses. Leave the
-memory aperture unmapped. These values have yet to be tried on the
-endpoint.
-
 [bar-assignment]: https://git.4ray.co/jean/linux-shiba/src/commit/ad93de0c22c010818bc77d2377e4dfdd982469b8/drivers/pci/setup-res.c#L66
+
+### Temporary BAR assignment
+
+Use a fresh USB boot and the [release preflight](#one-endpoint-reset-release).
+The driver requires the same 32 configuration reads as the
+[sizing test](#sizing-the-memory-bars), including two matching
+inventories and the four known capability headers. Leave the
+memory aperture unmapped. Region 0 carries configuration traffic.
+Regions 1 and 2 must stay disabled.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-assign'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect assign < tools/shiba-wlan-pcie.sh
+```
+
+The driver writes the three low words above in order and restores
+them in reverse. It checks the initial state, the result of each
+assignment and both sides of each restore. Each of these ten checks
+reads the device ID, all six BAR words and finally command/status.
+The driver requires `00100000` throughout, with I/O, memory decoding
+and bus mastering off. It rechecks the route for every read.
+
+On failure the driver includes the last attempted write in cleanup.
+If that word already reads as idle, it skips the write and checks
+the full expected state again. A retry can recover a dropped restore
+or a stale read. The test still fails. If an unexpected address,
+command or route persists, the driver stops writing BARs and reports
+the unconfirmed restore. Return to the regular USB image after any
+attempt and check that PMU bit 10 clears.
+
+The host model checks all six write positions and injects errors
+and unexpected values at each of the 80 reads. It also exercises
+stale idle reads, stuck restores, changed upper words and changes
+to the command bits.
+
+### Pixel 8 BAR assignment result
+
+At Gen1 ×1 the Broadcom endpoint accepted all three addresses
+together. All upper words stayed zero. The driver restored BAR4,
+BAR2 and BAR0 in that order and verified the six original words.
+The 80 reads below follow the 32 inventory and capability reads.
+The six writes comprise three assignments and three restores.
+
+```text
+CFG0 assigned=60400004/60000004/6050000c upper=0 reads=80 writes=6 restored=6
+```
+
+Serial matched all 33 records. The [sizing run](#pixel-8-bar-sizing-result)
+and this run shared 31 identical records, including both the link
+and shutdown traces. PERST was high in nine of 182 pin samples.
+The controller parked at `05` through six pairs of restore checks.
+Eight follow-up checks matched the idle clocks and controller state.
+PMU `3ec8` read `000004c0` after isolation and `000000c0` twice on
+the regular USB boot. Neither run accessed endpoint memory.
 
 ### Boundary before enumeration
 
@@ -4856,9 +4905,9 @@ ROM. [Sizing][size-bars] writes a mask, reads back the result and
 restores the original value. Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
 and then assigns any that remain unclaimed. Running that scan
-would extend the test to the expansion ROM, resource assignment
-and device registration. The sizing action leaves those steps to
-a future host driver.
+would extend the test to the expansion ROM, PCI resource allocation
+and device registration. The temporary actions leave those steps
+to a future host driver.
 
 [type0-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2107
 [read-bases]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L325
@@ -4892,12 +4941,11 @@ a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Verify the [proposed endpoint addresses](#proposed-endpoint-addresses)
-   and restoration using configuration transactions only. The
-   [bridge window](#pixel-8-bridge-memory-result) and
-   [region 1 control](#pixel-8-region-1-enable-result) have been tested
-   independently under reset. Leave memory forwarding for a separate
-   test after verifying the endpoint configuration.
+2. Check the [bridge window](#pixel-8-bridge-memory-result),
+   [region 1](#pixel-8-region-1-enable-result) and
+   [endpoint assignments](#pixel-8-bar-assignment-result) together
+   on a live link. Verify rollback with memory decoding and bus
+   mastering off before testing memory forwarding.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.

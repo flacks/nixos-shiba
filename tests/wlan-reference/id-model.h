@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model the measured root port and a single 4 KiB CFG0 window. */
-#ifdef HOST_BARS
+#if defined(HOST_BARS) || defined(HOST_ASSIGN)
 #define CFG_READS 32U
-#define BAR_CHECKS 31U
 static const unsigned cap_order[] = {0x48, 0x58, 0x68, 0xac};
 static const u32 cap_words[] = {0xfe035801, 0x008a6805, 0x0038ac09, 0x00020010};
 #elif defined(HOST_CAPS)
@@ -22,7 +21,12 @@ static const u32 cap_words[] = {
 #else
 #define CFG_READS 1U
 #endif
-#ifndef HOST_BARS
+#ifdef HOST_ASSIGN
+/* Ten passes, each preceded by a route check and containing eight reads. */
+#define BAR_CHECKS 90U
+#elif defined(HOST_BARS)
+#define BAR_CHECKS 31U
+#else
 #define BAR_CHECKS 0U
 #endif
 /* Each guarded transaction adds one route check, including two guards. */
@@ -42,6 +46,9 @@ enum id_case {
 #endif
 #ifdef HOST_BARS
     BAR_DROP, BAR_BAD, BAR_DRIFT,
+#elif defined(HOST_ASSIGN)
+    ASSIGN_DROP, ASSIGN_READ, ASSIGN_DRIFT, ASSIGN_STALE, ASSIGN_STUCK,
+    ASSIGN_FOREIGN, ASSIGN_HIGH, ASSIGN_COMMAND,
 #endif
     ID_END
 };
@@ -51,6 +58,8 @@ static u32 id_bus, id_fields[] = {0, 0, 0, 0, 0xfff, 0, 0};
 static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01000000, 0};
 #ifdef HOST_BARS
 #include "bar-model.h"
+#elif defined(HOST_ASSIGN)
+#include "assign-model.h"
 #endif
 static unsigned id_cases(void)
 {
@@ -74,6 +83,11 @@ static unsigned id_cases(void)
     case BAR_DROP: return 12;
     case BAR_BAD: return 6;
     case BAR_DRIFT: return 37;
+#elif defined(HOST_ASSIGN)
+    case ASSIGN_DROP: return 6;
+    case ASSIGN_READ: case ASSIGN_DRIFT: return 80;
+    case ASSIGN_STALE: case ASSIGN_STUCK: case ASSIGN_FOREIGN:
+    case ASSIGN_HIGH: case ASSIGN_COMMAND: return 3;
 #endif
     case CAPS_RESET: return 8;
     case CAPS_BAD: return 6;
@@ -93,6 +107,8 @@ static u32 id_read(void *p)
         assert(id_writes == 6 && !id_undos);
 #ifdef HOST_BARS
         if (id_transactions == CFG_READS) return bar_read(i);
+#elif defined(HOST_ASSIGN)
+        if (id_transactions == CFG_READS) return assign_read(i);
 #endif
         assert(id_transactions < CFG_READS);
 #ifdef HOST_INVENTORY
@@ -133,7 +149,7 @@ static u32 id_read(void *p)
             return bad[position-1];
         }
         if (id_case == CAPS_LOOP && index == 14) return (cap_order[position-1] << 8) | 1;
-#ifdef HOST_BARS
+#if defined(HOST_BARS) || defined(HOST_ASSIGN)
         /* Stable list that differs only in the final capability word. */
         if (id_case == CAPS_LONG && index == 15) return word ^ 0x10000;
 #else
@@ -185,10 +201,14 @@ static void id_write(u32 v, void *p)
 {
     static const unsigned sequence[] = {7, 2, 4, 5, 0, 1};
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
-#ifdef HOST_BARS
+#if defined(HOST_BARS) || defined(HOST_ASSIGN)
     for (unsigned i = 4; i <= 9; i++) {
         if (p == cfg_word + i) {
+#ifdef HOST_ASSIGN
+            assign_write(i, v);
+#else
             bar_write(i, v);
+#endif
             return;
         }
     }
@@ -231,6 +251,8 @@ static void id_result(int ret, bool uncertain)
     }
 #ifdef HOST_BARS
     bar_result();
+#elif defined(HOST_ASSIGN)
+    assign_result();
 #endif
     if (id_case == ID_OK || id_case >= ID_EMPTY) {
         unsigned expected = id_case == ID_OK ? CFG_READS : 1;
@@ -257,10 +279,14 @@ static void id_result(int ret, bool uncertain)
 #endif
 #ifdef HOST_BARS
         if (id_case >= BAR_DROP) expected = CFG_READS;
+#elif defined(HOST_ASSIGN)
+        if (id_case >= ASSIGN_DROP) expected = CFG_READS;
 #endif
         assert(id_transactions == expected);
 #ifdef HOST_BARS
         expected += bar_reads - bar_writes / 2;
+#elif defined(HOST_ASSIGN)
+        expected += assign_reads + assign_checks;
 #endif
         assert(!uncertain && id_reads == 225 + 32 * (expected-1));
         assert(id_guards == 20 + 2 * (expected-1));

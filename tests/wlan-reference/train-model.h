@@ -283,12 +283,16 @@ static void train_cleanup(int ret)
     }
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
-#ifdef HOST_BARS
+#if defined(HOST_BARS) || defined(HOST_ASSIGN)
     assert(reports == 30);
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "
                             "misc=00000000 passes=2 reads=32 restored=1\n"));
+#ifdef HOST_ASSIGN
+    assert(!strcmp(info[11], "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=80 writes=6 restored=6\n"));
+#else
     assert(!strcmp(info[11], "CFG0 masks=ffff8004/ffffffff/ffe00004/000000ff/ff00000c/ffffffff "
                              "reads=37 writes=12 restored=6\n"));
+#endif
 #else
     assert(reports == 37);
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "

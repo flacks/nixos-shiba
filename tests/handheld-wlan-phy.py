@@ -53,6 +53,7 @@ assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-stage", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-toggle", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-mem", 0200,' in source
@@ -90,6 +91,7 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(SHIBA_CFG_BUSES, regs->bridge + PCI_PRIMARY_BUS);",
                                "writel(0, regs->bridge + PCI_PRIMARY_BUS);",
                                "writel(~0U, addr);", "writel(saved, addr);",
+                               "writel(shiba_bar_targets[count], addr);", "writel(t->header[4 + i], addr);",
                                "writel(BIT(31), ctrl);", "writel(0, ctrl);",
                                "writel(target, addr);",
                                "writel(idle, addr);", "writel(value, base + i * sizeof(u32));",
@@ -3012,6 +3014,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_BARS", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3461,6 +3466,20 @@ for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
     assert bad != bar_report
     invalid += (bad,)
 invalid += ([*bar_report[:12], *bar_report[13:]], [*bar_report[:13], *bar_report[12:]])
+assigned = "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=80 writes=6 restored=6"
+assign_report = [*bar_report[:12], assigned, *bar_report[13:-2],
+                 bar_report[-2].replace(" bars ", " assign "), perst]
+valid += (assign_report,)
+for index, old, new in ((8, "fe03", "fe02"), (12, "60400004", "60410004"),
+                        (12, "60000004", "60000000"), (12, "6050000c", "60500004"),
+                        (12, "upper=0", "upper=1"), (12, "reads=80", "reads=79"),
+                        (12, "writes=6", "writes=5"), (12, "restored=6", "restored=5"),
+                        (-2, " assign ", " bars ")):
+    bad = assign_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != assign_report
+    invalid += (bad,)
+invalid += ([*assign_report[:12], *assign_report[13:]], [*assign_report[:13], *assign_report[12:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3722,6 +3741,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
+                    "assign": [assign_report],
                     **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:

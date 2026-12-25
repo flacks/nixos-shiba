@@ -71,8 +71,10 @@ A second USB boot [enabled and disabled region 1](docs/wlan-pcie.md#pixel-8-regi
 and verified that the original addresses were restored.
 The [bridge memory test](docs/wlan-pcie.md#pixel-8-bridge-memory-result)
 programmed the same range in the root port and restored it with
-address translation off. The [endpoint addresses](docs/wlan-pcie.md#proposed-endpoint-addresses)
-remain unassigned.
+address translation off. With the link up, a separate
+[BAR assignment test](docs/wlan-pcie.md#pixel-8-bar-assignment-result)
+verified all three addresses and restored the original values.
+Memory decoding and bus mastering stayed off.
 Memory forwarding, PCI enumeration, interrupts and Wi-Fi networking
 still need testing.
 

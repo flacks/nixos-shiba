@@ -377,6 +377,8 @@ static int run(int at, int kind, int persistent)
                 assert(!strcmp(report, "Powered caps CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_BARS)
                 assert(!strcmp(report, "Powered bars CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
+            else if (powered_action == SHIBA_WLAN_ASSIGN)
+                assert(!strcmp(report, "Powered assign CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_WINDOWS)
                 assert(!strcmp(report, "Powered windows CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else assert(!strcmp(report, "Powered retain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
@@ -506,6 +508,12 @@ int main(void)
         run(0, 0, 0);
     scenario = RETAINED;
     printf("WLAN bars power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
+           exercise_mux());
+    powered_action = SHIBA_WLAN_ASSIGN;
+    for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
+        run(0, 0, 0);
+    scenario = RETAINED;
+    printf("WLAN assign power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
            exercise_mux());
     powered_action = SHIBA_WLAN_WINDOWS;
     for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
