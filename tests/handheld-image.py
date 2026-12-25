@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
                          "release_set", "mode_set", "linkdown_set", "pending_set", "qch_set", "mnak_set",
                          "root_port_set", "port_cal_set", "port_timing_set", "link_state_set", "bridge_set", "train_set",
                          "route_set", "id_set", "header_set", "inventory_set", "caps_set", "bars_set", "windows_set",
-                         "atu_stage_set", "atu_toggle_set"):
+                         "atu_stage_set", "atu_toggle_set", "bridge_mem_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
                 if not {"release_set": release, "mode_set": release, "linkdown_set": release,
@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         "root_port_set": release, "port_cal_set": release, "port_timing_set": release,
                         "link_state_set": release, "bridge_set": release, "train_set": release, "route_set": release, "id_set": release,
                         "header_set": release, "inventory_set": release, "caps_set": release, "bars_set": release, "windows_set": release,
-                        "atu_stage_set": release, "atu_toggle_set": release,
+                        "atu_stage_set": release, "atu_toggle_set": release, "bridge_mem_set": release,
                         "retain_set": retain}.get(name, phy):
                     wrong.append(f"{base} t {symbol}")
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
@@ -157,7 +157,8 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-port-cal\0", b"shiba-wlan-port-timing\0",
                             b"shiba-wlan-link-state\0", b"shiba-wlan-bridge\0", b"shiba-wlan-train\0", b"shiba-wlan-route\0", b"shiba-wlan-id\0",
                             b"shiba-wlan-header\0", b"shiba-wlan-inventory\0", b"shiba-wlan-caps\0", b"shiba-wlan-bars\0", b"shiba-wlan-windows\0",
-                            b"shiba-wlan-atu-stage\0", b"shiba-wlan-atu-toggle\0"):
+                            b"shiba-wlan-atu-stage\0", b"shiba-wlan-atu-toggle\0",
+                            b"shiba-wlan-bridge-mem\0"):
                 image = (kernel / "Image").read_bytes()
                 required = {b"shiba-wlan-retain\0": retain, b"shiba-wlan-release\0": release,
                             b"shiba-wlan-mode\0": release, b"shiba-wlan-linkdown\0": release,
@@ -171,7 +172,8 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-bars\0": release,
                             b"shiba-wlan-windows\0": release,
                             b"shiba-wlan-atu-stage\0": release,
-                            b"shiba-wlan-atu-toggle\0": release}.get(trigger, phy)
+                            b"shiba-wlan-atu-toggle\0": release,
+                            b"shiba-wlan-bridge-mem\0": release}.get(trigger, phy)
                 image = image.replace(trigger, b"X" * len(trigger)) if required else image + trigger
                 (altered / "Image").write_bytes(image)
                 (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")

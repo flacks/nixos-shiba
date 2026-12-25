@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-one write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-two write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 49 controls
+and config checker take `--wlan-release-test`. All 50 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3065,8 +3065,9 @@ The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
 [bridge comparison](#bridge-configuration-under-reset),
-[disabled region test](#staging-a-disabled-memory-region) and
-[enable test](#enabling-region-1-under-reset) hold PERST low and
+[disabled region test](#staging-a-disabled-memory-region),
+[enable test](#enabling-region-1-under-reset) and
+[bridge memory test](#type-1-memory-window-under-reset) hold PERST low and
 leave Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
@@ -4775,6 +4776,78 @@ link down and never accessed the aperture. This establishes the
 controller's enable and disable sequence. Memory forwarding remains
 untested.
 
+### Type 1 memory window under reset
+
+Use a fresh release-test USB boot with the [same preflight and range
+checks](#staging-a-disabled-memory-region). Leave the radio off and
+PERST low. This action keeps all three outbound regions disabled.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-bridge-mem'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect bridge-mem < tools/shiba-wlan-pcie.sh
+```
+
+The bridge has its own memory range in the Type 1 header. For the
+[6 MiB layout](#pixel-8-bar-sizing-result), [Linux packs][bridge-memory]
+the base `60000000` into the low half as `6000` and the inclusive
+limit `605fffff` into the high half as `6050`. Write both fields
+together at DBI `0020`. Restoring the observed zero word leaves
+memory decoding disabled through the command register.
+
+Before programming, with the range set and again after restoration,
+the driver checks the bridge and all three outbound regions twice.
+DBI `08bc` must read zero on both sides of each pair. The driver
+leaves the write override off. A failed readback still requires
+cleanup. Restore only a known target with the guards satisfied and
+check the idle state even if the first undo read already showed
+zero. A retry can recover the register but the trial still fails.
+
+The host model injects one failure at each of 262 reads and 13
+guard calls and drops each write in turn. It also checks a stale
+zero, a stuck register, a foreign address and each outbound region
+becoming enabled during cleanup.
+
+### Pixel 8 bridge memory result
+
+The root port accepted `60506000` at DBI `0020` and returned to
+zero. The driver verified both readings in each of the three states.
+The bridge command, DBI write override and all three outbound enable
+bits stayed clear at the checkpoints.
+
+```text
+DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3
+```
+
+Serial matched all 23 kernel records. The other 22 matched the
+[original bridge test](#pixel-8-bridge-result). PERST stayed low
+in all 182 pin samples, including 17 as a driven output. WL_REG_ON
+remained an input reading low. PHY isolation returned to `000000c0`
+and eight follow-up checks matched the idle clocks and controller
+state. The test left the link down and issued no PCIe memory accesses.
+
+### Proposed endpoint addresses
+
+The bridge and endpoint have separate configuration spaces. Offset
+`20` on the endpoint is BAR4. This plan uses the [measured sizes](#pixel-8-bar-sizing-result)
+and the original low four attribute bits from the [inventory](#pixel-8-inventory-result).
+[Linux preserves those bits][bar-assignment] when assigning a memory BAR.
+
+| BAR | Endpoint offsets | Proposed low word | Upper word |
+| --- | --- | --- | --- |
+| 0 | `10`, `14` | `60400004` | `00000000` |
+| 2 | `18`, `1c` | `60000004` | `00000000` |
+| 4 | `20`, `24` | `6050000c` | `00000000` |
+
+For a future configuration-only test, first verify the same device,
+attributes and zero upper words. Leave memory decoding and bus
+mastering off. Check all six words and the command register after
+each change and after restoring the original addresses. Leave the
+memory aperture unmapped. These values have yet to be tried on the
+endpoint.
+
+[bar-assignment]: https://git.4ray.co/jean/linux-shiba/src/commit/ad93de0c22c010818bc77d2377e4dfdd982469b8/drivers/pci/setup-res.c#L66
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -4819,13 +4892,12 @@ a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Check the Type 1 bridge memory window separately from the
-   [region 1 control](#pixel-8-region-1-enable-result). For
-   `60000000`–`605fffff`, [Linux packs][bridge-memory] the base and
-   limit as `60506000` at DBI `0020`. Test readback and restoration
-   to zero under PERST with Wi-Fi off, all outbound regions disabled
-   and the bridge command clear. Leave memory accesses for a
-   separate test.
+2. Verify the [proposed endpoint addresses](#proposed-endpoint-addresses)
+   and restoration using configuration transactions only. The
+   [bridge window](#pixel-8-bridge-memory-result) and
+   [region 1 control](#pixel-8-region-1-enable-result) have been tested
+   independently under reset. Leave memory forwarding for a separate
+   test after verifying the endpoint configuration.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.

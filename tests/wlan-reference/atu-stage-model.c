@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Isolate staging and the optional region 1 toggle from the PLL and pin
- * model. No address write is permitted while any viewport is enabled.
+/* Isolate outbound and Type 1 memory tests from the PLL and pin model.
+ * No address write is permitted while any viewport is enabled.
  */
 #include <assert.h>
 #include <errno.h>
@@ -21,13 +21,17 @@ struct shiba_phy_io {
     u32 retained;
 };
 
-static u32 bridge[16], elbi[0x58/4], atu[0x41c/4], saved[ARRAY_SIZE(atu)];
+static u32 bridge[0x8c0/4], elbi[0x58/4], atu[0x41c/4], saved[ARRAY_SIZE(atu)];
 static struct shiba_phy_io regs;
 static unsigned int reads, writes, guards, sleeps, errors;
 static unsigned int bad_read, drop, bad_guard, interference;
 static unsigned int order[10];
 static bool toggle, stuck;
 static unsigned int delay, stale_zero, clears, enables, foreign;
+static bool memory;
+static unsigned int staged_reads;
+
+#define BRIDGE_MEM ((0x60000000U >> 16) | (0x605fffffU & 0xfff00000U))
 
 static int shiba_pma_setting_check(struct shiba_phy_io *r, bool l2)
 {
@@ -45,6 +49,9 @@ static u32 readl(const void *addr)
 {
     if (++reads == bad_read)
         return ~0U;
+    if (memory && addr == &bridge[8] && bridge[8] == BRIDGE_MEM &&
+        ++staged_reads == 3 && stale_zero)
+        return 0;
     if (addr == &atu[0x204/4] && atu[0x204/4] == BIT(31)) {
         if (!clears && delay) {
             delay--;
@@ -63,6 +70,22 @@ static void writel(u32 value, void *addr)
     u32 *p = addr;
     assert(!elbi[0x54/4] && bridge[1] == 0x00100000 && !bridge[6]);
     assert(!atu[1] && !atu[0x404/4]);
+    if (memory) {
+        assert(p == &bridge[8] && !bridge[0x8bc/4]);
+        assert(!memcmp(atu, saved, sizeof(atu)));
+        assert(writes < 3);
+        if (!writes)
+            assert(!*p && value == BRIDGE_MEM);
+        else
+            assert(*p == BRIDGE_MEM && !value);
+        if (++writes != drop && !(stuck && !value))
+            *p = value;
+        if (value && foreign)
+            *p = foreign;
+        if (value && interference)
+            atu[interference/4] = BIT(31);
+        return;
+    }
     assert(p == &atu[0x204/4] || p == &atu[0x208/4] ||
            p == &atu[0x210/4] || p == &atu[0x214/4]);
     assert(writes < ARRAY_SIZE(order));
@@ -101,6 +124,8 @@ static void writel(u32 value, void *addr)
 
 static void reset(void)
 {
+    memset(bridge, 0, sizeof(bridge));
+    memset(elbi, 0, sizeof(elbi));
     memset(atu, 0, sizeof(atu));
     for (unsigned int i = 0; i < 3; i++)
         atu[(0x200*i + 0x10)/4] = 0xfff;
@@ -112,6 +137,7 @@ static void reset(void)
     regs = (struct shiba_phy_io){ .bridge = bridge, .outbound = atu, .elbi = elbi };
     reads = writes = guards = sleeps = errors = bad_read = drop = bad_guard = interference = 0;
     delay = stale_zero = clears = enables = foreign = 0;
+    staged_reads = 0;
     stuck = false;
 }
 
@@ -185,6 +211,81 @@ static void exercise(bool active)
            toggle ? "toggle" : "staging", nr, ng, nw);
 }
 
+static void memory_fault(void)
+{
+    assert(shiba_bridge_mem(&regs) < 0 && !errors);
+    assert(!bridge[8] && !memcmp(atu, saved, sizeof(atu)));
+}
+
+static void exercise_memory(void)
+{
+    memory = true;
+    reset();
+    assert(!shiba_bridge_mem(&regs));
+    assert(!errors && writes == 2 && !bridge[8] && staged_reads == 3);
+    assert(!memcmp(atu, saved, sizeof(atu)));
+    assert(reads == 262 && guards == 13 && sleeps == 3);
+    unsigned int nr = reads, ng = guards;
+    for (unsigned int i = 1; i <= nr; i++) {
+        reset();
+        bad_read = i;
+        memory_fault();
+        assert(writes == (i <= 84 ? 0 : 2));
+    }
+    for (unsigned int i = 1; i <= ng; i++) {
+        reset();
+        bad_guard = i;
+        memory_fault();
+        assert(writes == (i <= 4 ? 0 : 2));
+    }
+    for (unsigned int i = 1; i <= 2; i++) {
+        reset();
+        drop = i;
+        memory_fault();
+        assert(writes == (i == 1 ? 1 : 3));
+    }
+    reset();
+    regs.clkreq = &regs;
+    memory_fault();
+    regs.clkreq = NULL;
+    regs.cfg = &regs;
+    memory_fault();
+    regs.cfg = NULL;
+    regs.retained = 0x400;
+    memory_fault();
+    assert(!reads && !writes);
+
+    /* Reject live command bits, non-idle windows, override and training. */
+    u32 *busy[] = { &bridge[1], &bridge[8], &bridge[9], &bridge[0x8bc/4],
+                    &elbi[0x54/4], &atu[1], &atu[0x204/4], &atu[0x404/4] };
+    for (unsigned int i = 0; i < ARRAY_SIZE(busy); i++) {
+        reset();
+        *busy[i] ^= i < 5 ? 1 : BIT(31);
+        assert(shiba_bridge_mem(&regs) < 0 && !writes);
+    }
+    /* The third live read is the undo precheck. Recheck even a false idle. */
+    reset();
+    stale_zero = 1;
+    memory_fault();
+    assert(writes == 2);
+    reset();
+    stuck = true;
+    assert(shiba_bridge_mem(&regs) < 0 && errors == 1 && writes == 3);
+    assert(bridge[8] == BRIDGE_MEM);
+    reset();
+    foreign = 0x60106000;
+    assert(shiba_bridge_mem(&regs) < 0 && errors == 1 && writes == 1);
+    assert(bridge[8] == foreign);
+    for (unsigned int i = 0; i < 3; i++) {
+        reset();
+        interference = 0x200*i + 4;
+        assert(shiba_bridge_mem(&regs) < 0 && errors == 1 && writes == 1);
+        assert(bridge[8] == BRIDGE_MEM && atu[interference/4] == BIT(31));
+    }
+    printf("Bridge memory passed %u read faults, %u guard faults, both drops and rollback checks.\n",
+           nr, ng);
+}
+
 int main(void)
 {
     exercise(false);
@@ -216,4 +317,5 @@ int main(void)
         assert(i ? !atu[0x204/4] : !clears);
     }
     puts("ATU timeout, stuck enable, stale reads and foreign words passed.");
+    exercise_memory();
 }

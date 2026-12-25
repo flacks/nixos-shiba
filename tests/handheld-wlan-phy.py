@@ -55,6 +55,7 @@ assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-stage", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-toggle", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-bridge-mem", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -90,6 +91,7 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(0, regs->bridge + PCI_PRIMARY_BUS);",
                                "writel(~0U, addr);", "writel(saved, addr);",
                                "writel(BIT(31), ctrl);", "writel(0, ctrl);",
+                               "writel(target, addr);",
                                "writel(idle, addr);", "writel(value, base + i * sizeof(u32));",
                                "writel(shiba_cfg_idle[i], addr);",
                                "writel(shiba_cfg_live[i], addr);",
@@ -3603,6 +3605,8 @@ timing_reports = []
 bridge_reports = []
 stage_reports = []
 toggle_reports = []
+bridge_mem_reports = []
+bridge_mem_marker = "DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3"
 toggle_marker = "DBI ATU1 base=60000000 limit=605fffff target=60000000 enable=0/1/0 pairs=5 restored=1"
 idle_bridge = [
     "DBI idle bridge 0004=00100000 0008=00000001 000c=00010000 0010=00000004 0014=00000000 samples=2",
@@ -3636,7 +3640,17 @@ for tail in (locks[1:], cal_cleanup[1:]):
     stage_reports.append(stage)
     toggle = [*fixed_pair, *safe_bridge, toggle_marker, *tail]
     toggle_reports.append(toggle)
-    valid += (bridge, stage, toggle)
+    memory = [*fixed_pair, *safe_bridge, bridge_mem_marker, *tail]
+    bridge_mem_reports.append(memory)
+    valid += (bridge, stage, toggle, memory)
+    invalid += ([*fixed_pair, *bridge_words, bridge_mem_marker, *tail],)
+    for field, wrong in (("60506000", "60606000"), ("6000/00000000", "6000/60506000"),
+                         ("08bc=0 ", "08bc=1 "), ("outbound=0", "outbound=1"),
+                         ("pairs=3", "pairs=2"), ("300204=0", "300204=8"),
+                         ("0004=0", "0004=8"), ("0020=00000000 ", "0020=60506000 ")):
+        bad = [line.replace(field, wrong) for line in memory]
+        assert bad != memory
+        invalid += (bad,)
     invalid += ([*fixed_pair, *bridge_words, toggle_marker, *tail],)
     for field, wrong in (("enable=0/1/0", "enable=0/0/0"), ("enable=0/1/0", "enable=0/1/1"),
                          ("pairs=5", "pairs=4"), ("restored=1", "restored=0"),
@@ -3705,7 +3719,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
                     "link-state": state_reports, "bridge": bridge_reports, "atu-stage": stage_reports,
-                    "atu-toggle": toggle_reports, "route": route_reports,
+                    "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     **train_reports}

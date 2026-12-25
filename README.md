@@ -69,6 +69,10 @@ With the Wi-Fi chip in reset, the controller accepted the
 [6 MiB range](docs/wlan-pcie.md#pixel-8-disabled-region-result).
 A second USB boot [enabled and disabled region 1](docs/wlan-pcie.md#pixel-8-region-1-enable-result)
 and verified that the original addresses were restored.
+The [bridge memory test](docs/wlan-pcie.md#pixel-8-bridge-memory-result)
+programmed the same range in the root port and restored it with
+address translation off. The [endpoint addresses](docs/wlan-pcie.md#proposed-endpoint-addresses)
+remain unassigned.
 Memory forwarding, PCI enumeration, interrupts and Wi-Fi networking
 still need testing.
 

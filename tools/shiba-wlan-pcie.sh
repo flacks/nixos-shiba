@@ -15,11 +15,11 @@ case "$#:$*" in
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
-    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|\
+    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|\
     '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect bars')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,train,train-timeout,route,windows,id,header,inventory,caps,bars}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,train,train-timeout,route,windows,id,header,inventory,caps,bars}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -212,6 +212,7 @@ status
                 s/^DBI (idle|cal) outbound 300004=00000000 300204=00000000 300404=00000000$/safe-\1-outbound/
                 s/^DBI ATU1 base=60000000 limit=605fffff target=60000000 enable=0 pairs=3 restored=1$/atu-stage/
                 s|^DBI ATU1 base=60000000 limit=605fffff target=60000000 enable=0/1/0 pairs=5 restored=1$|atu-toggle|
+                s|^DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3$|bridge-mem|
                 s/^DBI (idle|cal) bridge 0004=[0-9a-f]{8} 0008=[0-9a-f]{8} 000c=[0-9a-f]{2}[08]1[0-9a-f]{4} 0010=[0-9a-f]{8} 0014=[0-9a-f]{8} samples=2$/\1-bridge/
                 s/^DBI (idle|cal) windows 0018=[0-9a-f]{8} 001c=[0-9a-f]{8} 0020=[0-9a-f]{8} 0024=[0-9a-f]{8} 0028=[0-9a-f]{8} 002c=[0-9a-f]{8}$/\1-windows/
                 s/^DBI (idle|cal) control 0030=[0-9a-f]{8} 0038=[0-9a-f]{8} 003c=[0-9a-f]{8}$/\1-control/
@@ -253,7 +254,7 @@ status
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/' |
         sed -E '/\/timing-cycle\//!s@/fixed-@/@g
-                /\/atu-(stage|toggle)\//!s@/safe-@/@g
+                /\/(atu-stage|atu-toggle|bridge-mem)\//!s@/safe-@/@g
                 s@/mnak-pulse/((status/[^/]+/){13})baseline/@/state-pulse/\1baseline/@
                 s@/train-pulse/(train-l0|train-timeout)/((status/[^/]+/){13})baseline/@/complete-\1/\2baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/((status/[^/]+/){13})baseline/@/complete-route/\1baseline/@
@@ -292,6 +293,7 @@ status
     atu_idle="$port_cal/safe-idle-bridge/safe-idle-windows/safe-idle-control/safe-idle-outbound/safe-cal-bridge/safe-cal-windows/safe-cal-control/safe-cal-outbound"
     atu_stage="$atu_idle/atu-stage"
     atu_toggle="$atu_idle/atu-toggle"
+    bridge_mem="$atu_idle/bridge-mem"
     bridge="$port_cal/idle-bridge/idle-windows/idle-control/idle-outbound/cal-bridge/cal-windows/cal-control/cal-outbound"
     timing="$isolated/baseline/fixed-idle-headers/fixed-idle-link/fixed-idle-timing/fixed-idle-lanes"
     timing="$timing/fixed-cal-headers/fixed-cal-link/fixed-cal-timing/fixed-cal-lanes/timing-cycle"
@@ -302,6 +304,11 @@ status
         case "$result" in
             "$port_cal/locks/"*|"$port_cal/cal/"*) ;;
             *) fail 'incomplete calibrated root port comparison' ;;
+        esac
+    elif [ "$expected" = bridge-mem ]; then
+        case "$result" in
+            "$bridge_mem/"*) ;;
+            *) fail 'incomplete bridge memory programming or restoration' ;;
         esac
     elif [ "$expected" = atu-toggle ]; then
         case "$result" in
@@ -374,6 +381,8 @@ status
         "$atu_stage/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$atu_toggle/locks/clocks/cal-isolated/perst/"|\
         "$atu_toggle/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
+        "$bridge_mem/locks/clocks/cal-isolated/perst/"|\
+        "$bridge_mem/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$bridge/locks/clocks/cal-isolated/perst/"|\
         "$bridge/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$timing/locks/clocks/cal-isolated/perst/"|\
