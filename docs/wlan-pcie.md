@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and seventeen write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and eighteen write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 45 controls
+and config checker take `--wlan-release-test`. All 46 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3055,9 +3055,11 @@ status fields alongside those five words.
 The [training test](#first-training-attempt),
 [route test](#local-link-and-configuration-window),
 [ID test](#one-endpoint-id-read), [header test](#endpoint-header-check),
-[inventory test](#type-0-inventory) and
-[capability test](#conventional-capability-list) each enable the link
-state machine once per temporary boot.
+[inventory test](#type-0-inventory),
+[capability test](#conventional-capability-list) and
+[BAR sizing test](#sizing-the-memory-bars) each enable the link
+state machine once per temporary boot. Only the sizing test writes
+to the endpoint.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset) and
@@ -4466,6 +4468,117 @@ enabled messages. This routing analysis still needs a delivery test.
 [zuma-msi-host]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2153
 [dw-msi-handler]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/drivers/pci/controller/dwc/pcie-designware-host.c#L322
 
+## Sizing the memory BARs
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+This action makes the first temporary writes to `01:00.0`. It requires
+the [same 32 reads](#pixel-8-endpoint-capability-result), including
+both exact copies of the four capability headers. The bridge route
+and link checks stay active. No PCI driver owns the endpoint.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-bars'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect bars < tools/shiba-wlan-pcie.sh
+```
+
+Follow the [PCI core order][size-bars] for the six 32-bit words at
+`10` through `24`. Leave the expansion ROM and command register alone.
+For each word the driver checks the original value and requires
+`cmdstat=00100000` with I/O, memory decoding and bus mastering off.
+It writes all ones, reads the mask and immediately writes back the
+saved value before interpreting the mask. It verifies the restored
+word and command/status before continuing.
+
+For this endpoint, require the low four attribute bits to survive
+and the address bits to be contiguous across the pair. The upper
+word can read as all ones. An unchanged word is ambiguous, so the
+test refuses it, including an upper word that stays zero. The low
+address mask must give a power of two below 4 GiB. The driver
+rereads all six original words together and checks command/status
+once more to catch a later write changing an earlier word. That
+adds 37 reads and 12 writes to the 32 preflight reads.
+
+A failed check stops further sizing and enters the existing route
+rollback and reset path. A failed restoration cannot certify the
+endpoint state. Only accept a complete report after shutdown and
+return to the regular USB image to clear the retained PMU bit.
+The host model exercised 2,522 simulated boots, including dropped
+probe and restore writes at every word, changes on each of the 37
+reads, malformed masks and faults during the local route checks.
+
+### Pixel 8 BAR sizing result
+
+On the temporary NixOS boot the link reached L0 on poll two at
+Gen1 ×1. The first 32 reads matched the [capability result](#pixel-8-endpoint-capability-result)
+exactly. The additional record covers the sizing and restoration reads.
+
+```text
+CFG0 masks=ffff0004/ffffffff/ffc00004/ffffffff/fff0000c/ffffffff reads=37 writes=12 restored=6
+```
+
+Combine each pair low word first, clear the low four flags and
+take the [lowest set bit][bar-size-bit] as the size in bytes.
+The live device tree gives the CPU and PCI the same memory range
+of `60000000`–`60feffff`. The following layout is a fit check.
+The test assigned no addresses and issued no memory transactions.
+
+| BAR | Memory type | Size and alignment | Example inclusive range |
+| --- | --- | --- | --- |
+| 2 | Non-prefetchable | 4 MiB | `60000000`–`603fffff` |
+| 0 | Non-prefetchable | 64 KiB | `60400000`–`6040ffff` |
+| 4 | Prefetchable | 1 MiB | `60500000`–`605fffff` |
+
+The three resources total `0x510000` bytes. With the
+[1 MiB bridge granularity][bridge-align], the first two fit in
+5 MiB and the last in another 1 MiB. A single non-prefetchable
+window also fits in 6 MiB with BARs ordered 2, 4, 0. Either
+arrangement leaves `0x9f0000` bytes before the end of the host
+window. The configuration aperture starts separately at `60ffe000`.
+These examples exclude any expansion ROM and other devices.
+
+The driver verified all six original words, command/status,
+bus numbers and the configuration route before stopping the link.
+The 100 stop samples and six rollback pairs showed D0 and
+Pre-Detect.Quiet. PERST was high in 7 of 182 independent pin samples.
+UART matched all 33 records. Eight clock and controller checks
+matched the isolated baseline. UFS stayed active.
+
+Both USB boots unlocked automatically and passed the 1 MiB echo.
+After the return to the regular image, the temporary controls
+were absent and PMU `3ec8` read `000000c0` twice. The encrypted
+volume header, slot flags and 36 boot ranges matched the baseline.
+
+### Outbound memory coverage
+
+The [Google link setup][zuma-config-mem] calls a [memory helper][zuma-mem-limit]
+that sets the [region 1 limit][zuma-atu1-fields] at DBI `300210`
+to the window base plus `0x1fffff`. The local downstream module build
+uses the same value. For this device tree that covers only
+`60000000`–`601fffff`. BAR2 alone needs twice that span.
+The separate [region 2 helper][zuma-btl] targets BTL. We have no
+live measurement of the final Android memory routes.
+
+In this Linux tree, [DesignWare setup][dw-bar-setup] enables
+bridge decoding and bus mastering. It calls the [iATU helper][dw-bar-atu]
+for the default child configuration operations or ECAM. Without ECAM
+the helper reserves region 0 for configuration and maps memory from
+region 1 onward. It can split the resource at the controller limit.
+It also disables existing inbound and outbound windows first.
+The [downstream driver installs custom child operations][zuma-child].
+A port using custom operations without ECAM needs an explicit
+memory translation plan.
+
+[bar-size-bit]: https://git.4ray.co/jean/linux-shiba/src/commit/c0786405336560e33bba2d0c6082e5c1c96c35cf/drivers/pci/probe.c#L95
+[bridge-align]: https://git.4ray.co/jean/linux-shiba/src/commit/c0786405336560e33bba2d0c6082e5c1c96c35cf/drivers/pci/setup-bus.c#L1034
+[dw-bar-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/c0786405336560e33bba2d0c6082e5c1c96c35cf/drivers/pci/controller/dwc/pcie-designware-host.c#L1141
+[dw-bar-atu]: https://git.4ray.co/jean/linux-shiba/src/commit/c0786405336560e33bba2d0c6082e5c1c96c35cf/drivers/pci/controller/dwc/pcie-designware-host.c#L886
+[zuma-config-mem]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3798
+[zuma-mem-limit]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1661
+[zuma-atu1-fields]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#307
+[zuma-btl]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1739
+[zuma-child]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3235
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -4474,9 +4587,9 @@ ROM. [Sizing][size-bars] writes a mask, reads back the result and
 restores the original value. Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
 and then assigns any that remain unclaimed. Running that scan
-would expand the test to endpoint writes. Reading the current
-BAR values alone can establish their initial contents and type
-bits, but cannot establish the required window sizes.
+would extend the test to the expansion ROM, resource assignment
+and device registration. The sizing action leaves those steps to
+a future host driver.
 
 [type0-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2107
 [read-bases]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L325
@@ -4510,9 +4623,10 @@ bits, but cannot establish the required window sizes.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Keep decoding and bus mastering off. Check the sizes and alignment
-   of all three BARs against the `0xff0000`-byte host window before
-   choosing a resource layout.
+2. Keep decoding and bus mastering off. Capture the bridge memory
+   fields and the control, base, limit and target of outbound regions
+   1 and 2 before planning a reversible test of the
+   [6 MiB memory route](#outbound-memory-coverage).
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.

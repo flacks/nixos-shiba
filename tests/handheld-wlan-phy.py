@@ -52,6 +52,7 @@ assert 'debugfs_create_file("shiba-wlan-id", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
@@ -84,6 +85,7 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(0, regs->elbi + SHIBA_APP_LTSSM_ENABLE);",
                                "writel(SHIBA_CFG_BUSES, regs->bridge + PCI_PRIMARY_BUS);",
                                "writel(0, regs->bridge + PCI_PRIMARY_BUS);",
+                               "writel(~0U, addr);", "writel(saved, addr);",
                                "writel(shiba_cfg_idle[i], addr);",
                                "writel(shiba_cfg_live[i], addr);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
@@ -2980,6 +2982,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_BARS", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3390,6 +3395,25 @@ invalid += (capability_report([0x48, 0x3c]), capability_report([0x48, 0x42]),
             capability_report([0x48, 0x48]), capability_report([0x48, 0x80, 0x48]),
             capability_report(list(range(0x48, 0x7c, 4))), [*caps[:9], *caps[8:]],
             [*caps[:8], caps[9], caps[8], *caps[10:]], [*caps[:-2], *inventory_reports[-1][-2:]])
+measured = ["CFG0 cap offset=48 word=fe035801", "CFG0 cap offset=58 word=008a6805",
+            "CFG0 cap offset=68 word=0038ac09", "CFG0 cap offset=ac word=00020010"]
+sized = "CFG0 masks=ffff8004/ffffffff/ffe00004/000000ff/ff00000c/ffffffff reads=37 writes=12 restored=6"
+bar_report = [*caps[:6], caps[6].replace("reads=30", "reads=32"), caps[7], *measured, sized,
+              *caps[11:-2], caps[-2].replace(" caps ", " bars "), perst]
+bar_reports = [bar_report]
+valid += (bar_report,)
+for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
+                        (12, "ffff8004", "ffffffff"), (12, "ffff8004", "00000004"),
+                        (12, "ffff8004", "fff78004"), (12, "ffe00004", "ffe0000c"),
+                        (12, "000000ff", "00000000"), (12, "000000ff", "0000feff"),
+                        (12, "ff00000c", "ff000004"), (12, "ff00000c/", ""),
+                        (12, "reads=37", "reads=36"), (12, "writes=12", "writes=11"),
+                        (12, "restored=6", "restored=5"), (-2, " bars ", " caps ")):
+    bad = bar_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != bar_report
+    invalid += (bad,)
+invalid += ([*bar_report[:12], *bar_report[13:]], [*bar_report[:13], *bar_report[12:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3613,7 +3637,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
                     "link-state": state_reports, "bridge": bridge_reports, "route": route_reports, "id": id_reports,
-                    "header": header_reports, "inventory": inventory_reports, "caps": cap_reports,
+                    "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:

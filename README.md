@@ -60,9 +60,11 @@ at `01:00.0`. The Broadcom device `14e4:4444` reports subsystem
 `14e4:4398` and three 64-bit memory BARs. Its
 [capability list](docs/wlan-pcie.md#pixel-8-endpoint-capability-result) advertises
 power management and up to 32 MSI messages with 64-bit addressing.
-The temporary test negotiated Gen1 ×1 and restored the bus numbers
-and outbound window without writing to the endpoint. BAR sizing, PCI
-enumeration, interrupt delivery and Wi-Fi networking are still pending.
+The [sizing test](docs/wlan-pcie.md#pixel-8-bar-sizing-result) measured
+64 KiB, 4 MiB and 1 MiB at Gen1 ×1 and verified restoration of all
+six BAR words. The three resources fit in 6 MiB with bridge padding.
+The memory route, PCI enumeration, interrupts and Wi-Fi networking
+still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

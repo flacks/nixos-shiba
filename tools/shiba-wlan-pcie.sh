@@ -16,16 +16,31 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect bars')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,train,train-timeout,route,id,header,inventory,caps}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,train,train-timeout,route,id,header,inventory,caps,bars}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
 # remains distinguishable from a successful link even after clean rollback.
 training_records() {
     awk '
+        # Low address bits must be a run of ones from bit 31 down,
+        # with the original flags. Upper words can implement fewer bits.
+        function sized(    words,i,low,high) {
+            if (chain != "/fe035801/008a6805/0038ac09/00020010" ||
+                $0 !~ /^CFG0 masks=[0-9a-f\/]+ reads=37 writes=12 restored=6$/ ||
+                split(substr($2,7),words,"/") != 6) return 0
+            for (i = 1; i < 6; i += 2) {
+                low = substr(words[i],1,7)
+                high = words[i+1]
+                if (length(words[i]) != 8 || substr(words[i],8) != (i == 5 ? "c" : "4") ||
+                    low == "0000000" || low !~ /^f*[8ce]?0*$/ ||
+                    length(high) != 8 || high == "00000000" || high !~ /^0*[137]?f*$/) return 0
+            }
+            return 1
+        }
         function result(    polls,last,n,path,stop,i,state,prev) {
             if (NF != 8 || $2 !~ /^result=(L0|timeout)$/ || $3 !~ /^polls=[1-9][0-9]*$/ ||
                 $4 !~ /^last=[0-3][0-9a-f]$/ || $5 !~ /^changes=[1-9][0-9]*$/ ||
@@ -79,6 +94,7 @@ training_records() {
                 $3 != "offset=" pos || length($4) != 13 || $4 ~ /(ff|00)$/) {
                 print "invalid"; exit
             }
+            chain = chain "/" substr($4, 6)
             pos = substr($4, 10, 2)
             if (!--remaining) print (pos == "00" ? "cfg-caps" : "invalid")
             next
@@ -88,6 +104,7 @@ training_records() {
             need_bars = 1
             next
         }
+        /^CFG0 masks=/ { print (sized() ? "cfg-sized" : "invalid"); next }
         END { if (remaining || need_bars) print "invalid" }
         /^LTSSM / {print result(); next}
         {print}
@@ -122,6 +139,7 @@ check_snapshot() {
                 s|^Powered header CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|header|
                 s|^Powered inventory CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|inventory|
                 s|^Powered caps CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|caps|
+                s|^Powered bars CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|bars|
                 /^CFG0 /{
                     / id=([0-9a-f]{4}(0000|ffff)|ffff0001) /b
                     s|^CFG0 01:00\.0 id=[0-9a-f]{8} reads=1 restored=1$|cfg-id|
@@ -233,7 +251,8 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-header/((status/[^/]+/){13})baseline/@/complete-header/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-inventory/cfg-bars/((status/[^/]+/){13})baseline/@/complete-inventory/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/((status/[^/]+/){13})baseline/@/complete-caps/\1baseline/@
-                /\/(state-pulse|complete-caps|complete-inventory|complete-header|complete-id|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-sized/((status/[^/]+/){13})baseline/@/complete-bars/\1baseline/@
+                /\/(state-pulse|complete-bars|complete-caps|complete-inventory|complete-header|complete-id|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -255,6 +274,7 @@ status
     header_report="$isolated/active-retained/complete-header/${train_tail%train/perst/}header/perst/"
     inventory_report="$isolated/active-retained/complete-inventory/${train_tail%train/perst/}inventory/perst/"
     caps_report="$isolated/active-retained/complete-caps/${train_tail%train/perst/}caps/perst/"
+    bars_report="$isolated/active-retained/complete-bars/${train_tail%train/perst/}bars/perst/"
     trained="$isolated/active-retained/complete-train-l0/$train_tail"
     timed_out="$isolated/active-retained/complete-train-timeout/$train_tail"
     bridge="$port_cal/idle-bridge/idle-windows/idle-control/idle-outbound/cal-bridge/cal-windows/cal-control/cal-outbound"
@@ -278,6 +298,8 @@ status
             "$timing/"*) ;;
             *) fail 'incomplete root port timing cycle' ;;
         esac
+    elif [ "$expected" = bars ]; then
+        [ "$result" = "$bars_report" ] || fail 'missing BAR sizing or configuration rollback'
     elif [ "$expected" = caps ]; then
         [ "$result" = "$caps_report" ] || fail 'missing capability list or configuration rollback'
     elif [ "$expected" = inventory ]; then
@@ -299,7 +321,7 @@ status
         esac
     fi
     case "$result" in
-        "$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$routed"|"$trained"|"$timed_out"|\
+        "$bars_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\

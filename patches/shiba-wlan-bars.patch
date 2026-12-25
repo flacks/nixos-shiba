@@ -1,0 +1,210 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 4fa9225edcbd28131458cdc14628566a13587378..b67156b6c3bba1580701bcc01b2129bcf7a9de79 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -122,7 +122,7 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  Q-channel selection. A link state action repeats that sequence
+ 	  and samples D-state and LTSSM across reset, setup and cleanup.
+ 	  It does not enable link training.
+-	  The train, route, ID, header, inventory and capability tests
++	  The train, route, ID, header, inventory, capability and BAR tests
+ 	  request LTSSM once after checking the bridge and outbound
+ 	  controls. Assert reset and verify a stop before restoring
+ 	  controller setup.
+@@ -138,6 +138,10 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  reads up to twelve conventional capability headers twice. Reject
+ 	  loops, invalid pointers and changing words. No extended
+ 	  configuration accesses or endpoint writes.
++	  Only the BAR test writes to the endpoint. Require the observed
++	  capability chain, check that decoding and bus mastering stay
++	  disabled, size the six BAR words individually and verify their
++	  restoration. Never assign addresses or touch the expansion ROM.
+ 	  A separate action samples the local
+ 	  root port capabilities and timing twice under reset with
+ 	  Wi-Fi off. A second root port action includes lane controls
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 33e843c3f5f865cc0e62b6d29a043b31773a0826..6dc273c402ea4a2abdb75bbbc64fea4cb24e3760 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -174,6 +174,7 @@ static const struct file_operations shiba_wlan_id_fops;
+ static const struct file_operations shiba_wlan_header_fops;
+ static const struct file_operations shiba_wlan_inventory_fops;
+ static const struct file_operations shiba_wlan_caps_fops;
++static const struct file_operations shiba_wlan_bars_fops;
+ #endif
+ #endif
+ 
+@@ -293,6 +294,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_inventory_fops);
+ 		debugfs_create_file("shiba-wlan-caps", 0200, NULL, NULL,
+ 				    &shiba_wlan_caps_fops);
++		debugfs_create_file("shiba-wlan-bars", 0200, NULL, NULL,
++				    &shiba_wlan_bars_fops);
+ #endif
+ #endif
+ 	}
+@@ -592,6 +595,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_HEADER,
+ 	SHIBA_WLAN_INVENTORY,
+ 	SHIBA_WLAN_CAPS,
++	SHIBA_WLAN_BARS,
+ 	SHIBA_WLAN_CAL_EQ,
+ 	SHIBA_WLAN_EQ_CYCLE,
+ 	SHIBA_WLAN_L2_HOLD,
+@@ -621,7 +625,8 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_MNAK || action == SHIBA_WLAN_LINK_STATE ||
+ 	       action == SHIBA_WLAN_TRAIN || action == SHIBA_WLAN_ROUTE ||
+ 	       action == SHIBA_WLAN_ID || action == SHIBA_WLAN_HEADER ||
+-	       action == SHIBA_WLAN_INVENTORY || action == SHIBA_WLAN_CAPS;
++	       action == SHIBA_WLAN_INVENTORY || action == SHIBA_WLAN_CAPS ||
++	       action == SHIBA_WLAN_BARS;
+ }
+ 
+ /* Measured with a bit-0-only RMW on Shiba. Never write bits 7:6. */
+@@ -682,6 +687,7 @@ struct shiba_phy_io {
+ 	bool header_test;
+ 	bool inventory_test;
+ 	bool caps_test;
++	bool bars_test;
+ 	bool train_stopped;
+ 	u32 stopped_state;
+ 	int state_error;
+@@ -746,6 +752,7 @@ struct shiba_train_trace {
+ 	struct shiba_route route;
+ 	u32 header[12];
+ 	u32 caps[12];
++	u32 masks[6];
+ 	unsigned int nr_caps;
+ 	bool started;
+ 	u32 polls;
+@@ -2399,6 +2406,72 @@ static int shiba_cfg_read(struct shiba_phy_io *regs, struct shiba_train_trace *t
+ 	return 0;
+ }
+ 
++/* Match the measured chain as well as the two exact reset inventories.
++ * Keep the probe and restore adjacent, even on a failed mask read. As in
++ * __pci_size_bars(), probe each dword separately, never the expansion ROM.
++ */
++static int shiba_cfg_bars(struct shiba_phy_io *regs, struct shiba_train_trace *t)
++{
++	static const u32 caps[] = { 0xfe035801, 0x008a6805, 0x0038ac09, 0x00020010 };
++	unsigned int i;
++	u32 word;
++	int ret;
++
++	if (t->nr_caps != ARRAY_SIZE(caps) || memcmp(t->caps, caps, sizeof(caps)))
++		return -EBUSY;
++	for (i = 0; i < ARRAY_SIZE(t->masks); i++) {
++		u32 offset = PCI_BASE_ADDRESS_0 + i * sizeof(u32);
++		void __iomem *addr = regs->cfg + offset;
++		u32 saved = t->header[4 + i], mask, size;
++
++		ret = shiba_cfg_word(regs, offset, &word);
++		if (ret || word != saved)
++			return ret ?: -EBUSY;
++		ret = shiba_cfg_word(regs, PCI_COMMAND, &word);
++		if (ret || word != t->header[1])
++			return ret ?: -EBUSY;
++
++		writel(~0U, addr);
++		mask = readl(addr);
++		writel(saved, addr);
++		ret = shiba_cfg_word(regs, offset, &word);
++		if (ret || word != saved) {
++			pr_err("CFG0 BAR restore offset=%02x word=%08x error=%d\n",
++			       offset, word, ret);
++			return ret ?: -EIO;
++		}
++		ret = shiba_cfg_word(regs, PCI_COMMAND, &word);
++		if (ret || word != t->header[1])
++			return ret ?: -EIO;
++
++		/* A high word may legitimately read as all ones. Refuse
++		 * unchanged probes, holes and apertures of 4 GiB or more.
++		 */
++		if (mask == saved)
++			return -EIO;
++		if (i & 1) {
++			if (mask & (mask + 1))
++				return -EINVAL;
++		} else {
++			size = 0U - (mask & ~0xfU);
++			if ((mask & 0xf) != saved || !size || (size & (size - 1)))
++				return -EINVAL;
++		}
++		t->masks[i] = mask;
++	}
++
++	/* Also catch a later write affecting the other half of a pair. */
++	for (i = 0; i < ARRAY_SIZE(t->masks); i++) {
++		ret = shiba_cfg_word(regs, PCI_BASE_ADDRESS_0 + i * sizeof(u32), &word);
++		if (ret || word != t->header[4 + i])
++			return ret ?: -EIO;
++	}
++	ret = shiba_cfg_word(regs, PCI_COMMAND, &word);
++	if (ret || word != t->header[1])
++		return ret ?: -EIO;
++	return 0;
++}
++
+ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba_train_trace *t)
+ {
+ 	const u32 *header = t->header;
+@@ -2422,6 +2495,10 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 		pr_info("CFG0 cap offset=%02x word=%08x\n", pos, t->caps[i]);
+ 		pos = shiba_cap_next(t->caps[i]);
+ 	}
++	if (regs->bars_test)
++		pr_info("CFG0 masks=%08x/%08x/%08x/%08x/%08x/%08x reads=37 writes=12 restored=6\n",
++			t->masks[0], t->masks[1], t->masks[2],
++			t->masks[3], t->masks[4], t->masks[5]);
+ }
+ 
+ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace *t)
+@@ -2460,6 +2537,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		}
+ 	}
+ 	ret = shiba_cfg_read(regs, t);
++	if (!ret && regs->bars_test)
++		ret = shiba_cfg_bars(regs, t);
+ out:
+ 	restore = shiba_cfg_restore(regs, order, count);
+ 	if (restore)
+@@ -3390,7 +3469,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			if (!shiba_cell(port->of_node, "perst-delay-us", 15000))
+ 				return -ENODEV;
+ 			regs.release_test = true;
+-			regs.caps_test = request == SHIBA_WLAN_CAPS;
++			regs.bars_test = request == SHIBA_WLAN_BARS;
++			regs.caps_test = request == SHIBA_WLAN_CAPS || regs.bars_test;
+ 			regs.inventory_test = request == SHIBA_WLAN_INVENTORY || regs.caps_test;
+ 			regs.header_test = request == SHIBA_WLAN_HEADER || regs.inventory_test;
+ 			regs.route_test = request == SHIBA_WLAN_ROUTE ||
+@@ -3737,6 +3817,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_HEADER:
+ 	case SHIBA_WLAN_INVENTORY:
+ 	case SHIBA_WLAN_CAPS:
++	case SHIBA_WLAN_BARS:
+ 		return action;
+ #endif
+ 	default:
+@@ -3821,6 +3902,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_HEADER ? "header " :
+ 			action == SHIBA_WLAN_INVENTORY ? "inventory " :
+ 			action == SHIBA_WLAN_CAPS ? "caps " :
++			action == SHIBA_WLAN_BARS ? "bars " :
+ 			action == SHIBA_WLAN_QCH ? "qch " :
+ 			action == SHIBA_WLAN_PENDING ? "pending " :
+ 			action == SHIBA_WLAN_LINKDOWN ? "linkdown " :
+@@ -4312,5 +4394,11 @@ static int shiba_wlan_caps_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_CAPS, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_caps_fops, NULL, shiba_wlan_caps_set, "%llu\n");
++
++static int shiba_wlan_bars_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_BARS, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bars_fops, NULL, shiba_wlan_bars_set, "%llu\n");
+ #endif
+ #endif
