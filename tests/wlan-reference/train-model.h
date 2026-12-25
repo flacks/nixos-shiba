@@ -266,7 +266,18 @@ static void train_cleanup(int ret)
         return;
     }
     assert(!ret && successes == 1 && !errors);
-#ifdef HOST_INVENTORY
+#ifdef HOST_CAPS
+    assert(reports == 37);
+    assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "
+                            "misc=00000000 passes=2 reads=48 restored=1\n"));
+    assert(!strcmp(info[6], "CFG0 bars=00000004/00000000/00000004/00000000/0000000c/00000000 "
+                            "subsys=439814e4 cap=00000048\n"));
+    for (unsigned i = 0; i < ARRAY_SIZE(cap_order); i++) {
+        char expected[64];
+        snprintf(expected, sizeof(expected), "CFG0 cap offset=%02x word=%08x\n", cap_order[i], cap_words[i]);
+        assert(!strcmp(info[7+i], expected));
+    }
+#elif defined(HOST_INVENTORY)
     assert(reports == 25);
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "
                             "misc=00000000 passes=2 reads=24 restored=1\n"));

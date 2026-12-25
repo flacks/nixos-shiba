@@ -16,10 +16,10 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect id'|'2:--expect header'|'2:--expect inventory')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,train,train-timeout,route,id,header,inventory}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,train,train-timeout,route,id,header,inventory,caps}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -63,6 +63,32 @@ training_records() {
             matched_atu = ($0 == "Route ATU0 ctrl=00000000/00000000 base=00000000/00000000 limit=00000fff target=00000000/00000000")
         }
         /^CFG0 / && !(matched_link && matched_atu) {print "invalid"; next}
+        # A capability report contains two passes of the reset inventory
+        # followed by one record per matching pair of capability reads.
+        need_bars {
+            if ($0 != "CFG0 bars=00000004/00000000/00000004/00000000/0000000c/00000000 subsys=439814e4 cap=00000048") {
+                print "invalid"; exit
+            }
+            need_bars = 0
+            pos = "48"
+            next
+        }
+        remaining {
+            if (pos !~ /^[4-9a-f][048c]$/ || seen[pos]++ ||
+                $0 !~ /^CFG0 cap offset=[0-9a-f][0-9a-f] word=[0-9a-f]+$/ ||
+                $3 != "offset=" pos || length($4) != 13 || $4 ~ /(ff|00)$/) {
+                print "invalid"; exit
+            }
+            pos = substr($4, 10, 2)
+            if (!--remaining) print (pos == "00" ? "cfg-caps" : "invalid")
+            next
+        }
+        /^CFG0 01:00\.0 id=444414e4 cmdstat=00100000 classrev=02800003 misc=00000000 passes=2 reads=(2[68]|3[02468]|4[02468]) restored=1$/ {
+            remaining = (substr($8, 7) - 24) / 2
+            need_bars = 1
+            next
+        }
+        END { if (remaining || need_bars) print "invalid" }
         /^LTSSM / {print result(); next}
         {print}
     '
@@ -95,6 +121,7 @@ check_snapshot() {
                 s|^Powered id CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|id|
                 s|^Powered header CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|header|
                 s|^Powered inventory CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|inventory|
+                s|^Powered caps CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|caps|
                 /^CFG0 /{
                     / id=([0-9a-f]{4}(0000|ffff)|ffff0001) /b
                     s|^CFG0 01:00\.0 id=[0-9a-f]{8} reads=1 restored=1$|cfg-id|
@@ -205,7 +232,8 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-id/((status/[^/]+/){13})baseline/@/complete-id/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-header/((status/[^/]+/){13})baseline/@/complete-header/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-inventory/cfg-bars/((status/[^/]+/){13})baseline/@/complete-inventory/\1baseline/@
-                /\/(state-pulse|complete-inventory|complete-header|complete-id|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/((status/[^/]+/){13})baseline/@/complete-caps/\1baseline/@
+                /\/(state-pulse|complete-caps|complete-inventory|complete-header|complete-id|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -226,6 +254,7 @@ status
     identified="$isolated/active-retained/complete-id/${train_tail%train/perst/}id/perst/"
     header_report="$isolated/active-retained/complete-header/${train_tail%train/perst/}header/perst/"
     inventory_report="$isolated/active-retained/complete-inventory/${train_tail%train/perst/}inventory/perst/"
+    caps_report="$isolated/active-retained/complete-caps/${train_tail%train/perst/}caps/perst/"
     trained="$isolated/active-retained/complete-train-l0/$train_tail"
     timed_out="$isolated/active-retained/complete-train-timeout/$train_tail"
     bridge="$port_cal/idle-bridge/idle-windows/idle-control/idle-outbound/cal-bridge/cal-windows/cal-control/cal-outbound"
@@ -249,6 +278,8 @@ status
             "$timing/"*) ;;
             *) fail 'incomplete root port timing cycle' ;;
         esac
+    elif [ "$expected" = caps ]; then
+        [ "$result" = "$caps_report" ] || fail 'missing capability list or configuration rollback'
     elif [ "$expected" = inventory ]; then
         [ "$result" = "$inventory_report" ] || fail 'missing Type 0 inventory or configuration rollback'
     elif [ "$expected" = header ]; then
@@ -268,7 +299,7 @@ status
         esac
     fi
     case "$result" in
-        "$inventory_report"|"$header_report"|"$identified"|"$routed"|"$trained"|"$timed_out"|\
+        "$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\

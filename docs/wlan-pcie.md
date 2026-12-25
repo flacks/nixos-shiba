@@ -8,6 +8,8 @@ The [NixOS ID test](#pixel-8-endpoint-id-result) matched the PCI
 identity in one read. The [header test](#pixel-8-endpoint-header-result)
 confirmed the class and recorded the PCI revision. The
 [inventory](#pixel-8-inventory-result) found subsystem `14e4:4398`.
+The [capability list](#pixel-8-endpoint-capability-result) advertises power
+management, MSI, a vendor-specific block and a PCI Express endpoint.
 
 ## Channel 1 on the inherited device tree
 
@@ -3037,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and sixteen write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and seventeen write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 44 controls
+and config checker take `--wlan-release-test`. All 45 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3052,9 +3054,10 @@ The [link state test](#link-state-across-reset) samples two
 status fields alongside those five words.
 The [training test](#first-training-attempt),
 [route test](#local-link-and-configuration-window),
-[ID test](#one-endpoint-id-read), [header test](#endpoint-header-check)
-and [inventory test](#type-0-inventory) each enable the link state
-machine once per temporary boot.
+[ID test](#one-endpoint-id-read), [header test](#endpoint-header-check),
+[inventory test](#type-0-inventory) and
+[capability test](#conventional-capability-list) each enable the link
+state machine once per temporary boot.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset) and
@@ -4355,6 +4358,114 @@ checks matched the isolated baseline. UFS stayed active and the
 [bar-fields]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/include/uapi/linux/pci_regs.h#L96
 [brcmf-resources]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c#L1787
 
+### Conventional capability list
+
+Use the [release preflight](#one-endpoint-reset-release) on a fresh
+USB boot. Each of two passes must reproduce all 12 words of the
+[reset inventory](#pixel-8-inventory-result) before following the
+pointer at `34`. Start at `48` and read only the first aligned
+32-bit word of each conventional capability. The low byte identifies
+the capability. The next byte gives the following offset, with zero
+marking the end. The upper half depends on the capability type.
+
+The driver limits each pass to 12 headers in the first 256 bytes.
+It rejects offsets outside `40`–`fc`, misalignment, repeated offsets,
+all-ones replies and IDs `00` and `ff`. A backward link to an unseen
+offset is valid. The driver checks the route after each read. On the
+second pass it compares the full word before following the next link.
+Failure stops endpoint reads and starts controller rollback.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-caps'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect caps < tools/shiba-wlan-pcie.sh
+```
+
+The checker reconstructs the chain from the recorded offsets and
+words. The total read count must equal 24 plus twice the number of
+headers. Return to the regular USB image to clear the retained PMU bit.
+The host model exercises 1,981 simulated boots, including errors
+at each of the 48 reads of a maximum-length list and changes during
+the second pass. The test leaves power states, interrupts, decoding
+and bus mastering under the same constraints as the inventory test.
+
+### Pixel 8 endpoint capability result
+
+On the temporary NixOS boot the link reached L0 on the second poll
+and negotiated Gen1 ×1. Both passes returned the same reset inventory
+and four [conventional capability headers][cap-ids]. The 32 reads
+consisted of 12 inventory words and four capability words per pass.
+
+```text
+CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 misc=00000000 passes=2 reads=32 restored=1
+CFG0 bars=00000004/00000000/00000004/00000000/0000000c/00000000 subsys=439814e4 cap=00000048
+CFG0 cap offset=48 word=fe035801
+CFG0 cap offset=58 word=008a6805
+CFG0 cap offset=68 word=0038ac09
+CFG0 cap offset=ac word=00020010
+```
+
+| Offset | Next | Capability | Advertised fields |
+| --- | --- | --- | --- |
+| `48` | `58` | [Power management][cap-pm] | Version 3, D1 and D2 support, PME from D0 through D3cold |
+| `58` | `68` | [MSI][cap-msi] | Disabled, 64-bit addressing, up to 32 messages, no per-vector masking |
+| `68` | `ac` | [Vendor-specific][cap-vendor] | Length `38` hex (56 bytes) |
+| `ac` | End | [PCI Express][cap-pcie] | Version 2 capability, endpoint type |
+
+The [MSI count calculation][cap-count] gives 32 from the upper
+halfword `008a`. There is no MSI-X entry. No vector was allocated.
+The PCI Express capability version does not describe the negotiated
+link speed. Power-state changes, wake signals and interrupt delivery
+remain untested. The host controller has its own
+[interrupt routing](#channel-1-interrupt-routing).
+
+The controller restored the bus numbers and outbound region before
+asserting PERST. All 100 stop samples and six rollback pairs showed
+D0 and Pre-Detect.Quiet. PERST was high in 8 of 182 pin samples.
+UART matched all 32 records. Eight sets of controller and clock
+checks matched the isolated baseline. UFS remained active and
+a 1 MiB USB transfer passed.
+
+[cap-ids]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/include/uapi/linux/pci_regs.h#L215
+[cap-pm]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/include/uapi/linux/pci_regs.h#L247
+[cap-msi]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/include/uapi/linux/pci_regs.h#L315
+[cap-count]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/drivers/pci/msi/msi.c#L493
+[cap-vendor]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/drivers/vfio/pci/vfio_pci_config.c#L1350
+[cap-pcie]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/include/uapi/linux/pci_regs.h#L483
+
+### Channel 1 interrupt routing
+
+The running NixOS device tree on this Pixel routes the controller to
+the GICv3 at `10400000`. Its six unnamed interrupt specifiers select
+level-high SPIs 439, 441, 442, 443, 444 and 445 in decimal. These
+are GIC SPI indices. Linux assigns its own IRQ numbers. The legacy
+interrupt map also selects SPI 439. The strings `use-msi` and
+`support-msi64-addressing` are both `true`. The node has no
+`separated-msi`, `msi-parent` or `msi-map`.
+
+With [separate MSI disabled by default][zuma-msi-default], stock
+[requests interrupt index 0][zuma-irq-port] for controller events
+and skips the five separate MSI lines. The [handler][zuma-irq-ack]
+reads and acknowledges all three ELBI status registers. For
+[IRQ2 bit 17][zuma-irq-bits], it [dispatches MSI][zuma-msi-dispatch]
+through `dw_handle_msi_irq()` and then runs its mask and unmask
+sequence to handle pending messages.
+
+Stock [prevents the core from installing a second handler][zuma-msi-host].
+The [DesignWare host code in this tree][dw-msi-handler] can fall back
+to interrupt index 0 without an explicit MSI IRQ. A future host
+driver needs one owner for this line that handles controller status
+and dispatches MSI. The USB test never installed an IRQ handler or
+enabled messages. This routing analysis still needs a delivery test.
+
+[zuma-msi-default]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2101
+[zuma-irq-port]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#5285
+[zuma-irq-ack]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3290
+[zuma-irq-bits]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.h#27
+[zuma-msi-dispatch]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3362
+[zuma-msi-host]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#2153
+[dw-msi-handler]: https://git.4ray.co/jean/linux-shiba/src/commit/feb910d51d8b159ddfd9c67febc2b996df648f38/drivers/pci/controller/dwc/pcie-designware-host.c#L322
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -4399,15 +4510,12 @@ bits, but cannot establish the required window sizes.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Check the conventional capability headers starting at `48` for
-   power management, interrupt and PCIe support. Limit the number
-   of reads and reject unaligned, repeated or out-of-range offsets.
-   Keep decoding and bus mastering off. Check the sizes and alignment
+2. Keep decoding and bus mastering off. Check the sizes and alignment
    of all three BARs against the `0xff0000`-byte host window before
    choosing a resource layout.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
-   separately. Verify interrupt routing and HSI2 DMA constraints
-   independently.
+   separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
+   and HSI2 DMA constraints independently.
    The reset-first shutdown above covers an unconfigured endpoint.
    The stock [power-off path][zuma-link-off] calls a
    [PME Turn Off helper][turnoff-mode] before asserting reset.

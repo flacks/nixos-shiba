@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model the measured root port and a single 4 KiB CFG0 window. */
-#ifdef HOST_INVENTORY
+#ifdef HOST_CAPS
+/* Both ends of conventional space, a backward link and the full budget. */
+#define CFG_READS 48U
+static const unsigned cap_order[] = {
+    0x48, 0x80, 0x40, 0xfc, 0xc0, 0xb0, 0x70, 0x60, 0x50, 0x90, 0xd0, 0xa0
+};
+static const u32 cap_words[] = {
+    0x00018001, 0x00804005, 0x0002fc10, 0x0000c009, 0x0000b009, 0x00007009,
+    0x00006009, 0x00005009, 0x00009009, 0x0000d009, 0x0000a009, 0x00000009
+};
+#elif defined(HOST_INVENTORY)
 #define CFG_READS 24U
 #elif defined(HOST_HEADER)
 #define CFG_READS 8U
@@ -18,6 +28,9 @@ enum id_case {
 #endif
 #ifdef HOST_INVENTORY
     INVENTORY_BAD_FIELD,
+#endif
+#ifdef HOST_CAPS
+    CAPS_RESET, CAPS_BAD, CAPS_LOOP, CAPS_LONG, CAPS_DRIFT,
 #endif
     ID_END
 };
@@ -42,6 +55,12 @@ static unsigned id_cases(void)
 #ifdef HOST_INVENTORY
     case INVENTORY_BAD_FIELD: return 9;
 #endif
+#ifdef HOST_CAPS
+    case CAPS_RESET: return 8;
+    case CAPS_BAD: return 6;
+    case CAPS_LOOP: return 3;
+    case CAPS_DRIFT: return 3;
+#endif
     default: return 1;
     }
 }
@@ -54,21 +73,49 @@ static u32 id_read(void *p)
         static const u32 unavailable[] = {~0U, 0, 0xffff0001, 0x1234ffff};
         assert(id_writes == 6 && !id_undos && id_transactions < CFG_READS);
 #ifdef HOST_INVENTORY
-        /* Skip the CIS pointer and expansion ROM. Use distinct synthetic BARs. */
+        /* Skip the CIS pointer and expansion ROM. */
         static const unsigned order[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13};
+#ifdef HOST_CAPS
+        static const u32 reset[] = {0x444414e4, 0x00100000, 0x02800003, 0,
+                                   4, 0, 4, 0, 12, 0, [11] = 0x439814e4, [13] = 0x48};
+        unsigned index = id_transactions % (CFG_READS / 2);
+        if (index < ARRAY_SIZE(order)) {
+            assert(i == order[index]);
+            word = reset[i];
+        } else {
+            assert(4*i == cap_order[index-12]);
+            word = cap_words[index-12];
+        }
+#else
         static const u32 header[] = {0x444414e4, 0x00100000, 0x02800003, 0,
                                     0x12340004, 1, 0x5678000c, 2, 0x90000000, 0,
                                     [11] = 0xaabb14e4, [13] = 0x40};
         assert(i == order[id_transactions % ARRAY_SIZE(order)]);
+        word = header[i];
+#endif
 #else
         static const u32 header[] = {0x444414e4, 0x00100000, 0x02800001, 0};
         assert(i == id_transactions % 4);
+        word = header[i];
 #endif
         assert(id_reads == 150 + 32 * id_transactions);
         assert(id_guards == 10 + 2 * id_transactions);
         id_transactions++;
         assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
         if (id_case == ID_EMPTY) return unavailable[position-1];
+#ifdef HOST_CAPS
+        if (id_case == CAPS_RESET && index == position + 3) return word ^ 4;
+        if (id_case == CAPS_BAD && index == 12) {
+            static const u32 bad[] = {0, 0x80ff, 0x3c01, 0x4101, 0xff01, 0x101};
+            return bad[position-1];
+        }
+        if (id_case == CAPS_LOOP && index == 14) return (cap_order[position-1] << 8) | 1;
+        if (id_case == CAPS_LONG && index == 23) return 0xf809;
+        if (id_case == CAPS_DRIFT && id_transactions == 37) {
+            static const u32 drift[] = {0x00010001, 0x0001a001, 0x00018005};
+            return drift[position-1];
+        }
+#endif
 #ifdef HOST_INVENTORY
         if (id_case == INVENTORY_BAD_FIELD) {
             static const unsigned field[] = {1, 1, 2, 3, 13, 13, 13, 13, 13};
@@ -84,9 +131,9 @@ static u32 id_read(void *p)
             if (i == field[position-1]) return bad[position-1];
         }
         if (id_case == HEADER_DRIFT && id_transactions == CFG_READS / 2 + position)
-            return header[i] ^ (i == 1 ? 0x10000U : 1U);
+            return word ^ (i == 1 || i >= 16 ? 0x10000U : 1U);
 #endif
-        return header[i];
+        return word;
     }
     if (p == apb + 0x54 || p == apb + 0x74) word = 1;
     else if (p == apb + 0x2e8) word = 0;
@@ -161,6 +208,13 @@ static void id_result(int ret, bool uncertain)
             static const unsigned first_bad[] = {2, 2, 3, 4, 12, 12, 12, 12, 12};
             expected = first_bad[position-1];
         }
+#endif
+#ifdef HOST_CAPS
+        if (id_case == CAPS_RESET) expected = position + 4;
+        if (id_case == CAPS_BAD) expected = 13;
+        if (id_case == CAPS_LOOP) expected = 15;
+        if (id_case == CAPS_LONG) expected = 24;
+        if (id_case == CAPS_DRIFT) expected = 37;
 #endif
         assert(!uncertain && id_reads == 225 + 32 * (expected-1));
         assert(id_guards == 20 + 2 * (expected-1) && id_transactions == expected);

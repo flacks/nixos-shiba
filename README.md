@@ -57,10 +57,12 @@ before changing images.
 
 NixOS [read the Wi-Fi PCI configuration](docs/wlan-pcie.md#pixel-8-inventory-result)
 at `01:00.0`. The Broadcom device `14e4:4444` reports subsystem
-`14e4:4398` and three 64-bit memory BARs. The temporary test negotiated
-Gen1 ×1 and restored the bus numbers and outbound window without writing
-to the endpoint. BAR sizing, PCI enumeration, driver binding and Wi-Fi
-networking are still pending.
+`14e4:4398` and three 64-bit memory BARs. Its
+[capability list](docs/wlan-pcie.md#pixel-8-endpoint-capability-result) advertises
+power management and up to 32 MSI messages with 64-bit addressing.
+The temporary test negotiated Gen1 ×1 and restored the bus numbers
+and outbound window without writing to the endpoint. BAR sizing, PCI
+enumeration, interrupt delivery and Wi-Fi networking are still pending.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
