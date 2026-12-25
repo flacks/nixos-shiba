@@ -63,8 +63,10 @@ power management and up to 32 MSI messages with 64-bit addressing.
 The [sizing test](docs/wlan-pcie.md#pixel-8-bar-sizing-result) measured
 64 KiB, 4 MiB and 1 MiB at Gen1 ×1 and verified restoration of all
 six BAR words. The three resources fit in 6 MiB with bridge padding.
-The memory route, PCI enumeration, interrupts and Wi-Fi networking
-still need testing.
+[Six controller samples](docs/wlan-pcie.md#pixel-8-memory-window-result)
+showed both outbound memory regions disabled from reset through link-up.
+Programming a memory route, PCI enumeration, interrupts and Wi-Fi
+networking still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

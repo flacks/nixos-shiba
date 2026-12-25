@@ -1,0 +1,254 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index b67156b6c3bba1580701bcc01b2129bcf7a9de79..289b4a3549a47f7bb98d71781ab1c97c08d5d5b1 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -122,8 +122,8 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  Q-channel selection. A link state action repeats that sequence
+ 	  and samples D-state and LTSSM across reset, setup and cleanup.
+ 	  It does not enable link training.
+-	  The train, route, ID, header, inventory, capability and BAR tests
+-	  request LTSSM once after checking the bridge and outbound
++	  The train, route, window, ID, header, inventory, capability and
++	  BAR tests request LTSSM once after checking bridge and outbound
+ 	  controls. Assert reset and verify a stop before restoring
+ 	  controller setup.
+ 	  The route action also checks local link speed, width and
+@@ -138,6 +138,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  reads up to twelve conventional capability headers twice. Reject
+ 	  loops, invalid pointers and changing words. No extended
+ 	  configuration accesses or endpoint writes.
++	  The window test compares bridge memory fields and outbound
++	  regions 1 and 2 under reset, after release and in L0. It leaves
++	  translation disabled without mapping endpoint space.
+ 	  Only the BAR test writes to the endpoint. Require the observed
+ 	  capability chain, check that decoding and bus mastering stay
+ 	  disabled, size the six BAR words individually and verify their
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 6dc273c402ea4a2abdb75bbbc64fea4cb24e3760..1efad7bcdd5e557e2184babb1668eee7f412a027 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -175,6 +175,7 @@ static const struct file_operations shiba_wlan_header_fops;
+ static const struct file_operations shiba_wlan_inventory_fops;
+ static const struct file_operations shiba_wlan_caps_fops;
+ static const struct file_operations shiba_wlan_bars_fops;
++static const struct file_operations shiba_wlan_windows_fops;
+ #endif
+ #endif
+ 
+@@ -296,6 +297,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_caps_fops);
+ 		debugfs_create_file("shiba-wlan-bars", 0200, NULL, NULL,
+ 				    &shiba_wlan_bars_fops);
++		debugfs_create_file("shiba-wlan-windows", 0200, NULL, NULL,
++				    &shiba_wlan_windows_fops);
+ #endif
+ #endif
+ 	}
+@@ -596,6 +599,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_INVENTORY,
+ 	SHIBA_WLAN_CAPS,
+ 	SHIBA_WLAN_BARS,
++	SHIBA_WLAN_WINDOWS,
+ 	SHIBA_WLAN_CAL_EQ,
+ 	SHIBA_WLAN_EQ_CYCLE,
+ 	SHIBA_WLAN_L2_HOLD,
+@@ -626,7 +630,8 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_TRAIN || action == SHIBA_WLAN_ROUTE ||
+ 	       action == SHIBA_WLAN_ID || action == SHIBA_WLAN_HEADER ||
+ 	       action == SHIBA_WLAN_INVENTORY || action == SHIBA_WLAN_CAPS ||
+-	       action == SHIBA_WLAN_BARS;
++	       action == SHIBA_WLAN_BARS ||
++	       action == SHIBA_WLAN_WINDOWS;
+ }
+ 
+ /* Measured with a bit-0-only RMW on Shiba. Never write bits 7:6. */
+@@ -688,6 +693,7 @@ struct shiba_phy_io {
+ 	bool inventory_test;
+ 	bool caps_test;
+ 	bool bars_test;
++	bool windows_test;
+ 	bool train_stopped;
+ 	u32 stopped_state;
+ 	int state_error;
+@@ -733,6 +739,7 @@ static const u32 shiba_port_offsets[] = {
+ /* Fixed Type 1 fields and the three outbound controls used by Zuma. */
+ #define SHIBA_ATU_OUTBOUND	0x300000
+ #define SHIBA_ATU_LAST_CTRL	0x404
++#define SHIBA_ATU_LAST_TARGET	0x418
+ 
+ static const u32 shiba_bridge_offsets[] = {
+ 	PCI_COMMAND, PCI_CLASS_REVISION, PCI_CACHE_LINE_SIZE,
+@@ -746,6 +753,8 @@ static const u32 shiba_bridge_offsets[] = {
+ struct shiba_route {
+ 	u32 link;
+ 	u32 atu[7];
++	u32 mem[4];
++	u32 windows[2][7];
+ };
+ 
+ struct shiba_train_trace {
+@@ -2106,11 +2115,58 @@ static bool shiba_bridge_matches(struct shiba_phy_io *regs, u32 buses, u32 contr
+ 	       !readl(regs->outbound + SHIBA_ATU_LAST_CTRL);
+ }
+ 
++/* Compare all six samples with the first one under PERST. Only DBI and
++ * the two disabled outbound regions are mapped, never endpoint space.
++ */
++static int shiba_windows_sample(struct shiba_phy_io *regs, struct shiba_route *route,
++				bool verify)
++{
++	unsigned int i, j;
++	u32 word;
++
++	for (i = 0; i < ARRAY_SIZE(route->mem); i++) {
++		word = readl(regs->bridge + PCI_MEMORY_BASE + i * sizeof(u32));
++		if (word == ~0U)
++			return -EIO;
++		if (verify && word != route->mem[i])
++			return -EAGAIN;
++		route->mem[i] = word;
++	}
++	for (j = 0; j < ARRAY_SIZE(route->windows); j++) {
++		void __iomem *base = regs->outbound + (j + 1) * 0x200;
++
++		for (i = 0; i < ARRAY_SIZE(route->windows[j]); i++) {
++			word = readl(base + i * sizeof(u32));
++			if (word == ~0U || (i == 1 && word))
++				return -EIO;
++			if (verify && word != route->windows[j][i])
++				return -EAGAIN;
++			route->windows[j][i] = word;
++		}
++	}
++	return 0;
++}
++
++static void shiba_windows_report(const struct shiba_route *route)
++{
++	const u32 *m = route->mem;
++	unsigned int i;
++
++	pr_info("Route memory=%08x pref=%08x upper=%08x/%08x reset=2 released=2 link=2\n",
++		m[0], m[1], m[2], m[3]);
++	for (i = 0; i < ARRAY_SIZE(route->windows); i++) {
++		const u32 *a = route->windows[i];
++
++		pr_info("Route ATU%u ctrl=%08x/%08x base=%08x/%08x limit=%08x target=%08x/%08x\n",
++			i + 1, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
++	}
++}
++
+ /* Check the reset and released bridge against the isolated calibration run.
+  * Require D0, Detect.Quiet, a clear command word and no configured buses.
+  * Never touch the endpoint or program a translation window.
+  */
+-static int shiba_train_ready(struct shiba_phy_io *regs, bool high)
++static int shiba_train_ready(struct shiba_phy_io *regs, bool high, struct shiba_route *route)
+ {
+ 	int pass, ret;
+ 
+@@ -2126,6 +2182,11 @@ static int shiba_train_ready(struct shiba_phy_io *regs, bool high)
+ 		    (readl(regs->elbi + SHIBA_PM_DSTATE) & 3) ||
+ 		    (readl(regs->elbi + SHIBA_RDLH_LINKUP) & 0x3f))
+ 			return -EBUSY;
++		if (regs->windows_test) {
++			ret = shiba_windows_sample(regs, route, high || pass);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 	return shiba_release_check(regs, high);
+ }
+@@ -2177,6 +2238,11 @@ static int shiba_route_sample(struct shiba_phy_io *regs, struct shiba_route *rou
+ 				return -EAGAIN;
+ 			route->atu[i] = word;
+ 		}
++		if (regs->windows_test) {
++			ret = shiba_windows_sample(regs, route, true);
++			if (ret)
++				return ret;
++		}
+ 		ret = shiba_link_active(regs, 0, 0);
+ 		if (ret)
+ 			return ret;
+@@ -2976,7 +3042,7 @@ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 	if (regs->mode_test && !shiba_mode_matches(t->link_before, 0))
+ 		return -EBUSY;
+ 	if (regs->train_test) {
+-		ret = shiba_train_ready(regs, false);
++		ret = shiba_train_ready(regs, false, &t->train.route);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -3013,7 +3079,7 @@ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 				if (!ret && !regs->state_error && regs->mnak_test)
+ 					ret = shiba_mnak_select(regs, t);
+ 				if (!ret && !regs->state_error && regs->train_test) {
+-					ret = shiba_train_ready(regs, true);
++					ret = shiba_train_ready(regs, true, &t->train.route);
+ 					if (!ret)
+ 						ret = shiba_train_once(regs, &t->train);
+ 				}
+@@ -3310,6 +3376,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 					t->route.link);
+ 				pr_info("Route ATU0 ctrl=%08x/%08x base=%08x/%08x limit=%08x target=%08x/%08x\n",
+ 					a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
++				if (regs->windows_test)
++					shiba_windows_report(&t->route);
+ 				if (regs->cfg)
+ 					shiba_cfg_report(regs, t);
+ 			}
+@@ -3473,7 +3541,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			regs.caps_test = request == SHIBA_WLAN_CAPS || regs.bars_test;
+ 			regs.inventory_test = request == SHIBA_WLAN_INVENTORY || regs.caps_test;
+ 			regs.header_test = request == SHIBA_WLAN_HEADER || regs.inventory_test;
+-			regs.route_test = request == SHIBA_WLAN_ROUTE ||
++			regs.windows_test = request == SHIBA_WLAN_WINDOWS;
++			regs.route_test = regs.windows_test || request == SHIBA_WLAN_ROUTE ||
+ 					  request == SHIBA_WLAN_ID || regs.header_test;
+ 			regs.train_test = request == SHIBA_WLAN_TRAIN || regs.route_test;
+ 			regs.state_test = request == SHIBA_WLAN_LINK_STATE || regs.train_test;
+@@ -3597,12 +3666,13 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			goto unmap_ctrl;
+ 	}
+ 	if (action == SHIBA_WLAN_BRIDGE || regs.train_test) {
++		u32 last = regs.windows_test ? SHIBA_ATU_LAST_TARGET : SHIBA_ATU_LAST_CTRL;
++
+ 		regs.bridge = ioremap(dbi->start, SHIBA_L1_TIMING + sizeof(u32));
+ 		if (!regs.bridge)
+ 			goto unmap_pcs;
+ 		regs.dbi_cap = regs.bridge + PCI_CAPABILITY_LIST;
+-		regs.outbound = ioremap(dbi->start + SHIBA_ATU_OUTBOUND,
+-					SHIBA_ATU_LAST_CTRL + sizeof(u32));
++		regs.outbound = ioremap(dbi->start + SHIBA_ATU_OUTBOUND, last + sizeof(u32));
+ 		if (!regs.outbound)
+ 			goto unmap_cap;
+ 	} else if (dbi) {
+@@ -3818,6 +3888,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_INVENTORY:
+ 	case SHIBA_WLAN_CAPS:
+ 	case SHIBA_WLAN_BARS:
++	case SHIBA_WLAN_WINDOWS:
+ 		return action;
+ #endif
+ 	default:
+@@ -3903,6 +3974,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_INVENTORY ? "inventory " :
+ 			action == SHIBA_WLAN_CAPS ? "caps " :
+ 			action == SHIBA_WLAN_BARS ? "bars " :
++			action == SHIBA_WLAN_WINDOWS ? "windows " :
+ 			action == SHIBA_WLAN_QCH ? "qch " :
+ 			action == SHIBA_WLAN_PENDING ? "pending " :
+ 			action == SHIBA_WLAN_LINKDOWN ? "linkdown " :
+@@ -4400,5 +4472,11 @@ static int shiba_wlan_bars_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_BARS, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bars_fops, NULL, shiba_wlan_bars_set, "%llu\n");
++
++static int shiba_wlan_windows_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_WINDOWS, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_windows_fops, NULL, shiba_wlan_windows_set, "%llu\n");
+ #endif
+ #endif

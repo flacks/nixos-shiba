@@ -21,6 +21,8 @@
 #define TEST_ACTION SHIBA_WLAN_HEADER
 #elif defined(HOST_ID)
 #define TEST_ACTION SHIBA_WLAN_ID
+#elif defined(HOST_WINDOWS)
+#define TEST_ACTION SHIBA_WLAN_WINDOWS
 #elif defined(HOST_ROUTE)
 #define TEST_ACTION SHIBA_WLAN_ROUTE
 #else
@@ -426,8 +428,9 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->bars_test));
     assert(regs->inventory_test == (TEST_ACTION == SHIBA_WLAN_INVENTORY || regs->caps_test));
     assert(regs->header_test == (TEST_ACTION == SHIBA_WLAN_HEADER || regs->inventory_test));
+    assert(regs->windows_test == (TEST_ACTION == SHIBA_WLAN_WINDOWS));
     assert(regs->route_test == (TEST_ACTION == SHIBA_WLAN_ROUTE || TEST_ACTION == SHIBA_WLAN_ID ||
-                                regs->header_test));
+                                regs->windows_test || regs->header_test));
     train_result(ret, regs->uncertain);
 #else
     if (scenario == CLEAN_SET)
@@ -556,6 +559,7 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_INVENTORY, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_CAPS, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_BARS, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_WINDOWS, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, 1) == -EALREADY);
@@ -797,6 +801,8 @@ int main(void)
     name = "endpoint header";
 #elif defined(HOST_ID)
     name = "endpoint ID";
+#elif defined(HOST_WINDOWS)
+    name = "memory windows";
 #elif defined(HOST_ROUTE)
     name = "route";
 #endif

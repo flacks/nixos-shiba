@@ -136,6 +136,9 @@ static void train_write(u32 v, void *p)
 
 static u32 train_read(void *p)
 {
+#ifdef HOST_WINDOWS
+    if (in_window || p == bridge_page + 8) return window_read(p);
+#endif
 #ifdef HOST_ROUTE
 #ifdef HOST_ID
     if (enabled && reset_high && route_reads == 60)
@@ -215,6 +218,19 @@ static void train_result(int ret, bool uncertain)
 {
     assert(!train_checked && !reset_high && lowered == raised);
     train_checked = true;
+#ifdef HOST_WINDOWS
+    assert(!in_window && !uncertain);
+    if (route_case >= WINDOW_IO) {
+        unsigned fail = route_case == WINDOW_IO ? position :
+                        route_case == WINDOW_DRIFT ? 18 + position :
+                        (position-1)/2 * 18 + (position%2 ? 6 : 13);
+        assert(ret < 0 && window_reads == fail);
+        assert(raised == (fail > 36) && setup_count == 5 * raised && undo_count == setup_count);
+        assert(start_count == (fail > 72) && stop_count == start_count);
+        return;
+    }
+    if (!ret) assert(window_reads == 108);
+#endif
 #ifdef HOST_ID
     id_result(ret, uncertain);
     return;
@@ -305,14 +321,25 @@ static void train_cleanup(int ret)
         assert(ret < 0 && !successes && errors && !reports);
         return;
     }
-    assert(!ret && successes == 1 && !errors && reports == 23);
+    assert(!ret && successes == 1 && !errors);
+#ifdef HOST_WINDOWS
+    assert(reports == 26);
+    assert(!strcmp(info[5], "Route memory=60406000 pref=60516051 upper=00000001/00000002 "
+                            "reset=2 released=2 link=2\n"));
+    assert(!strcmp(info[6], "Route ATU1 ctrl=00000000/00000000 base=60000000/00000003 "
+                            "limit=601fffff target=20000000/00000004\n"));
+    assert(!strcmp(info[7], "Route ATU2 ctrl=00000004/00000000 base=60200000/00000005 "
+                            "limit=602fffff target=30000000/00000006\n"));
+#else
+    assert(reports == 23);
+#endif
     assert(route_reads == 60 && route_guards == 4 && route_gaps == 1);
     unsigned speed = route_case == ROUTE_GEN1 ? 1 : route_case == ROUTE_GEN2 ? 2 : 3;
     char expected[128];
     snprintf(expected, sizeof(expected), "Route link=101%u0000 buses=00000000 samples=2 wait_ms=100\n", speed);
     assert(!strcmp(info[3], expected));
     assert(!strcmp(info[4], "Route ATU0 ctrl=00000000/00000000 base=60000000/00000000 limit=60001fff target=01000000/00000000\n"));
-    assert(strstr(info[22], "isolation=000004c0"));
+    assert(strstr(info[reports-1], "isolation=000004c0"));
 #else
     if (train_case >= TRAIN_DBI) {
         assert(ret < 0 && !successes && errors && !reports);

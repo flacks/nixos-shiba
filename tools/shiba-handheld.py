@@ -237,14 +237,14 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("port_timing_set", "port-timing"), ("link_state_set", "link-state"),
                           ("bridge_set", "bridge"), ("train_set", "train"),
                           ("route_set", "route"), ("id_set", "id"), ("header_set", "header"),
-                          ("inventory_set", "inventory"), ("caps_set", "caps"), ("bars_set", "bars")):
+                          ("inventory_set", "inventory"), ("caps_set", "caps"), ("bars_set", "bars"), ("windows_set", "windows")):
         required = {"release": wlan_release_test, "mode": wlan_release_test,
                     "linkdown": wlan_release_test, "pending": wlan_release_test, "qch": wlan_release_test,
                     "mnak": wlan_release_test, "root-port": wlan_release_test,
                     "port-cal": wlan_release_test, "port-timing": wlan_release_test,
                     "link-state": wlan_release_test, "bridge": wlan_release_test, "train": wlan_release_test,
                     "route": wlan_release_test, "id": wlan_release_test, "header": wlan_release_test,
-                    "inventory": wlan_release_test, "caps": wlan_release_test, "bars": wlan_release_test,
+                    "inventory": wlan_release_test, "caps": wlan_release_test, "bars": wlan_release_test, "windows": wlan_release_test,
                     "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or

@@ -53,6 +53,7 @@ assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
@@ -144,7 +145,7 @@ static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4];
 static unsigned cfg_resource_fault;
-static u32 bridge_page[0xb48 / 4], outbound_page[0x408 / 4];
+static u32 bridge_page[0xb48 / 4], outbound_page[0x41c / 4];
 static enum { B_OK, B_IO, B_DRIFT, B_TYPE } bridge_fault;
 static unsigned bridge_reads;
 static enum { T_OK, T_IO, T_GPIO, T_PMU, T_DROP, T_PARTIAL, T_STUCK, T_FOREIGN,
@@ -554,7 +555,12 @@ static void *ioremap(unsigned base, unsigned len)
         return bridge_page;
     }
     if ((bridge_trial || train_mapping) && mapped == 6) {
-        assert(base == 0x13700000 && len == sizeof(outbound_page));
+        assert(base == 0x13700000);
+#ifdef HOST_WINDOWS
+        assert(len == sizeof(outbound_page));
+#else
+        assert(len == 0x408);
+#endif
         if (fault == MAP_EQ) return NULL;
         mapped++;
         return outbound_page;
@@ -2972,6 +2978,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_WINDOWS",
+                    "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER", "-I", tmp, bit10, "-o", exe], check=True)
@@ -3320,6 +3329,26 @@ for original in train_reports["train"]:
         bad[i] = bad[i].replace(old, new)
         assert bad != routed
         invalid += (bad,)
+window_reports = []
+for routed in route_reports:
+    windows = [*routed[:6],
+               "Route memory=60406000 pref=60516051 upper=00000001/00000002 reset=2 released=2 link=2",
+               "Route ATU1 ctrl=00000000/00000000 base=60000000/00000003 limit=601fffff target=20000000/00000004",
+               "Route ATU2 ctrl=00000004/00000000 base=60200000/00000005 limit=602fffff target=30000000/00000006",
+               *routed[6:-2], routed[-2].replace(" route ", " windows "), perst]
+    window_reports.append(windows)
+    valid += (windows,)
+    for i, old, new in ((6, "reset=2", "reset=1"), (6, "released=2", "released=1"),
+                        (6, "link=2", "link=1"), (6, "60516051", "ffffffff"),
+                        (7, "ATU1", "ATU0"), (8, "ATU2", "ATU1"), (8, "602fffff", "ffffffff"),
+                        (7, "/00000000 base", "/80000000 base"), (8, "/00000000 base", "/00000001 base"),
+                        (-2, " windows ", " route ")):
+        bad = windows.copy()
+        bad[i] = bad[i].replace(old, new)
+        assert bad != windows
+        invalid += (bad,)
+    invalid += ([*windows[:7], windows[8], windows[7], *windows[9:]], [*windows[:7], *windows[6:]],
+                [*windows[:6], "CFG0 01:00.0 id=444414e4 reads=1 restored=1", *windows[6:]])
 id_reports = []
 for routed in route_reports:
     link = "Route link=30110000 buses=00000000 samples=2 wait_ms=100"
@@ -3636,7 +3665,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
-                    "link-state": state_reports, "bridge": bridge_reports, "route": route_reports, "id": id_reports,
+                    "link-state": state_reports, "bridge": bridge_reports, "route": route_reports,
+                    "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     **train_reports}
 for kind, reports in expected_reports.items():

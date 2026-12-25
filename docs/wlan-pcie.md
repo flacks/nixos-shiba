@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and eighteen write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and nineteen write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 46 controls
+and config checker take `--wlan-release-test`. All 47 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3054,6 +3054,7 @@ The [link state test](#link-state-across-reset) samples two
 status fields alongside those five words.
 The [training test](#first-training-attempt),
 [route test](#local-link-and-configuration-window),
+[memory window test](#bridge-and-outbound-memory-registers),
 [ID test](#one-endpoint-id-read), [header test](#endpoint-header-check),
 [inventory test](#type-0-inventory),
 [capability test](#conventional-capability-list) and
@@ -4579,6 +4580,88 @@ memory translation plan.
 [zuma-btl]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1739
 [zuma-child]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3235
 
+### Bridge and outbound memory registers
+
+Use the [release preflight](#one-endpoint-reset-release) on a fresh
+USB boot. This test powers and trains the link once, as in the
+[route test](#local-link-and-configuration-window). It reads the
+local bridge and translation registers without programming them.
+It never maps endpoint configuration space or the PCI memory range.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-windows'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect windows < tools/shiba-wlan-pcie.sh
+```
+
+Take two samples under PERST, two after release with link training
+still disabled and two after 100 ms in L0. Each sample covers
+18 words at the following DBI offsets.
+
+| Offsets | Fields in register order |
+| --- | --- |
+| `020`–`02c` | Memory base/limit, prefetchable base/limit, upper prefetchable base and limit |
+| `300200`–`300218` | Region 1 control 1 and 2, base low/high, limit, target low/high |
+| `300400`–`300418` | Same [seven fields][zuma-atu1-fields] for region 2 |
+
+Every word must agree with the first sample. Reject all-ones
+reads and any nonzero control 2. The existing training checks
+require clear bridge command bits, no bus assignment and all three
+observed outbound regions disabled. Only the L0 passes sample
+the full [region 0 register set](#pixel-8-route-result).
+Return to the regular USB image after capture to clear PMU bit 10.
+
+The host model covers 289 boots, including an error at each of
+108 window reads, changes at each of 90 comparison points and
+an enabled control at all 12 region checks. It checks that a
+refusal under reset stops before release, a refusal after release
+prevents training and a failure in L0 still runs the stop sequence.
+
+### Pixel 8 memory window result
+
+All six samples matched across reset, release and L0. The link
+reached L0 on poll two and negotiated Gen1 ×1. Link status and
+the seven region 0 words matched the previous configuration test.
+
+```text
+Route memory=00000000 pref=00010001 upper=00000000/00000000 reset=2 released=2 link=2
+Route ATU1 ctrl=00000000/00000000 base=00000000/00000000 limit=00000fff target=00000000/00000000
+Route ATU2 ctrl=00000000/00000000 base=00000000/00000000 limit=00000fff target=00000000/00000000
+```
+
+The bridge memory fields match the [earlier reset readings](#bridge-configuration-under-reset).
+The two one bits in `00010001` mark the [64-bit prefetchable range][window-types].
+The encoded address fields were zero. The bridge command word and
+both region enables stayed clear at the checkpoints. The low limit
+`00000fff` is the idle readback. The test establishes neither the
+maximum region size nor the final mapping used by Android.
+
+The [DesignWare detection routine][window-detect] writes test
+targets in both directions. It also writes zero to the region 0
+limit before deriving alignment from its readback. This test
+skipped those writes. The [outbound setup helper][window-enable]
+programs base, inclusive limit and target before enabling a region.
+For the [6 MiB layout](#pixel-8-bar-sizing-result), a separate
+disabled-region check could use `60000000` for both low base and
+target and `605fffff` for the low limit. It would have to restore
+`00000000`, `00000000` and `00000fff` respectively. Accepting those
+values with the region disabled would only establish register
+readback and restoration. Forwarding needs its own test.
+
+PERST was high in 8 of 182 independent samples. All 100 stop
+samples and six rollback pairs showed D0 and Pre-Detect.Quiet.
+UART matched all 29 records. Eight follow-up clock and controller
+checks matched the isolated baseline. UFS stayed active.
+
+Both boots unlocked automatically and passed the 1 MiB USB echo.
+The regular USB image returned with all PHY test controls absent
+and two PMU readings of `000000c0`. The slot flags, encrypted
+volume header and 36 boot ranges were unchanged.
+
+[window-types]: https://git.4ray.co/jean/linux-shiba/src/commit/3a8ed5d5559a17c7c7a9e019dd98860df0513781/include/uapi/linux/pci_regs.h#L148
+[window-detect]: https://git.4ray.co/jean/linux-shiba/src/commit/3a8ed5d5559a17c7c7a9e019dd98860df0513781/drivers/pci/controller/dwc/pcie-designware.c#L934
+[window-enable]: https://git.4ray.co/jean/linux-shiba/src/commit/3a8ed5d5559a17c7c7a9e019dd98860df0513781/drivers/pci/controller/dwc/pcie-designware.c#L533
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -4623,10 +4706,10 @@ a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Keep decoding and bus mastering off. Capture the bridge memory
-   fields and the control, base, limit and target of outbound regions
-   1 and 2 before planning a reversible test of the
-   [6 MiB memory route](#outbound-memory-coverage).
+2. Keep decoding and bus mastering off. Test the low base, limit
+   and target of disabled region 1 under reset. Verify restoration
+   against the [six samples](#pixel-8-memory-window-result) before
+   considering an enabled memory route.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.
