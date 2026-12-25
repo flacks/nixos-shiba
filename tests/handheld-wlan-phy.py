@@ -53,6 +53,7 @@ assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-atu-stage", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -87,6 +88,7 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(SHIBA_CFG_BUSES, regs->bridge + PCI_PRIMARY_BUS);",
                                "writel(0, regs->bridge + PCI_PRIMARY_BUS);",
                                "writel(~0U, addr);", "writel(saved, addr);",
+                               "writel(idle, addr);", "writel(value, base + i * sizeof(u32));",
                                "writel(shiba_cfg_idle[i], addr);",
                                "writel(shiba_cfg_live[i], addr);",
                                "writel(0, regs->elbi + SHIBA_EXIT_MODE);")
@@ -2935,6 +2937,18 @@ int main(void)
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "trial"
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
+    # Exercise the actual DBI comparisons, address writes and reverse unwind.
+    stage = [next(line for line in source.splitlines() if line.startswith("#define " + name + "\t"))
+             for name in ("SHIBA_APP_LTSSM_ENABLE", "SHIBA_ATU_LAST_CTRL")]
+    start = source.index("struct shiba_route {")
+    stage += [source[start:source.index("};", start) + 2],
+              source[source.index("static bool shiba_bridge_matches"):source.index("static void shiba_windows_report")],
+              source[source.index("static const u32 shiba_cfg_idle"):source.index("static const u32 shiba_cfg_live")],
+              source[source.index("static int shiba_atu_guard"):source.index("static int shiba_cfg_guard")]]
+    (Path(tmp) / "atu-stage.h").write_text("\n".join(stage))
+    atu_model = Path(__file__).parent / "wlan-reference/atu-stage-model.c"
+    subprocess.run([*cc, "-I", tmp, atu_model, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
     fixture = model.replace("PROGRAM_OFFSETS", program) + elbi_read
     driver = trial.replace('#include "shiba-wlan-pma.h"', pma)
     call = "sample = shiba_timing_cycle(regs, trace);"
@@ -3585,6 +3599,15 @@ cal_port[-1] = "DBI cal lanes 0710=00010000 080c=00000000"
 port_pairs = []
 timing_reports = []
 bridge_reports = []
+stage_reports = []
+idle_bridge = [
+    "DBI idle bridge 0004=00100000 0008=00000001 000c=00010000 0010=00000004 0014=00000000 samples=2",
+    "DBI idle windows 0018=00000000 001c=00000000 0020=00000000 0024=00010001 0028=00000000 002c=00000000",
+    "DBI idle control 0030=00000000 0038=00000000 003c=000001ff",
+    "DBI idle outbound 300004=00000000 300204=00000000 300404=00000000",
+]
+safe_bridge = idle_bridge + [line.replace("DBI idle ", "DBI cal ") for line in idle_bridge]
+stage_marker = "DBI ATU1 base=60000000 limit=605fffff target=60000000 enable=0 pairs=3 restored=1"
 bridge_words = [
     "DBI idle bridge 0004=10000004 0008=10000008 000c=00010000 0010=10000010 0014=10000014 samples=2",
     "DBI idle windows 0018=10000018 001c=1000001c 0020=10000020 0024=10000024 0028=10000028 002c=1000002c",
@@ -3605,7 +3628,12 @@ for tail in (locks[1:], cal_cleanup[1:]):
     fixed_pair = [isolated, baseline, *fixed_idle, *fixed_cal]
     bridge = [*fixed_pair, *bridge_words, *tail]
     bridge_reports.append(bridge)
-    valid += (bridge,)
+    stage = [*fixed_pair, *safe_bridge, stage_marker, *tail]
+    stage_reports.append(stage)
+    valid += (bridge, stage)
+    invalid += ([*fixed_pair, *bridge_words, stage_marker, *tail],)
+    for field in ("base=6", "limit=6", "target=6", "enable=0", "pairs=3", "restored=1", "300204=0", "0004=0"):
+        invalid += ([line.replace(field, field[:-1] + "8") for line in stage],)
     invalid += ([*fixed_pair, *bridge_words[4:], *bridge_words[:4], *tail],
                 [*fixed_pair, *bridge_words, *bridge_words, *tail])
     for i, line in enumerate(bridge_words, len(fixed_pair)):
@@ -3665,7 +3693,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
-                    "link-state": state_reports, "bridge": bridge_reports, "route": route_reports,
+                    "link-state": state_reports, "bridge": bridge_reports, "atu-stage": stage_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     **train_reports}

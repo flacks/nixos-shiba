@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and nineteen write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 47 controls
+and config checker take `--wlan-release-test`. All 48 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3063,9 +3063,10 @@ state machine once per temporary boot. Only the sizing test writes
 to the endpoint.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
-[timing test](#root-port-timing-under-reset) and
-[bridge comparison](#bridge-configuration-under-reset) hold PERST low
-and leave Wi-Fi off.
+[timing test](#root-port-timing-under-reset),
+[bridge comparison](#bridge-configuration-under-reset) and
+[disabled region test](#staging-a-disabled-memory-region) hold PERST
+low and leave Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -4641,12 +4642,8 @@ targets in both directions. It also writes zero to the region 0
 limit before deriving alignment from its readback. This test
 skipped those writes. The [outbound setup helper][window-enable]
 programs base, inclusive limit and target before enabling a region.
-For the [6 MiB layout](#pixel-8-bar-sizing-result), a separate
-disabled-region check could use `60000000` for both low base and
-target and `605fffff` for the low limit. It would have to restore
-`00000000`, `00000000` and `00000fff` respectively. Accepting those
-values with the region disabled would only establish register
-readback and restoration. Forwarding needs its own test.
+The [disabled region test](#staging-a-disabled-memory-region)
+uses the same order for the three low address words.
 
 PERST was high in 8 of 182 independent samples. All 100 stop
 samples and six rollback pairs showed D0 and Pre-Detect.Quiet.
@@ -4661,6 +4658,66 @@ volume header and 36 boot ranges were unchanged.
 [window-types]: https://git.4ray.co/jean/linux-shiba/src/commit/3a8ed5d5559a17c7c7a9e019dd98860df0513781/include/uapi/linux/pci_regs.h#L148
 [window-detect]: https://git.4ray.co/jean/linux-shiba/src/commit/3a8ed5d5559a17c7c7a9e019dd98860df0513781/drivers/pci/controller/dwc/pcie-designware.c#L934
 [window-enable]: https://git.4ray.co/jean/linux-shiba/src/commit/3a8ed5d5559a17c7c7a9e019dd98860df0513781/drivers/pci/controller/dwc/pcie-designware.c#L533
+
+### Staging a disabled memory region
+
+Use a fresh release-test USB boot and the [bridge comparison](#bridge-configuration-under-reset)
+preflight. Check the live device tree first. The 6 MiB
+[BAR layout](#pixel-8-bar-sizing-result) must fit within the identity
+range `60000000`–`60feffff` and stay clear of the configuration aperture.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-atu-stage'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect atu-stage < tools/shiba-wlan-pcie.sh
+```
+
+The controller runs the bridge comparison under reset and checks the
+clock, pins, PMU and link training control. With Wi-Fi off, it checks
+the bridge memory registers and all seven words of each of the three
+outbound regions against the idle readings twice. The only writes to
+the address translation unit (ATU) are to region 1.
+
+| DBI offset | Field | Idle | Staged |
+| --- | --- | --- | --- |
+| `300208` | Low base | `00000000` | `60000000` |
+| `300210` | Inclusive limit | `00000fff` | `605fffff` |
+| `300214` | Low target | `00000000` | `60000000` |
+
+The driver checks the full register set after each forward write,
+repeats the complete staged check, then restores target, limit and
+base in that order. It verifies each restoration immediately and the
+complete idle state twice. The enable bits, both upper address words
+and the bridge command remain clear. No endpoint space is mapped.
+
+Cleanup includes the last attempted write. It accepts an idle word
+and restores only a known staged value while the guards still pass.
+A failed undo gets one guarded retry and still fails the trial.
+Treat an unconfirmed restoration as a reason to restart immediately.
+The host model injects failures at 358 reads and 19 guard calls,
+drops each of the six writes and checks that cleanup stops if a
+region becomes enabled or a different target appears.
+
+### Pixel 8 disabled region result
+
+The root port accepted the full 6 MiB range on a temporary USB boot.
+The driver verified three pairs of readings, covering the initial
+state, the staged addresses and the restored state.
+
+```text
+DBI ATU1 base=60000000 limit=605fffff target=60000000 enable=0 pairs=3 restored=1
+```
+
+The other 22 records matched the [bridge comparison](#pixel-8-bridge-result)
+exactly. Serial and the kernel log agreed on all 23 records. PERST
+stayed low in 182 independent samples, including 17 as a driven
+output. WL_REG_ON remained an input reading low. Eight checks after
+the test matched the original clocks, reset and link controls. PHY
+isolation returned to `000000c0` without a retained PMU request.
+
+This verifies address register readback and rollback. The link stayed
+down, so the result leaves enable, disable and memory forwarding
+untested.
 
 ### Boundary before enumeration
 
@@ -4706,10 +4763,11 @@ a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Keep decoding and bus mastering off. Test the low base, limit
-   and target of disabled region 1 under reset. Verify restoration
-   against the [six samples](#pixel-8-memory-window-result) before
-   considering an enabled memory route.
+2. With Wi-Fi off and PERST low, test whether the controller accepts
+   enable and disable for the [staged region](#pixel-8-disabled-region-result).
+   Keep link training, bridge decoding and bus mastering off. Verify
+   disable before restoring any address word. Leave memory accesses
+   for a separate test.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.

@@ -65,8 +65,11 @@ The [sizing test](docs/wlan-pcie.md#pixel-8-bar-sizing-result) measured
 six BAR words. The three resources fit in 6 MiB with bridge padding.
 [Six controller samples](docs/wlan-pcie.md#pixel-8-memory-window-result)
 showed both outbound memory regions disabled from reset through link-up.
-Programming a memory route, PCI enumeration, interrupts and Wi-Fi
-networking still need testing.
+With the Wi-Fi chip in reset, the controller accepted the
+[6 MiB range](docs/wlan-pcie.md#pixel-8-disabled-region-result) and
+restored the original addresses while translation stayed disabled.
+Memory forwarding, PCI enumeration, interrupts and Wi-Fi networking
+still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

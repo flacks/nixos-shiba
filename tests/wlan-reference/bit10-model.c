@@ -560,6 +560,7 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_CAPS, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_BARS, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_WINDOWS, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_ATU_STAGE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_QCH, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PENDING, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LINKDOWN, 1) == -EALREADY);
