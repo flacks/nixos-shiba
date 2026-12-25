@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-one write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 48 controls
+and config checker take `--wlan-release-test`. All 49 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3064,9 +3064,10 @@ to the endpoint.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
-[bridge comparison](#bridge-configuration-under-reset) and
-[disabled region test](#staging-a-disabled-memory-region) hold PERST
-low and leave Wi-Fi off.
+[bridge comparison](#bridge-configuration-under-reset),
+[disabled region test](#staging-a-disabled-memory-region) and
+[enable test](#enabling-region-1-under-reset) hold PERST low and
+leave Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
 return image and passphrase recovery image first. Check the paired
@@ -4715,8 +4716,63 @@ output. WL_REG_ON remained an input reading low. Eight checks after
 the test matched the original clocks, reset and link controls. PHY
 isolation returned to `000000c0` without a retained PMU request.
 
-This verifies address register readback and rollback. The link stayed
-down, so the result leaves enable, disable and memory forwarding
+This verifies address register readback and rollback with the region
+disabled. The next test also exercises the enable bit.
+
+### Enabling region 1 under reset
+
+Use a fresh release-test USB boot. Repeat the [preflight and range
+checks](#staging-a-disabled-memory-region). Choose only this action.
+It includes staging and consumes the same one-shot request.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-atu-toggle'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect atu-toggle < tools/shiba-wlan-pcie.sh
+```
+
+The [stock region 1 setup][zuma-mem-limit] writes the enable bit last.
+The USB test uses the full 6 MiB layout. After the staged checks
+it writes `80000000` once to DBI `300204` and polls for that exact
+value up to five times. A zero allows a short wait of 10–20 µs.
+Any other value fails immediately. Link training remains off.
+
+The test repeats the full register checks twice with the region
+enabled, then writes [zero to disable][window-disable] even if enable
+timed out. It verifies the control word immediately and checks the
+complete staged state twice with translation off before restoring
+addresses. A failed check during disable permits one guarded retry.
+Even a successful retry fails the trial. An unexpected control bit or
+a persistent failure stops address restoration. Restart the phone
+with the regular image if that happens.
+
+The host model checks all 525 reads, 28 guard calls and eight writes
+with one fault per run. Additional cases cover delayed enable,
+timeout, an enable bit stuck high, up to three stale zero readings
+and unexpected changes to the target or control word.
+
+[window-disable]: https://git.4ray.co/jean/linux-shiba/src/commit/81a46bdfbe2d2e745efc619742cbf39c4e3dc618/drivers/pci/controller/dwc/pcie-designware.c#L702
+
+### Pixel 8 region 1 enable result
+
+On a temporary USB boot the controller read back `80000000` in
+DBI `300204`, then `00000000`. The five pairs of checks covered
+the original registers, the staged range, the enabled range, the
+disabled range with addresses still in place and the restored state.
+
+```text
+DBI ATU1 base=60000000 limit=605fffff target=60000000 enable=0/1/0 pairs=5 restored=1
+```
+
+The other 22 records matched the [disabled test](#pixel-8-disabled-region-result).
+All 23 matched serial. PERST read low in 182 independent samples,
+including 17 as an output. WL_REG_ON stayed low. PHY isolation
+returned to `000000c0`, and all eight follow-up checks of clocks
+and controller state matched the baseline.
+
+Bridge decoding and bus mastering stayed off. The driver left the
+link down and never accessed the aperture. This establishes the
+controller's enable and disable sequence. Memory forwarding remains
 untested.
 
 ### Boundary before enumeration
@@ -4763,11 +4819,13 @@ a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. With Wi-Fi off and PERST low, test whether the controller accepts
-   enable and disable for the [staged region](#pixel-8-disabled-region-result).
-   Keep link training, bridge decoding and bus mastering off. Verify
-   disable before restoring any address word. Leave memory accesses
-   for a separate test.
+2. Check the Type 1 bridge memory window separately from the
+   [region 1 control](#pixel-8-region-1-enable-result). For
+   `60000000`–`605fffff`, [Linux packs][bridge-memory] the base and
+   limit as `60506000` at DBI `0020`. Test readback and restoration
+   to zero under PERST with Wi-Fi off, all outbound regions disabled
+   and the bridge command clear. Leave memory accesses for a
+   separate test.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.
@@ -4782,6 +4840,7 @@ a future host driver.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[bridge-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/81a46bdfbe2d2e745efc619742cbf39c4e3dc618/drivers/pci/setup-bus.c#L834
 [zuma-pre-detect]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#77
 [dw-pre-detect]: https://git.4ray.co/jean/linux-shiba/src/commit/6c8a777ea2d57383e0d18ba0b08d3ac9308cc76d/drivers/pci/controller/dwc/pcie-designware.h#L385
 [zuma-link-off]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#4040

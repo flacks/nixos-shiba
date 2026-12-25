@@ -149,6 +149,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-bars.patch
       ../patches/shiba-wlan-windows.patch
       ../patches/shiba-wlan-atu-stage.patch
+      ../patches/shiba-wlan-atu-toggle.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

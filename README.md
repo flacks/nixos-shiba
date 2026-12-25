@@ -66,8 +66,9 @@ six BAR words. The three resources fit in 6 MiB with bridge padding.
 [Six controller samples](docs/wlan-pcie.md#pixel-8-memory-window-result)
 showed both outbound memory regions disabled from reset through link-up.
 With the Wi-Fi chip in reset, the controller accepted the
-[6 MiB range](docs/wlan-pcie.md#pixel-8-disabled-region-result) and
-restored the original addresses while translation stayed disabled.
+[6 MiB range](docs/wlan-pcie.md#pixel-8-disabled-region-result).
+A second USB boot [enabled and disabled region 1](docs/wlan-pcie.md#pixel-8-region-1-enable-result)
+and verified that the original addresses were restored.
 Memory forwarding, PCI enumeration, interrupts and Wi-Fi networking
 still need testing.
 
