@@ -1,0 +1,212 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 1eb8aad5a52f649ec0eee572a41c7173ec64d5ae..4bbcfeb569adcf5ceb8bb426cc26dd4f528a56cc 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -122,13 +122,17 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  Q-channel selection. A link state action repeats that sequence
+ 	  and samples D-state and LTSSM across reset, setup and cleanup.
+ 	  It does not enable link training.
+-	  The train, route, ID and header tests request LTSSM once after
+-	  checking the bridge and disabled outbound controls. Assert
++	  The train, route, ID, header and inventory tests request LTSSM
++	  once after checking the bridge and outbound controls. Assert
+ 	  reset and verify a stop before restoring controller setup.
+ 	  The route action also checks local link speed, width and
+ 	  disabled region zero twice after a 100 ms wait. The ID action
+ 	  adds one configuration read at 01:00.0 and restores the bus
+-	  numbers and region zero. The header action checks the first\n\t  four configuration words twice with I/O, memory and bus\n\t  mastering off. No endpoint writes or DMA.
++	  numbers and region zero. The header action checks the first
++	  four configuration words twice with I/O, memory and bus
++	  mastering off. The inventory action also reads six BAR words,
++	  the subsystem IDs and the capability pointer twice. It never
++	  sizes BARs, follows a pointer or writes to the endpoint.
+ 	  A separate action samples the local
+ 	  root port capabilities and timing twice under reset with
+ 	  Wi-Fi off. A second root port action includes lane controls
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index fe3cfdbdb306ed6b53a29aaf56475598e5879309..c62153ee06c588a80fcb678966943f71510220c4 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -172,6 +172,7 @@ static const struct file_operations shiba_wlan_train_fops;
+ static const struct file_operations shiba_wlan_route_fops;
+ static const struct file_operations shiba_wlan_id_fops;
+ static const struct file_operations shiba_wlan_header_fops;
++static const struct file_operations shiba_wlan_inventory_fops;
+ #endif
+ #endif
+ 
+@@ -287,6 +288,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_id_fops);
+ 		debugfs_create_file("shiba-wlan-header", 0200, NULL, NULL,
+ 				    &shiba_wlan_header_fops);
++		debugfs_create_file("shiba-wlan-inventory", 0200, NULL, NULL,
++				    &shiba_wlan_inventory_fops);
+ #endif
+ #endif
+ 	}
+@@ -584,6 +587,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_ROUTE,
+ 	SHIBA_WLAN_ID,
+ 	SHIBA_WLAN_HEADER,
++	SHIBA_WLAN_INVENTORY,
+ 	SHIBA_WLAN_CAL_EQ,
+ 	SHIBA_WLAN_EQ_CYCLE,
+ 	SHIBA_WLAN_L2_HOLD,
+@@ -612,7 +616,8 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_PENDING || action == SHIBA_WLAN_QCH ||
+ 	       action == SHIBA_WLAN_MNAK || action == SHIBA_WLAN_LINK_STATE ||
+ 	       action == SHIBA_WLAN_TRAIN || action == SHIBA_WLAN_ROUTE ||
+-	       action == SHIBA_WLAN_ID || action == SHIBA_WLAN_HEADER;
++	       action == SHIBA_WLAN_ID || action == SHIBA_WLAN_HEADER ||
++	       action == SHIBA_WLAN_INVENTORY;
+ }
+ 
+ /* Measured with a bit-0-only RMW on Shiba. Never write bits 7:6. */
+@@ -671,6 +676,7 @@ struct shiba_phy_io {
+ 	bool train_test;
+ 	bool route_test;
+ 	bool header_test;
++	bool inventory_test;
+ 	bool train_stopped;
+ 	u32 stopped_state;
+ 	int state_error;
+@@ -733,7 +739,7 @@ struct shiba_route {
+ 
+ struct shiba_train_trace {
+ 	struct shiba_route route;
+-	u32 header[4];
++	u32 header[12];
+ 	bool started;
+ 	u32 polls;
+ 	u32 last;
+@@ -2258,22 +2264,49 @@ static bool shiba_header_valid(u32 offset, u32 word)
+ 	}
+ }
+ 
+-/* Stop before BAR0. Do not size BARs, walk capabilities or write the endpoint. */
++/* Require the previously observed reset header before reading any BAR. */
++static bool shiba_inventory_valid(u32 offset, u32 word)
++{
++	switch (offset) {
++	case PCI_COMMAND:
++		return word == (PCI_STATUS_CAP_LIST << 16);
++	case PCI_CLASS_REVISION:
++		return word == 0x02800003;
++	case PCI_CACHE_LINE_SIZE:
++		return !word;
++	case PCI_BASE_ADDRESS_0 ... PCI_BASE_ADDRESS_5:
++	case PCI_SUBSYSTEM_VENDOR_ID:
++		/* Raw values only. The caller already rejects all ones. */
++		return true;
++	case PCI_CAPABILITY_LIST:
++		return word >= PCI_STD_HEADER_SIZEOF && word <= 0xfc && !(word & 3);
++	default:
++		return shiba_header_valid(offset, word);
++	}
++}
++
++/* Do not size BARs, walk capabilities or write the endpoint. */
+ static int shiba_cfg_read(struct shiba_phy_io *regs, struct shiba_train_trace *t)
+ {
+ 	static const u32 offsets[] = {
+ 		PCI_VENDOR_ID, PCI_COMMAND, PCI_CLASS_REVISION, PCI_CACHE_LINE_SIZE,
++		PCI_BASE_ADDRESS_0, PCI_BASE_ADDRESS_1, PCI_BASE_ADDRESS_2,
++		PCI_BASE_ADDRESS_3, PCI_BASE_ADDRESS_4, PCI_BASE_ADDRESS_5,
++		PCI_SUBSYSTEM_VENDOR_ID, PCI_CAPABILITY_LIST,
+ 	};
++	unsigned int count = regs->inventory_test ? ARRAY_SIZE(offsets) : 4;
+ 	unsigned int i, pass;
+ 	int ret;
+ 
++	static_assert(ARRAY_SIZE(offsets) == ARRAY_SIZE(t->header));
+ 	/* The check after one read also guards the next read. */
+ 	ret = shiba_cfg_check(regs, true, true);
+ 	if (ret)
+ 		return ret;
+ 	for (pass = 0; pass < 2; pass++) {
+-		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
++		for (i = 0; i < count; i++) {
+ 			u32 word = readl(regs->cfg + offsets[i]);
++			bool valid;
+ 
+ 			ret = shiba_cfg_check(regs, true, true);
+ 			if (ret)
+@@ -2289,7 +2322,9 @@ static int shiba_cfg_read(struct shiba_phy_io *regs, struct shiba_train_trace *t
+ 			}
+ 			if (pass && t->header[i] != word)
+ 				return -EAGAIN;
+-			if (!shiba_header_valid(offsets[i], word)) {
++			valid = regs->inventory_test ? shiba_inventory_valid(offsets[i], word) :
++						       shiba_header_valid(offsets[i], word);
++			if (!valid) {
+ 				pr_err("CFG0 unexpected offset=%02x word=%08x\n", offsets[i], word);
+ 				return -EBUSY;
+ 			}
+@@ -2301,11 +2336,16 @@ static int shiba_cfg_read(struct shiba_phy_io *regs, struct shiba_train_trace *t
+ 
+ static void shiba_cfg_report(const struct shiba_phy_io *regs, const u32 *header)
+ {
+-	if (regs->header_test)
+-		pr_info("CFG0 01:00.0 id=%08x cmdstat=%08x classrev=%08x misc=%08x passes=2 reads=8 restored=1\n",
+-			header[0], header[1], header[2], header[3]);
+-	else
++	if (!regs->header_test) {
+ 		pr_info("CFG0 01:00.0 id=%08x reads=1 restored=1\n", header[0]);
++		return;
++	}
++	pr_info("CFG0 01:00.0 id=%08x cmdstat=%08x classrev=%08x misc=%08x passes=2 reads=%u restored=1\n",
++		header[0], header[1], header[2], header[3], regs->inventory_test ? 24U : 8U);
++	if (regs->inventory_test)
++		pr_info("CFG0 bars=%08x/%08x/%08x/%08x/%08x/%08x subsys=%08x cap=%08x\n",
++			header[4], header[5], header[6], header[7],
++			header[8], header[9], header[10], header[11]);
+ }
+ 
+ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace *t)
+@@ -3274,7 +3314,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			if (!shiba_cell(port->of_node, "perst-delay-us", 15000))
+ 				return -ENODEV;
+ 			regs.release_test = true;
+-			regs.header_test = request == SHIBA_WLAN_HEADER;
++			regs.inventory_test = request == SHIBA_WLAN_INVENTORY;
++			regs.header_test = request == SHIBA_WLAN_HEADER || regs.inventory_test;
+ 			regs.route_test = request == SHIBA_WLAN_ROUTE ||
+ 					  request == SHIBA_WLAN_ID || regs.header_test;
+ 			regs.train_test = request == SHIBA_WLAN_TRAIN || regs.route_test;
+@@ -3425,6 +3466,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 	if (cfg) {
+ 		size_t size = regs.header_test ? 4 * sizeof(u32) : sizeof(u32);
+ 
++		if (regs.inventory_test)
++			size = PCI_CAPABILITY_LIST + sizeof(u32);
+ 		regs.cfg = pci_remap_cfgspace(cfg->start, size);
+ 		if (!regs.cfg)
+ 			goto unmap_cap;
+@@ -3613,6 +3656,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_ROUTE:
+ 	case SHIBA_WLAN_ID:
+ 	case SHIBA_WLAN_HEADER:
++	case SHIBA_WLAN_INVENTORY:
+ 		return action;
+ #endif
+ 	default:
+@@ -3695,6 +3739,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_ROUTE ? "route " :
+ 			action == SHIBA_WLAN_ID ? "id " :
+ 			action == SHIBA_WLAN_HEADER ? "header " :
++			action == SHIBA_WLAN_INVENTORY ? "inventory " :
+ 			action == SHIBA_WLAN_QCH ? "qch " :
+ 			action == SHIBA_WLAN_PENDING ? "pending " :
+ 			action == SHIBA_WLAN_LINKDOWN ? "linkdown " :
+@@ -4174,5 +4219,11 @@ static int shiba_wlan_header_set(void *unused, u64 value)
+ 	return shiba_wlan_trigger(SHIBA_WLAN_HEADER, value);
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_header_fops, NULL, shiba_wlan_header_set, "%llu\n");
++
++static int shiba_wlan_inventory_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_INVENTORY, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_inventory_fops, NULL, shiba_wlan_inventory_set, "%llu\n");
+ #endif
+ #endif

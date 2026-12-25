@@ -6,7 +6,8 @@ driver reported chip `0x4398`, revision 3. Use the PCI identity to test
 enumeration. Linux may assign a different domain or bus number.
 The [NixOS ID test](#pixel-8-endpoint-id-result) matched the PCI
 identity in one read. The [header test](#pixel-8-endpoint-header-result)
-also confirmed the class and recorded the PCI revision.
+confirmed the class and recorded the PCI revision. The
+[inventory](#pixel-8-inventory-result) found subsystem `14e4:4398`.
 
 ## Channel 1 on the inherited device tree
 
@@ -3036,9 +3037,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and fifteen write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and sixteen write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 43 controls
+and config checker take `--wlan-release-test`. All 44 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3051,9 +3052,9 @@ The [link state test](#link-state-across-reset) samples two
 status fields alongside those five words.
 The [training test](#first-training-attempt),
 [route test](#local-link-and-configuration-window),
-[ID test](#one-endpoint-id-read) and [header test](#endpoint-header-check)
-each enable the link state machine
-once per temporary boot.
+[ID test](#one-endpoint-id-read), [header test](#endpoint-header-check)
+and [inventory test](#type-0-inventory) each enable the link state
+machine once per temporary boot.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset) and
@@ -4278,6 +4279,82 @@ high in 8 of 182 samples. UART matched all 27 kernel records.
 Eight checks of controller setup and clocks matched the isolated
 baseline. UFS stayed active and a 1 MiB USB transfer passed.
 
+### Type 0 inventory
+
+Use the [release preflight](#one-endpoint-reset-release) and the
+[temporary CFG0 route](#one-endpoint-id-read) on a fresh USB boot.
+The driver reads 12 aligned words twice at `01:00.0`. Each pass
+must reproduce the [observed header](#pixel-8-endpoint-header-result)
+before the first BAR read. This includes a zero command register
+and the capability list flag in the status register.
+
+| Offsets | Fields |
+| --- | --- |
+| `00`, `04`, `08`, `0c` | ID, command and status, class and revision, header type |
+| `10`, `14`, `18`, `1c`, `20`, `24` | BAR0 through BAR5, including any upper words |
+| `2c` | Subsystem vendor and device IDs |
+| `34` | Capability list pointer |
+
+The driver skips the CIS pointer and expansion ROM. It requires an
+aligned capability pointer between `40` and `fc`, with the upper
+three bytes zero. It never follows the pointer. An all-ones reply,
+changed word or failed route check stops further endpoint access.
+The driver publishes the values only after restoring the route and
+verifying shutdown.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-inventory'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect inventory < tools/shiba-wlan-pcie.sh
+```
+
+Restart into the regular USB image to clear the retained PMU bit.
+The host model covers 1,108 simulated boots, including a failure at
+each of 961 local reads, 66 power checks, 12 controller writes and
+24 endpoint reads. It checks the order of the accesses, each possible
+second-pass mismatch and the number of reads before each refusal.
+
+### Pixel 8 inventory result
+
+The Pixel reached L0 on poll two. The link still reported Gen1 ×1
+after 100 ms. Both passes returned identical data, including the
+same four header words as the previous boot.
+
+```text
+CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 misc=00000000 passes=2 reads=24 restored=1
+CFG0 bars=00000004/00000000/00000004/00000000/0000000c/00000000 subsys=439814e4 cap=00000048
+```
+
+| Offsets | Interpretation |
+| --- | --- |
+| `10` and `14` | BAR0, 64-bit memory, non-prefetchable, base zero |
+| `18` and `1c` | BAR2, 64-bit memory, non-prefetchable, base zero |
+| `20` and `24` | BAR4, 64-bit memory, prefetchable, base zero |
+| `2c` | Broadcom subsystem vendor `14e4`, subsystem device `4398` |
+| `34` | First conventional capability at `48`, contents untested |
+
+Each [64-bit memory BAR][bar-fields] consumes two words. The
+set bits are type and prefetch flags. All three address fields
+were zero and the test did not determine any sizes. The subsystem
+device value agrees with the chip number from the Android driver.
+The PCI device ID remains `4444`.
+
+The current [brcmfmac resource setup][brcmf-resources] maps PCI
+resource 0 for registers and resource 2 for device memory. Its
+local variable `bar1_addr` refers to resource 2. It also enables
+bus mastering. This trial did none of those operations. The role
+of BAR4 on the BCM4398 remains open.
+
+The controller restored the bus numbers and outbound region before
+asserting PERST. All 100 stop samples and six rollback pairs showed
+D0 and Pre-Detect.Quiet. PERST was high in 8 of 182 pin samples.
+UART matched the 28 records. Eight sets of clock and controller
+checks matched the isolated baseline. UFS stayed active and the
+1 MiB USB transfer passed.
+
+[bar-fields]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/include/uapi/linux/pci_regs.h#L96
+[brcmf-resources]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c#L1787
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -4322,8 +4399,12 @@ bits, but cannot establish the required window sizes.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Read the initial Type 0 BARs, subsystem ID and capability list
-   pointer at fixed offsets. Keep decoding and bus mastering off.
+2. Check the conventional capability headers starting at `48` for
+   power management, interrupt and PCIe support. Limit the number
+   of reads and reject unaligned, repeated or out-of-range offsets.
+   Keep decoding and bus mastering off. Check the sizes and alignment
+   of all three BARs against the `0xff0000`-byte host window before
+   choosing a resource layout.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify interrupt routing and HSI2 DMA constraints
    independently.

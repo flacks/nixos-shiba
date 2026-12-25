@@ -50,6 +50,7 @@ assert 'debugfs_create_file("shiba-wlan-train", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-route", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-id", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
 pma = (kernel / "drivers/soc/samsung/shiba-wlan-pma.h").read_text()
@@ -106,7 +107,7 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[24][192];
+static char info[25][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
@@ -138,7 +139,7 @@ static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
 static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
-static u32 cfg_word[4];
+static u32 cfg_word[14];
 static unsigned cfg_resource_fault;
 static u32 bridge_page[0xb48 / 4], outbound_page[0x408 / 4];
 static enum { B_OK, B_IO, B_DRIFT, B_TYPE } bridge_fault;
@@ -591,7 +592,9 @@ static void *ioremap(unsigned base, unsigned len)
 static void *pci_remap_cfgspace(unsigned base, unsigned len)
 {
     assert(id_mapping && base == 0x60ffe000 && claims == 7 && mapped == 7 && !sets);
-#ifdef HOST_HEADER
+#ifdef HOST_INVENTORY
+    assert(len == 0x38);
+#elif defined(HOST_HEADER)
     assert(len == 16);
 #else
     assert(len == 4);
@@ -2968,6 +2971,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3330,6 +3336,24 @@ for found in id_reports:
         invalid += ([*header[:6], fields.replace(old, new), *header[7:]],)
     invalid += ([*found[:7], *header[7:]], [*header[:6], fields, *header[6:]],
                 [*header[:-2], found[-2], perst], [*header[:4], route_reports[0][4], *header[5:]])
+inventory_reports = []
+for header in header_reports:
+    fields = header[6].replace("02800001", "02800003").replace("reads=8", "reads=24")
+    bars = ("CFG0 bars=12340004/00000001/5678000c/00000002/90000000/00000000 "
+            "subsys=aabb14e4 cap=00000040")
+    inventory = [*header[:6], fields, bars, *header[7:-2], header[-2].replace(" header ", " inventory "), perst]
+    inventory_reports.append(inventory)
+    valid += (inventory, [*inventory[:7], bars.replace("cap=00000040", "cap=000000fc"), *inventory[8:]])
+    for old, new in (("00100000", "00000000"), ("02800003", "02800004"), ("reads=24", "reads=23"),
+                     ("restored=1", "restored=0"), ("misc=00000000", "misc=00000001")):
+        invalid += ([*inventory[:6], fields.replace(old, new), *inventory[7:]],)
+    for old, new in (("12340004", "ffffffff"), ("aabb14e4", "ffffffff"), ("00000002/", ""),
+                     ("cap=00000040", "cap=00000000"), ("cap=00000040", "cap=0000003c"),
+                     ("cap=00000040", "cap=00000042"), ("cap=00000040", "cap=00000140")):
+        invalid += ([*inventory[:7], bars.replace(old, new), *inventory[8:]],)
+    invalid += ([*inventory[:6], *inventory[7:]], [*inventory[:7], *inventory[8:]],
+                [*inventory[:6], bars, fields, *inventory[8:]], [*inventory[:7], bars, *inventory[7:]],
+                [*inventory[:-2], *header[-2:]], [*header[:-2], *inventory[-2:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3553,7 +3577,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
                     "link-state": state_reports, "bridge": bridge_reports, "route": route_reports, "id": id_reports,
-                    "header": header_reports, **train_reports}
+                    "header": header_reports, "inventory": inventory_reports, **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:
         for expected in expected_reports:

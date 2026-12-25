@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model the measured root port and a single 4 KiB CFG0 window. */
-#ifdef HOST_HEADER
+#ifdef HOST_INVENTORY
+#define CFG_READS 24U
+#elif defined(HOST_HEADER)
 #define CFG_READS 8U
 #else
 #define CFG_READS 1U
@@ -13,6 +15,9 @@ enum id_case {
     ID_EMPTY,
 #ifdef HOST_HEADER
     HEADER_READ_ERROR, HEADER_BAD_FIELD, HEADER_DRIFT,
+#endif
+#ifdef HOST_INVENTORY
+    INVENTORY_BAD_FIELD,
 #endif
     ID_END
 };
@@ -30,9 +35,12 @@ static unsigned id_cases(void)
     case ID_DROP: return 12;
     case ID_EMPTY: return 4;
 #ifdef HOST_HEADER
-    case HEADER_READ_ERROR: return 8;
+    case HEADER_READ_ERROR: return CFG_READS;
     case HEADER_BAD_FIELD: return 7;
-    case HEADER_DRIFT: return 4;
+    case HEADER_DRIFT: return CFG_READS / 2;
+#endif
+#ifdef HOST_INVENTORY
+    case INVENTORY_BAD_FIELD: return 9;
 #endif
     default: return 1;
     }
@@ -44,14 +52,30 @@ static u32 id_read(void *p)
     for (unsigned i = 0; i < ARRAY_SIZE(cfg_word); i++) {
         if (p != cfg_word + i) continue;
         static const u32 unavailable[] = {~0U, 0, 0xffff0001, 0x1234ffff};
-        static const u32 header[] = {0x444414e4, 0x00100000, 0x02800001, 0};
         assert(id_writes == 6 && !id_undos && id_transactions < CFG_READS);
+#ifdef HOST_INVENTORY
+        /* Skip the CIS pointer and expansion ROM. Use distinct synthetic BARs. */
+        static const unsigned order[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13};
+        static const u32 header[] = {0x444414e4, 0x00100000, 0x02800003, 0,
+                                    0x12340004, 1, 0x5678000c, 2, 0x90000000, 0,
+                                    [11] = 0xaabb14e4, [13] = 0x40};
+        assert(i == order[id_transactions % ARRAY_SIZE(order)]);
+#else
+        static const u32 header[] = {0x444414e4, 0x00100000, 0x02800001, 0};
         assert(i == id_transactions % 4);
+#endif
         assert(id_reads == 150 + 32 * id_transactions);
         assert(id_guards == 10 + 2 * id_transactions);
         id_transactions++;
         assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
         if (id_case == ID_EMPTY) return unavailable[position-1];
+#ifdef HOST_INVENTORY
+        if (id_case == INVENTORY_BAD_FIELD) {
+            static const unsigned field[] = {1, 1, 2, 3, 13, 13, 13, 13, 13};
+            static const u32 bad[] = {0, 0x100008, 0x02800001, 1, 0, 0x3c, 0x42, 0xff, 0x140};
+            if (i == field[position-1]) return bad[position-1];
+        }
+#endif
 #ifdef HOST_HEADER
         if (id_case == HEADER_READ_ERROR && id_transactions == position) return ~0U;
         if (id_case == HEADER_BAD_FIELD) {
@@ -59,7 +83,7 @@ static u32 id_read(void *p)
             static const u32 bad[] = {0x444514e4, 1, 2, 4, 0x02000001, 0x10000, 0x800000};
             if (i == field[position-1]) return bad[position-1];
         }
-        if (id_case == HEADER_DRIFT && id_transactions == 4 + position)
+        if (id_case == HEADER_DRIFT && id_transactions == CFG_READS / 2 + position)
             return header[i] ^ (i == 1 ? 0x10000U : 1U);
 #endif
         return header[i];
@@ -130,7 +154,13 @@ static void id_result(int ret, bool uncertain)
             static const unsigned first_bad[] = {1, 2, 2, 2, 3, 4, 4};
             expected = first_bad[position-1];
         }
-        if (id_case == HEADER_DRIFT) expected = 4 + position;
+        if (id_case == HEADER_DRIFT) expected = CFG_READS / 2 + position;
+#endif
+#ifdef HOST_INVENTORY
+        if (id_case == INVENTORY_BAD_FIELD) {
+            static const unsigned first_bad[] = {2, 2, 3, 4, 12, 12, 12, 12, 12};
+            expected = first_bad[position-1];
+        }
 #endif
         assert(!uncertain && id_reads == 225 + 32 * (expected-1));
         assert(id_guards == 20 + 2 * (expected-1) && id_transactions == expected);

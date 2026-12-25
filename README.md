@@ -55,11 +55,12 @@ after unlocking the reviewed GrapheneOS build for USB debugging.
 Review the [slot status and update notes](docs/handheld.md#slot-ownership)
 before changing images.
 
-NixOS [read the Wi-Fi PCI header twice](docs/wlan-pcie.md#pixel-8-endpoint-header-result)
-at `01:00.0`. The Broadcom ID `14e4:4444` and network class `028000`
-match GrapheneOS. The temporary test negotiated Gen1 ×1 and restored
-the bus numbers and outbound window without writing to the endpoint.
-PCI enumeration, driver binding and Wi-Fi networking are still pending.
+NixOS [read the Wi-Fi PCI configuration](docs/wlan-pcie.md#pixel-8-inventory-result)
+at `01:00.0`. The Broadcom device `14e4:4444` reports subsystem
+`14e4:4398` and three 64-bit memory BARs. The temporary test negotiated
+Gen1 ×1 and restored the bus numbers and outbound window without writing
+to the endpoint. BAR sizing, PCI enumeration, driver binding and Wi-Fi
+networking are still pending.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

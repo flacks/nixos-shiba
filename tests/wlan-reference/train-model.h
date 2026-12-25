@@ -265,14 +265,22 @@ static void train_cleanup(int ret)
         assert(ret < 0 && !successes && errors && !reports);
         return;
     }
-    assert(!ret && successes == 1 && !errors && reports == 24);
-#ifdef HOST_HEADER
+    assert(!ret && successes == 1 && !errors);
+#ifdef HOST_INVENTORY
+    assert(reports == 25);
+    assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "
+                            "misc=00000000 passes=2 reads=24 restored=1\n"));
+    assert(!strcmp(info[6], "CFG0 bars=12340004/00000001/5678000c/00000002/90000000/00000000 "
+                            "subsys=aabb14e4 cap=00000040\n"));
+#elif defined(HOST_HEADER)
+    assert(reports == 24);
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800001 "
                             "misc=00000000 passes=2 reads=8 restored=1\n"));
 #else
+    assert(reports == 24);
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 reads=1 restored=1\n"));
 #endif
-    assert(strstr(info[23], "isolation=000004c0"));
+    assert(strstr(info[reports-1], "isolation=000004c0"));
 #elif defined(HOST_ROUTE)
     if (route_case >= ROUTE_BAD_READ) {
         assert(ret < 0 && !successes && errors && !reports);
