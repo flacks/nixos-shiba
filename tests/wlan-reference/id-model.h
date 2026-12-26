@@ -123,6 +123,8 @@ enum id_case {
     SELECTOR_ERROR, SELECTOR_DRIFT, SELECTOR_COMMAND, SELECTOR_POINTER,
 #ifdef HOST_ROM
     ROM_BAD_LOW, ROM_BAD_PIN,
+#elif defined(HOST_EXTCFG)
+    EXTCFG_ID, EXTCFG_MIRROR,
 #endif
 #endif
 #ifdef HOST_PAGE
@@ -178,6 +180,9 @@ static u32 selector_read(unsigned i)
 #ifdef HOST_ROM
     static const unsigned offsets[] = {4, 0x30, 0x3c, 4, 0x30, 0x3c, 4};
     static const u32 values[] = {0x00100000, 0x12345000, 0x005a04fe};
+#elif defined(HOST_EXTCFG)
+    static const unsigned offsets[] = {4, 0, 0x100, 4, 0, 0x100, 4};
+    static const u32 values[] = {0x00100000, 0x444414e4, 0x18010001};
 #else
     static const unsigned offsets[] = {4, 0x80, 0x88, 4, 0x80, 0x88, 4};
 #ifdef HOST_PAGE
@@ -196,6 +201,9 @@ static u32 selector_read(unsigned i)
 #ifdef HOST_ROM
     if (id_case == ROM_BAD_LOW && n == 1) return values[1] | (1U << (position - 1));
     if (id_case == ROM_BAD_PIN && n == 2) return position == 1 ? 0x500 : 0xff00;
+#elif defined(HOST_EXTCFG)
+    if (id_case == EXTCFG_ID && n == 1 + 3 * (position - 1)) return 0;
+    if (id_case == EXTCFG_MIRROR && n == 2 + 3 * (position - 1)) return values[1];
 #endif
     if (id_case == SELECTOR_DRIFT && position + 3 == n) return values[n % 3] ^ 0x1000;
     if (id_case == SELECTOR_COMMAND && (position - 1) / 3 * 3 == n)
@@ -308,6 +316,8 @@ static unsigned id_cases(void)
 #ifdef HOST_ROM
     case ROM_BAD_LOW: return 11;
     case ROM_BAD_PIN: return 2;
+#elif defined(HOST_EXTCFG)
+    case EXTCFG_ID: case EXTCFG_MIRROR: return 2;
 #endif
 #ifdef HOST_PAGE
     case PAGE_RESET: case PAGE_DROP: return 2;
@@ -622,6 +632,9 @@ static void id_result(int ret, bool uncertain)
 #ifdef HOST_ROM
         if (id_case == ROM_BAD_LOW) extra = 2;
         if (id_case == ROM_BAD_PIN) extra = 3;
+#elif defined(HOST_EXTCFG)
+        if (id_case == EXTCFG_ID) extra = 2 + 3 * (position - 1);
+        if (id_case == EXTCFG_MIRROR) extra = 3 + 3 * (position - 1);
 #endif
         if (id_case == SELECTOR_DRIFT) extra = position + 4;
         if (id_case == SELECTOR_COMMAND) extra = (position - 1) / 3 * 3 + 1;

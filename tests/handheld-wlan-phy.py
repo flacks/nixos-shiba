@@ -53,6 +53,7 @@ assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rom", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
@@ -166,7 +167,11 @@ static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
 static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
+#ifdef HOST_EXTCFG
+static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4 + 1];
+#else
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4];
+#endif
 static unsigned cfg_resource_fault;
 #ifdef HOST_CHIPID
 #ifdef HOST_OOBR_CORES
@@ -665,7 +670,9 @@ static void *ioremap(unsigned base, unsigned len)
 static void *pci_remap_cfgspace(unsigned base, unsigned len)
 {
     assert(id_mapping && base == 0x60ffe000 && claims == 7 && mapped == 7 && !sets);
-#ifdef HOST_CAPS
+#ifdef HOST_EXTCFG
+    assert(len == 0x104);
+#elif defined(HOST_CAPS)
     assert(len == 256);
 #elif defined(HOST_INVENTORY)
     assert(len == 0x38);
@@ -3080,6 +3087,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_ROM", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_EXTCFG", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3591,6 +3601,25 @@ for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
     assert bad != rom_report
     invalid += (bad,)
 invalid += ([*rom_report[:12], rom_word, *rom_report[12:]],)
+extcfg_word = "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0"
+extcfg_report = [*bar_report[:12], extcfg_word, *bar_report[13:-2],
+                 bar_report[-2].replace(" bars ", " extcfg "), perst]
+extcfg_zero = extcfg_report.copy()
+extcfg_zero[12] = extcfg_word.replace("18010001", "00000000")
+valid += (extcfg_report, extcfg_zero)
+for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
+                        (12, "00=4444", "04=4444"), (12, "100=", "104="),
+                        (12, "444414e4", "444514e4"), (12, "18010001", "444414e4"),
+                        (12, "18010001", "ffffffff"), (12, "18010001", "8010001"),
+                        (12, "18010001", "018010001"), (12, "18010001", "1801000g"),
+                        (12, "passes=2", "passes=1"), (12, "reads=7", "reads=6"),
+                        (12, "writes=0", "writes=1"), (12, "cmd=0", "cmd=2"),
+                        (-2, " extcfg ", " rom ")):
+    bad = extcfg_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != extcfg_report
+    invalid += (bad,)
+invalid += ([*extcfg_report[:12], extcfg_word, *extcfg_report[12:]],)
 selector_word = "CFG0 selector 80=18000000 88=005aa500 passes=2 reads=7 writes=0 cmd=0"
 selector_report = [*bar_report[:12], selector_word, *bar_report[13:-2],
                    bar_report[-2].replace(" bars ", " selector "), perst]
@@ -4148,6 +4177,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],
+                    "extcfg": [extcfg_report, extcfg_zero],
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
                     "coreinfo": core_reports, "erom1": [table], "erom2": [interfaces, limit_report],

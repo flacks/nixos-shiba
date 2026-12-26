@@ -104,8 +104,10 @@ confirm all nine windows through matching bridge descriptors.
 That accounts for all **66 advertised interfaces**. Two
 [PCI header reads](docs/wlan-pcie.md#pixel-8-rom-and-interrupt-result)
 found the expansion ROM disabled at base zero and interrupt pin
-INTA with line zero. ROM sizing, Linux PCI enumeration, interrupt
-delivery and Wi-Fi networking remain untested.
+INTA with line zero. The [first extended capability](docs/wlan-pcie.md#pixel-8-extended-configuration-result)
+at `0x100` is Advanced Error Reporting version 1. It points to
+`0x13c`. ROM sizing, Linux PCI enumeration, interrupt delivery
+and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

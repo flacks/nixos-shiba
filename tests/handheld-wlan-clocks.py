@@ -645,6 +645,8 @@ caps_setter = source[source.index("static int shiba_wlan_caps_set"):source.index
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_caps_fops")]
 rom_setter = source[source.index("static int shiba_wlan_rom_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_rom_fops")]
+extcfg_setter = source[source.index("static int shiba_wlan_extcfg_set"):source.index(
+    "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_extcfg_fops")]
 selector_setter = source[source.index("static int shiba_wlan_selector_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_selector_fops")]
 page_setter = source[source.index("static int shiba_wlan_page_set"):source.index(
@@ -752,6 +754,7 @@ int main(void)
     assert(shiba_wlan_inventory_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_caps_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_rom_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_extcfg_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_selector_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_page_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_chipid_set(NULL, 0) == -EINVAL);
@@ -846,6 +849,8 @@ int main(void)
         assert(shiba_wlan_caps_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_ROM)
         assert(shiba_wlan_rom_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_EXTCFG)
+        assert(shiba_wlan_extcfg_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SELECTOR)
         assert(shiba_wlan_selector_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_PAGE)
@@ -943,6 +948,7 @@ int main(void)
     assert(shiba_wlan_inventory_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_caps_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_rom_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_extcfg_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_selector_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_page_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_chipid_set(NULL, 1) == -EALREADY);
@@ -1012,6 +1018,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_INVENTORY"), ("-EIO", "SHIBA_WLAN_INVENTORY"),
                              ("0", "SHIBA_WLAN_CAPS"), ("-EIO", "SHIBA_WLAN_CAPS"),
                              ("0", "SHIBA_WLAN_ROM"), ("-EIO", "SHIBA_WLAN_ROM"),
+                             ("0", "SHIBA_WLAN_EXTCFG"), ("-EIO", "SHIBA_WLAN_EXTCFG"),
                              ("0", "SHIBA_WLAN_SELECTOR"), ("-EIO", "SHIBA_WLAN_SELECTOR"),
                              ("0", "SHIBA_WLAN_PAGE"), ("-EIO", "SHIBA_WLAN_PAGE"),
                              ("0", "SHIBA_WLAN_CHIPID"), ("-EIO", "SHIBA_WLAN_CHIPID"),
@@ -1043,7 +1050,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
                        linkdown_setter + pending_setter + qch_setter + mnak_setter + port_setter +
                        cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter +
-                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + rom_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + erom2_setter + erom2_cores_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + trigger,
+                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + rom_setter + extcfg_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + erom2_setter + erom2_cores_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
 controls = re.findall(r'debugfs_create_file\("shiba-wlan-[\w-]+", 0200, NULL, NULL,\s+&shiba_wlan_(\w+)_fops', source)

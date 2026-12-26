@@ -320,6 +320,8 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[12], "CFG0 page 80=18001000/18000000/18001000 88=00080080 reads=14 writes=2 cmd=0 restored=1\n"));
 #elif defined(HOST_ROM)
     assert(!strcmp(info[11], "CFG0 rom 30=12345000 3c=005a04fe passes=2 reads=7 writes=0 cmd=0\n"));
+#elif defined(HOST_EXTCFG)
+    assert(!strcmp(info[11], "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0\n"));
 #elif defined(HOST_SELECTOR)
     assert(!strcmp(info[11], "CFG0 selector 80=18000000 88=005aa500 passes=2 reads=7 writes=0 cmd=0\n"));
 #endif
