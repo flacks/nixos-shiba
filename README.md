@@ -141,9 +141,12 @@ power management, MSI and PCIe capabilities. Its 46 reads ran
 on private buses with configuration writes blocked. The
 [size check](docs/wlan-pcie.md#pixel-8-configuration-size-result)
 reported 4 KiB for each device after reading the first extended
-header on each side. The [host model](docs/wlan-pcie.md#single-device-setup-before-registration)
-also identified four interrupt mask writes during device setup
-and a possible write to enable retry visibility on the root port.
+header on each side. The [root port](docs/wlan-pcie.md#pixel-8-retry-control-result)
+supports retry visibility with the feature currently disabled.
+Both Command words stayed zero. The [host model](docs/wlan-pcie.md#single-device-setup-before-registration)
+predicts a write to enable retry visibility, four interrupt mask
+writes and a separate [link retrain](docs/wlan-pcie.md#common-clock-during-link-initialization)
+during PCI discovery and link initialization.
 Linux's [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
 and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration)
 have only been tested in the host model.

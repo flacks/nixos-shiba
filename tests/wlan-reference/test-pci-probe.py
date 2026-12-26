@@ -99,13 +99,19 @@ size_parts = [
     between(probe, "static bool pci_ext_cfg_is_aliased(", "static u32 pci_class("),
 ]
 
-# Replay single-function setup through the point of device registration.
+# Exercise slot selection, vendor retry handling and single-function setup.
+uapi = (kernel / "include/uapi/linux/pci.h").read_text()
 scan_parts = [
     next(line for line in ids.splitlines() if line.startswith("#define " + name + "\t"))
     for name in ("PCI_CLASS_NOT_DEFINED", "PCI_CLASS_STORAGE_IDE", "PCI_CLASS_BRIDGE_PCI",
                  "PCI_CLASS_BRIDGE_CARDBUS", "PCI_CLASS_BRIDGE_HOST")
 ]
 scan_parts += [
+    next(line for line in uapi.splitlines() if line.startswith("#define PCI_DEVFN(")),
+    next(line for line in private.splitlines() if line.startswith("#define PCI_MAX_NR_DEVS")),
+    next(line for line in ids.splitlines() if line.startswith("#define PCI_VENDOR_ID_PCI_SIG")),
+    between(private, "static inline bool pci_bus_rrs_vendor_id(", "static inline void pci_wakeup_event("),
+    between(probe, "static bool pci_bus_wait_rrs(", "EXPORT_SYMBOL(pci_bus_read_dev_vendor_id);"),
     between(probe, "static void pci_enable_rrs_sv(", "static unsigned int pci_scan_child_bus_extend("),
     between(probe, "static void pci_read_irq(", "static void set_pcie_thunderbolt("),
     between(probe, "static bool pci_ext_cfg_is_aliased(", "static u32 pci_class("),
@@ -113,7 +119,21 @@ scan_parts += [
     setup,
     between(probe, "static struct pci_dev *pci_scan_device(", "void pcie_report_downtraining("),
     between(probe, "struct pci_dev *pci_scan_single_device(", "EXPORT_SYMBOL(pci_scan_single_device);"),
+    between(probe, "static int next_fn(", "EXPORT_SYMBOL(pci_scan_slot);"),
 ]
+
+# Stop ASPM capability initialization immediately after the common-clock
+# helper. The rest of the latency and L1 substate policy stays out of scope.
+clock_parts = [
+    next(line for line in uapi.splitlines() if line.startswith("#define PCI_FUNC(")),
+    between(core, "int pcie_retrain_link(", "\n/**"),
+    between(aspm, "static int pcie_aspm_sanity_check(", "static struct pcie_link_state *alloc_pcie_link_state("),
+    between(aspm, "static void pcie_aspm_configure_common_clock(", "/* Convert L0s latency"),
+    between(aspm, "static void pcie_aspm_cap_init(", "pcie_aspm_configure_common_clock(link);")
+    + "pcie_aspm_configure_common_clock(link);\n"
+      "    (void)fn; (void)linkbus; (void)parent_lnkctl; (void)child_lnkctl;\n}",
+]
+
 
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
@@ -122,6 +142,7 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-msi.h").write_text("\n".join(msi_parts))
     (out / "pci-size.h").write_text("\n".join(size_parts))
     (out / "pci-scan.h").write_text("\n".join(scan_parts))
+    (out / "pci-clock.h").write_text("\n".join(clock_parts))
     for model in ("pci-probe", "pci-msi", "pci-size"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",

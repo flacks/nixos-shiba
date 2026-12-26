@@ -40,6 +40,8 @@ struct pci_dev {
     struct resource resource[PCI_ROM_RESOURCE + 1];
     struct pci_host_bridge *bus;
     struct pci_dev *upstream;
+    struct pci_bus *subordinate;
+    bool aspm_l0s_support, aspm_l1_support, clear_retrain_link;
     u16 vendor, device, subsystem_vendor, subsystem_device;
     u32 class;
     int hdr_type, rom_base_reg;
@@ -162,7 +164,12 @@ struct shiba_pci_probe { bool class_view; struct shiba_pci_walk *walk; };
 /* Class reads must never enter the guarded capability lookup. */
 #define shiba_pci_walk_read(...) (abort(), PCIBIOS_DEVICE_NOT_FOUND)
 struct shiba_phy_io { struct shiba_pci_probe *pci; };
-struct pci_bus { unsigned int number; struct shiba_phy_io *sysdata; };
+struct pci_bus {
+    unsigned int number;
+    struct shiba_phy_io *sysdata;
+    struct pci_dev *self;
+    struct { struct pci_dev *next; } devices;
+};
 static struct shiba_pci_probe view;
 static int pci_generic_config_read(struct pci_bus *bus, unsigned int devfn, int pos,
                                    int size, u32 *value)
@@ -644,10 +651,12 @@ static void refused_ltr(void)
 }
 
 #include "pci-scan-model.h"
+#include "pci-clock-model.h"
 
 int main(void)
 {
     check_scans();
+    check_common_clock();
     unsigned int changed = 0;
     for (unsigned int features = 0; features < 16; features++) {
         combined(features, true, false);

@@ -136,6 +136,33 @@ static u32 size_sample(struct pci_bus *bus, void *addr, unsigned width)
     return value;
 }
 
+/* The paired words must stay separate. Include both Command words
+ * before and after each pair and no reads of Root Status or Status.
+ */
+static u32 retry_sample(struct pci_bus *bus, void *addr, unsigned width)
+{
+    static const unsigned offsets[] = {4, 4, 0x8e, 0x8c, 4, 4};
+    unsigned n = retry_reads++, i = n % ARRAY_SIZE(offsets);
+    bool ep = i == 1 || i == 4;
+    unsigned char *base = ep ? (unsigned char *)cfg_word : (unsigned char *)bridge_page;
+    unsigned prior = pci_endpoint_reads + root_reads + pm_reads + irq_reads + core_checks + size_checks + n;
+    assert(n < RETRY_READS && bus->number == ep);
+    assert(width == 2 && addr == base + offsets[i]);
+    assert(id_reads == 150 + 32 * prior + core_reads + size_reads);
+    assert(id_guards == 10 + 2 * prior);
+    if (id_case == RETRY_EMPTY && n + 1 == position) return ~0U;
+    if (id_case == RETRY_COMMAND && n + 1 == retry_cmd[(position - 1) / 16])
+        return 1U << ((position - 1) % 16);
+    u32 value = 0;
+#ifdef HOST_ROOT_MSIX
+    if (i == 2) value = 0x0001;
+    if (i == 3) value = 0x0019;
+#endif
+    if (id_case == RETRY_DRIFT && n == 8 + (position - 1) / 16)
+        value ^= 1U << ((position - 1) % 16);
+    return value;
+}
+
 static u32 irq_sample(struct pci_bus *bus, void *addr, unsigned width)
 {
     /* Exercise two synthetic variants of the measured MSI entry. */
@@ -187,6 +214,7 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     assert(id_writes == 6 && !id_undos);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
 #ifndef HOST_PME
+    if (size_reads == SIZE_READS) return retry_sample(bus, addr, width);
     if (core_reads == CORE_READS) return size_sample(bus, addr, width);
     if (irq_reads == IRQ_READS) return core_sample(bus, addr, width);
     if (pm_reads == PM_READS) return irq_sample(bus, addr, width);

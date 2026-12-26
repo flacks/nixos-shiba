@@ -3761,7 +3761,9 @@ irq_root = "PCI IRQ root 40=5001 50=018a7005 52=018a 70=0010 reads=18 passes=2 w
 irq_ep = "PCI IRQ ep 48=5801 58=008a6805 5a=008a 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0"
 pci_core = "PCI core present=1/1 pm=40/48 msi=50/58 pcie=70/ac msix=00/00 reads=22/24 writes=0"
 pci_size = "PCI size root100=14820001 ep100=13c10001 bytes=4096/4096 reads=4/3 writes=0"
-pci_report = [*ctl_report[:14], pci_header, pci_fields, pci_class, pci_pm, irq_root, irq_ep, pci_core, pci_size, *ctl_report[14:-2],
+pci_retry = "PCI retry 8c=0000/0000 8e=0001/0001 cmd=0/0 width=16 reads=8/4 passes=2 writes=0"
+pci_report = [*ctl_report[:14], pci_header, pci_fields, pci_class, pci_pm, irq_root, irq_ep, pci_core, pci_size,
+              pci_retry, *ctl_report[14:-2],
               ctl_report[-2].replace(" pcie-ctl ", " pci-read "), perst]
 pci_zero = pci_report.copy()
 pci_zero[15] = "PCI root 74=00000000 78=0000 7c=00000000 80=0000 94=00000000 98=0000"
@@ -3770,6 +3772,19 @@ pci_msix = pci_report.copy()
 pci_msix[18] = irq_root.replace("018a7005 52=018a", "80037011 52=8003")
 pci_msix[20] = pci_core.replace("msi=50", "msi=00").replace("msix=00", "msix=50")
 pci_msix[21] = pci_size.replace("14820001", "00000000")
+pci_msix[22] = pci_retry.replace("0000/0000", "0019/0019")
+pci_zero[22] = pci_retry.replace("0001/0001", "0000/0000")
+invalid += ([*pci_report[:22], *pci_report[23:]], [*pci_report[:22], pci_retry, *pci_report[22:]],
+            [*pci_report[:22], "pci-retry", *pci_report[23:]])
+for field in pci_retry.split()[2:4]:
+    key, pair = field.split("=")
+    sample = pair[:4]
+    for bad in ("ffff/ffff", "000/000", "00000/00000", "000g/000g", "0010/" + sample, sample + "/0010"):
+        invalid += ([*pci_report[:22], pci_retry.replace(field, key + "=" + bad), *pci_report[23:]],)
+for old, new in (("cmd=0/0", "cmd=1/0"), ("cmd=0/0", "cmd=0/1"), ("8c=", "8e="),
+                 ("8e=", "90="), ("width=16", "width=32"), ("reads=8/4", "reads=4/8"),
+                 ("passes=2", "passes=1"), ("writes=0", "writes=1")):
+    invalid += ([*pci_report[:22], pci_retry.replace(old, new), *pci_report[23:]],)
 invalid += ([*pci_report[:21], *pci_report[22:]], [*pci_report[:21], pci_size, *pci_report[21:]],
             [*pci_report[:21], "pci-size", *pci_report[22:]])
 for bad_header in ("a5a5144d", "ffffffff", "1481ffff", "14810000", "14800001", "0fc10001",
@@ -3789,7 +3804,7 @@ for index, old, new in ((18, "40=5001", "40=5801"), (18, "50=", "54="), (18, "52
     bad[index] = bad[index].replace(old, new)
     assert bad != pci_report
     invalid += (bad,)
-for index in (18, 19, 20, 21):
+for index in (18, 19, 20, 21, 22):
     for field in pci_report[index].split()[2:]:
         bad = pci_report.copy()
         bad[index] = bad[index].replace(field, field + "0")
@@ -3798,7 +3813,7 @@ invalid += ([*pci_report[:18], *pci_report[20:]], [*pci_report[:18], irq_ep, irq
             [*pci_report[:18], irq_root, *pci_report[18:]], [*pci_report[:19], irq_ep, *pci_report[19:]])
 pme_pm = pci_pm.replace("8103", "4108")
 pme_line = "CFG0 PME 44=0008/0008 4c=4008/4108 width=16 reads=20 writes=2 cmd=0 restored=1"
-pme_report = [*pci_report[:17], pme_pm, pme_line, *pci_report[22:-2],
+pme_report = [*pci_report[:17], pme_pm, pme_line, *pci_report[23:-2],
               pci_report[-2].replace(" pci-read ", " pme "), perst]
 valid += (pme_report,)
 for index, old, new in ((17, "0008", "8008"), (17, "4108", "4008"), (17, "4108", "c108"),

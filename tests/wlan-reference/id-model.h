@@ -122,6 +122,7 @@ static const u32 cap_words[] = {
 #define CORE_CHECKS 0U
 #define SIZE_CHECKS 0U
 #define SIZE_READS 0U
+#define RETRY_READS 0U
 #else
 #define PM_READS 20U
 #define PM_WRITES 0U
@@ -130,9 +131,10 @@ static const u32 cap_words[] = {
 #define CORE_CHECKS 10U
 #define SIZE_CHECKS 3U
 #define SIZE_READS 7U
+#define RETRY_READS 12U
 #endif
-#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS - 1) * 32 + CORE_READS + SIZE_READS)
-#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS - 1) * 2)
+#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS + RETRY_READS - 1) * 32 + CORE_READS + SIZE_READS)
+#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS + RETRY_READS - 1) * 2)
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -163,6 +165,7 @@ enum id_case {
     IRQ_EMPTY, IRQ_FIELD, IRQ_FLAGS, IRQ_DRIFT, IRQ_BAD_ROOT,
     CORE_ERROR, CORE_FIELD, CORE_POINTER,
     SIZE_HEADER, SIZE_FAILURE, SIZE_CHANGE,
+    RETRY_EMPTY, RETRY_COMMAND, RETRY_DRIFT,
 #endif
 #endif
 #endif
@@ -237,7 +240,8 @@ static unsigned pme_writes;
 static u32 pm_state[] = {0x0008, 0x4108};
 #else
 static unsigned irq_reads, core_reads, core_checks;
-static unsigned size_reads, size_checks;
+static unsigned size_reads, size_checks, retry_reads;
+static const unsigned retry_cmd[] = {1, 2, 5, 6, 7, 8, 11, 12};
 #ifdef HOST_ROOT_MSIX
 #define DBI_HEADER 0U
 #else
@@ -543,6 +547,9 @@ static unsigned id_cases(void)
     case CORE_POINTER: return 8;
     case SIZE_HEADER: return ARRAY_SIZE(bad_ext_header);
     case SIZE_FAILURE: case SIZE_CHANGE: return 6;
+    case RETRY_EMPTY: return RETRY_READS;
+    case RETRY_COMMAND: return ARRAY_SIZE(retry_cmd) * 16;
+    case RETRY_DRIFT: return 2 * 16;
 #endif
     case ROOT_ERROR: return ROOT_READS;
     case ROOT_VIEW: return ROOT_READS - 25;
@@ -1023,7 +1030,13 @@ static void id_result(int ret, bool uncertain)
         unsigned irq = 0;
         unsigned core = 0;
         unsigned sized = 0;
-        if (id_case == ID_OK) sized = SIZE_READS;
+        unsigned retry = 0;
+        if (id_case == ID_OK) retry = RETRY_READS;
+        if (id_case == RETRY_EMPTY) retry = position;
+        if (id_case == RETRY_COMMAND) retry = retry_cmd[(position - 1) / 16];
+        if (id_case == RETRY_DRIFT) retry = position <= 16 ? 9 : 10;
+        assert(retry_reads == retry);
+        if (retry) sized = SIZE_READS;
         if (id_case == SIZE_HEADER) sized = 1;
         if (id_case == SIZE_FAILURE || id_case == SIZE_CHANGE) sized = 1 + position;
         assert(size_reads == sized && size_checks == (unsigned)(sized != 0) + (sized > 1) + (sized > 4));
@@ -1117,7 +1130,7 @@ static void id_result(int ret, bool uncertain)
 #ifdef HOST_PME
         expected += pme_writes;
 #else
-        expected += irq_reads + core_checks + size_checks;
+        expected += irq_reads + core_checks + size_checks + retry_reads;
 #endif
 #endif
 #endif

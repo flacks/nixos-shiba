@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Run the target single-device scan and setup code. Stub firmware node
+/* Run the target slot scan and single-device setup code. Stub firmware node
  * handling, quirks, device allocation and registration. Only the two
  * measured functions exist. Keep all configuration changes in memory.
  */
 #define CONFIG_PCI_QUIRKS 1
+#define CONFIG_PCIEASPM 1
 #define PCI_BUS_FLAGS_NO_EXTCFG 8
 #define IORESOURCE_PCI_FIXED 0
 #define pci_channel_io_normal 1
@@ -44,14 +45,50 @@ static struct pci_dev *scan_function(struct pci_bus *bus)
 
 static struct pci_dev *pci_get_slot(struct pci_bus *bus, int fn)
 {
-    assert(!fn);
-    return added > bus->number ? scan_function(bus) : NULL;
+    return !fn && added > bus->number ? scan_function(bus) : NULL;
 }
 
-static bool pci_bus_read_dev_vendor_id(struct pci_bus *bus, int fn, u32 *id, int timeout)
+/* Use the release kernel's single-function topology. Stop empty root
+ * slots at the bus callback. Only function zero of a slot may get here.
+ */
+#define pci_has_flag(flag) false
+#define pci_ari_enabled(bus) ((void)(bus), false)
+#define next_ari_fn(bus, dev, fn) (abort(), -1)
+#define hypervisor_isolated_pci_functions() false
+#define pci_dev_is_added(dev) false
+#define pr_warn(...) ((void)0)
+#define pr_info(...) ((void)0)
+
+static unsigned empty_slots, link_inits;
+static unsigned id_reads, rrs_replies, fail_read, delay_ms;
+
+static void pcie_aspm_init_link_state(struct pci_dev *port)
 {
-    assert(!fn && timeout == 60000);
-    return !pci_read_config_dword(scan_function(bus), PCI_VENDOR_ID, id);
+    assert(port == &root && added == 2);
+    link_inits++;
+}
+
+static void msleep(unsigned int ms)
+{
+    assert(ms == delay_ms + 1 && ms <= 32768);
+    delay_ms += ms;
+}
+
+static int pci_bus_read_config_dword(struct pci_bus *bus, int fn, int pos, u32 *id)
+{
+    assert(pos == PCI_VENDOR_ID && !(fn & 7));
+    if (fn) {
+        empty_slots++;
+        assert(!bus->number && (unsigned)fn == 8 * empty_slots);
+        *id = ~0U;
+        return PCIBIOS_DEVICE_NOT_FOUND;
+    }
+    if (++id_reads == fail_read) return PCIBIOS_DEVICE_NOT_FOUND;
+    if (id_reads <= rrs_replies) {
+        *id = 0xffff0001;
+        return 0;
+    }
+    return pci_read_config_dword(scan_function(bus), pos, id);
 }
 
 static struct pci_dev *pci_alloc_dev(struct pci_bus *bus)
@@ -83,7 +120,10 @@ static void single_scan(bool rrs, bool writable, unsigned fail, bool native_ltr)
     host.native_ltr = native_ltr;
     view.class_view = scanning = true;
     added = 0;
+    empty_slots = link_inits = 0;
+    id_reads = rrs_replies = fail_read = delay_ms = 0;
     refuse = fail;
+    /* The Pixel reported support with Root Control clear. */
     if (rrs) {
         root.config[0x8c/4] = PCI_EXP_RTCAP_RRS_SV << 16;
         root.writable[0x8c/4] = PCI_EXP_RTCTL_RRS_SVE;
@@ -92,8 +132,11 @@ static void single_scan(bool rrs, bool writable, unsigned fail, bool native_ltr)
         root.writable[1] = ep.writable[1] = PCI_COMMAND_INTX_DISABLE;
     unsigned n = 0;
     for (unsigned i = 0; i < 2; i++) {
-        struct pci_bus bus = { .number = i };
-        struct pci_dev *d = pci_scan_single_device(&bus, 0);
+        struct pci_bus bus = { .number = i, .self = i ? &root : NULL };
+        for (int slot = 0; slot < PCI_MAX_NR_DEVS; slot++)
+            assert(pci_scan_slot(&bus, PCI_DEVFN(slot, 0)) == (slot == 0));
+        assert(empty_slots == 31 && link_inits == i && id_reads == i + 1 && !delay_ms);
+        struct pci_dev *d = pci_get_slot(&bus, 0);
         assert(added == i + 1 && d == (i ? &ep : &root));
         assert(d->vendor == (i ? 0x14e4 : 0x144d) && d->device == (i ? 0x4444 : 0xa5a5));
         assert(d->hdr_type == (i ? PCI_HEADER_TYPE_NORMAL : PCI_HEADER_TYPE_BRIDGE));
@@ -129,6 +172,62 @@ static void single_scan(bool rrs, bool writable, unsigned fail, bool native_ltr)
     scanning = view.class_view = false;
 }
 
+/* Test the target scan timeout without sleeping. No config writes or
+ * device allocation are possible until a valid ID has been returned.
+ */
+static void check_rrs(void)
+{
+    struct pci_bus bus = { .number = 1, .self = &root };
+    reset(15);
+    added = 1;
+    link_inits = id_reads = delay_ms = 0;
+    rrs_replies = 17;
+    fail_read = 0;
+    assert(!pci_scan_slot(&bus, 0));
+    assert(id_reads == 17 && delay_ms == 65535 && added == 1 && !writes && !link_inits);
+
+    id_reads = delay_ms = 0;
+    fail_read = 3;
+    assert(!pci_scan_slot(&bus, 0));
+    assert(id_reads == 3 && delay_ms == 3 && added == 1 && !writes && !link_inits);
+
+    id_reads = delay_ms = fail_read = 0;
+    rrs_replies = 3;
+    u32 id = 0;
+    assert(!pci_bus_read_dev_vendor_id(&bus, 0, &id, 0));
+    assert(id_reads == 1 && delay_ms == 0);
+    id_reads = 0;
+    assert(pci_bus_read_dev_vendor_id(&bus, 0, &id, 60000));
+    assert(id_reads == 4 && delay_ms == 7 && id == 0x444414e4 && !writes);
+    rrs_replies = 0;
+    puts("PCI vendor ID retry passed no-wait, recovery, read failure and timeout cases.");
+}
+
+/* Vary all five defined Root Control bits. The core may write the
+ * existing value, but it must never request a change to PME or SERR.
+ */
+static void check_root_controls(void)
+{
+    for (unsigned supported = 0; supported <= 1; supported++) {
+        for (unsigned ctl = 0; ctl < 32; ctl++) {
+            for (unsigned deny = 0; deny <= supported; deny++) {
+                reset(15);
+                u32 original = (supported << 16) | ctl;
+                root.config[0x8c/4] = original;
+                root.writable[0x8c/4] = 0x1f;
+                refuse = deny;
+                pci_enable_rrs_sv(&root);
+                assert(root.config_rrs_sv == supported);
+                assert(writes == supported && errors == deny);
+                if (supported)
+                    expect(0, (struct transfer){&root, 0x8c, 2, ctl | 0x10});
+                assert(root.config[0x8c/4] == (original | (supported && !deny ? 0x10 : 0)));
+            }
+        }
+    }
+    puts("PCI Root Control passed 96 visibility, PME and error forwarding cases.");
+}
+
 static void check_scans(void)
 {
     for (unsigned rrs = 0; rrs <= 1; rrs++) {
@@ -147,5 +246,7 @@ static void check_scans(void)
         single_scan(rrs, true, 0, true);
     }
     configure = false;
-    puts("PCI single-device setup passed 13 bus pairs and four combined scans with mock registration.");
+    puts("PCI slot setup passed 13 bus pairs and four combined scans with mock registration.");
+    check_rrs();
+    check_root_controls();
 }

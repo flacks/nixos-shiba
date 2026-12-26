@@ -1,0 +1,99 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index d3e34a82b0d1a96460c2c5cb3ad17ca409b98fdc..e7fb7e81eb44687c7e530ec47d85959f257f94c1 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -165,6 +165,8 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  bus. Verify offsets, widths, read values and link state.
+ 	  Check the first extended header and run PCI configuration
+ 	  space sizing on each bus. Stop at offset 0x100.
++	  Read Root Control and Root Capabilities twice and require
++	  both Command words to stay clear around each pair.
+ 	  No bus registration, scan, configuration writes through PCI
+ 	  or DMA.
+ 	  The separate PME test requires both measured D0 profiles.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index fee141fc824f53066d9c8b3dc423557d36a9690e..f0cdc2e3ab381ddfcc99229db3a70b3b77f95090 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -3052,6 +3052,8 @@ struct shiba_pci_probe {
+ 	u32 pme_after[2][2];
+ 	u32 irq_cap[2];
+ 	u32 root_ext;
++	u16 root_ctl[2];
++	u16 root_cap[2];
+ 	bool class_view;
+ };
+ 
+@@ -3742,6 +3744,53 @@ static int shiba_pci_sizes(struct shiba_phy_io *regs)
+ 	return ret ?: shiba_pci_size(regs, 1);
+ }
+ 
++/* Sample the words used by pci_enable_rrs_sv() without changing Root
++ * Control. Bracket each pair with the two Command words, including
++ * INTx Disable. Never include either adjacent Status register.
++ */
++static int shiba_pci_retry_controls(struct shiba_phy_io *regs)
++{
++	struct shiba_pci_probe *pci = regs->pci;
++	const struct {
++		u8 bus;
++		u8 where;
++		u16 *samples;
++	} fields[] = {
++		{ 0, PCI_COMMAND, NULL },
++		{ 1, PCI_COMMAND, NULL },
++		{ 0, SHIBA_EXP_CAP + PCI_EXP_RTCAP, pci->root_cap },
++		{ 0, SHIBA_EXP_CAP + PCI_EXP_RTCTL, pci->root_ctl },
++		{ 1, PCI_COMMAND, NULL },
++		{ 0, PCI_COMMAND, NULL },
++	};
++	unsigned int pass, i;
++
++	for (pass = 0; pass < ARRAY_SIZE(pci->root_ctl); pass++) {
++		for (i = 0; i < ARRAY_SIZE(fields); i++) {
++			struct pci_bus *bus = &pci->bus[fields[i].bus];
++			u16 *samples = fields[i].samples;
++			u16 value;
++			int ret, check;
++
++			ret = pci_bus_read_config_word(bus, 0, fields[i].where, &value);
++			check = shiba_cfg_check(regs, true, true);
++			if (ret || check)
++				return check ?: -EIO;
++			if (value == 0xffff)
++				return -ENODEV;
++			if (!samples) {
++				if (value)
++					return -EBUSY;
++				continue;
++			}
++			if (pass && samples[0] != value)
++				return -EAGAIN;
++			samples[pass] = value;
++		}
++	}
++	return 0;
++}
++
+ /* Read the root port on the same link, without touching status halves
+  * next to the Device Control and Link Control registers.
+  */
+@@ -4698,6 +4747,9 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 				rc[0], ep[0], rc[1], ep[1], rc[2], ep[2], rc[3], ep[3]);
+ 			pr_info("PCI size root100=%08x ep100=13c10001 bytes=4096/4096 reads=4/3 writes=0\n",
+ 				regs->pci->root_ext);
++			pr_info("PCI retry 8c=%04x/%04x 8e=%04x/%04x cmd=0/0 width=16 reads=8/4 passes=2 writes=0\n",
++				regs->pci->root_ctl[0], regs->pci->root_ctl[1],
++				regs->pci->root_cap[0], regs->pci->root_cap[1]);
+ 		}
+ 	}
+ 	if (regs->selector_test)
+@@ -4846,6 +4898,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_pci_discover(regs, 1);
+ 	if (!ret && regs->pci && !regs->pme_test)
+ 		ret = shiba_pci_sizes(regs);
++	if (!ret && regs->pci && !regs->pme_test)
++		ret = shiba_pci_retry_controls(regs);
+ 	if (!ret && regs->pme_test)
+ 		ret = shiba_cfg_pme(regs);
+ 	if (!ret && regs->selector_test)

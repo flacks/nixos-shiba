@@ -6422,6 +6422,10 @@ enables decoding or bus mastering, or reads BAR memory.
   on both functions. This brings the totals through the bus callbacks
   to 96 root reads and 116 endpoint reads. The driver also samples the
   first extended header directly on the root port once.
+* Finish `pci-read` with the [retry controls](#pixel-8-retry-control-result).
+  The totals through the bus callbacks reach 104 root reads and 120
+  endpoint reads. The separate root DBI sample brings the overall
+  count to 225 reads.
 
 The host model runs the kernel's PCI read functions against
 simulated registers. It checks both bus identities, all 255
@@ -6719,6 +6723,49 @@ parked at `05` through six restore pairs. All eight isolation
 checks passed. The regular NixOS kernel read PMU `3ec8` twice
 before the test and twice after reboot. All four values were `000000c0`.
 
+### Root Control and retry visibility
+
+Use the same `pci-read` action. The final step checks the two words
+used by [Linux port setup][port-type] and verifies that INTx Disable,
+I/O, memory decoding and bus mastering remain clear on both devices.
+
+Each pass reads six 16-bit words in order.
+
+1. Read Command at `04` on the root port and then the Wi-Fi chip.
+2. Read Root Capabilities at `8e` and Root Control at `8c` on the
+   root port. Neither read includes Root Status.
+3. Read Command on the Wi-Fi chip and then the root port.
+
+The driver checks the route after each read. Stop on an access
+error, a failed guard, an all-ones word, a nonzero Command or any
+difference between the two samples of a root word. The host tests
+fail each access, change every bit of all eight Command samples
+individually and change each bit of the second pair of root words.
+Both simulated layouts passed 7,588 boots each. The separate PME
+path still passed 6,053 cases.
+
+### Pixel 8 retry control result
+
+Only this line changed from the [configuration size run](#pixel-8-configuration-size-result).
+
+```text
+PCI retry 8c=0000/0000 8e=0001/0001 cmd=0/0 width=16 reads=8/4 passes=2 writes=0
+```
+
+Root Capabilities bit 0 advertises Request Retry Status (RRS)
+software visibility. Root Control bit 4 is clear. The [Linux
+helper][rrs-enable] would therefore write `0010` at `8c`. The
+[scan model](#single-device-setup-before-registration) predicts
+29 setup writes for this pair of functions, including that request.
+The live test issued no configuration writes through the PCI buses.
+Both Command words were zero on all four visits to each device.
+
+The link reached Gen1 ×1 L0 in two polls. UART matched all 43
+records. PERST was high in 8 of 182 samples. The controller parked
+at `05` through six restore pairs and passed eight isolation checks.
+The regular NixOS kernel read PMU `3ec8` as `000000c0` twice before
+and twice after the USB test.
+
 ### Endpoint wake enable test
 
 Use the [release preflight](#one-endpoint-reset-release) on a fresh
@@ -6813,10 +6860,18 @@ more responses to test absent resources and ignored writes.
 
 #### Single-device setup before registration
 
-The [scan model](../tests/wlan-reference/pci-scan-model.h) runs
-[`pci_scan_single_device()`][single-scan] once per bus, then
-checks that another lookup returns the existing function without
-more writes. It runs [`pci_scan_device()`][scan-device] and
+The [scan model](../tests/wlan-reference/pci-scan-model.h) calls
+[`pci_scan_slot()`][pci-slot] for all 32 slot numbers on each bus,
+as in the [child bus loop][scan-child]. Only slot zero is populated.
+The root bus rejects the other 31 vendor ID requests at the bus
+callback. The [single child check][slot-only-one] skips all 31 on
+the downstream bus. With ARI off, both headers [stop the function
+scan][slot-next] at function zero. The fixture counts one request to
+initialize ASPM for the downstream link and stubs the operation.
+
+The model checks that a second [single-device lookup][single-scan]
+returns the same device without more writes. It runs
+[`pci_scan_device()`][scan-device] and
 [`pci_setup_device()`][pci-setup] with the measured first extended
 headers, the root class override and the measured BAR masks. The
 model supplies the known PCIe offsets and stubs platform discovery,
@@ -6830,7 +6885,8 @@ Two steps can write configuration space before sizing the BARs.
   of Request Retry Status][rrs-enable] (RRS) by setting bit 4 of
   Root Control at `8c`. The model starts Root Control at zero and
   tries both capability values. If the write fails, Linux still
-  sets `config_rrs_sv`. Neither word has been measured on this Pixel.
+  sets `config_rrs_sv`. The [Pixel measurements](#pixel-8-retry-control-result)
+  select the supported case with visibility initially disabled.
 * [The INTx mask check][intx-mask] reads Command at `04`, toggles
   bit 10, reads it back and restores the original word. For both
   devices the modeled 16-bit writes are `0400` and `0000`. Linux
@@ -6850,6 +6906,59 @@ apply only to the functions exercised by the model.
 | Setup only | 28 | 29 |
 | Setup, configuration and PM with LTR deferred | 32 | 33 |
 | Setup, configuration and PM with native LTR | 34 | 35 |
+
+#### Retry visibility and scan timeouts
+
+In 96 host cases the model varies all five Root Control bits, the
+support bit and write refusal. When the port reports support, the
+core requests a 16-bit write even if visibility is already enabled.
+It preserves the other four control bits and the adjacent capability
+word. The model checks the hardware word independently of the Linux
+flag after a refused write.
+
+The [vendor ID reader][pci-vendor] recognizes vendor ID `0001` as a
+retry request. The fixture supplies that response on the endpoint
+and records [requested delays][pci-rrs] without sleeping. With three
+retries, a valid fourth ID ended the wait after 7 ms. A read error
+on the third access stopped it after 3 ms. Continuous retries under
+the scan's 60,000 ms argument took 17 reads and 65,535 ms of
+requested delays. Linux tests the next delay against the argument
+before each sleep. Neither failed scan reached setup or requested
+link power management. The private presence test passes zero and
+stops on the first retry with no delay.
+
+#### Common clock during link initialization
+
+The [slot scan][pci-slot] calls [ASPM link initialization][aspm-init]
+after discovering the downstream device. The release image has
+`CONFIG_PCIEASPM=y` and the default policy. A separate
+[host fixture](../tests/wlan-reference/pci-clock-model.h) runs
+the [sanity check][aspm-sanity], the [capability checks][aspm-cap]
+through common-clock setup, the [clock helper][aspm-clock] and
+the [retrain helper][aspm-retrain]. It stubs waits for physical link
+status and the speed update. These writes are outside the scan totals
+above. The test stops before exit latency calculations and ASPM policy.
+
+The endpoint advertises role-based error reporting. Both ends
+support L1. The recorded [root Link Status](#pixel-8-route-result)
+was `3011` and [endpoint Link Status](#pixel-8-endpoint-rcb-result)
+was `1011`. Both have Slot Clock Configuration set. Link Control
+was zero on both ends. The model recorded these 16-bit requests
+with successful writes and simulated waits.
+
+| Function | Offset | Value | Purpose |
+| --- | --- | --- | --- |
+| Wi-Fi chip | `bc` | `0040` | Select common clock |
+| Root port | `80` | `0040` | Select common clock |
+| Root port | `80` | `0060` | Request retraining |
+
+If either wait timed out, Linux requested a restore of both
+clock bits. If only one common-clock write failed and the waits
+reported success, the modeled ends kept different clock settings.
+Refusing the retrain request still led to the second wait. The
+fixture also checks a preconfigured link, an endpoint without L1
+support and a failed sanity check. No clock change or retrain has
+been attempted on the Pixel in this test.
 
 #### Expected writes with the measured controls
 
@@ -7105,6 +7214,16 @@ steps to a future host driver.
 [scan-serr]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2416
 [serr-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L168
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
+[aspm-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1218
+[aspm-cap]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L934
+[aspm-sanity]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1129
+[aspm-clock]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L409
+[aspm-retrain]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L4622
+[pci-vendor]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2569
+[slot-next]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2821
+[slot-only-one]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2835
+[pci-slot]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2868
+[scan-child]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L3084
 [rrs-enable]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1300
 [port-type]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1620
 [pci-size]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1846
@@ -7195,13 +7314,13 @@ steps to a future host driver.
    both IDs and all conventional capability offsets on private
    buses. The [size check](#pixel-8-configuration-size-result)
    found distinct extended headers on both functions.
-   Next read Root Control at `8c` and Root Capabilities at `8e`
-   as separate words. Recheck both Command words at `04` before
-   and after these reads. Compare with the [modeled setup
-   writes](#single-device-setup-before-registration) before testing
-   INTx masking or retry visibility. Keep configuration writes
-   blocked during discovery and model the rest of the scan before
-   allowing registration.
+   The [retry control check](#pixel-8-retry-control-result)
+   confirmed RRS support and zero Command words on both ends.
+   Next test setting and restoring only Root Control bit 4 with
+   the endpoint held in reset. Verify both words after each write.
+   Check [INTx masking](#single-device-setup-before-registration)
+   separately, then account for the [common-clock retrain](#common-clock-during-link-initialization)
+   before allowing a live slot scan. Keep the discovery path read-only.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)
