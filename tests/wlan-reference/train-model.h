@@ -290,7 +290,9 @@ static void train_cleanup(int ret)
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
 #if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
-#ifdef HOST_CHIPID
+#ifdef HOST_EROM
+    assert(reports == 36);
+#elif defined(HOST_CHIPID)
     assert(reports == 35);
 #elif defined(HOST_DECODE)
     assert(reports == 32);
@@ -316,7 +318,10 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[first], "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=120 writes=6 restored=6\n"));
     assert(!strcmp(info[first+1], "CFG0 layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 restored=1\n"));
     assert(!strcmp(info[first+2], "CFG0 decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1\n"));
-#ifdef HOST_CHIPID
+#ifdef HOST_EROM
+    assert(!strcmp(info[16], "BAR0 chipid=60034398 addr=60400000 reads=1 writes=0 cfg_checks=14\n"));
+    assert(!strcmp(info[17], "BAR0 erom2=18101078 addr=604000fc reads=2 writes=0 cfg_checks=6 stable=1\n"));
+#elif defined(HOST_CHIPID)
     assert(!strcmp(info[16], "BAR0 chipid=1ab34398 addr=60400000 reads=1 writes=0 cfg_checks=14\n"));
 #endif
 #elif defined(HOST_LAYOUT)

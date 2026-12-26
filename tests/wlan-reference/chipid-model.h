@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Combine the page switch with the independently modelled PCI layout. */
+static unsigned erom_loads;
 static unsigned chip_switches, chip_loads, chip_checks, chip_idle_reads;
 static u32 chip_page = 0x18001000;
 
@@ -32,8 +33,31 @@ static u32 chip_read(void)
     chip_live();
     assert(!chip_loads && chip_checks == 3);
     chip_loads++;
-    return id_case == CHIP_BAD ? bad[position-1] : 0x1ab34398;
+    if (id_case == CHIP_BAD) return bad[position-1];
+#ifdef HOST_EROM
+    if (id_case == EROM_ID) return position == 1 ? 0x10034398 : 0x60134398;
+    return 0x60034398;
+#else
+    return 0x1ab34398;
+#endif
 }
+
+#ifdef HOST_EROM
+/* Synthetic pointers only. Any use of one as an address or a new
+ * window selection fails the memory mapping or chip_select checks. */
+static u32 erom_read(void)
+{
+    static const u32 bad[] = {
+        0, ~0U, 0x18000008, 0x18001008, 0x19000008, 0x18101000, 0x18101004, 0x18101001
+    };
+    chip_live();
+    assert(chip_loads == 1 && erom_loads < 2 && chip_checks == 6 + 3 * erom_loads);
+    erom_loads++;
+    if (id_case == EROM_BAD) return bad[position-1];
+    if (id_case == EROM_DRIFT && erom_loads == 2) return 0x18101080;
+    return 0x18101078;
+}
+#endif
 
 static u32 chip_config(unsigned i)
 {
@@ -45,8 +69,8 @@ static u32 chip_config(unsigned i)
 
     if (command_writes == 2 && assign_reads == 56 && i) {
         chip_live();
-        assert(chip_checks < 6 && i == live[chip_checks % 3]);
-        assert(chip_loads == chip_checks / 3);
+        assert(chip_checks < CHIP_CHECKS && i == live[chip_checks % 3]);
+        assert(chip_loads + erom_loads == chip_checks / 3);
         chip_checks++;
         if (id_case == CHIP_CHECK && chip_checks == position)
             return word ^ (i == CMD ? 4U : 0x1000U);
@@ -86,8 +110,20 @@ static void chip_result(void)
     assert(id_writes == 6 && id_undos == 6 && command_writes == 4);
     if (id_case == CHIP_CHECK) {
         assert(chip_checks == position && chip_loads == (position > 3));
+        assert(erom_loads == (position-1)/3 - chip_loads);
+    } else if (id_case == CHIP_ROUTE || id_case == CHIP_BAD) {
+        assert(!erom_loads && chip_loads == 1 && chip_checks == (id_case == CHIP_ROUTE ? 3U : 6U));
+#ifdef HOST_EROM
+    } else if (id_case == EROM_ID) {
+        assert(!erom_loads && chip_loads == 1 && chip_checks == 6);
+    } else if (id_case == EROM_BAD) {
+        assert(erom_loads == 1 && chip_checks == 9);
+    } else if (id_case == EROM_ROUTE) {
+        assert(injected && erom_loads == position && chip_checks == 3 + 3 * position);
+#endif
     } else {
-        assert(chip_loads == 1 && chip_checks == (id_case == CHIP_ROUTE ? 3U : 6U));
+        assert(chip_loads == 1 && chip_checks == CHIP_CHECKS);
+        assert(erom_loads == CHIP_CHECKS / 3 - 2);
     }
     if (id_case == CHIP_ROUTE) assert(injected);
     if (id_case == ID_OK) assert(chip_idle_reads == 29);

@@ -11,7 +11,9 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_TRAIN
-#ifdef HOST_CHIPID
+#ifdef HOST_EROM
+#define TEST_ACTION SHIBA_WLAN_EROM
+#elif defined(HOST_CHIPID)
 #define TEST_ACTION SHIBA_WLAN_CHIPID
 #elif defined(HOST_DECODE)
 #define TEST_ACTION SHIBA_WLAN_DECODE
@@ -442,7 +444,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
 #ifdef HOST_TRAIN
     assert(regs->train_test && regs->state_test && regs->mnak_test);
     assert(regs->bars_test == (TEST_ACTION == SHIBA_WLAN_BARS));
-    assert(regs->chipid_test == (TEST_ACTION == SHIBA_WLAN_CHIPID));
+    assert(regs->erom_test == (TEST_ACTION == SHIBA_WLAN_EROM));
+    assert(regs->chipid_test == (TEST_ACTION == SHIBA_WLAN_CHIPID || regs->erom_test));
     assert(regs->decode_test == (TEST_ACTION == SHIBA_WLAN_DECODE || regs->chipid_test));
     assert(regs->layout_test == (TEST_ACTION == SHIBA_WLAN_LAYOUT || regs->decode_test));
     assert(regs->assign_test == (TEST_ACTION == SHIBA_WLAN_ASSIGN || regs->layout_test));
@@ -829,7 +832,9 @@ int main(void)
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_TRAIN
     name = "training";
-#ifdef HOST_CHIPID
+#ifdef HOST_EROM
+    name = "NCI EROM pointer";
+#elif defined(HOST_CHIPID)
     name = "ChipCommon ID";
 #elif defined(HOST_DECODE)
     name = "memory decoding";

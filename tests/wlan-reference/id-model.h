@@ -47,8 +47,16 @@ static const u32 cap_words[] = {
 #ifdef HOST_CHIPID
 /* Three selector passes, one complete route and page recheck, six
  * additional configuration reads and the one memory transaction. */
-#define LOCAL_READS (LAYOUT_READS + 45 * 51 + 1 + 30 * 32)
-#define LOCAL_GUARDS (LAYOUT_GUARDS + 45 * 2 + 1 + 30 * 2)
+#ifdef HOST_EROM
+/* Two pointer reads and two further sets of three configuration checks. */
+#define LIVE_CHECKS 53U
+#define CHIP_CHECKS 12U
+#else
+#define LIVE_CHECKS 45U
+#define CHIP_CHECKS 6U
+#endif
+#define LOCAL_READS (LAYOUT_READS + LIVE_CHECKS * 51 + 1 + 30 * 32)
+#define LOCAL_GUARDS (LAYOUT_GUARDS + LIVE_CHECKS * 2 + 1 + 30 * 2)
 #else
 #define LOCAL_READS (LAYOUT_READS + 38 * 51 + 1)
 #define LOCAL_GUARDS (LAYOUT_GUARDS + 38 * 2 + 1)
@@ -93,6 +101,9 @@ enum id_case {
 #endif
 #ifdef HOST_CHIPID
     CHIP_CHECK, CHIP_BAD, CHIP_DROP, CHIP_RESTORE, CHIP_ROUTE,
+#endif
+#ifdef HOST_EROM
+    EROM_ID, EROM_BAD, EROM_DRIFT, EROM_ROUTE,
 #endif
     ID_END
 };
@@ -145,7 +156,11 @@ static unsigned id_cases(void)
 {
     switch (id_case) {
 #ifdef HOST_CHIPID
-    case CHIP_CHECK: return 6;
+#ifdef HOST_EROM
+    case EROM_ID: case EROM_ROUTE: return 2;
+    case EROM_BAD: return 8;
+#endif
+    case CHIP_CHECK: return CHIP_CHECKS;
     case CHIP_BAD: return 4;
 #endif
     case ID_RESOURCE: return 5;
@@ -205,7 +220,14 @@ static u32 id_read(void *p)
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     u32 word;
 #ifdef HOST_CHIPID
-    if (p == &chip_token) return chip_read();
+    if (p == chip_token) return chip_read();
+#ifdef HOST_EROM
+    if (p == chip_token + 0xfc / 4) return erom_read();
+    if (id_case == EROM_ROUTE && erom_loads == position && !injected) {
+        injected = true;
+        return ~0U;
+    }
+#endif
     if (id_case == CHIP_ROUTE && chip_loads && !injected) {
         injected = true;
         return ~0U;

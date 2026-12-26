@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-eight write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-nine write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 56 controls
+and config checker take `--wlan-release-test`. All 57 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3063,10 +3063,11 @@ The [training test](#first-training-attempt),
 [BAR sizing test](#sizing-the-memory-bars),
 [BAR assignment test](#temporary-bar-assignment),
 [combined layout test](#combined-address-layout),
-[memory decoding test](#memory-decoding) and
-[ChipCommon ID test](#one-chipcommon-id-read) each enable the link
-state machine once per temporary boot. The last six tests write
-endpoint configuration words. Only the last one reads BAR0 memory.
+[memory decoding test](#memory-decoding),
+[ChipCommon ID test](#one-chipcommon-id-read) and
+[NCI pointer test](#nci-enumeration-pointer) each enable the link
+state machine once per temporary boot. The last seven tests write
+endpoint configuration words. Only the last two read BAR0 memory.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
@@ -5239,6 +5240,78 @@ after the regular USB boot.
 [brcmf-soc]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c#L21
 [brcmf-reject]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c#L1038
 
+### NCI enumeration pointer
+
+The `erom` action extends the [ChipCommon ID read](#one-chipcommon-id-read)
+on the temporary release test kernel. It requests a 256-byte mapping
+within BAR0. A bus fault remains possible if the link drops.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-erom'
+ssh "$pixel" sh -s -- --expect erom < tools/shiba-wlan-pcie.sh
+```
+
+1. Require the full ID `60034398`, including the measured NCI type.
+   Leave the selector on ChipCommon at `18000000`.
+2. Read two 32-bit samples of the pointer at offset `fc` through host
+   address `604000fc`. Check the route after each load. Repeat the
+   window, SPROM control and command checks before accepting each
+   sample. These six configuration reads are additional to the
+   checks in the ID test.
+3. Require equal samples. For this diagnostic, restrict the result
+   to `18002000`–`18ffffff`, excluding the ChipCommon and reset
+   pages. Require a nonzero page offset divisible by eight.
+   The BCM4398 driver uses [two words per EROM1 entry][nci-words]
+   and [requires at least one entry][nci-count].
+4. Restore the commands, translation, BARs and original selector as
+   in the ID test. The value read from `fc` never becomes a mapping
+   or selector target. Keep DMA and firmware loading off.
+
+The reference driver [clears 12 low bits for EROM1 and 13 for the
+out-of-band router (OOBR)][nci-bases]. It [reads the router capability
+word][nci-router-count] to count the remaining cores. The [register
+layout][nci-router-reg] puts that word at offset zero and the
+[count mask][nci-router-mask] occupies the low five bits.
+
+[nci-words]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#263
+[nci-count]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#939
+[nci-bases]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#117
+[nci-router-count]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#969
+[nci-router-reg]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/hndoobr.h#89
+[nci-router-mask]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/hndoobr.h#78
+
+### Pixel 8 NCI pointer result
+
+The link reached Gen1 ×1 after two polls. The chip returned
+`60034398` again and both pointer reads returned `18007118`.
+The two host addresses below refer to the same ChipCommon page.
+
+```text
+BAR0 chipid=60034398 addr=60400000 reads=1 writes=0 cfg_checks=14
+BAR0 erom2=18007118 addr=604000fc reads=2 writes=0 cfg_checks=6 stable=1
+```
+
+Applying the BCM4398 layout to this pointer gives these backplane
+addresses. Neither target page was selected during the test.
+
+| Region | Address | Derivation |
+| --- | --- | --- |
+| OOB router | `18006000` | Clear the low 13 bits |
+| EROM1 | `18007000` | Clear the low 12 bits |
+| EROM2 | `18007118` | Value at ChipCommon offset `fc` |
+
+EROM1 spans `0x118` bytes, or **35 entries** at eight bytes each.
+This is a count derived from the pointer. The total also depends
+on the OOB router capability word. We have yet to read any core
+descriptors or the router capability.
+
+All 39 kernel records matched UART. PERST was high for 11 of 182
+pin samples. Both commands, translation, BARs and selector were
+restored. The controller parked at `05` across all six restore
+pairs. Eight isolated clock and controller checks matched. PMU
+`3ec8` read `000004c0` after isolation and `000000c0` twice after
+the regular USB boot.
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -5284,9 +5357,12 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Read only the [NCI enumeration ROM pointer](#pixel-8-chipcommon-id-result)
-   at offset `fc` on the same page. Validate the value before
-   attempting a new window selection or reading core descriptors.
+2. Confirm the [measured NCI pointer](#pixel-8-nci-pointer-result)
+   before a separate selection of the fixed OOB router page
+   `18006000`. Check its capability at offset zero twice. Compare
+   the low five bits and require a nonzero count before combining
+   it with the 35 entries inferred from the pointer. Defer reading
+   core descriptors until the count and page restoration are verified.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)

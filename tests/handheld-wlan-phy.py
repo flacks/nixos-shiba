@@ -55,6 +55,7 @@ assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-erom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-layout", 0200,' in source
@@ -161,7 +162,11 @@ static struct resource cfg_res = {0x60ffe000, 0x2000};
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4];
 static unsigned cfg_resource_fault;
 #ifdef HOST_CHIPID
-static u32 chip_token;
+#ifdef HOST_EROM
+static u32 chip_token[64];
+#else
+static u32 chip_token[1];
+#endif
 static bool chip_claimed, chip_mapped;
 #endif
 static u32 bridge_page[0xb48 / 4], outbound_page[0x41c / 4];
@@ -574,10 +579,10 @@ static void *ioremap(unsigned base, unsigned len)
     assert(low && claims == regions() && !sets);
 #ifdef HOST_CHIPID
     if (base == 0x60400000) {
-        assert(mapped == 8 && len == 4 && chip_claimed && !chip_mapped);
+        assert(mapped == 8 && len == sizeof(chip_token) && chip_claimed && !chip_mapped);
         if (cfg_resource_fault == 7) return NULL;
         chip_mapped = true;
-        return &chip_token;
+        return chip_token;
     }
 #endif
     if (!mapped) {
@@ -661,7 +666,7 @@ static void *pci_remap_cfgspace(unsigned base, unsigned len)
 static void iounmap(void *ptr)
 {
 #ifdef HOST_CHIPID
-    if (ptr == &chip_token) {
+    if (ptr == chip_token) {
         assert(mapped == 8 && chip_mapped && chip_claimed);
         chip_mapped = false;
         return;
@@ -3079,6 +3084,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
                     "-DHOST_CHIPID", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
+                    "-DHOST_CHIPID", "-DHOST_EROM", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3627,6 +3636,30 @@ for index, old, new in ((12, "18001000", "18002000"), (13, "18000000", "18001000
 for index in range(12, 18):
     invalid += ([*chipid_report[:index], *chipid_report[index+1:]],
                 [*chipid_report[:index], *chipid_report[index-1:]])
+erom = "BAR0 erom2=18101078 addr=604000fc reads=2 writes=0 cfg_checks=6 stable=1"
+erom_report = [*chipid_report[:17], chipid.replace("1ab34398", "60034398"), erom,
+               *chipid_report[18:-2], chipid_report[-2].replace(" chipid ", " erom "), perst]
+# Exercise the Pixel value and both ends of the accepted address range
+# independently of the pointer chosen by the simulated endpoint.
+erom_reports = [erom_report]
+for ptr in ("18007118", "18002008", "18fffff8"):
+    erom_reports.append([*erom_report[:18], erom.replace("18101078", ptr), *erom_report[19:]])
+valid += tuple(erom_reports)
+for index, old, new in ((17, "60034398", "10034398"), (17, "60034398", "60134398"),
+                        (18, "18101078", "18000008"), (18, "18101078", "18001008"),
+                        (18, "18101078", "19000008"), (18, "18101078", "18101000"),
+                        (18, "18101078", "18101004"), (18, "18101078", "1810107"),
+                        (18, "18101078", "181010780"), (18, "18101078", "18101z78"),
+                        (18, "604000fc", "604000f8"), (18, "reads=2", "reads=1"),
+                        (18, "writes=0", "writes=1"), (18, "stable=1", "stable=0"),
+                        (18, "cfg_checks=6", "cfg_checks=5"), (-2, "erom", "chipid")):
+    bad = erom_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != erom_report
+    invalid += (bad,)
+invalid += ([*erom_report[:18], *erom_report[19:]],
+            [*erom_report[:18], *erom_report[17:]],
+            [*erom_report[:17], erom, erom_report[17], *erom_report[19:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3888,7 +3921,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
-                    "selector": [selector_report, selector_zero], "page": [page_report], "chipid": [chipid_report],
+                    "selector": [selector_report, selector_zero], "page": [page_report],
+                    "chipid": [chipid_report], "erom": erom_reports,
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
 for kind, reports in expected_reports.items():
