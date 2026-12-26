@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-three write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-four write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 61 controls
+and config checker take `--wlan-release-test`. All 62 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3068,10 +3068,12 @@ The [training test](#first-training-attempt),
 [NCI pointer test](#nci-enumeration-pointer),
 [router test](#nci-router-capability),
 [first core test](#first-erom1-pair),
-[EROM1 inventory](#erom1-inventory) and
-[router inventory](#router-inventory) each enable the link state
-machine once per temporary boot. The last eleven tests write
-endpoint configuration words. Only the last six read BAR0 memory.
+[EROM1 inventory](#erom1-inventory),
+[router inventory](#router-inventory) and
+[EROM2 interface test](#erom2-router-interfaces) each enable the
+link state machine once per temporary boot. The last twelve tests
+write endpoint configuration words. Only the last seven read BAR0
+memory.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
@@ -5624,6 +5626,139 @@ isolation passed. PMU `3ec8` read `000004c0` after isolation and
 [nci-iface-fields]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#61
 [nci-iface-descriptor]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#68
 
+### EROM2 router interfaces
+
+The `erom2` action checks the [router inventory](#pixel-8-router-inventory)
+against the first 89 words of the interface table. Use the temporary
+release test image and the same preflight as for the other BAR0
+tests. A lost link can still cause a bus fault during a load.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-erom2'
+ssh "$pixel" sh -s -- --expect erom2 < tools/shiba-wlan-pcie.sh
+ssh "$pixel" "dmesg | grep -E 'shiba-wlan-pcie: BAR0 (iface-data|interfaces) '" > router.log
+python3 -B tools/shiba-wlan-erom2.py < router.log
+```
+
+1. Repeat the [first pair test](#first-erom1-pair). Require the
+   measured ChipCommon ID, pointer, router capability and both
+   DAP words. On page `18007000` read only the fixed offsets `118`
+   through `278` beyond that pair. Stop before `27c`, the first
+   interface advertised by DAP.
+2. Read each word twice before advancing. Stop on a mismatch or a
+   failed route check. Reject all ones except in the [PCIe address
+   limit](#pixel-8-router-interface-result). The 178 loads add 534
+   configuration reads after the DAP checks. Report data in order
+   after rollback, with four words per row and a final single word.
+3. Decode the [interface descriptors][nci-iface-descriptor] offline.
+   The host follows the [reference scan order][nci-walk] within each
+   measured interval. Check the owner, interface count, record length
+   and next boundary. A master has no address words. For a slave,
+   [add one to the region count][nci-regions] and consume each
+   [address descriptor][nci-addresses] in order. No node pointer,
+   address or length controls a hardware access.
+
+[nci-walk]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#1114
+[nci-regions]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#612
+[nci-addresses]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#703
+
+### Pixel 8 router interface result
+
+The first attempt stopped with `-ENODEV` after reaching L0. A
+second boot reported the first all-ones word at `174` on pass one.
+On both attempts configuration rollback succeeded and the regular
+USB boot restored PMU `3ec8` to `000000c0`.
+
+| Offset | Word | Meaning |
+| --- | --- | --- |
+| `164` | `610001c0` | PCIe slave, router entry `1c0`, two address regions |
+| `168` | `08000013` | First region, 128 MiB starting at `08000000` |
+| `16c` | `00000020` | Second region, 64-bit base and limit |
+| `170` | `80000000` | Upper half of the base |
+
+The two words at `174` and `178` hold the inclusive limit. An
+all-ones low word is valid here only after both samples of each
+of the four words above have matched. The high word may be all
+ones only when the low word also read all ones twice. The same
+values in a node pointer or with a different descriptor stop the
+test. Configuration checks still run after each read. The
+[reference scanner][nci-sentinel] checks for the end marker at
+the start of a core, outside this address field.
+
+The next boot returned both halves of the limit as `ffffffff`.
+All 89 words agreed on both reads. The 30 interfaces consist of
+13 masters and 17 slaves describing 23 address regions. Each
+descriptor's high nibble gives the distance in words **from the
+second word** to the next interface. For example, the descriptor
+at `164` gives six words, landing at `17c`. All 30 boundaries match
+the sequential decode, including the transition to DAP at `27c`.
+
+```text
+BAR0 interfaces words=89 last=278 reads=178 writes=0 cfg_checks=534 stable=1
+```
+
+Interface offsets use page `18007000`. Router offsets use
+`18006000`. BP is the backplane ID. Every node had type zero.
+Ranges are inclusive backplane addresses in hex. The test
+read descriptors only and left the advertised registers alone.
+
+| Interface | Router | Core | Role | BP | Node | Address regions |
+| --- | --- | --- | --- | ---: | --- | --- |
+| `118` | `140` | `CC` | master | 0 | `1851a000` | — |
+| `120` | `140` | `CC` | slave | 3 | `1851e000` | `18000000–18000fff` |
+| `12c` | `140` | `CC` | slave | 0 | `1851c000` | `18440000–18446fff`, `1c000000–1fffffff` |
+| `140` | `1c0` | `PCIE2` | master | 0 | `1851b000` | — |
+| `148` | `1c0` | `PCIE2` | slave | 3 | `1851e000` | `18001000–18001fff`, `18002000–18002fff`, `18003000–18003fff`, `1800d000–1800dfff` |
+| `160` | `1c0` | `PCIE2` | slave | 0 | `1851d000` | `08000000–0fffffff`, `8000000000000000–ffffffffffffffff` |
+| `17c` | `240` | `ARMCA7` | master | 0 | `18504000` | — |
+| `184` | `240` | `ARMCA7` | slave | 2 | `18508000` | `18080000–18080fff` |
+| `190` | `2c0` | `D11` | master | 0 | `18523000` | — |
+| `198` | `2c0` | `D11` | master | 0 | `18524000` | — |
+| `1a0` | `2c0` | `D11` | master | 0 | `18525000` | — |
+| `1a8` | `2c0` | `D11` | slave | 5 | `18528000` | `18082000–18083fff` |
+| `1b4` | `2c0` | `D11` | slave | 0 | `18526000` | `e8000000–e87fffff` |
+| `1c0` | `340` | `D11` | master | 0 | `1850c000` | — |
+| `1c8` | `340` | `D11` | master | 0 | `1850d000` | — |
+| `1d0` | `340` | `D11` | master | 0 | `1850e000` | — |
+| `1d8` | `340` | `D11` | slave | 6 | `18511000` | `18084000–18085fff` |
+| `1e4` | `340` | `D11` | slave | 0 | `1850f000` | `e8800000–e8ffffff` |
+| `1f0` | `3c0` | `D11` | master | 0 | `18531000` | — |
+| `1f8` | `3c0` | `D11` | slave | 7 | `18534000` | `18086000–18087fff` |
+| `204` | `3c0` | `D11` | slave | 0 | `18532000` | `e9000000–e97fffff` |
+| `210` | `440` | `D11_SAQM` | master | 0 | `1852c000` | — |
+| `218` | `440` | `D11_SAQM` | slave | 8 | `1852d000` | `18081000–18081fff` |
+| `224` | `4c0` | `SYSMEM` | slave | 2 | `18508000` | `18088000–18088fff` |
+| `230` | `4c0` | `SYSMEM` | slave | 0 | `18505000` | `00000000–0029ffff`, `002a0000–0069ffff` |
+| `244` | `540` | `BT` | master | 0 | `18515000` | — |
+| `24c` | `540` | `BT` | slave | 0 | `18516000` | `19000000–19ffffff` |
+| `258` | `640` | `GCI` | slave | 4 | `1851f000` | `18010000–18013fff` |
+| `264` | `640` | `GCI` | slave | 0 | `1853c000` | `1a000000–1a01dfff` |
+| `274` | `640` | `GCI` | master | 0 | `1853b000` | — |
+
+None of the 11 router entries has the bridge bit set. For those
+cores the [reference mapping function][nci-map] uses region zero
+of the first slave on a [PMNI backplane][nci-pmni] (IDs 2 through 8).
+This gives nine candidate register windows. BT at `540` has only a
+BP 0 slave and BT at `5c0` has no interfaces.
+
+ChipCommon and PCIe share node `1851e000` with different regions.
+Their first bases, `18000000` and `18001000`, match the two pages
+seen in the [ChipCommon page test](#pixel-8-chipcommon-page-result).
+Cortex-A7 and system memory also share a node. Keep the router
+offset as the identity when matching interfaces. The three D11
+cores each have an 8 KiB register window on backplanes 5, 6 and 7.
+
+The Gen1 ×1 link reached L0 in two polls. The driver restored the
+commands, translation, BARs and selector. All six restore pairs
+stayed at `05`. PERST was high in 19 of 182 samples. All 67 records
+matched UART and eight checks after isolation passed. PMU `3ec8`
+read `000004c0` after isolation and `000000c0` twice after reboot.
+
+[nci-map]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#1587
+[nci-pmni]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#648
+
+[nci-sentinel]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#1090
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -5669,14 +5804,14 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Test the [router inventory](#pixel-8-router-inventory) against
-   EROM2. Recheck the chip, pointer, capability and DAP descriptor.
-   Use a fixed range on page `18007000` from `118` through `278`
-   inclusive, stopping before DAP's first interface. Read each
-   word twice, stop on drift and check the [descriptor fields][nci-iface-descriptor]
-   offline. Verify the router offsets and interface counts,
-   including the zero-interface entry at `5c0`. Do not dereference
-   any node pointer or slave address.
+2. Extend the [interface capture](#pixel-8-router-interface-result)
+   to the [EROM1 cores](#pixel-8-erom1-inventory). The first 34 entries
+   have a known upper boundary at `430`, where the last entry starts.
+   First check the fixed interval from `27c` through `42c` inclusive
+   on page `18007000`. Check EROM1 ownership and descriptor lengths
+   offline. Establish the final record length separately before
+   extending the interval. Do not follow pointers or access the
+   advertised registers.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)

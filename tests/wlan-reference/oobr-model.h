@@ -8,6 +8,16 @@ static u32 target_page(void)
 }
 static unsigned router_idle, router_switches, router_checks, router_loads;
 
+#ifdef HOST_EROM2
+/* Exercise both limit words on success and drift. Keep the fault sweep
+ * on a plain counter so it must reject all ones even at those offsets. */
+static u32 iface_word(unsigned word)
+{
+    static const u32 end[] = {0x610001c0, 0x08000013, 0x20, 0x80000000, ~0U, ~0U};
+    return word >= 19 && word <= 24 ? end[word - 19] : word;
+}
+#endif
+
 static void router_off(void)
 {
     assert(chip_switches == 2 && chip_loads == 1 && chip_checks == 12 && erom_loads == 2);
@@ -47,7 +57,16 @@ static u32 router_read(void)
     if (core_page) {
         unsigned entry = (router_loads - 1) / 4;
         unsigned field = (router_loads - 1) % 2;
-#ifdef HOST_EROM1
+#ifdef HOST_EROM2
+        if (router_loads > 4) {
+            unsigned word = (router_loads - 5) / 2;
+            if (id_case == CORE_FAULT) return position == router_loads ? ~0U : word;
+            if (id_case == CORE_DRIFT && position == word + 3 && !(router_loads % 2))
+                return iface_word(word) ^ 1;
+            return iface_word(word);
+        }
+#endif
+#if defined(HOST_EROM1) || defined(HOST_EROM2)
         u32 value = field ? 0x4000 + 8 * entry : 0x21000 + entry;
         if (!entry) {
             value = field ? 0x227c : 0x65;
@@ -165,7 +184,20 @@ static void router_result(void)
             unsigned expected = CORE_LOADS;
             if (id_case == CORE_BAD) expected = position == 1 ? 1U : 2U;
             if (id_case == CORE_DRIFT) expected = 4 * ((position - 1) / 2) + 3 + (position - 1) % 2;
-#ifdef HOST_EROM1
+#ifdef HOST_EROM2
+            if (id_case == CORE_DRIFT && position > 2) expected = 2 * position;
+            if (id_case == CORE_FAULT && position > 4) {
+                unsigned n = (position - 5) / 2;
+                char expected_line[144];
+                snprintf(expected_line, sizeof(expected_line),
+                         "BAR0 iface all-ones offset=%03x pass=%u prior=%08x/%08x/%08x/%08x\n",
+                         0x118 + 4 * n, 1 + (position - 5) % 2,
+                         n >= 4 ? n - 4 : 0, n >= 3 ? n - 3 : 0,
+                         n >= 2 ? n - 2 : 0, n ? n - 1 : 0);
+                assert(errors && !strcmp(messages[0], expected_line));
+            }
+#endif
+#if defined(HOST_EROM1) || defined(HOST_EROM2)
             if (id_case == CORE_FIRST) expected = 4;
             if (id_case == CORE_EMPTY) expected = 4 * position - 2;
             if (id_case == CORE_FAULT) expected = position;

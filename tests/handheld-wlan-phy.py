@@ -59,6 +59,7 @@ assert 'debugfs_create_file("shiba-wlan-erom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-oobr", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-coreinfo", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-erom1", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-erom2", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-oobr-cores", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
@@ -168,6 +169,8 @@ static unsigned cfg_resource_fault;
 #ifdef HOST_CHIPID
 #ifdef HOST_OOBR_CORES
 static u32 chip_token[0x648 / 4];
+#elif defined(HOST_EROM2)
+static u32 chip_token[0x27c / 4];
 #elif defined(HOST_EROM1)
 static u32 chip_token[70];
 #elif defined(HOST_EROM)
@@ -3112,6 +3115,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
+                    "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-DHOST_COREINFO", "-DHOST_EROM2",
+                    "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
                     "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-DHOST_OOBR_CORES",
                     "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
@@ -3786,6 +3794,40 @@ for core, iface in ((0, 0), (0xffffffff, 1), (1, 0xffffffff)):
     invalid += ([*router_cores[:31], router_entry(10, core, iface), *router_cores[32:]],)
 invalid += ([*router_cores[:21], *reversed(router_rows), *router_cores[32:]],
             [*router_cores[:32], router_entry(11, 1, 1), *router_cores[32:]])
+iface_rows = [f"BAR0 iface-data {0x118 + 4*i:03x}=" +
+              "/".join(f"{word:08x}" for word in range(i, min(89, i+4))) for i in range(0, 89, 4)]
+iface_totals = "BAR0 interfaces words=89 last=278 reads=178 writes=0 cfg_checks=534 stable=1"
+interfaces = [*dap[:23], *iface_rows, iface_totals, *dap[23:-2],
+              dap[-2].replace(" coreinfo ", " erom2 "), perst]
+valid += (interfaces,)
+limit_report = interfaces.copy()
+limit_report[27:30] = [
+    "BAR0 iface-data 158=00000010/00000011/00000012/610001c0",
+    "BAR0 iface-data 168=08000013/00000020/80000000/ffffffff",
+    "BAR0 iface-data 178=ffffffff/00000019/0000001a/0000001b",
+]
+valid += (limit_report,)
+for i, word in ((27, "610001c0"), (28, "08000013"), (28, "00000020"),
+                (28, "80000000"), (28, "ffffffff")):
+    bad = limit_report.copy()
+    bad[i] = bad[i].replace(word, word[:-1] + "1")
+    assert bad != limit_report
+    invalid += (bad,)
+for index, old, new in ((23, "118=", "11c="), (23, "00000000", "ffffffff"), (31, "00000020", "0000002g"),
+                        (24, "00000004/", ""), (25, "00000008", "000000008"),
+                        (45, "278=", "27c="), (45, "00000058", "00000058/00000059"),
+                        (45, "00000058", "ffffffff"), (46, "words=89", "words=88"),
+                        (46, "last=278", "last=27c"), (46, "reads=178", "reads=179"),
+                        (46, "writes=0", "writes=1"), (46, "cfg_checks=534", "cfg_checks=535"),
+                        (46, "stable=1", "stable=0"), (-2, "erom2", "erom1")):
+    bad = interfaces.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != interfaces
+    invalid += (bad,)
+for first in (first_pair(0x66, 0x227c), first_pair(0x65, 0x227d)):
+    invalid += ([*interfaces[:22], first, *interfaces[23:]],)
+invalid += ([*interfaces[:23], *reversed(iface_rows), *interfaces[46:]],
+            [*interfaces[:46], iface_rows[-1], *interfaces[46:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -4049,7 +4091,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
-                    "coreinfo": core_reports, "erom1": [table], "oobr-cores": [router_cores],
+                    "coreinfo": core_reports, "erom1": [table], "erom2": [interfaces, limit_report],
+                    "oobr-cores": [router_cores],
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
 for kind, reports in expected_reports.items():

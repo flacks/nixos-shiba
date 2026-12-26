@@ -63,6 +63,8 @@ assert "u32 offset = base + i * sizeof(u32);" in source
 assert "regs->oobr_cores_test ? SHIBA_OOBR_OFFSET(entry)" in source
 assert "entry * sizeof(*regs->coreinfo)" in source
 assert "size = SHIBA_OOBR_LAST + sizeof(u32);" in source
+assert "size = SHIBA_EROM2_END;" in source
+assert "u32 offset = SHIBA_EROM2_START + i * sizeof(u32);" in source
 assert "sizeof(regs->coreinfo) != SHIBA_NCI_EROM2 - SHIBA_NCI_EROM1" in source
 assert len(re.findall(r"regs->bar0\b", source)) == 5
 assert "regs->bar0 + regs->erom2" not in source
@@ -654,6 +656,8 @@ coreinfo_setter = source[source.index("static int shiba_wlan_coreinfo_set"):sour
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_coreinfo_fops")]
 erom1_setter = source[source.index("static int shiba_wlan_erom1_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_erom1_fops")]
+erom2_setter = source[source.index("static int shiba_wlan_erom2_set"):source.index(
+    "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_erom2_fops")]
 oobr_cores_setter = source[source.index("static int shiba_wlan_oobr_cores_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_oobr_cores_fops")]
 bars_setter = source[source.index("static int shiba_wlan_bars_set"):source.index(
@@ -749,6 +753,7 @@ int main(void)
     assert(shiba_wlan_oobr_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_coreinfo_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_erom1_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_erom2_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_oobr_cores_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_bars_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_assign_set(NULL, 0) == -EINVAL);
@@ -846,6 +851,8 @@ int main(void)
         assert(shiba_wlan_coreinfo_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_EROM1)
         assert(shiba_wlan_erom1_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_EROM2)
+        assert(shiba_wlan_erom2_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_OOBR_CORES)
         assert(shiba_wlan_oobr_cores_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_BARS)
@@ -931,6 +938,7 @@ int main(void)
     assert(shiba_wlan_oobr_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_coreinfo_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_erom1_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_erom2_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_oobr_cores_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_bars_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_assign_set(NULL, 1) == -EALREADY);
@@ -997,6 +1005,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_OOBR"), ("-EIO", "SHIBA_WLAN_OOBR"),
                              ("0", "SHIBA_WLAN_COREINFO"), ("-EIO", "SHIBA_WLAN_COREINFO"),
                              ("0", "SHIBA_WLAN_EROM1"), ("-EIO", "SHIBA_WLAN_EROM1"),
+                             ("0", "SHIBA_WLAN_EROM2"), ("-EIO", "SHIBA_WLAN_EROM2"),
                              ("0", "SHIBA_WLAN_OOBR_CORES"), ("-EIO", "SHIBA_WLAN_OOBR_CORES"),
                              ("0", "SHIBA_WLAN_BARS"), ("-EIO", "SHIBA_WLAN_BARS"),
                              ("0", "SHIBA_WLAN_ASSIGN"), ("-EIO", "SHIBA_WLAN_ASSIGN"),
@@ -1019,7 +1028,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
                        linkdown_setter + pending_setter + qch_setter + mnak_setter + port_setter +
                        cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter +
-                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + trigger,
+                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + erom2_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
 controls = re.findall(r'debugfs_create_file\("shiba-wlan-[\w-]+", 0200, NULL, NULL,\s+&shiba_wlan_(\w+)_fops', source)

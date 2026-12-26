@@ -71,7 +71,9 @@ static const u32 cap_words[] = {
 #define ROUTER_READS 0U
 #define ROUTER_GUARDS 0U
 #endif
-#ifdef HOST_EROM1
+#ifdef HOST_EROM2
+#define CORE_LOADS (4U + 89U * 2)
+#elif defined(HOST_EROM1)
 #define CORE_LOADS 140U
 #else
 #define CORE_LOADS 4U
@@ -144,7 +146,7 @@ enum id_case {
 #ifdef HOST_COREINFO
     CORE_CAP, CORE_RECHECK, CORE_DROP, CORE_CHECK, CORE_BAD, CORE_DRIFT, CORE_ROUTE, CORE_FOREIGN,
 #endif
-#ifdef HOST_EROM1
+#if defined(HOST_EROM1) || defined(HOST_EROM2)
     CORE_FIRST, CORE_EMPTY, CORE_FAULT,
 #endif
     ID_END
@@ -219,9 +221,13 @@ static unsigned id_cases(void)
     case CORE_BAD: return 3;
     case CORE_CHECK: return 3 + 3 * CORE_LOADS;
     case CORE_ROUTE: return CORE_LOADS;
-#ifdef HOST_EROM1
+#if defined(HOST_EROM1) || defined(HOST_EROM2)
     case CORE_FIRST: return 2;
+#ifdef HOST_EROM2
+    case CORE_EMPTY: return 1;
+#else
     case CORE_EMPTY: return 35;
+#endif
     case CORE_FAULT: return CORE_LOADS;
 #endif
 #endif
@@ -294,6 +300,12 @@ static u32 id_read(void *p)
     if (core_page) {
         for (unsigned i = 0; i < ARRAY_SIZE(chip_token); i++) {
             if (p != chip_token + i) continue;
+#ifdef HOST_EROM2
+            if (router_loads >= 4) {
+                assert(i == 0x118 / 4 + (router_loads - 4) / 2);
+                return router_read();
+            }
+#endif
             assert(i == 2 * (router_loads / 4) + router_loads % 2);
             return router_read();
         }
