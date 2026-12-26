@@ -180,6 +180,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-pci-discovery.patch
       ../patches/shiba-wlan-root-extcfg.patch
       ../patches/shiba-wlan-rrs.patch
+      ../patches/shiba-wlan-rrs-test.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

@@ -142,10 +142,12 @@ on private buses with configuration writes blocked. The
 [size check](docs/wlan-pcie.md#pixel-8-configuration-size-result)
 reported 4 KiB for each device after reading the first extended
 header on each side. The [root port](docs/wlan-pcie.md#pixel-8-retry-control-result)
-supports retry visibility with the feature currently disabled.
-Both Command words stayed zero. The [host model](docs/wlan-pcie.md#single-device-setup-before-registration)
-predicts a write to enable retry visibility, four interrupt mask
-writes and a separate [link retrain](docs/wlan-pcie.md#common-clock-during-link-initialization)
+advertises retry visibility. With Wi-Fi held in reset, the Pixel
+[enabled and restored it](docs/wlan-pcie.md#pixel-8-retry-visibility-result)
+using two 16-bit writes. The root Command word stayed zero.
+The [host model](docs/wlan-pcie.md#single-device-setup-before-registration)
+also predicts four interrupt mask writes and a separate
+[link retrain](docs/wlan-pcie.md#common-clock-during-link-initialization)
 during PCI discovery and link initialization.
 Linux's [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
 and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration)

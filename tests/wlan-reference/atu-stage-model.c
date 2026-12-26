@@ -51,7 +51,7 @@ static const unsigned int offsets[] = {0x10, 0x14, 0x38, 0x1c, 0x28};
 static const u32 originals[] = {4, 0, 0, 0, 0};
 static const u32 requests[] = {~0U, ~0U, 0xfffff800, 0xe0f0, ~0U};
 static const u32 implemented[] = {0xffff0004, 0xff, 0xffff8000, 0xe0f0, 0xff};
-static bool sizing, serr;
+static bool sizing, serr, rrs;
 static unsigned int restore_reads, restore_guards, retry_reads, retry_guards;
 static u32 response[5], masks[5], idle[ARRAY_SIZE(bridge)];
 static unsigned int recovery, half_reads;
@@ -84,6 +84,7 @@ static void size_write(u32 value, void *addr, bool half)
 
 static u32 readl(const void *addr)
 {
+    assert(!rrs || addr != &bridge[0x90/4]);
     if (++reads == bad_read)
         return sizing ? (*(const u32 *)addr ^ 1) : ~0U;
     if (memory && addr == &bridge[8] && bridge[8] == BRIDGE_MEM &&
@@ -104,7 +105,7 @@ static u32 readl(const void *addr)
 
 static void writel(u32 value, void *addr)
 {
-    assert(!serr);
+    assert(!serr && !rrs);
     if (sizing) {
         size_write(value, addr, false);
         return;
@@ -192,6 +193,13 @@ static int shiba_decode_cycle(struct shiba_phy_io *r, const struct shiba_train_t
 
 static u32 readw(const void *addr)
 {
+    if (rrs) {
+        bool high = addr == (unsigned char *)bridge + 0x8e;
+        assert(high || addr == &bridge[0x8c/4]);
+        half_reads++;
+        u32 sample = (bridge[0x8c/4] >> (high ? 16 : 0)) & 0xffff;
+        return sample ^ (++reads == bad_read);
+    }
     if (serr) {
         assert(addr == (unsigned char *)bridge + 0x3e);
         half_reads++;
@@ -205,13 +213,19 @@ static u32 readw(const void *addr)
 static void writew(u32 val, void *addr)
 {
     assert(sizing && val <= 0xffff);
-    if (serr) {
-        assert(addr == (unsigned char *)bridge + 0x3e && writes < 3);
-        assert(val == (writes ? 0 : 2) && !elbi[0x54/4]);
+    if (serr || rrs) {
+        unsigned int offset = rrs ? 0x8c : 0x3e;
+        unsigned int index = offset / 4;
+        unsigned int shift = rrs ? 0 : 16;
+        u32 set = rrs ? 0x10 : 2;
+        assert(addr == (unsigned char *)bridge + offset && writes < 3);
+        assert(val == (writes ? 0 : set) && !elbi[0x54/4]);
         assert(!memcmp(atu, saved, sizeof(atu)));
-        assert(!memcmp(bridge, idle, 15 * sizeof(u32)));
-        assert(!memcmp(bridge + 16, idle + 16, sizeof(bridge) - 16 * sizeof(u32)));
-        assert(bridge[15] == (writes && drop != 1 ? 0x000201ff : 0x1ff));
+        for (unsigned int i = 0; i < ARRAY_SIZE(bridge); i++) {
+            u32 expected = idle[i];
+            if (i == index && writes && drop != 1) expected |= set << shift;
+            assert(bridge[i] == expected);
+        }
         if (++writes == 2) {
             restore_reads = reads;
             restore_guards = guards;
@@ -221,11 +235,11 @@ static void writew(u32 val, void *addr)
             retry_guards = guards;
         }
         if (writes == drop || (stuck && writes > 1)) {
-            if (foreign) bridge[15] = foreign;
+            if (foreign) bridge[index] = foreign;
             if (interference) atu[interference/4] = BIT(31);
             return;
         }
-        bridge[15] = (val << 16) | (bridge[15] & 0xffff);
+        bridge[index] = (val << shift) | (bridge[index] & ~(0xffffU << shift));
         return;
     }
     size_write(val, addr, true);
@@ -414,7 +428,7 @@ static void start_size(void)
 {
     reset();
     sizing = true;
-    serr = false;
+    serr = rrs = false;
     recovery = half_reads = 0;
     bridge[2] = 1;
     bridge[4] = 4;
@@ -595,6 +609,109 @@ static void exercise_serr(void)
            nr, ng, last - first + glast - gfirst);
 }
 
+static void start_rrs(void)
+{
+    start_size();
+    rrs = true;
+    bridge[0x70/4] = 0x00420010;
+    bridge[0x8c/4] = 0x00010000;
+    memcpy(idle, bridge, sizeof(bridge));
+}
+
+static int run_rrs(void)
+{
+    u32 header[ARRAY_SIZE(shiba_size_idle)];
+    memcpy(header, shiba_size_idle, sizeof(header));
+    return shiba_bridge_rrs(&regs, header);
+}
+
+static void exercise_rrs(void)
+{
+    start_rrs();
+    assert(!run_rrs() && half_reads == 6 && writes == 2 && !errors);
+    check_idle();
+    unsigned int nr = reads, ng = guards;
+    for (unsigned int i = 1; i <= nr; i++) {
+        start_rrs();
+        bad_read = i;
+        assert(run_rrs() < 0 && writes != 1 && writes <= 2);
+        check_idle();
+    }
+    for (unsigned int i = 1; i <= ng; i++) {
+        start_rrs();
+        bad_guard = i;
+        assert(run_rrs() < 0 && writes != 1 && writes <= 2);
+        check_idle();
+    }
+    start_rrs();
+    drop = 1;
+    assert(run_rrs() == -EIO && writes == 1 && errors == 1);
+    check_idle();
+    start_rrs();
+    drop = 2;
+    assert(run_rrs() == -EAGAIN && writes == 3 && !errors);
+    check_idle();
+    unsigned int first = restore_reads, last = retry_reads;
+    unsigned int gfirst = restore_guards, glast = retry_guards;
+    assert(last > first && glast > gfirst);
+    /* A false sample of the first restore must never be enough to
+     * confirm a change. Corrupt each guard for the retry separately.
+     */
+    for (unsigned int i = first + 1; i <= last; i++) {
+        start_rrs();
+        drop = 2;
+        bad_read = i;
+        int ret = run_rrs();
+        assert(ret < 0);
+        if (writes == 3) {
+            assert(ret == -EAGAIN && i <= first + 2);
+            check_idle();
+        } else {
+            assert(writes == 2 && errors == 1 && bridge[0x8c/4] == 0x10010);
+        }
+    }
+    for (unsigned int i = gfirst + 1; i <= glast; i++) {
+        start_rrs();
+        drop = 2;
+        bad_guard = i;
+        assert(run_rrs() == -EIO && writes == 2 && errors == 1);
+    }
+    start_rrs();
+    stuck = true;
+    assert(run_rrs() == -EIO && writes == 3 && errors == 1 && bridge[0x8c/4] == 0x10010);
+    for (unsigned int i = 0; i < 32; i++) {
+        for (unsigned int j = 0; j < 2; j++) {
+            start_rrs();
+            bridge[(j ? 0x8c : 0x70)/4] ^= BIT(i);
+            assert(run_rrs() == -EBUSY && !writes);
+        }
+        for (unsigned int n = 1; n <= 2; n++) {
+            start_rrs();
+            drop = n;
+            foreign = 0x10010 ^ BIT(i);
+            int ret = run_rrs();
+            assert((n == 2 && i == 4 ? !ret : ret < 0));
+            assert(writes == n && bridge[0x8c/4] == foreign);
+        }
+    }
+    for (unsigned int i = 0; i < 3; i++) {
+        start_rrs();
+        drop = 2;
+        interference = i * 0x200 + 4;
+        assert(run_rrs() == -EIO && writes == 2 && errors == 1);
+    }
+    for (unsigned int i = 0; i < 4; i++) {
+        start_rrs();
+        if (i == 0) regs.clkreq = atu;
+        if (i == 1) regs.cfg = atu;
+        if (i == 2) regs.layout_test = true;
+        if (i == 3) regs.retained = BIT(10);
+        assert(run_rrs() == -EBUSY && !writes);
+    }
+    printf("Bridge RRS passed %u read faults, %u guard faults, %u retry faults and 128 changed words.\n",
+           nr, ng, last - first + glast - gfirst);
+}
+
 int main(void)
 {
     exercise(false);
@@ -629,4 +746,5 @@ int main(void)
     exercise_memory();
     exercise_size();
     exercise_serr();
+    exercise_rrs();
 }

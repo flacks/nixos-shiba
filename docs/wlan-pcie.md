@@ -6766,6 +6766,59 @@ at `05` through six restore pairs and passed eight isolation checks.
 The regular NixOS kernel read PMU `3ec8` as `000000c0` twice before
 and twice after the USB test.
 
+### Root retry visibility under reset
+
+Reproduce the [Linux enable write][rrs-enable] with Wi-Fi powered
+off, PERST held low and link training disabled. Use the
+[release preflight](#one-endpoint-reset-release) on a fresh USB
+test boot. Run the action once and reboot after any attempt.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-bridge-rrs'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect bridge-rrs < tools/shiba-wlan-pcie.sh
+```
+
+1. Require the [original bridge header](#pixel-8-bridge-result),
+   closed outbound regions, zero Command and the PCI Express
+   capability header `00420010` at `70`. Check Root Capabilities
+   (`8e`) and Root Control (`8c`) as two halfwords and as a
+   shared dword. Require `00010000`.
+2. Write `0010` to Root Control with a 16-bit access. Require
+   `00010010` using the same checks. If the first check fails,
+   repeat it once to decide whether the value can be restored.
+   Never overwrite an unexpected value.
+3. Restore `0000` with another 16-bit write. Require `00010000`
+   again and check the bridge and isolation guards. If the
+   restore is unconfirmed, allow one more clear only after all
+   guards pass and the register pair still reads `00010010`.
+   Either retry makes the test fail. Leave Root Status untouched.
+
+The [host model](../tests/wlan-reference/atu-stage-model.c)
+covers 228 read faults, 44 guard failures, 136 faults during
+restore retries and 128 single-bit changes to register values.
+
+### Pixel 8 retry visibility result
+
+The root port accepted both 16-bit writes on the first attempt.
+
+```text
+DBI RRS 8c=0000/0010/0000 8e=0001 width=16 writes=2 cmd=0
+```
+
+Root Capabilities remained `0001` and the shared dword read
+`00010000`, `00010010` and `00010000` in order. The other 22
+records matched the [bridge test](#pixel-8-bridge-result).
+UART matched all 23 records. PERST read low in all 182 samples,
+including 15 with the pin configured as an output. Wi-Fi
+stayed off. All eight clock and controller checks matched after
+isolation. PMU `3ec8` read `000000c0` twice before the test and
+twice on the regular NixOS USB boot afterward.
+
+This confirms that Linux can change and restore the visibility
+bit. The link stayed down, so the test leaves the handling of a
+real retry completion unverified.
+
 ### Endpoint wake enable test
 
 Use the [release preflight](#one-endpoint-reset-release) on a fresh
@@ -6887,6 +6940,8 @@ Two steps can write configuration space before sizing the BARs.
   tries both capability values. If the write fails, Linux still
   sets `config_rrs_sv`. The [Pixel measurements](#pixel-8-retry-control-result)
   select the supported case with visibility initially disabled.
+  The [isolated write test](#pixel-8-retry-visibility-result)
+  confirmed the enable and restore on that port.
 * [The INTx mask check][intx-mask] reads Command at `04`, toggles
   bit 10, reads it back and restores the original word. For both
   devices the modeled 16-bit writes are `0400` and `0000`. Linux
@@ -7316,10 +7371,14 @@ steps to a future host driver.
    found distinct extended headers on both functions.
    The [retry control check](#pixel-8-retry-control-result)
    confirmed RRS support and zero Command words on both ends.
-   Next test setting and restoring only Root Control bit 4 with
-   the endpoint held in reset. Verify both words after each write.
-   Check [INTx masking](#single-device-setup-before-registration)
-   separately, then account for the [common-clock retrain](#common-clock-during-link-initialization)
+   The [root port test](#pixel-8-retry-visibility-result) set and
+   restored Root Control bit 4 with the endpoint held in reset.
+   Next test [INTx masking](#single-device-setup-before-registration)
+   on the root port under reset. Toggle only Command bit 10
+   (`0000` → `0400` → `0000`) with 16-bit writes and verify Status
+   remains `0010`. Keep decoding and bus mastering off. Test the
+   endpoint separately on a live link, then account for the
+   [common-clock retrain](#common-clock-during-link-initialization)
    before allowing a live slot scan. Keep the discovery path read-only.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.

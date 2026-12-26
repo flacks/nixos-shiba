@@ -79,6 +79,7 @@ assert 'debugfs_create_file("shiba-wlan-atu-toggle", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-mem", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-serr", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-bridge-rrs", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3033,7 +3034,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     # Exercise the actual DBI comparisons, address writes and reverse unwind.
     stage = [next(line for line in source.splitlines() if line.startswith("#define " + name + "\t"))
-             for name in ("SHIBA_APP_LTSSM_ENABLE", "SHIBA_ATU_LAST_CTRL", "SHIBA_ATU_OUTBOUND", "SHIBA_ROOT_MASKS")]
+             for name in ("SHIBA_APP_LTSSM_ENABLE", "SHIBA_ATU_LAST_CTRL", "SHIBA_ATU_OUTBOUND", "SHIBA_ROOT_MASKS", "SHIBA_EXP_CAP")]
     stage += [source[source.index("static const u32 shiba_bridge_offsets"):source.index("struct shiba_route {")],
               source[source.index("static int shiba_bridge_read("):source.index("static int shiba_port_read(")]]
     start = source.index("struct shiba_route {")
@@ -4359,7 +4360,9 @@ toggle_reports = []
 bridge_mem_reports = []
 bridge_size_reports = []
 bridge_serr_reports = []
+bridge_rrs_reports = []
 serr_marker = "DBI SERR 3e=0000/0002/0000 3c=000201ff width=16 writes=2 cmd=0"
+rrs_marker = "DBI RRS 8c=0000/0010/0000 8e=0001 width=16 writes=2 cmd=0"
 size_marker = "DBI size 10=ffff0004 14=000000ff 38=ffff8000 1c=e0f0 28=ffffffff pairs=5 restored=5 cmd=0"
 size_zero = "DBI size 10=00000004 14=00000000 38=00000000 1c=0000 28=00000000 pairs=5 restored=5 cmd=0"
 bridge_mem_marker = "DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3"
@@ -4403,7 +4406,19 @@ for tail in (locks[1:], cal_cleanup[1:]):
     bridge_size_reports += [sized_bridge, zero_bridge]
     serr_bridge = [*fixed_pair, *safe_bridge, serr_marker, *tail]
     bridge_serr_reports.append(serr_bridge)
-    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge)
+    rrs_bridge = [*fixed_pair, *safe_bridge, rrs_marker, *tail]
+    bridge_rrs_reports.append(rrs_bridge)
+    invalid += ([*fixed_pair, *bridge_words, rrs_marker, *tail],
+                [*fixed_pair, *safe_bridge, rrs_marker, rrs_marker, *tail])
+    for field, wrong in (("0000/0010", "0010/0010"), ("0000/0010", "0000/0000"),
+                         ("0010/0000", "0010/0010"), ("8c=", "8e="), ("8e=0001", "8e=0000"),
+                         ("width=16", "width=32"), ("writes=2", "writes=3"), ("cmd=0", "cmd=2"),
+                         ("003c=000001ff", "003c=000201ff"), ("300404=0", "300404=8"),
+                         (rrs_marker, "bridge-rrs")):
+        bad = [record.replace(field, wrong) for record in rrs_bridge]
+        assert bad != rrs_bridge
+        invalid += (bad,)
+    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge, rrs_bridge)
     invalid += ([*fixed_pair, *bridge_words, serr_marker, *tail],)
     for field, wrong in (("0000/0002", "0002/0002"), ("0000/0002", "0000/0042"),
                          ("0002/0000", "0002/0002"), ("3c=000201ff", "3c=00020100"),
@@ -4501,7 +4516,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
                     "link-state": state_reports, "bridge": bridge_reports, "atu-stage": stage_reports,
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports,
-                    "bridge-size": bridge_size_reports, "bridge-serr": bridge_serr_reports, "route": route_reports,
+                    "bridge-size": bridge_size_reports, "bridge-serr": bridge_serr_reports,
+                    "bridge-rrs": bridge_rrs_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],
