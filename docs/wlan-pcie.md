@@ -3042,9 +3042,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty-two write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty-three write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 70 controls
+and config checker take `--wlan-release-test`. All 71 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -4915,6 +4915,61 @@ off and the link never trained. All eight clock and controller checks
 matched after isolation. The PMU read `000000c0` twice before the
 test and twice on the regular NixOS USB boot afterward.
 
+### Bridge error forwarding under reset
+
+The [class test](#pixel-8-root-port-class-result) measured zero at
+Bridge Control on the live link. Linux would set bit 1 during
+[device configuration](#boundary-before-enumeration). Test that
+single write with Wi-Fi off, PERST low and link training disabled.
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-bridge-serr'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect bridge-serr < tools/shiba-wlan-pcie.sh
+```
+
+1. Require the [original Type 1 header](#pixel-8-bridge-result)
+   before and after PHY calibration. Check the command, bus
+   numbers, disabled outbound regions and DBI write override.
+2. Read the 16-bit control at `3e` and require zero. Write
+   `0002`, read it twice and check the full dword at `3c` between
+   the two samples. The adjacent Interrupt Line and Pin must
+   remain `ff` and `01`. Both writes use 16 bits.
+3. Restore zero immediately and check the header, windows and
+   isolation again. If the restore readback is still `0002`, allow
+   one more zero write only after confirming both samples, the
+   shared dword, the complete saved header with bit 1 set, all
+   three disabled outbound controls, the PHY state, disabled
+   link training and the original DBI override. The trial fails
+   even when this retry succeeds. Reboot after any attempt.
+
+The [host model](../tests/wlan-reference/atu-stage-model.c)
+injects 223 read faults, 44 guard failures and 39 faults on
+the retry path. It also tests ignored writes, stuck forwarding,
+outbound activation and each bit of the shared dword before
+the test and after a missed restore.
+
+### Pixel 8 bridge error forwarding result
+
+The Pixel accepted both 16-bit writes without a retry.
+
+```text
+DBI SERR 3e=0000/0002/0000 3c=000201ff width=16 writes=2 cmd=0
+```
+
+Both samples of Bridge Control returned `0002` between writes.
+The shared dword retained Interrupt Line `ff` and Pin `01`.
+The command stayed zero. The remaining 22 records matched the
+[original bridge test](#pixel-8-bridge-result).
+
+UART matched all 23 records. PERST was driven low in 16 of 182
+samples and read low as an input in the rest. Wi-Fi stayed off.
+All eight clock and controller checks matched after isolation.
+PMU `3ec8` read `000000c0` twice before the test and twice on the
+regular NixOS USB boot afterward. This verifies register access
+and restoration. The test did not inject an error or check delivery.
+
 ### Proposed endpoint addresses
 
 The bridge and endpoint have separate configuration spaces. Offset
@@ -6415,9 +6470,9 @@ more responses to test absent resources and ignored writes.
 
 #### Expected writes with the measured controls
 
-Each combined run saw the same 28 writes from the selected
-functions. The root port and endpoint each went through sizing
-followed by device configuration. Both commands stayed zero.
+The model runs each combination twice, once per LTR policy.
+The root port and endpoint each go through sizing followed by
+device configuration. Both commands stay zero.
 Offsets and data are hexadecimal. Widths are in bits. Each sizing
 pair includes a read of the same width and offset between writes.
 
@@ -6430,12 +6485,21 @@ pair includes a read of the same width and offset between writes.
 | Endpoint BARs | `10` through `24` | 32 | `ffffffff` each | `4`, `0`, `4`, `0`, `c`, `0` |
 | Endpoint ROM | `30` | 32 | `fffff800` | `00000000` |
 
-The 24 sizing writes restored both headers in all 16 clean cases.
+The 24 sizing writes restored both headers in all 32 combined
+runs. With native LTR enabled, the model recorded 28 writes.
 The other four writes were 16-bit controls. Linux enabled LTR at
 root `98` and endpoint `d4` with `0400`, enabled SERR forwarding at
 root `3e` with `0002` and wrote the existing `0000` to endpoint
 Link Control at `bc`. Three bits remained changed. The equal
 128-byte payload settings needed no adjustment.
+
+With both LTR enable bits initially clear and the host's
+[`native_ltr` flag clear][ltr-owner], the model recorded 26 writes.
+Only SERR forwarding changed persistently. Linux still wrote the
+existing value to endpoint Link Control, so a first enumeration
+with this policy still needs to handle that access. This result
+covers only the selected functions. The Pixel's host policy is
+unchanged.
 
 #### What a failed write looks like
 
@@ -6524,7 +6588,9 @@ verified these pairs under reset. Later, [bridge error forwarding][scan-serr]
 can set [SERR forwarding][serr-field] in Bridge Control at `3e`
 if bit 1 is clear. Both [live reads](#pixel-8-root-port-class-result)
 returned zero. The PCI core would write `0002` with a 16-bit access.
-This remains untested on the Pixel.
+The [isolated Bridge Control test](#pixel-8-bridge-error-forwarding-result)
+verified this access and restoration under reset. Delivery of
+endpoint errors on a live link remains untested.
 
 Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
@@ -6541,6 +6607,7 @@ steps to a future host driver.
 [class-id]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.h#L474
 [class-port]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/portdrv.c#L777
 [class-type]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/linux/pci.h#L772
+[ltr-owner]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1325
 [model-windows]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L505
 [model-config]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2452
 [model-ltr-path]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1336
@@ -6621,9 +6688,14 @@ steps to a future host driver.
    restored all five fields with the endpoint in reset.
    The [class test](#pixel-8-root-port-class-result) returned
    `060400` on the private root bus while preserving revision 1.
-   Next, isolate the 16-bit Bridge Control update under reset.
-   Require a zero starting value, change only the SERR forwarding
-   bit, then verify restoration to zero. Keep LTR changes separate.
+   [SERR forwarding](#pixel-8-bridge-error-forwarding-result)
+   accepted the 16-bit control change and returned to zero under
+   reset. Next, isolate the endpoint RCB write with decoding off.
+   Require the measured Link Control values on both sides and
+   use only a 16-bit access at `bc`. Check that the link stays
+   up and the endpoint header and controls still match.
+   The model suggests clearing the host bridge's native LTR flag
+   for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)
    before registering a host bridge.
    Keep the existing BAR sizes.

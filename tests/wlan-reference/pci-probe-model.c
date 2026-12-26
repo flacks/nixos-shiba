@@ -390,12 +390,13 @@ static void check_class(void)
     assert(pci_class(&root) == 1 && !writes);
 }
 
-/* Keep the two devices live in the model through both sizing and
- * configuration. Only the three new control bits should persist.
+/* Check the SERR write in both host policies. With native LTR off it
+ * should be the sole persistent change across sizing and configuration.
  */
-static void combined(unsigned int features)
+static void combined(unsigned int features, bool native_ltr)
 {
     reset(features);
+    host.native_ltr = native_ltr;
     check_class();
     struct pci_dev before = root, endpoint = ep;
     pci_read_bases(&root, 2, PCI_ROM_ADDRESS1);
@@ -403,14 +404,21 @@ static void combined(unsigned int features)
     pci_configure_device(&root);
     pci_read_bases(&ep, PCI_STD_NUM_BARS, PCI_ROM_ADDRESS);
     pci_configure_device(&ep);
-    assert(!errors && writes == 28);
-    for (unsigned int i = 0; i < ARRAY_SIZE(sizing); i++)
-        expect(i < 10 ? i : i + 2, sizing[i]);
-    expect(10, (struct transfer){&root, 0x98, 2, 0x400});
-    expect(11, (struct transfer){&root, 0x3e, 2, 2});
-    expect(26, (struct transfer){&ep, 0xd4, 2, 0x400});
-    expect(27, (struct transfer){&ep, 0xbc, 2, 0});
-    before.config[0x98/4] = endpoint.config[0xd4/4] = 0x400;
+    assert(!errors && writes == (native_ltr ? 28U : 26U));
+    unsigned int n = 0;
+    for (unsigned int i = 0; i < 10; i++)
+        expect(n++, sizing[i]);
+    if (native_ltr)
+        expect(n++, (struct transfer){&root, 0x98, 2, 0x400});
+    expect(n++, (struct transfer){&root, 0x3e, 2, 2});
+    for (unsigned int i = 10; i < ARRAY_SIZE(sizing); i++)
+        expect(n++, sizing[i]);
+    if (native_ltr)
+        expect(n++, (struct transfer){&ep, 0xd4, 2, 0x400});
+    expect(n++, (struct transfer){&ep, 0xbc, 2, 0});
+    assert(n == writes && root.ltr_path == native_ltr && ep.ltr_path == native_ltr);
+    if (native_ltr)
+        before.config[0x98/4] = endpoint.config[0xd4/4] = 0x400;
     before.config[0x3c/4] |= 2 << 16;
     assert(!memcmp(before.config, root.config, sizeof(root.config)));
     assert(!memcmp(endpoint.config, ep.config, sizeof(ep.config)));
@@ -455,7 +463,8 @@ int main(void)
 {
     unsigned int changed = 0;
     for (unsigned int features = 0; features < 16; features++) {
-        combined(features);
+        combined(features, true);
+        combined(features, false);
         for (unsigned int fail = 0; fail <= ARRAY_SIZE(sizing); fail++)
             changed += probe(features, fail);
     }
@@ -468,7 +477,7 @@ int main(void)
         controls(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16);
     changed_policy();
     refused_ltr();
-    puts("PCI probes passed 16 root masks, 16 combined traces, 384 write refusals "
+    puts("PCI probes passed 16 root masks, 32 combined traces, 384 write refusals "
          "(136 residual changes) and 34 control cases.");
     return 0;
 }

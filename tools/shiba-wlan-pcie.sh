@@ -15,11 +15,11 @@ case "$#:$*" in
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
-    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|'2:--expect bridge-size'|\
+    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|'2:--expect bridge-size'|'2:--expect bridge-serr'|\
     '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect rom-size'|'2:--expect extcfg'|'2:--expect pcie-ctl'|'2:--expect pci-read'|'2:--expect extcaps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,pci-read,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,bridge-serr,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,pci-read,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -172,6 +172,12 @@ training_records() {
             next
         }
         /^bridge-size$/ {print "invalid"; next}
+        /^DBI SERR / {
+            exact = ($0 == "DBI SERR 3e=0000/0002/0000 3c=000201ff width=16 writes=2 cmd=0")
+            print (exact ? "bridge-serr" : "invalid")
+            next
+        }
+        /^bridge-serr$/ {print "invalid"; next}
         /^PCI read / {
             exact = ($0 == "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=43 ep=59 writes=0 cmd=0")
             print (exact ? "pci-buses" : "invalid")
@@ -519,7 +525,7 @@ status
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/' |
         sed -E '/\/timing-cycle\//!s@/fixed-@/@g
-                /\/(atu-stage|atu-toggle|bridge-mem|bridge-size)\//!s@/safe-@/@g
+                /\/(atu-stage|atu-toggle|bridge-mem|bridge-size|bridge-serr)\//!s@/safe-@/@g
                 s@/mnak-pulse/((status/[^/]+/){13})baseline/@/state-pulse/\1baseline/@
                 s@/train-pulse/(train-l0|train-timeout)/((status/[^/]+/){13})baseline/@/complete-\1/\2baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/((status/[^/]+/){13})baseline/@/complete-route/\1baseline/@
@@ -598,6 +604,7 @@ status
     atu_toggle="$atu_idle/atu-toggle"
     bridge_mem="$atu_idle/bridge-mem"
     bridge_size="$atu_idle/bridge-size"
+    bridge_serr="$atu_idle/bridge-serr"
     bridge="$port_cal/idle-bridge/idle-windows/idle-control/idle-outbound/cal-bridge/cal-windows/cal-control/cal-outbound"
     timing="$isolated/baseline/fixed-idle-headers/fixed-idle-link/fixed-idle-timing/fixed-idle-lanes"
     timing="$timing/fixed-cal-headers/fixed-cal-link/fixed-cal-timing/fixed-cal-lanes/timing-cycle"
@@ -618,6 +625,11 @@ status
         case "$result" in
             "$bridge_size/"*) ;;
             *) fail 'incomplete root port sizing or restoration' ;;
+        esac
+    elif [ "$expected" = bridge-serr ]; then
+        case "$result" in
+            "$bridge_serr/"*) ;;
+            *) fail 'incomplete bridge error forwarding or restoration' ;;
         esac
     elif [ "$expected" = atu-toggle ]; then
         case "$result" in
@@ -732,6 +744,8 @@ status
         "$bridge_mem/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$bridge_size/locks/clocks/cal-isolated/perst/"|\
         "$bridge_size/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
+        "$bridge_serr/locks/clocks/cal-isolated/perst/"|\
+        "$bridge_serr/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$bridge/locks/clocks/cal-isolated/perst/"|\
         "$bridge/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$timing/locks/clocks/cal-isolated/perst/"|\

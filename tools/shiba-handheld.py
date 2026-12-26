@@ -240,7 +240,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("inventory_set", "inventory"), ("caps_set", "caps"), ("rom_set", "rom"), ("rom_size_set", "rom-size"), ("extcfg_set", "extcfg"), ("extcaps_set", "extcaps"), ("pcie_ctl_set", "pcie-ctl"), ("pci_read_set", "pci-read"), ("selector_set", "selector"), ("page_set", "page"), ("chipid_set", "chipid"), ("erom_set", "erom"), ("oobr_set", "oobr"),
                           ("oobr_cores_set", "oobr-cores"), ("coreinfo_set", "coreinfo"), ("erom1_set", "erom1"), ("erom2_set", "erom2"), ("erom2_cores_set", "erom2-cores"), ("bars_set", "bars"), ("windows_set", "windows"),
                           ("atu_stage_set", "atu-stage"), ("atu_toggle_set", "atu-toggle"),
-                          ("bridge_mem_set", "bridge-mem"), ("bridge_size_set", "bridge-size"), ("assign_set", "assign"), ("layout_set", "layout"), ("decode_set", "decode")):
+                          ("bridge_mem_set", "bridge-mem"), ("bridge_size_set", "bridge-size"), ("bridge_serr_set", "bridge-serr"), ("assign_set", "assign"), ("layout_set", "layout"), ("decode_set", "decode")):
         required = {"release": wlan_release_test, "mode": wlan_release_test,
                     "linkdown": wlan_release_test, "pending": wlan_release_test, "qch": wlan_release_test,
                     "mnak": wlan_release_test, "root-port": wlan_release_test,
@@ -250,7 +250,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                     "inventory": wlan_release_test, "caps": wlan_release_test, "rom": wlan_release_test, "rom-size": wlan_release_test, "extcfg": wlan_release_test, "extcaps": wlan_release_test, "pcie-ctl": wlan_release_test, "pci-read": wlan_release_test, "selector": wlan_release_test, "page": wlan_release_test, "chipid": wlan_release_test, "erom": wlan_release_test, "oobr": wlan_release_test,
                     "oobr-cores": wlan_release_test, "coreinfo": wlan_release_test, "erom1": wlan_release_test, "erom2": wlan_release_test, "erom2-cores": wlan_release_test, "bars": wlan_release_test, "windows": wlan_release_test,
                     "atu-stage": wlan_release_test, "atu-toggle": wlan_release_test,
-                    "bridge-mem": wlan_release_test, "bridge-size": wlan_release_test, "assign": wlan_release_test, "layout": wlan_release_test, "decode": wlan_release_test,
+                    "bridge-mem": wlan_release_test, "bridge-size": wlan_release_test, "bridge-serr": wlan_release_test, "assign": wlan_release_test, "layout": wlan_release_test, "decode": wlan_release_test,
                     "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or

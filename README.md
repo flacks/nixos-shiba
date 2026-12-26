@@ -121,7 +121,10 @@ payloads. The [extended test](docs/wlan-pcie.md#pixel-8-root-port-class-result)
 verified the normal PCI bridge class through a private read callback.
 The hardware still reports class zero. An offline
 [PCI probe model](docs/wlan-pcie.md#pci-probe-model) traced 24
-sizing writes and four control writes using the Linux PCI core.
+sizing writes and four control writes with native latency reporting
+enabled. With it disabled, only the error forwarding bit stayed
+changed. The [Bridge Control test](docs/wlan-pcie.md#pixel-8-bridge-error-forwarding-result)
+set and restored that bit with the Wi-Fi chip held in reset.
 The [root port sizing test](docs/wlan-pcie.md#pixel-8-root-port-sizing-result)
 found a 1 MiB BAR and a 64 KiB ROM range with Wi-Fi held in reset.
 All five probes restored the original values. Linux enumeration on

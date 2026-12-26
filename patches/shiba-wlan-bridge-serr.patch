@@ -1,0 +1,182 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 60ad4f87c2457b2ad6eaebe4842b136c758cc64a..7b849d8d29e3ce2486f730c46832da1b3eaf74cf 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -215,7 +215,10 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The bridge size action probes the local BAR, ROM, I/O range
+ 	  and upper prefetchable base one field at a time. Verify the
+ 	  Type 1 header and disabled outbound regions after each restore.
+-	  Hold PERST low with Wi-Fi off throughout both tests.
++	  The bridge SERR action sets and restores error forwarding
++	  with a 16-bit access to Bridge Control. Check the adjacent
++	  interrupt fields and keep command and bus numbers clear.
++	  Hold PERST low with Wi-Fi off throughout these tests.
+ 	  A separate timing test requests 26 MHz
+ 	  and L1 substate timing at DBI 0xb40 and 0xb44 under reset,
+ 	  then checks restoration in reverse order. It leaves the DBI
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 3ccdd2950044d08edf79604d60ead9e0a81c3aa6..0a5efb11f8b5b1fe56dc09e8bd2e25f99481b3fc 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -171,6 +171,7 @@ static const struct file_operations shiba_wlan_atu_stage_fops;
+ static const struct file_operations shiba_wlan_atu_toggle_fops;
+ static const struct file_operations shiba_wlan_bridge_mem_fops;
+ static const struct file_operations shiba_wlan_bridge_size_fops;
++static const struct file_operations shiba_wlan_bridge_serr_fops;
+ static const struct file_operations shiba_wlan_port_timing_fops;
+ static const struct file_operations shiba_wlan_link_state_fops;
+ static const struct file_operations shiba_wlan_train_fops;
+@@ -311,6 +312,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_bridge_mem_fops);
+ 		debugfs_create_file("shiba-wlan-bridge-size", 0200, NULL, NULL,
+ 				    &shiba_wlan_bridge_size_fops);
++		debugfs_create_file("shiba-wlan-bridge-serr", 0200, NULL, NULL,
++				    &shiba_wlan_bridge_serr_fops);
+ 		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_timing_fops);
+ 		debugfs_create_file("shiba-wlan-link-state", 0200, NULL, NULL,
+@@ -664,6 +667,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_ATU_TOGGLE,
+ 	SHIBA_WLAN_BRIDGE_MEM,
+ 	SHIBA_WLAN_BRIDGE_SIZE,
++	SHIBA_WLAN_BRIDGE_SERR,
+ 	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_LINK_STATE,
+ 	SHIBA_WLAN_TRAIN,
+@@ -947,6 +951,7 @@ struct shiba_phy_pll_trace {
+ 	u32 gating[4];
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ 	u32 root_masks[SHIBA_ROOT_MASKS];
++	u16 serr[3];
+ 	u32 link_before[SHIBA_RELEASE_WORDS];
+ 	u32 link_high[SHIBA_RELEASE_WORDS];
+ 	u32 link_low[SHIBA_RELEASE_WORDS];
+@@ -1021,7 +1026,7 @@ static bool shiba_atu_test(enum shiba_wlan_action action)
+ static bool shiba_window_test(enum shiba_wlan_action action)
+ {
+ 	return action == SHIBA_WLAN_BRIDGE_MEM || action == SHIBA_WLAN_BRIDGE_SIZE ||
+-	       shiba_atu_test(action);
++	       action == SHIBA_WLAN_BRIDGE_SERR || shiba_atu_test(action);
+ }
+ 
+ static bool shiba_bridge_test(enum shiba_wlan_action action)
+@@ -1544,6 +1549,7 @@ static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
+ static int shiba_atu_stage(struct shiba_phy_io *regs, bool toggle);
+ static int shiba_bridge_mem(struct shiba_phy_io *regs);
+ static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks);
++static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr);
+ #endif
+ static int shiba_timing_cycle(const struct shiba_phy_io *regs,
+ 			      const struct shiba_phy_pll_trace *t);
+@@ -1732,6 +1738,8 @@ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 		sample = shiba_bridge_mem(regs);
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_SIZE)
+ 		sample = shiba_bridge_size(regs, trace->cal_bridge, trace->root_masks);
++	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_SERR)
++		sample = shiba_bridge_serr(regs, trace->cal_bridge, trace->serr);
+ #endif
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_PORT_TIMING)
+ 		sample = shiba_timing_cycle(regs, trace);
+@@ -2841,6 +2849,69 @@ static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks)
+ 	return ret;
+ }
+ 
++/* The usual ATU guard requires Bridge Control to be zero. Only retry a
++ * dropped restore if the entire Type 1 snapshot still matches our change.
++ */
++static bool shiba_serr_held(struct shiba_phy_io *regs)
++{
++	u32 expected[ARRAY_SIZE(shiba_bridge_offsets)];
++	unsigned int i;
++
++	memcpy(expected, shiba_size_idle, sizeof(expected));
++	for (i = 0; i < ARRAY_SIZE(expected); i++) {
++		if (shiba_bridge_offsets[i] == PCI_INTERRUPT_LINE)
++			expected[i] |= PCI_BRIDGE_CTL_SERR << 16;
++	}
++	return !shiba_pma_setting_check(regs, false) &&
++	       !shiba_bridge_read(regs, expected, true) &&
++	       !readl(regs->elbi + SHIBA_APP_LTSSM_ENABLE) &&
++	       !readl(regs->bridge + 0x8bc) &&
++	       readw(regs->bridge + PCI_BRIDGE_CONTROL) == PCI_BRIDGE_CTL_SERR;
++}
++
++/* Match pci_configure_serr() with the radio off and PERST asserted.
++ * Only access the upper halfword for writes. Never request a bus reset.
++ */
++static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr)
++{
++	void __iomem *addr = regs->bridge + PCI_BRIDGE_CONTROL;
++	u32 shared;
++	u16 second;
++	int ret;
++
++	if (regs->clkreq || regs->cfg || regs->retained || regs->layout_test ||
++	    memcmp(header, shiba_size_idle, sizeof(shiba_size_idle)))
++		return -EBUSY;
++	ret = shiba_size_check(regs, header);
++	if (ret)
++		return ret;
++	serr[0] = readw(addr);
++	if (serr[0])
++		return -EBUSY;
++	writew(PCI_BRIDGE_CTL_SERR, addr);
++	serr[1] = readw(addr);
++	shared = readl(regs->bridge + PCI_INTERRUPT_LINE);
++	second = readw(addr);
++	writew(0, addr);
++	serr[2] = readw(addr);
++	if (serr[2]) {
++		if (serr[1] == PCI_BRIDGE_CTL_SERR && second == serr[1] &&
++		    serr[2] == serr[1] && shared == 0x000201ff && shiba_serr_held(regs)) {
++			writew(0, addr);
++			if (!readw(addr) && !shiba_size_check(regs, header))
++				return -EAGAIN;
++		}
++		pr_err("DBI SERR restore unconfirmed\n");
++		return -EIO;
++	}
++	ret = shiba_size_check(regs, header);
++	if (ret)
++		return ret;
++	if (serr[1] != PCI_BRIDGE_CTL_SERR || second != serr[1] || shared != 0x000201ff)
++		return -EIO;
++	return 0;
++}
++
+ static int shiba_cfg_guard(struct shiba_phy_io *regs, bool routed, bool enabled, u32 mem)
+ {
+ 	int ret = shiba_link_active(regs, routed ? SHIBA_CFG_BUSES : 0, enabled ? BIT(31) : 0, mem);
+@@ -5010,7 +5081,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 		if (!ret)
+ 			trace.dbi_cap = cap[0];
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+-		if (!ret && action == SHIBA_WLAN_BRIDGE_SIZE &&
++		if (!ret && (action == SHIBA_WLAN_BRIDGE_SIZE ||
++			     action == SHIBA_WLAN_BRIDGE_SERR) &&
+ 		    memcmp(bridge, shiba_size_idle, sizeof(bridge)))
+ 			ret = -EBUSY;
+ #endif
+@@ -5176,6 +5248,9 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 			pr_info("DBI size 10=%08x 14=%08x 38=%08x 1c=%04x 28=%08x pairs=5 restored=5 cmd=0\n",
+ 				trace.root_masks[0], trace.root_masks[1], trace.root_masks[2],
+ 				trace.root_masks[3], trace.root_masks[4]);
++		if (action == SHIBA_WLAN_BRIDGE_SERR)
++			pr_info("DBI SERR 3e=%04x/%04x/%04x 3c=000201ff width=16 writes=2 cmd=0\n",
++				trace.serr[0], trace.serr[1], trace.serr[2]);
+ 		if (action == SHIBA_WLAN_BRIDGE_MEM)
+ 			pr_info("DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3\n");
+ #endif
+@@ -6306,6 +6381,12 @@ static int shiba_wlan_bridge_size_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_size_fops, NULL, shiba_wlan_bridge_size_set, "%llu\n");
+ 
++static int shiba_wlan_bridge_serr_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_BRIDGE_SERR, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_serr_fops, NULL, shiba_wlan_bridge_serr_set, "%llu\n");
++
+ static int shiba_wlan_port_timing_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_PORT_TIMING, value);

@@ -15,6 +15,7 @@
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define pr_err(...) (++errors)
 typedef uint32_t u32;
+typedef uint16_t u16;
 
 struct shiba_phy_io {
     void *bridge, *outbound, *elbi, *clkreq, *cfg;
@@ -50,7 +51,8 @@ static const unsigned int offsets[] = {0x10, 0x14, 0x38, 0x1c, 0x28};
 static const u32 originals[] = {4, 0, 0, 0, 0};
 static const u32 requests[] = {~0U, ~0U, 0xfffff800, 0xe0f0, ~0U};
 static const u32 implemented[] = {0xffff0004, 0xff, 0xffff8000, 0xe0f0, 0xff};
-static bool sizing;
+static bool sizing, serr;
+static unsigned int restore_reads, restore_guards, retry_reads, retry_guards;
 static u32 response[5], masks[5], idle[ARRAY_SIZE(bridge)];
 static unsigned int recovery, half_reads;
 
@@ -102,6 +104,7 @@ static u32 readl(const void *addr)
 
 static void writel(u32 value, void *addr)
 {
+    assert(!serr);
     if (sizing) {
         size_write(value, addr, false);
         return;
@@ -189,6 +192,11 @@ static int shiba_decode_cycle(struct shiba_phy_io *r, const struct shiba_train_t
 
 static u32 readw(const void *addr)
 {
+    if (serr) {
+        assert(addr == (unsigned char *)bridge + 0x3e);
+        half_reads++;
+        return (bridge[15] >> 16) ^ (++reads == bad_read);
+    }
     assert(sizing && addr == &bridge[7]);
     half_reads++;
     return readl(addr) & 0xffff;
@@ -197,6 +205,29 @@ static u32 readw(const void *addr)
 static void writew(u32 val, void *addr)
 {
     assert(sizing && val <= 0xffff);
+    if (serr) {
+        assert(addr == (unsigned char *)bridge + 0x3e && writes < 3);
+        assert(val == (writes ? 0 : 2) && !elbi[0x54/4]);
+        assert(!memcmp(atu, saved, sizeof(atu)));
+        assert(!memcmp(bridge, idle, 15 * sizeof(u32)));
+        assert(!memcmp(bridge + 16, idle + 16, sizeof(bridge) - 16 * sizeof(u32)));
+        assert(bridge[15] == (writes && drop != 1 ? 0x000201ff : 0x1ff));
+        if (++writes == 2) {
+            restore_reads = reads;
+            restore_guards = guards;
+        }
+        if (writes == 3) {
+            retry_reads = reads;
+            retry_guards = guards;
+        }
+        if (writes == drop || (stuck && writes > 1)) {
+            if (foreign) bridge[15] = foreign;
+            if (interference) atu[interference/4] = BIT(31);
+            return;
+        }
+        bridge[15] = (val << 16) | (bridge[15] & 0xffff);
+        return;
+    }
     size_write(val, addr, true);
 }
 
@@ -383,6 +414,7 @@ static void start_size(void)
 {
     reset();
     sizing = true;
+    serr = false;
     recovery = half_reads = 0;
     bridge[2] = 1;
     bridge[4] = 4;
@@ -478,6 +510,91 @@ static void exercise_size(void)
            nr, ng);
 }
 
+static int run_serr(void)
+{
+    u32 header[ARRAY_SIZE(shiba_size_idle)];
+    u16 samples[3] = {~0, ~0, ~0};
+    memcpy(header, shiba_size_idle, sizeof(header));
+    serr = true;
+    int ret = shiba_bridge_serr(&regs, header, samples);
+    if (!ret)
+        assert(!samples[0] && samples[1] == 2 && !samples[2]);
+    return ret;
+}
+
+static void exercise_serr(void)
+{
+    start_size();
+    assert(!run_serr() && half_reads == 4 && writes == 2 && !errors);
+    check_idle();
+    unsigned int nr = reads, ng = guards;
+    for (unsigned int i = 1; i <= nr; i++) {
+        start_size();
+        bad_read = i;
+        assert(run_serr() < 0 && writes != 1 && writes <= 2);
+        check_idle();
+    }
+    for (unsigned int i = 1; i <= ng; i++) {
+        start_size();
+        bad_guard = i;
+        assert(run_serr() < 0 && writes != 1 && writes <= 2);
+        check_idle();
+    }
+    start_size();
+    drop = 1;
+    assert(run_serr() < 0 && writes == 2);
+    check_idle();
+    start_size();
+    drop = 2;
+    assert(run_serr() == -EAGAIN && writes == 3 && !errors);
+    check_idle();
+    unsigned int first = restore_reads, last = retry_reads;
+    unsigned int gfirst = restore_guards, glast = retry_guards;
+    assert(last > first && glast > gfirst);
+    for (unsigned int i = first + 1; i <= last; i++) {
+        start_size();
+        drop = 2;
+        bad_read = i;
+        assert(run_serr() == -EIO && writes == 2 && errors == 1);
+    }
+    for (unsigned int i = gfirst + 1; i <= glast; i++) {
+        start_size();
+        drop = 2;
+        bad_guard = i;
+        assert(run_serr() == -EIO && writes == 2 && errors == 1);
+    }
+    start_size();
+    stuck = true;
+    assert(run_serr() == -EIO && writes == 3 && errors == 1 && bridge[15] == 0x201ff);
+    for (unsigned int i = 0; i < 32; i++) {
+        start_size();
+        bridge[15] ^= BIT(i);
+        assert(run_serr() < 0 && !writes);
+        start_size();
+        drop = 2;
+        foreign = 0x201ff ^ BIT(i);
+        /* Toggling the SERR bit itself produces the exact idle value. */
+        int ret = run_serr();
+        assert((foreign == 0x1ff ? !ret : ret < 0) && writes == 2 && bridge[15] == foreign);
+    }
+    for (unsigned int i = 0; i < 3; i++) {
+        start_size();
+        drop = 2;
+        interference = i * 0x200 + 4;
+        assert(run_serr() == -EIO && writes == 2 && errors == 1);
+    }
+    for (unsigned int i = 0; i < 4; i++) {
+        start_size();
+        if (i == 0) regs.clkreq = atu;
+        if (i == 1) regs.cfg = atu;
+        if (i == 2) regs.layout_test = true;
+        if (i == 3) regs.retained = BIT(10);
+        assert(run_serr() == -EBUSY && !writes);
+    }
+    printf("Bridge SERR passed %u read faults, %u guard faults, %u retry faults and 64 changed words.\n",
+           nr, ng, last - first + glast - gfirst);
+}
+
 int main(void)
 {
     exercise(false);
@@ -511,4 +628,5 @@ int main(void)
     puts("ATU timeout, stuck enable, stale reads and foreign words passed.");
     exercise_memory();
     exercise_size();
+    exercise_serr();
 }
