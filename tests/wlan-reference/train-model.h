@@ -312,7 +312,7 @@ static void train_cleanup(int ret)
     assert(reports == 36);
 #elif defined(HOST_PCI_READ)
     assert(reports == 40);
-#elif defined(HOST_RCB)
+#elif defined(HOST_RCB) || defined(HOST_EP_INTX)
     assert(reports == 32);
 #elif defined(HOST_PCIE_CTL)
     assert(reports == 31);
@@ -343,9 +343,13 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[11], "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0\n"));
 #elif defined(HOST_PCIE_CTL)
     assert(!strcmp(info[11], "CFG0 pcie-ctl 06=0010 3d=01 3c=00 passes=2 reads=27 writes=0 cmd=0\n"));
-#ifdef HOST_RCB
+#if defined(HOST_RCB) || defined(HOST_EP_INTX)
     assert(!strcmp(info[12], "CFG0 pcie b0=10008f82 b4=2c10 b8=0046f813 bc=0000 d0=0009081f d4=0000\n"));
+#ifdef HOST_EP_INTX
+    assert(!strcmp(info[13], "CFG0 INTx 04=0000/0400/0000 06=0010 width=16 reads=13 writes=2 root=0 restored=1\n"));
+#else
     assert(!strcmp(info[13], "CFG0 RCB bc=10110000/10110000 width=16 writes=1 repeat=59 cmd=0\n"));
+#endif
 #else
     assert(!strcmp(info[12], "CFG0 pcie b0=10008001 b4=20e0 b8=00000013 bc=0048 d0=00000800 d4=0400\n"));
 #endif

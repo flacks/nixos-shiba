@@ -49,6 +49,8 @@
 #define TEST_ACTION SHIBA_WLAN_PME
 #elif defined(HOST_PCI_READ)
 #define TEST_ACTION SHIBA_WLAN_PCI_READ
+#elif defined(HOST_EP_INTX)
+#define TEST_ACTION SHIBA_WLAN_EP_INTX
 #elif defined(HOST_RCB)
 #define TEST_ACTION SHIBA_WLAN_RCB
 #elif defined(HOST_PCIE_CTL)
@@ -457,6 +459,8 @@ static void write_bit10(u32 v, void *p)
 #define writel write_bit10
 #ifdef HOST_DECODE
 #define writew decode_write
+#elif defined(HOST_EP_INTX)
+#define writew intx_write
 #elif defined(HOST_RCB)
 #define writew rcb_write
 #elif defined(HOST_PME)
@@ -506,7 +510,9 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->pme_test == (TEST_ACTION == SHIBA_WLAN_PME));
     assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ || regs->pme_test));
     assert(regs->rcb_test == (TEST_ACTION == SHIBA_WLAN_RCB));
-    assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL || regs->rcb_test || regs->pci));
+    assert(regs->ep_intx_test == (TEST_ACTION == SHIBA_WLAN_EP_INTX));
+    assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL || regs->rcb_test ||
+                                    regs->ep_intx_test || regs->pci));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->rom_test || regs->extcfg_test ||
                                regs->extcaps_test || regs->pcie_ctl_test || regs->selector_test ||
@@ -1004,6 +1010,8 @@ int main(void)
     name = "endpoint PME";
 #elif defined(HOST_PCI_READ)
     name = "PCI bus reads";
+#elif defined(HOST_EP_INTX)
+    name = "endpoint INTx";
 #elif defined(HOST_RCB)
     name = "endpoint RCB";
 #elif defined(HOST_PCIE_CTL)

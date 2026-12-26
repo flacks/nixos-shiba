@@ -145,15 +145,13 @@ header on each side. The [root port](docs/wlan-pcie.md#pixel-8-retry-control-res
 advertises retry visibility. With Wi-Fi held in reset, the Pixel
 [enabled and restored it](docs/wlan-pcie.md#pixel-8-retry-visibility-result)
 using two 16-bit writes. The root Command word stayed zero.
-A separate [root INTx test](docs/wlan-pcie.md#pixel-8-root-intx-result)
+Separate INTx tests on the [root port](docs/wlan-pcie.md#pixel-8-root-intx-result)
+and [Wi-Fi chip](docs/wlan-pcie.md#pixel-8-endpoint-intx-result)
 toggled Command bit 10 and restored it with Status unchanged.
-The [host model](docs/wlan-pcie.md#single-device-setup-before-registration)
-also predicts an endpoint interrupt mask check and a
-[link retrain](docs/wlan-pcie.md#common-clock-during-link-initialization)
-during PCI discovery and link initialization.
-Linux's [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
-and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration)
-have only been tested in the host model.
+The host model also covers [common-clock retraining](docs/wlan-pcie.md#common-clock-during-link-initialization),
+[wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
+and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration).
+These steps still need verification on the Pixel.
 The [root port sizing test](docs/wlan-pcie.md#pixel-8-root-port-sizing-result)
 found a 1 MiB BAR and a 64 KiB ROM range with Wi-Fi held in reset.
 All five probes restored the original values. Linux enumeration on

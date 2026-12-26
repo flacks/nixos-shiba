@@ -6869,6 +6869,66 @@ twice on the regular USB image before and after the trial.
 This checks the root port's mask bit only. With Wi-Fi powered off,
 the test cannot establish endpoint behavior or interrupt delivery.
 
+### Wi-Fi endpoint INTx masking in L0
+
+Use the [release preflight](#one-endpoint-reset-release) on a
+fresh temporary USB boot. This action trains the link, unlike the
+[root port check](#pixel-8-root-intx-result). Issue it once. Return
+to the regular USB image and check PMU bit 10 after any attempt.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-ep-intx'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect ep-intx < tools/shiba-wlan-pcie.sh
+```
+
+1. Check the endpoint inventory and capability chain twice.
+   Require the [measured PCIe profile](#pixel-8-endpoint-rcb-result)
+   and a stable Gen1 ×1 link. The only enabled outbound window
+   is CFG0 for bus 1, device 0, function 0.
+2. Read Status at `06`, Command at `04` and their shared dword.
+   Require `0010`, `0000` and `00100000`. Write `0400` to Command
+   as a halfword, repeat all three reads, then write `0000` as a
+   halfword and verify the original values. This isolates the
+   [INTx mask check][intx-mask]. Neither write touches Status.
+3. Verify the root Command is zero, the link is in L0 and the
+   route is unchanged after every access. Check endpoint Link
+   Control and Status again. The 13 additional reads cover
+   three checks of Command and Status (nine reads), plus two
+   link reads before and two after the toggle. On failure, stop
+   the transactions, close the route and assert reset.
+   Do not retry a write.
+
+The [host model](../tests/wlan-reference/id-model.h) passed 3,128
+simulated boots. It checks the address, value and width of each
+write, drops each write separately, changes the PCIe profile,
+injects a failed read at each of the 13 samples and changes 16
+bits individually at each sample. The private PCI bus write
+callback remains disabled.
+
+### Pixel 8 endpoint INTx result
+
+```text
+CFG0 INTx 04=0000/0400/0000 06=0010 width=16 reads=13 writes=2 root=0 restored=1
+```
+
+The endpoint accepted both 16-bit writes. Its Command word
+changed from `0000` to `0400` and back to `0000`. Status stayed
+`0010`, the root Command stayed zero and both sides kept I/O,
+memory decoding and bus mastering off. Together with the
+[root port test](#pixel-8-root-intx-result), this accounts for
+the four mask writes in the [setup model](#single-device-setup-before-registration).
+These checks leave interrupt delivery untested.
+
+The Gen1 ×1 link reached L0 in two polls. UART matched all 35
+records. Of those, 33 matched the [RCB run](#pixel-8-endpoint-rcb-result)
+exactly. Only the action name and the write report changed.
+PERST was high in 8 of 182 samples. After reset, the controller
+held `05` through all six restore pairs. The eight isolation
+checks passed. PMU `3ec8` still had bit 10 set (`000004c0`) after
+isolation. The regular USB kernel read `000000c0` twice before
+and twice after the trial.
+
 ### Endpoint wake enable test
 
 Use the [release preflight](#one-endpoint-reset-release) on a fresh
@@ -6997,8 +7057,9 @@ Two steps can write configuration space before sizing the BARs.
   devices the modeled 16-bit writes are `0400` and `0000`. Linux
   checks the toggle, but does not verify the restore. Refusing only
   the restore left `0400` in Command with `broken_intx_masking` clear.
-  The [root port trial](#pixel-8-root-intx-result) confirmed the
-  modeled toggle and verified restoration under reset.
+  Both the [root port under reset](#pixel-8-root-intx-result)
+  and the [Wi-Fi endpoint in L0](#pixel-8-endpoint-intx-result)
+  accepted the toggle and restored the original Command word.
 
 Thirteen paired scans cover read-only and writable INTx masks,
 individual write failures and both RRS cases. The two functions
@@ -7425,12 +7486,13 @@ steps to a future host driver.
    confirmed RRS support and zero Command words on both ends.
    The [root port test](#pixel-8-retry-visibility-result) set and
    restored Root Control bit 4 with the endpoint held in reset.
-   The [root INTx test](#pixel-8-root-intx-result) verified both
-   Command writes with the link down. Next check the endpoint's
-   mask through CFG0 in L0 and verify both Command words after
-   each write. Keep decoding and bus mastering off. Account for the
+   The [root port](#pixel-8-root-intx-result) and the
+   [endpoint](#pixel-8-endpoint-intx-result) accepted and restored
+   the INTx mask. Next isolate the
    [common-clock retrain](#common-clock-during-link-initialization)
-   before allowing a live slot scan. Keep the discovery path read-only.
+   before allowing a live slot scan. Test recovery from a partial
+   change on either end in the model first. Keep the discovery
+   path read-only and decoding and bus mastering off.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)

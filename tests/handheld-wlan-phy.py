@@ -58,6 +58,7 @@ assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rcb", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-ep-intx", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pme", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
@@ -3164,6 +3165,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_RCB", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_EP_INTX", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3741,6 +3745,25 @@ rcb_report = [*ctl_report[:13], rcb_values, rcb_line, *ctl_report[14:-2],
 rcb_status = rcb_report.copy()
 rcb_status[14] = rcb_line.replace("10110000", "34110000")
 valid += (rcb_report, rcb_status)
+intx_line = "CFG0 INTx 04=0000/0400/0000 06=0010 width=16 reads=13 writes=2 root=0 restored=1"
+ep_intx_report = [*rcb_report[:14], intx_line, *rcb_report[15:-2],
+                  rcb_report[-2].replace(" rcb ", " ep-intx "), perst]
+valid += (ep_intx_report,)
+for field, wrong in (("0000/0400", "0400/0400"), ("0400/0000", "0400/0400"),
+                     ("0400/", "0000/"), ("06=0010", "06=0000"), ("width=16", "width=32"),
+                     ("reads=13", "reads=12"), ("writes=2", "writes=3"), ("root=0", "root=1"),
+                     ("restored=1", "restored=0"), (intx_line, "cfg-ep-intx")):
+    bad = ep_intx_report.copy()
+    bad[14] = intx_line.replace(field, wrong)
+    assert bad != ep_intx_report
+    invalid += (bad,)
+for field in rcb_values.split()[2:]:
+    bad = ep_intx_report.copy()
+    bad[13] = rcb_values.replace(field, field[:-1] + "1")
+    assert bad != ep_intx_report
+    invalid += (bad,)
+invalid += ([*ep_intx_report[:14], intx_line, *ep_intx_report[14:]],
+            [*ep_intx_report[:13], intx_line, rcb_values, *ep_intx_report[15:]])
 for old, new in (("bc=", "be="), ("width=16", "width=32"), ("writes=1", "writes=2"),
                  ("repeat=59", "repeat=58"), ("cmd=0", "cmd=1"), ("/1011", "/3011"),
                  ("10110000", "10110008"), ("1011", "1811"), ("1011", "1021"), ("1011", "1012"),
@@ -4541,6 +4564,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "extcfg": [extcfg_report, extcfg_zero],
                     "pcie-ctl": [ctl_report, ctl_zero],
                     "rcb": [rcb_report, rcb_status],
+                    "ep-intx": [ep_intx_report],
                     "pci-read": [pci_report, pci_zero, pci_msix],
                     "pme": [pme_report],
                     "extcaps": [ext_short, ext_list, ext_long],

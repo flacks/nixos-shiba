@@ -30,6 +30,9 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 21U
 #elif defined(HOST_EXTCAPS)
 #define BAR_CHECKS 37U
+#elif defined(HOST_EP_INTX)
+/* Controls, two link checks, three pairs of lanes plus dwords, two writes. */
+#define BAR_CHECKS (27U + 4 + 9 + 2)
 #elif defined(HOST_RCB)
 /* Two control sweeps, two link pairs, a second inventory and a write guard. */
 #define BAR_CHECKS (27U + 2 + 1 + CFG_READS + 27 + 2)
@@ -154,6 +157,8 @@ enum id_case {
 #ifdef HOST_PCIE_CTL
 #ifdef HOST_RCB
     RCB_PROFILE, RCB_PRE, RCB_POST, RCB_STATUS, RCB_DRIFT,
+#elif defined(HOST_EP_INTX)
+    INTX_PROFILE, INTX_BAD_READ, INTX_BIT, INTX_DROP,
 #endif
     CTL_ERROR, CTL_COMMAND, CTL_POINTER, CTL_CHANGE, CTL_ONES, CTL_LANE,
 #ifdef HOST_PCI_READ
@@ -276,6 +281,27 @@ static void rcb_write(u32 value, void *addr)
 }
 #endif
 
+#ifdef HOST_EP_INTX
+static unsigned intx_writes;
+static u32 intx_command;
+
+static void intx_write(u32 value, void *addr)
+{
+    assert(intx_writes < 2 && value == (intx_writes ? 0 : 0x400));
+    assert(addr == (unsigned char *)cfg_word + 4);
+    assert(intx_command == (value ^ 0x400));
+    assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+    assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
+    assert(ctl_reads == 32 + intx_writes * 3);
+    unsigned step = CFG_READS + ctl_reads + intx_writes;
+    assert(id_reads == 150 + 32 * step && id_guards == 10 + 2 * step);
+    assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    intx_writes++;
+    if (id_case != INTX_DROP || position != intx_writes)
+        intx_command = value;
+}
+#endif
+
 static u32 ctl_read(void *p, unsigned width)
 {
     static const unsigned offsets[] = {
@@ -283,7 +309,7 @@ static u32 ctl_read(void *p, unsigned width)
     };
     static const unsigned widths[] = {4, 2, 1, 1, 4, 4, 2, 4, 4, 2, 4, 4, 2};
     static const u32 values[] = {
-#ifdef HOST_RCB
+#if defined(HOST_RCB) || defined(HOST_EP_INTX)
         0x00100000, 0x10, 1, 0, 0x10008f82, 0x00012c10, 0x2c10,
         0x0046f813, 0x10110000, 0, 0x0009081f, 0, 0,
 #else
@@ -294,6 +320,29 @@ static u32 ctl_read(void *p, unsigned width)
     unsigned n = ctl_reads++, slot = n % 13;
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
+#ifdef HOST_EP_INTX
+    if (n >= 27) {
+        static const unsigned lane[] = {0xbc, 0xbc, 6, 4, 4, 6, 4, 4, 6, 4, 4, 0xbc, 0xbc};
+        static const unsigned size[] = {4, 2, 2, 2, 4, 2, 2, 4, 2, 2, 4, 4, 2};
+        unsigned i = n - 27;
+        assert(i < ARRAY_SIZE(lane) && width == size[i]);
+        assert(p == (unsigned char *)cfg_word + lane[i]);
+        assert(intx_writes == (unsigned)(n >= 32) + (unsigned)(n >= 35));
+        unsigned step = CFG_READS + n + intx_writes;
+        assert(id_reads == 150 + 32 * step && id_guards == 10 + 2 * step);
+        assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+        u32 value = lane[i] == 0xbc ? (width == 4 ? 0x10110000 : 0) :
+                    lane[i] == 6 ? 0x10 : intx_command | (width == 4 ? 0x00100000 : 0);
+        if (id_case == INTX_BAD_READ && position == i + 1)
+            return width == 4 ? ~0U : 0xffff;
+        if (id_case == INTX_BIT && i == (position - 1) / 16)
+            return value ^ (1U << ((position - 1) % 16 + (width == 4 ? 16 : 0)));
+        return value;
+    }
+    if (id_case == INTX_PROFILE && (slot == ctl_pair[position - 1] ||
+        ((slot == 6 || slot == 9 || slot == 12) && slot - 1 == ctl_pair[position - 1])))
+        return values[slot] ^ 1;
+#endif
 #ifdef HOST_RCB
     if (n >= 27) {
         /* Two extra lanes, then the post-write inventory, controls and lanes. */
@@ -348,7 +397,7 @@ static u32 ctl_read(void *p, unsigned width)
     if (id_case == CTL_LANE && n == 13 * ((position - 1) / 6) + ctl_lane[(position - 1) % 6])
         return values[slot] ^ 1;
     /* Changes confined to the upper status halves must not change the controls. */
-#ifdef HOST_RCB
+#if defined(HOST_RCB) || defined(HOST_EP_INTX)
     if (slot == 8) return values[slot];
 #endif
     if (n >= 13 && (slot == 5 || slot == 8 || slot == 11)) return values[slot] ^ 0x80000000;
@@ -603,6 +652,11 @@ static unsigned id_cases(void)
     case RCB_POST: return 61;
     case RCB_STATUS: return 32;
     case RCB_DRIFT: return 4;
+#elif defined(HOST_EP_INTX)
+    case INTX_PROFILE: return ARRAY_SIZE(ctl_pair);
+    case INTX_BAD_READ: return 13;
+    case INTX_BIT: return 13 * 16;
+    case INTX_DROP: return 2;
 #endif
     case CTL_ERROR: return 27;
     case CTL_COMMAND: return 9;
@@ -998,6 +1052,14 @@ static void id_result(int ret, bool uncertain)
             if (id_case == RCB_POST) extra = 29 + position;
             if (id_case == ID_OK) extra = 90;
         } else assert(!rcb_writes);
+#elif defined(HOST_EP_INTX)
+        if (id_case == ID_OK) extra = 40;
+        if (id_case == INTX_DROP) extra = position == 1 ? 34 : 37;
+        if (id_case == INTX_BAD_READ) extra = 27 + position;
+        if (id_case == INTX_BIT) extra = 28 + (position - 1) / 16;
+        if (id_case == INTX_PROFILE) extra = position == 4 ? 9 : 27;
+        assert(intx_writes == (unsigned)(extra > 32) + (unsigned)(extra > 35));
+        if (id_case == ID_OK) assert(!intx_command);
 #else
         if (id_case == ID_OK) extra = BAR_CHECKS;
 #endif
@@ -1124,6 +1186,8 @@ static void id_result(int ret, bool uncertain)
         expected += ctl_reads;
 #ifdef HOST_RCB
         expected += rcb_writes;
+#elif defined(HOST_EP_INTX)
+        expected += intx_writes;
 #endif
 #ifdef HOST_PCI_READ
         expected += root_reads + pm_reads;
