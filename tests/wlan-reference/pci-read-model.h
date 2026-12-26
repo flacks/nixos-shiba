@@ -69,9 +69,53 @@ static void pme_write(u16 value, void *addr)
 #endif
 
 #if defined(HOST_PCI_READ) && !defined(HOST_PME)
+/* One ID per bus followed by independent PM, MSI, PCIe and MSI-X
+ * walks. The final two searches on the endpoint both need all entries.
+ */
+static u32 core_sample(struct pci_bus *bus, void *addr, unsigned width)
+{
+    static const unsigned ends[] = {
+#ifdef HOST_ROOT_MSIX
+        1, 5, 11, 17, 22,
+#else
+        1, 5, 10, 16, 22,
+#endif
+        23, 27, 32, 39, 46,
+    };
+    static const unsigned rc[] = {0, 14, 6, 0x34, 0x40, 0x50, 0x70};
+    static const unsigned ep[] = {0, 14, 6, 0x34, 0x48, 0x58, 0x68, 0xac};
+    static const u32 root[] = {
+        0xa5a5144d, 1, 0x10, 0x40, 0x5001,
+#ifdef HOST_ROOT_MSIX
+        0x7011,
+#else
+        0x7005,
+#endif
+        0x10,
+    };
+    static const u32 chip[] = {0x444414e4, 0, 0x10, 0x48, 0x5801, 0x6805, 0xac09, 0x10};
+    unsigned n = ++core_reads, j = core_checks;
+    assert(j < CORE_CHECKS && n <= ends[j]);
+    unsigned i = j % 5 ? n - ends[j - 1] : 0;
+    bool endpoint = j >= 5;
+    assert(i < (endpoint ? ARRAY_SIZE(ep) : ARRAY_SIZE(rc)));
+    unsigned char *base = endpoint ? (unsigned char *)cfg_word : (unsigned char *)bridge_page;
+    assert(bus->number == endpoint && addr == base + (endpoint ? ep[i] : rc[i]));
+    assert(width == (!i ? 4U : (i == 1 || i == 3) ? 1U : 2U));
+    unsigned prior = pci_endpoint_reads + root_reads + pm_reads + irq_reads + j;
+    assert(id_reads == 150 + 32 * prior + n && id_guards == 10 + 2 * prior);
+    u32 value = endpoint ? chip[i] : root[i];
+    bool fault = (id_case == CORE_ERROR || id_case == CORE_FIELD) && n == position;
+    bool pointer = id_case == CORE_POINTER && i == 3 && position == j - endpoint;
+    if (fault || pointer || n == ends[j]) core_checks++;
+    if (pointer) return 0xfc;
+    if (fault) return id_case == CORE_ERROR ? ~0U : value ^ 1;
+    return value;
+}
+
 static u32 irq_sample(struct pci_bus *bus, void *addr, unsigned width)
 {
-    /* Two hypotheses for the missing root entry, neither a hardware result. */
+    /* Exercise two synthetic variants of the measured MSI entry. */
 #ifdef HOST_ROOT_MSIX
     const u32 cap = 0x80037011;
 #else
@@ -120,6 +164,7 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     assert(id_writes == 6 && !id_undos);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
 #ifndef HOST_PME
+    if (irq_reads == IRQ_READS) return core_sample(bus, addr, width);
     if (pm_reads == PM_READS) return irq_sample(bus, addr, width);
 #endif
     if (root_reads == ROOT_READS) {
@@ -202,3 +247,25 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
 #endif
 }
 #include "pci-access.h"
+
+/* Only the fields used by the public function-presence query. */
+struct pci_dev {
+    struct pci_bus *bus;
+    unsigned devfn, error_state;
+};
+#define pci_channel_io_normal 1
+#define pci_physfn(dev) (dev)
+#define pci_dev_is_disconnected(dev) ((dev)->error_state != pci_channel_io_normal)
+#define PCI_POSSIBLE_ERROR(val) ((val) == ~0U)
+#define ALIGN_DOWN(a, b) ((a) & ~((b) - 1))
+#define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
+/* Reject any attempt to wait for a retry. */
+#pragma push_macro("pr_info")
+#undef pr_info
+#define pr_info(...) abort()
+#define pr_warn(...) abort()
+#define msleep(ms) abort()
+#include "pci-discovery.h"
+#undef msleep
+#undef pr_warn
+#pragma pop_macro("pr_info")

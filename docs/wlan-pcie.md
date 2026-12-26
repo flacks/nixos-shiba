@@ -6380,9 +6380,10 @@ powering the link. Their [PCI operations][pci-ops] map only the
 root port at `00:00.0` through DBI and the Wi-Fi endpoint at
 `01:00.0` through the fixed CFG0 window. The reader accepts aligned
 accesses of 1, 2 or 4 bytes within the first 256 bytes. The
-generic PCI reader performs the access. The driver
-checks the link and route outside the PCI configuration lock
-after each successful read.
+generic PCI reader performs the access. The driver checks the
+link and route outside the PCI configuration lock after each
+direct read or bounded PCI core lookup. During a lookup it also
+checks L0 before each configuration read.
 
 The write callback always returns `PCIBIOS_SET_FAILED`. Link setup
 still programs temporary bus numbers and the outbound route, then
@@ -6410,9 +6411,12 @@ enables decoding or bus mastering, or reads BAR memory.
   when a wake event is pending. The totals through this step
   are 53 root reads and 69 endpoint reads.
 * On `pci-read` only, check both [interrupt capability lists](#interrupt-capability-reads)
-  twice. These last 38 accesses bring the totals to 71 and 89.
+  twice. These 38 accesses bring the totals to 71 and 89.
   The separate `pme` action uses the original 53 and 69 reads
   before its two writes.
+* Finish `pci-read` with [PCI core discovery](#pci-core-discovery)
+  on the private buses. The final totals are 93 root reads and
+  113 endpoint reads.
 
 The host model runs the kernel's PCI read functions against
 simulated registers. It checks both bus identities, all 255
@@ -6597,6 +6601,69 @@ PERST was high in samples 36 through 44 of 182. The controller
 parked at `05` through six restore pairs and passed eight
 isolation checks. The regular NixOS USB boot returned PMU
 `3ec8` to `000000c0` on both checks.
+
+### PCI core discovery
+
+The last step of `pci-read` runs five PCI core queries per bus.
+[`pci_device_is_present()`][pci-presence] uses a private `pci_dev`
+with function zero and normal channel state. Linux reads the vendor
+and device IDs with a [zero retry timeout][pci-rrs]. The read
+callback also requires the exact ID measured earlier on that bus.
+The test does not add the device to the kernel.
+
+[`pci_bus_find_capability()`][bus-cap-walk] starts a fresh search
+for each capability. It reads the header type byte, status word
+and list pointer byte, then follows the list one word at a time.
+For the [measured lists](#pixel-8-interrupt-capability-result)
+the expected path lengths are as follows.
+
+| Query | Root reads | Endpoint reads |
+| --- | ---: | ---: |
+| Presence | 1 | 1 |
+| Power management | 4 | 4 |
+| MSI | 5 | 5 |
+| PCI Express | 6 | 7 |
+| MSI-X | 6 | 7 |
+| Total | 22 | 24 |
+
+A lookup can return zero on a failed read as well as at the end
+of the list. The callback checks the bus, function, offset and
+width before touching hardware. It then checks L0 and matches
+the value against the expected path. A fault or write request
+blocks further accesses during that lookup. The caller checks
+for errors, unread fields and wrong offsets even when zero is
+expected. GPIO, PMU and route checks run between queries outside
+the PCI configuration lock.
+
+The host test compiles the target presence check, vendor ID
+reader and capability walker. It changes or drops each of the
+46 values and substitutes `fc` for the first pointer in each
+of the eight searches. It also checks that an invalid request
+stops the next read before it reaches hardware. Both synthetic
+root layouts passed 6,875 simulated boots each.
+
+### Pixel 8 PCI core discovery result
+
+The Linux PCI core confirmed both functions on the live Gen1 ×1
+link. Both lists matched the independent header reads. The only
+change from the [interrupt test](#pixel-8-interrupt-capability-result)
+was this line, with the root value first in each pair.
+
+```text
+PCI core present=1/1 pm=40/48 msi=50/58 pcie=70/ac msix=00/00 reads=22/24 writes=0
+```
+
+The presence checks required `144d:a5a5` at `00:00.0` and
+`14e4:4444` at `01:00.0`. All six nonzero capability offsets
+matched, and both MSI-X searches reached the end of the list.
+The helpers issued no writes. These private queries did not
+register either device, allocate interrupts or enable DMA.
+
+Serial captured the same 41 records. L0 took two polls. PERST
+was high in 9 of 182 samples. The controller parked at `05`
+through six restore pairs and passed all eight isolation checks.
+The regular NixOS kernel read PMU `3ec8` twice before the trial
+and twice after reboot. All four readings were `000000c0`.
 
 ### Endpoint wake enable test
 
@@ -6830,6 +6897,16 @@ temporary test stops even if the first comparison matches. Linux
 can also [walk the extended list][extended-walk] once the device
 has a configuration space larger than 256 bytes.
 
+The [configuration size model](../tests/wlan-reference/pci-size-model.c)
+runs Linux's sizing code with PCI quirks enabled. For the measured
+BCM4398 header `13c10001`, it reads `100`, `00` and `100` and
+reports 4 KiB. With extended access disabled it reports 256 bytes
+without a read. A failed first read also gives 256 bytes. Failures
+on either of the two alias checks still yield 4 KiB. A controller
+must track those errors separately. An emulated device that mirrors
+its ID at every boundary takes 17 reads to establish a 256-byte
+limit. These cases ran on the host only.
+
 During [device configuration][scan-configure], Linux
 [locates L1 PM Substates][scan-l1ss] and reserves space to save
 state. [Latency Tolerance Reporting setup][scan-ltr] checks
@@ -6902,6 +6979,8 @@ steps to a future host driver.
 [init-pm]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3194
 [msi-walk]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L467
 [bus-cap-walk]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L492
+[pci-presence]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L6394
+[pci-rrs]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2525
 [msi-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/msi/pcidev_msi.c#L12
 [msix-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/msi/pcidev_msi.c#L30
 [pm-active]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2468
@@ -7009,11 +7088,13 @@ steps to a future host driver.
    found MSI disabled on both ends. Linux's
    [MSI initialization model](#interrupt-controls-during-device-registration)
    requested no writes for those values.
-   Next, run Linux's vendor ID and conventional capability lookups
-   on both private buses. Check every access and compare the
-   results with the measured offsets before considering device
-   registration. Keep configuration writes, DMA and interrupts off
-   during discovery.
+   [Linux discovery](#pixel-8-pci-core-discovery-result) confirmed
+   both IDs and all conventional capability offsets on private
+   buses. Next check the root port's first extended header against
+   its vendor ID before letting a scan read beyond 256 bytes.
+   Keep the read limit in place if either read fails or the values
+   match. Verify the full scan against a simulated controller
+   before allowing registration and configuration writes.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)

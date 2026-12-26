@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <linux/pci_regs.h>
 
@@ -145,7 +146,9 @@ typedef unsigned long kernel_ulong_t;
 #define PCIBIOS_SUCCESSFUL 0
 #define PCIBIOS_DEVICE_NOT_FOUND 0x86
 #define PCIBIOS_BAD_REGISTER_NUMBER 0x87
-struct shiba_pci_probe { bool class_view; };
+struct shiba_pci_probe { bool class_view; struct shiba_pci_walk *walk; };
+/* Class reads must never enter the guarded capability lookup. */
+#define shiba_pci_walk_read(...) (abort(), PCIBIOS_DEVICE_NOT_FOUND)
 struct shiba_phy_io { struct shiba_pci_probe *pci; };
 struct pci_bus { unsigned int number; struct shiba_phy_io *sysdata; };
 static struct shiba_pci_probe view;

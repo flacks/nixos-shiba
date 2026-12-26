@@ -92,12 +92,20 @@ msi_parts = [
     msi[msi.index("void pci_msi_init("):],
 ]
 
+# The release-test kernel has PCI quirks enabled and no SR-IOV.
+size_parts = [
+    between(header, "#define PCI_ERROR_RESPONSE", "#define PCI_POWER_ERROR"),
+    next(line for line in ids.splitlines() if line.startswith("#define PCI_CLASS_BRIDGE_HOST")),
+    between(probe, "static bool pci_ext_cfg_is_aliased(", "static u32 pci_class("),
+]
+
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
     (out / "pci-class.h").write_text("\n".join(class_parts))
     (out / "pci-probe.h").write_text("\n".join(parts))
     (out / "pci-msi.h").write_text("\n".join(msi_parts))
-    for model in ("pci-probe", "pci-msi"):
+    (out / "pci-size.h").write_text("\n".join(size_parts))
+    for model in ("pci-probe", "pci-msi", "pci-size"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),

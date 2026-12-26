@@ -827,6 +827,32 @@ static void check_pci_bounds(void)
             assert(value == ~0U);
         }
         assert(bus->ops->write(bus, 0, 4, 2, 0) == PCIBIOS_SET_FAILED);
+        const struct shiba_pci_field field = { 0x34, 1, 0x40 };
+        struct shiba_pci_walk walk = { .bus = bus, .next = &field, .left = 1 };
+        probe.walk = &walk;
+        assert(bus->ops->write(bus, 0, 4, 2, 0) == PCIBIOS_SET_FAILED);
+        assert(walk.failed);
+        /* A matching read after a fault must not reach even the link register. */
+        assert(bus->ops->read(bus, 0, 0x34, 1, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        walk.failed = false;
+        assert(bus->ops->read(bus, 0, 0x34, 2, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        assert(walk.failed);
+        walk.failed = false;
+        assert(bus->ops->read(bus, 0, 0xfc, 1, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        assert(walk.failed);
+        walk.failed = false;
+        assert(bus->ops->read(bus, 1, 0x34, 1, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        assert(walk.failed);
+        walk.failed = false;
+        walk.left = 0;
+        assert(bus->ops->read(bus, 0, 0x34, 1, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        assert(walk.failed);
+        walk.failed = false;
+        walk.left = 1;
+        walk.bus = &probe.bus[1 - i];
+        assert(bus->ops->read(bus, 0, 0x34, 1, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        assert(walk.failed);
+        probe.walk = NULL;
         struct pci_bus other = *bus;
         assert(pci_bus_read_config_dword(&other, 0, 0, &value) == PCIBIOS_DEVICE_NOT_FOUND);
         bus->number = 2;

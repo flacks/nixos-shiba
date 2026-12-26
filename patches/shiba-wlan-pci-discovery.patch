@@ -1,0 +1,186 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 2e5dfc1e9fcf95820dfb91a3b75f6bf9808083db..f49346cce1f4013a89d9593086cbe8cf3fbda7fd 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -161,6 +161,8 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  management control/status words twice without clearing PME.
+ 	  Check the conventional capability chains and compare each
+ 	  interrupt control word with its header on both passes.
++	  Run Linux presence and capability lookups on each private
++	  bus. Verify offsets, widths, read values and link state.
+ 	  No bus registration, scan, configuration writes through PCI
+ 	  or DMA.
+ 	  The separate PME test requires both measured D0 profiles.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index c2755a1202011526ae9deea610bc948f5d53a7d2..2993dfedd287cce72b5021bfd0b2bb7310647b19 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -3022,12 +3022,28 @@ static bool shiba_inventory_valid(u32 offset, u32 word)
+ 	}
+ }
+ 
++struct shiba_pci_field {
++	u8 where;
++	u8 size;
++	u32 value;
++};
++
++struct shiba_pci_walk {
++	struct pci_bus *bus;
++	const struct shiba_pci_field *next;
++	unsigned int left;
++	bool failed;
++};
++
+ /* Private buses for the one-shot test. Never register or scan them.
+- * The caller owns the live CFG0 route to 01:00.0 and checks it after
+- * each access, outside the PCI config lock.
++ * The caller owns the live CFG0 route and checks it outside the PCI
++ * config lock after each direct read or bounded PCI core lookup.
+  */
+ struct shiba_pci_probe {
+ 	struct pci_bus bus[2];
++	struct pci_dev presence;
++	struct shiba_pci_walk *walk;
++	u8 found[2][4];
+ 	u32 root[12];
+ 	u32 class_rev;
+ 	u32 bridge_control;
+@@ -3051,6 +3067,28 @@ static void __iomem *shiba_pci_map(struct pci_bus *bus, unsigned int devfn, int
+ 	return base ? base + where : NULL;
+ }
+ 
++/* PCI capability searches can ignore read errors. Refuse all subsequent
++ * accesses after a fault, even if a lookup returns the expected zero.
++ * Only check MMIO under the config lock. GPIO and regmap checks can sleep.
++ */
++static int shiba_pci_walk_read(struct shiba_pci_walk *walk, struct pci_bus *bus,
++			       unsigned int devfn, int where, int size, u32 *value)
++{
++	struct shiba_phy_io *regs = bus->sysdata;
++
++	if (walk->failed || walk->bus != bus || devfn || !walk->left ||
++	    where != walk->next->where || size != walk->next->size ||
++	    (readl(regs->elbi + SHIBA_RDLH_LINKUP) & 0x3f) != SHIBA_TRAIN_L0 ||
++	    pci_generic_config_read(bus, devfn, where, size, value) ||
++	    *value != walk->next->value) {
++		walk->failed = true;
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	}
++	walk->next++;
++	walk->left--;
++	return PCIBIOS_SUCCESSFUL;
++}
++
+ static int shiba_pci_read(struct pci_bus *bus, unsigned int devfn, int where,
+ 			  int size, u32 *value)
+ {
+@@ -3058,6 +3096,8 @@ static int shiba_pci_read(struct pci_bus *bus, unsigned int devfn, int where,
+ 	u32 class = PCI_CLASS_BRIDGE_PCI_NORMAL << 8;
+ 	int ret;
+ 
++	if (regs && regs->pci && regs->pci->walk)
++		return shiba_pci_walk_read(regs->pci->walk, bus, devfn, where, size, value);
+ 	if ((size != 1 && size != 2 && size != 4) || where < 0 ||
+ 	    where > PCI_CFG_SPACE_SIZE - size || (where & (size - 1)))
+ 		return PCIBIOS_BAD_REGISTER_NUMBER;
+@@ -3078,6 +3118,10 @@ static int shiba_pci_read(struct pci_bus *bus, unsigned int devfn, int where,
+ static int shiba_pci_no_write(struct pci_bus *bus, unsigned int devfn, int where,
+ 			      int size, u32 value)
+ {
++	struct shiba_phy_io *regs = bus->sysdata;
++
++	if (regs && regs->pci && regs->pci->walk)
++		regs->pci->walk->failed = true;
+ 	return PCIBIOS_SET_FAILED;
+ }
+ 
+@@ -3578,6 +3622,62 @@ static int shiba_pci_irq_caps(struct shiba_phy_io *regs)
+ 	return 0;
+ }
+ 
++/* Exercise Linux's presence and capability helpers without pci_device_add().
++ * The private, zeroed function is used only by pci_device_is_present(),
++ * which checks function zero with no wait for a retry indication.
++ */
++static int shiba_pci_discover(struct shiba_phy_io *regs, unsigned int n)
++{
++	static const u8 ids[] = {
++		PCI_CAP_ID_PM, PCI_CAP_ID_MSI, PCI_CAP_ID_EXP, PCI_CAP_ID_MSIX,
++	};
++	struct shiba_pci_probe *pci = regs->pci;
++	struct pci_bus *bus = &pci->bus[n];
++	bool msix = (pci->irq_cap[n] & PCI_CAP_ID_MASK) == PCI_CAP_ID_MSIX;
++	u8 pm = n ? SHIBA_EP_PM_CAP : SHIBA_PM_CAP;
++	u8 irq = n ? 0x58 : 0x50;
++	u8 exp = n ? 0xac : SHIBA_EXP_CAP;
++	const u8 want[] = { pm, msix ? 0 : irq, exp, msix ? irq : 0 };
++	const struct shiba_pci_field vendor = {
++		PCI_VENDOR_ID, 4, n ? 0x444414e4 : 0xa5a5144d,
++	};
++	const struct shiba_pci_field path[] = {
++		{ PCI_HEADER_TYPE, 1, n ? PCI_HEADER_TYPE_NORMAL : PCI_HEADER_TYPE_BRIDGE },
++		{ PCI_STATUS, 2, PCI_STATUS_CAP_LIST },
++		{ PCI_CAPABILITY_LIST, 1, pm },
++		{ pm, 2, n ? 0x5801 : 0x5001 },
++		{ irq, 2, pci->irq_cap[n] & 0xffff },
++		{ n ? 0x68 : exp, 2, n ? 0xac09 : PCI_CAP_ID_EXP },
++		{ exp, 2, PCI_CAP_ID_EXP },
++	};
++	struct shiba_pci_walk walk = { .bus = bus, .next = &vendor, .left = 1 };
++	unsigned int i;
++	bool present;
++	int ret;
++
++	static_assert(ARRAY_SIZE(ids) == ARRAY_SIZE(pci->found[0]));
++	pci->presence.bus = bus;
++	pci->presence.error_state = pci_channel_io_normal;
++	pci->walk = &walk;
++	present = pci_device_is_present(&pci->presence);
++	pci->walk = NULL;
++	ret = shiba_cfg_check(regs, true, true);
++	if (ret || !present || walk.failed || walk.left)
++		return ret ?: -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(ids); i++) {
++		walk.next = path;
++		walk.left = want[i] == pm ? 4 : want[i] == irq ? 5 : 6 + n;
++		pci->walk = &walk;
++		pci->found[n][i] = pci_bus_find_capability(bus, 0, ids[i]);
++		pci->walk = NULL;
++		ret = shiba_cfg_check(regs, true, true);
++		if (ret || walk.failed || walk.left || pci->found[n][i] != want[i])
++			return ret ?: -EIO;
++	}
++	return 0;
++}
++
+ /* Read the root port on the same link, without touching status halves
+  * next to the Device Control and Link Control registers.
+  */
+@@ -4524,11 +4624,14 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 				after[0][0], after[0][1], after[1][0], after[1][1]);
+ 		} else {
+ 			const u32 *irq = regs->pci->irq_cap;
++			const u8 *rc = regs->pci->found[0], *ep = regs->pci->found[1];
+ 
+ 			pr_info("PCI IRQ root 40=5001 50=%08x 52=%04x 70=0010 reads=18 passes=2 writes=0 cmd=0\n",
+ 				irq[0], irq[0] >> 16);
+ 			pr_info("PCI IRQ ep 48=5801 58=%08x 5a=%04x 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0\n",
+ 				irq[1], irq[1] >> 16);
++			pr_info("PCI core present=1/1 pm=%02x/%02x msi=%02x/%02x pcie=%02x/%02x msix=%02x/%02x reads=22/24 writes=0\n",
++				rc[0], ep[0], rc[1], ep[1], rc[2], ep[2], rc[3], ep[3]);
+ 		}
+ 	}
+ 	if (regs->selector_test)
+@@ -4671,6 +4774,10 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_pci_pmcsr(regs);
+ 	if (!ret && regs->pci && !regs->pme_test)
+ 		ret = shiba_pci_irq_caps(regs);
++	if (!ret && regs->pci && !regs->pme_test)
++		ret = shiba_pci_discover(regs, 0);
++	if (!ret && regs->pci && !regs->pme_test)
++		ret = shiba_pci_discover(regs, 1);
+ 	if (!ret && regs->pme_test)
+ 		ret = shiba_cfg_pme(regs);
+ 	if (!ret && regs->selector_test)
