@@ -3039,13 +3039,13 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-five write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-six write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 53 controls
+and config checker take `--wlan-release-test`. All 54 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
-also writes the first word. The [selector test](#manual-link-down-reset-selection)
+also writes the first word. The [link-down test](#manual-link-down-reset-selection)
 writes the first two in order and restores them in reverse order.
 The [transfer pending test](#transfer-pending) adds the third word.
 The [Q-channel test](#q-channel-selection) adds the fourth.
@@ -3058,6 +3058,7 @@ The [training test](#first-training-attempt),
 [ID test](#one-endpoint-id-read), [header test](#endpoint-header-check),
 [inventory test](#type-0-inventory),
 [capability test](#conventional-capability-list),
+[BAR0 selector test](#reading-the-bar0-selector),
 [BAR sizing test](#sizing-the-memory-bars),
 [BAR assignment test](#temporary-bar-assignment),
 [combined layout test](#combined-address-layout) and
@@ -5057,6 +5058,56 @@ ChipCommon ID.
 [dhd-id]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/sbchipc.h#179
 [dhd-masks]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/sbchipc.h#365
 
+### Reading the BAR0 selector
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+The `selector` action checks which backplane page the endpoint selects
+after reset release. It reads only PCI configuration space on the
+endpoint. BARs remain unassigned, and both command registers stay clear.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-selector'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect selector < tools/shiba-wlan-pcie.sh
+```
+
+1. Verify both 12-word reset inventories and the four
+   [capability headers](#pixel-8-endpoint-capability-result) on each
+   pass. Compare each header with the measured word before following
+   its next pointer, even on the first pass.
+2. Use region 0 to read `04 80 88 04 80 88 04` from `01:00.0`.
+   Each pair of vendor reads is bracketed by command/status checks
+   for `00100000`. Require equal values on both passes. Reject an
+   all-ones response at any step. Zero is a possible reset value.
+3. Verify the configuration route after every read. Restore region 0
+   and the bus numbers, assert reset, stop training and verify the
+   isolated controller. Return to the regular USB image to clear
+   PMU bit 10.
+
+### Pixel 8 BAR0 selector result
+
+The Pixel reached Gen1 ×1 and completed 32 configuration reads for
+the two inventories and capability lists. The next seven reads
+returned matching pairs with command/status `00100000` before,
+between and after the pairs.
+
+```text
+CFG0 selector 80=18001000 88=00080080 passes=2 reads=7 writes=0 cmd=0
+```
+
+The BAR0 selector was `18001000` on both passes. That is 4 KiB above
+the [ChipCommon enumeration base](#bar0-and-the-chipcommon-id).
+Assigning a host address to BAR0 alone would leave the selector on
+the wrong page for the chip ID. The driver header also names
+[offset `88`][dhd-window] as PCIe subsystem control. Treat `00080080`
+as a raw configuration value here. The test read no SPROM contents,
+wrote no endpoint registers and issued no BAR memory transactions.
+
+UART matched all 33 records. PERST was high for 7 of 182 pin samples.
+The controller parked at `05` through six restore pairs. Eight checks
+matched the isolated clocks and controller. PMU `3ec8` read `000004c0`
+after isolation and `000000c0` twice on the regular USB boot.
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -5102,11 +5153,11 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Read the [BAR0 selector and SPROM control](#bar0-and-the-chipcommon-id)
-   through CFG0 twice after reset release. Check stability with both
-   commands clear before changing the selector or mapping BAR0.
-   Linux brcmfmac
-   reads the [ChipCommon ID][brcmf-chip-id] at offset zero from its
+2. Repeat the [selector checks](#pixel-8-bar0-selector-result) with
+   both commands clear. If the reset values match, select `18000000`
+   through CFG0 at `80`, verify readback and restore `18001000`.
+   Check `88` throughout. Leave BAR0 unmapped for this test.
+   Linux brcmfmac reads the [ChipCommon ID][brcmf-chip-id] at offset zero from its
    [default enumeration base][brcmf-enum]. Its [PCIe read helper][brcmf-window]
    writes the page address to [configuration offset `80`][brcmf-window-reg]
    before reading within that 4 KiB page. Keep I/O and bus mastering

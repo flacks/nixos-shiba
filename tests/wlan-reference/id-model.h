@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model the measured root port and a single 4 KiB CFG0 window. */
-#if defined(HOST_BARS) || defined(HOST_ASSIGN)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
 #define CFG_READS 32U
 static const unsigned cap_order[] = {0x48, 0x58, 0x68, 0xac};
 static const u32 cap_words[] = {0xfe035801, 0x008a6805, 0x0038ac09, 0x00020010};
@@ -26,6 +26,8 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 90U
 #elif defined(HOST_BARS)
 #define BAR_CHECKS 31U
+#elif defined(HOST_SELECTOR)
+#define BAR_CHECKS 7U
 #else
 #define BAR_CHECKS 0U
 #endif
@@ -62,6 +64,9 @@ enum id_case {
 #ifdef HOST_CAPS
     CAPS_RESET, CAPS_BAD, CAPS_LOOP, CAPS_LONG, CAPS_DRIFT,
 #endif
+#ifdef HOST_SELECTOR
+    SELECTOR_ERROR, SELECTOR_DRIFT, SELECTOR_COMMAND, SELECTOR_POINTER,
+#endif
 #ifdef HOST_BARS
     BAR_DROP, BAR_BAD, BAR_DRIFT,
 #elif defined(HOST_ASSIGN)
@@ -80,6 +85,25 @@ static enum id_case id_case;
 static unsigned int id_reads, id_guards, id_writes, id_undos, id_transactions;
 static u32 id_bus, id_fields[] = {0, 0, 0, 0, 0xfff, 0, 0};
 static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01000000, 0};
+#ifdef HOST_SELECTOR
+static unsigned selector_reads;
+
+static u32 selector_read(unsigned i)
+{
+    static const unsigned offsets[] = {4, 0x80, 0x88, 4, 0x80, 0x88, 4};
+    static const u32 values[] = {0x00100000, 0x18000000, 0x005aa500};
+    unsigned n = selector_reads++;
+    assert(n < ARRAY_SIZE(offsets) && 4 * i == offsets[n]);
+    assert(id_reads == 150 + 32 * (CFG_READS + n));
+    assert(id_guards == 10 + 2 * (CFG_READS + n));
+    assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    if (id_case == SELECTOR_ERROR && position == n + 1) return ~0U;
+    if (id_case == SELECTOR_DRIFT && position + 3 == n) return values[n % 3] ^ 0x1000;
+    if (id_case == SELECTOR_COMMAND && (position - 1) / 3 * 3 == n)
+        return values[0] | (1U << ((position - 1) % 3));
+    return values[n % 3];
+}
+#endif
 #ifdef HOST_BARS
 #include "bar-model.h"
 #elif defined(HOST_ASSIGN)
@@ -129,6 +153,11 @@ static unsigned id_cases(void)
     case CAPS_BAD: return 6;
     case CAPS_LOOP: return 3;
     case CAPS_DRIFT: return 3;
+#ifdef HOST_SELECTOR
+    case SELECTOR_ERROR: return 7;
+    case SELECTOR_DRIFT: case SELECTOR_POINTER: return 2;
+    case SELECTOR_COMMAND: return 9;
+#endif
 #endif
     default: return 1;
     }
@@ -141,6 +170,9 @@ static u32 id_read(void *p)
         if (p != cfg_word + i) continue;
         static const u32 unavailable[] = {~0U, 0, 0xffff0001, 0x1234ffff};
         assert(id_writes == 6 && !id_undos);
+#ifdef HOST_SELECTOR
+        if (id_transactions == CFG_READS) return selector_read(i);
+#endif
 #ifdef HOST_BARS
         if (id_transactions == CFG_READS) return bar_read(i);
 #elif defined(HOST_ASSIGN)
@@ -185,7 +217,11 @@ static u32 id_read(void *p)
             return bad[position-1];
         }
         if (id_case == CAPS_LOOP && index == 14) return (cap_order[position-1] << 8) | 1;
-#if defined(HOST_BARS) || defined(HOST_ASSIGN)
+#ifdef HOST_SELECTOR
+        if (id_case == SELECTOR_POINTER && index == 14)
+            return position == 1 ? 0x00388009 : 0x00388809;
+#endif
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
         /* Stable list that differs only in the final capability word. */
         if (id_case == CAPS_LONG && index == 15) return word ^ 0x10000;
 #else
@@ -335,7 +371,21 @@ static void id_result(int ret, bool uncertain)
 #elif defined(HOST_ASSIGN)
         if (id_case >= ASSIGN_DROP) expected = CFG_READS;
 #endif
+#ifdef HOST_SELECTOR
+        unsigned extra = 0;
+        if (id_case == CAPS_LONG) expected = 16;
+        if (id_case == SELECTOR_POINTER) expected = 15;
+        if (id_case == ID_OK) extra = 7;
+        if (id_case == SELECTOR_ERROR) extra = position;
+        if (id_case == SELECTOR_DRIFT) extra = position + 4;
+        if (id_case == SELECTOR_COMMAND) extra = (position - 1) / 3 * 3 + 1;
+        if (extra) expected = CFG_READS;
+        assert(selector_reads == extra);
+#endif
         assert(id_transactions == expected);
+#ifdef HOST_SELECTOR
+        expected += selector_reads;
+#endif
 #ifdef HOST_BARS
         expected += bar_reads - bar_writes / 2;
 #elif defined(HOST_ASSIGN)

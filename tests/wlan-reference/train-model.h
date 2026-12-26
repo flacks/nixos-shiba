@@ -289,7 +289,7 @@ static void train_cleanup(int ret)
     }
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
-#if defined(HOST_BARS) || defined(HOST_ASSIGN)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
 #ifdef HOST_DECODE
     assert(reports == 32);
 #elif defined(HOST_LAYOUT)
@@ -299,7 +299,9 @@ static void train_cleanup(int ret)
 #endif
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "
                             "misc=00000000 passes=2 reads=32 restored=1\n"));
-#ifdef HOST_DECODE
+#ifdef HOST_SELECTOR
+    assert(!strcmp(info[11], "CFG0 selector 80=18000000 88=005aa500 passes=2 reads=7 writes=0 cmd=0\n"));
+#elif defined(HOST_DECODE)
     assert(!strcmp(info[11], "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=120 writes=6 restored=6\n"));
     assert(!strcmp(info[12], "CFG0 layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 restored=1\n"));
     assert(!strcmp(info[13], "CFG0 decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1\n"));
