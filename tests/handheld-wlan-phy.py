@@ -59,6 +59,7 @@ assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rcb", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pme", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
@@ -3143,6 +3144,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-DHOST_PME",
+                    "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3733,6 +3738,24 @@ pci_zero = pci_report.copy()
 pci_zero[15] = "PCI root 74=00000000 78=0000 7c=00000000 80=0000 94=00000000 98=0000"
 pci_zero[17] = pci_pm.replace("0008", "0000").replace("8103", "0000")
 valid += (pci_report, pci_zero)
+pme_pm = pci_pm.replace("8103", "4108")
+pme_line = "CFG0 PME 44=0008/0008 4c=4008/4108 width=16 reads=20 writes=2 cmd=0 restored=1"
+pme_report = [*pci_report[:17], pme_pm, pme_line, *pci_report[18:-2],
+              pci_report[-2].replace(" pci-read ", " pme "), perst]
+valid += (pme_report,)
+for index, old, new in ((17, "0008", "8008"), (17, "4108", "4008"), (17, "4108", "c108"),
+                        (18, "44=", "46="), (18, "4c=", "4e="), (18, "0008", "0000"),
+                        (18, "4008", "4108"), (18, "4008", "c008"), (18, "4108", "c108"),
+                        (18, "4108", "4008"), (18, "width=16", "width=32"),
+                        (18, "reads=20", "reads=19"), (18, "writes=2", "writes=1"),
+                        (18, "cmd=0", "cmd=1"), (18, "restored=1", "restored=0"),
+                        (18, pme_line, "cfg-pme"), (-2, " pme ", " pci-read ")):
+    bad = pme_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != pme_report
+    invalid += (bad,)
+invalid += ([*pme_report[:18], *pme_report[19:]], [*pme_report[:18], pme_line, *pme_report[18:]],
+            [*pme_report[:17], pme_line, pme_pm, *pme_report[19:]])
 for old, new in (("44=", "46="), ("4c=", "4e="), ("0008/", "0000/"), ("/8103", "/8003"),
                  ("0008", "ffff"), ("8103", "ffff"), ("0008", "008"), ("8103", "08103"),
                  ("8103", "0x03"), ("0008", "A008"), ("width=16", "width=32"),
@@ -4414,6 +4437,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pcie-ctl": [ctl_report, ctl_zero],
                     "rcb": [rcb_report, rcb_status],
                     "pci-read": [pci_report, pci_zero],
+                    "pme": [pme_report],
                     "extcaps": [ext_short, ext_list, ext_long],
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,

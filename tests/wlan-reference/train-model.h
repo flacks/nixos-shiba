@@ -308,6 +308,8 @@ static void train_cleanup(int ret)
     assert(reports == 35);
 #elif defined(HOST_EXTCAPS)
     assert(reports == 46);
+#elif defined(HOST_PME)
+    assert(reports == 36);
 #elif defined(HOST_PCI_READ)
     assert(reports == 35);
 #elif defined(HOST_RCB)
@@ -351,7 +353,12 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[13], "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=53 ep=69 writes=0 cmd=0\n"));
     assert(!strcmp(info[14], "PCI root 74=04108001 78=2040 7c=00736813 80=0000 94=00000800 98=0400\n"));
     assert(!strcmp(info[15], "PCI class view=06040001 lanes=7 passes=2 3e=0000 raw-after=00000001\n"));
+#ifdef HOST_PME
+    assert(!strcmp(info[16], "PCI PMCSR 44=0008/0008 4c=4108/4108 width=16 passes=2 writes=0 cmd=0\n"));
+    assert(!strcmp(info[17], "CFG0 PME 44=0008/0008 4c=4008/4108 width=16 reads=20 writes=2 cmd=0 restored=1\n"));
+#else
     assert(!strcmp(info[16], "PCI PMCSR 44=0008/0008 4c=8103/8103 width=16 passes=2 writes=0 cmd=0\n"));
+#endif
 #endif
 #elif defined(HOST_EXTCAPS)
     assert(!strcmp(info[11], "CFG0 extcaps 00=444414e4 count=16 passes=2 reads=37 writes=0 cmd=0\n"));

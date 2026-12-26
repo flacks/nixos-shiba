@@ -114,9 +114,15 @@ static const u32 cap_words[] = {
 #endif
 #elif defined(HOST_PCI_READ)
 #define ROOT_READS 43U
+#ifdef HOST_PME
+#define PM_READS 40U
+#define PM_WRITES 2U
+#else
 #define PM_READS 20U
-#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS - 1) * 32)
-#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS - 1) * 2)
+#define PM_WRITES 0U
+#endif
+#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES - 1) * 32)
+#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES - 1) * 2)
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -141,6 +147,9 @@ enum id_case {
 #ifdef HOST_PCI_READ
     ROOT_ERROR, ROOT_DRIFT, ROOT_COMMAND, ROOT_BAD, ROOT_VIEW,
     PM_READ_ERROR, PM_FIELD, PM_DRIFT,
+#ifdef HOST_PME
+    PME_PROFILE, PME_DROP, PME_EVENT, PME_POST,
+#endif
 #endif
 #endif
 #ifdef HOST_EXTCAPS
@@ -203,7 +212,16 @@ static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01
 static unsigned ctl_reads;
 #ifdef HOST_PCI_READ
 static unsigned root_reads, pci_endpoint_reads, pm_reads;
-static const unsigned pm_guard[] = {1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18, 20};
+static const unsigned pm_guard[] = {
+    1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18, 20,
+#ifdef HOST_PME
+    21, 22, 23, 25, 26, 27, 28, 30, 31, 32, 33, 35, 36, 37, 38, 40,
+#endif
+};
+#ifdef HOST_PME
+static unsigned pme_writes;
+static u32 pm_state[] = {0x0008, 0x4108};
+#endif
 static const unsigned root_bad_slot[] = {1, 1, 2, 3, 4, 5, 9, 1, 1};
 #endif
 static const unsigned ctl_pair[] = {4, 5, 7, 8, 10, 11};
@@ -481,6 +499,12 @@ static unsigned id_cases(void)
     case PM_READ_ERROR: return PM_READS;
     case PM_FIELD: return ARRAY_SIZE(pm_guard) * 16;
     case PM_DRIFT: return 32;
+#ifdef HOST_PME
+    case PME_PROFILE: return 32;
+    case PME_DROP: return 2;
+    case PME_EVENT: return 4;
+    case PME_POST: return 4 * 15;
+#endif
     case ROOT_ERROR: return ROOT_READS;
     case ROOT_VIEW: return ROOT_READS - 25;
     case ROOT_DRIFT: return 12;
@@ -935,6 +959,19 @@ static void id_result(int ret, bool uncertain)
         if (id_case == PM_FIELD) pm = pm_guard[(position - 1) / 16];
         /* The final command read brackets even a changing PMCSR. */
         if (id_case == PM_DRIFT) pm = position <= 16 ? 15 : 20;
+#ifdef HOST_PME
+        if (id_case == PME_PROFILE) pm = 20;
+        if (id_case == PME_DROP) pm = 20 + 10 * position;
+        if (id_case == PME_EVENT) pm = 40;
+        if (id_case == PME_POST) pm = 25 + 5 * ((position - 1) / 15);
+        assert(pme_writes == (pm > 30 ? 2U : pm > 20));
+        if (id_case == PME_EVENT) {
+            assert(pm_state[0] == (position % 2 ? 0x8008U : 0x0008U));
+            assert(pm_state[1] == (position % 2 ? 0x4108U : 0xc108U));
+            assert(ret == -EAGAIN);
+        }
+        if (id_case == ID_OK) assert(pm_state[1] == 0x4108);
+#endif
         assert(pm_reads == pm);
         if (pm) dbi = ROOT_READS;
         if (id_case == ROOT_VIEW) dbi = 25 + position;
@@ -1000,6 +1037,9 @@ static void id_result(int ret, bool uncertain)
 #endif
 #ifdef HOST_PCI_READ
         expected += root_reads + pm_reads;
+#ifdef HOST_PME
+        expected += pme_writes;
+#endif
 #endif
 #endif
 #ifdef HOST_EXTCAPS

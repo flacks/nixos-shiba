@@ -46,6 +46,28 @@ static void kfree(void *p)
     pci_allocation = NULL;
 }
 
+#ifdef HOST_PME
+static void pme_write(u16 value, void *addr)
+{
+    assert(!pci_locked && pci_allocation && mapped == 8 && claims == 7);
+    assert(reset_high && start_count && !stop_count && id_writes == 6 && !id_undos);
+    assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    assert(addr == (unsigned char *)cfg_word + 0x4c);
+    assert(pme_writes < 2 && pm_reads == 20 + pme_writes * 10);
+    assert(root_reads == ROOT_READS && pci_endpoint_reads == 59);
+    unsigned n = pci_endpoint_reads + root_reads + pm_reads + pme_writes;
+    assert(id_reads == 150 + 32 * n && id_guards == 10 + 2 * n);
+    assert(value == (pme_writes ? 0x4108 : 0x4008));
+    assert((pm_state[1] & 0x7fff) == (value ^ 0x0100));
+    /* A new event can arrive at either end just before either write. */
+    if (id_case == PME_EVENT && (position - 1) / 2 == pme_writes)
+        pm_state[(position - 1) % 2] |= 0x8000;
+    pme_writes++;
+    if (id_case == PME_DROP && position == pme_writes) return;
+    pm_state[1] = (pm_state[1] & 0x8000) | value;
+}
+#endif
+
 static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
 {
     assert(pci_locked && pci_allocation);
@@ -72,11 +94,24 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
         };
         unsigned n = pm_reads++, b = n / 5 % 2, slot = n % 5;
         unsigned total = pci_endpoint_reads + root_reads + n;
+#ifdef HOST_PME
+        assert(pme_writes == (n >= 30 ? 2U : n >= 20));
+        total += pme_writes;
+#endif
         unsigned char *base = b ? (unsigned char *)cfg_word : (unsigned char *)bridge_page;
         assert(n < PM_READS && bus->number == b && pci_endpoint_reads == 59);
         assert(width == size[slot] && addr == base + offset[b][slot]);
         assert(id_reads == 150 + 32 * total && id_guards == 10 + 2 * total);
         u32 value = sample[b][slot];
+#ifdef HOST_PME
+        if (slot == 3) {
+            value = pm_state[b];
+            if (id_case == PME_PROFILE && b == (position - 1) / 16)
+                value ^= 1U << ((position - 1) % 16);
+            if (id_case == PME_POST && n == 23 + 5 * ((position - 1) / 15))
+                value ^= 1U << ((position - 1) % 15);
+        }
+#endif
         if (id_case == PM_READ_ERROR && position == n + 1) return ~0U;
         if (id_case == PM_FIELD && pm_guard[(position - 1) / 16] == n + 1)
             return value ^ (1U << ((position - 1) % 16));

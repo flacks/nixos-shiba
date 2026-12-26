@@ -81,12 +81,24 @@ parts += [
     between(probe, "bool pcie_relaxed_ordering_enabled(", "static void pci_release_capabilities("),
 ]
 
+# Follow the measured endpoint list with the target capability walker.
+msi = (pci / "msi/pcidev_msi.c").read_text()
+msi_parts = [
+    next(line for line in private.splitlines() if line.startswith("#define PCI_FIND_CAP_TTL")),
+    between(private, "#define PCI_FIND_NEXT_CAP(", "/* Extended Capability finder"),
+    between(core, "static u8 __pci_find_next_cap(", "u8 pci_find_next_capability("),
+    between(core, "static u8 __pci_bus_find_cap_start(", "EXPORT_SYMBOL(pci_find_capability);"),
+    msi[msi.index("void pci_msi_init("):],
+]
+
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
     (out / "pci-class.h").write_text("\n".join(class_parts))
     (out / "pci-probe.h").write_text("\n".join(parts))
-    exe = out / "test-pci-probe"
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
-                    "-I", str(out), "-I", str(kernel / "include/uapi"),
-                    Path(__file__).with_name("pci-probe-model.c"), "-o", exe], check=True)
-    subprocess.run([exe], check=True)
+    (out / "pci-msi.h").write_text("\n".join(msi_parts))
+    for model in ("pci-probe", "pci-msi"):
+        exe = out / ("test-" + model)
+        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+                        "-I", str(out), "-I", str(kernel / "include/uapi"),
+                        Path(__file__).with_name(model + "-model.c"), "-o", exe], check=True)
+        subprocess.run([exe], check=True)

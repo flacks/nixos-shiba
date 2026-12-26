@@ -130,9 +130,12 @@ wrote the existing 16-bit Link Control value once. The endpoint
 header, controls and link status remained unchanged.
 The [power management reads](docs/wlan-pcie.md#pixel-8-pmcsr-result)
 found both devices in D0 with wake events enabled only on the
-Wi-Fi chip. The [registration model](docs/wlan-pcie.md#power-management-during-device-registration)
-shows Linux disabling those events and acknowledging pending
-events on both devices. These writes remain untested on hardware.
+Wi-Fi chip. The [PME test](docs/wlan-pcie.md#pixel-8-endpoint-pme-result)
+disabled and restored wake events on the live link. The chip
+reported `4108 → 4008 → 4108`. No event was pending in the
+samples. Linux's [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
+and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration)
+have only been tested in the host model.
 The [root port sizing test](docs/wlan-pcie.md#pixel-8-root-port-sizing-result)
 found a 1 MiB BAR and a 64 KiB ROM range with Wi-Fi held in reset.
 All five probes restored the original values. Linux enumeration on

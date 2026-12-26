@@ -6537,6 +6537,72 @@ through six restore pairs. Eight isolation checks passed. PMU
 `3ec8` returned to `000000c0` on both checks after restarting
 the regular NixOS USB image.
 
+### Endpoint wake enable test
+
+Use the [release preflight](#one-endpoint-reset-release) on a fresh
+temporary USB boot. The `pme` action changes the Wi-Fi chip's wake
+setting while the link is in L0. The `pci-read` action remains
+read-only.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pme'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect pme < tools/shiba-wlan-pcie.sh
+```
+
+1. Run all 53 root and 69 endpoint reads from the [PMCSR test](#pixel-8-pmcsr-result).
+   Require `0008` at root `44` and `4108` at endpoint `4c` on
+   both passes. Both devices must be in D0, both commands clear
+   and neither wake event pending.
+2. Write `4008` once at endpoint `4c` to clear PME enable. Use
+   one 16-bit CFG0 access. Bit 15 stays zero in the write so a new
+   pending event remains latched. Recheck the route and repeat
+   the five reads at each end, including both commands.
+3. If the values still match apart from pending status, restore
+   `4108` once and repeat the checks. A pending event in either
+   set of readbacks fails the trial even after restoration.
+   If the route or controls change unexpectedly, stop without
+   further endpoint writes. Close the route, assert reset and
+   check isolation. Return to regular NixOS after any attempt.
+
+The PCI callbacks still reject writes. Their `writes=0` records
+cover the initial reads. The separate `CFG0 PME` line covers
+the two direct writes and 20 more reads. No BAR access, DMA,
+device registration or interrupt delivery is involved.
+
+The host model passed 6,053 simulated boots. It checks all 32
+single-bit variations of the two starting words, each dropped
+write, 60 changes to the non-status bits after the writes and
+four cases with a new pending event. Each event stayed pending
+through restoration in the model. The driver flagged all four.
+
+### Pixel 8 endpoint PME result
+
+The BCM4398 accepted both changes on a live Gen1 ×1 link. Bit 8
+cleared and then returned to its starting value. Both ends remained
+in D0 with the PCI commands clear.
+
+```text
+PCI PMCSR 44=0008/0008 4c=4108/4108 width=16 passes=2 writes=0 cmd=0
+CFG0 PME 44=0008/0008 4c=4008/4108 width=16 reads=20 writes=2 cmd=0 restored=1
+```
+
+| Register | Before | After disable | After restore |
+| --- | --- | --- | --- |
+| Root PMCSR at `44` | `0008` | `0008` | `0008` |
+| Endpoint PMCSR at `4c` | `4108` | `4008` | `4108` |
+
+No sample had bit 15 set. The pending-event cases remain
+simulation results. Linux's [normal acknowledgement](#power-management-during-device-registration)
+writes a one to that bit and has yet to run on the Pixel.
+
+UART matched all 39 records. Apart from the new PME record and
+the action name, the report matched the [read-only run](#pixel-8-pmcsr-result).
+L0 took two polls. PERST was high in 9 of 182 samples. The
+controller parked at `05` through six restore pairs. All eight
+isolation checks passed. After restarting the regular NixOS USB
+image, both PMU `3ec8` readings matched the initial `000000c0`.
+
 ### PCI probe model
 
 Run the [host test](../tests/wlan-reference/test-pci-probe.py) from
@@ -6616,6 +6682,25 @@ For a live test, record the first failed transaction, check the
 actual controls on both sides and verify each restored word.
 A final header comparison alone misses failed probes. Keep these
 checks separate from the later resource assignment and DMA work.
+
+#### Interrupt controls during device registration
+
+Before initializing power management, Linux [checks MSI and
+MSI-X][init-caps]. The [interrupt model](../tests/wlan-reference/pci-msi-model.c)
+compiles the target [capability walker][msi-walk] and the
+[MSI][msi-init] and [MSI-X][msix-init] initializers. With the
+[measured endpoint list](#pixel-8-endpoint-capability-result)
+the two searches make 11 reads in all. MSI control at `5a` is
+`008a`, already disabled. No MSI-X entry exists. Neither helper
+requests a write.
+
+With MSI enabled in the model (`008b`), Linux requests a 16-bit
+write of `008a`. A refused write leaves MSI enabled. A failed
+read of the control returning `ffff` causes a write request for
+`fffe`, which the fixture rejects. A controller needs to check
+both the access result and the requested value. These are offline
+cases. The root PM header `c9c35001` points to `50`. The contents
+of that entry still need a hardware read.
 
 #### Power management during device registration
 
@@ -6751,6 +6836,9 @@ steps to a future host driver.
 [device-register]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2726
 [init-caps]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2650
 [init-pm]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3194
+[msi-walk]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L467
+[msi-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/msi/pcidev_msi.c#L12
+[msix-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/msi/pcidev_msi.c#L30
 [pm-active]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2468
 [pm-helper]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2422
 [pm-up]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L1322
@@ -6850,13 +6938,13 @@ steps to a future host driver.
    reset. The [RCB test](#pixel-8-endpoint-rcb-result) kept the
    live endpoint header, controls and link unchanged.
    The [PMCSR test](#pixel-8-pmcsr-result) found PME enabled
-   only on the endpoint. Next, test disabling and restoring that
-   bit in isolation. Require the measured D0 values, no pending
-   event and both commands clear. Keep status bit 15 zero in
-   both writes to avoid acknowledging a new event. Check the
-   readbacks and link. This would still leave the [Linux status
-   acknowledgement](#power-management-during-device-registration)
-   untested on hardware.
+   only on the endpoint. The [PME test](#pixel-8-endpoint-pme-result)
+   disabled and restored it without acknowledging wake events.
+   Next, read the root port's conventional capability chain starting
+   at `40`, including the next header at `50`. Verify interrupt
+   controls at their native widths on both ends and compare with the
+   [MSI initialization model](#interrupt-controls-during-device-registration).
+   Keep interrupt delivery disabled during this check.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)
