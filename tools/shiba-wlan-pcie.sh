@@ -16,10 +16,10 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect extcfg'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect extcfg'|'2:--expect extcaps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,train,train-timeout,route,windows,id,header,inventory,caps,rom,extcfg,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,train,train-timeout,route,windows,id,header,inventory,caps,rom,extcfg,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -40,6 +40,11 @@ training_records() {
                     length(high) != 8 || high == "00000000" || high !~ /^0*[137]?f*$/) return 0
             }
             return 1
+        }
+        function offset_value(s,    i,v) {
+            for (i = 1; i <= 3; i++)
+                v = 16 * v + index("0123456789abcdef",substr(s,i,1)) - 1
+            return v
         }
         function result(    polls,last,n,path,stop,i,state,prev) {
             if (NF != 8 || $2 !~ /^result=(L0|timeout)$/ || $3 !~ /^polls=[1-9][0-9]*$/ ||
@@ -63,6 +68,24 @@ training_records() {
                 prev = state
             }
             return last == "11" ? "train-l0" : "train-timeout"
+        }
+        ext_left {
+            word = substr($4,6)
+            if ($0 != "CFG0 ext offset=" ext_pos " word=" word ||
+                length(word) != 8 || word !~ /^[0-9a-f]+$/ ||
+                (ext_pos == "100" && word != "13c10001") ||
+                word == "00000000" || word == "444414e4" || substr(word,5) == "ffff") {
+                print "invalid"; exit
+            }
+            link = substr(word,1,3)
+            gap = (substr(word,5) == "0003" ? 12 : 4)
+            if (--ext_left) {
+                if (link !~ /[048c]$/ || offset_value(link) < offset_value(ext_pos) + gap) {
+                    print "invalid"; exit
+                }
+                ext_pos = link
+            } else print (link == "000" ? "cfg-extcaps" : "invalid")
+            next
         }
         /^PERST levels=0\/1\/1\/0 ltssm=0\/1\/0 checks=36 delay_us=15000-17000$/ {
             training = 1
@@ -117,6 +140,16 @@ training_records() {
             exact = ($0 ~ /^CFG0 extcfg 00=444414e4 100=[0-9a-f]+ passes=2 reads=7 writes=0 cmd=0$/ &&
                      length($4) == 12 && $4 != "100=ffffffff" && $4 != "100=444414e4")
             print (known && exact ? "cfg-extcfg" : "invalid")
+            next
+        }
+        /^CFG0 extcaps / {
+            ext_left = substr($4,7) + 0
+            if (chain != "/fe035801/008a6805/0038ac09/00020010" ||
+                $4 !~ /^count=([2-9]|1[0-6])$/ ||
+                $0 != "CFG0 extcaps 00=444414e4 count=" ext_left " passes=2 reads=" (5 + 2*ext_left) " writes=0 cmd=0") {
+                print "invalid"; exit
+            }
+            ext_pos = "100"
             next
         }
         /^CFG0 selector / {
@@ -261,7 +294,7 @@ training_records() {
             print (exact ? "cfg-decode" : "invalid")
             next
         }
-        END { if (remaining || need_bars) print "invalid" }
+        END { if (remaining || need_bars || ext_left) print "invalid" }
         /^LTSSM / {print result(); next}
         {print}
     '
@@ -299,6 +332,7 @@ check_snapshot() {
                 s|^Powered selector CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|selector|
                 s|^Powered rom CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|rom|
                 s|^Powered extcfg CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|extcfg|
+                s|^Powered extcaps CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|extcaps|
                 s|^Powered page CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|page|
                 s|^Powered chipid CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|chipid|
                 s|^Powered erom CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|erom|
@@ -437,6 +471,7 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/((status/[^/]+/){13})baseline/@/complete-selector/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-rom/((status/[^/]+/){13})baseline/@/complete-rom/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-extcfg/((status/[^/]+/){13})baseline/@/complete-extcfg/\1baseline/@
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-extcaps/((status/[^/]+/){13})baseline/@/complete-extcaps/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/((status/[^/]+/){13})baseline/@/complete-page/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/cfg-decoding/cfg-layout/cfg-decode/chip-id/((status/[^/]+/){13})baseline/@/complete-chipid/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/cfg-decoding/cfg-layout/cfg-decode/chip-id/erom2/((status/[^/]+/){13})baseline/@/complete-erom/\1baseline/@
@@ -450,7 +485,7 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-assigned/((status/[^/]+/){13})baseline/@/complete-assign/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-combined/cfg-layout/((status/[^/]+/){13})baseline/@/complete-layout/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-decoding/cfg-layout/cfg-decode/((status/[^/]+/){13})baseline/@/complete-decode/\1baseline/@
-                /\/(state-pulse|complete-decode|complete-layout|complete-assign|complete-bars|complete-erom1|complete-erom2|complete-erom2-cores|complete-coreinfo|complete-oobr|complete-oobr-cores|complete-erom|complete-chipid|complete-page|complete-rom|complete-extcfg|complete-selector|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
+                /\/(state-pulse|complete-decode|complete-layout|complete-assign|complete-bars|complete-erom1|complete-erom2|complete-erom2-cores|complete-coreinfo|complete-oobr|complete-oobr-cores|complete-erom|complete-chipid|complete-page|complete-rom|complete-extcfg|complete-extcaps|complete-selector|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -476,6 +511,7 @@ status
     selector_report="$isolated/active-retained/complete-selector/${train_tail%train/perst/}selector/perst/"
     rom_report="$isolated/active-retained/complete-rom/${train_tail%train/perst/}rom/perst/"
     extcfg_report="$isolated/active-retained/complete-extcfg/${train_tail%train/perst/}extcfg/perst/"
+    extcaps_report="$isolated/active-retained/complete-extcaps/${train_tail%train/perst/}extcaps/perst/"
     page_report="$isolated/active-retained/complete-page/${train_tail%train/perst/}page/perst/"
     chipid_report="$isolated/active-retained/complete-chipid/${train_tail%train/perst/}chipid/perst/"
     erom_report="$isolated/active-retained/complete-erom/${train_tail%train/perst/}erom/perst/"
@@ -561,6 +597,8 @@ status
         [ "$result" = "$rom_report" ] || fail 'missing expansion ROM base, interrupt line or rollback'
     elif [ "$expected" = extcfg ]; then
         [ "$result" = "$extcfg_report" ] || fail 'missing device ID, extended configuration word or rollback'
+    elif [ "$expected" = extcaps ]; then
+        [ "$result" = "$extcaps_report" ] || fail 'missing extended capability list or rollback'
     elif [ "$expected" = selector ]; then
         [ "$result" = "$selector_report" ] || fail 'missing BAR0 selector, SPROM control or rollback'
     elif [ "$expected" = caps ]; then
@@ -586,7 +624,7 @@ status
         esac
     fi
     case "$result" in
-        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$erom2_cores_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$rom_report"|"$extcfg_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
+        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$erom2_cores_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$rom_report"|"$extcfg_report"|"$extcaps_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\

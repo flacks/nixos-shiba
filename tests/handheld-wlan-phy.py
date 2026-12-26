@@ -54,6 +54,7 @@ assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
@@ -167,7 +168,9 @@ static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
 static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
-#ifdef HOST_EXTCFG
+#ifdef HOST_EXTCAPS
+static u32 cfg_word[PCI_CFG_SPACE_EXP_SIZE / 4];
+#elif defined(HOST_EXTCFG)
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4 + 1];
 #else
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4];
@@ -670,7 +673,9 @@ static void *ioremap(unsigned base, unsigned len)
 static void *pci_remap_cfgspace(unsigned base, unsigned len)
 {
     assert(id_mapping && base == 0x60ffe000 && claims == 7 && mapped == 7 && !sets);
-#ifdef HOST_EXTCFG
+#ifdef HOST_EXTCAPS
+    assert(len == 4096);
+#elif defined(HOST_EXTCFG)
     assert(len == 0x104);
 #elif defined(HOST_CAPS)
     assert(len == 256);
@@ -3090,6 +3095,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_EXTCFG", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_EXTCAPS", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3620,6 +3628,40 @@ for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
     assert bad != extcfg_report
     invalid += (bad,)
 invalid += ([*extcfg_report[:12], extcfg_word, *extcfg_report[12:]],)
+
+
+def extcaps_report(rows):
+    count = len(rows)
+    summary = f"CFG0 extcaps 00=444414e4 count={count} passes=2 reads={5 + 2*count} writes=0 cmd=0"
+    return [*bar_report[:12], summary,
+            *(f"CFG0 ext offset={pos:03x} word={word:08x}" for pos, word in rows),
+            *bar_report[13:-2], bar_report[-2].replace(" bars ", " extcaps "), perst]
+
+
+ext_first = (0x100, 0x13c10001)
+ext_short = extcaps_report([ext_first, (0x13c, 0x00010003)])
+ext_list = extcaps_report([ext_first, (0x13c, 0x14810003), (0x148, 0xffc10018), (0xffc, 0x00010000)])
+ext_long = extcaps_report([ext_first, *((i, ((i+16) << 20) | 0x10018)
+                                      for i in range(0x13c, 0x21c, 16)), (0x21c, 0x00010018)])
+valid += (ext_short, ext_list, ext_long)
+for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
+                        (12, "444414e4", "444414e5"), (12, "count=4", "count=04"),
+                        (12, "passes=2", "passes=1"), (12, "reads=13", "reads=12"),
+                        (12, "writes=0", "writes=1"), (12, "cmd=0", "cmd=2"),
+                        (13, "13c10001", "13c10002"), (14, "offset=13c", "offset=13d"),
+                        (15, "ffc10018", "ffc1001"), (15, "ffc10018", "ffc1001G"),
+                        (16, "00010000", "00000000"), (16, "00010000", "0001ffff"),
+                        (16, "00010000", "444414e4"), (16, "00010000", "10010018"),
+                        (-2, " extcaps ", " extcfg ")):
+    bad = ext_list.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != ext_list
+    invalid += (bad,)
+for offset in (0, 0xfc, 0x100, 0x13c, 0x140, 0x144, 0x149, 0xfff):
+    invalid += (extcaps_report([ext_first, (0x13c, (offset << 20) | 0x10003), (offset, 0x00010018)]),)
+invalid += (extcaps_report([ext_first, *((i, ((i+16) << 20) | 0x10018)
+                                         for i in range(0x13c, 0x22c, 16)), (0x22c, 0x00010018)]),)
+
 selector_word = "CFG0 selector 80=18000000 88=005aa500 passes=2 reads=7 writes=0 cmd=0"
 selector_report = [*bar_report[:12], selector_word, *bar_report[13:-2],
                    bar_report[-2].replace(" bars ", " selector "), perst]
@@ -4178,6 +4220,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],
                     "extcfg": [extcfg_report, extcfg_zero],
+                    "extcaps": [ext_short, ext_list, ext_long],
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
                     "coreinfo": core_reports, "erom1": [table], "erom2": [interfaces, limit_report],

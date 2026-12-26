@@ -11,8 +11,8 @@ confirmed the class and recorded the PCI revision. The
 The [capability list](#pixel-8-endpoint-capability-result) advertises power
 management, MSI, a vendor-specific block and a PCI Express endpoint.
 The [interrupt pin](#pixel-8-rom-and-interrupt-result) reads as INTA.
-The [extended list](#pixel-8-extended-configuration-result) starts
-with Advanced Error Reporting (AER).
+The [extended list](#pixel-8-extended-list-result) contains eight
+capabilities, starting with Advanced Error Reporting (AER).
 
 ## Channel 1 on the inherited device tree
 
@@ -3042,9 +3042,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-seven write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-eight write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 65 controls
+and config checker take `--wlan-release-test`. All 66 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3063,6 +3063,7 @@ The [training test](#first-training-attempt),
 [capability test](#conventional-capability-list),
 [ROM and interrupt header test](#expansion-rom-and-interrupt-header),
 [extended configuration test](#first-extended-configuration-word),
+[extended list test](#extended-capability-list),
 [BAR0 selector test](#reading-the-bar0-selector),
 [ChipCommon page test](#selecting-the-chipcommon-page),
 [BAR sizing test](#sizing-the-memory-bars),
@@ -5986,6 +5987,79 @@ checks of isolated clocks and controller state matched. PMU `3ec8`
 read `000004c0` after isolation and `000000c0` twice on the regular
 USB boot.
 
+### Extended capability list
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+Only the `extcaps` action requests the full 4 KiB CFG0 mapping for
+`01:00.0`. The outbound route still covers one function. The driver
+reads one 32-bit word per header on each pass. It leaves endpoint
+configuration, capability payloads and BAR memory untouched by writes.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-extcaps'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect extcaps < tools/shiba-wlan-pcie.sh
+```
+
+1. Require both reset inventories and the measured conventional
+   capability list. Check command/status `00100000` before, between
+   and after the two extended passes. Each starts with device ID
+   `444414e4` at `00` and the [measured AER header](#pixel-8-extended-configuration-result)
+   at `100`. Check the route after each read.
+2. Use the raw upper 12 bits for each link so a misaligned offset
+   cannot round down to a valid one. Stop at a zero link. Require
+   every other link to advance to an aligned word no higher than
+   `ffc`. After a device serial number header require at least 12
+   bytes of separation to skip both serial number words.
+3. Reject zero words, a mirrored device ID, capability ID `ffff`
+   and lists exceeding 16 headers. Compare each second-pass word
+   before using its link. A list of N headers takes 2N + 5 reads
+   beyond the 32 conventional checks.
+4. Restore the route and bus numbers, assert reset, stop the link
+   and verify isolation. Restart into the regular USB image to
+   check that PMU bit 10 clears.
+
+The host model exercises 2,748 simulated boots. It checks all 37
+read positions for a full list, changes at each second-pass header,
+invalid links, the last aligned word and rejection of a 17th header.
+The report reader checks the sequence, bounds, count and rollback.
+
+### Pixel 8 extended list result
+
+The Pixel reached Gen1 ×1 in two polls. After the 32 conventional
+checks, both passes returned the same eight headers. Each had
+version 1. The command/status word stayed at `00100000` across
+all three checkpoints.
+
+```text
+CFG0 extcaps 00=444414e4 count=8 passes=2 reads=21 writes=0 cmd=0
+```
+
+| Offset | Header | [Capability ID][ext-ids] | Capability | Next |
+| --- | --- | --- | --- | --- |
+| `100` | `13c10001` | `0001` | Advanced Error Reporting | `13c` |
+| `13c` | `15010003` | `0003` | Device Serial Number | `150` |
+| `150` | `16010004` | `0004` | Power Budgeting | `160` |
+| `160` | `1b010002` | `0002` | Virtual Channel | `1b0` |
+| `1b0` | `22010018` | `0018` | Latency Tolerance Reporting | `220` |
+| `220` | `24010015` | `0015` | Resizable BAR | `240` |
+| `240` | `3001001e` | `001e` | L1 PM Substates | `300` |
+| `300` | `00010019` | `0019` | Secondary PCI Express | `000` |
+
+The driver skipped `140` and `144`, the two serial number words.
+It read no capability payloads and issued no endpoint writes or
+BAR memory accesses. The headers establish the locations of the
+capabilities. They leave the enabled states and supported BAR
+sizes unknown.
+
+UART matched all 41 records. PERST was high for 9 of 182 samples.
+The controller parked at `05` through six restore pairs. All eight
+checks of isolated clocks and controller state matched. PMU `3ec8`
+read `000004c0` after isolation and `000000c0` twice on the regular
+USB boot.
+
+[ext-ids]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L726
+
 ### Boundary before enumeration
 
 The [scan][scan-device] starts with the vendor and device IDs.
@@ -5996,6 +6070,13 @@ at each 256-byte boundary and stops at the first mismatch. The
 temporary test stops even if the first comparison matches. Linux
 can also [walk the extended list][extended-walk] once the device
 has a configuration space larger than 256 bytes.
+
+During [device configuration][scan-configure], Linux
+[locates L1 PM Substates][scan-l1ss] and reserves space to save
+state. [Latency Tolerance Reporting setup][scan-ltr] checks
+Device Capabilities 2 and Device Control 2 and can enable reporting
+depending on the host and upstream path. [Resizable BAR setup][scan-rebar]
+caches the capability offset. It leaves BAR sizes alone at that step.
 
 [Type 0 setup][type0-setup] [reads the interrupt pin][read-irq] at
 `3d` and, for a nonzero pin, the line at `3c`. The paired reads above
@@ -6015,6 +6096,10 @@ to a future host driver.
 
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
+[scan-configure]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2452
+[scan-l1ss]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L70
+[scan-ltr]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1298
+[scan-rebar]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/rebar.c#L52
 [extended-alias]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1801
 [extended-walk]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.h#L190
 [extended-fields]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L722
@@ -6053,15 +6138,13 @@ to a future host driver.
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
 2. Prepare for a Linux PCI scan. The [interface inventory](#pixel-8-erom1-interface-result)
-   covers all 66 advertised interfaces. The [first extended header](#pixel-8-extended-configuration-result)
-   points to `13c`. Next, check the remaining extended capability
-   headers on two bounded passes with decoding disabled. Require
-   the measured first header before following the first link.
-   Reject misaligned, repeated or out-of-range offsets. Compare
-   the second pass against the first before using each next offset.
-   Skip payloads, including any device serial number.
-   Review the ROM sizing write and restoration separately before
-   [enumeration](#boundary-before-enumeration).
+   covers all 66 advertised interfaces and the [extended list](#pixel-8-extended-list-result)
+   ends at `300`. Next, isolate the [ROM sizing operation](#boundary-before-enumeration).
+   Require the measured zero base and disabled decoding, issue the
+   sizing mask with ROM enable clear, read the response and restore
+   and verify the original word. Keep the existing BAR sizes.
+   Review the PCI core's link and device control writes before
+   registering a host bridge.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Verify [interrupt delivery](#channel-1-interrupt-routing)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model the measured root port and a single 4 KiB CFG0 window. */
-#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS)
 #define CFG_READS 32U
 static const unsigned cap_order[] = {0x48, 0x58, 0x68, 0xac};
 static const u32 cap_words[] = {0xfe035801, 0x008a6805, 0x0038ac09, 0x00020010};
@@ -28,6 +28,8 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 31U
 #elif defined(HOST_PAGE)
 #define BAR_CHECKS 21U
+#elif defined(HOST_EXTCAPS)
+#define BAR_CHECKS 37U
 #elif defined(HOST_SELECTOR)
 #define BAR_CHECKS 7U
 #else
@@ -119,6 +121,9 @@ enum id_case {
 #ifdef HOST_CAPS
     CAPS_RESET, CAPS_BAD, CAPS_LOOP, CAPS_LONG, CAPS_DRIFT,
 #endif
+#ifdef HOST_EXTCAPS
+    EXT_ERROR, EXT_COMMAND, EXT_ID, EXT_FIRST, EXT_BAD, EXT_LONG, EXT_DRIFT, EXT_POINTER,
+#endif
 #ifdef HOST_SELECTOR
     SELECTOR_ERROR, SELECTOR_DRIFT, SELECTOR_COMMAND, SELECTOR_POINTER,
 #ifdef HOST_ROM
@@ -169,6 +174,46 @@ static enum id_case id_case;
 static unsigned int id_reads, id_guards, id_writes, id_undos, id_transactions;
 static u32 id_bus, id_fields[] = {0, 0, 0, 0, 0xfff, 0, 0};
 static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01000000, 0};
+#ifdef HOST_EXTCAPS
+static const unsigned ext_offset[] = {
+    0x100, 0x13c, 0x148, 0x158, 0x168, 0x178, 0x188, 0x198,
+    0x1a8, 0x1b8, 0x1c8, 0x1d8, 0x1e8, 0x1f8, 0x208, 0xffc,
+};
+static const u32 bad_ext[] = {
+    0, 0x444414e4, 0x0001ffff, 0x0fc10003, 0x10010003, 0x13c10003,
+    0x14010003, 0x14410003, 0x14910003, 0xfff10003,
+};
+static unsigned ext_reads;
+static u32 ext_word(unsigned i)
+{
+    unsigned next = i == 15 ? 0 : ext_offset[i + 1];
+    return (next << 20) | (i == 0 ? 0x10001 : i == 1 ? 0x10003 : 0x10018);
+}
+static u32 ext_read(unsigned i)
+{
+    unsigned n = ext_reads++, slot = n % 18;
+    unsigned offset = slot == 0 ? 4 : slot == 1 ? 0 : ext_offset[slot - 2];
+    if (id_case == EXT_LONG && n == 17) offset = 0xff8;
+    assert(n < BAR_CHECKS && 4 * i == offset);
+    assert(id_reads == 150 + 32 * (CFG_READS + n));
+    assert(id_guards == 10 + 2 * (CFG_READS + n));
+    assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    if (id_case == EXT_ERROR && n + 1 == position) return ~0U;
+    if (!slot) {
+        if (id_case == EXT_COMMAND && (position - 1) / 3 == n / 18)
+            return 0x00100000 | (1U << ((position - 1) % 3));
+        return 0x00100000;
+    }
+    if (slot == 1) return id_case == EXT_ID && n / 18 + 1 == position ? 0 : 0x444414e4;
+    if (id_case == EXT_FIRST && n == 2) return 0x14010001;
+    if (id_case == EXT_BAD && n == 3) return bad_ext[position - 1];
+    if (id_case == EXT_LONG && n == 16) return 0xff810018;
+    if (id_case == EXT_LONG && n == 17) return 0xffc10018;
+    if (id_case == EXT_DRIFT && n == 19 + position)
+        return ext_word(slot - 2) ^ (position == 16 ? 1U : 0x01000000U);
+    return ext_word(slot - 2);
+}
+#endif
 #ifdef HOST_SELECTOR
 static unsigned selector_reads;
 #ifdef HOST_PAGE
@@ -309,6 +354,14 @@ static unsigned id_cases(void)
     case CAPS_BAD: return 6;
     case CAPS_LOOP: return 3;
     case CAPS_DRIFT: return 3;
+#ifdef HOST_EXTCAPS
+    case EXT_ERROR: return BAR_CHECKS;
+    case EXT_COMMAND: return 9;
+    case EXT_ID: return 2;
+    case EXT_FIRST: case EXT_LONG: case EXT_POINTER: return 1;
+    case EXT_BAD: return ARRAY_SIZE(bad_ext);
+    case EXT_DRIFT: return 16;
+#endif
 #ifdef HOST_SELECTOR
     case SELECTOR_ERROR: return 7;
     case SELECTOR_DRIFT: case SELECTOR_POINTER: return 2;
@@ -388,6 +441,9 @@ static u32 id_read(void *p)
         if (p != cfg_word + i) continue;
         static const u32 unavailable[] = {~0U, 0, 0xffff0001, 0x1234ffff};
         assert(id_writes == 6 && !id_undos);
+#ifdef HOST_EXTCAPS
+        if (id_transactions == CFG_READS) return ext_read(i);
+#endif
 #ifdef HOST_SELECTOR
         if (id_transactions == CFG_READS) return selector_read(i);
 #endif
@@ -443,11 +499,14 @@ static u32 id_read(void *p)
             return bad[position-1];
         }
         if (id_case == CAPS_LOOP && index == 14) return (cap_order[position-1] << 8) | 1;
+#ifdef HOST_EXTCAPS
+        if (id_case == EXT_POINTER && index == 14) return 0x00388009;
+#endif
 #ifdef HOST_SELECTOR
         if (id_case == SELECTOR_POINTER && index == 14)
             return position == 1 ? 0x00388009 : 0x00388809;
 #endif
-#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS)
         /* Stable list that differs only in the final capability word. */
         if (id_case == CAPS_LONG && index == 15) return word ^ 0x10000;
 #else
@@ -623,6 +682,21 @@ static void id_result(int ret, bool uncertain)
 #elif defined(HOST_ASSIGN)
         if (id_case >= ASSIGN_DROP) expected = CFG_READS;
 #endif
+#ifdef HOST_EXTCAPS
+        unsigned extra = 0;
+        if (id_case == CAPS_LONG) expected = 16;
+        if (id_case == EXT_POINTER) expected = 15;
+        if (id_case == ID_OK) extra = BAR_CHECKS;
+        if (id_case == EXT_ERROR) extra = position;
+        if (id_case == EXT_COMMAND) extra = (position - 1) / 3 * 18 + 1;
+        if (id_case == EXT_ID) extra = (position - 1) * 18 + 2;
+        if (id_case == EXT_FIRST) extra = 3;
+        if (id_case == EXT_BAD) extra = 4;
+        if (id_case == EXT_LONG) extra = 18;
+        if (id_case == EXT_DRIFT) extra = 20 + position;
+        if (extra) expected = CFG_READS;
+        assert(ext_reads == extra);
+#endif
 #ifdef HOST_SELECTOR
         unsigned extra = 0;
         if (id_case == CAPS_LONG) expected = 16;
@@ -645,6 +719,9 @@ static void id_result(int ret, bool uncertain)
         assert(selector_reads == extra);
 #endif
         assert(id_transactions == expected);
+#ifdef HOST_EXTCAPS
+        expected += ext_reads;
+#endif
 #ifdef HOST_SELECTOR
         expected += selector_reads;
 #endif

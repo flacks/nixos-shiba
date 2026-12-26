@@ -289,7 +289,7 @@ static void train_cleanup(int ret)
     }
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
-#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS)
 #ifdef HOST_EROM2_CORES
     assert(reports == 104);
 #elif defined(HOST_EROM2)
@@ -306,6 +306,8 @@ static void train_cleanup(int ret)
     assert(reports == 36);
 #elif defined(HOST_CHIPID)
     assert(reports == 35);
+#elif defined(HOST_EXTCAPS)
+    assert(reports == 46);
 #elif defined(HOST_DECODE)
     assert(reports == 32);
 #elif defined(HOST_LAYOUT) || defined(HOST_PAGE)
@@ -322,6 +324,14 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[11], "CFG0 rom 30=12345000 3c=005a04fe passes=2 reads=7 writes=0 cmd=0\n"));
 #elif defined(HOST_EXTCFG)
     assert(!strcmp(info[11], "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0\n"));
+#elif defined(HOST_EXTCAPS)
+    assert(!strcmp(info[11], "CFG0 extcaps 00=444414e4 count=16 passes=2 reads=37 writes=0 cmd=0\n"));
+    for (unsigned i = 0; i < 16; i++) {
+        char expected[64];
+        snprintf(expected, sizeof(expected), "CFG0 ext offset=%03x word=%08x\n",
+                 ext_offset[i], ext_word(i));
+        assert(!strcmp(info[12+i], expected));
+    }
 #elif defined(HOST_SELECTOR)
     assert(!strcmp(info[11], "CFG0 selector 80=18000000 88=005aa500 passes=2 reads=7 writes=0 cmd=0\n"));
 #endif

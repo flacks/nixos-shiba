@@ -41,6 +41,8 @@
 #define TEST_ACTION SHIBA_WLAN_ROM
 #elif defined(HOST_EXTCFG)
 #define TEST_ACTION SHIBA_WLAN_EXTCFG
+#elif defined(HOST_EXTCAPS)
+#define TEST_ACTION SHIBA_WLAN_EXTCAPS
 #elif defined(HOST_SELECTOR)
 #define TEST_ACTION SHIBA_WLAN_SELECTOR
 #elif defined(HOST_CAPS)
@@ -478,9 +480,11 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->page_test == (TEST_ACTION == SHIBA_WLAN_PAGE || regs->chipid_test));
     assert(regs->rom_test == (TEST_ACTION == SHIBA_WLAN_ROM));
     assert(regs->extcfg_test == (TEST_ACTION == SHIBA_WLAN_EXTCFG));
+    assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->rom_test || regs->extcfg_test ||
-                               regs->selector_test || regs->bars_test || regs->assign_test));
+                               regs->extcaps_test || regs->selector_test || regs->bars_test ||
+                               regs->assign_test));
     assert(regs->inventory_test == (TEST_ACTION == SHIBA_WLAN_INVENTORY || regs->caps_test));
     assert(regs->header_test == (TEST_ACTION == SHIBA_WLAN_HEADER || regs->inventory_test));
     assert(regs->windows_test == (TEST_ACTION == SHIBA_WLAN_WINDOWS));
@@ -890,6 +894,8 @@ int main(void)
     name = "PCI expansion ROM base and interrupt line";
 #elif defined(HOST_EXTCFG)
     name = "extended configuration header";
+#elif defined(HOST_EXTCAPS)
+    name = "extended capability list";
 #elif defined(HOST_SELECTOR)
     name = "BAR0 selector and SPROM control";
 #elif defined(HOST_CAPS)
