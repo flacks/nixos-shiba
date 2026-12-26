@@ -41,7 +41,7 @@ static u32 router_read(void)
     assert(assign_reads == 56 && assign_writes == 3 && id_bus == 0x10100);
     for (unsigned i = 0; i < 3; i++)
         assert(device_bars[2*i] == assigned[i] && !device_bars[2*i+1]);
-    assert(router_loads < (core_page ? CORE_LOADS : 2U) && router_checks == 3 + router_loads * 3);
+    assert(router_loads < (core_page ? CORE_LOADS : ROUTER_LOADS) && router_checks == 3 + router_loads * 3);
     router_loads++;
 #ifdef HOST_COREINFO
     if (core_page) {
@@ -70,7 +70,19 @@ static u32 router_read(void)
     if (id_case == OOBR_BAD) return bad[position-1];
     if (id_case == OOBR_DRIFT && router_loads == 2)
         return position == 1 ? 0x200014 : 0x100013;
+#ifdef HOST_OOBR_CORES
+    if (id_case == ROUTER_CAP) return position == 1 ? 0x17b5214a : 0x17b5216b;
+    if (router_loads <= 2) return 0x17b5214b;
+    unsigned j = router_loads - 3, entry = j / 4, field = j % 2;
+    u32 value = field ? 0x3000 + entry * 8 : 0x11000 + entry;
+    if (id_case == ROUTER_EMPTY && position == entry + 1) return 0;
+    if (id_case == ROUTER_FAULT && position == j + 1) return ~0U;
+    if (id_case == ROUTER_DRIFT && position == 2 * entry + field + 1 && j % 4 >= 2)
+        return value ^ 0x80000000U;
+    return value;
+#else
     return 0x200013;
+#endif
 }
 
 static u32 router_config(unsigned i)
@@ -103,7 +115,7 @@ static u32 router_config(unsigned i)
         can_write = false;
     }
     if (command_writes == 2 && assign_reads == 56 && i) {
-        assert(router_checks < (core_page ? 3 + 3 * CORE_LOADS : 9U) && router_loads == router_checks / 3);
+        assert(router_checks < (core_page ? 3 + 3 * CORE_LOADS : ROUTER_CHECKS) && router_loads == router_checks / 3);
         assert(i == live[router_checks % 3]);
         router_checks++;
 #ifdef HOST_COREINFO
@@ -174,7 +186,14 @@ static void router_result(void)
     } else if (id_case == OOBR_ROUTE) {
         assert(injected && router_loads == position && router_checks == position * 3);
     } else {
-        assert(router_loads == (id_case == OOBR_BAD ? 1U : 2U));
+        unsigned expected = id_case == OOBR_BAD ? 1U : 2U;
+#ifdef HOST_OOBR_CORES
+        if (id_case == ID_OK || id_case == OOBR_FOREIGN) expected = ROUTER_LOADS;
+        if (id_case == ROUTER_DRIFT) expected = 5 + 4 * ((position - 1) / 2) + (position - 1) % 2;
+        if (id_case == ROUTER_EMPTY) expected = 4 * position;
+        if (id_case == ROUTER_FAULT) expected = position + 2;
+#endif
+        assert(router_loads == expected);
         assert(router_checks == 3 + 3 * router_loads);
     }
 }

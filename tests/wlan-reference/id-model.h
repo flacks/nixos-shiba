@@ -56,10 +56,17 @@ static const u32 cap_words[] = {
 #define CHIP_CHECKS 6U
 #endif
 #ifdef HOST_OOBR
-/* Repeat the layout without the initial function inventory. Two BAR
- * reads, nine live config checks and two sets of page rechecks. */
-#define ROUTER_READS (LAYOUT_READS - (225 + 31 * 32) + 49 * 51 + 1 + 32 * 32)
-#define ROUTER_GUARDS (LAYOUT_GUARDS - (20 + 31 * 2) + 49 * 2 + 1 + 32 * 2)
+/* Repeat the layout without the initial function inventory. Each
+ * extra router load adds one translation and three config checks. */
+#ifdef HOST_OOBR_CORES
+#define ROUTER_LOADS 46U
+#else
+#define ROUTER_LOADS 2U
+#endif
+#define ROUTER_CHECKS (3U + 3 * ROUTER_LOADS)
+#define ROUTER_PASSES (49 + 4 * (ROUTER_LOADS - 2))
+#define ROUTER_READS (LAYOUT_READS - (225 + 31 * 32) + ROUTER_PASSES * 51 + 1 + 32 * 32)
+#define ROUTER_GUARDS (LAYOUT_GUARDS - (20 + 31 * 2) + ROUTER_PASSES * 2 + 1 + 32 * 2)
 #else
 #define ROUTER_READS 0U
 #define ROUTER_GUARDS 0U
@@ -130,6 +137,9 @@ enum id_case {
 #endif
 #ifdef HOST_OOBR
     OOBR_PTR, OOBR_RECHECK, OOBR_DROP, OOBR_CHECK, OOBR_BAD, OOBR_DRIFT, OOBR_ROUTE, OOBR_FOREIGN,
+#ifdef HOST_OOBR_CORES
+    ROUTER_CAP, ROUTER_DRIFT, ROUTER_EMPTY, ROUTER_FAULT,
+#endif
 #endif
 #ifdef HOST_COREINFO
     CORE_CAP, CORE_RECHECK, CORE_DROP, CORE_CHECK, CORE_BAD, CORE_DRIFT, CORE_ROUTE, CORE_FOREIGN,
@@ -193,9 +203,16 @@ static unsigned id_cases(void)
 #ifdef HOST_CHIPID
 #ifdef HOST_EROM
 #ifdef HOST_OOBR
-    case OOBR_RECHECK: case OOBR_ROUTE: case OOBR_DRIFT: return 2;
+#ifdef HOST_OOBR_CORES
+    case ROUTER_CAP: return 2;
+    case ROUTER_DRIFT: return 22;
+    case ROUTER_EMPTY: return 11;
+    case ROUTER_FAULT: return 44;
+#endif
+    case OOBR_RECHECK: case OOBR_DRIFT: return 2;
+    case OOBR_ROUTE: return ROUTER_LOADS;
     case OOBR_BAD: return 3;
-    case OOBR_CHECK: return 9;
+    case OOBR_CHECK: return ROUTER_CHECKS;
 #ifdef HOST_COREINFO
     case CORE_CAP: case CORE_RECHECK: return 2;
     case CORE_DRIFT: return CORE_LOADS / 2;
@@ -286,7 +303,18 @@ static u32 id_read(void *p)
         return ~0U;
     }
 #endif
+#ifdef HOST_OOBR_CORES
+    if (router_switches) {
+        for (unsigned i = 0; i < ARRAY_SIZE(chip_token); i++) {
+            if (p != chip_token + i) continue;
+            unsigned j = router_loads < 2 ? 0 : router_loads - 2;
+            assert(4 * i == (router_loads < 2 ? 0 : 0x140 + 0x80 * (j / 4) + 4 * (j % 2)));
+            return router_read();
+        }
+    }
+#else
     if (p == chip_token && router_switches) return router_read();
+#endif
     if (id_case == OOBR_ROUTE && router_loads == position && !injected) {
         injected = true;
         return ~0U;

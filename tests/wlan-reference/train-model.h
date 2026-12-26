@@ -294,6 +294,8 @@ static void train_cleanup(int ret)
     assert(reports == 75);
 #elif defined(HOST_COREINFO)
     assert(reports == 40);
+#elif defined(HOST_OOBR_CORES)
+    assert(reports == 50);
 #elif defined(HOST_OOBR)
     assert(reports == 38);
 #elif defined(HOST_EROM)
@@ -329,7 +331,16 @@ static void train_cleanup(int ret)
 #ifdef HOST_OOBR
     assert(!strcmp(info[17], "BAR0 erom2=18007118 addr=604000fc reads=2 writes=0 cfg_checks=6 stable=1\n"));
     assert(!strcmp(info[18], "CFG0 router 80=18001000/18006000/18001000 reads=30 writes=2 layout=2 restored=1\n"));
-#ifdef HOST_COREINFO
+#ifdef HOST_OOBR_CORES
+    assert(!strcmp(info[19], "BAR0 oobr=17b5214b cores=11 total=46 reads=2 writes=0 cfg_checks=9 stable=1\n"));
+    for (unsigned i = 0; i < 11; i++) {
+        char row[128];
+        snprintf(row, sizeof(row), "BAR0 coreinfo=%08x iface=%08x id=%03x rev=17 interfaces=3 router=%03x\n",
+                 0x11000 + i, 0x3000 + 8 * i, 0x800 + i, 0x140 + 0x80 * i);
+        assert(!strcmp(info[20+i], row));
+    }
+    assert(!strcmp(info[31], "BAR0 router entries=11 last=644 reads=44 writes=0 cfg_checks=132 stable=1\n"));
+#elif defined(HOST_COREINFO)
     assert(!strcmp(info[19], "BAR0 oobr=17b5214b cores=11 total=46 reads=2 writes=0 cfg_checks=9 stable=1\n"));
     assert(!strcmp(info[20], "CFG0 erom1 80=18001000/18007000/18001000 reads=30 writes=2 layout=3 restored=1\n"));
 #ifdef HOST_EROM1

@@ -15,6 +15,8 @@
 #define TEST_ACTION SHIBA_WLAN_EROM1
 #elif defined(HOST_COREINFO)
 #define TEST_ACTION SHIBA_WLAN_COREINFO
+#elif defined(HOST_OOBR_CORES)
+#define TEST_ACTION SHIBA_WLAN_OOBR_CORES
 #elif defined(HOST_OOBR)
 #define TEST_ACTION SHIBA_WLAN_OOBR
 #elif defined(HOST_EROM)
@@ -453,7 +455,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->bars_test == (TEST_ACTION == SHIBA_WLAN_BARS));
     assert(regs->erom1_test == (TEST_ACTION == SHIBA_WLAN_EROM1));
     assert(regs->coreinfo_test == (TEST_ACTION == SHIBA_WLAN_COREINFO || regs->erom1_test));
-    assert(regs->oobr_test == (TEST_ACTION == SHIBA_WLAN_OOBR || regs->coreinfo_test));
+    assert(regs->oobr_cores_test == (TEST_ACTION == SHIBA_WLAN_OOBR_CORES));
+    assert(regs->oobr_test == (TEST_ACTION == SHIBA_WLAN_OOBR || regs->oobr_cores_test || regs->coreinfo_test));
     if (!ret && regs->page_test)
         assert(regs->bar0_page == (regs->coreinfo_test ? 0x18007000U :
                                    regs->oobr_test ? 0x18006000U : 0x18000000U));
@@ -849,6 +852,8 @@ int main(void)
     name = "NCI EROM1 inventory";
 #elif defined(HOST_COREINFO)
     name = "NCI EROM1 first pair";
+#elif defined(HOST_OOBR_CORES)
+    name = "NCI router descriptors";
 #elif defined(HOST_OOBR)
     name = "NCI OOB router";
 #elif defined(HOST_EROM)

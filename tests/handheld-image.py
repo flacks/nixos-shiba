@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
                          "release_set", "mode_set", "linkdown_set", "pending_set", "qch_set", "mnak_set",
                          "root_port_set", "port_cal_set", "port_timing_set", "link_state_set", "bridge_set", "train_set",
                          "route_set", "id_set", "header_set", "inventory_set", "caps_set", "bars_set", "windows_set",
-                         "atu_stage_set", "atu_toggle_set", "bridge_mem_set", "assign_set", "layout_set", "decode_set", "selector_set", "page_set", "chipid_set", "erom_set", "oobr_set", "coreinfo_set", "erom1_set"):
+                         "atu_stage_set", "atu_toggle_set", "bridge_mem_set", "assign_set", "layout_set", "decode_set", "selector_set", "page_set", "chipid_set", "erom_set", "oobr_set", "oobr_cores_set", "coreinfo_set", "erom1_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
                 if not {"release_set": release, "mode_set": release, "linkdown_set": release,
@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         "root_port_set": release, "port_cal_set": release, "port_timing_set": release,
                         "link_state_set": release, "bridge_set": release, "train_set": release, "route_set": release, "id_set": release,
                         "header_set": release, "inventory_set": release, "caps_set": release, "bars_set": release, "windows_set": release,
-                        "atu_stage_set": release, "atu_toggle_set": release, "bridge_mem_set": release, "assign_set": release, "layout_set": release, "decode_set": release, "selector_set": release, "page_set": release, "chipid_set": release, "erom_set": release, "oobr_set": release, "coreinfo_set": release, "erom1_set": release,
+                        "atu_stage_set": release, "atu_toggle_set": release, "bridge_mem_set": release, "assign_set": release, "layout_set": release, "decode_set": release, "selector_set": release, "page_set": release, "chipid_set": release, "erom_set": release, "oobr_set": release, "oobr_cores_set": release, "coreinfo_set": release, "erom1_set": release,
                         "retain_set": retain}.get(name, phy):
                     wrong.append(f"{base} t {symbol}")
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-link-state\0", b"shiba-wlan-bridge\0", b"shiba-wlan-train\0", b"shiba-wlan-route\0", b"shiba-wlan-id\0",
                             b"shiba-wlan-header\0", b"shiba-wlan-inventory\0", b"shiba-wlan-caps\0", b"shiba-wlan-bars\0", b"shiba-wlan-windows\0",
                             b"shiba-wlan-atu-stage\0", b"shiba-wlan-atu-toggle\0",
-                            b"shiba-wlan-bridge-mem\0", b"shiba-wlan-assign\0", b"shiba-wlan-layout\0", b"shiba-wlan-decode\0", b"shiba-wlan-selector\0", b"shiba-wlan-page\0", b"shiba-wlan-chipid\0", b"shiba-wlan-erom\0", b"shiba-wlan-oobr\0", b"shiba-wlan-coreinfo\0", b"shiba-wlan-erom1\0"):
+                            b"shiba-wlan-bridge-mem\0", b"shiba-wlan-assign\0", b"shiba-wlan-layout\0", b"shiba-wlan-decode\0", b"shiba-wlan-selector\0", b"shiba-wlan-page\0", b"shiba-wlan-chipid\0", b"shiba-wlan-erom\0", b"shiba-wlan-oobr\0", b"shiba-wlan-oobr-cores\0", b"shiba-wlan-coreinfo\0", b"shiba-wlan-erom1\0"):
                 image = (kernel / "Image").read_bytes()
                 required = {b"shiba-wlan-retain\0": retain, b"shiba-wlan-release\0": release,
                             b"shiba-wlan-mode\0": release, b"shiba-wlan-linkdown\0": release,
@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-atu-stage\0": release,
                             b"shiba-wlan-atu-toggle\0": release,
                             b"shiba-wlan-bridge-mem\0": release,
-                            b"shiba-wlan-assign\0": release, b"shiba-wlan-layout\0": release, b"shiba-wlan-decode\0": release, b"shiba-wlan-selector\0": release, b"shiba-wlan-page\0": release, b"shiba-wlan-chipid\0": release, b"shiba-wlan-erom\0": release, b"shiba-wlan-oobr\0": release, b"shiba-wlan-coreinfo\0": release, b"shiba-wlan-erom1\0": release}.get(trigger, phy)
+                            b"shiba-wlan-assign\0": release, b"shiba-wlan-layout\0": release, b"shiba-wlan-decode\0": release, b"shiba-wlan-selector\0": release, b"shiba-wlan-page\0": release, b"shiba-wlan-chipid\0": release, b"shiba-wlan-erom\0": release, b"shiba-wlan-oobr\0": release, b"shiba-wlan-oobr-cores\0": release, b"shiba-wlan-coreinfo\0": release, b"shiba-wlan-erom1\0": release}.get(trigger, phy)
                 image = image.replace(trigger, b"X" * len(trigger)) if required else image + trigger
                 (altered / "Image").write_bytes(image)
                 (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
