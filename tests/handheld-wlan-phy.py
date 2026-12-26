@@ -3089,7 +3089,9 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, width in (("readb", 1), ("readw", 2), ("readl", 4)):
         assert generic.count(name + "(addr)") == 1
         generic = generic.replace(name + "(addr)", f"pci_sample(bus, addr, {width})")
-    (Path(tmp) / "pci-access.h").write_text(wrappers + generic)
+    ids = (kernel / "include/linux/pci_ids.h").read_text()
+    bridge_class = next(l for l in ids.splitlines() if l.startswith("#define PCI_CLASS_BRIDGE_PCI_NORMAL"))
+    (Path(tmp) / "pci-access.h").write_text(bridge_class + "\n" + wrappers + generic)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
     steps = ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN",
              "-DHOST_PENDING", "-DHOST_QCH", "-DHOST_MNAK", "-DHOST_LINK_STATE"]
@@ -3695,19 +3697,24 @@ for field in ctl_values.split()[2:]:
 invalid += ([*ctl_report[:12], *ctl_report[13:]], [*ctl_report[:13], *ctl_report[14:]],
             [*ctl_report[:12], ctl_values, ctl_width, *ctl_report[14:]],
             [*ctl_report[:13], ctl_values, *ctl_report[13:]])
-pci_header = "PCI read 00:00.0 id=1234abcd classrev=00000001 type=01 cap=40 70=00420010 root=25 ep=59 writes=0 cmd=0"
+pci_header = "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=43 ep=59 writes=0 cmd=0"
 pci_fields = "PCI root 74=04108001 78=2040 7c=00736813 80=0000 94=00000800 98=0400"
-pci_report = [*ctl_report[:14], pci_header, pci_fields, *ctl_report[14:-2],
+pci_class = "PCI class view=06040001 lanes=7 passes=2 3e=0000 raw-after=00000001"
+pci_report = [*ctl_report[:14], pci_header, pci_fields, pci_class, *ctl_report[14:-2],
               ctl_report[-2].replace(" pcie-ctl ", " pci-read "), perst]
 pci_zero = pci_report.copy()
 pci_zero[15] = "PCI root 74=00000000 78=0000 7c=00000000 80=0000 94=00000000 98=0000"
 valid += (pci_report, pci_zero)
 for index, old, new in ((12, "3d=01", "3d=00"), (13, "bc=", "be="), (14, "00:00.0", "01:00.0"),
-                        (14, "abcd", "ffff"), (14, "abcd", "0000"), (14, "1234abcd", "123abcd"),
+                        (14, "144d", "ffff"), (14, "144d", "144c"), (14, "a5a5144d", "a5a5144"),
+                        (14, "a5a5", "a5a4"),
                         (14, "classrev=00000001", "classrev=06040001"), (14, "type=01", "type=00"),
-                        (14, "cap=40", "cap=70"), (14, "00420010", "00410010"), (14, "root=25", "root=24"),
+                        (14, "cap=40", "cap=70"), (14, "00420010", "00410010"), (14, "root=43", "root=25"),
                         (14, "ep=59", "ep=58"), (14, "writes=0", "writes=1"), (14, "cmd=0", "cmd=1"),
-                        (15, "80=0000", "80=0008"), (15, "74=", "78="), (-2, " pci-read ", " pcie-ctl ")):
+                        (15, "80=0000", "80=0008"), (15, "74=", "78="), (-2, " pci-read ", " pcie-ctl "),
+                        (16, "06040001", "00000001"), (16, "06040001", "06040002"),
+                        (16, "lanes=7", "lanes=6"), (16, "passes=2", "passes=1"),
+                        (16, "3e=0000", "3e=0002"), (16, "raw-after=00000001", "raw-after=06040001")):
     bad = pci_report.copy()
     bad[index] = bad[index].replace(old, new)
     assert bad != pci_report
@@ -3719,7 +3726,9 @@ for field in pci_fields.split()[2:]:
         invalid += (bad,)
 invalid += ([*pci_report[:14], *pci_report[15:]], [*pci_report[:15], *pci_report[16:]],
             [*pci_report[:14], pci_fields, pci_header, *pci_report[16:]],
-            [*pci_report[:15], pci_fields, *pci_report[15:]])
+            [*pci_report[:15], pci_fields, *pci_report[15:]],
+            [*pci_report[:16], *pci_report[17:]], [*pci_report[:16], pci_class, *pci_report[16:]],
+            [*pci_report[:15], pci_class, pci_fields, *pci_report[17:]])
 extcfg_word = "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0"
 extcfg_report = [*bar_report[:12], extcfg_word, *bar_report[13:-2],
                  bar_report[-2].replace(" bars ", " extcfg "), perst]

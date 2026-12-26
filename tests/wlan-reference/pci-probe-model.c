@@ -29,7 +29,8 @@ struct pci_dev {
     struct resource resource[PCI_ROM_RESOURCE + 1];
     struct pci_host_bridge *bus;
     struct pci_dev *upstream;
-    u16 vendor, device;
+    u16 vendor, device, subsystem_vendor, subsystem_device;
+    u32 class;
     int hdr_type, rom_base_reg;
     unsigned int cap, pcie_mpss, dev_flags, eetlp_prefix_max;
     bool io_window, io_window_1k, pref_window, pref_64_window;
@@ -109,8 +110,38 @@ static int pci_read_config_word(struct pci_dev *d, int pos, u16 *v)
     return 0;
 }
 
+/* Only PCI_CLASS_REVISION needs the private controller read path here.
+ * The full bus wrappers and all subword accesses run in pci-read-model.h.
+ */
+typedef uint32_t __u32;
+typedef unsigned long kernel_ulong_t;
+#define PCIBIOS_SUCCESSFUL 0
+#define PCIBIOS_DEVICE_NOT_FOUND 0x86
+#define PCIBIOS_BAD_REGISTER_NUMBER 0x87
+struct shiba_pci_probe { bool class_view; };
+struct shiba_phy_io { struct shiba_pci_probe *pci; };
+struct pci_bus { unsigned int number; struct shiba_phy_io *sysdata; };
+static struct shiba_pci_probe view;
+static int pci_generic_config_read(struct pci_bus *bus, unsigned int devfn, int pos,
+                                   int size, u32 *value)
+{
+    assert(!devfn && pos == PCI_CLASS_REVISION && size == 4);
+    *value = read_config(bus->number ? &ep : &root, pos, size);
+    return PCIBIOS_SUCCESSFUL;
+}
+/* PCI_ANY_ID is ~0 in the kernel and the device ID fields are unsigned. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#include "pci-class.h"
+#pragma GCC diagnostic pop
+
 static int pci_read_config_dword(struct pci_dev *d, int pos, u32 *v)
 {
+    if (pos == PCI_CLASS_REVISION) {
+        struct shiba_phy_io regs = { .pci = &view };
+        struct pci_bus bus = { .number = d == &ep, .sysdata = &regs };
+        return shiba_pci_read(&bus, 0, pos, 4, v);
+    }
     *v = read_config(d, pos, 4);
     return 0;
 }
@@ -164,15 +195,13 @@ static const int pcie_bus_config = PCIE_BUS_DEFAULT;
 #include "pci-probe.h"
 #pragma GCC diagnostic pop
 
-/* The masks at the endpoint are measured. The root port's masks are
- * unknown. Vary them independently without changing the observed header.
- */
+/* Vary each measured root response without changing the reset header. */
 enum { ROOT_BAR = 1, ROOT_ROM = 2, ROOT_IO = 4, ROOT_PREF64 = 8 };
 
 static void reset(unsigned int features)
 {
     writes = refuse = errors = samples = 0;
-    sizing_active = refuse_root_ltr = false;
+    sizing_active = refuse_root_ltr = view.class_view = false;
     host = (struct pci_host_bridge){.native_ltr = true};
     root = (struct pci_dev){
         .bus = &host, .vendor = 0x144d, .device = 0xa5a5, .cap = 0x70,
@@ -331,12 +360,43 @@ static void controls(bool native, bool supports_ltr, bool serr, bool rcb, bool e
     assert(!memcmp(endpoint.config, ep.config, sizeof(ep.config)));
 }
 
+static bool matches_port(struct pci_dev *dev)
+{
+    struct pci_device_id id = pci_id_from_device(dev);
+    for (unsigned int i = 0; i < ARRAY_SIZE(port_pci_ids) - 1; i++)
+        if (pci_match_one_id(&port_pci_ids[i], &id))
+            return true;
+    return false;
+}
+
+static void check_class(void)
+{
+    root.hdr_type = read_config(&root, PCI_HEADER_TYPE, 1);
+    ep.hdr_type = read_config(&ep, PCI_HEADER_TYPE, 1);
+    root.class = pci_class(&root) >> 8;
+    assert(!root.class && pci_is_bridge(&root) && !matches_port(&root));
+
+    /* An early fixup changes the cached class only. */
+    root.class = PCI_CLASS_BRIDGE_PCI_NORMAL;
+    assert(matches_port(&root) && pci_class(&root) == 1);
+
+    /* A controller read correction also reaches later config readers. */
+    view.class_view = true;
+    root.class = pci_class(&root) >> 8;
+    ep.class = pci_class(&ep) >> 8;
+    assert(pci_class(&root) == 0x06040001 && matches_port(&root));
+    assert(pci_class(&ep) == 0x02800003 && !pci_is_bridge(&ep) && !matches_port(&ep));
+    view.class_view = false;
+    assert(pci_class(&root) == 1 && !writes);
+}
+
 /* Keep the two devices live in the model through both sizing and
  * configuration. Only the three new control bits should persist.
  */
 static void combined(unsigned int features)
 {
     reset(features);
+    check_class();
     struct pci_dev before = root, endpoint = ep;
     pci_read_bases(&root, 2, PCI_ROM_ADDRESS1);
     pci_read_bridge_windows(&root);

@@ -82,7 +82,9 @@ assert [line.strip() for line in ctl_walk.splitlines() if "shiba_cfg_word(" in l
 assert [line.strip() for line in source.splitlines() if "readw(" in line or "readb(" in line] == [
     "first = readw(addr);", "second = readw(addr);",
     "value = readb(regs->cfg + offset);", "value = readw(regs->cfg + offset);"]
-assert "write" not in ctl_walk
+assert "write" not in re.sub(r"/\*.*?\*/", "", ctl_walk, flags=re.S)
+assert "pci->class_view = false;" in ctl_walk and "0x8bc" not in ctl_walk
+assert "DECLARE_PCI_FIXUP" not in source
 pci_ops = source[source.index("struct shiba_pci_probe {"):source.index("static int shiba_cfg_readback(")]
 assert "pci_generic_config_read(bus, devfn, where, size, value)" in pci_ops
 assert "return PCIBIOS_SET_FAILED;" in pci_ops and ".write = shiba_pci_no_write," in pci_ops

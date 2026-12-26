@@ -14,6 +14,11 @@ access = (pci / "access.c").read_text()
 aspm = (pci / "pcie/aspm.c").read_text()
 header = (kernel / "include/linux/pci.h").read_text()
 ioport = (kernel / "include/linux/ioport.h").read_text()
+ids = (kernel / "include/linux/pci_ids.h").read_text()
+pci_id = (kernel / "include/linux/device-id/pci.h").read_text()
+private = (pci / "pci.h").read_text()
+ports = (pci / "pcie/portdrv.c").read_text()
+shiba = (kernel / "drivers/soc/samsung/shiba-wlan-pcie-snapshot.c").read_text()
 
 
 def between(source, start, end):
@@ -31,6 +36,23 @@ assert re.findall(r"pci_read_(?:bases|bridge_windows)\(.*?\);", bridge) == [
 ]
 assert "pci_read_bases(dev, PCI_STD_NUM_BARS, PCI_ROM_ADDRESS);" in setup
 assert "pcie_bus_config = PCIE_BUS_DEFAULT;" in core
+assert (setup.index("class = pci_class(dev);") < setup.index("dev->class = class >> 8;") <
+        setup.index("pci_fixup_device(pci_fixup_early, dev);") < setup.index("case PCI_HEADER_TYPE_BRIDGE:"))
+
+# Read the class through the controller callback. Exercise the static
+# port ID table even when the diagnostic kernel omits the port driver.
+class_parts = [next(line for line in ids.splitlines() if line.startswith("#define " + name + "\t"))
+               for name in ("PCI_CLASS_BRIDGE_PCI_NORMAL", "PCI_CLASS_BRIDGE_PCI_SUBTRACTIVE",
+                            "PCI_CLASS_SYSTEM_RCEC")]
+class_parts += [
+    next(line for line in pci_id.splitlines() if line.startswith("#define PCI_ANY_ID")),
+    between(pci_id, "struct pci_device_id {", "/* pci_epf */"),
+    between(header, "#define PCI_DEVICE_CLASS(", "\n\n"),
+    between(private, "static inline struct pci_device_id pci_id_from_device(", "/* PCI slot sysfs"),
+    between(header, "static inline bool pci_is_bridge(", "\n\n"),
+    between(ports, "static const struct pci_device_id port_pci_ids[]", "static const struct pci_error_handlers"),
+    between(shiba, "static int shiba_pci_read(", "static int shiba_pci_no_write("),
+]
 
 # Compile the original function bodies. The C fixture supplies device
 # state, config accesses and identity resource translation on the host.
@@ -39,6 +61,7 @@ flags = ("IO", "MEM", "BUS", "PREFETCH", "READONLY", "SIZEALIGN",
 parts = [re.search(r"^#define IORESOURCE_" + flag + r"\s+.*$", ioport, re.M)[0]
          for flag in flags]
 parts += [
+    between(probe, "static u32 pci_class(", "static void pci_subsystem_ids("),
     between(probe, "static u64 pci_size(", "void pci_read_bridge_bases("),
     between(access, "static inline int pcie_cap_version(", "int pcie_capability_clear_and_set_dword("),
     between(header, "static inline int pcie_capability_clear_and_set_word(",
@@ -55,6 +78,7 @@ parts += [
 
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
+    (out / "pci-class.h").write_text("\n".join(class_parts))
     (out / "pci-probe.h").write_text("\n".join(parts))
     exe = out / "test-pci-probe"
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",

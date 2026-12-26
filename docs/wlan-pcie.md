@@ -6279,21 +6279,25 @@ enables decoding or bus mastering, or reads BAR memory.
 * Repeat all 59 endpoint reads, including the reset inventory,
   capability list and two passes over PCIe controls.
 * Read 12 fields twice on the root port, then check command/status
-  a third time. Require the Type 1 header, class zero, revision 1,
+  a third time. Require `144d:a5a5`, the Type 1 header, class zero, revision 1,
   capability pointer `40` and PCIe v2 root port header at `70`.
   Reject invalid vendor IDs, all-ones fields and changes between
   passes. Read the three controls as words to exclude adjacent
   status bits.
+* Test the [root port class](#root-port-class) through the same
+  read callback. These 18 additional reads bring the total to 43 on
+  the root port. The endpoint read count stays at 59.
 
 The host model runs the kernel's PCI read functions against
 simulated registers. It checks both bus identities, all 255
 other device/function numbers on each bus, malformed offsets
-and sizes, and refused writes. The driver passed 3,293 simulated
-boots including allocation failure and errors at each root read.
+and sizes, and refused writes. The driver passed 3,943 simulated
+boots including allocation failure, errors at each root read and
+unexpected raw values on each of the 18 new reads.
 
 ### Pixel 8 PCI bus read result
 
-The private buses completed 25 root port reads and 59 endpoint
+The original private buses test completed 25 root port reads and 59 endpoint
 reads. Both passes agreed. The BCM4398 at `01:00.0` returned the
 same header, capability list and controls as the direct CFG0 test.
 The root port at `00:00.0` returned `144d:a5a5`, a Type 1 header
@@ -6320,6 +6324,68 @@ returned to idle, the stop state stayed at `05` through six restore
 pairs and all eight isolation checks passed. PMU `3ec8` read
 `000004c0` after isolation and `000000c0` twice after the regular
 NixOS USB reboot.
+
+### Root port class
+
+Linux [reads the class and revision][class-read] before applying
+[early fixups][class-early]. A Type 1 header is sufficient for
+[`pci_is_bridge()`][class-type], even with class zero. Class still
+matters for [driver matching][class-id]. The [PCIe port driver][class-port]
+looks for `060400` for a normal PCI bridge.
+
+The host model compares three cases using the measured headers,
+the kernel class reader and the static port driver ID table.
+
+| Root port case | Cached class | Later configuration read at `08` | Port ID match |
+| --- | --- | --- | --- |
+| Raw | `000000` | `00000001` | No |
+| [Early fixup][class-qcom] of the cached class | `060400` | `00000001` | Yes |
+| [Controller read callback][class-meson] | `060400` | `06040001` | Yes |
+
+The callback gives the PCI core and later readers the same answer
+without a global quirk or an override of DBI read-only fields.
+Whether the Pixel can program the class register remains untested.
+The diagnostic kernel has `CONFIG_PCIEPORTBUS` disabled. The ID
+match is a host test only.
+
+The extended `pci-read` test applies the correction only on its
+private root bus after both raw passes agree. Each access still
+reads the underlying register at the requested width. If any
+raw lane differs from the corresponding part of `00000001`, the
+callback fails the read. The expected software view is as follows.
+
+| Width | Offsets | Values in offset order |
+| --- | --- | --- |
+| 32 bits | `08` | `06040001` |
+| 16 bits | `08`, `0a` | `0001`, `0604` |
+| 8 bits | `08` through `0b` | `01`, `00`, `04`, `06` |
+
+Each pass ends with a 16-bit read of Bridge Control at `3e`.
+Finally the test checks the raw class and command/status against
+their original values. The callback remains read-only throughout.
+
+### Pixel 8 root port class result
+
+The same `pci-read` action now includes a third PCI record.
+
+```text
+PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=43 ep=59 writes=0 cmd=0
+PCI root 74=00008021 78=2110 7c=00736813 80=0000 94=00010c1f 98=0000
+PCI class view=06040001 lanes=7 passes=2 3e=0000 raw-after=00000001
+```
+
+All seven reads agreed on class `060400` and revision 1 in both
+passes. Bridge Control was zero on both passes. The final raw
+class and command/status matched the initial values. Apart from
+the extra record and read count, every line matched the
+[original capture](#pixel-8-pci-bus-read-result), including the
+BCM4398 header and endpoint controls. No bus was registered.
+
+UART matched all 37 records. The link reached Gen1 ×1 L0 in two
+polls. PERST was high in 8 of 182 samples. The controller parked
+at `05` through all six restore pairs. Eight isolation checks
+matched. PMU `3ec8` read `000004c0` after isolation and
+`000000c0` twice after rebooting the regular NixOS USB image.
 
 ### PCI probe model
 
@@ -6456,8 +6522,9 @@ window fields Linux would probe the [I/O range][scan-io-range] at
 temporary writes. The [isolated sizing test](#pixel-8-root-port-sizing-result)
 verified these pairs under reset. Later, [bridge error forwarding][scan-serr]
 can set [SERR forwarding][serr-field] in Bridge Control at `3e`
-if bit 1 is clear. The private bus test did not read that field.
-Account for that 16-bit write separately from the window probes.
+if bit 1 is clear. Both [live reads](#pixel-8-root-port-class-result)
+returned zero. The PCI core would write `0002` with a 16-bit access.
+This remains untested on the Pixel.
 
 Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
@@ -6467,6 +6534,13 @@ writes and device registration. The temporary actions leave those
 steps to a future host driver.
 
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
+[class-read]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2059
+[class-early]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2084
+[class-qcom]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/controller/dwc/pcie-qcom.c#L2499
+[class-meson]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/controller/dwc/pci-meson.c#L332
+[class-id]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.h#L474
+[class-port]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/portdrv.c#L777
+[class-type]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/linux/pci.h#L772
 [model-windows]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L505
 [model-config]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2452
 [model-ltr-path]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1336
@@ -6545,11 +6619,12 @@ steps to a future host driver.
    model](#pci-probe-model) traced the sizing and control writes.
    The [root port sizing test](#pixel-8-root-port-sizing-result)
    restored all five fields with the endpoint in reset.
-   Next, model correcting the root port class from zero to `060400`
-   before probing. Compare a controller-specific early fixup with
-   the DesignWare class write. Preserve revision 1 and restrict the
-   correction to the measured root port. Keep SERR and LTR changes
-   separate. Review [other scan effects](#boundary-before-enumeration)
+   The [class test](#pixel-8-root-port-class-result) returned
+   `060400` on the private root bus while preserving revision 1.
+   Next, isolate the 16-bit Bridge Control update under reset.
+   Require a zero starting value, change only the SERR forwarding
+   bit, then verify restoration to zero. Keep LTR changes separate.
+   Review [other scan effects](#boundary-before-enumeration)
    before registering a host bridge.
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before

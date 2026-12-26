@@ -173,8 +173,7 @@ training_records() {
         }
         /^bridge-size$/ {print "invalid"; next}
         /^PCI read / {
-            exact = ($0 ~ /^PCI read 00:00[.]0 id=[0-9a-f]+ classrev=00000001 type=01 cap=40 70=00420010 root=25 ep=59 writes=0 cmd=0$/ &&
-                     length($4) == 11 && substr($4, 8) !~ /^(0000|ffff)$/)
+            exact = ($0 == "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=43 ep=59 writes=0 cmd=0")
             print (exact ? "pci-buses" : "invalid")
             next
         }
@@ -187,6 +186,12 @@ training_records() {
             print (exact ? "pci-root" : "invalid")
             next
         }
+        /^PCI class / {
+            exact = ($0 == "PCI class view=06040001 lanes=7 passes=2 3e=0000 raw-after=00000001")
+            print (exact ? "pci-class" : "invalid")
+            next
+        }
+        /^pci-class$/ {print "invalid"; next}
         /^CFG0 extcfg / {
             known = (chain == "/fe035801/008a6805/0038ac09/00020010")
             exact = ($0 ~ /^CFG0 extcfg 00=444414e4 100=[0-9a-f]+ passes=2 reads=7 writes=0 cmd=0$/ &&
@@ -528,7 +533,7 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-rom/cfg-rom-size/((status/[^/]+/){13})baseline/@/complete-rom-size/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-extcfg/((status/[^/]+/){13})baseline/@/complete-extcfg/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/((status/[^/]+/){13})baseline/@/complete-pcie-ctl/\1baseline/@
-                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/((status/[^/]+/){13})baseline/@/complete-pci-read/\1baseline/@
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/((status/[^/]+/){13})baseline/@/complete-pci-read/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-extcaps/((status/[^/]+/){13})baseline/@/complete-extcaps/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/((status/[^/]+/){13})baseline/@/complete-page/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/cfg-decoding/cfg-layout/cfg-decode/chip-id/((status/[^/]+/){13})baseline/@/complete-chipid/\1baseline/@

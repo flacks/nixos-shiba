@@ -117,7 +117,9 @@ completion boundary matching the root port. L1 and latency reporting
 were supported and disabled. The [PCI bus read test](docs/wlan-pcie.md#pixel-8-pci-bus-read-result)
 repeated all 59 endpoint reads through Linux PCI operations and
 checked the root port with 25 more reads. Both ends use 128-byte
-payloads. The root port still reports class zero. An offline
+payloads. The [extended test](docs/wlan-pcie.md#pixel-8-root-port-class-result)
+verified the normal PCI bridge class through a private read callback.
+The hardware still reports class zero. An offline
 [PCI probe model](docs/wlan-pcie.md#pci-probe-model) traced 24
 sizing writes and four control writes using the Linux PCI core.
 The [root port sizing test](docs/wlan-pcie.md#pixel-8-root-port-sizing-result)

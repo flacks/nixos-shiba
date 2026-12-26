@@ -53,7 +53,7 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     static const unsigned offsets[] = {4, 0, 8, 0xe, 0x34, 0x70, 0x74, 0x78, 0x7c, 0x80, 0x94, 0x98};
     static const unsigned sizes[] = {4, 4, 4, 1, 1, 4, 4, 2, 4, 2, 4, 2};
     static const u32 values[] = {
-        0x00100000, 0x1234abcd, 1, 1, 0x40, 0x00420010,
+        0x00100000, 0xa5a5144d, 1, 1, 0x40, 0x00420010,
         0x04108001, 0x2040, 0x00736813, 0, 0x800, 0x400,
     };
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
@@ -65,15 +65,35 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
         return ctl_read(addr, width);
     }
     unsigned n = root_reads++, slot = n % 12;
-    assert(!bus->number && pci_endpoint_reads == 59 && n < 25);
-    assert(addr == (unsigned char *)bridge_page + offsets[slot] && width == sizes[slot]);
+    assert(!bus->number && pci_endpoint_reads == 59 && n < ROOT_READS);
     assert(id_reads == 150 + 32 * (59 + n) && id_guards == 10 + 2 * (59 + n));
+    if (n >= 25) {
+        /* Two passes over all seven class lanes and Bridge Control,
+         * followed by uncorrected revision/class and command/status.
+         */
+        static const unsigned offset[] = {8, 8, 10, 8, 9, 10, 11, 0x3e, 8, 4};
+        static const unsigned size[] = {4, 2, 2, 1, 1, 1, 1, 2, 4, 4};
+        unsigned i = n < 41 ? (n - 25) % 8 : n - 33;
+        u32 raw = offset[i] == 4 ? 0x00100000 : offset[i] == 8;
+        assert(addr == (unsigned char *)bridge_page + offset[i] && width == size[i]);
+        if (id_case == ROOT_ERROR && position == n + 1) return ~0U;
+        if (id_case == ROOT_VIEW && position == n - 24) {
+            /* Return a plausible nonzero class, including matching the
+             * requested correction, to catch masking of raw mismatches.
+             */
+            static const u32 delta[] = {0x06040000, 0x100, 0x604, 1, 1, 4, 6, 2, 0x06040000, 4};
+            return raw ^ delta[i];
+        }
+        return raw;
+    }
+    assert(addr == (unsigned char *)bridge_page + offsets[slot] && width == sizes[slot]);
     if (id_case == ROOT_ERROR && position == n + 1) return ~0U;
     if (id_case == ROOT_DRIFT && n == 11 + position) return values[slot] ^ 1;
     if (id_case == ROOT_COMMAND && n == 12 * ((position - 1) / 3))
         return values[slot] | (1U << ((position - 1) % 3));
     if (id_case == ROOT_BAD && n == root_bad_slot[position - 1])
-        return position == 1 ? 0 : position == 2 ? 0x1234ffff : values[slot] ^ 1;
+        return position == 1 ? 0 : position == 2 ? 0x1234ffff :
+               position == 8 ? 0xa5a4144d : values[slot] ^ 1;
     return values[slot];
 #else
     (void)bus; (void)addr; (void)width;
