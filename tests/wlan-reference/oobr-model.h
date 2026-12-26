@@ -41,14 +41,27 @@ static u32 router_read(void)
     assert(assign_reads == 56 && assign_writes == 3 && id_bus == 0x10100);
     for (unsigned i = 0; i < 3; i++)
         assert(device_bars[2*i] == assigned[i] && !device_bars[2*i+1]);
-    assert(router_loads < (core_page ? 4U : 2U) && router_checks == 3 + router_loads * 3);
+    assert(router_loads < (core_page ? CORE_LOADS : 2U) && router_checks == 3 + router_loads * 3);
     router_loads++;
 #ifdef HOST_COREINFO
     if (core_page) {
-        u32 value = router_loads % 2 ? 0x013a5017 : 0x00003008;
+        unsigned entry = (router_loads - 1) / 4;
+        unsigned field = (router_loads - 1) % 2;
+#ifdef HOST_EROM1
+        u32 value = field ? 0x4000 + 8 * entry : 0x21000 + entry;
+        if (!entry) {
+            value = field ? 0x227c : 0x65;
+            if (id_case == CORE_FIRST && position == field + 1) return value ^ 1;
+        }
+        if (id_case == CORE_EMPTY && position == entry + 1) return 0;
+        if (id_case == CORE_FAULT && position == router_loads) return ~0U;
+#else
+        u32 value = field ? 0x00003008 : 0x013a5017;
+#endif
         if (id_case == CORE_BAD && position == 3) return 0;
         if (id_case == CORE_BAD && router_loads == position) return ~0U;
-        if (id_case == CORE_DRIFT && router_loads == position + 2) return value ^ 0x80000000U;
+        if (id_case == CORE_DRIFT && position == 2 * entry + field + 1 &&
+            router_loads == 4 * entry + field + 3) return value ^ 0x80000000U;
         return value;
     }
     if (id_case == CORE_CAP) return position == 1 ? 0x17b5214a : 0x17b5216b;
@@ -90,7 +103,7 @@ static u32 router_config(unsigned i)
         can_write = false;
     }
     if (command_writes == 2 && assign_reads == 56 && i) {
-        assert(router_checks < (core_page ? 15U : 9U) && router_loads == router_checks / 3);
+        assert(router_checks < (core_page ? 3 + 3 * CORE_LOADS : 9U) && router_loads == router_checks / 3);
         assert(i == live[router_checks % 3]);
         router_checks++;
 #ifdef HOST_COREINFO
@@ -137,8 +150,15 @@ static void router_result(void)
         } else if (id_case == CORE_ROUTE) {
             assert(injected && router_loads == position && router_checks == position * 3);
         } else {
-            assert(router_loads == (id_case == CORE_BAD ? (position == 1 ? 1U : 2U) :
-                                    id_case == CORE_DRIFT ? position + 2 : 4U));
+            unsigned expected = CORE_LOADS;
+            if (id_case == CORE_BAD) expected = position == 1 ? 1U : 2U;
+            if (id_case == CORE_DRIFT) expected = 4 * ((position - 1) / 2) + 3 + (position - 1) % 2;
+#ifdef HOST_EROM1
+            if (id_case == CORE_FIRST) expected = 4;
+            if (id_case == CORE_EMPTY) expected = 4 * position - 2;
+            if (id_case == CORE_FAULT) expected = position;
+#endif
+            assert(router_loads == expected);
             assert(router_checks == 3 + 3 * router_loads);
         }
         return;

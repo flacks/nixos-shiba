@@ -89,11 +89,14 @@ with an NCI interconnect. Linux brcmfmac lacks NCI core discovery.
 Two [enumeration ROM pointer reads](docs/wlan-pcie.md#pixel-8-nci-pointer-result)
 returned `0x18007118`, indicating 35 entries in the first table.
 The [out-of-band router](docs/wlan-pcie.md#pixel-8-nci-router-result)
-reported 11 more, bringing the estimated total to **46 cores**.
+reported 11 more, giving an estimated capacity of **46 cores**.
 The [first EROM1 entry](docs/wlan-pcie.md#pixel-8-first-erom1-result)
-identifies DAP (`0x865`), revision 0, with two interfaces. The remaining
-core identities, PCI enumeration, interrupts and Wi-Fi networking
-still need testing.
+identifies DAP (`0x865`), revision 0, with two interfaces.
+The [full EROM1 inventory](docs/wlan-pcie.md#pixel-8-erom1-inventory)
+confirmed all 35 entries, including three PHY descriptors. None
+matched the expected Wi-Fi MAC or PCIe Gen2 IDs. The 11 router
+descriptors, PCI enumeration, interrupts and networking still
+need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

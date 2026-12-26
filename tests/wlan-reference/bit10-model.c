@@ -11,7 +11,9 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_TRAIN
-#ifdef HOST_COREINFO
+#ifdef HOST_EROM1
+#define TEST_ACTION SHIBA_WLAN_EROM1
+#elif defined(HOST_COREINFO)
 #define TEST_ACTION SHIBA_WLAN_COREINFO
 #elif defined(HOST_OOBR)
 #define TEST_ACTION SHIBA_WLAN_OOBR
@@ -449,7 +451,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
 #ifdef HOST_TRAIN
     assert(regs->train_test && regs->state_test && regs->mnak_test);
     assert(regs->bars_test == (TEST_ACTION == SHIBA_WLAN_BARS));
-    assert(regs->coreinfo_test == (TEST_ACTION == SHIBA_WLAN_COREINFO));
+    assert(regs->erom1_test == (TEST_ACTION == SHIBA_WLAN_EROM1));
+    assert(regs->coreinfo_test == (TEST_ACTION == SHIBA_WLAN_COREINFO || regs->erom1_test));
     assert(regs->oobr_test == (TEST_ACTION == SHIBA_WLAN_OOBR || regs->coreinfo_test));
     if (!ret && regs->page_test)
         assert(regs->bar0_page == (regs->coreinfo_test ? 0x18007000U :
@@ -842,7 +845,9 @@ int main(void)
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_TRAIN
     name = "training";
-#ifdef HOST_COREINFO
+#ifdef HOST_EROM1
+    name = "NCI EROM1 inventory";
+#elif defined(HOST_COREINFO)
     name = "NCI EROM1 first pair";
 #elif defined(HOST_OOBR)
     name = "NCI OOB router";

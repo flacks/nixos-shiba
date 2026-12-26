@@ -64,11 +64,16 @@ static const u32 cap_words[] = {
 #define ROUTER_READS 0U
 #define ROUTER_GUARDS 0U
 #endif
+#ifdef HOST_EROM1
+#define CORE_LOADS 140U
+#else
+#define CORE_LOADS 4U
+#endif
 #ifdef HOST_COREINFO
-/* A third layout with two extra loads. Each adds a translation
- * check and three more guarded configuration reads. */
-#define EROM1_READS (ROUTER_READS + 8 * 51)
-#define EROM1_GUARDS (ROUTER_GUARDS + 8 * 2)
+/* The router budget already includes two loads. Each additional
+ * load adds a translation check and three config reads. */
+#define EROM1_READS (ROUTER_READS + (CORE_LOADS - 2) * 4 * 51)
+#define EROM1_GUARDS (ROUTER_GUARDS + (CORE_LOADS - 2) * 4 * 2)
 #else
 #define EROM1_READS 0U
 #define EROM1_GUARDS 0U
@@ -128,6 +133,9 @@ enum id_case {
 #endif
 #ifdef HOST_COREINFO
     CORE_CAP, CORE_RECHECK, CORE_DROP, CORE_CHECK, CORE_BAD, CORE_DRIFT, CORE_ROUTE, CORE_FOREIGN,
+#endif
+#ifdef HOST_EROM1
+    CORE_FIRST, CORE_EMPTY, CORE_FAULT,
 #endif
     ID_END
 };
@@ -189,10 +197,16 @@ static unsigned id_cases(void)
     case OOBR_BAD: return 3;
     case OOBR_CHECK: return 9;
 #ifdef HOST_COREINFO
-    case CORE_CAP: case CORE_RECHECK: case CORE_DRIFT: return 2;
+    case CORE_CAP: case CORE_RECHECK: return 2;
+    case CORE_DRIFT: return CORE_LOADS / 2;
     case CORE_BAD: return 3;
-    case CORE_CHECK: return 15;
-    case CORE_ROUTE: return 4;
+    case CORE_CHECK: return 3 + 3 * CORE_LOADS;
+    case CORE_ROUTE: return CORE_LOADS;
+#ifdef HOST_EROM1
+    case CORE_FIRST: return 2;
+    case CORE_EMPTY: return 35;
+    case CORE_FAULT: return CORE_LOADS;
+#endif
 #endif
 #endif
     case EROM_ID: case EROM_ROUTE: return 2;
@@ -260,9 +274,12 @@ static u32 id_read(void *p)
 #ifdef HOST_CHIPID
 #ifdef HOST_OOBR
 #ifdef HOST_COREINFO
-    if (core_page && (p == chip_token || p == chip_token + 1)) {
-        assert(p == chip_token + router_loads % 2);
-        return router_read();
+    if (core_page) {
+        for (unsigned i = 0; i < ARRAY_SIZE(chip_token); i++) {
+            if (p != chip_token + i) continue;
+            assert(i == 2 * (router_loads / 4) + router_loads % 2);
+            return router_read();
+        }
     }
     if (core_page && id_case == CORE_ROUTE && router_loads == position && !injected) {
         injected = true;

@@ -58,6 +58,7 @@ assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-erom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-oobr", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-coreinfo", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-erom1", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-layout", 0200,' in source
@@ -129,7 +130,7 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[40][192];
+static char info[75][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
@@ -164,7 +165,9 @@ static struct resource cfg_res = {0x60ffe000, 0x2000};
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4];
 static unsigned cfg_resource_fault;
 #ifdef HOST_CHIPID
-#ifdef HOST_EROM
+#ifdef HOST_EROM1
+static u32 chip_token[70];
+#elif defined(HOST_EROM)
 static u32 chip_token[64];
 #else
 static u32 chip_token[1];
@@ -3099,6 +3102,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-DHOST_COREINFO", "-I", tmp, bit10,
                     "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
+                    "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-DHOST_COREINFO", "-DHOST_EROM1",
+                    "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3725,6 +3733,29 @@ for index, old, new in ((20, "17b5214b", "17b5216b"), (21, "18007000", "18006000
     invalid += (bad,)
 invalid += (core_report(0, 0), core_report(0xffffffff, 1), core_report(1, 0xffffffff),
             [*pair[:21], pair[22], erom1_page, *pair[23:]], [*pair[:23], *pair[22:]])
+dap = core_report(0x65, 0x227c)
+def table_entry(i, core, iface):
+    return first_pair(core, iface).split(" reads=")[0] + f" offset={8*i:03x}"
+rows = [table_entry(i, 0x21000+i, 0x4000+8*i) for i in range(1, 35)]
+summary = "BAR0 erom1 entries=35 last=114 reads=140 writes=0 cfg_checks=423 stable=1"
+table = [*dap[:23], *rows, summary, *dap[23:-2], dap[-2].replace(" coreinfo ", " erom1 "), perst]
+valid += (table,)
+for index, old, new in ((23, "offset=008", "offset=000"), (56, "offset=110", "offset=118"),
+                        (23, "id=801", "id=001"), (42, "rev=33", "rev=32"),
+                        (56, "interfaces=4", "interfaces=5"), (57, "entries=35", "entries=34"),
+                        (57, "last=114", "last=118"), (57, "reads=140", "reads=139"),
+                        (57, "writes=0", "writes=1"), (57, "cfg_checks=423", "cfg_checks=422"),
+                        (57, "stable=1", "stable=0"), (-2, "erom1", "coreinfo")):
+    bad = table.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != table
+    invalid += (bad,)
+for first in (first_pair(0x66, 0x227c), first_pair(0x65, 0x227d)):
+    invalid += ([*table[:22], first, *table[23:]],)
+for core, iface in ((0, 0), (0xffffffff, 1), (1, 0xffffffff)):
+    invalid += ([*table[:56], table_entry(34, core, iface), *table[57:]],)
+invalid += ([*table[:23], *reversed(rows), *table[57:]], [*table[:39], *table[38:]],
+            [*table[:57], table_entry(35, 1, 1), *table[57:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3988,7 +4019,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
-                    "coreinfo": core_reports,
+                    "coreinfo": core_reports, "erom1": [table],
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
 for kind, reports in expected_reports.items():

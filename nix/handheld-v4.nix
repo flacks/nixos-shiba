@@ -160,6 +160,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-erom.patch
       ../patches/shiba-wlan-oobr.patch
       ../patches/shiba-wlan-coreinfo.patch
+      ../patches/shiba-wlan-erom1.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
