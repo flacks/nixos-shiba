@@ -128,8 +128,11 @@ set and restored that bit with the Wi-Fi chip held in reset.
 On the live Gen1 ×1 link the [RCB test](docs/wlan-pcie.md#pixel-8-endpoint-rcb-result)
 wrote the existing 16-bit Link Control value once. The endpoint
 header, controls and link status remained unchanged.
-[Power management initialization](docs/wlan-pcie.md#power-management-during-device-registration)
-also writes to both devices. Those accesses have only been modeled.
+The [power management reads](docs/wlan-pcie.md#pixel-8-pmcsr-result)
+found both devices in D0 with wake events enabled only on the
+Wi-Fi chip. The [registration model](docs/wlan-pcie.md#power-management-during-device-registration)
+shows Linux disabling those events and acknowledging pending
+events on both devices. These writes remain untested on hardware.
 The [root port sizing test](docs/wlan-pcie.md#pixel-8-root-port-sizing-result)
 found a 1 MiB BAR and a 64 KiB ROM range with Wi-Fi held in reset.
 All five probes restored the original values. Linux enumeration on

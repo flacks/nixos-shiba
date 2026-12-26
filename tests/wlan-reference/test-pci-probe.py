@@ -61,6 +61,7 @@ flags = ("IO", "MEM", "BUS", "PREFETCH", "READONLY", "SIZEALIGN",
 parts = [re.search(r"^#define IORESOURCE_" + flag + r"\s+.*$", ioport, re.M)[0]
          for flag in flags]
 parts += [
+    between(header, "#define PCI_ERROR_RESPONSE", "#define PCI_POWER_ERROR"),
     between(probe, "static u32 pci_class(", "static void pci_subsystem_ids("),
     between(probe, "static u64 pci_size(", "void pci_read_bridge_bases("),
     between(access, "static inline int pcie_cap_version(", "int pcie_capability_clear_and_set_dword("),
@@ -71,6 +72,9 @@ parts += [
     between(header, "static inline struct pci_dev *pcie_find_root_port(",
             "static inline bool pci_dev_is_disconnected("),
     between(core, "static void __pci_pme_active(", "\n/**"),
+    between(core, "void pci_update_current_state(", "\n/**"),
+    between(core, "int pci_power_up(struct pci_dev *dev)", "\n/**"),
+    between(core, "void pci_pm_power_up_and_verify_state(", "static unsigned long pci_ea_flags("),
     between(core, "int pcie_get_mps(struct pci_dev *dev)", "static enum pci_bus_speed to_pcie_link_speed("),
     between(aspm, "void pci_bridge_reconfigure_ltr(", "/* Recheck latencies"),
     between(probe, "static void pci_configure_mps(", "static void pci_dev3_init("),

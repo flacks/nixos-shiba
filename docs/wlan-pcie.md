@@ -6398,15 +6398,25 @@ enables decoding or bus mastering, or reads BAR memory.
   passes. Read the three controls as words to exclude adjacent
   status bits.
 * Test the [root port class](#root-port-class) through the same
-  read callback. These 18 additional reads bring the total to 43 on
-  the root port. The endpoint read count stays at 59.
+  read callback. These 18 additional reads bring the running
+  totals to 43 on the root port and 59 on the endpoint.
+* Sample the Power Management Control/Status register (PMCSR)
+  twice, alternating root port and endpoint. Each sample starts
+  and ends with command/status `00100000`. Check the capability
+  header as a dword, then read its upper half (PMC) and PMCSR as
+  separate 16-bit words. This excludes the data byte after PMCSR.
+  Check the route after each read outside the PCI lock. Reject
+  `ffff` or a change between passes. Report stable values even
+  when a wake event is pending. The final totals are 53 and 69.
 
 The host model runs the kernel's PCI read functions against
 simulated registers. It checks both bus identities, all 255
 other device/function numbers on each bus, malformed offsets
-and sizes, and refused writes. The driver passed 3,943 simulated
-boots including allocation failure, errors at each root read and
-unexpected raw values on each of the 18 new reads.
+and sizes, and refused writes. The driver passed 4,931 simulated
+boots. The PM tests include failures at all 20 new reads, 256
+single-bit changes to the surrounding checks and 32 changes
+between PMCSR samples. A simulated endpoint with `8103` retained
+its pending wake event.
 
 ### Pixel 8 PCI bus read result
 
@@ -6479,7 +6489,7 @@ their original values. The callback remains read-only throughout.
 
 ### Pixel 8 root port class result
 
-The same `pci-read` action now includes a third PCI record.
+The class test added a third PCI record to `pci-read`.
 
 ```text
 PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=43 ep=59 writes=0 cmd=0
@@ -6499,6 +6509,33 @@ polls. PERST was high in 8 of 182 samples. The controller parked
 at `05` through all six restore pairs. Eight isolation checks
 matched. PMU `3ec8` read `000004c0` after isolation and
 `000000c0` twice after rebooting the regular NixOS USB image.
+
+### Pixel 8 PMCSR result
+
+The private `pci-read` test reached Gen1 ×1 L0 in two polls.
+Both passes agreed while both PCI commands stayed clear.
+
+```text
+PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=53 ep=69 writes=0 cmd=0
+PCI PMCSR 44=0008/0008 4c=4108/4108 width=16 passes=2 writes=0 cmd=0
+```
+
+| Device | PM capability | PMC | PMCSR | Power state | PME enabled | PME pending |
+| --- | --- | --- | --- | --- | --- | --- |
+| Root port | `40=c9c35001` | `42=c9c3` | `44=0008` | D0 | No | No |
+| BCM4398 | `48=fe035801` | `4a=fe03` | `4c=4108` | D0 | Yes | No |
+
+Both devices reported NoSoftReset (bit 3). On the endpoint, bit
+14 belongs to the data scale field. Bit 8 enables power management
+events (PME). Bit 15 indicates a pending event. The read-only
+callbacks left these fields alone. No device was registered.
+
+UART matched all 38 records. Apart from the counts and the new
+PMCSR record, the report matched the [class test](#pixel-8-root-port-class-result).
+PERST was high in 9 of 182 samples. The controller parked at `05`
+through six restore pairs. Eight isolation checks passed. PMU
+`3ec8` returned to `000000c0` on both checks after restarting
+the regular NixOS USB image.
 
 ### PCI probe model
 
@@ -6582,7 +6619,7 @@ checks separate from the later resource assignment and DMA work.
 
 #### Power management during device registration
 
-The 26 and 28 writes above cover only the modeled functions.
+The 26 and 28 writes above cover sizing and device configuration.
 Even [scanning a single device][single-scan] calls
 [`pci_device_add()`][device-register], which runs
 [capability initialization][init-caps] after configuring the device.
@@ -6597,17 +6634,41 @@ register (PMCSR) and writes a halfword with bit 8 clear and bit 15
 set. This disables PME and requests clearing the pending status,
 even when PME was already disabled.
 
-| Device | PM header | PMCSR | Expected write if the input matches |
-| --- | --- | --- | --- |
-| Root port | `40=c9c35001` | `44` | `8008` for the idle sample `0008` |
-| Wi-Fi endpoint | `48=fe035801` | `4c` | `8000` for a hypothetical `0000` |
+The [live PMCSR values](#pixel-8-pmcsr-result) give the following
+predictions. Only the reads were tested on the Pixel.
 
-The offline model runs the kernel's register helper for every possible
-input halfword on both devices and checks that no write occurs without
-PME support. It verifies the requested values only. The root sample
-predates training and the endpoint PMCSR still needs a live read.
-A pending event could be lost on a write. Check both registers in L0
-before considering the scan. [Power-up][pm-up] also needs a D0 check.
+| Device | Offset | Live input | Linux write | Modeled readback |
+| --- | --- | --- | --- | --- |
+| Root port | `44` | `0008` | `8008` | `0008` |
+| BCM4398 | `4c` | `4108` | `c008` | `4008` |
+
+The host test checks the requested write for all 65,536 input
+words on each side. It also checks that the helper skips the
+write on devices without PME support. A separate model runs
+`pci_pm_init()` through [power verification][pm-verify], including
+[power-up][pm-up] and the [final state read][pm-current]. It supplies
+the known capability offsets and stubs platform power control,
+runtime PM callbacks, delays and polling. It models the power
+state, PME enable and write-one-to-clear status bits.
+
+With the measured values, Linux reads PMC once and PMCSR three
+times on each side. It writes PMCSR once per device. In 32
+additional traces the model runs this step after configuring each
+device, before moving to the next one. The resulting totals are
+30 writes with native LTR and 28 with LTR deferred. With LTR
+deferred, SERR forwarding changes on the root port and PME
+enable clears on the endpoint.
+
+The 176 standalone cases vary D0 through D3hot, NoSoftReset,
+PME enable, pending status and write refusal. Outside D0 the model
+also sees a second write of zero to request D0. A failed PME
+disable can still leave Linux reporting D0. Check bit 8 separately.
+
+A second test injects an endpoint wake event just after Linux reads
+`4108`. If the write fails, the model reads `c108`. If it succeeds,
+`c008` clears that new event and the model reads `4008`, exactly
+as in the quiet case. Two quiet samples and a matching readback
+cannot rule out a lost wake event.
 
 ### Boundary before enumeration
 
@@ -6693,6 +6754,8 @@ steps to a future host driver.
 [pm-active]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2468
 [pm-helper]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2422
 [pm-up]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L1322
+[pm-current]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L1162
+[pm-verify]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3184
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
 [class-read]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2059
 [class-early]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2084
@@ -6786,9 +6849,14 @@ steps to a future host driver.
    accepted the 16-bit control change and returned to zero under
    reset. The [RCB test](#pixel-8-endpoint-rcb-result) kept the
    live endpoint header, controls and link unchanged.
-   Next, read [both power management registers](#power-management-during-device-registration)
-   in L0, at root `44` and endpoint `4c`. Check D0, PME enable
-   and pending status twice before considering either write.
+   The [PMCSR test](#pixel-8-pmcsr-result) found PME enabled
+   only on the endpoint. Next, test disabling and restoring that
+   bit in isolation. Require the measured D0 values, no pending
+   event and both commands clear. Keep status bit 15 zero in
+   both writes to avoid acknowledging a new event. Check the
+   readbacks and link. This would still leave the [Linux status
+   acknowledgement](#power-management-during-device-registration)
+   untested on hardware.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)

@@ -59,6 +59,31 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     assert(id_writes == 6 && !id_undos);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    if (root_reads == ROOT_READS) {
+        /* A pending event on the synthetic endpoint is valid evidence.
+         * Each pass visits the root first, then the endpoint.
+         */
+        static const unsigned offset[2][5] = {{4, 0x40, 0x42, 0x44, 4},
+                                              {4, 0x48, 0x4a, 0x4c, 4}};
+        static const unsigned size[] = {4, 4, 2, 2, 4};
+        static const u32 sample[2][5] = {
+            {0x00100000, 0xc9c35001, 0xc9c3, 0x0008, 0x00100000},
+            {0x00100000, 0xfe035801, 0xfe03, 0x8103, 0x00100000},
+        };
+        unsigned n = pm_reads++, b = n / 5 % 2, slot = n % 5;
+        unsigned total = pci_endpoint_reads + root_reads + n;
+        unsigned char *base = b ? (unsigned char *)cfg_word : (unsigned char *)bridge_page;
+        assert(n < PM_READS && bus->number == b && pci_endpoint_reads == 59);
+        assert(width == size[slot] && addr == base + offset[b][slot]);
+        assert(id_reads == 150 + 32 * total && id_guards == 10 + 2 * total);
+        u32 value = sample[b][slot];
+        if (id_case == PM_READ_ERROR && position == n + 1) return ~0U;
+        if (id_case == PM_FIELD && pm_guard[(position - 1) / 16] == n + 1)
+            return value ^ (1U << ((position - 1) % 16));
+        if (id_case == PM_DRIFT && n == (position <= 16 ? 13U : 18U))
+            return value ^ (1U << ((position - 1) % 16));
+        return value;
+    }
     if (bus->number == 1) {
         assert(!root_reads && pci_endpoint_reads++ == id_transactions + ctl_reads);
         if (width == 4) return read_bit10(addr);

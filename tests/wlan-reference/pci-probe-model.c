@@ -33,6 +33,8 @@ struct pci_dev {
     u32 class;
     int hdr_type, rom_base_reg;
     unsigned int pm_cap, pme_support;
+    int current_state, d3hot_delay, d3cold_delay;
+    bool wakeup_prepared, bridge_d3, d3cold_allowed, d1_support, d2_support, pme_poll;
     unsigned int cap, pcie_mpss, dev_flags, eetlp_prefix_max;
     bool io_window, io_window_1k, pref_window, pref_64_window;
     bool non_compliant_bars, mmio_always_on, is_virtfn, ltr_path, pcie_cap_lock;
@@ -42,6 +44,8 @@ static struct pci_host_bridge host;
 static struct pci_dev root, ep;
 static unsigned int writes, refuse, errors, samples;
 static bool sizing_active, refuse_root_ltr;
+static bool model_pm, inject_pme;
+static unsigned int pm_loads, pm_first;
 struct transfer {
     const struct pci_dev *dev;
     unsigned int pos, width;
@@ -61,6 +65,11 @@ static u32 lane(const struct pci_dev *dev, unsigned int pos, unsigned int width)
 static u32 read_config(const struct pci_dev *dev, unsigned int pos, unsigned int width)
 {
     u32 mask = lane(dev, pos, width);
+    if (model_pm) {
+        unsigned base = dev == &root ? 0x40 : 0x48;
+        assert(width == 2 && pos == base + (pm_loads ? 4 : 2));
+        pm_loads++;
+    }
     /* In a sizing pair Linux must read back the same lane exactly once
      * between writing the probe mask and writing the original value.
      */
@@ -91,9 +100,20 @@ static int write_config(struct pci_dev *dev, unsigned int pos, unsigned int widt
     if (sizing_active)
         assert(samples == (writes + 1) / 2);
     trace[writes++] = (struct transfer){dev, pos, width, val};
+    if (model_pm) {
+        assert(width == 2 && pos == (dev == &root ? 0x44U : 0x4cU));
+        assert(pm_loads == writes - pm_first + 1);
+    }
     if (writes == refuse || (refuse_root_ltr && dev == &root && pos == 0x98)) {
         errors++;
         return 0x88; /* PCIBIOS_SET_FAILED */
+    }
+    if (model_pm) {
+        /* Only model power state, PME enable and write-one-to-clear
+         * status. Preserve NoSoftReset and the adjacent bytes.
+         */
+        mask = PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE;
+        *word &= ~(val & PCI_PM_CTRL_PME_STATUS);
     }
     *word = (*word & ~mask) | ((val << shift) & mask);
     return 0;
@@ -108,6 +128,12 @@ static int pci_read_config_byte(struct pci_dev *d, int pos, u8 *v)
 static int pci_read_config_word(struct pci_dev *d, int pos, u16 *v)
 {
     *v = read_config(d, pos, 2);
+    if (model_pm && inject_pme && pm_loads == 2) {
+        /* Event arrives after the read and before the write. */
+        assert(d == &ep && pos == 0x4c && *v == 0x4108);
+        d->config[pos/4] |= PCI_PM_CTRL_PME_STATUS;
+        inject_pme = false;
+    }
     return 0;
 }
 
@@ -151,7 +177,27 @@ static int pci_read_config_dword(struct pci_dev *d, int pos, u32 *v)
 #define pci_write_config_dword(d, p, v) write_config(d, p, 4, (u32)(v))
 
 #define PCI_VENDOR_ID_DEC 0x1011
-#define PCI_POSSIBLE_ERROR(x) ((x) == UINT32_MAX)
+/* Run the PM config accesses in memory. Supply the known
+ * capability location, no platform PM and no polling work queue.
+ */
+#define __force
+#define __bitwise
+#define pci_find_capability(d, id) (assert((id) == PCI_CAP_ID_PM), (d)->config[0x34/4])
+#define pci_pme_active __pci_pme_active
+#define device_enable_async_suspend(d) ((void)0)
+#define device_set_wakeup_capable(d, on) assert(on)
+#define pm_runtime_forbid(d) ((void)0)
+#define pm_runtime_set_active(d) ((void)0)
+#define pci_no_d1d2(d) false
+#define pci_bridge_d3_possible(d) false
+#define platform_pci_get_power_state(d) PCI_UNKNOWN
+#define platform_pci_set_power_state(d, state) assert((state) == PCI_D0)
+#define pci_dev_is_disconnected(d) false
+#define pci_dev_d3_sleep(d) ((void)0)
+#define pci_dev_wait(d, msg, timeout) 0
+#define udelay(delay) ((void)0)
+#define PCI_PM_D3HOT_WAIT 10
+#define PCI_PM_D3COLD_WAIT 100
 #define IO_SPACE_LIMIT UINT32_MAX
 #define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
 #define BUILD_BUG_ON(x) assert(!(x))
@@ -209,7 +255,8 @@ static void reset(unsigned int features)
         .config = {
             [0x00/4] = 0xa5a5144d, [0x04/4] = 0x00100000, [0x08/4] = 1,
             [0x0c/4] = 0x00010000, [0x10/4] = 4, [0x24/4] = 0x00010001,
-            [0x34/4] = 0x40, [0x3c/4] = 0x000001ff, [0x70/4] = 0x00420010,
+            [0x34/4] = 0x40, [0x3c/4] = 0x000001ff,
+            [0x40/4] = 0xc9c35001, [0x44/4] = 0x0008, [0x70/4] = 0x00420010,
             [0x74/4] = 0x00008021, [0x78/4] = 0x2110, [0x7c/4] = 0x00736813,
             [0x80/4] = 0x30110000, [0x94/4] = 0x00010c1f,
         },
@@ -230,7 +277,8 @@ static void reset(unsigned int features)
         .config = {
             [0x00/4] = 0x444414e4, [0x04/4] = 0x00100000, [0x08/4] = 0x02800003,
             [0x10/4] = 4, [0x18/4] = 4, [0x20/4] = 12, [0x2c/4] = 0x439814e4,
-            [0x34/4] = 0x48, [0x3c/4] = 0x00000100, [0xac/4] = 0x00020010,
+            [0x34/4] = 0x48, [0x3c/4] = 0x00000100,
+            [0x48/4] = 0xfe035801, [0x4c/4] = 0x4108, [0xac/4] = 0x00020010,
             [0xb0/4] = 0x10008f82, [0xb4/4] = 0x2c10, [0xb8/4] = 0x0046f813,
             [0xd0/4] = 0x0009081f,
         },
@@ -391,10 +439,22 @@ static void check_class(void)
     assert(pci_class(&root) == 1 && !writes);
 }
 
+static void init_power(struct pci_dev *dev)
+{
+    dev->current_state = PCI_UNKNOWN;
+    pm_first = writes;
+    pm_loads = 0;
+    model_pm = true;
+    pci_pm_init(dev);
+    model_pm = false;
+    assert(pm_loads == 4);
+}
+
 /* Check the SERR write in both host policies. With native LTR off it
  * should be the sole persistent change across sizing and configuration.
+ * Including PM also clears PME enable on the measured endpoint.
  */
-static void combined(unsigned int features, bool native_ltr)
+static void combined(unsigned int features, bool native_ltr, bool with_pm)
 {
     reset(features);
     host.native_ltr = native_ltr;
@@ -403,24 +463,36 @@ static void combined(unsigned int features, bool native_ltr)
     pci_read_bases(&root, 2, PCI_ROM_ADDRESS1);
     pci_read_bridge_windows(&root);
     pci_configure_device(&root);
+    if (with_pm)
+        init_power(&root);
     pci_read_bases(&ep, PCI_STD_NUM_BARS, PCI_ROM_ADDRESS);
     pci_configure_device(&ep);
-    assert(!errors && writes == (native_ltr ? 28U : 26U));
+    if (with_pm)
+        init_power(&ep);
+    assert(!errors && writes == (native_ltr ? 28U : 26U) + (with_pm ? 2 : 0));
     unsigned int n = 0;
     for (unsigned int i = 0; i < 10; i++)
         expect(n++, sizing[i]);
     if (native_ltr)
         expect(n++, (struct transfer){&root, 0x98, 2, 0x400});
     expect(n++, (struct transfer){&root, 0x3e, 2, 2});
+    if (with_pm)
+        expect(n++, (struct transfer){&root, 0x44, 2, 0x8008});
     for (unsigned int i = 10; i < ARRAY_SIZE(sizing); i++)
         expect(n++, sizing[i]);
     if (native_ltr)
         expect(n++, (struct transfer){&ep, 0xd4, 2, 0x400});
     expect(n++, (struct transfer){&ep, 0xbc, 2, 0});
+    if (with_pm) {
+        expect(n++, (struct transfer){&ep, 0x4c, 2, 0xc008});
+        assert(root.current_state == PCI_D0 && ep.current_state == PCI_D0);
+    }
     assert(n == writes && root.ltr_path == native_ltr && ep.ltr_path == native_ltr);
     if (native_ltr)
         before.config[0x98/4] = endpoint.config[0xd4/4] = 0x400;
     before.config[0x3c/4] |= 2 << 16;
+    if (with_pm)
+        endpoint.config[0x4c/4] = 0x4008;
     assert(!memcmp(before.config, root.config, sizeof(root.config)));
     assert(!memcmp(endpoint.config, ep.config, sizeof(ep.config)));
 }
@@ -446,8 +518,7 @@ static void changed_policy(void)
 
 /* pci_pm_init() follows pci_configure_device(). Both measured PM
  * capabilities advertise PME. Check the write issued by the actual
- * helper for every input word. Do not assume a live endpoint PMCSR
- * or simulate how the hardware consumes write-one-to-clear bits.
+ * helper for every input word. This part checks requests only.
  */
 static void pme_disable(struct pci_dev *dev, unsigned int pm, u32 capability)
 {
@@ -474,6 +545,68 @@ static void pme_disable(struct pci_dev *dev, unsigned int pm, u32 capability)
     assert(!writes);
 }
 
+/* Run the actual PM init, power-up and final state check. Distinguish
+ * a rejected PME disable from a rejected transition back to D0.
+ */
+static void pm_init_case(bool endpoint, u16 initial, unsigned int reject)
+{
+    reset(0);
+    struct pci_dev *dev = endpoint ? &ep : &root;
+    unsigned pos = endpoint ? 0x4c : 0x44;
+    unsigned state = initial & 3;
+    u32 adjacent = 0x55aa0000;
+
+    dev->config[pos/4] = adjacent | initial;
+    refuse = reject;
+    init_power(dev);
+
+    assert(writes == (state ? 2U : 1U));
+    assert(errors == !!reject && dev->pm_cap == pos - 4 && dev->pme_poll);
+    expect(0, (struct transfer){dev, pos, 2, (initial & 0xfeff) | 0x8000});
+    if (state) expect(1, (struct transfer){dev, pos, 2, 0});
+
+    u16 expected = reject == 1 ? initial : initial & ~0x8100;
+    if (state && reject != 2) expected &= ~0x103;
+    assert(dev->config[pos/4] == (adjacent | expected));
+    assert(dev->current_state == (expected & 3));
+}
+
+static void pm_init_cases(void)
+{
+    unsigned count = 0;
+    /* D0 through D3hot, NoSoftReset, PME enable, pending status. */
+    for (unsigned side = 0; side < 2; side++) {
+        for (unsigned flags = 0; flags < 32; flags++) {
+            u16 initial = (flags & 3) | ((flags & 4) << 1) |
+                          ((flags & 8) << 5) | ((flags & 16) << 11);
+            for (unsigned reject = 0; reject <= ((flags & 3) ? 2U : 1U); reject++) {
+                pm_init_case(side, initial, reject);
+                count++;
+            }
+        }
+    }
+    assert(count == 176);
+    printf("PCI PM initialization passed %u success and refusal cases.\n", count);
+}
+
+/* The endpoint came up in D0 with PME enabled. Even an immediate
+ * readback can miss a status change in this interval.
+ */
+static void endpoint_event(void)
+{
+    for (unsigned int fail = 0; fail < 2; fail++) {
+        reset(0);
+        assert(ep.config[0x4c/4] == 0x4108);
+        refuse = fail;
+        inject_pme = true;
+        init_power(&ep);
+        assert(!inject_pme && writes == 1 && errors == fail);
+        expect(0, (struct transfer){&ep, 0x4c, 2, 0xc008});
+        assert(ep.current_state == PCI_D0);
+        assert(ep.config[0x4c/4] == (fail ? 0xc108U : 0x4008U));
+    }
+}
+
 static void refused_ltr(void)
 {
     reset(0);
@@ -494,8 +627,10 @@ int main(void)
 {
     unsigned int changed = 0;
     for (unsigned int features = 0; features < 16; features++) {
-        combined(features, true);
-        combined(features, false);
+        combined(features, true, false);
+        combined(features, false, false);
+        combined(features, true, true);
+        combined(features, false, true);
         for (unsigned int fail = 0; fail <= ARRAY_SIZE(sizing); fail++)
             changed += probe(features, fail);
     }
@@ -507,12 +642,15 @@ int main(void)
     for (unsigned int flags = 0; flags < 32; flags++)
         controls(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16);
     changed_policy();
+    pm_init_cases();
+    endpoint_event();
+    puts("PCI endpoint late PME passed for accepted and refused writes.");
     refused_ltr();
     reset(0);
     pme_disable(&root, 0x40, 0xc9c35001);
     pme_disable(&ep, 0x48, 0xfe035801);
     puts("PCI PME disable passed 131072 synthetic control words and two unsupported cases.");
-    puts("PCI probes passed 16 root masks, 32 combined traces, 384 write refusals "
-         "(136 residual changes) and 34 control cases.");
+    puts("PCI probes passed 16 root masks, 32 configuration traces, 32 with PM, "
+         "384 write refusals (136 residual changes) and 34 control cases.");
     return 0;
 }

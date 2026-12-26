@@ -1,0 +1,124 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 6f75347a624034a0db387b33b5ce4311ca24bdb8..8ed94b42611bc98716cb9bcb33dfeeaf268297d7 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -156,9 +156,11 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  Gen1 x1 link. Write the existing zero to endpoint Link Control
+ 	  as a halfword, then repeat the inventory and control checks.
+ 	  Do not write Link Status, enable decoding or retry.
+-	  The PCI read test repeats these reads and checks the root
+-	  port via private PCI bus operations. Neither bus is registered.
+-	  No device scan, configuration writes through PCI or DMA.
++	  The PCI read test repeats the control reads and checks the
++	  root port via private PCI bus operations. Sample both power
++	  management control/status words twice without clearing PME.
++	  No bus registration, scan, configuration writes through PCI
++	  or DMA.
+ 	  The extcfg test reads the device ID and offset 0x100 twice
+ 	  with decoding off. It rejects a mirrored ID and never follows
+ 	  the next pointer or writes to the endpoint.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 17c80d9e034d79f69795b69292bc721007db0d9e..952ef3ff8d2a456d407b894a8a2cd7bd6bd65b0e 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -3027,6 +3027,7 @@ struct shiba_pci_probe {
+ 	u32 class_rev;
+ 	u32 bridge_control;
+ 	u32 raw_after;
++	u32 pmcsr[2][2];
+ 	bool class_view;
+ };
+ 
+@@ -3378,6 +3379,65 @@ static int shiba_pci_class_test(struct shiba_phy_io *regs)
+ 	return shiba_pci_checked_read(regs, PCI_COMMAND, 4, pci->root[0], &value);
+ }
+ 
++/* Check the fixed PM capability and its 16-bit PMC lane before
++ * sampling PMCSR. Neither access includes the adjacent data byte.
++ */
++static int shiba_pci_pm_sample(struct shiba_phy_io *regs, unsigned int bus, u32 *sample)
++{
++	u8 pos = bus ? 0x48 : SHIBA_PM_CAP;
++	u32 cap = bus ? shiba_known_caps[0] : 0xc9c35001;
++	const struct {
++		u8 where;
++		u8 size;
++		u32 expected;
++	} fields[] = {
++		{ PCI_COMMAND, 4, 0x00100000 },
++		{ pos, 4, cap },
++		{ pos + PCI_PM_PMC, 2, cap >> 16 },
++		{ pos + PCI_PM_CTRL, 2, 0 },
++		{ PCI_COMMAND, 4, 0x00100000 },
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(fields); i++) {
++		u32 value;
++		int ret, check;
++
++		ret = shiba_pci_load(&regs->pci->bus[bus], fields[i].where,
++				     fields[i].size, &value);
++		check = shiba_cfg_check(regs, true, true);
++		if (ret || check)
++			return ret ?: check;
++		if (fields[i].where == pos + PCI_PM_CTRL) {
++			if (value == 0xffff)
++				return -ENODEV;
++			*sample = value;
++		} else if (value != fields[i].expected) {
++			return -EBUSY;
++		}
++	}
++	return 0;
++}
++
++/* Report stable samples even if PME_Status is set. Never clear it. */
++static int shiba_pci_pmcsr(struct shiba_phy_io *regs)
++{
++	struct shiba_pci_probe *pci = regs->pci;
++	unsigned int pass, i;
++	int ret;
++
++	for (pass = 0; pass < 2; pass++) {
++		for (i = 0; i < ARRAY_SIZE(pci->bus); i++) {
++			ret = shiba_pci_pm_sample(regs, i, &pci->pmcsr[i][pass]);
++			if (ret)
++				return ret;
++			if (pass && pci->pmcsr[i][0] != pci->pmcsr[i][1])
++				return -EAGAIN;
++		}
++	}
++	return 0;
++}
++
+ /* Read the root port on the same link, without touching status halves
+  * next to the Device Control and Link Control registers.
+  */
+@@ -4307,13 +4367,16 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 	}
+ 	if (regs->pci) {
+ 		const u32 *root = regs->pci->root;
++		const u32 (*pmcsr)[2] = regs->pci->pmcsr;
+ 
+-		pr_info("PCI read 00:00.0 id=%08x classrev=%08x type=%02x cap=%02x 70=%08x root=43 ep=59 writes=0 cmd=0\n",
++		pr_info("PCI read 00:00.0 id=%08x classrev=%08x type=%02x cap=%02x 70=%08x root=53 ep=69 writes=0 cmd=0\n",
+ 			root[1], root[2], root[3], root[4], root[5]);
+ 		pr_info("PCI root 74=%08x 78=%04x 7c=%08x 80=%04x 94=%08x 98=%04x\n",
+ 			root[6], root[7], root[8], root[9], root[10], root[11]);
+ 		pr_info("PCI class view=%08x lanes=7 passes=2 3e=%04x raw-after=%08x\n",
+ 			regs->pci->class_rev, regs->pci->bridge_control, regs->pci->raw_after);
++		pr_info("PCI PMCSR 44=%04x/%04x 4c=%04x/%04x width=16 passes=2 writes=0 cmd=0\n",
++			pmcsr[0][0], pmcsr[0][1], pmcsr[1][0], pmcsr[1][1]);
+ 	}
+ 	if (regs->selector_test)
+ 		pr_info("CFG0 selector 80=%08x 88=%08x passes=2 reads=7 writes=0 cmd=0\n",
+@@ -4451,6 +4514,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_cfg_rcb(regs, t);
+ 	if (!ret && regs->pci)
+ 		ret = shiba_pci_root(regs);
++	if (!ret && regs->pci)
++		ret = shiba_pci_pmcsr(regs);
+ 	if (!ret && regs->selector_test)
+ 		ret = shiba_cfg_pair(regs, t, t->selector);
+ 	/* Fully undo each layout before selecting the next fixed page. */

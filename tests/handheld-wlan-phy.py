@@ -3723,20 +3723,33 @@ for field in rcb_values.split()[2:]:
     invalid += (bad,)
 invalid += ([*rcb_report[:14], rcb_line, *rcb_report[14:]],
             [*rcb_report[:13], rcb_line, rcb_values, *rcb_report[15:]])
-pci_header = "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=43 ep=59 writes=0 cmd=0"
+pci_header = "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=53 ep=69 writes=0 cmd=0"
 pci_fields = "PCI root 74=04108001 78=2040 7c=00736813 80=0000 94=00000800 98=0400"
 pci_class = "PCI class view=06040001 lanes=7 passes=2 3e=0000 raw-after=00000001"
-pci_report = [*ctl_report[:14], pci_header, pci_fields, pci_class, *ctl_report[14:-2],
+pci_pm = "PCI PMCSR 44=0008/0008 4c=8103/8103 width=16 passes=2 writes=0 cmd=0"
+pci_report = [*ctl_report[:14], pci_header, pci_fields, pci_class, pci_pm, *ctl_report[14:-2],
               ctl_report[-2].replace(" pcie-ctl ", " pci-read "), perst]
 pci_zero = pci_report.copy()
 pci_zero[15] = "PCI root 74=00000000 78=0000 7c=00000000 80=0000 94=00000000 98=0000"
+pci_zero[17] = pci_pm.replace("0008", "0000").replace("8103", "0000")
 valid += (pci_report, pci_zero)
+for old, new in (("44=", "46="), ("4c=", "4e="), ("0008/", "0000/"), ("/8103", "/8003"),
+                 ("0008", "ffff"), ("8103", "ffff"), ("0008", "008"), ("8103", "08103"),
+                 ("8103", "0x03"), ("0008", "A008"), ("width=16", "width=32"),
+                 ("passes=2", "passes=1"), ("writes=0", "writes=1"), ("cmd=0", "cmd=1"),
+                 (pci_pm, "pci-pmcsr")):
+    bad = pci_report.copy()
+    bad[17] = pci_pm.replace(old, new)
+    assert bad != pci_report
+    invalid += (bad,)
+invalid += ([*pci_report[:17], *pci_report[18:]], [*pci_report[:17], pci_pm, *pci_report[17:]],
+            [*pci_report[:16], pci_pm, pci_class, *pci_report[18:]])
 for index, old, new in ((12, "3d=01", "3d=00"), (13, "bc=", "be="), (14, "00:00.0", "01:00.0"),
                         (14, "144d", "ffff"), (14, "144d", "144c"), (14, "a5a5144d", "a5a5144"),
                         (14, "a5a5", "a5a4"),
                         (14, "classrev=00000001", "classrev=06040001"), (14, "type=01", "type=00"),
-                        (14, "cap=40", "cap=70"), (14, "00420010", "00410010"), (14, "root=43", "root=25"),
-                        (14, "ep=59", "ep=58"), (14, "writes=0", "writes=1"), (14, "cmd=0", "cmd=1"),
+                        (14, "cap=40", "cap=70"), (14, "00420010", "00410010"), (14, "root=53", "root=43"),
+                        (14, "ep=69", "ep=59"), (14, "writes=0", "writes=1"), (14, "cmd=0", "cmd=1"),
                         (15, "80=0000", "80=0008"), (15, "74=", "78="), (-2, " pci-read ", " pcie-ctl "),
                         (16, "06040001", "00000001"), (16, "06040001", "06040002"),
                         (16, "lanes=7", "lanes=6"), (16, "passes=2", "passes=1"),

@@ -114,8 +114,9 @@ static const u32 cap_words[] = {
 #endif
 #elif defined(HOST_PCI_READ)
 #define ROOT_READS 43U
-#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS - 1) * 32)
-#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS - 1) * 2)
+#define PM_READS 20U
+#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS - 1) * 32)
+#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS - 1) * 2)
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -139,6 +140,7 @@ enum id_case {
     CTL_ERROR, CTL_COMMAND, CTL_POINTER, CTL_CHANGE, CTL_ONES, CTL_LANE,
 #ifdef HOST_PCI_READ
     ROOT_ERROR, ROOT_DRIFT, ROOT_COMMAND, ROOT_BAD, ROOT_VIEW,
+    PM_READ_ERROR, PM_FIELD, PM_DRIFT,
 #endif
 #endif
 #ifdef HOST_EXTCAPS
@@ -200,7 +202,8 @@ static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01
 #ifdef HOST_PCIE_CTL
 static unsigned ctl_reads;
 #ifdef HOST_PCI_READ
-static unsigned root_reads, pci_endpoint_reads;
+static unsigned root_reads, pci_endpoint_reads, pm_reads;
+static const unsigned pm_guard[] = {1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18, 20};
 static const unsigned root_bad_slot[] = {1, 1, 2, 3, 4, 5, 9, 1, 1};
 #endif
 static const unsigned ctl_pair[] = {4, 5, 7, 8, 10, 11};
@@ -475,6 +478,9 @@ static unsigned id_cases(void)
 #endif
 #ifdef HOST_PCI_READ
     case ID_RESOURCE: return 6;
+    case PM_READ_ERROR: return PM_READS;
+    case PM_FIELD: return ARRAY_SIZE(pm_guard) * 16;
+    case PM_DRIFT: return 32;
     case ROOT_ERROR: return ROOT_READS;
     case ROOT_VIEW: return ROOT_READS - 25;
     case ROOT_DRIFT: return 12;
@@ -923,7 +929,14 @@ static void id_result(int ret, bool uncertain)
         if (id_case == CTL_LANE) extra = 13 * ((position - 1) / 6) + ctl_lane[(position - 1) % 6] + 1;
 #ifdef HOST_PCI_READ
         unsigned dbi = 0;
-        if (id_case == ID_OK) dbi = ROOT_READS;
+        unsigned pm = 0;
+        if (id_case == ID_OK) pm = PM_READS;
+        if (id_case == PM_READ_ERROR) pm = position;
+        if (id_case == PM_FIELD) pm = pm_guard[(position - 1) / 16];
+        /* The final command read brackets even a changing PMCSR. */
+        if (id_case == PM_DRIFT) pm = position <= 16 ? 15 : 20;
+        assert(pm_reads == pm);
+        if (pm) dbi = ROOT_READS;
         if (id_case == ROOT_VIEW) dbi = 25 + position;
         if (id_case == ROOT_ERROR) dbi = position;
         if (id_case == ROOT_DRIFT) dbi = 12 + position;
@@ -986,7 +999,7 @@ static void id_result(int ret, bool uncertain)
         expected += rcb_writes;
 #endif
 #ifdef HOST_PCI_READ
-        expected += root_reads;
+        expected += root_reads + pm_reads;
 #endif
 #endif
 #ifdef HOST_EXTCAPS
