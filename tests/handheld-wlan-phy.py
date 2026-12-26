@@ -55,6 +55,7 @@ assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-layout", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-decode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-stage", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-toggle", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-mem", 0200,' in source
@@ -3022,6 +3023,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3501,6 +3505,22 @@ for index, old, new in ((8, "fe03", "fe02"), (12, "reads=88", "reads=80"),
     invalid += (bad,)
 invalid += ([*layout_report[:12], layout, layout_report[12], *layout_report[14:]],
             [*layout_report[:13], *layout_report[14:]])
+decoded = "CFG0 decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1"
+decode_report = [*layout_report[:12], assigned.replace("reads=80", "reads=120"), layout, decoded,
+                 *layout_report[14:-2], layout_report[-2].replace(" layout ", " decode "), perst]
+valid += (decode_report,)
+for index, old, new in ((8, "fe03", "fe02"), (12, "reads=120", "reads=88"),
+                        (13, "enable=0/1/0", "enable=0/1/1"), (13, "cmd=0/0", "cmd=0/2"),
+                        (14, "ep=0/2/2/2/0", "ep=0/2/6/2/0"), (14, "2/2/2/0", "2/2/2/2"),
+                        (14, "0/0/2/0/0", "0/2/2/0/0"), (14, "0/0/2/0/0", "0/0/2/2/2"),
+                        (14, "width=16", "width=32"), (14, "writes=4", "writes=3"),
+                        (14, "restored=1", "restored=0"), (-2, " decode ", " layout ")):
+    bad = decode_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != decode_report
+    invalid += (bad,)
+invalid += ([*decode_report[:13], decoded, layout, *decode_report[15:]],
+            [*decode_report[:14], *decode_report[15:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3762,7 +3782,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
-                    "assign": [assign_report], "layout": [layout_report],
+                    "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:

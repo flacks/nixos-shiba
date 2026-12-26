@@ -239,7 +239,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("route_set", "route"), ("id_set", "id"), ("header_set", "header"),
                           ("inventory_set", "inventory"), ("caps_set", "caps"), ("bars_set", "bars"), ("windows_set", "windows"),
                           ("atu_stage_set", "atu-stage"), ("atu_toggle_set", "atu-toggle"),
-                          ("bridge_mem_set", "bridge-mem"), ("assign_set", "assign"), ("layout_set", "layout")):
+                          ("bridge_mem_set", "bridge-mem"), ("assign_set", "assign"), ("layout_set", "layout"), ("decode_set", "decode")):
         required = {"release": wlan_release_test, "mode": wlan_release_test,
                     "linkdown": wlan_release_test, "pending": wlan_release_test, "qch": wlan_release_test,
                     "mnak": wlan_release_test, "root-port": wlan_release_test,
@@ -248,7 +248,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                     "route": wlan_release_test, "id": wlan_release_test, "header": wlan_release_test,
                     "inventory": wlan_release_test, "caps": wlan_release_test, "bars": wlan_release_test, "windows": wlan_release_test,
                     "atu-stage": wlan_release_test, "atu-toggle": wlan_release_test,
-                    "bridge-mem": wlan_release_test, "assign": wlan_release_test, "layout": wlan_release_test,
+                    "bridge-mem": wlan_release_test, "assign": wlan_release_test, "layout": wlan_release_test, "decode": wlan_release_test,
                     "retain": wlan_retain_test}.get(trigger, wlan_phy_test)
         symbol = f"shiba_wlan_{name}"
         if ((symbol in symbols) != required or

@@ -34,8 +34,18 @@ static const u32 cap_words[] = {
 /* Add 27 full window checks, four address undos, DBI override
  * samples around three pairs, the enable poll and two disable reads.
  */
-#define LOCAL_READS (4097U + 27 * 51 + 4 * 15 + 6 + 1 + 2)
-#define LOCAL_GUARDS (262U + 27 * 2 + 4 + 1)
+#define LAYOUT_READS (4097U + 27 * 51 + 4 * 15 + 6 + 1 + 2)
+#define LAYOUT_GUARDS (262U + 27 * 2 + 4 + 1)
+#ifdef HOST_DECODE
+/* Four sets of eight endpoint reads plus an initial check for each
+ * set. Two more route checks guard the local command restore.
+ */
+#define LOCAL_READS (LAYOUT_READS + 38 * 51 + 1)
+#define LOCAL_GUARDS (LAYOUT_GUARDS + 38 * 2 + 1)
+#else
+#define LOCAL_READS LAYOUT_READS
+#define LOCAL_GUARDS LAYOUT_GUARDS
+#endif
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -60,6 +70,9 @@ enum id_case {
 #endif
 #ifdef HOST_LAYOUT
     LAYOUT_DROP, LAYOUT_FOREIGN, LAYOUT_STUCK, LAYOUT_OTHER, LAYOUT_ENDPOINT,
+#endif
+#ifdef HOST_DECODE
+    DECODE_DROP, DECODE_STUCK, DECODE_FOREIGN, DECODE_STALE,
 #endif
     ID_END
 };
@@ -101,6 +114,10 @@ static unsigned id_cases(void)
     case ASSIGN_DROP: return 6;
     case ASSIGN_READ: case ASSIGN_DRIFT: return ASSIGN_READS;
 #ifdef HOST_LAYOUT
+#ifdef HOST_DECODE
+    case DECODE_DROP: return 4;
+    case DECODE_STUCK: case DECODE_FOREIGN: case DECODE_STALE: return 2;
+#endif
     case LAYOUT_DROP: return 10;
     case LAYOUT_FOREIGN: return 4;
     case LAYOUT_STUCK: return 2;
@@ -201,7 +218,11 @@ static u32 id_read(void *p)
     if (p == apb + 0x54 || p == apb + 0x74) word = 1;
     else if (p == apb + 0x2e8) word = 0;
     else if (p == apb + 0x2c8) word = 0x11;
+#ifdef HOST_DECODE
+    else if (p == bridge_page + 1) word = decode_bridge_read();
+#else
     else if (p == bridge_page + 1) word = 0x100000;
+#endif
     else if (p == bridge_page + 3) word = 0x10000;
     else if (p == bridge_page + 6) word = id_bus;
     else if (p == bridge_page + 15) word = 0x1ff;
@@ -278,6 +299,9 @@ static void id_result(int ret, bool uncertain)
     bar_result();
 #elif defined(HOST_ASSIGN)
 #ifdef HOST_LAYOUT
+#ifdef HOST_DECODE
+    if (decode_result(uncertain)) return;
+#endif
     layout_result(uncertain);
     if (id_case >= LAYOUT_FOREIGN) return;
 #endif

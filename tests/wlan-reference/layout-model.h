@@ -8,6 +8,10 @@ static const u32 live_window[] = {
     0, 0x80000000, 0x60000000, 0, 0x605fffff, 0x60000000, 0
 };
 
+#ifdef HOST_DECODE
+#include "decode-model.h"
+#endif
+
 static bool layout_read(void *p, u32 *word)
 {
     if (p == bridge_page + 0x8bc / 4) {
@@ -33,11 +37,19 @@ static void check_layout(void)
     if (region[0][1]) {
         assert(layout_steps == 5 && assign_writes == 3 && bridge_mem == 0x60506000);
         assert(!memcmp(region[0], live_window, sizeof(live_window)));
-        assert(assign_checks == 5 && !region[1][1]);
-        assert(++reads_while_enabled <= 8);
+        assert(!region[1][1]);
+        reads_while_enabled++;
+#ifdef HOST_DECODE
+        if (id_case == ID_OK) {
+            assert(assign_checks >= 5 && assign_checks <= 9);
+            assert(command_writes == assign_checks - 5);
+        }
+#else
+        assert(assign_checks == 5 && reads_while_enabled <= 8);
+#endif
     } else if (id_case == ID_OK) {
         assert(!bridge_mem && (layout_steps == 0 || layout_steps == 10));
-        assert(assign_checks <= 4 || (assign_checks >= 6 && reads_while_enabled == 8));
+        assert(assign_checks <= 4 || reads_while_enabled == ASSIGN_READS - 80);
     }
 }
 
@@ -56,6 +68,10 @@ static bool layout_write(void *p, u32 value)
     }
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
     assert(id_writes == 6 && !id_undos && assign_writes == 3);
+#ifdef HOST_DECODE
+    if (command_writes && i != 1)
+        assert(bridge_cmd == 0x100000 && cmdstat == 0x100000);
+#endif
     assert(layout_steps < 11 && (i == 1 || !region[0][1]));
     if (id_case == ID_OK) assert(layout_steps < ARRAY_SIZE(order) && i == order[layout_steps]);
     layout_steps++;
@@ -106,7 +122,7 @@ static void layout_result(bool uncertain)
     if (id_case == LAYOUT_DROP) assert(layout_steps >= position && (position != 5 || cancels));
     if (id_case == ID_OK) {
         assert(id_reads == LOCAL_READS && id_guards == LOCAL_GUARDS);
-        assert(layout_steps == 10 && reads_while_enabled == 8 && cancels == 1);
+        assert(layout_steps == 10 && reads_while_enabled == ASSIGN_READS - 80 && cancels == 1);
     }
     assert(!bridge_mem);
     for (unsigned i = 0; i < 7; i++)

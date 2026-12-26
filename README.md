@@ -77,8 +77,11 @@ verified all three addresses and restored the original values.
 The [combined test](docs/wlan-pcie.md#pixel-8-combined-layout-result)
 then read all three BARs with the bridge window and outbound translation
 configured together. Memory decoding and bus mastering stayed off.
-The next step is to verify the memory decode controls. PCI enumeration,
-interrupts and Wi-Fi networking still need testing.
+The [memory decoding test](docs/wlan-pcie.md#pixel-8-memory-decoding-result)
+enabled decoding on the Wi-Fi chip and bridge, then restored both
+commands. Bus mastering stayed off. Next, check which chip registers
+BAR0 exposes before the first memory read. PCI enumeration, interrupts
+and Wi-Fi networking still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

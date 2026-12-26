@@ -19,7 +19,7 @@ typedef uint32_t u32;
 struct shiba_phy_io {
     void *bridge, *outbound, *elbi, *clkreq, *cfg;
     u32 retained;
-    bool layout_test;
+    bool layout_test, decode_test, decode_pending, bridge_decode;
 };
 
 static u32 bridge[0x8c0/4], elbi[0x58/4], atu[0x41c/4], saved[ARRAY_SIZE(atu)];
@@ -139,6 +139,13 @@ static int shiba_assign_check(struct shiba_phy_io *r, const struct shiba_train_t
                               unsigned count, bool *idle, struct shiba_route *layout)
 {
     (void)r; (void)t; (void)count; (void)idle; (void)layout;
+    assert(0);
+}
+
+static int shiba_decode_cycle(struct shiba_phy_io *r, const struct shiba_train_trace *t,
+                              struct shiba_route *layout)
+{
+    (void)r; (void)t; (void)layout;
     assert(0);
 }
 

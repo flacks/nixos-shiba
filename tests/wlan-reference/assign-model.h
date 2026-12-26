@@ -9,7 +9,11 @@ static u32 cmdstat = 0x00100000;
 static unsigned assign_reads, assign_writes, assign_checks, next_word;
 static bool can_write, injected;
 #ifdef HOST_LAYOUT
+#ifdef HOST_DECODE
+#define ASSIGN_READS 120
+#else
 #define ASSIGN_READS 88
+#endif
 static void check_layout(void);
 #else
 #define ASSIGN_READS 80
@@ -45,6 +49,13 @@ static u32 assign_read(unsigned i)
     can_write = i == 1;
     assign_reads++;
     u32 word = i == 0 ? 0x444414e4 : i == 1 ? cmdstat : device_bars[i - 4];
+#ifdef HOST_DECODE
+    if (id_case == DECODE_STALE && position == 1 && assign_reads == 64) {
+        assert(i == 1 && word == 0x100002);
+        injected = true;
+        return 0x100000;
+    }
+#endif
     if (id_case == ASSIGN_READ && assign_reads == position)
         return ~0U;
     if (id_case == ASSIGN_DRIFT && assign_reads == position)

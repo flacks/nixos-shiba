@@ -1,0 +1,344 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index dda053a6721a950eb5de6b5e4a1d84ec666da69d..b2a1990585d03318ecdf9ba865b572875bb0d853 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -123,8 +123,8 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  and samples D-state and LTSSM across reset, setup and cleanup.
+ 	  It does not enable link training.
+ 	  The train, route, window, ID, header, inventory, capability,
+-	  BAR, assignment and layout tests request LTSSM once after
+-	  checking bridge and outbound controls. Assert reset and
++	  BAR, assignment, layout and decode tests request LTSSM once
++	  after checking bridge and outbound controls. Assert reset and
+ 	  verify a stop before restoring controller setup.
+ 	  The route action also checks local link speed, width and
+ 	  disabled region zero twice after a 100 ms wait. The ID action
+@@ -141,14 +141,17 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The window test compares bridge memory fields and outbound
+ 	  regions 1 and 2 under reset, after release and in L0. It leaves
+ 	  translation disabled without mapping endpoint space.
+-	  BAR sizing, assignment and layout write the endpoint. All
+-	  require the observed capability chain and leave decoding and
+-	  bus mastering disabled. Sizing tests each word individually.
++	  All endpoint writes require the observed capability chain.
++	  Leave I/O and bus mastering disabled. Only the decode action
++	  enables memory decoding. Sizing tests each word individually.
+ 	  Assignment writes only the three low words for the measured
+ 	  six MiB layout and verifies restoration in reverse order.
+ 	  The layout test also programs the Type 1 memory range and
+ 	  region 1 while the BARs are assigned. Verify all three together
+ 	  using CFG0, then disable region 1 before address rollback.
++	  The decode action also sets only the memory command bit on
++	  the endpoint and then the bridge. Verify both and clear them
++	  in reverse before disabling translation and undoing addresses.
+ 	  Never touch the expansion ROM or map endpoint memory.
+ 	  A separate action samples the local
+ 	  root port capabilities and timing twice under reset with
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index a9ae7babc79b819f44cd2791870f7bb2dbee0e16..5026c6f352801f6bc7c192f1132bb9a6a7426037 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -180,6 +180,7 @@ static const struct file_operations shiba_wlan_caps_fops;
+ static const struct file_operations shiba_wlan_bars_fops;
+ static const struct file_operations shiba_wlan_assign_fops;
+ static const struct file_operations shiba_wlan_layout_fops;
++static const struct file_operations shiba_wlan_decode_fops;
+ static const struct file_operations shiba_wlan_windows_fops;
+ #endif
+ #endif
+@@ -312,6 +313,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_assign_fops);
+ 		debugfs_create_file("shiba-wlan-layout", 0200, NULL, NULL,
+ 				    &shiba_wlan_layout_fops);
++		debugfs_create_file("shiba-wlan-decode", 0200, NULL, NULL,
++				    &shiba_wlan_decode_fops);
+ 		debugfs_create_file("shiba-wlan-windows", 0200, NULL, NULL,
+ 				    &shiba_wlan_windows_fops);
+ #endif
+@@ -619,6 +622,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_BARS,
+ 	SHIBA_WLAN_ASSIGN,
+ 	SHIBA_WLAN_LAYOUT,
++	SHIBA_WLAN_DECODE,
+ 	SHIBA_WLAN_WINDOWS,
+ 	SHIBA_WLAN_CAL_EQ,
+ 	SHIBA_WLAN_EQ_CYCLE,
+@@ -651,7 +655,8 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_ID || action == SHIBA_WLAN_HEADER ||
+ 	       action == SHIBA_WLAN_INVENTORY || action == SHIBA_WLAN_CAPS ||
+ 	       action == SHIBA_WLAN_BARS || action == SHIBA_WLAN_ASSIGN ||
+-	       action == SHIBA_WLAN_LAYOUT || action == SHIBA_WLAN_WINDOWS;
++	       action == SHIBA_WLAN_LAYOUT || action == SHIBA_WLAN_DECODE ||
++	       action == SHIBA_WLAN_WINDOWS;
+ }
+ 
+ /* Measured with a bit-0-only RMW on Shiba. Never write bits 7:6. */
+@@ -715,6 +720,9 @@ struct shiba_phy_io {
+ 	bool bars_test;
+ 	bool assign_test;
+ 	bool layout_test;
++	bool decode_test;
++	bool decode_pending;
++	bool bridge_decode;
+ 	bool windows_test;
+ 	bool train_stopped;
+ 	u32 stopped_state;
+@@ -777,6 +785,7 @@ struct shiba_route {
+ 	u32 atu[7];
+ 	u32 mem[4];
+ 	u32 windows[2][7];
++	bool endpoint_decode;
+ };
+ 
+ struct shiba_train_trace {
+@@ -2154,7 +2163,14 @@ static int shiba_release_check(struct shiba_phy_io *regs, bool high)
+ 
+ static bool shiba_bridge_matches(struct shiba_phy_io *regs, u32 buses, u32 cfg, u32 mem)
+ {
+-	return readl(regs->bridge + PCI_COMMAND) == 0x00100000 &&
++	u32 command = 0x00100000;
++
++	if (regs->bridge_decode) {
++		if (!regs->decode_pending || cfg != BIT(31) || mem != BIT(31))
++			return false;
++		command |= PCI_COMMAND_MEMORY;
++	}
++	return readl(regs->bridge + PCI_COMMAND) == command &&
+ 	       readl(regs->bridge + PCI_CACHE_LINE_SIZE) == 0x00010000 &&
+ 	       readl(regs->bridge + PCI_PRIMARY_BUS) == buses &&
+ 	       readl(regs->bridge + PCI_INTERRUPT_LINE) == 0x1ff &&
+@@ -2320,8 +2336,8 @@ static int shiba_assign_check(struct shiba_phy_io *regs, const struct shiba_trai
+ 			      unsigned int count, bool *idle, struct shiba_route *layout);
+ 
+ /* Under PERST require training and both peer regions off. The layout
+- * action instead requires L0, CFG0 routed, both commands clear at the
+- * corresponding configuration checks and DBI override disabled.
++ * and decode actions require L0, CFG0 routed, the expected commands
++ * at the corresponding checks and DBI override disabled.
+  */
+ static int shiba_atu_guard(struct shiba_phy_io *regs, u32 control)
+ {
+@@ -2436,6 +2452,9 @@ static const struct shiba_route shiba_route_idle = {
+ 	.windows = { { [4] = 0xfff }, { [4] = 0xfff } },
+ };
+ 
++static int shiba_decode_cycle(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
++			      struct shiba_route *layout);
++
+ /* Program addresses only with region 1 disabled. Compare the full
+  * low/upper pairs, both peers and the bridge after each step.
+  */
+@@ -2473,6 +2492,8 @@ static int shiba_atu_program(struct shiba_phy_io *regs, bool toggle,
+ 		if (!ret && t)
+ 			ret = shiba_assign_check(regs, t, ARRAY_SIZE(t->masks) / 2, NULL,
+ 						 &expected);
++		if (!ret && regs->decode_test)
++			ret = shiba_decode_cycle(regs, t, &expected);
+ 		restore = shiba_atu_disable(regs, &expected);
+ 		if (restore) {
+ 			ret = ret ?: restore;
+@@ -2482,6 +2503,8 @@ static int shiba_atu_program(struct shiba_phy_io *regs, bool toggle,
+ 				return ret;
+ 			}
+ 		}
++		if (regs->decode_pending)
++			return ret;
+ 	}
+ 	while (count) {
+ 		u32 i = order[--count], idle = shiba_cfg_idle[i];
+@@ -2545,6 +2568,8 @@ static int shiba_bridge_window(struct shiba_phy_io *regs, const struct shiba_tra
+ 	ret = shiba_bridge_mem_pair(regs, target);
+ 	if (!ret && t)
+ 		ret = shiba_atu_program(regs, true, t);
++	if (regs->decode_pending)
++		return ret;
+ 
+ 	/* A failed read can hide a completed write. Recheck before each
+ 	 * undo, including when the first read suggested an idle window.
+@@ -2858,7 +2883,8 @@ static int shiba_cfg_bars(struct shiba_phy_io *regs, struct shiba_train_trace *t
+ static const u32 shiba_bar_targets[] = { 0x60400004, 0x60000004, 0x6050000c };
+ 
+ /* The first count pairs should be assigned. Only during undo may the
+- * last low word already be idle, e.g. if its write never landed.
++ * last low word already be idle if its write never landed. With a
++ * live layout all BARs must match and idle refers to the command.
+  * Revalidate the route even after a failed transaction. Read command
+  * last so no BAR write follows a change to decoding or bus mastering.
+  */
+@@ -2881,15 +2907,111 @@ static int shiba_assign_check(struct shiba_phy_io *regs, const struct shiba_trai
+ 		ret = shiba_cfg_readback(regs, PCI_BASE_ADDRESS_0 + i * sizeof(u32), &word, layout);
+ 		if (ret)
+ 			return ret;
+-		if (idle && i + 2 == 2 * count && word == saved)
++		if (!layout && idle && i + 2 == 2 * count && word == saved)
+ 			*idle = true;
+ 		else if (word != want)
+ 			return -EAGAIN;
+ 	}
+ 	ret = shiba_cfg_readback(regs, PCI_COMMAND, &word, layout);
+-	if (ret || word != t->header[1])
+-		return ret ?: -EBUSY;
+-	return 0;
++	if (ret)
++		return ret;
++	if (layout && layout->endpoint_decode) {
++		if (idle && word == t->header[1]) {
++			*idle = true;
++			return 0;
++		}
++		return word == (t->header[1] | PCI_COMMAND_MEMORY) ? 0 : -EBUSY;
++	}
++	return word == t->header[1] ? 0 : -EBUSY;
++}
++
++/* Resolve a possibly dropped bridge write before checking the whole
++ * route. Never write back status or change any other command bit.
++ */
++static int shiba_decode_close_bridge(struct shiba_phy_io *regs, struct shiba_route *layout,
++				     bool *idle)
++{
++	void __iomem *addr = regs->bridge + PCI_COMMAND;
++	u32 command;
++	int ret = shiba_release_active(regs, true);
++
++	if (ret)
++		return ret;
++	command = readl(addr);
++	if (command != 0x00100000 && command != (0x00100000 | PCI_COMMAND_MEMORY))
++		return -EBUSY;
++	regs->bridge_decode = command & PCI_COMMAND_MEMORY;
++	ret = shiba_atu_check(regs, layout);
++	if (ret)
++		return ret;
++	*idle = !regs->bridge_decode;
++	if (!*idle)
++		writew(0, addr);
++	regs->bridge_decode = false;
++	return shiba_atu_check(regs, layout);
++}
++
++/* Enable the endpoint first. Close the bridge before touching the
++ * endpoint command again. Keep region 0 as the only CPU mapping.
++ */
++static int shiba_decode_cycle(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
++			      struct shiba_route *layout)
++{
++	unsigned int count = ARRAY_SIZE(shiba_bar_targets);
++	void __iomem *addr = regs->cfg + PCI_COMMAND;
++	int ret, undo, attempt;
++	bool idle;
++
++	if (!t || !regs->layout_test || layout->windows[0][1] != BIT(31))
++		return -EINVAL;
++
++	/* The caller just verified the ID, BARs and clear commands. */
++	regs->decode_pending = true;
++	writew(PCI_COMMAND_MEMORY, addr);
++	layout->endpoint_decode = true;
++	ret = shiba_assign_check(regs, t, count, NULL, layout);
++	if (!ret) {
++		writew(PCI_COMMAND_MEMORY, regs->bridge + PCI_COMMAND);
++		regs->bridge_decode = true;
++		ret = shiba_assign_check(regs, t, count, NULL, layout);
++
++		for (attempt = 0; attempt < 2; attempt++) {
++			idle = false;
++			undo = shiba_decode_close_bridge(regs, layout, &idle);
++			if (idle)
++				ret = ret ?: -EAGAIN;
++			if (!undo)
++				break;
++			ret = ret ?: undo;
++		}
++		if (undo)
++			goto failed;
++	}
++
++	for (attempt = 0; attempt < 2; attempt++) {
++		idle = false;
++		layout->endpoint_decode = true;
++		undo = shiba_assign_check(regs, t, count, &idle, layout);
++		if (!undo) {
++			if (idle)
++				ret = ret ?: -EAGAIN;
++			else
++				writew(0, addr);
++			layout->endpoint_decode = false;
++			undo = shiba_assign_check(regs, t, count, NULL, layout);
++		}
++		if (!undo) {
++			regs->decode_pending = false;
++			return ret;
++		}
++		ret = ret ?: undo;
++	}
++
++failed:
++	/* Still cancel translation. Leave the memory addresses alone. */
++	regs->bridge_decode = false;
++	pr_err("CFG0 decode restore unconfirmed error=%d\n", undo);
++	return ret;
+ }
+ 
+ static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_trace *t)
+@@ -2911,6 +3033,8 @@ static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_
+ 	}
+ 	if (!ret && regs->layout_test)
+ 		ret = shiba_bridge_window(regs, t);
++	if (regs->decode_pending)
++		return ret;
+ 
+ 	/* Include the last attempted write. A retry can restore the state
+ 	 * but must never turn a fault into a successful report.
+@@ -2972,9 +3096,11 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 	if (regs->assign_test)
+ 		pr_info("CFG0 assigned=%08x/%08x/%08x upper=0 reads=%u writes=6 restored=6\n",
+ 			shiba_bar_targets[0], shiba_bar_targets[1], shiba_bar_targets[2],
+-			regs->layout_test ? 88 : 80);
++			regs->decode_test ? 120 : regs->layout_test ? 88 : 80);
+ 	if (regs->layout_test)
+ 		pr_info("CFG0 layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 restored=1\n");
++	if (regs->decode_test)
++		pr_info("CFG0 decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1\n");
+ }
+ 
+ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace *t)
+@@ -3958,7 +4084,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 				return -ENODEV;
+ 			regs.release_test = true;
+ 			regs.bars_test = request == SHIBA_WLAN_BARS;
+-			regs.layout_test = request == SHIBA_WLAN_LAYOUT;
++			regs.decode_test = request == SHIBA_WLAN_DECODE;
++			regs.layout_test = request == SHIBA_WLAN_LAYOUT || regs.decode_test;
+ 			regs.assign_test = request == SHIBA_WLAN_ASSIGN || regs.layout_test;
+ 			regs.caps_test = request == SHIBA_WLAN_CAPS || regs.bars_test ||
+ 					 regs.assign_test;
+@@ -4314,6 +4441,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_BARS:
+ 	case SHIBA_WLAN_ASSIGN:
+ 	case SHIBA_WLAN_LAYOUT:
++	case SHIBA_WLAN_DECODE:
+ 	case SHIBA_WLAN_WINDOWS:
+ 		return action;
+ #endif
+@@ -4402,6 +4530,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_BARS ? "bars " :
+ 			action == SHIBA_WLAN_ASSIGN ? "assign " :
+ 			action == SHIBA_WLAN_LAYOUT ? "layout " :
++			action == SHIBA_WLAN_DECODE ? "decode " :
+ 			action == SHIBA_WLAN_WINDOWS ? "windows " :
+ 			action == SHIBA_WLAN_QCH ? "qch " :
+ 			action == SHIBA_WLAN_PENDING ? "pending " :
+@@ -4931,6 +5060,12 @@ static int shiba_wlan_layout_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_layout_fops, NULL, shiba_wlan_layout_set, "%llu\n");
+ 
++static int shiba_wlan_decode_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_DECODE, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_decode_fops, NULL, shiba_wlan_decode_set, "%llu\n");
++
+ static int shiba_wlan_windows_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_WINDOWS, value);

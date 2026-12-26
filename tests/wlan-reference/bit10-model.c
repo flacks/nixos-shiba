@@ -11,7 +11,9 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_TRAIN
-#ifdef HOST_LAYOUT
+#ifdef HOST_DECODE
+#define TEST_ACTION SHIBA_WLAN_DECODE
+#elif defined(HOST_LAYOUT)
 #define TEST_ACTION SHIBA_WLAN_LAYOUT
 #elif defined(HOST_ASSIGN)
 #define TEST_ACTION SHIBA_WLAN_ASSIGN
@@ -413,6 +415,11 @@ static void write_bit10(u32 v, void *p)
 #define usleep_range c800_delay
 #define readl read_bit10
 #define writel write_bit10
+#ifdef HOST_DECODE
+#define writew decode_write
+#else
+#define writew(v, p) do { (void)(v); (void)(p); assert(0); } while (0)
+#endif
 #include "driver.h"
 
 #ifdef HOST_RELEASE
@@ -429,7 +436,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
 #ifdef HOST_TRAIN
     assert(regs->train_test && regs->state_test && regs->mnak_test);
     assert(regs->bars_test == (TEST_ACTION == SHIBA_WLAN_BARS));
-    assert(regs->layout_test == (TEST_ACTION == SHIBA_WLAN_LAYOUT));
+    assert(regs->decode_test == (TEST_ACTION == SHIBA_WLAN_DECODE));
+    assert(regs->layout_test == (TEST_ACTION == SHIBA_WLAN_LAYOUT || regs->decode_test));
     assert(regs->assign_test == (TEST_ACTION == SHIBA_WLAN_ASSIGN || regs->layout_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->bars_test || regs->assign_test));
     assert(regs->inventory_test == (TEST_ACTION == SHIBA_WLAN_INVENTORY || regs->caps_test));
@@ -567,6 +575,7 @@ static void run(void)
     assert(shiba_wlan_trigger(SHIBA_WLAN_BARS, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_ASSIGN, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_LAYOUT, 1) == -EALREADY);
+    assert(shiba_wlan_trigger(SHIBA_WLAN_DECODE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_WINDOWS, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_ATU_STAGE, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_ATU_TOGGLE, 1) == -EALREADY);
@@ -802,7 +811,9 @@ int main(void)
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_TRAIN
     name = "training";
-#ifdef HOST_LAYOUT
+#ifdef HOST_DECODE
+    name = "memory decoding";
+#elif defined(HOST_LAYOUT)
     name = "live address layout";
 #elif defined(HOST_ASSIGN)
     name = "endpoint BAR assignment";

@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-four write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-five write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 52 controls
+and config checker take `--wlan-release-test`. All 53 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3059,9 +3059,10 @@ The [training test](#first-training-attempt),
 [inventory test](#type-0-inventory),
 [capability test](#conventional-capability-list),
 [BAR sizing test](#sizing-the-memory-bars),
-[BAR assignment test](#temporary-bar-assignment) and
-[combined layout test](#combined-address-layout) each enable the link
-state machine once per temporary boot. Only the last three tests write
+[BAR assignment test](#temporary-bar-assignment),
+[combined layout test](#combined-address-layout) and
+[memory decoding test](#memory-decoding) each enable the link
+state machine once per temporary boot. Only the last four tests write
 endpoint configuration words.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
@@ -4958,6 +4959,104 @@ Eight checks matched the isolated clocks and controller state.
 PMU `3ec8` changed from `000004c0` after isolation to `000000c0`
 in both reads after the regular USB boot.
 
+### Memory decoding
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+This action tests the two command registers while the
+[combined address layout](#combined-address-layout) is live. The CPU
+accesses the root port through DBI and the endpoint through CFG0.
+It leaves the 6 MiB memory aperture unmapped.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-decode'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect decode < tools/shiba-wlan-pcie.sh
+```
+
+The [PCI core][enable-memory] sets `PCI_COMMAND_MEMORY` for claimed
+memory resources with a 16-bit command write. The stock
+[root port][zuma-command-dbi] and [endpoint][zuma-command-cfg0]
+paths pass the requested width to the [DesignWare helper][dw-command-size].
+Use `writew()` at offset `04` to leave the adjacent status halfword
+untouched. Check the full command/status word on readback. Accept
+only `00100000` or `00100002`, according to the step.
+
+1. Check that both commands are clear with region 1 enabled.
+2. Enable memory decoding on the endpoint, then on the bridge.
+3. Clear it on the bridge, then on the endpoint. At each of the
+   four transitions, verify the endpoint ID, six BAR words and
+   command/status. Check the bridge and translation windows throughout.
+4. With both commands clear, disable region 1 and undo the layout.
+   Return to the regular USB image to clear PMU bit 10.
+
+A dropped write fails the test. The driver retries a failed command
+restore once. If it cannot confirm both commands are clear, it still
+attempts to disable translation and assert reset, leaving the memory
+addresses in place. It never enables I/O or bus mastering.
+
+[zuma-command-dbi]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1628
+[zuma-command-cfg0]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#1872
+[dw-command-size]: https://git.4ray.co/jean/linux-shiba/src/commit/6fc5fcd8ec1bdba3123b8a662410cf70bffc40f0/drivers/pci/controller/dwc/pcie-designware.c#L371
+
+### Pixel 8 memory decoding result
+
+The Pixel reached Gen1 ×1. Region 0 kept the configuration route to
+`01:00.0` while region 1 covered the 6 MiB window. The two command
+registers followed the expected sequence through four 16-bit writes.
+
+| Checkpoint | Endpoint command | Bridge command |
+| --- | --- | --- |
+| Initial | `0` | `0` |
+| Endpoint enabled | `2` | `0` |
+| Both enabled | `2` | `2` |
+| Bridge cleared | `2` | `0` |
+| Both cleared | `0` | `0` |
+
+```text
+CFG0 assigned=60400004/60000004/6050000c upper=0 reads=120 writes=6 restored=6
+CFG0 layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 restored=1
+CFG0 decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1
+```
+
+The layout line gives the restored commands. The decode line includes
+the intermediate values. Status stayed at `0010` and bus mastering
+stayed off. Four extra passes of eight reads increased the assignment
+count from 88 to 120, in addition to 32 preflight reads. The driver
+restored the original memory windows and BARs. This run issued no
+reads or writes through the memory aperture.
+
+UART matched all 35 records. PERST was high for 9 of 182 pin samples.
+The controller parked at `05` through six restore pairs. Eight checks
+matched the isolated clocks and controller state. PMU `3ec8` read
+`000004c0` after isolation and `000000c0` twice on the regular USB boot.
+
+### BAR0 and the ChipCommon ID
+
+The Android 16 shusky [BCM4398 driver][dhd-attach] checks the PCI
+vendor ID, [writes a 32-bit selector][dhd-write-window] at
+[configuration offset `80`][dhd-window] and reads SPROM control at
+`88`. It aborts if the latter returns `ffffffff`. The
+[enumeration helper][dhd-enum] returns the [default backplane
+address][dhd-default] of `18000000`. This is an address inside the
+chip. The host address assigned to BAR0 here is `60400000`.
+
+The [PCI attach path][dhd-cc] reads the selector, selects the
+enumeration base again and reads the [ChipCommon ID at offset
+zero][dhd-id]. With the driver's [ID and revision masks][dhd-masks],
+the Android report of `4398` revision 3 predicts `34398` in the low
+20 bits. The PCI configuration ID `444414e4` is a separate value.
+The NixOS decode run did not measure either vendor register or the
+ChipCommon ID.
+
+[dhd-attach]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/dhd_pcie.c#2721
+[dhd-write-window]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/dhd_pcie.c#3787
+[dhd-window]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/pcicfg.h#490
+[dhd-enum]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/siutils.c#153
+[dhd-default]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/hndsoc.h#43
+[dhd-cc]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/siutils.c#801
+[dhd-id]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/sbchipc.h#179
+[dhd-masks]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/sbchipc.h#365
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -5003,12 +5102,15 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Use the [combined layout](#pixel-8-combined-layout-result) to
-   test memory decoding. Check the command registers separately
-   from the first aperture read. The [PCI core][enable-memory]
-   sets `PCI_COMMAND_MEMORY` for claimed memory resources and writes
-   the command as a 16-bit word. Keep I/O and bus mastering off and
-   confirm both commands are clear again before address rollback.
+2. Read the [BAR0 selector and SPROM control](#bar0-and-the-chipcommon-id)
+   through CFG0 twice after reset release. Check stability with both
+   commands clear before changing the selector or mapping BAR0.
+   Linux brcmfmac
+   reads the [ChipCommon ID][brcmf-chip-id] at offset zero from its
+   [default enumeration base][brcmf-enum]. Its [PCIe read helper][brcmf-window]
+   writes the page address to [configuration offset `80`][brcmf-window-reg]
+   before reading within that 4 KiB page. Keep I/O and bus mastering
+   off and clear both commands before address rollback.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.
@@ -5023,6 +5125,10 @@ to a future host driver.
    Check chip initialization and firmware protocol support before
    binding a driver. Keep device firmware and calibration data private.
 
+[brcmf-chip-id]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c#L965
+[brcmf-enum]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/include/soc.h#L9
+[brcmf-window]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c#L1844
+[brcmf-window-reg]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c#L122
 [bridge-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/81a46bdfbe2d2e745efc619742cbf39c4e3dc618/drivers/pci/setup-bus.c#L834
 [zuma-pre-detect]: https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-common.h#77
 [dw-pre-detect]: https://git.4ray.co/jean/linux-shiba/src/commit/6c8a777ea2d57383e0d18ba0b08d3ac9308cc76d/drivers/pci/controller/dwc/pcie-designware.h#L385
