@@ -109,6 +109,9 @@ static const u32 cap_words[] = {
 #define LOCAL_READS LAYOUT_READS
 #define LOCAL_GUARDS LAYOUT_GUARDS
 #endif
+#elif defined(HOST_PCI_READ)
+#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + 25 - 1) * 32)
+#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + 25 - 1) * 2)
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -127,6 +130,9 @@ enum id_case {
 #endif
 #ifdef HOST_PCIE_CTL
     CTL_ERROR, CTL_COMMAND, CTL_POINTER, CTL_CHANGE, CTL_ONES, CTL_LANE,
+#ifdef HOST_PCI_READ
+    ROOT_ERROR, ROOT_DRIFT, ROOT_COMMAND, ROOT_BAD,
+#endif
 #endif
 #ifdef HOST_EXTCAPS
     EXT_ERROR, EXT_COMMAND, EXT_ID, EXT_FIRST, EXT_BAD, EXT_LONG, EXT_DRIFT, EXT_POINTER,
@@ -186,6 +192,10 @@ static u32 id_bus, id_fields[] = {0, 0, 0, 0, 0xfff, 0, 0};
 static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01000000, 0};
 #ifdef HOST_PCIE_CTL
 static unsigned ctl_reads;
+#ifdef HOST_PCI_READ
+static unsigned root_reads, pci_endpoint_reads;
+static const unsigned root_bad_slot[] = {1, 1, 2, 3, 4, 5, 9};
+#endif
 static const unsigned ctl_pair[] = {4, 5, 7, 8, 10, 11};
 static const unsigned ctl_lane[] = {1, 2, 3, 6, 9, 12};
 
@@ -395,7 +405,15 @@ static unsigned id_cases(void)
     case CHIP_CHECK: return CHIP_CHECKS;
     case CHIP_BAD: return 4;
 #endif
+#ifdef HOST_PCI_READ
+    case ID_RESOURCE: return 6;
+    case ROOT_ERROR: return 25;
+    case ROOT_DRIFT: return 12;
+    case ROOT_COMMAND: return 9;
+    case ROOT_BAD: return ARRAY_SIZE(root_bad_slot);
+#else
     case ID_RESOURCE: return 5;
+#endif
     case ID_WRONG_ATU: return 6;
     case ID_READ: return LOCAL_READS;
     case ID_PMU: return LOCAL_GUARDS;
@@ -813,6 +831,17 @@ static void id_result(int ret, bool uncertain)
         if (id_case == CTL_CHANGE) extra = 14 + ctl_pair[position - 1];
         if (id_case == CTL_ONES) extra = 6 + (position - 1) * 3;
         if (id_case == CTL_LANE) extra = 13 * ((position - 1) / 6) + ctl_lane[(position - 1) % 6] + 1;
+#ifdef HOST_PCI_READ
+        unsigned dbi = 0;
+        if (id_case == ID_OK) dbi = 25;
+        if (id_case == ROOT_ERROR) dbi = position;
+        if (id_case == ROOT_DRIFT) dbi = 12 + position;
+        if (id_case == ROOT_COMMAND) dbi = 12 * ((position - 1) / 3) + 1;
+        if (id_case == ROOT_BAD) dbi = 1 + root_bad_slot[position - 1];
+        if (dbi) extra = BAR_CHECKS;
+        assert(dbi == root_reads);
+        assert(pci_endpoint_reads == id_transactions + ctl_reads);
+#endif
         if (extra) expected = CFG_READS;
         assert(ctl_reads == extra);
 #endif
@@ -862,6 +891,9 @@ static void id_result(int ret, bool uncertain)
         assert(id_transactions == expected);
 #ifdef HOST_PCIE_CTL
         expected += ctl_reads;
+#ifdef HOST_PCI_READ
+        expected += root_reads;
+#endif
 #endif
 #ifdef HOST_EXTCAPS
         expected += ext_reads;

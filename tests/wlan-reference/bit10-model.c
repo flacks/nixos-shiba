@@ -45,6 +45,8 @@
 #define TEST_ACTION SHIBA_WLAN_EXTCFG
 #elif defined(HOST_EXTCAPS)
 #define TEST_ACTION SHIBA_WLAN_EXTCAPS
+#elif defined(HOST_PCI_READ)
+#define TEST_ACTION SHIBA_WLAN_PCI_READ
 #elif defined(HOST_PCIE_CTL)
 #define TEST_ACTION SHIBA_WLAN_PCIE_CTL
 #elif defined(HOST_SELECTOR)
@@ -454,6 +456,9 @@ static void write_bit10(u32 v, void *p)
 #else
 #define writew(v, p) do { (void)(v); (void)(p); assert(0); } while (0)
 #endif
+#ifdef HOST_RELEASE
+#include "pci-read-model.h"
+#endif
 #include "driver.h"
 
 #ifdef HOST_RELEASE
@@ -490,7 +495,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->rom_test == (TEST_ACTION == SHIBA_WLAN_ROM || regs->rom_size_test));
     assert(regs->extcfg_test == (TEST_ACTION == SHIBA_WLAN_EXTCFG));
     assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS));
-    assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL));
+    assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ));
+    assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL || regs->pci));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->rom_test || regs->extcfg_test ||
                                regs->extcaps_test || regs->pcie_ctl_test || regs->selector_test ||
@@ -615,6 +621,9 @@ static void run(void)
     }
 #endif
     int ret = shiba_wlan_trigger(TEST_ACTION, 1);
+#ifdef HOST_RELEASE
+    assert(!pci_locked && !pci_allocation);
+#endif
     assert(shiba_wlan_trigger(SHIBA_WLAN_ROOT_PORT, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_PORT_CAL, 1) == -EALREADY);
     assert(shiba_wlan_trigger(SHIBA_WLAN_BRIDGE, 1) == -EALREADY);
@@ -787,9 +796,41 @@ static void run(void)
     }
 }
 
+#ifdef HOST_PCI_READ
+/* No rejected operation may reach pci_sample(), even without the PCI wrappers. */
+static void check_pci_bounds(void)
+{
+    struct shiba_pci_probe probe = {0};
+    struct shiba_phy_io regs = { .pci = &probe, .bridge = bridge_page, .cfg = cfg_word };
+    static const int bad[][2] = {
+        {-1, 1}, {-4, 4}, {0, -1}, {0, 0}, {0, 3}, {0, 8}, {1, 2}, {2, 4},
+        {0xfd, 4}, {0xff, 2}, {0x100, 1}, {0x100, 4}, {0x7fffffff, 4},
+    };
+    for (unsigned i = 0; i < 2; i++) {
+        struct pci_bus *bus = &probe.bus[i];
+        u32 value;
+        *bus = (struct pci_bus){ .number = i, .sysdata = &regs, .ops = &shiba_pci_ops };
+        for (unsigned j = 0; j < ARRAY_SIZE(bad); j++)
+            assert(bus->ops->read(bus, 0, bad[j][0], bad[j][1], &value) == PCIBIOS_BAD_REGISTER_NUMBER);
+        for (unsigned fn = 1; fn <= 255; fn++) {
+            assert(pci_bus_read_config_dword(bus, fn, 0, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+            assert(value == ~0U);
+        }
+        assert(bus->ops->write(bus, 0, 4, 2, 0) == PCIBIOS_SET_FAILED);
+        struct pci_bus other = *bus;
+        assert(pci_bus_read_config_dword(&other, 0, 0, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        bus->number = 2;
+        assert(pci_bus_read_config_dword(bus, 0, 0, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+    }
+}
+#endif
+
 int main(void)
 {
     unsigned count = 0;
+#ifdef HOST_PCI_READ
+    check_pci_bounds();
+#endif
 #ifdef HOST_TRAIN
     train_mapping = true;
 #ifdef HOST_ID
@@ -908,6 +949,8 @@ int main(void)
     name = "extended configuration header";
 #elif defined(HOST_EXTCAPS)
     name = "extended capability list";
+#elif defined(HOST_PCI_READ)
+    name = "PCI bus reads";
 #elif defined(HOST_PCIE_CTL)
     name = "PCIe control and access width";
 #elif defined(HOST_SELECTOR)

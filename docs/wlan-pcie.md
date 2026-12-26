@@ -3042,9 +3042,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty-one write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 68 controls
+and config checker take `--wlan-release-test`. All 69 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3065,6 +3065,7 @@ The [training test](#first-training-attempt),
 [extended configuration test](#first-extended-configuration-word),
 [extended list test](#extended-capability-list),
 [PCIe control test](#pcie-controls-and-access-widths),
+[PCI bus read test](#private-pci-bus-reads),
 [BAR0 selector test](#reading-the-bar0-selector),
 [ROM sizing test](#sizing-the-expansion-rom),
 [ChipCommon page test](#selecting-the-chipcommon-page),
@@ -6182,6 +6183,78 @@ pairs and all eight isolation checks passed. PMU `3ec8` read
 `000004c0` after isolation and `000000c0` twice after the regular
 NixOS USB reboot.
 
+### Private PCI bus reads
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+The `pci-read` action repeats the [endpoint control test](#pcie-controls-and-access-widths)
+through Linux's [PCI configuration read functions][pci-op-read] and
+checks the root port on the same live link.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pci-read'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect pci-read < tools/shiba-wlan-pcie.sh
+```
+
+The driver allocates two private `struct pci_bus` objects before
+powering the link. Their [PCI operations][pci-ops] map only the
+root port at `00:00.0` through DBI and the Wi-Fi endpoint at
+`01:00.0` through the fixed CFG0 window. The reader accepts aligned
+accesses of 1, 2 or 4 bytes within the first 256 bytes. The
+generic PCI reader performs the access. The driver
+checks the link and route outside the PCI configuration lock
+after each successful read.
+
+The write callback always returns `PCIBIOS_SET_FAILED`. Link setup
+still programs temporary bus numbers and the outbound route, then
+restores both. The driver never registers the buses, scans devices,
+enables decoding or bus mastering, or reads BAR memory.
+
+* Repeat all 59 endpoint reads, including the reset inventory,
+  capability list and two passes over PCIe controls.
+* Read 12 fields twice on the root port, then check command/status
+  a third time. Require the Type 1 header, class zero, revision 1,
+  capability pointer `40` and PCIe v2 root port header at `70`.
+  Reject invalid vendor IDs, all-ones fields and changes between
+  passes. Read the three controls as words to exclude adjacent
+  status bits.
+
+The host model runs the kernel's PCI read functions against
+simulated registers. It checks both bus identities, all 255
+other device/function numbers on each bus, malformed offsets
+and sizes, and refused writes. The driver passed 3,293 simulated
+boots including allocation failure and errors at each root read.
+
+### Pixel 8 PCI bus read result
+
+The private buses completed 25 root port reads and 59 endpoint
+reads. Both passes agreed. The BCM4398 at `01:00.0` returned the
+same header, capability list and controls as the direct CFG0 test.
+The root port at `00:00.0` returned `144d:a5a5`, a Type 1 header
+and class zero. Both command registers stayed clear.
+
+```text
+PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=25 ep=59 writes=0 cmd=0
+PCI root 74=00008021 78=2110 7c=00736813 80=0000 94=00010c1f 98=0000
+```
+
+| Setting | Root port | BCM4398 |
+| --- | --- | --- |
+| Maximum payload supported | 256 bytes | 512 bytes |
+| Configured payload | 128 bytes | 128 bytes |
+| Maximum read request | 512 bytes | 512 bytes |
+| Extended tags | Enabled | Unsupported |
+| Read completion boundary | 64 bytes | 64 bytes |
+| Advertised link | Gen3 ×1 | Gen3 ×1 |
+| L1 and Latency Tolerance Reporting (LTR) | Both supported and disabled | Both supported and disabled |
+
+The link reached Gen1 ×1 L0 in two polls. All 36 records matched
+UART. PERST was high in 10 of 182 samples. The route and bus numbers
+returned to idle, the stop state stayed at `05` through six restore
+pairs and all eight isolation checks passed. PMU `3ec8` read
+`000004c0` after isolation and `000000c0` twice after the regular
+NixOS USB reboot.
+
 ### Boundary before enumeration
 
 The [scan][scan-device] starts with the vendor and device IDs.
@@ -6202,14 +6275,16 @@ caches the capability offset. It leaves BAR sizes alone at that step.
 
 For the measured device, [extended tag setup][scan-tags] exits
 because `b0` bit 5 is clear. Linux [compares payload settings][scan-payload]
-with the upstream port. Its payload setting is still unknown.
+with the upstream port. Both sides select 128 bytes, so the initial
+comparison would return without changing the payload size.
 [Relaxed ordering][scan-ordering] is enabled on the endpoint and
 Linux can clear it if the root port has the corresponding quirk.
 This kernel has `CONFIG_PCIEASPM=y`. With `d0` bit 11 set and `d4`
-bit 10 clear, enabling LTR depends on native control and an
-[upstream LTR path][scan-ltr-path]. The [earlier root port
-snapshot](#pixel-8-root-port-result) saw `098` clear before link
-training. It did not establish root port LTR support.
+bit 10 clear, enabling LTR depends on an [upstream LTR path][scan-ltr-path].
+The [root port](#pixel-8-pci-bus-read-result) supports LTR (`94` bit 11)
+with reporting disabled (`98` bit 10). Linux defaults to [native
+control][native-ltr] on a new host bridge. With that default the PCI
+core can enable LTR on the root port and then on the endpoint.
 
 [Type 0 setup][type0-setup] [reads the interrupt pin][read-irq] at
 `3d` and, for a nonzero pin, the line at `3c`. The paired reads above
@@ -6236,12 +6311,15 @@ bits already match.
 The root port also needs its own checks. Its [Type 1 header](#pixel-8-bridge-result)
 has class zero and command zero. The generic DesignWare setup
 [programs the class][rc-class] and [enables I/O, memory decoding
-and bus mastering][rc-command]. Even a [Type 1 scan][scan-type1]
-can size the two local BARs and the bridge ROM. For the measured
+and bus mastering][rc-command]. Linux selects the [Type 1 scan][scan-type1]
+by header type, so class zero alone will not prevent sizing the
+two local BARs and the bridge ROM. For the measured
 window fields Linux would probe the [I/O range][scan-io-range] at
 `1c` and [upper prefetchable base][scan-pref-high] at `28` with
-temporary writes. These operations are separate from the endpoint
-configuration reads.
+temporary writes. Later, [bridge error forwarding][scan-serr]
+can set [SERR forwarding][serr-field] in Bridge Control at `3e`
+if bit 1 is clear. The private bus test did not read that field.
+Account for that 16-bit write separately from the window probes.
 
 Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
@@ -6251,6 +6329,11 @@ writes and device registration. The temporary actions leave those
 steps to a future host driver.
 
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
+[pci-ops]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/linux/pci.h#L880
+[pci-op-read]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L35
+[native-ltr]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L675
+[scan-serr]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2416
+[serr-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L168
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
 [scan-configure]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2452
 [scan-l1ss]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L70
@@ -6315,12 +6398,12 @@ steps to a future host driver.
    covers all 66 advertised interfaces and the [extended list](#pixel-8-extended-list-result)
    ends at `300`. The [ROM mask](#pixel-8-rom-sizing-result) read zero.
    The [endpoint control test](#pixel-8-pcie-control-result) verified
-   byte, word and dword reads. Next, exercise the host configuration
-   read path for the root port and `01:00.0`. Compare root Device
-   Control at `78` and Device Capabilities 2 at `94` with the
-   endpoint. Reject other device numbers and misaligned accesses
-   before touching hardware. Account for [PCI core and root port
-   writes](#boundary-before-enumeration) before registration.
+   byte, word and dword reads. The [PCI bus read test](#pixel-8-pci-bus-read-result)
+   matched those results and checked the root port. Next, model
+   the [Type 1 probes](#boundary-before-enumeration) against the
+   measured header. Trace the writes to the root BARs, ROM and
+   bridge windows and check restoration before registering a host
+   bridge. Account for the class correction and LTR writes separately.
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.

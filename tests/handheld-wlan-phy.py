@@ -57,6 +57,7 @@ assert 'debugfs_create_file("shiba-wlan-rom-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
@@ -3044,6 +3045,10 @@ with tempfile.TemporaryDirectory() as tmp:
     call = "sample = shiba_timing_cycle(regs, trace);"
     assert driver.count(call) == 1
     driver = driver.replace(call, "sample = measure_timing(regs, trace);")
+    # The kernel write refusal deliberately ignores all PCI callback arguments.
+    refusal = "return PCIBIOS_SET_FAILED;"
+    assert driver.count(refusal) == 1
+    driver = driver.replace(refusal, "(void)bus; (void)devfn; (void)where; (void)size; (void)value; " + refusal)
     # Exercise every old action in both builds. This mock rejects all
     # masks except bit 0, even when the retention option is compiled in.
     for flags in ([], ["-DCONFIG_SHIBA_WLAN_RETAIN_TEST"]):
@@ -3071,6 +3076,17 @@ with tempfile.TemporaryDirectory() as tmp:
     trigger = source[source.index("static int shiba_wlan_trigger"):source.index("static int shiba_wlan_perst_set(")]
     for name, text in (("fixture", fixture), ("driver", driver), ("cases", cases), ("trigger", trigger)):
         (Path(tmp) / f"{name}.h").write_text(text)
+    # Use this kernel's bus read wrappers and generic reader. Only replace
+    # the MMIO loads and the spinlock with checked model operations.
+    access = (kernel / "drivers/pci/access.c").read_text()
+    wrappers = access[access.index("#define PCI_byte_BAD"):access.index("#ifdef CONFIG_PCI_LOCKLESS_CONFIG")]
+    wrappers += access[access.index("#define PCI_OP_READ"):access.index("#define PCI_OP_WRITE")]
+    wrappers += access[access.index("PCI_OP_READ(byte,"):access.index("PCI_OP_WRITE(byte,")]
+    generic = access[access.index("int pci_generic_config_read("):access.index("EXPORT_SYMBOL_GPL(pci_generic_config_read);")]
+    for name, width in (("readb", 1), ("readw", 2), ("readl", 4)):
+        assert generic.count(name + "(addr)") == 1
+        generic = generic.replace(name + "(addr)", f"pci_sample(bus, addr, {width})")
+    (Path(tmp) / "pci-access.h").write_text(wrappers + generic)
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
     steps = ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN",
              "-DHOST_PENDING", "-DHOST_QCH", "-DHOST_MNAK", "-DHOST_LINK_STATE"]
@@ -3112,6 +3128,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-I", tmp, bit10, "-o", exe], check=True)
@@ -3673,6 +3692,31 @@ for field in ctl_values.split()[2:]:
 invalid += ([*ctl_report[:12], *ctl_report[13:]], [*ctl_report[:13], *ctl_report[14:]],
             [*ctl_report[:12], ctl_values, ctl_width, *ctl_report[14:]],
             [*ctl_report[:13], ctl_values, *ctl_report[13:]])
+pci_header = "PCI read 00:00.0 id=1234abcd classrev=00000001 type=01 cap=40 70=00420010 root=25 ep=59 writes=0 cmd=0"
+pci_fields = "PCI root 74=04108001 78=2040 7c=00736813 80=0000 94=00000800 98=0400"
+pci_report = [*ctl_report[:14], pci_header, pci_fields, *ctl_report[14:-2],
+              ctl_report[-2].replace(" pcie-ctl ", " pci-read "), perst]
+pci_zero = pci_report.copy()
+pci_zero[15] = "PCI root 74=00000000 78=0000 7c=00000000 80=0000 94=00000000 98=0000"
+valid += (pci_report, pci_zero)
+for index, old, new in ((12, "3d=01", "3d=00"), (13, "bc=", "be="), (14, "00:00.0", "01:00.0"),
+                        (14, "abcd", "ffff"), (14, "abcd", "0000"), (14, "1234abcd", "123abcd"),
+                        (14, "classrev=00000001", "classrev=06040001"), (14, "type=01", "type=00"),
+                        (14, "cap=40", "cap=70"), (14, "00420010", "00410010"), (14, "root=25", "root=24"),
+                        (14, "ep=59", "ep=58"), (14, "writes=0", "writes=1"), (14, "cmd=0", "cmd=1"),
+                        (15, "80=0000", "80=0008"), (15, "74=", "78="), (-2, " pci-read ", " pcie-ctl ")):
+    bad = pci_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != pci_report
+    invalid += (bad,)
+for field in pci_fields.split()[2:]:
+    for value in ("f" * (len(field) - 3), field[4:], "0" + field[3:]):
+        bad = pci_report.copy()
+        bad[15] = bad[15].replace(field, field[:3] + value)
+        invalid += (bad,)
+invalid += ([*pci_report[:14], *pci_report[15:]], [*pci_report[:15], *pci_report[16:]],
+            [*pci_report[:14], pci_fields, pci_header, *pci_report[16:]],
+            [*pci_report[:15], pci_fields, *pci_report[15:]])
 extcfg_word = "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0"
 extcfg_report = [*bar_report[:12], extcfg_word, *bar_report[13:-2],
                  bar_report[-2].replace(" bars ", " extcfg "), perst]
@@ -4286,6 +4330,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "rom-size": rom_sizes,
                     "extcfg": [extcfg_report, extcfg_zero],
                     "pcie-ctl": [ctl_report, ctl_zero],
+                    "pci-read": [pci_report, pci_zero],
                     "extcaps": [ext_short, ext_list, ext_long],
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,

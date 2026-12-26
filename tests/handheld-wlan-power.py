@@ -385,6 +385,8 @@ static int run(int at, int kind, int persistent)
                 assert(!strcmp(report, "Powered extcaps CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_PCIE_CTL)
                 assert(!strcmp(report, "Powered pcie-ctl CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
+            else if (powered_action == SHIBA_WLAN_PCI_READ)
+                assert(!strcmp(report, "Powered pci-read CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_SELECTOR)
                 assert(!strcmp(report, "Powered selector CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_PAGE)
@@ -566,6 +568,12 @@ int main(void)
         run(0, 0, 0);
     scenario = RETAINED;
     printf("WLAN pcie-ctl power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
+           exercise_mux());
+    powered_action = SHIBA_WLAN_PCI_READ;
+    for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
+        run(0, 0, 0);
+    scenario = RETAINED;
+    printf("WLAN pci-read power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
            exercise_mux());
     powered_action = SHIBA_WLAN_SELECTOR;
     for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)

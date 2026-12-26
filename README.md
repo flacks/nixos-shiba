@@ -114,8 +114,11 @@ The [PCIe control test](docs/wlan-pcie.md#pixel-8-pcie-control-result)
 verified byte, 16-bit and 32-bit configuration reads at the Wi-Fi
 endpoint. It reported a 128-byte payload setting and a 64-byte read
 completion boundary matching the root port. L1 and latency reporting
-were supported and disabled. Linux PCI enumeration, interrupt delivery
-and Wi-Fi networking remain untested.
+were supported and disabled. The [PCI bus read test](docs/wlan-pcie.md#pixel-8-pci-bus-read-result)
+repeated all 59 endpoint reads through Linux PCI operations and
+checked the root port with 25 more reads. Both ends use 128-byte
+payloads. The root port still reports class zero. Linux PCI enumeration,
+interrupt delivery and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
