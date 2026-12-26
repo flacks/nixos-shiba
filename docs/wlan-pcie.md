@@ -10,6 +10,7 @@ confirmed the class and recorded the PCI revision. The
 [inventory](#pixel-8-inventory-result) found subsystem `14e4:4398`.
 The [capability list](#pixel-8-endpoint-capability-result) advertises power
 management, MSI, a vendor-specific block and a PCI Express endpoint.
+The [interrupt pin](#pixel-8-rom-and-interrupt-result) reads as INTA.
 
 ## Channel 1 on the inherited device tree
 
@@ -3039,9 +3040,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-five write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-six write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 63 controls
+and config checker take `--wlan-release-test`. All 64 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3058,6 +3059,7 @@ The [training test](#first-training-attempt),
 [ID test](#one-endpoint-id-read), [header test](#endpoint-header-check),
 [inventory test](#type-0-inventory),
 [capability test](#conventional-capability-list),
+[ROM and interrupt header test](#expansion-rom-and-interrupt-header),
 [BAR0 selector test](#reading-the-bar0-selector),
 [ChipCommon page test](#selecting-the-chipcommon-page),
 [BAR sizing test](#sizing-the-memory-bars),
@@ -5876,19 +5878,87 @@ PERST was high in 23 of 182 samples on the first run and 22 of 182
 on the second. PMU `3ec8` read `000004c0` after isolation and
 `000000c0` twice after each regular USB reboot.
 
+### Expansion ROM and interrupt header
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+The `rom` action reads two standard PCI Type 0 configuration words.
+This expansion ROM register is separate from the NCI enumeration
+tables reached through BAR0.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-rom'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect rom < tools/shiba-wlan-pcie.sh
+```
+
+1. Read the reset inventory and [four capability headers](#pixel-8-endpoint-capability-result)
+   twice. Check each capability before following its next pointer.
+2. Read `04 30 3c 04 30 3c 04` through CFG0 at `01:00.0`. Require
+   command/status `00100000` at each checkpoint and matching pairs.
+   Reject a route change, an all-ones response, any of the low 11
+   ROM bits set (including enable), or an interrupt pin above 4.
+3. Restore region 0 and the bus numbers, assert PERST, stop the link
+   and verify isolation. Restart into the regular USB image to check
+   that PMU bit 10 clears.
+
+The host model exercises 1,684 simulated boots, including each of
+the 11 low bits, invalid pins, command drift and failed reads.
+
+### Pixel 8 ROM and interrupt result
+
+The Pixel reached Gen1 ×1 in two polls. All 32 configuration reads
+matched the previous inventory and capability checks. The next
+seven reads gave two identical pairs with command/status `00100000`
+before, between and after the pairs.
+
+```text
+CFG0 rom 30=00000000 3c=00000100 passes=2 reads=7 writes=0 cmd=0
+```
+
+The ROM base and enable bit read zero. This leaves both ROM presence
+and size unknown. The low byte of `3c` gives interrupt line zero.
+The next byte gives pin 1 ([INTA][intx-pin]). Neither byte establishes
+an IRQ mapping or proves [interrupt delivery](#channel-1-interrupt-routing).
+The endpoint received no configuration writes or BAR accesses.
+
+UART matched all 33 records. PERST was high for 8 of 182 samples.
+The controller parked at `05` through six restore pairs. All eight
+checks of isolated clocks and controller state matched. PMU `3ec8`
+read `000004c0` after isolation and `000000c0` twice on the regular
+USB boot.
+
+[intx-pin]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/linux/pci.h#L161
+
 ### Boundary before enumeration
 
-On this kernel, [Type 0 setup][type0-setup] calls
-[`pci_read_bases()`][read-bases] for all six BARs and the expansion
-ROM. [Sizing][size-bars] writes a mask, reads back the result and
-restores the original value. Even with `preserve_config` set,
+The [scan][scan-device] starts with the vendor and device IDs.
+Linux can [probe extended configuration space][extended-config]
+at `100` before it reaches the Type 0 switch. The [CFG0 route](#one-endpoint-id-read)
+already spans `60ffe000` through `60ffefff`, including `60ffe100`.
+The temporary actions request at most 256 bytes from
+`pci_remap_cfgspace()`. The final conventional capability header
+is at `ac` on this endpoint.
+
+[Type 0 setup][type0-setup] [reads the interrupt pin][read-irq] at
+`3d` and, for a nonzero pin, the line at `3c`. The paired reads above
+cover both fields in a single dword. Linux uses byte accesses here.
+It then calls [`pci_read_bases()`][read-bases] for all six BARs and
+the expansion ROM. [Sizing][size-bars] saves the original word, writes a mask,
+reads the response and restores the original word. The [BAR test](#sizing-the-memory-bars)
+covered the six standard words at `10` through `24`. Linux also
+writes `fffff800` to `30` with the ROM enable bit clear.
+
+Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
 and then assigns any that remain unclaimed. Running that scan
-would extend the test to the expansion ROM, PCI resource allocation
+would extend the test to ROM sizing, PCI resource allocation
 and device registration. The temporary actions leave those steps
 to a future host driver.
 
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
+[scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
+[extended-config]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1833
+[read-irq]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1602
 [type0-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2107
 [read-bases]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L325
 [size-bars]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L166
@@ -5922,15 +5992,16 @@ to a future host driver.
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
 2. Prepare for a Linux PCI scan. The [interface inventory](#pixel-8-erom1-interface-result)
-   now covers all 66 advertised interfaces. First check the endpoint's
-   expansion ROM base register at configuration offset `30` twice
-   with decoding disabled. Do not size the ROM or enable it in this
-   check. Compare the configuration accesses that Linux would issue
-   during enumeration with those covered by the temporary tests.
+   covers all 66 advertised interfaces. After the [ROM and interrupt
+   check](#pixel-8-rom-and-interrupt-result), test the first extended
+   configuration dword at `100` with decoding disabled. Extend the
+   mapping for this action alone and keep the same CFG0 route.
+   Compare repeated reads without following a device-supplied pointer.
+   Review the ROM sizing write and restoration separately before
+   [enumeration](#boundary-before-enumeration).
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
-   Review [BAR sizing and enumeration](#boundary-before-enumeration)
-   separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
+   Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.
    The reset-first shutdown above covers an unconfigured endpoint.
    The stock [power-off path][zuma-link-off] calls a

@@ -52,6 +52,7 @@ assert 'debugfs_create_file("shiba-wlan-id", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-rom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
@@ -3076,6 +3077,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_ROM", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3567,6 +3571,26 @@ sized = "CFG0 masks=ffff8004/ffffffff/ffe00004/000000ff/ff00000c/ffffffff reads=
 bar_report = [*caps[:6], caps[6].replace("reads=30", "reads=32"), caps[7], *measured, sized,
               *caps[11:-2], caps[-2].replace(" caps ", " bars "), perst]
 bar_reports = [bar_report]
+rom_word = "CFG0 rom 30=12345800 3c=005a04fe passes=2 reads=7 writes=0 cmd=0"
+rom_report = [*bar_report[:12], rom_word, *bar_report[13:-2],
+              bar_report[-2].replace(" bars ", " rom "), perst]
+rom_zero = rom_report.copy()
+rom_zero[12] = rom_word.replace("12345800", "00000000").replace("005a04fe", "00000000")
+valid += (rom_report, rom_zero)
+for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
+                        (12, "30=", "34="), (12, "3c=", "30="),
+                        (12, "12345800", "ffffffff"), (12, "005a04fe", "ffffffff"),
+                        (12, "12345800", "1234580"), (12, "005a04fe", "0005a04fe"),
+                        (12, "12345800", "12345801"), (12, "12345800", "12345c00"),
+                        (12, "005a04fe", "005a05fe"), (12, "005a04fe", "005a10fe"),
+                        (12, "passes=2", "passes=1"), (12, "reads=7", "reads=6"),
+                        (12, "writes=0", "writes=1"), (12, "cmd=0", "cmd=2"),
+                        (-2, " rom ", " caps ")):
+    bad = rom_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != rom_report
+    invalid += (bad,)
+invalid += ([*rom_report[:12], rom_word, *rom_report[12:]],)
 selector_word = "CFG0 selector 80=18000000 88=005aa500 passes=2 reads=7 writes=0 cmd=0"
 selector_report = [*bar_report[:12], selector_word, *bar_report[13:-2],
                    bar_report[-2].replace(" bars ", " selector "), perst]
@@ -4123,6 +4147,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
+                    "rom": [rom_report, rom_zero],
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
                     "coreinfo": core_reports, "erom1": [table], "erom2": [interfaces, limit_report],

@@ -121,6 +121,9 @@ enum id_case {
 #endif
 #ifdef HOST_SELECTOR
     SELECTOR_ERROR, SELECTOR_DRIFT, SELECTOR_COMMAND, SELECTOR_POINTER,
+#ifdef HOST_ROM
+    ROM_BAD_LOW, ROM_BAD_PIN,
+#endif
 #endif
 #ifdef HOST_PAGE
     PAGE_RESET, PAGE_DROP, PAGE_READ, PAGE_DRIFT, PAGE_FOREIGN, PAGE_STUCK, PAGE_WRONG_ID,
@@ -172,6 +175,10 @@ static unsigned selector_reads;
 
 static u32 selector_read(unsigned i)
 {
+#ifdef HOST_ROM
+    static const unsigned offsets[] = {4, 0x30, 0x3c, 4, 0x30, 0x3c, 4};
+    static const u32 values[] = {0x00100000, 0x12345000, 0x005a04fe};
+#else
     static const unsigned offsets[] = {4, 0x80, 0x88, 4, 0x80, 0x88, 4};
 #ifdef HOST_PAGE
     static const u32 values[] = {0x00100000, 0x18001000, 0x00080080};
@@ -179,12 +186,17 @@ static u32 selector_read(unsigned i)
 #else
     static const u32 values[] = {0x00100000, 0x18000000, 0x005aa500};
 #endif
+#endif
     unsigned n = selector_reads++;
     assert(n < ARRAY_SIZE(offsets) && 4 * i == offsets[n]);
     assert(id_reads == 150 + 32 * (CFG_READS + n));
     assert(id_guards == 10 + 2 * (CFG_READS + n));
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
     if (id_case == SELECTOR_ERROR && position == n + 1) return ~0U;
+#ifdef HOST_ROM
+    if (id_case == ROM_BAD_LOW && n == 1) return values[1] | (1U << (position - 1));
+    if (id_case == ROM_BAD_PIN && n == 2) return position == 1 ? 0x500 : 0xff00;
+#endif
     if (id_case == SELECTOR_DRIFT && position + 3 == n) return values[n % 3] ^ 0x1000;
     if (id_case == SELECTOR_COMMAND && (position - 1) / 3 * 3 == n)
         return values[0] | (1U << ((position - 1) % 3));
@@ -293,6 +305,10 @@ static unsigned id_cases(void)
     case SELECTOR_ERROR: return 7;
     case SELECTOR_DRIFT: case SELECTOR_POINTER: return 2;
     case SELECTOR_COMMAND: return 9;
+#ifdef HOST_ROM
+    case ROM_BAD_LOW: return 11;
+    case ROM_BAD_PIN: return 2;
+#endif
 #ifdef HOST_PAGE
     case PAGE_RESET: case PAGE_DROP: return 2;
     case PAGE_READ: case PAGE_DRIFT: return 14;
@@ -603,6 +619,10 @@ static void id_result(int ret, bool uncertain)
         if (id_case == SELECTOR_POINTER) expected = 15;
         if (id_case == ID_OK) extra = 7;
         if (id_case == SELECTOR_ERROR) extra = position;
+#ifdef HOST_ROM
+        if (id_case == ROM_BAD_LOW) extra = 2;
+        if (id_case == ROM_BAD_PIN) extra = 3;
+#endif
         if (id_case == SELECTOR_DRIFT) extra = position + 4;
         if (id_case == SELECTOR_COMMAND) extra = (position - 1) / 3 * 3 + 1;
 #ifdef HOST_PAGE

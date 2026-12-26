@@ -1,0 +1,218 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 6fd3a5beb087d255965747b512bb9d8cbce25efe..9913be45b9a7e62d6c425561b327c9b2a173c59c 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -123,7 +123,7 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  and samples D-state and LTSSM across reset, setup and cleanup.
+ 	  It does not enable link training.
+ 	  The train, route, window, ID, header, inventory, capability,
+-	  selector, page, BAR, assignment, layout, decode, chip ID, EROM
++	  ROM, selector, page, BAR, assignment, layout, decode, chip ID, EROM
+ 	  pointer, router, router cores, core info, EROM1 and EROM2 tests
+ 	  request LTSSM once after checking bridge and outbound
+ 	  controls. Assert reset and verify a stop before restoring
+@@ -143,6 +143,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The window test compares bridge memory fields and outbound
+ 	  regions 1 and 2 under reset, after release and in L0. It leaves
+ 	  translation disabled without mapping endpoint space.
++	  The ROM test checks the measured capabilities, then reads the
++	  expansion ROM base and interrupt line words twice via CFG0.
++	  It leaves decoding off and never sizes or enables the ROM.
+ 	  The selector test checks the measured capabilities before
+ 	  reading BAR0 window and SPROM control twice via CFG0. It keeps
+ 	  decoding off and never writes endpoint configuration.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 16f717d44fc5b992204b3b5ce573506d6dc3a472..944fc7e423f859f6aff9eaf432095d1d5b5394e5 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -177,6 +177,7 @@ static const struct file_operations shiba_wlan_id_fops;
+ static const struct file_operations shiba_wlan_header_fops;
+ static const struct file_operations shiba_wlan_inventory_fops;
+ static const struct file_operations shiba_wlan_caps_fops;
++static const struct file_operations shiba_wlan_rom_fops;
+ static const struct file_operations shiba_wlan_selector_fops;
+ static const struct file_operations shiba_wlan_page_fops;
+ static const struct file_operations shiba_wlan_chipid_fops;
+@@ -317,6 +318,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_inventory_fops);
+ 		debugfs_create_file("shiba-wlan-caps", 0200, NULL, NULL,
+ 				    &shiba_wlan_caps_fops);
++		debugfs_create_file("shiba-wlan-rom", 0200, NULL, NULL,
++				    &shiba_wlan_rom_fops);
+ 		debugfs_create_file("shiba-wlan-selector", 0200, NULL, NULL,
+ 				    &shiba_wlan_selector_fops);
+ 		debugfs_create_file("shiba-wlan-page", 0200, NULL, NULL,
+@@ -649,6 +652,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_HEADER,
+ 	SHIBA_WLAN_INVENTORY,
+ 	SHIBA_WLAN_CAPS,
++	SHIBA_WLAN_ROM,
+ 	SHIBA_WLAN_SELECTOR,
+ 	SHIBA_WLAN_PAGE,
+ 	SHIBA_WLAN_CHIPID,
+@@ -694,6 +698,7 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_TRAIN || action == SHIBA_WLAN_ROUTE ||
+ 	       action == SHIBA_WLAN_ID || action == SHIBA_WLAN_HEADER ||
+ 	       action == SHIBA_WLAN_INVENTORY || action == SHIBA_WLAN_CAPS ||
++	       action == SHIBA_WLAN_ROM ||
+ 	       action == SHIBA_WLAN_SELECTOR || action == SHIBA_WLAN_PAGE ||
+ 	       action == SHIBA_WLAN_CHIPID || action == SHIBA_WLAN_EROM ||
+ 	       action == SHIBA_WLAN_OOBR ||
+@@ -778,6 +783,7 @@ struct shiba_phy_io {
+ 	bool header_test;
+ 	bool inventory_test;
+ 	bool caps_test;
++	bool rom_test;
+ 	bool selector_test;
+ 	bool page_test;
+ 	bool chipid_test;
+@@ -873,6 +879,7 @@ struct shiba_train_trace {
+ 	u32 header[12];
+ 	u32 caps[12];
+ 	u32 selector[2];
++	u32 rom[2];
+ 	u32 masks[6];
+ 	unsigned int nr_caps;
+ 	bool started;
+@@ -2822,7 +2829,7 @@ static int shiba_cfg_caps(struct shiba_phy_io *regs, struct shiba_train_trace *t
+ 		if (!id || id == 0xff)
+ 			return -ENODEV;
+ 		/* Never follow an unexpected pointer into the vendor registers. */
+-		if (regs->selector_test &&
++		if ((regs->selector_test || regs->rom_test) &&
+ 		    (i >= ARRAY_SIZE(shiba_known_caps) || word != shiba_known_caps[i]))
+ 			return -EBUSY;
+ 		if (pass && (i >= t->nr_caps || t->caps[i] != word))
+@@ -2909,18 +2916,24 @@ static bool shiba_cfg_known(const struct shiba_train_trace *t)
+ #define SHIBA_NCI_COUNT_MASK	0x1fU
+ #define SHIBA_SPROM_RESET	0x00080080
+ 
+-/* BCM4398 PCI_BAR0_WIN and PCI_SPROM_CONTROL. Read through CFG0 only,
+- * bracketing each pair with a check that decoding and DMA remain off.
++/*
++ * Bracket each read-only CFG0 pair with command checks. The ROM action
++ * reads two standard Type 0 header words. Only the selector and page
++ * actions use the BCM4398 window and SPROM registers.
+  */
+-static int shiba_cfg_selector(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
+-			      u32 *values)
++static int shiba_cfg_pair(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
++			  u32 *values)
+ {
+-	static const u32 offsets[] = { SHIBA_BAR0_WIN, 0x88 };
++	const u32 offsets[] = {
++		regs->rom_test ? PCI_ROM_ADDRESS : SHIBA_BAR0_WIN,
++		regs->rom_test ? PCI_INTERRUPT_LINE : 0x88,
++	};
+ 	unsigned int pass, i;
+ 	u32 word;
+ 	int ret;
+ 
+ 	static_assert(ARRAY_SIZE(offsets) == ARRAY_SIZE(t->selector));
++	static_assert(ARRAY_SIZE(offsets) == ARRAY_SIZE(t->rom));
+ 	if (!shiba_cfg_known(t))
+ 		return -EBUSY;
+ 	for (pass = 0; pass <= 2; pass++) {
+@@ -2935,6 +2948,12 @@ static int shiba_cfg_selector(struct shiba_phy_io *regs, const struct shiba_trai
+ 			ret = shiba_cfg_word(regs, offsets[i], &word);
+ 			if (ret)
+ 				return ret;
++			if (regs->rom_test) {
++				if (offsets[i] == PCI_ROM_ADDRESS && (word & ~PCI_ROM_ADDRESS_MASK))
++					return -EBUSY;
++				if (offsets[i] == PCI_INTERRUPT_LINE && ((word >> 8) & 0xff) > 4)
++					return -EINVAL;
++			}
+ 			if (pass && word != values[i])
+ 				return -EAGAIN;
+ 			values[i] = word;
+@@ -2959,7 +2978,7 @@ static int shiba_page_recheck(struct shiba_phy_io *regs, const struct shiba_trai
+ 		return ret;
+ 	if (word != t->header[0])
+ 		return -ENODEV;
+-	return shiba_cfg_selector(regs, t, values);
++	return shiba_cfg_pair(regs, t, values);
+ }
+ 
+ static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_trace *t);
+@@ -2991,7 +3010,7 @@ static int shiba_cfg_page(struct shiba_phy_io *regs, const struct shiba_train_tr
+ 	}
+ 	regs->bar0_page = page;
+ 	writel(page, addr);
+-	ret = shiba_cfg_selector(regs, t, values);
++	ret = shiba_cfg_pair(regs, t, values);
+ 	if (!ret && (values[0] != page || values[1] != t->selector[1]))
+ 		ret = -EIO;
+ 	if (!ret && regs->chipid_test) {
+@@ -3017,7 +3036,7 @@ static int shiba_cfg_page(struct shiba_phy_io *regs, const struct shiba_train_tr
+ 				break;
+ 		}
+ 		writel(t->selector[0], addr);
+-		undo = shiba_cfg_selector(regs, t, values);
++		undo = shiba_cfg_pair(regs, t, values);
+ 		if (!undo && !memcmp(values, t->selector, sizeof(values)))
+ 			return ret;
+ 		ret = ret ?: undo ?: -EIO;
+@@ -3600,6 +3619,9 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 		pr_info("CFG0 cap offset=%02x word=%08x\n", pos, t->caps[i]);
+ 		pos = shiba_cap_next(t->caps[i]);
+ 	}
++	if (regs->rom_test)
++		pr_info("CFG0 rom 30=%08x 3c=%08x passes=2 reads=7 writes=0 cmd=0\n",
++			t->rom[0], t->rom[1]);
+ 	if (regs->selector_test)
+ 		pr_info("CFG0 selector 80=%08x 88=%08x passes=2 reads=7 writes=0 cmd=0\n",
+ 			t->selector[0], t->selector[1]);
+@@ -3722,8 +3744,10 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		}
+ 	}
+ 	ret = shiba_cfg_read(regs, t);
++	if (!ret && regs->rom_test)
++		ret = shiba_cfg_pair(regs, t, t->rom);
+ 	if (!ret && regs->selector_test)
+-		ret = shiba_cfg_selector(regs, t, t->selector);
++		ret = shiba_cfg_pair(regs, t, t->selector);
+ 	/* Fully undo each layout before selecting the next fixed page. */
+ 	if (!ret && regs->page_test)
+ 		ret = shiba_cfg_page(regs, t, SHIBA_CHIPCOMMON);
+@@ -4701,8 +4725,9 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			regs.assign_test = request == SHIBA_WLAN_ASSIGN || regs.layout_test;
+ 			regs.page_test = request == SHIBA_WLAN_PAGE || regs.chipid_test;
+ 			regs.selector_test = request == SHIBA_WLAN_SELECTOR || regs.page_test;
+-			regs.caps_test = request == SHIBA_WLAN_CAPS || regs.bars_test ||
+-					 regs.assign_test || regs.selector_test;
++			regs.rom_test = request == SHIBA_WLAN_ROM;
++			regs.caps_test = request == SHIBA_WLAN_CAPS || regs.rom_test ||
++					 regs.bars_test || regs.assign_test || regs.selector_test;
+ 			regs.inventory_test = request == SHIBA_WLAN_INVENTORY || regs.caps_test;
+ 			regs.header_test = request == SHIBA_WLAN_HEADER || regs.inventory_test;
+ 			regs.windows_test = request == SHIBA_WLAN_WINDOWS;
+@@ -5076,6 +5101,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_HEADER:
+ 	case SHIBA_WLAN_INVENTORY:
+ 	case SHIBA_WLAN_CAPS:
++	case SHIBA_WLAN_ROM:
+ 	case SHIBA_WLAN_SELECTOR:
+ 	case SHIBA_WLAN_PAGE:
+ 	case SHIBA_WLAN_CHIPID:
+@@ -5175,6 +5201,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_HEADER ? "header " :
+ 			action == SHIBA_WLAN_INVENTORY ? "inventory " :
+ 			action == SHIBA_WLAN_CAPS ? "caps " :
++			action == SHIBA_WLAN_ROM ? "rom " :
+ 			action == SHIBA_WLAN_SELECTOR ? "selector " :
+ 			action == SHIBA_WLAN_PAGE ? "page " :
+ 			action == SHIBA_WLAN_CHIPID ? "chipid " :
+@@ -5700,6 +5727,12 @@ static int shiba_wlan_caps_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_caps_fops, NULL, shiba_wlan_caps_set, "%llu\n");
+ 
++static int shiba_wlan_rom_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_ROM, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_rom_fops, NULL, shiba_wlan_rom_set, "%llu\n");
++
+ static int shiba_wlan_selector_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_SELECTOR, value);

@@ -101,8 +101,11 @@ describe nine candidate register windows. The three D11 windows
 start at `0x18082000`, `0x18084000` and `0x18086000`. The
 [36 EROM1 interfaces](docs/wlan-pcie.md#pixel-8-erom1-interface-result)
 confirm all nine windows through matching bridge descriptors.
-That accounts for all **66 advertised interfaces**. PCI enumeration,
-interrupt delivery and Wi-Fi networking remain untested.
+That accounts for all **66 advertised interfaces**. Two
+[PCI header reads](docs/wlan-pcie.md#pixel-8-rom-and-interrupt-result)
+found the expansion ROM disabled at base zero and interrupt pin
+INTA with line zero. ROM sizing, Linux PCI enumeration, interrupt
+delivery and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
