@@ -53,6 +53,7 @@ assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rom", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-rom-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
@@ -108,6 +109,7 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(page, addr);",
                                "writel(t->selector[0], addr);",
                                "writel(~0U, addr);", "writel(saved, addr);",
+                               "writel(PCI_ROM_ADDRESS_MASK, addr);", "writel(t->rom[0], addr);",
                                "writel(shiba_bar_targets[count], addr);", "writel(t->header[4 + i], addr);",
                                "writel(BIT(31), ctrl);", "writel(0, ctrl);",
                                "writel(target, addr);",
@@ -3092,6 +3094,12 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_ROM", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_ROM", "-DHOST_ROM_SIZE", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_ROM", "-DHOST_ROM_SIZE", "-DHOST_ROM_ZERO", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_EXTCFG", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3609,6 +3617,30 @@ for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
     assert bad != rom_report
     invalid += (bad,)
 invalid += ([*rom_report[:12], rom_word, *rom_report[12:]],)
+measured_rom = "CFG0 rom 30=00000000 3c=00000100 passes=2 reads=7 writes=0 cmd=0"
+rom_mask = "CFG0 rom-size 30=00000000 mask=ffff8000 restored=00000000 reads=8 writes=2 cmd=0"
+sized_rom = [*rom_report[:12], measured_rom, rom_mask, *rom_report[13:-2],
+             rom_report[-2].replace(" rom ", " rom-size "), perst]
+sized_zero = sized_rom.copy()
+sized_zero[13] = rom_mask.replace("ffff8000", "00000000")
+rom_sizes = [sized_rom, sized_zero]
+for mask in ("fffff800", "fffff000", "fffc0000", "ffe00000", "80000000"):
+    rom_sizes.append([*sized_rom[:13], rom_mask.replace("ffff8000", mask), *sized_rom[14:]])
+valid += tuple(rom_sizes)
+for index, old, new in ((12, "30=00000000", "30=00000800"), (12, "3c=00000100", "3c=00000000"),
+                        (13, "30=00000000", "30=00000800"), (13, "restored=00000000", "restored=00000800"),
+                        (13, "reads=8", "reads=7"), (13, "writes=2", "writes=1"), (13, "cmd=0", "cmd=1"),
+                        (13, "ffff8000", "ffffffff"), (13, "ffff8000", "ffff8001"),
+                        (13, "ffff8000", "fffffc00"), (13, "ffff8000", "ffef0000"),
+                        (13, "ffff8000", "ffff800"), (13, "ffff8000", "ffff80000"),
+                        (-2, " rom-size ", " rom ")):
+    bad = sized_rom.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != sized_rom
+    invalid += (bad,)
+invalid += ([*sized_rom[:12], *sized_rom[13:]], [*sized_rom[:13], *sized_rom[14:]],
+            [*sized_rom[:12], rom_mask, measured_rom, *sized_rom[14:]],
+            [*sized_rom[:13], rom_mask, *sized_rom[13:]])
 extcfg_word = "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0"
 extcfg_report = [*bar_report[:12], extcfg_word, *bar_report[13:-2],
                  bar_report[-2].replace(" bars ", " extcfg "), perst]
@@ -4219,6 +4251,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],
+                    "rom-size": rom_sizes,
                     "extcfg": [extcfg_report, extcfg_zero],
                     "extcaps": [ext_short, ext_list, ext_long],
                     "selector": [selector_report, selector_zero], "page": [page_report],

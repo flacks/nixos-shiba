@@ -3042,9 +3042,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-eight write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-nine write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 66 controls
+and config checker take `--wlan-release-test`. All 67 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3065,6 +3065,7 @@ The [training test](#first-training-attempt),
 [extended configuration test](#first-extended-configuration-word),
 [extended list test](#extended-capability-list),
 [BAR0 selector test](#reading-the-bar0-selector),
+[ROM sizing test](#sizing-the-expansion-rom),
 [ChipCommon page test](#selecting-the-chipcommon-page),
 [BAR sizing test](#sizing-the-memory-bars),
 [BAR assignment test](#temporary-bar-assignment),
@@ -3078,7 +3079,7 @@ The [training test](#first-training-attempt),
 [router inventory](#router-inventory),
 [router interface test](#erom2-router-interfaces) and
 [EROM1 core interface test](#erom1-core-interfaces) each enable the
-link state machine once per temporary boot. The last thirteen tests
+link state machine once per temporary boot. The last fourteen tests
 write endpoint configuration words. Only the last eight read BAR0
 memory.
 The [root port test](#local-root-port-snapshot),
@@ -6060,6 +6061,61 @@ USB boot.
 
 [ext-ids]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L726
 
+### Sizing the expansion ROM
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+The `rom-size` action writes only the expansion ROM register at
+offset `30` on the endpoint. Keep the ROM, memory decoding and bus
+mastering disabled throughout.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-rom-size'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect rom-size < tools/shiba-wlan-pcie.sh
+```
+
+1. Repeat the [header test](#expansion-rom-and-interrupt-header).
+   Require the measured reset inventory, four known capability headers,
+   ROM word `00000000`, interrupt word `00000100` and command/status
+   `00100000`. Stop before writing if anything differs.
+2. Write the [Linux ROM mask][rom-mask] `fffff800`, read one dword
+   and immediately restore zero, even on a failed read. Bit 0 stays
+   clear. There is no access to ROM contents.
+3. Repeat `04 30 3c 04 30 3c 04` and verify the original values
+   before interpreting the mask. Reject any low bit in positions
+   0–10 or any hole among the high ones. A nonzero mask gives
+   the resource size in bytes by unsigned 32-bit negation.
+4. Restore the route, assert PERST, stop training and verify isolation.
+   Restart into the regular USB image and check PMU bit 10.
+
+The host model exercises 1,948 simulated boots each for a 32 KiB
+response and a zero response. It checks the exact order of both
+writes and the intervening read, including a failed read, a stuck
+mask, drift in the restored header and changes to the command word.
+
+### Pixel 8 ROM sizing result
+
+The BCM4398 reached Gen1 ×1 L0 in two polls. The 32 inventory and
+capability reads matched the earlier [ROM and interrupt test](#pixel-8-rom-and-interrupt-result).
+
+```text
+CFG0 rom 30=00000000 3c=00000100 passes=2 reads=7 writes=0 cmd=0
+CFG0 rom-size 30=00000000 mask=00000000 restored=00000000 reads=8 writes=2 cmd=0
+```
+
+The first line covers the seven preflight reads. The second covers
+the sizing read and seven verification reads. Both restored pairs
+matched, and command/status stayed `00100000` at all six checkpoints.
+The [PCI core skips a zero size mask][rom-empty], so this response
+would leave the ROM resource empty. A dropped sizing write could
+also return zero because the original register read zero.
+
+All 34 records matched UART. PERST was high in 9 of 182 samples.
+The configuration route and bus numbers returned to idle. The link
+remained at `05` through six restore pairs, and all eight checks
+after isolation passed. PMU `3ec8` read `000004c0` after isolation
+and `000000c0` twice after the regular NixOS USB reboot.
+
 ### Boundary before enumeration
 
 The [scan][scan-device] starts with the vendor and device IDs.
@@ -6085,14 +6141,25 @@ It then calls [`pci_read_bases()`][read-bases] for all six BARs and
 the expansion ROM. [Sizing][size-bars] saves the original word, writes a mask,
 reads the response and restores the original word. The [BAR test](#sizing-the-memory-bars)
 covered the six standard words at `10` through `24`. Linux also
-writes `fffff800` to `30` with the ROM enable bit clear.
+writes `fffff800` to `30` with the ROM enable bit clear, as in the
+[ROM sizing test](#sizing-the-expansion-rom).
+
+One link write to account for is the [Read Completion Boundary][rcb-field]
+(RCB). For a physical PCIe endpoint with a visible root port,
+[Linux reads the root port's Link Control][scan-rcb] and copies
+bit 3 to the endpoint. The measured root port word `30110000`
+at DBI `80` has this bit clear. The endpoint's PCIe capability
+starts at `ac`, placing [Link Control][link-field] at `bc`.
+The [locked accessor][rcb-lock] uses a [16-bit read and write][rcb-write]
+even if the bit already matches. Keep the adjacent Link Status at
+`be` out of the write. The ROM test never reads or writes `bc`.
 
 Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
 and then assigns any that remain unclaimed. Running that scan
-would extend the test to ROM sizing, PCI resource allocation
-and device registration. The temporary actions leave those steps
-to a future host driver.
+would extend the test to PCI resource allocation, device control
+writes and device registration. The temporary actions leave those
+steps to a future host driver.
 
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
@@ -6107,6 +6174,13 @@ to a future host driver.
 [read-irq]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1602
 [type0-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2107
 [read-bases]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L325
+[rcb-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L568
+[link-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L564
+[scan-rcb]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2445
+[rcb-lock]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/linux/pci.h#L1385
+[rcb-write]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L520
+[rom-mask]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L120
+[rom-empty]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L259
 [size-bars]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L166
 [host-probe]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L3262
 
@@ -6139,12 +6213,12 @@ to a future host driver.
    isolation control at `0x3ec8`.
 2. Prepare for a Linux PCI scan. The [interface inventory](#pixel-8-erom1-interface-result)
    covers all 66 advertised interfaces and the [extended list](#pixel-8-extended-list-result)
-   ends at `300`. Next, isolate the [ROM sizing operation](#boundary-before-enumeration).
-   Require the measured zero base and disabled decoding, issue the
-   sizing mask with ROM enable clear, read the response and restore
-   and verify the original word. Keep the existing BAR sizes.
-   Review the PCI core's link and device control writes before
-   registering a host bridge.
+   ends at `300`. The [ROM mask](#pixel-8-rom-sizing-result) read zero.
+   Next, compare endpoint Link Control at `bc` with the local word at
+   `80` and check Device Control at `b4` and Device Control 2 at `d4`
+   before allowing [PCI core configuration](#boundary-before-enumeration).
+   Keep the existing BAR sizes. Check the host bridge configuration
+   accessors for byte and word transfers before registration.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Verify [interrupt delivery](#channel-1-interrupt-routing)

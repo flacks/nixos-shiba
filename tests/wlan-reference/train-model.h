@@ -310,7 +310,7 @@ static void train_cleanup(int ret)
     assert(reports == 46);
 #elif defined(HOST_DECODE)
     assert(reports == 32);
-#elif defined(HOST_LAYOUT) || defined(HOST_PAGE)
+#elif defined(HOST_LAYOUT) || defined(HOST_PAGE) || defined(HOST_ROM_SIZE)
     assert(reports == 31);
 #else
     assert(reports == 30);
@@ -320,6 +320,15 @@ static void train_cleanup(int ret)
 #if defined(HOST_PAGE) || defined(HOST_CHIPID)
     assert(!strcmp(info[11], "CFG0 selector 80=18001000 88=00080080 passes=2 reads=7 writes=0 cmd=0\n"));
     assert(!strcmp(info[12], "CFG0 page 80=18001000/18000000/18001000 88=00080080 reads=14 writes=2 cmd=0 restored=1\n"));
+#elif defined(HOST_ROM_SIZE)
+    assert(!strcmp(info[11], "CFG0 rom 30=00000000 3c=00000100 passes=2 reads=7 writes=0 cmd=0\n"));
+    assert(!strcmp(info[12], "CFG0 rom-size 30=00000000 mask="
+#ifdef HOST_ROM_ZERO
+                            "00000000"
+#else
+                            "ffff8000"
+#endif
+                            " restored=00000000 reads=8 writes=2 cmd=0\n"));
 #elif defined(HOST_ROM)
     assert(!strcmp(info[11], "CFG0 rom 30=12345000 3c=005a04fe passes=2 reads=7 writes=0 cmd=0\n"));
 #elif defined(HOST_EXTCFG)

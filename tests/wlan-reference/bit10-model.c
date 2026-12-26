@@ -37,6 +37,8 @@
 #define TEST_ACTION SHIBA_WLAN_BARS
 #elif defined(HOST_PAGE)
 #define TEST_ACTION SHIBA_WLAN_PAGE
+#elif defined(HOST_ROM_SIZE)
+#define TEST_ACTION SHIBA_WLAN_ROM_SIZE
 #elif defined(HOST_ROM)
 #define TEST_ACTION SHIBA_WLAN_ROM
 #elif defined(HOST_EXTCFG)
@@ -478,7 +480,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->layout_test == (TEST_ACTION == SHIBA_WLAN_LAYOUT || regs->decode_test));
     assert(regs->assign_test == (TEST_ACTION == SHIBA_WLAN_ASSIGN || regs->layout_test));
     assert(regs->page_test == (TEST_ACTION == SHIBA_WLAN_PAGE || regs->chipid_test));
-    assert(regs->rom_test == (TEST_ACTION == SHIBA_WLAN_ROM));
+    assert(regs->rom_size_test == (TEST_ACTION == SHIBA_WLAN_ROM_SIZE));
+    assert(regs->rom_test == (TEST_ACTION == SHIBA_WLAN_ROM || regs->rom_size_test));
     assert(regs->extcfg_test == (TEST_ACTION == SHIBA_WLAN_EXTCFG));
     assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
@@ -890,6 +893,8 @@ int main(void)
     name = "endpoint BAR sizing";
 #elif defined(HOST_PAGE)
     name = "BAR0 page switch";
+#elif defined(HOST_ROM_SIZE)
+    name = "PCI expansion ROM sizing";
 #elif defined(HOST_ROM)
     name = "PCI expansion ROM base and interrupt line";
 #elif defined(HOST_EXTCFG)

@@ -1,0 +1,184 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 31d3412b33da541b5496cff4f6275c6acdf891d3..d3a173148f57fba2d74d6fb0c69c1eb478d316a3 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -123,11 +123,11 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  and samples D-state and LTSSM across reset, setup and cleanup.
+ 	  It does not enable link training.
+ 	  The train, route, window, ID, header, inventory, capability,
+-	  ROM, extcfg, extcaps, selector, page, BAR, assignment, layout,
+-	  decode, chip ID, EROM pointer, router, router cores, core info,
+-	  EROM1 and EROM2 tests request LTSSM once after checking bridge
+-	  and outbound controls. Assert reset and verify a stop before
+-	  restoring controller setup.
++	  ROM, ROM size, extcfg, extcaps, selector, page, BAR, assignment,
++	  layout, decode, chip ID, EROM pointer, router, router cores,
++	  core info, EROM1 and EROM2 tests request LTSSM once after
++	  checking bridge and outbound controls. Assert reset and verify
++	  a stop before restoring controller setup.
+ 	  The route action also checks local link speed, width and
+ 	  disabled region zero twice after a 100 ms wait. The ID action
+ 	  adds one configuration read at 01:00.0 and restores the bus
+@@ -146,6 +146,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The ROM test checks the measured capabilities, then reads the
+ 	  expansion ROM base and interrupt line words twice via CFG0.
+ 	  It leaves decoding off and never sizes or enables the ROM.
++	  The ROM size test requires the measured zero ROM base and
++	  interrupt word. Write only the disabled ROM sizing mask and
++	  the saved zero, then verify both words twice with decoding off.
+ 	  The extcfg test reads the device ID and offset 0x100 twice
+ 	  with decoding off. It rejects a mirrored ID and never follows
+ 	  the next pointer or writes to the endpoint.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 28b105978efd1355f05ea348f80a16521862a01b..cf1d65c0629f26ea0d5d073481ef9bf0e6106ebc 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -178,6 +178,7 @@ static const struct file_operations shiba_wlan_header_fops;
+ static const struct file_operations shiba_wlan_inventory_fops;
+ static const struct file_operations shiba_wlan_caps_fops;
+ static const struct file_operations shiba_wlan_rom_fops;
++static const struct file_operations shiba_wlan_rom_size_fops;
+ static const struct file_operations shiba_wlan_extcfg_fops;
+ static const struct file_operations shiba_wlan_extcaps_fops;
+ static const struct file_operations shiba_wlan_selector_fops;
+@@ -322,6 +323,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_caps_fops);
+ 		debugfs_create_file("shiba-wlan-rom", 0200, NULL, NULL,
+ 				    &shiba_wlan_rom_fops);
++		debugfs_create_file("shiba-wlan-rom-size", 0200, NULL, NULL,
++				    &shiba_wlan_rom_size_fops);
+ 		debugfs_create_file("shiba-wlan-extcfg", 0200, NULL, NULL,
+ 				    &shiba_wlan_extcfg_fops);
+ 		debugfs_create_file("shiba-wlan-extcaps", 0200, NULL, NULL,
+@@ -659,6 +662,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_INVENTORY,
+ 	SHIBA_WLAN_CAPS,
+ 	SHIBA_WLAN_ROM,
++	SHIBA_WLAN_ROM_SIZE,
+ 	SHIBA_WLAN_EXTCFG,
+ 	SHIBA_WLAN_EXTCAPS,
+ 	SHIBA_WLAN_SELECTOR,
+@@ -706,8 +710,8 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_TRAIN || action == SHIBA_WLAN_ROUTE ||
+ 	       action == SHIBA_WLAN_ID || action == SHIBA_WLAN_HEADER ||
+ 	       action == SHIBA_WLAN_INVENTORY || action == SHIBA_WLAN_CAPS ||
+-	       action == SHIBA_WLAN_ROM || action == SHIBA_WLAN_EXTCFG ||
+-	       action == SHIBA_WLAN_EXTCAPS ||
++	       action == SHIBA_WLAN_ROM || action == SHIBA_WLAN_ROM_SIZE ||
++	       action == SHIBA_WLAN_EXTCFG || action == SHIBA_WLAN_EXTCAPS ||
+ 	       action == SHIBA_WLAN_SELECTOR || action == SHIBA_WLAN_PAGE ||
+ 	       action == SHIBA_WLAN_CHIPID || action == SHIBA_WLAN_EROM ||
+ 	       action == SHIBA_WLAN_OOBR ||
+@@ -793,6 +797,7 @@ struct shiba_phy_io {
+ 	bool inventory_test;
+ 	bool caps_test;
+ 	bool rom_test;
++	bool rom_size_test;
+ 	bool extcfg_test;
+ 	bool extcaps_test;
+ 	bool selector_test;
+@@ -891,6 +896,7 @@ struct shiba_train_trace {
+ 	u32 caps[12];
+ 	u32 selector[2];
+ 	u32 rom[2];
++	u32 rom_mask;
+ 	u32 extcfg[2];
+ 	u32 extcaps[16];
+ 	unsigned int nr_extcaps;
+@@ -3126,6 +3132,38 @@ static int shiba_cfg_page(struct shiba_phy_io *regs, const struct shiba_train_tr
+ 	return ret;
+ }
+ 
++/*
++ * Follow __pci_size_rom() with ROM enable clear. The preceding pair
++ * check ends with the command off. Restore even on a failed read,
++ * then repeat both header checks before interpreting the response.
++ */
++static int shiba_cfg_rom_size(struct shiba_phy_io *regs, struct shiba_train_trace *t)
++{
++	void __iomem *addr = regs->cfg + PCI_ROM_ADDRESS;
++	u32 restored[ARRAY_SIZE(t->rom)], mask, size;
++	int ret;
++
++	if (!regs->rom_test || t->rom[0] || t->rom[1] != 0x00000100)
++		return -EBUSY;
++
++	writel(PCI_ROM_ADDRESS_MASK, addr);
++	mask = readl(addr);
++	writel(t->rom[0], addr);
++
++	ret = shiba_cfg_pair(regs, t, restored);
++	if (ret || memcmp(restored, t->rom, sizeof(restored))) {
++		pr_err("CFG0 ROM restore unconfirmed error=%d\n", ret ?: -EIO);
++		return ret ?: -EIO;
++	}
++
++	/* Zero is also possible if the sizing write did not land. */
++	size = 0U - mask;
++	if ((mask & ~PCI_ROM_ADDRESS_MASK) || (size & (size - 1)))
++		return -EINVAL;
++	t->rom_mask = mask;
++	return 0;
++}
++
+ /* Keep the probe and restore adjacent, even on a failed mask read. As in
+  * __pci_size_bars(), probe each dword separately, never the expansion ROM.
+  */
+@@ -3703,6 +3741,9 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 	if (regs->rom_test)
+ 		pr_info("CFG0 rom 30=%08x 3c=%08x passes=2 reads=7 writes=0 cmd=0\n",
+ 			t->rom[0], t->rom[1]);
++	if (regs->rom_size_test)
++		pr_info("CFG0 rom-size 30=%08x mask=%08x restored=%08x reads=8 writes=2 cmd=0\n",
++			t->rom[0], t->rom_mask, t->rom[0]);
+ 	if (regs->extcfg_test)
+ 		pr_info("CFG0 extcfg 00=%08x 100=%08x passes=2 reads=7 writes=0 cmd=0\n",
+ 			t->extcfg[0], t->extcfg[1]);
+@@ -3839,6 +3880,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 	ret = shiba_cfg_read(regs, t);
+ 	if (!ret && regs->rom_test)
+ 		ret = shiba_cfg_pair(regs, t, t->rom);
++	if (!ret && regs->rom_size_test)
++		ret = shiba_cfg_rom_size(regs, t);
+ 	if (!ret && regs->extcfg_test)
+ 		ret = shiba_cfg_pair(regs, t, t->extcfg);
+ 	if (!ret && regs->extcaps_test)
+@@ -4822,7 +4865,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			regs.assign_test = request == SHIBA_WLAN_ASSIGN || regs.layout_test;
+ 			regs.page_test = request == SHIBA_WLAN_PAGE || regs.chipid_test;
+ 			regs.selector_test = request == SHIBA_WLAN_SELECTOR || regs.page_test;
+-			regs.rom_test = request == SHIBA_WLAN_ROM;
++			regs.rom_size_test = request == SHIBA_WLAN_ROM_SIZE;
++			regs.rom_test = request == SHIBA_WLAN_ROM || regs.rom_size_test;
+ 			regs.extcfg_test = request == SHIBA_WLAN_EXTCFG;
+ 			regs.extcaps_test = request == SHIBA_WLAN_EXTCAPS;
+ 			regs.caps_test = request == SHIBA_WLAN_CAPS || regs.rom_test ||
+@@ -5206,6 +5250,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_INVENTORY:
+ 	case SHIBA_WLAN_CAPS:
+ 	case SHIBA_WLAN_ROM:
++	case SHIBA_WLAN_ROM_SIZE:
+ 	case SHIBA_WLAN_EXTCFG:
+ 	case SHIBA_WLAN_EXTCAPS:
+ 	case SHIBA_WLAN_SELECTOR:
+@@ -5308,6 +5353,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_INVENTORY ? "inventory " :
+ 			action == SHIBA_WLAN_CAPS ? "caps " :
+ 			action == SHIBA_WLAN_ROM ? "rom " :
++			action == SHIBA_WLAN_ROM_SIZE ? "rom-size " :
+ 			action == SHIBA_WLAN_EXTCFG ? "extcfg " :
+ 			action == SHIBA_WLAN_EXTCAPS ? "extcaps " :
+ 			action == SHIBA_WLAN_SELECTOR ? "selector " :
+@@ -5841,6 +5887,12 @@ static int shiba_wlan_rom_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_rom_fops, NULL, shiba_wlan_rom_set, "%llu\n");
+ 
++static int shiba_wlan_rom_size_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_ROM_SIZE, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_rom_size_fops, NULL, shiba_wlan_rom_size_set, "%llu\n");
++
+ static int shiba_wlan_extcfg_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_EXTCFG, value);

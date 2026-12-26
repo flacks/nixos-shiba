@@ -30,6 +30,8 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 21U
 #elif defined(HOST_EXTCAPS)
 #define BAR_CHECKS 37U
+#elif defined(HOST_ROM_SIZE)
+#define BAR_CHECKS 14U
 #elif defined(HOST_SELECTOR)
 #define BAR_CHECKS 7U
 #else
@@ -128,6 +130,9 @@ enum id_case {
     SELECTOR_ERROR, SELECTOR_DRIFT, SELECTOR_COMMAND, SELECTOR_POINTER,
 #ifdef HOST_ROM
     ROM_BAD_LOW, ROM_BAD_PIN,
+#ifdef HOST_ROM_SIZE
+    ROM_ORIGINAL, ROM_MASK, ROM_STUCK, ROM_AFTER, ROM_CHANGE,
+#endif
 #elif defined(HOST_EXTCFG)
     EXTCFG_ID, EXTCFG_MIRROR,
 #endif
@@ -216,6 +221,11 @@ static u32 ext_read(unsigned i)
 #endif
 #ifdef HOST_SELECTOR
 static unsigned selector_reads;
+#ifdef HOST_ROM_SIZE
+static unsigned rom_writes;
+static bool mask_read;
+static u32 rom_reg;
+#endif
 #ifdef HOST_PAGE
 #include "page-model.h"
 #endif
@@ -224,7 +234,21 @@ static u32 selector_read(unsigned i)
 {
 #ifdef HOST_ROM
     static const unsigned offsets[] = {4, 0x30, 0x3c, 4, 0x30, 0x3c, 4};
+#ifdef HOST_ROM_SIZE
+    static const u32 values[] = {0x00100000, 0, 0x100};
+    bool after = selector_reads >= 7;
+    if (after && rom_writes == 1) {
+        assert(i == 0x30 / 4 && !mask_read);
+        mask_read = true;
+        if (id_case == ROM_MASK)
+            return position <= 11 ? 0xffff8000U | (1U << (position - 1)) :
+                   position == 12 ? 0xffef0000U : ~0U;
+        return rom_reg;
+    }
+    assert(rom_writes == (after ? 2U : 0U));
+#else
     static const u32 values[] = {0x00100000, 0x12345000, 0x005a04fe};
+#endif
 #elif defined(HOST_EXTCFG)
     static const unsigned offsets[] = {4, 0, 0x100, 4, 0, 0x100, 4};
     static const u32 values[] = {0x00100000, 0x444414e4, 0x18010001};
@@ -238,10 +262,22 @@ static u32 selector_read(unsigned i)
 #endif
 #endif
     unsigned n = selector_reads++;
-    assert(n < ARRAY_SIZE(offsets) && 4 * i == offsets[n]);
     assert(id_reads == 150 + 32 * (CFG_READS + n));
     assert(id_guards == 10 + 2 * (CFG_READS + n));
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+#ifdef HOST_ROM_SIZE
+    if (after) {
+        n -= 7;
+        assert(n < ARRAY_SIZE(offsets) && 4 * i == offsets[n]);
+        if (id_case == ROM_AFTER && n + 1 == position) return ~0U;
+        if (id_case == ROM_CHANGE && n % 3 == position - 1)
+            return values[n % 3] ^ (position == 1 ? 4 : position == 2 ? 0x1000 : 1);
+        return n % 3 == 1 ? rom_reg : values[n % 3];
+    }
+    if (id_case == ROM_ORIGINAL && n % 3 == position)
+        return position == 1 ? 0x1000 : 0x200;
+#endif
+    assert(n < ARRAY_SIZE(offsets) && 4 * i == offsets[n]);
     if (id_case == SELECTOR_ERROR && position == n + 1) return ~0U;
 #ifdef HOST_ROM
     if (id_case == ROM_BAD_LOW && n == 1) return values[1] | (1U << (position - 1));
@@ -369,6 +405,13 @@ static unsigned id_cases(void)
 #ifdef HOST_ROM
     case ROM_BAD_LOW: return 11;
     case ROM_BAD_PIN: return 2;
+#ifdef HOST_ROM_SIZE
+    case ROM_ORIGINAL: return 2;
+    case ROM_MASK: return 13;
+    case ROM_STUCK: return 1;
+    case ROM_AFTER: return 7;
+    case ROM_CHANGE: return 3;
+#endif
 #elif defined(HOST_EXTCFG)
     case EXTCFG_ID: case EXTCFG_MIRROR: return 2;
 #endif
@@ -565,6 +608,23 @@ static void id_write(u32 v, void *p)
 {
     static const unsigned sequence[] = {7, 2, 4, 5, 0, 1};
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+#ifdef HOST_ROM_SIZE
+    if (p == cfg_word + 0x30 / 4) {
+        assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos && selector_reads == 7);
+        assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+        assert(id_reads == 150 + 32 * (CFG_READS + 7) && id_guards == 10 + 2 * (CFG_READS + 7));
+        assert(rom_writes < 2 && mask_read == (rom_writes == 1));
+        assert(v == (rom_writes ? 0U : 0xfffff800U));
+        rom_writes++;
+        if (!v) rom_reg = id_case == ROM_STUCK ? 0xffff8000U : 0;
+#ifdef HOST_ROM_ZERO
+        else rom_reg = 0;
+#else
+        else rom_reg = 0xffff8000U;
+#endif
+        return;
+    }
+#endif
 #ifdef HOST_CHIPID
     if (p == cfg_word + 0x80 / 4) {
 #ifdef HOST_OOBR
@@ -627,6 +687,10 @@ static void id_result(int ret, bool uncertain)
     if (id_case == ID_PMU) assert(id_guards >= position);
 #ifdef HOST_PAGE
     page_result();
+#endif
+#ifdef HOST_ROM_SIZE
+    assert(rom_writes == 0 || rom_writes == 2);
+    assert(mask_read == (rom_writes == 2));
 #endif
     if (id_case == ID_DROP) assert(id_writes + id_undos >= position);
     if (id_case == ID_WRONG_ATU || id_case == ID_WRONG_LINK)
@@ -714,6 +778,13 @@ static void id_result(int ret, bool uncertain)
         if (id_case == SELECTOR_COMMAND) extra = (position - 1) / 3 * 3 + 1;
 #ifdef HOST_PAGE
         if (id_case >= PAGE_RESET) extra = 7;
+#endif
+#ifdef HOST_ROM_SIZE
+        if (id_case == ROM_ORIGINAL) extra = 7;
+        if (id_case == ID_OK || id_case == ROM_STUCK || id_case == ROM_MASK) extra = 14;
+        if (id_case == ROM_CHANGE) extra = position == 1 ? 8 : 14;
+        if (id_case == ROM_AFTER) extra = 7 + position;
+        assert(rom_writes == (extra > 7 ? 2U : 0U));
 #endif
         if (extra) expected = CFG_READS;
         assert(selector_reads == extra);
