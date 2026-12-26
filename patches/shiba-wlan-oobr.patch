@@ -1,0 +1,310 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 011c1155a114d4f8ebdceded29efa00c1a09f4db..a2056d66ebd6457f6a49dc3174f4f9d2928911aa 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -123,8 +123,8 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  and samples D-state and LTSSM across reset, setup and cleanup.
+ 	  It does not enable link training.
+ 	  The train, route, window, ID, header, inventory, capability,
+-	  selector, page, BAR, assignment, layout, decode, chip ID and
+-	  EROM pointer tests request LTSSM once after checking bridge
++	  selector, page, BAR, assignment, layout, decode, chip ID, EROM
++	  pointer and router tests request LTSSM once after checking bridge
+ 	  and outbound controls. Assert reset and verify a stop before
+ 	  restoring controller setup.
+ 	  The route action also checks local link speed, width and
+@@ -149,9 +149,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  ChipCommon page through CFG0 and restores the original page.
+ 	  Check both words twice at each step with BARs unassigned.
+ 	  All endpoint writes require the observed capability chain.
+-	  Leave I/O and bus mastering disabled. Only decode, chip ID
+-	  and EROM pointer enable memory decoding. Sizing tests each
+-	  word individually.
++	  Leave I/O and bus mastering disabled. Only decode, chip ID,
++	  EROM pointer and router enable memory decoding. Sizing
++	  tests each word individually.
+ 	  Assignment writes only the three low words for the measured
+ 	  six MiB layout and verifies restoration in reverse order.
+ 	  The layout test also programs the Type 1 memory range and
+@@ -160,11 +160,13 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The decode action also sets only the memory command bit on
+ 	  the endpoint and then the bridge. Verify both and clear them
+ 	  in reverse before disabling translation and undoing addresses.
+-	  The chip ID and EROM pointer actions map BAR0. Read the
+-	  ChipCommon ID once. Only the pointer action also checks
+-	  the measured NCI ID and reads the pointer twice. Verify the
+-	  page and both commands around each read. Never follow the
+-	  pointer or access the expansion ROM.
++	  The chip ID, EROM pointer and router actions map BAR0.
++	  Read the ChipCommon ID once. The last two also check the
++	  measured NCI ID and read the pointer twice. The router test
++	  requires the known pointer and complete rollback before a
++	  second layout cycle reads the fixed router capability twice.
++	  Verify the page and both commands around each read. Never
++	  follow a device-supplied address or access the expansion ROM.
+ 	  A separate action samples the local
+ 	  root port capabilities and timing twice under reset with
+ 	  Wi-Fi off. A second root port action includes lane controls
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 846b8cb3c619e1add667aa5ea57b4a1f150de98f..d597143a3fe982ffd3862d3bb654332c8314d990 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -181,6 +181,7 @@ static const struct file_operations shiba_wlan_selector_fops;
+ static const struct file_operations shiba_wlan_page_fops;
+ static const struct file_operations shiba_wlan_chipid_fops;
+ static const struct file_operations shiba_wlan_erom_fops;
++static const struct file_operations shiba_wlan_oobr_fops;
+ static const struct file_operations shiba_wlan_bars_fops;
+ static const struct file_operations shiba_wlan_assign_fops;
+ static const struct file_operations shiba_wlan_layout_fops;
+@@ -319,6 +320,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_chipid_fops);
+ 		debugfs_create_file("shiba-wlan-erom", 0200, NULL, NULL,
+ 				    &shiba_wlan_erom_fops);
++		debugfs_create_file("shiba-wlan-oobr", 0200, NULL, NULL,
++				    &shiba_wlan_oobr_fops);
+ 		debugfs_create_file("shiba-wlan-bars", 0200, NULL, NULL,
+ 				    &shiba_wlan_bars_fops);
+ 		debugfs_create_file("shiba-wlan-assign", 0200, NULL, NULL,
+@@ -635,6 +638,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_PAGE,
+ 	SHIBA_WLAN_CHIPID,
+ 	SHIBA_WLAN_EROM,
++	SHIBA_WLAN_OOBR,
+ 	SHIBA_WLAN_BARS,
+ 	SHIBA_WLAN_ASSIGN,
+ 	SHIBA_WLAN_LAYOUT,
+@@ -672,6 +676,7 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_INVENTORY || action == SHIBA_WLAN_CAPS ||
+ 	       action == SHIBA_WLAN_SELECTOR || action == SHIBA_WLAN_PAGE ||
+ 	       action == SHIBA_WLAN_CHIPID || action == SHIBA_WLAN_EROM ||
++	       action == SHIBA_WLAN_OOBR ||
+ 	       action == SHIBA_WLAN_BARS || action == SHIBA_WLAN_ASSIGN ||
+ 	       action == SHIBA_WLAN_LAYOUT || action == SHIBA_WLAN_DECODE ||
+ 	       action == SHIBA_WLAN_WINDOWS;
+@@ -742,9 +747,12 @@ struct shiba_phy_io {
+ 	bool page_test;
+ 	bool chipid_test;
+ 	bool erom_test;
++	bool oobr_test;
++	bool oobr_active;
+ 	void __iomem *bar0;
+ 	u32 chipid;
+ 	u32 erom2;
++	u32 oobr_cap;
+ 	bool bars_test;
+ 	bool assign_test;
+ 	bool layout_test;
+@@ -2850,6 +2858,9 @@ static bool shiba_cfg_known(const struct shiba_train_trace *t)
+ #define SHIBA_BAR0_WIN		0x80
+ #define SHIBA_BAR0_RESET	0x18001000
+ #define SHIBA_CHIPCOMMON	0x18000000
++#define SHIBA_NCI_EROM2		0x18007118U
++#define SHIBA_NCI_OOBR		0x18006000U
++#define SHIBA_NCI_COUNT_MASK	0x1fU
+ #define SHIBA_SPROM_RESET	0x00080080
+ 
+ /* BCM4398 PCI_BAR0_WIN and PCI_SPROM_CONTROL. Read through CFG0 only,
+@@ -2913,14 +2924,23 @@ static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_
+ static int shiba_cfg_page(struct shiba_phy_io *regs, const struct shiba_train_trace *t)
+ {
+ 	void __iomem *addr = regs->cfg + SHIBA_BAR0_WIN;
++	u32 page = regs->oobr_active ? SHIBA_NCI_OOBR : SHIBA_CHIPCOMMON;
+ 	u32 values[ARRAY_SIZE(t->selector)];
+ 	int ret, undo, attempt;
+ 
+ 	if (t->selector[0] != SHIBA_BAR0_RESET || t->selector[1] != SHIBA_SPROM_RESET)
+ 		return -EBUSY;
+-	writel(SHIBA_CHIPCOMMON, addr);
++	if (regs->oobr_active) {
++		if (!regs->oobr_test || regs->chipid != 0x60034398 ||
++		    regs->erom2 != SHIBA_NCI_EROM2)
++			return -ENODEV;
++		ret = shiba_page_recheck(regs, t, values);
++		if (ret || memcmp(values, t->selector, sizeof(values)))
++			return ret ?: -EBUSY;
++	}
++	writel(page, addr);
+ 	ret = shiba_cfg_selector(regs, t, values);
+-	if (!ret && (values[0] != SHIBA_CHIPCOMMON || values[1] != t->selector[1]))
++	if (!ret && (values[0] != page || values[1] != t->selector[1]))
+ 		ret = -EIO;
+ 	if (!ret && regs->chipid_test) {
+ 		ret = shiba_cfg_assign(regs, t);
+@@ -2928,7 +2948,7 @@ static int shiba_cfg_page(struct shiba_phy_io *regs, const struct shiba_train_tr
+ 			return ret ?: -EIO;
+ 		if (!ret)
+ 			ret = shiba_page_recheck(regs, t, values);
+-		if (!ret && (values[0] != SHIBA_CHIPCOMMON || values[1] != t->selector[1]))
++		if (!ret && (values[0] != page || values[1] != t->selector[1]))
+ 			ret = -EIO;
+ 	}
+ 
+@@ -2941,7 +2961,7 @@ static int shiba_cfg_page(struct shiba_phy_io *regs, const struct shiba_train_tr
+ 				break;
+ 			if (values[0] == t->selector[0])
+ 				return ret;
+-			if (values[0] != SHIBA_CHIPCOMMON)
++			if (values[0] != page)
+ 				break;
+ 		}
+ 		writel(t->selector[0], addr);
+@@ -3095,12 +3115,14 @@ static int shiba_decode_close_bridge(struct shiba_phy_io *regs, struct shiba_rou
+ /* Check the page and both commands between adjacent BAR0 reads.
+  * Each configuration read checks the route including the bridge.
+  */
+-static int shiba_chipcommon_check(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
+-				  struct shiba_route *layout)
++static int shiba_bar0_check(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
++			    struct shiba_route *layout)
+ {
+ 	static const u32 offsets[] = { SHIBA_BAR0_WIN, 0x88, PCI_COMMAND };
+-	const u32 expected[] = { SHIBA_CHIPCOMMON, SHIBA_SPROM_RESET,
+-				 t->header[1] | PCI_COMMAND_MEMORY };
++	const u32 expected[] = {
++		regs->oobr_active ? SHIBA_NCI_OOBR : SHIBA_CHIPCOMMON,
++		SHIBA_SPROM_RESET, t->header[1] | PCI_COMMAND_MEMORY
++	};
+ 	unsigned int i;
+ 	u32 word;
+ 	int ret;
+@@ -3130,7 +3152,7 @@ static int shiba_erom_pointer(struct shiba_phy_io *regs, const struct shiba_trai
+ 
+ 		ret = shiba_atu_check(regs, layout);
+ 		if (!ret)
+-			ret = shiba_chipcommon_check(regs, t, layout);
++			ret = shiba_bar0_check(regs, t, layout);
+ 		if (ret)
+ 			return ret;
+ 		if (word < 0x18002000 || word >= 0x19000000 || !(word & 0xfff) || (word & 7)) {
+@@ -3144,8 +3166,34 @@ static int shiba_erom_pointer(struct shiba_phy_io *regs, const struct shiba_trai
+ 	return 0;
+ }
+ 
+-/* Read the chip ID exactly once. Never retry a BAR0 read on failure. */
+-static int shiba_chipid_read(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
++/* Offset zero on the NCI out-of-band router is its capability word.
++ * Read only that word, never index another register using its count.
++ */
++static int shiba_oobr_read(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
++			   struct shiba_route *layout)
++{
++	unsigned int pass;
++	int ret;
++
++	for (pass = 0; pass < 2; pass++) {
++		u32 word = readl(regs->bar0);
++
++		ret = shiba_atu_check(regs, layout);
++		if (!ret)
++			ret = shiba_bar0_check(regs, t, layout);
++		if (ret)
++			return ret;
++		if (word == ~0U || !(word & SHIBA_NCI_COUNT_MASK))
++			return -ENODEV;
++		if (pass && word != regs->oobr_cap)
++			return -EAGAIN;
++		regs->oobr_cap = word;
++	}
++	return 0;
++}
++
++/* Never retry a BAR0 read on failure. */
++static int shiba_bar0_read(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
+ 			     struct shiba_route *layout)
+ {
+ 	int ret;
+@@ -3153,13 +3201,15 @@ static int shiba_chipid_read(struct shiba_phy_io *regs, const struct shiba_train
+ 	if (!regs->bar0 || !regs->decode_pending || !regs->bridge_decode ||
+ 	    !layout->endpoint_decode)
+ 		return -EINVAL;
+-	ret = shiba_chipcommon_check(regs, t, layout);
++	ret = shiba_bar0_check(regs, t, layout);
+ 	if (ret)
+ 		return ret;
++	if (regs->oobr_active)
++		return shiba_oobr_read(regs, t, layout);
+ 	regs->chipid = readl(regs->bar0);
+ 	ret = shiba_atu_check(regs, layout);
+ 	if (!ret)
+-		ret = shiba_chipcommon_check(regs, t, layout);
++		ret = shiba_bar0_check(regs, t, layout);
+ 	if (ret)
+ 		return ret;
+ 	/* Chip number in bits 15:0 and silicon revision in bits 19:16. */
+@@ -3194,7 +3244,7 @@ static int shiba_decode_cycle(struct shiba_phy_io *regs, const struct shiba_trai
+ 		regs->bridge_decode = true;
+ 		ret = shiba_assign_check(regs, t, count, NULL, layout);
+ 		if (!ret && regs->chipid_test)
+-			ret = shiba_chipid_read(regs, t, layout);
++			ret = shiba_bar0_read(regs, t, layout);
+ 
+ 		for (attempt = 0; attempt < 2; attempt++) {
+ 			idle = false;
+@@ -3334,6 +3384,15 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 	if (regs->erom_test)
+ 		pr_info("BAR0 erom2=%08x addr=%08x reads=2 writes=0 cfg_checks=6 stable=1\n",
+ 			regs->erom2, SHIBA_BAR0_BASE + SHIBA_EROM_PTR);
++	if (regs->oobr_test) {
++		u32 count = regs->oobr_cap & SHIBA_NCI_COUNT_MASK;
++
++		/* NCI EROM1 has two 32-bit words per non-router core. */
++		pr_info("CFG0 router 80=%08x/%08x/%08x reads=30 writes=2 layout=2 restored=1\n",
++			t->selector[0], SHIBA_NCI_OOBR, t->selector[0]);
++		pr_info("BAR0 oobr=%08x cores=%u total=%u reads=2 writes=0 cfg_checks=9 stable=1\n",
++			regs->oobr_cap, count, count + (SHIBA_NCI_EROM2 & 0xfff) / 8);
++	}
+ }
+ 
+ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace *t)
+@@ -3376,6 +3435,11 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_cfg_selector(regs, t, t->selector);
+ 	if (!ret && regs->page_test)
+ 		ret = shiba_cfg_page(regs, t);
++	/* Fully undo the first layout before selecting the router. */
++	if (!ret && regs->oobr_test) {
++		regs->oobr_active = true;
++		ret = shiba_cfg_page(regs, t);
++	}
+ 	if (!ret && regs->bars_test)
+ 		ret = shiba_cfg_bars(regs, t);
+ 	if (!ret && regs->assign_test && !regs->chipid_test)
+@@ -4321,7 +4385,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 				return -ENODEV;
+ 			regs.release_test = true;
+ 			regs.bars_test = request == SHIBA_WLAN_BARS;
+-			regs.erom_test = request == SHIBA_WLAN_EROM;
++			regs.oobr_test = request == SHIBA_WLAN_OOBR;
++			regs.erom_test = request == SHIBA_WLAN_EROM || regs.oobr_test;
+ 			regs.chipid_test = request == SHIBA_WLAN_CHIPID || regs.erom_test;
+ 			regs.decode_test = request == SHIBA_WLAN_DECODE || regs.chipid_test;
+ 			regs.layout_test = request == SHIBA_WLAN_LAYOUT || regs.decode_test;
+@@ -4699,6 +4764,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_PAGE:
+ 	case SHIBA_WLAN_CHIPID:
+ 	case SHIBA_WLAN_EROM:
++	case SHIBA_WLAN_OOBR:
+ 	case SHIBA_WLAN_BARS:
+ 	case SHIBA_WLAN_ASSIGN:
+ 	case SHIBA_WLAN_LAYOUT:
+@@ -4792,6 +4858,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_PAGE ? "page " :
+ 			action == SHIBA_WLAN_CHIPID ? "chipid " :
+ 			action == SHIBA_WLAN_EROM ? "erom " :
++			action == SHIBA_WLAN_OOBR ? "oobr " :
+ 			action == SHIBA_WLAN_BARS ? "bars " :
+ 			action == SHIBA_WLAN_ASSIGN ? "assign " :
+ 			action == SHIBA_WLAN_LAYOUT ? "layout " :
+@@ -5331,6 +5398,12 @@ static int shiba_wlan_erom_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_erom_fops, NULL, shiba_wlan_erom_set, "%llu\n");
+ 
++static int shiba_wlan_oobr_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_OOBR, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_oobr_fops, NULL, shiba_wlan_oobr_set, "%llu\n");
++
+ static int shiba_wlan_bars_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_BARS, value);

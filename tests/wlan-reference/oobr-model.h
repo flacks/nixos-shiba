@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Keep the first page and the second layout on the same live link. */
+static unsigned router_idle, router_switches, router_checks, router_loads;
+
+static void router_off(void)
+{
+    assert(chip_switches == 2 && chip_loads == 1 && chip_checks == 12 && erom_loads == 2);
+    assert(chip_mapped && chip_claimed && !bridge_mem && !region[0][1] && !region[1][1]);
+    assert(cmdstat == 0x100000 && bridge_cmd == 0x100000);
+    assert(!memcmp(device_bars, reset_bars, sizeof(reset_bars)));
+    assert(assign_reads == 120 && assign_writes == 6 && assign_checks == 15);
+    assert(command_writes == 4 && layout_steps == 10 && reads_while_enabled == 40 && cancels == 1);
+}
+
+static void router_select(u32 v)
+{
+    router_off();
+    assert(router_switches < 2 && router_idle == (router_switches ? 23U : 8U));
+    assert(chip_page == (router_switches ? 0x18006000U : 0x18001000U));
+    assert(v == (router_switches ? 0x18001000U : 0x18006000U));
+    router_switches++;
+    if (id_case != OOBR_DROP) chip_page = v;
+}
+
+static u32 router_read(void)
+{
+    static const u32 bad[] = {0, ~0U, 0x200000};
+    assert(chip_mapped && chip_claimed && chip_page == 0x18006000 && router_switches == 1);
+    assert(bridge_cmd == 0x100002 && cmdstat == 0x100002 && command_writes == 2);
+    assert(layout_steps == 5 && bridge_mem == 0x60506000 && !region[1][1]);
+    assert(!memcmp(region[0], live_window, sizeof(live_window)));
+    assert(assign_reads == 56 && assign_writes == 3 && id_bus == 0x10100);
+    for (unsigned i = 0; i < 3; i++)
+        assert(device_bars[2*i] == assigned[i] && !device_bars[2*i+1]);
+    assert(router_loads < 2 && router_checks == 3 + router_loads * 3);
+    router_loads++;
+    if (id_case == OOBR_BAD) return bad[position-1];
+    if (id_case == OOBR_DRIFT && router_loads == 2)
+        return position == 1 ? 0x200014 : 0x100013;
+    return 0x200013;
+}
+
+static u32 router_config(unsigned i)
+{
+    enum { CMD = 1, WIN = 0x80 / 4, SPROM = 0x88 / 4 };
+    static const unsigned idle[] = {0, CMD, WIN, SPROM, CMD, WIN, SPROM, CMD,
+                                    CMD, WIN, SPROM, CMD, WIN, SPROM, CMD};
+    static const unsigned live[] = {WIN, SPROM, CMD};
+    u32 word = !i ? 0x444414e4 : i == CMD ? cmdstat : i == WIN ? chip_page : 0x80080;
+
+    if (router_idle == 15 && id_case != OOBR_DROP && !router_checks && command_writes == 4) {
+        /* The first layout must have been fully restored. Reset only
+         * test counters, never the simulated hardware. */
+        router_off();
+        assert(i == 0 && chip_page == 0x18006000 && router_switches == 1);
+        command_writes = layout_steps = reads_while_enabled = cancels = 0;
+        assign_reads = assign_writes = assign_checks = next_word = 0;
+        can_write = false;
+    }
+    if (command_writes == 2 && assign_reads == 56 && i) {
+        assert(router_checks < 9 && router_loads == router_checks / 3);
+        assert(i == live[router_checks % 3]);
+        router_checks++;
+        if (id_case == OOBR_CHECK && router_checks == position)
+            return word ^ (i == CMD ? 4U : 0x1000U);
+        return word;
+    }
+    if (assign_reads < ASSIGN_READS) return assign_read(i);
+    router_off();
+    assert(router_idle < 38 && i == idle[router_idle % 15]);
+    router_idle++;
+    if (id_case == OOBR_RECHECK && ((!i && position == 1) || (i == WIN && position == 2)))
+        return word ^ 0x1000;
+    if (id_case == OOBR_FOREIGN && router_switches == 2 && i == WIN) return 0x18002000;
+    return word;
+}
+
+static void router_result(void)
+{
+    if (id_case != ID_OK && id_case <= OOBR_PTR) {
+        assert(!router_idle && !router_switches && !router_loads);
+        return;
+    }
+    router_off();
+    assert(chip_page == 0x18001000);
+    if (id_case == OOBR_RECHECK || id_case == OOBR_DROP) {
+        assert(router_switches == (id_case == OOBR_DROP) && !router_checks && !router_loads);
+        return;
+    }
+    assert(router_switches == 2 && router_idle == (id_case == OOBR_FOREIGN ? 38U : 30U));
+    if (id_case == OOBR_CHECK) {
+        assert(router_checks == position && router_loads == (position-1)/3);
+    } else if (id_case == OOBR_ROUTE) {
+        assert(injected && router_loads == position && router_checks == position * 3);
+    } else {
+        assert(router_loads == (id_case == OOBR_BAD ? 1U : 2U));
+        assert(router_checks == 3 + 3 * router_loads);
+    }
+}

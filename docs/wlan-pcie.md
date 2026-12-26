@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-nine write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 57 controls
+and config checker take `--wlan-release-test`. All 58 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3064,10 +3064,11 @@ The [training test](#first-training-attempt),
 [BAR assignment test](#temporary-bar-assignment),
 [combined layout test](#combined-address-layout),
 [memory decoding test](#memory-decoding),
-[ChipCommon ID test](#one-chipcommon-id-read) and
-[NCI pointer test](#nci-enumeration-pointer) each enable the link
-state machine once per temporary boot. The last seven tests write
-endpoint configuration words. Only the last two read BAR0 memory.
+[ChipCommon ID test](#one-chipcommon-id-read),
+[NCI pointer test](#nci-enumeration-pointer) and
+[router test](#nci-router-capability) each enable the link state
+machine once per temporary boot. The last eight tests write
+endpoint configuration words. Only the last three read BAR0 memory.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
@@ -5302,8 +5303,8 @@ addresses. Neither target page was selected during the test.
 
 EROM1 spans `0x118` bytes, or **35 entries** at eight bytes each.
 This is a count derived from the pointer. The total also depends
-on the OOB router capability word. We have yet to read any core
-descriptors or the router capability.
+on the OOB router capability word. The pointer test reads neither
+that capability nor core descriptors.
 
 All 39 kernel records matched UART. PERST was high for 11 of 182
 pin samples. Both commands, translation, BARs and selector were
@@ -5311,6 +5312,62 @@ restored. The controller parked at `05` across all six restore
 pairs. Eight isolated clock and controller checks matched. PMU
 `3ec8` read `000004c0` after isolation and `000000c0` twice after
 the regular USB boot.
+
+### NCI router capability
+
+The `oobr` action uses one link training attempt and two address
+layouts on the temporary release kernel. A lost link during a memory
+read can cause a bus fault.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-oobr'
+ssh "$pixel" sh -s -- --expect oobr < tools/shiba-wlan-pcie.sh
+```
+
+1. Run the [pointer test](#nci-enumeration-pointer). Require the
+   measured chip ID `60034398` and two copies of `18007118`.
+   Close both memory commands and undo translation, BARs and page
+   selection before continuing.
+2. Recheck the vendor ID, original page and SPROM control. Select
+   the fixed router page `18006000` through configuration offset
+   `80`. Never select a page computed from live device data.
+3. Repeat the address layout and memory command cycle. Read only
+   the capability at offset zero through `60400000`. Recheck the
+   route, page, SPROM control and both commands before, between and
+   after the two loads. Require two identical full words. Reject
+   all ones and a zero count. Keep bus mastering disabled.
+4. Undo the second layout in reverse order. Verify the original
+   selector `18001000`. Each layout uses the same assignment,
+   translation and decode checks. The router report counts 30
+   configuration reads with commands off (two eight-read identity
+   and page checks plus seven reads after each selector write).
+   The nine live checks cover three sets of offsets `80`, `88`
+   and `04`.
+
+The host checker independently extracts the [low five bits][nci-router-mask]
+and adds the [35 EROM1 entries](#pixel-8-nci-pointer-result). The
+reported total is the reference driver's capacity estimate. Reading
+a count does not establish the identity or accessibility of any core.
+
+### Pixel 8 NCI router result
+
+The Pixel reported a capacity of **46 cores**. Both reads of the
+router capability returned `17b5214b`. Its low five bits give 11
+router entries. The EROM2 pointer again read `18007118`, accounting
+for the other 35 entries. We have yet to identify individual cores.
+
+```text
+CFG0 router 80=18001000/18006000/18001000 reads=30 writes=2 layout=2 restored=1
+BAR0 oobr=17b5214b cores=11 total=46 reads=2 writes=0 cfg_checks=9 stable=1
+```
+
+The Gen1 ×1 link reached L0 after two polls. Both layouts restored
+the memory commands, translation, BARs and original page. The
+controller parked at `05` across all six restore pairs. PERST was
+high in 13 of 182 pin samples. All 41 kernel records matched UART.
+All eight isolated clock and controller checks passed. PMU `3ec8`
+read `000004c0` after isolation and `000000c0` twice after the
+regular USB boot.
 
 ### Boundary before enumeration
 
@@ -5357,12 +5414,11 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Confirm the [measured NCI pointer](#pixel-8-nci-pointer-result)
-   before a separate selection of the fixed OOB router page
-   `18006000`. Check its capability at offset zero twice. Compare
-   the low five bits and require a nonzero count before combining
-   it with the 35 entries inferred from the pointer. Defer reading
-   core descriptors until the count and page restoration are verified.
+2. Recheck the [pointer](#pixel-8-nci-pointer-result) and
+   [router count](#pixel-8-nci-router-result). Select the fixed
+   EROM1 page `18007000` and compare two reads of the first
+   CoreInfo and InterfaceConfig pair at offsets `00` and `04`.
+   Restore the page without following any descriptor offsets.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)

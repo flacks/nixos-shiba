@@ -55,8 +55,17 @@ static const u32 cap_words[] = {
 #define LIVE_CHECKS 45U
 #define CHIP_CHECKS 6U
 #endif
-#define LOCAL_READS (LAYOUT_READS + LIVE_CHECKS * 51 + 1 + 30 * 32)
-#define LOCAL_GUARDS (LAYOUT_GUARDS + LIVE_CHECKS * 2 + 1 + 30 * 2)
+#ifdef HOST_OOBR
+/* Repeat the layout without the initial function inventory. Two BAR
+ * reads, nine live config checks and two sets of page rechecks. */
+#define ROUTER_READS (LAYOUT_READS - (225 + 31 * 32) + 49 * 51 + 1 + 32 * 32)
+#define ROUTER_GUARDS (LAYOUT_GUARDS - (20 + 31 * 2) + 49 * 2 + 1 + 32 * 2)
+#else
+#define ROUTER_READS 0U
+#define ROUTER_GUARDS 0U
+#endif
+#define LOCAL_READS (LAYOUT_READS + LIVE_CHECKS * 51 + 1 + 30 * 32 + ROUTER_READS)
+#define LOCAL_GUARDS (LAYOUT_GUARDS + LIVE_CHECKS * 2 + 1 + 30 * 2 + ROUTER_GUARDS)
 #else
 #define LOCAL_READS (LAYOUT_READS + 38 * 51 + 1)
 #define LOCAL_GUARDS (LAYOUT_GUARDS + 38 * 2 + 1)
@@ -105,6 +114,9 @@ enum id_case {
 #ifdef HOST_EROM
     EROM_ID, EROM_BAD, EROM_DRIFT, EROM_ROUTE,
 #endif
+#ifdef HOST_OOBR
+    OOBR_PTR, OOBR_RECHECK, OOBR_DROP, OOBR_CHECK, OOBR_BAD, OOBR_DRIFT, OOBR_ROUTE, OOBR_FOREIGN,
+#endif
     ID_END
 };
 static enum id_case id_case;
@@ -149,6 +161,9 @@ static u32 selector_read(unsigned i)
 #include "layout-model.h"
 #ifdef HOST_CHIPID
 #include "chipid-model.h"
+#ifdef HOST_OOBR
+#include "oobr-model.h"
+#endif
 #endif
 #endif
 #endif
@@ -157,6 +172,11 @@ static unsigned id_cases(void)
     switch (id_case) {
 #ifdef HOST_CHIPID
 #ifdef HOST_EROM
+#ifdef HOST_OOBR
+    case OOBR_RECHECK: case OOBR_ROUTE: case OOBR_DRIFT: return 2;
+    case OOBR_BAD: return 3;
+    case OOBR_CHECK: return 9;
+#endif
     case EROM_ID: case EROM_ROUTE: return 2;
     case EROM_BAD: return 8;
 #endif
@@ -220,6 +240,13 @@ static u32 id_read(void *p)
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     u32 word;
 #ifdef HOST_CHIPID
+#ifdef HOST_OOBR
+    if (p == chip_token && router_switches) return router_read();
+    if (id_case == OOBR_ROUTE && router_loads == position && !injected) {
+        injected = true;
+        return ~0U;
+    }
+#endif
     if (p == chip_token) return chip_read();
 #ifdef HOST_EROM
     if (p == chip_token + 0xfc / 4) return erom_read();
@@ -244,6 +271,10 @@ static u32 id_read(void *p)
         if (id_transactions == CFG_READS) return bar_read(i);
 #elif defined(HOST_ASSIGN)
 #ifdef HOST_CHIPID
+#ifdef HOST_OOBR
+        if (chip_idle_reads == 29 && (id_case == ID_OK || id_case >= OOBR_RECHECK))
+            return router_config(i);
+#endif
         if (id_transactions == CFG_READS) return chip_config(i);
 #else
         if (id_transactions == CFG_READS) return assign_read(i);
@@ -353,6 +384,12 @@ static void id_write(u32 v, void *p)
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
 #ifdef HOST_CHIPID
     if (p == cfg_word + 0x80 / 4) {
+#ifdef HOST_OOBR
+        if (chip_switches == 2) {
+            router_select(v);
+            return;
+        }
+#endif
         chip_select(v);
         return;
     }
@@ -422,6 +459,9 @@ static void id_result(int ret, bool uncertain)
 #ifdef HOST_LAYOUT
 #ifdef HOST_DECODE
 #ifdef HOST_CHIPID
+#ifdef HOST_OOBR
+    router_result();
+#endif
     chip_result();
 #endif
     if (decode_result(uncertain)) return;

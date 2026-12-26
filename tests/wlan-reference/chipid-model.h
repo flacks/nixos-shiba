@@ -43,8 +43,8 @@ static u32 chip_read(void)
 }
 
 #ifdef HOST_EROM
-/* Synthetic pointers only. Any use of one as an address or a new
- * window selection fails the memory mapping or chip_select checks. */
+/* Only the router test supplies the measured pointer. Even then the
+ * only permitted new window is the independently fixed router page. */
 static u32 erom_read(void)
 {
     static const u32 bad[] = {
@@ -55,6 +55,9 @@ static u32 erom_read(void)
     erom_loads++;
     if (id_case == EROM_BAD) return bad[position-1];
     if (id_case == EROM_DRIFT && erom_loads == 2) return 0x18101080;
+#ifdef HOST_OOBR
+    if (id_case != OOBR_PTR) return 0x18007118;
+#endif
     return 0x18101078;
 }
 #endif

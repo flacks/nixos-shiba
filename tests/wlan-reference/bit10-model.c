@@ -11,7 +11,9 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_TRAIN
-#ifdef HOST_EROM
+#ifdef HOST_OOBR
+#define TEST_ACTION SHIBA_WLAN_OOBR
+#elif defined(HOST_EROM)
 #define TEST_ACTION SHIBA_WLAN_EROM
 #elif defined(HOST_CHIPID)
 #define TEST_ACTION SHIBA_WLAN_CHIPID
@@ -438,13 +440,16 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     releasing = true;
     pulse_start = pin_step;
     if (scenario == PULSE_PIN) pin_fail = pulse_start + position;
+    assert(!regs->oobr_active);
     int ret = shiba_release_cycle(regs, t);
     /* The surrounding hold model counts groups of four low-pin checks.
      * A high PERST check samples direction and level separately. */
 #ifdef HOST_TRAIN
     assert(regs->train_test && regs->state_test && regs->mnak_test);
     assert(regs->bars_test == (TEST_ACTION == SHIBA_WLAN_BARS));
-    assert(regs->erom_test == (TEST_ACTION == SHIBA_WLAN_EROM));
+    assert(regs->oobr_test == (TEST_ACTION == SHIBA_WLAN_OOBR));
+    if (!ret) assert(regs->oobr_active == regs->oobr_test);
+    assert(regs->erom_test == (TEST_ACTION == SHIBA_WLAN_EROM || regs->oobr_test));
     assert(regs->chipid_test == (TEST_ACTION == SHIBA_WLAN_CHIPID || regs->erom_test));
     assert(regs->decode_test == (TEST_ACTION == SHIBA_WLAN_DECODE || regs->chipid_test));
     assert(regs->layout_test == (TEST_ACTION == SHIBA_WLAN_LAYOUT || regs->decode_test));
@@ -832,7 +837,9 @@ int main(void)
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_TRAIN
     name = "training";
-#ifdef HOST_EROM
+#ifdef HOST_OOBR
+    name = "NCI OOB router";
+#elif defined(HOST_EROM)
     name = "NCI EROM pointer";
 #elif defined(HOST_CHIPID)
     name = "ChipCommon ID";

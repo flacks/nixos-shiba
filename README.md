@@ -88,8 +88,10 @@ returned `0x60034398` through BAR0, confirming BCM4398 revision 3
 with an NCI interconnect. Linux brcmfmac lacks NCI core discovery.
 Two [enumeration ROM pointer reads](docs/wlan-pcie.md#pixel-8-nci-pointer-result)
 returned `0x18007118`, indicating 35 entries in the first table.
-The out-of-band router supplies the remaining count. PCI enumeration,
-interrupts and Wi-Fi networking still need testing.
+The [out-of-band router](docs/wlan-pcie.md#pixel-8-nci-router-result)
+reported 11 more, bringing the estimated total to **46 cores**.
+Core identification, PCI enumeration, interrupts and Wi-Fi networking
+still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
