@@ -54,6 +54,7 @@ assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-layout", 0200,' in source
@@ -159,6 +160,10 @@ static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4];
 static unsigned cfg_resource_fault;
+#ifdef HOST_CHIPID
+static u32 chip_token;
+static bool chip_claimed, chip_mapped;
+#endif
 static u32 bridge_page[0xb48 / 4], outbound_page[0x41c / 4];
 static enum { B_OK, B_IO, B_DRIFT, B_TYPE } bridge_fault;
 static unsigned bridge_reads;
@@ -507,6 +512,14 @@ static struct resource *platform_get_resource_byname(struct platform_device *p, 
 static int request_mem_region(unsigned base, unsigned len, const char *name)
 {
     assert(low && !sets && !strcmp(name, "shiba-wlan-phy"));
+#ifdef HOST_CHIPID
+    if (base == 0x60400000) {
+        assert(claims == 7 && len == 0x10000 && !chip_claimed);
+        if (cfg_resource_fault == 6) return 0;
+        chip_claimed = true;
+        return 1;
+    }
+#endif
     if (!claims) {
         assert(base == 0x13130000 && len == 0x5000);
         if (fault == CLAIM_SOC) return 0;
@@ -534,6 +547,15 @@ static int request_mem_region(unsigned base, unsigned len, const char *name)
 static void release_mem_region(unsigned base, unsigned len)
 {
     assert(low && !mapped && claims);
+#ifdef HOST_CHIPID
+    assert(!chip_mapped);
+    if (base == 0x60400000) {
+        assert(claims == 7 && len == 0x10000 && chip_claimed);
+        chip_claimed = false;
+        return;
+    }
+    assert(!chip_claimed);
+#endif
     struct resource *r = claims == 7 ? &cfg_res : claims == 6 ? &dbi_res : claims == 5 ? &pcs_res : claims == 4 ? &ctrl :
                          claims == 3 ? (dbi_trial ? &dbi_res : &phy) : claims == 2 ? &dbg : &soc;
     assert(base == r->start && len == r->len);
@@ -550,6 +572,14 @@ static unsigned windows(void)
 static void *ioremap(unsigned base, unsigned len)
 {
     assert(low && claims == regions() && !sets);
+#ifdef HOST_CHIPID
+    if (base == 0x60400000) {
+        assert(mapped == 8 && len == 4 && chip_claimed && !chip_mapped);
+        if (cfg_resource_fault == 7) return NULL;
+        chip_mapped = true;
+        return &chip_token;
+    }
+#endif
     if (!mapped) {
         assert(base == 0x13134000 && len == 8);
         if (fault == MAP_SOC) return NULL;
@@ -630,6 +660,14 @@ static void *pci_remap_cfgspace(unsigned base, unsigned len)
 }
 static void iounmap(void *ptr)
 {
+#ifdef HOST_CHIPID
+    if (ptr == &chip_token) {
+        assert(mapped == 8 && chip_mapped && chip_claimed);
+        chip_mapped = false;
+        return;
+    }
+    assert(!chip_mapped);
+#endif
     void *stack[] = {window, status, pma, apb, pcs, dbi_word, eq_word, cfg_word};
     if (bridge_trial || train_mapping) {
         stack[5] = bridge_page;
@@ -3037,6 +3075,10 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
+                    "-DHOST_CHIPID", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3567,6 +3609,24 @@ for index, old, new in ((8, "fe03", "fe02"), (12, "reads=120", "reads=88"),
     invalid += (bad,)
 invalid += ([*decode_report[:13], decoded, layout, *decode_report[15:]],
             [*decode_report[:14], *decode_report[15:]])
+chipid = "BAR0 chipid=1ab34398 addr=60400000 reads=1 writes=0 cfg_checks=14"
+chipid_report = [*page_report[:14], *decode_report[12:15], chipid, *decode_report[15:-2],
+                 decode_report[-2].replace(" decode ", " chipid "), perst]
+valid += (chipid_report,)
+for index, old, new in ((12, "18001000", "18002000"), (13, "18000000", "18001000"),
+                        (14, "60400004", "60410004"), (15, "0/1/0", "0/1/1"),
+                        (16, "0/2/2/2/0", "0/2/6/2/0"), (17, "1ab34398", "ffffffff"),
+                        (17, "1ab", "1ag"), (17, "1ab", "ab"), (17, "34398", "44398"),
+                        (17, "34398", "34399"), (17, "60400000", "60400004"),
+                        (17, "reads=1", "reads=2"), (17, "writes=0", "writes=1"),
+                        (17, "cfg_checks=14", "cfg_checks=13"), (-2, "chipid", "decode")):
+    bad = chipid_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != chipid_report
+    invalid += (bad,)
+for index in range(12, 18):
+    invalid += ([*chipid_report[:index], *chipid_report[index+1:]],
+                [*chipid_report[:index], *chipid_report[index-1:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3828,7 +3888,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
-                    "selector": [selector_report, selector_zero], "page": [page_report],
+                    "selector": [selector_report, selector_zero], "page": [page_report], "chipid": [chipid_report],
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
 for kind, reports in expected_reports.items():

@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-seven write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-eight write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 55 controls
+and config checker take `--wlan-release-test`. All 56 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3062,10 +3062,11 @@ The [training test](#first-training-attempt),
 [ChipCommon page test](#selecting-the-chipcommon-page),
 [BAR sizing test](#sizing-the-memory-bars),
 [BAR assignment test](#temporary-bar-assignment),
-[combined layout test](#combined-address-layout) and
-[memory decoding test](#memory-decoding) each enable the link
-state machine once per temporary boot. Only the last five tests write
-endpoint configuration words.
+[combined layout test](#combined-address-layout),
+[memory decoding test](#memory-decoding) and
+[ChipCommon ID test](#one-chipcommon-id-read) each enable the link
+state machine once per temporary boot. The last six tests write
+endpoint configuration words. Only the last one reads BAR0 memory.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
@@ -5154,7 +5155,7 @@ CFG0 page 80=18001000/18000000/18001000 88=00080080 reads=14 writes=2 cmd=0 rest
 The endpoint saw 32 preflight reads, seven initial selector checks
 and seven reads after each of two writes at offset `80`. Both sets
 of readbacks matched. The CPU issued no BAR memory transactions.
-The ChipCommon ID remains unverified.
+The page test ends before reading the chip ID.
 
 UART matched all 34 records. PERST was high for 8 of 182 pin samples.
 The controller parked at `05` through six restore pairs. Eight checks
@@ -5163,8 +5164,80 @@ after isolation and `000000c0` twice after the regular USB boot.
 
 Two reads of `/proc/iomem` on each of the regular and test kernels
 showed no region overlapping `60400000`–`6040ffff`, the planned
-64 KiB BAR0 range. The test kernel uses 4 KiB pages. A memory test
-still needs to claim the range before mapping the first page.
+64 KiB BAR0 range. The test kernel uses 4 KiB pages. The following
+test claims the whole range before mapping its first word.
+
+### One ChipCommon ID read
+
+The `chipid` action combines the [page switch](#pixel-8-chipcommon-page-result)
+and [memory decoding test](#pixel-8-memory-decoding-result) for one
+32-bit memory read. An unexpected device or a lost link can still
+cause a bus fault. Run this only on the temporary release test kernel.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-chipid'
+ssh "$pixel" sh -s -- --expect chipid < tools/shiba-wlan-pcie.sh
+```
+
+Linux brcmfmac reads the [ChipCommon ID][brcmf-chip-id] at offset zero from its
+[default enumeration base][brcmf-enum]. Its [PCIe read helper][brcmf-window]
+writes the page address to [configuration offset `80`][brcmf-window-reg]
+before reading within that 4 KiB page.
+
+1. Claim the full 64 KiB BAR0 range before power-up. Request a
+   four-byte mapping at `60400000`. The kernel maps one 4 KiB page.
+2. Verify the function, reset inventory, capability list, window and
+   SPROM control. Select `18000000` through CFG0, then assign the
+   BARs, bridge range and region 1. Keep region 0 for CFG0.
+3. Enable only memory decoding, first on the endpoint and then
+   on the bridge. Recheck the BARs and both commands. Read CFG0
+   offsets `80`, `88` and `04` immediately before and after the load.
+   Check the route between reads. Require `34398` in the low 20 bits.
+4. Close the bridge and endpoint commands in reverse order. Undo
+   translation, the bridge range and the BARs before restoring the
+   selector. The 14 extra configuration checks comprise the two
+   groups of three above plus the vendor ID and seven selector
+   checks before restoring the page. Never retry the memory load.
+   If command cleanup fails, skip the selector write and reset the
+   endpoint. Release the mapping and claim on exit.
+
+### Pixel 8 ChipCommon ID result
+
+On the Pixel 8 the Gen1 ×1 link reached L0 in two polls. One read
+at host address `60400000` returned the first word of backplane page
+`18000000`. The [ID and revision fields][dhd-masks] match the
+BCM4398 revision 3 seen on Android.
+
+```text
+BAR0 chipid=60034398 addr=60400000 reads=1 writes=0 cfg_checks=14
+```
+
+The high nibble matters for driver selection. The BCM4398 driver
+defines [type 6 as NCI][dhd-nci] and uses [a separate NCI core
+scan][dhd-scan]. Our Linux brcmfmac recognizes [types 0 and 1][brcmf-soc]
+and [rejects other backplanes][brcmf-reject]. Adding a PCI ID and
+firmware filename alone would still leave core discovery blocked.
+
+The [NCI initialization code][dhd-nci-init] reads an EROM2 pointer at
+[ChipCommon offset `fc`][dhd-erom]. It derives the EROM1 page by
+[clearing the low twelve bits][dhd-erom-base] before moving the
+BAR0 window. This run left the enumeration ROM untouched. It did
+not enable DMA, load Wi-Fi firmware or register a network interface.
+
+Both commands, translation, BARs and the original selector were
+restored. UART matched all 38 kernel records. PERST was high for
+10 of 182 pin samples. The controller parked at `05` through six
+restore pairs. Eight isolated clock and controller checks matched.
+PMU `3ec8` read `000004c0` after isolation and `000000c0` twice
+after the regular USB boot.
+
+[dhd-nci]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/hndsoc.h#268
+[dhd-scan]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/siutils.c#869
+[dhd-nci-init]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#468
+[dhd-erom]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/sbchipc.h#192
+[dhd-erom-base]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#45
+[brcmf-soc]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c#L21
+[brcmf-reject]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c#L1038
 
 ### Boundary before enumeration
 
@@ -5211,18 +5284,11 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Combine the [page switch](#pixel-8-chipcommon-page-result) with
-   the [memory decoding test](#pixel-8-memory-decoding-result).
-   Verify the assigned BARs and selected page before a single
-   32-bit read at `60400000`. Compare the low 20 bits with
-   [the expected chip and revision](#bar0-and-the-chipcommon-id).
-   Check `88` throughout. Close the bridge and endpoint commands
-   before restoring the original selector and address layout.
-   Linux brcmfmac reads the [ChipCommon ID][brcmf-chip-id] at offset zero from its
-   [default enumeration base][brcmf-enum]. Its [PCIe read helper][brcmf-window]
-   writes the page address to [configuration offset `80`][brcmf-window-reg]
-   before reading within that 4 KiB page. Keep I/O and bus mastering
-   off and clear both commands before address rollback.
+2. Read only the [NCI enumeration ROM pointer](#pixel-8-chipcommon-id-result)
+   at offset `fc` on the same page. Validate the value before
+   attempting a new window selection or reading core descriptors.
+   Keep I/O and bus mastering off and clear both commands before
+   address rollback.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
    separately. Verify [interrupt delivery](#channel-1-interrupt-routing)
    and HSI2 DMA constraints independently.

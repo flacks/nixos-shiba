@@ -44,8 +44,15 @@ static const u32 cap_words[] = {
 /* Four sets of eight endpoint reads plus an initial check for each
  * set. Two more route checks guard the local command restore.
  */
+#ifdef HOST_CHIPID
+/* Three selector passes, one complete route and page recheck, six
+ * additional configuration reads and the one memory transaction. */
+#define LOCAL_READS (LAYOUT_READS + 45 * 51 + 1 + 30 * 32)
+#define LOCAL_GUARDS (LAYOUT_GUARDS + 45 * 2 + 1 + 30 * 2)
+#else
 #define LOCAL_READS (LAYOUT_READS + 38 * 51 + 1)
 #define LOCAL_GUARDS (LAYOUT_GUARDS + 38 * 2 + 1)
+#endif
 #else
 #define LOCAL_READS LAYOUT_READS
 #define LOCAL_GUARDS LAYOUT_GUARDS
@@ -83,6 +90,9 @@ enum id_case {
 #endif
 #ifdef HOST_DECODE
     DECODE_DROP, DECODE_STUCK, DECODE_FOREIGN, DECODE_STALE,
+#endif
+#ifdef HOST_CHIPID
+    CHIP_CHECK, CHIP_BAD, CHIP_DROP, CHIP_RESTORE, CHIP_ROUTE,
 #endif
     ID_END
 };
@@ -126,11 +136,18 @@ static u32 selector_read(unsigned i)
 #include "assign-model.h"
 #ifdef HOST_LAYOUT
 #include "layout-model.h"
+#ifdef HOST_CHIPID
+#include "chipid-model.h"
+#endif
 #endif
 #endif
 static unsigned id_cases(void)
 {
     switch (id_case) {
+#ifdef HOST_CHIPID
+    case CHIP_CHECK: return 6;
+    case CHIP_BAD: return 4;
+#endif
     case ID_RESOURCE: return 5;
     case ID_WRONG_ATU: return 6;
     case ID_READ: return LOCAL_READS;
@@ -187,6 +204,13 @@ static u32 id_read(void *p)
 {
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     u32 word;
+#ifdef HOST_CHIPID
+    if (p == &chip_token) return chip_read();
+    if (id_case == CHIP_ROUTE && chip_loads && !injected) {
+        injected = true;
+        return ~0U;
+    }
+#endif
     for (unsigned i = 0; i < ARRAY_SIZE(cfg_word); i++) {
         if (p != cfg_word + i) continue;
         static const u32 unavailable[] = {~0U, 0, 0xffff0001, 0x1234ffff};
@@ -197,7 +221,11 @@ static u32 id_read(void *p)
 #ifdef HOST_BARS
         if (id_transactions == CFG_READS) return bar_read(i);
 #elif defined(HOST_ASSIGN)
+#ifdef HOST_CHIPID
+        if (id_transactions == CFG_READS) return chip_config(i);
+#else
         if (id_transactions == CFG_READS) return assign_read(i);
+#endif
 #endif
         assert(id_transactions < CFG_READS);
 #ifdef HOST_INVENTORY
@@ -301,7 +329,12 @@ static void id_write(u32 v, void *p)
 {
     static const unsigned sequence[] = {7, 2, 4, 5, 0, 1};
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
-#ifdef HOST_PAGE
+#ifdef HOST_CHIPID
+    if (p == cfg_word + 0x80 / 4) {
+        chip_select(v);
+        return;
+    }
+#elif defined(HOST_PAGE)
     if (p == cfg_word + 0x80 / 4) {
         page_write(v);
         return;
@@ -366,6 +399,9 @@ static void id_result(int ret, bool uncertain)
 #elif defined(HOST_ASSIGN)
 #ifdef HOST_LAYOUT
 #ifdef HOST_DECODE
+#ifdef HOST_CHIPID
+    chip_result();
+#endif
     if (decode_result(uncertain)) return;
 #endif
     layout_result(uncertain);

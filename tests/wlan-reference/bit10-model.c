@@ -11,7 +11,9 @@
 #ifdef HOST_RELEASE
 #define CONFIG_SHIBA_WLAN_RELEASE_TEST 1
 #ifdef HOST_TRAIN
-#ifdef HOST_DECODE
+#ifdef HOST_CHIPID
+#define TEST_ACTION SHIBA_WLAN_CHIPID
+#elif defined(HOST_DECODE)
 #define TEST_ACTION SHIBA_WLAN_DECODE
 #elif defined(HOST_LAYOUT)
 #define TEST_ACTION SHIBA_WLAN_LAYOUT
@@ -440,10 +442,11 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
 #ifdef HOST_TRAIN
     assert(regs->train_test && regs->state_test && regs->mnak_test);
     assert(regs->bars_test == (TEST_ACTION == SHIBA_WLAN_BARS));
-    assert(regs->decode_test == (TEST_ACTION == SHIBA_WLAN_DECODE));
+    assert(regs->chipid_test == (TEST_ACTION == SHIBA_WLAN_CHIPID));
+    assert(regs->decode_test == (TEST_ACTION == SHIBA_WLAN_DECODE || regs->chipid_test));
     assert(regs->layout_test == (TEST_ACTION == SHIBA_WLAN_LAYOUT || regs->decode_test));
     assert(regs->assign_test == (TEST_ACTION == SHIBA_WLAN_ASSIGN || regs->layout_test));
-    assert(regs->page_test == (TEST_ACTION == SHIBA_WLAN_PAGE));
+    assert(regs->page_test == (TEST_ACTION == SHIBA_WLAN_PAGE || regs->chipid_test));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->selector_test ||
                                regs->bars_test || regs->assign_test));
@@ -598,6 +601,9 @@ static void run(void)
     assert(calls == 1 && !mapped && !claims && !low && !en.taken && !rst.taken && !clkreq.taken);
 #ifdef HOST_TRAIN
 #ifdef HOST_ID
+#ifdef HOST_CHIPID
+    assert(!chip_claimed && !chip_mapped);
+#endif
     if (id_case == ID_RESOURCE) {
         assert(ret < 0 && !sets && !id_transactions && !id_writes && !requests && !successes);
         return;
@@ -745,6 +751,11 @@ int main(void)
     id_mapping = true;
     for (id_case = ID_OK; id_case < ID_END; id_case++) {
         unsigned limit = id_cases();
+#ifdef HOST_CHIPID
+        /* Page and decode run the individual fault matrices separately. */
+        if (id_case == ID_RESOURCE) limit = 7;
+        else if (id_case != ID_OK && id_case != DECODE_STUCK && id_case < CHIP_CHECK) continue;
+#endif
 #elif defined(HOST_ROUTE)
     for (route_case = ROUTE_OK; route_case < ROUTE_END; route_case++) {
         unsigned limit = route_cases();
@@ -818,7 +829,9 @@ int main(void)
     const char *name = TEST_ACTION == SHIBA_WLAN_RELEASE ? "PERST release" : "bit 10";
 #ifdef HOST_TRAIN
     name = "training";
-#ifdef HOST_DECODE
+#ifdef HOST_CHIPID
+    name = "ChipCommon ID";
+#elif defined(HOST_DECODE)
     name = "memory decoding";
 #elif defined(HOST_LAYOUT)
     name = "live address layout";

@@ -55,18 +55,20 @@ assert [line.strip() for line in source[cfg:train].splitlines() if "writel" in l
     "writel(~0U, addr);", "writel(saved, addr);",
     "writel(shiba_bar_targets[count], addr);", "writel(t->header[4 + i], addr);",
     "writel(SHIBA_CFG_BUSES, regs->bridge + PCI_PRIMARY_BUS);", "writel(shiba_cfg_live[i], addr);"]
+assert source.count("readl(regs->bar0)") == 1
+assert source.count("regs->bar0") == 2
 assert source.count("readl(regs->cfg") == 1
 assert "*word = readl(regs->cfg + offset);" in source[cfg:train]
 assert source.count("shiba_cfg_word(regs,") == 11
-assert source.count("shiba_cfg_readback(regs,") == 4
+assert source.count("shiba_cfg_readback(regs,") == 5
 assert [line.strip() for line in source.splitlines() if "writew(" in line] == [
     "writew(0, addr);", "writew(PCI_COMMAND_MEMORY, addr);",
     "writew(PCI_COMMAND_MEMORY, regs->bridge + PCI_COMMAND);", "writew(0, addr);"]
-decode_cycle = source[source.index("static int shiba_decode_close_bridge("):source.index("static int shiba_cfg_assign(")]
+decode_cycle = source[source.index("static int shiba_decode_close_bridge("):source.rindex("static int shiba_cfg_assign(")]
 assert decode_cycle.count("void __iomem *addr = regs->bridge + PCI_COMMAND;") == 1
 assert decode_cycle.count("void __iomem *addr = regs->cfg + PCI_COMMAND;") == 1
 assert decode_cycle.count("writew(") == 4
-assert source.count("if (regs->decode_pending)") == 3
+assert source.count("if (regs->decode_pending)") == 4
 assert "shiba_cfg_word(regs, offsets[i], &word)" in source[cfg:train]
 assert "shiba_cfg_word(regs, pos, &word)" in source[cfg:train]
 bars = source.index("static int shiba_cfg_bars")
@@ -80,7 +82,7 @@ assignment = source[assign:source.index("static void shiba_cfg_report")]
 assert "void __iomem *base = regs->cfg + PCI_BASE_ADDRESS_0;" in assignment
 assert "void __iomem *addr = base + 2 * count * sizeof(u32);" in assignment
 assert "unsigned int i = 2 * (count - 1);" in assignment
-assert "if (!ret && regs->assign_test)" in source[cfg:train]
+assert "if (!ret && regs->assign_test && !regs->chipid_test)" in source[cfg:train]
 assert "u32 offset = PCI_BASE_ADDRESS_0 + i * sizeof(u32);" in sizing
 assert "void __iomem *addr = regs->cfg + offset;" in sizing
 assert re.search(r"writel\(~0U, addr\);\s*mask = readl\(addr\);\s*writel\(saved, addr\);", sizing)
@@ -629,6 +631,8 @@ selector_setter = source[source.index("static int shiba_wlan_selector_set"):sour
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_selector_fops")]
 page_setter = source[source.index("static int shiba_wlan_page_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_page_fops")]
+chipid_setter = source[source.index("static int shiba_wlan_chipid_set"):source.index(
+    "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_chipid_fops")]
 bars_setter = source[source.index("static int shiba_wlan_bars_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bars_fops")]
 assign_setter = source[source.index("static int shiba_wlan_assign_set"):source.index(
@@ -717,6 +721,7 @@ int main(void)
     assert(shiba_wlan_caps_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_selector_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_page_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_chipid_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_bars_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_assign_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_layout_set(NULL, 0) == -EINVAL);
@@ -803,6 +808,8 @@ int main(void)
         assert(shiba_wlan_selector_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_PAGE)
         assert(shiba_wlan_page_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_CHIPID)
+        assert(shiba_wlan_chipid_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_BARS)
         assert(shiba_wlan_bars_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_ASSIGN)
@@ -881,6 +888,7 @@ int main(void)
     assert(shiba_wlan_caps_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_selector_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_page_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_chipid_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_bars_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_assign_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_layout_set(NULL, 1) == -EALREADY);
@@ -941,6 +949,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_CAPS"), ("-EIO", "SHIBA_WLAN_CAPS"),
                              ("0", "SHIBA_WLAN_SELECTOR"), ("-EIO", "SHIBA_WLAN_SELECTOR"),
                              ("0", "SHIBA_WLAN_PAGE"), ("-EIO", "SHIBA_WLAN_PAGE"),
+                             ("0", "SHIBA_WLAN_CHIPID"), ("-EIO", "SHIBA_WLAN_CHIPID"),
                              ("0", "SHIBA_WLAN_BARS"), ("-EIO", "SHIBA_WLAN_BARS"),
                              ("0", "SHIBA_WLAN_ASSIGN"), ("-EIO", "SHIBA_WLAN_ASSIGN"),
                              ("0", "SHIBA_WLAN_LAYOUT"), ("-EIO", "SHIBA_WLAN_LAYOUT"),
@@ -962,7 +971,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
                        linkdown_setter + pending_setter + qch_setter + mnak_setter + port_setter +
                        cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter +
-                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + selector_setter + page_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + trigger,
+                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + selector_setter + page_setter + chipid_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
-print("All 55 WLAN triggers share one request even after an error.")
+print("All 56 WLAN triggers share one request even after an error.")

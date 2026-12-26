@@ -83,9 +83,11 @@ commands. Bus mastering stayed off. The [BAR0 selector test](docs/wlan-pcie.md#p
 found `0x18001000` after reset, one page above ChipCommon. The
 [page switch](docs/wlan-pcie.md#pixel-8-chipcommon-page-result)
 selected `0x18000000` and restored the original page with the BARs
-unassigned. Next, combine page selection and memory decoding for a
-single chip ID read. PCI enumeration, interrupts and Wi-Fi networking
-still need testing.
+unassigned. The first [ChipCommon ID read](docs/wlan-pcie.md#pixel-8-chipcommon-id-result)
+returned `0x60034398` through BAR0, confirming BCM4398 revision 3
+with an NCI interconnect. Linux brcmfmac lacks NCI core discovery.
+The next test will read the enumeration ROM pointer. PCI enumeration,
+interrupts and Wi-Fi networking still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
