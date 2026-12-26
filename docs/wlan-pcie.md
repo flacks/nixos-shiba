@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-six write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and twenty-seven write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 54 controls
+and config checker take `--wlan-release-test`. All 55 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3059,11 +3059,12 @@ The [training test](#first-training-attempt),
 [inventory test](#type-0-inventory),
 [capability test](#conventional-capability-list),
 [BAR0 selector test](#reading-the-bar0-selector),
+[ChipCommon page test](#selecting-the-chipcommon-page),
 [BAR sizing test](#sizing-the-memory-bars),
 [BAR assignment test](#temporary-bar-assignment),
 [combined layout test](#combined-address-layout) and
 [memory decoding test](#memory-decoding) each enable the link
-state machine once per temporary boot. Only the last four tests write
+state machine once per temporary boot. Only the last five tests write
 endpoint configuration words.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
@@ -5108,6 +5109,63 @@ The controller parked at `05` through six restore pairs. Eight checks
 matched the isolated clocks and controller. PMU `3ec8` read `000004c0`
 after isolation and `000000c0` twice on the regular USB boot.
 
+### Selecting the ChipCommon page
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+The `page` action changes the backplane address at configuration
+offset `80` on `01:00.0`. It keeps the BARs unassigned, the memory
+window disabled and both PCI commands clear.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-page'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect page < tools/shiba-wlan-pcie.sh
+```
+
+1. Perform the [selector checks](#reading-the-bar0-selector). Require
+   the measured `18001000` at `80` and `00080080` at `88` on both passes.
+2. Write `18000000` to `80` through CFG0 using the [driver's
+   32-bit width][dhd-write-window]. Repeat the seven reads to check
+   the new page, unchanged control and clear command.
+3. Restore `18001000` and repeat the seven reads. Check the original
+   pair of values before removing the configuration route.
+4. Stop the link under reset, restore the controller and return to
+   the regular USB image to clear PMU bit 10.
+
+A failed readback fails the trial even if recovery succeeds. Before
+another write, recheck the route, vendor and device IDs, command,
+selector and control. Leave an already restored page alone. Refuse
+to overwrite an unknown page or write with a changed control word.
+Limit recovery to two restore attempts in total and report any
+unconfirmed restoration before tearing down the route.
+
+### Pixel 8 ChipCommon page result
+
+The Pixel reached Gen1 ×1. With all three BARs unassigned and both
+commands clear, the endpoint accepted the ChipCommon page and the
+original page on the first attempt. Register `88` held `00080080`
+through all six samples.
+
+```text
+CFG0 selector 80=18001000 88=00080080 passes=2 reads=7 writes=0 cmd=0
+CFG0 page 80=18001000/18000000/18001000 88=00080080 reads=14 writes=2 cmd=0 restored=1
+```
+
+The endpoint saw 32 preflight reads, seven initial selector checks
+and seven reads after each of two writes at offset `80`. Both sets
+of readbacks matched. The CPU issued no BAR memory transactions.
+The ChipCommon ID remains unverified.
+
+UART matched all 34 records. PERST was high for 8 of 182 pin samples.
+The controller parked at `05` through six restore pairs. Eight checks
+matched the isolated clocks and controller. PMU `3ec8` read `000004c0`
+after isolation and `000000c0` twice after the regular USB boot.
+
+Two reads of `/proc/iomem` on each of the regular and test kernels
+showed no region overlapping `60400000`–`6040ffff`, the planned
+64 KiB BAR0 range. The test kernel uses 4 KiB pages. A memory test
+still needs to claim the range before mapping the first page.
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -5153,10 +5211,13 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Repeat the [selector checks](#pixel-8-bar0-selector-result) with
-   both commands clear. If the reset values match, select `18000000`
-   through CFG0 at `80`, verify readback and restore `18001000`.
-   Check `88` throughout. Leave BAR0 unmapped for this test.
+2. Combine the [page switch](#pixel-8-chipcommon-page-result) with
+   the [memory decoding test](#pixel-8-memory-decoding-result).
+   Verify the assigned BARs and selected page before a single
+   32-bit read at `60400000`. Compare the low 20 bits with
+   [the expected chip and revision](#bar0-and-the-chipcommon-id).
+   Check `88` throughout. Close the bridge and endpoint commands
+   before restoring the original selector and address layout.
    Linux brcmfmac reads the [ChipCommon ID][brcmf-chip-id] at offset zero from its
    [default enumeration base][brcmf-enum]. Its [PCIe read helper][brcmf-window]
    writes the page address to [configuration offset `80`][brcmf-window-reg]

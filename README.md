@@ -80,10 +80,12 @@ configured together. Memory decoding and bus mastering stayed off.
 The [memory decoding test](docs/wlan-pcie.md#pixel-8-memory-decoding-result)
 enabled decoding on the Wi-Fi chip and bridge, then restored both
 commands. Bus mastering stayed off. The [BAR0 selector test](docs/wlan-pcie.md#pixel-8-bar0-selector-result)
-found `0x18001000` after reset, one page above ChipCommon. Next,
-verify that the driver can select `0x18000000` and restore the original
-page before attempting a chip ID read. PCI enumeration, interrupts and
-Wi-Fi networking still need testing.
+found `0x18001000` after reset, one page above ChipCommon. The
+[page switch](docs/wlan-pcie.md#pixel-8-chipcommon-page-result)
+selected `0x18000000` and restored the original page with the BARs
+unassigned. Next, combine page selection and memory decoding for a
+single chip ID read. PCI enumeration, interrupts and Wi-Fi networking
+still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

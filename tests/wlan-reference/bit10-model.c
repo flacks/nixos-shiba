@@ -19,6 +19,8 @@
 #define TEST_ACTION SHIBA_WLAN_ASSIGN
 #elif defined(HOST_BARS)
 #define TEST_ACTION SHIBA_WLAN_BARS
+#elif defined(HOST_PAGE)
+#define TEST_ACTION SHIBA_WLAN_PAGE
 #elif defined(HOST_SELECTOR)
 #define TEST_ACTION SHIBA_WLAN_SELECTOR
 #elif defined(HOST_CAPS)
@@ -441,7 +443,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->decode_test == (TEST_ACTION == SHIBA_WLAN_DECODE));
     assert(regs->layout_test == (TEST_ACTION == SHIBA_WLAN_LAYOUT || regs->decode_test));
     assert(regs->assign_test == (TEST_ACTION == SHIBA_WLAN_ASSIGN || regs->layout_test));
-    assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR));
+    assert(regs->page_test == (TEST_ACTION == SHIBA_WLAN_PAGE));
+    assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->selector_test ||
                                regs->bars_test || regs->assign_test));
     assert(regs->inventory_test == (TEST_ACTION == SHIBA_WLAN_INVENTORY || regs->caps_test));
@@ -823,6 +826,8 @@ int main(void)
     name = "endpoint BAR assignment";
 #elif defined(HOST_BARS)
     name = "endpoint BAR sizing";
+#elif defined(HOST_PAGE)
+    name = "BAR0 page switch";
 #elif defined(HOST_SELECTOR)
     name = "BAR0 selector and SPROM control";
 #elif defined(HOST_CAPS)

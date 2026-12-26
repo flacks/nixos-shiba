@@ -26,6 +26,8 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 90U
 #elif defined(HOST_BARS)
 #define BAR_CHECKS 31U
+#elif defined(HOST_PAGE)
+#define BAR_CHECKS 21U
 #elif defined(HOST_SELECTOR)
 #define BAR_CHECKS 7U
 #else
@@ -67,6 +69,9 @@ enum id_case {
 #ifdef HOST_SELECTOR
     SELECTOR_ERROR, SELECTOR_DRIFT, SELECTOR_COMMAND, SELECTOR_POINTER,
 #endif
+#ifdef HOST_PAGE
+    PAGE_RESET, PAGE_DROP, PAGE_READ, PAGE_DRIFT, PAGE_FOREIGN, PAGE_STUCK, PAGE_WRONG_ID,
+#endif
 #ifdef HOST_BARS
     BAR_DROP, BAR_BAD, BAR_DRIFT,
 #elif defined(HOST_ASSIGN)
@@ -87,11 +92,19 @@ static u32 id_bus, id_fields[] = {0, 0, 0, 0, 0xfff, 0, 0};
 static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01000000, 0};
 #ifdef HOST_SELECTOR
 static unsigned selector_reads;
+#ifdef HOST_PAGE
+#include "page-model.h"
+#endif
 
 static u32 selector_read(unsigned i)
 {
     static const unsigned offsets[] = {4, 0x80, 0x88, 4, 0x80, 0x88, 4};
+#ifdef HOST_PAGE
+    static const u32 values[] = {0x00100000, 0x18001000, 0x00080080};
+    if (page_writes) return page_read(i);
+#else
     static const u32 values[] = {0x00100000, 0x18000000, 0x005aa500};
+#endif
     unsigned n = selector_reads++;
     assert(n < ARRAY_SIZE(offsets) && 4 * i == offsets[n]);
     assert(id_reads == 150 + 32 * (CFG_READS + n));
@@ -101,6 +114,9 @@ static u32 selector_read(unsigned i)
     if (id_case == SELECTOR_DRIFT && position + 3 == n) return values[n % 3] ^ 0x1000;
     if (id_case == SELECTOR_COMMAND && (position - 1) / 3 * 3 == n)
         return values[0] | (1U << ((position - 1) % 3));
+#ifdef HOST_PAGE
+    if (id_case == PAGE_RESET && position == n % 3) return values[position] ^ 0x1000U;
+#endif
     return values[n % 3];
 }
 #endif
@@ -157,6 +173,11 @@ static unsigned id_cases(void)
     case SELECTOR_ERROR: return 7;
     case SELECTOR_DRIFT: case SELECTOR_POINTER: return 2;
     case SELECTOR_COMMAND: return 9;
+#ifdef HOST_PAGE
+    case PAGE_RESET: case PAGE_DROP: return 2;
+    case PAGE_READ: case PAGE_DRIFT: return 14;
+    case PAGE_FOREIGN: return 3;
+#endif
 #endif
 #endif
     default: return 1;
@@ -280,6 +301,12 @@ static void id_write(u32 v, void *p)
 {
     static const unsigned sequence[] = {7, 2, 4, 5, 0, 1};
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+#ifdef HOST_PAGE
+    if (p == cfg_word + 0x80 / 4) {
+        page_write(v);
+        return;
+    }
+#endif
 #if defined(HOST_BARS) || defined(HOST_ASSIGN)
     for (unsigned i = 4; i <= 9; i++) {
         if (p == cfg_word + i) {
@@ -323,6 +350,9 @@ static void id_result(int ret, bool uncertain)
     assert((!ret) == (id_case == ID_OK));
     if (id_case == ID_READ) assert(id_reads >= position);
     if (id_case == ID_PMU) assert(id_guards >= position);
+#ifdef HOST_PAGE
+    page_result();
+#endif
     if (id_case == ID_DROP) assert(id_writes + id_undos >= position);
     if (id_case == ID_WRONG_ATU || id_case == ID_WRONG_LINK)
         assert(!id_reads && !id_writes && !id_transactions);
@@ -379,12 +409,19 @@ static void id_result(int ret, bool uncertain)
         if (id_case == SELECTOR_ERROR) extra = position;
         if (id_case == SELECTOR_DRIFT) extra = position + 4;
         if (id_case == SELECTOR_COMMAND) extra = (position - 1) / 3 * 3 + 1;
+#ifdef HOST_PAGE
+        if (id_case >= PAGE_RESET) extra = 7;
+#endif
         if (extra) expected = CFG_READS;
         assert(selector_reads == extra);
 #endif
         assert(id_transactions == expected);
 #ifdef HOST_SELECTOR
         expected += selector_reads;
+#endif
+#ifdef HOST_PAGE
+        /* Each recovery starts with a local check and a vendor ID read. */
+        expected += page_reads + rechecks;
 #endif
 #ifdef HOST_BARS
         expected += bar_reads - bar_writes / 2;

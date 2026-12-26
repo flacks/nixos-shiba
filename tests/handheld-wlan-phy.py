@@ -53,6 +53,7 @@ assert 'debugfs_create_file("shiba-wlan-header", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-layout", 0200,' in source
@@ -93,6 +94,8 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(0, regs->elbi + SHIBA_APP_LTSSM_ENABLE);",
                                "writel(SHIBA_CFG_BUSES, regs->bridge + PCI_PRIMARY_BUS);",
                                "writel(0, regs->bridge + PCI_PRIMARY_BUS);",
+                               "writel(SHIBA_CHIPCOMMON, addr);",
+                               "writel(t->selector[0], addr);",
                                "writel(~0U, addr);", "writel(saved, addr);",
                                "writel(shiba_bar_targets[count], addr);", "writel(t->header[4 + i], addr);",
                                "writel(BIT(31), ctrl);", "writel(0, ctrl);",
@@ -3019,6 +3022,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-DHOST_PAGE",
+                    "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_BARS", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3484,6 +3491,23 @@ for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
     assert bad != selector_report
     invalid += (bad,)
 invalid += ([*selector_report[:12], selector_word, *selector_report[12:]],)
+page_before = "CFG0 selector 80=18001000 88=00080080 passes=2 reads=7 writes=0 cmd=0"
+page_cycle = "CFG0 page 80=18001000/18000000/18001000 88=00080080 reads=14 writes=2 cmd=0 restored=1"
+page_report = [*selector_report[:12], page_before, page_cycle, *selector_report[13:-2],
+               selector_report[-2].replace(" selector ", " page "), perst]
+valid += (page_report,)
+for index, old, new in ((8, "fe03", "fe02"), (12, "18001000", "18000000"),
+                        (12, "00080080", "00080081"), (13, "80=18001000", "80=18002000"),
+                        (13, "/18000000/", "/18001000/"), (13, "/18001000 ", "/18000000 "),
+                        (13, "00080080", "00000000"), (13, "reads=14", "reads=13"),
+                        (13, "writes=2", "writes=3"), (13, "cmd=0", "cmd=2"),
+                        (13, "restored=1", "restored=0"), (-2, " page ", " selector ")):
+    bad = page_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != page_report
+    invalid += (bad,)
+invalid += ([*page_report[:12], page_cycle, page_before, *page_report[14:]],
+            [*page_report[:13], page_cycle, *page_report[13:]])
 valid += (bar_report,)
 for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
                         (12, "ffff8004", "ffffffff"), (12, "ffff8004", "00000004"),
@@ -3804,7 +3828,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
-                    "selector": [selector_report, selector_zero],
+                    "selector": [selector_report, selector_zero], "page": [page_report],
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
 for kind, reports in expected_reports.items():

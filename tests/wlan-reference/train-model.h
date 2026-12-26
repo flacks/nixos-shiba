@@ -292,14 +292,17 @@ static void train_cleanup(int ret)
 #if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
 #ifdef HOST_DECODE
     assert(reports == 32);
-#elif defined(HOST_LAYOUT)
+#elif defined(HOST_LAYOUT) || defined(HOST_PAGE)
     assert(reports == 31);
 #else
     assert(reports == 30);
 #endif
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "
                             "misc=00000000 passes=2 reads=32 restored=1\n"));
-#ifdef HOST_SELECTOR
+#ifdef HOST_PAGE
+    assert(!strcmp(info[11], "CFG0 selector 80=18001000 88=00080080 passes=2 reads=7 writes=0 cmd=0\n"));
+    assert(!strcmp(info[12], "CFG0 page 80=18001000/18000000/18001000 88=00080080 reads=14 writes=2 cmd=0 restored=1\n"));
+#elif defined(HOST_SELECTOR)
     assert(!strcmp(info[11], "CFG0 selector 80=18000000 88=005aa500 passes=2 reads=7 writes=0 cmd=0\n"));
 #elif defined(HOST_DECODE)
     assert(!strcmp(info[11], "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=120 writes=6 restored=6\n"));
