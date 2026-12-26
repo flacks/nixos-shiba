@@ -6819,6 +6819,56 @@ This confirms that Linux can change and restore the visibility
 bit. The link stayed down, so the test leaves the handling of a
 real retry completion unverified.
 
+### Root port INTx masking under reset
+
+The [Linux mask check][intx-mask] toggles Command bit 10 during
+setup. Test that bit on the root port while the Wi-Fi chip is
+off, PERST is low and the link is down. Follow the
+[release preflight](#one-endpoint-reset-release) on a fresh
+USB test boot. Run this once and reboot after any attempt.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-bridge-intx'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect bridge-intx < tools/shiba-wlan-pcie.sh
+```
+
+1. Require the [idle bridge header](#pixel-8-bridge-result) and
+   disabled outbound regions. Read Status at `06`, Command at
+   `04` and the shared dword. Require `0010`, `0000` and `00100000`.
+2. Write `0400` to Command using a 16-bit access. Verify both
+   words and the combined value `00100400`. Restore `0000` with a
+   second 16-bit write. Never write Status. Keep I/O, memory
+   decoding and bus mastering off.
+3. Require the original values and repeat the bridge and
+   isolation checks. If a readback fails, allow a clear only
+   while the complete Type 1 header matches the masked state,
+   all outbound regions are disabled, the PHY is ready, link
+   training and the DBI override are off, and both words still
+   match. Allow at most one retry of the restore. Any failed
+   readback fails the trial even if recovery succeeds.
+
+The [host model](../tests/wlan-reference/atu-stage-model.c)
+exercises 227 read faults, 44 guard failures, 42 faults during
+restore retries and 128 single-bit changes to register values.
+
+### Pixel 8 root INTx result
+
+```text
+DBI INTx 04=0000/0400/0000 06=0010 width=16 writes=2 cmd=0
+```
+
+The Pixel accepted both writes on the first attempt. Status
+remained `0010`. The shared dword read `00100000`, `00100400` and
+`00100000`. The other 22 records matched the
+[bridge test](#pixel-8-bridge-result). UART matched all 23 records.
+PERST stayed low across 182 samples, including 17 as an output.
+The eight isolation checks passed. PMU `3ec8` read `000000c0`
+twice on the regular USB image before and after the trial.
+
+This checks the root port's mask bit only. With Wi-Fi powered off,
+the test cannot establish endpoint behavior or interrupt delivery.
+
 ### Endpoint wake enable test
 
 Use the [release preflight](#one-endpoint-reset-release) on a fresh
@@ -6947,6 +6997,8 @@ Two steps can write configuration space before sizing the BARs.
   devices the modeled 16-bit writes are `0400` and `0000`. Linux
   checks the toggle, but does not verify the restore. Refusing only
   the restore left `0400` in Command with `broken_intx_masking` clear.
+  The [root port trial](#pixel-8-root-intx-result) confirmed the
+  modeled toggle and verified restoration under reset.
 
 Thirteen paired scans cover read-only and writable INTx masks,
 individual write failures and both RRS cases. The two functions
@@ -7373,11 +7425,10 @@ steps to a future host driver.
    confirmed RRS support and zero Command words on both ends.
    The [root port test](#pixel-8-retry-visibility-result) set and
    restored Root Control bit 4 with the endpoint held in reset.
-   Next test [INTx masking](#single-device-setup-before-registration)
-   on the root port under reset. Toggle only Command bit 10
-   (`0000` → `0400` → `0000`) with 16-bit writes and verify Status
-   remains `0010`. Keep decoding and bus mastering off. Test the
-   endpoint separately on a live link, then account for the
+   The [root INTx test](#pixel-8-root-intx-result) verified both
+   Command writes with the link down. Next check the endpoint's
+   mask through CFG0 in L0 and verify both Command words after
+   each write. Keep decoding and bus mastering off. Account for the
    [common-clock retrain](#common-clock-during-link-initialization)
    before allowing a live slot scan. Keep the discovery path read-only.
    The model suggests clearing the host bridge's native LTR flag

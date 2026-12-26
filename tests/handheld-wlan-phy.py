@@ -80,6 +80,7 @@ assert 'debugfs_create_file("shiba-wlan-bridge-mem", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-serr", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-rrs", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-bridge-intx", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -4361,8 +4362,10 @@ bridge_mem_reports = []
 bridge_size_reports = []
 bridge_serr_reports = []
 bridge_rrs_reports = []
+bridge_intx_reports = []
 serr_marker = "DBI SERR 3e=0000/0002/0000 3c=000201ff width=16 writes=2 cmd=0"
 rrs_marker = "DBI RRS 8c=0000/0010/0000 8e=0001 width=16 writes=2 cmd=0"
+intx_marker = "DBI INTx 04=0000/0400/0000 06=0010 width=16 writes=2 cmd=0"
 size_marker = "DBI size 10=ffff0004 14=000000ff 38=ffff8000 1c=e0f0 28=ffffffff pairs=5 restored=5 cmd=0"
 size_zero = "DBI size 10=00000004 14=00000000 38=00000000 1c=0000 28=00000000 pairs=5 restored=5 cmd=0"
 bridge_mem_marker = "DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3"
@@ -4418,7 +4421,19 @@ for tail in (locks[1:], cal_cleanup[1:]):
         bad = [record.replace(field, wrong) for record in rrs_bridge]
         assert bad != rrs_bridge
         invalid += (bad,)
-    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge, rrs_bridge)
+    intx_bridge = [*fixed_pair, *safe_bridge, intx_marker, *tail]
+    bridge_intx_reports.append(intx_bridge)
+    invalid += ([*fixed_pair, *bridge_words, intx_marker, *tail],
+                [*fixed_pair, *safe_bridge, intx_marker, intx_marker, *tail])
+    for field, wrong in (("0000/0400", "0400/0400"), ("0000/0400", "0000/0000"),
+                         ("0400/0000", "0400/0400"), ("04=", "06="), ("06=0010", "06=0000"),
+                         ("width=16", "width=32"), ("writes=2", "writes=3"), ("cmd=0", "cmd=2"),
+                         ("0004=00100000", "0004=00100400"), ("300404=0", "300404=8"),
+                         (intx_marker, "bridge-intx")):
+        bad = [record.replace(field, wrong) for record in intx_bridge]
+        assert bad != intx_bridge
+        invalid += (bad,)
+    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge, rrs_bridge, intx_bridge)
     invalid += ([*fixed_pair, *bridge_words, serr_marker, *tail],)
     for field, wrong in (("0000/0002", "0002/0002"), ("0000/0002", "0000/0042"),
                          ("0002/0000", "0002/0002"), ("3c=000201ff", "3c=00020100"),
@@ -4517,7 +4532,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "link-state": state_reports, "bridge": bridge_reports, "atu-stage": stage_reports,
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports,
                     "bridge-size": bridge_size_reports, "bridge-serr": bridge_serr_reports,
-                    "bridge-rrs": bridge_rrs_reports, "route": route_reports,
+                    "bridge-rrs": bridge_rrs_reports,
+                    "bridge-intx": bridge_intx_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],

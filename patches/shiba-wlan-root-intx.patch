@@ -1,0 +1,170 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index a8faa4de362c178dbe5facc3cebf3fdf743e9cb2..bb4f72a25a4645c4287a92fb1c53f80f2bbfd44b 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -238,6 +238,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The bridge RRS action sets and restores only retry visibility
+ 	  in Root Control. Require the measured Root Capabilities word
+ 	  and check that it stays unchanged.
++	  The bridge INTx test toggles only the interrupt disable bit
++	  in Command. Verify Status without writing it and keep I/O,
++	  memory decoding and bus mastering off.
+ 	  Hold PERST low with Wi-Fi off throughout these tests.
+ 	  A separate timing test requests 26 MHz
+ 	  and L1 substate timing at DBI 0xb40 and 0xb44 under reset,
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index b9ad1733e5f41dd6610fd4b2af435e60d2deb43c..c119747e085bb8d6e225295ac6abd5307bea074a 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -173,6 +173,7 @@ static const struct file_operations shiba_wlan_bridge_mem_fops;
+ static const struct file_operations shiba_wlan_bridge_size_fops;
+ static const struct file_operations shiba_wlan_bridge_serr_fops;
+ static const struct file_operations shiba_wlan_bridge_rrs_fops;
++static const struct file_operations shiba_wlan_bridge_intx_fops;
+ static const struct file_operations shiba_wlan_port_timing_fops;
+ static const struct file_operations shiba_wlan_link_state_fops;
+ static const struct file_operations shiba_wlan_train_fops;
+@@ -319,6 +320,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_bridge_serr_fops);
+ 		debugfs_create_file("shiba-wlan-bridge-rrs", 0200, NULL, NULL,
+ 				    &shiba_wlan_bridge_rrs_fops);
++		debugfs_create_file("shiba-wlan-bridge-intx", 0200, NULL, NULL,
++				    &shiba_wlan_bridge_intx_fops);
+ 		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_timing_fops);
+ 		debugfs_create_file("shiba-wlan-link-state", 0200, NULL, NULL,
+@@ -678,6 +681,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_BRIDGE_SIZE,
+ 	SHIBA_WLAN_BRIDGE_SERR,
+ 	SHIBA_WLAN_BRIDGE_RRS,
++	SHIBA_WLAN_BRIDGE_INTX,
+ 	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_LINK_STATE,
+ 	SHIBA_WLAN_TRAIN,
+@@ -1042,7 +1046,7 @@ static bool shiba_window_test(enum shiba_wlan_action action)
+ {
+ 	return action == SHIBA_WLAN_BRIDGE_MEM || action == SHIBA_WLAN_BRIDGE_SIZE ||
+ 	       action == SHIBA_WLAN_BRIDGE_SERR || action == SHIBA_WLAN_BRIDGE_RRS ||
+-	       shiba_atu_test(action);
++	       action == SHIBA_WLAN_BRIDGE_INTX || shiba_atu_test(action);
+ }
+ 
+ static bool shiba_bridge_test(enum shiba_wlan_action action)
+@@ -1567,6 +1571,7 @@ static int shiba_bridge_mem(struct shiba_phy_io *regs);
+ static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks);
+ static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr);
+ static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header);
++static int shiba_bridge_intx(struct shiba_phy_io *regs, u32 *header);
+ #endif
+ static int shiba_timing_cycle(const struct shiba_phy_io *regs,
+ 			      const struct shiba_phy_pll_trace *t);
+@@ -1759,6 +1764,8 @@ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 		sample = shiba_bridge_serr(regs, trace->cal_bridge, trace->serr);
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_RRS)
+ 		sample = shiba_bridge_rrs(regs, trace->cal_bridge);
++	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_INTX)
++		sample = shiba_bridge_intx(regs, trace->cal_bridge);
+ #endif
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_PORT_TIMING)
+ 		sample = shiba_timing_cycle(regs, trace);
+@@ -2983,6 +2990,68 @@ static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header)
+ 	return -EIO;
+ }
+ 
++/* Only Command may change. The adjacent Status contains W1C bits. */
++static bool shiba_intx_matches(struct shiba_phy_io *regs, u16 command)
++{
++	return readw(regs->bridge + PCI_STATUS) == PCI_STATUS_CAP_LIST &&
++	       readw(regs->bridge + PCI_COMMAND) == command &&
++	       readl(regs->bridge + PCI_COMMAND) == ((PCI_STATUS_CAP_LIST << 16) | command);
++}
++
++/* The idle guard expects Command zero. Before retrying a dropped
++ * restore, allow only our INTx change in the saved Type 1 header.
++ */
++static bool shiba_intx_held(struct shiba_phy_io *regs)
++{
++	u32 expected[ARRAY_SIZE(shiba_bridge_offsets)];
++
++	memcpy(expected, shiba_size_idle, sizeof(expected));
++	expected[0] |= PCI_COMMAND_INTX_DISABLE;
++	return shiba_bridge_offsets[0] == PCI_COMMAND &&
++	       !shiba_pma_setting_check(regs, false) &&
++	       !shiba_bridge_read(regs, expected, true) &&
++	       !readl(regs->elbi + SHIBA_APP_LTSSM_ENABLE) &&
++	       !readl(regs->bridge + 0x8bc) &&
++	       shiba_intx_matches(regs, PCI_COMMAND_INTX_DISABLE);
++}
++
++/* Exercise pci_intx_mask_broken() on the root port under PERST. */
++static int shiba_bridge_intx(struct shiba_phy_io *regs, u32 *header)
++{
++	void __iomem *addr = regs->bridge + PCI_COMMAND;
++	int ret;
++
++	if (regs->clkreq || regs->cfg || regs->retained || regs->layout_test ||
++	    memcmp(header, shiba_size_idle, sizeof(shiba_size_idle)))
++		return -EBUSY;
++	ret = shiba_size_check(regs, header);
++	if (ret)
++		return ret;
++	if (!shiba_intx_matches(regs, 0))
++		return -EBUSY;
++
++	writew(PCI_COMMAND_INTX_DISABLE, addr);
++	if (!shiba_intx_matches(regs, PCI_COMMAND_INTX_DISABLE)) {
++		ret = -EIO;
++		if (!shiba_intx_held(regs))
++			goto unconfirmed;
++	}
++	writew(0, addr);
++	if (!shiba_intx_matches(regs, 0)) {
++		if (!shiba_intx_held(regs))
++			goto unconfirmed;
++		writew(0, addr);
++		if (!shiba_intx_matches(regs, 0))
++			goto unconfirmed;
++		ret = -EAGAIN;
++	}
++	return shiba_size_check(regs, header) ?: ret;
++
++unconfirmed:
++	pr_err("DBI INTx change or restore unconfirmed\n");
++	return -EIO;
++}
++
+ static int shiba_cfg_guard(struct shiba_phy_io *regs, bool routed, bool enabled, u32 mem)
+ {
+ 	int ret = shiba_link_active(regs, routed ? SHIBA_CFG_BUSES : 0, enabled ? BIT(31) : 0, mem);
+@@ -5658,7 +5727,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ 		if (!ret && (action == SHIBA_WLAN_BRIDGE_SIZE ||
+ 			     action == SHIBA_WLAN_BRIDGE_SERR ||
+-			     action == SHIBA_WLAN_BRIDGE_RRS) &&
++			     action == SHIBA_WLAN_BRIDGE_RRS ||
++			     action == SHIBA_WLAN_BRIDGE_INTX) &&
+ 		    memcmp(bridge, shiba_size_idle, sizeof(bridge)))
+ 			ret = -EBUSY;
+ #endif
+@@ -5829,6 +5899,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 				trace.serr[0], trace.serr[1], trace.serr[2]);
+ 		if (action == SHIBA_WLAN_BRIDGE_RRS)
+ 			pr_info("DBI RRS 8c=0000/0010/0000 8e=0001 width=16 writes=2 cmd=0\n");
++		if (action == SHIBA_WLAN_BRIDGE_INTX)
++			pr_info("DBI INTx 04=0000/0400/0000 06=0010 width=16 writes=2 cmd=0\n");
+ 		if (action == SHIBA_WLAN_BRIDGE_MEM)
+ 			pr_info("DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3\n");
+ #endif
+@@ -6977,6 +7049,12 @@ static int shiba_wlan_bridge_rrs_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_rrs_fops, NULL, shiba_wlan_bridge_rrs_set, "%llu\n");
+ 
++static int shiba_wlan_bridge_intx_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_BRIDGE_INTX, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_intx_fops, NULL, shiba_wlan_bridge_intx_set, "%llu\n");
++
+ static int shiba_wlan_port_timing_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_PORT_TIMING, value);

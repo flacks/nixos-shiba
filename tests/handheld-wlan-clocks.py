@@ -93,6 +93,8 @@ assert [line.strip() for line in source.splitlines() if "readw(" in line or "rea
     "serr[2] = readw(addr);", "if (!readw(addr) && !shiba_size_check(regs, header))",
     "return readw(exp + PCI_EXP_RTCAP) == PCI_EXP_RTCAP_RRS_SV &&",
     "readw(exp + PCI_EXP_RTCTL) == ctl &&",
+    "return readw(regs->bridge + PCI_STATUS) == PCI_STATUS_CAP_LIST &&",
+    "readw(regs->bridge + PCI_COMMAND) == command &&",
     "value = readb(regs->cfg + offset);", "value = readw(regs->cfg + offset);"]
 assert "write" not in re.sub(r"/\*.*?\*/", "", ctl_walk, flags=re.S)
 rcb = source[source.index("static int shiba_rcb_check("):source.index("#define SHIBA_BAR0_WIN")]
@@ -110,15 +112,21 @@ assert [line.strip() for line in ext_walk.splitlines() if "shiba_cfg_word(" in l
     "ret = shiba_cfg_word(regs, PCI_VENDOR_ID, &word);",
     "ret = shiba_cfg_word(regs, pos, &word);"]
 assert source.count("shiba_cfg_readback(regs,") == 5
-rrs = source[source.index("static bool shiba_rrs_matches("):source.index("static int shiba_cfg_guard(", source.index("static bool shiba_rrs_matches("))]
+rrs = source[source.index("static bool shiba_rrs_matches("):source.index("static bool shiba_intx_matches(", source.index("static bool shiba_rrs_matches("))]
 assert "void __iomem *addr = regs->bridge + SHIBA_EXP_CAP + PCI_EXP_RTCTL;" in rrs
 assert "u16 enable = PCI_EXP_RTCTL_RRS_SVE;" in rrs
 assert rrs.count("writew(") == 3 and "writel(" not in rrs
 assert "PCI_EXP_RTSTA" not in rrs and "regs->cfg +" not in rrs
+start = source.index("static bool shiba_intx_matches(")
+intx = source[start:source.index("static int shiba_cfg_guard(", start)]
+assert "void __iomem *addr = regs->bridge + PCI_COMMAND;" in intx
+assert intx.count("writew(") == 3 and "writel(" not in intx
+assert "regs->cfg +" not in intx and "PCI_COMMAND_MEMORY" not in intx
 assert [line.strip() for line in source.splitlines() if "writew(" in line] == [
     "writew(probe, addr);", "writew(saved, addr);", "writew(saved, addr);",
     "writew(PCI_BRIDGE_CTL_SERR, addr);", "writew(0, addr);", "writew(0, addr);",
     "writew(enable, addr);", "writew(0, addr);", "writew(0, addr);",
+    "writew(PCI_COMMAND_INTX_DISABLE, addr);", "writew(0, addr);", "writew(0, addr);",
     "writew(target[i], regs->cfg + SHIBA_EP_PM_CAP + PCI_PM_CTRL);",
     "writew(0, regs->cfg + SHIBA_EP_LINK);",
     "writew(0, addr);", "writew(PCI_COMMAND_MEMORY, addr);",
@@ -752,6 +760,8 @@ bridge_serr_setter = source[source.index("static int shiba_wlan_bridge_serr_set"
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_serr_fops")]
 bridge_rrs_setter = source[source.index("static int shiba_wlan_bridge_rrs_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_rrs_fops")]
+bridge_intx_setter = source[source.index("static int shiba_wlan_bridge_intx_set"):source.index(
+    "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_bridge_intx_fops")]
 once = r"""
 #include <stdatomic.h>
 typedef uint64_t u64;
@@ -851,6 +861,7 @@ int main(void)
     assert(shiba_wlan_bridge_size_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_bridge_serr_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_bridge_rrs_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_bridge_intx_set(NULL, 0) == -EINVAL);
     if (ACTION == SHIBA_WLAN_GATE)
         assert(shiba_wlan_gate_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_SOURCE)
@@ -983,6 +994,8 @@ int main(void)
         assert(shiba_wlan_bridge_serr_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_BRIDGE_RRS)
         assert(shiba_wlan_bridge_rrs_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_BRIDGE_INTX)
+        assert(shiba_wlan_bridge_intx_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_POWERED_SEQUENCE)
         assert(shiba_wlan_powered_sequence_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_INPUT)
@@ -1072,6 +1085,7 @@ int main(void)
     assert(shiba_wlan_bridge_size_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_bridge_serr_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_bridge_rrs_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_bridge_intx_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(calls == 1 && successes == (RESULT == 0));
     assert(errors == (ACTION != SHIBA_WLAN_PERST && RESULT != 0));
@@ -1151,6 +1165,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_BRIDGE_SIZE"), ("-EIO", "SHIBA_WLAN_BRIDGE_SIZE"),
                              ("0", "SHIBA_WLAN_BRIDGE_SERR"), ("-EIO", "SHIBA_WLAN_BRIDGE_SERR"),
                              ("0", "SHIBA_WLAN_BRIDGE_RRS"), ("-EIO", "SHIBA_WLAN_BRIDGE_RRS"),
+                             ("0", "SHIBA_WLAN_BRIDGE_INTX"), ("-EIO", "SHIBA_WLAN_BRIDGE_INTX"),
                              ("0", "SHIBA_WLAN_POWERED_SEQUENCE"), ("-EIO", "SHIBA_WLAN_POWERED_SEQUENCE"),
                              ("0", "SHIBA_WLAN_EQ_CYCLE"), ("-EIO", "SHIBA_WLAN_EQ_CYCLE")):
         subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe,
@@ -1164,7 +1179,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
                        linkdown_setter + pending_setter + qch_setter + mnak_setter + port_setter +
                        cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter +
-                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + rom_setter + rom_size_setter + extcfg_setter + extcaps_setter + pcie_ctl_setter + rcb_setter + pci_read_setter + pme_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + erom2_setter + erom2_cores_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + bridge_size_setter + bridge_serr_setter + bridge_rrs_setter + trigger,
+                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + rom_setter + rom_size_setter + extcfg_setter + extcaps_setter + pcie_ctl_setter + rcb_setter + pci_read_setter + pme_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + erom2_setter + erom2_cores_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + bridge_size_setter + bridge_serr_setter + bridge_rrs_setter + bridge_intx_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
 controls = re.findall(r'debugfs_create_file\("shiba-wlan-[\w-]+", 0200, NULL, NULL,\s+&shiba_wlan_(\w+)_fops', source)

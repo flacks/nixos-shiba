@@ -145,8 +145,10 @@ header on each side. The [root port](docs/wlan-pcie.md#pixel-8-retry-control-res
 advertises retry visibility. With Wi-Fi held in reset, the Pixel
 [enabled and restored it](docs/wlan-pcie.md#pixel-8-retry-visibility-result)
 using two 16-bit writes. The root Command word stayed zero.
+A separate [root INTx test](docs/wlan-pcie.md#pixel-8-root-intx-result)
+toggled Command bit 10 and restored it with Status unchanged.
 The [host model](docs/wlan-pcie.md#single-device-setup-before-registration)
-also predicts four interrupt mask writes and a separate
+also predicts an endpoint interrupt mask check and a
 [link retrain](docs/wlan-pcie.md#common-clock-during-link-initialization)
 during PCI discovery and link initialization.
 Linux's [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
