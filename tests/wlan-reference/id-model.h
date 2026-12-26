@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model the measured root port and a single 4 KiB CFG0 window. */
-#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS) || defined(HOST_PCIE_CTL)
 #define CFG_READS 32U
 static const unsigned cap_order[] = {0x48, 0x58, 0x68, 0xac};
 static const u32 cap_words[] = {0xfe035801, 0x008a6805, 0x0038ac09, 0x00020010};
@@ -30,6 +30,8 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 21U
 #elif defined(HOST_EXTCAPS)
 #define BAR_CHECKS 37U
+#elif defined(HOST_PCIE_CTL)
+#define BAR_CHECKS 27U
 #elif defined(HOST_ROM_SIZE)
 #define BAR_CHECKS 14U
 #elif defined(HOST_SELECTOR)
@@ -123,6 +125,9 @@ enum id_case {
 #ifdef HOST_CAPS
     CAPS_RESET, CAPS_BAD, CAPS_LOOP, CAPS_LONG, CAPS_DRIFT,
 #endif
+#ifdef HOST_PCIE_CTL
+    CTL_ERROR, CTL_COMMAND, CTL_POINTER, CTL_CHANGE, CTL_ONES, CTL_LANE,
+#endif
 #ifdef HOST_EXTCAPS
     EXT_ERROR, EXT_COMMAND, EXT_ID, EXT_FIRST, EXT_BAD, EXT_LONG, EXT_DRIFT, EXT_POINTER,
 #endif
@@ -179,6 +184,44 @@ static enum id_case id_case;
 static unsigned int id_reads, id_guards, id_writes, id_undos, id_transactions;
 static u32 id_bus, id_fields[] = {0, 0, 0, 0, 0xfff, 0, 0};
 static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01000000, 0};
+#ifdef HOST_PCIE_CTL
+static unsigned ctl_reads;
+static const unsigned ctl_pair[] = {4, 5, 7, 8, 10, 11};
+static const unsigned ctl_lane[] = {1, 2, 3, 6, 9, 12};
+
+static u32 ctl_read(void *p, unsigned width)
+{
+    static const unsigned offsets[] = {
+        4, 6, 0x3d, 0x3c, 0xb0, 0xb4, 0xb4, 0xb8, 0xbc, 0xbc, 0xd0, 0xd4, 0xd4,
+    };
+    static const unsigned widths[] = {4, 2, 1, 1, 4, 4, 2, 4, 4, 2, 4, 4, 2};
+    static const u32 values[] = {
+        0x00100000, 0x10, 1, 0, 0x10008001, 0x000120e0, 0x20e0,
+        0x13, 0x30110048, 0x48, 0x800, 0x0400, 0x0400,
+    };
+    unsigned n = ctl_reads++, slot = n % 13;
+    assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+    assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
+    assert(n < BAR_CHECKS && p == (unsigned char *)cfg_word + offsets[slot]);
+    assert(width == widths[slot]);
+    assert(id_reads == 150 + 32 * (CFG_READS + n));
+    assert(id_guards == 10 + 2 * (CFG_READS + n));
+    assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    if (id_case == CTL_ERROR && n + 1 == position)
+        return width == 1 ? 0xff : width == 2 ? 0xffff : ~0U;
+    if (id_case == CTL_COMMAND && n == 13 * ((position - 1) / 3))
+        return values[0] | (1U << ((position - 1) % 3));
+    if (id_case == CTL_CHANGE && n == 13 + ctl_pair[position - 1])
+        return values[slot] ^ 1;
+    if (id_case == CTL_ONES && n == 5 + (position - 1) * 3)
+        return 0x1234ffff;
+    if (id_case == CTL_LANE && n == 13 * ((position - 1) / 6) + ctl_lane[(position - 1) % 6])
+        return values[slot] ^ 1;
+    /* Changes confined to the upper status halves must not change the controls. */
+    if (n >= 13 && (slot == 5 || slot == 8 || slot == 11)) return values[slot] ^ 0x80000000;
+    return values[slot];
+}
+#endif
 #ifdef HOST_EXTCAPS
 static const unsigned ext_offset[] = {
     0x100, 0x13c, 0x148, 0x158, 0x168, 0x178, 0x188, 0x198,
@@ -390,6 +433,14 @@ static unsigned id_cases(void)
     case CAPS_BAD: return 6;
     case CAPS_LOOP: return 3;
     case CAPS_DRIFT: return 3;
+#ifdef HOST_PCIE_CTL
+    case CTL_ERROR: return BAR_CHECKS;
+    case CTL_COMMAND: return 9;
+    case CTL_POINTER: return 1;
+    case CTL_CHANGE: return ARRAY_SIZE(ctl_pair);
+    case CTL_ONES: return 3;
+    case CTL_LANE: return 2 * ARRAY_SIZE(ctl_lane);
+#endif
 #ifdef HOST_EXTCAPS
     case EXT_ERROR: return BAR_CHECKS;
     case EXT_COMMAND: return 9;
@@ -484,6 +535,9 @@ static u32 id_read(void *p)
         if (p != cfg_word + i) continue;
         static const u32 unavailable[] = {~0U, 0, 0xffff0001, 0x1234ffff};
         assert(id_writes == 6 && !id_undos);
+#ifdef HOST_PCIE_CTL
+        if (id_transactions == CFG_READS) return ctl_read(p, 4);
+#endif
 #ifdef HOST_EXTCAPS
         if (id_transactions == CFG_READS) return ext_read(i);
 #endif
@@ -542,6 +596,9 @@ static u32 id_read(void *p)
             return bad[position-1];
         }
         if (id_case == CAPS_LOOP && index == 14) return (cap_order[position-1] << 8) | 1;
+#ifdef HOST_PCIE_CTL
+        if (id_case == CTL_POINTER && index == 14) return 0x0038b009;
+#endif
 #ifdef HOST_EXTCAPS
         if (id_case == EXT_POINTER && index == 14) return 0x00388009;
 #endif
@@ -549,7 +606,7 @@ static u32 id_read(void *p)
         if (id_case == SELECTOR_POINTER && index == 14)
             return position == 1 ? 0x00388009 : 0x00388809;
 #endif
-#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS) || defined(HOST_PCIE_CTL)
         /* Stable list that differs only in the final capability word. */
         if (id_case == CAPS_LONG && index == 15) return word ^ 0x10000;
 #else
@@ -746,6 +803,19 @@ static void id_result(int ret, bool uncertain)
 #elif defined(HOST_ASSIGN)
         if (id_case >= ASSIGN_DROP) expected = CFG_READS;
 #endif
+#ifdef HOST_PCIE_CTL
+        unsigned extra = 0;
+        if (id_case == CAPS_LONG) expected = 16;
+        if (id_case == CTL_POINTER) expected = 15;
+        if (id_case == ID_OK) extra = BAR_CHECKS;
+        if (id_case == CTL_ERROR) extra = position;
+        if (id_case == CTL_COMMAND) extra = 13 * ((position - 1) / 3) + 1;
+        if (id_case == CTL_CHANGE) extra = 14 + ctl_pair[position - 1];
+        if (id_case == CTL_ONES) extra = 6 + (position - 1) * 3;
+        if (id_case == CTL_LANE) extra = 13 * ((position - 1) / 6) + ctl_lane[(position - 1) % 6] + 1;
+        if (extra) expected = CFG_READS;
+        assert(ctl_reads == extra);
+#endif
 #ifdef HOST_EXTCAPS
         unsigned extra = 0;
         if (id_case == CAPS_LONG) expected = 16;
@@ -790,6 +860,9 @@ static void id_result(int ret, bool uncertain)
         assert(selector_reads == extra);
 #endif
         assert(id_transactions == expected);
+#ifdef HOST_PCIE_CTL
+        expected += ctl_reads;
+#endif
 #ifdef HOST_EXTCAPS
         expected += ext_reads;
 #endif

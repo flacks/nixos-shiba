@@ -3042,9 +3042,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-nine write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 67 controls
+and config checker take `--wlan-release-test`. All 68 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3064,6 +3064,7 @@ The [training test](#first-training-attempt),
 [ROM and interrupt header test](#expansion-rom-and-interrupt-header),
 [extended configuration test](#first-extended-configuration-word),
 [extended list test](#extended-capability-list),
+[PCIe control test](#pcie-controls-and-access-widths),
 [BAR0 selector test](#reading-the-bar0-selector),
 [ROM sizing test](#sizing-the-expansion-rom),
 [ChipCommon page test](#selecting-the-chipcommon-page),
@@ -6116,6 +6117,71 @@ remained at `05` through six restore pairs, and all eight checks
 after isolation passed. PMU `3ec8` read `000004c0` after isolation
 and `000000c0` twice after the regular NixOS USB reboot.
 
+### PCIe controls and access widths
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+The `pcie-ctl` action uses the same widths as the [generic PCI
+configuration reader][cfg-lanes] and [DesignWare reader][dw-read-width].
+It never writes the endpoint or accesses BAR memory.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pcie-ctl'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect pcie-ctl < tools/shiba-wlan-pcie.sh
+```
+
+1. Require the measured reset inventory and the [known capability
+   chain](#pixel-8-endpoint-capability-result) on both passes.
+   Take the PCIe v2 capability offset `ac` from the validated list.
+2. Require command/status `00100000` before, between and after
+   two passes. In each pass compare the 16-bit status at `06` with
+   the upper half of the command/status dword. Read the interrupt
+   pin and line at `3d` and `3c` as bytes in that order. Require
+   pin 1 and line 0 from the [earlier header](#pixel-8-rom-and-interrupt-result).
+3. For each of the three capability/control pairs, read both
+   dwords, then read the control again as a 16-bit word. Match
+   the low half and compare capabilities and controls across
+   passes. The upper status halves may change. Reject all-ones
+   reads, mismatches and route changes.
+4. The 27 extra reads comprise three command checks plus two
+   passes of 12 reads each. Restore the route, assert PERST, stop
+   the link and verify isolation. Restart into regular NixOS to
+   check PMU bit 10.
+
+The driver passed 2,389 simulated boots. The model checks the
+address, width and route of each access, injects a failure at every
+read and covers changing controls, wrong byte lanes, a redirected
+capability pointer and changes confined to status bits.
+
+### Pixel 8 PCIe control result
+
+The first 32 reads matched the reset inventory and capability
+headers. Both passes over the PCIe controls matched. The interrupt
+bytes agreed with the earlier dword, the upper status word matched
+and all six 16-bit control reads matched the low half of the
+corresponding dword. Command/status stayed `00100000`.
+
+```text
+CFG0 pcie-ctl 06=0010 3d=01 3c=00 passes=2 reads=27 writes=0 cmd=0
+CFG0 pcie b0=10008f82 b4=2c10 b8=0046f813 bc=0000 d0=0009081f d4=0000
+```
+
+| PCIe field | Offset | Readback | Interpretation |
+| --- | --- | --- | --- |
+| Device Capabilities | `b0` | `10008f82` | 512-byte maximum payload supported, extended tags unsupported |
+| Device Control | `b4` | `2c10` | 128-byte payload, 512-byte maximum read request, relaxed ordering enabled |
+| Link Capabilities | `b8` | `0046f813` | Gen3 ×1 advertised, L1 supported |
+| Link Control | `bc` | `0000` | ASPM off, 64-byte read completion boundary, clock power management off |
+| Device Capabilities 2 | `d0` | `0009081f` | Latency Tolerance Reporting supported |
+| Device Control 2 | `d4` | `0000` | Latency Tolerance Reporting disabled |
+
+The link reached Gen1 ×1 L0 in two polls. All 34 records matched
+UART. PERST was high in 9 of 182 samples. The route and bus numbers
+returned to idle, the stop state stayed at `05` through six restore
+pairs and all eight isolation checks passed. PMU `3ec8` read
+`000004c0` after isolation and `000000c0` twice after the regular
+NixOS USB reboot.
+
 ### Boundary before enumeration
 
 The [scan][scan-device] starts with the vendor and device IDs.
@@ -6134,10 +6200,22 @@ Device Capabilities 2 and Device Control 2 and can enable reporting
 depending on the host and upstream path. [Resizable BAR setup][scan-rebar]
 caches the capability offset. It leaves BAR sizes alone at that step.
 
+For the measured device, [extended tag setup][scan-tags] exits
+because `b0` bit 5 is clear. Linux [compares payload settings][scan-payload]
+with the upstream port. Its payload setting is still unknown.
+[Relaxed ordering][scan-ordering] is enabled on the endpoint and
+Linux can clear it if the root port has the corresponding quirk.
+This kernel has `CONFIG_PCIEASPM=y`. With `d0` bit 11 set and `d4`
+bit 10 clear, enabling LTR depends on native control and an
+[upstream LTR path][scan-ltr-path]. The [earlier root port
+snapshot](#pixel-8-root-port-result) saw `098` clear before link
+training. It did not establish root port LTR support.
+
 [Type 0 setup][type0-setup] [reads the interrupt pin][read-irq] at
 `3d` and, for a nonzero pin, the line at `3c`. The paired reads above
-cover both fields in a single dword. Linux uses byte accesses here.
-It then calls [`pci_read_bases()`][read-bases] for all six BARs and
+cover both fields in a single dword. The [access width test](#pcie-controls-and-access-widths)
+uses the same byte accesses as Linux.
+Linux then calls [`pci_read_bases()`][read-bases] for all six BARs and
 the expansion ROM. [Sizing][size-bars] saves the original word, writes a mask,
 reads the response and restores the original word. The [BAR test](#sizing-the-memory-bars)
 covered the six standard words at `10` through `24`. Linux also
@@ -6152,7 +6230,18 @@ at DBI `80` has this bit clear. The endpoint's PCIe capability
 starts at `ac`, placing [Link Control][link-field] at `bc`.
 The [locked accessor][rcb-lock] uses a [16-bit read and write][rcb-write]
 even if the bit already matches. Keep the adjacent Link Status at
-`be` out of the write. The ROM test never reads or writes `bc`.
+`be` out of the write. The endpoint read `0000` at `bc`, so the RCB
+bits already match.
+
+The root port also needs its own checks. Its [Type 1 header](#pixel-8-bridge-result)
+has class zero and command zero. The generic DesignWare setup
+[programs the class][rc-class] and [enables I/O, memory decoding
+and bus mastering][rc-command]. Even a [Type 1 scan][scan-type1]
+can size the two local BARs and the bridge ROM. For the measured
+window fields Linux would probe the [I/O range][scan-io-range] at
+`1c` and [upper prefetchable base][scan-pref-high] at `28` with
+temporary writes. These operations are separate from the endpoint
+configuration reads.
 
 Even with `preserve_config` set,
 [`pci_host_probe()`][host-probe] scans before claiming resources
@@ -6179,6 +6268,17 @@ steps to a future host driver.
 [scan-rcb]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2445
 [rcb-lock]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/linux/pci.h#L1385
 [rcb-write]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L520
+[scan-ordering]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2366
+[rc-class]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/controller/dwc/pcie-designware-host.c#L1166
+[rc-command]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/controller/dwc/pcie-designware-host.c#L1145
+[scan-type1]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2168
+[scan-io-range]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L521
+[scan-pref-high]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L560
+[cfg-lanes]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L97
+[dw-read-width]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/controller/dwc/pcie-designware.c#L349
+[scan-payload]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2235
+[scan-tags]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2273
+[scan-ltr-path]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1346
 [rom-mask]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L120
 [rom-empty]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L259
 [size-bars]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L166
@@ -6214,11 +6314,14 @@ steps to a future host driver.
 2. Prepare for a Linux PCI scan. The [interface inventory](#pixel-8-erom1-interface-result)
    covers all 66 advertised interfaces and the [extended list](#pixel-8-extended-list-result)
    ends at `300`. The [ROM mask](#pixel-8-rom-sizing-result) read zero.
-   Next, compare endpoint Link Control at `bc` with the local word at
-   `80` and check Device Control at `b4` and Device Control 2 at `d4`
-   before allowing [PCI core configuration](#boundary-before-enumeration).
-   Keep the existing BAR sizes. Check the host bridge configuration
-   accessors for byte and word transfers before registration.
+   The [endpoint control test](#pixel-8-pcie-control-result) verified
+   byte, word and dword reads. Next, exercise the host configuration
+   read path for the root port and `01:00.0`. Compare root Device
+   Control at `78` and Device Capabilities 2 at `94` with the
+   endpoint. Reject other device numbers and misaligned accesses
+   before touching hardware. Account for [PCI core and root port
+   writes](#boundary-before-enumeration) before registration.
+   Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Verify [interrupt delivery](#channel-1-interrupt-routing)

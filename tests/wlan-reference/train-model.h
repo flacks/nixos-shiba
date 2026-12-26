@@ -289,7 +289,7 @@ static void train_cleanup(int ret)
     }
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
-#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS)
+#if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR) || defined(HOST_EXTCAPS) || defined(HOST_PCIE_CTL)
 #ifdef HOST_EROM2_CORES
     assert(reports == 104);
 #elif defined(HOST_EROM2)
@@ -308,6 +308,8 @@ static void train_cleanup(int ret)
     assert(reports == 35);
 #elif defined(HOST_EXTCAPS)
     assert(reports == 46);
+#elif defined(HOST_PCIE_CTL)
+    assert(reports == 31);
 #elif defined(HOST_DECODE)
     assert(reports == 32);
 #elif defined(HOST_LAYOUT) || defined(HOST_PAGE) || defined(HOST_ROM_SIZE)
@@ -333,6 +335,9 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[11], "CFG0 rom 30=12345000 3c=005a04fe passes=2 reads=7 writes=0 cmd=0\n"));
 #elif defined(HOST_EXTCFG)
     assert(!strcmp(info[11], "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0\n"));
+#elif defined(HOST_PCIE_CTL)
+    assert(!strcmp(info[11], "CFG0 pcie-ctl 06=0010 3d=01 3c=00 passes=2 reads=27 writes=0 cmd=0\n"));
+    assert(!strcmp(info[12], "CFG0 pcie b0=10008001 b4=20e0 b8=00000013 bc=0048 d0=00000800 d4=0400\n"));
 #elif defined(HOST_EXTCAPS)
     assert(!strcmp(info[11], "CFG0 extcaps 00=444414e4 count=16 passes=2 reads=37 writes=0 cmd=0\n"));
     for (unsigned i = 0; i < 16; i++) {

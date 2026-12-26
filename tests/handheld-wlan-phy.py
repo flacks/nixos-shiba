@@ -56,6 +56,7 @@ assert 'debugfs_create_file("shiba-wlan-rom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rom-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
@@ -1415,6 +1416,10 @@ static u32 gen3_read(void *p)
     assert(0);
     return 0;
 }
+#ifndef HOST_PCIE_CTL
+#define readb(p) ((void)(p), assert(0), 0U)
+#define readw(p) ((void)(p), assert(0), 0U)
+#endif
 static u32 readl(void *p)
 {
     if (timing_active) return timing_read(p);
@@ -3106,6 +3111,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_EXTCAPS", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_SELECTOR", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3641,6 +3649,30 @@ for index, old, new in ((12, "30=00000000", "30=00000800"), (12, "3c=00000100", 
 invalid += ([*sized_rom[:12], *sized_rom[13:]], [*sized_rom[:13], *sized_rom[14:]],
             [*sized_rom[:12], rom_mask, measured_rom, *sized_rom[14:]],
             [*sized_rom[:13], rom_mask, *sized_rom[13:]])
+ctl_width = "CFG0 pcie-ctl 06=0010 3d=01 3c=00 passes=2 reads=27 writes=0 cmd=0"
+ctl_values = "CFG0 pcie b0=10008001 b4=20e0 b8=00000013 bc=0048 d0=00000800 d4=0400"
+ctl_report = [*bar_report[:12], ctl_width, ctl_values, *bar_report[13:-2],
+              bar_report[-2].replace(" bars ", " pcie-ctl "), perst]
+ctl_zero = ctl_report.copy()
+ctl_zero[13] = "CFG0 pcie b0=00000000 b4=0000 b8=00000000 bc=0000 d0=00000000 d4=0000"
+valid += (ctl_report, ctl_zero)
+for index, old, new in ((10, "0038ac09", "0038ac01"), (12, "06=0010", "06=1000"),
+                        (12, "3d=01", "3d=00"), (12, "3c=00", "3c=01"), (12, "passes=2", "passes=1"),
+                        (12, "reads=27", "reads=26"), (12, "writes=0", "writes=1"), (12, "cmd=0", "cmd=1"),
+                        (13, "bc=", "be="), (13, "d0=", "d4="), (13, "0048", "0x48"),
+                        (-2, " pcie-ctl ", " extcfg ")):
+    bad = ctl_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != ctl_report
+    invalid += (bad,)
+for field in ctl_values.split()[2:]:
+    for value in ("f" * (len(field) - 3), field[4:], "0" + field[3:]):
+        bad = ctl_report.copy()
+        bad[13] = bad[13].replace(field, field[:3] + value)
+        invalid += (bad,)
+invalid += ([*ctl_report[:12], *ctl_report[13:]], [*ctl_report[:13], *ctl_report[14:]],
+            [*ctl_report[:12], ctl_values, ctl_width, *ctl_report[14:]],
+            [*ctl_report[:13], ctl_values, *ctl_report[13:]])
 extcfg_word = "CFG0 extcfg 00=444414e4 100=18010001 passes=2 reads=7 writes=0 cmd=0"
 extcfg_report = [*bar_report[:12], extcfg_word, *bar_report[13:-2],
                  bar_report[-2].replace(" bars ", " extcfg "), perst]
@@ -4253,6 +4285,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "rom": [rom_report, rom_zero],
                     "rom-size": rom_sizes,
                     "extcfg": [extcfg_report, extcfg_zero],
+                    "pcie-ctl": [ctl_report, ctl_zero],
                     "extcaps": [ext_short, ext_list, ext_long],
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,

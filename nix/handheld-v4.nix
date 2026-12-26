@@ -168,6 +168,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-extcfg.patch
       ../patches/shiba-wlan-extcaps.patch
       ../patches/shiba-wlan-rom-size.patch
+      ../patches/shiba-wlan-pcie-ctl.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

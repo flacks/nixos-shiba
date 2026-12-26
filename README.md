@@ -106,11 +106,16 @@ That accounts for all **66 advertised interfaces**. Two
 found the expansion ROM disabled at base zero and interrupt pin
 INTA with line zero. All [eight extended capabilities](docs/wlan-pcie.md#pixel-8-extended-list-result)
 matched across two passes. They include Latency Tolerance Reporting,
-Resizable BAR and L1 PM Substates. The headers give no current
-settings. The [disabled ROM sizing test](docs/wlan-pcie.md#pixel-8-rom-sizing-result)
+Resizable BAR and L1 PM Substates. The [disabled ROM sizing test](docs/wlan-pcie.md#pixel-8-rom-sizing-result)
 returned zero and verified the original header twice. Linux would
-assign no ROM resource from this response. Linux PCI enumeration,
-interrupt delivery and Wi-Fi networking remain untested.
+assign no ROM resource from this response.
+
+The [PCIe control test](docs/wlan-pcie.md#pixel-8-pcie-control-result)
+verified byte, 16-bit and 32-bit configuration reads at the Wi-Fi
+endpoint. It reported a 128-byte payload setting and a 64-byte read
+completion boundary matching the root port. L1 and latency reporting
+were supported and disabled. Linux PCI enumeration, interrupt delivery
+and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

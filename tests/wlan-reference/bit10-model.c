@@ -45,6 +45,8 @@
 #define TEST_ACTION SHIBA_WLAN_EXTCFG
 #elif defined(HOST_EXTCAPS)
 #define TEST_ACTION SHIBA_WLAN_EXTCAPS
+#elif defined(HOST_PCIE_CTL)
+#define TEST_ACTION SHIBA_WLAN_PCIE_CTL
 #elif defined(HOST_SELECTOR)
 #define TEST_ACTION SHIBA_WLAN_SELECTOR
 #elif defined(HOST_CAPS)
@@ -442,6 +444,10 @@ static void write_bit10(u32 v, void *p)
 #define regmap_read observe
 #define usleep_range c800_delay
 #define readl read_bit10
+#ifdef HOST_PCIE_CTL
+#define readb(p) ctl_read(p, 1)
+#define readw(p) ctl_read(p, 2)
+#endif
 #define writel write_bit10
 #ifdef HOST_DECODE
 #define writew decode_write
@@ -484,10 +490,11 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->rom_test == (TEST_ACTION == SHIBA_WLAN_ROM || regs->rom_size_test));
     assert(regs->extcfg_test == (TEST_ACTION == SHIBA_WLAN_EXTCFG));
     assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS));
+    assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->rom_test || regs->extcfg_test ||
-                               regs->extcaps_test || regs->selector_test || regs->bars_test ||
-                               regs->assign_test));
+                               regs->extcaps_test || regs->pcie_ctl_test || regs->selector_test ||
+                               regs->bars_test || regs->assign_test));
     assert(regs->inventory_test == (TEST_ACTION == SHIBA_WLAN_INVENTORY || regs->caps_test));
     assert(regs->header_test == (TEST_ACTION == SHIBA_WLAN_HEADER || regs->inventory_test));
     assert(regs->windows_test == (TEST_ACTION == SHIBA_WLAN_WINDOWS));
@@ -901,6 +908,8 @@ int main(void)
     name = "extended configuration header";
 #elif defined(HOST_EXTCAPS)
     name = "extended capability list";
+#elif defined(HOST_PCIE_CTL)
+    name = "PCIe control and access width";
 #elif defined(HOST_SELECTOR)
     name = "BAR0 selector and SPROM control";
 #elif defined(HOST_CAPS)
