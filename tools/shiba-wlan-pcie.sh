@@ -16,10 +16,10 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,train,train-timeout,route,windows,id,header,inventory,caps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,bars,assign,layout,decode}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,train,train-timeout,route,windows,id,header,inventory,caps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -174,6 +174,7 @@ training_records() {
             } else if ($7 ~ /^offset=/) {
                 entry++
                 exact = (exact && dap && entry < 35 && $0 == fields sprintf(" offset=%03x",8 * entry))
+                last_pair = (exact && entry == 34 && core == "1820043b" && iface == "00001430")
                 print (exact ? "erom1-row" : "invalid")
             } else {
                 exact = (first_pair && exact && $0 == fields " reads=4 writes=0 cfg_checks=15 stable=1")
@@ -188,18 +189,23 @@ training_records() {
             next
         }
         /^BAR0 iface-data / {
-            # Fixed byte range 0x118..0x27b, four words per row except the last.
+            # Core interfaces follow the whole EROM1 inventory. Router
+            # interfaces follow DAP alone, with a single word on the last row.
+            base = entry ? 636 : 280
+            rows = entry ? 28 : 23
             n = split(substr($3,5), values, "/")
-            exact = (dap && iface_row < 23 && n == (iface_row == 22 ? 1 : 4) &&
-                     $0 == sprintf("BAR0 iface-data %03x=",280 + 16 * iface_row) substr($3,5))
+            exact = (dap && (!entry || last_pair) && iface_row < rows && n == (!entry && iface_row == rows - 1 ? 1 : 4) &&
+                     $0 == sprintf("BAR0 iface-data %03x=",base + 16 * iface_row) substr($3,5))
             for (j = 1; j <= n; j++) {
-                off = 280 + 16 * iface_row + 4 * (j - 1)
+                off = base + 16 * iface_row + 4 * (j - 1)
                 # Match the PCIE2 slave descriptor before accepting an all-ones limit.
                 limit = ((off == 372 || (off == 376 && rom[372] == "ffffffff")) &&
                          rom[356] == "610001c0" && rom[360] == "08000013" &&
                          rom[364] == "00000020" && rom[368] == "80000000")
                 if (length(values[j]) != 8 || values[j] !~ /^[0-9a-f]+$/ ||
                     (values[j] == "ffffffff" && !limit))
+                    exact = 0
+                if (off == 1076 && values[j] != "08000110" && values[j] != "28000110")
                     exact = 0
                 rom[off] = values[j]
             }
@@ -209,6 +215,8 @@ training_records() {
         }
         /^BAR0 interfaces / {
             exact = (dap && iface_row == 23 && $0 == "BAR0 interfaces words=89 last=278 reads=178 writes=0 cfg_checks=534 stable=1")
+            if (entry)
+                exact = (last_pair && iface_row == 28 && $0 == "BAR0 interfaces words=112 last=438 reads=224 writes=0 cfg_checks=672 stable=1")
             print (exact ? "iface-table" : "invalid")
             next
         }
@@ -282,6 +290,7 @@ check_snapshot() {
                 s|^Powered coreinfo CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|coreinfo|
                 s|^Powered erom1 CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|erom1|
                 s|^Powered erom2 CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|erom2|
+                s|^Powered erom2-cores CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|erom2-cores|
                 s|^Powered bars CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|bars|
                 s|^Powered assign CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|assign|
                 s|^Powered layout CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|layout|
@@ -417,11 +426,12 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/cfg-decoding/cfg-layout/cfg-decode/chip-id/erom2/router-page/oobr-count/erom1-page/first-pair/((status/[^/]+/){13})baseline/@/complete-coreinfo/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/cfg-decoding/cfg-layout/cfg-decode/chip-id/erom2/router-page/oobr-count/erom1-page/first-pair/(erom1-row/){34}erom1-table/((status/[^/]+/){13})baseline/@/complete-erom1/\2baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/cfg-decoding/cfg-layout/cfg-decode/chip-id/erom2/router-page/oobr-count/erom1-page/first-pair/(iface-row/){23}iface-table/((status/[^/]+/){13})baseline/@/complete-erom2/\2baseline/@
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/cfg-decoding/cfg-layout/cfg-decode/chip-id/erom2/router-page/oobr-count/erom1-page/first-pair/(erom1-row/){34}erom1-table/(iface-row/){28}iface-table/((status/[^/]+/){13})baseline/@/complete-erom2-cores/\3baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-sized/((status/[^/]+/){13})baseline/@/complete-bars/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-assigned/((status/[^/]+/){13})baseline/@/complete-assign/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-combined/cfg-layout/((status/[^/]+/){13})baseline/@/complete-layout/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-decoding/cfg-layout/cfg-decode/((status/[^/]+/){13})baseline/@/complete-decode/\1baseline/@
-                /\/(state-pulse|complete-decode|complete-layout|complete-assign|complete-bars|complete-erom1|complete-erom2|complete-coreinfo|complete-oobr|complete-oobr-cores|complete-erom|complete-chipid|complete-page|complete-selector|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
+                /\/(state-pulse|complete-decode|complete-layout|complete-assign|complete-bars|complete-erom1|complete-erom2|complete-erom2-cores|complete-coreinfo|complete-oobr|complete-oobr-cores|complete-erom|complete-chipid|complete-page|complete-selector|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -453,6 +463,7 @@ status
     coreinfo_report="$isolated/active-retained/complete-coreinfo/${train_tail%train/perst/}coreinfo/perst/"
     erom1_report="$isolated/active-retained/complete-erom1/${train_tail%train/perst/}erom1/perst/"
     erom2_report="$isolated/active-retained/complete-erom2/${train_tail%train/perst/}erom2/perst/"
+    erom2_cores_report="$isolated/active-retained/complete-erom2-cores/${train_tail%train/perst/}erom2-cores/perst/"
     bars_report="$isolated/active-retained/complete-bars/${train_tail%train/perst/}bars/perst/"
     assign_report="$isolated/active-retained/complete-assign/${train_tail%train/perst/}assign/perst/"
     layout_report="$isolated/active-retained/complete-layout/${train_tail%train/perst/}layout/perst/"
@@ -507,6 +518,8 @@ status
         [ "$result" = "$assign_report" ] || fail 'missing BAR assignment or configuration rollback'
     elif [ "$expected" = bars ]; then
         [ "$result" = "$bars_report" ] || fail 'missing BAR sizing or configuration rollback'
+    elif [ "$expected" = erom2-cores ]; then
+        [ "$result" = "$erom2_cores_report" ] || fail 'incomplete EROM1 core interface data or rollback'
     elif [ "$expected" = erom2 ]; then
         [ "$result" = "$erom2_report" ] || fail 'incomplete EROM2 interface data or rollback'
     elif [ "$expected" = erom1 ]; then
@@ -548,7 +561,7 @@ status
         esac
     fi
     case "$result" in
-        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
+        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$erom2_cores_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\

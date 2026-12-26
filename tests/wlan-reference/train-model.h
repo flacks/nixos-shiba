@@ -290,7 +290,9 @@ static void train_cleanup(int ret)
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
 #if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
-#ifdef HOST_EROM2
+#ifdef HOST_EROM2_CORES
+    assert(reports == 104);
+#elif defined(HOST_EROM2)
     assert(reports == 64);
 #elif defined(HOST_EROM1)
     assert(reports == 75);
@@ -358,12 +360,28 @@ static void train_cleanup(int ret)
 #elif defined(HOST_EROM1)
     assert(!strcmp(info[21], "BAR0 coreinfo=00000065 iface=0000227c id=865 rev=0 interfaces=2 reads=4 writes=0 cfg_checks=15 stable=1\n"));
     for (unsigned i = 1; i < 35; i++) {
+#ifdef HOST_EROM2_CORES
+        if (i == 34) {
+            assert(!strcmp(info[55], "BAR0 coreinfo=1820043b iface=00001430 id=43b rev=0 interfaces=1 offset=110\n"));
+            continue;
+        }
+#endif
         char row[128];
         snprintf(row, sizeof(row), "BAR0 coreinfo=%08x iface=%08x id=%03x rev=33 interfaces=4 offset=%03x\n",
                  0x21000 + i, 0x4000 + 8 * i, 0x800 + i, 8 * i);
         assert(!strcmp(info[21+i], row));
     }
     assert(!strcmp(info[56], "BAR0 erom1 entries=35 last=114 reads=140 writes=0 cfg_checks=423 stable=1\n"));
+#ifdef HOST_EROM2_CORES
+    for (unsigned i = 0; i < 108; i += 4) {
+        char row[128];
+        snprintf(row, sizeof(row), "BAR0 iface-data %03x=%08x/%08x/%08x/%08x\n",
+                 0x27c + 4 * i, i, i+1, i+2, i+3);
+        assert(!strcmp(info[57+i/4], row));
+    }
+    assert(!strcmp(info[84], "BAR0 iface-data 42c=0000006c/0000006d/08000110/0000006f\n"));
+    assert(!strcmp(info[85], "BAR0 interfaces words=112 last=438 reads=224 writes=0 cfg_checks=672 stable=1\n"));
+#endif
 #else
     assert(!strcmp(info[21], "BAR0 coreinfo=013a5017 iface=00003008 id=817 rev=165 interfaces=3 reads=4 writes=0 cfg_checks=15 stable=1\n"));
 #endif

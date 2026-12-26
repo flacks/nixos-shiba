@@ -60,6 +60,7 @@ assert 'debugfs_create_file("shiba-wlan-oobr", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-coreinfo", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-erom1", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-erom2", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-erom2-cores", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-oobr-cores", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
@@ -132,7 +133,7 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[75][192];
+static char info[104][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
@@ -169,6 +170,8 @@ static unsigned cfg_resource_fault;
 #ifdef HOST_CHIPID
 #ifdef HOST_OOBR_CORES
 static u32 chip_token[0x648 / 4];
+#elif defined(HOST_EROM2_CORES)
+static u32 chip_token[0x43c / 4];
 #elif defined(HOST_EROM2)
 static u32 chip_token[0x27c / 4];
 #elif defined(HOST_EROM1)
@@ -3120,6 +3123,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
+                    "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-DHOST_COREINFO", "-DHOST_EROM1", "-DHOST_EROM2_CORES",
+                    "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
                     "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-DHOST_OOBR_CORES",
                     "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
@@ -3800,6 +3808,32 @@ iface_totals = "BAR0 interfaces words=89 last=278 reads=178 writes=0 cfg_checks=
 interfaces = [*dap[:23], *iface_rows, iface_totals, *dap[23:-2],
               dap[-2].replace(" coreinfo ", " erom2 "), perst]
 valid += (interfaces,)
+core_words = [*range(110), 0x08000110, 0x18081004]
+core_iface_rows = [f"BAR0 iface-data {0x27c + 4*i:03x}=" +
+                   "/".join(f"{word:08x}" for word in core_words[i:i+4]) for i in range(0, 112, 4)]
+core_iface_totals = "BAR0 interfaces words=112 last=438 reads=224 writes=0 cfg_checks=672 stable=1"
+core_interfaces = [*table[:56], table_entry(34, 0x1820043b, 0x1430), summary, *core_iface_rows,
+                   core_iface_totals, *table[58:-2], table[-2].replace(" erom1 ", " erom2-cores "), perst]
+core_distance = core_interfaces.copy()
+core_distance[85] = core_distance[85].replace("08000110", "28000110")
+valid += (core_interfaces, core_distance)
+for index, old, new in ((58, "27c=", "278="), (58, "00000000", "ffffffff"), (59, "00000004/", ""),
+                        (60, "00000008", "0000000g"), (85, "42c=", "430="), (85, "0000006c", "ffffffff"),
+                        (85, "08000110", "08000108"), (85, "08000110", "18000110"),
+                        (85, "/18081004", ""), (85, "18081004", "ffffffff"),
+                        (86, "words=112", "words=109"), (86, "last=438", "last=43c"),
+                        (86, "reads=224", "reads=225"), (86, "writes=0", "writes=1"),
+                        (86, "cfg_checks=672", "cfg_checks=673"), (86, "stable=1", "stable=0"),
+                        (-2, "erom2-cores", "erom2")):
+    bad = core_interfaces.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != core_interfaces
+    invalid += (bad,)
+for core, iface in ((0x1820043a, 0x1430), (0x1820043b, 0x1434)):
+    invalid += ([*core_interfaces[:56], table_entry(34, core, iface), *core_interfaces[57:]],)
+invalid += ([*core_interfaces[:58], *reversed(core_iface_rows), *core_interfaces[86:]],
+            [*core_interfaces[:58], *interfaces[23:47], *core_interfaces[87:]],
+            [*interfaces[:23], *core_interfaces[58:87], *interfaces[47:]])
 limit_report = interfaces.copy()
 limit_report[27:30] = [
     "BAR0 iface-data 158=00000010/00000011/00000012/610001c0",
@@ -4092,6 +4126,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
                     "coreinfo": core_reports, "erom1": [table], "erom2": [interfaces, limit_report],
+                    "erom2-cores": [core_interfaces, core_distance],
                     "oobr-cores": [router_cores],
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}

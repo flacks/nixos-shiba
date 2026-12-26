@@ -1,0 +1,254 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index a4a1091f308d6f2772e520113bc584087263b101..6fd3a5beb087d255965747b512bb9d8cbce25efe 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -171,7 +171,12 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  another rollback before sampling the first EROM1 pair twice.
+ 	  On an exact DAP match, EROM1 reads 34 more pairs twice.
+ 	  EROM2 instead samples 89 words twice between the measured
+-	  EROM2 start and the first DAP interface. Decode offline.
++	  EROM2 start and the first DAP interface. The EROM2 cores
++	  test checks the EROM1 inventory and the final pair before
++	  sampling 112 words twice starting at DAP. Check the final
++	  interface descriptor before its address word. Stop there
++	  regardless of the address format. Decode both intervals
++	  offline.
+ 	  Verify the page and both commands around each read. Never
+ 	  follow a device-supplied address or access the expansion ROM.
+ 	  A separate action samples the local
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 09ff0e47636fe042e8ed1cecd82fdee8e63a82cf..16f717d44fc5b992204b3b5ce573506d6dc3a472 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -185,6 +185,7 @@ static const struct file_operations shiba_wlan_oobr_fops;
+ static const struct file_operations shiba_wlan_coreinfo_fops;
+ static const struct file_operations shiba_wlan_erom1_fops;
+ static const struct file_operations shiba_wlan_erom2_fops;
++static const struct file_operations shiba_wlan_erom2_cores_fops;
+ static const struct file_operations shiba_wlan_oobr_cores_fops;
+ static const struct file_operations shiba_wlan_bars_fops;
+ static const struct file_operations shiba_wlan_assign_fops;
+@@ -332,6 +333,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_erom1_fops);
+ 		debugfs_create_file("shiba-wlan-erom2", 0200, NULL, NULL,
+ 				    &shiba_wlan_erom2_fops);
++		debugfs_create_file("shiba-wlan-erom2-cores", 0200, NULL, NULL,
++				    &shiba_wlan_erom2_cores_fops);
+ 		debugfs_create_file("shiba-wlan-oobr-cores", 0200, NULL, NULL,
+ 				    &shiba_wlan_oobr_cores_fops);
+ 		debugfs_create_file("shiba-wlan-bars", 0200, NULL, NULL,
+@@ -654,6 +657,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_COREINFO,
+ 	SHIBA_WLAN_EROM1,
+ 	SHIBA_WLAN_EROM2,
++	SHIBA_WLAN_EROM2_CORES,
+ 	SHIBA_WLAN_OOBR_CORES,
+ 	SHIBA_WLAN_BARS,
+ 	SHIBA_WLAN_ASSIGN,
+@@ -696,6 +700,7 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_COREINFO ||
+ 	       action == SHIBA_WLAN_EROM1 ||
+ 	       action == SHIBA_WLAN_EROM2 ||
++	       action == SHIBA_WLAN_EROM2_CORES ||
+ 	       action == SHIBA_WLAN_OOBR_CORES ||
+ 	       action == SHIBA_WLAN_BARS || action == SHIBA_WLAN_ASSIGN ||
+ 	       action == SHIBA_WLAN_LAYOUT || action == SHIBA_WLAN_DECODE ||
+@@ -726,6 +731,9 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ #define SHIBA_EROM2_START	0x118U
+ #define SHIBA_EROM2_END		0x27cU
+ #define SHIBA_EROM2_WORDS	((SHIBA_EROM2_END - SHIBA_EROM2_START) / 4U)
++#define SHIBA_EROM2_LAST_IFACE	0x430U
++#define SHIBA_EROM2_CORES_END	0x43cU
++#define SHIBA_EROM2_CORES_WORDS	((SHIBA_EROM2_CORES_END - SHIBA_EROM2_END) / 4U)
+ #define SHIBA_OOBR_ENTRIES	11U
+ #define SHIBA_OOBR_OFFSET(n)	(0x140U + (n) * 0x80U)
+ #define SHIBA_OOBR_LAST		(SHIBA_OOBR_OFFSET(SHIBA_OOBR_ENTRIES - 1) + 4U)
+@@ -778,6 +786,7 @@ struct shiba_phy_io {
+ 	bool coreinfo_test;
+ 	bool erom1_test;
+ 	bool erom2_test;
++	bool erom2_cores_test;
+ 	bool oobr_cores_test;
+ 	void __iomem *bar0;
+ 	u32 chipid;
+@@ -785,7 +794,7 @@ struct shiba_phy_io {
+ 	u32 bar0_page;
+ 	u32 oobr_cap;
+ 	u32 coreinfo[SHIBA_EROM1_ENTRIES][2];
+-	u32 erom2_words[SHIBA_EROM2_WORDS];
++	u32 erom2_words[SHIBA_EROM2_CORES_WORDS];
+ 	u32 erom2_rejected;
+ 	bool erom2_compare;
+ 	bool bars_test;
+@@ -3251,6 +3260,16 @@ static bool shiba_erom2_limit(const struct shiba_phy_io *regs, u32 offset)
+ 	       (offset == 0x174 || desc[4] == ~0U);
+ }
+ 
++static u32 shiba_erom2_start(const struct shiba_phy_io *regs)
++{
++	return regs->erom2_cores_test ? SHIBA_EROM2_END : SHIBA_EROM2_START;
++}
++
++static unsigned int shiba_erom2_count(const struct shiba_phy_io *regs)
++{
++	return regs->erom2_cores_test ? SHIBA_EROM2_CORES_WORDS : SHIBA_EROM2_WORDS;
++}
++
+ static int shiba_nci_sample(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
+ 			    struct shiba_route *layout, u32 offset, u32 *sample, bool compare)
+ {
+@@ -3263,7 +3282,9 @@ static int shiba_nci_sample(struct shiba_phy_io *regs, const struct shiba_train_
+ 	if (ret)
+ 		return ret;
+ 	if (word == ~0U && !shiba_erom2_limit(regs, offset)) {
+-		if (regs->erom2_test && offset >= SHIBA_EROM2_START && offset < SHIBA_EROM2_END) {
++		if ((regs->erom2_test || regs->erom2_cores_test) &&
++		    offset >= shiba_erom2_start(regs) &&
++		    offset < shiba_erom2_start(regs) + 4 * shiba_erom2_count(regs)) {
+ 			regs->erom2_rejected = offset;
+ 			regs->erom2_compare = compare;
+ 		}
+@@ -3302,7 +3323,8 @@ static int shiba_coreinfo_pair(struct shiba_phy_io *regs, const struct shiba_tra
+ 	return 0;
+ }
+ 
+-/* Only the fixed EROM2 interval preceding the first DAP interface.
++/*
++ * Each interval has fixed bounds independent of any device value.
+  * Neither node pointers nor slave address descriptors are followed.
+  */
+ static int shiba_erom2_read(struct shiba_phy_io *regs, const struct shiba_train_trace *t,
+@@ -3311,14 +3333,27 @@ static int shiba_erom2_read(struct shiba_phy_io *regs, const struct shiba_train_
+ 	unsigned int i, pass;
+ 	int ret;
+ 
+-	if (SHIBA_EROM2_WORDS != 89 || SHIBA_NCI_EROM2 - SHIBA_NCI_EROM1 != SHIBA_EROM2_START ||
+-	    (regs->coreinfo[0][1] & 0xfff) != SHIBA_EROM2_END)
++	if (SHIBA_EROM2_WORDS != 89 || SHIBA_EROM2_CORES_WORDS != 112 ||
++	    SHIBA_NCI_EROM2 - SHIBA_NCI_EROM1 != SHIBA_EROM2_START ||
++	    (regs->coreinfo[0][1] & 0xfff) != SHIBA_EROM2_END ||
++	    shiba_erom2_count(regs) > ARRAY_SIZE(regs->erom2_words))
+ 		return -ENODEV;
+ 
+-	for (i = 0; i < ARRAY_SIZE(regs->erom2_words); i++) {
+-		u32 offset = SHIBA_EROM2_START + i * sizeof(u32);
++	for (i = 0; i < shiba_erom2_count(regs); i++) {
++		u32 offset = shiba_erom2_start(regs) + i * sizeof(u32);
+ 		u32 *sample = &regs->erom2_words[i];
+ 
++		/*
++		 * The last interface has no following CoreInfo boundary.
++		 * Only read its first address word for a matched BP0 slave
++		 * of EROM1 entry 0x110 with one region. Accept the terminal
++		 * zero distance or the usual two-word distance from 0x434.
++		 * Never load a fourth word, even for an extended address.
++		 */
++		if (offset == SHIBA_EROM2_LAST_IFACE + 8 &&
++		    sample[-1] != 0x08000110 && sample[-1] != 0x28000110)
++			return -ENODEV;
++
+ 		for (pass = 0; pass < 2; pass++) {
+ 			ret = shiba_nci_sample(regs, t, layout, offset, sample, pass);
+ 			if (ret)
+@@ -3349,6 +3384,14 @@ static int shiba_coreinfo_read(struct shiba_phy_io *regs, const struct shiba_tra
+ 		if (ret)
+ 			return ret;
+ 	}
++	if (regs->erom2_cores_test) {
++		const u32 *last = regs->coreinfo[SHIBA_EROM1_ENTRIES - 1];
++
++		/* The last EROM1 pair must still advertise one interface at 0x430. */
++		if (last[0] != 0x1820043b || last[1] != (0x1000 | SHIBA_EROM2_LAST_IFACE))
++			return -ENODEV;
++		return shiba_erom2_read(regs, t, layout);
++	}
+ 	return 0;
+ }
+ 
+@@ -3624,18 +3667,22 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 			SHIBA_EROM1_ENTRIES, (u32)(sizeof(regs->coreinfo) - sizeof(u32)),
+ 			4 * SHIBA_EROM1_ENTRIES, 3 * (1 + 4 * SHIBA_EROM1_ENTRIES));
+ 	}
+-	if (regs->erom2_test) {
+-		for (i = 0; i + 3 < SHIBA_EROM2_WORDS; i += 4) {
++	if (regs->erom2_test || regs->erom2_cores_test) {
++		unsigned int count = shiba_erom2_count(regs);
++		u32 start = shiba_erom2_start(regs);
++
++		for (i = 0; i + 3 < count; i += 4) {
+ 			const u32 *words = &regs->erom2_words[i];
+ 
+ 			pr_info("BAR0 iface-data %03x=%08x/%08x/%08x/%08x\n",
+-				SHIBA_EROM2_START + 4 * i, words[0], words[1], words[2], words[3]);
++				start + 4 * i, words[0], words[1], words[2], words[3]);
+ 		}
+-		pr_info("BAR0 iface-data %03x=%08x\n", SHIBA_EROM2_START + 4 * i,
+-			regs->erom2_words[i]);
++		if (i < count)
++			pr_info("BAR0 iface-data %03x=%08x\n", start + 4 * i,
++				regs->erom2_words[i]);
+ 		pr_info("BAR0 interfaces words=%u last=%03x reads=%u writes=0 cfg_checks=%u stable=1\n",
+-			SHIBA_EROM2_WORDS, SHIBA_EROM2_END - 4, 2 * SHIBA_EROM2_WORDS,
+-			6 * SHIBA_EROM2_WORDS);
++			count, start + 4 * (count - 1), 2 * count,
++			6 * count);
+ 	}
+ }
+ 
+@@ -3694,7 +3741,7 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		regs->uncertain = true;
+ 	if (regs->erom2_rejected && !restore) {
+ 		u32 offset = regs->erom2_rejected;
+-		unsigned int n = (offset - SHIBA_EROM2_START) / sizeof(u32);
++		unsigned int n = (offset - shiba_erom2_start(regs)) / sizeof(u32);
+ 		const u32 *end = regs->erom2_words + n;
+ 
+ 		/* Only already matched words, zero filled on the left. */
+@@ -4639,7 +4686,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 				return -ENODEV;
+ 			regs.release_test = true;
+ 			regs.bars_test = request == SHIBA_WLAN_BARS;
+-			regs.erom1_test = request == SHIBA_WLAN_EROM1;
++			regs.erom2_cores_test = request == SHIBA_WLAN_EROM2_CORES;
++			regs.erom1_test = request == SHIBA_WLAN_EROM1 || regs.erom2_cores_test;
+ 			regs.erom2_test = request == SHIBA_WLAN_EROM2;
+ 			regs.coreinfo_test = request == SHIBA_WLAN_COREINFO || regs.erom1_test ||
+ 					     regs.erom2_test;
+@@ -4828,6 +4876,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			size = sizeof(regs.coreinfo);
+ 		if (regs.erom2_test)
+ 			size = SHIBA_EROM2_END;
++		if (regs.erom2_cores_test)
++			size = SHIBA_EROM2_CORES_END;
+ 		if (regs.oobr_cores_test)
+ 			size = SHIBA_OOBR_LAST + sizeof(u32);
+ 		regs.bar0 = ioremap(SHIBA_BAR0_BASE, size);
+@@ -5034,6 +5084,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_COREINFO:
+ 	case SHIBA_WLAN_EROM1:
+ 	case SHIBA_WLAN_EROM2:
++	case SHIBA_WLAN_EROM2_CORES:
+ 	case SHIBA_WLAN_OOBR_CORES:
+ 	case SHIBA_WLAN_BARS:
+ 	case SHIBA_WLAN_ASSIGN:
+@@ -5132,6 +5183,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_COREINFO ? "coreinfo " :
+ 			action == SHIBA_WLAN_EROM1 ? "erom1 " :
+ 			action == SHIBA_WLAN_EROM2 ? "erom2 " :
++			action == SHIBA_WLAN_EROM2_CORES ? "erom2-cores " :
+ 			action == SHIBA_WLAN_OOBR_CORES ? "oobr-cores " :
+ 			action == SHIBA_WLAN_BARS ? "bars " :
+ 			action == SHIBA_WLAN_ASSIGN ? "assign " :
+@@ -5696,6 +5748,12 @@ static int shiba_wlan_erom2_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_erom2_fops, NULL, shiba_wlan_erom2_set, "%llu\n");
+ 
++static int shiba_wlan_erom2_cores_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_EROM2_CORES, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_erom2_cores_fops, NULL, shiba_wlan_erom2_cores_set, "%llu\n");
++
+ static int shiba_wlan_oobr_cores_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_OOBR_CORES, value);

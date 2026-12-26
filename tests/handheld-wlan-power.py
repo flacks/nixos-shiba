@@ -391,6 +391,8 @@ static int run(int at, int kind, int persistent)
                 assert(!strcmp(report, "Powered erom1 CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_EROM2)
                 assert(!strcmp(report, "Powered erom2 CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
+            else if (powered_action == SHIBA_WLAN_EROM2_CORES)
+                assert(!strcmp(report, "Powered erom2-cores CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_OOBR_CORES)
                 assert(!strcmp(report, "Powered oobr-cores CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0\n"));
             else if (powered_action == SHIBA_WLAN_BARS)
@@ -572,6 +574,12 @@ int main(void)
         run(0, 0, 0);
     scenario = RETAINED;
     printf("WLAN erom2 power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
+           exercise_mux());
+    powered_action = SHIBA_WLAN_EROM2_CORES;
+    for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)
+        run(0, 0, 0);
+    scenario = RETAINED;
+    printf("WLAN erom2-cores power sequence passed seven refusals, %d faults, ten drops and seven stuck cases.\n",
            exercise_mux());
     powered_action = SHIBA_WLAN_OOBR_CORES;
     for (scenario = ORIGINAL_CHECK; scenario <= DRIFT_LOW; scenario++)

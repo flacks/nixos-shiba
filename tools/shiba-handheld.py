@@ -238,7 +238,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("bridge_set", "bridge"), ("train_set", "train"),
                           ("route_set", "route"), ("id_set", "id"), ("header_set", "header"),
                           ("inventory_set", "inventory"), ("caps_set", "caps"), ("selector_set", "selector"), ("page_set", "page"), ("chipid_set", "chipid"), ("erom_set", "erom"), ("oobr_set", "oobr"),
-                          ("oobr_cores_set", "oobr-cores"), ("coreinfo_set", "coreinfo"), ("erom1_set", "erom1"), ("erom2_set", "erom2"), ("bars_set", "bars"), ("windows_set", "windows"),
+                          ("oobr_cores_set", "oobr-cores"), ("coreinfo_set", "coreinfo"), ("erom1_set", "erom1"), ("erom2_set", "erom2"), ("erom2_cores_set", "erom2-cores"), ("bars_set", "bars"), ("windows_set", "windows"),
                           ("atu_stage_set", "atu-stage"), ("atu_toggle_set", "atu-toggle"),
                           ("bridge_mem_set", "bridge-mem"), ("assign_set", "assign"), ("layout_set", "layout"), ("decode_set", "decode")):
         required = {"release": wlan_release_test, "mode": wlan_release_test,
@@ -248,7 +248,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                     "link-state": wlan_release_test, "bridge": wlan_release_test, "train": wlan_release_test,
                     "route": wlan_release_test, "id": wlan_release_test, "header": wlan_release_test,
                     "inventory": wlan_release_test, "caps": wlan_release_test, "selector": wlan_release_test, "page": wlan_release_test, "chipid": wlan_release_test, "erom": wlan_release_test, "oobr": wlan_release_test,
-                    "oobr-cores": wlan_release_test, "coreinfo": wlan_release_test, "erom1": wlan_release_test, "erom2": wlan_release_test, "bars": wlan_release_test, "windows": wlan_release_test,
+                    "oobr-cores": wlan_release_test, "coreinfo": wlan_release_test, "erom1": wlan_release_test, "erom2": wlan_release_test, "erom2-cores": wlan_release_test, "bars": wlan_release_test, "windows": wlan_release_test,
                     "atu-stage": wlan_release_test, "atu-toggle": wlan_release_test,
                     "bridge-mem": wlan_release_test, "assign": wlan_release_test, "layout": wlan_release_test, "decode": wlan_release_test,
                     "retain": wlan_retain_test}.get(trigger, wlan_phy_test)

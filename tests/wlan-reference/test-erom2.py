@@ -73,3 +73,56 @@ for i, value in ((1, words[1] ^ 0x80), (1, words[1] | 1 << 27), (1, words[1] | 1
     bad[i] = value
     reject(decode, bad)
 print("BCM4398 EROM2 interface boundaries, region formats and rejection cases passed.")
+
+# Use the measured core boundaries but synthetic one- to three-region
+# descriptors. Give bridges BP 0 and reuse a node across all the cores.
+inventory = tool["EROM1"]
+assert len(inventory) == 35 and sum(r[2] for r in inventory) == 36
+core_words = []
+for i, (owner, first, count, _) in enumerate(inventory):
+    assert owner == 8*i and first == 0x27C + 4*len(core_words)
+    end = inventory[i+1][1] if i+1 < len(inventory) else 0x43C
+    size = (end - first) // (4 * count)
+    bp = 0 if owner >= 0xD0 else 3
+    desc = (size-1) << 28 | 1 << 27 | (size-3) << 24 | bp << 20 | owner
+    for _ in range(count):
+        core_words.extend([0x18500000, desc, *[0x18000004 + j*0x1000 for j in range(size-2)]])
+assert len(core_words) == 112
+core_lines = list(tool["core_report"]())
+assert len(core_lines) == 36 and "coreinfo=0003903b iface=00001294" in core_lines[1]
+core_lines += ["BAR0 iface-data %03x=" % (0x27C + 4*i) +
+               "/".join(f"{x:08x}" for x in core_words[i:i+4]) for i in range(0, 112, 4)]
+core_lines.append(tool["CORE_TOTALS"])
+
+
+def parse_cores(records):
+    return decode(extract(records, cores=True), cores=True)
+
+
+core_rows = parse_cores(core_lines)
+assert len(core_rows) == 36 and core_rows[-1][:2] == (0x430, 0x110)
+assert len(tool["register_windows"](core_rows)) == 35
+assert len(core_rows[29][-1]) == 3
+reject(extract, core_lines)
+reject(parse_cores, lines)
+reject(parse_cores, core_lines[36:])
+for old, new in (("0003903b", "1003903b"), ("00001294", "00001298")):
+    reject(parse_cores, [core_lines[0], core_lines[1].replace(old, new), *core_lines[2:]])
+for i in range(len(core_lines)):
+    reject(parse_cores, core_lines[:i] + core_lines[i+1:])
+    reject(parse_cores, core_lines[:i] + core_lines[i:] + core_lines[i:])
+assert core_words[-2] == 0x28000110
+assert decode(core_words[:-2] + [0x08000110, core_words[-1]], cores=True) == core_rows
+for last in (0x18000020, 0x18000040):
+    reject(lambda values: decode(values, cores=True), core_words[:-1] + [last])
+for old, new in (("42c=", "430="), ("28000110", "08100110"), ("18000004", "ffffffff")):
+    tail = core_lines[-2].replace(old, new)
+    assert tail != core_lines[-2]
+    reject(parse_cores, core_lines[:-2] + [tail, tool["CORE_TOTALS"]])
+for start, *_ in core_rows:
+    idx = (start-0x27C)//4 + 1
+    for mask in [1 << 28, 1 << 27, 1 << 24, 8]:
+        bad = core_words.copy()
+        bad[idx] ^= mask
+        reject(lambda values: decode(values, cores=True), bad)
+print("BCM4398 EROM1 interface ownership, boundaries and bridge selection passed.")

@@ -98,7 +98,10 @@ The [11 router descriptors](docs/wlan-pcie.md#pixel-8-router-inventory)
 identify the three D11 Wi-Fi MAC entries, PCIe Gen2, ARM Cortex-A7
 and system memory. The [30 router interfaces](docs/wlan-pcie.md#pixel-8-router-interface-result)
 describe nine candidate register windows. The three D11 windows
-start at `0x18082000`, `0x18084000` and `0x18086000`. PCI enumeration,
+start at `0x18082000`, `0x18084000` and `0x18086000`. The
+[36 EROM1 interfaces](docs/wlan-pcie.md#pixel-8-erom1-interface-result)
+confirm all nine windows through matching bridge descriptors.
+That accounts for all **66 advertised interfaces**. PCI enumeration,
 interrupt delivery and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398

@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-four write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-five write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 62 controls
+and config checker take `--wlan-release-test`. All 63 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3069,10 +3069,11 @@ The [training test](#first-training-attempt),
 [router test](#nci-router-capability),
 [first core test](#first-erom1-pair),
 [EROM1 inventory](#erom1-inventory),
-[router inventory](#router-inventory) and
-[EROM2 interface test](#erom2-router-interfaces) each enable the
-link state machine once per temporary boot. The last twelve tests
-write endpoint configuration words. Only the last seven read BAR0
+[router inventory](#router-inventory),
+[router interface test](#erom2-router-interfaces) and
+[EROM1 core interface test](#erom1-core-interfaces) each enable the
+link state machine once per temporary boot. The last thirteen tests
+write endpoint configuration words. Only the last eight read BAR0
 memory.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
@@ -5759,6 +5760,122 @@ read `000004c0` after isolation and `000000c0` twice after reboot.
 
 [nci-sentinel]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#1090
 
+### EROM1 core interfaces
+
+The `erom2-cores` action reads the interface descriptors belonging to
+the [EROM1 inventory](#pixel-8-erom1-inventory). Use the same temporary
+release test image and preflight as for the router interfaces. A lost
+link still risks a bus fault. Choose one action per boot.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-erom2-cores'
+ssh "$pixel" sh -s -- --expect erom2-cores < tools/shiba-wlan-pcie.sh
+ssh "$pixel" "dmesg | grep -E 'shiba-wlan-pcie: BAR0 (coreinfo=|erom1 |iface-data |interfaces )'" > cores.log
+python3 -B tools/shiba-wlan-erom2.py --cores < cores.log
+```
+
+1. Repeat the EROM1 inventory, including both reads of the DAP pair.
+   Require the final pair `1820043b/00001430` at offsets `110` and
+   `114`. All offsets below are relative to page `18007000`.
+2. From `27c` through `42c`, compare both copies of each of the
+   109 words before advancing. The next pair at `430` and `434` is
+   the [two-word header][nci-header] of the last advertised interface.
+   Apply the same checks there. Reject all ones anywhere in this
+   interval, including in the header.
+3. Read `438` twice only if the header's second word matches
+   `08000110` or `28000110`. Both describe one slave region on
+   backplane 0 owned by EROM1 offset `110`. A zero distance can
+   [terminate the scan][nci-final]. A distance of two would place
+   the next header at `43c`. Stop before `43c` in either case.
+   The offline decoder rejects any address that needs another word.
+4. The offline decoder requires all 35 inventory pairs from the same
+   capture and checks every field against the earlier measurements.
+   Check the owner bit, owner offset, interface count and distance
+   against those pairs. Use region zero on the first
+   slave of a [backplane or bridge][nci-bridge] and the first
+   PMNI slave for other cores. This offline interpretation does
+   not change any PCIe window or access any advertised address.
+
+[nci-header]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#1116
+[nci-final]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#1152
+[nci-bridge]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#1603
+
+### Pixel 8 EROM1 interface result
+
+All **66 advertised interfaces** are accounted for across the two
+captures. The 35 EROM1 cores describe 36 interfaces, with one master
+and 35 slaves covering 36 regions. The [router table](#pixel-8-router-interface-result)
+contributes 30 more interfaces. The two tables describe 59 regions
+in total, including overlapping bridge ranges.
+
+The first boot stopped at `42c`. On the second boot all 35 inventory
+pairs and all 109 earlier data words matched. The final three words
+were `1852d000 08000110 18081004`. The zero distance at `434` ends
+the scan. The last region covers `18081000` through `18081fff`,
+matching the D11_SAQM node and range in the router capture.
+
+```text
+BAR0 interfaces words=112 last=438 reads=224 writes=0 cfg_checks=672 stable=1
+```
+
+Offsets use page `18007000`. The owner column gives the EROM1
+offset. BP is the backplane ID. Every node reported type zero.
+Ranges are inclusive backplane addresses in hex.
+
+| Interface | Owner | Core | Role | BP | Node | Address regions |
+| --- | --- | --- | --- | ---: | --- | --- |
+| `27c` | `000` | `DAP` | master | 0 | `18538000` | — |
+| `284` | `000` | `DAP` | slave | 2 | `18508000` | `1808d000–180e2fff` |
+| `294` | `008` | `ACPHY` | slave | 0 | `18527000` | `e7800000–e79fffff` |
+| `2a0` | `010` | `ACPHY` | slave | 0 | `18510000` | `e7a00000–e7bfffff` |
+| `2ac` | `018` | `ACPHY` | slave | 0 | `18533000` | `e7c00000–e7dfffff` |
+| `2b8` | `020` | `PMU` | slave | 4 | `1851f000` | `1801f000–1801ffff` |
+| `2c4` | `028` | `RADIODIG` | slave | 4 | `1851f000` | `1801b000–1801bfff` |
+| `2d0` | `030` | `RADIODIG` | slave | 4 | `1851f000` | `18014000–18014fff` |
+| `2dc` | `038` | `RADIODIG` | slave | 4 | `1851f000` | `18016000–18016fff` |
+| `2e8` | `040` | `RADIODIG` | slave | 4 | `1851f000` | `18015000–18015fff` |
+| `2f4` | `048` | `RADIODIG` | slave | 4 | `1851f000` | `18018000–18018fff` |
+| `300` | `050` | `RADIODIG` | slave | 4 | `1851f000` | `1801a000–1801afff` |
+| `30c` | `058` | `RADIODIG` | slave | 4 | `1851f000` | `1801d000–1801dfff` |
+| `318` | `060` | `RADIODIG` | slave | 4 | `1851f000` | `18019000–18019fff` |
+| `324` | `068` | `RADIODIG` | slave | 4 | `1851f000` | `1801c000–1801cfff` |
+| `330` | `070` | `RADIODIG` | slave | 4 | `1851f000` | `18017000–18017fff` |
+| `33c` | `078` | `SDTC` | slave | 4 | `1851f000` | `1801e000–1801efff` |
+| `348` | `080` | `SDTC` | slave | 2 | `18508000` | `18089000–18089fff` |
+| `354` | `088` | `0x860` | slave | 2 | `18508000` | `1808c000–1808cfff` |
+| `360` | `090` | `0x866` | slave | 2 | `18508000` | `1808a000–1808bfff` |
+| `36c` | `098` | `SPMI` | slave | 3 | `1851e000` | `18004000–18004fff` |
+| `378` | `0a0` | `SPMI` | slave | 3 | `1851e000` | `18005000–18005fff` |
+| `384` | `0a8` | `HND_OOBR` | slave | 3 | `1851e000` | `18006000–18007fff` |
+| `390` | `0b0` | `SR` | slave | 3 | `1851e000` | `18009000–18009fff` |
+| `39c` | `0b8` | `SR` | slave | 3 | `1851e000` | `1800a000–1800afff` |
+| `3a8` | `0c0` | `SR` | slave | 3 | `1851e000` | `1800b000–1800bfff` |
+| `3b4` | `0c8` | `SR` | slave | 3 | `1851e000` | `1800c000–1800cfff` |
+| `3c0` | `0d0` | `0x43B` | slave | 0 | `00000000` | `18500000–1853afff` |
+| `3d0` | `0d8` | `CCI400` | slave | 0 | `00000000` | `18400000–184fffff` |
+| `3dc` | `0e0` | `0x43B` | slave | 0 | `18508000` | `18080000–18080fff`, `18088000–180e2fff` |
+| `3f0` | `0e8` | `0x43B` | slave | 0 | `1851e000` | `18000000–1800dfff` |
+| `400` | `0f0` | `0x43B` | slave | 0 | `1851f000` | `18010000–1801ffff` |
+| `40c` | `0f8` | `0x43B` | slave | 0 | `18528000` | `18082000–18083fff` |
+| `418` | `100` | `0x43B` | slave | 0 | `18511000` | `18084000–18085fff` |
+| `424` | `108` | `0x43B` | slave | 0 | `18534000` | `18086000–18087fff` |
+| `430` | `110` | `0x43B` | slave | 0 | `1852d000` | `18081000–18081fff` |
+
+The mapping rule selects 32 EROM1 windows and nine router windows.
+The three ACPHY entries expose only BP 0 slaves. Each of the nine
+router windows fits a bridge region with the same node. In particular,
+the three D11 windows agree exactly with the bridges at `0f8`, `100`
+and `108`. HND_OOBR spans both pages used for discovery. These are
+descriptor checks. The tests did not follow any address from the
+table, start firmware or enable DMA.
+
+Both runs reached Gen1 ×1 L0 in two polls. In each run all 107
+records matched UART, configuration rollback succeeded, the six
+restore pairs stayed at `05` and eight checks after isolation passed.
+PERST was high in 23 of 182 samples on the first run and 22 of 182
+on the second. PMU `3ec8` read `000004c0` after isolation and
+`000000c0` twice after each regular USB reboot.
+
 ### Boundary before enumeration
 
 On this kernel, [Type 0 setup][type0-setup] calls
@@ -5804,14 +5921,12 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Extend the [interface capture](#pixel-8-router-interface-result)
-   to the [EROM1 cores](#pixel-8-erom1-inventory). The first 34 entries
-   have a known upper boundary at `430`, where the last entry starts.
-   First check the fixed interval from `27c` through `42c` inclusive
-   on page `18007000`. Check EROM1 ownership and descriptor lengths
-   offline. Establish the final record length separately before
-   extending the interval. Do not follow pointers or access the
-   advertised registers.
+2. Prepare for a Linux PCI scan. The [interface inventory](#pixel-8-erom1-interface-result)
+   now covers all 66 advertised interfaces. First check the endpoint's
+   expansion ROM base register at configuration offset `30` twice
+   with decoding disabled. Do not size the ROM or enable it in this
+   check. Compare the configuration accesses that Linux would issue
+   during enumeration with those covered by the temporary tests.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)
