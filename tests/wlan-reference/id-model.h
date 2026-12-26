@@ -64,8 +64,17 @@ static const u32 cap_words[] = {
 #define ROUTER_READS 0U
 #define ROUTER_GUARDS 0U
 #endif
-#define LOCAL_READS (LAYOUT_READS + LIVE_CHECKS * 51 + 1 + 30 * 32 + ROUTER_READS)
-#define LOCAL_GUARDS (LAYOUT_GUARDS + LIVE_CHECKS * 2 + 1 + 30 * 2 + ROUTER_GUARDS)
+#ifdef HOST_COREINFO
+/* A third layout with two extra loads. Each adds a translation
+ * check and three more guarded configuration reads. */
+#define EROM1_READS (ROUTER_READS + 8 * 51)
+#define EROM1_GUARDS (ROUTER_GUARDS + 8 * 2)
+#else
+#define EROM1_READS 0U
+#define EROM1_GUARDS 0U
+#endif
+#define LOCAL_READS (LAYOUT_READS + LIVE_CHECKS * 51 + 1 + 30 * 32 + ROUTER_READS + EROM1_READS)
+#define LOCAL_GUARDS (LAYOUT_GUARDS + LIVE_CHECKS * 2 + 1 + 30 * 2 + ROUTER_GUARDS + EROM1_GUARDS)
 #else
 #define LOCAL_READS (LAYOUT_READS + 38 * 51 + 1)
 #define LOCAL_GUARDS (LAYOUT_GUARDS + 38 * 2 + 1)
@@ -116,6 +125,9 @@ enum id_case {
 #endif
 #ifdef HOST_OOBR
     OOBR_PTR, OOBR_RECHECK, OOBR_DROP, OOBR_CHECK, OOBR_BAD, OOBR_DRIFT, OOBR_ROUTE, OOBR_FOREIGN,
+#endif
+#ifdef HOST_COREINFO
+    CORE_CAP, CORE_RECHECK, CORE_DROP, CORE_CHECK, CORE_BAD, CORE_DRIFT, CORE_ROUTE, CORE_FOREIGN,
 #endif
     ID_END
 };
@@ -176,6 +188,12 @@ static unsigned id_cases(void)
     case OOBR_RECHECK: case OOBR_ROUTE: case OOBR_DRIFT: return 2;
     case OOBR_BAD: return 3;
     case OOBR_CHECK: return 9;
+#ifdef HOST_COREINFO
+    case CORE_CAP: case CORE_RECHECK: case CORE_DRIFT: return 2;
+    case CORE_BAD: return 3;
+    case CORE_CHECK: return 15;
+    case CORE_ROUTE: return 4;
+#endif
 #endif
     case EROM_ID: case EROM_ROUTE: return 2;
     case EROM_BAD: return 8;
@@ -241,6 +259,16 @@ static u32 id_read(void *p)
     u32 word;
 #ifdef HOST_CHIPID
 #ifdef HOST_OOBR
+#ifdef HOST_COREINFO
+    if (core_page && (p == chip_token || p == chip_token + 1)) {
+        assert(p == chip_token + router_loads % 2);
+        return router_read();
+    }
+    if (core_page && id_case == CORE_ROUTE && router_loads == position && !injected) {
+        injected = true;
+        return ~0U;
+    }
+#endif
     if (p == chip_token && router_switches) return router_read();
     if (id_case == OOBR_ROUTE && router_loads == position && !injected) {
         injected = true;

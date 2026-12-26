@@ -290,7 +290,9 @@ static void train_cleanup(int ret)
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
 #if defined(HOST_BARS) || defined(HOST_ASSIGN) || defined(HOST_SELECTOR)
-#ifdef HOST_OOBR
+#ifdef HOST_COREINFO
+    assert(reports == 40);
+#elif defined(HOST_OOBR)
     assert(reports == 38);
 #elif defined(HOST_EROM)
     assert(reports == 36);
@@ -325,7 +327,13 @@ static void train_cleanup(int ret)
 #ifdef HOST_OOBR
     assert(!strcmp(info[17], "BAR0 erom2=18007118 addr=604000fc reads=2 writes=0 cfg_checks=6 stable=1\n"));
     assert(!strcmp(info[18], "CFG0 router 80=18001000/18006000/18001000 reads=30 writes=2 layout=2 restored=1\n"));
+#ifdef HOST_COREINFO
+    assert(!strcmp(info[19], "BAR0 oobr=17b5214b cores=11 total=46 reads=2 writes=0 cfg_checks=9 stable=1\n"));
+    assert(!strcmp(info[20], "CFG0 erom1 80=18001000/18007000/18001000 reads=30 writes=2 layout=3 restored=1\n"));
+    assert(!strcmp(info[21], "BAR0 coreinfo=013a5017 iface=00003008 id=817 rev=165 interfaces=3 reads=4 writes=0 cfg_checks=15 stable=1\n"));
+#else
     assert(!strcmp(info[19], "BAR0 oobr=00200013 cores=19 total=54 reads=2 writes=0 cfg_checks=9 stable=1\n"));
+#endif
 #else
     assert(!strcmp(info[17], "BAR0 erom2=18101078 addr=604000fc reads=2 writes=0 cfg_checks=6 stable=1\n"));
 #endif

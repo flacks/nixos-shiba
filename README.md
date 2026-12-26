@@ -90,7 +90,9 @@ Two [enumeration ROM pointer reads](docs/wlan-pcie.md#pixel-8-nci-pointer-result
 returned `0x18007118`, indicating 35 entries in the first table.
 The [out-of-band router](docs/wlan-pcie.md#pixel-8-nci-router-result)
 reported 11 more, bringing the estimated total to **46 cores**.
-Core identification, PCI enumeration, interrupts and Wi-Fi networking
+The [first EROM1 entry](docs/wlan-pcie.md#pixel-8-first-erom1-result)
+identifies DAP (`0x865`), revision 0, with two interfaces. The remaining
+core identities, PCI enumeration, interrupts and Wi-Fi networking
 still need testing.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398

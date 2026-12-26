@@ -57,6 +57,7 @@ assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-chipid", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-erom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-oobr", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-coreinfo", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-layout", 0200,' in source
@@ -128,7 +129,7 @@ model = r"""
 #define IORESOURCE_MEM 0x200
 #define IS_ERR(x) (!(x))
 #define PTR_ERR(x) (-ENODEV)
-static char info[38][192];
+static char info[40][192];
 #define pr_info(...) do { \
     assert(reports < ARRAY_SIZE(info) && mapped && !(pmu.value & 1)); \
     snprintf(info[reports++], sizeof(info[0]), __VA_ARGS__); \
@@ -3093,6 +3094,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
                     "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-DHOST_DECODE",
+                    "-DHOST_CHIPID", "-DHOST_EROM", "-DHOST_OOBR", "-DHOST_COREINFO", "-I", tmp, bit10,
+                    "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
 print("WLAN PHY state passed both internal PLL lock states and 18 refusal or rollback cases.")
@@ -3692,6 +3698,33 @@ for index, old, new in ((17, "60034398", "60134398"), (18, "18007118", "18007120
     invalid += (bad,)
 invalid += ([*router_report[:19], router_report[20], router_page, *router_report[21:]],
             [*router_report[:21], *router_report[20:]])
+erom1_page = "CFG0 erom1 80=18001000/18007000/18001000 reads=30 writes=2 layout=3 restored=1"
+observed_cap = "BAR0 oobr=17b5214b cores=11 total=46 reads=2 writes=0 cfg_checks=9 stable=1"
+def first_pair(core, iface):
+    raw = core & 0xfff
+    core_id = raw | 0x800 if raw < 0xff else raw
+    return (f"BAR0 coreinfo={core:08x} iface={iface:08x} id={core_id:03x} "
+            f"rev={core >> 12 & 255} interfaces={iface >> 12 & 15} reads=4 writes=0 cfg_checks=15 stable=1")
+def core_report(core, iface):
+    return [*router_report[:20], observed_cap, erom1_page, first_pair(core, iface),
+            *router_report[21:-2], router_report[-2].replace(" oobr ", " coreinfo "), perst]
+core_reports = [core_report(0x013a5017, 0x3008), core_report(0, 0xf004),
+                core_report(0x000ff0fe, 0), core_report(0x123000ff, 1), core_report(0xabcdefff, 0x12345678)]
+valid += tuple(core_reports)
+pair = core_reports[0]
+for index, old, new in ((20, "17b5214b", "17b5216b"), (21, "18007000", "18006000"),
+                        (21, "layout=3", "layout=2"), (21, "restored=1", "restored=0"),
+                        (22, "013a5017", "013a501g"), (22, "00003008", "0003008"),
+                        (22, "id=817", "id=017"), (22, "rev=165", "rev=164"),
+                        (22, "interfaces=3", "interfaces=2"), (22, "reads=4", "reads=2"),
+                        (22, "writes=0", "writes=1"), (22, "cfg_checks=15", "cfg_checks=14"),
+                        (22, "stable=1", "stable=0"), (-2, "coreinfo", "oobr")):
+    bad = pair.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != pair
+    invalid += (bad,)
+invalid += (core_report(0, 0), core_report(0xffffffff, 1), core_report(1, 0xffffffff),
+            [*pair[:21], pair[22], erom1_page, *pair[23:]], [*pair[:23], *pair[22:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3955,6 +3988,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
+                    "coreinfo": core_reports,
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
 for kind, reports in expected_reports.items():

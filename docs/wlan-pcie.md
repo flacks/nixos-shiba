@@ -3039,9 +3039,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and thirty-one write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 58 controls
+and config checker take `--wlan-release-test`. All 59 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3065,10 +3065,11 @@ The [training test](#first-training-attempt),
 [combined layout test](#combined-address-layout),
 [memory decoding test](#memory-decoding),
 [ChipCommon ID test](#one-chipcommon-id-read),
-[NCI pointer test](#nci-enumeration-pointer) and
-[router test](#nci-router-capability) each enable the link state
-machine once per temporary boot. The last eight tests write
-endpoint configuration words. Only the last three read BAR0 memory.
+[NCI pointer test](#nci-enumeration-pointer),
+[router test](#nci-router-capability) and
+[first core test](#first-erom1-pair) each enable the link state
+machine once per temporary boot. The last nine tests write
+endpoint configuration words. Only the last four read BAR0 memory.
 The [root port test](#local-root-port-snapshot),
 [calibration comparison](#root-port-and-lane-controls-across-calibration),
 [timing test](#root-port-timing-under-reset),
@@ -5354,7 +5355,7 @@ a count does not establish the identity or accessibility of any core.
 The Pixel reported a capacity of **46 cores**. Both reads of the
 router capability returned `17b5214b`. Its low five bits give 11
 router entries. The EROM2 pointer again read `18007118`, accounting
-for the other 35 entries. We have yet to identify individual cores.
+for the other 35 entries. This action stops before reading core IDs.
 
 ```text
 CFG0 router 80=18001000/18006000/18001000 reads=30 writes=2 layout=2 restored=1
@@ -5368,6 +5369,67 @@ high in 13 of 182 pin samples. All 41 kernel records matched UART.
 All eight isolated clock and controller checks passed. PMU `3ec8`
 read `000004c0` after isolation and `000000c0` twice after the
 regular USB boot.
+
+### First EROM1 pair
+
+The `coreinfo` action samples the first eight bytes of EROM1 on the
+temporary release kernel. The [reference driver][nci-pair] reads a
+CoreInfo word followed by InterfaceConfig. It normally finds the
+entry through EROM2. This test selects the first physical entry
+directly. Its position in the EROM2 scan is unknown.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-coreinfo'
+ssh "$pixel" sh -s -- --expect coreinfo < tools/shiba-wlan-pcie.sh
+```
+
+1. Run the [router checks](#nci-router-capability). Require chip ID
+   `60034398`, pointer `18007118` and capability `17b5214b`. Undo the
+   second layout completely and verify the original selector again.
+2. Select the fixed page `18007000` with both commands off. Set up
+   the third layout, still with bus mastering disabled. Read offsets
+   `00`, `04`, `00`, `04` through BAR0. The driver checks the route,
+   selector, SPROM control and endpoint command before the first
+   load and after each load. That gives 15 configuration reads.
+3. Stop on drift, an all-ones word or an all-zero pair. Restore the
+   commands, translation, BARs and page. Never use a value from
+   either word to choose another address. A lost link can still
+   cause a bus fault during a load.
+
+The checker independently extracts the [12-bit ID and 8-bit
+revision][nci-fields] from CoreInfo. It applies the
+[short ID rule][nci-short] by setting [bit 11][nci-vendor] only
+for raw IDs below `0xff`. Bits 15–12 of InterfaceConfig give the
+[interface count][nci-ifaces]. The lower 12 bits are left unused.
+
+[nci-pair]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#876
+[nci-fields]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#48
+[nci-short]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#883
+[nci-vendor]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/hndsoc.h#133
+[nci-ifaces]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/nciutils.c#61
+
+### Pixel 8 first EROM1 result
+
+The first physical entry identifies [DAP][nci-dap], core ID
+`0x865`, revision 0, with two interfaces. The two passes returned
+the same words. The short ID rule turns raw ID `0x065` into
+`0x865`. The driver read the descriptor only. It never accessed
+the DAP registers or followed the interface offset `0x27c`.
+
+```text
+CFG0 erom1 80=18001000/18007000/18001000 reads=30 writes=2 layout=3 restored=1
+BAR0 coreinfo=00000065 iface=0000227c id=865 rev=0 interfaces=2 reads=4 writes=0 cfg_checks=15 stable=1
+```
+
+The Gen1 ×1 link reached L0 after two polls. Each of the three
+layouts restored the memory commands, translation, BARs and page.
+The controller parked at `05` across all six restore pairs. PERST
+was high in 15 of 182 pin samples. All 43 kernel records matched
+UART. Eight isolated clock and controller checks passed. PMU
+`3ec8` read `000004c0` after isolation and `000000c0` twice after
+the regular USB boot.
+
+[nci-dap]: https://android.googlesource.com/kernel/google-modules/wlan/bcmdhd/bcm4398/+/85d6c7b2eb4e81fffb3cb349db06c885bfc0005b/include/hndsoc.h#222
 
 ### Boundary before enumeration
 
@@ -5414,11 +5476,13 @@ to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Recheck the [pointer](#pixel-8-nci-pointer-result) and
-   [router count](#pixel-8-nci-router-result). Select the fixed
-   EROM1 page `18007000` and compare two reads of the first
-   CoreInfo and InterfaceConfig pair at offsets `00` and `04`.
-   Restore the page without following any descriptor offsets.
+2. Verify the [first EROM1 pair](#pixel-8-first-erom1-result)
+   before extending the same fixed page test to all 35 entries.
+   Bound reads to offsets `000` through `114`, compare two samples
+   per word and stop on drift. Check the list for the Wi-Fi MAC,
+   PCIe, processor and memory cores. The 11 router entries and
+   EROM2 interface descriptors need separate checks. Do not follow
+   addresses from either table during the EROM1 inventory.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.
    Review [BAR sizing and enumeration](#boundary-before-enumeration)

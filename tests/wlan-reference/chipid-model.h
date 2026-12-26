@@ -43,8 +43,8 @@ static u32 chip_read(void)
 }
 
 #ifdef HOST_EROM
-/* Only the router test supplies the measured pointer. Even then the
- * only permitted new window is the independently fixed router page. */
+/* The router and EROM1 tests require the measured pointer. The
+ * model checks each new selector against an independent constant. */
 static u32 erom_read(void)
 {
     static const u32 bad[] = {
