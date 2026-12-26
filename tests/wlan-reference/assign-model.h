@@ -8,23 +8,33 @@ static u32 device_bars[] = {4, 0, 4, 0, 12, 0};
 static u32 cmdstat = 0x00100000;
 static unsigned assign_reads, assign_writes, assign_checks, next_word;
 static bool can_write, injected;
+#ifdef HOST_LAYOUT
+#define ASSIGN_READS 88
+static void check_layout(void);
+#else
+#define ASSIGN_READS 80
+#endif
 
 static void check_route(void)
 {
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
     assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
+#ifdef HOST_LAYOUT
+    check_layout();
+#else
     if (id_case != ID_READ && id_case != ID_PMU) {
         unsigned checked = CFG_READS + assign_checks + assign_reads;
         assert(id_reads == 150 + 32 * checked);
         assert(id_guards == 10 + 2 * checked);
     }
+#endif
 }
 
 static u32 assign_read(unsigned i)
 {
     static const unsigned order[] = {0, 4, 5, 6, 7, 8, 9, 1};
-    static const unsigned stale_at[] = {38, 52, 66};
+    static const unsigned stale_at[] = {ASSIGN_READS - 42, ASSIGN_READS - 28, ASSIGN_READS - 14};
 
     if (i == 0) {
         assign_checks++;
@@ -61,7 +71,7 @@ static void assign_write(unsigned i, u32 value)
     assert(device_bars[j] == (undo ? assigned[j / 2] : reset_bars[j]));
     if (id_case == ID_OK) {
         assert(assign_writes < ARRAY_SIZE(order) && order[assign_writes] == i);
-        assert(assign_checks == (undo ? 2 * assign_writes - 1 : assign_writes + 1));
+        assert(assign_checks == (undo ? 2 * assign_writes - 1 + (ASSIGN_READS - 80) / 8 : assign_writes + 1));
     }
     assert(++assign_writes <= 7);
     if (id_case == ASSIGN_DROP && assign_writes == position)
@@ -89,7 +99,7 @@ static void assign_result(void)
     }
     assert(!memcmp(device_bars, reset_bars, sizeof(reset_bars)));
     if (id_case == ID_OK)
-        assert(assign_writes == 6 && assign_reads == 80 && assign_checks == 10);
+        assert(assign_writes == 6 && assign_reads == ASSIGN_READS && assign_checks == ASSIGN_READS / 8);
     if (id_case == ASSIGN_DROP)
         assert(assign_writes == (position <= 3 ? 2 * position - 1 : 7));
     if (id_case == ASSIGN_STALE)

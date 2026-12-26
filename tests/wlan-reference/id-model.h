@@ -30,8 +30,16 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 0U
 #endif
 /* Each guarded transaction adds one route check, including two guards. */
+#ifdef HOST_LAYOUT
+/* Add 27 full window checks, four address undos, DBI override
+ * samples around three pairs, the enable poll and two disable reads.
+ */
+#define LOCAL_READS (4097U + 27 * 51 + 4 * 15 + 6 + 1 + 2)
+#define LOCAL_GUARDS (262U + 27 * 2 + 4 + 1)
+#else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
+#endif
 enum id_case {
     ID_OK, ID_RESOURCE, ID_WRONG_LINK, ID_WRONG_ATU, ID_READ, ID_PMU, ID_DROP,
     ID_EMPTY,
@@ -50,6 +58,9 @@ enum id_case {
     ASSIGN_DROP, ASSIGN_READ, ASSIGN_DRIFT, ASSIGN_STALE, ASSIGN_STUCK,
     ASSIGN_FOREIGN, ASSIGN_HIGH, ASSIGN_COMMAND,
 #endif
+#ifdef HOST_LAYOUT
+    LAYOUT_DROP, LAYOUT_FOREIGN, LAYOUT_STUCK, LAYOUT_OTHER, LAYOUT_ENDPOINT,
+#endif
     ID_END
 };
 static enum id_case id_case;
@@ -60,6 +71,9 @@ static const u32 final_route[] = {4, 0x80000000, 0x60ffe000, 0, 0x60ffefff, 0x01
 #include "bar-model.h"
 #elif defined(HOST_ASSIGN)
 #include "assign-model.h"
+#ifdef HOST_LAYOUT
+#include "layout-model.h"
+#endif
 #endif
 static unsigned id_cases(void)
 {
@@ -85,7 +99,12 @@ static unsigned id_cases(void)
     case BAR_DRIFT: return 37;
 #elif defined(HOST_ASSIGN)
     case ASSIGN_DROP: return 6;
-    case ASSIGN_READ: case ASSIGN_DRIFT: return 80;
+    case ASSIGN_READ: case ASSIGN_DRIFT: return ASSIGN_READS;
+#ifdef HOST_LAYOUT
+    case LAYOUT_DROP: return 10;
+    case LAYOUT_FOREIGN: return 4;
+    case LAYOUT_STUCK: return 2;
+#endif
     case ASSIGN_STALE: case ASSIGN_STUCK: case ASSIGN_FOREIGN:
     case ASSIGN_HIGH: case ASSIGN_COMMAND: return 3;
 #endif
@@ -187,6 +206,9 @@ static u32 id_read(void *p)
     else if (p == bridge_page + 6) word = id_bus;
     else if (p == bridge_page + 15) word = 0x1ff;
     else if (p == bridge_page + 32) word = 0x30110000;
+#ifdef HOST_LAYOUT
+    else if (layout_read(p, &word)) { /* Local bridge and regions 1 and 2. */ }
+#endif
     else if (p == outbound_page + 129 || p == outbound_page + 257) word = 0;
     else {
         unsigned i;
@@ -212,6 +234,9 @@ static void id_write(u32 v, void *p)
             return;
         }
     }
+#endif
+#ifdef HOST_LAYOUT
+    if (layout_write(p, v)) return;
 #endif
     unsigned index = 7;
     u32 *field = &id_bus;
@@ -252,6 +277,10 @@ static void id_result(int ret, bool uncertain)
 #ifdef HOST_BARS
     bar_result();
 #elif defined(HOST_ASSIGN)
+#ifdef HOST_LAYOUT
+    layout_result(uncertain);
+    if (id_case >= LAYOUT_FOREIGN) return;
+#endif
     assign_result();
 #endif
     if (id_case == ID_OK || id_case >= ID_EMPTY) {
@@ -288,8 +317,10 @@ static void id_result(int ret, bool uncertain)
 #elif defined(HOST_ASSIGN)
         expected += assign_reads + assign_checks;
 #endif
+#ifndef HOST_LAYOUT
         assert(!uncertain && id_reads == 225 + 32 * (expected-1));
         assert(id_guards == 20 + 2 * (expected-1));
+#endif
         assert(id_writes == 6 && id_undos == 6);
     }
     if (id_case == ID_DROP) {

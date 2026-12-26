@@ -54,6 +54,7 @@ assert 'debugfs_create_file("shiba-wlan-inventory", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-caps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bars", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-assign", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-layout", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-stage", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-toggle", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-mem", 0200,' in source
@@ -2950,7 +2951,8 @@ with tempfile.TemporaryDirectory() as tmp:
     stage += [source[start:source.index("};", start) + 2],
               source[source.index("static bool shiba_bridge_matches"):source.index("static void shiba_windows_report")],
               source[source.index("static const u32 shiba_cfg_idle"):source.index("static const u32 shiba_cfg_live")],
-              source[source.index("static int shiba_atu_guard"):source.index("static int shiba_cfg_guard")]]
+              source[source.index("#define SHIBA_BRIDGE_MEMORY"):source.index("static int shiba_cfg_guard")],
+              source[source.index("static int shiba_atu_guard"):source.index("static int shiba_cfg_guard", source.index("static int shiba_atu_guard"))]]
     (Path(tmp) / "atu-stage.h").write_text("\n".join(stage))
     atu_model = Path(__file__).parent / "wlan-reference/atu-stage-model.c"
     subprocess.run([*cc, "-I", tmp, atu_model, "-o", exe], check=True)
@@ -3016,6 +3018,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_ASSIGN", "-DHOST_LAYOUT", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
 print("WLAN PHY isolation, four fixed PLL registers and 31 refusal or rollback cases passed.")
 print("WLAN PLL cycle passed four lock scenarios and 28 refusal or rollback cases.")
@@ -3480,6 +3485,22 @@ for index, old, new in ((8, "fe03", "fe02"), (12, "60400004", "60410004"),
     assert bad != assign_report
     invalid += (bad,)
 invalid += ([*assign_report[:12], *assign_report[13:]], [*assign_report[:13], *assign_report[12:]])
+layout = "CFG0 layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 restored=1"
+layout_report = [*assign_report[:12], assigned.replace("reads=80", "reads=88"), layout,
+                 *assign_report[13:-2], assign_report[-2].replace(" assign ", " layout "), perst]
+valid += (layout_report,)
+for index, old, new in ((8, "fe03", "fe02"), (12, "reads=88", "reads=80"),
+                        (12, "60400004", "60410004"), (13, "60506000", "00000000"),
+                        (13, "atu1=60000000", "atu1=60100000"), (13, "605fffff", "606fffff"),
+                        (13, "ffff/60000000", "ffff/60000010"), (13, "0/1/0", "0/1/1"),
+                        (13, "cmd=0/0", "cmd=0/2"), (13, "cmd=0/0", "cmd=4/0"),
+                        (13, "restored=1", "restored=0"), (-2, " layout ", " assign ")):
+    bad = layout_report.copy()
+    bad[index] = bad[index].replace(old, new)
+    assert bad != layout_report
+    invalid += (bad,)
+invalid += ([*layout_report[:12], layout, layout_report[12], *layout_report[14:]],
+            [*layout_report[:13], *layout_report[14:]])
 valid += (parked,)
 for i in range(4, 17):
     bad = parked[i][:-2] + ("05" if i < 11 else "00")
@@ -3741,7 +3762,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
-                    "assign": [assign_report],
+                    "assign": [assign_report], "layout": [layout_report],
                     **train_reports}
 for kind, reports in expected_reports.items():
     for lines in reports:

@@ -87,6 +87,12 @@ static void train_delay(unsigned min, unsigned max)
         assert(max == 101000 && enabled && reset_high && poll_count == 6 && !route_waits++);
         return;
     }
+#ifdef HOST_LAYOUT
+    if (route_reads == 60 && enabled) {
+        assert(reset_high && min == 10 && max == 20);
+        return;
+    }
+#endif
     if (route_waits && enabled) {
         assert(min == 10 && max == 20 && !route_gaps++ && route_reads == 30);
         return;
@@ -284,10 +290,17 @@ static void train_cleanup(int ret)
     assert(!ret && successes == 1 && !errors);
 #ifdef HOST_CAPS
 #if defined(HOST_BARS) || defined(HOST_ASSIGN)
+#ifdef HOST_LAYOUT
+    assert(reports == 31);
+#else
     assert(reports == 30);
+#endif
     assert(!strcmp(info[5], "CFG0 01:00.0 id=444414e4 cmdstat=00100000 classrev=02800003 "
                             "misc=00000000 passes=2 reads=32 restored=1\n"));
-#ifdef HOST_ASSIGN
+#ifdef HOST_LAYOUT
+    assert(!strcmp(info[11], "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=88 writes=6 restored=6\n"));
+    assert(!strcmp(info[12], "CFG0 layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 restored=1\n"));
+#elif defined(HOST_ASSIGN)
     assert(!strcmp(info[11], "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=80 writes=6 restored=6\n"));
 #else
     assert(!strcmp(info[11], "CFG0 masks=ffff8004/ffffffff/ffe00004/000000ff/ff00000c/ffffffff "

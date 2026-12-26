@@ -19,6 +19,7 @@ typedef uint32_t u32;
 struct shiba_phy_io {
     void *bridge, *outbound, *elbi, *clkreq, *cfg;
     u32 retained;
+    bool layout_test;
 };
 
 static u32 bridge[0x8c0/4], elbi[0x58/4], atu[0x41c/4], saved[ARRAY_SIZE(atu)];
@@ -118,6 +119,27 @@ static void writel(u32 value, void *addr)
         *p = value;
     if (writes == 3 && interference)
         atu[interference/4] = 0x80000000;
+}
+
+/* The unpowered cases must never enter a live configuration path. */
+struct shiba_route;
+struct shiba_train_trace { u32 masks[6]; };
+static const u32 shiba_cfg_live[7];
+static int shiba_cfg_guard(struct shiba_phy_io *r, bool routed, bool enabled, u32 mem)
+{
+    (void)r; (void)routed; (void)enabled; (void)mem;
+    assert(0);
+}
+static int shiba_release_active(struct shiba_phy_io *r, bool high)
+{
+    (void)r; (void)high;
+    assert(0);
+}
+static int shiba_assign_check(struct shiba_phy_io *r, const struct shiba_train_trace *t,
+                              unsigned count, bool *idle, struct shiba_route *layout)
+{
+    (void)r; (void)t; (void)count; (void)idle; (void)layout;
+    assert(0);
 }
 
 #include "atu-stage.h"

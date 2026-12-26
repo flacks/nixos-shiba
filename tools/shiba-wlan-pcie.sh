@@ -16,10 +16,10 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect bars'|'2:--expect assign')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,train,train-timeout,route,windows,id,header,inventory,caps,bars,assign}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,train,train-timeout,route,windows,id,header,inventory,caps,bars,assign,layout}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -108,7 +108,14 @@ training_records() {
         /^CFG0 assigned=/ {
             known = (chain == "/fe035801/008a6805/0038ac09/00020010")
             exact = ($0 == "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=80 writes=6 restored=6")
-            print (known && exact ? "cfg-assigned" : "invalid")
+            combined = ($0 == "CFG0 assigned=60400004/60000004/6050000c upper=0 reads=88 writes=6 restored=6")
+            if (known && combined) print "cfg-combined"
+            else print (known && exact ? "cfg-assigned" : "invalid")
+            next
+        }
+        /^CFG0 layout=/ {
+            exact = ($0 == "CFG0 layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 restored=1")
+            print (exact ? "cfg-layout" : "invalid")
             next
         }
         END { if (remaining || need_bars) print "invalid" }
@@ -148,6 +155,7 @@ check_snapshot() {
                 s|^Powered caps CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|caps|
                 s|^Powered bars CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|bars|
                 s|^Powered assign CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|assign|
+                s|^Powered layout CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|layout|
                 /^CFG0 /{
                     / id=([0-9a-f]{4}(0000|ffff)|ffff0001) /b
                     s|^CFG0 01:00\.0 id=[0-9a-f]{8} reads=1 restored=1$|cfg-id|
@@ -272,7 +280,8 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/((status/[^/]+/){13})baseline/@/complete-caps/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-sized/((status/[^/]+/){13})baseline/@/complete-bars/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-assigned/((status/[^/]+/){13})baseline/@/complete-assign/\1baseline/@
-                /\/(state-pulse|complete-assign|complete-bars|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-combined/cfg-layout/((status/[^/]+/){13})baseline/@/complete-layout/\1baseline/@
+                /\/(state-pulse|complete-layout|complete-assign|complete-bars|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -297,6 +306,7 @@ status
     caps_report="$isolated/active-retained/complete-caps/${train_tail%train/perst/}caps/perst/"
     bars_report="$isolated/active-retained/complete-bars/${train_tail%train/perst/}bars/perst/"
     assign_report="$isolated/active-retained/complete-assign/${train_tail%train/perst/}assign/perst/"
+    layout_report="$isolated/active-retained/complete-layout/${train_tail%train/perst/}layout/perst/"
     trained="$isolated/active-retained/complete-train-l0/$train_tail"
     timed_out="$isolated/active-retained/complete-train-timeout/$train_tail"
     atu_idle="$port_cal/safe-idle-bridge/safe-idle-windows/safe-idle-control/safe-idle-outbound/safe-cal-bridge/safe-cal-windows/safe-cal-control/safe-cal-outbound"
@@ -339,6 +349,8 @@ status
             "$timing/"*) ;;
             *) fail 'incomplete root port timing cycle' ;;
         esac
+    elif [ "$expected" = layout ]; then
+        [ "$result" = "$layout_report" ] || fail 'missing combined address checks or rollback'
     elif [ "$expected" = assign ]; then
         [ "$result" = "$assign_report" ] || fail 'missing BAR assignment or configuration rollback'
     elif [ "$expected" = bars ]; then
@@ -366,7 +378,7 @@ status
         esac
     fi
     case "$result" in
-        "$assign_report"|"$bars_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
+        "$layout_report"|"$assign_report"|"$bars_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\
