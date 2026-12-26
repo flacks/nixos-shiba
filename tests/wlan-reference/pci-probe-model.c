@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Offline only. Test the PCI core's writes against the measured Shiba
+ * headers. No host bridge, device nodes, MMIO, USB or firmware.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <linux/pci_regs.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64, pci_bus_addr_t, resource_size_t;
+enum pci_bar_type { pci_bar_unknown, pci_bar_mem32 };
+enum { PCI_ROM_RESOURCE = PCI_STD_NUM_BARS };
+struct resource {
+    const char *name;
+    u64 start, end;
+    unsigned long flags;
+};
+struct pci_bus_region { u64 start, end; };
+struct pci_host_bridge { bool native_ltr, no_ext_tags; };
+
+struct pci_dev {
+    u32 config[PCI_CFG_SPACE_SIZE / 4], writable[PCI_CFG_SPACE_SIZE / 4];
+    struct resource resource[PCI_ROM_RESOURCE + 1];
+    struct pci_host_bridge *bus;
+    struct pci_dev *upstream;
+    u16 vendor, device;
+    int hdr_type, rom_base_reg;
+    unsigned int cap, pcie_mpss, dev_flags, eetlp_prefix_max;
+    bool io_window, io_window_1k, pref_window, pref_64_window;
+    bool non_compliant_bars, mmio_always_on, is_virtfn, ltr_path, pcie_cap_lock;
+};
+
+static struct pci_host_bridge host;
+static struct pci_dev root, ep;
+static unsigned int writes, refuse, errors, samples;
+static bool sizing_active, refuse_root_ltr;
+struct transfer {
+    const struct pci_dev *dev;
+    unsigned int pos, width;
+    u32 value;
+};
+static struct transfer trace[64];
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+static u32 lane(const struct pci_dev *dev, unsigned int pos, unsigned int width)
+{
+    assert(dev == &root || dev == &ep);
+    assert(width == 1 || width == 2 || width == 4);
+    assert(pos < PCI_CFG_SPACE_SIZE && !(pos % width));
+    return UINT32_MAX >> (32 - width * 8);
+}
+
+static u32 read_config(const struct pci_dev *dev, unsigned int pos, unsigned int width)
+{
+    u32 mask = lane(dev, pos, width);
+    /* In a sizing pair Linux must read back the same lane exactly once
+     * between writing the probe mask and writing the original value.
+     */
+    if (sizing_active && writes % 2) {
+        struct transfer t = trace[writes - 1];
+        assert(dev == t.dev && pos == t.pos && width == t.width);
+        assert(samples == writes / 2);
+        samples++;
+    }
+    return (dev->config[pos / 4] >> ((pos % 4) * 8)) & mask;
+}
+
+static int write_config(struct pci_dev *dev, unsigned int pos, unsigned int width, u32 val)
+{
+    u32 bits = lane(dev, pos, width);
+    unsigned int shift = (pos % 4) * 8;
+    u32 mask = dev->writable[pos / 4] & (bits << shift);
+    u32 *word = &dev->config[pos / 4];
+
+    assert((val & ~bits) == 0 && writes < ARRAY_SIZE(trace));
+    assert(!(dev->config[PCI_COMMAND / 4] & 7));
+    assert(pos != PCI_COMMAND && (dev != &root || pos != PCI_PRIMARY_BUS));
+    if (pos == (dev == &root ? PCI_ROM_ADDRESS1 : PCI_ROM_ADDRESS))
+        assert(!(val & PCI_ROM_ADDRESS_ENABLE));
+    if (pos == dev->cap + PCI_EXP_LNKCTL)
+        assert(dev->pcie_cap_lock);
+
+    if (sizing_active)
+        assert(samples == (writes + 1) / 2);
+    trace[writes++] = (struct transfer){dev, pos, width, val};
+    if (writes == refuse || (refuse_root_ltr && dev == &root && pos == 0x98)) {
+        errors++;
+        return 0x88; /* PCIBIOS_SET_FAILED */
+    }
+    *word = (*word & ~mask) | ((val << shift) & mask);
+    return 0;
+}
+
+static int pci_read_config_byte(struct pci_dev *d, int pos, u8 *v)
+{
+    *v = read_config(d, pos, 1);
+    return 0;
+}
+
+static int pci_read_config_word(struct pci_dev *d, int pos, u16 *v)
+{
+    *v = read_config(d, pos, 2);
+    return 0;
+}
+
+static int pci_read_config_dword(struct pci_dev *d, int pos, u32 *v)
+{
+    *v = read_config(d, pos, 4);
+    return 0;
+}
+
+#define pci_write_config_word(d, p, v) write_config(d, p, 2, (u16)(v))
+#define pci_write_config_dword(d, p, v) write_config(d, p, 4, (u32)(v))
+
+#define PCI_VENDOR_ID_DEC 0x1011
+#define PCI_POSSIBLE_ERROR(x) ((x) == UINT32_MAX)
+#define IO_SPACE_LIMIT UINT32_MAX
+#define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
+#define BUILD_BUG_ON(x) assert(!(x))
+#define statically_true(x) (x)
+#define pci_info(d, ...) ((void)(d))
+#define pci_err(d, ...) ((void)(d))
+#define pci_dbg(d, ...) ((void)(d))
+#define pci_resource_name(d, i) "bar"
+#define pci_name(d) "shiba"
+#define resource_set_range(r, a, len) do { (r)->start = (a); (r)->end = (r)->start + (len) - 1; } while (0)
+#define pcibios_bus_to_resource(b, r, a) do { (r)->start = (a)->start; (r)->end = (a)->end; } while (0)
+#define pcibios_resource_to_bus(b, a, r) do { (a)->start = (r)->start; (a)->end = (r)->end; } while (0)
+
+enum { PCIE_BUS_TUNE_OFF, PCIE_BUS_DEFAULT, PCIE_BUS_PEER2PEER };
+static const int pcie_bus_config = PCIE_BUS_DEFAULT;
+#define PCI_DEV_FLAGS_NO_RELAXED_ORDERING 1
+#define pci_warn(d, ...) ((void)(d))
+#define FIELD_PREP(m, v) (((v) << __builtin_ctz(m)) & (m))
+#define is_power_of_2(n) (!((n) & ((n) - 1)))
+#define pcibios_err_to_errno(rc) ((rc) ? -EIO : 0)
+/* Leave extended capability discovery, save buffers and ACPI out of scope. */
+#define pci_configure_aspm_l1ss(d) ((void)(d))
+#define pci_acpi_program_hp_params(d) ((void)(d))
+#define EXPORT_SYMBOL(name)
+#define PCIBIOS_BAD_REGISTER_NUMBER 0x87
+#define pci_find_host_bridge(b) (b)
+#define pci_upstream_bridge(d) ((d)->upstream)
+#define pci_is_pcie(d) ((d)->cap != 0)
+#define pci_pcie_cap(d) ((d)->cap)
+#define pcie_caps_reg(d) ((d)->config[(d)->cap / 4] >> 16)
+#define pci_pcie_type(d) FIELD_GET(PCI_EXP_FLAGS_TYPE, pcie_caps_reg(d))
+#define pcie_downstream_port(d) ((d) == &root)
+#define spin_lock_irqsave(p, f) do { assert(!*(p)); *(p) = true; (f) = 1; } while (0)
+#define spin_unlock_irqrestore(p, f) do { assert(*(p) && (f)); *(p) = false; } while (0)
+/* Keep fixture warnings strict. The imported kernel code elides logging
+ * parameters and mixes unsigned BAR masks with ~0.
+ */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#include "pci-probe.h"
+#pragma GCC diagnostic pop
+
+/* The masks at the endpoint are measured. The root port's masks are
+ * unknown. Vary them independently without changing the observed header.
+ */
+enum { ROOT_BAR = 1, ROOT_ROM = 2, ROOT_IO = 4, ROOT_PREF64 = 8 };
+
+static void reset(unsigned int features)
+{
+    writes = refuse = errors = samples = 0;
+    sizing_active = refuse_root_ltr = false;
+    host = (struct pci_host_bridge){.native_ltr = true};
+    root = (struct pci_dev){
+        .bus = &host, .vendor = 0x144d, .device = 0xa5a5, .cap = 0x70,
+        .config = {
+            [0x00/4] = 0xa5a5144d, [0x04/4] = 0x00100000, [0x08/4] = 1,
+            [0x0c/4] = 0x00010000, [0x10/4] = 4, [0x24/4] = 0x00010001,
+            [0x34/4] = 0x40, [0x3c/4] = 0x000001ff, [0x70/4] = 0x00420010,
+            [0x74/4] = 0x00008021, [0x78/4] = 0x2110, [0x7c/4] = 0x00736813,
+            [0x80/4] = 0x30110000, [0x94/4] = 0x00010c1f,
+        },
+        .writable = {
+            [0x10/4] = features & ROOT_BAR ? 0xffff0000 : 0,
+            [0x14/4] = features & ROOT_BAR ? 0xffffffff : 0,
+            [0x1c/4] = features & ROOT_IO ? 0xf0f0 : 0,
+            [0x28/4] = features & ROOT_PREF64 ? 0xffffffff : 0,
+            [0x38/4] = features & ROOT_ROM ? 0xffff8001 : 0,
+            [0x3c/4] = 0x00020000, [0x78/4] = 0x1f0, [0x98/4] = 0x400,
+        },
+    };
+    ep = (struct pci_dev){
+        .bus = &host, .upstream = &root, .vendor = 0x14e4, .device = 0x4444, .cap = 0xac,
+        .config = {
+            [0x00/4] = 0x444414e4, [0x04/4] = 0x00100000, [0x08/4] = 0x02800003,
+            [0x10/4] = 4, [0x18/4] = 4, [0x20/4] = 12, [0x2c/4] = 0x439814e4,
+            [0x34/4] = 0x48, [0x3c/4] = 0x00000100, [0xac/4] = 0x00020010,
+            [0xb0/4] = 0x10008f82, [0xb4/4] = 0x2c10, [0xb8/4] = 0x0046f813,
+            [0xd0/4] = 0x0009081f,
+        },
+        .writable = {
+            [0x10/4] = 0xffff0000, [0x14/4] = 0xffffffff, [0x18/4] = 0xffc00000,
+            [0x1c/4] = 0xffffffff, [0x20/4] = 0xfff00000, [0x24/4] = 0xffffffff,
+            [0xb4/4] = 0x1f0, [0xbc/4] = 8, [0xd4/4] = 0x400,
+        },
+    };
+    root.pcie_mpss = root.config[0x74/4] & 7;
+    ep.pcie_mpss = ep.config[0xb0/4] & 7;
+    root.hdr_type = read_config(&root, PCI_HEADER_TYPE, 1);
+    ep.hdr_type = read_config(&ep, PCI_HEADER_TYPE, 1);
+    assert(root.hdr_type == PCI_HEADER_TYPE_BRIDGE && ep.hdr_type == PCI_HEADER_TYPE_NORMAL);
+}
+
+/* Each probe must restore its own register before the next probe starts.
+ * Check the requested writes even when the hardware would ignore them.
+ */
+static const struct transfer sizing[] = {
+    {&root, 0x10, 4, 0xffffffff}, {&root, 0x10, 4, 4},
+    {&root, 0x14, 4, 0xffffffff}, {&root, 0x14, 4, 0},
+    {&root, 0x38, 4, 0xfffff800}, {&root, 0x38, 4, 0},
+    {&root, 0x1c, 2, 0xe0f0},     {&root, 0x1c, 2, 0},
+    {&root, 0x28, 4, 0xffffffff}, {&root, 0x28, 4, 0},
+    {&ep,   0x10, 4, 0xffffffff}, {&ep,   0x10, 4, 4},
+    {&ep,   0x14, 4, 0xffffffff}, {&ep,   0x14, 4, 0},
+    {&ep,   0x18, 4, 0xffffffff}, {&ep,   0x18, 4, 4},
+    {&ep,   0x1c, 4, 0xffffffff}, {&ep,   0x1c, 4, 0},
+    {&ep,   0x20, 4, 0xffffffff}, {&ep,   0x20, 4, 12},
+    {&ep,   0x24, 4, 0xffffffff}, {&ep,   0x24, 4, 0},
+    {&ep,   0x30, 4, 0xfffff800}, {&ep,   0x30, 4, 0},
+};
+
+static void expect(unsigned int i, struct transfer t)
+{
+    assert(i < writes && trace[i].dev == t.dev && trace[i].pos == t.pos);
+    assert(trace[i].width == t.width && trace[i].value == t.value);
+}
+
+static void check_resource(const struct pci_dev *d, unsigned int i, u64 size)
+{
+    const struct resource *res = &d->resource[i];
+    if (!size) {
+        assert(!res->flags);
+        return;
+    }
+    assert((res->flags & IORESOURCE_MEM) && !(res->flags & IORESOURCE_ROM_ENABLE));
+    assert(!!(res->flags & IORESOURCE_MEM_64) == (i != PCI_ROM_RESOURCE));
+    assert(res->start == 0 && res->end == size - 1);
+}
+
+static bool probe(unsigned int features, unsigned int fail)
+{
+    reset(features);
+    refuse = fail;
+    struct pci_dev before = root, endpoint = ep;
+    sizing_active = true;
+    pci_read_bases(&root, 2, PCI_ROM_ADDRESS1);
+    pci_read_bridge_windows(&root);
+    assert(writes == 10);
+    pci_read_bases(&ep, PCI_STD_NUM_BARS, PCI_ROM_ADDRESS);
+    sizing_active = false;
+    assert(samples == ARRAY_SIZE(sizing) / 2);
+    assert(writes == ARRAY_SIZE(sizing) && errors == !!fail);
+    for (unsigned int i = 0; i < writes; i++)
+        expect(i, sizing[i]);
+
+    bool changed = memcmp(before.config, root.config, sizeof(root.config)) ||
+                   memcmp(endpoint.config, ep.config, sizeof(ep.config));
+    if (!fail) {
+        assert(root.pref_window && root.pref_64_window == !!(features & ROOT_PREF64));
+        assert(root.io_window == !!(features & ROOT_IO));
+        check_resource(&root, 0, features & ROOT_BAR ? 0x10000 : 0);
+        check_resource(&root, PCI_ROM_RESOURCE, features & ROOT_ROM ? 0x8000 : 0);
+        check_resource(&ep, 0, 0x10000);
+        check_resource(&ep, 2, 0x400000);
+        check_resource(&ep, 4, 0x100000);
+        check_resource(&ep, PCI_ROM_RESOURCE, 0);
+    } else if (fail % 2 == 0) {
+        /* A refused restore leaves any writable mask bits in place.
+         * The core does not propagate the failed write to its caller.
+         */
+        struct transfer t = sizing[fail - 2];
+        struct pci_dev *saved = t.dev == &root ? &before : &endpoint;
+        unsigned int i = t.pos / 4;
+        saved->config[i] |= t.value & saved->writable[i];
+    }
+    assert(!memcmp(before.config, root.config, sizeof(root.config)));
+    assert(!memcmp(endpoint.config, ep.config, sizeof(ep.config)));
+    return changed;
+}
+
+/* Run the selected control helpers separately from probe/restore pairs. */
+static void controls(bool native, bool supports_ltr, bool serr, bool rcb, bool enabled)
+{
+    reset(0);
+    host.native_ltr = native;
+    if (!supports_ltr)
+        root.config[0x94/4] &= ~PCI_EXP_DEVCAP2_LTR;
+    if (serr)
+        root.config[0x3c/4] |= 2 << 16;
+    if (rcb)
+        root.config[0x80/4] |= 8;
+    if (enabled)
+        root.config[0x98/4] = ep.config[0xd4/4] = 0x400;
+
+    struct pci_dev before = root, endpoint = ep;
+    pci_configure_device(&root);
+    pci_configure_device(&ep);
+
+    unsigned int i = 0;
+    if (native && supports_ltr && !enabled)
+        expect(i++, (struct transfer){&root, 0x98, 2, 0x400});
+    if (!serr)
+        expect(i++, (struct transfer){&root, 0x3e, 2, 2});
+    if (native && supports_ltr && !enabled)
+        expect(i++, (struct transfer){&ep, 0xd4, 2, 0x400});
+    expect(i++, (struct transfer){&ep, 0xbc, 2, rcb ? 8 : 0});
+    assert(i == writes && !errors && !ep.pcie_cap_lock && !root.pcie_cap_lock);
+    assert(root.ltr_path == (supports_ltr && (enabled || native)));
+    assert(ep.ltr_path == root.ltr_path);
+    if (native && supports_ltr)
+        before.config[0x98/4] = endpoint.config[0xd4/4] = 0x400;
+    before.config[0x3c/4] |= 2 << 16;
+    endpoint.config[0xbc/4] = rcb ? 8 : 0;
+    assert(!memcmp(before.config, root.config, sizeof(root.config)));
+    assert(!memcmp(endpoint.config, ep.config, sizeof(ep.config)));
+}
+
+/* Keep the two devices live in the model through both sizing and
+ * configuration. Only the three new control bits should persist.
+ */
+static void combined(unsigned int features)
+{
+    reset(features);
+    struct pci_dev before = root, endpoint = ep;
+    pci_read_bases(&root, 2, PCI_ROM_ADDRESS1);
+    pci_read_bridge_windows(&root);
+    pci_configure_device(&root);
+    pci_read_bases(&ep, PCI_STD_NUM_BARS, PCI_ROM_ADDRESS);
+    pci_configure_device(&ep);
+    assert(!errors && writes == 28);
+    for (unsigned int i = 0; i < ARRAY_SIZE(sizing); i++)
+        expect(i < 10 ? i : i + 2, sizing[i]);
+    expect(10, (struct transfer){&root, 0x98, 2, 0x400});
+    expect(11, (struct transfer){&root, 0x3e, 2, 2});
+    expect(26, (struct transfer){&ep, 0xd4, 2, 0x400});
+    expect(27, (struct transfer){&ep, 0xbc, 2, 0});
+    before.config[0x98/4] = endpoint.config[0xd4/4] = 0x400;
+    before.config[0x3c/4] |= 2 << 16;
+    assert(!memcmp(before.config, root.config, sizeof(root.config)));
+    assert(!memcmp(endpoint.config, ep.config, sizeof(ep.config)));
+}
+
+static void changed_policy(void)
+{
+    reset(0);
+    host.no_ext_tags = true;
+    root.dev_flags = PCI_DEV_FLAGS_NO_RELAXED_ORDERING;
+    root.config[0x78/4] |= 0x20; /* 256 bytes, within both advertised limits */
+    pci_configure_device(&root);
+    pci_configure_device(&ep);
+    assert(writes == 8);
+    expect(0, (struct transfer){&root, 0x78, 2, 0x2030});
+    expect(1, (struct transfer){&root, 0x78, 2, 0x2020});
+    expect(2, (struct transfer){&root, 0x98, 2, 0x400});
+    expect(3, (struct transfer){&root, 0x3e, 2, 2});
+    expect(4, (struct transfer){&ep, 0xb4, 2, 0x2c30});
+    expect(5, (struct transfer){&ep, 0xb4, 2, 0x2c20});
+    expect(6, (struct transfer){&ep, 0xd4, 2, 0x400});
+    expect(7, (struct transfer){&ep, 0xbc, 2, 0});
+}
+
+static void refused_ltr(void)
+{
+    reset(0);
+    refuse_root_ltr = true;
+    pci_configure_device(&root);
+    pci_configure_device(&ep);
+    assert(errors == 2 && writes == 5);
+    expect(0, (struct transfer){&root, 0x98, 2, 0x400});
+    expect(1, (struct transfer){&root, 0x3e, 2, 2});
+    expect(2, (struct transfer){&root, 0x98, 2, 0x400});
+    expect(3, (struct transfer){&ep, 0xd4, 2, 0x400});
+    expect(4, (struct transfer){&ep, 0xbc, 2, 0});
+    assert(root.ltr_path && ep.ltr_path);
+    assert(!root.config[0x98/4] && ep.config[0xd4/4] == 0x400);
+}
+
+int main(void)
+{
+    unsigned int changed = 0;
+    for (unsigned int features = 0; features < 16; features++) {
+        combined(features);
+        for (unsigned int fail = 0; fail <= ARRAY_SIZE(sizing); fail++)
+            changed += probe(features, fail);
+    }
+    /* Six endpoint restores across 16 cases, five root restores across
+     * eight cases each. The unimplemented endpoint ROM ignores writes.
+     */
+    assert(changed == 6 * 16 + 5 * 8);
+
+    for (unsigned int flags = 0; flags < 32; flags++)
+        controls(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16);
+    changed_policy();
+    refused_ltr();
+    puts("PCI probes passed 16 root masks, 16 combined traces, 384 write refusals "
+         "(136 residual changes) and 34 control cases.");
+    return 0;
+}

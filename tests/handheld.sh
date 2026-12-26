@@ -19,6 +19,7 @@ python3 -B tests/handheld-wlan-pcie.py "$kernel"
 python3 -B tests/handheld-wlan-clocks.py "$kernel"
 python3 -B tests/handheld-wlan-phy.py "$kernel"
 python3 -B tests/handheld-wlan-power.py "$kernel"
+python3 -B tests/wlan-reference/test-pci-probe.py "$kernel"
 python3 -B tests/wlan-reference/test-erom2.py
 python3 -B tests/wlan-reference/test-clock.py
 python3 -B tests/wlan-reference/test-power.py

@@ -6255,6 +6255,78 @@ pairs and all eight isolation checks passed. PMU `3ec8` read
 `000004c0` after isolation and `000000c0` twice after the regular
 NixOS USB reboot.
 
+### PCI probe model
+
+Run the [host test](../tests/wlan-reference/test-pci-probe.py) from
+the repository root with a matching Linux checkout.
+
+```sh
+python3 -B tests/wlan-reference/test-pci-probe.py "$kernel"
+```
+
+The test compiles the kernel's BAR sizing and decoding functions,
+[bridge window probe][model-windows], [device configuration][model-config]
+and PCIe capability accessors. The [fixture](../tests/wlan-reference/pci-probe-model.c)
+supplies the [Type 1 header](#pixel-8-bridge-result),
+[endpoint BARs](#pixel-8-bar-sizing-result), [ROM](#pixel-8-rom-sizing-result)
+and [PCIe fields](#pixel-8-pci-bus-read-result) from separate Pixel
+measurements. It uses memory for configuration space and identity
+address translation. It omits extended capability discovery, L1
+substate save buffers, ACPI, host initialization, bus numbering,
+resource assignment and driver binding. No hardware is needed.
+
+The root port sizing responses are unknown. The model varies four
+properties independently across 16 combinations. The simulated
+64-bit BAR and ROM each return either no size or a test size
+(64 KiB and 32 KiB respectively). The I/O window and upper
+prefetchable base can each accept or ignore the probe. Only the
+endpoint uses measured sizing masks.
+
+#### Expected writes with the measured controls
+
+Each combined run saw the same 28 writes from the selected
+functions. The root port and endpoint each went through sizing
+followed by device configuration. Both commands stayed zero.
+Offsets and data are hexadecimal. Widths are in bits. Each sizing
+pair includes a read of the same width and offset between writes.
+
+| Target | Offset | Width | First write | Restore |
+| --- | --- | --- | --- | --- |
+| Root BAR low and high | `10`, `14` | 32 | `ffffffff` each | `00000004`, `00000000` |
+| Root ROM | `38` | 32 | `fffff800` | `00000000` |
+| Root I/O range | `1c` | 16 | `e0f0` | `0000` |
+| Root prefetchable base upper half | `28` | 32 | `ffffffff` | `00000000` |
+| Endpoint BARs | `10` through `24` | 32 | `ffffffff` each | `4`, `0`, `4`, `0`, `c`, `0` |
+| Endpoint ROM | `30` | 32 | `fffff800` | `00000000` |
+
+The 24 sizing writes restored both headers in all 16 clean cases.
+The other four writes were 16-bit controls. Linux enabled LTR at
+root `98` and endpoint `d4` with `0400`, enabled SERR forwarding at
+root `3e` with `0002` and wrote the existing `0000` to endpoint
+Link Control at `bc`. Three bits remained changed. The equal
+128-byte payload settings needed no adjustment.
+
+#### What a failed write looks like
+
+The test refused each of the 24 sizing writes once in each of the
+16 cases. Linux continued through the remaining writes. Of the 384
+injected errors, 136 failed restores left a register changed.
+The remaining 248 failures left no difference in the final
+configuration bytes. These counts describe test coverage. They
+give no estimate of hardware failure rates.
+
+The 34 control tests cover policy changes and failed LTR setup.
+In one test the model refused both root LTR writes. Linux set
+[`ltr_path`][model-ltr-path] after the first refusal. It tried to
+[enable the root again][model-ltr-retry] before enabling the
+endpoint. Both software flags ended up set even though the root
+control remained clear.
+
+For a live test, record the first failed transaction, check the
+actual controls on both sides and verify each restored word.
+A final header comparison alone misses failed probes. Keep these
+checks separate from the later resource assignment and DMA work.
+
 ### Boundary before enumeration
 
 The [scan][scan-device] starts with the vendor and device IDs.
@@ -6329,6 +6401,10 @@ writes and device registration. The temporary actions leave those
 steps to a future host driver.
 
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
+[model-windows]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L505
+[model-config]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2452
+[model-ltr-path]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1336
+[model-ltr-retry]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1292
 [pci-ops]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/linux/pci.h#L880
 [pci-op-read]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L35
 [native-ltr]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L675
@@ -6399,11 +6475,13 @@ steps to a future host driver.
    ends at `300`. The [ROM mask](#pixel-8-rom-sizing-result) read zero.
    The [endpoint control test](#pixel-8-pcie-control-result) verified
    byte, word and dword reads. The [PCI bus read test](#pixel-8-pci-bus-read-result)
-   matched those results and checked the root port. Next, model
-   the [Type 1 probes](#boundary-before-enumeration) against the
-   measured header. Trace the writes to the root BARs, ROM and
-   bridge windows and check restoration before registering a host
-   bridge. Account for the class correction and LTR writes separately.
+   matched those results and checked the root port. The [PCI probe
+   model](#pci-probe-model) traced the sizing and control writes.
+   Next, isolate the root port sizing probes with the endpoint held
+   in reset. Check command, header and windows before and after
+   each pair. Keep the class correction, SERR and LTR changes
+   separate from sizing. Review [other scan effects](#boundary-before-enumeration)
+   before registering a host bridge.
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.

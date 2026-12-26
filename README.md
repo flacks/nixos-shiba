@@ -117,7 +117,10 @@ completion boundary matching the root port. L1 and latency reporting
 were supported and disabled. The [PCI bus read test](docs/wlan-pcie.md#pixel-8-pci-bus-read-result)
 repeated all 59 endpoint reads through Linux PCI operations and
 checked the root port with 25 more reads. Both ends use 128-byte
-payloads. The root port still reports class zero. Linux PCI enumeration,
+payloads. The root port still reports class zero. An offline
+[PCI probe model](docs/wlan-pcie.md#pci-probe-model) traced 24
+sizing writes and four control writes using the Linux PCI core.
+The root port sizing masks, Linux enumeration on the Pixel,
 interrupt delivery and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
