@@ -173,6 +173,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-bridge-size.patch
       ../patches/shiba-wlan-pci-class.patch
       ../patches/shiba-wlan-bridge-serr.patch
+      ../patches/shiba-wlan-endpoint-rcb.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

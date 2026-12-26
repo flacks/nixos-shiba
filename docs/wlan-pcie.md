@@ -6304,6 +6304,64 @@ pairs and all eight isolation checks passed. PMU `3ec8` read
 `000004c0` after isolation and `000000c0` twice after the regular
 NixOS USB reboot.
 
+### Endpoint read completion boundary
+
+On a fresh temporary USB boot, follow the [release preflight](#one-endpoint-reset-release).
+The `rcb` action isolates the [Linux Link Control write][scan-rcb].
+It requires a live Gen1 ×1 link, a 64-byte read completion boundary
+at both ends and zero in both Link Control words.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-rcb'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect rcb < tools/shiba-wlan-pcie.sh
+```
+
+1. Run the [32 inventory and capability reads](#pixel-8-endpoint-capability-result)
+   and [27 PCIe reads](#pixel-8-pcie-control-result). Require the exact
+   reset values, all four capability headers, three PCIe capability
+   values and three control words. The route checks require the root
+   port's full Link Control and Status word to stay at `30110000`.
+2. Read the endpoint dword at `bc` and its low halfword again.
+   Require a stable Link Status at `be`, with training clear.
+   Write the existing `0000` once at `bc` using a 16-bit access.
+   Keep the adjacent status halfword out of the write.
+3. Recheck the route and repeat all 61 endpoint reads. Require all
+   six Link Status samples to agree. Keep both commands clear.
+   On failure, stop without retrying the write. Close the configuration
+   route, assert reset, stop the link and check isolation. Return to
+   regular NixOS over USB and check PMU bit 10.
+
+The driver passed 4,701 simulated boots. The model checks the write
+address, width, value, ordering and live route. It varies each of the
+six expected PCIe values, injects an error at every post-write read
+and changes each bit of the shared dword before and after the write.
+
+### Pixel 8 endpoint RCB result
+
+The Pixel reached Gen1 ×1 L0 in two polls. The driver issued one
+16-bit write of `0000` to the Wi-Fi endpoint at `bc`. The six
+reads of the shared dword agreed. Link Status stayed `1011`.
+All 61 reads on each side of the write passed, including the
+59 inventory and control reads and the extra link pair.
+
+```text
+CFG0 RCB bc=10110000/10110000 width=16 writes=1 repeat=59 cmd=0
+```
+
+The other 34 records matched the [read-only run](#pixel-8-pcie-control-result)
+apart from the action name. UART matched the kernel log. GPIO sampling
+caught PERST high in nine of 182 frames. All six restore pairs showed
+`05` after the stop. Eight checks of clock and controller isolation
+passed. The root and endpoint commands stayed clear. PMU `3ec8`
+read `000000c0` twice before the test and twice after restarting
+the regular NixOS USB image.
+
+Since the written value matched the existing value, the readback
+cannot distinguish a device that accepted the write from one that
+ignored it. This checks the access and link stability. The driver
+never requested a different boundary or registered a PCI device.
+
 ### Private PCI bus reads
 
 Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
@@ -6522,6 +6580,35 @@ actual controls on both sides and verify each restored word.
 A final header comparison alone misses failed probes. Keep these
 checks separate from the later resource assignment and DMA work.
 
+#### Power management during device registration
+
+The 26 and 28 writes above cover only the modeled functions.
+Even [scanning a single device][single-scan] calls
+[`pci_device_add()`][device-register], which runs
+[capability initialization][init-caps] after configuring the device.
+That stage has its own writes.
+
+Both the [root port](#pixel-8-root-port-result) and
+[the endpoint](#pixel-8-endpoint-capability-result) advertise power
+management events (PME). [Linux PM initialization][init-pm] calls
+[`pci_pme_active(dev, false)`][pm-active] for such devices.
+Its [register helper][pm-helper] reads the PM Control/Status
+register (PMCSR) and writes a halfword with bit 8 clear and bit 15
+set. This disables PME and requests clearing the pending status,
+even when PME was already disabled.
+
+| Device | PM header | PMCSR | Expected write if the input matches |
+| --- | --- | --- | --- |
+| Root port | `40=c9c35001` | `44` | `8008` for the idle sample `0008` |
+| Wi-Fi endpoint | `48=fe035801` | `4c` | `8000` for a hypothetical `0000` |
+
+The offline model runs the kernel's register helper for every possible
+input halfword on both devices and checks that no write occurs without
+PME support. It verifies the requested values only. The root sample
+predates training and the endpoint PMCSR still needs a live read.
+A pending event could be lost on a write. Check both registers in L0
+before considering the scan. [Power-up][pm-up] also needs a D0 check.
+
 ### Boundary before enumeration
 
 The [scan][scan-device] starts with the vendor and device IDs.
@@ -6599,6 +6686,13 @@ would extend the test to PCI resource allocation, device control
 writes and device registration. The temporary actions leave those
 steps to a future host driver.
 
+[single-scan]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2780
+[device-register]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2726
+[init-caps]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2650
+[init-pm]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3194
+[pm-active]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2468
+[pm-helper]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2422
+[pm-up]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L1322
 [enable-memory]: https://git.4ray.co/jean/linux-shiba/src/commit/26ae421f7f49f8a6a32d15b1d21a782b46a1bad5/drivers/pci/setup-res.c#L523
 [class-read]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2059
 [class-early]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2084
@@ -6690,10 +6784,11 @@ steps to a future host driver.
    `060400` on the private root bus while preserving revision 1.
    [SERR forwarding](#pixel-8-bridge-error-forwarding-result)
    accepted the 16-bit control change and returned to zero under
-   reset. Next, isolate the endpoint RCB write with decoding off.
-   Require the measured Link Control values on both sides and
-   use only a 16-bit access at `bc`. Check that the link stays
-   up and the endpoint header and controls still match.
+   reset. The [RCB test](#pixel-8-endpoint-rcb-result) kept the
+   live endpoint header, controls and link unchanged.
+   Next, read [both power management registers](#power-management-during-device-registration)
+   in L0, at root `44` and endpoint `4c`. Check D0, PME enable
+   and pending status twice before considering either write.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)

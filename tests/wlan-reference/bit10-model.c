@@ -47,6 +47,8 @@
 #define TEST_ACTION SHIBA_WLAN_EXTCAPS
 #elif defined(HOST_PCI_READ)
 #define TEST_ACTION SHIBA_WLAN_PCI_READ
+#elif defined(HOST_RCB)
+#define TEST_ACTION SHIBA_WLAN_RCB
 #elif defined(HOST_PCIE_CTL)
 #define TEST_ACTION SHIBA_WLAN_PCIE_CTL
 #elif defined(HOST_SELECTOR)
@@ -453,6 +455,8 @@ static void write_bit10(u32 v, void *p)
 #define writel write_bit10
 #ifdef HOST_DECODE
 #define writew decode_write
+#elif defined(HOST_RCB)
+#define writew rcb_write
 #else
 #define writew(v, p) do { (void)(v); (void)(p); assert(0); } while (0)
 #endif
@@ -496,7 +500,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->extcfg_test == (TEST_ACTION == SHIBA_WLAN_EXTCFG));
     assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS));
     assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ));
-    assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL || regs->pci));
+    assert(regs->rcb_test == (TEST_ACTION == SHIBA_WLAN_RCB));
+    assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL || regs->rcb_test || regs->pci));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
     assert(regs->caps_test == (TEST_ACTION == SHIBA_WLAN_CAPS || regs->rom_test || regs->extcfg_test ||
                                regs->extcaps_test || regs->pcie_ctl_test || regs->selector_test ||
@@ -951,6 +956,8 @@ int main(void)
     name = "extended capability list";
 #elif defined(HOST_PCI_READ)
     name = "PCI bus reads";
+#elif defined(HOST_RCB)
+    name = "endpoint RCB";
 #elif defined(HOST_PCIE_CTL)
     name = "PCIe control and access width";
 #elif defined(HOST_SELECTOR)

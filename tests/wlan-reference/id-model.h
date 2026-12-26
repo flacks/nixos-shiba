@@ -30,6 +30,9 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 21U
 #elif defined(HOST_EXTCAPS)
 #define BAR_CHECKS 37U
+#elif defined(HOST_RCB)
+/* Two control sweeps, two link pairs, a second inventory and a write guard. */
+#define BAR_CHECKS (27U + 2 + 1 + CFG_READS + 27 + 2)
 #elif defined(HOST_PCIE_CTL)
 #define BAR_CHECKS 27U
 #elif defined(HOST_ROM_SIZE)
@@ -130,6 +133,9 @@ enum id_case {
     CAPS_RESET, CAPS_BAD, CAPS_LOOP, CAPS_LONG, CAPS_DRIFT,
 #endif
 #ifdef HOST_PCIE_CTL
+#ifdef HOST_RCB
+    RCB_PROFILE, RCB_PRE, RCB_POST, RCB_STATUS, RCB_DRIFT,
+#endif
     CTL_ERROR, CTL_COMMAND, CTL_POINTER, CTL_CHANGE, CTL_ONES, CTL_LANE,
 #ifdef HOST_PCI_READ
     ROOT_ERROR, ROOT_DRIFT, ROOT_COMMAND, ROOT_BAD, ROOT_VIEW,
@@ -200,6 +206,21 @@ static const unsigned root_bad_slot[] = {1, 1, 2, 3, 4, 5, 9, 1, 1};
 static const unsigned ctl_pair[] = {4, 5, 7, 8, 10, 11};
 static const unsigned ctl_lane[] = {1, 2, 3, 6, 9, 12};
 
+#ifdef HOST_RCB
+static unsigned rcb_writes;
+
+static void rcb_write(u32 value, void *addr)
+{
+    assert(!rcb_writes && !value && addr == (unsigned char *)cfg_word + 0xbc);
+    assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+    assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos && ctl_reads == 29);
+    assert(id_reads == 150 + 32 * (CFG_READS + 29));
+    assert(id_guards == 10 + 2 * (CFG_READS + 29));
+    assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    rcb_writes++;
+}
+#endif
+
 static u32 ctl_read(void *p, unsigned width)
 {
     static const unsigned offsets[] = {
@@ -207,12 +228,55 @@ static u32 ctl_read(void *p, unsigned width)
     };
     static const unsigned widths[] = {4, 2, 1, 1, 4, 4, 2, 4, 4, 2, 4, 4, 2};
     static const u32 values[] = {
+#ifdef HOST_RCB
+        0x00100000, 0x10, 1, 0, 0x10008f82, 0x00012c10, 0x2c10,
+        0x0046f813, 0x10110000, 0, 0x0009081f, 0, 0,
+#else
         0x00100000, 0x10, 1, 0, 0x10008001, 0x000120e0, 0x20e0,
         0x13, 0x30110048, 0x48, 0x800, 0x0400, 0x0400,
+#endif
     };
     unsigned n = ctl_reads++, slot = n % 13;
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
+#ifdef HOST_RCB
+    if (n >= 27) {
+        /* Two extra lanes, then the post-write inventory, controls and lanes. */
+        assert(rcb_writes == (n >= 29));
+        unsigned step = CFG_READS + n + rcb_writes;
+        assert(id_reads == 150 + 32 * step && id_guards == 10 + 2 * step);
+        assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+        assert(n < 90);
+        u32 value;
+        if (n >= 29 && n < 61) {
+            static const unsigned header[] = {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 44, 52};
+            static const u32 words[] = {0x444414e4, 0x00100000, 0x02800003, 0,
+                                        4, 0, 4, 0, 12, 0, 0x439814e4, 0x48};
+            unsigned i = (n - 29) % 16;
+            unsigned off = i < 12 ? header[i] : cap_order[i-12];
+            assert(width == 4 && p == (unsigned char *)cfg_word + off);
+            value = i < 12 ? words[i] : cap_words[i-12];
+        } else {
+            slot = n < 29 ? 8 + n - 27 : n >= 88 ? 8 + n - 88 : (n - 61) % 13;
+            assert(width == widths[slot] && p == (unsigned char *)cfg_word + offsets[slot]);
+            value = values[slot];
+        }
+        if (id_case == RCB_PRE && n == 27 && position <= 32) return value ^ (1U << (position - 1));
+        if (id_case == RCB_PRE && n == 28 && position == 33) return 8;
+        if (id_case == RCB_POST && n == 28 + position)
+            return width == 1 ? 0xff : width == 2 ? 0xffff : ~0U;
+        if (id_case == RCB_STATUS && n == 88) return value ^ (1U << (position - 1));
+        if (id_case == RCB_DRIFT && position >= 3 && n == 69 + 13 * (position - 3))
+            return value ^ 0x80000000U;
+        return value;
+    }
+    if (id_case == RCB_DRIFT && position <= 2 && n == 8 + 13 * (position - 1))
+        return values[slot] ^ 0x80000000U;
+    /* A different but stable capability or control must prevent the write. */
+    if (id_case == RCB_PROFILE && (slot == ctl_pair[position - 1] ||
+        ((slot == 6 || slot == 9 || slot == 12) && slot - 1 == ctl_pair[position - 1])))
+        return values[slot] ^ 1;
+#endif
     assert(n < BAR_CHECKS && p == (unsigned char *)cfg_word + offsets[slot]);
     assert(width == widths[slot]);
     assert(id_reads == 150 + 32 * (CFG_READS + n));
@@ -229,6 +293,9 @@ static u32 ctl_read(void *p, unsigned width)
     if (id_case == CTL_LANE && n == 13 * ((position - 1) / 6) + ctl_lane[(position - 1) % 6])
         return values[slot] ^ 1;
     /* Changes confined to the upper status halves must not change the controls. */
+#ifdef HOST_RCB
+    if (slot == 8) return values[slot];
+#endif
     if (n >= 13 && (slot == 5 || slot == 8 || slot == 11)) return values[slot] ^ 0x80000000;
     return values[slot];
 }
@@ -454,7 +521,14 @@ static unsigned id_cases(void)
     case CAPS_LOOP: return 3;
     case CAPS_DRIFT: return 3;
 #ifdef HOST_PCIE_CTL
-    case CTL_ERROR: return BAR_CHECKS;
+#ifdef HOST_RCB
+    case RCB_PROFILE: return ARRAY_SIZE(ctl_pair);
+    case RCB_PRE: return 33;
+    case RCB_POST: return 61;
+    case RCB_STATUS: return 32;
+    case RCB_DRIFT: return 4;
+#endif
+    case CTL_ERROR: return 27;
     case CTL_COMMAND: return 9;
     case CTL_POINTER: return 1;
     case CTL_CHANGE: return ARRAY_SIZE(ctl_pair);
@@ -827,7 +901,21 @@ static void id_result(int ret, bool uncertain)
         unsigned extra = 0;
         if (id_case == CAPS_LONG) expected = 16;
         if (id_case == CTL_POINTER) expected = 15;
+#ifdef HOST_RCB
+        if (id_case == ID_OK || id_case == RCB_STATUS || id_case == RCB_POST ||
+            id_case == RCB_PRE || id_case == RCB_PROFILE || id_case == RCB_DRIFT) {
+            assert(rcb_writes == (id_case == ID_OK || id_case == RCB_STATUS ||
+                                  id_case == RCB_POST || (id_case == RCB_DRIFT && position >= 3)));
+            if (id_case == RCB_PRE) extra = position == 33 ? 29 : 28;
+            if (id_case == RCB_STATUS) extra = 89;
+            if (id_case == RCB_DRIFT) extra = position <= 2 ? 22 : 70 + 13 * (position - 3);
+            if (id_case == RCB_PROFILE) extra = position == 4 ? 9 : 27;
+            if (id_case == RCB_POST) extra = 29 + position;
+            if (id_case == ID_OK) extra = 90;
+        } else assert(!rcb_writes);
+#else
         if (id_case == ID_OK) extra = BAR_CHECKS;
+#endif
         if (id_case == CTL_ERROR) extra = position;
         if (id_case == CTL_COMMAND) extra = 13 * ((position - 1) / 3) + 1;
         if (id_case == CTL_CHANGE) extra = 14 + ctl_pair[position - 1];
@@ -894,6 +982,9 @@ static void id_result(int ret, bool uncertain)
         assert(id_transactions == expected);
 #ifdef HOST_PCIE_CTL
         expected += ctl_reads;
+#ifdef HOST_RCB
+        expected += rcb_writes;
+#endif
 #ifdef HOST_PCI_READ
         expected += root_reads;
 #endif

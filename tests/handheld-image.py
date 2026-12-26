@@ -127,7 +127,7 @@ with tempfile.TemporaryDirectory() as tmp:
                          "powered_reset_set", "powered_cal_set", "powered_sequence_set", "retain_set",
                          "release_set", "mode_set", "linkdown_set", "pending_set", "qch_set", "mnak_set",
                          "root_port_set", "port_cal_set", "port_timing_set", "link_state_set", "bridge_set", "train_set",
-                         "route_set", "id_set", "header_set", "inventory_set", "caps_set", "rom_set", "rom_size_set", "extcfg_set", "extcaps_set", "pcie_ctl_set", "pci_read_set", "bars_set", "windows_set",
+                         "route_set", "id_set", "header_set", "inventory_set", "caps_set", "rom_set", "rom_size_set", "extcfg_set", "extcaps_set", "pcie_ctl_set", "rcb_set", "pci_read_set", "bars_set", "windows_set",
                          "atu_stage_set", "atu_toggle_set", "bridge_mem_set", "bridge_size_set", "bridge_serr_set", "assign_set", "layout_set", "decode_set", "selector_set", "page_set", "chipid_set", "erom_set", "erom2_set", "erom2_cores_set", "oobr_set", "oobr_cores_set", "coreinfo_set", "erom1_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         "pending_set": release, "qch_set": release, "mnak_set": release,
                         "root_port_set": release, "port_cal_set": release, "port_timing_set": release,
                         "link_state_set": release, "bridge_set": release, "train_set": release, "route_set": release, "id_set": release,
-                        "header_set": release, "inventory_set": release, "caps_set": release, "rom_set": release, "rom_size_set": release, "extcfg_set": release, "extcaps_set": release, "pcie_ctl_set": release, "pci_read_set": release, "bars_set": release, "windows_set": release,
+                        "header_set": release, "inventory_set": release, "caps_set": release, "rom_set": release, "rom_size_set": release, "extcfg_set": release, "extcaps_set": release, "pcie_ctl_set": release, "rcb_set": release, "pci_read_set": release, "bars_set": release, "windows_set": release,
                         "atu_stage_set": release, "atu_toggle_set": release, "bridge_mem_set": release, "bridge_size_set": release, "bridge_serr_set": release, "assign_set": release, "layout_set": release, "decode_set": release, "selector_set": release, "page_set": release, "chipid_set": release, "erom_set": release, "erom2_set": release, "erom2_cores_set": release, "oobr_set": release, "oobr_cores_set": release, "coreinfo_set": release, "erom1_set": release,
                         "retain_set": retain}.get(name, phy):
                     wrong.append(f"{base} t {symbol}")
@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-qch\0", b"shiba-wlan-mnak\0", b"shiba-wlan-root-port\0",
                             b"shiba-wlan-port-cal\0", b"shiba-wlan-port-timing\0",
                             b"shiba-wlan-link-state\0", b"shiba-wlan-bridge\0", b"shiba-wlan-train\0", b"shiba-wlan-route\0", b"shiba-wlan-id\0",
-                            b"shiba-wlan-header\0", b"shiba-wlan-inventory\0", b"shiba-wlan-caps\0", b"shiba-wlan-rom\0", b"shiba-wlan-rom-size\0", b"shiba-wlan-extcfg\0", b"shiba-wlan-extcaps\0", b"shiba-wlan-pcie-ctl\0", b"shiba-wlan-pci-read\0", b"shiba-wlan-bars\0", b"shiba-wlan-windows\0",
+                            b"shiba-wlan-header\0", b"shiba-wlan-inventory\0", b"shiba-wlan-caps\0", b"shiba-wlan-rom\0", b"shiba-wlan-rom-size\0", b"shiba-wlan-extcfg\0", b"shiba-wlan-extcaps\0", b"shiba-wlan-pcie-ctl\0", b"shiba-wlan-rcb\0", b"shiba-wlan-pci-read\0", b"shiba-wlan-bars\0", b"shiba-wlan-windows\0",
                             b"shiba-wlan-atu-stage\0", b"shiba-wlan-atu-toggle\0",
                             b"shiba-wlan-bridge-mem\0", b"shiba-wlan-bridge-size\0", b"shiba-wlan-bridge-serr\0", b"shiba-wlan-assign\0", b"shiba-wlan-layout\0", b"shiba-wlan-decode\0", b"shiba-wlan-selector\0", b"shiba-wlan-page\0", b"shiba-wlan-chipid\0", b"shiba-wlan-erom\0", b"shiba-wlan-erom2\0", b"shiba-wlan-erom2-cores\0", b"shiba-wlan-oobr\0", b"shiba-wlan-oobr-cores\0", b"shiba-wlan-coreinfo\0", b"shiba-wlan-erom1\0"):
                 image = (kernel / "Image").read_bytes()
@@ -168,7 +168,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-link-state\0": release, b"shiba-wlan-bridge\0": release,
                             b"shiba-wlan-train\0": release, b"shiba-wlan-route\0": release, b"shiba-wlan-id\0": release,
                             b"shiba-wlan-header\0": release, b"shiba-wlan-inventory\0": release,
-                            b"shiba-wlan-caps\0": release, b"shiba-wlan-rom\0": release, b"shiba-wlan-rom-size\0": release, b"shiba-wlan-extcfg\0": release, b"shiba-wlan-extcaps\0": release, b"shiba-wlan-pcie-ctl\0": release, b"shiba-wlan-pci-read\0": release,
+                            b"shiba-wlan-caps\0": release, b"shiba-wlan-rom\0": release, b"shiba-wlan-rom-size\0": release, b"shiba-wlan-extcfg\0": release, b"shiba-wlan-extcaps\0": release, b"shiba-wlan-pcie-ctl\0": release, b"shiba-wlan-rcb\0": release, b"shiba-wlan-pci-read\0": release,
                             b"shiba-wlan-bars\0": release,
                             b"shiba-wlan-windows\0": release,
                             b"shiba-wlan-atu-stage\0": release,

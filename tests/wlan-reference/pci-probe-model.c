@@ -32,6 +32,7 @@ struct pci_dev {
     u16 vendor, device, subsystem_vendor, subsystem_device;
     u32 class;
     int hdr_type, rom_base_reg;
+    unsigned int pm_cap, pme_support;
     unsigned int cap, pcie_mpss, dev_flags, eetlp_prefix_max;
     bool io_window, io_window_1k, pref_window, pref_64_window;
     bool non_compliant_bars, mmio_always_on, is_virtfn, ltr_path, pcie_cap_lock;
@@ -443,6 +444,36 @@ static void changed_policy(void)
     expect(7, (struct transfer){&ep, 0xbc, 2, 0});
 }
 
+/* pci_pm_init() follows pci_configure_device(). Both measured PM
+ * capabilities advertise PME. Check the write issued by the actual
+ * helper for every input word. Do not assume a live endpoint PMCSR
+ * or simulate how the hardware consumes write-one-to-clear bits.
+ */
+static void pme_disable(struct pci_dev *dev, unsigned int pm, u32 capability)
+{
+    assert((capability & 0xff) == PCI_CAP_ID_PM);
+    dev->config[pm/4] = capability;
+    dev->pm_cap = pm;
+    u16 pmc = read_config(dev, pm + PCI_PM_PMC, 2);
+    assert((pmc & PCI_PM_CAP_VER_MASK) == 3);
+    dev->pme_support = FIELD_GET(PCI_PM_CAP_PME_MASK, pmc);
+    assert(dev->pme_support == (dev == &root ? 0x19U : 0x1fU));
+    unsigned int pos = dev == &root ? 0x44 : 0x4c;
+    assert(pos == pm + PCI_PM_CTRL);
+
+    for (u32 value = 0; value <= UINT16_MAX; value++) {
+        dev->config[pos/4] = 0x55aa0000 | value;
+        writes = 0;
+        __pci_pme_active(dev, false);
+        assert(writes == 1 && !errors);
+        expect(0, (struct transfer){dev, pos, 2, (value & 0xfeff) | 0x8000});
+    }
+    dev->pme_support = 0;
+    writes = 0;
+    __pci_pme_active(dev, false);
+    assert(!writes);
+}
+
 static void refused_ltr(void)
 {
     reset(0);
@@ -477,6 +508,10 @@ int main(void)
         controls(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16);
     changed_policy();
     refused_ltr();
+    reset(0);
+    pme_disable(&root, 0x40, 0xc9c35001);
+    pme_disable(&ep, 0x48, 0xfe035801);
+    puts("PCI PME disable passed 131072 synthetic control words and two unsupported cases.");
     puts("PCI probes passed 16 root masks, 32 combined traces, 384 write refusals "
          "(136 residual changes) and 34 control cases.");
     return 0;

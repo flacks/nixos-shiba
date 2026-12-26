@@ -70,6 +70,7 @@ parts += [
             "static inline int pcie_capability_clear_dword("),
     between(header, "static inline struct pci_dev *pcie_find_root_port(",
             "static inline bool pci_dev_is_disconnected("),
+    between(core, "static void __pci_pme_active(", "\n/**"),
     between(core, "int pcie_get_mps(struct pci_dev *dev)", "static enum pci_bus_speed to_pcie_link_speed("),
     between(aspm, "void pci_bridge_reconfigure_ltr(", "/* Recheck latencies"),
     between(probe, "static void pci_configure_mps(", "static void pci_dev3_init("),

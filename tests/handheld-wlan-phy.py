@@ -57,6 +57,7 @@ assert 'debugfs_create_file("shiba-wlan-rom-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-rcb", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
@@ -3136,6 +3137,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_RCB", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3698,6 +3702,27 @@ for field in ctl_values.split()[2:]:
 invalid += ([*ctl_report[:12], *ctl_report[13:]], [*ctl_report[:13], *ctl_report[14:]],
             [*ctl_report[:12], ctl_values, ctl_width, *ctl_report[14:]],
             [*ctl_report[:13], ctl_values, *ctl_report[13:]])
+rcb_values = "CFG0 pcie b0=10008f82 b4=2c10 b8=0046f813 bc=0000 d0=0009081f d4=0000"
+rcb_line = "CFG0 RCB bc=10110000/10110000 width=16 writes=1 repeat=59 cmd=0"
+rcb_report = [*ctl_report[:13], rcb_values, rcb_line, *ctl_report[14:-2],
+              ctl_report[-2].replace(" pcie-ctl ", " rcb "), perst]
+rcb_status = rcb_report.copy()
+rcb_status[14] = rcb_line.replace("10110000", "34110000")
+valid += (rcb_report, rcb_status)
+for old, new in (("bc=", "be="), ("width=16", "width=32"), ("writes=1", "writes=2"),
+                 ("repeat=59", "repeat=58"), ("cmd=0", "cmd=1"), ("/1011", "/3011"),
+                 ("10110000", "10110008"), ("1011", "1811"), ("1011", "1021"), ("1011", "1012"),
+                 (rcb_line, "cfg-rcb")):
+    bad = rcb_report.copy()
+    bad[14] = rcb_line.replace(old, new)
+    invalid += (bad,)
+for field in rcb_values.split()[2:]:
+    bad = rcb_report.copy()
+    bad[13] = rcb_values.replace(field, field[:-1] + "1")
+    assert bad != rcb_report
+    invalid += (bad,)
+invalid += ([*rcb_report[:14], rcb_line, *rcb_report[14:]],
+            [*rcb_report[:13], rcb_line, rcb_values, *rcb_report[15:]])
 pci_header = "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=43 ep=59 writes=0 cmd=0"
 pci_fields = "PCI root 74=04108001 78=2040 7c=00736813 80=0000 94=00000800 98=0400"
 pci_class = "PCI class view=06040001 lanes=7 passes=2 3e=0000 raw-after=00000001"
@@ -4374,6 +4399,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "rom-size": rom_sizes,
                     "extcfg": [extcfg_report, extcfg_zero],
                     "pcie-ctl": [ctl_report, ctl_zero],
+                    "rcb": [rcb_report, rcb_status],
                     "pci-read": [pci_report, pci_zero],
                     "extcaps": [ext_short, ext_list, ext_long],
                     "selector": [selector_report, selector_zero], "page": [page_report],
