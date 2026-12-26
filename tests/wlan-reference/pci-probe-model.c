@@ -183,12 +183,15 @@ static void reset(unsigned int features)
             [0x74/4] = 0x00008021, [0x78/4] = 0x2110, [0x7c/4] = 0x00736813,
             [0x80/4] = 0x30110000, [0x94/4] = 0x00010c1f,
         },
+        /* With all features set, reproduce the five observed sizing
+         * responses. Only bits exercised by those probes are modeled.
+         */
         .writable = {
-            [0x10/4] = features & ROOT_BAR ? 0xffff0000 : 0,
+            [0x10/4] = features & ROOT_BAR ? 0xfff00000 : 0,
             [0x14/4] = features & ROOT_BAR ? 0xffffffff : 0,
-            [0x1c/4] = features & ROOT_IO ? 0xf0f0 : 0,
+            [0x1c/4] = features & ROOT_IO ? 0xe0f0 : 0,
             [0x28/4] = features & ROOT_PREF64 ? 0xffffffff : 0,
-            [0x38/4] = features & ROOT_ROM ? 0xffff8001 : 0,
+            [0x38/4] = features & ROOT_ROM ? 0xffff0000 : 0,
             [0x3c/4] = 0x00020000, [0x78/4] = 0x1f0, [0x98/4] = 0x400,
         },
     };
@@ -271,8 +274,8 @@ static bool probe(unsigned int features, unsigned int fail)
     if (!fail) {
         assert(root.pref_window && root.pref_64_window == !!(features & ROOT_PREF64));
         assert(root.io_window == !!(features & ROOT_IO));
-        check_resource(&root, 0, features & ROOT_BAR ? 0x10000 : 0);
-        check_resource(&root, PCI_ROM_RESOURCE, features & ROOT_ROM ? 0x8000 : 0);
+        check_resource(&root, 0, features & ROOT_BAR ? 0x100000 : 0);
+        check_resource(&root, PCI_ROM_RESOURCE, features & ROOT_ROM ? 0x10000 : 0);
         check_resource(&ep, 0, 0x10000);
         check_resource(&ep, 2, 0x400000);
         check_resource(&ep, 4, 0x100000);

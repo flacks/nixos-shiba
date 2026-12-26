@@ -3042,9 +3042,9 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty-one write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty-two write-only controls to
 the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 69 controls
+and config checker take `--wlan-release-test`. All 70 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3089,8 +3089,9 @@ The [root port test](#local-root-port-snapshot),
 [timing test](#root-port-timing-under-reset),
 [bridge comparison](#bridge-configuration-under-reset),
 [disabled region test](#staging-a-disabled-memory-region),
-[enable test](#enabling-region-1-under-reset) and
-[bridge memory test](#type-1-memory-window-under-reset) hold PERST low and
+[enable test](#enabling-region-1-under-reset),
+[bridge memory test](#type-1-memory-window-under-reset) and
+[bridge sizing test](#root-port-sizing-under-reset) hold PERST low and
 leave Wi-Fi off.
 
 Use the same preflight as for retention. Verify the regular USB
@@ -4849,6 +4850,71 @@ remained an input reading low. PHY isolation returned to `000000c0`
 and eight follow-up checks matched the idle clocks and controller
 state. The test left the link down and issued no PCIe memory accesses.
 
+### Root port sizing under reset
+
+Use a fresh temporary USB boot with the [release preflight](#one-endpoint-reset-release).
+The `bridge-size` action exercises only the root port writes from the
+[PCI probe model](#pci-probe-model). The radio stays off, PERST stays
+low and the link state machine stays disabled.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-bridge-size'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect bridge-size < tools/shiba-wlan-pcie.sh
+```
+
+1. Require the [measured Type 1 header](#pixel-8-bridge-result) both
+   before and after calibration. Check the pins, PMU, command, bus
+   numbers, memory windows, DBI write override and all three disabled
+   outbound regions before probing.
+2. Check the original field, write the Linux sizing value, take two
+   samples and immediately restore the original value. Use 32 bits
+   for the two halves of the BAR at `10` and `14`, the disabled ROM
+   at `38` and the upper prefetchable base at `28`. At `1c` use
+   16 bits for the I/O pair to avoid writing Secondary Status.
+3. Verify the restored word and repeat the bridge and region checks
+   before continuing. On a failed restore, retry once only if both
+   samples agreed, the local guards still pass and the observed probe
+   value is still present. A retry always fails the trial.
+4. Require a 64-bit memory BAR type, contiguous masks, a disabled
+   ROM and an I/O response of `0000` or `e0f0`. Record the raw
+   responses. A field that ignores a write can look identical to
+   one with no writable address bits. Restart after any attempt.
+
+The host model exercises 674 read faults, 132 guard failures, 16
+mask combinations, writes ignored at each probe and restore, a
+stuck field, unexpected changes and loss of isolation from the
+outbound regions. It checks both access widths and all five offsets.
+
+### Pixel 8 root port sizing result
+
+The root port returned the following masks under reset. All five
+probes produced matching pairs and restored the original fields.
+
+```text
+DBI size 10=fff00004 14=ffffffff 38=ffff0000 1c=e0f0 28=ffffffff pairs=5 restored=5 cmd=0
+```
+
+| Local resource | Linux interpretation |
+| --- | --- |
+| BAR0 and its upper half | Clearing the type bits gives `fffffffffff00000`, a 1 MiB non-prefetchable 64-bit BAR. |
+| Expansion ROM | `ffff0000` describes a 64 KiB range. The ROM stayed disabled. No contents were read. |
+| I/O base and limit | The nonzero response sets `io_window` in the model. |
+| Upper prefetchable base | All 32 bits responded. Together with `00010001` at `24`, this sets `pref_64_window` in the model. |
+
+These resources belong to the bridge. The [Wi-Fi endpoint BARs](#pixel-8-bar-sizing-result)
+are separate. The [PCI probe model](#pci-probe-model) now uses the
+measured masks. The test leaves address assignment open. In
+particular, the root BAR was never mapped and the I/O command
+bit stayed clear.
+
+The other 22 records matched the [bridge test](#pixel-8-bridge-result).
+UART matched all 23 kernel records. PERST was driven low in 19 of 182
+samples and was an input reading low in the others. The radio stayed
+off and the link never trained. All eight clock and controller checks
+matched after isolation. The PMU read `000000c0` twice before the
+test and twice on the regular NixOS USB boot afterward.
+
 ### Proposed endpoint addresses
 
 The bridge and endpoint have separate configuration spaces. Offset
@@ -6275,12 +6341,11 @@ address translation. It omits extended capability discovery, L1
 substate save buffers, ACPI, host initialization, bus numbering,
 resource assignment and driver binding. No hardware is needed.
 
-The root port sizing responses are unknown. The model varies four
-properties independently across 16 combinations. The simulated
-64-bit BAR and ROM each return either no size or a test size
-(64 KiB and 32 KiB respectively). The I/O window and upper
-prefetchable base can each accept or ignore the probe. Only the
-endpoint uses measured sizing masks.
+The model varies four root port responses independently across
+16 combinations. With all four enabled it reproduces the
+[measured masks](#pixel-8-root-port-sizing-result), including the
+1 MiB BAR and 64 KiB ROM range. The other cases suppress one or
+more responses to test absent resources and ignored writes.
 
 #### Expected writes with the measured controls
 
@@ -6388,7 +6453,8 @@ by header type, so class zero alone will not prevent sizing the
 two local BARs and the bridge ROM. For the measured
 window fields Linux would probe the [I/O range][scan-io-range] at
 `1c` and [upper prefetchable base][scan-pref-high] at `28` with
-temporary writes. Later, [bridge error forwarding][scan-serr]
+temporary writes. The [isolated sizing test](#pixel-8-root-port-sizing-result)
+verified these pairs under reset. Later, [bridge error forwarding][scan-serr]
 can set [SERR forwarding][serr-field] in Bridge Control at `3e`
 if bit 1 is clear. The private bus test did not read that field.
 Account for that 16-bit write separately from the window probes.
@@ -6477,10 +6543,13 @@ steps to a future host driver.
    byte, word and dword reads. The [PCI bus read test](#pixel-8-pci-bus-read-result)
    matched those results and checked the root port. The [PCI probe
    model](#pci-probe-model) traced the sizing and control writes.
-   Next, isolate the root port sizing probes with the endpoint held
-   in reset. Check command, header and windows before and after
-   each pair. Keep the class correction, SERR and LTR changes
-   separate from sizing. Review [other scan effects](#boundary-before-enumeration)
+   The [root port sizing test](#pixel-8-root-port-sizing-result)
+   restored all five fields with the endpoint in reset.
+   Next, model correcting the root port class from zero to `060400`
+   before probing. Compare a controller-specific early fixup with
+   the DesignWare class write. Preserve revision 1 and restrict the
+   correction to the measured root port. Keep SERR and LTR changes
+   separate. Review [other scan effects](#boundary-before-enumeration)
    before registering a host bridge.
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before

@@ -75,6 +75,7 @@ assert 'debugfs_create_file("shiba-wlan-decode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-stage", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-atu-toggle", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-mem", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-bridge-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -114,7 +115,7 @@ assert all(line.endswith((", udbg);", ", regs->soc);", ", regs->soc + 4);",
                                "writel(PCI_ROM_ADDRESS_MASK, addr);", "writel(t->rom[0], addr);",
                                "writel(shiba_bar_targets[count], addr);", "writel(t->header[4 + i], addr);",
                                "writel(BIT(31), ctrl);", "writel(0, ctrl);",
-                               "writel(target, addr);",
+                               "writel(target, addr);", "writel(probe, addr);",
                                "writel(idle, addr);", "writel(value, base + i * sizeof(u32));",
                                "writel(shiba_cfg_idle[i], addr);",
                                "writel(shiba_cfg_live[i], addr);",
@@ -3029,7 +3030,9 @@ with tempfile.TemporaryDirectory() as tmp:
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     # Exercise the actual DBI comparisons, address writes and reverse unwind.
     stage = [next(line for line in source.splitlines() if line.startswith("#define " + name + "\t"))
-             for name in ("SHIBA_APP_LTSSM_ENABLE", "SHIBA_ATU_LAST_CTRL")]
+             for name in ("SHIBA_APP_LTSSM_ENABLE", "SHIBA_ATU_LAST_CTRL", "SHIBA_ATU_OUTBOUND", "SHIBA_ROOT_MASKS")]
+    stage += [source[source.index("static const u32 shiba_bridge_offsets"):source.index("struct shiba_route {")],
+              source[source.index("static int shiba_bridge_read("):source.index("static int shiba_port_read(")]]
     start = source.index("struct shiba_route {")
     stage += [source[start:source.index("};", start) + 2],
               source[source.index("static bool shiba_bridge_matches"):source.index("static void shiba_windows_report")],
@@ -4210,6 +4213,9 @@ bridge_reports = []
 stage_reports = []
 toggle_reports = []
 bridge_mem_reports = []
+bridge_size_reports = []
+size_marker = "DBI size 10=ffff0004 14=000000ff 38=ffff8000 1c=e0f0 28=ffffffff pairs=5 restored=5 cmd=0"
+size_zero = "DBI size 10=00000004 14=00000000 38=00000000 1c=0000 28=00000000 pairs=5 restored=5 cmd=0"
 bridge_mem_marker = "DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3"
 toggle_marker = "DBI ATU1 base=60000000 limit=605fffff target=60000000 enable=0/1/0 pairs=5 restored=1"
 idle_bridge = [
@@ -4246,7 +4252,21 @@ for tail in (locks[1:], cal_cleanup[1:]):
     toggle_reports.append(toggle)
     memory = [*fixed_pair, *safe_bridge, bridge_mem_marker, *tail]
     bridge_mem_reports.append(memory)
-    valid += (bridge, stage, toggle, memory)
+    sized_bridge = [*fixed_pair, *safe_bridge, size_marker, *tail]
+    zero_bridge = [*fixed_pair, *safe_bridge, size_zero, *tail]
+    bridge_size_reports += [sized_bridge, zero_bridge]
+    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge)
+    invalid += ([*fixed_pair, *bridge_words, size_marker, *tail],)
+    for field, wrong in (("ffff0004", "ffff0000"), ("ffff0004", "f0ff0004"),
+                         ("000000ff", "000000fe"), ("ffff8000", "fffffc00"),
+                         ("ffff8000", "fffe8000"), ("e0f0", "e0f1"), ("28=ffffffff", "28=fffffffff"),
+                         ("28=ffffffff", "28=0fffff7f"), ("pairs=5", "pairs=4"),
+                         ("restored=5", "restored=4"), ("cmd=0", "cmd=2"),
+                         ("300204=0", "300204=8"), ("0010=00000004", "0010=00000000"),
+                         (size_marker, "bridge-size")):
+        bad = [line.replace(field, wrong) for line in sized_bridge]
+        assert bad != sized_bridge
+        invalid += (bad,)
     invalid += ([*fixed_pair, *bridge_words, bridge_mem_marker, *tail],)
     for field, wrong in (("60506000", "60606000"), ("6000/00000000", "6000/60506000"),
                          ("08bc=0 ", "08bc=1 "), ("outbound=0", "outbound=1"),
@@ -4323,7 +4343,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pending": transfers, "qch": qchannels, "mnak": master_naks,
                     "root-port": [root_port], "port-cal": port_pairs, "port-timing": timing_reports,
                     "link-state": state_reports, "bridge": bridge_reports, "atu-stage": stage_reports,
-                    "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports, "route": route_reports,
+                    "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports,
+                    "bridge-size": bridge_size_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],

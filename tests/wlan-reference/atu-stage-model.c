@@ -46,10 +46,44 @@ static void usleep_range(int low, int high)
     sleeps++;
 }
 
+static const unsigned int offsets[] = {0x10, 0x14, 0x38, 0x1c, 0x28};
+static const u32 originals[] = {4, 0, 0, 0, 0};
+static const u32 requests[] = {~0U, ~0U, 0xfffff800, 0xe0f0, ~0U};
+static const u32 implemented[] = {0xffff0004, 0xff, 0xffff8000, 0xe0f0, 0xff};
+static bool sizing;
+static u32 response[5], masks[5], idle[ARRAY_SIZE(bridge)];
+static unsigned int recovery, half_reads;
+
+static void size_write(u32 value, void *addr, bool half)
+{
+    unsigned int i = (writes - recovery) / 2;
+    bool undo = (writes - recovery) % 2 || recovery;
+    assert(i < ARRAY_SIZE(offsets) && addr == &bridge[offsets[i]/4]);
+    assert(half == (i == 3));
+    assert(!bridge[0x8bc/4] && !elbi[0x54/4] && !memcmp(atu, saved, sizeof(atu)));
+    assert(bridge[1] == 0x00100000 && !bridge[6]);
+    assert(value == (undo ? originals[i] : requests[i]));
+    if (!undo)
+        assert(!memcmp(bridge, idle, sizeof(bridge)));
+    else
+        assert(*(u32 *)addr == response[i] || *(u32 *)addr == originals[i]);
+    writes++;
+    if (writes == drop || (undo && stuck)) {
+        if (undo && !recovery)
+            recovery = 1;
+        if (interference)
+            atu[interference/4] = BIT(31);
+        if (foreign)
+            *(u32 *)addr = foreign;
+        return;
+    }
+    *(u32 *)addr = undo ? originals[i] : response[i];
+}
+
 static u32 readl(const void *addr)
 {
     if (++reads == bad_read)
-        return ~0U;
+        return sizing ? (*(const u32 *)addr ^ 1) : ~0U;
     if (memory && addr == &bridge[8] && bridge[8] == BRIDGE_MEM &&
         ++staged_reads == 3 && stale_zero)
         return 0;
@@ -68,6 +102,10 @@ static u32 readl(const void *addr)
 
 static void writel(u32 value, void *addr)
 {
+    if (sizing) {
+        size_write(value, addr, false);
+        return;
+    }
     u32 *p = addr;
     assert(!elbi[0x54/4] && bridge[1] == 0x00100000 && !bridge[6]);
     assert(!atu[1] && !atu[0x404/4]);
@@ -147,6 +185,25 @@ static int shiba_decode_cycle(struct shiba_phy_io *r, const struct shiba_train_t
 {
     (void)r; (void)t; (void)layout;
     assert(0);
+}
+
+static u32 readw(const void *addr)
+{
+    assert(sizing && addr == &bridge[7]);
+    half_reads++;
+    return readl(addr) & 0xffff;
+}
+
+static void writew(u32 val, void *addr)
+{
+    assert(sizing && val <= 0xffff);
+    size_write(val, addr, true);
+}
+
+static int shiba_phy_active(const struct shiba_phy_io *r)
+{
+    assert(sizing && r == &regs);
+    return ++guards == bad_guard ? -EIO : 0;
 }
 
 #include "atu-stage.h"
@@ -315,6 +372,112 @@ static void exercise_memory(void)
            nr, ng);
 }
 
+static int run_size(void)
+{
+    u32 header[ARRAY_SIZE(shiba_size_idle)];
+    memcpy(header, shiba_size_idle, sizeof(header));
+    return shiba_bridge_size(&regs, header, masks);
+}
+
+static void start_size(void)
+{
+    reset();
+    sizing = true;
+    recovery = half_reads = 0;
+    bridge[2] = 1;
+    bridge[4] = 4;
+    memcpy(idle, bridge, sizeof(bridge));
+    memcpy(response, implemented, sizeof(response));
+    memset(masks, 0, sizeof(masks));
+}
+
+static void check_idle(void)
+{
+    assert(!memcmp(bridge, idle, sizeof(bridge)));
+    assert(!memcmp(atu, saved, sizeof(atu)));
+}
+
+static void exercise_size(void)
+{
+    start_size();
+    assert(!run_size() && writes == 10 && !errors && half_reads == 2);
+    assert(!memcmp(masks, response, sizeof(masks)));
+    check_idle();
+    unsigned int nr = reads, ng = guards;
+
+    for (unsigned int i = 1; i <= nr; i++) {
+        start_size();
+        bad_read = i;
+        assert(run_size() < 0);
+        check_idle();
+    }
+    for (unsigned int i = 1; i <= ng; i++) {
+        start_size();
+        bad_guard = i;
+        assert(run_size() < 0);
+        check_idle();
+    }
+    /* No response and an ignored probe have the same readback. */
+    for (unsigned int i = 0; i < 16; i++) {
+        start_size();
+        for (unsigned int j = 0; j < 5; j++)
+            if (!(i & BIT(j ? j - 1 : 0)))
+                response[j] = originals[j];
+        assert(!run_size() && writes == 10 && !errors);
+        assert(!memcmp(response, masks, sizeof(masks)));
+        check_idle();
+    }
+    for (unsigned int i = 0; i < 5; i++) {
+        start_size();
+        drop = 2*i + 1;
+        assert(!run_size() && writes == 10 && masks[i] == originals[i]);
+        check_idle();
+
+        start_size();
+        drop = 2*i + 2;
+        assert(run_size() == -EAGAIN && writes == drop + 1 && !errors);
+        check_idle();
+
+        start_size();
+        response[i] ^= 1;
+        assert(run_size() == -EIO && writes == 2*i + 2 && errors == 1);
+        check_idle();
+
+        start_size();
+        drop = 2*i + 2;
+        foreign = 0x1234;
+        assert(run_size() == -EIO && writes == drop && errors == 1);
+        assert(bridge[offsets[i]/4] == foreign);
+
+        start_size();
+        drop = 2*i + 2;
+        interference = 0x204;
+        assert(run_size() == -EIO && writes == drop && errors == 1);
+        assert(bridge[offsets[i]/4] == implemented[i]);
+    }
+
+    start_size();
+    stuck = true;
+    assert(run_size() == -EIO && writes == 3 && errors == 1 && bridge[4] == implemented[0]);
+    for (unsigned int i = 0; i < ARRAY_SIZE(shiba_size_idle); i++) {
+        start_size();
+        u32 header[ARRAY_SIZE(shiba_size_idle)];
+        memcpy(header, shiba_size_idle, sizeof(header));
+        header[i] ^= 1;
+        assert(shiba_bridge_size(&regs, header, masks) == -EBUSY && !writes);
+    }
+    for (unsigned int i = 0; i < 4; i++) {
+        start_size();
+        if (i == 0) regs.clkreq = atu;
+        if (i == 1) regs.cfg = atu;
+        if (i == 2) regs.layout_test = true;
+        if (i == 3) regs.retained = BIT(10);
+        assert(run_size() == -EBUSY && !writes);
+    }
+    printf("Bridge sizing passed %u read faults, %u guard faults, 16 mask cases and five guarded restores.\n",
+           nr, ng);
+}
+
 int main(void)
 {
     exercise(false);
@@ -347,4 +510,5 @@ int main(void)
     }
     puts("ATU timeout, stuck enable, stale reads and foreign words passed.");
     exercise_memory();
+    exercise_size();
 }

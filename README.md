@@ -120,8 +120,10 @@ checked the root port with 25 more reads. Both ends use 128-byte
 payloads. The root port still reports class zero. An offline
 [PCI probe model](docs/wlan-pcie.md#pci-probe-model) traced 24
 sizing writes and four control writes using the Linux PCI core.
-The root port sizing masks, Linux enumeration on the Pixel,
-interrupt delivery and Wi-Fi networking remain untested.
+The [root port sizing test](docs/wlan-pcie.md#pixel-8-root-port-sizing-result)
+found a 1 MiB BAR and a 64 KiB ROM range with Wi-Fi held in reset.
+All five probes restored the original values. Linux enumeration on
+the Pixel, interrupt delivery and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
