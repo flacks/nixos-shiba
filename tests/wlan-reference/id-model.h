@@ -117,12 +117,14 @@ static const u32 cap_words[] = {
 #ifdef HOST_PME
 #define PM_READS 40U
 #define PM_WRITES 2U
+#define IRQ_READS 0U
 #else
 #define PM_READS 20U
 #define PM_WRITES 0U
+#define IRQ_READS 38U
 #endif
-#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES - 1) * 32)
-#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES - 1) * 2)
+#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS - 1) * 32)
+#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS - 1) * 2)
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -149,6 +151,8 @@ enum id_case {
     PM_READ_ERROR, PM_FIELD, PM_DRIFT,
 #ifdef HOST_PME
     PME_PROFILE, PME_DROP, PME_EVENT, PME_POST,
+#else
+    IRQ_EMPTY, IRQ_FIELD, IRQ_FLAGS, IRQ_DRIFT, IRQ_BAD_ROOT,
 #endif
 #endif
 #endif
@@ -221,6 +225,12 @@ static const unsigned pm_guard[] = {
 #ifdef HOST_PME
 static unsigned pme_writes;
 static u32 pm_state[] = {0x0008, 0x4108};
+#else
+static unsigned irq_reads;
+static const u32 irq_bad_root[] = {
+    0x00007000, 0x000070ff, 0x00007001, 0x00000005, 0x00005005,
+    0x00006c05, 0x00007105, 0x0000fc05, 0xffff7005, 0xffff7011,
+};
 #endif
 static const unsigned root_bad_slot[] = {1, 1, 2, 3, 4, 5, 9, 1, 1};
 #endif
@@ -504,6 +514,11 @@ static unsigned id_cases(void)
     case PME_DROP: return 2;
     case PME_EVENT: return 4;
     case PME_POST: return 4 * 15;
+#else
+    case IRQ_EMPTY: case IRQ_FIELD: return IRQ_READS;
+    case IRQ_FLAGS: return 4 * 16;
+    case IRQ_DRIFT: return 16;
+    case IRQ_BAD_ROOT: return ARRAY_SIZE(irq_bad_root);
 #endif
     case ROOT_ERROR: return ROOT_READS;
     case ROOT_VIEW: return ROOT_READS - 25;
@@ -971,6 +986,18 @@ static void id_result(int ret, bool uncertain)
             assert(ret == -EAGAIN);
         }
         if (id_case == ID_OK) assert(pm_state[1] == 0x4108);
+#else
+        unsigned irq = 0;
+        if (id_case == ID_OK) irq = IRQ_READS;
+        if (id_case == IRQ_EMPTY || id_case == IRQ_FIELD) irq = position;
+        if (id_case == IRQ_FLAGS) {
+            static const unsigned controls[] = {7, 16, 26, 35};
+            irq = controls[(position - 1) / 16];
+        }
+        if (id_case == IRQ_DRIFT) irq = 24;
+        if (id_case == IRQ_BAD_ROOT) irq = 5;
+        assert(irq_reads == irq);
+        if (irq) pm = PM_READS;
 #endif
         assert(pm_reads == pm);
         if (pm) dbi = ROOT_READS;
@@ -1039,6 +1066,8 @@ static void id_result(int ret, bool uncertain)
         expected += root_reads + pm_reads;
 #ifdef HOST_PME
         expected += pme_writes;
+#else
+        expected += irq_reads;
 #endif
 #endif
 #endif

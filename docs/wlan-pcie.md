@@ -6407,16 +6407,20 @@ enables decoding or bus mastering, or reads BAR memory.
   separate 16-bit words. This excludes the data byte after PMCSR.
   Check the route after each read outside the PCI lock. Reject
   `ffff` or a change between passes. Report stable values even
-  when a wake event is pending. The final totals are 53 and 69.
+  when a wake event is pending. The totals through this step
+  are 53 root reads and 69 endpoint reads.
+* On `pci-read` only, check both [interrupt capability lists](#interrupt-capability-reads)
+  twice. These last 38 accesses bring the totals to 71 and 89.
+  The separate `pme` action uses the original 53 and 69 reads
+  before its two writes.
 
 The host model runs the kernel's PCI read functions against
 simulated registers. It checks both bus identities, all 255
 other device/function numbers on each bus, malformed offsets
-and sizes, and refused writes. The driver passed 4,931 simulated
-boots. The PM tests include failures at all 20 new reads, 256
-single-bit changes to the surrounding checks and 32 changes
-between PMCSR samples. A simulated endpoint with `8103` retained
-its pending wake event.
+and sizes, and refused writes. The PM tests include failures at
+all 20 reads of that stage, 256 single-bit changes to the
+surrounding checks and 32 changes between PMCSR samples.
+A simulated endpoint with `8103` retained its pending wake event.
 
 ### Pixel 8 PCI bus read result
 
@@ -6536,6 +6540,63 @@ PERST was high in 9 of 182 samples. The controller parked at `05`
 through six restore pairs. Eight isolation checks passed. PMU
 `3ec8` returned to `000000c0` on both checks after restarting
 the regular NixOS USB image.
+
+### Interrupt capability reads
+
+Linux [looks for conventional capabilities][msi-walk] using a
+byte for the first pointer and 16-bit words for the ID and next
+pointer. The diagnostic checks the fixed paths below. Each pass
+starts and ends with command/status `00100000`. It also checks
+the 16-bit status at `06` and the byte at `34`.
+
+| Device | Capability offsets | Header dword | ID and next | Control |
+| --- | --- | --- | --- | --- |
+| Root port | `40 → 50 → 70` | `50` | `50` | `52` |
+| BCM4398 | `48 → 58 → 68 → ac` | `58` | `58` | `5a` |
+
+Read the interrupt header dword first. On the root port accept
+only MSI or MSI-X with next pointer `70`. On the endpoint require
+the known MSI word `008a6805`. Read the two halves independently
+and compare each with the dword. Reject `ffff` in the control,
+a changed header or a mismatched next pointer. Check the final
+PCIe header has a zero next pointer. No MSI address, message data
+or MSI-X table access is needed.
+
+Two passes take 18 root reads and 20 endpoint reads. The original
+`PCI read` record counts the checks through PMCSR. The two
+`PCI IRQ` records count the additional reads. PCI writes remain
+disabled throughout.
+
+The host test runs 6,389 simulated boots for each of two synthetic
+root entries, one MSI and one MSI-X. It injects unavailable and
+incorrect values at all 38 accesses, flips every bit of each
+control read, varies the root control between passes and checks
+ten malformed root headers.
+
+### Pixel 8 interrupt capability result
+
+On a temporary USB boot the Gen1 ×1 link reached L0 in two polls.
+Both passes through each conventional capability list agreed.
+The kernel and USB-Cereal recorded the same 40 lines, including
+these two additions to the [PMCSR test](#pixel-8-pmcsr-result).
+
+```text
+PCI IRQ root 40=5001 50=008a7005 52=008a 70=0010 reads=18 passes=2 writes=0 cmd=0
+PCI IRQ ep 48=5801 58=008a6805 5a=008a 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0
+```
+
+Both MSI control words read `008a`. Each function supports 64-bit
+message addresses and up to 32 messages. MSI was disabled and
+neither list advertised per-vector masking or MSI-X. The private
+PCI buses handled 71 root and 89 endpoint reads in total with
+both commands clear and no configuration writes through the bus
+operations. The test did not program an interrupt or register a
+device.
+
+PERST was high in samples 36 through 44 of 182. The controller
+parked at `05` through six restore pairs and passed eight
+isolation checks. The regular NixOS USB boot returned PMU
+`3ec8` to `000000c0` on both checks.
 
 ### Endpoint wake enable test
 
@@ -6685,22 +6746,25 @@ checks separate from the later resource assignment and DMA work.
 
 #### Interrupt controls during device registration
 
-Before initializing power management, Linux [checks MSI and
-MSI-X][init-caps]. The [interrupt model](../tests/wlan-reference/pci-msi-model.c)
-compiles the target [capability walker][msi-walk] and the
-[MSI][msi-init] and [MSI-X][msix-init] initializers. With the
-[measured endpoint list](#pixel-8-endpoint-capability-result)
-the two searches make 11 reads in all. MSI control at `5a` is
-`008a`, already disabled. No MSI-X entry exists. Neither helper
-requests a write.
+The [interrupt model](../tests/wlan-reference/pci-msi-model.c)
+uses the [two measured capability lists](#pixel-8-interrupt-capability-result).
+It first calls [`pci_bus_find_capability()`][bus-cap-walk] for PM,
+MSI, PCIe and MSI-X before registration. The eight independent
+lookups take 44 reads and no writes. The searches find all six
+expected offsets and return zero for both MSI-X lookups.
+
+During registration Linux [checks MSI and MSI-X][init-caps]
+before initializing power management. The model compiles the
+target [capability walker][msi-walk] and the [MSI][msi-init]
+and [MSI-X][msix-init] initializers. Together the initializers
+make 10 reads on the root port and 11 on the endpoint. They read
+`008a` at `52` and `5a` respectively and request no writes.
 
 With MSI enabled in the model (`008b`), Linux requests a 16-bit
 write of `008a`. A refused write leaves MSI enabled. A failed
-read of the control returning `ffff` causes a write request for
-`fffe`, which the fixture rejects. A controller needs to check
-both the access result and the requested value. These are offline
-cases. The root PM header `c9c35001` points to `50`. The contents
-of that entry still need a hardware read.
+control read returning `ffff` causes a write request for `fffe`,
+which the fixture rejects. A controller needs to check both the
+access result and the requested value. These cases ran offline.
 
 #### Power management during device registration
 
@@ -6837,6 +6901,7 @@ steps to a future host driver.
 [init-caps]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2650
 [init-pm]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3194
 [msi-walk]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L467
+[bus-cap-walk]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L492
 [msi-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/msi/pcidev_msi.c#L12
 [msix-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/msi/pcidev_msi.c#L30
 [pm-active]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L2468
@@ -6940,11 +7005,15 @@ steps to a future host driver.
    The [PMCSR test](#pixel-8-pmcsr-result) found PME enabled
    only on the endpoint. The [PME test](#pixel-8-endpoint-pme-result)
    disabled and restored it without acknowledging wake events.
-   Next, read the root port's conventional capability chain starting
-   at `40`, including the next header at `50`. Verify interrupt
-   controls at their native widths on both ends and compare with the
-   [MSI initialization model](#interrupt-controls-during-device-registration).
-   Keep interrupt delivery disabled during this check.
+   The [interrupt reads](#pixel-8-interrupt-capability-result)
+   found MSI disabled on both ends. Linux's
+   [MSI initialization model](#interrupt-controls-during-device-registration)
+   requested no writes for those values.
+   Next, run Linux's vendor ID and conventional capability lookups
+   on both private buses. Check every access and compare the
+   results with the measured offsets before considering device
+   registration. Keep configuration writes, DMA and interrupts off
+   during discovery.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)

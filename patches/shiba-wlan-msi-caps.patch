@@ -1,0 +1,137 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 8d9f30bec3d52c8a21bc039e3fa1ec41fcccf0ab..2e5dfc1e9fcf95820dfb91a3b75f6bf9808083db 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -159,6 +159,8 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The PCI read test repeats the control reads and checks the
+ 	  root port via private PCI bus operations. Sample both power
+ 	  management control/status words twice without clearing PME.
++	  Check the conventional capability chains and compare each
++	  interrupt control word with its header on both passes.
+ 	  No bus registration, scan, configuration writes through PCI
+ 	  or DMA.
+ 	  The separate PME test requires both measured D0 profiles.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 551ebd989477b297d0b3bc8d73049a126674cf83..c2755a1202011526ae9deea610bc948f5d53a7d2 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -3034,6 +3034,7 @@ struct shiba_pci_probe {
+ 	u32 raw_after;
+ 	u32 pmcsr[2][2];
+ 	u32 pme_after[2][2];
++	u32 irq_cap[2];
+ 	bool class_view;
+ };
+ 
+@@ -3495,6 +3496,88 @@ static int shiba_cfg_pme(struct shiba_phy_io *regs)
+ 	return ret;
+ }
+ 
++/* Read only the expected conventional headers. The root PM entry
++ * points at 0x50. Check its type and link before reading the control
++ * halfword separately. Never follow a new pointer or read MSI addresses.
++ */
++static int shiba_pci_irq_sample(struct shiba_phy_io *regs, unsigned int bus,
++				unsigned int pass)
++{
++	struct shiba_pci_probe *pci = regs->pci;
++	u8 pos = bus ? 0x58 : 0x50;
++	u32 *cap = &pci->irq_cap[bus];
++	const struct {
++		u8 where;
++		u8 size;
++		u32 expected;
++	} fields[] = {
++		{ PCI_COMMAND, 4, 0x00100000 },
++		{ PCI_STATUS, 2, PCI_STATUS_CAP_LIST },
++		{ PCI_CAPABILITY_LIST, 1, bus ? SHIBA_EP_PM_CAP : SHIBA_PM_CAP },
++		{ bus ? SHIBA_EP_PM_CAP : SHIBA_PM_CAP, 2, bus ? 0x5801 : 0x5001 },
++		{ pos, 4, 0 },
++		{ pos, 2, 0 },
++		{ pos + PCI_MSI_FLAGS, 2, 0 },
++		{ 0x68, 2, 0xac09 },
++		{ bus ? 0xac : SHIBA_EXP_CAP, 2, PCI_CAP_ID_EXP },
++		{ PCI_COMMAND, 4, 0x00100000 },
++	};
++	unsigned int i;
++
++	static_assert(PCI_MSIX_FLAGS == PCI_MSI_FLAGS);
++	for (i = 0; i < ARRAY_SIZE(fields); i++) {
++		u8 where = fields[i].where;
++		u32 value, expected = fields[i].expected;
++		int ret, check;
++
++		if (!bus && where == 0x68)
++			continue;
++		ret = shiba_pci_load(&pci->bus[bus], where, fields[i].size, &value);
++		check = shiba_cfg_check(regs, true, true);
++		if (ret || check)
++			return ret ?: check;
++		if (where == pos && fields[i].size == 4) {
++			u8 id = value & PCI_CAP_ID_MASK;
++
++			if ((value >> 16) == 0xffff)
++				return -ENODEV;
++			if (bus && value != shiba_known_caps[1])
++				return -EBUSY;
++			if (!bus && (shiba_cap_next(value) != SHIBA_EXP_CAP ||
++				     (id != PCI_CAP_ID_MSI && id != PCI_CAP_ID_MSIX))) {
++				pr_err("PCI root unexpected cap 50=%08x\n", value);
++				return -EBUSY;
++			}
++			if (pass && value != *cap)
++				return -EAGAIN;
++			*cap = value;
++			continue;
++		}
++		if (where == pos)
++			expected = *cap & 0xffff;
++		if (where == pos + PCI_MSI_FLAGS)
++			expected = *cap >> 16;
++		if (value != expected)
++			return -EAGAIN;
++	}
++	return 0;
++}
++
++static int shiba_pci_irq_caps(struct shiba_phy_io *regs)
++{
++	unsigned int pass, bus;
++	int ret;
++
++	for (pass = 0; pass < 2; pass++) {
++		for (bus = 0; bus < ARRAY_SIZE(regs->pci->bus); bus++) {
++			ret = shiba_pci_irq_sample(regs, bus, pass);
++			if (ret)
++				return ret;
++		}
++	}
++	return 0;
++}
++
+ /* Read the root port on the same link, without touching status halves
+  * next to the Device Control and Link Control registers.
+  */
+@@ -4439,6 +4522,13 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 
+ 			pr_info("CFG0 PME 44=%04x/%04x 4c=%04x/%04x width=16 reads=20 writes=2 cmd=0 restored=1\n",
+ 				after[0][0], after[0][1], after[1][0], after[1][1]);
++		} else {
++			const u32 *irq = regs->pci->irq_cap;
++
++			pr_info("PCI IRQ root 40=5001 50=%08x 52=%04x 70=0010 reads=18 passes=2 writes=0 cmd=0\n",
++				irq[0], irq[0] >> 16);
++			pr_info("PCI IRQ ep 48=5801 58=%08x 5a=%04x 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0\n",
++				irq[1], irq[1] >> 16);
+ 		}
+ 	}
+ 	if (regs->selector_test)
+@@ -4579,6 +4669,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_pci_root(regs);
+ 	if (!ret && regs->pci)
+ 		ret = shiba_pci_pmcsr(regs);
++	if (!ret && regs->pci && !regs->pme_test)
++		ret = shiba_pci_irq_caps(regs);
+ 	if (!ret && regs->pme_test)
+ 		ret = shiba_cfg_pme(regs);
+ 	if (!ret && regs->selector_test)

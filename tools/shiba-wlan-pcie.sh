@@ -218,6 +218,20 @@ training_records() {
             next
         }
         /^pci-pmcsr$/ {print "invalid"; next}
+        /^pci-irq-(root|ep)$/ {print "invalid"; next}
+        /^PCI IRQ root / {
+            control = substr($6, 4)
+            header = substr($5, 8)
+            exact = ($0 == "PCI IRQ root 40=5001 50=" control header " 52=" control " 70=0010 reads=18 passes=2 writes=0 cmd=0" &&
+                     length(control) == 4 && control ~ /^[0-9a-f]+$/ && control != "ffff" &&
+                     (header == "7005" || header == "7011"))
+            print (exact ? "pci-irq-root" : "invalid")
+            next
+        }
+        /^PCI IRQ ep / {
+            print ($0 == "PCI IRQ ep 48=5801 58=008a6805 5a=008a 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0" ? "pci-irq-ep" : "invalid")
+            next
+        }
         /^cfg-pme$/ {print "invalid"; next}
         /^CFG0 PME / {
             exact = ($0 == "CFG0 PME 44=0008/0008 4c=4008/4108 width=16 reads=20 writes=2 cmd=0 restored=1")
@@ -568,7 +582,7 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-extcfg/((status/[^/]+/){13})baseline/@/complete-extcfg/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/((status/[^/]+/){13})baseline/@/complete-pcie-ctl/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/cfg-rcb/((status/[^/]+/){13})baseline/@/complete-rcb/\1baseline/@
-                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/pci-pmcsr/((status/[^/]+/){13})baseline/@/complete-pci-read/\1baseline/@
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/pci-pmcsr/pci-irq-root/pci-irq-ep/((status/[^/]+/){13})baseline/@/complete-pci-read/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/pci-pmcsr/cfg-pme/((status/[^/]+/){13})baseline/@/complete-pme/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-extcaps/((status/[^/]+/){13})baseline/@/complete-extcaps/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-selector/cfg-page/((status/[^/]+/){13})baseline/@/complete-page/\1baseline/@
@@ -714,7 +728,7 @@ status
     elif [ "$expected" = rom-size ]; then
         [ "$result" = "$rom_size_report" ] || fail 'missing ROM sizing mask, original header or rollback'
     elif [ "$expected" = pci-read ]; then
-        [ "$result" = "$pci_read_report" ] || fail 'missing PCI bus reads, PMCSR pairs, controls or rollback'
+        [ "$result" = "$pci_read_report" ] || fail 'missing PCI bus reads, PMCSR pairs, interrupt controls or rollback'
     elif [ "$expected" = pme ]; then
         [ "$result" = "$pme_report" ] || fail 'missing PME disable, restore or paired power checks'
     elif [ "$expected" = rcb ]; then

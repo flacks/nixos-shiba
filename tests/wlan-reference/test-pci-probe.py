@@ -81,13 +81,14 @@ parts += [
     between(probe, "bool pcie_relaxed_ordering_enabled(", "static void pci_release_capabilities("),
 ]
 
-# Follow the measured endpoint list with the target capability walker.
+# Follow both measured lists with the target capability walker.
 msi = (pci / "msi/pcidev_msi.c").read_text()
 msi_parts = [
     next(line for line in private.splitlines() if line.startswith("#define PCI_FIND_CAP_TTL")),
     between(private, "#define PCI_FIND_NEXT_CAP(", "/* Extended Capability finder"),
     between(core, "static u8 __pci_find_next_cap(", "u8 pci_find_next_capability("),
     between(core, "static u8 __pci_bus_find_cap_start(", "EXPORT_SYMBOL(pci_find_capability);"),
+    between(core, "u8 pci_bus_find_capability(", "EXPORT_SYMBOL(pci_bus_find_capability);"),
     msi[msi.index("void pci_msi_init("):],
 ]
 

@@ -68,6 +68,44 @@ static void pme_write(u16 value, void *addr)
 }
 #endif
 
+#if defined(HOST_PCI_READ) && !defined(HOST_PME)
+static u32 irq_sample(struct pci_bus *bus, void *addr, unsigned width)
+{
+    /* Two hypotheses for the missing root entry, neither a hardware result. */
+#ifdef HOST_ROOT_MSIX
+    const u32 cap = 0x80037011;
+#else
+    const u32 cap = 0x018a7005;
+#endif
+    const struct {
+        unsigned offset, width;
+        u32 value;
+    } fields[] = {
+        {4, 4, 0x00100000}, {6, 2, 0x10}, {0x34, 1, 0x40}, {0x40, 2, 0x5001},
+        {0x50, 4, cap}, {0x50, 2, cap & 0xffff}, {0x52, 2, cap >> 16},
+        {0x70, 2, 0x10}, {4, 4, 0x00100000},
+        {4, 4, 0x00100000}, {6, 2, 0x10}, {0x34, 1, 0x48}, {0x48, 2, 0x5801},
+        {0x58, 4, 0x008a6805}, {0x58, 2, 0x6805}, {0x5a, 2, 0x008a},
+        {0x68, 2, 0xac09}, {0xac, 2, 0x10}, {4, 4, 0x00100000},
+    };
+    unsigned n = irq_reads++, i = n % ARRAY_SIZE(fields);
+    unsigned total = pci_endpoint_reads + root_reads + pm_reads + n;
+    unsigned char *base = i < 9 ? (unsigned char *)bridge_page : (unsigned char *)cfg_word;
+    assert(n < IRQ_READS && bus->number == (i >= 9));
+    assert(addr == base + fields[i].offset && width == fields[i].width);
+    assert(id_reads == 150 + 32 * total && id_guards == 10 + 2 * total);
+    u32 value = fields[i].value;
+    if (id_case == IRQ_EMPTY && n + 1 == position) return ~0U;
+    if (id_case == IRQ_FIELD && n + 1 == position) return value ^ 1;
+    if (id_case == IRQ_FLAGS && (i == 6 || i == 15) &&
+        (position - 1) / 16 == 2 * (n / 19) + (i == 15))
+        return value ^ (1U << ((position - 1) % 16));
+    if (id_case == IRQ_DRIFT && n == 23) return value ^ (1U << (position + 15));
+    if (id_case == IRQ_BAD_ROOT && n == 4) return irq_bad_root[position - 1];
+    return value;
+}
+#endif
+
 static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
 {
     assert(pci_locked && pci_allocation);
@@ -81,6 +119,9 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     assert(id_writes == 6 && !id_undos);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+#ifndef HOST_PME
+    if (pm_reads == PM_READS) return irq_sample(bus, addr, width);
+#endif
     if (root_reads == ROOT_READS) {
         /* A pending event on the synthetic endpoint is valid evidence.
          * Each pass visits the root first, then the endpoint.

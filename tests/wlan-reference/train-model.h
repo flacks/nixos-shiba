@@ -311,7 +311,7 @@ static void train_cleanup(int ret)
 #elif defined(HOST_PME)
     assert(reports == 36);
 #elif defined(HOST_PCI_READ)
-    assert(reports == 35);
+    assert(reports == 37);
 #elif defined(HOST_RCB)
     assert(reports == 32);
 #elif defined(HOST_PCIE_CTL)
@@ -358,6 +358,12 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[17], "CFG0 PME 44=0008/0008 4c=4008/4108 width=16 reads=20 writes=2 cmd=0 restored=1\n"));
 #else
     assert(!strcmp(info[16], "PCI PMCSR 44=0008/0008 4c=8103/8103 width=16 passes=2 writes=0 cmd=0\n"));
+#ifdef HOST_ROOT_MSIX
+    assert(!strcmp(info[17], "PCI IRQ root 40=5001 50=80037011 52=8003 70=0010 reads=18 passes=2 writes=0 cmd=0\n"));
+#else
+    assert(!strcmp(info[17], "PCI IRQ root 40=5001 50=018a7005 52=018a 70=0010 reads=18 passes=2 writes=0 cmd=0\n"));
+#endif
+    assert(!strcmp(info[18], "PCI IRQ ep 48=5801 58=008a6805 5a=008a 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0\n"));
 #endif
 #endif
 #elif defined(HOST_EXTCAPS)

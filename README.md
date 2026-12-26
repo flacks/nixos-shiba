@@ -133,7 +133,10 @@ found both devices in D0 with wake events enabled only on the
 Wi-Fi chip. The [PME test](docs/wlan-pcie.md#pixel-8-endpoint-pme-result)
 disabled and restored wake events on the live link. The chip
 reported `4108 → 4008 → 4108`. No event was pending in the
-samples. Linux's [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
+samples. The [interrupt checks](docs/wlan-pcie.md#pixel-8-interrupt-capability-result)
+found MSI disabled on both ends and no MSI-X. Interrupt delivery
+remains untested.
+Linux's [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
 and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration)
 have only been tested in the host model.
 The [root port sizing test](docs/wlan-pcie.md#pixel-8-root-port-sizing-result)
