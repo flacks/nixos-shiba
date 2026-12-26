@@ -852,7 +852,22 @@ static void check_pci_bounds(void)
         walk.bus = &probe.bus[1 - i];
         assert(bus->ops->read(bus, 0, 0x34, 1, &value) == PCIBIOS_DEVICE_NOT_FOUND);
         assert(walk.failed);
+        /* Offset 100 is only mapped for the current size read. */
+        walk.failed = false;
+        walk.bus = bus;
+        assert(!bus->ops->map_bus(bus, 0, 0x100));
+        const struct shiba_pci_field ext = { 0x100, 4, 0 };
+        walk.next = &ext;
+        assert(bus->ops->map_bus(bus, 0, 0x100) == (void *)(i ? cfg_word + 64 : bridge_page + 64));
+        assert(!bus->ops->map_bus(bus, 0, 0x104));
+        assert(!bus->ops->map_bus(bus, 1, 0x100));
+        assert(bus->ops->read(bus, 0, 0x100, 2, &value) == PCIBIOS_DEVICE_NOT_FOUND);
+        assert(walk.failed && !bus->ops->map_bus(bus, 0, 0x100));
+        walk.failed = false;
+        walk.left = 0;
+        assert(!bus->ops->map_bus(bus, 0, 0x100));
         probe.walk = NULL;
+        assert(!bus->ops->map_bus(bus, 0, 0x100));
         struct pci_bus other = *bus;
         assert(pci_bus_read_config_dword(&other, 0, 0, &value) == PCIBIOS_DEVICE_NOT_FOUND);
         bus->number = 2;

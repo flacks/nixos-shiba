@@ -1,0 +1,143 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index f49346cce1f4013a89d9593086cbe8cf3fbda7fd..d3e34a82b0d1a96460c2c5cb3ad17ca409b98fdc 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -163,6 +163,8 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  interrupt control word with its header on both passes.
+ 	  Run Linux presence and capability lookups on each private
+ 	  bus. Verify offsets, widths, read values and link state.
++	  Check the first extended header and run PCI configuration
++	  space sizing on each bus. Stop at offset 0x100.
+ 	  No bus registration, scan, configuration writes through PCI
+ 	  or DMA.
+ 	  The separate PME test requires both measured D0 profiles.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 2993dfedd287cce72b5021bfd0b2bb7310647b19..fee141fc824f53066d9c8b3dc423557d36a9690e 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -3023,7 +3023,7 @@ static bool shiba_inventory_valid(u32 offset, u32 word)
+ }
+ 
+ struct shiba_pci_field {
+-	u8 where;
++	u16 where;
+ 	u8 size;
+ 	u32 value;
+ };
+@@ -3051,6 +3051,7 @@ struct shiba_pci_probe {
+ 	u32 pmcsr[2][2];
+ 	u32 pme_after[2][2];
+ 	u32 irq_cap[2];
++	u32 root_ext;
+ 	bool class_view;
+ };
+ 
+@@ -3059,10 +3060,18 @@ static void __iomem *shiba_pci_map(struct pci_bus *bus, unsigned int devfn, int
+ 	struct shiba_phy_io *regs = bus->sysdata;
+ 	void __iomem *base;
+ 
+-	if (devfn || where < 0 || where >= PCI_CFG_SPACE_SIZE ||
++	if (devfn || where < 0 || where > PCI_CFG_SPACE_SIZE ||
+ 	    !regs || !regs->pci || bus->number > 1 ||
+ 	    bus != &regs->pci->bus[bus->number])
+ 		return NULL;
++	if (where == PCI_CFG_SPACE_SIZE) {
++		struct shiba_pci_walk *walk = regs->pci->walk;
++
++		/* Only the bounded size probe can map the first extended dword. */
++		if (!walk || walk->bus != bus || walk->failed || !walk->left ||
++		    walk->next->where != where || walk->next->size != sizeof(u32))
++			return NULL;
++	}
+ 	base = bus->number ? regs->cfg : regs->bridge;
+ 	return base ? base + where : NULL;
+ }
+@@ -3678,6 +3687,61 @@ static int shiba_pci_discover(struct shiba_phy_io *regs, unsigned int n)
+ 	return 0;
+ }
+ 
++/* With PCI quirks enabled Linux checks for a mirrored vendor ID after
++ * the first extended read. A failed alias check can still yield 4 KiB.
++ * Require all three reads, including the second header, to succeed.
++ */
++static int shiba_pci_size(struct shiba_phy_io *regs, unsigned int n)
++{
++	struct shiba_pci_probe *pci = regs->pci;
++	u32 header = n ? 0x13c10001 : pci->root_ext;
++	const struct shiba_pci_field path[] = {
++		{ PCI_CFG_SPACE_SIZE, 4, header },
++		{ PCI_VENDOR_ID, 4, n ? 0x444414e4 : pci->root[1] },
++		{ PCI_CFG_SPACE_SIZE, 4, header },
++	};
++	struct shiba_pci_walk walk = {
++		.bus = &pci->bus[n], .next = path, .left = ARRAY_SIZE(path),
++	};
++	struct pci_dev *dev = &pci->presence;
++	int size, ret;
++
++	dev->bus = walk.bus;
++	dev->pcie_cap = pci->found[n][2];
++	pci->walk = &walk;
++	size = pci_cfg_space_size(dev);
++	pci->walk = NULL;
++	ret = shiba_cfg_check(regs, true, true);
++	if (ret || walk.failed || walk.left || size != PCI_CFG_SPACE_EXP_SIZE)
++		return ret ?: -EIO;
++	return 0;
++}
++
++static int shiba_pci_sizes(struct shiba_phy_io *regs)
++{
++	struct shiba_pci_probe *pci = regs->pci;
++	u32 header, next;
++	int ret;
++
++	/* The DBI mapping already covers this offset. Accept an empty
++	 * extended list or a valid first header. Never follow its link.
++	 */
++	header = readl(regs->bridge + PCI_CFG_SPACE_SIZE);
++	ret = shiba_cfg_check(regs, true, true);
++	if (ret)
++		return ret;
++	next = header >> 20;
++	if (header == pci->root[1] || PCI_EXT_CAP_ID(header) == 0xffff ||
++	    (header && (!PCI_EXT_CAP_ID(header) || !PCI_EXT_CAP_VER(header))) ||
++	    (next && (next <= PCI_CFG_SPACE_SIZE || (next & 3)))) {
++		pr_err("PCI root rejected 100=%08x\n", header);
++		return -ENODEV;
++	}
++	pci->root_ext = header;
++	ret = shiba_pci_size(regs, 0);
++	return ret ?: shiba_pci_size(regs, 1);
++}
++
+ /* Read the root port on the same link, without touching status halves
+  * next to the Device Control and Link Control registers.
+  */
+@@ -4632,6 +4696,8 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 				irq[1], irq[1] >> 16);
+ 			pr_info("PCI core present=1/1 pm=%02x/%02x msi=%02x/%02x pcie=%02x/%02x msix=%02x/%02x reads=22/24 writes=0\n",
+ 				rc[0], ep[0], rc[1], ep[1], rc[2], ep[2], rc[3], ep[3]);
++			pr_info("PCI size root100=%08x ep100=13c10001 bytes=4096/4096 reads=4/3 writes=0\n",
++				regs->pci->root_ext);
+ 		}
+ 	}
+ 	if (regs->selector_test)
+@@ -4778,6 +4844,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_pci_discover(regs, 0);
+ 	if (!ret && regs->pci && !regs->pme_test)
+ 		ret = shiba_pci_discover(regs, 1);
++	if (!ret && regs->pci && !regs->pme_test)
++		ret = shiba_pci_sizes(regs);
+ 	if (!ret && regs->pme_test)
+ 		ret = shiba_cfg_pme(regs);
+ 	if (!ret && regs->selector_test)
+@@ -5946,7 +6014,7 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			size = PCI_CAPABILITY_LIST + sizeof(u32);
+ 		if (regs.caps_test)
+ 			size = PCI_CFG_SPACE_SIZE;
+-		if (regs.extcfg_test)
++		if (regs.extcfg_test || request == SHIBA_WLAN_PCI_READ)
+ 			size = PCI_CFG_SPACE_SIZE + sizeof(u32);
+ 		if (regs.extcaps_test)
+ 			size = PCI_CFG_SPACE_EXP_SIZE;

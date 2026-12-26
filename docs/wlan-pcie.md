@@ -6379,8 +6379,10 @@ The driver allocates two private `struct pci_bus` objects before
 powering the link. Their [PCI operations][pci-ops] map only the
 root port at `00:00.0` through DBI and the Wi-Fi endpoint at
 `01:00.0` through the fixed CFG0 window. The reader accepts aligned
-accesses of 1, 2 or 4 bytes within the first 256 bytes. The
-generic PCI reader performs the access. The driver checks the
+accesses of 1, 2 or 4 bytes within the first 256 bytes. Only the
+[configuration size check](#pci-configuration-size-on-private-buses)
+can also read the dword at `100`. The generic PCI reader performs
+the access. The driver checks the
 link and route outside the PCI configuration lock after each
 direct read or bounded PCI core lookup. During a lookup it also
 checks L0 before each configuration read.
@@ -6414,9 +6416,12 @@ enables decoding or bus mastering, or reads BAR memory.
   twice. These 38 accesses bring the totals to 71 and 89.
   The separate `pme` action uses the original 53 and 69 reads
   before its two writes.
-* Finish `pci-read` with [PCI core discovery](#pci-core-discovery)
-  on the private buses. The final totals are 93 root reads and
-  113 endpoint reads.
+* Run [PCI core discovery](#pci-core-discovery) on the private buses
+  for `pci-read`. The totals reach 93 root reads and 113 endpoint reads.
+* Check the [configuration space size](#pixel-8-configuration-size-result)
+  on both functions. This brings the totals through the bus callbacks
+  to 96 root reads and 116 endpoint reads. The driver also samples the
+  first extended header directly on the root port once.
 
 The host model runs the kernel's PCI read functions against
 simulated registers. It checks both bus identities, all 255
@@ -6604,7 +6609,7 @@ isolation checks. The regular NixOS USB boot returned PMU
 
 ### PCI core discovery
 
-The last step of `pci-read` runs five PCI core queries per bus.
+After the interrupt checks, `pci-read` runs five PCI core queries per bus.
 [`pci_device_is_present()`][pci-presence] uses a private `pci_dev`
 with function zero and normal channel state. Linux reads the vendor
 and device IDs with a [zero retry timeout][pci-rrs]. The read
@@ -6664,6 +6669,55 @@ was high in 9 of 182 samples. The controller parked at `05`
 through six restore pairs and passed all eight isolation checks.
 The regular NixOS kernel read PMU `3ec8` twice before the trial
 and twice after reboot. All four readings were `000000c0`.
+
+### PCI configuration size on private buses
+
+After finding both PCIe capabilities, `pci-read` samples the dword at
+root port offset `100` through DBI. The driver accepts zero for an
+empty list. For a nonzero word it requires a valid ID and version,
+and a next pointer that is either zero or aligned and greater than
+`100`. A copy of the vendor and device IDs at this offset would
+indicate aliasing and ends the test.
+
+The driver calls [`pci_cfg_space_size()`][pci-size] on each private
+function with the PCIe offset found during discovery. With PCI
+quirks enabled, the expected dword reads are `100`, `00`, `100`.
+The [alias check][extended-alias] must encounter a different value
+at the first boundary. A failed comparison read can still yield
+4096 in Linux. The driver therefore checks every access, both copies
+of the extended header and the final size. The callback blocks any
+further read on failure and the driver follows the usual link
+shutdown path.
+
+The endpoint mapping for this action ends at byte `103`. The bus
+callbacks allow `100` only for the expected bus and step. The
+driver never follows either next pointer. The host tests change
+or fail each of the six reads and reject 12 invalid root headers.
+The measured and empty root header cases each passed 7,008
+simulated boots.
+
+### Pixel 8 configuration size result
+
+Both functions passed the Linux size check on the same Gen1 ×1
+link. The 4096-byte result describes the limit Linux selected.
+Only the first four bytes beyond conventional configuration space
+were read on each device. This was the sole addition to the
+[discovery report](#pixel-8-pci-core-discovery-result).
+
+```text
+PCI size root100=14820001 ep100=13c10001 bytes=4096/4096 reads=4/3 writes=0
+```
+
+Both headers identify Advanced Error Reporting (`0001`). The
+root port reported version 2 with next offset `148`. The Wi-Fi
+chip reported version 1 with next offset `13c`. Neither header
+matched the vendor and device IDs.
+
+All 42 records matched the serial capture. The link reached L0 in
+two polls and PERST was high in 8 of 182 samples. The controller
+parked at `05` through six restore pairs. All eight isolation
+checks passed. The regular NixOS kernel read PMU `3ec8` twice
+before the test and twice after reboot. All four values were `000000c0`.
 
 ### Endpoint wake enable test
 
@@ -6757,9 +6811,51 @@ The model varies four root port responses independently across
 1 MiB BAR and 64 KiB ROM range. The other cases suppress one or
 more responses to test absent resources and ignored writes.
 
+#### Single-device setup before registration
+
+The [scan model](../tests/wlan-reference/pci-scan-model.h) runs
+[`pci_scan_single_device()`][single-scan] once per bus, then
+checks that another lookup returns the existing function without
+more writes. It runs [`pci_scan_device()`][scan-device] and
+[`pci_setup_device()`][pci-setup] with the measured first extended
+headers, the root class override and the measured BAR masks. The
+model supplies the known PCIe offsets and stubs platform discovery,
+speed reporting, fixups, device allocation and [registration][device-register].
+It does not register a host bridge or deliver interrupts.
+
+Two steps can write configuration space before sizing the BARs.
+
+* [Port setup][port-type] reads the root port's Root Capabilities
+  word at `8e`. If bit 0 is set, [Linux requests software visibility
+  of Request Retry Status][rrs-enable] (RRS) by setting bit 4 of
+  Root Control at `8c`. The model starts Root Control at zero and
+  tries both capability values. If the write fails, Linux still
+  sets `config_rrs_sv`. Neither word has been measured on this Pixel.
+* [The INTx mask check][intx-mask] reads Command at `04`, toggles
+  bit 10, reads it back and restores the original word. For both
+  devices the modeled 16-bit writes are `0400` and `0000`. Linux
+  checks the toggle, but does not verify the restore. Refusing only
+  the restore left `0400` in Command with `broken_intx_masking` clear.
+
+Thirteen paired scans cover read-only and writable INTx masks,
+individual write failures and both RRS cases. The two functions
+together requested 24 sizing writes, four INTx writes and zero or
+one RRS write. Four further cases run device configuration and PM
+initialization at the registration boundary. The totals below
+include SERR forwarding, RCB and two PMCSR writes. These counts
+apply only to the functions exercised by the model.
+
+| Modeled operations on both functions | RRS unsupported | RRS supported |
+| --- | ---: | ---: |
+| Setup only | 28 | 29 |
+| Setup, configuration and PM with LTR deferred | 32 | 33 |
+| Setup, configuration and PM with native LTR | 34 | 35 |
+
 #### Expected writes with the measured controls
 
-The model runs each combination twice, once per LTR policy.
+The sizing and configuration tests below omit port setup, the
+INTx mask check and PM initialization. The model runs each
+combination twice, once per LTR policy.
 The root port and endpoint each go through sizing followed by
 device configuration. Both commands stay zero.
 Offsets and data are hexadecimal. Widths are in bits. Each sizing
@@ -6905,7 +7001,9 @@ without a read. A failed first read also gives 256 bytes. Failures
 on either of the two alias checks still yield 4 KiB. A controller
 must track those errors separately. An emulated device that mirrors
 its ID at every boundary takes 17 reads to establish a 256-byte
-limit. These cases ran on the host only.
+limit. The [live size test](#pixel-8-configuration-size-result)
+reproduced the successful three-read sequence on both devices.
+The errors and mirrored ID were tested only in the host model.
 
 During [device configuration][scan-configure], Linux
 [locates L1 PM Substates][scan-l1ss] and reserves space to save
@@ -7007,6 +7105,11 @@ steps to a future host driver.
 [scan-serr]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2416
 [serr-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L168
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
+[rrs-enable]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1300
+[port-type]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1620
+[pci-size]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1846
+[intx-mask]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1934
+[pci-setup]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2016
 [scan-configure]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2452
 [scan-l1ss]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L70
 [scan-ltr]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1298
@@ -7090,11 +7193,15 @@ steps to a future host driver.
    requested no writes for those values.
    [Linux discovery](#pixel-8-pci-core-discovery-result) confirmed
    both IDs and all conventional capability offsets on private
-   buses. Next check the root port's first extended header against
-   its vendor ID before letting a scan read beyond 256 bytes.
-   Keep the read limit in place if either read fails or the values
-   match. Verify the full scan against a simulated controller
-   before allowing registration and configuration writes.
+   buses. The [size check](#pixel-8-configuration-size-result)
+   found distinct extended headers on both functions.
+   Next read Root Control at `8c` and Root Capabilities at `8e`
+   as separate words. Recheck both Command words at `04` before
+   and after these reads. Compare with the [modeled setup
+   writes](#single-device-setup-before-registration) before testing
+   INTx masking or retry visibility. Keep configuration writes
+   blocked during discovery and model the rest of the scan before
+   allowing registration.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)

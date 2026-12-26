@@ -23,9 +23,19 @@ struct resource {
     unsigned long flags;
 };
 struct pci_bus_region { u64 start, end; };
-struct pci_host_bridge { bool native_ltr, no_ext_tags; };
+struct pci_host_bridge {
+    bool native_ltr, no_ext_tags;
+    unsigned bus_flags;
+    void *sysdata, *bridge;
+};
 
 struct pci_dev {
+    void *sysdata;
+    struct { void *parent, *bus; } dev;
+    unsigned devfn, error_state, revision, cfg_size, supported_speeds, irq, pin;
+    unsigned pcie_flags_reg, devcap, link_active_reporting, config_rrs_sv;
+    bool multifunction, broken_intx_masking, transparent, is_hotplug_bridge, is_pciehp;
+    u64 dma_mask, msi_addr_mask;
     u32 config[PCI_CFG_SPACE_SIZE / 4], writable[PCI_CFG_SPACE_SIZE / 4];
     struct resource resource[PCI_ROM_RESOURCE + 1];
     struct pci_host_bridge *bus;
@@ -36,7 +46,7 @@ struct pci_dev {
     unsigned int pm_cap, pme_support;
     int current_state, d3hot_delay, d3cold_delay;
     bool wakeup_prepared, bridge_d3, d3cold_allowed, d1_support, d2_support, pme_poll;
-    unsigned int cap, pcie_mpss, dev_flags, eetlp_prefix_max;
+    unsigned int pcie_cap, pcie_mpss, dev_flags, eetlp_prefix_max;
     bool io_window, io_window_1k, pref_window, pref_64_window;
     bool non_compliant_bars, mmio_always_on, is_virtfn, ltr_path, pcie_cap_lock;
 };
@@ -45,7 +55,7 @@ static struct pci_host_bridge host;
 static struct pci_dev root, ep;
 static unsigned int writes, refuse, errors, samples;
 static bool sizing_active, refuse_root_ltr;
-static bool model_pm, inject_pme;
+static bool model_pm, inject_pme, scanning;
 static unsigned int pm_loads, pm_first;
 struct transfer {
     const struct pci_dev *dev;
@@ -92,10 +102,12 @@ static int write_config(struct pci_dev *dev, unsigned int pos, unsigned int widt
 
     assert((val & ~bits) == 0 && writes < ARRAY_SIZE(trace));
     assert(!(dev->config[PCI_COMMAND / 4] & 7));
-    assert(pos != PCI_COMMAND && (dev != &root || pos != PCI_PRIMARY_BUS));
+    if (pos == PCI_COMMAND)
+        assert(scanning && width == 2 && (!val || val == PCI_COMMAND_INTX_DISABLE));
+    assert(dev != &root || pos != PCI_PRIMARY_BUS);
     if (pos == (dev == &root ? PCI_ROM_ADDRESS1 : PCI_ROM_ADDRESS))
         assert(!(val & PCI_ROM_ADDRESS_ENABLE));
-    if (pos == dev->cap + PCI_EXP_LNKCTL)
+    if (pos == dev->pcie_cap + PCI_EXP_LNKCTL)
         assert(dev->pcie_cap_lock);
 
     if (sizing_active)
@@ -167,6 +179,11 @@ static int pci_generic_config_read(struct pci_bus *bus, unsigned int devfn, int 
 
 static int pci_read_config_dword(struct pci_dev *d, int pos, u32 *v)
 {
+    if (pos == PCI_CFG_SPACE_SIZE) {
+        assert(scanning);
+        *v = d == &root ? 0x14820001 : 0x13c10001;
+        return 0;
+    }
     if (pos == PCI_CLASS_REVISION) {
         struct shiba_phy_io regs = { .pci = &view };
         struct pci_bus bus = { .number = d == &ep, .sysdata = &regs };
@@ -228,9 +245,9 @@ static const int pcie_bus_config = PCIE_BUS_DEFAULT;
 #define PCIBIOS_BAD_REGISTER_NUMBER 0x87
 #define pci_find_host_bridge(b) (b)
 #define pci_upstream_bridge(d) ((d)->upstream)
-#define pci_is_pcie(d) ((d)->cap != 0)
-#define pci_pcie_cap(d) ((d)->cap)
-#define pcie_caps_reg(d) ((d)->config[(d)->cap / 4] >> 16)
+#define pci_is_pcie(d) ((d)->pcie_cap != 0)
+#define pci_pcie_cap(d) ((d)->pcie_cap)
+#define pcie_caps_reg(d) ((d)->config[(d)->pcie_cap / 4] >> 16)
 #define pci_pcie_type(d) FIELD_GET(PCI_EXP_FLAGS_TYPE, pcie_caps_reg(d))
 #define pcie_downstream_port(d) ((d) == &root)
 #define spin_lock_irqsave(p, f) do { assert(!*(p)); *(p) = true; (f) = 1; } while (0)
@@ -254,7 +271,7 @@ static void reset(unsigned int features)
     sizing_active = refuse_root_ltr = view.class_view = false;
     host = (struct pci_host_bridge){.native_ltr = true};
     root = (struct pci_dev){
-        .bus = &host, .vendor = 0x144d, .device = 0xa5a5, .cap = 0x70,
+        .bus = &host, .vendor = 0x144d, .device = 0xa5a5, .pcie_cap = 0x70,
         .config = {
             [0x00/4] = 0xa5a5144d, [0x04/4] = 0x00100000, [0x08/4] = 1,
             [0x0c/4] = 0x00010000, [0x10/4] = 4, [0x24/4] = 0x00010001,
@@ -276,7 +293,7 @@ static void reset(unsigned int features)
         },
     };
     ep = (struct pci_dev){
-        .bus = &host, .upstream = &root, .vendor = 0x14e4, .device = 0x4444, .cap = 0xac,
+        .bus = &host, .upstream = &root, .vendor = 0x14e4, .device = 0x4444, .pcie_cap = 0xac,
         .config = {
             [0x00/4] = 0x444414e4, [0x04/4] = 0x00100000, [0x08/4] = 0x02800003,
             [0x10/4] = 4, [0x18/4] = 4, [0x20/4] = 12, [0x2c/4] = 0x439814e4,
@@ -626,8 +643,11 @@ static void refused_ltr(void)
     assert(!root.config[0x98/4] && ep.config[0xd4/4] == 0x400);
 }
 
+#include "pci-scan-model.h"
+
 int main(void)
 {
+    check_scans();
     unsigned int changed = 0;
     for (unsigned int features = 0; features < 16; features++) {
         combined(features, true, false);

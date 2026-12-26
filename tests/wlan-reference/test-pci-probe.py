@@ -99,12 +99,29 @@ size_parts = [
     between(probe, "static bool pci_ext_cfg_is_aliased(", "static u32 pci_class("),
 ]
 
+# Replay single-function setup through the point of device registration.
+scan_parts = [
+    next(line for line in ids.splitlines() if line.startswith("#define " + name + "\t"))
+    for name in ("PCI_CLASS_NOT_DEFINED", "PCI_CLASS_STORAGE_IDE", "PCI_CLASS_BRIDGE_PCI",
+                 "PCI_CLASS_BRIDGE_CARDBUS", "PCI_CLASS_BRIDGE_HOST")
+]
+scan_parts += [
+    between(probe, "static void pci_enable_rrs_sv(", "static unsigned int pci_scan_child_bus_extend("),
+    between(probe, "static void pci_read_irq(", "static void set_pcie_thunderbolt("),
+    between(probe, "static bool pci_ext_cfg_is_aliased(", "static u32 pci_class("),
+    between(probe, "static void pci_subsystem_ids(", "static void early_dump_pci_device("),
+    setup,
+    between(probe, "static struct pci_dev *pci_scan_device(", "void pcie_report_downtraining("),
+    between(probe, "struct pci_dev *pci_scan_single_device(", "EXPORT_SYMBOL(pci_scan_single_device);"),
+]
+
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
     (out / "pci-class.h").write_text("\n".join(class_parts))
     (out / "pci-probe.h").write_text("\n".join(parts))
     (out / "pci-msi.h").write_text("\n".join(msi_parts))
     (out / "pci-size.h").write_text("\n".join(size_parts))
+    (out / "pci-scan.h").write_text("\n".join(scan_parts))
     for model in ("pci-probe", "pci-msi", "pci-size"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",

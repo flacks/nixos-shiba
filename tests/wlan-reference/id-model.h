@@ -120,15 +120,19 @@ static const u32 cap_words[] = {
 #define IRQ_READS 0U
 #define CORE_READS 0U
 #define CORE_CHECKS 0U
+#define SIZE_CHECKS 0U
+#define SIZE_READS 0U
 #else
 #define PM_READS 20U
 #define PM_WRITES 0U
 #define IRQ_READS 38U
 #define CORE_READS 46U
 #define CORE_CHECKS 10U
+#define SIZE_CHECKS 3U
+#define SIZE_READS 7U
 #endif
-#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS - 1) * 32 + CORE_READS)
-#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS - 1) * 2)
+#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS - 1) * 32 + CORE_READS + SIZE_READS)
+#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS - 1) * 2)
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -158,6 +162,7 @@ enum id_case {
 #else
     IRQ_EMPTY, IRQ_FIELD, IRQ_FLAGS, IRQ_DRIFT, IRQ_BAD_ROOT,
     CORE_ERROR, CORE_FIELD, CORE_POINTER,
+    SIZE_HEADER, SIZE_FAILURE, SIZE_CHANGE,
 #endif
 #endif
 #endif
@@ -232,6 +237,16 @@ static unsigned pme_writes;
 static u32 pm_state[] = {0x0008, 0x4108};
 #else
 static unsigned irq_reads, core_reads, core_checks;
+static unsigned size_reads, size_checks;
+#ifdef HOST_ROOT_MSIX
+#define DBI_HEADER 0U
+#else
+#define DBI_HEADER 0x14820001U
+#endif
+static const u32 bad_ext_header[] = {
+    0xa5a5144d, 0xffffffff, 0xffff, 0x10000, 0x14810000, 0x1480ffff,
+    1, 0x14800001, 0x10010001, 0x0fc10001, 0x14910001, 0xfff10001,
+};
 static const u32 irq_bad_root[] = {
     0x00007000, 0x000070ff, 0x00007001, 0x00000005, 0x00005005,
     0x00006c05, 0x00007105, 0x0000fc05, 0xffff7005, 0xffff7011,
@@ -526,6 +541,8 @@ static unsigned id_cases(void)
     case IRQ_BAD_ROOT: return ARRAY_SIZE(irq_bad_root);
     case CORE_ERROR: case CORE_FIELD: return CORE_READS;
     case CORE_POINTER: return 8;
+    case SIZE_HEADER: return ARRAY_SIZE(bad_ext_header);
+    case SIZE_FAILURE: case SIZE_CHANGE: return 6;
 #endif
     case ROOT_ERROR: return ROOT_READS;
     case ROOT_VIEW: return ROOT_READS - 25;
@@ -794,6 +811,15 @@ static u32 id_read(void *p)
     else if (p == bridge_page + 6) word = id_bus;
     else if (p == bridge_page + 15) word = 0x1ff;
     else if (p == bridge_page + 32) word = 0x30110000;
+#if defined(HOST_PCI_READ) && !defined(HOST_PME)
+    else if (p == bridge_page + 64) {
+        assert(core_reads == CORE_READS && core_checks == CORE_CHECKS);
+        assert(!size_reads && !size_checks);
+        size_reads++;
+        size_checks++;
+        word = id_case == SIZE_HEADER ? bad_ext_header[position - 1] : DBI_HEADER;
+    }
+#endif
 #ifdef HOST_LAYOUT
     else if (layout_read(p, &word)) { /* Local bridge and regions 1 and 2. */ }
 #endif
@@ -996,7 +1022,12 @@ static void id_result(int ret, bool uncertain)
 #else
         unsigned irq = 0;
         unsigned core = 0;
-        if (id_case == ID_OK) core = CORE_READS;
+        unsigned sized = 0;
+        if (id_case == ID_OK) sized = SIZE_READS;
+        if (id_case == SIZE_HEADER) sized = 1;
+        if (id_case == SIZE_FAILURE || id_case == SIZE_CHANGE) sized = 1 + position;
+        assert(size_reads == sized && size_checks == (unsigned)(sized != 0) + (sized > 1) + (sized > 4));
+        if (sized) core = CORE_READS;
         if (id_case == CORE_ERROR || id_case == CORE_FIELD) core = position;
         if (id_case == CORE_POINTER) {
 #ifdef HOST_ROOT_MSIX
@@ -1086,7 +1117,7 @@ static void id_result(int ret, bool uncertain)
 #ifdef HOST_PME
         expected += pme_writes;
 #else
-        expected += irq_reads + core_checks;
+        expected += irq_reads + core_checks + size_checks;
 #endif
 #endif
 #endif
@@ -1108,7 +1139,7 @@ static void id_result(int ret, bool uncertain)
 #ifndef HOST_LAYOUT
         unsigned link_reads = 0;
 #if defined(HOST_PCI_READ) && !defined(HOST_PME)
-        link_reads = core_reads;
+        link_reads = core_reads + size_reads;
         if (id_case == ID_OK) assert(core_checks == CORE_CHECKS);
 #endif
         assert(!uncertain && id_reads == 225 + 32 * (expected-1) + link_reads);

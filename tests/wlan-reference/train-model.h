@@ -311,7 +311,7 @@ static void train_cleanup(int ret)
 #elif defined(HOST_PME)
     assert(reports == 36);
 #elif defined(HOST_PCI_READ)
-    assert(reports == 38);
+    assert(reports == 39);
 #elif defined(HOST_RCB)
     assert(reports == 32);
 #elif defined(HOST_PCIE_CTL)
@@ -366,8 +366,10 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[18], "PCI IRQ ep 48=5801 58=008a6805 5a=008a 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0\n"));
 #ifdef HOST_ROOT_MSIX
     assert(!strcmp(info[19], "PCI core present=1/1 pm=40/48 msi=00/58 pcie=70/ac msix=50/00 reads=22/24 writes=0\n"));
+    assert(!strcmp(info[20], "PCI size root100=00000000 ep100=13c10001 bytes=4096/4096 reads=4/3 writes=0\n"));
 #else
     assert(!strcmp(info[19], "PCI core present=1/1 pm=40/48 msi=50/58 pcie=70/ac msix=00/00 reads=22/24 writes=0\n"));
+    assert(!strcmp(info[20], "PCI size root100=14820001 ep100=13c10001 bytes=4096/4096 reads=4/3 writes=0\n"));
 #endif
 #endif
 #endif

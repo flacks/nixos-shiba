@@ -178,7 +178,7 @@ static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
 #ifdef HOST_EXTCAPS
 static u32 cfg_word[PCI_CFG_SPACE_EXP_SIZE / 4];
-#elif defined(HOST_EXTCFG)
+#elif defined(HOST_EXTCFG) || (defined(HOST_PCI_READ) && !defined(HOST_PME))
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4 + 1];
 #else
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4];
@@ -683,7 +683,7 @@ static void *pci_remap_cfgspace(unsigned base, unsigned len)
     assert(id_mapping && base == 0x60ffe000 && claims == 7 && mapped == 7 && !sets);
 #ifdef HOST_EXTCAPS
     assert(len == 4096);
-#elif defined(HOST_EXTCFG)
+#elif defined(HOST_EXTCFG) || (defined(HOST_PCI_READ) && !defined(HOST_PME))
     assert(len == 0x104);
 #elif defined(HOST_CAPS)
     assert(len == 256);
@@ -3111,6 +3111,9 @@ with tempfile.TemporaryDirectory() as tmp:
         core[core.index("static u8 __pci_find_next_cap("):core.index("u8 pci_find_next_capability(")],
         core[core.index("static u8 __pci_bus_find_cap_start("):core.index("/**\n * pci_find_capability -")],
         core[core.index("u8 pci_bus_find_capability("):core.index("EXPORT_SYMBOL(pci_bus_find_capability);")],
+        next(l for l in ids.splitlines() if l.startswith("#define PCI_CLASS_BRIDGE_HOST")),
+        access[access.index("int pci_read_config_dword("):access.index("EXPORT_SYMBOL(pci_read_config_dword);")],
+        probe[probe.index("static bool pci_ext_cfg_is_aliased("):probe.index("static u32 pci_class(")],
     ]
     (Path(tmp) / "pci-discovery.h").write_text("\n".join(discovery))
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
@@ -3757,7 +3760,8 @@ pci_pm = "PCI PMCSR 44=0008/0008 4c=8103/8103 width=16 passes=2 writes=0 cmd=0"
 irq_root = "PCI IRQ root 40=5001 50=018a7005 52=018a 70=0010 reads=18 passes=2 writes=0 cmd=0"
 irq_ep = "PCI IRQ ep 48=5801 58=008a6805 5a=008a 68=ac09 ac=0010 reads=20 passes=2 writes=0 cmd=0"
 pci_core = "PCI core present=1/1 pm=40/48 msi=50/58 pcie=70/ac msix=00/00 reads=22/24 writes=0"
-pci_report = [*ctl_report[:14], pci_header, pci_fields, pci_class, pci_pm, irq_root, irq_ep, pci_core, *ctl_report[14:-2],
+pci_size = "PCI size root100=14820001 ep100=13c10001 bytes=4096/4096 reads=4/3 writes=0"
+pci_report = [*ctl_report[:14], pci_header, pci_fields, pci_class, pci_pm, irq_root, irq_ep, pci_core, pci_size, *ctl_report[14:-2],
               ctl_report[-2].replace(" pcie-ctl ", " pci-read "), perst]
 pci_zero = pci_report.copy()
 pci_zero[15] = "PCI root 74=00000000 78=0000 7c=00000000 80=0000 94=00000000 98=0000"
@@ -3765,6 +3769,12 @@ pci_zero[17] = pci_pm.replace("0008", "0000").replace("8103", "0000")
 pci_msix = pci_report.copy()
 pci_msix[18] = irq_root.replace("018a7005 52=018a", "80037011 52=8003")
 pci_msix[20] = pci_core.replace("msi=50", "msi=00").replace("msix=00", "msix=50")
+pci_msix[21] = pci_size.replace("14820001", "00000000")
+invalid += ([*pci_report[:21], *pci_report[22:]], [*pci_report[:21], pci_size, *pci_report[21:]],
+            [*pci_report[:21], "pci-size", *pci_report[22:]])
+for bad_header in ("a5a5144d", "ffffffff", "1481ffff", "14810000", "14800001", "0fc10001",
+                   "10010001", "14910001", "fff10001", "10001", "14810z01"):
+    invalid += ([*pci_report[:21], pci_size.replace("14820001", bad_header), *pci_report[22:]],)
 invalid += ([*pci_msix[:20], pci_core, *pci_msix[21:]], [*pci_report[:20], pci_msix[20], *pci_report[21:]],
             [*pci_report[:20], *pci_report[21:]], [*pci_report[:20], pci_core, *pci_report[20:]],
             [*pci_report[:20], "pci-core", *pci_report[21:]])
@@ -3779,7 +3789,7 @@ for index, old, new in ((18, "40=5001", "40=5801"), (18, "50=", "54="), (18, "52
     bad[index] = bad[index].replace(old, new)
     assert bad != pci_report
     invalid += (bad,)
-for index in (18, 19, 20):
+for index in (18, 19, 20, 21):
     for field in pci_report[index].split()[2:]:
         bad = pci_report.copy()
         bad[index] = bad[index].replace(field, field + "0")
@@ -3788,7 +3798,7 @@ invalid += ([*pci_report[:18], *pci_report[20:]], [*pci_report[:18], irq_ep, irq
             [*pci_report[:18], irq_root, *pci_report[18:]], [*pci_report[:19], irq_ep, *pci_report[19:]])
 pme_pm = pci_pm.replace("8103", "4108")
 pme_line = "CFG0 PME 44=0008/0008 4c=4008/4108 width=16 reads=20 writes=2 cmd=0 restored=1"
-pme_report = [*pci_report[:17], pme_pm, pme_line, *pci_report[21:-2],
+pme_report = [*pci_report[:17], pme_pm, pme_line, *pci_report[22:-2],
               pci_report[-2].replace(" pci-read ", " pme "), perst]
 valid += (pme_report,)
 for index, old, new in ((17, "0008", "8008"), (17, "4108", "4008"), (17, "4108", "c108"),

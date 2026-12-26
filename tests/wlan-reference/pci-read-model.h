@@ -16,6 +16,7 @@ struct pci_ops {
 };
 struct pci_bus {
     u8 number;
+    unsigned bus_flags;
     void *sysdata;
     struct pci_ops *ops;
 };
@@ -113,6 +114,28 @@ static u32 core_sample(struct pci_bus *bus, void *addr, unsigned width)
     return value;
 }
 
+/* Initial DBI read is in id_read(). Each size query must do 100, 00, 100.
+ * Reject even a transient alias. A fourth read must not reach MMIO.
+ */
+static u32 size_sample(struct pci_bus *bus, void *addr, unsigned width)
+{
+    unsigned n = size_reads++;
+    bool ep = n > 3;
+    bool vendor = n == 2 || n == 5;
+    unsigned char *base = ep ? (unsigned char *)cfg_word : (unsigned char *)bridge_page;
+    unsigned prior = pci_endpoint_reads + root_reads + pm_reads + irq_reads + core_checks + size_checks;
+    assert(n >= 1 && n <= 6 && bus->number == ep);
+    assert(width == 4 && addr == base + (vendor ? 0 : 0x100));
+    assert(id_reads == 150 + 32 * prior + core_reads + size_reads);
+    assert(id_guards == 10 + 2 * prior);
+    u32 id = ep ? 0x444414e4 : 0xa5a5144d;
+    u32 value = vendor ? id : ep ? 0x13c10001 : DBI_HEADER;
+    bool fault = (id_case == SIZE_FAILURE || id_case == SIZE_CHANGE) && n == position;
+    if (fault || n == 3 || n == 6) size_checks++;
+    if (fault) return id_case == SIZE_FAILURE ? ~0U : vendor ? value ^ 1 : id;
+    return value;
+}
+
 static u32 irq_sample(struct pci_bus *bus, void *addr, unsigned width)
 {
     /* Exercise two synthetic variants of the measured MSI entry. */
@@ -164,6 +187,7 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     assert(id_writes == 6 && !id_undos);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
 #ifndef HOST_PME
+    if (core_reads == CORE_READS) return size_sample(bus, addr, width);
     if (irq_reads == IRQ_READS) return core_sample(bus, addr, width);
     if (pm_reads == PM_READS) return irq_sample(bus, addr, width);
 #endif
@@ -248,15 +272,19 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
 }
 #include "pci-access.h"
 
-/* Only the fields used by the public function-presence query. */
+/* Fields used by the function-presence and PCIe sizing queries. */
 struct pci_dev {
     struct pci_bus *bus;
-    unsigned devfn, error_state;
+    unsigned devfn, error_state, pcie_cap, class;
 };
 #define pci_channel_io_normal 1
 #define pci_physfn(dev) (dev)
 #define pci_dev_is_disconnected(dev) ((dev)->error_state != pci_channel_io_normal)
 #define PCI_POSSIBLE_ERROR(val) ((val) == ~0U)
+#define CONFIG_PCI_QUIRKS 1
+#define PCI_BUS_FLAGS_NO_EXTCFG 8
+#define pci_is_pcie(dev) ((dev)->pcie_cap != 0)
+#define pci_find_capability(dev, id) (abort(), 0)
 #define ALIGN_DOWN(a, b) ((a) & ~((b) - 1))
 #define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
 /* Reject any attempt to wait for a retry. */
