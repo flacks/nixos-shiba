@@ -6929,6 +6929,61 @@ checks passed. PMU `3ec8` still had bit 10 set (`000004c0`) after
 isolation. The regular USB kernel read `000000c0` twice before
 and twice after the trial.
 
+### Common-clock controls in L0
+
+Use the [release preflight](#one-endpoint-reset-release) on a
+fresh temporary USB boot. Issue `common-clock` once. Return to
+the regular USB image and check PMU bit 10 after any attempt.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-common-clock'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect common-clock < tools/shiba-wlan-pcie.sh
+```
+
+1. Train the Gen1 ×1 link and verify the same endpoint inventory,
+   capabilities and [PCIe controls](#pixel-8-endpoint-rcb-result).
+   Require Link Status `1011` on the endpoint and `3011` on the
+   root port. Both report a slot clock. Both Link Controls start
+   at zero.
+2. Follow the [Linux clock helper][aspm-clock] up to the retrain
+   request. Set Common Clock Configuration (bit 6) on the Wi-Fi
+   chip, then the root port. Clear the chip first, then the port.
+   Use four 16-bit writes. Leave Retrain Link and Status untouched.
+3. Check both ends before the first write and after every write.
+   Each check reads the endpoint Command and Status together,
+   then Link Control and Status together. Check L0, the CFG0 route,
+   root Command and root Link Control and Status before, between
+   and after these reads. Both Command words must stay zero.
+4. On failure, stop endpoint accesses. Once a root write has been
+   attempted, allow one local clear only if a fresh check shows
+   the expected route and root word `30110040`. Keep the error
+   even if the clear succeeds. Close the route and assert PERST.
+
+The [host model](../tests/wlan-reference/id-model.h) ran 3,378
+simulated boots. It drops individual writes, changes the measured
+profile, flips bits in the sampled words and checks recovery when
+the root bit stays set. These faults are simulated only.
+
+### Pixel 8 common-clock result
+
+```text
+CFG0 clock bc=0000/0040/0040/0000/0000 80=0000/0000/0040/0040/0000 width=16 writes=4 retrain=0 cmd=0
+```
+
+The Wi-Fi chip and root port accepted all four writes. The Gen1 ×1
+link reached L0 in two polls and passed the L0 checks at all five
+stages. Both ends returned to their original Link Control values.
+Bus mastering and I/O and memory decoding stayed off. This checks
+the control bits. It does not demonstrate retraining.
+
+UART matched all 35 records. Only the action name and clock report
+differed from the [endpoint INTx run](#pixel-8-endpoint-intx-result).
+PERST was high in 9 of 182 independent samples. All six restore
+pairs held `05` after reset. The eight isolation checks passed.
+PMU `3ec8` read `000004c0` after isolation. The regular USB kernel
+read `000000c0` twice before and twice after the test.
+
 ### Endpoint wake enable test
 
 Use the [release preflight](#one-endpoint-reset-release) on a fresh
@@ -7103,8 +7158,10 @@ after discovering the downstream device. The release image has
 [host fixture](../tests/wlan-reference/pci-clock-model.h) runs
 the [sanity check][aspm-sanity], the [capability checks][aspm-cap]
 through common-clock setup, the [clock helper][aspm-clock] and
-the [retrain helper][aspm-retrain]. It stubs waits for physical link
-status and the speed update. These writes are outside the scan totals
+the [retrain helper][aspm-retrain]. Its wait loop comes from
+`pcie_wait_for_link_status()` in the target kernel. The fixture
+supplies Link Status and a clock ticking once per millisecond
+and counts speed updates. These writes are outside the scan totals
 above. The test stops before exit latency calculations and ASPM policy.
 
 The endpoint advertises role-based error reporting. Both ends
@@ -7121,12 +7178,22 @@ with successful writes and simulated waits.
 | Root port | `80` | `0060` | Request retraining |
 
 If either wait timed out, Linux requested a restore of both
-clock bits. If only one common-clock write failed and the waits
-reported success, the modeled ends kept different clock settings.
-Refusing the retrain request still led to the second wait. The
-fixture also checks a preconfigured link, an endpoint without L1
-support and a failed sanity check. No clock change or retrain has
-been attempted on the Pixel in this test.
+clock bits. Starting with both bits clear, either a failed setup
+write with successful waits or a failed restore after a timeout
+left only one bit set. Refusing the retrain request still led to
+the second wait. It could succeed on the first poll without ever
+observing training.
+
+The 48 cases cover all four initial clock pairs, both waits,
+each refused write and Link Bandwidth Management Status (LBMS).
+The timeout tests check the original bit on each end separately.
+A clear training bit at 999 ms passed, even across clock wrap.
+Holding it set for 1,000 ms timed out. With `CONFIG_PCIEPORTBUS`
+disabled, the model leaves an injected LBMS set (`7011`).
+It also checks the gates for missing L1 support and failed
+sanity checks. The Pixel has passed
+the [paired control test](#pixel-8-common-clock-result). The live
+retrain request remains untested.
 
 #### Expected writes with the measured controls
 
@@ -7488,11 +7555,12 @@ steps to a future host driver.
    restored Root Control bit 4 with the endpoint held in reset.
    The [root port](#pixel-8-root-intx-result) and the
    [endpoint](#pixel-8-endpoint-intx-result) accepted and restored
-   the INTx mask. Next isolate the
-   [common-clock retrain](#common-clock-during-link-initialization)
-   before allowing a live slot scan. Test recovery from a partial
-   change on either end in the model first. Keep the discovery
-   path read-only and decoding and bus mastering off.
+   the INTx mask. Both ends also accepted and restored their
+   [common-clock bits](#pixel-8-common-clock-result). Before a live
+   scan, isolate the [retrain request](#common-clock-during-link-initialization).
+   Verify that training took place and L0 returned. Check for
+   LBMS and use local status alone while the link is down.
+   Keep discovery read-only and decoding and bus mastering off.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.
    Review [other scan effects](#boundary-before-enumeration)

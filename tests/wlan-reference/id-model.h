@@ -30,6 +30,9 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 21U
 #elif defined(HOST_EXTCAPS)
 #define BAR_CHECKS 37U
+#elif defined(HOST_COMMON_CLOCK)
+/* 27 controls, a link pair and five snapshots (one route check plus two reads). */
+#define BAR_CHECKS (27U + 2 + 5 * 3)
 #elif defined(HOST_EP_INTX)
 /* Controls, two link checks, three pairs of lanes plus dwords, two writes. */
 #define BAR_CHECKS (27U + 4 + 9 + 2)
@@ -159,6 +162,8 @@ enum id_case {
     RCB_PROFILE, RCB_PRE, RCB_POST, RCB_STATUS, RCB_DRIFT,
 #elif defined(HOST_EP_INTX)
     INTX_PROFILE, INTX_BAD_READ, INTX_BIT, INTX_DROP,
+#elif defined(HOST_COMMON_CLOCK)
+    CCC_PROFILE, CCC_BIT, CCC_DROP, CCC_FOREIGN, CCC_STUCK,
 #endif
     CTL_ERROR, CTL_COMMAND, CTL_POINTER, CTL_CHANGE, CTL_ONES, CTL_LANE,
 #ifdef HOST_PCI_READ
@@ -302,6 +307,42 @@ static void intx_write(u32 value, void *addr)
 }
 #endif
 
+#ifdef HOST_COMMON_CLOCK
+static unsigned ccc_writes;
+static u32 ccc_root, ccc_ep;
+
+static void ccc_write(u32 value, void *addr)
+{
+    bool local = addr == bridge_page + 0x80/4;
+    u32 *control = local ? &ccc_root : &ccc_ep;
+
+    assert(local || addr == (unsigned char *)cfg_word + 0xbc);
+    assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+    assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
+    assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+    assert(value == (ccc_writes < 2 ? 0x40U : 0));
+    assert(*control == (value ^ 0x40));
+    /* Once either end is unconfirmed, only the verified local bit
+     * may be cleared. Never repeat an endpoint write.
+     */
+    if (!local || value || id_case == ID_OK) {
+        unsigned step = CFG_READS + 32 + 3 * ccc_writes;
+        assert(ccc_writes < 4 && local == (ccc_writes % 2 != 0));
+        assert(ctl_reads == 31 + 2 * ccc_writes);
+        assert(id_reads == 150 + 32 * step && id_guards == 10 + 2 * step);
+        assert(ccc_ep == (ccc_writes == 1 || ccc_writes == 2 ? 0x40U : 0));
+    }
+    assert(++ccc_writes <= 5);
+    if (id_case == CCC_FOREIGN && ccc_writes == 2) {
+        *control = 0x40 ^ BIT(position - 1);
+        return;
+    }
+    if (id_case == CCC_DROP && position == ccc_writes) return;
+    if (id_case == CCC_STUCK && ccc_writes >= 4) return;
+    *control = value;
+}
+#endif
+
 static u32 ctl_read(void *p, unsigned width)
 {
     static const unsigned offsets[] = {
@@ -309,7 +350,7 @@ static u32 ctl_read(void *p, unsigned width)
     };
     static const unsigned widths[] = {4, 2, 1, 1, 4, 4, 2, 4, 4, 2, 4, 4, 2};
     static const u32 values[] = {
-#if defined(HOST_RCB) || defined(HOST_EP_INTX)
+#if defined(HOST_RCB) || defined(HOST_EP_INTX) || defined(HOST_COMMON_CLOCK)
         0x00100000, 0x10, 1, 0, 0x10008f82, 0x00012c10, 0x2c10,
         0x0046f813, 0x10110000, 0, 0x0009081f, 0, 0,
 #else
@@ -320,6 +361,27 @@ static u32 ctl_read(void *p, unsigned width)
     unsigned n = ctl_reads++, slot = n % 13;
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
+#ifdef HOST_COMMON_CLOCK
+    if (n >= 27) {
+        unsigned i = n - 27;
+        unsigned step = CFG_READS + n + i/2;
+        bool command = i >= 2 && i % 2 == 0;
+        assert(i < 12 && width == (i == 1 ? 2U : 4U));
+        assert(ccc_writes == (i < 2 ? 0 : i/2 - 1));
+        assert(ccc_root == (ccc_writes == 2 || ccc_writes == 3 ? 0x40U : 0));
+        assert(id_reads == 150 + 32 * step && id_guards == 10 + 2 * step);
+        assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+        assert(p == (unsigned char *)cfg_word + (command ? 4 : 0xbc));
+        u32 value = command ? 0x00100000 : (width == 4 ? 0x10110000 : 0) | ccc_ep;
+        unsigned first = i * 32 - (i > 1 ? 16 : 0);
+        if (id_case == CCC_BIT && position > first && position <= first + 8 * width)
+            return value ^ BIT(position - first - 1);
+        return value;
+    }
+    if (id_case == CCC_PROFILE && (slot == ctl_pair[position - 1] ||
+        ((slot == 6 || slot == 9 || slot == 12) && slot - 1 == ctl_pair[position - 1])))
+        return values[slot] ^ 1;
+#endif
 #ifdef HOST_EP_INTX
     if (n >= 27) {
         static const unsigned lane[] = {0xbc, 0xbc, 6, 4, 4, 6, 4, 4, 6, 4, 4, 0xbc, 0xbc};
@@ -397,7 +459,7 @@ static u32 ctl_read(void *p, unsigned width)
     if (id_case == CTL_LANE && n == 13 * ((position - 1) / 6) + ctl_lane[(position - 1) % 6])
         return values[slot] ^ 1;
     /* Changes confined to the upper status halves must not change the controls. */
-#if defined(HOST_RCB) || defined(HOST_EP_INTX)
+#if defined(HOST_RCB) || defined(HOST_EP_INTX) || defined(HOST_COMMON_CLOCK)
     if (slot == 8) return values[slot];
 #endif
     if (n >= 13 && (slot == 5 || slot == 8 || slot == 11)) return values[slot] ^ 0x80000000;
@@ -657,6 +719,12 @@ static unsigned id_cases(void)
     case INTX_BAD_READ: return 13;
     case INTX_BIT: return 13 * 16;
     case INTX_DROP: return 2;
+#elif defined(HOST_COMMON_CLOCK)
+    case CCC_PROFILE: return ARRAY_SIZE(ctl_pair);
+    case CCC_BIT: return 11 * 32 + 16;
+    case CCC_DROP: return 4;
+    case CCC_FOREIGN: return 32;
+    case CCC_STUCK: return 1;
 #endif
     case CTL_ERROR: return 27;
     case CTL_COMMAND: return 9;
@@ -871,7 +939,11 @@ static u32 id_read(void *p)
     else if (p == bridge_page + 3) word = 0x10000;
     else if (p == bridge_page + 6) word = id_bus;
     else if (p == bridge_page + 15) word = 0x1ff;
+#ifdef HOST_COMMON_CLOCK
+    else if (p == bridge_page + 32) word = 0x30110000 ^ ccc_root;
+#else
     else if (p == bridge_page + 32) word = 0x30110000;
+#endif
 #if defined(HOST_PCI_READ) && !defined(HOST_PME)
     else if (p == bridge_page + 64) {
         assert(core_reads == CORE_READS && core_checks == CORE_CHECKS);
@@ -1008,6 +1080,33 @@ static void id_result(int ret, bool uncertain)
 #endif
     assign_result();
 #endif
+#ifdef HOST_COMMON_CLOCK
+    if (id_case == ID_OK)
+        assert(!ccc_root && !ccc_ep && ccc_writes == 4);
+    if (id_case == CCC_PROFILE || id_case == CCC_BIT || id_case == CCC_DROP ||
+        id_case == CCC_FOREIGN || id_case == CCC_STUCK) {
+        assert(id_transactions == CFG_READS && id_writes == 6 && id_undos == 6);
+        if (id_case == CCC_FOREIGN) {
+            assert(ccc_writes == 2 && ccc_root == (0x40U ^ BIT(position - 1)));
+            assert(uncertain == (position != 7));
+        } else if (id_case == CCC_STUCK) {
+            assert(uncertain && ccc_writes == 5 && ccc_root == 0x40 && !ccc_ep);
+        } else {
+            assert(!uncertain && !ccc_root);
+            if (id_case == CCC_PROFILE) assert(!ccc_writes);
+            if (id_case == CCC_BIT) {
+                unsigned index = (position - 1 + (position > 48 ? 16 : 0)) / 32;
+                static const unsigned count[] = {0, 0, 1, 3, 4, 4};
+                assert(ctl_reads == 28 + index && ccc_writes == count[index/2]);
+            }
+            if (id_case == CCC_DROP) {
+                assert(ccc_writes == (position < 3 ? position : position + 1));
+                assert(ccc_ep == (position == 2 || position == 3 ? 0x40U : 0));
+            }
+        }
+        return;
+    }
+#endif
     if (id_case == ID_OK || id_case >= ID_EMPTY) {
         unsigned expected = id_case == ID_OK ? CFG_READS : 1;
 #ifdef HOST_HEADER
@@ -1060,6 +1159,8 @@ static void id_result(int ret, bool uncertain)
         if (id_case == INTX_PROFILE) extra = position == 4 ? 9 : 27;
         assert(intx_writes == (unsigned)(extra > 32) + (unsigned)(extra > 35));
         if (id_case == ID_OK) assert(!intx_command);
+#elif defined(HOST_COMMON_CLOCK)
+        if (id_case == ID_OK) extra = 39;
 #else
         if (id_case == ID_OK) extra = BAR_CHECKS;
 #endif
@@ -1188,6 +1289,8 @@ static void id_result(int ret, bool uncertain)
         expected += rcb_writes;
 #elif defined(HOST_EP_INTX)
         expected += intx_writes;
+#elif defined(HOST_COMMON_CLOCK)
+        if (id_case == ID_OK) expected += 5;
 #endif
 #ifdef HOST_PCI_READ
         expected += root_reads + pm_reads;

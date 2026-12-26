@@ -59,6 +59,7 @@ assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rcb", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-ep-intx", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-common-clock", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pme", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
@@ -3168,6 +3169,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_EP_INTX", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_COMMON_CLOCK", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3749,6 +3753,33 @@ intx_line = "CFG0 INTx 04=0000/0400/0000 06=0010 width=16 reads=13 writes=2 root
 ep_intx_report = [*rcb_report[:14], intx_line, *rcb_report[15:-2],
                   rcb_report[-2].replace(" rcb ", " ep-intx "), perst]
 valid += (ep_intx_report,)
+clock_line = "CFG0 clock bc=0000/0040/0040/0000/0000 80=0000/0000/0040/0040/0000 width=16 writes=4 retrain=0 cmd=0"
+common_clock_report = [*rcb_report[:14], clock_line, *rcb_report[15:-2],
+                       rcb_report[-2].replace(" rcb ", " common-clock "), perst]
+valid += (common_clock_report,)
+for field, wrong in (("bc=0000", "bc=0040"), ("80=0000", "80=0040"),
+                     ("width=16", "width=32"), ("writes=4", "writes=3"),
+                     ("retrain=0", "retrain=1"), ("cmd=0", "cmd=2"),
+                     (clock_line, "cfg-common-clock")):
+    bad = common_clock_report.copy()
+    bad[14] = clock_line.replace(field, wrong)
+    assert bad != common_clock_report
+    invalid += (bad,)
+for column in (2, 3):
+    for phase in range(5):
+        words = clock_line.split()
+        name, values = words[column].split("=")
+        bits = values.split("/")
+        bits[phase] = "0040" if bits[phase] == "0000" else "0000"
+        words[column] = name + "=" + "/".join(bits)
+        invalid += ([*common_clock_report[:14], " ".join(words), *common_clock_report[15:]],)
+for field in rcb_values.split()[2:]:
+    bad = common_clock_report.copy()
+    bad[13] = rcb_values.replace(field, field[:-1] + "1")
+    assert bad != common_clock_report
+    invalid += (bad,)
+invalid += ([*common_clock_report[:14], clock_line, *common_clock_report[14:]],
+            [*common_clock_report[:13], clock_line, rcb_values, *common_clock_report[15:]])
 for field, wrong in (("0000/0400", "0400/0400"), ("0400/0000", "0400/0400"),
                      ("0400/", "0000/"), ("06=0010", "06=0000"), ("width=16", "width=32"),
                      ("reads=13", "reads=12"), ("writes=2", "writes=3"), ("root=0", "root=1"),
@@ -4565,6 +4596,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pcie-ctl": [ctl_report, ctl_zero],
                     "rcb": [rcb_report, rcb_status],
                     "ep-intx": [ep_intx_report],
+                    "common-clock": [common_clock_report],
                     "pci-read": [pci_report, pci_zero, pci_msix],
                     "pme": [pme_report],
                     "extcaps": [ext_short, ext_list, ext_long],

@@ -124,6 +124,10 @@ scan_parts += [
 
 # Stop ASPM capability initialization immediately after the common-clock
 # helper. The rest of the latency and L1 substate policy stays out of scope.
+clock_wait = [
+    next(line for line in private.splitlines() if line.startswith("#define PCIE_LINK_RETRAIN_TIMEOUT_MS")),
+    between(core, "static int pcie_wait_for_link_status(", "\n/**"),
+]
 clock_parts = [
     next(line for line in uapi.splitlines() if line.startswith("#define PCI_FUNC(")),
     between(core, "int pcie_retrain_link(", "\n/**"),
@@ -142,6 +146,7 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-msi.h").write_text("\n".join(msi_parts))
     (out / "pci-size.h").write_text("\n".join(size_parts))
     (out / "pci-scan.h").write_text("\n".join(scan_parts))
+    (out / "pci-clock-wait.h").write_text("\n".join(clock_wait))
     (out / "pci-clock.h").write_text("\n".join(clock_parts))
     for model in ("pci-probe", "pci-msi", "pci-size"):
         exe = out / ("test-" + model)
