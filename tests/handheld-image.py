@@ -10,14 +10,16 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
 pci_test = mode == "--wlan-pci-test"
 vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
-host = mode == "--wlan-host" or transport
+attach = mode == "--wlan-attach"
+client = mode == "--wlan-client" or attach
+host = mode == "--wlan-host" or transport or client
 release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
@@ -251,13 +253,14 @@ with tempfile.TemporaryDirectory() as tmp:
             for name in ("shiba_dma_driver", "shiba_dma_probe", "shiba_wlan_msi_irq",
                          "dw_handle_msi_irq", "dw_pcie_free_msi"):
                 wrong = [s for s in symbols if not s.endswith(" " + name)]
-                if not transport:
+                if not (transport or (client and not name.startswith("shiba_dma_"))):
                     wrong.append(f"{base} t {name}")
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
                 pack(dest, "Unexpected WLAN transport", kernel=altered)
             if host:
                 for option in ("PCIE_DW_HOST", "SHIBA_WLAN_MSI", "SHIBA_WLAN_DMA_PREFLIGHT",
-                               "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398"):
+                               "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT",
+                               "SHIBA_WLAN_CLIENT_PREFLIGHT", "PACKET"):
                     line = f"CONFIG_{option}=y\n"
                     altered_config = config.replace(line, "") if line in config else config + "\n" + line
                     (altered / "config").write_text(altered_config)
@@ -267,10 +270,19 @@ with tempfile.TemporaryDirectory() as tmp:
                                     ("shiba_wlan_phy_fops", "Unexpected WLAN PCIe snapshot"),
                                     ("dhdpcie_driver", "Unexpected DHD driver"),
                                     ("dhd_module_init", "Unexpected DHD driver")):
+                    if client and error == "Unexpected DHD driver":
+                        continue
                     wrong = symbols + [f"{base} t {name}"]
                     (altered / "System.map").write_text("\n".join(wrong) + "\n")
                     pack(dest, error, kernel=altered)
             shutil.copyfile(kernel / "System.map", altered / "System.map")
+            if client:
+                for name in ("dhd_module_init", "shiba_activate", "dhdpcie_pci_probe",
+                             "wl_cfg80211_ops", "nci_scan"):
+                    wrong = [s for s in symbols if not s.endswith(" " + name)]
+                    (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                    pack(dest, "Missing DHD driver", kernel=altered)
+                shutil.copyfile(kernel / "System.map", altered / "System.map")
             markers = [(b"shiba-wlan-host\0", "Unexpected WLAN host name")]
             msi_marker = b"MSI preflight virq=%d vectors=1 hwirq=0 masked=1 master=0 freed=1 restored=1"
             markers.append((msi_marker, "Unexpected WLAN MSI preflight"))
@@ -279,10 +291,20 @@ with tempfile.TemporaryDirectory() as tmp:
                 markers.extend((name, "Unexpected WLAN PCIe snapshot") for name in (
                     b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0", b"shiba-wlan-perst\0",
                     b"shiba-wlan-pcie: channel 1 resources verified", b"shiba-wlan-pcie: snapshot unavailable"))
-                markers.extend((name, "Unexpected DHD driver") for name in (b"pcieh\0", b"bcmdhd\0"))
+                markers.append((b"preflight entering PCI setup", "Unexpected DHD attach preflight"))
+                if client:
+                    markers.extend((name, "Missing DHD activation") for name in
+                                   (b"pcieh\0", b"shiba_wifi_activate\0"))
+                    if not attach:
+                        markers.append((b"firmware country verified", "Missing DHD regulatory check"))
+                else:
+                    markers.extend((name, "Unexpected DHD driver") for name in
+                                   (b"pcieh\0", b"bcmdhd\0", b"shiba_wifi_activate\0"))
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
+                        error.startswith("Missing DHD") or
+                        (attach and marker == b"preflight entering PCI setup") or
                         (vector and marker == msi_marker) or
                         (transport and marker == b"shiba-wlan-dma\0")):
                     image = image.replace(marker, b"X" * len(marker))

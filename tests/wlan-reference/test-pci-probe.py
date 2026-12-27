@@ -234,9 +234,22 @@ with tempfile.TemporaryDirectory() as td:
     host = (kernel / "drivers/soc/samsung/shiba-wlan-host.h").read_text()
     maps = [between(host, "struct shiba_host {", "\n};") + "\n};",
             between(host, "static const unsigned int shiba_window_index", "/* Check the original tree")]
+    # Replay the driver's stop authorization, decoder shutdown, PMCSR
+    # restore and final scan verification in one register model.
+    root = (kernel / "drivers/soc/samsung/shiba-wlan-root-scan.h").read_text()
+    (out / "host-config.h").write_text("\n".join((
+        between(root, "struct shiba_root_image {", "/* Capture the idle bridge"),
+        between(root, "static bool shiba_ep_word(", "\n}") + "\n}",
+        between(root, "static bool shiba_config_verify(", "\n}") + "\n}",
+    )))
+    (out / "host-remove.h").write_text(
+        between(host, "static int shiba_host_remove_bus(", "\n}") + "\n}")
     (out / "host-map.h").write_text("\n".join(maps))
     (out / "host-map-pci.h").write_text("\n".join((
         *assignment[:7],
+        *(between(shiba, "#define SHIBA_" + name + "\t", "\n") for name in
+          ("APP_XFER_PENDING", "RDLH_LINKUP", "PM_DSTATE", "EXP_CAP", "TRAIN_L0")),
+        between(shiba, "static bool shiba_direct_config(", "static int shiba_ep_read_word("),
         between(shiba, "#define SHIBA_BAR0_WIN", "static int shiba_page_recheck("),
         *assignment[8:10],
         between(shiba, "static int shiba_atu_guard(", "static int shiba_decode_cycle("),

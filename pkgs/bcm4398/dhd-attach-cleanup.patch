@@ -1,0 +1,31 @@
+diff --git a/dhd_pcie_linux.c b/dhd_pcie_linux.c
+--- a/dhd_pcie_linux.c
++++ b/dhd_pcie_linux.c
+@@ -1771,6 +1771,8 @@
+ 		}
+ #endif /* OEM_ANDROID && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
+ 
++		/* In download-on-probe mode no later power cycle reuses this. */
++		kfree(pch->default_state);
+ 		MFREE(pch->osh, pch, sizeof(dhdpcie_info_t));
+ 	}
+ 	return 0;
+@@ -2497,8 +2499,17 @@
+ 	/* reverse the initialization in order in case of error */
+ 	if (!dhdpcie_quiesce(pdev, bus))
+ 		return -EIO;
+-	if (bus)
++	if (bus) {
+ 		dhdpcie_bus_release(bus);
++	} else if (dhdpcie_info) {
++		/* Ownership transfers only on successful bus attach. */
++		if (dhdpcie_info->bar2)
++			REG_UNMAP(dhdpcie_info->bar2);
++		if (dhdpcie_info->tcm)
++			REG_UNMAP(dhdpcie_info->tcm);
++		if (dhdpcie_info->regs)
++			REG_UNMAP(dhdpcie_info->regs);
++	}
+ 
+ #ifdef BCMPCIE_OOB_HOST_WAKE
+ 	if (dhdpcie_osinfo) {

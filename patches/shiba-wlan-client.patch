@@ -1,0 +1,1053 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 5b4e20523357ba0af8c5fb911836c25e9ed33e4b..7f9f4608c6c23c753fd4c4aa0004696e05828ee1 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -318,7 +318,7 @@ config SHIBA_WLAN_RELEASE_TEST
+ config SHIBA_WLAN_HOST
+ 	bool "Shiba persistent Wi-Fi PCI host qualification"
+ 	depends on SHIBA_WLAN_RELEASE_TEST && !PCIEPORTBUS && !MODULES
+-	depends on !WLAN && !SUSPEND && !PCI_LOCKLESS_CONFIG
++	depends on (!WLAN || SHIBA_BCM4398) && !SUSPEND && !PCI_LOCKLESS_CONFIG
+ 	help
+ 	  Replace the one-shot snapshot controls with a channel 1 host.
+ 	  Use driver_override and drivers_probe only on 13120000.pcie.
+@@ -344,6 +344,24 @@ config SHIBA_WLAN_DMA_PREFLIGHT
+ 	  test. Keep bus mastering disabled and the endpoint unaware of
+ 	  all buffers. Unbind the test driver before inspecting chip_id.
+ 
++config SHIBA_WLAN_CLIENT
++	bool "Shiba BCM4398 guarded runtime client"
++	depends on SHIBA_WLAN_MSI && SHIBA_BCM4398 && HAS_DMA
++	depends on !SHIBA_WLAN_DMA_PREFLIGHT && !BRCMFMAC && !BRCMSMAC
++	help
++	  Allow the explicitly opted-in BCM4398 driver to claim the radio
++	  once. Until it does so, the host forbids all client writes.
++	  This experimental profile can enable DMA and one endpoint MSI.
++
++config SHIBA_WLAN_CLIENT_PREFLIGHT
++	bool "Exercise Shiba DHD attachment without firmware or endpoint DMA"
++	depends on SHIBA_WLAN_CLIENT
++	help
++	  Accept only the explicit preflight request. Exercise DHD's
++	  attach and MSI handlers and unwind before enabling endpoint
++	  bus mastering. Linux enables the upstream bridge during probe.
++	  Firmware loading and ordinary station activation are disabled.
++
+ config SHIBA_BOOTLOADER_REBOOT
+ 	bool "Shiba bootloader reboot on the inherited device tree"
+ 	depends on SHIBA_USB_HANDOFF && SYSCON_REBOOT_MODE=y
+diff --git a/drivers/soc/samsung/shiba-wlan-dma.h b/drivers/soc/samsung/shiba-wlan-dma.h
+index 704c43bce0df2fb344027f7064447300aaecb653..e71b55fafc34dcd7e000220c186bbec711f753d4 100644
+--- a/drivers/soc/samsung/shiba-wlan-dma.h
++++ b/drivers/soc/samsung/shiba-wlan-dma.h
+@@ -54,6 +54,7 @@ static bool shiba_dma_idle(struct pci_dev *ep)
+ 	       cmd == PCI_COMMAND_MEMORY;
+ }
+ 
++#ifdef CONFIG_SHIBA_WLAN_DMA_PREFLIGHT
+ static int shiba_dma_width(dma_addr_t addr, unsigned int *bits)
+ {
+ 	/* A zero DMA address cannot be distinguished from a DHD map error. */
+@@ -207,5 +208,6 @@ static struct pci_driver shiba_dma_driver = {
+ 	.probe = shiba_dma_probe,
+ };
+ builtin_pci_driver(shiba_dma_driver);
++#endif /* CONFIG_SHIBA_WLAN_DMA_PREFLIGHT */
+ 
+ #endif
+diff --git a/drivers/soc/samsung/shiba-wlan-host.h b/drivers/soc/samsung/shiba-wlan-host.h
+index 7ac0a776911fa8ed22d0e7d45096a40008008b53..0ae7703ad79ae5819a9f87b37f9c635a28e4165b 100644
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -3,6 +3,9 @@
+ #define SHIBA_WLAN_HOST_H
+ 
+ #include <linux/reboot.h>
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++#include <linux/shiba-wlan-client.h>
++#endif
+ 
+ #ifdef CONFIG_SHIBA_WLAN_MSI
+ #include "shiba-wlan-msi.h"
+@@ -17,6 +20,21 @@ struct shiba_host {
+ 	struct shiba_wlan_link link;
+ #ifdef CONFIG_SHIBA_WLAN_MSI
+ 	struct shiba_wlan_msi msi;
++#endif
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++	struct pci_dev *client;
++	struct pci_driver *client_driver;
++	struct {
++		u32 old, last;
++		bool dirty;
++	} undo[11];
++	bool fault;
++	bool draining;
++	bool master_attempted;
++	bool quarantined;
++#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
++	bool attached;
++#endif
+ #endif
+ 	struct mutex lock;
+ 	struct notifier_block reboot;
+@@ -48,6 +66,10 @@ static bool shiba_host_connected(struct shiba_phy_io *r)
+ 	       readl(r->outbound + 0x204) == BIT(31);
+ }
+ 
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++#include "shiba-wlan-runtime.h"
++#endif
++
+ static int shiba_host_read(struct pci_bus *bus, unsigned int devfn, int pos,
+ 			   int size, u32 *val)
+ {
+@@ -57,6 +79,7 @@ static int shiba_host_read(struct pci_bus *bus, unsigned int devfn, int pos,
+ 	void __iomem *base = child ? r->cfg : r->bridge;
+ 	unsigned int off = pos & ~3;
+ 	u32 word;
++	bool allowed;
+ 
+ 	*val = ~0U;
+ 	if ((!child && bus != h->root) || devfn)
+@@ -67,8 +90,13 @@ static int shiba_host_read(struct pci_bus *bus, unsigned int devfn, int pos,
+ 	/* The initial profile can expose only the standard header and
+ 	 * the already qualified capability registers.
+ 	 */
+-	if (off >= PCI_STD_HEADER_SIZEOF &&
+-	    !(child ? shiba_ep_word(off) : shiba_root_word(off)))
++	allowed = off < PCI_STD_HEADER_SIZEOF ||
++		  (child ? shiba_ep_word(off) : shiba_root_word(off));
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++	if (!allowed && child && shiba_runtime_owned(h))
++		allowed = shiba_runtime_readable(off);
++#endif
++	if (!allowed)
+ 		return PCIBIOS_BAD_REGISTER_NUMBER;
+ 	if (!shiba_host_connected(r))
+ 		return PCIBIOS_DEVICE_NOT_FOUND;
+@@ -87,7 +115,15 @@ static int shiba_host_read(struct pci_bus *bus, unsigned int devfn, int pos,
+ static int shiba_host_write(struct pci_bus *bus, unsigned int devfn, int pos,
+ 			    int size, u32 val)
+ {
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++	struct shiba_host *h = bus->sysdata;
++
++	if (devfn || (bus != h->root && bus != h->child))
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	return shiba_runtime_write(h, bus == h->child, pos, size, val);
++#else
+ 	return PCIBIOS_SET_FAILED;
++#endif
+ }
+ 
+ static struct pci_ops shiba_host_ops = {
+@@ -297,19 +333,24 @@ static int shiba_host_unmap(struct shiba_host *h)
+ /* Check the original tree on each external read. A userspace remove of
+  * the function alone can leave the child bus present without its BARs.
+  */
+-static int shiba_host_check(struct shiba_host *h)
++static int shiba_host_check(struct shiba_host *h, struct pci_dev *claimant)
+ {
+ 	struct pci_dev *dev;
+ 	struct resource *window;
+ 	unsigned int i;
+ 	int ret = -ENODEV;
+ 
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++	if (h->client)
++		return -EBUSY;
++#endif
+ 	if (shiba_ep.removed || shiba_root.removed)
+ 		return -ENODEV;
+ 	dev = pci_get_slot(h->child, 0);
+ 	if (!dev)
+ 		return -ENODEV;
+-	if (!dev->non_mappable_bars || dev->driver || !h->child->self ||
++	if (!dev->non_mappable_bars || (claimant ? dev != claimant : !!dev->driver) ||
++	    !h->child->self ||
+ 	    h->child->self->driver)
+ 		goto out;
+ 	window = pci_resource_n(h->child->self, PCI_BRIDGE_MEM_WINDOW);
+@@ -341,18 +382,39 @@ static int shiba_host_remove_bus(struct shiba_host *h)
+ 	struct pci_host_bridge *bridge = to_pci_host_bridge(h->root->bridge);
+ 	int ret;
+ 
+-	/* Quiesce any device users before closing either decoder. The
+-	 * published configuration ops refuse all writes, including the
+-	 * redundant PME acknowledgment from pci_stop_dev().
+-	 */
++	/* Quiesce any device users before closing either decoder. */
+ 	shiba_root.stopping = true;
+ 	if (h->online) {
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++		if (READ_ONCE(h->quarantined))
++			return -EBUSY;
++#endif
+ 		pci_stop_root_bus(h->root);
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++		/* ->remove may have just discovered a stuck master. */
++		if (READ_ONCE(h->quarantined))
++			return -EBUSY;
++#endif
+ 		pci_bus_set_ops(h->root, &shiba_root_ops);
+ 		pci_bus_set_ops(h->child, &shiba_root_ops);
+ 		put_device(&h->child->dev);
+ 	}
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++	ret = shiba_runtime_restore(h);
++	/* pci_stop_root_bus() waited for remove. With a master attempt,
++	 * quiesce either completed the DMA drain or quarantined the host
++	 * above. Require clean MSI and selector teardown as well.
++	 */
++	shiba_config.client_drained = !IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) &&
++				      !ret && h->online && h->client &&
++				      h->master_attempted && h->draining;
++	pci_dev_put(h->client);
++	h->client = NULL;
++	if (shiba_host_unmap(h))
++		ret = -EIO;
++#else
+ 	ret = shiba_host_unmap(h);
++#endif
+ 	if (!h->online)
+ 		pci_stop_root_bus(h->root);
+ 	h->online = false;
+@@ -361,6 +423,7 @@ static int shiba_host_remove_bus(struct shiba_host *h)
+ 	if (!ret && (shiba_root.failed || !shiba_config_verify(false, false) ||
+ 		     !shiba_config_verify(true, false)))
+ 		ret = -EIO;
++	shiba_config.client_drained = false;
+ 	WRITE_ONCE(shiba_root.owner, NULL);
+ 	shiba_live_io = NULL;
+ 	pci_remove_root_bus(h->root);
+@@ -420,6 +483,22 @@ static int shiba_host_enumerate(struct device *parent, struct shiba_host *h)
+ 	    port->driver ||
+ 	    port->class != PCI_CLASS_BRIDGE_PCI_NORMAL || port->subordinate)
+ 		return -EIO;
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++	/* The internal DBI aperture isn't a CPU-visible BAR. Linux would
++	 * otherwise reject enable_device(port) for an unclaimed BAR0.
++	 * Only discard the exact unassigned sizing result in software.
++	 */
++	{
++		struct resource *bar = pci_resource_n(port, 0);
++
++		if (!port->non_mappable_bars || bar->parent || bar->child ||
++		    bar->sibling || bar->start || resource_size(bar) != SZ_1M ||
++		    resource_type(bar) != IORESOURCE_MEM ||
++		    !(bar->flags & IORESOURCE_MEM_64))
++			return -EINVAL;
++		*bar = (struct resource) {};
++	}
++#endif
+ 	ret = shiba_scan_child(h->root, port, domain, false);
+ 	if (ret)
+ 		return ret;
+@@ -444,7 +523,7 @@ static int shiba_host_enumerate(struct device *parent, struct shiba_host *h)
+ 	pci_bus_set_ops(h->child, &shiba_host_ops);
+ 	h->online = true;
+ 	pci_bus_add_devices(h->root);
+-	return shiba_host_check(h);
++	return shiba_host_check(h, NULL);
+ }
+ 
+ static bool shiba_host_active(struct shiba_host *h)
+@@ -464,6 +543,8 @@ static int shiba_host_stop(struct shiba_host *h)
+ 		pci_lock_rescan_remove();
+ 		ret = shiba_host_remove_bus(h);
+ 		pci_unlock_rescan_remove();
++		if (h->root)
++			return ret ?: -EBUSY;
+ 	}
+ #ifdef CONFIG_SHIBA_WLAN_MSI
+ 	/* Device removal releases vectors before domain teardown. Keep
+@@ -567,7 +648,7 @@ static ssize_t chip_id_show(struct device *dev, struct device_attribute *attr, c
+ 	if (!h->online)
+ 		return -ENODEV;
+ 	pci_lock_rescan_remove();
+-	ret = shiba_host_check(h);
++	ret = shiba_host_check(h, NULL);
+ 	pci_unlock_rescan_remove();
+ 	if (ret)
+ 		return ret;
+@@ -631,12 +712,29 @@ static int shiba_host_probe(struct platform_device *pdev)
+ 	return devm_register_reboot_notifier(dev, &h->reboot);
+ }
+ 
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++static int shiba_host_prepare(struct device *dev)
++{
++	struct shiba_host *h = dev_get_drvdata(dev);
++
++	guard(mutex)(&h->lock);
++	return shiba_host_active(h) ? -EBUSY : 0;
++}
++
++static const struct dev_pm_ops shiba_host_pm = {
++	.prepare = shiba_host_prepare,
++};
++#endif
++
+ static struct platform_driver shiba_host_driver = {
+ 	.probe = shiba_host_probe,
+ 	.remove = shiba_host_shutdown,
+ 	.shutdown = shiba_host_shutdown,
+ 	.driver = {
+ 		.name = "shiba-wlan-host",
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++		.pm = &shiba_host_pm,
++#endif
+ 		.suppress_bind_attrs = true,
+ 		.dev_groups = shiba_host_groups,
+ 	},
+@@ -648,8 +746,143 @@ static struct platform_driver shiba_host_driver = {
+  */
+ builtin_platform_driver(shiba_host_driver);
+ 
+-#ifdef CONFIG_SHIBA_WLAN_DMA_PREFLIGHT
++#if defined(CONFIG_SHIBA_WLAN_DMA_PREFLIGHT) || defined(CONFIG_SHIBA_WLAN_CLIENT)
+ #include "shiba-wlan-dma.h"
+ #endif
+ 
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++#include "shiba-wlan-quiesce.h"
++
++/* The only caller is the built-in pcieh probe, with device_lock(ep).
++ * Host teardown holds h->lock before taking that lock. Never wait for
++ * h->lock here. A failed registration consumes this one-shot as well.
++ */
++int shiba_wlan_client_begin(struct pci_dev *ep)
++{
++	struct shiba_host *h;
++	struct pci_dev *port = ep->bus->self;
++	struct device *parent;
++	int ret = -ENODEV;
++
++	if (ep->bus->ops != &shiba_host_ops || !port || ep->devfn ||
++	    !ep->driver || strcmp(ep->driver->name, "pcieh") ||
++	    ep->vendor != 0x14e4 || ep->device != 0x4444 ||
++	    ep->subsystem_vendor != 0x14e4 || ep->subsystem_device != 0x4398 ||
++	    ep->class != 0x028000 || ep->revision != 3)
++		return -ENODEV;
++	parent = pci_find_host_bridge(ep->bus)->dev.parent;
++	if (!parent || parent->driver != &shiba_host_driver.driver)
++		return -ENODEV;
++	h = dev_get_drvdata(parent);
++	if (!h || h != ep->bus->sysdata)
++		return -ENODEV;
++	if (!mutex_trylock(&h->lock))
++		return -EBUSY;
++	if (!h->online || h->closing || h->client || h->draining || h->child != ep->bus ||
++	    h->root != port->bus || h->root->ops != &shiba_host_ops ||
++	    !ep->dev.dma_mask || *ep->dev.dma_mask != SHIBA_DMA_MASK ||
++	    ep->dev.coherent_dma_mask != SHIBA_DMA_MASK ||
++	    !shiba_dma_topology(&ep->dev, parent->of_node) || !shiba_dma_idle(ep))
++		goto unlock;
++	ret = shiba_host_check(h, ep);
++	if (ret)
++		goto unlock;
++
++	h->client_driver = ep->driver;
++	smp_store_release(&h->client, pci_dev_get(ep));
++	h->root->bus_flags &= ~PCI_BUS_FLAGS_NO_MSI;
++	h->child->bus_flags &= ~PCI_BUS_FLAGS_NO_MSI;
++unlock:
++	mutex_unlock(&h->lock);
++	return ret;
++}
++
++/* End dispatch before freeing the child vector. Even in quarantine
++ * the MSI descriptors must be removed before devres releases the
++ * per-device domain. No access to endpoint BARs or config here.
++ */
++void shiba_wlan_client_block_irq(struct pci_dev *ep)
++{
++	struct shiba_host *h = ep->bus->sysdata;
++
++	if (h->client != ep)
++		return;
++	if (shiba_wlan_msi_gate(&h->msi))
++		h->fault = true;
++	synchronize_irq(h->msi.pci.pp.irq);
++}
++
++#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
++/* Single device, single synchronous activation. No hardware references
++ * escape from the driver callbacks to the initiating sysfs store.
++ */
++static bool shiba_client_released;
++
++bool shiba_wlan_client_attached(struct pci_dev *ep)
++{
++	struct shiba_host *h = ep->bus->sysdata;
++	struct dw_pcie_rp *pp = &h->msi.pci.pp;
++	struct shiba_phy_io *r = &h->link.regs;
++	u16 cmd, ctl;
++
++	if (h->client != ep || h->master_attempted || h->fault ||
++	    !shiba_runtime_owned(h) || !shiba_host_connected(r) ||
++	    !pci_is_enabled(ep) || ep->is_busmaster || !ep->msi_enabled ||
++	    !ep->irq || irq_find_mapping(pp->irq_domain, 0) != ep->irq ||
++	    !shiba_runtime_vector(h) || READ_ONCE(h->msi.event) ||
++	    (readl(r->bridge + PCIE_MSI_INTR0_MASK) & SHIBA_MSI_VECTOR) ||
++	    pci_read_config_word(ep->bus->self, PCI_COMMAND, &cmd) ||
++	    cmd != SHIBA_PORT_ON ||
++	    pci_read_config_word(ep, PCI_COMMAND, &cmd) || cmd != SHIBA_EP_INTX ||
++	    pci_read_config_word(ep, SHIBA_EP_CTL, &ctl) || ctl != SHIBA_EP_ON)
++		return false;
++	h->attached = true;
++	return true;
++}
++
++static void shiba_client_check_release(struct shiba_host *h, struct pci_dev *ep)
++{
++	struct dw_pcie_rp *pp = &h->msi.pci.pp;
++	void __iomem *dbi = h->link.regs.bridge;
++	u16 ctl;
++
++	if (!h->attached || h->master_attempted || h->fault || !h->draining ||
++	    READ_ONCE(h->msi.armed) || READ_ONCE(h->msi.event) ||
++	    test_bit(0, pp->msi_irq_in_use) || irq_find_mapping(pp->irq_domain, 0) ||
++	    readl(dbi + PCIE_MSI_INTR0_ENABLE) || readl(dbi + PCIE_MSI_INTR0_STATUS) ||
++	    !(readl(dbi + PCIE_MSI_INTR0_MASK) & SHIBA_MSI_VECTOR) ||
++	    !shiba_dma_idle(ep) || pci_read_config_word(ep, SHIBA_EP_CTL, &ctl) ||
++	    ctl != SHIBA_EP_OFF)
++		return;
++	WRITE_ONCE(shiba_client_released, true);
++}
++
++bool shiba_wlan_client_released(void)
++{
++	return READ_ONCE(shiba_client_released);
++}
++#endif
++
++/* Called from failed probe and remove before the PCI core drops the
++ * endpoint driver pointer. The PCI core leaves its port enabled.
++ */
++void shiba_wlan_client_end(struct pci_dev *ep)
++{
++	struct shiba_host *h = ep->bus->sysdata;
++	struct pci_dev *port = ep->bus->self;
++
++	if (ep->bus->ops != &shiba_host_ops || h->client != ep || READ_ONCE(h->quarantined))
++		return;
++	pci_clear_master(ep);
++	pci_clear_master(port);
++	if (pci_is_enabled(port))
++		pci_disable_device(port);
++	h->root->bus_flags |= PCI_BUS_FLAGS_NO_MSI;
++	h->child->bus_flags |= PCI_BUS_FLAGS_NO_MSI;
++#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
++	shiba_client_check_release(h, ep);
++#endif
++}
++#endif
++
+ #endif
+diff --git a/drivers/soc/samsung/shiba-wlan-live-config.h b/drivers/soc/samsung/shiba-wlan-live-config.h
+index 083ea969cf70825e40d7024afa1992f610243c9e..5be88781df3ac7bc25ff983c6e9cfe35dc47be64 100644
+--- a/drivers/soc/samsung/shiba-wlan-live-config.h
++++ b/drivers/soc/samsung/shiba-wlan-live-config.h
+@@ -25,8 +25,20 @@ static struct shiba_config_state {
+ 	unsigned int undos;
+ 	bool active;
+ 	bool pme;
++	bool client_drained;
+ } shiba_config;
+ 
++/* The live endpoint can still assert its read-only INTx indication
++ * after MSI is disabled. Ignore only that status bit while dismantling
++ * a drained client. Keep all command, error and port checks exact.
++ */
++static u32 shiba_ep_command_status(u32 word)
++{
++	if (shiba_config.client_drained)
++		word &= ~(PCI_STATUS_INTERRUPT << 16);
++	return word;
++}
++
+ /* Sticky failure on a pending wake, even if it first appears during
+  * rollback. Exclude only the W1C bit when checking a rollback value.
+  */
+@@ -56,12 +68,15 @@ static bool shiba_config_sample(bool child, unsigned int off, u32 *value, bool u
+ 		return false;
+ 	if (child && (readl(base) != 0x444414e4 ||
+ 		      (off != PCI_COMMAND &&
+-		       readl(base + PCI_COMMAND) != shiba_ep.words[PCI_COMMAND / 4]) ||
++		       shiba_ep_command_status(readl(base + PCI_COMMAND)) !=
++			       shiba_ep.words[PCI_COMMAND / 4]) ||
+ 		      (off != 0x4c && shiba_config_pm(readl(base + 0x4c)) !=
+ 				      shiba_ep.words[0x4c / 4])))
+ 		return false;
+ 
+ 	*value = readl(base + off);
++	if (child && off == PCI_COMMAND)
++		*value = shiba_ep_command_status(*value);
+ 	if (off == (child ? 0x4c : 0x44))
+ 		*value = shiba_config_pm(*value);
+ 	return shiba_config_route(shiba_live_io) && (undo || !shiba_config.pme);
+diff --git a/drivers/soc/samsung/shiba-wlan-msi.h b/drivers/soc/samsung/shiba-wlan-msi.h
+index 921ee490d71cb4fda663f82238930e098e5b8bec..798d6ba333bf2614e1f4461d64fba96182a8dc0a 100644
+--- a/drivers/soc/samsung/shiba-wlan-msi.h
++++ b/drivers/soc/samsung/shiba-wlan-msi.h
+@@ -181,21 +181,16 @@ static bool shiba_wlan_msi_check(struct shiba_wlan_msi *msi, struct pci_dev *ep)
+ 	return true;
+ }
+ 
+-/* Call after endpoint IRQ/vector release and PCI bus removal. A live
+- * mapping still needs the domain and DBI access for its mask/ack paths.
++/* Stop nested delivery before freeing a child vector or its domain.
++ * The ELBI parent is shared. Never disable the complete line.
+  */
+-static int shiba_wlan_msi_stop(struct shiba_wlan_msi *msi)
++static int shiba_wlan_msi_gate(struct shiba_wlan_msi *msi)
+ {
+ 	struct dw_pcie_rp *pp = &msi->pci.pp;
+ 	void __iomem *dbi = msi->pci.dbi_base;
+ 	unsigned int attempt;
+ 	int ret = 0;
+ 
+-	if (!pp->irq_domain)
+-		return 0;
+-	if (test_bit(0, pp->msi_irq_in_use) || irq_find_mapping(pp->irq_domain, 0))
+-		return -EBUSY;
+-
+ 	/* Retry a lost store once, but never report a clean shutdown after
+ 	 * a failed readback. The shared line must remain usable by peers.
+ 	 */
+@@ -212,6 +207,24 @@ static int shiba_wlan_msi_stop(struct shiba_wlan_msi *msi)
+ 			ret = -EIO;
+ 		}
+ 	}
++	return ret;
++}
++
++/* Call after endpoint IRQ/vector release and PCI bus removal. A live
++ * mapping still needs the domain and DBI access for its mask/ack paths.
++ */
++static int shiba_wlan_msi_stop(struct shiba_wlan_msi *msi)
++{
++	struct dw_pcie_rp *pp = &msi->pci.pp;
++	void __iomem *dbi = msi->pci.dbi_base;
++	int ret;
++
++	if (!pp->irq_domain)
++		return 0;
++	if (test_bit(0, pp->msi_irq_in_use) || irq_find_mapping(pp->irq_domain, 0))
++		return -EBUSY;
++
++	ret = shiba_wlan_msi_gate(msi);
+ 	/* free_irq() waits for our handler before the domain disappears. */
+ 	free_irq(pp->irq, msi);
+ 	dw_pcie_free_msi(pp);
+@@ -220,7 +233,8 @@ static int shiba_wlan_msi_stop(struct shiba_wlan_msi *msi)
+ 		shiba_msi_restore(msi);
+ 		ret = -EIO;
+ 	}
+-	if (!shiba_msi_ready(msi) || READ_ONCE(msi->event) ||
++	if (!shiba_msi_ready(msi) ||
++	    (!IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT) && READ_ONCE(msi->event)) ||
+ 	    readl(dbi + PCIE_MSI_ADDR_LO) != msi->old_lo ||
+ 	    readl(dbi + PCIE_MSI_ADDR_HI) != msi->old_hi ||
+ 	    readl(dbi + PCIE_MSI_INTR0_MASK) != msi->old_mask)
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 01a6a9a002d817961e19190b8204e849b61483d0..4ba8f4978d14afd5df9b4bde1fe48efc1139501d 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -3565,7 +3565,13 @@ static int shiba_cfg_readback(struct shiba_phy_io *regs, u32 offset, u32 *word,
+ 	ret = layout ? shiba_atu_check(regs, layout) : shiba_cfg_check(regs, true, true);
+ 	if (ret)
+ 		return ret;
+-	return *word == ~0U ? -ENODEV : 0;
++	if (*word == ~0U)
++		return -ENODEV;
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++	if (offset == PCI_COMMAND && regs == shiba_live_io)
++		*word = shiba_ep_command_status(*word);
++#endif
++	return 0;
+ }
+ 
+ static int shiba_cfg_word(struct shiba_phy_io *regs, u32 offset, u32 *word)
+diff --git a/drivers/soc/samsung/shiba-wlan-quiesce.h b/drivers/soc/samsung/shiba-wlan-quiesce.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..11b868daf7c2ac3a196309df480ef949cf842446
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-quiesce.h
+@@ -0,0 +1,102 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_QUIESCE_H
++#define SHIBA_WLAN_QUIESCE_H
++
++/* The kernel's pci_clear_master() updates software even when config
++ * writes fail. Retry once, and require the hardware readback.
++ */
++static bool shiba_master_off(struct pci_dev *dev, u16 expected)
++{
++	unsigned int i;
++	u16 cmd;
++
++	for (i = 0; i < 2; i++) {
++		pci_clear_master(dev);
++		if (!pci_read_config_word(dev, PCI_COMMAND, &cmd) && cmd == expected)
++			return true;
++	}
++	return false;
++}
++
++/* A verified command read also flushes posted writes from the CPU.
++ * TRPND covers PCIe non-posted requests. The Linux wait helper does
++ * not report individual config access failures, so re-read both.
++ */
++static bool shiba_endpoint_drain(struct pci_dev *ep)
++{
++	u16 status, cmd;
++
++	if (!shiba_master_off(ep, SHIBA_EP_INTX) ||
++	    !pci_is_pcie(ep) || pci_pcie_cap(ep) != 0xac ||
++	    !pci_wait_for_pending_transaction(ep) ||
++	    pcie_capability_read_word(ep, PCI_EXP_DEVSTA, &status) ||
++	    (status & PCI_EXP_DEVSTA_TRPND) ||
++	    pci_read_config_word(ep, PCI_COMMAND, &cmd) || cmd != SHIBA_EP_INTX)
++		return false;
++	dma_rmb();
++	return true;
++}
++
++/* Containment only. Never free potentially live DMA just because
++ * PERST# reads low. No EP config, BAR, iATU or PHY cleanup after this.
++ */
++static int shiba_fault_reset(struct shiba_host *h)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	int ret, i;
++
++	for (i = 0; i < 2; i++) {
++		ret = gpiod_set_raw_value_cansleep(r->perst, 0);
++		if (!ret)
++			ret = shiba_wlan_low(r->perst, GPIO_LINE_DIRECTION_OUT);
++		if (!ret)
++			break;
++	}
++	if (ret)
++		return ret;
++	usleep_range(15000, 17000);
++	ret = shiba_wlan_low(r->perst, GPIO_LINE_DIRECTION_OUT);
++	if (!ret)
++		ret = shiba_train_stop(r, &h->link.trace.train);
++	return ret;
++}
++
++/* Probe failure, remove and shutdown all run under device_lock(ep).
++ * h->lock cannot be taken here: the platform stop path can hold it
++ * across pci_stop_root_bus(). The first config access serializes with
++ * any write already past the draining check under pci_lock.
++ */
++bool shiba_wlan_client_quiesce(struct pci_dev *ep, bool idle)
++{
++	struct shiba_host *h = ep->bus->sysdata;
++	bool drained;
++	u16 cmd;
++	int reset = -ENODATA;
++
++	if (ep->bus->ops != &shiba_host_ops || h->client != ep ||
++	    !shiba_runtime_owned(h))
++		return false;
++	WRITE_ONCE(h->draining, true);
++	/* Pair with the config lock even if we never tried to master. */
++	pci_read_config_word(ep, PCI_COMMAND, &cmd);
++	if (!READ_ONCE(h->master_attempted))
++		return true;
++
++	drained = shiba_endpoint_drain(ep);
++	if (drained && shiba_master_off(ep->bus->self, PCI_COMMAND_MEMORY) && idle)
++		return true;
++
++	/* Close config and retain the host, parent domain and DHD DMA.
++	 * The offline config ops admit only the initial scan owner, which
++	 * cannot exist during client operation. A reboot is required.
++	 */
++	WRITE_ONCE(h->quarantined, true);
++	pci_bus_set_ops(h->child, &shiba_root_ops);
++	pci_bus_set_ops(h->root, &shiba_root_ops);
++	if (idle && !drained)
++		reset = shiba_fault_reset(h);
++	dev_crit(&ep->dev, "WLAN pinned until reboot: idle=%d drained=%d reset=%d\n",
++		 idle, drained, reset);
++	return false;
++}
++#endif
+diff --git a/drivers/soc/samsung/shiba-wlan-root-scan.h b/drivers/soc/samsung/shiba-wlan-root-scan.h
+index 3aaf02913245d10f669ae49b850a41f98da2cb3a..8a90a082093ae05c35969b20fa86c746fdc4eb1c 100644
+--- a/drivers/soc/samsung/shiba-wlan-root-scan.h
++++ b/drivers/soc/samsung/shiba-wlan-root-scan.h
+@@ -325,6 +325,19 @@ static void shiba_scan_no_mmap(struct pci_dev *dev)
+ }
+ DECLARE_PCI_FIXUP_HEADER(0x14e4, 0x4444, shiba_scan_no_mmap);
+ 
++#ifdef CONFIG_SHIBA_WLAN_CLIENT
++/* pci_scan_single_device() creates mmap attributes before returning.
++ * Hide the port's internal BAR before we can validate its sizing.
++ */
++static void shiba_port_no_mmap(struct pci_dev *dev)
++{
++	if (READ_ONCE(shiba_root.owner) == current && dev->bus == shiba_root.bus &&
++	    dev->bus->ops == &shiba_root_ops && !dev->devfn)
++		dev->non_mappable_bars = 1;
++}
++DECLARE_PCI_FIXUP_HEADER(0x144d, 0xa5a5, shiba_port_no_mmap);
++#endif
++
+ static int shiba_scan_child(struct pci_bus *bus, struct pci_dev *port, int domain, bool claim)
+ {
+ 	struct pci_bus *child;
+diff --git a/drivers/soc/samsung/shiba-wlan-runtime.h b/drivers/soc/samsung/shiba-wlan-runtime.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..43fb559393df661f1f3c6e13dd55550a8abb8b8d
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-runtime.h
+@@ -0,0 +1,320 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_RUNTIME_H
++#define SHIBA_WLAN_RUNTIME_H
++
++/*
++ * Runtime-only CFG0 policy. The initial scan, BAR programming and final
++ * undo retain their separate owners. All callbacks below run under
++ * pci_lock. Never recurse into PCI helpers or acquire sleeping locks.
++ */
++#define SHIBA_EP_PMCSR   0x4c
++#define SHIBA_EP_CTL     0x5a
++#define SHIBA_EP_LO      0x5c
++#define SHIBA_EP_HI      0x60
++#define SHIBA_EP_DATA    0x64
++#define SHIBA_EP_OFF     0x008a
++#define SHIBA_EP_ON      (SHIBA_EP_OFF | PCI_MSI_FLAGS_ENABLE)
++#define SHIBA_EP_INTX    (PCI_COMMAND_MEMORY | PCI_COMMAND_INTX_DISABLE)
++#define SHIBA_EP_RUNNING (SHIBA_EP_INTX | PCI_COMMAND_MASTER)
++#define SHIBA_PORT_ON    (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)
++#define SHIBA_EP_CTO     (BIT(16) | BIT(2))
++
++/* The normal BAR registers stay fixed. These vendor offsets select
++ * pages within the chip. Save only fields actually modified by DHD.
++ */
++static const u8 shiba_ep_saved[] = {
++	SHIBA_EP_LO, SHIBA_EP_HI, SHIBA_EP_DATA,
++	0x70, 0x74, 0x78, 0x80, 0x84, 0x88, 0x8c, 0x94,
++};
++
++static bool shiba_runtime_owned(struct shiba_host *h)
++{
++	struct pci_dev *ep = smp_load_acquire(&h->client);
++
++	return ep && !READ_ONCE(h->quarantined) &&
++	       READ_ONCE(ep->driver) == h->client_driver;
++}
++
++static bool shiba_runtime_readable(unsigned int off)
++{
++	switch (off) {
++	case SHIBA_EP_LO:
++	case SHIBA_EP_HI:
++	case SHIBA_EP_DATA:
++	case 0x70:
++	case 0x74:
++	case 0x78:
++	case 0x80 ... 0x94:
++	case 0xdc: /* Link Control 2, read-only */
++		return true;
++	default:
++		return false;
++	}
++}
++
++/* EROM2 core/router and wrapper address classes from docs/wlan-pcie.md.
++ * The two GCI node pointers immediately follow the wrapper slave span.
++ * Never derive host MMIO addresses from these endpoint selectors.
++ */
++static bool shiba_runtime_page(u32 page)
++{
++	return !(page & 0xfff) &&
++	       ((page >= 0x18000000 && page < 0x1800e000) ||
++		(page >= 0x18010000 && page < 0x18020000) ||
++		(page >= 0x18080000 && page < 0x180e3000) ||
++		(page >= 0x18400000 && page < 0x1853d000));
++}
++
++/* A BAR1/BAR2 window can straddle the beginning or end of a region.
++ * Accept only naturally aligned windows intersecting these local ranges.
++ * Exclude the PCIe outbound and Bluetooth address spaces.
++ */
++static bool shiba_runtime_memory(u32 page, u32 size)
++{
++	if (page & (size - 1))
++		return false;
++	return page < 0x006a0000 || page == 0x18000000 || page == 0x18400000 ||
++	       page == 0x18500000 || page == 0x1a000000 ||
++	       (page >= 0x1c000000 && page < 0x20000000) ||
++	       (page >= 0xe7800000 && page < 0xe9800000);
++}
++
++static bool shiba_runtime_vendor(int pos, u32 val)
++{
++	switch (pos) {
++	case 0x70: /* WIN2 */
++	case 0x78: /* CORE2_WIN2 */
++	case 0x74: /* CORE2_WIN */
++		return !val || shiba_runtime_page(val);
++	case 0x80: /* BAR0_WIN */
++		return shiba_runtime_page(val);
++	case 0x84: /* BAR1_WIN */
++		return shiba_runtime_memory(val, SZ_4M);
++	case 0x8c: /* BAR2_WIN */
++		return shiba_runtime_memory(val, SZ_1M);
++	case 0x88: /* ARMCA7 BAR coherent access, no reset or power requests */
++		return val == SHIBA_SPROM_RESET || val == (SHIBA_SPROM_RESET | 0x300);
++	case 0x94:
++		return !val || val == BIT(2) || val == SHIBA_EP_CTO;
++	default:
++		return false;
++	}
++}
++
++static bool shiba_runtime_receiver(struct shiba_host *h)
++{
++	struct dw_pcie_rp *pp = &h->msi.pci.pp;
++	void __iomem *dbi = h->link.regs.bridge;
++
++	return READ_ONCE(h->msi.armed) && pp->irq_domain &&
++	       pp->msi_data == 0x60ffe000 && readl(dbi + PCIE_MSI_ADDR_LO) == pp->msi_data &&
++	       !readl(dbi + PCIE_MSI_ADDR_HI) &&
++	       readl(dbi + PCIE_MSI_INTR0_ENABLE) == SHIBA_MSI_VECTOR;
++}
++
++static bool shiba_runtime_vector(struct shiba_host *h)
++{
++	void __iomem *cfg = h->link.regs.cfg;
++
++	return shiba_runtime_receiver(h) && test_bit(0, h->msi.pci.pp.msi_irq_in_use) &&
++	       readl(cfg + SHIBA_EP_LO) == h->msi.pci.pp.msi_data &&
++	       !readl(cfg + SHIBA_EP_HI) && !readw(cfg + SHIBA_EP_DATA);
++}
++
++static bool shiba_runtime_dma(struct shiba_host *h)
++{
++	struct device *dev = &h->client->dev;
++
++	return dev->dma_mask && *dev->dma_mask == DMA_BIT_MASK(36) &&
++	       dev->coherent_dma_mask == DMA_BIT_MASK(36);
++}
++
++/* Linux enables the port first. Enabling the endpoint's BME additionally
++ * requires a live, unmasked vector. Only one bit can change per write.
++ */
++static bool shiba_runtime_command(struct shiba_host *h, bool ep, u16 old, u32 val)
++{
++	void __iomem *dbi = h->link.regs.bridge;
++	void __iomem *cfg = h->link.regs.cfg;
++	u16 ctl = readw(cfg + SHIBA_EP_CTL);
++
++	if (!ep) {
++		if (val == PCI_COMMAND_MEMORY)
++			return old == SHIBA_PORT_ON &&
++			       !(readw(cfg + PCI_COMMAND) & PCI_COMMAND_MASTER);
++		return old == PCI_COMMAND_MEMORY && val == SHIBA_PORT_ON &&
++		       !h->fault && !READ_ONCE(h->draining) &&
++		       shiba_runtime_receiver(h) && shiba_runtime_dma(h) &&
++		       ctl == SHIBA_EP_OFF && readw(cfg + PCI_COMMAND) == PCI_COMMAND_MEMORY;
++	}
++	if (old == SHIBA_EP_RUNNING)
++		return val == SHIBA_EP_INTX;
++	if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) && (val & PCI_COMMAND_MASTER))
++		return false;
++	if (old == SHIBA_EP_INTX && val == PCI_COMMAND_MEMORY)
++		return ctl == SHIBA_EP_OFF;
++	if (h->fault || READ_ONCE(h->draining) || readw(dbi + PCI_COMMAND) != SHIBA_PORT_ON)
++		return false;
++	if (old == PCI_COMMAND_MEMORY)
++		return val == SHIBA_EP_INTX && ctl == SHIBA_EP_OFF && shiba_runtime_vector(h);
++	return old == SHIBA_EP_INTX && val == SHIBA_EP_RUNNING &&
++	       ctl == SHIBA_EP_ON && shiba_runtime_dma(h) && shiba_runtime_vector(h) &&
++	       !(readl(dbi + PCIE_MSI_INTR0_MASK) & SHIBA_MSI_VECTOR);
++}
++
++static u32 shiba_runtime_get(void __iomem *p, int size)
++{
++	return size == 2 ? readw(p) : readl(p);
++}
++
++static bool shiba_runtime_put(void __iomem *p, int size, u32 val)
++{
++	if (size == 2)
++		writew(val, p);
++	else
++		writel(val, p);
++	return shiba_runtime_get(p, size) == val;
++}
++
++/* Track changes before issuing a store to handle a dropped write or a
++ * failed readback. Do not write status dwords, including PCI_COMMAND.
++ */
++static bool shiba_runtime_save(struct shiba_host *h, int pos, int size, u32 val)
++{
++	void __iomem *addr = h->link.regs.cfg + pos;
++	unsigned int i;
++	u32 old;
++
++	static_assert(ARRAY_SIZE(shiba_ep_saved) == ARRAY_SIZE(h->undo));
++	for (i = 0; i < ARRAY_SIZE(shiba_ep_saved); i++)
++		if (pos == shiba_ep_saved[i])
++			break;
++	if (i == ARRAY_SIZE(shiba_ep_saved))
++		return false;
++	old = shiba_runtime_get(addr, size);
++	if ((size == 4 && old == U32_MAX) || (size == 2 && old == 0xffff))
++		return false;
++	if (h->undo[i].dirty && old != h->undo[i].last)
++		return false;
++	if (old == val)
++		return true;
++	if (!h->undo[i].dirty) {
++		h->undo[i].old = old;
++		h->undo[i].dirty = true;
++	}
++	h->undo[i].last = val;
++	return shiba_runtime_put(addr, size, val);
++}
++
++/* No extended config writes, speed or link policy changes, FLR, ASPM,
++ * PME enables, BAR relocation, PCIe capability rewrites or generic RMW.
++ */
++static int shiba_runtime_write(struct shiba_host *h, bool ep, int pos, int size, u32 val)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	void __iomem *base = ep ? r->cfg : r->bridge;
++	u32 old;
++	bool ok;
++
++	if (!shiba_runtime_owned(h) || !shiba_host_connected(r))
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	if ((!ep && pos != PCI_COMMAND) || (size != 2 && size != 4) ||
++	    (pos & (size - 1)) || (size == 2 && val > 0xffff))
++		return PCIBIOS_SET_FAILED;
++
++	switch (pos) {
++	case PCI_COMMAND:
++		if (size != 2 || !shiba_runtime_command(h, ep, readw(base + pos), val))
++			return PCIBIOS_SET_FAILED;
++		if (ep && val == SHIBA_EP_RUNNING)
++			WRITE_ONCE(h->master_attempted, true);
++		ok = shiba_runtime_put(base + pos, 2, val);
++		break;
++	case SHIBA_EP_PMCSR:
++		/* DHD acknowledges PMESTATUS by rewriting the PMCSR dword.
++		 * Preserve the high half. D0, PME disabled throughout.
++		 */
++		old = readl(base + pos);
++		if ((old & 0x7fff) != 0x4008 ||
++		    val != ((size == 4 ? old : (u16)old) | PCI_PM_CTRL_PME_STATUS))
++			return PCIBIOS_SET_FAILED;
++		if (old & PCI_PM_CTRL_PME_STATUS)
++			writew((u16)old, base + pos);
++		ok = readl(base + pos) == (old & ~PCI_PM_CTRL_PME_STATUS);
++		break;
++	case SHIBA_EP_CTL:
++		old = readw(base + pos);
++		if (size != 2 || (old != SHIBA_EP_OFF && old != SHIBA_EP_ON) ||
++		    (val != SHIBA_EP_OFF && val != SHIBA_EP_ON) ||
++		    (val == SHIBA_EP_ON && (h->fault || READ_ONCE(h->draining) ||
++					    !shiba_runtime_vector(h) ||
++					    readw(base + PCI_COMMAND) != SHIBA_EP_INTX)) ||
++		    (val == SHIBA_EP_OFF && (readw(base + PCI_COMMAND) & PCI_COMMAND_MASTER)))
++			return PCIBIOS_SET_FAILED;
++		ok = old == val || shiba_runtime_put(base + pos, 2, val);
++		break;
++	case SHIBA_EP_LO:
++	case SHIBA_EP_HI:
++	case SHIBA_EP_DATA:
++		if (size != (pos == SHIBA_EP_DATA ? 2 : 4) ||
++		    readw(base + SHIBA_EP_CTL) != SHIBA_EP_OFF ||
++		    readw(base + PCI_COMMAND) & PCI_COMMAND_MASTER ||
++		    !shiba_runtime_receiver(h) ||
++		    (val && (pos != SHIBA_EP_LO || val != h->msi.pci.pp.msi_data)))
++			return PCIBIOS_SET_FAILED;
++		ok = shiba_runtime_save(h, pos, size, val);
++		break;
++	case 0x90: /* W1C only, no legacy mailbox interrupts. */
++		if (size != 4 || !val || (val & ~SHIBA_EP_CTO) ||
++		    (readl(base + pos) & val) != val)
++			return PCIBIOS_SET_FAILED;
++		writel(val, base + pos);
++		ok = !(readl(base + pos) & val);
++		break;
++	default:
++		if (size != 4 || !shiba_runtime_vendor(pos, val))
++			return PCIBIOS_SET_FAILED;
++		ok = shiba_runtime_save(h, pos, size, val);
++	}
++	if (!ok || !shiba_host_connected(r)) {
++		h->fault = true;
++		return PCIBIOS_SET_FAILED;
++	}
++	return PCIBIOS_SUCCESSFUL;
++}
++
++/* With PCI callbacks closed, verify DMA/interrupt shutdown, unwind the
++ * mutable fields in reverse order and restore the BAR0 ChipCommon view.
++ */
++static int shiba_runtime_restore(struct shiba_host *h)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	unsigned int i = ARRAY_SIZE(shiba_ep_saved);
++
++	if (!h->client)
++		return 0;
++	if (!shiba_host_connected(r) ||
++	    readw(r->cfg + PCI_COMMAND) != PCI_COMMAND_MEMORY ||
++	    readw(r->bridge + PCI_COMMAND) != PCI_COMMAND_MEMORY ||
++	    readw(r->cfg + SHIBA_EP_CTL) != SHIBA_EP_OFF)
++		return -EIO;
++	while (i--) {
++		u8 off = shiba_ep_saved[i];
++		int size = off == SHIBA_EP_DATA ? 2 : 4;
++		void __iomem *addr = r->cfg + off;
++		u32 val;
++
++		if (!h->undo[i].dirty)
++			continue;
++		if (!shiba_host_connected(r))
++			return -EIO;
++		val = shiba_runtime_get(addr, size);
++		if (val != h->undo[i].old &&
++		    (val != h->undo[i].last ||
++		     !shiba_runtime_put(addr, size, h->undo[i].old)))
++			return -EIO;
++		h->undo[i].dirty = false;
++	}
++	return h->fault ? -EIO : 0;
++}
++#endif
+diff --git a/include/linux/shiba-wlan-client.h b/include/linux/shiba-wlan-client.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..58490db35b8201a4f5d769c88bb66747dc41bd86
+--- /dev/null
++++ b/include/linux/shiba-wlan-client.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_CLIENT_H
++#define SHIBA_WLAN_CLIENT_H
++
++struct pci_dev;
++
++int shiba_wlan_client_begin(struct pci_dev *ep);
++bool shiba_wlan_client_quiesce(struct pci_dev *ep, bool idle);
++void shiba_wlan_client_block_irq(struct pci_dev *ep);
++#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
++bool shiba_wlan_client_attached(struct pci_dev *ep);
++bool shiba_wlan_client_released(void);
++#endif
++void shiba_wlan_client_end(struct pci_dev *ep);
++
++#endif

@@ -1,4 +1,4 @@
-# Linking the BCM4398 driver
+# The BCM4398 driver on Shiba
 
 The Pixel 8 exposes PCI device `14e4:4444`. The [BAR0 identity
 read](wlan-pcie.md#pixel-8-chipcommon-result-under-linux-resource-ownership)
@@ -36,9 +36,10 @@ local to the vendor driver.
 
 The check links `vmlinux` and looks up driver initialization, PCI
 probe, cfg80211 operations and NCI discovery in `System.map`. The
-output contains only `config` and `linked`. No boot profile selects
-this driver. Successful linking establishes neither firmware startup
-nor a working network interface.
+output contains only `config` and `linked`. The link check does
+not activate a radio. The two opt-in USB profiles below build additional board integration on the same source.
+The ordinary boot and the earlier PCI tests keep their existing driver
+selection.
 
 ## Handset requirements
 
@@ -53,3 +54,118 @@ recovery independent of the radio.
 Test station association, traffic in both directions routed through
 the Wi-Fi interface, reconnects and repeated boots. Keep network
 credentials, device identifiers and raw logs outside the repository.
+
+## Attaching without starting the radio
+
+`wlanAttachKernel` and `--wlan-attach` enable a single diagnostic
+probe. This build rejects endpoint bus mastering, refuses all DHD
+firmware reads and stops after requesting MSI. The upstream PCI
+bridge can enable bus mastering during PCI device enablement.
+
+Start the [PCI host](wlan-host.md) on a fresh USB boot. Check that
+both PCI command words are 0x0002, the chip ID reads 0x60034398
+and the endpoint has no driver or vectors. With the host running,
+issue the probe once as root.
+
+```sh
+printf 'preflight\n' > /sys/kernel/shiba_wifi_activate
+dmesg | grep 'shiba wlan: '
+```
+
+A successful probe reaches `preflight MSI armed` and reports
+`preflight released`. The driver returns from probe without binding
+so the same cleanup path runs as on initialization failure. Check
+that both command words returned to 0x0002 and there is no remaining
+PCI driver, vector, wireless PHY or station interface. Stop the host
+as described in the host guide. A second probe requires a new boot.
+
+On the Pixel 8, all six stage messages arrived in order. Both PCI
+command words returned to 0x0002, with no residual vector, driver,
+PHY or interface. Host stop removed both buses and released IRQ 471.
+The 16 MiB storage digest stayed unchanged and a 1 MiB USB transfer
+matched. This test exercises IRQ setup and release. It does not
+demonstrate interrupt delivery or data transfer from the endpoint.
+
+Run `python3 -IB tests/wlan-client.py /path/to/linux-shiba` for both
+client configurations. The test exercises the driver helpers with
+simulated PCI and DMA operations, including dropped writes, outstanding
+transactions, failed drains and all 65,536 endpoint command words.
+
+## Starting a station
+
+Use the [development root inputs](handheld.md#development-root-unlock)
+and the same private layout, workstation public key and factory audit.
+Build the client kernel and pack a new USB image in the private directory.
+
+```sh
+umask 077
+rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.developmentRootRamdisk")
+kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.wlanClientKernel")
+python3 -B tests/handheld-image.py --wlan-client "$kernel" "$rd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --wlan-client --kernel "$kernel" --ramdisk "$rd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/wlan-client.img"
+```
+
+Follow the [USB boot guide](wlan-boot.md) to pair the client image
+separately and switch kernels on the verified Shiba. Keep the
+regular development image and passphrase recovery image available.
+After automatic unlock, check the running system and the idle
+[host prerequisites](wlan-host.md#one-link-cycle). Leave the
+PCI controller unbound for the station helper. Follow the
+[station workflow](wlan-profile.md) from the workstation.
+
+The client profile adds the board-specific DHD integration at build
+time. It uses one Gen1 lane, disables ASPM and allows a single PCI
+power cycle per boot. The firmware, calibration and transmit limits
+come from the matching release and SKU. Neither the radio nor the
+supplicant participates in boot or disk unlock. The US station tests
+do not cover suspend, roaming between networks or hotspot mode.
+
+On removal the driver blocks new interrupts, stops DMA and checks
+outstanding transactions before releasing the endpoint. If DMA drain
+cannot be confirmed the driver retains the affected resources until
+restart. The endpoint may still report a pending legacy interrupt
+after MSI is disabled. On a drained client the host disregards this
+read-only bit during decoder and configuration restoration. It checks
+all command bits, other status bits and the port as before, and never
+writes the PCI status word.
+
+## Station results on the Pixel 8
+
+The initial client reported a handful of transmit drops under sustained
+traffic. Instrumentation matched all five reports in a three-run control
+to a completion worker draining the same flow after enqueue. The caller
+then saw an empty queue and returned an error. The [DHD change](../pkgs/bcm4398/dhd-tx.patch)
+keeps the flow locked across enqueue and drain. It leaves drop accounting
+in place. Exercise the original race and the corrected path with
+
+```sh
+python3 -IB tests/wlan-tx.py /path/to/unpatched/bcm4398
+```
+
+Two boots of the same corrected client image passed the following
+checks on one Pixel 8 and one US network. These are short local tests.
+The station acquired an IPv4 address on each join. Each reconnect
+required both disassociation and lease removal before another join.
+
+| Check | First boot | Second boot |
+| --- | ---: | ---: |
+| Station launches with the same saved profile | 2 | 1 |
+| Disconnect and reconnect cycles | 4 | 4 |
+| Paired iperf3 runs | 6 | 5 |
+| RX and TX errors or drops reported by wlan0 | 0 | 0 |
+
+The first boot included a complete service stop and relaunch without
+cycling the radio. Across all eleven runs, median TCP throughput was
+420 Mbit/s from the Pixel and 418 Mbit/s to it. The IPv4 and IPv6
+firewall rules each blocked TCP port 22 on wlan0 while USB SSH stayed
+available. The NixOS profile now opens SSH only on usb0. The station
+also installs a guard for older installations.
+
+Both radio shutdowns released the MSI vector, both PCI buses and the
+memory aperture. Pin state returned to baseline. All 36 boot ranges
+matched, a 16 MiB storage read matched its original digest, and a
+1 MiB USB echo passed on each boot. There were no new kernel faults.
+Further qualification is needed for long idle periods, loss of AP
+coverage, system suspend and other networks.

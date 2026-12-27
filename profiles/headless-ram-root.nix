@@ -83,6 +83,8 @@
     };
   };
   services.openssh = {
+    # The firewall opens SSH on the USB management link only.
+    openFirewall = false;
     enable = true;
     settings = {
       KbdInteractiveAuthentication = false;

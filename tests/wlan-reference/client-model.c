@@ -1,0 +1,765 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Compile the production policy with a little-endian PCI register file. */
+#include <assert.h>
+#include <endian.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <linux/pci_regs.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+/* Match the kernel's single-argument static_assert under GNU C11. */
+#undef static_assert
+#define static_assert(expr) _Static_assert(expr, #expr)
+#define __iomem
+#define PCIBIOS_SUCCESSFUL 0
+#define PCIBIOS_SET_FAILED 0x88
+#define PCIBIOS_DEVICE_NOT_FOUND 0x86
+#define BIT(b) (1ul << (b))
+#define test_bit(b, p) ((*(p)) & BIT(b))
+#define DMA_BIT_MASK(b) ((1ull << (b)) - 1)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, y) ((x) = (y))
+#define smp_load_acquire(p) (*(p))
+#define SZ_4M (1ul << 22)
+#define SZ_1M (1ul << 20)
+#define SHIBA_MSI_VECTOR 1u
+#define MSI_ADDRESS 0x60ffe000
+#define SHIBA_SPROM_RESET 0x80080
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define U32_MAX UINT32_MAX
+#define PCIE_MSI_ADDR_LO 0x820
+#define PCIE_MSI_ADDR_HI 0x824
+#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
+#define IS_ENABLED(x) (x)
+#else
+#define IS_ENABLED(x) 0
+#endif
+#define PCI_BUS_FLAGS_NO_MSI 1
+#define PCIE_MSI_INTR0_STATUS 0x830
+#define PCIE_MSI_INTR0_ENABLE 0x828
+#define PCIE_MSI_INTR0_MASK 0x82c
+
+struct dw_pcie_rp {
+	unsigned int irq;
+	u64 msi_data;
+	unsigned long msi_irq_in_use[1];
+	void *irq_domain;
+};
+
+struct device {
+	u64 coherent_dma_mask;
+	u64 *dma_mask;
+};
+
+struct pci_bus {
+	unsigned int bus_flags;
+	struct pci_dev *self;
+	void *ops, *sysdata;
+};
+
+struct pci_dev {
+	struct pci_bus *bus;
+	unsigned int irq;
+	bool is_busmaster, msi_enabled, enabled;
+	struct device dev;
+	void *driver;
+};
+
+struct shiba_phy_io {
+	void *cfg, *bridge, *perst;
+};
+
+struct shiba_wlan_msi {
+	bool armed, event;
+	struct {
+		struct dw_pcie_rp pp;
+	} pci;
+};
+
+struct shiba_host {
+	struct {
+		struct shiba_phy_io regs;
+		struct {
+			unsigned int train;
+		} trace;
+	} link;
+	struct pci_bus *root, *child;
+	struct shiba_wlan_msi msi;
+	struct pci_dev *client;
+	void *client_driver;
+	struct {
+		u32 old, last;
+		bool dirty;
+	} undo[11];
+	bool attached, fault, draining, master_attempted, quarantined;
+};
+
+static u8 dbi[0x900], cfg[4096], initial[4096];
+static bool connected;
+static unsigned int writes;
+static void *dropped;
+static struct shiba_host h;
+static u64 dma;
+static struct pci_dev ep;
+
+static bool shiba_host_connected(struct shiba_phy_io *r)
+{
+	return connected && r->bridge == dbi && r->cfg == cfg;
+}
+
+static u32 readl(void *p)
+{
+	u32 v;
+
+	memcpy(&v, p, sizeof(v));
+	return le32toh(v);
+}
+
+static u16 readw(void *p)
+{
+	u16 v;
+
+	memcpy(&v, p, sizeof(v));
+	return le16toh(v);
+}
+
+static void writel(u32 v, void *p)
+{
+	writes++;
+	if (p == dropped)
+		return;
+	if (p == cfg + 0x90)
+		v = readl(p) & ~v;
+	v = htole32(v);
+	memcpy(p, &v, sizeof(v));
+}
+
+static void writew(u16 v, void *p)
+{
+	writes++;
+	if (p == dropped)
+		return;
+	if (p == cfg + 0x4c)
+		v = (v & 0x7fff) | ((readw(p) & ~v) & 0x8000);
+	v = htole16(v);
+	memcpy(p, &v, sizeof(v));
+}
+
+#include "shiba-wlan-runtime.h"
+
+static void accept(bool child, int pos, int size, u32 value)
+{
+	assert(!shiba_runtime_write(&h, child, pos, size, value));
+}
+
+static void reject(bool child, int pos, int size, u32 value)
+{
+	unsigned int prior = writes;
+
+	assert(shiba_runtime_write(&h, child, pos, size, value));
+	assert(prior == writes);
+}
+
+static struct pci_dev port;
+static struct pci_bus root, child;
+static int shiba_host_ops, shiba_root_ops;
+static unsigned int attempt, wait, reads, barriers;
+static unsigned int sets, checks, logs, holds, transitions;
+static unsigned int mapping;
+static bool gate_error, irq_synced;
+static bool pending, status_err, status_pending;
+static bool stuck_gpio, low_error, stop_error;
+static int fails;
+static int gpio;
+static int reported;
+#define GPIO_LINE_DIRECTION_OUT 0
+#define dev_crit(dev, fmt, idle, drained, reset) \
+	do {                                     \
+		logs++;                          \
+		reported = (reset);              \
+	} while (0)
+#define dma_rmb() (++barriers)
+static bool pci_is_pcie(struct pci_dev *dev)
+{
+	return dev == &ep;
+}
+#define pci_pcie_cap(dev) 0xac
+
+static void pci_clear_master(struct pci_dev *d)
+{
+	u8 *p = (d == &port ? dbi : cfg) + PCI_COMMAND;
+	u16 orig = readw(p);
+
+	/* Linux clears its software flag even if the write fails. */
+	d->is_busmaster = false;
+
+	assert(h.draining && !h.quarantined);
+	if (d == &ep) {
+		attempt++;
+		if (fails > 0) {
+			fails--;
+			return;
+		}
+	} else {
+		assert(d == &port && (!h.master_attempted || barriers));
+		assert(!(readw(cfg + PCI_COMMAND) & PCI_COMMAND_MASTER));
+	}
+	if (orig & PCI_COMMAND_MASTER)
+		shiba_runtime_write(&h, d == &ep, PCI_COMMAND, 2,
+				    orig & ~PCI_COMMAND_MASTER);
+}
+
+static int pci_read_config_word(struct pci_dev *d, int pos, u16 *result)
+{
+	assert(!h.quarantined && (pos == PCI_COMMAND || pos == SHIBA_EP_CTL));
+	if (!connected)
+		return -EIO;
+	*result = readw((d == &port ? dbi : cfg) + pos);
+	reads++;
+	return 0;
+}
+
+static int pci_wait_for_pending_transaction(struct pci_dev *d)
+{
+	assert(d == &ep && readw(cfg + PCI_COMMAND) == SHIBA_EP_INTX);
+	assert(readw(dbi + PCI_COMMAND) == SHIBA_PORT_ON);
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	wait++;
+	return !pending;
+}
+
+static int pcie_capability_read_word(struct pci_dev *d, int pos, u16 *result)
+{
+	assert(d == &ep && pos == PCI_EXP_DEVSTA && wait);
+	*result = status_pending ? PCI_EXP_DEVSTA_TRPND : 0;
+	return status_err ? -EIO : 0;
+}
+
+static void pci_bus_set_ops(struct pci_bus *bus, void *ops)
+{
+	assert(ops == &shiba_root_ops && h.quarantined);
+	bus->ops = ops;
+}
+
+static int gpiod_set_raw_value_cansleep(void *line, int val)
+{
+	assert(line == &gpio && val == 0 && h.quarantined);
+	assert(child.ops == &shiba_root_ops && root.ops == &shiba_root_ops);
+	assert(!transitions);
+	sets++;
+	return stuck_gpio ? -EIO : 0;
+}
+
+static int shiba_wlan_low(void *line, int direction)
+{
+	assert(line == &gpio && direction == GPIO_LINE_DIRECTION_OUT && sets);
+	checks++;
+	return low_error && holds ? -EIO : 0;
+}
+
+static void usleep_range(int lo, int hi)
+{
+	assert(lo == 15000 && hi == 17000 && checks && !transitions);
+	holds++;
+}
+
+static int shiba_train_stop(struct shiba_phy_io *r, unsigned int *train)
+{
+	assert(r == &h.link.regs && train == &h.link.trace.train);
+	assert(holds && checks == 2);
+	transitions++;
+	return stop_error ? -ETIMEDOUT : 0;
+}
+
+#include "shiba-wlan-quiesce.h"
+
+static void init(void)
+{
+	connected = true;
+	dropped = NULL;
+	memset(&h, 0, sizeof(h));
+	memset(&ep, 0, sizeof(ep));
+	memset(&port, 0, sizeof(port));
+	attempt = wait = reads = barriers = sets = checks = logs = holds =
+		transitions = 0;
+	pending = status_err = status_pending = stuck_gpio = low_error =
+		stop_error = false;
+	reported = fails = mapping = 0;
+	gate_error = irq_synced = false;
+	root.bus_flags = child.bus_flags = 0;
+	h.msi.pci.pp.irq = 1;
+	h.root = &root;
+	h.child = &child;
+	h.link.regs.perst = &gpio;
+	ep.bus = &child;
+	child.sysdata = &h;
+	child.self = &port;
+	child.ops = root.ops = &shiba_host_ops;
+	memset(dbi, 0, sizeof(dbi));
+	memset(cfg, 0, sizeof(cfg));
+	dma = DMA_BIT_MASK(36);
+	ep.dev.dma_mask = &dma;
+	ep.dev.coherent_dma_mask = dma;
+	ep.driver = &ep;
+	h.link.regs.cfg = cfg;
+	h.link.regs.bridge = dbi;
+	h.msi.armed = true;
+	h.msi.pci.pp.irq_domain = &h;
+	h.msi.pci.pp.msi_data = MSI_ADDRESS;
+	h.client = &ep;
+	h.client_driver = ep.driver;
+	writel(MSI_ADDRESS, dbi + PCIE_MSI_ADDR_LO);
+	writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_ENABLE);
+	writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_MASK);
+	writel(0x00100002, dbi + PCI_COMMAND);
+	writel(0x00100002, cfg + PCI_COMMAND);
+	writel(0x008a6805, cfg + 0x58);
+	writel(0x4008, cfg + SHIBA_EP_PMCSR);
+	writel(0x18000000, cfg + 0x80);
+	writel(SHIBA_SPROM_RESET, cfg + 0x88);
+	memcpy(initial, cfg, sizeof(cfg));
+	writes = 0;
+}
+
+static int shiba_wlan_msi_gate(struct shiba_wlan_msi *msi)
+{
+	assert(msi == &h.msi);
+	msi->armed = false;
+	writel(0, dbi + PCIE_MSI_INTR0_ENABLE);
+	return gate_error ? -EIO : 0;
+}
+
+static void synchronize_irq(unsigned int irq)
+{
+	assert(irq == h.msi.pci.pp.irq && !h.msi.armed);
+	assert(!readl(dbi + PCIE_MSI_INTR0_ENABLE));
+	irq_synced = true;
+}
+
+static bool pci_is_enabled(struct pci_dev *dev)
+{
+	return dev->enabled;
+}
+
+static void pci_disable_device(struct pci_dev *dev)
+{
+	assert(dev == &port && !port.is_busmaster);
+	dev->enabled = false;
+}
+
+#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
+static bool pci_dev_msi_enabled(struct pci_dev *dev)
+{
+	return dev->msi_enabled;
+}
+
+static unsigned int irq_find_mapping(void *domain, unsigned int hwirq)
+{
+	assert(domain == &h && !hwirq);
+	return mapping;
+}
+#endif
+
+#include "client-checks.h"
+
+/* PCI enables the port before the endpoint. Program one vector with the
+ * ordering used by pci_write_msg_msi() and msi_capability_init().
+ */
+static void enable_msi(void)
+{
+	accept(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
+	port.enabled = port.is_busmaster = ep.enabled = true;
+	accept(true, SHIBA_EP_CTL, 2, SHIBA_EP_OFF);
+	h.msi.pci.pp.msi_irq_in_use[0] = 1;
+	ep.irq = mapping = 2;
+	accept(true, SHIBA_EP_CTL, 2, SHIBA_EP_OFF);
+	accept(true, SHIBA_EP_LO, 4, MSI_ADDRESS);
+	accept(true, SHIBA_EP_HI, 4, 0);
+	accept(true, SHIBA_EP_DATA, 2, 0);
+	reject(true, SHIBA_EP_CTL, 2, SHIBA_EP_ON);
+	accept(true, PCI_COMMAND, 2, SHIBA_EP_INTX);
+	accept(true, SHIBA_EP_CTL, 2, SHIBA_EP_ON);
+	assert(readl(cfg + 0x58) == 0x008b6805);
+	ep.msi_enabled = true;
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	writel(0, dbi + PCIE_MSI_INTR0_MASK);
+}
+
+/* Emulate child IRQ and vector release between quiesce and client_end. */
+static void release(void)
+{
+	writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_MASK);
+	shiba_wlan_client_block_irq(&ep);
+	assert(irq_synced);
+	accept(true, SHIBA_EP_CTL, 2, SHIBA_EP_OFF);
+	accept(true, PCI_COMMAND, 2, PCI_COMMAND_MEMORY);
+	h.msi.pci.pp.msi_irq_in_use[0] = 0;
+	ep.irq = mapping = 0;
+	ep.msi_enabled = ep.enabled = false;
+	shiba_wlan_client_end(&ep);
+	assert(root.bus_flags & PCI_BUS_FLAGS_NO_MSI);
+	assert(child.bus_flags & PCI_BUS_FLAGS_NO_MSI);
+	assert(!port.enabled && !port.is_busmaster);
+	ep.driver = NULL;
+	assert(readl(dbi + PCI_COMMAND) == 0x00100002);
+}
+
+static void test_guards(void)
+{
+	unsigned int offset;
+
+	init();
+	assert(!shiba_runtime_readable(0x40));
+	assert(shiba_runtime_readable(0x88));
+	assert(shiba_runtime_readable(SHIBA_EP_LO));
+	h.client = NULL;
+	reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
+	h.client = &ep;
+	ep.driver = &h;
+	reject(true, 0x80, 4, 0x18001000);
+	ep.driver = &ep;
+	connected = false;
+	reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
+	connected = true;
+	h.msi.armed = false;
+	reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
+	h.msi.armed = true;
+	dma = UINT64_MAX;
+	reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
+	dma = DMA_BIT_MASK(36);
+
+	reject(true, PCI_COMMAND, 2, SHIBA_PORT_ON);
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_INTX);
+	reject(true, PCI_COMMAND, 4, SHIBA_PORT_ON);
+	reject(true, SHIBA_EP_PMCSR, 4, 3);
+	reject(true, SHIBA_EP_PMCSR, 4, 0xc108);
+	accept(true, SHIBA_EP_PMCSR, 4, 0xc008);
+	assert(!writes);
+	writel(0x1234c008, cfg + SHIBA_EP_PMCSR);
+	accept(true, SHIBA_EP_PMCSR, 4, 0x1234c008);
+	assert(readl(cfg + SHIBA_EP_PMCSR) == 0x12344008);
+
+	for (offset = PCI_BASE_ADDRESS_0; offset <= PCI_BASE_ADDRESS_5;
+	     offset += 4)
+		reject(true, offset, 4, 0x60400000);
+	reject(true, 0x88, 4, 0x80480);
+	reject(true, 0x88, 4, 0x88480);
+	reject(true, 0x80, 4, 0x18000001);
+	reject(true, 0x70, 4, 0x19000000);
+	reject(true, 0x8c, 4, 0x08000000);
+	reject(true, 0x84, 4, 0x200000);
+	reject(true, 0xb4, 2, 0xac10);
+	reject(true, 0xbc, 4, 0x10110100);
+	reject(true, 0xdc, 2, 3);
+	reject(true, 0x208, 4, 1);
+	reject(true, 0x248, 4, 1);
+	reject(true, 0xac, 4, 0x18508000);
+	reject(true, SHIBA_EP_CTL, 2, 0x9b);
+	reject(true, SHIBA_EP_LO, 4, 0x60500000);
+	reject(true, SHIBA_EP_HI, 4, 1);
+	reject(true, SHIBA_EP_DATA, 2, 1);
+	reject(true, SHIBA_EP_DATA, 4, 0);
+	reject(true, SHIBA_EP_CTL, 2, SHIBA_EP_ON);
+	reject(true, 0x90, 4, BIT(16));
+	cfg[0x92] = 1;
+	accept(true, 0x90, 4, BIT(16));
+	assert(!readl(cfg + 0x90));
+
+	/* Restore must never overwrite a value the driver did not set. */
+	init();
+	dropped = cfg + 0x80;
+	assert(shiba_runtime_write(&h, true, 0x80, 4, 0x18001000));
+	assert(h.fault);
+	reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
+	assert(shiba_runtime_restore(&h) == -EIO);
+	assert(!memcmp(cfg, initial, sizeof(cfg)));
+	init();
+	accept(true, 0x80, 4, 0x18001000);
+	writel(0x18003000, cfg + 0x80);
+	assert(shiba_runtime_restore(&h) == -EIO);
+	assert(readl(cfg + 0x80) == 0x18003000);
+}
+
+static void start(void)
+{
+	init();
+	enable_msi();
+	assert(!h.master_attempted);
+	accept(true, 0x70, 4, 0x1853a000);
+	accept(true, 0x70, 4, 0x1853b000);
+	accept(true, 0x70, 4, 0x1853c000);
+	reject(true, 0x70, 4, 0x1853d000);
+	reject(true, 0x70, 4, 0x1853b004);
+}
+
+#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
+/* A failed completion must not report a successful diagnostic, even if the
+ * rest of the hardware and software states match the expected profile.
+ */
+static void test_preflight(void)
+{
+	unsigned int value;
+
+	start();
+	for (value = 0; value <= UINT16_MAX; value++) {
+		if (value & PCI_COMMAND_MASTER) {
+			reject(true, PCI_COMMAND, 2, value);
+			reject(true, PCI_COMMAND, 4, value);
+		}
+	}
+	assert(!h.master_attempted);
+	assert(shiba_wlan_client_attached(&ep));
+	assert(shiba_wlan_client_quiesce(&ep, true));
+	assert(h.draining && !attempt && !wait && !sets && !logs);
+	release();
+	assert(shiba_wlan_client_released());
+	assert(!shiba_runtime_restore(&h));
+	assert(!memcmp(cfg, initial, sizeof(cfg)));
+}
+
+static void test_attach_failure(void)
+{
+#define CHECK_ATTACH(fault)                                           \
+	do {                                                          \
+		start();                                              \
+		shiba_client_released = false;                        \
+		fault;                                                \
+		assert(!shiba_wlan_client_attached(&ep));             \
+		assert(!h.attached && !shiba_wlan_client_released()); \
+	} while (0)
+	CHECK_ATTACH(connected = false);
+	CHECK_ATTACH(ep.is_busmaster = true);
+	CHECK_ATTACH(ep.msi_enabled = false);
+	CHECK_ATTACH(ep.enabled = false);
+	CHECK_ATTACH(h.msi.event = true);
+	CHECK_ATTACH(h.master_attempted = true);
+	CHECK_ATTACH(mapping = 0);
+	CHECK_ATTACH(h.msi.armed = false);
+	CHECK_ATTACH(writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_MASK));
+	CHECK_ATTACH(writew(SHIBA_EP_RUNNING, cfg + PCI_COMMAND));
+	CHECK_ATTACH(writew(SHIBA_EP_OFF, cfg + SHIBA_EP_CTL));
+	CHECK_ATTACH(writew(PCI_COMMAND_MEMORY, dbi + PCI_COMMAND));
+	CHECK_ATTACH(writel(0, cfg + SHIBA_EP_LO));
+	CHECK_ATTACH(h.fault = true);
+#undef CHECK_ATTACH
+}
+
+static void test_release_failure(void)
+{
+	start();
+	shiba_client_released = false;
+	assert(shiba_wlan_client_attached(&ep));
+	assert(shiba_wlan_client_quiesce(&ep, true));
+	gate_error = true;
+	release();
+	assert(h.fault && !shiba_wlan_client_released());
+
+	/* Isolate the release checks by changing one field after each
+	 * successful teardown and running the verification again.
+	 */
+#define CHECK_RELEASE(fault)                                  \
+	do {                                                  \
+		start();                                      \
+		assert(shiba_wlan_client_attached(&ep));      \
+		assert(shiba_wlan_client_quiesce(&ep, true)); \
+		release();                                    \
+		assert(shiba_wlan_client_released());         \
+		shiba_client_released = false;                \
+		fault;                                        \
+		shiba_client_check_release(&h, &ep);          \
+		assert(!shiba_wlan_client_released());        \
+	} while (0)
+	CHECK_RELEASE(connected = false);
+	CHECK_RELEASE(ep.is_busmaster = true);
+	CHECK_RELEASE(ep.msi_enabled = true);
+	CHECK_RELEASE(ep.enabled = true);
+	CHECK_RELEASE(port.enabled = true);
+	CHECK_RELEASE(port.is_busmaster = true);
+	CHECK_RELEASE(port.msi_enabled = true);
+	CHECK_RELEASE(h.msi.event = true);
+	CHECK_RELEASE(h.master_attempted = true);
+	CHECK_RELEASE(mapping = 2);
+	CHECK_RELEASE(h.msi.armed = true);
+	CHECK_RELEASE(h.msi.pci.pp.msi_irq_in_use[0] = 1);
+	CHECK_RELEASE(writel(0, dbi + PCIE_MSI_INTR0_MASK));
+	CHECK_RELEASE(writew(SHIBA_EP_RUNNING, cfg + PCI_COMMAND));
+	CHECK_RELEASE(writew(SHIBA_EP_ON, cfg + SHIBA_EP_CTL));
+	CHECK_RELEASE(writew(SHIBA_PORT_ON, dbi + PCI_COMMAND));
+	CHECK_RELEASE(writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_STATUS));
+	CHECK_RELEASE(writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_ENABLE));
+	CHECK_RELEASE(h.fault = true);
+	CHECK_RELEASE(h.draining = false);
+#undef CHECK_RELEASE
+}
+
+#else
+static void master(void)
+{
+	accept(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	ep.is_busmaster = true;
+	assert(h.master_attempted && readl(cfg + PCI_COMMAND) == 0x00100406);
+}
+
+static void test_master(void)
+{
+	start();
+	reject(true, SHIBA_EP_LO, 4, 0);
+	ep.dev.coherent_dma_mask = DMA_BIT_MASK(32);
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	ep.dev.coherent_dma_mask = dma;
+	h.msi.pci.pp.msi_irq_in_use[0] = 0;
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	h.msi.pci.pp.msi_irq_in_use[0] = 1;
+	writel(1, cfg + SHIBA_EP_HI);
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	writel(0, cfg + SHIBA_EP_HI);
+	master();
+	reject(false, PCI_COMMAND, 2, PCI_COMMAND_MEMORY);
+	reject(true, SHIBA_EP_CTL, 2, SHIBA_EP_OFF);
+	assert(shiba_runtime_restore(&h) == -EIO);
+	accept(true, 0x80, 4, 0x18006000);
+	accept(true, 0x80, 4, 0x18007000);
+	accept(true, 0x80, 4, 0x18080000);
+	accept(true, 0x74, 4, 0x18001000);
+	accept(true, 0x78, 4, 0x1851e000);
+	accept(true, 0x84, 4, 0x400000);
+	accept(true, 0x8c, 4, 0x18000000);
+	accept(true, 0x88, 4, SHIBA_SPROM_RESET | 0x300);
+	accept(true, 0x94, 4, SHIBA_EP_CTO);
+	assert(shiba_wlan_client_quiesce(&ep, true));
+	release();
+	assert(!shiba_runtime_restore(&h));
+	assert(!memcmp(cfg, initial, sizeof(cfg)));
+
+	/* A dropped BME write still obliges the caller to drain. */
+	start();
+	dropped = cfg + PCI_COMMAND;
+	assert(shiba_runtime_write(&h, true, PCI_COMMAND, 2, SHIBA_EP_RUNNING));
+	assert(h.fault && h.master_attempted);
+	assert(readw(cfg + PCI_COMMAND) == SHIBA_EP_INTX);
+	dropped = NULL;
+	assert(shiba_wlan_client_quiesce(&ep, true));
+	assert(wait == 1 && barriers == 1);
+	release();
+	assert(shiba_runtime_restore(&h) == -EIO);
+	assert(!memcmp(cfg, initial, sizeof(cfg)));
+}
+
+static void start_master(void)
+{
+	start();
+	master();
+}
+
+static void check_pinned(bool idle)
+{
+	assert(!shiba_wlan_client_quiesce(&ep, idle));
+	assert(h.quarantined && logs == 1 && h.draining);
+	assert(root.ops == &shiba_root_ops && child.ops == &shiba_root_ops);
+	assert(!shiba_wlan_client_quiesce(&ep, true) && logs == 1);
+	assert(h.client == &ep);
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	reject(true, 0x80, 4, 0x18004000);
+	/* Parent IRQ dispatch can still be stopped. No PCI/DMA cleanup. */
+	shiba_wlan_client_block_irq(&ep);
+	assert(irq_synced);
+	shiba_wlan_client_end(&ep);
+	assert(port.enabled && h.client == &ep);
+}
+
+static void test_quiesce(void)
+{
+	unsigned int i;
+
+	start();
+	assert(shiba_wlan_client_quiesce(&ep, true));
+	assert(h.draining && !attempt && !wait && !sets && !logs);
+	reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+	release();
+
+	for (i = 0; i < 2; i++) {
+		start_master();
+		fails = i;
+		assert(shiba_wlan_client_quiesce(&ep, true));
+		assert(h.draining && !h.quarantined && attempt == i + 1 &&
+		       reads == i + 4);
+		assert(wait == 1 && barriers == 1 && !sets && !logs);
+		assert(readw(cfg + PCI_COMMAND) == SHIBA_EP_INTX);
+		assert(readw(dbi + PCI_COMMAND) == PCI_COMMAND_MEMORY);
+		reject(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
+		reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
+		release();
+		assert(!shiba_runtime_restore(&h));
+		assert(!memcmp(cfg, initial, sizeof(cfg)));
+	}
+	start_master();
+	dropped = cfg + PCI_COMMAND;
+	check_pinned(true);
+	assert(attempt == 2 && !wait && sets == 1 && transitions == 1 &&
+	       reported == 0);
+	start_master();
+	connected = false;
+	check_pinned(true);
+	assert(attempt == 2 && !wait && transitions == 1);
+	start_master();
+	pending = true;
+	check_pinned(true);
+	assert(wait == 1 && !barriers && transitions == 1);
+	start_master();
+	status_err = true;
+	check_pinned(true);
+	assert(wait == 1 && !barriers && transitions == 1);
+	start_master();
+	status_pending = true;
+	check_pinned(true);
+	assert(wait == 1 && !barriers && transitions == 1);
+	start_master();
+	pending = stuck_gpio = true;
+	check_pinned(true);
+	assert(sets == 2 && !checks && !holds && !transitions &&
+	       reported == -EIO);
+	start_master();
+	pending = low_error = true;
+	check_pinned(true);
+	assert(sets == 1 && checks == 2 && holds == 1 && !transitions &&
+	       reported == -EIO);
+	start_master();
+	pending = stop_error = true;
+	check_pinned(true);
+	assert(transitions == 1 && reported == -ETIMEDOUT);
+	start_master();
+	dropped = dbi + PCI_COMMAND;
+	check_pinned(true);
+	assert(barriers && !sets && reported == -ENODATA);
+	start_master();
+	check_pinned(false);
+	assert(barriers && !sets && reported == -ENODATA);
+	start_master();
+	pending = true;
+	check_pinned(false);
+	assert(!barriers && !sets && reported == -ENODATA);
+}
+#endif
+
+int main(void)
+{
+	test_guards();
+#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
+	test_preflight();
+	test_attach_failure();
+	test_release_failure();
+	puts("PASS client preflight, all 65536 BME write rejections, attach and release faults");
+#else
+	test_master();
+	test_quiesce();
+	puts("PASS client runtime, MSI order, config ownership, DMA drain and fault containment");
+#endif
+	return 0;
+}

@@ -19,6 +19,10 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   direct cable and USB-Cereal. The host must restore its RNDIS address.
 - Stage 2 runs systemd with the inherited display, Shoreline backlight,
   USB networking and watchdog handoff.
+- The [Wi-Fi client kernel](docs/wlan-driver.md#starting-a-station) joins
+  a US network on the installed system after USB boot. It needs private
+  firmware and a [workstation profile](docs/wlan-profile.md). The station
+  uses on-link IPv4. USB remains the management connection.
 - On the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed
@@ -201,7 +205,10 @@ DHD separately from the boot profiles. The [host tool](docs/wlan-firmware.md)
 prepares firmware and calibration privately. You can [save a test
 network](docs/wlan-profile.md) on the workstation for later boots.
 The [retained host](docs/wlan-host.md) kept the endpoint online for 33
-chip ID reads. Interrupt delivery, DMA and Wi-Fi networking remain untested.
+chip ID reads. The client profile then delivered MSI interrupts and
+transferred data in both directions over Wi-Fi. See the
+[station results](docs/wlan-driver.md#station-results-on-the-pixel-8)
+for reconnect and shutdown coverage.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

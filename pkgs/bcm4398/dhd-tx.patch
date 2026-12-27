@@ -1,0 +1,163 @@
+diff --git a/dhd_pcie.c b/dhd_pcie.c
+--- a/dhd_pcie.c
++++ b/dhd_pcie.c
+@@ -6597,16 +6597,12 @@
+ } /* dhdpcie_bus_membytes */
+ 
+ extern bool agg_h2d_db_enab;
+-/**
+- * Transfers one transmit (ethernet) packet that was queued in the (flow controlled) flow ring queue
+- * to the (non flow controlled) flow ring.
+- */
+-int
+-BCMFASTPATH(dhd_bus_schedule_queue)(struct dhd_bus  *bus, uint16 flow_id, bool txs,
+-	uint32 bound, bool *is_qempty)
+-/** function name could be more descriptive, eg use 'tx' and 'flow ring' in name */
+-{
+-	flow_ring_node_t *flow_ring_node;
++
++/* Caller holds the flow ring lock through dequeue and submission. */
++static int
++BCMFASTPATH(dhd_bus_drain_queue_locked)(struct dhd_bus *bus, flow_ring_node_t *flow_ring_node,
++	uint16 flow_id, uint32 bound, bool *is_qempty)
++{
+ 	int ret = BCME_OK;
+ #ifdef DHD_LOSSLESS_ROAMING
+ 	dhd_pub_t *dhdp = bus->dhd;
+@@ -6617,17 +6613,6 @@
+ #endif /* CUSTOMER_HW6 && DHD_LOSSLESS_ROAMING */
+ 	uint32 cnt = 0;
+ 
+-	DHD_TRACE(("%s: flow_id is %d\n", __FUNCTION__, flow_id));
+-
+-	/* ASSERT on flow_id */
+-	if (flow_id >= bus->max_submission_rings) {
+-		DHD_ERROR(("%s: flow_id is invalid %d, max %d\n", __FUNCTION__,
+-			flow_id, bus->max_submission_rings));
+-		return 0;
+-	}
+-
+-	flow_ring_node = DHD_FLOW_RING(bus->dhd, flow_id);
+-
+ 	if (flow_ring_node->prot_info == NULL) {
+ 	    DHD_ERROR((" %s : invalid flow_ring_node \n", __FUNCTION__));
+ 	    return BCME_NOTREADY;
+@@ -6643,22 +6628,20 @@
+ #endif /* DHD_LOSSLESS_ROAMING */
+ 
+ 	{
++#ifdef DHD_MEM_STATS
+ 		unsigned long flags;
++#endif
+ 		void *txp = NULL;
+ 		flow_queue_t *queue;
+ 		uint8 ifidx = 0;
+ 
+ 		queue = &flow_ring_node->queue; /* queue associated with flow ring */
+ 
+-		DHD_FLOWRING_LOCK(flow_ring_node->lock, flags);
+-
+ 		if (flow_ring_node->status != FLOW_RING_STATUS_OPEN) {
+-			DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+ 			return BCME_NOTREADY;
+ 		}
+ 
+ 		if (queue->len == 0) {
+-			DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+ 			return BCME_NOTREADY;
+ 		}
+ 
+@@ -6719,8 +6702,6 @@
+ 				/* reinsert at head */
+ 				dhd_flow_queue_reinsert(bus->dhd, queue, txp);
+ 
+-				DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+-
+ 				if (is_qempty) {
+ 					*is_qempty = FALSE;
+ 				}
+@@ -6756,15 +6737,38 @@
+ 			}
+ 		}
+ 
+-		DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+-
+ 		if (is_qempty) {
+ 			*is_qempty = queue->len > 0 ? FALSE : TRUE;
+ 		}
+ 	}
+ 
+ 	return ret;
+-} /* dhd_bus_schedule_queue */
++}
++
++int
++BCMFASTPATH(dhd_bus_schedule_queue)(struct dhd_bus *bus, uint16 flow_id, bool txs,
++	uint32 bound, bool *is_qempty)
++{
++	flow_ring_node_t *flow_ring_node;
++	unsigned long flags;
++	int ret;
++
++	DHD_TRACE(("%s: flow_id is %d\n", __FUNCTION__, flow_id));
++
++	/* ASSERT on flow_id */
++	if (flow_id >= bus->max_submission_rings) {
++		DHD_ERROR(("%s: flow_id is invalid %d, max %d\n", __FUNCTION__,
++			flow_id, bus->max_submission_rings));
++		return 0;
++	}
++
++	flow_ring_node = DHD_FLOW_RING(bus->dhd, flow_id);
++
++	DHD_FLOWRING_LOCK(flow_ring_node->lock, flags);
++	ret = dhd_bus_drain_queue_locked(bus, flow_ring_node, flow_id, bound, is_qempty);
++	DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
++	return ret;
++}
+ 
+ /** Sends an (ethernet) data frame (in 'txp') to the dongle. Callee disposes of txp. */
+ int
+@@ -6875,9 +6879,8 @@
+ 		txp_pend = txp;
+ #endif /* defined(BCM_ROUTER_DHD) && defined(HNDCTF */
+ 
+-	DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+-
+-	if (flow_ring_node->status) {
++	if (flow_ring_node->status != FLOW_RING_STATUS_OPEN) {
++		DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+ 		DHD_INFO(("%s: Enq pkt flowid %d, status %d active %d\n",
+ 		    __FUNCTION__, flowid, flow_ring_node->status,
+ 		    flow_ring_node->active));
+@@ -6887,12 +6890,15 @@
+ 		}
+ 		return BCME_OK;
+ 	}
+-	ret = dhd_bus_schedule_queue(bus, flowid, FALSE, 0, NULL); /* from queue to flowring */
++	/* Keep the flow locked from enqueue through drain. Otherwise the
++	 * completion worker can post the frame first, leaving an empty
++	 * queue and a false BCME_NOTREADY drop in __dhd_sendpkt().
++	 */
++	if (flowid < bus->max_submission_rings)
++		ret = dhd_bus_drain_queue_locked(bus, flow_ring_node, flowid, 0, NULL);
+ 
+ 	/* If we have anything pending, try to push into q */
+ 	if (txp_pend) {
+-		DHD_FLOWRING_LOCK(flow_ring_node->lock, flags);
+-
+ #if (defined(BCM_ROUTER_DHD) && defined(HNDCTF))
+ 		FOREACH_CHAINED_PKT(txp_pend, ntxp) {
+ 			/* Tag the packet with flowid and set packet priority */
+@@ -6914,9 +6920,8 @@
+ 			goto toss;
+ 		}
+ #endif /* defined(BCM_ROUTER_DHD) && defined(HNDCTF) */
+-
+-		DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+-	}
++	}
++	DHD_FLOWRING_UNLOCK(flow_ring_node->lock, flags);
+ 
+ 	return ret;
+ 

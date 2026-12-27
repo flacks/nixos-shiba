@@ -1,0 +1,506 @@
+diff --git a/dhd_pcie.c b/dhd_pcie.c
+--- a/dhd_pcie.c
++++ b/dhd_pcie.c
+@@ -2804,13 +2804,7 @@
+ 	/* For inbuilt drivers pcie clk req will be done by RC,
+ 	 * so do not do clkreq from dhd
+ 	 */
+-#if defined(__linux__)
+-	if (dhd_download_fw_on_driverload)
+-#endif /* __linux__ */
+-	{
+-		/* Enable CLKREQ# */
+-		dhdpcie_clkreq(bus->osh, 1, 1);
+-	}
++	/* The Shiba host owns CLKREQ# for the entire link lifetime. */
+ 
+ 	/* Calculate htclkratio only for QT, for FPGA it is fixed at 30 */
+ #ifdef BCMQT_HW
+@@ -3566,9 +3560,14 @@
+ #if defined(DEBUGGER) || defined (DHD_DSCOPE)
+ 			debugger_close();
+ #endif /* DEBUGGER || DHD_DSCOPE */
+-			dhdpcie_advertise_bus_cleanup(bus->dhd);
+-			dongle_isolation = bus->dhd->dongle_isolation;
+-			bus->dhd->is_pcie_watchdog_reset = FALSE;
++			if (!bus->irq_registered)
++				dhdpcie_advertise_bus_cleanup(bus->dhd);
++			/* No FLR, ASPM changes or watchdog fallback on this
++			 * single-use client. Host teardown owns PERST#.
++			 */
++			bus->dhd->dongle_isolation = TRUE;
++			dongle_isolation = TRUE;
++
+ 			dhdpcie_bus_remove_prep(bus);
+ 
+ 			if (bus->intr) {
+@@ -3733,16 +3732,7 @@
+ 		dhdpcie_clear_cc_pwr_req(bus);
+ #endif /* OEM_ANDROID */
+ 
+-		/* For inbuilt drivers pcie clk req will be done by RC,
+-		 * so do not do clkreq from dhd
+-		 */
+-#if defined(__linux__)
+-		if (dhd_download_fw_on_driverload)
+-#endif /* __linux__ */
+-		{
+-			/* Disable CLKREQ# */
+-			dhdpcie_clkreq(bus->osh, 1, 0);
+-		}
++		/* Shiba releases CLKREQ# after closing both PCI decoders. */
+ 	}
+ fail:
+ 	/* Resources should be freed */
+@@ -8733,252 +8723,8 @@
+ int
+ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
+ {
+-	dhd_bus_t *bus = dhdp->bus;
+-	int bcmerror = 0;
+-	unsigned long flags;
+-
+-	if (flag == TRUE) { /* Turn off WLAN */
+-		/* Removing Power */
+-		DHD_PRINT(("%s: == Power OFF ==\n", __FUNCTION__));
+-		if (bus->enumeration_fail) {
+-			DHD_ERROR(("%s: Enumeration failed. Skip devreset\n",
+-				__FUNCTION__));
+-			goto done;
+-		}
+-
+-		/* wait for other contexts to finish -- if required a call
+-		* to OSL_DELAY for 1s can be added to give other contexts
+-		* a chance to finish
+-		*/
+-		dhdpcie_advertise_bus_cleanup(bus->dhd);
+-
+-#ifdef OEM_ANDROID
+-		dhdpcie_dongle_reset(bus);
+-#endif /* OEM_ANDROID */
+-
+-		if (bus->dhd->busstate != DHD_BUS_DOWN) {
+-#ifdef DHD_PCIE_NATIVE_RUNTIMEPM
+-			atomic_set(&bus->dhd->block_bus, TRUE);
+-			dhd_flush_rx_tx_wq(bus->dhd);
+-#endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
+-
+-#ifdef BCMPCIE_OOB_HOST_WAKE
+-			/* Clean up any pending host wake IRQ */
+-			dhd_bus_oob_intr_set(bus->dhd, FALSE);
+-			dhd_bus_oob_intr_unregister(bus->dhd);
+-#endif /* BCMPCIE_OOB_HOST_WAKE */
+-			dhd_os_wd_timer(dhdp, 0);
+-			dhd_bus_stop(bus, TRUE);
+-			if (bus->intr) {
+-				dhdpcie_bus_intr_disable(bus);
+-				dhdpcie_free_irq(bus);
+-			}
+-			dhd_deinit_bus_lp_state_lock(bus);
+-			dhd_deinit_bar1_switch_lock(bus);
+-			dhd_deinit_bar2_switch_lock(bus);
+-			dhd_deinit_backplane_access_lock(bus);
+-			dhd_deinit_pwr_req_lock(bus);
+-#ifdef PCIE_INB_DW
+-			dhd_deinit_dongle_ds_lock(bus);
+-#endif /* PCIE_INB_DW */
+-			dhd_bus_release_dongle(bus);
+-			dhdpcie_bus_free_resource(bus);
+-			bcmerror = dhdpcie_bus_disable_device(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: dhdpcie_bus_disable_device: %d\n",
+-					__FUNCTION__, bcmerror));
+-#ifdef DHD_PCIE_NATIVE_RUNTIMEPM
+-				atomic_set(&bus->dhd->block_bus, FALSE);
+-#endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
+-			}
+-			/* Clean up protocol data after Bus Master Enable bit clear
+-			 * so that host can safely unmap DMA and remove the allocated buffers
+-			 * from the PKTID MAP. Some Applicantion Processors supported
+-			 * System MMU triggers Kernel panic when they detect to attempt to
+-			 * DMA-unmapped memory access from the devices which use the
+-			 * System MMU. Therefore, Kernel panic can be happened since it is
+-			 * possible that dongle can access to DMA-unmapped memory after
+-			 * calling the dhd_prot_reset().
+-			 * For this reason, the dhd_prot_reset() and dhd_clear() functions
+-			 * should be located after the dhdpcie_bus_disable_device().
+-			 */
+-			dhd_prot_reset(dhdp);
+-			/* Reset dhd_pub_t instance to initial status
+-			 * for built-in type driver
+-			 */
+-			dhd_clear(dhdp);
+-
+-			bcmerror = dhdpcie_bus_stop_host_dev(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: dhdpcie_bus_stop host_dev failed: %d\n",
+-					__FUNCTION__, bcmerror));
+-#ifdef DHD_PCIE_NATIVE_RUNTIMEPM
+-				atomic_set(&bus->dhd->block_bus, FALSE);
+-#endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
+-				goto done;
+-			}
+-
+-			DHD_GENERAL_LOCK(bus->dhd, flags);
+-			DHD_PRINT(("%s: making DHD_BUS_DOWN\n", __FUNCTION__));
+-			bus->dhd->busstate = DHD_BUS_DOWN;
+-			DHD_GENERAL_UNLOCK(bus->dhd, flags);
+-#ifdef DHD_PCIE_NATIVE_RUNTIMEPM
+-			atomic_set(&bus->dhd->block_bus, FALSE);
+-#endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
+-		} else {
+-			if (bus->intr) {
+-				dhdpcie_free_irq(bus);
+-			}
+-#ifdef BCMPCIE_OOB_HOST_WAKE
+-			/* Clean up any pending host wake IRQ */
+-			dhd_bus_oob_intr_set(bus->dhd, FALSE);
+-			dhd_bus_oob_intr_unregister(bus->dhd);
+-#endif /* BCMPCIE_OOB_HOST_WAKE */
+-			dhd_dpc_kill(bus->dhd);
+-			if (!bus->no_bus_init) {
+-				dhd_bus_release_dongle(bus);
+-				dhdpcie_bus_free_resource(bus);
+-				bcmerror = dhdpcie_bus_disable_device(bus);
+-				if (bcmerror) {
+-					DHD_ERROR(("%s: dhdpcie_bus_disable_device: %d\n",
+-						__FUNCTION__, bcmerror));
+-				}
+-
+-				/* Clean up protocol data after Bus Master Enable bit clear
+-				 * so that host can safely unmap DMA and remove the allocated
+-				 * buffers from the PKTID MAP. Some Applicantion Processors
+-				 * supported System MMU triggers Kernel panic when they detect
+-				 * to attempt to DMA-unmapped memory access from the devices
+-				 * which use the System MMU.
+-				 * Therefore, Kernel panic can be happened since it is possible
+-				 * that dongle can access to DMA-unmapped memory after calling
+-				 * the dhd_prot_reset().
+-				 * For this reason, the dhd_prot_reset() and dhd_clear() functions
+-				 * should be located after the dhdpcie_bus_disable_device().
+-				 */
+-				dhd_prot_reset(dhdp);
+-				/* Reset dhd_pub_t instance to initial status
+-				 * for built-in type driver
+-				 */
+-				dhd_clear(dhdp);
+-			} else {
+-				bus->no_bus_init = FALSE;
+-			}
+-
+-			bcmerror = dhdpcie_bus_stop_host_dev(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: dhdpcie_bus_stop_host_dev failed: %d\n",
+-					__FUNCTION__, bcmerror));
+-				goto done;
+-			}
+-		}
+-
+-		bus->dhd->dongle_reset = TRUE;
+-		DHD_PRINT(("%s:  WLAN OFF Done\n", __FUNCTION__));
+-
+-	} else { /* Turn on WLAN */
+-		if (bus->dhd->busstate == DHD_BUS_DOWN) {
+-			/* Powering On */
+-			DHD_PRINT(("%s: == Power ON ==\n", __FUNCTION__));
+-			bus->enumeration_fail = FALSE;
+-			bcmerror = dhdpcie_bus_start_host_dev(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: host pcie clock enable failed: %d\n",
+-					__FUNCTION__, bcmerror));
+-				bus->enumeration_fail = TRUE;
+-				bcmerror = BCME_NOTREADY;
+-				goto done;
+-			}
+-#if defined(DHD_CONTROL_PCIE_ASPM_WIFI_TURNON)
+-			dhd_bus_aspm_enable_rc_ep(bus, FALSE);
+-#endif /* DHD_CONTROL_PCIE_ASPM_WIFI_TURNON */
+-			bus->is_linkdown = 0;
+-			bus->cto_triggered = 0;
+-#ifdef SUPPORT_LINKDOWN_RECOVERY
+-			bus->read_shm_fail = FALSE;
+-#endif /* SUPPORT_LINKDOWN_RECOVERY */
+-			bcmerror = dhdpcie_bus_enable_device(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: host configuration restore failed: %d\n",
+-					__FUNCTION__, bcmerror));
+-				bcmerror = BCME_NOTREADY;
+-				goto done;
+-			}
+-
+-			bcmerror = dhdpcie_bus_alloc_resource(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: dhdpcie_bus_resource_alloc failed: %d\n",
+-					__FUNCTION__, bcmerror));
+-				bcmerror = BCME_NOTREADY;
+-				goto done;
+-			}
+-
+-#if defined(DHD_HP2P) && defined(OEM_ANDROID)
+-			bus->dhd->hp2p_enable = TRUE;
+-#endif
+-
+-#ifdef OEM_ANDROID
+-			/* For android platforms reset (FLR) dongle during Wifi ON
+-			 * this should be done before dongle attach
+-			 */
+-			dhdpcie_dongle_reset(bus);
+-#endif /* OEM_ANDROID */
+-
+-			bcmerror = dhdpcie_bus_dongle_attach(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: dhdpcie_bus_dongle_attach failed: %d\n",
+-					__FUNCTION__, bcmerror));
+-				bcmerror = BCME_NOTREADY;
+-				goto done;
+-			}
+-
+-			bcmerror = dhd_bus_request_irq(bus);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: dhd_bus_request_irq failed: %d\n",
+-					__FUNCTION__, bcmerror));
+-				bcmerror = BCME_NOTREADY;
+-				goto done;
+-			}
+-
+-			bus->dhd->dongle_reset = FALSE;
+-			bus->fw_boot_intr = FALSE;
+-			bus->init_done = FALSE;
+-			bcmerror = dhd_bus_start(dhdp);
+-			if (bcmerror) {
+-				DHD_ERROR(("%s: dhd_bus_start: %d\n",
+-					__FUNCTION__, bcmerror));
+-				/* NORESOURCE means oob irq init failed
+-				 * NOMEM means host memory alloc failed
+-				 * in these cases retain the error code
+-				 * so that caller can take decision based
+-				 * on it to not collect debug_dump
+-				 * Because in such a case prot_init etc would
+-				 * not have happened and iovars/ioctls to FW
+-				 * should be avoided.
+-				 */
+-				if ((bcmerror != BCME_NORESOURCE) &&
+-					(bcmerror != BCME_NOMEM)) {
+-					bcmerror = BCME_NOTUP;
+-				}
+-				goto done;
+-			}
+-
+-			/* Renabling watchdog which is disabled in dhdpcie_advertise_bus_cleanup */
+-			if (bus->dhd->dhd_watchdog_ms_backup) {
+-				DHD_ERROR(("%s: Enabling wdtick after dhd init\n",
+-					__FUNCTION__));
+-				dhd_os_wd_timer(bus->dhd, bus->dhd->dhd_watchdog_ms_backup);
+-			}
+-			DHD_PRINT(("%s: WLAN Power On Done\n", __FUNCTION__));
+-		} else {
+-			DHD_ERROR(("%s: what should we do here\n", __FUNCTION__));
+-			bcmerror = BCME_NOTUP;
+-			goto done;
+-		}
+-	}
+-
+-done:
+-	return bcmerror;
++	/* A secondary power cycle bypasses the host-owned drain path. */
++	return BCME_UNSUPPORTED;
+ }
+ #else
+ int
+diff --git a/dhd_pcie_linux.c b/dhd_pcie_linux.c
+--- a/dhd_pcie_linux.c
++++ b/dhd_pcie_linux.c
+@@ -69,6 +69,7 @@
+ 
+ #include <linux/pci.h>
+ #include <linux/irq.h>
++#include <linux/shiba-wlan-client.h>
+ #ifdef USE_SMMU_ARCH_MSM
+ #include <asm/dma-iommu.h>
+ #include <linux/iommu.h>
+@@ -1686,30 +1687,7 @@
+ void
+ dhdpcie_bus_unregister(void)
+ {
+-	unsigned long flags;
+-	dhd_pub_t *dhdp = NULL;
+-	if (!g_dhd_bus) {
+-		DHD_ERROR(("%s: Bus is NULL\n", __FUNCTION__));
+-		return;
+-	}
+-	dhdp = g_dhd_bus->dhd;
+-	DHD_GENERAL_LOCK(dhdp, flags);
+-	/* Check if bus is in suspend due to wifi off with accel boot */
+-	if (dhdp->up == FALSE && dhdp->busstate == DHD_BUS_SUSPEND) {
+-		DHD_GENERAL_UNLOCK(dhdp, flags);
+-		DHD_PRINT(("%s Bus is in suspend state, dongle isolation %d\n",
+-			__FUNCTION__, dhdp->dongle_isolation));
+-#ifndef OEM_ANDROID
+-		if (dhdp->dongle_isolation == FALSE)
+-#endif /* OEM_ANDROID */
+-		{
+-			dhd_bus_resume(dhdp, 1);
+-			/* Do force devreset here, as F0 FLR is must before pulling WL_REG_ON low */
+-			dhd_bus_devreset(dhdp, TRUE);
+-		}
+-	} else {
+-		DHD_GENERAL_UNLOCK(dhdp, flags);
+-	}
++	/* PCI .remove is the sole owner of device teardown. */
+ 	pci_unregister_driver(&dhdpcie_driver);
+ }
+ 
+@@ -1753,7 +1731,10 @@
+ 		return -ENODEV;
+ 	}
+ 
++	if (shiba_wlan_client_begin(pdev))
++		return -ENODEV;
+ 	if (dhdpcie_init (pdev)) {
++		shiba_wlan_client_end(pdev);
+ 		DHD_ERROR(("%s: PCIe Enumeration failed\n", __FUNCTION__));
+ 		return -ENODEV;
+ 	}
+@@ -1795,6 +1776,31 @@
+ 	return 0;
+ }
+ 
++/* Freeze new work, let outstanding bus users finish, and stop the
++ * IRQ and deferred work before changing config. A busy device cannot
++ * safely be reset underneath its users. Keep all allocations pinned on
++ * failure, except for the child IRQ and its PCI-owned vector.
++ */
++static bool
++dhdpcie_quiesce(struct pci_dev *pdev, dhd_bus_t *bus)
++{
++	bool idle = TRUE;
++
++	if (bus && bus->dhd && bus->irq_registered) {
++		dhd_bus_stop_queue(bus);
++		DHD_STOP_RPM_TIMER(bus->dhd);
++		dhdpcie_busbusy_wait(bus->dhd);
++		dhdpcie_disable_irq(bus);
++		dhd_dpc_kill(bus->dhd);
++		idle = !READ_ONCE(bus->dhd->dhd_bus_busy_state);
++	}
++	if (shiba_wlan_client_quiesce(pdev, idle))
++		return TRUE;
++	if (bus && bus->irq_registered)
++		dhdpcie_free_irq(bus);
++	return FALSE;
++}
++
+ void __devexit
+ dhdpcie_pci_stop(struct pci_dev *pdev)
+ {
+@@ -1807,6 +1813,8 @@
+ 	bus = pch->bus;
+ 	osh = pch->osh;
+ 
++	if (!dhdpcie_quiesce(pdev, bus))
++		return;
+ #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
+ 	pm_runtime_get_noresume(&pdev->dev);
+ 	pm_runtime_get_noresume(&pdev->dev);
+@@ -1818,7 +1826,6 @@
+ #endif /* SUPPORT_LINKDOWN_RECOVERY */
+ 
+ 		bus->rc_dev = NULL;
+-
+ 		dhdpcie_bus_release(bus);
+ 	}
+ 
+@@ -1870,29 +1877,18 @@
+ {
+ 	DHD_PRINT(("%s Enter\n", __FUNCTION__));
+ 	dhdpcie_pci_stop(pdev);
++	shiba_wlan_client_end(pdev);
+ 	return;
+ }
+ 
+ void __devexit
+ dhdpcie_pci_shutdown(struct pci_dev *pdev)
+ {
+-	dhdpcie_info_t *pch = NULL;
+-	dhd_bus_t *bus = NULL;
+-
+-	pch = pci_get_drvdata(pdev);
+-	bus = pch->bus;
+-	DHD_PRINT(("%s Enter\n", __FUNCTION__));
+-
+-	/* Stop all interface network queue */
+-	dhd_bus_stop_queue(bus);
+-	/* Disable IRQ */
+-	dhdpcie_disable_irq(bus);
+-	/* Kill dpc */
+-	dhd_dpc_kill(bus->dhd);
+-	/* Stop RPM timer */
+-	DHD_STOP_RPM_TIMER(bus->dhd);
+-	dhdpcie_busbusy_wait(bus->dhd);
+-	return;
++	dhdpcie_info_t *pch = pci_get_drvdata(pdev);
++
++	/* Usually the reboot notifier has already unregistered us. */
++	if (pch)
++		dhdpcie_quiesce(pdev, pch->bus);
+ }
+ 
+ /* Enable Linux Msi */
+@@ -1912,6 +1908,7 @@
+ void
+ dhdpcie_disable_msi(struct pci_dev *pdev)
+ {
++	shiba_wlan_client_block_irq(pdev);
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0))
+ 	pci_free_irq_vectors(pdev);
+ #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 0, 0))
+@@ -2033,6 +2030,17 @@
+ 		if (pci_enable_device(pdev)) {
+ 			DHD_CONS_ONLY(("%s: Cannot enable PCI device\n", __FUNCTION__));
+ 			break;
++		}
++		/* Linux can continue even on a failed upstream enable. */
++		{
++			u16 cmd;
++
++			if (!pci_is_enabled(pdev->bus->self) ||
++			    pci_read_config_word(pdev->bus->self, PCI_COMMAND, &cmd) ||
++			    cmd != (PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY) ||
++			    pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
++			    cmd != PCI_COMMAND_MEMORY)
++				goto err;
+ 		}
+ 		bar0_addr = pci_resource_start(pdev, 0);	/* BAR0 mapped address */
+ 		bar1_addr = pci_resource_start(pdev, 2);	/* BAR1 mapped address */
+@@ -2422,8 +2430,20 @@
+ 			break;
+ 		}
+ 
+-		/* Enable DMA only after the DMA mask and MSI are established. */
++		/* pci_set_master() is void, even on a failed config write.
++		 * Never start firmware on software bookkeeping alone.
++		 */
+ 		pci_set_master(pdev);
++		{
++			u16 cmd;
++
++			if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
++			    cmd != (PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY |
++				    PCI_COMMAND_INTX_DISABLE)) {
++				DHD_ERROR(("%s: bus master readback failed\n", __FUNCTION__));
++				break;
++			}
++		}
+ 
+ 		/* set private data for pci_dev */
+ 		pci_set_drvdata(pdev, dhdpcie_info);
+@@ -2475,7 +2495,8 @@
+ 
+ 	} while (0);
+ 	/* reverse the initialization in order in case of error */
+-
++	if (!dhdpcie_quiesce(pdev, bus))
++		return -EIO;
+ 	if (bus)
+ 		dhdpcie_bus_release(bus);
+ 

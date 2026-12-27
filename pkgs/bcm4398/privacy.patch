@@ -1,0 +1,202 @@
+--- a/Kbuild
++++ b/Kbuild
+@@ -1053,4 +1053,6 @@
+ endif
+ # The vendor tree does not declare all its non-static helper functions.
+ ccflags-remove-y += -Wmissing-prototypes -Wmissing-declarations
+-ccflags-y += $(DHDCFLAGS)
++# Android supplicant log strings contain peer and network identifiers.
++DHDCFLAGS := $(filter-out -DWL_SUPP_EVENT,$(DHDCFLAGS))
++ccflags-y += $(DHDCFLAGS) -include $(BCMDHD_ROOT)/shiba-privacy.h
+--- /dev/null
++++ b/shiba-privacy.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Vendor messages can include keys, identifiers and packet contents. */
++#ifndef SHIBA_DHD_PRIVACY_H
++#define SHIBA_DHD_PRIVACY_H
++#include <linux/printk.h>
++
++/* Only DHD translation units include this. Retain format checks. */
++#undef printk
++#define printk(...) no_printk(__VA_ARGS__)
++/* bcm_bprintf(NULL, ...) bypasses printk via the OSL vprintf wrapper. */
++#define vprintk(fmt, args) (0 ? vprintk(fmt, args) : 0)
++
++/* Static startup messages only. No additional arguments are accepted. */
++#define shiba_status(message) _printk(KERN_INFO "shiba wlan: " message "\n")
++#define shiba_failure(message) _printk(KERN_ERR "shiba wlan: " message "\n")
++#endif
+--- a/dhd_log_dump.h
++++ b/dhd_log_dump.h
+@@ -86,11 +86,11 @@
+ #define RING_DUMP_HDR "\n-------------------- Ring dump --------------------\n"
+ #endif /* DHD_DUMP_PCIE_RINGS */
+ #define DHD_LOG_DUMP_DLD(fmt, ...) \
+-	dhd_log_dump_write(DLD_BUF_TYPE_GENERAL, NULL, 0, fmt, ##__VA_ARGS__)
++	no_printk(fmt, ##__VA_ARGS__)
+ #define DHD_LOG_DUMP_DLD_EX(fmt, ...) \
+-	dhd_log_dump_write(DLD_BUF_TYPE_SPECIAL, NULL, 0, fmt, ##__VA_ARGS__)
++	no_printk(fmt, ##__VA_ARGS__)
+ #define DHD_LOG_DUMP_DLD_PRSRV(fmt, ...) \
+-	dhd_log_dump_write(DLD_BUF_TYPE_PRESERVE, NULL, 0, fmt, ##__VA_ARGS__)
++	no_printk(fmt, ##__VA_ARGS__)
+ #endif /* !_DHD_LOG_DUMP_DEFINITIONS_ */
+ 
+ #ifndef DHD_LOG_DUMP_RING_DEFINITIONS
+--- a/wl_cfg80211.h
++++ b/wl_cfg80211.h
+@@ -302,11 +302,11 @@
+ extern char *dhd_log_dump_get_timestamp(void);
+ #ifndef _DHD_LOG_DUMP_DEFINITIONS_
+ #define DHD_LOG_DUMP_WRITE(fmt, ...) \
+-	dhd_log_dump_write(DLD_BUF_TYPE_GENERAL, NULL, 0, fmt, ##__VA_ARGS__)
++	no_printk(fmt, ##__VA_ARGS__)
+ #define DHD_LOG_DUMP_WRITE_EX(fmt, ...) \
+-	dhd_log_dump_write(DLD_BUF_TYPE_SPECIAL, NULL, 0, fmt, ##__VA_ARGS__)
++	no_printk(fmt, ##__VA_ARGS__)
+ #define DHD_LOG_DUMP_WRITE_PRSRV(fmt, ...) \
+-	dhd_log_dump_write(DLD_BUF_TYPE_PRESERVE, NULL, 0, fmt, ##__VA_ARGS__)
++	no_printk(fmt, ##__VA_ARGS__)
+ #endif /* !_DHD_LOG_DUMP_DEFINITIONS_ */
+ 
+ #ifndef DHD_LOG_DUMP_RING_DEFINITIONS
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -10398,7 +10398,7 @@
+ 	/* Bring up the bus */
+ 	if ((ret = dhd_bus_init(&dhd->pub, FALSE)) != 0) {
+ 
+-		DHD_ERROR(("%s, dhd_bus_init failed %d\n", __FUNCTION__, ret));
++		shiba_failure("bus initialization failed");
+ #ifdef BCMSDIO
+ 		dhd_os_sdunlock(dhdp);
+ #endif /* BCMSDIO */
+@@ -11791,7 +11791,7 @@
+ 	ret = dhd_apply_default_clm(dhd, apply_clm);
+ 	if (ret != BCME_OK) {
+ 		ret = BCME_ERROR;
+-		DHD_ERROR(("%s: CLM set failed. Abort initialization.\n", __FUNCTION__));
++		shiba_failure("regulatory data setup failed");
+ 		goto done;
+ 	}
+ 
+@@ -11816,7 +11816,7 @@
+ 	ret = dhd_apply_default_txcap(dhd, apply_txcap);
+ 	if (ret != BCME_OK) {
+ 		ret = BCME_ERROR;
+-		DHD_ERROR(("%s: TXCAP set failed\n", __FUNCTION__));
++		shiba_failure("transmit limit setup failed");
+ 		goto done;
+ 	}
+ 
+@@ -12739,7 +12739,7 @@
+ #endif /* WL_STA_ASSOC_RAND && WL_STA_INIT_RAND */
+ 
+ 	if ((ret = dhd_apply_default_clm(dhd, clm_path)) < 0) {
+-		DHD_ERROR(("%s: CLM set failed. Abort initialization.\n", __FUNCTION__));
++		shiba_failure("regulatory data setup failed");
+ 		goto done;
+ 	}
+ 
+@@ -13130,7 +13130,7 @@
+ #ifndef OEM_ANDROID /* OEM_ANDROID */
+ 
+ 	if ((ret = dhd_apply_default_clm(dhd, clm_path)) < 0) {
+-		DHD_ERROR(("%s: CLM set failed. Abort initialization.\n", __FUNCTION__));
++		shiba_failure("regulatory data setup failed");
+ 		goto done;
+ 	}
+ 
+@@ -14109,8 +14109,7 @@
+ 		dhd->fw_preinit = TRUE;
+ 		ret = dhd_optimised_preinit_ioctls(dhd);
+ 	} else {
+-		DHD_ERROR(("%s: preinit_status IOVAR returned err(%d), ABORT\n",
+-			__FUNCTION__, ret));
++		shiba_failure("firmware preinitialization failed");
+ 	}
+ #else
+ 	/* The legacy path skips the board-specific transmit limits. */
+@@ -15595,8 +15594,7 @@
+ 	for (i = 0; i < ARRAY_SIZE(shiba_files); i++) {
+ 		ret = shiba_get_file(&pdev->dev, shiba_files[i].name, &fw);
+ 		if (ret) {
+-			dev_err(&pdev->dev, "required firmware %s failed validation: %d\n",
+-				shiba_files[i].name, ret);
++			shiba_failure("required firmware failed validation");
+ 			goto retry;
+ 		}
+ 		release_firmware(fw);
+@@ -15605,12 +15603,16 @@
+ 	/* Only this synchronous PCI probe is authorised, once per boot.
+ 	 * The PCI host owns WL_REG_ON and the link through reboot cleanup.
+ 	 */
++	shiba_status("activation started");
+ 	WRITE_ONCE(shiba_target, pdev);
+ 	ret = _dhd_module_init();
+ 	WRITE_ONCE(shiba_target, NULL);
+ 	pci_dev_put(pdev);
+-	if (ret)
++	if (ret) {
++		shiba_failure("activation failed");
+ 		return -EIO;
++	}
++	shiba_status("activation complete");
+ 	return count;
+ 
+ retry:
+--- a/dhd_pcie_linux.c
++++ b/dhd_pcie_linux.c
+@@ -1758,7 +1758,7 @@
+ 		return -ENODEV;
+ 	if (dhdpcie_init (pdev)) {
+ 		shiba_wlan_client_end(pdev);
+-		DHD_ERROR(("%s: PCIe Enumeration failed\n", __FUNCTION__));
++		shiba_failure("PCIe Enumeration failed");
+ 		return -ENODEV;
+ 	}
+ 
+@@ -2430,11 +2430,11 @@
+ 			dhdpcie_bus_intr_disable(bus);
+ 
+ 			if (dhdpcie_request_irq(dhdpcie_info)) {
+-				DHD_ERROR(("%s: request_irq() failed\n", __FUNCTION__));
++				shiba_failure("request_irq() failed");
+ 				break;
+ 			}
+ 		} else {
+-			DHD_ERROR(("%s: refusing to run without MSI\n", __FUNCTION__));
++			shiba_failure("refusing to run without MSI");
+ 			break;
+ 		}
+ 
+@@ -2448,7 +2448,7 @@
+ 			if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
+ 			    cmd != (PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY |
+ 				    PCI_COMMAND_INTX_DISABLE)) {
+-				DHD_ERROR(("%s: bus master readback failed\n", __FUNCTION__));
++				shiba_failure("bus master readback failed");
+ 				break;
+ 			}
+ 		}
+@@ -2460,8 +2460,9 @@
+ 		dhdpcie_bar1_window_switch_enab(bus);
+ 		dhd_init_bar1_switch_lock(bus);
+ 
++		shiba_status("starting firmware");
+ 		if (!dhd_download_fw_on_driverload || dhd_bus_start(bus->dhd)) {
+-			DHD_ERROR(("%s: firmware initialization failed\n", __FUNCTION__));
++			shiba_failure("firmware initialization failed");
+ 			break;
+ 		}
+ 
+@@ -2474,7 +2475,7 @@
+ 		/* Attach to the OS network interface */
+ 		DHD_TRACE(("%s(): Calling dhd_register_if() \n", __FUNCTION__));
+ 		if (dhd_attach_net(bus->dhd, TRUE)) {
+-			DHD_ERROR(("%s(): ERROR.. dhd_register_if() failed\n", __FUNCTION__));
++			shiba_failure("interface registration failed");
+ 			break;
+ 		}
+ 

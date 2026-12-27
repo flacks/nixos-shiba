@@ -1,0 +1,265 @@
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -105,6 +105,7 @@
+ #endif
+ #if defined(WL_CFG80211)
+ #include <wl_cfg80211.h>
++#include "shiba-country.h"
+ #include <wl_cfgvif.h>
+ #ifdef WL_BAM
+ #include <wl_bam.h>
+@@ -11473,6 +11474,33 @@
+ }
+ #endif /* DHD_SPMI */
+ 
++/* Only the one-shot activation can supply the physical country.
++ * Never derive it from the hardware SKU, CLM filename or boot region.
++ */
++static wl_country_t shiba_requested_country;
++
++static bool shiba_country_input(const char *buf, size_t count)
++{
++	return (count == 2 || (count == 3 && buf[2] == '\n')) &&
++	       !memcmp(buf, "US", 2);
++}
++
++static int shiba_apply_country(dhd_pub_t *dhd)
++{
++	wl_country_t reply = {0};
++
++	if (!dhd->is_blob || !shiba_country_matches(&shiba_requested_country))
++		return BCME_BADARG;
++	if (dhd_iovar(dhd, 0, "country", (char *)&shiba_requested_country,
++		      sizeof(shiba_requested_country), NULL, 0, TRUE) != BCME_OK ||
++	    dhd_iovar(dhd, 0, "country", NULL, 0, (char *)&reply,
++		      sizeof(reply), FALSE) != BCME_OK ||
++	    !shiba_country_matches(&reply))
++		return BCME_ERROR;
++	dhd->dhd_cspec = reply;
++	return BCME_OK;
++}
++
+ int
+ dhd_optimised_preinit_ioctls(dhd_pub_t * dhd)
+ {
+@@ -11823,20 +11851,6 @@
+ 
+ 	DHD_PRINT(("Firmware up: op_mode=0x%04x, MAC="MACDBG"\n",
+ 		dhd->op_mode, MAC2STRDBG(dhd->mac.octet)));
+-#if defined(DHD_BLOB_EXISTENCE_CHECK)
+-	if (!dhd->is_blob)
+-#endif /* DHD_BLOB_EXISTENCE_CHECK */
+-	{
+-		/* get a ccode and revision for the country code */
+-#if defined(CUSTOM_COUNTRY_CODE)
+-		get_customized_country_code(dhd->info->adapter, dhd->dhd_cspec.country_abbrev,
+-			&dhd->dhd_cspec, dhd->dhd_cflags);
+-#else
+-		get_customized_country_code(dhd->info->adapter, dhd->dhd_cspec.country_abbrev,
+-			&dhd->dhd_cspec);
+-#endif /* CUSTOM_COUNTRY_CODE */
+-	}
+-
+ #if defined(RXFRAME_THREAD) && defined(RXTHREAD_ONLYSTA)
+ 	if (dhd->op_mode == DHD_FLAG_HOSTAP_MODE)
+ 		dhd->info->rxthread_enabled = FALSE;
+@@ -11844,19 +11858,13 @@
+ 		dhd->info->rxthread_enabled = TRUE;
+ #endif
+ 
+-#if defined(CUSTOM_COUNTRY_CODE_XZ)
+-	/* Set initial country code to XZ */
+-	strlcpy(dhd->dhd_cspec.country_abbrev, "XZ", WLC_CNTRY_BUF_SZ);
+-	strlcpy(dhd->dhd_cspec.ccode, "XZ", WLC_CNTRY_BUF_SZ);
+-	DHD_PRINT(("%s: Set initial country code to XZ(World Wide Safe)\n", __FUNCTION__));
+-#endif /* CUSTOM_COUNTRY_CODE_XZ */
+-	/* Set Country code  */
+-	if (dhd->dhd_cspec.ccode[0] != 0) {
+-		ret = dhd_iovar(dhd, 0, "country", (char *)&dhd->dhd_cspec, sizeof(wl_country_t),
+-				NULL, 0, TRUE);
+-		if (ret < 0)
+-			DHD_ERROR(("%s: country code setting failed\n", __FUNCTION__));
+-	}
++	/* Both CLM and the board transmit limits are already loaded. */
++	ret = shiba_apply_country(dhd);
++	if (ret != BCME_OK) {
++		shiba_failure("country verification failed");
++		goto done;
++	}
++	shiba_status("firmware country verified");
+ 
+ #if defined(ROAM_ENABLE)
+ #ifdef USE_WFA_CERT_CONF
+@@ -15584,8 +15592,8 @@
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EPERM;
+-	if (!sysfs_streq(buf, IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) ?
+-			 "preflight" : "1"))
++	if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) ?
++	    !sysfs_streq(buf, "preflight") : !shiba_country_input(buf, count))
+ 		return -EINVAL;
+ 	if (atomic_cmpxchg(&shiba_claimed, 0, 1))
+ 		return -EALREADY;
+@@ -15608,6 +15616,11 @@
+ 	/* Only this synchronous PCI probe is authorised, once per boot.
+ 	 * The PCI host owns WL_REG_ON and the link through reboot cleanup.
+ 	 */
++	if (!IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT)) {
++		memcpy(shiba_requested_country.country_abbrev, buf, 2);
++		memcpy(shiba_requested_country.ccode, buf, 2);
++		shiba_requested_country.rev = 0;
++	}
+ 	shiba_status("activation started");
+ 	WRITE_ONCE(shiba_target, pdev);
+ 	ret = _dhd_module_init();
+diff --git a/wl_cfg80211.c b/wl_cfg80211.c
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -59,6 +59,7 @@
+ #include <bcmevent.h>
+ #include <wldev_common.h>
+ #include <wl_cfg80211.h>
++#include "shiba-country.h"
+ #include <wl_cfgp2p.h>
+ #include <wl_cfgscan.h>
+ #include <wl_cfgvif.h>
+@@ -7937,6 +7938,28 @@
+ }
+ #endif /* WL_DUAL_STA */
+ 
++/* This wiphy is self-managed. Its initial regulatory notification
++ * is asynchronous. Wait for the published domain and check the
++ * firmware again before any user-initiated scan or association.
++ */
++int shiba_station_country(struct wiphy *wiphy, struct net_device *dev)
++{
++	const struct ieee80211_regdomain *regd;
++	wl_country_t cc = {0};
++	bool ready;
++
++	rcu_read_lock();
++	regd = rcu_dereference(wiphy->regd);
++	ready = regd && !memcmp(regd->alpha2, "US", 2);
++	rcu_read_unlock();
++	if (!ready)
++		return -EAGAIN;
++	if (wldev_iovar_getbuf(dev, "country", NULL, 0, &cc, sizeof(cc), NULL) ||
++	    !shiba_country_matches(&cc))
++		return -EIO;
++	return 0;
++}
++
+ static s32
+ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
+ 	struct cfg80211_connect_params *sme)
+@@ -7950,6 +7973,9 @@
+ 
+ 	WL_DBG(("Enter len=%zu\n", sme->ie_len));
+ 	RETURN_EIO_IF_NOT_UP(cfg);
++	err = shiba_station_country(wiphy, dev);
++	if (err)
++		return err;
+ 
+ 	/* syncronize the connect states */
+ 	mutex_lock(&cfg->connect_sync);
+@@ -20307,20 +20333,9 @@
+ 	wiphy = bcmcfg_to_wiphy(cfg);
+ 	err = wldev_iovar_getbuf(dev,
+ 			"country", NULL, 0, &cspec, sizeof(cspec), NULL);
+-	if (err) {
+-		WL_ERR(("country fetch failed!!\n"));
+-		/* intentional fall through */
+-	} else {
+-		/* print out null terminated prints for any debug use */
+-		WL_INFORM_MEM(("country_abbrev:%s ccode:%s\n",
+-				cspec.country_abbrev, cspec.ccode));
+-		err = memcpy_s(country_str, sizeof(country_str),
+-				cspec.country_abbrev, sizeof(cspec.country_abbrev));
+-		if (err) {
+-			WL_ERR(("ccode copy failed\n"));
+-			return -EINVAL;
+-		}
+-	}
++	if (err || !shiba_country_matches(&cspec))
++		return -EIO;
++	memcpy(country_str, cspec.country_abbrev, sizeof(country_str));
+ 
+ 	wl_map_brcm_specifc_country_code(country_str);
+ 	if (!IS_REGDOM_SELF_MANAGED(wiphy)) {
+@@ -20670,7 +20685,9 @@
+ 	}
+ 
+ 	if (notify) {
+-		wl_notify_regulatory(cfg, dev);
++		err = wl_notify_regulatory(cfg, dev);
++		if (err)
++			return err;
+ 	}
+ 
+ #ifdef WL_CELLULAR_CHAN_AVOID
+@@ -20963,10 +20980,7 @@
+ 	err = __wl_update_wiphybands(cfg, TRUE);
+ 	if (unlikely(err)) {
+ 		WL_ERR(("wl_update_wiphybands failed\n"));
+-		if (err == -1) {
+-			WL_ERR(("return error %d\n", err));
+-			return err;
+-		}
++		return err;
+ 	}
+ #if defined(BCMDONGLEHOST) && defined(__linux__)
+ 	if (!dhd_download_fw_on_driverload) {
+diff --git a/wl_cfgscan.c b/wl_cfgscan.c
+--- a/wl_cfgscan.c
++++ b/wl_cfgscan.c
+@@ -55,6 +55,7 @@
+ #include <bcmevent.h>
+ #include <wldev_common.h>
+ #include <wl_cfg80211.h>
++#include "shiba-country.h"
+ #include <wl_cfgscan.h>
+ #include <wl_cfgp2p.h>
+ #include <wl_cfgvif.h>
+@@ -2934,6 +2935,9 @@
+ 
+ 	WL_DBG(("Enter\n"));
+ 	RETURN_EIO_IF_NOT_UP(cfg);
++	err = shiba_station_country(wiphy, ndev);
++	if (err)
++		return err;
+ 
+ #ifdef DHD_IFDEBUG
+ #ifdef WL_CFG80211_P2P_DEV_IF
+@@ -3964,6 +3968,10 @@
+ 	int ret = 0;
+ 	unsigned long flags;
+ 	bool adaptive_pno = false;
++
++	ret = shiba_station_country(wiphy, dev);
++	if (ret)
++		return ret;
+ 
+ #ifdef WL_DUAL_STA
+ 	if (!IS_INET_LINK_NDEV(cfg, dev)) {
+diff --git a/shiba-country.h b/shiba-country.h
+new file mode 100644
+--- /dev/null
++++ b/shiba-country.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_COUNTRY_H
++#define SHIBA_COUNTRY_H
++
++/* Android sends both identifiers and revision zero for this CLM.
++ * Treat any other firmware reply as an unverified locale.
++ */
++static inline bool shiba_country_matches(const wl_country_t *cc)
++{
++	return !memcmp(cc->country_abbrev, "US", 3) &&
++	       !memcmp(cc->ccode, "US", 3) && cc->rev == 0;
++}
++
++int shiba_station_country(struct wiphy *wiphy, struct net_device *dev);
++#endif

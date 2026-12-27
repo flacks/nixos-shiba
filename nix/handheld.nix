@@ -104,6 +104,31 @@ rec {
     wlanTransport = true;
     wlanMsiPreflight = true;
   };
+  wlanAttachKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+    wlanPhyTest = true;
+    wlanRetainTest = true;
+    wlanReleaseTest = true;
+    wlanHost = true;
+    wlanClient = true;
+    wlanAttach = true;
+  };
+  wlanClientKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+    wlanPhyTest = true;
+    wlanRetainTest = true;
+    wlanReleaseTest = true;
+    wlanHost = true;
+    wlanClient = true;
+  };
   keymintStageRamdisk = ramdisk ../profiles/handheld-keymint-stage.nix;
   keymintStageKernel = import ./handheld-v4.nix {
     inherit kernel;

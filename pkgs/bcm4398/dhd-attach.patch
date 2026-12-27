@@ -1,0 +1,117 @@
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -38,6 +38,7 @@
+ #include <linux/kobject.h>
+ #include <linux/of.h>
+ #include <linux/pci.h>
++#include <linux/shiba-wlan-client.h>
+ #include <linux/slab.h>
+ #include <linux/skbuff.h>
+ #include <linux/netdevice.h>
+@@ -15547,6 +15548,8 @@
+ 	int i, ret;
+ 
+ 	*fw = NULL;
++	if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT))
++		return -EOPNOTSUPP;
+ 	if (!name)
+ 		return -EINVAL;
+ 	for (i = 0; i < ARRAY_SIZE(shiba_files); i++) {
+@@ -15581,7 +15584,8 @@
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EPERM;
+-	if (!sysfs_streq(buf, "1"))
++	if (!sysfs_streq(buf, IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) ?
++			 "preflight" : "1"))
+ 		return -EINVAL;
+ 	if (atomic_cmpxchg(&shiba_claimed, 0, 1))
+ 		return -EALREADY;
+@@ -15591,7 +15595,8 @@
+ 	    !pdev->bus->self || !pci_is_pcie(pdev) || !pdev->msi_cap ||
+ 	    !pci_msi_enabled() || !pci_device_is_present(pdev))
+ 		goto retry;
+-	for (i = 0; i < ARRAY_SIZE(shiba_files); i++) {
++	for (i = 0; !IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) &&
++		    i < ARRAY_SIZE(shiba_files); i++) {
+ 		ret = shiba_get_file(&pdev->dev, shiba_files[i].name, &fw);
+ 		if (ret) {
+ 			shiba_failure("required firmware failed validation");
+@@ -15607,12 +15612,20 @@
+ 	WRITE_ONCE(shiba_target, pdev);
+ 	ret = _dhd_module_init();
+ 	WRITE_ONCE(shiba_target, NULL);
++#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
++	/* Intentional probe refusal must have unregistered the driver. */
++	ret = ret && shiba_wlan_client_released() && !READ_ONCE(pdev->driver) ?
++		0 : -EIO;
++#endif
+ 	pci_dev_put(pdev);
+ 	if (ret) {
+ 		shiba_failure("activation failed");
+ 		return -EIO;
+ 	}
+-	shiba_status("activation complete");
++	if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT))
++		shiba_status("preflight released: no endpoint DMA, MSI off, no firmware");
++	else
++		shiba_status("activation complete");
+ 	return count;
+ 
+ retry:
+diff --git a/dhd_pcie_linux.c b/dhd_pcie_linux.c
+--- a/dhd_pcie_linux.c
++++ b/dhd_pcie_linux.c
+@@ -1735,7 +1735,8 @@
+ 		return -ENODEV;
+ 	if (dhdpcie_init (pdev)) {
+ 		shiba_wlan_client_end(pdev);
+-		shiba_failure("PCIe Enumeration failed");
++		if (!IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT))
++			shiba_failure("PCIe Enumeration failed");
+ 		return -ENODEV;
+ 	}
+ 
+@@ -2344,6 +2345,8 @@
+ 
+ 		/* Find the PCI resources, verify the  */
+ 		/* vendor and device ID, map BAR regions and irq,  update in structures */
++		if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT))
++			shiba_status("preflight entering PCI setup");
+ 		if (dhdpcie_scan_resource(dhdpcie_info)) {
+ 			DHD_ERROR(("%s: dhd_Scan_PCI_Res failed\n", __FUNCTION__));
+ 
+@@ -2351,6 +2354,8 @@
+ 		}
+ 
+ 		/* Bus initialization */
++		if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT))
++			shiba_status("preflight entering bus attach");
+ 		ret = dhdpcie_bus_attach(osh, &bus, dhdpcie_info->regs, dhdpcie_info->tcm,
+ 				dhdpcie_info->bar2, pdev);
+ 		if (ret != BCME_OK) {
+@@ -2358,6 +2363,8 @@
+ 			break;
+ 		}
+ 
++		if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT))
++			shiba_status("preflight bus attached");
+ 		dhd_plat_get_rc_port_dev_details(bus->dhd->plat_info, pdev);
+ 
+ 		dhdpcie_info->bus = bus;
+@@ -2432,6 +2439,14 @@
+ 			break;
+ 		}
+ 
++#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
++		/* Use the same unwinding path as a failed firmware start. */
++		if (shiba_wlan_client_attached(pdev))
++			shiba_status("preflight MSI armed, endpoint master disabled");
++		else
++			shiba_failure("preflight IRQ or command readback failed");
++		break;
++#endif
+ 		/* pci_set_master() is void, even on a failed config write.
+ 		 * Never start firmware on software bookkeeping alone.
+ 		 */

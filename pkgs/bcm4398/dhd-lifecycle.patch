@@ -1,0 +1,52 @@
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -8072,9 +8072,8 @@
+ {
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+ 	if (need_rtnl_lock) {
+-		rtnl_lock();
+-		cfg80211_unregister_netdevice(net);
+-		rtnl_unlock();
++		/* Outside cfg80211, let the netdev notifier take the wiphy lock. */
++		unregister_netdev(net);
+ 	} else {
+ 		cfg80211_unregister_netdevice(net);
+ 	}
+@@ -8093,9 +8092,8 @@
+ 	int err = 0;
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+ 	if (need_rtnl_lock) {
+-		rtnl_lock();
+-		err = cfg80211_register_netdevice(net);
+-		rtnl_unlock();
++		/* Outside cfg80211, let the netdev notifier take the wiphy lock. */
++		err = register_netdev(net);
+ 	} else {
+ 		err = cfg80211_register_netdevice(net);
+ 	}
+diff --git a/wl_cfg80211.c b/wl_cfg80211.c
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -13241,7 +13241,7 @@
+ 	* Note: wiphy->wowlan_config is freed by cfg80211 layer.
+ 	* so use malloc instead of MALLOC(osh) to avoid false alarm.
+ 	*/
+-	brcm_wowlan_config = kmalloc(sizeof(struct cfg80211_wowlan), GFP_KERNEL);
++	brcm_wowlan_config = kzalloc(sizeof(*brcm_wowlan_config), GFP_KERNEL);
+ 	if (brcm_wowlan_config) {
+ 		brcm_wowlan_config->disconnect = true;
+ 		brcm_wowlan_config->gtk_rekey_failure = true;
+@@ -13405,11 +13405,7 @@
+ 		WL_DBG(("clear wowlan\n"));
+ 		wdev->wiphy->wowlan = NULL;
+ #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 11, 0) */
+-#if defined(WL_SELF_MANAGED_REGDOM) && \
+-			(LINUX_VERSION_CODE >= KERNEL_VERSION(4, 0, 0))
+-		/* Making regd ptr NULL, to avoid reference/freeing by regulatory unregister */
+-		wiphy->regd = NULL;
+-#endif /* WL_SELF_MANAGED_REGDOM && KERNEL >= 4.0 */
++		/* cfg80211 owns the regdomain copy and retires it under RCU. */
+ 		wiphy_unregister(wdev->wiphy);
+ 		wdev->wiphy->dev.parent = NULL;
+ 		wdev->wiphy = NULL;

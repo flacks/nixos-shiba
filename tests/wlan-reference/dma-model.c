@@ -409,6 +409,7 @@ static void record(const char *fmt, unsigned int ram, unsigned int ring,
 #define dev_err(dev, ...) assert(fail.corrupt)
 #define dev_info(dev, ...) record(__VA_ARGS__)
 
+#define CONFIG_SHIBA_WLAN_DMA_PREFLIGHT 1
 #include "shiba-wlan-dma.h"
 
 static void init(void)

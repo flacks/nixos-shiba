@@ -1,0 +1,648 @@
+diff --git a/Kbuild b/Kbuild
+--- a/Kbuild
++++ b/Kbuild
+@@ -87,11 +87,11 @@
+ 
+ # if DHD_LINUX_STD_FW_API defined add only file names else add full path
+ ifneq ($(filter -DDHD_LINUX_STD_FW_API, $(DHDCFLAGS)),)
+-	DHDCFLAGS += -DDHD_FW_NAME="\"fw_bcmdhd.bin\""
+-	DHDCFLAGS += -DDHD_NVRAM_NAME="\"bcmdhd.cal\""
+-	DHDCFLAGS += -DDHD_CLM_NAME="\"bcmdhd_clm.blob\""
++	DHDCFLAGS += -DDHD_FW_NAME="\"fw_bcmdhd.bin_4398_d0\""
++	DHDCFLAGS += -DDHD_NVRAM_NAME="\"bcmdhd.cal_NA\""
++	DHDCFLAGS += -DDHD_CLM_NAME="\"bcmdhd_clm.blob_NA\""
+ 	DHDCFLAGS += -DDHD_MAP_NAME="\"fw_bcmdhd.map\""
+-	DHDCFLAGS += -DDHD_TXCAP_NAME="\"bcmdhd_txcap.blob\""
++	DHDCFLAGS += -DDHD_TXCAP_NAME="\"bcmdhd_txcap.blob_4398_d0\""
+ else
+ 	CONFIG_BCMDHD_FW_PATH="\"/vendor/firmware/fw_bcmdhd.bin\""
+ 	CONFIG_BCMDHD_NVRAM_PATH="\"/vendor/firmware/bcmdhd.cal\""
+@@ -954,6 +954,16 @@
+ KBUILD_CFLAGS += -I$(LINUXDIR)/include -I$(CURDIR)
+ endif
+ 
++# This profile keeps a single powered endpoint and uses the D0/NA files.
++DHDCFLAGS := $(filter-out -DWBRC -DWBRC_% -DENABLE_INSMOD_NO_FW_LOAD \
++    -DDHD_PCIE_RUNTIMEPM -DMAX_IDLE_COUNT=% -DDHD_USE_IDLECOUNT \
++    -DSUPPORT_OTA_UPDATE \
++    -DSUPPORT_MULTIPLE_REVISION -DSUPPORT_MULTIPLE_REVISION_MAP \
++    -DSUPPORT_MIXED_MODULES -DUSE_CID_CHECK -DSUPPORT_MULTIPLE_CHIPS \
++    -DDHD_8021X_DUMP -DDHD_DNS_DUMP -DDHD_DHCP_DUMP -DDHD_ICMP_DUMP \
++    -DDHD_ARP_DUMP -DDHD_WAKEPKT_DUMP -DDHD_PKTDUMP_ROAM -DDHD_PKT_LOGGING \
++    -DWL_STATIC_IF -DWL_DUAL_STA -DWL_DUAL_APSTA,$(DHDCFLAGS))
++
+ DHDOFILES := dhd_pno.o dhd_common.o dhd_ip.o dhd_custom_gpio.o \
+     dhd_linux.o dhd_linux_sched.o dhd_cfg80211.o dhd_linux_wq.o aiutils.o \
+     bcmevent.o bcmutils.o bcmwifi_channels.o hndpmu_dhd.o linux_osl.o linux_pkt.o \
+diff --git a/dhd_common.c b/dhd_common.c
+--- a/dhd_common.c
++++ b/dhd_common.c
+@@ -9630,7 +9630,7 @@
+ 	if (status != TRUE) {
+ 		/* Country code not initialized or CLM download not proper */
+ 		DHD_ERROR(("country code not initialized\n"));
+-		err = status;
++		err = BCME_ERROR;
+ 	}
+ exit:
+ 
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -35,6 +35,9 @@
+ 
+ #include <linux/init.h>
+ #include <linux/kernel.h>
++#include <linux/kobject.h>
++#include <linux/of.h>
++#include <linux/pci.h>
+ #include <linux/slab.h>
+ #include <linux/skbuff.h>
+ #include <linux/netdevice.h>
+@@ -6328,7 +6331,7 @@
+ 	return OSL_ERROR(bcmerror);
+ }
+ 
+-static int dhd_siocdevprivate(struct net_device *net, struct ifreq *ifr,
++static int __maybe_unused dhd_siocdevprivate(struct net_device *net, struct ifreq *ifr,
+ 	void __user *data, int cmd)
+ {
+ 	dhd_info_t *dhd = DHD_DEV_INFO(net);
+@@ -8281,7 +8284,6 @@
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
+ 	.ndo_do_ioctl = dhd_ioctl_entry,
+ #else
+-	.ndo_siocdevprivate = dhd_siocdevprivate,
+ #endif /* LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0) */
+ 	.ndo_start_xmit = dhd_start_xmit,
+ #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
+@@ -8313,7 +8315,6 @@
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
+ 	.ndo_do_ioctl = dhd_ioctl_entry,
+ #else
+-	.ndo_siocdevprivate = dhd_siocdevprivate,
+ #endif /* LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0) */
+ 	.ndo_start_xmit = dhd_start_xmit,
+ #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
+@@ -10006,6 +10007,13 @@
+ 
+ bool dhd_update_fw_nv_path(dhd_info_t *dhdinfo)
+ {
++#ifdef CONFIG_SHIBA_BCM4398
++	/* Always resolve the audited leaves, including the first PCI probe. */
++	strscpy(dhdinfo->fw_path, DHD_FW_NAME, sizeof(dhdinfo->fw_path));
++	strscpy(dhdinfo->nv_path, DHD_NVRAM_NAME, sizeof(dhdinfo->nv_path));
++	dhdinfo->sig_path[0] = '\0';
++	return TRUE;
++#else
+ 	int fw_len;
+ 	int nv_len;
+ 	int sig_len;
+@@ -10194,6 +10202,7 @@
+ 	}
+ 
+ 	return TRUE;
++#endif
+ }
+ 
+ #if defined(BT_OVER_SDIO)
+@@ -11776,10 +11785,12 @@
+ 		dhd_get_complete_blob_name(dhd, clm_path, VENDOR_PATH CONFIG_BCMDHD_CLM_PATH);
+ #endif /* DHD_LINUX_STD_FW_API */
+ #endif /* SUPPORT_MULTIPLE_REVISION */
+-		apply_clm = clm_path;
+-	}
+-
+-	if ((ret = dhd_apply_default_clm(dhd, apply_clm)) < 0) {
++		apply_clm = DHD_CLM_NAME;
++	}
++
++	ret = dhd_apply_default_clm(dhd, apply_clm);
++	if (ret != BCME_OK) {
++		ret = BCME_ERROR;
+ 		DHD_ERROR(("%s: CLM set failed. Abort initialization.\n", __FUNCTION__));
+ 		goto done;
+ 	}
+@@ -11799,11 +11810,14 @@
+ 		dhd_get_complete_blob_name(dhd, txcap_path, VENDOR_PATH CONFIG_BCMDHD_TXCAP_PATH);
+ #endif /* DHD_LINUX_STD_FW_API */
+ #endif /* SUPPORT_MULTIPLE_REVISION */
+-		apply_txcap = txcap_path;
+-	}
+-
+-	if ((ret = dhd_apply_default_txcap(dhd, apply_txcap)) < 0) {
++		apply_txcap = DHD_TXCAP_NAME;
++	}
++
++	ret = dhd_apply_default_txcap(dhd, apply_txcap);
++	if (ret != BCME_OK) {
++		ret = BCME_ERROR;
+ 		DHD_ERROR(("%s: TXCAP set failed\n", __FUNCTION__));
++		goto done;
+ 	}
+ 
+ 	DHD_PRINT(("Firmware up: op_mode=0x%04x, MAC="MACDBG"\n",
+@@ -14094,18 +14108,13 @@
+ 			__FUNCTION__));
+ 		dhd->fw_preinit = TRUE;
+ 		ret = dhd_optimised_preinit_ioctls(dhd);
+-	} else if (ret == BCME_UNSUPPORTED) {
+-		DHD_PRINT(("%s: preinit_status IOVAR not supported, use legacy preinit\n",
+-			__FUNCTION__));
+-		dhd->fw_preinit = FALSE;
+-		ret = dhd_legacy_preinit_ioctls(dhd);
+ 	} else {
+ 		DHD_ERROR(("%s: preinit_status IOVAR returned err(%d), ABORT\n",
+ 			__FUNCTION__, ret));
+ 	}
+ #else
+-	dhd->fw_preinit = FALSE;
+-	ret = dhd_legacy_preinit_ioctls(dhd);
++	/* The legacy path skips the board-specific transmit limits. */
++	return BCME_UNSUPPORTED;
+ #endif /* DHD_PREINIT_OPTIMISATION */
+ 
+ 	if (!ret && dhd_query_bus_erros(dhd)) {
+@@ -15518,26 +15527,116 @@
+ 	return err;
+ }
+ 
+-static int
+-dhd_module_init(void)
+-{
+-	int err;
+-
+-#if defined(ENABLE_NOT_LOAD_DHD_MODULE)
+-	DHD_ERROR(("%s ##### Do not load driver due to secondary build\n", __FUNCTION__));
+-	return 0;
+-#endif /* ENABLE_NOT_LOAD_DHD_MODULE */
+-	err = _dhd_module_init();
+-#ifdef DHD_SUPPORT_HDM
+-	if (hdm_wifi_support && err && !dhd_download_fw_on_driverload) {
+-		dhd_hdm_wlan_sysfs_init();
+-		err = 0;
+-	}
+-#endif /* DHD_SUPPORT_HDM */
+-	return err;
+-#if defined(BCMDHD_MODULAR) && defined(DHD_MODULE_INIT_FORCE_SUCCESS)
+-	err = 0;
+-#endif /* BCMDHD_MODULAR && DHD_MODULE_INIT_FORCE_SUCCESS */
++/* Firmware comes from the encrypted root. These size checks identify
++ * packaging mistakes. Release signature checks happen during extraction.
++ */
++#define SHIBA_CLM_CHECK "bcmdhd_clm.blob_4398_d0"
++static const struct {
++	const char *name;
++	size_t size;
++} shiba_files[] = {
++	{ DHD_FW_NAME, 2118954 },
++	{ DHD_NVRAM_NAME, 22539 },
++	{ SHIBA_CLM_CHECK, 22984 },
++	{ DHD_CLM_NAME, 22936 },
++	{ DHD_TXCAP_NAME, 2486 },
++};
++
++static int shiba_get_file(struct device *dev, const char *name,
++			  const struct firmware **fw)
++{
++	int i, ret;
++
++	*fw = NULL;
++	if (!name)
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(shiba_files); i++) {
++		if (strcmp(name, shiba_files[i].name))
++			continue;
++		ret = request_firmware_direct(fw, name, dev);
++		if (ret)
++			return ret;
++		if ((*fw)->size == shiba_files[i].size)
++			return 0;
++		release_firmware(*fw);
++		*fw = NULL;
++		return -EINVAL;
++	}
++	return -ENOENT;
++}
++
++static struct pci_dev *shiba_target;
++static atomic_t shiba_claimed = ATOMIC_INIT(0);
++
++bool dhd_shiba_can_probe(struct pci_dev *pdev)
++{
++	return READ_ONCE(shiba_target) == pdev;
++}
++
++static ssize_t shiba_activate(struct kobject *kobj, struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	const struct firmware *fw;
++	struct pci_dev *pdev;
++	int i, ret = -ENODEV;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	if (atomic_cmpxchg(&shiba_claimed, 0, 1))
++		return -EALREADY;
++
++	pdev = pci_get_device(PCI_VENDOR_ID_BROADCOM, BCMPCI_DEV_ID, NULL);
++	if (!pdev || !device_is_registered(&pdev->dev) || pdev->driver ||
++	    !pdev->bus->self || !pci_is_pcie(pdev) || !pdev->msi_cap ||
++	    !pci_msi_enabled() || !pci_device_is_present(pdev))
++		goto retry;
++	for (i = 0; i < ARRAY_SIZE(shiba_files); i++) {
++		ret = shiba_get_file(&pdev->dev, shiba_files[i].name, &fw);
++		if (ret) {
++			dev_err(&pdev->dev, "required firmware %s failed validation: %d\n",
++				shiba_files[i].name, ret);
++			goto retry;
++		}
++		release_firmware(fw);
++	}
++
++	/* Only this synchronous PCI probe is authorised, once per boot.
++	 * The PCI host owns WL_REG_ON and the link through reboot cleanup.
++	 */
++	WRITE_ONCE(shiba_target, pdev);
++	ret = _dhd_module_init();
++	WRITE_ONCE(shiba_target, NULL);
++	pci_dev_put(pdev);
++	if (ret)
++		return -EIO;
++	return count;
++
++retry:
++	pci_dev_put(pdev);
++	atomic_set(&shiba_claimed, 0);
++	return ret;
++}
++
++static struct kobj_attribute shiba_activate_attr =
++	__ATTR(shiba_wifi_activate, 0200, NULL, shiba_activate);
++
++static int __init dhd_module_init(void)
++{
++	struct device_node *config;
++	const char *sku;
++	bool supported;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA"))
++		return 0;
++	config = of_find_node_by_path("/chosen/config");
++	supported = config && !of_property_read_string(config, "sku", &sku) &&
++		    !strcmp(sku, "G9BQD");
++	of_node_put(config);
++	if (!supported)
++		return 0;
++	return sysfs_create_file(kernel_kobj, &shiba_activate_attr.attr);
+ }
+ 
+ #ifdef DHD_SUPPORT_HDM
+@@ -16083,7 +16182,7 @@
+ 	int ret = BCME_ERROR;
+ 
+ #ifdef DHD_LINUX_STD_FW_API
+-	ret = request_firmware(fw, file_path, dhd_bus_to_dev(g_dhd_pub->bus));
++	ret = shiba_get_file(dhd_bus_to_dev(g_dhd_pub->bus), file_path, fw);
+ 	if (ret < 0) {
+ 		DHD_ERROR(("%s: request_firmware err: %d\n", __FUNCTION__, ret));
+ 		/* convert to BCME_NOTFOUND error for error handling */
+@@ -22531,7 +22630,7 @@
+ 	const struct firmware *fw = NULL;
+ 	int ret = 0;
+ 
+-	dhd_copy_padded(filepath, DHD_CLM_NAME, strlen(DHD_CLM_NAME));
++	strscpy(filepath, SHIBA_CLM_CHECK, sizeof(filepath));
+ 
+ #if defined(SUPPORT_MULTIPLE_REVISION)
+ #ifdef DHD_LINUX_STD_FW_API
+diff --git a/dhd_linux_pktdump.c b/dhd_linux_pktdump.c
+--- a/dhd_linux_pktdump.c
++++ b/dhd_linux_pktdump.c
+@@ -163,7 +163,7 @@
+ #define PKT_CNT_RSN_VALID(rsn)	\
+ 	(((rsn) > (PKT_CNT_RSN_INVALID)) && ((rsn) < (PKT_CNT_RSN_MAX)))
+ 
+-static const char pkt_cnt_msg[][20] = {
++static const char pkt_cnt_msg[][20] __maybe_unused = {
+ 	"INVALID",
+ 	"ROAM_SUCCESS",
+ 	"GROUP_KEY_UPDATE",
+diff --git a/dhd_pcie.c b/dhd_pcie.c
+--- a/dhd_pcie.c
++++ b/dhd_pcie.c
+@@ -4483,6 +4483,11 @@
+ {
+ 	int ret;
+ 
++	if (si_chipid(bus->sih) != BCM4398_CHIP_ID || bus->sih->chiprev != 3 ||
++	    !pfw_path || strcmp(pfw_path, DHD_FW_NAME) ||
++	    !pnv_path || strcmp(pnv_path, DHD_NVRAM_NAME))
++		return BCME_BADARG;
++
+ 	bus->fw_path = pfw_path;
+ 	bus->nv_path = pnv_path;
+ 
+@@ -4511,6 +4516,8 @@
+ 
+ #if defined(DHD_BLOB_EXISTENCE_CHECK)
+ 	dhd_set_blob_support(bus->dhd, bus->fw_path);
++	if (!bus->dhd->is_blob)
++		return BCME_NOTFOUND;
+ #endif /* DHD_BLOB_EXISTENCE_CHECK */
+ 
+ 	DHD_PRINT(("%s: firmware path=%s, nvram path=%s\n",
+@@ -5158,7 +5165,8 @@
+ 	}
+ 
+ 	/* Take arm out of reset */
+-	if (dhdpcie_bus_download_state(bus, FALSE)) {
++	bcmerror = dhdpcie_bus_download_state(bus, FALSE);
++	if (bcmerror) {
+ 		DHD_ERROR(("%s: error getting out of ARM core reset\n", __FUNCTION__));
+ 		goto err;
+ 	}
+diff --git a/dhd_pcie.h b/dhd_pcie.h
+--- a/dhd_pcie.h
++++ b/dhd_pcie.h
+@@ -828,6 +828,7 @@
+ /* function declarations */
+ 
+ extern uint32* dhdpcie_bus_reg_map(osl_t *osh, ulong addr, int size);
++extern bool dhd_shiba_can_probe(struct pci_dev *pdev);
+ extern int dhdpcie_bus_register(void);
+ extern void dhdpcie_bus_unregister(void);
+ extern bool dhdpcie_chipmatch(uint16 vendor, uint16 device);
+diff --git a/dhd_pcie_linux.c b/dhd_pcie_linux.c
+--- a/dhd_pcie_linux.c
++++ b/dhd_pcie_linux.c
+@@ -288,6 +288,7 @@
+ 	probe:		dhdpcie_pci_probe,
+ 	remove:		dhdpcie_pci_remove,
+ 	.driver.pm = &dhd_pcie_pm_ops,
++	.driver.suppress_bind_attrs = true,
+ 	shutdown:	dhdpcie_pci_shutdown,
+ };
+ 
+@@ -1715,6 +1716,27 @@
+ int __devinit
+ dhdpcie_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+ {
++	/* No hotplug or reprobe. Only the persistent, owning PCI host
++	 * may expose this endpoint to DHD.
++	 */
++	unsigned int bar;
++	static const resource_size_t bar_sizes[] = { SZ_64K, SZ_4M, SZ_1M };
++
++	if (!dhd_shiba_can_probe(pdev) || pci_is_enabled(pdev) ||
++	    !pdev->bus->self || !pdev->dev.dma_mask)
++		return -ENODEV;
++	for (bar = 0; bar < ARRAY_SIZE(bar_sizes); bar++) {
++		struct resource *res = &pdev->resource[bar * 2];
++
++		if (!res->parent || !res->start || resource_type(res) != IORESOURCE_MEM ||
++		    res->flags & (IORESOURCE_UNSET | IORESOURCE_DISABLED) ||
++		    resource_size(res) != bar_sizes[bar])
++			return -EINVAL;
++	}
++	/* Both streaming buffers and the coherent message rings need 36 bits. */
++	if (dma_set_mask(&pdev->dev, DMA_BIT_MASK(DHD_PCIE_DMA_MASK_FOR_GS101)) ||
++	    dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(DHD_PCIE_DMA_MASK_FOR_GS101)))
++		return -EIO;
+ 
+ 	if (dhdpcie_chipmatch (pdev->vendor, pdev->device)) {
+ 		DHD_ERROR(("%s: chipmatch failed!!\n", __FUNCTION__));
+@@ -1911,25 +1933,17 @@
+ 		snprintf(dhdpcie_info->pciname, sizeof(dhdpcie_info->pciname),
+ 			"dhdpcie:%s", pci_name(pdev));
+ 
+-		if (bus->d2h_intr_method == PCIE_MSI) {
+-			if (dhdpcie_enable_msi(pdev, 1, 1) < 0) {
+-				DHD_ERROR(("%s: dhdpcie_enable_msi() failed\n", __FUNCTION__));
+-				dhdpcie_disable_msi(pdev);
+-				bus->d2h_intr_method = PCIE_INTX;
+-			}
+-		}
+-
+-		if (request_irq(pdev->irq, dhdpcie_isr, IRQF_SHARED,
+-			dhdpcie_info->pciname, bus) < 0) {
+-			DHD_ERROR(("%s: request_irq() failed\n", __FUNCTION__));
+-			if (bus->d2h_intr_method == PCIE_MSI) {
+-				dhdpcie_disable_msi(pdev);
+-			}
+-			return -1;
+-		}
+-		else {
+-			bus->irq_registered = TRUE;
+-		}
++		if (bus->d2h_intr_method != PCIE_MSI ||
++		    dhdpcie_enable_msi(pdev, 1, 1) != 1)
++			return -ENXIO;
++
++		if (!pdev->msi_enabled || !pdev->irq ||
++		    pci_irq_vector(pdev, 0) != pdev->irq ||
++		    request_irq(pdev->irq, dhdpcie_isr, 0, dhdpcie_info->pciname, bus)) {
++			dhdpcie_disable_msi(pdev);
++			return -EIO;
++		}
++		bus->irq_registered = TRUE;
+ 	} else {
+ 		DHD_ERROR(("%s: PCI IRQ is already registered\n", __FUNCTION__));
+ 	}
+@@ -2020,7 +2034,6 @@
+ 			DHD_CONS_ONLY(("%s: Cannot enable PCI device\n", __FUNCTION__));
+ 			break;
+ 		}
+-		pci_set_master(pdev);
+ 		bar0_addr = pci_resource_start(pdev, 0);	/* BAR0 mapped address */
+ 		bar1_addr = pci_resource_start(pdev, 2);	/* BAR1 mapped address */
+ 		bar2_addr = pci_resource_start(pdev, 4);	/* BAR2 mapped address */
+@@ -2303,17 +2316,6 @@
+ 		}
+ #endif /* USE_SMMU_ARCH_MSM */
+ 
+-#ifdef DHD_SET_PCIE_DMA_MASK_FOR_GS101
+-		/* S.SLSI PCIe DMA engine cannot support 64 bit bus address. Hence, set 36 bit */
+-		if (DHD_DMA_SET_MASK(pdev, DMA_BIT_MASK(DHD_PCIE_DMA_MASK_FOR_GS101)) ||
+-			DHD_DMA_SET_COHERENT_MASK(pdev,
+-				DMA_BIT_MASK(DHD_PCIE_DMA_MASK_FOR_GS101))) {
+-			DHD_ERROR(("%s: DMA set %d bit mask failed.\n",
+-				__FUNCTION__, DHD_PCIE_DMA_MASK_FOR_GS101));
+-			return -EINVAL;
+-		}
+-#endif /* DHD_SET_PCIE_DMA_MASK_FOR_GS101 */
+-
+ #ifdef BOARD_STB
+ #define DHD_PCIE_DMA_MASK_FOR_STB 64
+ 		if (DHD_DMA_SET_MASK(pdev, DMA_BIT_MASK(DHD_PCIE_DMA_MASK_FOR_STB)) ||
+@@ -2416,10 +2418,12 @@
+ 				break;
+ 			}
+ 		} else {
+-			bus->pollrate = 1;
+-			DHD_INFO(("%s: PCIe interrupt function is NOT registered "
+-				"due to polling mode\n", __FUNCTION__));
+-		}
++			DHD_ERROR(("%s: refusing to run without MSI\n", __FUNCTION__));
++			break;
++		}
++
++		/* Enable DMA only after the DMA mask and MSI are established. */
++		pci_set_master(pdev);
+ 
+ 		/* set private data for pci_dev */
+ 		pci_set_drvdata(pdev, dhdpcie_info);
+@@ -2428,19 +2432,9 @@
+ 		dhdpcie_bar1_window_switch_enab(bus);
+ 		dhd_init_bar1_switch_lock(bus);
+ 
+-		if (dhd_download_fw_on_driverload) {
+-			if (dhd_bus_start(bus->dhd)) {
+-				DHD_ERROR(("%s: dhd_bus_start() failed\n", __FUNCTION__));
+-				if (!allow_delay_fwdl)
+-					break;
+-			}
+-		} else {
+-			/* Set ramdom MAC address during boot time */
+-			get_random_bytes(&bus->dhd->mac.octet[3], 3);
+-			/* Adding BRCM OUI */
+-			bus->dhd->mac.octet[0] = 0;
+-			bus->dhd->mac.octet[1] = 0x90;
+-			bus->dhd->mac.octet[2] = 0x4C;
++		if (!dhd_download_fw_on_driverload || dhd_bus_start(bus->dhd)) {
++			DHD_ERROR(("%s: firmware initialization failed\n", __FUNCTION__));
++			break;
+ 		}
+ 
+ #if defined(WBRC) && defined(BCMDHD_MODULAR)
+@@ -2498,9 +2492,13 @@
+ 	}
+ #endif /* USE_SMMU_ARCH_MSM */
+ 
++	pci_set_drvdata(pdev, NULL);
+ 	if (dhdpcie_info)
+ 		dhdpcie_detach(dhdpcie_info);
+-	pci_disable_device(pdev);
++	if (pci_is_enabled(pdev)) {
++		pci_clear_master(pdev);
++		pci_disable_device(pdev);
++	}
+ 	if (osh)
+ 		osl_detach(osh);
+ 
+diff --git a/wl_cfg80211.c b/wl_cfg80211.c
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -164,8 +164,8 @@
+ module_param(mscs_offload, uint, 0660);
+ 
+ #if defined(WL_MLO)
+-uint mlo_sta_disable = false;
+-module_param(mlo_sta_disable, uint, 0660);
++/* Shared vendor structures require WL_MLO even on a single link. */
++static const bool mlo_sta_disable = true;
+ #endif /* defined(WL_MLO) */
+ 
+ #if defined(WL_IDAUTH) || defined(WL_SAE_OFFLOAD)
+@@ -334,7 +334,7 @@
+ #define NUM_DIFF_CHANNELS 2
+ 
+ static const struct ieee80211_iface_combination
+-common_iface_combinations[] = {
++common_iface_combinations[] __maybe_unused = {
+ 	{
+ 	.num_different_channels = NUM_DIFF_CHANNELS,
+ 	/*
+@@ -12638,13 +12638,6 @@
+ #endif
+ 
+ static struct cfg80211_ops wl_cfg80211_ops = {
+-	.add_virtual_intf = wl_cfg80211_add_virtual_iface,
+-	.del_virtual_intf = wl_cfg80211_del_virtual_iface,
+-	.change_virtual_intf = wl_cfg80211_change_virtual_iface,
+-#if defined(WL_CFG80211_P2P_DEV_IF)
+-	.start_p2p_device = wl_cfgp2p_start_p2p_device,
+-	.stop_p2p_device = wl_cfgp2p_stop_p2p_device,
+-#endif /* WL_CFG80211_P2P_DEV_IF */
+ 	.scan = wl_cfg80211_scan,
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0))
+ 	.abort_scan = wl_cfg80211_abort_scan,
+@@ -13134,38 +13127,7 @@
+ 	wdev->wiphy->max_sched_scan_reqs = 1;
+ #endif /* LINUX_VER < 4.12 */
+ #endif /* WL_SCHED_SCAN */
+-	wdev->wiphy->interface_modes =
+-		BIT(NL80211_IFTYPE_STATION)
+-		| BIT(NL80211_IFTYPE_ADHOC)
+-#if (!defined(WL_ENABLE_P2P_IF) && !defined(WL_CFG80211_P2P_DEV_IF)) || \
+-	(defined(WL_CFG80211_MONITOR))
+-	/*
+-	 * This monitor mode support creates an issue in registering
+-	 * Action frame for P2P-GO, this was leading an error in receiving
+-	 * action frames to GO interface.Keeping the code here because
+-	 * monitor mode code has kept as it is in other modules,
+-	 * though we are not supporting this mode.
+-	 */
+-		| BIT(NL80211_IFTYPE_MONITOR)
+-#endif /* !WL_ENABLE_P2P_IF && !WL_CFG80211_P2P_DEV_IF */
+-#if defined(WL_IFACE_COMB_NUM_CHANNELS) || \
+-	defined(WL_CFG80211_P2P_DEV_IF)
+-		| BIT(NL80211_IFTYPE_P2P_CLIENT)
+-		| BIT(NL80211_IFTYPE_P2P_GO)
+-#endif /* WL_IFACE_COMB_NUM_CHANNELS || WL_CFG80211_P2P_DEV_IF */
+-#if defined(WL_CFG80211_P2P_DEV_IF)
+-		| BIT(NL80211_IFTYPE_P2P_DEVICE)
+-#endif /* WL_CFG80211_P2P_DEV_IF */
+-		| BIT(NL80211_IFTYPE_AP);
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0)) && \
+-	(defined(WL_IFACE_COMB_NUM_CHANNELS) || \
+-	defined(WL_CFG80211_P2P_DEV_IF))
+-	WL_DBG(("Setting interface combinations for common mode\n"));
+-	wdev->wiphy->iface_combinations = common_iface_combinations;
+-	wdev->wiphy->n_iface_combinations =
+-		ARRAY_SIZE(common_iface_combinations);
+-#endif /* LINUX_VER >= 3.0 && (WL_IFACE_COMB_NUM_CHANNELS || WL_CFG80211_P2P_DEV_IF) */
++	wdev->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+ #if defined(WL_CFG80211_AKM_TYPES_BKPORT) || (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0))
+ 	wdev->wiphy->iftype_akm_suites = iftype_akm_suites;
+ 	wdev->wiphy->num_iftype_akm_suites =
+@@ -19199,11 +19161,6 @@
+ 		if (cfg->wdev) {
+ 			ret = wl_cfgp2p_supported(cfg, ndev);
+ 			if (ret > 0) {
+-#if !defined(WL_ENABLE_P2P_IF)
+-				cfg->wdev->wiphy->interface_modes |=
+-					(BIT(NL80211_IFTYPE_P2P_CLIENT)|
+-					BIT(NL80211_IFTYPE_P2P_GO));
+-#endif /* !WL_ENABLE_P2P_IF */
+ 				if ((err = wl_cfgp2p_init_priv(cfg)) != 0)
+ 					goto fail;
+ 
+@@ -21166,7 +21123,8 @@
+ #endif /* WL_NAN  */
+ 
+ #ifdef WL_MLO
+-	wl_get_mlo_cap(ndev);
++	if (!mlo_sta_disable)
++		wl_get_mlo_cap(ndev);
+ #endif /* WL_MLO */
+ 
+ #ifdef WL_SAR_TX_POWER
+diff --git a/wl_cfgvendor.c b/wl_cfgvendor.c
+--- a/wl_cfgvendor.c
++++ b/wl_cfgvendor.c
+@@ -15331,8 +15331,9 @@
+ 	WL_INFORM_MEM(("Vendor: Register BRCM cfg80211 vendor cmd(0x%x) interface \n",
+ 		NL80211_CMD_VENDOR));
+ 
+-	wiphy->vendor_commands	= wl_vendor_cmds;
+-	wiphy->n_vendor_commands = ARRAY_SIZE(wl_vendor_cmds);
++	/* Keep the event table, but expose only standard nl80211 operations. */
++	wiphy->vendor_commands = NULL;
++	wiphy->n_vendor_commands = 0;
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0))
+ 	wl_cfgvendor_apply_cmd_policy(wiphy);

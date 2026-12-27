@@ -290,6 +290,8 @@ static void dw_handle_msi_irq(struct dw_pcie_rp *pp)
 	dbi[0x830 / 4] &= ~1U;
 }
 
+#define IS_ENABLED(x) IS_ENABLED_##x
+#define IS_ENABLED_CONFIG_SHIBA_WLAN_CLIENT 0
 #include "shiba-wlan-msi.h"
 
 static struct shiba_wlan_msi m;
@@ -528,6 +530,7 @@ static void receiver_cases(void)
 #undef dev_err
 #define CONFIG_SHIBA_WLAN_MSI 1
 #define CONFIG_PCIEASPM 1
+#undef IS_ENABLED
 #define IS_ENABLED(x) (x)
 #define atomic_t int
 #define ATOMIC_INIT(v) (v)
