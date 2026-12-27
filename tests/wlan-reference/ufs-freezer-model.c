@@ -8,14 +8,18 @@
 #include <string.h>
 
 typedef unsigned long long u64;
+typedef unsigned char u8;
+typedef unsigned short u16;
 typedef u64 sector_t;
-enum { UFSHCD_STATE_OPERATIONAL = 1, TYPE_DISK, SHOST_RUNNING, RPM_ACTIVE };
+enum { UFSHCD_STATE_OPERATIONAL = 1, TYPE_DISK, SHOST_RUNNING, RPM_ACTIVE, TYPE_WLUN };
+enum { UFS_UPIU_WLUN_ID = 0x80, UFS_UPIU_UFS_DEVICE_WLUN = 0xd0, SCSI_W_LUN_BASE = 0xc100 };
 enum scsi_device_state { SDEV_RUNNING = 1, SDEV_QUIESCE };
 typedef unsigned int blk_mq_req_flags_t;
 enum { BLK_MQ_REQ_NOWAIT = 1, BLK_MQ_REQ_PM = 4 };
 enum { LUNS = 4 };
 static struct task_struct { bool plug; } task, other;
 #define current (&task)
+#include "owner.h"
 struct device_node { int refs; };
 struct device_driver { const char *name; };
 struct device {
@@ -61,6 +65,8 @@ struct ufs_hba {
 	struct scsi_device *ufs_device_wlun;
 	bool mcq_enabled, is_powered, scsi_host_added, shutting_down;
 	bool is_sys_suspended, pm_op_in_progress, active_uic_cmd, uic_async_done;
+	bool host_sem, is_irq_enabled;
+	struct { bool b_rpm_dev_flush_capable; } dev_info;
 	int ufshcd_state, uic_cmd_mutex, outstanding_lock;
 	unsigned long outstanding_tasks, outstanding_reqs;
 	struct { int lock; bool closed, owner; } shiba_rpmb;
@@ -88,6 +94,15 @@ static struct scsi_device *order[] = {
 };
 static struct gendisk media[LUNS];
 static struct device_driver sd = { .name = "sd" };
+static struct device_driver wl_driver = { .name = "ufs_device_wlun" };
+static struct device *const wdev = &wlun.sdev_gendev;
+static bool host_pinned, wl_pinned;
+static struct device *fail_pin;
+static int pin_error;
+static bool fail_sem, owner_busy, wl_removed;
+static int sem_attempts;
+static char calls[5];
+static unsigned int fail_calls;
 static bool scanning;
 static struct device *locked;
 static int platform_bus_type, host_lock;
@@ -96,8 +111,10 @@ static struct ufs_hba controller;
 static enum fault fault, on_exit;
 static struct shiba_ufs_counts delta;
 static int lock_depth, holds, samples, snapshots;
-static char report[256];
-#define DRAINED "shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
+static char report[512];
+#define DRAINED \
+	"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n" \
+	"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
 
 static struct device_node *of_find_node_by_path(const char *path)
 {
@@ -163,6 +180,11 @@ static bool device_trylock(struct device *dev)
 			return false;
 	} else {
 		assert(scanning && host.refs == 1);
+		if (dev == wdev) {
+			assert(wlun.refs == 1);
+			if (wl_removed)
+				controller.ufs_device_wlun = NULL;
+		}
 		if (dev->busy)
 			return false;
 	}
@@ -172,6 +194,7 @@ static bool device_trylock(struct device *dev)
 
 static void device_unlock(struct device *dev)
 {
+	assert(!host_pinned && !wl_pinned && !controller.host_sem);
 	drop(dev, locked, 1);
 	locked = NULL;
 }
@@ -206,6 +229,11 @@ static unsigned long irqsave(int *lock)
 {
 	assert(!irq_lock);
 	irq_lock = lock;
+	if (locked == wdev) {
+		assert(scanning && (lock == &host_lock || lock == &controller.shiba_rpmb.lock));
+		take(lock, lock, 2, false);
+		return 2;
+	}
 	if (lock_depth) {
 		take(lock, &host_lock, 3, false);
 		return 3;
@@ -220,14 +248,16 @@ static unsigned long irqsave(int *lock)
 #define spin_trylock(l) take(l, &controller.outstanding_lock, 4, fault == OUTSTANDING_BUSY)
 #define spin_unlock(l) do { drop(l, &controller.outstanding_lock, 4); snapshots++; } while (0)
 
-#define dev_get_drvdata(d) (assert(lock_depth == 1 && locked == (d)), (d)->drvdata)
+#define dev_get_drvdata(d) (assert(lock_depth == 1 && (locked == (d) || \
+	((d) == &device && locked == wdev && host_pinned && wl_pinned))), (d)->drvdata)
 #define shiba_ufs_data_guard_active() (fault != NO_GUARD)
 #define shiba_ufs_controller_matches(d) ((d) == &device && fault != WRONG_CONTROLLER)
 #define shiba_ufs_root_write_enabled() (fault != NO_ROOT)
 #define ufshcd_is_link_active(h) ((h) == &controller && fault != LINK_OFF)
 #define ufshcd_is_ufs_dev_active(h) ((h) == &controller && fault != UFS_OFF)
 #define ufshcd_eh_in_progress(h) (assert((h) == &controller), fault == RECOVERY)
-#define scsi_host_busy(s) (assert((s) == &host && lock_depth == 3), fault == SCSI_BUSY)
+#define scsi_host_busy(s) (assert((s) == &host && irq_lock == &host_lock && \
+	lock_depth == (locked == wdev ? 2 : 3)), fault == SCSI_BUSY)
 
 static bool pm_runtime_active(struct device *dev)
 {
@@ -263,8 +293,8 @@ static void inject(enum fault f)
 		controller.shiba_submitted.scsi = 0;
 }
 
-/* Discovery uses the host list, deliberately out of LUN order. The two
- * well-known LUNs and pseudo device must never gain references.
+/* Discovery uses the host list, deliberately out of LUN order. Only the
+ * callback trial may acquire the device WLUN. RPMB must remain untouched.
  */
 #define shost_priv(h) ((h)->priv)
 #define scsi_get_host_state(h) ((h)->state)
@@ -288,6 +318,7 @@ static void inject(enum fault f)
 #define get_disk_ro(d) ((d)->ro)
 #define get_capacity(d) ((d)->capacity)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 
 static struct Scsi_Host *scsi_host_get(struct Scsi_Host *h)
 {
@@ -306,10 +337,16 @@ static void scsi_host_put(struct Scsi_Host *h)
 	h->refs--;
 }
 
+static void check_pm_window(void);
+
 static int scsi_device_get(struct scsi_device *s)
 {
 	assert(scanning && irq_lock == &host_lock);
-	assert(!s->pseudo && !scsi_is_wlun(s->lun) && !s->refs);
+	assert(!s->pseudo && !s->refs);
+	if (s == &wlun)
+		check_pm_window();
+	else
+		assert(!scsi_is_wlun(s->lun));
 	if (s->get_failed)
 		return -ENODEV;
 	s->refs++;
@@ -319,6 +356,8 @@ static int scsi_device_get(struct scsi_device *s)
 static void scsi_device_put(struct scsi_device *s)
 {
 	assert(!lock_depth && host.refs == 1 && s->refs == 1);
+	if (s == &wlun)
+		check_pm_window();
 	s->refs--;
 }
 
@@ -546,10 +585,123 @@ static void blk_queue_exit(struct request_queue *q)
 	entered = NULL;
 }
 
+/* Callback trial. The only legal window is after all PM-only probes and
+ * the third controller snapshot, before the first SCSI resume.
+ */
+static void check_pm_window(void)
+{
+	assert(snapshots == 3 && noio && scanning && !entered && !resumed);
+	assert(quiesced == LUNS && releases == LUNS && host.refs == 1);
+	for (int i = 0; i < LUNS; i++) {
+		assert(queues[i].probes == 3 && queues[i].pm_only == 1);
+		assert(disks[i].sdev_state == SDEV_QUIESCE && disks[i].quiesced_by == current);
+	}
+}
+
+static int pm_runtime_get_if_active(struct device *dev)
+{
+	check_pm_window();
+	assert(locked == wdev && wlun.refs == 1 && lock_depth == 1);
+	assert(!shiba_ufs_callback_owner && !wl_pinned);
+	assert(dev == (host_pinned ? wdev : &device));
+	if (dev == fail_pin)
+		return pin_error;
+	if (dev == &device)
+		host_pinned = true;
+	else
+		wl_pinned = true;
+	return 1;
+}
+
+static void pm_runtime_put_noidle(struct device *dev)
+{
+	assert(locked == wdev && wlun.refs == 1 && lock_depth == 1);
+	assert(!shiba_ufs_callback_owner && !controller.host_sem && !controller.is_sys_suspended);
+	assert(host_pinned && dev == (wl_pinned ? wdev : &device));
+	if (dev == wdev)
+		wl_pinned = false;
+	else
+		host_pinned = false;
+}
+
+static int down_trylock(bool *sem)
+{
+	assert(sem == &controller.host_sem && !*sem && !sem_attempts);
+	sem_attempts++;
+	if (fail_sem)
+		return 1;
+	*sem = true;
+	return 0;
+}
+
+static void up(bool *sem)
+{
+	assert(sem == &controller.host_sem && *sem && !controller.is_sys_suspended);
+	*sem = false;
+}
+
+/* The real callback can return from inside scoped_guard. */
+static void end_guard(unsigned long *depth)
+{
+	assert(irq_lock == &host_lock && *depth == 2);
+	spin_unlock_irqrestore(&host_lock, *depth);
+}
+#define scoped_guard(kind, l) \
+	for (unsigned long depth __attribute__((cleanup(end_guard))) = irqsave(l), \
+	     once = 1; once; once = 0)
+
+#define IS_ENABLED(x) defined_##x
+#define defined_CONFIG_SHIBA_WLAN_FREEZER_TEST 1
+#define defined_CONFIG_SHIBA_RAM_UFS_TEST 0
+#define defined_CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP 0
+#define pm_runtime_suspended(d) ((d)->inactive)
+#define ufshcd_is_ufs_dev_sleep(h) (assert(false), false)
+#define ufshcd_suspend(...) (assert(false), -EINVAL)
+#define ufshcd_resume(...) (assert(false), -EINVAL)
+#define __ufshcd_wl_suspend(...) (assert(false), -EINVAL)
+#define __ufshcd_wl_resume(...) (assert(false), -EINVAL)
+#define to_scsi_device(d) (assert((d) == wdev), &wlun)
+#define dev_err(...) ((void)0)
+
+/* Use the timestamp and trace hooks as callback boundaries. Simulate IRQ
+ * loss for exactly the selected callbacks, leaving the unwind path live.
+ */
+typedef int ktime_t;
+static int begin_callback(void)
+{
+	check_pm_window();
+	assert(locked == wdev && wlun.refs == 1 && lock_depth == 1);
+	assert(host_pinned && wl_pinned && shiba_ufs_callback_owner == current);
+	assert(controller.host_sem == !!*calls && controller.is_sys_suspended == !!*calls);
+	assert(strlen(calls) < 4 && controller.is_irq_enabled);
+	controller.is_irq_enabled = !(fail_calls & (1U << strlen(calls)));
+	return strlen(calls);
+}
+
+static void end_callback(struct ufs_hba *hba, int ret, int index, char phase)
+{
+	assert(hba == &controller && index == (int)strlen(calls));
+	assert(ret == (hba->is_irq_enabled ? 0 : -EBUSY));
+	assert(hba->host_sem == !(phase == 'A' && ret));
+	assert(hba->is_sys_suspended == hba->host_sem);
+	assert(!irq_lock && lock_depth == 1 && locked == wdev);
+	hba->is_irq_enabled = true;
+	calls[index] = phase;
+}
+
+#define ktime_get() begin_callback()
+#define trace_ufshcd_wl_suspend(h, ret, ...) end_callback(h, ret, start, 'A')
+#define trace_ufshcd_system_suspend(h, ret, ...) end_callback(h, ret, start, 'B')
+#define trace_ufshcd_system_resume(h, ret, ...) end_callback(h, ret, start, 'C')
+#define trace_ufshcd_wl_resume(h, ret, ...) end_callback(h, ret, start, 'D')
+
 static void check_released(void)
 {
 	assert(starts == releases && !noio && !scanning && !host.refs && !locked && !irq_lock);
 	assert(quiesced == resumed && !entered && !synced && !state_lock);
+	assert(!wlun.refs && !host_pinned && !wl_pinned && !controller.host_sem);
+	assert(shiba_ufs_callback_owner == (owner_busy ? &other : NULL));
+	assert(controller.is_sys_suspended == (fault == SUSPENDED));
 	for (int i = 0; i < LUNS; i++) {
 		assert(!disks[i].refs && queues[i].mq_freeze_depth == (i == external));
 		if (starts) {
@@ -566,6 +718,7 @@ static void msleep(unsigned int ms)
 	assert(ms == 6000 && !holds);
 	assert(starts == LUNS && waits == LUNS && snapshots == 3 && samples == 4);
 	assert(quiesced == LUNS);
+	assert(sem_attempts == 1 && !strcmp(calls, "ABCD"));
 	for (int i = 0; i < LUNS; i++)
 		assert(queues[i].probes == 0xf);
 	check_released();
@@ -587,6 +740,7 @@ static void msleep(unsigned int ms)
 } while (0)
 
 #include "ufs-freezer.h"
+#include "ufs-retained.h"
 
 static void setup(enum fault entry, enum fault exit, struct shiba_ufs_counts changes)
 {
@@ -603,12 +757,20 @@ static void setup(enum fault entry, enum fault exit, struct shiba_ufs_counts cha
 	during = (struct shiba_ufs_counts){ 0 };
 	jiffies = ULONG_MAX - 3;
 	task.plug = false;
-	controller = (struct ufs_hba){ .shiba_rpmb.closed = true };
+	controller = (struct ufs_hba){ .shiba_rpmb.closed = true, .is_irq_enabled = true };
+	fail_pin = NULL;
+	pin_error = sem_attempts = fail_calls = 0;
+	fail_sem = owner_busy = wl_removed = false;
+	shiba_ufs_callback_owner = NULL;
+	memset(calls, 0, sizeof(calls));
 	host = (struct Scsi_Host){
 		.host_lock = &host_lock, .dma_dev = &device,
 		.priv = &controller, .state = SHOST_RUNNING,
 	};
-	wlun.lun = 0xc150;
+	wlun = (struct scsi_device){
+		.host = &host, .lun = 0xc150, .is_visible = true, .type = TYPE_WLUN,
+		.sdev_state = SDEV_RUNNING, .sdev_gendev.driver = &wl_driver,
+	};
 	rpmb.lun = 0xc144;
 	pseudo.pseudo = true;
 	for (int i = 0; i < LUNS; i++) {
@@ -659,6 +821,103 @@ static void refused(int expected_starts, int expected_waits)
 	assert(execute() == -EBUSY && !holds);
 	assert(starts == expected_starts && waits == expected_waits);
 	assert(!strcmp(report, "shiba-ufs: queue drain or release not verified\n"));
+}
+
+static void check_retained(void)
+{
+	const struct shiba_ufs_counts idle = { 0 };
+
+#define REJECT(change) do { \
+	setup(OK, OK, idle); \
+	change; \
+	refused(LUNS, LUNS); \
+	assert(!*calls && !sem_attempts && snapshots == 3); \
+} while (0)
+	REJECT(wlun.get_failed = true);
+	REJECT(wdev->busy = true);
+	REJECT(wlun.host = NULL);
+	REJECT(wlun.channel = 1);
+	REJECT(wlun.id = 1);
+	REJECT(wlun.lun = rpmb.lun);
+	REJECT(wlun.type = TYPE_DISK);
+	REJECT(wlun.is_visible = false);
+	REJECT(wlun.sdev_state = SDEV_QUIESCE);
+	REJECT(wlun.quiesced_by = &other);
+	REJECT(wdev->driver = NULL);
+	REJECT(wdev->driver = &sd);
+	REJECT(wl_removed = true);
+	REJECT(owner_busy = true; shiba_ufs_callback_owner = &other);
+	for (int error = -EINVAL; error <= 0; error += EINVAL) {
+		REJECT(fail_pin = &device; pin_error = error);
+		REJECT(fail_pin = wdev; pin_error = error);
+	}
+#undef REJECT
+	setup(OK, OK, idle);
+	fail_sem = true;
+	refused(LUNS, LUNS);
+	assert(sem_attempts == 1 && !*calls);
+
+	/* Failed device suspend gets no resume. Failed host suspend still
+	 * requires device resume. Also fail both callbacks during unwind.
+	 */
+	static const struct { unsigned int mask; const char *expected; } cases[] = {
+		{ 1, "A" }, { 2, "ABD" }, { 4, "ABCD" }, { 8, "ABCD" },
+		{ 2 | 4, "ABD" }, { 4 | 8, "ABCD" },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		setup(OK, OK, idle);
+		fail_calls = cases[i].mask;
+		refused(LUNS, LUNS);
+		assert(sem_attempts == 1 && !strcmp(calls, cases[i].expected));
+	}
+
+	/* Recheck the callback predicate in isolation. These conditions can
+	 * change between sampling the controller and dispatching a callback.
+	 */
+	setup(OK, OK, idle);
+	device.refs = host.refs = wlun.refs = 1;
+	scanning = true;
+	assert(device_trylock(wdev));
+#define RETAINED() shiba_ufs_retained(&controller, "device suspend", false, false)
+	assert(RETAINED() == -EBUSY);
+	shiba_ufs_callback_owner = &other;
+	assert(RETAINED() == -EBUSY);
+	shiba_ufs_callback_owner = current;
+	assert(!RETAINED());
+	assert(shiba_ufs_retained(&controller, NULL, false, true) == -EBUSY);
+	assert(shiba_ufs_retained(&controller, NULL, true, false) == -EBUSY);
+#define BUSY(flag) do { \
+	flag = true; \
+	assert(RETAINED() == -EBUSY); \
+	flag = false; \
+} while (0)
+	BUSY(host.recovery);
+	BUSY(controller.eeh_work);
+	BUSY(controller.pm_op_in_progress);
+	BUSY(controller.shutting_down);
+	BUSY(controller.dev_info.b_rpm_dev_flush_capable);
+	BUSY(device.inactive);
+	BUSY(wdev->inactive);
+	BUSY(controller.outstanding_tasks);
+	BUSY(controller.outstanding_reqs);
+#undef BUSY
+	static const enum fault faults[] = {
+		NO_ROOT, NO_GUARD, WRONG_CONTROLLER, NO_WLUN, POWER_OFF, SUSPENDED,
+		NON_OPERATIONAL, LINK_OFF, UFS_OFF, SCSI_BUSY, RECOVERY,
+	};
+	for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+		inject(faults[i]);
+		assert(RETAINED() == -EBUSY);
+	}
+	inject(OK);
+	assert(!RETAINED());
+#undef RETAINED
+	shiba_ufs_callback_owner = NULL;
+	device_unlock(wdev);
+	scanning = false;
+	device.refs = host.refs = wlun.refs = 0;
+	check_released();
+	puts("UFS retained: WLUN, PM pins, callback order, guard and failure unwind checks passed");
 }
 
 static void check_queues(void)
@@ -812,6 +1071,7 @@ int main(void)
 	check_deltas(0);
 	check_deltas(32);
 	check_queues();
+	check_retained();
 	printf("UFS freezer: lookup, %d faults at each endpoint, 16 delta combinations at two widths passed\n",
 	       ZERO_SCSI - DEVICE_BUSY + 1);
 	return 0;

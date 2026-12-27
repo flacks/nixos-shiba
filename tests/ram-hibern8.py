@@ -66,6 +66,7 @@ typedef uint8_t u8;
 #define CONFIG_SHIBA_RAM_UFS_TEST 1
 #define IS_ENABLED(x) defined_##x
 #define defined_CONFIG_SHIBA_RAM_UFS_TEST 1
+#define defined_CONFIG_SHIBA_WLAN_FREEZER_TEST 0
 #ifdef CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP
 #define defined_CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP 1
 #else

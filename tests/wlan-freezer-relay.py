@@ -19,14 +19,17 @@ notes = fixture["notes"]
 profile = wifi["station"]("test-only", "synthetic-profile", False)
 online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 START = b"shiba wlan: activation complete\n"
+RETAINED_MARKER = b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n"
 OLD_QUEUE_MARKER = b"shiba-ufs: queues drained=4 released=4\n"
 QUEUE_MARKER = b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
 FROZEN_MARKER = b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu"
+RETAINED = b"[  104.706330] " + RETAINED_MARKER
 QUEUES = b"[  104.706352] " + QUEUE_MARKER
 QUIET = b"[  104.706437] shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0\n"
 TOTALS = b"[  104.706400] shiba-ufs: totals scsi=4097 mgmt=20 tm=0 uic=82\n"
 COUNTERS = TOTALS + QUIET
-REPORT = QUEUES + COUNTERS
+QUEUE_REPORT = QUEUES + COUNTERS
+REPORT = RETAINED + QUEUE_REPORT
 THAW = b"task freezer cycle=1 thawed host idle\n"
 BAD_COUNTERS = (
     b"", TOTALS, QUIET, QUIET + TOTALS, TOTALS + COUNTERS, COUNTERS + TOTALS, COUNTERS + QUIET,
@@ -37,8 +40,8 @@ BAD_COUNTERS = (
     COUNTERS + QUIET.replace(b"scsi=0", b"scsi=2"),
     TOTALS + QUIET.replace(b"tm=0", b"tm=1").rstrip() + b" " + QUIET,
 )
-BAD_EVENTS = (
-    b"", COUNTERS, QUEUES + REPORT, TOTALS + QUEUES + QUIET, COUNTERS + QUEUES,
+BAD_QUEUE_REPORTS = (
+    b"", COUNTERS, QUEUES + QUEUE_REPORT, TOTALS + QUEUES + QUIET, COUNTERS + QUEUES,
     OLD_QUEUE_MARKER + COUNTERS,
     QUEUES.replace(b"quiesced=4 pm_only=4", b"pm_only=4 quiesced=4") + COUNTERS,
     QUEUES.replace(b" pm_only=4", b"") + COUNTERS,
@@ -47,6 +50,15 @@ BAD_EVENTS = (
       for count in (b"3", b"5")),
     QUEUES.rstrip() + b" unexpected\n" + COUNTERS,
     *(QUEUES + counters for counters in BAD_COUNTERS),
+)
+BAD_EVENTS = (
+    b"", QUEUE_REPORT, RETAINED + REPORT, QUEUES + RETAINED + COUNTERS, REPORT + RETAINED,
+    RETAINED.replace(b"host_suspend=1 host_resume=1", b"host_resume=1 host_suspend=1") + QUEUE_REPORT,
+    RETAINED.rstrip() + b" unexpected\n" + QUEUE_REPORT,
+    *(RETAINED.replace(field + b"=1", field + b"=" + count) + QUEUE_REPORT
+      for field in (b"device_suspend", b"host_suspend", b"host_resume", b"device_resume")
+      for count in (b"0", b"2")),
+    *(RETAINED + report for report in BAD_QUEUE_REPORTS),
 )
 offline = online.replace(b'"ipv4":true', b'"ipv4":false')
 interpreter = "/nix/store/" + "c" * 32 + "-python3-minimal-3.14.8/bin/python3"
@@ -83,7 +95,7 @@ class FreezerRelay(unittest.TestCase):
         self.enabled = (self.config.read_bytes() + b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n"
                         b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y\nCONFIG_FREEZER=y\n")
         self.config.write_bytes(self.enabled)
-        base.write("Image", notes + QUEUE_MARKER + b"\0" + FROZEN_MARKER)
+        base.write("Image", notes + RETAINED_MARKER + b"\0" + QUEUE_MARKER + b"\0" + FROZEN_MARKER)
         self.programs = {
             client: f"#!{interpreter} -IB\n".encode(),
             client.with_name("shiba-wifi-boot"): b"helper",
@@ -181,18 +193,26 @@ class FreezerRelay(unittest.TestCase):
         self.refused()
 
     def test_old_observer_without_queue_drain(self):
-        self.base.write("Image", notes + FROZEN_MARKER)
+        self.base.write("Image", notes + RETAINED_MARKER + b"\0" + FROZEN_MARKER)
         self.refused()
+
+    def test_require_one_retained_marker(self):
+        for marker in (b"", RETAINED_MARKER * 2, RETAINED_MARKER.rstrip(),
+                       RETAINED_MARKER.replace(b"device_resume=1", b"device_resume=0"),
+                       RETAINED_MARKER + b"shiba-ufs: retained\n"):
+            with self.subTest(marker=marker):
+                self.base.write("Image", notes + marker + b"\0" + QUEUE_MARKER + b"\0" + FROZEN_MARKER)
+                self.refused()
 
     def test_require_one_quiesce_marker(self):
         for marker in (OLD_QUEUE_MARKER, OLD_QUEUE_MARKER + QUEUE_MARKER, QUEUE_MARKER * 2,
                        QUEUE_MARKER.replace(b"released=4", b"released=40")):
             with self.subTest(marker=marker):
-                self.base.write("Image", notes + marker + b"\0" + FROZEN_MARKER)
+                self.base.write("Image", notes + RETAINED_MARKER + b"\0" + marker + b"\0" + FROZEN_MARKER)
                 self.refused()
 
     def test_kernel_missing_frozen_marker(self):
-        self.base.write("Image", notes + QUEUE_MARKER)
+        self.base.write("Image", notes + RETAINED_MARKER + b"\0" + QUEUE_MARKER)
         self.refused()
 
     def test_notes(self):
@@ -255,15 +275,17 @@ class FreezerRelay(unittest.TestCase):
         self.base.write("log", START + THAW + START + REPORT + REPORT + second + START)
         self.refused()
 
-    def test_queue_drain_must_follow_activation(self):
+    def test_retained_must_follow_activation(self):
         self.args.round = 2
-        self.base.write("log", QUEUES + START + COUNTERS + THAW + START)
+        self.base.write("log", RETAINED + START + QUEUE_REPORT + THAW + START)
         self.refused()
 
     def test_unfinished_queue_window(self):
         self.args.round = 2
-        self.base.write("log", START + REPORT + THAW + START + QUEUES)
-        self.refused()
+        for partial in (RETAINED, RETAINED + QUEUES):
+            with self.subTest(partial=partial):
+                self.base.write("log", START + REPORT + THAW + START + partial)
+                self.refused()
 
     def test_require_active_disks_before_credentials(self):
         for disk in ("sda", "sdb", "sdc", "sdd"):

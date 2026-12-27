@@ -38,8 +38,11 @@ and the installed generation live on `nixos-root`.
   seven times. Direct reads and Wi-Fi traffic passed after every thaw.
   A [SCSI quiesce test](docs/wlan-driver.md#scsi-quiesce-results) then
   verified PM-only admission and recovery on all four disks over seven
-  more cycles. The installed kernel still starts the radio once per
-  boot and keeps suspend disabled.
+  more cycles. A [powered UFS test](docs/wlan-driver.md#powered-ufs-callback-results)
+  ran the device and host callbacks seven times while the disks were
+  quiesced. Wi-Fi rejoined and carried traffic after every thaw.
+  The installed kernel still starts the radio once per boot and
+  keeps suspend disabled.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8

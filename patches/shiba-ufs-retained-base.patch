@@ -1,0 +1,244 @@
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -10988,6 +11327,155 @@
+ #endif
+ 
+ #ifdef CONFIG_PM_SLEEP
++/*
++ * On Zuma even PM level zero invokes the vendor reset hook. Keep the
++ * controller and device powered during the RAM test. Check for an
++ * active link outside the optional Hibern8 interval. The WLUN holds
++ * host_sem between SCSI quiesce and resume.
++ */
++static int shiba_ufs_retained(struct ufs_hba *hba, const char *phase,
++			      bool suspended, bool asleep)
++{
++	if (!shiba_ram_s2idle_active() || !shiba_ufs_data_guard_active() ||
++	    !shiba_ufs_controller_matches(hba->dev) || !hba->ufs_device_wlun ||
++	    pm_runtime_suspended(hba->dev) ||
++	    pm_runtime_suspended(&hba->ufs_device_wlun->sdev_gendev))
++		return -EBUSY;
++
++	scoped_guard(spinlock_irqsave, hba->host->host_lock) {
++		if (!hba->is_powered || hba->is_sys_suspended != suspended ||
++		    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
++		    !ufshcd_is_link_active(hba) ||
++		    !(asleep ? ufshcd_is_ufs_dev_sleep(hba) : ufshcd_is_ufs_dev_active(hba)) ||
++		    ufshcd_is_ufs_dev_busy(hba) || hba->outstanding_reqs ||
++		    ufshcd_eh_in_progress(hba))
++			return -EBUSY;
++	}
++
++	if (phase)
++		pr_info("shiba-ram-ufs: %s %s and idle\n", phase, asleep ? "sleep" : "active");
++	return 0;
++}
++
++#ifdef CONFIG_SHIBA_RAM_UFS_HIBERN8
++/*
++ * Use the usual Hibern8 helpers (including Exynos local clock control).
++ * Leave pm_op_in_progress clear so command failures schedule normal error
++ * handling. Never wait for that work here: the WLUN holds host_sem.
++ */
++static int shiba_h8_exit(struct ufs_hba *hba)
++{
++	int ret;
++
++	if (!ufshcd_is_link_hibern8(hba))
++		return -EIO;
++	ret = ufshcd_uic_hibern8_exit(hba);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++	ufshcd_set_link_active(hba);
++	return 0;
++}
++
++static int shiba_h8_suspend(struct ufs_hba *hba)
++{
++	int cycles = hba->shiba_h8.cycles;
++	int ret;
++
++	if (cycles < 0 || cycles >= 5 || hba->ufs_stats.hibern8_exit_cnt != (u32)cycles ||
++	    hba->ufs_stats.event[UFS_EVT_HOST_RESET].cnt || !hba->is_irq_enabled ||
++	    hba->pm_op_in_progress || ufshcd_is_auto_hibern8_enabled(hba) ||
++	    ufshcd_is_clkgating_allowed(hba) || ufshcd_is_clkscaling_supported(hba) ||
++	    (ufshcd_readl(hba, REG_INTERRUPT_ENABLE) & UFSHCD_UIC_HIBERN8_MASK) !=
++	    UFSHCD_UIC_HIBERN8_MASK)
++		return -EBUSY;
++
++	ret = ufshcd_link_state_transition(hba, UIC_LINK_HIBERN8_STATE, false);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++
++	if (hba->shiba_h8.irq != UIC_HIBERNATE_ENTER || hba->shiba_h8.cycles != cycles) {
++		/* No paired resume for a callback which returns an error. */
++		ret = shiba_h8_exit(hba);
++		return ret ?: -EIO;
++	}
++	pr_info("shiba-ram-h8: enter cycle=%d irq=%#x\n", cycles + 1, hba->shiba_h8.irq);
++	return 0;
++}
++
++static int shiba_h8_resume(struct ufs_hba *hba)
++{
++	int cycles = hba->shiba_h8.cycles;
++	int ret;
++
++	ret = shiba_h8_exit(hba);
++	if (ret)
++		return ret;
++	if (cycles < 0 || hba->shiba_h8.cycles != cycles ||
++	    hba->shiba_h8.irq != UIC_HIBERNATE_EXIT ||
++	    hba->ufs_stats.hibern8_exit_cnt != (u32)cycles + 1 ||
++	    hba->ufs_stats.event[UFS_EVT_HOST_RESET].cnt)
++		return -EIO;
++
++	WRITE_ONCE(hba->shiba_h8.cycles, cycles + 1);
++	pr_info("shiba-ram-h8: exit cycle=%d irq=%#x\n", cycles + 1, hba->shiba_h8.irq);
++	return 0;
++}
++#endif
++
++#ifdef CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP
++/*
++ * The SCSI device WLUN suspends before the host and resumes after it.
++ * Even if the host never enters Hibern8, undo a completed sleep command
++ * when the link is usable. Never send a command down a failed link.
++ */
++static int shiba_ufs_device_power(struct ufs_hba *hba, bool sleep)
++{
++	enum ufs_dev_pwr_mode mode = sleep ? UFS_SLEEP_PWR_MODE : UFS_ACTIVE_PWR_MODE;
++	int done = hba->shiba_h8.device_cycles;
++	int ret;
++	u8 ssu;
++
++	if (!hba->is_irq_enabled || hba->pm_op_in_progress)
++		return -EBUSY;
++	if (sleep) {
++		if (done < 0 || done >= 5 || hba->shiba_h8.cycles != done ||
++		    hba->ufs_stats.event[UFS_EVT_HOST_RESET].cnt ||
++		    hba->auto_bkops_enabled || hba->dev_info.b_rpm_dev_flush_capable)
++			return -EBUSY;
++	} else {
++		ret = shiba_ufs_retained(hba, NULL, true, true);
++		if (ret)
++			return ret;
++	}
++
++	/* SSU timeout handling must not wait for host_sem held by this WLUN. */
++	WRITE_ONCE(hba->shiba_h8.ssu, 0);
++	hba->pm_op_in_progress = true;
++	ret = ufshcd_set_dev_pwr_mode(hba, mode);
++	hba->pm_op_in_progress = false;
++	if (ret) {
++		ufshcd_force_error_recovery(hba);
++		return ret;
++	}
++
++	ssu = READ_ONCE(hba->shiba_h8.ssu);
++	if (ssu != mode << 4 || hba->curr_dev_pwr_mode != mode) {
++		/* Force host suspend to abort, but keep the WLUN resume paired. */
++		WRITE_ONCE(hba->shiba_h8.cycles, -EIO);
++		pr_err("shiba-ram-ufs: unverified device transition\n");
++		return sleep ? 0 : -EIO;
++	}
++	pr_info("shiba-ram-ufs: device %s cycle=%d ssu=%#x\n",
++		sleep ? "sleep" : "active", done + 1, ssu);
++	if (!sleep) {
++		if (hba->shiba_h8.cycles != done + 1)
++			return -EIO;
++		WRITE_ONCE(hba->shiba_h8.device_cycles, done + 1);
++	}
++	return 0;
++}
++#endif
++
+ static int ufshcd_wl_suspend(struct device *dev)
+ {
+ 	struct scsi_device *sdev = to_scsi_device(dev);
+@@ -10998,10 +11486,21 @@
+ 	hba = shost_priv(sdev->host);
+ 	down(&hba->host_sem);
+ 
+-	if (pm_runtime_suspended(dev))
+-		goto out;
++	if (IS_ENABLED(CONFIG_SHIBA_RAM_UFS_TEST)) {
++		flush_work(&hba->eeh_work);
++		ret = shiba_ufs_retained(hba, "device suspend", false, false);
++#ifdef CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP
++		if (!ret)
++			ret = shiba_ufs_device_power(hba, true);
++		if (ret)
++			WRITE_ONCE(hba->shiba_h8.cycles, -EIO);
++#endif
++	} else {
++		if (pm_runtime_suspended(dev))
++			goto out;
+ 
+-	ret = __ufshcd_wl_suspend(hba, UFS_SYSTEM_PM);
++		ret = __ufshcd_wl_suspend(hba, UFS_SYSTEM_PM);
++	}
+ 	if (ret) {
+ 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__,  ret);
+ 		up(&hba->host_sem);
+@@ -11026,6 +11525,19 @@
+ 
+ 	hba = shost_priv(sdev->host);
+ 
++	if (IS_ENABLED(CONFIG_SHIBA_RAM_UFS_TEST)) {
++#ifdef CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP
++		ret = shiba_ufs_device_power(hba, false);
++		if (!ret)
++			ret = shiba_ufs_retained(hba, "device resume", true, false);
++		if (ret)
++			WRITE_ONCE(hba->shiba_h8.cycles, -EIO);
++#else
++		ret = shiba_ufs_retained(hba, "device resume", true, false);
++#endif
++		goto out;
++	}
++
+ 	if (pm_runtime_suspended(dev))
+ 		goto out;
+ 
+@@ -11141,6 +11653,18 @@
+ 	int ret = 0;
+ 	ktime_t start = ktime_get();
+ 
++	if (IS_ENABLED(CONFIG_SHIBA_RAM_UFS_TEST)) {
++		ret = shiba_ufs_retained(hba, "host suspend", true,
++					 IS_ENABLED(CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP));
++#ifdef CONFIG_SHIBA_RAM_UFS_HIBERN8
++		if (!ret)
++			ret = shiba_h8_suspend(hba);
++		if (ret)
++			WRITE_ONCE(hba->shiba_h8.cycles, -EIO);
++#endif
++		goto out;
++	}
++
+ 	if (pm_runtime_suspended(hba->dev))
+ 		goto out;
+ 
+@@ -11168,6 +11692,20 @@
+ 	ktime_t start = ktime_get();
+ 	int ret = 0;
+ 
++	if (IS_ENABLED(CONFIG_SHIBA_RAM_UFS_TEST)) {
++#ifdef CONFIG_SHIBA_RAM_UFS_HIBERN8
++		ret = shiba_h8_resume(hba);
++		if (!ret)
++			ret = shiba_ufs_retained(hba, "host resume", true,
++						 IS_ENABLED(CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP));
++		if (ret)
++			WRITE_ONCE(hba->shiba_h8.cycles, -EIO);
++#else
++		ret = shiba_ufs_retained(hba, "host resume", true, false);
++#endif
++		goto out;
++	}
++
+ 	if (pm_runtime_suspended(hba->dev))
+ 		goto out;
+ 

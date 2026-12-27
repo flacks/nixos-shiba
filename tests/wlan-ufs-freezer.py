@@ -21,6 +21,13 @@ def normalized(text):
     return " ".join(re.sub(r"/\*.*?\*/", " ", text, flags=re.S).split())
 
 
+def function(source, name):
+    match = re.search(r"^(?:static )?(?:inline )?(?:int|bool|u16) "
+                      + name + r"\([^;]*?\n\{.*?\n\}", source, re.M | re.S)
+    assert match, name
+    return match[0]
+
+
 def check_hooks(source):
     # The host model supplies counters. Check the actual writers separately
     # at their submission sites, inside the locks taken by the sampler.
@@ -73,6 +80,18 @@ def prepare(kernel, work):
             checks.index("int shiba_ufs_check_freeze(") < checks.index("#endif"))
     shutil.copyfile(core / "shiba-ufs-queues.h", work / "shiba-ufs-queues.h")
     (work / "ufs-freezer.h").write_text(source[start:end])
+
+    # Keep the actual branch selection and error unwinding, including the
+    # WLUN check. Host tests must never call a generic power transition.
+    owner = "static struct task_struct *shiba_ufs_callback_owner;"
+    assert f"{GUARD} {owner} #endif" in normalized(source)
+    (work / "owner.h").write_text(owner + "\n")
+    callbacks = ("ufshcd_upiu_wlun_to_scsi_wlun", "is_device_wlun",
+                 "shiba_ufs_retained", "ufshcd_wl_suspend", "ufshcd_wl_resume",
+                 "ufshcd_system_suspend", "ufshcd_system_resume",
+                 "shiba_ufs_retained_trial")
+    (work / "ufs-retained.h").write_text(
+        "\n".join(function(source, name) for name in callbacks) + "\n")
 
     # Exercise the actual PM counter and owner cleanup in the matching
     # SCSI core, with simulated block and state transitions underneath.

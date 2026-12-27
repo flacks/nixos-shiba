@@ -358,7 +358,7 @@ def baseline(client, guard, endpoint, invoke):
     return report
 
 
-# Verify all three UFS reports between each radio start and numbered thaw. A
+# Verify all four UFS reports between each radio start and numbered thaw. A
 # missing report and a duplicate in the next window must not cancel out.
 FREEZER_LOG = r"""
 set -o pipefail
@@ -374,9 +374,14 @@ check_freezes() {
             if (starts != thaws) exit 1
             starts++
         }
+        /shiba-ufs: retained/ {
+            if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1$/ ||
+                starts != retained + 1) exit 1
+            retained++
+        }
         /shiba-ufs: queues/ {
             if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4$/ ||
-                starts != queues + 1) exit 1
+                starts != retained || starts != queues + 1) exit 1
             queues++
         }
         /shiba-ufs: totals/ {
@@ -394,8 +399,8 @@ check_freezes() {
             if (quiet != thaws || $0 !~ ("task freezer cycle=" thaws " thawed host idle$")) exit 1
         }
         END {
-            if (starts != cycles + 1 || queues+0 != cycles || totals+0 != cycles ||
-                quiet+0 != cycles || thaws+0 != cycles) exit 1
+            if (starts != cycles + 1 || retained+0 != cycles || queues+0 != cycles ||
+                totals+0 != cycles || quiet+0 != cycles || thaws+0 != cycles) exit 1
         }'
 }
 """
@@ -541,7 +546,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
     if action == "freezer-cycle":
-        if (image.count(b"shiba-ufs: queues ") != 1 or
+        if (image.count(b"shiba-ufs: retained") != 1 or
+                b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n" not in image or
+                image.count(b"shiba-ufs: queues ") != 1 or
                 b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n" not in image or
                 b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image):
             raise ValueError

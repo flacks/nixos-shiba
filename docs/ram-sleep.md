@@ -892,19 +892,26 @@ Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
 
-The [queue drain](wlan-driver.md#queue-drain-results) and
-[SCSI quiesce](wlan-driver.md#scsi-quiesce-results) tests ran on the
-mounted encrypted root with the link and device active. Both used a
-temporary kernel with system sleep disabled. The [read-only RAM
+The [queue drain](wlan-driver.md#queue-drain-results),
+[SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and
+[powered UFS callbacks](wlan-driver.md#powered-ufs-callback-results)
+ran on the mounted encrypted root. These temporary kernels keep the
+link and device active with system sleep disabled. The [read-only RAM
 test](#read-only-ufs-setup) covers SCSI quiesce and resume during
 actual suspend without a mounted root.
 
-For the first installed-root device test, keep the UFS controller,
-device, link, supplies and clocks active. Model the device WLUN and
-host callbacks together, including how the host semaphore is released
-if a later device aborts suspend. Check pending maintenance at entry.
-Keep the normal root write policy and test recovery after both a
-complete transition and a partial one.
+The installed-root test calls the UFS callbacks directly. The SCSI
+bus normally also quiesces the device management LUN before its
+driver's suspend callback and resumes the queue after the driver's
+resume callback. Test that order next with the hardware still powered.
+Check both ordinary and PM request admission on that queue, preserving
+the root write policy and excluding RPMB. The host model checks partial
+failures. The handset has only exercised successful callbacks so far.
+
+Before attempting any power change, account for the request bitmap's
+locking. The outer samples take `outstanding_lock` under the host lock
+and compare submission counters. The callback itself reads the bitmap
+under the host lock alone. That check cannot exclude a concurrent writer.
 
 The test phone's system target is UFS level 5, device power-down and
 link off. Changing the target to level zero would still reach the
