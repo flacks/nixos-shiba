@@ -157,7 +157,10 @@ values in Linux [requested five timing writes](docs/wlan-pcie.md#replay-of-the-p
 even with LTR disabled. With ASPM disabled for one USB boot,
 Linux [searched both extended capability lists](docs/wlan-pcie.md#pixel-8-pci-extended-discovery-result)
 in 32 header reads with no PCI configuration writes.
-The host model covers [Virtual Channel sizing](docs/wlan-pcie.md#virtual-channel-sizing-during-registration),
+The BCM4398 [advertised only Virtual Channel 0](docs/wlan-pcie.md#pixel-8-virtual-channel-result).
+Replaying the two measured capability words in Linux
+[requested eight bytes of VC state](docs/wlan-pcie.md#virtual-channel-sizing-during-registration).
+The host model also covers [readiness and ARI forwarding](docs/wlan-pcie.md#immediate-readiness-and-ari-forwarding),
 [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
 and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration).
 These steps still need verification on the Pixel.

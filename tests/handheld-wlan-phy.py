@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the real one-shot isolation sequence with injected PMU and MMIO faults."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import re
 import subprocess
@@ -64,6 +65,7 @@ assert 'debugfs_create_file("shiba-wlan-common-clock", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-retrain", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-ext", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pci-vc", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pme", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
@@ -3194,6 +3196,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-DHOST_PCI_EXT", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+    for variant in ([], ["-DHOST_VC_SINGLE"]):
+        subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                        "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-DHOST_PCI_EXT",
+                        "-DHOST_PCI_VC", *variant, "-I", tmp, bit10, "-o", exe], check=True)
+        subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-DHOST_ROOT_MSIX",
                     "-I", tmp, bit10, "-o", exe], check=True)
@@ -3904,6 +3911,34 @@ for n, before, after in [(21, "14820001", "00000000"), (23, "aspm=off", "aspm=on
     assert bad != pci_extended
     invalid += (bad,)
 invalid += ([*pci_extended[:23], pci_ext, *pci_extended[23:]],)
+
+# The low-priority count gates the second port read. Fields past
+# the advertised resource count must retain the zero padding.
+vc_reports = []
+for port, second, count, resources in [
+    ("00000000", "00000000", 1, "00000001/00000000/00000000/00000000/00000000"),
+    ("00000044", "ff000002", 5, "00000001/00000002/00000003/00000004/ff000005"),
+]:
+    msg = f"PCI VC 164={port} 168={second} count={count} caps={resources} passes=2 writes=0"
+    report = [*pci_extended[:24], msg, *pci_extended[24:-2],
+              pci_extended[-2].replace(" pci-ext ", " pci-vc "), perst]
+    vc_reports.append(report)
+    valid += (report,)
+    for malformed in ("pci-virtual", msg.replace("passes=2", "passes=1"), msg.replace("writes=0", "writes=1"),
+                      msg.replace(f"count={count}", "count=2"), msg.replace(f"164={port}", "164=ffffffff"),
+                      msg.replace(f"168={second}", "168=ffffffff"), msg.replace("caps=00000001", "caps=ffffffff"),
+                      msg.replace("caps=00000001/", "caps="), msg.replace(" passes", "/00000000 passes")):
+        invalid += ([*report[:24], malformed, *report[25:]],)
+    invalid += ([*report[:24], msg, *report[24:]], [*report[:23], *report[24:]],
+                [*report[:-2], pci_extended[-2], perst])
+for old, new in [("164=00000000", "164=00000010"), ("168=00000000", "168=00000001"),
+                 ("/00000000", "/00000001"), ("164=00000000", "164=0000000")]:
+    report = vc_reports[0].copy()
+    report[24] = report[24].replace(old, new)
+    invalid += (report,)
+report = vc_reports[1].copy()
+report[24] = report[24].replace("164=00000044", "164=00000005").replace("count=5", "count=6")
+invalid += (report,)
 for index, old, new in ((18, "40=5001", "40=5801"), (18, "50=", "54="), (18, "52=", "50="),
                         (18, "7005", "7105"), (18, "7005", "7001"), (18, "7005", "0005"),
                         (18, "018a", "ffff"), (18, "018a", "008"), (18, "018a", "018A"),
@@ -4655,12 +4690,14 @@ def check_report(lines, *args):
                           text=True, input=log, capture_output=True)
 
 
-for lines in valid + invalid:
+def check_snapshot_case(lines):
     proc = check_report(lines)
     if lines in valid:
         assert proc.returncode == 0 and proc.stdout == lines[0] + "\n"
     else:
         assert proc.returncode != 0 and not proc.stdout
+
+
 expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset],
                     "powered-cal": [powered_cal, powered_cleanup], "powered-sequence": powered_sequences,
                     "retain": [retained], "release": [released], "mode": modes, "linkdown": selectors,
@@ -4683,6 +4720,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retrain": retrain_reports,
                     "pci-read": [pci_report, pci_zero, pci_msix],
                     "pci-ext": [pci_extended],
+                    "pci-vc": vc_reports,
                     "pme": [pme_report],
                     "extcaps": [ext_short, ext_list, ext_long],
                     "l1ss": [l1_report, l1_absent],
@@ -4693,7 +4731,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "oobr-cores": [router_cores],
                     "assign": [assign_report], "layout": [layout_report], "decode": [decode_report],
                     **train_reports}
-for kind, reports in expected_reports.items():
+def check_expected_cases(item):
+    kind, reports = item
     for lines in reports:
         for expected in expected_reports:
             proc = check_report(lines, "--expect", expected)
@@ -4702,5 +4741,12 @@ for kind, reports in expected_reports.items():
         for i in range(len(lines)):
             proc = check_report(lines[:i] + lines[i+1:], "--expect", kind)
             assert proc.returncode and not proc.stdout
+
+
+# These parser cases share no device or files. Limit concurrency to
+# a few shell pipelines and collect every assertion in input order.
+with ThreadPoolExecutor(max_workers=4) as pool:
+    list(pool.map(check_snapshot_case, valid + invalid))
+    list(pool.map(check_expected_cases, expected_reports.items()))
 assert check_report(powered_cleanup, "--expect", "cal").returncode
 print("WLAN snapshots accepted, incomplete or mismatched reports rejected.")

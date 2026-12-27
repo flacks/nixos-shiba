@@ -16,10 +16,10 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|'2:--expect bridge-size'|'2:--expect bridge-serr'|'2:--expect bridge-rrs'|'2:--expect bridge-intx'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect rom-size'|'2:--expect extcfg'|'2:--expect pcie-ctl'|'2:--expect rcb'|'2:--expect ep-intx'|'2:--expect retrain'|'2:--expect common-clock'|'2:--expect pci-ext'|'2:--expect pci-read'|'2:--expect pme'|'2:--expect l1ss'|'2:--expect extcaps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect rom-size'|'2:--expect extcfg'|'2:--expect pcie-ctl'|'2:--expect rcb'|'2:--expect ep-intx'|'2:--expect retrain'|'2:--expect common-clock'|'2:--expect pci-ext'|'2:--expect pci-vc'|'2:--expect pci-read'|'2:--expect pme'|'2:--expect l1ss'|'2:--expect extcaps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,bridge-serr,bridge-rrs,bridge-intx,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,rcb,ep-intx,retrain,common-clock,pci-ext,pci-read,pme,l1ss,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,bridge-serr,bridge-rrs,bridge-intx,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,rcb,ep-intx,retrain,common-clock,pci-ext,pci-vc,pci-read,pme,l1ss,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -353,6 +353,21 @@ training_records() {
             print (ext == "14820001" && exact ? "pci-extended" : "invalid")
             next
         }
+        /^pci-virtual$/ {print "invalid"; next}
+        /^PCI VC / {
+            port1 = substr($3,5)
+            port2 = substr($4,5)
+            resources = substr($6,6)
+            extra = offset_value(substr(port1,6)) % 8
+            low = int(offset_value(substr(port1,6)) / 16) % 8
+            exact = ($0 == "PCI VC 164=" port1 " 168=" port2 " count=" (extra + 1) " caps=" resources " passes=2 writes=0" &&
+                     l1_word(port1) && l1_word(port2) && low <= extra && extra < 5 &&
+                     (low || port2 == "00000000") && split(resources,vc,"/") == 5)
+            for (i = 1; exact && i <= 5; i++)
+                exact = l1_word(vc[i]) && (i <= extra + 1 || vc[i] == "00000000")
+            print (exact ? "pci-virtual" : "invalid")
+            next
+        }
         /^pci-retry$/ {print "invalid"; next}
         /^PCI retry / {
             ctl = substr($3, 4, 4)
@@ -574,6 +589,7 @@ check_snapshot() {
                 s|^Powered retrain CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|retrain|
                 s|^Powered common-clock CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|common-clock|
                 s|^Powered pci-ext CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|pci-ext|
+                s|^Powered pci-vc CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|pci-vc|
                 s|^Powered pci-read CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|pci-read|
                 s|^Powered pme CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|pme|
                 s|^Powered l1ss CLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=000004c0$|l1ss|
@@ -723,6 +739,7 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/cfg-retrain/((status/[^/]+/){13})baseline/@/complete-retrain/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/cfg-common-clock/((status/[^/]+/){13})baseline/@/complete-common-clock/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/pci-pmcsr/pci-irq-root/pci-irq-ep/pci-core/pci-size/pci-retry/pci-extended/((status/[^/]+/){13})baseline/@/complete-pci-ext/\1baseline/@
+                s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/pci-pmcsr/pci-irq-root/pci-irq-ep/pci-core/pci-size/pci-retry/pci-extended/pci-virtual/((status/[^/]+/){13})baseline/@/complete-pci-vc/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/pci-pmcsr/pci-irq-root/pci-irq-ep/pci-core/pci-size/pci-retry/((status/[^/]+/){13})baseline/@/complete-pci-read/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-width/cfg-pcie-ctl/pci-buses/pci-root/pci-class/pci-pmcsr/cfg-pme/((status/[^/]+/){13})baseline/@/complete-pme/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-extcaps/cfg-l1ss/((status/[^/]+/){13})baseline/@/complete-l1ss/\1baseline/@
@@ -740,7 +757,7 @@ status
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-assigned/((status/[^/]+/){13})baseline/@/complete-assign/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-combined/cfg-layout/((status/[^/]+/){13})baseline/@/complete-layout/\1baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/cfg-caps/cfg-decoding/cfg-layout/cfg-decode/((status/[^/]+/){13})baseline/@/complete-decode/\1baseline/@
-                /\/(state-pulse|complete-decode|complete-layout|complete-assign|complete-bars|complete-erom1|complete-erom2|complete-erom2-cores|complete-coreinfo|complete-oobr|complete-oobr-cores|complete-erom|complete-chipid|complete-page|complete-rom|complete-rom-size|complete-extcfg|complete-pcie-ctl|complete-rcb|complete-ep-intx|complete-retrain|complete-common-clock|complete-pci-ext|complete-pci-read|complete-pme|complete-l1ss|complete-extcaps|complete-selector|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
+                /\/(state-pulse|complete-decode|complete-layout|complete-assign|complete-bars|complete-erom1|complete-erom2|complete-erom2-cores|complete-coreinfo|complete-oobr|complete-oobr-cores|complete-erom|complete-chipid|complete-page|complete-rom|complete-rom-size|complete-extcfg|complete-pcie-ctl|complete-rcb|complete-ep-intx|complete-retrain|complete-common-clock|complete-pci-ext|complete-pci-vc|complete-pci-read|complete-pme|complete-l1ss|complete-extcaps|complete-selector|complete-caps|complete-inventory|complete-header|complete-id|complete-windows|complete-route|complete-train-l0|complete-train-timeout)\//s@/status/@/@g
                 s@/mode-changed-01/mode-low-(00|01)/@/mode-changed/mode-low/@
                 s@/mode-changed-11/mode-low-(00|11)/@/mode-changed/mode-low/@
                 s@/reset-1-[02]/low-1-0/@/selector-cleared/@
@@ -773,6 +790,7 @@ status
     retrain_report="$isolated/active-retained/complete-retrain/${train_tail%train/perst/}retrain/perst/"
     common_clock_report="$isolated/active-retained/complete-common-clock/${train_tail%train/perst/}common-clock/perst/"
     pci_ext_report="$isolated/active-retained/complete-pci-ext/${train_tail%train/perst/}pci-ext/perst/"
+    pci_vc_report="$isolated/active-retained/complete-pci-vc/${train_tail%train/perst/}pci-vc/perst/"
     pci_read_report="$isolated/active-retained/complete-pci-read/${train_tail%train/perst/}pci-read/perst/"
     pme_report="$isolated/active-retained/complete-pme/${train_tail%train/perst/}pme/perst/"
     l1ss_report="$isolated/active-retained/complete-l1ss/${train_tail%train/perst/}l1ss/perst/"
@@ -888,6 +906,8 @@ status
         [ "$result" = "$rom_size_report" ] || fail 'missing ROM sizing mask, original header or rollback'
     elif [ "$expected" = pci-ext ]; then
         [ "$result" = "$pci_ext_report" ] || fail 'missing PCI extended capability lookups or rollback'
+    elif [ "$expected" = pci-vc ]; then
+        [ "$result" = "$pci_vc_report" ] || fail 'missing PCI Virtual Channel capability reads or rollback'
     elif [ "$expected" = pci-read ]; then
         [ "$result" = "$pci_read_report" ] || fail 'missing PCI bus reads, PMCSR pairs, interrupt controls, PCI core discovery, configuration size, retry controls or rollback'
     elif [ "$expected" = pme ]; then
@@ -933,7 +953,7 @@ status
         esac
     fi
     case "$result" in
-        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$erom2_cores_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$rom_report"|"$rom_size_report"|"$extcfg_report"|"$pcie_ctl_report"|"$rcb_report"|"$ep_intx_report"|"$retrain_report"|"$common_clock_report"|"$pci_ext_report"|"$pci_read_report"|"$pme_report"|"$l1ss_report"|"$extcaps_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
+        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$erom2_cores_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$rom_report"|"$rom_size_report"|"$extcfg_report"|"$pcie_ctl_report"|"$rcb_report"|"$ep_intx_report"|"$retrain_report"|"$common_clock_report"|"$pci_ext_report"|"$pci_vc_report"|"$pci_read_report"|"$pme_report"|"$l1ss_report"|"$extcaps_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\

@@ -107,7 +107,24 @@ static void pci_device_add(struct pci_dev *d, struct pci_bus *bus)
     assert(added == bus->number && d == scan_function(bus));
     if (configure) {
         pci_configure_device(d);
+        assert(!registration && d->bus == &host && !host.self);
+        unsigned before = writes;
+        registration = d;
+        registration_reads = 0;
+        pci_imm_ready_init(d);
+        registration = NULL;
+        assert(registration_reads == 1 && !d->imm_ready && writes == before);
+
         init_power(d);
+
+        before = writes;
+        registration = d;
+        host.self = bus->self;
+        pci_configure_ari(d);
+        host.self = NULL;
+        registration = NULL;
+        assert(registration_reads == (d == &root ? 1U : 2U));
+        assert(!root.ari_enabled && writes == before);
     }
     added++;
 }
@@ -130,6 +147,7 @@ static void single_scan(bool rrs, bool writable, unsigned fail, bool native_ltr)
     }
     if (writable)
         root.writable[1] = ep.writable[1] = PCI_COMMAND_INTX_DISABLE;
+    struct pci_dev before = root, endpoint = ep;
     unsigned n = 0;
     for (unsigned i = 0; i < 2; i++) {
         struct pci_bus bus = { .number = i, .self = i ? &root : NULL };
@@ -166,6 +184,17 @@ static void single_scan(bool rrs, bool writable, unsigned fail, bool native_ltr)
         }
         assert(writes == n);
         assert(pci_scan_single_device(&bus, 0) == d && writes == n);
+        /* Check both complete conventional headers at each boundary.
+         * The second scan must also preserve the root changes.
+         */
+        if (configure && rrs && !native_ltr) {
+            assert(writes == (i ? 33U : 15U));
+            before.config[0x8c/4] |= PCI_EXP_RTCTL_RRS_SVE;
+            before.config[0x3c/4] |= PCI_BRIDGE_CTL_SERR << 16;
+            if (i) endpoint.config[0x4c/4] &= ~PCI_PM_CTRL_PME_ENABLE;
+            assert(!memcmp(root.config, before.config, sizeof(root.config)));
+            assert(!memcmp(ep.config, endpoint.config, sizeof(ep.config)));
+        }
     }
     assert(errors == !!fail);
     assert(writes == 28U + rrs + (configure ? 4 + 2 * native_ltr : 0));

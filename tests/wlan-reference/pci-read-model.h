@@ -137,6 +137,36 @@ static u32 size_sample(struct pci_bus *bus, void *addr, unsigned width)
 }
 
 #ifdef HOST_PCI_EXT
+#ifdef HOST_PCI_VC
+/* The next header starts at 1b0. Even a read of 1ac is forbidden since
+ * the remainder of that resource would extend into the next capability.
+ */
+static u32 vc_sample(struct pci_bus *bus, void *addr, unsigned width)
+{
+#ifdef HOST_VC_SINGLE
+    static const unsigned offsets[] = {0x164, 0x170};
+    static const u32 caps[] = {0, 1};
+#else
+    static const unsigned offsets[] = {0x164, 0x168, 0x170, 0x17c, 0x188, 0x194, 0x1a0};
+    static const u32 caps[] = {0x44, 0xff000002, 1, 2, 3, 4, 0xff000005};
+#endif
+    unsigned n = vc_reads++, slot = n / 2;
+    unsigned prior = pci_endpoint_reads + root_reads + pm_reads + irq_reads +
+                     core_checks + size_checks + retry_reads + ext_bus_checks + n;
+    assert(ext_bus_checks == 6 && n < VC_READS && bus->number == 1 && width == 4);
+    assert(addr == (unsigned char *)cfg_word + offsets[slot]);
+    assert(id_reads == 150 + 32 * prior + core_reads + size_reads + ext_bus_reads + n + 1);
+    assert(id_guards == 10 + 2 * prior);
+    if (id_case == VC_EMPTY && n + 1 == position) return ~0U;
+    if (id_case == VC_DRIFT && n + 1 == 2 * position) return caps[slot] ^ 0x100;
+    if (id_case == VC_BAD_COUNT) {
+        assert(!slot);
+        return position == 1 ? 5 : 0x21;
+    }
+    return caps[slot];
+}
+#endif
+
 /* L1SS, REBAR and DLF on each bus, including the two negative lookups.
  * Walk each complete measured path until a match or the end of the list.
  */
@@ -248,6 +278,9 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
 #ifndef HOST_PME
 #ifdef HOST_PCI_EXT
+#ifdef HOST_PCI_VC
+    if (ext_bus_reads == EXT_HEADERS) return vc_sample(bus, addr, width);
+#endif
     if (retry_reads == RETRY_READS) return ext_bus_sample(bus, addr, width);
 #endif
     if (size_reads == SIZE_READS) return retry_sample(bus, addr, width);

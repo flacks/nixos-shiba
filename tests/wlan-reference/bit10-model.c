@@ -49,6 +49,8 @@
 #define TEST_ACTION SHIBA_WLAN_EXTCAPS
 #elif defined(HOST_PME)
 #define TEST_ACTION SHIBA_WLAN_PME
+#elif defined(HOST_PCI_VC)
+#define TEST_ACTION SHIBA_WLAN_PCI_VC
 #elif defined(HOST_PCI_EXT)
 #define TEST_ACTION SHIBA_WLAN_PCI_EXT
 #elif defined(HOST_PCI_READ)
@@ -519,7 +521,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->l1ss_test == (TEST_ACTION == SHIBA_WLAN_L1SS));
     assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS || regs->l1ss_test));
     assert(regs->pme_test == (TEST_ACTION == SHIBA_WLAN_PME));
-    assert(regs->pci_ext_test == (TEST_ACTION == SHIBA_WLAN_PCI_EXT));
+    assert(regs->pci_vc_test == (TEST_ACTION == SHIBA_WLAN_PCI_VC));
+    assert(regs->pci_ext_test == (TEST_ACTION == SHIBA_WLAN_PCI_EXT || regs->pci_vc_test));
     assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ || regs->pci_ext_test || regs->pme_test));
     assert(regs->rcb_test == (TEST_ACTION == SHIBA_WLAN_RCB));
     assert(regs->ep_intx_test == (TEST_ACTION == SHIBA_WLAN_EP_INTX));
@@ -896,6 +899,18 @@ static void check_pci_bounds(void)
         assert(!bus->ops->map_bus(bus, 0, hdr.where));
         hdr.where += 5;
         assert(!bus->ops->map_bus(bus, 0, hdr.where));
+        walk.vc_sample = true;
+        hdr.where = 0x164;
+        assert(!bus->ops->map_bus(bus, 0, hdr.where));
+        regs.pci_vc_test = true;
+        for (hdr.where = 0x100; hdr.where <= 0x300; hdr.where += 4) {
+            unsigned pos = hdr.where;
+            bool valid = i && (pos == 0x164 || pos == 0x168 || pos == 0x170 ||
+                               pos == 0x17c || pos == 0x188 || pos == 0x194 || pos == 0x1a0);
+            assert(!!bus->ops->map_bus(bus, 0, pos) == valid);
+        }
+        walk.vc_sample = false;
+        regs.pci_vc_test = false;
         regs.pci_ext_test = false;
         walk.next = &ext;
 #endif
@@ -1043,6 +1058,10 @@ int main(void)
     name = "extended capability list";
 #elif defined(HOST_PME)
     name = "endpoint PME";
+#elif defined(HOST_VC_SINGLE)
+    name = "PCI VC0 only";
+#elif defined(HOST_PCI_VC)
+    name = "PCI VC maximum";
 #elif defined(HOST_PCI_EXT)
     name = "PCI extended discovery";
 #elif defined(HOST_PCI_READ)

@@ -3042,11 +3042,12 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 52 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 53 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
-[PCI extended test](#private-pci-extended-capability-lookups)
-which takes `--wlan-pci-test` with the same kernel. All 80 controls
+[PCI extended](#private-pci-extended-capability-lookups) and
+[Virtual Channel](#private-pci-virtual-channel-reads) tests.
+Both take `--wlan-pci-test` with the same kernel. All 81 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3069,6 +3070,7 @@ The [training test](#first-training-attempt),
 [PCIe control test](#pcie-controls-and-access-widths),
 [PCI bus read test](#private-pci-bus-reads),
 [PCI extended test](#private-pci-extended-capability-lookups),
+[Virtual Channel test](#private-pci-virtual-channel-reads),
 [BAR0 selector test](#reading-the-bar0-selector),
 [ROM sizing test](#sizing-the-expansion-rom),
 [ChipCommon page test](#selecting-the-chipcommon-page),
@@ -6415,12 +6417,12 @@ enables decoding or bus mastering, or reads BAR memory.
   `ffff` or a change between passes. Report stable values even
   when a wake event is pending. The totals through this step
   are 53 root reads and 69 endpoint reads.
-* On `pci-read` and `pci-ext`, check both [interrupt capability lists](#interrupt-capability-reads)
+* On `pci-read`, `pci-ext` and `pci-vc`, check both [interrupt capability lists](#interrupt-capability-reads)
   twice. These 38 accesses bring the totals to 71 and 89.
   The separate `pme` action uses the original 53 and 69 reads
   before its two writes.
 * Run [PCI core discovery](#pci-core-discovery) on the private buses
-  for both actions. The totals reach 93 root reads and 113 endpoint reads.
+  for these three actions. The totals reach 93 root reads and 113 endpoint reads.
 * Check the [configuration space size](#pixel-8-configuration-size-result)
   on both functions. This brings the totals through the bus callbacks
   to 96 root reads and 116 endpoint reads. The driver also samples the
@@ -6846,6 +6848,77 @@ all eight isolation checks. The regular NixOS kernel read PMU
 `3ec8` as `000000c0` twice before and twice after the test. The
 return boot had no ASPM override and no extended discovery trigger.
 All 36 boot ranges and slot flags matched their preflight values.
+
+### Private PCI Virtual Channel reads
+
+Use a fresh temporary USB boot with `--wlan-pci-test`. Follow
+the [release preflight](#one-endpoint-reset-release) and check
+the [ASPM option and empty device list](#private-pci-extended-capability-lookups).
+Request only the VC test. It includes the six extended searches.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pci-vc'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect pci-vc < tools/shiba-wlan-pcie.sh
+```
+
+The searches verify the endpoint VC header at `160` and the
+next header at `1b0`. The test then reads the capability fields
+used for [save buffer sizing](#virtual-channel-sizing-during-registration).
+Each pair must match. The driver rejects all-ones responses and
+checks the configuration route after each read.
+
+| Endpoint offset | When read |
+| --- | --- |
+| `164` | Always. Bits 2–0 count extended channels and bits 6–4 count the low-priority subset. |
+| `168` | Only if the low-priority count is nonzero. |
+| `170` | Always after validating both counts. This is VC0. |
+| `17c`, `188`, `194`, `1a0` | One per extended channel, in order. |
+
+Reject a low-priority count above the extended count or more
+than four extended channels before reading any dependent field.
+The mapping also restricts VC samples to the seven listed
+endpoint offsets. The report includes VC0 in `count` and pads
+unread fields with zero. No table pointers are followed. No VC
+control or status register is read or written.
+
+The [host test](../tests/wlan-reference/pci-read-model.h) exercises
+VC0 alone and all five resources, including nonzero table pointers.
+It injects all-ones replies at each position, a change within each
+pair, an excessive channel count and an impossible low-priority
+count. The model checks the exact stopping point and rollback.
+
+### Pixel 8 Virtual Channel result
+
+The [extended capability searches](#pixel-8-pci-extended-discovery-result)
+matched the previous USB boot. This record followed them.
+
+```text
+PCI VC 164=00000000 168=00000000 count=1 caps=00000000/00000000/00000000/00000000/00000000 passes=2 writes=0
+```
+
+The two reads of Port VC Capability 1 at `164` returned zero.
+The BCM4398 advertised only VC0. Its resource capability at
+`170` also read zero twice. The driver skipped `168` and all
+additional resources. Their zero fields are padding. The VC0
+record ends at `17b`, before the LTR header at `1b0`.
+
+The [Linux allocation replay](#virtual-channel-sizing-during-registration)
+requested eight bytes of VC state, four for Port Control and four
+for VC0 Control. The model checked the two capability reads and
+no table requests. The live probe left both functions unregistered,
+blocked PCI configuration writes and made no BAR accesses, DMA
+requests or firmware loads.
+
+The Gen1 ×1 link reached L0 in two polls. UART matched all 45
+records and PERST was high in 9 of 182 samples. The controller
+parked at `05` through six restore pairs. Eight checks of the
+isolated clocks and controller matched the idle values.
+The regular image read PMU `3ec8` as `000000c0` twice before
+and twice after the test. The return boot had no ASPM override
+or VC trigger. Both boots preserved all 36 boot ranges and
+the slot flags. KeyMint unlock and a 1 MiB USB echo passed on
+each boot.
 
 ### Root retry visibility under reset
 
@@ -7358,6 +7431,15 @@ apply only to the functions exercised by the model.
 | Setup, configuration and PM with LTR deferred | 32 | 33 |
 | Setup, configuration and PM with native LTR | 34 | 35 |
 
+With the measured RRS support and native LTR deferred, the
+[combined scan](../tests/wlan-reference/pci-scan-model.h) checks
+all 256 bytes of conventional configuration space on both
+functions after each scan. The first 15 writes target the root.
+Only RRS visibility and SERR forwarding remain changed. The next
+18 writes target the endpoint. Only its PME enable bit changes,
+and the root retains both changes. These results cover the
+modeled fields and assume no pending events.
+
 #### Retry visibility and scan timeouts
 
 In 96 host cases the model varies all five Root Control bits, the
@@ -7566,6 +7648,21 @@ control read returning `ffff` causes a write request for `fffe`,
 which the fixture rejects. A controller needs to check both the
 access result and the requested value. These cases ran offline.
 
+#### Immediate readiness and ARI forwarding
+
+The [combined scan model](../tests/wlan-reference/pci-scan-model.h)
+runs the target [Immediate Readiness check][imm-ready] before PM
+initialization. It reads Status as a halfword on each function.
+Both measured words are `0010`, so bit 0 stays clear.
+
+After PM initialization, [ARI setup][ari-init] has no upstream
+bridge to check for the root itself. For the endpoint it reads
+one dword from the root at `94`. The measured Device Capabilities 2
+word `00010c1f` has bit 5 clear. Linux returns before searching
+the endpoint for Alternative Routing-ID Interpretation (ARI)
+or writing the forwarding control. All four combined cases
+confirmed the three reads and no extra writes.
+
 #### Virtual Channel sizing during registration
 
 Linux [allocates save buffers][pci-saves] when a device is
@@ -7576,10 +7673,14 @@ places Virtual Channel (VC) at `160` with the next header at
 capability.
 
 The [sizing model](../tests/wlan-reference/pci-vc-model.c)
-runs the target [VC sizing function][vc-size] with those offsets
-and synthetic payloads. It replaces capability searches and
-allocation with checks. A control access, an arbitration table
-access or any write fails the test.
+runs the target [VC sizing function][vc-size] and
+[allocation helper][cap-alloc] with the measured capability
+positions. It models the lookups and checks each allocation.
+A control access, an arbitration table access or any write fails
+the test. Linux reserves 14 bytes of PCIe state on each function.
+The endpoint also gets four bytes for LTR and a variable VC
+buffer. After sizing, the allocation helper checks again for
+the VC capability. Sizes exclude the kernel's bookkeeping.
 
 * Linux reads Port VC Capability 1 at `164`. A nonzero count of
   low-priority extended channels adds a read at `168`.
@@ -7593,10 +7694,10 @@ access or any write fails the test.
   `1c4` beyond the VC capability. A failed VC0 resource read
   alone increased the requested save buffer from 8 to 40 bytes.
 
-The handset's VC payload remains unmeasured. Check the port
-capability and validate counts before following any resource
-offsets. Treat configuration errors as failures even when the
-sizing helper returns a positive size.
+The [Pixel run](#pixel-8-virtual-channel-result) needed only VC0.
+Keep the offset bounds in the bus operations during registration.
+Treat configuration errors as failures even when the sizing
+helper returns a positive size.
 
 #### Power management during device registration
 
@@ -7775,6 +7876,9 @@ steps to a future host driver.
 [serr-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L168
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
 [aspm-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1218
+[imm-ready]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2641
+[ari-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3554
+[cap-alloc]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3477
 [pci-saves]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3517
 [vc-alloc]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/vc.c#L414
 [vc-size]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/vc.c#L185
@@ -7896,13 +8000,18 @@ steps to a future host driver.
    five write requests even with LTR disabled. The
    [extended capability searches](#pixel-8-pci-extended-discovery-result)
    passed with [`pcie_aspm=off`](#deferring-link-power-management-on-the-first-scan).
-   Measure the endpoint's [Virtual Channel capabilities](#virtual-channel-sizing-during-registration)
-   and bound the resource reads before registration.
+   The [Virtual Channel test](#pixel-8-virtual-channel-result)
+   found only VC0. Limit VC sizing reads to `164` and `170`.
+   The host [readiness and ARI checks](#immediate-readiness-and-ari-forwarding)
+   requested no additional writes with these headers.
    Clear the host bridge's native LTR flag separately
    to defer both LTR writes. Keep discovery read-only and
    decoding and bus mastering off.
-   Review [other scan effects](#boundary-before-enumeration)
-   before registering a host bridge.
+   Before registering a host bridge, check the first 15 root
+   write requests from the [combined model](#single-device-setup-before-registration)
+   against the controller's access rules. Account for the PMCSR
+   write-one-to-clear bit and review
+   [other scan effects](#boundary-before-enumeration).
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.

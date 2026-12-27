@@ -25,6 +25,7 @@ struct resource {
 struct pci_bus_region { u64 start, end; };
 struct pci_host_bridge {
     bool native_ltr, no_ext_tags;
+    struct pci_dev *self;
     unsigned bus_flags;
     void *sysdata, *bridge;
 };
@@ -34,6 +35,7 @@ struct pci_dev {
     struct { void *parent, *bus; } dev;
     unsigned devfn, error_state, revision, cfg_size, supported_speeds, irq, pin;
     unsigned pcie_flags_reg, devcap, link_active_reporting, config_rrs_sv;
+    bool imm_ready, ari_enabled;
     bool multifunction, broken_intx_masking, transparent, is_hotplug_bridge, is_pciehp;
     u64 dma_mask, msi_addr_mask;
     u32 config[PCI_CFG_SPACE_SIZE / 4], writable[PCI_CFG_SPACE_SIZE / 4];
@@ -56,6 +58,8 @@ struct pci_dev {
 static struct pci_host_bridge host;
 static struct pci_dev root, ep;
 static unsigned int writes, refuse, errors, samples;
+static struct pci_dev *registration;
+static unsigned registration_reads;
 static bool sizing_active, refuse_root_ltr;
 static bool model_pm, inject_pme, scanning;
 static unsigned int pm_loads, pm_first;
@@ -78,6 +82,13 @@ static u32 lane(const struct pci_dev *dev, unsigned int pos, unsigned int width)
 static u32 read_config(const struct pci_dev *dev, unsigned int pos, unsigned int width)
 {
     u32 mask = lane(dev, pos, width);
+    if (registration) {
+        if (!registration_reads)
+            assert(dev == registration && pos == PCI_STATUS && width == 2);
+        else
+            assert(registration == &ep && dev == &root && pos == 0x94 && width == 4);
+        registration_reads++;
+    }
     if (model_pm) {
         unsigned base = dev == &root ? 0x40 : 0x48;
         assert(width == 2 && pos == base + (pm_loads ? 4 : 2));
@@ -266,7 +277,13 @@ static const int pcie_bus_config = PCIE_BUS_DEFAULT;
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #pragma GCC diagnostic ignored "-Wsign-compare"
+/* The measured root lacks ARI forwarding. Any attempt to look
+ * for the endpoint ARI capability is outside this profile.
+ */
+static const bool pcie_ari_disabled;
+#define pci_find_ext_capability(d, id) (abort(), 0)
 #include "pci-probe.h"
+#undef pci_find_ext_capability
 #pragma GCC diagnostic pop
 
 /* Vary each measured root response without changing the reset header. */

@@ -72,6 +72,8 @@ parts += [
             "static inline int pcie_capability_clear_dword("),
     between(header, "static inline struct pci_dev *pcie_find_root_port(",
             "static inline bool pci_dev_is_disconnected("),
+    between(probe, "static void pci_imm_ready_init(", "static void pci_init_capabilities("),
+    between(core, "void pci_configure_ari(", "static bool pci_acs_flags_enabled("),
     between(core, "static void __pci_pme_active(", "\n/**"),
     between(core, "void pci_update_current_state(", "\n/**"),
     between(core, "int pci_power_up(struct pci_dev *dev)", "\n/**"),
@@ -162,13 +164,16 @@ l1ss_parts = [
 
 # Device registration sizes Virtual Channel save buffers before a driver
 # binds. Exercise the real sizing code without any save or restore access.
-assert "pci_allocate_cap_save_buffers(dev);" in between(
-    probe, "static void pci_init_capabilities(", "pcie_report_downtraining(dev);")
+init = between(probe, "static void pci_init_capabilities(", "pcie_report_downtraining(dev);")
+assert (init.index("pci_allocate_cap_save_buffers(dev);") < init.index("pci_imm_ready_init(dev);")
+        < init.index("pci_pm_init(dev);") < init.index("pci_configure_ari(dev);"))
 assert "pci_allocate_vc_save_buffers(dev);" in between(
     core, "void pci_allocate_cap_save_buffers(", "void pci_free_cap_save_buffers(")
 vc_parts = [
     between(vc, "static int pci_vc_do_save_buffer(", "/**\n * pci_save_vc_state"),
     between(vc, "void pci_allocate_vc_save_buffers(", "\n}") + "\n}",
+    between(core, "#define PCI_EXP_SAVE_REGS", "\n"),
+    between(core, "static int _pci_add_cap_save_buffer(", "void pci_free_cap_save_buffers("),
 ]
 
 

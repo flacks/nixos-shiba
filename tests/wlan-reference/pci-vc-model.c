@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Target Virtual Channel save-buffer sizing. Only the header offsets are
- * measured. All port and resource register values are synthetic.
+/* Run Linux save-buffer allocation against the measured Shiba capability
+ * lists, then vary the Virtual Channel payload and inject read failures.
  */
 #include <assert.h>
 #include <errno.h>
@@ -16,24 +16,49 @@ typedef uint32_t u32;
 #define ARRAY_SIZE(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctz(mask))
 struct pci_dev { bool endpoint; };
-struct pci_cap_saved_state { struct { int size; u32 data[1]; } cap; };
+struct pci_cap_saved_state {
+    struct { u16 cap_nr; bool cap_extended; int size; u32 data[1]; } cap;
+};
+int pci_add_ext_cap_save_buffer(struct pci_dev *, u16, unsigned int);
+#define kzalloc(size, flags) calloc(1, size)
 static unsigned queries, reads, fail_at, reservations;
 static int bytes, offsets[10];
 static u32 port, arb, resource;
 
-static int pci_find_ext_capability(struct pci_dev *dev, u16 id)
+/* The Shiba lists have PCIe on both functions and VC and LTR only
+ * on the endpoint. Allocation checks VC presence a second time.
+ */
+static int pci_find_capability(struct pci_dev *dev, u16 id)
 {
-    const u16 order[] = {PCI_EXT_CAP_ID_MFVC, PCI_EXT_CAP_ID_VC, PCI_EXT_CAP_ID_VC9};
-    assert(queries < 3 && order[queries++] == id);
-    return dev->endpoint && id == PCI_EXT_CAP_ID_VC ? 0x160 : 0;
+    const u16 order[] = {PCI_CAP_ID_EXP, PCI_CAP_ID_PCIX};
+    assert(queries < 2 && order[queries++] == id);
+    return id == PCI_CAP_ID_EXP ? (dev->endpoint ? 0xac : 0x70) : 0;
 }
 
-static int pci_add_ext_cap_save_buffer(struct pci_dev *dev, u16 id, int size)
+static int pci_find_ext_capability(struct pci_dev *dev, u16 id)
 {
-    assert(dev->endpoint && id == PCI_EXT_CAP_ID_VC && !reservations);
+    const u16 order[] = {PCI_EXT_CAP_ID_LTR, PCI_EXT_CAP_ID_MFVC, PCI_EXT_CAP_ID_VC,
+                         dev->endpoint ? PCI_EXT_CAP_ID_VC : PCI_EXT_CAP_ID_VC9, PCI_EXT_CAP_ID_VC9};
+    assert(queries >= 2 && queries < 7 && order[queries++ - 2] == id);
+    if (!dev->endpoint) return 0;
+    if (id == PCI_EXT_CAP_ID_LTR) return 0x1b0;
+    return id == PCI_EXT_CAP_ID_VC ? 0x160 : 0;
+}
+
+static void pci_add_saved_cap(struct pci_dev *dev, struct pci_cap_saved_state *state)
+{
+    const u16 order[] = {PCI_CAP_ID_EXP, PCI_EXT_CAP_ID_LTR, PCI_EXT_CAP_ID_VC};
+    assert(reservations < 3 && state->cap.cap_nr == order[reservations]);
+    assert(state->cap.cap_extended == (reservations != 0));
+    if (!reservations) {
+        assert(state->cap.size == 14 && !reads);
+    } else {
+        assert(dev->endpoint);
+        if (reservations == 1) assert(state->cap.size == 4 && !reads);
+        else bytes = state->cap.size;
+    }
     reservations++;
-    bytes = size;
-    return 0;
+    free(state);
 }
 
 static int pci_read_config_dword(struct pci_dev *dev, int pos, u32 *value)
@@ -65,14 +90,25 @@ static void size_vc(bool endpoint, unsigned fail)
     fail_at = fail;
     queries = reads = reservations = 0;
     bytes = 0;
-    pci_allocate_vc_save_buffers(&dev);
-    assert(queries == 3 && reservations == endpoint);
+    pci_allocate_cap_save_buffers(&dev);
+    assert(queries == (endpoint ? 7U : 6U));
+    assert(reservations == (endpoint ? 3U : 1U));
 }
 
 int main(void)
 {
     size_vc(false, 0);
     assert(!bytes && !reads);
+
+    /* Both measured words were zero. Port Capability 2 was skipped. */
+    port = resource = 0;
+    arb = ~0U;
+    size_vc(true, 0);
+    assert(reads == 2 && offsets[0] == 0x164 && offsets[1] == 0x170);
+    assert(bytes == 8);
+    puts("Pixel save buffers passed root 14, endpoint 14 + 4 + 8 bytes, VC reads 164 and 170.");
+
+    arb = 0;
     for (unsigned extra = 0; extra <= 7; extra++) {
         for (unsigned low = 0; low <= extra; low++) {
             port = (low << 4) | extra;
