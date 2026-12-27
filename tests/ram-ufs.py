@@ -108,6 +108,30 @@ static void cycles(unsigned int step)
 }
 #endif
 
+#ifdef SHIBA_UFS_DEVICE_SLEEP
+static void power(unsigned int step)
+{
+    const char *path = relative(UFS_HOST "/attributes/current_power_mode");
+    if (IS("power-missing"))
+        return;
+    if (IS("power-unreadable") && step == 3) {
+        assert(!unlink(path) && !mkdir(path, 0700));
+        return;
+    }
+    FILE *f = fopen(path, "w");
+    assert(f);
+    const char *value = "0x00000011\n";
+    if (IS("power-wrong") && step == 2)
+        value = "0x00000022\n";
+    if (IS("power-short") && step == 4)
+        value = "0x11\n";
+    if (IS("power-malformed") && step == 6)
+        value = "0x00000011";
+    fputs(value, f);
+    assert(!fclose(f));
+}
+#endif
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -115,6 +139,9 @@ int main(int argc, char **argv)
     for (unsigned int i = 0; i < 7; ++i) {
 #ifdef SHIBA_UFS_HIBERN8
         cycles(i);
+#endif
+#ifdef SHIBA_UFS_DEVICE_SLEEP
+        power(i);
 #endif
         if (!check_ufs(i)) {
             printf("%u\n", calls);
@@ -166,33 +193,45 @@ def model(root, case):
         (disk / "stat").write_text(" ".join(counters) + "\n")
     if case == "extra":
         (root / "sys/block/sde").symlink_to(root / "sys/block/sdb")
+    if case.startswith("power-"):
+        (host / "attributes").mkdir()
 
 
 with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / "check-ufs"
     h8 = Path(directory) / "check-h8"
-    for binary, flags in ((exe, []), (h8, ["-DSHIBA_UFS_HIBERN8=1"])):
+    power = Path(directory) / "check-power"
+    h8_flags = ["-DSHIBA_UFS_HIBERN8=1"]
+    power_flags = [*h8_flags, "-DSHIBA_UFS_DEVICE_SLEEP=1"]
+    for binary, flags in ((exe, []), (h8, h8_flags), (power, power_flags)):
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
                         "-fno-sanitize-recover=all", "-DSHIBA_UFS", *flags, "-I", header,
                         "-x", "c", "-", "-o", binary], input=harness, text=True, check=True)
 
+    def h8_line(step):
+        return f"<5>shiba-ram-init: h8 step={step} cycles={max(0, step - 1)}"
+
     def check(case, failure=None, reads=0):
-        hibern8 = case.startswith("h8-")
+        binary = {"power": power, "h8": h8}.get(case.partition("-")[0], exe)
         with tempfile.TemporaryDirectory(dir=directory) as folder:
             model(Path(folder), case)
-            result = subprocess.run([h8 if hibern8 else exe, case], cwd=folder, capture_output=True,
+            result = subprocess.run([binary, case], cwd=folder, capture_output=True,
                                     text=True, timeout=5)
         assert result.returncode == int(bool(failure)), (case, result)
         steps = 7 if not failure else 3 if case == "changed" else 0
-        if failure == "hibern8":
+        if failure in ("hibern8", "power"):
             steps = reads
         expected = []
         for i in range(steps):
-            if hibern8:
-                expected.append(f"<5>shiba-ram-init: h8 step={i} cycles={max(0, i - 1)}")
+            if binary in (h8, power):
+                expected.append(h8_line(i))
+            if binary == power:
+                expected.append(f"<5>shiba-ram-init: power step={i} mode=0x11")
             expected.append(f"<5>shiba-ram-init: ufs step={i} disks=4 ro=4 read=4096")
         if failure:
             assert result.stdout == f"{reads}\n", (case, result)
+            if failure == "power":
+                expected.append(h8_line(steps))
             expected.append(f"<5>shiba-ram-init: ufs failed step={steps} stage={failure}")
         assert result.stderr.splitlines() == expected, (case, result)
 
@@ -223,5 +262,11 @@ with tempfile.TemporaryDirectory() as directory:
     check("h8-unreadable", "hibern8", 3)
     check("h8-extra", "hibern8", 4)
     check("h8-malformed", "hibern8", 6)
+    check("power-ok")
+    check("power-missing", "power")
+    check("power-wrong", "power", 2)
+    check("power-unreadable", "power", 3)
+    check("power-short", "power", 4)
+    check("power-malformed", "power", 6)
 
-print("RAM UFS checks passed three seven-read runs and rejected 29 invalid cases.")
+print("RAM UFS checks passed four seven-read runs and rejected 34 invalid cases.")

@@ -25,12 +25,12 @@ and the installed generation live on `nixos-root`.
   local IPv4, internet access or [automatic startup after disk
   unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
   remains the management connection.
-- Five [serial-only RAM kernels](docs/ram-sleep.md) each completed
-  three timed suspend-to-idle cycles. The latest put the UFS link in
-  Hibern8, verified the entry and exit interrupts and checked read-only
-  storage on every wake alongside the watchdog and 13 pin controllers.
-  Each restarted into the Wi-Fi system on B, where system suspend
-  remains disabled.
+- Six [serial-only RAM kernels](docs/ram-sleep.md) each completed
+  three timed suspend-to-idle cycles. The latest paired UFS device
+  sleep with link Hibern8 and verified active power mode before each
+  read-only storage check. The watchdog and 13 pin controllers stayed
+  in the test. Each build restarted into the Wi-Fi system on B, where
+  system suspend remains disabled.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 import stat
 import struct
@@ -36,9 +37,16 @@ def verify_init(data):
         raise ValueError("Expected a standalone init")
 
 
-def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False):
+def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep):
+    stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep)
+    return max(version for version, enabled in enumerate(stages, 1) if enabled)
+
+
+def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
+           device_sleep=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    hibern8 = hibern8 or device_sleep
     ufs = ufs or hibern8
     pinctrl = pinctrl or ufs
     core_watchdog = core_watchdog or pinctrl
@@ -93,6 +101,10 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                     "SHIBA_RAM_S2IDLE_SUPPORTED", "SHIBA_RAM_UFS_TEST",
                     "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_WDT_CORE_HANDOFF",
                     "SHIBA_WDT_DIAGNOSTICS", "SHIBA_UFS_HANDOFF"}
+        if device_sleep:
+            expected.add("SHIBA_RAM_UFS_DEVICE_SLEEP")
+            if b"shiba-ram-ufs: device %s cycle=" not in raw:
+                raise ValueError("Missing UFS device power observation")
         if hibern8:
             expected.add("SHIBA_RAM_UFS_HIBERN8")
             offset("shiba_h8_cycles_show")
@@ -111,13 +123,18 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
 
         if early(core) >= early("shiba_ufs_handoff_init"):
             raise ValueError("UFS needs the watchdog PMU fixup first")
-        for name in ("shiba_ufs_handoff_init", "shiba_ufs_retained", "ufshcd_queuecommand",
+        # GCC specializes the retained-state check when every phase expects active mode.
+        guards = [name for name in symbols
+                  if re.fullmatch(r"shiba_ufs_retained(?:\.constprop\.[0-9]+)?", name)]
+        if len(guards) != 1:
+            raise ValueError("Missing or ambiguous UFS retained-state guard")
+        for name in ("shiba_ufs_handoff_init", guards[0], "ufshcd_queuecommand",
                      "ufshcd_system_suspend", "ufshcd_system_resume"):
             offset(name)
         if (b"Shiba first-probe read-only policy" not in raw or
                 b"shiba-ram-ufs: gph5-" not in raw or b"shiba-ram-ufs: gpp0-1" not in raw):
             raise ValueError("Missing UFS read-only policy or retention check")
-    version = 5 if hibern8 else 4 if ufs else 3 if pinctrl else 2 if core_watchdog else 1
+    version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep)
     release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
@@ -152,14 +169,17 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         raise ValueError("Init does not match the UFS profile")
     if (b"/shiba_h8_cycles\0" in data) != hibern8:
         raise ValueError("Init does not match the Hibern8 profile")
+    if (b"/attributes/current_power_mode\0" in data) != device_sleep:
+        raise ValueError("Init does not match the UFS device sleep profile")
     return raw
 
 
-def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False):
+def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
+         hibern8=False, device_sleep=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
-    raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8)
+    raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
-    version = 5 if hibern8 else 4 if ufs else 3 if pinctrl else 2 if core_watchdog else 1
+    version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
@@ -183,6 +203,7 @@ if __name__ == "__main__":
     profile.add_argument("--pinctrl", action="store_true")
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
+    profile.add_argument("--device-sleep", action="store_true")
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

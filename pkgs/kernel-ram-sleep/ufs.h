@@ -153,6 +153,15 @@ static bool check_ufs(unsigned int step)
 		goto fail;
 	dprintf(logfd, "<5>shiba-ram-init: h8 step=%u cycles=%u\n", step, cycles);
 #endif
+#ifdef SHIBA_UFS_DEVICE_SLEEP
+	char mode[16];
+
+	error = "power";
+	if (!ufs_attr(AT_FDCWD, UFS_HOST "/attributes/current_power_mode", mode, sizeof(mode)) ||
+	    strcmp(mode, "0x00000011"))
+		goto fail;
+	dprintf(logfd, "<5>shiba-ram-init: power step=%u mode=0x11\n", step);
+#endif
 	int fd = open(before.path, O_RDONLY | O_DIRECT | O_NOFOLLOW);
 	error = "open";
 	if (fd < 0)

@@ -7,27 +7,33 @@ profile=boot
 version=1
 options=()
 defines=()
-if [[ ${1-} == --core-watchdog || ${1-} == --pinctrl || ${1-} == --ufs || ${1-} == --hibern8 ]]; then
+case ${1-} in
+    --core-watchdog) version=2 ;;
+    --pinctrl) version=3 ;;
+    --ufs) version=4 ;;
+    --hibern8) version=5 ;;
+    --device-sleep) version=6 ;;
+esac
+if (( version >= 2 )); then
     profile=core
-    version=2
     options+=("$1")
     defines+=(-DSHIBA_CORE_WATCHDOG=1)
-    if [[ $1 != --core-watchdog ]]; then
-        version=3
-        defines+=(-DSHIBA_PINCTRL=1 -I.)
-    fi
-    if [[ $1 == --ufs || $1 == --hibern8 ]]; then
-        version=4
-        defines+=(-DSHIBA_UFS=1 -D_GNU_SOURCE)
-    fi
-    if [[ $1 == --hibern8 ]]; then
-        version=5
-        defines+=(-DSHIBA_UFS_HIBERN8=1)
-    fi
     shift
 fi
+if (( version >= 3 )); then
+    defines+=(-DSHIBA_PINCTRL=1 -I.)
+fi
+if (( version >= 4 )); then
+    defines+=(-DSHIBA_UFS=1 -D_GNU_SOURCE)
+fi
+if (( version >= 5 )); then
+    defines+=(-DSHIBA_UFS_HIBERN8=1)
+fi
+if (( version >= 6 )); then
+    defines+=(-DSHIBA_UFS_DEVICE_SLEEP=1)
+fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -51,8 +57,11 @@ if (( version >= 3 )); then
 fi
 if (( version >= 4 )); then
     cat "$src/ufs.config" >>seed
-    if [[ $version == 5 ]]; then
+    if (( version >= 5 )); then
         echo 'CONFIG_SHIBA_RAM_UFS_HIBERN8=y' >>seed
+    fi
+    if (( version >= 6 )); then
+        echo 'CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP=y' >>seed
     fi
 else
     cat "$src/no-block.config" >>seed

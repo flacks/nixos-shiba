@@ -1,11 +1,13 @@
 # Shiba suspend-to-idle in RAM
 
-Five Linux 7.3-rc7 builds each completed three timer wakes on the
+Six Linux 7.3-rc7 builds each completed three timer wakes on the
 Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
 after sleep. The fourth paused and resumed read-only storage with
 the UFS link active. The fifth put the link in Hibern8 while the
-storage device stayed powered. These tests establish a baseline for the
+device remained active. The sixth also requested device sleep, woke
+the device and checked its active power mode before each read.
+These tests establish a baseline for the
 [Wi-Fi client](wlan-driver.md#cold-start-and-station-pause).
 The installed system still runs with suspend disabled.
 
@@ -159,11 +161,45 @@ The attribute requires an active link, no host reset and an exact
 match with the driver's Hibern8 exit count. The UART checker also
 verifies the position of each interrupt record within its PM cycle.
 
-Run `python3 -IB tests/ram-hibern8.py "$linux"` for the host model.
+Run `python3 -IB tests/ram-hibern8.py "$linux" --hibern8` for the
+host model with the fifth kernel.
 It compiles the driver callbacks and interrupt accounting against a
 simulated controller and injects bad interrupts, timeouts, reset and
 rollback failures. The direct-read model checks that an unexpected
 cycle count stops PID 1 before another read.
+
+## UFS device sleep
+
+The [sixth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/8474ae9aec6c85f05d4d9089750f61e4219e408f/drivers/ufs/core/ufshcd.c)
+adds `CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP`. Before Hibern8 entry, the
+driver sends a data-less START STOP UNIT request for sleep to the UFS
+device well-known logical unit (WLUN). The host must leave Hibern8
+before the driver requests active mode. The existing command filter
+permits both power requests. VCC stays on.
+
+The WLUN holds the host semaphore over the transition. The driver
+sets `pm_op_in_progress` for the synchronous SCSI command so a timeout
+can recover without waiting for that semaphore. A timeout invalidates
+the test even if a retry succeeds. Automatic background work or a
+pending runtime flush prevents the sleep request.
+
+The completion handler checks the device WLUN, task tag, response type,
+controller and SCSI status. It records the power byte of a successful
+request, `0x20` for sleep or `0x10` for active. If the driver reports
+sleep without that evidence, host suspend must abort. The WLUN still
+gets a resume callback to restore active mode on a usable link.
+
+The successful wake count must agree with the Hibern8 exit count.
+Before each direct read, PID 1 also reads `attributes/current_power_mode`
+through the kernel's UFS query interface. It requires `0x00000011`,
+the active baseline on this handset. PID 1 makes no query during sleep.
+The trace confirms command completion and recovery. Determining the
+power drawn in sleep requires a separate measurement.
+
+With the sixth kernel, `python3 -IB tests/ram-hibern8.py "$linux"`
+exercises the link-only and device sleep paths. The model also tests
+bad command replies, timeouts and the cleanup of a failed host suspend.
+Run `python3 -IB tests/ram-ufs.py` for the corresponding PID 1 checks.
 
 ## Reproduce the build
 
@@ -176,6 +212,7 @@ Use the kernel revision and builder option for the desired test.
 | Pin controllers | `00e4841747e528243c23d842986e7c356e850930` | `--pinctrl` |
 | Read-only UFS | `b6309b8e66a6b2d41c52a6bae335a520fa155972` | `--ufs` |
 | Manual UFS Hibern8 | `9cd415ad275f3c77d0ebf1a339f259defebf5e1e` | `--hibern8` |
+| UFS device sleep | `8474ae9aec6c85f05d4d9089750f61e4219e408f` | `--device-sleep` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -190,12 +227,12 @@ repositories.
 export CROSS_COMPILE=aarch64-unknown-linux-gnu-
 export STATIC_LIBDIR=/absolute/path/to/arm64-static-libc/lib
 work=$(mktemp -d)
-bash tools/shiba-ram-sleep-build.sh --hibern8 "$linux" "$work/build" "$audit" "$work/boot.img"
+bash tools/shiba-ram-sleep-build.sh --device-sleep "$linux" "$work/build" "$audit" "$work/boot.img"
 ```
 
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each of the last four profiles.
+access. Two clean builds matched for each of the last five profiles.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -204,6 +241,7 @@ access. Two clean builds matched for each of the last four profiles.
 | Pin controllers | 2,387,968 | `5a01ca740f076e24a76e0da6149787d6658fcb7aa12ece14ff2059444a88cc06` |
 | Read-only UFS | 2,805,760 | `647bd5fbc535179d78600c5b3e5048cbf56adbb1e72efe2dec629cf0d630bcd7` |
 | Manual UFS Hibern8 | 2,805,760 | `20e55648483dbcce8a8ae841845d9ca340bb108c5f4b70922bd674a2be69c7c1` |
+| UFS device sleep | 2,805,760 | `4ca15301120dd95579cbeea6c13fb06b2d96c82159276fcdcf0a8ab0a4c29134` |
 
 ## Handset results
 
@@ -343,16 +381,44 @@ Wi-Fi association. The phone sent 638 and 793 Mbit/s and received
 wireless interface errors or drops. All 36 boot ranges, misc and
 both slot records matched on each return.
 
+### Device sleep results
+
+On two boots of the same image the device acknowledged sleep before
+each Hibern8 entry and active mode after each exit. Each boot had
+five complete pairs, two in PM controls and three in timer tests.
+The freezer control left the counts at zero.
+
+| Stage | Timer to wake, run 1 / 2 | Complete state write, run 1 / 2 | Counter decrease, run 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Freezer control | — | 5149 / 5149 ms | 5632 / 5632 |
+| Device control | — | 5247 / 5247 ms | 5743 / 5742 |
+| Platform control | — | 5424 / 5424 ms | 5935 / 5936 |
+| Idle 1 | 2027 / 2027 ms | 2339 / 2339 ms | 2569 / 2570 |
+| Idle 2 | 2023 / 2031 ms | 2334 / 2334 ms | 2563 / 2564 |
+| Idle 3 | 2019 / 2003 ms | 2334 / 2302 ms | 2563 / 2529 |
+
+All 14 power-mode queries returned the active baseline and all
+seven direct reads per boot matched. All four LUNs remained read-only.
+The counters recorded no writes, discards or flushes. The serial
+checker rejected 62 modified traces per boot, including an incorrect
+power byte, missing wake, stale count and wrong active mode.
+
+Both restarts returned to confirmed B with automatic unlock and
+Wi-Fi association. The Pixel sent 771 and 758 Mbit/s and received
+860 and 893 Mbit/s on the local peer. DNS, HTTPS and time sync
+passed with zero wireless interface errors or drops. All 36 boot
+ranges, misc and both slot records matched after each restart.
+
 ### Remaining work
 
-The installed kernel still disables suspend. The next storage test
-can pair device sleep with explicit Hibern8 while keeping VCC on.
-The read-only SCSI filter already permits the data-less active and
-sleep commands. Keep the RAM root and verify the device returns to
-active mode before each read. These tests leave recovery of a mounted
-writable root and any battery savings unverified.
+The installed kernel still disables suspend. The storage tests keep
+the shared HSI2 clocks available. The next integration test should
+verify that the Wi-Fi PCIe host has released its UFS reference and
+MSI resources before storage goes to sleep. Bring the host back only
+after storage has returned to active mode and a direct read has passed.
+Keep the [active-host suspend guard](wlan-host.md#suspend-guard)
+in place during those tests.
 
-Before adding PCI, account for shared clocks with UFS and the Wi-Fi
-host's [active-host suspend guard](wlan-host.md#suspend-guard).
-Pad retention, external interrupt delivery, physical wake, CPU
-residency, battery draw, firmware sleep and Wi-Fi resume remain open.
+Recovery of a mounted writable root, USB and Wi-Fi resume, pad
+retention, external interrupt delivery, physical wake, CPU residency,
+battery draw and firmware sleep remain open.
