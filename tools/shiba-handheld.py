@@ -175,12 +175,20 @@ def publish(header, parts, output):
             **{name[2:]: digest(path) for name, path in parts.items()}}
 
 
+# Signed factory releases with the same verified merged board tree. Match
+# the whole release, archive and vbmeta tuple to reject a spliced report.
+V4_AUDITS = (
+    ("2026121001", "6ee3096eb3413cd70201a10306997cfd613b4d3b37c713ef5039974384187c6c",
+     "911e381d3048e54218db7cb080f73d8681c6cba16176be9147eaed82d220ffc9"),
+    ("2026121601", "f0e1b1266b424d9ef816842a46bcd9718a47089c584a362ce98a17da6596a0b7",
+     "ac27ae3ffe8cb4b696fb3c9bd8b68ce69648dbfd6cc2d3fd7dd78c15233f4f3a"),
+)
+
+
 def verify_stock(audit):
-    # Only the reviewed December MP tree and boot metadata have been compared.
-    # The caller supplies the output of the separate signed factory audit.
     tree = audit["device_tree"]
-    if (audit["release"] != "2026121001"
-            or audit["vbmeta"]["sha256"] != "911e381d3048e54218db7cb080f73d8681c6cba16176be9147eaed82d220ffc9"
+    release = (audit["release"], audit.get("factory_sha256"), audit["vbmeta"]["sha256"])
+    if (release not in V4_AUDITS
             or audit["vbmeta"]["flags"] != 0
             or tree["base_index"] != 3 or tree["overlay_index"] != 18
             or tree["merged_sha256"] != "5684db8f2aa64ff07ebf172c7d5c3bd3cf02df07df92db316cf22186e7de1e8d"

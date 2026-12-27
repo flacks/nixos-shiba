@@ -73,10 +73,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 pack(work / "alternate.img", profile=other)
             else:
                 pack(dest, "Unexpected v4 settings", profile=other)
-        altered_audit = json.loads(board.read_bytes())
-        altered_audit["device_tree"]["overlay_index"] = 0
-        bad.write_text(json.dumps(altered_audit))
-        pack(dest, "Unexpected v4 factory", v4_audit=bad)
+        for field in ("release", "factory_sha256", "vbmeta", "device_tree"):
+            altered = json.loads(board.read_bytes())
+            if field == "release":
+                altered[field] = "2026121601" if altered[field] == "2026121001" else "2026121001"
+            elif field == "factory_sha256":
+                altered[field] = "0" * 64
+            elif field == "vbmeta":
+                altered[field]["sha256"] = "0" * 64
+            else:
+                altered[field]["overlay_index"] = 0
+            bad.write_text(json.dumps(altered))
+            pack(dest, "Unexpected v4 factory", v4_audit=bad)
     else:
         pack(dest, "merged Shiba DTB", dtb=bad)
     altered = work / "kernel"
