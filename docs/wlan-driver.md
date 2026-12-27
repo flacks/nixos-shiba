@@ -235,7 +235,7 @@ measurements cover short sessions on one network.
 
 ### Station on the storage boot
 
-On three [normal B boots](handheld.md#wi-fi-storage-trial), the
+On [normal B boots](handheld.md#wi-fi-storage-trial), the
 provisioned station started after automatic disk unlock. The workstation
 sent no network profile. The same local peer measured four seconds per
 direction, with each receiver reporting the delivered TCP rate.
@@ -247,10 +247,51 @@ direction, with each receiver reporting the delivered TCP rate.
 | Confirmed B | Automatic join | 540 Mbit/s | 881 Mbit/s |
 | Confirmed B | Forced reconnect | 503 Mbit/s | 873 Mbit/s |
 | Restart while connected | Automatic join | 577 Mbit/s | 872 Mbit/s |
+| Cold start on battery | After first USB attachment | 642 Mbit/s | 770 Mbit/s |
+| Same cold boot | After station pause and forced reconnect | 492 Mbit/s | 805 Mbit/s |
 
-Wi-Fi reported zero RX and TX errors and drops after each test.
-DNS, time synchronization and HTTPS on `wlan0` passed. The management
+Wi-Fi reported zero RX and TX errors and drops at the end of each
+session. DNS, time synchronization and HTTPS on `wlan0` passed. The management
 route stayed on USB. On each of the first two boots, 25 rounds of
 `networkctl` and station dumps returned one connected station on `wlan0` and none on
 `aware_nmi0`. Kernel taint stayed unchanged. Long idle and suspend
 behavior remain untested with this setup.
+
+### Cold start and station pause
+
+The Pixel was powered off in fastboot and started with Power alone,
+off charger and without USB-Cereal. A temporary local service recorded
+the following observations in seconds since kernel start. These are
+sample times. The workstation collected them after USB came up.
+
+| Uptime | Observation |
+| ---: | --- |
+| 29 s | The encrypted ext4 root was mounted and KeyMint reported success. |
+| 30 s | The USB gadget was detached and the Type-C controller reported no cable power. |
+| 44 s | One station, IPv4, the default route and DNS were ready. A lookup passed and HTTPS bound to `wlan0` returned 200. Cable power and USB carrier stayed absent across the request. |
+| 65 s | USB-Cereal appeared at high speed. SSH confirmed the same boot ID. |
+
+The observer registered the Type-C driver for status reads during
+startup. The first attachment brought up USB data, but the driver
+remained in `new`. The guarded arm request returned `EBUSY`. We left
+the alerts untouched and did not try a second detach. After removing
+the observer, a normal restart with the cable connected restored the
+`armed` state and automatic Wi-Fi. Two readbacks on each boot matched
+all 36 expected ranges. Both slots retained their success and retry
+flags.
+
+Before that restart we froze just the `shiba-station.service` cgroup
+three times. On each pass we checked the frozen state, waited five
+seconds, fetched HTTPS headers over `wlan0` and checked that the group
+was still frozen. All three requests returned 200. The group thawed
+each time and the carrier change count stayed constant. A subsequent
+forced reconnect and both traffic directions passed.
+
+These checks covered a userspace pause. The installed image disables
+system suspend. In a copy of its patched source, setting
+`CONFIG_SUSPEND=y` and running ARM64 `olddefconfig` removed 40 enabled
+`CONFIG_SHIBA_*` options, including the WLAN host, UFS handoff, USB
+reconnect and watchdog handoff. The [PCI host test](wlan-host.md#suspend-guard)
+also checks the driver's refusal to suspend a live host. A system
+sleep trial needs a separate RAM boot with a verified wake source and
+watchdog recovery before risking the writable root.

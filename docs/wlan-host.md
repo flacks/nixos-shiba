@@ -118,3 +118,19 @@ Run `python3 -IB tests/wlan-transport.py /path/to/linux-shiba` to
 exercise the receiver, DMA mapping and vector paths with simulated
 registers. These tests also check cleanup on allocation failures,
 dropped stores and refusal of bus-master enable requests.
+
+## Suspend guard
+
+The same command builds the MSI model twice. The transport preflight
+expects no interrupts. The client permits normal MSI traffic before
+teardown. Both variants reject pending interrupts and failures to
+restore the receiver.
+
+The client model calls the driver's `.prepare` callback through its
+power management operations table. It expects success before startup
+and after cleanup, and `-EBUSY` while the host is online or still owns
+an MSI domain. That includes a failed stop where the PCI bus is gone
+but an interrupt vector remains allocated. Each check acquires and
+releases the lock and leaves the register write count unchanged.
+For the limits of the handset test, see [cold start and station
+pause](wlan-driver.md#cold-start-and-station-pause).

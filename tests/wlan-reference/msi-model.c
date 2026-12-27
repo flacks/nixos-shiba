@@ -47,6 +47,7 @@ struct device_node {
 struct device {
 	struct device_node *of_node;
 	void *domain;
+	void *drvdata;
 };
 struct platform_device {
 	struct device dev;
@@ -224,9 +225,12 @@ static void raw_spin_lock_init(int *l)
 	*l = 0;
 }
 
+static unsigned int acquisitions;
+
 static int *lock(int *l)
 {
 	assert(!(*l)++);
+	acquisitions++;
 	return l;
 }
 
@@ -291,7 +295,11 @@ static void dw_handle_msi_irq(struct dw_pcie_rp *pp)
 }
 
 #define IS_ENABLED(x) IS_ENABLED_##x
+#ifdef CONFIG_SHIBA_WLAN_CLIENT
+#define IS_ENABLED_CONFIG_SHIBA_WLAN_CLIENT 1
+#else
 #define IS_ENABLED_CONFIG_SHIBA_WLAN_CLIENT 0
+#endif
 #include "shiba-wlan-msi.h"
 
 static struct shiba_wlan_msi m;
@@ -347,6 +355,9 @@ static void verify(void)
 
 static void receiver_cases(void)
 {
+	/* Normal client traffic raises MSI. Transport preflight must be quiet. */
+	const int after_event = IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT) ? 0 : -EIO;
+
 	reset();
 	assert(!start() && writes == 5 && start() == -EBUSY);
 	assert(handler(77, &m) == IRQ_NONE && writes == 5);
@@ -371,7 +382,7 @@ static void receiver_cases(void)
 	assert(handler(77, &m) == IRQ_HANDLED && dispatch == 1 && writes == 9);
 	pp->msi_irq_in_use[0] &= ~1u;
 	alloc = 0;
-	assert(m.event && stop() == -EIO);
+	assert(m.event && stop() == after_event);
 	verify();
 	assert(!start());
 	assert(!stop());
@@ -520,7 +531,7 @@ static void receiver_cases(void)
 	elbi[8 / 4] |= BIT(17);
 	assert(handler(77, &m) == IRQ_HANDLED && !dispatch);
 	assert(!shiba_wlan_msi_check(&m, &ep));
-	assert(stop() == -EIO);
+	assert(stop() == after_event);
 	verify();
 }
 
@@ -537,6 +548,10 @@ static void receiver_cases(void)
 #define dev_err(dev, ...) ++errors
 #define dev_info(dev, ...) lifecycle_notice(dev, __VA_ARGS__)
 #define to_platform_device(ptr) ((struct platform_device *)(ptr))
+#define dev_get_drvdata(dev) ((dev)->drvdata)
+struct dev_pm_ops {
+	int (*prepare)(struct device *);
+};
 struct shiba_wlan_link {
 	struct device *port;
 	struct {
@@ -544,6 +559,7 @@ struct shiba_wlan_link {
 	} regs;
 };
 struct shiba_host {
+	int lock;
 	struct shiba_wlan_link link;
 	struct shiba_wlan_msi msi;
 	struct pci_bus *root;
@@ -654,6 +670,19 @@ static void lifecycle_notice(struct device *d, const char *msg)
 
 static unsigned int cases;
 
+static void check_prepare(struct shiba_host *h, int expected)
+{
+#ifdef CONFIG_SHIBA_WLAN_CLIENT
+	struct device dev = { .drvdata = h };
+	unsigned int before_locks = acquisitions;
+	int before = writes;
+
+	assert(shiba_host_pm.prepare(&dev) == expected);
+	assert(acquisitions == before_locks + 1 && !h->lock);
+	assert(writes == before);
+#endif
+}
+
 static void lifecycle_case(int step, int lose, bool busy)
 {
 	struct shiba_host h = {};
@@ -661,12 +690,14 @@ static void lifecycle_case(int step, int lose, bool busy)
 	fail_step = step;
 	consumed = online_logs = restored_logs = 0;
 	drop = lose;
+	check_prepare(&h, 0);
 	int ret = shiba_host_start(&pdev.dev, &h);
 	if ((step && step <= 6) || (lose && lose <= 5)) {
 		assert(ret < 0 && !online_logs && !shiba_host_active(&h));
 	} else {
 		assert(!ret && h.online && shiba_host_active(&h) &&
 		       online_logs == 1);
+		check_prepare(&h, -EBUSY);
 		assert(shiba_host_start(&pdev.dev, &h) == -EALREADY);
 		if (busy) {
 			alloc = 1;
@@ -674,6 +705,8 @@ static void lifecycle_case(int step, int lose, bool busy)
 			       !h.online);
 			assert(live && held && domain && attached &&
 			       shiba_host_active(&h));
+			/* PCI removal alone cannot release the suspend veto. */
+			check_prepare(&h, -EBUSY);
 			alloc = 0;
 		}
 		ret = shiba_host_stop(&h);
@@ -682,11 +715,15 @@ static void lifecycle_case(int step, int lose, bool busy)
 	}
 	assert(!live && !locks && !held && !domain && !attached && !h.reserved);
 	assert(!shiba_host_active(&h) && !errors);
+	check_prepare(&h, 0);
 	cases++;
 }
 
 int main(void)
 {
+	struct shiba_host online_only = { .online = true };
+
+	check_prepare(&online_only, -EBUSY);
 	receiver_cases();
 	puts("MSI receiver and domain checks passed.");
 	for (int step = 0; step <= 7; step++)
@@ -694,6 +731,10 @@ int main(void)
 	for (int lose = 1; lose <= 10; lose++)
 		lifecycle_case(0, lose, false);
 	lifecycle_case(0, 0, true);
+#ifdef CONFIG_SHIBA_WLAN_CLIENT
+	printf("MSI client lifecycle and suspend guard passed %u scenarios.\n", cases);
+#else
 	printf("MSI host lifecycle passed %u scenarios.\n", cases);
+#endif
 	return 0;
 }

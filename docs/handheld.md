@@ -699,10 +699,18 @@ zero remaining mappings and restored the receiver state. UART showed
 one new kernel and no fastboot command. The station rejoined after
 automatic unlock. Both slots retained their flags and retry counts.
 
-These were warm restarts with USB-Cereal attached. A confirmed B no
-longer has retry-based fallback. Keep the successful Android slot
-available and retain an independent recovery image. The paired USB
-loader checks for A before restarting NixOS and again in fastboot.
+Both warm restarts used USB-Cereal. A separate [battery-only cold
+start](wlan-driver.md#cold-start-and-station-pause) reached the encrypted
+root and joined Wi-Fi before any cable was attached. The first USB
+connection worked. The port driver refused to arm for another replug
+on that boot. If the phone starts without a cable, keep the first
+working connection attached and reboot normally to arm reconnect
+handling before relying on it.
+
+A confirmed B no longer has retry-based fallback. Keep the successful
+Android slot available and retain an independent recovery image. The
+paired USB loader checks for A before restarting NixOS and again in
+fastboot.
 
 ### Manual B confirmation experiment
 

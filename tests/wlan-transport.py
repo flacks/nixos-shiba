@@ -38,7 +38,10 @@ def prepare(kernel, work):
     host = (kernel / DRIVERS / "shiba-wlan-host.h").read_text()
     start = host.index("static bool shiba_host_active(")
     end = host.index("static ssize_t link_store(", start)
-    (work / "host-lifetime.h").write_text(host[start:end])
+    # Exercise the client PM callback through the driver's actual ops table.
+    pm = host.index("#ifdef CONFIG_SHIBA_WLAN_CLIENT\nstatic int shiba_host_prepare(", end)
+    driver = host.index("static struct platform_driver shiba_host_driver", pm)
+    (work / "host-lifetime.h").write_text(host[start:end] + host[pm:driver])
 
 
 def main():
@@ -52,11 +55,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prepare(args.kernel, work)
-        for kind in ("msi", "dma", "msi-preflight"):
+        for kind, extra in (
+            ("msi", []),
+            ("msi", ["-DCONFIG_SHIBA_WLAN_CLIENT=1"]),
+            ("dma", []),
+            # The kernel compares signed IRQ results with unsigned mappings.
+            ("msi-preflight", ["-Wno-sign-compare"]),
+        ):
             binary = work / kind
             source = MODELS / f"{kind}-model.c"
-            # The kernel compares signed IRQ results with unsigned mappings.
-            extra = ["-Wno-sign-compare"] if kind == "msi-preflight" else []
             subprocess.run([*cc, *flags, *extra, "-I", work, "-I", work / DRIVERS,
                             source, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=15)
