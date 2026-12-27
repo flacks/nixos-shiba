@@ -24,7 +24,9 @@ and the installed generation live on `nixos-root`.
   private firmware and a [workstation profile](docs/wlan-profile.md). Choose
   local IPv4, internet access or [automatic startup after disk
   unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
-  remains the management connection.
+  remains the management connection. On a provisioned phone,
+  [restart the station](docs/wlan-profile.md#restart-the-station-on-the-installed-system)
+  with `shiba-wifi run cycle`.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8

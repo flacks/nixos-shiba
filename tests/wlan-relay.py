@@ -7,7 +7,7 @@ import runpy
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 wifi = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/shiba-wifi.py"))
 CLIENT = Path("/nix/store/" + "a" * 32 + "-shiba-station-tools/bin/shiba-station")
@@ -119,13 +119,53 @@ class Relay(unittest.TestCase):
             self.launch()
         self.get.assert_not_called()
 
+    def test_station_cycle(self):
+        worker = Path(wifi["__file__"]).with_name("shiba-station-cycle.py").read_bytes()
+        interpreter = b"/nix/store/" + b"c" * 32 + b"-python3-minimal-3.14.8/bin/python3"
+        programs = {
+            CLIENT: b"#!" + interpreter + b" -IB\n",
+            CLIENT.with_name("shiba-wifi-boot"): b"boot",
+            CLIENT.parents[1] / "libexec/shiba-wifi.py": b"library",
+        }
+        read = Path.read_bytes
+
+        def contents(path):
+            return programs[path] if path in programs else read(path)
+
+        def cycle(client):
+            boot = {"installed": self.check, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
+            return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"},
+                                         self.root, client, "cycle", self.get, self.endpoint)
+
+        self.endpoint.side_effect = [NOTES, b'{"ok":true,"active":true,"ipv4":true,"associated":true}']
+        with patch.object(Path, "read_bytes", contents):
+            self.assertTrue(cycle(CLIENT)["associated"])
+            self.get.assert_not_called()
+            self.assertEqual(self.endpoint.call_count, 2)
+            argv, data = self.endpoint.call_args.args
+            self.assertEqual(data, worker)
+            self.assertIn("systemd-run --unit=shiba-station-cycle --wait", argv[-1])
+            self.assertIn(interpreter.decode() + ' -IB "$worker"', argv[-1])
+            self.assertNotIn("shiba_wifi_activate", argv[-1])
+            self.assertNotIn("synthetic-profile", str(argv))
+            for blob in (*programs.values(), worker):
+                self.assertIn(hashlib.sha256(blob).hexdigest(), argv[-1])
+
+            programs[CLIENT] = b"#!/bin/other-python -IB\n"
+            self.endpoint.reset_mock()
+            self.endpoint.side_effect = [NOTES]
+            with self.assertRaises(ValueError):
+                cycle(CLIENT)
+            self.assertEqual(self.endpoint.call_count, 1)
+            self.get.assert_not_called()
+
     def test_reports_match_requested_operation(self):
         status = b'{"ok":true,"active":true,"associated":true,"ipv4":false}'
         traffic = b'{"ok":true,"tx_bytes":1,"rx_bytes":1,"tx_bits_per_second":2,"rx_bits_per_second":3}'
         parse = wifi["checked_report"]
         self.assertFalse(parse(status)["ipv4"])
         self.assertEqual(parse(traffic, "traffic")["rx_bytes"], 1)
-        for action in ("traffic", "launch", "reconnect", "stop"):
+        for action in ("traffic", "launch", "reconnect", "cycle", "stop"):
             with self.assertRaises(ValueError):
                 parse(status, action)
         with self.assertRaises(ValueError):

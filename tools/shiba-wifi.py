@@ -93,7 +93,7 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "stop")
+ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "stop")
 RADIO = ("activate", "deactivate")
 PERSIST = ("provision", "unprovision")
 WITH_ASSETS = ("activate", "provision")
@@ -114,7 +114,7 @@ def checked_report(raw, action="status"):
             raise ValueError
     elif set(report) not in (flags, flags | counters):
         raise ValueError
-    elif action in START + ("reconnect",) and not all(report[k] for k in flags):
+    elif action in START + ("reconnect", "cycle") and not all(report[k] for k in flags):
         raise ValueError
     elif action == "stop" and any(report[k] for k in flags):
         raise ValueError
@@ -304,6 +304,39 @@ def activation(args, client):
     return script, payload
 
 
+def station_cycle(client, guard, endpoint, invoke):
+    """Send only the public worker. Use the paired installation on the phone."""
+    base = client.parents[1]
+    helper = base / "bin/shiba-wifi-boot"
+    interpreter = client.read_bytes().splitlines()[0]
+    match = re.fullmatch(rb"#!(/nix/store/[a-z0-9]{32}-python3(?:-minimal)?-[0-9.]+/bin/python3) -IB",
+                         interpreter)
+    if not match:
+        raise ValueError
+    for program in (helper, base / "libexec/shiba-wifi.py"):
+        guard += (f'test "$(sha256sum {program} | cut -d" " -f1)" = '
+                  f'{hashlib.sha256(program.read_bytes()).hexdigest()}\n')
+    worker = Path(__file__).resolve().with_name("shiba-station-cycle.py").read_bytes()
+    # Start the service independently of SSH. Losing the connection after
+    # shutdown must not kill the process responsible for bringing Wi-Fi back.
+    script = guard + rf"""
+umask 077
+ulimit -c 0
+test "$(stat -fc %T /run)" = tmpfs
+worker=$(mktemp /run/shiba-station-cycle.XXXXXXXX)
+trap 'rm -f -- "$worker"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$worker"
+test "$(sha256sum "$worker" | cut -d" " -f1)" = {hashlib.sha256(worker).hexdigest()}
+systemd-run --unit=shiba-station-cycle --wait --quiet --collect --service-type=exec \
+    --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec=240s \
+    --property=StandardOutput=null --property=StandardError=null \
+    {match[1].decode()} -IB "$worker" {base}
+{client} status
+"""
+    return checked_report(invoke(endpoint + [script], worker), "cycle")
+
+
 def remote_action(boot, directory, binding, kernel, client, action, data, invoke, *, args=None):
     # 'installed' checks both ends of the USB route, host key, running config,
     # boot ID, unlocked root, watchdog and reboot support.
@@ -334,6 +367,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     notes = invoke(endpoint + [guard + "cat /sys/kernel/notes"], b"")
     if len(notes) != 84 or (kernel / "Image").read_bytes().count(notes) != 1:
         raise ValueError
+    if action == "cycle":
+        return station_cycle(client, guard, endpoint, invoke)
     if action in PERSIST:
         helper = client.with_name("shiba-wifi-boot")
         guard += (f'test "$(sha256sum {helper} | cut -d" " -f1)" = '
@@ -386,8 +421,9 @@ def relay(args):
         return b""
 
     def invoke(argv, payload):
+        timeout = 270 if args.operation == "cycle" else 120
         result = subprocess.run(argv, input=payload, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=120)
+                                stderr=subprocess.DEVNULL, timeout=timeout)
         if result.returncode:
             raise ValueError
         return result.stdout

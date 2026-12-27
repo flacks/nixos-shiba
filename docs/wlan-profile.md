@@ -228,6 +228,37 @@ database. Neither firmware nor network details enter the Nix store.
 The service verifies the running client kernel before decrypting the
 credential. It restores the firmware search path after activation.
 
+### Restart the station on the installed system
+
+With USB management connected and a healthy, provisioned station on
+the US network, run this on the workstation.
+
+```sh
+shiba-wifi run cycle
+```
+
+The command interrupts all Wi-Fi traffic. It always rejoins with the
+**Pixel's saved profile**. If you manually started an online station
+with a different profile, this can change networks. An inactive or
+local-only station fails the preflight checks.
+
+The workstation sends a temporary worker to the phone over USB. The
+worker runs as a separate systemd service, so losing SSH after the
+stop does not interrupt the restart. It checks the installed tools,
+kernel, station owner and handset credential before stopping the
+station. It checks for a clean interface, waits five seconds, checks
+again and starts a fresh station service. Success requires a new service
+instance, association, IPv4 routing and DNS on the same interface.
+The PCIe link and Wi-Fi firmware stay up. The phone stays awake.
+
+If the command is interrupted, wait for `shiba-station-cycle.service`
+to finish before running `shiba-wifi run status`. The worker refuses
+to launch on a partly configured interface. If the service is active
+but the access point is absent, it can still rejoin when the network
+returns. If the service stayed stopped, inspect the interface over USB
+before retrying. A normal restart of the provisioned B image runs the
+boot helper again.
+
 ### Remove or replace a handset profile
 
 Use the same paired client kernel and tools that provisioned it.
@@ -280,5 +311,6 @@ Run the station, relay and activation checks with synthetic data.
 python3 -IB tests/wlan-station.py
 python3 -IB tests/wlan-relay.py
 python3 -IB tests/wlan-activation.py
+python3 -IB tests/wlan-station-cycle.py
 python3 -IB tests/wlan-boot-service.py
 ```

@@ -290,8 +290,34 @@ was still frozen. All three requests returned 200. The group thawed
 each time and the carrier change count stayed constant. A subsequent
 forced reconnect and both traffic directions passed.
 
-These checks covered a userspace pause. The installed image disables
-system suspend. In a copy of its patched source, setting
+### Station service restart on B
+
+On the installed system, three consecutive [station
+restarts](wlan-profile.md#restart-the-station-on-the-installed-system)
+each produced nine independent observations over USB of a down
+interface with no IPv4 address, default route, link DNS or supplicant
+socket. Each restart produced a different systemd invocation on the
+same interface. The boot ID stayed fixed and firmware activation ran
+only once. In the second test we terminated the workstation command
+and its SSH client during the five-second pause. The Pixel completed
+the restart independently and the temporary worker was removed.
+
+| Test | Sent from Pixel (Mbit/s) | Received by Pixel (Mbit/s) |
+| --- | ---: | ---: |
+| Normal | 645 | 894 |
+| SSH client stopped | 687 | 920 |
+| Normal repeat | 765 | 878 |
+
+DNS and HTTPS bound to Wi-Fi passed after each cycle. RX and TX error
+counts and TX drops stayed at zero. The cumulative RX drop count held
+steady during all three station restarts and rose from two to three
+between the second restart and its post-traffic check. The cause of
+that drop is unknown. All 36 boot ranges and both slot records matched.
+
+### Limits of the installed kernel
+
+These checks covered userspace on an awake phone. The installed image
+disables system suspend. In a copy of its patched source, setting
 `CONFIG_SUSPEND=y` and running ARM64 `olddefconfig` removed 40 enabled
 `CONFIG_SHIBA_*` options, including the WLAN host, UFS handoff, USB
 reconnect and watchdog handoff. The [PCI host test](wlan-host.md#suspend-guard)
