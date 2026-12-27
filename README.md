@@ -400,3 +400,25 @@ procedure is in [docs/physical-root.md](docs/physical-root.md).
 
 Raw captures, firmware and per-trial device records stay outside Git under
 `~/Sources/linux/pixel8-shiba/`.
+
+## Source and licensing
+
+The canonical repositories are [nixos-shiba](https://git.4ray.co/jean/nixos-shiba)
+and [linux-shiba](https://git.4ray.co/jean/linux-shiba). Both use the
+`master` branch.
+
+| Source | GitHub | Tangled |
+| --- | --- | --- |
+| Mobile NixOS integration | [flacks/nixos-shiba](https://github.com/flacks/nixos-shiba) | [4ray.co/nixos-shiba](https://tangled.org/4ray.co/nixos-shiba) |
+| Linux kernel | [flacks/linux-shiba](https://github.com/flacks/linux-shiba) | [4ray.co/linux-shiba](https://tangled.org/4ray.co/linux-shiba) |
+
+Original work in this repository is licensed under the
+[GNU General Public License version 2 only](LICENSE) (`GPL-2.0-only`)
+unless a file or section specifies different terms. Existing SPDX
+identifiers and copyright notices apply to the material they cover.
+Third-party code, including code reproduced in patches, retains its
+original terms. See the [MIT license](LICENSES/MIT.txt) and the
+[Linux syscall exception](LICENSES/Linux-syscall-note.txt) where indicated.
+
+The Linux repository carries its own license notices. Obtain any
+required device firmware separately and keep it out of Git.
