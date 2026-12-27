@@ -98,3 +98,23 @@ The chip ID matched after unbind. Stop restored the receiver and
 removed the interrupt. The paired regular boot read the initial PMU
 value twice and all storage ranges matched. No endpoint interrupt or
 device DMA transfer was requested.
+
+## Masked MSI vector
+
+Use `wlanMsiPreflightKernel` and `--wlan-msi-preflight` to include a
+single vector allocation during the DMA test above. This profile
+allows only the measured MSI address, data and control sequence. It
+does not request an interrupt handler for the endpoint. Leave the
+receiver masked and both bus masters off.
+
+The Pixel allocated a single vector at hardware index zero, verified
+its masked state and released it. Both configuration images matched
+after cleanup. Repeating the ID read after the DMA driver detached
+returned `60034398` again. The receiver and both buses were removed
+on stop. The regular USB boot passed both PMU reads, both sets of 36
+storage checks and the 1 MiB echo.
+
+Run `python3 -IB tests/wlan-transport.py /path/to/linux-shiba` to
+exercise the receiver, DMA mapping and vector paths with simulated
+registers. These tests also check cleanup on allocation failures,
+dropped stores and refusal of bus-master enable requests.

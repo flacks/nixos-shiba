@@ -10,12 +10,13 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
 pci_test = mode == "--wlan-pci-test"
-transport = mode == "--wlan-transport"
+vector = mode == "--wlan-msi-preflight"
+transport = mode == "--wlan-transport" or vector
 host = mode == "--wlan-host" or transport
 release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
@@ -256,7 +257,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 pack(dest, "Unexpected WLAN transport", kernel=altered)
             if host:
                 for option in ("PCIE_DW_HOST", "SHIBA_WLAN_MSI", "SHIBA_WLAN_DMA_PREFLIGHT",
-                               "SHIBA_BCM4398"):
+                               "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398"):
                     line = f"CONFIG_{option}=y\n"
                     altered_config = config.replace(line, "") if line in config else config + "\n" + line
                     (altered / "config").write_text(altered_config)
@@ -271,6 +272,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     pack(dest, error, kernel=altered)
             shutil.copyfile(kernel / "System.map", altered / "System.map")
             markers = [(b"shiba-wlan-host\0", "Unexpected WLAN host name")]
+            msi_marker = b"MSI preflight virq=%d vectors=1 hwirq=0 masked=1 master=0 freed=1 restored=1"
+            markers.append((msi_marker, "Unexpected WLAN MSI preflight"))
             markers.append((b"shiba-wlan-dma\0", "Unexpected WLAN DMA name"))
             if host:
                 markers.extend((name, "Unexpected WLAN PCIe snapshot") for name in (
@@ -280,6 +283,7 @@ with tempfile.TemporaryDirectory() as tmp:
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
+                        (vector and marker == msi_marker) or
                         (transport and marker == b"shiba-wlan-dma\0")):
                     image = image.replace(marker, b"X" * len(marker))
                 else:

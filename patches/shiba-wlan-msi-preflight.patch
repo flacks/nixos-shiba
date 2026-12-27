@@ -1,0 +1,279 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -344,6 +344,14 @@
+ 	  test. Keep bus mastering disabled and the endpoint unaware of
+ 	  all buffers. Unbind the test driver before inspecting chip_id.
+ 
++config SHIBA_WLAN_MSI_PREFLIGHT
++	bool "Shiba BCM4398 masked MSI vector preflight"
++	depends on SHIBA_WLAN_MSI && SHIBA_WLAN_DMA_PREFLIGHT
++	help
++	  Test allocation and teardown of one masked MSI vector after the
++	  host DMA API test. Keep both bus masters disabled and never
++	  request a child interrupt handler. No firmware or WLAN driver.
++
+ config SHIBA_BOOTLOADER_REBOOT
+ 	bool "Shiba bootloader reboot on the inherited device tree"
+ 	depends on SHIBA_USB_HANDOFF && SYSCON_REBOOT_MODE=y
+diff --git a/drivers/soc/samsung/shiba-wlan-host.h b/drivers/soc/samsung/shiba-wlan-host.h
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -17,6 +17,10 @@
+ 	struct shiba_wlan_link link;
+ #ifdef CONFIG_SHIBA_WLAN_MSI
+ 	struct shiba_wlan_msi msi;
++#ifdef CONFIG_SHIBA_WLAN_MSI_PREFLIGHT
++	struct task_struct *msg_owner;
++	bool msg_failed;
++#endif
+ #endif
+ 	struct mutex lock;
+ 	struct notifier_block reboot;
+@@ -47,6 +51,10 @@
+ 	       readl(r->outbound + 4) == BIT(31) &&
+ 	       readl(r->outbound + 0x204) == BIT(31);
+ }
++
++#ifdef CONFIG_SHIBA_WLAN_MSI_PREFLIGHT
++#include "shiba-wlan-msi-preflight.h"
++#endif
+ 
+ static int shiba_host_read(struct pci_bus *bus, unsigned int devfn, int pos,
+ 			   int size, u32 *val)
+@@ -87,6 +95,12 @@
+ static int shiba_host_write(struct pci_bus *bus, unsigned int devfn, int pos,
+ 			    int size, u32 val)
+ {
++#ifdef CONFIG_SHIBA_WLAN_MSI_PREFLIGHT
++	struct shiba_host *h = bus->sysdata;
++
++	if (bus == h->child && !devfn && READ_ONCE(h->msg_owner) == current)
++		return shiba_msg_write(h, pos, size, val);
++#endif
+ 	return PCIBIOS_SET_FAILED;
+ }
+ 
+diff --git a/drivers/soc/samsung/shiba-wlan-dma.h b/drivers/soc/samsung/shiba-wlan-dma.h
+--- a/drivers/soc/samsung/shiba-wlan-dma.h
++++ b/drivers/soc/samsung/shiba-wlan-dma.h
+@@ -196,6 +196,14 @@
+ 	    shiba_dma_topology(&ep->dev, parent->of_node)) {
+ 		attempted = true;
+ 		ret = shiba_dma_preflight(ep);
++#ifdef CONFIG_SHIBA_WLAN_MSI_PREFLIGHT
++		if (!ret)
++			ret = shiba_msg_cycle(h, ep);
++		if (!ret && !shiba_dma_idle(ep))
++			ret = -EIO;
++		if (ret)
++			dev_err(&ep->dev, "masked vector preflight failed (%d)\n", ret);
++#endif
+ 	}
+ 	mutex_unlock(&h->lock);
+ 	return ret;
+diff --git a/drivers/soc/samsung/shiba-wlan-msi-preflight.h b/drivers/soc/samsung/shiba-wlan-msi-preflight.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-msi-preflight.h
+@@ -0,0 +1,200 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_MSI_PREFLIGHT_H
++#define SHIBA_WLAN_MSI_PREFLIGHT_H
++
++/* Single PCI-core allocation and teardown. Never call pci_enable_device()
++ * here because it also enables bus mastering on the upstream bridge.
++ * No endpoint ISR, firmware, DMA or BAR access. HWIRQ zero stays masked.
++ */
++#define SHIBA_MSG_CTL		0x5a
++#define SHIBA_MSG_ADDR		0x5c
++#define SHIBA_MSG_HI		0x60
++#define SHIBA_MSG_DATA		0x64
++#define SHIBA_MSG_OFF		0x008a
++#define SHIBA_MSG_ON		0x008b
++#define SHIBA_MSG_CMD		(PCI_COMMAND_MEMORY | PCI_COMMAND_INTX_DISABLE)
++
++static bool shiba_msg_guard(struct shiba_host *h)
++{
++	struct shiba_wlan_msi *msi = &h->msi;
++	struct shiba_phy_io *r = &h->link.regs;
++	void __iomem *dbi = r->bridge;
++
++	return shiba_host_connected(r) && READ_ONCE(msi->armed) &&
++	       !READ_ONCE(msi->event) && msi->pci.pp.msi_data == 0x60ffe000 &&
++	       readl(dbi + PCIE_MSI_ADDR_LO) == msi->pci.pp.msi_data &&
++	       !readl(dbi + PCIE_MSI_ADDR_HI) &&
++	       readl(dbi + PCIE_MSI_INTR0_ENABLE) == SHIBA_MSI_VECTOR &&
++	       readl(dbi + PCIE_MSI_INTR0_MASK) == (msi->old_mask | SHIBA_MSI_VECTOR) &&
++	       !readl(dbi + PCIE_MSI_INTR0_STATUS) &&
++	       readw(dbi + PCI_COMMAND) == PCI_COMMAND_MEMORY;
++}
++
++static bool shiba_msg_tuple(struct shiba_host *h)
++{
++	void __iomem *cfg = h->link.regs.cfg;
++
++	return test_bit(0, h->msi.pci.pp.msi_irq_in_use) &&
++	       readl(cfg + SHIBA_MSG_ADDR) == h->msi.pci.pp.msi_data &&
++	       !readl(cfg + SHIBA_MSG_HI) && !readw(cfg + SHIBA_MSG_DATA);
++}
++
++/* pci_lock held. Only the synchronous PCI MSI setup/teardown on the
++ * preflight probe thread may write to the endpoint. Never write a
++ * command/status dword or change any bit except INTx disable and MSI
++ * enable. MSI delivery to address zero is never enabled.
++ */
++static int shiba_msg_write(struct shiba_host *h, int pos, int size, u32 val)
++{
++	void __iomem *cfg = h->link.regs.cfg;
++	bool ok = false;
++	u16 cmd, ctl;
++
++	if (!shiba_host_connected(&h->link.regs))
++		goto fail;
++	cmd = readw(cfg + PCI_COMMAND);
++	ctl = readw(cfg + SHIBA_MSG_CTL);
++	if ((cmd != PCI_COMMAND_MEMORY && cmd != SHIBA_MSG_CMD) ||
++	    (ctl != SHIBA_MSG_OFF && ctl != SHIBA_MSG_ON))
++		goto fail;
++	switch (pos) {
++	case PCI_COMMAND:
++		if (size != 2 || ctl != SHIBA_MSG_OFF ||
++		    (val != PCI_COMMAND_MEMORY && val != SHIBA_MSG_CMD))
++			goto fail;
++		if (val == SHIBA_MSG_CMD && (h->msg_failed || !shiba_msg_guard(h) ||
++					     !shiba_msg_tuple(h)))
++			goto fail;
++		break;
++	case SHIBA_MSG_CTL:
++		if (size != 2 || (val != SHIBA_MSG_OFF && val != SHIBA_MSG_ON))
++			goto fail;
++		if (val == SHIBA_MSG_ON && (h->msg_failed || cmd != SHIBA_MSG_CMD ||
++					    !shiba_msg_guard(h) || !shiba_msg_tuple(h)))
++			goto fail;
++		break;
++	case SHIBA_MSG_ADDR:
++	case SHIBA_MSG_HI:
++	case SHIBA_MSG_DATA:
++		/* Deactivating the vector may compose an all-zero message. */
++		if (size != (pos == SHIBA_MSG_DATA ? 2 : 4) || ctl != SHIBA_MSG_OFF ||
++		    (val && (pos != SHIBA_MSG_ADDR || val != 0x60ffe000 ||
++			     h->msg_failed || !shiba_msg_guard(h))))
++			goto fail;
++		break;
++	default:
++		goto fail;
++	}
++	if (size == 2) {
++		writew(val, cfg + pos);
++		ok = readw(cfg + pos) == val;
++	} else {
++		writel(val, cfg + pos);
++		ok = readl(cfg + pos) == val;
++	}
++	if (ok && shiba_host_connected(&h->link.regs))
++		return PCIBIOS_SUCCESSFUL;
++fail:
++	h->msg_failed = true;
++	return PCIBIOS_SET_FAILED;
++}
++
++struct shiba_saved_msg {
++	u32 lo, hi;
++	u16 data;
++};
++
++static bool shiba_msg_snapshot(struct shiba_host *h, struct shiba_saved_msg *msg)
++{
++	void __iomem *cfg = h->link.regs.cfg;
++
++	if (!shiba_msg_guard(h) || readw(cfg + PCI_COMMAND) != PCI_COMMAND_MEMORY ||
++	    readw(cfg + SHIBA_MSG_CTL) != SHIBA_MSG_OFF)
++		return false;
++	msg->lo = readl(cfg + SHIBA_MSG_ADDR);
++	msg->hi = readl(cfg + SHIBA_MSG_HI);
++	msg->data = readw(cfg + SHIBA_MSG_DATA);
++	return msg->lo != U32_MAX && msg->hi != U32_MAX && msg->data != 0xffff &&
++	       readl(cfg + SHIBA_MSG_ADDR) == msg->lo && readl(cfg + SHIBA_MSG_HI) == msg->hi &&
++	       readw(cfg + SHIBA_MSG_DATA) == msg->data && shiba_msg_guard(h);
++}
++
++/* A setup error may still have changed hardware. Restore only the exact
++ * known transition, with MSI disabled before changing the destination.
++ */
++static int shiba_msg_restore(struct shiba_host *h, const struct shiba_saved_msg *msg)
++{
++	void __iomem *cfg = h->link.regs.cfg;
++	u32 lo, hi;
++	u16 data;
++
++	if (!shiba_host_connected(&h->link.regs))
++		return -ENODEV;
++	if (readw(cfg + SHIBA_MSG_CTL) == SHIBA_MSG_ON)
++		writew(SHIBA_MSG_OFF, cfg + SHIBA_MSG_CTL);
++	if (readw(cfg + SHIBA_MSG_CTL) != SHIBA_MSG_OFF)
++		return -EIO;
++	if (readw(cfg + PCI_COMMAND) == SHIBA_MSG_CMD)
++		writew(PCI_COMMAND_MEMORY, cfg + PCI_COMMAND);
++	if (readw(cfg + PCI_COMMAND) != PCI_COMMAND_MEMORY)
++		return -EIO;
++	lo = readl(cfg + SHIBA_MSG_ADDR);
++	hi = readl(cfg + SHIBA_MSG_HI);
++	data = readw(cfg + SHIBA_MSG_DATA);
++	if ((lo != msg->lo && lo && lo != 0x60ffe000) ||
++	    (hi != msg->hi && hi) || (data != msg->data && data) ||
++	    !shiba_host_connected(&h->link.regs))
++		return -EIO;
++	if (lo != msg->lo)
++		writel(msg->lo, cfg + SHIBA_MSG_ADDR);
++	if (hi != msg->hi)
++		writel(msg->hi, cfg + SHIBA_MSG_HI);
++	if (data != msg->data)
++		writew(msg->data, cfg + SHIBA_MSG_DATA);
++	return readl(cfg + SHIBA_MSG_ADDR) == msg->lo &&
++	       readl(cfg + SHIBA_MSG_HI) == msg->hi &&
++	       readw(cfg + SHIBA_MSG_DATA) == msg->data &&
++	       readw(cfg + SHIBA_MSG_CTL) == SHIBA_MSG_OFF &&
++	       readw(cfg + PCI_COMMAND) == PCI_COMMAND_MEMORY &&
++	       shiba_host_connected(&h->link.regs) ? 0 : -EIO;
++}
++
++static int shiba_msg_cycle(struct shiba_host *h, struct pci_dev *ep)
++{
++	struct shiba_saved_msg msg;
++	void __iomem *cfg = h->link.regs.cfg;
++	int ret, vector = 0;
++
++	if (!shiba_wlan_msi_check(&h->msi, ep) || !shiba_msg_snapshot(h, &msg))
++		return -EBUSY;
++
++	h->root->bus_flags &= ~PCI_BUS_FLAGS_NO_MSI;
++	h->child->bus_flags &= ~PCI_BUS_FLAGS_NO_MSI;
++	WRITE_ONCE(h->msg_owner, current);
++	ret = pci_alloc_irq_vectors(ep, 1, 1, PCI_IRQ_MSI);
++	if (ret > 0) {
++		vector = pci_irq_vector(ep, 0);
++		if (ret != 1 || !ep->msi_enabled || vector <= 0 || ep->irq != vector ||
++		    irq_find_mapping(h->msi.pci.pp.irq_domain, 0) != vector ||
++		    !shiba_msg_guard(h) || !shiba_msg_tuple(h) ||
++		    readw(cfg + PCI_COMMAND) != SHIBA_MSG_CMD ||
++		    readw(cfg + SHIBA_MSG_CTL) != SHIBA_MSG_ON)
++			ret = -EIO;
++		else
++			ret = 0;
++		pci_free_irq_vectors(ep);
++	} else if (!ret) {
++		ret = -EIO;
++	}
++	WRITE_ONCE(h->msg_owner, NULL);
++	h->root->bus_flags |= PCI_BUS_FLAGS_NO_MSI;
++	h->child->bus_flags |= PCI_BUS_FLAGS_NO_MSI;
++	if (shiba_msg_restore(h, &msg) || h->msg_failed ||
++	    !shiba_wlan_msi_check(&h->msi, ep) || pci_dev_msi_enabled(ep))
++		return -EIO;
++	if (!ret)
++		dev_info(&ep->dev, "MSI preflight virq=%d vectors=1 hwirq=0 masked=1 master=0 freed=1 restored=1\n",
++			 vector);
++	return ret;
++}
++#endif

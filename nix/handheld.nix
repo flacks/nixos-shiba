@@ -92,6 +92,18 @@ rec {
     wlanHost = true;
     wlanTransport = true;
   };
+  wlanMsiPreflightKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+    wlanPhyTest = true;
+    wlanRetainTest = true;
+    wlanReleaseTest = true;
+    wlanHost = true;
+    wlanTransport = true;
+    wlanMsiPreflight = true;
+  };
   keymintStageRamdisk = ramdisk ../profiles/handheld-keymint-stage.nix;
   keymintStageKernel = import ./handheld-v4.nix {
     inherit kernel;

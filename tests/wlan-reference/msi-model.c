@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Single-vector MSI receiver. Registers, IRQ delivery and domains are local mocks. */
+#include <stdint.h>
+#include <string.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef uint32_t u32;
+typedef uint16_t u16;
+#define PCI_MSI_FLAGS 2
+#define PCI_COMMAND 4
+#define PCI_COMMAND_MEMORY 2
+#define PCI_BUS_FLAGS_NO_MSI 0x20
+
+typedef int irqreturn_t;
+#define __iomem
+#define BIT(b) (1u << (b))
+#define U32_MAX UINT32_MAX
+#define IORESOURCE_MEM 1
+#define DOMAIN_BUS_PCI_MSI 9
+#define MAX_MSI_CTRLS 8
+#define MAX_MSI_IRQS_PER_CTRL 32
+#define MSI_REG_CTRL_BLOCK_SIZE 12
+#define PCIE_MSI_ADDR_LO 0x820
+#define PCIE_MSI_ADDR_HI 0x824
+#define PCIE_MSI_INTR0_ENABLE 0x828
+#define PCIE_MSI_INTR0_MASK 0x82c
+#define PCIE_MSI_INTR0_STATUS 0x830
+#define IRQ_TYPE_LEVEL_HIGH 4
+#define IRQF_SHARED 1
+#define IRQF_TRIGGER_HIGH 2
+#define IRQF_NO_THREAD 4
+#define IRQ_NONE 0
+#define IRQ_HANDLED 1
+#define READ_ONCE(a) (a)
+#define WRITE_ONCE(a, b) ((a) = (b))
+#define IS_ERR_OR_NULL(a) (!(a))
+#define dev_err(dev, msg) (++errors)
+#define resource_size(r) ((r)->size)
+struct device_node {
+	u32 channel, separate;
+	int disabled;
+};
+struct device {
+	struct device_node *of_node;
+	void *domain;
+};
+struct platform_device {
+	struct device dev;
+};
+struct resource {
+	u32 start, size;
+};
+struct dw_pcie_rp {
+	u32 irq_mask[8], cfg0_base, msi_data, msi_irq_in_use[8], num_vectors;
+	int irq, lock, msi_irq[8];
+	bool use_imsi_rx;
+	void *irq_domain;
+};
+struct dw_pcie {
+	struct device *dev;
+	struct dw_pcie_rp pp;
+	void *dbi_base;
+};
+static struct device_node np = { .channel = 1 };
+static struct platform_device pdev = { .dev.of_node = &np };
+/* Fixed public SoC resources, unrelated to any host or handset mappings. */
+static struct resource cfg = { 0x60ffe000, 0x2000 },
+		       ctrl = { 0x13120000, 0x2000 },
+		       bridge = { 0x13400000, 0x381000 };
+static u32 dbi[0x900 / 4], elbi[0x20 / 4], saved[0x900 / 4], orig[0x20 / 4];
+
+static int errors, writes, drop, domain, attached, dispatch, bad_irq,
+	bad_domain, alloc, other, mutate;
+static irqreturn_t (*handler)(int, void *);
+static void *data;
+
+static u32 readl(void *p)
+{
+	return *(u32 *)p;
+}
+
+static void writel(u32 v, void *p)
+{
+	u32 *word = p;
+	assert(attached || !domain);
+	if (p == &elbi[8 / 4])
+		assert(v == BIT(17));
+	else if (p == &elbi[0x18 / 4])
+		assert(!((*word ^ v) & ~BIT(17)));
+	else if (p == &dbi[0x828 / 4] || p == &dbi[0x82c / 4])
+		assert(!((*word ^ v) & ~BIT(0)));
+	else
+		assert(p == &dbi[0x820 / 4] || p == &dbi[0x824 / 4]);
+	if (++writes == drop)
+		return;
+	if (p == &elbi[8 / 4])
+		*word &= ~v;
+	else
+		*word = v;
+}
+
+static int of_property_read_u32(struct device_node *n, const char *k, u32 *v)
+{
+	*v = !strcmp(k, "ch-num") ? n->channel : n->separate;
+	return 0;
+}
+
+static int of_property_match_string(struct device_node *n, const char *k,
+				    const char *v)
+{
+	assert(!strcmp(k, "use-msi") && !strcmp(v, "true"));
+	return n->disabled;
+}
+
+static bool of_property_present(struct device_node *n, const char *k)
+{
+	return !strcmp(k, "separated-msi") && n->separate;
+}
+
+static struct resource *platform_get_resource_byname(struct platform_device *p,
+						     int t, const char *k)
+{
+	assert(p == &pdev && t == IORESOURCE_MEM);
+	return !strcmp(k, "dbi")    ? &bridge :
+	       !strcmp(k, "config") ? &cfg :
+				      &ctrl;
+}
+
+static int platform_get_irq(struct platform_device *p, int n)
+{
+	assert(p == &pdev && !n);
+	return 77;
+}
+
+struct irq_data {
+	int hwirq;
+};
+static struct irq_data irqd = { 471 };
+static struct irq_data *irq_get_irq_data(int n)
+{
+	assert(n == 77);
+	return irqd.hwirq ? &irqd : NULL;
+}
+
+static int irqd_to_hwirq(struct irq_data *id)
+{
+	return id->hwirq;
+}
+
+struct irq_domain;
+struct pci_dev;
+struct pci_bus {
+	struct pci_dev *self;
+	struct device dev;
+	unsigned int bus_flags;
+};
+struct pci_dev {
+	struct device dev;
+	struct pci_bus *bus;
+	u32 msi_cap;
+};
+static struct pci_dev ep, port;
+static struct pci_bus root, child;
+static unsigned int bad_config, drift, reads;
+
+static struct irq_domain *dev_get_msi_domain(struct device *dev)
+{
+	return dev->domain;
+}
+
+static int pci_read_config_word(struct pci_dev *dev, int offset, u16 *v)
+{
+	assert(dev == &ep || dev == &port);
+	assert(offset == 4 || offset == (dev == &ep ? 0x5a : 0x52));
+	++reads;
+	if (reads == bad_config)
+		return -EIO;
+	*v = offset == 4 ? 2 : 0x8a;
+	if (reads == drift)
+		*v |= offset == 4 ? 4 : 1;
+	return 0;
+}
+
+static int irq_get_trigger_type(int n)
+{
+	assert(n == 77);
+	return IRQ_TYPE_LEVEL_HIGH;
+}
+
+static int irq_find_matching_host(struct device_node *n, int bus)
+{
+	assert(n == &np && bus == DOMAIN_BUS_PCI_MSI);
+	return domain || other;
+}
+
+static int irq_find_mapping(void *d, int hw)
+{
+	assert(d == &domain && !hw);
+	return alloc;
+}
+
+static int pci_msi_enabled(void)
+{
+	return 1;
+}
+
+static void bitmap_set(u32 *b, int pos, int len)
+{
+	assert(pos == 1 && len == 31);
+	*b = ~1U;
+}
+
+static int test_bit(int n, u32 *b)
+{
+	return *b & BIT(n);
+}
+
+static void raw_spin_lock_init(int *l)
+{
+	*l = 0;
+}
+
+static int *lock(int *l)
+{
+	assert(!(*l)++);
+	return l;
+}
+
+static void unlock(int **l)
+{
+	assert((*(*l))-- == 1);
+}
+
+#define guard(type) int *held __attribute__((cleanup(unlock))) = lock
+#define scoped_guard(type, ptr) \
+	for (int *held = lock(ptr); held; unlock(&held), held = NULL)
+static int dw_pcie_msi_host_init(struct dw_pcie_rp *pp)
+{
+	assert(pp->msi_irq[0] == -ENODEV && pp->use_imsi_rx &&
+	       pp->num_vectors == 32);
+	assert(pp->cfg0_base == cfg.start && pp->msi_irq_in_use[0] == ~1U &&
+	       !domain);
+	if (bad_domain)
+		return -ENOMEM;
+	domain = 1;
+	pp->irq_domain = &domain;
+	pp->msi_data = cfg.start;
+	pp->irq_mask[0] = ~0u;
+	return 0;
+}
+
+static void dw_pcie_free_msi(struct dw_pcie_rp *pp)
+{
+	assert(!attached && !pp->lock && domain && !alloc &&
+	       pp->irq_domain == &domain);
+	domain = 0;
+}
+
+static int request_irq(int irq, irqreturn_t (*fn)(int, void *), int flags,
+		       const char *name, void *ctx)
+{
+	assert(irq == 77 && domain && !attached && flags == 7 && name && ctx);
+	if (bad_irq)
+		return -EBUSY;
+	attached = 1;
+	handler = fn;
+	data = ctx;
+	assert(handler(irq, data) == IRQ_NONE);
+	if (mutate)
+		dbi[0x82c / 4] ^= 0x200;
+	return 0;
+}
+
+static void free_irq(int irq, void *p)
+{
+	assert(irq == 77 && domain && p == data && attached);
+	assert(handler(irq, data) == IRQ_NONE);
+	attached = 0;
+}
+
+static void dw_handle_msi_irq(struct dw_pcie_rp *pp)
+{
+	assert(domain && attached && alloc && !pp->lock);
+	assert(!(elbi[8 / 4] & BIT(17)) && (dbi[0x830 / 4] & 1));
+	dispatch++;
+	dbi[0x830 / 4] &= ~1U;
+}
+
+#include "shiba-wlan-msi.h"
+
+static struct shiba_wlan_msi m;
+
+static void reset(void)
+{
+	assert(!attached && !domain && !alloc);
+	memset(&m, 0, sizeof(m));
+	memset(dbi, 0, sizeof(dbi));
+	memset(elbi, 0, sizeof(elbi));
+	dbi[0] = 0xa5a5144d;
+	dbi[0x820 / 4] = 0xabcde000;
+	dbi[0x824 / 4] = 0x34;
+	dbi[0x82c / 4] = 0xfe004040;
+	elbi[8 / 4] = BIT(24) | BIT(16);
+	elbi[0x18 / 4] = BIT(22) | BIT(16);
+	memcpy(saved, dbi, sizeof(dbi));
+	memcpy(orig, elbi, sizeof(elbi));
+	errors = writes = drop = dispatch = bad_irq = bad_domain = other =
+		mutate = 0;
+	bad_config = drift = reads = 0;
+	ep = (struct pci_dev){ .dev.domain = &domain,
+			       .msi_cap = 0x58,
+			       .bus = &child };
+	port = (struct pci_dev){ .dev.domain = &domain,
+				 .msi_cap = 0x50,
+				 .bus = &root };
+	root = (struct pci_bus){ .dev.domain = &domain,
+				 .bus_flags = PCI_BUS_FLAGS_NO_MSI };
+	child = (struct pci_bus){ .dev.domain = &domain,
+				  .bus_flags = PCI_BUS_FLAGS_NO_MSI,
+				  .self = &port };
+	irqd.hwirq = 471;
+}
+
+static int start(void)
+{
+	return shiba_wlan_msi_start(&pdev, &m, dbi, elbi);
+}
+
+static int stop(void)
+{
+	return shiba_wlan_msi_stop(&m);
+}
+
+static void verify(void)
+{
+	assert(!attached && !domain && !m.pci.pp.irq_domain && !m.armed);
+	assert(!memcmp(dbi, saved, sizeof(dbi)) &&
+	       !memcmp(elbi, orig, sizeof(elbi)));
+	assert(!stop());
+}
+
+static void receiver_cases(void)
+{
+	reset();
+	assert(!start() && writes == 5 && start() == -EBUSY);
+	assert(handler(77, &m) == IRQ_NONE && writes == 5);
+	struct dw_pcie_rp *pp = &m.pci.pp;
+	alloc = 1;
+	assert(stop() == -EBUSY && attached);
+	pp->msi_irq_in_use[0] |= 1;
+	alloc = 0;
+	assert(stop() == -EBUSY && attached);
+	alloc = 1;
+	pp->irq_mask[0] &= ~1u;
+	dbi[0x82c / 4] &= ~1u;
+	elbi[8 / 4] |= BIT(17);
+	dbi[0x830 / 4] |= 1 | 0x40;
+	assert(handler(77, &m) == IRQ_HANDLED && dispatch == 1 && writes == 8);
+	assert(dbi[0x830 / 4] == 0x40 && elbi[8 / 4] == orig[8 / 4] &&
+	       dbi[0x82c / 4] == saved[0x82c / 4]);
+	dbi[0x830 / 4] = 0;
+	pp->irq_mask[0] |= 1;
+	dbi[0x82c / 4] |= 1;
+	elbi[8 / 4] |= BIT(17);
+	assert(handler(77, &m) == IRQ_HANDLED && dispatch == 1 && writes == 9);
+	pp->msi_irq_in_use[0] &= ~1u;
+	alloc = 0;
+	assert(m.event && stop() == -EIO);
+	verify();
+	assert(!start());
+	assert(!stop());
+	verify();
+
+	/* Drop each setup and restoration write once. */
+	for (int i = 1; i <= 5; i++) {
+		reset();
+		drop = i;
+		assert(start() == -EIO && !errors);
+		verify();
+	}
+	for (int i = 6; i <= 10; i++) {
+		reset();
+		drop = i;
+		assert(!start());
+		assert(stop() == -EIO && !attached && !domain);
+		verify();
+	}
+	reset();
+	bad_irq = 1;
+	assert(start() == -EBUSY && !writes);
+	verify();
+	reset();
+	bad_domain = 1;
+	assert(start() == -ENOMEM && !writes);
+	verify();
+	reset();
+	other = 1;
+	assert(start() == -EBUSY && !writes);
+	verify();
+	reset();
+	mutate = 1;
+	assert(start() == -EBUSY && !writes);
+	saved[0x82c / 4] ^= 0x200;
+	verify();
+	reset();
+	np.separate = 1;
+	assert(start() == -ENODEV && !writes);
+	np.separate = 0;
+	verify();
+	for (int i = 0; i < 8; i++) {
+		reset();
+		dbi[(0x828 + i * 12) / 4] = 2;
+		assert(start() == -EBUSY && !writes && !domain);
+	}
+	reset();
+	dbi[0x830 / 4] = 1;
+	assert(start() == -EBUSY && !writes);
+	reset();
+	elbi[8 / 4] |= BIT(17);
+	assert(start() == -EBUSY && !writes);
+	reset();
+	elbi[0x18 / 4] |= BIT(17);
+	assert(start() == -EBUSY && !writes);
+	reset();
+	assert(!start());
+	dbi[0x820 / 4] = 0x12345000;
+	assert(stop() == -EIO && dbi[0x820 / 4] == 0x12345000 &&
+	       dbi[0x824 / 4] == 0);
+	reset();
+	assert(!start() && shiba_wlan_msi_check(&m, &ep) && reads == 4);
+	assert(!stop());
+	verify();
+	reset();
+	irqd.hwirq = 470;
+	assert(start() == -EINVAL && !writes);
+	verify();
+	reset();
+	irqd.hwirq = 0;
+	assert(start() == -EINVAL && !writes);
+	verify();
+	reset();
+	dbi[0x82c / 4] = ~0u;
+	saved[0x82c / 4] = ~0u;
+	assert(!start() && shiba_wlan_msi_check(&m, &ep));
+	assert(!stop());
+	verify();
+	reset();
+	dbi[0x820 / 4] = dbi[0x824 / 4] = dbi[0x82c / 4] = 0;
+	memcpy(saved, dbi, sizeof(dbi));
+	assert(!start() && shiba_wlan_msi_check(&m, &ep));
+	assert(!stop());
+	verify();
+
+	/* Reject changed fields and PCI read errors at every config access. */
+	for (int i = 1; i <= 4; i++) {
+		reset();
+		assert(!start());
+		drift = i;
+		assert(!shiba_wlan_msi_check(&m, &ep));
+		assert(!stop());
+		verify();
+		reset();
+		assert(!start());
+		bad_config = i;
+		assert(!shiba_wlan_msi_check(&m, &ep));
+		assert(!stop());
+		verify();
+	}
+
+	/* Pending IRQs and unexpected enables in any bank must stop handoff. */
+	for (int i = 0; i < 8; i++) {
+		int pos = (0x830 + i * 12) / 4;
+		reset();
+		dbi[pos] = 1;
+		assert(start() == -EBUSY && !writes && !domain);
+		reset();
+		assert(!start());
+		dbi[pos] = 0x20;
+		assert(!shiba_wlan_msi_check(&m, &ep));
+		assert(stop() == -EIO && !domain && !attached &&
+		       dbi[pos] == 0x20);
+		dbi[pos] = 0;
+		verify();
+		reset();
+		assert(!start());
+		dbi[pos - 2] ^= 0x20;
+		assert(!shiba_wlan_msi_check(&m, &ep));
+		dbi[pos - 2] ^= 0x20;
+		assert(!stop());
+		verify();
+	}
+
+#define CHECK_BAD(x)                                    \
+	do {                                            \
+		reset();                                \
+		assert(!start());                       \
+		x;                                      \
+		assert(!shiba_wlan_msi_check(&m, &ep)); \
+		assert(!stop());                        \
+		verify();                               \
+	} while (0)
+	CHECK_BAD(ep.dev.domain = NULL);
+	CHECK_BAD(port.dev.domain = NULL);
+	CHECK_BAD(root.dev.domain = NULL);
+	CHECK_BAD(child.dev.domain = NULL);
+	CHECK_BAD(ep.msi_cap = 0);
+	CHECK_BAD(port.msi_cap = 0);
+	CHECK_BAD(root.bus_flags = 0);
+	CHECK_BAD(child.bus_flags = 0);
+#undef CHECK_BAD
+
+	reset();
+	assert(!start());
+	elbi[8 / 4] |= BIT(17);
+	assert(handler(77, &m) == IRQ_HANDLED && !dispatch);
+	assert(!shiba_wlan_msi_check(&m, &ep));
+	assert(stop() == -EIO);
+	verify();
+}
+
+/* Exercise the real host cleanup order around the receiver above.
+ * Enumeration is faked at each ownership boundary, including partial failures.
+ */
+#undef dev_err
+#define CONFIG_SHIBA_WLAN_MSI 1
+#define CONFIG_PCIEASPM 1
+#define IS_ENABLED(x) (x)
+#define atomic_t int
+#define ATOMIC_INIT(v) (v)
+#define dev_err(dev, ...) ++errors
+#define dev_info(dev, ...) lifecycle_notice(dev, __VA_ARGS__)
+#define to_platform_device(ptr) ((struct platform_device *)(ptr))
+struct shiba_wlan_link {
+	struct device *port;
+	struct {
+		void *bridge, *elbi;
+	} regs;
+};
+struct shiba_host {
+	struct shiba_wlan_link link;
+	struct shiba_wlan_msi msi;
+	struct pci_bus *root;
+	bool online, reserved, closing;
+};
+static struct {
+	int child;
+} shiba_aperture;
+static int fail_step, locks, live, held, consumed, online_logs, restored_logs;
+
+static int atomic_xchg(int *v, int to)
+{
+	assert(to == 1);
+	return consumed++;
+}
+
+static bool pcie_aspm_support_enabled(void)
+{
+	return fail_step == 1;
+}
+
+static void pci_lock_rescan_remove(void)
+{
+	assert(!locks++);
+}
+
+static void pci_unlock_rescan_remove(void)
+{
+	assert(!--locks);
+}
+
+static int release_resource(void *res)
+{
+	assert(res == &shiba_aperture && held && !live && !domain &&
+	       !attached && !locks);
+	held = 0;
+	return 0;
+}
+
+static int shiba_wlan_link_start(struct platform_device *p,
+				 struct shiba_wlan_link *l)
+{
+	assert(p == &pdev && !live && !domain && !attached && !locks);
+	if (fail_step == 2)
+		return -EAGAIN;
+	l->port = &p->dev;
+	l->regs.bridge = dbi;
+	l->regs.elbi = elbi;
+	live = 1;
+	return 0;
+}
+
+static int shiba_wlan_link_stop(struct shiba_wlan_link *l)
+{
+	assert(live && !locks && !domain && !attached);
+	assert(l->port == &pdev.dev && l->regs.bridge == dbi &&
+	       l->regs.elbi == elbi);
+	assert(!memcmp(saved, dbi, sizeof(dbi)) &&
+	       !memcmp(orig, elbi, sizeof(elbi)));
+	live = 0;
+	l->port = NULL;
+	return 0;
+}
+
+static int shiba_host_enumerate(struct device *dev, struct shiba_host *h)
+{
+	assert(live && locks && domain && attached && h->msi.armed);
+	assert(dev == &pdev.dev && !held);
+	if (fail_step == 3)
+		return -EBUSY;
+	held = 1;
+	h->reserved = true;
+	if (fail_step == 4)
+		return -ENOMEM;
+	h->root = &root;
+	if (fail_step == 5)
+		return -ENOMEM;
+	h->online = true;
+	if (fail_step == 6)
+		ep.dev.domain = NULL;
+	if (!shiba_wlan_msi_check(&h->msi, &ep))
+		return -EIO;
+	return 0;
+}
+
+static int shiba_host_remove_bus(struct shiba_host *h)
+{
+	assert(h->root == &root && live && locks && domain && attached &&
+	       h->msi.armed);
+	h->root = NULL;
+	h->online = false;
+	return fail_step == 7 ? -EIO : 0;
+}
+
+static void lifecycle_notice(struct device *d, const char *msg)
+{
+	assert(d == &pdev.dev && !locks && live);
+	if (strstr(msg, "receiver stopped")) {
+		assert(!attached && !domain);
+		restored_logs++;
+	} else if (strstr(msg, "receiver ready")) {
+		assert(attached && domain);
+		online_logs++;
+	}
+}
+
+#include "host-lifetime.h"
+
+static unsigned int cases;
+
+static void lifecycle_case(int step, int lose, bool busy)
+{
+	struct shiba_host h = {};
+	reset();
+	fail_step = step;
+	consumed = online_logs = restored_logs = 0;
+	drop = lose;
+	int ret = shiba_host_start(&pdev.dev, &h);
+	if ((step && step <= 6) || (lose && lose <= 5)) {
+		assert(ret < 0 && !online_logs && !shiba_host_active(&h));
+	} else {
+		assert(!ret && h.online && shiba_host_active(&h) &&
+		       online_logs == 1);
+		assert(shiba_host_start(&pdev.dev, &h) == -EALREADY);
+		if (busy) {
+			alloc = 1;
+			assert(shiba_host_stop(&h) == -EBUSY && !h.root &&
+			       !h.online);
+			assert(live && held && domain && attached &&
+			       shiba_host_active(&h));
+			alloc = 0;
+		}
+		ret = shiba_host_stop(&h);
+		assert(ret == ((step == 7 || lose) ? -EIO : 0));
+		assert(restored_logs == !lose);
+	}
+	assert(!live && !locks && !held && !domain && !attached && !h.reserved);
+	assert(!shiba_host_active(&h) && !errors);
+	cases++;
+}
+
+int main(void)
+{
+	receiver_cases();
+	puts("MSI receiver and domain checks passed.");
+	for (int step = 0; step <= 7; step++)
+		lifecycle_case(step, 0, false);
+	for (int lose = 1; lose <= 10; lose++)
+		lifecycle_case(0, lose, false);
+	lifecycle_case(0, 0, true);
+	printf("MSI host lifecycle passed %u scenarios.\n", cases);
+	return 0;
+}
