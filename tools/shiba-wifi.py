@@ -93,8 +93,11 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-ACTIONS = ("launch", "status", "traffic", "reconnect", "stop")
+ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "stop")
 RADIO = ("activate", "deactivate")
+PERSIST = ("provision", "unprovision")
+WITH_ASSETS = ("activate", "provision")
+START = ("launch", "online")
 
 
 def checked_report(raw, action="status"):
@@ -111,7 +114,7 @@ def checked_report(raw, action="status"):
             raise ValueError
     elif set(report) not in (flags, flags | counters):
         raise ValueError
-    elif action in ("launch", "reconnect") and not all(report[k] for k in flags):
+    elif action in START + ("reconnect",) and not all(report[k] for k in flags):
         raise ValueError
     elif action == "stop" and any(report[k] for k in flags):
         raise ValueError
@@ -124,9 +127,13 @@ def checked_report(raw, action="status"):
     return report
 
 
+def layout():
+    tool = Path(__file__).resolve().with_name("shiba-wlan-layout.py")
+    return runpy.run_path(str(tool))["VARIANTS"]["4398-d0-na"]
+
+
 def firmware_files(folder):
-    tool = Path(__file__).resolve().with_name("shiba-wlan-firmware.py")
-    expected = runpy.run_path(str(tool))["VARIANTS"]["4398-d0-na"]
+    expected = layout()
     if (not folder.is_absolute() or folder.resolve(strict=True) != folder
             or "NIX_BUILD_TOP" in os.environ or folder.is_relative_to("/nix")
             or folder.is_relative_to(os.environ.get("NIX_STORE_DIR", "/nix/store"))):
@@ -274,33 +281,38 @@ test "$(dmesg | grep -Fc 'MSI receiver stopped hwirq=471 mapped=0 restored=1')" 
 """
 
 
-def activation(args, client):
-    if args.country != "US" or not re.fullmatch(
-            r"/nix/store/[a-z0-9]{32}-wireless-regdb-[0-9.]+", str(args.regdb)):
+def activation_script(regdb, client):
+    if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-wireless-regdb-[0-9.]+", str(regdb)):
         raise ValueError
-    commands = []
+    commands = [f"stage {name} {size}" for name, size in layout().items()]
+    commands.extend(["stage regulatory.db public", "stage regulatory.db.p7s public"])
+    script = ACTIVATE.replace("@REGDB@", str(regdb)).replace("@IW@", str(client.with_name("iw")))
+    return script.replace("@STAGE@", "\n".join(commands))
+
+
+def activation(args, client):
+    if args.country != "US":
+        raise ValueError
+    script = activation_script(args.regdb, client)
     payload = bytearray()
-    for name, content in firmware_files(args.firmware).items():
-        commands.append(f"stage {name} {len(content)}")
+    for content in firmware_files(args.firmware).values():
         payload.extend(hashlib.sha256(content).hexdigest().encode())
         payload.extend(content)
     for name in ("regulatory.db", "regulatory.db.p7s"):
-        commands.append(f"stage {name} public")
         content = (args.regdb / "lib/firmware" / name).read_bytes()
         payload.extend(hashlib.sha256(content).hexdigest().encode())
-    script = ACTIVATE.replace("@REGDB@", str(args.regdb)).replace("@IW@", str(client.with_name("iw")))
-    return script.replace("@STAGE@", "\n".join(commands)), payload
+    return script, payload
 
 
 def remote_action(boot, directory, binding, kernel, client, action, data, invoke, *, args=None):
     # 'installed' checks both ends of the USB route, host key, running config,
     # boot ID, unlocked root, watchdog and reboot support.
-    if action not in ACTIONS + RADIO or not re.fullmatch(
+    if action not in ACTIONS + RADIO + PERSIST or not re.fullmatch(
             r"/nix/store/[a-z0-9]{32}-shiba-station-tools/bin/shiba-station", str(client)):
         raise ValueError
     config = (kernel / "config").read_bytes()
     required = {b"CONFIG_PACKET=y", b"CONFIG_SHIBA_BCM4398=y", b"CONFIG_SHIBA_WLAN_CLIENT=y"}
-    if action == "activate":
+    if action in WITH_ASSETS:
         required.update({b"CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=y",
                          b"CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=y"})
     if (not required.issubset(config.splitlines()) or
@@ -315,13 +327,28 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     guard = (f'set -eu\ntest "$(cat /proc/sys/kernel/random/boot_id)" = {current}\n'
              f'test "$(sha256sum {client} | cut -d" " -f1)" = '
              f'{hashlib.sha256(client.read_bytes()).hexdigest()}\n')
-    if action == "launch":
+    if action in START:
         guard += ('test -e /sys/class/net/wlan0/phy80211\n'
                   'test -d /sys/bus/pci/drivers/pcieh\n')
     endpoint = boot["installed_ssh"](directory)
     notes = invoke(endpoint + [guard + "cat /sys/kernel/notes"], b"")
     if len(notes) != 84 or (kernel / "Image").read_bytes().count(notes) != 1:
         raise ValueError
+    if action in PERSIST:
+        helper = client.with_name("shiba-wifi-boot")
+        guard += (f'test "$(sha256sum {helper} | cut -d" " -f1)" = '
+                  f'{hashlib.sha256(helper.read_bytes()).hexdigest()}\n')
+        payload = b""
+        if action == "provision":
+            _, frames = activation(args, client)
+            # The device verifies the complete frame layout and both public
+            # regulatory files before publishing any persistent configuration.
+            if invoke(endpoint + [guard + f"exec {helper} check"], b""):
+                raise ValueError
+            payload = frames + data()
+        if invoke(endpoint + [guard + f"exec {helper} {action}"], payload):
+            raise ValueError
+        return {"provisioned": action == "provision"}
     if action in RADIO:
         status = checked_report(invoke(endpoint + [guard + f"exec {client} status"], b""))
         if any(status.values()):
@@ -350,7 +377,7 @@ def relay(args):
         sys.path.pop(0)
 
     def data():
-        if args.operation == "launch":
+        if args.operation in START + ("provision",):
             path = profile(Path.home())
             private(path, 0o600)
             return credential("decrypt", path.read_bytes())
@@ -371,7 +398,7 @@ def relay(args):
 
 def paired_paths(args, directory):
     """Use explicit inputs or one private, paired set. Never mix them."""
-    activating = args.operation == "activate"
+    activating = args.operation in WITH_ASSETS
     if bool(args.country) != activating:
         raise ValueError
     paths = (args.kernel, args.tools, args.firmware, args.regdb)
@@ -401,8 +428,8 @@ def main():
     remote = commands.add_parser(
         "run", help="operate the station on a verified USB boot",
         description="Uses wlan-client-1 by default. Override all paths together. "
-                    "Activation always requires --country US.")
-    remote.add_argument("operation", choices=ACTIONS + RADIO)
+                    "Activation and persistent provisioning require --country US.")
+    remote.add_argument("operation", choices=ACTIONS + RADIO + PERSIST)
     remote.add_argument("--kernel", type=Path, help="tested kernel output")
     remote.add_argument("--tools", type=Path, help="shiba-station Nix output")
     remote.add_argument("--country", choices=["US"], help="activate only in the US")
@@ -410,8 +437,8 @@ def main():
     remote.add_argument("--regdb", type=Path, help="uncompressed wireless-regdb Nix output")
     args = parser.parse_args()
     if args.action == "run":
-        if (args.operation == "activate") != bool(args.country):
-            parser.error("Only activate takes, and requires, --country US.")
+        if (args.operation in WITH_ASSETS) != bool(args.country):
+            parser.error("Use --country US only with activate or provision. Both require it.")
         try:
             paired_paths(args, Path.home() / ".local/share/pixel8-shiba-usb/wlan-client-1")
             result = relay(args)
@@ -430,7 +457,7 @@ def main():
         return
     if args.action == "forget":
         path.unlink()
-        print("Removed the workstation copy. Reboot the Pixel to clear any active session.")
+        print("Removed the workstation copy. The Pixel keeps its session and any provisioned profile.")
     else:
         print("A private Wi-Fi test profile is present.")
 

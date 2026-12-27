@@ -4,8 +4,11 @@ Use the workstation's `shiba-boot` command with the Pixel connected over USB.
 These commands load one temporary kernel and boot the installed NixOS root.
 They leave both boot slots unchanged. Follow the
 [station workflow](wlan-profile.md#reuse-the-private-boot-pairing) to
-activate Wi-Fi after boot. Stop the station and deactivate the radio
-before switching kernels.
+activate Wi-Fi after boot or
+[provision automatic startup](wlan-profile.md#automatic-startup-after-unlock).
+A provisioned client needs no workstation Wi-Fi commands to join.
+Before restarting a connected client, run `shiba-wifi run stop` and
+`shiba-wifi run deactivate`.
 
 ## Choose the current and next kernel
 
@@ -25,6 +28,14 @@ A mismatch stops the request. After fastboot accepts the destination image,
 `--restart` waits for a different boot ID, the destination kernel configuration
 and the installed system's health checks. Keep USB connected. A timeout
 requires checking the handset before another attempt.
+
+For a provisioned destination, add `--wait-wifi` to either restart
+command that includes `--wlan-client`. After verifying the new boot,
+the loader uses one USB SSH connection to check the station service,
+carrier, DHCP address, IPv4 default route and per-link DNS. It checks
+every two seconds for up to 90 seconds. If Wi-Fi is unavailable, it
+reports that separately and leaves the running system alone. This
+check makes no external network request.
 
 Use `shiba-boot --wlan-client --check` for offline image validation. From
 bootloader fastboot use `shiba-boot --wlan-client` to load that image, or

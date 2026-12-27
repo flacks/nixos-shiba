@@ -1,0 +1,18 @@
+[Unit]
+Description=Start the paired Shiba Wi-Fi station after root unlock
+ConditionPathExists=/sys/kernel/shiba_wifi_activate
+ConditionKernelCommandLine=pcie_aspm=off
+ConditionPathExists=/var/lib/shiba-wifi/station.cred
+After=local-fs.target firewall.service systemd-networkd.service systemd-resolved.service
+Wants=systemd-resolved.service
+
+[Service]
+Type=exec
+ExecStart=@out@/bin/shiba-wifi-boot start
+UMask=0077
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

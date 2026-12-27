@@ -94,5 +94,6 @@ with tempfile.TemporaryDirectory() as work:
         for command in ("status", "forget"):
             out = subprocess.check_output([sys.executable, "-B", str(tool), command], env=env)
             assert secret.encode() not in out and name.encode() not in out
+        assert b"workstation copy" in out and b"provisioned profile" in out
         assert not list(path.parent.iterdir())
 print("Private Wi-Fi profile tests passed.")

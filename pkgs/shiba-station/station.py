@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Temporary station on the Shiba PCI radio. The USB management link stays up."""
+"""Station on the Shiba PCI radio. The USB management link stays independent."""
 import contextlib
 import fcntl
 import ipaddress
@@ -28,6 +28,9 @@ RUN = Path("/run/shiba-station")
 CONFIG = RUN / "profile"
 CONTROL = RUN / "control"
 INDEX = RUN / "ifindex"
+ONLINE = RUN / "online"
+ROUTED = RUN / "routing"
+USB = ipaddress.IPv4Network("172.16.88.0/30")
 ENV = {"PATH": "@toolPath@:/run/current-system/sw/bin", "LC_ALL": "C"}
 NULL = subprocess.DEVNULL
 
@@ -181,31 +184,119 @@ def mine():
     return [ip for dev, label, ip in addresses() if dev == NET and label == LABEL]
 
 
+def defaults():
+    return json.loads(run("ip", "-j", "-4", "route", "show", "default"))
+
+
+def resolved(field):
+    line = run("resolvectl", field, NET).decode().strip()
+    prefix = f"Link {int(INDEX.read_text())} ({NET}):"
+    require(line.startswith(prefix))
+    return line[len(prefix):].split()
+
+
+def our_route(row, spec):
+    return (row.get("dst") == "default" and row.get("dev") == NET
+            and row.get("gateway") == spec["gateway"] and row.get("metric") == 2048
+            and row.get("protocol") in ("dhcp", 16, "16") and row.get("prefsrc") == spec["ip"])
+
+
+def route(action, spec):
+    gateway = ipaddress.IPv4Address(spec["gateway"])
+    local = ipaddress.IPv4Address(spec["ip"])
+    line = (f"route {action} default via {gateway} dev {NET} src {local} "
+            "proto dhcp metric 2048\n")
+    run("ip", "-batch", "-", data=line.encode())
+
+
+def default_installed(spec):
+    routes = defaults()
+    return (len(routes) == 1 and our_route(routes[0], spec)
+            and "linkdown" not in routes[0].get("flags", []))
+
+
+def routed(spec):
+    return (default_installed(spec) and resolved("dns") == spec["dns"]
+            and resolved("default-route") == ["yes"])
+
+
+def clear_routing():
+    if not ROUTED.exists():
+        return
+    spec = json.loads(ROUTED.read_bytes())
+    try:
+        # Clear only the DNS list we installed. A full resolver revert would
+        # also reset unrelated per-link settings.
+        if resolved("dns") == spec["dns"]:
+            try:
+                if spec["previous"] == "no":
+                    run("resolvectl", "default-route", NET, "no")
+            finally:
+                run("resolvectl", "dns", NET, "")
+            require(not resolved("dns"))
+    finally:
+        if any(our_route(row, spec) for row in defaults()):
+            route("del", spec)
+    ROUTED.unlink()
+
+
 def clear_lease():
     owned()
-    run("ip", "-4", "addr", "flush", "dev", NET, "label", LABEL)
+    try:
+        clear_routing()
+    finally:
+        run("ip", "-4", "addr", "flush", "dev", NET, "label", LABEL)
+
+
+def unicast(addr):
+    return (int(addr) >= 1 << 24 and not (addr.is_multicast or addr.is_reserved
+            or addr.is_loopback or addr.is_link_local or addr in USB))
+
+
+def routing(env, ip, entries):
+    # Take only numeric DHCP options. Ignore domains, search paths and
+    # classless routes. Reserve the USB subnet even on an unplugged boot.
+    gateway = ipaddress.IPv4Address(env["router"])
+    servers = [ipaddress.IPv4Address(s) for s in env["dns"].split()]
+    require(gateway in ip.network and 1 <= len(servers) <= 4)
+    for addr in [gateway, *servers]:
+        require(unicast(addr) and addr not in
+                (ip.ip, ip.network.network_address, ip.network.broadcast_address))
+        require(not any(dev != NET and addr in other.network for dev, _, other in entries))
+    return {"ip": str(ip.ip), "gateway": str(gateway), "dns": list(dict.fromkeys(map(str, servers)))}
 
 
 def lease(event, env):
-    # BusyBox calls this executable directly. No default route, resolver,
-    # hostname, networkd reload, or commands supplied by the DHCP server.
+    # BusyBox calls this executable directly. Mode comes from the private
+    # session directory, never the server or the callback environment.
     require(env.get("interface") == NET)
     owned()
-    if event in ("nak", "deconfig"):
+    if event in ("nak", "deconfig", "leasefail"):
         clear_lease()
         return
-    if event == "leasefail":
-        return
-    require(event in ("bound", "renew") and associated())
+    require(event in ("bound", "renew"))
+    online = ONLINE.exists()
+    try:
+        apply_lease(env, online)
+    except Exception:
+        if online:
+            clear_lease()
+        raise
+
+
+def apply_lease(env, online):
+    require(associated())
     ip = ipaddress.IPv4Interface((env["ip"], env["subnet"]))
     net = ip.network
-    require(8 <= net.prefixlen <= 30 and not (ip.ip.is_multicast or ip.ip.is_reserved
-            or ip.ip.is_loopback or ip.ip.is_link_local or ip.ip.is_unspecified))
+    require(8 <= net.prefixlen <= 30 and unicast(ip.ip) and not net.overlaps(USB))
     require(ip.ip not in (net.network_address, net.broadcast_address))
-    seconds = min(int(env["lease"]), 86400)
-    require(seconds > 0)
+    require(re.fullmatch(r"[0-9]{1,10}", env["lease"]))
+    seconds = int(env["lease"])
+    require(0 < seconds < 2**32)
+    if not online:
+        seconds = min(seconds, 86400)
     entries = addresses()
-    require(any(dev == "usb0" for dev, _, _ in entries))
+    require(online or any(dev == "usb0" for dev, _, _ in entries))
     old = []
     for dev, label, other in entries:
         if dev == NET and label == LABEL:
@@ -215,14 +306,39 @@ def lease(event, env):
     try:
         guard_ssh()
     except (Refused, OSError, subprocess.SubprocessError):
-        if old:
+        if old and not online:
             clear_lease()
         raise
     if old and old != [ip]:
         clear_lease()
+    if online:
+        spec = routing(env, ip, entries)
+        if ROUTED.exists():
+            prior = json.loads(ROUTED.read_bytes())
+            spec["previous"] = prior["previous"]
+            if prior != spec:
+                clear_routing()
+        if not ROUTED.exists():
+            require(not defaults() and not resolved("dns"))
+            previous = resolved("default-route")
+            require(previous in (["yes"], ["no"]))
+            spec["previous"] = previous[0]
     line = (f"addr replace {ip} dev {NET} label {LABEL} metric 2048 "
             f"valid_lft {seconds} preferred_lft {seconds}\n")
     run("ip", "-batch", "-", data=line.encode())
+    if online:
+        if not ROUTED.exists():
+            # Keep a rollback record in tmpfs before changing either service.
+            tmp = ROUTED.with_suffix(".new")
+            tmp.write_text(json.dumps(spec))
+            tmp.replace(ROUTED)
+            route("add", spec)
+            require(default_installed(spec))
+            run("resolvectl", "dns", NET, *spec["dns"])
+            require(resolved("dns") == spec["dns"])
+            if spec["previous"] == "no":
+                run("resolvectl", "default-route", NET, "yes")
+        require(routed(spec))
 
 
 def spawn(*args):
@@ -277,8 +393,9 @@ def serve():
             if associated():
                 if not dhcp:
                     guard_ssh()
+                    extra = ("-O", "router", "-O", "dns") if ONLINE.exists() else ()
                     dhcp = spawn("busybox", "udhcpc", "-f", "-R", "-i", NET,
-                                 "-o", "-O", "subnet", "-O", "lease", "-s", SELF)
+                                 "-o", "-O", "subnet", "-O", "lease", *extra, "-s", SELF)
                 require(dhcp.poll() is None)
             elif dhcp:
                 terminate(dhcp)
@@ -313,6 +430,10 @@ def stop():
         run("systemctl", "stop", UNIT, timeout=24)
     require(not active())
     CONFIG.unlink(missing_ok=True)
+    if ONLINE.exists():
+        if ROUTED.exists():
+            clear_lease()
+        ONLINE.unlink()
     INDEX.unlink(missing_ok=True)
 
 
@@ -327,27 +448,49 @@ def wait_for(check, seconds):
     raise Refused
 
 
+def configured():
+    local = mine()
+    if len(local) != 1:
+        return False
+    if not ONLINE.exists():
+        return True
+    try:
+        spec = json.loads(ROUTED.read_bytes())
+    except FileNotFoundError:
+        return False
+    return str(local[0].ip) == spec["ip"] and routed(spec)
+
+
 def ready():
-    return associated() and len(mine()) == 1
+    return associated() and configured()
 
 
-def launch(profile):
+def launch(profile, *, online=False, boot=False):
     config = validate(profile)
     require(not active() and not INDEX.exists() and not CONFIG.exists())
+    require(not ONLINE.exists() and not ROUTED.exists())
     index = identity()
-    require(any(dev == "usb0" for dev, _, _ in addresses()))
+    require(online or any(dev == "usb0" for dev, _, _ in addresses()))
     try:
         with INDEX.open("x") as f:
             f.write(str(index))
+        if online:
+            ONLINE.touch(exist_ok=False)
         with CONFIG.open("xb") as f:
             f.write(config)
+        limit = () if online else ("--property=RuntimeMaxSec=30min",)
         run("systemd-run", "--unit=" + UNIT, "--quiet", "--collect",
             "--service-type=exec", "--property=StandardOutput=null",
             "--property=StandardError=null", "--property=UMask=0077",
             "--property=LimitCORE=0", "--property=KillMode=mixed",
-            "--property=TimeoutStopSec=20s", "--property=RuntimeMaxSec=30min",
+            "--property=TimeoutStopSec=20s", *limit,
             SELF, "_serve", timeout=15)
-        wait_for(ready, 60)
+        if boot:
+            # The AP may be out of range at boot. The long-lived service
+            # takes over once the supplicant has consumed the private file.
+            wait_for(lambda: not CONFIG.exists() and (CONTROL / NET).is_socket(), 60)
+        else:
+            wait_for(ready, 60)
     except BaseException:
         stop()
         raise
@@ -393,19 +536,21 @@ def status():
     if result["active"]:
         owned()
         result["associated"] = associated()
-        result["ipv4"] = len(mine()) == 1
+        result["ipv4"] = configured()
         for field in ("rx_bytes", "tx_bytes", "rx_errors", "tx_errors"):
             result[field] = int((SYS / "statistics" / field).read_text())
     return result
 
 
 def execute(action, stream):
-    if action in ("launch", "traffic"):
+    if action in ("launch", "online", "_boot", "traffic"):
         require(not stream.isatty())
         data = stream.read(512)
         require(0 < len(data) < 512)
-    if action == "launch":
-        launch(data)
+    if action in ("launch", "online", "_boot"):
+        launch(data, online=action != "launch", boot=action == "_boot")
+        if action == "_boot":
+            return None
     elif action == "stop":
         stop()
     elif action == "reconnect":
@@ -423,7 +568,7 @@ def main():
     require(len(sys.argv) == 2)
     action = sys.argv[1]
     if action == "--help":
-        print("shiba-station launch|status|reconnect|traffic|stop")
+        print("shiba-station launch|online|status|reconnect|traffic|stop")
         print("Use stdin for the decoded launch profile or the IPv4 traffic peer.")
         return
     runtime()
@@ -438,7 +583,8 @@ def main():
         with (RUN / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             result = execute(action, sys.stdin.buffer)
-        print(json.dumps(dict(ok=True, **result), sort_keys=True))
+        if result is not None:
+            print(json.dumps(dict(ok=True, **result), sort_keys=True))
 
 
 def entrypoint():

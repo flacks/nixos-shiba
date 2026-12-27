@@ -216,10 +216,41 @@ def wait_installed(directory, binding, runner, old, seconds):
     while True:
         current = installed(directory, binding, runner)
         if current and current != old:
-            return
+            return current
         require(time.monotonic() < deadline,
                 "New NixOS boot unconfirmed. Check the screen and USB link. No retry sent.")
         time.sleep(2)
+
+
+def wait_wifi(directory, current, runner):
+    require(re.fullmatch(r"[0-9a-f-]{36}", current), "Invalid boot ID")
+    # Query readiness on the already verified boot. Never transmit a profile
+    # or request another boot when the access point is out of range.
+    probe = r"""
+set -eu
+test "$(cat /proc/sys/kernel/random/boot_id)" = @BOOT@
+ready() {
+    test -f /run/shiba-station/online &&
+    test -s /run/shiba-station/routing &&
+    systemctl is-active --quiet shiba-station.service &&
+    test "$(cat /sys/class/net/wlan0/carrier)" = 1 &&
+    test -n "$(ip -4 -o addr show dev wlan0 label wlan0:shiba)" &&
+    test -n "$(ip -4 route show default dev wlan0)" &&
+    test -n "$(resolvectl dns wlan0 | cut -d: -f2- | tr -d ' ')" &&
+    resolvectl default-route wlan0 | grep -q ': yes$'
+}
+for i in $(seq 1 45); do
+    if ready; then echo online; exit 0; fi
+    sleep 2
+done
+exit 1
+"""
+    try:
+        state = runner(installed_ssh(directory) + [probe.replace("@BOOT@", current)], timeout=105)
+    except subprocess.TimeoutExpired:
+        raise ValueError("NixOS booted, but the Wi-Fi check timed out. No retry sent.") from None
+    require(state.returncode == 0 and state.stdout == b"online\n",
+            "NixOS booted, but Wi-Fi routing and DNS are unconfirmed. No retry sent.")
 
 
 def load_binding(directory):
@@ -242,7 +273,9 @@ def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=F
 
 
 def launch_profile(directory, check, runner=run, wait=120, *, restart=False, preflight=False,
-                   from_android=False, wlan_client=False, from_wlan=False):
+                   from_android=False, wlan_client=False, from_wlan=False, wait_for_wifi=False):
+    require(not wait_for_wifi or (restart and wlan_client),
+            "--wait-wifi requires --restart and --wlan-client")
     require(sum((check, restart, preflight, from_android)) <= 1, "Choose one action")
     require(not (from_android and (wlan_client or from_wlan)), "Android return uses the ordinary image")
     require(not from_wlan or restart or preflight, "--from-wlan requires --restart or --ready")
@@ -286,7 +319,11 @@ def launch_profile(directory, check, runner=run, wait=120, *, restart=False, pre
         transfer(directory, fd, binding, runner, wait=wait)
         if restart or from_android:
             print("Fastboot accepted the image. Checking for a new installed NixOS boot.", flush=True)
-            wait_installed(directory, binding, runner, old, wait)
+            current = wait_installed(directory, binding, runner, old, wait)
+            if wait_for_wifi:
+                print("NixOS booted. Waiting for the provisioned station.", flush=True)
+                wait_wifi(directory, current, runner)
+                print("Wi-Fi IPv4 route and link DNS confirmed.")
 
 
 if __name__ == "__main__":
@@ -300,11 +337,14 @@ if __name__ == "__main__":
     parser.add_argument("--wlan-client", action="store_true", help="select the paired WLAN client image")
     parser.add_argument("--from-wlan", action="store_true",
                         help="expect the WLAN kernel on the running Pixel for --restart or --ready")
+    parser.add_argument("--wait-wifi", action="store_true",
+                        help="wait for automatic Wi-Fi after --wlan-client --restart")
     args = parser.parse_args()
     try:
         launch_profile(Path.home() / ".local/share/pixel8-shiba-usb/development-root-1", args.check,
                        restart=args.restart, preflight=args.ready, from_android=args.from_android,
-                       wlan_client=args.wlan_client, from_wlan=args.from_wlan)
+                       wlan_client=args.wlan_client, from_wlan=args.from_wlan,
+                       wait_for_wifi=args.wait_wifi)
     except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
         sys.exit("shiba-boot failed (" + str(error) + ")")
     if args.restart or args.from_android:

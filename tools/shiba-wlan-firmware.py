@@ -17,17 +17,7 @@ import zipfile
 
 STOCK = runpy.run_path(str(Path(__file__).with_name("shiba-stock-boot-audit.py")))
 RELEASE = "2026121001"
-# This selection is specific to a tested SKU. The chip-level CLM presence
-# check precedes the separate download of the regional CLM file.
-VARIANTS = {
-    "4398-d0-na": {
-        "fw_bcmdhd.bin_4398_d0": 2118954,
-        "bcmdhd.cal_NA": 22539,
-        "bcmdhd_clm.blob_4398_d0": 22984,
-        "bcmdhd_clm.blob_NA": 22936,
-        "bcmdhd_txcap.blob_4398_d0": 2486,
-    },
-}
+VARIANTS = runpy.run_path(str(Path(__file__).resolve().with_name("shiba-wlan-layout.py")))["VARIANTS"]
 
 
 def check_destination(output):

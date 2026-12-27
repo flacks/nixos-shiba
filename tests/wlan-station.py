@@ -23,6 +23,7 @@ ip = ipaddress.IPv4Interface
 USB = ("usb0", "usb0", ip("192.0.2.10/24"))
 WLAN = ("wlan0", "wlan0:shiba", ip("198.51.100.17/24"))
 LEASE = dict(interface="wlan0", ip="198.51.100.17", subnet="255.255.255.0", lease="900")
+ROUTED = dict(LEASE, router="198.51.100.1", dns="198.51.100.2 203.0.113.2")
 TEST = station("synthetic", 'test#"\\é', False)
 PENDING = (b"global\ncountry US: DFS-FCC\n\nphy#10 (self-managed)\ncountry US: DFS-FCC\n"
            b"\nphy#1 (self-managed)\ncountry 99: DFS-UNSET\n")
@@ -38,6 +39,7 @@ class Station(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         paths = {"RUN": "private", "CONFIG": "private/profile", "CONTROL": "private/control",
+                 "ONLINE": "private/online", "ROUTED": "private/routing",
                  "INDEX": "private/ifindex", "SYS": "net", "NO6": "disable_ipv6",
                  "PHYS": "class", "PCI": "pcieh", "OTHER": "external"}
         # Replace subprocess and socket boundaries even in negative tests.
@@ -212,11 +214,218 @@ class Station(unittest.TestCase):
         s["run"].assert_called_once_with("ip", "-4", "addr", "flush", "dev",
                                         "wlan0", "label", "wlan0:shiba")
 
+    def network(self):
+        # Model just the commands that can change addresses, routes or the
+        # per-link DNS settings. There need not be a USB carrier at boot.
+        self.owned()
+        s["ONLINE"].touch()
+        self.routes = []
+        self.link = {"dns": [], "default-route": ["no"]}
+        self.local = []
+        self.drop = None
+
+        def run(*args, data=b"", **kwargs):
+            if args == ("ip", "-j", "-4", "route", "show", "default"):
+                return json.dumps(self.routes).encode()
+            if args == ("ip", "-4", "addr", "flush", "dev", "wlan0", "label", "wlan0:shiba"):
+                self.local.clear()
+            elif args == ("ip", "-batch", "-"):
+                words = data.decode().split()
+                if words[:2] == ["addr", "replace"]:
+                    self.assertEqual(words[3:7], ["dev", "wlan0", "label", "wlan0:shiba"])
+                    self.local[:] = [("wlan0", "wlan0:shiba", ip(words[2]))]
+                else:
+                    self.assertEqual(words[2:4], ["default", "via"])
+                    self.assertEqual(words[5:8], ["dev", "wlan0", "src"])
+                    self.assertEqual(words[9:], ["proto", "dhcp", "metric", "2048"])
+                    row = dict(dst="default", gateway=words[4], dev="wlan0",
+                               prefsrc=words[8], protocol="dhcp", metric=2048, flags=[])
+                    if words[:2] == ["route", "add"]:
+                        if self.drop != "route":
+                            self.routes.append(row)
+                    else:
+                        self.assertEqual(words[:2], ["route", "del"])
+                        self.routes.remove(row)
+            elif args[0] == "resolvectl":
+                _, field, dev, *values = args
+                self.assertEqual(dev, "wlan0")
+                if not values:
+                    return ("Link 4 (wlan0):" + "".join(" " + v for v in self.link[field])
+                            + "\n").encode()
+                if field != self.drop:
+                    self.link[field] = [] if values == [""] else values
+            else:
+                self.fail("unexpected network command")
+            return b""
+
+        self.use(associated=lambda: True, addresses=lambda: self.local,
+                 run=Mock(side_effect=run), guard_ssh=Mock(), active=lambda: True)
+
+    def cleared(self):
+        self.assertEqual(self.routes, [])
+        self.assertEqual(self.local, [])
+        self.assertEqual(self.link, {"dns": [], "default-route": ["no"]})
+        self.assertFalse(s["ROUTED"].exists())
+
+    def test_routed_lifecycle(self):
+        self.network()
+        s["lease"]("bound", ROUTED)
+        self.assertTrue(s["ready"]())
+        self.assertEqual(self.link["dns"], ROUTED["dns"].split())
+        self.assertEqual(self.routes[0]["gateway"], ROUTED["router"])
+        s["run"].reset_mock()
+        s["lease"]("renew", ROUTED)
+        self.assertTrue(s["ready"]())
+        self.assertFalse(any(c.kwargs.get("data", b"").startswith(b"route ")
+                             for c in s["run"].call_args_list))
+        changed = dict(ROUTED, dns="203.0.113.3", router="198.51.100.11")
+        s["lease"]("renew", changed)
+        self.assertTrue(s["ready"]())
+        self.assertEqual(self.link["dns"], ["203.0.113.3"])
+        self.assertEqual(self.routes[0]["gateway"], changed["router"])
+        for event in ("nak", "deconfig", "leasefail"):
+            s["lease"](event, ROUTED)
+            self.cleared()
+            self.assertTrue(s["ONLINE"].exists())
+            s["lease"]("bound", ROUTED)
+        self.use(active=lambda: False)
+        s["stop"]()
+        self.cleared()
+        self.assertFalse(s["ONLINE"].exists())
+
+    def test_routed_readback(self):
+        self.network()
+        for fault in ("route", "dns", "default-route"):
+            with self.subTest(fault=fault):
+                self.drop = fault
+                with self.assertRaises(s["Refused"]):
+                    s["lease"]("bound", ROUTED)
+                self.cleared()
+
+    def test_routed_refuses_bad_options(self):
+        self.network()
+        for bad in (dict(router="198.51.100.1 dev usb0"), dict(router="198.51.100.255"),
+                    dict(router=LEASE["ip"]), dict(router="203.0.113.2"),
+                    dict(dns="192.0.2.1 #bad"), dict(dns=""), dict(dns="169.254.0.5"),
+                    dict(dns="127.0.0.1"), dict(dns="0.0.0.1"), dict(dns="224.0.0.1"),
+                    dict(dns="172.16.88.1"), dict(ip="172.16.88.8", router="172.16.88.7"),
+                    dict(lease="4294967296")):
+            with self.subTest(bad=bad):
+                with self.assertRaises((ValueError, s["Refused"])):
+                    s["lease"]("bound", dict(ROUTED, **bad))
+                self.cleared()
+        s["lease"]("bound", ROUTED)
+        with self.assertRaises(s["Refused"]):
+            s["lease"]("renew", dict(ROUTED, dns=""))
+        self.cleared()
+
+    def test_routed_preserves_foreign_network(self):
+        self.network()
+        other = {"dev": "other", "dst": "default"}
+        self.routes.append(other)
+        with self.assertRaises(s["Refused"]):
+            s["lease"]("bound", ROUTED)
+        self.assertEqual(self.routes, [other])
+        self.routes.clear()
+        self.link["dns"] = ["203.0.113.99"]
+        with self.assertRaises(s["Refused"]):
+            s["lease"]("bound", ROUTED)
+        self.assertEqual(self.link["dns"], ["203.0.113.99"])
+        self.link["dns"] = []
+        s["lease"]("bound", ROUTED)
+        self.routes.append(other)
+        self.link["dns"] = ["203.0.113.99"]
+        self.assertFalse(s["status"]()["ipv4"])
+        s["clear_lease"]()
+        self.assertEqual(self.routes, [other])
+        self.assertEqual(self.link["dns"], ["203.0.113.99"])
+
+    def test_online_launch_and_reconnect(self):
+        self.network()
+        s["ONLINE"].unlink()
+        s["INDEX"].unlink()
+        network_run = s["run"]
+        state = {"active": False, "associated": False}
+
+        def run(*args, **kwargs):
+            if args[0] == "systemd-run":
+                self.assertEqual(args[-2:], (s["SELF"], "_serve"))
+                self.assertNotIn("RuntimeMaxSec", " ".join(args))
+                self.assertTrue(s["ONLINE"].exists())
+                self.assertTrue(s["CONFIG"].read_bytes().endswith(TEST))
+                state.update(active=True, associated=True)
+                s["lease"]("bound", ROUTED)
+            elif args[:2] == ("systemctl", "stop"):
+                state["active"] = False
+            else:
+                return network_run(*args, **kwargs)
+
+        def ctl(command):
+            self.assertTrue(s["ONLINE"].exists())
+            state["associated"] = command == b"RECONNECT"
+            s["lease"]("bound" if state["associated"] else "deconfig", ROUTED)
+            return b"OK"
+
+        self.use(active=lambda: state["active"], associated=lambda: state["associated"],
+                 ctl=ctl, run=run)
+        s["time"].monotonic.side_effect = range(200)
+        out = s["execute"]("online", io.BytesIO(TEST))
+        self.assertTrue(out["active"] and out["associated"] and out["ipv4"])
+        self.assertNotIn(ROUTED["router"], json.dumps(out))
+        self.assertFalse(s["CONFIG"].exists())
+        self.assertEqual(s["execute"]("reconnect", None), out)
+        self.link["default-route"] = ["no"]
+        self.assertFalse(s["ready"]())
+        s["stop"]()
+        self.cleared()
+
+    def test_boot_waits_for_profile_consumption_without_ap_or_usb(self):
+        running = False
+
+        def run(*args, **kwargs):
+            nonlocal running
+            self.assertEqual(args[0], "systemd-run")
+            self.assertNotIn("RuntimeMaxSec", " ".join(args))
+            self.assertTrue(s["CONFIG"].read_bytes().endswith(TEST))
+            running = True
+
+        def consume(_):
+            s["CONFIG"].unlink()
+
+        self.use(active=lambda: running, run=run, addresses=Mock(side_effect=AssertionError),
+                 associated=Mock(side_effect=AssertionError))
+        s["time"].monotonic.side_effect = range(200)
+        s["time"].sleep.side_effect = consume
+        with patch.object(Path, "is_socket", return_value=True):
+            self.assertIsNone(s["execute"]("_boot", io.BytesIO(TEST)))
+        self.assertTrue(s["ONLINE"].exists())
+        self.assertFalse(s["CONFIG"].exists())
+        s["time"].sleep.assert_called_once_with(1)
+
+    def test_boot_timeout_clears_profile_and_state(self):
+        state = [False]
+
+        def run(*args, **kwargs):
+            if args[0] == "systemd-run":
+                state[0] = True
+                s["CONFIG"].unlink()
+            else:
+                self.assertEqual(args[:2], ("systemctl", "stop"))
+                state[0] = False
+
+        self.use(active=lambda: state[0], run=run)
+        s["time"].monotonic.side_effect = [0, 1, 61]
+        with self.assertRaises(s["Refused"]):
+            s["execute"]("_boot", io.BytesIO(TEST))
+        self.assertFalse(any(s[k].exists() for k in ("CONFIG", "ONLINE", "INDEX", "ROUTED")))
+        self.assertFalse(state[0])
+
     def test_service_start(self):
         state = [False]
 
         def run(*args, **kwargs):
             if args[0] == "systemd-run":
+                self.assertIn("--property=RuntimeMaxSec=30min", args)
                 self.assertTrue(s["CONFIG"].read_bytes().endswith(TEST))
                 self.assertIn("--property=StandardOutput=null", args)
                 self.assertIn("--property=StandardError=null", args)
@@ -302,6 +511,13 @@ class Station(unittest.TestCase):
         self.assertFalse(s["CONFIG"].exists())
 
     def test_radio_reacquisition(self):
+        self.reacquire(False)
+
+    def test_routed_reacquisition(self):
+        s["ONLINE"].touch()
+        self.reacquire(True)
+
+    def reacquire(self, online):
         self.owned()
         s["CONFIG"].write_bytes(TEST)
         events = iter((True, False, True))
@@ -345,6 +561,8 @@ class Station(unittest.TestCase):
         self.assertEqual(dhcp1, dhcp2)
         self.assertEqual(dhcp1.args[:2], ("busybox", "udhcpc"))
         self.assertNotIn("-S", dhcp1.args)
+        self.assertEqual("router" in dhcp1.args, online)
+        self.assertEqual("dns" in dhcp1.args, online)
         for client in clients:
             client.terminate.assert_called_once_with()
 

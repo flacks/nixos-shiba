@@ -21,8 +21,10 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   USB networking and watchdog handoff.
 - The [Wi-Fi client kernel](docs/wlan-driver.md#starting-a-station) joins
   a US network on the installed system after USB boot. It needs private
-  firmware and a [workstation profile](docs/wlan-profile.md). The station
-  uses on-link IPv4. USB remains the management connection.
+  firmware and a [workstation profile](docs/wlan-profile.md). Choose
+  local IPv4, internet access or [automatic startup after disk
+  unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
+  remains the management connection.
 - On the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

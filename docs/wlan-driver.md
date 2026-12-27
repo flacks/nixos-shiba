@@ -118,9 +118,11 @@ PCI controller unbound for the station helper. Follow the
 The client profile adds the board-specific DHD integration at build
 time. It uses one Gen1 lane, disables ASPM and allows a single PCI
 power cycle per boot. The firmware, calibration and transmit limits
-come from the matching release and SKU. Neither the radio nor the
-supplicant participates in boot or disk unlock. The US station tests
-do not cover suspend, roaming between networks or hotspot mode.
+come from the matching release and SKU. Disk unlock works independently
+of Wi-Fi. A [provisioned station](wlan-profile.md#automatic-startup-after-unlock)
+activates the PCI host and joins the network in stage 2. Skip manual
+activation on these boots. The US station tests do not cover suspend,
+roaming between networks or hotspot mode.
 
 On removal the driver blocks new interrupts, stops DMA and checks
 outstanding transactions before releasing the endpoint. If DMA drain
@@ -175,3 +177,58 @@ read matched its original digest and a 1 MiB USB echo passed. There
 were no new kernel faults.
 Further qualification is needed for long idle periods, loss of AP
 coverage, system suspend and other networks.
+
+## Station information queries
+
+On the first automatic startup trial, `networkctl` triggered an Oops
+in `dhd_ioctl_entry_local` while dumping station information. USB still
+responded to pings, but new SSH sessions stopped receiving greetings.
+The kernel journal from that boot identified the DHD interface lookup.
+
+Wi-Fi Aware registers a management interface on the same wiphy as
+`wlan0` and advertises the same station type. Its private data points
+to the cfg80211 configuration. It has no entry in the DHD interface
+table. The [station adapter](../pkgs/bcm4398/dhd-station.patch)
+checks membership via the wiphy before a get or dump request can
+reach the firmware. An unregistered interface returns `-ENOENT`,
+which also ends a station dump.
+
+Run the host check on the pinned DHD source. It exercises both
+callbacks on the primary and secondary data interfaces and on an
+auxiliary interface before and after applying the fix.
+
+```sh
+python3 -IB tests/wlan-station-queries.py /path/to/unpatched/bcm4398
+```
+
+On a provisioned client, use the following on the Pixel to query every
+interface and then the connected station. Keep the output private.
+Check that the kernel taint stays unchanged and that a fresh USB SSH
+connection works after the queries.
+
+```sh
+networkctl --no-pager --no-legend status --all >/dev/null 2>&1
+/nix/var/nix/gcroots/shiba-wifi-boot/bin/iw dev wlan0 station dump >/dev/null
+```
+
+### Handset verification with the interface check
+
+Three USB boots of the same patched kernel passed on one US network.
+The first joined on request and provisioned the handset. The next two
+started the station from the encrypted root. Both
+`shiba-boot --from-wlan --wlan-client --restart --wait-wifi` runs
+confirmed a new boot ID, IPv4 routing and link DNS without relaying
+credentials. Two ARM64 builders produced identical kernel images and
+the packed USB image matched the one tested on the phone.
+
+Each boot passed 25 rounds of `networkctl` plus station dumps for both
+interfaces, a forced reconnect and three paired TCP transfers. The
+connected interface returned one station and the Aware interface
+returned none. USB SSH remained responsive past the point of the
+original fault. All 36 boot ranges matched their pre-test readings.
+
+Across the nine paired runs, median throughput was 416 Mbit/s from the
+Pixel and 408 Mbit/s to it. The Wi-Fi counters showed zero RX or TX
+errors or drops on all three boots. DNS lookup, time synchronization
+and an HTTPS request bound to `wlan0` also passed on each boot. These
+measurements cover short sessions on one network.

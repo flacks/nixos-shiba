@@ -275,6 +275,11 @@ with tempfile.TemporaryDirectory() as private:
             if argv[0] == "ip":
                 return subprocess.CompletedProcess(argv, 0, b'[{"dev":"test0"}]', b"")
             assert argv[0] == "ssh"
+            if "shiba-station.service" in argv[-1]:
+                assert target == wlan and sent and "--wait-wifi" in args
+                assert "UserKnownHostsFile=" + str(target / "installed-known-hosts") in argv
+                assert "b" * 36 in argv[-1] and "systemctl --no-block" not in argv[-1]
+                return subprocess.CompletedProcess(argv, 0, b"online\n", b"")
             expected = target if sent else source
             checked.append(expected)
             assert "UserKnownHostsFile=" + str(expected / "installed-known-hosts") in argv
@@ -308,6 +313,29 @@ with tempfile.TemporaryDirectory() as private:
             (wlan, ordinary, ["--from-wlan"])):
         cli(*options, "--ready", source=source)
         cli(*options, "--restart", source=source, target=target)
+
+    cli("--wlan-client", "--restart", "--wait-wifi", source=ordinary, target=wlan)
+    cli("--wait-wifi", "--restart", reject=True)
+    cli("--wait-wifi", "--wlan-client", "--ready", reject=True)
+    for code, reply in [(0, b""), (1, b"online\n"), (0, b"online\nextra")]:
+        try:
+            boot["wait_wifi"](wlan, "b" * 36,
+                              lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, reply))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unconfirmed station accepted")
+
+    def wifi_timeout(argv, *, timeout):
+        assert timeout > 90 and argv[0] == "ssh"
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    try:
+        boot["wait_wifi"](wlan, "b" * 36, wifi_timeout)
+    except ValueError as error:
+        assert "No retry" in str(error) and "b" * 36 not in str(error)
+    else:
+        raise AssertionError("Wi-Fi timeout ignored")
 
     # A failed config check must not retry using the other source.
     cli("--from-wlan", "--restart", source=wlan, reject=True)

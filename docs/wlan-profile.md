@@ -1,4 +1,4 @@
-# Saving one Wi-Fi test profile
+# Wi-Fi on the paired Pixel 8
 
 On the workstation, run `shiba-wifi save` in a private terminal.
 Use `shiba-wifi save --wpa3` for a WPA3-only network. The default
@@ -25,8 +25,9 @@ while the Pixel has an unlocked bootloader and automatic disk unlock.
 
 Use `shiba-wifi status` to check for the saved file without decrypting
 it. Use `shiba-wifi forget` to delete it before replacing the profile
-or when testing ends. Deleting the saved file leaves any existing
-session on the Pixel running. A reboot clears the handset's RAM.
+or when testing ends. Deleting the workstation copy leaves any live
+session and any [provisioned handset profile](#remove-or-replace-a-handset-profile)
+in place.
 
 Saving the profile makes no change to the Pixel. The station test
 requires a boot with a working PCI host and radio driver. Provide
@@ -124,14 +125,15 @@ US setting and the listed firmware variant have a test profile.
 
 The relay verifies the USB connection, installed host key, kernel
 configuration, kernel notes and station executable before sending the
-profile over SSH. Only `launch` decrypts the saved credential. The
-station checks the PCI device, waits for a self-managed US regulatory
-domain and runs a transient service with a 30-minute limit. The
-supplicant and DHCP client log streams are disabled. The service
+profile over SSH. The workstation decrypts the saved credential only
+for `launch`, `online` or an explicit `provision` request. The station
+checks the PCI device, waits for a self-managed US regulatory domain
+and runs a transient service. Only `launch` has a 30-minute limit.
+The supplicant and DHCP client log streams are disabled. The service
 keeps temporary files in a root-only directory on tmpfs and refuses
 to start with swap active. The profile file is removed after startup.
-The DHCP client installs an on-link IPv4 address and leaves the DNS
-configuration and default route alone.
+In the default `launch` mode DHCP installs an on-link IPv4 address
+and leaves DNS and the default route alone.
 
 Some earlier installations open the management SSH port on every
 interface. Before bringing up `wlan0`, the station uses the handset's
@@ -157,7 +159,110 @@ After the 30-minute timeout, run `station stop` even if status reports
 inactive. It clears the session marker. To reuse the radio on the same
 boot, run `station launch` again before deactivation. After deactivation
 or a reboot, start from a fresh client boot and repeat the activation
-checks. The saved profile stays on the workstation.
+checks. The workstation retains its encrypted profile.
+
+## Internet access
+
+For one session, use `shiba-wifi run online` in place of
+`shiba-wifi run launch` after activation. This starts a station without
+the 30-minute limit. Use `shiba-wifi run stop` before changing modes.
+Online mode requires a DHCP lease with an on-link IPv4 router and
+DNS servers. Start with no IPv4 default route and an unmanaged Wi-Fi
+interface with no preconfigured DNS. The USB management subnet
+remains reserved.
+
+The station installs a DHCP default route with metric 2048 and passes
+the DNS servers to systemd-resolved for wlan0. It ignores DHCP search
+domains and classless routes. On disconnection, lease loss or stop,
+the station removes its address, matching route and DNS settings. A
+successful join checks the local configuration. It cannot guarantee
+external connectivity through a captive portal.
+
+## Automatic startup after unlock
+
+For the US development handset, this optional step enables Wi-Fi on the
+[paired client kernel](wlan-boot.md) without sending the profile from the
+workstation each time. The boot image still comes from USB. No slot
+change, reflash or replacement of the installed NixOS generation is
+needed. The ordinary development kernel skips this service.
+
+First pair the kernel, tools, public regulatory database and private
+firmware as described above. Copy the new station closure to the Pixel
+if you have updated it. Use `online` for a first test, then run the
+following on the workstation while the same client kernel is running.
+
+```sh
+shiba-wifi run stop
+shiba-wifi run provision --country US
+shiba-wifi run deactivate
+shiba-boot --from-wlan --wlan-client --restart --wait-wifi
+shiba-wifi run status
+```
+
+The loader checks the installed system and then waits up to 90 seconds
+for association, IPv4 routing and link DNS. Omit `--wait-wifi` to check
+only NixOS. The station can start with the access point out of range.
+USB management does not depend on association.
+
+On the phone, check the boot helper with
+`systemctl show shiba-wifi-boot -p Result`. The helper exits after
+starting `shiba-station.service`, which manages the live connection.
+To test a disconnect and a fresh lease, run `shiba-wifi run reconnect`.
+
+Provisioning stores the five verified firmware files as one framed
+stream, the kernel notes digest and a systemd host-encrypted credential
+in the root-only directory `/var/lib/shiba-wifi` on the encrypted Pixel
+filesystem. The workstation copy remains separate. System credentials
+are available to root on this installation. An unlocked bootloader
+with automatic disk unlock cannot protect them from someone who can
+boot their own kernel. Use a development network.
+
+The public station package provides the boot service. The installer
+links it from `/usr/local/lib/systemd/system` and the local
+`multi-user.target.wants` directory. A GC root at
+`/nix/var/nix/gcroots/shiba-wifi-boot` retains the tools and regulatory
+database. Neither firmware nor network details enter the Nix store.
+The service verifies the running client kernel before decrypting the
+credential. It restores the firmware search path after activation.
+
+### Remove or replace a handset profile
+
+Use the same paired client kernel and tools that provisioned it.
+Remove the old installation before replacing the kernel, tools, or
+network credentials. Stop and remove it before using the phone
+outside the US.
+
+```sh
+shiba-wifi run stop
+shiba-wifi run unprovision
+shiba-wifi run deactivate
+```
+
+This removes only the handset installation. It leaves the system's
+shared credential key in place. `shiba-wifi forget` deletes only the
+workstation credential. To change the network, save a new profile
+and provision again on a fresh client boot.
+
+### Recovery on the ordinary kernel
+
+If the client cannot start, check the unit result and the failed units
+over the pinned USB connection. The loader requires a healthy installed
+system. If the only failed unit is `shiba-wifi-boot.service`, inspect
+its status before using `systemctl reset-failed shiba-wifi-boot.service`.
+Clearing the failure does not retry activation.
+
+After a hardware restart into fastboot, `shiba-boot` loads the ordinary
+recovery kernel. It skips the Wi-Fi service. To remove a stale profile
+there, first verify the installed system and USB SSH pin. Check that
+both Wi-Fi units are inactive and that the GC root points at the
+station tools used to provision the profile. On the Pixel as root, run
+
+```sh
+/nix/var/nix/gcroots/shiba-wifi-boot/bin/shiba-wifi-boot unprovision
+```
+
+The helper checks the unit links, state directory and encrypted root.
+A new client kernel needs a fresh `provision` step.
 
 ## Tests
 
@@ -172,4 +277,5 @@ Run the station, relay and activation checks with synthetic data.
 python3 -IB tests/wlan-station.py
 python3 -IB tests/wlan-relay.py
 python3 -IB tests/wlan-activation.py
+python3 -IB tests/wlan-boot-service.py
 ```

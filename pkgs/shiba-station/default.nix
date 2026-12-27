@@ -14,4 +14,15 @@ in
 pkgs.symlinkJoin {
   name = "shiba-station-tools";
   paths = [ client iw iperf3 iproute2 ethtool wpa_supplicant ];
+  postBuild = ''
+    mkdir -p "$out/lib/systemd/system" "$out/libexec"
+    cp ${../../tools/shiba-wifi.py} "$out/libexec/shiba-wifi.py"
+    cp ${../../tools/shiba-wlan-layout.py} "$out/libexec/shiba-wlan-layout.py"
+    {
+      echo '#!${python3Minimal}/bin/python3 -IB'
+      sed 's|@regdb@|${pkgs.wireless-regdb}|g' ${./boot.py}
+    } > "$out/bin/shiba-wifi-boot"
+    chmod +x "$out/bin/shiba-wifi-boot"
+    sed "s|@out@|$out|g" ${./shiba-wifi-boot.service} > "$out/lib/systemd/system/shiba-wifi-boot.service"
+  '';
 }
