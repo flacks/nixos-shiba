@@ -13,7 +13,7 @@ typedef uint32_t u32;
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 struct shiba_phy_io {
     void *bridge, *cfg, *elbi, *outbound;
-    bool bridge_decode, decode_pending;
+    bool bridge_decode, decode_pending, claim_test;
 };
 
 static u32 bridge[64] = {
@@ -47,9 +47,9 @@ static int shiba_cfg_check(struct shiba_phy_io *io, bool live, bool enabled)
     return ++guards == failed_guard ? -EBUSY : 0;
 }
 
-static int shiba_scan_locked(struct shiba_phy_io *io)
+static int shiba_scan_locked(struct shiba_phy_io *io, bool claim)
 {
-    assert(io == &regs && guards == 1 && !scans++);
+    assert(io == &regs && guards == 1 && !scans++ && claim == regs.claim_test);
     return scan_result;
 }
 
@@ -73,6 +73,7 @@ int main(void)
     }
     for (failed_guard = 0; failed_guard <= 2; failed_guard++) {
         for (int fail = 0; fail <= 1; fail++) {
+            regs.claim_test = fail;
             guards = scans = 0;
             scan_result = fail ? -EIO : 0;
             int rc = shiba_live_scan(&regs);

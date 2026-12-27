@@ -30,6 +30,8 @@ typedef uint32_t u32;
 #define pr_err(...) (++errors)
 #define pr_info(...) (++reports)
 #define LIST_HEAD(n) int n = 0
+#define list_empty(list) (!*(list))
+#define DECLARE_PCI_FIXUP_HEADER(v, d, fn)
 struct task_struct { int dummy; };
 static struct task_struct owner, other, *current = &owner;
 struct pci_host_bridge { int native_ltr; };
@@ -37,6 +39,7 @@ struct pci_bus {
     struct pci_host_bridge *bridge;
     struct pci_dev *self;
     struct pci_bus *parent;
+    struct pci_ops *ops;
     unsigned bus_flags, number;
 };
 struct pci_ops {
@@ -45,6 +48,7 @@ struct pci_ops {
     void (*remove_bus)(struct pci_bus *);
 };
 struct pci_dev {
+    bool non_mappable_bars;
     bool dev, driver, config_rrs_sv, broken_intx_masking, pme_support;
     struct pci_bus *bus, *subordinate;
     int subsystem_vendor, subsystem_device;
@@ -66,7 +70,37 @@ enum { OK, NO_HOST, NO_FUNCTION, BAD_OFFSET, BAD_WIDTH, BAD_VALUE, MISSING,
        CHILD_CONFLICT, NO_CHILD, FAILED_CHILD, CHILD_GONE, NO_EP, EP_LINGER,
        WRONG_SUBSYSTEM, EP_BAD_SIZE,
        REVERSE_STOP, NO_EP_STOP, NO_CHILD_REMOVE, REVERSE_REMOVE,
-       LIVE_ERROR, LIVE_DRIFT };
+       NO_APERTURE, NO_WINDOW, BAD_CLAIM, LIVE_ERROR, LIVE_DRIFT };
+
+static bool claiming;
+static struct resource { struct resource *parent, *child; } iomem_resource, shiba_aperture;
+static int request_resource(struct resource *parent, struct resource *res)
+{
+    assert(claiming && locked && parent == &iomem_resource && res == &shiba_aperture);
+    assert(!res->parent);
+    if (fault == NO_APERTURE) return -EBUSY;
+    res->parent = parent;
+    return 0;
+}
+static void pci_add_resource(int *list, struct resource *res)
+{
+    assert(!*list && res == &shiba_aperture && res->parent == &iomem_resource);
+    *list = fault != NO_WINDOW;
+}
+static void pci_free_resource_list(int *list) { *list = 0; }
+static int release_resource(struct resource *res)
+{
+    assert(locked && res == &shiba_aperture && res->parent == &iomem_resource);
+    assert(!res->child && created == freed);
+    res->parent = NULL;
+    return 0;
+}
+static int shiba_claim_layout(struct pci_dev *bridge, struct pci_dev *dev)
+{
+    assert(locked && claiming && shiba_aperture.parent && bridge == &port && dev == &ep);
+    assert(dev->non_mappable_bars && !stopped);
+    return fault == BAD_CLAIM ? -EIO : 0;
+}
 
 static u32 endpoint[64], original[64];
 static unsigned ep_samples, ep_failure, ep_change, live_reads;
@@ -99,7 +133,7 @@ static void pci_unlock_rescan_remove(void) { assert(locked-- == 1); }
 static struct pci_bus *pci_create_root_bus(void *parent, int number, struct pci_ops *callbacks,
                                           void *sysdata, int *resources)
 {
-    assert(locked && !parent && !number && !sysdata && !*resources);
+    assert(locked && !parent && !number && !sysdata && !!*resources == claiming);
     if (fault == NO_HOST) return NULL;
     ops = callbacks;
     created++;
@@ -126,7 +160,7 @@ static struct pci_bus *pci_add_new_bus(struct pci_bus *b, struct pci_dev *dev, i
     assert(locked && b == &bus && number == 1 && dev == &port && !dev->subordinate);
     assert(fault != CHILD_CONFLICT);
     if (fault == NO_CHILD) return NULL;
-    child = (struct pci_bus){.number = 1, .parent = b, .self = dev, .bus_flags = b->bus_flags};
+    child = (struct pci_bus){.number = 1, .parent = b, .self = dev, .ops = ops, .bus_flags = b->bus_flags};
     /* pci_set_bus_speed() reads the parent before registering the child. */
     expect_read(b, 0x7c, 4, 0);
     expect_read(b, 0x82, 2, 0);
@@ -270,6 +304,18 @@ static struct pci_dev *pci_scan_single_device(struct pci_bus *b, int fn)
             .len = {0x100000, [6] = 0x10000},
         };
     }
+    if (downstream) {
+        current = &other;
+        shiba_scan_no_mmap(dev);
+        assert(!dev->non_mappable_bars);
+        current = &owner;
+        b->ops = NULL;
+        shiba_scan_no_mmap(dev);
+        assert(!dev->non_mappable_bars);
+        b->ops = ops;
+        shiba_scan_no_mmap(dev);
+        assert(dev->non_mappable_bars);
+    }
     bool test = downstream == combined;
     if (test) {
         if (fault == UNREGISTERED) dev->dev = false;
@@ -357,8 +403,8 @@ static void exercise(unsigned int mode, unsigned int index)
     int ret;
     if (online) {
         pci_lock_rescan_remove();
-        ret = shiba_scan_locked(&regs);
-        assert(locked && !shiba_live_io);
+        ret = shiba_scan_locked(&regs, claiming);
+        assert(locked && !shiba_live_io && !shiba_aperture.parent);
         pci_unlock_rescan_remove();
     } else {
         ret = shiba_root_enumerate();
@@ -368,7 +414,8 @@ static void exercise(unsigned int mode, unsigned int index)
     assert(!shiba_ep.bus && !shiba_ep.owner && !shiba_ep.ready);
     assert(!!ret == !!mode && reports == (!mode && !online));
     if (mode >= LIVE_ERROR) assert(shiba_root.failed && live_reads == index);
-    assert(created == (mode != NO_HOST) && stopped == created && removed == created && freed == created);
+    assert(created == (mode != NO_HOST && mode != NO_APERTURE && mode != NO_WINDOW));
+    assert(stopped == created && removed == created && freed == created);
     assert(!memcmp(live, saved, sizeof(saved)));
     assert(!memcmp(endpoint, original, sizeof(original)));
     assert(shiba_root_enumerate() == -ENODATA);
@@ -440,7 +487,7 @@ int main(void)
     reset();
     assert(!shiba_root_snapshot(live));
     pci_lock_rescan_remove();
-    assert(shiba_scan_locked(&regs) == -ENODATA && !created && !shiba_live_io);
+    assert(shiba_scan_locked(&regs, claiming) == -ENODATA && !created && !shiba_live_io);
     pci_unlock_rescan_remove();
     combined = online = true;
     exercise(OK, 0);
@@ -454,6 +501,14 @@ int main(void)
     exercise(NO_HOST, 0);
     exercise(FAILED_CHILD, 0);
     exercise(NO_EP, 0);
+    claiming = true;
+    exercise(OK, 0);
+    exercise(NO_APERTURE, 0);
+    exercise(NO_WINDOW, 0);
+    exercise(NO_HOST, 0);
+    exercise(FAILED_CHILD, 0);
+    exercise(BAD_CLAIM, 0);
+    exercise(LIVE_ERROR, reads);
     printf("Root and endpoint passed snapshot faults, 132 write mutations, %u live read faults and child-first teardown.\n",
            2 * reads);
     return 0;

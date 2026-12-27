@@ -92,6 +92,7 @@ assert 'debugfs_create_file("shiba-wlan-root-setup", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-root-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-ep-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-live-scan", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-claim", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3065,7 +3066,7 @@ with tempfile.TemporaryDirectory() as tmp:
     driver = "#define shiba_root_snapshot(dbi) (assert(0), -EIO)\n" + driver
     driver = "#define shiba_root_capture(dbi, buses) (assert(0), -EIO)\n" + driver
     driver = "#define shiba_ep_snapshot(ctx, rd) ((void)(rd), assert(0), -EIO)\n" + driver
-    driver = "#define shiba_scan_locked(regs) ((void)shiba_live_read, assert(0), -EIO)\n" + driver
+    driver = "#define shiba_scan_locked(regs, claim) ((void)shiba_live_read, assert(0), -EIO)\n" + driver
     call = "sample = shiba_timing_cycle(regs, trace);"
     assert driver.count(call) == 1
     driver = driver.replace(call, "sample = measure_timing(regs, trace);")
@@ -3926,6 +3927,20 @@ for action, scan_report in (("ep-scan", ep_scan), ("live-scan", live_scan)):
     invalid += ([*scan_report, marker], [*pci_report[:-1], marker, perst],
                 [*pci_report[:-2], pci_report[-2].replace(" pci-read ", f" {action} "), perst, marker],
                 [*pci_report[:22], pci_retry.replace("writes=0", "writes=1"), *scan_report[23:]])
+claim_marker = ("PCI claim window=60000000-605fffff bars=60400000/60000000/60500000 "
+                "sizes=00010000/00400000/00100000 decode=0 mmap=0 released=3/1/1")
+claim_report = [*live_scan, claim_marker]
+valid += (claim_report,)
+for old, new in (("window=60000000", "window=60100000"), ("605fffff", "60600000"),
+                 ("60400000/60000000", "60000000/60400000"), ("/60500000", "/60600000"),
+                 ("00010000", "00020000"), ("00400000", "00200000"), ("00100000", "00080000"),
+                 ("decode=0", "decode=1"), ("mmap=0", "mmap=1"), ("3/1/1", "2/1/1"),
+                 ("3/1/1", "3/0/1"), ("3/1/1", "3/1/0"), ("3/1/1", "3/1/1 extra"),
+                 (claim_marker, "claim")):
+    invalid += ([*live_scan, claim_marker.replace(old, new)],)
+invalid += ([*claim_report, claim_marker], [*ep_scan, claim_marker], [*pci_report, claim_marker],
+            [*pci_report, claim_marker, live_scan_marker], [*pci_report, "live-scan", claim_marker],
+            [*pci_report, live_scan_marker.replace("removed=1", "removed=0"), claim_marker])
 pci_ext = "PCI ext aspm=off l1ss=160/240 rebar=000/220 dlf=170/000 reads=11/21 writes=0"
 pci_extended = [*pci_report[:23], pci_ext, *pci_report[23:-2],
                 pci_report[-2].replace(" pci-read ", " pci-ext "), perst]
@@ -4782,6 +4797,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pci-read": [pci_report, pci_zero, pci_msix],
                     "ep-scan": [ep_scan],
                     "live-scan": [live_scan],
+                    "claim": [claim_report],
                     "pci-ext": [pci_extended],
                     "pci-vc": vc_reports,
                     "pme": [pme_report],

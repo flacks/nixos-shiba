@@ -178,7 +178,9 @@ registered the BCM4398 on bus 1 and verified all three BAR sizes.
 The [live scan](docs/wlan-pcie.md#pixel-8-live-scan-result) repeated
 registration with 227 reads from the powered link. Linux removed
 the endpoint before the bridge. All 35 PCI writes stayed in RAM.
-The next step is to reserve the BAR address ranges through Linux.
+Linux [reserved and released all three BARs](docs/wlan-pcie.md#pixel-8-pci-resource-claim-result)
+under a 6 MiB bridge window. The next step is to compare those
+reservations with hardware address readbacks in the same test.
 Interrupt delivery, DMA and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398

@@ -3042,16 +3042,17 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 57 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 58 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
 [PCI extended](#private-pci-extended-capability-lookups),
 [Virtual Channel](#private-pci-virtual-channel-reads),
 [root setup](#root-setup-under-reset),
 [root scan](#scanning-the-root-snapshot),
-[endpoint scan](#scanning-the-bcm4398-snapshot) and
-[live scan](#scanning-with-live-configuration-reads) tests.
-These take `--wlan-pci-test` with the same kernel. All 85 controls
+[endpoint scan](#scanning-the-bcm4398-snapshot),
+[live scan](#scanning-with-live-configuration-reads) and
+[resource claim](#claiming-the-wi-fi-memory-ranges) tests.
+These take `--wlan-pci-test` with the same kernel. All 86 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7312,6 +7313,88 @@ This test covers temporary registration with live reads and no
 hardware configuration writes by the PCI core. It leaves the
 radio powered down.
 
+### Claiming the Wi-Fi memory ranges
+
+The [live scan](#scanning-with-live-configuration-reads) checks the
+three endpoint sizes. The claim test asks Linux to reserve their
+[measured layout](#pixel-8-combined-layout-result) in the system
+resource tree. This is a temporary software reservation. Hardware
+BARs retain zero base addresses, memory decoding and bus mastering
+stay off, and PCI configuration writes stay in RAM.
+
+Before creating the root bus, request the first 6 MiB of the
+identity-mapped host range as one busy, exclusive resource. Refuse
+any overlap. A [header fixup][bar-fixup] marks the BCM4398 on this
+temporary bus as non-mappable before Linux [creates the sysfs BAR
+files][bar-visibility]. Require this flag before changing any addresses.
+The fixup checks the scanning task, bus and configuration operations.
+
+The registered bridge supplies the [child's memory window][bar-child].
+Check that Linux [finds the intended parent][bar-parent] before each
+[claim][claim-resource]. Expect the following tree in address order.
+
+| Resource | First byte | Last byte | Size |
+| --- | --- | --- | --- |
+| Host aperture | `60000000` | `605fffff` | 6 MiB |
+| Bridge memory window | `60000000` | `605fffff` | 6 MiB |
+| BAR 2 | `60000000` | `603fffff` | 4 MiB |
+| BAR 0 | `60400000` | `6040ffff` | 64 KiB |
+| BAR 4, prefetchable | `60500000` | `605fffff` | 1 MiB |
+
+Check every parent and sibling. [Release][release-resource] BARs
+4, 0 and 2, then the bridge window. Restore each original descriptor,
+including flags after an unsuccessful claim. Remove both buses and
+release the host aperture last. The final record requires successful
+teardown and hardware cleanup. The [host model](../tests/wlan-reference/claim-model.c)
+runs the kernel's claim, release and resource tree operations with
+simulated PCI parents, conflicts and release failures.
+
+Use a fresh `--wlan-pci-test` USB boot. Follow the [release
+preflight](#one-endpoint-reset-release), confirm ASPM is off and
+verify that the aperture is free in `/proc/iomem`.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-claim'
+ssh "$pixel" sh -s -- --expect claim < tools/shiba-wlan-pcie.sh
+ssh "$pixel" 'ls -A /sys/class/pci_bus /sys/bus/pci/devices'
+```
+
+Verify that the same address range is free again and neither bus
+remains. Check the clocks and isolation and return to the regular
+USB image to clear retained PMU bit 10.
+
+### Pixel 8 PCI resource claim result
+
+Linux claimed the three BCM4398 BARs under the bridge window in the
+table above. The PCI core logged the host range and the four releases
+in reverse claim order. The driver checked that the host range had no
+remaining children before releasing it and verifying its removal.
+
+```text
+pci_bus 0000:00: root bus resource [mem 0x60000000-0x605fffff]
+pci 0000:01:00.0: BAR 4 [mem 0x60500000-0x605fffff 64bit pref]: releasing
+pci 0000:01:00.0: BAR 0 [mem 0x60400000-0x6040ffff 64bit]: releasing
+pci 0000:01:00.0: BAR 2 [mem 0x60000000-0x603fffff 64bit]: releasing
+pci 0000:00:00.0: bridge window [mem 0x60000000-0x605fffff window]: releasing
+PCI claim window=60000000-605fffff bars=60400000/60000000/60500000 sizes=00010000/00400000/00100000 decode=0 mmap=0 released=3/1/1
+```
+
+The other 17 PCI messages matched the [live scan](#pixel-8-live-scan-result)
+after removing timestamps. The first 44 driver records matched byte
+for byte, including 227 live reads and 35 writes confined to RAM.
+UART confirmed all 45 records. The checker rejected 71 older reports
+and every single omission, duplication and adjacent swap.
+
+PERST was high in 13 of 182 pin samples. Both buses disappeared and
+all eight clock and isolation checks passed. The regular USB boot
+restored PMU `3ec8` to `000000c0` on both reads. The host range was
+free before the test and on the return boot. Both boots passed the
+1 MiB USB transfer, with all 36 boot ranges and slot flags unchanged.
+
+The kernel now tracks the measured layout during discovery. The chip
+still has zero BAR bases and cannot decode memory transactions in
+this test.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -8220,6 +8303,12 @@ steps to a future host driver.
 [scan-pref-high]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L560
 [cfg-lanes]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L97
 [cfg-lock]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L31
+[claim-resource]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/setup-res.c#L136
+[release-resource]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/setup-res.c#L466
+[bar-parent]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L748
+[bar-visibility]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci-sysfs.c#L1331
+[bar-fixup]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2746
+[bar-child]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1260
 [dw-read-width]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/controller/dwc/pcie-designware.c#L349
 [scan-payload]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2235
 [scan-tags]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2273
@@ -8309,10 +8398,12 @@ steps to a future host driver.
    cleanup. The [paired scan](#pixel-8-bcm4398-scan-result) also
    registered the BCM4398 and removed it before the root port.
    The [live scan](#pixel-8-live-scan-result) verified reads during
-   registration and stop. Next, test whether Linux can reserve the
-   [measured layout](#pixel-8-combined-layout-result) for the three
-   BARs and release it with the child bus. Keep the configuration
-   writes in RAM until the resource ownership checks pass.
+   registration and stop. Linux [claimed and released the three
+   BARs](#pixel-8-pci-resource-claim-result) under the bridge window.
+   Next, verify the [measured layout](#pixel-8-combined-layout-result)
+   against the registered resources while the same test owns them.
+   Program and restore only the selected address registers with
+   memory decoding disabled. Keep PCI core writes in RAM.
    Account for the [remaining scan effects](#boundary-before-enumeration)
    before forwarding any configuration writes to hardware.
    Keep the existing BAR sizes.

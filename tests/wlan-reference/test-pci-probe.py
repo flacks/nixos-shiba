@@ -177,6 +177,27 @@ vc_parts = [
 ]
 
 
+# Exercise the real resource tree and PCI claim/release side effects.
+# The model supplies the buses, parent lookup, locking stubs and conflicts.
+resources = (kernel / "kernel/resource.c").read_text()
+setup_res = (pci / "setup-res.c").read_text()
+claim_parts = [
+    between(ioport, "struct resource {", "\n};") + "\n};",
+    *[re.search(r"^#define IORESOURCE_" + flag + r"\s+.*$", ioport, re.M)[0]
+      for flag in ("MEM", "MEM_64", "TYPE_BITS", "SIZEALIGN", "BUSY", "EXCLUSIVE",
+                   "PREFETCH", "UNSET", "DISABLED", "WINDOW", "ROM_SHADOW")],
+    between(header, "/* For PCI devices, the region numbers", "\n};") + "\n};",
+    between(header, "#define pci_resource_n(", "\n\n"),
+    between(ioport, "static inline resource_size_t resource_size(", "static inline unsigned long resource_ext_type("),
+    between(ioport, "static inline bool __resource_contains_unbound(", "/* True if any part"),
+    between(resources, "static struct resource * __request_resource(", "static void __release_child_resources("),
+]
+claim_core = [
+    between(setup_res, "int pci_claim_resource(", "EXPORT_SYMBOL(pci_claim_resource);"),
+    between(setup_res, "int pci_release_resource(", "EXPORT_SYMBOL(pci_release_resource);"),
+]
+
+
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
     (out / "pci-class.h").write_text("\n".join(class_parts))
@@ -188,6 +209,10 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-clock.h").write_text("\n".join(clock_parts))
     (out / "pci-l1ss.h").write_text("\n".join(l1ss_parts))
     (out / "pci-vc.h").write_text("\n".join(vc_parts))
+    (out / "pci-claim.h").write_text("\n".join(claim_parts))
+    (out / "pci-claim-core.h").write_text("\n".join(claim_core))
+    (out / "shiba-wlan-claim.h").write_text(
+        (kernel / "drivers/soc/samsung/shiba-wlan-claim.h").read_text())
     stop = between((pci / "remove.c").read_text(), "static void pci_stop_dev(", "static void pci_destroy_dev(")
     assert stop.index("pci_pme_active(dev, false)") < stop.index("pci_dev_test_and_clear_added(dev)")
     (out / "root-pme.h").write_text(between(core, "static void __pci_pme_active(", "\n/**"))
@@ -204,7 +229,7 @@ with tempfile.TemporaryDirectory() as td:
              between(shiba, "static bool shiba_bridge_matches(", "\n}") + "\n}",
              between(shiba, "static bool shiba_live_route(", "static int shiba_cfg_access(")]
     (out / "live-scan.h").write_text("\n".join(live))
-    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan"):
+    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),
