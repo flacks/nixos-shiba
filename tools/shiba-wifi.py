@@ -93,7 +93,7 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "stop")
+ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline", "stop")
 AWAKE = ("awake-start", "awake-stop")
 RADIO = ("activate", "deactivate") + AWAKE
 PERSIST = ("provision", "unprovision")
@@ -324,15 +324,31 @@ def awake_radio(action, args, client):
     return script, activation_frames(args) if start else b""
 
 
-def station_cycle(client, guard, endpoint, invoke):
-    """Send only the public worker. Use the paired installation on the phone."""
-    base = client.parents[1]
-    helper = base / "bin/shiba-wifi-boot"
+def station_python(client):
     interpreter = client.read_bytes().splitlines()[0]
     match = re.fullmatch(rb"#!(/nix/store/[a-z0-9]{32}-python3(?:-minimal)?-[0-9.]+/bin/python3) -IB",
                          interpreter)
     if not match:
         raise ValueError
+    return match[1].decode()
+
+
+def baseline(client, guard, endpoint, invoke):
+    worker = Path(__file__).resolve().with_name("shiba-wlan-baseline.py").read_bytes()
+    command = guard + f"ulimit -c 0\nexec {station_python(client)} -IB -"
+    report = json.loads(invoke(endpoint + [command], worker))
+    keys = {f"cpu{cpu}_{name}_ns" for cpu in (0, 4, 8) for name in ("loop", "small", "large")}
+    if (not isinstance(report, dict) or set(report) != keys or
+            not all(type(n) is int and 0 < n < 2**53 for n in report.values())):
+        raise ValueError
+    return report
+
+
+def station_cycle(client, guard, endpoint, invoke):
+    """Send only the public worker. Use the paired installation on the phone."""
+    base = client.parents[1]
+    helper = base / "bin/shiba-wifi-boot"
+    interpreter = station_python(client)
     for program in (helper, base / "libexec/shiba-wifi.py"):
         guard += (f'test "$(sha256sum {program} | cut -d" " -f1)" = '
                   f'{hashlib.sha256(program.read_bytes()).hexdigest()}\n')
@@ -351,7 +367,7 @@ test "$(sha256sum "$worker" | cut -d" " -f1)" = {hashlib.sha256(worker).hexdiges
 systemd-run --unit=shiba-station-cycle --wait --quiet --collect --service-type=exec \
     --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec=240s \
     --property=StandardOutput=null --property=StandardError=null \
-    {match[1].decode()} -IB "$worker" {base}
+    {interpreter} -IB "$worker" {base}
 {client} status
 """
     return checked_report(invoke(endpoint + [script], worker), "cycle")
@@ -396,6 +412,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     notes = invoke(endpoint + [guard + "cat /sys/kernel/notes"], b"")
     if len(notes) != 84 or (kernel / "Image").read_bytes().count(notes) != 1:
         raise ValueError
+    if action == "baseline":
+        return baseline(client, guard, endpoint, invoke)
     if action == "cycle":
         return station_cycle(client, guard, endpoint, invoke)
     if action in PERSIST:

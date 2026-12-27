@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the workstation handoff with an isolated fake SSH endpoint."""
 import hashlib
+import json
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ from unittest.mock import Mock, patch
 wifi = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/shiba-wifi.py"))
 CLIENT = Path("/nix/store/" + "a" * 32 + "-shiba-station-tools/bin/shiba-station")
 NOTES = b"N" * 84
+INTERPRETER = b"/nix/store/" + b"c" * 32 + b"-python3-minimal-3.14.8/bin/python3"
+TIMINGS = {f"cpu{cpu}_{work}_ns": 1 for cpu in (0, 4, 8) for work in ("loop", "small", "large")}
 
 
 class Relay(unittest.TestCase):
@@ -42,10 +45,13 @@ class Relay(unittest.TestCase):
         self.assertEqual(data, b"synthetic-profile")
         return b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 
-    def launch(self):
+    def remote(self, action):
         boot = {"installed": self.check, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
         return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"},
-                                     self.root, self.client, "launch", self.get, self.endpoint)
+                                     self.root, self.client, action, self.get, self.endpoint)
+
+    def launch(self):
+        return self.remote("launch")
 
     def test_paired_paths(self):
         pair = self.root / "wlan-client-1"
@@ -127,11 +133,50 @@ class Relay(unittest.TestCase):
             self.launch()
         self.get.assert_not_called()
 
+    def baseline(self, timings, interpreter=INTERPRETER):
+        self.client.read_bytes.return_value = b"#!" + interpreter + b" -IB\n"
+        self.endpoint.reset_mock()
+        self.endpoint.side_effect = [NOTES, json.dumps(timings).encode()]
+        return self.remote("baseline")
+
+    def test_baseline_sends_only_worker(self):
+        timings = dict(TIMINGS, cpu8_small_ns=2**53 - 1)
+        self.assertEqual(self.baseline(timings), timings)
+        self.get.assert_not_called()
+        self.assertEqual(self.endpoint.call_count, 2)
+        probe, worker = self.endpoint.call_args_list
+        self.assertTrue(probe.args[0][-1].endswith("cat /sys/kernel/notes"))
+        self.assertEqual(probe.args[1], b"")
+        argv, data = worker.args
+        self.assertEqual(data, Path(wifi["__file__"]).with_name("shiba-wlan-baseline.py").read_bytes())
+        self.assertIn("5" * 36, argv[-1])
+        self.assertIn(hashlib.sha256(self.client.read_bytes.return_value).hexdigest(), argv[-1])
+        self.assertIn("exec " + INTERPRETER.decode() + " -IB -", argv[-1])
+        self.assertNotIn("synthetic-profile", str(argv))
+
+    def test_baseline_rejects_wrong_interpreter(self):
+        for interpreter in (b"/usr/bin/python3", INTERPRETER + b" -c command"):
+            with self.subTest(interpreter=interpreter), self.assertRaises(ValueError):
+                self.baseline(TIMINGS, interpreter)
+            self.assertEqual(self.endpoint.call_count, 1)
+        self.get.assert_not_called()
+
+    def test_baseline_rejects_invalid_timings(self):
+        missing = TIMINGS.copy()
+        del missing["cpu4_large_ns"]
+        for timings in (missing, dict(TIMINGS, name="private"), list(TIMINGS),
+                        {"ok": True, "active": True, "associated": True, "ipv4": True}):
+            with self.subTest(timings=timings), self.assertRaises(ValueError):
+                self.baseline(timings)
+        for value in (0, -1, True, 1.0, "1", 2**53):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.baseline(dict(TIMINGS, cpu4_large_ns=value))
+        self.get.assert_not_called()
+
     def test_station_cycle(self):
         worker = Path(wifi["__file__"]).with_name("shiba-station-cycle.py").read_bytes()
-        interpreter = b"/nix/store/" + b"c" * 32 + b"-python3-minimal-3.14.8/bin/python3"
         programs = {
-            CLIENT: b"#!" + interpreter + b" -IB\n",
+            CLIENT: b"#!" + INTERPRETER + b" -IB\n",
             CLIENT.with_name("shiba-wifi-boot"): b"boot",
             CLIENT.parents[1] / "libexec/shiba-wifi.py": b"library",
         }
@@ -153,7 +198,7 @@ class Relay(unittest.TestCase):
             argv, data = self.endpoint.call_args.args
             self.assertEqual(data, worker)
             self.assertIn("systemd-run --unit=shiba-station-cycle --wait", argv[-1])
-            self.assertIn(interpreter.decode() + ' -IB "$worker"', argv[-1])
+            self.assertIn(INTERPRETER.decode() + ' -IB "$worker"', argv[-1])
             self.assertNotIn("shiba_wifi_activate", argv[-1])
             self.assertNotIn("synthetic-profile", str(argv))
             for blob in (*programs.values(), worker):

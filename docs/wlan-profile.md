@@ -113,6 +113,35 @@ Repeat the USB boot to activate again. The workstation links keep
 the public builds alive until you remove the links. They do not pin
 the closures on the handset.
 
+### Compare local performance across boots
+
+Run `shiba-wifi run baseline` on the workstation when the Pixel is
+otherwise idle. Use the same kernel and paired station tools on each
+boot. Keep the cable attached and run the traffic test separately.
+The command checks the installed USB boot, kernel notes and station
+executable, then runs the [worker](../tools/shiba-wlan-baseline.py)
+from stdin using the station's Python interpreter. It needs no network
+profile or access point. It leaves the radio and IRQ routing alone.
+
+The nine JSON values are median **process CPU times in nanoseconds**.
+Each measurement runs three times, rotating the order of CPUs 0, 4
+and 8. The worker changes only its own CPU affinity and restores it
+on exit. It requires those CPUs in its initial mask and at least
+300,000 KiB of available memory.
+
+| Field suffix | Timed work |
+| --- | --- |
+| `loop_ns` | 1,500,000 iterations of a Python integer loop |
+| `small_ns` | Copy a 16 KiB buffer 16,384 times |
+| `large_ns` | Copy a 16 MiB buffer 16 times |
+
+For example, divide 268,435,456 by `cpu4_large_ns` to get the effective
+copy rate in decimal GB/s on CPU 4. This counts each byte copied once.
+CPU time excludes time spent descheduled. These rates include the
+effects of the CPU, caches, memory and copy routine. They cannot tell
+you a clock frequency or the bandwidth of a specific hardware bus.
+See the [paired boot measurements](wlan-driver.md#boot-path-and-local-performance).
+
 ### How the station works
 
 Activation is a one-shot operation. It binds the PCI host, checks
@@ -310,6 +339,7 @@ Run the station, relay and activation checks with synthetic data.
 ```sh
 python3 -IB tests/wlan-station.py
 python3 -IB tests/wlan-relay.py
+python3 -IB tests/wlan-baseline.py
 python3 -IB tests/wlan-activation.py
 python3 -IB tests/wlan-awake.py
 python3 -IB tests/wlan-station-cycle.py

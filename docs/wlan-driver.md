@@ -415,11 +415,81 @@ the Pixel's perspective.
 Receive rates were lower on every USB boot, including the ordinary
 image without retraining. Send rates overlapped. One storage test
 sent at 357 Mbit/s with concurrent reads and the other three reached
-607–726 Mbit/s. The cause of the receive gap is still open.
+607–726 Mbit/s. The [follow-up](#boot-path-and-local-performance) compared both boot paths.
 
 Both returns to storage restored automatic unlock and Wi-Fi startup.
 The provisioned files, slot records, misc state and 36 measured boot
 ranges were unchanged.
+
+### Boot path and local performance
+
+We compared the same verified B image booted from internal storage
+and via `fastboot boot`. USB-Cereal stayed attached throughout. Each
+boot used automatic unlock, the installed system and its provisioned
+station profile. All traffic runs used the same LAN peer. The table shows
+paired four-second TCP transfers in Mbit/s from the Pixel's perspective.
+
+| Boot and Wi-Fi interrupt target | Pairs | Sent | Received | Target CPU busy during receive |
+| --- | ---: | ---: | ---: | ---: |
+| Storage, CPU 0 | 2 | 580–603 | 862–871 | 75–76% |
+| Fastboot, CPU 0 | 2 | 326–403 | 406–414 | 87–92% |
+| Same boot, CPU 6 | 2 | 264–414 | 472–474 | 91–99% |
+| Same boot, restored CPU 0 | 1 | 373 | 424 | 98% |
+| Storage again, CPU 0 | 2 | 486–605 | 901–907 | 78% |
+
+Every PCIe sample showed 2.5 GT/s ×1 on both ends. Station samples
+reported the same 5 GHz channel, signal between −54 and −52 dBm and
+receive rates of 1,729–1,922 Mbit/s. These firmware rates describe
+the radio link. They do not predict TCP throughput.
+
+On the first fastboot run we temporarily moved the GIC interrupt
+for the Wi-Fi host and its nested PCI MSI vector together. Interrupt
+counts in `/proc/interrupts` followed the change and returned to CPU 0
+afterward. The DHD receive CPU stayed at 4. We sampled `/proc/stat`
+and interface byte counts every half second. The busy fraction counts
+user, nice, system, IRQ, softirq and steal time on the target CPU
+during intervals with more than 100 Mbit/s received and more bytes
+received than sent. This includes other work on that CPU.
+
+The faster core recovered some receive throughput. Both boot paths also differed
+in [local memory copies](wlan-profile.md#compare-local-performance-across-boots)
+with no simultaneous traffic test. The first two runs with the
+station up measured 507/198/163 ms via fastboot and 503/197/164 ms
+from storage for the integer loop on CPUs 0/4/8. The same CPUs copied
+16 KiB buffers at 9.36/25.73/31.36 and 10.06/27.00/31.06 GB/s
+respectively. The larger buffers showed a much wider gap.
+
+| Boot | Radio | CPU 0 | CPU 4 | CPU 8 |
+| --- | --- | ---: | ---: | ---: |
+| Fastboot 1 | Up | 2.00 | 2.13 | 2.01 |
+| Storage 1 | Up | 7.52 | 11.73 | 12.09 |
+| Storage 1 | Off | 7.40 | 11.81 | 11.79 |
+| Fastboot 2 | Up | 2.08 | 2.10 | 2.08 |
+| Fastboot 2 | Off | 2.02 | 2.10 | 2.02 |
+| Storage 2 | Up | 7.83 | 11.61 | 11.93 |
+
+These are effective GB/s copying 16 MiB buffers. For the offline
+measurements we stopped the station, released the radio and checked
+that both PCI devices and `wlan0` were absent before and after the
+test. The large-copy gap persisted with the Wi-Fi devices absent.
+
+A second fastboot and storage pair used the default IRQ settings
+without the traffic sampler. The Pixel received 441 and 912 Mbit/s
+respectively. None of the eleven transfer pairs added an interface
+error or drop. The original storage session had one RX drop before
+the first transfer. Both returns to B restored automatic unlock and
+Wi-Fi startup. The 36 boot ranges, misc and slot flags matched.
+
+UART showed the same early DRAM training sequence and boot frequency
+field on all four restarts. This does not reveal the memory or
+interconnect clocks at the Linux handoff. The measurements establish
+a local performance difference independent of Wi-Fi traffic. They
+leave the cause open. We kept the default interrupt placement and
+made no clock or voltage changes.
+
+Compare future driver revisions using the same boot method on each
+side. Test firmware startup, teardown and suspend over USB separately
+from throughput qualification on the installed system.
 
 ### Limits of the installed kernel
 
