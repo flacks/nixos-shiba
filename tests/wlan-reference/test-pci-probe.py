@@ -231,6 +231,18 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-vc.h").write_text("\n".join(vc_parts))
     (out / "pci-claim.h").write_text("\n".join(claim_parts))
     (out / "pci-claim-core.h").write_text("\n".join(claim_core))
+    host = (kernel / "drivers/soc/samsung/shiba-wlan-host.h").read_text()
+    maps = [between(host, "struct shiba_host {", "\n};") + "\n};",
+            between(host, "static const unsigned int shiba_window_index", "/* Check the original tree")]
+    (out / "host-map.h").write_text("\n".join(maps))
+    (out / "host-map-pci.h").write_text("\n".join((
+        *assignment[:7],
+        between(shiba, "#define SHIBA_BAR0_WIN", "static int shiba_page_recheck("),
+        *assignment[8:10],
+        between(shiba, "static int shiba_atu_guard(", "static int shiba_decode_cycle("),
+        *assignment[12:14],
+        between(shiba, "static int shiba_bar0_read(", "/* Enable the endpoint first."),
+    )))
     (out / "pci-match.h").write_text("\n".join(assignment))
     (out / "shiba-wlan-claim.h").write_text(
         (kernel / "drivers/soc/samsung/shiba-wlan-claim.h").read_text())
@@ -252,7 +264,7 @@ with tempfile.TemporaryDirectory() as td:
              between(shiba, "static bool shiba_direct_config(", "static int shiba_ep_read_word("),
              between(shiba, "static bool shiba_live_route(", "static int shiba_cfg_access(")]
     (out / "live-scan.h").write_text("\n".join(live))
-    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):
+    for model in ("host-map", "pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),

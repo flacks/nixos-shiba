@@ -587,6 +587,10 @@ static int measure_retain(struct shiba_phy_io *regs)
     return ret;
 }
 
+#ifdef HOST_RETAIN_LINK
+#include "link-model.h"
+#endif
+
 #define main control_main
 #include "cases.h"
 #undef main
@@ -937,6 +941,9 @@ static void check_pci_bounds(void)
 int main(void)
 {
     unsigned count = 0;
+#ifdef HOST_RETAIN_LINK
+    return run_link_cases();
+#endif
 #ifdef HOST_PCI_READ
     check_pci_bounds();
 #endif

@@ -1,0 +1,1504 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 7095329245e7bd8a06923369e8c00a45fa8b83f5..07d15472b5a1b2527ced789e31f6b189ef88e82f 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -315,6 +315,17 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  Use only on a temporary USB boot with a verified return image.
+ 	  Restart after any attempt, including an error.
+ 
++config SHIBA_WLAN_HOST
++	bool "Shiba persistent Wi-Fi PCI host qualification"
++	depends on SHIBA_WLAN_RELEASE_TEST && !PCIEPORTBUS && !MODULES
++	depends on !WLAN && !SUSPEND && !PCI_LOCKLESS_CONFIG
++	help
++	  Replace the one-shot snapshot controls with a channel 1 host.
++	  Use driver_override and drivers_probe only on 13120000.pcie.
++	  The link starts only on explicit request and can be stopped
++	  once. The PMU retention bit needs a restart before another
++	  start. Keep bus mastering and MSI disabled in this profile.
++
+ config SHIBA_BOOTLOADER_REBOOT
+ 	bool "Shiba bootloader reboot on the inherited device tree"
+ 	depends on SHIBA_USB_HANDOFF && SYSCON_REBOOT_MODE=y
+diff --git a/drivers/soc/samsung/shiba-wlan-claim.h b/drivers/soc/samsung/shiba-wlan-claim.h
+index 1b4ae3f477eeece41a442909704359fa6bce8705..a61669ad769470b03fa1eb4ea2a452b8b5bda5e6 100644
+--- a/drivers/soc/samsung/shiba-wlan-claim.h
++++ b/drivers/soc/samsung/shiba-wlan-claim.h
+@@ -17,8 +17,8 @@ static int shiba_match_bars(struct shiba_phy_io *regs, struct pci_dev *dev);
+  * and decode tests also cycle the bridge and translation window. Only
+  * the ChipCommon test maps a BAR, privately and within the claims.
+  */
+-static int shiba_claim_layout(struct pci_dev *port, struct pci_dev *dev,
+-			      struct shiba_phy_io *regs)
++static int shiba_claim_window(struct pci_dev *port, struct pci_dev *dev,
++			      struct shiba_phy_io *regs, bool retain)
+ {
+ 	static const struct {
+ 		int index;
+@@ -77,6 +77,8 @@ static int shiba_claim_layout(struct pci_dev *port, struct pci_dev *dev,
+ 		     pci_resource_n(dev, 0)->sibling != pci_resource_n(dev, 4) ||
+ 		     pci_resource_n(dev, 4)->sibling))
+ 		ret = -EIO;
++	if (!ret && retain)
++		return 0;
+ 	if (!ret)
+ 		ret = shiba_match_bars(regs, dev);
+ 
+@@ -98,4 +100,10 @@ static int shiba_claim_layout(struct pci_dev *port, struct pci_dev *dev,
+ 	return shiba_aperture.child ? -EIO : ret;
+ }
+ 
++static int shiba_claim_layout(struct pci_dev *port, struct pci_dev *dev,
++			      struct shiba_phy_io *regs)
++{
++	return shiba_claim_window(port, dev, regs, false);
++}
++
+ #endif
+diff --git a/drivers/soc/samsung/shiba-wlan-host.h b/drivers/soc/samsung/shiba-wlan-host.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c59e2b099ae8a68832c75cec5dc498dd9399165
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -0,0 +1,606 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_HOST_H
++#define SHIBA_WLAN_HOST_H
++
++#include <linux/reboot.h>
++
++/*
++ * One fixed, soldered endpoint. Bring up the link only on request, after
++ * the encrypted root is available. This first host profile supports
++ * inspection with MEM enabled. There is no bus mastering or MSI yet.
++ */
++struct shiba_host {
++	struct shiba_wlan_link link;
++	struct mutex lock;
++	struct notifier_block reboot;
++	struct pci_bus *root;
++	struct pci_bus *child;
++	struct shiba_route layout;
++	unsigned int bars;
++	unsigned int staged;
++	bool reserved;
++	bool bridge;
++	bool atu;
++	bool selector;
++	bool online;
++	bool closing;
++};
++
++/* The setup and stop paths use the same bounded config transactions as
++ * the live scanner. Only switch to these ops after both decoders agree.
++ * pci_bus_set_ops() serializes the change against all config users.
++ */
++static bool shiba_host_connected(struct shiba_phy_io *r)
++{
++	return readl(r->elbi + SHIBA_APP_LTSSM_ENABLE) == 1 &&
++	       (readl(r->elbi + SHIBA_RDLH_LINKUP) & 0x3f) == SHIBA_TRAIN_L0 &&
++	       !(readl(r->elbi + SHIBA_PM_DSTATE) & 3) &&
++	       readl(r->bridge + PCI_PRIMARY_BUS) == SHIBA_CFG_BUSES &&
++	       readl(r->bridge + PCI_MEMORY_BASE) == SHIBA_BRIDGE_MEMORY &&
++	       readl(r->outbound + 4) == BIT(31) &&
++	       readl(r->outbound + 0x204) == BIT(31);
++}
++
++static int shiba_host_read(struct pci_bus *bus, unsigned int devfn, int pos,
++			   int size, u32 *val)
++{
++	struct shiba_host *h = bus->sysdata;
++	struct shiba_phy_io *r = &h->link.regs;
++	bool child = bus == h->child;
++	void __iomem *base = child ? r->cfg : r->bridge;
++	unsigned int off = pos & ~3;
++	u32 word;
++
++	*val = ~0U;
++	if ((!child && bus != h->root) || devfn)
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	if ((size != 1 && size != 2 && size != 4) || (pos & (size - 1)) ||
++	    off >= PCI_CFG_SPACE_SIZE)
++		return PCIBIOS_BAD_REGISTER_NUMBER;
++	/* The initial profile can expose only the standard header and
++	 * the already qualified capability registers.
++	 */
++	if (off >= PCI_STD_HEADER_SIZEOF &&
++	    !(child ? shiba_ep_word(off) : shiba_root_word(off)))
++		return PCIBIOS_BAD_REGISTER_NUMBER;
++	if (!shiba_host_connected(r))
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	word = readl(base + off);
++	if (!shiba_host_connected(r))
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	if (!child && off == PCI_CLASS_REVISION) {
++		if (word != 1)
++			return PCIBIOS_DEVICE_NOT_FOUND;
++		word |= PCI_CLASS_BRIDGE_PCI_NORMAL << 8;
++	}
++	*val = (word >> (8 * (pos & 3))) & (~0U >> (8 * (4 - size)));
++	return PCIBIOS_SUCCESSFUL;
++}
++
++static int shiba_host_write(struct pci_bus *bus, unsigned int devfn, int pos,
++			    int size, u32 val)
++{
++	return PCIBIOS_SET_FAILED;
++}
++
++static struct pci_ops shiba_host_ops = {
++	.read = shiba_host_read,
++	.write = shiba_host_write,
++	.remove_bus = shiba_scan_removed,
++};
++
++static const unsigned int shiba_window_index[] = { 2, 4, 5 };
++static const u32 shiba_window_value[] = { 0x60000000, 0x605fffff, 0x60000000 };
++
++/* Keep the template matching the hardware at each step. Mark attempted
++ * stores even if the immediate readback fails. No 32-bit command writes.
++ */
++static int shiba_host_map(struct shiba_host *h, struct pci_dev *dev)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	struct shiba_train_trace *t = &h->link.trace.train;
++	void __iomem *base = r->cfg + PCI_BASE_ADDRESS_0;
++	unsigned int i;
++	int ret;
++
++	h->layout = shiba_route_idle;
++	ret = shiba_assign_check(r, t, 0, NULL, NULL);
++	if (!ret)
++		ret = shiba_cfg_pair(r, t, t->selector);
++	if (ret || t->selector[0] != SHIBA_BAR0_RESET || t->selector[1] != SHIBA_SPROM_RESET)
++		return ret ?: -EBUSY;
++
++	h->selector = true;
++	r->bar0_page = SHIBA_CHIPCOMMON;
++	writel(SHIBA_CHIPCOMMON, r->cfg + SHIBA_BAR0_WIN);
++	ret = shiba_cfg_pair(r, t, t->selector);
++	if (ret || t->selector[0] != SHIBA_CHIPCOMMON || t->selector[1] != SHIBA_SPROM_RESET)
++		return ret ?: -EIO;
++
++	for (i = 0; i < ARRAY_SIZE(shiba_bar_targets); i++) {
++		u32 value = shiba_bar_targets[i];
++
++		if (pci_resource_start(dev, i * 2) != (value & PCI_BASE_ADDRESS_MEM_MASK))
++			return -EINVAL;
++		h->bars++;
++		writel(value, base + 8 * i);
++		ret = shiba_assign_check(r, t, h->bars, NULL, NULL);
++		if (ret)
++			return ret;
++	}
++
++	r->layout_test = true;
++	ret = shiba_atu_pair(r, &h->layout);
++	if (ret)
++		return ret;
++	h->bridge = true;
++	h->layout.mem[0] = SHIBA_BRIDGE_MEMORY;
++	writel(SHIBA_BRIDGE_MEMORY, r->bridge + PCI_MEMORY_BASE);
++	ret = shiba_atu_pair(r, &h->layout);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(shiba_window_index); i++) {
++		unsigned int index = shiba_window_index[i];
++		u32 value = shiba_window_value[i];
++
++		h->staged++;
++		h->layout.windows[0][index] = value;
++		writel(value, r->outbound + 0x200 + 4 * index);
++		ret = shiba_atu_check(r, &h->layout);
++		if (ret)
++			return ret;
++	}
++	h->atu = true;
++	ret = shiba_atu_enable(r, &h->layout);
++	if (ret)
++		return ret;
++	ret = shiba_assign_check(r, t, h->bars, NULL, &h->layout);
++	if (ret)
++		return ret;
++	r->decode_pending = true;
++	h->layout.endpoint_decode = true;
++	writew(PCI_COMMAND_MEMORY, r->cfg + PCI_COMMAND);
++	ret = shiba_assign_check(r, t, h->bars, NULL, &h->layout);
++	if (ret)
++		return ret;
++	r->bridge_decode = true;
++	writew(PCI_COMMAND_MEMORY, r->bridge + PCI_COMMAND);
++	return shiba_assign_check(r, t, h->bars, NULL, &h->layout);
++}
++
++static int shiba_host_identity(struct shiba_host *h)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	struct shiba_train_trace *t = &h->link.trace.train;
++	int ret;
++
++	ret = shiba_assign_check(r, t, h->bars, NULL, &h->layout);
++	if (ret)
++		return ret;
++	r->bar0 = ioremap(SHIBA_BAR0_BASE, sizeof(u32));
++	if (!r->bar0)
++		return -ENOMEM;
++	ret = shiba_bar0_read(r, t, &h->layout);
++	iounmap(r->bar0);
++	r->bar0 = NULL;
++	return ret ?: (r->chipid == 0x60034398 ? 0 : -ENODEV);
++}
++
++static int shiba_host_close(struct shiba_host *h)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	struct shiba_train_trace *t = &h->link.trace.train;
++	bool idle = false;
++	int ret;
++
++	if (!r->decode_pending)
++		return 0;
++	ret = shiba_decode_close_bridge(r, &h->layout, &idle);
++	if (ret)
++		return ret;
++	idle = false;
++	ret = shiba_assign_check(r, t, h->bars, &idle, &h->layout);
++	if (ret)
++		return ret;
++	if (!idle)
++		writew(0, r->cfg + PCI_COMMAND);
++	h->layout.endpoint_decode = false;
++	ret = shiba_assign_check(r, t, h->bars, NULL, &h->layout);
++	if (!ret)
++		r->decode_pending = false;
++	else
++		h->layout.endpoint_decode = true;
++	return ret;
++}
++
++static int shiba_host_unmap(struct shiba_host *h)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	struct shiba_train_trace *t = &h->link.trace.train;
++	int ret, err, first;
++
++	first = shiba_host_close(h);
++	ret = first;
++	if (ret)
++		ret = shiba_host_close(h);
++	if (h->atu) {
++		err = shiba_atu_disable(r, &h->layout);
++		if (err) {
++			first = first ?: err;
++			err = shiba_atu_disable(r, &h->layout);
++		}
++		if (err)
++			return err;
++		h->atu = false;
++	}
++	if (ret)
++		return ret;
++	while (h->staged) {
++		unsigned int i = h->staged - 1;
++		u32 index = shiba_window_index[i];
++
++		ret = shiba_atu_undo(r, r->outbound + 0x200 + index * 4,
++				     shiba_window_value[i], shiba_cfg_idle[index]);
++		if (ret)
++			return ret;
++		h->layout.windows[0][index] = shiba_cfg_idle[index];
++		h->staged--;
++	}
++	if (h->bridge) {
++		ret = shiba_atu_undo(r, r->bridge + PCI_MEMORY_BASE, SHIBA_BRIDGE_MEMORY, 0);
++		if (ret)
++			return ret;
++		h->layout.mem[0] = 0;
++		h->bridge = false;
++		ret = shiba_atu_pair(r, &h->layout);
++		if (ret)
++			return ret;
++	}
++	r->layout_test = false;
++	while (h->bars) {
++		unsigned int i = 2 * (h->bars - 1);
++		bool idle = false;
++
++		ret = shiba_assign_check(r, t, h->bars, &idle, NULL);
++		if (ret)
++			return ret;
++		if (!idle)
++			writel(t->header[4 + i], r->cfg + PCI_BASE_ADDRESS_0 + 4 * i);
++		ret = shiba_assign_check(r, t, h->bars - 1, NULL, NULL);
++		if (ret)
++			return ret;
++		h->bars--;
++	}
++	if (h->selector) {
++		ret = shiba_cfg_pair(r, t, t->selector);
++		if (ret || t->selector[1] != SHIBA_SPROM_RESET)
++			return ret ?: -EIO;
++		if (t->selector[0] != SHIBA_CHIPCOMMON)
++			return -EBUSY;
++		writel(SHIBA_BAR0_RESET, r->cfg + SHIBA_BAR0_WIN);
++		ret = shiba_cfg_pair(r, t, t->selector);
++		if (ret || t->selector[0] != SHIBA_BAR0_RESET ||
++		    t->selector[1] != SHIBA_SPROM_RESET)
++			return ret ?: -EIO;
++		h->selector = false;
++	}
++	return first;
++}
++
++/* Check the original tree on each external read. A userspace remove of
++ * the function alone can leave the child bus present without its BARs.
++ */
++static int shiba_host_check(struct shiba_host *h)
++{
++	struct pci_dev *dev;
++	struct resource *window;
++	unsigned int i;
++	int ret = -ENODEV;
++
++	if (shiba_ep.removed || shiba_root.removed)
++		return -ENODEV;
++	dev = pci_get_slot(h->child, 0);
++	if (!dev)
++		return -ENODEV;
++	if (!dev->non_mappable_bars || dev->driver || !h->child->self ||
++	    h->child->self->driver)
++		goto out;
++	window = pci_resource_n(h->child->self, PCI_BRIDGE_MEM_WINDOW);
++	if (window->parent != &shiba_aperture || window->start != 0x60000000 ||
++	    window->end != 0x605fffff)
++		goto out;
++	for (i = 0; i < ARRAY_SIZE(shiba_bar_targets); i++) {
++		struct resource *r = pci_resource_n(dev, 2 * i);
++
++		if (r->parent != window || r->child ||
++		    r->start != (shiba_bar_targets[i] & PCI_BASE_ADDRESS_MEM_MASK))
++			goto out;
++	}
++	ret = shiba_host_identity(h);
++out:
++	pci_dev_put(dev);
++	return ret;
++}
++
++/* Called with the rescan lock held. The bus references survive
++ * independent sysfs removal. Never dereference a removed pci_dev.
++ */
++static int shiba_host_remove_bus(struct shiba_host *h)
++{
++	struct pci_host_bridge *bridge = to_pci_host_bridge(h->root->bridge);
++	int ret;
++
++	/* Quiesce any device users before closing either decoder. The
++	 * published configuration ops refuse all writes, including the
++	 * redundant PME acknowledgment from pci_stop_dev().
++	 */
++	shiba_root.stopping = true;
++	if (h->online) {
++		pci_stop_root_bus(h->root);
++		pci_bus_set_ops(h->root, &shiba_root_ops);
++		pci_bus_set_ops(h->child, &shiba_root_ops);
++		put_device(&h->child->dev);
++	}
++	ret = shiba_host_unmap(h);
++	if (!h->online)
++		pci_stop_root_bus(h->root);
++	h->online = false;
++	if (shiba_config.depth && shiba_config_restore(shiba_config.changes[0].child))
++		ret = -EIO;
++	if (!ret && (shiba_root.failed || !shiba_config_verify(false, false) ||
++		     !shiba_config_verify(true, false)))
++		ret = -EIO;
++	WRITE_ONCE(shiba_root.owner, NULL);
++	shiba_live_io = NULL;
++	pci_remove_root_bus(h->root);
++	pci_free_host_bridge(bridge);
++	h->child = NULL;
++	h->root = NULL;
++	shiba_ep.bus = NULL;
++	shiba_root.bus = NULL;
++	return ret;
++}
++
++/* Enumerate only 00:00.0 and 01:00.0. The fixed child bus
++ * numbering and route must be in place before creating the child.
++ */
++static int shiba_host_enumerate(struct device *parent, struct shiba_host *h)
++{
++	struct shiba_phy_io *r = &h->link.regs;
++	struct pci_dev *port, *ep;
++	LIST_HEAD(resources);
++	int ret, domain;
++
++	ret = shiba_scan_capture(r);
++	if (ret)
++		return ret;
++	ret = request_resource(&iomem_resource, &shiba_aperture);
++	if (ret)
++		return ret;
++	h->reserved = true;
++	pci_add_resource(&resources, &shiba_aperture);
++	if (list_empty(&resources))
++		return -ENOMEM;
++
++	h->root = pci_create_root_bus(parent, 0, &shiba_root_ops, h, &resources);
++	if (!h->root) {
++		pci_free_resource_list(&resources);
++		return -ENODEV;
++	}
++	domain = pci_domain_nr(h->root);
++	to_pci_host_bridge(h->root->bridge)->native_ltr = 0;
++	h->root->bus_flags |= PCI_BUS_FLAGS_NO_EXTCFG | PCI_BUS_FLAGS_NO_MSI;
++	r->owned_chipid_test = true;
++	shiba_root.bus = h->root;
++	shiba_live_io = r;
++	shiba_config.active = true;
++	memcpy(shiba_root.baseline, shiba_root.words, sizeof(shiba_root.words));
++	shiba_root.baseline[2] = 1;
++	memcpy(shiba_ep.baseline, shiba_ep.words, sizeof(shiba_ep.words));
++	WRITE_ONCE(shiba_root.owner, current);
++	if (!pci_bus_insert_busn_res(h->root, 0, 1))
++		return -EBUSY;
++
++	port = pci_scan_single_device(h->root, 0);
++	if (shiba_config_restore(false) || !port || shiba_root.failed ||
++	    shiba_config.stores[0] != 14 || shiba_config.undos != 2 ||
++	    !shiba_config_verify(false, false) || shiba_root.writes != 15 ||
++	    !device_is_registered(&port->dev) || port->vendor != 0x144d || port->device != 0xa5a5 ||
++	    port->driver ||
++	    port->class != PCI_CLASS_BRIDGE_PCI_NORMAL || port->subordinate)
++		return -EIO;
++	ret = shiba_scan_child(h->root, port, domain, false);
++	if (ret)
++		return ret;
++	h->child = shiba_ep.bus;
++	if (!pci_bus_insert_busn_res(h->child, 1, 1))
++		return -EBUSY;
++	ep = pci_get_slot(h->child, 0);
++	if (!ep)
++		return -ENODEV;
++	ret = shiba_claim_window(port, ep, r, true);
++	if (!ret)
++		ret = shiba_host_map(h, ep);
++	if (!ret)
++		ret = shiba_host_identity(h);
++	pci_dev_put(ep);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(shiba_root.owner, NULL);
++	get_device(&h->child->dev);
++	pci_bus_set_ops(h->root, &shiba_host_ops);
++	pci_bus_set_ops(h->child, &shiba_host_ops);
++	h->online = true;
++	pci_bus_add_devices(h->root);
++	return shiba_host_check(h);
++}
++
++static int shiba_host_stop(struct shiba_host *h)
++{
++	int ret = 0, err;
++
++	if (h->root) {
++		pci_lock_rescan_remove();
++		ret = shiba_host_remove_bus(h);
++		pci_unlock_rescan_remove();
++	}
++	err = shiba_wlan_link_stop(&h->link);
++	if (err)
++		return err;
++	/* Do not free the aperture before the port is fully powered down. */
++	if (h->reserved) {
++		if (shiba_aperture.child || release_resource(&shiba_aperture))
++			return -EBUSY;
++		h->reserved = false;
++	}
++	return ret;
++}
++
++static int shiba_host_start(struct device *dev, struct shiba_host *h)
++{
++	static atomic_t started = ATOMIC_INIT(0);
++	int ret, err;
++
++	if (h->closing)
++		return -ESHUTDOWN;
++	if (!IS_ENABLED(CONFIG_PCIEASPM) || pcie_aspm_support_enabled())
++		return -EOPNOTSUPP;
++	if (atomic_xchg(&started, 1))
++		return -EALREADY;
++	ret = shiba_wlan_link_start(to_platform_device(dev), &h->link);
++	if (ret)
++		return ret;
++	pci_lock_rescan_remove();
++	ret = shiba_host_enumerate(dev, h);
++	if (ret && h->root) {
++		err = shiba_host_remove_bus(h);
++		if (err)
++			dev_err(dev, "PCI cleanup failed (%d)\n", err);
++	}
++	pci_unlock_rescan_remove();
++	if (ret) {
++		err = shiba_host_stop(h);
++		if (err)
++			dev_err(dev, "link cleanup failed (%d)\n", err);
++	} else {
++		dev_info(dev, "BCM4398 online, PCI memory enabled, bus mastering disabled\n");
++	}
++	return ret;
++}
++
++/* Serialize external controls with shutdown without taking the device
++ * lock in a sysfs callback. A stop always leaves the one-shot consumed.
++ */
++static ssize_t link_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t len)
++{
++	struct shiba_host *h = dev_get_drvdata(dev);
++	int ret;
++
++	guard(mutex)(&h->lock);
++	if (sysfs_streq(buf, "start"))
++		ret = shiba_host_start(dev, h);
++	else if (sysfs_streq(buf, "stop") && h->online)
++		ret = shiba_host_stop(h);
++	else
++		return -EINVAL;
++	if (ret) {
++		dev_err(dev, "link transition failed (%d)\n", ret);
++		return ret;
++	}
++	return len;
++}
++static DEVICE_ATTR_WO(link);
++
++static ssize_t chip_id_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct shiba_host *h = dev_get_drvdata(dev);
++	int ret;
++
++	guard(mutex)(&h->lock);
++	if (!h->online)
++		return -ENODEV;
++	pci_lock_rescan_remove();
++	ret = shiba_host_check(h);
++	pci_unlock_rescan_remove();
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%08x\n", h->link.regs.chipid);
++}
++static DEVICE_ATTR_ADMIN_RO(chip_id);
++
++static struct attribute *shiba_host_attrs[] = {
++	&dev_attr_link.attr,
++	&dev_attr_chip_id.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(shiba_host);
++
++static void shiba_host_shutdown(struct platform_device *pdev)
++{
++	struct shiba_host *h = platform_get_drvdata(pdev);
++	int ret;
++
++	guard(mutex)(&h->lock);
++	h->closing = true;
++	if (h->online) {
++		ret = shiba_host_stop(h);
++		if (ret)
++			dev_err(&pdev->dev, "channel 1 shutdown failed (%d)\n", ret);
++	}
++}
++
++/* The UFS supplier can shut down before an older platform device,
++ * despite an active runtime PM reference. Quiesce before device_shutdown()
++ * and after ordinary priority-zero PCI client reboot callbacks.
++ */
++static int shiba_host_reboot(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct shiba_host *h = container_of(nb, struct shiba_host, reboot);
++
++	guard(mutex)(&h->lock);
++	h->closing = true;
++	if (h->online && shiba_host_stop(h))
++		pr_err("PCI host cleanup failed before reboot\n");
++	return NOTIFY_DONE;
++}
++
++static int shiba_host_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct shiba_host *h;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") ||
++	    !dev->of_node || !shiba_wlan_port(dev->of_node) || !shiba_wlan_resources(pdev) ||
++	    of_property_count_strings(dev->of_node, "pinctrl-names") != 1 ||
++	    of_property_match_string(dev->of_node, "pinctrl-names", "active") != 0)
++		return -ENODEV;
++	h = devm_kzalloc(dev, sizeof(*h), GFP_KERNEL);
++	if (!h)
++		return -ENOMEM;
++	mutex_init(&h->lock);
++	platform_set_drvdata(pdev, h);
++	h->reboot.notifier_call = shiba_host_reboot;
++	h->reboot.priority = -1;
++	return devm_register_reboot_notifier(dev, &h->reboot);
++}
++
++static struct platform_driver shiba_host_driver = {
++	.probe = shiba_host_probe,
++	.remove = shiba_host_shutdown,
++	.shutdown = shiba_host_shutdown,
++	.driver = {
++		.name = "shiba-wlan-host",
++		.suppress_bind_attrs = true,
++		.dev_groups = shiba_host_groups,
++	},
++};
++
++/* Both inherited PCIe controllers advertise the same compatible.
++ * Bind only by explicit driver_override on channel 1 after boot. An
++ * OF match would apply pin and PM defaults before probe on channel 0.
++ */
++builtin_platform_driver(shiba_host_driver);
++
++#endif
+diff --git a/drivers/soc/samsung/shiba-wlan-link.h b/drivers/soc/samsung/shiba-wlan-link.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a1482db1f27011a8b5702a9f23a39025d8adad0
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-link.h
+@@ -0,0 +1,355 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_LINK_H
++#define SHIBA_WLAN_LINK_H
++
++/*
++ * Channel 1 has a single cold start. Bit 10 can remain set even after
++ * a successful stop. The platform driver owns this object and serializes
++ * both calls, outside the PCI rescan and configuration locks.
++ */
++struct shiba_wlan_link {
++	struct shiba_phy_io regs;
++	struct shiba_phy_pll_trace trace;
++	struct device *port;
++	struct device *ufs;
++	u32 gates[4];
++	int stop_error;
++	bool attempted;
++	bool radio;
++	bool settled;
++	bool mux;
++	bool mapped;
++	bool bypass;
++	bool exit;
++	bool eq;
++	bool release;
++	bool routed;
++};
++
++/* The inherited HSI2 clocks also serve the boot disk. Pin only an
++ * already-active supplier and drop its device lock before touching GPIOs.
++ */
++static int shiba_link_get_ufs(struct shiba_wlan_link *link)
++{
++	struct device *ufs __free(put_device) =
++		shiba_wlan_device("/shiba-ufs-handoff/ufs@13200000", "google,zumapro-ufs");
++	int ret = -EBUSY;
++
++	if (!ufs)
++		return -ENODEV;
++	if (!device_trylock(ufs))
++		return -EBUSY;
++	if (ufs->driver && !strcmp(ufs->driver->name, "exynos-ufshc"))
++		ret = pm_runtime_get_if_active(ufs);
++	device_unlock(ufs);
++	if (ret <= 0)
++		return ret ?: -EAGAIN;
++	link->ufs = no_free_ptr(ufs);
++	return 0;
++}
++
++/* Keep the mappings together so they can be released before the final
++ * idle clock and ELBI check, which briefly reserves ELBI itself.
++ */
++static int shiba_link_map(struct platform_device *pdev, struct shiba_phy_io *regs)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "soc");
++	if (!res || res->start != 0x13130000 || resource_size(res) != 0x5000)
++		return -ENODEV;
++	regs->soc = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(regs->soc))
++		return PTR_ERR(regs->soc);
++	regs->soc += 0x4000;
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "udbg");
++	if (!res || res->start != 0x13150000 || resource_size(res) != 0xd000)
++		return -ENODEV;
++	regs->udbg = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(regs->udbg))
++		return PTR_ERR(regs->udbg);
++	regs->udbg += 0xc700;
++	regs->phy = devm_platform_ioremap_resource_byname(pdev, "phy");
++	if (IS_ERR(regs->phy))
++		return PTR_ERR(regs->phy);
++	regs->elbi = devm_platform_ioremap_resource_byname(pdev, "elbi");
++	if (IS_ERR(regs->elbi))
++		return PTR_ERR(regs->elbi);
++	regs->pcs = devm_platform_ioremap_resource_byname(pdev, "pcs");
++	if (IS_ERR(regs->pcs))
++		return PTR_ERR(regs->pcs);
++	regs->bridge = devm_platform_ioremap_resource_byname(pdev, "dbi");
++	if (IS_ERR(regs->bridge))
++		return PTR_ERR(regs->bridge);
++	regs->dbi_cap = regs->bridge + PCI_CAPABILITY_LIST;
++	regs->dbi_eq = regs->bridge + SHIBA_GEN3_RELATED_OFF;
++	regs->outbound = regs->bridge + SHIBA_ATU_OUTBOUND;
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "config");
++	regs->cfg = devm_pci_remap_cfg_resource(&pdev->dev, res);
++	return PTR_ERR_OR_ZERO(regs->cfg);
++}
++
++static int shiba_link_power(struct shiba_wlan_link *link)
++{
++	struct shiba_phy_io *regs = &link->regs;
++	struct device *port = link->port;
++	struct device_node *np = port->of_node;
++	struct shiba_wlan_clocks clocks;
++	struct shiba_wlan_elbi elbi;
++	u32 val;
++	int ret;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") ||
++	    !shiba_cell(np, "perst-delay-us", 15000) ||
++	    !shiba_cell(np, "ep-device-type", 1) ||
++	    of_property_present(np, "customized-de-emphasis") ||
++	    of_property_present(np, "de-emphasis-value") ||
++	    !shiba_wlan_gpio_layout(np))
++		return -ENODEV;
++	ret = shiba_wlan_check(to_platform_device(port), &val);
++	if (ret)
++		return ret;
++	if (val != SHIBA_PHY_ISOLATED)
++		return -EBUSY;
++	regs->map = exynos_get_pmu_regmap_by_phandle(np, "samsung,syscon-phandle");
++	if (IS_ERR(regs->map))
++		return PTR_ERR(regs->map);
++	ret = shiba_power_idle(port);
++	if (ret)
++		return ret;
++	regs->enable = gpiod_get(port, "pcie,wlan", GPIOD_ASIS);
++	if (IS_ERR(regs->enable))
++		return PTR_ERR(regs->enable);
++	regs->perst = gpiod_get(port, NULL, GPIOD_ASIS);
++	if (IS_ERR(regs->perst))
++		return PTR_ERR(regs->perst);
++	ret = shiba_wlan_low(regs->enable, GPIO_LINE_DIRECTION_IN);
++	if (!ret)
++		ret = shiba_wlan_low(regs->perst, GPIO_LINE_DIRECTION_IN);
++	if (ret)
++		return ret;
++	regs->clkreq = shiba_clkreq_claim(port, regs->perst, regs->enable);
++	if (IS_ERR(regs->clkreq))
++		return PTR_ERR(regs->clkreq);
++	ret = shiba_clkreq_input(regs->clkreq, 1);
++	if (ret)
++		return ret;
++	link->radio = true;
++	ret = shiba_radio_start(regs->map, regs->perst, regs->enable, &link->settled);
++	if (!ret)
++		ret = shiba_clkreq_start(regs->map, regs->perst, regs->enable,
++					 regs->clkreq, &link->mux);
++	if (!ret)
++		ret = shiba_wlan_clock_pair(port, &clocks, &elbi, true);
++	if (ret)
++		return ret;
++	if (elbi.exit_mode)
++		return -EBUSY;
++	if (!devres_open_group(port, regs, GFP_KERNEL))
++		return -ENOMEM;
++	link->mapped = true;
++	ret = shiba_link_map(to_platform_device(port), regs);
++	devres_close_group(port, regs);
++	return ret;
++}
++
++/* Two matching cold samples before the shared PLL and PMA sequence. */
++static int shiba_link_calibrate(struct shiba_wlan_link *link)
++{
++	struct shiba_phy_pll_trace *t = &link->trace;
++	struct shiba_phy_io *regs = &link->regs;
++	struct shiba_pll_sample first, running;
++	u32 active, cap, eq, levels[3];
++	int ret, i;
++
++	ret = shiba_power_check(regs->map, regs->perst, regs->enable, true, false, NULL);
++	if (!ret)
++		ret = shiba_phy_pins(regs);
++	if (ret)
++		return ret;
++	link->bypass = true;
++	ret = regmap_update_bits(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1,
++				 ZUMA_PCIE_PHY_BYPASS, ZUMA_PCIE_PHY_BYPASS);
++	if (ret)
++		return ret;
++	for (i = 0; i < 2; i++) {
++		struct shiba_pll_sample sample;
++
++		udelay(10);
++		ret = regmap_read(regs->map, ZUMA_PHY_CTRL_PCIE_GEN3A_1, &active);
++		if (ret || active != SHIBA_PHY_ACTIVE)
++			return ret ?: -EIO;
++		ret = shiba_pll_read(regs->soc, regs->udbg, &sample);
++		if (ret)
++			return ret;
++		if (!shiba_pll_idle(&sample) || (i && memcmp(&first, &sample, sizeof(first))))
++			return -EBUSY;
++		first = sample;
++		ret = shiba_dbi_cap_read(regs, &cap);
++		if (!ret)
++			ret = shiba_dbi_eq_read(regs, cap, &eq);
++		if (ret)
++			return ret;
++		if ((i && t->dbi_cap != cap) || eq != SHIBA_GEN3_IDLE)
++			return -EAGAIN;
++		t->dbi_cap = cap;
++	}
++	ret = shiba_phy_active(regs);
++	if (!ret)
++		ret = shiba_pll_read(regs->soc, regs->udbg, &running);
++	if (ret || !shiba_pll_idle(&running))
++		return ret ?: -EAGAIN;
++	t->input = link->gates;
++	t->keep_calibrated = true;
++	ret = shiba_pll_cycle(regs, &first, &running, t, levels, SHIBA_WLAN_SEQUENCE);
++	if (ret)
++		return ret;
++	return t->calibrated && t->gate_pending ? 0 : -EIO;
++}
++
++static int shiba_link_train(struct shiba_wlan_link *link)
++{
++	struct shiba_phy_pll_trace *t = &link->trace;
++	struct shiba_phy_io *regs = &link->regs;
++	int ret;
++
++	regs->release_test = true;
++	regs->mode_test = true;
++	regs->linkdown_test = true;
++	regs->pending_test = true;
++	regs->qch_test = true;
++	regs->mnak_test = true;
++	regs->state_test = true;
++	regs->train_test = true;
++	regs->route_test = true;
++	regs->header_test = true;
++	regs->inventory_test = true;
++	regs->caps_test = true;
++	regs->pcie_ctl_test = true;
++
++	ret = shiba_l1_start(regs, t, &link->exit);
++	if (!ret)
++		ret = shiba_eq_cycle_start(regs, t, true, &link->eq);
++	if (!ret && t->eq_changed != SHIBA_GEN3_TARGET)
++		ret = -EIO;
++	if (!ret)
++		ret = shiba_release_cycle_start(regs, t, &link->release);
++	if (!ret && (regs->state_error || !t->train.started || t->train.last != SHIBA_TRAIN_L0))
++		ret = -EIO;
++	if (!ret)
++		ret = shiba_cfg_access(regs, &t->train, true);
++	link->routed = !ret;
++	return ret;
++}
++
++/* A lost guard forbids further PHY programming. PERST, isolation and
++ * radio cleanup still run. Do not clear the retained PMU bit.
++ */
++static int shiba_link_quiesce(struct shiba_wlan_link *link)
++{
++	struct shiba_phy_pll_trace *t = &link->trace;
++	struct shiba_phy_io *regs = &link->regs;
++	int ret = 0, err;
++
++	if (link->routed) {
++		if (regs->decode_pending || regs->bridge_decode)
++			ret = -EBUSY;
++		else
++			ret = shiba_cfg_check(regs, true, true);
++		if (!ret)
++			ret = shiba_cfg_restore(regs, shiba_cfg_order, ARRAY_SIZE(shiba_cfg_order));
++		if (ret)
++			regs->uncertain = true;
++		link->routed = false;
++	}
++	if (link->release)
++		ret = shiba_release_stop(regs, t, ret);
++	if (regs->uncertain)
++		return ret ?: -EIO;
++	if (link->eq) {
++		err = shiba_eq_restore(regs, t);
++		ret = ret ?: err;
++	}
++	if (link->exit)
++		ret = shiba_l1_stop(regs, true, ret);
++	err = shiba_hold_release(regs);
++	if (!err)
++		err = shiba_hold_check(regs, false, SHIBA_L2_BASE, 0, &t->reverted);
++	ret = ret ?: err;
++	err = shiba_pma_shutdown(regs, t, true);
++	if (err != -EHOSTDOWN || !t->down_clocks_restored)
++		return ret ?: err ?: -EIO;
++	t->gate_pending = false;
++	return ret;
++}
++
++/* The PCI owner must close memory decoding and release its windows first. */
++static int shiba_wlan_link_stop(struct shiba_wlan_link *link)
++{
++	struct shiba_phy_io *regs = &link->regs;
++	struct device *port = link->port;
++	int ret = 0, err;
++
++	if (!port)
++		return link->stop_error;
++	if (link->trace.calibrated)
++		ret = shiba_link_quiesce(link);
++	if (link->bypass) {
++		err = shiba_phy_restore(regs->map, SHIBA_PHY_ISOLATED | regs->retained);
++		ret = ret ?: err;
++	}
++	if (link->mapped)
++		devres_release_group(port, regs);
++	if (link->mux) {
++		if (!ret)
++			ret = shiba_power_check(regs->map, regs->perst, regs->enable, true,
++						regs->retained, NULL);
++		if (!ret)
++			ret = shiba_clkreq_check(regs->clkreq, true);
++		if (!ret)
++			ret = shiba_power_idle(port);
++		ret = shiba_clkreq_stop(regs->clkreq, ret);
++	}
++	if (link->radio)
++		ret = shiba_radio_stop(port, regs->map, regs->perst, regs->enable,
++				       regs->clkreq, link->settled, regs->retained, NULL, ret);
++	if (!IS_ERR_OR_NULL(regs->clkreq))
++		gpiochip_free_own_desc(regs->clkreq);
++	if (!IS_ERR_OR_NULL(regs->perst))
++		gpiod_put(regs->perst);
++	if (!IS_ERR_OR_NULL(regs->enable))
++		gpiod_put(regs->enable);
++	pm_runtime_put_noidle(link->ufs);
++	put_device(link->ufs);
++	link->ufs = NULL;
++	link->port = NULL;
++	link->stop_error = ret;
++	return ret;
++}
++
++static int shiba_wlan_link_start(struct platform_device *pdev, struct shiba_wlan_link *link)
++{
++	int ret, err;
++
++	if (link->attempted)
++		return -EALREADY;
++	link->attempted = true;
++	ret = shiba_link_get_ufs(link);
++	if (ret)
++		return ret;
++	link->port = &pdev->dev;
++	link->regs.retain_test = true;
++	ret = shiba_link_power(link);
++	if (!ret)
++		ret = shiba_link_calibrate(link);
++	if (!ret)
++		ret = shiba_link_train(link);
++	if (!ret)
++		return 0;
++	err = shiba_wlan_link_stop(link);
++	if (err)
++		dev_err(&pdev->dev, "link failure %d, rollback failed %d\n", ret, err);
++	return ret;
++}
++
++#endif /* SHIBA_WLAN_LINK_H */
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index ccd8942fc5a9b6927b81a2747640334f239b1a1a..01a6a9a002d817961e19190b8204e849b61483d0 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -89,7 +89,9 @@ static bool shiba_wlan_resources(struct platform_device *pdev)
+ 	       mem.size == 0xff0000;
+ }
+ 
+-/* Caller holds the port device lock. */
++/* Diagnostic callers hold the port lock and reject bound devices.
++ * A bound host may recheck its own resources before powering the PHY.
++ */
+ static int shiba_wlan_check(struct platform_device *pdev, unsigned int *val)
+ {
+ 	struct device_node *np = pdev->dev.of_node;
+@@ -98,8 +100,6 @@ static int shiba_wlan_check(struct platform_device *pdev, unsigned int *val)
+ 	struct resource res;
+ 	struct regmap *map;
+ 
+-	if (pdev->dev.driver)
+-		return -EBUSY;
+ 	if (!shiba_wlan_port(np) || !shiba_wlan_resources(pdev))
+ 		return -EINVAL;
+ 	if (!pmu || !of_device_is_compatible(pmu, "google,zuma-pmu") ||
+@@ -120,6 +120,8 @@ static int __init shiba_wlan_snapshot(struct platform_device *pdev)
+ 	int ret;
+ 
+ 	guard(device)(&pdev->dev);
++	if (pdev->dev.driver)
++		return -EBUSY;
+ 	ret = shiba_wlan_check(pdev, &val);
+ 	if (ret)
+ 		return ret;
+@@ -230,7 +232,7 @@ static const struct file_operations shiba_wlan_windows_fops;
+ #endif
+ #endif
+ 
+-static int __init shiba_wlan_init(void)
++static int __init __maybe_unused shiba_wlan_init(void)
+ {
+ 	struct device_node *np __free(device_node) = of_find_node_by_path("/pcie@13120000");
+ 	struct platform_device *pdev;
+@@ -443,7 +445,9 @@ static int __init shiba_wlan_init(void)
+ 	}
+ 	return ret;
+ }
++#ifndef CONFIG_SHIBA_WLAN_HOST
+ late_initcall(shiba_wlan_init);
++#endif
+ 
+ /*
+  * Zuma cmucal-sfr.c (soc/gs 057ab18a9cc0). HSI2 also serves UFS.
+@@ -1125,6 +1129,8 @@ struct shiba_phy_pll_trace {
+ 	u32 cdr;
+ 	u32 offset_done;
+ 	bool oscillator;
++	bool keep_calibrated;
++	bool calibrated;
+ 	bool gate_pending;
+ 	bool down_clocks_restored;
+ 	bool poll_timeout;
+@@ -1744,14 +1750,12 @@ static int shiba_phy_retain(struct shiba_phy_io *regs)
+ }
+ #endif
+ 
+-/* Unwind Gen3, then L1 exit, before the caller releases L2 gating. */
+-static int shiba_hold_sequence(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
++static int shiba_l1_start(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t,
++			  bool *pending)
+ {
+-	struct shiba_pma_settings s;
+-	bool pending = false;
+-	int ret, restore;
++	int ret;
+ 
+-	ret = shiba_hold_apply(regs, false, &pending, &s);
++	ret = shiba_hold_apply(regs, false, pending, &t->held);
+ #ifdef CONFIG_SHIBA_WLAN_RETAIN_TEST
+ 	if (!ret && regs->retain_test) {
+ 		ret = shiba_retain_gating(regs, &t->gating[0]);
+@@ -1765,8 +1769,14 @@ static int shiba_hold_sequence(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ #endif
+ 	if (!ret)
+ 		ret = shiba_cal_eq_pair(regs, false, t->dbi_cap, &t->eq_closed);
+-	if (!ret)
+-		ret = shiba_eq_cycle(regs, t, true);
++	return ret;
++}
++
++static int shiba_l1_stop(struct shiba_phy_io *regs, bool pending, int ret)
++{
++	struct shiba_pma_settings s;
++	int restore;
++
+ 	if (regs->uncertain)
+ 		return ret;
+ 	if (!ret)
+@@ -1781,6 +1791,17 @@ static int shiba_hold_sequence(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 	return restore ?: ret;
+ }
+ 
++/* Unwind Gen3, then L1 exit, before the caller releases L2 gating. */
++static int shiba_hold_sequence(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
++{
++	bool pending = false;
++	int ret = shiba_l1_start(regs, t, &pending);
++
++	if (!ret)
++		ret = shiba_eq_cycle(regs, t, true);
++	return shiba_l1_stop(regs, pending, ret);
++}
++
+ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 			    const struct shiba_pll_sample *running,
+ 			    struct shiba_phy_pll_trace *trace, enum shiba_wlan_action action)
+@@ -1880,6 +1901,14 @@ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 		sample = shiba_timing_cycle(regs, trace);
+ 	if (pma && !ret && !sample && regs->gating_test)
+ 		sample = shiba_gating_pair(regs, &trace->gating[3]);
++	/* The platform host takes over after calibration and input closure.
++	 * It owns L2 gating and the running PLL until shutdown.
++	 */
++	if (trace->keep_calibrated && !ret && !sample && pma && l2_pending &&
++	    action == SHIBA_WLAN_SEQUENCE) {
++		trace->calibrated = true;
++		return 0;
++	}
+ 	if (l2_pending) {
+ 		int restore;
+ 
+@@ -3280,6 +3309,8 @@ static int shiba_cfg_check(struct shiba_phy_io *regs, bool live, bool enabled)
+ 	return shiba_cfg_check_link(regs, live, enabled, false);
+ }
+ 
++static const u32 shiba_cfg_order[] = { 2, 4, 5, 0, 1 };
++
+ /* Roll back even the last attempted write. Disable the window first.
+  * If that cannot be confirmed, do not retarget a live viewport.
+  */
+@@ -5807,9 +5838,9 @@ static int shiba_live_scan(struct shiba_phy_io *regs)
+ 	return ret ?: check;
+ }
+ 
+-static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace *t)
++static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace *t,
++			    bool keep_route)
+ {
+-	static const u32 order[] = { 2, 4, 5, 0, 1 };
+ 	unsigned int count = 0;
+ 	int ret, restore;
+ 
+@@ -5825,8 +5856,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = -EIO;
+ 		goto out;
+ 	}
+-	while (count < ARRAY_SIZE(order)) {
+-		u32 i = order[count];
++	while (count < ARRAY_SIZE(shiba_cfg_order)) {
++		u32 i = shiba_cfg_order[count];
+ 		void __iomem *addr = regs->outbound + i * sizeof(u32);
+ 
+ 		if (i == 1)
+@@ -5855,6 +5886,13 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_cfg_l1ss(regs, t);
+ 	if (!ret && regs->pcie_ctl_test)
+ 		ret = shiba_cfg_pcie_ctl(regs, t);
++	if (keep_route) {
++		if (!ret)
++			ret = shiba_cfg_check(regs, true, true);
++		if (!ret)
++			return 0;
++		goto out;
++	}
+ 	if (!ret && regs->rcb_test)
+ 		ret = shiba_cfg_rcb(regs, t);
+ 	if (!ret && regs->ep_intx_test)
+@@ -5905,7 +5943,7 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 	if (!ret && regs->assign_test && !regs->chipid_test)
+ 		ret = shiba_cfg_assign(regs, t);
+ out:
+-	restore = shiba_cfg_restore(regs, order, count);
++	restore = shiba_cfg_restore(regs, shiba_cfg_order, count);
+ 	if (restore)
+ 		regs->uncertain = true;
+ 	if (regs->erom2_rejected && !restore) {
+@@ -5964,10 +6002,7 @@ static int shiba_train_once(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		return 0;
+ 	if (t->last != SHIBA_TRAIN_L0)
+ 		return -ETIMEDOUT;
+-	ret = shiba_route_sample(regs, &t->route);
+-	if (!ret && regs->cfg)
+-		ret = shiba_cfg_access(regs, t);
+-	return ret;
++	return shiba_route_sample(regs, &t->route);
+ }
+ 
+ /* PERST was driven low even if the enable readback or a poll failed. */
+@@ -6335,9 +6370,10 @@ static int shiba_mnak_select(struct shiba_phy_io *regs, struct shiba_phy_pll_tra
+ 	return shiba_qch_selected(t->link_mnak, 1) ? 0 : -EIO;
+ }
+ 
+-static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
++static int shiba_release_cycle_start(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t,
++				     bool *pending)
+ {
+-	int i, ret, low;
++	int ret;
+ 
+ 	if (!regs->clkreq || !regs->retain_test || regs->retained != BIT(10))
+ 		return -EINVAL;
+@@ -6357,6 +6393,7 @@ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 	}
+ 
+ 	/* An error from the high request does not prove the pin stayed low. */
++	*pending = true;
+ 	ret = gpiod_set_raw_value_cansleep(regs->perst, 1);
+ 	if (!ret)
+ 		ret = shiba_release_check(regs, true);
+@@ -6395,6 +6432,13 @@ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 			}
+ 		}
+ 	}
++	return ret;
++}
++
++static int shiba_release_stop(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t, int ret)
++{
++	int i, low;
++
+ 	for (i = 0; i < 2; i++) {
+ 		low = gpiod_set_raw_value_cansleep(regs->perst, 0);
+ 		if (!low)
+@@ -6441,13 +6485,23 @@ static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_t
+ 	}
+ 	return ret ?: low ?: regs->state_error;
+ }
++
++static int shiba_release_cycle(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
++{
++	bool pending = false;
++	int ret = shiba_release_cycle_start(regs, t, &pending);
++
++	if (!ret && t->train.started && regs->cfg)
++		ret = shiba_cfg_access(regs, &t->train, false);
++	return pending ? shiba_release_stop(regs, t, ret) : ret;
++}
+ #endif
+ 
+ /* One stock Gen3 request with the endpoint initially held in reset. */
+-static int shiba_eq_cycle(struct shiba_phy_io *regs,
+-			  struct shiba_phy_pll_trace *t, bool held)
++static int shiba_eq_cycle_start(struct shiba_phy_io *regs,
++				struct shiba_phy_pll_trace *t, bool held, bool *pending)
+ {
+-	int ret, restore;
++	int ret;
+ 
+ 	if (!shiba_pma_baseline(&t->before_reset) || !shiba_pma_baseline(&t->before_cal) ||
+ 	    !shiba_pma_baseline(&t->after_cal) || t->eq_open != SHIBA_GEN3_IDLE ||
+@@ -6457,12 +6511,25 @@ static int shiba_eq_cycle(struct shiba_phy_io *regs,
+ 	if (ret)
+ 		return ret;
+ 
++	*pending = true;
+ 	t->eq_changed = ~0U;
+ 	t->eq_restored = ~0U;
+ 	writel(SHIBA_GEN3_TARGET, regs->dbi_eq);
+ 	ret = shiba_cal_eq_pair(regs, false, t->dbi_cap, &t->eq_changed);
+ 	if (!ret && held)
+ 		ret = shiba_hold_check(regs, false, SHIBA_L2_HELD, 1, &t->held);
++	return ret;
++}
++
++static int shiba_eq_cycle(struct shiba_phy_io *regs,
++			  struct shiba_phy_pll_trace *t, bool held)
++{
++	bool pending = false;
++	int ret, restore;
++
++	ret = shiba_eq_cycle_start(regs, t, held, &pending);
++	if (!pending)
++		return ret;
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ 	if (!ret && held && regs->release_test && t->eq_changed == SHIBA_GEN3_TARGET) {
+ 		ret = shiba_release_cycle(regs, t);
+@@ -7255,16 +7322,17 @@ static int shiba_clkreq_input(struct gpio_desc *clkreq, int level)
+ 	return ret == level ? 0 : -EBUSY;
+ }
+ 
+-static int shiba_clkreq_cycle(struct device *port, struct regmap *map,
+-			      struct gpio_desc *perst, struct gpio_desc *enable,
+-			      struct gpio_desc *clkreq, enum shiba_wlan_action action)
++static int shiba_clkreq_start(struct regmap *map, struct gpio_desc *perst,
++			      struct gpio_desc *enable, struct gpio_desc *clkreq,
++			      bool *pending)
+ {
+-	int i, ret, restore;
++	int i, ret;
+ 
+ 	/* Sample the request as a GPIO only while the mux is in input mode. */
+ 	ret = shiba_clkreq_input(clkreq, 0);
+ 	if (ret)
+ 		return ret;
++	*pending = true;
+ 	ret = shiba_clkreq_switch(clkreq, true);
+ 	for (i = 0; !ret && i <= 12; i++) {
+ 		if (i)
+@@ -7274,16 +7342,12 @@ static int shiba_clkreq_cycle(struct device *port, struct regmap *map,
+ 			ret = shiba_clkreq_check(clkreq, true);
+ 	}
+ 
+-	if (!ret && action != SHIBA_WLAN_OBSERVE) {
+-		ret = shiba_wlan_phy_trial(port, perst, enable, clkreq, action);
+-		if (!ret)
+-			ret = shiba_power_check(map, perst, enable, true,
+-						shiba_wlan_retains(action), NULL);
+-		if (!ret)
+-			ret = shiba_clkreq_check(clkreq, true);
+-		if (!ret)
+-			ret = shiba_power_idle(port);
+-	}
++	return ret;
++}
++
++static int shiba_clkreq_stop(struct gpio_desc *clkreq, int ret)
++{
++	int restore;
+ 
+ 	/* Keep reset asserted through source, isolation and pin cleanup. */
+ 	restore = shiba_clkreq_switch(clkreq, false);
+@@ -7297,6 +7361,27 @@ static int shiba_clkreq_cycle(struct device *port, struct regmap *map,
+ 	return restore ? restore : ret;
+ }
+ 
++static int shiba_clkreq_cycle(struct device *port, struct regmap *map,
++			      struct gpio_desc *perst, struct gpio_desc *enable,
++			      struct gpio_desc *clkreq, enum shiba_wlan_action action)
++{
++	bool pending = false;
++	int ret = shiba_clkreq_start(map, perst, enable, clkreq, &pending);
++
++	if (!ret && action != SHIBA_WLAN_OBSERVE) {
++		ret = shiba_wlan_phy_trial(port, perst, enable, clkreq, action);
++		if (!ret)
++			ret = shiba_power_check(map, perst, enable, true,
++						shiba_wlan_retains(action), NULL);
++		if (!ret)
++			ret = shiba_clkreq_check(clkreq, true);
++		if (!ret)
++			ret = shiba_power_idle(port);
++	}
++
++	return pending ? shiba_clkreq_stop(clkreq, ret) : ret;
++}
++
+ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action)
+ {
+ 	switch (action) {
+@@ -7370,33 +7455,18 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	}
+ }
+ 
+-static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+-				  struct gpio_desc *enable, struct gpio_desc *clkreq,
+-				  enum shiba_wlan_action action)
++static int shiba_radio_start(struct regmap *map, struct gpio_desc *perst,
++			     struct gpio_desc *enable, bool *settled)
+ {
+-	struct regmap *map;
+-	u32 final_pmu = 0;
+ 	int i, ret;
+ 
+-	map = exynos_get_pmu_regmap_by_phandle(port->of_node, "samsung,syscon-phandle");
+-	if (IS_ERR(map))
+-		return PTR_ERR(map);
+-	ret = shiba_power_idle(port);
+-	if (ret)
+-		return ret;
+-
+-	if (clkreq) {
+-		ret = shiba_clkreq_input(clkreq, 1);
+-		if (ret)
+-			return ret;
+-	}
+-
+ 	/* Follow the stock GPIO order before running the selected PHY action. */
+ 	ret = gpiod_direction_output_raw(enable, 0);
+ 	if (!ret)
+ 		ret = shiba_wlan_low(enable, GPIO_LINE_DIRECTION_OUT);
+ 	if (ret)
+-		goto restore_enable;
++		return ret;
++	*settled = true;
+ 	ret = gpiod_direction_output_raw(perst, 0);
+ 	if (!ret)
+ 		ret = shiba_power_check(map, perst, enable, false, false, NULL);
+@@ -7412,16 +7482,22 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 		usleep_range(10000, 11000);
+ 		ret = shiba_power_check(map, perst, enable, true, false, NULL);
+ 	}
+-	if (!ret && clkreq)
+-		ret = shiba_clkreq_cycle(port, map, perst, enable, clkreq, action);
++	return ret;
++}
+ 
+-	/* Even a failed output request may have changed the pin. */
+-	shiba_power_low(enable, GPIO_LINE_DIRECTION_OUT, &ret);
+-	msleep(30);
+-	if (!ret)
+-		ret = shiba_power_check(map, perst, enable, false,
+-					shiba_wlan_retains(action), &final_pmu);
+-restore_enable:
++static int shiba_radio_stop(struct device *port, struct regmap *map,
++			    struct gpio_desc *perst, struct gpio_desc *enable,
++			    struct gpio_desc *clkreq, bool settled, bool retained,
++			    u32 *final_pmu, int ret)
++{
++	if (settled) {
++		/* Even a failed output request may have changed the pin. */
++		shiba_power_low(enable, GPIO_LINE_DIRECTION_OUT, &ret);
++		msleep(30);
++		if (!ret)
++			ret = shiba_power_check(map, perst, enable, false,
++						retained, final_pmu);
++	}
+ 	if (shiba_power_low(enable, GPIO_LINE_DIRECTION_IN, &ret)) {
+ 		pr_err("WL_REG_ON low unconfirmed, leaving PERST untouched\n");
+ 		return ret;
+@@ -7437,6 +7513,36 @@ restore_enable:
+ 	}
+ 	if (!ret)
+ 		ret = shiba_power_idle(port);
++	return ret;
++}
++
++static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
++				  struct gpio_desc *enable, struct gpio_desc *clkreq,
++				  enum shiba_wlan_action action)
++{
++	struct regmap *map;
++	u32 final_pmu = 0;
++	bool settled = false;
++	int ret;
++
++	map = exynos_get_pmu_regmap_by_phandle(port->of_node, "samsung,syscon-phandle");
++	if (IS_ERR(map))
++		return PTR_ERR(map);
++	ret = shiba_power_idle(port);
++	if (ret)
++		return ret;
++
++	if (clkreq) {
++		ret = shiba_clkreq_input(clkreq, 1);
++		if (ret)
++			return ret;
++	}
++
++	ret = shiba_radio_start(map, perst, enable, &settled);
++	if (!ret && clkreq)
++		ret = shiba_clkreq_cycle(port, map, perst, enable, clkreq, action);
++	ret = shiba_radio_stop(port, map, perst, enable, clkreq, settled,
++			       shiba_wlan_retains(action), &final_pmu, ret);
+ 	if (!ret && action != SHIBA_WLAN_OBSERVE)
+ 		pr_info("Powered %sCLKREQ mux=0/2/0 input=1/0/0/1 fields=5 PERST=0 pmu=%08x\n",
+ 			action == SHIBA_WLAN_MNAK ? "mnak " :
+@@ -8312,3 +8418,8 @@ static int shiba_wlan_windows_set(void *unused, u64 value)
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_windows_fops, NULL, shiba_wlan_windows_set, "%llu\n");
+ #endif
+ #endif
++
++#ifdef CONFIG_SHIBA_WLAN_HOST
++#include "shiba-wlan-link.h"
++#include "shiba-wlan-host.h"
++#endif

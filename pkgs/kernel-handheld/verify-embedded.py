@@ -14,7 +14,7 @@ def enabled(raw):
 
 
 def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=False, reconnect=False,
-           ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False):
+           ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False):
     if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready, ufs_geometry, storage_probe, storage_first, storage_counter, storage_third, storage_last, storage_pair, storage_walk, storage_open, storage_missing, storage_fallback, storage_ready, storage_generate, storage_follow)) > 1:
         raise ValueError("Separate maintenance, USB reconnect, UFS and KeyMint profiles required")
     if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
@@ -47,6 +47,10 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
         if not development_root or wlan_phy_test:
             raise ValueError("Unexpected v4 settings for side keys")
         expected.update(CONFIG_INPUT_KEYBOARD="y", CONFIG_KEYBOARD_GPIO="y")
+    if wlan_host:
+        if not wlan_release_test:
+            raise ValueError("Unexpected v4 settings for WLAN host")
+        expected["CONFIG_SHIBA_WLAN_HOST"] = "y"
     if wlan_release_test:
         if not wlan_retain_test:
             raise ValueError("Unexpected v4 settings for WLAN reset release")
@@ -127,7 +131,7 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
 
 if __name__ == "__main__":
     if sys.argv[3:] not in ([], ["--maintenance"], ["--keymint"], ["--keymint-test"], ["--reconnect"],
-                            ["--ufs-ready"], ["--ufs-geometry"], ["--storage-probe"], ["--storage-first"], ["--storage-counter"], ["--storage-third"], ["--storage-last"], ["--storage-pair"], ["--storage-walk"], ["--storage-open"], ["--storage-missing"], ["--storage-fallback"], ["--storage-ready"], ["--storage-generate"], ["--storage-follow"], ["--development-root"], ["--gauge"], ["--side-keys"], ["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"]):
+                            ["--ufs-ready"], ["--ufs-geometry"], ["--storage-probe"], ["--storage-first"], ["--storage-counter"], ["--storage-third"], ["--storage-last"], ["--storage-pair"], ["--storage-walk"], ["--storage-open"], ["--storage-missing"], ["--storage-fallback"], ["--storage-ready"], ["--storage-generate"], ["--storage-follow"], ["--development-root"], ["--gauge"], ["--side-keys"], ["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"], ["--wlan-host"]):
         raise ValueError("Unexpected profile")
     verify(*(Path(path).read_bytes() for path in sys.argv[1:3]),
            maintenance=sys.argv[3:] == ["--maintenance"], keymint=sys.argv[3:] == ["--keymint"],
@@ -144,11 +148,12 @@ if __name__ == "__main__":
            storage_fallback=sys.argv[3:] == ["--storage-fallback"],
            storage_ready=sys.argv[3:] == ["--storage-ready"],
            storage_generate=sys.argv[3:] == ["--storage-generate"],
-           storage_follow=sys.argv[3:] in (["--storage-follow"], ["--development-root"], ["--gauge"], ["--side-keys"], ["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"]),
-           development_root=sys.argv[3:] in (["--development-root"], ["--gauge"], ["--side-keys"], ["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"]),
+           storage_follow=sys.argv[3:] in (["--storage-follow"], ["--development-root"], ["--gauge"], ["--side-keys"], ["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"], ["--wlan-host"]),
+           development_root=sys.argv[3:] in (["--development-root"], ["--gauge"], ["--side-keys"], ["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"], ["--wlan-host"]),
            gauge=sys.argv[3:] == ["--gauge"],
            side_keys=sys.argv[3:] == ["--side-keys"],
-           wlan_phy_test=sys.argv[3:] in (["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"]),
-           wlan_retain_test=sys.argv[3:] in (["--wlan-retain-test"], ["--wlan-release-test"]),
-           wlan_release_test=sys.argv[3:] == ["--wlan-release-test"])
+           wlan_phy_test=sys.argv[3:] in (["--wlan-phy-test"], ["--wlan-retain-test"], ["--wlan-release-test"], ["--wlan-host"]),
+           wlan_retain_test=sys.argv[3:] in (["--wlan-retain-test"], ["--wlan-release-test"], ["--wlan-host"]),
+           wlan_release_test=sys.argv[3:] in (["--wlan-release-test"], ["--wlan-host"]),
+           wlan_host=sys.argv[3:] == ["--wlan-host"])
     print("PASS embedded initramfs and stock-tree display on the handheld profile")

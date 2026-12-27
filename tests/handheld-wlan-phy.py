@@ -174,8 +174,17 @@ static char messages[28][192];
     snprintf(messages[errors++], sizeof(messages[0]), __VA_ARGS__); \
 } while (0)
 typedef uint32_t u32;
-struct device { int *of_node; } port;
-struct platform_device { int unused; } host;
+struct fake_driver { const char *name; };
+struct device { struct device_node *of_node; struct fake_driver *driver; } port;
+struct platform_device { struct device dev; } host;
+static bool is_port(const struct device *dev)
+{
+#ifdef HOST_RETAIN_LINK
+    return dev == &host.dev;
+#else
+    return dev == &port;
+#endif
+}
 #define to_platform_device(dev) (&host)
 struct shiba_wlan_clocks { u32 dummy; };
 """ + elbi + r"""
@@ -362,7 +371,7 @@ static u32 idle_mode;
 #endif
 static unsigned delay_checks;
 #endif
-static bool shiba_cell(int *node, const char *name, unsigned value)
+static bool shiba_cell(struct device_node *node, const char *name, unsigned value)
 {
 #ifdef HOST_RELEASE
     if (!strcmp(name, "perst-delay-us")) {
@@ -373,17 +382,17 @@ static bool shiba_cell(int *node, const char *name, unsigned value)
     assert(cal_trial && node == port.of_node && !strcmp(name, "ep-device-type") && value == 1);
     return fault != OTHER_EP;
 }
-static bool of_property_present(int *node, const char *name)
+static bool of_property_present(struct device_node *node, const char *name)
 {
     assert(cal_trial && node == port.of_node);
     if (!strcmp(name, "customized-de-emphasis")) return fault == DEEMPH;
     assert(!strcmp(name, "de-emphasis-value"));
     return fault == DEEMPH_VALUE;
 }
-static int shiba_wlan_gpio_layout(int *node) { return node == port.of_node; }
+static int shiba_wlan_gpio_layout(struct device_node *node) { return node == port.of_node; }
 static struct gpio_desc *gpiod_get(struct device *dev, const char *name, int flags)
 {
-    assert(dev == &port && flags == GPIOD_ASIS);
+    assert(is_port(dev) && flags == GPIOD_ASIS);
     struct gpio_desc *d = name ? &en : &rst;
     assert(!d->taken);
     d->taken = 1;
@@ -522,7 +531,7 @@ static int shiba_wlan_low(struct gpio_desc *d, int dir)
 static int shiba_wlan_clock_pair(struct device *dev, struct shiba_wlan_clocks *clocks,
                                  struct shiba_wlan_elbi *elbi, bool setup)
 {
-    assert(setup == (reset_trial || dbi_trial || powered) && low && waited == 1 && dev == &port && clocks);
+    assert(setup == (reset_trial || dbi_trial || powered) && low && waited == 1 && is_port(dev) && clocks);
     *elbi = (struct shiba_wlan_elbi){.soft_reset = fault == RESET ? 13 : 15, .device_type = 4};
 #ifdef HOST_MODE
     elbi->exit_mode = idle_mode;
@@ -531,7 +540,7 @@ static int shiba_wlan_clock_pair(struct device *dev, struct shiba_wlan_clocks *c
     if (fault == BASE_NAK) elbi->slv_pend_sel_nak = 1;
     return fault == CLOCK ? -EAGAIN : 0;
 }
-static struct regmap *exynos_get_pmu_regmap_by_phandle(int *np, const char *prop)
+static struct regmap *exynos_get_pmu_regmap_by_phandle(struct device_node *np, const char *prop)
 {
     assert(np == port.of_node && !strcmp(prop, "samsung,syscon-phandle"));
     return fault == NO_PMU ? NULL : &pmu;
@@ -2124,6 +2133,10 @@ static void input_test(enum shiba_wlan_action mode, enum fault which, const char
         assert(mode == SHIBA_WLAN_SOURCE || mode == SHIBA_WLAN_RESET ||
                mode == SHIBA_WLAN_CAL || mode == SHIBA_WLAN_SEQUENCE);
         assert(!clkreq.taken && !rst.taken && !en.taken);
+#ifdef HOST_RETAIN_LINK
+        bit10_result = exercise_link();
+        return;
+#endif
         clkreq.taken = rst.taken = en.taken = low = waited = 1;
         pin_step = 0;
 #ifdef HOST_BIT10
@@ -3150,6 +3163,10 @@ with tempfile.TemporaryDirectory() as tmp:
     ]
     (Path(tmp) / "pci-discovery.h").write_text("\n".join(discovery))
     bit10 = Path(__file__).parent / "wlan-reference/bit10-model.c"
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_RETAIN_LINK",
+                    "-I", tmp, "-I", kernel / "drivers/soc/samsung", bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
     steps = ["-DHOST_RELEASE", "-DHOST_MODE", "-DHOST_EXIT_ONLY", "-DHOST_LINKDOWN",
              "-DHOST_PENDING", "-DHOST_QCH", "-DHOST_MNAK", "-DHOST_LINK_STATE"]
     for length in range(len(steps) + 1):

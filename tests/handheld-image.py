@@ -10,18 +10,19 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
 pci_test = mode == "--wlan-pci-test"
+host = mode == "--wlan-host"
 release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
 side_keys = mode == "--side-keys"
 auto_gauge = mode == "--development-root"
 gauge = mode == "--gauge" or auto_gauge
-development = mode == "--development-root" or side_keys or gauge or phy
+development = mode == "--development-root" or side_keys or gauge or phy or host
 if stage or development:
     mode = "--storage-follow"  # Same kernel settings, different stage 1 and marker.
 v4 = mode is not None
@@ -217,7 +218,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-link-state\0": release, b"shiba-wlan-bridge\0": release,
                             b"shiba-wlan-train\0": release, b"shiba-wlan-route\0": release, b"shiba-wlan-id\0": release,
                             b"shiba-wlan-header\0": release, b"shiba-wlan-inventory\0": release,
-                            b"shiba-wlan-caps\0": release, b"shiba-wlan-rom\0": release, b"shiba-wlan-rom-size\0": release, b"shiba-wlan-extcfg\0": release, b"shiba-wlan-extcaps\0": release, b"shiba-wlan-pcie-ctl\0": release, b"shiba-wlan-rcb\0": release, b"shiba-wlan-ep-intx\0": release, b"shiba-wlan-common-clock\0": release, b"shiba-wlan-retrain\0": release, b"shiba-wlan-l1ss\0": release, b"shiba-wlan-pci-read\0": release, b"shiba-wlan-pci-ext\0": release, b"shiba-wlan-pci-vc\0": release, b"shiba-wlan-root-setup\0": release, b"shiba-wlan-root-scan\0": release, b"shiba-wlan-ep-scan\0": release, b"shiba-wlan-live-scan\0": release, b"shiba-wlan-claim\0": release, b"shiba-wlan-match\0": release, b"shiba-wlan-owned-layout\0": release, b"shiba-wlan-owned-decode\0": release, b"shiba-wlan-owned-chipid\0": release, b"shiba-wlan-live-config\0": release, b"shiba-wlan-pme\0": release,
+                            b"shiba-wlan-caps\0": release, b"shiba-wlan-rom\0": release, b"shiba-wlan-rom-size\0": release, b"shiba-wlan-extcfg\0": release, b"shiba-wlan-extcaps\0": release, b"shiba-wlan-pcie-ctl\0": release, b"shiba-wlan-rcb\0": release, b"shiba-wlan-ep-intx\0": release, b"shiba-wlan-common-clock\0": release, b"shiba-wlan-retrain\0": release, b"shiba-wlan-l1ss\0": release, b"shiba-wlan-pci-read\0": release, b"shiba-wlan-pci-ext\0": release, b"shiba-wlan-pci-vc\0": release, b"shiba-wlan-root-setup\0": release, b"shiba-wlan-root-scan\0": release, b"shiba-wlan-ep-scan\0": release, b"shiba-wlan-live-scan\0": release, b"shiba-wlan-claim\0": release or host, b"shiba-wlan-match\0": release, b"shiba-wlan-owned-layout\0": release, b"shiba-wlan-owned-decode\0": release, b"shiba-wlan-owned-chipid\0": release, b"shiba-wlan-live-config\0": release, b"shiba-wlan-pme\0": release,
                             b"shiba-wlan-bars\0": release,
                             b"shiba-wlan-windows\0": release,
                             b"shiba-wlan-atu-stage\0": release,
@@ -233,9 +234,48 @@ with tempfile.TemporaryDirectory() as tmp:
             for symbol in ("shiba_wlan_init", "shiba_wlan_clocks_show", "shiba_wlan_elbi_show",
                            "shiba_wlan_perst_set"):
                 missing = [s for s in symbols if not s.endswith(" " + symbol)]
+                if host:
+                    missing.append(f"{base} t {symbol}")
                 (altered / "System.map").write_text("\n".join(missing) + "\n")
                 pack(dest, "Unexpected WLAN PCIe snapshot", kernel=altered)
             shutil.copyfile(kernel / "System.map", altered / "System.map")
+            for name in ("shiba_host_driver", "shiba_host_probe", "shiba_host_shutdown",
+                         "shiba_host_read", "shiba_host_write"):
+                wrong = [s for s in symbols if not s.endswith(" " + name)]
+                if not host:
+                    wrong.append(f"{base} t {name}")
+                (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                pack(dest, "Unexpected WLAN host driver", kernel=altered)
+            if host:
+                for option in ("PCIE_DW_HOST", "SHIBA_BCM4398"):
+                    (altered / "config").write_text(config + f"\nCONFIG_{option}=y\n")
+                    pack(dest, "Unexpected v4 settings", kernel=altered)
+                shutil.copyfile(kernel / "config", altered / "config")
+                for name, error in (("shiba_wlan_snapshot", "Unexpected WLAN PCIe snapshot"),
+                                    ("shiba_wlan_phy_fops", "Unexpected WLAN PCIe snapshot"),
+                                    ("dhdpcie_driver", "Unexpected DHD driver"),
+                                    ("dhd_module_init", "Unexpected DHD driver")):
+                    wrong = symbols + [f"{base} t {name}"]
+                    (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                    pack(dest, error, kernel=altered)
+            shutil.copyfile(kernel / "System.map", altered / "System.map")
+            markers = [(b"shiba-wlan-host\0", "Unexpected WLAN host name")]
+            if host:
+                markers.extend((name, "Unexpected WLAN PCIe snapshot") for name in (
+                    b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0", b"shiba-wlan-perst\0",
+                    b"shiba-wlan-pcie: channel 1 resources verified", b"shiba-wlan-pcie: snapshot unavailable"))
+                markers.extend((name, "Unexpected DHD driver") for name in (b"pcieh\0", b"bcmdhd\0"))
+            for marker, error in markers:
+                image = (kernel / "Image").read_bytes()
+                if host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0"):
+                    image = image.replace(marker, b"X" * len(marker))
+                else:
+                    image += marker
+                (altered / "Image").write_bytes(image)
+                (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                pack(dest, error, kernel=altered)
+            for name in ("Image", "Image.sha256"):
+                shutil.copyfile(kernel / name, altered / name)
         wrong = [s for s in symbols if not s.endswith(" shiba_tcpm_driver")]
         if mode not in ("--reconnect", "--auto-reconnect", "--ufs-ready", "--ufs-geometry",
                         "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow"):
@@ -342,7 +382,7 @@ with tempfile.TemporaryDirectory() as tmp:
         command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
         if [x for x in command if x.startswith(b"reboot=")] != ([b"reboot=warm"] if development else []):
             raise AssertionError("Unexpected reboot mode")
-        if [x for x in command if x.startswith(b"pcie_aspm=")] != ([b"pcie_aspm=off"] if pci_test else []):
+        if [x for x in command if x.startswith(b"pcie_aspm=")] != ([b"pcie_aspm=off"] if pci_test or host else []):
             raise AssertionError("Unexpected PCIe ASPM policy")
         if release:
             alternate = (work / "alternate.img").read_bytes()

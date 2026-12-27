@@ -200,7 +200,8 @@ cleanup. The [driver link check](docs/wlan-driver.md) builds Broadcom
 DHD separately from the boot profiles. The [host tool](docs/wlan-firmware.md)
 prepares firmware and calibration privately. You can [save a test
 network](docs/wlan-profile.md) on the workstation for later boots.
-Interrupt delivery, DMA and Wi-Fi networking remain untested.
+The [retained host](docs/wlan-host.md) kept the endpoint online for 33
+chip ID reads. Interrupt delivery, DMA and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

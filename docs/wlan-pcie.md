@@ -8690,8 +8690,8 @@ steps to a future host driver.
    while holding those resources. The [ChipCommon read](#pixel-8-chipcommon-result-under-linux-resource-ownership)
    verified the full ID inside those reservations. The next USB boot
    [forwarded 32 configuration writes](#pixel-8-live-configuration-result)
-   and verified rollback. Retain channel 1 under a platform driver
-   before allowing the Wi-Fi driver to bind. Account for the
+   and verified rollback. The [retained host](wlan-host.md) then
+   held both devices online until an explicit stop. Account for the
    [remaining scan effects](#boundary-before-enumeration).
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
