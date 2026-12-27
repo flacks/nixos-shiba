@@ -1,0 +1,317 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index cc36da90243a479229325554f08d5676f5e52868..b0eb99c156b87000a6a06ffec5d8c601d321498d 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -270,6 +270,10 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  measured masks and disabled PME. Verify PMCSR without
+ 	  acknowledging events. Restore SERR and retry visibility in
+ 	  reverse order. This test also requires ASPM disabled at boot.
++	  The root scan test takes a paired local snapshot and runs
++	  single-device enumeration on a RAM copy after isolation.
++	  It does not bind drivers or expose hardware configuration
++	  writes. It also requires ASPM disabled at boot.
+ 	  Hold PERST low with Wi-Fi off throughout these tests.
+ 	  A separate timing test requests 26 MHz
+ 	  and L1 substate timing at DBI 0xb40 and 0xb44 under reset,
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 76fc36c04f44dfd58f8227f20ff03630aaf55d35..2547cd4e33da4d5a4f1c8d65f9e38660744c97a4 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -25,6 +25,10 @@
+ #include <linux/soc/samsung/exynos-regs-pmu.h>
+ #include <linux/soc/samsung/shiba.h>
+ 
++#ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
++#include "shiba-wlan-root-scan.h"
++#endif
++
+ #define ZUMA_PCIE_PHY_BYPASS	BIT(0)
+ 
+ static bool shiba_cell(struct device_node *np, const char *key, u32 want)
+@@ -176,6 +180,7 @@ static const struct file_operations shiba_wlan_bridge_serr_fops;
+ static const struct file_operations shiba_wlan_bridge_rrs_fops;
+ static const struct file_operations shiba_wlan_bridge_intx_fops;
+ static const struct file_operations shiba_wlan_root_setup_fops;
++static const struct file_operations shiba_wlan_root_scan_fops;
+ static const struct file_operations shiba_wlan_port_timing_fops;
+ static const struct file_operations shiba_wlan_link_state_fops;
+ static const struct file_operations shiba_wlan_train_fops;
+@@ -332,6 +337,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_bridge_intx_fops);
+ 		debugfs_create_file("shiba-wlan-root-setup", 0200, NULL, NULL,
+ 				    &shiba_wlan_root_setup_fops);
++		debugfs_create_file("shiba-wlan-root-scan", 0200, NULL, NULL,
++				    &shiba_wlan_root_scan_fops);
+ 		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_timing_fops);
+ 		debugfs_create_file("shiba-wlan-link-state", 0200, NULL, NULL,
+@@ -705,6 +712,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_BRIDGE_RRS,
+ 	SHIBA_WLAN_BRIDGE_INTX,
+ 	SHIBA_WLAN_ROOT_SETUP,
++	SHIBA_WLAN_ROOT_SCAN,
+ 	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_LINK_STATE,
+ 	SHIBA_WLAN_TRAIN,
+@@ -1092,7 +1100,7 @@ static bool shiba_window_test(enum shiba_wlan_action action)
+ 	return action == SHIBA_WLAN_BRIDGE_MEM || action == SHIBA_WLAN_BRIDGE_SIZE ||
+ 	       action == SHIBA_WLAN_BRIDGE_SERR || action == SHIBA_WLAN_BRIDGE_RRS ||
+ 	       action == SHIBA_WLAN_BRIDGE_INTX || action == SHIBA_WLAN_ROOT_SETUP ||
+-	       shiba_atu_test(action);
++	       action == SHIBA_WLAN_ROOT_SCAN || shiba_atu_test(action);
+ }
+ 
+ static bool shiba_bridge_test(enum shiba_wlan_action action)
+@@ -1614,6 +1622,7 @@ static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ static int shiba_atu_stage(struct shiba_phy_io *regs, bool toggle);
+ static int shiba_bridge_mem(struct shiba_phy_io *regs);
++static int shiba_size_check(struct shiba_phy_io *regs, u32 *header);
+ static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks, bool setup);
+ static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr, bool setup);
+ static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header, bool setup);
+@@ -1813,6 +1822,13 @@ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 		sample = shiba_bridge_rrs(regs, trace->cal_bridge, action == SHIBA_WLAN_ROOT_SETUP);
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_INTX)
+ 		sample = shiba_bridge_intx(regs, trace->cal_bridge);
++	if (pma && !ret && !sample && action == SHIBA_WLAN_ROOT_SCAN) {
++		sample = shiba_size_check(regs, trace->cal_bridge);
++		if (!sample)
++			sample = shiba_root_snapshot(regs->bridge);
++		if (!sample)
++			sample = shiba_size_check(regs, trace->cal_bridge);
++	}
+ #endif
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_PORT_TIMING)
+ 		sample = shiba_timing_cycle(regs, trace);
+@@ -6338,7 +6354,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 			     action == SHIBA_WLAN_BRIDGE_SERR ||
+ 			     action == SHIBA_WLAN_BRIDGE_RRS ||
+ 			     action == SHIBA_WLAN_BRIDGE_INTX ||
+-			     action == SHIBA_WLAN_ROOT_SETUP) &&
++			     action == SHIBA_WLAN_ROOT_SETUP ||
++			     action == SHIBA_WLAN_ROOT_SCAN) &&
+ 		    memcmp(bridge, shiba_size_idle, sizeof(bridge)))
+ 			ret = -EBUSY;
+ #endif
+@@ -7830,6 +7847,14 @@ static int shiba_wlan_root_setup_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_root_setup_fops, NULL, shiba_wlan_root_setup_set, "%llu\n");
+ 
++static int shiba_wlan_root_scan_set(void *unused, u64 value)
++{
++	int ret = shiba_wlan_pci_trigger(SHIBA_WLAN_ROOT_SCAN, value);
++
++	return ret ?: shiba_root_enumerate();
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_root_scan_fops, NULL, shiba_wlan_root_scan_set, "%llu\n");
++
+ static int shiba_wlan_pme_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_PME, value);
+diff --git a/drivers/soc/samsung/shiba-wlan-root-scan.h b/drivers/soc/samsung/shiba-wlan-root-scan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..08b6ffc361079d0e0089a00c71f29e0128ccfe52
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-root-scan.h
+@@ -0,0 +1,200 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_ROOT_SCAN_H
++#define SHIBA_WLAN_ROOT_SCAN_H
++
++/* One-shot scan of the captured Type 1 function. No register mapping,
++ * parent device, firmware node or downstream path survives into PCI.
++ * A bus reference held past removal must not refer to a stack object.
++ */
++struct shiba_root_image {
++	u32 words[PCI_CFG_SPACE_SIZE / sizeof(u32)];
++	struct pci_bus *bus;
++	struct task_struct *owner;
++	unsigned int reads;
++	unsigned int writes;
++	bool ready;
++	bool stopping;
++	bool failed;
++};
++
++static struct shiba_root_image shiba_root;
++
++static bool shiba_root_word(int offset)
++{
++	switch (offset) {
++	case 0 ... 0x44:
++	case 0x50:
++	case 0x70 ... 0x80:
++	case 0x8c:
++	case 0x94 ... 0xa0:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/* Called with the measured idle bridge header and all windows disabled.
++ * Exclude MSI message registers, Root Status and all extended space.
++ */
++static int shiba_root_snapshot(void __iomem *dbi)
++{
++	u32 *words = shiba_root.words;
++	unsigned int pass, i;
++
++	shiba_root.ready = false;
++	for (pass = 0; pass < 2; pass++) {
++		for (i = 0; i < ARRAY_SIZE(shiba_root.words); i++) {
++			u32 value;
++
++			if (!shiba_root_word(i * 4))
++				continue;
++			value = readl(dbi + i * 4);
++			if (value == ~0U || (pass && words[i] != value))
++				return -EAGAIN;
++			words[i] = value;
++		}
++	}
++	if (words[0] != 0xa5a5144d || words[1] != 0x00100000 || words[2] != 1 ||
++	    words[3] != 0x00010000 || words[4] != 4 || words[5] || words[6] || words[7] ||
++	    words[8] || words[9] != 0x00010001 || words[10] || words[11] || words[12] ||
++	    words[13] != 0x40 || words[14] || words[15] != 0x1ff ||
++	    words[0x40 / 4] != 0xc9c35001 || words[0x44 / 4] != 8 ||
++	    words[0x50 / 4] != 0x008a7005 || words[0x70 / 4] != 0x00420010 ||
++	    words[0x8c / 4] != 0x00010000)
++		return -ENODEV;
++
++	/* Match the private class view without writing the DBI override. */
++	words[2] |= PCI_CLASS_BRIDGE_PCI_NORMAL << 8;
++	shiba_root.ready = true;
++	return 0;
++}
++
++static bool shiba_root_access(struct pci_bus *bus, unsigned int devfn, int pos, int size)
++{
++	if (READ_ONCE(shiba_root.owner) != current || shiba_root.failed ||
++	    bus != shiba_root.bus)
++		return false;
++	if (devfn || pos < 0 || (size != 1 && size != 2 && size != 4) ||
++	    (pos & (size - 1)) || !shiba_root_word(pos & ~3)) {
++		shiba_root.failed = true;
++		pr_err("Root scan refused function %x offset %x width %d\n", devfn, pos, size);
++		return false;
++	}
++	return true;
++}
++
++static int shiba_root_read(struct pci_bus *bus, unsigned int devfn, int pos, int size, u32 *value)
++{
++	*value = ~0U;
++	if (!shiba_root_access(bus, devfn, pos, size))
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	if (++shiba_root.reads > 512) {
++		shiba_root.failed = true;
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	}
++	*value = (shiba_root.words[pos / 4] >> (8 * (pos & 3))) & (~0U >> (32 - 8 * size));
++	return PCIBIOS_SUCCESSFUL;
++}
++
++/* The first 14 writes were verified on silicon. Model size masks and
++ * both PME acknowledgements in RAM. The last one belongs to pci_stop_dev().
++ */
++static int shiba_root_write(struct pci_bus *bus, unsigned int devfn, int pos, int size, u32 value)
++{
++	static const struct {
++		u8 pos;
++		u8 size;
++		u32 value;
++		u32 result;
++	} requests[] = {
++		{ 0x8c, 2, 0x10, 0x10 },
++		{ 0x04, 2, 0x400, 0x400 }, { 0x04, 2, 0, 0 },
++		{ 0x10, 4, ~0U, 0xfff00004 }, { 0x10, 4, 4, 4 },
++		{ 0x14, 4, ~0U, ~0U }, { 0x14, 4, 0, 0 },
++		{ 0x38, 4, 0xfffff800, 0xffff0000 }, { 0x38, 4, 0, 0 },
++		{ 0x1c, 2, 0xe0f0, 0xe0f0 }, { 0x1c, 2, 0, 0 },
++		{ 0x28, 4, ~0U, ~0U }, { 0x28, 4, 0, 0 },
++		{ 0x3e, 2, 2, 2 },
++		{ 0x44, 2, 0x8008, 8 }, { 0x44, 2, 0x8008, 8 },
++	};
++	unsigned int n = shiba_root.writes;
++	u32 *word, mask, shift;
++
++	if (!shiba_root_access(bus, devfn, pos, size))
++		return PCIBIOS_SET_FAILED;
++	if (n >= ARRAY_SIZE(requests) || shiba_root.stopping != (n == 15) ||
++	    requests[n].pos != pos || requests[n].size != size || requests[n].value != value) {
++		shiba_root.failed = true;
++		pr_err("Root scan refused write %u offset %x width %d\n", n + 1, pos, size);
++		return PCIBIOS_SET_FAILED;
++	}
++	shift = 8 * (pos & 3);
++	mask = size == 2 ? 0xffff : ~0U;
++	word = &shiba_root.words[pos / 4];
++	*word = (*word & ~(mask << shift)) | (requests[n].result << shift);
++	shiba_root.writes++;
++	return PCIBIOS_SUCCESSFUL;
++}
++
++static struct pci_ops shiba_root_ops = {
++	.read = shiba_root_read,
++	.write = shiba_root_write,
++};
++
++/* Run after unmapping DBI, restoring isolation and dropping the UFS
++ * and port locks. Do not add devices for binding or scan any child bus.
++ */
++static int shiba_root_enumerate(void)
++{
++	struct pci_host_bridge *host;
++	struct pci_bus *bus;
++	struct pci_dev *dev;
++	LIST_HEAD(resources);
++	int domain, ret = -EIO;
++
++	if (!shiba_root.ready)
++		return -ENODATA;
++	shiba_root.ready = false;
++	pci_lock_rescan_remove();
++	bus = pci_create_root_bus(NULL, 0, &shiba_root_ops, NULL, &resources);
++	if (!bus) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	host = to_pci_host_bridge(bus->bridge);
++	domain = pci_domain_nr(bus);
++	host->native_ltr = 0;
++	bus->bus_flags |= PCI_BUS_FLAGS_NO_EXTCFG | PCI_BUS_FLAGS_NO_MSI;
++	shiba_root.bus = bus;
++	WRITE_ONCE(shiba_root.owner, current);
++	dev = pci_scan_single_device(bus, 0);
++	if (dev && !shiba_root.failed && shiba_root.writes == 15 &&
++	    device_is_registered(&dev->dev) && !dev->driver && !dev->subordinate &&
++	    dev->vendor == 0x144d && dev->device == 0xa5a5 &&
++	    dev->class == PCI_CLASS_BRIDGE_PCI_NORMAL && dev->revision == 1 &&
++	    dev->hdr_type == PCI_HEADER_TYPE_BRIDGE && dev->cfg_size == PCI_CFG_SPACE_SIZE &&
++	    dev->pcie_cap == 0x70 && dev->pm_cap == 0x40 && dev->msi_cap == 0x50 &&
++	    dev->current_state == PCI_D0 && dev->config_rrs_sv && !dev->broken_intx_masking &&
++	    pci_resource_len(dev, 0) == 0x100000 &&
++	    pci_resource_len(dev, PCI_ROM_RESOURCE) == 0x10000)
++		ret = 0;
++	shiba_root.stopping = true;
++	pci_stop_root_bus(bus);
++	WRITE_ONCE(shiba_root.owner, NULL);
++	shiba_root.bus = NULL;
++	pci_remove_root_bus(bus);
++	pci_free_host_bridge(host);
++	if (pci_find_bus(domain, 0) || shiba_root.failed || shiba_root.writes != 16)
++		ret = -EIO;
++	if (ret)
++		pr_err("Root scan failed reads=%u writes=%u rejected=%d\n",
++		       shiba_root.reads, shiba_root.writes, shiba_root.failed);
++	else
++		pr_info("Root scan id=a5a5144d class=06040001 cfg=256 reads=%u setup=15 stop=1 hw_writes=0 removed=1\n",
++			shiba_root.reads);
++unlock:
++	pci_unlock_rescan_remove();
++	return ret;
++}
++
++#endif /* SHIBA_WLAN_ROOT_SCAN_H */

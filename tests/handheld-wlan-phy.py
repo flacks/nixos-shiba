@@ -89,6 +89,7 @@ assert 'debugfs_create_file("shiba-wlan-bridge-serr", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-rrs", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-intx", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-root-setup", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-root-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3058,6 +3059,8 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     fixture = model.replace("PROGRAM_OFFSETS", program) + elbi_read
     driver = trial.replace('#include "shiba-wlan-pma.h"', pma)
+    # The separate root scan model exercises the snapshot and PCI lifecycle.
+    driver = "#define shiba_root_snapshot(dbi) (assert(0), -EIO)\n" + driver
     call = "sample = shiba_timing_cycle(regs, trace);"
     assert driver.count(call) == 1
     driver = driver.replace(call, "sample = measure_timing(regs, trace);")
@@ -4537,6 +4540,8 @@ bridge_serr_reports = []
 bridge_rrs_reports = []
 bridge_intx_reports = []
 root_setup_reports = []
+root_scan_reports = []
+scan_marker = "Root scan id=a5a5144d class=06040001 cfg=256 reads=103 setup=15 stop=1 hw_writes=0 removed=1"
 root_marker = "DBI root setup rrs=0010 intx=0400 sizes=5 serr=0002 pmcsr=0008 pm_writes=0 writes=14 undo=2 cmd=0"
 serr_marker = "DBI SERR 3e=0000/0002/0000 3c=000201ff width=16 writes=2 cmd=0"
 rrs_marker = "DBI RRS 8c=0000/0010/0000 8e=0001 width=16 writes=2 cmd=0"
@@ -4621,7 +4626,21 @@ for tail in (locks[1:], cal_cleanup[1:]):
         bad = [record.replace(field, wrong) for record in root_setup]
         assert bad != root_setup
         invalid += (bad,)
-    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge, rrs_bridge, intx_bridge, root_setup)
+    root_scan = [*fixed_pair, *safe_bridge, *tail, scan_marker]
+    root_scan_reports.append(root_scan)
+    invalid += ([*fixed_pair, *bridge_words, *tail, scan_marker],
+                [*fixed_pair, *safe_bridge, scan_marker, *tail], [*root_scan, scan_marker])
+    for field, wrong in (("a5a5144d", "444414e4"), ("06040001", "00000001"),
+                         ("cfg=256", "cfg=4096"), ("reads=103", "reads=104"),
+                         ("reads=103", "reads=0"), ("reads=103", "reads=0103"),
+                         ("setup=15", "setup=14"), ("stop=1", "stop=0"),
+                         ("hw_writes=0", "hw_writes=1"), ("removed=1", "removed=0"),
+                         ("003c=000001ff", "003c=000201ff"), ("300404=0", "300404=8"),
+                         (scan_marker, "root-scan")):
+        bad = [record.replace(field, wrong) for record in root_scan]
+        assert bad != root_scan
+        invalid += (bad,)
+    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge, rrs_bridge, intx_bridge, root_setup, root_scan)
     invalid += ([*fixed_pair, *bridge_words, serr_marker, *tail],)
     for field, wrong in (("0000/0002", "0002/0002"), ("0000/0002", "0000/0042"),
                          ("0002/0000", "0002/0002"), ("3c=000201ff", "3c=00020100"),
@@ -4723,7 +4742,8 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports,
                     "bridge-size": bridge_size_reports, "bridge-serr": bridge_serr_reports,
                     "bridge-rrs": bridge_rrs_reports,
-                    "bridge-intx": bridge_intx_reports, "root-setup": root_setup_reports, "route": route_reports,
+                    "bridge-intx": bridge_intx_reports, "root-setup": root_setup_reports,
+                    "root-scan": root_scan_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],

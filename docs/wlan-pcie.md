@@ -3042,13 +3042,14 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 54 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 55 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
 [PCI extended](#private-pci-extended-capability-lookups),
-[Virtual Channel](#private-pci-virtual-channel-reads) and
-[root setup](#root-setup-under-reset) tests.
-These take `--wlan-pci-test` with the same kernel. All 82 controls
+[Virtual Channel](#private-pci-virtual-channel-reads),
+[root setup](#root-setup-under-reset) and
+[root scan](#scanning-the-root-snapshot) tests.
+These take `--wlan-pci-test` with the same kernel. All 83 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7087,6 +7088,79 @@ and twice after the test. Both boots unlocked automatically and
 passed a 1 MiB USB echo. All 36 boot ranges and both slot flags
 matched the baseline.
 
+### Scanning the root snapshot
+
+This test separates Linux device registration from writes to the PCIe
+controller. Under PERST, it reads 29 local configuration dwords twice.
+It skips the MSI message registers, Root Status at `90` and all extended
+space. The ID, Type 1 header, PM state, capability chain and retry
+support must match the previous measurements. As in the [private
+bus test](#pixel-8-root-port-class-result), Linux sees class `060400`
+and revision 1. The hardware class stays zero.
+
+Once the controller is isolated and the UFS and port locks have been
+released, the kernel [creates a temporary root bus][root-create] with
+no address windows or firmware parent. It holds the rescan and removal
+lock from creation to teardown. Configuration callbacks are available
+only to the calling task, on that bus and function zero. They have no
+MMIO mapping. Reads must be aligned, inside the captured fields and
+within a 512-read budget. The bus has no MSI delivery, extended space
+or native LTR. The [single-device scan][single-scan] registers one
+device. The driver never enables binding or scans a subordinate bus.
+
+| Phase | Expected configuration writes to the RAM copy |
+| --- | --- |
+| Discovery | The 14 [root setup requests](#root-setup-under-reset), including all five measured size responses |
+| Power management | One `8008` request at PMCSR, leaving `0008` in the copy |
+| Removal | One more `8008` request during [device stop][root-stop-device] |
+
+The scan must finish with the expected identity, BAR and ROM sizes,
+capabilities, D0, retry visibility and INTx mask support. A failed scan
+still goes through [stop][root-stop] and [removal][root-remove]. The
+callbacks close before removal and the initial host bridge reference
+is released afterward. The driver checks that the bus is gone.
+
+On a fresh USB image, follow the [release preflight](#one-endpoint-reset-release)
+with `--wlan-pci-test`. Check that the PCI bus and device lists are
+empty before and after the request. Return to the regular image afterward.
+
+```sh
+ssh "$pixel" 'ls -A /sys/class/pci_bus /sys/bus/pci/devices'
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-root-scan'
+ssh "$pixel" sh -s -- --expect root-scan < tools/shiba-wlan-pcie.sh
+ssh "$pixel" 'ls -A /sys/class/pci_bus /sys/bus/pci/devices'
+```
+
+The [host model](../tests/wlan-reference/root-scan-model.c) runs the
+driver callbacks and the target PME helper with simulated PCI objects.
+It exercises 58 snapshot faults, 60 request mutations, absent devices,
+registration errors, extra or missing stop requests, stale accesses
+and a bus still visible after removal.
+
+### Pixel 8 root scan result
+
+On the Pixel the native PCI core registered the RAM-backed function
+as a PCIe Root Port on a temporary bus. The core logged the expected
+1 MiB BAR, 64 KiB ROM and PME support from D0, D3hot and D3cold.
+The memory ranges reflect the measured size masks applied to a
+copy with zero base addresses. Linux did not assign resources.
+
+```text
+PCI host bridge to bus 0000:00
+pci 0000:00:00.0: [144d:a5a5] type 01 class 0x060400 PCIe Root Port
+Root scan id=a5a5144d class=06040001 cfg=256 reads=103 setup=15 stop=1 hw_writes=0 removed=1
+```
+
+The 103 reads include the stop phase. The 15 setup writes and the
+separate stop write matched in order. The PCI device and bus lists
+were empty before and after. UART matched all 23 driver records.
+PERST stayed low across 182 pin samples, including 17 as an output.
+All eight isolation checks passed. The radio remained off and the
+scan had no access to the BCM4398.
+The regular USB image read PMU `3ec8` as `000000c0` twice before
+and twice after the trial. Automatic unlock and the 1 MiB USB echo
+passed on both boots. All 36 boot ranges and the slot flags matched.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -7906,6 +7980,10 @@ writes and device registration. The temporary actions leave those
 steps to a future host driver.
 
 [single-scan]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2780
+[root-create]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L3233
+[root-stop-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/remove.c#L20
+[root-stop]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/remove.c#L142
+[root-remove]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/remove.c#L162
 [device-register]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2726
 [init-caps]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2650
 [init-pm]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3194
@@ -8073,12 +8151,12 @@ steps to a future host driver.
    decoding and bus mastering off.
    The [root setup test](#pixel-8-root-setup-result) reproduced
    the first 14 writes and checked PMCSR without writing it.
-   Next, gate the root bus configuration callbacks on the measured
-   request sequence. Handle the PMCSR acknowledgement separately
-   and stop on any unexpected access. Test cleanup after partial
-   registration before allowing a root-only scan. Review
-   [other scan effects](#boundary-before-enumeration) before exposing
-   the endpoint.
+   The [snapshot scan](#pixel-8-root-scan-result) confirmed root
+   registration, a second PME acknowledgement during removal and
+   cleanup. Next, exercise a subordinate bus and the BCM4398
+   configuration snapshot together. Check endpoint removal before
+   root removal. Account for the [remaining scan effects](#boundary-before-enumeration)
+   before forwarding any configuration writes to hardware.
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.

@@ -188,7 +188,12 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-clock.h").write_text("\n".join(clock_parts))
     (out / "pci-l1ss.h").write_text("\n".join(l1ss_parts))
     (out / "pci-vc.h").write_text("\n".join(vc_parts))
-    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc"):
+    stop = between((pci / "remove.c").read_text(), "static void pci_stop_dev(", "static void pci_destroy_dev(")
+    assert stop.index("pci_pme_active(dev, false)") < stop.index("pci_dev_test_and_clear_added(dev)")
+    (out / "root-pme.h").write_text(between(core, "static void __pci_pme_active(", "\n/**"))
+    (out / "shiba-wlan-root-scan.h").write_text(
+        (kernel / "drivers/soc/samsung/shiba-wlan-root-scan.h").read_text())
+    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),

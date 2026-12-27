@@ -170,8 +170,11 @@ The [combined root test](docs/wlan-pcie.md#pixel-8-root-setup-result)
 reproduced Linux's first 14 configuration writes in order, verified
 all five masks and restored the original values. It checked the
 15th request by reading power status to avoid clearing a wake event.
-PCI enumeration on the Pixel, interrupt delivery and Wi-Fi networking
-remain untested.
+The Pixel's PCI core [registered and removed the root port](docs/wlan-pcie.md#pixel-8-root-scan-result)
+using a snapshot of the controller. All 16 configuration writes
+stayed in RAM, including a second wake acknowledgement at removal.
+BCM4398 enumeration, interrupt delivery and Wi-Fi networking remain
+untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

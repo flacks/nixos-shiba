@@ -15,11 +15,11 @@ case "$#:$*" in
     '2:--expect powered-source'|'2:--expect powered-reset'|'2:--expect powered-cal'|\
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
-    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|'2:--expect bridge-size'|'2:--expect bridge-serr'|'2:--expect bridge-rrs'|'2:--expect bridge-intx'|'2:--expect root-setup'|\
+    '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|'2:--expect bridge-size'|'2:--expect bridge-serr'|'2:--expect bridge-rrs'|'2:--expect bridge-intx'|'2:--expect root-setup'|'2:--expect root-scan'|\
     '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect rom-size'|'2:--expect extcfg'|'2:--expect pcie-ctl'|'2:--expect rcb'|'2:--expect ep-intx'|'2:--expect retrain'|'2:--expect common-clock'|'2:--expect pci-ext'|'2:--expect pci-vc'|'2:--expect pci-read'|'2:--expect pme'|'2:--expect l1ss'|'2:--expect extcaps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,bridge-serr,bridge-rrs,bridge-intx,root-setup,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,rcb,ep-intx,retrain,common-clock,pci-ext,pci-vc,pci-read,pme,l1ss,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,bridge-serr,bridge-rrs,bridge-intx,root-setup,root-scan,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,rcb,ep-intx,retrain,common-clock,pci-ext,pci-vc,pci-read,pme,l1ss,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -287,6 +287,12 @@ training_records() {
             next
         }
         /^root-setup$/ {print "invalid"; next}
+        /^Root scan / {
+            exact = ($0 == "Root scan id=a5a5144d class=06040001 cfg=256 reads=103 setup=15 stop=1 hw_writes=0 removed=1")
+            print (exact ? "root-scan" : "invalid")
+            next
+        }
+        /^root-scan$/ {print "invalid"; next}
         /^PCI read / {
             exact = ($0 == "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=53 ep=69 writes=0 cmd=0")
             print (exact ? "pci-buses" : "invalid")
@@ -726,7 +732,7 @@ status
                 s/^PHY isolated again, pll=[0-9a-f]{8} status=[0-9a-f]{8} level=[0-9a-f]{8} source=[0-9a-f]{8}$/phy/' |
         tr '\n' '/' |
         sed -E '/\/timing-cycle\//!s@/fixed-@/@g
-                /\/(atu-stage|atu-toggle|bridge-mem|bridge-size|bridge-serr|bridge-rrs|bridge-intx|root-setup)\//!s@/safe-@/@g
+                /\/(atu-stage|atu-toggle|bridge-mem|bridge-size|bridge-serr|bridge-rrs|bridge-intx|root-setup|root-scan)\//!s@/safe-@/@g
                 s@/mnak-pulse/((status/[^/]+/){13})baseline/@/state-pulse/\1baseline/@
                 s@/train-pulse/(train-l0|train-timeout)/((status/[^/]+/){13})baseline/@/complete-\1/\2baseline/@
                 s@/train-pulse/train-l0/route-link/route-atu/((status/[^/]+/){13})baseline/@/complete-route/\1baseline/@
@@ -860,6 +866,11 @@ status
         case "$result" in
             "$bridge_intx/"*) ;;
             *) fail 'incomplete INTx mask or restoration' ;;
+        esac
+    elif [ "$expected" = root-scan ]; then
+        case "$result" in
+            "$atu_idle/"*"/perst/root-scan/") ;;
+            *) fail 'incomplete root scan or removal' ;;
         esac
     elif [ "$expected" = root-setup ]; then
         case "$result" in
@@ -999,10 +1010,12 @@ status
         "$bridge_rrs/locks/clocks/cal-isolated/perst/"|\
         "$bridge_intx/locks/clocks/cal-isolated/perst/"|\
         "$root_setup/locks/clocks/cal-isolated/perst/"|\
+        "$atu_idle/locks/clocks/cal-isolated/perst/root-scan/"|\
         "$bridge_serr/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$bridge_rrs/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$bridge_intx/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$root_setup/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
+        "$atu_idle/cal/closed/unlocked/reset/calibrated/idle/perst/root-scan/"|\
         "$bridge/locks/clocks/cal-isolated/perst/"|\
         "$bridge/cal/closed/unlocked/reset/calibrated/idle/perst/"|\
         "$timing/locks/clocks/cal-isolated/perst/"|\
