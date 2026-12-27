@@ -144,28 +144,34 @@ in place. Exercise the original race and the corrected path with
 python3 -IB tests/wlan-tx.py /path/to/unpatched/bcm4398
 ```
 
-Two boots of the same corrected client image passed the following
+Three boots of the same corrected client image passed the following
 checks on one Pixel 8 and one US network. These are short local tests.
 The station acquired an IPv4 address on each join. Each reconnect
 required both disassociation and lease removal before another join.
 
-| Check | First boot | Second boot |
-| --- | ---: | ---: |
-| Station launches with the same saved profile | 2 | 1 |
-| Disconnect and reconnect cycles | 4 | 4 |
-| Paired iperf3 runs | 6 | 5 |
-| RX and TX errors or drops reported by wlan0 | 0 | 0 |
+| Check | First boot | Second boot | Third boot |
+| --- | ---: | ---: | ---: |
+| Station launches with the same saved profile | 2 | 1 | 1 |
+| Disconnect and reconnect cycles | 4 | 4 | 2 |
+| Paired iperf3 runs | 6 | 5 | 3 |
+| RX and TX errors or drops reported by wlan0 | 0 | 0 | 0 |
 
 The first boot included a complete service stop and relaunch without
-cycling the radio. Across all eleven runs, median TCP throughput was
-420 Mbit/s from the Pixel and 418 Mbit/s to it. The IPv4 and IPv6
+cycling the radio. Across all fourteen runs, median TCP throughput was
+420 Mbit/s from the Pixel and 419 Mbit/s to it. The IPv4 and IPv6
 firewall rules each blocked TCP port 22 on wlan0 while USB SSH stayed
 available. The NixOS profile now opens SSH only on usb0. The station
 also installs a guard for older installations.
 
-Both radio shutdowns released the MSI vector, both PCI buses and the
-memory aperture. Pin state returned to baseline. All 36 boot ranges
-matched, a 16 MiB storage read matched its original digest, and a
-1 MiB USB echo passed on each boot. There were no new kernel faults.
+The first two boots ended with radio shutdown. Both released the MSI
+vector, PCI buses and memory aperture and restored the original pin
+state. The [paired loader](wlan-boot.md) restarted directly into the
+client kernel, returned to the ordinary kernel, then loaded the client
+again. The third boot stayed connected for the final storage and USB
+checks.
+
+On all three boots the 36 boot ranges were unchanged, a 16 MiB storage
+read matched its original digest and a 1 MiB USB echo passed. There
+were no new kernel faults.
 Further qualification is needed for long idle periods, loss of AP
 coverage, system suspend and other networks.
