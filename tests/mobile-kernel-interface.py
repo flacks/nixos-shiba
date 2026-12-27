@@ -7,8 +7,8 @@ repo=Path(__file__).resolve().parents[1]
 adapter=repo/'pkgs/kernel-mobile'
 if not (adapter/'default.nix').is_file():
     raise SystemExit('Mobile kernel package interface is missing')
-expr='import '+str(repo/'tests/mobile-kernel-interface.nix')+' { nixpkgs = /nix/store/q2n6j7zr3dj0487amp5r11rail9bcmgn-source; repository = /home/jean/Sources/nixos-shiba; adapter = '+str(adapter)+'; }'
-r=subprocess.run(['rtk','proxy','nix','eval','--offline','--impure','--json',
+expr='import '+str(repo/'tests/mobile-kernel-interface.nix')+' { nixpkgs = /nix/store/q2n6j7zr3dj0487amp5r11rail9bcmgn-source; repository = '+str(repo)+'; adapter = '+str(adapter)+'; }'
+r=subprocess.run(['nix','eval','--offline','--impure','--json',
                   '--option','allow-import-from-derivation','false','--expr',expr],capture_output=True,text=True)
 if r.returncode:
     print(r.stderr)

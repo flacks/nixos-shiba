@@ -96,7 +96,7 @@ def ssh_command(artifacts, command, tty=False, *, alias='shiba-watchdog-core-78'
             '-o', 'UserKnownHostsFile=' + str(artifacts/'ssh-known_hosts'),
             '-o', 'HostKeyAlias='+alias, '-o', 'HostKeyAlgorithms=ssh-ed25519',
             '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
-            '-o', 'UpdateHostKeys=no', '-i', '/home/jean/.ssh/id_ed25519',
+            '-o', 'UpdateHostKeys=no', '-i', str(Path.home() / '.ssh' / 'id_ed25519'),
             '-tt' if tty else '-T', 'root@172.16.88.2', command]
 
 def main(*, profile=None, observer=None, observation_field='watchdog_observation'):

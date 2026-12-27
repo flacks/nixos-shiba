@@ -91,7 +91,7 @@ python3 -B tools/acpm_descriptor_map.py \
   tests/fixtures/shiba-acpm-descriptors.json \
   tests/fixtures/shiba-acpm-consumers.json
 python3 -B tests/acpm-vendor-buffer.py \
-  /home/jean/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-async-map-48 \
+  "$HOME/Sources/linux/pixel8-shiba/artifacts/mainline-acpm-async-map-48" \
   --output-dir /tmp/shiba-vendor-buffer-new
 ```
 

@@ -14,7 +14,6 @@ import subprocess
 
 NIXPKGS = Path('/nix/store/q2n6j7zr3dj0487amp5r11rail9bcmgn-source')
 BASE = Path('/nix/store/v9y22pldn3cndv29zcb1s7683p49ml5h-mobile-nixos-shiba-static-network')
-CANONICAL = Path('/home/jean/Sources/nixos-shiba')
 BASELINE_REVISION = 'b4100e1d065fd40d8799aae29b56718aec08a03b'
 RUBY = '/nix/store/x5y7r23d2j2g0rq7dqfvka9zqc3qfhz8-ruby-3.3.10/bin/ruby'
 
@@ -31,7 +30,7 @@ def main():
     records = []
 
     def run(name, command, *, cwd=None):
-        result = subprocess.run(['rtk', 'proxy', *command], cwd=cwd, capture_output=True,
+        result = subprocess.run(command, cwd=cwd, capture_output=True,
                                 text=True, timeout=180, env={**os.environ, 'GEM_HOME': '', 'GEM_PATH': ''})
         record = dict(name=name, command=command, exit=result.returncode,
                       stdout=result.stdout, stderr=result.stderr)
@@ -70,7 +69,7 @@ def main():
                        str(source / 'boot/init/tasks/switch_root.rb')])
     run('native-controller-timeout', ['python3', '-B', str(repo / 'tests/mobile-device-ssh-timeout.py')])
     run('raw-kernel-interface', ['python3', '-B', str(repo / 'tests/mobile-kernel-interface.py')])
-    k = evaluate('kernel-requirements', f'import {repo}/tests/mobile-device-kernel.nix {{ nixpkgs = {NIXPKGS}; repository = {CANONICAL}; mobileSource = {source}; }}')
+    k = evaluate('kernel-requirements', f'import {repo}/tests/mobile-device-kernel.nix {{ nixpkgs = {NIXPKGS}; repository = {repo}; mobileSource = {source}; }}')
     assert k['hasOption'] and not k['valid']['failures'] and k['valid']['requirements'] > 0
     assert k['legacy']['requirements'] == 0 and k['legacy']['failures']
     assert any('BLK_DEV_BSG' in x for x in k['incompatible']['failures'])
@@ -91,8 +90,8 @@ def main():
         else:
             assert '/sys/fs/cgroup' not in ssh['specialFileSystems'] and marker not in script
     packages = evaluate('package-identities', f'''
-      let inputs = (builtins.getFlake "{CANONICAL}").inputs;
-          old = (builtins.getFlake "git+file://{CANONICAL}?rev={BASELINE_REVISION}").packages.aarch64-linux;
+      let inputs = (builtins.getFlake "{repo}").inputs;
+          old = (builtins.getFlake "git+file://{repo}?rev={BASELINE_REVISION}").packages.aarch64-linux;
           new = import {repo}/packages.nix {{ inherit inputs; }};
           ids = p: builtins.mapAttrs (_: v: {{ drv=v.drvPath; out=v.outPath; }}) p;
       in {{ old=ids old; new=ids new; }}''')
@@ -102,7 +101,7 @@ def main():
     assert all(packages['new'][name] == value for name, value in packages['old'].items()), 'Existing package derivations changed'
     products = evaluate('full-products', f'''
       let e = import {repo}/nix/evaluate-shiba.nix {{
-        inputs = (builtins.getFlake "{CANONICAL}").inputs;
+        inputs = (builtins.getFlake "{repo}").inputs;
         mobileSource = {source};
         authorizedKeys = [ (builtins.readFile {args.authorized_key.resolve()}) ];
         dtb = {args.dtb.resolve()};
@@ -136,7 +135,7 @@ def main():
         def ram_module(name, configuration='{ }'):
             return evaluate('ram-module-' + name, f'''
               import {repo}/tests/mobile-ram-root.nix {{
-                inputs=(builtins.getFlake "{CANONICAL}").inputs;
+                inputs=(builtins.getFlake "{repo}").inputs;
                 repository={repo}; mobileSource={source}; dtb={args.dtb.resolve()};
                 authorizedKey={args.authorized_key.resolve()}; includeProducts=false;
                 configuration={configuration}; }}''')

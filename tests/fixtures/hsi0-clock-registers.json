@@ -1,6 +1,6 @@
 {
   "commit": "057ab18a9cc0e318538b419eafc565a7fbe1d320",
-  "source": "/home/jean/Sources/linux/pixel8-shiba/references/downstream-zuma-cmucal-sfr-android16.c",
+  "source": "references/downstream-zuma-cmucal-sfr-android16.c",
   "source_sha256": "416330f44d8a37b6509f448905d788b252834fca284c7a43cb35da27871d0429",
   "registers": [
     {

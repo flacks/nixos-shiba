@@ -1,5 +1,5 @@
 {
-  "source_path": "/home/jean/Sources/linux/pixel8-shiba/artifacts/early-boot/shiba-b0-b1-ipop-mp1.dts",
+  "source_path": "artifacts/early-boot/shiba-b0-b1-ipop-mp1.dts",
   "sha256": "676cfcae87eb4f81ef3cde406d0751fa95a311b4195ea0d1b285dcbc66964bd9",
   "source_scope": "reference decompiled GrapheneOS2026100601 DT; not live GrapheneOS2026102101 ownership",
   "clients": [
