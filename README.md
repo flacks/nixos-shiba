@@ -173,8 +173,10 @@ all five masks and restored the original values. It checked the
 The Pixel's PCI core [registered and removed the root port](docs/wlan-pcie.md#pixel-8-root-scan-result)
 using a snapshot of the controller. All 16 configuration writes
 stayed in RAM, including a second wake acknowledgement at removal.
-BCM4398 enumeration, interrupt delivery and Wi-Fi networking remain
-untested.
+A [paired snapshot scan](docs/wlan-pcie.md#pixel-8-bcm4398-scan-result)
+registered the BCM4398 on bus 1 and verified all three BAR sizes.
+Linux removed the endpoint before the bridge. Live registration,
+interrupt delivery and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

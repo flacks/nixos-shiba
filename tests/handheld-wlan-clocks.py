@@ -762,6 +762,8 @@ root_setup_setter = source[source.index("static int shiba_wlan_root_setup_set"):
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_root_setup_fops")]
 root_scan_setter = source[source.index("static int shiba_wlan_root_scan_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_root_scan_fops")]
+ep_scan_setter = source[source.index("static int shiba_wlan_ep_scan_set"):source.index(
+    "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_ep_scan_fops")]
 pme_setter = source[source.index("static int shiba_wlan_pme_set"):source.index(
     "DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_pme_fops")]
 selector_setter = source[source.index("static int shiba_wlan_selector_set"):source.index(
@@ -825,7 +827,7 @@ struct shiba_wlan_elbi { u32 dummy; };
 static int scans;
 static int shiba_root_enumerate(void)
 {
-    assert(ACTION == SHIBA_WLAN_ROOT_SCAN && calls == 1 && !RESULT && !scans);
+    assert((ACTION == SHIBA_WLAN_ROOT_SCAN || ACTION == SHIBA_WLAN_EP_SCAN) && calls == 1 && !RESULT && !scans);
     scans++;
     return 0;
 }
@@ -842,11 +844,13 @@ int main(void)
     assert(shiba_wlan_pci_vc_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_root_setup_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_root_scan_set(NULL, 1) == -EOPNOTSUPP);
+    assert(shiba_wlan_ep_scan_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_pci_ext_set(NULL, 1) == -EOPNOTSUPP);
     aspm_configured = aspm_enabled = 1;
     assert(shiba_wlan_pci_vc_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_root_setup_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_root_scan_set(NULL, 1) == -EOPNOTSUPP);
+    assert(shiba_wlan_ep_scan_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_pci_ext_set(NULL, 1) == -EOPNOTSUPP);
     assert(!calls);
     aspm_enabled = 0;
@@ -913,6 +917,7 @@ int main(void)
     assert(shiba_wlan_pci_vc_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_root_setup_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_root_scan_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_ep_scan_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_pci_ext_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_pme_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_selector_set(NULL, 0) == -EINVAL);
@@ -1039,6 +1044,8 @@ int main(void)
         assert(shiba_wlan_root_setup_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_ROOT_SCAN)
         assert(shiba_wlan_root_scan_set(NULL, 1) == RESULT);
+    else if (ACTION == SHIBA_WLAN_EP_SCAN)
+        assert(shiba_wlan_ep_scan_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_PCI_EXT)
         assert(shiba_wlan_pci_ext_set(NULL, 1) == RESULT);
     else if (ACTION == SHIBA_WLAN_PME)
@@ -1161,7 +1168,8 @@ int main(void)
     assert(shiba_wlan_pci_vc_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_root_setup_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_root_scan_set(NULL, 1) == -EALREADY);
-    assert(scans == (ACTION == SHIBA_WLAN_ROOT_SCAN && !RESULT));
+    assert(shiba_wlan_ep_scan_set(NULL, 1) == -EALREADY);
+    assert(scans == ((ACTION == SHIBA_WLAN_ROOT_SCAN || ACTION == SHIBA_WLAN_EP_SCAN) && !RESULT));
     assert(shiba_wlan_pci_ext_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_pme_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_selector_set(NULL, 1) == -EALREADY);
@@ -1250,6 +1258,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_PCI_VC"), ("-EIO", "SHIBA_WLAN_PCI_VC"),
                              ("0", "SHIBA_WLAN_ROOT_SETUP"), ("-EIO", "SHIBA_WLAN_ROOT_SETUP"),
                              ("0", "SHIBA_WLAN_ROOT_SCAN"), ("-EIO", "SHIBA_WLAN_ROOT_SCAN"),
+                             ("0", "SHIBA_WLAN_EP_SCAN"), ("-EIO", "SHIBA_WLAN_EP_SCAN"),
                              ("0", "SHIBA_WLAN_PCI_EXT"), ("-EIO", "SHIBA_WLAN_PCI_EXT"),
                              ("0", "SHIBA_WLAN_PME"), ("-EIO", "SHIBA_WLAN_PME"),
                              ("0", "SHIBA_WLAN_SELECTOR"), ("-EIO", "SHIBA_WLAN_SELECTOR"),
@@ -1287,7 +1296,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        powered_sequence_setter + retain_setter + release_setter + mode_setter +
                        linkdown_setter + pending_setter + qch_setter + mnak_setter + port_setter +
                        cal_port_setter + timing_port_setter + link_state_setter + bridge_setter + train_setter +
-                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + rom_setter + rom_size_setter + extcfg_setter + extcaps_setter + pcie_ctl_setter + rcb_setter + ep_intx_setter + common_clock_setter + retrain_setter + l1ss_setter + pci_read_setter + pci_ext_setter + pci_vc_setter + root_setup_setter + root_scan_setter + pme_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + erom2_setter + erom2_cores_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + bridge_size_setter + bridge_serr_setter + bridge_rrs_setter + bridge_intx_setter + trigger,
+                       route_setter + id_setter + header_setter + inventory_setter + caps_setter + rom_setter + rom_size_setter + extcfg_setter + extcaps_setter + pcie_ctl_setter + rcb_setter + ep_intx_setter + common_clock_setter + retrain_setter + l1ss_setter + pci_read_setter + pci_ext_setter + pci_vc_setter + root_setup_setter + root_scan_setter + ep_scan_setter + pme_setter + selector_setter + page_setter + chipid_setter + erom_setter + oobr_setter + coreinfo_setter + erom1_setter + erom2_setter + erom2_cores_setter + oobr_cores_setter + bars_setter + assign_setter + layout_setter + decode_setter + windows_setter + atu_stage_setter + atu_toggle_setter + bridge_mem_setter + bridge_size_setter + bridge_serr_setter + bridge_rrs_setter + bridge_intx_setter + trigger,
                        text=True, check=True)
         subprocess.run([exe], check=True)
 controls = re.findall(r'debugfs_create_file\("shiba-wlan-[\w-]+", 0200, NULL, NULL,\s+&shiba_wlan_(\w+)_fops', source)

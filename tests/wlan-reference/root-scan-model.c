@@ -33,19 +33,28 @@ typedef uint32_t u32;
 struct task_struct { int dummy; };
 static struct task_struct owner, other, *current = &owner;
 struct pci_host_bridge { int native_ltr; };
-struct pci_bus { struct pci_host_bridge *bridge; unsigned bus_flags; };
+struct pci_bus {
+    struct pci_host_bridge *bridge;
+    struct pci_dev *self;
+    struct pci_bus *parent;
+    unsigned bus_flags, number;
+};
 struct pci_ops {
     int (*read)(struct pci_bus *, unsigned, int, int, u32 *);
     int (*write)(struct pci_bus *, unsigned, int, int, u32);
+    void (*remove_bus)(struct pci_bus *);
 };
 struct pci_dev {
-    bool dev, driver, subordinate, config_rrs_sv, broken_intx_masking, pme_support;
+    bool dev, driver, config_rrs_sv, broken_intx_masking, pme_support;
+    struct pci_bus *bus, *subordinate;
+    int subsystem_vendor, subsystem_device;
     int vendor, device, class, revision, hdr_type, cfg_size, pcie_cap, pm_cap, msi_cap;
     int current_state;
     unsigned int len[7];
 };
-static struct pci_bus bus, wrong_bus;
-static struct pci_dev port;
+static struct pci_bus bus, wrong_bus, child;
+static struct pci_dev port, ep;
+static bool combined, child_registered, ep_scanned;
 static struct pci_host_bridge host;
 static struct pci_ops *ops;
 static int errors, reports, locked, created, stopped, removed, freed;
@@ -53,7 +62,24 @@ static unsigned int fault, index_fault, changes, samples;
 static u32 live[64], saved[64];
 enum { OK, NO_HOST, NO_FUNCTION, BAD_OFFSET, BAD_WIDTH, BAD_VALUE, MISSING,
        WRONG_CLASS, BOUND, CHILD, UNREGISTERED, BAD_SIZE, BAD_PM, LINGER,
-       EXTRA, NO_STOP, EARLY_STOP, OTHER_FUNCTION, UNSUPPORTED, OVER_LIMIT };
+       EXTRA, NO_STOP, EARLY_STOP, OTHER_FUNCTION, UNSUPPORTED, OVER_LIMIT,
+       CHILD_CONFLICT, NO_CHILD, FAILED_CHILD, CHILD_GONE, NO_EP, EP_LINGER,
+       WRONG_SUBSYSTEM, EP_BAD_SIZE,
+       REVERSE_STOP, NO_EP_STOP, NO_CHILD_REMOVE, REVERSE_REMOVE };
+
+static u32 endpoint[64], original[64];
+static unsigned ep_samples, ep_failure, ep_change;
+
+static int read_ep(void *ctx, u32 off, u32 *value)
+{
+    assert(ctx == endpoint && !(off & 3));
+    assert(off <= 0x24 || off == 0x2c || off == 0x30 || off == 0x34 || off == 0x3c ||
+           off == 0x48 || off == 0x4c || off == 0x58 || off == 0x68 ||
+           (off >= 0xac && off <= 0xbc) || (off >= 0xd0 && off <= 0xd8));
+    if (++ep_samples == ep_failure) return -EIO;
+    *value = endpoint[off/4] ^ (ep_change == ep_samples);
+    return 0;
+}
 
 static u32 readl(void *addr)
 {
@@ -83,13 +109,42 @@ static struct pci_bus *pci_create_root_bus(void *parent, int number, struct pci_
 #define pci_resource_len(d, i) ((d)->len[i])
 static struct pci_bus *pci_find_bus(int domain, int number)
 {
-    assert(locked && freed && domain == 7 && !number);
-    return fault == LINGER ? &bus : NULL;
+    assert(locked && domain == 7 && (number == 0 || number == 1));
+    if (number) {
+        if (removed) return fault == EP_LINGER ? &child : NULL;
+        if (fault == CHILD_CONFLICT) return &child;
+        return child_registered && fault != CHILD_GONE ? &child : NULL;
+    }
+    return ((!removed && created) || (removed && fault == LINGER)) ? &bus : NULL;
+}
+static struct pci_bus *pci_add_new_bus(struct pci_bus *b, struct pci_dev *dev, int number)
+{
+    u32 v;
+    assert(locked && b == &bus && number == 1 && dev == &port && !dev->subordinate);
+    assert(fault != CHILD_CONFLICT);
+    if (fault == NO_CHILD) return NULL;
+    child = (struct pci_bus){.number = 1, .parent = b, .self = dev, .bus_flags = b->bus_flags};
+    /* pci_set_bus_speed() reads the parent before registering the child. */
+    assert(!ops->read(b, 0, 0x7c, 4, &v));
+    assert(!ops->read(b, 0, 0x82, 2, &v));
+    assert(!ops->read(b, 0, 0xa2, 2, &v));
+    dev->subordinate = &child;
+    if (fault == FAILED_CHILD) return NULL;
+    child_registered = true;
+    return &child;
 }
 static void pci_remove_root_bus(struct pci_bus *b)
 {
     assert(b == &bus && stopped && locked && !removed++);
     assert(ops->write(b, 0, 4, 2, 0) == PCIBIOS_SET_FAILED);
+    if (fault == REVERSE_REMOVE) ops->remove_bus(b);
+    if (child_registered) {
+        assert(port.subordinate == &child);
+        assert(ops->write(&child, 0, 4, 2, 0) == PCIBIOS_SET_FAILED);
+        if (fault != NO_CHILD_REMOVE) ops->remove_bus(&child);
+        port.subordinate = NULL;
+    }
+    if (fault != REVERSE_REMOVE) ops->remove_bus(b);
 }
 static void pci_free_host_bridge(struct pci_host_bridge *h)
 {
@@ -99,54 +154,108 @@ static void pci_stop_root_bus(struct pci_bus *);
 static struct pci_dev *pci_scan_single_device(struct pci_bus *, int);
 #include "shiba-wlan-root-scan.h"
 
+/* Run the same route checks around the root capture as on the Pixel. */
+struct shiba_phy_io { u32 *bridge; };
+static struct shiba_phy_io regs = { .bridge = live };
+static unsigned checks, fail_check;
+
+static int shiba_cfg_check(struct shiba_phy_io *io, bool live_route, bool enabled)
+{
+    assert(io == &regs && live_route && enabled && !ep_samples);
+    assert(checks < 2 && samples == (checks ? 58 : 0));
+    return ++checks == fail_check ? -EIO : 0;
+}
+
+static int shiba_cfg_word(struct shiba_phy_io *io, u32 off, u32 *value)
+{
+    assert(io == &regs && checks == 2 && samples == 58);
+    return read_ep(endpoint, off, value);
+}
+
+#include "scan-capture.h"
+
 static void pci_read_config_word(struct pci_dev *dev, int pos, u16 *value)
 {
     u32 v;
-    assert(dev == &port);
-    ops->read(&bus, 0, pos, 2, &v);
+    assert(dev == &port || dev == &ep);
+    ops->read(dev->bus, 0, pos, 2, &v);
     *value = v;
 }
 static void pci_write_config_word(struct pci_dev *dev, int pos, u16 value)
 {
-    assert(dev == &port);
-    ops->write(&bus, 0, pos, 2, value);
+    assert(dev == &port || dev == &ep);
+    ops->write(dev->bus, 0, pos, 2, value);
 }
 #include "root-pme.h"
 
 static struct pci_dev *pci_scan_single_device(struct pci_bus *b, int fn)
 {
+    static const struct root_request ep_requests[] = {
+        {4, 2, 0x400}, {4, 2, 0}, {0x10, 4, ~0U}, {0x10, 4, 4}, {0x14, 4, ~0U}, {0x14, 4, 0},
+        {0x18, 4, ~0U}, {0x18, 4, 4}, {0x1c, 4, ~0U}, {0x1c, 4, 0}, {0x20, 4, ~0U}, {0x20, 4, 12},
+        {0x24, 4, ~0U}, {0x24, 4, 0}, {0x30, 4, 0xfffff800}, {0x30, 4, 0},
+        {0xbc, 2, 0}, {0x4c, 2, 0xc008}
+    };
+    static const u32 ep_results[] = {
+        0x400, 0, 0xffff0004, 4, ~0U, 0, 0xffc00004, 4, ~0U, 0,
+        0xfff0000c, 12, ~0U, 0, 0, 0, 0, 0x4008
+    };
+    static const u32 results[] = {
+        0x10, 0x400, 0, 0xfff00004, 4, ~0U, 0, 0xffff0000, 0, 0xe0f0, 0, ~0U, 0, 2, 8
+    };
+    bool downstream = b == &child;
+    struct shiba_root_image *image = downstream ? &shiba_ep : &shiba_root;
+    struct pci_dev *dev = downstream ? &ep : &port;
+    const u32 *expected = downstream ? ep_results : results;
+    unsigned count = downstream ? ARRAY_SIZE(ep_requests) : ARRAY_SIZE(root_requests);
     u32 v;
-    assert(locked && b == &bus && !fn && !host.native_ltr && b->bus_flags == 9);
-    assert(shiba_root.owner == current && shiba_root.bus == b);
+    assert(locked && (b == &bus || child_registered) && !fn && !host.native_ltr && b->bus_flags == 9);
+    assert(shiba_root.owner == current && image->bus == b);
     current = &other;
     assert(ops->read(b, 0, 0, 4, &v) && v == ~0U);
     assert(ops->write(b, 0, 0x8c, 2, 0x10));
     current = &owner;
     assert(ops->read(&wrong_bus, 0, 0, 4, &v) && !shiba_root.failed);
-    if (fault == NO_FUNCTION) return NULL;
-    assert(!ops->read(b, 0, 0, 4, &v) && v == 0xa5a5144d);
-    assert(!ops->read(b, 0, 8, 4, &v) && v == 0x06040001);
-    assert(!ops->read(b, 0, 0xb, 1, &v) && v == 6);
+    if (fault == NO_FUNCTION || (downstream && fault == NO_EP)) return NULL;
+    assert(!ops->read(b, 0, 0, 4, &v) && v == (downstream ? 0x444414e4 : 0xa5a5144d));
+    assert(!ops->read(b, 0, 8, 4, &v) && v == (downstream ? 0x02800003 : 0x06040001));
+    assert(!ops->read(b, 0, 0xb, 1, &v) && v == (downstream ? 2 : 6));
     assert(!ops->read(b, 0, 6, 2, &v) && v == 0x10);
-    if (fault == OTHER_FUNCTION) assert(ops->read(b, 1, 4, 2, &v));
-    if (fault == UNSUPPORTED) assert(ops->read(b, 0, 0x90, 4, &v));
-    if (fault == OVER_LIMIT) {
-        while (shiba_root.reads < 512) assert(!ops->read(b, 0, 0, 4, &v));
-        assert(ops->read(b, 0, 0, 4, &v));
+    if (downstream) {
+        assert(!ops->read(&bus, 0, 0x80, 2, &v));
+        ep_scanned = true;
+        ep = (struct pci_dev){
+            .bus = b, .dev = true, .vendor = 0x14e4, .device = 0x4444, .class = 0x028000,
+            .subsystem_vendor = 0x14e4, .subsystem_device = fault == WRONG_SUBSYSTEM ? 0 : 0x4398,
+            .revision = 3, .cfg_size = 256, .pcie_cap = 0xac, .pm_cap = 0x48, .msi_cap = 0x58,
+            .pme_support = true, .len = {0x10000, [2] = 0x400000, [4] = fault == EP_BAD_SIZE ? 0 : 0x100000},
+        };
+    } else {
+        port = (struct pci_dev){
+            .bus = b, .dev = true, .vendor = 0x144d, .device = 0xa5a5, .class = 0x060400,
+            .revision = 1, .hdr_type = 1, .cfg_size = 256, .pcie_cap = 0x70,
+            .pm_cap = 0x40, .msi_cap = 0x50, .config_rrs_sv = true, .pme_support = true,
+            .len = {0x100000, [6] = 0x10000},
+        };
     }
-    port = (struct pci_dev){
-        .dev = fault != UNREGISTERED, .driver = fault == BOUND, .subordinate = fault == CHILD,
-        .vendor = 0x144d, .device = 0xa5a5, .class = fault == WRONG_CLASS ? 0 : 0x060400,
-        .revision = 1, .hdr_type = 1, .cfg_size = 256, .pcie_cap = 0x70,
-        .pm_cap = 0x40, .msi_cap = 0x50, .config_rrs_sv = true, .pme_support = true,
-        .current_state = fault == BAD_PM, .len = {fault == BAD_SIZE ? 0 : 0x100000, [6] = 0x10000},
-    };
-    static const u32 results[] = {
-        0x10, 0x400, 0, 0xfff00004, 4, ~0U, 0, 0xffff0000, 0, 0xe0f0, 0, ~0U, 0, 2, 8
-    };
-    for (unsigned i = 0; i < ARRAY_SIZE(root_requests); i++) {
-        struct root_request r = root_requests[i];
-        if (i == index_fault) {
+    bool test = downstream == combined;
+    if (test) {
+        if (fault == UNREGISTERED) dev->dev = false;
+        if (fault == WRONG_CLASS) dev->class = 0;
+        if (fault == BAD_SIZE) dev->len[0] = 0;
+        if (fault == BAD_PM) dev->current_state = 1;
+        if (fault == CHILD) dev->subordinate = &wrong_bus;
+        if (fault == BOUND) dev->driver = true;
+        if (fault == OTHER_FUNCTION) assert(ops->read(b, 1, 4, 2, &v));
+        if (fault == UNSUPPORTED) assert(ops->read(b, 0, 0x90, 4, &v));
+        if (fault == OVER_LIMIT) {
+            while (image->reads < 512) assert(!ops->read(b, 0, 0, 4, &v));
+            assert(ops->read(b, 0, 0, 4, &v));
+        }
+    }
+    for (unsigned i = 0; i < count; i++) {
+        struct root_request r = downstream ? ep_requests[i] : root_requests[i];
+        if (test && i == index_fault) {
             if (fault == BAD_OFFSET) r.offset ^= 4;
             if (fault == BAD_WIDTH) r.width ^= 6;
             if (fault == BAD_VALUE) r.value ^= 1;
@@ -156,17 +265,21 @@ static struct pci_dev *pci_scan_single_device(struct pci_bus *b, int fn)
             assert(shiba_root.failed && ops->read(b, 0, 0, 4, &v) && v == ~0U);
             break;
         }
-        assert(!ops->read(b, 0, r.offset, r.width, &v) && v == results[i]);
+        assert(!ops->read(b, 0, r.offset, r.width, &v) && v == expected[i]);
     }
-    if (fault == EXTRA) ops->write(b, 0, 4, 2, 0);
-    if (fault == EARLY_STOP) __pci_pme_active(&port, false);
-    return &port;
+    if (test && fault == EXTRA) ops->write(b, 0, 4, 2, 0);
+    if (test && fault == EARLY_STOP) __pci_pme_active(dev, false);
+    return dev;
 }
 
 static void pci_stop_root_bus(struct pci_bus *b)
 {
     assert(b == &bus && locked && !stopped++ && shiba_root.stopping);
-    if (fault != NO_FUNCTION && fault != NO_STOP) __pci_pme_active(&port, false);
+    if (fault == FAILED_CHILD) assert(!port.subordinate);
+    if (fault == REVERSE_STOP) __pci_pme_active(&port, false);
+    if (ep_scanned && fault != NO_EP_STOP) __pci_pme_active(&ep, false);
+    if (fault != NO_FUNCTION && fault != NO_STOP && fault != REVERSE_STOP)
+        __pci_pme_active(&port, false);
 }
 
 static void reset(void)
@@ -176,6 +289,19 @@ static void reset(void)
         [15] = 0x1ff, [16] = 0xc9c35001, [17] = 8, [20] = 0x008a7005,
         [28] = 0x00420010, [35] = 0x00010000,
     };
+    static const u32 cfg[64] = {
+        0x444414e4, 0x00100000, 0x02800003, 0, 4, 0, 4, 0, 12,
+        [0x2c/4] = 0x439814e4, [0x34/4] = 0x48, [0x3c/4] = 0x100,
+        [0x48/4] = 0xfe035801, [0x4c/4] = 0x4108, [0x58/4] = 0x008a6805, [0x68/4] = 0x0038ac09,
+        [0xac/4] = 0x00020010, [0xb0/4] = 0x10008f82, [0xb4/4] = 0x2c10, [0xb8/4] = 0x46f813,
+        [0xbc/4] = 0x10110000, [0xd0/4] = 0x9081f, [0xd8/4] = 0xe,
+    };
+    checks = fail_check = 0;
+    ep_samples = ep_failure = ep_change = 0;
+    child_registered = ep_scanned = false;
+    memcpy(endpoint, cfg, sizeof(endpoint));
+    memcpy(original, cfg, sizeof(original));
+    shiba_ep = (struct shiba_root_image){0};
     memcpy(live, raw, sizeof(live));
     memcpy(saved, raw, sizeof(saved));
     shiba_root = (struct shiba_root_image){0};
@@ -188,19 +314,35 @@ static void exercise(unsigned int mode, unsigned int index)
     fault = mode;
     index_fault = index;
     assert(shiba_root_enumerate() == -ENODATA);
-    assert(!shiba_root_snapshot(live) && samples == 58);
+    if (combined) {
+        live[6] = saved[6] = 0x10100;
+        assert(!shiba_scan_capture(&regs) && ep_samples == 52 && checks == 2);
+    } else {
+        assert(!shiba_root_snapshot(live));
+    }
+    assert(samples == 58);
     int ret = shiba_root_enumerate();
     assert(!locked && !shiba_root.bus && !shiba_root.owner && !shiba_root.ready);
+    assert(!shiba_ep.bus && !shiba_ep.owner && !shiba_ep.ready);
     assert(!!ret == !!mode && reports == !mode);
     assert(created == (mode != NO_HOST) && stopped == created && removed == created && freed == created);
     assert(!memcmp(live, saved, sizeof(saved)));
+    assert(!memcmp(endpoint, original, sizeof(original)));
     assert(shiba_root_enumerate() == -ENODATA);
     if (mode != NO_HOST) {
         u32 v;
         assert(ops->read(&bus, 0, 4, 2, &v) && ops->write(&bus, 0, 0x44, 2, 0x8008));
+        if (child_registered)
+            assert(ops->read(&child, 0, 4, 2, &v) && ops->write(&child, 0, 0x4c, 2, 0xc008));
     }
     if (!mode) {
         assert(!errors && shiba_root.writes == 16);
+        assert(shiba_root.removed && shiba_ep.removed == combined);
+        if (combined) {
+            assert(shiba_ep.writes == 19 && ep_scanned);
+            original[0x4c/4] = 0x4008;
+            assert(!memcmp(original, shiba_ep.words, sizeof(original)));
+        }
         saved[2] = 0x06040001;
         saved[15] |= 2 << 16;
         saved[35] |= 0x10;
@@ -215,12 +357,43 @@ int main(void)
         changes = i;
         assert(shiba_root_snapshot(live) < 0 && !shiba_root.ready);
     }
-    for (unsigned i = 0; i <= OVER_LIMIT; i++) {
-        if (i >= BAD_OFFSET && i <= MISSING)
-            for (unsigned j = 0; j < 15; j++) exercise(i, j);
-        else
-            exercise(i, 0);
+    for (unsigned i = 1; i <= 2; i++) {
+        reset();
+        live[6] = 0x10100;
+        fail_check = i;
+        assert(shiba_scan_capture(&regs) == -EIO && checks == i && !ep_samples);
+        assert(shiba_root_enumerate() == -ENODATA && !created);
     }
-    puts("Root scan passed snapshot faults, 60 write mutations, registration and teardown checks.");
+    reset();
+    assert(shiba_scan_capture(&regs) == -ENODEV && checks == 1 && !ep_samples);
+    assert(shiba_root_enumerate() == -ENODATA && !created);
+    for (unsigned i = 1; i <= 52; i++) {
+        reset();
+        live[6] = 0x10100;
+        assert(!shiba_root_capture(live, 0x10100));
+        ep_failure = i;
+        assert(shiba_ep_snapshot(endpoint, read_ep) == -EIO && !shiba_ep.ready && ep_samples == i);
+        assert(shiba_root_enumerate() == -ENODATA);
+        ep_samples = ep_failure = 0;
+        ep_change = i;
+        assert(shiba_ep_snapshot(endpoint, read_ep) == -EAGAIN && !shiba_ep.ready);
+        assert(shiba_root_enumerate() == -ENODATA);
+    }
+    reset();
+    live[6] = 0x10100;
+    assert(!shiba_root_capture(live, 0x10100));
+    endpoint[0x4c/4] |= 0x8000;
+    assert(shiba_ep_snapshot(endpoint, read_ep) == -ENODEV && !shiba_ep.ready);
+    assert(shiba_root_enumerate() == -ENODATA && !created);
+    for (unsigned variant = 0; variant < 2; variant++) {
+        combined = variant;
+        unsigned limit = combined ? REVERSE_REMOVE : OVER_LIMIT;
+        for (unsigned i = 0; i <= limit; i++) {
+            unsigned writes = combined ? 18 : 15;
+            unsigned cases = i >= BAD_OFFSET && i <= MISSING ? writes : 1;
+            for (unsigned j = 0; j < cases; j++) exercise(i, j);
+        }
+    }
+    puts("Root and endpoint snapshots passed faults, 132 write mutations and child-first teardown checks.");
     return 0;
 }

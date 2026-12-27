@@ -3042,14 +3042,15 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 55 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 56 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
 [PCI extended](#private-pci-extended-capability-lookups),
 [Virtual Channel](#private-pci-virtual-channel-reads),
-[root setup](#root-setup-under-reset) and
-[root scan](#scanning-the-root-snapshot) tests.
-These take `--wlan-pci-test` with the same kernel. All 83 controls
+[root setup](#root-setup-under-reset),
+[root scan](#scanning-the-root-snapshot) and
+[endpoint scan](#scanning-the-bcm4398-snapshot) tests.
+These take `--wlan-pci-test` with the same kernel. All 84 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7161,6 +7162,75 @@ The regular USB image read PMU `3ec8` as `000000c0` twice before
 and twice after the trial. Automatic unlock and the 1 MiB USB echo
 passed on both boots. All 36 boot ranges and the slot flags matched.
 
+### Scanning the BCM4398 snapshot
+
+Use a fresh temporary USB boot with `--wlan-pci-test`. Follow the
+[release preflight](#one-endpoint-reset-release) and check that ASPM
+is disabled. This test powers Wi-Fi, releases reset and trains the link.
+It uses the [private PCI reads](#private-pci-bus-reads) and captures
+29 root and 26 endpoint dwords twice with bus numbers `00/01/01`.
+These include endpoint Link Capabilities 2 at `d8`. The scan excludes
+MSI addresses, the vendor capability body and extended space. A failed
+read, mismatch or hardware cleanup error prevents registration.
+
+Only after isolating the PHY and releasing the hardware does Linux
+scan the two RAM copies. It [adds bus 1][add-secondary] under the
+root port and [scans function 0][single-scan]. Both functions can
+appear briefly in sysfs. Only the scanning task can access the
+configuration copies. The callbacks apply the
+[measured BAR masks](#pixel-8-bar-sizing-result) in RAM. The kernel
+checks the subsystem ID, capabilities, D0 and resource sizes, then
+stops and removes both devices, child first. Driver binding, address
+assignment, interrupts and DMA stay off.
+
+```sh
+ssh "$pixel" 'ls -A /sys/class/pci_bus /sys/bus/pci/devices'
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-ep-scan'
+ssh "$pixel" sh -s -- --expect ep-scan < tools/shiba-wlan-pcie.sh
+ssh "$pixel" 'ls -A /sys/class/pci_bus /sys/bus/pci/devices'
+```
+
+Both listings must be empty before and after. Verify isolation, then
+restart into the regular USB image to clear retained PMU bit 10.
+The `hw_writes` field covers the PCI core callbacks only. The powered
+capture programs the controller and the temporary CFG0 route.
+
+The [host model](../tests/wlan-reference/root-scan-model.c) exercises
+both functions, including route guard failures, 132 write mutations,
+failure to create or look up the child bus, out-of-order removal
+and late access.
+
+### Pixel 8 BCM4398 scan result
+
+The live link reached Gen1 x1 in two polls. Ten of the 182 GPIO
+samples caught PERST high. After shutdown, Linux registered the
+captured BCM4398 on bus 1 with revision 3 and subsystem `14e4:4398`.
+The three 64-bit BARs measured 64 KiB, 4 MiB and 1 MiB in the scan.
+BAR 4 is prefetchable. Their zero bases reflect unassigned addresses.
+
+```text
+pci 0000:00:00.0: [144d:a5a5] type 01 class 0x060400 PCIe Root Port
+pci 0000:01:00.0: [14e4:4444] type 00 class 0x028000 PCIe Endpoint
+EP scan id=444414e4 class=02800003 cfg=256 reads=125/102 setup=15/18 stop=ep/root buses=1/0 hw_writes=0 removed=1
+```
+
+The core made 125 root and 102 endpoint reads against the copies.
+Its 15 root and 18 endpoint setup writes matched in order. During
+stop it requested a second PME acknowledgement on the endpoint
+(`4c=c008`) followed by the root (`44=8008`). All 35 writes stayed
+in RAM. Linux removed bus 1 before bus 0. No device or bus remained.
+
+UART matched all 44 records. The first 43 also matched the earlier
+powered PCI read. The checker rejected 69 earlier reports
+and every single deletion, duplication and adjacent swap. Eight checks
+of the clocks and isolation matched. On return to the regular image,
+PMU `3ec8` again read `000000c0` twice. Both boots passed a 1 MiB
+USB echo. All 36 boot ranges and the slot flags stayed unchanged.
+
+This verifies conventional PCI registration and teardown using
+the captured fields. Live function registration, interrupts and
+networking remain untested.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -7981,6 +8051,7 @@ steps to a future host driver.
 
 [single-scan]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2780
 [root-create]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L3233
+[add-secondary]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L1285
 [root-stop-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/remove.c#L20
 [root-stop]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/remove.c#L142
 [root-remove]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/remove.c#L162
@@ -8153,9 +8224,11 @@ steps to a future host driver.
    the first 14 writes and checked PMCSR without writing it.
    The [snapshot scan](#pixel-8-root-scan-result) confirmed root
    registration, a second PME acknowledgement during removal and
-   cleanup. Next, exercise a subordinate bus and the BCM4398
-   configuration snapshot together. Check endpoint removal before
-   root removal. Account for the [remaining scan effects](#boundary-before-enumeration)
+   cleanup. The [paired scan](#pixel-8-bcm4398-scan-result) also
+   registered the BCM4398 and removed it before the root port.
+   Next, check a live configuration read path during registration.
+   Keep sizing and PME writes in RAM and reject unexpected accesses.
+   Account for the [remaining scan effects](#boundary-before-enumeration)
    before forwarding any configuration writes to hardware.
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before

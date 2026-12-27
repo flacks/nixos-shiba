@@ -193,6 +193,9 @@ with tempfile.TemporaryDirectory() as td:
     (out / "root-pme.h").write_text(between(core, "static void __pci_pme_active(", "\n/**"))
     (out / "shiba-wlan-root-scan.h").write_text(
         (kernel / "drivers/soc/samsung/shiba-wlan-root-scan.h").read_text())
+    (out / "scan-capture.h").write_text(
+        between(shiba, "#define SHIBA_CFG_BUSES", "\n") + "\n" +
+        between(shiba, "static int shiba_ep_read_word(", "static int shiba_cfg_access("))
     for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
