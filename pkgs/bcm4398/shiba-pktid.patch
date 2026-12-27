@@ -1,0 +1,254 @@
+--- a/dhd_msgbuf.c
++++ b/dhd_msgbuf.c
+@@ -2686,4 +2686,15 @@
+ 
+ typedef struct dhd_pktid_item {
++	/* Independent history for this key, protected by the map lock.
++	 * The normal reset clears it together with the locker.
++	 */
++	struct {
++		void *pkt;
++		dmaaddr_t pa;
++		uint16 len;
++		uint8 dir, type;
++		enum { SHIBA_EMPTY, SHIBA_CLAIMED, SHIBA_POSTED,
++		       SHIBA_REUSABLE, SHIBA_LISTED } phase;
++	} shiba;
+ 	dhd_locker_state_t state;  /* tag a locker to be free, busy or reserved */
+ 	uint8       dir;      /* dma map direction (Tx=flush or Rx=invalidate) */
+@@ -2701,4 +2712,7 @@
+ 
+ typedef struct dhd_pktid_map {
++	/* Cumulative across protocol resets until the map is destroyed. */
++	uint32 shiba_posted, shiba_returned, shiba_reclaimed, shiba_errors;
++	uint32 shiba_mapped, shiba_empty, shiba_tail;
+ 	uint32      items;    /* total items in map */
+ 	uint32      avail;    /* total available items */
+@@ -2714,4 +2728,74 @@
+ 	dhd_pktid_item_t lockers[];           /* metadata storage */
+ } dhd_pktid_map_t;
++
++/* A saved key belongs to one map and one DMA buffer until taken or
++ * reclaimed. Never log the key, packet, address or payload.
++ */
++static bool
++shiba_pktid_role(dhd_pub_t *dhd, dhd_pktid_map_t *map, dhd_pkttype_t type, uint8 dir)
++{
++	if (map == dhd->prot->pktid_tx_map)
++		return type == PKTTYPE_DATA_TX && dir == DMA_TX;
++	if (map == dhd->prot->pktid_rx_map)
++		return type == PKTTYPE_DATA_RX && (dir == DMA_RX || dir == DMA_RXTX);
++	return map == dhd->prot->pktid_ctrl_map && dir == DMA_RX &&
++		(type == PKTTYPE_IOCTL_RX || type == PKTTYPE_EVENT_RX ||
++		 type == PKTTYPE_INFO_RX || type == PKTTYPE_TSBUF_RX);
++}
++
++static bool
++shiba_pktid_matches(const dhd_pktid_item_t *l)
++{
++	return l->shiba.phase == SHIBA_POSTED && l->state == LOCKER_IS_BUSY &&
++		l->pkt == l->shiba.pkt && l->len == l->shiba.len &&
++		l->dir == l->shiba.dir && l->pkttype == l->shiba.type &&
++		PHYSADDRLO(l->pa) == PHYSADDRLO(l->shiba.pa) &&
++		PHYSADDRHI(l->pa) == PHYSADDRHI(l->shiba.pa);
++}
++
++/* RX maps a batch before asking for ring space. Count the DMA
++ * buffers released by the common cleanup loop, including short tails.
++ * This runs after dropping the ring lock, once per batch.
++ */
++static void
++shiba_pktid_rx_batch(dhd_pub_t *dhd, uint16 count, uint16 used)
++{
++	dhd_pktid_map_t *map = dhd->prot->pktid_rx_map;
++	unsigned long flags;
++
++	DHD_PKTID_LOCK(map->pktid_lock, flags);
++	map->shiba_mapped += count;
++	if (map->shiba_mapped < count || used > count)
++		map->shiba_errors++;
++	else if (!used)
++		map->shiba_empty += count;
++	else
++		map->shiba_tail += count - used;
++	DHD_PKTID_UNLOCK(map->pktid_lock, flags);
++}
++
++/* Inspect the free stack before reset repopulates it. Mark each free
++ * key exactly once. Slot zero is the permanently busy sentinel.
++ */
++static void
++shiba_pktid_stack(dhd_pktid_map_t *map)
++{
++	uint32 i;
++
++	if (map->avail > map->items) {
++		map->shiba_errors++;
++		return;
++	}
++	for (i = 1; i <= map->avail; i++) {
++		uint32 key = map->keys[i];
++
++		if (!key || key > map->items ||
++		    map->lockers[key].shiba.phase != SHIBA_EMPTY) {
++			map->shiba_errors++;
++			continue;
++		}
++		map->lockers[key].shiba.phase = SHIBA_LISTED;
++	}
++}
+ 
+ /*
+@@ -2991,4 +3075,7 @@
+ 	map->items = num_items;
+ 	map->avail = num_items;
++	map->shiba_posted = map->shiba_returned = 0;
++	map->shiba_reclaimed = map->shiba_errors = 0;
++	map->shiba_mapped = map->shiba_empty = map->shiba_tail = 0;
+ 
+ 	map_items = DHD_PKIDMAP_ITEMS(map->items);
+@@ -3026,4 +3113,5 @@
+ 		map->keys[nkey] = nkey; /* populate with unique keys */
+ 		map->lockers[nkey].state = LOCKER_IS_FREE;
++		map->lockers[nkey].shiba.phase = SHIBA_EMPTY;
+ 		map->lockers[nkey].pkt   = NULL; /* bzero: redundant */
+ 		map->lockers[nkey].len   = 0;
+@@ -3140,4 +3228,5 @@
+ 
+ 	map_items = DHD_PKIDMAP_ITEMS(map->items);
++	shiba_pktid_stack(map);
+ 	/* skip reserved KEY #0, and start from 1 */
+ 
+@@ -3145,4 +3234,6 @@
+ 		if (map->lockers[nkey].state == LOCKER_IS_BUSY) {
+ 			locker = &map->lockers[nkey];
++			if (!shiba_pktid_matches(locker))
++				map->shiba_errors++;
+ 			locker->state = LOCKER_IS_FREE;
+ 			data_tx = (locker->pkttype == PKTTYPE_DATA_TX);
+@@ -3163,6 +3254,14 @@
+ 			dhd_prot_packet_free(dhd, (ulong*)locker->pkt,
+ 				locker->pkttype, data_tx);
++			map->shiba_reclaimed++;
+ 		}
+ 		else {
++			locker = &map->lockers[nkey];
++			if (locker->pkt || locker->len ||
++			    !((locker->state == LOCKER_IS_FREE &&
++			       locker->shiba.phase == SHIBA_LISTED) ||
++			      (locker->state == LOCKER_IS_RSVD &&
++			       locker->shiba.phase == SHIBA_REUSABLE)))
++				map->shiba_errors++;
+ #ifdef DHD_PKTID_AUDIT_RING
+ 			DHD_PKTID_AUDIT(dhd, map, nkey, DHD_TEST_IS_FREE);
+@@ -3241,4 +3340,13 @@
+ 
+ 	map = (dhd_pktid_map_t *)handle;
++	if (map == dhd->prot->pktid_rx_map)
++		_printk(KERN_INFO "shiba wlan: rx batch mapped=%u empty=%u tail=%u\n",
++			map->shiba_mapped, map->shiba_empty, map->shiba_tail);
++	_printk(KERN_INFO "shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n",
++		map == dhd->prot->pktid_ctrl_map ? "ctrl" :
++		map == dhd->prot->pktid_rx_map ? "rx" :
++		map == dhd->prot->pktid_tx_map ? "tx" : "unknown",
++		map->shiba_posted, map->shiba_returned,
++		map->shiba_reclaimed, map->shiba_errors);
+ 	dhd_pktid_map_sz = DHD_PKTID_MAP_SZ(map->items);
+ 	map_keys_sz = DHD_PKTIDMAP_KEYS_SZ(map->items);
+@@ -3344,4 +3452,5 @@
+ 
+ 	if ((map->avail > map->items) || (nkey > map->items)) {
++		map->shiba_errors++;
+ 		map->failures++;
+ 		DHD_ERROR(("%s:%d: failed to allocate a new pktid,"
+@@ -3354,4 +3463,10 @@
+ 
+ 	locker = &map->lockers[nkey]; /* save packet metadata in locker */
++	if (!nkey || !pkt || locker->state != LOCKER_IS_FREE ||
++	    locker->shiba.phase != SHIBA_EMPTY || locker->pkt || locker->len)
++		map->shiba_errors++;
++	locker->shiba.phase = SHIBA_CLAIMED;
++	locker->shiba.pkt = pkt;
++	locker->shiba.type = pkttype;
+ 	map->avail--;
+ 	locker->pkt = pkt; /* pkt is saved, other params not yet saved. */
+@@ -3387,4 +3502,5 @@
+ 	if ((nkey == DHD_PKTID_INVALID) || (nkey > DHD_PKIDMAP_ITEMS(map->items)) ||
+ 			(dhd->dhd_induce_error == DHD_INDUCE_PKTID_INVALID_SAVE)) {
++		map->shiba_errors++;
+ 		DHD_ERROR(("%s:%d: Error! saving invalid pktid<%u> pkttype<%u>\n",
+ 			__FUNCTION__, __LINE__, nkey, pkttype));
+@@ -3413,4 +3529,24 @@
+ 		((locker->state == LOCKER_IS_RSVD) && (locker->pkt == NULL)));
+ 
++	if (locker->shiba.phase == SHIBA_CLAIMED) {
++		if (locker->state != LOCKER_IS_BUSY || locker->pkt != pkt ||
++		    locker->shiba.pkt != pkt || locker->shiba.type != pkttype)
++			map->shiba_errors++;
++	} else if (locker->shiba.phase != SHIBA_REUSABLE ||
++		   locker->state != LOCKER_IS_RSVD || locker->pkt) {
++		map->shiba_errors++;
++	}
++	if (!pkt || !len || len > 0xffff || locker->len ||
++	    !shiba_pktid_role(dhd, map, pkttype, dir))
++		map->shiba_errors++;
++	locker->shiba.phase = SHIBA_POSTED;
++	locker->shiba.pkt = pkt;
++	locker->shiba.type = pkttype;
++	locker->shiba.dir = dir;
++	locker->shiba.len = len;
++	locker->shiba.pa = pa;
++	if (++map->shiba_posted == 0)
++		map->shiba_errors++;
++
+ 	/* store contents in locker */
+ 	locker->dir = dir;
+@@ -3475,4 +3611,5 @@
+ 	if ((nkey == DHD_PKTID_INVALID) || (nkey > DHD_PKIDMAP_ITEMS(map->items)) ||
+ 			(dhd->dhd_induce_error == DHD_INDUCE_PKTID_INVALID_FREE)) {
++		map->shiba_errors++;
+ 		DHD_ERROR(("%s:%d: Error! Try to free invalid pktid<%u>, pkttype<%d>\n",
+ 		           __FUNCTION__, __LINE__, nkey, pkttype));
+@@ -3503,4 +3640,5 @@
+ 	/* Debug check for cloned numbered key */
+ 	if (locker->state == LOCKER_IS_FREE) {
++		map->shiba_errors++;
+ 		DHD_ERROR(("%s:%d: Error! freeing already freed invalid pktid<%u>\n",
+ 		           __FUNCTION__, __LINE__, nkey));
+@@ -3529,4 +3667,5 @@
+ 	 */
+ 	if ((pkttype != PKTTYPE_NO_CHECK) && (locker->pkttype != pkttype)) {
++		map->shiba_errors++;
+ 
+ 		DHD_ERROR(("%s:%d: Error! Invalid Buffer Free for pktid<%u> \n",
+@@ -3558,4 +3697,23 @@
+ 		return NULL;
+ 	}
++
++	/* TX may give back a reservation before a ring slot is available.
++	 * No DMA buffer was saved in that case.
++	 */
++	if (locker->shiba.phase == SHIBA_CLAIMED) {
++		if (pkttype != PKTTYPE_NO_CHECK || rsv_locker ||
++		    locker->shiba.type != PKTTYPE_DATA_TX ||
++		    map != dhd->prot->pktid_tx_map || locker->state != LOCKER_IS_BUSY ||
++		    locker->pkt != locker->shiba.pkt || locker->len)
++			map->shiba_errors++;
++	} else {
++		if (!shiba_pktid_matches(locker) ||
++		    (pkttype != locker->shiba.type &&
++		     !(pkttype == PKTTYPE_NO_CHECK && locker->shiba.type == PKTTYPE_DATA_TX)))
++			map->shiba_errors++;
++		map->shiba_returned++;
++	}
++	locker->shiba.phase = rsv_locker ? SHIBA_REUSABLE : SHIBA_EMPTY;
++	locker->shiba.pkt = NULL;
+ 
+ 	if (rsv_locker == DHD_PKTID_FREE_LOCKER) {
+@@ -6999,4 +7157,6 @@
+ #endif /* DHD_PRINT_RXPKTS_TRACE */
+ 	}
++
++	shiba_pktid_rx_batch(dhd, count, alloced);
+ 
+ 	/* Zero out memory to prevent any stale access */

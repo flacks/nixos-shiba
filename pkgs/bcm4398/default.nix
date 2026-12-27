@@ -17,6 +17,7 @@ kernel.overrideAttrs (old: {
     patch -d "$target" -p1 --fuzz=0 < ${./shiba-awake.patch}
     # Count streaming DMA and packet ownership only in restart test kernels.
     patch -d "$target" -p1 --fuzz=0 < ${./shiba-packet-drain.patch}
+    patch -d "$target" -p1 --fuzz=0 < ${./shiba-pktid.patch}
   '' else "");
 } // (if runtime then { } else {
   pname = "shiba-bcm4398-link-check";

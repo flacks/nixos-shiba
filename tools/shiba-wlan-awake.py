@@ -56,14 +56,45 @@ verify_log() {
         }
         # Keep the equals sign so large counters compare as exact strings.
         function value(field) { return substr(field, index(field, "=")) }
+        function u32(field, n) {
+            n = substr(field, index(field, "=") + 1) + 0
+            if (n > 4294967295) exit 1
+            return n
+        }
         BEGIN { phase = "idle" }
         /MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0$/ {
             step("idle", "ready")
         }
         /shiba wlan: firmware country verified$/ { step("ready", "country") }
         /shiba wlan: activation complete$/ { step("country", "active") }
+        /shiba wlan: rx batch/ {
+            step("ctrl", "batch")
+            sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "")
+            if ($0 !~ /^shiba wlan: rx batch mapped=[1-9][0-9]* empty=(0|[1-9][0-9]*) tail=(0|[1-9][0-9]*)$/) exit 1
+            mapped = u32($5)
+            empty = u32($6)
+            tail = u32($7)
+            used = mapped - empty - tail
+            if (used < 0 || (tail && !used)) exit 1
+        }
+        /shiba wlan: pktid/ {
+            sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "")
+            # Stopping before the station joins can leave TX unused.
+            if ($0 !~ /^shiba wlan: pktid map=(ctrl|rx|tx) posted=(0|[1-9][0-9]*) returned=(0|[1-9][0-9]*) reclaimed=(0|[1-9][0-9]*) errors=0$/ ||
+                ($4 != "map=tx" && $5 == "posted=0") ||
+                u32($5) != u32($6) + u32($7)) exit 1
+            if ($4 == "map=ctrl") step("active", "ctrl")
+            else if ($4 == "map=rx") {
+                step("batch", "rx")
+                # A failed two-buffer aggregate can return its first ID.
+                # Both buffers go to the same cleanup group.
+                rollback = u32($5) - used
+                if (rollback < 0 || rollback > u32($6) ||
+                    rollback > int(empty / 2) + int(tail / 2)) exit 1
+            } else step("rx", "tx")
+        }
         /shiba wlan: packet drain/ {
-            step("active", "drained")
+            step("tx", "drained")
             sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "")
             # packets is the signed DHD accounting sample, independent of pool.
             if ($0 !~ /^shiba wlan: packet drain refs=1 packets=(0|-?[1-9][0-9]*) pool=(0|[1-9][0-9]*) pending=0 maps=[1-9][0-9]* unmaps=[1-9][0-9]* tx_bytes=0 bidir_bytes=0 errors=0$/ ||

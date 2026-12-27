@@ -551,6 +551,12 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
     if action in AWAKE or action == "freezer-cycle":
+        pktid = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
+        if image.count(b"shiba wlan: pktid ") != 1 or pktid not in image:
+            raise ValueError
+        batch = b"shiba wlan: rx batch mapped=%u empty=%u tail=%u\n"
+        if image.count(b"shiba wlan: rx batch ") != 1 or batch not in image:
+            raise ValueError
         drain = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
                  b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
         if image.count(b"shiba wlan: packet drain ") != 1 or drain not in image:

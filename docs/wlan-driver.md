@@ -395,11 +395,45 @@ Some paths also use `PKTTONATIVE` for access to the socket buffer,
 which decrements the count. Keep both values when comparing boots.
 No packet contents, addresses or identifiers enter the report.
 
-To check the actual DMA wrappers and the relay without a handset, use
-the unpatched BCM4398 source pinned in `pkgs/bcm4398/source.nix`.
+The same test builds also track each packet ID inside its own control,
+RX or TX table. While the driver holds the table lock, a second record
+follows each ID from reservation through save, return or cleanup.
+At return and reset, the checks compare the packet pointer, DMA
+address, length, direction and type. Reset also checks that every
+free ID occurs exactly once on the free stack. ID zero is a sentinel.
+
+Each table reports an error count and three ownership counts at shutdown.
+
+- `posted` counts saved mappings. Cancelling a transmit reservation
+  before save contributes nothing.
+- `returned` counts saved mappings taken back through the lookup
+  function, including rollbacks after save.
+- `reclaimed` counts saved mappings released during a protocol reset
+  or final teardown.
+
+The relay requires `posted = returned + reclaimed` with zero errors for
+each table. A station stopped before joining can have an empty TX table.
+The checks log totals only. They cannot detect a stale completion
+that looks valid for a new packet using the same ID.
+
+The RX path maps a batch before it knows how many packets the ring can
+accept. The `rx batch` report counts buffers. `empty` counts those freed
+when none of the batch was posted. `tail` counts unused buffers freed
+after a partial post. The relay subtracts both groups from `mapped` to
+count the buffers accepted by the ring.
+
+If a two-buffer aggregate fails on its second ID, the driver returns
+the first ID and frees both buffers in the same cleanup group. This
+can make `posted` exceed the number accepted by the ring. The relay
+requires a returned ID and a pair of discarded buffers for each such
+rollback. A nonzero tail also requires at least one accepted buffer.
+
+To check the DMA wrappers, packet ID tables and relay without a handset,
+use the unpatched BCM4398 source pinned in `pkgs/bcm4398/source.nix`.
 
 ```sh
 python3 -IB tests/wlan-packet-drain.py /path/to/unpatched/bcm4398
+python3 -IB tests/wlan-pktid.py /path/to/unpatched/bcm4398
 python3 -IB tests/wlan-awake.py
 python3 -IB tests/wlan-freezer-relay.py
 ```
@@ -1000,6 +1034,60 @@ files and storage policies matched the initial checks.
 The earlier panic did not recur in this comparison. It remains
 unexplained. The aggregate checks cannot rule out a stale packet
 reference, a mismatched DMA target or an unrelated allocator fault.
+
+#### Packet ID results
+
+We checked the control, receive and transmit ID tables at each radio
+shutdown. The first awake boot ran seven two-way traffic tests and
+stopped the last radio before association. The driver mapped 194,560
+more buffers than it saved in the ID tables. All of those extra maps
+occurred in the traffic rounds. This boot had no RX batch counters.
+
+We added those counters and repeated the awake test with two traffic
+rounds and a final stop before association. On the two traffic stops,
+the cleanup loop freed 27,136 and 25,600 unused buffers from partially
+posted batches. Each count matched the difference between streaming
+maps and saved IDs on that stop.
+
+Both stops before association produced the same result. The driver
+saved 96 control IDs, returned 56 and reclaimed 40. It reclaimed all
+6,144 RX buffers and used no TX IDs. The total of 6,240 DMA maps
+matched the number of saved IDs.
+
+The task-freezer boot ran eight traffic rounds with seven six-second
+holds. The driver restarted the radio immediately after each thaw.
+Release to activation took 9.49–9.73 seconds including the hold.
+UART and the kernel log agreed on all 75 transition events. The four
+disk queues and device WLUN passed the admission checks. No new UFS
+commands appeared during any hold.
+
+| USB boot | Stops | Streaming maps and matching unmaps | Saved IDs | Unused RX tails |
+| --- | ---: | ---: | ---: | ---: |
+| First awake | 8 | 2,566,271 | 2,371,711 | Unmeasured |
+| Awake with RX counters | 3 | 731,816 | 679,080 | 52,736 |
+| Task freezer with RX counters | 8 | 2,815,301 | 2,582,853 | 232,448 |
+
+All 11 stops with batch counters had zero buffers discarded from
+entirely unposted batches. On each stop, subtracting unused tails
+from the RX mappings gave the exact RX ID count. Subtracting the
+same tails from all streaming maps gave the sum of all three tables.
+
+Across all 19 stops the driver accounted for 5,633,644 saved IDs with
+zero ownership errors. It returned all 2,468,616 TX IDs before teardown.
+The 17 traffic rounds passed DNS, HTTPS and two-way TCP with zero
+interface errors or drops. On the task-freezer boot the Pixel sent
+1.60 GB at 280–432 Mbit/s and received 1.68 GB at 402–439 Mbit/s.
+
+Each USB test returned to slot B with automatic unlock and Wi-Fi.
+Both slot flags, all 36 checked boot ranges, station files and storage
+policies matched the initial checks. The last storage boot sent at
+550 Mbit/s and received at 895 Mbit/s. The interface already showed
+one RX drop before that transfer. The count stayed at one.
+
+The panic did not recur. The counters cannot tie an individual unmap
+to a specific buffer, detect a valid-looking completion after ID reuse
+or follow a socket buffer after it leaves the table. The installed
+kernel excludes these diagnostics and keeps suspend disabled.
 
 ### Boot path and local performance
 

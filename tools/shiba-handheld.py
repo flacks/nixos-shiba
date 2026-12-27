@@ -353,6 +353,12 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Unexpected USB reconnect driver")
     if not wlan_awake and b"shiba_wifi_awake\0" in raw:
         raise ValueError("Unexpected awake activation")
+    pktid = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
+    if raw.count(b"shiba wlan: pktid ") != int(wlan_awake) or (wlan_awake and pktid not in raw):
+        raise ValueError("Unexpected DHD packet IDs")
+    batch = b"shiba wlan: rx batch mapped=%u empty=%u tail=%u\n"
+    if raw.count(b"shiba wlan: rx batch ") != int(wlan_awake) or (wlan_awake and batch not in raw):
+        raise ValueError("Unexpected DHD RX batch")
     drain = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
              b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
     if (raw.count(b"shiba wlan: packet drain ") != int(wlan_awake) or

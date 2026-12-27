@@ -19,6 +19,8 @@ notes = fixture["notes"]
 profile = wifi["station"]("test-only", "synthetic-profile", False)
 online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 START = b"shiba wlan: activation complete\n"
+PKTID_MARKER = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
+BATCH_MARKER = b"shiba wlan: rx batch mapped=%u empty=%u tail=%u\n"
 DRAIN_MARKER = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
                 b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
 RETAINED_MARKER = b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n"
@@ -79,9 +81,9 @@ offline = online.replace(b'"ipv4":true', b'"ipv4":false')
 interpreter = "/nix/store/" + "c" * 32 + "-python3-minimal-3.14.8/bin/python3"
 
 
-def observer_image(*, drain=DRAIN_MARKER, retained=RETAINED_MARKER, wlun=WLUN_MARKER,
-                   queues=QUEUE_MARKER, frozen=FROZEN_MARKER):
-    return notes + b"\0".join((drain, retained, wlun, queues, frozen))
+def observer_image(*, pktid=PKTID_MARKER, batch=BATCH_MARKER, drain=DRAIN_MARKER,
+                   retained=RETAINED_MARKER, wlun=WLUN_MARKER, queues=QUEUE_MARKER, frozen=FROZEN_MARKER):
+    return notes + b"\0".join((pktid, batch, drain, retained, wlun, queues, frozen))
 
 
 # Leave dd, digest checks and cleanup intact. The simulated system manager
@@ -210,8 +212,24 @@ class FreezerRelay(unittest.TestCase):
         self.installed.assert_not_called()
 
     def test_kernel_without_ufs_observer(self):
-        self.base.write("Image", notes + DRAIN_MARKER)
+        self.base.write("Image", notes + PKTID_MARKER + BATCH_MARKER + DRAIN_MARKER)
         self.refused()
+
+    def test_require_one_pktid_marker(self):
+        for marker in (b"", PKTID_MARKER * 2, PKTID_MARKER.rstrip(),
+                       PKTID_MARKER.replace(b"returned=", b"status="),
+                       PKTID_MARKER + b"shiba wlan: pktid old\n"):
+            with self.subTest(marker=marker):
+                self.base.write("Image", observer_image(pktid=marker))
+                self.refused()
+
+    def test_require_one_rx_batch_marker(self):
+        for marker in (b"", BATCH_MARKER * 2, BATCH_MARKER.rstrip(),
+                       BATCH_MARKER.replace(b"empty=", b"unused="),
+                       BATCH_MARKER + b"shiba wlan: rx batch old\n"):
+            with self.subTest(marker=marker):
+                self.base.write("Image", observer_image(batch=marker))
+                self.refused()
 
     def test_require_one_packet_drain_marker(self):
         for marker in (b"", DRAIN_MARKER * 2, DRAIN_MARKER.rstrip(),

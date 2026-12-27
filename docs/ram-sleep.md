@@ -913,9 +913,12 @@ control cycle. A second boot of the same WLUN image passed the checks
 with Wi-Fi held off after thaw and again after reassociation. The next
 [comparison of awake and task-freezer restarts](wlan-driver.md#packet-drain-comparison)
 found empty receive queues and balanced streaming DMA totals on all
-16 radio shutdowns. The cause remains open. Check individual packet
-ownership through completion and teardown before relying on the
-aggregate counters.
+16 radio shutdowns. [Individual packet ID checks](wlan-driver.md#packet-id-results)
+then found no ownership errors on 19 more shutdowns. The last seven
+task freezes kept UFS powered and produced no new UFS commands during
+the holds. The panic remains unexplained. The ID checks end when the
+driver returns or reclaims a buffer. Inspect allocation and release of
+socket buffers across reassociation before changing storage power.
 
 The test phone's system target is UFS level 5, device power-down and
 link off. Changing the target to level zero would still reach the

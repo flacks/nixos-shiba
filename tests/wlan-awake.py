@@ -18,8 +18,16 @@ awake = runpy.run_path(str(ROOT / "tools/shiba-wlan-awake.py"))
 wifi = activation["wifi"]
 client = activation["client"]
 regdb = activation["regdb"]
+PKTID_MARKER = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
+BATCH_MARKER = b"shiba wlan: rx batch mapped=%u empty=%u tail=%u\n"
 DRAIN_MARKER = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
                 b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
+PACKET_MARKERS = (PKTID_MARKER, BATCH_MARKER, DRAIN_MARKER)
+CTRL = "[  104.706300] shiba wlan: pktid map=ctrl posted=100 returned=30 reclaimed=70 errors=0\n"
+BATCH = "[  104.706305] shiba wlan: rx batch mapped=2048 empty=0 tail=0\n"
+RX = "[  104.706310] shiba wlan: pktid map=rx posted=2048 returned=0 reclaimed=2048 errors=0\n"
+TX = "[  104.706320] shiba wlan: pktid map=tx posted=5376 returned=5376 reclaimed=0 errors=0\n"
+MAPS = CTRL + BATCH + RX + TX
 DRAIN = ("[  104.706330] shiba wlan: packet drain refs=1 packets=1024 pool=1024 pending=0 "
          "maps=3456 unmaps=3456 tx_bytes=0 bidir_bytes=0 errors=0\n")
 
@@ -107,7 +115,7 @@ class Awake(unittest.TestCase):
         self.ops = self.base.write("ops")
         self.payload = wifi["activation"](self.base.args, client)[1]
 
-    def run_script(self, action, number=1, *, fault="", fail=False, locks=(), drain=DRAIN):
+    def run_script(self, action, number=1, *, fault="", fail=False, locks=(), maps=MAPS, drain=DRAIN):
         guard = wifi["HELD_RADIO_GUARD" if locks else "RADIO_GUARD"]
         stage = wifi["activation_stage"](regdb, client) if action == "start" else ""
         command = awake["operation"](action, number, guard, stage, held=bool(locks))
@@ -122,7 +130,7 @@ class Awake(unittest.TestCase):
         payload = self.payload if action == "start" else b""
         result = subprocess.run(["bash", "-c", MODEL + command, "shiba-freezer", *map(str, fds)],
                                 pass_fds=fds, input=payload, timeout=15,
-                                env={"root": str(self.root), "fault": fault, "drain": drain,
+                                env={"root": str(self.root), "fault": fault, "drain": maps + drain,
                                      "PATH": os.environ["PATH"]},
                                 capture_output=True)
         self.assertEqual(result.stdout, b"")
@@ -143,7 +151,7 @@ class Awake(unittest.TestCase):
     def test_relay(self):
         with (self.root / "config").open("a") as stream:
             stream.write("CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n")
-        self.base.write("Image", activation["notes"] + DRAIN_MARKER)
+        self.base.write("Image", activation["notes"] + b"\0".join(PACKET_MARKERS))
         self.assertTrue(self.relay("awake-start", 2)["activated"])
         command, data = self.base.remote.call_args.args
         self.assertEqual(data, self.payload)
@@ -158,20 +166,21 @@ class Awake(unittest.TestCase):
         self.assertNotIn("reg reload", command[-1])
         self.base.get.assert_not_called()
 
-    def test_relay_requires_one_packet_drain_marker(self):
+    def test_relay_requires_one_of_each_packet_marker(self):
         with (self.root / "config").open("a") as stream:
             stream.write("CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n")
-        for marker in (b"", DRAIN_MARKER * 2, DRAIN_MARKER.rstrip(),
-                       DRAIN_MARKER.replace(b"pool=%u", b"pool=%d"),
-                       DRAIN_MARKER + b"shiba wlan: packet drain old\n"):
-            self.base.write("Image", activation["notes"] + marker)
-            for action in ("awake-start", "awake-stop"):
-                with self.subTest(action=action, marker=marker):
-                    self.base.remote.reset_mock()
-                    with self.assertRaises(ValueError):
-                        self.relay(action)
-                    self.assertEqual(self.base.remote.call_count, 1)
-                    self.base.get.assert_not_called()
+        for marker in PACKET_MARKERS:
+            for bad in (b"", marker * 2, marker.rstrip(), marker.replace(b"%u", b"%d"),
+                        marker + marker.split(b"=")[0] + b"=old\n"):
+                image = b"\0".join(PACKET_MARKERS).replace(marker, bad)
+                self.base.write("Image", activation["notes"] + image)
+                for action in ("awake-start", "awake-stop"):
+                    with self.subTest(action=action, image=image):
+                        self.base.remote.reset_mock()
+                        with self.assertRaises(ValueError):
+                            self.relay(action)
+                        self.assertEqual(self.base.remote.call_count, 1)
+                        self.base.get.assert_not_called()
 
     def test_relay_separation(self):
         for action in ("awake-start", "awake-stop"):
@@ -262,6 +271,122 @@ class Awake(unittest.TestCase):
             self.run_script("stop", locks=locks, drain="", fail=True)
         self.assertTrue((self.root / "run/shiba-station/awake-attempt").is_dir())
 
+    def test_freezer_stop_requires_all_packet_maps(self):
+        self.run_script("start")
+        with self.worker_locks() as locks:
+            self.run_script("stop", locks=locks, maps=CTRL + BATCH + RX, fail=True)
+        self.assertTrue((self.root / "run/shiba-station/awake-attempt").is_dir())
+
+    def test_freezer_stop_requires_rx_batch(self):
+        self.run_script("start")
+        with self.worker_locks() as locks:
+            self.run_script("stop", locks=locks, maps=CTRL + RX + TX, fail=True)
+        self.assertTrue((self.root / "run/shiba-station/awake-attempt").is_dir())
+
+    def test_packet_map_limits(self):
+        self.run_script("start")
+        maps = (CTRL.split("] ")[1] + BATCH + RX + TX).replace("2048", "4294967295").replace("5376", "4294967295")
+        self.run_script("stop", maps=maps)
+
+    def test_unused_tx_table(self):
+        self.run_script("start")
+        empty = TX.replace("5376", "0")
+        self.run_script("stop", maps=CTRL + BATCH + RX + empty)
+        log = self.log.read_text()
+        for bad in (empty.replace("returned=0", "returned=1"),
+                    empty.replace("posted=0", "posted=00")):
+            self.log.write_text(log.replace(empty, bad))
+            self.run_script("start", 2, fail=True)
+        self.log.write_text(log.replace(RX, RX.replace("2048", "0")))
+        self.run_script("start", 2, fail=True)
+
+    def test_rx_batch_cleanup(self):
+        # If the second buffer of an aggregate fails, return the first ID.
+        rollback = RX.replace("returned=0 reclaimed=2048", "returned=1 reclaimed=2047")
+        for n, (counts, rx) in enumerate((
+            ("mapped=2051 empty=1 tail=2", RX),
+            ("mapped=2050 empty=1 tail=2", rollback),
+            ("mapped=2049 empty=2 tail=0", rollback),
+        ), 1):
+            self.run_script("start", n)
+            self.run_script("stop", n, maps=CTRL + "shiba wlan: rx batch " + counts + "\n" + rx + TX)
+
+    def test_impossible_rx_rollback(self):
+        self.run_script("start")
+        self.run_script("stop")
+        log = self.log.read_text()
+        returned = RX.replace("returned=0 reclaimed=2048", "returned=2048 reclaimed=0")
+        for counts, rx in (
+            ("mapped=2050 empty=1 tail=2", RX),          # No ID returned.
+            ("mapped=2048 empty=0 tail=2", returned),   # Two IDs for one failed pair.
+            ("mapped=2049 empty=1 tail=1", returned),   # Neither group has a pair.
+            ("mapped=4096 empty=0 tail=4096", returned),  # No successful post.
+        ):
+            with self.subTest(report=counts):
+                self.log.write_text(log.replace(BATCH + RX, "shiba wlan: rx batch " + counts + "\n" + rx))
+                self.run_script("start", 2, fail=True)
+
+    def test_rx_batch_fields(self):
+        self.run_script("start")
+        self.run_script("stop")
+        log = self.log.read_text()
+        for bad in (
+            "", BATCH * 2, "noise " + BATCH, BATCH.rstrip() + " extra\n",
+            BATCH.replace(" empty=0", ""), BATCH + "shiba wlan: rx batch invalid\n",
+            BATCH.replace("2048", "02048"), BATCH.replace("empty=0", "empty=00"),
+            BATCH.replace("tail=0", "tail=-1"), BATCH.replace("2048", "0"),
+            BATCH.replace("2048", "2047"), BATCH.replace("2048", "2049"),
+            BATCH.replace("2048", "2052").replace("empty=0 tail=0", "empty=1 tail=2"),
+            BATCH.replace("empty=0 tail=0", "empty=1024 tail=1025"),
+            BATCH.replace("2048", "4294967296").replace("tail=0", "tail=4294967295"),
+            BATCH.replace("2048", "4294967295").replace("empty=0 tail=0", "empty=4294967295 tail=1"),
+            BATCH.replace("empty=0", "empty=4294967296"), BATCH.replace("tail=0", "tail=4294967296"),
+        ):
+            with self.subTest(report=bad):
+                self.log.write_text(log.replace(BATCH, bad))
+                self.run_script("start", 2, fail=True)
+
+    def test_packet_map_fields(self):
+        self.run_script("start")
+        self.run_script("stop")
+        log = self.log.read_text()
+        for bad in (
+            "noise " + CTRL, CTRL.rstrip() + " more\n", CTRL.replace("ctrl", "other"),
+            CTRL.replace("returned=30 ", ""), CTRL.replace("errors=0", "errors=1"),
+            CTRL.replace("posted=100", "posted=0100"), CTRL.replace("returned=30", "returned=+30"),
+            CTRL.replace("reclaimed=70", "reclaimed=070"), CTRL.replace("errors=0", "errors=00"),
+            CTRL.replace("100", "99"), CTRL.replace("100", "101"),
+            CTRL.replace("100", "0").replace("30", "0").replace("70", "0"),
+            CTRL.replace("100", "4294967296").replace("returned=30", "returned=4294967226"),
+            CTRL + "shiba wlan: pktid invalid\n",
+        ):
+            with self.subTest(report=bad):
+                self.log.write_text(log.replace(CTRL, bad))
+                self.run_script("start", 2, fail=True)
+
+    def test_packet_map_order(self):
+        for n in (1, 2):
+            self.run_script("start", n)
+            self.run_script("stop", n)
+        log = self.log.read_text()
+        active = "shiba wlan: activation complete\n"
+        for bad in (
+            log.replace(MAPS, "", 1),
+            log.replace(RX, "", 1),
+            log.replace(TX, TX * 2, 1),
+            log.replace(MAPS, RX + BATCH + CTRL + TX, 1),
+            log.replace(MAPS, CTRL + BATCH + TX + RX, 1),
+            log.replace(CTRL + BATCH, BATCH + CTRL, 1),
+            log.replace(BATCH + RX, RX + BATCH, 1),
+            log.replace(BATCH, "", 1).replace(BATCH, BATCH * 2),
+            log.replace(active + CTRL, CTRL + active, 1),
+            log.replace(TX + DRAIN, DRAIN + TX, 1),
+            log.replace(RX, "", 1).replace(RX, RX * 2),
+        ):
+            with self.subTest(log=bad):
+                self.log.write_text(bad)
+                self.run_script("start", 3, fail=True)
+
     def test_packet_drain_fields(self):
         self.run_script("start")
         self.run_script("stop")
@@ -285,10 +410,9 @@ class Awake(unittest.TestCase):
             self.run_script("start", n)
             self.run_script("stop", n)
         log = self.log.read_text()
-        active = "shiba wlan: activation complete\n"
         released = "shiba wlan: radio released\n"
         for bad in (
-            log.replace(active + DRAIN, DRAIN + active, 1),
+            log.replace(MAPS + DRAIN, DRAIN + MAPS, 1),
             log.replace(DRAIN + released, released + DRAIN, 1),
             log.replace(DRAIN, "", 1).replace(DRAIN, DRAIN * 2),
         ):
