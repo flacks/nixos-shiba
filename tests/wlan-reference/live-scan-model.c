@@ -13,10 +13,10 @@ typedef uint32_t u32;
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 struct shiba_phy_io {
     void *bridge, *cfg, *elbi, *outbound;
-    bool bridge_decode, decode_pending, claim_test;
+    bool bridge_decode, decode_pending, claim_test, owned_chipid_test, live_config_test;
 };
 
-static u32 bridge[64] = {
+static u32 bridge[0x8c0/4] = {
     [0] = 0xa5a5144d, [1] = 0x00100000, [3] = 0x10000, [6] = 0x10100,
     [15] = 0x1ff, [0x80/4] = 0x30110000,
 };
@@ -58,6 +58,26 @@ static int shiba_scan_locked(struct shiba_phy_io *io, bool claim)
 int main(void)
 {
     unsigned total = 0;
+    assert(!shiba_direct_config(NULL) && !shiba_direct_config(&regs));
+    regs.live_config_test = true;
+    assert(shiba_direct_config(&regs));
+    assert(shiba_config_base(&regs, false) == bridge && shiba_config_base(&regs, true) == cfg);
+    assert(!shiba_config_route(&regs) && !checks);
+    regs.owned_chipid_test = true;
+    regs.decode_pending = true;
+    assert(!shiba_config_route(&regs) && !checks);
+    regs.decode_pending = false;
+    regs.bridge_decode = true;
+    assert(!shiba_config_route(&regs) && !checks);
+    regs.bridge_decode = false;
+    assert(shiba_config_route(&regs) && checks == 18);
+    for (fail_at = 1; fail_at <= 18; fail_at++) {
+        checks = 0;
+        assert(!shiba_config_route(&regs) && checks == fail_at);
+        total++;
+    }
+    regs.live_config_test = regs.owned_chipid_test = false;
+
     for (int child = 0; child <= 1; child++) {
         u32 value;
         endpoint = child;

@@ -237,8 +237,8 @@ with tempfile.TemporaryDirectory() as td:
     stop = between((pci / "remove.c").read_text(), "static void pci_stop_dev(", "static void pci_destroy_dev(")
     assert stop.index("pci_pme_active(dev, false)") < stop.index("pci_dev_test_and_clear_added(dev)")
     (out / "root-pme.h").write_text(between(core, "static void __pci_pme_active(", "\n/**"))
-    (out / "shiba-wlan-root-scan.h").write_text(
-        (kernel / "drivers/soc/samsung/shiba-wlan-root-scan.h").read_text())
+    for name in ("shiba-wlan-root-scan.h", "shiba-wlan-live-config.h"):
+        (out / name).write_text((kernel / "drivers/soc/samsung" / name).read_text())
     (out / "scan-capture.h").write_text(
         between(shiba, "#define SHIBA_CFG_BUSES", "\n") + "\n" +
         between(shiba, "static int shiba_ep_read_word(", "static bool shiba_live_route(") +
@@ -249,6 +249,7 @@ with tempfile.TemporaryDirectory() as td:
         "CFG_TARGET", "CFG_LINK", "CFG_TYPE")]
     live += [between(shiba, "static const u32 shiba_cfg_live[]", "};") + "};",
              between(shiba, "static bool shiba_bridge_matches(", "\n}") + "\n}",
+             between(shiba, "static bool shiba_direct_config(", "static int shiba_ep_read_word("),
              between(shiba, "static bool shiba_live_route(", "static int shiba_cfg_access(")]
     (out / "live-scan.h").write_text("\n".join(live))
     for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):

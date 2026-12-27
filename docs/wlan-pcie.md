@@ -3042,7 +3042,7 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 62 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 63 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
 [PCI extended](#private-pci-extended-capability-lookups),
@@ -3054,9 +3054,10 @@ the [retention profile](#one-retained-bit-under-perst). Use
 [resource claim](#claiming-the-wi-fi-memory-ranges),
 [BAR match](#matching-the-reservations-to-the-chip),
 [bridge window](#checking-the-bridge-window-under-linux-ownership),
-[owned memory decoding](#cycling-memory-decoding-under-linux-ownership) and
-[ChipCommon read](#chipcommon-under-linux-resource-ownership) tests.
-These take `--wlan-pci-test` with the same kernel. All 90 controls
+[owned memory decoding](#cycling-memory-decoding-under-linux-ownership),
+[ChipCommon read](#chipcommon-under-linux-resource-ownership) and
+[live configuration](#live-pci-configuration) tests.
+These take `--wlan-pci-test` with the same kernel. All 91 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7627,6 +7628,55 @@ messages appeared after removing timestamps. The parser rejected
 isolation checks passed. The regular USB kernel read the PMU
 as `0xc0` twice. All 36 boot ranges matched on both boots.
 
+### Live PCI configuration
+
+On a fresh `--wlan-pci-test` USB boot, complete the
+[release preflight](#one-endpoint-reset-release) and confirm that the
+host range is free. This test changes configuration registers on both
+sides of the link. Use a separate boot for any repeat.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-live-config'
+ssh "$pixel" sh -s -- --expect live-config < tools/shiba-wlan-pcie.sh
+```
+
+The PCI core issues the 35 requests seen in the
+[live scan](#pixel-8-live-scan-result). Forward 14 root and 18 endpoint
+writes. Keep the class override in software. Compare hardware readback
+with the measured masks, including the all-ones upper BARs. Omit the
+two root PMCSR stores and the redundant endpoint stop store. Clear
+only the endpoint PME enable during setup. Write zero to the
+write-one-to-clear status bit and fail if a pending event appears.
+
+Restore SERR and retry visibility on the bridge before scanning the
+child. Run the [owned ChipCommon check](#chipcommon-under-linux-resource-ownership)
+with bus mastering off. On removal, restore the endpoint PME enable
+and verify both configuration images. The three cleanup stores are
+counted separately from the PCI core writes. Release all five resource
+claims and return to the regular USB kernel to check the PMU.
+
+The [host model](../tests/wlan-reference/live-config-model.h) tests
+dropped writes, damaged readbacks, register and link faults, pending
+PME status, foreign values and persistent restore failures.
+
+### Pixel 8 live configuration result
+
+Linux enumerated the root and BCM4398 with 125 and 102 configuration
+reads respectively. The link entered L0 on poll two. Linux forwarded
+14 root and 18 endpoint writes. The root PMCSR stayed at `0008` and
+the endpoint moved from `4108` to `4008` and back. Three cleanup
+writes restored both images. No PME status was acknowledged.
+
+The private BAR0 read returned `60034398`. All 22 PCI log records
+matched the previous ChipCommon trial after removing timestamps.
+Serial and the kernel log agreed on all 50 test records. The pin
+sampler observed PERST high in 14 of 182 samples. After teardown
+both PCI devices and buses were gone and the aperture was free.
+The regular USB boot read PMU `3ec8` as `000000c0` twice.
+
+Both boots passed automatic root unlock, two checks of 36 storage
+ranges and a 1 MiB USB echo. Bus mastering remained off.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -8638,11 +8688,11 @@ steps to a future host driver.
    also matched outbound region 1 with both decoders off. Linux then
    [cycled both memory decoders](#pixel-8-owned-memory-decoding-result)
    while holding those resources. The [ChipCommon read](#pixel-8-chipcommon-result-under-linux-resource-ownership)
-   verified the full ID inside those reservations. Next, qualify
-   live PCI configuration writes during registration and removal.
-   Preserve PME status and keep public mappings and bus mastering off.
-   Account for the [remaining scan effects](#boundary-before-enumeration)
-   before forwarding any configuration writes to hardware.
+   verified the full ID inside those reservations. The next USB boot
+   [forwarded 32 configuration writes](#pixel-8-live-configuration-result)
+   and verified rollback. Retain channel 1 under a platform driver
+   before allowing the Wi-Fi driver to bind. Account for the
+   [remaining scan effects](#boundary-before-enumeration).
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.

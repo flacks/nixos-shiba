@@ -1,0 +1,546 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index a262a732c92ee17fb80c9e5f99b071b6262c8efa..7095329245e7bd8a06923369e8c00a45fa8b83f5 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -209,6 +209,11 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The owned chip ID test repeats that cycle with a private
+ 	  BAR0 mapping for one ChipCommon read. Check the full ID
+ 	  and restore the selector. Unmap before releasing the BARs.
++	  A separate live configuration test forwards the measured
++	  PCI setup probes to DBI and CFG0 with decoding disabled.
++	  Check each readback, preserve pending wake events, restore
++	  setup controls and repeat the owned chip ID check. Keep
++	  MSI, driver binding and bus mastering disabled.
+ 	  The PCI extended test additionally requires ASPM support
+ 	  disabled at boot. Find L1 PM Substates, Resizable BAR and
+ 	  Data Link Feature on both private buses. Verify each header
+@@ -237,9 +242,9 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  ChipCommon page through CFG0 and restores the original page.
+ 	  Check both words twice at each step with BARs unassigned.
+ 	  All endpoint writes require the observed capability chain.
+-	  Leave I/O and bus mastering disabled. Only decode, chip ID,
+-	  EROM pointer, router, router cores, core info, EROM1 and EROM2
+-	  enable memory decoding. Sizing tests each word individually.
++	  Leave I/O and bus mastering disabled. Only the decode, chip
++	  ID and NCI cycles enable memory decoding. Sizing tests each
++	  word individually.
+ 	  Assignment writes only the three low words for the measured
+ 	  six MiB layout and verifies restoration in reverse order.
+ 	  The layout test also programs the Type 1 memory range and
+diff --git a/drivers/soc/samsung/shiba-wlan-live-config.h b/drivers/soc/samsung/shiba-wlan-live-config.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..083ea969cf70825e40d7024afa1992f610243c9e
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-live-config.h
+@@ -0,0 +1,202 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_LIVE_CONFIG_H
++#define SHIBA_WLAN_LIVE_CONFIG_H
++
++static bool shiba_direct_config(const struct shiba_phy_io *regs);
++static void __iomem *shiba_config_base(struct shiba_phy_io *regs, bool child);
++static bool shiba_config_route(struct shiba_phy_io *regs);
++
++/* Only the rescan owner may issue these accesses. Root Control can
++ * remain changed while one sizing pair or Bridge Control is in flight.
++ * Restore both before scanning the child, which needs only one slot.
++ */
++struct shiba_config_change {
++	u32 target;
++	u8 pos;
++	u8 width;
++	u8 restores;
++	bool child;
++};
++
++static struct shiba_config_state {
++	struct shiba_config_change changes[2];
++	unsigned int depth;
++	unsigned int stores[2];
++	unsigned int undos;
++	bool active;
++	bool pme;
++} shiba_config;
++
++/* Sticky failure on a pending wake, even if it first appears during
++ * rollback. Exclude only the W1C bit when checking a rollback value.
++ */
++static u32 shiba_config_pm(u32 word)
++{
++	if (word & PCI_PM_CTRL_PME_STATUS)
++		shiba_config.pme = true;
++	return word & ~PCI_PM_CTRL_PME_STATUS;
++}
++
++/* Check the independent controls around the field being sampled.
++ * The caller checks that field itself, including its other halfword.
++ * The immutable route check also brackets every endpoint access.
++ */
++static bool shiba_config_sample(bool child, unsigned int off, u32 *value, bool undo)
++{
++	void __iomem *root = shiba_config_base(shiba_live_io, false);
++	void __iomem *base = child ? shiba_config_base(shiba_live_io, true) : root;
++
++	if (!shiba_config_route(shiba_live_io) || readl(root) != 0xa5a5144d ||
++	    ((child || off != PCI_COMMAND) &&
++	     readl(root + PCI_COMMAND) != shiba_root.words[PCI_COMMAND / 4]) ||
++	    ((child || off != PCI_INTERRUPT_LINE) &&
++	     readl(root + PCI_INTERRUPT_LINE) != shiba_root.words[PCI_INTERRUPT_LINE / 4]) ||
++	    ((child || off != 0x8c) && readl(root + 0x8c) != shiba_root.words[0x8c / 4]) ||
++	    shiba_config_pm(readl(root + 0x44)) != 8)
++		return false;
++	if (child && (readl(base) != 0x444414e4 ||
++		      (off != PCI_COMMAND &&
++		       readl(base + PCI_COMMAND) != shiba_ep.words[PCI_COMMAND / 4]) ||
++		      (off != 0x4c && shiba_config_pm(readl(base + 0x4c)) !=
++				      shiba_ep.words[0x4c / 4])))
++		return false;
++
++	*value = readl(base + off);
++	if (off == (child ? 0x4c : 0x44))
++		*value = shiba_config_pm(*value);
++	return shiba_config_route(shiba_live_io) && (undo || !shiba_config.pme);
++}
++
++/* Return the hardware value, including legitimate all-one upper BAR
++ * masks. Only the class field of the known Type 1 port is synthesized.
++ */
++static bool shiba_config_read(struct shiba_root_image *image, unsigned int off, u32 *word)
++{
++	bool child = image == &shiba_ep;
++
++	if (!shiba_config_sample(child, off, word, false))
++		return false;
++	if (!child && off == PCI_CLASS_REVISION) {
++		if (*word != 1)
++			return false;
++		*word |= PCI_CLASS_BRIDGE_PCI_NORMAL << 8;
++	}
++	return *word == image->words[off / 4];
++}
++
++static void shiba_config_store(bool child, int pos, int width, u32 value)
++{
++	void __iomem *addr = shiba_config_base(shiba_live_io, child) + pos;
++
++	if (width == 2)
++		writew(value, addr);
++	else
++		writel(value, addr);
++}
++
++/* The caller has checked the exact request, width, position and order.
++ * Record the attempted change before the MMIO store. Linux can ignore a
++ * failed write or skip the paired restore after a failed read.
++ */
++static bool shiba_config_write(struct shiba_root_image *image, int pos, int width,
++			       u32 value, u32 result)
++{
++	bool child = image == &shiba_ep;
++	unsigned int index = pos / 4, shift = (pos & 2) * 8;
++	u32 mask = width == 2 ? 0xffff : ~0U;
++	u32 original = image->baseline[index];
++	struct shiba_config_change *entry;
++	u32 before, after;
++	bool restore;
++
++	if (!shiba_config_read(image, index * 4, &before))
++		return false;
++	if (pos == (child ? 0x4c : 0x44)) {
++		/* Both root requests and the child's stop are already
++		 * satisfied. Disable only the child's PME enable at setup.
++		 */
++		if (!child)
++			return before == 8;
++		if (shiba_root.stopping)
++			return (before & 0xffff) == 0x4008;
++		if ((before & 0xffff) != 0x4108)
++			return false;
++		value = 0x4008;
++	}
++
++	after = (before & ~(mask << shift)) | (result << shift);
++	restore = before != original;
++	if (restore) {
++		if (!shiba_config.depth || after != original)
++			return false;
++		entry = &shiba_config.changes[shiba_config.depth - 1];
++		if (entry->child != child || entry->pos != pos ||
++		    entry->width != width || entry->target != before)
++			return false;
++		entry->restores++;
++	} else if (after != original) {
++		if (shiba_config.depth == ARRAY_SIZE(shiba_config.changes))
++			return false;
++		entry = &shiba_config.changes[shiba_config.depth++];
++		*entry = (struct shiba_config_change) {
++			.target = after,
++			.pos = pos,
++			.width = width,
++			.child = child,
++		};
++	}
++	shiba_config_store(child, pos, width, value);
++	shiba_config.stores[child]++;
++	image->words[index] = after;
++	if (!shiba_config_read(image, index * 4, &after))
++		return false;
++	if (restore)
++		shiba_config.depth--;
++	return true;
++}
++
++/* Run even when the access callbacks are closed after an error. Never
++ * overwrite a foreign value. Allow just one retry of a dropped restore,
++ * including any restore attempted by the PCI core. A retry fails the run.
++ */
++static int shiba_config_restore(bool child)
++{
++	struct shiba_root_image *image = child ? &shiba_ep : &shiba_root;
++	int ret = 0;
++
++	while (shiba_config.depth) {
++		struct shiba_config_change *entry = &shiba_config.changes[shiba_config.depth - 1];
++		unsigned int index = entry->pos / 4, shift = (entry->pos & 2) * 8;
++		u32 orig = image->baseline[index], first, second;
++		int attempt;
++
++		if (entry->child != child)
++			return -EIO;
++		for (attempt = 0; attempt < 2; attempt++) {
++			if (attempt)
++				ret = -EIO;
++			if (!shiba_config_sample(child, index * 4, &first, true) ||
++			    !shiba_config_sample(child, index * 4, &second, true) ||
++			    first != second)
++				continue;
++			if (first == orig)
++				break;
++			if (first != entry->target || entry->restores >= 2)
++				continue;
++			entry->restores++;
++			shiba_config_store(child, entry->pos, entry->width, orig >> shift);
++			shiba_config.undos++;
++			if (shiba_config_sample(child, index * 4, &first, true) && first == orig)
++				break;
++		}
++		if (attempt == 2) {
++			pr_err("PCI config restore failed bus %u offset %x\n", child, entry->pos);
++			return -EIO;
++		}
++		image->words[index] = orig;
++		shiba_config.depth--;
++	}
++	return shiba_config.pme ? -EAGAIN : ret;
++}
++
++#endif
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index e395deb9e3bbcb74dc7efb92a0ddd7670c30da4c..ccd8942fc5a9b6927b81a2747640334f239b1a1a 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -189,6 +189,7 @@ static const struct file_operations shiba_wlan_match_fops;
+ static const struct file_operations shiba_wlan_owned_layout_fops;
+ static const struct file_operations shiba_wlan_owned_decode_fops;
+ static const struct file_operations shiba_wlan_owned_chipid_fops;
++static const struct file_operations shiba_wlan_live_config_fops;
+ static const struct file_operations shiba_wlan_port_timing_fops;
+ static const struct file_operations shiba_wlan_link_state_fops;
+ static const struct file_operations shiba_wlan_train_fops;
+@@ -361,6 +362,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_owned_decode_fops);
+ 		debugfs_create_file("shiba-wlan-owned-chipid", 0200, NULL, NULL,
+ 				    &shiba_wlan_owned_chipid_fops);
++		debugfs_create_file("shiba-wlan-live-config", 0200, NULL, NULL,
++				    &shiba_wlan_live_config_fops);
+ 		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_timing_fops);
+ 		debugfs_create_file("shiba-wlan-link-state", 0200, NULL, NULL,
+@@ -742,6 +745,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_OWNED_LAYOUT,
+ 	SHIBA_WLAN_OWNED_DECODE,
+ 	SHIBA_WLAN_OWNED_CHIPID,
++	SHIBA_WLAN_LIVE_CONFIG,
+ 	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_LINK_STATE,
+ 	SHIBA_WLAN_TRAIN,
+@@ -815,7 +819,7 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_EP_SCAN || action == SHIBA_WLAN_LIVE_SCAN ||
+ 	       action == SHIBA_WLAN_CLAIM || action == SHIBA_WLAN_MATCH ||
+ 	       action == SHIBA_WLAN_OWNED_LAYOUT || action == SHIBA_WLAN_OWNED_DECODE ||
+-	       action == SHIBA_WLAN_OWNED_CHIPID ||
++	       action == SHIBA_WLAN_OWNED_CHIPID || action == SHIBA_WLAN_LIVE_CONFIG ||
+ 	       action == SHIBA_WLAN_PCI_EXT || action == SHIBA_WLAN_PCI_VC ||
+ 	       action == SHIBA_WLAN_SELECTOR || action == SHIBA_WLAN_PAGE ||
+ 	       action == SHIBA_WLAN_CHIPID || action == SHIBA_WLAN_EROM ||
+@@ -917,6 +921,7 @@ struct shiba_phy_io {
+ 	bool owned_layout_test;
+ 	bool owned_decode_test;
+ 	bool owned_chipid_test;
++	bool live_config_test;
+ 	struct shiba_train_trace *match_trace;
+ 	bool rcb_test;
+ 	bool ep_intx_test;
+@@ -5705,6 +5710,42 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 	}
+ }
+ 
++static bool shiba_direct_config(const struct shiba_phy_io *regs)
++{
++	return regs && regs->live_config_test;
++}
++
++static void __iomem *shiba_config_base(struct shiba_phy_io *regs, bool child)
++{
++	return child ? regs->cfg : regs->bridge;
++}
++
++/* Calls under the PCI config lock cannot use sleeping GPIO or PMU
++ * helpers. Command and Bridge Control are checked against the exact
++ * setup step by shiba_config_sample(), including during rollback.
++ */
++static bool shiba_config_route(struct shiba_phy_io *regs)
++{
++	unsigned int i;
++
++	if (!regs->owned_chipid_test || regs->decode_pending || regs->bridge_decode ||
++	    readl(regs->elbi + SHIBA_APP_LTSSM_ENABLE) != 1 ||
++	    (readl(regs->elbi + SHIBA_PM_DSTATE) & 3) ||
++	    readl(regs->elbi + SHIBA_APP_XFER_PENDING) != 1 ||
++	    readl(regs->bridge + 0x8bc) ||
++	    readl(regs->bridge + PCI_CACHE_LINE_SIZE) != 0x00010000 ||
++	    readl(regs->bridge + PCI_PRIMARY_BUS) != SHIBA_CFG_BUSES ||
++	    readl(regs->bridge + PCI_MEMORY_BASE) ||
++	    readl(regs->outbound + 0x204) ||
++	    readl(regs->outbound + SHIBA_ATU_LAST_CTRL))
++		return false;
++	for (i = 0; i < ARRAY_SIZE(shiba_cfg_live); i++)
++		if (readl(regs->outbound + 4 * i) != shiba_cfg_live[i])
++			return false;
++	return readl(regs->bridge + SHIBA_EXP_CAP + PCI_EXP_LNKCTL) == SHIBA_CFG_LINK &&
++	       (readl(regs->elbi + SHIBA_RDLH_LINKUP) & 0x3f) == SHIBA_TRAIN_L0;
++}
++
+ static int shiba_ep_read_word(void *ctx, u32 offset, u32 *value)
+ {
+ 	return shiba_cfg_word(ctx, offset, value);
+@@ -6864,7 +6905,9 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 						 request == SHIBA_WLAN_COMMON_CLOCK;
+ 			regs.pme_test = request == SHIBA_WLAN_PME;
+ 			regs.pci_vc_test = request == SHIBA_WLAN_PCI_VC;
+-			regs.owned_chipid_test = request == SHIBA_WLAN_OWNED_CHIPID;
++			regs.live_config_test = request == SHIBA_WLAN_LIVE_CONFIG;
++			regs.owned_chipid_test = request == SHIBA_WLAN_OWNED_CHIPID ||
++						  regs.live_config_test;
+ 			regs.owned_decode_test = request == SHIBA_WLAN_OWNED_DECODE ||
+ 						 regs.owned_chipid_test;
+ 			regs.owned_layout_test = request == SHIBA_WLAN_OWNED_LAYOUT ||
+@@ -7301,6 +7344,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_OWNED_LAYOUT:
+ 	case SHIBA_WLAN_OWNED_DECODE:
+ 	case SHIBA_WLAN_OWNED_CHIPID:
++	case SHIBA_WLAN_LIVE_CONFIG:
+ 	case SHIBA_WLAN_PCI_EXT:
+ 	case SHIBA_WLAN_PCI_VC:
+ 	case SHIBA_WLAN_PME:
+@@ -7421,6 +7465,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_OWNED_LAYOUT ? "pci-read " :
+ 			action == SHIBA_WLAN_OWNED_DECODE ? "pci-read " :
+ 			action == SHIBA_WLAN_OWNED_CHIPID ? "pci-read " :
++			action == SHIBA_WLAN_LIVE_CONFIG ? "pci-read " :
+ 			action == SHIBA_WLAN_PCI_EXT ? "pci-ext " :
+ 			action == SHIBA_WLAN_PCI_VC ? "pci-vc " :
+ 			action == SHIBA_WLAN_PME ? "pme " :
+@@ -8090,6 +8135,7 @@ static bool shiba_decode_pending(const struct shiba_phy_io *regs)
+ 
+ static int shiba_run_live_scan(enum shiba_wlan_action action, u64 value)
+ {
++	bool direct = action == SHIBA_WLAN_LIVE_CONFIG;
+ 	bool match = action == SHIBA_WLAN_MATCH || action == SHIBA_WLAN_OWNED_LAYOUT;
+ 	int ret;
+ 
+@@ -8101,21 +8147,26 @@ static int shiba_run_live_scan(enum shiba_wlan_action action, u64 value)
+ 	if (!ret && (!shiba_root.removed || !shiba_ep.removed))
+ 		ret = -EIO;
+ 	if (!ret)
+-		pr_info("Live scan id=444414e4 class=02800003 cfg=256 reads=%u/%u setup=15/18 stop=ep/root buses=1/0 hw_writes=0 removed=1\n",
+-			shiba_root.reads, shiba_ep.reads);
++		pr_info("Live scan id=444414e4 class=02800003 cfg=256 reads=%u/%u setup=15/18 stop=ep/root buses=1/0 hw_writes=%u removed=1\n",
++			shiba_root.reads, shiba_ep.reads,
++			shiba_config.stores[0] + shiba_config.stores[1]);
+ 	if (!ret && (action == SHIBA_WLAN_CLAIM || match))
+ 		pr_info("PCI claim window=60000000-605fffff bars=60400000/60000000/60500000 sizes=00010000/00400000/00100000 decode=0 mmap=0 released=3/1/1\n");
+ 	if (!ret && match)
+ 		pr_info("PCI match bars=60400004/60000004/6050000c writes=3/3 decode=0 restored=1\n");
+ 	if (!ret && action == SHIBA_WLAN_OWNED_LAYOUT)
+ 		pr_info("PCI owned layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 reads=88 restored=1\n");
+-	if (!ret && (action == SHIBA_WLAN_OWNED_DECODE || action == SHIBA_WLAN_OWNED_CHIPID)) {
++	if (!ret && (action == SHIBA_WLAN_OWNED_DECODE || action == SHIBA_WLAN_OWNED_CHIPID ||
++		     direct)) {
+ 		pr_info("PCI claim window=60000000-605fffff bars=60400000/60000000/60500000 sizes=00010000/00400000/00100000 decode=cycle mmap=0 released=3/1/1\n");
+ 		pr_info("PCI match bars=60400004/60000004/6050000c writes=3/3 decode=cycle restored=1\n");
+ 		pr_info("PCI owned layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=cycle reads=120 restored=1\n");
+ 		pr_info("PCI owned decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1\n");
+-		if (action == SHIBA_WLAN_OWNED_CHIPID)
++		if (action == SHIBA_WLAN_OWNED_CHIPID || direct)
+ 			pr_info("PCI owned chipid=60034398 selector=18001000/18000000/18001000 addr=60400000 reads=1 writes=0 unmapped=1\n");
++		if (direct)
++			pr_info("PCI live config root=%u ep=%u pmcsr=0008/4108/4008/4108 w1c=0 undo=%u restored=1\n",
++				shiba_config.stores[0], shiba_config.stores[1], shiba_config.undos);
+ 	}
+ 	pci_unlock_rescan_remove();
+ 	return ret;
+@@ -8139,6 +8190,12 @@ static int shiba_wlan_owned_chipid_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_owned_chipid_fops, NULL, shiba_wlan_owned_chipid_set, "%llu\n");
+ 
++static int shiba_wlan_live_config_set(void *unused, u64 value)
++{
++	return shiba_run_live_scan(SHIBA_WLAN_LIVE_CONFIG, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_live_config_fops, NULL, shiba_wlan_live_config_set, "%llu\n");
++
+ static int shiba_wlan_match_set(void *unused, u64 value)
+ {
+ 	return shiba_run_live_scan(SHIBA_WLAN_MATCH, value);
+diff --git a/drivers/soc/samsung/shiba-wlan-root-scan.h b/drivers/soc/samsung/shiba-wlan-root-scan.h
+index 630a6a292c413f86d1eb27a6612c04d24be4b45e..3aaf02913245d10f669ae49b850a41f98da2cb3a 100644
+--- a/drivers/soc/samsung/shiba-wlan-root-scan.h
++++ b/drivers/soc/samsung/shiba-wlan-root-scan.h
+@@ -26,6 +26,8 @@ struct shiba_root_image {
+ 
+ static struct shiba_root_image shiba_root, shiba_ep;
+ 
++#include "shiba-wlan-live-config.h"
++
+ static bool shiba_root_word(int offset)
+ {
+ 	switch (offset) {
+@@ -178,7 +180,13 @@ static int shiba_root_read(struct pci_bus *bus, unsigned int devfn, int pos, int
+ 		return PCIBIOS_DEVICE_NOT_FOUND;
+ 	}
+ 	word = image->words[index];
+-	if (shiba_live_io) {
++	if (shiba_config.active) {
++		if (!shiba_config_read(image, index * 4, &word)) {
++			shiba_root.failed = true;
++			pr_err("PCI config read failed bus %u offset %x\n", bus->number, pos);
++			return PCIBIOS_DEVICE_NOT_FOUND;
++		}
++	} else if (shiba_live_io) {
+ 		u32 raw;
+ 
+ 		if (shiba_live_read(shiba_live_io, image == &shiba_ep, index * 4, &raw) ||
+@@ -196,8 +204,8 @@ static int shiba_root_read(struct pci_bus *bus, unsigned int devfn, int pos, int
+ 	return PCIBIOS_SUCCESSFUL;
+ }
+ 
+-/* Replay measured sizing masks in RAM. Each function's final request
+- * belongs to pci_stop_dev(), which visits the endpoint first.
++/* Use the same exact sequence for RAM replay and live configuration.
++ * The last request belongs to pci_stop_dev(), endpoint first.
+  */
+ static int shiba_root_write(struct pci_bus *bus, unsigned int devfn, int pos, int size, u32 value)
+ {
+@@ -247,11 +255,20 @@ static int shiba_root_write(struct pci_bus *bus, unsigned int devfn, int pos, in
+ 		       bus->number, n + 1, pos, size);
+ 		return PCIBIOS_SET_FAILED;
+ 	}
+-	shift = 8 * (pos & 3);
+-	mask = size == 2 ? 0xffff : ~0U;
+-	word = &image->words[pos / 4];
+-	*word = (*word & ~(mask << shift)) | (requests[n].result << shift);
+-	image->overlay[pos / 4] |= mask << shift;
++	if (shiba_config.active) {
++		if (!shiba_config_write(image, pos, size, value, requests[n].result)) {
++			shiba_root.failed = true;
++			pr_err("PCI config write failed bus %u write %u offset %x\n",
++			       bus->number, n + 1, pos);
++			return PCIBIOS_SET_FAILED;
++		}
++	} else {
++		shift = 8 * (pos & 3);
++		mask = size == 2 ? 0xffff : ~0U;
++		word = &image->words[pos / 4];
++		*word = (*word & ~(mask << shift)) | (requests[n].result << shift);
++		image->overlay[pos / 4] |= mask << shift;
++	}
+ 	image->writes++;
+ 	return PCIBIOS_SUCCESSFUL;
+ }
+@@ -273,6 +290,30 @@ static struct pci_ops shiba_root_ops = {
+ 	.remove_bus = shiba_scan_removed,
+ };
+ 
++/* Re-read all captured fields before using the layout and after stop.
++ * The only persistent change allowed during the claims is PME disable.
++ */
++static bool shiba_config_verify(bool child, bool claims)
++{
++	struct shiba_root_image *image = child ? &shiba_ep : &shiba_root;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(image->words); i++) {
++		unsigned int off = i * 4;
++		u32 word, want = image->baseline[i];
++
++		if (!(child ? shiba_ep_word(off) : shiba_root_word(off)))
++			continue;
++		if (!child && off == PCI_CLASS_REVISION)
++			want |= PCI_CLASS_BRIDGE_PCI_NORMAL << 8;
++		if (child && claims && off == 0x4c)
++			want &= ~PCI_PM_CTRL_PME_ENABLE;
++		if (!shiba_config_read(image, off, &word) || word != want)
++			return false;
++	}
++	return true;
++}
++
+ /* Suppress resourceN before device_add() creates sysfs attributes.
+  * Never affect a function outside these temporary buses.
+  */
+@@ -315,6 +356,9 @@ static int shiba_scan_child(struct pci_bus *bus, struct pci_dev *port, int domai
+ 	    pci_resource_len(dev, 0) != 0x10000 || pci_resource_len(dev, 2) != 0x400000 ||
+ 	    pci_resource_len(dev, 4) != 0x100000 || pci_resource_len(dev, PCI_ROM_RESOURCE))
+ 		return -EIO;
++	if (shiba_config.active && (shiba_config.stores[1] != 18 ||
++				    shiba_config.depth != 1 || !shiba_config_verify(true, true)))
++		return -EIO;
+ 	return claim ? shiba_claim_layout(port, dev, shiba_live_io) : 0;
+ }
+ 
+@@ -331,8 +375,9 @@ static int shiba_scan_locked(struct shiba_phy_io *regs, bool claim)
+ 	LIST_HEAD(resources);
+ 	int domain, ret = -EIO;
+ 
++	shiba_config = (struct shiba_config_state) { .active = shiba_direct_config(regs) };
+ 	if (!shiba_root.ready || paired != !!shiba_root.words[6] ||
+-	    (regs && !paired) || (claim && !regs))
++	    (regs && !paired) || (claim && !regs) || (shiba_config.active && !claim))
+ 		return -ENODATA;
+ 	shiba_root.ready = false;
+ 	shiba_ep.ready = false;
+@@ -367,6 +412,12 @@ static int shiba_scan_locked(struct shiba_phy_io *regs, bool claim)
+ 	shiba_root.bus = bus;
+ 	WRITE_ONCE(shiba_root.owner, current);
+ 	dev = pci_scan_single_device(bus, 0);
++	/* SERR and RRS were enabled during scanning. Restore both
++	 * before the live child route and memory layout checks.
++	 */
++	if (shiba_config.active && (shiba_config_restore(false) || shiba_config.stores[0] != 14 ||
++				    shiba_config.undos != 2 || !shiba_config_verify(false, false)))
++		shiba_root.failed = true;
+ 	if (dev && !shiba_root.failed && shiba_root.writes == 15 &&
+ 	    device_is_registered(&dev->dev) && !dev->driver && !dev->subordinate &&
+ 	    dev->vendor == 0x144d && dev->device == 0xa5a5 &&
+@@ -379,6 +430,10 @@ static int shiba_scan_locked(struct shiba_phy_io *regs, bool claim)
+ 		ret = paired ? shiba_scan_child(bus, dev, domain, claim) : 0;
+ 	shiba_root.stopping = true;
+ 	pci_stop_root_bus(bus);
++	if (shiba_config.active && (shiba_config_restore(true) || shiba_config.undos != 3 ||
++				    !shiba_config_verify(true, false) ||
++				    !shiba_config_verify(false, false)))
++		shiba_root.failed = true;
+ 	WRITE_ONCE(shiba_root.owner, NULL);
+ 	shiba_live_io = NULL;
+ 	pci_remove_root_bus(bus);

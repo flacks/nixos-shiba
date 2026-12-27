@@ -849,7 +849,8 @@ static int shiba_wlan_sample(struct shiba_wlan_clocks *c, struct shiba_wlan_elbi
     assert(c && e && test == ACTION && !calls);
     assert(rescan == (test == SHIBA_WLAN_LIVE_SCAN || test == SHIBA_WLAN_CLAIM ||
                       test == SHIBA_WLAN_MATCH || test == SHIBA_WLAN_OWNED_LAYOUT ||
-                      test == SHIBA_WLAN_OWNED_DECODE || test == SHIBA_WLAN_OWNED_CHIPID));
+                      test == SHIBA_WLAN_OWNED_DECODE || test == SHIBA_WLAN_OWNED_CHIPID ||
+                      test == SHIBA_WLAN_LIVE_CONFIG));
     if (rescan && !RESULT) {
         shiba_root.removed = missing != 'r';
         shiba_ep.removed = missing != 'e';
@@ -872,6 +873,7 @@ int main(int argc, char **argv)
     assert(shiba_wlan_owned_layout_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_owned_decode_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_owned_chipid_set(NULL, 1) == -EOPNOTSUPP);
+    assert(shiba_wlan_live_config_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_pci_ext_set(NULL, 1) == -EOPNOTSUPP);
     aspm_configured = aspm_enabled = 1;
     assert(shiba_wlan_pci_vc_set(NULL, 1) == -EOPNOTSUPP);
@@ -884,6 +886,7 @@ int main(int argc, char **argv)
     assert(shiba_wlan_owned_layout_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_owned_decode_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_owned_chipid_set(NULL, 1) == -EOPNOTSUPP);
+    assert(shiba_wlan_live_config_set(NULL, 1) == -EOPNOTSUPP);
     assert(shiba_wlan_pci_ext_set(NULL, 1) == -EOPNOTSUPP);
     assert(!calls);
     aspm_enabled = 0;
@@ -957,6 +960,7 @@ int main(int argc, char **argv)
     assert(shiba_wlan_owned_layout_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_owned_decode_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_owned_chipid_set(NULL, 0) == -EINVAL);
+    assert(shiba_wlan_live_config_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_pci_ext_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_pme_set(NULL, 0) == -EINVAL);
     assert(shiba_wlan_selector_set(NULL, 0) == -EINVAL);
@@ -1095,6 +1099,8 @@ int main(int argc, char **argv)
         assert(shiba_wlan_owned_decode_set(NULL, 1) == (missing ? -EIO : RESULT));
     else if (ACTION == SHIBA_WLAN_OWNED_CHIPID)
         assert(shiba_wlan_owned_chipid_set(NULL, 1) == (missing ? -EIO : RESULT));
+    else if (ACTION == SHIBA_WLAN_LIVE_CONFIG)
+        assert(shiba_wlan_live_config_set(NULL, 1) == (missing ? -EIO : RESULT));
     else if (ACTION == SHIBA_WLAN_OWNED_LAYOUT)
         assert(shiba_wlan_owned_layout_set(NULL, 1) == (missing ? -EIO : RESULT));
     else if (ACTION == SHIBA_WLAN_PCI_EXT)
@@ -1226,6 +1232,7 @@ int main(int argc, char **argv)
     assert(shiba_wlan_owned_layout_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_owned_decode_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_owned_chipid_set(NULL, 1) == -EALREADY);
+    assert(shiba_wlan_live_config_set(NULL, 1) == -EALREADY);
     assert(scans == ((ACTION == SHIBA_WLAN_ROOT_SCAN || ACTION == SHIBA_WLAN_EP_SCAN) && !RESULT));
     assert(shiba_wlan_pci_ext_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_pme_set(NULL, 1) == -EALREADY);
@@ -1253,7 +1260,8 @@ int main(int argc, char **argv)
     assert(shiba_wlan_bridge_intx_set(NULL, 1) == -EALREADY);
     assert(shiba_wlan_perst_set(NULL, 1) == -EALREADY);
     assert(!rescan && calls == 1);
-    int reports = ACTION == SHIBA_WLAN_OWNED_CHIPID ? 6 :
+    int reports = ACTION == SHIBA_WLAN_LIVE_CONFIG ? 7 :
+                  ACTION == SHIBA_WLAN_OWNED_CHIPID ? 6 :
                   ACTION == SHIBA_WLAN_OWNED_DECODE ? 5 :
                   ACTION == SHIBA_WLAN_OWNED_LAYOUT ? 4 :
                   ACTION == SHIBA_WLAN_MATCH ? 3 :
@@ -1327,6 +1335,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              ("0", "SHIBA_WLAN_MATCH"), ("-EIO", "SHIBA_WLAN_MATCH"),
                              ("0", "SHIBA_WLAN_OWNED_DECODE"), ("-EIO", "SHIBA_WLAN_OWNED_DECODE"),
                              ("0", "SHIBA_WLAN_OWNED_CHIPID"), ("-EIO", "SHIBA_WLAN_OWNED_CHIPID"),
+                             ("0", "SHIBA_WLAN_LIVE_CONFIG"), ("-EIO", "SHIBA_WLAN_LIVE_CONFIG"),
                              ("0", "SHIBA_WLAN_OWNED_LAYOUT"), ("-EIO", "SHIBA_WLAN_OWNED_LAYOUT"),
                              ("0", "SHIBA_WLAN_PCI_EXT"), ("-EIO", "SHIBA_WLAN_PCI_EXT"),
                              ("0", "SHIBA_WLAN_PME"), ("-EIO", "SHIBA_WLAN_PME"),
@@ -1370,7 +1379,8 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([exe], check=True)
         if selected in ("SHIBA_WLAN_LIVE_SCAN", "SHIBA_WLAN_CLAIM", "SHIBA_WLAN_MATCH",
                         "SHIBA_WLAN_OWNED_LAYOUT", "SHIBA_WLAN_OWNED_DECODE",
-                        "SHIBA_WLAN_OWNED_CHIPID") and result == "0":
+                        "SHIBA_WLAN_OWNED_CHIPID",
+                        "SHIBA_WLAN_LIVE_CONFIG") and result == "0":
             # A completed power cycle alone cannot certify PCI removal.
             for missing in ("root", "endpoint"):
                 subprocess.run([exe, missing], check=True)

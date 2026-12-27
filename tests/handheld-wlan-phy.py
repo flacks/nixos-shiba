@@ -97,6 +97,7 @@ assert 'debugfs_create_file("shiba-wlan-match", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-owned-layout", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-owned-decode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-owned-chipid", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-live-config", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3978,7 +3979,22 @@ owned_decode_tail = [claim_marker.replace("decode=0", "decode=cycle"),
 owned_decode_report = [*live_scan, *owned_decode_tail]
 owned_chipid_marker = "PCI owned chipid=60034398 selector=18001000/18000000/18001000 addr=60400000 reads=1 writes=0 unmapped=1"
 owned_chipid_report = [*owned_decode_report, owned_chipid_marker]
-valid += (owned_decode_report, owned_chipid_report)
+config_scan_marker = live_scan_marker.replace("hw_writes=0", "hw_writes=32")
+config_marker = "PCI live config root=14 ep=18 pmcsr=0008/4108/4008/4108 w1c=0 undo=3 restored=1"
+config_report = [*pci_report, config_scan_marker, *owned_decode_tail, owned_chipid_marker, config_marker]
+valid += (owned_decode_report, owned_chipid_report, config_report)
+invalid += ([*owned_chipid_report, config_marker], [*config_report[:-1], "live-config"],
+            [*config_report[:-1]], [*config_report, config_marker],
+            [*pci_report, "config-scan", *config_report[-6:]])
+for old, new in (("root=14", "root=13"), ("ep=18", "ep=19"),
+                 ("0008/", "8008/"), ("4108/", "4008/"), ("/4008/", "/c008/"),
+                 ("/4108 ", "/4008 "), ("w1c=0", "w1c=1"),
+                 ("undo=3", "undo=2"), ("restored=1", "restored=0")):
+    invalid += ([*config_report[:-1], config_marker.replace(old, new)],)
+for old, new in (("Live", "EP"), ("125/102", "125/103"), ("15/18", "14/18"),
+                 ("hw_writes=32", "hw_writes=31"), ("hw_writes=32", "hw_writes=35"),
+                 ("removed=1", "removed=0")):
+    invalid += ([*pci_report, config_scan_marker.replace(old, new), *config_report[-6:]],)
 invalid += ([*owned_decode_report, "owned-chipid"], [*owned_chipid_report, owned_chipid_marker],
             [*owned_report, owned_chipid_marker], [*live_scan, owned_chipid_marker])
 for old, new in (("60034398", "50034398"), ("18001000/", "18004000/"),
@@ -4863,6 +4879,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "owned-layout": [owned_report],
                     "owned-decode": [owned_decode_report],
                     "owned-chipid": [owned_chipid_report],
+                    "live-config": [config_report],
                     "pci-ext": [pci_extended],
                     "pci-vc": vc_reports,
                     "pme": [pme_report],

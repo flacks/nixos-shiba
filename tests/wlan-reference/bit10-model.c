@@ -489,6 +489,10 @@ static void write_bit10(u32 v, void *p)
 static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace *t)
 {
     assert(!releasing && regs->release_test && regs->retained == latch);
+    /* None of the isolated PHY actions may enter live PCI setup. */
+    assert(!shiba_direct_config(regs) && !shiba_config_route(regs));
+    assert(shiba_config_base(regs, false) == regs->bridge);
+    assert(shiba_config_base(regs, true) == regs->cfg);
     assert(!regs->uncertain && delay_checks == 1 && !raised);
     releasing = true;
     pulse_start = pin_step;

@@ -70,7 +70,9 @@ enum { OK, NO_HOST, NO_FUNCTION, BAD_OFFSET, BAD_WIDTH, BAD_VALUE, MISSING,
        CHILD_CONFLICT, NO_CHILD, FAILED_CHILD, CHILD_GONE, NO_EP, EP_LINGER,
        WRONG_SUBSYSTEM, EP_BAD_SIZE,
        REVERSE_STOP, NO_EP_STOP, NO_CHILD_REMOVE, REVERSE_REMOVE,
-       NO_APERTURE, NO_WINDOW, BAD_CLAIM, DECODE_PENDING, LIVE_ERROR, LIVE_DRIFT };
+       NO_APERTURE, NO_WINDOW, BAD_CLAIM, DECODE_PENDING, LIVE_ERROR, LIVE_DRIFT,
+       DROP, READBACK, ROUTE, SAMPLE_DRIFT, FOREIGN_BAR, PENDING_PME,
+       ROOT_PME, LINK_LOST, STUCK_PAIR, STUCK_PME };
 
 static bool claiming;
 static struct resource { struct resource *parent, *child; } iomem_resource, shiba_aperture;
@@ -100,10 +102,23 @@ static unsigned ep_samples, ep_failure, ep_change, live_reads;
 struct shiba_phy_io { u32 *bridge; bool decode_pending; };
 static struct shiba_phy_io regs = { .bridge = live };
 
+static const struct root_request ep_requests[] = {
+    {4, 2, 0x400}, {4, 2, 0}, {0x10, 4, ~0U}, {0x10, 4, 4}, {0x14, 4, ~0U}, {0x14, 4, 0},
+    {0x18, 4, ~0U}, {0x18, 4, 4}, {0x1c, 4, ~0U}, {0x1c, 4, 0}, {0x20, 4, ~0U}, {0x20, 4, 12},
+    {0x24, 4, ~0U}, {0x24, 4, 0}, {0x30, 4, 0xfffff800}, {0x30, 4, 0},
+    {0xbc, 2, 0}, {0x4c, 2, 0xc008}
+};
+#include "live-config-model.h"
+
 static int shiba_claim_layout(struct pci_dev *bridge, struct pci_dev *dev, struct shiba_phy_io *io)
 {
     assert(locked && claiming && shiba_aperture.parent && bridge == &port && dev == &ep);
     assert(io == &regs && dev->non_mappable_bars && !stopped);
+    if (direct) {
+        assert(!injected && stores == 34);
+        assert(!memcmp(saved, live, sizeof(live)));
+        assert(endpoint[0x4c/4] == 0x4008);
+    }
     io->decode_pending = fault == DECODE_PENDING;
     return fault == BAD_CLAIM || io->decode_pending ? -EIO : 0;
 }
@@ -123,6 +138,7 @@ static int read_ep(void *ctx, u32 off, u32 *value)
 
 static u32 readl(void *addr)
 {
+    if (direct && created) return config_read(addr);
     unsigned int offset = (u32 *)addr - live;
     assert(offset < 64 && offset != 0x90/4);
     assert(offset <= 0x44/4 || offset == 0x50/4 ||
@@ -161,6 +177,7 @@ static struct pci_bus *pci_add_new_bus(struct pci_bus *b, struct pci_dev *dev, i
 {
     assert(locked && b == &bus && number == 1 && dev == &port && !dev->subordinate);
     assert(fault != CHILD_CONFLICT);
+    if (direct) assert(!injected && stores == 16 && !memcmp(saved, live, sizeof(live)));
     if (fault == NO_CHILD) return NULL;
     child = (struct pci_bus){.number = 1, .parent = b, .self = dev, .ops = ops, .bus_flags = b->bus_flags};
     /* pci_set_bus_speed() reads the parent before registering the child. */
@@ -200,7 +217,7 @@ static void pci_free_host_bridge(struct pci_host_bridge *h)
 /* Hardware keeps its initial words even while PCI sizes the shadow BARs. */
 static int shiba_live_read(struct shiba_phy_io *io, bool downstream, u32 off, u32 *value)
 {
-    assert(online && locked && !removed && io == &regs && io == shiba_live_io);
+    assert(!direct && online && locked && !removed && io == &regs && io == shiba_live_io);
     assert(current == &owner && shiba_root.owner == current && !shiba_root.failed);
     assert(!(off & 3) && (downstream ? shiba_ep_word(off) : shiba_root_word(off)));
     assert(!downstream || child_registered);
@@ -215,7 +232,8 @@ static bool expect_read(struct pci_bus *b, int pos, int width, u32 expected)
 {
     u32 v;
     int ret = ops->read(b, 0, pos, width, &v);
-    if (fault >= LIVE_ERROR && live_reads == index_fault) {
+    if ((direct && injected && ret) ||
+        (!direct && fault >= LIVE_ERROR && live_reads == index_fault)) {
         assert(ret && v == ~0U && shiba_root.failed);
         assert(ops->read(b, 0, 0, 4, &v) && v == ~0U);
         return false;
@@ -258,12 +276,6 @@ static void pci_write_config_word(struct pci_dev *dev, int pos, u16 value)
 
 static struct pci_dev *pci_scan_single_device(struct pci_bus *b, int fn)
 {
-    static const struct root_request ep_requests[] = {
-        {4, 2, 0x400}, {4, 2, 0}, {0x10, 4, ~0U}, {0x10, 4, 4}, {0x14, 4, ~0U}, {0x14, 4, 0},
-        {0x18, 4, ~0U}, {0x18, 4, 4}, {0x1c, 4, ~0U}, {0x1c, 4, 0}, {0x20, 4, ~0U}, {0x20, 4, 12},
-        {0x24, 4, ~0U}, {0x24, 4, 0}, {0x30, 4, 0xfffff800}, {0x30, 4, 0},
-        {0xbc, 2, 0}, {0x4c, 2, 0xc008}
-    };
     static const u32 ep_results[] = {
         0x400, 0, 0xffff0004, 4, ~0U, 0, 0xffc00004, 4, ~0U, 0,
         0xfff0000c, 12, ~0U, 0, 0, 0, 0, 0x4008
@@ -356,6 +368,12 @@ static void pci_stop_root_bus(struct pci_bus *b)
 {
     assert(b == &bus && locked && !stopped++ && shiba_root.stopping);
     if (fault == FAILED_CHILD) assert(!port.subordinate);
+    if (fault == PENDING_PME || fault == ROOT_PME || fault == LINK_LOST) {
+        assert(direct && stores == 34);
+        injected = true;
+        if (fault == ROOT_PME) live[0x44/4] |= PCI_PM_CTRL_PME_STATUS;
+        if (fault == PENDING_PME) endpoint[0x4c/4] |= PCI_PM_CTRL_PME_STATUS;
+    }
     if (fault == REVERSE_STOP) __pci_pme_active(&port, false);
     if (ep_scanned && fault != NO_EP_STOP) __pci_pme_active(&ep, false);
     if (fault != NO_FUNCTION && fault != NO_STOP && fault != REVERSE_STOP)
@@ -376,7 +394,9 @@ static void reset(void)
         [0xac/4] = 0x00020010, [0xb0/4] = 0x10008f82, [0xb4/4] = 0x2c10, [0xb8/4] = 0x46f813,
         [0xbc/4] = 0x10110000, [0xd0/4] = 0x9081f, [0xd8/4] = 0xe,
     };
-    live_reads = checks = fail_check = 0;
+    live_reads = checks = fail_check = stores = routes = observed = 0;
+    injected = false;
+    corrupt_next = NULL;
     port = ep = (struct pci_dev){0};
     ep_samples = ep_failure = ep_change = 0;
     child_registered = ep_scanned = false;
@@ -418,8 +438,34 @@ static void exercise(unsigned int mode, unsigned int index)
     }
     assert(!locked && !shiba_root.bus && !shiba_root.owner && !shiba_root.ready);
     assert(!shiba_ep.bus && !shiba_ep.owner && !shiba_ep.ready);
-    assert(!!ret == !!mode && reports == (!mode && !online));
-    if (mode >= LIVE_ERROR) assert(shiba_root.failed && live_reads == index);
+    assert(!!ret == !!mode);
+    assert(reports == (!mode && !online));
+    if (mode == LIVE_ERROR || mode == LIVE_DRIFT) assert(shiba_root.failed && live_reads == index);
+    if (direct) {
+        assert(!live_reads && !corrupt_next);
+        assert(injected == (mode >= DROP));
+        if (mode != STUCK_PAIR && mode != STUCK_PME && mode != LINK_LOST && mode != FOREIGN_BAR)
+            assert(!shiba_config.depth);
+        if (!mode) {
+            assert(stores == 35 && shiba_config.stores[0] == 14);
+            assert(shiba_config.stores[1] == 18 && shiba_config.undos == 3);
+        }
+        /* A new W1C status or foreign BAR value must survive cleanup.
+         * With the route lost, no more CFG writes may be attempted.
+         */
+        if (mode == ROOT_PME) saved[0x44/4] |= PCI_PM_CTRL_PME_STATUS;
+        if (mode == PENDING_PME) original[0x4c/4] |= PCI_PM_CTRL_PME_STATUS;
+        if (mode == FOREIGN_BAR) original[0x10/4] = 0x100004;
+        if (mode == LINK_LOST || mode == STUCK_PME) original[0x4c/4] = 0x4008;
+        /* Both the PCI core's paired restore and an explicit undo
+         * must stop after the initial store and one guarded retry.
+         */
+        if (mode == STUCK_PAIR) {
+            original[0x10/4] = 0xffff0004;
+            assert(stores == 21);
+        }
+        if (mode == STUCK_PME) assert(stores == 36);
+    }
     assert(created == (mode != NO_HOST && mode != NO_APERTURE && mode != NO_WINDOW));
     assert(stopped == created && removed == created && freed == created);
     assert(!memcmp(live, saved, sizeof(saved)));
@@ -436,12 +482,12 @@ static void exercise(unsigned int mode, unsigned int index)
         assert(shiba_root.removed && shiba_ep.removed == combined);
         if (combined) {
             assert(shiba_ep.writes == 19 && ep_scanned);
-            original[0x4c/4] = 0x4008;
+            if (!direct) original[0x4c/4] = 0x4008;
             assert(!memcmp(original, shiba_ep.words, sizeof(original)));
         }
         saved[2] = 0x06040001;
-        saved[15] |= 2 << 16;
-        saved[35] |= 0x10;
+        if (!direct) saved[15] |= 2 << 16;
+        if (!direct) saved[35] |= 0x10;
         assert(!memcmp(saved, shiba_root.words, sizeof(saved)));
     }
 }
@@ -515,6 +561,34 @@ int main(void)
     exercise(FAILED_CHILD, 0);
     exercise(BAD_CLAIM, 0);
     exercise(LIVE_ERROR, reads);
+    direct = true;
+    exercise(OK, 0);
+    unsigned all_routes = routes, all_samples = observed;
+    assert(all_routes && all_samples);
+    unsigned dropped = 0;
+    for (unsigned i = 1; i <= 35; i++) {
+        exercise(READBACK, i);
+        /* The endpoint ROM and link control are already zero after
+         * each write, so dropping those stores is indistinguishable.
+         */
+        if (i >= 31 && i <= 33) continue;
+        exercise(DROP, i);
+        dropped++;
+    }
+    for (unsigned i = 1; i <= all_routes; i++) exercise(ROUTE, i);
+    for (unsigned i = 1; i <= all_samples; i++) exercise(SAMPLE_DRIFT, i);
+    for (unsigned i = FOREIGN_BAR; i <= STUCK_PME; i++) exercise(i, 0);
+    for (unsigned i = BAD_OFFSET; i <= MISSING; i++)
+        for (unsigned j = 0; j < ARRAY_SIZE(ep_requests); j++) exercise(i, j);
+    exercise(NO_HOST, 0);
+    exercise(NO_CHILD, 0);
+    exercise(BAD_CLAIM, 0);
+    exercise(NO_EP_STOP, 0);
+    exercise(REVERSE_STOP, 0);
+    exercise(OK, 0);
+    printf("Live config checked 35 stores, %u drops, 35 readbacks, %u route faults, %u MMIO faults, "
+           "PME drift, foreign BAR, lost link and two stuck restores.\n", dropped, all_routes, all_samples);
+    direct = false;
     /* An unresolved decoder leaves the static host aperture reserved
      * until reboot, even after both buses have been removed.
      */

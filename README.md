@@ -194,9 +194,13 @@ A subsequent USB boot [enabled and cleared both memory decoders](docs/wlan-pcie.
 under the same reservations. It left bus mastering off and the BARs unmapped.
 The [ChipCommon test](docs/wlan-pcie.md#pixel-8-chipcommon-result-under-linux-resource-ownership)
 then read the expected BCM4398 ID through a temporary BAR0 mapping.
-The [host tool](docs/wlan-firmware.md) prepares the matching firmware
-and calibration privately. Interrupt delivery, DMA and Wi-Fi networking
-remain untested.
+The [live configuration test](docs/wlan-pcie.md#pixel-8-live-configuration-result)
+forwarded 32 PCI writes and verified both configuration images after
+cleanup. The [driver link check](docs/wlan-driver.md) builds Broadcom
+DHD separately from the boot profiles. The [host tool](docs/wlan-firmware.md)
+prepares firmware and calibration privately. You can [save a test
+network](docs/wlan-profile.md) on the workstation for later boots.
+Interrupt delivery, DMA and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
