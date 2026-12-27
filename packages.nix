@@ -498,6 +498,7 @@ in {
   kernel-display-console = displayConsoleKernelFrom false;
   kernel-handheld-config = handheldKernelFrom true;
   kernel-handheld = handheldKernelFrom false;
+  bcm4398-link-check = pkgs.callPackage ./pkgs/bcm4398 { kernel = handheldKernelFrom false; };
   kernel-handheld-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = handheldKernelFrom false;
     profile = "system-root";

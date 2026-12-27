@@ -1,0 +1,21 @@
+diff --git a/drivers/net/wireless/broadcom/Makefile b/drivers/net/wireless/broadcom/Makefile
+--- a/drivers/net/wireless/broadcom/Makefile
++++ b/drivers/net/wireless/broadcom/Makefile
+@@ -4,3 +4,5 @@
+ 
+ obj-$(CONFIG_BRCMFMAC)	+= brcm80211/
+ obj-$(CONFIG_BRCMSMAC)	+= brcm80211/
++
++obj-$(CONFIG_SHIBA_BCM4398) += bcm4398/
+diff --git a/drivers/net/wireless/broadcom/Kconfig b/drivers/net/wireless/broadcom/Kconfig
+--- a/drivers/net/wireless/broadcom/Kconfig
++++ b/drivers/net/wireless/broadcom/Kconfig
+@@ -17,3 +17,8 @@
+ source "drivers/net/wireless/broadcom/brcm80211/Kconfig"
+ 
+ endif # WLAN_VENDOR_BROADCOM
++
++config SHIBA_BCM4398
++	bool "Shiba BCM4398 PCIe FullMAC support (compile check)"
++	depends on CFG80211=y && PCI && WLAN_VENDOR_BROADCOM
++	select RTC_LIB

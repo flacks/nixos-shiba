@@ -1,0 +1,1182 @@
+diff --git a/Kbuild b/Kbuild
+--- a/Kbuild
++++ b/Kbuild
+@@ -30,78 +30,19 @@
+   endif
+ endif
+ 
+-# For pixel build, unset SOC related configs which are defined in DHD
+-ifneq ($(CONFIG_SOC_GOOGLE),)
+-  # Find configs in DHD code with prefix "CONFIG_ARCH_"
+-  ARCH_CONFIGS := $(shell grep -rEoh "CONFIG_ARCH_([0-9]|[A-Z]|_)+" $(BCMDHD_ROOT)/* | sort | uniq)
+-  # Unset these CONFIG_ARCH_* configs if it is defined in kernel layer
+-  $(foreach var, $(ARCH_CONFIGS), $(eval $(var) :=))
+-endif
+-
+-#####################
+-# SDIO/PCIe Basic feature
+-#####################
+-
+-# For inbuilt module, below configs will be provided via defconfig
+-# But for out-of-tree module, explicitly define them here and add
+-# them as cflags
+-ifeq ($(CONFIG_BCMDHD),)
+-CONFIG_BCMDHD=m
++# ARM64 Shiba test build, invoked only if CONFIG_SHIBA_BCM4398=y.
++CONFIG_BCMDHD=y
+ CONFIG_BCMDHD_PCIE=y
+-CONFIG_DHD_OF_SUPPORT=y
+-
+-ifneq ($(GG_REF_PLATFORM),)
+-  CONFIG_BCM4390=y
+-  CONFIG_BCM4398=y
+-  CONFIG_BCM4383=y
+-  CONFIG_BCM4389=y
+-else
+-  ifneq ($(CONFIG_SOC_GOOGLE),)
+-    ifeq ($(BCMDHD),4383)
+-      CONFIG_BCM4383=y
+-    else ifeq ($(BCMDHD),4390)
+-      CONFIG_BCM4390=y
+-    else
+-      CONFIG_BCM4398=y
+-    endif
+-  else
+-    CONFIG_BCM4390=y
+-    CONFIG_BCM4398=y
+-    CONFIG_BCM4383=y
+-    CONFIG_BCM4389=y
+-  endif
+-endif
+-CONFIG_BROADCOM_WIFI_RESERVED_MEM=y
+-CONFIG_DHD_USE_STATIC_BUF=y
++CONFIG_BCM4398=y
+ CONFIG_DHD_USE_SCHED_SCAN=y
+ CONFIG_DHD_SET_RANDOM_MAC_VAL=0x001A11
+ CONFIG_WLAN_REGION_CODE=100
+-CONFIG_WLAIBSS=y
+-CONFIG_WL_RELMCAST=y
+-CONFIG_BCMDHD_PREALLOC_MEMDUMP=y
+-CONFIG_BCMDHD_OOB_HOST_WAKE=y
+-CONFIG_BCMDHD_GET_OOB_STATE=y
+-
+-DHDCFLAGS += -DCONFIG_BCMDHD=$(CONFIG_BCMDHD)
+-DHDCFLAGS += -DCONFIG_BCMDHD_PCIE=$(CONFIG_BCMDHD_PCIE)
+-DHDCFLAGS += -DCONFIG_BCM43752=$(CONFIG_BCM43752)
+-DHDCFLAGS += -DCONFIG_BCM4389=$(CONFIG_BCM4389)
+-DHDCFLAGS += -DCONFIG_BCM4398=$(CONFIG_BCM4398)
+-DHDCFLAGS += -DCONFIG_BCM4390=$(CONFIG_BCM4390)
+-DHDCFLAGS += -DCONFIG_BCM4383=$(CONFIG_BCM4383)
+-DHDCFLAGS += -DCONFIG_DHD_OF_SUPPORT=$(CONFIG_DHD_OF_SUPPORT)
+-DHDCFLAGS += -DCONFIG_BROADCOM_WIFI_RESERVED_MEM=$(CONFIG_BROADCOM_WIFI_RESERVED_MEM)
+-DHDCFLAGS += -DCONFIG_DHD_USE_STATIC_BUF=$(CONFIG_DHD_USE_STATIC_BUF)
+-DHDCFLAGS += -DCONFIG_DHD_USE_SCHED_SCAN=$(CONFIG_DHD_USE_SCHED_SCAN)
+-DHDCFLAGS += -DCONFIG_DHD_SET_RANDOM_MAC_VAL=$(CONFIG_DHD_SET_RANDOM_MAC_VAL)
+-DHDCFLAGS += -DCONFIG_WLAN_REGION_CODE=$(CONFIG_WLAN_REGION_CODE)
+-DHDCFLAGS += -DCONFIG_WLAIBSS=$(CONFIG_WLAIBSS)
+-DHDCFLAGS += -DCONFIG_WL_RELMCAST=$(CONFIG_WL_RELMCAST)
+-DHDCFLAGS += -DCONFIG_DHD_SET_RANDOM_MAC_VAL=$(CONFIG_DHD_SET_RANDOM_MAC_VAL)
+-DHDCFLAGS += -DCONFIG_BCMDHD_PREALLOC_MEMDUMP=$(CONFIG_BCMDHD_PREALLOC_MEMDUMP)
+-DHDCFLAGS += -DCONFIG_BCMDHD_OOB_HOST_WAKE=$(CONFIG_BCMDHD_OOB_HOST_WAKE)
+-DHDCFLAGS += -DCONFIG_BCMDHD_GET_OOB_STATE=$(CONFIG_BCMDHD_GET_OOB_STATE)
+-endif
++DHDCFLAGS += -DCONFIG_BCMDHD=1 -DCONFIG_BCMDHD_PCIE=1 -DCONFIG_BCM4398=1
++DHDCFLAGS += -DCONFIG_DHD_USE_SCHED_SCAN=1 -DCONFIG_DHD_SET_RANDOM_MAC_VAL=0x001A11
++DHDCFLAGS += -DCONFIG_WLAN_REGION_CODE=100
++BCM_WLAN_CHIP_SUFFIX=4398
++DHDCFLAGS += -DBCMPCI_DEV_ID=0x4444 -DBCM4398_CHIP_DEF
++DHDCFLAGS += -DDHD_MSI_SUPPORT -DDHD_SET_PCIE_DMA_MASK_FOR_GS101 -DPOWERUP_MAX_RETRY=0 -DWL_MLO_BKPORT_NEW_PORT_AUTH
+ 
+ ifneq ($(CONFIG_DEBUG_KMEMLEAK),)
+   DHDCFLAGS += \
+@@ -922,7 +863,7 @@
+ ifeq ($(DRIVER_TYPE),y)
+   DHDCFLAGS += -DUSE_LATE_INITCALL_SYNC
+   # Use kernel strlcpy() implementation instead of one, defined in bcmstdlib_s.c
+-  DHDCFLAGS += -DBCM_USE_PLATFORM_STRLCPY
++
+ endif
+ 
+ ifeq ($(DRIVER_TYPE),m)
+@@ -947,7 +888,7 @@
+ 	# LB RXP Flow control to avoid OOM
+ 	DHDCFLAGS += -DLB_RXP_STOP_THR=500 -DLB_RXP_STRT_THR=499
+ 	# Dongle init fail
+-	DHDCFLAGS += -DPOWERUP_MAX_RETRY=0
++	DHDCFLAGS += -DPOWERUP_MAX_RETRY=0 -DWL_MLO_BKPORT_NEW_PORT_AUTH
+ 	# Increase assoc beacon wait time
+ 	DHDCFLAGS += -DDEFAULT_RECREATE_BI_TIMEOUT=40
+     ifeq ($(GG_REF_PLATFORM),)
+@@ -1003,7 +944,7 @@
+         DHDCFLAGS += -DDHD_IOVAR_LOG_FILTER_DUMP
+ 	DHDCFLAGS += -DDHD_CAP_PLATFORM="\"hikey \""
+         # Dongle init fail
+-	DHDCFLAGS += -DPOWERUP_MAX_RETRY=0
++	DHDCFLAGS += -DPOWERUP_MAX_RETRY=0 -DWL_MLO_BKPORT_NEW_PORT_AUTH
+ 	DHDCFLAGS := $(filter-out -DSIMPLE_MAC_PRINT ,$(DHDCFLAGS))
+ endif
+ 
+@@ -1096,21 +1037,10 @@
+ 
+ bcmdhd$(BCM_WLAN_CHIP_SUFFIX)-objs := $(DHDOFILES)
+ obj-$(DRIVER_TYPE)   += bcmdhd$(BCM_WLAN_CHIP_SUFFIX).o
+-ccflags-y := $(KBUILD_CFLAGS)
++DHDCFLAGS := $(filter-out -Werror -DDHD_DUMP_FILE_WRITE_FROM_KERNEL -DGET_CUSTOM_MAC_ENABLE -DDHD_USE_STATIC_MEMDUMP,$(DHDCFLAGS))
++ifdef CONFIG_CC_IS_GCC
++DHDCFLAGS := $(filter-out -Wno-parentheses-equality,$(DHDCFLAGS))
++endif
++# The vendor tree does not declare all its non-static helper functions.
++ccflags-remove-y += -Wmissing-prototypes -Wmissing-declarations
+ ccflags-y += $(DHDCFLAGS)
+-
+-# For in-tree model, define make rules here (KERNEL_SRC will be NULL)
+-ifeq ($(KERNEL_SRC),)
+-all:
+-	@echo "$(MAKE) --no-print-directory -C $(KDIR) SUBDIRS=$(CURDIR) modules $(KBUILD_OPTIONS)"
+-	@$(MAKE) --no-print-directory -C $(KDIR) SUBDIRS=$(CURDIR) modules $(KBUILD_OPTIONS)
+-
+-modules_install:
+-	@$(MAKE) --no-print-directory -C $(KDIR) \
+-		SUBDIRS=$(CURDIR) modules_install
+-
+-clean:
+-	rm -rf *.o *.ko *.mod.c *~ .*.cmd *.o.cmd .*.o.cmd \
+-	Module.symvers modules.order .tmp_versions modules.builtin
+-endif
+-# vim: filetype=make shiftwidth=2
+diff --git a/dhd.h b/dhd.h
+--- a/dhd.h
++++ b/dhd.h
+@@ -44,7 +44,7 @@
+ #include <linux/ethtool.h>
+ #include <linux/proc_fs.h>
+ #include <asm/uaccess.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <linux/fs.h>
+ #include <linux/namei.h>
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+diff --git a/dhd_custom_cis.c b/dhd_custom_cis.c
+--- a/dhd_custom_cis.c
++++ b/dhd_custom_cis.c
+@@ -806,25 +806,25 @@
+ 		}
+ 	}
+ 
+-	strncpy(blob_fname, blob_name, strlen(blob_name));
++	dhd_copy_padded(blob_fname, blob_name, strlen(blob_name));
+ 	len = strlen(blob_fname);
+ 
+ 	if (chiprev_found) {
+ 		snprintf(blob_ext, MAX_EXTENSION, "_%x_%s", chipid, chip_revstr);
+-		strncpy(blob_path, blob_fname, strlen(blob_fname));
++		dhd_copy_padded(blob_path, blob_fname, strlen(blob_fname));
+ 		strncat(blob_path, blob_ext, strlen(blob_ext));
+ 		/* check file existence */
+ 		if (dhd_os_check_image_exists(dhdp, blob_path) == FALSE) {
+ 			DHD_ERROR(("%s: %s not found, Fallback to default BLOB name\n",
+ 				__FUNCTION__, blob_path));
+-			strncpy(blob_path, blob_fname, strlen(blob_fname));
++			dhd_copy_padded(blob_path, blob_fname, strlen(blob_fname));
+ 			blob_path[len] = '\0';
+ 		}
+ 	} else {
+ 		DHD_ERROR(("%s:failed to get chip rev str for chip id 0x%x and rev %u."
+ 			" Fallback to default BLOB name\n",
+ 			__FUNCTION__, chipid, chiprev));
+-		strncpy(blob_path, blob_fname, strlen(blob_fname));
++		dhd_copy_padded(blob_path, blob_fname, strlen(blob_fname));
+ 		blob_path[len] = '\0';
+ 	}
+ 
+@@ -878,9 +878,9 @@
+ 	}
+ 
+ 	/* for fallback */
+-	strncpy(orig_fw_path, fw_path, strlen(fw_path));
+-	strncpy(orig_nv_path, nv_path, strlen(nv_path));
+-	strncpy(orig_map_path, map_path, strlen(map_path));
++	dhd_copy_padded(orig_fw_path, fw_path, strlen(fw_path));
++	dhd_copy_padded(orig_nv_path, nv_path, strlen(nv_path));
++	dhd_copy_padded(orig_map_path, map_path, strlen(map_path));
+ 	fwlen = strlen(orig_fw_path);
+ 	nvlen = strlen(orig_nv_path);
+ 	maplen = strlen(orig_map_path);
+@@ -958,7 +958,7 @@
+ 			 */
+ 			if (dhd_os_check_image_exists(dhdp, nv_path) == FALSE) {
+ 				DHD_ERROR(("%s: '%s' not found \n", __FUNCTION__, nv_path));
+-				strncpy(nv_path, orig_nv_path, strlen(orig_nv_path));
++				dhd_copy_padded(nv_path, orig_nv_path, strlen(orig_nv_path));
+ 				nv_path[nvlen] = '\0';
+ 				strncat(nv_path, nv_ext, strlen(nv_ext));
+ 				DHD_ERROR(("%s: try nvram '%s'\n", __FUNCTION__, nv_path));
+@@ -970,7 +970,7 @@
+ 	if (dhd_os_check_image_exists(dhdp, nv_path) == FALSE) {
+ 		DHD_ERROR(("%s: '%s' not found, Fallback to default NVRAM name '%s'\n",
+ 			__FUNCTION__, nv_path, orig_nv_path));
+-		strncpy(nv_path, orig_nv_path, strlen(orig_nv_path));
++		dhd_copy_padded(nv_path, orig_nv_path, strlen(orig_nv_path));
+ 		nv_path[nvlen] = '\0';
+ 	}
+ 
+@@ -981,9 +981,9 @@
+ 		if (dhd_os_check_image_exists(dhdp, fw_path) == FALSE) {
+ 			DHD_ERROR(("%s: '%s' not found, Fallback to default FW name '%s'\n",
+ 				__FUNCTION__, fw_path, orig_fw_path));
+-			strncpy(fw_path, orig_fw_path, strlen(orig_fw_path));
++			dhd_copy_padded(fw_path, orig_fw_path, strlen(orig_fw_path));
+ 			fw_path[fwlen] = '\0';
+-			strncpy(map_path, orig_map_path, strlen(orig_map_path));
++			dhd_copy_padded(map_path, orig_map_path, strlen(orig_map_path));
+ 			map_path[maplen] = '\0';
+ 		}
+ 	} else {
+diff --git a/dhd_dbg_ring.c b/dhd_dbg_ring.c
+--- a/dhd_dbg_ring.c
++++ b/dhd_dbg_ring.c
+@@ -249,7 +249,7 @@
+ 	 * If an interrupt arise after holding ring lock, It could try the same lock.
+ 	 * This is to use the ring lock as spin_lock_bh instead of spin_lock_irqsave.
+ 	 */
+-	if (in_irq()) {
++	if (in_hardirq()) {
+ 		return BCME_BUSY;
+ 	}
+ #endif /* defined(__linux__) */
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -58,7 +58,7 @@
+ #endif /* ENABLE_ADAPTIVE_SCHED */
+ #include <linux/rtc.h>
+ #include <asm/uaccess.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <dhd_linux_priv.h>
+ 
+ #ifdef DHD_SPMI
+@@ -5868,7 +5868,7 @@
+ 	dev_priv = DHD_MON_DEV_PRIV(dhd->monitor_dev);
+ 	dev_priv->dhd = (dhd_info_t *)NULL;
+ 	memset(&dev_priv->stats, 0, sizeof(dev_priv->stats));
+-	memset(dhd->monitor_type, 0, DHD_MAX_IFS);
++	memset(dhd->monitor_type, 0, sizeof(dhd->monitor_type));
+ #endif /* WL_CFG80211_MONITOR */
+ 
+ 	if (FW_SUPPORTED((&dhd->pub), monitor)) {
+@@ -7868,9 +7868,9 @@
+ 		dhd_dev_priv_save(ndev, dhdinfo, ifp, ifidx);
+ 		/* initialize the dongle provided if name */
+ 		if (dngl_name) {
+-			strncpy(ifp->dngl_name, dngl_name, IFNAMSIZ);
++			dhd_copy_padded(ifp->dngl_name, dngl_name, IFNAMSIZ);
+ 		} else if (ndev->name[0] != '\0') {
+-			strncpy(ifp->dngl_name, ndev->name, IFNAMSIZ);
++			dhd_copy_padded(ifp->dngl_name, ndev->name, IFNAMSIZ);
+ 		}
+ 		if (mac != NULL) {
+ 			/* To and fro locations have same size - ETHER_ADDR_LEN */
+@@ -8544,7 +8544,7 @@
+ 			if (!(count & PC_FOUND_BIT) &&
+ 				(pc >= addr1 && pc < addr2)) {
+ 				if ((cptr = strchr(func1, '$')) != NULL) {
+-					(void)strncpy(func, cptr + 1,
++					(void)dhd_copy_padded(func, cptr + 1,
+ 						DHD_FUNC_STR_LEN - 1);
+ 				} else {
+ 					(void)memcpy_s(func, DHD_FUNC_STR_LEN,
+@@ -8569,7 +8569,7 @@
+ 			if (!(count & LR_FOUND_BIT) &&
+ 				(lr >= addr1 && lr < addr2)) {
+ 				if ((cptr = strchr(func1, '$')) != NULL) {
+-					(void)strncpy(func, cptr + 1,
++					(void)dhd_copy_padded(func, cptr + 1,
+ 						DHD_FUNC_STR_LEN - 1);
+ 				} else {
+ 					(void)memcpy_s(func, DHD_FUNC_STR_LEN,
+@@ -11590,7 +11590,7 @@
+ 		bcmstrtok(&ptr, "\n", 0);
+ 		/* Print fw version info */
+ 		DHD_PRINT(("Firmware version = %s\n", buf));
+-		strncpy(fw_version, buf, FW_VER_STR_LEN);
++		dhd_copy_padded(fw_version, buf, FW_VER_STR_LEN);
+ 		fw_version[FW_VER_STR_LEN-1] = '\0';
+ #if defined(BCMSDIO) || defined(BCMPCIE)
+ 		dhd_set_version_info(dhd, buf);
+@@ -12092,7 +12092,7 @@
+ 		} else {
+ 			char tokenlim;
+ 			char clm_ver_temp[CLM_VER_STR_LEN] = "\0";
+-			strncpy(clm_ver_temp, clm_version, strlen(clm_version));
++			dhd_copy_padded(clm_ver_temp, clm_version, strlen(clm_version));
+ 			ptr = (ver_temp_buf + strlen("Customization:"));
+ 			if ((ver_temp_buf = bcmstrtok(&ptr, "(\n", &tokenlim)) == NULL) {
+ 				DHD_ERROR(("Couldn't find project blob version"
+@@ -12590,7 +12590,7 @@
+ 		bcmstrtok(&ptr, "\n", 0);
+ 		/* Print fw version info */
+ 		DHD_PRINT(("Firmware version = %s\n", buf));
+-		strncpy(fw_version, buf, FW_VER_STR_LEN);
++		dhd_copy_padded(fw_version, buf, FW_VER_STR_LEN);
+ 		fw_version[FW_VER_STR_LEN-1] = '\0';
+ #if defined(BCMSDIO) || defined(BCMPCIE)
+ 		dhd_set_version_info(dhd, buf);
+@@ -22531,7 +22531,7 @@
+ 	const struct firmware *fw = NULL;
+ 	int ret = 0;
+ 
+-	strncpy(filepath, DHD_CLM_NAME, strlen(DHD_CLM_NAME));
++	dhd_copy_padded(filepath, DHD_CLM_NAME, strlen(DHD_CLM_NAME));
+ 
+ #if defined(SUPPORT_MULTIPLE_REVISION)
+ #ifdef DHD_LINUX_STD_FW_API
+@@ -23589,7 +23589,7 @@
+ 	bcm_bprintf(&strbuf, "dhd irq %u:", irq_num);
+ 	for_each_online_cpu(i)
+ 		bcm_bprintf(&strbuf, "%10u ",
+-			desc->kstat_irqs ? *per_cpu_ptr(desc->kstat_irqs, i) : 0);
++			desc->kstat_irqs ? irq_desc_kstat_cpu(desc, i) : 0);
+ 	if (desc->irq_data.chip) {
+ 		if (desc->irq_data.chip->name)
+ 			bcm_bprintf(&strbuf, " %8s", desc->irq_data.chip->name);
+@@ -25013,7 +25013,7 @@
+ 	}
+ 
+ 	if (strlen(fm_ptr->elems[fm_idx].type_name) == 0) {
+-		strncpy(fm_ptr->elems[fm_idx].type_name, fname, DHD_DUMP_TYPE_NAME_SIZE);
++		dhd_copy_padded(fm_ptr->elems[fm_idx].type_name, fname, DHD_DUMP_TYPE_NAME_SIZE);
+ 		fm_ptr->elems[fm_idx].type_name[DHD_DUMP_TYPE_NAME_SIZE - 1] = '\0';
+ 		fm_ptr->elems[fm_idx].file_idx = 0;
+ 	}
+@@ -25066,7 +25066,7 @@
+ 	}
+ 
+ 	/* save dump file path */
+-	strncpy(elem->file_path[fp_idx], dump_path, DHD_DUMP_FILE_PATH_SIZE);
++	dhd_copy_padded(elem->file_path[fp_idx], dump_path, DHD_DUMP_FILE_PATH_SIZE);
+ 	elem->file_path[fp_idx][DHD_DUMP_FILE_PATH_SIZE - 1] = '\0';
+ 
+ 	/* change file index to next file index */
+@@ -25696,26 +25696,26 @@
+ #ifdef DHD_COREDUMP
+ 	bzero(map_path, PATH_MAX);
+ #ifdef DHD_LINUX_STD_FW_API
+-	strncpy(map_path, DHD_MAP_NAME, strlen(DHD_MAP_NAME));
++	dhd_copy_padded(map_path, DHD_MAP_NAME, strlen(DHD_MAP_NAME));
+ #else
+-	strncpy(map_path, VENDOR_PATH CONFIG_BCMDHD_MAP_PATH,
++	dhd_copy_padded(map_path, VENDOR_PATH CONFIG_BCMDHD_MAP_PATH,
+ 		strlen(VENDOR_PATH CONFIG_BCMDHD_MAP_PATH));
+ #endif /* DHD_LINUX_STD_FW_API */
+ #endif /* DHD_COREDUMP */
+ 
+ 	bzero(clm_path, MOD_PARAM_PATHLEN);
+ #ifdef DHD_LINUX_STD_FW_API
+-	strncpy(clm_path, DHD_CLM_NAME, strlen(DHD_CLM_NAME));
++	dhd_copy_padded(clm_path, DHD_CLM_NAME, strlen(DHD_CLM_NAME));
+ #else
+-	strncpy(clm_path, VENDOR_PATH CONFIG_BCMDHD_CLM_PATH,
++	dhd_copy_padded(clm_path, VENDOR_PATH CONFIG_BCMDHD_CLM_PATH,
+ 		strlen(VENDOR_PATH CONFIG_BCMDHD_CLM_PATH));
+ #endif /* DHD_LINUX_STD_FW_API */
+ 
+ 	bzero(txcap_path, MOD_PARAM_PATHLEN);
+ #ifdef DHD_LINUX_STD_FW_API
+-	strncpy(txcap_path, DHD_TXCAP_NAME, strlen(DHD_TXCAP_NAME));
++	dhd_copy_padded(txcap_path, DHD_TXCAP_NAME, strlen(DHD_TXCAP_NAME));
+ #else
+-	strncpy(txcap_path, VENDOR_PATH CONFIG_BCMDHD_TXCAP_PATH,
++	dhd_copy_padded(txcap_path, VENDOR_PATH CONFIG_BCMDHD_TXCAP_PATH,
+ 		strlen(VENDOR_PATH CONFIG_BCMDHD_TXCAP_PATH));
+ #endif /* DHD_LINUX_STD_FW_API */
+ 
+diff --git a/dhd_linux_platdev.c b/dhd_linux_platdev.c
+--- a/dhd_linux_platdev.c
++++ b/dhd_linux_platdev.c
+@@ -395,7 +395,7 @@
+ 	return wifi_plat_dev_probe_ret;
+ }
+ 
+-static int wifi_plat_dev_drv_remove(struct platform_device *pdev)
++static void wifi_plat_dev_drv_remove(struct platform_device *pdev)
+ {
+ 	wifi_adapter_info_t *adapter;
+ 
+@@ -418,7 +418,6 @@
+ #ifdef CONFIG_DTS
+ 	regulator_put(wifi_regulator);
+ #endif /* CONFIG_DTS */
+-	return 0;
+ }
+ 
+ static int wifi_plat_dev_drv_suspend(struct platform_device *pdev, pm_message_t state)
+@@ -654,7 +653,7 @@
+ 	return dhd_wifi_platform_load();
+ }
+ 
+-static int bcmdhd_wifi_plat_dev_drv_remove(struct platform_device *pdev)
++static void bcmdhd_wifi_plat_dev_drv_remove(struct platform_device *pdev)
+ {
+ 	int i;
+ 	wifi_adapter_info_t *adapter;
+@@ -666,7 +665,6 @@
+ 		wifi_platform_set_power(adapter, FALSE, WIFI_TURNOFF_DELAY);
+ 		wifi_platform_bus_enumerate(adapter, FALSE);
+ 	}
+-	return 0;
+ }
+ 
+ static struct platform_driver dhd_wifi_platform_dev_driver = {
+diff --git a/dhd_linux_rx.c b/dhd_linux_rx.c
+--- a/dhd_linux_rx.c
++++ b/dhd_linux_rx.c
+@@ -62,7 +62,7 @@
+ #include <linux/rtc.h>
+ #include <linux/namei.h>
+ #include <asm/uaccess.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <dhd_linux_priv.h>
+ 
+ #include <epivers.h>
+diff --git a/dhd_linux_tx.c b/dhd_linux_tx.c
+--- a/dhd_linux_tx.c
++++ b/dhd_linux_tx.c
+@@ -62,7 +62,7 @@
+ #include <linux/rtc.h>
+ #include <linux/namei.h>
+ #include <asm/uaccess.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <dhd_linux_priv.h>
+ 
+ #include <epivers.h>
+diff --git a/dhd_msgbuf.c b/dhd_msgbuf.c
+--- a/dhd_msgbuf.c
++++ b/dhd_msgbuf.c
+@@ -2711,7 +2711,7 @@
+ 	struct bcm_mwbmap *pktid_audit; /* multi word bitmap based audit */
+ #endif /* DHD_PKTID_AUDIT_ENABLED */
+ 	dhd_pktid_key_t	*keys; /* map_items +1 unique pkt ids */
+-	dhd_pktid_item_t lockers[0];           /* metadata storage */
++	dhd_pktid_item_t lockers[];           /* metadata storage */
+ } dhd_pktid_map_t;
+ 
+ /*
+@@ -4538,9 +4538,9 @@
+ 	agg_h2d_db_info_t *agg_db_info = &prot->agg_h2d_db_info;
+ 
+ 	agg_db_info->dhd = dhd;
+-	hrtimer_init(&agg_db_info->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	hrtimer_setup(&agg_db_info->timer, dhd_msgbuf_agg_h2d_db_timer_fn,
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	/* The timer function will run from ISR context, ensure no spin_lock_bh are used */
+-	agg_db_info->timer.function = &dhd_msgbuf_agg_h2d_db_timer_fn;
+ 	agg_db_info->init = TRUE;
+ 	agg_db_info->timer_db_cnt = 0;
+ 	agg_db_info->direct_db_cnt = 0;
+@@ -11743,7 +11743,7 @@
+ 		int dump_size = 128;
+ 		uint8 *ioctl_buf = (uint8 *)prot->ioctbuf.va;
+ 		bzero(iovbuf, sizeof(iovbuf));
+-		strncpy(iovbuf, ioctl_buf, sizeof(iovbuf) - 1);
++		dhd_copy_padded(iovbuf, ioctl_buf, sizeof(iovbuf) - 1);
+ 		iovbuf[sizeof(iovbuf) - 1] = '\0';
+ 		DHD_PRINT(("Current IOVAR (%s): %s\n",
+ 			prot->curr_ioctl_cmd == WLC_SET_VAR ?
+diff --git a/dhd_pcie_linux.c b/dhd_pcie_linux.c
+--- a/dhd_pcie_linux.c
++++ b/dhd_pcie_linux.c
+@@ -283,7 +283,6 @@
+ #endif /* OEM_ANDROID */
+ 
+ static struct pci_driver dhdpcie_driver = {
+-	node:		{&dhdpcie_driver.node, &dhdpcie_driver.node},
+ 	name:		"pcieh",
+ 	id_table:	dhdpcie_pci_devid,
+ 	probe:		dhdpcie_pci_probe,
+diff --git a/dhd_pktlog.c b/dhd_pktlog.c
+--- a/dhd_pktlog.c
++++ b/dhd_pktlog.c
+@@ -1035,7 +1035,7 @@
+ 	}
+ 
+ 	for (i = 0; i < filter->list_cnt; i++) {
+-		if (&filter->info[i] && filter->info[i].id && filter->info[i].enable) {
++		if (filter->info && filter->info[i].id && filter->info[i].enable) {
+ 			szbts = filter->info[i].size_bytes;
+ 			offset = filter->info[i].offset;
+ 			mask = &filter->info[i].mask[0];
+@@ -1198,6 +1198,11 @@
+ 
+ void dhd_pktlog_get_filename(dhd_pub_t *dhdp, char *dump_path, int len)
+ {
++	size_t used;
++
++	if (len <= 0)
++		return;
++
+ 	/* Init file name */
+ 	bzero(dump_path, len);
+ 	clear_debug_dump_time(dhdp->debug_dump_time_pktlog_str);
+@@ -1227,7 +1232,8 @@
+ 
+ 	}
+ 
+-	snprintf(dump_path, len, "%s_%s.pcap", dump_path,
++	used = strnlen(dump_path, len);
++	snprintf(dump_path + used, len - used, "_%s.pcap",
+ 			dhdp->debug_dump_time_pktlog_str);
+ 	DHD_PRINT(("%s: pktlog path = %s%s\n", __FUNCTION__, dump_path, FILE_NAME_HAL_TAG));
+ 	clear_debug_dump_time(dhdp->debug_dump_time_pktlog_str);
+diff --git a/dhd_statlog.c b/dhd_statlog.c
+--- a/dhd_statlog.c
++++ b/dhd_statlog.c
+@@ -662,8 +662,7 @@
+ 		break;
+ 	}
+ 
+-	strncpy(buf, stat_str, max_buf_len);
+-	buf[max_buf_len - 1] = '\0';
++	strscpy_pad(buf, stat_str, max_buf_len);
+ }
+ 
+ static void
+diff --git a/include/bcmutils.h b/include/bcmutils.h
+--- a/include/bcmutils.h
++++ b/include/bcmutils.h
+@@ -31,7 +31,7 @@
+ extern "C" {
+ #endif
+ 
+-#define bcm_strncpy_s(dst, noOfElements, src, count)    strncpy((dst), (src), (count))
++#define bcm_strncpy_s(dst, noOfElements, src, count)    dhd_copy_padded((dst), (src), (count))
+ #ifdef FREEBSD
+ #define bcm_strncat_s(dst, noOfElements, src, count)    strcat((dst), (src))
+ #else
+@@ -41,7 +41,7 @@
+ #define bcm_sprintf_s snprintf
+ 
+ /*
+- * #define bcm_strcpy_s(dst, count, src)            strncpy((dst), (src), (count))
++ * #define bcm_strcpy_s(dst, count, src)            dhd_copy_padded((dst), (src), (count))
+  * Use bcm_strcpy_s instead as it is a safer option
+  * bcm_strcat_s: Use bcm_strncat_s as a safer option
+  *
+diff --git a/include/linuxver.h b/include/linuxver.h
+--- a/include/linuxver.h
++++ b/include/linuxver.h
+@@ -86,6 +86,21 @@
+ #include <linux/pci.h>
+ #include <linux/interrupt.h>
+ #include <linux/kthread.h>
++#include <linux/sched/clock.h>
++#include <linux/vmalloc.h>
++#include <bcmstdlib_s.h>
++
++/* The board driver copies both fixed length byte fields and C strings.
++ * Preserve bounded, NUL-padded copies, including full-width fields.
++ */
++static inline char *dhd_copy_padded(char *dst, const char *src, size_t count)
++{
++	size_t len = strnlen(src, count);
++
++	memcpy(dst, src, len);
++	memset(dst + len, 0, count - len);
++	return dst;
++}
+ #include <linux/netdevice.h>
+ #include <linux/time.h>
+ #include <linux/rtc.h>
+@@ -190,9 +205,6 @@
+ #endif /* LINUX_VERS >= 4.11.0 */
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29)
+-#include <net/lib80211.h>
+-#endif
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29)
+ #include <linux/ieee80211.h>
+ #else
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 14)
+@@ -381,7 +393,10 @@
+ typedef struct timer_list_compat {
+ 	struct timer_list timer;
+ 	void *arg;
+-	void (*callback)(ulong arg);
++	union {
++		void (*callback)(ulong arg);
++		void (*ptr_callback)(void *arg);
++	};
+ } timer_list_compat_t;
+ 
+ extern void timer_cb_compat(struct timer_list *tl);
+@@ -393,8 +408,8 @@
+ #define timer_set_private(timer_compat, priv) (timer_compat)->arg = priv
+ #define timer_expires(timer_compat) (timer_compat)->timer.expires
+ 
+-#define del_timer(t) del_timer(&((t)->timer))
+-#define del_timer_sync(t) del_timer_sync(&((t)->timer))
++#define del_timer(t) timer_delete(&((t)->timer))
++#define del_timer_sync(t) timer_delete_sync(&((t)->timer))
+ #define timer_pending(t) timer_pending(&((t)->timer))
+ #define add_timer(t) add_timer(&((t)->timer))
+ #define mod_timer(t, j) mod_timer(&((t)->timer), j)
+diff --git a/linux_osl.c b/linux_osl.c
+--- a/linux_osl.c
++++ b/linux_osl.c
+@@ -1982,6 +1982,13 @@
+ /* timer apis */
+ /* Note: All timer api's are thread unsafe and should be protected with locks by caller */
+ 
++static void osl_timer_callback(struct timer_list *timer)
++{
++	timer_list_compat_t *t = container_of(timer, timer_list_compat_t, timer);
++
++	t->ptr_callback(t->arg);
++}
++
+ osl_timer_t *
+ osl_timer_init(osl_t *osh, const char *name, void (*fn)(void *arg), void *arg)
+ {
+@@ -2005,13 +2012,9 @@
+ 		strcpy(t->name, name);
+ 	}
+ #endif
+-	/* suppress error the mismatched function pointer cast.
+-	 * from void (*)(void *) to void (*)(ulong)
+-	 * void pointer is compatible with ulong.
+-	 */
+-	GCC_DIAGNOSTIC_PUSH_SUPPRESS_FN_TYPE();
+-
+-	init_timer_compat(t->timer, (linux_timer_fn)fn, arg);
++	t->timer->arg = arg;
++	t->timer->ptr_callback = fn;
++	timer_setup(&t->timer->timer, osl_timer_callback, 0);
+ 
+ 	return (t);
+ }
+@@ -2128,7 +2131,7 @@
+ 	if (lock) {
+ #ifdef DHD_USE_SPIN_LOCK_BH
+ 		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
+-		ASSERT(!in_irq());
++		ASSERT(!in_hardirq());
+ 		spin_lock_bh((spinlock_t *)lock);
+ #else
+ 		spin_lock_irqsave((spinlock_t *)lock, flags);
+@@ -2144,7 +2147,7 @@
+ 	if (lock) {
+ #ifdef DHD_USE_SPIN_LOCK_BH
+ 		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
+-		ASSERT(!in_irq());
++		ASSERT(!in_hardirq());
+ 		spin_unlock_bh((spinlock_t *)lock);
+ #else
+ 		spin_unlock_irqrestore((spinlock_t *)lock, flags);
+@@ -2177,7 +2180,7 @@
+ 
+ 	if (lock) {
+ 		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
+-		ASSERT(!in_irq());
++		ASSERT(!in_hardirq());
+ 		spin_lock_bh((spinlock_t *)lock);
+ 	}
+ 
+@@ -2189,7 +2192,7 @@
+ {
+ 	if (lock) {
+ 		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
+-		ASSERT(!in_irq());
++		ASSERT(!in_hardirq());
+ 		spin_unlock_bh((spinlock_t *)lock);
+ 	}
+ }
+@@ -2248,7 +2251,7 @@
+ 	 * Please refer to the __local_bh_enable_ip() function
+ 	 * in kernel/softirq.c to understand the condtion.
+ 	 */
+-	if (likely(in_irq() || irqs_disabled())) {
++	if (likely(in_hardirq() || irqs_disabled())) {
+ 		spin_lock(&osh->dma_lock);
+ 	} else {
+ 		spin_lock_bh(&osh->dma_lock);
+diff --git a/nciutils.c b/nciutils.c
+--- a/nciutils.c
++++ b/nciutils.c
+@@ -2312,7 +2312,7 @@
+ 	}
+ 	if (iface_idx < core_info->iface_cnt) {
+ 		if ((core_info->desc[iface_idx].num_addr_reg > baidx) &&
+-			(&core_info->desc[iface_idx].sp[baidx] != NULL)) {
++			(core_info->desc[iface_idx].sp != NULL)) {
+ 			addr = core_info->desc[iface_idx].sp[baidx].addrl;
+ 			if (size) {
+ 				uint32 adesc = core_info->desc[iface_idx].sp[baidx].adesc;
+@@ -2353,7 +2353,7 @@
+ 	}
+ 	if (iface_idx < core_info->iface_cnt) {
+ 		if ((core_info->desc[iface_idx].num_addr_reg > baidx) &&
+-			(&core_info->desc[iface_idx].sp[baidx] != NULL)) {
++			(core_info->desc[iface_idx].sp != NULL)) {
+ 			addr = core_info->desc[iface_idx].sp[baidx].addrl;
+ 			if (size) {
+ 				uint32 adesc = core_info->desc[iface_idx].sp[baidx].adesc;
+diff --git a/wb_regon_coordinator.c b/wb_regon_coordinator.c
+--- a/wb_regon_coordinator.c
++++ b/wb_regon_coordinator.c
+@@ -541,7 +541,7 @@
+ 		goto err_register;
+ 	}
+ 
+-	wbrc_data->wbrc_bt_dev_class = class_create(THIS_MODULE, CLASS_NAME);
++	wbrc_data->wbrc_bt_dev_class = class_create(CLASS_NAME);
+ 	err = PTR_ERR(wbrc_data->wbrc_bt_dev_class);
+ 	if (IS_ERR(wbrc_data->wbrc_bt_dev_class)) {
+ 		pr_alert("Failed to register device class\n");
+diff --git a/wl_android.c b/wl_android.c
+--- a/wl_android.c
++++ b/wl_android.c
+@@ -5124,8 +5124,7 @@
+ 	int ret;
+ 	struct ether_addr p2pdev_addr;
+ 
+-#define MAC_ADDR_STR_LEN 18
+-	if (total_len < MAC_ADDR_STR_LEN) {
++	if (total_len < MAC_ADDR_STR_LEN + 1) {
+ 		DHD_ERROR(("wl_android_get_p2p_dev_addr: buflen %d is less than p2p dev addr\n",
+ 			total_len));
+ 		return -1;
+@@ -13740,10 +13739,8 @@
+ #if defined(DHD_BLOB_EXISTENCE_CHECK)
+ 		dhd_pub_t *dhdp = wl_cfg80211_get_dhdp(net);
+ #endif /* DHD_BLOB_EXISTENCE_CHECK */
+-		if ((rev_info_delim) &&
+-			(strnicmp(rev_info_delim, CMD_COUNTRY_DELIMITER,
+-			strlen(CMD_COUNTRY_DELIMITER)) == 0) &&
+-			(rev_info_delim + 1)) {
++		if (strnicmp(rev_info_delim, CMD_COUNTRY_DELIMITER,
++			strlen(CMD_COUNTRY_DELIMITER)) == 0) {
+ 			revinfo  = bcm_atoi(rev_info_delim + 1);
+ 		} else {
+ 			revinfo = 0;
+diff --git a/wl_cfg80211.c b/wl_cfg80211.c
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -11625,7 +11625,7 @@
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0))
+ static s32
+ wl_cfg80211_mgmt_tx(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+-	struct cfg80211_mgmt_tx_params *params, u64 *cookie)
++	struct cfg80211_mgmt_tx_params *params, u64 cookie)
+ #else
+ static s32
+ wl_cfg80211_mgmt_tx(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+@@ -11723,11 +11723,9 @@
+ 			return -EFAULT;
+ 		}
+ 	}
+-	*cookie = 0;
+ 	id = cfg->send_action_id++;
+ 	if (id == 0)
+ 		id = cfg->send_action_id++;
+-	*cookie = id;
+ 	mgmt = (const struct ieee80211_mgmt *)buf;
+ 	if (ieee80211_is_mgmt(mgmt->frame_control)) {
+ 		if (ieee80211_is_probe_resp(mgmt->frame_control)) {
+@@ -11738,7 +11736,7 @@
+ 			}
+ 			wl_cfg80211_set_mgmt_vndr_ies(cfg, cfgdev, bssidx,
+ 				VNDR_IE_PRBRSP_FLAG, (const u8 *)(buf + ie_offset), ie_len);
+-			cfg80211_mgmt_tx_status(cfgdev, *cookie, buf, len, true, GFP_KERNEL);
++			cfg80211_mgmt_tx_status(cfgdev, cookie, buf, len, true, GFP_KERNEL);
+ #if defined(P2P_IE_MISSING_FIX)
+ 			if (!cfg->p2p_prb_noti) {
+ 				cfg->p2p_prb_noti = true;
+@@ -11787,7 +11785,7 @@
+ 			if (num_associated > 0 && ETHER_ISBCAST(mgmt->da))
+ 				wl_delay(400);
+ 
+-			cfg80211_mgmt_tx_status(cfgdev, *cookie, buf, len, true, GFP_KERNEL);
++			cfg80211_mgmt_tx_status(cfgdev, cookie, buf, len, true, GFP_KERNEL);
+ 			goto exit;
+ 
+ 		} else if (ieee80211_is_action(mgmt->frame_control)) {
+@@ -11808,7 +11806,7 @@
+ #ifdef WL_CLIENT_SAE
+ 		else if (ieee80211_is_auth(mgmt->frame_control)) {
+ 			err = wl_cfg80211_mgmt_auth_tx(dev, cfgdev, cfg, buf, len,
+-				bssidx, cookie);
++				bssidx, &cookie);
+ 			goto exit;
+ 		}
+ #endif /* WL_CLIENT_SAE */
+@@ -11828,7 +11826,7 @@
+ 	action_frame = &af_params->action_frame;
+ 
+ 	/* Add the packet Id */
+-	action_frame->packetId = *cookie;
++	action_frame->packetId = id;
+ 	WL_DBG(("action frame %d\n", action_frame->packetId));
+ 	/* Add BSSID */
+ 	memcpy(&action_frame->da, &mgmt->da[0], ETHER_ADDR_LEN);
+@@ -11859,8 +11857,8 @@
+ 
+ 	ack = wl_cfg80211_send_action_frame(wiphy, dev, cfgdev, af_params,
+ 		action_frame, action_frame->len, bssidx, mgmt->sa);
+-	cfg80211_mgmt_tx_status(cfgdev, *cookie, buf, len, ack, GFP_KERNEL);
+-	WL_DBG(("txstatus notified for cookie:%llu. ack:%d\n", *cookie, ack));
++	cfg80211_mgmt_tx_status(cfgdev, cookie, buf, len, ack, GFP_KERNEL);
++	WL_DBG(("txstatus notified for cookie:%llu. ack:%d\n", cookie, ack));
+ 
+ 	MFREE(cfg->osh, af_params, WL_WIFI_AF_PARAMS_SIZE_V1);
+ exit:
+@@ -12519,6 +12517,126 @@
+ }
+ #endif /* WL_SUPPORT_ACS */
+ 
++/* Linux 7.3 passes a wireless_dev for key and station operations.
++ * This FullMAC path only handles wireless interfaces with netdevices.
++ */
++static int dhd_op_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
++			const u8 *mac, struct station_info *sinfo)
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_get_station(wiphy, wdev->netdev, mac, sinfo);
++}
++
++static int dhd_op_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
++			int idx, u8 *mac, struct station_info *sinfo)
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_dump_station(wiphy, wdev->netdev, idx, mac, sinfo);
++}
++
++static int dhd_op_del_station(struct wiphy *wiphy, struct wireless_dev *wdev,
++			struct station_del_parameters *params)
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_del_station(wiphy, wdev->netdev, params);
++}
++
++static int dhd_op_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
++			const u8 *mac, struct station_parameters *params)
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_change_station(wiphy, wdev->netdev, mac, params);
++}
++
++static int dhd_op_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
++			int link_id, u8 index, bool pairwise, const u8 *mac, struct key_params *params)
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_add_key(wiphy, wdev->netdev, link_id, index, pairwise, mac, params);
++}
++
++static int dhd_op_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
++			int link_id, u8 index, bool pairwise, const u8 *mac, void *cookie, void (*cb)(void *, struct key_params *))
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_get_key(wiphy, wdev->netdev, link_id, index, pairwise, mac, cookie, cb);
++}
++
++static int dhd_op_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
++			int link_id, u8 index, bool pairwise, const u8 *mac)
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_del_key(wiphy, wdev->netdev, link_id, index, pairwise, mac);
++}
++
++static int dhd_op_set_default_mgmt_key(struct wiphy *wiphy, struct wireless_dev *wdev,
++			int link_id, u8 index)
++{
++	if (!wdev->netdev)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_config_default_mgmt_key(wiphy, wdev->netdev, link_id, index);
++}
++
++
++static int dhd_op_set_wiphy_params(struct wiphy *wiphy, int radio_idx, u32 changed)
++{
++	if (radio_idx > 0)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_set_wiphy_params(wiphy, changed);
++}
++
++static int dhd_op_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
++			       int radio_idx, unsigned int link_id, int *dbm)
++{
++	if (radio_idx > 0 || link_id)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_get_tx_power(wiphy, wdev, dbm);
++}
++
++static int dhd_op_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
++			       int radio_idx, enum nl80211_tx_power_setting type,
++			       int mbm)
++{
++	if (radio_idx > 0)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_set_tx_power(wiphy, wdev, type, mbm);
++}
++
++static int dhd_op_change_beacon(struct wiphy *wiphy, struct net_device *net,
++				struct cfg80211_ap_update *info)
++{
++	if (info->fils_discovery.update || info->unsol_bcast_probe_resp.update ||
++	    info->s1g_short_beacon.update)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_change_beacon(wiphy, net, &info->beacon);
++}
++
++static int dhd_op_tdls_mgmt(struct wiphy *wiphy, struct net_device *net,
++			    const u8 *peer, int link_id, u8 action, u8 token,
++			    u16 status, u32 cap, bool initiator, const u8 *data,
++			    size_t len)
++{
++	if (link_id > 0)
++		return -EOPNOTSUPP;
++	return wl_cfg80211_tdls_mgmt(wiphy, net, peer, action, token, status,
++				     cap, initiator, data, len);
++}
++
++#ifdef WL_CFG80211_MONITOR
++static int dhd_op_set_monitor_channel(struct wiphy *wiphy, struct net_device *net,
++				      struct cfg80211_chan_def *chandef)
++{
++	return wl_cfg80211_set_monitor_channel(wiphy, chandef);
++}
++#endif
++
+ static struct cfg80211_ops wl_cfg80211_ops = {
+ 	.add_virtual_intf = wl_cfg80211_add_virtual_iface,
+ 	.del_virtual_intf = wl_cfg80211_del_virtual_iface,
+@@ -12531,21 +12649,21 @@
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0))
+ 	.abort_scan = wl_cfg80211_abort_scan,
+ #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)) */
+-	.set_wiphy_params = wl_cfg80211_set_wiphy_params,
++	.set_wiphy_params = dhd_op_set_wiphy_params,
+ 	.join_ibss = wl_cfg80211_join_ibss,
+ 	.leave_ibss = wl_cfg80211_leave_ibss,
+-	.get_station = wl_cfg80211_get_station,
+-	.dump_station = wl_cfg80211_dump_station,
+-	.set_tx_power = wl_cfg80211_set_tx_power,
+-	.get_tx_power = wl_cfg80211_get_tx_power,
+-	.add_key = wl_cfg80211_add_key,
+-	.del_key = wl_cfg80211_del_key,
+-	.get_key = wl_cfg80211_get_key,
++	.get_station = dhd_op_get_station,
++	.dump_station = dhd_op_dump_station,
++	.set_tx_power = dhd_op_set_tx_power,
++	.get_tx_power = dhd_op_get_tx_power,
++	.add_key = dhd_op_add_key,
++	.del_key = dhd_op_del_key,
++	.get_key = dhd_op_get_key,
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)) && defined(BCN_PROT_AP)
+ 	.set_default_beacon_key = wl_cfg80211_set_default_beacon_key,
+ #endif
+ 	.set_default_key = wl_cfg80211_config_default_key,
+-	.set_default_mgmt_key = wl_cfg80211_config_default_mgmt_key,
++	.set_default_mgmt_key = dhd_op_set_default_mgmt_key,
+ 	.set_power_mgmt = wl_cfg80211_set_power_mgmt,
+ 	.connect = wl_cfg80211_connect,
+ 	.disconnect = wl_cfg80211_disconnect,
+@@ -12569,7 +12687,7 @@
+ 	.add_beacon = wl_cfg80211_add_set_beacon,
+ 	.del_beacon = wl_cfg80211_del_beacon,
+ #else
+-	.change_beacon = wl_cfg80211_change_beacon,
++	.change_beacon = dhd_op_change_beacon,
+ 	.start_ap = wl_cfg80211_start_ap,
+ 	.stop_ap = wl_cfg80211_stop_ap,
+ #endif /* LINUX_VERSION < KERNEL_VERSION(3,4,0) && !WL_COMPAT_WIRELESS */
+@@ -12578,13 +12696,13 @@
+ 	.sched_scan_stop = wl_cfg80211_sched_scan_stop,
+ #endif /* WL_SCHED_SCAN */
+ #if defined(WL_SUPPORT_BACKPORTED_KPATCHES) || (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0))
+-	.del_station = wl_cfg80211_del_station,
+-	.change_station = wl_cfg80211_change_station,
++	.del_station = dhd_op_del_station,
++	.change_station = dhd_op_change_station,
+ 	.mgmt_tx_cancel_wait = wl_cfg80211_mgmt_tx_cancel_wait,
+ #endif /* WL_SUPPORT_BACKPORTED_KPATCHES || KERNEL_VERSION >= (3,2,0) */
+ #if (LINUX_VERSION_CODE > KERNEL_VERSION(3, 2, 0)) || \
+ 	defined(WL_COMPAT_WIRELESS)
+-	.tdls_mgmt = wl_cfg80211_tdls_mgmt,
++	.tdls_mgmt = dhd_op_tdls_mgmt,
+ 	.tdls_oper = wl_cfg80211_tdls_oper,
+ #endif /* LINUX_VERSION > VERSION(3, 2, 0) || WL_COMPAT_WIRELESS */
+ #ifdef WL_SUPPORT_ACS
+@@ -12594,7 +12712,7 @@
+ 	.set_mac_acl = wl_cfg80211_set_mac_acl,
+ #endif /* WL_CFG80211_ACL */
+ #ifdef WL_CFG80211_MONITOR
+-	.set_monitor_channel = wl_cfg80211_set_monitor_channel,
++	.set_monitor_channel = dhd_op_set_monitor_channel,
+ #endif /* WL_CFG80211_MONITOR */
+ #ifdef GTK_OFFLOAD_SUPPORT
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 1, 0))
+@@ -27256,15 +27374,13 @@
+ void
+ wl_cfg80211_wdev_lock(struct wireless_dev *wdev)
+ {
+-	mutex_lock(&wdev->mtx);
+-	__acquire(wdev->mtx);
++	wiphy_lock(wdev->wiphy);
+ }
+ 
+ void
+ wl_cfg80211_wdev_unlock(struct wireless_dev *wdev)
+ {
+-	__release(wdev->mtx);
+-	mutex_unlock(&wdev->mtx);
++	wiphy_unlock(wdev->wiphy);
+ }
+ 
+ #ifdef WL_CLIENT_SAE
+diff --git a/wl_cfgnan.c b/wl_cfgnan.c
+--- a/wl_cfgnan.c
++++ b/wl_cfgnan.c
+@@ -10144,7 +10144,7 @@
+ 
+ 	/* Ensure ifname string size <= IFNAMSIZ including null termination */
+ 	len = MIN(strlen(name), (IFNAMSIZ - 1));
+-	strncpy(nancfg->ndi[idx].ifname, name, len);
++	dhd_copy_padded(nancfg->ndi[idx].ifname, name, len);
+ 	nancfg->ndi[idx].ifname[len] = '\0';
+ 	nancfg->ndi[idx].in_use = true;
+ 	nancfg->ndi[idx].created = true;
+diff --git a/wl_cfgscan.c b/wl_cfgscan.c
+--- a/wl_cfgscan.c
++++ b/wl_cfgscan.c
+@@ -4428,7 +4428,7 @@
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 1, 0)) && !defined(CONFIG_MODULES)
+ 	/* Print WQ states. Enable only for in-built drivers as the symbol is not exported  */
+-	show_workqueue_state();
++	show_all_workqueues();
+ #endif /* LINUX_VER >= 4.1 && !CONFIG_MODULES */
+ 
+ 	bss_list = wl_escan_get_buf(cfg, FALSE);
+@@ -4930,7 +4930,8 @@
+ #if defined(WL_CFG80211_P2P_DEV_IF)
+ s32
+ wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+-	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie)
++	struct ieee80211_channel *channel, unsigned int duration, u64 cookie,
++	const u8 *rx_addr)
+ #else
+ s32
+ wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+@@ -4940,13 +4941,15 @@
+ #endif /* WL_CFG80211_P2P_DEV_IF */
+ {
+ 	s32 target_channel;
+-	u32 id;
+ 	s32 err = BCME_OK;
+ 	struct net_device *ndev = NULL;
+ 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
+ 	struct wireless_dev *wdev;
+ 
+ 	RETURN_EIO_IF_NOT_UP(cfg);
++
++	if (rx_addr)
++		return -EOPNOTSUPP;
+ 
+ #if defined(WL_CFG80211_P2P_DEV_IF)
+ 	wdev = cfgdev;
+@@ -5066,18 +5069,14 @@
+ #if defined(WL_ENABLE_P2P_IF)
+ 		cfg->remain_on_chan_type = channel_type;
+ #endif /* WL_ENABLE_P2P_IF */
+-		id = ++cfg->last_roc_id;
+-		if (id == 0) {
+-			id = ++cfg->last_roc_id;
+-		}
+-		*cookie = id;
++		cfg->last_roc_id = cookie;
+ 
+ 		/* Notify userspace that listen has started */
+-		CFG80211_READY_ON_CHANNEL(cfgdev, *cookie, channel, channel_type, duration, flags);
++		CFG80211_READY_ON_CHANNEL(cfgdev, cookie, channel, channel_type, duration, flags);
+ 		WL_INFORM_MEM(("listen started on channel:%d duration (ms):%d cookie:%llu\n",
+-				target_channel, duration, *cookie));
++				target_channel, duration, cookie));
+ 	} else {
+-		WL_ERR(("Fail to Set (err=%d cookie:%llu)\n", err, *cookie));
++		WL_ERR(("Fail to Set (err=%d cookie:%llu)\n", err, cookie));
+ 		wl_flush_fw_log_buffer(ndev, FW_LOGSET_MASK_ALL);
+ 	}
+ 	return err;
+diff --git a/wl_cfgscan.h b/wl_cfgscan.h
+--- a/wl_cfgscan.h
++++ b/wl_cfgscan.h
+@@ -151,7 +151,8 @@
+ extern s32 wl_cfgscan_cancel_listen_on_channel(struct bcm_cfg80211 *cfg, bool notify_user);
+ #if defined(WL_CFG80211_P2P_DEV_IF)
+ extern s32 wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+-	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie);
++	struct ieee80211_channel *channel, unsigned int duration, u64 cookie,
++	const u8 *rx_addr);
+ #else
+ extern s32 wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+ 	struct ieee80211_channel *channel, enum nl80211_channel_type channel_type,
+diff --git a/wl_cfgvendor.c b/wl_cfgvendor.c
+--- a/wl_cfgvendor.c
++++ b/wl_cfgvendor.c
+@@ -9211,7 +9211,7 @@
+ 		type = nla_type(iter);
+ 		switch (type) {
+ 			case DEBUG_ATTRIBUTE_RING_NAME:
+-				strncpy(ring_name, nla_data(iter),
++				dhd_copy_padded(ring_name, nla_data(iter),
+ 					MIN(sizeof(ring_name) -1, nla_len(iter)));
+ 				break;
+ 			case DEBUG_ATTRIBUTE_LOG_LEVEL:
+@@ -15531,7 +15531,7 @@
+ 	dhd = (dhd_pub_t *)(cfg->pub);
+ 	memset_s(hang_reason_str, sizeof(hang_reason_str), 0, DHD_MEMDUMP_LONGSTR_LEN);
+ 	if (reason == HANG_REASON_DONGLE_TRAP && dhd->memdump_type == DUMP_TYPE_DONGLE_TRAP) {
+-		strncpy(hang_reason_str, dhd->memdump_str, DHD_MEMDUMP_LONGSTR_LEN);
++		dhd_copy_padded(hang_reason_str, dhd->memdump_str, DHD_MEMDUMP_LONGSTR_LEN);
+ 	} else {
+ 		dhd_convert_hang_reason_to_str(reason, hang_reason_str, DHD_MEMDUMP_LONGSTR_LEN);
+ 	}
+diff --git a/wl_cfgvif.c b/wl_cfgvif.c
+--- a/wl_cfgvif.c
++++ b/wl_cfgvif.c
+@@ -5957,7 +5957,7 @@
+ 		sinfo.assoc_req_ies_len = len;
+ 		WL_INFORM_MEM(("[%s] new sta event for "MACDBG "\n",
+ 			ndev->name, MAC2STRDBG(e->addr.octet)));
+-		cfg80211_new_sta(ndev, e->addr.octet, &sinfo, GFP_ATOMIC);
++		cfg80211_new_sta(ndev->ieee80211_ptr, e->addr.octet, &sinfo, GFP_ATOMIC);
+ #ifdef WL_WPS_SYNC
+ 		wl_wps_session_update(ndev, WPS_STATE_LINKUP, e->addr.octet);
+ #endif /* WL_WPS_SYNC */
+@@ -5976,7 +5976,7 @@
+ 
+ 		WL_INFORM_MEM(("[%s] del sta event for "MACDBG "\n",
+ 			ndev->name, MAC2STRDBG(e->addr.octet)));
+-		cfg80211_del_sta(ndev, e->addr.octet, GFP_ATOMIC);
++		cfg80211_del_sta(ndev->ieee80211_ptr, e->addr.octet, GFP_ATOMIC);
+ #ifdef WL_WPS_SYNC
+ 		wl_wps_session_update(ndev, WPS_STATE_LINKDOWN, e->addr.octet);
+ #endif /* WL_WPS_SYNC */
+@@ -6731,7 +6731,7 @@
+ 	freq = chandef.chan ? chandef.chan->center_freq : chandef.center_freq1;
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)) || defined(WL_CH_SWITCH_BKPORT)
+ 	/* FIXME: need to consider puncturing bitmap */
+-	cfg80211_ch_switch_notify(dev, &chandef, link_id, 0);
++	cfg80211_ch_switch_notify(dev, &chandef, link_id);
+ #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 2)) || defined(WL_MLO_BKPORT)
+ 	cfg80211_ch_switch_notify(dev, &chandef, link_id);
+ #else
