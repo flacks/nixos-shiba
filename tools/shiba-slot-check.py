@@ -14,7 +14,7 @@ RELEASES = {
     "a": ("2026121001", "6ee3096eb3413cd70201a10306997cfd613b4d3b37c713ef5039974384187c6c"),
     "b": ("2026120601", "f5e91d80000a0c8f1ad4ad68a4bade502655b2586c9958d5198da6d6358bfe2a"),
 }
-# Diagnostic only. A staged update never becomes a qualified baseline here.
+# The newer pin is opt-in. A mixed set must fail under either baseline.
 UPDATE_B = ("2026121601", "f0e1b1266b424d9ef816842a46bcd9718a47089c584a362ce98a17da6596a0b7")
 BOOT = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo", "vbmeta", "pvmfw")
 FIRMWARE = {"abl", "bl1", "bl2", "bl31", "gcf", "gsa", "gsa_bl1", "ldfw", "pbl", "tzsw"}
@@ -95,8 +95,10 @@ def archive_records(path, release, expected):
     return result
 
 
-def factory_records(path, slot, restore, installed=None, tested_sha256=None):
-    result = archive_records(path, *RELEASES[slot])
+def factory_records(path, slot, restore, installed=None, tested_sha256=None, *, updated=False):
+    if updated and slot != "b":
+        raise ValueError("Only B has an alternate release")
+    result = archive_records(path, *(UPDATE_B if updated else RELEASES[slot]))
     recovery = restore / f"boot_{slot}.img"
     original = recovery_copy(recovery, result["boot"])
     if installed is not None:
@@ -136,6 +138,14 @@ def compare(lines, expected, update_b=None):
         raise ValueError(f"Slot verification failed | {detail}")
 
 
+def read_capture(path, repeat=None):
+    data = path.read_bytes()
+    if repeat is not None:
+        if path.samefile(repeat) or data != repeat.read_bytes():
+            raise ValueError("Expected two separate, identical slot captures")
+    return data.decode("ascii").splitlines()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
@@ -144,29 +154,36 @@ def main():
     parser.add_argument("factory_b", type=Path)
     parser.add_argument("--installed-b", type=Path, help="Compare B to the qualified v4 trial")
     parser.add_argument("--tested-sha256", help="Digest from the independent USB boot test")
-    parser.add_argument("--diagnose-b-update", type=Path, metavar="ZIP",
-                        help=f"Explain mismatches using the signed {UPDATE_B[0]} ZIP. "
-                             "Keep the original pass criteria.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--diagnose-b-update", type=Path, metavar="ZIP",
+                      help=f"Explain mismatches using the signed {UPDATE_B[0]} ZIP. "
+                           "Keep the original pass criteria.")
+    mode.add_argument("--verify-updated-b", type=Path, metavar="SECOND_CAPTURE",
+                      help=f"Require two identical captures against B factory {UPDATE_B[0]} "
+                           "and its matching boot recovery copy.")
     args = parser.parse_args()
     if (args.installed_b is None) != (args.tested_sha256 is None):
         parser.error("--installed-b and --tested-sha256 must be supplied together")
-    expected = factory_records(args.factory_a, "a", args.restore)
-    expected.update(factory_records(args.factory_b, "b", args.restore,
-                                    args.installed_b, args.tested_sha256))
-    update_b = None
-    if args.diagnose_b_update:
-        records = archive_records(args.diagnose_b_update, *UPDATE_B)
-        update_b = {f"{name}_b": value for name, value in records.items()}
+    updated = args.verify_updated_b is not None
     try:
-        compare(args.capture.read_text(encoding="ascii").splitlines(), expected, update_b)
-    except ValueError as error:
+        lines = read_capture(args.capture, args.verify_updated_b)
+        expected = factory_records(args.factory_a, "a", args.restore)
+        expected.update(factory_records(args.factory_b, "b", args.restore,
+                                        args.installed_b, args.tested_sha256, updated=updated))
+        update_b = None
+        if args.diagnose_b_update:
+            records = archive_records(args.diagnose_b_update, *UPDATE_B)
+            update_b = {f"{name}_b": value for name, value in records.items()}
+        compare(lines, expected, update_b)
+        common = sorted(FIRMWARE | {"modem"})
+        if any(expected[name + "_a"] != expected[name + "_b"] for name in common):
+            raise ValueError("The slots have different firmware payloads")
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as error:
         parser.error(str(error))
-    common = sorted(FIRMWARE | {"modem"})
-    if any(expected[name + "_a"] != expected[name + "_b"] for name in common):
-        raise ValueError("The slots have different firmware payloads")
+    release_b = UPDATE_B if updated else RELEASES["b"]
     print(json.dumps({"matched_ranges": len(expected), "common_firmware": common,
                       "boot_b": "tested v4 with stock suffix" if args.installed_b else "stock",
-                      "matching_boot_backups": [v[0] for v in RELEASES.values()],
+                      "matching_boot_backups": [RELEASES["a"][0], release_b[0]],
                       "misc": "empty command, no merge at both samples"}, indent=2))
 
 

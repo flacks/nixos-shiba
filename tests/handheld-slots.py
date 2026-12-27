@@ -6,8 +6,10 @@ from pathlib import Path
 import runpy
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,6 +129,66 @@ class Slots(unittest.TestCase):
                 self.assertTrue(0 < int(pages) * 8 <= int(sectors))
                 names.add(name)
         self.assertEqual(names, set(check["BOOT"]) | check["FIRMWARE"] | {"modem"})
+
+    def test_updated_slot_needs_matching_independent_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, other = (Path(directory) / name for name in ("first", "other"))
+            first.write_bytes(b"capture\n")
+            other.write_bytes(first.read_bytes())
+            read = check["read_capture"]
+            self.assertEqual(read(first, other), ["capture"])
+            other.write_bytes(b"capture")
+            with self.assertRaises(ValueError):
+                read(first, other)
+            other.unlink()
+            other.hardlink_to(first)
+            for alias in (first, other):
+                with self.assertRaises(ValueError):
+                    read(first, alias)
+
+    def test_updated_slot_never_accepts_a_mixture(self):
+        names = set(check["BOOT"]) | check["FIRMWARE"] | {"modem"}
+        record = check["record"]
+        updated = {f"{name}_{slot}": record(f"{slot}:{name}".encode())
+                   for slot in "ab" for name in names}
+
+        def capture(ranges):
+            return [idle, *(f"{k} {n} {sha}" for k, (n, sha) in ranges.items()), idle]
+
+        self.assertEqual(len(updated), 36)
+        check["compare"](capture(updated), updated)
+        for key in updated:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check["compare"](capture(updated | {key: record(b"stale")}), updated)
+        with self.assertRaises(ValueError):
+            check["factory_records"](None, "a", None, updated=True)
+
+    def test_release_and_recovery_copies_stay_paired(self):
+        # Verify the pin selection using two differently sized mock boot images.
+        records = check["factory_records"]
+        releases = {check["RELEASES"]["b"]: b"previous", check["UPDATE_B"]: b"later"}
+
+        def archive(path, release, digest):
+            self.assertEqual(path, "factory")
+            return {"boot": check["record"](releases[release, digest])}
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                records.__globals__, archive_records=archive):
+            root = Path(directory)
+            for pin, image in releases.items():
+                (root / "boot_b.img").write_bytes(image)
+                updated = pin == check["UPDATE_B"]
+                self.assertEqual(records("factory", "b", root, updated=updated),
+                                 {"boot_b": check["record"](image)})
+                with self.assertRaises(ValueError):
+                    records("factory", "b", root, updated=not updated)
+
+    def test_updated_and_diagnostic_modes_are_exclusive(self):
+        result = subprocess.run([sys.executable, "-IB", ROOT / "tools/shiba-slot-check.py",
+                                 "first", "restore", "a", "b", "--verify-updated-b", "other",
+                                 "--diagnose-b-update", "zip"], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"not allowed", result.stderr)
 
     def test_interrupted_update_still_rejected(self):
         record = check["record"]

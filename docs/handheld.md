@@ -565,6 +565,39 @@ the original version and unexpected differences. It still exits with
 failure for **any** mismatch, even if all changed ranges match the update.
 Identical ranges cannot identify an update stage.
 
+#### Checking the newer B boot inputs
+
+The separate read-only `--verify-updated-b` mode compares **all** of B's
+measured ranges to the signed `2026121601` archive. A stays pinned to
+`2026121001`. Collect two independent reads as above, keep the two full
+matching factory boot images in a separate private recovery directory,
+and use the new B archive as the second ZIP.
+
+```sh
+python3 -IB tools/shiba-slot-check.py "$private/slots-1.txt" "$private/restore-updated" \
+  "$private/shiba-install-2026121001.zip" "$private/shiba-install-2026121601.zip" \
+  --verify-updated-b "$private/slots-2.txt"
+```
+
+For a NixOS trial on this baseline, add the tested v4 image and digest
+using `--installed-b` and `--tested-sha256`. This compares the entire
+partition against the tested prefix and the **newer** factory suffix.
+The original and diagnostic modes retain their earlier pins. Neither
+accepts a partial rollout.
+
+Two new captures from the Wi-Fi kernel still failed the newer comparison
+at `vendor_boot_b`. An independent comparison also identified
+`vendor_kernel_boot_b`. The other 34 ranges matched. Auditing device
+tree base 3 and overlay 18 produced the same merged tree for all three
+signed releases. The ten loader payloads, modem and signed vbmeta
+rollback index also agreed.
+
+An image comparison covers only the measured physical ranges. It cannot
+establish Android update completion, the state of logical partitions,
+hardware rollback state, or the ability to boot either OS. Inspect
+the slot flags and update state separately. The comparison neither
+selects a slot nor marks it successful.
+
 #### System Updater pause
 
 On a subsequent normal boot of A, the System Updater path and APK digest
