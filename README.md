@@ -175,8 +175,11 @@ using a snapshot of the controller. All 16 configuration writes
 stayed in RAM, including a second wake acknowledgement at removal.
 A [paired snapshot scan](docs/wlan-pcie.md#pixel-8-bcm4398-scan-result)
 registered the BCM4398 on bus 1 and verified all three BAR sizes.
-Linux removed the endpoint before the bridge. Live registration,
-interrupt delivery and Wi-Fi networking remain untested.
+The [live scan](docs/wlan-pcie.md#pixel-8-live-scan-result) repeated
+registration with 227 reads from the powered link. Linux removed
+the endpoint before the bridge. All 35 PCI writes stayed in RAM.
+The next step is to reserve the BAR address ranges through Linux.
+Interrupt delivery, DMA and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and

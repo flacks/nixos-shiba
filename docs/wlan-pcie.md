@@ -3042,15 +3042,16 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 56 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 57 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
 [PCI extended](#private-pci-extended-capability-lookups),
 [Virtual Channel](#private-pci-virtual-channel-reads),
 [root setup](#root-setup-under-reset),
-[root scan](#scanning-the-root-snapshot) and
-[endpoint scan](#scanning-the-bcm4398-snapshot) tests.
-These take `--wlan-pci-test` with the same kernel. All 84 controls
+[root scan](#scanning-the-root-snapshot),
+[endpoint scan](#scanning-the-bcm4398-snapshot) and
+[live scan](#scanning-with-live-configuration-reads) tests.
+These take `--wlan-pci-test` with the same kernel. All 85 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7231,6 +7232,86 @@ This verifies conventional PCI registration and teardown using
 the captured fields. Live function registration, interrupts and
 networking remain untested.
 
+### Scanning with live configuration reads
+
+The [paired scan](#scanning-the-bcm4398-snapshot) registers two
+devices after shutdown. The live scan runs the same PCI core paths
+while the link is in L0. It takes the PCI rescan lock before the port
+and UFS locks. It holds the active UFS reference throughout the test.
+
+The two captures supply the expected hardware values. For each
+configuration read the driver checks the link and the CFG0 route,
+reads one aligned dword from the selected function and checks the
+route again. All three steps run under the [PCI configuration
+lock][cfg-lock]. The callback uses direct MMIO only. The GPIO and
+PMU checks run outside that lock, before and after the scan.
+
+An unexpected register value or route change fails the scan and
+blocks subsequent callback access to hardware. The driver overlays
+the bridge class and any fields changed by Linux in RAM. It checks
+the original hardware word even for those reads. This lets Linux
+size resources and exercise its PME handling with the measured
+masks and without changing the live BARs or acknowledging wake events.
+
+The scan stops both functions, revokes access to the live mappings
+and removes both buses before restoring the route. The final record
+requires successful PCI teardown and hardware cleanup. Driver binding,
+address assignment, interrupt delivery and DMA remain disabled.
+
+Use a fresh temporary USB boot with `--wlan-pci-test` and the
+[release preflight](#one-endpoint-reset-release). Confirm that ASPM
+is disabled, the PCI bus and device lists are empty and serial is
+recording. The radio will power on once.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-live-scan'
+ssh "$pixel" sh -s -- --expect live-scan < tools/shiba-wlan-pcie.sh
+ssh "$pixel" 'ls -A /sys/class/pci_bus /sys/bus/pci/devices'
+```
+
+Check the empty lists, clocks and isolation. Return to the regular
+USB image to clear retained PMU bit 10 even if verification fails.
+
+The [route model](../tests/wlan-reference/live-scan-model.c) changes
+each of the 19 guard reads on both sides of an access to each
+function. It also covers six combinations of scan and power check
+outcomes. The [PCI model](../tests/wlan-reference/root-scan-model.c)
+injects an error and a changed value at each of its 47 simulated
+configuration reads, including reads during removal.
+
+### Pixel 8 live scan result
+
+The Pixel registered the BCM4398 on bus 1 while the link was up at
+Gen1 x1. All 125 root and 102 endpoint configuration reads matched
+the live hardware baseline, including the reads during stop. The PCI
+core requested the same 15 and 18 setup writes and two stop writes as
+in the paired scan. All 35 stayed in RAM. The three BARs retained
+their original base addresses of zero on the chip.
+
+```text
+pci 0000:00:00.0: [144d:a5a5] type 01 class 0x060400 PCIe Root Port
+pci 0000:01:00.0: [14e4:4444] type 00 class 0x028000 PCIe Endpoint
+Live scan id=444414e4 class=02800003 cfg=256 reads=125/102 setup=15/18 stop=ep/root buses=1/0 hw_writes=0 removed=1
+```
+
+All 17 PCI messages matched the [snapshot run](#pixel-8-bcm4398-scan-result)
+after removing timestamps. UART showed the PCI messages before the
+shutdown report this time. The first 43 driver records were unchanged.
+The final record confirms live reads and removal of both buses.
+The checker rejected 70 older logs and all single omissions,
+duplications and adjacent swaps. UART matched all 44 records.
+
+PERST was high in 12 of 182 pin samples. The controller parked at
+`05` on all six restore pairs. All eight clock and isolation checks
+passed. The bus and device lists were empty again at the end.
+After the regular USB boot, both reads of PMU `3ec8` returned
+`000000c0`. The 1 MiB USB transfers passed on both boots.
+All 36 boot ranges and slot flags matched the original readings.
+
+This test covers temporary registration with live reads and no
+hardware configuration writes by the PCI core. It leaves the
+radio powered down.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -8138,6 +8219,7 @@ steps to a future host driver.
 [scan-io-range]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L521
 [scan-pref-high]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L560
 [cfg-lanes]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L97
+[cfg-lock]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/access.c#L31
 [dw-read-width]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/controller/dwc/pcie-designware.c#L349
 [scan-payload]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2235
 [scan-tags]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2273
@@ -8174,7 +8256,7 @@ steps to a future host driver.
    [channel 2 power-down helper](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-rc.c#3088)
    using PMU offset `0x3ecc`. Keep that separate from the channel 1
    isolation control at `0x3ec8`.
-2. Prepare for a Linux PCI scan. The [interface inventory](#pixel-8-erom1-interface-result)
+2. Bring up the Linux PCI host bridge. The [interface inventory](#pixel-8-erom1-interface-result)
    covers all 66 advertised interfaces and the [extended list](#pixel-8-extended-list-result)
    ends at `300`. The [ROM mask](#pixel-8-rom-sizing-result) read zero.
    The [endpoint control test](#pixel-8-pcie-control-result) verified
@@ -8226,8 +8308,11 @@ steps to a future host driver.
    registration, a second PME acknowledgement during removal and
    cleanup. The [paired scan](#pixel-8-bcm4398-scan-result) also
    registered the BCM4398 and removed it before the root port.
-   Next, check a live configuration read path during registration.
-   Keep sizing and PME writes in RAM and reject unexpected accesses.
+   The [live scan](#pixel-8-live-scan-result) verified reads during
+   registration and stop. Next, test whether Linux can reserve the
+   [measured layout](#pixel-8-combined-layout-result) for the three
+   BARs and release it with the child bus. Keep the configuration
+   writes in RAM until the resource ownership checks pass.
    Account for the [remaining scan effects](#boundary-before-enumeration)
    before forwarding any configuration writes to hardware.
    Keep the existing BAR sizes.

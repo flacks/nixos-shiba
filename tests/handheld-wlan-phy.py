@@ -91,6 +91,7 @@ assert 'debugfs_create_file("shiba-wlan-bridge-intx", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-root-setup", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-root-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-ep-scan", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-live-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3064,6 +3065,7 @@ with tempfile.TemporaryDirectory() as tmp:
     driver = "#define shiba_root_snapshot(dbi) (assert(0), -EIO)\n" + driver
     driver = "#define shiba_root_capture(dbi, buses) (assert(0), -EIO)\n" + driver
     driver = "#define shiba_ep_snapshot(ctx, rd) ((void)(rd), assert(0), -EIO)\n" + driver
+    driver = "#define shiba_scan_locked(regs) ((void)shiba_live_read, assert(0), -EIO)\n" + driver
     call = "sample = shiba_timing_cycle(regs, trace);"
     assert driver.count(call) == 1
     driver = driver.replace(call, "sample = measure_timing(regs, trace);")
@@ -3906,19 +3908,24 @@ invalid += ([*pci_msix[:20], pci_core, *pci_msix[21:]], [*pci_report[:20], pci_m
 valid += (pci_report, pci_zero, pci_msix)
 ep_scan_marker = ("EP scan id=444414e4 class=02800003 cfg=256 reads=125/102 setup=15/18 "
                   "stop=ep/root buses=1/0 hw_writes=0 removed=1")
+live_scan_marker = ep_scan_marker.replace("EP scan ", "Live scan ")
 ep_scan = [*pci_report, ep_scan_marker]
-valid += (ep_scan,)
-for old, new in (("444414e4", "a5a5144d"), ("02800003", "02800000"), ("cfg=256", "cfg=4096"),
-                 ("125/102", "124/102"), ("125/102", "125/101"), ("125/102", "126/102"),
-                 ("125/102", "125/103"), ("125/102", "125"), ("125/102", "125/102/1"),
-                 ("125/102", "0125/102"), ("125/102", "125/0102"), ("125/102", "125/102x"),
-                 ("setup=15/18", "setup=15/17"), ("stop=ep/root", "stop=root/ep"),
-                 ("buses=1/0", "buses=0/1"), ("hw_writes=0", "hw_writes=1"),
-                 ("removed=1", "removed=0"), (ep_scan_marker, "ep-scan")):
-    invalid += ([*pci_report, ep_scan_marker.replace(old, new)],)
-invalid += ([*ep_scan, ep_scan_marker], [*pci_report[:-1], ep_scan_marker, perst],
-            [*pci_report[:-2], pci_report[-2].replace(" pci-read ", " ep-scan "), perst, ep_scan_marker],
-            [*pci_report[:22], pci_retry.replace("writes=0", "writes=1"), *ep_scan[23:]])
+live_scan = [*pci_report, live_scan_marker]
+valid += (ep_scan, live_scan)
+invalid += ([*ep_scan, live_scan_marker], [*live_scan, ep_scan_marker])
+for action, scan_report in (("ep-scan", ep_scan), ("live-scan", live_scan)):
+    marker = scan_report[-1]
+    for old, new in (("444414e4", "a5a5144d"), ("02800003", "02800000"), ("cfg=256", "cfg=4096"),
+                     ("125/102", "124/102"), ("125/102", "125/101"), ("125/102", "126/102"),
+                     ("125/102", "121/103"), ("125/102", "125/103"), ("125/102", "125"), ("125/102", "125/102/1"),
+                     ("125/102", "0125/102"), ("125/102", "125/0102"), ("125/102", "125/102x"),
+                     ("setup=15/18", "setup=15/17"), ("stop=ep/root", "stop=root/ep"),
+                     ("buses=1/0", "buses=0/1"), ("hw_writes=0", "hw_writes=1"),
+                     ("removed=1", "removed=0"), (marker, action)):
+        invalid += ([*pci_report, marker.replace(old, new)],)
+    invalid += ([*scan_report, marker], [*pci_report[:-1], marker, perst],
+                [*pci_report[:-2], pci_report[-2].replace(" pci-read ", f" {action} "), perst, marker],
+                [*pci_report[:22], pci_retry.replace("writes=0", "writes=1"), *scan_report[23:]])
 pci_ext = "PCI ext aspm=off l1ss=160/240 rebar=000/220 dlf=170/000 reads=11/21 writes=0"
 pci_extended = [*pci_report[:23], pci_ext, *pci_report[23:-2],
                 pci_report[-2].replace(" pci-read ", " pci-ext "), perst]
@@ -4774,6 +4781,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "retrain": retrain_reports,
                     "pci-read": [pci_report, pci_zero, pci_msix],
                     "ep-scan": [ep_scan],
+                    "live-scan": [live_scan],
                     "pci-ext": [pci_extended],
                     "pci-vc": vc_reports,
                     "pme": [pme_report],

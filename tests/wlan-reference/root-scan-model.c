@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Run the actual shadow configuration callbacks and teardown. The host
+/* Run the actual shadow and live configuration callbacks and teardown. The host
  * supplies PCI objects and replays the writes checked by pci-scan-model.h.
  */
 #include <assert.h>
@@ -54,7 +54,7 @@ struct pci_dev {
 };
 static struct pci_bus bus, wrong_bus, child;
 static struct pci_dev port, ep;
-static bool combined, child_registered, ep_scanned;
+static bool combined, online, child_registered, ep_scanned;
 static struct pci_host_bridge host;
 static struct pci_ops *ops;
 static int errors, reports, locked, created, stopped, removed, freed;
@@ -65,10 +65,14 @@ enum { OK, NO_HOST, NO_FUNCTION, BAD_OFFSET, BAD_WIDTH, BAD_VALUE, MISSING,
        EXTRA, NO_STOP, EARLY_STOP, OTHER_FUNCTION, UNSUPPORTED, OVER_LIMIT,
        CHILD_CONFLICT, NO_CHILD, FAILED_CHILD, CHILD_GONE, NO_EP, EP_LINGER,
        WRONG_SUBSYSTEM, EP_BAD_SIZE,
-       REVERSE_STOP, NO_EP_STOP, NO_CHILD_REMOVE, REVERSE_REMOVE };
+       REVERSE_STOP, NO_EP_STOP, NO_CHILD_REMOVE, REVERSE_REMOVE,
+       LIVE_ERROR, LIVE_DRIFT };
 
 static u32 endpoint[64], original[64];
-static unsigned ep_samples, ep_failure, ep_change;
+static unsigned ep_samples, ep_failure, ep_change, live_reads;
+struct shiba_phy_io { u32 *bridge; };
+static struct shiba_phy_io regs = { .bridge = live };
+static bool expect_read(struct pci_bus *b, int pos, int width, u32 expected);
 
 static int read_ep(void *ctx, u32 off, u32 *value)
 {
@@ -119,23 +123,29 @@ static struct pci_bus *pci_find_bus(int domain, int number)
 }
 static struct pci_bus *pci_add_new_bus(struct pci_bus *b, struct pci_dev *dev, int number)
 {
-    u32 v;
     assert(locked && b == &bus && number == 1 && dev == &port && !dev->subordinate);
     assert(fault != CHILD_CONFLICT);
     if (fault == NO_CHILD) return NULL;
     child = (struct pci_bus){.number = 1, .parent = b, .self = dev, .bus_flags = b->bus_flags};
     /* pci_set_bus_speed() reads the parent before registering the child. */
-    assert(!ops->read(b, 0, 0x7c, 4, &v));
-    assert(!ops->read(b, 0, 0x82, 2, &v));
-    assert(!ops->read(b, 0, 0xa2, 2, &v));
+    expect_read(b, 0x7c, 4, 0);
+    expect_read(b, 0x82, 2, 0);
+    expect_read(b, 0xa2, 2, 0);
     dev->subordinate = &child;
     if (fault == FAILED_CHILD) return NULL;
     child_registered = true;
     return &child;
 }
+static void pci_remove_root_bus(struct pci_bus *);
+static void pci_free_host_bridge(struct pci_host_bridge *);
+static void pci_stop_root_bus(struct pci_bus *);
+static struct pci_dev *pci_scan_single_device(struct pci_bus *, int);
+#include "shiba-wlan-root-scan.h"
+
 static void pci_remove_root_bus(struct pci_bus *b)
 {
     assert(b == &bus && stopped && locked && !removed++);
+    assert(!shiba_root.owner && !shiba_live_io);
     assert(ops->write(b, 0, 4, 2, 0) == PCIBIOS_SET_FAILED);
     if (fault == REVERSE_REMOVE) ops->remove_bus(b);
     if (child_registered) {
@@ -150,13 +160,35 @@ static void pci_free_host_bridge(struct pci_host_bridge *h)
 {
     assert(h == &host && removed && locked && !freed++);
 }
-static void pci_stop_root_bus(struct pci_bus *);
-static struct pci_dev *pci_scan_single_device(struct pci_bus *, int);
-#include "shiba-wlan-root-scan.h"
+
+/* Hardware keeps its initial words even while PCI sizes the shadow BARs. */
+static int shiba_live_read(struct shiba_phy_io *io, bool downstream, u32 off, u32 *value)
+{
+    assert(online && locked && !removed && io == &regs && io == shiba_live_io);
+    assert(current == &owner && shiba_root.owner == current && !shiba_root.failed);
+    assert(!(off & 3) && (downstream ? shiba_ep_word(off) : shiba_root_word(off)));
+    assert(!downstream || child_registered);
+    ++live_reads;
+    if (fault >= LIVE_ERROR) assert(live_reads <= index_fault);
+    if (fault == LIVE_ERROR && live_reads == index_fault) return -EIO;
+    *value = (downstream ? endpoint : live)[off/4] ^ (fault == LIVE_DRIFT && live_reads == index_fault);
+    return 0;
+}
+
+static bool expect_read(struct pci_bus *b, int pos, int width, u32 expected)
+{
+    u32 v;
+    int ret = ops->read(b, 0, pos, width, &v);
+    if (fault >= LIVE_ERROR && live_reads == index_fault) {
+        assert(ret && v == ~0U && shiba_root.failed);
+        assert(ops->read(b, 0, 0, 4, &v) && v == ~0U);
+        return false;
+    }
+    assert(!ret && v == expected);
+    return true;
+}
 
 /* Run the same route checks around the root capture as on the Pixel. */
-struct shiba_phy_io { u32 *bridge; };
-static struct shiba_phy_io regs = { .bridge = live };
 static unsigned checks, fail_check;
 
 static int shiba_cfg_check(struct shiba_phy_io *io, bool live_route, bool enabled)
@@ -217,12 +249,12 @@ static struct pci_dev *pci_scan_single_device(struct pci_bus *b, int fn)
     current = &owner;
     assert(ops->read(&wrong_bus, 0, 0, 4, &v) && !shiba_root.failed);
     if (fault == NO_FUNCTION || (downstream && fault == NO_EP)) return NULL;
-    assert(!ops->read(b, 0, 0, 4, &v) && v == (downstream ? 0x444414e4 : 0xa5a5144d));
-    assert(!ops->read(b, 0, 8, 4, &v) && v == (downstream ? 0x02800003 : 0x06040001));
-    assert(!ops->read(b, 0, 0xb, 1, &v) && v == (downstream ? 2 : 6));
-    assert(!ops->read(b, 0, 6, 2, &v) && v == 0x10);
+    if (!expect_read(b, 0, 4, downstream ? 0x444414e4 : 0xa5a5144d) ||
+        !expect_read(b, 8, 4, downstream ? 0x02800003 : 0x06040001) ||
+        !expect_read(b, 0xb, 1, downstream ? 2 : 6) || !expect_read(b, 6, 2, 0x10))
+        return NULL;
     if (downstream) {
-        assert(!ops->read(&bus, 0, 0x80, 2, &v));
+        if (!expect_read(&bus, 0x80, 2, 0)) return NULL;
         ep_scanned = true;
         ep = (struct pci_dev){
             .bus = b, .dev = true, .vendor = 0x14e4, .device = 0x4444, .class = 0x028000,
@@ -265,7 +297,7 @@ static struct pci_dev *pci_scan_single_device(struct pci_bus *b, int fn)
             assert(shiba_root.failed && ops->read(b, 0, 0, 4, &v) && v == ~0U);
             break;
         }
-        assert(!ops->read(b, 0, r.offset, r.width, &v) && v == expected[i]);
+        if (!expect_read(b, r.offset, r.width, expected[i])) break;
     }
     if (test && fault == EXTRA) ops->write(b, 0, 4, 2, 0);
     if (test && fault == EARLY_STOP) __pci_pme_active(dev, false);
@@ -296,7 +328,8 @@ static void reset(void)
         [0xac/4] = 0x00020010, [0xb0/4] = 0x10008f82, [0xb4/4] = 0x2c10, [0xb8/4] = 0x46f813,
         [0xbc/4] = 0x10110000, [0xd0/4] = 0x9081f, [0xd8/4] = 0xe,
     };
-    checks = fail_check = 0;
+    live_reads = checks = fail_check = 0;
+    port = ep = (struct pci_dev){0};
     ep_samples = ep_failure = ep_change = 0;
     child_registered = ep_scanned = false;
     memcpy(endpoint, cfg, sizeof(endpoint));
@@ -321,10 +354,20 @@ static void exercise(unsigned int mode, unsigned int index)
         assert(!shiba_root_snapshot(live));
     }
     assert(samples == 58);
-    int ret = shiba_root_enumerate();
+    int ret;
+    if (online) {
+        pci_lock_rescan_remove();
+        ret = shiba_scan_locked(&regs);
+        assert(locked && !shiba_live_io);
+        pci_unlock_rescan_remove();
+    } else {
+        ret = shiba_root_enumerate();
+        assert(!live_reads);
+    }
     assert(!locked && !shiba_root.bus && !shiba_root.owner && !shiba_root.ready);
     assert(!shiba_ep.bus && !shiba_ep.owner && !shiba_ep.ready);
-    assert(!!ret == !!mode && reports == !mode);
+    assert(!!ret == !!mode && reports == (!mode && !online));
+    if (mode >= LIVE_ERROR) assert(shiba_root.failed && live_reads == index);
     assert(created == (mode != NO_HOST) && stopped == created && removed == created && freed == created);
     assert(!memcmp(live, saved, sizeof(saved)));
     assert(!memcmp(endpoint, original, sizeof(original)));
@@ -394,6 +437,24 @@ int main(void)
             for (unsigned j = 0; j < cases; j++) exercise(i, j);
         }
     }
-    puts("Root and endpoint snapshots passed faults, 132 write mutations and child-first teardown checks.");
+    reset();
+    assert(!shiba_root_snapshot(live));
+    pci_lock_rescan_remove();
+    assert(shiba_scan_locked(&regs) == -ENODATA && !created && !shiba_live_io);
+    pci_unlock_rescan_remove();
+    combined = online = true;
+    exercise(OK, 0);
+    unsigned reads = live_reads;
+    assert(shiba_root.reads == 24 && shiba_ep.reads == 23);
+    assert(reads == shiba_root.reads + shiba_ep.reads);
+    for (unsigned i = 1; i <= reads; i++) {
+        exercise(LIVE_ERROR, i);
+        exercise(LIVE_DRIFT, i);
+    }
+    exercise(NO_HOST, 0);
+    exercise(FAILED_CHILD, 0);
+    exercise(NO_EP, 0);
+    printf("Root and endpoint passed snapshot faults, 132 write mutations, %u live read faults and child-first teardown.\n",
+           2 * reads);
     return 0;
 }

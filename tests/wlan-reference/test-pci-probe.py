@@ -195,8 +195,16 @@ with tempfile.TemporaryDirectory() as td:
         (kernel / "drivers/soc/samsung/shiba-wlan-root-scan.h").read_text())
     (out / "scan-capture.h").write_text(
         between(shiba, "#define SHIBA_CFG_BUSES", "\n") + "\n" +
-        between(shiba, "static int shiba_ep_read_word(", "static int shiba_cfg_access("))
-    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan"):
+        between(shiba, "static int shiba_ep_read_word(", "static bool shiba_live_route("))
+    live = [between(shiba, "#define SHIBA_" + name + "\t", "\n") for name in (
+        "APP_LTSSM_ENABLE", "APP_XFER_PENDING", "RDLH_LINKUP", "PM_DSTATE",
+        "EXP_CAP", "ATU_LAST_CTRL", "TRAIN_L0", "CFG_BASE", "CFG_BUSES",
+        "CFG_TARGET", "CFG_LINK", "CFG_TYPE")]
+    live += [between(shiba, "static const u32 shiba_cfg_live[]", "};") + "};",
+             between(shiba, "static bool shiba_bridge_matches(", "\n}") + "\n}",
+             between(shiba, "static bool shiba_live_route(", "static int shiba_cfg_access(")]
+    (out / "live-scan.h").write_text("\n".join(live))
+    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),
