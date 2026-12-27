@@ -55,6 +55,11 @@ def check_hooks(source):
     under_lock(uic, "lockdep_assert_held(&hba->uic_cmd_mutex);",
                f"hba->active_uic_cmd = uic_cmd; {GUARD} hba->shiba_submitted.uic++; #endif")
     assert uic.index("shiba_submitted.uic++") < uic.index("REG_UIC_COMMAND);")
+    # The model observes lock acquisition and release, but field reads have
+    # no hook. Require the callback's sole bitmap read between these locks.
+    retained = normalized(function(source, "shiba_ufs_retained"))
+    assert retained.count("hba->outstanding_reqs") == 1
+    under_lock(retained, "spin_trylock(&hba->outstanding_lock)", "hba->outstanding_reqs")
     # Four increments and two uses in the sampler, with no extra writers.
     assert normalized(source).count("shiba_submitted") == 6
 

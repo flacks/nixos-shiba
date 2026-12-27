@@ -1,0 +1,225 @@
+diff --git a/drivers/soc/samsung/shiba-wlan-host.h b/drivers/soc/samsung/shiba-wlan-host.h
+index bda791fc67e386ffd07f713a17d902e11dbfdddd..ccfe2c7677b7a126b6a84315d7cd77f886816cc5 100644
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -901,8 +901,8 @@ static DEVICE_ATTR_RO(ram_idle);
+ 
+ #ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+ /*
+- * Use the task freezer without enabling PM_SLEEP. No device callbacks,
+- * CPU hotplug, wake source configuration or platform sleep entry here.
++ * Run the powered UFS callbacks directly while tasks are frozen.
++ * No PM_SLEEP, CPU hotplug, wake source changes or platform sleep.
+  * The timeout applies separately to userspace, OOM and kernel work.
+  */
+ static int shiba_freeze_tasks(void)
+diff --git a/drivers/ufs/core/shiba-ufs-queues.h b/drivers/ufs/core/shiba-ufs-queues.h
+index 703ff887b16134e603a3d5a1cef8014534bafc12..3ed9d3f2da5597aa6efae9d88e4739c3a826f1a8 100644
+--- a/drivers/ufs/core/shiba-ufs-queues.h
++++ b/drivers/ufs/core/shiba-ufs-queues.h
+@@ -3,9 +3,7 @@
+ 
+ #define SHIBA_UFS_DISKS 4
+ 
+-/* The development boot must have finished with the RPMB WLUN. Never
+- * freeze its queue, the device WLUN or the SCSI host's pseudo device.
+- */
++/* Never freeze the RPMB WLUN, boot WLUN or host pseudo device. */
+ static bool shiba_ufs_host_ready(struct ufs_hba *hba)
+ {
+ 	struct Scsi_Host *host = hba->host;
+@@ -49,6 +47,20 @@ static int shiba_ufs_collect(struct Scsi_Host *host, struct scsi_device **disks)
+ 	return count == SHIBA_UFS_DISKS ? 0 : -ENODEV;
+ }
+ 
++/* Caller holds the SCSI device lock. */
++static bool shiba_ufs_queue_state(struct scsi_device *sdev, int depth, bool pm_only)
++{
++	struct request_queue *q = sdev->request_queue;
++
++	return sdev->sdev_state == (pm_only ? SDEV_QUIESCE : SDEV_RUNNING) &&
++	       sdev->quiesced_by == (pm_only ? current : NULL) &&
++	       pm_runtime_active(&sdev->sdev_gendev) && !work_busy(&sdev->requeue_work) &&
++	       q && q->queuedata == sdev && q->tag_set == &sdev->host->tag_set &&
++	       queue_is_mq(q) && !blk_queue_dying(q) && !blk_queue_quiesced(q) &&
++	       blk_queue_pm_only(q) == pm_only && queue_rpm_status(q) == RPM_ACTIVE &&
++	       READ_ONCE(q->mq_freeze_depth) == depth;
++}
++
+ /* Do not rely on sd probe order. Inspect the gendisk only with the
+  * SCSI disk driver bound and the device locked.
+  */
+@@ -65,14 +77,7 @@ static bool shiba_ufs_queue_ready(struct scsi_device *sdev, unsigned int lun,
+ 		return false;
+ 	if (!dev->driver || strcmp(dev->driver->name, "sd") ||
+ 	    sdev->lun != lun || !sdev->is_visible ||
+-	    sdev->sdev_state != (pm_only ? SDEV_QUIESCE : SDEV_RUNNING) ||
+-	    sdev->quiesced_by != (pm_only ? current : NULL) ||
+-	    !pm_runtime_active(dev) || work_busy(&sdev->requeue_work) ||
+-	    !q || q->queuedata != sdev || q->tag_set != &sdev->host->tag_set ||
+-	    !queue_is_mq(q) || !blk_queue_registered(q) || blk_queue_dying(q) ||
+-	    blk_queue_quiesced(q) || blk_queue_pm_only(q) != pm_only ||
+-	    queue_rpm_status(q) != RPM_ACTIVE ||
+-	    READ_ONCE(q->mq_freeze_depth) != depth)
++	    !shiba_ufs_queue_state(sdev, depth, pm_only) || !blk_queue_registered(q))
+ 		goto out;
+ 
+ 	disk = q->disk;
+@@ -87,27 +92,70 @@ static bool shiba_ufs_queue_ready(struct scsi_device *sdev, unsigned int lun,
+ }
+ 
+ /* Probe admission without allocating a request or sending a command. */
+-static bool shiba_ufs_admission(struct scsi_device **disks, bool pm_only)
++static bool shiba_ufs_probe_queue(struct request_queue *q, bool pm_only)
+ {
+-	int i, ret;
++	int ret = blk_queue_enter(q, BLK_MQ_REQ_NOWAIT);
+ 
+-	for (i = 0; i < SHIBA_UFS_DISKS; i++) {
+-		struct request_queue *q = disks[i]->request_queue;
++	if (!ret)
++		blk_queue_exit(q);
++	if (ret != (pm_only ? -EAGAIN : 0))
++		return false;
++	if (blk_queue_enter(q, BLK_MQ_REQ_NOWAIT | BLK_MQ_REQ_PM))
++		return false;
++	blk_queue_exit(q);
++	return true;
++}
+ 
+-		if (!shiba_ufs_queue_ready(disks[i], i, 0, pm_only))
+-			return false;
+-		ret = blk_queue_enter(q, BLK_MQ_REQ_NOWAIT);
+-		if (!ret)
+-			blk_queue_exit(q);
+-		if (ret != (pm_only ? -EAGAIN : 0))
+-			return false;
+-		if (blk_queue_enter(q, BLK_MQ_REQ_NOWAIT | BLK_MQ_REQ_PM))
++static bool shiba_ufs_admission(struct scsi_device **disks, bool pm_only)
++{
++	int i;
++
++	for (i = 0; i < SHIBA_UFS_DISKS; i++)
++		if (!shiba_ufs_queue_ready(disks[i], i, 0, pm_only) ||
++		    !shiba_ufs_probe_queue(disks[i]->request_queue, pm_only))
+ 			return false;
+-		blk_queue_exit(q);
+-	}
+ 	return true;
+ }
+ 
++/* The device WLUN has a runtime PM queue but no registered disk. */
++static bool shiba_ufs_wlun_ready(struct scsi_device *wlun, int depth, bool pm_only)
++{
++	struct request_queue *q = wlun->request_queue;
++
++	return shiba_ufs_queue_state(wlun, depth, pm_only) &&
++	       q->dev == &wlun->sdev_gendev && !q->disk && !blk_queue_registered(q);
++}
++
++/*
++ * All four disks are already quiesced. Drain only the device WLUN,
++ * nesting the SCSI freeze as for the disks. Only the wait for queue
++ * users is timed. The caller holds both active references throughout.
++ */
++static int shiba_ufs_wlun_quiesce(struct scsi_device *wlun)
++{
++	struct request_queue *q = wlun->request_queue;
++	unsigned long deadline, now;
++	int ret;
++
++	if (!shiba_ufs_wlun_ready(wlun, 0, false))
++		return -EBUSY;
++
++	deadline = jiffies + msecs_to_jiffies(500);
++	blk_freeze_queue_start(q);
++	now = jiffies;
++	if (time_after_eq(now, deadline) ||
++	    !blk_mq_freeze_queue_wait_timeout(q, deadline - now) ||
++	    time_after_eq(jiffies, deadline))
++		ret = -ETIMEDOUT;
++	else if (!shiba_ufs_wlun_ready(wlun, 1, false))
++		ret = -EBUSY;
++	else
++		ret = scsi_device_quiesce(wlun);
++
++	blk_mq_unfreeze_queue_nomemrestore(q);
++	return ret;
++}
++
+ static int shiba_ufs_drain(struct device *dev, const struct shiba_ufs_counts *initial)
+ {
+ 	struct scsi_device *disks[SHIBA_UFS_DISKS] = {};
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 14d5897125cc07d63bbabac20d69ba3638d8c5a6..1ae26e0bb00f6be296e128aa2b0e44460924943c 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -363,6 +363,7 @@ int shiba_ufs_check_freeze(void)
+ 		return -EBUSY;
+ 	}
+ 	pr_info("shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n");
++	pr_info("shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1\n");
+ 	pr_info("shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n");
+ 
+ 	/* Observe background work with all queues open for a writeback interval. */
+@@ -11359,12 +11360,18 @@ static int shiba_ufs_retained(struct ufs_hba *hba, const char *phase,
+ 		return -EBUSY;
+ 
+ 	scoped_guard(spinlock_irqsave, hba->host->host_lock) {
++		bool pending;
++
+ 		if (!hba->is_powered || hba->is_sys_suspended != suspended ||
+ 		    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+ 		    !ufshcd_is_link_active(hba) ||
+ 		    !(asleep ? ufshcd_is_ufs_dev_sleep(hba) : ufshcd_is_ufs_dev_active(hba)) ||
+-		    ufshcd_is_ufs_dev_busy(hba) || hba->outstanding_reqs ||
+-		    ufshcd_eh_in_progress(hba))
++		    ufshcd_is_ufs_dev_busy(hba) || ufshcd_eh_in_progress(hba) ||
++		    !spin_trylock(&hba->outstanding_lock))
++			return -EBUSY;
++		pending = hba->outstanding_reqs;
++		spin_unlock(&hba->outstanding_lock);
++		if (pending)
+ 			return -EBUSY;
+ 	}
+ 
+@@ -11755,8 +11762,8 @@ EXPORT_SYMBOL(ufshcd_system_resume);
+ #ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+ /*
+  * Dispatch only the powered UFS callbacks, with the four data disks in
+- * SDEV_QUIESCE. Hold a reference to the device WLUN but do not freeze its
+- * command queue. No PM core transition or generic vendor hook is allowed.
++ * SDEV_QUIESCE. As on the SCSI bus, quiesce the device WLUN before its
++ * suspend callback and resume it after the driver, even on failure.
+  * The caller owns the transition and scan mutexes throughout.
+  */
+ static int shiba_ufs_retained_trial(struct ufs_hba *hba)
+@@ -11791,6 +11798,15 @@ static int shiba_ufs_retained_trial(struct ufs_hba *hba)
+ 	if (pm_runtime_get_if_active(dev) <= 0)
+ 		goto put_host_pm;
+ 
++	ret = shiba_ufs_wlun_quiesce(wlun);
++	if (ret)
++		goto put_wlun_pm;
++	if (!shiba_ufs_wlun_ready(wlun, 0, true) ||
++	    !shiba_ufs_probe_queue(wlun->request_queue, true)) {
++		ret = -EBUSY;
++		goto resume_wlun;
++	}
++
+ 	WRITE_ONCE(shiba_ufs_callback_owner, current);
+ 	ret = ufshcd_wl_suspend(dev);
+ 	if (!ret) {
+@@ -11804,6 +11820,12 @@ static int shiba_ufs_retained_trial(struct ufs_hba *hba)
+ 			ret = -EBUSY;
+ 	}
+ 	WRITE_ONCE(shiba_ufs_callback_owner, NULL);
++resume_wlun:
++	scsi_device_resume(wlun);
++	if ((!shiba_ufs_wlun_ready(wlun, 0, false) ||
++	     !shiba_ufs_probe_queue(wlun->request_queue, false)) && !ret)
++		ret = -EBUSY;
++put_wlun_pm:
+ 	pm_runtime_put_noidle(dev);
+ put_host_pm:
+ 	pm_runtime_put_noidle(hba->dev);

@@ -41,6 +41,8 @@ and the installed generation live on `nixos-root`.
   more cycles. A [powered UFS test](docs/wlan-driver.md#powered-ufs-callback-results)
   ran the device and host callbacks seven times while the disks were
   quiesced. Wi-Fi rejoined and carried traffic after every thaw.
+  The experimental [device management queue test](docs/wlan-driver.md#device-wlun-results)
+  had **one unresolved kernel panic** after Wi-Fi rejoined.
   The installed kernel still starts the radio once per boot and
   keeps suspend disabled.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed

@@ -423,11 +423,18 @@ ranges were unchanged.
 
 ### Task freezer with the encrypted root mounted
 
+**Experimental, with an unresolved kernel panic.** On the first
+[management queue test](#device-wlun-results) the Pixel crashed after
+Wi-Fi came back. This workflow can interrupt a mounted filesystem.
+Keep a verified recovery image and a current backup before testing.
+The installed Wi-Fi kernel has no freezer control.
+
 This temporary kernel tests one part of the suspend sequence on the
 installed system. It stops Wi-Fi, removes the PCIe devices, freezes
 userspace and freezable kernel work, then drains all four UFS disk
-queues. While the SCSI disks are quiesced, it calls the UFS device
-and host suspend and resume callbacks with the link active.
+queues. While the four disks and the device management queue are
+quiesced, it calls the UFS device and host suspend and resume
+callbacks with the link active.
 It waits six seconds with normal I/O enabled before thawing.
 The phone retrains PCIe and starts a fresh station. The CPUs, USB link
 and storage controller stay powered. The kernel exposes no system
@@ -495,8 +502,8 @@ write policy is active. It verifies the host, link and device state.
 It rejects a busy controller or a pending error, exception or RTC
 worker. Only the single-doorbell transfer path is supported. The
 four ordinary LUNs must match the tested disk geometry and write
-permissions. The drain excludes the pseudo device and all well-known
-LUNs, including the management and RPMB queues.
+permissions. The device management queue drains separately. The
+pseudo device, boot LUN and RPMB queue stay outside both drains.
 
 The observer samples the UFS host after both task freezer stages.
 The test then blocks new block I/O on the four ordinary queues and
@@ -542,7 +549,14 @@ undoes its own failed transition.
 The worker takes a reference to the device management LUN (WLUN)
 under the host lock. It tries to lock the device, checks the binding
 to `ufs_device_wlun` and takes runtime PM references only if both the
-host and WLUN are already active. Its queue remains open. The worker
+host and WLUN are already active. The WLUN has no registered disk.
+Its queue must identify the WLUN as the SCSI and runtime PM device
+and use the host's shared tag set.
+
+While holding both references, the worker freezes this queue with
+a separate 500 ms deadline for the user count to reach zero. It
+nests `scsi_device_quiesce()` inside that freeze, releases the outer
+freeze and checks PM-only admission as for the four disks. It then
 calls these functions directly, outside the system PM core.
 
 1. `ufshcd_wl_suspend()` tries to take `host_sem`, checks the active
@@ -552,9 +566,15 @@ calls these functions directly, outside the system PM core.
 3. `ufshcd_wl_resume()` checks the device again, clears the flag and
    releases the semaphore, including after a failed host check.
 
-Only a successful suspend gets a matching resume. The worker checks
-for busy maintenance work instead of waiting for a frozen worker.
-It releases both runtime PM references without requesting idle.
+Each callback tries to take `outstanding_lock` under the host lock
+before checking the request bitmap. Contention or a pending request
+fails the check. Neither lock spans the queue drain or resume.
+The worker also checks for busy maintenance work.
+
+Only a successful suspend gets a matching resume. Every successful
+WLUN quiesce gets a queue resume, even if a callback fails. The worker
+checks both admission modes again before dropping the PM references
+and returning to the four disks.
 The test bypasses the Exynos reset path. It sends no cache commands
 and leaves the clocks, link and device power state alone. The USB
 build carries the [RAM test](ram-sleep.md#read-only-ufs-setup) callback
@@ -565,21 +585,21 @@ The final sample checks for new SCSI, device management, task management
 and UIC commands. A command that starts and finishes between samples
 still increments a counter. A failure causes the kernel to thaw tasks
 and block further PCIe retraining on this boot. The workstation rejects
-older observer images. It requires one complete set of four callbacks
-before the queue report, all five counts in that report
-to be four, a positive initial SCSI count and zero new commands in
-each cycle.
+older observer images. Each cycle must report all four callbacks,
+five successful checks on the WLUN and the same five checks on all
+four disks, in that order. The initial SCSI count must be positive
+and each command delta must be zero.
 
 To check timing on the Pixel before rebooting, run
 
 ```sh
-dmesg | grep -E 'Freezing remaining freezable tasks completed|shiba-ufs: (retained|queues|totals|frozen)|Restarting tasks: Starting|task freezer cycle='
+dmesg | grep -E 'Freezing remaining freezable tasks completed|shiba-ufs: (retained|wlun|queues|totals|frozen)|Restarting tasks: Starting|task freezer cycle='
 ```
 
 The interval from freezer completion to the queue report includes
 validation, SCSI quiesce, admission checks, UFS callbacks and resume.
-Both success reports follow the disk admission checks. The next two
-UFS lines appear after the wait with all four queues open. They show
+All three success reports follow the disk admission checks. The next two
+UFS lines appear after the wait with all five queues open. They show
 the entry counts and the changes across the entire test, respectively.
 The interval from the queue report to the totals line measures the
 observation after release.
@@ -624,7 +644,17 @@ cd /sys/devices/platform/shiba-ufs-handoff/13200000.ufs
 cat rpm_lvl rpm_target_dev_state rpm_target_link_state
 cat spm_lvl spm_target_dev_state spm_target_link_state
 cat wb_on enable_wb_buf_flush
+wlun=host0/target0:0:0/0:0:0:49488
+readlink -f "$wlun/driver"
+cat "$wlun/state" "$wlun/power/runtime_status" "$wlun/power/control"
+cat "$wlun/iorequest_cnt" "$wlun/iodone_cnt" "$wlun/ioerr_cnt"
 ```
+
+On this Pixel the device WLUN binds to `ufs_device_wlun` and reports
+`running`, `active` and `auto`. Compare its hexadecimal SCSI counters
+before and after a cycle on the same boot. The issued and completed
+counts should agree and the error count should be zero. Queue admission
+probes alone should leave all three unchanged.
 
 For a positive control on the management counter, read
 `attributes/bkops_status` once in that directory **between** two cycles.
@@ -838,6 +868,68 @@ runtime PM operations. They covered busy locks, failed references,
 and errors at each callback, including a failed device resume after
 a host error. The handset exercised the success path only. The
 management queue stayed open and the hardware stayed powered.
+
+#### Device WLUN results
+
+The first USB boot of the WLUN change passed the queue checks and
+rejoined Wi-Fi. SSH then stopped responding. USB-Cereal captured a
+write fault in `__alloc_skb+0xe8` during a local Unix socket send by
+PID 1, followed by a kernel panic. The instruction was clearing the
+shared information at the end of a newly allocated packet buffer.
+The stack identifies the failed write. The cause remains unknown.
+
+On the return to B, ext4 reported journal recovery complete and
+zero filesystem errors. The 128 KiB test file and all four direct
+disk reads matched. The phone unlocked and rejoined Wi-Fi automatically.
+The previous kernel, with the WLUN queue open, passed the same workload
+through the second traffic test and clean radio shutdown on a separate
+USB boot.
+
+We then booted the **identical WLUN image** again. To check the mounted
+root before the radio restart, we added this diagnostic pause in a
+temporary workstation copy of `tools/shiba-station-cycle.py` immediately
+after `freeze(station, number)` and before `radio(start, frames)`.
+
+```python
+    if number == 1:
+        for _ in range(3):
+            time.sleep(15)
+            idle(station, number)
+            watchdog()
+```
+
+With no PCI devices or Wi-Fi interface present, two checks 30.7 seconds
+apart found systemd running, no ext4 errors, a matching test file and
+successful direct reads on all four disks. The WLUN reported 14 SCSI
+requests issued, 14 completed and zero errors at both checks. The
+station then restarted and passed traffic. The pause was a diagnostic
+control. These observations do not establish a fix for the panic.
+
+The same boot completed six more cycles without the pause. All seven
+cycles passed the admission checks on all five queues. The kernel log
+and serial trace agreed on all 35 UFS reports and 75 transition events.
+The interval from freezer completion to the disk queue report ranged
+from 24.73 to 44.80 ms. All four UFS command deltas were zero in each
+hold. Background status reads after thaws 2 and 5 both returned zero
+and raised the management count from 20 to 21 and then 22. The WLUN
+SCSI counts stayed unchanged. Direct disk and file reads matched
+after each thaw.
+
+Radio release to activation took 54.64 seconds with the pause and
+9.46–9.72 seconds without it. All eight starts passed DNS, HTTPS and
+two-way TCP. The Pixel sent 1.70 GB at 408–435 Mbit/s and received
+1.71 GB at 411–445 Mbit/s with zero interface errors or drops.
+
+The normal return to slot B unlocked the disk and rejoined Wi-Fi
+automatically. The Pixel sent at 668 Mbit/s and received at 899 Mbit/s.
+Both slots stayed confirmed. All 36 checked boot ranges, misc, station
+files, direct reads and cached storage policies matched the baseline.
+The installed kernel excludes this experiment and keeps suspend off.
+
+The host model tested the separate WLUN drain deadline, failed
+quiesce, admission and resume, and a busy request bitmap lock at
+each callback. These checks exercise the cleanup paths. They do
+not model packet buffer lifetimes or DMA by the wireless controller.
 
 ### Boot path and local performance
 

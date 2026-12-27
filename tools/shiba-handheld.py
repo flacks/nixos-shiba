@@ -368,6 +368,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     retained = b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n"
     if raw.count(b"shiba-ufs: retained") != int(wlan_freezer) or (wlan_freezer and retained not in raw):
         raise ValueError("Unexpected UFS retained callbacks")
+    wlun = b"shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1\n"
+    if raw.count(b"shiba-ufs: wlun") != int(wlan_freezer) or (wlan_freezer and wlun not in raw):
+        raise ValueError("Unexpected UFS WLUN quiesce")
     if "pm_suspend" in symbols or "suspend_devices_and_enter" in symbols:
         raise ValueError("Unexpected device suspend")
     if ("shiba_ufs_ready_test" in symbols) != ufs_ready or (b"shiba-ufs-ready: begin=" in raw) != ufs_ready:

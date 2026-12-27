@@ -900,18 +900,19 @@ link and device active with system sleep disabled. The [read-only RAM
 test](#read-only-ufs-setup) covers SCSI quiesce and resume during
 actual suspend without a mounted root.
 
-The installed-root test calls the UFS callbacks directly. The SCSI
-bus normally also quiesces the device management LUN before its
-driver's suspend callback and resumes the queue after the driver's
-resume callback. Test that order next with the hardware still powered.
-Check both ordinary and PM request admission on that queue, preserving
-the root write policy and excluding RPMB. The host model checks partial
-failures. The handset has only exercised successful callbacks so far.
+The [device WLUN test](wlan-driver.md#device-wlun-results) added SCSI
+quiesce and resume around the management device callbacks. It also
+takes `outstanding_lock` under the host lock in the callbacks and
+checks ordinary and PM request admission. The host model covers failed
+transitions. The handset exercised successful callbacks only.
 
-Before attempting any power change, account for the request bitmap's
-locking. The outer samples take `outstanding_lock` under the host lock
-and compare submission counters. The callback itself reads the bitmap
-under the host lock alone. That check cannot exclude a concurrent writer.
+Investigate the post-reassociation panic before attempting a power
+change on a mounted root. The first WLUN boot faulted while allocating
+a packet buffer for a local socket send. The previous kernel passed a
+control cycle. A second boot of the same WLUN image passed the checks
+with Wi-Fi held off after thaw and again after reassociation. Neither
+result identifies the cause. Compare radio restarts with and without
+the freezer and check packet allocation and release across teardown.
 
 The test phone's system target is UFS level 5, device power-down and
 link off. Changing the target to level zero would still reach the

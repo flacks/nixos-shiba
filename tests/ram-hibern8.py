@@ -75,6 +75,8 @@ typedef uint8_t u8;
 #define DEVICE_SLEEP IS_ENABLED(CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define scoped_guard(...) if (true)
+#define spin_trylock(lock) (*(lock) ? false : (*(lock) = true))
+#define spin_unlock(lock) up(lock)
 #define shiba_ram_s2idle_active() true
 #define shiba_ufs_data_guard_active() true
 #define shiba_ufs_controller_matches(dev) true
@@ -123,7 +125,7 @@ struct ufs_hba {
     struct scsi_device *ufs_device_wlun;
     struct { bool b_rpm_dev_flush_capable; } dev_info;
     enum ufs_dev_pwr_mode curr_dev_pwr_mode;
-    bool host_sem, auto_bkops_enabled;
+    bool host_sem, auto_bkops_enabled, outstanding_lock;
     bool asleep, automatic, gating, scaling;
     int ufshcd_state, outstanding_reqs, mask;
 };
@@ -300,6 +302,11 @@ int main(void)
     REFUSE(h.curr_dev_pwr_mode = UFS_POWERDOWN_PWR_MODE);
     REFUSE(h.asleep = true);
     REFUSE(h.outstanding_reqs = 1);
+    assert(!h.outstanding_lock);
+#ifdef CHECK_BITMAP_LOCK
+    REFUSE(h.outstanding_lock = true);
+    assert(h.outstanding_lock);
+#endif
     REFUSE(h.pm_op_in_progress = true);
     REFUSE(h.automatic = true);
     REFUSE(h.scaling = true);
@@ -377,6 +384,9 @@ int main(void)
 
 def check(device_sleep):
     config = "#define CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP 1" if device_sleep else ""
+    # Earlier standalone RAM test kernels predate the bitmap lock check.
+    if "spin_trylock(&hba->outstanding_lock)" in callbacks[0]:
+        config += "\n#define CHECK_BITMAP_LOCK 1"
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "test"
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",

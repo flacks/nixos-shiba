@@ -39,6 +39,7 @@ struct gendisk {
 struct request_queue {
 	int mq_freeze_depth, *tag_set, block_size, physical_size, rpm;
 	struct scsi_device *queuedata;
+	struct device *dev;
 	struct gendisk *disk;
 	bool mq, registered, dying, quiesced, drained;
 	int pm_only, probes;
@@ -102,7 +103,7 @@ static int pin_error;
 static bool fail_sem, owner_busy, wl_removed;
 static int sem_attempts;
 static char calls[5];
-static unsigned int fail_calls;
+static unsigned int fail_calls, fail_trylocks, callback_locks;
 static bool scanning;
 static struct device *locked;
 static int platform_bus_type, host_lock;
@@ -114,6 +115,7 @@ static int lock_depth, holds, samples, snapshots;
 static char report[512];
 #define DRAINED \
 	"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n" \
+	"shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1\n" \
 	"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
 
 static struct device_node *of_find_node_by_path(const char *path)
@@ -214,7 +216,7 @@ static int *state_lock;
 static void mutex_unlock(int *lock)
 {
 	if (state_lock) {
-		drop(lock, state_lock, 1);
+		drop(lock, state_lock, state_lock == &wlun.state_mutex ? 2 : 1);
 		state_lock = NULL;
 	} else if (lock == &host.scan_mutex) {
 		assert(scanning && !lock_depth);
@@ -245,8 +247,34 @@ static unsigned long irqsave(int *lock)
 
 #define spin_lock_irqsave(l, f) ((f) = irqsave(l))
 #define spin_unlock_irqrestore(l, f) do { drop(l, irq_lock, f); irq_lock = NULL; } while (0)
-#define spin_trylock(l) take(l, &controller.outstanding_lock, 4, fault == OUTSTANDING_BUSY)
-#define spin_unlock(l) do { drop(l, &controller.outstanding_lock, 4); snapshots++; } while (0)
+static bool spin_trylock(int *lock)
+{
+	bool busy = fault == OUTSTANDING_BUSY;
+
+	assert(irq_lock == &host_lock);
+	if (locked == wdev) {
+		if (controller.host_sem) {
+			unsigned int bit = 1U << strlen(calls);
+
+			assert(!(callback_locks & bit));
+			callback_locks |= bit;
+			busy |= !!(fail_trylocks & bit);
+		}
+		return take(lock, &controller.outstanding_lock, 3, busy);
+	}
+	return take(lock, &controller.outstanding_lock, 4, busy);
+}
+
+static void spin_unlock(int *lock)
+{
+	assert(irq_lock == &host_lock);
+	if (locked == wdev) {
+		drop(lock, &controller.outstanding_lock, 3);
+		return;
+	}
+	drop(lock, &controller.outstanding_lock, 4);
+	snapshots++;
+}
 
 #define dev_get_drvdata(d) (assert(lock_depth == 1 && (locked == (d) || \
 	((d) == &device && locked == wdev && host_pinned && wl_pinned))), (d)->drvdata)
@@ -265,8 +293,8 @@ static bool pm_runtime_active(struct device *dev)
 		assert(lock_depth == 1 && locked == dev);
 		return dev == &device ? fault != RUNTIME_OFF : !dev->inactive;
 	}
-	assert(dev == &wlun.sdev_gendev && lock_depth == 3);
-	return fault != WLUN_OFF;
+	assert((lock_depth == 3 && irq_lock == &host_lock) || (locked == wdev && lock_depth == 1));
+	return fault != WLUN_OFF && (lock_depth == 3 || !dev->inactive);
 }
 
 static void inject(enum fault f)
@@ -373,12 +401,28 @@ enum scsi_fault {
 	PM_DENIED, RESUME_FAILED, NORMAL_STILL_DENIED, PM_STILL_DENIED,
 };
 static enum scsi_fault scsi_fault;
+/* No block disk or registration on the device WLUN. Its independent
+ * deadline begins after the disk drain, within the same no-I/O scope.
+ */
+static struct request_queue wl_queue;
+static struct {
+	bool started, waited, released, quiesced, resumed;
+	enum scsi_fault scsi;
+	enum { WL_OK, WL_STALL, WL_TIMEOUT, WL_EXPIRED, WL_DYING, WL_QUIESCED } fault;
+} wl;
 static int quiesced, resumed, fault_lun;
 static struct request_queue *entered;
 static bool pm_activity, pm_busy, pm_recovery;
 static unsigned long jiffies, expected_deadline;
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #define msecs_to_jiffies(ms) (((ms) + 3UL) / 4)
+
+static void check_wl_pins(void)
+{
+	check_pm_window();
+	assert(locked == wdev && lock_depth == 1 && wlun.refs == 1);
+	assert(host_pinned && wl_pinned && !controller.host_sem);
+}
 
 static unsigned int memalloc_noio_save(void)
 {
@@ -402,6 +446,15 @@ static void memalloc_noio_restore(unsigned int flags)
 
 static void blk_freeze_queue_start(struct request_queue *q)
 {
+	if (q == &wl_queue) {
+		check_wl_pins();
+		assert(!wl.started && !q->mq_freeze_depth && !q->pm_only);
+		wl.started = true;
+		expected_deadline = jiffies + msecs_to_jiffies(500);
+		jiffies += wl.fault == WL_STALL ? msecs_to_jiffies(500) : 1;
+		q->mq_freeze_depth++;
+		return;
+	}
 	assert(noio && !lock_depth && scanning && !q->mq_freeze_depth && !releases && starts < LUNS);
 	assert(q == &queues[starts] && disks[starts].refs == 1);
 	jiffies += starts == stall_start ? msecs_to_jiffies(500) : 1;
@@ -412,10 +465,23 @@ static void blk_freeze_queue_start(struct request_queue *q)
 static int blk_mq_freeze_queue_wait_timeout(struct request_queue *q,
 					    unsigned long timeout)
 {
-	assert(noio && !lock_depth && scanning && !releases && waits < starts && stack[waits] == q);
-	assert(starts == LUNS && disks[waits].refs == 1);
 	assert(timeout && q->mq_freeze_depth == 1);
 	assert(timeout <= msecs_to_jiffies(500) && jiffies + timeout == expected_deadline);
+	if (q == &wl_queue) {
+		check_wl_pins();
+		assert(wl.started && !wl.waited && !wl.released);
+		wl.waited = true;
+		if (wl.fault == WL_TIMEOUT || wl.fault == WL_EXPIRED) {
+			jiffies = expected_deadline;
+			return wl.fault == WL_EXPIRED;
+		}
+		q->drained = true;
+		q->dying = wl.fault == WL_DYING;
+		jiffies += 2;
+		return timeout - 2;
+	}
+	assert(noio && !lock_depth && scanning && !releases && waits < starts && stack[waits] == q);
+	assert(starts == LUNS && disks[waits].refs == 1);
 	if (waits == expire_wait) {
 		waits++;
 		jiffies = expected_deadline;
@@ -442,6 +508,20 @@ static int blk_mq_freeze_queue_wait_timeout(struct request_queue *q,
 
 static void blk_mq_unfreeze_queue_nomemrestore(struct request_queue *q)
 {
+	if (q == &wl_queue) {
+		check_wl_pins();
+		assert(wl.started && !wl.released && q->mq_freeze_depth == 1);
+		assert(wl.quiesced == !!wlun.quiesced_by && q->pm_only == wl.quiesced);
+		wl.released = true;
+		q->mq_freeze_depth--;
+		q->drained = false;
+		q->quiesced = wl.fault == WL_QUIESCED;
+		if (wl.scsi == EXTRA_PM)
+			q->pm_only++;
+		if (wl.scsi == WRONG_STATE)
+			wlun.sdev_state = SDEV_RUNNING;
+		return;
+	}
 	assert(noio && !lock_depth && scanning && releases < starts && q == stack[starts - releases - 1]);
 	assert(q->mq_freeze_depth == 1 && q->queuedata->refs == 1);
 	q->mq_freeze_depth--;
@@ -468,8 +548,20 @@ static void blk_mq_unfreeze_queue_nomemrestore(struct request_queue *q)
  */
 static bool synced;
 
+static struct request_queue *quiesce_queue(void)
+{
+	return quiesced == LUNS ? &wl_queue : &queues[quiesced];
+}
+
 static void blk_set_pm_only(struct request_queue *q)
 {
+	if (q == &wl_queue) {
+		check_wl_pins();
+		assert(wl.waited && !wl.released && !q->pm_only && !q->dying);
+		assert(q->drained && q->mq_freeze_depth == 1);
+		q->pm_only++;
+		return;
+	}
 	assert(noio && scanning && !lock_depth && !releases && snapshots == 2);
 	assert(quiesced < LUNS && q == &queues[quiesced] && !q->pm_only);
 	for (int i = 0; i < LUNS; i++)
@@ -479,7 +571,7 @@ static void blk_set_pm_only(struct request_queue *q)
 
 static unsigned int blk_mq_freeze_queue(struct request_queue *q)
 {
-	assert(q == &queues[quiesced] && q->pm_only == 1 && !synced);
+	assert(q == quiesce_queue() && q->pm_only == 1 && !synced);
 	assert(q->drained && q->mq_freeze_depth == 1);
 	q->mq_freeze_depth++;
 	return 0x41;
@@ -487,13 +579,13 @@ static unsigned int blk_mq_freeze_queue(struct request_queue *q)
 
 static void synchronize_rcu(void)
 {
-	assert(queues[quiesced].mq_freeze_depth == 2 && !lock_depth);
+	assert(quiesce_queue()->mq_freeze_depth == 2 && lock_depth == (quiesced == LUNS));
 	synced = true;
 }
 
 static void blk_mq_unfreeze_queue(struct request_queue *q, unsigned int flags)
 {
-	assert(flags == 0x41 && noio && synced && q == &queues[quiesced]);
+	assert(flags == 0x41 && noio && synced && q == quiesce_queue());
 	assert(q->mq_freeze_depth == 2);
 	q->mq_freeze_depth--;
 	synced = false;
@@ -505,6 +597,14 @@ static void blk_mq_unfreeze_queue(struct request_queue *q, unsigned int flags)
 static void mutex_lock(int *lock)
 {
 	assert(!state_lock && scanning && noio);
+	if (lock == &wlun.state_mutex) {
+		check_wl_pins();
+		assert(wl.waited && !wl.resumed && wl.quiesced == wl.released);
+		state_lock = lock;
+		take(lock, state_lock, 2, false);
+		return;
+	}
+	assert(!wlun.refs && !host_pinned && !wl_pinned);
 	if (!releases) {
 		assert(quiesced < LUNS);
 		state_lock = &disks[quiesced].state_mutex;
@@ -519,16 +619,23 @@ static int scsi_device_set_state(struct scsi_device *s, enum scsi_device_state s
 {
 	assert(state_lock == &s->state_mutex && noio && scanning && s->refs == 1);
 	if (state == SDEV_QUIESCE) {
-		assert(quiesced < LUNS && s == &disks[quiesced]);
 		assert(s->sdev_state == SDEV_RUNNING && !s->quiesced_by);
-		assert(s->request_queue->mq_freeze_depth == 1);
-		if (scsi_fault == QUIESCE_FAILED && fault_lun == quiesced)
-			return -EBUSY;
-		quiesced++;
+		assert(s->request_queue == quiesce_queue() && s->request_queue->mq_freeze_depth == 1);
+		if (s == &wlun) {
+			if (wl.scsi == QUIESCE_FAILED)
+				return -EBUSY;
+			wl.quiesced = true;
+		} else {
+			assert(quiesced < LUNS && s == &disks[quiesced]);
+			if (scsi_fault == QUIESCE_FAILED && fault_lun == quiesced)
+				return -EBUSY;
+			quiesced++;
+		}
 	} else {
 		assert(state == SDEV_RUNNING && s->sdev_state == SDEV_QUIESCE);
 		assert(s->quiesced_by == current && !entered && releases == LUNS);
-		if (scsi_fault == RESUME_FAILED && s == &disks[fault_lun])
+		if ((s == &wlun && wl.scsi == RESUME_FAILED) ||
+		    (scsi_fault == RESUME_FAILED && s == &disks[fault_lun]))
 			return -EBUSY;
 	}
 	s->sdev_state = state;
@@ -541,7 +648,14 @@ static void blk_clear_pm_only(struct request_queue *q)
 
 	assert(state_lock == &s->state_mutex && noio && scanning && q->pm_only > 0);
 	assert(!s->quiesced_by && !entered);
-	if (!releases) {
+	if (q == &wl_queue) {
+		if (wl.released) {
+			assert(wl.quiesced && !wl.resumed && !q->mq_freeze_depth);
+			wl.resumed = true;
+		} else {
+			assert(wl.scsi == QUIESCE_FAILED && q->mq_freeze_depth == 1);
+		}
+	} else if (!releases) {
 		/* Only SCSI itself may undo a failed state transition. */
 		assert(scsi_fault == QUIESCE_FAILED && q == &queues[fault_lun]);
 		assert(q->mq_freeze_depth == 1);
@@ -560,19 +674,29 @@ static void blk_clear_pm_only(struct request_queue *q)
 static int blk_queue_enter(struct request_queue *q, blk_mq_req_flags_t flags)
 {
 	bool pm = flags & BLK_MQ_REQ_PM;
-	int bit = 1 << ((resumed ? 2 : 0) + pm);
+	bool open = q == &wl_queue ? wl.resumed : !!resumed;
+	int bit = 1 << ((open ? 2 : 0) + pm);
 	enum scsi_fault f = fault_lun >= 0 && q == &queues[fault_lun] ? scsi_fault : NONE;
 
 	assert(flags == BLK_MQ_REQ_NOWAIT || flags == (BLK_MQ_REQ_NOWAIT | BLK_MQ_REQ_PM));
-	assert(noio && scanning && !lock_depth && !entered && !q->mq_freeze_depth);
+	if (q == &wl_queue) {
+		check_wl_pins();
+		assert(wl.released && wl.quiesced && !q->quiesced);
+		assert(wlun.sdev_state == (open ? SDEV_RUNNING : SDEV_QUIESCE));
+		assert(wlun.quiesced_by == (open ? NULL : current));
+		f = wl.scsi;
+	} else {
+		assert(!lock_depth);
+	}
+	assert(noio && scanning && !entered && !q->mq_freeze_depth);
 	assert(quiesced == LUNS && releases == LUNS && (!resumed || resumed == LUNS));
-	assert(q->pm_only == !resumed);
+	assert(q->pm_only == !open);
 	assert(!(q->probes & bit));
 	q->probes |= bit;
-	if (!resumed && !pm && f == NORMAL_ERROR)
+	if (!open && !pm && f == NORMAL_ERROR)
 		return -ENODEV;
-	if ((!resumed && pm && f == PM_DENIED) ||
-	    (resumed && f == (pm ? PM_STILL_DENIED : NORMAL_STILL_DENIED)) ||
+	if ((!open && pm && f == PM_DENIED) ||
+	    (open && f == (pm ? PM_STILL_DENIED : NORMAL_STILL_DENIED)) ||
 	    (!pm && q->pm_only && f != NORMAL_ACCEPTED))
 		return -EAGAIN;
 	entered = q;
@@ -618,6 +742,9 @@ static void pm_runtime_put_noidle(struct device *dev)
 	assert(locked == wdev && wlun.refs == 1 && lock_depth == 1);
 	assert(!shiba_ufs_callback_owner && !controller.host_sem && !controller.is_sys_suspended);
 	assert(host_pinned && dev == (wl_pinned ? wdev : &device));
+	assert(wl.started == wl.released && wl.quiesced == wl.resumed && !entered);
+	if (wl.resumed && wl.scsi == NONE && wl.fault == WL_OK)
+		assert(wl_queue.probes == 0xf);
 	if (dev == wdev)
 		wl_pinned = false;
 	else
@@ -672,6 +799,9 @@ static int begin_callback(void)
 	check_pm_window();
 	assert(locked == wdev && wlun.refs == 1 && lock_depth == 1);
 	assert(host_pinned && wl_pinned && shiba_ufs_callback_owner == current);
+	assert(wl.released && wl.quiesced && !wl.resumed);
+	assert(wlun.sdev_state == SDEV_QUIESCE && wlun.quiesced_by == current);
+	assert(wl_queue.pm_only == 1 && wl_queue.probes == 3 && !wl_queue.mq_freeze_depth);
 	assert(controller.host_sem == !!*calls && controller.is_sys_suspended == !!*calls);
 	assert(strlen(calls) < 4 && controller.is_irq_enabled);
 	controller.is_irq_enabled = !(fail_calls & (1U << strlen(calls)));
@@ -680,8 +810,11 @@ static int begin_callback(void)
 
 static void end_callback(struct ufs_hba *hba, int ret, int index, char phase)
 {
+	unsigned int bit = 1U << index;
+
 	assert(hba == &controller && index == (int)strlen(calls));
-	assert(ret == (hba->is_irq_enabled ? 0 : -EBUSY));
+	assert(!!(callback_locks & bit) == hba->is_irq_enabled);
+	assert(ret == ((fail_calls | fail_trylocks) & bit ? -EBUSY : 0));
 	assert(hba->host_sem == !(phase == 'A' && ret));
 	assert(hba->is_sys_suspended == hba->host_sem);
 	assert(!irq_lock && lock_depth == 1 && locked == wdev);
@@ -700,6 +833,12 @@ static void check_released(void)
 	assert(starts == releases && !noio && !scanning && !host.refs && !locked && !irq_lock);
 	assert(quiesced == resumed && !entered && !synced && !state_lock);
 	assert(!wlun.refs && !host_pinned && !wl_pinned && !controller.host_sem);
+	assert(wl.started == wl.released && wl.quiesced == wl.resumed);
+	if (wl.started) {
+		assert(!wlun.quiesced_by && !wl_queue.mq_freeze_depth && !wl_queue.drained);
+		assert(wl_queue.pm_only == (wl.scsi == EXTRA_PM));
+		assert(wlun.sdev_state == (wl.scsi == RESUME_FAILED ? SDEV_QUIESCE : SDEV_RUNNING));
+	}
 	assert(shiba_ufs_callback_owner == (owner_busy ? &other : NULL));
 	assert(controller.is_sys_suspended == (fault == SUSPENDED));
 	for (int i = 0; i < LUNS; i++) {
@@ -719,6 +858,7 @@ static void msleep(unsigned int ms)
 	assert(starts == LUNS && waits == LUNS && snapshots == 3 && samples == 4);
 	assert(quiesced == LUNS);
 	assert(sem_attempts == 1 && !strcmp(calls, "ABCD"));
+	assert(callback_locks == 0xf && wl.resumed && wl_queue.probes == 0xf);
 	for (int i = 0; i < LUNS; i++)
 		assert(queues[i].probes == 0xf);
 	check_released();
@@ -760,6 +900,8 @@ static void setup(enum fault entry, enum fault exit, struct shiba_ufs_counts cha
 	controller = (struct ufs_hba){ .shiba_rpmb.closed = true, .is_irq_enabled = true };
 	fail_pin = NULL;
 	pin_error = sem_attempts = fail_calls = 0;
+	fail_trylocks = callback_locks = 0;
+	memset(&wl, 0, sizeof(wl));
 	fail_sem = owner_busy = wl_removed = false;
 	shiba_ufs_callback_owner = NULL;
 	memset(calls, 0, sizeof(calls));
@@ -769,13 +911,18 @@ static void setup(enum fault entry, enum fault exit, struct shiba_ufs_counts cha
 	};
 	wlun = (struct scsi_device){
 		.host = &host, .lun = 0xc150, .is_visible = true, .type = TYPE_WLUN,
-		.sdev_state = SDEV_RUNNING, .sdev_gendev.driver = &wl_driver,
+		.sdev_state = SDEV_RUNNING, .sdev_gendev.driver = &wl_driver, .request_queue = &wl_queue,
+	};
+	wl_queue = (struct request_queue){
+		.queuedata = &wlun, .tag_set = &host.tag_set, .dev = wdev,
+		.mq = true, .rpm = RPM_ACTIVE,
 	};
 	rpmb.lun = 0xc144;
 	pseudo.pseudo = true;
 	for (int i = 0; i < LUNS; i++) {
 		queues[i] = (struct request_queue){
 			.queuedata = &disks[i], .tag_set = &host.tag_set, .disk = &media[i],
+			.dev = &disks[i].sdev_gendev,
 			.mq = true, .registered = true, .rpm = RPM_ACTIVE,
 			.block_size = 4096, .physical_size = 4096,
 		};
@@ -821,6 +968,61 @@ static void refused(int expected_starts, int expected_waits)
 	assert(execute() == -EBUSY && !holds);
 	assert(starts == expected_starts && waits == expected_waits);
 	assert(!strcmp(report, "shiba-ufs: queue drain or release not verified\n"));
+}
+
+static void check_wlun(void)
+{
+	const struct shiba_ufs_counts idle = { 0 };
+
+#define REJECT(change) do { \
+	setup(OK, OK, idle); \
+	change; \
+	refused(LUNS, LUNS); \
+	assert(!wl.started && !*calls && !sem_attempts && snapshots == 3); \
+} while (0)
+	REJECT(wlun.request_queue = NULL);
+	REJECT(wlun.requeue_work = true);
+	REJECT(wdev->inactive = true);
+	REJECT(wl_queue.queuedata = &rpmb);
+	REJECT(wl_queue.tag_set = NULL);
+	REJECT(wl_queue.dev = &device);
+	REJECT(wl_queue.disk = &media[0]);
+	REJECT(wl_queue.mq = false);
+	REJECT(wl_queue.registered = true);
+	REJECT(wl_queue.dying = true);
+	REJECT(wl_queue.quiesced = true);
+	REJECT(wl_queue.rpm = 0);
+	REJECT(wl_queue.pm_only = 1);
+	assert(wl_queue.pm_only == 1);
+	REJECT(wl_queue.mq_freeze_depth = 1);
+	assert(wl_queue.mq_freeze_depth == 1);
+#undef REJECT
+
+	for (int f = WL_STALL; f <= WL_QUIESCED; f++) {
+		setup(OK, OK, idle);
+		wl.fault = f;
+		refused(LUNS, LUNS);
+		assert(!*calls && !sem_attempts && wl.released && wl.waited == (f != WL_STALL));
+		assert(wl.resumed == (f == WL_QUIESCED) && !wl_queue.probes);
+	}
+
+	/* Low two bits are normal/PM attempts before callbacks. High two
+	 * bits are after SCSI resume, including rollback after failed probes.
+	 */
+	static const int probes[] = {
+		[QUIESCE_FAILED] = 0, [EXTRA_PM] = 0, [WRONG_STATE] = 0xc,
+		[NORMAL_ACCEPTED] = 0xd, [NORMAL_ERROR] = 0xd, [PM_DENIED] = 0xf,
+		[RESUME_FAILED] = 3, [NORMAL_STILL_DENIED] = 7, [PM_STILL_DENIED] = 0xf,
+	};
+	for (enum scsi_fault f = QUIESCE_FAILED; f <= PM_STILL_DENIED; f++) {
+		setup(OK, OK, idle);
+		wl.scsi = f;
+		refused(LUNS, LUNS);
+		assert(wl.released && wl.resumed == (f != QUIESCE_FAILED));
+		assert(wl_queue.probes == probes[f]);
+		assert(!strcmp(calls, f >= RESUME_FAILED ? "ABCD" : ""));
+	}
+	puts("UFS WLUN: unregistered queue, independent deadline, SCSI rollback and admission passed");
 }
 
 static void check_retained(void)
@@ -869,6 +1071,11 @@ static void check_retained(void)
 		fail_calls = cases[i].mask;
 		refused(LUNS, LUNS);
 		assert(sem_attempts == 1 && !strcmp(calls, cases[i].expected));
+
+		setup(OK, OK, idle);
+		fail_trylocks = cases[i].mask;
+		refused(LUNS, LUNS);
+		assert(sem_attempts == 1 && !strcmp(calls, cases[i].expected));
 	}
 
 	/* Recheck the callback predicate in isolation. These conditions can
@@ -903,7 +1110,7 @@ static void check_retained(void)
 #undef BUSY
 	static const enum fault faults[] = {
 		NO_ROOT, NO_GUARD, WRONG_CONTROLLER, NO_WLUN, POWER_OFF, SUSPENDED,
-		NON_OPERATIONAL, LINK_OFF, UFS_OFF, SCSI_BUSY, RECOVERY,
+		NON_OPERATIONAL, LINK_OFF, UFS_OFF, SCSI_BUSY, RECOVERY, OUTSTANDING_BUSY,
 	};
 	for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
 		inject(faults[i]);
@@ -1071,6 +1278,7 @@ int main(void)
 	check_deltas(0);
 	check_deltas(32);
 	check_queues();
+	check_wlun();
 	check_retained();
 	printf("UFS freezer: lookup, %d faults at each endpoint, 16 delta combinations at two widths passed\n",
 	       ZERO_SCSI - DEVICE_BUSY + 1);
