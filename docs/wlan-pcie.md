@@ -3042,7 +3042,7 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 60 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 61 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
 [PCI extended](#private-pci-extended-capability-lookups),
@@ -3052,9 +3052,10 @@ the [retention profile](#one-retained-bit-under-perst). Use
 [endpoint scan](#scanning-the-bcm4398-snapshot),
 [live scan](#scanning-with-live-configuration-reads),
 [resource claim](#claiming-the-wi-fi-memory-ranges),
-[BAR match](#matching-the-reservations-to-the-chip) and
-[bridge window](#checking-the-bridge-window-under-linux-ownership) tests.
-These take `--wlan-pci-test` with the same kernel. All 88 controls
+[BAR match](#matching-the-reservations-to-the-chip),
+[bridge window](#checking-the-bridge-window-under-linux-ownership) and
+[owned memory decoding](#cycling-memory-decoding-under-linux-ownership) tests.
+These take `--wlan-pci-test` with the same kernel. All 89 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7521,6 +7522,67 @@ swap. All eight isolation checks passed. Both PMU reads on the
 regular return kernel were `000000c0`. The slot flags and 36 boot
 ranges were unchanged, and USB passed a 1 MiB transfer on both boots.
 
+### Cycling memory decoding under Linux ownership
+
+Use the [release preflight](#one-endpoint-reset-release) on a fresh
+`--wlan-pci-test` USB boot with ASPM disabled. Check that the entire
+host range is free. This extends the [owned bridge window](#checking-the-bridge-window-under-linux-ownership)
+with the [command cycle](#memory-decoding). The endpoint and bridge
+can forward memory transactions during the test. Leave other PCI
+tools and drivers idle.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-owned-decode'
+ssh "$pixel" sh -s -- --expect owned-decode < tools/shiba-wlan-pcie.sh
+ssh "$pixel" 'ls -A /sys/class/pci_bus /sys/bus/pci/devices'
+```
+
+1. Claim all three BARs, check the bridge reservation and program the
+   matching addresses and outbound translation. Keep the endpoint
+   unbound and BAR mappings disabled.
+2. Use a 16-bit command write to enable only memory decoding on the
+   BCM4398. Check that the bridge command is still clear. Open the
+   bridge, then close the bridge before closing the endpoint.
+3. Check the endpoint identity, six BAR words and command/status after
+   each write. These 32 additional reads bring the direct configuration
+   path to 120 reads. The four command writes are separate from the
+   16 address and translation writes. All configuration writes issued
+   by the generic PCI core still stay in RAM.
+4. After both commands are clear, roll back the windows and BARs and
+   release the reservations. Confirm reset, isolation and removal.
+   If either close cannot be verified after the retry, the driver
+   keeps the exclusive host range reserved until reboot. Never repeat
+   the trigger. Return to the regular kernel and check the range and
+   PMU state again.
+
+The [host model](../tests/wlan-reference/claim-model.c) tests 135
+endpoint read faults and 135 bridge command read faults. It drops
+each of the 20 writes independently. It also checks both stuck
+decoder cases and rejects any access through a BAR.
+
+### Pixel 8 owned memory decoding result
+
+The BCM4398 negotiated Gen1 ×1. With all three BARs reserved,
+the endpoint command changed from 0 to 2, followed by the bridge
+command. Both returned to zero in reverse order. The test only set bit 1
+(memory space). No BAR was mapped, and bus mastering stayed off.
+
+```text
+PCI owned layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=cycle reads=120 restored=1
+PCI owned decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1
+```
+
+The first 44 driver records and all 22 PCI messages apart from
+timestamps matched the [previous run](#pixel-8-owned-bridge-window-result).
+The last four records identify the decode cycle separately. UART
+matched all 48 records. The parser rejected 74 earlier reports
+and every single omission, duplication and adjacent swap.
+
+PERST was high in 15 of 182 samples. Both PCI devices disappeared,
+the range was free again and all eight isolation checks passed.
+The regular kernel read PMU `3ec8` as `000000c0` twice. The USB
+transfer passed on each boot and all 36 boot ranges matched.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -8529,10 +8591,12 @@ steps to a future host driver.
    The [BAR match test](#pixel-8-bar-match-result) verified the
    corresponding addresses on the chip and restored them before
    release. The [owned bridge window](#pixel-8-owned-bridge-window-result)
-   also matched outbound region 1 with both decoders off. Next, repeat
-   the [memory decoding test](#memory-decoding) while Linux holds
-   these resources. Keep driver mappings and bus mastering off and
-   PCI core writes in RAM.
+   also matched outbound region 1 with both decoders off. Linux then
+   [cycled both memory decoders](#pixel-8-owned-memory-decoding-result)
+   while holding those resources. Next, check the [BAR0 selector](#reading-the-bar0-selector)
+   and repeat the [ChipCommon ID read](#one-chipcommon-id-read)
+   inside the reservations. Limit any mapping to the test itself.
+   Keep public mappings and bus mastering off and PCI core writes in RAM.
    Account for the [remaining scan effects](#boundary-before-enumeration)
    before forwarding any configuration writes to hardware.
    Keep the existing BAR sizes.

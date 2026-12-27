@@ -190,7 +190,8 @@ addresses](docs/wlan-pcie.md#pixel-8-bar-match-result) while Linux
 owned them. The driver restored the BARs before releasing the ranges.
 The [bridge and outbound region](docs/wlan-pcie.md#pixel-8-owned-bridge-window-result)
 also matched the 6 MiB reservation. Both memory decoders stayed off.
-The next test can enable decoding while Linux owns the ranges.
+A subsequent USB boot [enabled and cleared both memory decoders](docs/wlan-pcie.md#pixel-8-owned-memory-decoding-result)
+under the same reservations. It left bus mastering off and the BARs unmapped.
 Interrupt delivery, DMA and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398

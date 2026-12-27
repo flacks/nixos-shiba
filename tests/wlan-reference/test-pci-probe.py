@@ -198,18 +198,20 @@ claim_core = [
     between(setup_res, "int pci_release_resource(", "EXPORT_SYMBOL(pci_release_resource);"),
 ]
 
-# Exercise the BAR, bridge and ATU guard/rollback paths inside the claims.
+# Exercise the BAR, bridge, ATU and command guard/rollback paths inside the claims.
 assignment = [
+    between(shiba, "#define SHIBA_ATU_LAST_CTRL", "\n"),
     between(shiba, "#define SHIBA_APP_LTSSM_ENABLE", "\n"),
     between(shiba, "#define SHIBA_CFG_BASE\t", "static int shiba_cfg_guard("),
     between(shiba, "#define SHIBA_BAR0_BASE", "\n"),
     between(shiba, "static const u32 shiba_known_caps[]", "\n"),
     between(shiba, "static bool shiba_cfg_known(", "\n}") + "\n}",
     between(shiba, "static const u32 shiba_bar_targets[]", "/* Resolve a possibly dropped bridge write"),
-    between(shiba, "static int shiba_windows_sample(", "static void shiba_windows_report("),
+    between(shiba, "static bool shiba_bridge_matches(", "static void shiba_windows_report("),
     between(shiba, "static int shiba_atu_guard(", "static int shiba_atu_stage("),
     between(shiba, "static int shiba_bridge_mem_pair(", "static int shiba_bridge_mem("),
-    between(shiba, "static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_trace *t)\n{",
+    between(shiba, "static int shiba_decode_close_bridge(", "/* Check the page and both commands"),
+    between(shiba[shiba.index("static int shiba_bar0_read("):], "static int shiba_decode_cycle(",
             "/* BCM4398 uses"),
 ]
 
@@ -237,7 +239,8 @@ with tempfile.TemporaryDirectory() as td:
         (kernel / "drivers/soc/samsung/shiba-wlan-root-scan.h").read_text())
     (out / "scan-capture.h").write_text(
         between(shiba, "#define SHIBA_CFG_BUSES", "\n") + "\n" +
-        between(shiba, "static int shiba_ep_read_word(", "static bool shiba_live_route("))
+        between(shiba, "static int shiba_ep_read_word(", "static bool shiba_live_route(") +
+        between(shiba, "static bool shiba_decode_pending(", "\n}") + "\n}")
     live = [between(shiba, "#define SHIBA_" + name + "\t", "\n") for name in (
         "APP_LTSSM_ENABLE", "APP_XFER_PENDING", "RDLH_LINKUP", "PM_DSTATE",
         "EXP_CAP", "ATU_LAST_CTRL", "TRAIN_L0", "CFG_BASE", "CFG_BUSES",

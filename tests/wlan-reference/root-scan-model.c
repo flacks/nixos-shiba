@@ -70,7 +70,7 @@ enum { OK, NO_HOST, NO_FUNCTION, BAD_OFFSET, BAD_WIDTH, BAD_VALUE, MISSING,
        CHILD_CONFLICT, NO_CHILD, FAILED_CHILD, CHILD_GONE, NO_EP, EP_LINGER,
        WRONG_SUBSYSTEM, EP_BAD_SIZE,
        REVERSE_STOP, NO_EP_STOP, NO_CHILD_REMOVE, REVERSE_REMOVE,
-       NO_APERTURE, NO_WINDOW, BAD_CLAIM, LIVE_ERROR, LIVE_DRIFT };
+       NO_APERTURE, NO_WINDOW, BAD_CLAIM, DECODE_PENDING, LIVE_ERROR, LIVE_DRIFT };
 
 static bool claiming;
 static struct resource { struct resource *parent, *child; } iomem_resource, shiba_aperture;
@@ -97,14 +97,15 @@ static int release_resource(struct resource *res)
 }
 static u32 endpoint[64], original[64];
 static unsigned ep_samples, ep_failure, ep_change, live_reads;
-struct shiba_phy_io { u32 *bridge; };
+struct shiba_phy_io { u32 *bridge; bool decode_pending; };
 static struct shiba_phy_io regs = { .bridge = live };
 
 static int shiba_claim_layout(struct pci_dev *bridge, struct pci_dev *dev, struct shiba_phy_io *io)
 {
     assert(locked && claiming && shiba_aperture.parent && bridge == &port && dev == &ep);
     assert(io == &regs && dev->non_mappable_bars && !stopped);
-    return fault == BAD_CLAIM ? -EIO : 0;
+    io->decode_pending = fault == DECODE_PENDING;
+    return fault == BAD_CLAIM || io->decode_pending ? -EIO : 0;
 }
 
 static bool expect_read(struct pci_bus *b, int pos, int width, u32 expected);
@@ -405,7 +406,11 @@ static void exercise(unsigned int mode, unsigned int index)
     if (online) {
         pci_lock_rescan_remove();
         ret = shiba_scan_locked(&regs, claiming);
-        assert(locked && !shiba_live_io && !shiba_aperture.parent);
+        assert(locked && !shiba_live_io);
+        if (mode == DECODE_PENDING)
+            assert(ret == -EIO && regs.decode_pending && shiba_aperture.parent == &iomem_resource);
+        else
+            assert(!shiba_aperture.parent);
         pci_unlock_rescan_remove();
     } else {
         ret = shiba_root_enumerate();
@@ -510,6 +515,11 @@ int main(void)
     exercise(FAILED_CHILD, 0);
     exercise(BAD_CLAIM, 0);
     exercise(LIVE_ERROR, reads);
+    /* An unresolved decoder leaves the static host aperture reserved
+     * until reboot, even after both buses have been removed.
+     */
+    exercise(DECODE_PENDING, 0);
+    assert(shiba_root.removed && shiba_ep.removed && !shiba_aperture.child);
     printf("Root and endpoint passed snapshot faults, 132 write mutations, %u live read faults and child-first teardown.\n",
            2 * reads);
     return 0;

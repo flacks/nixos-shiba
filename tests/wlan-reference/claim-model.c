@@ -51,8 +51,8 @@ struct shiba_train_trace {
     unsigned int nr_caps;
 };
 struct shiba_phy_io {
-    void *cfg, *bridge, *outbound, *elbi;
-    bool owned_layout_test, clkreq;
+    void *cfg, *bridge, *outbound, *elbi, *bar0;
+    bool owned_layout_test, owned_decode_test, clkreq, chipid_test;
     u32 retained;
     bool claim_test, live_scan_test, match_test, layout_test, decode_test;
     bool decode_pending, bridge_decode, assign_test;
@@ -69,11 +69,16 @@ static unsigned int writes, reads, loaded, bad_read, dropped, changed, bad_size;
 static unsigned int stale, command_mask;
 static unsigned int window_writes, drop_window, stale_window, layout_reads;
 static bool unexpected_idle;
+static unsigned int command_writes, drop_command, bridge_reads, bad_bridge;
+static unsigned int stop_failure;
+static u32 ep_states[5], root_states[5];
 
 static int shiba_cfg_check(struct shiba_phy_io *io, bool live, bool enabled)
 {
     assert(io == &regs && live && enabled && held == 4 && !released);
-    assert(regs.match_test && !regs.decode_pending && !regs.bridge_decode);
+    assert(regs.match_test && !regs.chipid_test && !regs.bar0);
+    assert(!regs.decode_pending || (regs.owned_decode_test && regs.decode_test && loaded == 3));
+    assert(!regs.bridge_decode || regs.decode_pending);
     return 0;
 }
 
@@ -82,33 +87,33 @@ static void check_owner(void)
 {
     assert(!shiba_cfg_check(&regs, true, true));
     assert(regs.owned_layout_test && regs.layout_test && loaded == 3);
-    assert(!regs.decode_test && !(bridge[PCI_COMMAND / 4] & 0xffff) && !(cfg[1] & 0xffff));
+    assert(regs.decode_test == regs.owned_decode_test);
+    assert(!(bridge[PCI_COMMAND / 4] & 0xffff & ~PCI_COMMAND_MEMORY));
+    assert(!(cfg[1] & 0xffff & ~PCI_COMMAND_MEMORY));
+    if (!regs.decode_pending)
+        assert(!(bridge[PCI_COMMAND / 4] & 0xffff) && !(cfg[1] & 0xffff));
 }
 
 static u32 readl(const void *addr)
 {
     check_owner();
+    if (addr == &bridge[PCI_COMMAND / 4] && ++bridge_reads == bad_bridge)
+        return *(const u32 *)addr ^ PCI_COMMAND_MASTER;
     return *(const u32 *)addr;
 }
 
+static bool shiba_bridge_matches(struct shiba_phy_io *, u32, u32, u32);
 static int shiba_cfg_guard(struct shiba_phy_io *io, bool live, bool enabled, u32 mem)
 {
     assert(!shiba_cfg_check(io, live, enabled));
     check_owner();
-    return outbound[0x204 / 4] == mem && !outbound[0x404 / 4] ? 0 : -EBUSY;
+    return shiba_bridge_matches(io, 0x10100, BIT(31), mem) ? 0 : -EBUSY;
 }
 
 #define usleep_range(lo, hi) ((void)0)
 #define shiba_pma_setting_check(io, enable) (assert(0), -EIO)
-#define shiba_bridge_matches(...) (assert(0), false)
+#define shiba_bar0_read(...) (assert(0), -EIO)
 #define shiba_release_active(io, enabled) shiba_cfg_check(io, true, enabled)
-static int shiba_decode_cycle(struct shiba_phy_io *io, const struct shiba_train_trace *t,
-                              struct shiba_route *layout)
-{
-    (void)io; (void)t; (void)layout;
-    assert(0);
-    return -EIO;
-}
 static int shiba_atu_check(struct shiba_phy_io *, struct shiba_route *);
 static void windows_idle(void);
 
@@ -118,10 +123,14 @@ static int shiba_cfg_readback(struct shiba_phy_io *io, u32 off, u32 *word,
     assert(!shiba_cfg_check(io, true, true));
     if (layout) {
         check_owner();
-        assert(!shiba_atu_check(io, layout));
-        assert(!layout->endpoint_decode && bridge[PCI_MEMORY_BASE / 4] == 0x60506000);
+        assert(!layout->endpoint_decode || regs.decode_pending);
+        assert(bridge[PCI_MEMORY_BASE / 4] == 0x60506000);
         assert(outbound[0x204 / 4] == BIT(31) && outbound[0x208 / 4] == 0x60000000 &&
                outbound[0x210 / 4] == 0x605fffff && outbound[0x214 / 4] == 0x60000000);
+        if (off == PCI_COMMAND && layout_reads / 8 < ARRAY_SIZE(ep_states)) {
+            ep_states[layout_reads / 8] = cfg[1] & 0xffff;
+            root_states[layout_reads / 8] = bridge[PCI_COMMAND / 4] & 0xffff;
+        }
         layout_reads++;
     }
     assert(off == PCI_VENDOR_ID || off == PCI_COMMAND ||
@@ -135,7 +144,31 @@ static int shiba_cfg_readback(struct shiba_phy_io *io, u32 off, u32 *word,
     *word = cfg[off / 4];
     if (++reads == bad_read)
         *word ^= off == PCI_COMMAND ? command_mask : 1;
-    return 0;
+    return layout ? shiba_atu_check(io, layout) : shiba_cfg_check(io, true, true);
+}
+
+/* Command writes must never touch status, bus master or the BAR aperture.
+ * Open the endpoint before the bridge and close them in reverse order.
+ */
+static void writew(uint16_t value, void *addr)
+{
+    bool root_port = addr == &bridge[PCI_COMMAND / 4];
+    u32 *word = addr;
+
+    check_owner();
+    assert(regs.decode_pending && regs.owned_decode_test);
+    assert(bridge[PCI_MEMORY_BASE / 4] == 0x60506000 && outbound[0x204 / 4] == BIT(31));
+    assert(root_port || addr == &cfg[1]);
+    assert(value == 0 || value == PCI_COMMAND_MEMORY);
+    assert(*word == (value ? 0x100000 : 0x100002));
+    if (root_port)
+        assert(cfg[1] == 0x100002);
+    else
+        assert(bridge[PCI_COMMAND / 4] == 0x100000);
+    if (++command_writes == drop_command ||
+        (!value && stop_failure == (root_port ? 1u : 2u)))
+        return;
+    *word = (*word & 0xffff0000) | value;
 }
 
 static void writel(u32 value, void *addr)
@@ -148,6 +181,8 @@ static void writel(u32 value, void *addr)
         addr == &outbound[0x208 / 4] || addr == &outbound[0x210 / 4] ||
         addr == &outbound[0x214 / 4]) {
         check_owner();
+        if (regs.decode_pending)
+            assert(addr == &outbound[0x204 / 4] && !value && stop_failure);
         if (addr == &outbound[0x204 / 4])
             assert(!value || value == BIT(31));
         else
@@ -157,6 +192,7 @@ static void writel(u32 value, void *addr)
         return;
     }
     windows_idle();
+    assert(!regs.decode_pending && !regs.bridge_decode);
     assert(i < 3 && addr == &cfg[4 + 2 * i] && held == 4 && !released);
     assert(value == (assign ? targets[i] : initial[4 + 2 * i]));
     assert(!cfg[5 + 2 * i] && !(cfg[1] & 0xffff));
@@ -242,8 +278,21 @@ static struct resource *request_resource_conflict(struct resource *parent, struc
 static int release_resource(struct resource *r)
 {
     assert(held && r == entry(held - 1) && !r->child);
-    windows_idle();
-    assert(!loaded && !memcmp(cfg, initial, sizeof(cfg)));
+    if (stop_failure) {
+        /* A double fault cancels translation but leaves address words
+         * untouched. The scan model checks the outer aperture remains.
+         */
+        assert(regs.decode_pending && !outbound[0x204 / 4] && loaded == 3);
+        assert(bridge[PCI_MEMORY_BASE / 4] == 0x60506000);
+        /* An open bridge also forces a second ATU disable attempt. */
+        assert(window_writes == (stop_failure == 1 ? 7u : 6u));
+        assert(cfg[1] == 0x100002 && writes == 3);
+        assert(bridge[PCI_COMMAND / 4] == (stop_failure == 1 ? 0x100002 : 0x100000));
+    } else {
+        windows_idle();
+        assert(!loaded && !memcmp(cfg, initial, sizeof(cfg)));
+        assert(bridge[PCI_COMMAND / 4] == 0x100000);
+    }
     if (extra_bar && held == 4)
         assert(!__release_resource(&other, true));
     if (held == stuck)
@@ -259,6 +308,12 @@ static void reset(void)
     reads = writes = loaded = bad_read = dropped = changed = bad_size = 0;
     window_writes = drop_window = stale_window = layout_reads = 0;
     stale = 0;
+    command_writes = drop_command = bridge_reads = bad_bridge = stop_failure = 0;
+    memset(ep_states, 0xff, sizeof(ep_states));
+    memset(root_states, 0xff, sizeof(root_states));
+    bridge[PCI_CACHE_LINE_SIZE / 4] = 0x10000;
+    bridge[PCI_PRIMARY_BUS / 4] = SHIBA_CFG_BUSES;
+    bridge[PCI_INTERRUPT_LINE / 4] = 0x1ff;
     memcpy(&bridge[PCI_MEMORY_BASE / 4], shiba_route_idle.mem, sizeof(shiba_route_idle.mem));
     bridge[PCI_COMMAND / 4] = 0x100000;
     memcpy(outbound, shiba_cfg_live, sizeof(shiba_cfg_live));
@@ -300,7 +355,7 @@ static void reset(void)
 
 static void check(bool success, unsigned int expected)
 {
-    bool saved_layout = regs.layout_test;
+    bool saved_layout = regs.layout_test, saved_decode = regs.decode_test;
     struct pci_dev saved_port = port, saved_ep = ep;
     struct resource saved_aperture = shiba_aperture;
 
@@ -310,10 +365,13 @@ static void check(bool success, unsigned int expected)
     assert(!memcmp(ep.resource, saved_ep.resource, sizeof(ep.resource)));
     assert(!memcmp(&shiba_aperture, &saved_aperture, sizeof(shiba_aperture)));
     assert(!other.child);
-    assert(saved_layout == regs.layout_test);
+    assert(saved_layout == regs.layout_test && saved_decode == regs.decode_test);
+    if (!regs.owned_decode_test)
+        assert(!command_writes);
     if (!regs.owned_layout_test)
         assert(!window_writes && !layout_reads);
-    if (!bad_read && !dropped && !drop_window && !unexpected_idle && !(success && regs.match_test))
+    if (!bad_read && !dropped && !drop_window && !unexpected_idle && !bad_bridge &&
+        !drop_command && !stop_failure && !(success && regs.match_test))
         assert(!writes && !reads && !window_writes);
 }
 
@@ -321,6 +379,12 @@ static void reset_owned(void)
 {
     reset();
     regs.match_test = regs.owned_layout_test = true;
+}
+
+static void reset_decode(void)
+{
+    reset_owned();
+    regs.owned_decode_test = true;
 }
 
 int main(void)
@@ -427,6 +491,49 @@ int main(void)
     reset_owned(); regs.layout_test = true; check(false, 4);
     reset_owned(); regs.decode_test = true; check(false, 4);
     puts("PCI owned layout checked 99 read faults, 16 dropped writes and full restore before release.");
+
+    reset_decode(); check(true, 4);
+    assert(reads == 120 && layout_reads == 40 && writes == 6 && window_writes == 10);
+    assert(command_writes == 4 && !regs.decode_pending && !regs.bridge_decode);
+    assert(!memcmp(ep_states, (u32[]){0, 2, 2, 2, 0}, sizeof(ep_states)));
+    assert(!memcmp(root_states, (u32[]){0, 0, 2, 0, 0}, sizeof(root_states)));
+    unsigned int checks = bridge_reads;
+    assert(checks == 135);
+    for (unsigned int i = 1; i <= 120; i++) {
+        reset_decode(); bad_read = i; check(false, 4);
+        assert(reads >= bad_read);
+        if (!(i % 8)) {
+            reset_decode(); bad_read = i; command_mask = PCI_COMMAND_MASTER; check(false, 4);
+        }
+    }
+    for (unsigned int i = 1; i <= checks; i++) {
+        reset_decode(); bad_bridge = i; check(false, 4);
+        assert(bridge_reads >= bad_bridge);
+    }
+    for (unsigned int i = 1; i <= 6; i++) {
+        reset_decode(); dropped = i; check(false, 4);
+        assert(writes >= dropped);
+    }
+    for (unsigned int i = 1; i <= 10; i++) {
+        reset_decode(); drop_window = i; check(false, 4);
+        assert(window_writes >= drop_window);
+    }
+    for (unsigned int i = 1; i <= 4; i++) {
+        reset_decode(); drop_command = i; check(false, 4);
+        assert(command_writes >= drop_command);
+        reset_decode(); conflict = i; check(false, i);
+    }
+    for (unsigned int i = 1; i <= 2; i++) {
+        reset_decode(); stop_failure = i; check(false, 4);
+        assert(regs.decode_pending && !regs.bridge_decode);
+    }
+    reset_decode(); regs.owned_layout_test = false; check(false, 4);
+    reset_decode(); regs.chipid_test = true; check(false, 4);
+    reset_decode(); regs.bar0 = cfg; check(false, 4);
+    reset_decode(); regs.match_test = false; check(false, 4);
+    reset_decode(); regs.decode_test = true; check(false, 4);
+    reset_decode(); regs.layout_test = true; check(false, 4);
+    printf("PCI owned decode checked 135 CFG0 faults, %u bridge faults, 20 drops and two stuck decoders.\n", checks);
 
     return 0;
 }

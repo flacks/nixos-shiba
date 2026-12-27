@@ -202,6 +202,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-claim.patch
       ../patches/shiba-wlan-match.patch
       ../patches/shiba-wlan-owned-layout.patch
+      ../patches/shiba-wlan-owned-decode.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch

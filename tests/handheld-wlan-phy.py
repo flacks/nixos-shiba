@@ -95,6 +95,7 @@ assert 'debugfs_create_file("shiba-wlan-live-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-claim", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-match", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-owned-layout", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-owned-decode", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3968,6 +3969,29 @@ for old, new in (("60506000", "60606000"), ("atu1=60000000", "atu1=60100000"),
 invalid += ([*owned_report, owned_marker], [*claim_report, owned_marker],
             [*claim_report, owned_marker, match_marker], [*claim_report, "match", owned_marker],
             [*claim_report, match_marker.replace("3/3", "3/2"), owned_marker])
+owned_decode_marker = "PCI owned decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1"
+owned_decode_tail = [claim_marker.replace("decode=0", "decode=cycle"),
+                     match_marker.replace("decode=0", "decode=cycle"),
+                     owned_marker.replace("cmd=0/0 reads=88", "cmd=cycle reads=120"),
+                     owned_decode_marker]
+owned_decode_report = [*live_scan, *owned_decode_tail]
+valid += (owned_decode_report,)
+for i, label in enumerate(("cycle-claim", "cycle-match", "cycle-owned", "owned-decode")):
+    invalid += ([*live_scan, *owned_decode_tail[:i], label, *owned_decode_tail[i+1:]],
+                [*live_scan, *owned_decode_tail[:i+1], *owned_decode_tail[i:]])
+for i, old in enumerate((claim_marker, match_marker, owned_marker)):
+    invalid += ([*live_scan, *owned_decode_tail[:i], old, *owned_decode_tail[i+1:]],)
+for old, new in (("mmap=0", "mmap=1"), ("3/1/1", "2/1/1"), ("3/3", "3/2"),
+                 ("enable=0/1/0", "enable=0/1/1"), ("reads=120", "reads=88"),
+                 ("0/2/2/2/0", "0/6/2/2/0"), ("0/0/2/0/0", "0/0/6/0/0"),
+                 ("0/2/2/2/0", "0/2/2/0/0"), ("0/0/2/0/0", "0/2/2/0/0"),
+                 ("width=16", "width=32"), ("writes=4", "writes=3"),
+                 ("restored=1", "restored=0"), ("restored=1", "restored=1 extra")):
+    for i, record in enumerate(owned_decode_tail):
+        if old in record:
+            invalid += ([*live_scan, *owned_decode_tail[:i], record.replace(old, new), *owned_decode_tail[i+1:]],)
+invalid += ([*owned_report, owned_decode_marker], [*live_scan, *reversed(owned_decode_tail)],
+            [*ep_scan, *owned_decode_tail], [*live_scan, *owned_decode_tail[:-1]])
 pci_ext = "PCI ext aspm=off l1ss=160/240 rebar=000/220 dlf=170/000 reads=11/21 writes=0"
 pci_extended = [*pci_report[:23], pci_ext, *pci_report[23:-2],
                 pci_report[-2].replace(" pci-read ", " pci-ext "), perst]
@@ -4827,6 +4851,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "claim": [claim_report],
                     "match": [match_report],
                     "owned-layout": [owned_report],
+                    "owned-decode": [owned_decode_report],
                     "pci-ext": [pci_extended],
                     "pci-vc": vc_reports,
                     "pme": [pme_report],
