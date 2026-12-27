@@ -150,8 +150,11 @@ and [Wi-Fi chip](docs/wlan-pcie.md#pixel-8-endpoint-intx-result)
 toggled Command bit 10 and restored it with Status unchanged.
 The Pixel also [set and restored both common-clock bits](docs/wlan-pcie.md#pixel-8-common-clock-result)
 with the Gen1 ×1 link in L0. A separate [retrain request](docs/wlan-pcie.md#pixel-8-retraining-result)
-brought the link up at Gen3 ×1. The host model covers
-[L1 substate timing](docs/wlan-pcie.md#l1-substate-timing-after-retraining),
+brought the link up at Gen3 ×1. Both ends
+[advertised L1.1 and L1.2](docs/wlan-pcie.md#pixel-8-l1-substate-result)
+with all enables clear on the initial Gen1 link. Replaying those
+values in Linux [requested five timing writes](docs/wlan-pcie.md#replay-of-the-pixel-timings)
+even with LTR disabled. The host model also covers
 [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
 and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration).
 These steps still need verification on the Pixel.

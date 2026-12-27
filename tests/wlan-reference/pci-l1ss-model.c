@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Exercise Linux L1 substate initialization with synthetic PCI configuration.
- * Only the child's capability offset comes from the Pixel. No MMIO.
+/* Linux L1 substate initialization with synthetic and measured inputs.
+ * Configuration accesses operate only on arrays in this process.
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -31,7 +31,7 @@ struct pcie_link_state {
 };
 
 static struct pci_dev port, chip;
-static unsigned reads, writes;
+static unsigned reads, writes, refused;
 static struct { const struct pci_dev *dev; int offset; u32 value; } trace[9];
 
 static int index_of(const struct pci_dev *dev, int pos)
@@ -52,7 +52,8 @@ static void pci_write_config_dword(const struct pci_dev *dev, int pos, u32 value
 {
     assert(writes < 9 && pos != dev->l1ss + PCI_L1SS_CAP);
     trace[writes++] = (typeof(*trace)){dev, pos - dev->l1ss, value};
-    dev->regs[index_of(dev, pos)] = value;
+    if (writes != refused)
+        dev->regs[index_of(dev, pos)] = value;
 }
 
 #include "pci-l1ss.h"
@@ -110,6 +111,40 @@ static void run(unsigned parent, unsigned child, bool ltr, unsigned p_en, unsign
     assert(writes == i && reads == 8 + i);
 }
 
+/* Two matching passes on the Gen1 link, before common-clock setup.
+ * 2 + 4 + max(70, 8) + max(150, 50) = 226 us, rounded to 221 * 1024 ns.
+ * Replaying the helper models requested writes, not hardware acceptance.
+ */
+static void pixel(bool ltr, unsigned drop)
+{
+    u32 p[] = {0x0079461f, 0x00004600, 0x00000028};
+    u32 c[] = {0x0029081f, 0x00000000, 0x00000028};
+    const unsigned support = PCIE_LINK_STATE_L1_1 | PCIE_LINK_STATE_L1_1_PCIPM |
+                             PCIE_LINK_STATE_L1_2_PCIPM | (ltr ? PCIE_LINK_STATE_L1_2 : 0);
+    port = (struct pci_dev){0x160, false, p};
+    chip = (struct pci_dev){0x240, ltr, c};
+
+    /* A second initialization still sees different restore fields. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        struct pcie_link_state link = { .pdev = &port, .downstream = &chip };
+        reads = writes = 0;
+        refused = pass ? 0 : drop;
+        aspm_l1ss_init(&link);
+        assert(link.aspm_support == support && !link.aspm_enabled);
+        assert(reads == 13 && writes == 5);
+        expect(0, &port, 12, 0x79);
+        expect(1, &chip, 12, 0x79);
+        expect(2, &port, 8, pass && drop != 4 ? 0x40dd4600 : 0x4600);
+        expect(3, &port, 8, 0x40dd4600);
+        expect(4, &chip, 8, 0x40dd0000);
+        assert(p[1] == (refused == 4 ? 0x4600 : 0x40dd4600));
+        assert(c[1] == (refused == 5 ? 0 : 0x40dd0000));
+        assert(p[2] == (refused == 1 ? 0x28 : 0x79));
+        assert(c[2] == (refused == 2 ? 0x28 : 0x79));
+    }
+    port.regs = chip.regs = NULL;
+}
+
 int main(void)
 {
     struct pcie_link_state link = { .pdev = &port, .downstream = &chip };
@@ -129,4 +164,8 @@ int main(void)
             run(31, 31, false, p, c, false);
     run(31, 31, true, 0, 0, true);
     puts("PCI L1 substates passed 2048 capability cases, 256 enable pairs, missing headers and matching timings.");
+    for (unsigned ltr = 0; ltr < 2; ltr++)
+        for (unsigned drop = 0; drop <= 5; drop++)
+            pixel(ltr, drop);
+    puts("Pixel L1 substates requested five writes with and without LTR. Checked all drops and repeats.");
 }

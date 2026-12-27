@@ -320,6 +320,8 @@ static void train_cleanup(int ret)
     assert(reports == 36);
 #elif defined(HOST_CHIPID)
     assert(reports == 35);
+#elif defined(HOST_L1SS)
+    assert(reports == 45);
 #elif defined(HOST_EXTCAPS)
     assert(reports == 46);
 #elif defined(HOST_PME)
@@ -405,6 +407,14 @@ static void train_cleanup(int ret)
 #endif
 #endif
 #endif
+#elif defined(HOST_L1SS)
+    assert(!strcmp(info[11], "CFG0 extcaps 00=444414e4 count=8 passes=2 reads=21 writes=0 cmd=0\n"));
+    assert(!strcmp(info[20], "DBI extcaps count=4 passes=2 reads=8 writes=0 cmd=0\n"));
+    assert(!strcmp(info[23], position == 2 ? "DBI ext offset=154 word=16410015\n" :
+                                           "DBI ext offset=154 word=1641001e\n"));
+    assert(!strcmp(info[25], position == 2 ? "L1SS root absent\n" :
+                   "L1SS root offset=154 cap=0001081f ctl1=00000000 ctl2=00000008 passes=2\n"));
+    assert(!strcmp(info[26], "L1SS ep offset=240 cap=0002041e ctl1=00000400 ctl2=00000010 passes=2\n"));
 #elif defined(HOST_EXTCAPS)
     assert(!strcmp(info[11], "CFG0 extcaps 00=444414e4 count=16 passes=2 reads=37 writes=0 cmd=0\n"));
     for (unsigned i = 0; i < 16; i++) {

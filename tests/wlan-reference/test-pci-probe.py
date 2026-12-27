@@ -132,6 +132,14 @@ clock_parts = [
     next(line for line in uapi.splitlines() if line.startswith("#define PCI_FUNC(")),
     between(core, "int pcie_retrain_link(", "\n/**"),
     between(aspm, "static int pcie_aspm_sanity_check(", "static struct pcie_link_state *alloc_pcie_link_state("),
+    between(aspm, "static bool aspm_support_enabled =", "\n"),
+    between(aspm, "static int __init pcie_aspm_disable(", "\n__setup("),
+    between(aspm, "void pcie_no_aspm(", "\nbool pcie_aspm_support_enabled("),
+    # Stop before link allocation. The common-clock fixture supplies the
+    # topology and link directly when the global check permits setup.
+    between(aspm, "void pcie_aspm_init_link_state(", "\tif (pdev->link_state)")
+    .replace("pcie_aspm_init_link_state(", "test_link_gate(")
+    + "    (void)link; assert(!blacklist); passed_gate++;\n}",
     between(aspm, "static void pcie_aspm_configure_common_clock(", "/* Convert L0s latency"),
     between(aspm, "static void pcie_aspm_cap_init(", "pcie_aspm_configure_common_clock(link);")
     + "pcie_aspm_configure_common_clock(link);\n"
@@ -139,8 +147,8 @@ clock_parts = [
 ]
 
 
-# Evaluate L1.2 timing writes after clock setup separately. Root substate
-# capability and control values have not been measured on the handset.
+# Replay measured L1.2 timing inputs separately from clock setup.
+# The Pixel reported these values in L0 before a retrain request.
 l1ss_parts = [
     between(header, "#define PCIE_LINK_STATE_L1_1\t", "#define PCIE_LINK_STATE_CLKPM"),
     between(aspm, "#define PCIE_LINK_STATE_L1_2_MASK", "#define PCIE_LINK_STATE_L1SS"),

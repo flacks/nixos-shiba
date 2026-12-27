@@ -66,7 +66,32 @@ static void pcie_update_link_speed(struct pci_bus *bus, unsigned reason)
     speed_updates++;
 }
 
+#define __init
+enum { POLICY_DEFAULT };
+static int aspm_policy;
+static unsigned passed_gate;
 #include "pci-clock.h"
+#undef __init
+
+/* pcie_no_aspm() and the boot parameter take different paths. */
+static void check_link_gate(void)
+{
+    assert(!aspm_disabled && !aspm_force && aspm_support_enabled);
+    test_link_gate(&root);
+    assert(passed_gate == 1);
+    pcie_no_aspm();
+    test_link_gate(&root);
+    assert(aspm_disabled && aspm_support_enabled && passed_gate == 2);
+
+    aspm_disabled = false;
+    assert(pcie_aspm_disable("off") == 1);
+    test_link_gate(&root);
+    assert(aspm_disabled && !aspm_support_enabled && passed_gate == 2);
+    assert(!writes && !link_waits && !speed_updates);
+    aspm_disabled = false;
+    aspm_support_enabled = true;
+    passed_gate = 0;
+}
 
 struct clock_pair {
     u16 endpoint, port;
@@ -97,6 +122,7 @@ static void clock_case(struct clock_pair initial, unsigned before, unsigned afte
     assert(!root.aspm_l0s_support && !ep.aspm_l0s_support);
     assert(!pcie_aspm_sanity_check(&root));
     link_waits = speed_updates = 0;
+    check_link_gate();
     /* No common-clock access when L1 is unavailable at one end or
      * the endpoint fails the PCIe sanity check.
      */
@@ -168,5 +194,5 @@ static void check_common_clock(void)
     }
     clock_case(initial[0], 999, 999, 0, true);
     clock_case(initial[0], 0, 0, 0, true);
-    puts("PCIe common clock passed both gates and 48 cases including partial setup, wait deadlines, LBMS and refused restores.");
+    puts("PCIe common clock passed global and capability gates and 48 cases including partial setup, wait deadlines, LBMS and refused restores.");
 }

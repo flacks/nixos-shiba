@@ -28,6 +28,9 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 31U
 #elif defined(HOST_PAGE)
 #define BAR_CHECKS 21U
+#elif defined(HOST_L1SS)
+/* 21 endpoint header reads, 8 root headers, 3 command and 12 payload reads. */
+#define BAR_CHECKS 44U
 #elif defined(HOST_EXTCAPS)
 #define BAR_CHECKS 37U
 #elif defined(HOST_RETRAIN)
@@ -185,7 +188,9 @@ enum id_case {
 #endif
 #endif
 #endif
-#ifdef HOST_EXTCAPS
+#ifdef HOST_L1SS
+    EXT_ERROR, EXT_POINTER, L1_COMMAND, L1_HEADER, L1_CHANGE, L1_POINTER,
+#elif defined(HOST_EXTCAPS)
     EXT_ERROR, EXT_COMMAND, EXT_ID, EXT_FIRST, EXT_BAD, EXT_LONG, EXT_DRIFT, EXT_POINTER,
 #endif
 #ifdef HOST_SELECTOR
@@ -507,7 +512,9 @@ static u32 ctl_read(void *p, unsigned width)
     return values[slot];
 }
 #endif
-#ifdef HOST_EXTCAPS
+#ifdef HOST_L1SS
+#include "l1ss-model.h"
+#elif defined(HOST_EXTCAPS)
 static const unsigned ext_offset[] = {
     0x100, 0x13c, 0x148, 0x158, 0x168, 0x178, 0x188, 0x198,
     0x1a8, 0x1b8, 0x1c8, 0x1d8, 0x1e8, 0x1f8, 0x208, 0xffc,
@@ -784,7 +791,14 @@ static unsigned id_cases(void)
     case CTL_ONES: return 3;
     case CTL_LANE: return 2 * ARRAY_SIZE(ctl_lane);
 #endif
-#ifdef HOST_EXTCAPS
+#ifdef HOST_L1SS
+    case ID_OK: return 2;
+    case EXT_ERROR: return BAR_CHECKS;
+    case L1_COMMAND: return 6;
+    case L1_HEADER: return ARRAY_SIZE(bad_root);
+    case L1_CHANGE: return 6;
+    case L1_POINTER: return 16;
+#elif defined(HOST_EXTCAPS)
     case EXT_ERROR: return BAR_CHECKS;
     case EXT_COMMAND: return 9;
     case EXT_ID: return 2;
@@ -822,6 +836,11 @@ static unsigned id_cases(void)
 static u32 id_read(void *p)
 {
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+#ifdef HOST_L1SS
+    if ((uintptr_t)p >= (uintptr_t)(bridge_page + 0x100 / 4) &&
+        (uintptr_t)p < (uintptr_t)(bridge_page + 0x700 / 4))
+        return l1_read(true, (u32 *)p - bridge_page);
+#endif
 #ifdef HOST_RETRAIN
     if (rl_polling) return rl_read(p);
 #endif
@@ -884,7 +903,9 @@ static u32 id_read(void *p)
 #ifdef HOST_PCIE_CTL
         if (id_transactions == CFG_READS) return ctl_read(p, 4);
 #endif
-#ifdef HOST_EXTCAPS
+#ifdef HOST_L1SS
+        if (id_transactions == CFG_READS) return l1_read(false, i);
+#elif defined(HOST_EXTCAPS)
         if (id_transactions == CFG_READS) return ext_read(i);
 #endif
 #ifdef HOST_SELECTOR
@@ -1311,7 +1332,12 @@ static void id_result(int ret, bool uncertain)
         if (extra) expected = CFG_READS;
         assert(ctl_reads == extra);
 #endif
-#ifdef HOST_EXTCAPS
+#ifdef HOST_L1SS
+        if (id_case == CAPS_LONG) expected = 16;
+        if (id_case == EXT_POINTER) expected = 15;
+        if (l1_count()) expected = CFG_READS;
+        assert(ext_reads == l1_count());
+#elif defined(HOST_EXTCAPS)
         unsigned extra = 0;
         if (id_case == CAPS_LONG) expected = 16;
         if (id_case == EXT_POINTER) expected = 15;

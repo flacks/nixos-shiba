@@ -7066,6 +7066,71 @@ held `05` for all six restore pairs. All eight isolation checks
 passed. PMU `3ec8` read `000004c0` after isolation. The regular
 USB kernel read `000000c0` twice before and twice after the trial.
 
+### L1 PM Substates registers
+
+Start with the [release preflight](#one-endpoint-reset-release)
+on a fresh temporary USB boot. This test brings the link to L0
+and sets up a temporary configuration route. It leaves the clock
+bits, L1 controls and endpoint configuration unchanged. Use the
+regular USB kernel for the isolation check after restarting.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-l1ss'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect l1ss < tools/shiba-wlan-pcie.sh
+```
+
+1. Verify the [eight endpoint headers](#pixel-8-extended-list-result)
+   twice. Require each word to match before following its pointer.
+2. Starting at the [root AER header](#pixel-8-configuration-size-result),
+   compare two passes over at most 16 DBI headers below `700`.
+   Require aligned forward links, skip device serial numbers and
+   reject duplicate or overlapping L1 PM Substates capabilities.
+3. Read Capabilities, Control 1 and Control 2 twice at each end
+   with this capability. A missing root capability gets an explicit
+   absence record. Read endpoint Command before, between and
+   after the passes. Check the link and configuration route after
+   each read. Stop on drift or an all-ones reply.
+4. Check the ordered records, PERST, link shutdown, clock and pin
+   restoration and PMU bit 10. Save the failure record and restart
+   without another request if the driver rejects the trial.
+
+The [register model](../tests/wlan-reference/l1ss-model.h)
+checks read order, offsets, guards and cleanup. Its synthetic
+root has a serial number capability before the L1 registers.
+The two success cases cover presence and absence on the root.
+The [report checker](../tools/shiba-wlan-pcie.sh) requires the
+same list and payload boundaries.
+
+### Pixel 8 L1 substate result
+
+The Gen1 ×1 link reached L0 in two polls. Both endpoint header
+passes matched the [earlier list](#pixel-8-extended-list-result).
+The root chain had four entries. Offsets and words are hexadecimal.
+
+| Root offset | Header | Capability |
+| --- | --- | --- |
+| `100` | `14820001` | Advanced Error Reporting |
+| `148` | `16010019` | Secondary PCI Express |
+| `160` | `1701001e` | L1 PM Substates |
+| `170` | `00010025` | Data Link Feature |
+
+| Device | Offset | Capabilities | Control 1 | Control 2 |
+| --- | --- | --- | --- | --- |
+| Root | `160` | `0079461f` | `00004600` | `00000028` |
+| Wi-Fi | `240` | `0029081f` | `00000000` | `00000028` |
+
+Both passes agreed. Both ends advertised L1.1 and L1.2 through
+ASPM and PCI-PM, with all four enable bits clear. The test made
+no request to enter L1. It measured the starting state before
+common-clock setup. Timings after a Gen3 retrain remain unverified.
+
+UART matched all 48 records. PERST was high in eight of 182
+samples. All six restore pairs held `05` after the stop. The
+eight isolation checks passed. PMU `3ec8` reported `000004c0`
+after isolation. The regular USB kernel reported `000000c0`
+twice before the test and twice after the restart.
+
 ### Endpoint wake enable test
 
 Use the [release preflight](#one-endpoint-reset-release) on a fresh
@@ -7277,18 +7342,29 @@ sanity checks. The [paired control test](#pixel-8-common-clock-result)
 and [retrain test](#pixel-8-retraining-result) exercise the two
 steps separately on the handset.
 
+#### Deferring link power management on the first scan
+
+The [clock model](../tests/wlan-reference/pci-clock-model.h)
+also runs the [boot option handler][aspm-off] and the start of
+[link initialization][aspm-init]. With `pcie_aspm=off`, Linux
+still calls the sanity check, then returns before allocating
+link state. This skips both common-clock retraining and L1
+substate initialization on this path. The option is global.
+Use it only on a temporary image for the first scan.
+[`pcie_no_aspm()`][aspm-no] leaves the link initialization
+path open. Clearing `native_ltr` affects a different set of
+writes during device configuration. None of these controls
+prevents BAR sizing, interrupt or wake configuration.
+
 #### L1 substate timing after retraining
 
 Linux [checks L1 PM Substates][aspm-substates] after common-clock
-setup. The [endpoint chain](#pixel-8-extended-list-result) contains
-capability `001e` at `240`. The [root header at `100`](#pixel-8-configuration-size-result)
-points to `148`. The rest of the root chain and the substate
-controls still need measurement. If either capability is absent
-Linux skips this part of initialization.
+setup. If either capability is absent Linux skips this part of
+initialization. Both were [present on the Pixel](#pixel-8-l1-substate-result).
 
 The [host fixture](../tests/wlan-reference/pci-l1ss-model.c)
-runs the target [L1.2 timing code][aspm-timing] with synthetic
-registers. It checks 2,048 pairs of capability fields and LTR
+runs the target [L1.2 timing code][aspm-timing] with measured
+and synthetic inputs. It checks 2,048 pairs of capability fields and LTR
 settings, 256 enable pairs, missing capabilities and matching
 timings. Disabling the latency tolerance reporting (LTR) path
 prevents ASPM L1.2. If both ends support PCI-PM L1.2, timing
@@ -7305,6 +7381,31 @@ restore time on the root, then the threshold on both ends. The
 other four disable L1.2 on the chip then the root and restore the
 enables in reverse order. These counts cover the timing helper
 only. No L1 substate controls were written on the Pixel.
+
+#### Replay of the Pixel timings
+
+Using the Gen1 values above, Linux selects the longer common-mode
+restore time (70 µs on the root, 8 µs on the chip) and power-on
+time (150 µs on the root, 50 µs on the chip). Adding 2 µs for
+power-off and 4 µs for L1.2 gives 226 µs. The threshold rounds
+up to 221 units of 1,024 ns.
+
+| Order | Target | Offset | Initial word | Requested word |
+| ---: | --- | --- | --- | --- |
+| 1 | Root Control 2 | `16c` | `00000028` | `00000079` |
+| 2 | Endpoint Control 2 | `24c` | `00000028` | `00000079` |
+| 3 | Root Control 1 | `168` | `00004600` | `00004600` |
+| 4 | Root Control 1 | `168` | `00004600` | `40dd4600` |
+| 5 | Endpoint Control 1 | `248` | `00000000` | `40dd0000` |
+
+Both LTR settings produced the same five requests. All enables
+stayed clear. Dropping each write in turn left one incorrect
+timing word in four of five cases. Write 3 already matched.
+The helper repeated all five writes on a second initialization,
+even after success. Its early return compares both complete
+Control 1 words against the same value, while only the root
+receives the restore field. These results describe the host
+model. The Pixel's response to writes still needs testing.
 
 #### Expected writes with the measured controls
 
@@ -7561,6 +7662,8 @@ steps to a future host driver.
 [serr-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L168
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
 [aspm-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1218
+[aspm-off]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1846
+[aspm-no]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1862
 [aspm-cap]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L934
 [aspm-sanity]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1129
 [aspm-clock]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L409
@@ -7672,12 +7775,13 @@ steps to a future host driver.
    the INTx mask. Both ends also accepted and restored their
    [common-clock bits](#pixel-8-common-clock-result). The
    [retrain test](#pixel-8-retraining-result) reached Gen3 ×1.
-   Next trace the root extended capability headers and read the
-   [L1 substate timing controls](#l1-substate-timing-after-retraining)
-   before allowing a live scan.
-   Keep discovery read-only and decoding and bus mastering off.
-   The model suggests clearing the host bridge's native LTR flag
-   for the first scan to defer both LTR writes.
+   The [L1 timing replay](#replay-of-the-pixel-timings) identified
+   five write requests even with LTR disabled. Test a temporary
+   boot with [`pcie_aspm=off`](#deferring-link-power-management-on-the-first-scan)
+   before allowing a live scan. Verify the global guard on the
+   handset. Clear the host bridge's native LTR flag separately
+   to defer both LTR writes. Keep discovery read-only and
+   decoding and bus mastering off.
    Review [other scan effects](#boundary-before-enumeration)
    before registering a host bridge.
    Keep the existing BAR sizes.

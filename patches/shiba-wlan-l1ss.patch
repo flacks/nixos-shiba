@@ -1,0 +1,270 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index c446f0645f5805469ea85f96f1e9937cae805599..e52c3eaa1bad7ac548bac90c6777456491070162 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -190,6 +190,10 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The extcaps test reads up to 16 extended headers twice with
+ 	  decoding off. Require the measured first header and aligned
+ 	  forward links within one function. Skip capability payloads.
++	  The L1SS test requires the measured endpoint list. Read
++	  up to 16 root extended headers twice below port logic.
++	  Skip serial numbers. Compare two reads of L1 PM Substates
++	  capabilities and controls at each end where present.
+ 	  The selector test checks the measured capabilities before
+ 	  reading BAR0 window and SPROM control twice via CFG0. It keeps
+ 	  decoding off and never writes endpoint configuration.
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index b1279a480dc27fac87bec7226047b3f8c59fb129..887c55d49e75927a51caa7bbfe8d0262c8d5ff46 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -186,6 +186,7 @@ static const struct file_operations shiba_wlan_rom_fops;
+ static const struct file_operations shiba_wlan_rom_size_fops;
+ static const struct file_operations shiba_wlan_extcfg_fops;
+ static const struct file_operations shiba_wlan_extcaps_fops;
++static const struct file_operations shiba_wlan_l1ss_fops;
+ static const struct file_operations shiba_wlan_pcie_ctl_fops;
+ static const struct file_operations shiba_wlan_rcb_fops;
+ static const struct file_operations shiba_wlan_ep_intx_fops;
+@@ -349,6 +350,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_extcfg_fops);
+ 		debugfs_create_file("shiba-wlan-extcaps", 0200, NULL, NULL,
+ 				    &shiba_wlan_extcaps_fops);
++		debugfs_create_file("shiba-wlan-l1ss", 0200, NULL, NULL,
++				    &shiba_wlan_l1ss_fops);
+ 		debugfs_create_file("shiba-wlan-pcie-ctl", 0200, NULL, NULL,
+ 				    &shiba_wlan_pcie_ctl_fops);
+ 		debugfs_create_file("shiba-wlan-rcb", 0200, NULL, NULL,
+@@ -703,6 +706,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_ROM_SIZE,
+ 	SHIBA_WLAN_EXTCFG,
+ 	SHIBA_WLAN_EXTCAPS,
++	SHIBA_WLAN_L1SS,
+ 	SHIBA_WLAN_PCIE_CTL,
+ 	SHIBA_WLAN_RCB,
+ 	SHIBA_WLAN_EP_INTX,
+@@ -764,7 +768,7 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_COREINFO || action == SHIBA_WLAN_PME ||
+ 	       action == SHIBA_WLAN_EROM1 || action == SHIBA_WLAN_EP_INTX ||
+ 	       action == SHIBA_WLAN_EROM2 || action == SHIBA_WLAN_COMMON_CLOCK ||
+-	       action == SHIBA_WLAN_RETRAIN ||
++	       action == SHIBA_WLAN_RETRAIN || action == SHIBA_WLAN_L1SS ||
+ 	       action == SHIBA_WLAN_EROM2_CORES ||
+ 	       action == SHIBA_WLAN_OOBR_CORES ||
+ 	       action == SHIBA_WLAN_BARS || action == SHIBA_WLAN_ASSIGN ||
+@@ -847,6 +851,7 @@ struct shiba_phy_io {
+ 	bool rom_size_test;
+ 	bool extcfg_test;
+ 	bool extcaps_test;
++	bool l1ss_test;
+ 	bool pcie_ctl_test;
+ 	bool rcb_test;
+ 	bool ep_intx_test;
+@@ -956,6 +961,10 @@ struct shiba_train_trace {
+ 	u32 extcfg[2];
+ 	u32 extcaps[16];
+ 	unsigned int nr_extcaps;
++	u32 root_ext[16];
++	unsigned int nr_root_ext;
++	u32 root_l1ss;
++	u32 l1ss[2][3];
+ 	u32 pcie_caps[3];
+ 	u32 pcie_ctl[3];
+ 	u32 rcb_link[2];
+@@ -4018,6 +4027,10 @@ static int shiba_pci_root(struct shiba_phy_io *regs)
+  */
+ static int shiba_cfg_extcaps(struct shiba_phy_io *regs, struct shiba_train_trace *t)
+ {
++	static const u32 ep_ext[] = {
++		0x13c10001, 0x15010003, 0x16010004, 0x1b010002,
++		0x22010018, 0x24010015, 0x3001001e, 0x00010019,
++	};
+ 	unsigned int pass;
+ 	u32 word;
+ 	int ret;
+@@ -4048,6 +4061,8 @@ static int shiba_cfg_extcaps(struct shiba_phy_io *regs, struct shiba_train_trace
+ 			ret = shiba_cfg_word(regs, pos, &word);
+ 			if (ret)
+ 				return ret;
++			if (regs->l1ss_test && (i >= ARRAY_SIZE(ep_ext) || word != ep_ext[i]))
++				return -EBUSY;
+ 			if (!i && word != 0x13c10001)
+ 				return -EBUSY;
+ 			if (!word || word == t->header[0] || PCI_EXT_CAP_ID(word) == 0xffff)
+@@ -4067,6 +4082,107 @@ static int shiba_cfg_extcaps(struct shiba_phy_io *regs, struct shiba_train_trace
+ 	return 0;
+ }
+ 
++/* Stay below the DesignWare port logic, even for a malformed next pointer. */
++static int shiba_root_ext_word(struct shiba_phy_io *regs, u32 pos, u32 *word)
++{
++	int ret;
++
++	if (pos < PCI_CFG_SPACE_SIZE || pos >= 0x700 || (pos & 3))
++		return -EINVAL;
++	*word = readl(regs->bridge + pos);
++	ret = shiba_cfg_check(regs, true, true);
++	if (ret)
++		return ret;
++	return *word == ~0U ? -ENODEV : 0;
++}
++
++static int shiba_root_extcaps(struct shiba_phy_io *regs, struct shiba_train_trace *t)
++{
++	unsigned int pass;
++
++	for (pass = 0; pass < 2; pass++) {
++		u32 pos = PCI_CFG_SPACE_SIZE, l1ss = 0;
++		unsigned int i = 0;
++
++		while (pos) {
++			u32 word, next, size = sizeof(word);
++			int ret;
++
++			if (i == ARRAY_SIZE(t->root_ext))
++				return -ELOOP;
++			ret = shiba_root_ext_word(regs, pos, &word);
++			if (ret)
++				return ret;
++			if ((!i && word != 0x14820001) || word == 0xa5a5144d ||
++			    !PCI_EXT_CAP_VER(word) || !PCI_EXT_CAP_ID(word) ||
++			    PCI_EXT_CAP_ID(word) == 0xffff)
++				return -ENODEV;
++			if (pass && (i >= t->nr_root_ext || word != t->root_ext[i]))
++				return -EAGAIN;
++			t->root_ext[i++] = word;
++			if (PCI_EXT_CAP_ID(word) == PCI_EXT_CAP_ID_DSN)
++				size = PCI_EXT_CAP_DSN_SIZEOF;
++			if (PCI_EXT_CAP_ID(word) == PCI_EXT_CAP_ID_L1SS) {
++				if (l1ss || PCI_EXT_CAP_VER(word) > 2 || pos > 0x6f0)
++					return -EINVAL;
++				l1ss = pos;
++				size = PCI_L1SS_CTL2 + sizeof(word);
++			}
++			next = word >> 20;
++			if (next && next < pos + size)
++				return -EINVAL;
++			pos = next;
++		}
++		if (pass && i != t->nr_root_ext)
++			return -EAGAIN;
++		t->nr_root_ext = i;
++		t->root_l1ss = l1ss;
++	}
++	return 0;
++}
++
++/* The exact endpoint list above fixes its L1 PM Substates offset at 0x240. */
++static int shiba_cfg_l1ss(struct shiba_phy_io *regs, struct shiba_train_trace *t)
++{
++	static const u32 offsets[] = { PCI_L1SS_CAP, PCI_L1SS_CTL1, PCI_L1SS_CTL2 };
++	unsigned int pass, ep, i;
++	u32 word;
++	int ret;
++
++	ret = shiba_root_extcaps(regs, t);
++	if (ret)
++		return ret;
++	for (pass = 0; pass <= 2; pass++) {
++		ret = shiba_cfg_word(regs, PCI_COMMAND, &word);
++		if (ret)
++			return ret;
++		if (word != t->header[1])
++			return -EBUSY;
++		if (pass == 2)
++			break;
++		for (ep = 0; ep < 2; ep++) {
++			u32 pos = ep ? 0x240 : t->root_l1ss;
++
++			if (!pos)
++				continue;
++			for (i = 0; i < ARRAY_SIZE(offsets); i++) {
++				u32 addr = pos + offsets[i];
++
++				if (ep)
++					ret = shiba_cfg_word(regs, addr, &word);
++				else
++					ret = shiba_root_ext_word(regs, addr, &word);
++				if (ret)
++					return ret;
++				if (pass && word != t->l1ss[ep][i])
++					return -EAGAIN;
++				t->l1ss[ep][i] = word;
++			}
++		}
++	}
++	return 0;
++}
++
+ /* The fixed capability chain places Link Control at 0xbc. */
+ #define SHIBA_EP_LINK	(0xac + PCI_EXP_LNKCTL)
+ 
+@@ -5082,6 +5198,21 @@ static void shiba_cfg_report(const struct shiba_phy_io *regs, const struct shiba
+ 			pos = PCI_EXT_CAP_NEXT(t->extcaps[i]);
+ 		}
+ 	}
++	if (regs->l1ss_test) {
++		pr_info("DBI extcaps count=%u passes=2 reads=%u writes=0 cmd=0\n",
++			t->nr_root_ext, 2 * t->nr_root_ext);
++		pos = PCI_CFG_SPACE_SIZE;
++		for (i = 0; i < t->nr_root_ext; i++) {
++			pr_info("DBI ext offset=%03x word=%08x\n", pos, t->root_ext[i]);
++			pos = PCI_EXT_CAP_NEXT(t->root_ext[i]);
++		}
++		if (!t->root_l1ss)
++			pr_info("L1SS root absent\n");
++		for (i = !t->root_l1ss; i < 2; i++)
++			pr_info("L1SS %s offset=%03x cap=%08x ctl1=%08x ctl2=%08x passes=2\n",
++				i ? "ep" : "root", i ? 0x240 : t->root_l1ss,
++				t->l1ss[i][0], t->l1ss[i][1], t->l1ss[i][2]);
++	}
+ 	if (regs->pci) {
+ 		const u32 *root = regs->pci->root;
+ 		const u32 (*pmcsr)[2] = regs->pci->pmcsr;
+@@ -5246,6 +5377,8 @@ static int shiba_cfg_access(struct shiba_phy_io *regs, struct shiba_train_trace
+ 		ret = shiba_cfg_pair(regs, t, t->extcfg);
+ 	if (!ret && regs->extcaps_test)
+ 		ret = shiba_cfg_extcaps(regs, t);
++	if (!ret && regs->l1ss_test)
++		ret = shiba_cfg_l1ss(regs, t);
+ 	if (!ret && regs->pcie_ctl_test)
+ 		ret = shiba_cfg_pcie_ctl(regs, t);
+ 	if (!ret && regs->rcb_test)
+@@ -6271,7 +6404,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			regs.rom_size_test = request == SHIBA_WLAN_ROM_SIZE;
+ 			regs.rom_test = request == SHIBA_WLAN_ROM || regs.rom_size_test;
+ 			regs.extcfg_test = request == SHIBA_WLAN_EXTCFG;
+-			regs.extcaps_test = request == SHIBA_WLAN_EXTCAPS;
++			regs.l1ss_test = request == SHIBA_WLAN_L1SS;
++			regs.extcaps_test = regs.l1ss_test || request == SHIBA_WLAN_EXTCAPS;
+ 			regs.rcb_test = request == SHIBA_WLAN_RCB;
+ 			regs.ep_intx_test = request == SHIBA_WLAN_EP_INTX;
+ 			regs.retrain_test = request == SHIBA_WLAN_RETRAIN;
+@@ -6688,6 +6822,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_ROM_SIZE:
+ 	case SHIBA_WLAN_EXTCFG:
+ 	case SHIBA_WLAN_EXTCAPS:
++	case SHIBA_WLAN_L1SS:
+ 	case SHIBA_WLAN_PCIE_CTL:
+ 	case SHIBA_WLAN_RCB:
+ 	case SHIBA_WLAN_EP_INTX:
+@@ -6798,6 +6933,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_ROM_SIZE ? "rom-size " :
+ 			action == SHIBA_WLAN_EXTCFG ? "extcfg " :
+ 			action == SHIBA_WLAN_EXTCAPS ? "extcaps " :
++			action == SHIBA_WLAN_L1SS ? "l1ss " :
+ 			action == SHIBA_WLAN_PCIE_CTL ? "pcie-ctl " :
+ 			action == SHIBA_WLAN_RCB ? "rcb " :
+ 			action == SHIBA_WLAN_EP_INTX ? "ep-intx " :
+@@ -7378,6 +7514,12 @@ static int shiba_wlan_extcaps_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_extcaps_fops, NULL, shiba_wlan_extcaps_set, "%llu\n");
+ 
++static int shiba_wlan_l1ss_set(void *unused, u64 value)
++{
++	return shiba_wlan_trigger(SHIBA_WLAN_L1SS, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_l1ss_fops, NULL, shiba_wlan_l1ss_set, "%llu\n");
++
+ static int shiba_wlan_pcie_ctl_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_PCIE_CTL, value);

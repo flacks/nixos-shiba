@@ -43,6 +43,8 @@
 #define TEST_ACTION SHIBA_WLAN_ROM
 #elif defined(HOST_EXTCFG)
 #define TEST_ACTION SHIBA_WLAN_EXTCFG
+#elif defined(HOST_L1SS)
+#define TEST_ACTION SHIBA_WLAN_L1SS
 #elif defined(HOST_EXTCAPS)
 #define TEST_ACTION SHIBA_WLAN_EXTCAPS
 #elif defined(HOST_PME)
@@ -512,7 +514,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->rom_size_test == (TEST_ACTION == SHIBA_WLAN_ROM_SIZE));
     assert(regs->rom_test == (TEST_ACTION == SHIBA_WLAN_ROM || regs->rom_size_test));
     assert(regs->extcfg_test == (TEST_ACTION == SHIBA_WLAN_EXTCFG));
-    assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS));
+    assert(regs->l1ss_test == (TEST_ACTION == SHIBA_WLAN_L1SS));
+    assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS || regs->l1ss_test));
     assert(regs->pme_test == (TEST_ACTION == SHIBA_WLAN_PME));
     assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ || regs->pme_test));
     assert(regs->rcb_test == (TEST_ACTION == SHIBA_WLAN_RCB));
@@ -1012,6 +1015,8 @@ int main(void)
     name = "PCI expansion ROM base and interrupt line";
 #elif defined(HOST_EXTCFG)
     name = "extended configuration header";
+#elif defined(HOST_L1SS)
+    name = "L1SS timing";
 #elif defined(HOST_EXTCAPS)
     name = "extended capability list";
 #elif defined(HOST_PME)

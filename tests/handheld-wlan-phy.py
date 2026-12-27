@@ -56,6 +56,7 @@ assert 'debugfs_create_file("shiba-wlan-rom", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rom-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcfg", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-extcaps", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-l1ss", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rcb", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-ep-intx", 0200,' in source
@@ -3161,6 +3162,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_EXTCAPS", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_EXTCAPS", "-DHOST_L1SS", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
@@ -3980,6 +3984,35 @@ ext_list = extcaps_report([ext_first, (0x13c, 0x14810003), (0x148, 0xffc10018), 
 ext_long = extcaps_report([ext_first, *((i, ((i+16) << 20) | 0x10018)
                                       for i in range(0x13c, 0x21c, 16)), (0x21c, 0x00010018)])
 valid += (ext_short, ext_list, ext_long)
+
+ep_l1 = extcaps_report([ext_first, (0x13c, 0x15010003), (0x150, 0x16010004),
+                        (0x160, 0x1b010002), (0x1b0, 0x22010018), (0x220, 0x24010015),
+                        (0x240, 0x3001001e), (0x300, 0x00010019)])
+l1_report = [*ep_l1[:21], "DBI extcaps count=4 passes=2 reads=8 writes=0 cmd=0",
+             "DBI ext offset=100 word=14820001", "DBI ext offset=148 word=15410003",
+             "DBI ext offset=154 word=1641001e", "DBI ext offset=164 word=00010018",
+             "L1SS root offset=154 cap=0001081f ctl1=00000000 ctl2=00000008 passes=2",
+             "L1SS ep offset=240 cap=0002041e ctl1=00000400 ctl2=00000010 passes=2",
+             *ep_l1[21:-2], ep_l1[-2].replace(" extcaps ", " l1ss "), perst]
+l1_absent = l1_report.copy()
+l1_absent[24] = "DBI ext offset=154 word=16410015"
+l1_absent[26] = "L1SS root absent"
+valid += (l1_report, l1_absent)
+invalid += ([*l1_report[:21], "cfg-l1ss", *l1_report[28:]],
+            [*l1_report[:12], "cfg-extcaps", *l1_report[21:]],
+            [*l1_report[:26], "L1SS root absent", *l1_report[27:]])
+for n in range(21, 28):
+    invalid += (l1_report[:n] + l1_report[n+1:],)
+for n, before, after in [(19, "3001001e", "30010015"), (21, "reads=8", "reads=7"),
+                         (22, "1482", "1481"), (23, "1541", "1501"), (24, "1641", "1601"),
+                         (24, "1641", "7001"), (24, "1641", "1643"), (25, "10018", "1001e"),
+                         (25, "0001", "1801"), (26, "154", "158"), (27, "240", "244"),
+                         (26, "0001081f", "ffffffff"), (27, "00000400", "0000040"),
+                         (26, "00000008", "0000000x"), (27, "passes=2", "passes=1")]:
+    bad = l1_report.copy()
+    bad[n] = bad[n].replace(before, after)
+    assert bad != l1_report
+    invalid += (bad,)
 for index, old, new in ((8, "fe03", "fe02"), (11, "00020010", "00010010"),
                         (12, "444414e4", "444414e5"), (12, "count=4", "count=04"),
                         (12, "passes=2", "passes=1"), (12, "reads=13", "reads=12"),
@@ -4626,6 +4659,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "pci-read": [pci_report, pci_zero, pci_msix],
                     "pme": [pme_report],
                     "extcaps": [ext_short, ext_list, ext_long],
+                    "l1ss": [l1_report, l1_absent],
                     "selector": [selector_report, selector_zero], "page": [page_report],
                     "chipid": [chipid_report], "erom": erom_reports, "oobr": router_reports,
                     "coreinfo": core_reports, "erom1": [table], "erom2": [interfaces, limit_report],
