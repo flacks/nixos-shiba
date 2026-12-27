@@ -1,9 +1,9 @@
 # Shiba suspend-to-idle in RAM
 
-The Pixel 8 completed three timer wakes with the bounded boot feeder
-and three with the same watchdog driver as the Wi-Fi kernel. The live
-watchdog counted down through each wait. These Linux 7.3-rc7 tests
-establish a baseline for the
+The Pixel 8 completed three timer wakes in each of three Linux 7.3-rc7
+builds. The second build added the installed watchdog driver. The third
+added 13 pin controllers and verified all 56 GPIO banks before and
+after sleep. These tests establish a baseline for the
 [Wi-Fi client](wlan-driver.md#cold-start-and-station-pause).
 The installed system still runs with suspend disabled.
 
@@ -60,12 +60,42 @@ To exercise the driver paths on the host, run
 revision. The tests cover stock and translated PMU nodes, invalid
 watchdog states and the counter thresholds on entry and return.
 
+## Pin controller setup
+
+The [third kernel](https://git.4ray.co/jean/linux-shiba/src/commit/00e4841747e528243c23d842986e7c356e850930/drivers/pinctrl/samsung/pinctrl-samsung.c)
+registers the [Zuma pin controllers](pinctrl.md) using the stock
+device tree. It leaves external IRQ handlers unregistered and rejects
+GPIO requests, pin mux changes and pin configuration access. Both
+late suspend and early resume require the synchronous RAM test owner.
+There is no pad power transition in this experiment. The callbacks
+skip the generic clock and pin register accesses and log the bank
+and pin counts. Fixed regulators stay disabled to protect the
+`ufs-vcc` supply.
+
+PID 1 checks the bound platform devices before the freezer control and
+after each of the six stages. For every controller it compares each
+GPIO chip's `of_node` with an expected child of that controller by
+filesystem device and inode. The [bank map](../tests/fixtures/zuma-pinctrl.json)
+comes from the existing pinctrl audit. GPIO chip numbering and probe
+order can vary. The serial checker also requires an entry and return
+record for every controller on the platform control and each idle
+cycle. The freezer and device controls end before late suspend.
+
+Run `python3 -IB tests/ram-pinctrl.py` to exercise the init check on a
+temporary model. Run `python3 -IB tests/pinctrl-ranges.py "$linux"`
+to test failed-probe cleanup in the Samsung driver. A partial probe
+can leave banks without ranges. The driver now removes only the
+ranges it added.
+
 ## Reproduce the build
 
-For the core watchdog build, use `linux-shiba` at
-`f171a37b11b61773ba8e49e2be1209a95dd3bd23`. To reproduce the first
-test, use `05a52b68d72e1270bf45b4768153b93f11eb02c2` and omit
-`--core-watchdog`.
+Use the kernel revision and builder option for the desired test.
+
+| Profile | linux-shiba commit | Option |
+| --- | --- | --- |
+| Boot feeder | `05a52b68d72e1270bf45b4768153b93f11eb02c2` | Omit |
+| Watchdog core | `f171a37b11b61773ba8e49e2be1209a95dd3bd23` | `--core-watchdog` |
+| Pin controllers | `00e4841747e528243c23d842986e7c356e850930` | `--pinctrl` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -80,17 +110,18 @@ repositories.
 export CROSS_COMPILE=aarch64-unknown-linux-gnu-
 export STATIC_LIBDIR=/absolute/path/to/arm64-static-libc/lib
 work=$(mktemp -d)
-bash tools/shiba-ram-sleep-build.sh --core-watchdog "$linux" "$work/build" "$audit" "$work/boot.img"
+bash tools/shiba-ram-sleep-build.sh --pinctrl "$linux" "$work/build" "$audit" "$work/boot.img"
 ```
 
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean core watchdog builds produced the same image.
+access. Two clean builds matched for each of the last two profiles.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
 | Boot feeder | 2,359,296 | `1a09c3d70c43b4ef638eab893ed4be54315657a50fb6f86dda0a9b8e118bc4cd` |
 | Watchdog core | 2,387,968 | `5fed75d01bb4a0049b632be3ad69dccebb80158670d1314fbcc0889d3d970c47` |
+| Pin controllers | 2,387,968 | `5a01ca740f076e24a76e0da6149787d6658fcb7aa12ece14ff2059444a88cc06` |
 
 ## Handset results
 
@@ -107,7 +138,7 @@ For one private UART capture starting before the RAM kernel and
 ending after the installed kernel starts, run
 `python3 -IB tests/ram-sleep.py "$capture"`. The checker requires
 ordered control and wake records, watchdog observations and a normal
-restart. For the core profile it also checks the duration between
+restart. For either core watchdog profile it also checks the duration between
 counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. The output contains only measurements.
@@ -151,12 +182,36 @@ and time synchronization passed. The wireless interface reported
 zero errors and drops. All 36 boot ranges, misc and both slot records
 matched the preflight.
 
+### Pin controllers
+
+| Stage | Timer to wake | Complete state write | Counter decrease in ticks |
+| --- | ---: | ---: | ---: |
+| Freezer control | — | 5142 ms | 5624 |
+| Device control | — | 5179 ms | 5668 |
+| Platform control | — | 5339 ms | 5843 |
+| Idle 1 | 2028 ms | 2254 ms | 2476 |
+| Idle 2 | 2023 ms | 2248 ms | 2471 |
+| Idle 3 | 2023 ms | 2249 ms | 2471 |
+
+All seven inventory checks matched. Serial recorded 52 suspend and
+52 resume callbacks with the expected distribution of 203 pins across
+56 banks. The complete times include 26 controller messages per
+late suspend and early resume pair. They do not measure wake latency
+in a production kernel.
+
+B unlocked and joined Wi-Fi automatically after the restart. The phone
+sent 679 Mbit/s and received 874 Mbit/s on the local peer. The wireless
+interface reported zero errors and drops. DNS, HTTPS, time synchronization
+and the USB management route passed. All 36 boot ranges, misc and both
+slot records matched the preflight.
+
 ### Remaining work
 
-The installed kernel still disables suspend. These tests leave CPU
-residency, battery draw, physical wake, firmware sleep and Wi-Fi
-resume open. Next, isolate the [Zuma pin controllers](pinctrl.md)
-in RAM. Keep fixed regulators disabled to protect the UFS supply
-and review pin-state restoration before exercising sleep. Before
-adding PCI, account for shared clocks with UFS and the Wi-Fi
+The installed kernel still disables suspend. Registration alone leaves
+pin retention, interrupt delivery and physical wake untested. The
+next storage experiment needs to separate the [UFS handoff](ufs-read-only-stage71.md)
+from USB and preserve the inherited supply before enabling the
+storage controller. Keep the root in RAM for read-only tests.
+Before adding PCI, account for shared clocks with UFS and the Wi-Fi
 host's [active-host suspend guard](wlan-host.md#suspend-guard).
+CPU residency, battery draw, firmware sleep and Wi-Fi resume remain open.

@@ -15,10 +15,12 @@ passed. Runtime GPIO IRQ delivery remains unqualified.
 The first implementation has all 13 controllers / 56 banks, standard GPIO IRQs
 on HSI/PERIC and per-pin runtime IRQs on ALIVE/CUSTOM/FAR. GSA has no parent IRQ
 routing in the stock DT and exposes GPIO/pinmux only. `CONFIG_PINCTRL_ZUMA`
-defaults off and requires `!PM_SLEEP`: sparse wake masks, PMU retention and
-suspend remain unimplemented. The dedicated Zuma IRQ chip has no wake callback;
-other Exynos chips retain their existing selection. Filter settings are inherited,
-not reprogrammed. Registration alone does not prove GPIO interrupt delivery.
+defaults off. Runtime users still require `!PM_SLEEP`. The isolated
+[RAM timer test](ram-sleep.md#pin-controllers) registers providers with
+GPIO requests and interrupt setup disabled. Sparse wake masks and PMU
+retention remain unimplemented. The dedicated Zuma IRQ chip has no wake
+callback. Other Exynos chips retain their existing selection. The driver
+preserves inherited filter settings. Registration alone does not prove GPIO interrupt delivery.
 
 The bootstrap disables `REGULATOR_FIXED_VOLTAGE`: stock `ufs-vcc` lacks boot-on
 and always-on flags, so its probe could drive `gpp0-1` low once GPIO binds.

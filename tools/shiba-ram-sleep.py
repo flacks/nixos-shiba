@@ -36,11 +36,15 @@ def verify_init(data):
         raise ValueError("Expected a standalone init")
 
 
-def verify(build, init, core_watchdog=False):
+def verify(build, init, core_watchdog=False, pinctrl=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    core_watchdog = core_watchdog or pinctrl
     profile = "core" if core_watchdog else "boot"
-    for fragment in ("config", f"watchdog-{profile}.config"):
+    fragments = ["config", f"watchdog-{profile}.config"]
+    if pinctrl:
+        fragments.append("pinctrl.config")
+    for fragment in fragments:
         subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
                         ROOT / "pkgs/kernel-ram-sleep" / fragment, build / ".config"],
                        check=True, stdout=subprocess.DEVNULL)
@@ -69,7 +73,18 @@ def verify(build, init, core_watchdog=False):
     if core_watchdog:
         offset("s3c2410wdt_zuma_timeleft")
         offset("shiba_ram_s2idle_active")
-    release = b"7.3.0-rc7-shiba-ram-sleep" + (b"2" if core_watchdog else b"1")
+    if (b"CONFIG_PINCTRL_ZUMA=y" in config.splitlines()) != pinctrl:
+        raise ValueError("Unexpected Zuma pinctrl configuration")
+    if pinctrl:
+        for name in ("samsung_pinctrl_suspend", "samsung_pinctrl_resume", "zuma_of_data"):
+            offset(name)
+        if (b"shiba-ram-pins: " not in raw or
+                b"CONFIG_REGULATOR_FIXED_VOLTAGE=y" in config.splitlines()):
+            raise ValueError("Expected isolated pinctrl callbacks")
+    version = 3 if pinctrl else 2 if core_watchdog else 1
+    release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
+    if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
+        raise ValueError("Unexpected kernel profile")
     if raw[56:60] != b"ARMd" or release not in raw:
         raise ValueError("Unexpected kernel")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
@@ -95,14 +110,16 @@ def verify(build, init, core_watchdog=False):
     verify_init(data)
     if (b"/dev/watchdog0\0" in data) != core_watchdog:
         raise ValueError("Init does not match the watchdog profile")
+    if (b"/sys/bus/platform/drivers/samsung-pinctrl\0" in data) != pinctrl:
+        raise ValueError("Init does not match the pinctrl profile")
     return raw
 
 
-def pack(build, init, audit, output, core_watchdog=False):
+def pack(build, init, audit, output, core_watchdog=False, pinctrl=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
-    raw = verify(build, init, core_watchdog)
+    raw = verify(build, init, core_watchdog, pinctrl)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
-    trial = "ram-sleep-2" if core_watchdog else "ram-sleep-1"
+    trial = "ram-sleep-3" if pinctrl else "ram-sleep-2" if core_watchdog else "ram-sleep-1"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline + " reboot=warm"}
@@ -120,7 +137,9 @@ def pack(build, init, audit, output, core_watchdog=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-watchdog", action="store_true")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--core-watchdog", action="store_true")
+    profile.add_argument("--pinctrl", action="store_true")
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

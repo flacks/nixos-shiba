@@ -4,16 +4,22 @@
 set -euo pipefail
 umask 077
 profile=boot
+version=1
 options=()
 defines=()
-if [[ ${1-} == --core-watchdog ]]; then
+if [[ ${1-} == --core-watchdog || ${1-} == --pinctrl ]]; then
     profile=core
-    options+=(--core-watchdog)
+    version=2
+    options+=("$1")
     defines+=(-DSHIBA_CORE_WATCHDOG=1)
+    if [[ $1 == --pinctrl ]]; then
+        version=3
+        defines+=(-DSHIBA_PINCTRL=1 -I.)
+    fi
     shift
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,6 +35,13 @@ fi
 mkdir -m700 -- "$2"
 cd "$2"
 mkdir -p out/usr
+cat "$src/config" "$src/watchdog-$profile.config" >seed
+if [[ $version == 3 ]]; then
+    python3 -IB "$root/tests/pinctrl-zuma.py" "$linux" --self-test
+    python3 -IB "$root/tools/shiba-ram-pins.py" >pin-map.inc
+    cat "$src/pinctrl.config" >>seed
+fi
+printf 'CONFIG_LOCALVERSION="-shiba-ram-sleep%s"\n' "$version" >>seed
 export ARCH=arm64 KBUILD_BUILD_USER=nix KBUILD_BUILD_HOST=builder
 export KBUILD_BUILD_VERSION=1 KBUILD_BUILD_TIMESTAMP=1970-01-01 LOCALVERSION=''
 export RUSTC=false
@@ -43,14 +56,14 @@ fi
 touch -d @0 init
 ./gen_init_cpio -t 0 "$src/files" >out/usr/shiba-sleep.cpio
 kernel=(make -C "$linux" "O=$PWD/out" "-j${JOBS:-4}")
-cat "$src/config" "$src/watchdog-$profile.config" >seed
 "${kernel[@]}" KCONFIG_ALLCONFIG="$PWD/seed" allnoconfig
 python3 -IB "$root/pkgs/kernel/verify-config.py" seed out/.config
 cp out/.config baseline
 "${kernel[@]}" olddefconfig
 cmp baseline out/.config
 "${kernel[@]}" CFLAGS_shiba-ram-s2idle.o=-Werror CFLAGS_shiba-boot-wdt-handoff.o=-Werror \
-    CFLAGS_shiba-watchdog-core.o=-Werror CFLAGS_s3c2410_wdt.o=-Werror Image
+    CFLAGS_shiba-watchdog-core.o=-Werror CFLAGS_s3c2410_wdt.o=-Werror \
+    CFLAGS_pinctrl-samsung.o=-Werror Image
 cmp baseline out/.config
 python3 -IB "$root/tools/shiba-ram-sleep.py" --build out --init init \
     "${options[@]}" --audit "$audit" --output "$output" >pack.json

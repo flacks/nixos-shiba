@@ -14,6 +14,10 @@
 
 static int logfd;
 
+#ifdef SHIBA_PINCTRL
+#include "pinctrl.h"
+#endif
+
 static bool read_attr(const char *path, const char *expected)
 {
 	char buf[128];
@@ -116,6 +120,10 @@ static bool run(void)
 	if (watchdog < 0 || !read_attr(WDT "state", "active\n"))
 		return false;
 #endif
+#ifdef SHIBA_PINCTRL
+	if (!check_pins(PIN_DRIVER, 0))
+		return false;
+#endif
 	for (unsigned int i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
 		long start, elapsed;
 		bool idle = !strcmp(stages[i].mode, "none");
@@ -146,6 +154,10 @@ static bool run(void)
 		    (before - after) * 1000L < elapsed - 1100 ||
 		    (before - after) * 1000L > elapsed + 1100 ||
 		    !read_attr(WDT "state", "active\n"))
+			return false;
+#endif
+#ifdef SHIBA_PINCTRL
+		if (!check_pins(PIN_DRIVER, i + 1))
 			return false;
 #endif
 		if (elapsed < (idle ? 1900 : 4500) || elapsed > 8500 ||

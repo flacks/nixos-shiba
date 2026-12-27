@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import runpy
 
 
 def require(ok, message):
@@ -40,15 +41,29 @@ def countdown(samples):
     return samples[0][1] - samples[-1][1]
 
 
+def check_controllers(events, providers, phase):
+    expected = {f"samsung-pinctrl {device}: shiba-ram-pins: {phase} "
+                f"banks={len(banks)} pins={sum(banks.values())}"
+                for device, banks in providers.items()}
+    while expected:
+        line = next(events, None)
+        require(line in expected, f"Missing, duplicate or invalid pinctrl {phase} callback")
+        expected.remove(line)
+
+
 def report(capture):
     lines = capture.decode(errors="replace").splitlines()
     boots = [i for i, line in enumerate(lines) if line.startswith("Linux version ")]
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([12]) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([123]) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
-    core = version[1] == "2"
+    core = version[1] in ("2", "3")
+    pins = version[1] == "3"
+    if pins:
+        helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
+        providers = runpy.run_path(str(helper))["providers"]()
     window = lines[boots[0]:boots[1]]
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING: CPU:|Oops:|"
                               r"shiba-wdt-handoff: (?:expired|stopped|refused)", line)
@@ -67,7 +82,7 @@ def report(capture):
 
     records = [line.removeprefix(DRIVER) for line in window if line.startswith(
         ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:"))
-        or "SHIBA_WDT_" in line or "shiba-cl0:" in line]
+        or "SHIBA_WDT_" in line or "shiba-cl0:" in line or "shiba-ram-pins:" in line]
     if core:
         # Any watchdog-core startup reloads precede the handoff to PID 1.
         while records and records[0].startswith("SHIBA_WDT_PING_WRITE "):
@@ -84,6 +99,8 @@ def report(capture):
     expect("shiba-ram-init: start")
     if core:
         reload(False)
+    if pins:
+        expect("shiba-ram-init: pins step=0 controllers=13 banks=56")
     elapsed, timers, drops = [], [], []
     for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
         expect(f"shiba-ram-init: step={step} test={mode}")
@@ -95,8 +112,12 @@ def report(capture):
         if core and step > 1:
             samples.append(core_sample(events))
             expect(f"shiba-cl0: suspend left={samples[-1][2]}")
+        if pins and step >= 3:
+            check_controllers(events, providers, "suspend")
         if step <= 3:
             expect("PM: suspend debug: Waiting for 5 second(s).")
+        if pins and step >= 3:
+            check_controllers(events, providers, "resume")
         if core and step > 1:
             samples.append(core_sample(events))
             expect(f"shiba-cl0: resume left={samples[-1][2]}")
@@ -117,11 +138,16 @@ def report(capture):
             interval = (samples[-1][0] - samples[0][0]) / 1_000_000
             require(abs(interval - elapsed[-1]) < 100, "Samples do not bracket suspend")
             drops.append(countdown(samples))
+        if pins:
+            expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
     watchdog = ({"stage_reloads": len(drops), "countdown_ticks": drops} if core else
                 {"watchdog_feeds": len(feeds)})
+    if pins:
+        watchdog.update(controllers=len(providers), banks=sum(map(len, providers.values())),
+                        callback_pairs=4 * len(providers))
     return {**watchdog, "controls_ms": elapsed[:3],
             "timer_ms": timers, "round_trip_ms": elapsed[3:]}
 
