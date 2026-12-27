@@ -32,23 +32,25 @@ def verify_init(data):
     if start < 64 or size != 56 or not count or start + count * size > len(data):
         raise ValueError("Invalid ELF program headers")
     kinds = {struct.unpack_from("<I", data, start + n * size)[0] for n in range(count)}
-    # The RAM root has no interpreter or shared libraries.
+    # PID 1 itself must never rely on an interpreter or shared libraries.
     if 1 not in kinds or 3 in kinds:  # PT_LOAD, PT_INTERP
         raise ValueError("Expected a standalone init")
 
 
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                    wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False, radio=False):
+                    wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False, radio=False, station=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
+              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station)
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
-           wlan_attach=False, radio=None):
+           wlan_attach=False, radio=None, station=None):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if station is not None and (not station or radio is None):
+        raise ValueError("Expected radio and station inputs")
     if radio is not None and (not radio or wlan_resources or wlan_attach):
         raise ValueError("Expected only the radio profile and its inputs")
     wlan_restart = wlan_restart or wlan_resources or wlan_attach or radio is not None
@@ -61,6 +63,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     profile = "core" if core_watchdog else "boot"
     fragments = ["config", f"watchdog-{profile}.config"]
     if wlan_attach or radio is not None:
+        fragments.append("wlan-station.config" if station is not None else "wlan-no-ip.config")
         fragments.extend(("wlan-client.config", "wlan-attach.config" if wlan_attach else "wlan-radio.config"))
     else:
         fragments.append("no-net.config")
@@ -121,7 +124,11 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                              "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
                              "SHIBA_WLAN_RETAIN_TEST", "SHIBA_WLAN_RELEASE_TEST",
                              "SHIBA_WLAN_HOST", "SHIBA_WLAN_MSI"})
-            forbidden = {"PCI_LOCKLESS_CONFIG", "PCI_HOST_GENERIC", "INET", "IPV6", "PACKET"}
+            forbidden = {"PCI_LOCKLESS_CONFIG", "PCI_HOST_GENERIC", "IPV6"}
+            if station is None:
+                forbidden.update({"INET", "PACKET", "UNIX"})
+            else:
+                expected.update({"SHIBA_RAM_WLAN_STATION_PROFILE", "SHIBA_RAM_WLAN_STATION"})
             if not wlan_attach and radio is None:
                 forbidden.update({"WLAN", "WIRELESS"})
             if enabled & forbidden:
@@ -196,7 +203,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                 b"shiba-ram-ufs: gph5-" not in raw or b"shiba-ram-ufs: gpp0-1" not in raw):
             raise ValueError("Missing UFS read-only policy or retention check")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station)
     release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
@@ -214,6 +221,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if radio is not None:
         import shiba_ram_radio
         allowed.update(shiba_ram_radio.verify(files, radio))
+    if station is not None:
+        allowed.update(shiba_ram_radio.verify_station(files, station))
     if set(files) != allowed:
         raise ValueError("Unexpected RAM filesystem contents")
     if any(files[name].mode != (stat.S_IFDIR | 0o755) for name in ("dev", "sys")):
@@ -248,13 +257,25 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             (b"shiba-ram-init: radio cycle=" in data) != (radio is not None) or
             (b"/sys/kernel/shiba_wifi_activate\0" in data) != (wlan_attach or radio is not None)):
         raise ValueError("Init does not match the DHD profile")
+    for marker in (b"shiba-ram-init: station cycle=", b"/bin/wpa_supplicant\0", b"/station.conf\0"):
+        if (marker in data) != (station is not None):
+            raise ValueError("Init does not match the station profile")
     return raw
 
 
 def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
          hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
-         wlan_attach=False, wlan_radio_us=None, regdb=None):
+         wlan_attach=False, wlan_radio_us=None, regdb=None, wlan_station_us=None, station_tools=None):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
+    station = None
+    if (wlan_station_us is None) != (station_tools is None):
+        raise ValueError("Expected both the station session and public tools")
+    if wlan_station_us is not None:
+        if wlan_radio_us is not None:
+            raise ValueError("Expected only one radio mode")
+        import shiba_ram_radio
+        wlan_radio_us, session = wlan_station_us
+        station = shiba_ram_radio.station_files(station_tools, session)
     if (wlan_radio_us is None) != (regdb is None):
         raise ValueError("Provide both the private firmware and the regulatory database")
     radio = None
@@ -263,10 +284,10 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
         shiba_ram_radio.check_destination(output)
         radio = shiba_ram_radio.inputs(wlan_radio_us, regdb)
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                 wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
+                 wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if version >= 7:
@@ -298,6 +319,8 @@ if __name__ == "__main__":
     profile.add_argument("--wlan-resources", action="store_true")
     profile.add_argument("--wlan-attach", action="store_true")
     profile.add_argument("--wlan-radio-us", type=Path)
+    profile.add_argument("--wlan-station-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
+    parser.add_argument("--station-tools", type=Path)
     parser.add_argument("--regdb", type=Path)
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)

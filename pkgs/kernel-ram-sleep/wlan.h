@@ -141,6 +141,12 @@ static bool wlan_radio(unsigned int cycle)
 	if (!wlan_detached() || !write_attr("/sys/kernel/shiba_wifi_activate", "US"))
 		return false;
 	down = wlan_station_down();
+#ifdef SHIBA_WLAN_STATION
+	down = down && wlan_station(cycle) && wlan_station_down();
+	if (down)
+		dprintf(logfd, "<5>shiba-ram-init: station cycle=%u associated=1 echoes=8 disconnected=1 down=1\n",
+			cycle);
+#endif
 	/* Even if the live check failed, request synchronous client release. */
 	if (!write_attr("/sys/kernel/shiba_wifi_activate", "stop") || !down || !wlan_detached())
 		return false;

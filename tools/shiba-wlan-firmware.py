@@ -20,10 +20,10 @@ RELEASE = "2026121001"
 VARIANTS = runpy.run_path(str(Path(__file__).resolve().with_name("shiba-wlan-layout.py")))["VARIANTS"]
 
 
-def check_destination(output):
+def check_private_path(output):
     parent = output.parent
     if (not output.is_absolute() or output.name in ("", ".", "..") or
-            parent.resolve(strict=True) != parent or os.path.lexists(output)):
+            parent.resolve(strict=True) != parent):
         raise ValueError("Use a new absolute directory without symlinks")
     info = parent.stat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or
@@ -36,6 +36,12 @@ def check_destination(output):
         if (any(os.path.lexists(folder / name) for name in (".git", ".hg", ".svn", ".jj")) or
                 ((folder / "HEAD").exists() and (folder / "objects").is_dir())):
             raise ValueError("Keep firmware outside repositories")
+
+
+def check_destination(output):
+    check_private_path(output)
+    if os.path.lexists(output):
+        raise ValueError("Output already exists")
 
 
 def debugfs(image, command):

@@ -52,10 +52,6 @@ static bool write_attr(const char *path, const char *value)
 	return false;
 }
 
-#ifdef SHIBA_WLAN_TEST
-#include "wlan.h"
-#endif
-
 static long now_ms(void)
 {
 	struct timespec ts;
@@ -64,6 +60,13 @@ static long now_ms(void)
 		return -1;
 	return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+
+#ifdef SHIBA_WLAN_STATION
+#include "station.h"
+#endif
+#ifdef SHIBA_WLAN_TEST
+#include "wlan.h"
+#endif
 
 #ifdef SHIBA_CORE_WATCHDOG
 #define WDT "/sys/class/watchdog/watchdog0/"
@@ -133,6 +136,10 @@ static bool run(void)
 #endif
 #ifdef SHIBA_UFS
 	if (!check_ufs(0))
+		return false;
+#endif
+#ifdef SHIBA_WLAN_STATION
+	if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL))
 		return false;
 #endif
 #ifdef SHIBA_WLAN_TEST

@@ -13,7 +13,9 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 wifi = runpy.run_path(str(TOOLS / "shiba-wifi.py"))
-check_destination = runpy.run_path(str(TOOLS / "shiba-wlan-firmware.py"))["check_destination"]
+firmware_paths = runpy.run_path(str(TOOLS / "shiba-wlan-firmware.py"))
+check_destination = firmware_paths["check_destination"]
+check_private_path = firmware_paths["check_private_path"]
 DB = ("regulatory.db", "regulatory.db.p7s")
 
 
@@ -46,7 +48,33 @@ def verify(entries, expected):
     return {"lib", "lib/firmware"} | {"lib/firmware/" + name for name in expected}
 
 
-def stage(firmware, regdb):
+def station_files(folder, session):
+    programs = runpy.run_path(str(TOOLS / "shiba_ram_station.py"))["tools"](folder)
+    config = runpy.run_path(str(TOOLS / "shiba_ram_lab.py"))["client"](session)
+    entries = {"/run": (0o700, None), "/proc": (0o700, None), "/tmp": (0o700, None)}
+    for name, data in programs.items():
+        for parent in Path(name).parents:
+            if parent != Path("/"):
+                entries[str(parent)] = (0o700, None)
+        entries[name] = (0o500, data)
+    entries["/station.conf"] = (0o400, config)
+    return entries
+
+
+def verify_station(entries, expected):
+    allowed = set()
+    for name, (mode, data) in expected.items():
+        path = name.removeprefix("/")
+        record = entries.get(path)
+        kind = stat.S_IFDIR if data is None else stat.S_IFREG
+        if (not record or record.mode != kind | mode or record.content() != (data or b"") or
+                (data is not None and record.links != 1) or int(record.encoded[22:38], 16)):
+            raise ValueError("Unexpected station archive record")
+        allowed.add(path)
+    return allowed
+
+
+def stage(firmware, regdb, station=None):
     root = Path.cwd()
     archive = root / "out/usr/shiba-sleep.cpio"
     check_destination(archive)
@@ -60,6 +88,13 @@ def stage(firmware, regdb):
         for name, data in files.items():
             (tmp / name).write_bytes(data)
             lines.append(f"file /lib/firmware/{name} {tmp.name}/{name} 0400 0 0")
+        if station:
+            for index, (path, (mode, data)) in enumerate(sorted(station_files(*station).items())):
+                if data is None:
+                    lines.append(f"dir {path} {mode:04o} 0 0")
+                else:
+                    (tmp / str(index)).write_bytes(data)
+                    lines.append(f"file {path} {tmp.name}/{index} {mode:04o} 0 0")
         spec = tmp / "files"
         spec.write_text("\n".join(lines) + "\n")
         with archive.open("xb") as stream:
@@ -72,9 +107,10 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", type=Path, nargs=2, metavar=("BUILD", "IMAGE"))
     action.add_argument("--stage", type=Path, nargs=2, metavar=("FIRMWARE", "REGDB"))
+    parser.add_argument("--station", type=Path, nargs=2, metavar=("TOOLS", "SESSION"))
     args = parser.parse_args()
     if args.check:
         for destination in args.check:
             check_destination(destination)
     else:
-        stage(*args.stage)
+        stage(*args.stage, args.station)

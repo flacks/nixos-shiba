@@ -54,21 +54,25 @@
     packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
-        # Both outputs contain only public DHD sources. Private inputs are
+        # RAM outputs contain only public DHD sources. Private inputs are
         # handled separately by the workstation RAM image builder.
-        ramDriver = name: patch: pkgs.runCommand name {
+        ramDriver = name: patches: pkgs.runCommand name {
           nativeBuildInputs = [ pkgs.patch ];
         } ((import ./pkgs/bcm4398/source.nix {
           inherit (pkgs) fetchzip;
           runtime = true;
           target = "$out";
         }) + ''
-          patch -d "$out" -p1 --fuzz=0 < ${patch}
+          ${nixpkgs.lib.concatMapStringsSep "\n" (p: "patch -d \"$out\" -p1 --fuzz=0 < ${p}") patches}
         '');
       in
       nixpkgs.lib.optionalAttrs (system == "aarch64-linux") (import ./packages.nix { inherit inputs; }) // {
-        bcm4398-ram-source = ramDriver "shiba-bcm4398-ram-source" ./pkgs/bcm4398/shiba-ram-attach.patch;
-        bcm4398-ram-radio = ramDriver "shiba-bcm4398-ram-radio" ./pkgs/bcm4398/shiba-ram-radio.patch;
+        bcm4398-ram-source = ramDriver "shiba-bcm4398-ram-source" [ ./pkgs/bcm4398/shiba-ram-attach.patch ];
+        bcm4398-ram-radio = ramDriver "shiba-bcm4398-ram-radio" [ ./pkgs/bcm4398/shiba-ram-radio.patch ];
+        bcm4398-ram-station = ramDriver "shiba-bcm4398-ram-station" [
+          ./pkgs/bcm4398/shiba-ram-radio.patch
+          ./pkgs/bcm4398/shiba-ram-carrier.patch
+        ];
         shiba-stock-boot-audit = pkgs.writeShellApplication {
           name = "shiba-stock-boot-audit";
           runtimeInputs = with pkgs; [ android-tools dtc openssh openssl python3 ];

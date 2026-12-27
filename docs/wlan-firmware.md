@@ -54,7 +54,9 @@ This step runs entirely on the host. The installed system loads these
 files only after unlocking the encrypted root. Boot recovery is
 independent of Wi-Fi.
 
-The separate [RAM radio test](ram-sleep.md#radio-firmware) embeds
-the files in a temporary kernel to test shutdown without mounting
-storage. Keep that image and all intermediate files private. Do not
-install it or place the inputs, build tree or output in a flake.
+The [RAM radio](ram-sleep.md#radio-firmware) and
+[isolated station](ram-sleep.md#isolated-station) tests embed the
+files in a temporary kernel to test shutdown without mounting storage.
+The station image also contains a disposable test credential. Keep
+these images and intermediate files private and remove them after use.
+Do not install them or place inputs, build trees or output in a flake.

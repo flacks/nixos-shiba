@@ -57,7 +57,7 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]|10|11) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]|1[0-2]) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
     core = int(version[1]) >= 2
     pins = int(version[1]) >= 3
@@ -68,7 +68,8 @@ def report(capture):
     restart = int(version[1]) >= 8
     resources = version[1] == "9"
     attach = version[1] == "10"
-    radio = version[1] == "11"
+    station = version[1] == "12"
+    radio = version[1] == "11" or station
     host_mode = "sleep" if device_sleep else "active"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
@@ -98,7 +99,7 @@ def report(capture):
             require(line.startswith(f"shiba-wdt-handoff: feed={n} "), "Watchdog sequence changed")
 
     if wlan:
-        fault = re.compile(r"(?i)(?:13120000\.pcie|PCI|MSI|BCM4398|WLAN).*"
+        fault = re.compile(r"(?i)(?:13120000\.pcie|PCI|MSI|BCM4398|WLAN|station (?:link )?stop).*"
                            r"(?:failed|timeout|timed out|error|refused|pinned until reboot)")
         require(not any(fault.search(line) for line in window), "Unexpected PCIe event")
         if resources or attach or radio:
@@ -148,8 +149,11 @@ def report(capture):
         expect(host + "BCM4398 online, PCI memory enabled, bus mastering disabled")
         if radio:
             for event in ("activation started", "starting firmware", "firmware country verified",
-                          "activation complete", "radio released"):
+                          "activation complete"):
                 expect("shiba wlan: " + event)
+            if station:
+                expect(f"shiba-ram-init: station cycle={n} associated=1 echoes=8 disconnected=1 down=1")
+            expect("shiba wlan: radio released")
             expect(f"shiba-ram-init: radio cycle={n} down=1 released=1")
         if attach:
             for event in ("activation started", "preflight entering PCI setup",
@@ -277,6 +281,8 @@ def report(capture):
         watchdog.update(wlan_client_attaches=2, wlan_client_releases=2)
     if radio:
         watchdog.update(wlan_firmware_cycles=2, wlan_irq_cycles=2, wlan_dma_drains=2)
+    if station:
+        watchdog.update(wlan_associations=2, wlan_disconnects=2, wlan_udp_echoes=16)
     if resources:
         watchdog.update(wlan_dma_preflights=2, wlan_msi_preflights=2, wlan_resource_unbinds=2)
     return {**watchdog, "controls_ms": elapsed[:3],

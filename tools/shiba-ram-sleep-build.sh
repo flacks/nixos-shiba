@@ -19,6 +19,7 @@ case ${1-} in
     --wlan-resources) version=9 ;;
     --wlan-attach) version=10 ;;
     --wlan-radio-us) version=11 ;;
+    --wlan-station-us) version=12 ;;
 esac
 if (( version >= 2 )); then
     profile=core
@@ -48,14 +49,20 @@ if (( version == 9 )); then
     defines+=(-DSHIBA_WLAN_RESOURCES=1)
 elif (( version == 10 )); then
     defines+=(-DSHIBA_WLAN_ATTACH=1)
-elif (( version == 11 )); then
+elif (( version >= 11 )); then
     ulimit -c 0
     defines+=(-DSHIBA_WLAN_RADIO=1)
     firmware=${1:?Missing private US firmware directory}
     shift
+    station=()
+    if (( version == 12 )); then
+        defines+=(-DSHIBA_WLAN_STATION=1)
+        session=${1:?Missing disposable station session}
+        shift
+    fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -68,7 +75,7 @@ if [[ -e $output || -L $output ]]; then
     echo "Output path already exists" >&2
     exit 1
 fi
-if (( version == 11 )); then
+if (( version >= 11 )); then
     python3 -IB "$root/tools/shiba_ram_radio.py" --check "$2" "$output"
 fi
 mkdir -m700 -- "$2"
@@ -77,11 +84,19 @@ mkdir -p out/usr
 cat "$src/config" "$src/watchdog-$profile.config" >seed
 if (( version >= 10 )); then
     driver_profile=bcm4398-ram-source
-    if (( version == 11 )); then
+    if (( version >= 11 )); then
         driver_profile=bcm4398-ram-radio
         regdb=$(nix build --no-link --no-write-lock-file --print-out-paths \
             "$root#packages.aarch64-linux.shiba-wireless-regdb")
-        options+=("$firmware" --regdb "$regdb")
+        options+=("$firmware")
+        if (( version == 12 )); then
+            driver_profile=bcm4398-ram-station
+            tools=$(nix build --no-link --no-write-lock-file --print-out-paths \
+                "$root#packages.aarch64-linux.shiba-station")
+            station=(--station "$tools" "$session")
+            options+=("$session" --station-tools "$tools")
+        fi
+        options+=(--regdb "$regdb")
     fi
     # Patch a clean snapshot. Never add driver files to the caller's checkout.
     git -C "$linux" diff --quiet HEAD -- || { echo "Commit kernel changes first" >&2; exit 1; }
@@ -96,7 +111,12 @@ if (( version >= 10 )); then
     # The vendor Kbuild otherwise prefixes an absolute $(src) twice with O=.
     kernel_flags=("BCMDHD_ROOT=$linux/drivers/net/wireless/broadcom/bcm4398")
     cat "$src/wlan-client.config" >>seed
-    if (( version == 11 )); then
+    if (( version == 12 )); then
+        cat "$src/wlan-station.config" >>seed
+    else
+        cat "$src/wlan-no-ip.config" >>seed
+    fi
+    if (( version >= 11 )); then
         cat "$src/wlan-radio.config" >>seed
     else
         cat "$src/wlan-attach.config" >>seed
@@ -144,9 +164,9 @@ fi
 "${HOSTCC:-cc}" -O2 "$linux/usr/gen_init_cpio.c" -o gen_init_cpio
 "$cc" -Wall -Wextra -Werror -Os -s -static "${static[@]}" "${defines[@]}" "$src/init.c" -o init
 touch -d @0 init
-if (( version == 11 )); then
+if (( version >= 11 )); then
     export TMPDIR=$PWD
-    python3 -IB "$root/tools/shiba_ram_radio.py" --stage "$firmware" "$regdb"
+    python3 -IB "$root/tools/shiba_ram_radio.py" --stage "$firmware" "$regdb" "${station[@]}"
 else
     ./gen_init_cpio -t 0 "$src/files" >out/usr/shiba-sleep.cpio
 fi
@@ -163,7 +183,7 @@ cmp baseline out/.config
 cmp baseline out/.config
 python3 -IB "$root/tools/shiba-ram-sleep.py" --build out --init init \
     "${options[@]}" --audit "$audit" --output "$output" >pack.json
-if (( version == 11 )); then
+if (( version >= 11 )); then
     echo "Private firmware image verified. Keep the image, build tree and pack.json private."
 else
     cat pack.json

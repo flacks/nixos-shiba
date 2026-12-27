@@ -139,10 +139,11 @@ The [RAM sleep profiles](ram-sleep.md#wi-fi-pcie-host) require the
 host to be stopped for each device suspend. Their test also checks that
 a clean stop releases the UFS reference and the PCI aperture. The
 `--wlan-restart`, [`--wlan-resources`](ram-sleep.md#dma-and-masked-msi),
-[`--wlan-attach`](ram-sleep.md#dhd-attachment) and
-[`--wlan-radio-us`](ram-sleep.md#radio-firmware) profiles permit one
+[`--wlan-attach`](ram-sleep.md#dhd-attachment),
+[`--wlan-radio-us`](ram-sleep.md#radio-firmware) and
+[`--wlan-station-us`](ram-sleep.md#isolated-station) profiles permit one
 more training attempt after the three timer wakes. The driver consumes
-that attempt even if training fails. The last three profiles each
-require a fresh result on the second enumeration. The radio profile
-also checks that DHD handled an interrupt while the endpoint was
+that attempt even if training fails. The last four profiles each
+require a fresh result on the second enumeration. Both profiles that
+load firmware also check that DHD handled an interrupt while the endpoint was
 active and drained DMA before the PCI devices were removed.

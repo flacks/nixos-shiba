@@ -1,6 +1,6 @@
 # Shiba suspend-to-idle in RAM
 
-Eleven Linux 7.3-rc7 builds each completed three timer wakes on the
+Twelve Linux 7.3-rc7 builds each completed three timer wakes on the
 Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
 after sleep. The fourth paused and resumed read-only storage with
@@ -14,7 +14,9 @@ a masked interrupt vector on both enumerations. The tenth ran the
 [Broadcom client](wlan-driver.md) through attachment, MSI setup and
 cleanup both before sleep and after the final storage read. The
 eleventh started firmware with the interface down and verified
-interrupt delivery and DMA shutdown on both enumerations.
+interrupt delivery and DMA shutdown on both enumerations. The twelfth
+associated with an isolated access point on each enumeration, tested
+bidirectional traffic, disconnected and shut down the host.
 The installed system still runs with suspend disabled.
 
 ## What ran
@@ -28,10 +30,11 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 The bootloader supplies the stock device tree. Linux ignores external
-ramdisks and starts one [static executable](../pkgs/kernel-ram-sleep/init.c).
+ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
 normal reboot on completion or a failed check. There is no SSH or
-interactive console in this image.
+interactive console in any of these images. Profile 12 also mounts
+procfs and runs the three station programs from RAM.
 
 The init program checks all nine CPUs and disables asynchronous
 device suspend for this boot. It writes `freeze` to `/sys/power/state`
@@ -219,8 +222,8 @@ checks as the sixth build. The RAM pin policy now also permits GPH3-0
 It checks the bank, pin count, pin functions and allowed levels.
 PCIe ASPM stays off and shared clocks remain available. Profiles
 7 through 10 leave endpoint bus mastering disabled. Profiles 10
-and 11 enable the wireless stack. Only 11 loads Wi-Fi firmware
-and lets the endpoint use DMA.
+through 12 enable the wireless stack. Profiles 11 and 12 load
+Wi-Fi firmware and let the endpoint use DMA.
 
 With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
 before binding only `13120000.pcie`. It verifies the BCM4398 chip ID and
@@ -306,12 +309,12 @@ single-use.
 
 Use [`--wlan-radio-us`](../pkgs/kernel-ram-sleep/wlan-radio.config) only
 with the verified North American hardware and firmware in the US. The
-[radio patch](../pkgs/bcm4398/shiba-ram-radio.patch) is specific to this
-RAM kernel. After each enumeration, PID 1 requests `US` through the
+[radio patch](../pkgs/bcm4398/shiba-ram-radio.patch) is shared by the two
+RAM firmware profiles. After each enumeration, PID 1 requests `US` through the
 same activation attribute as the installed station. DHD loads the
 firmware and checks the country reply. PID 1 verifies the endpoint
-driver, wireless PHY and a clear `IFF_UP` on `wlan0`. There are no
-station credentials, supplicant, packet sockets or IP stack.
+driver, wireless PHY and a clear `IFF_UP` on `wlan0`. Profile 11 has
+no credentials, supplicant, packet sockets or IP stack.
 
 PID 1 requests a synchronous `stop` even if a live check fails.
 The client must release its notifier, PCI driver and network devices.
@@ -321,6 +324,29 @@ left behind. Automatic unbind during host removal cannot count as
 a successful stop. A failed drain retains the DMA buffers until
 restart and prevents sleep. The next enumeration must independently
 pass the same checks after the last storage read.
+
+### Isolated station
+
+The [station profile](../pkgs/kernel-ram-sleep/wlan-station.config)
+adds IPv4, packet sockets and Unix sockets only for a temporary
+2.4 GHz WPA2 test in the US. Its [PID 1 helper](../pkgs/kernel-ram-sleep/station.h)
+brings up `wlan0`, verifies the self-managed US domain on the current
+PHY and requires carrier to be down. It then starts the supplicant
+on channel 6 and checks for completed association, 2437 MHz and
+carrier. Only then does it assign
+`192.0.2.2/30`. There is no DHCP, DNS, default route or IPv6.
+
+Each association must return eight fresh 1,024-byte UDP messages
+unchanged from `192.0.2.1:45454` over `wlan0`. Each message gets at
+most three attempts. PID 1 requests a disconnect, checks the
+supplicant state and carrier independently, removes the address,
+reaps the supplicant and lowers the interface. The radio then follows
+the same shutdown path as profile 11. A failed check stops the test.
+The station driver has a [separate carrier patch](../pkgs/bcm4398/shiba-ram-carrier.patch).
+The original driver left carrier high after disassociation on the
+test network. The patch starts with carrier down, raises it on
+successful station connection and clears it on disconnect and stop.
+The installed driver retains its existing behaviour.
 
 ### Host checks
 
@@ -336,8 +362,8 @@ python3 -IB tests/ram-wlan-restart.py "$linux"
 
 To check how the parser handles incomplete or inconsistent events, run
 `python3 -IB tests/ram-wlan-resources.py "$capture"` on a private serial
-capture from a successful resource test. For the attachment and radio
-profiles use `python3 -IB tests/ram-wlan-attach.py "$capture"` instead.
+capture from a successful resource test. For the DHD profiles
+use `python3 -IB tests/ram-wlan-attach.py "$capture"` instead.
 
 ## Reproduce the build
 
@@ -356,6 +382,7 @@ Use the kernel revision and builder option for the desired test.
 | PCIe resources | `4af71137801082b430025b6973b7707a26fae8c5` | `--wlan-resources` |
 | DHD attachment | `0b32662834eefbc8f62c7f4cab7e5fa6ff2803f1` | `--wlan-attach` |
 | Radio firmware | `ae52e3e82aaffb9ca406b7b821510397bd082c85` | `--wlan-radio-us "$private/firmware"` |
+| Isolated station | `ef254b88a7ee882f5bab20f9c7914d2f1bc78b9c` | `--wlan-station-us "$private/firmware" "$work/session"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -401,10 +428,51 @@ bash tools/shiba-ram-sleep-build.sh --wlan-radio-us "$private/firmware" "$linux"
 python3 -IB tests/ram-wlan-radio-dhd.py "$work/build/linux/drivers/net/wireless/broadcom/bcm4398"
 ```
 
+For the station test, also provide GNU `readelf`. The
+[session generator](../tools/shiba_ram_lab.py) creates a fresh random
+test network name and WPA2 key. **Never use an existing network
+credential.** Keep the session, hostapd file, build directories
+and images together under a private temporary directory outside
+Git and the Nix store. Delete them when the test ends. No station
+credential or private radio file goes through a Nix derivation.
+
+```sh
+work=$(mktemp -d)
+python3 -IB tools/shiba_ram_lab.py "$work/session"
+python3 -IB tools/shiba_ram_lab.py "$work/session" --ap-config "$work/ap.conf"
+tools=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-station)
+python3 -IB tests/ram-station-tools.py "$tools"
+python3 -IB tests/ram-station-lab.py "$tools"
+python3 -IB tests/ram-station.py
+bash tools/shiba-ram-sleep-build.sh --wlan-station-us "$private/firmware" "$work/session" \
+    "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tests/ram-station-carrier.py "$work/build/linux/drivers/net/wireless/broadcom/bcm4398"
+```
+
+Use a spare AP-capable radio where 2437 MHz permits initiating
+transmission. Run the following inside a dedicated network namespace
+containing only loopback and that radio. Leave forwarding and IPv6
+disabled, with no uplink or bridge. Set `ap` to the interface name.
+Keep hostapd logs private. Start the echo service shortly before the
+USB boot and leave the AP running until both disconnects. Stop the AP
+and restore the interface when done.
+
+```sh
+hostapd -B -i "$ap" -P "$work/ap.pid" "$work/ap.conf"
+ip address add 192.0.2.1/30 dev "$ap"
+python3 -IB tools/shiba-ram-echo.py "$ap"
+```
+
+The [echo service](../tools/shiba-ram-echo.py) needs permission to
+check the initial network namespace and bind to the AP interface.
+It accepts only the test address and message size. It has a 165-second
+limit. Confirm 16 distinct requests and two joins and disconnects on
+the AP, then verify the serial capture independently.
+
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each profile from 2 through 11.
-The radio image contains private files, so its digest is omitted.
+access. Two clean builds matched for each profile from 2 through 12.
+The two firmware profiles contain private files, so their digests are omitted.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -671,12 +739,46 @@ The traffic measurements above are from the installed system **after
 reboot**. Both returns unlocked automatically and rejoined Wi-Fi.
 Both slot records, misc and all 36 boot ranges stayed unchanged.
 
+### Isolated station results
+
+Three consecutive USB boots of the same image each completed two
+WPA2 associations on channel 6. The Pixel exchanged eight distinct
+1,024-byte UDP messages with the isolated AP per association and
+verified every echoed byte. The AP independently recorded 48 distinct
+requests and six pairs of connect and disconnect events across the
+three boots. The Pixel had to start with carrier down each time.
+
+All six stops released DHD, drained DMA and restored the MSI receiver
+and host. Each boot completed three timed wakes, five UFS device sleep
+cycles and seven matching storage reads. The serial checker rejected
+178 altered traces per boot.
+
+| Run | Timer wake (ms) | Complete state write (ms) | Sent on B (Mbit/s) | Received on B (Mbit/s) |
+| --- | --- | --- | ---: | ---: |
+| 1 | 2023, 2027, 2031 | 2339, 2334, 2334 | 523 | 929 |
+| 2 | 2011, 2019, 2015 | 2339, 2334, 2334 | 750 | 918 |
+| 3 | 2003, 2023, 2019 | 2307, 2334, 2334 | 774 | 925 |
+
+The rates are separate LAN checks after each automatic reboot into
+the installed system. Both slot records, misc and all 36
+checked boot ranges stayed unchanged.
+
+Earlier controls caught three failures. With no AP the association
+timed out and PID 1 stopped the radio without entering suspend.
+With the AP and the original carrier handling, the first disconnect
+failed the carrier check. An early image with carrier tracking then
+passed both exchanges but reported `-EIO` on the final PCIe stop
+after MSI release. That run failed. The kernel now reports the stop
+stage on error. All teardown checks remain in force. The error did
+not recur in these three runs and its cause is still unknown.
+
 ### Remaining work
 
-Bring the interface up and exercise a controlled disconnect, full
-shutdown and fresh association after wake on the same boot. Keep the
+Exercise repeated shutdown and restart on one boot to look for the
+intermittent stop failure. Keep the
 [active-host suspend guard](wlan-host.md#suspend-guard) in place.
-Keep private network credentials out of the RAM image.
+The station test reconnects from scratch after sleep. It does not
+maintain a connection while asleep.
 
 The installed kernel still disables suspend. The RAM tests kept shared
 HSI2 clocks available. Recovery of a mounted writable root, USB and Wi-Fi

@@ -1,0 +1,62 @@
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -6646,7 +6646,8 @@
+ #endif /* FIX_CPU_MIN_CLOCK */
+
+ 	ifidx = dhd_net2idx(dhd, net);
+-	BCM_REFERENCE(ifidx);
++	if (ifidx == 0)
++		netif_carrier_off(net);
+
+ 	DHD_PRINT(("%s: ######### called for ifidx=%d #########\n", __FUNCTION__, ifidx));
+
+@@ -14700,6 +14701,9 @@
+ 	if (ifidx == 0)
+ 		DHD_CONS_ONLY(("%s\n", dhd_version));
+
++	/* Administrative up does not establish a station association. */
++	if (ifidx == 0)
++		netif_carrier_off(net);
+ 	err = dhd_register_net(net, need_rtnl_lock);
+ 	if (err != 0) {
+ 		DHD_ERROR(("couldn't register the net device [%s], err %d\n", net->name, err));
+diff --git a/wl_cfg80211.h b/wl_cfg80211.h
+--- a/wl_cfg80211.h
++++ b/wl_cfg80211.h
+@@ -441,8 +441,22 @@
+  */
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0)) || \
+ 	   (defined(CONFIG_ARCH_MSM) && defined(CFG80211_DISCONNECTED_V2))
+-#define CFG80211_DISCONNECTED(dev, reason, ie, len, loc_gen, gfp) \
+-	cfg80211_disconnected(dev, reason, ie, len, loc_gen, gfp);
++static inline void shiba_sta_carrier(struct net_device *ndev, bool connected)
++{
++	struct wireless_dev *wdev = ndev->ieee80211_ptr;
++
++	if (!wdev || wdev->iftype != NL80211_IFTYPE_STATION)
++		return;
++	if (connected && netif_running(ndev))
++		netif_carrier_on(ndev);
++	else
++		netif_carrier_off(ndev);
++}
++
++#define CFG80211_DISCONNECTED(dev, reason, ie, len, loc_gen, gfp) do { \
++	shiba_sta_carrier(dev, false); \
++	cfg80211_disconnected(dev, reason, ie, len, loc_gen, gfp); \
++} while (0)
+ #elif (LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0))
+ #define CFG80211_DISCONNECTED(dev, reason, ie, len, loc_gen, gfp) \
+ 	BCM_REFERENCE(loc_gen); \
+diff --git a/wl_cfg80211.c b/wl_cfg80211.c
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -17369,6 +17369,7 @@
+ 		goto exit;
+ 	}
+
++	shiba_sta_carrier(ndev, status == WLAN_STATUS_SUCCESS);
+ 	cfg80211_connect_done(ndev, &resp_params, GFP_KERNEL);
+ #else
+ 	CFG80211_CONNECT_RESULT(ndev, curbssid, bss,
