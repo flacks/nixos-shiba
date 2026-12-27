@@ -294,5 +294,6 @@ system suspend. In a copy of its patched source, setting
 reconnect and watchdog handoff. The [PCI host test](wlan-host.md#suspend-guard)
 also checks the driver's refusal to suspend a live host. The separate
 [RAM test](ram-sleep.md) has since verified the timer wake path
-with read-only UFS and an active storage link. PCI stayed disabled.
-Wi-Fi resume remains untested.
+with read-only UFS, first with the link active and then with manual
+Hibern8. PCI stayed disabled. Wi-Fi resumed service after reboot.
+Wi-Fi resume within the same boot remains untested.

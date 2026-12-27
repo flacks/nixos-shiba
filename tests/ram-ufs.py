@@ -76,16 +76,46 @@ static ssize_t direct_read(int fd, void *buf, size_t n, off_t off)
 #define lstat(p, s) fake_block(lstat(relative(p), s), s, false)
 #define fstat(fd, s) fake_block(fstat(fd, s), s, true)
 #define open(p, flags) open(relative(p), flags)
+#define openat(d, p, flags) openat(d, (d) == AT_FDCWD ? relative(p) : (p), flags)
 #define opendir(p) opendir(relative(p))
 #define pread direct_read
 #define usleep discover
 #include "ufs.h"
+
+#ifdef SHIBA_UFS_HIBERN8
+static void cycles(unsigned int step)
+{
+    const char *path = relative(UFS_HOST "/shiba_h8_cycles");
+    const char *counts[] = {"0\n", "0\n", "1\n", "2\n", "3\n", "4\n", "5\n"};
+    if (IS("h8-missing"))
+        return;
+    if (IS("h8-unreadable") && step == 3) {
+        assert(!unlink(path) && !mkdir(path, 0700));
+        return;
+    }
+    FILE *f = fopen(path, "w");
+    assert(f);
+    if (IS("h8-early") && step == 1)
+        counts[step] = "1\n";
+    if (IS("h8-stale") && step == 2)
+        counts[step] = "0\n";
+    if (IS("h8-extra") && step == 4)
+        counts[step] = "4\n";
+    if (IS("h8-malformed") && step == 6)
+        counts[step] = "5";
+    fputs(counts[step], f);
+    assert(!fclose(f));
+}
+#endif
 
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     scenario = argv[1];
     for (unsigned int i = 0; i < 7; ++i) {
+#ifdef SHIBA_UFS_HIBERN8
+        cycles(i);
+#endif
         if (!check_ufs(i)) {
             printf("%u\n", calls);
             return 1;
@@ -140,18 +170,27 @@ def model(root, case):
 
 with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / "check-ufs"
-    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
-                    "-fno-sanitize-recover=all", "-I", header, "-x", "c", "-", "-o", exe],
-                   input=harness, text=True, check=True)
+    h8 = Path(directory) / "check-h8"
+    for binary, flags in ((exe, []), (h8, ["-DSHIBA_UFS_HIBERN8=1"])):
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", "-DSHIBA_UFS", *flags, "-I", header,
+                        "-x", "c", "-", "-o", binary], input=harness, text=True, check=True)
 
     def check(case, failure=None, reads=0):
+        hibern8 = case.startswith("h8-")
         with tempfile.TemporaryDirectory(dir=directory) as folder:
             model(Path(folder), case)
-            result = subprocess.run([exe, case], cwd=folder, capture_output=True,
+            result = subprocess.run([h8 if hibern8 else exe, case], cwd=folder, capture_output=True,
                                     text=True, timeout=5)
         assert result.returncode == int(bool(failure)), (case, result)
         steps = 7 if not failure else 3 if case == "changed" else 0
-        expected = [f"<5>shiba-ram-init: ufs step={i} disks=4 ro=4 read=4096" for i in range(steps)]
+        if failure == "hibern8":
+            steps = reads
+        expected = []
+        for i in range(steps):
+            if hibern8:
+                expected.append(f"<5>shiba-ram-init: h8 step={i} cycles={max(0, i - 1)}")
+            expected.append(f"<5>shiba-ram-init: ufs step={i} disks=4 ro=4 read=4096")
         if failure:
             assert result.stdout == f"{reads}\n", (case, result)
             expected.append(f"<5>shiba-ram-init: ufs failed step={steps} stage={failure}")
@@ -177,5 +216,12 @@ with tempfile.TemporaryDirectory() as directory:
     check("no-advance", "delta", 1)
     check("sectors", "delta", 1)
     check("flush-after", "stats", 1)
+    check("h8-ok")
+    check("h8-missing", "hibern8")
+    check("h8-early", "hibern8", 1)
+    check("h8-stale", "hibern8", 2)
+    check("h8-unreadable", "hibern8", 3)
+    check("h8-extra", "hibern8", 4)
+    check("h8-malformed", "hibern8", 6)
 
-print("RAM UFS checks passed two seven-read runs and rejected 23 invalid cases.")
+print("RAM UFS checks passed three seven-read runs and rejected 29 invalid cases.")

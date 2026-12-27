@@ -1,10 +1,11 @@
 # Shiba suspend-to-idle in RAM
 
-Four Linux 7.3-rc7 builds each completed three timer wakes on the
+Five Linux 7.3-rc7 builds each completed three timer wakes on the
 Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
 after sleep. The fourth paused and resumed read-only storage with
-the UFS link powered. These tests establish a baseline for the
+the UFS link active. The fifth put the link in Hibern8 while the
+storage device stayed powered. These tests establish a baseline for the
 [Wi-Fi client](wlan-driver.md#cold-start-and-station-pause).
 The installed system still runs with suspend disabled.
 
@@ -133,6 +134,37 @@ Run `python3 -IB tests/ram-ufs.py` for the direct-read model and
 `python3 -IB tests/ram-ufs-pins.py "$linux"` for the compiled pin and GPIO
 policies. The host tests use synthetic disk metadata and a scratch file.
 
+## Manual UFS Hibern8
+
+The [fifth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/9cd415ad275f3c77d0ebf1a339f259defebf5e1e/drivers/ufs/core/ufshcd.c)
+uses the same read-only storage configuration with one additional
+option, `CONFIG_SHIBA_RAM_UFS_HIBERN8`. It keeps VCC on and the
+device in active power mode. The host requests Hibern8 on the link
+after SCSI quiesces. The normal Exynos callbacks stop local link
+clocks after entry and restore them before exit. Automatic Hibern8
+remains disabled by the Zuma quirk.
+
+All UIC power indications share a completion. The test also checks
+which interrupt arrived, requiring `0x40` on entry and `0x20` on exit.
+If the command succeeds but the entry interrupt fails validation, the
+host tries to exit immediately because a failed suspend callback gets
+no matching resume. A timeout invalidates the run even if the normal
+driver accepts a late completion.
+
+A resume error can leave a successful write to `/sys/power/state`.
+Before each direct read PID 1 therefore checks the host's read-only
+`shiba_h8_cycles` attribute. It must report zero at startup and after
+the freezer control, then one through five after the remaining stages.
+The attribute requires an active link, no host reset and an exact
+match with the driver's Hibern8 exit count. The UART checker also
+verifies the position of each interrupt record within its PM cycle.
+
+Run `python3 -IB tests/ram-hibern8.py "$linux"` for the host model.
+It compiles the driver callbacks and interrupt accounting against a
+simulated controller and injects bad interrupts, timeouts, reset and
+rollback failures. The direct-read model checks that an unexpected
+cycle count stops PID 1 before another read.
+
 ## Reproduce the build
 
 Use the kernel revision and builder option for the desired test.
@@ -143,6 +175,7 @@ Use the kernel revision and builder option for the desired test.
 | Watchdog core | `f171a37b11b61773ba8e49e2be1209a95dd3bd23` | `--core-watchdog` |
 | Pin controllers | `00e4841747e528243c23d842986e7c356e850930` | `--pinctrl` |
 | Read-only UFS | `b6309b8e66a6b2d41c52a6bae335a520fa155972` | `--ufs` |
+| Manual UFS Hibern8 | `9cd415ad275f3c77d0ebf1a339f259defebf5e1e` | `--hibern8` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -157,12 +190,12 @@ repositories.
 export CROSS_COMPILE=aarch64-unknown-linux-gnu-
 export STATIC_LIBDIR=/absolute/path/to/arm64-static-libc/lib
 work=$(mktemp -d)
-bash tools/shiba-ram-sleep-build.sh --ufs "$linux" "$work/build" "$audit" "$work/boot.img"
+bash tools/shiba-ram-sleep-build.sh --hibern8 "$linux" "$work/build" "$audit" "$work/boot.img"
 ```
 
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each of the last three profiles.
+access. Two clean builds matched for each of the last four profiles.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -170,6 +203,7 @@ access. Two clean builds matched for each of the last three profiles.
 | Watchdog core | 2,387,968 | `5fed75d01bb4a0049b632be3ad69dccebb80158670d1314fbcc0889d3d970c47` |
 | Pin controllers | 2,387,968 | `5a01ca740f076e24a76e0da6149787d6658fcb7aa12ece14ff2059444a88cc06` |
 | Read-only UFS | 2,805,760 | `647bd5fbc535179d78600c5b3e5048cbf56adbb1e72efe2dec629cf0d630bcd7` |
+| Manual UFS Hibern8 | 2,805,760 | `20e55648483dbcce8a8ae841845d9ca340bb108c5f4b70922bd674a2be69c7c1` |
 
 ## Handset results
 
@@ -282,13 +316,41 @@ with zero wireless interface errors or drops. Time synchronized,
 USB management worked and all 36 boot ranges, misc and both slot
 records matched the preflight on each return.
 
+### Manual Hibern8 results
+
+Both one-time boots used the same image. The device and platform
+controls and all three timer wakes produced the expected interrupt
+pair. The freezer control left the exit counter at zero.
+
+| Stage | Timer to wake, run 1 / 2 | Complete state write, run 1 / 2 | Counter decrease, run 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Freezer control | — | 5153 / 5153 ms | 5636 / 5636 |
+| Device control | — | 5247 / 5247 ms | 5742 / 5742 |
+| Platform control | — | 5396 / 5428 ms | 5904 / 5939 |
+| Idle 1 | 2003 / 2007 ms | 2311 / 2311 ms | 2539 / 2538 |
+| Idle 2 | 2011 / 2011 ms | 2305 / 2305 ms | 2533 / 2533 |
+| Idle 3 | 2015 / 2015 ms | 2305 / 2305 ms | 2532 / 2533 |
+
+All four LUNs stayed read-only. Each boot completed seven matching
+direct reads with zero writes, discards or flushes in the counters.
+The serial checker rejected 51 altered copies of each trace. These
+included missing or incorrect interrupt records, a stale exit count,
+a power command timeout and a host reset.
+
+Both restarts returned to confirmed B with automatic unlock and
+Wi-Fi association. The phone sent 638 and 793 Mbit/s and received
+928 and 872 Mbit/s on the local peer. DNS and HTTPS passed with zero
+wireless interface errors or drops. All 36 boot ranges, misc and
+both slot records matched on each return.
+
 ### Remaining work
 
 The installed kernel still disables suspend. The next storage test
-should keep the root in RAM and VCC on, request explicit UFS Hibern8
-entry and exit and repeat the same read checks. The Zuma driver flags
-automatic Hibern8 as broken. Neither link power saving nor recovery
-of a mounted writable root has been tested here.
+can pair device sleep with explicit Hibern8 while keeping VCC on.
+The read-only SCSI filter already permits the data-less active and
+sleep commands. Keep the RAM root and verify the device returns to
+active mode before each read. These tests leave recovery of a mounted
+writable root and any battery savings unverified.
 
 Before adding PCI, account for shared clocks with UFS and the Wi-Fi
 host's [active-host suspend guard](wlan-host.md#suspend-guard).

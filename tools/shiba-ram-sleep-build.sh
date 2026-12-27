@@ -7,7 +7,7 @@ profile=boot
 version=1
 options=()
 defines=()
-if [[ ${1-} == --core-watchdog || ${1-} == --pinctrl || ${1-} == --ufs ]]; then
+if [[ ${1-} == --core-watchdog || ${1-} == --pinctrl || ${1-} == --ufs || ${1-} == --hibern8 ]]; then
     profile=core
     version=2
     options+=("$1")
@@ -16,14 +16,18 @@ if [[ ${1-} == --core-watchdog || ${1-} == --pinctrl || ${1-} == --ufs ]]; then
         version=3
         defines+=(-DSHIBA_PINCTRL=1 -I.)
     fi
-    if [[ $1 == --ufs ]]; then
+    if [[ $1 == --ufs || $1 == --hibern8 ]]; then
         version=4
         defines+=(-DSHIBA_UFS=1 -D_GNU_SOURCE)
+    fi
+    if [[ $1 == --hibern8 ]]; then
+        version=5
+        defines+=(-DSHIBA_UFS_HIBERN8=1)
     fi
     shift
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -45,8 +49,11 @@ if (( version >= 3 )); then
     python3 -IB "$root/tools/shiba-ram-pins.py" >pin-map.inc
     cat "$src/pinctrl.config" >>seed
 fi
-if [[ $version == 4 ]]; then
+if (( version >= 4 )); then
     cat "$src/ufs.config" >>seed
+    if [[ $version == 5 ]]; then
+        echo 'CONFIG_SHIBA_RAM_UFS_HIBERN8=y' >>seed
+    fi
 else
     cat "$src/no-block.config" >>seed
 fi
@@ -73,7 +80,7 @@ cmp baseline out/.config
 "${kernel[@]}" CFLAGS_shiba-ram-s2idle.o=-Werror CFLAGS_shiba-boot-wdt-handoff.o=-Werror \
     CFLAGS_shiba-watchdog-core.o=-Werror CFLAGS_s3c2410_wdt.o=-Werror \
     CFLAGS_pinctrl-samsung.o=-Werror CFLAGS_shiba-ufs-handoff.o=-Werror \
-    CFLAGS_ufshcd.o=-Werror Image
+    CFLAGS_ufshcd.o=-Werror CFLAGS_ufs-sysfs.o=-Werror Image
 cmp baseline out/.config
 python3 -IB "$root/tools/shiba-ram-sleep.py" --build out --init init \
     "${options[@]}" --audit "$audit" --output "$output" >pack.json

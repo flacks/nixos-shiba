@@ -141,6 +141,18 @@ static bool check_ufs(unsigned int step)
 	}
 	if (error)
 		goto fail;
+#ifdef SHIBA_UFS_HIBERN8
+	/* The freezer-only step does not suspend the host. */
+	unsigned int cycles = step ? step - 1 : 0;
+	char count[16], expected[16];
+
+	snprintf(expected, sizeof(expected), "%u", cycles);
+	error = "hibern8";
+	if (!ufs_attr(AT_FDCWD, UFS_HOST "/shiba_h8_cycles", count, sizeof(count)) ||
+	    strcmp(count, expected))
+		goto fail;
+	dprintf(logfd, "<5>shiba-ram-init: h8 step=%u cycles=%u\n", step, cycles);
+#endif
 	int fd = open(before.path, O_RDONLY | O_DIRECT | O_NOFOLLOW);
 	error = "open";
 	if (fd < 0)

@@ -57,11 +57,12 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1234]) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([12345]) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
     core = int(version[1]) >= 2
     pins = int(version[1]) >= 3
-    ufs = version[1] == "4"
+    ufs = int(version[1]) >= 4
+    hibern8 = version[1] == "5"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
         providers = runpy.run_path(str(helper))["providers"]()
@@ -73,7 +74,8 @@ def report(capture):
         require(sum("Shiba first-probe read-only policy" in line for line in window) == 4,
                 "Missing per-disk read-only policy")
         failure = re.compile(r"(?i)(?:ufs|scsi|sd \d+:|I/O error).*(?:failed|error|timed out|"
-                             r"timeout|recovery|aborting|reset and restore|rejecting I/O)")
+                             r"timeout|recovery|aborting|reset and restore|rejecting I/O)|"
+                             r"No active UIC command|pwr ctrl cmd|host reset")
         require(not any(failure.search(line) or "I/O error" in line for line in window),
                 "Unexpected storage event")
     feeds = [line for line in window if line.startswith("shiba-wdt-handoff: feed=")]
@@ -123,6 +125,8 @@ def report(capture):
         reload(False)
     if pins:
         expect("shiba-ram-init: pins step=0 controllers=13 banks=56")
+    if hibern8:
+        expect("shiba-ram-init: h8 step=0 cycles=0")
     if ufs:
         expect("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
     elapsed, timers, drops = [], [], []
@@ -136,6 +140,8 @@ def report(capture):
         if ufs and step > 1:
             expect("shiba-ram-ufs: device suspend active and idle")
             expect("shiba-ram-ufs: host suspend active and idle")
+            if hibern8:
+                expect(f"shiba-ram-h8: enter cycle={step-1} irq=0x40")
         if core and step > 1:
             samples.append(core_sample(events))
             expect(f"shiba-cl0: suspend left={samples[-1][2]}")
@@ -149,6 +155,8 @@ def report(capture):
             samples.append(core_sample(events))
             expect(f"shiba-cl0: resume left={samples[-1][2]}")
         if ufs and step > 1:
+            if hibern8:
+                expect(f"shiba-ram-h8: exit cycle={step-1} irq=0x20")
             expect("shiba-ram-ufs: host resume active and idle")
             expect("shiba-ram-ufs: device resume active and idle")
         if step > 3:
@@ -170,6 +178,8 @@ def report(capture):
             drops.append(countdown(samples))
         if pins:
             expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
+        if hibern8:
+            expect(f"shiba-ram-init: h8 step={step} cycles={step-1}")
         if ufs:
             expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
     expect("shiba-ram-init: result=pass")
@@ -182,6 +192,8 @@ def report(capture):
                         callback_pairs=4 * len(providers))
     if ufs:
         watchdog.update(ufs_disks_ro=4, ufs_reads=7, ufs_pm_cycles=5)
+    if hibern8:
+        watchdog.update(hibern8_cycles=5)
     return {**watchdog, "controls_ms": elapsed[:3],
             "timer_ms": timers, "round_trip_ms": elapsed[3:]}
 
