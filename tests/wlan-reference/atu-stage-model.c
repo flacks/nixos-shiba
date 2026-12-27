@@ -52,9 +52,38 @@ static const u32 originals[] = {4, 0, 0, 0, 0};
 static const u32 requests[] = {~0U, ~0U, 0xfffff800, 0xe0f0, ~0U};
 static const u32 implemented[] = {0xffff0004, 0xff, 0xffff8000, 0xe0f0, 0xff};
 static bool sizing, serr, rrs, intx;
+#include "root-setup-model.h"
+static bool setup;
+static unsigned int pm_reads, event;
+static struct root_request trace[18];
 static unsigned int restore_reads, restore_guards, retry_reads, retry_guards;
 static u32 response[5], masks[5], idle[ARRAY_SIZE(bridge)];
 static unsigned int recovery, half_reads;
+
+static void setup_write(u32 value, void *addr, unsigned int width)
+{
+    unsigned int off = (unsigned char *)addr - (unsigned char *)bridge;
+    unsigned int shift = (off % 4) * 8;
+    u32 mask = width == 2 ? 0xffffU : ~0U;
+    assert(!bridge[0x8bc/4] && !elbi[0x54/4] && !memcmp(atu, saved, sizeof(atu)));
+    assert(writes < ARRAY_SIZE(trace));
+    trace[writes++] = (struct root_request){off, width, value};
+    if (off == 0x8c || off == 4 || off == 0x3e) {
+        assert(width == 2 && (!value || value == (off == 4 ? 0x400U : off == 0x8c ? 16U : 2U)));
+    } else {
+        unsigned int i = 0;
+        while (i < ARRAY_SIZE(offsets) && off != offsets[i]) i++;
+        assert(i < ARRAY_SIZE(offsets) && width == (i == 3 ? 2U : 4U));
+        assert(value == requests[i] || value == originals[i]);
+        if (value == requests[i]) value = response[i];
+    }
+    if (off != 0x8c) assert(bridge[0x8c/4] == 0x10010);
+    if (off != 4) assert(bridge[1] == 0x00100000);
+    if (writes == drop && foreign)
+        bridge[off/4] = foreign;
+    if (writes != drop)
+        bridge[off/4] = (bridge[off/4] & ~(mask << shift)) | (value << shift);
+}
 
 static void size_write(u32 value, void *addr, bool half)
 {
@@ -105,6 +134,10 @@ static u32 readl(const void *addr)
 
 static void writel(u32 value, void *addr)
 {
+    if (setup) {
+        setup_write(value, addr, 4);
+        return;
+    }
     assert(!serr && !rrs && !intx);
     if (sizing) {
         size_write(value, addr, false);
@@ -193,6 +226,14 @@ static int shiba_decode_cycle(struct shiba_phy_io *r, const struct shiba_train_t
 
 static u32 readw(const void *addr)
 {
+    if (setup) {
+        unsigned int off = (const unsigned char *)addr - (const unsigned char *)bridge;
+        assert(off == 4 || off == 6 || off == 0x1c || off == 0x3e ||
+               off == 0x42 || off == 0x44 || off == 0x8c || off == 0x8e);
+        if (off == 0x44 && ++pm_reads == event)
+            bridge[off/4] |= BIT(15);
+        return ((bridge[off/4] >> ((off % 4) * 8)) & 0xffff) ^ (++reads == bad_read);
+    }
     if (rrs || intx) {
         unsigned int offset = intx ? 4 : 0x8c;
         bool high = addr == (unsigned char *)bridge + offset + 2;
@@ -213,6 +254,10 @@ static u32 readw(const void *addr)
 
 static void writew(u32 val, void *addr)
 {
+    if (setup) {
+        setup_write(val, addr, 2);
+        return;
+    }
     assert(sizing && val <= 0xffff);
     if (serr || rrs || intx) {
         unsigned int offset = intx ? 4 : rrs ? 0x8c : 0x3e;
@@ -422,7 +467,7 @@ static int run_size(void)
 {
     u32 header[ARRAY_SIZE(shiba_size_idle)];
     memcpy(header, shiba_size_idle, sizeof(header));
-    return shiba_bridge_size(&regs, header, masks);
+    return shiba_bridge_size(&regs, header, masks, false);
 }
 
 static void start_size(void)
@@ -511,7 +556,7 @@ static void exercise_size(void)
         u32 header[ARRAY_SIZE(shiba_size_idle)];
         memcpy(header, shiba_size_idle, sizeof(header));
         header[i] ^= 1;
-        assert(shiba_bridge_size(&regs, header, masks) == -EBUSY && !writes);
+        assert(shiba_bridge_size(&regs, header, masks, false) == -EBUSY && !writes);
     }
     for (unsigned int i = 0; i < 4; i++) {
         start_size();
@@ -531,7 +576,7 @@ static int run_serr(void)
     u16 samples[3] = {~0, ~0, ~0};
     memcpy(header, shiba_size_idle, sizeof(header));
     serr = true;
-    int ret = shiba_bridge_serr(&regs, header, samples);
+    int ret = shiba_bridge_serr(&regs, header, samples, false);
     if (!ret)
         assert(!samples[0] && samples[1] == 2 && !samples[2]);
     return ret;
@@ -624,7 +669,88 @@ static int run_control(void)
 {
     u32 header[ARRAY_SIZE(shiba_size_idle)];
     memcpy(header, shiba_size_idle, sizeof(header));
-    return intx ? shiba_bridge_intx(&regs, header) : shiba_bridge_rrs(&regs, header);
+    return intx ? shiba_bridge_intx(&regs, header) : shiba_bridge_rrs(&regs, header, false);
+}
+
+static void start_setup(void)
+{
+    static const u32 measured[] = {0xfff00004, ~0U, 0xffff0000, 0xe0f0, ~0U};
+    start_control(false);
+    setup = true;
+    pm_reads = event = 0;
+    bridge[0x40/4] = 0xc9c35001;
+    bridge[0x44/4] = 8;
+    memcpy(idle, bridge, sizeof(bridge));
+    memcpy(response, measured, sizeof(response));
+}
+
+static int run_setup(void)
+{
+    u32 header[ARRAY_SIZE(shiba_size_idle)];
+    memcpy(header, shiba_size_idle, sizeof(header));
+    return shiba_bridge_rrs(&regs, header, true);
+}
+
+static void exercise_setup(void)
+{
+    start_setup();
+    assert(!run_setup() && writes == 16 && pm_reads == 8 && !errors);
+    check_idle();
+    unsigned int nr = reads, ng = guards, nw = writes;
+    for (unsigned int i = 0; i < ARRAY_SIZE(root_requests) - 1; i++) {
+        assert(trace[i].offset == root_requests[i].offset);
+        assert(trace[i].width == root_requests[i].width);
+        assert(trace[i].value == root_requests[i].value);
+    }
+    assert(trace[14].offset == 0x3e && !trace[14].value);
+    assert(trace[15].offset == 0x8c && !trace[15].value);
+    for (unsigned int i = 1; i <= nr + ng + nw; i++) {
+        start_setup();
+        if (i <= nr) bad_read = i;
+        else if (i <= nr + ng) bad_guard = i - nr;
+        else drop = i - nr - ng;
+        assert(run_setup() < 0);
+        check_idle();
+    }
+    for (unsigned int i = 1; i <= 8; i++) {
+        start_setup();
+        event = i;
+        assert(run_setup() < 0);
+        idle[0x44/4] |= BIT(15);
+        check_idle();
+    }
+    for (unsigned int i = 0; i < ARRAY_SIZE(response); i++) {
+        start_setup();
+        response[i] = i == 3 ? 0 : implemented[i];
+        assert(run_setup() < 0);
+        check_idle();
+    }
+    /* A changed Bridge Control word invalidates the outer guard too.
+     * Refuse both clears in that case, even though RRS is still set.
+     */
+    for (unsigned int i = 0; i < 32; i++) {
+        for (unsigned int j = 14; j <= 16; j++) {
+            start_setup();
+            drop = j;
+            bool outer = j == 16;
+            unsigned int index = outer ? 0x8c/4 : 0x3c/4;
+            foreign = (outer ? 0x00010010 : 0x000201ff) ^ BIT(i);
+            int ret = run_setup();
+            if (foreign == idle[index]) {
+                /* A dropped set fails. A restore that already took
+                 * effect is indistinguishable from a successful write.
+                 */
+                assert(j == 14 ? ret < 0 : !ret);
+                check_idle();
+                continue;
+            }
+            assert(ret < 0 && writes == j && bridge[index] == foreign);
+            if (!outer) assert(bridge[0x8c/4] == 0x00010010);
+        }
+    }
+    setup = false;
+    printf("Root setup passed %u read faults, %u guard faults, %u drops, 8 PME events, 5 masks and 93 changed words.\n",
+           nr, ng, nw);
 }
 
 static void exercise_control(bool command)
@@ -754,4 +880,5 @@ int main(void)
     exercise_serr();
     exercise_control(false);
     exercise_control(true);
+    exercise_setup();
 }

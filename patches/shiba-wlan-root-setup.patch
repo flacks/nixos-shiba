@@ -1,0 +1,299 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 98775fdaac1245a35e9e89306cfd121364fc8a89..cc36da90243a479229325554f08d5676f5e52868 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -265,6 +265,11 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  The bridge INTx test toggles only the interrupt disable bit
+ 	  in Command. Verify Status without writing it and keep I/O,
+ 	  memory decoding and bus mastering off.
++	  The root setup test holds retry visibility through INTx,
++	  the five sizing probes and SERR forwarding. Require the
++	  measured masks and disabled PME. Verify PMCSR without
++	  acknowledging events. Restore SERR and retry visibility in
++	  reverse order. This test also requires ASPM disabled at boot.
+ 	  Hold PERST low with Wi-Fi off throughout these tests.
+ 	  A separate timing test requests 26 MHz
+ 	  and L1 substate timing at DBI 0xb40 and 0xb44 under reset,
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index be4c6bd26868459f600caaaff4753a6f5b7d59ba..76fc36c04f44dfd58f8227f20ff03630aaf55d35 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -175,6 +175,7 @@ static const struct file_operations shiba_wlan_bridge_size_fops;
+ static const struct file_operations shiba_wlan_bridge_serr_fops;
+ static const struct file_operations shiba_wlan_bridge_rrs_fops;
+ static const struct file_operations shiba_wlan_bridge_intx_fops;
++static const struct file_operations shiba_wlan_root_setup_fops;
+ static const struct file_operations shiba_wlan_port_timing_fops;
+ static const struct file_operations shiba_wlan_link_state_fops;
+ static const struct file_operations shiba_wlan_train_fops;
+@@ -329,6 +330,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_bridge_rrs_fops);
+ 		debugfs_create_file("shiba-wlan-bridge-intx", 0200, NULL, NULL,
+ 				    &shiba_wlan_bridge_intx_fops);
++		debugfs_create_file("shiba-wlan-root-setup", 0200, NULL, NULL,
++				    &shiba_wlan_root_setup_fops);
+ 		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_timing_fops);
+ 		debugfs_create_file("shiba-wlan-link-state", 0200, NULL, NULL,
+@@ -701,6 +704,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_BRIDGE_SERR,
+ 	SHIBA_WLAN_BRIDGE_RRS,
+ 	SHIBA_WLAN_BRIDGE_INTX,
++	SHIBA_WLAN_ROOT_SETUP,
+ 	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_LINK_STATE,
+ 	SHIBA_WLAN_TRAIN,
+@@ -1087,7 +1091,8 @@ static bool shiba_window_test(enum shiba_wlan_action action)
+ {
+ 	return action == SHIBA_WLAN_BRIDGE_MEM || action == SHIBA_WLAN_BRIDGE_SIZE ||
+ 	       action == SHIBA_WLAN_BRIDGE_SERR || action == SHIBA_WLAN_BRIDGE_RRS ||
+-	       action == SHIBA_WLAN_BRIDGE_INTX || shiba_atu_test(action);
++	       action == SHIBA_WLAN_BRIDGE_INTX || action == SHIBA_WLAN_ROOT_SETUP ||
++	       shiba_atu_test(action);
+ }
+ 
+ static bool shiba_bridge_test(enum shiba_wlan_action action)
+@@ -1609,9 +1614,9 @@ static int shiba_cal_port_pair(const struct shiba_phy_io *regs,
+ #ifdef CONFIG_SHIBA_WLAN_RELEASE_TEST
+ static int shiba_atu_stage(struct shiba_phy_io *regs, bool toggle);
+ static int shiba_bridge_mem(struct shiba_phy_io *regs);
+-static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks);
+-static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr);
+-static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header);
++static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks, bool setup);
++static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr, bool setup);
++static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header, bool setup);
+ static int shiba_bridge_intx(struct shiba_phy_io *regs, u32 *header);
+ #endif
+ static int shiba_timing_cycle(const struct shiba_phy_io *regs,
+@@ -1800,11 +1805,12 @@ static int shiba_gate_cycle(struct shiba_phy_io *regs,
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_MEM)
+ 		sample = shiba_bridge_mem(regs);
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_SIZE)
+-		sample = shiba_bridge_size(regs, trace->cal_bridge, trace->root_masks);
++		sample = shiba_bridge_size(regs, trace->cal_bridge, trace->root_masks, false);
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_SERR)
+-		sample = shiba_bridge_serr(regs, trace->cal_bridge, trace->serr);
+-	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_RRS)
+-		sample = shiba_bridge_rrs(regs, trace->cal_bridge);
++		sample = shiba_bridge_serr(regs, trace->cal_bridge, trace->serr, false);
++	if (pma && !ret && !sample && (action == SHIBA_WLAN_BRIDGE_RRS ||
++				       action == SHIBA_WLAN_ROOT_SETUP))
++		sample = shiba_bridge_rrs(regs, trace->cal_bridge, action == SHIBA_WLAN_ROOT_SETUP);
+ 	if (pma && !ret && !sample && action == SHIBA_WLAN_BRIDGE_INTX)
+ 		sample = shiba_bridge_intx(regs, trace->cal_bridge);
+ #endif
+@@ -2886,7 +2892,34 @@ static bool shiba_size_valid(const u32 *masks, unsigned int index)
+ 	}
+ }
+ 
+-static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks)
++/* Verify both halfwords and their shared dword. Never access Root Status. */
++static bool shiba_rrs_matches(struct shiba_phy_io *regs, u16 ctl)
++{
++	void __iomem *exp = regs->bridge + SHIBA_EXP_CAP;
++
++	return readw(exp + PCI_EXP_RTCAP) == PCI_EXP_RTCAP_RRS_SV &&
++	       readw(exp + PCI_EXP_RTCTL) == ctl &&
++	       readl(exp + PCI_EXP_RTCTL) == ((PCI_EXP_RTCAP_RRS_SV << 16) | ctl);
++}
++
++/* Linux requests 0x8008 at PMCSR to disable PME and clear its status.
++ * PME is already disabled on this root. Check that premise twice and
++ * never write this register, even if no event appears to be pending.
++ */
++static bool shiba_root_pm_idle(struct shiba_phy_io *regs)
++{
++	void __iomem *pm = regs->bridge + SHIBA_PM_CAP;
++	unsigned int pass;
++
++	for (pass = 0; pass < 2; pass++) {
++		if (readl(pm) != 0xc9c35001 || readw(pm + PCI_PM_PMC) != 0xc9c3 ||
++		    readw(pm + PCI_PM_CTRL) != PCI_PM_CTRL_NO_SOFT_RESET)
++			return false;
++	}
++	return true;
++}
++
++static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks, bool setup)
+ {
+ 	static const struct {
+ 		u32 offset;
+@@ -2896,20 +2929,25 @@ static int shiba_bridge_size(struct shiba_phy_io *regs, u32 *header, u32 *masks)
+ 		{ PCI_ROM_ADDRESS1, PCI_ROM_ADDRESS_MASK }, { PCI_IO_BASE, 0xe0f0 },
+ 		{ PCI_PREF_BASE_UPPER32, ~0U },
+ 	};
++	static const u32 measured[] = { 0xfff00004, ~0U, 0xffff0000, 0xe0f0, ~0U };
+ 	unsigned int i;
+ 	int ret;
+ 
++	static_assert(ARRAY_SIZE(measured) == SHIBA_ROOT_MASKS);
+ 	static_assert(ARRAY_SIZE(fields) == SHIBA_ROOT_MASKS);
+ 	if (regs->clkreq || regs->cfg || regs->retained || regs->layout_test ||
+ 	    memcmp(header, shiba_size_idle, sizeof(shiba_size_idle)))
+ 		return -EBUSY;
+ 	ret = shiba_size_check(regs, header);
+ 	for (i = 0; !ret && i < ARRAY_SIZE(fields); i++) {
++		if (setup && !shiba_rrs_matches(regs, PCI_EXP_RTCTL_RRS_SVE))
++			return -EAGAIN;
+ 		ret = shiba_size_field(regs, fields[i].offset, fields[i].probe, &masks[i]);
+ 		if (ret)
+ 			return ret;
+ 		ret = shiba_size_check(regs, header);
+-		if (!ret && !shiba_size_valid(masks, i)) {
++		if (!ret && (!shiba_size_valid(masks, i) ||
++			     (setup && masks[i] != measured[i]))) {
+ 			pr_err("DBI size %04x unexpected mask %08x\n", fields[i].offset, masks[i]);
+ 			return -EIO;
+ 		}
+@@ -2940,7 +2978,7 @@ static bool shiba_serr_held(struct shiba_phy_io *regs)
+ /* Match pci_configure_serr() with the radio off and PERST asserted.
+  * Only access the upper halfword for writes. Never request a bus reset.
+  */
+-static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr)
++static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr, bool setup)
+ {
+ 	void __iomem *addr = regs->bridge + PCI_BRIDGE_CONTROL;
+ 	u32 shared;
+@@ -2960,6 +2998,16 @@ static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr)
+ 	serr[1] = readw(addr);
+ 	shared = readl(regs->bridge + PCI_INTERRUPT_LINE);
+ 	second = readw(addr);
++	if (setup) {
++		if (!shiba_rrs_matches(regs, PCI_EXP_RTCTL_RRS_SVE) ||
++		    !shiba_root_pm_idle(regs))
++			ret = -EAGAIN;
++		if (!shiba_serr_held(regs)) {
++			if (!shiba_serr_held(regs))
++				return -EIO;
++			ret = -EAGAIN;
++		}
++	}
+ 	writew(0, addr);
+ 	serr[2] = readw(addr);
+ 	if (serr[2]) {
+@@ -2972,7 +3020,7 @@ static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr)
+ 		pr_err("DBI SERR restore unconfirmed\n");
+ 		return -EIO;
+ 	}
+-	ret = shiba_size_check(regs, header);
++	ret = ret ?: shiba_size_check(regs, header);
+ 	if (ret)
+ 		return ret;
+ 	if (serr[1] != PCI_BRIDGE_CTL_SERR || second != serr[1] || shared != 0x000201ff)
+@@ -2980,21 +3028,13 @@ static int shiba_bridge_serr(struct shiba_phy_io *regs, u32 *header, u16 *serr)
+ 	return 0;
+ }
+ 
+-/* Verify both halfwords and their shared dword. Never access Root Status. */
+-static bool shiba_rrs_matches(struct shiba_phy_io *regs, u16 ctl)
+-{
+-	void __iomem *exp = regs->bridge + SHIBA_EXP_CAP;
+-
+-	return readw(exp + PCI_EXP_RTCAP) == PCI_EXP_RTCAP_RRS_SV &&
+-	       readw(exp + PCI_EXP_RTCTL) == ctl &&
+-	       readl(exp + PCI_EXP_RTCTL) == ((PCI_EXP_RTCAP_RRS_SV << 16) | ctl);
+-}
++static int shiba_root_body(struct shiba_phy_io *regs, u32 *header);
+ 
+ /* Reproduce the root port write from pci_enable_rrs_sv() under PERST.
+  * Only restore our own value. If a restore was dropped, repeat the
+  * complete idle checks before allowing one more attempt.
+  */
+-static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header)
++static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header, bool setup)
+ {
+ 	void __iomem *addr = regs->bridge + SHIBA_EXP_CAP + PCI_EXP_RTCTL;
+ 	u16 enable = PCI_EXP_RTCTL_RRS_SVE;
+@@ -3007,7 +3047,7 @@ static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header)
+ 	if (ret)
+ 		return ret;
+ 	if (readl(regs->bridge + SHIBA_EXP_CAP) != 0x00420010 ||
+-	    !shiba_rrs_matches(regs, 0))
++	    !shiba_rrs_matches(regs, 0) || (setup && !shiba_root_pm_idle(regs)))
+ 		return -EBUSY;
+ 
+ 	writew(enable, addr);
+@@ -3016,6 +3056,15 @@ static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header)
+ 		if (!shiba_rrs_matches(regs, enable))
+ 			goto unconfirmed;
+ 	}
++	if (setup && !ret) {
++		ret = shiba_root_body(regs, header);
++		/* A failed nested probe may have changed another field. */
++		if (shiba_size_check(regs, header) || !shiba_rrs_matches(regs, enable)) {
++			if (shiba_size_check(regs, header) || !shiba_rrs_matches(regs, enable))
++				goto unconfirmed;
++			ret = ret ?: -EAGAIN;
++		}
++	}
+ 	writew(0, addr);
+ 	if (!shiba_rrs_matches(regs, 0)) {
+ 		if (shiba_size_check(regs, header) || !shiba_rrs_matches(regs, enable))
+@@ -3025,6 +3074,8 @@ static int shiba_bridge_rrs(struct shiba_phy_io *regs, u32 *header)
+ 			goto unconfirmed;
+ 		ret = -EAGAIN;
+ 	}
++	if (setup && !shiba_root_pm_idle(regs))
++		return -EAGAIN;
+ 	return shiba_size_check(regs, header) ?: ret;
+ 
+ unconfirmed:
+@@ -3094,6 +3145,25 @@ static int shiba_bridge_intx(struct shiba_phy_io *regs, u32 *header)
+ 	return -EIO;
+ }
+ 
++/* Reproduce the measured root scan order with RRS visibility held.
++ * No PCI device is registered and no downstream access is possible.
++ */
++static int shiba_root_body(struct shiba_phy_io *regs, u32 *header)
++{
++	u32 masks[SHIBA_ROOT_MASKS];
++	u16 serr[3];
++	int ret;
++
++	ret = shiba_bridge_intx(regs, header);
++	if (!ret)
++		ret = shiba_bridge_size(regs, header, masks, true);
++	if (ret)
++		return ret;
++	if (!shiba_rrs_matches(regs, PCI_EXP_RTCTL_RRS_SVE) || !shiba_root_pm_idle(regs))
++		return -EAGAIN;
++	return shiba_bridge_serr(regs, header, serr, true);
++}
++
+ /* Before retraining use the original Gen1 profile. Only the retrain
+  * action can observe the sticky bandwidth indication or a speed change.
+  */
+@@ -6267,7 +6337,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 		if (!ret && (action == SHIBA_WLAN_BRIDGE_SIZE ||
+ 			     action == SHIBA_WLAN_BRIDGE_SERR ||
+ 			     action == SHIBA_WLAN_BRIDGE_RRS ||
+-			     action == SHIBA_WLAN_BRIDGE_INTX) &&
++			     action == SHIBA_WLAN_BRIDGE_INTX ||
++			     action == SHIBA_WLAN_ROOT_SETUP) &&
+ 		    memcmp(bridge, shiba_size_idle, sizeof(bridge)))
+ 			ret = -EBUSY;
+ #endif
+@@ -6440,6 +6511,8 @@ static int shiba_phy_observe(struct shiba_phy_io *regs, enum shiba_wlan_action a
+ 			pr_info("DBI RRS 8c=0000/0010/0000 8e=0001 width=16 writes=2 cmd=0\n");
+ 		if (action == SHIBA_WLAN_BRIDGE_INTX)
+ 			pr_info("DBI INTx 04=0000/0400/0000 06=0010 width=16 writes=2 cmd=0\n");
++		if (action == SHIBA_WLAN_ROOT_SETUP)
++			pr_info("DBI root setup rrs=0010 intx=0400 sizes=5 serr=0002 pmcsr=0008 pm_writes=0 writes=14 undo=2 cmd=0\n");
+ 		if (action == SHIBA_WLAN_BRIDGE_MEM)
+ 			pr_info("DBI memory 0020=00000000/60506000/00000000 08bc=0 outbound=0 pairs=3\n");
+ #endif
+@@ -7751,6 +7824,12 @@ static int shiba_wlan_pci_vc_set(void *unused, u64 value)
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_pci_vc_fops, NULL, shiba_wlan_pci_vc_set, "%llu\n");
+ 
++static int shiba_wlan_root_setup_set(void *unused, u64 value)
++{
++	return shiba_wlan_pci_trigger(SHIBA_WLAN_ROOT_SETUP, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_root_setup_fops, NULL, shiba_wlan_root_setup_set, "%llu\n");
++
+ static int shiba_wlan_pme_set(void *unused, u64 value)
+ {
+ 	return shiba_wlan_trigger(SHIBA_WLAN_PME, value);

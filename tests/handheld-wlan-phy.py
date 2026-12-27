@@ -88,6 +88,7 @@ assert 'debugfs_create_file("shiba-wlan-bridge-size", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-serr", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-rrs", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge-intx", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-root-setup", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3042,7 +3043,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     # Exercise the actual DBI comparisons, address writes and reverse unwind.
     stage = [next(line for line in source.splitlines() if line.startswith("#define " + name + "\t"))
-             for name in ("SHIBA_APP_LTSSM_ENABLE", "SHIBA_ATU_LAST_CTRL", "SHIBA_ATU_OUTBOUND", "SHIBA_ROOT_MASKS", "SHIBA_EXP_CAP")]
+             for name in ("SHIBA_APP_LTSSM_ENABLE", "SHIBA_ATU_LAST_CTRL", "SHIBA_ATU_OUTBOUND", "SHIBA_ROOT_MASKS", "SHIBA_EXP_CAP", "SHIBA_PM_CAP")]
     stage += [source[source.index("static const u32 shiba_bridge_offsets"):source.index("struct shiba_route {")],
               source[source.index("static int shiba_bridge_read("):source.index("static int shiba_port_read(")]]
     start = source.index("struct shiba_route {")
@@ -4535,6 +4536,8 @@ bridge_size_reports = []
 bridge_serr_reports = []
 bridge_rrs_reports = []
 bridge_intx_reports = []
+root_setup_reports = []
+root_marker = "DBI root setup rrs=0010 intx=0400 sizes=5 serr=0002 pmcsr=0008 pm_writes=0 writes=14 undo=2 cmd=0"
 serr_marker = "DBI SERR 3e=0000/0002/0000 3c=000201ff width=16 writes=2 cmd=0"
 rrs_marker = "DBI RRS 8c=0000/0010/0000 8e=0001 width=16 writes=2 cmd=0"
 intx_marker = "DBI INTx 04=0000/0400/0000 06=0010 width=16 writes=2 cmd=0"
@@ -4605,7 +4608,20 @@ for tail in (locks[1:], cal_cleanup[1:]):
         bad = [record.replace(field, wrong) for record in intx_bridge]
         assert bad != intx_bridge
         invalid += (bad,)
-    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge, rrs_bridge, intx_bridge)
+    root_setup = [*fixed_pair, *safe_bridge, root_marker, *tail]
+    root_setup_reports.append(root_setup)
+    invalid += ([*fixed_pair, *bridge_words, root_marker, *tail],
+                [*fixed_pair, *safe_bridge, root_marker, root_marker, *tail])
+    for field, wrong in (("rrs=0010", "rrs=0000"), ("intx=0400", "intx=0000"),
+                         ("sizes=5", "sizes=4"), ("serr=0002", "serr=0042"),
+                         ("pmcsr=0008", "pmcsr=8008"), ("pm_writes=0", "pm_writes=1"),
+                         ("writes=14", "writes=15"), ("undo=2", "undo=1"), ("cmd=0", "cmd=2"),
+                         ("003c=000001ff", "003c=000201ff"), ("300404=0", "300404=8"),
+                         (root_marker, "root-setup")):
+        bad = [record.replace(field, wrong) for record in root_setup]
+        assert bad != root_setup
+        invalid += (bad,)
+    valid += (bridge, stage, toggle, memory, sized_bridge, zero_bridge, serr_bridge, rrs_bridge, intx_bridge, root_setup)
     invalid += ([*fixed_pair, *bridge_words, serr_marker, *tail],)
     for field, wrong in (("0000/0002", "0002/0002"), ("0000/0002", "0000/0042"),
                          ("0002/0000", "0002/0002"), ("3c=000201ff", "3c=00020100"),
@@ -4707,7 +4723,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "atu-toggle": toggle_reports, "bridge-mem": bridge_mem_reports,
                     "bridge-size": bridge_size_reports, "bridge-serr": bridge_serr_reports,
                     "bridge-rrs": bridge_rrs_reports,
-                    "bridge-intx": bridge_intx_reports, "route": route_reports,
+                    "bridge-intx": bridge_intx_reports, "root-setup": root_setup_reports, "route": route_reports,
                     "windows": window_reports, "id": id_reports,
                     "header": header_reports, "inventory": inventory_reports, "caps": cap_reports, "bars": bar_reports,
                     "rom": [rom_report, rom_zero],

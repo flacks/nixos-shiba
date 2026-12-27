@@ -3042,12 +3042,13 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 53 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 54 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
-[PCI extended](#private-pci-extended-capability-lookups) and
-[Virtual Channel](#private-pci-virtual-channel-reads) tests.
-Both take `--wlan-pci-test` with the same kernel. All 81 controls
+[PCI extended](#private-pci-extended-capability-lookups),
+[Virtual Channel](#private-pci-virtual-channel-reads) and
+[root setup](#root-setup-under-reset) tests.
+These take `--wlan-pci-test` with the same kernel. All 82 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7023,6 +7024,69 @@ twice on the regular USB image before and after the trial.
 This checks the root port's mask bit only. With Wi-Fi powered off,
 the test cannot establish endpoint behavior or interrupt delivery.
 
+### Root setup under reset
+
+The [target Linux scan](#single-device-setup-before-registration)
+and [isolated DBI model](../tests/wlan-reference/atu-stage-model.c)
+share a [15-request trace](../tests/wlan-reference/root-setup-model.h).
+The scan model checks all 15 requests. The temporary kernel performs
+the first 14 with Wi-Fi off, PERST asserted, the link down and all
+outbound regions disabled. It keeps RRS visibility enabled across
+the sizing probes and the SERR change. The radio stays in reset
+throughout. No PCI device is created.
+
+| Requests | Root register | Operation |
+| --- | --- | --- |
+| 1 | Root Control at `8c` | Enable retry visibility with `0010` |
+| 2–3 | Command at `04` | Set `0400` and restore zero using halfword writes |
+| 4–13 | `10`, `14`, `38`, `1c`, `28` | Size and immediately restore each field in [probe order](#root-port-sizing-under-reset) |
+| 14 | Bridge Control at `3e` | Enable SERR forwarding with `0002` |
+| 15 | PMCSR at `44` | Linux requests `8008`. The test checks for `0008` and skips the write |
+
+PME is already disabled. Writing bit 15 would acknowledge any pending
+wake event, even one that arrived after the last read. Require paired
+samples of the PM capability, PMC and PMCSR before enabling RRS, before
+and during SERR forwarding, and after both controls are restored.
+Undo SERR first, then RRS. A changed bridge header can prevent safe
+rollback. Return to the regular USB image after any attempt.
+
+Follow the [release preflight](#one-endpoint-reset-release) with
+`--wlan-pci-test` on a fresh temporary USB boot. Confirm Linux
+disabled ASPM before issuing the one request.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-root-setup'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect root-setup < tools/shiba-wlan-pcie.sh
+```
+
+The host model injected 1,529 single read faults, 304 failed guards
+and 16 dropped writes. Each failed the trial and left the original
+registers intact. All eight simulated PME events remained pending.
+The model also rejected five unexpected masks and preserved 93
+foreign register values during SERR and RRS changes.
+
+### Pixel 8 root setup result
+
+The 14 reversible requests passed in scan order. The driver checked
+all five masks against the [measured values](#pixel-8-root-port-sizing-result)
+and restored all five fields. PMCSR stayed at `0008` across eight
+samples. SERR and RRS returned to zero in that order.
+
+```text
+DBI root setup rrs=0010 intx=0400 sizes=5 serr=0002 pmcsr=0008 pm_writes=0 writes=14 undo=2 cmd=0
+```
+
+The other 22 records matched the [bridge test](#pixel-8-bridge-result).
+UART matched all 23 kernel records. PERST stayed low across 182
+pin samples, including 19 as an output. All eight checks of the
+isolated controller and clocks passed. Linux reported no PCI devices.
+The test did not exercise device registration or clear PME status.
+On the regular USB image, PMU `3ec8` read `000000c0` twice before
+and twice after the test. Both boots unlocked automatically and
+passed a 1 MiB USB echo. All 36 boot ranges and both slot flags
+matched the baseline.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -8007,11 +8071,14 @@ steps to a future host driver.
    Clear the host bridge's native LTR flag separately
    to defer both LTR writes. Keep discovery read-only and
    decoding and bus mastering off.
-   Before registering a host bridge, check the first 15 root
-   write requests from the [combined model](#single-device-setup-before-registration)
-   against the controller's access rules. Account for the PMCSR
-   write-one-to-clear bit and review
-   [other scan effects](#boundary-before-enumeration).
+   The [root setup test](#pixel-8-root-setup-result) reproduced
+   the first 14 writes and checked PMCSR without writing it.
+   Next, gate the root bus configuration callbacks on the measured
+   request sequence. Handle the PMCSR acknowledgement separately
+   and stop on any unexpected access. Test cleanup after partial
+   registration before allowing a root-only scan. Review
+   [other scan effects](#boundary-before-enumeration) before exposing
+   the endpoint.
    Keep the existing BAR sizes.
    Keep I/O and bus mastering off and clear both commands before
    address rollback.

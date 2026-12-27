@@ -3,6 +3,7 @@
  * handling, quirks, device allocation and registration. Only the two
  * measured functions exist. Keep all configuration changes in memory.
  */
+#include "root-setup-model.h"
 #define CONFIG_PCI_QUIRKS 1
 #define CONFIG_PCIEASPM 1
 #define PCI_BUS_FLAGS_NO_EXTCFG 8
@@ -189,6 +190,13 @@ static void single_scan(bool rrs, bool writable, unsigned fail, bool native_ltr)
          */
         if (configure && rrs && !native_ltr) {
             assert(writes == (i ? 33U : 15U));
+            if (!i) {
+                assert(writes == ARRAY_SIZE(root_requests));
+                for (unsigned j = 0; j < writes; j++) {
+                    const struct root_request *r = &root_requests[j];
+                    expect(j, (struct transfer){&root, r->offset, r->width, r->value});
+                }
+            }
             before.config[0x8c/4] |= PCI_EXP_RTCTL_RRS_SVE;
             before.config[0x3c/4] |= PCI_BRIDGE_CTL_SERR << 16;
             if (i) endpoint.config[0x4c/4] &= ~PCI_PM_CTRL_PME_ENABLE;
