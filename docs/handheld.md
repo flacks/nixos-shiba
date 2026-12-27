@@ -3917,6 +3917,55 @@ all 36 boot ranges matched the baseline, and the USB data check passed.
 No boot partition was flashed. Only a disposable
 sample has been tested across power-off.
 
+### Side buttons on an awake Pixel
+
+The stock `/gpio_keys` node describes all three buttons. The regular
+[development image](#development-root-unlock) has evdev and leaves
+the node unbound. The separate `sideKeysKernel` profile adds only
+`CONFIG_INPUT_KEYBOARD=y` and `CONFIG_KEYBOARD_GPIO=y`. It disables
+the default AT keyboard driver and keeps suspend off. Linux handles
+the GPIO interrupts and debounce through its standard `gpio-keys`
+driver. No board patch or extra firmware is needed.
+
+Use the same private inputs and development ramdisk. This profile
+inherits development root unlock. Keep a verified passphrase recovery
+image and the regular USB boot image. Keep the existing pairing intact.
+
+```sh
+rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.developmentRootRamdisk")
+kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.sideKeysKernel")
+python3 -B tests/handheld-image.py --side-keys "$kernel" "$rd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --side-keys --kernel "$kernel" --ramdisk "$rd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$HOME/shiba-private/side-keys.img"
+```
+
+Boot that verified image temporarily with `fastboot boot`. Confirm the
+kernel, installed root and USB SSH before touching the buttons.
+On this installation logind maps a short Power press to shutdown.
+Hold a low-level inhibitor for the duration of the test. Set `pixel`
+to the pinned installed-system SSH target.
+
+```sh
+ssh "$pixel" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-side-keys --why="Side button verification" perl -' < tools/shiba-side-keys.pl
+```
+
+Wait for the ready message, then briefly press and release Volume Up,
+Volume Down and Power, separately. The reader opens only the event
+device under `/sys/devices/platform/gpio_keys`. It reports a press
+and release for each key and rejects a dropped event or incomplete
+sequence. The inhibitor expires when the command ends. Avoid further
+Power presses. Check the boot ID and system health before returning
+to the regular USB kernel.
+
+On the development Pixel the new driver registered alongside Goodix.
+The stock pinctrl groups were `gpa6-2` (Volume Up), `gpa4-1` (Volume
+Down) and `gpa4-0` (Power). Each physical button delivered a press and
+release through evdev and advanced its own GPIO interrupt count.
+The encrypted root unlocked automatically and USB stayed up on the
+same boot. This test covers input while awake. It leaves the choice
+of screen blanking, shutdown and wake behavior to a separate test.
+
 ### Qualification sequence
 
 1. Generation, encryption, authenticated decryption and rejection of a

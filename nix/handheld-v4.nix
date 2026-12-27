@@ -4,7 +4,7 @@
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
 , reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false, storageFirst ? false
 , storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false, storageMissing ? false, storageFallback ? false, storageReady ? false, storageGenerate ? false, storageFollow ? false, developmentRoot ? false
-, wlanPhyTest ? false, wlanRetainTest ? false, wlanReleaseTest ? false }:
+, sideKeys ? false, wlanPhyTest ? false, wlanRetainTest ? false, wlanReleaseTest ? false }:
 let
   generate = storageGenerate || storageFollow;
   ready = storageReady || generate;
@@ -22,6 +22,7 @@ let
   profiles = [ maintenance keymint keymintTest reconnect readyTest geometryTest storageProbe storageFirst storageCounter storageThird storageLast storagePair storageWalk storageOpen storageMissing storageFallback storageReady storageGenerate storageFollow ];
 in
 assert !developmentRoot || storageFollow;
+assert !sideKeys || (developmentRoot && !wlanPhyTest);
 assert !wlanPhyTest || developmentRoot;
 assert !wlanRetainTest || wlanPhyTest;
 assert !wlanReleaseTest || wlanRetainTest;
@@ -41,6 +42,7 @@ kernel.overrideAttrs (old: {
     else if wlanReleaseTest then "shiba-wlan-release-test"
     else if wlanRetainTest then "shiba-wlan-retain-test"
     else if wlanPhyTest then "shiba-wlan-phy-test"
+    else if sideKeys then "shiba-side-keys"
     else if developmentRoot then "shiba-development-root"
     else if storageFollow then "shiba-storage-follow"
     else if storageGenerate then "shiba-storage-generate"
@@ -240,11 +242,12 @@ kernel.overrideAttrs (old: {
     ${if storageFollow then "bash scripts/config --enable SHIBA_STORAGE_FOLLOW_TEST" else ""}
     ${if developmentRoot then "bash scripts/config --enable SHIBA_DEVELOPMENT_UNLOCK --enable SYSCON_REBOOT_MODE --enable SHIBA_BOOTLOADER_REBOOT" else ""}
     ${if developmentRoot then "bash scripts/config --enable PCI --enable PCI_MSI --disable USB_PCI --disable VGA_ARB --disable PCIEPORTBUS --disable VIRTIO_PCI --disable PCI_HOST_GENERIC --enable SHIBA_WLAN_PCIE_SNAPSHOT" else ""}
+    ${if sideKeys then "bash scripts/config --enable INPUT_KEYBOARD --enable KEYBOARD_GPIO --disable KEYBOARD_ATKBD" else ""}
     ${if wlanPhyTest then "bash scripts/config --enable SHIBA_WLAN_PHY_TEST" + (if wlanRetainTest then " --enable SHIBA_WLAN_RETAIN_TEST" else "") else ""}
     ${if wlanReleaseTest then "bash scripts/config --enable SHIBA_WLAN_RELEASE_TEST" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if wlanReleaseTest then "--wlan-release-test" else if wlanRetainTest then "--wlan-retain-test" else if wlanPhyTest then "--wlan-phy-test" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if wlanReleaseTest then "--wlan-release-test" else if wlanRetainTest then "--wlan-retain-test" else if wlanPhyTest then "--wlan-phy-test" else if sideKeys then "--side-keys" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data

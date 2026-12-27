@@ -24,6 +24,9 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   fastboot over SSH, boots the verified image and checks that the installed
   NixOS system returns with a new boot ID. Use `shiba-boot --ready` to
   check the live prerequisites without restarting the phone.
+- The [side button profile](docs/handheld.md#side-buttons-on-an-awake-pixel)
+  adds standard GPIO input for Power and both volume buttons. All
+  three delivered press and release events while the Pixel was awake.
 - A separate [USB diagnostic](docs/handheld.md#hardware-info-probe) reached
   Trusty KeyMint before LUKS unlock and again in the installed system.
   The [two-boot test](docs/handheld.md#disposable-keymint-round-trip-across-boots)

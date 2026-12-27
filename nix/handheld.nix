@@ -33,6 +33,13 @@ rec {
     storageFollow = true;
     developmentRoot = true;
   };
+  sideKeysKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+    sideKeys = true;
+  };
   wlanPhyTestKernel = import ./handheld-v4.nix {
     inherit kernel;
     initialRamdisk = developmentRootRamdisk;

@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
@@ -18,7 +18,8 @@ pci_test = mode == "--wlan-pci-test"
 release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
-development = mode == "--development-root" or phy
+side_keys = mode == "--side-keys"
+development = mode == "--development-root" or side_keys or phy
 if stage or development:
     mode = "--storage-follow"  # Same kernel settings, different stage 1 and marker.
 v4 = mode is not None
@@ -124,6 +125,20 @@ with tempfile.TemporaryDirectory() as tmp:
                 shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        for name in ("gpio_keys_probe", "gpio_keys_device_driver"):
+            wrong = [s for s in symbols if not s.endswith(" " + name)]
+            if not side_keys:
+                wrong.append(f"{base} t {name}")
+            (altered / "System.map").write_text("\n".join(wrong) + "\n")
+            pack(dest, "Unexpected side key driver", kernel=altered)
+        shutil.copyfile(kernel / "System.map", altered / "System.map")
+        if side_keys:
+            for option in ("INPUT_KEYBOARD", "KEYBOARD_GPIO"):
+                (altered / "config").write_text(config.replace(f"CONFIG_{option}=y", ""))
+                pack(dest, "Unexpected v4 settings", kernel=altered)
+            (altered / "config").write_text(config + "\nCONFIG_KEYBOARD_ATKBD=y\n")
+            pack(dest, "Unexpected v4 settings", kernel=altered)
+            shutil.copyfile(kernel / "config", altered / "config")
         if development:
             for name in ("setup_show", "phy_set", "pll_set", "state_set", "level_set",
                          "joint_set", "input_set", "gate_set", "source_set", "reset_set",
