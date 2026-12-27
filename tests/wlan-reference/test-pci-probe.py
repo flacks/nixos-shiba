@@ -197,6 +197,16 @@ claim_core = [
     between(setup_res, "int pci_release_resource(", "EXPORT_SYMBOL(pci_release_resource);"),
 ]
 
+# Include the low BAR writes and their guard/retry paths in the claim model.
+assignment = [
+    between(shiba, "#define SHIBA_BAR0_BASE", "\n"),
+    between(shiba, "static const u32 shiba_known_caps[]", "\n"),
+    between(shiba, "static bool shiba_cfg_known(", "\n}") + "\n}",
+    between(shiba, "static const u32 shiba_bar_targets[]", "/* Resolve a possibly dropped bridge write"),
+    between(shiba, "static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_trace *t)\n{",
+            "/* BCM4398 uses"),
+]
+
 
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
@@ -211,6 +221,7 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-vc.h").write_text("\n".join(vc_parts))
     (out / "pci-claim.h").write_text("\n".join(claim_parts))
     (out / "pci-claim-core.h").write_text("\n".join(claim_core))
+    (out / "pci-match.h").write_text("\n".join(assignment))
     (out / "shiba-wlan-claim.h").write_text(
         (kernel / "drivers/soc/samsung/shiba-wlan-claim.h").read_text())
     stop = between((pci / "remove.c").read_text(), "static void pci_stop_dev(", "static void pci_destroy_dev(")

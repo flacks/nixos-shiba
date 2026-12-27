@@ -42,6 +42,77 @@ static const u32 starts[] = { 0x60000000, 0x60000000, 0x60400000, 0x60500000 };
 static const u32 lengths[] = { 0x600000, 0x400000, 0x10000, 0x100000 };
 static unsigned int attempts, held, released, conflict, wrong_parent, stuck;
 
+/* The real BAR programming and restore code runs under all four claims. */
+#define __iomem
+#define pr_err(...) ((void)0)
+struct shiba_train_trace {
+    u32 header[12], masks[6], caps[4];
+    unsigned int nr_caps;
+};
+struct shiba_phy_io {
+    void *cfg;
+    bool claim_test, live_scan_test, match_test, layout_test, decode_test;
+    bool decode_pending, bridge_decode, assign_test;
+    const struct shiba_train_trace *match_trace;
+};
+struct shiba_route { bool endpoint_decode; };
+static struct shiba_phy_io regs;
+static struct shiba_train_trace trace;
+static const u32 initial[12] = {
+    0x444414e4, 0x100000, 0x02800003, 0, 4, 0, 4, 0, 12, 0, 0x439814e4, 0x48,
+};
+static u32 cfg[ARRAY_SIZE(initial)];
+static unsigned int writes, reads, loaded, bad_read, dropped, changed, bad_size;
+static unsigned int stale, command_mask;
+static bool unexpected_idle;
+
+static int shiba_cfg_check(struct shiba_phy_io *io, bool live, bool enabled)
+{
+    assert(io == &regs && live && enabled && held == 4 && !released);
+    assert(regs.match_test && !regs.decode_pending && !regs.bridge_decode);
+    return 0;
+}
+#define shiba_bridge_window(io, t) (assert(0), -EIO)
+#define shiba_atu_check(io, layout) (assert(0), -EIO)
+
+static int shiba_cfg_readback(struct shiba_phy_io *io, u32 off, u32 *word,
+                              struct shiba_route *layout)
+{
+    assert(!layout && !shiba_cfg_check(io, true, true));
+    assert(off == PCI_VENDOR_ID || off == PCI_COMMAND ||
+           (!(off % 4) && off >= PCI_BASE_ADDRESS_0 && off <= PCI_BASE_ADDRESS_5));
+    if (unexpected_idle && reads == 32) {
+        /* BAR4 reverted on its own between verification and undo. */
+        assert(loaded == 3 && writes == 3);
+        cfg[8] = initial[8];
+        loaded--;
+    }
+    *word = cfg[off / 4];
+    if (++reads == bad_read)
+        *word ^= off == PCI_COMMAND ? command_mask : 1;
+    return 0;
+}
+
+static void writel(u32 value, void *addr)
+{
+    static const u32 targets[] = {0x60400004, 0x60000004, 0x6050000c};
+    bool assign = value > 0xf;
+    unsigned int i = assign ? loaded : loaded - 1;
+
+    assert(i < 3 && addr == &cfg[4 + 2 * i] && held == 4 && !released);
+    assert(value == (assign ? targets[i] : initial[4 + 2 * i]));
+    assert(!cfg[5 + 2 * i] && !(cfg[1] & 0xffff));
+    assert(pci_resource_start(&ep, 2 * i) == (targets[i] & PCI_BASE_ADDRESS_MEM_MASK));
+    if (++writes != dropped) {
+        *(u32 *)addr = value;
+        if (assign)
+            loaded++;
+        else
+            loaded--;
+    }
+}
+#include "pci-match.h"
+
 static struct resource *entry(unsigned int i)
 {
     return pci_resource_n(i ? &ep : &port, order[i]);
@@ -74,6 +145,15 @@ static struct resource *request_resource_conflict(struct resource *parent, struc
         return &other;
     }
     assert(!__request_resource(attempts == wrong_parent ? &other : parent, r));
+    if (attempts == changed)
+        r->start++;
+    if (attempts == bad_size)
+        r->end--;
+    if (stale && i == 3) {
+        /* An earlier BAR now differs by 4 GiB, with identical low bits. */
+        entry(stale)->start += 1ULL << 32;
+        entry(stale)->end += 1ULL << 32;
+    }
     if (extra_bar && i == 3) {
         /* A non-conflicting BAR in the gap must fail the hierarchy check. */
         other.start = 0x60410000;
@@ -87,6 +167,7 @@ static struct resource *request_resource_conflict(struct resource *parent, struc
 static int release_resource(struct resource *r)
 {
     assert(held && r == entry(held - 1) && !r->child);
+    assert(!loaded && !memcmp(cfg, initial, sizeof(cfg)));
     if (extra_bar && held == 4)
         assert(!__release_resource(&other, true));
     if (held == stuck)
@@ -99,6 +180,17 @@ static int release_resource(struct resource *r)
 
 static void reset(void)
 {
+    reads = writes = loaded = bad_read = dropped = changed = bad_size = 0;
+    stale = 0;
+    command_mask = PCI_COMMAND_MEMORY;
+    unexpected_idle = false;
+    memcpy(cfg, initial, sizeof(cfg));
+    memcpy(trace.header, initial, sizeof(initial));
+    memcpy(trace.caps, shiba_known_caps, sizeof(trace.caps));
+    trace.nr_caps = ARRAY_SIZE(trace.caps);
+    regs = (struct shiba_phy_io){
+        .cfg = cfg, .claim_test = true, .live_scan_test = true, .match_trace = &trace,
+    };
     extra_bar = false;
     attempts = held = released = conflict = wrong_parent = stuck = 0;
     iomem_resource = (struct resource){ .end = UINT64_MAX, .flags = IORESOURCE_MEM };
@@ -128,12 +220,14 @@ static void check(bool success, unsigned int expected)
     struct pci_dev saved_port = port, saved_ep = ep;
     struct resource saved_aperture = shiba_aperture;
 
-    assert((shiba_claim_layout(&port, &ep) == 0) == success);
+    assert((shiba_claim_layout(&port, &ep, &regs) == 0) == success);
     assert(attempts == expected && !held && released == expected - !!conflict);
     assert(!memcmp(port.resource, saved_port.resource, sizeof(port.resource)));
     assert(!memcmp(ep.resource, saved_ep.resource, sizeof(ep.resource)));
     assert(!memcmp(&shiba_aperture, &saved_aperture, sizeof(shiba_aperture)));
     assert(!other.child);
+    if (!bad_read && !dropped && !unexpected_idle && !(success && regs.match_test))
+        assert(!writes && !reads);
 }
 
 int main(void)
@@ -167,11 +261,51 @@ int main(void)
         reset(); conflict = i + 1; check(false, i + 1);
         reset(); wrong_parent = i + 1; check(false, i + 1);
         reset(); stuck = i + 1;
-        assert(shiba_claim_layout(&port, &ep) == -EIO);
+        assert(shiba_claim_layout(&port, &ep, &regs) == -EIO);
         assert(attempts == 4 && held == stuck && released == 4 - stuck);
         assert(entry(i)->parent == (i ? entry(0) : &shiba_aperture));
         assert(entry(i)->start == starts[i]);
     }
     puts("PCI layout, conflict unwind and reverse release checks passed.");
+
+    reset(); regs.match_test = true; check(true, 4);
+    assert(reads == 80 && writes == 6);
+    for (unsigned int i = 1; i <= 80; i++) {
+        reset(); regs.match_test = true; bad_read = i; check(false, 4);
+        assert(reads >= bad_read);
+    }
+    for (unsigned int i = 8; i <= 80; i += 8) {
+        reset(); regs.match_test = true; bad_read = i; command_mask = PCI_COMMAND_MASTER;
+        check(false, 4);
+    }
+    for (unsigned int i = 1; i <= 6; i++) {
+        reset(); regs.match_test = true; dropped = i; check(false, 4);
+        assert(writes >= dropped);
+    }
+    reset(); regs.match_test = true; unexpected_idle = true; check(false, 4);
+    assert(writes == 5);
+    reset(); regs.match_test = true; regs.match_trace = NULL; check(false, 4);
+    reset(); regs.match_test = true; trace.caps[1] ^= 1; check(false, 4);
+    for (unsigned int i = 4; i < 10; i++) {
+        reset(); regs.match_test = true; trace.header[i] ^= 1; check(false, 4);
+    }
+    for (unsigned int i = 1; i <= 4; i++) {
+        reset(); regs.match_test = true; conflict = i; check(false, i);
+        reset(); regs.match_test = true; bad_size = i; check(false, i);
+        reset(); regs.match_test = true; changed = i; check(false, i);
+    }
+    for (unsigned int i = 1; i <= 2; i++) {
+        reset(); regs.match_test = true; stale = i; check(false, 4);
+    }
+    reset(); regs.match_test = true; extra_bar = true; check(false, 4);
+    reset(); regs.match_test = true; regs.claim_test = false; check(false, 4);
+    reset(); regs.match_test = true; regs.live_scan_test = false; check(false, 4);
+    reset(); regs.match_test = true; regs.assign_test = true; check(false, 4);
+    reset(); regs.match_test = true; regs.layout_test = true; check(false, 4);
+    reset(); regs.match_test = true; regs.decode_test = true; check(false, 4);
+    reset(); regs.match_test = true; regs.decode_pending = true; check(false, 4);
+    reset(); regs.match_test = true; regs.bridge_decode = true; check(false, 4);
+    puts("PCI BAR match checked 90 read faults, six dropped writes and strict restore before release.");
+
     return 0;
 }

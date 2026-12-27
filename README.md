@@ -182,8 +182,11 @@ The [live scan](docs/wlan-pcie.md#pixel-8-live-scan-result) repeated
 registration with 227 reads from the powered link. Linux removed
 the endpoint before the bridge. All 35 PCI writes stayed in RAM.
 Linux [reserved and released all three BARs](docs/wlan-pcie.md#pixel-8-pci-resource-claim-result)
-under a 6 MiB bridge window. The next step is to compare those
-reservations with hardware address readbacks in the same test.
+under a 6 MiB bridge window. The BCM4398 [read back the same
+addresses](docs/wlan-pcie.md#pixel-8-bar-match-result) while Linux
+owned them. The driver restored the BARs before releasing the ranges.
+The next step is to check the bridge and outbound memory window
+with those reservations still held.
 Interrupt delivery, DMA and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398

@@ -95,17 +95,18 @@ static int release_resource(struct resource *res)
     res->parent = NULL;
     return 0;
 }
-static int shiba_claim_layout(struct pci_dev *bridge, struct pci_dev *dev)
-{
-    assert(locked && claiming && shiba_aperture.parent && bridge == &port && dev == &ep);
-    assert(dev->non_mappable_bars && !stopped);
-    return fault == BAD_CLAIM ? -EIO : 0;
-}
-
 static u32 endpoint[64], original[64];
 static unsigned ep_samples, ep_failure, ep_change, live_reads;
 struct shiba_phy_io { u32 *bridge; };
 static struct shiba_phy_io regs = { .bridge = live };
+
+static int shiba_claim_layout(struct pci_dev *bridge, struct pci_dev *dev, struct shiba_phy_io *io)
+{
+    assert(locked && claiming && shiba_aperture.parent && bridge == &port && dev == &ep);
+    assert(io == &regs && dev->non_mappable_bars && !stopped);
+    return fault == BAD_CLAIM ? -EIO : 0;
+}
+
 static bool expect_read(struct pci_bus *b, int pos, int width, u32 expected);
 
 static int read_ep(void *ctx, u32 off, u32 *value)

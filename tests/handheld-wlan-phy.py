@@ -93,6 +93,7 @@ assert 'debugfs_create_file("shiba-wlan-root-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-ep-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-live-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-claim", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-match", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3063,6 +3064,8 @@ with tempfile.TemporaryDirectory() as tmp:
     fixture = model.replace("PROGRAM_OFFSETS", program) + elbi_read
     driver = trial.replace('#include "shiba-wlan-pma.h"', pma)
     # The separate root scan model exercises the snapshot and PCI lifecycle.
+    # The PCI resource model runs the BAR comparison and assignment helper.
+    driver = driver[:driver.index("static int shiba_match_bars(")] + driver[driver.index("/* BCM4398 uses"):]
     driver = "#define shiba_root_snapshot(dbi) (assert(0), -EIO)\n" + driver
     driver = "#define shiba_root_capture(dbi, buses) (assert(0), -EIO)\n" + driver
     driver = "#define shiba_ep_snapshot(ctx, rd) ((void)(rd), assert(0), -EIO)\n" + driver
@@ -3941,6 +3944,17 @@ for old, new in (("window=60000000", "window=60100000"), ("605fffff", "60600000"
 invalid += ([*claim_report, claim_marker], [*ep_scan, claim_marker], [*pci_report, claim_marker],
             [*pci_report, claim_marker, live_scan_marker], [*pci_report, "live-scan", claim_marker],
             [*pci_report, live_scan_marker.replace("removed=1", "removed=0"), claim_marker])
+match_marker = "PCI match bars=60400004/60000004/6050000c writes=3/3 decode=0 restored=1"
+match_report = [*claim_report, match_marker]
+valid += (match_report,)
+for old, new in (("60400004", "60400000"), ("60000004", "6000000c"),
+                 ("6050000c", "60500004"), ("3/3", "3/2"), ("3/3", "2/3"),
+                 ("decode=0", "decode=1"), ("restored=1", "restored=0"),
+                 ("restored=1", "restored=1 extra"), (match_marker, "match")):
+    invalid += ([*claim_report, match_marker.replace(old, new)],)
+invalid += ([*match_report, match_marker], [*ep_scan, match_marker], [*live_scan, match_marker],
+            [*live_scan, match_marker, claim_marker], [*live_scan, "claim", match_marker],
+            [*live_scan, claim_marker.replace("3/1/1", "2/1/1"), match_marker])
 pci_ext = "PCI ext aspm=off l1ss=160/240 rebar=000/220 dlf=170/000 reads=11/21 writes=0"
 pci_extended = [*pci_report[:23], pci_ext, *pci_report[23:-2],
                 pci_report[-2].replace(" pci-read ", " pci-ext "), perst]
@@ -4798,6 +4812,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "ep-scan": [ep_scan],
                     "live-scan": [live_scan],
                     "claim": [claim_report],
+                    "match": [match_report],
                     "pci-ext": [pci_extended],
                     "pci-vc": vc_reports,
                     "pme": [pme_report],
