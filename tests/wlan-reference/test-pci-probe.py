@@ -198,7 +198,7 @@ claim_core = [
     between(setup_res, "int pci_release_resource(", "EXPORT_SYMBOL(pci_release_resource);"),
 ]
 
-# Exercise the BAR, bridge, ATU and command guard/rollback paths inside the claims.
+# Exercise the BAR, bridge, ATU, command and page cycles inside the claims.
 assignment = [
     between(shiba, "#define SHIBA_ATU_LAST_CTRL", "\n"),
     between(shiba, "#define SHIBA_APP_LTSSM_ENABLE", "\n"),
@@ -206,13 +206,15 @@ assignment = [
     between(shiba, "#define SHIBA_BAR0_BASE", "\n"),
     between(shiba, "static const u32 shiba_known_caps[]", "\n"),
     between(shiba, "static bool shiba_cfg_known(", "\n}") + "\n}",
+    between(shiba, "static int shiba_cfg_readback(", "static u32 shiba_cap_next("),
+    between(shiba, "#define SHIBA_BAR0_WIN", "/*\n * Follow __pci_size_rom()"),
     between(shiba, "static const u32 shiba_bar_targets[]", "/* Resolve a possibly dropped bridge write"),
     between(shiba, "static bool shiba_bridge_matches(", "static void shiba_windows_report("),
     between(shiba, "static int shiba_atu_guard(", "static int shiba_atu_stage("),
     between(shiba, "static int shiba_bridge_mem_pair(", "static int shiba_bridge_mem("),
     between(shiba, "static int shiba_decode_close_bridge(", "/* Check the page and both commands"),
-    between(shiba[shiba.index("static int shiba_bar0_read("):], "static int shiba_decode_cycle(",
-            "/* BCM4398 uses"),
+    between(shiba, "static int shiba_bar0_check(", "\n}") + "\n}",
+    between(shiba, "static int shiba_bar0_read(", "/* BCM4398 uses"),
 ]
 
 

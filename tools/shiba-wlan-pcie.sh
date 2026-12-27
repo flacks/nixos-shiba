@@ -16,10 +16,10 @@ case "$#:$*" in
     '2:--expect powered-sequence'|'2:--expect retain'|'2:--expect release'|'2:--expect mode'|\
     '2:--expect linkdown'|'2:--expect pending'|'2:--expect qch'|'2:--expect mnak'|\
     '2:--expect root-port'|'2:--expect port-cal'|'2:--expect port-timing'|'2:--expect link-state'|'2:--expect bridge'|'2:--expect atu-stage'|'2:--expect atu-toggle'|'2:--expect bridge-mem'|'2:--expect bridge-size'|'2:--expect bridge-serr'|'2:--expect bridge-rrs'|'2:--expect bridge-intx'|'2:--expect root-setup'|'2:--expect root-scan'|\
-    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect rom-size'|'2:--expect extcfg'|'2:--expect pcie-ctl'|'2:--expect rcb'|'2:--expect ep-intx'|'2:--expect retrain'|'2:--expect common-clock'|'2:--expect pci-ext'|'2:--expect pci-vc'|'2:--expect pci-read'|'2:--expect ep-scan'|'2:--expect live-scan'|'2:--expect claim'|'2:--expect match'|'2:--expect owned-layout'|'2:--expect owned-decode'|'2:--expect pme'|'2:--expect l1ss'|'2:--expect extcaps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
+    '2:--expect train'|'2:--expect train-timeout'|'2:--expect route'|'2:--expect windows'|'2:--expect id'|'2:--expect header'|'2:--expect inventory'|'2:--expect caps'|'2:--expect rom'|'2:--expect rom-size'|'2:--expect extcfg'|'2:--expect pcie-ctl'|'2:--expect rcb'|'2:--expect ep-intx'|'2:--expect retrain'|'2:--expect common-clock'|'2:--expect pci-ext'|'2:--expect pci-vc'|'2:--expect pci-read'|'2:--expect ep-scan'|'2:--expect live-scan'|'2:--expect claim'|'2:--expect match'|'2:--expect owned-layout'|'2:--expect owned-decode'|'2:--expect owned-chipid'|'2:--expect pme'|'2:--expect l1ss'|'2:--expect extcaps'|'2:--expect selector'|'2:--expect page'|'2:--expect chipid'|'2:--expect erom'|'2:--expect oobr'|'2:--expect oobr-cores'|'2:--expect coreinfo'|'2:--expect erom1'|'2:--expect erom2'|'2:--expect erom2-cores'|'2:--expect bars'|'2:--expect assign'|'2:--expect layout'|'2:--expect decode')
         baseline=no
         expected=$2 ;;
-    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,bridge-serr,bridge-rrs,bridge-intx,root-setup,root-scan,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,rcb,ep-intx,retrain,common-clock,pci-ext,pci-vc,pci-read,ep-scan,live-scan,claim,match,owned-layout,owned-decode,pme,l1ss,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
+    *) fail 'usage: shiba-wlan-pcie.sh [--baseline | --expect {powered-source,powered-reset,powered-cal,powered-sequence,retain,release,mode,linkdown,pending,qch,mnak,root-port,port-cal,port-timing,link-state,bridge,atu-stage,atu-toggle,bridge-mem,bridge-size,bridge-serr,bridge-rrs,bridge-intx,root-setup,root-scan,train,train-timeout,route,windows,id,header,inventory,caps,rom,rom-size,extcfg,pcie-ctl,rcb,ep-intx,retrain,common-clock,pci-ext,pci-vc,pci-read,ep-scan,live-scan,claim,match,owned-layout,owned-decode,owned-chipid,pme,l1ss,extcaps,selector,page,chipid,erom,oobr,oobr-cores,coreinfo,erom1,erom2,erom2-cores,bars,assign,layout,decode}]' ;;
 esac
 
 # Verify the packed path independently of the final status. A timeout
@@ -313,6 +313,11 @@ training_records() {
             next
         }
         /^match$/ {print "invalid"; next}
+        /^PCI owned chipid=/ {
+            exact = ($0 == "PCI owned chipid=60034398 selector=18001000/18000000/18001000 addr=60400000 reads=1 writes=0 unmapped=1")
+            print (exact ? "owned-chipid" : "invalid")
+            next
+        }
         /^PCI owned decode / {
             exact = ($0 == "PCI owned decode ep=0/2/2/2/0 bridge=0/0/2/0/0 width=16 writes=4 restored=1")
             print (exact ? "owned-decode" : "invalid")
@@ -324,7 +329,7 @@ training_records() {
             print (cycle ? "cycle-owned" : exact ? "owned-layout" : "invalid")
             next
         }
-        /^(owned-layout|owned-decode|cycle-claim|cycle-match|cycle-owned)$/ {print "invalid"; next}
+        /^(owned-layout|owned-decode|owned-chipid|cycle-claim|cycle-match|cycle-owned)$/ {print "invalid"; next}
         /^PCI read / {
             exact = ($0 == "PCI read 00:00.0 id=a5a5144d classrev=00000001 type=01 cap=40 70=00420010 root=53 ep=69 writes=0 cmd=0")
             print (exact ? "pci-buses" : "invalid")
@@ -842,6 +847,7 @@ status
     match_report="${claim_report}match/"
     owned_layout_report="${match_report}owned-layout/"
     owned_decode_report="${live_scan_report}cycle-claim/cycle-match/cycle-owned/owned-decode/"
+    owned_chipid_report="${owned_decode_report}owned-chipid/"
     pme_report="$isolated/active-retained/complete-pme/${train_tail%train/perst/}pme/perst/"
     l1ss_report="$isolated/active-retained/complete-l1ss/${train_tail%train/perst/}l1ss/perst/"
     extcaps_report="$isolated/active-retained/complete-extcaps/${train_tail%train/perst/}extcaps/perst/"
@@ -969,6 +975,8 @@ status
         [ "$result" = "$pci_ext_report" ] || fail 'missing PCI extended capability lookups or rollback'
     elif [ "$expected" = pci-vc ]; then
         [ "$result" = "$pci_vc_report" ] || fail 'missing PCI Virtual Channel capability reads or rollback'
+    elif [ "$expected" = owned-chipid ]; then
+        [ "$result" = "$owned_chipid_report" ] || fail 'missing ChipCommon read or BAR0 cleanup'
     elif [ "$expected" = owned-decode ]; then
         [ "$result" = "$owned_decode_report" ] || fail 'missing owned memory decode or restore'
     elif [ "$expected" = owned-layout ]; then
@@ -1026,7 +1034,7 @@ status
         esac
     fi
     case "$result" in
-        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$erom2_cores_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$rom_report"|"$rom_size_report"|"$extcfg_report"|"$pcie_ctl_report"|"$rcb_report"|"$ep_intx_report"|"$retrain_report"|"$common_clock_report"|"$pci_ext_report"|"$pci_vc_report"|"$pci_read_report"|"$ep_scan_report"|"$live_scan_report"|"$claim_report"|"$match_report"|"$owned_layout_report"|"$owned_decode_report"|"$pme_report"|"$l1ss_report"|"$extcaps_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
+        "$decode_report"|"$layout_report"|"$assign_report"|"$bars_report"|"$erom1_report"|"$erom2_report"|"$erom2_cores_report"|"$coreinfo_report"|"$oobr_report"|"$oobr_cores_report"|"$erom_report"|"$chipid_report"|"$page_report"|"$rom_report"|"$rom_size_report"|"$extcfg_report"|"$pcie_ctl_report"|"$rcb_report"|"$ep_intx_report"|"$retrain_report"|"$common_clock_report"|"$pci_ext_report"|"$pci_vc_report"|"$pci_read_report"|"$ep_scan_report"|"$live_scan_report"|"$claim_report"|"$match_report"|"$owned_layout_report"|"$owned_decode_report"|"$owned_chipid_report"|"$pme_report"|"$l1ss_report"|"$extcaps_report"|"$selector_report"|"$caps_report"|"$inventory_report"|"$header_report"|"$identified"|"$windows_report"|"$routed"|"$trained"|"$timed_out"|\
         "$isolated/power/perst/"|\
         "$isolated/clkreq/perst/"|\
         "$isolated/powered-gate/closed/unlocked/idle/powered-source/perst/"|\

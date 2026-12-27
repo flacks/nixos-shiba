@@ -3042,7 +3042,7 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 61 write-only controls to
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 62 write-only controls to
 the [retention profile](#one-retained-bit-under-perst). Use
 `--wlan-release-test` for the image test and packer, except for the
 [PCI extended](#private-pci-extended-capability-lookups),
@@ -3053,9 +3053,10 @@ the [retention profile](#one-retained-bit-under-perst). Use
 [live scan](#scanning-with-live-configuration-reads),
 [resource claim](#claiming-the-wi-fi-memory-ranges),
 [BAR match](#matching-the-reservations-to-the-chip),
-[bridge window](#checking-the-bridge-window-under-linux-ownership) and
-[owned memory decoding](#cycling-memory-decoding-under-linux-ownership) tests.
-These take `--wlan-pci-test` with the same kernel. All 89 controls
+[bridge window](#checking-the-bridge-window-under-linux-ownership),
+[owned memory decoding](#cycling-memory-decoding-under-linux-ownership) and
+[ChipCommon read](#chipcommon-under-linux-resource-ownership) tests.
+These take `--wlan-pci-test` with the same kernel. All 90 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -7583,6 +7584,49 @@ the range was free again and all eight isolation checks passed.
 The regular kernel read PMU `3ec8` as `000000c0` twice. The USB
 transfer passed on each boot and all 36 boot ranges matched.
 
+### ChipCommon under Linux resource ownership
+
+On a fresh `--wlan-pci-test` USB boot, follow the
+[release preflight](#one-endpoint-reset-release) and confirm that the
+host range is free. This action runs the
+[owned memory cycle](#cycling-memory-decoding-under-linux-ownership)
+with one read of the BCM4398 identity.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-owned-chipid'
+ssh "$pixel" sh -s -- --expect owned-chipid < tools/shiba-wlan-pcie.sh
+```
+
+After claiming all three BARs, check the live address words and the
+selector pair. Request a private four-byte mapping at the claimed
+BAR0 start. The kernel maps memory at page granularity. The one
+32-bit read is at offset zero. Require the full ID, close both
+decoders, restore the address words and selector, and unmap before
+releasing the resources. Keep bus mastering and driver mappings off.
+Return to the regular USB image to verify isolation and the PMU.
+
+The [host model](../tests/wlan-reference/claim-model.c) injects a fault
+at each of 163 CFG0 reads and 149 bridge command reads. It checks all
+22 dropped writes individually, six wrong IDs and both stuck decoder
+cases. The 120 reads in the layout report cover assignment and the
+decode cycle. The other 43 cover preflight and selector checks.
+
+### Pixel 8 ChipCommon result under Linux resource ownership
+
+The first 48 records matched the [decode test](#pixel-8-owned-memory-decoding-result).
+The additional record confirmed the expected ChipCommon ID and cleanup.
+
+```text
+PCI owned chipid=60034398 selector=18001000/18000000/18001000 addr=60400000 reads=1 writes=0 unmapped=1
+```
+
+The link reached Gen1 ×1 in two polls. PERST was high in 15 of
+182 samples. UART matched all 49 records, and the same 22 PCI
+messages appeared after removing timestamps. The parser rejected
+113 earlier reports and 146 edits to this report. All eight
+isolation checks passed. The regular USB kernel read the PMU
+as `0xc0` twice. All 36 boot ranges matched on both boots.
+
 ### Wi-Fi endpoint INTx masking in L0
 
 Use the [release preflight](#one-endpoint-reset-release) on a
@@ -8593,10 +8637,10 @@ steps to a future host driver.
    release. The [owned bridge window](#pixel-8-owned-bridge-window-result)
    also matched outbound region 1 with both decoders off. Linux then
    [cycled both memory decoders](#pixel-8-owned-memory-decoding-result)
-   while holding those resources. Next, check the [BAR0 selector](#reading-the-bar0-selector)
-   and repeat the [ChipCommon ID read](#one-chipcommon-id-read)
-   inside the reservations. Limit any mapping to the test itself.
-   Keep public mappings and bus mastering off and PCI core writes in RAM.
+   while holding those resources. The [ChipCommon read](#pixel-8-chipcommon-result-under-linux-resource-ownership)
+   verified the full ID inside those reservations. Next, qualify
+   live PCI configuration writes during registration and removal.
+   Preserve PME status and keep public mappings and bus mastering off.
    Account for the [remaining scan effects](#boundary-before-enumeration)
    before forwarding any configuration writes to hardware.
    Keep the existing BAR sizes.
@@ -8613,7 +8657,9 @@ steps to a future host driver.
    `drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c` lacks
    both the `14e4:4444` device match and a BCM4398 firmware mapping.
    Check chip initialization and firmware protocol support before
-   binding a driver. Keep device firmware and calibration data private.
+   binding a driver. The [host extraction tool](wlan-firmware.md)
+   verifies the five private Wi-Fi files for the tested variant.
+   Keep them outside the kernel, Nix store and public repositories.
 
 [brcmf-chip-id]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c#L965
 [brcmf-enum]: https://git.4ray.co/jean/linux-shiba/src/commit/e80c96e476822f3cc3340f15359f67bec45e6cfd/drivers/net/wireless/broadcom/brcm80211/include/soc.h#L9

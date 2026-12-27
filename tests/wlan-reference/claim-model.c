@@ -48,23 +48,31 @@ static unsigned int attempts, held, released, conflict, wrong_parent, stuck;
 #define pr_err(...) ((void)0)
 struct shiba_train_trace {
     u32 header[12], masks[6], caps[4];
+    u32 selector[2], rom[2], extcfg[2];
     unsigned int nr_caps;
+};
+struct shiba_pci_probe {
+    struct pci_bus bus[2];
 };
 struct shiba_phy_io {
     void *cfg, *bridge, *outbound, *elbi, *bar0;
-    bool owned_layout_test, owned_decode_test, clkreq, chipid_test;
-    u32 retained;
+    bool owned_layout_test, owned_decode_test, owned_chipid_test, clkreq, chipid_test;
+    bool erom_test, oobr_test, coreinfo_test, oobr_cores_test, rom_test, extcfg_test;
+    u32 retained, chipid, erom2, oobr_cap, bar0_page;
     bool claim_test, live_scan_test, match_test, layout_test, decode_test;
     bool decode_pending, bridge_decode, assign_test;
-    const struct shiba_train_trace *match_trace;
+    struct shiba_train_trace *match_trace;
+    struct shiba_pci_probe *pci;
 };
 static u32 bridge[0x8c0 / 4], outbound[0x41c / 4];
 static struct shiba_phy_io regs;
 static struct shiba_train_trace trace;
+static struct shiba_pci_probe pci;
 static const u32 initial[12] = {
     0x444414e4, 0x100000, 0x02800003, 0, 4, 0, 4, 0, 12, 0, 0x439814e4, 0x48,
 };
-static u32 cfg[ARRAY_SIZE(initial)];
+enum { WIN = 0x80 / 4, SPROM = 0x88 / 4 };
+static u32 cfg[SPROM + 1];
 static unsigned int writes, reads, loaded, bad_read, dropped, changed, bad_size;
 static unsigned int stale, command_mask;
 static unsigned int window_writes, drop_window, stale_window, layout_reads;
@@ -72,11 +80,18 @@ static bool unexpected_idle;
 static unsigned int command_writes, drop_command, bridge_reads, bad_bridge;
 static unsigned int stop_failure;
 static u32 ep_states[5], root_states[5];
+static bool map_failed;
+static u32 bar0_word;
+static unsigned int maps, unmaps, bar_reads, page_writes, drop_page, page_checks;
+static unsigned int bridge_before_bar;
 
 static int shiba_cfg_check(struct shiba_phy_io *io, bool live, bool enabled)
 {
     assert(io == &regs && live && enabled && held == 4 && !released);
-    assert(regs.match_test && !regs.chipid_test && !regs.bar0);
+    assert(regs.match_test);
+    assert(regs.chipid_test == !!regs.bar0);
+    if (regs.bar0)
+        assert(regs.owned_chipid_test && regs.bar0 == &bar0_word && maps == 1 && !unmaps);
     assert(!regs.decode_pending || (regs.owned_decode_test && regs.decode_test && loaded == 3));
     assert(!regs.bridge_decode || regs.decode_pending);
     return 0;
@@ -97,6 +112,17 @@ static void check_owner(void)
 static u32 readl(const void *addr)
 {
     check_owner();
+    if (addr == &bar0_word) {
+        assert(regs.chipid_test && regs.decode_pending && regs.bridge_decode);
+        assert(!bar_reads && page_checks == 3 && page_writes == 1);
+        assert(cfg[WIN] == 0x18000000 && cfg[SPROM] == 0x80080);
+        assert(cfg[1] == 0x100002 && bridge[PCI_COMMAND / 4] == 0x100002);
+        assert(writes == 3 && window_writes == 5 && command_writes == 2);
+        assert(outbound[0x204 / 4] == BIT(31) && bridge[PCI_MEMORY_BASE / 4] == 0x60506000);
+        assert(reads == 81); /* 8 + 7 + 7 preflight, 56 layout, three page checks */
+        bridge_before_bar = bridge_reads;
+        bar_reads++;
+    }
     if (addr == &bridge[PCI_COMMAND / 4] && ++bridge_reads == bad_bridge)
         return *(const u32 *)addr ^ PCI_COMMAND_MASTER;
     return *(const u32 *)addr;
@@ -112,28 +138,60 @@ static int shiba_cfg_guard(struct shiba_phy_io *io, bool live, bool enabled, u32
 
 #define usleep_range(lo, hi) ((void)0)
 #define shiba_pma_setting_check(io, enable) (assert(0), -EIO)
-#define shiba_bar0_read(...) (assert(0), -EIO)
+#define shiba_coreinfo_read(...) (assert(0), -EIO)
+#define shiba_oobr_read(...) (assert(0), -EIO)
+#define shiba_oobr_cores_read(...) (assert(0), -EIO)
+#define shiba_erom_pointer(...) (assert(0), -EIO)
 #define shiba_release_active(io, enabled) shiba_cfg_check(io, true, enabled)
 static int shiba_atu_check(struct shiba_phy_io *, struct shiba_route *);
 static void windows_idle(void);
 
-static int shiba_cfg_readback(struct shiba_phy_io *io, u32 off, u32 *word,
-                              struct shiba_route *layout)
+static void *ioremap(resource_size_t start, size_t size)
 {
-    assert(!shiba_cfg_check(io, true, true));
-    if (layout) {
+    assert(!shiba_cfg_check(&regs, true, true));
+    assert(regs.owned_chipid_test && reads == 15 && !maps && !writes);
+    assert(start == 0x60400000 && start == pci_resource_start(&ep, 0) && size == 4);
+    assert(trace.selector[0] == 0x18001000 && trace.selector[1] == 0x80080);
+    maps++;
+    return map_failed ? NULL : &bar0_word;
+}
+
+static void iounmap(void *addr)
+{
+    assert(held == 4 && !released && maps == 1 && !unmaps && !map_failed);
+    assert(addr == &bar0_word && !regs.chipid_test);
+    assert(regs.decode_pending == !!stop_failure);
+    assert(cfg[WIN] == (stop_failure ? 0x18000000 : 0x18001000));
+    unmaps++;
+}
+
+/* Inject faults at the private CFG0 bus boundary. Use the real readback,
+ * page and route checks, including on a failed or dropped transaction.
+ */
+static int shiba_pci_load(struct pci_bus *bus, u32 off, int width, u32 *word)
+{
+    assert(bus == &pci.bus[1] && width == 4);
+    assert(!shiba_cfg_check(&regs, true, true));
+    if (outbound[0x204 / 4] == BIT(31)) {
         check_owner();
-        assert(!layout->endpoint_decode || regs.decode_pending);
         assert(bridge[PCI_MEMORY_BASE / 4] == 0x60506000);
         assert(outbound[0x204 / 4] == BIT(31) && outbound[0x208 / 4] == 0x60000000 &&
                outbound[0x210 / 4] == 0x605fffff && outbound[0x214 / 4] == 0x60000000);
-        if (off == PCI_COMMAND && layout_reads / 8 < ARRAY_SIZE(ep_states)) {
-            ep_states[layout_reads / 8] = cfg[1] & 0xffff;
-            root_states[layout_reads / 8] = bridge[PCI_COMMAND / 4] & 0xffff;
+        if (off == 0x80 || off == 0x88 || (command_writes == 2 && page_checks % 3)) {
+            static const u32 sequence[] = { 0x80, 0x88, PCI_COMMAND };
+            assert(regs.chipid_test && page_checks < 6 && off == sequence[page_checks % 3]);
+            assert(command_writes == 2 && bar_reads == page_checks / 3);
+            page_checks++;
+        } else {
+            if (off == PCI_COMMAND && layout_reads / 8 < ARRAY_SIZE(ep_states)) {
+                ep_states[layout_reads / 8] = cfg[1] & 0xffff;
+                root_states[layout_reads / 8] = bridge[PCI_COMMAND / 4] & 0xffff;
+            }
+            layout_reads++;
         }
-        layout_reads++;
     }
     assert(off == PCI_VENDOR_ID || off == PCI_COMMAND ||
+           (regs.owned_chipid_test && (off == 0x80 || off == 0x88)) ||
            (!(off % 4) && off >= PCI_BASE_ADDRESS_0 && off <= PCI_BASE_ADDRESS_5));
     if (unexpected_idle && reads == 32) {
         /* BAR4 reverted on its own between verification and undo. */
@@ -144,7 +202,7 @@ static int shiba_cfg_readback(struct shiba_phy_io *io, u32 off, u32 *word,
     *word = cfg[off / 4];
     if (++reads == bad_read)
         *word ^= off == PCI_COMMAND ? command_mask : 1;
-    return layout ? shiba_atu_check(io, layout) : shiba_cfg_check(io, true, true);
+    return 0;
 }
 
 /* Command writes must never touch status, bus master or the BAR aperture.
@@ -193,6 +251,16 @@ static void writel(u32 value, void *addr)
     }
     windows_idle();
     assert(!regs.decode_pending && !regs.bridge_decode);
+    if (addr == &cfg[WIN]) {
+        assert(!shiba_cfg_check(&regs, true, true));
+        assert(regs.chipid_test && !loaded && !memcmp(cfg, initial, sizeof(initial)));
+        assert(bridge[PCI_COMMAND / 4] == 0x100000 && cfg[SPROM] == 0x80080);
+        assert(value == (page_writes ? 0x18001000 : 0x18000000));
+        assert(cfg[WIN] == (page_writes ? 0x18000000 : 0x18001000));
+        if (++page_writes != drop_page)
+            cfg[WIN] = value;
+        return;
+    }
     assert(i < 3 && addr == &cfg[4 + 2 * i] && held == 4 && !released);
     assert(value == (assign ? targets[i] : initial[4 + 2 * i]));
     assert(!cfg[5 + 2 * i] && !(cfg[1] & 0xffff));
@@ -278,6 +346,7 @@ static struct resource *request_resource_conflict(struct resource *parent, struc
 static int release_resource(struct resource *r)
 {
     assert(held && r == entry(held - 1) && !r->child);
+    assert(unmaps == (map_failed ? 0 : maps));
     if (stop_failure) {
         /* A double fault cancels translation but leaves address words
          * untouched. The scan model checks the outer aperture remains.
@@ -290,7 +359,7 @@ static int release_resource(struct resource *r)
         assert(bridge[PCI_COMMAND / 4] == (stop_failure == 1 ? 0x100002 : 0x100000));
     } else {
         windows_idle();
-        assert(!loaded && !memcmp(cfg, initial, sizeof(cfg)));
+        assert(!loaded && !memcmp(cfg, initial, sizeof(initial)));
         assert(bridge[PCI_COMMAND / 4] == 0x100000);
     }
     if (extra_bar && held == 4)
@@ -305,6 +374,9 @@ static int release_resource(struct resource *r)
 
 static void reset(void)
 {
+    maps = unmaps = bar_reads = page_writes = drop_page = page_checks = 0;
+    bar0_word = 0x60034398;
+    map_failed = false;
     reads = writes = loaded = bad_read = dropped = changed = bad_size = 0;
     window_writes = drop_window = stale_window = layout_reads = 0;
     stale = 0;
@@ -321,13 +393,17 @@ static void reset(void)
     memcpy(&outbound[0x400 / 4], shiba_cfg_idle, sizeof(shiba_cfg_idle));
     command_mask = PCI_COMMAND_MEMORY;
     unexpected_idle = false;
-    memcpy(cfg, initial, sizeof(cfg));
+    memcpy(cfg, initial, sizeof(initial));
+    cfg[WIN] = 0x18001000;
+    cfg[SPROM] = 0x80080;
+    memset(&trace, 0, sizeof(trace));
     memcpy(trace.header, initial, sizeof(initial));
     memcpy(trace.caps, shiba_known_caps, sizeof(trace.caps));
     trace.nr_caps = ARRAY_SIZE(trace.caps);
     regs = (struct shiba_phy_io){
         .bridge = bridge, .outbound = outbound, .clkreq = true, .retained = BIT(10),
         .cfg = cfg, .claim_test = true, .live_scan_test = true, .match_trace = &trace,
+        .pci = &pci,
     };
     extra_bar = false;
     attempts = held = released = conflict = wrong_parent = stuck = 0;
@@ -356,6 +432,9 @@ static void reset(void)
 static void check(bool success, unsigned int expected)
 {
     bool saved_layout = regs.layout_test, saved_decode = regs.decode_test;
+    bool saved_chipid = regs.chipid_test;
+    void *saved_bar = regs.bar0;
+    u32 saved_page = cfg[WIN], saved_sprom = cfg[SPROM];
     struct pci_dev saved_port = port, saved_ep = ep;
     struct resource saved_aperture = shiba_aperture;
 
@@ -366,12 +445,19 @@ static void check(bool success, unsigned int expected)
     assert(!memcmp(&shiba_aperture, &saved_aperture, sizeof(shiba_aperture)));
     assert(!other.child);
     assert(saved_layout == regs.layout_test && saved_decode == regs.decode_test);
+    assert(saved_chipid == regs.chipid_test && saved_bar == regs.bar0);
+    assert(cfg[SPROM] == saved_sprom);
+    assert(cfg[WIN] == (regs.owned_chipid_test && stop_failure ? 0x18000000 : saved_page));
+    if (!regs.owned_chipid_test)
+        assert(!maps && !bar_reads && !page_writes);
+    if (regs.owned_chipid_test && !unmaps)
+        assert(!page_writes && !bar_reads && !command_writes && !window_writes && !writes);
     if (!regs.owned_decode_test)
         assert(!command_writes);
     if (!regs.owned_layout_test)
         assert(!window_writes && !layout_reads);
-    if (!bad_read && !dropped && !drop_window && !unexpected_idle && !bad_bridge &&
-        !drop_command && !stop_failure && !(success && regs.match_test))
+    if (!regs.owned_chipid_test && !bad_read && !dropped && !drop_window && !unexpected_idle &&
+        !bad_bridge && !drop_command && !stop_failure && !(success && regs.match_test))
         assert(!writes && !reads && !window_writes);
 }
 
@@ -385,6 +471,92 @@ static void reset_decode(void)
 {
     reset_owned();
     regs.owned_decode_test = true;
+}
+
+static void reset_chipid(void)
+{
+    reset_decode();
+    regs.owned_chipid_test = true;
+}
+
+static void before_mapping(unsigned int expected)
+{
+    check(false, expected);
+    assert(!maps);
+}
+
+static void test_chipid(void)
+{
+    const u32 wrong_ids[] = {0, ~0U, 0x60034399, 0x60044398, 0x60134398, 0x10034398};
+
+    reset_chipid(); check(true, 4);
+    assert(maps == 1 && unmaps == 1 && bar_reads == 1 && regs.chipid == 0x60034398);
+    assert(page_writes == 2 && page_checks == 6);
+    assert(writes == 6 && window_writes == 10 && command_writes == 4);
+    assert(reads == 163 && layout_reads == 40 && bridge_reads == 149);
+    assert(!memcmp(ep_states, (u32[]){0, 2, 2, 2, 0}, sizeof(ep_states)));
+    assert(!memcmp(root_states, (u32[]){0, 0, 2, 0, 0}, sizeof(root_states)));
+    unsigned int cfg_count = reads, dbi_count = bridge_reads, before_bar = bridge_before_bar;
+
+    reset_chipid(); regs.owned_decode_test = false; before_mapping(4);
+    reset_chipid(); regs.owned_layout_test = false; before_mapping(4);
+    reset_chipid(); regs.match_test = false; before_mapping(4);
+    reset_chipid(); regs.assign_test = true; before_mapping(4);
+    reset_chipid(); regs.decode_pending = true; before_mapping(4);
+    reset_chipid(); regs.bridge_decode = true; before_mapping(4);
+    reset_chipid(); regs.chipid_test = true; before_mapping(4);
+    reset_chipid(); regs.bar0 = cfg; before_mapping(4);
+    reset_chipid(); regs.erom_test = true; before_mapping(4);
+    reset_chipid(); regs.rom_test = true; before_mapping(4);
+    reset_chipid(); regs.extcfg_test = true; before_mapping(4);
+    reset_chipid(); regs.match_trace = NULL; before_mapping(4);
+    reset_chipid(); trace.caps[1] ^= 1; before_mapping(4);
+    reset_chipid(); bad_read = 8; command_mask = PCI_COMMAND_MASTER; before_mapping(4);
+    reset_chipid(); cfg[WIN] = 0x18000000; before_mapping(4);
+    reset_chipid(); cfg[SPROM] ^= 1; before_mapping(4);
+    reset_chipid(); map_failed = true; check(false, 4);
+    assert(maps == 1 && !unmaps);
+    for (unsigned int i = 1; i <= 4; i++) {
+        reset_chipid(); conflict = i; before_mapping(i);
+        reset_chipid(); bad_size = i; before_mapping(i);
+    }
+    for (unsigned int i = 0; i < ARRAY_SIZE(wrong_ids); i++) {
+        reset_chipid(); bar0_word = wrong_ids[i]; check(false, 4);
+        assert(bar_reads == 1 && page_checks == 6 && page_writes == 2);
+    }
+
+    /* Inject each fault at the same transaction as the successful run.
+     * No preflight fault may reach a mapping, and no earlier fault may
+     * reach the single memory load. Never repeat even a failed load.
+     */
+    for (unsigned int i = 1; i <= cfg_count; i++) {
+        reset_chipid(); bad_read = i; check(false, 4);
+        assert(reads >= i && maps == (i > 15) && bar_reads == (i > 81));
+    }
+    for (unsigned int i = 1; i <= dbi_count; i++) {
+        reset_chipid(); bad_bridge = i; check(false, 4);
+        assert(bridge_reads >= i && bar_reads == (i > before_bar));
+    }
+    for (unsigned int i = 1; i <= 6; i++) {
+        reset_chipid(); dropped = i; check(false, 4);
+        assert(writes >= i && bar_reads == (i > 3));
+    }
+    for (unsigned int i = 1; i <= 10; i++) {
+        reset_chipid(); drop_window = i; check(false, 4);
+        assert(window_writes >= i && bar_reads == (i > 5));
+    }
+    for (unsigned int i = 1; i <= 4; i++) {
+        reset_chipid(); drop_command = i; check(false, 4);
+        assert(command_writes >= i && bar_reads == (i > 2));
+    }
+    for (unsigned int i = 1; i <= 2; i++) {
+        reset_chipid(); drop_page = i; check(false, 4);
+        assert(page_writes == (i == 1 ? 1 : 3) && bar_reads == (i > 1));
+        reset_chipid(); stop_failure = i; check(false, 4);
+        assert(regs.decode_pending && page_writes == 1 && bar_reads == 1 && unmaps == 1);
+    }
+    printf("PCI owned ChipCommon checked %u CFG0 faults, %u bridge faults, 22 drops, "
+           "six wrong IDs and two stuck decoders.\n", cfg_count, dbi_count);
 }
 
 int main(void)
@@ -535,5 +707,6 @@ int main(void)
     reset_decode(); regs.layout_test = true; check(false, 4);
     printf("PCI owned decode checked 135 CFG0 faults, %u bridge faults, 20 drops and two stuck decoders.\n", checks);
 
+    test_chipid();
     return 0;
 }

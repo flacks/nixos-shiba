@@ -96,6 +96,7 @@ assert 'debugfs_create_file("shiba-wlan-claim", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-match", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-owned-layout", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-owned-decode", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-owned-chipid", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -3975,7 +3976,16 @@ owned_decode_tail = [claim_marker.replace("decode=0", "decode=cycle"),
                      owned_marker.replace("cmd=0/0 reads=88", "cmd=cycle reads=120"),
                      owned_decode_marker]
 owned_decode_report = [*live_scan, *owned_decode_tail]
-valid += (owned_decode_report,)
+owned_chipid_marker = "PCI owned chipid=60034398 selector=18001000/18000000/18001000 addr=60400000 reads=1 writes=0 unmapped=1"
+owned_chipid_report = [*owned_decode_report, owned_chipid_marker]
+valid += (owned_decode_report, owned_chipid_report)
+invalid += ([*owned_decode_report, "owned-chipid"], [*owned_chipid_report, owned_chipid_marker],
+            [*owned_report, owned_chipid_marker], [*live_scan, owned_chipid_marker])
+for old, new in (("60034398", "50034398"), ("18001000/", "18004000/"),
+                 ("/18000000/", "/18006000/"), ("/18001000 ", "/18000000 "),
+                 ("60400000", "60500000"), ("reads=1", "reads=2"),
+                 ("writes=0", "writes=1"), ("unmapped=1", "unmapped=0")):
+    invalid += ([*owned_decode_report, owned_chipid_marker.replace(old, new)],)
 for i, label in enumerate(("cycle-claim", "cycle-match", "cycle-owned", "owned-decode")):
     invalid += ([*live_scan, *owned_decode_tail[:i], label, *owned_decode_tail[i+1:]],
                 [*live_scan, *owned_decode_tail[:i+1], *owned_decode_tail[i:]])
@@ -4852,6 +4862,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "match": [match_report],
                     "owned-layout": [owned_report],
                     "owned-decode": [owned_decode_report],
+                    "owned-chipid": [owned_chipid_report],
                     "pci-ext": [pci_extended],
                     "pci-vc": vc_reports,
                     "pme": [pme_report],

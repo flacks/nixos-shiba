@@ -192,7 +192,11 @@ The [bridge and outbound region](docs/wlan-pcie.md#pixel-8-owned-bridge-window-r
 also matched the 6 MiB reservation. Both memory decoders stayed off.
 A subsequent USB boot [enabled and cleared both memory decoders](docs/wlan-pcie.md#pixel-8-owned-memory-decoding-result)
 under the same reservations. It left bus mastering off and the BARs unmapped.
-Interrupt delivery, DMA and Wi-Fi networking remain untested.
+The [ChipCommon test](docs/wlan-pcie.md#pixel-8-chipcommon-result-under-linux-resource-ownership)
+then read the expected BCM4398 ID through a temporary BAR0 mapping.
+The [host tool](docs/wlan-firmware.md) prepares the matching firmware
+and calibration privately. Interrupt delivery, DMA and Wi-Fi networking
+remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398
 reference, PCIe channel 1 resources, PHY isolation, HSI2 clocks and
