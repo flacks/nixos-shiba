@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Pack a disposable serial-only Shiba v4 sleep image. No device access."""
+
+import argparse
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+handheld = runpy.run_path(str(TOOLS / "shiba-handheld.py"))
+
+
+def verify_init(data):
+    if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01"
+            or struct.unpack_from("<HH", data, 16) != (2, 183)
+            or b"/sys/kernel/shiba_ram_wakes\0" not in data):
+        raise ValueError("Expected the ARM64 sleep init executable")
+    start, = struct.unpack_from("<Q", data, 32)
+    size, count = struct.unpack_from("<HH", data, 54)
+    if start < 64 or size != 56 or not count or start + count * size > len(data):
+        raise ValueError("Invalid ELF program headers")
+    kinds = {struct.unpack_from("<I", data, start + n * size)[0] for n in range(count)}
+    # The RAM root has no interpreter or shared libraries.
+    if 1 not in kinds or 3 in kinds:  # PT_LOAD, PT_INTERP
+        raise ValueError("Expected a standalone init")
+
+
+def verify(build, init):
+    raw = (build / "arch/arm64/boot/Image").read_bytes()
+    config = (build / ".config").read_bytes()
+    subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
+                    ROOT / "pkgs/kernel-ram-sleep/config", build / ".config"],
+                   check=True, stdout=subprocess.DEVNULL)
+    for name in ("PM_SLEEP_DEBUG", "SUSPEND_FREEZER", "ARM_ARCH_TIMER",
+                 "HZ_PERIODIC", "ARM_PSCI_FW"):
+        if f"CONFIG_{name}=y".encode() not in config.splitlines():
+            raise ValueError(f"Missing {name}")
+    symbols = {}
+    for line in (build / "System.map").read_text().splitlines():
+        addr, _, name = line.split()
+        symbols[name] = int(addr, 16)
+
+    def offset(name):
+        pos = symbols[name] - symbols["_text"]
+        if not 0 <= pos < len(raw):
+            raise ValueError(f"Invalid offset for {name}")
+        return pos
+
+    for name in ("pm_suspend", "shiba_boot_wdt_handoff_init", "shiba_ram_sleep_init",
+                 "shiba_ram_wakes_show", "wake_timeout", "ram_check", "ram_end"):
+        offset(name)
+    if raw[56:60] != b"ARMd" or b"7.3.0-rc7-shiba-ram-sleep1" not in raw:
+        raise ValueError("Unexpected kernel")
+    if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
+        raise ValueError("Embedded configuration mismatch")
+    size, = struct.unpack_from("<Q", raw, offset("__initramfs_size"))
+    pos = offset("__initramfs_start")
+    archive = (build / "usr/shiba-sleep.cpio").read_bytes()
+    if size != len(archive) or raw[pos:pos + size] != archive:
+        raise ValueError("Embedded RAM filesystem mismatch")
+    files, _ = handheld["read_archive"](archive)
+    if set(files) != {"init", "dev", "dev/console", "dev/kmsg", "sys"}:
+        raise ValueError("Unexpected RAM filesystem contents")
+    if any(files[name].mode != (stat.S_IFDIR | 0o755) for name in ("dev", "sys")):
+        raise ValueError("Missing RAM filesystem directories")
+    for path, dev in (("dev/kmsg", (1, 11)), ("dev/console", (5, 1))):
+        f = files[path]
+        numbers = tuple(int(f.encoded[n:n + 8], 16) for n in (78, 86))
+        if f.mode != (stat.S_IFCHR | 0o600) or numbers != dev:
+            raise ValueError("Bad character device")
+    data = files["init"].content()
+    if files["init"].mode != (stat.S_IFREG | 0o755) or data != init.read_bytes():
+        raise ValueError("Embedded init mismatch")
+    verify_init(data)
+    return raw
+
+
+def pack(build, init, audit, output):
+    handheld["verify_stock"](json.loads(audit.read_bytes()))
+    raw = verify(build, init)
+    cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
+    cmdline = cmdline.replace("shiba_trial=handheld-1", "shiba_trial=ram-sleep-1")
+    header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
+              "--cmdline": cmdline + " reboot=warm"}
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        payload = Path(directory) / "Image.lz4"
+        empty = Path(directory) / "empty"
+        empty.touch()
+        with payload.open("xb") as stream:
+            handheld["write_legacy_kernel"](stream, raw)
+        if subprocess.check_output(["lz4", "-dc", payload]) != raw:
+            raise ValueError("Kernel compression did not round trip")
+        report = handheld["publish"](header, {"--kernel": payload, "--ramdisk": empty}, output)
+        return {**report, "raw": hashlib.sha256(raw).hexdigest(), "header_version": 4}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("build", "init", "audit", "output"):
+        parser.add_argument("--" + option, type=Path, required=True)
+    print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

@@ -292,6 +292,6 @@ system suspend. In a copy of its patched source, setting
 `CONFIG_SUSPEND=y` and running ARM64 `olddefconfig` removed 40 enabled
 `CONFIG_SHIBA_*` options, including the WLAN host, UFS handoff, USB
 reconnect and watchdog handoff. The [PCI host test](wlan-host.md#suspend-guard)
-also checks the driver's refusal to suspend a live host. A system
-sleep trial needs a separate RAM boot with a verified wake source and
-watchdog recovery before risking the writable root.
+also checks the driver's refusal to suspend a live host. The separate
+[RAM test](ram-sleep.md) has since verified the timer wake path
+with storage and PCI disabled. Wi-Fi resume remains untested.
