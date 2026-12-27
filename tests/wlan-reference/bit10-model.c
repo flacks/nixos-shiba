@@ -49,6 +49,8 @@
 #define TEST_ACTION SHIBA_WLAN_PME
 #elif defined(HOST_PCI_READ)
 #define TEST_ACTION SHIBA_WLAN_PCI_READ
+#elif defined(HOST_RETRAIN)
+#define TEST_ACTION SHIBA_WLAN_RETRAIN
 #elif defined(HOST_COMMON_CLOCK)
 #define TEST_ACTION SHIBA_WLAN_COMMON_CLOCK
 #elif defined(HOST_EP_INTX)
@@ -515,7 +517,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ || regs->pme_test));
     assert(regs->rcb_test == (TEST_ACTION == SHIBA_WLAN_RCB));
     assert(regs->ep_intx_test == (TEST_ACTION == SHIBA_WLAN_EP_INTX));
-    assert(regs->common_clock_test == (TEST_ACTION == SHIBA_WLAN_COMMON_CLOCK));
+    assert(regs->retrain_test == (TEST_ACTION == SHIBA_WLAN_RETRAIN));
+    assert(regs->common_clock_test == (TEST_ACTION == SHIBA_WLAN_COMMON_CLOCK || regs->retrain_test));
     assert(regs->pcie_ctl_test == (TEST_ACTION == SHIBA_WLAN_PCIE_CTL || regs->rcb_test ||
                                     regs->ep_intx_test || regs->common_clock_test || regs->pci));
     assert(regs->selector_test == (TEST_ACTION == SHIBA_WLAN_SELECTOR || regs->page_test));
@@ -1015,6 +1018,8 @@ int main(void)
     name = "endpoint PME";
 #elif defined(HOST_PCI_READ)
     name = "PCI bus reads";
+#elif defined(HOST_RETRAIN)
+    name = "retrain";
 #elif defined(HOST_COMMON_CLOCK)
     name = "common clock";
 #elif defined(HOST_EP_INTX)

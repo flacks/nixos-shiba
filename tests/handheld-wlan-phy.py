@@ -60,6 +60,7 @@ assert 'debugfs_create_file("shiba-wlan-pcie-ctl", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-rcb", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-ep-intx", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-common-clock", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-retrain", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pme", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
@@ -3045,7 +3046,7 @@ with tempfile.TemporaryDirectory() as tmp:
               source[source.index("static bool shiba_bridge_matches"):source.index("static void shiba_windows_report")],
               source[source.index("static const u32 shiba_cfg_idle"):source.index("static const u32 shiba_cfg_live")],
               source[source.index("#define SHIBA_BRIDGE_MEMORY"):source.index("static int shiba_cfg_guard")],
-              source[source.index("static int shiba_atu_guard"):source.index("static int shiba_cfg_guard", source.index("static int shiba_atu_guard"))]]
+              source[source.index("static int shiba_atu_guard"):source.index("static u32 shiba_cfg_root_link(", source.index("static int shiba_atu_guard"))]]
     (Path(tmp) / "atu-stage.h").write_text("\n".join(stage))
     atu_model = Path(__file__).parent / "wlan-reference/atu-stage-model.c"
     subprocess.run([*cc, "-I", tmp, atu_model, "-o", exe], check=True)
@@ -3170,6 +3171,10 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_COMMON_CLOCK", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_COMMON_CLOCK",
+                    "-DHOST_RETRAIN", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-I", tmp, bit10, "-o", exe], check=True)
@@ -3757,6 +3762,26 @@ clock_line = "CFG0 clock bc=0000/0040/0040/0000/0000 80=0000/0000/0040/0040/0000
 common_clock_report = [*rcb_report[:14], clock_line, *rcb_report[15:-2],
                        rcb_report[-2].replace(" rcb ", " common-clock "), perst]
 valid += (common_clock_report,)
+retrain_line = "CFG0 retrain request=0060 polls=2 lt=1 lbms=1 link=70110000 width=16 writes=5 restored=1 cmd=0"
+retrain_report = [*rcb_report[:14], retrain_line, *rcb_report[15:-2],
+                  rcb_report[-2].replace(" rcb ", " retrain "), perst]
+lt_only = retrain_line.replace("lbms=1 link=7011", "lbms=0 link=3011")
+lbms_only = retrain_line.replace("polls=2 lt=1", "polls=1 lt=0")
+retrain_reports = [[*retrain_report[:14], event, *retrain_report[15:]]
+                   for event in (retrain_line, lt_only, lbms_only, lt_only.replace("polls=2", "polls=4800"),
+                                 retrain_line.replace("7011", "7013"), lbms_only.replace("7011", "7013"))]
+valid += tuple(retrain_reports)
+for field, wrong in (("0060", "0040"), ("polls=2", "polls=0"), ("polls=2", "polls=4801"),
+                     ("polls=2", "polls=1"), ("polls=2", "polls=02"), ("width=16", "width=32"),
+                     ("lbms=1", "lbms=0"), ("7011", "3011"), ("7011", "7811"),
+                     ("7011", "7012"), ("7011", "7023"), (retrain_line, lt_only.replace("3011", "3013")),
+                     ("writes=5", "writes=4"), ("restored=1", "restored=0"), ("cmd=0", "cmd=2"),
+                     (retrain_line, lt_only.replace("lt=1", "lt=0")), (retrain_line, "cfg-retrain"),
+                     (retrain_line, clock_line)):
+    bad = retrain_report.copy()
+    bad[14] = retrain_line.replace(field, wrong)
+    assert bad != retrain_report
+    invalid += (bad,)
 for field, wrong in (("bc=0000", "bc=0040"), ("80=0000", "80=0040"),
                      ("width=16", "width=32"), ("writes=4", "writes=3"),
                      ("retrain=0", "retrain=1"), ("cmd=0", "cmd=2"),
@@ -4597,6 +4622,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "rcb": [rcb_report, rcb_status],
                     "ep-intx": [ep_intx_report],
                     "common-clock": [common_clock_report],
+                    "retrain": retrain_reports,
                     "pci-read": [pci_report, pci_zero, pci_msix],
                     "pme": [pme_report],
                     "extcaps": [ext_short, ext_list, ext_long],

@@ -149,8 +149,9 @@ Separate INTx tests on the [root port](docs/wlan-pcie.md#pixel-8-root-intx-resul
 and [Wi-Fi chip](docs/wlan-pcie.md#pixel-8-endpoint-intx-result)
 toggled Command bit 10 and restored it with Status unchanged.
 The Pixel also [set and restored both common-clock bits](docs/wlan-pcie.md#pixel-8-common-clock-result)
-with the Gen1 ×1 link in L0. The host model covers
-[common-clock retraining](docs/wlan-pcie.md#common-clock-during-link-initialization),
+with the Gen1 ×1 link in L0. A separate [retrain request](docs/wlan-pcie.md#pixel-8-retraining-result)
+brought the link up at Gen3 ×1. The host model covers
+[L1 substate timing](docs/wlan-pcie.md#l1-substate-timing-after-retraining),
 [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
 and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration).
 These steps still need verification on the Pixel.

@@ -6984,6 +6984,88 @@ pairs held `05` after reset. The eight isolation checks passed.
 PMU `3ec8` read `000004c0` after isolation. The regular USB kernel
 read `000000c0` twice before and twice after the test.
 
+### One common-clock retrain
+
+Run the [release preflight](#one-endpoint-reset-release) on a fresh
+temporary USB boot. Issue `retrain` once. Use the regular USB image
+to check PMU bit 10 after the trial. If the driver reports that a
+restart is required, save the console log and restart without
+probing the controller again.
+
+```sh
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-retrain'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect retrain < tools/shiba-wlan-pcie.sh
+```
+
+1. Repeat the [common-clock setup](#common-clock-controls-in-l0)
+   through the check with both controls at `0040`. The starting
+   link must be Gen1 ×1, in L0, with Link Training (LT) and Link
+   Bandwidth Management Status (LBMS) clear.
+2. Write `0060` once to the root Link Control halfword at `80`.
+   Withhold endpoint transactions while polling the local link
+   state. Require LT at least once or a new LBMS. The driver rejects
+   a wait that reaches 100 ms and samples at most 4,800 times.
+3. Require L0 with the request and LT clear. Accept root status
+   `3011` or `7011` for Gen1 ×1 and `7013` for Gen3 ×1. The latter
+   requires LBMS. Wait another 100 ms, then recheck the link,
+   root controls and route before using CFG0. Require endpoint
+   status `1011` or `1013` at the same speed as the root.
+4. Check both clock bits again and restore the pair in the
+   original order. Keep both Command words zero. Leave the
+   adjacent Link Status fields alone. The reported `link` is
+   the verified root word after clearing both clock bits. Clearing
+   them does not request another speed change. End the trial with
+   reset and controller shutdown.
+
+The [polling model](../tests/wlan-reference/retrain-model.h)
+checks the order of the local reads and rejects any endpoint
+access during training. The full driver test passed 3,670 simulated
+boots. Cases include a missed LT pulse, a dropped request, stuck
+training, mismatched speeds, a link change during settling and
+power or register failures. The [report checker](../tools/shiba-wlan-pcie.sh)
+rejects a clear LT with no other evidence of retraining.
+
+### Pixel 8 retraining result
+
+The first trial required a return to Gen1. It recorded this
+timeout on the root port.
+
+```text
+DBI retrain error=-110 polls=27 link=70130040 state=038d8a91 lt=1 lbms=1
+```
+
+Both training indicators were observed. The low six state bits
+were `11` (L0), and `7013` in Link Status meant Gen3 ×1. The
+Gen1-only check rejected the new speed before the next endpoint
+read. Linux asserted PERST and stopped the link at `05` for all
+100 checks. The driver could not verify rollback and left clocks
+and isolation unrestored. UART matched all 28 records. After the
+required restart the regular kernel verified isolation, all 27
+clock readings and two PMU reads of `000000c0`.
+
+The second trial allowed the measured Gen3 ×1 state while keeping
+the initial Gen1 ×1 check. The driver recorded the following result.
+
+```text
+CFG0 retrain request=0060 polls=2 lt=1 lbms=1 link=70130000 width=16 writes=5 restored=1 cmd=0
+```
+
+The initial `Route link=30110000` describes the link before the
+request. The retrain took two polls. Linux saw LT and a new LBMS,
+then checked the Gen3 ×1 root and endpoint status words (`7013`
+and `1013`) after settling. The driver verified that both Link
+Control words returned to zero. Both Command words stayed zero.
+The result establishes the negotiated speed. No payload throughput
+test was performed.
+
+UART matched all 35 records. Only the action name and retrain
+report differed from the [clock-only run](#pixel-8-common-clock-result).
+PERST was high in 15 of 182 independent samples. The controller
+held `05` for all six restore pairs. All eight isolation checks
+passed. PMU `3ec8` read `000004c0` after isolation. The regular
+USB kernel read `000000c0` twice before and twice after the trial.
+
 ### Endpoint wake enable test
 
 Use the [release preflight](#one-endpoint-reset-release) on a fresh
@@ -7159,7 +7241,7 @@ after discovering the downstream device. The release image has
 the [sanity check][aspm-sanity], the [capability checks][aspm-cap]
 through common-clock setup, the [clock helper][aspm-clock] and
 the [retrain helper][aspm-retrain]. Its wait loop comes from
-`pcie_wait_for_link_status()` in the target kernel. The fixture
+[`pcie_wait_for_link_status()`][aspm-wait] in the target kernel. The fixture
 supplies Link Status and a clock ticking once per millisecond
 and counts speed updates. These writes are outside the scan totals
 above. The test stops before exit latency calculations and ASPM policy.
@@ -7191,9 +7273,38 @@ A clear training bit at 999 ms passed, even across clock wrap.
 Holding it set for 1,000 ms timed out. With `CONFIG_PCIEPORTBUS`
 disabled, the model leaves an injected LBMS set (`7011`).
 It also checks the gates for missing L1 support and failed
-sanity checks. The Pixel has passed
-the [paired control test](#pixel-8-common-clock-result). The live
-retrain request remains untested.
+sanity checks. The [paired control test](#pixel-8-common-clock-result)
+and [retrain test](#pixel-8-retraining-result) exercise the two
+steps separately on the handset.
+
+#### L1 substate timing after retraining
+
+Linux [checks L1 PM Substates][aspm-substates] after common-clock
+setup. The [endpoint chain](#pixel-8-extended-list-result) contains
+capability `001e` at `240`. The [root header at `100`](#pixel-8-configuration-size-result)
+points to `148`. The rest of the root chain and the substate
+controls still need measurement. If either capability is absent
+Linux skips this part of initialization.
+
+The [host fixture](../tests/wlan-reference/pci-l1ss-model.c)
+runs the target [L1.2 timing code][aspm-timing] with synthetic
+registers. It checks 2,048 pairs of capability fields and LTR
+settings, 256 enable pairs, missing capabilities and matching
+timings. Disabling the latency tolerance reporting (LTR) path
+prevents ASPM L1.2. If both ends support PCI-PM L1.2, timing
+writes can still occur with LTR off.
+
+| Synthetic initial state | Dword writes requested by timing setup |
+| --- | ---: |
+| Neither form of L1.2 shared, or all timing words already match | 0 |
+| Timings differ and both L1.2 modes are off | 5 |
+| Timings differ and either end has L1.2 enabled | 9 |
+
+The five writes program Control 2 on both ends, common-mode
+restore time on the root, then the threshold on both ends. The
+other four disable L1.2 on the chip then the root and restore the
+enables in reverse order. These counts cover the timing helper
+only. No L1 substate controls were written on the Pixel.
 
 #### Expected writes with the measured controls
 
@@ -7454,6 +7565,9 @@ steps to a future host driver.
 [aspm-sanity]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1129
 [aspm-clock]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L409
 [aspm-retrain]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L4622
+[aspm-wait]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L4584
+[aspm-substates]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L783
+[aspm-timing]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L677
 [pci-vendor]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2569
 [slot-next]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2821
 [slot-only-one]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2835
@@ -7556,10 +7670,11 @@ steps to a future host driver.
    The [root port](#pixel-8-root-intx-result) and the
    [endpoint](#pixel-8-endpoint-intx-result) accepted and restored
    the INTx mask. Both ends also accepted and restored their
-   [common-clock bits](#pixel-8-common-clock-result). Before a live
-   scan, isolate the [retrain request](#common-clock-during-link-initialization).
-   Verify that training took place and L0 returned. Check for
-   LBMS and use local status alone while the link is down.
+   [common-clock bits](#pixel-8-common-clock-result). The
+   [retrain test](#pixel-8-retraining-result) reached Gen3 ×1.
+   Next trace the root extended capability headers and read the
+   [L1 substate timing controls](#l1-substate-timing-after-retraining)
+   before allowing a live scan.
    Keep discovery read-only and decoding and bus mastering off.
    The model suggests clearing the host bridge's native LTR flag
    for the first scan to defer both LTR writes.

@@ -30,6 +30,9 @@ static const u32 cap_words[] = {
 #define BAR_CHECKS 21U
 #elif defined(HOST_EXTCAPS)
 #define BAR_CHECKS 37U
+#elif defined(HOST_RETRAIN)
+/* Add one guarded pair after settling. Polls have a separate register model. */
+#define BAR_CHECKS (27U + 2 + 6 * 3)
 #elif defined(HOST_COMMON_CLOCK)
 /* 27 controls, a link pair and five snapshots (one route check plus two reads). */
 #define BAR_CHECKS (27U + 2 + 5 * 3)
@@ -164,6 +167,9 @@ enum id_case {
     INTX_PROFILE, INTX_BAD_READ, INTX_BIT, INTX_DROP,
 #elif defined(HOST_COMMON_CLOCK)
     CCC_PROFILE, CCC_BIT, CCC_DROP, CCC_FOREIGN, CCC_STUCK,
+#ifdef HOST_RETRAIN
+    RL_TIMEOUT, RL_PMU, RL_IO, RL_BAD, RL_EP, RL_DRIFT,
+#endif
 #endif
     CTL_ERROR, CTL_COMMAND, CTL_POINTER, CTL_CHANGE, CTL_ONES, CTL_LANE,
 #ifdef HOST_PCI_READ
@@ -310,6 +316,9 @@ static void intx_write(u32 value, void *addr)
 #ifdef HOST_COMMON_CLOCK
 static unsigned ccc_writes;
 static u32 ccc_root, ccc_ep;
+#ifdef HOST_RETRAIN
+#include "retrain-model.h"
+#endif
 
 static void ccc_write(u32 value, void *addr)
 {
@@ -320,6 +329,14 @@ static void ccc_write(u32 value, void *addr)
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
     assert(id_transactions == CFG_READS && id_writes == 6 && !id_undos);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
+#ifdef HOST_RETRAIN
+    if (value == 0x60) {
+        assert(local);
+        rl_start();
+        return;
+    }
+    assert(!rl_polling && (local || value || rl_settled));
+#endif
     assert(value == (ccc_writes < 2 ? 0x40U : 0));
     assert(*control == (value ^ 0x40));
     /* Once either end is unconfirmed, only the verified local bit
@@ -328,7 +345,15 @@ static void ccc_write(u32 value, void *addr)
     if (!local || value || id_case == ID_OK) {
         unsigned step = CFG_READS + 32 + 3 * ccc_writes;
         assert(ccc_writes < 4 && local == (ccc_writes % 2 != 0));
-        assert(ctl_reads == 31 + 2 * ccc_writes);
+        unsigned reads = 31 + 2 * ccc_writes;
+#ifdef HOST_RETRAIN
+        if (ccc_writes >= 2) {
+            assert(rl_settled);
+            step += 3;
+            reads += 2;
+        }
+#endif
+        assert(ctl_reads == reads);
         assert(id_reads == 150 + 32 * step && id_guards == 10 + 2 * step);
         assert(ccc_ep == (ccc_writes == 1 || ccc_writes == 2 ? 0x40U : 0));
     }
@@ -366,13 +391,29 @@ static u32 ctl_read(void *p, unsigned width)
         unsigned i = n - 27;
         unsigned step = CFG_READS + n + i/2;
         bool command = i >= 2 && i % 2 == 0;
-        assert(i < 12 && width == (i == 1 ? 2U : 4U));
-        assert(ccc_writes == (i < 2 ? 0 : i/2 - 1));
+        unsigned stage = i < 2 ? 0 : i/2 - 1;
+#ifdef HOST_RETRAIN
+        assert(i < 14 && !rl_polling);
+        if (i >= 8) {
+            assert(rl_settled);
+            stage--;
+        }
+#else
+        assert(i < 12);
+#endif
+        assert(width == (i == 1 ? 2U : 4U));
+        assert(ccc_writes == stage);
         assert(ccc_root == (ccc_writes == 2 || ccc_writes == 3 ? 0x40U : 0));
         assert(id_reads == 150 + 32 * step && id_guards == 10 + 2 * step);
         assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
         assert(p == (unsigned char *)cfg_word + (command ? 4 : 0xbc));
         u32 value = command ? 0x00100000 : (width == 4 ? 0x10110000 : 0) | ccc_ep;
+#ifdef HOST_RETRAIN
+        if (!command && rl_settled && rl_gen3()) {
+            value |= 0x00020000;
+            if (id_case == RL_EP) value ^= BIT(position - 1);
+        }
+#endif
         unsigned first = i * 32 - (i > 1 ? 16 : 0);
         if (id_case == CCC_BIT && position > first && position <= first + 8 * width)
             return value ^ BIT(position - first - 1);
@@ -721,7 +762,17 @@ static unsigned id_cases(void)
     case INTX_DROP: return 2;
 #elif defined(HOST_COMMON_CLOCK)
     case CCC_PROFILE: return ARRAY_SIZE(ctl_pair);
+#ifdef HOST_RETRAIN
+    case ID_OK: return 6;
+    case RL_TIMEOUT: return 10;
+    case RL_PMU: case RL_BAD: return 2;
+    case RL_IO: return 11;
+    case RL_EP: return 32;
+    case RL_DRIFT: return 64;
+    case CCC_BIT: return 13 * 32 + 16;
+#else
     case CCC_BIT: return 11 * 32 + 16;
+#endif
     case CCC_DROP: return 4;
     case CCC_FOREIGN: return 32;
     case CCC_STUCK: return 1;
@@ -771,6 +822,9 @@ static unsigned id_cases(void)
 static u32 id_read(void *p)
 {
     assert(mapped == 8 && claims == 7 && reset_high && start_count && !stop_count);
+#ifdef HOST_RETRAIN
+    if (rl_polling) return rl_read(p);
+#endif
     u32 word;
 #ifdef HOST_CHIPID
 #ifdef HOST_OOBR
@@ -939,7 +993,13 @@ static u32 id_read(void *p)
     else if (p == bridge_page + 3) word = 0x10000;
     else if (p == bridge_page + 6) word = id_bus;
     else if (p == bridge_page + 15) word = 0x1ff;
-#ifdef HOST_COMMON_CLOCK
+#ifdef HOST_RETRAIN
+    else if (p == bridge_page + 32) {
+        word = (0x30110000 ^ ccc_root) | rl_status;
+        if (rl_settled && id_case == RL_DRIFT && id_guards == 11 + 2 * (CFG_READS + 38))
+            word ^= BIT((position - 1) % 32);
+    }
+#elif defined(HOST_COMMON_CLOCK)
     else if (p == bridge_page + 32) word = 0x30110000 ^ ccc_root;
 #else
     else if (p == bridge_page + 32) word = 0x30110000;
@@ -1080,6 +1140,12 @@ static void id_result(int ret, bool uncertain)
 #endif
     assign_result();
 #endif
+#ifdef HOST_RETRAIN
+    if (id_case >= RL_TIMEOUT && id_case <= RL_DRIFT) {
+        rl_result(uncertain);
+        return;
+    }
+#endif
 #ifdef HOST_COMMON_CLOCK
     if (id_case == ID_OK)
         assert(!ccc_root && !ccc_ep && ccc_writes == 4);
@@ -1096,7 +1162,11 @@ static void id_result(int ret, bool uncertain)
             if (id_case == CCC_PROFILE) assert(!ccc_writes);
             if (id_case == CCC_BIT) {
                 unsigned index = (position - 1 + (position > 48 ? 16 : 0)) / 32;
+#ifdef HOST_RETRAIN
+                static const unsigned count[] = {0, 0, 1, 3, 3, 4, 4};
+#else
                 static const unsigned count[] = {0, 0, 1, 3, 4, 4};
+#endif
                 assert(ctl_reads == 28 + index && ccc_writes == count[index/2]);
             }
             if (id_case == CCC_DROP) {
@@ -1159,6 +1229,8 @@ static void id_result(int ret, bool uncertain)
         if (id_case == INTX_PROFILE) extra = position == 4 ? 9 : 27;
         assert(intx_writes == (unsigned)(extra > 32) + (unsigned)(extra > 35));
         if (id_case == ID_OK) assert(!intx_command);
+#elif defined(HOST_RETRAIN)
+        if (id_case == ID_OK) extra = 41;
 #elif defined(HOST_COMMON_CLOCK)
         if (id_case == ID_OK) extra = 39;
 #else
@@ -1289,6 +1361,8 @@ static void id_result(int ret, bool uncertain)
         expected += rcb_writes;
 #elif defined(HOST_EP_INTX)
         expected += intx_writes;
+#elif defined(HOST_RETRAIN)
+        if (id_case == ID_OK) expected += 6;
 #elif defined(HOST_COMMON_CLOCK)
         if (id_case == ID_OK) expected += 5;
 #endif

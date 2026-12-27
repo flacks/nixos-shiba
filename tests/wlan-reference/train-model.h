@@ -66,6 +66,14 @@ static int train_guard(u32 word)
             if (route_waits) {
 #ifdef HOST_ID
                 if (route_reads == 60) {
+#ifdef HOST_RETRAIN
+                    if (rl_polling) {
+                        if (rl_index == 2) return rl_guard();
+                        /* Timeout exits without another endpoint access. */
+                        assert(id_case == RL_TIMEOUT && (rl_index == 11 || !rl_index));
+                        rl_polling = false;
+                    }
+#endif
                     id_guards++;
                     return id_case == ID_PMU && position == id_guards ? -EIO : 0;
                 }
@@ -82,6 +90,12 @@ static int train_guard(u32 word)
 }
 static void train_delay(unsigned min, unsigned max)
 {
+#ifdef HOST_RETRAIN
+    if (rl_polling) {
+        rl_delay(min, max);
+        return;
+    }
+#endif
 #ifdef HOST_ROUTE
     if (min == 100000) {
         assert(max == 101000 && enabled && reset_high && poll_count == 6 && !route_waits++);
@@ -345,7 +359,17 @@ static void train_cleanup(int ret)
     assert(!strcmp(info[11], "CFG0 pcie-ctl 06=0010 3d=01 3c=00 passes=2 reads=27 writes=0 cmd=0\n"));
 #if defined(HOST_RCB) || defined(HOST_EP_INTX) || defined(HOST_COMMON_CLOCK)
     assert(!strcmp(info[12], "CFG0 pcie b0=10008f82 b4=2c10 b8=0046f813 bc=0000 d0=0009081f d4=0000\n"));
-#ifdef HOST_COMMON_CLOCK
+#ifdef HOST_RETRAIN
+    char expect[180];
+    assert(rl_settled && rl_started && !rl_polling);
+    bool observed = position != 2 && position != 6;
+    assert(rl_polls == (position == 4 ? 3 : observed ? 2 : 1));
+    snprintf(expect, sizeof(expect),
+             "CFG0 retrain request=0060 polls=%u lt=%u lbms=%u link=%08x width=16 writes=5 restored=1 cmd=0\n",
+             rl_polls, observed, position != 1,
+             rl_gen3() ? 0x70130000 : position == 1 ? 0x30110000 : 0x70110000);
+    assert(!strcmp(info[13], expect));
+#elif defined(HOST_COMMON_CLOCK)
     assert(!strcmp(info[13], "CFG0 clock bc=0000/0040/0040/0000/0000 80=0000/0000/0040/0040/0000 width=16 writes=4 retrain=0 cmd=0\n"));
 #elif defined(HOST_EP_INTX)
     assert(!strcmp(info[13], "CFG0 INTx 04=0000/0400/0000 06=0010 width=16 reads=13 writes=2 root=0 restored=1\n"));

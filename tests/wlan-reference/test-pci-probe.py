@@ -139,6 +139,18 @@ clock_parts = [
 ]
 
 
+# Evaluate L1.2 timing writes after clock setup separately. Root substate
+# capability and control values have not been measured on the handset.
+l1ss_parts = [
+    between(header, "#define PCIE_LINK_STATE_L1_1\t", "#define PCIE_LINK_STATE_CLKPM"),
+    between(aspm, "#define PCIE_LINK_STATE_L1_2_MASK", "#define PCIE_LINK_STATE_L1SS"),
+    between(access, "void pci_clear_and_set_config_dword(", "EXPORT_SYMBOL(pci_clear_and_set_config_dword)"),
+    between(aspm, "static u32 calc_l12_pwron(", "\n/**"),
+    between(aspm, "static void encode_l12_threshold(", "static void pcie_aspm_check_latency("),
+    between(aspm, "static void aspm_calc_l12_info(", "#define FLAG("),
+]
+
+
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
     (out / "pci-class.h").write_text("\n".join(class_parts))
@@ -148,7 +160,8 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-scan.h").write_text("\n".join(scan_parts))
     (out / "pci-clock-wait.h").write_text("\n".join(clock_wait))
     (out / "pci-clock.h").write_text("\n".join(clock_parts))
-    for model in ("pci-probe", "pci-msi", "pci-size"):
+    (out / "pci-l1ss.h").write_text("\n".join(l1ss_parts))
+    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),
