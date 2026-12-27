@@ -1,0 +1,174 @@
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index b89ef40df7f82a41a40eba230999e49094047608..557711e15e6e61f6817022109058db21bcfb06f9 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -459,6 +459,15 @@ config BATTERY_MAX17042
+ 
+ 	  Driver can be build as a module (max17042_battery).
+ 
++config SHIBA_MAX77759_GAUGE
++	bool "Read-only Pixel 8 MAX77759 fuel gauge"
++	depends on BATTERY_MAX17042=y && SHIBA_HSI2C11_TRANSFERS
++	help
++	  Allow a shiba-max77759-ro I2C client on the Pixel 8 development
++	  kernel. Inspect the running gauge using the stock model and shunt.
++	  Create the client explicitly at address 0x36 on HSI2C11.
++	  Leave charge control, interrupts and alert settings alone.
++
+ config BATTERY_MAX1720X
+ 	tristate "Maxim MAX17201/MAX17205 Fuel Gauge"
+ 	depends on I2C
+diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max17042_battery.c
+index 505a68c26463e79f4ba6da86e0360df2912833a9..8d3ed8cb3458f77fb30211f7a2c7d27e6c954526 100644
+--- a/drivers/power/supply/max17042_battery.c
++++ b/drivers/power/supply/max17042_battery.c
+@@ -1561,6 +1561,115 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_SHIBA_MAX77759_GAUGE)
++/* Read the running gauge without changing its model, alerts or IRQ ownership. */
++static const enum power_supply_property shiba_fg_properties[] = {
++	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CURRENT_AVG, POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_TEMP,
++};
++
++static const struct power_supply_desc shiba_fg_desc = {
++	.name = "shiba-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = shiba_fg_properties,
++	.num_properties = ARRAY_SIZE(shiba_fg_properties),
++	.get_property = max17042_get_property,
++};
++
++static bool shiba_fg_readable(struct device *dev, unsigned int reg)
++{
++	switch (reg) {
++	case MAX17042_STATUS:
++	case MAX17042_RepSOC:
++	case MAX17042_TEMP:
++	case MAX17042_VCELL:
++	case MAX17042_Current:
++	case MAX17042_AvgCurrent:
++	case MAX17042_DevName:
++	case MAX17042_TaskPeriod:
++	case MAX17042_QH:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool shiba_fg_writeable(struct device *dev, unsigned int reg)
++{
++	return false;
++}
++
++static const struct regmap_config shiba_fg_regmap = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.max_register = MAX17042_QH,
++	.val_format_endian = REGMAP_ENDIAN_LITTLE,
++	.readable_reg = shiba_fg_readable,
++	.writeable_reg = shiba_fg_writeable,
++	.cache_type = REGCACHE_NONE,
++};
++
++static int shiba_fg_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct device_node *bus __free(device_node) =
++		of_find_node_by_path("/usi@10cb00c0/i2c@10cb0000");
++	struct device_node *stock __free(device_node) =
++		of_find_node_by_path("/hsi2c@10CB0000/max77759fg@36");
++	struct power_supply_config cfg = {};
++	struct max17042_chip *chip;
++	unsigned int id, period;
++	u32 addr, type, rsense;
++	int ret;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") || !bus ||
++	    client->adapter->dev.of_node != bus || client->addr != 0x36 ||
++	    client->flags || client->irq || dev_fwnode(dev) ||
++	    !i2c_check_functionality(client->adapter, I2C_FUNC_I2C) || !stock ||
++	    !of_device_is_compatible(stock, "maxim,max77759") ||
++	    of_device_is_available(stock) || of_property_read_u32(stock, "reg", &addr) ||
++	    addr != client->addr || of_property_read_u32(stock, "maxim,gauge-type", &type) ||
++	    type != 2 || of_property_read_u32(stock, "maxim,rsense-default", &rsense) ||
++	    rsense != 500)
++		return -ENODEV;
++
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++	chip->regmap = devm_regmap_init_i2c(client, &shiba_fg_regmap);
++	if (IS_ERR(chip->regmap))
++		return PTR_ERR(chip->regmap);
++	ret = regmap_read(chip->regmap, MAX17042_DevName, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "reading gauge identity\n");
++	if (id != 0x6200)
++		return dev_err_probe(dev, -ENODEV, "unrecognized M5 identity %#x\n", id);
++	ret = regmap_read(chip->regmap, MAX17042_TaskPeriod, &period);
++	if (ret)
++		return dev_err_probe(dev, ret, "reading gauge task period\n");
++	if (period != MAX17042_DEFAULT_TASK_PERIOD && period != 2 * MAX17042_DEFAULT_TASK_PERIOD)
++		return dev_err_probe(dev, -EINVAL, "unrecognized M5 task period %#x\n", period);
++
++	chip->dev = dev;
++	chip->chip_type = MAXIM_DEVICE_TYPE_MAX77759;
++	chip->enable_current_sense = true;
++	/* Convert the stock 10 micro-ohm units to micro-ohms. */
++	chip->r_sns = rsense * 10;
++	chip->task_period = period;
++	chip->init_complete = true;
++	dev_set_drvdata(dev, chip);
++	cfg.drv_data = chip;
++	chip->battery = devm_power_supply_register(dev, &shiba_fg_desc, &cfg);
++	if (IS_ERR(chip->battery))
++		return PTR_ERR(chip->battery);
++	dev_info(dev, "read-only M5 gauge id=%#x period=%#x shunt_uohm=%u\n",
++		 id, period, chip->r_sns);
++	return 0;
++}
++#endif
++
+ static int max17042_i2c_probe(struct i2c_client *client)
+ {
+ 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+@@ -1568,6 +1677,12 @@ static int max17042_i2c_probe(struct i2c_client *client)
+ 	struct device *dev = &client->dev;
+ 	enum max170xx_chip_type chip_type;
+ 
++#if IS_ENABLED(CONFIG_SHIBA_MAX77759_GAUGE)
++	if (id && !strcmp(id->name, "shiba-max77759-ro"))
++		return shiba_fg_probe(client);
++	if (of_machine_is_compatible("google,ZUMA SHIBA"))
++		return -ENODEV;
++#endif
+ 	if (id) {
+ 		chip_type = id->driver_data;
+ 	} else {
+@@ -1588,6 +1703,10 @@ static int max17042_platform_probe(struct platform_device *pdev)
+ 	const struct platform_device_id *id;
+ 	int irq;
+ 
++	if (IS_ENABLED(CONFIG_SHIBA_MAX77759_GAUGE) &&
++	    of_machine_is_compatible("google,ZUMA SHIBA"))
++		return -ENODEV;
++
+ 	i2c = to_i2c_client(pdev->dev.parent);
+ 	if (!i2c)
+ 		return -EINVAL;
+@@ -1673,6 +1792,9 @@ MODULE_DEVICE_TABLE(of, max17042_dt_match);
+ #endif
+ 
+ static const struct i2c_device_id max17042_id[] = {
++#if IS_ENABLED(CONFIG_SHIBA_MAX77759_GAUGE)
++	{ .name = "shiba-max77759-ro", .driver_data = MAXIM_DEVICE_TYPE_MAX77759 },
++#endif
+ 	{ .name = "max17042", .driver_data = MAXIM_DEVICE_TYPE_MAX17042 },
+ 	{ .name = "max17047", .driver_data = MAXIM_DEVICE_TYPE_MAX17047 },
+ 	{ .name = "max17050", .driver_data = MAXIM_DEVICE_TYPE_MAX17050 },

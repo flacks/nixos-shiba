@@ -3966,6 +3966,59 @@ The encrypted root unlocked automatically and USB stayed up on the
 same boot. This test covers input while awake. It leaves the choice
 of screen blanking, shutdown and wake behavior to a separate test.
 
+### Read-only battery gauge
+
+Use the separate `gaugeKernel` on an awake Pixel with USB SSH connected.
+It keeps the development root unlock and ramdisk. It adds
+`CONFIG_BATTERY_MAX17042=y` and `CONFIG_SHIBA_MAX77759_GAUGE=y`. The
+USB port controller and battery gauge share HSI2C11. Only the port
+controller is active at boot.
+
+```sh
+rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.developmentRootRamdisk")
+kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.gaugeKernel")
+python3 -B tests/handheld-image.py --gauge "$kernel" "$rd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --gauge --kernel "$kernel" --ramdisk "$rd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$HOME/shiba-private/gauge.img"
+```
+
+Keep the regular USB image and a verified passphrase recovery image.
+Boot the verified test with `fastboot boot`. Confirm the running
+configuration and installed root. Set `pixel` to the pinned SSH target.
+Run one sampler at a time and keep the USB cable attached.
+
+```sh
+umask 077
+ssh "$pixel" 'sh -s' < tools/shiba-gauge.sh > "$HOME/shiba-private/gauge-report"
+python3 -B tests/handheld-gauge-report.py --report "$HOME/shiba-private/gauge-report"
+```
+
+The sampler checks the port, creates a temporary I²C client at
+`0x36`, and removes it on exit. It refuses to take over an existing
+client. The driver requires the disabled stock MAX77759 node, type 2,
+a 5 mΩ shunt, identity `0x6200` and task period `0x1680` or `0x2d00`.
+The driver skips gauge initialization, model programming, alert
+changes and IRQ setup. The register map allows reads from nine
+addresses and blocks writes. This profile provides no charge
+control or charging status.
+
+For each of four samples the host checks the Linux power supply values
+against register reads immediately before and after. Each field needs a
+stable pair at least once. The task period must stay constant throughout
+the sample. The signed charge counter advances in steps of 1,000 µAh
+at `0x1680` and 2,000 µAh at `0x2d00`. It is a relative counter. Use
+capacity for the percentage.
+Verify USB and system health after client removal, then return to the
+regular development kernel.
+
+On the development Pixel the first probe recognized the gauge and
+rejected its task period of `0x2d00`. The sampler removed the unbound
+client. The revised profile accepted both observed periods. On a
+fresh USB boot all seven properties matched stable register pairs.
+Removing the gauge left the port controller responsive. The same
+boot passed a 1 MiB data transfer with zero controller errors.
+
 ### Qualification sequence
 
 1. Generation, encryption, authenticated decryption and rejection of a

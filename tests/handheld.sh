@@ -16,6 +16,8 @@ python3 -B tests/handheld-uart.py
 python3 -B tests/handheld-boot.py
 python3 -B tests/handheld-reboot-mode.py "$kernel"
 perl tests/handheld-side-keys.pl
+python3 -B tests/handheld-gauge.py "$kernel"
+python3 -B tests/handheld-gauge-report.py
 python3 -B tests/handheld-wlan-pcie.py "$kernel"
 python3 -B tests/handheld-wlan-clocks.py "$kernel"
 python3 -B tests/handheld-wlan-phy.py "$kernel"

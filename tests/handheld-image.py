@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
@@ -19,7 +19,8 @@ release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
 side_keys = mode == "--side-keys"
-development = mode == "--development-root" or side_keys or phy
+gauge = mode == "--gauge"
+development = mode == "--development-root" or side_keys or gauge or phy
 if stage or development:
     mode = "--storage-follow"  # Same kernel settings, different stage 1 and marker.
 v4 = mode is not None
@@ -125,6 +126,22 @@ with tempfile.TemporaryDirectory() as tmp:
                 shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        if gauge:
+            for option in ("BATTERY_MAX17042", "SHIBA_MAX77759_GAUGE"):
+                (altered / "config").write_text(config.replace(f"CONFIG_{option}=y", ""))
+                pack(dest, "Unexpected v4 settings", kernel=altered)
+            shutil.copyfile(kernel / "config", altered / "config")
+            for name in ("shiba_fg_desc", "shiba_fg_regmap", "shiba_fg_readable", "shiba_fg_writeable"):
+                missing = [s for s in symbols if not s.endswith(" " + name)]
+                (altered / "System.map").write_text("\n".join(missing) + "\n")
+                pack(dest, "Unexpected battery gauge driver", kernel=altered)
+            shutil.copyfile(kernel / "System.map", altered / "System.map")
+            image = (kernel / "Image").read_bytes().replace(b"shiba-max77759-ro", b"X" * 17)
+            (altered / "Image").write_bytes(image)
+            (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+            pack(dest, "Unexpected battery gauge client", kernel=altered)
+            for name in ("Image", "Image.sha256"):
+                shutil.copyfile(kernel / name, altered / name)
         for name in ("gpio_keys_probe", "gpio_keys_device_driver"):
             wrong = [s for s in symbols if not s.endswith(" " + name)]
             if not side_keys:

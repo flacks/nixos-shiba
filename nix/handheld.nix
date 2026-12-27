@@ -33,6 +33,13 @@ rec {
     storageFollow = true;
     developmentRoot = true;
   };
+  gaugeKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+    gauge = true;
+  };
   sideKeysKernel = import ./handheld-v4.nix {
     inherit kernel;
     initialRamdisk = developmentRootRamdisk;

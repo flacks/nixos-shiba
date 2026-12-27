@@ -27,6 +27,9 @@ and the installed generation live on `nixos-root`. USB boot remains available.
 - The [side button profile](docs/handheld.md#side-buttons-on-an-awake-pixel)
   adds standard GPIO input for Power and both volume buttons. All
   three delivered press and release events while the Pixel was awake.
+- A [read-only battery profile](docs/handheld.md#read-only-battery-gauge)
+  exposes capacity, temperature, voltage, current and a charge counter
+  through Linux power supply properties during a temporary USB boot.
 - A separate [USB diagnostic](docs/handheld.md#hardware-info-probe) reached
   Trusty KeyMint before LUKS unlock and again in the installed system.
   The [two-boot test](docs/handheld.md#disposable-keymint-round-trip-across-boots)
