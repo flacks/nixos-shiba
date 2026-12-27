@@ -51,11 +51,81 @@ static ssize_t model_write(int fd, const void *buf, size_t len);
 #include "init.c"
 #undef main
 
+#ifdef SHIBA_WLAN_RESOURCES
+static void replace(const char *path, const char *value, size_t len)
+{
+    FILE *file = fopen(relative(path), "w");
+    assert(file && fwrite(value, 1, len, file) == len);
+    assert(!fclose(file));
+}
+
+static ssize_t dma_write(const char *value, size_t len)
+{
+    const char *driver = relative(WLAN_EP "/driver");
+    if (!strcmp(target, relative(WLAN_OVERRIDE))) {
+        if (!strcmp(value, "\n")) {
+            puts("clear");
+            if (!IS("sticky"))
+                replace(WLAN_OVERRIDE, "(null)\n", 7);
+            return IS("clear") ? 0 : (ssize_t)len;
+        }
+        assert(!strcmp(value, "shiba-wlan-dma"));
+        puts(value);
+        if (!IS("lost-override"))
+            replace(WLAN_OVERRIDE, "shiba-wlan-dma\n", 15);
+        return IS("short-override") ? (ssize_t)len - 1 : (ssize_t)len;
+    }
+    assert(!strcmp(value, "0000:01:00.0"));
+    if (!strcmp(target, relative(WLAN_DMA "/bind"))) {
+        puts("bind");
+        if (IS("no-bind"))
+            return len;
+        if (IS("probe-error") || (IS("second-probe") && starts == 2))
+            return -1;
+        assert(!symlink(IS("wrong-binding") ? "." : "../../drivers/shiba-wlan-dma", driver));
+        if (IS("bound-root"))
+            assert(!symlink(".", relative(WLAN_ROOT "/driver")));
+        if (IS("bound-extra"))
+            assert(!mkdir(relative(WLAN_PCI "/0000:02:00.0"), 0700));
+        if (IS("bound-master-0"))
+            replace(WLAN_ROOT "/config", "\0\0\0\0\6\0", 6);
+        if (IS("bound-master-1"))
+            replace(WLAN_EP "/config", "\0\0\0\0\6\0", 6);
+        if (IS("short-bind"))
+            return len - 1;
+        if (IS("bound-chip"))
+            replace(WLAN_PORT "/chip_id", "bad\n", 4);
+    } else {
+        assert(!strcmp(target, relative(WLAN_DMA "/unbind")));
+        puts("unbind");
+        if (IS("unbind"))
+            return -1;
+        if (!IS("still-bound"))
+            assert(!unlink(driver));
+        if (IS("bound-root"))
+            assert(!unlink(relative(WLAN_ROOT "/driver")));
+        if (IS("bound-extra"))
+            assert(!rmdir(relative(WLAN_PCI "/0000:02:00.0")));
+        replace(WLAN_ROOT "/config", IS("after-master-0") ? "\0\0\0\0\6\0" : "\0\0\0\0\2\0", 6);
+        replace(WLAN_EP "/config", IS("after-master-1") ? "\0\0\0\0\6\0" : "\0\0\0\0\2\0", 6);
+        if (IS("bound-chip"))
+            replace(WLAN_PORT "/chip_id", "60034398\n", 9);
+        if (IS("after-chip"))
+            replace(WLAN_PORT "/chip_id", "bad\n", 4);
+    }
+    return len;
+}
+#endif
+
 static ssize_t model_write(int fd, const void *buf, size_t len)
 {
     const char *pci = relative(WLAN_PCI);
     const char *value = buf;
     assert(fd == 1000 && len == strlen(value));
+#ifdef SHIBA_WLAN_RESOURCES
+    if (!strncmp(target, "sys/bus/pci/", 12))
+        return dma_write(value, len);
+#endif
     puts(value);
     if (!strcmp(target, relative(WLAN_PORT "/driver_override"))) {
         assert(!strcmp(value, "shiba-wlan-host"));
@@ -118,6 +188,8 @@ def model(root, case):
         (port / "driver").symlink_to("dangling")
     pci = root / "sys/bus/pci/devices"
     pci.mkdir(parents=True)
+    if case != "missing-dma":
+        (pci.parent / "drivers/shiba-wlan-dma").mkdir(parents=True)
     if case == "occupied":
         (pci / "0000:00:00.0").mkdir()
     for bus, vendor, device in ((0, "144d", "a5a5"), (1, "14e4", "4444")):
@@ -132,6 +204,8 @@ def model(root, case):
         (fn / "config").write_bytes(bytes(4) + cmd.to_bytes(2, "little"))
         if case == "client" and bus:
             (fn / "driver").symlink_to("dangling")
+        if bus:
+            (fn / "driver_override").write_text("other\n" if case == "busy" else "(null)\n")
     if case == "extra":
         (root / "online/0000:02:00.0").mkdir()
 
@@ -139,27 +213,33 @@ def model(root, case):
 with tempfile.TemporaryDirectory() as directory:
     once = Path(directory) / "once"
     twice = Path(directory) / "twice"
-    for binary, flags in ((once, []), (twice, ["-DSHIBA_WLAN_RESTART=1"])):
+    resources = Path(directory) / "resources"
+    for binary, flags in ((once, []), (twice, ["-DSHIBA_WLAN_RESTART=1"]),
+                          (resources, ["-DSHIBA_WLAN_RESOURCES=1"])):
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
                         "-fno-sanitize-recover=all", "-DSHIBA_WLAN_TEST=1", *flags, "-I", src,
                         "-x", "c", "-", "-o", binary], input=harness, text=True, check=True)
 
     writes = ["shiba-wlan-host", "13120000.pcie", "start", "stop", "restart", "stop"]
 
-    def check(case, count, failed=0, binary=twice):
+    def check(case, count, failed=0, binary=twice, expected=writes, probes=0):
         with tempfile.TemporaryDirectory(dir=directory) as folder:
             model(Path(folder), case)
             result = subprocess.run([binary, case], cwd=folder, capture_output=True,
                                     text=True, timeout=5)
         assert result.returncode == failed, (case, result)
-        assert result.stdout.splitlines() == writes[:count], (case, result)
+        assert result.stdout.splitlines() == expected[:count], (case, result)
         passed = failed - 1 if failed else 1 if binary == once else 2
-        markers = [f"<5>shiba-ram-init: wlan cycle={i} chip=60034398 idle=1"
-                   for i in range(1, passed + 1)]
+        markers = []
+        for i in range(1, max(passed, probes) + 1):
+            if i <= probes:
+                markers.append(f"<5>shiba-ram-init: resources cycle={i} unbound=1 master=0")
+            if i <= passed:
+                markers.append(f"<5>shiba-ram-init: wlan cycle={i} chip=60034398 idle=1")
         lines = result.stderr.splitlines()
         if failed:
             assert lines[-1].startswith(f"<5>shiba-ram-init: wlan failed cycle={failed} "), result
-            lines = [line for line in lines if "wlan cycle=" in line]
+            lines = [line for line in lines if "cycle=" in line and "failed" not in line]
         assert lines == markers, (case, result)
 
     check("ok", 4, binary=once)
@@ -176,4 +256,25 @@ with tempfile.TemporaryDirectory() as directory:
     check("restart", 6, 2)
     check("stale", 6, 2)
 
-print("RAM WLAN checks passed single and repeated cycles and rejected 21 invalid cases.")
+    # Verify cleanup order even after a write partly applied or a live check
+    # failed. A foreign binding must never be unbound by this test.
+    probe = ["shiba-wlan-dma", "bind", "unbind", "clear"]
+    first = writes[:3] + probe + ["stop"]
+    second = first + ["restart"] + probe + ["stop"]
+    for case in ("ok", "bound-chip"):
+        check(case, len(second), binary=resources, expected=second, probes=2)
+    for case in ("chip", "client", "master-0", "master-1", "extra", "busy", "missing-dma"):
+        check(case, 4, 1, resources)
+    for case in ("short-override", "lost-override"):
+        check(case, 6, 1, resources, writes[:3] + probe[:1] + ["clear", "stop"])
+    for case in ("probe-error", "no-bind", "wrong-binding"):
+        check(case, 7, 1, resources, writes[:3] + probe[:2] + ["clear", "stop"])
+    for case in ("short-bind", "bound-root", "bound-extra", "bound-master-0",
+                 "bound-master-1", "unbind", "still-bound", "clear", "sticky",
+                 "after-master-0", "after-master-1", "after-chip"):
+        check(case, len(first), 1, resources, first)
+    check("stop", len(first), 1, resources, first, probes=1)
+    partial = first + ["restart"] + probe[:2] + ["clear", "stop"]
+    check("second-probe", len(partial), 2, resources, partial, probes=1)
+
+print("RAM WLAN checks passed single, repeated and DMA resource cycles with failure cleanup.")

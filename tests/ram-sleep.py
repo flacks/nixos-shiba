@@ -57,7 +57,7 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([12345678]) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
     core = int(version[1]) >= 2
     pins = int(version[1]) >= 3
@@ -65,7 +65,8 @@ def report(capture):
     hibern8 = int(version[1]) >= 5
     device_sleep = int(version[1]) >= 6
     wlan = int(version[1]) >= 7
-    restart = version[1] == "8"
+    restart = int(version[1]) >= 8
+    resources = version[1] == "9"
     host_mode = "sleep" if device_sleep else "active"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
@@ -98,11 +99,16 @@ def report(capture):
         fault = re.compile(r"(?i)(?:13120000\.pcie|PCI|MSI|BCM4398|WLAN).*"
                            r"(?:failed|timeout|timed out|error|refused)")
         require(not any(fault.search(line) for line in window), "Unexpected PCIe event")
+        if resources:
+            dma_fault = re.compile(r"(?i)(?:DMA|MSI).*"
+                                   r"(?:failed|timeout|timed out|error|refused|\bfault\b)")
+            require(not any(dma_fault.search(line) for line in window), "Unexpected DMA or MSI event")
         window = [line.removeprefix("shiba-wlan-pcie: ") for line in window]
     records = [line.removeprefix(DRIVER) for line in window if line.startswith(
         ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:"))
         or (wlan and ("MSI receiver " in line or "BCM4398 online" in line
-                      or "13120000.pcie: restart " in line))
+                      or "13120000.pcie: restart " in line or "shiba-wlan-dma " in line
+                      or "preflight mask=" in line or "MSI preflight " in line))
         or "SHIBA_WDT_" in line or "shiba-cl0:" in line or "shiba-ram-pins:" in line]
     if ufs:
         first_read = records.index("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
@@ -132,12 +138,24 @@ def report(capture):
         require(next(events, None) == line, "Missing or out-of-order suspend event")
 
     host = "shiba-wlan-host 13120000.pcie: "
+    endpoint = r"shiba-wlan-dma 0000:01:00\.0: "
 
     def host_cycle(n):
-        for event in ("MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0",
-                      "BCM4398 online, PCI memory enabled, bus mastering disabled",
-                      "MSI receiver stopped hwirq=471 mapped=0 restored=1"):
-            expect(host + event)
+        expect(host + "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0")
+        expect(host + "BCM4398 online, PCI memory enabled, bus mastering disabled")
+        if resources:
+            dma = re.fullmatch(endpoint + r"preflight mask=36 ram=([1-9][0-9]?) "
+                               r"coherent=([1-9][0-9]) tx=([1-9][0-9]) rx=([1-9][0-9]) "
+                               r"sync=2 restored=32 master=0", next(events, ""))
+            # A nonzero page-aligned DMA address spans at least 13 bits.
+            require(dma and int(dma[1]) <= 36 and
+                    all(13 <= int(bits) <= 36 for bits in dma.groups()[1:]),
+                    "Missing or invalid WLAN DMA preflight")
+            msi = re.fullmatch(endpoint + r"MSI preflight virq=([1-9][0-9]{0,9}) vectors=1 "
+                               r"hwirq=0 masked=1 master=0 freed=1 restored=1", next(events, ""))
+            require(msi and int(msi[1]) <= 0x7fffffff, "Missing or invalid WLAN MSI preflight")
+            expect(f"shiba-ram-init: resources cycle={n} unbound=1 master=0")
+        expect(host + "MSI receiver stopped hwirq=471 mapped=0 restored=1")
         expect(f"shiba-ram-init: wlan cycle={n} chip=60034398 idle=1")
 
     expect("shiba-ram-init: start")
@@ -238,6 +256,8 @@ def report(capture):
         watchdog.update(device_sleep_cycles=5, active_mode_reads=7)
     if wlan:
         watchdog.update(wlan_host_cycles=2 if restart else 1, wlan_pm_checks=5)
+    if resources:
+        watchdog.update(wlan_dma_preflights=2, wlan_msi_preflights=2, wlan_resource_unbinds=2)
     return {**watchdog, "controls_ms": elapsed[:3],
             "timer_ms": timers, "round_trip_ms": elapsed[3:]}
 

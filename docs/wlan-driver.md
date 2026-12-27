@@ -296,7 +296,8 @@ also checks the driver's refusal to suspend a live host. The separate
 [RAM test](ram-sleep.md) has since verified the timer wake path
 with read-only UFS, manual Hibern8 and UFS device sleep. In the
 [PCIe restart test](ram-sleep.md#wi-fi-pcie-host) the host detected
-the BCM4398 again after the timer wakes. The test used a masked
-receiver and kept endpoint DMA disabled. Wi-Fi reconnected on B
-after reboot. System suspend with the firmware and station active
-remains untested.
+the BCM4398 again after the timer wakes. The [resource
+test](ram-sleep.md#pcie-resource-results) also created and released
+host DMA mappings and a masked MSI vector on each enumeration.
+Bus mastering stayed disabled. Wi-Fi reconnected on B after reboot.
+System suspend with the firmware and station active remains untested.

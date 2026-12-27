@@ -73,18 +73,25 @@ def main():
     configs = (args.kernel / DRIVERS / "Kconfig").read_text().splitlines()
     ram = "config SHIBA_RAM_WLAN_TEST" in configs
     restart = "config SHIBA_RAM_WLAN_RESTART" in configs
+    resources = "config SHIBA_RAM_WLAN_RESOURCES" in configs
+    dma_variants = [[]]
     variants = [[], ["-DCONFIG_SHIBA_WLAN_CLIENT=1"]]
     if ram:
         stop = ["-DCONFIG_SHIBA_RAM_WLAN_TEST=1"]
         variants.append(stop)
         if restart:
-            variants.append(stop + ["-DCONFIG_SHIBA_RAM_WLAN_RESTART=1"])
+            retrain = stop + ["-DCONFIG_SHIBA_RAM_WLAN_RESTART=1"]
+            variants.append(retrain)
+            if resources:
+                resource_flags = ["-DCONFIG_SHIBA_RAM_WLAN_RESOURCES=1"]
+                variants.append(retrain + resource_flags)
+                dma_variants.append(resource_flags)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prepare(args.kernel, work, ram, restart)
         for kind, extra in (
             *(("msi", defines) for defines in variants),
-            ("dma", []),
+            *(("dma", defines) for defines in dma_variants),
             # The kernel compares signed IRQ results with unsigned mappings.
             ("msi-preflight", ["-Wno-sign-compare"]),
         ):

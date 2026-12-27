@@ -573,6 +573,9 @@ struct shiba_host {
 	bool online, reserved, closing, bridge, atu, selector;
 	unsigned int staged, bars, layout, ram_stops, ram_prepares;
 	bool ram_restarted;
+	unsigned int ram_attempts, ram_passes;
+	void *msg_owner;
+	bool msg_failed;
 };
 static struct {
 	int child, parent;
@@ -801,8 +804,23 @@ static void ram_cases(void)
 	in_suspend = true;
 	check_prepare(&h, -EBUSY);
 	assert(IDLE() == -EIO && LINK("stop") == -EINVAL);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	/* Missing and failed probes both permit teardown but veto sleep. */
+	for (unsigned int attempted = 0; attempted <= 1; attempted++) {
+		assert(LINK("start") == 5);
+		h.ram_attempts = attempted;
+		assert(LINK("stop") == -EBUSY && !h.ram_stops);
+		assert(!live && !held && !domain && !attached && IDLE() == -EIO);
+		check_prepare(&h, -EBUSY);
+		h = (struct shiba_host){};
+		consumed = 0;
+	}
+#endif
 	assert(LINK("start") == 5 && IDLE() == -EIO);
 	check_prepare(&h, -EBUSY);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	h.ram_attempts = h.ram_passes = 1;
+#endif
 	assert(LINK("stop") == 4 && h.ram_stops == 1);
 	assert(IDLE() == 2 && !strcmp(buf, "1\n"));
 	assert(LINK("stop") == -EINVAL && LINK("start") == -EALREADY);
@@ -850,6 +868,13 @@ static void ram_cases(void)
 	BUSY(shiba_config.depth, 1);
 	BUSY(shiba_aperture.parent, 1);
 	BUSY(shiba_aperture.child, 1);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	BUSY(h.ram_attempts, 0);
+	BUSY(h.ram_passes, 0);
+	BUSY(h.ram_restarted, true);
+	BUSY(h.msg_owner, &h);
+	BUSY(h.msg_failed, true);
+#endif
 #undef BUSY
 	other = 1;
 	assert(IDLE() == -EIO);
@@ -896,6 +921,12 @@ static void ram_cases(void)
 	DENY(pmu_error, -EIO);
 	DENY(pmu, SHIBA_PHY_ISOLATED);
 	DENY(pmu, 0x4c1);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	DENY(h.ram_attempts, 2);
+	DENY(h.ram_passes, 0);
+	DENY(h.msg_owner, &h);
+	DENY(h.msg_failed, true);
+#endif
 #undef DENY
 	/* Once retraining begins an error consumes the only restart too. */
 	struct shiba_host ready = h;
@@ -906,6 +937,25 @@ static void ram_cases(void)
 		assert(LINK("restart") < 0 && !live);
 		h = ready;
 	}
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	/* A stale first pass cannot certify the restarted host. Even two
+	 * passes are insufficient if the second PCI teardown fails.
+	 */
+	for (int failure = 0; failure < 3; failure++) {
+		fail_step = 0;
+		assert(LINK("restart") == 7 && h.ram_attempts == 1 && h.ram_passes == 1);
+		if (failure >= 1)
+			h.ram_attempts++;
+		if (failure == 2) {
+			h.ram_passes++;
+			fail_step = 7;
+		}
+		assert(LINK("stop") == (failure == 2 ? -EIO : -EBUSY));
+		assert(h.ram_stops == 1 && IDLE() == -EIO);
+		assert(!live && !held && !domain && !attached);
+		h = ready;
+	}
+#endif
 	fail_step = 0;
 	shiba_root.stopping = shiba_ep.removed = true;
 	shiba_config.undos = 2;
@@ -913,6 +963,9 @@ static void ram_cases(void)
 	assert(LINK("restart") == 7 && h.ram_restarted && live && domain && attached);
 	assert(!shiba_root.stopping && !shiba_ep.removed && !shiba_config.undos);
 	assert(IDLE() == -EIO && LINK("start") == -EALREADY && LINK("restart") < 0);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	h.ram_attempts = h.ram_passes = 2;
+#endif
 	assert(LINK("stop") == 4 && h.ram_stops == 2 && !live && !domain && !attached);
 	assert(IDLE() == 2 && !strcmp(buf, "2\n") && !h.lock);
 	assert(LINK("restart") < 0 && LINK("start") == -EALREADY);
@@ -952,7 +1005,9 @@ int main(void)
 	lifecycle_case(0, 0, true);
 #ifdef CONFIG_SHIBA_RAM_WLAN_TEST
 	ram_cases();
-#ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	puts("RAM host required a successful preflight for each stop and denied stale results.");
+#elif defined(CONFIG_SHIBA_RAM_WLAN_RESTART)
 	puts("RAM host restart required five prepares, timer wakes and a clean idle host.");
 #else
 	puts("RAM host accepted five prepares after a clean stop. Idle and suspend guards passed.");

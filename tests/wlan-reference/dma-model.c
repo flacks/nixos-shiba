@@ -68,6 +68,9 @@ struct shiba_host {
 		struct device *port;
 	} link;
 	bool online, closing;
+	unsigned int ram_stops, ram_attempts, ram_passes;
+	bool ram_restarted, msg_failed;
+	void *msg_owner;
 };
 
 static struct device_node rootnode, pcie, mmu;
@@ -90,7 +93,7 @@ struct fault {
 	unsigned int masks, drop, denied, cmd_bad, cmd_err;
 	bool coherent, coherent_of, map, hasops, no_mmu, mmu_live;
 	bool rtl, no_override, wrong_shape, bad_port, no_core, supplier;
-	bool limit, small, ring_fail;
+	bool limit, small, ring_fail, vector_fail;
 	u64 required;
 	const char *prop;
 	unsigned int packet_fail, map_fail, sync_fail, data_fail, corrupt;
@@ -99,7 +102,7 @@ struct fault {
 static struct fault fail;
 static struct {
 	unsigned int writes, reads, success, packet, maps, unmaps, syncs;
-	unsigned int device_sync, checked, frees, ring_frees;
+	unsigned int device_sync, checked, frees, ring_frees, vectors;
 	char *ring, *buf;
 	bool mapped, cpu;
 	enum dma_data_direction dir;
@@ -406,7 +409,23 @@ static void record(const char *fmt, unsigned int ram, unsigned int ring,
 	seen.success++;
 }
 
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+#define CONFIG_SHIBA_WLAN_MSI_PREFLIGHT 1
+/* The separate vector model exercises the actual PCI MSI transaction. */
+static int shiba_msg_cycle(struct shiba_host *host, struct pci_dev *dev)
+{
+	assert(host == &h && h.lock.busy && dev == &ep);
+	assert(seen.success == 1 && seen.reads == 4 && !seen.vectors);
+	assert(seen.syncs == 2 && seen.unmaps == 2 && seen.ring_frees == 1 && seen.frees == 2);
+	assert(h.ram_attempts == h.ram_stops + 1 && h.ram_passes == h.ram_stops);
+	seen.vectors++;
+	return fail.vector_fail ? -EIO : 0;
+}
+#define dev_err(dev, ...) assert(fail.corrupt || fail.map_fail || fail.vector_fail || fail.cmd_bad)
+#else
 #define dev_err(dev, ...) assert(fail.corrupt)
+#endif
+
 #define dev_info(dev, ...) record(__VA_ARGS__)
 
 #define CONFIG_SHIBA_WLAN_DMA_PREFLIGHT 1
@@ -477,6 +496,50 @@ static void cleanup(bool ok)
 		assert(shiba_dma_preflight(&ep) < 0); \
 		cleanup(false);                       \
 	} while (0)
+
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+static void ram_probes(void)
+{
+	REFUSE(h.ram_stops = 1);
+	REFUSE(h.ram_restarted = true);
+	REFUSE(h.ram_attempts = 1);
+	REFUSE(h.ram_passes = 1);
+	REFUSE(h.msg_owner = &h);
+	REFUSE(h.msg_failed = true);
+
+	init();
+	for (unsigned int cycle = 1; cycle <= 2; cycle++) {
+		struct shiba_host ready = h;
+
+		/* Rewind to the same host for each fault. Carry only the last,
+		 * successful result across the simulated stop and restart.
+		 */
+		enum { MAP_FAIL, VECTOR_FAIL, MASTER_AFTER_FREE, PASS };
+		for (int fault = MAP_FAIL; fault <= PASS; fault++) {
+			init();
+			h = ready;
+			fail.map_fail = fault == MAP_FAIL ? 2 : 0;
+			fail.vector_fail = fault == VECTOR_FAIL;
+			fail.cmd_bad = fault == MASTER_AFTER_FREE ? 6 : 0;
+			int ret = shiba_dma_driver.probe(&ep, NULL);
+
+			assert(ret == (fault == PASS ? 0 : -EIO));
+			assert(h.ram_attempts == cycle && h.ram_passes == cycle - (fault != PASS));
+			assert(!h.lock.busy && seen.vectors == (fault != MAP_FAIL));
+			if (fault >= MASTER_AFTER_FREE)
+				assert(seen.reads == 6);
+			unsigned int writes = seen.writes;
+			assert(shiba_dma_driver.probe(&ep, NULL) < 0);
+			assert(!h.lock.busy && seen.writes == writes && h.ram_attempts == cycle);
+			cleanup(fault != MAP_FAIL);
+		}
+		h.ram_stops++;
+		h.ram_restarted = true;
+	}
+	/* Two successful cycles do not grant a third probe. */
+	assert(shiba_dma_driver.probe(&ep, NULL) < 0 && h.ram_attempts == 2);
+}
+#endif
 
 int main(void)
 {
@@ -555,6 +618,10 @@ int main(void)
 		BAD(fail.addr[i] = 0x20000001);
 		BAD(fail.addr[i] = UINT64_MAX - PAGE_SIZE + 1);
 	}
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESOURCES
+	ram_probes();
+	printf("RAM DMA and masked vector preflight passed %u scenarios.\n", cases);
+#else
 	init();
 	assert(!shiba_dma_driver.probe(&ep, NULL));
 	assert(!h.lock.busy && seen.syncs == 2 && seen.device_sync == 2 &&
@@ -564,4 +631,5 @@ int main(void)
 	/* The successful probe consumes the single allowed attempt. */
 	REFUSE((void)0);
 	printf("DMA host preflight passed %u scenarios.\n", cases);
+#endif
 }

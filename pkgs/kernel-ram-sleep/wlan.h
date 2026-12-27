@@ -8,7 +8,8 @@
 #define WLAN_DRIVER "/sys/bus/platform/drivers/shiba-wlan-host"
 #define WLAN_PCI "/sys/bus/pci/devices"
 #define WLAN_ROOT WLAN_PCI "/0000:00:00.0"
-#define WLAN_EP WLAN_PCI "/0000:01:00.0"
+#define WLAN_BDF "0000:01:00.0"
+#define WLAN_EP WLAN_PCI "/" WLAN_BDF
 
 static bool wlan_unbound(const char *path)
 {
@@ -56,6 +57,53 @@ static bool wlan_memory_only(const char *path)
 	return n == 2 && command[0] == 2 && !command[1];
 }
 
+static bool wlan_commands(void)
+{
+	return wlan_memory_only(WLAN_ROOT "/config") && wlan_memory_only(WLAN_EP "/config");
+}
+
+#ifdef SHIBA_WLAN_RESOURCES
+#ifndef SHIBA_WLAN_RESTART
+#define SHIBA_WLAN_RESTART 1
+#endif
+#define WLAN_DMA "/sys/bus/pci/drivers/shiba-wlan-dma"
+#define WLAN_OVERRIDE WLAN_EP "/driver_override"
+
+static bool wlan_resources(unsigned int cycle)
+{
+	struct stat driver, bound;
+	bool ok;
+
+	if (stat(WLAN_DMA, &driver) || !S_ISDIR(driver.st_mode) ||
+	    !read_attr(WLAN_OVERRIDE, "(null)\n"))
+		return false;
+	ok = write_attr(WLAN_OVERRIDE, "shiba-wlan-dma") &&
+	     read_attr(WLAN_OVERRIDE, "shiba-wlan-dma\n");
+	if (ok) {
+		ok = write_attr(WLAN_DMA "/bind", WLAN_BDF);
+		/* A failed write may still have attached the driver. */
+		if (!stat(WLAN_EP "/driver", &bound) && bound.st_dev == driver.st_dev &&
+		    bound.st_ino == driver.st_ino) {
+			ok = ok && wlan_pci(true) && wlan_unbound(WLAN_ROOT "/driver") &&
+			     wlan_commands();
+			if (!write_attr(WLAN_DMA "/unbind", WLAN_BDF))
+				ok = false;
+		} else {
+			ok = false;
+		}
+	}
+	/* Clear our override even after a short write or failed probe. The
+	 * host permits chip_id reads only with the endpoint detached.
+	 */
+	if (!write_attr(WLAN_OVERRIDE, "\n") || !ok || !read_attr(WLAN_OVERRIDE, "(null)\n") ||
+	    !wlan_unbound(WLAN_EP "/driver") || !wlan_unbound(WLAN_ROOT "/driver") ||
+	    !wlan_pci(true) || !wlan_commands() || !read_attr(WLAN_PORT "/chip_id", "60034398\n"))
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: resources cycle=%u unbound=1 master=0\n", cycle);
+	return true;
+}
+#endif
+
 static bool check_wlan(unsigned int cycle)
 {
 	struct stat driver, bound;
@@ -86,7 +134,13 @@ static bool check_wlan(unsigned int cycle)
 	     read_attr(WLAN_EP "/vendor", "0x14e4\n") &&
 	     read_attr(WLAN_EP "/device", "0x4444\n") &&
 	     wlan_unbound(WLAN_ROOT "/driver") && wlan_unbound(WLAN_EP "/driver") &&
-	     wlan_memory_only(WLAN_ROOT "/config") && wlan_memory_only(WLAN_EP "/config");
+	     wlan_commands();
+#ifdef SHIBA_WLAN_RESOURCES
+	if (ok && !wlan_resources(cycle)) {
+		stage = "resources";
+		ok = false;
+	}
+#endif
 	/* Try to stop even if startup or a live check failed. */
 	if (!write_attr(WLAN_PORT "/link", "stop") || !ok)
 		goto fail;
