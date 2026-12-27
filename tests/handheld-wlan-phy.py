@@ -94,6 +94,7 @@ assert 'debugfs_create_file("shiba-wlan-ep-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-live-scan", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-claim", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-match", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-owned-layout", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-windows", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-bridge", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pma-eq-cycle", 0200,' in source
@@ -651,7 +652,7 @@ static void *ioremap(unsigned base, unsigned len)
     }
     if ((bridge_trial || train_mapping) && mapped == 6) {
         assert(base == 0x13700000);
-#ifdef HOST_WINDOWS
+#if defined(HOST_WINDOWS) || defined(HOST_LAYOUT)
         assert(len == sizeof(outbound_page));
 #else
         assert(len == 0x408);
@@ -3955,6 +3956,18 @@ for old, new in (("60400004", "60400000"), ("60000004", "6000000c"),
 invalid += ([*match_report, match_marker], [*ep_scan, match_marker], [*live_scan, match_marker],
             [*live_scan, match_marker, claim_marker], [*live_scan, "claim", match_marker],
             [*live_scan, claim_marker.replace("3/1/1", "2/1/1"), match_marker])
+owned_marker = "PCI owned layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 reads=88 restored=1"
+owned_report = [*match_report, owned_marker]
+valid += (owned_report,)
+for old, new in (("60506000", "60606000"), ("atu1=60000000", "atu1=60100000"),
+                 ("605fffff", "60600000"), ("/60000000 ", "/60100000 "),
+                 ("0/1/0", "0/1/1"), ("0/1/0", "0/0/0"), ("0/0", "0/2"), ("0/0", "4/0"),
+                 ("reads=88", "reads=80"), ("restored=1", "restored=0"),
+                 ("restored=1", "restored=1 extra"), (owned_marker, "owned-layout")):
+    invalid += ([*match_report, owned_marker.replace(old, new)],)
+invalid += ([*owned_report, owned_marker], [*claim_report, owned_marker],
+            [*claim_report, owned_marker, match_marker], [*claim_report, "match", owned_marker],
+            [*claim_report, match_marker.replace("3/3", "3/2"), owned_marker])
 pci_ext = "PCI ext aspm=off l1ss=160/240 rebar=000/220 dlf=170/000 reads=11/21 writes=0"
 pci_extended = [*pci_report[:23], pci_ext, *pci_report[23:-2],
                 pci_report[-2].replace(" pci-read ", " pci-ext "), perst]
@@ -4813,6 +4826,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "live-scan": [live_scan],
                     "claim": [claim_report],
                     "match": [match_report],
+                    "owned-layout": [owned_report],
                     "pci-ext": [pci_extended],
                     "pci-vc": vc_reports,
                     "pme": [pme_report],

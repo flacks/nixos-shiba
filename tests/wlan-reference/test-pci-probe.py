@@ -182,6 +182,7 @@ vc_parts = [
 resources = (kernel / "kernel/resource.c").read_text()
 setup_res = (pci / "setup-res.c").read_text()
 claim_parts = [
+    between(shiba, "struct shiba_route {", "\n};") + "\n};",
     between(ioport, "struct resource {", "\n};") + "\n};",
     *[re.search(r"^#define IORESOURCE_" + flag + r"\s+.*$", ioport, re.M)[0]
       for flag in ("MEM", "MEM_64", "TYPE_BITS", "SIZEALIGN", "BUSY", "EXCLUSIVE",
@@ -197,12 +198,17 @@ claim_core = [
     between(setup_res, "int pci_release_resource(", "EXPORT_SYMBOL(pci_release_resource);"),
 ]
 
-# Include the low BAR writes and their guard/retry paths in the claim model.
+# Exercise the BAR, bridge and ATU guard/rollback paths inside the claims.
 assignment = [
+    between(shiba, "#define SHIBA_APP_LTSSM_ENABLE", "\n"),
+    between(shiba, "#define SHIBA_CFG_BASE\t", "static int shiba_cfg_guard("),
     between(shiba, "#define SHIBA_BAR0_BASE", "\n"),
     between(shiba, "static const u32 shiba_known_caps[]", "\n"),
     between(shiba, "static bool shiba_cfg_known(", "\n}") + "\n}",
     between(shiba, "static const u32 shiba_bar_targets[]", "/* Resolve a possibly dropped bridge write"),
+    between(shiba, "static int shiba_windows_sample(", "static void shiba_windows_report("),
+    between(shiba, "static int shiba_atu_guard(", "static int shiba_atu_stage("),
+    between(shiba, "static int shiba_bridge_mem_pair(", "static int shiba_bridge_mem("),
     between(shiba, "static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_trace *t)\n{",
             "/* BCM4398 uses"),
 ]

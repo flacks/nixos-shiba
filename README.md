@@ -188,8 +188,9 @@ Linux [reserved and released all three BARs](docs/wlan-pcie.md#pixel-8-pci-resou
 under a 6 MiB bridge window. The BCM4398 [read back the same
 addresses](docs/wlan-pcie.md#pixel-8-bar-match-result) while Linux
 owned them. The driver restored the BARs before releasing the ranges.
-The next step is to check the bridge and outbound memory window
-with those reservations still held.
+The [bridge and outbound region](docs/wlan-pcie.md#pixel-8-owned-bridge-window-result)
+also matched the 6 MiB reservation. Both memory decoders stayed off.
+The next test can enable decoding while Linux owns the ranges.
 Interrupt delivery, DMA and Wi-Fi networking remain untested.
 
 The [Wi-Fi bring-up notes](docs/wlan-pcie.md) cover the BCM4398

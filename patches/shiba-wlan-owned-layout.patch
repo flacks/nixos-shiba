@@ -1,0 +1,192 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 5bc5c15f79b44febf5b0b2156858ae0526267036..bb484f48219f2631b78598c473d65c7fe301b2a4 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -197,6 +197,10 @@ config SHIBA_WLAN_RELEASE_TEST
+ 	  against three guarded BAR writes and restores the original
+ 	  values before releasing the claims. Keep hardware decoding
+ 	  and bus mastering off. PCI core writes still stay in RAM.
++	  The owned layout test checks the claimed bridge window and
++	  cycles outbound region 1 with the same three BARs assigned.
++	  Keep both commands clear. Restore the translation region,
++	  bridge and BARs before releasing any reservation.
+ 	  The PCI extended test additionally requires ASPM support
+ 	  disabled at boot. Find L1 PM Substates, Resizable BAR and
+ 	  Data Link Feature on both private buses. Verify each header
+diff --git a/drivers/soc/samsung/shiba-wlan-claim.h b/drivers/soc/samsung/shiba-wlan-claim.h
+index c15fa1658ecfb4b48f50eb07b2bd5bdd952fcb1e..2c2058ba27b50e97a816d7e61c69f6150255b015 100644
+--- a/drivers/soc/samsung/shiba-wlan-claim.h
++++ b/drivers/soc/samsung/shiba-wlan-claim.h
+@@ -13,8 +13,9 @@ static struct resource shiba_aperture = {
+ struct shiba_phy_io;
+ static int shiba_match_bars(struct shiba_phy_io *regs, struct pci_dev *dev);
+ 
+-/* The match test alone programs the three low BAR words. Keep the
+- * bridge untouched, decoding disabled and driver mappings unavailable.
++/* The match tests program the three low BAR words. Only the owned
++ * layout test also cycles the bridge and translation window.
++ * Keep decoding disabled and driver mappings unavailable.
+  */
+ static int shiba_claim_layout(struct pci_dev *port, struct pci_dev *dev,
+ 			      struct shiba_phy_io *regs)
+diff --git a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+index 5aeeae074b842253f5fadee956350ea1bb85d5a2..c9df82ce8bb1e2baaf7b4add276759b9bc746965 100644
+--- a/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
++++ b/drivers/soc/samsung/shiba-wlan-pcie-snapshot.c
+@@ -186,6 +186,7 @@ static const struct file_operations shiba_wlan_ep_scan_fops;
+ static const struct file_operations shiba_wlan_live_scan_fops;
+ static const struct file_operations shiba_wlan_claim_fops;
+ static const struct file_operations shiba_wlan_match_fops;
++static const struct file_operations shiba_wlan_owned_layout_fops;
+ static const struct file_operations shiba_wlan_port_timing_fops;
+ static const struct file_operations shiba_wlan_link_state_fops;
+ static const struct file_operations shiba_wlan_train_fops;
+@@ -352,6 +353,8 @@ static int __init shiba_wlan_init(void)
+ 				    &shiba_wlan_claim_fops);
+ 		debugfs_create_file("shiba-wlan-match", 0200, NULL, NULL,
+ 				    &shiba_wlan_match_fops);
++		debugfs_create_file("shiba-wlan-owned-layout", 0200, NULL, NULL,
++				    &shiba_wlan_owned_layout_fops);
+ 		debugfs_create_file("shiba-wlan-port-timing", 0200, NULL, NULL,
+ 				    &shiba_wlan_port_timing_fops);
+ 		debugfs_create_file("shiba-wlan-link-state", 0200, NULL, NULL,
+@@ -730,6 +733,7 @@ enum shiba_wlan_action {
+ 	SHIBA_WLAN_LIVE_SCAN,
+ 	SHIBA_WLAN_CLAIM,
+ 	SHIBA_WLAN_MATCH,
++	SHIBA_WLAN_OWNED_LAYOUT,
+ 	SHIBA_WLAN_PORT_TIMING,
+ 	SHIBA_WLAN_LINK_STATE,
+ 	SHIBA_WLAN_TRAIN,
+@@ -802,6 +806,7 @@ static bool shiba_wlan_retains(enum shiba_wlan_action action)
+ 	       action == SHIBA_WLAN_PCIE_CTL || action == SHIBA_WLAN_PCI_READ ||
+ 	       action == SHIBA_WLAN_EP_SCAN || action == SHIBA_WLAN_LIVE_SCAN ||
+ 	       action == SHIBA_WLAN_CLAIM || action == SHIBA_WLAN_MATCH ||
++	       action == SHIBA_WLAN_OWNED_LAYOUT ||
+ 	       action == SHIBA_WLAN_PCI_EXT || action == SHIBA_WLAN_PCI_VC ||
+ 	       action == SHIBA_WLAN_SELECTOR || action == SHIBA_WLAN_PAGE ||
+ 	       action == SHIBA_WLAN_CHIPID || action == SHIBA_WLAN_EROM ||
+@@ -900,6 +905,7 @@ struct shiba_phy_io {
+ 	bool live_scan_test;
+ 	bool claim_test;
+ 	bool match_test;
++	bool owned_layout_test;
+ 	const struct shiba_train_trace *match_trace;
+ 	bool rcb_test;
+ 	bool ep_intx_test;
+@@ -5402,12 +5408,14 @@ static int shiba_cfg_assign(struct shiba_phy_io *regs, const struct shiba_train_
+ static int shiba_match_bars(struct shiba_phy_io *regs, struct pci_dev *dev)
+ {
+ 	const struct shiba_train_trace *t;
++	struct resource *window = dev->bus->resource[1];
+ 	unsigned int i;
++	int ret;
+ 
+ 	if (!regs || !regs->claim_test || !regs->live_scan_test)
+ 		return -EINVAL;
+ 	if (!regs->match_test)
+-		return 0;
++		return regs->owned_layout_test ? -EINVAL : 0;
+ 	t = regs->match_trace;
+ 	if (!t || regs->assign_test || regs->layout_test || regs->decode_test ||
+ 	    regs->decode_pending || regs->bridge_decode)
+@@ -5417,13 +5425,28 @@ static int shiba_match_bars(struct shiba_phy_io *regs, struct pci_dev *dev)
+ 		struct resource *r = pci_resource_n(dev, 2 * i);
+ 		u32 target = shiba_bar_targets[i];
+ 
+-		if (r->child || r->parent != dev->bus->resource[1] ||
++		if (r->child || r->parent != window ||
+ 		    r->start != (target & PCI_BASE_ADDRESS_MEM_MASK) ||
+ 		    t->header[4 + 2 * i] != (target & ~PCI_BASE_ADDRESS_MEM_MASK) ||
+ 		    t->header[5 + 2 * i])
+ 			return -EIO;
+ 	}
+-	return shiba_cfg_assign(regs, t);
++	if (!regs->owned_layout_test)
++		return shiba_cfg_assign(regs, t);
++
++	/* Require the full identity range used by the bridge and ATU1. */
++	if (!window || window->parent != &shiba_aperture ||
++	    window->flags != (IORESOURCE_MEM | IORESOURCE_WINDOW) ||
++	    window->start != 0x60000000 || window->end != 0x605fffff)
++		return -EIO;
++
++	/* Run the combined layout only inside the claims. Leave the
++	 * standalone assignment path disabled after the live scan.
++	 */
++	regs->layout_test = true;
++	ret = shiba_cfg_assign(regs, t);
++	regs->layout_test = false;
++	return ret;
+ }
+ 
+ /* BCM4398 uses the Broadcom prefix for short core IDs. */
+@@ -6796,7 +6819,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 						 request == SHIBA_WLAN_COMMON_CLOCK;
+ 			regs.pme_test = request == SHIBA_WLAN_PME;
+ 			regs.pci_vc_test = request == SHIBA_WLAN_PCI_VC;
+-			regs.match_test = request == SHIBA_WLAN_MATCH;
++			regs.owned_layout_test = request == SHIBA_WLAN_OWNED_LAYOUT;
++			regs.match_test = request == SHIBA_WLAN_MATCH || regs.owned_layout_test;
+ 			regs.claim_test = request == SHIBA_WLAN_CLAIM || regs.match_test;
+ 			regs.live_scan_test = request == SHIBA_WLAN_LIVE_SCAN || regs.claim_test;
+ 			regs.ep_scan_test = request == SHIBA_WLAN_EP_SCAN || regs.live_scan_test;
+@@ -6940,7 +6964,8 @@ static int shiba_wlan_phy_trial(struct device *port, struct gpio_desc *perst,
+ 			goto unmap_ctrl;
+ 	}
+ 	if (shiba_bridge_test(action) || regs.train_test) {
+-		bool windows = regs.windows_test || shiba_window_test(action);
++		bool windows = regs.windows_test || regs.layout_test || regs.owned_layout_test ||
++			       shiba_window_test(action);
+ 		u32 last = windows ? SHIBA_ATU_LAST_TARGET : SHIBA_ATU_LAST_CTRL;
+ 
+ 		regs.bridge = ioremap(dbi->start, SHIBA_L1_TIMING + sizeof(u32));
+@@ -7224,6 +7249,7 @@ static enum shiba_wlan_action shiba_powered_action(enum shiba_wlan_action action
+ 	case SHIBA_WLAN_LIVE_SCAN:
+ 	case SHIBA_WLAN_CLAIM:
+ 	case SHIBA_WLAN_MATCH:
++	case SHIBA_WLAN_OWNED_LAYOUT:
+ 	case SHIBA_WLAN_PCI_EXT:
+ 	case SHIBA_WLAN_PCI_VC:
+ 	case SHIBA_WLAN_PME:
+@@ -7341,6 +7367,7 @@ static int shiba_wlan_power_trial(struct device *port, struct gpio_desc *perst,
+ 			action == SHIBA_WLAN_LIVE_SCAN ? "pci-read " :
+ 			action == SHIBA_WLAN_CLAIM ? "pci-read " :
+ 			action == SHIBA_WLAN_MATCH ? "pci-read " :
++			action == SHIBA_WLAN_OWNED_LAYOUT ? "pci-read " :
+ 			action == SHIBA_WLAN_PCI_EXT ? "pci-ext " :
+ 			action == SHIBA_WLAN_PCI_VC ? "pci-vc " :
+ 			action == SHIBA_WLAN_PME ? "pme " :
+@@ -8005,6 +8032,7 @@ DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_ep_scan_fops, NULL, shiba_wlan_ep_scan_set,
+ 
+ static int shiba_run_live_scan(enum shiba_wlan_action action, u64 value)
+ {
++	bool match = action == SHIBA_WLAN_MATCH || action == SHIBA_WLAN_OWNED_LAYOUT;
+ 	int ret;
+ 
+ 	/* Acquire before the port and UFS locks. Even a failed scan
+@@ -8017,14 +8045,22 @@ static int shiba_run_live_scan(enum shiba_wlan_action action, u64 value)
+ 	if (!ret)
+ 		pr_info("Live scan id=444414e4 class=02800003 cfg=256 reads=%u/%u setup=15/18 stop=ep/root buses=1/0 hw_writes=0 removed=1\n",
+ 			shiba_root.reads, shiba_ep.reads);
+-	if (!ret && (action == SHIBA_WLAN_CLAIM || action == SHIBA_WLAN_MATCH))
++	if (!ret && (action == SHIBA_WLAN_CLAIM || match))
+ 		pr_info("PCI claim window=60000000-605fffff bars=60400000/60000000/60500000 sizes=00010000/00400000/00100000 decode=0 mmap=0 released=3/1/1\n");
+-	if (!ret && action == SHIBA_WLAN_MATCH)
++	if (!ret && match)
+ 		pr_info("PCI match bars=60400004/60000004/6050000c writes=3/3 decode=0 restored=1\n");
++	if (!ret && action == SHIBA_WLAN_OWNED_LAYOUT)
++		pr_info("PCI owned layout=60506000 atu1=60000000/605fffff/60000000 enable=0/1/0 cmd=0/0 reads=88 restored=1\n");
+ 	pci_unlock_rescan_remove();
+ 	return ret;
+ }
+ 
++static int shiba_wlan_owned_layout_set(void *unused, u64 value)
++{
++	return shiba_run_live_scan(SHIBA_WLAN_OWNED_LAYOUT, value);
++}
++DEFINE_DEBUGFS_ATTRIBUTE(shiba_wlan_owned_layout_fops, NULL, shiba_wlan_owned_layout_set, "%llu\n");
++
+ static int shiba_wlan_match_set(void *unused, u64 value)
+ {
+ 	return shiba_run_live_scan(SHIBA_WLAN_MATCH, value);
