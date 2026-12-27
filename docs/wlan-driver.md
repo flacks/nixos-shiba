@@ -425,7 +425,7 @@ ranges were unchanged.
 
 This temporary kernel tests one part of the suspend sequence on the
 installed system. It stops Wi-Fi, removes the PCIe devices, freezes
-userspace and freezable kernel work, waits one second, then thaws tasks.
+userspace and freezable kernel work, waits six seconds, then thaws tasks.
 The phone retrains PCIe and starts a fresh station. The CPUs, USB link
 and storage controller stay powered. The kernel calls no device suspend
 callbacks and exposes no system sleep state. Use the [RAM
@@ -481,7 +481,7 @@ station service invocation, Wi-Fi routing and the SSH firewall rules.
 #### UFS activity check
 
 The current freezer build checks the boot UFS controller after both
-freezer stages and again after the one-second wait. At both points it
+freezer stages and again after the six-second wait. At both points it
 requires the expected controller, the installed root write policy,
 an active device and link, and no commands outstanding. It supports
 only the single-doorbell transfer path. The observer takes the UFS
@@ -493,8 +493,21 @@ device management, task management and UIC commands. A command that
 starts and finishes between snapshots still increments a counter.
 If either snapshot fails or a count changes, the kernel thaws tasks
 and blocks PCIe retraining for the rest of this boot. The workstation
-requires one zero-delta log entry per successful cycle and rejects
-older kernels without the observer.
+requires a positive initial SCSI count followed by a report of zero
+new commands in all four categories for each cycle. It rejects older
+kernels without the observer.
+
+The same relay accepts the earlier one-second observer. To distinguish
+the two holds, run this on the Pixel before rebooting.
+
+```sh
+dmesg | grep -E 'Freezing remaining freezable tasks completed|shiba-ufs: (totals|frozen)|Restarting tasks: Starting|task freezer cycle='
+```
+
+Subtract the kernel timestamp of the freezer completion from the one
+at the start of thaw. Both UFS lines appear at the end of the wait.
+The first contains the counts sampled at entry. The second contains
+the differences. Do not time the gap between those two lines.
 
 Run these checks on the workstation with the matching Linux source.
 
@@ -509,14 +522,14 @@ python3 -IB tests/wlan-freezer-relay.py
 Before adding the UFS counters, two USB boots each completed seven
 freezes, eight radio starts and eight clean shutdowns. The first used
 a local ARM64 cross-build with the Nix patches and initrd. The second
-used the native Nix output.
-Their kernel configurations and symbol names matched. Their image
-bytes differed, so we tested both. On each boot, requesting round 2
-while round 1 was active left the connection up and the radio counters
-unchanged. A synthetic test exposed a separate race if a duplicate
-arrived after the workstation checked the round. The last two native
-cycles included a second round check on the phone under both locks.
-The regression test verifies that a stale request leaves the station up.
+used the native Nix output. Their kernel configurations and symbol
+names matched. Their image bytes differed, so we tested both. On each
+boot, requesting round 2 while round 1 was active left the connection
+up and the radio counters unchanged. A synthetic test exposed a
+separate race if a duplicate arrived after the workstation checked
+the round. The last two native cycles included a second round check
+on the phone under both locks. The regression test verifies that a
+stale request leaves the station up.
 
 | USB test | Frozen (ms) | Radio restart (s) | Full command (s) | Sent (Mbit/s) | Received (Mbit/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -541,9 +554,50 @@ file on the encrypted root with direct reads. Both reads matched on
 every check. We removed the test file before rebooting. Both normal
 storage boots restored automatic unlock and the provisioned station.
 Both slot success flags, all 36 boot ranges, misc and the saved station
-files matched the original checks. This establishes recovery after
-task freezing only. We did not measure UFS command activity inside the
-freeze or put the installed system into suspend.
+files matched the original checks. These first two tests checked reads
+after thaw. They did not measure commands during the hold.
+
+#### UFS observation results
+
+We kept the same kernel configuration, initrd, workload and network
+for two more USB boots. Each cycle began with Wi-Fi shutdown and a
+filesystem sync. We checked a known boot block and the 128 KiB file
+using direct reads and compared the kernel messages with USB-Cereal.
+
+The [first build](https://git.4ray.co/jean/nixos-shiba/src/commit/29be169af98965a9b8ec49b0e5e5422171f2f7de) held tasks for one second. The second held them for
+six seconds to cover the phone's five-second writeback interval. The
+dirty-page expiry on this phone was 30 seconds. A synced filesystem
+need not have any work due at the next writeback check.
+
+| Requested hold | Frozen (ms) | Radio restart (s) | Full command (s) | Sent (Mbit/s) | Received (Mbit/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 s | 1004–1024 | 4.36–4.47 | 21.77–22.94 | 377–436 | 416–444 |
+| 6 s | 6016–6224 | 9.42–9.63 | 27.00–27.65 | 273–432 | 410–442 |
+
+All seven holds on each boot began and ended with an idle host.
+Across 50.09 seconds of frozen time we saw zero new SCSI, management,
+task management or UIC submissions. The SCSI total increased between
+each pair of holds, by 7,224 commands over the short run and 7,749
+over the long run. The other three totals stayed constant. UART and
+the kernel log agreed on all 14 pairs of counts and the order of the
+75 transition events per boot.
+
+All direct reads matched. All 16 radio starts passed DNS, HTTPS and
+TCP in both directions. The Pixel sent 3.26 GB and received 3.44 GB.
+There were no interface errors or TX drops. The third interface on
+the long run recorded one RX drop during the traffic check. The five
+subsequent interfaces showed none. The counter alone does not identify
+the cause.
+
+We removed the scratch file and rebooted normally after each run.
+Both boots from B unlocked and joined Wi-Fi automatically. Both slot
+records, all 36 boot ranges, misc and the station files matched.
+The final B transfer measured 790 Mbit/s sent and 917 Mbit/s
+received with zero interface errors or drops.
+
+These observations cover host submissions between the two snapshots
+on a synced system. They cannot detect internal flash maintenance or
+rule out later I/O. The test did not request device suspend.
 
 ### Boot path and local performance
 

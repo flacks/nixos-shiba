@@ -154,6 +154,11 @@ class FreezerCycle(unittest.TestCase):
         self.assertEqual(s.invocation, b"b" * 32)
         self.assertTrue(s.station["ready"]())
 
+    def test_rejoin_after_writeback_interval(self):
+        self.seconds = 6
+        self.exercise()
+        self.assertTrue(self.station.station["ready"]())
+
     def refused(self):
         with self.assertRaises(self.errors):
             self.exercise()

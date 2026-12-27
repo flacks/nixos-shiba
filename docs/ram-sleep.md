@@ -892,12 +892,18 @@ Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
 
-The [installed-root freezer test](wlan-driver.md#task-freezer-with-the-encrypted-root-mounted)
-now covers Wi-Fi teardown and reconnection with a writable root across
-a task freeze. It keeps UFS and USB active. Before suspending storage,
-check for commands submitted during that interval, including controller
-maintenance outside the filesystem. Successful reads after thaw cannot
-establish that UFS was idle throughout.
+The [installed-root observer](wlan-driver.md#ufs-observation-results)
+checks for UFS submissions while tasks are frozen. A quiet interval
+on an active controller leaves the queues open to new I/O. The
+[read-only RAM test](#read-only-ufs-setup) already covers SCSI
+quiesce and resume with the controller active. The next step for
+a writable root is to check queue drain and recovery, including
+failure partway through the LUNs, before attempting a power change.
+
+Keep the controller, link, supplies and clocks active for that check.
+The generic UFS suspend path can reach the vendor reset hook even at
+power level zero. Check for pending maintenance and verify that I/O
+can restart after both successful and aborted transitions.
 
 The installed kernel still disables suspend. The RAM tests kept shared
 HSI2 clocks available. Recovery of a mounted writable root across device

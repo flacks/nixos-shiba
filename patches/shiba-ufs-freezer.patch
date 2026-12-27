@@ -20,7 +20,7 @@ index 24e2d29a00268550e8d4a8bc3b47f35df7ea5964..bda791fc67e386ffd07f713a17d902e1
  	thaw_processes();
  	return ret;
 diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
-index 15597548e324f945509e7e2fc1b5796f20455363..629d6f6c299156db85f660076efb944d88fcacc0 100644
+index 15597548e324f945509e7e2fc1b5796f20455363..285d5e89f67ff938467bcdd20a7d7fb168039d98 100644
 --- a/drivers/ufs/core/ufshcd.c
 +++ b/drivers/ufs/core/ufshcd.c
 @@ -15,6 +15,7 @@
@@ -31,7 +31,7 @@ index 15597548e324f945509e7e2fc1b5796f20455363..629d6f6c299156db85f660076efb944d
  #include <linux/bitfield.h>
  #include <linux/blk-pm.h>
  #include <linux/blkdev.h>
-@@ -292,6 +293,88 @@ static bool ufshcd_is_ufs_dev_busy(struct ufs_hba *hba)
+@@ -292,6 +293,91 @@ static bool ufshcd_is_ufs_dev_busy(struct ufs_hba *hba)
  		ufshcd_has_pending_tasks(hba);
  }
  
@@ -97,8 +97,11 @@ index 15597548e324f945509e7e2fc1b5796f20455363..629d6f6c299156db85f660076efb944d
 +		return -EBUSY;
 +	}
 +
-+	/* Hold only device references. Allow background commands to run. */
-+	msleep(1000);
++	/*
++	 * Hold only device references. Leave room for a complete five-second
++	 * writeback interval on the test phone and let commands run freely.
++	 */
++	msleep(6000);
 +	if (shiba_ufs_sample(dev, &last)) {
 +		pr_info("shiba-ufs: freezer exit not idle or unavailable\n");
 +		return -EBUSY;
@@ -120,7 +123,7 @@ index 15597548e324f945509e7e2fc1b5796f20455363..629d6f6c299156db85f660076efb944d
  static const struct ufs_dev_quirk ufs_fixups[] = {
  	/* UFS cards deviations table */
  	{ .wmanufacturerid = UFS_VENDOR_MICRON,
-@@ -2510,6 +2593,12 @@ static inline void ufshcd_send_command(struct ufs_hba *hba,
+@@ -2510,6 +2596,12 @@ static inline void ufshcd_send_command(struct ufs_hba *hba,
  			hba->vops->setup_xfer_req(hba, tag,
  						  ufshcd_is_scsi_cmd(cmd));
  		__set_bit(tag, &hba->outstanding_reqs);
@@ -133,7 +136,7 @@ index 15597548e324f945509e7e2fc1b5796f20455363..629d6f6c299156db85f660076efb944d
  		ufshcd_writel(hba, 1 << tag, REG_UTP_TRANSFER_REQ_DOOR_BELL);
  		spin_unlock_irqrestore(&hba->outstanding_lock, flags);
  	}
-@@ -2671,6 +2760,9 @@ ufshcd_dispatch_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
+@@ -2671,6 +2763,9 @@ ufshcd_dispatch_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
  	WARN_ON_ONCE(uic_cmd->argument2 & MASK_UIC_COMMAND_RESULT);
  
  	hba->active_uic_cmd = uic_cmd;
@@ -143,7 +146,7 @@ index 15597548e324f945509e7e2fc1b5796f20455363..629d6f6c299156db85f660076efb944d
  
  	/* Write Args */
  	ufshcd_writel(hba, uic_cmd->argument1, REG_UIC_COMMAND_ARG_1);
-@@ -8039,6 +8131,9 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
+@@ -8039,6 +8134,9 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
  	ufshcd_vops_setup_task_mgmt(hba, task_tag, tm_function);
  
  	__set_bit(task_tag, &hba->outstanding_tasks);

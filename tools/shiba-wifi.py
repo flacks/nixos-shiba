@@ -358,7 +358,7 @@ def baseline(client, guard, endpoint, invoke):
     return report
 
 
-# Verify one UFS report between each radio start and numbered thaw. A
+# Verify both UFS reports between each radio start and numbered thaw. A
 # missing report and a duplicate in the next window must not cancel out.
 FREEZER_LOG = r"""
 set -o pipefail
@@ -368,9 +368,14 @@ check_freezes() {
             if (starts != thaws) exit 1
             starts++
         }
+        /shiba-ufs: totals/ {
+            if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: totals scsi=[1-9][0-9]* mgmt=[0-9]+ tm=[0-9]+ uic=[0-9]+$/ ||
+                starts != totals + 1) exit 1
+            totals++
+        }
         /shiba-ufs: frozen/ {
             if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0$/ ||
-                starts != quiet + 1) exit 1
+                starts != totals || starts != quiet + 1) exit 1
             quiet++
         }
         /task freezer cycle=/ {
@@ -378,7 +383,7 @@ check_freezes() {
             if (quiet != thaws || $0 !~ ("task freezer cycle=" thaws " thawed host idle$")) exit 1
         }
         END {
-            if (starts != cycles + 1 || quiet+0 != cycles || thaws+0 != cycles) exit 1
+            if (starts != cycles + 1 || totals+0 != cycles || quiet+0 != cycles || thaws+0 != cycles) exit 1
         }'
 }
 """

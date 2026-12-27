@@ -20,13 +20,17 @@ profile = wifi["station"]("test-only", "synthetic-profile", False)
 online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 START = b"shiba wlan: activation complete\n"
 QUIET = b"[  104.706437] shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0\n"
+TOTALS = b"[  104.706400] shiba-ufs: totals scsi=4097 mgmt=20 tm=0 uic=82\n"
+REPORT = TOTALS + QUIET
 THAW = b"task freezer cycle=1 thawed host idle\n"
 BAD_EVENTS = (
-    b"", QUIET + QUIET, QUIET.replace(b"tm=0", b"tm=0x0"),
-    QUIET.replace(b"mgmt=0 ", b""), QUIET.rstrip() + b" unexpected\n",
-    *(QUIET.replace(field + b"=0", field + b"=1") for field in (b"scsi", b"mgmt", b"tm", b"uic")),
-    QUIET + QUIET.replace(b"scsi=0", b"scsi=2"),
-    QUIET.replace(b"tm=0", b"tm=1").rstrip() + b" " + QUIET,
+    b"", TOTALS, QUIET, QUIET + TOTALS, TOTALS + REPORT, REPORT + TOTALS, REPORT + QUIET,
+    TOTALS.replace(b"4097", b"0") + QUIET, TOTALS.replace(b"82", b"x") + QUIET,
+    TOTALS + QUIET.replace(b"tm=0", b"tm=0x0"),
+    TOTALS + QUIET.replace(b"mgmt=0 ", b""), TOTALS + QUIET.rstrip() + b" unexpected\n",
+    *(TOTALS + QUIET.replace(field + b"=0", field + b"=1") for field in (b"scsi", b"mgmt", b"tm", b"uic")),
+    REPORT + QUIET.replace(b"scsi=0", b"scsi=2"),
+    TOTALS + QUIET.replace(b"tm=0", b"tm=1").rstrip() + b" " + QUIET,
 )
 offline = online.replace(b'"ipv4":true', b'"ipv4":false')
 interpreter = "/nix/store/" + "c" * 32 + "-python3-minimal-3.14.8/bin/python3"
@@ -79,7 +83,7 @@ class FreezerRelay(unittest.TestCase):
         base.write("sys/class/watchdog/watchdog0/timeleft", b"35\n")
         base.write("run/shiba-station/online")
         base.write("log", START)
-        base.write("event", QUIET)
+        base.write("event", REPORT)
         base.write("status", online)
         base.write("final", online)
         self.get = Mock(return_value=profile)
@@ -157,7 +161,7 @@ class FreezerRelay(unittest.TestCase):
             self.base.write("sys/kernel/notes", raw)
             self.refused()
         self.base.write("sys/kernel/notes", notes)
-        self.base.write("Image", notes * 2)
+        self.base.write("Image", (self.root / "Image").read_bytes() + notes)
         self.refused()
 
     def test_boot_and_package_guards(self):
@@ -181,7 +185,7 @@ class FreezerRelay(unittest.TestCase):
         self.args.round = 7
         log = START
         for n in range(1, 7):
-            log += QUIET + f"task freezer cycle={n} thawed host idle\n".encode() + START
+            log += REPORT + f"task freezer cycle={n} thawed host idle\n".encode() + START
         self.base.write("log", log)
         self.assertTrue(self.cycle()["associated"])
         self.assertIn("number=8\n", (self.root / "start").read_text())
@@ -209,7 +213,7 @@ class FreezerRelay(unittest.TestCase):
         self.args.round = 3
         # Two quiet lines and two thaws, but no proof for the first hold.
         second = b"task freezer cycle=2 thawed host idle\n"
-        self.base.write("log", START + THAW + START + QUIET + QUIET + second + START)
+        self.base.write("log", START + THAW + START + REPORT + REPORT + second + START)
         self.refused()
 
     def test_missing_power_state(self):

@@ -859,7 +859,12 @@ static int freeze_kernel_threads(void)
 static void msleep(unsigned int ms)
 {
 	check_freezing();
-	assert(ms == 1000 && pm_freezing && pm_nosig_freezing);
+	assert(pm_freezing && pm_nosig_freezing);
+#ifdef TEST_UFS_FREEZE
+	assert(ms == 6000);
+#else
+	assert(ms == 1000);
+#endif
 	sleeps++;
 }
 
@@ -867,7 +872,7 @@ static void msleep(unsigned int ms)
 static int shiba_ufs_check_freeze(void)
 {
 	/* Both freezer stages succeeded, but storage was busy during the hold. */
-	msleep(1000);
+	msleep(6000);
 	return freeze_failure == UFS_BUSY ? -EBUSY : 0;
 }
 #endif

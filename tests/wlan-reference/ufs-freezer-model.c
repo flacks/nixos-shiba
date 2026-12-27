@@ -158,7 +158,7 @@ static void inject(enum fault f)
 
 static void msleep(unsigned int ms)
 {
-	assert(ms == 1000 && !holds && samples == 1 && snapshots == 1);
+	assert(ms == 6000 && !holds && samples == 1 && snapshots == 1);
 	assert(!depth && device.refs == 1 && node.refs == 1);
 	holds++;
 	/* These submissions complete before the second snapshot. */
