@@ -13,6 +13,8 @@ case ${1-} in
     --ufs) version=4 ;;
     --hibern8) version=5 ;;
     --device-sleep) version=6 ;;
+    --wlan-stop) version=7 ;;
+    --wlan-restart) version=8 ;;
 esac
 if (( version >= 2 )); then
     profile=core
@@ -32,8 +34,14 @@ fi
 if (( version >= 6 )); then
     defines+=(-DSHIBA_UFS_DEVICE_SLEEP=1)
 fi
+if (( version >= 7 )); then
+    defines+=(-DSHIBA_WLAN_TEST=1)
+fi
+if (( version >= 8 )); then
+    defines+=(-DSHIBA_WLAN_RESTART=1)
+fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -50,6 +58,14 @@ mkdir -m700 -- "$2"
 cd "$2"
 mkdir -p out/usr
 cat "$src/config" "$src/watchdog-$profile.config" >seed
+if (( version >= 7 )); then
+    cat "$src/wlan.config" >>seed
+    if (( version >= 8 )); then
+        echo 'CONFIG_SHIBA_RAM_WLAN_RESTART=y' >>seed
+    fi
+else
+    cat "$src/no-pci.config" >>seed
+fi
 if (( version >= 3 )); then
     python3 -IB "$root/tests/pinctrl-zuma.py" "$linux" --self-test
     python3 -IB "$root/tools/shiba-ram-pins.py" >pin-map.inc
@@ -89,7 +105,7 @@ cmp baseline out/.config
 "${kernel[@]}" CFLAGS_shiba-ram-s2idle.o=-Werror CFLAGS_shiba-boot-wdt-handoff.o=-Werror \
     CFLAGS_shiba-watchdog-core.o=-Werror CFLAGS_s3c2410_wdt.o=-Werror \
     CFLAGS_pinctrl-samsung.o=-Werror CFLAGS_shiba-ufs-handoff.o=-Werror \
-    CFLAGS_ufshcd.o=-Werror CFLAGS_ufs-sysfs.o=-Werror Image
+    CFLAGS_ufshcd.o=-Werror CFLAGS_ufs-sysfs.o=-Werror CFLAGS_shiba-wlan-pcie-snapshot.o=-Werror Image
 cmp baseline out/.config
 python3 -IB "$root/tools/shiba-ram-sleep.py" --build out --init init \
     "${options[@]}" --audit "$audit" --output "$output" >pack.json

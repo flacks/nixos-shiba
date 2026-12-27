@@ -121,7 +121,7 @@ dropped stores and refusal of bus-master enable requests.
 
 ## Suspend guard
 
-The same command builds the MSI model twice. The transport preflight
+The same command builds the MSI model for each supported profile. The transport preflight
 expects no interrupts. The client permits normal MSI traffic before
 teardown. Both variants reject pending interrupts and failures to
 restore the receiver.
@@ -134,3 +134,9 @@ but an interrupt vector remains allocated. Each check acquires and
 releases the lock and leaves the register write count unchanged.
 For the limits of the handset test, see [cold start and station
 pause](wlan-driver.md#cold-start-and-station-pause).
+
+The [RAM sleep profiles](ram-sleep.md#wi-fi-pcie-host) require the
+host to be stopped for each device suspend. Their test also checks that
+a clean stop releases the UFS reference and the PCI aperture. Only
+`--wlan-restart` permits a second training attempt after the three timer
+wakes. The driver consumes that attempt even if training fails.

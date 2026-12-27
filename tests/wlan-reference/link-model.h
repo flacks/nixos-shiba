@@ -182,8 +182,8 @@ static int link_power_check(struct regmap *map, struct gpio_desc *r, struct gpio
 #define shiba_power_idle(port) (assert(!mapped && !claims && !ufs_locked && ufs_pm), 0)
 #define shiba_power_check link_power_check
 #define shiba_clkreq_input(d,lev) (assert((d) == &clkreq && (lev) == 1), 0)
-#define shiba_radio_start(map,r,e,s) (assert(!ufs_locked && ufs_pm), *(s) = true, low = waited = 1, 0)
-#define shiba_clkreq_start(map,r,e,c,m) (assert(!ufs_locked && ufs_pm), *(m) = true, link_mux = true, 0)
+#define shiba_radio_start(map,r,e,s,...) (assert(!ufs_locked && ufs_pm), *(s) = true, low = waited = 1, 0)
+#define shiba_clkreq_start(map,r,e,c,m,...) (assert(!ufs_locked && ufs_pm), *(m) = true, link_mux = true, 0)
 #define shiba_clkreq_stop(c,r) (assert(link_mux && !ufs_locked), link_mux = false, (r))
 #define shiba_radio_stop(port,map,r,e,c,s,rt,f,ret) \
     (assert(!mapped && !link_mux && !ufs_locked), low = 0, (ret))

@@ -1,13 +1,15 @@
 # Shiba suspend-to-idle in RAM
 
-Six Linux 7.3-rc7 builds each completed three timer wakes on the
+Eight Linux 7.3-rc7 builds each completed three timer wakes on the
 Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
 after sleep. The fourth paused and resumed read-only storage with
 the UFS link active. The fifth put the link in Hibern8 while the
 device remained active. The sixth also requested device sleep, woke
 the device and checked its active power mode before each read.
-These tests establish a baseline for the
+The seventh stopped the Wi-Fi PCIe host before sleep. The eighth
+also restarted it on the same boot after three timer wakes and a
+successful storage read. These tests establish a baseline for the
 [Wi-Fi client](wlan-driver.md#cold-start-and-station-pause).
 The installed system still runs with suspend disabled.
 
@@ -16,7 +18,8 @@ The installed system still runs with suspend disabled.
 The [first test](https://git.4ray.co/jean/linux-shiba/src/commit/05a52b68d72e1270bf45b4768153b93f11eb02c2/drivers/soc/samsung/shiba-ram-s2idle.c)
 uses a running architectural timer and the bounded CL0 watchdog
 handoff. The [common configuration](../pkgs/kernel-ram-sleep/config)
-excludes PCI, networking, USB, CPUIdle and modules. The first three
+excludes networking, USB, CPUIdle and modules. The first six profiles
+[exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts one [static executable](../pkgs/kernel-ram-sleep/init.c).
@@ -201,6 +204,65 @@ exercises the link-only and device sleep paths. The model also tests
 bad command replies, timeouts and the cleanup of a failed host suspend.
 Run `python3 -IB tests/ram-ufs.py` for the corresponding PID 1 checks.
 
+## Wi-Fi PCIe host
+
+The [PCI profile](../pkgs/kernel-ram-sleep/wlan.config) adds the channel 1
+host with a masked MSI receiver. It uses the same storage and watchdog
+checks as the sixth build. The RAM pin policy now also permits GPH3-0
+(PERST), GPH3-1 (CLKREQ) and GPH3-4 (WL_REG_ON) on the HSI2 controller.
+It checks the bank, pin count, pin functions and allowed levels.
+PCIe ASPM stays off. The kernel has no network stack, Wi-Fi firmware,
+endpoint driver or endpoint DMA. The shared clocks remain available.
+
+With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
+before binding only `13120000.pcie`. It verifies the BCM4398 chip ID and
+both PCI functions, checks that neither has a driver and requires both
+command registers to have memory decoding alone enabled. It then stops
+the host and checks that the bus and MSI domain are gone. The PMU must
+read `0x4c0`, with bit 10 retained and isolation restored.
+
+The host's `.prepare` callback checks the bus, interrupt resources,
+configuration state, memory window and UFS reference before storage can
+sleep. It rejects live resources, incomplete teardown and a different
+suspend owner. The freezer control skips device callbacks. The remaining
+five stages each require one successful preparation.
+
+With `--wlan-restart`, PID 1 waits until the seventh storage read succeeds
+before requesting one restart. The driver also checks for three timer
+wakes, five preparations and a single clean stop. It discards the old PCI
+scan state, takes a new active reference to UFS and preserves bit 10.
+The ordinary start request remains single-use.
+
+The first restart attempt stopped at `0x4c1` after removing isolation.
+A second, clock-only attempt saw the same value even after the external
+PLL locked. Both attempts returned to B without PCIe controller reads
+during the failed calibration. The [stock trace](wlan-pcie.md#stock-pmu-results)
+and the [Zuma channel 1 power-up code](https://android.googlesource.com/kernel/google-modules/soc/gs/+/057ab18a9cc0e318538b419eafc565a7fbe1d320/drivers/pci/controller/dwc/pcie-exynos-zuma-rc-cal.c#162)
+place a separate power-up step between PLL startup and the PHY input
+write.
+
+With PERST held low, the clock source still on TCXO and two matching
+checks of the locked PLL and PMU, the host can reverse the nine PHY
+power-down writes. PHY reads and controller configuration require two
+`0x401` samples. The PLL request and level clock have a separate rollback
+path that needs no PHY reads. A dropped clock cleanup write still fails
+the trial if a retry recovers the original state.
+
+The first successful power-up stopped before controller reset because
+the internal PLL status at PHY `0x0a80` was already `3`. The retained
+path now requires exactly `3` before and after reset. It also checks for
+the previous calibration value of `3` at `0x0204`. The cold start still
+requires zero at both locations before calibration.
+
+Run the host models with the matching kernel source.
+
+```sh
+python3 -IB tests/ram-wlan-pins.py "$linux"
+python3 -IB tests/ram-wlan.py
+python3 -IB tests/wlan-transport.py "$linux"
+python3 -IB tests/ram-wlan-restart.py "$linux"
+```
+
 ## Reproduce the build
 
 Use the kernel revision and builder option for the desired test.
@@ -213,6 +275,8 @@ Use the kernel revision and builder option for the desired test.
 | Read-only UFS | `b6309b8e66a6b2d41c52a6bae335a520fa155972` | `--ufs` |
 | Manual UFS Hibern8 | `9cd415ad275f3c77d0ebf1a339f259defebf5e1e` | `--hibern8` |
 | UFS device sleep | `8474ae9aec6c85f05d4d9089750f61e4219e408f` | `--device-sleep` |
+| PCIe stop | `a686f2ec9400f171599d935bed7c9a39de27378b` | `--wlan-stop` |
+| PCIe restart | `a686f2ec9400f171599d935bed7c9a39de27378b` | `--wlan-restart` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -227,12 +291,12 @@ repositories.
 export CROSS_COMPILE=aarch64-unknown-linux-gnu-
 export STATIC_LIBDIR=/absolute/path/to/arm64-static-libc/lib
 work=$(mktemp -d)
-bash tools/shiba-ram-sleep-build.sh --device-sleep "$linux" "$work/build" "$audit" "$work/boot.img"
+bash tools/shiba-ram-sleep-build.sh --wlan-restart "$linux" "$work/build" "$audit" "$work/boot.img"
 ```
 
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each of the last five profiles.
+access. Two clean builds matched for each of the last seven profiles.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -242,6 +306,8 @@ access. Two clean builds matched for each of the last five profiles.
 | Read-only UFS | 2,805,760 | `647bd5fbc535179d78600c5b3e5048cbf56adbb1e72efe2dec629cf0d630bcd7` |
 | Manual UFS Hibern8 | 2,805,760 | `20e55648483dbcce8a8ae841845d9ca340bb108c5f4b70922bd674a2be69c7c1` |
 | UFS device sleep | 2,805,760 | `4ca15301120dd95579cbeea6c13fb06b2d96c82159276fcdcf0a8ab0a4c29134` |
+| PCIe stop | 3,018,752 | `08cd59795d3a51124409014870b00a27d648ff33a90e16de4c0bc2f3f452f18e` |
+| PCIe restart | 3,018,752 | `8e5c82a7700fc2ea75414e7c6e1ac7e9b103d6951d0e76ebe95d29c820606953` |
 
 ## Handset results
 
@@ -409,16 +475,43 @@ Wi-Fi association. The Pixel sent 771 and 758 Mbit/s and received
 passed with zero wireless interface errors or drops. All 36 boot
 ranges, misc and both slot records matched after each restart.
 
+### PCIe results
+
+Each run completed five storage sleep cycles, five host preparation
+checks and seven matching direct reads. The restart image identified
+the BCM4398 twice on each boot. The second enumeration followed the
+last storage read. Both times the PMU read `0x4c1` before the wake
+sequence and `0x401` afterward. The internal PLL status stayed at `3`
+through input opening, source selection and controller reset.
+Every stop removed both PCI functions and restored the masked MSI
+receiver. No endpoint vectors were mapped.
+
+The first two timing columns describe the RAM tests. The last two
+columns show traffic on the installed Wi-Fi system after the reboot
+into B. They measure local network throughput after recovery.
+
+| Run | Timer wake (ms) | Complete state write (ms) | Sent (Mbit/s) | Received (Mbit/s) |
+| --- | --- | --- | ---: | ---: |
+| Stop | 2031, 2027, 2027 | 2339, 2334, 2334 | 735 | 920 |
+| Restart 1 | 2019, 2003, 2015 | 2339, 2334, 2334 | 631 | 914 |
+| Restart 2 | 2023, 2003, 2015 | 2339, 2302, 2334 | 738 | 907 |
+
+All three returns used automatic disk unlock and rejoined Wi-Fi. Both
+slot records, misc and all 36 boot ranges matched before and after.
+The serial checker rejected 73 modified traces for the stop control
+and 82 for each restart. The reset model tested 512 combinations of
+cold and retained PLL states. The packer accepted all eight profiles
+and rejected 112 incorrect kernel, init or profile combinations.
+
 ### Remaining work
 
-The installed kernel still disables suspend. The storage tests keep
-the shared HSI2 clocks available. The next integration test should
-verify that the Wi-Fi PCIe host has released its UFS reference and
-MSI resources before storage goes to sleep. Bring the host back only
-after storage has returned to active mode and a direct read has passed.
-Keep the [active-host suspend guard](wlan-host.md#suspend-guard)
-in place during those tests.
+Exercise the masked endpoint interrupt and host DMA setup and teardown
+on both sides of sleep while keeping bus mastering disabled. Then check
+driver attachment and removal before adding firmware and a live station.
+Keep the [active-host suspend guard](wlan-host.md#suspend-guard) until
+the client has a verified way to stop traffic and release its resources.
 
-Recovery of a mounted writable root, USB and Wi-Fi resume, pad
-retention, external interrupt delivery, physical wake, CPU residency,
-battery draw and firmware sleep remain open.
+The installed kernel still disables suspend. The RAM tests kept shared
+HSI2 clocks available. Recovery of a mounted writable root, USB and Wi-Fi
+resume, physical wake, CPU residency, battery draw and firmware sleep
+remain open.

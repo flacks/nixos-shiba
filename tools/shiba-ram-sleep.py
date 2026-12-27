@@ -37,21 +37,24 @@ def verify_init(data):
         raise ValueError("Expected a standalone init")
 
 
-def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep):
-    stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep)
+def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep, wlan_stop, wlan_restart):
+    stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep, wlan_stop, wlan_restart)
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
-           device_sleep=False):
+           device_sleep=False, wlan_stop=False, wlan_restart=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    wlan_stop = wlan_stop or wlan_restart
+    device_sleep = device_sleep or wlan_stop
     hibern8 = hibern8 or device_sleep
     ufs = ufs or hibern8
     pinctrl = pinctrl or ufs
     core_watchdog = core_watchdog or pinctrl
     profile = "core" if core_watchdog else "boot"
     fragments = ["config", f"watchdog-{profile}.config"]
+    fragments.append("wlan.config" if wlan_stop else "no-pci.config")
     if pinctrl:
         fragments.append("pinctrl.config")
     fragments.append("ufs.config" if ufs else "no-block.config")
@@ -101,6 +104,22 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                     "SHIBA_RAM_S2IDLE_SUPPORTED", "SHIBA_RAM_UFS_TEST",
                     "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_WDT_CORE_HANDOFF",
                     "SHIBA_WDT_DIAGNOSTICS", "SHIBA_UFS_HANDOFF"}
+        if wlan_stop:
+            expected.update({"SHIBA_RAM_WLAN_PROFILE", "SHIBA_RAM_WLAN_TEST",
+                             "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
+                             "SHIBA_WLAN_RETAIN_TEST", "SHIBA_WLAN_RELEASE_TEST",
+                             "SHIBA_WLAN_HOST", "SHIBA_WLAN_MSI"})
+            if enabled & {"PCI_LOCKLESS_CONFIG", "WLAN", "WIRELESS", "PCI_HOST_GENERIC"}:
+                raise ValueError("Unexpected RAM PCI configuration")
+            for name in ("shiba_host_prepare", "ram_idle_show", "chip_id_show", "link_store"):
+                offset(name)
+            if b"shiba-ram-wlan: prepare=" not in raw:
+                raise ValueError("Missing WLAN host suspend check")
+        if wlan_restart:
+            expected.add("SHIBA_RAM_WLAN_RESTART")
+            offset("shiba_ram_wakes_ready")
+            if b"restart PMU sample=" not in raw or b"restart PMA wake requested" not in raw:
+                raise ValueError("Missing WLAN restart check")
         if device_sleep:
             expected.add("SHIBA_RAM_UFS_DEVICE_SLEEP")
             if b"shiba-ram-ufs: device %s cycle=" not in raw:
@@ -134,7 +153,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         if (b"Shiba first-probe read-only policy" not in raw or
                 b"shiba-ram-ufs: gph5-" not in raw or b"shiba-ram-ufs: gpp0-1" not in raw):
             raise ValueError("Missing UFS read-only policy or retention check")
-    version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep)
+    version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep, wlan_stop, wlan_restart)
     release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
@@ -171,17 +190,23 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         raise ValueError("Init does not match the Hibern8 profile")
     if (b"/attributes/current_power_mode\0" in data) != device_sleep:
         raise ValueError("Init does not match the UFS device sleep profile")
+    if (b"shiba-ram-init: wlan cycle=" in data) != wlan_stop:
+        raise ValueError("Init does not match the WLAN profile")
+    if (b"restart\0" in data) != wlan_restart:
+        raise ValueError("Init does not match the WLAN restart profile")
     return raw
 
 
 def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
-         hibern8=False, device_sleep=False):
+         hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
-    raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep)
+    raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep, wlan_stop, wlan_restart)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
-    version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep)
+    version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep, wlan_stop, wlan_restart)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
+    if wlan_stop or wlan_restart:
+        cmdline += " pcie_aspm=off"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline + " reboot=warm"}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -204,6 +229,8 @@ if __name__ == "__main__":
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
     profile.add_argument("--device-sleep", action="store_true")
+    profile.add_argument("--wlan-stop", action="store_true")
+    profile.add_argument("--wlan-restart", action="store_true")
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

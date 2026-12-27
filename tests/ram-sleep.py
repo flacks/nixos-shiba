@@ -57,13 +57,15 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([123456]) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([12345678]) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
     core = int(version[1]) >= 2
     pins = int(version[1]) >= 3
     ufs = int(version[1]) >= 4
     hibern8 = int(version[1]) >= 5
-    device_sleep = version[1] == "6"
+    device_sleep = int(version[1]) >= 6
+    wlan = int(version[1]) >= 7
+    restart = version[1] == "8"
     host_mode = "sleep" if device_sleep else "active"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
@@ -92,8 +94,15 @@ def report(capture):
         for n, line in enumerate(feeds, 1):
             require(line.startswith(f"shiba-wdt-handoff: feed={n} "), "Watchdog sequence changed")
 
+    if wlan:
+        fault = re.compile(r"(?i)(?:13120000\.pcie|PCI|MSI|BCM4398|WLAN).*"
+                           r"(?:failed|timeout|timed out|error|refused)")
+        require(not any(fault.search(line) for line in window), "Unexpected PCIe event")
+        window = [line.removeprefix("shiba-wlan-pcie: ") for line in window]
     records = [line.removeprefix(DRIVER) for line in window if line.startswith(
         ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:"))
+        or (wlan and ("MSI receiver " in line or "BCM4398 online" in line
+                      or "13120000.pcie: restart " in line))
         or "SHIBA_WDT_" in line or "shiba-cl0:" in line or "shiba-ram-pins:" in line]
     if ufs:
         first_read = records.index("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
@@ -122,6 +131,15 @@ def report(capture):
     def expect(line):
         require(next(events, None) == line, "Missing or out-of-order suspend event")
 
+    host = "shiba-wlan-host 13120000.pcie: "
+
+    def host_cycle(n):
+        for event in ("MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0",
+                      "BCM4398 online, PCI memory enabled, bus mastering disabled",
+                      "MSI receiver stopped hwirq=471 mapped=0 restored=1"):
+            expect(host + event)
+        expect(f"shiba-ram-init: wlan cycle={n} chip=60034398 idle=1")
+
     expect("shiba-ram-init: start")
     if core:
         reload(False)
@@ -133,6 +151,8 @@ def report(capture):
         expect("shiba-ram-init: power step=0 mode=0x11")
     if ufs:
         expect("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
+    if wlan:
+        host_cycle(1)
     elapsed, timers, drops = [], [], []
     for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
         expect(f"shiba-ram-init: step={step} test={mode}")
@@ -142,6 +162,8 @@ def report(capture):
             require(samples[0][2] >= 58, "Watchdog was not refreshed")
         expect("PM: suspend entry (s2idle)")
         if ufs and step > 1:
+            if wlan:
+                expect(f"shiba-ram-wlan: prepare={step-1} off")
             expect("shiba-ram-ufs: device suspend active and idle")
             if device_sleep:
                 expect(f"shiba-ram-ufs: device sleep cycle={step-1} ssu=0x20")
@@ -192,6 +214,14 @@ def report(capture):
             expect(f"shiba-ram-init: power step={step} mode=0x11")
         if ufs:
             expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
+    if restart:
+        expect(host + "restart isolated bypass=4c1")
+        expect(host + "restart level pmu=4c1")
+        expect(host + "restart PMA wake requested")
+        for index in (0, 1):
+            expect(host + f"restart PMU sample={index} value=401")
+        expect(host + "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1")
+        host_cycle(2)
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
@@ -206,6 +236,8 @@ def report(capture):
         watchdog.update(hibern8_cycles=5)
     if device_sleep:
         watchdog.update(device_sleep_cycles=5, active_mode_reads=7)
+    if wlan:
+        watchdog.update(wlan_host_cycles=2 if restart else 1, wlan_pm_checks=5)
     return {**watchdog, "controls_ms": elapsed[:3],
             "timer_ms": timers, "round_trip_ms": elapsed[3:]}
 

@@ -37,7 +37,6 @@ CONFIG_SHIBA_RAM_S2IDLE_TEST=y
 # CONFIG_LOCALVERSION_AUTO is not set
 # CONFIG_MODULES is not set
 # CONFIG_NET is not set
-# CONFIG_PCI is not set
 # CONFIG_USB_SUPPORT is not set
 # CONFIG_CPU_IDLE is not set
 # CONFIG_BOOT_CONFIG is not set

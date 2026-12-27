@@ -5,6 +5,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import resource
 import shlex
 import shutil
@@ -16,7 +17,7 @@ MODELS = Path(__file__).resolve().with_name("wlan-reference")
 DRIVERS = Path("drivers/soc/samsung")
 
 
-def prepare(kernel, work):
+def prepare(kernel, work, ram, restart):
     # Keep the actual driver headers unchanged. Only their external includes
     # are empty since the models supply the relevant Linux and DWC interfaces.
     driver = work / DRIVERS
@@ -38,10 +39,27 @@ def prepare(kernel, work):
     host = (kernel / DRIVERS / "shiba-wlan-host.h").read_text()
     start = host.index("static bool shiba_host_active(")
     end = host.index("static ssize_t link_store(", start)
-    # Exercise the client PM callback through the driver's actual ops table.
-    pm = host.index("#ifdef CONFIG_SHIBA_WLAN_CLIENT\nstatic int shiba_host_prepare(", end)
+    # Exercise the PM callback through the actual ops and registration guards.
+    pm = host.rindex("\n#if", end, host.index("static int shiba_host_prepare(", end)) + 1
     driver = host.index("static struct platform_driver shiba_host_driver", pm)
-    (work / "host-lifetime.h").write_text(host[start:end] + host[pm:driver])
+    bind = host.rindex("\n#if", driver, host.index(".pm = &shiba_host_pm,", driver)) + 1
+    finish = host.index("#endif", bind) + len("#endif")
+    attrs = ""
+    if ram:
+        for name in ("link_store", "ram_idle_show"):
+            attr = re.search(r"^static ssize_t " + name + r"\(.*?\n\}", host, re.S | re.M)
+            assert attr, name
+            attrs += attr[0] + "\n"
+    if restart:
+        idle = (kernel / DRIVERS / "shiba-ram-s2idle.c").read_text()
+        count = re.search(r"^#define MAX_ATTEMPTS\s+\d+", idle, re.M)
+        ready = re.search(r"^bool shiba_ram_wakes_ready\(void\).*?\n\}", idle, re.S | re.M)
+        assert count and ready
+        (work / "wakes.h").write_text(count[0] + "\n" + ready[0] + "\n")
+    (work / "host-lifetime.h").write_text(
+        host[start:end] + host[pm:driver] +
+        "static const struct { const struct dev_pm_ops *pm; } registration = {\n" +
+        host[bind:finish] + "\n};\n#ifdef CONFIG_SHIBA_RAM_WLAN_TEST\n" + attrs + "#endif\n")
 
 
 def main():
@@ -52,12 +70,20 @@ def main():
     cc = shlex.split(os.environ.get("HOSTCC", "cc"))
     flags = ["-std=gnu11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
              "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
+    configs = (args.kernel / DRIVERS / "Kconfig").read_text().splitlines()
+    ram = "config SHIBA_RAM_WLAN_TEST" in configs
+    restart = "config SHIBA_RAM_WLAN_RESTART" in configs
+    variants = [[], ["-DCONFIG_SHIBA_WLAN_CLIENT=1"]]
+    if ram:
+        stop = ["-DCONFIG_SHIBA_RAM_WLAN_TEST=1"]
+        variants.append(stop)
+        if restart:
+            variants.append(stop + ["-DCONFIG_SHIBA_RAM_WLAN_RESTART=1"])
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        prepare(args.kernel, work)
+        prepare(args.kernel, work, ram, restart)
         for kind, extra in (
-            ("msi", []),
-            ("msi", ["-DCONFIG_SHIBA_WLAN_CLIENT=1"]),
+            *(("msi", defines) for defines in variants),
             ("dma", []),
             # The kernel compares signed IRQ results with unsigned mappings.
             ("msi-preflight", ["-Wno-sign-compare"]),

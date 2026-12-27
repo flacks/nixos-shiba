@@ -52,6 +52,10 @@ static bool write_attr(const char *path, const char *value)
 	return false;
 }
 
+#ifdef SHIBA_WLAN_TEST
+#include "wlan.h"
+#endif
+
 static long now_ms(void)
 {
 	struct timespec ts;
@@ -131,6 +135,10 @@ static bool run(void)
 	if (!check_ufs(0))
 		return false;
 #endif
+#ifdef SHIBA_WLAN_TEST
+	if (!check_wlan(1))
+		return false;
+#endif
 	for (unsigned int i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
 		long start, elapsed;
 		bool idle = !strcmp(stages[i].mode, "none");
@@ -176,6 +184,10 @@ static bool run(void)
 		    !read_attr("/sys/devices/system/cpu/online", "0-8\n"))
 			return false;
 	}
+#ifdef SHIBA_WLAN_RESTART
+	if (!check_wlan(2))
+		return false;
+#endif
 	return true;
 }
 
