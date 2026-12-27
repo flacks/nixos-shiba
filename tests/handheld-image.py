@@ -10,12 +10,13 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
 pci_test = mode == "--wlan-pci-test"
-host = mode == "--wlan-host"
+transport = mode == "--wlan-transport"
+host = mode == "--wlan-host" or transport
 release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
@@ -246,9 +247,19 @@ with tempfile.TemporaryDirectory() as tmp:
                     wrong.append(f"{base} t {name}")
                 (altered / "System.map").write_text("\n".join(wrong) + "\n")
                 pack(dest, "Unexpected WLAN host driver", kernel=altered)
+            for name in ("shiba_dma_driver", "shiba_dma_probe", "shiba_wlan_msi_irq",
+                         "dw_handle_msi_irq", "dw_pcie_free_msi"):
+                wrong = [s for s in symbols if not s.endswith(" " + name)]
+                if not transport:
+                    wrong.append(f"{base} t {name}")
+                (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                pack(dest, "Unexpected WLAN transport", kernel=altered)
             if host:
-                for option in ("PCIE_DW_HOST", "SHIBA_BCM4398"):
-                    (altered / "config").write_text(config + f"\nCONFIG_{option}=y\n")
+                for option in ("PCIE_DW_HOST", "SHIBA_WLAN_MSI", "SHIBA_WLAN_DMA_PREFLIGHT",
+                               "SHIBA_BCM4398"):
+                    line = f"CONFIG_{option}=y\n"
+                    altered_config = config.replace(line, "") if line in config else config + "\n" + line
+                    (altered / "config").write_text(altered_config)
                     pack(dest, "Unexpected v4 settings", kernel=altered)
                 shutil.copyfile(kernel / "config", altered / "config")
                 for name, error in (("shiba_wlan_snapshot", "Unexpected WLAN PCIe snapshot"),
@@ -260,6 +271,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     pack(dest, error, kernel=altered)
             shutil.copyfile(kernel / "System.map", altered / "System.map")
             markers = [(b"shiba-wlan-host\0", "Unexpected WLAN host name")]
+            markers.append((b"shiba-wlan-dma\0", "Unexpected WLAN DMA name"))
             if host:
                 markers.extend((name, "Unexpected WLAN PCIe snapshot") for name in (
                     b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0", b"shiba-wlan-perst\0",
@@ -267,7 +279,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 markers.extend((name, "Unexpected DHD driver") for name in (b"pcieh\0", b"bcmdhd\0"))
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
-                if host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0"):
+                if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
+                        (transport and marker == b"shiba-wlan-dma\0")):
                     image = image.replace(marker, b"X" * len(marker))
                 else:
                     image += marker

@@ -4,7 +4,7 @@
 { kernel, initialRamdisk, maintenance ? false, keymint ? false, keymintTest ? false
 , reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false, storageFirst ? false
 , storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false, storageMissing ? false, storageFallback ? false, storageReady ? false, storageGenerate ? false, storageFollow ? false, developmentRoot ? false
-, gauge ? false, sideKeys ? false, wlanPhyTest ? false, wlanRetainTest ? false, wlanReleaseTest ? false, wlanHost ? false }:
+, gauge ? false, sideKeys ? false, wlanPhyTest ? false, wlanRetainTest ? false, wlanReleaseTest ? false, wlanHost ? false, wlanTransport ? false }:
 let
   autoGauge = developmentRoot && !gauge && !sideKeys && !wlanPhyTest;
   generate = storageGenerate || storageFollow;
@@ -29,6 +29,7 @@ assert !wlanPhyTest || developmentRoot;
 assert !wlanRetainTest || wlanPhyTest;
 assert !wlanReleaseTest || wlanRetainTest;
 assert !wlanHost || wlanReleaseTest;
+assert !wlanTransport || wlanHost;
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 kernel.overrideAttrs (old: {
   pname = if maintenance then "shiba-slot-maintenance"
@@ -42,6 +43,7 @@ kernel.overrideAttrs (old: {
     else if storageOpen then "shiba-storage-open"
     else if storageMissing then "shiba-storage-missing"
     else if storageFallback then "shiba-storage-fallback"
+    else if wlanTransport then "shiba-wlan-transport"
     else if wlanHost then "shiba-wlan-host"
     else if wlanReleaseTest then "shiba-wlan-release-test"
     else if wlanRetainTest then "shiba-wlan-retain-test"
@@ -209,6 +211,7 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-live-config.patch
     ] else [ ])
     ++ (if wlanHost then [ ../patches/shiba-wlan-host.patch ] else [ ])
+    ++ (if wlanTransport then [ ../patches/shiba-wlan-transport.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -261,9 +264,10 @@ kernel.overrideAttrs (old: {
     ${if wlanPhyTest then "bash scripts/config --enable SHIBA_WLAN_PHY_TEST" + (if wlanRetainTest then " --enable SHIBA_WLAN_RETAIN_TEST" else "") else ""}
     ${if wlanReleaseTest then "bash scripts/config --enable SHIBA_WLAN_RELEASE_TEST" else ""}
     ${if wlanHost then "bash scripts/config --enable SHIBA_WLAN_HOST" else ""}
+    ${if wlanTransport then "bash scripts/config --enable SHIBA_WLAN_MSI --enable SHIBA_WLAN_DMA_PREFLIGHT" else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if wlanHost then "--wlan-host" else if wlanReleaseTest then "--wlan-release-test" else if wlanRetainTest then "--wlan-retain-test" else if wlanPhyTest then "--wlan-phy-test" else if gauge then "--gauge" else if sideKeys then "--side-keys" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if wlanTransport then "--wlan-transport" else if wlanHost then "--wlan-host" else if wlanReleaseTest then "--wlan-release-test" else if wlanRetainTest then "--wlan-retain-test" else if wlanPhyTest then "--wlan-phy-test" else if gauge then "--gauge" else if sideKeys then "--side-keys" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     cmp usr/shiba-handheld.cpio.xz usr/initramfs_inc_data

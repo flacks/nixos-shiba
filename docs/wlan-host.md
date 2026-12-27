@@ -64,3 +64,37 @@ Host tests exercise [start and stop](../tests/wlan-reference/link-model.h)
 and [resource handling](../tests/wlan-reference/host-map-model.c).
 They covered 2,465 link scenarios, 5,491 corrupted reads and 22
 dropped stores. They do not exercise physical interrupt delivery.
+
+## Interrupt receiver and DMA addressing
+
+The separate `wlanTransportKernel` and `--wlan-transport` image add
+the DesignWare MSI receiver on the channel 1 interrupt. During the
+same link cycle, check for the masked receiver, one GICv3 interrupt
+at hwirq 471 and no client. Verify the endpoint address, vendor
+`14e4` and device `4444` before the following check. Run it once
+between start and stop, in the shell with the stop trap installed.
+
+```sh
+ep=0000:01:00.0
+endpoint=/sys/bus/pci/devices/$ep
+dma=/sys/bus/pci/drivers/shiba-wlan-dma
+test ! -L "$endpoint/driver"
+test "$(cat "$endpoint/vendor")" = 0x14e4
+test "$(cat "$endpoint/device")" = 0x4444
+echo shiba-wlan-dma > "$endpoint/driver_override"
+echo "$ep" > "$dma/bind"
+test "$(readlink -f "$endpoint/driver")" = "$dma"
+echo "$ep" > "$dma/unbind"
+echo > "$endpoint/driver_override"
+cat chip_id
+```
+
+On the Pixel the receiver reported four matching domains, no
+allocated vector and a masked target at `60ffe000`. Linux accepted
+a 36-bit DMA mask. The coherent allocation and both streaming
+mappings fit in 32 bits on this run. Both sync checks and the reset
+to 32-bit masks passed. Neither device enabled bus mastering.
+The chip ID matched after unbind. Stop restored the receiver and
+removed the interrupt. The paired regular boot read the initial PMU
+value twice and all storage ranges matched. No endpoint interrupt or
+device DMA transfer was requested.

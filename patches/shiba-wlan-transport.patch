@@ -1,0 +1,722 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 07d15472b5a1b2527ced789e31f6b189ef88e82f..5b4e20523357ba0af8c5fb911836c25e9ed33e4b 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -326,6 +326,24 @@ config SHIBA_WLAN_HOST
+ 	  once. The PMU retention bit needs a restart before another
+ 	  start. Keep bus mastering and MSI disabled in this profile.
+ 
++config SHIBA_WLAN_MSI
++	bool "Shiba channel 1 masked MSI receiver qualification"
++	depends on SHIBA_WLAN_HOST && PCI_MSI
++	select PCIE_DW_HOST
++	help
++	  Test one masked DesignWare MSI receiver on the retained PCI bus.
++	  Keep both PCI functions unable to master the bus. No endpoint
++	  vectors are requested and there is no firmware or DMA transfer.
++	  Stop the host before rebooting the temporary USB image.
++
++config SHIBA_WLAN_DMA_PREFLIGHT
++	bool "Shiba BCM4398 host DMA API qualification"
++	depends on SHIBA_WLAN_HOST && HAS_DMA
++	help
++	  Enable explicit driver_override binding of a one-shot DMA API
++	  test. Keep bus mastering disabled and the endpoint unaware of
++	  all buffers. Unbind the test driver before inspecting chip_id.
++
+ config SHIBA_BOOTLOADER_REBOOT
+ 	bool "Shiba bootloader reboot on the inherited device tree"
+ 	depends on SHIBA_USB_HANDOFF && SYSCON_REBOOT_MODE=y
+diff --git a/drivers/soc/samsung/shiba-wlan-dma.h b/drivers/soc/samsung/shiba-wlan-dma.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..704c43bce0df2fb344027f7064447300aaecb653
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-dma.h
+@@ -0,0 +1,211 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_DMA_H
++#define SHIBA_WLAN_DMA_H
++
++#include <linux/dma-map-ops.h>
++#include <linux/dma-mapping.h>
++
++/*
++ * Only exercise the host DMA API. The endpoint never learns an address.
++ * Binding this driver makes the PCI core apply the host's OF DMA settings
++ * before probe. Do not enable the device (that would master its bridge).
++ */
++#define SHIBA_DMA_MASK DMA_BIT_MASK(36)
++
++static bool shiba_dma_topology(struct device *dev, struct device_node *np)
++{
++	struct device_node *mmu __free(device_node) =
++		of_find_node_by_path("/sysmmu@131C0000");
++	const char *prop;
++
++	/* Reject a different firmware DMA layout, including an unsupported
++	 * supplier. OF may continue after parsing errors in forced PCI setup.
++	 */
++	return np && np->parent == of_root && shiba_wlan_port(np) &&
++	       mmu && of_device_is_compatible(mmu, "samsung,pcie-sysmmu") &&
++	       !of_property_read_string(mmu, "status", &prop) && !strcmp(prop, "disabled") &&
++	       !of_property_read_string(np, "use-sysmmu", &prop) &&
++	       !strcmp(prop, "disabled") &&
++	       !of_property_read_string(np, "use-cache-coherency", &prop) &&
++	       !strcmp(prop, "false") &&
++	       !of_property_present(np, "dma-ranges") &&
++	       !of_property_present(of_root, "dma-ranges") &&
++	       !of_property_present(np, "memory-region") &&
++	       !of_property_present(np, "iommus") &&
++	       !of_property_present(np, "iommu-map") &&
++	       !of_property_present(np, "s2mpu") &&
++	       !of_property_present(np, "s2mpus") &&
++	       !of_dma_is_coherent(np) && !dev_is_dma_coherent(dev) &&
++	       !device_iommu_mapped(dev) && !dev->dma_range_map &&
++	       !dev->bus_dma_limit && !get_dma_ops(dev);
++}
++
++static bool shiba_dma_idle(struct pci_dev *ep)
++{
++	struct pci_dev *port = ep->bus->self;
++	u16 cmd;
++
++	return !ep->is_busmaster && !port->is_busmaster &&
++	       !pci_is_enabled(ep) && !pci_is_enabled(port) &&
++	       !pci_dev_msi_enabled(ep) && !pci_dev_msi_enabled(port) &&
++	       !pci_read_config_word(port, PCI_COMMAND, &cmd) &&
++	       cmd == PCI_COMMAND_MEMORY &&
++	       !pci_read_config_word(ep, PCI_COMMAND, &cmd) &&
++	       cmd == PCI_COMMAND_MEMORY;
++}
++
++static int shiba_dma_width(dma_addr_t addr, unsigned int *bits)
++{
++	/* A zero DMA address cannot be distinguished from a DHD map error. */
++	if (!addr || addr > SHIBA_DMA_MASK - (PAGE_SIZE - 1) ||
++	    !IS_ALIGNED(addr, PAGE_SIZE))
++		return -ERANGE;
++	*bits = fls64(addr + PAGE_SIZE - 1);
++	return 0;
++}
++
++static int shiba_dma_ring(struct device *dev, unsigned int *bits)
++{
++	dma_addr_t addr;
++	void *buf;
++	int ret;
++
++	buf = dma_alloc_coherent(dev, PAGE_SIZE, &addr, GFP_KERNEL | __GFP_NORETRY);
++	if (!buf)
++		return -ENOMEM;
++	ret = shiba_dma_width(addr, bits);
++	if (!ret) {
++		memset(buf, 0x5a, PAGE_SIZE);
++		dma_wmb();
++		if (memchr_inv(buf, 0x5a, PAGE_SIZE))
++			ret = -EIO;
++	}
++	dma_free_coherent(dev, PAGE_SIZE, buf, addr);
++	return ret;
++}
++
++static int shiba_dma_packet(struct device *dev, enum dma_data_direction dir,
++			    unsigned int *bits)
++{
++	void *buf __free(kfree) = kmalloc(PAGE_SIZE, GFP_KERNEL | __GFP_NORETRY);
++	dma_addr_t addr;
++	int ret;
++
++	if (!buf)
++		return -ENOMEM;
++	memset(buf, 0xa5, PAGE_SIZE);
++	addr = dma_map_single(dev, buf, PAGE_SIZE, dir);
++	if (dma_mapping_error(dev, addr))
++		return -EIO;
++	ret = shiba_dma_width(addr, bits);
++	if (!ret && !dma_need_sync(dev, addr))
++		ret = -EIO;
++	if (!ret) {
++		dma_sync_single_for_cpu(dev, addr, PAGE_SIZE, dir);
++		if (memchr_inv(buf, 0xa5, PAGE_SIZE))
++			ret = -EIO;
++		dma_sync_single_for_device(dev, addr, PAGE_SIZE, dir);
++	}
++	dma_unmap_single(dev, addr, PAGE_SIZE, dir);
++	if (!ret && memchr_inv(buf, 0xa5, PAGE_SIZE))
++		ret = -EIO;
++	return ret;
++}
++
++static bool shiba_dma_masks(struct device *dev, u64 mask)
++{
++	return dev->dma_mask && *dev->dma_mask == mask && dev->coherent_dma_mask == mask;
++}
++
++static int shiba_dma_preflight(struct pci_dev *ep)
++{
++	struct device *dev = &ep->dev;
++	unsigned int ram = 0, ring = 0, tx = 0, rx = 0;
++	int ret, restore_ring, restore_stream;
++
++	if (!shiba_dma_masks(dev, DMA_BIT_MASK(32)) || !shiba_dma_idle(ep))
++		return -EBUSY;
++
++	ret = dma_set_mask(dev, SHIBA_DMA_MASK);
++	if (!ret)
++		ret = dma_set_coherent_mask(dev, SHIBA_DMA_MASK);
++	if (!ret && (!shiba_dma_masks(dev, SHIBA_DMA_MASK) ||
++		     dma_addressing_limited(dev) || dma_max_mapping_size(dev) < PAGE_SIZE))
++		ret = -ERANGE;
++	if (!ret) {
++		ram = fls64(dma_get_required_mask(dev));
++		if (!ram || ram > 36)
++			ret = -ERANGE;
++	}
++	if (!ret)
++		ret = shiba_dma_ring(dev, &ring);
++	if (!ret)
++		ret = shiba_dma_packet(dev, DMA_TO_DEVICE, &tx);
++	/* DHD also uses receive buffers for packet fetch. */
++	if (!ret)
++		ret = shiba_dma_packet(dev, DMA_BIDIRECTIONAL, &rx);
++
++	restore_ring = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
++	restore_stream = dma_set_mask(dev, DMA_BIT_MASK(32));
++	if (restore_ring || restore_stream || !shiba_dma_masks(dev, DMA_BIT_MASK(32))) {
++		/* Leave no mappings live. Retry an incomplete restore once and
++		 * report a failed preflight even if both masks now read back.
++		 */
++		restore_ring = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
++		restore_stream = dma_set_mask(dev, DMA_BIT_MASK(32));
++		if (restore_ring || restore_stream || !shiba_dma_masks(dev, DMA_BIT_MASK(32)))
++			dev_err(dev, "DMA mask restore failed\n");
++		ret = -EIO;
++	}
++	if (!shiba_dma_idle(ep))
++		return -EIO;
++	if (!ret)
++		dev_info(dev, "preflight mask=36 ram=%u coherent=%u tx=%u rx=%u sync=2 restored=32 master=0\n",
++			 ram, ring, tx, rx);
++	return ret;
++}
++
++static int shiba_dma_probe(struct pci_dev *ep, const struct pci_device_id *id)
++{
++	static bool attempted;
++	struct shiba_host *h;
++	struct device *parent;
++	int ret = -ENODEV;
++
++	/* driver_override can match an arbitrary function. Only trust the
++	 * private host data after confirming the platform driver and ops.
++	 */
++	if (!device_has_driver_override(&ep->dev) || ep->bus->ops != &shiba_host_ops ||
++	    ep->devfn || ep->vendor != 0x14e4 || ep->device != 0x4444 ||
++	    ep->subsystem_vendor != 0x14e4 || ep->subsystem_device != 0x4398 ||
++	    ep->class != 0x028000 || ep->revision != 3 || !ep->bus->self)
++		return -ENODEV;
++	parent = pci_find_host_bridge(ep->bus)->dev.parent;
++	if (!parent || parent->driver != &shiba_host_driver.driver)
++		return -ENODEV;
++	h = dev_get_drvdata(parent);
++	if (!h || h != ep->bus->sysdata)
++		return -ENODEV;
++
++	/* Host teardown takes this lock before locking the endpoint. */
++	if (!mutex_trylock(&h->lock))
++		return -EBUSY;
++	if (h->online && !h->closing && h->child == ep->bus &&
++	    h->root == ep->bus->self->bus && h->root->ops == &shiba_host_ops &&
++	    h->link.port == parent && !ep->bus->self->driver && !attempted &&
++	    shiba_dma_topology(&ep->dev, parent->of_node)) {
++		attempted = true;
++		ret = shiba_dma_preflight(ep);
++	}
++	mutex_unlock(&h->lock);
++	return ret;
++}
++
++/* No ID table. Bind only by explicit override after checking chip_id. */
++static struct pci_driver shiba_dma_driver = {
++	.name = "shiba-wlan-dma",
++	.probe = shiba_dma_probe,
++};
++builtin_pci_driver(shiba_dma_driver);
++
++#endif
+diff --git a/drivers/soc/samsung/shiba-wlan-host.h b/drivers/soc/samsung/shiba-wlan-host.h
+index 3c59e2b099ae8a68832c75cec5dc498dd9399165..7ac0a776911fa8ed22d0e7d45096a40008008b53 100644
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -4,13 +4,20 @@
+ 
+ #include <linux/reboot.h>
+ 
++#ifdef CONFIG_SHIBA_WLAN_MSI
++#include "shiba-wlan-msi.h"
++#endif
++
+ /*
+  * One fixed, soldered endpoint. Bring up the link only on request, after
+  * the encrypted root is available. This first host profile supports
+- * inspection with MEM enabled. There is no bus mastering or MSI yet.
++ * inspection with MEM enabled. No bus mastering or endpoint MSI.
+  */
+ struct shiba_host {
+ 	struct shiba_wlan_link link;
++#ifdef CONFIG_SHIBA_WLAN_MSI
++	struct shiba_wlan_msi msi;
++#endif
+ 	struct mutex lock;
+ 	struct notifier_block reboot;
+ 	struct pci_bus *root;
+@@ -316,6 +323,10 @@ static int shiba_host_check(struct shiba_host *h)
+ 		    r->start != (shiba_bar_targets[i] & PCI_BASE_ADDRESS_MEM_MASK))
+ 			goto out;
+ 	}
++#ifdef CONFIG_SHIBA_WLAN_MSI
++	if (!shiba_wlan_msi_check(&h->msi, dev))
++		goto out;
++#endif
+ 	ret = shiba_host_identity(h);
+ out:
+ 	pci_dev_put(dev);
+@@ -436,6 +447,15 @@ static int shiba_host_enumerate(struct device *parent, struct shiba_host *h)
+ 	return shiba_host_check(h);
+ }
+ 
++static bool shiba_host_active(struct shiba_host *h)
++{
++#ifdef CONFIG_SHIBA_WLAN_MSI
++	if (h->msi.pci.pp.irq_domain)
++		return true;
++#endif
++	return h->online;
++}
++
+ static int shiba_host_stop(struct shiba_host *h)
+ {
+ 	int ret = 0, err;
+@@ -445,6 +465,19 @@ static int shiba_host_stop(struct shiba_host *h)
+ 		ret = shiba_host_remove_bus(h);
+ 		pci_unlock_rescan_remove();
+ 	}
++#ifdef CONFIG_SHIBA_WLAN_MSI
++	/* Device removal releases vectors before domain teardown. Keep
++	 * DBI and ELBI mapped through the last interrupt synchronization.
++	 */
++	if (h->msi.pci.pp.irq_domain) {
++		err = shiba_wlan_msi_stop(&h->msi);
++		if (h->msi.pci.pp.irq_domain)
++			return err ?: -EBUSY;
++		if (!err)
++			dev_info(h->link.port, "MSI receiver stopped hwirq=471 mapped=0 restored=1\n");
++		ret = ret ?: err;
++	}
++#endif
+ 	err = shiba_wlan_link_stop(&h->link);
+ 	if (err)
+ 		return err;
+@@ -471,6 +504,13 @@ static int shiba_host_start(struct device *dev, struct shiba_host *h)
+ 	ret = shiba_wlan_link_start(to_platform_device(dev), &h->link);
+ 	if (ret)
+ 		return ret;
++#ifdef CONFIG_SHIBA_WLAN_MSI
++	/* PCI discovers the MSI domain when the host bridge is registered. */
++	ret = shiba_wlan_msi_start(to_platform_device(dev), &h->msi,
++				   h->link.regs.bridge, h->link.regs.elbi);
++	if (ret)
++		goto cleanup;
++#endif
+ 	pci_lock_rescan_remove();
+ 	ret = shiba_host_enumerate(dev, h);
+ 	if (ret && h->root) {
+@@ -479,6 +519,11 @@ static int shiba_host_start(struct device *dev, struct shiba_host *h)
+ 			dev_err(dev, "PCI cleanup failed (%d)\n", err);
+ 	}
+ 	pci_unlock_rescan_remove();
++#ifdef CONFIG_SHIBA_WLAN_MSI
++	if (!ret)
++		dev_info(dev, "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0\n");
++cleanup:
++#endif
+ 	if (ret) {
+ 		err = shiba_host_stop(h);
+ 		if (err)
+@@ -501,7 +546,7 @@ static ssize_t link_store(struct device *dev, struct device_attribute *attr,
+ 	guard(mutex)(&h->lock);
+ 	if (sysfs_streq(buf, "start"))
+ 		ret = shiba_host_start(dev, h);
+-	else if (sysfs_streq(buf, "stop") && h->online)
++	else if (sysfs_streq(buf, "stop") && shiba_host_active(h))
+ 		ret = shiba_host_stop(h);
+ 	else
+ 		return -EINVAL;
+@@ -544,7 +589,7 @@ static void shiba_host_shutdown(struct platform_device *pdev)
+ 
+ 	guard(mutex)(&h->lock);
+ 	h->closing = true;
+-	if (h->online) {
++	if (shiba_host_active(h)) {
+ 		ret = shiba_host_stop(h);
+ 		if (ret)
+ 			dev_err(&pdev->dev, "channel 1 shutdown failed (%d)\n", ret);
+@@ -561,7 +606,7 @@ static int shiba_host_reboot(struct notifier_block *nb, unsigned long event, voi
+ 
+ 	guard(mutex)(&h->lock);
+ 	h->closing = true;
+-	if (h->online && shiba_host_stop(h))
++	if (shiba_host_active(h) && shiba_host_stop(h))
+ 		pr_err("PCI host cleanup failed before reboot\n");
+ 	return NOTIFY_DONE;
+ }
+@@ -603,4 +648,8 @@ static struct platform_driver shiba_host_driver = {
+  */
+ builtin_platform_driver(shiba_host_driver);
+ 
++#ifdef CONFIG_SHIBA_WLAN_DMA_PREFLIGHT
++#include "shiba-wlan-dma.h"
++#endif
++
+ #endif
+diff --git a/drivers/soc/samsung/shiba-wlan-msi.h b/drivers/soc/samsung/shiba-wlan-msi.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..921ee490d71cb4fda663f82238930e098e5b8bec
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-wlan-msi.h
+@@ -0,0 +1,335 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SHIBA_WLAN_MSI_H
++#define SHIBA_WLAN_MSI_H
++
++#include <linux/bitmap.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irqdomain.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include "../../pci/controller/dwc/pcie-designware.h"
++
++/* Channel 1 has one combined level-high interrupt. The ELBI MSI event
++ * is edge latched. Neither the INTx events nor link events belong here.
++ */
++#define SHIBA_MSI_HWIRQ		471
++#define SHIBA_MSI_IRQ2		0x008
++#define SHIBA_MSI_IRQ2_EN	0x018
++#define SHIBA_MSI_RISING	BIT(17)
++#define SHIBA_MSI_VECTOR	BIT(0)
++
++/* Embed in the retained host. Only the host lifecycle thread may start
++ * and stop it. Keep the controller powered and DBI/ELBI mapped throughout.
++ */
++struct shiba_wlan_msi {
++	struct dw_pcie pci;
++	void __iomem *elbi;
++	u32 old_lo, old_hi, old_mask;
++	bool armed;
++	bool event;
++};
++
++/* The eight receiver banks share one target address. Check every
++ * enable register before taking ownership or restoring the target.
++ */
++static bool shiba_msi_idle(void __iomem *dbi)
++{
++	unsigned int i;
++
++	for (i = 0; i < MAX_MSI_CTRLS; i++)
++		if (readl(dbi + PCIE_MSI_INTR0_ENABLE + i * MSI_REG_CTRL_BLOCK_SIZE))
++			return false;
++	return true;
++}
++
++static bool shiba_msi_ready(struct shiba_wlan_msi *msi)
++{
++	void __iomem *dbi = msi->pci.dbi_base;
++	unsigned int i;
++
++	if (readl(dbi) != 0xa5a5144d || !shiba_msi_idle(dbi))
++		return false;
++	for (i = 0; i < MAX_MSI_CTRLS; i++)
++		if (readl(dbi + PCIE_MSI_INTR0_STATUS + i * MSI_REG_CTRL_BLOCK_SIZE))
++			return false;
++	return !(readl(msi->elbi + SHIBA_MSI_IRQ2_EN) & SHIBA_MSI_RISING) &&
++	       !(readl(msi->elbi + SHIBA_MSI_IRQ2) & SHIBA_MSI_RISING);
++}
++
++/* For RW fields only. Never write a full ELBI status word. */
++static bool shiba_msi_update(void __iomem *addr, u32 bit, bool on)
++{
++	u32 before = readl(addr);
++	u32 after = on ? before | bit : before & ~bit;
++
++	if (before == U32_MAX && bit == SHIBA_MSI_RISING)
++		return false;
++	if (before != after)
++		writel(after, addr);
++	return readl(addr) == after;
++}
++
++static irqreturn_t shiba_wlan_msi_irq(int irq, void *data)
++{
++	struct shiba_wlan_msi *msi = data;
++	struct dw_pcie_rp *pp = &msi->pci.pp;
++	void __iomem *dbi = msi->pci.dbi_base;
++	u32 status, mask;
++
++	if (!READ_ONCE(msi->armed) ||
++	    !(readl(msi->elbi + SHIBA_MSI_IRQ2_EN) & SHIBA_MSI_RISING))
++		return IRQ_NONE;
++	status = readl(msi->elbi + SHIBA_MSI_IRQ2);
++	if (status == U32_MAX || !(status & SHIBA_MSI_RISING))
++		return IRQ_NONE;
++
++	WRITE_ONCE(msi->event, true);
++	writel(SHIBA_MSI_RISING, msi->elbi + SHIBA_MSI_IRQ2);
++	/* The DW irq chip acknowledges the vector, including before SMP
++	 * redirection. Never hold pp->lock across nested dispatch.
++	 */
++	if (irq_find_mapping(pp->irq_domain, 0) &&
++	    (readl(dbi + PCIE_MSI_INTR0_STATUS) & SHIBA_MSI_VECTOR) &&
++	    !(readl(dbi + PCIE_MSI_INTR0_MASK) & SHIBA_MSI_VECTOR))
++		dw_handle_msi_irq(pp);
++
++	/* Re-arm the edge for a message that arrived during dispatch.
++	 * Preserve the Linux mask if the endpoint disabled its IRQ.
++	 */
++	guard(raw_spinlock)(&pp->lock);
++	mask = pp->irq_mask[0];
++	if (msi->armed && !(mask & SHIBA_MSI_VECTOR) &&
++	    readl(dbi + PCIE_MSI_INTR0_MASK) == mask) {
++		writel(mask | SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_MASK);
++		writel(mask, dbi + PCIE_MSI_INTR0_MASK);
++		readl(dbi + PCIE_MSI_INTR0_MASK);
++	}
++	return IRQ_HANDLED;
++}
++
++static bool shiba_msi_replace(void __iomem *addr, u32 old, u32 value)
++{
++	u32 current_value = readl(addr);
++
++	if (current_value == value)
++		return true;
++	if (current_value != old)
++		return false;
++	writel(value, addr);
++	return readl(addr) == value;
++}
++
++static bool shiba_msi_restore(struct shiba_wlan_msi *msi)
++{
++	void __iomem *dbi = msi->pci.dbi_base;
++	u32 target = msi->pci.pp.msi_data;
++	u32 lo, hi;
++
++	if (readl(dbi) != 0xa5a5144d || !shiba_msi_idle(dbi))
++		return false;
++	lo = readl(dbi + PCIE_MSI_ADDR_LO);
++	hi = readl(dbi + PCIE_MSI_ADDR_HI);
++	if ((lo != target && lo != msi->old_lo) || (hi && hi != msi->old_hi))
++		return false;
++	return shiba_msi_replace(dbi + PCIE_MSI_ADDR_HI, 0, msi->old_hi) &&
++	       shiba_msi_replace(dbi + PCIE_MSI_ADDR_LO, target, msi->old_lo) &&
++	       shiba_msi_update(dbi + PCIE_MSI_INTR0_MASK, SHIBA_MSI_VECTOR,
++				msi->old_mask & SHIBA_MSI_VECTOR);
++}
++
++/* In the receiver-only profile the command and MSI controls must
++ * remain exactly as published. The masked vector must never fire.
++ */
++static bool shiba_wlan_msi_check(struct shiba_wlan_msi *msi, struct pci_dev *ep)
++{
++	struct dw_pcie_rp *pp = &msi->pci.pp;
++	struct pci_dev *port = ep->bus->self;
++	struct irq_domain *domain = pp->irq_domain;
++	void __iomem *dbi = msi->pci.dbi_base;
++	unsigned int i;
++	u16 val;
++
++	if (!msi->armed || !domain || READ_ONCE(msi->event) ||
++	    !port || dev_get_msi_domain(&ep->dev) != domain ||
++	    dev_get_msi_domain(&ep->bus->dev) != domain ||
++	    dev_get_msi_domain(&port->dev) != domain ||
++	    dev_get_msi_domain(&port->bus->dev) != domain ||
++	    !(ep->bus->bus_flags & PCI_BUS_FLAGS_NO_MSI) ||
++	    !(port->bus->bus_flags & PCI_BUS_FLAGS_NO_MSI) ||
++	    ep->msi_cap != 0x58 || port->msi_cap != 0x50 ||
++	    pci_read_config_word(ep, PCI_COMMAND, &val) || val != PCI_COMMAND_MEMORY ||
++	    pci_read_config_word(port, PCI_COMMAND, &val) || val != PCI_COMMAND_MEMORY ||
++	    pci_read_config_word(ep, ep->msi_cap + PCI_MSI_FLAGS, &val) || val != 0x008a ||
++	    pci_read_config_word(port, port->msi_cap + PCI_MSI_FLAGS, &val) || val != 0x008a ||
++	    test_bit(0, pp->msi_irq_in_use) || irq_find_mapping(domain, 0) ||
++	    readl(dbi + PCIE_MSI_ADDR_LO) != pp->msi_data ||
++	    readl(dbi + PCIE_MSI_ADDR_HI) ||
++	    readl(dbi + PCIE_MSI_INTR0_MASK) != (msi->old_mask | SHIBA_MSI_VECTOR) ||
++	    !(readl(msi->elbi + SHIBA_MSI_IRQ2_EN) & SHIBA_MSI_RISING) ||
++	    readl(msi->elbi + SHIBA_MSI_IRQ2) & SHIBA_MSI_RISING)
++		return false;
++
++	for (i = 0; i < MAX_MSI_CTRLS; i++) {
++		u32 off = i * MSI_REG_CTRL_BLOCK_SIZE;
++
++		if (readl(dbi + PCIE_MSI_INTR0_ENABLE + off) != (i ? 0 : SHIBA_MSI_VECTOR) ||
++		    readl(dbi + PCIE_MSI_INTR0_STATUS + off))
++			return false;
++	}
++	return true;
++}
++
++/* Call after endpoint IRQ/vector release and PCI bus removal. A live
++ * mapping still needs the domain and DBI access for its mask/ack paths.
++ */
++static int shiba_wlan_msi_stop(struct shiba_wlan_msi *msi)
++{
++	struct dw_pcie_rp *pp = &msi->pci.pp;
++	void __iomem *dbi = msi->pci.dbi_base;
++	unsigned int attempt;
++	int ret = 0;
++
++	if (!pp->irq_domain)
++		return 0;
++	if (test_bit(0, pp->msi_irq_in_use) || irq_find_mapping(pp->irq_domain, 0))
++		return -EBUSY;
++
++	/* Retry a lost store once, but never report a clean shutdown after
++	 * a failed readback. The shared line must remain usable by peers.
++	 */
++	scoped_guard(raw_spinlock_irqsave, &pp->lock) {
++		WRITE_ONCE(msi->armed, false);
++		for (attempt = 0; attempt < 2; attempt++) {
++			bool gated = shiba_msi_update(msi->elbi + SHIBA_MSI_IRQ2_EN,
++						     SHIBA_MSI_RISING, false);
++			bool disabled = shiba_msi_update(dbi + PCIE_MSI_INTR0_ENABLE,
++							SHIBA_MSI_VECTOR, false);
++
++			if (gated && disabled)
++				break;
++			ret = -EIO;
++		}
++	}
++	/* free_irq() waits for our handler before the domain disappears. */
++	free_irq(pp->irq, msi);
++	dw_pcie_free_msi(pp);
++	pp->irq_domain = NULL;
++	if (!shiba_msi_restore(msi)) {
++		shiba_msi_restore(msi);
++		ret = -EIO;
++	}
++	if (!shiba_msi_ready(msi) || READ_ONCE(msi->event) ||
++	    readl(dbi + PCIE_MSI_ADDR_LO) != msi->old_lo ||
++	    readl(dbi + PCIE_MSI_ADDR_HI) != msi->old_hi ||
++	    readl(dbi + PCIE_MSI_INTR0_MASK) != msi->old_mask)
++		return -EIO;
++	return ret;
++}
++
++/* The parent owns the complete channel 1 resources and supplies their
++ * retained mappings. Register the host bus with &pdev->dev as its parent
++ * only after this succeeds. Leave the endpoint to request one MSI.
++ */
++static int shiba_wlan_msi_start(struct platform_device *pdev, struct shiba_wlan_msi *msi,
++				void __iomem *dbi, void __iomem *elbi)
++{
++	struct device_node *np = pdev->dev.of_node;
++	struct dw_pcie_rp *pp = &msi->pci.pp;
++	struct resource *cfg, *ctrl, *bridge;
++	struct irq_data *irqdata;
++	u32 channel, split;
++	int ret;
++
++	if (pp->irq_domain)
++		return -EBUSY;
++	if (!np || IS_ERR_OR_NULL(dbi) || IS_ERR_OR_NULL(elbi) || !pci_msi_enabled() ||
++	    of_property_read_u32(np, "ch-num", &channel) || channel != 1 ||
++	    of_property_match_string(np, "use-msi", "true") ||
++	    (of_property_present(np, "separated-msi") &&
++	     (of_property_read_u32(np, "separated-msi", &split) || split)) ||
++	    of_property_present(np, "msi-parent") || of_property_present(np, "msi-map"))
++		return -ENODEV;
++
++	cfg = platform_get_resource_byname(pdev, IORESOURCE_MEM, "config");
++	ctrl = platform_get_resource_byname(pdev, IORESOURCE_MEM, "elbi");
++	bridge = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dbi");
++	if (!cfg || cfg->start != 0x60ffe000 || resource_size(cfg) != 0x2000 ||
++	    !ctrl || ctrl->start != 0x13120000 || resource_size(ctrl) != 0x2000 ||
++	    !bridge || bridge->start != 0x13400000 || resource_size(bridge) != 0x381000)
++		return -EINVAL;
++	if (irq_find_matching_host(np, DOMAIN_BUS_PCI_MSI))
++		return -EBUSY;
++
++	*msi = (struct shiba_wlan_msi) {};
++	msi->pci.dev = &pdev->dev;
++	msi->pci.dbi_base = dbi;
++	msi->elbi = elbi;
++	pp->irq = platform_get_irq(pdev, 0);
++	if (pp->irq < 0)
++		return pp->irq;
++	irqdata = irq_get_irq_data(pp->irq);
++	if (!irqdata || irqd_to_hwirq(irqdata) != SHIBA_MSI_HWIRQ ||
++	    irq_get_trigger_type(pp->irq) != IRQ_TYPE_LEVEL_HIGH)
++		return -EINVAL;
++
++	/* The integrated receiver terminates writes to the config aperture
++	 * address before AXI. No DMA buffer or endpoint BAR is used.
++	 */
++	raw_spin_lock_init(&pp->lock);
++	pp->cfg0_base = cfg->start;
++	pp->use_imsi_rx = true;
++	pp->msi_irq[0] = -ENODEV; /* Shared ELBI handler owns IRQ index 0. */
++	pp->num_vectors = MAX_MSI_IRQS_PER_CTRL;
++	bitmap_set(pp->msi_irq_in_use, 1, pp->num_vectors - 1);
++
++	if (!shiba_msi_ready(msi))
++		return -EBUSY;
++	msi->old_lo = readl(dbi + PCIE_MSI_ADDR_LO);
++	msi->old_hi = readl(dbi + PCIE_MSI_ADDR_HI);
++	msi->old_mask = readl(dbi + PCIE_MSI_INTR0_MASK);
++
++	ret = dw_pcie_msi_host_init(pp);
++	if (ret)
++		return ret;
++	pp->irq_mask[0] = msi->old_mask | SHIBA_MSI_VECTOR;
++	ret = request_irq(pp->irq, shiba_wlan_msi_irq, IRQF_SHARED | IRQF_TRIGGER_HIGH |
++			  IRQF_NO_THREAD, "shiba-wlan-msi", msi);
++	if (ret)
++		goto free_domain;
++	if (pp->msi_data != cfg->start || !shiba_msi_ready(msi) ||
++	    readl(dbi + PCIE_MSI_ADDR_LO) != msi->old_lo ||
++	    readl(dbi + PCIE_MSI_ADDR_HI) != msi->old_hi ||
++	    readl(dbi + PCIE_MSI_INTR0_MASK) != msi->old_mask) {
++		ret = -EBUSY;
++		free_irq(pp->irq, msi);
++		goto free_domain;
++	}
++
++	/* dw_pcie_msi_init() enables all 32 messages. Enable only vector
++	 * zero and keep it masked until request_irq() on the child.
++	 */
++	if (!shiba_msi_update(dbi + PCIE_MSI_INTR0_MASK, SHIBA_MSI_VECTOR, true) ||
++	    !shiba_msi_replace(dbi + PCIE_MSI_ADDR_LO, msi->old_lo, pp->msi_data) ||
++	    !shiba_msi_replace(dbi + PCIE_MSI_ADDR_HI, msi->old_hi, 0) ||
++	    !shiba_msi_replace(dbi + PCIE_MSI_INTR0_ENABLE, 0, SHIBA_MSI_VECTOR) ||
++	    readl(dbi + PCIE_MSI_INTR0_STATUS))
++		goto unwind;
++	WRITE_ONCE(msi->armed, true);
++	if (!shiba_msi_update(elbi + SHIBA_MSI_IRQ2_EN, SHIBA_MSI_RISING, true))
++		goto unwind;
++	return 0;
++
++unwind:
++	if (shiba_wlan_msi_stop(msi))
++		dev_err(&pdev->dev, "MSI setup rollback failed\n");
++	return -EIO;
++
++free_domain:
++	dw_pcie_free_msi(pp);
++	pp->irq_domain = NULL;
++	return ret;
++}
++
++#endif /* SHIBA_WLAN_MSI_H */
