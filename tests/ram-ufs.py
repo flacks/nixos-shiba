@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run RAM init's UFS checks on synthetic sysfs and a direct-read scratch file."""
+
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+header = Path(__file__).resolve().parents[1] / "pkgs/kernel-ram-sleep"
+
+# Redirect absolute paths into the model. Only the device type, device number
+# and block counters are simulated. Use the actual open flags and pread.
+harness = r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+static int logfd = STDERR_FILENO;
+static unsigned int calls;
+static const char *scenario;
+#define IS(s) (!strcmp(scenario, (s)))
+
+static const char *relative(const char *path)
+{
+    assert(!strncmp(path, "/sys/", 5) || !strcmp(path, "/dev/sdc"));
+    return path + 1;
+}
+
+static int fake_block(int rc, struct stat *st, bool opened)
+{
+    if (rc)
+        return rc;
+    assert(S_ISREG(st->st_mode));
+    if (!IS("regular"))
+        st->st_mode = S_IFBLK;
+    st->st_rdev = makedev(8, opened && IS("wrong-fd") ? 16 : 32);
+    return 0;
+}
+
+static int discover(unsigned int usec)
+{
+    assert(usec && !calls);
+    if (IS("async"))
+        assert(rename("sys/hidden", "sys/block/sda") == 0);
+    return 0;
+}
+
+static ssize_t direct_read(int fd, void *buf, size_t n, off_t off)
+{
+    int flags = fcntl(fd, F_GETFL);
+    assert((flags & O_ACCMODE) == O_RDONLY && (flags & O_DIRECT));
+    assert(n == 4096 && off == 4096 && (unsigned long)buf % 4096 == 0);
+    calls++;
+    ssize_t len = pread(fd, buf, n, off);
+    if (IS("changed") && calls == 4)
+        ((char *)buf)[100]++;
+    if (!IS("no-advance")) {
+        FILE *f = fopen("sys/block/sdc/stat", "w");
+        assert(f);
+        fprintf(f, " %u 0 %u 0 0 0 0 0 0 0 0 0 0 0 0 %d 0\n",
+                calls, 8 * calls + IS("sectors"), IS("flush-after"));
+        assert(!fclose(f));
+    }
+    return len;
+}
+
+#define stat(p, s) stat(relative(p), s)
+#define lstat(p, s) fake_block(lstat(relative(p), s), s, false)
+#define fstat(fd, s) fake_block(fstat(fd, s), s, true)
+#define open(p, flags) open(relative(p), flags)
+#define opendir(p) opendir(relative(p))
+#define pread direct_read
+#define usleep discover
+#include "ufs.h"
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    scenario = argv[1];
+    for (unsigned int i = 0; i < 7; ++i) {
+        if (!check_ufs(i)) {
+            printf("%u\n", calls);
+            return 1;
+        }
+    }
+    assert(calls == 7);
+    return 0;
+}
+"""
+
+
+def model(root, case):
+    host = root / "sys/devices/platform/shiba-ufs-handoff/13200000.ufs"
+    driver = root / "sys/bus/platform/drivers/exynos-ufshc/13200000.ufs"
+    driver.parent.mkdir(parents=True)
+    driver.symlink_to(root if case == "wrong-host" else host)
+    (root / "dev").mkdir()
+    magic = b"BAD PART" if case == "bad-magic" else b"EFI PART"
+    (root / "dev/sdc").write_bytes(bytes(4096) + magic + bytes(1 if case == "short" else 4088))
+
+    for lun, suffix in enumerate("cdab"):
+        path = host / f"host0/target0:0:0/0:0:0:{lun}"
+        path.mkdir(parents=True)
+        if lun == 3 and case == "missing":
+            continue
+        disk = root / ("sys/hidden" if suffix == "a" and case == "async" else f"sys/block/sd{suffix}")
+        (disk / "queue").mkdir(parents=True)
+        if lun == 2 and case == "duplicate":
+            path = path.with_name("0:0:0:1")
+        (disk / "device").symlink_to(path)
+        (disk / "dev").write_text("9:32\n" if case == "wrong-major" else "8:32\n")
+        size = (499490816, 65536, 65536, 8192)[lun]
+        (disk / "size").write_text("99\n" if lun == 3 and case == "bad-size" else f"{size}\n")
+        (disk / "ro").write_text("0\n" if lun == 1 and case == "writable" else "1\n")
+        logical = 512 if lun == 2 and case == "bad-block" else 4096
+        (disk / "queue/logical_block_size").write_text(f"{logical}\n")
+        counters = ["0"] * 17
+        if lun == 3:
+            bad = {"write": 4, "discard": 11, "flush": 15, "in-flight": 8}
+            if case in bad:
+                counters[bad[case]] = "1"
+            elif case == "stat-short":
+                counters.pop()
+            elif case == "stat-bad":
+                counters[9] = "-1"
+            elif case == "stat-extra":
+                counters.append("0")
+        (disk / "stat").write_text(" ".join(counters) + "\n")
+    if case == "extra":
+        (root / "sys/block/sde").symlink_to(root / "sys/block/sdb")
+
+
+with tempfile.TemporaryDirectory() as directory:
+    exe = Path(directory) / "check-ufs"
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
+                    "-fno-sanitize-recover=all", "-I", header, "-x", "c", "-", "-o", exe],
+                   input=harness, text=True, check=True)
+
+    def check(case, failure=None, reads=0):
+        with tempfile.TemporaryDirectory(dir=directory) as folder:
+            model(Path(folder), case)
+            result = subprocess.run([exe, case], cwd=folder, capture_output=True,
+                                    text=True, timeout=5)
+        assert result.returncode == int(bool(failure)), (case, result)
+        steps = 7 if not failure else 3 if case == "changed" else 0
+        expected = [f"<5>shiba-ram-init: ufs step={i} disks=4 ro=4 read=4096" for i in range(steps)]
+        if failure:
+            assert result.stdout == f"{reads}\n", (case, result)
+            expected.append(f"<5>shiba-ram-init: ufs failed step={steps} stage={failure}")
+        assert result.stderr.splitlines() == expected, (case, result)
+
+    check("ok")
+    check("async")
+    check("wrong-host", "host")
+    check("missing", "inventory")
+    check("extra", "lun")
+    check("duplicate", "lun")
+    check("bad-size", "geometry")
+    check("bad-block", "geometry")
+    check("writable", "ro")
+    check("wrong-fd", "open")
+    check("regular", "node")
+    check("wrong-major", "dev")
+    for bad in ("write", "discard", "flush", "in-flight", "stat-short", "stat-bad", "stat-extra"):
+        check(bad, "stats")
+    check("bad-magic", "header", 1)
+    check("short", "read", 1)
+    check("changed", "header", 4)
+    check("no-advance", "delta", 1)
+    check("sectors", "delta", 1)
+    check("flush-after", "stats", 1)
+
+print("RAM UFS checks passed two seven-read runs and rejected 23 invalid cases.")

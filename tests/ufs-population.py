@@ -18,7 +18,14 @@ makefile = (root / 'drivers/soc/samsung/Makefile').read_text()
 main = (root / 'init/main.c').read_text()
 assert main.index('driver_init();') < main.index('do_initcalls();')
 assert 'early_initcall(shiba_usb_handoff_init);' in usb
-assert makefile.index('obj-$(CONFIG_SHIBA_USB_HANDOFF)') < makefile.index('obj-$(CONFIG_SHIBA_UFS_READ_ONLY)')
+before, profiles = makefile.split("ifdef CONFIG_SHIBA_RAM_UFS_TEST")
+ram, ordinary = profiles.split("else", 1)
+usb_object = "obj-$(CONFIG_SHIBA_USB_HANDOFF)"
+wdt_object = "obj-$(CONFIG_SHIBA_WDT_CORE_HANDOFF)"
+ufs_object = "obj-$(CONFIG_SHIBA_UFS_HANDOFF)"
+assert usb_object in before
+assert ram.index(wdt_object) < ram.index(ufs_object)
+assert ordinary.index(ufs_object) < ordinary.index(wdt_object)
 early = 'early_initcall(shiba_ufs_handoff_init);' in ufs
 
 

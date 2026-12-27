@@ -36,14 +36,16 @@ def verify_init(data):
         raise ValueError("Expected a standalone init")
 
 
-def verify(build, init, core_watchdog=False, pinctrl=False):
+def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    pinctrl = pinctrl or ufs
     core_watchdog = core_watchdog or pinctrl
     profile = "core" if core_watchdog else "boot"
     fragments = ["config", f"watchdog-{profile}.config"]
     if pinctrl:
         fragments.append("pinctrl.config")
+    fragments.append("ufs.config" if ufs else "no-block.config")
     for fragment in fragments:
         subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
                         ROOT / "pkgs/kernel-ram-sleep" / fragment, build / ".config"],
@@ -79,9 +81,35 @@ def verify(build, init, core_watchdog=False, pinctrl=False):
         for name in ("samsung_pinctrl_suspend", "samsung_pinctrl_resume", "zuma_of_data"):
             offset(name)
         if (b"shiba-ram-pins: " not in raw or
-                b"CONFIG_REGULATOR_FIXED_VOLTAGE=y" in config.splitlines()):
+                (b"CONFIG_REGULATOR_FIXED_VOLTAGE=y" in config.splitlines()) != ufs):
             raise ValueError("Expected isolated pinctrl callbacks")
-    version = 3 if pinctrl else 2 if core_watchdog else 1
+    if ufs:
+        enabled = {line.split("=", 1)[0].removeprefix("CONFIG_")
+                   for line in config.decode().splitlines() if line.startswith("CONFIG_")}
+        expected = {"SHIBA_INHERITED_CLOCKS", "SHIBA_RAM_S2IDLE_TEST",
+                    "SHIBA_RAM_S2IDLE_SUPPORTED", "SHIBA_RAM_UFS_TEST",
+                    "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_WDT_CORE_HANDOFF",
+                    "SHIBA_WDT_DIAGNOSTICS", "SHIBA_UFS_HANDOFF"}
+        if ({key for key in enabled if key.startswith("SHIBA_")} != expected or
+                enabled & {"SCSI_UFS_CRYPTO", "RPMB"}):
+            raise ValueError("Unexpected UFS profile or write grant")
+
+        def early(name):
+            entries = [addr for symbol, addr in symbols.items()
+                       if symbol.startswith("__initcall") and symbol.endswith(name + "early")]
+            if len(entries) != 1:
+                raise ValueError(f"Missing or ambiguous early initcall {name}")
+            return entries[0]
+
+        if early(core) >= early("shiba_ufs_handoff_init"):
+            raise ValueError("UFS needs the watchdog PMU fixup first")
+        for name in ("shiba_ufs_handoff_init", "shiba_ufs_retained", "ufshcd_queuecommand",
+                     "ufshcd_system_suspend", "ufshcd_system_resume"):
+            offset(name)
+        if (b"Shiba first-probe read-only policy" not in raw or
+                b"shiba-ram-ufs: gph5-" not in raw or b"shiba-ram-ufs: gpp0-1" not in raw):
+            raise ValueError("Missing UFS read-only policy or retention check")
+    version = 4 if ufs else 3 if pinctrl else 2 if core_watchdog else 1
     release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
@@ -112,14 +140,17 @@ def verify(build, init, core_watchdog=False, pinctrl=False):
         raise ValueError("Init does not match the watchdog profile")
     if (b"/sys/bus/platform/drivers/samsung-pinctrl\0" in data) != pinctrl:
         raise ValueError("Init does not match the pinctrl profile")
+    if (b"shiba-ram-init: ufs step=" in data) != ufs:
+        raise ValueError("Init does not match the UFS profile")
     return raw
 
 
-def pack(build, init, audit, output, core_watchdog=False, pinctrl=False):
+def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
-    raw = verify(build, init, core_watchdog, pinctrl)
+    raw = verify(build, init, core_watchdog, pinctrl, ufs)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
-    trial = "ram-sleep-3" if pinctrl else "ram-sleep-2" if core_watchdog else "ram-sleep-1"
+    version = 4 if ufs else 3 if pinctrl else 2 if core_watchdog else 1
+    trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline + " reboot=warm"}
@@ -140,6 +171,7 @@ if __name__ == "__main__":
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--core-watchdog", action="store_true")
     profile.add_argument("--pinctrl", action="store_true")
+    profile.add_argument("--ufs", action="store_true")
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

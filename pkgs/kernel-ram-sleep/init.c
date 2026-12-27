@@ -17,6 +17,9 @@ static int logfd;
 #ifdef SHIBA_PINCTRL
 #include "pinctrl.h"
 #endif
+#ifdef SHIBA_UFS
+#include "ufs.h"
+#endif
 
 static bool read_attr(const char *path, const char *expected)
 {
@@ -124,6 +127,10 @@ static bool run(void)
 	if (!check_pins(PIN_DRIVER, 0))
 		return false;
 #endif
+#ifdef SHIBA_UFS
+	if (!check_ufs(0))
+		return false;
+#endif
 	for (unsigned int i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
 		long start, elapsed;
 		bool idle = !strcmp(stages[i].mode, "none");
@@ -158,6 +165,10 @@ static bool run(void)
 #endif
 #ifdef SHIBA_PINCTRL
 		if (!check_pins(PIN_DRIVER, i + 1))
+			return false;
+#endif
+#ifdef SHIBA_UFS
+		if (!check_ufs(i + 1))
 			return false;
 #endif
 		if (elapsed < (idle ? 1900 : 4500) || elapsed > 8500 ||

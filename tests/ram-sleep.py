@@ -57,10 +57,11 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([123]) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1234]) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
-    core = version[1] in ("2", "3")
-    pins = version[1] == "3"
+    core = int(version[1]) >= 2
+    pins = int(version[1]) >= 3
+    ufs = version[1] == "4"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
         providers = runpy.run_path(str(helper))["providers"]()
@@ -68,6 +69,13 @@ def report(capture):
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING: CPU:|Oops:|"
                               r"shiba-wdt-handoff: (?:expired|stopped|refused)", line)
                     for line in window), "Unexpected kernel or watchdog event")
+    if ufs:
+        require(sum("Shiba first-probe read-only policy" in line for line in window) == 4,
+                "Missing per-disk read-only policy")
+        failure = re.compile(r"(?i)(?:ufs|scsi|sd \d+:|I/O error).*(?:failed|error|timed out|"
+                             r"timeout|recovery|aborting|reset and restore|rejecting I/O)")
+        require(not any(failure.search(line) or "I/O error" in line for line in window),
+                "Unexpected storage event")
     feeds = [line for line in window if line.startswith("shiba-wdt-handoff: feed=")]
     pings = [line.removeprefix(DRIVER) for line in window if "SHIBA_WDT_PING_WRITE" in line]
     if core:
@@ -83,6 +91,20 @@ def report(capture):
     records = [line.removeprefix(DRIVER) for line in window if line.startswith(
         ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:"))
         or "SHIBA_WDT_" in line or "shiba-cl0:" in line or "shiba-ram-pins:" in line]
+    if ufs:
+        first_read = records.index("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
+        setup = records[:first_read]
+        mux = [line for line in setup if line.startswith("shiba-ram-ufs: gph5-")]
+        vcc = [line for line in setup if line.startswith("shiba-ram-ufs: gpp0-1 ")]
+        require(len(mux) == 2 and vcc, "Missing UFS pin or VCC setup")
+        for line, pin in zip(mux, (1, 0)):
+            require(re.fullmatch(rf"shiba-ram-ufs: gph5-{pin} mux=(?:[0-9]|1[0-5])->2", line),
+                    "Invalid UFS pin setup")
+            records.remove(line)
+        for index, line in enumerate(vcc):
+            require(re.fullmatch(r"shiba-ram-ufs: gpp0-1 enable=[01]->1", line) and
+                    (not index or line.endswith("1->1")), "Invalid VCC enable")
+            records.remove(line)
     if core:
         # Any watchdog-core startup reloads precede the handoff to PID 1.
         while records and records[0].startswith("SHIBA_WDT_PING_WRITE "):
@@ -101,6 +123,8 @@ def report(capture):
         reload(False)
     if pins:
         expect("shiba-ram-init: pins step=0 controllers=13 banks=56")
+    if ufs:
+        expect("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
     elapsed, timers, drops = [], [], []
     for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
         expect(f"shiba-ram-init: step={step} test={mode}")
@@ -109,6 +133,9 @@ def report(capture):
             samples = [core_sample(events)]
             require(samples[0][2] >= 58, "Watchdog was not refreshed")
         expect("PM: suspend entry (s2idle)")
+        if ufs and step > 1:
+            expect("shiba-ram-ufs: device suspend active and idle")
+            expect("shiba-ram-ufs: host suspend active and idle")
         if core and step > 1:
             samples.append(core_sample(events))
             expect(f"shiba-cl0: suspend left={samples[-1][2]}")
@@ -121,6 +148,9 @@ def report(capture):
         if core and step > 1:
             samples.append(core_sample(events))
             expect(f"shiba-cl0: resume left={samples[-1][2]}")
+        if ufs and step > 1:
+            expect("shiba-ram-ufs: host resume active and idle")
+            expect("shiba-ram-ufs: device resume active and idle")
         if step > 3:
             wake = re.fullmatch(rf"shiba-ram-sleep: attempt={step-3} entered=1 "
                                 rf"elapsed_ms=(\d+) wakes={step-3}", next(events, ""))
@@ -140,6 +170,8 @@ def report(capture):
             drops.append(countdown(samples))
         if pins:
             expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
+        if ufs:
+            expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
@@ -148,6 +180,8 @@ def report(capture):
     if pins:
         watchdog.update(controllers=len(providers), banks=sum(map(len, providers.values())),
                         callback_pairs=4 * len(providers))
+    if ufs:
+        watchdog.update(ufs_disks_ro=4, ufs_reads=7, ufs_pm_cycles=5)
     return {**watchdog, "controls_ms": elapsed[:3],
             "timer_ms": timers, "round_trip_ms": elapsed[3:]}
 

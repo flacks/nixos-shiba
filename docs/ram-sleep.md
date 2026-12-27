@@ -1,9 +1,10 @@
 # Shiba suspend-to-idle in RAM
 
-The Pixel 8 completed three timer wakes in each of three Linux 7.3-rc7
-builds. The second build added the installed watchdog driver. The third
+Four Linux 7.3-rc7 builds each completed three timer wakes on the
+Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
-after sleep. These tests establish a baseline for the
+after sleep. The fourth paused and resumed read-only storage with
+the UFS link powered. These tests establish a baseline for the
 [Wi-Fi client](wlan-driver.md#cold-start-and-station-pause).
 The installed system still runs with suspend disabled.
 
@@ -11,8 +12,9 @@ The installed system still runs with suspend disabled.
 
 The [first test](https://git.4ray.co/jean/linux-shiba/src/commit/05a52b68d72e1270bf45b4768153b93f11eb02c2/drivers/soc/samsung/shiba-ram-s2idle.c)
 uses a running architectural timer and the bounded CL0 watchdog
-handoff. The [configuration](../pkgs/kernel-ram-sleep/config)
-excludes block devices, PCI, networking, USB, CPUIdle and modules.
+handoff. The [common configuration](../pkgs/kernel-ram-sleep/config)
+excludes PCI, networking, USB, CPUIdle and modules. The first three
+profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts one [static executable](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
@@ -87,6 +89,50 @@ to test failed-probe cleanup in the Samsung driver. A partial probe
 can leave banks without ranges. The driver now removes only the
 ranges it added.
 
+## Read-only UFS setup
+
+The [fourth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/b6309b8e66a6b2d41c52a6bae335a520fa155972/drivers/ufs/core/ufshcd.c)
+brings up the [UFS host](ufs-read-only-stage71.md) without USB. The
+watchdog adapts the PMU node before UFS checks the stock topology.
+The [storage configuration](../pkgs/kernel-ram-sleep/ufs.config) selects
+the shared disk read-only policy and SCSI filter before DMA. All write
+exceptions, SG, BSG, RPMB and inline encryption stay disabled. UFS
+initialization and normal shutdown still change device and link state.
+
+The first attempt left both the pins and VCC alone. UFS failed link
+startup. Applying the two stock HSI2 pin groups alone also failed.
+Both attempts stopped before any test read or suspend. On the second
+attempt, reference clock GPH5-0 went from function 1 to 2 and reset
+GPH5-1 was already at function 2.
+
+The working image also enables the stock fixed regulator. Its RAM
+device tree adds `regulator-boot-on` to avoid an initial low request
+and `regulator-always-on` to keep the supply enabled. The GPIO
+driver permits only GPP0-1 on the verified controller to be driven
+high. It checks the function and data registers after setup. Pin
+configuration is limited to the nine stock fields on GPH5-0 and GPH5-1.
+These checks concern digital controls. They do not measure rail voltage.
+
+The UFS device and host callbacks require the synchronous RAM test
+owner, an operational host, an active device and link, and no
+outstanding requests. The SCSI layer quiesces and resumes I/O. The
+test keeps the link active because even UFS power level zero reaches
+the vendor reset hook. It leaves the clocks and PHY running, prevents
+runtime suspend and skips the periodic UFS RTC update.
+
+[PID 1](../pkgs/kernel-ram-sleep/ufs.h) verifies all four LUNs by
+controller, SCSI address, size, logical sector size and read-only state.
+It checks the device number of the opened block node. Each sample uses
+one 4096-byte `O_DIRECT` read at LBA 1 on LUN 0. The GPT signature
+must match and all bytes must equal the first sample held in RAM.
+The block counters must advance by one read and eight 512-byte sectors.
+Any writes, discards, flushes or outstanding I/O fail the check.
+No partitions are mounted and no header contents are logged.
+
+Run `python3 -IB tests/ram-ufs.py` for the direct-read model and
+`python3 -IB tests/ram-ufs-pins.py "$linux"` for the compiled pin and GPIO
+policies. The host tests use synthetic disk metadata and a scratch file.
+
 ## Reproduce the build
 
 Use the kernel revision and builder option for the desired test.
@@ -96,6 +142,7 @@ Use the kernel revision and builder option for the desired test.
 | Boot feeder | `05a52b68d72e1270bf45b4768153b93f11eb02c2` | Omit |
 | Watchdog core | `f171a37b11b61773ba8e49e2be1209a95dd3bd23` | `--core-watchdog` |
 | Pin controllers | `00e4841747e528243c23d842986e7c356e850930` | `--pinctrl` |
+| Read-only UFS | `b6309b8e66a6b2d41c52a6bae335a520fa155972` | `--ufs` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -110,18 +157,19 @@ repositories.
 export CROSS_COMPILE=aarch64-unknown-linux-gnu-
 export STATIC_LIBDIR=/absolute/path/to/arm64-static-libc/lib
 work=$(mktemp -d)
-bash tools/shiba-ram-sleep-build.sh --pinctrl "$linux" "$work/build" "$audit" "$work/boot.img"
+bash tools/shiba-ram-sleep-build.sh --ufs "$linux" "$work/build" "$audit" "$work/boot.img"
 ```
 
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each of the last two profiles.
+access. Two clean builds matched for each of the last three profiles.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
 | Boot feeder | 2,359,296 | `1a09c3d70c43b4ef638eab893ed4be54315657a50fb6f86dda0a9b8e118bc4cd` |
 | Watchdog core | 2,387,968 | `5fed75d01bb4a0049b632be3ad69dccebb80158670d1314fbcc0889d3d970c47` |
 | Pin controllers | 2,387,968 | `5a01ca740f076e24a76e0da6149787d6658fcb7aa12ece14ff2059444a88cc06` |
+| Read-only UFS | 2,805,760 | `647bd5fbc535179d78600c5b3e5048cbf56adbb1e72efe2dec629cf0d630bcd7` |
 
 ## Handset results
 
@@ -138,8 +186,8 @@ For one private UART capture starting before the RAM kernel and
 ending after the installed kernel starts, run
 `python3 -IB tests/ram-sleep.py "$capture"`. The checker requires
 ordered control and wake records, watchdog observations and a normal
-restart. For either core watchdog profile it also checks the duration between
-counter samples against the 24.576 MHz source divided by 176 and
+restart. When the watchdog core is enabled it also checks the duration
+between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. The output contains only measurements.
 
@@ -205,13 +253,44 @@ interface reported zero errors and drops. DNS, HTTPS, time synchronization
 and the USB management route passed. All 36 boot ranges, misc and both
 slot records matched the preflight.
 
+### Read-only UFS
+
+Two separate RAM boots used the same image. On each boot GPP0-1
+read low, then high after the driver selected output high. A second
+enable request read high before and after. GPH5-0 switched from 1 to
+2 and GPH5-1 stayed at 2. Both links reached HS-G4 on two lanes.
+
+| Stage | Timer to wake, run 1 / 2 | Complete state write, run 1 / 2 | Counter decrease, run 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Freezer control | — | 5155 / 5155 ms | 5639 / 5639 |
+| Device control | — | 5247 / 5247 ms | 5741 / 5741 |
+| Platform control | — | 5399 / 5399 ms | 5908 / 5908 |
+| Idle 1 | 2010 / 2010 ms | 2313 / 2313 ms | 2542 / 2542 |
+| Idle 2 | 2010 / 2014 ms | 2308 / 2308 ms | 2536 / 2536 |
+| Idle 3 | 2014 / 2026 ms | 2308 / 2308 ms | 2535 / 2536 |
+
+On each boot the host and device completed five suspend/resume
+pairs. All four LUNs were read-only at every check. The seven reads
+per boot matched within that boot. Counters showed zero writes,
+discards and flushes. The serial checker rejected both failed
+startup attempts and 41 altered versions of each successful capture.
+
+After both restarts, B unlocked automatically and Wi-Fi reconnected.
+The phone sent 729 and 325 Mbit/s and received 911 and 881 Mbit/s
+on the local peer, respectively. Both checks passed DNS and HTTPS,
+with zero wireless interface errors or drops. Time synchronized,
+USB management worked and all 36 boot ranges, misc and both slot
+records matched the preflight on each return.
+
 ### Remaining work
 
-The installed kernel still disables suspend. Registration alone leaves
-pin retention, interrupt delivery and physical wake untested. The
-next storage experiment needs to separate the [UFS handoff](ufs-read-only-stage71.md)
-from USB and preserve the inherited supply before enabling the
-storage controller. Keep the root in RAM for read-only tests.
+The installed kernel still disables suspend. The next storage test
+should keep the root in RAM and VCC on, request explicit UFS Hibern8
+entry and exit and repeat the same read checks. The Zuma driver flags
+automatic Hibern8 as broken. Neither link power saving nor recovery
+of a mounted writable root has been tested here.
+
 Before adding PCI, account for shared clocks with UFS and the Wi-Fi
 host's [active-host suspend guard](wlan-host.md#suspend-guard).
-CPU residency, battery draw, firmware sleep and Wi-Fi resume remain open.
+Pad retention, external interrupt delivery, physical wake, CPU
+residency, battery draw, firmware sleep and Wi-Fi resume remain open.
