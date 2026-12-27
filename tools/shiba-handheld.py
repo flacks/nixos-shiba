@@ -353,6 +353,13 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Unexpected USB reconnect driver")
     if not wlan_awake and b"shiba_wifi_awake\0" in raw:
         raise ValueError("Unexpected awake activation")
+    drain = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
+             b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
+    if (raw.count(b"shiba wlan: packet drain ") != int(wlan_awake) or
+            (wlan_awake and drain not in raw) or ("shiba_rx_drain" in symbols) != wlan_awake):
+        raise ValueError("Unexpected DHD packet drain")
+    if wlan_awake:
+        offset("shiba_rx_drain")
     for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
                  "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
                  "shiba_ufs_check_freeze"):

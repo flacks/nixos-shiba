@@ -329,6 +329,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 else:
                     markers.extend((name, "Unexpected DHD driver") for name in
                                    (b"pcieh\0", b"bcmdhd\0", b"shiba_wifi_activate\0"))
+            drain = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
+                     b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
+            markers.append((drain, "Unexpected DHD packet drain"))
+            if awake:
+                markers.append((drain.replace(b"errors=", b"status="), "Unexpected DHD packet drain"))
             markers.append((b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu",
                             "Unexpected UFS freezer observation"))
             queue_marker = b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
@@ -344,6 +349,7 @@ with tempfile.TemporaryDirectory() as tmp:
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
+                        (awake and marker == drain) or
                         error.startswith("Missing DHD") or
                         (freezer and (error == "Unexpected UFS freezer observation" or marker in (queue_marker, retained, wlun))) or
                         (attach and marker == b"preflight entering PCI setup") or

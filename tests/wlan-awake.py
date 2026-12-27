@@ -18,6 +18,10 @@ awake = runpy.run_path(str(ROOT / "tools/shiba-wlan-awake.py"))
 wifi = activation["wifi"]
 client = activation["client"]
 regdb = activation["regdb"]
+DRAIN_MARKER = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
+                b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
+DRAIN = ("[  104.706330] shiba wlan: packet drain refs=1 packets=1024 pool=1024 pending=0 "
+         "maps=3456 unmaps=3456 tx_bytes=0 bidir_bytes=0 errors=0\n")
 
 # The host fixture never touches real system services, controls or firmware.
 MODEL = r"""
@@ -69,6 +73,7 @@ printf() {
                 rmdir "$root/sys/bus/pci/drivers/pcieh"
                 rm "$root/radio/driver" "$root/sys/class/net/wlan0"
                 if test "$fault" != irq; then rm "$root/radio/msi_irqs/1"; fi
+                command printf '%s' "$drain" >>"$root/log"
                 echo 'shiba wlan: radio released' >>"$root/log"
             else
                 test /proc/self/fd/1 -ef "$port/link"
@@ -102,7 +107,7 @@ class Awake(unittest.TestCase):
         self.ops = self.base.write("ops")
         self.payload = wifi["activation"](self.base.args, client)[1]
 
-    def run_script(self, action, number=1, *, fault="", fail=False, locks=()):
+    def run_script(self, action, number=1, *, fault="", fail=False, locks=(), drain=DRAIN):
         guard = wifi["HELD_RADIO_GUARD" if locks else "RADIO_GUARD"]
         stage = wifi["activation_stage"](regdb, client) if action == "start" else ""
         command = awake["operation"](action, number, guard, stage, held=bool(locks))
@@ -117,7 +122,8 @@ class Awake(unittest.TestCase):
         payload = self.payload if action == "start" else b""
         result = subprocess.run(["bash", "-c", MODEL + command, "shiba-freezer", *map(str, fds)],
                                 pass_fds=fds, input=payload, timeout=15,
-                                env={"root": str(self.root), "fault": fault, "PATH": os.environ["PATH"]},
+                                env={"root": str(self.root), "fault": fault, "drain": drain,
+                                     "PATH": os.environ["PATH"]},
                                 capture_output=True)
         self.assertEqual(result.stdout, b"")
         self.assertEqual(self.base.path.read_bytes(), self.base.original)
@@ -137,6 +143,7 @@ class Awake(unittest.TestCase):
     def test_relay(self):
         with (self.root / "config").open("a") as stream:
             stream.write("CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n")
+        self.base.write("Image", activation["notes"] + DRAIN_MARKER)
         self.assertTrue(self.relay("awake-start", 2)["activated"])
         command, data = self.base.remote.call_args.args
         self.assertEqual(data, self.payload)
@@ -150,6 +157,21 @@ class Awake(unittest.TestCase):
         self.assertIn("ram_idle", command[-1])
         self.assertNotIn("reg reload", command[-1])
         self.base.get.assert_not_called()
+
+    def test_relay_requires_one_packet_drain_marker(self):
+        with (self.root / "config").open("a") as stream:
+            stream.write("CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n")
+        for marker in (b"", DRAIN_MARKER * 2, DRAIN_MARKER.rstrip(),
+                       DRAIN_MARKER.replace(b"pool=%u", b"pool=%d"),
+                       DRAIN_MARKER + b"shiba wlan: packet drain old\n"):
+            self.base.write("Image", activation["notes"] + marker)
+            for action in ("awake-start", "awake-stop"):
+                with self.subTest(action=action, marker=marker):
+                    self.base.remote.reset_mock()
+                    with self.assertRaises(ValueError):
+                        self.relay(action)
+                    self.assertEqual(self.base.remote.call_count, 1)
+                    self.base.get.assert_not_called()
 
     def test_relay_separation(self):
         for action in ("awake-start", "awake-stop"):
@@ -227,6 +249,52 @@ class Awake(unittest.TestCase):
         self.log.write_bytes(self.log.read_bytes().replace(b"cycle=1", b"cycle=3"))
         self.run_script("start", 2, fail=True)
         self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US", "release", "stop"])
+
+    def test_empty_packet_pool(self):
+        self.run_script("start")
+        self.run_script("stop", drain=DRAIN.split("] ")[1].replace("1024", "0").replace("3456", "1"))
+        self.run_script("start", 2)
+        self.run_script("stop", 2, drain=DRAIN.replace("packets=1024", "packets=-5"))
+
+    def test_freezer_stop_requires_packet_drain(self):
+        self.run_script("start")
+        with self.worker_locks() as locks:
+            self.run_script("stop", locks=locks, drain="", fail=True)
+        self.assertTrue((self.root / "run/shiba-station/awake-attempt").is_dir())
+
+    def test_packet_drain_fields(self):
+        self.run_script("start")
+        self.run_script("stop")
+        log = self.log.read_text()
+        for bad in (
+            "", DRAIN * 2, DRAIN.rstrip() + " extra\n", DRAIN.replace(" pending=0", ""),
+            DRAIN.replace("refs=1", "refs=2"), DRAIN.replace("packets=1024", "packets=x"),
+            DRAIN.replace("1024", "-1"), DRAIN.replace("3456", "0"), DRAIN.replace("3456", "x"),
+            DRAIN.replace("unmaps=3456", "unmaps=3455"),
+            DRAIN.replace("maps=3456 unmaps=3456", "maps=9007199254740992 unmaps=9007199254740993"),
+            DRAIN + DRAIN.replace("refs=1", "refs=0"),
+            *(DRAIN.replace(field + "=0", field + "=1")
+              for field in ("pending", "tx_bytes", "bidir_bytes", "errors")),
+        ):
+            with self.subTest(report=bad):
+                self.log.write_text(log.replace(DRAIN, bad))
+                self.run_script("start", 2, fail=True)
+
+    def test_packet_drain_order(self):
+        for n in (1, 2):
+            self.run_script("start", n)
+            self.run_script("stop", n)
+        log = self.log.read_text()
+        active = "shiba wlan: activation complete\n"
+        released = "shiba wlan: radio released\n"
+        for bad in (
+            log.replace(active + DRAIN, DRAIN + active, 1),
+            log.replace(DRAIN + released, released + DRAIN, 1),
+            log.replace(DRAIN, "", 1).replace(DRAIN, DRAIN * 2),
+        ):
+            with self.subTest(log=bad):
+                self.log.write_text(bad)
+                self.run_script("start", 3, fail=True)
 
     def test_wrong_order(self):
         self.run_script("start", 2, fail=True)

@@ -15,6 +15,8 @@ kernel.overrideAttrs (old: {
     patch -d "$target" -p1 --fuzz=0 < ${./shiba-ram-carrier.patch}
     # Check enabled notifiers and keep the installed station unit inactive.
     patch -d "$target" -p1 --fuzz=0 < ${./shiba-awake.patch}
+    # Count streaming DMA and packet ownership only in restart test kernels.
+    patch -d "$target" -p1 --fuzz=0 < ${./shiba-packet-drain.patch}
   '' else "");
 } // (if runtime then { } else {
   pname = "shiba-bcm4398-link-check";

@@ -46,22 +46,39 @@ test "$taint" = 0 || test "$taint" = 4
 previous=$((number - 1))
 attempt=$state/awake-attempt
 
-# Require an exact accounting of both the activation and explicit client
-# release, independent of the kernel's completed link stop count.
+# Pair each packet drain with its own activation and explicit release.
+# The last round may still be active when checking before a stop.
 verify_log() {
     dmesg | awk -v starts="$1" -v stops="$2" '
-        /MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0/ { ready++ }
-        /shiba wlan: firmware country verified/ { country++ }
-        /shiba wlan: activation complete/ { active++ }
-        /shiba wlan: radio released/ { released++ }
-        /MSI receiver stopped hwirq=471 mapped=0 restored=1/ { off++ }
-        /radio cycle=[0-9]+ irq=1 drained=1 restored=1/ {
+        function step(before, after) {
+            if (phase != before) exit 1
+            phase = after
+        }
+        # Keep the equals sign so large counters compare as exact strings.
+        function value(field) { return substr(field, index(field, "=")) }
+        BEGIN { phase = "idle" }
+        /MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0$/ {
+            step("idle", "ready")
+        }
+        /shiba wlan: firmware country verified$/ { step("ready", "country") }
+        /shiba wlan: activation complete$/ { step("country", "active") }
+        /shiba wlan: packet drain/ {
+            step("active", "drained")
+            sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "")
+            # packets is the signed DHD accounting sample, independent of pool.
+            if ($0 !~ /^shiba wlan: packet drain refs=1 packets=(0|-?[1-9][0-9]*) pool=(0|[1-9][0-9]*) pending=0 maps=[1-9][0-9]* unmaps=[1-9][0-9]* tx_bytes=0 bidir_bytes=0 errors=0$/ ||
+                value($9) != value($10)) exit 1
+        }
+        /shiba wlan: radio released$/ { step("drained", "released") }
+        /MSI receiver stopped hwirq=471 mapped=0 restored=1$/ { step("released", "off") }
+        /radio cycle=/ {
+            step("off", "idle")
             drained++
-            if (!index($0, "radio cycle=" drained " irq=1 drained=1 restored=1")) exit 1
+            if ($0 !~ ("radio cycle=" drained " irq=1 drained=1 restored=1$")) exit 1
         }
         END {
-            if (ready+0 != starts || country+0 != starts || active+0 != starts ||
-                released+0 != stops || off+0 != stops || drained+0 != stops) exit 1
+            if (drained+0 != stops || (phase != "idle" && phase != "active") ||
+                starts != stops + (phase == "active")) exit 1
         }'
 }
 

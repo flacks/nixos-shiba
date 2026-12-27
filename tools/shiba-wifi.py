@@ -550,6 +550,11 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     image = (kernel / "Image").read_bytes()
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
+    if action in AWAKE or action == "freezer-cycle":
+        drain = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
+                 b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
+        if image.count(b"shiba wlan: packet drain ") != 1 or drain not in image:
+            raise ValueError
     if action == "freezer-cycle":
         if (image.count(b"shiba-ufs: retained") != 1 or
                 b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n" not in image or

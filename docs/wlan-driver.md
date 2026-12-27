@@ -372,6 +372,38 @@ search path. Each stop releases DHD before removing PCI devices. The
 kernel requires interrupt delivery, a completed DMA drain, restored
 PCI configuration and PHY isolation before accepting another start.
 
+The awake and task-freezer builds add a per-attachment diagnostic to
+the Broadcom driver. Use matching versions of the USB image and
+workstation tools. Before each restart the tools check the kernel log
+for one `shiba wlan: packet drain` line between activation and radio
+release. They also check the order of MSI shutdown and the numbered
+PCIe stop. The packer and relay reject older trial kernels that lack
+the diagnostic.
+
+At detach the report requires one reference to the shared OS layer,
+empty NAPI and processing queues, equal nonzero counts of successful
+streaming DMA maps and unmaps, zero outstanding bytes in each effective
+DMA direction and no mapping errors. The driver maps RX buffers
+bidirectionally. The counters cover the OS layer’s streaming calls.
+Equal totals cannot prove individual buffer lifetimes or detect a
+device writing after unmap.
+
+The signed `packets` sample is informational. The RX pool worker
+allocates through `PKTGET` but shutdown purges the pool directly.
+The pool depth is sampled after the worker stops and before that purge.
+Some paths also use `PKTTONATIVE` for access to the socket buffer,
+which decrements the count. Keep both values when comparing boots.
+No packet contents, addresses or identifiers enter the report.
+
+To check the actual DMA wrappers and the relay without a handset, use
+the unpatched BCM4398 source pinned in `pkgs/bcm4398/source.nix`.
+
+```sh
+python3 -IB tests/wlan-packet-drain.py /path/to/unpatched/bcm4398
+python3 -IB tests/wlan-awake.py
+python3 -IB tests/wlan-freezer-relay.py
+```
+
 If a transition fails, save the diagnostic output privately and
 restart normally from the confirmed storage image. Avoid retrying
 a partial shutdown or manually clearing the attempt marker. The
@@ -930,6 +962,44 @@ The host model tested the separate WLUN drain deadline, failed
 quiesce, admission and resume, and a busy request bitmap lock at
 each callback. These checks exercise the cleanup paths. They do
 not model packet buffer lifetimes or DMA by the wireless controller.
+
+#### Packet drain comparison
+
+Two more USB boots ran the same eight rounds on the encrypted root.
+Each round started the radio, joined the network, checked DNS and HTTPS,
+transferred TCP data in both directions and stopped the radio. The
+awake control waited six seconds on the workstation between the stop
+and start commands. The other boot ran seven six-second task freezes
+with the four disk queues and device WLUN quiesced during each. The
+handset restarted the radio immediately after thaw. There was no
+extra diagnostic pause. Both boots kept UFS powered.
+
+| USB test | Streaming maps and matching unmaps | Release to activation | Pixel sent | Pixel received |
+| --- | ---: | ---: | ---: | ---: |
+| Awake | 2,889,793 | 12.04–12.94 s | 1.67 GB | 1.70 GB |
+| Task freezer | 2,927,450 | 9.41–9.68 s | 1.67 GB | 1.72 GB |
+
+The awake control includes separate USB commands for each step. The
+freezer worker runs on the phone and also checks the storage queues.
+The elapsed times include different amounts of work.
+
+UART and the kernel log agreed on all 16 packet reports. Each stop
+had empty receive queues, zero streaming byte balances, no mapping
+errors and 1,024 buffers in the reserve pool just before purge.
+The vendor packet count was negative in every report, including the
+first awake stop. All interfaces recorded zero errors and drops at
+the end of the transfers.
+
+All seven frozen observation windows had zero new UFS commands.
+Reading background status after thaws 2 and 5 advanced the management
+counter from 20 to 21 and then 22. Direct reads and the test file
+matched throughout. Both returns to the installed kernel unlocked
+and joined Wi-Fi automatically. The boot ranges, slot flags, station
+files and storage policies matched the initial checks.
+
+The earlier panic did not recur in this comparison. It remains
+unexplained. The aggregate checks cannot rule out a stale packet
+reference, a mismatched DMA target or an unrelated allocator fault.
 
 ### Boot path and local performance
 

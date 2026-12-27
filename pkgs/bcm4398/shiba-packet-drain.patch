@@ -1,0 +1,89 @@
+--- a/include/linux_osl.h
++++ b/include/linux_osl.h
+@@ -62,4 +62,5 @@
+ extern void osl_set_bus_handle(osl_t *osh, void *bus_handle);
+ extern void* osl_get_bus_handle(osl_t *osh);
++extern void shiba_rx_drain(osl_t *osh, uint pool, uint pending);
+ #ifdef DHD_MAP_LOGGING
+ extern void osl_dma_map_dump(osl_t *osh);
+--- a/linux_osl_priv.h
++++ b/linux_osl_priv.h
+@@ -175,4 +175,10 @@
+ 	spinlock_t bpaccess_lock_r;
+ 	spinlock_t bpaccess_lock_w;
++
++	/* Zeroed per PCI attachment by osl_attach(). */
++	atomic64_t shiba_maps, shiba_unmaps;
++	atomic64_t shiba_tx_bytes, shiba_bidir_bytes;
++	atomic_t shiba_map_errors;
++	uint shiba_pool, shiba_pending;
+ };
+ 
+--- a/dhd_linux_rx.c
++++ b/dhd_linux_rx.c
+@@ -1710,4 +1710,9 @@
+ 	 * spin lock, so no need to take separate lock
+ 	 */
++	/* PKTGET charged these to OSL. The direct purge below bypasses
++	 * PKTFREE. Snapshot the pool and both NAPI queues after worker stop.
++	 */
++	shiba_rx_drain(dhd->pub.osh, skb_queue_len(&rx_pool->skb_q),
++		skb_queue_len(&dhd->rx_napi_queue) + skb_queue_len(&dhd->rx_process_queue));
+ 	skb_queue_purge(&rx_pool->skb_q);
+ 	rx_pool->max_size = 0;
+--- a/linux_osl.c
++++ b/linux_osl.c
+@@ -303,4 +303,11 @@
+ 
+ void
++shiba_rx_drain(osl_t *osh, uint pool, uint pending)
++{
++	osh->shiba_pool = pool;
++	osh->shiba_pending = pending;
++}
++
++void
+ osl_detach(osl_t *osh)
+ {
+@@ -327,4 +334,12 @@
+ 
+ 	ASSERT(osh->magic == OS_HANDLE_MAGIC);
++	/* Aggregate counts only. Never log DMA addresses or packet contents. */
++	_printk(KERN_INFO "shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
++		"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n",
++		atomic_read(&osh->cmn->refcount), atomic_read(&osh->cmn->pktalloced),
++		osh->shiba_pool, osh->shiba_pending,
++		atomic64_read(&osh->shiba_maps), atomic64_read(&osh->shiba_unmaps),
++		atomic64_read(&osh->shiba_tx_bytes), atomic64_read(&osh->shiba_bidir_bytes),
++		atomic_read(&osh->shiba_map_errors));
+ 	atomic_sub(1, &osh->cmn->refcount);
+ 	if (atomic_read(&osh->cmn->refcount) == 0) {
+@@ -1374,7 +1389,15 @@
+ 	if (ret) {
+ 		OSL_PRINT(("%s: Failed to map memory\n", __FUNCTION__));
++		atomic_inc(&osh->shiba_map_errors);
+ 		PHYSADDRLOSET(ret_addr, 0);
+ 		PHYSADDRHISET(ret_addr, 0);
+ 	} else {
++		atomic64_inc(&osh->shiba_maps);
++		if (dir == DMA_TX)
++			atomic64_add(size, &osh->shiba_tx_bytes);
++		else if (dir == DMA_RXTX)
++			atomic64_add(size, &osh->shiba_bidir_bytes);
++		else
++			atomic_inc(&osh->shiba_map_errors);
+ 		PHYSADDRLOSET(ret_addr, map_addr & 0xffffffff);
+ 		PHYSADDRHISET(ret_addr, (map_addr >> 32) & 0xffffffff);
+@@ -1416,4 +1439,12 @@
+ 	DHD_DMA_UNMAP_SINGLE(osh->pdev, (uint32)pa, size, dir);
+ #endif /* BCMDMA64OSL */
++
++	atomic64_inc(&osh->shiba_unmaps);
++	if (dir == DMA_TX)
++		atomic64_sub(size, &osh->shiba_tx_bytes);
++	else if (dir == DMA_RXTX)
++		atomic64_sub(size, &osh->shiba_bidir_bytes);
++	else
++		atomic_inc(&osh->shiba_map_errors);
+ 
+ 	DMA_UNLOCK(osh);
