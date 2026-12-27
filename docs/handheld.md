@@ -3968,11 +3968,46 @@ of screen blanking, shutdown and wake behavior to a separate test.
 
 ### Read-only battery gauge
 
-Use the separate `gaugeKernel` on an awake Pixel with USB SSH connected.
+The regular `--development-root` USB image registers the read-only
+MAX77759 on its own. A built-in late initcall looks up the replacement
+HSI2C11 adapter by its device tree node. It requests one client at
+`0x36` only on the matching board and adapter. It drops an unbound
+client and leaves an occupied address alone. Absence or failure of
+the gauge does not gate USB or the disk unlock. The development
+ramdisk, passphrase recovery and Wi-Fi test kernels keep their
+separate roles.
+
+On the installed system, read `/sys/class/power_supply/shiba-battery`.
+For instance, `capacity` gives percent, `temp` tenths of a degree
+Celsius, `voltage_now` microvolts and `current_now` signed microamps.
+With a freshly booted Pixel connected to the pinned USB host, check
+all seven properties and the port controller without changing either
+client.
+
+```sh
+umask 077
+ssh "$pixel" sh -s -- --registered < tools/shiba-gauge.sh > "$HOME/shiba-private/dev-gauge-report"
+python3 -B tests/handheld-gauge-report.py --registered --report "$HOME/shiba-private/dev-gauge-report"
+```
+
+Existing USB pairings keep their original image until updated.
+Save the verified pairing first. Update the image and both pinned
+digests (image and kernel configuration) together. Verify the boot
+and recovery checksums, then test the [paired restart](#button-free-restart-from-nixos).
+
+The Pixel 8 registered the gauge once on each of two development boots,
+including a paired restart. Four samples per boot passed the checks
+for all seven properties. The client stayed bound, the USB controller
+reported zero errors and both 1 MiB transfers matched. This driver
+only reads the gauge. It does not configure charging.
+
+#### Manual gauge qualification
+
+Use the separate `gaugeKernel` to test manual registration and removal.
 It keeps the development root unlock and ramdisk. It adds
 `CONFIG_BATTERY_MAX17042=y` and `CONFIG_SHIBA_MAX77759_GAUGE=y`. The
 USB port controller and battery gauge share HSI2C11. Only the port
-controller is active at boot.
+controller is active at boot on this manual profile.
 
 ```sh
 rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.developmentRootRamdisk")

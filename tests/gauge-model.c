@@ -22,10 +22,10 @@ enum {
 	I2C_FUNC_I2C, MAXIM_DEVICE_TYPE_MAX77759
 };
 #define GFP_KERNEL 0
-#define __free(name)
+#define __free(name) __attribute__((cleanup(put_##name)))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
-#define IS_ERR(p) ((void *)(p) == (void *)-ENOMEM)
-#define PTR_ERR(p) (-ENOMEM)
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
 #define dev_err_probe(dev, ret, ...) (ret)
 #define dev_info(...) ((void)0)
 #define dev_fwnode(dev) ((dev)->of_node)
@@ -34,10 +34,16 @@ enum {
 #define READ_ONCE(value) (value)
 #define IS_ENABLED(value) (value)
 #define CONFIG_SHIBA_MAX77759_GAUGE 1
+#define CONFIG_SHIBA_MAX77759_AUTO 1
+#define __init
+#define late_initcall_sync(fn) static int (*const boot_probe)(void) = fn
+#define dev_warn(...) ((void)0)
+#define I2C_BOARD_INFO(id, address) .type = id, .addr = address
 
-struct device_node { int unused; };
+struct device_node { unsigned refs; };
 struct device { struct device_node *of_node; void *data; };
-struct i2c_adapter { struct device dev; };
+struct i2c_adapter { struct device dev; const char *name; };
+struct i2c_board_info { const char *type; unsigned addr; };
 struct i2c_device_id { const char *name; };
 struct i2c_client {
 	struct device dev;
@@ -83,10 +89,25 @@ static int failing = -1;
 
 static struct device_node *of_find_node_by_path(const char *path)
 {
+	struct device_node *node;
+
 	if (!strcmp(path, "/usi@10cb00c0/i2c@10cb0000"))
-		return missing_bus ? NULL : &bus;
-	assert(!strcmp(path, "/hsi2c@10CB0000/max77759fg@36"));
-	return missing_node ? NULL : &stock;
+		node = missing_bus ? NULL : &bus;
+	else {
+		assert(!strcmp(path, "/hsi2c@10CB0000/max77759fg@36"));
+		node = missing_node ? NULL : &stock;
+	}
+	if (node)
+		node->refs++;
+	return node;
+}
+
+static void put_device_node(struct device_node **node)
+{
+	if (*node) {
+		assert((*node)->refs);
+		(*node)->refs--;
+	}
 }
 
 static bool of_machine_is_compatible(const char *name)
@@ -191,6 +212,125 @@ static int route(struct i2c_client *client, const struct i2c_device_id *id)
 	return 1; /* normal driver */
 }
 
+/* The core can register a client even if its synchronous probe failed. */
+static struct i2c_adapter boot_bus = {
+	.dev.of_node = &bus, .name = "zuma-hsi2c-adapter-only",
+};
+static struct i2c_client boot_client;
+static bool absent, busy;
+static char events[96];
+
+static void record(const char *event)
+{
+	assert(strlen(events) + strlen(event) < sizeof(events));
+	strcat(events, event);
+}
+
+static struct i2c_adapter *of_get_i2c_adapter_by_node(struct device_node *node)
+{
+	assert(node == &bus && node->refs);
+	record("get");
+	return absent ? NULL : &boot_bus;
+}
+
+static void i2c_put_adapter(struct i2c_adapter *adapter)
+{
+	assert(adapter == &boot_bus);
+	record(" put");
+}
+
+static struct i2c_client *i2c_new_client_device(struct i2c_adapter *adapter,
+						const struct i2c_board_info *info)
+{
+	struct i2c_device_id id = { .name = info->type };
+	int ret;
+
+	assert(adapter == &boot_bus && !strcmp(info->type, "shiba-max77759-ro"));
+	assert(info->addr == 0x36);
+	record(" new");
+	if (busy)
+		return (struct i2c_client *)-EBUSY;
+	boot_client = (struct i2c_client){ .adapter = adapter, .addr = info->addr };
+	ret = route(&boot_client, &id);
+	assert(ret <= 0 && (ret == 0) == (supply != NULL));
+	return &boot_client;
+}
+
+static void device_lock(struct device *dev)
+{
+	assert(dev == &boot_client.dev);
+	record(" lock");
+}
+
+static bool device_is_bound(struct device *dev)
+{
+	assert(dev == &boot_client.dev);
+	record(" check");
+	return supply != NULL;
+}
+
+static void device_unlock(struct device *dev)
+{
+	assert(dev == &boot_client.dev);
+	record(" unlock");
+}
+
+static void i2c_unregister_device(struct i2c_client *client)
+{
+	assert(client == &boot_client && !supply);
+	record(" remove");
+}
+
+/* AUTO REGISTRATION */
+
+static void boot(const char *order, unsigned expected_reads, bool bound)
+{
+	supply = NULL;
+	reads = 0;
+	events[0] = '\0';
+	assert(!boot_probe());
+	assert(!strcmp(events, order));
+	assert(!bus.refs && !stock.refs);
+	assert(reads == expected_reads && !!supply == bound);
+}
+
+static void check_boot(void)
+{
+	const char *unbound = "get new lock check unlock remove put";
+
+	wrong_board = true;
+	boot("", 0, false);
+	wrong_board = false;
+	missing_bus = true;
+	boot("", 0, false);
+	missing_bus = false;
+	absent = true;
+	boot("get", 0, false);
+	absent = false;
+	boot_bus.dev.of_node = &stock;
+	boot("get put", 0, false);
+	boot_bus.dev.of_node = &bus;
+	boot_bus.name = "other";
+	boot("get put", 0, false);
+	boot_bus.name = "zuma-hsi2c-adapter-only";
+	busy = true;
+	boot("get new put", 0, false);
+	busy = false;
+	missing_node = true;
+	boot(unbound, 0, false);
+	missing_node = false;
+	failing = 0x21;
+	boot(unbound, 1, false);
+	failing = -1;
+	regs[0x21] = 0x6200;
+	regs[0x3c] = 0;
+	boot(unbound, 2, false);
+	regs[0x3c] = 11520;
+	boot("get new lock check unlock put", 2, true);
+	assert(chip.dev == &boot_client.dev && chip.task_period == 11520);
+	puts("Automatic gauge registration passed adapter, conflict, probe and cleanup checks.");
+}
+
 static void check(enum power_supply_property prop, unsigned reg, uint16_t raw, int expected)
 {
 	union power_supply_propval value;
@@ -284,4 +424,5 @@ int main(void)
 	check(POWER_SUPPLY_PROP_CHARGE_COUNTER, 0x4d, 32767, 65534000);
 	check(POWER_SUPPLY_PROP_CURRENT_NOW, 10, (uint16_t)-301, -94062);
 	puts("Shiba gauge passed probe guards, 256 register permissions, seven conversions and read errors.");
+	check_boot();
 }

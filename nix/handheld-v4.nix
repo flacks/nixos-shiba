@@ -6,6 +6,7 @@
 , storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false, storageMissing ? false, storageFallback ? false, storageReady ? false, storageGenerate ? false, storageFollow ? false, developmentRoot ? false
 , gauge ? false, sideKeys ? false, wlanPhyTest ? false, wlanRetainTest ? false, wlanReleaseTest ? false }:
 let
+  autoGauge = developmentRoot && !gauge && !sideKeys && !wlanPhyTest;
   generate = storageGenerate || storageFollow;
   ready = storageReady || generate;
   fallback = storageFallback || ready;
@@ -96,7 +97,8 @@ kernel.overrideAttrs (old: {
       ../patches/shiba-wlan-elbi.patch
       ../patches/shiba-wlan-perst.patch
     ] else [ ])
-    ++ (if gauge then [ ../patches/shiba-gauge.patch ] else [ ])
+    ++ (if gauge || autoGauge then [ ../patches/shiba-gauge.patch ] else [ ])
+    ++ (if autoGauge then [ ../patches/shiba-gauge-auto.patch ] else [ ])
     ++ (if wlanPhyTest then [
       ../patches/shiba-wlan-phy.patch
       ../patches/shiba-wlan-pll.patch
@@ -247,7 +249,8 @@ kernel.overrideAttrs (old: {
     ${if storageFollow then "bash scripts/config --enable SHIBA_STORAGE_FOLLOW_TEST" else ""}
     ${if developmentRoot then "bash scripts/config --enable SHIBA_DEVELOPMENT_UNLOCK --enable SYSCON_REBOOT_MODE --enable SHIBA_BOOTLOADER_REBOOT" else ""}
     ${if developmentRoot then "bash scripts/config --enable PCI --enable PCI_MSI --disable USB_PCI --disable VGA_ARB --disable PCIEPORTBUS --disable VIRTIO_PCI --disable PCI_HOST_GENERIC --enable SHIBA_WLAN_PCIE_SNAPSHOT" else ""}
-    ${if gauge then "bash scripts/config --enable BATTERY_MAX17042 --enable SHIBA_MAX77759_GAUGE" else ""}
+    ${if gauge || autoGauge then "bash scripts/config --enable BATTERY_MAX17042 --enable SHIBA_MAX77759_GAUGE" else ""}
+    ${if autoGauge then "bash scripts/config --enable SHIBA_MAX77759_AUTO" else ""}
     ${if sideKeys then "bash scripts/config --enable INPUT_KEYBOARD --enable KEYBOARD_GPIO --disable KEYBOARD_ATKBD" else ""}
     ${if wlanPhyTest then "bash scripts/config --enable SHIBA_WLAN_PHY_TEST" + (if wlanRetainTest then " --enable SHIBA_WLAN_RETAIN_TEST" else "") else ""}
     ${if wlanReleaseTest then "bash scripts/config --enable SHIBA_WLAN_RELEASE_TEST" else ""}

@@ -215,10 +215,14 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected embedded kernel image")
     for name in ("shiba_reserve_scanout", "shiba_register_scanout", "shiba_display_handoff_probe_init"):
         offset(name)
+    auto_gauge = development_root and not (gauge or side_keys or wlan_phy_test)
+    if ("shiba_fg_auto_init" in symbols) != auto_gauge:
+        raise ValueError("Unexpected automatic battery gauge registration")
+    has_gauge = gauge or auto_gauge
     for symbol in ("shiba_fg_desc", "shiba_fg_regmap", "shiba_fg_readable", "shiba_fg_writeable"):
-        if (symbol in symbols) != gauge:
+        if (symbol in symbols) != has_gauge:
             raise ValueError("Unexpected battery gauge driver")
-    if (b"shiba-max77759-ro\0" in raw) != gauge:
+    if (b"shiba-max77759-ro\0" in raw) != has_gauge:
         raise ValueError("Unexpected battery gauge client")
     if (("gpio_keys_probe" in symbols) != side_keys or
             ("gpio_keys_device_driver" in symbols) != side_keys or

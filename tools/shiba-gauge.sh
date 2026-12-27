@@ -1,9 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Temporarily register the read-only client on the --gauge development boot.
+# Read an existing gauge with --registered. Otherwise use a temporary client.
 set -eu
 
-[ "$#" -eq 0 ]
+case "$#:${1-}" in
+    0:) mode=temporary ;;
+    1:--registered) mode=registered ;;
+    *) echo 'usage: shiba-gauge.sh [--registered]' >&2; exit 2 ;;
+esac
 bus=/sys/bus/i2c/devices/i2c-20
 stock=/sys/firmware/devicetree/base/hsi2c@10CB0000/max77759fg@36
 tcpc=/sys/bus/i2c/devices/20-0025
@@ -32,13 +36,16 @@ remove_gauge() {
 [ "$(tr -d '\0' < "$stock/status")" = disabled ]
 [ "$(tr -d '\0' < "$stock/compatible")" = maxim,max77759 ]
 [ -d /sys/bus/i2c/drivers/max17042 ]
-[ ! -e "$client" ] && [ ! -e "$supply" ] && [ ! -e "$regs" ] || exit 1
-check_port
-# Only the Shiba-specific ID selects the restricted regmap.
-trap '' HUP INT TERM
-printf 'shiba-max77759-ro 0x36\n' > "$bus/new_device"
-trap 'remove_gauge' EXIT
-trap 'exit 1' HUP INT TERM
+if [ "$mode" = temporary ]; then
+    [ ! -e "$client" ] && [ ! -e "$supply" ] && [ ! -e "$regs" ] || exit 1
+    check_port
+    # Only the Shiba-specific ID selects the restricted regmap.
+    trap '' HUP INT TERM
+    printf 'shiba-max77759-ro 0x36\n' > "$bus/new_device"
+    trap 'remove_gauge' EXIT
+    trap 'exit 1' HUP INT TERM
+fi
+[ "$(cat "$client/name")" = shiba-max77759-ro ]
 [ "$(basename "$(readlink "$client/driver")")" = max17042 ]
 [ "$(readlink -f "$supply/device")" = "$(readlink -f "$client")" ]
 for prop in present capacity temp voltage_now current_now current_avg charge_counter; do
@@ -53,8 +60,13 @@ for i in 1 2 3 4; do
     sleep 0.2
 done
 check_port
-trap '' HUP INT TERM
-trap - EXIT
-remove_gauge
-check_port
-echo 'client removed, USB controller responsive'
+if [ "$mode" = temporary ]; then
+    trap '' HUP INT TERM
+    trap - EXIT
+    remove_gauge
+    check_port
+    echo 'client removed, USB controller responsive'
+else
+    [ -r "$supply/uevent" ] && [ -r "$regs" ] || exit 1
+    echo 'client retained, USB controller responsive'
+fi

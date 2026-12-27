@@ -19,7 +19,8 @@ release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
 side_keys = mode == "--side-keys"
-gauge = mode == "--gauge"
+auto_gauge = mode == "--development-root"
+gauge = mode == "--gauge" or auto_gauge
 development = mode == "--development-root" or side_keys or gauge or phy
 if stage or development:
     mode = "--storage-follow"  # Same kernel settings, different stage 1 and marker.
@@ -126,8 +127,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        auto = "shiba_fg_auto_init"
+        wrong = [s for s in symbols if not s.endswith(" " + auto)]
+        if not auto_gauge:
+            wrong.append(f"{base} t {auto}")
+        (altered / "System.map").write_text("\n".join(wrong) + "\n")
+        pack(dest, "Unexpected automatic battery gauge registration", kernel=altered)
+        shutil.copyfile(kernel / "System.map", altered / "System.map")
         if gauge:
-            for option in ("BATTERY_MAX17042", "SHIBA_MAX77759_GAUGE"):
+            options = ["BATTERY_MAX17042", "SHIBA_MAX77759_GAUGE"]
+            if auto_gauge:
+                options.append("SHIBA_MAX77759_AUTO")
+            for option in options:
                 (altered / "config").write_text(config.replace(f"CONFIG_{option}=y", ""))
                 pack(dest, "Unexpected v4 settings", kernel=altered)
             shutil.copyfile(kernel / "config", altered / "config")

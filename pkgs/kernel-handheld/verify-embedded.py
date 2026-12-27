@@ -36,7 +36,10 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
         expected["CONFIG_SHIBA_UFS_READY_TEST"] = "y"
     if ufs_geometry:
         expected["CONFIG_SHIBA_UFS_GEOMETRY_TEST"] = "y"
-    if gauge:
+    auto_gauge = development_root and not (gauge or side_keys or wlan_phy_test)
+    if auto_gauge:
+        expected["CONFIG_SHIBA_MAX77759_AUTO"] = "y"
+    if gauge or auto_gauge:
         if not development_root or side_keys or wlan_phy_test:
             raise ValueError("Unexpected v4 settings for battery gauge")
         expected.update(CONFIG_BATTERY_MAX17042="y", CONFIG_SHIBA_MAX77759_GAUGE="y")

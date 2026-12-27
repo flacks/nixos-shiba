@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise the Shiba gauge probe and the seven MAX17042 getter paths on the host."""
+"""Exercise gauge registration, probing and the seven MAX17042 getter paths."""
 
 from pathlib import Path
 import subprocess
@@ -41,10 +41,12 @@ def model(kernel):
     dispatch = section(source, "static int max17042_i2c_probe(",
                        "static int max17042_platform_probe(")
     guard = section(dispatch, '#if IS_ENABLED(CONFIG_SHIBA_MAX77759_GAUGE)', '#endif')
+    auto = section(source, '#if IS_ENABLED(CONFIG_SHIBA_MAX77759_AUTO)', '\n#endif')
     model = Path(__file__).with_name("gauge-model.c").read_text()
     return (model.replace("/* REGISTER DEFINITIONS */", "\n".join([*macros, registers]))
             .replace("/* DRIVER */", temperature + "".join(parts) + probe)
-            .replace("/* DISPATCH */", guard + "#endif"))
+            .replace("/* DISPATCH */", guard + "#endif")
+            .replace("/* AUTO REGISTRATION */", auto + "\n#endif"))
 
 
 if __name__ == "__main__":

@@ -32,9 +32,10 @@ def convert(rows, period):
                 CHARGE_COUNTER=signed(raw[0x4d]) * 1000 * (period // 0x1680))
 
 
-def verify(report):
+def verify(report, registered=False):
     lines = report.splitlines()
-    assert lines.pop() == "client removed, USB controller responsive"
+    action = "retained" if registered else "removed"
+    assert lines.pop() == f"client {action}, USB controller responsive"
     periods = {int(line[4:], 16) for line in lines if line.startswith("3c: ")}
     assert len(periods) == 1
     period = periods.pop()
@@ -102,12 +103,21 @@ def simulate(root, mode):
         prop = "supply/" + name.lower()
         file(prop, str(value))
         (root / prop).chmod(0o444)
-    if mode != "read-error":
+    if mode not in ("read-error", "registered-error"):
         file("supply/uevent", "DEVTYPE=power_supply\nPOWER_SUPPLY_NAME=shiba-battery\nPOWER_SUPPLY_TYPE=Battery\n" +
              "".join(f"POWER_SUPPLY_{k}={v}\n" for k, v in values.items()) + "POWER_SUPPLY_TYPE=Battery\n")
     (root / "supply/device").symlink_to(client)
     for path in ("sys/class/power_supply", "sys/kernel/debug/regmap/20-0036"):
         (root / path).mkdir(parents=True)
+
+    registered = mode.startswith("registered")
+    exists = registered and mode != "registered-missing"
+    if exists:
+        if mode == "registered-wrong":
+            file("device/name", "another-gauge")
+        (root / "device").rename(client)
+        (root / "supply").rename(root / "sys/class/power_supply/shiba-battery")
+        (root / "registers").rename(root / "sys/kernel/debug/regmap/20-0036/registers")
 
     script = (Path(__file__).resolve().parents[1] / "tools/shiba-gauge.sh").read_text()
     script = script.replace("/sys/", "./sys/").replace(
@@ -119,16 +129,25 @@ mv registers "$regs"''').replace('> "$bus/delete_device"', '''> "$bus/delete_dev
     mv "$client" device
     mv "$supply" supply
     mv "$regs" registers''')
-    proc = subprocess.run(["sh", "-s"], cwd=root, input=script, text=True,
+    command = ["sh", "-s", "--", "--registered"] if registered else ["sh", "-s"]
+    proc = subprocess.run(command, cwd=root, input=script, text=True,
                           capture_output=True, timeout=10)
-    assert (proc.returncode == 0) == (mode == "normal"), (mode, proc.stderr)
-    assert client.exists() == (mode == "occupied")
-    if mode in ("occupied", "fault"):
+    assert (proc.returncode == 0) == (mode in ("normal", "registered")), (mode, proc.stderr)
+    assert client.exists() == (exists or mode == "occupied")
+    if registered or mode in ("occupied", "fault"):
         assert not (root / bus / "new_device").exists()
         assert not (root / bus / "delete_device").exists()
     else:
         assert (root / bus / "new_device").read_text() == "shiba-max77759-ro 0x36\n"
         assert (root / bus / "delete_device").read_text() == "0x36\n"
+    if mode == "registered":
+        verify(proc.stdout, registered=True)
+        try:
+            verify(proc.stdout)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("accepted a retained client as temporary")
     if mode == "normal":
         verify(proc.stdout)
         double = proc.stdout.replace("3c: 1680", "3c: 2d00")
@@ -151,11 +170,13 @@ mv registers "$regs"''').replace('> "$bus/delete_device"', '''> "$bus/delete_dev
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--registered", action="store_true")
     args = parser.parse_args()
     if args.report:
-        verify(args.report.read_text())
+        verify(args.report.read_text(), args.registered)
     else:
-        for case in ("normal", "occupied", "fault", "unbound", "read-error"):
+        for case in ("normal", "occupied", "fault", "unbound", "read-error",
+                     "registered", "registered-error", "registered-wrong", "registered-missing"):
             with tempfile.TemporaryDirectory() as tmp:
                 simulate(Path(tmp), case)
-        print("Gauge sampler passed five registration and cleanup controls.")
+        print("Gauge sampler passed nine registration and cleanup controls.")
