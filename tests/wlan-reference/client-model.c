@@ -101,7 +101,13 @@ struct shiba_host {
 	struct shiba_wlan_msi msi;
 	struct pci_dev *client;
 	struct pci_driver *client_driver;
-	bool online, closing, lock, ram_restarted;
+	bool online, closing, lock;
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	bool ram_failed;
+	unsigned int ram_restarted;
+#else
+	bool ram_restarted;
+#endif
 	unsigned int ram_attempts, ram_passes, ram_stops;
 	struct {
 		u32 old, last;
@@ -166,6 +172,7 @@ static void writew(u16 v, void *p)
 	memcpy(p, &v, sizeof(v));
 }
 
+#define pr_err(...) ((void)0)
 #include "shiba-wlan-runtime.h"
 
 static void accept(bool child, int pos, int size, u32 value)
@@ -684,7 +691,7 @@ static void prepare_claim(unsigned int cycle)
 	h.client_driver = NULL;
 	h.online = true;
 	h.ram_attempts = h.ram_passes = h.ram_stops = cycle;
-	h.ram_restarted = cycle != 0;
+	h.ram_restarted = cycle;
 	root.bus_flags = child.bus_flags = PCI_BUS_FLAGS_NO_MSI;
 	port.bus = &root;
 	ep.vendor = ep.subsystem_vendor = 0x14e4;
@@ -727,10 +734,13 @@ static void test_ram_claim(unsigned int cycle)
 #endif
 	DENY(h.draining, true);
 	DENY(shiba_client_released, true);
-	DENY(h.ram_passes, 1 - cycle);
-	DENY(h.ram_attempts, 1 - cycle);
-	DENY(h.ram_restarted, !cycle);
-	DENY(h.ram_stops, 1 - cycle);
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	DENY(h.ram_failed, true);
+#endif
+	DENY(h.ram_passes, cycle ^ 1);
+	DENY(h.ram_attempts, cycle ^ 1);
+	DENY(h.ram_restarted, cycle ^ 1);
+	DENY(h.ram_stops, cycle ^ 1);
 #undef DENY
 	assert(!h.lock && h.ram_attempts == cycle && h.ram_passes == cycle);
 
@@ -847,7 +857,11 @@ static void check_pinned(bool idle)
 static void test_ram_radio(unsigned int cycle)
 {
 	enum { SUCCESS, NO_MASTER, NO_EVENT, NO_IRQ, LATE_IRQ, PENDING, NOT_IDLE,
-	       GATE_ERROR, LOST_DRAIN, LOST_IRQ, LOST_EVENT, LIVE_VECTOR };
+	       GATE_ERROR, LOST_DRAIN, LOST_IRQ, LOST_EVENT,
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	       FAILED_STOP, STALE_COUNT, EXHAUSTED,
+#endif
+	       LIVE_VECTOR };
 
 	for (int result = SUCCESS; result <= LIVE_VECTOR; result++) {
 		claim_msi(cycle);
@@ -889,6 +903,14 @@ static void test_ram_radio(unsigned int cycle)
 			h.radio_irq = false;
 		if (result == LOST_EVENT)
 			h.msi.event = false;
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+		if (result == FAILED_STOP)
+			h.ram_failed = true;
+		if (result == STALE_COUNT)
+			h.ram_restarted = cycle ^ 1;
+		if (result == EXHAUSTED)
+			h.ram_restarted = 8;
+#endif
 		if (result == LIVE_VECTOR)
 			writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_STATUS);
 		gate_error = result == GATE_ERROR;
@@ -980,8 +1002,19 @@ int main(void)
 {
 	test_guards();
 #ifdef RAM_CLIENT
-	test_ram_claim(0);
-	test_ram_claim(1);
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	const unsigned int cycles = 8;
+
+	/* Even matching counters must not permit a ninth client. */
+	prepare_claim(cycles);
+	assert(shiba_wlan_client_begin(&ep) < 0);
+	assert(!h.client && !h.client_driver && !h.lock && !writes);
+	assert(h.ram_passes == cycles && h.ram_attempts == cycles);
+#else
+	const unsigned int cycles = 2;
+#endif
+	for (unsigned int cycle = 0; cycle < cycles; cycle++)
+		test_ram_claim(cycle);
 #endif
 #ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
 	test_preflight();
@@ -996,9 +1029,10 @@ int main(void)
 	test_master();
 	test_quiesce();
 #ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
-	test_ram_radio(0);
-	test_ram_radio(1);
-	puts("PASS RAM radio claim, IRQ delivery, DMA drain and release on both enumerations");
+	for (unsigned int cycle = 0; cycle < cycles; cycle++)
+		test_ram_radio(cycle);
+	printf("PASS RAM radio claim, IRQ delivery, DMA drain and release on %u enumerations\n",
+	       cycles);
 #endif
 	puts("PASS client runtime, MSI order, config ownership, DMA drain and fault containment");
 #endif

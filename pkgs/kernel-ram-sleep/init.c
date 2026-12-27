@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* This is the only userspace program in the Shiba RAM sleep image. */
+/* PID 1 for the Shiba RAM sleep image. */
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -191,7 +191,24 @@ static bool run(void)
 		    !read_attr("/sys/devices/system/cpu/online", "0-8\n"))
 			return false;
 	}
-#ifdef SHIBA_WLAN_RESTART
+#ifdef SHIBA_WLAN_REPEAT
+	/* The last suspend stage already checked WAKES. Its sysfs window
+	 * closes at 45 s. The host checks the completed wakes on each
+	 * restart, with a separate watchdog deadline for each attempt.
+	 */
+	for (unsigned int cycle = 2; cycle <= WLAN_CYCLES; cycle++) {
+		if (!read_attr(WDT "state", "active\n") ||
+		    write(watchdog, ".", 1) != 1)
+			return false;
+		int before = time_left();
+
+		if (before < 58 || before > 60)
+			return false;
+		dprintf(logfd, "<5>shiba-ram-init: repeat cycle=%u\n", cycle);
+		if (!check_wlan(cycle))
+			return false;
+	}
+#elif defined(SHIBA_WLAN_RESTART)
 	if (!check_wlan(2))
 		return false;
 #endif

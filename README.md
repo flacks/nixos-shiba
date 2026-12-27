@@ -25,7 +25,7 @@ and the installed generation live on `nixos-root`.
   local IPv4, internet access or [automatic startup after disk
   unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
   remains the management connection.
-- Twelve [RAM test kernels](docs/ram-sleep.md) each completed
+- Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8
   and detected the BCM4398 again after a successful storage read.
@@ -40,6 +40,9 @@ and the installed generation live on `nixos-root`.
   [twelfth](docs/ram-sleep.md#isolated-station-results) joined an
   isolated WPA2 network and exchanged UDP packets before and after
   the three wakes. It shut Wi-Fi down completely before sleep.
+  The [thirteenth](docs/ram-sleep.md#repeated-station-shutdown-results)
+  completed eight Wi-Fi cycles on each of three boots. A PCI configuration
+  restore error in an earlier run remains under investigation.
   The installed system on B still runs with suspend disabled.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

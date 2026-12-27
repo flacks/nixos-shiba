@@ -144,6 +144,7 @@ a clean stop releases the UFS reference and the PCI aperture. The
 [`--wlan-station-us`](ram-sleep.md#isolated-station) profiles permit one
 more training attempt after the three timer wakes. The driver consumes
 that attempt even if training fails. The last four profiles each
-require a fresh result on the second enumeration. Both profiles that
-load firmware also check that DHD handled an interrupt while the endpoint was
-active and drained DMA before the PCI devices were removed.
+require a fresh result on the second enumeration. The [repeat profile](ram-sleep.md#repeated-station-shutdown)
+allows seven post-wake attempts, each gated on a clean stop. All
+firmware profiles check that DHD handled an interrupt while the
+endpoint was active and drained DMA before PCI device removal.

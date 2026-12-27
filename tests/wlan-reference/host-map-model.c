@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,7 +23,20 @@ static bool preflight;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define __iomem
 #define usleep_range(lo, hi) ((void)0)
-#define pr_err(...) ((void)0)
+static char report[256];
+static bool recording;
+static void pr_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void pr_err(const char *fmt, ...)
+{
+    if (!recording)
+        return;
+    size_t used = strlen(report), left = sizeof(report) - used;
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(report + used, left, fmt, args);
+    va_end(args);
+    assert(n > 0 && (size_t)n < left);
+}
 #define shiba_pma_setting_check(...) (assert(0), -EIO)
 #define shiba_coreinfo_read(...) (assert(0), -EIO)
 #define shiba_oobr_read(...) (assert(0), -EIO)
@@ -55,9 +69,24 @@ static u32 dbi[0x8c0/4], cfg[128], windows[0x41c/4], elbi[0x300/4], word;
 static u32 endpoint_cmd;
 static unsigned int stores, drop, samples, corrupt, maps, unmapped, id;
 static bool fail_map;
+/* Sample numbers start at one. Each attempt checks two samples, then
+ * at most one readback. Only the endpoint PMCSR can be written here.
+ */
+static struct restore_fault {
+    unsigned int sample, bad_id, bad_pm, drops;
+    bool raise_pme;
+} *fault;
 static u32 readl(const void *addr)
 {
     u32 value = *(const u32 *)addr;
+    if (fault && addr == dbi) {
+        fault->sample++;
+        assert(fault->sample <= 6);
+        if (fault->bad_id & BIT(fault->sample))
+            value ^= 1;
+    }
+    if (fault && addr == &cfg[0x4c/4] && (fault->bad_pm & BIT(fault->sample)))
+        value ^= 1;
     if (addr == &word) {
         assert(maps == unmapped + 1 && windows[0x204/4] == BIT(31));
         assert(dbi[1] == 0x100002 && cfg[1] == 0x100002);
@@ -73,9 +102,16 @@ static void writew(uint16_t v, void *addr)
     if (addr == &cfg[0x4c/4]) {
         assert(!dbi[8] && !windows[0x204/4]);
         assert(!(cfg[1] & 0xffff) && !(dbi[1] & 0xffff));
-        assert((cfg[0x4c/4] == 0x4108 && v == 0x4008) ||
-               (cfg[0x4c/4] == 0x4008 && v == 0x4108));
-        cfg[0x4c/4] = v;
+        u32 status = cfg[0x4c/4] & PCI_PM_CTRL_PME_STATUS;
+        u32 control = cfg[0x4c/4] & ~PCI_PM_CTRL_PME_STATUS;
+        assert((control == 0x4108 && v == 0x4008) || (control == 0x4008 && v == 0x4108));
+        if (fault && fault->drops) {
+            fault->drops--;
+            return;
+        }
+        if (fault && fault->raise_pme)
+            status |= PCI_PM_CTRL_PME_STATUS;
+        cfg[0x4c/4] = v | status;
         return;
     }
     assert((addr == &dbi[1] || addr == &cfg[1]) && (v == 0 || v == PCI_COMMAND_MEMORY));
@@ -209,17 +245,9 @@ enum stop_case {
     DRAINED, NO_CLIENT, NO_MASTER, NO_DRAIN, OFFLINE, QUARANTINE, RESTORE_ERROR, PREFLIGHT
 };
 
-/* A live endpoint retained PCI_STATUS_INTERRUPT after MSI shutdown.
- * PCI_COMMAND must go from MEM to zero using a 16-bit write. The high
- * status halfword must survive every step, including final verification.
- */
-static void stop_case(enum stop_case mode, u32 ep_change, u32 port_change, bool success)
+static void prepare_config(struct shiba_host *h)
 {
-    struct shiba_host h = {0};
-    struct pci_dev ep = endpoint;
-
-    prepare(&h);
-    preflight = mode == PREFLIGHT;
+    prepare(h);
     dbi[0] = 0xa5a5144d;
     dbi[2] = 1;
     dbi[0x44/4] = 8;
@@ -228,9 +256,9 @@ static void stop_case(enum stop_case mode, u32 ep_change, u32 port_change, bool 
     elbi[SHIBA_APP_LTSSM_ENABLE/4] = 1;
     elbi[SHIBA_APP_XFER_PENDING/4] = 1;
     elbi[SHIBA_RDLH_LINKUP/4] = SHIBA_TRAIN_L0;
-    h.link.regs.elbi = elbi;
-    h.link.regs.live_config_test = h.link.regs.owned_chipid_test = true;
-    shiba_live_io = &h.link.regs;
+    h->link.regs.elbi = elbi;
+    h->link.regs.live_config_test = h->link.regs.owned_chipid_test = true;
+    shiba_live_io = &h->link.regs;
     shiba_config = (struct shiba_config_state){ .active = shiba_direct_config(shiba_live_io) };
     shiba_root = shiba_ep = (struct shiba_root_image){0};
     memcpy(shiba_root.baseline, dbi, sizeof(shiba_root.baseline));
@@ -244,6 +272,19 @@ static void stop_case(enum stop_case mode, u32 ep_change, u32 port_change, bool 
     assert(!shiba_config_verify(true, false));
     cfg[1] = header[1];
     assert(shiba_config_write(&shiba_ep, 0x4c, 2, 0xc008, 0x4008));
+}
+
+/* A live endpoint retained PCI_STATUS_INTERRUPT after MSI shutdown.
+ * PCI_COMMAND must go from MEM to zero using a 16-bit write. The high
+ * status halfword must survive every step, including final verification.
+ */
+static void stop_case(enum stop_case mode, u32 ep_change, u32 port_change, bool success)
+{
+    struct shiba_host h = {0};
+    struct pci_dev ep = endpoint;
+
+    preflight = mode == PREFLIGHT;
+    prepare_config(&h);
     assert(!shiba_host_map(&h, &ep));
     assert(cfg[1] == 0x00100002 && cfg[0x4c/4] == 0x4008);
 
@@ -286,6 +327,116 @@ static void test_stop(void)
     puts("Drained INTx passed decoder release and PMCSR restore. Rejected 38 unsafe variants.");
 }
 
+/* A transient still fails the stop, even when the second attempt
+ * restores the original word. The old terminal error must remain absent
+ * on a successful retry and present on an unrecoverable failure.
+ */
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+#define DIAG(line) "station config failed stage=" line "\n"
+#define EP(stage) DIAG(stage " bus=1 offset=4c")
+#else
+#define DIAG(line) ""
+#define EP(stage) ""
+#endif
+#define FAILED "PCI config restore failed bus 1 offset 4c\n"
+
+static void test_restore(void)
+{
+    static const struct {
+        struct restore_fault inject;
+        unsigned int prior, reads, undos, depth;
+        const char *expected;
+    } cases[] = {
+        { { .bad_id = BIT(1) }, 0, 4, 1, 0, EP("sample") },
+        { { .bad_id = BIT(2) }, 0, 5, 1, 0, EP("sample") },
+        { { .bad_pm = BIT(2) }, 0, 5, 1, 0, EP("unstable") },
+        { { .bad_pm = BIT(1) | BIT(2) }, 0, 5, 1, 0, EP("foreign") },
+        { { .bad_id = BIT(3) }, 0, 5, 1, 0, EP("readback") },
+        { { .bad_pm = BIT(3) }, 0, 5, 1, 0, EP("changed") },
+        { { .drops = 1 }, 0, 6, 2, 0, EP("dropped") },
+        { { .drops = 2 }, 0, 6, 2, 1, EP("dropped") FAILED },
+        { {0}, 2, 4, 0, 1, EP("exhausted") FAILED },
+        /* The second problem must not replace the first diagnosis. */
+        { { .bad_id = BIT(4), .drops = 1 }, 0, 4, 1, 1, EP("dropped") FAILED },
+    };
+    struct shiba_host h = {0};
+    for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+        prepare_config(&h);
+        shiba_config.client_drained = true;
+        cfg[1] |= PCI_STATUS_INTERRUPT << 16;
+        shiba_config.changes[0].restores = cases[i].prior;
+        struct restore_fault f = cases[i].inject;
+        fault = &f;
+        report[0] = 0;
+        recording = true;
+        assert(shiba_config_restore(true) == -EIO);
+        recording = false;
+        fault = NULL;
+        assert(!strcmp(report, cases[i].expected));
+        assert(f.sample == cases[i].reads && shiba_config.undos == cases[i].undos);
+        assert(shiba_config.depth == cases[i].depth && !shiba_config.pme);
+        assert(cfg[0x4c/4] == (cases[i].depth ? 0x4008 : 0x4108));
+        assert(cfg[0x4c/4] == shiba_ep.words[0x4c/4]);
+    }
+    prepare_config(&h);
+    report[0] = 0;
+    recording = true;
+    assert(shiba_config_restore(false) == -EIO);
+    recording = false;
+    assert(!strcmp(report, DIAG("wrong-owner bus=0 offset=4c")));
+    assert(shiba_config.depth == 1 && !shiba_config.undos && cfg[0x4c/4] == 0x4008);
+    shiba_live_io = NULL;
+}
+
+static void test_pme(void)
+{
+    const u32 pending = PCI_PM_CTRL_PME_STATUS;
+    struct shiba_host h = {0};
+    /* Both pending means the port is observed first. Also inject a new
+     * endpoint wake after the restore write, visible only on readback. */
+    for (unsigned int mode = 0; mode <= 4; mode++) {
+        bool port = mode & 1, child = (mode & 2) || mode == 4;
+        struct restore_fault f = { .raise_pme = mode == 4 };
+        prepare_config(&h);
+        if (port)
+            dbi[0x44/4] |= pending;
+        if (mode & 2)
+            cfg[0x4c/4] |= pending;
+        fault = &f;
+        report[0] = 0;
+        recording = true;
+        assert(shiba_config_restore(true) == (mode ? -EAGAIN : 0));
+        recording = false;
+        fault = NULL;
+        const char *expected = !mode ? "" : port ? DIAG("pme bus=0") : DIAG("pme bus=1");
+        assert(!strcmp(report, expected));
+        assert(f.sample == 3 && !shiba_config.depth && shiba_config.undos == 1);
+        assert(shiba_config.pme == !!mode);
+        assert(dbi[0x44/4] == (8 | (port ? pending : 0)));
+        assert(cfg[0x4c/4] == (0x4108 | (child ? pending : 0)));
+    }
+    shiba_live_io = NULL;
+    puts("Checked config restore retries, terminal failures and sticky PME status.");
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+    /* The station reports -EIO for a PME even after a clean rollback.
+     * Verify the source is visible before the generic stop error. */
+    struct pci_dev ep = endpoint;
+    prepare_config(&h);
+    assert(!shiba_host_map(&h, &ep));
+    h.online = h.master_attempted = h.draining = true;
+    h.client = &ep;
+    cfg[0x4c/4] |= pending;
+    report[0] = 0;
+    recording = true;
+    assert(shiba_host_remove_bus(&h) == -EIO);
+    recording = false;
+    assert(!strcmp(report, DIAG("pme bus=1") "station stop failed stage=config-restore error=-5\n"));
+    assert(!shiba_config.depth && shiba_config.undos == 1);
+    assert(cfg[0x4c/4] == (0x4108 | pending));
+    puts("Repeat station classified the first PME source and kept the stop error.");
+#endif
+}
+
 int main(void)
 {
     assert(!cycle(0, 0, 0) && stores == 22 && id == 3 && maps == 3);
@@ -297,6 +448,8 @@ int main(void)
     for (unsigned int i = 1; i <= 3; i++)
         assert(cycle(0, 0, i));
     test_stop();
+    test_restore();
+    test_pme();
     printf("Host map rejected %u corrupt reads, 22 dropped stores, wrong ID, failed map and BAR mismatch.\n", count);
     return 0;
 }

@@ -149,7 +149,8 @@ static ssize_t model_write(int fd, const void *buf, size_t len)
                 replace("/sys/class/net/wlan0/flags", flags, strlen(flags));
         } else {
             assert(!strcmp(value, "stop"));
-            if (IS("stop-error") || (starts == 2 && IS("second-stop")))
+            if (IS("stop-error") || (starts == 2 && IS("second-stop")) ||
+                (starts == 8 && IS("last-release")))
                 return -1;
             unlink("sys/class/net/wlan0/flags");
             rmdir("sys/class/net/wlan0/phy80211");
@@ -207,7 +208,7 @@ static ssize_t model_write(int fd, const void *buf, size_t len)
     } else {
         assert(!strcmp(target, relative(WLAN_PORT "/link")));
         if (!strcmp(value, "stop")) {
-            if (IS("stop"))
+            if (IS("stop") || (starts == 6 && IS("late-stop")))
                 return -1;
             if (!IS("residual")) {
 #ifdef SHIBA_WLAN_ATTACH
@@ -219,7 +220,8 @@ static ssize_t model_write(int fd, const void *buf, size_t len)
             }
             FILE *f = fopen(relative(WLAN_PORT "/ram_idle"), "w");
             assert(f);
-            fprintf(f, "%u\n", IS("stale") ? 1 : IS("bad-idle") ? 0 : starts);
+            fprintf(f, "%u\n", IS("stale") ? 1 : IS("bad-idle") ? 0 :
+                    IS("late-stale") && starts == 7 ? 6 : starts);
             assert(!fclose(f));
         } else {
             assert(!strcmp(value, starts ? "restart" : "start"));
@@ -244,6 +246,13 @@ int main(int argc, char **argv)
         assert(!unlink(relative(WLAN_PORT "/driver")));
     if (!check_wlan(2))
         return 2;
+#ifdef SHIBA_WLAN_REPEAT
+    for (unsigned int i = 3; i <= 8; i++)
+        if (!check_wlan(i))
+            return i;
+    if (IS("excess"))
+        return check_wlan(9) ? 0 : 9;
+#endif
 #endif
     return 0;
 }
@@ -294,8 +303,11 @@ with tempfile.TemporaryDirectory() as directory:
     resources = Path(directory) / "resources"
     attach = Path(directory) / "attach"
     radio = Path(directory) / "radio"
+    repeat = Path(directory) / "repeat"
     for binary, flags in ((once, []), (twice, ["-DSHIBA_WLAN_RESTART=1"]),
                           (radio, ["-DSHIBA_WLAN_RESTART=1", "-DSHIBA_WLAN_RADIO=1"]),
+                          (repeat, ["-DSHIBA_WLAN_RESTART=1", "-DSHIBA_WLAN_RADIO=1",
+                                    "-DSHIBA_WLAN_REPEAT=1", "-DSHIBA_CORE_WATCHDOG=1"]),
                           (attach, ["-DSHIBA_WLAN_RESTART=1", "-DSHIBA_WLAN_ATTACH=1"]),
                           (resources, ["-DSHIBA_WLAN_RESOURCES=1"])):
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
@@ -311,10 +323,10 @@ with tempfile.TemporaryDirectory() as directory:
                                     text=True, timeout=5)
         assert result.returncode == failed, (case, result)
         assert result.stdout.splitlines() == expected[:count], (case, result)
-        passed = failed - 1 if failed else 1 if binary == once else 2
+        passed = failed - 1 if failed else 1 if binary == once else 8 if binary == repeat else 2
         markers = []
         for i in range(1, max(passed, probes) + 1):
-            if i <= probes and binary == radio:
+            if i <= probes and binary in (radio, repeat):
                 markers.append(f"<5>shiba-ram-init: radio cycle={i} down=1 released=1")
             elif i <= probes:
                 event = "attach cycle={i} released=1" if binary == attach else "resources cycle={i} unbound=1"
@@ -389,4 +401,11 @@ with tempfile.TemporaryDirectory() as directory:
         check(case, len(second) - (case == "second-denied"), 2, radio, second, probes=1)
     check("stop", len(first), 1, radio, first, probes=1)
 
-print("RAM WLAN checks passed link, DMA, attachment and radio cycles with failure cleanup.")
+    repeated = first + 7 * ["restart", "US", "stop", "stop"]
+    check("ok", len(repeated), binary=repeat, expected=repeated, probes=8)
+    check("late-stop", len(first) + 5 * 4, 6, repeat, repeated, probes=6)
+    check("late-stale", len(first) + 6 * 4, 7, repeat, repeated, probes=7)
+    check("last-release", len(repeated), 8, repeat, repeated, probes=7)
+    check("excess", len(repeated), 9, repeat, repeated, probes=8)
+
+print("RAM WLAN checks passed link, DMA, attachment, eight radio cycles and failed cleanup.")

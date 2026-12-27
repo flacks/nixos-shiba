@@ -117,8 +117,10 @@ int main(int argc, char **argv)
     bool success = IS("ok") || IS("retry");
     assert(wlan_station(1) == success);
     if (success) {
-        assert(wlan_station(2));
-        assert(count == 16 + (unsigned int)IS("retry"));
+        unsigned int cycles = IS("ok") ? 8 : 2;
+        for (unsigned int i = 2; i <= cycles; i++)
+            assert(wlan_station(i));
+        assert(count == cycles * 8 + (unsigned int)IS("retry"));
     }
     assert(udp < 0 && echo < 0);
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
@@ -153,7 +155,7 @@ if tool == "ip":
     if args[:4] == ["link", "set", "dev", "wlan0"]:
         event(args[4])
         if args[4] == "down":
-            phy.write_text("10\n")
+            phy.write_text(str(int(phy.read_text()) + 9) + "\n")
         elif test == "stale-carrier":
             carrier.write_text("1\n")
         elif test == "up-failed":
@@ -205,6 +207,8 @@ else:
                     state = b"SCANNING" if test == "incomplete" else b"COMPLETED"
                     freq = b"2412" if test == "freq" else b"2437"
                     reply = b"mode=station\nfreq=" + freq + b"\nwpa_state=" + state + b"\n"
+                    if test == "two-freq":
+                        reply += b"freq=2412\n"
                 else:
                     assert data == b"DISCONNECT"
                     event("disconnect")
@@ -242,7 +246,7 @@ with tempfile.TemporaryDirectory() as temp:
                     "-fno-sanitize-recover=all", "-x", "c", "-", "-o", "model"], cwd=root,
                    text=True, input=MODEL, check=True)
     for case in ("ok", "retry", "up-failed", "stale-carrier", "duplicate", "wrong", "stale", "unmanaged",
-                 "freq", "incomplete", "addr-failed", "bind-failed", "corrupt", "long-datagram",
+                 "freq", "two-freq", "incomplete", "addr-failed", "bind-failed", "corrupt", "long-datagram",
                  "rejected", "sticky", "stuck", "old-bssid", "connected", "ambiguous", "transient"):
         # Each case models a fresh boot. SIGKILL can leave a socket inode.
         (root / "run/wpa/wlan0").unlink(missing_ok=True)
@@ -250,13 +254,15 @@ with tempfile.TemporaryDirectory() as temp:
         (root / "events").write_text("")
         (phy / "index").write_text("1\n")
         (phy.parent / "carrier").write_text("0\n")
-        result = subprocess.run(["./model", case], text=True, capture_output=True, timeout=8, cwd=root)
+        result = subprocess.run(["./model", case], text=True, capture_output=True, timeout=15, cwd=root)
         events = (root / "events").read_text().splitlines()
         assert not result.returncode and not result.stdout, (case, events, result)
         assert events[-1] == "down" and not (root / "run/client").exists()
         if case in ("ok", "retry"):
             expected = ["up", "country1", "start", "add", "disconnect", "status", "del", "exit", "down"]
-            assert events == expected + [x if x != "country1" else "country10" for x in expected]
+            cycles = 8 if case == "ok" else 2
+            assert events == [x if x != "country1" else f"country{1 + 9 * n}"
+                              for n in range(cycles) for x in expected]
             assert not result.stderr
         else:
             assert result.stderr.startswith("<5>shiba-ram-init: station failed cycle=1 stage=")
@@ -273,4 +279,4 @@ with tempfile.TemporaryDirectory() as temp:
             if "add" in events and case != "addr-failed":
                 assert "del" in events
 
-print("RAM station passed two associations, echo validation, regulatory checks and failure cleanup.")
+print("RAM station passed eight associations, echo validation, regulatory checks and failure cleanup.")

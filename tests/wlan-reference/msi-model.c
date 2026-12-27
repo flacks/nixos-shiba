@@ -576,7 +576,12 @@ struct shiba_host {
 	struct pci_bus *root, *child;
 	bool online, reserved, closing, bridge, atu, selector;
 	unsigned int staged, bars, layout, ram_stops, ram_prepares;
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	unsigned int ram_restarted;
+	bool ram_failed;
+#else
 	bool ram_restarted;
+#endif
 	unsigned int ram_attempts, ram_passes;
 	void *msg_owner;
 	bool msg_failed;
@@ -813,6 +818,9 @@ static void lifecycle_case(int step, int lose, bool busy)
 	int ret = shiba_host_start(&pdev.dev, &h);
 	if ((step && step <= 6) || (lose && lose <= 5)) {
 		assert(ret < 0 && !online_logs && !shiba_host_active(&h));
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+		assert(h.ram_failed == (step != 1));
+#endif
 	} else {
 		assert(!ret && h.online && shiba_host_active(&h) &&
 		       online_logs == 1);
@@ -900,11 +908,166 @@ static void check_late_release(struct shiba_host *h)
 	release_on_remove = true;
 	assert(link_store(&pdev.dev, NULL, "stop", 4) == -EBUSY);
 	assert(shiba_client_released && h->ram_stops == stops && radio_notices == stops);
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	assert(h->ram_failed);
+#endif
 	assert(!live && !held && !domain && !attached);
 	assert(ram_idle_show(&pdev.dev, NULL, buf) == -EIO);
 	assert(link_store(&pdev.dev, NULL, "restart", 7) < 0);
 	check_prepare(h, -EBUSY);
 	release_on_remove = false;
+}
+#endif
+
+#define LINK(op) link_store(&pdev.dev, NULL, op, sizeof(op) - 1)
+#define IDLE() ram_idle_show(&pdev.dev, NULL, buf)
+#ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
+static void ram_restart_case(struct shiba_host *h)
+{
+	unsigned int stops = h->ram_stops;
+	char buf[16], expected[16];
+	int before = writes;
+
+#define DENY(field, value) do { \
+	__typeof__(field) old = (field); \
+	(field) = (value); \
+	unsigned int used = h->ram_restarted; \
+	assert(LINK("restart") < 0 && h->ram_restarted == used); \
+	assert(!live && !domain && !attached && writes == before && !h->lock); \
+	(field) = old; \
+} while (0)
+	DENY(h->ram_restarted, h->ram_restarted ^ 1);
+	DENY(h->ram_stops, 0);
+	DENY(h->ram_stops, stops + 1);
+	DENY(h->ram_prepares, 4);
+	DENY(h->ram_prepares, 6);
+	DENY(wakes, 2);
+	DENY(wakes, 4);
+	DENY(owner, h);
+	DENY(fail_step, 1);
+	DENY(h->link.stop_error, -EIO);
+	DENY(h->reserved, true);
+	DENY(other, 1);
+	DENY(pmu_error, -EIO);
+	DENY(pmu, SHIBA_PHY_ISOLATED);
+	DENY(pmu, 0x4c1);
+#if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(RAM_CLIENT)
+	DENY(h->ram_attempts, stops + 1);
+	DENY(h->ram_passes, stops - 1);
+#ifdef RAM_CLIENT
+	DENY(h->client, &ep);
+	DENY(h->fault, true);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+	DENY(h->master_attempted, false);
+	DENY(h->radio_irq, false);
+	DENY(h->radio_drained, false);
+	DENY(h->msi.event, false);
+#else
+	DENY(h->attached, false);
+#endif
+	DENY(shiba_client_released, false);
+#else
+	DENY(h->msg_owner, h);
+	DENY(h->msg_failed, true);
+#endif
+#endif
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	DENY(h->ram_failed, true);
+#endif
+#undef DENY
+	/* Restore a known idle snapshot after each independent negative test.
+	 * Once retraining begins, failure consumes all remaining attempts.
+	 */
+	struct shiba_host ready = *h;
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+	assert(LINK("restart") == 7);
+	check_late_release(h);
+	*h = ready;
+#endif
+	for (int step = 2; step <= 5; step++) {
+		fail_step = step;
+		assert(LINK("restart") < 0 && h->ram_restarted == stops);
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+		assert(h->ram_failed && IDLE() == -EIO && h->ram_stops == stops);
+#endif
+		assert(!live && !held && !locks && !domain && !attached);
+		assert(LINK("restart") < 0 && !live && h->ram_restarted == stops);
+		*h = ready;
+#ifdef RAM_CLIENT
+		shiba_client_released = true;
+#endif
+	}
+#if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(RAM_CLIENT)
+	/* A stale pass must never certify the next enumeration. */
+	enum { SKIPPED, FAILED, REMOVE_ERROR, LIVE_MAPPING };
+	for (int failure = SKIPPED; failure <= LIVE_MAPPING; failure++) {
+		fail_step = 0;
+		assert(LINK("restart") == 7 && h->ram_attempts == stops && h->ram_passes == stops);
+		if (failure == FAILED)
+			h->ram_attempts++;
+		if (failure == REMOVE_ERROR) {
+			ram_pass(h);
+			fail_step = 7;
+		}
+		if (failure == LIVE_MAPPING) {
+			/* The parent domain must survive a live child mapping,
+			 * even if the preflight otherwise completed.
+			 */
+			ram_pass(h);
+			alloc = 1;
+			assert(LINK("stop") == -EBUSY && h->ram_stops == stops);
+			assert(!h->root && live && held && domain && attached);
+			assert(IDLE() == -EIO);
+			check_prepare(h, -EBUSY);
+			alloc = 0;
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+			assert(LINK("stop") == -EBUSY);
+#else
+			assert(LINK("stop") == 4 && h->ram_stops == stops + 1);
+#endif
+		} else {
+			int err = failure == REMOVE_ERROR ? -EIO : -EBUSY;
+
+			assert(LINK("stop") == err);
+			assert(h->ram_stops == stops && IDLE() == -EIO);
+		}
+		assert(!live && !held && !domain && !attached);
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+		assert(h->ram_failed && h->ram_stops == stops && IDLE() == -EIO);
+		assert(LINK("restart") < 0 && h->ram_restarted == stops);
+		assert(radio_notices == stops && !live && !held && !domain && !attached);
+#endif
+		*h = ready;
+#ifdef RAM_CLIENT
+		shiba_client_released = true;
+#endif
+	}
+#endif
+	fail_step = 0;
+	shiba_root.stopping = shiba_ep.removed = true;
+	shiba_config.undos = 2;
+	h->layout = 1;
+	assert(LINK("restart") == 7 && h->ram_restarted == stops && live && domain && attached);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+	unsigned int notices_before = radio_notices;
+#endif
+	assert(!shiba_root.stopping && !shiba_ep.removed && !shiba_config.undos);
+	assert(IDLE() == -EIO && LINK("start") == -EALREADY && LINK("restart") < 0);
+#if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(RAM_CLIENT)
+	ram_pass(h);
+#endif
+	assert(LINK("stop") == 4 && h->ram_stops == stops + 1 && !live && !domain && !attached);
+	assert(snprintf(expected, sizeof(expected), "%u\n", stops + 1) == 2);
+	assert(IDLE() == 2 && !strcmp(buf, expected) && !h->lock);
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	assert(!h->ram_failed && h->ram_prepares == 5 && prepares == 5);
+	in_suspend = true;
+	check_prepare(h, -EBUSY);
+	in_suspend = false;
+#endif
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+	assert(radio_notices == notices_before + 1);
+#endif
 }
 #endif
 
@@ -916,8 +1079,6 @@ static void ram_cases(void)
 	reset();
 	fail_step = consumed = 0;
 	pdev.dev.drvdata = &h;
-#define LINK(op) link_store(&pdev.dev, NULL, op, sizeof(op) - 1)
-#define IDLE() ram_idle_show(&pdev.dev, NULL, buf)
 	in_suspend = true;
 	check_prepare(&h, -EBUSY);
 	assert(IDLE() == -EIO && LINK("stop") == -EINVAL);
@@ -927,6 +1088,9 @@ static void ram_cases(void)
 		assert(LINK("start") == 5);
 		h.ram_attempts = attempted;
 		assert(LINK("stop") == -EBUSY && !h.ram_stops);
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+		assert(h.ram_failed);
+#endif
 		assert(!live && !held && !domain && !attached && IDLE() == -EIO);
 		check_prepare(&h, -EBUSY);
 		h = (struct shiba_host){};
@@ -1044,124 +1208,18 @@ static void ram_cases(void)
 	in_suspend = false;
 	assert(LINK("restart") < 0 && !h.ram_restarted);
 	wakes = 3;
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	for (unsigned int i = 1; i < 8; i++) {
+		assert(h.ram_stops == i && h.ram_restarted == i - 1);
+		ram_restart_case(&h);
+	}
+	assert(h.ram_stops == 8 && radio_notices == 8 && h.ram_restarted == 7);
 	int before = writes;
-#define DENY(field, value) do { \
-	__typeof__(field) old = (field); \
-	(field) = (value); \
-	bool used = h.ram_restarted; \
-	assert(LINK("restart") < 0 && h.ram_restarted == used); \
-	assert(!live && !domain && !attached && writes == before && !h.lock); \
-	(field) = old; \
-} while (0)
-	DENY(h.ram_restarted, true);
-	DENY(h.ram_stops, 0);
-	DENY(h.ram_stops, 2);
-	DENY(h.ram_prepares, 4);
-	DENY(h.ram_prepares, 6);
-	DENY(wakes, 2);
-	DENY(wakes, 4);
-	DENY(owner, &h);
-	DENY(fail_step, 1);
-	DENY(h.link.stop_error, -EIO);
-	DENY(h.reserved, true);
-	DENY(other, 1);
-	DENY(pmu_error, -EIO);
-	DENY(pmu, SHIBA_PHY_ISOLATED);
-	DENY(pmu, 0x4c1);
-#if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(RAM_CLIENT)
-	DENY(h.ram_attempts, 2);
-	DENY(h.ram_passes, 0);
-#ifdef RAM_CLIENT
-	DENY(h.client, &ep);
-	DENY(h.fault, true);
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
-	DENY(h.master_attempted, false);
-	DENY(h.radio_irq, false);
-	DENY(h.radio_drained, false);
-	DENY(h.msi.event, false);
-#else
-	DENY(h.attached, false);
-#endif
-	DENY(shiba_client_released, false);
-#else
-	DENY(h.msg_owner, &h);
-	DENY(h.msg_failed, true);
-#endif
-#endif
-#undef DENY
-	/* Once retraining begins an error consumes the only restart too. */
-	struct shiba_host ready = h;
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
-	assert(LINK("restart") == 7);
-	check_late_release(&h);
-	h = ready;
-#endif
-	for (int step = 2; step <= 5; step++) {
-		fail_step = step;
-		assert(LINK("restart") < 0 && h.ram_restarted);
-		assert(!live && !held && !locks && !domain && !attached);
-		assert(LINK("restart") < 0 && !live);
-		h = ready;
-#ifdef RAM_CLIENT
-		shiba_client_released = true;
-#endif
-	}
-#if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(RAM_CLIENT)
-	/* A stale first pass cannot certify the restarted host. Even two
-	 * passes are insufficient if the second PCI teardown fails.
-	 */
-	enum { SKIPPED, FAILED, REMOVE_ERROR, LIVE_MAPPING };
-	for (int failure = SKIPPED; failure <= LIVE_MAPPING; failure++) {
-		fail_step = 0;
-		assert(LINK("restart") == 7 && h.ram_attempts == 1 && h.ram_passes == 1);
-		if (failure == FAILED)
-			h.ram_attempts++;
-		if (failure == REMOVE_ERROR) {
-			ram_pass(&h);
-			fail_step = 7;
-		}
-		if (failure == LIVE_MAPPING) {
-			/* The parent domain must survive a live child mapping,
-			 * even if the preflight otherwise completed.
-			 */
-			ram_pass(&h);
-			alloc = 1;
-			assert(LINK("stop") == -EBUSY && h.ram_stops == 1);
-			assert(!h.root && live && held && domain && attached);
-			assert(IDLE() == -EIO);
-			check_prepare(&h, -EBUSY);
-			alloc = 0;
-			assert(LINK("stop") == 4 && h.ram_stops == 2);
-		} else {
-			int err = failure == REMOVE_ERROR ? -EIO : -EBUSY;
 
-			assert(LINK("stop") == err);
-			assert(h.ram_stops == 1 && IDLE() == -EIO);
-		}
-		assert(!live && !held && !domain && !attached);
-		h = ready;
-#ifdef RAM_CLIENT
-		shiba_client_released = true;
-#endif
-	}
-#endif
-	fail_step = 0;
-	shiba_root.stopping = shiba_ep.removed = true;
-	shiba_config.undos = 2;
-	h.layout = 1;
-	assert(LINK("restart") == 7 && h.ram_restarted && live && domain && attached);
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
-	unsigned int notices_before = radio_notices;
-#endif
-	assert(!shiba_root.stopping && !shiba_ep.removed && !shiba_config.undos);
-	assert(IDLE() == -EIO && LINK("start") == -EALREADY && LINK("restart") < 0);
-#if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(RAM_CLIENT)
-	ram_pass(&h);
-#endif
-	assert(LINK("stop") == 4 && h.ram_stops == 2 && !live && !domain && !attached);
-	assert(IDLE() == 2 && !strcmp(buf, "2\n") && !h.lock);
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
-	assert(radio_notices == notices_before + 1);
+	assert(LINK("restart") == -EBUSY && writes == before && !h.ram_failed);
+	assert(IDLE() == 2 && !strcmp(buf, "8\n") && !live && !domain && !attached);
+#else
+	ram_restart_case(&h);
 #endif
 	assert(LINK("restart") < 0 && LINK("start") == -EALREADY);
 #else
@@ -1200,7 +1258,9 @@ int main(void)
 	lifecycle_case(0, 0, true);
 #ifdef CONFIG_SHIBA_RAM_WLAN_TEST
 	ram_cases();
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+	puts("RAM station passed eight stops and rejected a ninth start, stale claims and retries after failure.");
+#elif defined(CONFIG_SHIBA_RAM_WLAN_RADIO)
 	puts("RAM radio host required fresh MSI, IRQ and DMA drain on both stops, vetoed stale state.");
 #elif defined(CONFIG_SHIBA_RAM_WLAN_ATTACH)
 	puts("RAM host required fresh client release on both stops and rejected stale state.");

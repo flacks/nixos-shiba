@@ -28,6 +28,9 @@ def prepare(driver, work):
     latch = "static bool shiba_client_released;"
     if latch in host[:begin]:
         idle += "\n" + latch
+    for line in host.splitlines():
+        if line.startswith("#define SHIBA_RAM_LINK_CYCLES "):
+            idle += "\n#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT\n" + line + "\n#endif\n"
     (work / "client-checks.h").write_text(
         "#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(RAM_CLIENT)\n"
         f"{idle}\n#endif\n"
@@ -57,6 +60,10 @@ def main():
             variants["attach"] = preflight + ram + ["-DCONFIG_SHIBA_RAM_WLAN_ATTACH=1"]
         if "config SHIBA_RAM_WLAN_RADIO" in configs:
             variants["radio"] = ram + ["-DCONFIG_SHIBA_RAM_WLAN_RADIO=1"]
+            if "config SHIBA_RAM_WLAN_STATION" in configs:
+                variants["station"] = variants["radio"] + ["-DCONFIG_SHIBA_RAM_WLAN_STATION=1"]
+                if "config SHIBA_RAM_WLAN_REPEAT" in configs:
+                    variants["repeat"] = variants["station"] + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"]
         for name, profile in variants.items():
             binary = work / name
             subprocess.run([*cc, *flags, *profile, "-I", work, "-I", driver,

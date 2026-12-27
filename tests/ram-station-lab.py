@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import sys
 import tempfile
+from unittest.mock import patch
 
 
 def reject(fn, *args):
@@ -58,4 +59,31 @@ with tempfile.TemporaryDirectory() as temp:
     assert {path for path in entries if path.startswith("/bin/")} == {
         "/bin/iw", "/bin/ip", "/bin/wpa_supplicant"}
     assert all(entries[d] == (0o700, None) for d in ("/tmp", "/run", "/proc", "/bin"))
-print("Verified isolated test pair, private file checks and station archive selection.")
+
+
+# Exercise the limits without binding a host socket. Resends get an echo but
+# only distinct, full-sized requests from the one station count as evidence.
+serve = runpy.run_path(str(tools / "shiba-ram-echo.py"))["serve"]
+
+
+def check_echo(repeat, excess):
+    count = 64 if repeat else 16
+    peer = ("192.0.2.2", 1234)
+    messages = [(bytes([i]) * 1024, peer) for i in range(count)]
+    queue = [(b"short", peer), (bytes(1025), peer), (bytes(1024), ("192.0.2.1", 1234))]
+    queue.extend(messages + [messages[-1]])
+    if excess:
+        queue.append((bytes([count]) * 1024, peer))
+    with patch.dict(serve.__globals__, check_ap=lambda dev: None), patch("socket.socket") as factory:
+        sock = factory.return_value.__enter__.return_value
+        sock.recvfrom.side_effect = lambda size: queue.pop(0)
+        result = serve("lab", lambda: None, lambda: not queue, repeat=repeat)
+        sock.bind.assert_called_once_with(("192.0.2.1", 45454))
+        assert result == count
+        assert [call.args for call in sock.sendto.call_args_list] == messages + [messages[-1]]
+
+
+for repeat in (False, True):
+    check_echo(repeat, False)
+    reject(check_echo, repeat, True)
+print("Verified isolated test pair, private file checks, archive selection and both echo limits.")

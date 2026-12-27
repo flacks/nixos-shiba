@@ -277,9 +277,17 @@ with tempfile.TemporaryDirectory() as td:
              between(shiba, "static bool shiba_direct_config(", "static int shiba_ep_read_word("),
              between(shiba, "static bool shiba_live_route(", "static int shiba_cfg_access(")]
     (out / "live-scan.h").write_text("\n".join(live))
-    for model in ("host-map", "pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):
+    def run_model(model, *profile):
         exe = out / ("test-" + model)
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+        subprocess.run(["cc", *profile, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),
                         Path(__file__).with_name(model + "-model.c"), "-o", exe], check=True)
         subprocess.run([exe], check=True)
+
+    run_model("host-map")
+    # Earlier kernels have the same restore policy but no repeat diagnostics.
+    if "bool pme_child;" in (out / "shiba-wlan-live-config.h").read_text():
+        run_model("host-map", "-DCONFIG_SHIBA_RAM_WLAN_STATION=1",
+                  "-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1")
+    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):
+        run_model(model)

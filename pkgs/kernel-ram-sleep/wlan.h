@@ -129,7 +129,7 @@ static bool wlan_station_down(void)
 	if (n <= 0)
 		return false;
 	buf[n] = 0;
-	/* IFF_UP must stay clear, including while firmware is running. */
+	/* Require IFF_UP clear at both boundaries of a station trial. */
 	return sscanf(buf, "0x%8x%c%n", &flags, &end, &bytes) == 2 &&
 	       bytes == n && end == '\n' && !(flags & 1);
 }
@@ -198,13 +198,23 @@ static bool wlan_resources(unsigned int cycle)
 }
 #endif
 
+#ifdef SHIBA_WLAN_REPEAT
+#define WLAN_CYCLES 8
+#endif
+
 static bool check_wlan(unsigned int cycle)
 {
 	struct stat driver, bound;
 	const char *stage = "bind";
 	bool ok;
 
-#ifdef SHIBA_WLAN_RESTART
+#ifdef SHIBA_WLAN_REPEAT
+	char expected[16];
+
+	if (!cycle || cycle > WLAN_CYCLES)
+		goto fail;
+	snprintf(expected, sizeof(expected), "%u\n", cycle);
+#elif defined(SHIBA_WLAN_RESTART)
 	if (cycle != 1 && cycle != 2)
 		goto fail;
 #else
@@ -249,7 +259,10 @@ static bool check_wlan(unsigned int cycle)
 	if (!write_attr(WLAN_PORT "/link", "stop") || !ok)
 		goto fail;
 	stage = "idle";
-	if (!wlan_pci(false) || !read_attr(WLAN_PORT "/ram_idle", cycle == 1 ? "1\n" : "2\n"))
+#ifndef SHIBA_WLAN_REPEAT
+	const char *expected = cycle == 1 ? "1\n" : "2\n";
+#endif
+	if (!wlan_pci(false) || !read_attr(WLAN_PORT "/ram_idle", expected))
 		goto fail;
 	dprintf(logfd, "<5>shiba-ram-init: wlan cycle=%u chip=60034398 idle=1\n", cycle);
 	return true;

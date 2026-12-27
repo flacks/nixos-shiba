@@ -20,6 +20,7 @@ case ${1-} in
     --wlan-attach) version=10 ;;
     --wlan-radio-us) version=11 ;;
     --wlan-station-us) version=12 ;;
+    --wlan-repeat-us) version=13 ;;
 esac
 if (( version >= 2 )); then
     profile=core
@@ -55,14 +56,17 @@ elif (( version >= 11 )); then
     firmware=${1:?Missing private US firmware directory}
     shift
     station=()
-    if (( version == 12 )); then
+    if (( version >= 12 )); then
         defines+=(-DSHIBA_WLAN_STATION=1)
+        if (( version == 13 )); then
+            defines+=(-DSHIBA_WLAN_REPEAT=1)
+        fi
         session=${1:?Missing disposable station session}
         shift
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -89,7 +93,7 @@ if (( version >= 10 )); then
         regdb=$(nix build --no-link --no-write-lock-file --print-out-paths \
             "$root#packages.aarch64-linux.shiba-wireless-regdb")
         options+=("$firmware")
-        if (( version == 12 )); then
+        if (( version >= 12 )); then
             driver_profile=bcm4398-ram-station
             tools=$(nix build --no-link --no-write-lock-file --print-out-paths \
                 "$root#packages.aarch64-linux.shiba-station")
@@ -111,8 +115,11 @@ if (( version >= 10 )); then
     # The vendor Kbuild otherwise prefixes an absolute $(src) twice with O=.
     kernel_flags=("BCMDHD_ROOT=$linux/drivers/net/wireless/broadcom/bcm4398")
     cat "$src/wlan-client.config" >>seed
-    if (( version == 12 )); then
+    if (( version >= 12 )); then
         cat "$src/wlan-station.config" >>seed
+        if (( version == 13 )); then
+            cat "$src/wlan-repeat.config" >>seed
+        fi
     else
         cat "$src/wlan-no-ip.config" >>seed
     fi

@@ -1,6 +1,6 @@
 # Shiba suspend-to-idle in RAM
 
-Twelve Linux 7.3-rc7 builds each completed three timer wakes on the
+Thirteen Linux 7.3-rc7 builds each completed three timer wakes on the
 Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
 after sleep. The fourth paused and resumed read-only storage with
@@ -16,7 +16,8 @@ cleanup both before sleep and after the final storage read. The
 eleventh started firmware with the interface down and verified
 interrupt delivery and DMA shutdown on both enumerations. The twelfth
 associated with an isolated access point on each enumeration, tested
-bidirectional traffic, disconnected and shut down the host.
+bidirectional traffic, disconnected and shut down the host. The
+thirteenth repeated that sequence eight times on a single boot.
 The installed system still runs with suspend disabled.
 
 ## What ran
@@ -33,7 +34,7 @@ The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
 normal reboot on completion or a failed check. There is no SSH or
-interactive console in any of these images. Profile 12 also mounts
+interactive console in any of these images. Each station profile also mounts
 procfs and runs the three station programs from RAM.
 
 The init program checks all nine CPUs and disables asynchronous
@@ -222,7 +223,7 @@ checks as the sixth build. The RAM pin policy now also permits GPH3-0
 It checks the bank, pin count, pin functions and allowed levels.
 PCIe ASPM stays off and shared clocks remain available. Profiles
 7 through 10 leave endpoint bus mastering disabled. Profiles 10
-through 12 enable the wireless stack. Profiles 11 and 12 load
+through 13 enable the wireless stack. Profiles 11 through 13 load
 Wi-Fi firmware and let the endpoint use DMA.
 
 With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
@@ -309,7 +310,7 @@ single-use.
 
 Use [`--wlan-radio-us`](../pkgs/kernel-ram-sleep/wlan-radio.config) only
 with the verified North American hardware and firmware in the US. The
-[radio patch](../pkgs/bcm4398/shiba-ram-radio.patch) is shared by the two
+[radio patch](../pkgs/bcm4398/shiba-ram-radio.patch) is shared by the three
 RAM firmware profiles. After each enumeration, PID 1 requests `US` through the
 same activation attribute as the installed station. DHD loads the
 firmware and checks the country reply. PID 1 verifies the endpoint
@@ -348,6 +349,31 @@ test network. The patch starts with carrier down, raises it on
 successful station connection and clears it on disconnect and stop.
 The installed driver retains its existing behaviour.
 
+### Repeated station shutdown
+
+[`--wlan-repeat-us`](../pkgs/kernel-ram-sleep/wlan-repeat.config)
+keeps the same station test and adds six more complete restarts on
+the same boot. Cycle 1 precedes the suspend controls. Cycles 2–8
+follow the third timer wake and final storage read. Each includes
+fresh link training, driver attachment, firmware startup, association,
+eight UDP exchanges, disconnect and a full stop. No additional
+suspend attempts occur between these last seven cycles.
+
+Only this profile allows seven post-wake restart attempts. Each one
+requires all five host preparations, all three timer wakes and the
+matching number of clean stops. The driver consumes each attempt
+before training and clears the prior client release and interrupt
+evidence. A failed train or stop ends the test even if a later
+cleanup succeeds. PID 1 checks the exact idle count after each stop
+and reloads the 60-second watchdog once before each restart. A hung
+restart cannot keep feeding the watchdog.
+
+The wake counter in sysfs is available only in the first 45 seconds
+of this profile. PID 1 checks it at the end of the last suspend stage.
+Each restart uses the host driver's in-kernel count of completed
+wakes, which remains valid after the sysfs window closes. The kernel
+still refuses a fourth timer attempt.
+
 ### Host checks
 
 Run the host models with the matching kernel source.
@@ -358,6 +384,7 @@ python3 -IB tests/ram-wlan.py
 python3 -IB tests/wlan-transport.py "$linux"
 python3 -IB tests/wlan-client.py "$linux"
 python3 -IB tests/ram-wlan-restart.py "$linux"
+python3 -IB tests/ram-wlan-repeat.py
 ```
 
 To check how the parser handles incomplete or inconsistent events, run
@@ -383,6 +410,7 @@ Use the kernel revision and builder option for the desired test.
 | DHD attachment | `0b32662834eefbc8f62c7f4cab7e5fa6ff2803f1` | `--wlan-attach` |
 | Radio firmware | `ae52e3e82aaffb9ca406b7b821510397bd082c85` | `--wlan-radio-us "$private/firmware"` |
 | Isolated station | `ef254b88a7ee882f5bab20f9c7914d2f1bc78b9c` | `--wlan-station-us "$private/firmware" "$work/session"` |
+| Repeated station shutdown | `27736397bc672435660c5c616491ef187099c8ce` | `--wlan-repeat-us "$private/firmware" "$work/session"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -469,10 +497,17 @@ It accepts only the test address and message size. It has a 165-second
 limit. Confirm 16 distinct requests and two joins and disconnects on
 the AP, then verify the serial capture independently.
 
+For profile 13 substitute `--wlan-repeat-us` in the build command
+and add `--repeat` to the echo command. Leave the AP running until
+the eighth disconnect. Require 64 distinct requests and eight
+complete pairs of AP connect and disconnect events. Retransmissions
+do not count as new messages. Use a fresh session and private build
+directory for each series.
+
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each profile from 2 through 12.
-The two firmware profiles contain private files, so their digests are omitted.
+access. Two clean builds matched for each profile from 2 through 13.
+The three firmware profiles contain private files, so their digests are omitted.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -772,10 +807,41 @@ after MSI release. That run failed. The kernel now reports the stop
 stage on error. All teardown checks remain in force. The error did
 not recur in these three runs and its cause is still unknown.
 
+### Repeated station shutdown results
+
+Three runs of the same USB image completed eight station cycles each.
+Each run had three timer wakes, seven post-wake PCIe restarts and
+eight verified DMA drains and interrupt releases. The isolated AP
+recorded eight connections, eight disconnects and 64 distinct UDP
+requests in each run. The checker rejected 770 damaged traces per run.
+
+| Run | Timer wake (ms) | Cycle 8 start (s since boot) | Sent on B (Mbit/s) | Received on B (Mbit/s) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | 2031, 2003, 2015 | 50.74 | 796 | 901 |
+| 2 | 2023, 2019, 2023 | 50.77 | 687 | 851 |
+| 3 | 2007, 2031, 2007 | 56.33 | 692 | 909 |
+
+Cycle start times come from the PID 1 watchdog reload. Rates were
+measured separately on the normal LAN after rebooting into B. All three
+returns unlocked automatically. Both slot records, misc and all
+36 checked boot ranges matched.
+
+Two development runs failed. The first completed six cycles before
+PID 1 reread the wake counter after its 45-second deadline. The
+second ran all eight exchanges but the last stop failed at
+`config-restore`. The radio had disconnected and the driver had
+released the client. The host still failed the run.
+
+The repeat profile now reports which bus had a pending power management
+event (PME) or which restore step first needed a retry, using the
+existing register samples. A retry remains a failure even if the
+second attempt restores the register. The error did not recur in
+the three instrumented runs, so its cause is still open.
+
 ### Remaining work
 
-Exercise repeated shutdown and restart on one boot to look for the
-intermittent stop failure. Keep the
+Capture a failing restore with the new diagnostics before changing
+the rollback policy. Keep the
 [active-host suspend guard](wlan-host.md#suspend-guard) in place.
 The station test reconnects from scratch after sleep. It does not
 maintain a connection while asleep.

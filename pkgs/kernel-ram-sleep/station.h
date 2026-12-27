@@ -176,8 +176,11 @@ static bool station_status(char *reply, bool online)
 		}
 		if (!online && !strncmp(line, "bssid=", 6))
 			return false;
-		if (!strcmp(line, "freq=2437"))
+		if (online && !strncmp(line, "freq=", 5)) {
+			if (frequency || strcmp(line, "freq=2437"))
+				return false;
 			frequency = true;
+		}
 	}
 	return state && (!online || frequency);
 }

@@ -57,7 +57,7 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]|1[0-2]) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]|1[0-3]) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
     core = int(version[1]) >= 2
     pins = int(version[1]) >= 3
@@ -68,7 +68,9 @@ def report(capture):
     restart = int(version[1]) >= 8
     resources = version[1] == "9"
     attach = version[1] == "10"
-    station = version[1] == "12"
+    repeat = version[1] == "13"
+    station = version[1] == "12" or repeat
+    cycles = 8 if repeat else 2 if restart else 1
     radio = version[1] == "11" or station
     host_mode = "sleep" if device_sleep else "active"
     if pins:
@@ -253,14 +255,18 @@ def report(capture):
             expect(f"shiba-ram-init: power step={step} mode=0x11")
         if ufs:
             expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
-    if restart:
+    for cycle in range(2, cycles + 1):
+        if repeat:
+            reload(True)
+            require(core_sample(events)[2] >= 58, "Missing fresh watchdog before restart")
+            expect(f"shiba-ram-init: repeat cycle={cycle}")
         expect(host + "restart isolated bypass=4c1")
         expect(host + "restart level pmu=4c1")
         expect(host + "restart PMA wake requested")
         for index in (0, 1):
             expect(host + f"restart PMU sample={index} value=401")
         expect(host + "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1")
-        host_cycle(2)
+        host_cycle(cycle)
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
@@ -276,13 +282,15 @@ def report(capture):
     if device_sleep:
         watchdog.update(device_sleep_cycles=5, active_mode_reads=7)
     if wlan:
-        watchdog.update(wlan_host_cycles=2 if restart else 1, wlan_pm_checks=5)
+        watchdog.update(wlan_host_cycles=cycles, wlan_pm_checks=5)
     if attach or radio:
-        watchdog.update(wlan_client_attaches=2, wlan_client_releases=2)
+        watchdog.update(wlan_client_attaches=cycles, wlan_client_releases=cycles)
     if radio:
-        watchdog.update(wlan_firmware_cycles=2, wlan_irq_cycles=2, wlan_dma_drains=2)
+        watchdog.update(wlan_firmware_cycles=cycles, wlan_irq_cycles=cycles, wlan_dma_drains=cycles)
     if station:
-        watchdog.update(wlan_associations=2, wlan_disconnects=2, wlan_udp_echoes=16)
+        watchdog.update(wlan_associations=cycles, wlan_disconnects=cycles, wlan_udp_echoes=8 * cycles)
+    if repeat:
+        watchdog.update(wlan_reloads=cycles - 1)
     if resources:
         watchdog.update(wlan_dma_preflights=2, wlan_msi_preflights=2, wlan_resource_unbinds=2)
     return {**watchdog, "controls_ms": elapsed[:3],

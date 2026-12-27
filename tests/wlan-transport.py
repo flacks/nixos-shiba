@@ -93,8 +93,14 @@ def main():
                                            "-DCONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=1",
                                            "-DCONFIG_SHIBA_RAM_WLAN_ATTACH=1"])
             if radio:
-                variants.append(retrain + ["-DCONFIG_SHIBA_WLAN_CLIENT=1",
-                                           "-DCONFIG_SHIBA_RAM_WLAN_RADIO=1"])
+                radio_flags = retrain + ["-DCONFIG_SHIBA_WLAN_CLIENT=1",
+                                         "-DCONFIG_SHIBA_RAM_WLAN_RADIO=1"]
+                variants.append(radio_flags)
+                if "config SHIBA_RAM_WLAN_STATION" in configs:
+                    station = radio_flags + ["-DCONFIG_SHIBA_RAM_WLAN_STATION=1"]
+                    variants.append(station)
+                    if "config SHIBA_RAM_WLAN_REPEAT" in configs:
+                        variants.append(station + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"])
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prepare(args.kernel, work, ram, restart)
