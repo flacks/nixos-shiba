@@ -19,18 +19,29 @@ notes = fixture["notes"]
 profile = wifi["station"]("test-only", "synthetic-profile", False)
 online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 START = b"shiba wlan: activation complete\n"
+QUEUE_MARKER = b"shiba-ufs: queues drained=4 released=4"
+FROZEN_MARKER = b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu"
+QUEUES = b"[  104.706352] shiba-ufs: queues drained=4 released=4\n"
 QUIET = b"[  104.706437] shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0\n"
 TOTALS = b"[  104.706400] shiba-ufs: totals scsi=4097 mgmt=20 tm=0 uic=82\n"
-REPORT = TOTALS + QUIET
+COUNTERS = TOTALS + QUIET
+REPORT = QUEUES + COUNTERS
 THAW = b"task freezer cycle=1 thawed host idle\n"
-BAD_EVENTS = (
-    b"", TOTALS, QUIET, QUIET + TOTALS, TOTALS + REPORT, REPORT + TOTALS, REPORT + QUIET,
+BAD_COUNTERS = (
+    b"", TOTALS, QUIET, QUIET + TOTALS, TOTALS + COUNTERS, COUNTERS + TOTALS, COUNTERS + QUIET,
     TOTALS.replace(b"4097", b"0") + QUIET, TOTALS.replace(b"82", b"x") + QUIET,
     TOTALS + QUIET.replace(b"tm=0", b"tm=0x0"),
     TOTALS + QUIET.replace(b"mgmt=0 ", b""), TOTALS + QUIET.rstrip() + b" unexpected\n",
     *(TOTALS + QUIET.replace(field + b"=0", field + b"=1") for field in (b"scsi", b"mgmt", b"tm", b"uic")),
-    REPORT + QUIET.replace(b"scsi=0", b"scsi=2"),
+    COUNTERS + QUIET.replace(b"scsi=0", b"scsi=2"),
     TOTALS + QUIET.replace(b"tm=0", b"tm=1").rstrip() + b" " + QUIET,
+)
+BAD_EVENTS = (
+    b"", COUNTERS, QUEUES + REPORT, TOTALS + QUEUES + QUIET, COUNTERS + QUEUES,
+    QUEUES.replace(b"drained=4", b"drained=3") + COUNTERS,
+    QUEUES.replace(b"released=4", b"released=5") + COUNTERS,
+    QUEUES.rstrip() + b" unexpected\n" + COUNTERS,
+    *(QUEUES + counters for counters in BAD_COUNTERS),
 )
 offline = online.replace(b'"ipv4":true', b'"ipv4":false')
 interpreter = "/nix/store/" + "c" * 32 + "-python3-minimal-3.14.8/bin/python3"
@@ -64,7 +75,7 @@ class FreezerRelay(unittest.TestCase):
         self.enabled = (self.config.read_bytes() + b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n"
                         b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y\nCONFIG_FREEZER=y\n")
         self.config.write_bytes(self.enabled)
-        base.write("Image", notes + b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu")
+        base.write("Image", notes + QUEUE_MARKER + b"\0" + FROZEN_MARKER)
         self.programs = {
             client: f"#!{interpreter} -IB\n".encode(),
             client.with_name("shiba-wifi-boot"): b"helper",
@@ -156,6 +167,14 @@ class FreezerRelay(unittest.TestCase):
         self.base.write("Image", notes)
         self.refused()
 
+    def test_old_observer_without_queue_drain(self):
+        self.base.write("Image", notes + FROZEN_MARKER)
+        self.refused()
+
+    def test_kernel_missing_frozen_marker(self):
+        self.base.write("Image", notes + QUEUE_MARKER)
+        self.refused()
+
     def test_notes(self):
         for raw in (notes[:-1], b"Z" * 84):
             self.base.write("sys/kernel/notes", raw)
@@ -214,6 +233,16 @@ class FreezerRelay(unittest.TestCase):
         # Two quiet lines and two thaws, but no proof for the first hold.
         second = b"task freezer cycle=2 thawed host idle\n"
         self.base.write("log", START + THAW + START + REPORT + REPORT + second + START)
+        self.refused()
+
+    def test_queue_drain_must_follow_activation(self):
+        self.args.round = 2
+        self.base.write("log", QUEUES + START + COUNTERS + THAW + START)
+        self.refused()
+
+    def test_unfinished_queue_window(self):
+        self.args.round = 2
+        self.base.write("log", START + REPORT + THAW + START + QUEUES)
         self.refused()
 
     def test_missing_power_state(self):

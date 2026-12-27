@@ -33,8 +33,11 @@ and the installed generation live on `nixos-root`.
   [28 task freezes](docs/wlan-driver.md#task-freezer-results) with
   Wi-Fi off, then rejoined and passed traffic after every thaw.
   [UFS counters](docs/wlan-driver.md#ufs-observation-results) recorded
-  no new host commands during the last 14 holds. The installed kernel
-  still starts the radio once per boot and keeps suspend disabled.
+  no new host commands during the last 14 holds. On another USB boot
+  we [drained and reopened all four disk queues](docs/wlan-driver.md#queue-drain-results)
+  seven times. Direct reads and Wi-Fi traffic passed after every thaw.
+  The installed kernel still starts the radio once per boot and keeps
+  suspend disabled.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8

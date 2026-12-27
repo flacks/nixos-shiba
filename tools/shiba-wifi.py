@@ -358,7 +358,7 @@ def baseline(client, guard, endpoint, invoke):
     return report
 
 
-# Verify both UFS reports between each radio start and numbered thaw. A
+# Verify all three UFS reports between each radio start and numbered thaw. A
 # missing report and a duplicate in the next window must not cancel out.
 FREEZER_LOG = r"""
 set -o pipefail
@@ -368,9 +368,14 @@ check_freezes() {
             if (starts != thaws) exit 1
             starts++
         }
+        /shiba-ufs: queues/ {
+            if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: queues drained=4 released=4$/ ||
+                starts != queues + 1) exit 1
+            queues++
+        }
         /shiba-ufs: totals/ {
             if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: totals scsi=[1-9][0-9]* mgmt=[0-9]+ tm=[0-9]+ uic=[0-9]+$/ ||
-                starts != totals + 1) exit 1
+                starts != queues || starts != totals + 1) exit 1
             totals++
         }
         /shiba-ufs: frozen/ {
@@ -383,7 +388,8 @@ check_freezes() {
             if (quiet != thaws || $0 !~ ("task freezer cycle=" thaws " thawed host idle$")) exit 1
         }
         END {
-            if (starts != cycles + 1 || totals+0 != cycles || quiet+0 != cycles || thaws+0 != cycles) exit 1
+            if (starts != cycles + 1 || queues+0 != cycles || totals+0 != cycles ||
+                quiet+0 != cycles || thaws+0 != cycles) exit 1
         }'
 }
 """
@@ -529,7 +535,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
     if action == "freezer-cycle":
-        if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
+        if (b"shiba-ufs: queues drained=4 released=4" not in image or
+                b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image):
             raise ValueError
         return freezer_cycle(client, guard, endpoint, invoke, args, data)
     if action == "baseline":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the Shiba UFS freezer checks with a host-only controller and clock."""
+"""Run the Shiba UFS freezer checks with host-only queues, controller and clock."""
 
 import argparse
 import os
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import resource
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -61,13 +62,16 @@ def prepare(kernel, work):
     (work / "counts.h").write_text(header[start:end] + "\n")
 
     # Include both production busy predicates and the configuration guard.
-    source = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
+    core = kernel / "drivers/ufs/core"
+    source = (core / "ufshcd.c").read_text()
     check_hooks(source)
     start = source.index("static bool ufshcd_has_pending_tasks(")
     end = source.index("static const struct ufs_dev_quirk ufs_fixups[]", start)
     checks = normalized(source[start:end])
     assert f"{GUARD} static int shiba_ufs_sample(" in checks
-    assert checks.index("int shiba_ufs_check_freeze(") < checks.index("#endif")
+    assert (checks.index('#include "shiba-ufs-queues.h"') <
+            checks.index("int shiba_ufs_check_freeze(") < checks.index("#endif"))
+    shutil.copyfile(core / "shiba-ufs-queues.h", work / "shiba-ufs-queues.h")
     (work / "ufs-freezer.h").write_text(source[start:end])
 
 

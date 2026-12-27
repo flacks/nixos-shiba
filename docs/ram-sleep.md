@@ -892,18 +892,20 @@ Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
 
-The [installed-root observer](wlan-driver.md#ufs-observation-results)
-checks for UFS submissions while tasks are frozen. A quiet interval
-on an active controller leaves the queues open to new I/O. The
-[read-only RAM test](#read-only-ufs-setup) already covers SCSI
-quiesce and resume with the controller active. The next step for
-a writable root is to check queue drain and recovery, including
-failure partway through the LUNs, before attempting a power change.
+With the encrypted root mounted, we [drained and reopened the four
+UFS disk queues](wlan-driver.md#queue-drain-results) with the link and
+device active. The phone passed seven cycles. Partial failure and
+rollback were exercised on the host. The [read-only RAM
+test](#read-only-ufs-setup) already covers SCSI quiesce and resume
+without a mounted root.
 
-Keep the controller, link, supplies and clocks active for that check.
-The generic UFS suspend path can reach the vendor reset hook even at
-power level zero. Check for pending maintenance and verify that I/O
-can restart after both successful and aborted transitions.
+For a writable root, next test SCSI quiesce and resume with the
+controller, link, supplies and clocks active. Check that only power
+management requests can enter the queues during quiesce. Test
+partial failure and reverse cleanup before trying this on the phone.
+Verify cache flush and pending maintenance before attempting any
+power change. The generic UFS suspend path can reach the vendor reset
+hook even at power level zero.
 
 The installed kernel still disables suspend. The RAM tests kept shared
 HSI2 clocks available. Recovery of a mounted writable root across device

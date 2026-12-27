@@ -2,21 +2,53 @@
 /* Host-only UFS state. No command descriptors, media or data buffers. */
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
 typedef unsigned long long u64;
-enum { UFSHCD_STATE_OPERATIONAL = 1 };
+typedef u64 sector_t;
+enum { UFSHCD_STATE_OPERATIONAL = 1, TYPE_DISK, SDEV_RUNNING, SHOST_RUNNING, RPM_ACTIVE };
+enum { LUNS = 4 };
+static struct task_struct { bool plug; } task;
+#define current (&task)
 struct device_node { int refs; };
 struct device_driver { const char *name; };
 struct device {
 	struct device_driver *driver;
-	struct ufs_hba *drvdata;
+	struct device *parent;
+	void *drvdata;
+	bool busy, inactive;
 	int refs;
 };
-struct scsi_device { struct device sdev_gendev; };
-struct Scsi_Host { int *host_lock; };
+struct gendisk {
+	struct device dev;
+	struct request_queue *queue;
+	void *private_data;
+	sector_t capacity;
+	bool ro, live;
+};
+struct request_queue {
+	int mq_freeze_depth, *tag_set, block_size, physical_size, rpm;
+	struct scsi_device *queuedata;
+	struct gendisk *disk;
+	bool mq, registered, dying, quiesced, pm_only;
+};
+struct scsi_device {
+	struct device sdev_gendev;
+	struct Scsi_Host *host;
+	struct request_queue *request_queue;
+	u64 lun;
+	int channel, id, type, sdev_state, refs;
+	bool pseudo, get_failed, is_visible, quiesced_by, requeue_work;
+};
+struct Scsi_Host {
+	int *host_lock, refs, tag_set, state, scan_mutex;
+	struct device *dma_dev;
+	struct ufs_hba *priv;
+	bool recovery, host_self_blocked, get_failed;
+};
 struct ufs_hba {
 	struct device *dev;
 	struct Scsi_Host *host;
@@ -25,6 +57,10 @@ struct ufs_hba {
 	bool is_sys_suspended, pm_op_in_progress, active_uic_cmd, uic_async_done;
 	int ufshcd_state, uic_cmd_mutex, outstanding_lock;
 	unsigned long outstanding_tasks, outstanding_reqs;
+	struct { int lock; bool closed, owner; } shiba_rpmb;
+	struct { bool lock; } dev_cmd;
+	bool eh_work, eeh_work;
+	struct { bool work; } ufs_rtc_update_work;
 #include "counts.h"
 };
 
@@ -40,14 +76,22 @@ enum fault {
 static struct device_node node;
 static struct device_driver driver;
 static struct device device;
-static struct scsi_device wlun;
+static struct scsi_device wlun, rpmb, pseudo, disks[LUNS];
+static struct scsi_device *order[] = {
+	&wlun, &disks[2], &disks[0], &pseudo, &disks[3], &rpmb, &disks[1], NULL,
+};
+static struct gendisk media[LUNS];
+static struct device_driver sd = { .name = "sd" };
+static bool scanning;
+static struct device *locked;
 static int platform_bus_type, host_lock;
 static struct Scsi_Host host = { .host_lock = &host_lock };
 static struct ufs_hba controller;
 static enum fault fault, on_exit;
 static struct shiba_ufs_counts delta;
-static int depth, holds, samples, snapshots;
+static int lock_depth, holds, samples, snapshots;
 static char report[256];
+#define DRAINED "shiba-ufs: queues drained=4 released=4\n"
 
 static struct device_node *of_find_node_by_path(const char *path)
 {
@@ -76,14 +120,14 @@ static struct device *bus_find_device_by_of_node(int *bus, struct device_node *n
 #define __free(fn) __attribute__((cleanup(release_##fn)))
 static void release_device_node(struct device_node **np)
 {
-	assert(!device.refs && !depth);
+	assert(!device.refs && !lock_depth);
 	if (*np)
 		(*np)->refs--;
 }
 
 static void release_put_device(struct device **dev)
 {
-	assert(node.refs == 1 && !depth);
+	assert(node.refs == 1 && !lock_depth);
 	if (*dev)
 		(*dev)->refs--;
 }
@@ -91,44 +135,96 @@ static void release_put_device(struct device **dev)
 /* Enforce the nesting order and detect release of unacquired locks. */
 static bool take(void *lock, void *expected, int level, bool busy)
 {
-	assert(lock == expected && depth == level - 1 && device.refs == 1);
+	assert(lock == expected && lock_depth == level - 1 && device.refs == 1);
 	if (busy)
 		return false;
-	depth++;
+	lock_depth++;
 	return true;
 }
 
 static void drop(void *lock, void *expected, int level)
 {
-	assert(lock == expected && depth == level);
-	depth--;
+	assert(lock == expected && lock_depth == level);
+	lock_depth--;
 }
 
-#define device_trylock(d) (++samples, take(d, &device, 1, fault == DEVICE_BUSY))
-#define device_unlock(d) drop(d, &device, 1)
-#define mutex_trylock(m) take(m, &controller.uic_cmd_mutex, 2, fault == UIC_BUSY)
-#define mutex_unlock(m) drop(m, &controller.uic_cmd_mutex, 2)
-#define spin_lock_irqsave(l, f) do { (f) = 1; take(l, &host_lock, 3, false); } while (0)
-#define spin_unlock_irqrestore(l, f) do { assert((f) == 1); drop(l, &host_lock, 3); } while (0)
+static bool device_trylock(struct device *dev)
+{
+	assert(!locked);
+	if (dev == &device) {
+		samples++;
+		if (fault == DEVICE_BUSY)
+			return false;
+	} else {
+		assert(scanning && host.refs == 1);
+		if (dev->busy)
+			return false;
+	}
+	locked = dev;
+	return take(dev, locked, 1, false);
+}
+
+static void device_unlock(struct device *dev)
+{
+	drop(dev, locked, 1);
+	locked = NULL;
+}
+
+static bool mutex_trylock(int *lock)
+{
+	if (lock == &host.scan_mutex) {
+		assert(!scanning && !lock_depth && host.refs == 1);
+		scanning = !host.scan_mutex;
+		return scanning;
+	}
+	return take(lock, &controller.uic_cmd_mutex, 2, fault == UIC_BUSY);
+}
+
+static void mutex_unlock(int *lock)
+{
+	if (lock == &host.scan_mutex) {
+		assert(scanning && !lock_depth);
+		scanning = false;
+	} else {
+		drop(lock, &controller.uic_cmd_mutex, 2);
+	}
+}
+
+static int *irq_lock;
+static unsigned long irqsave(int *lock)
+{
+	assert(!irq_lock);
+	irq_lock = lock;
+	if (lock_depth) {
+		take(lock, &host_lock, 3, false);
+		return 3;
+	}
+	assert(scanning && (lock == &host_lock || lock == &controller.shiba_rpmb.lock));
+	take(lock, lock, 1, false);
+	return 1;
+}
+
+#define spin_lock_irqsave(l, f) ((f) = irqsave(l))
+#define spin_unlock_irqrestore(l, f) do { drop(l, irq_lock, f); irq_lock = NULL; } while (0)
 #define spin_trylock(l) take(l, &controller.outstanding_lock, 4, fault == OUTSTANDING_BUSY)
 #define spin_unlock(l) do { drop(l, &controller.outstanding_lock, 4); snapshots++; } while (0)
 
-#define dev_get_drvdata(d) (assert(depth == 1), (d)->drvdata)
+#define dev_get_drvdata(d) (assert(lock_depth == 1 && locked == (d)), (d)->drvdata)
 #define shiba_ufs_data_guard_active() (fault != NO_GUARD)
 #define shiba_ufs_controller_matches(d) ((d) == &device && fault != WRONG_CONTROLLER)
 #define shiba_ufs_root_write_enabled() (fault != NO_ROOT)
 #define ufshcd_is_link_active(h) ((h) == &controller && fault != LINK_OFF)
 #define ufshcd_is_ufs_dev_active(h) ((h) == &controller && fault != UFS_OFF)
 #define ufshcd_eh_in_progress(h) (assert((h) == &controller), fault == RECOVERY)
-#define scsi_host_busy(s) (assert((s) == &host && depth == 3), fault == SCSI_BUSY)
+#define scsi_host_busy(s) (assert((s) == &host && lock_depth == 3), fault == SCSI_BUSY)
 
 static bool pm_runtime_active(struct device *dev)
 {
-	if (dev == &device) {
-		assert(depth == 1);
-		return fault != RUNTIME_OFF;
+	if (dev != &wlun.sdev_gendev) {
+		assert(lock_depth == 1 && locked == dev);
+		return dev == &device ? fault != RUNTIME_OFF : !dev->inactive;
 	}
-	assert(dev == &wlun.sdev_gendev && depth == 3);
+	assert(dev == &wlun.sdev_gendev && lock_depth == 3);
 	return fault != WLUN_OFF;
 }
 
@@ -156,12 +252,161 @@ static void inject(enum fault f)
 		controller.shiba_submitted.scsi = 0;
 }
 
+/* Discovery uses the host list, deliberately out of LUN order. The two
+ * well-known LUNs and pseudo device must never gain references.
+ */
+#define shost_priv(h) ((h)->priv)
+#define scsi_get_host_state(h) ((h)->state)
+#define scsi_host_in_recovery(h) ((h)->recovery)
+#define mutex_is_locked(l) (*(l))
+#define work_busy(w) (*(w))
+#define scsi_is_wlun(l) (((l) & 0xff00) == 0xc100)
+#define scsi_device_is_pseudo_dev(s) ((s)->pseudo)
+#define __shost_for_each_device(s, h) \
+	for (int idx = 0; (s = order[idx]); idx++)
+#define queue_is_mq(q) ((q)->mq)
+#define blk_queue_registered(q) ((q)->registered)
+#define blk_queue_dying(q) ((q)->dying)
+#define blk_queue_quiesced(q) ((q)->quiesced)
+#define blk_queue_pm_only(q) ((q)->pm_only)
+#define queue_rpm_status(q) ((q)->rpm)
+#define queue_logical_block_size(q) ((q)->block_size)
+#define queue_physical_block_size(q) ((q)->physical_size)
+#define disk_to_dev(d) (&(d)->dev)
+#define disk_live(d) ((d)->live)
+#define get_disk_ro(d) ((d)->ro)
+#define get_capacity(d) ((d)->capacity)
+#define READ_ONCE(x) (x)
+
+static struct Scsi_Host *scsi_host_get(struct Scsi_Host *h)
+{
+	assert(h == &host && locked == &device && !h->refs);
+	if (h->get_failed)
+		return NULL;
+	h->refs++;
+	return h;
+}
+
+static void scsi_host_put(struct Scsi_Host *h)
+{
+	assert(h == &host && h->refs == 1 && !lock_depth && !scanning);
+	for (int i = 0; i < LUNS; i++)
+		assert(!disks[i].refs);
+	h->refs--;
+}
+
+static int scsi_device_get(struct scsi_device *s)
+{
+	assert(scanning && irq_lock == &host_lock);
+	assert(!s->pseudo && !scsi_is_wlun(s->lun) && !s->refs);
+	if (s->get_failed)
+		return -ENODEV;
+	s->refs++;
+	return 0;
+}
+
+static void scsi_device_put(struct scsi_device *s)
+{
+	assert(!lock_depth && host.refs == 1 && s->refs == 1);
+	s->refs--;
+}
+
+/* Start near rollover so even a short wait exercises unsigned deadlines. */
+static struct request_queue queues[LUNS];
+static struct request_queue *stack[LUNS];
+static int starts, waits, releases, noio, fail_wait, stall_start, expire_wait;
+static int fail_frozen, fail_released, external, race_freeze;
+static bool race_host, race_command;
+static struct shiba_ufs_counts during;
+static unsigned long jiffies, expected_deadline;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define msecs_to_jiffies(ms) (((ms) + 3UL) / 4)
+
+static unsigned int memalloc_noio_save(void)
+{
+	assert(!noio && !starts && !lock_depth && scanning && snapshots == 1);
+	for (int i = 0; i < LUNS; i++)
+		assert(disks[i].refs == 1);
+	noio = 1;
+	expected_deadline = jiffies + msecs_to_jiffies(500);
+	if (race_freeze >= 0) {
+		external = race_freeze;
+		queues[external].mq_freeze_depth++;
+	}
+	return 0x40;
+}
+
+static void memalloc_noio_restore(unsigned int flags)
+{
+	assert(noio && flags == 0x40 && starts == releases);
+	noio = 0;
+}
+
+static void blk_freeze_queue_start(struct request_queue *q)
+{
+	assert(noio && !lock_depth && scanning && !q->mq_freeze_depth && !releases && starts < LUNS);
+	assert(q == &queues[starts] && disks[starts].refs == 1);
+	jiffies += starts == stall_start ? msecs_to_jiffies(500) : 1;
+	stack[starts++] = q;
+	q->mq_freeze_depth++;
+}
+
+static int blk_mq_freeze_queue_wait_timeout(struct request_queue *q,
+					    unsigned long timeout)
+{
+	assert(noio && !lock_depth && scanning && !releases && waits < starts && stack[waits] == q);
+	assert(starts == LUNS && disks[waits].refs == 1);
+	assert(timeout && q->mq_freeze_depth == 1);
+	assert(timeout <= msecs_to_jiffies(500) && jiffies + timeout == expected_deadline);
+	if (waits == expire_wait) {
+		waits++;
+		jiffies = expected_deadline;
+		return 1;
+	}
+	if (waits++ == fail_wait) {
+		jiffies += timeout;
+		return 0;
+	}
+	jiffies += 2;
+	if (waits == LUNS) {
+		if (fail_frozen >= 0)
+			queues[fail_frozen].dying = true;
+		host.recovery = race_host;
+		controller.outstanding_reqs = race_command;
+		controller.shiba_submitted.scsi += during.scsi;
+		controller.shiba_submitted.mgmt += during.mgmt;
+		controller.shiba_submitted.tm += during.tm;
+		controller.shiba_submitted.uic += during.uic;
+	}
+	return timeout - 2;
+}
+
+static void blk_mq_unfreeze_queue_nomemrestore(struct request_queue *q)
+{
+	assert(noio && !lock_depth && scanning && releases < starts && q == stack[starts - releases - 1]);
+	assert(q->mq_freeze_depth == 1 && q->queuedata->refs == 1);
+	q->mq_freeze_depth--;
+	releases++;
+	if (releases == LUNS && fail_released >= 0)
+		queues[fail_released].quiesced = true;
+}
+
+static void check_released(void)
+{
+	assert(starts == releases && !noio && !scanning && !host.refs && !locked && !irq_lock);
+	for (int i = 0; i < LUNS; i++)
+		assert(!disks[i].refs && queues[i].mq_freeze_depth == (i == external));
+}
+
 static void msleep(unsigned int ms)
 {
-	assert(ms == 6000 && !holds && samples == 1 && snapshots == 1);
-	assert(!depth && device.refs == 1 && node.refs == 1);
+	assert(ms == 6000 && !holds);
+	assert(starts == LUNS && waits == LUNS && snapshots == 2 && samples == 3);
+	check_released();
+	assert(!strcmp(report, DRAINED));
+	assert(!lock_depth && device.refs == 1 && node.refs == 1);
 	holds++;
-	/* These submissions complete before the second snapshot. */
+	/* These submissions complete after release but before the final snapshot. */
 	controller.shiba_submitted.scsi += delta.scsi;
 	controller.shiba_submitted.mgmt += delta.mgmt;
 	controller.shiba_submitted.tm += delta.tm;
@@ -177,20 +422,154 @@ static void msleep(unsigned int ms)
 
 #include "ufs-freezer.h"
 
-static int run(enum fault entry, enum fault exit, struct shiba_ufs_counts changes)
+static void setup(enum fault entry, enum fault exit, struct shiba_ufs_counts changes)
 {
+	static const sector_t sectors[] = { 499490816, 65536, 65536, 8192 };
+
+	starts = waits = releases = 0;
+	fail_wait = stall_start = expire_wait = fail_frozen = fail_released = external = -1;
+	race_freeze = -1;
+	race_host = race_command = false;
+	during = (struct shiba_ufs_counts){ 0 };
+	jiffies = ULONG_MAX - 3;
+	task.plug = false;
+	controller = (struct ufs_hba){ .shiba_rpmb.closed = true };
+	host = (struct Scsi_Host){
+		.host_lock = &host_lock, .dma_dev = &device,
+		.priv = &controller, .state = SHOST_RUNNING,
+	};
+	wlun.lun = 0xc150;
+	rpmb.lun = 0xc144;
+	pseudo.pseudo = true;
+	for (int i = 0; i < LUNS; i++) {
+		queues[i] = (struct request_queue){
+			.queuedata = &disks[i], .tag_set = &host.tag_set, .disk = &media[i],
+			.mq = true, .registered = true, .rpm = RPM_ACTIVE,
+			.block_size = 4096, .physical_size = 4096,
+		};
+		disks[i] = (struct scsi_device){
+			.host = &host, .lun = i, .request_queue = &queues[i],
+			.type = TYPE_DISK, .is_visible = true, .sdev_state = SDEV_RUNNING,
+			.sdev_gendev = { .driver = &sd, .drvdata = &media[i] },
+		};
+		media[i] = (struct gendisk){
+			.dev.parent = &disks[i].sdev_gendev, .private_data = &media[i],
+			.queue = &queues[i], .capacity = sectors[i], .ro = !!i, .live = true,
+		};
+	}
 	controller.shiba_submitted = (struct shiba_ufs_counts){ 4294967297ULL, 11, 23, 41 };
 	inject(entry);
 	on_exit = exit;
 	delta = changes;
 	holds = samples = snapshots = 0;
 	report[0] = '\0';
+}
+
+static int execute(void)
+{
 	int ret = shiba_ufs_check_freeze();
 
-	assert(!depth && !device.refs && !node.refs);
-	assert(holds == (entry == OK));
-	assert(samples == (entry == OK ? 2 : entry >= DEVICE_BUSY));
+	check_released();
+	assert(!lock_depth && !device.refs && !node.refs);
 	return ret;
+}
+
+static int run(enum fault entry, enum fault exit, struct shiba_ufs_counts changes)
+{
+	setup(entry, exit, changes);
+	int ret = execute();
+
+	assert(holds == (entry == OK));
+	assert(samples == (entry == OK ? 4 : entry >= DEVICE_BUSY));
+	return ret;
+}
+
+static void refused(int expected_starts, int expected_waits)
+{
+	assert(execute() == -EBUSY && !holds);
+	assert(starts == expected_starts && waits == expected_waits);
+	assert(!strcmp(report, "shiba-ufs: queue drain or release not verified\n"));
+}
+
+static void check_queues(void)
+{
+	const struct shiba_ufs_counts idle = { 0 };
+
+#define REJECT(change, started, waited) do { \
+	setup(OK, OK, idle); \
+	change; \
+	refused(started, waited); \
+} while (0)
+	REJECT(task.plug = true, 0, 0);
+	REJECT(host.dma_dev = NULL, 0, 0);
+	REJECT(host.priv = NULL, 0, 0);
+	REJECT(host.get_failed = true, 0, 0);
+	REJECT(host.scan_mutex = 1, 0, 0);
+	REJECT(host.state = 0, 0, 0);
+	REJECT(host.recovery = true, 0, 0);
+	REJECT(host.host_self_blocked = true, 0, 0);
+	REJECT(controller.shiba_rpmb.closed = false, 0, 0);
+	REJECT(controller.shiba_rpmb.owner = true, 0, 0);
+	REJECT(controller.dev_cmd.lock = true, 0, 0);
+	REJECT(controller.eh_work = true, 0, 0);
+	REJECT(controller.eeh_work = true, 0, 0);
+	REJECT(controller.ufs_rtc_update_work.work = true, 0, 0);
+
+	for (int i = 0; i < LUNS; i++) {
+		REJECT(disks[i].pseudo = true, 0, 0);
+		REJECT(disks[i].lun = LUNS, 0, 0);
+		REJECT(disks[i].lun = (i + 1) % LUNS, 0, 0);
+		REJECT(disks[i].get_failed = true, 0, 0);
+		REJECT(disks[i].host = NULL, 0, 0);
+		REJECT(disks[i].id = 1, 0, 0);
+		REJECT(disks[i].channel = 1, 0, 0);
+		REJECT(disks[i].type = 0, 0, 0);
+		REJECT(disks[i].is_visible = false, 0, 0);
+		REJECT(disks[i].sdev_state = 0, 0, 0);
+		REJECT(disks[i].quiesced_by = true, 0, 0);
+		REJECT(disks[i].requeue_work = true, 0, 0);
+		REJECT(disks[i].sdev_gendev.busy = true, 0, 0);
+		REJECT(disks[i].sdev_gendev.inactive = true, 0, 0);
+		REJECT(disks[i].sdev_gendev.driver = &driver, 0, 0);
+		REJECT(disks[i].request_queue = NULL, 0, 0);
+		REJECT(disks[i].request_queue = &queues[(i + 1) % LUNS], 0, 0);
+		REJECT(queues[i].tag_set = NULL, 0, 0);
+		REJECT(queues[i].mq = false, 0, 0);
+		REJECT(queues[i].registered = false, 0, 0);
+		REJECT(queues[i].dying = true, 0, 0);
+		REJECT(queues[i].quiesced = true, 0, 0);
+		REJECT(queues[i].pm_only = true, 0, 0);
+		REJECT(queues[i].rpm = 0, 0, 0);
+		REJECT(queues[i].disk = NULL, 0, 0);
+		REJECT(queues[i].block_size = 512, 0, 0);
+		REJECT(queues[i].physical_size = 512, 0, 0);
+		REJECT(media[i].queue = NULL, 0, 0);
+		REJECT(media[i].dev.parent = NULL, 0, 0);
+		REJECT(media[i].private_data = NULL, 0, 0);
+		REJECT(media[i].live = false, 0, 0);
+		REJECT(media[i].ro = !i, 0, 0);
+		REJECT(media[i].capacity++, 0, 0);
+
+		/* A freeze owned by somebody else must survive our rollback. */
+		setup(OK, OK, idle);
+		external = i;
+		queues[i].mq_freeze_depth = 1;
+		refused(0, 0);
+		REJECT(race_freeze = i, i, 0);
+		REJECT(stall_start = i, i + 1, 0);
+		REJECT(fail_wait = i, LUNS, i + 1);
+		REJECT(expire_wait = i, LUNS, i + 1);
+		REJECT(fail_frozen = i, LUNS, LUNS);
+		REJECT(fail_released = i, LUNS, LUNS);
+	}
+	REJECT(race_host = true, LUNS, LUNS);
+	REJECT(race_command = true, LUNS, LUNS);
+	REJECT(during.scsi++, LUNS, LUNS);
+	REJECT(during.mgmt++, LUNS, LUNS);
+	REJECT(during.tm++, LUNS, LUNS);
+	REJECT(during.uic++, LUNS, LUNS);
+#undef REJECT
+	puts("UFS queues: four LUNs, shared deadline, reverse rollback and release checks passed");
 }
 
 /* Commands can finish inside the hold, leaving the queue empty at both ends.
@@ -206,9 +585,9 @@ static void check_deltas(unsigned int shift)
 		char expected[sizeof(report)];
 
 		assert(run(OK, OK, d) == (mask ? -EBUSY : 0));
-		assert(snapshots == 2);
+		assert(snapshots == 3);
 		snprintf(expected, sizeof(expected),
-			 "shiba-ufs: totals scsi=4294967297 mgmt=11 tm=23 uic=41\n"
+			 DRAINED "shiba-ufs: totals scsi=4294967297 mgmt=11 tm=23 uic=41\n"
 			 "shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu\n",
 			 d.scsi, d.mgmt, d.tm, d.uic);
 		assert(!strcmp(report, expected));
@@ -226,11 +605,12 @@ int main(void)
 	for (enum fault f = DEVICE_BUSY; f <= ZERO_SCSI; f++) {
 		assert(run(f, OK, idle) == -EBUSY && !strcmp(report, refused));
 		assert(run(OK, f, idle) == -EBUSY);
-		assert(!strcmp(report, "shiba-ufs: freezer exit not idle or unavailable\n"));
+		assert(!strcmp(report, DRAINED "shiba-ufs: freezer exit not idle or unavailable\n"));
 	}
 
 	check_deltas(0);
 	check_deltas(32);
+	check_queues();
 	printf("UFS freezer: lookup, %d faults at each endpoint, 16 delta combinations at two widths passed\n",
 	       ZERO_SCSI - DEVICE_BUSY + 1);
 	return 0;

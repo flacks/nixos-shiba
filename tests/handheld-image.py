@@ -331,11 +331,12 @@ with tempfile.TemporaryDirectory() as tmp:
                                    (b"pcieh\0", b"bcmdhd\0", b"shiba_wifi_activate\0"))
             markers.append((b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu",
                             "Unexpected UFS freezer observation"))
+            markers.append((b"shiba-ufs: queues drained=4 released=4", "Unexpected UFS queue drain"))
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
                         error.startswith("Missing DHD") or
-                        (freezer and error == "Unexpected UFS freezer observation") or
+                        (freezer and error in ("Unexpected UFS freezer observation", "Unexpected UFS queue drain")) or
                         (attach and marker == b"preflight entering PCI setup") or
                         (vector and marker == msi_marker) or
                         (transport and marker == b"shiba-wlan-dma\0")):

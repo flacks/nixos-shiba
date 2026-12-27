@@ -362,6 +362,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             offset(name)
     if (b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" in raw) != wlan_freezer:
         raise ValueError("Unexpected UFS freezer observation")
+    if (b"shiba-ufs: queues drained=4 released=4" in raw) != wlan_freezer:
+        raise ValueError("Unexpected UFS queue drain")
     if "pm_suspend" in symbols or "suspend_devices_and_enter" in symbols:
         raise ValueError("Unexpected device suspend")
     if ("shiba_ufs_ready_test" in symbols) != ufs_ready or (b"shiba-ufs-ready: begin=" in raw) != ufs_ready:

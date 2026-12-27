@@ -425,7 +425,8 @@ ranges were unchanged.
 
 This temporary kernel tests one part of the suspend sequence on the
 installed system. It stops Wi-Fi, removes the PCIe devices, freezes
-userspace and freezable kernel work, waits six seconds, then thaws tasks.
+userspace and freezable kernel work, then drains and reopens the four
+UFS disk queues. It waits six seconds with I/O enabled before thawing.
 The phone retrains PCIe and starts a fresh station. The CPUs, USB link
 and storage controller stay powered. The kernel calls no device suspend
 callbacks and exposes no system sleep state. Use the [RAM
@@ -478,41 +479,83 @@ with reboot. It requires a clean PCIe shutdown and one completed thaw
 before each retrain. The worker checks for a new interface index, a new
 station service invocation, Wi-Fi routing and the SSH firewall rules.
 
-#### UFS activity check
+#### UFS disk queues
 
-The current freezer build checks the boot UFS controller after both
-freezer stages and again after the six-second wait. At both points it
-requires the expected controller, the installed root write policy,
-an active device and link, and no commands outstanding. It supports
-only the single-doorbell transfer path. The observer takes the UFS
-submission locks for each snapshot and releases them before waiting.
-It issues no commands and makes no power changes.
+Use the temporary USB build after automatic unlock. The kernel checks
+that the early RPMB session closed and the root write policy is active.
+It verifies the host, link and device state and rejects a busy controller
+or a pending error, exception or RTC worker. Only the single-doorbell
+transfer path is supported. The four ordinary LUNs must match the tested
+disk geometry and write permissions. The test excludes the pseudo
+device and all well-known LUNs, including the management and RPMB paths.
 
-The driver reports entry counts and differences for SCSI transfers,
-device management, task management and UIC commands. A command that
-starts and finishes between snapshots still increments a counter.
-If either snapshot fails or a count changes, the kernel thaws tasks
-and blocks PCIe retraining for the rest of this boot. The workstation
-requires a positive initial SCSI count followed by a report of zero
-new commands in all four categories for each cycle. It rejects older
-kernels without the observer.
+The observer samples the UFS host after both task freezer stages.
+The test then blocks new block I/O on the four ordinary queues and
+waits for existing queue users to drain. The waits share one 500 ms
+deadline. Queue start can dispatch work synchronously, and release can
+wait for RCU. The deadline cannot bound those operations. The driver
+keeps the host scan mutex and SCSI device references but releases the
+UFS submission locks for the drain. It also prevents memory reclaim
+by the caller from initiating I/O.
 
-The same relay accepts the earlier one-second observer. To distinguish
-the two holds, run this on the Pixel before rebooting.
+With the queues frozen, the kernel checks that all four drained and
+that the host counters still match the first sample. On success or
+failure it releases every queue it started in reverse order, including
+any whose wait failed or never ran. It checks the reopened queues
+before starting the six-second wait. No SCSI state or power transition
+is requested.
+
+The final sample checks for new SCSI, device management, task management
+and UIC commands. A command that starts and finishes between samples
+still increments a counter. A failure causes the kernel to thaw tasks
+and block further PCIe retraining on this boot. The workstation rejects
+older observer images. It requires a four-queue release, positive
+initial SCSI count and zero new commands in each cycle.
+
+To check timing on the Pixel before rebooting, run
 
 ```sh
-dmesg | grep -E 'Freezing remaining freezable tasks completed|shiba-ufs: (totals|frozen)|Restarting tasks: Starting|task freezer cycle='
+dmesg | grep -E 'Freezing remaining freezable tasks completed|shiba-ufs: (queues|totals|frozen)|Restarting tasks: Starting|task freezer cycle='
 ```
 
-Subtract the kernel timestamp of the freezer completion from the one
-at the start of thaw. Both UFS lines appear at the end of the wait.
-The first contains the counts sampled at entry. The second contains
-the differences. Do not time the gap between those two lines.
+The interval from freezer completion to the queue report includes
+validation and cleanup. The next two UFS lines appear after the wait
+with all four queues open. They show the entry counts and the changes
+across the entire test, respectively. The interval from the queue
+report to the totals line measures the observation after release.
+
+For a direct read before and after a cycle, use this in place of the
+`freezer-cycle` line above. Keep shell tracing off. The comparison
+includes the boot ID and one aggregate digest. Keep both private and
+check both exit codes. This helper expects the test phone's LUN order,
+disk sizes and root mapping.
+
+```bash
+read_queues() {
+    ssh -F /dev/null -T -b 172.16.88.1 -i "$HOME/.ssh/id_ed25519" \
+        -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=4 \
+        -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+        -o GlobalKnownHostsFile=/dev/null \
+        -o "UserKnownHostsFile=$pair/installed-known-hosts" root@172.16.88.2 \
+        'cat /proc/sys/kernel/random/boot_id && bash -s' <tools/shiba-ufs-queue-read.sh
+}
+before=$(read_queues) || exit 1
+"${wifi[@]}" freezer-cycle --round 1 "${client[@]}" "${assets[@]}" || exit 1
+after=$(read_queues) || exit 1
+[[ -n $before && $before == "$after" ]] || exit 1
+unset before after
+```
+
+The helper reads exactly 4 KiB at offset 4 KiB on each disk using
+direct I/O. It checks the byte count independently and requires the
+disk's completed reads and sectors to increase. This checks that I/O
+resumed at those offsets. It cannot detect changes elsewhere on disk.
 
 Run these checks on the workstation with the matching Linux source.
 
 ```sh
 python3 -IB tests/wlan-ufs-freezer.py /path/to/linux-shiba
+python3 -IB tests/wlan-ufs-queue-read.py
 python3 -IB tests/wlan-transport.py /path/to/linux-shiba
 python3 -IB tests/wlan-freezer-relay.py
 ```
@@ -598,6 +641,40 @@ received with zero interface errors or drops.
 These observations cover host submissions between the two snapshots
 on a synced system. They cannot detect internal flash maintenance or
 rule out later I/O. The test did not request device suspend.
+
+#### Queue drain results
+
+One USB boot completed seven cycles with the encrypted root mounted
+read-write. Every cycle drained all four queues and reopened them before
+the observation window. The time from completion of the task freezer
+to the release report was 15.94–40.00 ms. With the queues open, the
+observer waited another 6.068–6.176 seconds.
+
+The controller saw no new SCSI, management, task management or UIC
+commands across the seven checks. The SCSI count rose by 8,112
+between the first and last entry samples. The transition order and
+all 21 UFS reports matched between the kernel log and USB-Cereal.
+Direct reads on all four disks matched the baseline after every thaw,
+and the read counters advanced. The 128 KiB scratch file on the
+encrypted filesystem also matched. We removed it before rebooting.
+
+All eight Wi-Fi starts passed DNS, HTTPS and TCP transfers in both
+directions. The Pixel sent 1.72 GB at 414–444 Mbit/s and received
+1.69 GB at 403–443 Mbit/s. The interfaces recorded zero errors or
+drops. From radio release to the next activation took 9.51–9.62
+seconds, including the frozen interval.
+
+After a normal restart, the installed B kernel unlocked the disk and
+joined Wi-Fi automatically. Both slots stayed confirmed. The 36 boot
+ranges, misc and station files matched. Direct reads passed again.
+The Pixel sent at 608 Mbit/s and received at 913 Mbit/s on the LAN
+with zero interface errors or drops.
+
+The host model exercised partial starts, timeouts, concurrent freezes,
+activity during the drain and failed release checks. We did not
+inject those faults on the phone. These results cover a synced,
+quiet filesystem with storage powered throughout. SCSI quiesce and
+device sleep with the encrypted root mounted still need testing.
 
 ### Boot path and local performance
 

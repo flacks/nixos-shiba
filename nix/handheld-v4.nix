@@ -231,7 +231,11 @@ baseKernel.overrideAttrs (old: {
     ++ (if wlanMsiPreflight then [ ../patches/shiba-wlan-msi-preflight.patch ] else [ ])
     ++ (if wlanClient then [ ../patches/shiba-wlan-client.patch ] else [ ])
     ++ (if wlanAwake then [ ../patches/shiba-wlan-awake.patch ] else [ ])
-    ++ (if wlanFreezer then [ ../patches/shiba-wlan-freezer.patch ../patches/shiba-ufs-freezer.patch ] else [ ])
+    ++ (if wlanFreezer then [
+      ../patches/shiba-wlan-freezer.patch
+      ../patches/shiba-ufs-freezer.patch
+      ../patches/shiba-ufs-queues.patch
+    ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
