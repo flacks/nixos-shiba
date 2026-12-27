@@ -108,9 +108,12 @@ def report(capture):
             dma_fault = re.compile(r"(?i)(?:DMA|MSI).*"
                                    r"(?:failed|timeout|timed out|error|refused|\bfault\b)")
             require(not any(dma_fault.search(line) for line in window), "Unexpected DMA or MSI event")
-        window = [line.removeprefix("shiba-wlan-pcie: ") for line in window]
+        window = [line.removeprefix("shiba-wlan-pcie: ")
+                  if line.startswith("shiba-wlan-pcie: shiba-ram-wlan: ") else line for line in window]
     records = [line.removeprefix(DRIVER) for line in window if line.startswith(
-        ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:"))
+        ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:",
+         "shiba-wlan-pcie: station "))
+        or "station endpoint" in line or "PME acknowledged" in line
         or (wlan and ("MSI receiver " in line or "BCM4398 online" in line
                       or "13120000.pcie: restart " in line or "13120000.pcie: radio " in line
                       or "shiba-wlan-dma " in line
@@ -145,8 +148,10 @@ def report(capture):
 
     host = "shiba-wlan-host 13120000.pcie: "
     endpoint = r"shiba-wlan-dma 0000:01:00\.0: "
+    pme_acks = 0
 
     def host_cycle(n):
+        nonlocal pme_acks
         expect(host + "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0")
         expect(host + "BCM4398 online, PCI memory enabled, bus mastering disabled")
         if radio:
@@ -155,7 +160,13 @@ def report(capture):
                 expect("shiba wlan: " + event)
             if station:
                 expect(f"shiba-ram-init: station cycle={n} associated=1 echoes=8 disconnected=1 down=1")
-            expect("shiba wlan: radio released")
+            # Only the repeat driver can acknowledge a pending endpoint
+            # wake after disconnect while the radio client still owns it.
+            release = next(events, None)
+            if repeat and release == f"shiba-wlan-pcie: station endpoint PME acknowledged cycle={n}":
+                pme_acks += 1
+                release = next(events, None)
+            require(release == "shiba wlan: radio released", "Missing radio release")
             expect(f"shiba-ram-init: radio cycle={n} down=1 released=1")
         if attach:
             for event in ("activation started", "preflight entering PCI setup",
@@ -291,6 +302,8 @@ def report(capture):
         watchdog.update(wlan_associations=cycles, wlan_disconnects=cycles, wlan_udp_echoes=8 * cycles)
     if repeat:
         watchdog.update(wlan_reloads=cycles - 1)
+        if pme_acks:
+            watchdog.update(wlan_pme_acks=pme_acks)
     if resources:
         watchdog.update(wlan_dma_preflights=2, wlan_msi_preflights=2, wlan_resource_unbinds=2)
     return {**watchdog, "controls_ms": elapsed[:3],

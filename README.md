@@ -41,8 +41,9 @@ and the installed generation live on `nixos-root`.
   isolated WPA2 network and exchanged UDP packets before and after
   the three wakes. It shut Wi-Fi down completely before sleep.
   The [thirteenth](docs/ram-sleep.md#repeated-station-shutdown-results)
-  completed eight Wi-Fi cycles on each of three boots. A PCI configuration
-  restore error in an earlier run remains under investigation.
+  completed eight Wi-Fi cycles on each of three boots. The
+  [repeat test](docs/ram-sleep.md#endpoint-pme-results) also checked
+  that the driver handled pending PCIe power events before unbind.
   The installed system on B still runs with suspend disabled.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

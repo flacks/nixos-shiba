@@ -37,6 +37,8 @@ def prepare(driver, work):
         f"#ifdef RAM_CLIENT\n{host[begin:start]}\n#endif\n"
         f"{host[start:end]}\n"
     )
+    # The first repeat kernels only diagnosed pending PME at rollback.
+    return "static bool shiba_ram_ack_pme(" in host[start:end]
 
 
 def main():
@@ -50,7 +52,7 @@ def main():
     driver = args.kernel / "drivers/soc/samsung"
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        prepare(driver, work)
+        ack_pme = prepare(driver, work)
         preflight = ["-DCONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=1"]
         variants = {"preflight": preflight, "runtime": []}
         configs = (driver / "Kconfig").read_text().splitlines()
@@ -64,6 +66,8 @@ def main():
                 variants["station"] = variants["radio"] + ["-DCONFIG_SHIBA_RAM_WLAN_STATION=1"]
                 if "config SHIBA_RAM_WLAN_REPEAT" in configs:
                     variants["repeat"] = variants["station"] + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"]
+                    if ack_pme:
+                        variants["repeat"].append("-DTEST_RAM_ACK_PME=1")
         for name, profile in variants.items():
             binary = work / name
             subprocess.run([*cc, *flags, *profile, "-I", work, "-I", driver,

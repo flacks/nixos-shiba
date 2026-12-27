@@ -44,6 +44,40 @@ def check(capture):
         raise AssertionError("Accepted an invalid DHD sequence")
 
     count = 0
+    # A quiet endpoint and an acknowledged PME must both pass. Exercise
+    # both paths even when the private capture only contains one of them.
+    prefix = b"shiba-wlan-pcie: station endpoint PME acknowledged cycle="
+    actual = sum(line.startswith(prefix) for line in lines[first:last])
+    if result.get("wlan_pme_acks", 0) != actual:
+        raise ValueError("Wrong endpoint PME count")
+    if repeat:
+        quiet = [line for line in lines[first:last] if not line.startswith(prefix)]
+        clean = lines[:first] + quiet + lines[last:]
+        if report(b"".join(clean)).get("wlan_pme_acks", 0):
+            raise AssertionError("Unexpected PME on a quiet stop")
+        acknowledged = clean.copy()
+        stops = [i for i, line in enumerate(quiet, first)
+                 if line.startswith(b"shiba-ram-init: station cycle=")]
+        assert len(stops) == cycles
+        for n, i in reversed(list(enumerate(stops, 1))):
+            ack = prefix + str(n).encode() + b"\n"
+            acknowledged.insert(i + 1, ack)
+            for bad in (ack * 2, prefix + b"0\n", prefix + str(n % cycles + 1).encode() + b"\n",
+                        ack.rstrip() + b" extra\n", ack.removeprefix(b"shiba-wlan-pcie: "),
+                        ack.replace(b"acknowledged", b"check failed")):
+                reject(clean[:i+1] + [bad] + clean[i+1:])
+                count += 1
+            # An acknowledgement before disconnect or after driver release
+            # cannot establish which client owned the endpoint.
+            for pos in (i, i + 2):
+                reject(clean[:pos] + [ack] + clean[pos:])
+                count += 1
+        if report(b"".join(acknowledged)).get("wlan_pme_acks") != cycles:
+            raise AssertionError("Lost a PME acknowledgement")
+    else:
+        i = next(i for i in indices if b"echoes=" in lines[i]) if station else indices[0]
+        reject(lines[:i+1] + [prefix + b"1\n"] + lines[i+1:])
+        count += 1
     for i in indices:
         line = lines[i]
         changes = [b"", line * 2, line + b"shiba wlan: starting firmware\n",

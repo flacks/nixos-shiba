@@ -374,6 +374,28 @@ Each restart uses the host driver's in-kernel count of completed
 wakes, which remains valid after the sysfs window closes. The kernel
 still refuses a fourth timer attempt.
 
+#### Pending endpoint events
+
+The BCM4398 can report a pending PCIe power management event (PME)
+even with PME signalling disabled. The repeat profile checks for
+this after disconnect, once both bus masters are off, DMA has drained
+and the interrupt resources have been released. The driver still owns
+the endpoint at this point.
+
+The [release check](https://git.4ray.co/jean/linux-shiba/src/commit/6f91c6b5712a58e5387eba8f58f66d69919aefb7/drivers/soc/samsung/shiba-wlan-host.h)
+requires the saved power management word with PME disabled. Only the
+pending bit may differ. A quiet endpoint needs no write. If the bit
+is set, the driver acknowledges it with a 16-bit write at offset
+`0x4c` and checks all 32 bits again. A failed read, a different value
+or a new event on readback stops the test. PCI rollback still rejects
+a pending event on either the root port or the endpoint.
+
+The serial report counts acknowledgments in `wlan_pme_acks` when
+present. It accepts at most one per cycle between disconnect and
+driver release. The [client test](../tests/wlan-client.py) checks
+quiet and pending endpoints, a dropped write, invalid register
+values, read failures and a second event before the final readback.
+
 ### Host checks
 
 Run the host models with the matching kernel source.
@@ -410,7 +432,7 @@ Use the kernel revision and builder option for the desired test.
 | DHD attachment | `0b32662834eefbc8f62c7f4cab7e5fa6ff2803f1` | `--wlan-attach` |
 | Radio firmware | `ae52e3e82aaffb9ca406b7b821510397bd082c85` | `--wlan-radio-us "$private/firmware"` |
 | Isolated station | `ef254b88a7ee882f5bab20f9c7914d2f1bc78b9c` | `--wlan-station-us "$private/firmware" "$work/session"` |
-| Repeated station shutdown | `27736397bc672435660c5c616491ef187099c8ce` | `--wlan-repeat-us "$private/firmware" "$work/session"` |
+| Repeated station shutdown | `6f91c6b5712a58e5387eba8f58f66d69919aefb7` | `--wlan-repeat-us "$private/firmware" "$work/session"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -809,7 +831,8 @@ not recur in these three runs and its cause is still unknown.
 
 ### Repeated station shutdown results
 
-Three runs of the same USB image completed eight station cycles each.
+Three runs of the [first diagnostic build](https://git.4ray.co/jean/linux-shiba/commit/27736397bc672435660c5c616491ef187099c8ce)
+completed eight station cycles each.
 Each run had three timer wakes, seven post-wake PCIe restarts and
 eight verified DMA drains and interrupt releases. The isolated AP
 recorded eight connections, eight disconnects and 64 distinct UDP
@@ -832,19 +855,42 @@ second ran all eight exchanges but the last stop failed at
 `config-restore`. The radio had disconnected and the driver had
 released the client. The host still failed the run.
 
-The repeat profile now reports which bus had a pending power management
-event (PME) or which restore step first needed a retry, using the
-existing register samples. A retry remains a failure even if the
-second attempt restores the register. The error did not recur in
-the three instrumented runs, so its cause is still open.
+The diagnostic build reports which bus had a pending event or which
+restore step first needed a retry. A retry still fails the run even
+if the second attempt restores the register.
+
+### Endpoint PME results
+
+A further control boot failed on its first stop, before suspend.
+The station had exchanged eight messages and disconnected. The
+driver reported `stage=pme bus=1` at rollback with no restore retry.
+This identifies a pending event on the BCM4398. The earlier failures
+had less detailed logs, so their exact cause remains unknown.
+
+Three consecutive boots with the [release check](#pending-endpoint-events)
+used the same kernel configuration, initramfs and isolated access point
+as the failing control. The table lists the cycles that required an
+acknowledgment. Each boot completed eight associations, 64 distinct
+UDP exchanges and eight full stops. The AP confirmed the connections,
+messages and disconnects. The checker rejected 834 damaged traces per boot.
+
+| Run | PME cycles | Timer wakes (ms) | Sent on B (Mbit/s) | Received on B (Mbit/s) |
+| --- | --- | --- | ---: | ---: |
+| 1 | 2 | 2027, 2027, 2019 | 283 | 918 |
+| 2 | 8 | 2011, 2015, 2015 | 387 | 847 |
+| 3 | 5 | 2011, 2019, 2019 | 707 | 930 |
+
+All three boots returned automatically to the installed system on B.
+The rates above measure the normal LAN after reboot. Both slot
+records, misc and all 36 checked boot ranges matched. With B’s kernel
+configuration the PCIe driver object was byte-identical before and
+after the change.
 
 ### Remaining work
 
-Capture a failing restore with the new diagnostics before changing
-the rollback policy. Keep the
-[active-host suspend guard](wlan-host.md#suspend-guard) in place.
-The station test reconnects from scratch after sleep. It does not
-maintain a connection while asleep.
+Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
+place. The station test shuts Wi-Fi down before suspend and reconnects
+from scratch after wake. A connection cannot survive sleep in this test.
 
 The installed kernel still disables suspend. The RAM tests kept shared
 HSI2 clocks available. Recovery of a mounted writable root, USB and Wi-Fi

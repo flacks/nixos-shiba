@@ -247,6 +247,47 @@ static int pci_read_config_word(struct pci_dev *d, int pos, u16 *result)
 	return 0;
 }
 
+#ifdef TEST_RAM_ACK_PME
+static struct { u32 baseline[64]; } shiba_ep;
+static struct {
+	unsigned int reads, requests, reports, fail_read;
+	bool reassert;
+} pme;
+
+static int pci_read_config_dword(struct pci_dev *d, int pos, u32 *result)
+{
+	assert(d == &ep && pos == SHIBA_EP_PMCSR);
+	assert(irq_synced && !mapping && !h.msi.armed && h.radio_drained);
+	assert(!ep.enabled && !ep.is_busmaster && !port.enabled && !port.is_busmaster);
+	assert(shiba_runtime_owned(&h));
+	if (++pme.reads == pme.fail_read || !connected)
+		return -EIO;
+	*result = readl(cfg + pos);
+	return 0;
+}
+
+static int pci_write_config_word(struct pci_dev *d, int pos, u16 value)
+{
+	int ret;
+
+	assert(d == &ep && pos == SHIBA_EP_PMCSR && value == 0xc008);
+	assert(pme.reads == 1 && !pme.requests && shiba_runtime_owned(&h));
+	pme.requests++;
+	ret = shiba_runtime_write(&h, true, pos, 2, value);
+	/* A new event can arrive after the callback's own readback. */
+	if (!ret && pme.reassert)
+		cfg[pos + 1] |= 0x80;
+	return ret;
+}
+
+static void pr_info(const char *fmt, unsigned int cycle)
+{
+	assert(!strcmp(fmt, "station endpoint PME acknowledged cycle=%u\n"));
+	assert(cycle == h.ram_stops + 1 && pme.reads == 2);
+	pme.reports++;
+}
+#endif
+
 static int pci_wait_for_pending_transaction(struct pci_dev *d)
 {
 	assert(d == &ep && readw(cfg + PCI_COMMAND) == SHIBA_EP_INTX);
@@ -343,6 +384,10 @@ static void init(void)
 	writel(0x00100002, cfg + PCI_COMMAND);
 	writel(0x008a6805, cfg + 0x58);
 	writel(0x4008, cfg + SHIBA_EP_PMCSR);
+#ifdef TEST_RAM_ACK_PME
+	memset(&pme, 0, sizeof(pme));
+	shiba_ep.baseline[SHIBA_EP_PMCSR / 4] = 0x4108;
+#endif
 	writel(0x18000000, cfg + 0x80);
 	writel(SHIBA_SPROM_RESET, cfg + 0x88);
 	memcpy(initial, cfg, sizeof(cfg));
@@ -916,12 +961,80 @@ static void test_ram_radio(unsigned int cycle)
 		gate_error = result == GATE_ERROR;
 		release();
 		assert(shiba_wlan_client_released() == (result == SUCCESS));
+#ifdef TEST_RAM_ACK_PME
+		assert(pme.reads == (result == SUCCESS) && !pme.requests && !pme.reports);
+#endif
 		shiba_client_check_release(&h, &ep);
 		assert(h.ram_passes == cycle + (result == SUCCESS));
 		assert(shiba_runtime_restore(&h) == (gate_error ? -EIO : 0));
 		assert(!memcmp(cfg, initial, sizeof(cfg)));
 	}
 }
+
+#ifdef TEST_RAM_ACK_PME
+/* Only acknowledge a pending PME after a clean drain, with the original
+ * upper half and the endpoint still owned by the driver. Keep the actual
+ * runtime write policy and its internal readback in the path.
+ */
+static void test_ram_pme(unsigned int cycle)
+{
+	enum { ACK, BAD_BASELINE, FOREIGN_HIGH, ENABLED, WRONG_STATE, ALL_ONES,
+	       READ_ERROR, DROPPED, REASSERTED, VERIFY_ERROR };
+
+	for (int mode = ACK; mode <= VERIFY_ERROR; mode++) {
+		u32 before = 0x1234c008;
+		bool request = mode == ACK || mode == DROPPED ||
+			       mode == REASSERTED || mode == VERIFY_ERROR;
+		unsigned int prior;
+
+		claim_msi(cycle);
+		master();
+		h.msi.event = true;
+		shiba_wlan_client_irq(&ep);
+		assert(shiba_wlan_client_quiesce(&ep, true));
+		shiba_ep.baseline[SHIBA_EP_PMCSR / 4] = 0x12344108;
+		switch (mode) {
+		case BAD_BASELINE:
+			shiba_ep.baseline[SHIBA_EP_PMCSR / 4] &= ~PCI_PM_CTRL_PME_ENABLE;
+			break;
+		case FOREIGN_HIGH: before ^= BIT(24); break;
+		case ENABLED: before |= PCI_PM_CTRL_PME_ENABLE; break;
+		case WRONG_STATE: before |= 1; break;
+		case ALL_ONES: before = U32_MAX; break;
+		case READ_ERROR: pme.fail_read = 1; break;
+		case VERIFY_ERROR: pme.fail_read = 2; break;
+		case REASSERTED: pme.reassert = true; break;
+		}
+		writel(before, cfg + SHIBA_EP_PMCSR);
+		if (mode == DROPPED)
+			dropped = cfg + SHIBA_EP_PMCSR;
+		release();
+		assert(shiba_wlan_client_released() == (mode == ACK));
+		assert(h.ram_passes == cycle + (mode == ACK));
+		assert(pme.reports == (mode == ACK) && pme.requests == request);
+		assert(pme.reads == (mode == BAD_BASELINE ? 0u :
+		       request && mode != DROPPED ? 2u : 1u));
+		assert(readl(cfg + SHIBA_EP_PMCSR) ==
+		       (mode == ACK || mode == VERIFY_ERROR ? 0x12344008 : before));
+		prior = pme.reads;
+		assert(!shiba_ram_ack_pme(&h, &ep));
+		/* Neither an unbound client nor replaying a healthy release
+		 * after a failed check may attempt another acknowledgement.
+		 */
+		ep.driver = &pcieh;
+		shiba_ep.baseline[SHIBA_EP_PMCSR / 4] = 0x12344108;
+		dropped = NULL;
+		writel(0x1234c008, cfg + SHIBA_EP_PMCSR);
+		shiba_client_check_release(&h, &ep);
+		ep.driver = NULL;
+		assert(h.ram_failed == (mode != ACK));
+		assert(shiba_wlan_client_released() == (mode == ACK));
+		assert(h.ram_passes == cycle + (mode == ACK));
+		assert(pme.reads == prior && pme.requests == request);
+		assert(shiba_runtime_restore(&h) == (mode == DROPPED ? -EIO : 0));
+	}
+}
+#endif
 #endif
 
 static void test_quiesce(void)
@@ -1033,6 +1146,11 @@ int main(void)
 		test_ram_radio(cycle);
 	printf("PASS RAM radio claim, IRQ delivery, DMA drain and release on %u enumerations\n",
 	       cycles);
+#ifdef TEST_RAM_ACK_PME
+	for (unsigned int cycle = 0; cycle < cycles; cycle++)
+		test_ram_pme(cycle);
+	puts("PASS drained endpoint PME acknowledgement, foreign fields, read failures and reassertion");
+#endif
 #endif
 	puts("PASS client runtime, MSI order, config ownership, DMA drain and fault containment");
 #endif
