@@ -1,0 +1,144 @@
+diff --git a/drivers/ufs/core/shiba-ufs-queues.h b/drivers/ufs/core/shiba-ufs-queues.h
+index 1002b1ca3575ac5238473138af2653855061f0f8..68fd151a57724617413f3e59e9db6904e626f2ad 100644
+--- a/drivers/ufs/core/shiba-ufs-queues.h
++++ b/drivers/ufs/core/shiba-ufs-queues.h
+@@ -52,7 +52,8 @@ static int shiba_ufs_collect(struct Scsi_Host *host, struct scsi_device **disks)
+ /* Do not rely on sd probe order. Inspect the gendisk only with the
+  * SCSI disk driver bound and the device locked.
+  */
+-static bool shiba_ufs_queue_ready(struct scsi_device *sdev, unsigned int lun, int depth)
++static bool shiba_ufs_queue_ready(struct scsi_device *sdev, unsigned int lun,
++				  int depth, bool pm_only)
+ {
+ 	static const sector_t sectors[SHIBA_UFS_DISKS] = { 499490816, 65536, 65536, 8192 };
+ 	struct device *dev = &sdev->sdev_gendev;
+@@ -63,11 +64,14 @@ static bool shiba_ufs_queue_ready(struct scsi_device *sdev, unsigned int lun, in
+ 	if (!device_trylock(dev))
+ 		return false;
+ 	if (!dev->driver || strcmp(dev->driver->name, "sd") ||
+-	    sdev->lun != lun || !sdev->is_visible || sdev->sdev_state != SDEV_RUNNING ||
+-	    sdev->quiesced_by || !pm_runtime_active(dev) || work_busy(&sdev->requeue_work) ||
++	    sdev->lun != lun || !sdev->is_visible ||
++	    sdev->sdev_state != (pm_only ? SDEV_QUIESCE : SDEV_RUNNING) ||
++	    sdev->quiesced_by != (pm_only ? current : NULL) ||
++	    !pm_runtime_active(dev) || work_busy(&sdev->requeue_work) ||
+ 	    !q || q->queuedata != sdev || q->tag_set != &sdev->host->tag_set ||
+ 	    !queue_is_mq(q) || !blk_queue_registered(q) || blk_queue_dying(q) ||
+-	    blk_queue_quiesced(q) || blk_queue_pm_only(q) || queue_rpm_status(q) != RPM_ACTIVE ||
++	    blk_queue_quiesced(q) || blk_queue_pm_only(q) != pm_only ||
++	    queue_rpm_status(q) != RPM_ACTIVE ||
+ 	    READ_ONCE(q->mq_freeze_depth) != depth)
+ 		goto out;
+ 
+@@ -82,11 +86,33 @@ static bool shiba_ufs_queue_ready(struct scsi_device *sdev, unsigned int lun, in
+ 	return ok;
+ }
+ 
++/* Probe admission without allocating a request or sending a command. */
++static bool shiba_ufs_admission(struct scsi_device **disks, bool pm_only)
++{
++	int i, ret;
++
++	for (i = 0; i < SHIBA_UFS_DISKS; i++) {
++		struct request_queue *q = disks[i]->request_queue;
++
++		if (!shiba_ufs_queue_ready(disks[i], i, 0, pm_only))
++			return false;
++		ret = blk_queue_enter(q, BLK_MQ_REQ_NOWAIT);
++		if (!ret)
++			blk_queue_exit(q);
++		if (ret != (pm_only ? -EAGAIN : 0))
++			return false;
++		if (blk_queue_enter(q, BLK_MQ_REQ_NOWAIT | BLK_MQ_REQ_PM))
++			return false;
++		blk_queue_exit(q);
++	}
++	return true;
++}
++
+ static int shiba_ufs_drain(struct device *dev, const struct shiba_ufs_counts *initial)
+ {
+ 	struct scsi_device *disks[SHIBA_UFS_DISKS] = {};
+ 	struct shiba_ufs_counts drained;
+-	unsigned int started = 0, memflags;
++	unsigned int started = 0, quiesced = 0, memflags;
+ 	unsigned long deadline, now;
+ 	struct Scsi_Host *host = NULL;
+ 	struct ufs_hba *hba;
+@@ -108,7 +134,7 @@ static int shiba_ufs_drain(struct device *dev, const struct shiba_ufs_counts *in
+ 	if (!shiba_ufs_host_ready(hba) || shiba_ufs_collect(host, disks))
+ 		goto put_disks;
+ 	for (i = 0; i < SHIBA_UFS_DISKS; i++)
+-		if (!shiba_ufs_queue_ready(disks[i], i, 0))
++		if (!shiba_ufs_queue_ready(disks[i], i, 0, false))
+ 			goto put_disks;
+ 
+ 	/*
+@@ -139,26 +165,40 @@ static int shiba_ufs_drain(struct device *dev, const struct shiba_ufs_counts *in
+ 		goto release;
+ 	}
+ 	for (i = 0; i < SHIBA_UFS_DISKS; i++)
+-		if (!shiba_ufs_queue_ready(disks[i], i, 1))
++		if (!shiba_ufs_queue_ready(disks[i], i, 1, false))
+ 			goto release;
+ 
+-	if (shiba_ufs_host_ready(hba) && !shiba_ufs_sample(dev, &drained) &&
+-	    !memcmp(initial, &drained, sizeof(drained)))
+-		ret = 0;
++	if (!shiba_ufs_host_ready(hba) || shiba_ufs_sample(dev, &drained) ||
++	    memcmp(initial, &drained, sizeof(drained)))
++		goto release;
++
++	/*
++	 * SCSI nests its freeze inside ours. No new queue user can enter
++	 * between the timed drain and its wait for zero users. Its RCU
++	 * barrier and state mutex are outside the drain deadline.
++	 */
++	for (i = 0; i < SHIBA_UFS_DISKS; i++) {
++		if (scsi_device_quiesce(disks[i]))
++			goto release;
++		quiesced++;
++	}
++	ret = 0;
+ release:
+-	/* Release even the queue that timed out and any not yet waited on. */
++	/* Drop the outer freezes before testing the SCSI admission policy. */
+ 	while (started)
+ 		blk_mq_unfreeze_queue_nomemrestore(disks[--started]->request_queue);
+-	memalloc_noio_restore(memflags);
+ 
+-	if (!ret) {
+-		for (i = 0; i < SHIBA_UFS_DISKS; i++) {
+-			if (!shiba_ufs_queue_ready(disks[i], i, 0)) {
+-				ret = -EBUSY;
+-				break;
+-			}
+-		}
+-	}
++	if (!ret && (!shiba_ufs_admission(disks, true) ||
++		     !shiba_ufs_host_ready(hba) || shiba_ufs_sample(dev, &drained) ||
++		     memcmp(initial, &drained, sizeof(drained))))
++		ret = -EBUSY;
++
++	/* SCSI rolls back its own failed call. Resume only our successes. */
++	while (quiesced)
++		scsi_device_resume(disks[--quiesced]);
++	if (!ret && !shiba_ufs_admission(disks, false))
++		ret = -EBUSY;
++	memalloc_noio_restore(memflags);
+ put_disks:
+ 	mutex_unlock(&host->scan_mutex);
+ 	for (i = SHIBA_UFS_DISKS - 1; i >= 0; i--)
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index e9f73010bbe81f181f0854be91b67752008c3e8e..1e1fa8d8e46fe31b00589d1d0cafc001ee1f19ab 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -361,7 +361,7 @@ int shiba_ufs_check_freeze(void)
+ 		pr_info("shiba-ufs: queue drain or release not verified\n");
+ 		return -EBUSY;
+ 	}
+-	pr_info("shiba-ufs: queues drained=4 released=4\n");
++	pr_info("shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n");
+ 
+ 	/* Observe background work with all queues open for a writeback interval. */
+ 	msleep(6000);

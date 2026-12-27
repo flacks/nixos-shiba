@@ -74,6 +74,15 @@ def prepare(kernel, work):
     shutil.copyfile(core / "shiba-ufs-queues.h", work / "shiba-ufs-queues.h")
     (work / "ufs-freezer.h").write_text(source[start:end])
 
+    # Exercise the actual PM counter and owner cleanup in the matching
+    # SCSI core, with simulated block and state transitions underneath.
+    scsi = (kernel / "drivers/scsi/scsi_lib.c").read_text()
+    start = scsi.index("\nint\nscsi_device_quiesce(")
+    end = scsi.index("EXPORT_SYMBOL(scsi_device_quiesce);", start)
+    resume = scsi.index("\nvoid scsi_device_resume(", end)
+    stop = scsi.index("EXPORT_SYMBOL(scsi_device_resume);", resume)
+    (work / "scsi-pm.h").write_text(scsi[start:end] + scsi[resume:stop])
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

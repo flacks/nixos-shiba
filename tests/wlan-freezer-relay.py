@@ -19,9 +19,10 @@ notes = fixture["notes"]
 profile = wifi["station"]("test-only", "synthetic-profile", False)
 online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 START = b"shiba wlan: activation complete\n"
-QUEUE_MARKER = b"shiba-ufs: queues drained=4 released=4"
+OLD_QUEUE_MARKER = b"shiba-ufs: queues drained=4 released=4\n"
+QUEUE_MARKER = b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
 FROZEN_MARKER = b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu"
-QUEUES = b"[  104.706352] shiba-ufs: queues drained=4 released=4\n"
+QUEUES = b"[  104.706352] " + QUEUE_MARKER
 QUIET = b"[  104.706437] shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0\n"
 TOTALS = b"[  104.706400] shiba-ufs: totals scsi=4097 mgmt=20 tm=0 uic=82\n"
 COUNTERS = TOTALS + QUIET
@@ -38,8 +39,12 @@ BAD_COUNTERS = (
 )
 BAD_EVENTS = (
     b"", COUNTERS, QUEUES + REPORT, TOTALS + QUEUES + QUIET, COUNTERS + QUEUES,
-    QUEUES.replace(b"drained=4", b"drained=3") + COUNTERS,
-    QUEUES.replace(b"released=4", b"released=5") + COUNTERS,
+    OLD_QUEUE_MARKER + COUNTERS,
+    QUEUES.replace(b"quiesced=4 pm_only=4", b"pm_only=4 quiesced=4") + COUNTERS,
+    QUEUES.replace(b" pm_only=4", b"") + COUNTERS,
+    *(QUEUES.replace(field + b"=4", field + b"=" + count) + COUNTERS
+      for field in (b"drained", b"quiesced", b"pm_only", b"resumed", b"released")
+      for count in (b"3", b"5")),
     QUEUES.rstrip() + b" unexpected\n" + COUNTERS,
     *(QUEUES + counters for counters in BAD_COUNTERS),
 )
@@ -58,6 +63,9 @@ systemd-run() {
     cat "$root/event" >>"$root/log"
     echo "task freezer cycle=$round thawed host idle" >>"$root/log"
     echo 'shiba wlan: activation complete' >>"$root/log"
+    if test -e "$root/lose-disk"; then
+        rm "$root/sys/class/block/sdd/device/state"
+    fi
     cp "$root/final" "$root/status"
 }
 """
@@ -89,6 +97,11 @@ class FreezerRelay(unittest.TestCase):
         base.write("sys/kernel/notes", notes)
         base.write("sys/kernel/shiba_wifi_awake")
         base.write("sys/bus/platform/devices/13120000.pcie/freezer_test")
+        for disk in ("sda", "sdb", "sdc", "sdd"):
+            dev = f"sys/class/block/{disk}/device"
+            base.write(f"{dev}/state", b"running\n")
+            base.write(f"{dev}/power/control", b"on\n")
+            base.write(f"{dev}/power/runtime_status", b"active\n")
         base.write("sys/power/state")
         base.write("sys/power/pm_freeze_timeout", b"20000\n")
         base.write("sys/class/watchdog/watchdog0/timeleft", b"35\n")
@@ -171,6 +184,13 @@ class FreezerRelay(unittest.TestCase):
         self.base.write("Image", notes + FROZEN_MARKER)
         self.refused()
 
+    def test_require_one_quiesce_marker(self):
+        for marker in (OLD_QUEUE_MARKER, OLD_QUEUE_MARKER + QUEUE_MARKER, QUEUE_MARKER * 2,
+                       QUEUE_MARKER.replace(b"released=4", b"released=40")):
+            with self.subTest(marker=marker):
+                self.base.write("Image", notes + marker + b"\0" + FROZEN_MARKER)
+                self.refused()
+
     def test_kernel_missing_frozen_marker(self):
         self.base.write("Image", notes + QUEUE_MARKER)
         self.refused()
@@ -244,6 +264,25 @@ class FreezerRelay(unittest.TestCase):
         self.args.round = 2
         self.base.write("log", START + REPORT + THAW + START + QUEUES)
         self.refused()
+
+    def test_require_active_disks_before_credentials(self):
+        for disk in ("sda", "sdb", "sdc", "sdd"):
+            dev = self.root / "sys/class/block" / disk / "device"
+            for name, bad in (("state", b"quiesce"), ("power/control", b"auto"),
+                              ("power/runtime_status", b"suspended")):
+                with self.subTest(disk=disk, name=name):
+                    path = dev / name
+                    good = path.read_bytes()
+                    path.write_bytes(bad)
+                    self.refused()
+                    path.write_bytes(good)
+
+    def test_require_active_disks_after_worker(self):
+        self.base.write("lose-disk")
+        with self.assertRaises(ValueError):
+            self.cycle()
+        self.get.assert_called_once_with()
+        self.assertTrue((self.root / "input").exists())
 
     def test_missing_power_state(self):
         (self.root / "sys/power/state").unlink()

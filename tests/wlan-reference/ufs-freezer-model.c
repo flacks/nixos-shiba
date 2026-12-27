@@ -9,9 +9,12 @@
 
 typedef unsigned long long u64;
 typedef u64 sector_t;
-enum { UFSHCD_STATE_OPERATIONAL = 1, TYPE_DISK, SDEV_RUNNING, SHOST_RUNNING, RPM_ACTIVE };
+enum { UFSHCD_STATE_OPERATIONAL = 1, TYPE_DISK, SHOST_RUNNING, RPM_ACTIVE };
+enum scsi_device_state { SDEV_RUNNING = 1, SDEV_QUIESCE };
+typedef unsigned int blk_mq_req_flags_t;
+enum { BLK_MQ_REQ_NOWAIT = 1, BLK_MQ_REQ_PM = 4 };
 enum { LUNS = 4 };
-static struct task_struct { bool plug; } task;
+static struct task_struct { bool plug; } task, other;
 #define current (&task)
 struct device_node { int refs; };
 struct device_driver { const char *name; };
@@ -33,15 +36,18 @@ struct request_queue {
 	int mq_freeze_depth, *tag_set, block_size, physical_size, rpm;
 	struct scsi_device *queuedata;
 	struct gendisk *disk;
-	bool mq, registered, dying, quiesced, pm_only;
+	bool mq, registered, dying, quiesced, drained;
+	int pm_only, probes;
 };
 struct scsi_device {
 	struct device sdev_gendev;
 	struct Scsi_Host *host;
 	struct request_queue *request_queue;
 	u64 lun;
-	int channel, id, type, sdev_state, refs;
-	bool pseudo, get_failed, is_visible, quiesced_by, requeue_work;
+	int channel, id, type, refs, state_mutex;
+	enum scsi_device_state sdev_state;
+	struct task_struct *quiesced_by;
+	bool pseudo, get_failed, is_visible, requeue_work;
 };
 struct Scsi_Host {
 	int *host_lock, refs, tag_set, state, scan_mutex;
@@ -91,7 +97,7 @@ static enum fault fault, on_exit;
 static struct shiba_ufs_counts delta;
 static int lock_depth, holds, samples, snapshots;
 static char report[256];
-#define DRAINED "shiba-ufs: queues drained=4 released=4\n"
+#define DRAINED "shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
 
 static struct device_node *of_find_node_by_path(const char *path)
 {
@@ -180,9 +186,14 @@ static bool mutex_trylock(int *lock)
 	return take(lock, &controller.uic_cmd_mutex, 2, fault == UIC_BUSY);
 }
 
+static int *state_lock;
+
 static void mutex_unlock(int *lock)
 {
-	if (lock == &host.scan_mutex) {
+	if (state_lock) {
+		drop(lock, state_lock, 1);
+		state_lock = NULL;
+	} else if (lock == &host.scan_mutex) {
 		assert(scanning && !lock_depth);
 		scanning = false;
 	} else {
@@ -318,6 +329,14 @@ static int starts, waits, releases, noio, fail_wait, stall_start, expire_wait;
 static int fail_frozen, fail_released, external, race_freeze;
 static bool race_host, race_command;
 static struct shiba_ufs_counts during;
+enum scsi_fault {
+	NONE, QUIESCE_FAILED, EXTRA_PM, WRONG_STATE, NORMAL_ACCEPTED, NORMAL_ERROR,
+	PM_DENIED, RESUME_FAILED, NORMAL_STILL_DENIED, PM_STILL_DENIED,
+};
+static enum scsi_fault scsi_fault;
+static int quiesced, resumed, fault_lun;
+static struct request_queue *entered;
+static bool pm_activity, pm_busy, pm_recovery;
 static unsigned long jiffies, expected_deadline;
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #define msecs_to_jiffies(ms) (((ms) + 3UL) / 4)
@@ -367,6 +386,7 @@ static int blk_mq_freeze_queue_wait_timeout(struct request_queue *q,
 		jiffies += timeout;
 		return 0;
 	}
+	q->drained = true;
 	jiffies += 2;
 	if (waits == LUNS) {
 		if (fail_frozen >= 0)
@@ -386,22 +406,168 @@ static void blk_mq_unfreeze_queue_nomemrestore(struct request_queue *q)
 	assert(noio && !lock_depth && scanning && releases < starts && q == stack[starts - releases - 1]);
 	assert(q->mq_freeze_depth == 1 && q->queuedata->refs == 1);
 	q->mq_freeze_depth--;
+	q->drained = false;
 	releases++;
 	if (releases == LUNS && fail_released >= 0)
 		queues[fail_released].quiesced = true;
+	if (releases == LUNS && quiesced == LUNS) {
+		if (scsi_fault == EXTRA_PM)
+			queues[fault_lun].pm_only++;
+		if (scsi_fault == WRONG_STATE)
+			disks[fault_lun].sdev_state = SDEV_RUNNING;
+		if (pm_activity)
+			controller.shiba_submitted.uic++;
+		if (pm_busy)
+			controller.outstanding_reqs = 1;
+		if (pm_recovery)
+			host.recovery = true;
+	}
+}
+
+/* Exercise scsi_device_quiesce() and scsi_device_resume() from scsi_lib.c.
+ * SCSI must nest its freeze while the timed outer drain is still in force.
+ */
+static bool synced;
+
+static void blk_set_pm_only(struct request_queue *q)
+{
+	assert(noio && scanning && !lock_depth && !releases && snapshots == 2);
+	assert(quiesced < LUNS && q == &queues[quiesced] && !q->pm_only);
+	for (int i = 0; i < LUNS; i++)
+		assert(queues[i].drained && queues[i].mq_freeze_depth == 1);
+	q->pm_only++;
+}
+
+static unsigned int blk_mq_freeze_queue(struct request_queue *q)
+{
+	assert(q == &queues[quiesced] && q->pm_only == 1 && !synced);
+	assert(q->drained && q->mq_freeze_depth == 1);
+	q->mq_freeze_depth++;
+	return 0x41;
+}
+
+static void synchronize_rcu(void)
+{
+	assert(queues[quiesced].mq_freeze_depth == 2 && !lock_depth);
+	synced = true;
+}
+
+static void blk_mq_unfreeze_queue(struct request_queue *q, unsigned int flags)
+{
+	assert(flags == 0x41 && noio && synced && q == &queues[quiesced]);
+	assert(q->mq_freeze_depth == 2);
+	q->mq_freeze_depth--;
+	synced = false;
+}
+
+/* Count even an invalid resume which would silently do nothing because
+ * SCSI already rolled back its failed quiesce.
+ */
+static void mutex_lock(int *lock)
+{
+	assert(!state_lock && scanning && noio);
+	if (!releases) {
+		assert(quiesced < LUNS);
+		state_lock = &disks[quiesced].state_mutex;
+	} else {
+		assert(releases == LUNS && resumed < quiesced);
+		state_lock = &disks[quiesced - resumed - 1].state_mutex;
+	}
+	take(lock, state_lock, 1, false);
+}
+
+static int scsi_device_set_state(struct scsi_device *s, enum scsi_device_state state)
+{
+	assert(state_lock == &s->state_mutex && noio && scanning && s->refs == 1);
+	if (state == SDEV_QUIESCE) {
+		assert(quiesced < LUNS && s == &disks[quiesced]);
+		assert(s->sdev_state == SDEV_RUNNING && !s->quiesced_by);
+		assert(s->request_queue->mq_freeze_depth == 1);
+		if (scsi_fault == QUIESCE_FAILED && fault_lun == quiesced)
+			return -EBUSY;
+		quiesced++;
+	} else {
+		assert(state == SDEV_RUNNING && s->sdev_state == SDEV_QUIESCE);
+		assert(s->quiesced_by == current && !entered && releases == LUNS);
+		if (scsi_fault == RESUME_FAILED && s == &disks[fault_lun])
+			return -EBUSY;
+	}
+	s->sdev_state = state;
+	return 0;
+}
+
+static void blk_clear_pm_only(struct request_queue *q)
+{
+	struct scsi_device *s = q->queuedata;
+
+	assert(state_lock == &s->state_mutex && noio && scanning && q->pm_only > 0);
+	assert(!s->quiesced_by && !entered);
+	if (!releases) {
+		/* Only SCSI itself may undo a failed state transition. */
+		assert(scsi_fault == QUIESCE_FAILED && q == &queues[fault_lun]);
+		assert(q->mq_freeze_depth == 1);
+	} else {
+		assert(releases == LUNS && resumed < quiesced && !q->mq_freeze_depth);
+		assert(q == &queues[quiesced - resumed - 1]);
+		resumed++;
+	}
+	q->pm_only--;
+}
+
+#define WARN_ON_ONCE(cond) assert(!(cond))
+#include "scsi-pm.h"
+
+/* Successful admission takes a reference even if we expected rejection. */
+static int blk_queue_enter(struct request_queue *q, blk_mq_req_flags_t flags)
+{
+	bool pm = flags & BLK_MQ_REQ_PM;
+	int bit = 1 << ((resumed ? 2 : 0) + pm);
+	enum scsi_fault f = fault_lun >= 0 && q == &queues[fault_lun] ? scsi_fault : NONE;
+
+	assert(flags == BLK_MQ_REQ_NOWAIT || flags == (BLK_MQ_REQ_NOWAIT | BLK_MQ_REQ_PM));
+	assert(noio && scanning && !lock_depth && !entered && !q->mq_freeze_depth);
+	assert(quiesced == LUNS && releases == LUNS && (!resumed || resumed == LUNS));
+	assert(q->pm_only == !resumed);
+	assert(!(q->probes & bit));
+	q->probes |= bit;
+	if (!resumed && !pm && f == NORMAL_ERROR)
+		return -ENODEV;
+	if ((!resumed && pm && f == PM_DENIED) ||
+	    (resumed && f == (pm ? PM_STILL_DENIED : NORMAL_STILL_DENIED)) ||
+	    (!pm && q->pm_only && f != NORMAL_ACCEPTED))
+		return -EAGAIN;
+	entered = q;
+	return 0;
+}
+
+static void blk_queue_exit(struct request_queue *q)
+{
+	assert(entered == q);
+	entered = NULL;
 }
 
 static void check_released(void)
 {
 	assert(starts == releases && !noio && !scanning && !host.refs && !locked && !irq_lock);
-	for (int i = 0; i < LUNS; i++)
+	assert(quiesced == resumed && !entered && !synced && !state_lock);
+	for (int i = 0; i < LUNS; i++) {
 		assert(!disks[i].refs && queues[i].mq_freeze_depth == (i == external));
+		if (starts) {
+			assert(!disks[i].quiesced_by);
+			assert(queues[i].pm_only == (i == fault_lun && scsi_fault == EXTRA_PM));
+			assert(disks[i].sdev_state == (i == fault_lun && scsi_fault == RESUME_FAILED ?
+						      SDEV_QUIESCE : SDEV_RUNNING));
+		}
+	}
 }
 
 static void msleep(unsigned int ms)
 {
 	assert(ms == 6000 && !holds);
-	assert(starts == LUNS && waits == LUNS && snapshots == 2 && samples == 3);
+	assert(starts == LUNS && waits == LUNS && snapshots == 3 && samples == 4);
+	assert(quiesced == LUNS);
+	for (int i = 0; i < LUNS; i++)
+		assert(queues[i].probes == 0xf);
 	check_released();
 	assert(!strcmp(report, DRAINED));
 	assert(!lock_depth && device.refs == 1 && node.refs == 1);
@@ -427,6 +593,10 @@ static void setup(enum fault entry, enum fault exit, struct shiba_ufs_counts cha
 	static const sector_t sectors[] = { 499490816, 65536, 65536, 8192 };
 
 	starts = waits = releases = 0;
+	quiesced = resumed = 0;
+	scsi_fault = NONE;
+	fault_lun = -1;
+	pm_activity = pm_busy = pm_recovery = false;
 	fail_wait = stall_start = expire_wait = fail_frozen = fail_released = external = -1;
 	race_freeze = -1;
 	race_host = race_command = false;
@@ -480,7 +650,7 @@ static int run(enum fault entry, enum fault exit, struct shiba_ufs_counts change
 	int ret = execute();
 
 	assert(holds == (entry == OK));
-	assert(samples == (entry == OK ? 4 : entry >= DEVICE_BUSY));
+	assert(samples == (entry == OK ? 5 : entry >= DEVICE_BUSY));
 	return ret;
 }
 
@@ -526,7 +696,8 @@ static void check_queues(void)
 		REJECT(disks[i].type = 0, 0, 0);
 		REJECT(disks[i].is_visible = false, 0, 0);
 		REJECT(disks[i].sdev_state = 0, 0, 0);
-		REJECT(disks[i].quiesced_by = true, 0, 0);
+		REJECT(disks[i].quiesced_by = current, 0, 0);
+		REJECT(disks[i].quiesced_by = &other, 0, 0);
 		REJECT(disks[i].requeue_work = true, 0, 0);
 		REJECT(disks[i].sdev_gendev.busy = true, 0, 0);
 		REJECT(disks[i].sdev_gendev.inactive = true, 0, 0);
@@ -538,7 +709,7 @@ static void check_queues(void)
 		REJECT(queues[i].registered = false, 0, 0);
 		REJECT(queues[i].dying = true, 0, 0);
 		REJECT(queues[i].quiesced = true, 0, 0);
-		REJECT(queues[i].pm_only = true, 0, 0);
+		REJECT(queues[i].pm_only = 1, 0, 0);
 		REJECT(queues[i].rpm = 0, 0, 0);
 		REJECT(queues[i].disk = NULL, 0, 0);
 		REJECT(queues[i].block_size = 512, 0, 0);
@@ -568,8 +739,38 @@ static void check_queues(void)
 	REJECT(during.mgmt++, LUNS, LUNS);
 	REJECT(during.tm++, LUNS, LUNS);
 	REJECT(during.uic++, LUNS, LUNS);
+	REJECT(pm_activity = true, LUNS, LUNS);
+	REJECT(pm_busy = true, LUNS, LUNS);
+	REJECT(pm_recovery = true, LUNS, LUNS);
 #undef REJECT
 	puts("UFS queues: four LUNs, shared deadline, reverse rollback and release checks passed");
+
+	for (int i = 0; i < LUNS; i++) {
+		for (enum scsi_fault f = QUIESCE_FAILED; f <= PM_STILL_DENIED; f++) {
+			setup(OK, OK, idle);
+			scsi_fault = f;
+			fault_lun = i;
+			refused(LUNS, LUNS);
+			assert(quiesced == (f == QUIESCE_FAILED ? i : LUNS));
+		}
+	}
+
+	/* A PM-only queue and SDEV_QUIESCE alone do not establish ownership.
+	 * Check the predicate directly, without racing a second real caller.
+	 */
+	setup(OK, OK, idle);
+	scanning = true;
+	host.refs = device.refs = 1;
+	disks[0].sdev_state = SDEV_QUIESCE;
+	queues[0].pm_only = 1;
+	assert(!shiba_ufs_queue_ready(&disks[0], 0, 0, true));
+	disks[0].quiesced_by = &other;
+	assert(!shiba_ufs_queue_ready(&disks[0], 0, 0, true));
+	disks[0].quiesced_by = current;
+	assert(shiba_ufs_queue_ready(&disks[0], 0, 0, true));
+	host.refs = device.refs = 0;
+	scanning = false;
+	puts("UFS SCSI: nested drain, PM-only admission, resume and partial rollback passed");
 }
 
 /* Commands can finish inside the hold, leaving the queue empty at both ends.
@@ -585,7 +786,7 @@ static void check_deltas(unsigned int shift)
 		char expected[sizeof(report)];
 
 		assert(run(OK, OK, d) == (mask ? -EBUSY : 0));
-		assert(snapshots == 3);
+		assert(snapshots == 4);
 		snprintf(expected, sizeof(expected),
 			 DRAINED "shiba-ufs: totals scsi=4294967297 mgmt=11 tm=23 uic=41\n"
 			 "shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu\n",

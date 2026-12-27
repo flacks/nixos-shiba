@@ -892,20 +892,25 @@ Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
 
-With the encrypted root mounted, we [drained and reopened the four
-UFS disk queues](wlan-driver.md#queue-drain-results) with the link and
-device active. The phone passed seven cycles. Partial failure and
-rollback were exercised on the host. The [read-only RAM
-test](#read-only-ufs-setup) already covers SCSI quiesce and resume
-without a mounted root.
+The [queue drain](wlan-driver.md#queue-drain-results) and
+[SCSI quiesce](wlan-driver.md#scsi-quiesce-results) tests ran on the
+mounted encrypted root with the link and device active. Both used a
+temporary kernel with system sleep disabled. The [read-only RAM
+test](#read-only-ufs-setup) covers SCSI quiesce and resume during
+actual suspend without a mounted root.
 
-For a writable root, next test SCSI quiesce and resume with the
-controller, link, supplies and clocks active. Check that only power
-management requests can enter the queues during quiesce. Test
-partial failure and reverse cleanup before trying this on the phone.
-Verify cache flush and pending maintenance before attempting any
-power change. The generic UFS suspend path can reach the vendor reset
-hook even at power level zero.
+For the first installed-root device test, keep the UFS controller,
+device, link, supplies and clocks active. Model the device WLUN and
+host callbacks together, including how the host semaphore is released
+if a later device aborts suspend. Check pending maintenance at entry.
+Keep the normal root write policy and test recovery after both a
+complete transition and a partial one.
+
+The test phone's system target is UFS level 5, device power-down and
+link off. Changing the target to level zero would still reach the
+Exynos suspend callback, which writes zero to `HCI_GPIO_OUT` on this
+variant. The RAM test skips that path and checks that the powered
+controller stayed idle instead.
 
 The installed kernel still disables suspend. The RAM tests kept shared
 HSI2 clocks available. Recovery of a mounted writable root across device

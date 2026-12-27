@@ -425,8 +425,9 @@ ranges were unchanged.
 
 This temporary kernel tests one part of the suspend sequence on the
 installed system. It stops Wi-Fi, removes the PCIe devices, freezes
-userspace and freezable kernel work, then drains and reopens the four
-UFS disk queues. It waits six seconds with I/O enabled before thawing.
+userspace and freezable kernel work, then drains all four UFS disk
+queues. It quiesces and resumes the SCSI disks with the link active.
+It waits six seconds with normal I/O enabled before thawing.
 The phone retrains PCIe and starts a fresh station. The CPUs, USB link
 and storage controller stay powered. The kernel calls no device suspend
 callbacks and exposes no system sleep state. Use the [RAM
@@ -481,13 +482,20 @@ station service invocation, Wi-Fi routing and the SSH firewall rules.
 
 #### UFS disk queues
 
-Use the temporary USB build after automatic unlock. The kernel checks
-that the early RPMB session closed and the root write policy is active.
-It verifies the host, link and device state and rejects a busy controller
-or a pending error, exception or RTC worker. Only the single-doorbell
-transfer path is supported. The four ordinary LUNs must match the tested
-disk geometry and write permissions. The test excludes the pseudo
-device and all well-known LUNs, including the management and RPMB paths.
+Use the temporary USB build after automatic unlock. Before sending the
+profile and again after the cycle, the workstation checks that all four
+SCSI disks are running and active with runtime power control set to
+`on`. This test relies on the isolated kernel profile. System suspend is
+disabled, tasks are frozen during the checks, the scan mutex prevents
+device removal and the reboot path is excluded.
+
+The kernel checks that the early RPMB session closed and the root
+write policy is active. It verifies the host, link and device state.
+It rejects a busy controller or a pending error, exception or RTC
+worker. Only the single-doorbell transfer path is supported. The
+four ordinary LUNs must match the tested disk geometry and write
+permissions. The test excludes the pseudo device and all well-known
+LUNs, including the management and RPMB paths.
 
 The observer samples the UFS host after both task freezer stages.
 The test then blocks new block I/O on the four ordinary queues and
@@ -498,19 +506,43 @@ keeps the host scan mutex and SCSI device references but releases the
 UFS submission locks for the drain. It also prevents memory reclaim
 by the caller from initiating I/O.
 
-With the queues frozen, the kernel checks that all four drained and
-that the host counters still match the first sample. On success or
-failure it releases every queue it started in reverse order, including
-any whose wait failed or never ran. It checks the reopened queues
-before starting the six-second wait. No SCSI state or power transition
-is requested.
+#### SCSI quiesce and resume
+
+After checking all four drained queues and unchanged host counts, the
+worker calls `scsi_device_quiesce()` on each disk in LUN order. The
+SCSI core sets the PM-only flag and nests its own freeze inside the
+existing one. This keeps new users out between the timed drain and
+the core's wait for zero users. The 500 ms deadline does not cover
+the SCSI state mutex or the RCU grace periods.
+
+The worker releases all outer freezes in reverse order. With the
+queues unfrozen it checks that each disk is in `SDEV_QUIESCE`, owned
+by this worker, with exactly one PM-only reference. It uses
+`blk_queue_enter()` with `BLK_MQ_REQ_NOWAIT` to probe admission.
+
+| SCSI state | Ordinary admission | With `BLK_MQ_REQ_PM` |
+| --- | --- | --- |
+| Quiesced | `-EAGAIN` | Success |
+| Running after resume | Success | Success |
+
+Every successful probe drops its reference immediately. No probe
+allocates a request or issues a storage command. The worker samples
+the controller again while all four disks are quiesced. It then calls
+`scsi_device_resume()` in reverse order and verifies normal admission
+before starting the six-second wait.
+
+On a partial failure, the worker drops every outer freeze it started
+and resumes only the disks it successfully quiesced. The SCSI core
+undoes its own failed transition. No generic suspend callbacks, cache
+commands or device power transitions are requested by this test.
 
 The final sample checks for new SCSI, device management, task management
 and UIC commands. A command that starts and finishes between samples
 still increments a counter. A failure causes the kernel to thaw tasks
 and block further PCIe retraining on this boot. The workstation rejects
-older observer images. It requires a four-queue release, positive
-initial SCSI count and zero new commands in each cycle.
+older observer images. It requires all five counts in the queue report
+to be four, a positive initial SCSI count and zero new commands in
+each cycle.
 
 To check timing on the Pixel before rebooting, run
 
@@ -519,10 +551,11 @@ dmesg | grep -E 'Freezing remaining freezable tasks completed|shiba-ufs: (queues
 ```
 
 The interval from freezer completion to the queue report includes
-validation and cleanup. The next two UFS lines appear after the wait
-with all four queues open. They show the entry counts and the changes
-across the entire test, respectively. The interval from the queue
-report to the totals line measures the observation after release.
+validation, SCSI quiesce, admission checks and resume. The next two
+UFS lines appear after the wait with all four queues open. They show
+the entry counts and the changes across the entire test, respectively.
+The interval from the queue report to the totals line measures the
+observation after release.
 
 For a direct read before and after a cycle, use this in place of the
 `freezer-cycle` line above. Keep shell tracing off. The comparison
@@ -550,6 +583,30 @@ The helper reads exactly 4 KiB at offset 4 KiB on each disk using
 direct I/O. It checks the byte count independently and requires the
 disk's completed reads and sectors to increase. This checks that I/O
 resumed at those offsets. It cannot detect changes elsewhere on disk.
+
+To inspect the cache and power policies, run the following on the
+Pixel with the test idle between cycles. These reads use state cached
+by Linux.
+
+```sh
+for lun in 0 1 2 3; do
+    disk=/sys/class/scsi_disk/0:0:0:$lun
+    cat "$disk/cache_type" "$disk/manage_system_start_stop" "$disk/manage_runtime_start_stop"
+done
+cd /sys/devices/platform/shiba-ufs-handoff/13200000.ufs
+cat rpm_lvl rpm_target_dev_state rpm_target_link_state
+cat spm_lvl spm_target_dev_state spm_target_link_state
+cat wb_on enable_wb_buf_flush
+```
+
+For a positive control on the management counter, read
+`attributes/bkops_status` once in that directory **between** two cycles.
+Only do this after the station has returned and before starting the
+next cycle. This issues a UFS read-attribute command. With no other
+management activity the next `totals` line should show `mgmt` increased
+by one. The `frozen` line should still show zero. A zero status means
+the device reported no background work at the time of the query.
+It cannot establish that no work will be needed at a later suspend.
 
 Run these checks on the workstation with the matching Linux source.
 
@@ -673,8 +730,54 @@ with zero interface errors or drops.
 The host model exercised partial starts, timeouts, concurrent freezes,
 activity during the drain and failed release checks. We did not
 inject those faults on the phone. These results cover a synced,
-quiet filesystem with storage powered throughout. SCSI quiesce and
-device sleep with the encrypted root mounted still need testing.
+quiet filesystem with storage powered throughout. This run did not quiesce
+the SCSI disks or request device sleep.
+
+#### SCSI quiesce results
+
+With the same configuration and initrd as the queue drain test, one
+temporary USB boot completed seven cycles on the mounted encrypted
+root. All four disks passed both admission checks while quiesced and
+both after resume in each cycle. These are 112 nonblocking queue
+probes. The interval from completion of the task freezer to the
+queue report was 24.09–48.10 ms, including drain, quiesce and resume.
+The queues were then open for 6.020–6.252 seconds before the final sample.
+
+There were no new SCSI, management, task management or UIC commands
+during any check. Between the first and last entry samples the SCSI
+count rose by 4,710. Reading the background operation status after
+thaws 2 and 5 returned zero both times. The management count went from
+20 to 21 and then 22 across those reads. UART and the kernel log agreed
+on all 21 UFS reports and the order of the 75 transition events.
+
+All four direct reads and the 128 KiB file on the encrypted root
+matched after each thaw. All eight Wi-Fi starts passed DNS, HTTPS and
+bidirectional TCP. The Pixel sent 1.71 GB at 407–444 Mbit/s
+and received 1.73 GB at 412–444 Mbit/s. The eight interfaces recorded
+no errors or drops. Radio release to activation took 9.46–9.71 seconds,
+including the frozen interval.
+
+All four disks reported write-through caching and disabled SCSI disk
+start/stop management. Under these settings, `sd_suspend_common()`
+skips its cache sync and disk stop commands. UFS device power uses
+a separate path through the device WLUN. The controller reported
+runtime target 3 (sleep and Hibern8) and system target 5 (power-down
+and link off). Its cached WriteBooster and buffer flush flags were
+both clear. No target or cache setting was changed.
+
+After removing the scratch file we rebooted from storage. Slot B
+unlocked and joined Wi-Fi automatically. Both slots stayed confirmed.
+All 36 boot ranges, misc and the station files matched. Direct reads
+and the disk and UFS power settings matched too. The Pixel sent at
+741 Mbit/s and received at 895 Mbit/s on the LAN with no interface
+errors or drops.
+
+The host test compiled the matching kernel's SCSI quiesce and resume
+functions with simulated block operations. It exercised failures at
+each LUN, including unexpected admission of an ordinary request,
+failure to resume and a second PM-only reference. The handset ran the
+success path on a synced filesystem. This test does not establish that
+the device can sleep safely with the root mounted.
 
 ### Boot path and local performance
 

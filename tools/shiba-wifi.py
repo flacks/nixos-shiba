@@ -363,13 +363,19 @@ def baseline(client, guard, endpoint, invoke):
 FREEZER_LOG = r"""
 set -o pipefail
 check_freezes() {
+    for disk in sda sdb sdc sdd; do
+        dev=/sys/class/block/$disk/device
+        test "$(cat "$dev/state")" = running
+        test "$(cat "$dev/power/control")" = on
+        test "$(cat "$dev/power/runtime_status")" = active
+    done
     dmesg | awk -v cycles="$1" '
         /shiba wlan: activation complete/ {
             if (starts != thaws) exit 1
             starts++
         }
         /shiba-ufs: queues/ {
-            if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: queues drained=4 released=4$/ ||
+            if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4$/ ||
                 starts != queues + 1) exit 1
             queues++
         }
@@ -535,7 +541,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
     if action == "freezer-cycle":
-        if (b"shiba-ufs: queues drained=4 released=4" not in image or
+        if (image.count(b"shiba-ufs: queues ") != 1 or
+                b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n" not in image or
                 b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image):
             raise ValueError
         return freezer_cycle(client, guard, endpoint, invoke, args, data)

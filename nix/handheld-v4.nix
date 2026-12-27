@@ -235,6 +235,7 @@ baseKernel.overrideAttrs (old: {
       ../patches/shiba-wlan-freezer.patch
       ../patches/shiba-ufs-freezer.patch
       ../patches/shiba-ufs-queues.patch
+      ../patches/shiba-ufs-quiesce.patch
     ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
