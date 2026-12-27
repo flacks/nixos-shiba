@@ -142,6 +142,20 @@ def installed(directory, binding, runner, *, restart_id=None):
     return result.stdout.decode().strip()
 
 
+def check_restart_slot(directory, current, runner):
+    # Fastboot transfer requires A. Entering fastboot first can already
+    # consume an attempt on an unconfirmed B, even if we refuse transfer.
+    require(re.fullmatch(r"[0-9a-f-]{36}", current), "Invalid boot ID")
+    command = f'test "$(cat /proc/sys/kernel/random/boot_id)" = {current} && exec bash -s'
+    with Path(__file__).resolve().with_name("shiba-slot-status.sh").open("rb") as reader:
+        result = runner(installed_ssh(directory) + [command], stdin=reader, timeout=15)
+    require(result.returncode == 0 and re.fullmatch(
+        rb"devinfo=3\.19\n"
+        rb"slot=a active=1 successful=1 unbootable=0 retries=[0-3] fastboot_ok=[01]\n"
+        rb"slot=b active=0 successful=[01] unbootable=[01] retries=[0-3] fastboot_ok=[01]\n",
+        result.stdout), "USB restart requires active, successful, bootable A. No restart requested.")
+
+
 # The installed GrapheneOS reference may run the updater against the other
 # slot. Only request a return on the reviewed build with the client paused.
 # This does not establish the internal state of update_engine.
@@ -312,6 +326,7 @@ def launch_profile(directory, check, runner=run, wait=120, *, restart=False, pre
         elif restart or preflight:
             old = installed(source, running, runner)
             require(old, "Expected paired, healthy NixOS with the selected kernel and warm bootloader driver")
+            check_restart_slot(source, old, runner)
             if preflight:
                 return
             print("Image, USB, installed SSH and reboot driver verified. Requesting restart.", flush=True)

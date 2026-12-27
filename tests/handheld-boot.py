@@ -21,6 +21,19 @@ binding = dict(usb_port="2-2", serial_sha256=hashlib.sha256(serial.encode()).hex
 binding["version-bootloader"] = "test-version"
 values = {**boot["REQUIRED"], "version-bootloader": binding["version-bootloader"]}
 sent = []
+active_a = (b"devinfo=3.19\n"
+            b"slot=a active=1 successful=1 unbootable=0 retries=3 fastboot_ok=1\n"
+            b"slot=b active=0 successful=1 unbootable=1 retries=2 fastboot_ok=1\n")
+active_b = (b"devinfo=3.19\n"
+            b"slot=a active=0 successful=1 unbootable=0 retries=3 fastboot_ok=1\n"
+            b"slot=b active=1 successful=0 unbootable=0 retries=2 fastboot_ok=1\n")
+
+
+def slot_report(argv, kw, report=active_a, code=0):
+    assert argv[-1] == 'test "$(cat /proc/sys/kernel/random/boot_id)" = ' + "a" * 36 + ' && exec bash -s'
+    assert kw["stdin"].read() == (tools / "shiba-slot-status.sh").read_bytes()
+    assert not requested and not sent
+    return subprocess.CompletedProcess(argv, code, report, b"")
 
 
 def fake(argv, **kwargs):
@@ -124,6 +137,12 @@ with tempfile.TemporaryDirectory() as private:
         return real_exists(path)
 
     requested = []
+    slots = {"on-b": active_b, "both": active_a.replace(b"b active=0", b"b active=1"),
+             "neither": active_a.replace(b"a active=1", b"a active=0"),
+             "unsuccessful": active_a.replace(b"successful=1", b"successful=0", 1),
+             "unbootable": active_a.replace(b"unbootable=0", b"unbootable=1"),
+             "truncated": active_a.split(b"slot=b")[0], "extra": active_a + active_a,
+             "unknown": active_a.replace(b"3.19", b"4.19"), "read-failed": active_a}
 
     def machine(argv, **kw):
         if argv[0] == "fastboot":
@@ -133,6 +152,8 @@ with tempfile.TemporaryDirectory() as private:
         assert argv[0] == "ssh" and "StrictHostKeyChecking=yes" in argv
         assert "UserKnownHostsFile=" + str(pin) in argv and "BatchMode=yes" in argv
         cmd = argv[-1]
+        if "stdin" in kw:
+            return slot_report(argv, kw, slots.get(scenario, active_a), int(scenario == "read-failed"))
         assert binding["config_sha256"] in cmd and "reboot_modes" in cmd
         assert "mode-bootloader" in cmd and "mobile-root" in cmd and "reboot=warm" in cmd
         if "systemctl --no-block" in cmd:
@@ -165,6 +186,9 @@ with tempfile.TemporaryDirectory() as private:
         run_case("ambiguous")
         provision(header + b" reboot=warm")
         run_case("unready")
+        for invalid in slots:
+            run_case(invalid, preview=True)
+            run_case(invalid)
         run_case("good", preview=True, ok=True)
         run_case("stale")
         run_case("good", ok=True)
@@ -250,11 +274,12 @@ with tempfile.TemporaryDirectory() as private:
         write(directory / "binding.json", json.dumps(bindings[directory]).encode())
         write(directory / "installed-known-hosts", b"synthetic peer\n")
 
-    def cli(*args, source=None, target=None, reject=False):
+    def cli(*args, source=None, target=None, reject=False, on_b=False):
         global payload
         requested.clear()
         sent.clear()
         checked = []
+        slot_checks = []
         if target:
             payload = images[target]
 
@@ -275,6 +300,11 @@ with tempfile.TemporaryDirectory() as private:
             if argv[0] == "ip":
                 return subprocess.CompletedProcess(argv, 0, b'[{"dev":"test0"}]', b"")
             assert argv[0] == "ssh"
+            if "stdin" in kw:
+                assert checked == [source] and not slot_checks
+                assert "UserKnownHostsFile=" + str(source / "installed-known-hosts") in argv
+                slot_checks.append(True)
+                return slot_report(argv, kw, active_b if on_b else active_a)
             if "shiba-station.service" in argv[-1]:
                 assert target == wlan and sent and "--wait-wifi" in args
                 assert "UserKnownHostsFile=" + str(target / "installed-known-hosts") in argv
@@ -284,7 +314,7 @@ with tempfile.TemporaryDirectory() as private:
             checked.append(expected)
             assert "UserKnownHostsFile=" + str(expected / "installed-known-hosts") in argv
             assert bindings[expected]["config_sha256"] in argv[-1]
-            if reject:
+            if reject and not on_b:
                 assert "systemctl --no-block" not in argv[-1]
                 return subprocess.CompletedProcess(argv, 1, b"", b"")
             if "systemctl --no-block" in argv[-1]:
@@ -306,6 +336,7 @@ with tempfile.TemporaryDirectory() as private:
         assert requested == ([True] if source and target else [])
         assert sent == ([True] if target else [])
         assert checked == ([source, source, target] if source and target else [source] if source else [])
+        assert slot_checks == ([True] if source and (not reject or on_b) else [])
 
     for source, target, options in (
             (ordinary, wlan, ["--wlan-client"]),
@@ -313,6 +344,8 @@ with tempfile.TemporaryDirectory() as private:
             (wlan, ordinary, ["--from-wlan"])):
         cli(*options, "--ready", source=source)
         cli(*options, "--restart", source=source, target=target)
+        cli(*options, "--ready", source=source, on_b=True, reject=True)
+        cli(*options, "--restart", source=source, on_b=True, reject=True)
 
     cli("--wlan-client", "--restart", "--wait-wifi", source=ordinary, target=wlan)
     cli("--wait-wifi", "--restart", reject=True)

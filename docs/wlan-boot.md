@@ -1,5 +1,11 @@
 # USB boots with the WLAN client kernel
 
+These USB instructions require **slot A selected, successful and bootable**.
+Check the [slot flags](handheld.md#checking-slot-flags) first. A restart
+into fastboot can cost an unconfirmed B a boot attempt even without a
+USB transfer. Leave a pending [storage trial](handheld.md#slot-ownership)
+running.
+
 Use the workstation's `shiba-boot` command with the Pixel connected over USB.
 These commands load one temporary kernel and boot the installed NixOS root.
 They leave both boot slots unchanged. Follow the
