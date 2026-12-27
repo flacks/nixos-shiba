@@ -100,6 +100,15 @@ boot=$(cat /proc/sys/kernel/random/boot_id)
 """
 
 
+def installed_ssh(directory):
+    pin = directory / "installed-known-hosts"
+    return ["ssh", "-F", "/dev/null", "-T", "-b", "172.16.88.1",
+            "-i", str(Path.home() / ".ssh/id_ed25519"), "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes",
+            "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "UserKnownHostsFile=" + str(pin), "root@172.16.88.2"]
+
+
 def installed(directory, binding, runner, *, restart_id=None):
     port = Path("/sys/bus/usb/devices") / binding["usb_port"]
     try:
@@ -114,7 +123,6 @@ def installed(directory, binding, runner, *, restart_id=None):
     routes = json.loads(route.stdout)
     if len(routes) != 1 or not (port / (port.name + ":1.0") / "net" / routes[0]["dev"]).exists():
         return None
-    pin = directory / "installed-known-hosts"
     command = LIVE.replace("@CONFIG@", binding["config_sha256"])
     if restart_id is None:
         command += 'printf "%s\\n" "$boot"\n'
@@ -122,11 +130,7 @@ def installed(directory, binding, runner, *, restart_id=None):
         require(re.fullmatch(r"[0-9a-f-]{36}", restart_id), "Invalid boot ID")
         command += ('test "$boot" = ' + restart_id + '\nsync\n'
                     'systemctl --no-block --reboot-argument=bootloader reboot\n')
-    result = runner(["ssh", "-F", "/dev/null", "-T", "-b", "172.16.88.1",
-                     "-i", str(Path.home() / ".ssh/id_ed25519"), "-o", "IdentitiesOnly=yes",
-                     "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes",
-                     "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "GlobalKnownHostsFile=/dev/null",
-                     "-o", "UserKnownHostsFile=" + str(pin), "root@172.16.88.2", command], timeout=25)
+    result = runner(installed_ssh(directory) + [command], timeout=25)
     if restart_id is not None:
         # SSH can drop on shutdown. Never reissue the request. Only a matching
         # fastboot device can advance this attempt.
@@ -192,20 +196,19 @@ def android_bootloader(binding, runner):
     require(result.returncode == 0, "Android restart unconfirmed. Check the phone before retrying.")
 
 
+def installed_pin(directory, binding):
+    require(re.fullmatch(r"[a-f0-9]{64}", binding["config_sha256"]), "Invalid kernel configuration pin")
+    path = directory / "installed-known-hosts"
+    pin = path.lstat()
+    require(stat.S_ISREG(pin.st_mode) and pin.st_uid == os.getuid()
+            and stat.S_IMODE(pin.st_mode) == 0o400, "Expected private installed SSH pin")
+    return path
+
+
 def return_image(directory, binding, header):
     require([x for x in header[44:1580].split(b"\0")[0].split() if x.startswith(b"reboot=")]
             == [b"reboot=warm"], "A warm reboot image is required")
-    require(re.fullmatch(r"[a-f0-9]{64}", binding["config_sha256"]), "Invalid kernel configuration pin")
-    pin = (directory / "installed-known-hosts").lstat()
-    require(stat.S_ISREG(pin.st_mode) and pin.st_uid == os.getuid()
-            and stat.S_IMODE(pin.st_mode) == 0o400, "Expected private installed SSH pin")
-
-
-def ready(directory, binding, runner, header):
-    return_image(directory, binding, header)
-    old = installed(directory, binding, runner)
-    require(old, "Expected paired, healthy NixOS with the warm bootloader driver")
-    return old
+    installed_pin(directory, binding)
 
 
 def wait_installed(directory, binding, runner, old, seconds):
@@ -219,7 +222,7 @@ def wait_installed(directory, binding, runner, old, seconds):
         time.sleep(2)
 
 
-def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=False, from_android=False):
+def load_binding(directory):
     for path, kind, mode in ((directory, stat.S_ISDIR, 0o700),
                              (directory / "binding.json", stat.S_ISREG, 0o400)):
         info = path.lstat()
@@ -230,25 +233,56 @@ def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=F
             re.fullmatch(r"[0-9a-f]{64}", binding["serial_sha256"]) and
             re.fullmatch(r"[\w.+-]{1,96}", binding["version-bootloader"]) and
             4096 < binding["bytes"] < 32 << 20, "Invalid private binding")
+    return binding
+
+
+def launch(directory, check, runner=run, wait=120, *, restart=False, preflight=False, from_android=False):
+    return launch_profile(directory, check, runner, wait, restart=restart, preflight=preflight,
+                          from_android=from_android)
+
+
+def launch_profile(directory, check, runner=run, wait=120, *, restart=False, preflight=False,
+                   from_android=False, wlan_client=False, from_wlan=False):
+    require(sum((check, restart, preflight, from_android)) <= 1, "Choose one action")
+    require(not (from_android and (wlan_client or from_wlan)), "Android return uses the ordinary image")
+    require(not from_wlan or restart or preflight, "--from-wlan requires --restart or --ready")
+
+    binding = load_binding(directory)
+    source, running = directory, binding
+    if wlan_client or from_wlan:
+        alternate = directory.with_name("wlan-client-1")
+        client = load_binding(alternate)
+        peer = ("usb_port", "serial_sha256", "version-bootloader")
+        require(all(binding[key] == client[key] for key in peer), "WLAN pairing does not match the Pixel")
+        pin = installed_pin(directory, binding).read_bytes()
+        require(pin.strip() and pin == installed_pin(alternate, client).read_bytes(),
+                "WLAN pairing does not match the installed SSH pin")
+        require(binding["config_sha256"] != client["config_sha256"], "Expected distinct kernel configurations")
+        if from_wlan:
+            source, running = alternate, client
+        if wlan_client:
+            directory, binding = alternate, client
+
     with sealed_asset(directory / "boot.img", binding["bytes"], binding["image"]) as fd:
         header = os.pread(fd, 4096, 0)
         require(header[:8] == b"ANDROID!" and int.from_bytes(header[40:44], "little") == 4
                 and header.count(b"shiba.storage_follow=") == 1
                 and b"shiba.storage_follow=7" in header[44:1580].split(b"\0")[0].split()
                 and b"kvm-arm.mode=protected" in header, "Expected development root v4 image")
-        require(sum((check, restart, preflight, from_android)) <= 1, "Choose one action")
+        if wlan_client or restart or preflight or from_android:
+            return_image(directory, binding, header)
         if check:
             return
         if from_android:
-            return_image(directory, binding, header)
             android_bootloader(binding, runner)
             old = None
         elif restart or preflight:
-            old = ready(directory, binding, runner, header)
+            old = installed(source, running, runner)
+            require(old, "Expected paired, healthy NixOS with the selected kernel and warm bootloader driver")
             if preflight:
                 return
             print("Image, USB, installed SSH and reboot driver verified. Requesting restart.", flush=True)
-            require(installed(directory, binding, runner, restart_id=old), "USB endpoint changed")
+            require(installed(source, running, runner, restart_id=old), "USB endpoint changed")
         transfer(directory, fd, binding, runner, wait=wait)
         if restart or from_android:
             print("Fastboot accepted the image. Checking for a new installed NixOS boot.", flush=True)
@@ -263,10 +297,14 @@ if __name__ == "__main__":
     action.add_argument("--restart", action="store_true", help="restart installed NixOS once and verify its return")
     action.add_argument("--ready", action="store_true", help="check restart prerequisites without rebooting")
     action.add_argument("--check", action="store_true", help="verify the image offline and exit")
+    parser.add_argument("--wlan-client", action="store_true", help="select the paired WLAN client image")
+    parser.add_argument("--from-wlan", action="store_true",
+                        help="expect the WLAN kernel on the running Pixel for --restart or --ready")
     args = parser.parse_args()
     try:
-        launch(Path.home() / ".local/share/pixel8-shiba-usb/development-root-1", args.check,
-               restart=args.restart, preflight=args.ready, from_android=args.from_android)
+        launch_profile(Path.home() / ".local/share/pixel8-shiba-usb/development-root-1", args.check,
+                       restart=args.restart, preflight=args.ready, from_android=args.from_android,
+                       wlan_client=args.wlan_client, from_wlan=args.from_wlan)
     except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
         sys.exit("shiba-boot failed (" + str(error) + ")")
     if args.restart or args.from_android:

@@ -499,6 +499,8 @@ in {
   kernel-handheld-config = handheldKernelFrom true;
   kernel-handheld = handheldKernelFrom false;
   bcm4398-link-check = pkgs.callPackage ./pkgs/bcm4398 { kernel = handheldKernelFrom false; };
+  shiba-station = import ./pkgs/shiba-station { inherit pkgs; };
+  shiba-wireless-regdb = pkgs.wireless-regdb;
   kernel-handheld-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
     kernel = handheldKernelFrom false;
     profile = "system-root";

@@ -225,3 +225,114 @@ with tempfile.TemporaryDirectory() as private:
                 assert case == "pass" and requested == sent == [True]
 print("ADB return checked pairing, boot evidence and updater state before the single reboot.")
 print("Restart checks passed for cold, conflicting, unavailable, preview, stale and new boots and unsafe pins.")
+
+# Run the actual CLI against separate paired images. A restart must use
+# the selected source twice and validate the destination on the next boot.
+with tempfile.TemporaryDirectory() as private:
+    home = Path(private)
+    profiles = home / ".local/share/pixel8-shiba-usb"
+    ordinary = profiles / "development-root-1"
+    wlan = profiles / "wlan-client-1"
+    images = {}
+    bindings = {}
+
+    def write(path, contents):
+        path.unlink(missing_ok=True)
+        path.write_bytes(contents)
+        path.chmod(0o400)
+
+    for directory, letter in ((ordinary, "a"), (wlan, "c")):
+        directory.mkdir(parents=True, mode=0o700)
+        images[directory] = (header + b" reboot=warm\0").ljust(8192, letter.encode())
+        bindings[directory] = dict(binding, image=hashlib.sha256(images[directory]).hexdigest(),
+                                   config_sha256=letter * 64)
+        write(directory / "boot.img", images[directory])
+        write(directory / "binding.json", json.dumps(bindings[directory]).encode())
+        write(directory / "installed-known-hosts", b"synthetic peer\n")
+
+    def cli(*args, source=None, target=None, reject=False):
+        global payload
+        requested.clear()
+        sent.clear()
+        checked = []
+        if target:
+            payload = images[target]
+
+        def endpoint(path, *a, **kw):
+            if str(path).startswith("/sys/"):
+                assert source or target
+                if source:
+                    return paired(path, *a, **kw)
+                assert path == Path("/sys/bus/usb/devices/2-2/serial")
+                return serial
+            return real_read(path, *a, **kw)
+
+        def command(argv, **kw):
+            if argv[0] == "fastboot":
+                assert target and (not source or requested == [True])
+                return fake(argv, **kw)
+            assert source
+            if argv[0] == "ip":
+                return subprocess.CompletedProcess(argv, 0, b'[{"dev":"test0"}]', b"")
+            assert argv[0] == "ssh"
+            expected = target if sent else source
+            checked.append(expected)
+            assert "UserKnownHostsFile=" + str(expected / "installed-known-hosts") in argv
+            assert bindings[expected]["config_sha256"] in argv[-1]
+            if reject:
+                assert "systemctl --no-block" not in argv[-1]
+                return subprocess.CompletedProcess(argv, 1, b"", b"")
+            if "systemctl --no-block" in argv[-1]:
+                assert target and not sent and not requested
+                assert 'test "$boot" = ' + "a" * 36 in argv[-1]
+                requested.append(True)
+            current = b"b" if sent else b"a"
+            return subprocess.CompletedProcess(argv, 0, current * 36 + b"\n", b"")
+
+        with patch.object(Path, "read_text", endpoint), patch.object(Path, "exists", link), \
+                patch.object(Path, "home", return_value=home), patch.object(sys, "argv", ["shiba-boot", *args]), \
+                patch("shiba_ufs_fastboot.run", command):
+            try:
+                runpy.run_path(str(tools / "shiba-boot.py"), run_name="__main__")
+            except SystemExit as exc:
+                assert reject and str(exc).startswith("shiba-boot failed")
+            else:
+                assert not reject
+        assert requested == ([True] if source and target else [])
+        assert sent == ([True] if target else [])
+        assert checked == ([source, source, target] if source and target else [source] if source else [])
+
+    for source, target, options in (
+            (ordinary, wlan, ["--wlan-client"]),
+            (wlan, wlan, ["--from-wlan", "--wlan-client"]),
+            (wlan, ordinary, ["--from-wlan"])):
+        cli(*options, "--ready", source=source)
+        cli(*options, "--restart", source=source, target=target)
+
+    # A failed config check must not retry using the other source.
+    cli("--from-wlan", "--restart", source=wlan, reject=True)
+    cli("--wlan-client", "--restart", source=ordinary, reject=True)
+    cli("--wlan-client", "--check")
+    cli("--wlan-client", target=wlan)
+    for options in (["--from-wlan"], ["--from-wlan", "--check"], ["--from-android", "--wlan-client"],
+                    ["--from-android", "--from-wlan"]):
+        cli(*options, reject=True)
+
+    def change_binding(**changes):
+        write(wlan / "binding.json", json.dumps(dict(bindings[wlan], **changes)).encode())
+
+    for change in (dict(usb_port="2-3"), dict(serial_sha256="d" * 64),
+                   {"version-bootloader": "unexpected"}, dict(config_sha256="invalid"),
+                   dict(config_sha256=bindings[ordinary]["config_sha256"])):
+        change_binding(**change)
+        cli("--wlan-client", "--restart", reject=True)
+    change_binding()
+    write(wlan / "installed-known-hosts", b"different peer\n")
+    cli("--from-wlan", "--ready", reject=True)
+    write(wlan / "installed-known-hosts", b"synthetic peer\n")
+    write(wlan / "boot.img", images[ordinary])
+    cli("--wlan-client", "--check", reject=True)
+    cli("--wlan-client", "--restart", reject=True)
+    cli("--check")
+    cli("--from-wlan", "--restart", source=wlan, target=ordinary)
+print("WLAN boot selection, source and destination checks, and mismatched pairings passed.")

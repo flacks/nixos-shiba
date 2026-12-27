@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Manage one private workstation profile for Shiba Wi-Fi tests."""
+"""Manage a private profile and operate the Shiba Wi-Fi test driver over USB."""
 import argparse
 import getpass
+import hashlib
+import ipaddress
+import json
 import os
 from pathlib import Path
+import re
 import resource
+import runpy
 import stat
 import subprocess
 import sys
@@ -87,6 +92,303 @@ def enroll(wpa3):
     print("Encrypted test profile saved and verified on this workstation.")
 
 
+# Do not pass commands from the network to the shell or print raw remote output.
+ACTIONS = ("launch", "status", "traffic", "reconnect", "stop")
+RADIO = ("activate", "deactivate")
+
+
+def checked_report(raw, action="status"):
+    report = json.loads(raw)
+    flags = {"active", "associated", "ipv4"}
+    counters = {"tx_bytes", "rx_bytes", "tx_errors", "rx_errors"}
+    rates = {"tx_bits_per_second", "rx_bits_per_second", "tx_bytes", "rx_bytes"}
+    if not isinstance(report, dict) or report.pop("ok", None) is not True:
+        raise ValueError
+    if action not in ACTIONS:
+        raise ValueError
+    if action == "traffic":
+        if set(report) != rates or not all(report.values()):
+            raise ValueError
+    elif set(report) not in (flags, flags | counters):
+        raise ValueError
+    elif action in ("launch", "reconnect") and not all(report[k] for k in flags):
+        raise ValueError
+    elif action == "stop" and any(report[k] for k in flags):
+        raise ValueError
+    for name, value in report.items():
+        if name in flags:
+            if type(value) is not bool:
+                raise ValueError
+        elif type(value) is not int or not 0 <= value < 2**64:
+            raise ValueError
+    return report
+
+
+def firmware_files(folder):
+    tool = Path(__file__).resolve().with_name("shiba-wlan-firmware.py")
+    expected = runpy.run_path(str(tool))["VARIANTS"]["4398-d0-na"]
+    if (not folder.is_absolute() or folder.resolve(strict=True) != folder
+            or "NIX_BUILD_TOP" in os.environ or folder.is_relative_to("/nix")
+            or folder.is_relative_to(os.environ.get("NIX_STORE_DIR", "/nix/store"))):
+        raise ValueError
+    for path in (folder, *folder.parents):
+        if (any(os.path.lexists(path / name) for name in (".git", ".hg", ".svn", ".jj"))
+                or ((path / "HEAD").exists() and (path / "objects").is_dir())):
+            raise ValueError
+    private(folder.parent, 0o700, True)
+    private(folder, 0o700, True)
+    if set(os.listdir(folder)) != set(expected):
+        raise ValueError
+    files = {}
+    for name, size in expected.items():
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._]+", name):
+            raise ValueError
+        fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (info.st_mode != stat.S_IFREG | 0o400 or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_size != size):
+                raise ValueError
+            files[name] = stream.read(size + 1)
+            if len(files[name]) != size:
+                raise ValueError
+    return files
+
+
+RADIO_GUARD = r"""
+umask 077
+ulimit -c 0
+test "$(id -u)" = 0
+test "$(stat -fc %T /run)" = tmpfs
+test ! -e /proc/swaps || test "$(wc -l </proc/swaps)" = 1
+tr ' ' '\n' </proc/cmdline | grep -Fxq pcie_aspm=off
+exec 9>>/run/shiba-station/lock
+flock -n 9
+test ! -e /run/shiba-station/ifindex
+port=/sys/bus/platform/devices/13120000.pcie
+driver=/sys/bus/platform/drivers/shiba-wlan-host
+pci=/sys/bus/pci/devices
+param=/sys/module/firmware_class/parameters/path
+original=$(cat "$param")
+test "$(printf %s "$original" | wc -l)" = 0
+printf '%s\n' "$original" | grep -Eq '^/nix/store/[a-z0-9]{32}-firmware/lib/firmware$'
+test -d "$original"
+contents=$(ls -A "$original")
+test -z "$contents"
+"""
+
+# A single remote shell owns the link and the temporary firmware path. Each
+# file is framed by its 64-byte hex digest, never placed on a command line.
+ACTIVATE = r"""
+test ! -e "$port/driver"
+test ! -L "$port/driver"
+test -d "$driver"
+test -d "$pci"
+test -z "$(ls -A "$pci")"
+test ! -e /sys/bus/pci/drivers/shiba-wlan-dma
+test ! -e /sys/bus/pci/drivers/pcieh
+test ! -e /sys/class/net/wlan0
+test ! -d /sys/class/ieee80211 || test -z "$(ls -A /sys/class/ieee80211)"
+test "$(stat -c %a /sys/kernel/shiba_wifi_activate)" = 200
+test -w "$param"
+taint=$(cat /proc/sys/kernel/tainted)
+test "$taint" = 0 || test "$taint" = 4
+started=0
+changed=0
+fw=
+cleanup() {
+    rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if test "$changed" = 1; then
+        printf %s "$original" >"$param" || rc=1
+        test "$(cat "$param")" = "$original" || rc=1
+    fi
+    if test -n "$fw"; then
+        rm -f -- "$fw"/* || rc=1
+        rmdir "$fw" || rc=1
+    fi
+    if test "$rc" != 0 && test "$started" = 1; then
+        printf 'stop\n' >"$port/link" || rc=1
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+printf 'shiba-wlan-host\n' >"$port/driver_override"
+printf '13120000.pcie\n' >/sys/bus/platform/drivers_probe
+test "$(readlink -f "$port/driver")" = "$driver"
+printf 'start\n' >"$port/link"
+started=1
+test "$(cat "$port/chip_id")" = 60034398
+set -- "$pci"/*
+test "$#" = 2
+ep=$2
+test "$(cat "$ep/vendor" "$ep/device")" = "$(printf '0x14e4\n0x4444')"
+for fn in "$@"; do
+    test ! -L "$fn/driver"
+    test "$(od -An -tx2 -j4 -N2 "$fn/config" | tr -d ' \n')" = 0002
+done
+test "$(dmesg | grep -Fc 'MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0')" = 1
+test "$(awk '/GICv3 +471 +Level/{n++} END {print n+0}' /proc/interrupts)" = 1
+fw=$(mktemp -d /run/shiba-fw.XXXXXXXX)
+test "$(stat -fc %T "$fw")" = tmpfs
+stage() {
+    digest=$(dd iflag=fullblock bs=64 count=1 status=none)
+    if test "$2" = public; then
+        ln -s "@REGDB@/lib/firmware/$1" "$fw/$1"
+    else
+        dd iflag=fullblock bs="$2" count=1 status=none >"$fw/$1"
+        chmod 400 "$fw/$1"
+        test "$(stat -c %s "$fw/$1")" = "$2"
+    fi
+    test "$(sha256sum "$fw/$1" | cut -d' ' -f1)" = "$digest"
+}
+@STAGE@
+test "$(wc -c)" = 0
+test "$(cat "$param")" = "$original"
+changed=1
+printf %s "$fw" >"$param"
+test "$(cat "$param")" = "$fw"
+@IW@ reg reload >/dev/null
+printf 'US\n' >/sys/kernel/shiba_wifi_activate
+test "$(dmesg | grep -Fc 'shiba wlan: firmware country verified')" = 1
+test "$(dmesg | grep -Fc 'shiba wlan: activation complete')" = 1
+test "$(readlink -f "$ep/driver")" = /sys/bus/pci/drivers/pcieh
+test "$(ls "$ep/msi_irqs" | wc -l)" = 1
+test -e /sys/class/net/wlan0/phy80211
+test "$(cat /proc/sys/kernel/tainted)" = "$taint"
+"""
+
+DEACTIVATE = r"""
+test "$(readlink -f "$port/driver")" = "$driver"
+set -- "$pci"/*
+test "$#" = 2
+test "$(readlink -f "$2/driver")" = /sys/bus/pci/drivers/pcieh
+test -e /sys/class/net/wlan0/phy80211
+test "$(( $(cat /sys/class/net/wlan0/flags) & 1 ))" = 0
+printf 'stop\n' >"$port/link"
+test -z "$(ls -A "$pci")"
+test ! -e /sys/class/net/wlan0
+test "$(dmesg | grep -Fc 'MSI receiver stopped hwirq=471 mapped=0 restored=1')" = 1
+"""
+
+
+def activation(args, client):
+    if args.country != "US" or not re.fullmatch(
+            r"/nix/store/[a-z0-9]{32}-wireless-regdb-[0-9.]+", str(args.regdb)):
+        raise ValueError
+    commands = []
+    payload = bytearray()
+    for name, content in firmware_files(args.firmware).items():
+        commands.append(f"stage {name} {len(content)}")
+        payload.extend(hashlib.sha256(content).hexdigest().encode())
+        payload.extend(content)
+    for name in ("regulatory.db", "regulatory.db.p7s"):
+        commands.append(f"stage {name} public")
+        content = (args.regdb / "lib/firmware" / name).read_bytes()
+        payload.extend(hashlib.sha256(content).hexdigest().encode())
+    script = ACTIVATE.replace("@REGDB@", str(args.regdb)).replace("@IW@", str(client.with_name("iw")))
+    return script.replace("@STAGE@", "\n".join(commands)), payload
+
+
+def remote_action(boot, directory, binding, kernel, client, action, data, invoke, *, args=None):
+    # 'installed' checks both ends of the USB route, host key, running config,
+    # boot ID, unlocked root, watchdog and reboot support.
+    if action not in ACTIONS + RADIO or not re.fullmatch(
+            r"/nix/store/[a-z0-9]{32}-shiba-station-tools/bin/shiba-station", str(client)):
+        raise ValueError
+    config = (kernel / "config").read_bytes()
+    required = {b"CONFIG_PACKET=y", b"CONFIG_SHIBA_BCM4398=y", b"CONFIG_SHIBA_WLAN_CLIENT=y"}
+    if action == "activate":
+        required.update({b"CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=y",
+                         b"CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=y"})
+    if (not required.issubset(config.splitlines()) or
+            b"CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=y" in config.splitlines()):
+        raise ValueError
+    binding = dict(binding, config_sha256=hashlib.sha256(config).hexdigest())
+    if not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", binding["usb_port"]):
+        raise ValueError
+    current = boot["installed"](directory, binding, boot["run"])
+    if not current or not re.fullmatch(r"[0-9a-f-]{36}", current):
+        raise ValueError
+    guard = (f'set -eu\ntest "$(cat /proc/sys/kernel/random/boot_id)" = {current}\n'
+             f'test "$(sha256sum {client} | cut -d" " -f1)" = '
+             f'{hashlib.sha256(client.read_bytes()).hexdigest()}\n')
+    if action == "launch":
+        guard += ('test -e /sys/class/net/wlan0/phy80211\n'
+                  'test -d /sys/bus/pci/drivers/pcieh\n')
+    endpoint = boot["installed_ssh"](directory)
+    notes = invoke(endpoint + [guard + "cat /sys/kernel/notes"], b"")
+    if len(notes) != 84 or (kernel / "Image").read_bytes().count(notes) != 1:
+        raise ValueError
+    if action in RADIO:
+        status = checked_report(invoke(endpoint + [guard + f"exec {client} status"], b""))
+        if any(status.values()):
+            raise ValueError
+        script, payload = activation(args, client) if action == "activate" else (DEACTIVATE, b"")
+        if invoke(endpoint + [guard + RADIO_GUARD + script], payload):
+            raise ValueError
+        return {"activated": action == "activate"}
+    command = guard + f"exec {client} {action}"
+    return checked_report(invoke(endpoint + [command], data()), action)
+
+
+def relay(args):
+    directory = Path.home() / ".local/share/pixel8-shiba-usb/development-root-1"
+    private(directory, 0o700, True)
+    for name in ("binding.json", "installed-known-hosts"):
+        private(directory / name, 0o400)
+    binding = json.loads((directory / "binding.json").read_bytes())
+    # The boot verifier imports two sibling modules. Resolve them beside
+    # this file even with Python's isolated mode or a symlinked command.
+    tools = Path(__file__).resolve().parent
+    sys.path.insert(0, str(tools))
+    try:
+        boot = runpy.run_path(str(tools / "shiba-boot.py"))
+    finally:
+        sys.path.pop(0)
+
+    def data():
+        if args.operation == "launch":
+            path = profile(Path.home())
+            private(path, 0o600)
+            return credential("decrypt", path.read_bytes())
+        if args.operation == "traffic":
+            return str(ipaddress.IPv4Address(sys.stdin.buffer.readline(32).strip().decode())).encode()
+        return b""
+
+    def invoke(argv, payload):
+        result = subprocess.run(argv, input=payload, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=120)
+        if result.returncode:
+            raise ValueError
+        return result.stdout
+
+    return remote_action(boot, directory, binding, args.kernel,
+                         args.tools / "bin/shiba-station", args.operation, data, invoke, args=args)
+
+
+def paired_paths(args, directory):
+    """Use explicit inputs or one private, paired set. Never mix them."""
+    activating = args.operation == "activate"
+    if bool(args.country) != activating:
+        raise ValueError
+    paths = (args.kernel, args.tools, args.firmware, args.regdb)
+    if any(paths):
+        if not (args.kernel and args.tools and bool(args.firmware) == activating
+                and bool(args.regdb) == activating):
+            raise ValueError
+        return
+    private(directory.parent, 0o700, True)
+    private(directory, 0o700, True)
+    args.kernel = (directory / "kernel").resolve(strict=True)
+    args.tools = (directory / "tools").resolve(strict=True)
+    if activating:
+        args.firmware = directory / "firmware"
+        args.regdb = (directory / "regdb").resolve(strict=True)
+
+
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
@@ -96,7 +398,27 @@ def main():
     add.add_argument("--wpa3", action="store_true", help="require WPA3 Personal instead")
     commands.add_parser("status", help="check for the saved file without decrypting it")
     commands.add_parser("forget", help="remove the saved copy on this workstation")
+    remote = commands.add_parser(
+        "run", help="operate the station on a verified USB boot",
+        description="Uses wlan-client-1 by default. Override all paths together. "
+                    "Activation always requires --country US.")
+    remote.add_argument("operation", choices=ACTIONS + RADIO)
+    remote.add_argument("--kernel", type=Path, help="tested kernel output")
+    remote.add_argument("--tools", type=Path, help="shiba-station Nix output")
+    remote.add_argument("--country", choices=["US"], help="activate only in the US")
+    remote.add_argument("--firmware", type=Path, help="private 4398-d0-na directory")
+    remote.add_argument("--regdb", type=Path, help="uncompressed wireless-regdb Nix output")
     args = parser.parse_args()
+    if args.action == "run":
+        if (args.operation == "activate") != bool(args.country):
+            parser.error("Only activate takes, and requires, --country US.")
+        try:
+            paired_paths(args, Path.home() / ".local/share/pixel8-shiba-usb/wlan-client-1")
+            result = relay(args)
+        except Exception:
+            sys.exit("Wi-Fi test refused or failed. Check the USB boot and radio state.")
+        print(json.dumps(result, sort_keys=True))
+        return
     if args.action == "save":
         enroll(args.wpa3)
         return

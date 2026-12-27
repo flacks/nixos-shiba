@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise the workstation handoff with an isolated fake SSH endpoint."""
+import hashlib
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+wifi = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/shiba-wifi.py"))
+CLIENT = Path("/nix/store/" + "a" * 32 + "-shiba-station-tools/bin/shiba-station")
+NOTES = b"N" * 84
+
+
+class Relay(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        (self.root / "Image").write_bytes(b"ARM" + NOTES)
+        (self.root / "config").write_bytes(
+            b"CONFIG_PACKET=y\nCONFIG_SHIBA_BCM4398=y\nCONFIG_SHIBA_WLAN_CLIENT=y\n")
+        self.get = Mock(return_value=b"synthetic-profile")
+        self.client = Mock(spec=Path)
+        self.client.__str__ = Mock(return_value=str(CLIENT))
+        self.client.read_bytes.return_value = b"station"
+        self.check = Mock(return_value="5" * 36)
+        self.endpoint = Mock(side_effect=self.reply)
+
+    def reply(self, argv, data):
+        self.assertEqual(argv[0], "fake-ssh")
+        self.assertNotIn("synthetic-profile", str(argv))
+        self.assertIn("5" * 36, argv[-1])
+        self.assertIn(hashlib.sha256(b"station").hexdigest(), argv[-1])
+        if argv[-1].endswith("/sys/kernel/notes"):
+            self.assertFalse(data)
+            self.get.assert_not_called()
+            return NOTES
+        self.assertTrue(argv[-1].endswith("/bin/shiba-station launch"))
+        self.assertEqual(data, b"synthetic-profile")
+        return b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
+
+    def launch(self):
+        boot = {"installed": self.check, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
+        return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"},
+                                     self.root, self.client, "launch", self.get, self.endpoint)
+
+    def test_paired_paths(self):
+        pair = self.root / "wlan-client-1"
+        pair.mkdir(mode=0o700)
+        def command(**options):
+            args = dict(operation="activate", country="US", kernel=None, tools=None,
+                        firmware=None, regdb=None)
+            args.update(options)
+            return SimpleNamespace(**args)
+        for item in ("kernel", "tools", "regdb"):
+            (pair / item).symlink_to(self.root)
+        args = command()
+        wifi["paired_paths"](args, pair)
+        self.assertEqual((args.kernel, args.tools, args.regdb), (self.root.resolve(),) * 3)
+        self.assertEqual(args.firmware, pair / "firmware")
+        (pair / "regdb").unlink()
+        args = command(operation="launch", country=None)
+        wifi["paired_paths"](args, pair)
+        self.assertIsNone(args.firmware)
+        self.assertIsNone(args.regdb)
+        with self.assertRaises(FileNotFoundError):
+            wifi["paired_paths"](command(), pair)
+        for options in (dict(country=None), dict(operation="stop"), dict(kernel=self.root),
+                        dict(kernel=self.root, tools=self.root), dict(regdb=self.root)):
+            with self.assertRaises(ValueError):
+                wifi["paired_paths"](command(**options), pair)
+        pair.chmod(0o755)
+        with self.assertRaises(ValueError):
+            wifi["paired_paths"](command(operation="status", country=None), pair)
+        explicit = command(kernel=self.root, tools=self.root, regdb=self.root, firmware=self.root)
+        wifi["paired_paths"](explicit, pair)
+        self.assertEqual(explicit.firmware, self.root)
+
+    def test_verified(self):
+        self.assertTrue(self.launch()["associated"])
+        self.get.assert_called_once_with()
+        self.assertEqual(self.endpoint.call_count, 2)
+        self.assertEqual(self.check.call_args.args[1]["config_sha256"],
+                         hashlib.sha256((self.root / "config").read_bytes()).hexdigest())
+
+    def test_unreachable(self):
+        self.check.return_value = None
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.endpoint.assert_not_called()
+        self.get.assert_not_called()
+
+    def test_invalid_boot(self):
+        self.check.return_value = "untrusted text"
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.get.assert_not_called()
+
+    def test_image_mismatch(self):
+        for image in (NOTES * 2, b"other"):
+            (self.root / "Image").write_bytes(image)
+            with self.assertRaises(ValueError):
+                self.launch()
+        self.get.assert_not_called()
+
+    def test_wrong_profile(self):
+        (self.root / "config").write_text("CONFIG_PACKET=y\n")
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.get.assert_not_called()
+
+    def test_preflight_never_receives_profile(self):
+        with (self.root / "config").open("a") as out:
+            out.write("CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=y\n")
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.get.assert_not_called()
+
+    def test_reports_match_requested_operation(self):
+        status = b'{"ok":true,"active":true,"associated":true,"ipv4":false}'
+        traffic = b'{"ok":true,"tx_bytes":1,"rx_bytes":1,"tx_bits_per_second":2,"rx_bits_per_second":3}'
+        parse = wifi["checked_report"]
+        self.assertFalse(parse(status)["ipv4"])
+        self.assertEqual(parse(traffic, "traffic")["rx_bytes"], 1)
+        for action in ("traffic", "launch", "reconnect", "stop"):
+            with self.assertRaises(ValueError):
+                parse(status, action)
+        with self.assertRaises(ValueError):
+            parse(traffic)
+        with self.assertRaises(ValueError):
+            parse(traffic.replace(b":3", b":0"), "traffic")
+
+    def test_invalid_command(self):
+        self.client.__str__.return_value += " --extra"
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.get.assert_not_called()
+
+    def test_reject_extra_or_private_output(self):
+        for raw in [b'{"ok":true,"name":"private"}',
+                    b'{"active":true,"ok":false}',
+                    b'{"ok":true,"active":1,"associated":false,"ipv4":false}',
+                    b'{"ok":true,"tx_bytes":1,"rx_bytes":1,"tx_bits_per_second":0,"rx_bits_per_second":"secret"}']:
+            with self.assertRaises(ValueError):
+                wifi["checked_report"](raw)
+
+
+if __name__ == "__main__":
+    unittest.main()
