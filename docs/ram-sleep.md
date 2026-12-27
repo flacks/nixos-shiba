@@ -892,7 +892,14 @@ Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
 
+The [installed-root freezer test](wlan-driver.md#task-freezer-with-the-encrypted-root-mounted)
+now covers Wi-Fi teardown and reconnection with a writable root across
+a task freeze. It keeps UFS and USB active. Before suspending storage,
+check for commands submitted during that interval, including controller
+maintenance outside the filesystem. Successful reads after thaw cannot
+establish that UFS was idle throughout.
+
 The installed kernel still disables suspend. The RAM tests kept shared
-HSI2 clocks available. Recovery of a mounted writable root, USB and Wi-Fi
-resume, physical wake, CPU residency, battery draw and firmware sleep
-remain open.
+HSI2 clocks available. Recovery of a mounted writable root across device
+sleep, USB and Wi-Fi resume on that system, physical wake, CPU residency,
+battery draw and firmware sleep remain open.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise station stop and resume under systemd on an awake, provisioned Pixel."""
+"""Exercise station stop and restart on the installed root, optionally freezing tasks."""
 
 import fcntl
 import os
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import resource
 import runpy
+import subprocess
 import sys
 import time
 
@@ -86,10 +87,101 @@ def cycle(boot, station, wifi):
     station["guard_ssh"]()
 
 
+PORT = Path("/sys/bus/platform/devices/13120000.pcie")
+PCI = Path("/sys/bus/pci/devices")
+POWER = Path("/sys/power")
+WATCHDOG = Path("/sys/class/watchdog/watchdog0")
+
+
+def watchdog():
+    require((WATCHDOG / "state").read_text().strip() == "active")
+    require(int((WATCHDOG / "timeleft").read_text()) >= 35)
+
+
+def idle(station, number):
+    require(not station["active"]() and not station["SYS"].exists())
+    require(not any(PCI.iterdir()))
+    require(not (station["RUN"] / "awake-attempt").exists())
+    require(int((PORT / "ram_idle").read_text()) == number)
+
+
+def freeze(station, number):
+    idle(station, number)
+    os.sync()
+    watchdog()
+    # freeze_timeout_msecs applies to each wait separately. Keep the
+    # default outside this one write, even if a task refuses to stop.
+    timeout = POWER / "pm_freeze_timeout"
+    original = timeout.read_text()
+    require(original.strip() == "20000")
+    try:
+        timeout.write_text("2000\n")
+        require(timeout.read_text().strip() == "2000")
+        start = time.monotonic()
+        require((PORT / "freezer_test").write_text("freeze\n") == 7)
+        elapsed = time.monotonic() - start
+    finally:
+        timeout.write_text(original)
+        require(timeout.read_text() == original)
+    require(1 <= elapsed < 12)
+    watchdog()
+    idle(station, number)
+
+
+def freezer_cycle(boot, station, wifi, number, locks, stream, folder):
+    # This temporary kernel cannot use B's provisioned station credential.
+    # Consume the whole USB request before interrupting the connection.
+    require(1 <= number <= 7 and (PORT / "freezer_test").is_file())
+    require(not (POWER / "state").read_text().strip())
+    require(not (station["RUN"] / "awake-attempt").exists())
+    require((POWER / "pm_freeze_timeout").read_text().strip() == "20000")
+    watchdog()
+    stop = (folder / "stop").read_text()
+    start = (folder / "start").read_text()
+    layout = wifi["layout"]()
+    size = sum(layout.values()) + 64 * (len(layout) + 2)
+    frames = stream.read(size)
+    boot["validate_frames"](frames, layout)
+    profile = stream.read(512)
+    require(0 < len(profile) < 512)
+    station["validate"](profile)
+
+    def radio(script, data):
+        # Reuse the worker's open file descriptions. The scripts verify
+        # both descriptors and reassert the two locks before touching PCI.
+        subprocess.run(["bash", "-c", script, "shiba-freezer", *map(str, locks)],
+                       input=data, pass_fds=locks, check=True, timeout=65,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    require(station["active"]() and station["ONLINE"].is_file())
+    station["owned"]()
+    station["guard_ssh"]()
+    require(station["ready"]() and not station["CONFIG"].exists())
+    index = station["identity"]()
+    original = invocation(station)
+    # A duplicate request may have passed the USB guard before another
+    # worker completed. Check again under both locks before stopping Wi-Fi.
+    log = station["run"]("dmesg")
+    require(log.count(b"shiba wlan: activation complete") == number)
+    require(log.count(b"task freezer cycle=") == number - 1)
+    station["stop"]()
+    offline(station, index)
+    radio(stop, b"")
+    freeze(station, number)
+    radio(start, frames)
+    require(station["identity"]() != index)
+    station["launch"](profile, online=True, boot=True)
+    del profile
+    station["wait_for"](station["ready"], 60)
+    require(station["identity"]() != index and invocation(station) != original)
+    require(station["ONLINE"].is_file() and not station["CONFIG"].exists())
+    station["guard_ssh"]()
+
+
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
-    require(len(sys.argv) == 2 and os.environ.get("INVOCATION_ID"))
+    require(len(sys.argv) in (2, 3) and os.environ.get("INVOCATION_ID"))
     base = Path(sys.argv[1])
     require(re.fullmatch(r"/nix/store/[a-z0-9]{32}-shiba-station-tools", str(base)))
     boot = runpy.run_path(str(base / "bin/shiba-wifi-boot"))
@@ -102,7 +194,12 @@ def main():
             (station["RUN"] / "lock").open("a") as operation:
         for lock in (provision, operation):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        cycle(boot, station, wifi)
+        if len(sys.argv) == 2:
+            cycle(boot, station, wifi)
+        else:
+            freezer_cycle(boot, station, wifi, int(sys.argv[2]),
+                          (provision.fileno(), operation.fileno()),
+                          sys.stdin.buffer, Path(__file__).parent)
 
 
 if __name__ == "__main__":

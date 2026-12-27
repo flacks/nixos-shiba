@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
@@ -18,7 +18,8 @@ pci_test = mode == "--wlan-pci-test"
 vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
-awake = mode == "--wlan-awake"
+freezer = mode == "--wlan-freezer"
+awake = mode == "--wlan-awake" or freezer
 client = mode == "--wlan-client" or attach or awake
 host = mode == "--wlan-host" or transport or client
 release = mode == "--wlan-release-test" or pci_test
@@ -269,12 +270,24 @@ with tempfile.TemporaryDirectory() as tmp:
             if host:
                 for option in ("PCIE_DW_HOST", "SHIBA_WLAN_MSI", "SHIBA_WLAN_DMA_PREFLIGHT",
                                "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT",
-                               "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET"):
+                               "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET",
+                               "SHIBA_WLAN_FREEZER_TEST", "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP"):
                     line = f"CONFIG_{option}=y\n"
                     altered_config = config.replace(line, "") if line in config else config + "\n" + line
                     (altered / "config").write_text(altered_config)
                     pack(dest, "Unexpected v4 settings", kernel=altered)
                 shutil.copyfile(kernel / "config", altered / "config")
+                for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
+                             "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads"):
+                    wrong = [s for s in symbols if not s.endswith(" " + name)]
+                    if not freezer:
+                        wrong.append(f"{base} t {name}")
+                    (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                    pack(dest, "Unexpected WLAN freezer test", kernel=altered)
+                for name in ("pm_suspend", "suspend_devices_and_enter"):
+                    wrong = symbols + [f"{base} t {name}"]
+                    (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                    pack(dest, "Unexpected device suspend", kernel=altered)
                 for name, error in (("shiba_wlan_snapshot", "Unexpected WLAN PCIe snapshot"),
                                     ("shiba_wlan_phy_fops", "Unexpected WLAN PCIe snapshot"),
                                     ("dhdpcie_driver", "Unexpected DHD driver"),

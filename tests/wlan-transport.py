@@ -17,12 +17,14 @@ MODELS = Path(__file__).resolve().with_name("wlan-reference")
 DRIVERS = Path("drivers/soc/samsung")
 
 
-def prepare(kernel, work, cycles, restart):
+def prepare(kernel, work, cycles, restart, preflight):
     # Keep the actual driver headers unchanged. Only their external includes
     # are empty since the models supply the relevant Linux and DWC interfaces.
     driver = work / DRIVERS
     driver.mkdir(parents=True)
-    for kind in ("msi", "dma", "msi-preflight"):
+    # The installed client patch stack excludes the separate MSI
+    # preflight. Still require its header whenever Kconfig offers it.
+    for kind in ["msi", "dma"] + (["msi-preflight"] if preflight else []):
         name = f"shiba-wlan-{kind}.h"
         shutil.copyfile(kernel / DRIVERS / name, driver / name)
     for name in ("bitmap", "dma-map-ops", "dma-mapping", "interrupt", "io",
@@ -52,6 +54,13 @@ def prepare(kernel, work, cycles, restart):
         idle = re.search(r"^#if[^\n]+\nstatic ssize_t ram_idle_show\(.*?\n\}", host, re.S | re.M)
         assert link and idle
         attrs = link[0] + "\n" + idle[0] + "\n#endif\n"
+        if "static ssize_t freezer_test_store(" in host:
+            begin = host.rindex("#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST", 0,
+                                host.index("static int shiba_freeze_tasks("))
+            finish_attr = host.index("static DEVICE_ATTR_WO(freezer_test);", begin)
+            attrs += host[begin:finish_attr] + "#endif\n"
+            assert re.search(r"#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST\s+"
+                             r"&dev_attr_freezer_test\.attr,\s+#endif", host[finish_attr:])
     if restart:
         idle = (kernel / DRIVERS / "shiba-ram-s2idle.c").read_text()
         count = re.search(r"^#define MAX_ATTEMPTS\s+\d+", idle, re.M)
@@ -79,6 +88,7 @@ def main():
     attach = "config SHIBA_RAM_WLAN_ATTACH" in configs
     radio = "config SHIBA_RAM_WLAN_RADIO" in configs
     awake = "config SHIBA_WLAN_AWAKE_TEST" in configs
+    preflight = "config SHIBA_WLAN_MSI_PREFLIGHT" in configs
     dma_variants = [[]]
     variants = [[], ["-DCONFIG_SHIBA_WLAN_CLIENT=1"]]
     if ram:
@@ -105,16 +115,21 @@ def main():
                     if "config SHIBA_RAM_WLAN_REPEAT" in configs:
                         variants.append(station + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"])
     if awake:
-        variants.append(["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_AWAKE_TEST=1"])
+        handheld = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_AWAKE_TEST=1"]
+        variants.append(handheld)
+        if "config SHIBA_WLAN_FREEZER_TEST" in configs:
+            variants.append(handheld + ["-DCONFIG_SHIBA_WLAN_FREEZER_TEST=1", "-DCONFIG_FREEZER=1"])
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        prepare(args.kernel, work, ram or awake, restart)
-        for kind, extra in (
+        prepare(args.kernel, work, ram or awake, restart, preflight)
+        models = [
             *(("msi", defines) for defines in variants),
             *(("dma", defines) for defines in dma_variants),
+        ]
+        if preflight:
             # The kernel compares signed IRQ results with unsigned mappings.
-            ("msi-preflight", ["-Wno-sign-compare"]),
-        ):
+            models.append(("msi-preflight", ["-Wno-sign-compare"]))
+        for kind, extra in models:
             binary = work / kind
             source = MODELS / f"{kind}-model.c"
             subprocess.run([*cc, *flags, *extra, "-I", work, "-I", work / DRIVERS,

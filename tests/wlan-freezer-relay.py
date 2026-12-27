@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the USB freezer relay against a synthetic kernel and station service."""
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+
+fixture = runpy.run_path(str(Path(__file__).with_name("wlan-activation.py")))
+wifi = fixture["wifi"]
+client = fixture["client"]
+notes = fixture["notes"]
+profile = wifi["station"]("test-only", "synthetic-profile", False)
+online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
+offline = online.replace(b'"ipv4":true', b'"ipv4":false')
+interpreter = "/nix/store/" + "c" * 32 + "-python3-minimal-3.14.8/bin/python3"
+
+# Leave dd, digest checks and cleanup intact. The simulated system manager
+# records exactly what would arrive in the service directory and stdin.
+MODEL = r"""
+stat() { test "$1" = -fc && echo tmpfs; }
+dmesg() { cat "$root/log"; }
+systemd-run() {
+    test "${!#}" = "$round"
+    cp "$dir"/{worker,stop,start} "$root"
+    cat >"$root/input"
+    echo "task freezer cycle=$round thawed host idle" >>"$root/log"
+    echo 'shiba wlan: activation complete' >>"$root/log"
+    cp "$root/final" "$root/status"
+}
+"""
+
+
+class FreezerRelay(unittest.TestCase):
+    def setUp(self):
+        self.base = base = fixture["Activation"]()
+        self.addCleanup(base.doCleanups)
+        base.setUp()
+        self.root = base.root
+        self.args = base.args
+        self.args.round = 1
+        self.config = self.root / "config"
+        self.enabled = (self.config.read_bytes() + b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n"
+                        b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y\nCONFIG_FREEZER=y\n")
+        self.config.write_bytes(self.enabled)
+        self.programs = {
+            client: f"#!{interpreter} -IB\n".encode(),
+            client.with_name("shiba-wifi-boot"): b"helper",
+            client.parents[1] / "libexec/shiba-wifi.py": b"wifi",
+            client.parents[1] / "libexec/shiba-wlan-layout.py": b"layout",
+        }
+        for program, content in self.programs.items():
+            base.write(program.relative_to("/"), content)
+        self.boot_id = "5" * 36
+        base.write("proc/sys/kernel/random/boot_id", self.boot_id.encode())
+        base.write("sys/kernel/notes", notes)
+        base.write("sys/kernel/shiba_wifi_awake")
+        base.write("sys/bus/platform/devices/13120000.pcie/freezer_test")
+        base.write("sys/power/state")
+        base.write("sys/power/pm_freeze_timeout", b"20000\n")
+        base.write("sys/class/watchdog/watchdog0/timeleft", b"35\n")
+        base.write("run/shiba-station/online")
+        base.write("log", b"shiba wlan: activation complete\n")
+        base.write("status", online)
+        base.write("final", online)
+        self.get = Mock(return_value=profile)
+        self.installed = Mock(return_value=self.boot_id)
+        self.corrupt = False
+
+    def invoke(self, argv, payload):
+        self.assertEqual(argv[:-1], ["fake-ssh"])
+        command = argv[-1]
+        self.assertNotIn("synthetic-profile", command)
+        self.assertNotIn("xxxx", command)
+        self.assertNotIn("station.cred", command)
+        if payload:
+            self.get.assert_called_once_with()
+            self.assertIn("systemd-run --unit=shiba-freezer-cycle --pipe --wait", command)
+            self.assertIn("--setenv=PATH=/run/current-system/sw/bin", command)
+            self.assertIn(interpreter + ' -IB "$dir/worker"', command)
+            if self.corrupt:
+                payload[0] ^= 1
+        else:
+            self.get.assert_not_called()
+        command = command.replace(f"{client} status", 'cat "$root/status"')
+        command = re.sub(r"(?<!\w)/(sys|run|proc|nix)(?=/|\))",
+                         lambda match: str(self.root) + match[0], command)
+        result = subprocess.run(["bash", "-c", MODEL + command], input=payload, timeout=10,
+                                env={"root": str(self.root), "round": str(self.args.round),
+                                     "PATH": os.environ["PATH"]}, capture_output=True)
+        self.assertFalse(list((self.root / "run").glob("shiba-freezer.*")))
+        if result.returncode:
+            raise ValueError
+        return result.stdout
+
+    def cycle(self):
+        boot = {"installed": self.installed, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
+        read = Path.read_bytes
+        with patch.object(Path, "read_bytes", lambda p: self.programs[p] if p in self.programs else read(p)):
+            return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"}, self.root,
+                                         client, "freezer-cycle", self.get, self.invoke, args=self.args)
+
+    def test_framing(self):
+        self.assertTrue(self.cycle()["associated"])
+        self.assertEqual(self.installed.call_args.args[1]["config_sha256"],
+                         hashlib.sha256(self.enabled).hexdigest())
+        self.assertEqual((self.root / "worker").read_bytes(),
+                         (fixture["TOOLS"] / "shiba-station-cycle.py").read_bytes())
+        for name, number in (("stop", 1), ("start", 2)):
+            script = (self.root / name).read_text()
+            self.assertIn(f"number={number}\n", script)
+            self.assertIn('flock -n "$1"', script)
+            self.assertIn('flock -n "$2"', script)
+        self.assertEqual((self.root / "input").read_bytes(),
+                         wifi["activation_frames"](self.args) + profile)
+
+    def refused(self):
+        with self.assertRaises(ValueError):
+            self.cycle()
+        self.get.assert_not_called()
+        self.assertFalse((self.root / "input").exists())
+
+    def test_kernel_configuration(self):
+        for setting in self.enabled.splitlines():
+            self.config.write_bytes(self.enabled.replace(setting, b""))
+            self.refused()
+        for symbol in ("PM_SLEEP", "SUSPEND", "HIBERNATION", "SHIBA_WLAN_CLIENT_PREFLIGHT"):
+            self.config.write_bytes(self.enabled + f"CONFIG_{symbol}=y\n".encode())
+            self.refused()
+        self.installed.assert_not_called()
+
+    def test_notes(self):
+        for raw in (notes[:-1], b"Z" * 84):
+            self.base.write("sys/kernel/notes", raw)
+            self.refused()
+        self.base.write("sys/kernel/notes", notes)
+        self.base.write("Image", notes * 2)
+        self.refused()
+
+    def test_boot_and_package_guards(self):
+        self.installed.return_value = "6" * 36
+        self.refused()
+        self.installed.return_value = self.boot_id
+        for program, content in self.programs.items():
+            path = self.base.write(program.relative_to("/"), b"stale")
+            self.refused()
+            path.write_bytes(content)
+
+    def test_round_and_country(self):
+        for number in (0, True, 1.0, 2, 8):
+            self.args.round = number
+            self.refused()
+        self.args.round = 1
+        self.args.country = "CA"
+        self.refused()
+
+    def test_last_round(self):
+        self.args.round = 7
+        self.base.write("log", b"shiba wlan: activation complete\n" * 7 +
+                        b"".join(f"task freezer cycle={n} thawed host idle\n".encode()
+                                 for n in range(1, 7)))
+        self.assertTrue(self.cycle()["associated"])
+        self.assertIn("number=8\n", (self.root / "start").read_text())
+
+    def test_missing_power_state(self):
+        (self.root / "sys/power/state").unlink()
+        self.refused()
+
+    def test_preflight(self):
+        for path, value in (("sys/power/state", b"freeze\n"),
+                            ("sys/power/pm_freeze_timeout", b"2000\n"),
+                            ("sys/class/watchdog/watchdog0/timeleft", b"34\n"),
+                            ("status", offline), ("status", b'{"ok":true,"other":true}')):
+            old = (self.root / path).read_bytes()
+            self.base.write(path, value)
+            self.refused()
+            self.base.write(path, old)
+        self.base.write("run/shiba-station/awake-attempt")
+        self.refused()
+
+    def test_bad_worker_digest(self):
+        self.corrupt = True
+        with self.assertRaises(ValueError):
+            self.cycle()
+        self.get.assert_called_once_with()
+        self.assertFalse((self.root / "input").exists())
+
+    def test_rejoin_required(self):
+        self.base.write("final", offline)
+        with self.assertRaises(ValueError):
+            self.cycle()
+        self.assertTrue((self.root / "input").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

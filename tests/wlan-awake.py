@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the USB radio scripts against synthetic sysfs, firmware and services."""
+from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -100,14 +102,21 @@ class Awake(unittest.TestCase):
         self.ops = self.base.write("ops")
         self.payload = wifi["activation"](self.base.args, client)[1]
 
-    def run_script(self, action, number=1, *, fault="", fail=False):
-        command = awake["operation"](action, number, wifi["RADIO_GUARD"],
-                                     wifi["activation_stage"](regdb, client) if action == "start" else "")
+    def run_script(self, action, number=1, *, fault="", fail=False, locks=()):
+        guard = wifi["HELD_RADIO_GUARD" if locks else "RADIO_GUARD"]
+        stage = wifi["activation_stage"](regdb, client) if action == "start" else ""
+        command = awake["operation"](action, number, guard, stage, held=bool(locks))
         command = command.replace(str(client.with_name("iw")), "iw")
         command = re.sub(r"(?<!\w)/(sys|run|proc|nix)(?=/|\))",
                          lambda m: str(self.root) + m[0], command)
+        # Only the two inherited descriptor identity tests use real procfs.
+        for arg in ("$1", "$2"):
+            path = "/proc/self/fd/" + arg
+            command = command.replace(str(self.root) + path, path)
+        fds = tuple(lock.fileno() for lock in locks)
         payload = self.payload if action == "start" else b""
-        result = subprocess.run(["bash", "-c", MODEL + command], input=payload, timeout=15,
+        result = subprocess.run(["bash", "-c", MODEL + command, "shiba-freezer", *map(str, fds)],
+                                pass_fds=fds, input=payload, timeout=15,
                                 env={"root": str(self.root), "fault": fault, "PATH": os.environ["PATH"]},
                                 capture_output=True)
         self.assertEqual(result.stdout, b"")
@@ -165,6 +174,40 @@ class Awake(unittest.TestCase):
         self.assertEqual(self.ops.read_text().split(),
                          ["bind", "start", "US", "release", "stop"] +
                          ["restart", "US", "release", "stop"] * 7)
+
+    @contextmanager
+    def worker_locks(self):
+        state = self.root / "run/shiba-station"
+        with (state / "provision.lock").open("a") as provision, (state / "lock").open("a") as operation:
+            locks = provision, operation
+            for lock in locks:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield locks
+
+    def test_held_locks_survive_stop_and_restart(self):
+        self.run_script("start")
+        with self.worker_locks() as locks:
+            for action, number in (("stop", 1), ("start", 2)):
+                self.run_script(action, number, locks=locks)
+                for lock in locks:
+                    with open(lock.name, "a") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.run_script("stop", 2)
+        self.assertEqual(self.ops.read_text().split(),
+                         ["bind", "start", "US", "release", "stop", "restart", "US", "release", "stop"])
+
+    def test_held_locks_verify_both_files_and_exclusivity(self):
+        self.run_script("start")
+        with self.worker_locks() as locks:
+            for i, lock in enumerate(locks):
+                # Neither an unrelated file nor a separate open of a busy
+                # lock may stand in for the worker's open file description.
+                for path in (self.root / "unrelated", Path(lock.name)):
+                    with self.subTest(slot=i, file=path.name), path.open("a") as other:
+                        supplied = list(locks)
+                        supplied[i] = other
+                        self.run_script("stop", locks=supplied, fail=True)
+                        self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US"])
 
     def test_input(self):
         for args in (("other", 1), ("start", 0), ("stop", 9), ("start", True), ("start", 1.5)):

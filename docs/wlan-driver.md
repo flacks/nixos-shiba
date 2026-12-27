@@ -421,6 +421,103 @@ Both returns to storage restored automatic unlock and Wi-Fi startup.
 The provisioned files, slot records, misc state and 36 measured boot
 ranges were unchanged.
 
+### Task freezer with the encrypted root mounted
+
+This temporary kernel tests one part of the suspend sequence on the
+installed system. It stops Wi-Fi, removes the PCIe devices, freezes
+userspace and freezable kernel work, waits one second, then thaws tasks.
+The phone retrains PCIe and starts a fresh station. The CPUs, USB link
+and storage controller stay powered. The kernel calls no device suspend
+callbacks and exposes no system sleep state. Use the [RAM
+tests](ram-sleep.md) to exercise actual suspend-to-idle.
+
+Use the prerequisites and one-time USB boot procedure from the
+[awake radio test](#restart-the-radio-and-pcie-host-on-the-installed-root).
+Build `$profile.wlanFreezerKernel` instead of `$profile.wlanAwakeKernel`.
+Pass `--wlan-freezer` to both the image test and packer, and choose a
+new private output file. Keep the normal boot pairing and both slots
+unchanged. Use a quiet test system with no pending updates or shutdown.
+
+After verifying the USB boot, set `kernel` to the new build output.
+Use the workstation scripts from this checkout with the paired station
+tools on the phone. These commands assume the US test network, the
+saved workstation profile and USB management throughout.
+
+```bash
+set -eu
+pair=$HOME/.local/share/pixel8-shiba-usb/wlan-client-1
+client=(--kernel "$kernel" --tools "$(readlink -f "$pair/tools")")
+assets=(--country US --firmware "$pair/firmware" --regdb "$(readlink -f "$pair/regdb")")
+wifi=(python3 -IB tools/shiba-wifi.py run)
+"${wifi[@]}" awake-start --round 1 "${client[@]}" "${assets[@]}"
+"${wifi[@]}" online "${client[@]}"
+"${wifi[@]}" freezer-cycle --round 1 "${client[@]}" "${assets[@]}"
+"${wifi[@]}" status "${client[@]}"
+# Check Wi-Fi traffic and storage before stopping round 2.
+"${wifi[@]}" stop "${client[@]}"
+"${wifi[@]}" awake-stop --round 2 "${client[@]}"
+```
+
+Each successful `freezer-cycle` advances the radio round by one. To
+repeat, run it again with the new round before the final stop. Round 7
+is the last one that can restart. End round 8 with an ordinary stop and
+`awake-stop`. If a transition fails, collect diagnostics privately and
+reboot normally. Do not force a retrain or clear the attempt marker.
+
+The workstation checks the running image, station tools and active
+round before sending the private inputs over pinned USB SSH. A transient
+systemd service validates the firmware frames and station profile before
+stopping Wi-Fi. It holds both station locks across the transition. B's
+stored credential stays bound to the ordinary kernel.
+
+Before freezing, the service checks the idle count, syncs the filesystems
+and requires at least 35 seconds left on the watchdog. The service sets
+a two-second timeout per freezer wait and restores the original 20-second
+setting on return, including on failure. The kernel serializes the test
+with reboot. It requires a clean PCIe shutdown and one completed thaw
+before each retrain. The worker checks for a new interface index, a new
+station service invocation, Wi-Fi routing and the SSH firewall rules.
+
+#### Task freezer results
+
+Two USB boots each completed seven freezes, eight radio starts and
+eight clean shutdowns. The first used a local ARM64 cross-build with
+the Nix patches and initrd. The second used the native Nix output.
+Their kernel configurations and symbol names matched. Their image
+bytes differed, so we tested both. On each boot, requesting round 2
+while round 1 was active left the connection up and the radio counters
+unchanged. A synthetic test exposed a separate race if a duplicate
+arrived after the workstation checked the round. The last two native
+cycles included a second round check on the phone under both locks.
+The regression test verifies that a stale request leaves the station up.
+
+| USB test | Frozen (ms) | Radio restart (s) | Full command (s) | Sent (Mbit/s) | Received (Mbit/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cross-compiled | 1004–1033 | 4.37–4.43 | 21.51–22.63 | 420–441 | 412–451 |
+| Native AArch64 Nix build | 1004–1032 | 4.38–4.49 | 21.56–22.28 | 412–439 | 404–437 |
+
+The frozen interval runs from completion of the kernel freezer to the
+start of thaw. Radio restart runs from client release to the next
+activation, including the freeze. The full command includes the USB
+preflight, private input transfer, teardown, freeze, link training,
+firmware startup, association and IPv4 configuration. These timings
+measure the test protocol on an awake phone.
+
+On each boot UART and the kernel log agreed on the order of all 75
+events. Every start produced a new interface index, working DNS and
+HTTPS over Wi-Fi, and a bidirectional TCP test. The handset sent
+3.44 GB and received 3.43 GB in total. Interface error and drop
+counters were zero at the end of all 16 traffic checks.
+
+After each thaw we checked a known boot block and a temporary 128 KiB
+file on the encrypted root with direct reads. Both reads matched on
+every check. We removed the test file before rebooting. Both normal
+storage boots restored automatic unlock and the provisioned station.
+Both slot success flags, all 36 boot ranges, misc and the saved station
+files matched the original checks. This establishes recovery after
+task freezing only. We did not measure UFS command activity inside the
+freeze or put the installed system into suspend.
+
 ### Boot path and local performance
 
 We compared the same verified B image booted from internal storage
@@ -493,8 +590,9 @@ from throughput qualification on the installed system.
 
 ### Limits of the installed kernel
 
-These checks covered userspace on an awake phone. The installed image
-disables system suspend. In a copy of its patched source, setting
+The installed image disables system suspend. The temporary freezer
+kernel keeps the phone awake throughout the test. In a copy of the
+installed kernel source, setting
 `CONFIG_SUSPEND=y` and running ARM64 `olddefconfig` removed 40 enabled
 `CONFIG_SHIBA_*` options, including the WLAN host, UFS handoff, USB
 reconnect and watchdog handoff. The [PCI host test](wlan-host.md#suspend-guard)

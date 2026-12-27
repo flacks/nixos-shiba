@@ -18,8 +18,16 @@ test -e "$state" || mkdir -m 700 "$state"
 test ! -L "$state"
 test -d "$state"
 test "$(stat -c %u:%a "$state")" = 0:700
+"""
+
+PROVISION_LOCK = r"""
 exec 8>>"$state/provision.lock"
 flock -n 8
+"""
+
+HELD_PROVISION = r"""
+test "/proc/self/fd/$1" -ef "$state/provision.lock"
+flock -n "$1"
 """
 
 CHECKS = r"""
@@ -172,13 +180,13 @@ rmdir "$attempt"
 """
 
 
-def operation(action, number, guard, stage):
+def operation(action, number, guard, stage, *, held=False):
     """Use the ordinary USB activation frames only when starting a radio."""
     if action not in ("start", "stop") or type(number) is not int or not 1 <= number <= 8:
         raise ValueError
     if (action == "start") != bool(stage):
         raise ValueError
-    script = PREPARE + guard + f"number={number}\n" + CHECKS
+    script = PREPARE + (HELD_PROVISION if held else PROVISION_LOCK) + guard + f"number={number}\n" + CHECKS
     if action == "stop":
         return script + STOP
     return script + START.replace("@FIRMWARE@\n", stage)

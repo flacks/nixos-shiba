@@ -93,11 +93,11 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline", "stop")
+ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline", "freezer-cycle", "stop")
 AWAKE = ("awake-start", "awake-stop")
 RADIO = ("activate", "deactivate") + AWAKE
 PERSIST = ("provision", "unprovision")
-WITH_ASSETS = ("activate", "provision", "awake-start")
+WITH_ASSETS = ("activate", "provision", "awake-start", "freezer-cycle")
 START = ("launch", "online")
 
 
@@ -115,7 +115,7 @@ def checked_report(raw, action="status"):
             raise ValueError
     elif set(report) not in (flags, flags | counters):
         raise ValueError
-    elif action in START + ("reconnect", "cycle") and not all(report[k] for k in flags):
+    elif action in START + ("reconnect", "cycle", "freezer-cycle") and not all(report[k] for k in flags):
         raise ValueError
     elif action == "stop" and any(report[k] for k in flags):
         raise ValueError
@@ -163,15 +163,26 @@ def firmware_files(folder):
     return files
 
 
-RADIO_GUARD = r"""
+RADIO_PREPARE = r"""
 umask 077
 ulimit -c 0
 test "$(id -u)" = 0
 test "$(stat -fc %T /run)" = tmpfs
 test ! -e /proc/swaps || test "$(wc -l </proc/swaps)" = 1
 tr ' ' '\n' </proc/cmdline | grep -Fxq pcie_aspm=off
+"""
+
+RADIO_LOCK = r"""
 exec 9>>/run/shiba-station/lock
 flock -n 9
+"""
+
+HELD_LOCK = r"""
+test "/proc/self/fd/$2" -ef /run/shiba-station/lock
+flock -n "$2"
+"""
+
+RADIO_CHECKS = r"""
 test ! -e /run/shiba-station/ifindex
 port=/sys/bus/platform/devices/13120000.pcie
 driver=/sys/bus/platform/drivers/shiba-wlan-host
@@ -184,6 +195,9 @@ test -d "$original"
 contents=$(ls -A "$original")
 test -z "$contents"
 """
+
+RADIO_GUARD = RADIO_PREPARE + RADIO_LOCK + RADIO_CHECKS
+HELD_RADIO_GUARD = RADIO_PREPARE + HELD_LOCK + RADIO_CHECKS
 
 # A single remote shell owns the link and the temporary firmware path. Each
 # file is framed by its 64-byte hex digest, never placed on a command line.
@@ -344,6 +358,74 @@ def baseline(client, guard, endpoint, invoke):
     return report
 
 
+def freezer_cycle(client, guard, endpoint, invoke, args, data):
+    # Both reactivation and reassociation must work without a second
+    # workstation command. Pass only the current trial's inputs, over
+    # stdin. Never open B's kernel-bound profile in this USB kernel.
+    number = args.round
+    if type(number) is not int or not 1 <= number < 8 or args.country != "US":
+        raise ValueError
+    base = client.parents[1]
+    interpreter = station_python(client)
+    for program in (base / "bin/shiba-wifi-boot", base / "libexec/shiba-wifi.py",
+                    base / "libexec/shiba-wlan-layout.py"):
+        guard += (f'test "$(sha256sum {program} | cut -d" " -f1)" = '
+                  f'{hashlib.sha256(program.read_bytes()).hexdigest()}\n')
+    guard += f"""
+test ! -e /sys/kernel/shiba_wifi_activate
+test -w /sys/kernel/shiba_wifi_awake
+test -w /sys/bus/platform/devices/13120000.pcie/freezer_test
+state=$(cat /sys/power/state)
+test -z "$state"
+test "$(cat /sys/power/pm_freeze_timeout)" = 20000
+test "$(cat /sys/class/watchdog/watchdog0/timeleft)" -ge 35
+test "$(stat -fc %T /run)" = tmpfs
+test ! -e /run/shiba-station/awake-attempt
+test -f /run/shiba-station/online
+test "$(dmesg | grep -Fc 'shiba wlan: activation complete')" = {number}
+test "$(dmesg | grep -Fc 'task freezer cycle=')" = {number - 1}
+"""
+    checked_report(invoke(endpoint + [guard + f"exec {client} status"], b""), "freezer-cycle")
+    folder = Path(__file__).resolve().parent
+    awake = runpy.run_path(str(folder / "shiba-wlan-awake.py"))
+    stage = activation_stage(args.regdb, client)
+    files = {
+        "worker": (folder / "shiba-station-cycle.py").read_bytes(),
+        "stop": awake["operation"]("stop", number, HELD_RADIO_GUARD, "", held=True).encode(),
+        "start": awake["operation"]("start", number + 1, HELD_RADIO_GUARD, stage, held=True).encode(),
+    }
+    # Only the public worker and its two public scripts go to tmpfs.
+    # The service reads firmware and profile before stopping the station.
+    script = guard + r"""
+umask 077
+ulimit -c 0
+set -o pipefail
+dir=$(mktemp -d /run/shiba-freezer.XXXXXXXX)
+trap 'rm -f -- "$dir/worker" "$dir/start" "$dir/stop"; rmdir "$dir"' EXIT
+trap 'exit 1' HUP INT TERM
+"""
+    payload = bytearray()
+    for name, content in files.items():
+        payload.extend(content)
+        script += f"""
+dd iflag=fullblock bs={len(content)} count=1 status=none > "$dir/{name}"
+test "$(sha256sum "$dir/{name}" | cut -d' ' -f1)" = {hashlib.sha256(content).hexdigest()}
+"""
+    payload.extend(activation_frames(args))
+    payload.extend(data())
+    script += rf"""
+systemd-run --unit=shiba-freezer-cycle --pipe --wait --quiet --collect --service-type=exec \
+    --setenv=PATH=/run/current-system/sw/bin \
+    --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec=270s \
+    {interpreter} -IB "$dir/worker" {base} {number} >/dev/null 2>&1
+test "$(cat /sys/power/pm_freeze_timeout)" = 20000
+test "$(dmesg | grep -Fc 'task freezer cycle={number} thawed host idle')" = 1
+test "$(dmesg | grep -Fc 'shiba wlan: activation complete')" = {number + 1}
+{client} status
+"""
+    return checked_report(invoke(endpoint + [script], payload), "freezer-cycle")
+
+
 def station_cycle(client, guard, endpoint, invoke):
     """Send only the public worker. Use the paired installation on the phone."""
     base = client.parents[1]
@@ -388,7 +470,12 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             b"CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=y" in config.splitlines()):
         raise ValueError
     awake = b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y" in config.splitlines()
-    if action in AWAKE:
+    if action == "freezer-cycle":
+        required = {b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y", b"CONFIG_FREEZER=y"}
+        denied = {b"CONFIG_SUSPEND=y", b"CONFIG_HIBERNATION=y", b"CONFIG_PM_SLEEP=y"}
+        if not awake or not required.issubset(config.splitlines()) or denied.intersection(config.splitlines()):
+            raise ValueError
+    elif action in AWAKE:
         if not awake or b"CONFIG_SUSPEND=y" in config.splitlines():
             raise ValueError
     elif awake and (action in PERSIST + RADIO or action == "cycle"):
@@ -412,6 +499,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     notes = invoke(endpoint + [guard + "cat /sys/kernel/notes"], b"")
     if len(notes) != 84 or (kernel / "Image").read_bytes().count(notes) != 1:
         raise ValueError
+    if action == "freezer-cycle":
+        return freezer_cycle(client, guard, endpoint, invoke, args, data)
     if action == "baseline":
         return baseline(client, guard, endpoint, invoke)
     if action == "cycle":
@@ -463,7 +552,7 @@ def relay(args):
         sys.path.pop(0)
 
     def data():
-        if args.operation in START + ("provision",):
+        if args.operation in START + ("provision", "freezer-cycle"):
             path = profile(Path.home())
             private(path, 0o600)
             return credential("decrypt", path.read_bytes())
@@ -472,7 +561,7 @@ def relay(args):
         return b""
 
     def invoke(argv, payload):
-        timeout = 270 if args.operation == "cycle" else 120
+        timeout = 300 if args.operation in ("cycle", "freezer-cycle") else 120
         result = subprocess.run(argv, input=payload, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=timeout)
         if result.returncode:
@@ -518,7 +607,7 @@ def main():
                     "Activation and persistent provisioning require --country US.")
     remote.add_argument("operation", choices=ACTIONS + RADIO + PERSIST)
     remote.add_argument("--round", type=int, choices=range(1, 9),
-                        help="hardware cycle number for awake-start or awake-stop")
+                        help="current hardware round for awake-start, awake-stop or freezer-cycle")
     remote.add_argument("--kernel", type=Path, help="tested kernel output")
     remote.add_argument("--tools", type=Path, help="shiba-station Nix output")
     remote.add_argument("--country", choices=["US"], help="activate only in the US")
@@ -527,9 +616,11 @@ def main():
     args = parser.parse_args()
     if args.action == "run":
         if (args.operation in WITH_ASSETS) != bool(args.country):
-            parser.error("Use --country US with activate, awake-start or provision only.")
-        if (args.operation in AWAKE) != (args.round is not None):
-            parser.error("Use --round 1 through 8 for awake-start and awake-stop only.")
+            parser.error("Use --country US with activate, awake-start, freezer-cycle or provision only.")
+        if (args.operation in AWAKE + ("freezer-cycle",)) != (args.round is not None):
+            parser.error("Use --round for awake-start, awake-stop or freezer-cycle.")
+        if args.operation == "freezer-cycle" and args.round == 8:
+            parser.error("No restart remains after round 8.")
         try:
             paired_paths(args, Path.home() / ".local/share/pixel8-shiba-usb/wlan-client-1")
             result = relay(args)

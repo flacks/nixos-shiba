@@ -1,0 +1,140 @@
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 008c73a64490d2f32cd5ba43b57e4fd1fc44f7bb..016b9f62815bc6ec9de5e516231cf276c5782a74 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -390,6 +390,17 @@ config SHIBA_WLAN_AWAKE_TEST
+ 	  stop or training attempt ends the test. Keep suspend disabled.
+ 	  Use only with the matching restartable DHD client.
+ 
++config SHIBA_WLAN_FREEZER_TEST
++	bool "Exercise the task freezer between Shiba WLAN lifetimes"
++	depends on SHIBA_WLAN_AWAKE_TEST && SHIBA_DEVELOPMENT_UNLOCK
++	depends on PM && !PM_SLEEP && !HOTPLUG_CPU && !CGROUP_FREEZER
++	select FREEZER
++	help
++	  Exercise the two task-freezing stages used by suspend on a USB
++	  trial with the installed root. Require a verified radio shutdown
++	  before freezing and a clean thaw before link retraining. This
++	  does not enable device suspend, CPU hotplug or system sleep.
++
+ config SHIBA_BOOTLOADER_REBOOT
+ 	bool "Shiba bootloader reboot on the inherited device tree"
+ 	depends on SHIBA_USB_HANDOFF && SYSCON_REBOOT_MODE=y
+diff --git a/drivers/soc/samsung/shiba-wlan-host.h b/drivers/soc/samsung/shiba-wlan-host.h
+index 3d7ac05662f64f279fde53715abc97845a648b1b..24e2d29a00268550e8d4a8bc3b47f35df7ea5964 100644
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -2,6 +2,11 @@
+ #ifndef SHIBA_WLAN_HOST_H
+ #define SHIBA_WLAN_HOST_H
+ 
++#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#include <linux/capability.h>
++#include <linux/freezer.h>
++#include <linux/suspend.h>
++#endif
+ #include <linux/reboot.h>
+ #ifdef CONFIG_SHIBA_WLAN_CLIENT
+ #include <linux/shiba-wlan-client.h>
+@@ -59,6 +64,9 @@ struct shiba_host {
+ #if defined(CONFIG_SHIBA_RAM_WLAN_TEST) || defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
+ 	unsigned int ram_stops;
+ #endif
++#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++	unsigned int thawed;
++#endif
+ #ifdef CONFIG_SHIBA_RAM_WLAN_TEST
+ 	unsigned int ram_prepares;
+ #endif
+@@ -764,6 +772,10 @@ static int shiba_host_restart(struct device *dev, struct shiba_host *h)
+ #endif
+ 	if (h->ram_stops != 1U + h->ram_restarted)
+ 		return -EBUSY;
++#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++	if (h->thawed != h->ram_stops)
++		return -EBUSY;
++#endif
+ #ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
+ 	if (h->ram_prepares != 5 || !shiba_ram_wakes_ready())
+ 		return -EBUSY;
+@@ -886,7 +898,80 @@ static ssize_t ram_idle_show(struct device *dev, struct device_attribute *attr,
+ static DEVICE_ATTR_RO(ram_idle);
+ #endif
+ 
++#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++/*
++ * Use the task freezer without enabling PM_SLEEP. No device callbacks,
++ * CPU hotplug, wake source configuration or platform sleep entry here.
++ * The timeout applies separately to userspace, OOM and kernel work.
++ */
++static int shiba_freeze_tasks(void)
++{
++	int ret;
++
++	if (system_state != SYSTEM_RUNNING || pm_freezing || pm_nosig_freezing ||
++	    READ_ONCE(freeze_timeout_msecs) != 2000)
++		return -EBUSY;
++
++	ret = freeze_processes();
++	if (ret)
++		return ret; /* Already thawed by freeze_processes(). */
++
++	ret = freeze_kernel_threads();
++	if (!ret)
++		msleep(1000);
++	/* On error freeze_kernel_threads() only thaws kernel work. */
++	thaw_processes();
++	return ret;
++}
++
++static ssize_t freezer_test_store(struct device *dev, struct device_attribute *attr,
++				  const char *buf, size_t len)
++{
++	struct shiba_host *h = dev_get_drvdata(dev);
++	int ret = -EBUSY;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (len != 7 || memcmp(buf, "freeze\n", 7))
++		return -EINVAL;
++	if (!mutex_trylock(&system_transition_mutex))
++		return -EBUSY;
++
++	/*
++	 * Do not hold the driver lock across the freezer. The transition
++	 * mutex excludes reboot and another test. Until thawed advances,
++	 * the consumed cold start and the restart gate keep the host off.
++	 */
++	mutex_lock(&h->lock);
++	if (h->ram_stops >= SHIBA_RAM_LINK_CYCLES ||
++	    h->thawed != h->ram_restarted || h->ram_stops != h->thawed + 1 ||
++	    !shiba_ram_host_idle(dev, h))
++		goto out;
++	mutex_unlock(&h->lock);
++
++	ret = shiba_freeze_tasks();
++
++	mutex_lock(&h->lock);
++	if (!ret && !shiba_ram_host_idle(dev, h))
++		ret = -EIO;
++	if (ret) {
++		h->ram_failed = true;
++	} else {
++		h->thawed++;
++		dev_info(dev, "task freezer cycle=%u thawed host idle\n", h->thawed);
++	}
++out:
++	mutex_unlock(&h->lock);
++	mutex_unlock(&system_transition_mutex);
++	return ret ? ret : (ssize_t)len;
++}
++static DEVICE_ATTR_WO(freezer_test);
++#endif
++
+ static struct attribute *shiba_host_attrs[] = {
++#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++	&dev_attr_freezer_test.attr,
++#endif
+ #if defined(CONFIG_SHIBA_RAM_WLAN_TEST) || defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
+ 	&dev_attr_ram_idle.attr,
+ #endif

@@ -574,6 +574,9 @@ struct shiba_host {
 	struct pci_bus *root, *child;
 	bool online, reserved, closing, bridge, atu, selector;
 	unsigned int staged, bars, layout, ram_stops;
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+	unsigned int thawed;
+#endif
 #ifdef CONFIG_SHIBA_RAM_WLAN_TEST
 	unsigned int ram_prepares;
 #endif
@@ -696,6 +699,12 @@ static bool release_on_remove;
 static unsigned int radio_notices;
 #endif
 
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+static int system_transition_mutex;
+static unsigned int freezer_notices;
+static bool pm_freezing, pm_nosig_freezing;
+#endif
+
 static int shiba_host_remove_bus(struct shiba_host *h)
 {
 	assert(h->root == &root && live && locks && domain && attached);
@@ -719,6 +728,19 @@ static int shiba_host_remove_bus(struct shiba_host *h)
 
 static void lifecycle_notice(struct device *d, const char *msg, ...)
 {
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+	if (!strcmp(msg, "task freezer cycle=%u thawed host idle\n")) {
+		struct shiba_host *h = d->drvdata;
+		va_list ap;
+
+		assert(system_transition_mutex && h->lock && !pm_freezing && !pm_nosig_freezing);
+		va_start(ap, msg);
+		assert(va_arg(ap, unsigned int) == h->ram_stops);
+		va_end(ap);
+		assert(h->thawed == ++freezer_notices);
+		return;
+	}
+#endif
 #ifdef TEST_RADIO
 	if (strstr(msg, "radio cycle=")) {
 		struct shiba_host *h = d->drvdata;
@@ -782,6 +804,69 @@ static int shiba_wlan_check(struct platform_device *p, u32 *word)
 	samples++;
 	*word = pmu;
 	return pmu_error;
+}
+#endif
+
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+static enum { SYSTEM_RUNNING, SYSTEM_RESTART } system_state = SYSTEM_RUNNING;
+static enum {
+	NO_FAILURE, REBOOTING, USERS_BUSY, THREADS_BUSY, BAD_TIMEOUT,
+	USERS_FAIL, THREADS_FAIL, IDLE_LOST,
+} freeze_failure;
+static bool admin = true;
+static unsigned int freeze_timeout_msecs = 2000;
+static unsigned int users, threads, sleeps, thaws;
+#define CAP_SYS_ADMIN 21
+#define capable(cap) ((cap) == CAP_SYS_ADMIN && admin)
+#define mutex_lock(m) ((void)lock(m))
+#define mutex_trylock(m) (!*(m) && lock(m))
+
+static void mutex_unlock(int *mutex)
+{
+	unlock(&mutex);
+}
+
+static void check_freezing(void);
+
+static int freeze_processes(void)
+{
+	check_freezing();
+	assert(!pm_freezing && !pm_nosig_freezing);
+	users++;
+	/* A failed user freeze unwinds itself. */
+	if (freeze_failure == USERS_FAIL)
+		return -EBUSY;
+	pm_freezing = true;
+	return 0;
+}
+
+static int freeze_kernel_threads(void)
+{
+	check_freezing();
+	assert(pm_freezing && !pm_nosig_freezing);
+	threads++;
+	/* The caller must still thaw userspace after this failure. */
+	if (freeze_failure == THREADS_FAIL)
+		return -EBUSY;
+	pm_nosig_freezing = true;
+	return 0;
+}
+
+static void msleep(unsigned int ms)
+{
+	check_freezing();
+	assert(ms == 1000 && pm_freezing && pm_nosig_freezing);
+	sleeps++;
+}
+
+static void thaw_processes(void)
+{
+	check_freezing();
+	assert(pm_freezing && pm_nosig_freezing == (freeze_failure != THREADS_FAIL));
+	pm_freezing = pm_nosig_freezing = false;
+	thaws++;
+	if (freeze_failure == IDLE_LOST)
+		pmu_error = -EIO;
 }
 #endif
 
@@ -851,6 +936,82 @@ static void lifecycle_case(int step, int lose, bool busy)
 }
 
 #ifdef TEST_CYCLES
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#define FREEZE(cmd) freezer_test_store(&pdev.dev, NULL, cmd, sizeof(cmd) - 1)
+
+static void check_freezing(void)
+{
+	struct shiba_host *h = pdev.dev.drvdata;
+	int before = writes;
+
+	assert(system_transition_mutex && !h->lock && h->thawed == h->ram_restarted);
+	assert(!live && !domain && !held && !attached && !locks);
+	/* A second test and retraining must both stay blocked until thaw. */
+	assert(FREEZE("freeze\n") == -EBUSY);
+	assert(link_store(&pdev.dev, NULL, "restart", 7) == -EBUSY);
+	assert(system_transition_mutex && !h->lock && writes == before);
+}
+
+static void freezer_case(struct shiba_host *h)
+{
+	struct shiba_host ready = *h;
+	unsigned int completed = h->ram_restarted;
+	int before = writes;
+
+	users = threads = sleeps = thaws = 0;
+	assert(link_store(&pdev.dev, NULL, "restart", 7) == -EBUSY);
+	assert(h->thawed == completed && !h->lock && writes == before);
+	assert(FREEZE("freeze") == -EINVAL);
+	assert(FREEZE("freeze\0") == -EINVAL);
+	assert(FREEZE("freeze\n\n") == -EINVAL);
+	admin = false;
+	assert(FREEZE("freeze\n") == -EPERM);
+	admin = true;
+	other = 1;
+	assert(FREEZE("freeze\n") == -EBUSY);
+	other = 0;
+	pmu_error = -EAGAIN;
+	assert(FREEZE("freeze\n") == -EBUSY);
+	pmu_error = 0;
+	pmu ^= BIT(10);
+	assert(FREEZE("freeze\n") == -EBUSY);
+	pmu ^= BIT(10);
+	assert(!users && !system_transition_mutex && !h->ram_failed);
+
+	/* Each injected failure starts from the same clean hardware stop.
+	 * Once an actual attempt fails, further freezes and restarts fail closed.
+	 */
+	for (int i = REBOOTING; i <= IDLE_LOST; i++) {
+		freeze_failure = i;
+		system_state = i == REBOOTING ? SYSTEM_RESTART : SYSTEM_RUNNING;
+		pm_freezing = i == USERS_BUSY;
+		pm_nosig_freezing = i == THREADS_BUSY;
+		freeze_timeout_msecs = i == BAD_TIMEOUT ? 20000 : 2000;
+		assert(FREEZE("freeze\n") == (i == IDLE_LOST ? -EIO : -EBUSY));
+		assert(!system_transition_mutex && !h->lock && h->ram_failed);
+		assert(h->thawed == completed && freezer_notices == completed);
+		assert(pm_freezing == (i == USERS_BUSY) && pm_nosig_freezing == (i == THREADS_BUSY));
+		system_state = SYSTEM_RUNNING;
+		pm_freezing = pm_nosig_freezing = false;
+		freeze_timeout_msecs = 2000;
+		freeze_failure = NO_FAILURE;
+		pmu_error = 0;
+		assert(FREEZE("freeze\n") == -EBUSY);
+		assert(link_store(&pdev.dev, NULL, "restart", 7) == -EBUSY);
+		assert(users == (i >= USERS_FAIL) && threads == (i >= THREADS_FAIL));
+		assert(sleeps == (i == IDLE_LOST) && thaws == threads);
+		users = threads = sleeps = thaws = 0;
+		*h = ready;
+	}
+	assert(FREEZE("freeze\n") == 7);
+	assert(FREEZE("freeze\n") == -EBUSY);
+	assert(!system_transition_mutex && !h->lock && !h->ram_failed);
+	assert(!pm_freezing && !pm_nosig_freezing && writes == before);
+	assert(users == 1 && threads == 1 && sleeps == 1 && thaws == 1);
+	assert(h->thawed == completed + 1 && freezer_notices == h->thawed);
+}
+#endif
+
 /* An incomplete stop blocks the next action. On a handheld boot this is
  * another start, with neither a simulated prepare pass nor a timer wake.
  */
@@ -860,6 +1021,12 @@ static void check_incomplete(struct shiba_host *h)
 	unsigned int used = h->ram_restarted;
 	int before = writes;
 
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+	unsigned int calls = users;
+
+	assert(FREEZE("freeze\n") == -EBUSY);
+	assert(!system_transition_mutex && users == calls && !h->lock);
+#endif
 	assert(link_store(&pdev.dev, NULL, "restart", 7) < 0);
 	assert(h->ram_restarted == used && writes == before && !h->lock);
 #else
@@ -1133,6 +1300,9 @@ static void cycle_cases(void)
 #endif
 	assert(LINK("start") == 5 && IDLE() == -EIO);
 	check_prepare(&h, -EBUSY);
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+	check_incomplete(&h);
+#endif
 #if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(TEST_CLIENT)
 	complete_pass(&h);
 #endif
@@ -1244,12 +1414,19 @@ static void cycle_cases(void)
 #ifdef TEST_REPEAT
 	for (unsigned int i = 1; i < 8; i++) {
 		assert(h.ram_stops == i && h.ram_restarted == i - 1);
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+		freezer_case(&h);
+#endif
 		restart_case(&h);
 	}
 	assert(h.ram_stops == 8 && radio_notices == 8 && h.ram_restarted == 7);
 	int before = writes;
 
 	assert(LINK("restart") == -EBUSY && writes == before && !h.ram_failed);
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+	check_incomplete(&h);
+	assert(h.thawed == 7 && freezer_notices == 7 && !h.ram_failed);
+#endif
 	assert(IDLE() == 2 && !strcmp(buf, "8\n") && !live && !domain && !attached);
 #else
 	restart_case(&h);
@@ -1291,7 +1468,9 @@ int main(void)
 	lifecycle_case(0, 0, true);
 #ifdef TEST_CYCLES
 	cycle_cases();
-#ifdef CONFIG_SHIBA_WLAN_AWAKE_TEST
+#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+	puts("Seven task freezer cycles passed, including balanced error unwinds and failed restart guards.");
+#elif defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
 	puts("Awake station passed eight stops without suspend, rejected stale state and a ninth start.");
 #elif defined(CONFIG_SHIBA_RAM_WLAN_REPEAT)
 	puts("RAM station passed eight stops and rejected a ninth start, stale claims and retries after failure.");
