@@ -29,8 +29,9 @@ def prepare(driver, work):
     if latch in host[:begin]:
         idle += "\n" + latch
     (work / "client-checks.h").write_text(
-        f"#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT\n{idle}\n#endif\n"
-        f"#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH\n{host[begin:start]}\n#endif\n"
+        "#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(RAM_CLIENT)\n"
+        f"{idle}\n#endif\n"
+        f"#ifdef RAM_CLIENT\n{host[begin:start]}\n#endif\n"
         f"{host[start:end]}\n"
     )
 
@@ -49,11 +50,13 @@ def main():
         prepare(driver, work)
         preflight = ["-DCONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=1"]
         variants = {"preflight": preflight, "runtime": []}
-        if "config SHIBA_RAM_WLAN_ATTACH" in (driver / "Kconfig").read_text().splitlines():
-            variants["attach"] = preflight + ["-DCONFIG_SHIBA_WLAN_CLIENT=1",
-                                              "-DCONFIG_SHIBA_RAM_WLAN_TEST=1",
-                                              "-DCONFIG_SHIBA_RAM_WLAN_RESTART=1",
-                                              "-DCONFIG_SHIBA_RAM_WLAN_ATTACH=1"]
+        configs = (driver / "Kconfig").read_text().splitlines()
+        ram = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_RAM_WLAN_TEST=1",
+               "-DCONFIG_SHIBA_RAM_WLAN_RESTART=1"]
+        if "config SHIBA_RAM_WLAN_ATTACH" in configs:
+            variants["attach"] = preflight + ram + ["-DCONFIG_SHIBA_RAM_WLAN_ATTACH=1"]
+        if "config SHIBA_RAM_WLAN_RADIO" in configs:
+            variants["radio"] = ram + ["-DCONFIG_SHIBA_RAM_WLAN_RADIO=1"]
         for name, profile in variants.items():
             binary = work / name
             subprocess.run([*cc, *flags, *profile, "-I", work, "-I", driver,

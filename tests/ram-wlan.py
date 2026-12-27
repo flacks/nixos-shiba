@@ -51,7 +51,7 @@ static ssize_t model_write(int fd, const void *buf, size_t len);
 #include "init.c"
 #undef main
 
-#if defined(SHIBA_WLAN_RESOURCES) || defined(SHIBA_WLAN_ATTACH)
+#if defined(SHIBA_WLAN_RESOURCES) || defined(SHIBA_WLAN_ATTACH) || defined(SHIBA_WLAN_RADIO)
 static void replace(const char *path, const char *value, size_t len)
 {
     FILE *file = fopen(relative(path), "w");
@@ -130,7 +130,43 @@ static ssize_t model_write(int fd, const void *buf, size_t len)
         return dma_write(value, len);
 #endif
     puts(value);
-#ifdef SHIBA_WLAN_ATTACH
+#ifdef SHIBA_WLAN_RADIO
+    if (!strcmp(target, "sys/kernel/shiba_wifi_activate")) {
+        const char *driver = relative(WLAN_EP "/driver");
+        if (!strcmp(value, "US")) {
+            if (IS("denied") || (starts == 2 && IS("second-denied")))
+                return -1;
+            if (IS("short-start"))
+                return len - 1;
+            assert(!mkdir("sys/bus/pci/drivers/pcieh", 0700));
+            assert(!symlink(IS("wrong-binding") ? "." : "../../drivers/pcieh", driver));
+            assert(!mkdir("sys/class/net/wlan0", 0700));
+            if (!IS("no-phy"))
+                assert(!mkdir("sys/class/net/wlan0/phy80211", 0700));
+            const char *flags = IS("bad-flags") ? "0x2\nX" :
+                IS("up") || (starts == 2 && IS("second-up")) ? "0x1003\n" : "0x1002\n";
+            if (!IS("no-flags"))
+                replace("/sys/class/net/wlan0/flags", flags, strlen(flags));
+        } else {
+            assert(!strcmp(value, "stop"));
+            if (IS("stop-error") || (starts == 2 && IS("second-stop")))
+                return -1;
+            unlink("sys/class/net/wlan0/flags");
+            rmdir("sys/class/net/wlan0/phy80211");
+            if (!IS("station"))
+                assert(!rmdir("sys/class/net/wlan0"));
+            if (!IS("kept-client"))
+                assert(!unlink(driver));
+            if (!IS("kept-driver"))
+                assert(!rmdir("sys/bus/pci/drivers/pcieh"));
+            if (IS("endpoint-master"))
+                replace(WLAN_EP "/config", "\0\0\0\0\6\0", 6);
+            if (IS("short-stop"))
+                return len - 1;
+        }
+        return len;
+    }
+#elif defined(SHIBA_WLAN_ATTACH)
     if (!strcmp(target, "sys/kernel/shiba_wifi_activate")) {
         assert(!strcmp(value, "preflight"));
         if (IS("denied") || (starts == 2 && IS("second-denied")))
@@ -257,7 +293,9 @@ with tempfile.TemporaryDirectory() as directory:
     twice = Path(directory) / "twice"
     resources = Path(directory) / "resources"
     attach = Path(directory) / "attach"
+    radio = Path(directory) / "radio"
     for binary, flags in ((once, []), (twice, ["-DSHIBA_WLAN_RESTART=1"]),
+                          (radio, ["-DSHIBA_WLAN_RESTART=1", "-DSHIBA_WLAN_RADIO=1"]),
                           (attach, ["-DSHIBA_WLAN_RESTART=1", "-DSHIBA_WLAN_ATTACH=1"]),
                           (resources, ["-DSHIBA_WLAN_RESOURCES=1"])):
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
@@ -276,7 +314,9 @@ with tempfile.TemporaryDirectory() as directory:
         passed = failed - 1 if failed else 1 if binary == once else 2
         markers = []
         for i in range(1, max(passed, probes) + 1):
-            if i <= probes:
+            if i <= probes and binary == radio:
+                markers.append(f"<5>shiba-ram-init: radio cycle={i} down=1 released=1")
+            elif i <= probes:
                 event = "attach cycle={i} released=1" if binary == attach else "resources cycle={i} unbound=1"
                 markers.append(f"<5>shiba-ram-init: {event.format(i=i)} master=0")
             if i <= passed:
@@ -335,4 +375,18 @@ with tempfile.TemporaryDirectory() as directory:
         check(case, len(second), 2, attach, second, probes=1)
     check("stop", len(first), 1, attach, first, probes=1)
 
-print("RAM WLAN checks passed single, repeated, DMA resource and DHD cycles with failure cleanup.")
+    first = writes[:3] + ["US", "stop", "stop"]
+    second = first + ["restart", "US", "stop", "stop"]
+    check("ok", len(second), binary=radio, expected=second, probes=2)
+    for case in ("no-lo", "no-phy-class", "already-up", "client"):
+        check(case, 4, 1, radio)
+    for case in ("denied", "short-start"):
+        check(case, len(first) - 1, 1, radio, first)
+    for case in ("up", "wrong-binding", "no-phy", "bad-flags", "no-flags", "stop-error",
+                 "short-stop", "kept-client", "kept-driver", "station", "endpoint-master"):
+        check(case, len(first), 1, radio, first)
+    for case in ("second-stop", "second-up", "second-denied"):
+        check(case, len(second) - (case == "second-denied"), 2, radio, second, probes=1)
+    check("stop", len(first), 1, radio, first, probes=1)
+
+print("RAM WLAN checks passed link, DMA, attachment and radio cycles with failure cleanup.")

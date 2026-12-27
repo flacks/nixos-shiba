@@ -50,5 +50,11 @@ writing. Keep the ZIP, the audit, the extracted files and any private
 manifests outside Git and the Nix store. Remove the private scratch
 directory if the host loses power during extraction.
 
-This step runs entirely on the host. Load the files only after the
-encrypted root is available. Keep boot recovery independent of Wi-Fi.
+This step runs entirely on the host. The installed system loads these
+files only after unlocking the encrypted root. Boot recovery is
+independent of Wi-Fi.
+
+The separate [RAM radio test](ram-sleep.md#radio-firmware) embeds
+the files in a temporary kernel to test shutdown without mounting
+storage. Keep that image and all intermediate files private. Do not
+install it or place the inputs, build tree or output in a flake.

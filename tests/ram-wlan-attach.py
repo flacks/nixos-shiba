@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Challenge the RAM preflight checker with edits to a private serial capture."""
+"""Challenge the RAM DHD checker with edits to a private serial capture."""
 
 import argparse
 from pathlib import Path
@@ -11,12 +11,17 @@ def check(capture):
     report = runpy.run_path(str(Path(__file__).with_name("ram-sleep.py")))["report"]
     result = report(capture)
     if result.get("wlan_client_releases") != 2 or result.get("wlan_client_attaches") != 2:
-        raise ValueError("Expected two verified DHD preflights")
+        raise ValueError("Expected two verified DHD attachments and releases")
     lines = capture.splitlines(keepends=True)
     # A complete capture also contains normal station activation on B.
     first, last = [i for i, line in enumerate(lines) if line.startswith(b"Linux version ")]
+    radio = b"-shiba-ram-sleep11 " in lines[first]
+    for key in ("wlan_firmware_cycles", "wlan_irq_cycles", "wlan_dma_drains"):
+        if result.get(key) != (2 if radio else None):
+            raise ValueError(f"Unexpected {key} count")
     indices = [i for i in range(first, last) if lines[i].startswith(
-        (b"shiba wlan: ", b"shiba-ram-init: attach cycle="))]
+        (b"shiba wlan: ", b"shiba-ram-init: attach cycle=", b"shiba-ram-init: radio cycle="))
+        or b"13120000.pcie: radio cycle=" in lines[i]]
     if len(indices) != 14:
         raise ValueError("Expected two sets of seven attachment records")
 
@@ -33,10 +38,16 @@ def check(capture):
         changes = [b"", line * 2, line + b"shiba wlan: starting firmware\n",
                    line + b"shiba wlan: activation complete\n",
                    line + b"shiba wlan: preflight IRQ or command readback failed\n"]
-        if b"attach cycle=" in line:
-            changes += [line.replace(b"released=1", b"released=0"),
-                        line.replace(b"master=0", b"master=1"),
-                        line.replace(b"cycle=", b"cycle=1")]
+        if b"cycle=" in line:
+            changes.append(line.replace(b"cycle=", b"cycle=1"))
+            for name in (b"released", b"master", b"down", b"irq", b"drained", b"restored"):
+                if name + b"=" in line:
+                    before, after = (b"0", b"1") if name == b"master" else (b"1", b"0")
+                    changes.append(line.replace(name + b"=" + before, name + b"=" + after))
+        if radio:
+            changes += [line + b"shiba wlan: preflight bus attached\n",
+                        line + b"WLAN pinned until reboot: idle=1 drained=0 reset=0\n",
+                        line + b"DMA: fault\n"]
         for changed in changes:
             reject(lines[:i] + [changed] + lines[i+1:])
             count += 1
@@ -45,6 +56,14 @@ def check(capture):
         changed[i], changed[j] = lines[j], lines[i]
         reject(changed)
         count += 1
+    if radio:
+        for i in (indices[6], indices[13]):
+            stopped = next(j for j in range(i - 1, first, -1) if b"MSI receiver stopped" in lines[j])
+            # The host can report a clean drain only after receiver teardown.
+            changed = lines.copy()
+            changed[stopped], changed[i] = lines[i], lines[stopped]
+            reject(changed)
+            count += 1
     reject(lines[:indices[-1]] + [lines[indices[6]]] + lines[indices[-1]+1:])
     print(f"Rejected {count + 1} damaged DHD captures")
 

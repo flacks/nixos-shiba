@@ -1,6 +1,6 @@
 # Shiba suspend-to-idle in RAM
 
-Ten Linux 7.3-rc7 builds each completed three timer wakes on the
+Eleven Linux 7.3-rc7 builds each completed three timer wakes on the
 Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
 after sleep. The fourth paused and resumed read-only storage with
@@ -12,7 +12,9 @@ also restarted it on the same boot after three timer wakes and a
 successful storage read. The ninth checked host DMA mappings and
 a masked interrupt vector on both enumerations. The tenth ran the
 [Broadcom client](wlan-driver.md) through attachment, MSI setup and
-cleanup both before sleep and after the final storage read.
+cleanup both before sleep and after the final storage read. The
+eleventh started firmware with the interface down and verified
+interrupt delivery and DMA shutdown on both enumerations.
 The installed system still runs with suspend disabled.
 
 ## What ran
@@ -215,9 +217,10 @@ host with a masked MSI receiver. It uses the same storage and watchdog
 checks as the sixth build. The RAM pin policy now also permits GPH3-0
 (PERST), GPH3-1 (CLKREQ) and GPH3-4 (WL_REG_ON) on the HSI2 controller.
 It checks the bank, pin count, pin functions and allowed levels.
-PCIe ASPM and endpoint bus mastering stay off. The shared clocks remain
-available. The attachment profile enables the wireless stack. None
-of the RAM images contain Wi-Fi firmware.
+PCIe ASPM stays off and shared clocks remain available. Profiles
+7 through 10 leave endpoint bus mastering disabled. Profiles 10
+and 11 enable the wireless stack. Only 11 loads Wi-Fi firmware
+and lets the endpoint use DMA.
 
 With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
 before binding only `13120000.pcie`. It verifies the BCM4398 chip ID and
@@ -299,6 +302,26 @@ The restart clears the release record so a failed second probe cannot
 reuse the first result. The standalone handheld preflight remains
 single-use.
 
+### Radio firmware
+
+Use [`--wlan-radio-us`](../pkgs/kernel-ram-sleep/wlan-radio.config) only
+with the verified North American hardware and firmware in the US. The
+[radio patch](../pkgs/bcm4398/shiba-ram-radio.patch) is specific to this
+RAM kernel. After each enumeration, PID 1 requests `US` through the
+same activation attribute as the installed station. DHD loads the
+firmware and checks the country reply. PID 1 verifies the endpoint
+driver, wireless PHY and a clear `IFF_UP` on `wlan0`. There are no
+station credentials, supplicant, packet sockets or IP stack.
+
+PID 1 requests a synchronous `stop` even if a live check fails.
+The client must release its notifier, PCI driver and network devices.
+The host requires an interrupt handled by DHD, a successful endpoint
+DMA drain, bus mastering off on both functions and no MSI resources
+left behind. Automatic unbind during host removal cannot count as
+a successful stop. A failed drain retains the DMA buffers until
+restart and prevents sleep. The next enumeration must independently
+pass the same checks after the last storage read.
+
 ### Host checks
 
 Run the host models with the matching kernel source.
@@ -313,8 +336,8 @@ python3 -IB tests/ram-wlan-restart.py "$linux"
 
 To check how the parser handles incomplete or inconsistent events, run
 `python3 -IB tests/ram-wlan-resources.py "$capture"` on a private serial
-capture from a successful resource test. For the attachment profile
-use `python3 -IB tests/ram-wlan-attach.py "$capture"` instead.
+capture from a successful resource test. For the attachment and radio
+profiles use `python3 -IB tests/ram-wlan-attach.py "$capture"` instead.
 
 ## Reproduce the build
 
@@ -332,6 +355,7 @@ Use the kernel revision and builder option for the desired test.
 | PCIe restart | `a686f2ec9400f171599d935bed7c9a39de27378b` | `--wlan-restart` |
 | PCIe resources | `4af71137801082b430025b6973b7707a26fae8c5` | `--wlan-resources` |
 | DHD attachment | `0b32662834eefbc8f62c7f4cab7e5fa6ff2803f1` | `--wlan-attach` |
+| Radio firmware | `ae52e3e82aaffb9ca406b7b821510397bd082c85` | `--wlan-radio-us "$private/firmware"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -360,9 +384,27 @@ bash tools/shiba-ram-sleep-build.sh --wlan-attach "$linux" "$work/build" "$audit
 python3 -IB tests/ram-wlan-dhd.py "$work/build/linux/drivers/net/wireless/broadcom/bcm4398"
 ```
 
+The radio test needs the same tools. Nix prepares the public
+`bcm4398-ram-radio` driver and signed regulatory database. Use a
+[private firmware directory](wlan-firmware.md) outside Nix and all
+repositories. The build directory and output must be new absolute
+paths under an owner-only directory. Keep **the entire build tree,
+image and pack report private**. The firmware is in the initramfs
+inside the kernel. The packer verifies all seven files against
+the inputs, including their permissions and contents.
+
+```sh
+work=$(mktemp -d)
+regdb=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-wireless-regdb)
+python3 -IB tests/ram-wlan-private.py "$linux" "$regdb"
+bash tools/shiba-ram-sleep-build.sh --wlan-radio-us "$private/firmware" "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tests/ram-wlan-radio-dhd.py "$work/build/linux/drivers/net/wireless/broadcom/bcm4398"
+```
+
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each of the last nine profiles.
+access. Two clean builds matched for each profile from 2 through 11.
+The radio image contains private files, so its digest is omitted.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -610,12 +652,31 @@ records, misc and all 36 boot ranges stayed unchanged. The parser
 rejected 90 damaged traces per run. The image checker accepted all ten
 profiles and rejected 180 incorrect kernel, init or profile combinations.
 
+### Radio firmware results
+
+Two independent builds matched. On each of two temporary boots the
+Pixel started firmware twice, verified the US country reply twice and
+kept the station down. All four starts delivered an interrupt to DHD.
+All four stops drained DMA and released the PCI, MSI and network
+resources. Each boot completed five UFS sleep cycles, seven matching
+reads and three timed wakes. The checker rejected 142 altered traces
+per boot.
+
+| Run | Timer wake (ms) | Complete state write (ms) | Sent (Mbit/s) | Received (Mbit/s) |
+| --- | --- | --- | ---: | ---: |
+| 1 | 2007, 2027, 2031 | 2307, 2334, 2334 | 787 | 918 |
+| 2 | 2007, 2019, 2015 | 2307, 2334, 2334 | 761 | 914 |
+
+The traffic measurements above are from the installed system **after
+reboot**. Both returns unlocked automatically and rejoined Wi-Fi.
+Both slot records, misc and all 36 boot ranges stayed unchanged.
+
 ### Remaining work
 
-Test firmware startup and shutdown with the station disconnected.
-Verify interrupt delivery and DMA teardown before testing a live station.
-Keep the [active-host suspend guard](wlan-host.md#suspend-guard) until
-the client has a verified way to stop traffic and release its resources.
+Bring the interface up and exercise a controlled disconnect, full
+shutdown and fresh association after wake on the same boot. Keep the
+[active-host suspend guard](wlan-host.md#suspend-guard) in place.
+Keep private network credentials out of the RAM image.
 
 The installed kernel still disables suspend. The RAM tests kept shared
 HSI2 clocks available. Recovery of a mounted writable root, USB and Wi-Fi

@@ -57,7 +57,7 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]|10) ", lines[boots[0]])
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]|10|11) ", lines[boots[0]])
     require(version, "Missing RAM kernel")
     core = int(version[1]) >= 2
     pins = int(version[1]) >= 3
@@ -68,6 +68,7 @@ def report(capture):
     restart = int(version[1]) >= 8
     resources = version[1] == "9"
     attach = version[1] == "10"
+    radio = version[1] == "11"
     host_mode = "sleep" if device_sleep else "active"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
@@ -98,9 +99,9 @@ def report(capture):
 
     if wlan:
         fault = re.compile(r"(?i)(?:13120000\.pcie|PCI|MSI|BCM4398|WLAN).*"
-                           r"(?:failed|timeout|timed out|error|refused)")
+                           r"(?:failed|timeout|timed out|error|refused|pinned until reboot)")
         require(not any(fault.search(line) for line in window), "Unexpected PCIe event")
-        if resources or attach:
+        if resources or attach or radio:
             dma_fault = re.compile(r"(?i)(?:DMA|MSI).*"
                                    r"(?:failed|timeout|timed out|error|refused|\bfault\b)")
             require(not any(dma_fault.search(line) for line in window), "Unexpected DMA or MSI event")
@@ -108,7 +109,8 @@ def report(capture):
     records = [line.removeprefix(DRIVER) for line in window if line.startswith(
         ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:"))
         or (wlan and ("MSI receiver " in line or "BCM4398 online" in line
-                      or "13120000.pcie: restart " in line or "shiba-wlan-dma " in line
+                      or "13120000.pcie: restart " in line or "13120000.pcie: radio " in line
+                      or "shiba-wlan-dma " in line
                       or "shiba wlan: " in line or "preflight mask=" in line or "MSI preflight " in line))
         or "SHIBA_WDT_" in line or "shiba-cl0:" in line or "shiba-ram-pins:" in line]
     if ufs:
@@ -144,6 +146,11 @@ def report(capture):
     def host_cycle(n):
         expect(host + "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0")
         expect(host + "BCM4398 online, PCI memory enabled, bus mastering disabled")
+        if radio:
+            for event in ("activation started", "starting firmware", "firmware country verified",
+                          "activation complete", "radio released"):
+                expect("shiba wlan: " + event)
+            expect(f"shiba-ram-init: radio cycle={n} down=1 released=1")
         if attach:
             for event in ("activation started", "preflight entering PCI setup",
                           "preflight entering bus attach", "preflight bus attached",
@@ -164,6 +171,8 @@ def report(capture):
             require(msi and int(msi[1]) <= 0x7fffffff, "Missing or invalid WLAN MSI preflight")
             expect(f"shiba-ram-init: resources cycle={n} unbound=1 master=0")
         expect(host + "MSI receiver stopped hwirq=471 mapped=0 restored=1")
+        if radio:
+            expect(host + f"radio cycle={n} irq=1 drained=1 restored=1")
         expect(f"shiba-ram-init: wlan cycle={n} chip=60034398 idle=1")
 
     expect("shiba-ram-init: start")
@@ -264,8 +273,10 @@ def report(capture):
         watchdog.update(device_sleep_cycles=5, active_mode_reads=7)
     if wlan:
         watchdog.update(wlan_host_cycles=2 if restart else 1, wlan_pm_checks=5)
-    if attach:
+    if attach or radio:
         watchdog.update(wlan_client_attaches=2, wlan_client_releases=2)
+    if radio:
+        watchdog.update(wlan_firmware_cycles=2, wlan_irq_cycles=2, wlan_dma_drains=2)
     if resources:
         watchdog.update(wlan_dma_preflights=2, wlan_msi_preflights=2, wlan_resource_unbinds=2)
     return {**watchdog, "controls_ms": elapsed[:3],

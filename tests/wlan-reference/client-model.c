@@ -107,7 +107,12 @@ struct shiba_host {
 		u32 old, last;
 		bool dirty;
 	} undo[11];
-	bool attached, fault, draining, master_attempted, quarantined;
+	bool fault, draining, master_attempted, quarantined;
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+	bool radio_irq, radio_drained;
+#else
+	bool attached;
+#endif
 };
 
 static u8 dbi[0x900], cfg[4096], initial[4096];
@@ -363,7 +368,7 @@ static void pci_disable_device(struct pci_dev *dev)
 	dev->enabled = false;
 }
 
-#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
+#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(CONFIG_SHIBA_RAM_WLAN_RADIO)
 static bool pci_dev_msi_enabled(struct pci_dev *dev)
 {
 	return dev->msi_enabled;
@@ -376,7 +381,8 @@ static unsigned int irq_find_mapping(void *domain, unsigned int hwirq)
 }
 #endif
 
-#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
+#if defined(CONFIG_SHIBA_RAM_WLAN_ATTACH) || defined(CONFIG_SHIBA_RAM_WLAN_RADIO)
+#define RAM_CLIENT
 /* Exercise the actual claim checks too, including the host lock and PCI
  * driver's reference. The topology itself is tested in the DMA model.
  */
@@ -667,8 +673,9 @@ static void test_release_failure(void)
 #endif
 #undef CHECK_RELEASE
 }
+#endif
 
-#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
+#ifdef RAM_CLIENT
 static void prepare_claim(unsigned int cycle)
 {
 	init();
@@ -687,6 +694,17 @@ static void prepare_claim(unsigned int cycle)
 	ep.revision = 3;
 }
 
+static void claim_msi(unsigned int cycle)
+{
+	prepare_claim(cycle);
+	assert(!shiba_wlan_client_begin(&ep) && !h.lock);
+	assert(h.client == &ep && h.client_driver == &pcieh);
+	assert(!root.bus_flags && !child.bus_flags);
+	assert(h.ram_attempts == cycle + 1 && h.ram_passes == cycle);
+	assert(!shiba_wlan_client_released());
+	enable_msi();
+}
+
 static void test_ram_claim(unsigned int cycle)
 {
 #define DENY(field, value) do {                                               \
@@ -700,7 +718,13 @@ static void test_ram_claim(unsigned int cycle)
 	prepare_claim(cycle);
 	DENY(h.lock, true);
 	DENY(h.closing, true);
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+	DENY(h.master_attempted, true);
+	DENY(h.radio_irq, true);
+	DENY(h.radio_drained, true);
+#else
 	DENY(h.attached, true);
+#endif
 	DENY(h.draining, true);
 	DENY(shiba_client_released, true);
 	DENY(h.ram_passes, 1 - cycle);
@@ -718,15 +742,10 @@ static void test_ram_claim(unsigned int cycle)
 	assert(!h.client && !h.client_driver && !h.lock && !writes);
 	assert(h.ram_attempts == cycle + 1 && h.ram_passes == cycle);
 
+#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
 	enum { SUCCESS, MISSING_MAPPING, GATE_ERROR };
 	for (int result = SUCCESS; result <= GATE_ERROR; result++) {
-		prepare_claim(cycle);
-		assert(!shiba_wlan_client_begin(&ep) && !h.lock);
-		assert(h.client == &ep && h.client_driver == &pcieh);
-		assert(!root.bus_flags && !child.bus_flags);
-		assert(h.ram_attempts == cycle + 1 && h.ram_passes == cycle);
-		assert(!shiba_wlan_client_released());
-		enable_msi();
+		claim_msi(cycle);
 		if (result == MISSING_MAPPING)
 			mapping = 0;
 		assert(shiba_wlan_client_attached(&ep) == (result != MISSING_MAPPING));
@@ -742,10 +761,11 @@ static void test_ram_claim(unsigned int cycle)
 		assert(shiba_runtime_restore(&h) == (gate_error ? -EIO : 0));
 		assert(!memcmp(cfg, initial, sizeof(cfg)));
 	}
+#endif
 }
 #endif
 
-#else
+#ifndef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
 static void master(void)
 {
 	accept(true, PCI_COMMAND, 2, SHIBA_EP_RUNNING);
@@ -819,6 +839,68 @@ static void check_pinned(bool idle)
 	shiba_wlan_client_end(&ep);
 	assert(port.enabled && h.client == &ep);
 }
+
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+/* Model the full client's successful probe, IRQ callback and explicit
+ * removal. A receiver event alone is insufficient proof of delivery.
+ */
+static void test_ram_radio(unsigned int cycle)
+{
+	enum { SUCCESS, NO_MASTER, NO_EVENT, NO_IRQ, LATE_IRQ, PENDING, NOT_IDLE,
+	       GATE_ERROR, LOST_DRAIN, LOST_IRQ, LOST_EVENT, LIVE_VECTOR };
+
+	for (int result = SUCCESS; result <= LIVE_VECTOR; result++) {
+		claim_msi(cycle);
+		if (result != NO_MASTER)
+			master();
+		h.msi.event = result != NO_EVENT;
+		if (result == SUCCESS) {
+			struct pci_dev stale = ep;
+
+			shiba_wlan_client_irq(&stale);
+			assert(!h.radio_irq);
+			h.msi.armed = false;
+			shiba_wlan_client_irq(&ep);
+			assert(!h.radio_irq);
+			h.msi.armed = true;
+		}
+		if (result != NO_IRQ && result != LATE_IRQ)
+			shiba_wlan_client_irq(&ep);
+		assert(h.radio_irq == (result != NO_MASTER && result != NO_EVENT &&
+				       result != NO_IRQ && result != LATE_IRQ));
+		assert(!h.radio_drained && !shiba_wlan_client_released());
+		if (result == PENDING || result == NOT_IDLE) {
+			pending = result == PENDING;
+			check_pinned(result != NOT_IDLE);
+			assert(!h.radio_drained && !shiba_wlan_client_released());
+			assert(h.ram_passes == cycle);
+			continue;
+		}
+		assert(shiba_wlan_client_quiesce(&ep, true));
+		assert(h.radio_drained == (result != NO_MASTER));
+		assert(wait == h.radio_drained && barriers == h.radio_drained);
+		if (result == LATE_IRQ) {
+			shiba_wlan_client_irq(&ep);
+			assert(!h.radio_irq);
+		}
+		if (result == LOST_DRAIN)
+			h.radio_drained = false;
+		if (result == LOST_IRQ)
+			h.radio_irq = false;
+		if (result == LOST_EVENT)
+			h.msi.event = false;
+		if (result == LIVE_VECTOR)
+			writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_STATUS);
+		gate_error = result == GATE_ERROR;
+		release();
+		assert(shiba_wlan_client_released() == (result == SUCCESS));
+		shiba_client_check_release(&h, &ep);
+		assert(h.ram_passes == cycle + (result == SUCCESS));
+		assert(shiba_runtime_restore(&h) == (gate_error ? -EIO : 0));
+		assert(!memcmp(cfg, initial, sizeof(cfg)));
+	}
+}
+#endif
 
 static void test_quiesce(void)
 {
@@ -897,13 +979,15 @@ static void test_quiesce(void)
 int main(void)
 {
 	test_guards();
+#ifdef RAM_CLIENT
+	test_ram_claim(0);
+	test_ram_claim(1);
+#endif
 #ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
 	test_preflight();
 	test_attach_failure();
 	test_release_failure();
 #ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
-	test_ram_claim(0);
-	test_ram_claim(1);
 	puts("PASS RAM preflight on both enumerations, stale claims and probe failures");
 #else
 	puts("PASS client preflight, all 65536 BME write rejections, attach and release faults");
@@ -911,6 +995,11 @@ int main(void)
 #else
 	test_master();
 	test_quiesce();
+#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+	test_ram_radio(0);
+	test_ram_radio(1);
+	puts("PASS RAM radio claim, IRQ delivery, DMA drain and release on both enumerations");
+#endif
 	puts("PASS client runtime, MSI order, config ownership, DMA drain and fault containment");
 #endif
 	return 0;

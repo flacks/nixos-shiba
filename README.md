@@ -25,7 +25,7 @@ and the installed generation live on `nixos-root`.
   local IPv4, internet access or [automatic startup after disk
   unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
   remains the management connection.
-- Ten [serial-only RAM kernels](docs/ram-sleep.md) each completed
+- Eleven [serial-only RAM kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8
   and detected the BCM4398 again after a successful storage read.
@@ -34,6 +34,9 @@ and the installed generation live on `nixos-root`.
   The [tenth](docs/ram-sleep.md#dhd-attachment) exercised the Broadcom
   driver and its interrupt handler setup and teardown on both sides
   of sleep. Endpoint bus mastering and radio firmware stayed off.
+  The [eleventh](docs/ram-sleep.md#radio-firmware) started firmware,
+  verified interrupt delivery and drained DMA on each enumeration.
+  The station stayed down during the test.
   The installed system on B still runs with suspend disabled.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

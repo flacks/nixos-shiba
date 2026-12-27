@@ -62,8 +62,8 @@ static bool wlan_commands(void)
 	return wlan_memory_only(WLAN_ROOT "/config") && wlan_memory_only(WLAN_EP "/config");
 }
 
-#ifdef SHIBA_WLAN_ATTACH
-/* Probe unwinds before returning. No endpoint driver, MSI vector,
+#if defined(SHIBA_WLAN_ATTACH) || defined(SHIBA_WLAN_RADIO)
+/* After release, no endpoint driver, MSI vector,
  * wireless PHY or station may survive either attempt.
  */
 static bool wlan_entries(const char *path, const char *only, bool optional)
@@ -99,6 +99,7 @@ static bool wlan_detached(void)
 	       wlan_pci(true) && wlan_commands();
 }
 
+#ifdef SHIBA_WLAN_ATTACH
 static bool wlan_attach(unsigned int cycle)
 {
 	if (!wlan_detached() || !write_attr("/sys/kernel/shiba_wifi_activate", "preflight") ||
@@ -107,6 +108,46 @@ static bool wlan_attach(unsigned int cycle)
 	dprintf(logfd, "<5>shiba-ram-init: attach cycle=%u released=1 master=0\n", cycle);
 	return true;
 }
+#else
+static bool wlan_station_down(void)
+{
+	struct stat driver, bound, phy;
+	char buf[24], end;
+	unsigned int flags;
+	int fd, bytes = 0;
+	ssize_t n;
+
+	if (!wlan_pci(true) || stat("/sys/bus/pci/drivers/pcieh", &driver) ||
+	    stat(WLAN_EP "/driver", &bound) || driver.st_dev != bound.st_dev ||
+	    driver.st_ino != bound.st_ino || stat("/sys/class/net/wlan0/phy80211", &phy))
+		return false;
+	fd = open("/sys/class/net/wlan0/flags", O_RDONLY);
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = 0;
+	/* IFF_UP must stay clear, including while firmware is running. */
+	return sscanf(buf, "0x%8x%c%n", &flags, &end, &bytes) == 2 &&
+	       bytes == n && end == '\n' && !(flags & 1);
+}
+
+static bool wlan_radio(unsigned int cycle)
+{
+	bool down;
+
+	if (!wlan_detached() || !write_attr("/sys/kernel/shiba_wifi_activate", "US"))
+		return false;
+	down = wlan_station_down();
+	/* Even if the live check failed, request synchronous client release. */
+	if (!write_attr("/sys/kernel/shiba_wifi_activate", "stop") || !down || !wlan_detached())
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: radio cycle=%u down=1 released=1\n", cycle);
+	return true;
+}
+#endif
 #endif
 
 #ifdef SHIBA_WLAN_RESOURCES
@@ -190,6 +231,11 @@ static bool check_wlan(unsigned int cycle)
 #elif defined(SHIBA_WLAN_ATTACH)
 	if (ok && !wlan_attach(cycle)) {
 		stage = "attach";
+		ok = false;
+	}
+#elif defined(SHIBA_WLAN_RADIO)
+	if (ok && !wlan_radio(cycle)) {
+		stage = "radio";
 		ok = false;
 	}
 #endif

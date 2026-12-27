@@ -38,17 +38,20 @@ def verify_init(data):
 
 
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                    wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False):
+                    wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False, radio=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-              wlan_stop, wlan_restart, wlan_resources, wlan_attach)
+              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
-           device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False, wlan_attach=False):
+           device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
+           wlan_attach=False, radio=None):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
-    wlan_restart = wlan_restart or wlan_resources or wlan_attach
+    if radio is not None and (not radio or wlan_resources or wlan_attach):
+        raise ValueError("Expected only the radio profile and its inputs")
+    wlan_restart = wlan_restart or wlan_resources or wlan_attach or radio is not None
     wlan_stop = wlan_stop or wlan_restart
     device_sleep = device_sleep or wlan_stop
     hibern8 = hibern8 or device_sleep
@@ -57,7 +60,10 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     core_watchdog = core_watchdog or pinctrl
     profile = "core" if core_watchdog else "boot"
     fragments = ["config", f"watchdog-{profile}.config"]
-    fragments.append("wlan-attach.config" if wlan_attach else "no-net.config")
+    if wlan_attach or radio is not None:
+        fragments.extend(("wlan-client.config", "wlan-attach.config" if wlan_attach else "wlan-radio.config"))
+    else:
+        fragments.append("no-net.config")
     fragments.append("wlan.config" if wlan_stop else "no-pci.config")
     if wlan_resources:
         fragments.append("wlan-resources.config")
@@ -116,7 +122,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                              "SHIBA_WLAN_RETAIN_TEST", "SHIBA_WLAN_RELEASE_TEST",
                              "SHIBA_WLAN_HOST", "SHIBA_WLAN_MSI"})
             forbidden = {"PCI_LOCKLESS_CONFIG", "PCI_HOST_GENERIC", "INET", "IPV6", "PACKET"}
-            if not wlan_attach:
+            if not wlan_attach and radio is None:
                 forbidden.update({"WLAN", "WIRELESS"})
             if enabled & forbidden:
                 raise ValueError("Unexpected RAM PCI configuration")
@@ -129,6 +135,16 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             offset("shiba_ram_wakes_ready")
             if b"restart PMU sample=" not in raw or b"restart PMA wake requested" not in raw:
                 raise ValueError("Missing WLAN restart check")
+        if radio is not None:
+            expected.update({"SHIBA_RAM_WLAN_RADIO", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT"})
+            for name in ("shiba_wlan_client_begin", "shiba_wlan_client_quiesce",
+                         "shiba_wlan_client_released", "shiba_activate", "dhdpcie_pci_probe"):
+                offset(name)
+            if (b"shiba wlan: starting firmware" not in raw or
+                    b"shiba wlan: firmware country verified" not in raw or
+                    b"shiba wlan: radio released" not in raw or
+                    b"preflight MSI armed" in raw):
+                raise ValueError("Missing DHD radio lifecycle")
         if wlan_attach:
             expected.update({"SHIBA_RAM_WLAN_ATTACH", "SHIBA_BCM4398",
                              "SHIBA_WLAN_CLIENT", "SHIBA_WLAN_CLIENT_PREFLIGHT"})
@@ -180,7 +196,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                 b"shiba-ram-ufs: gph5-" not in raw or b"shiba-ram-ufs: gpp0-1" not in raw):
             raise ValueError("Missing UFS read-only policy or retention check")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources, wlan_attach)
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
     release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
@@ -194,7 +210,11 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if size != len(archive) or raw[pos:pos + size] != archive:
         raise ValueError("Embedded RAM filesystem mismatch")
     files, _ = handheld["read_archive"](archive)
-    if set(files) != {"init", "dev", "dev/console", "dev/kmsg", "sys"}:
+    allowed = {"init", "dev", "dev/console", "dev/kmsg", "sys"}
+    if radio is not None:
+        import shiba_ram_radio
+        allowed.update(shiba_ram_radio.verify(files, radio))
+    if set(files) != allowed:
         raise ValueError("Unexpected RAM filesystem contents")
     if any(files[name].mode != (stat.S_IFDIR | 0o755) for name in ("dev", "sys")):
         raise ValueError("Missing RAM filesystem directories")
@@ -225,19 +245,28 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             (b"shiba-wlan-dma\0" in data) != wlan_resources):
         raise ValueError("Init does not match the WLAN resource profile")
     if ((b"shiba-ram-init: attach cycle=" in data) != wlan_attach or
-            (b"/sys/kernel/shiba_wifi_activate\0" in data) != wlan_attach):
-        raise ValueError("Init does not match the DHD preflight profile")
+            (b"shiba-ram-init: radio cycle=" in data) != (radio is not None) or
+            (b"/sys/kernel/shiba_wifi_activate\0" in data) != (wlan_attach or radio is not None)):
+        raise ValueError("Init does not match the DHD profile")
     return raw
 
 
 def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
-         hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False, wlan_attach=False):
+         hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
+         wlan_attach=False, wlan_radio_us=None, regdb=None):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
+    if (wlan_radio_us is None) != (regdb is None):
+        raise ValueError("Provide both the private firmware and the regulatory database")
+    radio = None
+    if wlan_radio_us is not None:
+        import shiba_ram_radio
+        shiba_ram_radio.check_destination(output)
+        radio = shiba_ram_radio.inputs(wlan_radio_us, regdb)
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                 wlan_stop, wlan_restart, wlan_resources, wlan_attach)
+                 wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources, wlan_attach)
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if version >= 7:
@@ -268,6 +297,8 @@ if __name__ == "__main__":
     profile.add_argument("--wlan-restart", action="store_true")
     profile.add_argument("--wlan-resources", action="store_true")
     profile.add_argument("--wlan-attach", action="store_true")
+    profile.add_argument("--wlan-radio-us", type=Path)
+    parser.add_argument("--regdb", type=Path)
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

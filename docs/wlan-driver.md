@@ -305,4 +305,9 @@ host DMA mappings and a masked MSI vector on each enumeration.
 The [DHD attachment test](ram-sleep.md#dhd-attachment) then verified
 driver cleanup on both enumerations without loading firmware. Endpoint
 bus mastering stayed disabled. Wi-Fi reconnected on B after reboot.
-System suspend with the firmware and station active remains untested.
+
+The [RAM radio test](ram-sleep.md#radio-firmware) starts firmware with
+`wlan0` down, then unloads the client before sleep. Only this profile
+accepts `stop` at the activation attribute. It requires a new interrupt
+and DMA drain after the PCIe restart. System suspend with the firmware
+and station active remains untested.

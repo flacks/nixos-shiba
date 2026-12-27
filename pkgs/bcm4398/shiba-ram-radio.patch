@@ -1,0 +1,154 @@
+diff --git a/Kbuild b/Kbuild
+--- a/Kbuild
++++ b/Kbuild
+@@ -1055,4 +1055,8 @@
+ ccflags-remove-y += -Wmissing-prototypes -Wmissing-declarations
+ # Android supplicant log strings contain peer and network identifiers.
+ DHDCFLAGS := $(filter-out -DWL_SUPP_EVENT,$(DHDCFLAGS))
++ifeq ($(CONFIG_SHIBA_RAM_WLAN_RADIO),y)
++# This RAM profile omits the IPv4 stack and its notifiers.
++DHDCFLAGS := $(filter-out -DARP_OFFLOAD_SUPPORT,$(DHDCFLAGS))
++endif
+ ccflags-y += $(DHDCFLAGS) -include $(BCMDHD_ROOT)/shiba-privacy.h
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -15380,6 +15380,14 @@
+ 				MFREE(dhdp->osh, dhdp->plat_info, dhdp->plat_info_size);
+ 			}
+
++#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
++			/* The next enumeration reuses this built-in driver. */
++			if (g_dhd_pub == dhdp) {
++				g_dhd_pub = NULL;
++				if (dhd->dhd_state & DHD_ATTACH_STATE_DONE)
++					dhd_found--;
++			}
++#endif
+ 			/* If pointer is allocated by dhd_os_prealloc then avoid MFREE */
+ 			if (dhd != (dhd_info_t *)dhd_os_prealloc(dhdp,
+ 					DHD_PREALLOC_DHD_INFO, 0, FALSE))
+@@ -15504,8 +15512,15 @@
+ 	do {
+ 		err = dhd_wifi_platform_register_drv();
+ 		if (!err) {
+-			register_reboot_notifier(&dhd_reboot_notifier);
+-			dhd_create_to_notifier_skt();
++			if (IS_ENABLED(CONFIG_SHIBA_RAM_WLAN_RADIO)) {
++				/* No Android netlink listener in this RAM image. */
++				err = register_reboot_notifier(&dhd_reboot_notifier);
++				if (err)
++					dhd_module_cleanup();
++			} else {
++				register_reboot_notifier(&dhd_reboot_notifier);
++				dhd_create_to_notifier_skt();
++			}
+
+ 			break;
+ 		} else {
+@@ -15581,6 +15596,51 @@
+ 	return READ_ONCE(shiba_target) == pdev;
+ }
+
++#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
++/* PID 1 is the sole network user. It leaves the station down throughout.
++ * Keep the claim on any error. Only the host can retire the PCI device.
++ */
++#define SHIBA_RADIO_LIVE 2
++static ssize_t shiba_radio_stop(size_t count)
++{
++	struct net_device *net;
++	struct pci_dev *pdev;
++	bool running;
++	ssize_t ret = -EIO;
++
++	if (atomic_cmpxchg(&shiba_claimed, SHIBA_RADIO_LIVE, 1) != SHIBA_RADIO_LIVE)
++		return -EALREADY;
++	pdev = pci_get_device(PCI_VENDOR_ID_BROADCOM, BCMPCI_DEV_ID, NULL);
++	if (!pdev || !device_is_registered(&pdev->dev) || !READ_ONCE(pdev->driver) ||
++	    !pci_get_drvdata(pdev) || !pci_is_enabled(pdev) || shiba_wlan_client_released())
++		goto out;
++	net = dev_get_by_name(&init_net, "wlan0");
++	if (!net)
++		goto out;
++	running = netif_running(net);
++	dev_put(net);
++	if (running || unregister_reboot_notifier(&dhd_reboot_notifier))
++		goto out;
++
++	/* PCI remove drains DMA and interrupts before freeing DHD resources. */
++	dhd_module_cleanup();
++	if (!shiba_wlan_client_released() || READ_ONCE(pdev->driver) ||
++	    g_dhd_pub || dhd_found || dhd_pm_notifier_registered ||
++	    wl_cfg80211_get_bcmcfg() || pci_get_drvdata(pdev) || pci_is_enabled(pdev))
++		goto out;
++	ret = count;
++out:
++	pci_dev_put(pdev);
++	if (ret < 0) {
++		shiba_failure("radio release failed");
++		return ret;
++	}
++	shiba_status("radio released");
++	atomic_set_release(&shiba_claimed, 0);
++	return count;
++}
++#endif
++
+ static ssize_t shiba_activate(struct kobject *kobj, struct kobj_attribute *attr,
+ 			      const char *buf, size_t count)
+ {
+@@ -15590,6 +15650,11 @@
+
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EPERM;
++#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
++	BUILD_BUG_ON(IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT));
++	if ((count == 4 || (count == 5 && buf[4] == '\n')) && !memcmp(buf, "stop", 4))
++		return shiba_radio_stop(count);
++#endif
+ 	if (IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) ?
+ 	    !sysfs_streq(buf, "preflight") : !shiba_country_input(buf, count))
+ 		return -EINVAL;
+@@ -15611,9 +15676,14 @@
+ 		release_firmware(fw);
+ 	}
+
+-	/* Only this synchronous PCI probe is authorised, once per boot.
+-	 * The PCI host owns WL_REG_ON and the link through reboot cleanup.
+-	 */
++#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
++	/* The host clears its release record only for a new enumeration. */
++	if (shiba_wlan_client_released()) {
++		ret = -EALREADY;
++		goto retry;
++	}
++#endif
++	/* Only this synchronous PCI probe is authorised. */
+ 	if (!IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT)) {
+ 		memcpy(shiba_requested_country.country_abbrev, buf, 2);
+ 		memcpy(shiba_requested_country.ccode, buf, 2);
+@@ -15637,6 +15707,9 @@
+ 		shiba_status("preflight released: no endpoint DMA, MSI off, no firmware");
+ 	else
+ 		shiba_status("activation complete");
++#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
++	atomic_set_release(&shiba_claimed, SHIBA_RADIO_LIVE);
++#endif
+ 	return count;
+
+ retry:
+diff --git a/dhd_pcie_linux.c b/dhd_pcie_linux.c
+--- a/dhd_pcie_linux.c
++++ b/dhd_pcie_linux.c
+@@ -2615,6 +2615,10 @@
+ 	bus->isr_entry_time = OSL_LOCALTIME_NS();
+ 	if (!dhdpcie_bus_isr(bus)) {
+ 		DHD_LOG_MEM(("%s: dhdpcie_bus_isr returns with FALSE\n", __FUNCTION__));
++#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
++	} else {
++		shiba_wlan_client_irq(bus->dev);
++#endif
+ 	}
+ 	bus->isr_exit_time = OSL_LOCALTIME_NS();
+ 	return IRQ_HANDLED;
