@@ -25,9 +25,10 @@ and the installed generation live on `nixos-root`.
   local IPv4, internet access or [automatic startup after disk
   unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
   remains the management connection.
-- A [serial-only RAM kernel](docs/ram-sleep.md) completed three timed
-  suspend-to-idle cycles and returned to the installed Wi-Fi system.
-  The installed kernel still disables system suspend.
+- Two [serial-only RAM kernels](docs/ram-sleep.md) each completed three
+  timed suspend-to-idle cycles. The second used the installed watchdog
+  driver. Both restarted into the Wi-Fi system on B, where system
+  suspend remains disabled.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

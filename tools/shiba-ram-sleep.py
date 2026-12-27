@@ -36,12 +36,14 @@ def verify_init(data):
         raise ValueError("Expected a standalone init")
 
 
-def verify(build, init):
+def verify(build, init, core_watchdog=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
-    subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
-                    ROOT / "pkgs/kernel-ram-sleep/config", build / ".config"],
-                   check=True, stdout=subprocess.DEVNULL)
+    profile = "core" if core_watchdog else "boot"
+    for fragment in ("config", f"watchdog-{profile}.config"):
+        subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
+                        ROOT / "pkgs/kernel-ram-sleep" / fragment, build / ".config"],
+                       check=True, stdout=subprocess.DEVNULL)
     for name in ("PM_SLEEP_DEBUG", "SUSPEND_FREEZER", "ARM_ARCH_TIMER",
                  "HZ_PERIODIC", "ARM_PSCI_FW"):
         if f"CONFIG_{name}=y".encode() not in config.splitlines():
@@ -57,10 +59,18 @@ def verify(build, init):
             raise ValueError(f"Invalid offset for {name}")
         return pos
 
-    for name in ("pm_suspend", "shiba_boot_wdt_handoff_init", "shiba_ram_sleep_init",
+    for name in ("pm_suspend", "shiba_ram_sleep_init",
                  "shiba_ram_wakes_show", "wake_timeout", "ram_check", "ram_end"):
         offset(name)
-    if raw[56:60] != b"ARMd" or b"7.3.0-rc7-shiba-ram-sleep1" not in raw:
+    boot, core = "shiba_boot_wdt_handoff_init", "shiba_watchdog_core_init"
+    offset(core if core_watchdog else boot)
+    if (boot if core_watchdog else core) in symbols:
+        raise ValueError("Two watchdog owners")
+    if core_watchdog:
+        offset("s3c2410wdt_zuma_timeleft")
+        offset("shiba_ram_s2idle_active")
+    release = b"7.3.0-rc7-shiba-ram-sleep" + (b"2" if core_watchdog else b"1")
+    if raw[56:60] != b"ARMd" or release not in raw:
         raise ValueError("Unexpected kernel")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
         raise ValueError("Embedded configuration mismatch")
@@ -83,14 +93,17 @@ def verify(build, init):
     if files["init"].mode != (stat.S_IFREG | 0o755) or data != init.read_bytes():
         raise ValueError("Embedded init mismatch")
     verify_init(data)
+    if (b"/dev/watchdog0\0" in data) != core_watchdog:
+        raise ValueError("Init does not match the watchdog profile")
     return raw
 
 
-def pack(build, init, audit, output):
+def pack(build, init, audit, output, core_watchdog=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
-    raw = verify(build, init)
+    raw = verify(build, init, core_watchdog)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
-    cmdline = cmdline.replace("shiba_trial=handheld-1", "shiba_trial=ram-sleep-1")
+    trial = "ram-sleep-2" if core_watchdog else "ram-sleep-1"
+    cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline + " reboot=warm"}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -107,6 +120,7 @@ def pack(build, init, audit, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core-watchdog", action="store_true")
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

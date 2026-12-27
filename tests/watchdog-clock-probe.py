@@ -27,6 +27,9 @@ typedef uint32_t u32;
 #define __init
 #define __iomem
 #define IS_ENABLED(x) (x)
+#define CONFIG_SHIBA_SPI_ADAPTER 0
+#define CONFIG_SHIBA_WLAN_PCIE_SNAPSHOT 0
+#define platform_set_drvdata(pdev, data) assert(!"unexpected SPI or WLAN consumer")
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)

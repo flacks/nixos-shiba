@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <setjmp.h>
 typedef uint32_t u32;
+#define IS_ENABLED(option) (option)
 #define __init
 #define __initdata
 #define early_initcall(f)
@@ -42,7 +43,13 @@ static struct device_node *of_find_node_by_path(const char *s){
  assert(i>0);return fault==2&&i==1?NULL:get(nodes+i);
 }
 static bool of_device_is_available(struct device_node *n){struct property *p=prop(n,"status");return !p||!strcmp(p->s,"okay");}
-static bool of_device_is_compatible(struct device_node *n,const char *s){struct property *p=prop(n,"compatible");return p&&!strcmp(p->s,s);}
+static bool of_device_is_compatible(struct device_node *n,const char *s){
+ struct property *p=prop(n,"compatible");
+ if(!p)return false;
+ const char *v=p->s;
+ for(unsigned int i=0;i<p->count;i++){if(!strcmp(v,s))return true;v+=strlen(v)+1;}
+ return false;
+}
 static bool of_node_check_flag(struct device_node *n,unsigned int f){assert(f==OF_POPULATED);return fault==3&&n==nodes+1;}
 static int of_property_read_u32(struct device_node *n,const char *s,u32 *v){struct property *p=prop(n,s);if(!p||p->type!=1||p->count!=1)return -EINVAL;*v=p->u[0];return 0;}
 static int of_property_count_u32_elems(struct device_node *n,const char *s){struct property *p=prop(n,s);return p&&p->type==1?p->count:-EINVAL;}
@@ -86,6 +93,13 @@ static void seed(void){
  seed_u(0,"#address-cells",fault==4?1:2);seed_u(0,"#size-cells",1);
  seed_s(1,"compatible",fault==5?"wrong":"google,zuma-cl0-wdt");seed_s(2,"compatible","google,zuma-cl1-wdt");
  seed_s(3,"compatible","samsung,zuma-clock");seed_s(4,"compatible",fault==6?"syscon":"google,zuma-pmu");seed_s(5,"compatible","arm,gic-v3");
+ if((CONFIG_SHIBA_RAM_S2IDLE_TEST && fault!=6 && fault!=28) ||
+    (!CONFIG_SHIBA_RAM_S2IDLE_TEST && fault==28)){
+  seed_s(4,"compatible","samsung,gs101-pmu");
+  struct property *pmu=prop(nodes+4,"compatible");
+  pmu->count=2;
+  strcpy(pmu->s+strlen(pmu->s)+1,"syscon");
+ }
  unsigned int addresses[]={0,0x10060000,0x10070000,0x26040000,0x15460000};
  for(unsigned int i=1;i<5;i++){struct property p=makeprop("reg");p.type=1;p.count=3;p.u[1]=addresses[i];p.u[2]=i<3?0x100:i==3?0x8000:0x10000;setprop(nodes+i,p);}
  seed_u(3,"#clock-cells",1);seed_u(5,"#interrupt-cells",4);
@@ -114,13 +128,16 @@ int main(void){
  seed();struct device_node saved=nodes[2];
  assert(shiba_watchdog_core_init()==0&&applied==1);
  assert(of_device_is_compatible(nodes+1,"google,zuma-wdt"));
+ assert(of_device_is_compatible(nodes+4,"google,zuma-pmu"));
+ assert(!of_device_is_compatible(nodes+4,"syscon"));
  assert(!prop(nodes+1,"enable-cl0-fiq")&&!prop(nodes+1,"index"));
  u32 v;assert(of_property_read_u32(nodes+1,"samsung,cluster-index",&v)==0&&!v);
  assert(of_property_read_u32(nodes+1,"timeout-sec",&v)==0&&v==60);
  assert(prop(nodes+1,"clocks")->u[1]==1253&&prop(nodes+1,"clocks")->u[3]==1);
  assert(of_property_match_string(nodes+1,"clock-names","watchdog")==0&&of_property_match_string(nodes+1,"clock-names","watchdog_src")==1);
  assert(!memcmp(&saved,&nodes[2],sizeof(saved)));unsigned int total=construction;
- for(fault=1;fault<=26;fault++){
+ for(fault=1;fault<=28;fault++){
+  if(fault==27)continue; /* apply failure below */
   seed();int ret=shiba_watchdog_core_init();assert(!applied&&!changes);assert(fault==1?ret==0:ret<0);clean_refs();
  }
  fault=0;
@@ -131,5 +148,5 @@ int main(void){
  fail_construction=0;fault=27;seed();
  if(!setjmp(panic_env)){shiba_watchdog_core_init();assert(!"failed DT apply must panic before population");}
  assert(panicked);
- printf("CL0 actual topology: success, 26 refused gates, %u construction failures and apply-panic; CL1 unchanged\n",total);
+ printf("CL0 topology (RAM=%d) passed 27 refused gates and %u construction failures\n",CONFIG_SHIBA_RAM_S2IDLE_TEST,total);
 }

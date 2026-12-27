@@ -13,34 +13,94 @@ def require(ok, message):
         raise ValueError(message)
 
 
+DRIVER = "s3c2410-wdt 10060000.watchdog_cl0: "
+PING = re.compile(r"SHIBA_WDT_PING_WRITE boottime_ns=(\d+) sequence=(\d+) pid=(\d+) "
+                  r"reload=65455 timeout=60 max_hw_ms=60000 min_hw_ms=0 active=([01])")
+
+
+def core_sample(events):
+    match = re.fullmatch(r"SHIBA_WDT_SAMPLE boottime_ns=(\d+) pid=1 frequency=24576000 "
+                         r"control=0001af39 count=(\d+) timeleft=(\d+) valid=1",
+                         next(events, ""))
+    require(match, "Missing valid watchdog sample")
+    ns, ticks, left = map(int, match.groups())
+    require(0 < ticks <= 65455 and 45 <= left <= 60 and
+            ticks * 176 * 128 // 24576000 == left, "Invalid watchdog count")
+    return ns, ticks, left
+
+
+def countdown(samples):
+    for first, last in zip(samples, samples[1:]):
+        elapsed = last[0] - first[0]
+        drop = first[1] - last[1]
+        # Same 24.576 MHz source, prescaler 176 and divider 128 throughout.
+        expected = elapsed * 24576000 / (176 * 128 * 1_000_000_000)
+        require(elapsed > 0 and drop > 0 and abs(drop - expected) <= 3,
+                "Watchdog did not count down continuously")
+    return samples[0][1] - samples[-1][1]
+
+
 def report(capture):
     lines = capture.decode(errors="replace").splitlines()
     boots = [i for i, line in enumerate(lines) if line.startswith("Linux version ")]
-    require(len(boots) == 2 and lines[boots[0]].startswith("Linux version 7.3.0-rc7-shiba-ram-sleep1 ")
-            and lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
+    require(len(boots) == 2 and
+            lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
+    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([12]) ", lines[boots[0]])
+    require(version, "Missing RAM kernel")
+    core = version[1] == "2"
     window = lines[boots[0]:boots[1]]
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING: CPU:|Oops:|"
                               r"shiba-wdt-handoff: (?:expired|stopped|refused)", line)
                     for line in window), "Unexpected kernel or watchdog event")
     feeds = [line for line in window if line.startswith("shiba-wdt-handoff: feed=")]
-    require(len(feeds) >= 4, "Missing watchdog observations")
-    for n, line in enumerate(feeds, 1):
-        require(line.startswith(f"shiba-wdt-handoff: feed={n} "), "Watchdog sequence changed")
-    events = iter(line for line in window if line.startswith(
-        ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:")))
+    pings = [line.removeprefix(DRIVER) for line in window if "SHIBA_WDT_PING_WRITE" in line]
+    if core:
+        require(not feeds and len(pings) >= 7, "Wrong watchdog owner")
+        for index, line in enumerate(pings, 1):
+            ping = PING.fullmatch(line)
+            require(ping and int(ping[2]) == index, "Missing or invalid reload")
+    else:
+        require(not pings and len(feeds) >= 4, "Missing watchdog observations")
+        for n, line in enumerate(feeds, 1):
+            require(line.startswith(f"shiba-wdt-handoff: feed={n} "), "Watchdog sequence changed")
+
+    records = [line.removeprefix(DRIVER) for line in window if line.startswith(
+        ("shiba-ram-", "PM: suspend entry", "PM: suspend debug:", "PM: suspend exit", "reboot:"))
+        or "SHIBA_WDT_" in line or "shiba-cl0:" in line]
+    if core:
+        # Any watchdog-core startup reloads precede the handoff to PID 1.
+        while records and records[0].startswith("SHIBA_WDT_PING_WRITE "):
+            require(PING.fullmatch(records.pop(0))[4] == "0", "Watchdog already owned")
+    events = iter(records)
+
+    def reload(active):
+        ping = PING.fullmatch(next(events, ""))
+        require(ping and ping[3] == "1" and int(ping[4]) == active, "Missing PID 1 reload")
 
     def expect(line):
         require(next(events, None) == line, "Missing or out-of-order suspend event")
 
     expect("shiba-ram-init: start")
-    elapsed, timers = [], []
+    if core:
+        reload(False)
+    elapsed, timers, drops = [], [], []
     for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
         expect(f"shiba-ram-init: step={step} test={mode}")
+        if core:
+            reload(True)
+            samples = [core_sample(events)]
+            require(samples[0][2] >= 58, "Watchdog was not refreshed")
         expect("PM: suspend entry (s2idle)")
+        if core and step > 1:
+            samples.append(core_sample(events))
+            expect(f"shiba-cl0: suspend left={samples[-1][2]}")
         if step <= 3:
             expect("PM: suspend debug: Waiting for 5 second(s).")
-        else:
+        if core and step > 1:
+            samples.append(core_sample(events))
+            expect(f"shiba-cl0: resume left={samples[-1][2]}")
+        if step > 3:
             wake = re.fullmatch(rf"shiba-ram-sleep: attempt={step-3} entered=1 "
                                 rf"elapsed_ms=(\d+) wakes={step-3}", next(events, ""))
             require(wake and 1900 <= int(wake[1]) < 2500, "Missing or invalid idle wake")
@@ -50,10 +110,19 @@ def report(capture):
         require(duration and (4500 if step <= 3 else timers[-1]) <= int(duration[1]) <= 8500,
                 "Invalid suspend round trip")
         elapsed.append(int(duration[1]))
+        if core:
+            samples.append(core_sample(events))
+            expect(f"shiba-ram-init: watchdog step={step} before={samples[0][2]} "
+                   f"after={samples[-1][2]}")
+            interval = (samples[-1][0] - samples[0][0]) / 1_000_000
+            require(abs(interval - elapsed[-1]) < 100, "Samples do not bracket suspend")
+            drops.append(countdown(samples))
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
-    return {"watchdog_feeds": len(feeds), "controls_ms": elapsed[:3],
+    watchdog = ({"stage_reloads": len(drops), "countdown_ticks": drops} if core else
+                {"watchdog_feeds": len(feeds)})
+    return {**watchdog, "controls_ms": elapsed[:3],
             "timer_ms": timers, "round_trip_ms": elapsed[3:]}
 
 

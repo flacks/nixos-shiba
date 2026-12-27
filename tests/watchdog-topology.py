@@ -15,8 +15,9 @@ assert fixture.count('/* ACTUAL_SOURCE */') == 1
 with tempfile.TemporaryDirectory(prefix='shiba-watchdog-topology-') as directory:
     c = Path(directory) / 'test.c'; exe = Path(directory) / 'test'
     c.write_text(fixture.replace('/* ACTUAL_SOURCE */', source))
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-misleading-indentation',
-                    '-Wno-sign-compare', '-fsanitize=undefined', '-fno-sanitize-recover=all',
-                    str(c), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    for ram in (0, 1):
+        subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-misleading-indentation',
+                        '-Wno-sign-compare', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                        f'-DCONFIG_SHIBA_RAM_S2IDLE_TEST={ram}', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)

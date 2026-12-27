@@ -54,6 +54,37 @@ static long now_ms(void)
 	return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+#ifdef SHIBA_CORE_WATCHDOG
+#define WDT "/sys/class/watchdog/watchdog0/"
+
+static int acquire_watchdog(void)
+{
+	if (mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, NULL) ||
+	    !read_attr(WDT "identity", "S3C2410 Watchdog\n") ||
+	    !read_attr(WDT "timeout", "60\n") || !read_attr(WDT "nowayout", "1\n") ||
+	    !read_attr(WDT "state", "inactive\n") || !access("/dev/watchdog1", F_OK))
+		return -1;
+	/* Own it until reboot. Only reload between stages. */
+	return open("/dev/watchdog0", O_WRONLY | O_CLOEXEC);
+}
+
+static int time_left(void)
+{
+	char buf[4];
+	int fd = open(WDT "timeleft", O_RDONLY);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf));
+	close(fd);
+	if (n != 3 || buf[2] != '\n' || buf[0] < '0' || buf[0] > '9' ||
+	    buf[1] < '0' || buf[1] > '9')
+		return -1;
+	return (buf[0] - '0') * 10 + (buf[1] - '0');
+}
+#endif
+
 static bool run(void)
 {
 	static const struct {
@@ -79,6 +110,12 @@ static bool run(void)
 	    !read_attr("/sys/power/pm_async", "0\n"))
 		return false;
 
+#ifdef SHIBA_CORE_WATCHDOG
+	int watchdog = acquire_watchdog();
+
+	if (watchdog < 0 || !read_attr(WDT "state", "active\n"))
+		return false;
+#endif
 	for (unsigned int i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
 		long start, elapsed;
 		bool idle = !strcmp(stages[i].mode, "none");
@@ -87,11 +124,30 @@ static bool run(void)
 		if (!read_attr(WAKES, i ? stages[i - 1].after : "0\n") ||
 		    !write_attr(TEST, stages[i].mode) || !read_attr(TEST, stages[i].selected))
 			return false;
+#ifdef SHIBA_CORE_WATCHDOG
+		int before, after;
+
+		if (write(watchdog, ".", 1) != 1)
+			return false;
+		before = time_left();
+		if (before < 58 || before > 60)
+			return false;
+#endif
 		start = now_ms();
 		if (start < 0 || !write_attr("/sys/power/state", "freeze"))
 			return false;
 		elapsed = now_ms() - start;
 		dprintf(logfd, "<5>shiba-ram-init: step=%u elapsed_ms=%ld\n", i + 1, elapsed);
+#ifdef SHIBA_CORE_WATCHDOG
+		after = time_left();
+		dprintf(logfd, "<5>shiba-ram-init: watchdog step=%u before=%d after=%d\n",
+			i + 1, before, after);
+		if (after < 45 || after >= before ||
+		    (before - after) * 1000L < elapsed - 1100 ||
+		    (before - after) * 1000L > elapsed + 1100 ||
+		    !read_attr(WDT "state", "active\n"))
+			return false;
+#endif
 		if (elapsed < (idle ? 1900 : 4500) || elapsed > 8500 ||
 		    !read_attr(WAKES, stages[i].after) ||
 		    !read_attr("/sys/devices/system/cpu/online", "0-8\n"))
