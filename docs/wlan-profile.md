@@ -182,14 +182,17 @@ external connectivity through a captive portal.
 
 For the US development handset, this optional step enables Wi-Fi on the
 [paired client kernel](wlan-boot.md) without sending the profile from the
-workstation each time. The boot image still comes from USB. No slot
-change, reflash or replacement of the installed NixOS generation is
-needed. The ordinary development kernel skips this service.
+workstation each time. Provisioning works on the installed root and
+requires no change to a boot partition or the installed generation.
+The ordinary development kernel skips this service.
 
 First pair the kernel, tools, public regulatory database and private
 firmware as described above. Copy the new station closure to the Pixel
 if you have updated it. Use `online` for a first test, then run the
 following on the workstation while the same client kernel is running.
+This sequence assumes a temporary USB boot with **A selected**. On an
+already provisioned [storage boot](handheld.md#wi-fi-storage-trial),
+use only the status command to check the running station.
 
 ```sh
 shiba-wifi run stop
@@ -251,8 +254,8 @@ system. If the only failed unit is `shiba-wifi-boot.service`, inspect
 its status before using `systemctl reset-failed shiba-wifi-boot.service`.
 Clearing the failure does not retry activation.
 
-After a hardware restart into fastboot, `shiba-boot` loads the ordinary
-recovery kernel. It skips the Wi-Fi service. To remove a stale profile
+With A selected in fastboot, `shiba-boot` loads the ordinary recovery
+kernel. It skips the Wi-Fi service. To remove a stale profile
 there, first verify the installed system and USB SSH pin. Check that
 both Wi-Fi units are inactive and that the GC root points at the
 station tools used to provision the profile. On the Pixel as root, run

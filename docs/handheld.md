@@ -7,11 +7,11 @@ Unlocking mounts the installed ext4 root read-write. Stage 2 comes
 from the installed generation, so a normal login and system changes persist.
 Building a new first stage does not upgrade that generation.
 
-**Current recovery path.** After the [GrapheneOS reference boot](#return-from-grapheneos),
-the phone needs the tested v4 NixOS image over USB. Android has replaced
-the NixOS boot image on B. A remains the confirmed Android slot. The
-[System Updater client is paused](#system-updater-pause) on the development
-handset.
+**Current boot path.** The [Wi-Fi build](#wi-fi-storage-trial) runs from
+confirmed slot B. A normal systemd reboot starts the installed system
+with automatic KeyMint unlock and Wi-Fi. A remains successful with
+GrapheneOS, and the [System Updater client is paused](#system-updater-pause).
+The paired USB loader requires A selected.
 
 ## Build
 
@@ -73,9 +73,12 @@ Goodix, brightness readback, high-speed USB and watchdog checks passed.
 All 14 boot-component partition write counters stayed at zero. The separate
 slot trial below used this exact image.
 
-Use the profile variables above, the `lz4` CLI and the December 2026121001
-factory ZIP with its detached signature. Keep the factory images and
-outputs outside Git. This board was checked at base index 3, overlay 18.
+Use the profile variables above, the `lz4` CLI and the signed factory
+ZIP matching the selected slot. The packer recognizes the paired
+archive and vbmeta hashes for `2026121001` and `2026121601`. Both
+audits produced the same merged device tree. The example uses A.
+For B, substitute `2026121601` in both paths. Keep all images and
+audits outside Git. This board was checked at base index 3, overlay 18.
 Requalify the indices, stock tree and release when the installed firmware
 changes. The audit verifies the factory release on the host. It cannot
 identify the running slot on a connected device.
@@ -402,8 +405,8 @@ Goodix, brightness readback and high-speed USB checks passed.
 
 #### Updating B to the automatic reconnect image
 
-The development handset now uses the two-orientation `usb-reconnect-2`
-build in `boot_b`. The trial tag also appears on temporary boots and on
+The first reconnect update installed the two-orientation
+`usb-reconnect-2` build in `boot_b`. The trial tag also appears on temporary boots and on
 the earlier single-orientation build. To identify the running build,
 compare the live kernel notes with the bytes between `__start_notes` and
 `__stop_notes` in the raw Image using offsets relative to `_text` from
@@ -436,7 +439,7 @@ The first USB-Cereal unplug on that storage boot switched the port
 from `armed` to `managing`. With the temporary networkd rule, the host
 regained the route 11 seconds after removal. Pinned SSH returned to
 the same boot, a 1 MiB echo matched and the controller had zero errors.
-The phone keeps the fix across reboots. The workstation loses its
+The fix survived a restart. The workstation loses its
 `/run/systemd/network` rule on restart.
 
 #### Checking slot flags
@@ -628,9 +631,78 @@ After the pause, fastboot still reported A active and successful, B
 unbootable and no snapshot merge. The verified USB kernel started the
 installed encrypted root again. Two further captures matched all 36
 previously measured ranges, including the mixed B above. Pausing the
-client does not repair B. Keep using USB with A selected. At the next
-planned update, let Android complete its update and any merge, then
-requalify both slots before considering another internal installation.
+client did not repair B. The handset used USB with A selected until
+the separate trial below. Future Android updates can replace NixOS
+on B. After an update and any merge, requalify the slots from scratch.
+
+### Wi-Fi storage trial
+
+This trial targeted an unlocked development Pixel with an installed
+encrypted NixOS root. The [paired readback check](#checking-the-newer-b-boot-inputs)
+identified two older B vendor images after a partial Android update.
+Private recovery copies matched the measured ranges. A was selected,
+the boot command was empty and no merge was pending. Fastboot wrote
+`vendor_boot_b` and `vendor_kernel_boot_b` from the verified
+`2026121601` archive. The first write cleared B's unbootable and
+successful flags and set its retry count to three.
+
+A fresh temporary NixOS boot with A selected provided two independent
+reads. All 18 A ranges still matched `2026121001` and all 18 B ranges
+matched `2026121601`. Only the intended two ranges changed. This
+establishes the measured boot inputs for NixOS. Android's shared
+logical partitions, update completion and bootability on B remain
+unverified.
+
+Fastboot then wrote the tested 29,495,296-byte v4 client image to
+`boot_b`, selected B and requested a normal reboot. Both `vbmeta`
+images stayed intact. UART recorded selection of B, a retry decrement
+and a hash mismatch for `boot_b` against the stock Android descriptor.
+The unlocked bootloader continued into Linux. This result depends on
+the development bootloader state.
+
+| Checkpoint | A | B |
+| --- | --- | --- |
+| Before vendor repair | Active, successful, 3 retries | Unbootable, successful bit set, 2 retries |
+| After vendor repair and after writing the kernel | Active, successful, 3 retries | Bootable, unconfirmed, 3 retries |
+| After selection | Successful, 3 retries | Active, unconfirmed, 3 retries |
+| After first normal boot | Successful, 3 retries | Active, unconfirmed, 2 retries |
+| After maintenance confirmation | Successful, 3 retries | Active, successful, 2 retries |
+| After systemd reboot | Successful, 3 retries | Active, successful, 2 retries |
+
+KeyMint opened the installed root without input. Over pinned USB SSH,
+the kernel notes matched the paired client image and the installed
+generation was unchanged. Systemd and the watchdog were healthy,
+the DRM connector reported 1080×2400 and a 1 MiB USB echo matched.
+Two further checks matched all 36 ranges including the full 64 MiB
+`boot_b` with its untouched stock suffix. The metadata disk stayed
+read-only. The [station test](wlan-driver.md#station-on-the-storage-boot)
+ran on this same boot.
+
+For [confirmation](#manual-b-confirmation-experiment), the one-time
+maintenance boot used passphrase recovery. The running kernel matched
+the maintenance build. Fastboot and DevInfo both reported A with three
+tries and B with two. After two matching reads and a private backup,
+the dry run left all 8 KiB intact. Two independent readbacks after
+confirmation showed only the change from `0x0c` to `0x0e` at byte 53.
+
+A plain `systemctl reboot` then started the Wi-Fi kernel directly from
+storage. UART reported `active slot boot ok` for B. Automatic disk unlock
+and Wi-Fi worked again. The generation, kernel notes, read-only DevInfo
+and both retry counts matched expectations. The confirmation interface
+was absent. Two fresh reads matched all 36 expected ranges. Repacking
+with the newer factory audit reproduced both the installed image and
+the temporary maintenance image byte for byte.
+
+A second `systemctl reboot` started with the Wi-Fi station still
+connected on B. The host driver stopped its MSI receiver, reported
+zero remaining mappings and restored the receiver state. UART showed
+one new kernel and no fastboot command. The station rejoined after
+automatic unlock. Both slots retained their flags and retry counts.
+
+These were warm restarts with USB-Cereal attached. A confirmed B no
+longer has retry-based fallback. Keep the successful Android slot
+available and retain an independent recovery image. The paired USB
+loader checks for A before restarting NixOS and again in fastboot.
 
 ### Manual B confirmation experiment
 
@@ -647,7 +719,7 @@ two independent direct reads matched the pre-write backup except for byte
 53 changing from `0x0c` to `0x0e`. A normal systemd reboot entered the
 original kernel from storage. It had no maintenance attribute, both slots
 remained successful and all 36 measured image ranges matched the installed
-trial. The phone still needs the LUKS passphrase at startup.
+trial. That build needed the LUKS passphrase at startup.
 
 The normal kernel keeps LUN 3 read-only. The optional maintenance kernel
 adds a privileged one-use confirmation interface to that same storage
@@ -673,7 +745,7 @@ The two packer modes reject each other's kernel. Use this image only with
 Recheck the selected slot, retry budget and update state in fastboot and
 again from the phone. The USB image cannot establish that the installed
 image worked. Require independent evidence from a normal B boot, including
-the expected generation, on-screen unlock, working display and USB, and a
+the expected generation, successful disk unlock, working display and USB, and a
 healthy systemd and watchdog. Revalidate the installed image against that
 boot's digest and the other 35 factory ranges.
 
@@ -696,7 +768,7 @@ There is no boot service or automatic invocation.
 Both requests require the physical-root grant, the reviewed disk and
 partition, two matching fresh reads, and an exact digest match. A must be
 inactive and successful with flags `0x0a` and two or three tries. The
-three-try case passed the synthetic transaction tests only. B must
+Wi-Fi build confirmation exercised three tries on A. B must
 be active and unconfirmed with one to three tries remaining and
 `fastboot_ok` set. The only permitted change is bit 1 at byte 53
 (`0x0c` to `0x0e`). The transport admits only the
@@ -3844,9 +3916,16 @@ each). Copy `image` and `bytes` from the packer report, `usb_port` and
 a newline. Run `shiba-boot --check` offline, then `shiba-boot` to wait
 up to two minutes for that phone. Recheck the pairing after changing
 ports or updating firmware. The host still needs the handset to enter
-bootloader fastboot. An ordinary power-on still selects GrapheneOS A.
+bootloader fastboot. Ordinary boots follow the selected slot.
 
 #### Button-free restart from NixOS
+
+The paired USB loader requires **A selected, successful and bootable**.
+Entering fastboot can consume an attempt on an unconfirmed B before the
+host checks the slot. Both `--ready` and `--restart` read the slot flags
+over pinned SSH on the running boot and refuse an incompatible state
+before requesting a restart. Keep `shiba-slot-status.sh` next to
+`shiba-boot.py`. The independent checks in fastboot still apply.
 
 With the paired workstation connected, use `shiba-boot --ready` for a
 read-only check. Run `shiba-boot --restart` to perform one complete cycle.
@@ -3928,7 +4007,7 @@ one bootloader request, one new kernel and one switch to the installed
 root. KeyMint unlocked the root without a passphrase. Independent checks
 confirmed a new boot ID, the expected SSH identities, the same LUKS
 header and two matching readbacks of all 36 boot ranges. Both slots
-retained their flags. B remains mixed and marked unbootable.
+retained their flags. B was still mixed and marked unbootable then.
 
 #### Installed root test
 

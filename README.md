@@ -9,7 +9,7 @@ Google Pixel 8 ("Shiba", Zuma/Tensor G3). The kernel source is in
 The [handheld profile](docs/handheld.md) has booted the installed NixOS
 system from internal storage on the development Pixel. A normal restart
 loaded the kernel and embedded initrd from `boot_b`. The encrypted root
-and the installed generation live on `nixos-root`. USB boot remains available.
+and the installed generation live on `nixos-root`.
 
 - Stage 1 checks the provisioned layout, grants writes to `nixos-root`,
   and offers a Goodix touch keyboard and authenticated USB SSH for LUKS.
@@ -20,12 +20,12 @@ and the installed generation live on `nixos-root`. USB boot remains available.
 - Stage 2 runs systemd with the inherited display, Shoreline backlight,
   USB networking and watchdog handoff.
 - The [Wi-Fi client kernel](docs/wlan-driver.md#starting-a-station) joins
-  a US network on the installed system after USB boot. It needs private
-  firmware and a [workstation profile](docs/wlan-profile.md). Choose
+  a US network after either a USB boot or a normal boot from B. Use
+  private firmware and a [workstation profile](docs/wlan-profile.md). Choose
   local IPv4, internet access or [automatic startup after disk
   unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
   remains the management connection.
-- On the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
+- With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed
   NixOS system returns with a new boot ID. Use `shiba-boot --ready` to
@@ -56,16 +56,16 @@ and the installed generation live on `nixos-root`. USB boot remains available.
   key release while the bootloader remains unlocked.
 - The read-only RAM profiles remain available for recovery and experiments.
 
-**The development handset currently uses USB boot for NixOS.** A GrapheneOS
-reference boot replaced the NixOS image on B with a partial Android update.
-A remains the confirmed Android slot, and B is marked unbootable. The
-System Updater client is paused on this development device. Keep A selected
-and use the tested NixOS USB image to reach the installed encrypted root.
-On the paired workstation, use [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
-for unattended NixOS restarts or [`shiba-boot --from-android`](docs/handheld.md#return-from-grapheneos-a)
-after unlocking the reviewed GrapheneOS build for USB debugging.
-Review the [slot status and update notes](docs/handheld.md#slot-ownership)
-before changing images.
+**The development Pixel boots Mobile NixOS from [confirmed slot B](docs/handheld.md#wi-fi-storage-trial).**
+A plain `systemctl reboot` on the phone returned to NixOS, unlocked the
+encrypted root with KeyMint and rejoined Wi-Fi automatically. No workstation
+loader or passphrase was needed. The bootloader is unlocked. Keep a
+passphrase recovery image available.
+
+GrapheneOS A remains successful with its System Updater paused. The paired
+USB loader requires A selected. Read the [slot history](docs/handheld.md#slot-ownership)
+before changing boot images or resuming Android updates. An Android update
+can overwrite NixOS on B.
 
 NixOS [read the Wi-Fi PCI configuration](docs/wlan-pcie.md#pixel-8-inventory-result)
 at `01:00.0`. The Broadcom device `14e4:4444` reports subsystem

@@ -3,8 +3,9 @@
 These USB instructions require **slot A selected, successful and bootable**.
 Check the [slot flags](handheld.md#checking-slot-flags) first. A restart
 into fastboot can cost an unconfirmed B a boot attempt even without a
-USB transfer. Leave a pending [storage trial](handheld.md#slot-ownership)
-running.
+USB transfer. Leave an unconfirmed B running until the next slot decision.
+For a normal restart of the [confirmed Wi-Fi build](handheld.md#wi-fi-storage-trial)
+on B, use `systemctl reboot` as root on the phone.
 
 Use the workstation's `shiba-boot` command with the Pixel connected over USB.
 These commands load one temporary kernel and boot the installed NixOS root.
@@ -13,7 +14,7 @@ They leave both boot slots unchanged. Follow the
 activate Wi-Fi after boot or
 [provision automatic startup](wlan-profile.md#automatic-startup-after-unlock).
 A provisioned client needs no workstation Wi-Fi commands to join.
-Before restarting a connected client, run `shiba-wifi run stop` and
+Before switching kernels over USB, run `shiba-wifi run stop` and
 `shiba-wifi run deactivate`.
 
 ## Choose the current and next kernel

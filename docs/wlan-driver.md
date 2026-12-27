@@ -232,3 +232,25 @@ Pixel and 408 Mbit/s to it. The Wi-Fi counters showed zero RX or TX
 errors or drops on all three boots. DNS lookup, time synchronization
 and an HTTPS request bound to `wlan0` also passed on each boot. These
 measurements cover short sessions on one network.
+
+### Station on the storage boot
+
+On three [normal B boots](handheld.md#wi-fi-storage-trial), the
+provisioned station started after automatic disk unlock. The workstation
+sent no network profile. The same local peer measured four seconds per
+direction, with each receiver reporting the delivered TCP rate.
+
+| Boot | Sample | From Pixel | To Pixel |
+| --- | --- | ---: | ---: |
+| First trial | Automatic join | 780 Mbit/s | 884 Mbit/s |
+| First trial | Forced reconnect | 665 Mbit/s | 926 Mbit/s |
+| Confirmed B | Automatic join | 540 Mbit/s | 881 Mbit/s |
+| Confirmed B | Forced reconnect | 503 Mbit/s | 873 Mbit/s |
+| Restart while connected | Automatic join | 577 Mbit/s | 872 Mbit/s |
+
+Wi-Fi reported zero RX and TX errors and drops after each test.
+DNS, time synchronization and HTTPS on `wlan0` passed. The management
+route stayed on USB. On each of the first two boots, 25 rounds of
+`networkctl` and station dumps returned one connected station on `wlan0` and none on
+`aware_nmi0`. Kernel taint stayed unchanged. Long idle and suspend
+behavior remain untested with this setup.
