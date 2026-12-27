@@ -314,6 +314,113 @@ steady during all three station restarts and rose from two to three
 between the second restart and its post-traffic check. The cause of
 that drop is unknown. All 36 boot ranges and both slot records matched.
 
+### Restart the radio and PCIe host on the installed root
+
+This opt-in USB trial exercises the BCM4398 while Mobile NixOS runs
+from the encrypted disk. Keep USB management connected. Use the US
+development handset and the [private development root
+inputs](handheld.md#development-root-unlock). Start with a healthy
+system and verified recovery image. The ordinary client still allows a
+single hardware activation per boot.
+
+Build the awake kernel on an AArch64 builder and pack it privately.
+
+```sh
+umask 077
+rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.developmentRootRamdisk")
+kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.wlanAwakeKernel")
+python3 -B tests/handheld-image.py --wlan-awake "$kernel" "$rd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --wlan-awake --kernel "$kernel" --ramdisk "$rd/initrd" \
+  --v4-audit "$audit" --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/wlan-awake.img"
+```
+
+Use a one-time USB boot on the verified Pixel. Keep the normal image,
+kernel pin and station pairing intact. The [ordinary loader](wlan-boot.md)
+checks for slot A and its paired image. Do not repoint it at this
+trial or select another slot to pass those checks. The awake kernel
+presents `/sys/kernel/shiba_wifi_awake` and omits
+`/sys/kernel/shiba_wifi_activate`, so the provisioned boot service
+stays inactive. Verify the new boot over pinned USB SSH, including the
+running kernel configuration, installed generation and idle PCI host.
+
+On the workstation use the [station tools, firmware and regulatory
+database](wlan-profile.md#reuse-the-private-boot-pairing) already paired
+with this phone. The workstation must have its own saved development
+network. These Bash commands interrupt Wi-Fi. Stop at the first error.
+
+```bash
+set -eu
+pair=$HOME/.local/share/pixel8-shiba-usb/wlan-client-1
+client=(--kernel "$kernel" --tools "$(readlink -f "$pair/tools")")
+assets=(--country US --firmware "$pair/firmware" --regdb "$(readlink -f "$pair/regdb")")
+n=1
+shiba-wifi run awake-start --round "$n" "${client[@]}" "${assets[@]}"
+shiba-wifi run online "${client[@]}"
+shiba-wifi run status "${client[@]}"
+# Run the traffic check with a trusted LAN peer here.
+shiba-wifi run stop "${client[@]}"
+shiba-wifi run awake-stop --round "$n" "${client[@]}"
+```
+
+Increment `n` after each verified stop. The kernel accepts at most
+eight rounds per boot. Only the first round binds the platform
+driver. Subsequent rounds use the retained PHY calibration and train a
+fresh link. Each start stages the five private firmware files in RAM,
+verifies the public regulatory database and restores the firmware
+search path. Each stop releases DHD before removing PCI devices. The
+kernel requires interrupt delivery, a completed DMA drain, restored
+PCI configuration and PHY isolation before accepting another start.
+
+If a transition fails, save the diagnostic output privately and
+restart normally from the confirmed storage image. Avoid retrying
+a partial shutdown or manually clearing the attempt marker. The
+handset credential stays in place. System suspend remains disabled.
+
+#### Installed-root radio results
+
+Two temporary USB boots used the same awake image. On the first, eight
+activations produced eight distinct interfaces. Each joined the US
+network, obtained an IPv4 route and link DNS, resolved a name, fetched
+HTTPS headers over Wi-Fi and transferred TCP data in both directions.
+Rounds 2 and 8 also completed a forced disconnect and reassociation.
+All eight shutdowns reported interrupt delivery, DMA drain, radio
+release, PCI removal and restored configuration. UART and the idle
+counter agreed. The PMU request stayed set as expected. No endpoint
+PME needed acknowledgement on these boots.
+
+The first run transferred 1.70 GB from the handset and 1.69 GB to it.
+All 181 independent USB checks completed direct UFS reads of a known
+boot block while the encrypted root remained mounted. The interface
+reported zero RX and TX errors and no RX drops. Its TX drop counter
+reached two on round 2 and one on round 8. All other rounds recorded
+zero TX drops. The counts cover the entire interface lifetime up to
+the end of the traffic test, including the reconnect.
+
+The second boot completed two more activations and clean shutdowns.
+We ran two transfers per activation with no concurrent storage reads.
+Both interfaces reported zero errors and drops. For comparison we
+loaded the unchanged, normally installed B image once through fastboot
+and also started it from storage. Both USB and storage boots kept
+USB-Cereal connected. The numbers below are ranges in Mbit/s from
+the Pixel's perspective.
+
+| Kernel and boot path | Transfer pairs | Sent | Received |
+| --- | ---: | ---: | ---: |
+| Awake USB, repeated storage reads | 8 | 385–440 | 403–436 |
+| Awake USB, no concurrent reads | 4 | 372–412 | 408–421 |
+| Ordinary B image via USB | 2 | 374–421 | 411–448 |
+| Ordinary B image from storage | 4 | 357–726 | 874–920 |
+
+Receive rates were lower on every USB boot, including the ordinary
+image without retraining. Send rates overlapped. One storage test
+sent at 357 Mbit/s with concurrent reads and the other three reached
+607–726 Mbit/s. The cause of the receive gap is still open.
+
+Both returns to storage restored automatic unlock and Wi-Fi startup.
+The provisioned files, slot records, misc state and 36 measured boot
+ranges were unchanged.
+
 ### Limits of the installed kernel
 
 These checks covered userspace on an awake phone. The installed image

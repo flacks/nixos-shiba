@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the USB radio scripts against synthetic sysfs, firmware and services."""
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import unittest
+from unittest.mock import Mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+activation = runpy.run_path(str(ROOT / "tests/wlan-activation.py"))
+awake = runpy.run_path(str(ROOT / "tools/shiba-wlan-awake.py"))
+wifi = activation["wifi"]
+client = activation["client"]
+regdb = activation["regdb"]
+
+# The host fixture never touches real system services, controls or firmware.
+MODEL = r"""
+set -eu
+id() { echo 0; }
+stat() {
+    case "$2" in
+        %T) echo tmpfs ;;
+        %u:%a) echo 0:700 ;;
+        *) command stat "$@" ;;
+    esac
+}
+dmesg() { cat "$root/log"; }
+systemctl() {
+    if test "$fault" = busy; then echo active; else echo inactive; fi
+}
+iw() {
+    test "$*" = 'reg reload'
+    test "$fault" != reload
+}
+printf() {
+    case "$1" in
+        '13120000.pcie\n')
+            ln -s "$driver" "$port/driver"
+            echo bind >>"$root/ops" ;;
+        'start\n'|'restart\n')
+            test "$fault" != train
+            ln -s "$root/bridge" "$pci/0000:00:00.0"
+            ln -s "$root/radio" "$pci/0000:01:00.0"
+            echo "${1:0:-2}" >>"$root/ops"
+            echo 'MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0' >>"$root/log" ;;
+        'US\n')
+            test "$fault" != probe
+            test "$(cat "$param")" = "$fw"
+            test "$(stat -c %a "$fw")" = 700
+            test "$(find "$fw" -type f -perm 0400 | wc -l)" = 5
+            test "$(find "$fw" -type l | wc -l)" = 2
+            mkdir "$root/sys/bus/pci/drivers/pcieh"
+            ln -s "$root/sys/bus/pci/drivers/pcieh" "$root/radio/driver"
+            ln -s "$root/phy" "$root/sys/class/net/wlan0"
+            touch "$root/radio/msi_irqs/1"
+            echo US >>"$root/ops"
+            if test "$fault" != country; then echo 'shiba wlan: firmware country verified' >>"$root/log"; fi
+            echo 'shiba wlan: activation complete' >>"$root/log" ;;
+        'stop\n')
+            if test /proc/self/fd/1 -ef "$radio"; then
+                echo release >>"$root/ops"
+                test "$fault" != release || return 1
+                rmdir "$root/sys/bus/pci/drivers/pcieh"
+                rm "$root/radio/driver" "$root/sys/class/net/wlan0"
+                if test "$fault" != irq; then rm "$root/radio/msi_irqs/1"; fi
+                echo 'shiba wlan: radio released' >>"$root/log"
+            else
+                test /proc/self/fd/1 -ef "$port/link"
+                echo stop >>"$root/ops"
+                rm "$pci"/0000:*
+                echo 'MSI receiver stopped hwirq=471 mapped=0 restored=1' >>"$root/log"
+                if test "$fault" != drain; then
+                    echo "radio cycle=$number irq=1 drained=1 restored=1" >>"$root/log"
+                fi
+                if test "$fault" != idle; then echo "$number" >"$port/ram_idle"; fi
+            fi ;;
+    esac
+    command printf "$@"
+}
+"""
+
+
+class Awake(unittest.TestCase):
+    def setUp(self):
+        self.base = activation["Activation"]()
+        self.addCleanup(self.base.doCleanups)
+        self.base.setUp()
+        self.base.fixture()
+        self.root = self.base.root
+        (self.root / "sys/kernel/shiba_wifi_activate").rename(self.root / "sys/kernel/shiba_wifi_awake")
+        (self.root / "radio/msi_irqs/1").unlink()
+        self.base.mkdir("sys/class/ieee80211")
+        self.base.write("bridge/vendor", b"0x144d\n")
+        self.base.write("bridge/device", b"0xa5a5\n")
+        self.log = self.base.write("log")
+        self.ops = self.base.write("ops")
+        self.payload = wifi["activation"](self.base.args, client)[1]
+
+    def run_script(self, action, number=1, *, fault="", fail=False):
+        command = awake["operation"](action, number, wifi["RADIO_GUARD"],
+                                     wifi["activation_stage"](regdb, client) if action == "start" else "")
+        command = command.replace(str(client.with_name("iw")), "iw")
+        command = re.sub(r"(?<!\w)/(sys|run|proc|nix)(?=/|\))",
+                         lambda m: str(self.root) + m[0], command)
+        payload = self.payload if action == "start" else b""
+        result = subprocess.run(["bash", "-c", MODEL + command], input=payload, timeout=15,
+                                env={"root": str(self.root), "fault": fault, "PATH": os.environ["PATH"]},
+                                capture_output=True)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(self.base.path.read_bytes(), self.base.original)
+        self.assertFalse(list((self.root / "run").glob("shiba-fw.*")))
+        self.assertEqual(bool(result.returncode), fail, result.stderr)
+
+    def relay(self, action, number=1):
+        script = Mock(spec=Path)
+        script.__str__ = Mock(return_value=str(client))
+        script.read_bytes.return_value = b"station"
+        script.with_name.return_value = client.with_name("iw")
+        boot = {"installed": lambda *_: "5" * 36, "installed_ssh": lambda _: ["fake"], "run": None}
+        self.base.args.round = number
+        return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"}, self.root,
+                                     script, action, self.base.get, self.base.remote, args=self.base.args)
+
+    def test_relay(self):
+        with (self.root / "config").open("a") as stream:
+            stream.write("CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n")
+        self.assertTrue(self.relay("awake-start", 2)["activated"])
+        command, data = self.base.remote.call_args.args
+        self.assertEqual(data, self.payload)
+        self.assertIn("number=2", command[-1])
+        self.assertIn("shiba_wifi_awake", command[-1])
+        self.base.remote.side_effect = [
+            activation["notes"], b'{"ok":true,"active":false,"associated":false,"ipv4":false}', b""]
+        self.assertFalse(self.relay("awake-stop", 2)["activated"])
+        command, data = self.base.remote.call_args.args
+        self.assertFalse(data)
+        self.assertIn("ram_idle", command[-1])
+        self.assertNotIn("reg reload", command[-1])
+        self.base.get.assert_not_called()
+
+    def test_relay_separation(self):
+        for action in ("awake-start", "awake-stop"):
+            with self.assertRaises(ValueError):
+                self.relay(action)
+        with (self.root / "config").open("a") as stream:
+            stream.write("CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n")
+        for action in ("provision", "unprovision", "cycle", "activate", "deactivate"):
+            with self.assertRaises(ValueError):
+                self.relay(action)
+        with (self.root / "config").open("a") as stream:
+            stream.write("CONFIG_SUSPEND=y\n")
+        with self.assertRaises(ValueError):
+            self.relay("awake-start")
+        self.base.get.assert_not_called()
+        self.base.remote.assert_not_called()
+
+    def test_repeat(self):
+        for n in range(1, 9):
+            self.run_script("start", n)
+            self.run_script("stop", n)
+        self.assertEqual(self.ops.read_text().split(),
+                         ["bind", "start", "US", "release", "stop"] +
+                         ["restart", "US", "release", "stop"] * 7)
+
+    def test_input(self):
+        for args in (("other", 1), ("start", 0), ("stop", 9), ("start", True), ("start", 1.5)):
+            with self.assertRaises(ValueError):
+                awake["operation"](*args, "", "stage")
+        with self.assertRaises(ValueError):
+            awake["operation"]("start", 1, "", "")
+
+    def test_boot_profile_mismatch(self):
+        self.base.write("sys/kernel/shiba_wifi_activate", mode=0o200)
+        self.run_script("start", fail=True)
+        self.assertFalse(self.ops.read_bytes())
+
+    def test_drain_sequence(self):
+        self.run_script("start")
+        self.run_script("stop")
+        self.log.write_bytes(self.log.read_bytes().replace(b"cycle=1", b"cycle=3"))
+        self.run_script("start", 2, fail=True)
+        self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US", "release", "stop"])
+
+    def test_wrong_order(self):
+        self.run_script("start", 2, fail=True)
+        self.run_script("stop", fail=True)
+        self.run_script("start")
+        self.run_script("stop", 2, fail=True)
+        self.run_script("stop")
+        self.run_script("start", fail=True)
+        self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US", "release", "stop"])
+
+    def test_profile_and_station(self):
+        self.run_script("start", fault="busy", fail=True)
+        self.base.write("run/shiba-station/profile")
+        self.run_script("start", fail=True)
+        self.assertFalse(self.ops.read_bytes())
+
+    def test_active_network(self):
+        self.run_script("start")
+        self.base.write("phy/flags", b"0x1003\n")
+        self.run_script("stop", fail=True)
+        self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US"])
+
+    def test_bad_upload(self):
+        self.payload[65] ^= 1
+        self.run_script("start", fail=True)
+        self.assertFalse(self.ops.read_bytes())
+
+    def test_failed_country_check_unwinds_and_latches(self):
+        self.run_script("start", fault="country", fail=True)
+        self.run_script("start", 2, fail=True)
+        self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US", "release", "stop"])
+
+    def test_failed_reload(self):
+        self.run_script("start", fault="reload", fail=True)
+        self.run_script("start", fail=True)
+        self.assertFalse(self.ops.read_bytes())
+
+    def test_failed_release(self):
+        self.run_script("start")
+        self.run_script("stop", fault="release", fail=True)
+        self.run_script("stop", fail=True)
+        self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US", "release"])
+
+    def test_leftover_irq(self):
+        self.run_script("start")
+        self.run_script("stop", fault="irq", fail=True)
+        self.assertEqual(self.ops.read_text().split(), ["bind", "start", "US", "release"])
+
+    def test_missing_drain(self):
+        self.run_script("start")
+        self.run_script("stop", fault="drain", fail=True)
+
+    def test_idle_count(self):
+        self.run_script("start")
+        self.run_script("stop", fault="idle", fail=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

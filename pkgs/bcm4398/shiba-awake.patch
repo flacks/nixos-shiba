@@ -1,0 +1,18 @@
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -15632 +15632,10 @@
+-	    g_dhd_pub || dhd_found || dhd_pm_notifier_registered ||
++	    g_dhd_pub || dhd_found ||
++#ifdef CONFIG_PM_SLEEP
++	    dhd_pm_notifier_registered ||
++#endif
++#ifdef ARP_OFFLOAD_SUPPORT
++	    dhd_inetaddr_notifier_registered ||
++#endif
++#if defined(CONFIG_IPV6) && defined(IPV6_NDO_SUPPORT)
++	    dhd_inet6addr_notifier_registered ||
++#endif
+@@ -15726 +15735 @@
+-	__ATTR(shiba_wifi_activate, 0200, NULL, shiba_activate);
++	__ATTR(shiba_wifi_awake, 0200, NULL, shiba_activate);

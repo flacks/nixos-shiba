@@ -311,6 +311,7 @@ Run the station, relay and activation checks with synthetic data.
 python3 -IB tests/wlan-station.py
 python3 -IB tests/wlan-relay.py
 python3 -IB tests/wlan-activation.py
+python3 -IB tests/wlan-awake.py
 python3 -IB tests/wlan-station-cycle.py
 python3 -IB tests/wlan-boot-service.py
 ```

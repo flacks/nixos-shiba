@@ -197,7 +197,7 @@ def verify_stock(audit):
 
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
-                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False):
+                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
@@ -206,7 +206,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                                           reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
                                           storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
                          wlan_transport=wlan_transport, wlan_msi_preflight=wlan_msi_preflight,
-                         wlan_client=wlan_client, wlan_attach=wlan_attach)
+                         wlan_client=wlan_client, wlan_attach=wlan_attach, wlan_awake=wlan_awake)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -331,8 +331,15 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                 if name not in symbols:
                     raise ValueError("Missing DHD driver")
                 offset(name)
-            if b"pcieh\0" not in raw or b"shiba_wifi_activate\0" not in raw:
+            activation = b"shiba_wifi_awake\0" if wlan_awake else b"shiba_wifi_activate\0"
+            if b"pcieh\0" not in raw or activation not in raw:
                 raise ValueError("Missing DHD activation")
+            if wlan_awake and b"shiba_wifi_activate\0" in raw:
+                raise ValueError("Unexpected automatic activation")
+            if wlan_awake and (b"shiba wlan: radio released" not in raw or
+                               b"radio cycle=%u irq=1 drained=1 restored=1" not in raw or
+                               "dev_attr_ram_idle" not in symbols):
+                raise ValueError("Missing DHD teardown")
             if not wlan_attach and b"firmware country verified" not in raw:
                 raise ValueError("Missing DHD regulatory check")
         elif (any(s.startswith(("dhd_", "dhdpcie_", "bcmdhd_")) for s in symbols) or
@@ -343,6 +350,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     for name in ("shiba_tcpm_driver", "dwc3_handoff_set_role", "shiba_tcpc_irq_thread"):
         if (name in symbols) != (reconnect or ufs_ready or ufs_geometry or storage_probe or reader):
             raise ValueError("Unexpected USB reconnect driver")
+    if not wlan_awake and b"shiba_wifi_awake\0" in raw:
+        raise ValueError("Unexpected awake activation")
     if ("shiba_ufs_ready_test" in symbols) != ufs_ready or (b"shiba-ufs-ready: begin=" in raw) != ufs_ready:
         raise ValueError("Unexpected UFS readiness diagnostic")
     if ufs_ready:
@@ -465,7 +474,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
              keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
-             wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False):
+             wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False):
     if wlan_pci_test and (wlan_host or not (development_root and wlan_release_test)):
         raise ValueError("PCI discovery requires the WLAN release profile")
     storage_follow = storage_follow or keymint_stage or development_root
@@ -478,7 +487,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
                          wlan_transport=wlan_transport, wlan_msi_preflight=wlan_msi_preflight,
-                         wlan_client=wlan_client, wlan_attach=wlan_attach)
+                         wlan_client=wlan_client, wlan_attach=wlan_attach, wlan_awake=wlan_awake)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
@@ -528,6 +537,8 @@ if __name__ == "__main__":
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--wlan-client", action="store_true",
                          help="USB-only Wi-Fi station with private firmware supplied after unlock")
+    profile.add_argument("--wlan-awake", action="store_true",
+                         help="exercise Wi-Fi hardware restarts on the awake installed root")
     profile.add_argument("--wlan-attach", action="store_true",
                          help="USB-only DHD attachment without firmware or endpoint DMA")
     profile.add_argument("--wlan-msi-preflight", action="store_true",
@@ -598,7 +609,7 @@ if __name__ == "__main__":
         args.development_root = True
     if args.wlan_msi_preflight:
         args.wlan_transport = True
-    if args.wlan_attach:
+    if args.wlan_attach or args.wlan_awake:
         args.wlan_client = True
     if args.wlan_transport or args.wlan_client:
         args.wlan_host = True
@@ -620,7 +631,7 @@ if __name__ == "__main__":
                    wlan_retain_test=args.wlan_retain_test or args.wlan_release_test,
                    wlan_release_test=args.wlan_release_test, wlan_host=args.wlan_host,
                    wlan_transport=args.wlan_transport, wlan_msi_preflight=args.wlan_msi_preflight,
-                   wlan_client=args.wlan_client, wlan_attach=args.wlan_attach,
+                   wlan_client=args.wlan_client, wlan_attach=args.wlan_attach, wlan_awake=args.wlan_awake,
                    side_keys=args.side_keys, gauge=args.gauge, wlan_pci_test=args.wlan_pci_test) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),

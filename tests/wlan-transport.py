@@ -17,7 +17,7 @@ MODELS = Path(__file__).resolve().with_name("wlan-reference")
 DRIVERS = Path("drivers/soc/samsung")
 
 
-def prepare(kernel, work, ram, restart):
+def prepare(kernel, work, cycles, restart):
     # Keep the actual driver headers unchanged. Only their external includes
     # are empty since the models supply the relevant Linux and DWC interfaces.
     driver = work / DRIVERS
@@ -45,11 +45,13 @@ def prepare(kernel, work, ram, restart):
     bind = host.rindex("\n#if", driver, host.index(".pm = &shiba_host_pm,", driver)) + 1
     finish = host.index("#endif", bind) + len("#endif")
     attrs = ""
-    if ram:
-        for name in ("link_store", "ram_idle_show"):
-            attr = re.search(r"^static ssize_t " + name + r"\(.*?\n\}", host, re.S | re.M)
-            assert attr, name
-            attrs += attr[0] + "\n"
+    if cycles:
+        # Keep the kernel's own guard around the idle counter. In particular
+        # an awake build must expose it without any RAM options defined.
+        link = re.search(r"^static ssize_t link_store\(.*?\n\}", host, re.S | re.M)
+        idle = re.search(r"^#if[^\n]+\nstatic ssize_t ram_idle_show\(.*?\n\}", host, re.S | re.M)
+        assert link and idle
+        attrs = link[0] + "\n" + idle[0] + "\n#endif\n"
     if restart:
         idle = (kernel / DRIVERS / "shiba-ram-s2idle.c").read_text()
         count = re.search(r"^#define MAX_ATTEMPTS\s+\d+", idle, re.M)
@@ -59,7 +61,7 @@ def prepare(kernel, work, ram, restart):
     (work / "host-lifetime.h").write_text(
         host[start:end] + host[pm:driver] +
         "static const struct { const struct dev_pm_ops *pm; } registration = {\n" +
-        host[bind:finish] + "\n};\n#ifdef CONFIG_SHIBA_RAM_WLAN_TEST\n" + attrs + "#endif\n")
+        host[bind:finish] + "\n};\n#ifdef TEST_CYCLES\n" + attrs + "#endif\n")
 
 
 def main():
@@ -76,6 +78,7 @@ def main():
     resources = "config SHIBA_RAM_WLAN_RESOURCES" in configs
     attach = "config SHIBA_RAM_WLAN_ATTACH" in configs
     radio = "config SHIBA_RAM_WLAN_RADIO" in configs
+    awake = "config SHIBA_WLAN_AWAKE_TEST" in configs
     dma_variants = [[]]
     variants = [[], ["-DCONFIG_SHIBA_WLAN_CLIENT=1"]]
     if ram:
@@ -101,9 +104,11 @@ def main():
                     variants.append(station)
                     if "config SHIBA_RAM_WLAN_REPEAT" in configs:
                         variants.append(station + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"])
+    if awake:
+        variants.append(["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_AWAKE_TEST=1"])
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        prepare(args.kernel, work, ram, restart)
+        prepare(args.kernel, work, ram or awake, restart)
         for kind, extra in (
             *(("msi", defines) for defines in variants),
             *(("dma", defines) for defines in dma_variants),

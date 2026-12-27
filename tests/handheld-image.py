@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
@@ -18,7 +18,8 @@ pci_test = mode == "--wlan-pci-test"
 vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
-client = mode == "--wlan-client" or attach
+awake = mode == "--wlan-awake"
+client = mode == "--wlan-client" or attach or awake
 host = mode == "--wlan-host" or transport or client
 release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
@@ -268,7 +269,7 @@ with tempfile.TemporaryDirectory() as tmp:
             if host:
                 for option in ("PCIE_DW_HOST", "SHIBA_WLAN_MSI", "SHIBA_WLAN_DMA_PREFLIGHT",
                                "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT",
-                               "SHIBA_WLAN_CLIENT_PREFLIGHT", "PACKET"):
+                               "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET"):
                     line = f"CONFIG_{option}=y\n"
                     altered_config = config.replace(line, "") if line in config else config + "\n" + line
                     (altered / "config").write_text(altered_config)
@@ -302,7 +303,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 markers.append((b"preflight entering PCI setup", "Unexpected DHD attach preflight"))
                 if client:
                     markers.extend((name, "Missing DHD activation") for name in
-                                   (b"pcieh\0", b"shiba_wifi_activate\0"))
+                                   (b"pcieh\0", b"shiba_wifi_awake\0" if awake else b"shiba_wifi_activate\0"))
+                    if awake:
+                        markers.append((b"shiba_wifi_activate\0", "Unexpected automatic activation"))
+                        markers.append((b"shiba wlan: radio released", "Missing DHD teardown"))
+                        markers.append((b"radio cycle=%u irq=1 drained=1 restored=1", "Missing DHD teardown"))
+                    else:
+                        markers.append((b"shiba_wifi_awake\0", "Unexpected awake activation"))
                     if not attach:
                         markers.append((b"firmware country verified", "Missing DHD regulatory check"))
                 else:

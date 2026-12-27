@@ -26,7 +26,11 @@ and the installed generation live on `nixos-root`.
   unlock](docs/wlan-profile.md#automatic-startup-after-unlock). USB
   remains the management connection. On a provisioned phone,
   [restart the station](docs/wlan-profile.md#restart-the-station-on-the-installed-system)
-  with `shiba-wifi run cycle`.
+  with `shiba-wifi run cycle`. An [experimental USB
+  kernel](docs/wlan-driver.md#installed-root-radio-results) completed
+  ten radio starts and full shutdowns across two boots with the
+  encrypted root mounted. The installed kernel still starts the radio
+  once per boot.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8

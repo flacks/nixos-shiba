@@ -94,9 +94,10 @@ def enroll(wpa3):
 
 # Do not pass commands from the network to the shell or print raw remote output.
 ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "stop")
-RADIO = ("activate", "deactivate")
+AWAKE = ("awake-start", "awake-stop")
+RADIO = ("activate", "deactivate") + AWAKE
 PERSIST = ("provision", "unprovision")
-WITH_ASSETS = ("activate", "provision")
+WITH_ASSETS = ("activate", "provision", "awake-start")
 START = ("launch", "online")
 
 
@@ -186,6 +187,28 @@ test -z "$contents"
 
 # A single remote shell owns the link and the temporary firmware path. Each
 # file is framed by its 64-byte hex digest, never placed on a command line.
+FIRMWARE = r"""fw=$(mktemp -d /run/shiba-fw.XXXXXXXX)
+test "$(stat -fc %T "$fw")" = tmpfs
+stage() {
+    digest=$(dd iflag=fullblock bs=64 count=1 status=none)
+    if test "$2" = public; then
+        ln -s "@REGDB@/lib/firmware/$1" "$fw/$1"
+    else
+        dd iflag=fullblock bs="$2" count=1 status=none >"$fw/$1"
+        chmod 400 "$fw/$1"
+        test "$(stat -c %s "$fw/$1")" = "$2"
+    fi
+    test "$(sha256sum "$fw/$1" | cut -d' ' -f1)" = "$digest"
+}
+@STAGE@
+test "$(wc -c)" = 0
+test "$(cat "$param")" = "$original"
+changed=1
+printf %s "$fw" >"$param"
+test "$(cat "$param")" = "$fw"
+@IW@ reg reload >/dev/null
+"""
+
 ACTIVATE = r"""
 test ! -e "$port/driver"
 test ! -L "$port/driver"
@@ -238,26 +261,7 @@ for fn in "$@"; do
 done
 test "$(dmesg | grep -Fc 'MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0')" = 1
 test "$(awk '/GICv3 +471 +Level/{n++} END {print n+0}' /proc/interrupts)" = 1
-fw=$(mktemp -d /run/shiba-fw.XXXXXXXX)
-test "$(stat -fc %T "$fw")" = tmpfs
-stage() {
-    digest=$(dd iflag=fullblock bs=64 count=1 status=none)
-    if test "$2" = public; then
-        ln -s "@REGDB@/lib/firmware/$1" "$fw/$1"
-    else
-        dd iflag=fullblock bs="$2" count=1 status=none >"$fw/$1"
-        chmod 400 "$fw/$1"
-        test "$(stat -c %s "$fw/$1")" = "$2"
-    fi
-    test "$(sha256sum "$fw/$1" | cut -d' ' -f1)" = "$digest"
-}
-@STAGE@
-test "$(wc -c)" = 0
-test "$(cat "$param")" = "$original"
-changed=1
-printf %s "$fw" >"$param"
-test "$(cat "$param")" = "$fw"
-@IW@ reg reload >/dev/null
+@FIRMWARE@
 printf 'US\n' >/sys/kernel/shiba_wifi_activate
 test "$(dmesg | grep -Fc 'shiba wlan: firmware country verified')" = 1
 test "$(dmesg | grep -Fc 'shiba wlan: activation complete')" = 1
@@ -281,19 +285,22 @@ test "$(dmesg | grep -Fc 'MSI receiver stopped hwirq=471 mapped=0 restored=1')" 
 """
 
 
-def activation_script(regdb, client):
+def activation_stage(regdb, client):
     if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-wireless-regdb-[0-9.]+", str(regdb)):
         raise ValueError
     commands = [f"stage {name} {size}" for name, size in layout().items()]
     commands.extend(["stage regulatory.db public", "stage regulatory.db.p7s public"])
-    script = ACTIVATE.replace("@REGDB@", str(regdb)).replace("@IW@", str(client.with_name("iw")))
+    script = FIRMWARE.replace("@REGDB@", str(regdb)).replace("@IW@", str(client.with_name("iw")))
     return script.replace("@STAGE@", "\n".join(commands))
 
 
-def activation(args, client):
+def activation_script(regdb, client):
+    return ACTIVATE.replace("@FIRMWARE@\n", activation_stage(regdb, client))
+
+
+def activation_frames(args):
     if args.country != "US":
         raise ValueError
-    script = activation_script(args.regdb, client)
     payload = bytearray()
     for content in firmware_files(args.firmware).values():
         payload.extend(hashlib.sha256(content).hexdigest().encode())
@@ -301,7 +308,20 @@ def activation(args, client):
     for name in ("regulatory.db", "regulatory.db.p7s"):
         content = (args.regdb / "lib/firmware" / name).read_bytes()
         payload.extend(hashlib.sha256(content).hexdigest().encode())
-    return script, payload
+    return payload
+
+
+def activation(args, client):
+    return activation_script(args.regdb, client), activation_frames(args)
+
+
+def awake_radio(action, args, client):
+    name = Path(__file__).resolve().with_name("shiba-wlan-awake.py")
+    operation = runpy.run_path(str(name))["operation"]
+    start = action == "awake-start"
+    stage = activation_stage(args.regdb, client) if start else ""
+    script = operation(action.removeprefix("awake-"), args.round, RADIO_GUARD, stage)
+    return script, activation_frames(args) if start else b""
 
 
 def station_cycle(client, guard, endpoint, invoke):
@@ -351,6 +371,13 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if (not required.issubset(config.splitlines()) or
             b"CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=y" in config.splitlines()):
         raise ValueError
+    awake = b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y" in config.splitlines()
+    if action in AWAKE:
+        if not awake or b"CONFIG_SUSPEND=y" in config.splitlines():
+            raise ValueError
+    elif awake and (action in PERSIST + RADIO or action == "cycle"):
+        # The temporary profile must never own the installed boot service.
+        raise ValueError
     binding = dict(binding, config_sha256=hashlib.sha256(config).hexdigest())
     if not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", binding["usb_port"]):
         raise ValueError
@@ -361,6 +388,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
              f'test "$(sha256sum {client} | cut -d" " -f1)" = '
              f'{hashlib.sha256(client.read_bytes()).hexdigest()}\n')
     if action in START:
+        if awake:
+            guard += 'test ! -e /run/shiba-station/awake-attempt\n'
         guard += ('test -e /sys/class/net/wlan0/phy80211\n'
                   'test -d /sys/bus/pci/drivers/pcieh\n')
     endpoint = boot["installed_ssh"](directory)
@@ -388,10 +417,14 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         status = checked_report(invoke(endpoint + [guard + f"exec {client} status"], b""))
         if any(status.values()):
             raise ValueError
-        script, payload = activation(args, client) if action == "activate" else (DEACTIVATE, b"")
-        if invoke(endpoint + [guard + RADIO_GUARD + script], payload):
+        if action in AWAKE:
+            script, payload = awake_radio(action, args, client)
+        else:
+            script, payload = activation(args, client) if action == "activate" else (DEACTIVATE, b"")
+            script = RADIO_GUARD + script
+        if invoke(endpoint + [guard + script], payload):
             raise ValueError
-        return {"activated": action == "activate"}
+        return {"activated": action in ("activate", "awake-start")}
     command = guard + f"exec {client} {action}"
     return checked_report(invoke(endpoint + [command], data()), action)
 
@@ -466,6 +499,8 @@ def main():
         description="Uses wlan-client-1 by default. Override all paths together. "
                     "Activation and persistent provisioning require --country US.")
     remote.add_argument("operation", choices=ACTIONS + RADIO + PERSIST)
+    remote.add_argument("--round", type=int, choices=range(1, 9),
+                        help="hardware cycle number for awake-start or awake-stop")
     remote.add_argument("--kernel", type=Path, help="tested kernel output")
     remote.add_argument("--tools", type=Path, help="shiba-station Nix output")
     remote.add_argument("--country", choices=["US"], help="activate only in the US")
@@ -474,7 +509,9 @@ def main():
     args = parser.parse_args()
     if args.action == "run":
         if (args.operation in WITH_ASSETS) != bool(args.country):
-            parser.error("Use --country US only with activate or provision. Both require it.")
+            parser.error("Use --country US with activate, awake-start or provision only.")
+        if (args.operation in AWAKE) != (args.round is not None):
+            parser.error("Use --round 1 through 8 for awake-start and awake-stop only.")
         try:
             paired_paths(args, Path.home() / ".local/share/pixel8-shiba-usb/wlan-client-1")
             result = relay(args)

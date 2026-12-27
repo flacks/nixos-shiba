@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <linux/pci_regs.h>
+#include "radio-model.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -102,7 +103,7 @@ struct shiba_host {
 	struct pci_dev *client;
 	struct pci_driver *client_driver;
 	bool online, closing, lock;
-#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+#ifdef TEST_REPEAT
 	bool ram_failed;
 	unsigned int ram_restarted;
 #else
@@ -114,7 +115,7 @@ struct shiba_host {
 		bool dirty;
 	} undo[11];
 	bool fault, draining, master_attempted, quarantined;
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+#ifdef TEST_RADIO
 	bool radio_irq, radio_drained;
 #else
 	bool attached;
@@ -247,7 +248,7 @@ static int pci_read_config_word(struct pci_dev *d, int pos, u16 *result)
 	return 0;
 }
 
-#ifdef TEST_RAM_ACK_PME
+#ifdef TEST_ACK_PME
 static struct { u32 baseline[64]; } shiba_ep;
 static struct {
 	unsigned int reads, requests, reports, fail_read;
@@ -384,7 +385,7 @@ static void init(void)
 	writel(0x00100002, cfg + PCI_COMMAND);
 	writel(0x008a6805, cfg + 0x58);
 	writel(0x4008, cfg + SHIBA_EP_PMCSR);
-#ifdef TEST_RAM_ACK_PME
+#ifdef TEST_ACK_PME
 	memset(&pme, 0, sizeof(pme));
 	shiba_ep.baseline[SHIBA_EP_PMCSR / 4] = 0x4108;
 #endif
@@ -420,7 +421,7 @@ static void pci_disable_device(struct pci_dev *dev)
 	dev->enabled = false;
 }
 
-#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(CONFIG_SHIBA_RAM_WLAN_RADIO)
+#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(TEST_RADIO)
 static bool pci_dev_msi_enabled(struct pci_dev *dev)
 {
 	return dev->msi_enabled;
@@ -433,8 +434,7 @@ static unsigned int irq_find_mapping(void *domain, unsigned int hwirq)
 }
 #endif
 
-#if defined(CONFIG_SHIBA_RAM_WLAN_ATTACH) || defined(CONFIG_SHIBA_RAM_WLAN_RADIO)
-#define RAM_CLIENT
+#ifdef TEST_CLIENT
 /* Exercise the actual claim checks too, including the host lock and PCI
  * driver's reference. The topology itself is tested in the DMA model.
  */
@@ -727,7 +727,7 @@ static void test_release_failure(void)
 }
 #endif
 
-#ifdef RAM_CLIENT
+#ifdef TEST_CLIENT
 static void prepare_claim(unsigned int cycle)
 {
 	init();
@@ -757,7 +757,7 @@ static void claim_msi(unsigned int cycle)
 	enable_msi();
 }
 
-static void test_ram_claim(unsigned int cycle)
+static void test_claim(unsigned int cycle)
 {
 #define DENY(field, value) do {                                               \
 	__typeof__(field) saved = (field);                                    \
@@ -770,7 +770,7 @@ static void test_ram_claim(unsigned int cycle)
 	prepare_claim(cycle);
 	DENY(h.lock, true);
 	DENY(h.closing, true);
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+#ifdef TEST_RADIO
 	DENY(h.master_attempted, true);
 	DENY(h.radio_irq, true);
 	DENY(h.radio_drained, true);
@@ -779,7 +779,7 @@ static void test_ram_claim(unsigned int cycle)
 #endif
 	DENY(h.draining, true);
 	DENY(shiba_client_released, true);
-#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+#ifdef TEST_REPEAT
 	DENY(h.ram_failed, true);
 #endif
 	DENY(h.ram_passes, cycle ^ 1);
@@ -895,15 +895,15 @@ static void check_pinned(bool idle)
 	assert(port.enabled && h.client == &ep);
 }
 
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+#ifdef TEST_RADIO
 /* Model the full client's successful probe, IRQ callback and explicit
  * removal. A receiver event alone is insufficient proof of delivery.
  */
-static void test_ram_radio(unsigned int cycle)
+static void test_radio(unsigned int cycle)
 {
 	enum { SUCCESS, NO_MASTER, NO_EVENT, NO_IRQ, LATE_IRQ, PENDING, NOT_IDLE,
 	       GATE_ERROR, LOST_DRAIN, LOST_IRQ, LOST_EVENT,
-#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+#ifdef TEST_REPEAT
 	       FAILED_STOP, STALE_COUNT, EXHAUSTED,
 #endif
 	       LIVE_VECTOR };
@@ -948,7 +948,7 @@ static void test_ram_radio(unsigned int cycle)
 			h.radio_irq = false;
 		if (result == LOST_EVENT)
 			h.msi.event = false;
-#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+#ifdef TEST_REPEAT
 		if (result == FAILED_STOP)
 			h.ram_failed = true;
 		if (result == STALE_COUNT)
@@ -961,7 +961,7 @@ static void test_ram_radio(unsigned int cycle)
 		gate_error = result == GATE_ERROR;
 		release();
 		assert(shiba_wlan_client_released() == (result == SUCCESS));
-#ifdef TEST_RAM_ACK_PME
+#ifdef TEST_ACK_PME
 		assert(pme.reads == (result == SUCCESS) && !pme.requests && !pme.reports);
 #endif
 		shiba_client_check_release(&h, &ep);
@@ -971,12 +971,12 @@ static void test_ram_radio(unsigned int cycle)
 	}
 }
 
-#ifdef TEST_RAM_ACK_PME
+#ifdef TEST_ACK_PME
 /* Only acknowledge a pending PME after a clean drain, with the original
  * upper half and the endpoint still owned by the driver. Keep the actual
  * runtime write policy and its internal readback in the path.
  */
-static void test_ram_pme(unsigned int cycle)
+static void test_pme(unsigned int cycle)
 {
 	enum { ACK, BAD_BASELINE, FOREIGN_HIGH, ENABLED, WRONG_STATE, ALL_ONES,
 	       READ_ERROR, DROPPED, REASSERTED, VERIFY_ERROR };
@@ -1114,8 +1114,8 @@ static void test_quiesce(void)
 int main(void)
 {
 	test_guards();
-#ifdef RAM_CLIENT
-#ifdef CONFIG_SHIBA_RAM_WLAN_REPEAT
+#ifdef TEST_CLIENT
+#ifdef TEST_REPEAT
 	const unsigned int cycles = 8;
 
 	/* Even matching counters must not permit a ninth client. */
@@ -1127,7 +1127,7 @@ int main(void)
 	const unsigned int cycles = 2;
 #endif
 	for (unsigned int cycle = 0; cycle < cycles; cycle++)
-		test_ram_claim(cycle);
+		test_claim(cycle);
 #endif
 #ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
 	test_preflight();
@@ -1141,14 +1141,19 @@ int main(void)
 #else
 	test_master();
 	test_quiesce();
-#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO
+#ifdef TEST_RADIO
 	for (unsigned int cycle = 0; cycle < cycles; cycle++)
-		test_ram_radio(cycle);
-	printf("PASS RAM radio claim, IRQ delivery, DMA drain and release on %u enumerations\n",
-	       cycles);
-#ifdef TEST_RAM_ACK_PME
+		test_radio(cycle);
+#ifdef CONFIG_SHIBA_WLAN_AWAKE_TEST
+	const char *mode = "awake";
+#else
+	const char *mode = "RAM";
+#endif
+	printf("PASS %s radio claim, IRQ delivery, DMA drain and release on %u enumerations\n",
+	       mode, cycles);
+#ifdef TEST_ACK_PME
 	for (unsigned int cycle = 0; cycle < cycles; cycle++)
-		test_ram_pme(cycle);
+		test_pme(cycle);
 	puts("PASS drained endpoint PME acknowledgement, foreign fields, read failures and reassertion");
 #endif
 #endif

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the RAM radio DHD activation, IRQ and stop paths against a host model."""
+"""Run the RAM and awake DHD activation, IRQ and stop paths against a host model."""
 
 import argparse
 import os
@@ -19,10 +19,8 @@ MODEL = r"""
 #include <string.h>
 #include <sys/types.h>
 
-#define CONFIG_SHIBA_RAM_WLAN_RADIO 1
 #define IS_ENABLED(x) (x##_VALUE)
 #define CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT_VALUE 0
-#define CONFIG_SHIBA_RAM_WLAN_RADIO_VALUE 1
 #define BUILD_BUG_ON(c) _Static_assert(!(c), #c)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, y) ((x) = (y))
@@ -58,7 +56,7 @@ static struct { char country_abbrev[2], ccode[2]; int rev; } shiba_requested_cou
 static struct { const char *name; } shiba_files[] = {{"one"}, {"two"}};
 static void *g_dhd_pub;
 static int dhd_found, attempts, cleanups, references, files, netrefs, irqs;
-static bool authorized, released, dhd_pm_notifier_registered, cfg, notifier, dispatch;
+static bool authorized, released, client_notifier, cfg, notifier, dispatch;
 enum fault {
     CLEAN, NO_FILE, PROBE, REGISTER, NO_STATION, NO_DRIVER, NO_DATA, NO_ENABLE,
     PRE_RELEASED, UNREGISTER, NO_RELEASE, DRIVER_BOUND,
@@ -131,7 +129,7 @@ static int dhd_wifi_platform_register_drv(void)
     busy();
     if (fault == PROBE)
         return -ENODEV;
-    ep.driver = ep.enabled = ep.drvdata = cfg = dhd_pm_notifier_registered = true;
+    ep.driver = ep.enabled = ep.drvdata = cfg = client_notifier = true;
     g_dhd_pub = &ep;
     dhd_found = 1;
     return 0;
@@ -157,7 +155,7 @@ static void dhd_module_cleanup(void)
     ep.drvdata = fault == DRVDATA;
     g_dhd_pub = fault == STALE_PUB ? &ep : NULL;
     dhd_found = fault == RETAINED_UNIT;
-    dhd_pm_notifier_registered = fault == NOTIFIER;
+    client_notifier = fault == NOTIFIER;
     cfg = fault == WIPHY;
 }
 
@@ -203,6 +201,10 @@ int main(void)
     }
 
     for (fault = PROBE; fault <= WIPHY; fault++) {
+#ifndef MODEL_NOTIFIER
+        if (fault == NOTIFIER)
+            continue;
+#endif
         released = ep.driver = notifier = false;
         attempts = cleanups = shiba_claimed = 0;
         if (fault == PROBE || fault == REGISTER) {
@@ -226,38 +228,83 @@ int main(void)
     station.running = true;
     assert(trigger("stop") == -EIO && notifier);
     busy();
-    puts("RAM DHD radio passed two cycles, IRQ dispatch and failed activation/release checks.");
 }
 """
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("driver", type=Path, help="Patched bcm4398 directory in the RAM kernel build")
-    driver = parser.parse_args().driver
+def driver_code(driver, guard):
     source = (driver / "dhd_linux.c").read_text()
     pci = (driver / "dhd_pcie_linux.c").read_text()
     country = source.index("static bool shiba_country_input(")
     request = source.index("static int\n_dhd_module_init(void)")
     activate = source.index("static struct pci_dev *shiba_target;")
     isr = pci.index("irqreturn_t\ndhdpcie_isr(")
-    release = source.index("#ifdef CONFIG_SHIBA_RAM_WLAN_RADIO", source.index("\ndhd_free("))
+    release = source.index("#ifdef " + guard, source.index("\ndhd_free("))
     released = source.index("\n#endif", release) + len("\n#endif")
     code = (source[country:source.index("static int shiba_apply_country(", country)] +
             source[request:source.index("/* Firmware comes from", request)] +
             source[activate:source.index("static struct kobj_attribute shiba_activate_attr", activate)] +
             pci[isr:pci.index("\nint\ndhdpcie_disable_irq_nosync(", isr)])
+    return code, source[release:released] + "\n"
+
+
+def awake_driver(driver, work):
+    # The public RAM station sources already have the radio and carrier
+    # patches. Apply the handheld guard and notifier changes in scratch.
+    for name in ("dhd_linux.c", "dhd_pcie_linux.c"):
+        data = (driver / name).read_text()
+        (work / name).write_text(data.replace("CONFIG_SHIBA_RAM_WLAN_RADIO",
+                                             "CONFIG_SHIBA_WLAN_AWAKE_TEST"))
+    patch = Path(__file__).resolve().parents[1] / "pkgs/bcm4398/shiba-awake.patch"
+    subprocess.run(["patch", "--batch", "--fuzz=0", "-p1"], input=patch.read_bytes(),
+                   cwd=work, check=True)
+    source = (work / "dhd_linux.c").read_text()
+    assert "__ATTR(shiba_wifi_awake, 0200, NULL, shiba_activate)" in source
+    assert "shiba_wifi_activate" not in source
+    return driver_code(work, "CONFIG_SHIBA_WLAN_AWAKE_TEST")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("driver", type=Path, help="Patched bcm4398 source directory")
+    parser.add_argument("--awake", action="store_true",
+                        help="Apply the handheld changes to the bcm4398-ram-station output")
+    args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     cc = shlex.split(os.environ.get("HOSTCC", "cc"))
     flags = ["-std=gnu11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
              "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        guard = "CONFIG_SHIBA_RAM_WLAN_RADIO"
+        variants = [(("CONFIG_PM_SLEEP",), "dhd_pm_notifier_registered")]
+        if args.awake:
+            guard = "CONFIG_SHIBA_WLAN_AWAKE_TEST"
+            code, release = awake_driver(args.driver, work)
+            # The handheld enables IPv6 and NDO. Require both. When no
+            # notifier exists, an unguarded reference must fail to compile.
+            variants += [
+                (("ARP_OFFLOAD_SUPPORT",), "dhd_inetaddr_notifier_registered"),
+                (("CONFIG_IPV6", "IPV6_NDO_SUPPORT"), "dhd_inet6addr_notifier_registered"),
+                (("CONFIG_IPV6",), None),
+                (("IPV6_NDO_SUPPORT",), None),
+                ((), None),
+            ]
+        else:
+            code, release = driver_code(args.driver, guard)
         (work / "driver.h").write_text(code)
-        (work / "release.h").write_text(source[release:released] + "\n")
+        (work / "release.h").write_text(release)
         (work / "model.c").write_text(MODEL)
-        subprocess.run(cc + flags + ["model.c", "-o", "model"], cwd=work, check=True)
-        subprocess.run(["./model"], cwd=work, check=True)
+        for options, notifier in variants:
+            defines = [f"-D{guard}=1", f"-D{guard}_VALUE=1"]
+            defines += ["-D" + name for name in options]
+            if notifier:
+                # Model one active notifier at a time and inject a failure
+                # to unregister it independently of every other guard.
+                defines += ["-DMODEL_NOTIFIER", f"-D{notifier}=client_notifier"]
+            subprocess.run(cc + flags + defines + ["model.c", "-o", "model"], cwd=work, check=True)
+            subprocess.run(["./model"], cwd=work, check=True)
+    print(f"DHD passed two cycles, IRQ and failed activation/release in {len(variants)} profile(s).")
 
 
 if __name__ == "__main__":

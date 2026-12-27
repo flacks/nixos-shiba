@@ -5,11 +5,12 @@
 , reconnect ? false, readyTest ? false, geometryTest ? false, storageProbe ? false, storageFirst ? false
 , storageCounter ? false, storageThird ? false, storageLast ? false, storagePair ? false, storageWalk ? false, storageOpen ? false, storageMissing ? false, storageFallback ? false, storageReady ? false, storageGenerate ? false, storageFollow ? false, developmentRoot ? false
 , gauge ? false, sideKeys ? false, wlanPhyTest ? false, wlanRetainTest ? false, wlanReleaseTest ? false, wlanHost ? false, wlanTransport ? false
-, wlanMsiPreflight ? false, wlanAttach ? false, wlanClient ? false, fetchzip ? null }:
+, wlanMsiPreflight ? false, wlanAttach ? false, wlanClient ? false, wlanAwake ? false, fetchzip ? null }:
 let
   baseKernel = if wlanClient then import ../pkgs/bcm4398 {
     inherit kernel fetchzip;
     runtime = true;
+    awake = wlanAwake;
   } else kernel;
   autoGauge = developmentRoot && !gauge && !sideKeys && !wlanPhyTest;
   generate = storageGenerate || storageFollow;
@@ -37,6 +38,7 @@ assert !wlanHost || wlanReleaseTest;
 assert !wlanTransport || wlanHost;
 assert !wlanMsiPreflight || wlanTransport;
 assert !wlanAttach || wlanClient;
+assert !wlanAwake || (wlanClient && !wlanAttach);
 assert !wlanClient || (wlanHost && !wlanTransport && fetchzip != null);
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 baseKernel.overrideAttrs (old: {
@@ -53,6 +55,7 @@ baseKernel.overrideAttrs (old: {
     else if storageFallback then "shiba-storage-fallback"
     else if wlanMsiPreflight then "shiba-wlan-msi-preflight"
     else if wlanAttach then "shiba-wlan-attach"
+    else if wlanAwake then "shiba-wlan-awake"
     else if wlanClient then "shiba-wlan-client"
     else if wlanTransport then "shiba-wlan-transport"
     else if wlanHost then "shiba-wlan-host"
@@ -225,6 +228,7 @@ baseKernel.overrideAttrs (old: {
     ++ (if wlanTransport || wlanClient then [ ../patches/shiba-wlan-transport.patch ] else [ ])
     ++ (if wlanMsiPreflight then [ ../patches/shiba-wlan-msi-preflight.patch ] else [ ])
     ++ (if wlanClient then [ ../patches/shiba-wlan-client.patch ] else [ ])
+    ++ (if wlanAwake then [ ../patches/shiba-wlan-awake.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch
@@ -279,6 +283,7 @@ baseKernel.overrideAttrs (old: {
     ${if wlanHost then "bash scripts/config --enable SHIBA_WLAN_HOST" else ""}
     ${if wlanTransport then "bash scripts/config --enable SHIBA_WLAN_MSI --enable SHIBA_WLAN_DMA_PREFLIGHT" else ""}
     ${if wlanMsiPreflight then "bash scripts/config --enable SHIBA_WLAN_MSI_PREFLIGHT" else ""}
+    ${if wlanAwake then "bash scripts/config --enable SHIBA_WLAN_AWAKE_TEST" else ""}
     ${if wlanAttach then "bash scripts/config --enable SHIBA_WLAN_CLIENT_PREFLIGHT" else ""}
     ${if wlanClient then ''
       bash scripts/config --enable SHIBA_WLAN_MSI --disable SHIBA_WLAN_DMA_PREFLIGHT \
@@ -294,7 +299,7 @@ baseKernel.overrideAttrs (old: {
     '' else ""}
     ${if keymintTest then "bash scripts/config --enable SHIBA_KEYMINT_TEST" else ""}
     make "''${kernelMakeFlags[@]}" olddefconfig
-    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if wlanMsiPreflight then "--wlan-msi-preflight" else if wlanAttach then "--wlan-attach" else if wlanClient then "--wlan-client" else if wlanTransport then "--wlan-transport" else if wlanHost then "--wlan-host" else if wlanReleaseTest then "--wlan-release-test" else if wlanRetainTest then "--wlan-retain-test" else if wlanPhyTest then "--wlan-phy-test" else if gauge then "--gauge" else if sideKeys then "--side-keys" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
+    python3 ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config .config ${if maintenance then "--maintenance" else if keymint then "--keymint" else if keymintTest then "--keymint-test" else if storageProbe then "--storage-probe" else if storageFirst then "--storage-first" else if storageCounter then "--storage-counter" else if storageThird then "--storage-third" else if storageLast then "--storage-last" else if storagePair then "--storage-pair" else if storageWalk then "--storage-walk" else if storageOpen then "--storage-open" else if storageMissing then "--storage-missing" else if storageFallback then "--storage-fallback" else if storageReady then "--storage-ready" else if storageGenerate then "--storage-generate" else if wlanMsiPreflight then "--wlan-msi-preflight" else if wlanAttach then "--wlan-attach" else if wlanAwake then "--wlan-awake" else if wlanClient then "--wlan-client" else if wlanTransport then "--wlan-transport" else if wlanHost then "--wlan-host" else if wlanReleaseTest then "--wlan-release-test" else if wlanRetainTest then "--wlan-retain-test" else if wlanPhyTest then "--wlan-phy-test" else if gauge then "--gauge" else if sideKeys then "--side-keys" else if developmentRoot then "--development-root" else if storageFollow then "--storage-follow" else if readyTest then "--ufs-ready" else if geometryTest then "--ufs-geometry" else if reconnect then "--reconnect" else ""}
   '';
   installPhase = old.installPhase + ''
     ${if wlanClient then ''

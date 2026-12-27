@@ -106,6 +106,14 @@ class Relay(unittest.TestCase):
                 self.launch()
         self.get.assert_not_called()
 
+    def test_awake_launch_checks_attempt_marker(self):
+        with (self.root / "config").open("a") as out:
+            out.write("CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n")
+        self.launch()
+        self.assertEqual(self.endpoint.call_count, 2)
+        for call in self.endpoint.call_args_list:
+            self.assertIn("test ! -e /run/shiba-station/awake-attempt\n", call.args[0][-1])
+
     def test_wrong_profile(self):
         (self.root / "config").write_text("CONFIG_PACKET=y\n")
         with self.assertRaises(ValueError):

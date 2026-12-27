@@ -129,6 +129,19 @@ rec {
     wlanHost = true;
     wlanClient = true;
   };
+  wlanAwakeKernel = import ./handheld-v4.nix {
+    inherit kernel;
+    inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
+    initialRamdisk = developmentRootRamdisk;
+    storageFollow = true;
+    developmentRoot = true;
+    wlanPhyTest = true;
+    wlanRetainTest = true;
+    wlanReleaseTest = true;
+    wlanHost = true;
+    wlanClient = true;
+    wlanAwake = true;
+  };
   keymintStageRamdisk = ramdisk ../profiles/handheld-keymint-stage.nix;
   keymintStageKernel = import ./handheld-v4.nix {
     inherit kernel;
