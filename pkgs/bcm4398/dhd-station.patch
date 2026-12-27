@@ -1,0 +1,40 @@
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -12546,19 +12546,33 @@
+ /* Linux 7.3 passes a wireless_dev for key and station operations.
+  * This FullMAC path only handles wireless interfaces with netdevices.
+  */
++/* The NAN management interface advertises STATION on this wiphy but
++ * stores a cfg pointer in netdev_priv(), not DHD interface state.
++ * Check membership using the wiphy before entering the firmware path.
++ */
++static bool dhd_station_netdev(struct wiphy *wiphy, struct wireless_dev *wdev)
++{
++	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
++	dhd_pub_t *dhd = cfg->pub;
++
++	return wdev && wdev->wiphy == wiphy && wdev->netdev &&
++		wdev->netdev->ieee80211_ptr == wdev && dhd &&
++		dhd_net2idx(dhd->info, wdev->netdev) != DHD_BAD_IF;
++}
++
+ static int dhd_op_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 			const u8 *mac, struct station_info *sinfo)
+ {
+-	if (!wdev->netdev)
+-		return -EOPNOTSUPP;
++	if (!dhd_station_netdev(wiphy, wdev))
++		return -ENOENT;
+ 	return wl_cfg80211_get_station(wiphy, wdev->netdev, mac, sinfo);
+ }
+ 
+ static int dhd_op_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 			int idx, u8 *mac, struct station_info *sinfo)
+ {
+-	if (!wdev->netdev)
+-		return -EOPNOTSUPP;
++	if (!dhd_station_netdev(wiphy, wdev))
++		return -ENOENT;
+ 	return wl_cfg80211_dump_station(wiphy, wdev->netdev, idx, mac, sinfo);
+ }
+ 

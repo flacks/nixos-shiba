@@ -29,6 +29,7 @@ kernel.overrideAttrs (old: {
     patch -d "$target" -p1 --fuzz=0 < ${./dhd-country.patch}
     patch -d "$target" -p1 --fuzz=0 < ${./dhd-lifecycle.patch}
     patch -d "$target" -p1 --fuzz=0 < ${./dhd-tx.patch}
+    patch -d "$target" -p1 --fuzz=0 < ${./dhd-station.patch}
   '' else "");
 } // (if runtime then { } else {
   pname = "shiba-bcm4398-link-check";
