@@ -18,6 +18,16 @@ client = fixture["client"]
 notes = fixture["notes"]
 profile = wifi["station"]("test-only", "synthetic-profile", False)
 online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
+START = b"shiba wlan: activation complete\n"
+QUIET = b"[  104.706437] shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0\n"
+THAW = b"task freezer cycle=1 thawed host idle\n"
+BAD_EVENTS = (
+    b"", QUIET + QUIET, QUIET.replace(b"tm=0", b"tm=0x0"),
+    QUIET.replace(b"mgmt=0 ", b""), QUIET.rstrip() + b" unexpected\n",
+    *(QUIET.replace(field + b"=0", field + b"=1") for field in (b"scsi", b"mgmt", b"tm", b"uic")),
+    QUIET + QUIET.replace(b"scsi=0", b"scsi=2"),
+    QUIET.replace(b"tm=0", b"tm=1").rstrip() + b" " + QUIET,
+)
 offline = online.replace(b'"ipv4":true', b'"ipv4":false')
 interpreter = "/nix/store/" + "c" * 32 + "-python3-minimal-3.14.8/bin/python3"
 
@@ -30,6 +40,7 @@ systemd-run() {
     test "${!#}" = "$round"
     cp "$dir"/{worker,stop,start} "$root"
     cat >"$root/input"
+    cat "$root/event" >>"$root/log"
     echo "task freezer cycle=$round thawed host idle" >>"$root/log"
     echo 'shiba wlan: activation complete' >>"$root/log"
     cp "$root/final" "$root/status"
@@ -49,6 +60,7 @@ class FreezerRelay(unittest.TestCase):
         self.enabled = (self.config.read_bytes() + b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y\n"
                         b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y\nCONFIG_FREEZER=y\n")
         self.config.write_bytes(self.enabled)
+        base.write("Image", notes + b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu")
         self.programs = {
             client: f"#!{interpreter} -IB\n".encode(),
             client.with_name("shiba-wifi-boot"): b"helper",
@@ -66,7 +78,8 @@ class FreezerRelay(unittest.TestCase):
         base.write("sys/power/pm_freeze_timeout", b"20000\n")
         base.write("sys/class/watchdog/watchdog0/timeleft", b"35\n")
         base.write("run/shiba-station/online")
-        base.write("log", b"shiba wlan: activation complete\n")
+        base.write("log", START)
+        base.write("event", QUIET)
         base.write("status", online)
         base.write("final", online)
         self.get = Mock(return_value=profile)
@@ -135,6 +148,10 @@ class FreezerRelay(unittest.TestCase):
             self.refused()
         self.installed.assert_not_called()
 
+    def test_kernel_without_ufs_observer(self):
+        self.base.write("Image", notes)
+        self.refused()
+
     def test_notes(self):
         for raw in (notes[:-1], b"Z" * 84):
             self.base.write("sys/kernel/notes", raw)
@@ -162,11 +179,38 @@ class FreezerRelay(unittest.TestCase):
 
     def test_last_round(self):
         self.args.round = 7
-        self.base.write("log", b"shiba wlan: activation complete\n" * 7 +
-                        b"".join(f"task freezer cycle={n} thawed host idle\n".encode()
-                                 for n in range(1, 7)))
+        log = START
+        for n in range(1, 7):
+            log += QUIET + f"task freezer cycle={n} thawed host idle\n".encode() + START
+        self.base.write("log", log)
         self.assertTrue(self.cycle()["associated"])
         self.assertIn("number=8\n", (self.root / "start").read_text())
+
+    def test_require_quiet_history_before_credentials(self):
+        self.args.round = 2
+        for event in BAD_EVENTS:
+            with self.subTest(event=event):
+                self.base.write("log", START + event + THAW + START)
+                self.refused()
+
+    def test_require_quiet_window_after_worker(self):
+        for event in BAD_EVENTS:
+            with self.subTest(event=event):
+                self.get.reset_mock()
+                (self.root / "input").unlink(missing_ok=True)
+                self.base.write("log", START)
+                self.base.write("event", event)
+                with self.assertRaises(ValueError):
+                    self.cycle()
+                self.get.assert_called_once_with()
+                self.assertTrue((self.root / "input").exists())
+
+    def test_windows_must_correspond_to_thaws(self):
+        self.args.round = 3
+        # Two quiet lines and two thaws, but no proof for the first hold.
+        second = b"task freezer cycle=2 thawed host idle\n"
+        self.base.write("log", START + THAW + START + QUIET + QUIET + second + START)
+        self.refused()
 
     def test_missing_power_state(self):
         (self.root / "sys/power/state").unlink()

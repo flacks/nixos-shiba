@@ -358,6 +358,32 @@ def baseline(client, guard, endpoint, invoke):
     return report
 
 
+# Verify one UFS report between each radio start and numbered thaw. A
+# missing report and a duplicate in the next window must not cancel out.
+FREEZER_LOG = r"""
+set -o pipefail
+check_freezes() {
+    dmesg | awk -v cycles="$1" '
+        /shiba wlan: activation complete/ {
+            if (starts != thaws) exit 1
+            starts++
+        }
+        /shiba-ufs: frozen/ {
+            if ($0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0$/ ||
+                starts != quiet + 1) exit 1
+            quiet++
+        }
+        /task freezer cycle=/ {
+            thaws++
+            if (quiet != thaws || $0 !~ ("task freezer cycle=" thaws " thawed host idle$")) exit 1
+        }
+        END {
+            if (starts != cycles + 1 || quiet+0 != cycles || thaws+0 != cycles) exit 1
+        }'
+}
+"""
+
+
 def freezer_cycle(client, guard, endpoint, invoke, args, data):
     # Both reactivation and reassociation must work without a second
     # workstation command. Pass only the current trial's inputs, over
@@ -371,7 +397,7 @@ def freezer_cycle(client, guard, endpoint, invoke, args, data):
                     base / "libexec/shiba-wlan-layout.py"):
         guard += (f'test "$(sha256sum {program} | cut -d" " -f1)" = '
                   f'{hashlib.sha256(program.read_bytes()).hexdigest()}\n')
-    guard += f"""
+    guard += FREEZER_LOG + f"""
 test ! -e /sys/kernel/shiba_wifi_activate
 test -w /sys/kernel/shiba_wifi_awake
 test -w /sys/bus/platform/devices/13120000.pcie/freezer_test
@@ -382,8 +408,7 @@ test "$(cat /sys/class/watchdog/watchdog0/timeleft)" -ge 35
 test "$(stat -fc %T /run)" = tmpfs
 test ! -e /run/shiba-station/awake-attempt
 test -f /run/shiba-station/online
-test "$(dmesg | grep -Fc 'shiba wlan: activation complete')" = {number}
-test "$(dmesg | grep -Fc 'task freezer cycle=')" = {number - 1}
+check_freezes {number - 1}
 """
     checked_report(invoke(endpoint + [guard + f"exec {client} status"], b""), "freezer-cycle")
     folder = Path(__file__).resolve().parent
@@ -399,7 +424,6 @@ test "$(dmesg | grep -Fc 'task freezer cycle=')" = {number - 1}
     script = guard + r"""
 umask 077
 ulimit -c 0
-set -o pipefail
 dir=$(mktemp -d /run/shiba-freezer.XXXXXXXX)
 trap 'rm -f -- "$dir/worker" "$dir/start" "$dir/stop"; rmdir "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -419,8 +443,7 @@ systemd-run --unit=shiba-freezer-cycle --pipe --wait --quiet --collect --service
     --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec=270s \
     {interpreter} -IB "$dir/worker" {base} {number} >/dev/null 2>&1
 test "$(cat /sys/power/pm_freeze_timeout)" = 20000
-test "$(dmesg | grep -Fc 'task freezer cycle={number} thawed host idle')" = 1
-test "$(dmesg | grep -Fc 'shiba wlan: activation complete')" = {number + 1}
+check_freezes {number}
 {client} status
 """
     return checked_report(invoke(endpoint + [script], payload), "freezer-cycle")
@@ -497,9 +520,12 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                   'test -d /sys/bus/pci/drivers/pcieh\n')
     endpoint = boot["installed_ssh"](directory)
     notes = invoke(endpoint + [guard + "cat /sys/kernel/notes"], b"")
-    if len(notes) != 84 or (kernel / "Image").read_bytes().count(notes) != 1:
+    image = (kernel / "Image").read_bytes()
+    if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
     if action == "freezer-cycle":
+        if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
+            raise ValueError
         return freezer_cycle(client, guard, endpoint, invoke, args, data)
     if action == "baseline":
         return baseline(client, guard, endpoint, invoke)

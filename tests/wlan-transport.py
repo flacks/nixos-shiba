@@ -118,7 +118,11 @@ def main():
         handheld = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_AWAKE_TEST=1"]
         variants.append(handheld)
         if "config SHIBA_WLAN_FREEZER_TEST" in configs:
-            variants.append(handheld + ["-DCONFIG_SHIBA_WLAN_FREEZER_TEST=1", "-DCONFIG_FREEZER=1"])
+            freezer = handheld + ["-DCONFIG_SHIBA_WLAN_FREEZER_TEST=1", "-DCONFIG_FREEZER=1"]
+            # The original task freezer called msleep directly.
+            if "shiba_ufs_check_freeze(" in (args.kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text():
+                freezer.append("-DTEST_UFS_FREEZE")
+            variants.append(freezer)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prepare(args.kernel, work, ram or awake, restart, preflight)

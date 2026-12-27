@@ -811,7 +811,11 @@ static int shiba_wlan_check(struct platform_device *p, u32 *word)
 static enum { SYSTEM_RUNNING, SYSTEM_RESTART } system_state = SYSTEM_RUNNING;
 static enum {
 	NO_FAILURE, REBOOTING, USERS_BUSY, THREADS_BUSY, BAD_TIMEOUT,
-	USERS_FAIL, THREADS_FAIL, IDLE_LOST,
+	USERS_FAIL, THREADS_FAIL,
+#ifdef TEST_UFS_FREEZE
+	UFS_BUSY,
+#endif
+	IDLE_LOST,
 } freeze_failure;
 static bool admin = true;
 static unsigned int freeze_timeout_msecs = 2000;
@@ -858,6 +862,15 @@ static void msleep(unsigned int ms)
 	assert(ms == 1000 && pm_freezing && pm_nosig_freezing);
 	sleeps++;
 }
+
+#ifdef TEST_UFS_FREEZE
+static int shiba_ufs_check_freeze(void)
+{
+	/* Both freezer stages succeeded, but storage was busy during the hold. */
+	msleep(1000);
+	return freeze_failure == UFS_BUSY ? -EBUSY : 0;
+}
+#endif
 
 static void thaw_processes(void)
 {
@@ -998,8 +1011,10 @@ static void freezer_case(struct shiba_host *h)
 		pmu_error = 0;
 		assert(FREEZE("freeze\n") == -EBUSY);
 		assert(link_store(&pdev.dev, NULL, "restart", 7) == -EBUSY);
+		assert(!system_transition_mutex && !h->lock && h->ram_failed);
+		assert(h->ram_restarted == completed && writes == before);
 		assert(users == (i >= USERS_FAIL) && threads == (i >= THREADS_FAIL));
-		assert(sleeps == (i == IDLE_LOST) && thaws == threads);
+		assert(sleeps == (i > THREADS_FAIL) && thaws == threads);
 		users = threads = sleeps = thaws = 0;
 		*h = ready;
 	}
@@ -1469,6 +1484,9 @@ int main(void)
 #ifdef TEST_CYCLES
 	cycle_cases();
 #ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_UFS_FREEZE
+	puts("UFS activity during the hold forced a thaw and blocked retry and retrain.");
+#endif
 	puts("Seven task freezer cycles passed, including balanced error unwinds and failed restart guards.");
 #elif defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
 	puts("Awake station passed eight stops without suspend, rejected stale state and a ninth start.");

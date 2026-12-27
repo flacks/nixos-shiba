@@ -478,11 +478,38 @@ with reboot. It requires a clean PCIe shutdown and one completed thaw
 before each retrain. The worker checks for a new interface index, a new
 station service invocation, Wi-Fi routing and the SSH firewall rules.
 
+#### UFS activity check
+
+The current freezer build checks the boot UFS controller after both
+freezer stages and again after the one-second wait. At both points it
+requires the expected controller, the installed root write policy,
+an active device and link, and no commands outstanding. It supports
+only the single-doorbell transfer path. The observer takes the UFS
+submission locks for each snapshot and releases them before waiting.
+It issues no commands and makes no power changes.
+
+The driver reports entry counts and differences for SCSI transfers,
+device management, task management and UIC commands. A command that
+starts and finishes between snapshots still increments a counter.
+If either snapshot fails or a count changes, the kernel thaws tasks
+and blocks PCIe retraining for the rest of this boot. The workstation
+requires one zero-delta log entry per successful cycle and rejects
+older kernels without the observer.
+
+Run these checks on the workstation with the matching Linux source.
+
+```sh
+python3 -IB tests/wlan-ufs-freezer.py /path/to/linux-shiba
+python3 -IB tests/wlan-transport.py /path/to/linux-shiba
+python3 -IB tests/wlan-freezer-relay.py
+```
+
 #### Task freezer results
 
-Two USB boots each completed seven freezes, eight radio starts and
-eight clean shutdowns. The first used a local ARM64 cross-build with
-the Nix patches and initrd. The second used the native Nix output.
+Before adding the UFS counters, two USB boots each completed seven
+freezes, eight radio starts and eight clean shutdowns. The first used
+a local ARM64 cross-build with the Nix patches and initrd. The second
+used the native Nix output.
 Their kernel configurations and symbol names matched. Their image
 bytes differed, so we tested both. On each boot, requesting round 2
 while round 1 was active left the connection up and the radio counters

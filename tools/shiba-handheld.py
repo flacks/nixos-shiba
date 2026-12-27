@@ -354,11 +354,14 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     if not wlan_awake and b"shiba_wifi_awake\0" in raw:
         raise ValueError("Unexpected awake activation")
     for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
-                 "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads"):
+                 "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
+                 "shiba_ufs_check_freeze"):
         if (name in symbols) != wlan_freezer:
             raise ValueError("Unexpected WLAN freezer test")
         if wlan_freezer:
             offset(name)
+    if (b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" in raw) != wlan_freezer:
+        raise ValueError("Unexpected UFS freezer observation")
     if "pm_suspend" in symbols or "suspend_devices_and_enter" in symbols:
         raise ValueError("Unexpected device suspend")
     if ("shiba_ufs_ready_test" in symbols) != ufs_ready or (b"shiba-ufs-ready: begin=" in raw) != ufs_ready:

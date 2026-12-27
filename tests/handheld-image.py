@@ -278,7 +278,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     pack(dest, "Unexpected v4 settings", kernel=altered)
                 shutil.copyfile(kernel / "config", altered / "config")
                 for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
-                             "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads"):
+                             "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
+                             "shiba_ufs_check_freeze"):
                     wrong = [s for s in symbols if not s.endswith(" " + name)]
                     if not freezer:
                         wrong.append(f"{base} t {name}")
@@ -328,10 +329,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 else:
                     markers.extend((name, "Unexpected DHD driver") for name in
                                    (b"pcieh\0", b"bcmdhd\0", b"shiba_wifi_activate\0"))
+            markers.append((b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu",
+                            "Unexpected UFS freezer observation"))
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
                         error.startswith("Missing DHD") or
+                        (freezer and error == "Unexpected UFS freezer observation") or
                         (attach and marker == b"preflight entering PCI setup") or
                         (vector and marker == msi_marker) or
                         (transport and marker == b"shiba-wlan-dma\0")):
