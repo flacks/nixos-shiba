@@ -10,11 +10,12 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
-release = mode == "--wlan-release-test"
+pci_test = mode == "--wlan-pci-test"
+release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
 development = mode == "--development-root" or phy
@@ -57,7 +58,12 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "SSH public key mismatch", public_key=bad)
     if v4:
         for other in profiles:
-            if other != profile_name:
+            if other == profile_name:
+                continue
+            if release and other in ("--wlan-release-test", "--wlan-pci-test"):
+                # Both headers use the same kernel. Compare the payload below.
+                pack(work / "alternate.img", profile=other)
+            else:
                 pack(dest, "Unexpected v4 settings", profile=other)
         altered_audit = json.loads(board.read_bytes())
         altered_audit["device_tree"]["overlay_index"] = 0
@@ -127,7 +133,7 @@ with tempfile.TemporaryDirectory() as tmp:
                          "powered_reset_set", "powered_cal_set", "powered_sequence_set", "retain_set",
                          "release_set", "mode_set", "linkdown_set", "pending_set", "qch_set", "mnak_set",
                          "root_port_set", "port_cal_set", "port_timing_set", "link_state_set", "bridge_set", "train_set",
-                         "route_set", "id_set", "header_set", "inventory_set", "caps_set", "rom_set", "rom_size_set", "extcfg_set", "extcaps_set", "pcie_ctl_set", "rcb_set", "ep_intx_set", "common_clock_set", "retrain_set", "l1ss_set", "pci_read_set", "pme_set", "bars_set", "windows_set",
+                         "route_set", "id_set", "header_set", "inventory_set", "caps_set", "rom_set", "rom_size_set", "extcfg_set", "extcaps_set", "pcie_ctl_set", "rcb_set", "ep_intx_set", "common_clock_set", "retrain_set", "l1ss_set", "pci_read_set", "pci_ext_set", "pme_set", "bars_set", "windows_set",
                          "atu_stage_set", "atu_toggle_set", "bridge_mem_set", "bridge_size_set", "bridge_serr_set", "bridge_rrs_set", "bridge_intx_set", "assign_set", "layout_set", "decode_set", "selector_set", "page_set", "chipid_set", "erom_set", "erom2_set", "erom2_cores_set", "oobr_set", "oobr_cores_set", "coreinfo_set", "erom1_set"):
                 symbol = f"shiba_wlan_{name}"
                 wrong = [s for s in symbols if not s.endswith(" " + symbol)]
@@ -135,7 +141,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         "pending_set": release, "qch_set": release, "mnak_set": release,
                         "root_port_set": release, "port_cal_set": release, "port_timing_set": release,
                         "link_state_set": release, "bridge_set": release, "train_set": release, "route_set": release, "id_set": release,
-                        "header_set": release, "inventory_set": release, "caps_set": release, "rom_set": release, "rom_size_set": release, "extcfg_set": release, "extcaps_set": release, "pcie_ctl_set": release, "rcb_set": release, "ep_intx_set": release, "common_clock_set": release, "retrain_set": release, "l1ss_set": release, "pci_read_set": release, "pme_set": release, "bars_set": release, "windows_set": release,
+                        "header_set": release, "inventory_set": release, "caps_set": release, "rom_set": release, "rom_size_set": release, "extcfg_set": release, "extcaps_set": release, "pcie_ctl_set": release, "rcb_set": release, "ep_intx_set": release, "common_clock_set": release, "retrain_set": release, "l1ss_set": release, "pci_read_set": release, "pci_ext_set": release, "pme_set": release, "bars_set": release, "windows_set": release,
                         "atu_stage_set": release, "atu_toggle_set": release, "bridge_mem_set": release, "bridge_size_set": release, "bridge_serr_set": release, "bridge_rrs_set": release, "bridge_intx_set": release, "assign_set": release, "layout_set": release, "decode_set": release, "selector_set": release, "page_set": release, "chipid_set": release, "erom_set": release, "erom2_set": release, "erom2_cores_set": release, "oobr_set": release, "oobr_cores_set": release, "coreinfo_set": release, "erom1_set": release,
                         "retain_set": retain}.get(name, phy):
                     wrong.append(f"{base} t {symbol}")
@@ -156,7 +162,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-qch\0", b"shiba-wlan-mnak\0", b"shiba-wlan-root-port\0",
                             b"shiba-wlan-port-cal\0", b"shiba-wlan-port-timing\0",
                             b"shiba-wlan-link-state\0", b"shiba-wlan-bridge\0", b"shiba-wlan-train\0", b"shiba-wlan-route\0", b"shiba-wlan-id\0",
-                            b"shiba-wlan-header\0", b"shiba-wlan-inventory\0", b"shiba-wlan-caps\0", b"shiba-wlan-rom\0", b"shiba-wlan-rom-size\0", b"shiba-wlan-extcfg\0", b"shiba-wlan-extcaps\0", b"shiba-wlan-pcie-ctl\0", b"shiba-wlan-rcb\0", b"shiba-wlan-ep-intx\0", b"shiba-wlan-common-clock\0", b"shiba-wlan-retrain\0", b"shiba-wlan-l1ss\0", b"shiba-wlan-pci-read\0", b"shiba-wlan-pme\0", b"shiba-wlan-bars\0", b"shiba-wlan-windows\0",
+                            b"shiba-wlan-header\0", b"shiba-wlan-inventory\0", b"shiba-wlan-caps\0", b"shiba-wlan-rom\0", b"shiba-wlan-rom-size\0", b"shiba-wlan-extcfg\0", b"shiba-wlan-extcaps\0", b"shiba-wlan-pcie-ctl\0", b"shiba-wlan-rcb\0", b"shiba-wlan-ep-intx\0", b"shiba-wlan-common-clock\0", b"shiba-wlan-retrain\0", b"shiba-wlan-l1ss\0", b"shiba-wlan-pci-read\0", b"shiba-wlan-pci-ext\0", b"shiba-wlan-pme\0", b"shiba-wlan-bars\0", b"shiba-wlan-windows\0",
                             b"shiba-wlan-atu-stage\0", b"shiba-wlan-atu-toggle\0",
                             b"shiba-wlan-bridge-mem\0", b"shiba-wlan-bridge-size\0", b"shiba-wlan-bridge-serr\0", b"shiba-wlan-bridge-rrs\0", b"shiba-wlan-bridge-intx\0", b"shiba-wlan-assign\0", b"shiba-wlan-layout\0", b"shiba-wlan-decode\0", b"shiba-wlan-selector\0", b"shiba-wlan-page\0", b"shiba-wlan-chipid\0", b"shiba-wlan-erom\0", b"shiba-wlan-erom2\0", b"shiba-wlan-erom2-cores\0", b"shiba-wlan-oobr\0", b"shiba-wlan-oobr-cores\0", b"shiba-wlan-coreinfo\0", b"shiba-wlan-erom1\0"):
                 image = (kernel / "Image").read_bytes()
@@ -168,7 +174,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             b"shiba-wlan-link-state\0": release, b"shiba-wlan-bridge\0": release,
                             b"shiba-wlan-train\0": release, b"shiba-wlan-route\0": release, b"shiba-wlan-id\0": release,
                             b"shiba-wlan-header\0": release, b"shiba-wlan-inventory\0": release,
-                            b"shiba-wlan-caps\0": release, b"shiba-wlan-rom\0": release, b"shiba-wlan-rom-size\0": release, b"shiba-wlan-extcfg\0": release, b"shiba-wlan-extcaps\0": release, b"shiba-wlan-pcie-ctl\0": release, b"shiba-wlan-rcb\0": release, b"shiba-wlan-ep-intx\0": release, b"shiba-wlan-common-clock\0": release, b"shiba-wlan-retrain\0": release, b"shiba-wlan-l1ss\0": release, b"shiba-wlan-pci-read\0": release, b"shiba-wlan-pme\0": release,
+                            b"shiba-wlan-caps\0": release, b"shiba-wlan-rom\0": release, b"shiba-wlan-rom-size\0": release, b"shiba-wlan-extcfg\0": release, b"shiba-wlan-extcaps\0": release, b"shiba-wlan-pcie-ctl\0": release, b"shiba-wlan-rcb\0": release, b"shiba-wlan-ep-intx\0": release, b"shiba-wlan-common-clock\0": release, b"shiba-wlan-retrain\0": release, b"shiba-wlan-l1ss\0": release, b"shiba-wlan-pci-read\0": release, b"shiba-wlan-pci-ext\0": release, b"shiba-wlan-pme\0": release,
                             b"shiba-wlan-bars\0": release,
                             b"shiba-wlan-windows\0": release,
                             b"shiba-wlan-atu-stage\0": release,
@@ -293,6 +299,15 @@ with tempfile.TemporaryDirectory() as tmp:
         command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
         if [x for x in command if x.startswith(b"reboot=")] != ([b"reboot=warm"] if development else []):
             raise AssertionError("Unexpected reboot mode")
+        if [x for x in command if x.startswith(b"pcie_aspm=")] != ([b"pcie_aspm=off"] if pci_test else []):
+            raise AssertionError("Unexpected PCIe ASPM policy")
+        if release:
+            alternate = (work / "alternate.img").read_bytes()
+            normal, guarded = (alternate, boot) if pci_test else (boot, alternate)
+            policy = b" pcie_aspm=off"
+            line = normal[44:1580].split(b"\0")[0]
+            assert len(line) + len(policy) < 1536
+            assert guarded == normal[:44] + (line + policy).ljust(1536, b"\0") + normal[1580:]
     if v4 and (follow in dest.read_bytes()[:4096]) != (mode == "--storage-follow"):
         raise AssertionError("Unexpected storage-follow marker")
     if v4 and (b"shiba.storage_generate=1" in dest.read_bytes()[:4096]) != (mode == "--storage-generate"):

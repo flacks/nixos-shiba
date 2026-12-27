@@ -3042,9 +3042,11 @@ volume header and all 36 boot ranges matched the baseline.
 ## One endpoint reset release
 
 The temporary `wlanReleaseTestKernel` profile adds
-`CONFIG_SHIBA_WLAN_RELEASE_TEST` and forty-three write-only controls to
-the [retention profile](#one-retained-bit-under-perst). The packer
-and config checker take `--wlan-release-test`. All 71 controls
+`CONFIG_SHIBA_WLAN_RELEASE_TEST` and 52 write-only controls to
+the [retention profile](#one-retained-bit-under-perst). Use
+`--wlan-release-test` for the image test and packer, except for the
+[PCI extended test](#private-pci-extended-capability-lookups)
+which takes `--wlan-pci-test` with the same kernel. All 80 controls
 share one attempt. No action runs on boot. The earlier retention
 control still holds PERST low. The release control below only
 samples the five setup words. The [mode test](#one-l1-mode-change)
@@ -3066,6 +3068,7 @@ The [training test](#first-training-attempt),
 [extended list test](#extended-capability-list),
 [PCIe control test](#pcie-controls-and-access-widths),
 [PCI bus read test](#private-pci-bus-reads),
+[PCI extended test](#private-pci-extended-capability-lookups),
 [BAR0 selector test](#reading-the-bar0-selector),
 [ROM sizing test](#sizing-the-expansion-rom),
 [ChipCommon page test](#selecting-the-chipcommon-page),
@@ -6379,8 +6382,8 @@ The driver allocates two private `struct pci_bus` objects before
 powering the link. Their [PCI operations][pci-ops] map only the
 root port at `00:00.0` through DBI and the Wi-Fi endpoint at
 `01:00.0` through the fixed CFG0 window. The reader accepts aligned
-accesses of 1, 2 or 4 bytes within the first 256 bytes. Only the
-[configuration size check](#pci-configuration-size-on-private-buses)
+accesses of 1, 2 or 4 bytes within the first 256 bytes. For
+`pci-read`, only the [configuration size check](#pci-configuration-size-on-private-buses)
 can also read the dword at `100`. The generic PCI reader performs
 the access. The driver checks the
 link and route outside the PCI configuration lock after each
@@ -6412,12 +6415,12 @@ enables decoding or bus mastering, or reads BAR memory.
   `ffff` or a change between passes. Report stable values even
   when a wake event is pending. The totals through this step
   are 53 root reads and 69 endpoint reads.
-* On `pci-read` only, check both [interrupt capability lists](#interrupt-capability-reads)
+* On `pci-read` and `pci-ext`, check both [interrupt capability lists](#interrupt-capability-reads)
   twice. These 38 accesses bring the totals to 71 and 89.
   The separate `pme` action uses the original 53 and 69 reads
   before its two writes.
 * Run [PCI core discovery](#pci-core-discovery) on the private buses
-  for `pci-read`. The totals reach 93 root reads and 113 endpoint reads.
+  for both actions. The totals reach 93 root reads and 113 endpoint reads.
 * Check the [configuration space size](#pixel-8-configuration-size-result)
   on both functions. This brings the totals through the bus callbacks
   to 96 root reads and 116 endpoint reads. The driver also samples the
@@ -6765,6 +6768,84 @@ records. PERST was high in 8 of 182 samples. The controller parked
 at `05` through six restore pairs and passed eight isolation checks.
 The regular NixOS kernel read PMU `3ec8` as `000000c0` twice before
 and twice after the USB test.
+
+### Private PCI extended capability lookups
+
+For this test, use `--wlan-pci-test` in both the image verifier
+and packer with the [release kernel](#one-endpoint-reset-release).
+The verifier builds both images and compares every byte. Only
+the v4 command line changes. The test adds `pcie_aspm=off` for one
+temporary USB boot. It affects all PCIe links for that boot.
+
+Follow the release preflight and check the [global ASPM guard](#deferring-link-power-management-on-the-first-scan)
+before requesting the test. Confirm the command line has one
+ASPM argument, the kernel acknowledged it and the PCI device
+list is empty. Leave the buses unregistered.
+
+```sh
+ssh "$pixel" 'tr " " "\n" </proc/cmdline | grep "^pcie_aspm="'
+ssh "$pixel" 'dmesg | grep -F "PCIe ASPM is disabled"'
+ssh "$pixel" 'ls -A /sys/bus/pci/devices'
+ssh "$pixel" 'printf "1\n" > /sys/kernel/debug/shiba-wlan-pci-ext'
+ssh "$pixel" 'dmesg | grep "shiba-wlan-pcie:"'
+ssh "$pixel" sh -s -- --expect pci-ext < tools/shiba-wlan-pcie.sh
+```
+
+The kernel checks `CONFIG_PCIEASPM` and
+`pcie_aspm_support_enabled()` before claiming pins or applying
+power. It rejects both a missing ASPM implementation and active
+ASPM support. On success it repeats [the private bus reads](#private-pci-bus-reads)
+through the retry checks, including the 4 KiB size checks.
+
+The [Linux extended capability walker][extended-walk] runs
+three searches on each function. The test compares every header
+with the [measured root](#pixel-8-l1-substate-result) and
+[endpoint](#pixel-8-extended-list-result) paths. It admits only
+the next expected aligned dword, through `170` on the root and
+`300` on the chip. The step from `13c` to `150` skips the device
+serial number. A missing capability must consume the entire list
+without a read error. The first fault blocks further accesses.
+
+| Capability | Root offset | Root reads | Endpoint offset | Endpoint reads |
+| --- | --- | ---: | --- | ---: |
+| L1 PM Substates | `160` | 3 | `240` | 7 |
+| Resizable BAR | Absent | 4 | `220` | 6 |
+| Data Link Feature | `170` | 4 | Absent | 8 |
+
+The [host model](../tests/wlan-reference/pci-read-model.h)
+uses the target kernel's [`pci_find_ext_capability()`][ext-find]. It checks
+all 32 header reads, including the two complete negative searches,
+and injects a bad ID, a malformed link and an all-ones reply at
+each read in turn. The test also checks bus and function identity,
+access width, link state and route cleanup. It passed 7,920
+simulated boots, including a repeat with address and undefined
+behavior sanitizers.
+
+### Pixel 8 PCI extended discovery result
+
+The temporary kernel acknowledged the single `pcie_aspm=off`
+argument. The guard passed before power-up. The link reached
+Gen1 ×1 L0 in two polls. The configuration records through the
+[retry check](#pixel-8-retry-control-result) matched the earlier
+run. The new record gives root and endpoint offsets in that order.
+Here `000` means the search reached the end of the list.
+
+```text
+PCI ext aspm=off l1ss=160/240 rebar=000/220 dlf=170/000 reads=11/21 writes=0
+```
+
+Linux found L1 PM Substates on both ends, Resizable BAR only on
+the BCM4398 and Data Link Feature only on the root port. The six
+searches read 32 headers. PCI configuration writes stayed blocked.
+Neither function was registered. No BAR access, DMA or firmware
+load was attempted.
+
+UART matched all 44 records. PERST was high in 9 of 182 samples.
+The controller parked at `05` through six restore pairs and passed
+all eight isolation checks. The regular NixOS kernel read PMU
+`3ec8` as `000000c0` twice before and twice after the test. The
+return boot had no ASPM override and no extended discovery trigger.
+All 36 boot ranges and slot flags matched their preflight values.
 
 ### Root retry visibility under reset
 
@@ -7485,6 +7566,38 @@ control read returning `ffff` causes a write request for `fffe`,
 which the fixture rejects. A controller needs to check both the
 access result and the requested value. These cases ran offline.
 
+#### Virtual Channel sizing during registration
+
+Linux [allocates save buffers][pci-saves] when a device is
+registered. [Virtual Channel setup][vc-alloc] runs even if
+the boot option disabled ASPM. The [endpoint list](#pixel-8-extended-list-result)
+places Virtual Channel (VC) at `160` with the next header at
+`1b0`. The [root list](#pixel-8-l1-substate-result) has no VC
+capability.
+
+The [sizing model](../tests/wlan-reference/pci-vc-model.c)
+runs the target [VC sizing function][vc-size] with those offsets
+and synthetic payloads. It replaces capability searches and
+allocation with checks. A control access, an arbitration table
+access or any write fails the test.
+
+* Linux reads Port VC Capability 1 at `164`. A nonzero count of
+  low-priority extended channels adds a read at `168`.
+* It then reads one resource capability per channel, including
+  VC0, starting at `170` with a stride of 12 bytes. At most five
+  complete resources fit before `1b0`. A read of just the first
+  dword at `1ac` would miss an overlap with the next header.
+* The model covers 36 pairs of channel counts and a case with
+  arbitration tables. A failed first read returning all ones
+  led Linux to request ten reads in total, including `1b8` and
+  `1c4` beyond the VC capability. A failed VC0 resource read
+  alone increased the requested save buffer from 8 to 40 bytes.
+
+The handset's VC payload remains unmeasured. Check the port
+capability and validate counts before following any resource
+offsets. Treat configuration errors as failures even when the
+sizing helper returns a positive size.
+
 #### Power management during device registration
 
 The 26 and 28 writes above cover sizing and device configuration.
@@ -7662,6 +7775,10 @@ steps to a future host driver.
 [serr-field]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/include/uapi/linux/pci_regs.h#L168
 [scan-device]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/probe.c#L2597
 [aspm-init]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1218
+[pci-saves]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L3517
+[vc-alloc]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/vc.c#L414
+[vc-size]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/vc.c#L185
+[ext-find]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pci.c#L541
 [aspm-off]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1846
 [aspm-no]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L1862
 [aspm-cap]: https://git.4ray.co/jean/linux-shiba/src/commit/44a4f0fbfa32afd4757f743a12f378f4a624921e/drivers/pci/pcie/aspm.c#L934
@@ -7776,10 +7893,12 @@ steps to a future host driver.
    [common-clock bits](#pixel-8-common-clock-result). The
    [retrain test](#pixel-8-retraining-result) reached Gen3 ×1.
    The [L1 timing replay](#replay-of-the-pixel-timings) identified
-   five write requests even with LTR disabled. Test a temporary
-   boot with [`pcie_aspm=off`](#deferring-link-power-management-on-the-first-scan)
-   before allowing a live scan. Verify the global guard on the
-   handset. Clear the host bridge's native LTR flag separately
+   five write requests even with LTR disabled. The
+   [extended capability searches](#pixel-8-pci-extended-discovery-result)
+   passed with [`pcie_aspm=off`](#deferring-link-power-management-on-the-first-scan).
+   Measure the endpoint's [Virtual Channel capabilities](#virtual-channel-sizing-during-registration)
+   and bound the resource reads before registration.
+   Clear the host bridge's native LTR flag separately
    to defer both LTR writes. Keep discovery read-only and
    decoding and bus mastering off.
    Review [other scan effects](#boundary-before-enumeration)

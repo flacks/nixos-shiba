@@ -154,7 +154,10 @@ brought the link up at Gen3 ×1. Both ends
 [advertised L1.1 and L1.2](docs/wlan-pcie.md#pixel-8-l1-substate-result)
 with all enables clear on the initial Gen1 link. Replaying those
 values in Linux [requested five timing writes](docs/wlan-pcie.md#replay-of-the-pixel-timings)
-even with LTR disabled. The host model also covers
+even with LTR disabled. With ASPM disabled for one USB boot,
+Linux [searched both extended capability lists](docs/wlan-pcie.md#pixel-8-pci-extended-discovery-result)
+in 32 header reads with no PCI configuration writes.
+The host model covers [Virtual Channel sizing](docs/wlan-pcie.md#virtual-channel-sizing-during-registration),
 [wake acknowledgement](docs/wlan-pcie.md#power-management-during-device-registration)
 and [MSI initialization](docs/wlan-pcie.md#interrupt-controls-during-device-registration).
 These steps still need verification on the Pixel.

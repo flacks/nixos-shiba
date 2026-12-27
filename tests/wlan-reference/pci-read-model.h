@@ -136,6 +136,39 @@ static u32 size_sample(struct pci_bus *bus, void *addr, unsigned width)
     return value;
 }
 
+#ifdef HOST_PCI_EXT
+/* L1SS, REBAR and DLF on each bus, including the two negative lookups.
+ * Walk each complete measured path until a match or the end of the list.
+ */
+static u32 ext_bus_sample(struct pci_bus *bus, void *addr, unsigned width)
+{
+    static const unsigned starts[] = {0, 3, 7, 11, 18, 24, 32};
+    static const unsigned root_pos[] = {0x100, 0x148, 0x160, 0x170};
+    static const u32 root_words[] = {0x14820001, 0x16010019, 0x1701001e, 0x00010025};
+    static const unsigned ep_pos[] = {0x100, 0x13c, 0x150, 0x160, 0x1b0, 0x220, 0x240, 0x300};
+    static const u32 ep_words[] = {0x13c10001, 0x15010003, 0x16010004, 0x1b010002,
+                                   0x22010018, 0x24010015, 0x3001001e, 0x00010019};
+    unsigned n = ext_bus_reads++, j = ext_bus_checks;
+    unsigned prior = pci_endpoint_reads + root_reads + pm_reads + irq_reads +
+                     core_checks + size_checks + retry_reads + j;
+    assert(j < EXT_WALKS && n >= starts[j] && n < starts[j+1]);
+    unsigned i = n - starts[j];
+    bool ep = j >= 3;
+    assert(bus->number == ep && width == 4);
+    assert(addr == (void *)(ep ? cfg_word + ep_pos[i] / 4 : bridge_page + root_pos[i] / 4));
+    assert(id_reads == 150 + 32 * prior + core_reads + size_reads + n + 1);
+    assert(id_guards == 10 + 2 * prior);
+    bool fault = (id_case == EXT_BUS_EMPTY || id_case == EXT_BUS_ID ||
+                  id_case == EXT_BUS_NEXT) && position == n + 1;
+    if (fault || n + 1 == starts[j+1]) ext_bus_checks++;
+    u32 word = ep ? ep_words[i] : root_words[i];
+    if (!fault) return word;
+    if (id_case == EXT_BUS_EMPTY) return ~0U;
+    /* Force a malformed next link or change only the ID. */
+    return word ^ (id_case == EXT_BUS_NEXT ? 0x00100000U : 1);
+}
+#endif
+
 /* The paired words must stay separate. Include both Command words
  * before and after each pair and no reads of Root Status or Status.
  */
@@ -214,6 +247,9 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
     assert(id_writes == 6 && !id_undos);
     assert(id_bus == 0x10100 && !memcmp(id_fields, final_route, sizeof(id_fields)));
 #ifndef HOST_PME
+#ifdef HOST_PCI_EXT
+    if (retry_reads == RETRY_READS) return ext_bus_sample(bus, addr, width);
+#endif
     if (size_reads == SIZE_READS) return retry_sample(bus, addr, width);
     if (core_reads == CORE_READS) return size_sample(bus, addr, width);
     if (irq_reads == IRQ_READS) return core_sample(bus, addr, width);
@@ -303,7 +339,7 @@ static u32 pci_sample(struct pci_bus *bus, void *addr, unsigned width)
 /* Fields used by the function-presence and PCIe sizing queries. */
 struct pci_dev {
     struct pci_bus *bus;
-    unsigned devfn, error_state, pcie_cap, class;
+    unsigned devfn, error_state, pcie_cap, class, cfg_size;
 };
 #define pci_channel_io_normal 1
 #define pci_physfn(dev) (dev)

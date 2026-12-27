@@ -12,6 +12,7 @@ probe = (pci / "probe.c").read_text()
 core = (pci / "pci.c").read_text()
 access = (pci / "access.c").read_text()
 aspm = (pci / "pcie/aspm.c").read_text()
+vc = (pci / "vc.c").read_text()
 header = (kernel / "include/linux/pci.h").read_text()
 ioport = (kernel / "include/linux/ioport.h").read_text()
 ids = (kernel / "include/linux/pci_ids.h").read_text()
@@ -159,6 +160,18 @@ l1ss_parts = [
 ]
 
 
+# Device registration sizes Virtual Channel save buffers before a driver
+# binds. Exercise the real sizing code without any save or restore access.
+assert "pci_allocate_cap_save_buffers(dev);" in between(
+    probe, "static void pci_init_capabilities(", "pcie_report_downtraining(dev);")
+assert "pci_allocate_vc_save_buffers(dev);" in between(
+    core, "void pci_allocate_cap_save_buffers(", "void pci_free_cap_save_buffers(")
+vc_parts = [
+    between(vc, "static int pci_vc_do_save_buffer(", "/**\n * pci_save_vc_state"),
+    between(vc, "void pci_allocate_vc_save_buffers(", "\n}") + "\n}",
+]
+
+
 with tempfile.TemporaryDirectory() as td:
     out = Path(td)
     (out / "pci-class.h").write_text("\n".join(class_parts))
@@ -169,7 +182,8 @@ with tempfile.TemporaryDirectory() as td:
     (out / "pci-clock-wait.h").write_text("\n".join(clock_wait))
     (out / "pci-clock.h").write_text("\n".join(clock_parts))
     (out / "pci-l1ss.h").write_text("\n".join(l1ss_parts))
-    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss"):
+    (out / "pci-vc.h").write_text("\n".join(vc_parts))
+    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc"):
         exe = out / ("test-" + model)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-I", str(out), "-I", str(kernel / "include/uapi"),

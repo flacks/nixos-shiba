@@ -63,6 +63,7 @@ assert 'debugfs_create_file("shiba-wlan-ep-intx", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-common-clock", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-retrain", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pci-read", 0200,' in source
+assert 'debugfs_create_file("shiba-wlan-pci-ext", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-pme", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-selector", 0200,' in source
 assert 'debugfs_create_file("shiba-wlan-page", 0200,' in source
@@ -182,7 +183,7 @@ static u32 port_values[22];
 static bool port_cal_trial, timing_trial, timing_active;
 static bool bridge_trial, train_mapping, id_mapping;
 static struct resource cfg_res = {0x60ffe000, 0x2000};
-#ifdef HOST_EXTCAPS
+#if defined(HOST_EXTCAPS) || defined(HOST_PCI_EXT)
 static u32 cfg_word[PCI_CFG_SPACE_EXP_SIZE / 4];
 #elif defined(HOST_EXTCFG) || (defined(HOST_PCI_READ) && !defined(HOST_PME))
 static u32 cfg_word[PCI_CFG_SPACE_SIZE / 4 + 1];
@@ -687,7 +688,7 @@ static void *ioremap(unsigned base, unsigned len)
 static void *pci_remap_cfgspace(unsigned base, unsigned len)
 {
     assert(id_mapping && base == 0x60ffe000 && claims == 7 && mapped == 7 && !sets);
-#ifdef HOST_EXTCAPS
+#if defined(HOST_EXTCAPS) || defined(HOST_PCI_EXT)
     assert(len == 4096);
 #elif defined(HOST_EXTCFG) || (defined(HOST_PCI_READ) && !defined(HOST_PME))
     assert(len == 0x104);
@@ -3117,6 +3118,13 @@ with tempfile.TemporaryDirectory() as tmp:
         core[core.index("static u8 __pci_find_next_cap("):core.index("u8 pci_find_next_capability(")],
         core[core.index("static u8 __pci_bus_find_cap_start("):core.index("/**\n * pci_find_capability -")],
         core[core.index("u8 pci_bus_find_capability("):core.index("EXPORT_SYMBOL(pci_bus_find_capability);")],
+        # Match Kbuild for the upstream u32 header vs int capability ID comparison.
+        "#pragma GCC diagnostic push",
+        '#pragma GCC diagnostic ignored "-Wsign-compare"',
+        private[private.index("#define PCI_FIND_NEXT_EXT_CAP("):private.index("/* Functions internal to the PCI core code */")],
+        core[core.index("u16 pci_find_next_ext_capability("):core.index("EXPORT_SYMBOL_GPL(pci_find_next_ext_capability);")],
+        core[core.index("u16 pci_find_ext_capability("):core.index("EXPORT_SYMBOL_GPL(pci_find_ext_capability);")],
+        "#pragma GCC diagnostic pop",
         next(l for l in ids.splitlines() if l.startswith("#define PCI_CLASS_BRIDGE_HOST")),
         access[access.index("int pci_read_config_dword("):access.index("EXPORT_SYMBOL(pci_read_config_dword);")],
         probe[probe.index("static bool pci_ext_cfg_is_aliased("):probe.index("static u32 pci_class(")],
@@ -3182,6 +3190,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-I", tmp, bit10, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
+                    "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-DHOST_PCI_EXT", "-I", tmp, bit10, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     subprocess.run([*cc, "-DHOST_RELEASE", "-DHOST_TRAIN", "-DHOST_ROUTE", "-DHOST_ID", "-DHOST_HEADER",
                     "-DHOST_INVENTORY", "-DHOST_CAPS", "-DHOST_PCIE_CTL", "-DHOST_PCI_READ", "-DHOST_ROOT_MSIX",
@@ -3879,6 +3890,20 @@ invalid += ([*pci_msix[:20], pci_core, *pci_msix[21:]], [*pci_report[:20], pci_m
             [*pci_report[:20], *pci_report[21:]], [*pci_report[:20], pci_core, *pci_report[20:]],
             [*pci_report[:20], "pci-core", *pci_report[21:]])
 valid += (pci_report, pci_zero, pci_msix)
+pci_ext = "PCI ext aspm=off l1ss=160/240 rebar=000/220 dlf=170/000 reads=11/21 writes=0"
+pci_extended = [*pci_report[:23], pci_ext, *pci_report[23:-2],
+                pci_report[-2].replace(" pci-read ", " pci-ext "), perst]
+valid += (pci_extended,)
+for n, before, after in [(21, "14820001", "00000000"), (23, "aspm=off", "aspm=on"),
+                         (23, "160/240", "160/000"), (23, "000/220", "220/220"),
+                         (23, "170/000", "000/000"), (23, "11/21", "10/21"),
+                         (23, "writes=0", "writes=1"), (23, pci_ext, "pci-extended"),
+                         (-2, " pci-ext ", " pci-read ")]:
+    bad = pci_extended.copy()
+    bad[n] = bad[n].replace(before, after)
+    assert bad != pci_extended
+    invalid += (bad,)
+invalid += ([*pci_extended[:23], pci_ext, *pci_extended[23:]],)
 for index, old, new in ((18, "40=5001", "40=5801"), (18, "50=", "54="), (18, "52=", "50="),
                         (18, "7005", "7105"), (18, "7005", "7001"), (18, "7005", "0005"),
                         (18, "018a", "ffff"), (18, "018a", "008"), (18, "018a", "018A"),
@@ -4657,6 +4682,7 @@ expected_reports = {"powered-source": [powered], "powered-reset": [powered_reset
                     "common-clock": [common_clock_report],
                     "retrain": retrain_reports,
                     "pci-read": [pci_report, pci_zero, pci_msix],
+                    "pci-ext": [pci_extended],
                     "pme": [pme_report],
                     "extcaps": [ext_short, ext_list, ext_long],
                     "l1ss": [l1_report, l1_absent],

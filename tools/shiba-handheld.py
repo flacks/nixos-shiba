@@ -237,7 +237,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                           ("port_timing_set", "port-timing"), ("link_state_set", "link-state"),
                           ("bridge_set", "bridge"), ("train_set", "train"),
                           ("route_set", "route"), ("id_set", "id"), ("header_set", "header"),
-                          ("inventory_set", "inventory"), ("caps_set", "caps"), ("rom_set", "rom"), ("rom_size_set", "rom-size"), ("extcfg_set", "extcfg"), ("extcaps_set", "extcaps"), ("pcie_ctl_set", "pcie-ctl"), ("rcb_set", "rcb"), ("ep_intx_set", "ep-intx"), ("common_clock_set", "common-clock"), ("retrain_set", "retrain"), ("l1ss_set", "l1ss"), ("pci_read_set", "pci-read"), ("pme_set", "pme"), ("selector_set", "selector"), ("page_set", "page"), ("chipid_set", "chipid"), ("erom_set", "erom"), ("oobr_set", "oobr"),
+                          ("inventory_set", "inventory"), ("caps_set", "caps"), ("rom_set", "rom"), ("rom_size_set", "rom-size"), ("extcfg_set", "extcfg"), ("extcaps_set", "extcaps"), ("pcie_ctl_set", "pcie-ctl"), ("rcb_set", "rcb"), ("ep_intx_set", "ep-intx"), ("common_clock_set", "common-clock"), ("retrain_set", "retrain"), ("l1ss_set", "l1ss"), ("pci_read_set", "pci-read"), ("pci_ext_set", "pci-ext"), ("pme_set", "pme"), ("selector_set", "selector"), ("page_set", "page"), ("chipid_set", "chipid"), ("erom_set", "erom"), ("oobr_set", "oobr"),
                           ("oobr_cores_set", "oobr-cores"), ("coreinfo_set", "coreinfo"), ("erom1_set", "erom1"), ("erom2_set", "erom2"), ("erom2_cores_set", "erom2-cores"), ("bars_set", "bars"), ("windows_set", "windows"),
                           ("atu_stage_set", "atu-stage"), ("atu_toggle_set", "atu-toggle"),
                           ("bridge_mem_set", "bridge-mem"), ("bridge_size_set", "bridge-size"), ("bridge_serr_set", "bridge-serr"), ("bridge_rrs_set", "bridge-rrs"), ("bridge_intx_set", "bridge-intx"), ("assign_set", "assign"), ("layout_set", "layout"), ("decode_set", "decode")):
@@ -247,7 +247,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                     "port-cal": wlan_release_test, "port-timing": wlan_release_test,
                     "link-state": wlan_release_test, "bridge": wlan_release_test, "train": wlan_release_test,
                     "route": wlan_release_test, "id": wlan_release_test, "header": wlan_release_test,
-                    "inventory": wlan_release_test, "caps": wlan_release_test, "rom": wlan_release_test, "rom-size": wlan_release_test, "extcfg": wlan_release_test, "extcaps": wlan_release_test, "pcie-ctl": wlan_release_test, "rcb": wlan_release_test, "ep-intx": wlan_release_test, "common-clock": wlan_release_test, "retrain": wlan_release_test, "l1ss": wlan_release_test, "pci-read": wlan_release_test, "pme": wlan_release_test, "selector": wlan_release_test, "page": wlan_release_test, "chipid": wlan_release_test, "erom": wlan_release_test, "oobr": wlan_release_test,
+                    "inventory": wlan_release_test, "caps": wlan_release_test, "rom": wlan_release_test, "rom-size": wlan_release_test, "extcfg": wlan_release_test, "extcaps": wlan_release_test, "pcie-ctl": wlan_release_test, "rcb": wlan_release_test, "ep-intx": wlan_release_test, "common-clock": wlan_release_test, "retrain": wlan_release_test, "l1ss": wlan_release_test, "pci-read": wlan_release_test, "pci-ext": wlan_release_test, "pme": wlan_release_test, "selector": wlan_release_test, "page": wlan_release_test, "chipid": wlan_release_test, "erom": wlan_release_test, "oobr": wlan_release_test,
                     "oobr-cores": wlan_release_test, "coreinfo": wlan_release_test, "erom1": wlan_release_test, "erom2": wlan_release_test, "erom2-cores": wlan_release_test, "bars": wlan_release_test, "windows": wlan_release_test,
                     "atu-stage": wlan_release_test, "atu-toggle": wlan_release_test,
                     "bridge-mem": wlan_release_test, "bridge-size": wlan_release_test, "bridge-serr": wlan_release_test, "bridge-rrs": wlan_release_test, "bridge-intx": wlan_release_test, "assign": wlan_release_test, "layout": wlan_release_test, "decode": wlan_release_test,
@@ -396,7 +396,10 @@ def write_legacy_kernel(stream, raw):
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
              keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
-             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False):
+             ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
+             wlan_pci_test=False):
+    if wlan_pci_test and not (development_root and wlan_release_test):
+        raise ValueError("PCI discovery requires the WLAN release profile")
     storage_follow = storage_follow or keymint_stage or development_root
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     verify_stock(json.loads(audit.read_bytes()))
@@ -426,6 +429,10 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         cmdline += f" kvm-arm.mode=protected shiba.{marker}={7 if development_root else 6 if keymint_stage else 5 if storage_follow else 1}"
     if development_root:
         cmdline += " reboot=warm"
+    if wlan_pci_test:
+        if b"CONFIG_PCIEASPM=y" not in (kernel / "config").read_bytes().splitlines():
+            raise ValueError("PCI discovery requires CONFIG_PCIEASPM=y")
+        cmdline += " pcie_aspm=off"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -449,6 +456,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--wlan-pci-test", action="store_true",
+                         help="USB-only WLAN release kernel with global PCIe ASPM disabled")
     profile.add_argument("--wlan-release-test", action="store_true",
                          help="USB-only single Wi-Fi test, including optional link training "
                               "or fixed read-only PCI endpoint checks")
@@ -501,6 +510,8 @@ if __name__ == "__main__":
     profile.add_argument("--keymint-test", action="store_true",
                          help="USB-only v4 profile for disposable KeyMint data")
     args = parser.parse_args()
+    if args.wlan_pci_test:
+        args.wlan_release_test = True
     if (args.maintenance or args.keymint or args.keymint_test or args.reconnect or
             args.auto_reconnect or args.ufs_ready or args.ufs_geometry or
             args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage or args.development_root or args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test) and not args.v4_audit:
@@ -515,7 +526,8 @@ if __name__ == "__main__":
                    keymint_stage=args.keymint_stage, development_root=args.development_root or args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test,
                    wlan_phy_test=args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test,
                    wlan_retain_test=args.wlan_retain_test or args.wlan_release_test,
-                   wlan_release_test=args.wlan_release_test) if args.v4_audit else {}
+                   wlan_release_test=args.wlan_release_test,
+                   wlan_pci_test=args.wlan_pci_test) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
                           args.output, **options), indent=2))

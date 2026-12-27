@@ -145,8 +145,17 @@ static const u32 cap_words[] = {
 #define SIZE_READS 7U
 #define RETRY_READS 12U
 #endif
-#define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS + RETRY_READS - 1) * 32 + CORE_READS + SIZE_READS)
-#define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + CORE_CHECKS + SIZE_CHECKS + RETRY_READS - 1) * 2)
+#ifdef HOST_PCI_EXT
+#define EXT_WALKS 6U
+#define EXT_HEADERS 32U
+#else
+#define EXT_WALKS 0U
+#define EXT_HEADERS 0U
+#endif
+#define LOCAL_STEPS (CFG_READS + BAR_CHECKS + ROOT_READS + PM_READS + PM_WRITES + IRQ_READS + \
+                     CORE_CHECKS + SIZE_CHECKS + RETRY_READS + EXT_WALKS - 1)
+#define LOCAL_READS (225U + LOCAL_STEPS * 32 + CORE_READS + SIZE_READS + EXT_HEADERS)
+#define LOCAL_GUARDS (20U + LOCAL_STEPS * 2)
 #else
 #define LOCAL_READS (225U + (CFG_READS + BAR_CHECKS - 1) * 32)
 #define LOCAL_GUARDS (20U + (CFG_READS + BAR_CHECKS - 1) * 2)
@@ -185,6 +194,9 @@ enum id_case {
     CORE_ERROR, CORE_FIELD, CORE_POINTER,
     SIZE_HEADER, SIZE_FAILURE, SIZE_CHANGE,
     RETRY_EMPTY, RETRY_COMMAND, RETRY_DRIFT,
+#ifdef HOST_PCI_EXT
+    EXT_BUS_EMPTY, EXT_BUS_ID, EXT_BUS_NEXT,
+#endif
 #endif
 #endif
 #endif
@@ -262,6 +274,9 @@ static u32 pm_state[] = {0x0008, 0x4108};
 #else
 static unsigned irq_reads, core_reads, core_checks;
 static unsigned size_reads, size_checks, retry_reads;
+#ifdef HOST_PCI_EXT
+static unsigned ext_bus_reads, ext_bus_checks;
+#endif
 static const unsigned retry_cmd[] = {1, 2, 5, 6, 7, 8, 11, 12};
 #ifdef HOST_ROOT_MSIX
 #define DBI_HEADER 0U
@@ -709,6 +724,9 @@ static unsigned id_cases(void)
     case RETRY_EMPTY: return RETRY_READS;
     case RETRY_COMMAND: return ARRAY_SIZE(retry_cmd) * 16;
     case RETRY_DRIFT: return 2 * 16;
+#ifdef HOST_PCI_EXT
+    case EXT_BUS_EMPTY: case EXT_BUS_ID: case EXT_BUS_NEXT: return EXT_HEADERS;
+#endif
 #endif
     case ROOT_ERROR: return ROOT_READS;
     case ROOT_VIEW: return ROOT_READS - 25;
@@ -1288,6 +1306,14 @@ static void id_result(int ret, bool uncertain)
         unsigned sized = 0;
         unsigned retry = 0;
         if (id_case == ID_OK) retry = RETRY_READS;
+#ifdef HOST_PCI_EXT
+        bool ext_fault = id_case == EXT_BUS_EMPTY || id_case == EXT_BUS_ID || id_case == EXT_BUS_NEXT;
+        unsigned nr = id_case == ID_OK ? EXT_HEADERS : ext_fault ? position : 0;
+        assert(ext_bus_reads == nr);
+        assert(ext_bus_checks == (unsigned)(nr > 0) + (nr > 3) + (nr > 7) +
+                                 (nr > 11) + (nr > 18) + (nr > 24));
+        if (ext_fault) retry = RETRY_READS;
+#endif
         if (id_case == RETRY_EMPTY) retry = position;
         if (id_case == RETRY_COMMAND) retry = retry_cmd[(position - 1) / 16];
         if (id_case == RETRY_DRIFT) retry = position <= 16 ? 9 : 10;
@@ -1398,6 +1424,9 @@ static void id_result(int ret, bool uncertain)
         expected += pme_writes;
 #else
         expected += irq_reads + core_checks + size_checks + retry_reads;
+#ifdef HOST_PCI_EXT
+        expected += ext_bus_checks;
+#endif
 #endif
 #endif
 #endif
@@ -1420,6 +1449,9 @@ static void id_result(int ret, bool uncertain)
         unsigned link_reads = 0;
 #if defined(HOST_PCI_READ) && !defined(HOST_PME)
         link_reads = core_reads + size_reads;
+#ifdef HOST_PCI_EXT
+        link_reads += ext_bus_reads;
+#endif
         if (id_case == ID_OK) assert(core_checks == CORE_CHECKS);
 #endif
         assert(!uncertain && id_reads == 225 + 32 * (expected-1) + link_reads);

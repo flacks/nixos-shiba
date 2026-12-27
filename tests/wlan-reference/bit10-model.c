@@ -49,6 +49,8 @@
 #define TEST_ACTION SHIBA_WLAN_EXTCAPS
 #elif defined(HOST_PME)
 #define TEST_ACTION SHIBA_WLAN_PME
+#elif defined(HOST_PCI_EXT)
+#define TEST_ACTION SHIBA_WLAN_PCI_EXT
 #elif defined(HOST_PCI_READ)
 #define TEST_ACTION SHIBA_WLAN_PCI_READ
 #elif defined(HOST_RETRAIN)
@@ -517,7 +519,8 @@ static int measure_release(struct shiba_phy_io *regs, struct shiba_phy_pll_trace
     assert(regs->l1ss_test == (TEST_ACTION == SHIBA_WLAN_L1SS));
     assert(regs->extcaps_test == (TEST_ACTION == SHIBA_WLAN_EXTCAPS || regs->l1ss_test));
     assert(regs->pme_test == (TEST_ACTION == SHIBA_WLAN_PME));
-    assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ || regs->pme_test));
+    assert(regs->pci_ext_test == (TEST_ACTION == SHIBA_WLAN_PCI_EXT));
+    assert(!!regs->pci == (TEST_ACTION == SHIBA_WLAN_PCI_READ || regs->pci_ext_test || regs->pme_test));
     assert(regs->rcb_test == (TEST_ACTION == SHIBA_WLAN_RCB));
     assert(regs->ep_intx_test == (TEST_ACTION == SHIBA_WLAN_EP_INTX));
     assert(regs->retrain_test == (TEST_ACTION == SHIBA_WLAN_RETRAIN));
@@ -877,6 +880,25 @@ static void check_pci_bounds(void)
         walk.next = &ext;
         assert(bus->ops->map_bus(bus, 0, 0x100) == (void *)(i ? cfg_word + 64 : bridge_page + 64));
         assert(!bus->ops->map_bus(bus, 0, 0x104));
+#ifdef HOST_PCI_EXT
+        /* Check the walk restriction even inside the larger mapping. */
+        struct shiba_pci_field hdr = { i ? 0x300 : 0x170, 4, 0 };
+        walk.next = &hdr;
+        assert(!bus->ops->map_bus(bus, 0, hdr.where));
+        regs.pci_ext_test = true;
+        assert(bus->ops->map_bus(bus, 0, hdr.where) ==
+               (void *)((i ? cfg_word : bridge_page) + hdr.where / 4));
+        assert(!bus->ops->map_bus(bus, 0, i ? 0x140 : 0x164));
+        hdr.size = 2;
+        assert(!bus->ops->map_bus(bus, 0, hdr.where));
+        hdr.size = 4;
+        hdr.where--;
+        assert(!bus->ops->map_bus(bus, 0, hdr.where));
+        hdr.where += 5;
+        assert(!bus->ops->map_bus(bus, 0, hdr.where));
+        regs.pci_ext_test = false;
+        walk.next = &ext;
+#endif
         assert(!bus->ops->map_bus(bus, 1, 0x100));
         assert(bus->ops->read(bus, 0, 0x100, 2, &value) == PCIBIOS_DEVICE_NOT_FOUND);
         assert(walk.failed && !bus->ops->map_bus(bus, 0, 0x100));
@@ -1021,6 +1043,8 @@ int main(void)
     name = "extended capability list";
 #elif defined(HOST_PME)
     name = "endpoint PME";
+#elif defined(HOST_PCI_EXT)
+    name = "PCI extended discovery";
 #elif defined(HOST_PCI_READ)
     name = "PCI bus reads";
 #elif defined(HOST_RETRAIN)
