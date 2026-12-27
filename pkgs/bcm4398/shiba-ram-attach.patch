@@ -1,0 +1,73 @@
+diff --git a/Kbuild b/Kbuild
+--- a/Kbuild
++++ b/Kbuild
+@@ -1055,4 +1055,8 @@ endif
+ ccflags-remove-y += -Wmissing-prototypes -Wmissing-declarations
+ # Android supplicant log strings contain peer and network identifiers.
+ DHDCFLAGS := $(filter-out -DWL_SUPP_EVENT,$(DHDCFLAGS))
++ifeq ($(CONFIG_SHIBA_RAM_WLAN_ATTACH),y)
++# This firmware-free profile omits the IPv4 stack and its notifiers.
++DHDCFLAGS := $(filter-out -DARP_OFFLOAD_SUPPORT,$(DHDCFLAGS))
++endif
+ ccflags-y += $(DHDCFLAGS) -include $(BCMDHD_ROOT)/shiba-privacy.h
+diff --git a/dhd_linux.c b/dhd_linux.c
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -15380,6 +15380,14 @@ dhd_free(dhd_pub_t *dhdp)
+ 				MFREE(dhdp->osh, dhdp->plat_info, dhdp->plat_info_size);
+ 			}
+
++#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
++			/* The next enumeration reuses this built-in driver. */
++			if (g_dhd_pub == dhdp) {
++				g_dhd_pub = NULL;
++				if (dhd->dhd_state & DHD_ATTACH_STATE_DONE)
++					dhd_found--;
++			}
++#endif
+ 			/* If pointer is allocated by dhd_os_prealloc then avoid MFREE */
+ 			if (dhd != (dhd_info_t *)dhd_os_prealloc(dhdp,
+ 					DHD_PREALLOC_DHD_INFO, 0, FALSE))
+@@ -15611,9 +15619,17 @@ static ssize_t shiba_activate(struct kobject *kobj, struct kobj_attribute *attr,
+ 		release_firmware(fw);
+ 	}
+
+-	/* Only this synchronous PCI probe is authorised, once per boot.
+-	 * The PCI host owns WL_REG_ON and the link through reboot cleanup.
++#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
++	/* The host clears its release record only for the new enumeration.
++	 * Do not reuse the previous result if probe fails before client_begin.
+ 	 */
++	BUILD_BUG_ON(!IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT));
++	if (shiba_wlan_client_released()) {
++		ret = -EALREADY;
++		goto retry;
++	}
++#endif
++	/* Only this synchronous PCI probe is authorised. */
+ 	if (!IS_ENABLED(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT)) {
+ 		memcpy(shiba_requested_country.country_abbrev, buf, 2);
+ 		memcpy(shiba_requested_country.ccode, buf, 2);
+@@ -15627,6 +15643,11 @@ static ssize_t shiba_activate(struct kobject *kobj, struct kobj_attribute *attr,
+ 	/* Intentional probe refusal must have unregistered the driver. */
+ 	ret = ret && shiba_wlan_client_released() && !READ_ONCE(pdev->driver) ?
+ 		0 : -EIO;
++#endif
++#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
++	if (g_dhd_pub || dhd_found || dhd_pm_notifier_registered ||
++	    wl_cfg80211_get_bcmcfg() || pci_get_drvdata(pdev) || pci_is_enabled(pdev))
++		ret = -EIO;
+ #endif
+ 	pci_dev_put(pdev);
+ 	if (ret) {
+@@ -15637,6 +15658,10 @@ static ssize_t shiba_activate(struct kobject *kobj, struct kobj_attribute *attr,
+ 		shiba_status("preflight released: no endpoint DMA, MSI off, no firmware");
+ 	else
+ 		shiba_status("activation complete");
++#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
++	/* Only a fully unwound preflight can admit a later request. */
++	atomic_set_release(&shiba_claimed, 0);
++#endif
+ 	return count;
+
+ retry:

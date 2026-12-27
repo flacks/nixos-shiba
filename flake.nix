@@ -54,6 +54,15 @@
     packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let pkgs = import nixpkgs { inherit system; }; in
       nixpkgs.lib.optionalAttrs (system == "aarch64-linux") (import ./packages.nix { inherit inputs; }) // {
+        bcm4398-ram-source = pkgs.runCommand "shiba-bcm4398-ram-source" {
+          nativeBuildInputs = [ pkgs.patch ];
+        } ((import ./pkgs/bcm4398/source.nix {
+          inherit (pkgs) fetchzip;
+          runtime = true;
+          target = "$out";
+        }) + ''
+          patch -d "$out" -p1 --fuzz=0 < ${./pkgs/bcm4398/shiba-ram-attach.patch}
+        '');
         shiba-stock-boot-audit = pkgs.writeShellApplication {
           name = "shiba-stock-boot-audit";
           runtimeInputs = with pkgs; [ android-tools dtc openssh openssl python3 ];

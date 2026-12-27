@@ -77,7 +77,10 @@ A successful probe reaches `preflight MSI armed` and reports
 so the same cleanup path runs as on initialization failure. Check
 that both command words returned to 0x0002 and there is no remaining
 PCI driver, vector, wireless PHY or station interface. Stop the host
-as described in the host guide. A second probe requires a new boot.
+as described in the host guide. A second probe on this handheld
+profile requires a new boot. A separate [RAM attachment
+test](ram-sleep.md#dhd-attachment) permits a fresh probe after
+a verified teardown and a new enumeration.
 
 On the Pixel 8, all six stage messages arrived in order. Both PCI
 command words returned to 0x0002, with no residual vector, driver,
@@ -299,5 +302,7 @@ with read-only UFS, manual Hibern8 and UFS device sleep. In the
 the BCM4398 again after the timer wakes. The [resource
 test](ram-sleep.md#pcie-resource-results) also created and released
 host DMA mappings and a masked MSI vector on each enumeration.
-Bus mastering stayed disabled. Wi-Fi reconnected on B after reboot.
+The [DHD attachment test](ram-sleep.md#dhd-attachment) then verified
+driver cleanup on both enumerations without loading firmware. Endpoint
+bus mastering stayed disabled. Wi-Fi reconnected on B after reboot.
 System suspend with the firmware and station active remains untested.

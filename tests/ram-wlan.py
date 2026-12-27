@@ -51,7 +51,7 @@ static ssize_t model_write(int fd, const void *buf, size_t len);
 #include "init.c"
 #undef main
 
-#ifdef SHIBA_WLAN_RESOURCES
+#if defined(SHIBA_WLAN_RESOURCES) || defined(SHIBA_WLAN_ATTACH)
 static void replace(const char *path, const char *value, size_t len)
 {
     FILE *file = fopen(relative(path), "w");
@@ -59,6 +59,9 @@ static void replace(const char *path, const char *value, size_t len)
     assert(!fclose(file));
 }
 
+#endif
+
+#ifdef SHIBA_WLAN_RESOURCES
 static ssize_t dma_write(const char *value, size_t len)
 {
     const char *driver = relative(WLAN_EP "/driver");
@@ -127,6 +130,34 @@ static ssize_t model_write(int fd, const void *buf, size_t len)
         return dma_write(value, len);
 #endif
     puts(value);
+#ifdef SHIBA_WLAN_ATTACH
+    if (!strcmp(target, "sys/kernel/shiba_wifi_activate")) {
+        assert(!strcmp(value, "preflight"));
+        if (IS("denied") || (starts == 2 && IS("second-denied")))
+            return -1;
+        if (IS("short-attach"))
+            return len - 1;
+        if (IS("kept-client"))
+            assert(!symlink(".", relative(WLAN_EP "/driver")));
+        if (IS("kept-root"))
+            assert(!symlink(".", relative(WLAN_ROOT "/driver")));
+        if (IS("kept-driver"))
+            assert(!mkdir("sys/bus/pci/drivers/pcieh", 0700));
+        if (!IS("no-msi-dir"))
+            assert(!mkdir(relative(WLAN_EP "/msi_irqs"), 0700));
+        if (IS("live-msi") || (starts == 2 && IS("second-msi")))
+            replace(WLAN_EP "/msi_irqs/1", "msi\n", 4);
+        if (IS("phy") || (starts == 2 && IS("second-phy")))
+            assert(!mkdir("sys/class/ieee80211/phy0", 0700));
+        if (IS("station"))
+            assert(!mkdir("sys/class/net/wlan0", 0700));
+        if (IS("bridge-master"))
+            replace(WLAN_ROOT "/config", "\0\0\0\0\6\0", 6);
+        if (IS("endpoint-master"))
+            replace(WLAN_EP "/config", "\0\0\0\0\6\0", 6);
+        return len;
+    }
+#endif
     if (!strcmp(target, relative(WLAN_PORT "/driver_override"))) {
         assert(!strcmp(value, "shiba-wlan-host"));
         if (IS("override"))
@@ -143,6 +174,10 @@ static ssize_t model_write(int fd, const void *buf, size_t len)
             if (IS("stop"))
                 return -1;
             if (!IS("residual")) {
+#ifdef SHIBA_WLAN_ATTACH
+                /* A restarted link gets a new endpoint. */
+                rmdir(relative(WLAN_EP "/msi_irqs"));
+#endif
                 assert(!rename(pci, "online"));
                 assert(!mkdir(pci, 0700));
             }
@@ -186,6 +221,13 @@ def model(root, case):
     (root / "sys/bus/platform/drivers/shiba-wlan-host").mkdir(parents=True)
     if case == "bound":
         (port / "driver").symlink_to("dangling")
+    (root / "sys/class/net").mkdir(parents=True)
+    if case != "no-lo":
+        (root / "sys/class/net/lo").mkdir()
+    if case != "no-phy-class":
+        (root / "sys/class/ieee80211").mkdir()
+    if case == "already-up":
+        (root / "sys/class/net/wlan0").mkdir()
     pci = root / "sys/bus/pci/devices"
     pci.mkdir(parents=True)
     if case != "missing-dma":
@@ -214,7 +256,9 @@ with tempfile.TemporaryDirectory() as directory:
     once = Path(directory) / "once"
     twice = Path(directory) / "twice"
     resources = Path(directory) / "resources"
+    attach = Path(directory) / "attach"
     for binary, flags in ((once, []), (twice, ["-DSHIBA_WLAN_RESTART=1"]),
+                          (attach, ["-DSHIBA_WLAN_RESTART=1", "-DSHIBA_WLAN_ATTACH=1"]),
                           (resources, ["-DSHIBA_WLAN_RESOURCES=1"])):
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
                         "-fno-sanitize-recover=all", "-DSHIBA_WLAN_TEST=1", *flags, "-I", src,
@@ -233,7 +277,8 @@ with tempfile.TemporaryDirectory() as directory:
         markers = []
         for i in range(1, max(passed, probes) + 1):
             if i <= probes:
-                markers.append(f"<5>shiba-ram-init: resources cycle={i} unbound=1 master=0")
+                event = "attach cycle={i} released=1" if binary == attach else "resources cycle={i} unbound=1"
+                markers.append(f"<5>shiba-ram-init: {event.format(i=i)} master=0")
             if i <= passed:
                 markers.append(f"<5>shiba-ram-init: wlan cycle={i} chip=60034398 idle=1")
         lines = result.stderr.splitlines()
@@ -277,4 +322,17 @@ with tempfile.TemporaryDirectory() as directory:
     partial = first + ["restart"] + probe[:2] + ["clear", "stop"]
     check("second-probe", len(partial), 2, resources, partial, probes=1)
 
-print("RAM WLAN checks passed single, repeated and DMA resource cycles with failure cleanup.")
+    first = writes[:3] + ["preflight", "stop"]
+    second = first + ["restart", "preflight", "stop"]
+    for case in ("ok", "no-msi-dir"):
+        check(case, len(second), binary=attach, expected=second, probes=2)
+    for case in ("no-lo", "no-phy-class", "already-up", "master-0", "master-1", "client"):
+        check(case, 4, 1, attach)
+    for case in ("denied", "short-attach", "kept-client", "kept-root", "kept-driver",
+                 "live-msi", "phy", "station", "bridge-master", "endpoint-master"):
+        check(case, len(first), 1, attach, first)
+    for case in ("second-denied", "second-msi", "second-phy"):
+        check(case, len(second), 2, attach, second, probes=1)
+    check("stop", len(first), 1, attach, first, probes=1)
+
+print("RAM WLAN checks passed single, repeated, DMA resource and DHD cycles with failure cleanup.")

@@ -5,6 +5,7 @@ set -euo pipefail
 umask 077
 profile=boot
 version=1
+kernel_flags=()
 options=()
 defines=()
 case ${1-} in
@@ -16,6 +17,7 @@ case ${1-} in
     --wlan-stop) version=7 ;;
     --wlan-restart) version=8 ;;
     --wlan-resources) version=9 ;;
+    --wlan-attach) version=10 ;;
 esac
 if (( version >= 2 )); then
     profile=core
@@ -41,11 +43,13 @@ fi
 if (( version >= 8 )); then
     defines+=(-DSHIBA_WLAN_RESTART=1)
 fi
-if (( version >= 9 )); then
+if (( version == 9 )); then
     defines+=(-DSHIBA_WLAN_RESOURCES=1)
+elif (( version == 10 )); then
+    defines+=(-DSHIBA_WLAN_ATTACH=1)
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -62,12 +66,29 @@ mkdir -m700 -- "$2"
 cd "$2"
 mkdir -p out/usr
 cat "$src/config" "$src/watchdog-$profile.config" >seed
+if (( version == 10 )); then
+    # Patch a clean snapshot. Never add driver files to the caller's checkout.
+    git -C "$linux" diff --quiet HEAD -- || { echo "Commit kernel changes first" >&2; exit 1; }
+    driver=$(nix build --no-link --no-write-lock-file --print-out-paths "$root#bcm4398-ram-source")
+    mkdir linux
+    git -C "$linux" archive --format=tar HEAD | tar -xf - -C linux
+    patch -d linux --batch --fuzz=0 -p1 < "$root/pkgs/bcm4398/integration.patch"
+    target=linux/drivers/net/wireless/broadcom/bcm4398
+    test ! -e "$target"
+    cp -r "$driver" "$target"
+    linux=$PWD/linux
+    # The vendor Kbuild otherwise prefixes an absolute $(src) twice with O=.
+    kernel_flags=("BCMDHD_ROOT=$linux/drivers/net/wireless/broadcom/bcm4398")
+    cat "$src/wlan-attach.config" >>seed
+else
+    cat "$src/no-net.config" >>seed
+fi
 if (( version >= 7 )); then
     cat "$src/wlan.config" >>seed
     if (( version >= 8 )); then
         echo 'CONFIG_SHIBA_RAM_WLAN_RESTART=y' >>seed
     fi
-    if (( version >= 9 )); then
+    if (( version == 9 )); then
         cat "$src/wlan-resources.config" >>seed
     fi
 else
@@ -103,7 +124,7 @@ fi
 "$cc" -Wall -Wextra -Werror -Os -s -static "${static[@]}" "${defines[@]}" "$src/init.c" -o init
 touch -d @0 init
 ./gen_init_cpio -t 0 "$src/files" >out/usr/shiba-sleep.cpio
-kernel=(make -C "$linux" "O=$PWD/out" "-j${JOBS:-4}")
+kernel=(make -C "$linux" "O=$PWD/out" "-j${JOBS:-4}" "${kernel_flags[@]}")
 "${kernel[@]}" KCONFIG_ALLCONFIG="$PWD/seed" allnoconfig
 python3 -IB "$root/pkgs/kernel/verify-config.py" seed out/.config
 cp out/.config baseline

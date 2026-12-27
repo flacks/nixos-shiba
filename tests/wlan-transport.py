@@ -74,6 +74,7 @@ def main():
     ram = "config SHIBA_RAM_WLAN_TEST" in configs
     restart = "config SHIBA_RAM_WLAN_RESTART" in configs
     resources = "config SHIBA_RAM_WLAN_RESOURCES" in configs
+    attach = "config SHIBA_RAM_WLAN_ATTACH" in configs
     dma_variants = [[]]
     variants = [[], ["-DCONFIG_SHIBA_WLAN_CLIENT=1"]]
     if ram:
@@ -86,6 +87,10 @@ def main():
                 resource_flags = ["-DCONFIG_SHIBA_RAM_WLAN_RESOURCES=1"]
                 variants.append(retrain + resource_flags)
                 dma_variants.append(resource_flags)
+            if attach:
+                variants.append(retrain + ["-DCONFIG_SHIBA_WLAN_CLIENT=1",
+                                           "-DCONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=1",
+                                           "-DCONFIG_SHIBA_RAM_WLAN_ATTACH=1"])
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prepare(args.kernel, work, ram, restart)

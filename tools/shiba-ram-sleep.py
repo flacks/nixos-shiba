@@ -38,17 +38,17 @@ def verify_init(data):
 
 
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                    wlan_stop, wlan_restart, wlan_resources=False):
+                    wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-              wlan_stop, wlan_restart, wlan_resources)
+              wlan_stop, wlan_restart, wlan_resources, wlan_attach)
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
-           device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False):
+           device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False, wlan_attach=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
-    wlan_restart = wlan_restart or wlan_resources
+    wlan_restart = wlan_restart or wlan_resources or wlan_attach
     wlan_stop = wlan_stop or wlan_restart
     device_sleep = device_sleep or wlan_stop
     hibern8 = hibern8 or device_sleep
@@ -57,6 +57,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     core_watchdog = core_watchdog or pinctrl
     profile = "core" if core_watchdog else "boot"
     fragments = ["config", f"watchdog-{profile}.config"]
+    fragments.append("wlan-attach.config" if wlan_attach else "no-net.config")
     fragments.append("wlan.config" if wlan_stop else "no-pci.config")
     if wlan_resources:
         fragments.append("wlan-resources.config")
@@ -114,7 +115,10 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                              "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
                              "SHIBA_WLAN_RETAIN_TEST", "SHIBA_WLAN_RELEASE_TEST",
                              "SHIBA_WLAN_HOST", "SHIBA_WLAN_MSI"})
-            if enabled & {"PCI_LOCKLESS_CONFIG", "WLAN", "WIRELESS", "PCI_HOST_GENERIC"}:
+            forbidden = {"PCI_LOCKLESS_CONFIG", "PCI_HOST_GENERIC", "INET", "IPV6", "PACKET"}
+            if not wlan_attach:
+                forbidden.update({"WLAN", "WIRELESS"})
+            if enabled & forbidden:
                 raise ValueError("Unexpected RAM PCI configuration")
             for name in ("shiba_host_prepare", "ram_idle_show", "chip_id_show", "link_store"):
                 offset(name)
@@ -125,6 +129,16 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             offset("shiba_ram_wakes_ready")
             if b"restart PMU sample=" not in raw or b"restart PMA wake requested" not in raw:
                 raise ValueError("Missing WLAN restart check")
+        if wlan_attach:
+            expected.update({"SHIBA_RAM_WLAN_ATTACH", "SHIBA_BCM4398",
+                             "SHIBA_WLAN_CLIENT", "SHIBA_WLAN_CLIENT_PREFLIGHT"})
+            for name in ("shiba_wlan_client_begin", "shiba_wlan_client_attached",
+                         "shiba_wlan_client_released", "shiba_activate", "dhdpcie_pci_probe"):
+                offset(name)
+            if (b"preflight MSI armed, endpoint master disabled" not in raw or
+                    b"preflight released: no endpoint DMA, MSI off, no firmware" not in raw or
+                    b"shiba wlan: starting firmware" in raw):
+                raise ValueError("Missing isolated DHD preflight")
         if wlan_resources:
             expected.update({"SHIBA_RAM_WLAN_RESOURCES", "SHIBA_WLAN_DMA_PREFLIGHT",
                              "SHIBA_WLAN_MSI_PREFLIGHT"})
@@ -166,7 +180,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                 b"shiba-ram-ufs: gph5-" not in raw or b"shiba-ram-ufs: gpp0-1" not in raw):
             raise ValueError("Missing UFS read-only policy or retention check")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources)
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach)
     release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
@@ -210,17 +224,20 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if ((b"shiba-ram-init: resources cycle=" in data) != wlan_resources or
             (b"shiba-wlan-dma\0" in data) != wlan_resources):
         raise ValueError("Init does not match the WLAN resource profile")
+    if ((b"shiba-ram-init: attach cycle=" in data) != wlan_attach or
+            (b"/sys/kernel/shiba_wifi_activate\0" in data) != wlan_attach):
+        raise ValueError("Init does not match the DHD preflight profile")
     return raw
 
 
 def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
-         hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False):
+         hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False, wlan_attach=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                 wlan_stop, wlan_restart, wlan_resources)
+                 wlan_stop, wlan_restart, wlan_resources, wlan_attach)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources)
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if version >= 7:
@@ -250,6 +267,7 @@ if __name__ == "__main__":
     profile.add_argument("--wlan-stop", action="store_true")
     profile.add_argument("--wlan-restart", action="store_true")
     profile.add_argument("--wlan-resources", action="store_true")
+    profile.add_argument("--wlan-attach", action="store_true")
     for option in ("build", "init", "audit", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     print(json.dumps(pack(**vars(parser.parse_args())), sort_keys=True))

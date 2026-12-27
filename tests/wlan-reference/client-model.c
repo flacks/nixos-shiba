@@ -55,6 +55,8 @@ struct dw_pcie_rp {
 struct device {
 	u64 coherent_dma_mask;
 	u64 *dma_mask;
+	void *driver, *of_node, *drvdata;
+	struct device *parent;
 };
 
 struct pci_bus {
@@ -63,12 +65,18 @@ struct pci_bus {
 	void *ops, *sysdata;
 };
 
+struct pci_driver {
+	const char *name;
+};
+static struct pci_driver pcieh = { .name = "pcieh" }, other;
+
 struct pci_dev {
 	struct pci_bus *bus;
+	unsigned int vendor, device, devfn, subsystem_vendor, subsystem_device, class, revision;
 	unsigned int irq;
 	bool is_busmaster, msi_enabled, enabled;
 	struct device dev;
-	void *driver;
+	struct pci_driver *driver;
 };
 
 struct shiba_phy_io {
@@ -92,7 +100,9 @@ struct shiba_host {
 	struct pci_bus *root, *child;
 	struct shiba_wlan_msi msi;
 	struct pci_dev *client;
-	void *client_driver;
+	struct pci_driver *client_driver;
+	bool online, closing, lock, ram_restarted;
+	unsigned int ram_attempts, ram_passes, ram_stops;
 	struct {
 		u32 old, last;
 		bool dirty;
@@ -306,7 +316,7 @@ static void init(void)
 	dma = DMA_BIT_MASK(36);
 	ep.dev.dma_mask = &dma;
 	ep.dev.coherent_dma_mask = dma;
-	ep.driver = &ep;
+	ep.driver = &pcieh;
 	h.link.regs.cfg = cfg;
 	h.link.regs.bridge = dbi;
 	h.msi.armed = true;
@@ -366,6 +376,55 @@ static unsigned int irq_find_mapping(void *domain, unsigned int hwirq)
 }
 #endif
 
+#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
+/* Exercise the actual claim checks too, including the host lock and PCI
+ * driver's reference. The topology itself is tested in the DMA model.
+ */
+#define SHIBA_DMA_MASK DMA_BIT_MASK(36)
+#define smp_store_release(p, v) (*(p) = (v))
+#define dev_get_drvdata(dev) ((dev)->drvdata)
+static struct { int driver; } shiba_host_driver;
+static struct device parent = {
+	.driver = &shiba_host_driver.driver, .drvdata = &h, .of_node = &h,
+};
+static struct { struct device dev; } bridge = { .dev.parent = &parent };
+static bool check_error;
+
+static struct pci_dev *pci_dev_get(struct pci_dev *d)
+{
+	assert(h.lock && !h.client && d == &ep);
+	return d;
+}
+
+#define pci_find_host_bridge(bus) (&bridge)
+
+static bool mutex_trylock(bool *lock)
+{
+	if (*lock)
+		return false;
+	*lock = true;
+	return true;
+}
+
+static void mutex_unlock(bool *lock)
+{
+	assert(*lock);
+	*lock = false;
+}
+
+static bool shiba_dma_topology(struct device *dev, void *np)
+{
+	assert(h.lock);
+	return dev == &ep.dev && np == parent.of_node;
+}
+
+static int shiba_host_check(struct shiba_host *host, struct pci_dev *dev)
+{
+	assert(host == &h && dev == &ep && h.lock);
+	return check_error ? -EIO : 0;
+}
+#endif
+
 #include "client-checks.h"
 
 /* PCI enables the port before the endpoint. Program one vector with the
@@ -421,9 +480,9 @@ static void test_guards(void)
 	h.client = NULL;
 	reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
 	h.client = &ep;
-	ep.driver = &h;
+	ep.driver = &other;
 	reject(true, 0x80, 4, 0x18001000);
-	ep.driver = &ep;
+	ep.driver = &pcieh;
 	connected = false;
 	reject(false, PCI_COMMAND, 2, SHIBA_PORT_ON);
 	connected = true;
@@ -490,6 +549,9 @@ static void test_guards(void)
 static void start(void)
 {
 	init();
+#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
+	h.ram_attempts = 1;
+#endif
 	enable_msi();
 	assert(!h.master_attempted);
 	accept(true, 0x70, 4, 0x1853a000);
@@ -572,6 +634,7 @@ static void test_release_failure(void)
 		release();                                    \
 		assert(shiba_wlan_client_released());         \
 		shiba_client_released = false;                \
+		h.ram_passes = 0;                             \
 		fault;                                        \
 		shiba_client_check_release(&h, &ep);          \
 		assert(!shiba_wlan_client_released());        \
@@ -596,8 +659,91 @@ static void test_release_failure(void)
 	CHECK_RELEASE(writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_ENABLE));
 	CHECK_RELEASE(h.fault = true);
 	CHECK_RELEASE(h.draining = false);
+#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
+	CHECK_RELEASE(h.ram_attempts = 0);
+	CHECK_RELEASE(h.ram_attempts = 2);
+	CHECK_RELEASE(h.ram_passes = 1);
+	CHECK_RELEASE(h.ram_stops = 1);
+#endif
 #undef CHECK_RELEASE
 }
+
+#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
+static void prepare_claim(unsigned int cycle)
+{
+	init();
+	check_error = shiba_client_released = false;
+	h.client = NULL;
+	h.client_driver = NULL;
+	h.online = true;
+	h.ram_attempts = h.ram_passes = h.ram_stops = cycle;
+	h.ram_restarted = cycle != 0;
+	root.bus_flags = child.bus_flags = PCI_BUS_FLAGS_NO_MSI;
+	port.bus = &root;
+	ep.vendor = ep.subsystem_vendor = 0x14e4;
+	ep.device = 0x4444;
+	ep.subsystem_device = 0x4398;
+	ep.class = 0x028000;
+	ep.revision = 3;
+}
+
+static void test_ram_claim(unsigned int cycle)
+{
+#define DENY(field, value) do {                                               \
+	__typeof__(field) saved = (field);                                    \
+	(field) = (value);                                                    \
+	assert(shiba_wlan_client_begin(&ep) < 0);                             \
+	assert(!h.client && !h.client_driver && !writes);                     \
+	assert(root.bus_flags & child.bus_flags & PCI_BUS_FLAGS_NO_MSI);      \
+	(field) = saved;                                                      \
+} while (0)
+	prepare_claim(cycle);
+	DENY(h.lock, true);
+	DENY(h.closing, true);
+	DENY(h.attached, true);
+	DENY(h.draining, true);
+	DENY(shiba_client_released, true);
+	DENY(h.ram_passes, 1 - cycle);
+	DENY(h.ram_attempts, 1 - cycle);
+	DENY(h.ram_restarted, !cycle);
+	DENY(h.ram_stops, 1 - cycle);
+#undef DENY
+	assert(!h.lock && h.ram_attempts == cycle && h.ram_passes == cycle);
+
+	/* A failed probe must never permit a retry on that enumeration. */
+	check_error = true;
+	assert(shiba_wlan_client_begin(&ep) == -EIO);
+	check_error = false;
+	assert(shiba_wlan_client_begin(&ep) < 0);
+	assert(!h.client && !h.client_driver && !h.lock && !writes);
+	assert(h.ram_attempts == cycle + 1 && h.ram_passes == cycle);
+
+	enum { SUCCESS, MISSING_MAPPING, GATE_ERROR };
+	for (int result = SUCCESS; result <= GATE_ERROR; result++) {
+		prepare_claim(cycle);
+		assert(!shiba_wlan_client_begin(&ep) && !h.lock);
+		assert(h.client == &ep && h.client_driver == &pcieh);
+		assert(!root.bus_flags && !child.bus_flags);
+		assert(h.ram_attempts == cycle + 1 && h.ram_passes == cycle);
+		assert(!shiba_wlan_client_released());
+		enable_msi();
+		if (result == MISSING_MAPPING)
+			mapping = 0;
+		assert(shiba_wlan_client_attached(&ep) == (result != MISSING_MAPPING));
+		assert(shiba_wlan_client_quiesce(&ep, true));
+		gate_error = result == GATE_ERROR;
+		release();
+		assert(!h.master_attempted && !h.quarantined);
+		assert(shiba_wlan_client_released() == (result == SUCCESS));
+		assert(h.ram_passes == cycle + (result == SUCCESS));
+		/* Duplicate completion must not count as a second success. */
+		shiba_client_check_release(&h, &ep);
+		assert(h.ram_passes == cycle + (result == SUCCESS));
+		assert(shiba_runtime_restore(&h) == (gate_error ? -EIO : 0));
+		assert(!memcmp(cfg, initial, sizeof(cfg)));
+	}
+}
+#endif
 
 #else
 static void master(void)
@@ -755,7 +901,13 @@ int main(void)
 	test_preflight();
 	test_attach_failure();
 	test_release_failure();
+#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH
+	test_ram_claim(0);
+	test_ram_claim(1);
+	puts("PASS RAM preflight on both enumerations, stale claims and probe failures");
+#else
 	puts("PASS client preflight, all 65536 BME write rejections, attach and release faults");
+#endif
 #else
 	test_master();
 	test_quiesce();

@@ -24,8 +24,14 @@ def prepare(driver, work):
     host = (driver / "shiba-wlan-host.h").read_text()
     start = host.index("void shiba_wlan_client_block_irq(")
     end = host.index("\n}", host.index("void shiba_wlan_client_end(", start)) + 2
+    begin = host.index("int shiba_wlan_client_begin(")
+    latch = "static bool shiba_client_released;"
+    if latch in host[:begin]:
+        idle += "\n" + latch
     (work / "client-checks.h").write_text(
-        f"#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT\n{idle}\n#endif\n\n{host[start:end]}\n"
+        f"#ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT\n{idle}\n#endif\n"
+        f"#ifdef CONFIG_SHIBA_RAM_WLAN_ATTACH\n{host[begin:start]}\n#endif\n"
+        f"{host[start:end]}\n"
     )
 
 
@@ -41,9 +47,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prepare(driver, work)
-        for preflight in (1, 0):
-            binary = work / ("preflight" if preflight else "runtime")
-            profile = ["-DCONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=1"] if preflight else []
+        preflight = ["-DCONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=1"]
+        variants = {"preflight": preflight, "runtime": []}
+        if "config SHIBA_RAM_WLAN_ATTACH" in (driver / "Kconfig").read_text().splitlines():
+            variants["attach"] = preflight + ["-DCONFIG_SHIBA_WLAN_CLIENT=1",
+                                              "-DCONFIG_SHIBA_RAM_WLAN_TEST=1",
+                                              "-DCONFIG_SHIBA_RAM_WLAN_RESTART=1",
+                                              "-DCONFIG_SHIBA_RAM_WLAN_ATTACH=1"]
+        for name, profile in variants.items():
+            binary = work / name
             subprocess.run([*cc, *flags, *profile, "-I", work, "-I", driver,
                             MODEL, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=15)

@@ -62,6 +62,53 @@ static bool wlan_commands(void)
 	return wlan_memory_only(WLAN_ROOT "/config") && wlan_memory_only(WLAN_EP "/config");
 }
 
+#ifdef SHIBA_WLAN_ATTACH
+/* Probe unwinds before returning. No endpoint driver, MSI vector,
+ * wireless PHY or station may survive either attempt.
+ */
+static bool wlan_entries(const char *path, const char *only, bool optional)
+{
+	DIR *dir = opendir(path);
+	struct dirent *entry;
+	bool clean;
+
+	if (!dir)
+		return optional && errno == ENOENT;
+	errno = 0;
+	while ((entry = readdir(dir))) {
+		const char *name = entry->d_name;
+
+		if (!strcmp(name, ".") || !strcmp(name, ".."))
+			continue;
+		if (!only || strcmp(name, only))
+			break;
+		only = NULL;
+	}
+	clean = !entry && !errno && !only;
+	closedir(dir);
+	return clean;
+}
+
+static bool wlan_detached(void)
+{
+	return wlan_unbound(WLAN_ROOT "/driver") && wlan_unbound(WLAN_EP "/driver") &&
+	       wlan_unbound("/sys/bus/pci/drivers/pcieh") &&
+	       wlan_entries(WLAN_EP "/msi_irqs", NULL, true) &&
+	       wlan_entries("/sys/class/ieee80211", NULL, false) &&
+	       wlan_entries("/sys/class/net", "lo", false) &&
+	       wlan_pci(true) && wlan_commands();
+}
+
+static bool wlan_attach(unsigned int cycle)
+{
+	if (!wlan_detached() || !write_attr("/sys/kernel/shiba_wifi_activate", "preflight") ||
+	    !wlan_detached())
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: attach cycle=%u released=1 master=0\n", cycle);
+	return true;
+}
+#endif
+
 #ifdef SHIBA_WLAN_RESOURCES
 #ifndef SHIBA_WLAN_RESTART
 #define SHIBA_WLAN_RESTART 1
@@ -138,6 +185,11 @@ static bool check_wlan(unsigned int cycle)
 #ifdef SHIBA_WLAN_RESOURCES
 	if (ok && !wlan_resources(cycle)) {
 		stage = "resources";
+		ok = false;
+	}
+#elif defined(SHIBA_WLAN_ATTACH)
+	if (ok && !wlan_attach(cycle)) {
+		stage = "attach";
 		ok = false;
 	}
 #endif

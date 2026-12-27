@@ -137,8 +137,9 @@ pause](wlan-driver.md#cold-start-and-station-pause).
 
 The [RAM sleep profiles](ram-sleep.md#wi-fi-pcie-host) require the
 host to be stopped for each device suspend. Their test also checks that
-a clean stop releases the UFS reference and the PCI aperture. Both
-`--wlan-restart` and [`--wlan-resources`](ram-sleep.md#dma-and-masked-msi)
-permit one more training attempt after the three timer wakes. The driver
-consumes that attempt even if training fails. The resource profile also
-requires a new DMA and masked MSI check after the second enumeration.
+a clean stop releases the UFS reference and the PCI aperture. The
+`--wlan-restart`, [`--wlan-resources`](ram-sleep.md#dma-and-masked-msi)
+and [`--wlan-attach`](ram-sleep.md#dhd-attachment) profiles permit one
+more training attempt after the three timer wakes. The driver consumes
+that attempt even if training fails. The resource and attachment
+profiles each require a fresh result on the second enumeration.

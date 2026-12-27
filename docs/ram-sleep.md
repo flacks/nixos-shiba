@@ -1,6 +1,6 @@
 # Shiba suspend-to-idle in RAM
 
-Nine Linux 7.3-rc7 builds each completed three timer wakes on the
+Ten Linux 7.3-rc7 builds each completed three timer wakes on the
 Pixel 8. The second build added the installed watchdog driver. The third
 added 13 pin controllers and verified all 56 GPIO banks before and
 after sleep. The fourth paused and resumed read-only storage with
@@ -10,9 +10,9 @@ the device and checked its active power mode before each read.
 The seventh stopped the Wi-Fi PCIe host before sleep. The eighth
 also restarted it on the same boot after three timer wakes and a
 successful storage read. The ninth checked host DMA mappings and
-a masked interrupt vector on both enumerations. These tests establish
-a baseline for the
-[Wi-Fi client](wlan-driver.md#cold-start-and-station-pause).
+a masked interrupt vector on both enumerations. The tenth ran the
+[Broadcom client](wlan-driver.md) through attachment, MSI setup and
+cleanup both before sleep and after the final storage read.
 The installed system still runs with suspend disabled.
 
 ## What ran
@@ -20,7 +20,9 @@ The installed system still runs with suspend disabled.
 The [first test](https://git.4ray.co/jean/linux-shiba/src/commit/05a52b68d72e1270bf45b4768153b93f11eb02c2/drivers/soc/samsung/shiba-ram-s2idle.c)
 uses a running architectural timer and the bounded CL0 watchdog
 handoff. The [common configuration](../pkgs/kernel-ram-sleep/config)
-excludes networking, USB, CPUIdle and modules. The first six profiles
+excludes USB, CPUIdle and modules. The first nine profiles also
+[exclude networking](../pkgs/kernel-ram-sleep/no-net.config).
+The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 The bootloader supplies the stock device tree. Linux ignores external
@@ -213,9 +215,9 @@ host with a masked MSI receiver. It uses the same storage and watchdog
 checks as the sixth build. The RAM pin policy now also permits GPH3-0
 (PERST), GPH3-1 (CLKREQ) and GPH3-4 (WL_REG_ON) on the HSI2 controller.
 It checks the bank, pin count, pin functions and allowed levels.
-PCIe ASPM and bus mastering stay off. The kernel has no network stack
-or Wi-Fi firmware. Only the ninth build includes an endpoint test
-driver. The shared clocks remain available.
+PCIe ASPM and endpoint bus mastering stay off. The shared clocks remain
+available. The attachment profile enables the wireless stack. None
+of the RAM images contain Wi-Fi firmware.
 
 With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
 before binding only `13120000.pcie`. It verifies the BCM4398 chip ID and
@@ -273,18 +275,46 @@ fresh successful check on each enumeration and allows just one attempt
 per enumeration. A failed check still permits hardware cleanup. Both
 PCI functions must have bus mastering disabled before teardown.
 
+### DHD attachment
+
+With [`--wlan-attach`](../pkgs/kernel-ram-sleep/wlan-attach.config),
+PID 1 writes `preflight` to `/sys/kernel/shiba_wifi_activate` after
+each chip ID check. The driver attaches the bus, requests a single
+MSI and checks the live interrupt state. It then takes the probe
+failure path to release the handler, vector and PCI resources.
+The upstream bridge may temporarily enable bus mastering. The
+endpoint cannot. Both command words must return to `0x0002`.
+
+The [RAM-only patch](../pkgs/bcm4398/shiba-ram-attach.patch) clears
+the driver's global instance pointer and count on release. It checks
+for a remaining PM notifier, cfg80211 instance, PCI driver data or
+device enable reference before accepting the cleanup. PID 1 requires
+a successful write, detached PCI functions, no remaining `pcieh`
+driver, MSI vector or wireless PHY, and only loopback in the
+network class. It still requests a host stop after a failed check.
+
+The host permits one attempt per enumeration. Only a verified stop,
+three timer wakes and a successful storage read allow a restart.
+The restart clears the release record so a failed second probe cannot
+reuse the first result. The standalone handheld preflight remains
+single-use.
+
+### Host checks
+
 Run the host models with the matching kernel source.
 
 ```sh
 python3 -IB tests/ram-wlan-pins.py "$linux"
 python3 -IB tests/ram-wlan.py
 python3 -IB tests/wlan-transport.py "$linux"
+python3 -IB tests/wlan-client.py "$linux"
 python3 -IB tests/ram-wlan-restart.py "$linux"
 ```
 
 To check how the parser handles incomplete or inconsistent events, run
 `python3 -IB tests/ram-wlan-resources.py "$capture"` on a private serial
-capture from a successful resource test.
+capture from a successful resource test. For the attachment profile
+use `python3 -IB tests/ram-wlan-attach.py "$capture"` instead.
 
 ## Reproduce the build
 
@@ -301,6 +331,7 @@ Use the kernel revision and builder option for the desired test.
 | PCIe stop | `a686f2ec9400f171599d935bed7c9a39de27378b` | `--wlan-stop` |
 | PCIe restart | `a686f2ec9400f171599d935bed7c9a39de27378b` | `--wlan-restart` |
 | PCIe resources | `4af71137801082b430025b6973b7707a26fae8c5` | `--wlan-resources` |
+| DHD attachment | `0b32662834eefbc8f62c7f4cab7e5fa6ff2803f1` | `--wlan-attach` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -311,16 +342,27 @@ Set `audit` to the [matching factory audit](stock-boot-audit.md#prepare-a-matchi
 and `linux` to the kernel checkout. Keep build artifacts outside both
 repositories.
 
+The attachment build also needs Git, tar, patch, pkg-config, host
+OpenSSL headers and Nix with flakes. Use a clean Linux checkout at
+the listed commit. The builder extracts that commit into the build
+directory and runs `nix build --no-link .#bcm4398-ram-source` against
+this flake. The derivation uses the [same pinned public source and
+patches](../pkgs/bcm4398/source.nix) as the station build, plus the
+RAM-only patch. It disables ARP offload because this profile has no
+IP stack. The firmware loader has no embedded files. The driver
+rejects firmware access in preflight mode.
+
 ```sh
 export CROSS_COMPILE=aarch64-unknown-linux-gnu-
 export STATIC_LIBDIR=/absolute/path/to/arm64-static-libc/lib
 work=$(mktemp -d)
-bash tools/shiba-ram-sleep-build.sh --wlan-resources "$linux" "$work/build" "$audit" "$work/boot.img"
+bash tools/shiba-ram-sleep-build.sh --wlan-attach "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tests/ram-wlan-dhd.py "$work/build/linux/drivers/net/wireless/broadcom/bcm4398"
 ```
 
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
-access. Two clean builds matched for each of the last eight profiles.
+access. Two clean builds matched for each of the last nine profiles.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -333,6 +375,7 @@ access. Two clean builds matched for each of the last eight profiles.
 | PCIe stop | 3,018,752 | `08cd59795d3a51124409014870b00a27d648ff33a90e16de4c0bc2f3f452f18e` |
 | PCIe restart | 3,018,752 | `8e5c82a7700fc2ea75414e7c6e1ac7e9b103d6951d0e76ebe95d29c820606953` |
 | PCIe resources | 3,022,848 | `bc19bd78338ab70bb247949d2f2e3aae7ddd9209067c1ec497fc0d8225678edd` |
+| DHD attachment | 4,415,488 | `a619792df2dd30f208439f983c900432fcac19de43d65df8fd1ac13dde343055` |
 
 ## Handset results
 
@@ -548,10 +591,29 @@ the pre-test checks. The serial checker rejected 69 modified traces
 per capture. The image checker accepted all nine profiles and rejected
 144 incorrect combinations of kernel, init and profile.
 
+### DHD attachment results
+
+On each of two boots the Pixel reached all six DHD stages in order,
+first after the initial storage read and again after the seventh read.
+Each probe armed MSI with endpoint bus mastering disabled and released
+the driver before PCIe shutdown. The serial trace recorded three timer
+wakes and five UFS sleep cycles on each boot.
+
+| Run | Timer wake (ms) | Complete state write (ms) | Sent on B (Mbit/s) | Received on B (Mbit/s) |
+| --- | --- | --- | ---: | ---: |
+| Attachment 1 | 2023, 2023, 2031 | 2339, 2334, 2334 | 716 | 879 |
+| Attachment 2 | 2027, 2015, 2015 | 2339, 2334, 2334 | 587 | 925 |
+
+Both returns to B unlocked the disk and joined Wi-Fi automatically.
+Traffic was measured on the installed system after reboot. Both slot
+records, misc and all 36 boot ranges stayed unchanged. The parser
+rejected 90 damaged traces per run. The image checker accepted all ten
+profiles and rejected 180 incorrect kernel, init or profile combinations.
+
 ### Remaining work
 
-Test attachment and removal of the Wi-Fi client driver without loading
-firmware. Then add firmware startup and finally a live station.
+Test firmware startup and shutdown with the station disconnected.
+Verify interrupt delivery and DMA teardown before testing a live station.
 Keep the [active-host suspend guard](wlan-host.md#suspend-guard) until
 the client has a verified way to stop traffic and release its resources.
 
