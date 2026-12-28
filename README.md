@@ -6,7 +6,7 @@ Google Pixel 8 ("Shiba", Zuma/Tensor G3). The kernel source is in
 
 ## Where it stands
 
-The development Pixel boots [Linux 7.3.11 from confirmed slot B](docs/handheld.md#updating-the-installed-wi-fi-kernel-to-7311)
+The development Pixel boots [Linux 7.3.11 from slot B](docs/handheld.md#installing-the-7311-side-buttons-with-wi-fi)
 with automatic KeyMint unlock and Wi-Fi startup. The kernel and embedded
 initrd live in `boot_b`. The encrypted root and installed NixOS generation
 live on `nixos-root`. The installed kernel keeps system suspend disabled.
@@ -124,16 +124,18 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   key release while the bootloader remains unlocked.
 - The read-only RAM profiles remain available for recovery and experiments.
 
-**The development Pixel boots Mobile NixOS from [confirmed slot B](docs/handheld.md#wi-fi-storage-trial).**
+**The development Pixel boots Mobile NixOS from [internal storage](docs/handheld.md#wi-fi-storage-trial).**
 A plain `systemctl reboot` on the phone returned to NixOS, unlocked the
 encrypted root with KeyMint and rejoined Wi-Fi automatically. No workstation
 loader or passphrase was needed. The bootloader is unlocked. Keep a
 passphrase recovery image available.
 
 The development Pixel now starts at the [Phosh lock screen](docs/phosh.md#opt-in-installed-session)
-with 200% scaling and Instantnoodle's wvkbd. Tap the display to wake it.
-The installed Wi-Fi kernel has no side-button input yet. Screen
-blanking leaves Linux running. The console profile and its
+with 200% scaling and Instantnoodle's wvkbd. A short Power press
+locks and blanks the display. Press Power again or tap the display
+to wake it. The [Wi-Fi kernel with side buttons](docs/phosh.md#power-and-volume-buttons-with-wi-fi)
+also reports both volume keys. Screen blanking leaves Linux running.
+The console profile and its
 [temporary preview](docs/phosh.md#temporary-preview) remain available.
 The Phosh profile is opt-in for new installations.
 

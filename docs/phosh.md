@@ -320,11 +320,13 @@ the [slot B upgrade](handheld.md#updating-the-installed-wi-fi-kernel-to-7311).
 
 ## Display wake on the installed Wi-Fi kernel
 
-**Tap the screen once to wake it**, then swipe up. The 7.3.11 Wi-Fi
-kernel exposes the Goodix touchscreen as its only input device. The
-[separate side-button test](handheld.md#side-buttons-on-an-awake-pixel)
-does not change that build. The three-minute idle timeout blanks
-the screen and requires authentication. Linux keeps running.
+**Tap the screen once to wake it**, then swipe up. On
+`stableWlanKeysKernel`, a brief Power press locks and blanks the screen.
+Press Power again to show the lock screen. If the full keyboard was
+open in an app, use the keyboard button on the lock screen to reopen it.
+The earlier `stableWlanClientKernel` has touchscreen input only.
+Both builds keep Linux awake during display blanking. The three-minute
+idle timeout blanks the screen and requires authentication.
 
 During the first trial the display looked dark even though the DRM
 output reported `On`. A display cycle and a brightness increase

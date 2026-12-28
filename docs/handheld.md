@@ -765,8 +765,43 @@ unlock, automatic association, a 1 MiB USB echo, kernel notes, the
 display and touch checks, and [bidirectional LAN traffic](wlan-driver.md#linux-7311-storage-performance).
 Two readbacks per boot matched all 36 expected ranges and an idle
 update state. Both slots stayed successful. B remained active with
-two attempts recorded. The workstation pairing now points to this
-build. System suspend stays disabled on the installed kernel.
+two attempts recorded. We moved the workstation pairing to this build
+after the checks. System suspend stays disabled on the installed kernel.
+
+### Installing the 7.3.11 side buttons with Wi-Fi
+
+We kept the installed Phosh generation and stage 1 and used
+[`stableWlanKeysKernel` with automatic Wi-Fi](phosh.md#pair-the-button-kernel-with-automatic-wi-fi).
+The new boot image was 29,532,160 bytes, 8 KiB longer than the previous
+7.3.11 image. We verified a private 64 MiB recovery copy against two
+full reads. Restoring only the old prefix would leave the extra 8 KiB
+in the partition. A rollback also requires the
+[old Wi-Fi binding](wlan-profile.md#move-the-same-network-to-a-new-client-kernel).
+
+The first USB boot used the workstation credential. After a reconnect
+and two traffic checks we provisioned the same network on the encrypted
+root. The second USB boot started the station automatically. Both boots
+ran the same image with Power and both volume keys registered.
+The original 36 ranges still matched before installation.
+
+We flashed only `boot_b` with B already active. Fastboot reset B to
+three attempts and cleared the success bit. A stayed successful.
+The first storage boot used one attempt. KeyMint opened the disk,
+Wi-Fi joined and Phosh started with its screen lock active.
+Two readbacks matched all 36 expected ranges including the new B
+prefix and original suffix.
+
+Each row shows one two-way LAN test in Mbit/s from the Pixel's
+perspective. No interface errors or drops occurred during the transfers.
+
+| Boot | Station state | Sent | Received |
+| --- | --- | ---: | ---: |
+| First USB | Manual join | 418 | 445 |
+| First USB | Reconnect | 379 | 413 |
+| Second USB | Automatic join | 425 | 419 |
+| Second USB | Station restart | 420 | 415 |
+| First storage | Automatic join | 790 | 879 |
+| First storage | Station restart | 684 | 922 |
 
 ### Manual B confirmation experiment
 
