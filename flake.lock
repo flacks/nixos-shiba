@@ -1,5 +1,24 @@
 {
   "nodes": {
+    "instantnoodle-ui": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798481701,
+        "narHash": "sha256-Imn37E0VTkdVyZQa8Us9jeXLuJ5fBxwjabritUQHl44=",
+        "ref": "refs/heads/master",
+        "rev": "d9a9c04a883ebe47b1ca26b42561c72f968c018e",
+        "shallow": true,
+        "type": "git",
+        "url": "https://git.4ray.co/jean/nixos-instantnoodle.git"
+      },
+      "original": {
+        "ref": "refs/heads/master",
+        "rev": "d9a9c04a883ebe47b1ca26b42561c72f968c018e",
+        "shallow": true,
+        "type": "git",
+        "url": "https://git.4ray.co/jean/nixos-instantnoodle.git"
+      }
+    },
     "linux-shiba": {
       "flake": false,
       "locked": {
@@ -244,6 +263,7 @@
     },
     "root": {
       "inputs": {
+        "instantnoodle-ui": "instantnoodle-ui",
         "linux-shiba": "linux-shiba",
         "linux-shiba-display": "linux-shiba-display",
         "linux-shiba-gpt": "linux-shiba-gpt",
@@ -256,7 +276,30 @@
         "linux-shiba-selector-control": "linux-shiba-selector-control",
         "linux-shiba-stable": "linux-shiba-stable",
         "mobile-nixos": "mobile-nixos",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "wvkbd": "wvkbd"
+      }
+    },
+    "wvkbd": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797873483,
+        "narHash": "sha256-a0Qb2ZxXuoOZKapT0nx6UBXIQO/aojivyREVPYGMK1I=",
+        "ref": "refs/heads/master",
+        "rev": "51e77396e70098fe45d7d3ad1183e90807ddd786",
+        "revCount": 274,
+        "type": "git",
+        "url": "https://git.4ray.co/jean/wvkbd.git"
+      },
+      "original": {
+        "ref": "refs/heads/master",
+        "rev": "51e77396e70098fe45d7d3ad1183e90807ddd786",
+        "type": "git",
+        "url": "https://git.4ray.co/jean/wvkbd.git"
       }
     }
   },

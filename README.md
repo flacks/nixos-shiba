@@ -130,6 +130,11 @@ encrypted root with KeyMint and rejoined Wi-Fi automatically. No workstation
 loader or passphrase was needed. The bootloader is unlocked. Keep a
 passphrase recovery image available.
 
+The [Phosh preview](docs/phosh.md) runs from USB SSH on the existing
+7.3.11 console system. It keeps the boot images and Wi-Fi service in
+place and uses a temporary home. The separate Phosh login profile is
+opt-in and still needs an on-device lock and recovery test.
+
 GrapheneOS A remains successful with its System Updater paused. The paired
 USB loader requires A selected. Read the [slot history](docs/handheld.md#slot-ownership)
 before changing boot images or resuming Android updates. An Android update

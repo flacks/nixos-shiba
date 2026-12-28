@@ -521,6 +521,7 @@ in {
     randstructSeed = "";
   };
   bcm4398-link-check = pkgs.callPackage ./pkgs/bcm4398 { kernel = handheldKernelFrom false; };
+  shiba-phosh-preview = import ./pkgs/shiba-phosh-preview { inherit inputs pkgs; };
   shiba-station = import ./pkgs/shiba-station { inherit pkgs; };
   shiba-wireless-regdb = pkgs.wireless-regdb;
   kernel-handheld-mobile = pkgs.callPackage ./pkgs/kernel-mobile {

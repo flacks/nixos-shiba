@@ -2,6 +2,15 @@
   description = "Pixel 8 (Shiba/Zuma) Mobile NixOS driver bring-up";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a5fc1be5b6c2d0c934143b57363aef9a15cce508";
+    # Share the tested Phosh keyboard recipe without evaluating another phone's system.
+    instantnoodle-ui = {
+      url = "git+https://git.4ray.co/jean/nixos-instantnoodle.git?ref=refs/heads/master&rev=d9a9c04a883ebe47b1ca26b42561c72f968c018e&shallow=1";
+      flake = false;
+    };
+    wvkbd = {
+      url = "git+https://git.4ray.co/jean/wvkbd.git?ref=refs/heads/master&rev=51e77396e70098fe45d7d3ad1183e90807ddd786";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     linux-shiba = {
       url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&shallow=1";
       flake = false;

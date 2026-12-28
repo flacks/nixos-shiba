@@ -22,6 +22,7 @@ in (import (source + "/lib/release-tools.nix") { inherit pkgs; }).evalWith {
     {
       _module.args = {
         shibaAuthorizedKeys = authorizedKeys;
+        shibaPhoshKeyboard = import ./phosh-keyboard.nix { inherit inputs pkgs; };
         shibaDtb = if physical then displayDtb else dtb;
         shibaKernel = if stableHandheld then packages.kernel-handheld-stable-mobile
           else if touch then packages.kernel-handheld-mobile
