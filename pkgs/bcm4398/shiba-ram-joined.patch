@@ -1,0 +1,115 @@
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -8110,11 +8110,44 @@
+ 	u64 joined_us, call_us, ret_us, fw_us, timeout_us, done_us;
+ 	u32 event, status, reason;
+ 	int rc;
+-	bool bad;
++	bool bad, closing;
+ };
+
+ static DEFINE_SPINLOCK(shiba_depart_lock);
+ static struct shiba_departure shiba_depart;
++
++/* The report clears the entire record after the sole radio is removed.
++ * Never dereference its saved pointer. The reader holds a live reference.
++ */
++int shiba_depart_joined(const struct net_device *dev)
++{
++	const struct shiba_departure *d = &shiba_depart;
++	unsigned long flags;
++	int ready = -EIO;
++
++	spin_lock_irqsave(&shiba_depart_lock, flags);
++	if (dev && !d->bad && !d->closing && !d->call_us && !d->ret_us &&
++	    !d->fw_us && !d->timeout_us && !d->done_us) {
++		if (!d->dev && !d->joined_us)
++			ready = 0;
++		else if (d->dev == dev && d->joined_us)
++			ready = 1;
++	}
++	spin_unlock_irqrestore(&shiba_depart_lock, flags);
++	return ready;
++}
++
++/* Close the gate before marking DISCONNECTING, even when the device
++ * subsequently rejects the ioctl. Keep the original call timestamp.
++ */
++static void shiba_depart_closing(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shiba_depart_lock, flags);
++	shiba_depart.closing = true;
++	spin_unlock_irqrestore(&shiba_depart_lock, flags);
++}
+
+ static void shiba_depart_note(enum shiba_depart_step step, const struct net_device *dev,
+ 			     u32 event, u32 status, u32 reason, int rc)
+@@ -8322,6 +8355,7 @@
+ 				/* Set DISCONNECTING state. We are clearing this state
+ 				 in all exit paths
+ 				 */
++				shiba_depart_closing();
+ 				wl_set_drv_status(cfg, DISCONNECTING, dev);
+ #ifdef WL_CFGVENDOR_CUST_ADVLOG
+ 				/* get rssi before sending DISASSOC to avoid getting zero */
+--- a/wl_cfg80211.h
++++ b/wl_cfg80211.h
+@@ -3487,6 +3487,7 @@
+ struct device *wl_cfg80211_get_parent_dev(void);
+ struct bcm_cfg80211 *wl_cfg80211_get_bcmcfg(void);
+ void shiba_depart_report(void);
++int shiba_depart_joined(const struct net_device *dev);
+ void wl_cfg80211_set_bcmcfg(struct bcm_cfg80211 *cfg);
+
+ /* clear IEs */
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -15728,6 +15728,37 @@
+ static struct kobj_attribute shiba_activate_attr =
+ 	__ATTR(shiba_wifi_activate, 0200, NULL, shiba_activate);
+
++static ssize_t shiba_joined_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct net_device *net;
++	int ready;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (atomic_read_acquire(&shiba_claimed) != SHIBA_RADIO_LIVE)
++		return -EIO;
++	net = dev_get_by_name(&init_net, "wlan0");
++	if (!net)
++		return -EIO;
++	/* A held reference prevents removal from completing and a new
++	 * radio taking this name while we check the recorder.
++	 */
++	ready = shiba_depart_joined(net);
++	if (atomic_read_acquire(&shiba_claimed) != SHIBA_RADIO_LIVE)
++		ready = -EIO;
++	dev_put(net);
++	return ready < 0 ? ready : sysfs_emit(buf, "%d\n", ready);
++}
++
++static struct kobj_attribute shiba_joined_attr =
++	__ATTR(shiba_wifi_joined, 0400, shiba_joined_show, NULL);
++
++static const struct attribute * const shiba_wifi_attrs[] = {
++	&shiba_joined_attr.attr,
++	&shiba_activate_attr.attr,
++	NULL,
++};
++
+ static int __init dhd_module_init(void)
+ {
+ 	struct device_node *config;
+@@ -15742,7 +15773,7 @@
+ 	of_node_put(config);
+ 	if (!supported)
+ 		return 0;
+-	return sysfs_create_file(kernel_kobj, &shiba_activate_attr.attr);
++	return sysfs_create_files(kernel_kobj, shiba_wifi_attrs);
+ }
+
+ #ifdef DHD_SUPPORT_HDM

@@ -34,7 +34,9 @@ def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
     first, last = [i for i, line in enumerate(lines) if line.startswith(b"Linux version ")]
     spare = b"-shiba-ram-sleep15 " in lines[first]
     compare = b"-shiba-ram-sleep14 " in lines[first] or spare
-    interleave = b"-shiba-ram-sleep16 " in lines[first]
+    joined = b"-shiba-ram-sleep18 " in lines[first]
+    depart = b"-shiba-ram-sleep17 " in lines[first] or joined
+    interleave = b"-shiba-ram-sleep16 " in lines[first] or depart
     repeat = b"-shiba-ram-sleep13 " in lines[first] or interleave or compare
     cycles = 8 if repeat else 2
     if result.get("wlan_client_releases") != cycles or result.get("wlan_client_attaches") != cycles:
@@ -53,9 +55,9 @@ def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
             raise ValueError(f"Unexpected {key} count")
     indices = [i for i in range(first, last) if lines[i].startswith(
         (b"shiba wlan: ", b"shiba-ram-init: attach cycle=", b"shiba-ram-init: radio cycle=",
-         b"shiba-ram-init: station cycle="))
+         b"shiba-ram-init: station cycle=", b"shiba-ram-init: joined cycle="))
         or b"13120000.pcie: radio cycle=" in lines[i]]
-    width = 8 if station else 7
+    width = 7 + int(station) + int(depart) + int(joined)
     if len(indices) != cycles * width:
         raise ValueError("Wrong number of DHD events")
 
@@ -67,6 +69,48 @@ def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
         raise AssertionError("Accepted an invalid DHD sequence")
 
     count = 0
+    if joined:
+        waits = [i for i in indices if lines[i].startswith(b"shiba-ram-init: joined ")]
+        if len(waits) != cycles or result["wlan_join_wait_ms"] != [
+                int(lines[i].split(b"wait_ms=")[1]) for i in waits]:
+            raise ValueError("Wrong join wait measurements")
+        for i in waits:
+            reject(lines[:i] + [lines[i].split(b"wait_ms=")[0] + b"wait_ms=1001\n"] + lines[i+1:])
+            count += 1
+        traces = [i for i in indices if lines[i].startswith(b"shiba wlan: depart ")]
+        for i, row in zip(traces, result["departures"], strict=True):
+            for changes in (dict(joined_us=0), dict(joined_us=row["call_us"] + 1),
+                            dict(timeout_us=row["ret_us"]), dict(event=0, status=4, reason=0)):
+                fields = " ".join(f"{key}={value}" for key, value in (row | changes).items())
+                reject(lines[:i] + [f"shiba wlan: depart {fields}\n".encode()] + lines[i+1:])
+                count += 1
+    elif "wlan_join_wait_ms" in result:
+        raise ValueError("Unexpected join waits")
+    if depart:
+        rows = result["departures"]
+        if ([row["cycle"] for row in rows] != list(range(1, cycles + 1)) or
+                result["departure_timeouts"] != sum(bool(row["timeout_us"]) for row in rows) or
+                result["departure_set_ssid_failures"] != sum(row["event"] == 0 and row["status"] != 0
+                                                             for row in rows) or
+                result["departure_firmware_events"] != sum(bool(row["fw_us"]) for row in rows)):
+            raise ValueError("Wrong departure measurements")
+        changed = lines.copy()
+        before, after = (b"-sleep18 ", b"-sleep17 ") if joined else (b"-sleep17 ", b"-sleep16 ")
+        changed[first] = changed[first].replace(before, after)
+        reject(changed)
+        count += 1
+        for i in indices:
+            if lines[i].startswith(b"shiba wlan: depart "):
+                for bad in (lines[i].replace(b"bad=0", b"bad=1"),
+                            lines[i].replace(b"rc=0", b"rc=-1"),
+                            lines[i].replace(b"joined_us=", b"joined_us=-"),
+                            lines[i].replace(b"status=", b"status=-"),
+                            lines[i].rstrip() + b" unexpected\n",
+                            lines[i] + b"shiba wlan: station timeout\n"):
+                    reject(lines[:i] + [bad] + lines[i+1:])
+                    count += 1
+    elif "departures" in result:
+        raise ValueError("Unexpected departure measurements")
     if compare:
         if (len(result["unix_samples"]) != 20 or len(result["tcp_samples"]) != 8 or
                 len(result["task_freezer_ms"]) != 7 or result["wlan_pm_checks"]):

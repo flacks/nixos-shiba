@@ -98,7 +98,14 @@ def check_echo(repeat, excess):
     with patch.dict(serve.__globals__, check_ap=lambda dev: None), patch("socket.socket") as factory:
         sock = factory.return_value.__enter__.return_value
         sock.recvfrom.side_effect = lambda size: queue.pop(0)
-        result = serve("lab", lambda: None, lambda: not queue, repeat=repeat)
+        times = []
+        def record(cycle, timestamp):
+            times.append((cycle, timestamp))
+
+        with patch("time.monotonic_ns", side_effect=range(1, 9)):
+            result = serve("lab", lambda: None, lambda: not queue, repeat=repeat,
+                           on_batch=record if repeat else None)
+        assert times == ([(i, i) for i in range(1, 9)] if repeat else [])
         sock.bind.assert_called_once_with(("192.0.2.1", 45454))
         assert result == count
         assert [call.args for call in sock.sendto.call_args_list] == messages + [messages[-1]]
@@ -107,4 +114,10 @@ def check_echo(repeat, excess):
 for repeat in (False, True):
     check_echo(repeat, False)
     reject(check_echo, repeat, True)
+for options in ({}, {"repeat": True, "compare": True}, {"compare": True}):
+    try:
+        serve("lab", None, None, on_batch=lambda *a: None, **options)
+    except ValueError:
+        continue
+    raise AssertionError("Timing accepted outside repeated UDP test")
 print("Verified isolated test pair, HT20/HE20 configs, private files, archive and both echo limits.")

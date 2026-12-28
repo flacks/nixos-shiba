@@ -268,6 +268,39 @@ out:
 #include "compare.h"
 #endif
 
+#ifdef SHIBA_WLAN_JOINED
+#ifndef SHIBA_WLAN_INTERLEAVE
+#error "Join completion requires the interleaved RAM station"
+#endif
+
+/* The supplicant and UDP path can be ready while firmware is completing
+ * SET_SSID. Let its callback run before asking the driver to disconnect.
+ * Stay within the original station deadline and never reload the watchdog.
+ */
+static long station_join_wait(long end)
+{
+	long start = now_ms();
+	char state[3];
+
+	if (start < 0)
+		return -1;
+	if (end > start + 1000)
+		end = start + 1000;
+	while (station_left(end, 1)) {
+		if (!station_attr("/sys/kernel/shiba_wifi_joined", state, sizeof(state)) ||
+		    state[1] || (state[0] != '0' && state[0] != '1'))
+			return -1;
+		if (state[0] == '1') {
+			long now = now_ms();
+
+			return now >= start && now <= end ? now - start : -1;
+		}
+		usleep(10000);
+	}
+	return -1;
+}
+#endif
+
 static bool wlan_station(unsigned int cycle)
 {
 	char *link[] = { "/bin/ip", "link", "set", "dev", "wlan0", "up", NULL };
@@ -278,6 +311,9 @@ static bool wlan_station(unsigned int cycle)
 	long start = now_ms(), end = start + 23000;
 	pid_t child = -1;
 	bool assigned = false, ok = false;
+#ifdef SHIBA_WLAN_JOINED
+	long waited = -1;
+#endif
 
 	if (start < 0 || !station_run(link, end))
 		goto cleanup;
@@ -303,6 +339,12 @@ static bool wlan_station(unsigned int cycle)
 	stage = "echo";
 	if (!station_echo(end))
 		goto cleanup;
+#ifdef SHIBA_WLAN_JOINED
+	stage = "firmware-join";
+	waited = station_join_wait(end);
+	if (waited < 0)
+		goto cleanup;
+#endif
 #ifdef SHIBA_WLAN_COMPARE
 	/* Keep the original 23 s join/echo budget. Allow at most 17 s more
 	 * for both local workloads and the two directions of TCP traffic.
@@ -344,6 +386,10 @@ cleanup:
 	link[5] = "down";
 	if (!station_run(link, end))
 		ok = false;
+#ifdef SHIBA_WLAN_JOINED
+	if (ok)
+		dprintf(logfd, "<5>shiba-ram-init: joined cycle=%u wait_ms=%ld\n", cycle, waited);
+#endif
 	if (!ok)
 		dprintf(logfd, "<5>shiba-ram-init: station failed cycle=%u stage=%s\n", cycle, stage);
 	return ok;

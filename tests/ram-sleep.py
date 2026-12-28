@@ -51,12 +51,12 @@ def check_controllers(events, providers, phase):
         expected.remove(line)
 
 
-def counters(events, prefix, fields, suffix=""):
+def counters(line, prefix, fields, suffix=""):
     pattern = prefix + "".join(rf" {field}=(0|[1-9][0-9]{{0,19}})" for field in fields) + suffix
-    match = re.fullmatch(pattern, next(events, ""))
-    require(match, "Missing or invalid allocation counters")
+    match = re.fullmatch(pattern, line)
+    require(match, "Missing or invalid numeric record")
     sample = dict(zip(fields, map(int, match.groups())))
-    require(max(sample.values()) < 2**64, "Allocation counter overflow")
+    require(max(sample.values()) < 2**64, "Numeric record overflow")
     return sample
 
 
@@ -64,7 +64,7 @@ def compare_unix(events, cycle, samples):
     fields = ("direct", "empty", "fallback", "all_direct", "all_empty", "all_fallback")
     for depth in (1, 32):
         prefix = f"shiba-ram-init: unix cycle={cycle} depth={depth} sendmsg=8192"
-        sample = counters(events, prefix, fields)
+        sample = counters(next(events, ""), prefix, fields)
         # All task sends must be classified. Background traffic can only
         # increase each cumulative counter since the previous snapshot.
         previous = samples[-1] if samples else {}
@@ -76,7 +76,7 @@ def compare_unix(events, cycle, samples):
 
 def compare_spare(events, cycle, samples):
     fields = ("saved", "checked", "flush", "objects")
-    sample = counters(events, f"shiba-ram-init: spare cycle={cycle}", fields, " bad=0")
+    sample = counters(next(events, ""), f"shiba-ram-init: spare cycle={cycle}", fields, " bad=0")
     require(sample["saved"] >= sample["checked"] >= sample["flush"] and
             sample["objects"] >= sample["flush"], "Inconsistent spare counters")
     if samples:
@@ -96,6 +96,43 @@ def compare_tcp(events, cycle):
     return dict(cycle=cycle, out_bytes=out_bytes, out_kbps=out_kbps, in_bytes=in_bytes, in_kbps=in_kbps)
 
 
+DEPART = "shiba wlan: depart cycle="
+
+
+def join_wait(line, cycle):
+    wait = counters(line, f"shiba-ram-init: joined cycle={cycle}", ("wait_ms",))["wait_ms"]
+    require(wait <= 1000, "Join wait exceeded one second")
+    return wait
+
+
+def departure(line, cycle, previous_print, *, require_joined=False):
+    fields = ("joined_us", "call_us", "ret_us", "fw_us", "timeout_us", "done_us", "print_us",
+              "event", "status", "reason", "rc", "bad")
+    row = counters(line, f"{DEPART}{cycle}", fields)
+    joined, call, ret, fw, timeout, done, printed = (row[key] for key in fields[:7])
+    require(row["rc"] == row["bad"] == 0 and previous_print < call <= ret <= done <= printed,
+            "Invalid disassociation request or timing")
+    # A successful SET_SSID notification can arrive late or be absent.
+    # The station's association and echo checks are independent of it.
+    require(not joined or previous_print < joined <= printed, "Invalid successful join timing")
+    # An asynchronous link-down can precede the ioctl return or race the
+    # timeout. Keep both observations distinct from the AP's own records.
+    require(fw or timeout, "Missing disconnect event and timeout")
+    if fw:
+        failed_set_ssid = row["event"] == 0 and row["status"] != 0
+        require(call <= fw <= done and (row["event"] in (5, 6, 12, 16) or failed_set_ssid)
+                and max(row["status"], row["reason"]) < 2**32,
+                "Invalid firmware disconnect event")
+    else:
+        require(row["event"] == row["status"] == row["reason"] == 0,
+                "Unexpected firmware event without a timestamp")
+    require(not timeout or ret <= timeout <= done, "Invalid disconnect timeout")
+    if require_joined:
+        require(previous_print < joined <= call, "Missing successful join before disassociation")
+        require(not timeout and row["event"] != 0, "Timed out or failed SET_SSID on disconnect")
+    return dict(cycle=cycle, **row)
+
+
 INSTALLED_RELEASES = ("7.3.0-rc7", "7.3.11")
 
 
@@ -113,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-6]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-8]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -127,7 +164,9 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     window, ram_release, profile = boot_window(lines, installed_release)
     spare = profile == 15
     compare = profile in (14, 15)
-    interleave = profile == 16
+    joined = profile == 18
+    depart = profile == 17 or joined
+    interleave = profile == 16 or depart
     core = profile >= 2
     pins = profile >= 3
     ufs = profile >= 4
@@ -178,7 +217,10 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     if wlan:
         fault = re.compile(r"(?i)(?:13120000\.pcie|PCI|MSI|BCM4398|WLAN|station (?:link )?stop).*"
                            r"(?:failed|timeout|timed out|error|refused|pinned until reboot)")
-        require(not any(fault.search(line) for line in window), "Unexpected PCIe event")
+        # The departure record has a mandatory numeric timeout_us field.
+        # Validate the entire record at its exact position below.
+        require(not any(fault.search(line) for line in window
+                        if not (depart and line.startswith(DEPART))), "Unexpected PCIe event")
         if resources or attach or radio:
             dma_fault = re.compile(r"(?i)(?:DMA|MSI).*"
                                    r"(?:failed|timeout|timed out|error|refused|\bfault\b)")
@@ -225,6 +267,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     host = "shiba-wlan-host 13120000.pcie: "
     endpoint = r"shiba-wlan-dma 0000:01:00\.0: "
     pme_acks = 0
+    departures, join_waits = [], []
     unix, tcp, thaws, spare_samples = [], [], [], []
 
     def local_workload(n):
@@ -243,6 +286,8 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             if compare:
                 local_workload(n)
                 tcp.append(compare_tcp(events, n))
+            if joined:
+                join_waits.append(join_wait(next(events, ""), n))
             if station:
                 expect(f"shiba-ram-init: station cycle={n} associated=1 echoes=8 disconnected=1 down=1")
             # Only the repeat driver can acknowledge a pending endpoint
@@ -250,6 +295,10 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             release = next(events, None)
             if repeat and release == f"shiba-wlan-pcie: station endpoint PME acknowledged cycle={n}":
                 pme_acks += 1
+                release = next(events, None)
+            if depart:
+                previous = departures[-1]["print_us"] if departures else 0
+                departures.append(departure(release or "", n, previous, require_joined=joined))
                 release = next(events, None)
             require(release == "shiba wlan: radio released", "Missing radio release")
             expect(f"shiba-ram-init: radio cycle={n} down=1 released=1")
@@ -374,7 +423,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             require(abs(interval - elapsed[-1]) < 100, "Samples do not bracket suspend")
             drops.append(countdown(samples))
         check_devices(step, step - 1)
-        # Profile 16 requires a complete radio restart between timer wakes.
+        # Interleaved profiles require a complete radio restart between timer wakes.
         if interleave and step in (4, 5):
             restart_cycle(step - 2)
     for cycle in range(4 if interleave else 2, cycles + 1):
@@ -408,6 +457,14 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         watchdog.update(wlan_firmware_cycles=cycles, wlan_irq_cycles=cycles, wlan_dma_drains=cycles)
     if station:
         watchdog.update(wlan_associations=cycles, wlan_disconnects=cycles, wlan_udp_echoes=8 * cycles)
+    if joined:
+        watchdog.update(wlan_join_wait_ms=join_waits)
+    if depart:
+        watchdog.update(departures=departures,
+                        departure_timeouts=sum(row["timeout_us"] > 0 for row in departures),
+                        departure_firmware_events=sum(row["fw_us"] > 0 for row in departures),
+                        departure_set_ssid_failures=sum(row["fw_us"] > 0 and row["event"] == 0
+                                                        for row in departures))
     if repeat:
         watchdog.update(wlan_reloads=cycles if interleave else cycles - 1)
         if pme_acks:
@@ -471,7 +528,7 @@ def check_ap(log):
 
 if __name__ == "__main__":
     parser = capture_parser(__doc__)
-    parser.add_argument("--peer", type=Path, help="Check the echo service output for profiles 13–16")
+    parser.add_argument("--peer", type=Path, help="Check the echo service output for profiles 13–18")
     parser.add_argument("--ap-log", type=Path, help="Check eight joins and departures before AP shutdown")
     args = parser.parse_args()
     if args.ap_log and not args.peer:

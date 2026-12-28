@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import sys
 import time
 
 
@@ -21,7 +22,7 @@ def check_ap(dev):
         raise ValueError("Use a dedicated AP namespace without forwarding")
 
 
-def echo(sock, seen, expected):
+def echo(sock, seen, expected, on_batch=None):
     try:
         msg, peer = sock.recvfrom(1025)
     except socket.timeout:
@@ -30,8 +31,13 @@ def echo(sock, seen, expected):
         return
     if msg not in seen and len(seen) >= expected:
         raise ValueError("Unexpected extra station message")
+    mark = on_batch and msg not in seen and (len(seen) + 1) % 8 == 0
+    if mark:
+        sent = time.monotonic_ns()
     sock.sendto(msg, peer)
     seen.add(msg)
+    if mark:
+        on_batch(len(seen) // 8, sent)
 
 
 # Keep in sync with pkgs/kernel-ram-sleep/compare.h. Only send test patterns
@@ -128,7 +134,9 @@ def comparison(udp, dev, ready, stop, seen):
             print(f"TCP cycle={cycle} out_bytes={outgoing} in_bytes={incoming}", flush=True)
 
 
-def serve(dev, ready, stop, *, repeat=False, compare=False):
+def serve(dev, ready, stop, *, repeat=False, compare=False, on_batch=None):
+    if on_batch and (not repeat or compare):
+        raise ValueError("Reply timing requires the repeated UDP test")
     expected = 64 if repeat or compare else 16
     check_ap(dev)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -144,7 +152,7 @@ def serve(dev, ready, stop, *, repeat=False, compare=False):
             for _ in range(512):
                 if stop() or time.monotonic() >= limit:
                     break
-                echo(sock, seen, expected)
+                echo(sock, seen, expected, on_batch)
         return len(seen)
 
 
@@ -154,8 +162,17 @@ if __name__ == "__main__":
     mode = args.add_mutually_exclusive_group()
     mode.add_argument("--repeat", action="store_true", help="Require eight station cycles")
     mode.add_argument("--compare", action="store_true", help="Require eight UDP and TCP cycles")
+    args.add_argument("--time-replies", action="store_true",
+                      help="Record the eighth unique reply of each cycle on stderr")
     options = args.parse_args()
+    if options.time_replies and not options.repeat:
+        args.error("--time-replies requires --repeat")
+
+    def record(cycle, timestamp):
+        print(cycle, timestamp, file=sys.stderr, flush=True)
+
     count = serve(options.interface, lambda: print("Ready", flush=True), lambda: False,
-                  repeat=options.repeat, compare=options.compare)
+                  repeat=options.repeat, compare=options.compare,
+                  on_batch=record if options.time_replies else None)
     print("Unique UDP requests", count)
     raise SystemExit(count != (64 if options.repeat or options.compare else 16))

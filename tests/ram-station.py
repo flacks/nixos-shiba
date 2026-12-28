@@ -279,4 +279,31 @@ with tempfile.TemporaryDirectory() as temp:
             if "add" in events and case != "addr-failed":
                 assert "del" in events
 
+    # Profile 18 alone waits for the firmware's join completion. Use a
+    # separate model to check cleanup on failure before DISCONNECT.
+    subprocess.run(["cc", "-Os", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+                    "-fno-sanitize-recover=all", "-DSHIBA_WLAN_INTERLEAVE", "-DSHIBA_WLAN_JOINED",
+                    "-x", "c", "-", "-o", "joined"], cwd=root, text=True, input=MODEL, check=True)
+    joined = root / "sys/kernel/shiba_wifi_joined"
+    joined.parent.mkdir()
+    for value in (None, "0\n", "2\n", "11\n", "1", "1\n"):
+        if value is not None:
+            joined.write_text(value)
+        good = value == "1\n"
+        case = "ok" if good else "pending"
+        (root / "case").write_text(case)
+        (root / "events").write_text("")
+        (phy / "index").write_text("1\n")
+        (phy.parent / "carrier").write_text("0\n")
+        result = subprocess.run(["./joined", case], text=True, capture_output=True, timeout=15, cwd=root)
+        events = (root / "events").read_text().splitlines()
+        assert not result.returncode and not result.stdout, (value, events, result)
+        assert events[-3:] == ["del", "exit", "down"] and not (root / "run/client").exists()
+        if good:
+            assert events.count("disconnect") == 8
+            assert result.stderr.count("shiba-ram-init: joined cycle=") == 8
+        else:
+            assert "disconnect" not in events and "add" in events
+            assert result.stderr.endswith("stage=firmware-join\n")
+
 print("RAM station passed eight associations, echo validation, regulatory checks and failure cleanup.")

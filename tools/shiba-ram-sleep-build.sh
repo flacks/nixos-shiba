@@ -24,6 +24,8 @@ case ${1-} in
     --wlan-compare-us) version=14 ;;
     --wlan-spare-us) version=15 ;;
     --wlan-interleave-us) version=16 ;;
+    --wlan-depart-us) version=17 ;;
+    --wlan-joined-us) version=18 ;;
 esac
 if (( version >= 2 )); then
     profile=core
@@ -69,15 +71,18 @@ elif (( version >= 11 )); then
         fi
         if (( version == 15 )); then
             defines+=(-DSHIBA_WLAN_SPARE=1)
-        elif (( version == 16 )); then
+        elif (( version >= 16 )); then
             defines+=(-DSHIBA_WLAN_INTERLEAVE=1)
+        fi
+        if (( version == 18 )); then
+            defines+=(-DSHIBA_WLAN_JOINED=1)
         fi
         session=${1:?Missing disposable station session}
         shift
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -122,6 +127,15 @@ if (( version >= 10 )); then
     target=linux/drivers/net/wireless/broadcom/bcm4398
     test ! -e "$target"
     cp -r "$driver" "$target"
+    if (( version == 17 || version == 18 )); then
+        # Instrument only the private build copy. Keep the Nix driver and
+        # other station profiles unchanged.
+        chmod u+w "$target"
+        patch -d "$target" --batch --fuzz=0 -p1 < "$root/pkgs/bcm4398/shiba-ram-depart.patch"
+        if (( version == 18 )); then
+            patch -d "$target" --batch --fuzz=0 -p1 < "$root/pkgs/bcm4398/shiba-ram-joined.patch"
+        fi
+    fi
     linux=$PWD/linux
     # The vendor Kbuild otherwise prefixes an absolute $(src) twice with O=.
     kernel_flags=("BCMDHD_ROOT=$linux/drivers/net/wireless/broadcom/bcm4398")
@@ -137,7 +151,7 @@ if (( version >= 10 )); then
         fi
         if (( version == 15 )); then
             echo 'CONFIG_SHIBA_RAM_WLAN_SPARE=y' >>seed
-        elif (( version == 16 )); then
+        elif (( version >= 16 )); then
             cat "$src/wlan-interleave.config" >>seed
         fi
     else

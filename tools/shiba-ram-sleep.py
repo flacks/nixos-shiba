@@ -40,17 +40,17 @@ def verify_init(data):
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False,
                     radio=False, station=False, repeat=False, compare=False, spare=False,
-                    interleave=False):
+                    interleave=False, depart=False, joined=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
-              compare, spare, interleave)
+              compare, spare, interleave, depart, joined)
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if version in (15, 16):
+    if version in (15, 16, 17, 18):
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -60,9 +60,17 @@ def ram_releases(version):
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
            wlan_attach=False, radio=None, station=None, repeat=False, compare=False, spare=False,
-           interleave=False):
+           interleave=False, depart=False, joined=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if joined and not depart:
+        raise ValueError("Join completion requires the departure recorder")
+    if (b"shiba_wifi_joined\0" in raw) != joined:
+        raise ValueError("Unexpected firmware join attribute")
+    if depart and not interleave:
+        raise ValueError("Departure tracing requires interleaved Wi-Fi sessions")
+    if (b"shiba wlan: depart cycle=" in raw) != depart:
+        raise ValueError("Unexpected driver departure trace")
     if interleave and (not repeat or compare):
         raise ValueError("Interleaved wakes require repeated station cycles with suspend")
     if (b"CONFIG_SHIBA_RAM_WLAN_INTERLEAVE=y" in config.splitlines()) != interleave:
@@ -253,7 +261,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             raise ValueError("Missing UFS read-only policy or retention check")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                              repeat, compare, spare, interleave)
+                              repeat, compare, spare, interleave, depart, joined)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -319,6 +327,9 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         raise ValueError("Init does not match the repeated WLAN profile")
     if (b"shiba-ram-init: interleave" in data) != interleave:
         raise ValueError("Init does not match the interleaved wake profile")
+    for marker in (b"/sys/kernel/shiba_wifi_joined\0", b"shiba-ram-init: joined cycle="):
+        if (marker in data) != joined:
+            raise ValueError("Init does not match the join completion profile")
     for marker in (b"/proc/shiba_skb_path\0", b"/freezer_test\0", b"/sys/power/pm_freeze_timeout\0",
                    b"shiba-ram-init: compare thaw=", b"shiba-ram-init: unix cycle=",
                    b"shiba-ram-init: tcp cycle="):
@@ -335,18 +346,21 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
 def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
          hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
          wlan_attach=False, wlan_radio_us=None, regdb=None, wlan_station_us=None, station_tools=None,
-         wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None, wlan_interleave_us=None):
+         wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None, wlan_interleave_us=None,
+         wlan_depart_us=None, wlan_joined_us=None):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
-                              wlan_interleave_us)
+                              wlan_interleave_us, wlan_depart_us, wlan_joined_us)
              if args is not None]
     if len(modes) > 1:
         raise ValueError("Expected only one station mode")
     wlan_station_us = modes[0] if modes else None
     spare = wlan_spare_us is not None
     compare = spare or wlan_compare_us is not None
-    interleave = wlan_interleave_us is not None
+    joined = wlan_joined_us is not None
+    depart = joined or wlan_depart_us is not None
+    interleave = depart or wlan_interleave_us is not None
     repeat = compare or interleave or wlan_repeat_us is not None
     if (wlan_station_us is None) != (station_tools is None):
         raise ValueError("Expected both the station session and public tools")
@@ -365,11 +379,11 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
         radio = shiba_ram_radio.inputs(wlan_radio_us, regdb)
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                  wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                 repeat, compare, spare, interleave)
+                 repeat, compare, spare, interleave, depart, joined)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                              repeat, compare, spare, interleave)
+                              repeat, compare, spare, interleave, depart, joined)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if version >= 7:
@@ -406,6 +420,8 @@ if __name__ == "__main__":
     profile.add_argument("--wlan-compare-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     profile.add_argument("--wlan-spare-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     profile.add_argument("--wlan-interleave-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
+    profile.add_argument("--wlan-depart-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
+    profile.add_argument("--wlan-joined-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     parser.add_argument("--station-tools", type=Path)
     parser.add_argument("--regdb", type=Path)
     for option in ("build", "init", "audit", "output"):

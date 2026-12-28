@@ -24,6 +24,10 @@ The [fifteenth profile](#spare-batch-checks) tracks changes to SLUB
 spare batches during the same workload on 7.3.11.
 The [sixteenth profile](#reconnecting-between-timed-wakes) reconnects
 Wi-Fi after each timer wake and shuts it down before the next sleep.
+The [seventeenth profile](#measuring-station-departures) records how
+the driver completes each disconnect on that same schedule.
+The [eighteenth profile](#waiting-for-join-completion) requires a
+successful firmware join notification before requesting disconnect.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -78,7 +82,7 @@ hardware and 45 to 60 seconds remaining. They leave control and reset
 routing alone. The freezer control skips device callbacks. For the
 other five stages, serial must record both callbacks, including a
 successful resume sample. The RAM test accepts new entries in
-the first 45 seconds of boot, extended to 70 seconds for profile 16
+the first 45 seconds of boot, extended to 70 seconds for profiles 16–18
 to fit two additional Wi-Fi sessions. These limits are specific to short
 timer tests. A longer sleep could trigger a watchdog reset.
 
@@ -233,7 +237,7 @@ checks as the sixth build. The RAM pin policy now also permits GPH3-0
 It checks the bank, pin count, pin functions and allowed levels.
 PCIe ASPM stays off and shared clocks remain available. Profiles
 7 through 10 leave endpoint bus mastering disabled. Profiles 10
-through 16 enable the wireless stack. Profiles 11 through 16 load
+through 18 enable the wireless stack. Profiles 11 through 18 load
 Wi-Fi firmware and let the endpoint use DMA.
 
 With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
@@ -437,6 +441,39 @@ checks the timer attempt and wake counts, rejects an armed timer and
 permits restart only after the suspend owner has released control.
 The third wake still exhausts the timer budget.
 
+### Measuring station departures
+
+`--wlan-depart-us` uses the same PID 1 and kernel configuration as
+profile 16. Only the disposable build copy of the BCM4398 driver gets
+the [departure recorder](../pkgs/bcm4398/shiba-ram-depart.patch).
+It records the successful join callback, the call to `WLC_DISASSOC`,
+its return, the firmware event handler, the driver's timeout fallback
+and completion of the disconnect callback. It saves the original ioctl
+result before further cleanup can change it. Event processing can race
+the ioctl return or timeout.
+
+The driver timestamps observations under a spinlock using the phone's
+boot clock. It emits one numeric record after each teardown. No
+addresses, credentials or frames appear in this record. A firmware
+link-down event says how the local link ended. It gives no confirmation
+of receipt by the AP.
+
+### Waiting for join completion
+
+`--wlan-joined-us` adds a [read-only join check](../pkgs/bcm4398/shiba-ram-joined.patch)
+to the profile 17 driver. After all eight echoes, PID 1 checks
+`/sys/kernel/shiba_wifi_joined` before issuing `DISCONNECT`. A successful
+`WLC_E_SET_SSID` for this station allows immediate progress. If pending,
+PID 1 polls every 10 ms for up to one second, within the existing
+station deadline. Missing attributes, invalid state or expiry fail the
+test and enter cleanup. The watchdog gets no extra reloads.
+
+The attribute requires the live radio, the current network device and
+an unambiguous record. It closes when disconnect starts. Teardown clears
+the record before the next enumeration. The serial checker requires
+a successful join at or before each disconnect, without timeouts or
+failed `SET_SSID` events. Neither patch is in the installed kernel.
+
 ### Kernel comparison
 
 Profile 14 tests the failure window from the
@@ -507,6 +544,18 @@ python3 -IB tests/ram-wlan-restart.py "$linux"
 python3 -IB tests/ram-wlan-repeat.py
 ```
 
+For the two departure profiles, run both driver tests against the
+unmodified RAM station derivation. Each test applies the relevant
+patches in a fresh temporary directory.
+
+```sh
+driver=$(nix build --no-link --print-out-paths .#bcm4398-ram-station)
+python3 -IB tests/ram-station-depart.py "$driver"
+python3 -IB tests/ram-station-joined.py "$driver"
+python3 -IB tests/ram-depart.py
+python3 -IB tests/ram-boot-releases.py
+```
+
 To check how the parser handles incomplete or inconsistent events, run
 `python3 -IB tests/ram-wlan-resources.py "$capture"` on a private serial
 capture from a successful resource test. For the DHD profiles
@@ -536,6 +585,8 @@ Use the kernel revision and builder option for the desired test.
 | Task freezer, 7.3.11 | `214e06db8a915f92a5d8f1c93883da6dc1ea724a` | `--wlan-compare-us "$private/firmware" "$work/session"` |
 | Spare batch checks, 7.3.11 | `5490a12460faa427fb20f8640ef6d7c9b79ad9f9` | `--wlan-spare-us "$private/firmware" "$work/session"` |
 | Wi-Fi between timed wakes, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-interleave-us "$private/firmware" "$work/session"` |
+| Station departures, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-depart-us "$private/firmware" "$work/session"` |
+| Join completion, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-joined-us "$private/firmware" "$work/session"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -641,7 +692,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–16 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–18 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -660,6 +711,43 @@ each pair. It rejects logs containing AP shutdown. When hostapd exits
 it can record a disconnect for a station that still appears authorized.
 For earlier captures without a live snapshot, omit `--ap-log` and
 report the scope of the available evidence.
+
+For profiles 17 and 18 start the observer on fresh, private, append-only
+hostapd and UART logs on the same workstation as the echo service.
+Use the commands below in separate terminals. Run the echo service
+in the isolated AP namespace in place of the previous echo command.
+
+```sh
+python3 -IB tools/shiba-ram-depart.py --watch "$work/ap.log" "$capture" >"$work/events"
+python3 -IB tools/shiba-ram-echo.py "$ap" --repeat --time-replies \
+    >"$work/peer.log" 2>"$work/replies"
+```
+
+Keep the AP up through the observer's ten-second window after the
+eighth driver report. Save the live AP snapshot before stopping it.
+Check the peer and serial records separately from the AP departure
+count so an incomplete AP log can still be investigated.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 \
+    --peer "$work/peer.log" >"$work/report"
+python3 -IB tools/shiba-ram-depart.py --compare "$work/events" "$work/replies" "$work/report"
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 \
+    --peer "$work/peer.log" --ap-log "$work/ap-live.log"
+```
+
+Each cycle's reference time is just before sending its eighth distinct
+echo reply. Retransmissions do not move it. The observer records when
+hostapd and UART lines become visible on the host. Subtracting the
+elapsed time between a driver event and its print from UART receipt
+gives an upper estimate for the event time (`*_by_ms`). The interval
+`join_to_call_ms` uses only the phone clock. A negative value means
+the join callback came after disconnect started. A null value means
+the success handler did not run during that session. Serial and log
+buffering can widen this bound. Never subtract absolute readings from
+the two machines. A missing last departure is reported as `null`.
+The independent AP check still fails in that case. Run
+`python3 -IB tests/ram-depart.py` to check the correlation logic.
 
 Omit `--installed-release` for historical captures returning to rc7. The default
 still rejects a 7.3.11 return. An unexpected third kernel fails either
@@ -735,10 +823,10 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16 it also checks the duration
+restart. For profiles 2–13 and 16–18 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
-stage. Profile 16 also requires eight distinct watchdog refreshes
+stage. Profiles 16–18 also require eight distinct watchdog refreshes
 before the eight Wi-Fi sessions. For profiles 14 and 15 it checks
 one fresh watchdog sample before each
 task freeze and rejects any device suspend. The output contains only
@@ -1130,6 +1218,48 @@ Wi-Fi, DNS and HTTPS. The 36 measured boot ranges and slot records
 matched on every return. On the normal LAN the Pixel sent at 654,
 587 and 674 Mbit/s and received at 920, 930 and 911 Mbit/s in order.
 
+### Station departure results
+
+The first recorder flagged an unexpected event in session 7. The AP
+recorded its departure 3.58 seconds after the last reply. That build
+lacked the event status and failed validation. Profile 17 records the
+status and distinguishes a failed `WLC_E_SET_SSID` from a link-down
+event and a driver timeout. The first capture still fails validation.
+
+On the next boot all eight sessions passed association, traffic and
+local cleanup. In session 2 the success handler never ran. The driver
+handled `WLC_E_SET_SSID` status 4 (`WLC_E_STATUS_ABORT`) 6.5 ms after
+requesting disconnect. It returned from the disconnect callback within
+88 ms of the last echo reply. The AP reported the departure 6.05 seconds
+after that reply, just 61 ms before the next join. In the seven other
+sessions the driver had already seen join success. All seven received
+`WLC_E_LINK` with reason 2 and the AP recorded their departures within
+40 ms of the last reply. No driver timeout fired.
+
+Two boots of the same [profile 18](#waiting-for-join-completion) image
+each completed three timer wakes, eight associations and 64 UDP round
+trips. All 16 disconnects followed a successful join callback. Every
+one produced `WLC_E_LINK` with status 0 and reason 2. There were no
+driver timeouts. The AP recorded all departures while it was still
+running, and its station table was empty after each run.
+
+| RAM boot | Timer to wake (ms) | Join check duration by session (ms) | AP departure after last reply (ms) |
+| --- | --- | --- | --- |
+| 1 | 2007, 2019, 2023 | 0, 0, 0, 0, 37, 0, 0, 0 | 13.9–46.9 |
+| 2 | 2027, 2011, 2011 | 0, 0, 37, 0, 23, 0, 47, 1 | 6.0–53.3 |
+
+The driver can pass traffic before it handles the successful join
+notification. Waiting for that notification avoided the abort in
+these runs. The AP times measure when the observer saw the log line.
+Its longest polling gap was 7.8 ms rounded up. The earlier 88-second
+case had no firmware trace, so its cause remains open.
+
+The serial checker rejected 1,094 damaged traces per boot. Both runs
+returned to confirmed B with automatic unlock and Wi-Fi. Slot records
+and all 36 boot ranges matched. On the normal LAN the Pixel sent at
+615 and 600 Mbit/s and received at 881 and 914 Mbit/s respectively.
+The installed kernel still disables suspend.
+
 ### Task freezer comparison results
 
 Both kernels passed [profile 14](#kernel-comparison) on the same
@@ -1223,10 +1353,12 @@ Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
 
-For the next disconnect check, compare the firmware's local link-down
-event and any driver timeout with the AP station table on the same
-timeline. Collect only timings and counts. Keep the installed driver
-timing unchanged until the late AP departure is understood.
+Next, test whether the installed Wi-Fi service can request a disconnect
+before the firmware reports join success. Run that check on a temporary
+boot with suspend disabled. The RAM station uses a short burst of UDP
+traffic and removes the driver after each disconnect. The installed
+service can reconnect without removing the driver, so it needs a way
+to distinguish successive joins on the same interface.
 
 The [queue drain](wlan-driver.md#queue-drain-results),
 [SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and

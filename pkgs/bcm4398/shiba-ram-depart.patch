@@ -1,0 +1,191 @@
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -38,6 +38,8 @@
+ #include <802.11cust.h>
+ #include <bcmiov.h>
+ #include <linux/if_arp.h>
++#include <linux/spinlock.h>
++#include <linux/timekeeping.h>
+ #include <asm/uaccess.h>
+
+ #include <ethernet.h>
+@@ -8091,6 +8093,102 @@
+ 	return err;
+ }
+
++#ifndef CONFIG_SHIBA_RAM_WLAN_INTERLEAVE
++#error "Only the interleaved RAM station may trace departures"
++#endif
++
++/* The station and firmware event workers can run concurrently. Keep the
++ * first observation of each step until the sole PCI client is removed.
++ * Never dereference the identity pointer or include it in a report.
++ */
++enum shiba_depart_step {
++	DEPART_JOIN, DEPART_CALL, DEPART_RET, DEPART_FW, DEPART_TIMEOUT, DEPART_DONE,
++};
++
++struct shiba_departure {
++	const struct net_device *dev;
++	u64 joined_us, call_us, ret_us, fw_us, timeout_us, done_us;
++	u32 event, status, reason;
++	int rc;
++	bool bad;
++};
++
++static DEFINE_SPINLOCK(shiba_depart_lock);
++static struct shiba_departure shiba_depart;
++
++static void shiba_depart_note(enum shiba_depart_step step, const struct net_device *dev,
++			     u32 event, u32 status, u32 reason, int rc)
++{
++	struct shiba_departure *d = &shiba_depart;
++	unsigned long flags;
++	u64 now;
++
++	spin_lock_irqsave(&shiba_depart_lock, flags);
++	now = ktime_get_boottime_ns() / 1000;
++	if (step == DEPART_JOIN || step == DEPART_CALL) {
++		/* The successful SET_SSID may arrive on either side of the
++		 * disassociation request, or be absent for the entire cycle.
++		 */
++		u64 *stamp = step == DEPART_JOIN ? &d->joined_us : &d->call_us;
++
++		if (*stamp || (d->dev && d->dev != dev))
++			d->bad = true;
++		else {
++			d->dev = dev;
++			*stamp = now;
++		}
++	} else if (!d->call_us || d->done_us || d->dev != dev) {
++		d->bad = true;
++	} else if (step == DEPART_RET && !d->ret_us) {
++		d->ret_us = now;
++		d->rc = rc;
++	} else if (step == DEPART_FW && !d->fw_us) {
++		/* Event processing may race the ioctl return or the timeout. */
++		d->fw_us = now;
++		d->event = event;
++		d->status = status;
++		d->reason = reason;
++		if (event != WLC_E_LINK && event != WLC_E_DEAUTH &&
++		    event != WLC_E_DEAUTH_IND && event != WLC_E_DISASSOC_IND &&
++		    !(event == WLC_E_SET_SSID && status != WLC_E_STATUS_SUCCESS))
++			d->bad = true;
++	} else if (step == DEPART_TIMEOUT && d->ret_us && !d->timeout_us) {
++		d->timeout_us = now;
++	} else if (step == DEPART_DONE && d->ret_us) {
++		d->done_us = now;
++		if (rc)
++			d->bad = true;
++	} else {
++		d->bad = true;
++	}
++	spin_unlock_irqrestore(&shiba_depart_lock, flags);
++}
++
++/* Emit only numeric fields, outside the lock and after disconnect and
++ * driver cleanup. Never wait for a missing notification.
++ */
++void shiba_depart_report(void)
++{
++	static unsigned int stops;
++	struct shiba_departure d;
++	unsigned long flags;
++	unsigned int cycle;
++
++	spin_lock_irqsave(&shiba_depart_lock, flags);
++	cycle = ++stops;
++	d = shiba_depart;
++	memset(&shiba_depart, 0, sizeof(shiba_depart));
++	spin_unlock_irqrestore(&shiba_depart_lock, flags);
++	if (!d.done_us || (!d.fw_us && !d.timeout_us))
++		d.bad = true;
++	_printk(KERN_INFO "shiba wlan: depart cycle=%u joined_us=%llu call_us=%llu ret_us=%llu "
++		"fw_us=%llu timeout_us=%llu done_us=%llu print_us=%llu "
++		"event=%u status=%u reason=%u rc=%d bad=%u\n",
++		cycle, d.joined_us, d.call_us, d.ret_us, d.fw_us, d.timeout_us, d.done_us,
++		ktime_get_boottime_ns() / 1000, d.event, d.status, d.reason, d.rc,
++		(unsigned int)d.bad);
++}
++
+ static void wl_cfg80211_wait_for_disconnection(struct bcm_cfg80211 *cfg, struct net_device *dev)
+ {
+ 	uint8 wait_cnt;
+@@ -8105,6 +8203,7 @@
+
+ 	WL_INFORM_MEM(("Wait for disconnection done. status:%d wait_cnt:%d\n", status, wait_cnt));
+ 	if (!wait_cnt && wl_get_drv_status(cfg, DISCONNECTING, dev)) {
++		shiba_depart_note(DEPART_TIMEOUT, dev, 0, 0, 0, 0);
+ 		/* No response from firmware. Indicate connect result
+ 		 * to clear cfg80211 state machine
+ 		 */
+@@ -8149,6 +8248,7 @@
+ wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev,
+ 	u16 reason_code)
+ {
++	bool depart_called = false;
+ 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
+ 	scb_val_t scbval;
+ 	bool act = false;
+@@ -8232,8 +8332,11 @@
+ 					scb_rssi.val = WLC_RSSI_INVALID;
+ 				}
+ #endif /* WL_CFGVENDOR_CUST_ADVLOG */
++				depart_called = true;
++				shiba_depart_note(DEPART_CALL, dev, 0, 0, 0, 0);
+ 				err = wldev_ioctl_set(dev, WLC_DISASSOC, &scbval,
+ 						sizeof(scb_val_t));
++				shiba_depart_note(DEPART_RET, dev, 0, 0, 0, err);
+ 				if (unlikely(err)) {
+ 					wl_clr_drv_status(cfg, DISCONNECTING, dev);
+ 					WL_ERR(("error (%d)\n", err));
+@@ -8310,6 +8413,8 @@
+ 		err = -EINVAL;
+ 	}
+
++	if (depart_called)
++		shiba_depart_note(DEPART_DONE, dev, 0, 0, 0, err);
+ 	return err;
+ }
+
+@@ -15006,6 +15111,8 @@
+ 	}
+ #endif /* WL_WPS_SYNC */
+
++	shiba_depart_note(DEPART_FW, ndev, event, ntoh32(as->event_msg->status),
++			  ntoh32(as->event_msg->reason), 0);
+ 	if (!wl_get_drv_status(cfg, DISCONNECTING, ndev)) {
+ #ifdef BCMDONGLEHOST
+ 		DHD_STATLOG_CTRL(dhdp, ST(DISASSOC_INT_START),
+@@ -27210,6 +27317,8 @@
+
+ 		/* Report connect failure */
+ 		as->link_action = wl_set_link_action(assoc_state, false);
++	} else {
++		shiba_depart_note(DEPART_JOIN, as->ndev, 0, 0, 0, 0);
+ 	}
+ 	return;
+ }
+--- a/wl_cfg80211.h
++++ b/wl_cfg80211.h
+@@ -3486,6 +3486,7 @@
+ void wl_cfg80211_set_parent_dev(void *dev);
+ struct device *wl_cfg80211_get_parent_dev(void);
+ struct bcm_cfg80211 *wl_cfg80211_get_bcmcfg(void);
++void shiba_depart_report(void);
+ void wl_cfg80211_set_bcmcfg(struct bcm_cfg80211 *cfg);
+
+ /* clear IEs */
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -15635,6 +15635,9 @@
+ 	ret = count;
+ out:
+ 	pci_dev_put(pdev);
++#ifdef CONFIG_SHIBA_RAM_WLAN_INTERLEAVE
++	shiba_depart_report();
++#endif
+ 	if (ret < 0) {
+ 		shiba_failure("radio release failed");
+ 		return ret;

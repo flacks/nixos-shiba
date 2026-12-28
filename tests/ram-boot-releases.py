@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 17):
+        for profile in range(1, 19):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -44,6 +44,8 @@ class BootReleases(unittest.TestCase):
         self.assertEqual(version(**common, compare=True), 14)
         self.assertEqual(version(**common, compare=True, spare=True), 15)
         self.assertEqual(version(**common, interleave=True), 16)
+        self.assertEqual(version(**common, interleave=True, depart=True), 17)
+        self.assertEqual(version(**common, interleave=True, depart=True, joined=True), 18)
 
         # Reject inconsistent requests before reading the firmware or the init.
         with tempfile.TemporaryDirectory() as tmp:
@@ -54,13 +56,26 @@ class BootReleases(unittest.TestCase):
             config = build / ".config"
             config.write_text("CONFIG_SHIBA_RAM_WLAN_INTERLEAVE=y\n")
             verify = packer["verify"]
-            for flags in (dict(), dict(interleave=True, compare=True),
+            for flags in (dict(), dict(interleave=True, compare=True), dict(interleave=True, joined=True),
                           dict(interleave=True, repeat=False), dict(interleave=True, station=None)):
                 with self.subTest(flags=flags), self.assertRaises(ValueError):
                     verify(build, build / "init", **(common | flags))
             config.write_text("# CONFIG_SHIBA_RAM_WLAN_INTERLEAVE is not set\n")
             with self.assertRaises(ValueError):
                 verify(build, build / "init", **common, interleave=True)
+            with self.assertRaises(ValueError):
+                verify(build, build / "init", **common, depart=True)
+            config.write_text("CONFIG_SHIBA_RAM_WLAN_INTERLEAVE=y\n")
+            with self.assertRaises(ValueError):
+                verify(build, build / "init", **common, interleave=True, depart=True)
+            image.write_bytes(b"shiba wlan: depart cycle=")
+            with self.assertRaises(ValueError):
+                verify(build, build / "init", **common, interleave=True)
+            with self.assertRaises(ValueError):
+                verify(build, build / "init", **common, interleave=True, depart=True, joined=True)
+            image.write_bytes(b"shiba wlan: depart cycle=\0shiba_wifi_joined\0")
+            with self.assertRaises(ValueError):
+                verify(build, build / "init", **common, interleave=True, depart=True)
 
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
@@ -68,9 +83,9 @@ class BootReleases(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](17)
+            packer["ram_releases"](19)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep17"), last],
+                      [first.replace("sleep13", "sleep19"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):
@@ -89,6 +104,64 @@ class BootReleases(unittest.TestCase):
                 check_peer({**report, key: report[key] - 1}, peer)
         with self.assertRaises(ValueError):
             check_peer({**report, "tcp_samples": []}, peer)
+
+    def test_join_wait(self):
+        parse = checker["join_wait"]
+        marker = "shiba-ram-init: joined cycle=2 wait_ms="
+        for wait in (0, 1, 999, 1000):
+            self.assertEqual(parse(marker + str(wait), 2), wait)
+        for value in ("", "1001", "-1", "+1", "00", "2 extra"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse(marker + value, 2)
+        with self.assertRaises(ValueError):
+            parse(marker + "10", 3)
+
+    def test_departure(self):
+        parse = checker["departure"]
+        base = dict(cycle=2, joined_us=100, call_us=100, ret_us=120, fw_us=125, timeout_us=0,
+                    done_us=150, print_us=200, event=16, status=0, reason=2, rc=0, bad=0)
+
+        def line(**changes):
+            return "shiba wlan: depart " + " ".join(
+                f"{key}={value}" for key, value in (base | changes).items())
+
+        for changes in (dict(), dict(fw_us=110), dict(fw_us=0, timeout_us=149, event=0, reason=0),
+                        dict(fw_us=146, timeout_us=145), dict(fw_us=144, timeout_us=145),
+                        dict(joined_us=0), dict(joined_us=170), dict(event=0, status=1, reason=0),
+                        dict(event=0, status=2**32-1, timeout_us=130),
+                        dict(event=5, reason=0), dict(event=6, reason=2**32-1), dict(event=12)):
+            with self.subTest(changes=changes):
+                self.assertEqual(parse(line(**changes), 2, 99), base | changes)
+        for changes in (dict(cycle=1), dict(call_us=99), dict(ret_us=99), dict(ret_us=151),
+                        dict(fw_us=99), dict(fw_us=151), dict(timeout_us=119), dict(timeout_us=151),
+                        dict(fw_us=0, timeout_us=145), dict(fw_us=0, event=0, reason=0),
+                        dict(joined_us=99), dict(joined_us=201), dict(event=0, reason=0),
+                        dict(event=0, status=1, reason=0, bad=1), dict(status=2**32),
+                        dict(fw_us=0, timeout_us=145, event=0, status=1, reason=0),
+                        dict(print_us=149), dict(print_us=2**64), dict(event=11), dict(reason=2**32),
+                        dict(rc=-5), dict(bad=1), dict(call_us="0100"), dict(reason="private")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError) as err:
+                parse(line(**changes), 2, 99)
+            self.assertNotIn("private", str(err.exception))
+        with self.assertRaises(ValueError):
+            parse(line() + " extra=1", 2, 99)
+        old = line(event=0, reason=0, bad=1).replace(" joined_us=100", "").replace(" status=0", "")
+        with self.assertRaises(ValueError):
+            parse(old, 2, 99)
+
+        # Profile 18 requires a join in this cycle before disassociation.
+        # The two timestamp boundaries can share a microsecond.
+        for changes in (dict(), dict(call_us=101), dict(event=6)):
+            with self.subTest(changes=changes):
+                self.assertEqual(parse(line(**changes), 2, 99, require_joined=True), base | changes)
+        for changes in (dict(joined_us=0), dict(joined_us=101), dict(timeout_us=125),
+                        dict(fw_us=0, timeout_us=145, event=0, reason=0),
+                        dict(event=0, status=4, reason=0),
+                        dict(joined_us=0, event=0, status=4, reason=0)):
+            with self.subTest(changes=changes):
+                self.assertEqual(parse(line(**changes), 2, 99), base | changes)
+                with self.assertRaises(ValueError):
+                    parse(line(**changes), 2, 99, require_joined=True)
 
     def test_live_ap_log(self):
         check = checker["check_ap"]
