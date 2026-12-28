@@ -644,6 +644,59 @@ report. This run did not reproduce the earlier long delay after
 departure. It covers one handset and one isolated AP with suspend
 disabled. The installed client still uses its original shutdown path.
 
+#### Unmodified client control
+
+To repeat the comparison, build `$profile.stableWlanClientKernel` and
+use the [same USB procedure](#shutdown-without-the-driver-recorder).
+Keep the deferred Wi-Fi startup, handset software, AP configuration,
+traffic check and clock exchanges the same. Use a fresh temporary
+credential. On each boot follow the order in the [queue results](#untraced-queue-results).
+Our workstation waited 0, 120, 280, 470, 840, 90, 670, 330 and 590 ms
+respectively between the first batch of clock exchanges and launching
+the worker. These delays only vary when the worker starts relative to
+the service polling loop.
+
+Pair by round and trigger. The six after-traffic and completed rounds
+require a final departure on both boots. Compare associating rounds
+separately, and only when the AP reports a second authorization and
+departure on both boots. For each pair subtract the queue build's
+upper timing bound from the original client's lower bound, then its
+lower bound from the client's upper bound. Positive differences mean
+the original client took longer after the final AP report.
+
+The control USB image matched the confirmed slot B image byte for byte
+outside the command line. The only extra argument masked Wi-Fi startup.
+The unmodified client passed DHCP and bidirectional TCP in all nine
+rounds, with no interface errors or drops. Each stop cleared the local
+network state and left the AP station table empty on both checks.
+
+| Round | Trigger | Sample to stop, µs | Full stop, ms | After final AP report, ms | Original minus queue after report, ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | After traffic | — | 1312.692 | 309.757 to 310.736 | 30.918 to 32.934 |
+| 2 | Associating | 160 | 1178.894 | 299.331 to 300.378 | — |
+| 3 | Completed | 247 | 1968.149 | 1318.349 to 1319.392 | 1031.720 to 1033.824 |
+| 4 | After traffic | — | 1752.176 | 267.784 to 268.706 | −15.138 to −13.169 |
+| 5 | Completed | 708 | 1259.491 | 288.889 to 289.956 | 31.302 to 33.368 |
+| 6 | Associating | 542 | 467.158 | 252.670 to 253.623 | −46.665 to −44.707 |
+| 7 | Completed | 241 | 1238.698 | 254.969 to 255.943 | −32.310 to −30.387 |
+| 8 | Associating | 165 | 869.444 | 269.468 to 270.547 | −22.780 to −20.538 |
+| 9 | After traffic | — | 1505.548 | 285.313 to 286.352 | −56.255 to −54.263 |
+
+Round 3 reproduced a long delay after departure. The original client
+took about 1.03 seconds longer than the queue build. The other seven
+paired differences were within 57 ms in either direction. Round 2
+had a second authorization only on the original client. All three
+associating stops on that client saw the second authorization report
+after the stop request.
+
+Seven original stops exceeded a second overall, but only round 3
+exceeded a second after the final AP report. That delay is consistent
+with the [traced duplicate request](#disconnect-caller-results).
+The untraced runs cannot establish its cause. The bounds cover the
+clock measurements and exclude any delay before hostapd delivered
+the log line. With one USB boot per kernel, the frequency of stalls
+and the effect across boots remain open.
+
 #### Shutdown timing on 7.3.11
 
 On the first USB boot all three station stops completed after firmware
