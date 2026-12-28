@@ -31,6 +31,10 @@ let
   };
 in
 assert !off.services.desktopManager.phosh.enable && !(off.users.users ? handset);
+assert cfg.mobile.boot.stage-1.kernel.package.config.isNo "MODULES";
+assert cfg.system.activationScripts.modprobe.text == "";
+assert off.system.activationScripts.modprobe.text == "";
+assert cfg.boot.modprobeConfig.enable;
 assert builtins.all (assertion: assertion.assertion) cfg.assertions;
 assert steady cfg == steady off && !cfg.networking.networkmanager.enable;
 assert cfg.networking.useNetworkd && cfg.services.openssh.enable && !cfg.services.openssh.settings.PasswordAuthentication;

@@ -26,6 +26,11 @@ in {
     };
   };
   config = lib.mkIf cfg.enable {
+    # A built-in-only kernel has no /proc/sys/kernel/modprobe. Keep kmod
+    # and the built-in metadata available for userspace driver lookup.
+    system.activationScripts.modprobe.text =
+      lib.mkIf (kernel.config.isNo "MODULES") (lib.mkForce "");
+
     assertions = [
       {
         assertion = config.mobile.device.name == "google-shiba" && stage1.enable &&
