@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* The isolated evdev checks share the core watchdog and the same three inputs. */
-#if !defined(SHIBA_CORE_WATCHDOG) || !defined(SHIBA_PINCTRL) || defined(SHIBA_UFS) || \
+#if !defined(SHIBA_CORE_WATCHDOG) || !defined(SHIBA_PINCTRL) || \
     defined(SHIBA_WLAN_TEST) || defined(SHIBA_WLAN_COMPARE)
-#error "RAM side keys require the isolated pinctrl profile"
+#error "RAM side keys require pinctrl and watchdog without WLAN"
+#endif
+#if defined(SHIBA_UFS) && (!defined(SHIBA_RAM_KEY_WAKE) || \
+    !defined(SHIBA_UFS_HIBERN8) || !defined(SHIBA_UFS_DEVICE_SLEEP))
+#error "RAM side keys with UFS require Power wake and UFS device sleep"
 #endif
 
 #include <linux/input.h>

@@ -45,8 +45,10 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
     if side_keys or power_wake:
+        if power_wake and device_sleep and not any(stages[6:]):
+            return 21
         if any(stages[3:]):
-            raise ValueError("Side keys require the no-storage pinctrl profile")
+            raise ValueError("Only Power wake supports read-only UFS device sleep without Wi-Fi")
         return 20 if power_wake else 19
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
@@ -54,7 +56,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if version in (15, 16, 17, 18, 19, 20):
+    if version in (15, 16, 17, 18, 19, 20, 21):
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -79,11 +81,19 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                    "SHIBA_WDT_CORE_HANDOFF", "SHIBA_WDT_DIAGNOSTICS", "SHIBA_RAM_SIDE_KEYS"}
         if power_wake:
             allowed.add("SHIBA_RAM_KEY_WAKE")
-        if (any((ufs, hibern8, device_sleep, wlan_stop, wlan_restart, wlan_resources, wlan_attach,
+        forbidden = {"PCI", "NET", "GPIO_CDEV", "GPIO_SYSFS", "USB_SUPPORT"}
+        if power_wake and device_sleep:
+            allowed.update({"SHIBA_RAM_UFS_TEST", "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_UFS_HANDOFF",
+                            "SHIBA_RAM_UFS_HIBERN8", "SHIBA_RAM_UFS_DEVICE_SLEEP"})
+        elif ufs or hibern8 or device_sleep:
+            raise ValueError("Storage requires Power wake with device sleep")
+        else:
+            forbidden.update({"BLOCK", "REGULATOR"})
+        if (any((wlan_stop, wlan_restart, wlan_resources, wlan_attach,
                  radio is not None, station is not None, repeat, compare, spare, interleave, depart, joined))
                 or {key for key in enabled if key.startswith("SHIBA_")} != allowed
-                or enabled & {"BLOCK", "REGULATOR", "PCI", "NET", "GPIO_CDEV", "GPIO_SYSFS", "USB_SUPPORT"}):
-            raise ValueError("Side keys require the isolated pinctrl profile")
+                or enabled & forbidden):
+            raise ValueError("Unexpected side key configuration")
     if joined and not depart:
         raise ValueError("Join completion requires the departure recorder")
     if (b"shiba_wifi_joined\0" in raw) != joined:
@@ -189,6 +199,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                     "SHIBA_RAM_S2IDLE_SUPPORTED", "SHIBA_RAM_UFS_TEST",
                     "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_WDT_CORE_HANDOFF",
                     "SHIBA_WDT_DIAGNOSTICS", "SHIBA_UFS_HANDOFF"}
+        if power_wake:
+            expected.update({"SHIBA_RAM_SIDE_KEYS", "SHIBA_RAM_KEY_WAKE"})
         if wlan_stop:
             expected.update({"SHIBA_RAM_WLAN_PROFILE", "SHIBA_RAM_WLAN_TEST",
                              "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
@@ -384,12 +396,17 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
          wlan_attach=False, wlan_radio_us=None, regdb=None, wlan_station_us=None, station_tools=None,
          wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None, wlan_interleave_us=None,
-         wlan_depart_us=None, wlan_joined_us=None, side_keys=False, power_wake=False):
+         wlan_depart_us=None, wlan_joined_us=None, side_keys=False, power_wake=False,
+         power_wake_ufs=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
                               wlan_interleave_us, wlan_depart_us, wlan_joined_us)
              if args is not None]
+    if power_wake_ufs:
+        if any((side_keys, power_wake, ufs, hibern8, device_sleep)):
+            raise ValueError("Choose a single Power wake profile")
+        power_wake = device_sleep = True
     if side_keys and power_wake:
         raise ValueError("Choose a single key profile")
     if (side_keys or power_wake) and (modes or wlan_radio_us is not None or station_tools is not None or regdb is not None):
@@ -450,6 +467,7 @@ if __name__ == "__main__":
     profile.add_argument("--pinctrl", action="store_true")
     profile.add_argument("--side-keys", action="store_true")
     profile.add_argument("--power-wake", action="store_true")
+    profile.add_argument("--power-wake-ufs", action="store_true")
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
     profile.add_argument("--device-sleep", action="store_true")

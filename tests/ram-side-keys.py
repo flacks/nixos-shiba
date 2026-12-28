@@ -94,12 +94,28 @@ def check_packer(work):
     assert PACKER["profile_version"](*base) == 3
     assert PACKER["profile_version"](*base, side_keys=True) == 19
     assert PACKER["profile_version"](*base, power_wake=True) == 20
+    storage = (True, True, True, True, True, False, False)
+    assert PACKER["profile_version"](*storage, power_wake=True) == 21
+    rejects(PACKER["profile_version"], *storage, side_keys=True)
+    rejects(PACKER["profile_version"], *storage, power_wake=True, radio=True)
+    rejects(PACKER["profile_version"], True, True, True, True, False, False, False,
+            power_wake=True)
     rejects(PACKER["profile_version"], *base, side_keys=True, radio=True)
     rejects(PACKER["profile_version"], *base, power_wake=True, radio=True)
     config.write_text(settings)
     rejects(verify, work, work / "init", power_wake=True)
     config.write_text(settings + "CONFIG_SHIBA_RAM_KEY_WAKE=y\n")
     rejects(verify, work, work / "init", side_keys=True)
+    rejects(verify, work, work / "init", power_wake=True, device_sleep=True)
+    storage_config = config.read_text() + "".join(f"CONFIG_SHIBA_{name}=y\n" for name in (
+        "RAM_UFS_TEST", "RAM_UFS_SUPPORTED", "UFS_HANDOFF", "RAM_UFS_HIBERN8",
+        "RAM_UFS_DEVICE_SLEEP"))
+    for bad in ("PCI", "NET", "USB_SUPPORT", "GPIO_CDEV", "GPIO_SYSFS", "SHIBA_USB_HANDOFF"):
+        config.write_text(storage_config + f"CONFIG_{bad}=y\n")
+        rejects(verify, work, work / "init", power_wake=True, device_sleep=True)
+    config.write_text(storage_config)
+    rejects(verify, work, work / "init", power_wake=True)
+    rejects(verify, work, work / "init", power_wake=True, device_sleep=True, wlan_stop=True)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -123,6 +139,19 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (b"shiba-ram-init: keys ready" in data) == keys
         assert (b"/sys/power/state\0" in data) != keys
         assert (b"/sys/power/pm_async\0" in data) != keys
+    profile = ["-DSHIBA_CORE_WATCHDOG", "-DSHIBA_PINCTRL", "-DSHIBA_RAM_SIDE_KEYS",
+               "-DSHIBA_RAM_KEY_WAKE", "-DSHIBA_UFS", "-DSHIBA_UFS_HIBERN8",
+               "-DSHIBA_UFS_DEVICE_SLEEP", "-D_GNU_SOURCE"]
+    subprocess.run(flags + profile + [SOURCE / "init.c", "-o", work / "init"], check=True)
+    data = (work / "init").read_bytes()
+    for text in (b"power ready", b"shiba-ram-init: ufs step=", b"/shiba_h8_cycles",
+                 b"/attributes/current_power_mode", b"/sys/power/pm_wakeup_irq"):
+        assert text in data, text
+    for missing in ("-DSHIBA_RAM_KEY_WAKE", "-DSHIBA_UFS_HIBERN8", "-DSHIBA_UFS_DEVICE_SLEEP"):
+        bad = [flag for flag in profile if flag != missing]
+        result = subprocess.run(flags + bad + ["-fsyntax-only", SOURCE / "init.c"],
+                                capture_output=True)
+        assert result.returncode and b"RAM side keys with UFS require" in result.stderr
     check_packer(work)
 
 for duration in (5000, 29999):

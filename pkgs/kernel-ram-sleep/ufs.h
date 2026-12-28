@@ -145,6 +145,9 @@ static bool check_ufs(unsigned int step)
 	/* A task freeze does not suspend the host. */
 #ifdef SHIBA_WLAN_COMPARE
 	unsigned int cycles = 0;
+#elif defined(SHIBA_RAM_KEY_WAKE)
+	/* Both the timer control and the Power trial suspend the host. */
+	unsigned int cycles = step;
 #else
 	unsigned int cycles = step ? step - 1 : 0;
 #endif

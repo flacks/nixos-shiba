@@ -13,9 +13,15 @@ defines=()
 case ${1-} in
     --core-watchdog) version=2 ;;
     --pinctrl) version=3 ;;
-    # Both key profiles inherit pinctrl without the later storage and radio options.
+    # Keys share either the isolated pinctrl or the read-only device sleep profile.
     --side-keys) version=3; side_keys=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1) ;;
-    --power-wake) version=3; side_keys=1; power_wake=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1 -DSHIBA_RAM_KEY_WAKE=1) ;;
+    --power-wake|--power-wake-ufs)
+        version=3
+        if [[ $1 == --power-wake-ufs ]]; then version=6; fi
+        side_keys=1
+        power_wake=1
+        defines+=(-DSHIBA_RAM_SIDE_KEYS=1 -DSHIBA_RAM_KEY_WAKE=1)
+        ;;
     --ufs) version=4 ;;
     --hibern8) version=5 ;;
     --device-sleep) version=6 ;;
@@ -87,7 +93,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -207,6 +213,7 @@ if (( side_keys )); then
     profile_id=19
     if (( power_wake )); then
         profile_id=20
+        if (( version == 6 )); then profile_id=21; fi
         echo CONFIG_SHIBA_RAM_KEY_WAKE=y >>seed
     fi
 fi

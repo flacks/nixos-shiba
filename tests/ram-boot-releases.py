@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 21):
+        for profile in range(1, 22):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -83,9 +83,9 @@ class BootReleases(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](21)
+            packer["ram_releases"](22)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep21"), last],
+                      [first.replace("sleep13", "sleep22"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

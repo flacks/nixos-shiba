@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|20) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[01]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -159,19 +159,80 @@ def boot_window(lines, installed_release):
     return lines[boots[0]:boots[1]], version[1], profile
 
 
-def keys_report(window, *, power=False):
-    """The key profiles share startup and exclude storage and radio activity."""
+def check_ufs_setup(window, records):
+    require(sum("Shiba first-probe read-only policy" in line for line in window) == 4,
+            "Missing per-disk read-only policy")
+    failure = re.compile(r"(?i)(?:ufs|scsi|sd \d+:|I/O error).*(?:failed|error|timed out|"
+                         r"timeout|recovery|aborting|reset and restore|rejecting I/O)|"
+                         r"No active UIC command|pwr ctrl cmd|host reset|START_STOP failed")
+    require(not any(failure.search(line) or "I/O error" in line for line in window),
+            "Unexpected storage event")
+    first_read = records.index("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
+    setup = records[:first_read]
+    mux = [line for line in setup if line.startswith("shiba-ram-ufs: gph5-")]
+    vcc = [line for line in setup if line.startswith("shiba-ram-ufs: gpp0-1 ")]
+    require(len(mux) == 2 and vcc, "Missing UFS pin or VCC setup")
+    for line, pin in zip(mux, (1, 0)):
+        require(re.fullmatch(rf"shiba-ram-ufs: gph5-{pin} mux=(?:[0-9]|1[0-5])->2", line),
+                "Invalid UFS pin setup")
+        records.remove(line)
+    for index, line in enumerate(vcc):
+        require(re.fullmatch(r"shiba-ram-ufs: gpp0-1 enable=[01]->1", line) and
+                (not index or line.endswith("1->1")), "Invalid VCC enable")
+        records.remove(line)
+
+
+def check_ufs_read(expect, step, cycle, *, hibern8, device_sleep):
+    if hibern8:
+        expect(f"shiba-ram-init: h8 step={step} cycles={cycle}")
+    if device_sleep:
+        expect(f"shiba-ram-init: power step={step} mode=0x11")
+    expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
+
+
+def check_ufs_suspend(expect, cycle, *, hibern8, device_sleep):
+    mode = "sleep" if device_sleep else "active"
+    expect("shiba-ram-ufs: device suspend active and idle")
+    if device_sleep:
+        expect(f"shiba-ram-ufs: device sleep cycle={cycle} ssu=0x20")
+    expect(f"shiba-ram-ufs: host suspend {mode} and idle")
+    if hibern8:
+        expect(f"shiba-ram-h8: enter cycle={cycle} irq=0x40")
+
+
+def check_ufs_resume(expect, cycle, *, hibern8, device_sleep):
+    mode = "sleep" if device_sleep else "active"
+    if hibern8:
+        expect(f"shiba-ram-h8: exit cycle={cycle} irq=0x20")
+    expect(f"shiba-ram-ufs: host resume {mode} and idle")
+    if device_sleep:
+        expect(f"shiba-ram-ufs: device active cycle={cycle} ssu=0x10")
+    expect("shiba-ram-ufs: device resume active and idle")
+
+
+def keys_report(window, *, power=False, ufs=False):
+    """All key profiles exclude PCIe and radio activity. Only profile 21 uses UFS."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING:|Oops:|\bBUG[ :]|"
                               r"SHIBA_WDT_(?!PING_WRITE|SAMPLE)|shiba-wdt-handoff:|"
-                              r"shiba-ram-ufs:|"
-                              r"shiba-wlan-|gpio-keys .*failed|failed to configure IRQ", line)
+                              r"shiba-wlan-|shiba wlan:|13120000\.pcie|BCM4398|"
+                              r"gpio-keys .*failed|failed to configure IRQ", line)
                     for line in window if line != bootconfig), "Unexpected device or power-management event")
     records = [line.removeprefix(DRIVER) for line in window
                if line.startswith(("shiba-ram-", "reboot:")) or
                any(tag in line for tag in ("SHIBA_WDT_", "PM: suspend", "shiba-cl0:",
-                                           "shiba-ram-pins:"))]
+                                           "shiba-ram-pins:", "shiba-ram-ufs:", "shiba-ram-h8:"))]
+    if ufs:
+        check_ufs_setup(window, records)
+        # Look for all four LUNs before the first read regardless of disk probe order.
+        policy = re.compile(r"sd 0:0:0:([0-3]): \[sd[a-d]\] Shiba first-probe read-only policy")
+        initial = window.index("shiba-ram-init: h8 step=0 cycles=0")
+        require({m[1] for line in window[:initial] if (m := policy.fullmatch(line))} == set("0123"),
+                "Missing read-only policy before first UFS read")
+    else:
+        require(not any("Shiba first-probe read-only policy" in line for line in window),
+                "Unexpected storage probe")
     events = iter(records)
     pings = 0
 
@@ -193,8 +254,10 @@ def keys_report(window, *, power=False):
         raise ValueError("Missing key test start")
     reload(next(events, ""), 0)
     expect("shiba-ram-init: pins step=0 controllers=13 banks=56")
+    if ufs:
+        check_ufs_read(expect, 0, 0, hibern8=True, device_sleep=True)
     if power:
-        return power_report(events, expect, reload)
+        return power_report(events, expect, reload, ufs=ufs)
     expect("shiba-ram-init: keys ready")
     samples = []
     event = next(events, "")
@@ -245,8 +308,8 @@ def wait_for_start(events, expect, reload, previous_ns):
     raise ValueError("Too many Volume Up wait reloads")
 
 
-def power_report(events, expect, reload):
-    """Profile 20 proves a timer wake first, then a Power IRQ before fallback."""
+def power_report(events, expect, reload, *, ufs):
+    """Prove a timer wake first, then a Power IRQ before fallback."""
     helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
     providers = runpy.run_path(str(helper))["providers"]()
     elapsed, wakes, drops = [], [], []
@@ -258,12 +321,16 @@ def power_report(events, expect, reload):
         if step == 2:
             expect("shiba-ram-init: power ready")
         expect("PM: suspend entry (s2idle)")
+        if ufs:
+            check_ufs_suspend(expect, step, hibern8=True, device_sleep=True)
         samples.append(core_sample(events, minimum=55))
         expect(f"shiba-cl0: suspend left={samples[-1][2]}")
         check_controllers(events, providers, "suspend")
         check_controllers(events, providers, "resume")
         samples.append(core_sample(events, minimum=minimum))
         expect(f"shiba-cl0: resume left={samples[-1][2]}")
+        if ufs:
+            check_ufs_resume(expect, step, hibern8=True, device_sleep=True)
         if step == 2:
             irq = counters(next(events, ""), "shiba-ram-sleep: power", ("irq", "wake_irq"),
                            " idle=1 fallback=0")
@@ -284,23 +351,29 @@ def power_report(events, expect, reload):
         require(abs(interval - duration) < 100, "Samples do not bracket suspend")
         drops.append(countdown(samples))
         expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
+        if ufs:
+            check_ufs_read(expect, step, step, hibern8=True, device_sleep=True)
         if step == 1:
             wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
     expect(f"shiba-ram-init: power done irq={irq['irq']} press=1 release=1")
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
-    return {"stage_reloads": len(drops), "countdown_ticks": drops, "controllers": len(providers),
-            "banks": sum(map(len, providers.values())), "callback_pairs": 2 * len(providers),
-            "timer_ms": wakes[:1], "power_ms": wakes[1], "power_irq": irq["irq"],
-            "wait_ms": wait_ms, "wait_reloads": feeds, "round_trip_ms": elapsed, "wakes": 2}
+    result = {"stage_reloads": len(drops), "countdown_ticks": drops, "controllers": len(providers),
+              "banks": sum(map(len, providers.values())), "callback_pairs": 2 * len(providers),
+              "timer_ms": wakes[:1], "power_ms": wakes[1], "power_irq": irq["irq"],
+              "wait_ms": wait_ms, "wait_reloads": feeds, "round_trip_ms": elapsed, "wakes": 2}
+    if ufs:
+        result.update(ufs_disks_ro=4, ufs_reads=3, ufs_pm_cycles=2, hibern8_cycles=2,
+                      device_sleep_cycles=2, active_mode_reads=3)
+    return result
 
 
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if profile in (19, 20):
-        return keys_report(window, power=profile == 20)
+    if profile in (19, 20, 21):
+        return keys_report(window, power=profile >= 20, ufs=profile == 21)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18
@@ -319,7 +392,6 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     station = profile >= 12
     cycles = 8 if repeat else 2 if restart else 1
     radio = profile >= 11
-    host_mode = "sleep" if device_sleep else "active"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
         providers = runpy.run_path(str(helper))["providers"]()
@@ -333,14 +405,6 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING: CPU:|Oops:|"
                               r"shiba-wdt-handoff: (?:expired|stopped|refused)", line)
                     for line in window), "Unexpected kernel or watchdog event")
-    if ufs:
-        require(sum("Shiba first-probe read-only policy" in line for line in window) == 4,
-                "Missing per-disk read-only policy")
-        failure = re.compile(r"(?i)(?:ufs|scsi|sd \d+:|I/O error).*(?:failed|error|timed out|"
-                             r"timeout|recovery|aborting|reset and restore|rejecting I/O)|"
-                             r"No active UIC command|pwr ctrl cmd|host reset|START_STOP failed")
-        require(not any(failure.search(line) or "I/O error" in line for line in window),
-                "Unexpected storage event")
     feeds = [line for line in window if line.startswith("shiba-wdt-handoff: feed=")]
     pings = [line.removeprefix(DRIVER) for line in window if "SHIBA_WDT_PING_WRITE" in line]
     if core:
@@ -377,19 +441,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
                       or "shiba wlan: " in line or "preflight mask=" in line or "MSI preflight " in line))
         or "SHIBA_WDT_" in line or "shiba-cl0:" in line or "shiba-ram-pins:" in line]
     if ufs:
-        first_read = records.index("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
-        setup = records[:first_read]
-        mux = [line for line in setup if line.startswith("shiba-ram-ufs: gph5-")]
-        vcc = [line for line in setup if line.startswith("shiba-ram-ufs: gpp0-1 ")]
-        require(len(mux) == 2 and vcc, "Missing UFS pin or VCC setup")
-        for line, pin in zip(mux, (1, 0)):
-            require(re.fullmatch(rf"shiba-ram-ufs: gph5-{pin} mux=(?:[0-9]|1[0-5])->2", line),
-                    "Invalid UFS pin setup")
-            records.remove(line)
-        for index, line in enumerate(vcc):
-            require(re.fullmatch(r"shiba-ram-ufs: gpp0-1 enable=[01]->1", line) and
-                    (not index or line.endswith("1->1")), "Invalid VCC enable")
-            records.remove(line)
+        check_ufs_setup(window, records)
     if core:
         # Any watchdog-core startup reloads precede the handoff to PID 1.
         while records and records[0].startswith("SHIBA_WDT_PING_WRITE "):
@@ -468,12 +520,8 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     def check_devices(step, h8):
         if pins:
             expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
-        if hibern8:
-            expect(f"shiba-ram-init: h8 step={step} cycles={h8}")
-        if device_sleep:
-            expect(f"shiba-ram-init: power step={step} mode=0x11")
         if ufs:
-            expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
+            check_ufs_read(expect, step, h8, hibern8=hibern8, device_sleep=device_sleep)
 
     def restart_cycle(cycle):
         if repeat:
@@ -519,12 +567,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         if ufs and step > 1:
             if wlan:
                 expect(f"shiba-ram-wlan: prepare={step-1} off")
-            expect("shiba-ram-ufs: device suspend active and idle")
-            if device_sleep:
-                expect(f"shiba-ram-ufs: device sleep cycle={step-1} ssu=0x20")
-            expect(f"shiba-ram-ufs: host suspend {host_mode} and idle")
-            if hibern8:
-                expect(f"shiba-ram-h8: enter cycle={step-1} irq=0x40")
+            check_ufs_suspend(expect, step - 1, hibern8=hibern8, device_sleep=device_sleep)
         if core and step > 1:
             samples.append(core_sample(events))
             expect(f"shiba-cl0: suspend left={samples[-1][2]}")
@@ -538,12 +581,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             samples.append(core_sample(events))
             expect(f"shiba-cl0: resume left={samples[-1][2]}")
         if ufs and step > 1:
-            if hibern8:
-                expect(f"shiba-ram-h8: exit cycle={step-1} irq=0x20")
-            expect(f"shiba-ram-ufs: host resume {host_mode} and idle")
-            if device_sleep:
-                expect(f"shiba-ram-ufs: device active cycle={step-1} ssu=0x10")
-            expect("shiba-ram-ufs: device resume active and idle")
+            check_ufs_resume(expect, step - 1, hibern8=hibern8, device_sleep=device_sleep)
         if step > 3:
             wake = re.fullmatch(rf"shiba-ram-sleep: attempt={step-3} entered=1 "
                                 rf"elapsed_ms=(\d+) wakes={step-3}", next(events, ""))

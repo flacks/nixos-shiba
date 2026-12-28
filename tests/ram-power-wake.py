@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise the two-stage Power wake profile using synthetic UART records."""
+"""Exercise Power wake with and without UFS using synthetic UART records."""
 from pathlib import Path
 import runpy
 
@@ -16,8 +16,14 @@ def ticks(ms):
 
 
 def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=65400,
-          suspend_delay=0):
-    lines = ["Linux version 7.3.11-shiba-ram-sleep20 test", "shiba-ram-init: start"]
+          suspend_delay=0, ufs=False):
+    lines = [f"Linux version 7.3.11-shiba-ram-sleep{21 if ufs else 20} test"]
+    if ufs:
+        lines += ["shiba-ram-ufs: gph5-1 mux=1->2", "shiba-ram-ufs: gph5-0 mux=1->2",
+                  "shiba-ram-ufs: gpp0-1 enable=0->1"]
+        lines += [f"sd 0:0:0:{lun}: [sd{letter}] Shiba first-probe read-only policy"
+                  for letter, lun in zip("abcd", (3, 0, 2, 1))]
+    lines.append("shiba-ram-init: start")
     now, sequence = 3000, 0
 
     def ping(active):
@@ -34,8 +40,15 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
                      f"pid=1 frequency=24576000 control=0001af39 count={count} timeleft={left} valid=1")
         return left
 
+    def inventory(step):
+        lines.append(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
+        if ufs:
+            lines.extend([f"shiba-ram-init: h8 step={step} cycles={step}",
+                          f"shiba-ram-init: power step={step} mode=0x11",
+                          f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096"])
+
     ping(0)
-    lines.append("shiba-ram-init: pins step=0 controllers=13 banks=56")
+    inventory(0)
     for step, wake in enumerate((timer, power), 1):
         lines.append(f"shiba-ram-init: step={step} test=none")
         ping(1)
@@ -43,20 +56,30 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         if step == 2:
             lines.append("shiba-ram-init: power ready")
         lines.append("PM: suspend entry (s2idle)")
+        if ufs:
+            lines += ["shiba-ram-ufs: device suspend active and idle",
+                      f"shiba-ram-ufs: device sleep cycle={step} ssu=0x20",
+                      "shiba-ram-ufs: host suspend sleep and idle",
+                      f"shiba-ram-h8: enter cycle={step} irq=0x40"]
         lines.append(f"shiba-cl0: suspend left={sample(20 + suspend_delay)}")
         for phase in ("suspend", "resume"):
             for device, banks in PROVIDERS.items():
                 lines.append(f"samsung-pinctrl {device}: shiba-ram-pins: {phase} "
                              f"banks={len(banks)} pins={sum(banks.values())}")
         lines.append(f"shiba-cl0: resume left={sample(wake + 30 + suspend_delay)}")
+        if ufs:
+            lines += [f"shiba-ram-h8: exit cycle={step} irq=0x20",
+                      "shiba-ram-ufs: host resume sleep and idle",
+                      f"shiba-ram-ufs: device active cycle={step} ssu=0x10",
+                      "shiba-ram-ufs: device resume active and idle"]
         if step == 2:
             lines.append("shiba-ram-sleep: power irq=94 wake_irq=94 idle=1 fallback=0")
         duration = wake + suspend_delay + (extra if step == 2 else 55)
         lines += [f"shiba-ram-sleep: attempt={step} entered=1 elapsed_ms={wake} wakes={step}",
                   "PM: suspend exit", f"shiba-ram-init: step={step} elapsed_ms={duration}"]
         after = sample(duration)
-        lines += [f"shiba-ram-init: watchdog step={step} before={before} after={after}",
-                  f"shiba-ram-init: pins step={step} controllers=13 banks=56"]
+        lines.append(f"shiba-ram-init: watchdog step={step} before={before} after={after}")
+        inventory(step)
         now += duration
         if step == 1:
             lines.append("shiba-ram-init: start ready")
@@ -120,4 +143,30 @@ for old, new in (("test=none", "test=platform"), ("step=2 elapsed_ms=12400", "st
 for marker in ("start ready", "power ready", "power irq=", "power done"):
     i = next(i for i, line in enumerate(lines) if marker in line)
     rejects(lines[:i] + [lines[i + 1], lines[i]] + lines[i + 2:])
-print("Passed Power wake timing, IRQ identity, watchdog, pinctrl and serial rejection checks.")
+storage = trace(ufs=True)
+assert parse(storage) == dict(parse(lines), ufs_disks_ro=4, ufs_reads=3, ufs_pm_cycles=2,
+                              hibern8_cycles=2, device_sleep_cycles=2, active_mode_reads=3)
+for i, line in enumerate(storage):
+    rejects(storage[:i] + storage[i + 1:])
+    if "gpp0-1" not in line:  # An already high VCC can be enabled again.
+        rejects(storage[:i] + [line] + storage[i:])
+for old, new in (("sleep21", "sleep20"), ("7.3.11-shiba-ram", "7.3.0-rc7-shiba-ram"),
+                 ("sd 0:0:0:0:", "sd 0:0:0:3:"), ("gph5-0 mux=1->2", "gph5-0 mux=1->1"),
+                 ("enable=0->1", "enable=0->0"), ("ssu=0x20", "ssu=0x10"),
+                 ("exit cycle=2 irq=0x20", "exit cycle=2 irq=0x40"),
+                 ("step=1 cycles=1", "step=1 cycles=0"), ("step=2 cycles=2", "step=2 cycles=1"),
+                 ("step=2 mode=0x11", "step=2 mode=0x22"), ("ro=4", "ro=3"),
+                 ("read=4096", "read=512"), ("wake_irq=94", "wake_irq=95"),
+                 ("fallback=0", "fallback=1")):
+    assert any(old in line for line in storage)
+    rejects([line.replace(old, new) for line in storage])
+for bad in ("I/O error", "sd 0:0:0:1: timed out", "No active UIC command", "host reset",
+            "shiba-ram-ufs: unverified device transition", "shiba wlan: activation started",
+            "shiba-wlan-pcie: station endpoint PME acknowledged cycle=1",
+            "shiba-wlan-host 13120000.pcie: restart isolated bypass=4c1"):
+    rejects(storage[:10] + [bad] + storage[10:])
+for marker in ("pins step=0", "h8 step=1", "power step=2", "device sleep cycle=1",
+               "exit cycle=2", "device active cycle=2"):
+    i = next(i for i, line in enumerate(storage) if marker in line)
+    rejects(storage[:i] + [storage[i + 1], storage[i]] + storage[i + 2:])
+print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS and serial rejection checks.")

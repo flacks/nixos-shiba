@@ -95,6 +95,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   In a [separate RAM test](docs/ram-sleep.md#power-wake-from-suspend-to-idle)
   the physical Power button woke Linux from suspend-to-idle before
   the fallback timer. That test excluded storage, display, Wi-Fi and USB data.
+  With [read-only UFS](docs/ram-sleep.md#power-wake-with-read-only-ufs)
+  enabled, the storage device and link resumed after both the timer
+  and Power wakes. All three direct reads matched.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

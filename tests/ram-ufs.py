@@ -60,7 +60,7 @@ static ssize_t direct_read(int fd, void *buf, size_t n, off_t off)
     assert(n == 4096 && off == 4096 && (unsigned long)buf % 4096 == 0);
     calls++;
     ssize_t len = pread(fd, buf, n, off);
-    if (IS("changed") && calls == 4)
+    if ((IS("changed") && calls == 4) || (IS("wake-changed") && calls == 3))
         ((char *)buf)[100]++;
     if (!IS("no-advance")) {
         FILE *f = fopen("sys/block/sdc/stat", "w");
@@ -86,7 +86,15 @@ static ssize_t direct_read(int fd, void *buf, size_t n, off_t off)
 static void cycles(unsigned int step)
 {
     const char *path = relative(UFS_HOST "/shiba_h8_cycles");
+#ifdef SHIBA_RAM_KEY_WAKE
+    const char *counts[] = {"0\n", "1\n", "2\n"};
+    if (IS("wake-stale") && step == 2)
+        counts[step] = "1\n";
+    if (IS("wake-freezer") && step == 1)
+        counts[step] = "0\n";
+#else
     const char *counts[] = {"0\n", "0\n", "1\n", "2\n", "3\n", "4\n", "5\n"};
+#endif
     if (IS("h8-missing"))
         return;
     if (IS("h8-unreadable") && step == 3) {
@@ -121,7 +129,7 @@ static void power(unsigned int step)
     FILE *f = fopen(path, "w");
     assert(f);
     const char *value = "0x00000011\n";
-    if (IS("power-wrong") && step == 2)
+    if ((IS("power-wrong") || IS("wake-asleep")) && step == 2)
         value = "0x00000022\n";
     if (IS("power-short") && step == 4)
         value = "0x11\n";
@@ -136,7 +144,12 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     scenario = argv[1];
-    for (unsigned int i = 0; i < 7; ++i) {
+#ifdef SHIBA_RAM_KEY_WAKE
+    const unsigned int steps = 3;
+#else
+    const unsigned int steps = 7;
+#endif
+    for (unsigned int i = 0; i < steps; ++i) {
 #ifdef SHIBA_UFS_HIBERN8
         cycles(i);
 #endif
@@ -148,7 +161,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    assert(calls == 7);
+    assert(calls == steps);
     return 0;
 }
 """
@@ -193,7 +206,7 @@ def model(root, case):
         (disk / "stat").write_text(" ".join(counters) + "\n")
     if case == "extra":
         (root / "sys/block/sde").symlink_to(root / "sys/block/sdb")
-    if case.startswith("power-"):
+    if case.startswith(("power-", "wake-")):
         (host / "attributes").mkdir()
 
 
@@ -201,37 +214,44 @@ with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / "check-ufs"
     h8 = Path(directory) / "check-h8"
     power = Path(directory) / "check-power"
+    wake = Path(directory) / "check-wake"
     h8_flags = ["-DSHIBA_UFS_HIBERN8=1"]
     power_flags = [*h8_flags, "-DSHIBA_UFS_DEVICE_SLEEP=1"]
-    for binary, flags in ((exe, []), (h8, h8_flags), (power, power_flags)):
+    for binary, flags in ((exe, []), (h8, h8_flags), (power, power_flags),
+                          (wake, [*power_flags, "-DSHIBA_RAM_KEY_WAKE=1"])):
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Os", "-fsanitize=undefined",
                         "-fno-sanitize-recover=all", "-DSHIBA_UFS", *flags, "-I", header,
                         "-x", "c", "-", "-o", binary], input=harness, text=True, check=True)
 
-    def h8_line(step):
-        return f"<5>shiba-ram-init: h8 step={step} cycles={max(0, step - 1)}"
-
     def check(case, failure=None, reads=0):
-        binary = {"power": power, "h8": h8}.get(case.partition("-")[0], exe)
+        binary = {"power": power, "h8": h8, "wake": wake}.get(case.partition("-")[0], exe)
+
+        def h8_line(step):
+            cycles = step if binary == wake else max(0, step - 1)
+            return f"<5>shiba-ram-init: h8 step={step} cycles={cycles}"
         with tempfile.TemporaryDirectory(dir=directory) as folder:
             model(Path(folder), case)
             result = subprocess.run([binary, case], cwd=folder, capture_output=True,
                                     text=True, timeout=5)
         assert result.returncode == int(bool(failure)), (case, result)
-        steps = 7 if not failure else 3 if case == "changed" else 0
+        steps = (3 if binary == wake else 7) if not failure else 0
+        if case in ("changed", "wake-changed"):
+            steps = reads - 1
         if failure in ("hibern8", "power"):
             steps = reads
         expected = []
         for i in range(steps):
-            if binary in (h8, power):
+            if binary in (h8, power, wake):
                 expected.append(h8_line(i))
-            if binary == power:
+            if binary in (power, wake):
                 expected.append(f"<5>shiba-ram-init: power step={i} mode=0x11")
             expected.append(f"<5>shiba-ram-init: ufs step={i} disks=4 ro=4 read=4096")
         if failure:
             assert result.stdout == f"{reads}\n", (case, result)
-            if failure == "power":
+            if failure == "power" or case == "wake-changed":
                 expected.append(h8_line(steps))
+            if case == "wake-changed":
+                expected.append(f"<5>shiba-ram-init: power step={steps} mode=0x11")
             expected.append(f"<5>shiba-ram-init: ufs failed step={steps} stage={failure}")
         assert result.stderr.splitlines() == expected, (case, result)
 
@@ -268,5 +288,10 @@ with tempfile.TemporaryDirectory() as directory:
     check("power-unreadable", "power", 3)
     check("power-short", "power", 4)
     check("power-malformed", "power", 6)
+    check("wake-ok")
+    check("wake-freezer", "hibern8", 1)
+    check("wake-stale", "hibern8", 2)
+    check("wake-asleep", "power", 2)
+    check("wake-changed", "header", 3)
 
-print("RAM UFS checks passed four seven-read runs and rejected 34 invalid cases.")
+print("RAM UFS checks passed four seven-read runs and one three-read run, rejected 38 invalid cases.")

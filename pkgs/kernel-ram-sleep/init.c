@@ -202,12 +202,12 @@ static bool run(void)
 	if (!check_pins(PIN_DRIVER, 0))
 		return false;
 #endif
-#ifdef SHIBA_RAM_SIDE_KEYS
-	return check_side_keys(watchdog);
-#endif
 #ifdef SHIBA_UFS
 	if (!check_ufs(0))
 		return false;
+#endif
+#ifdef SHIBA_RAM_SIDE_KEYS
+	return check_side_keys(watchdog);
 #endif
 #ifdef SHIBA_WLAN_STATION
 	if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL))

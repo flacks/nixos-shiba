@@ -90,14 +90,20 @@ static bool key_sleep(int fd, int watchdog, int step)
 	int after = time_left();
 	dprintf(logfd, "<5>shiba-ram-init: watchdog step=%d before=%d after=%d\n",
 		step, before, after);
-	return elapsed >= (power ? 1 : 1900) && elapsed <= (power ? 25000 : 8500) &&
-	       after >= (power ? 30 : 45) && after <= before &&
-	       (before - after) * 1000L >= elapsed - 1100 &&
-	       (before - after) * 1000L <= elapsed + 1100 &&
-	       read_attr(WDT "state", "active\n") &&
-	       read_attr(WAKES, power ? "2\n" : "1\n") &&
-	       read_attr("/sys/devices/system/cpu/online", "0-8\n") &&
-	       check_pins(PIN_DRIVER, step);
+	if (elapsed < (power ? 1 : 1900) || elapsed > (power ? 25000 : 8500) ||
+	    after < (power ? 30 : 45) || after > before ||
+	    (before - after) * 1000L < elapsed - 1100 ||
+	    (before - after) * 1000L > elapsed + 1100 ||
+	    !read_attr(WDT "state", "active\n") ||
+	    !read_attr(WAKES, power ? "2\n" : "1\n") ||
+	    !read_attr("/sys/devices/system/cpu/online", "0-8\n") ||
+	    !check_pins(PIN_DRIVER, step))
+		return false;
+#ifdef SHIBA_UFS
+	if (!check_ufs(step))
+		return false;
+#endif
+	return true;
 }
 
 static bool check_power_irq(void)

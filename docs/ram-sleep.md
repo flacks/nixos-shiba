@@ -32,6 +32,8 @@ The [awake side key profile](#awake-side-keys) isolates button input
 from storage, Wi-Fi and system suspend.
 The [Power wake profile](#power-wake-from-suspend-to-idle) woke on the
 physical Power interrupt after a successful timer control.
+The [combined test](#power-wake-with-read-only-ufs) adds UFS device
+sleep and verifies a direct read after each wake.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -47,7 +49,8 @@ excludes USB, CPUIdle and modules. The first nine profiles also
 The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
-Both side button profiles inherit those three exclusions from profile 3.
+Profiles 19 and 20 inherit those three exclusions from profile 3.
+Profile 21 enables read-only block devices and still excludes PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
@@ -228,6 +231,59 @@ idle interval includes the wait for the person pressing Power.
 The normal restart returned to confirmed B with automatic disk unlock,
 Phosh, USB and Wi-Fi. All 36 boot ranges matched. This proves a physical
 wake in the isolated kernel. The installed kernel still disables suspend.
+
+## Power wake with read-only UFS
+
+Profile 21 combines the timer and Power sequence from profile 20 with
+[UFS device sleep](#ufs-device-sleep). The kernel requires Hibern8 and
+device sleep when the RAM side keys have block storage. No disk is
+mounted. The encrypted root stays closed until the installed kernel
+boots again. Keep USB-Cereal attached for the entire test.
+
+```sh
+python3 -IB tests/ram-ufs-pins.py "$linux"
+python3 -IB tests/ram-side-key-pins.py "$linux"
+python3 -IB tests/ram-hibern8.py "$linux" --device-sleep
+python3 -IB tests/ram-ufs.py
+python3 -IB tests/ram-side-keys.py
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --power-wake-ufs "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Use a temporary USB boot. Wait for `shiba-ram-init: start ready` after
+the timer control, press and release Volume Up, then wait five seconds
+and briefly press and release Power. Record through the next kernel
+banner. Check the private capture with
+`python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+
+Both sleeps suspend the storage host. The expected Hibern8 exit counts
+are 0, 1 and 2 before the three reads. At each checkpoint PID 1 checks
+that all four logical units are read-only and the controller reports
+active mode. It reads the same 4096-byte GPT header with direct I/O,
+compares it in RAM and checks that the read counters advanced exactly
+once. Only the result goes to the console.
+
+On the Pixel, the timer control and Power wake both passed. The
+storage device completed both sleep and active commands. The link
+entered and exited Hibern8 twice, with the expected interrupt on
+each transition. The 4096-byte reads matched before sleep, after
+the timer wake and after the Power wake.
+
+| Wake source | First idle check to wake event | Entire freeze request | Hibern8 exits | Watchdog before and after |
+| --- | ---: | ---: | ---: | ---: |
+| Timer | 2015 ms | 2315 ms | 1 | 59 s → 57 s |
+| Power | 5421 ms | 5722 ms | 2 | 59 s → 54 s |
+
+PID 1 refreshed the watchdog eight times while waiting for Volume
+Up. The Power child and the PM core both reported IRQ 20 on this
+boot. The fallback never fired. The time to the Power event includes
+the wait for the press. This test excludes mounted disk filesystems,
+display, touch, Wi-Fi and USB data.
+
+The Pixel restarted normally from confirmed B, unlocked the encrypted
+root automatically and started Phosh and Wi-Fi. The USB echo, Wi-Fi DNS
+and HTTPS checks passed. Both slot records and all 36 boot ranges
+matched the checks before the temporary boot.
 
 ## Read-only UFS setup
 
@@ -699,6 +755,7 @@ Use the kernel revision and builder option for the desired test.
 | Join completion, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-joined-us "$private/firmware" "$work/session"` |
 | Awake side keys, 7.3.11 | `990a79534e3104940b8c3abb8d06402037cf3c61` | `--side-keys` |
 | Power wake, 7.3.11 | `990a79534e3104940b8c3abb8d06402037cf3c61` | `--power-wake` |
+| Power wake with read-only UFS, 7.3.11 | `b3ade498974c7879cda0f74484e1c04e09fcab61` | `--power-wake-ufs` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -807,7 +864,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–20 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–21 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -906,7 +963,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 and 20 from the listed Linux revision
+Clean rebuilds of profiles 19 through 21 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -924,6 +981,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | DHD attachment | 4,415,488 | `a619792df2dd30f208439f983c900432fcac19de43d65df8fd1ac13dde343055` |
 | Awake side keys | 2,433,024 | `3408ba373f6ec4de1a8577f8b8218bdcd1518f252ca831970e86c3a49629bec9` |
 | Power wake | 2,433,024 | `a33eee8235818bc47d09d9f90716c47f189912e9f48a962ce4a2a2419c6574f2` |
+| Power wake with read-only UFS | 2,850,816 | `82f2d3f0b2e70de36b91c00519cfc3c17c896e73bc1bc560c1c9c082b8ad534b` |
 
 ## Handset results
 
@@ -942,7 +1000,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–20 it also checks the duration
+restart. For profiles 2–13 and 16–21 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes
