@@ -1360,10 +1360,15 @@ The [station shutdown tests](wlan-driver.md#shutdown-timing-on-7311)
 also saw two aborts when the normal service stopped during a pending
 join. Both recovered locally. In the [isolated AP comparison](wlan-driver.md#ap-departure-results),
 the only abort occurred on a reconnect with no observed AP authorization.
-All five authorized reconnects left promptly. Next, target the interval
-after supplicant completion while the firmware join is still pending.
-Check whether the AP has authorized the station at that point and
-compare immediate shutdown with the bounded wait in that interval.
+All five authorized reconnects left promptly. The
+[supplicant completion tests](wlan-driver.md#stops-at-supplicant-completion)
+then caught six pending joins. All six finished before the service
+reached the driver. Keep the ordinary stop path unchanged.
+
+One separate final stop showed a second disassociation request 36 µs
+after the first completed. The second request timed out waiting for
+a firmware event. Identify its caller and compare the driver's and
+cfg80211's connection state before attempting to suppress duplicates.
 
 The [queue drain](wlan-driver.md#queue-drain-results),
 [SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and

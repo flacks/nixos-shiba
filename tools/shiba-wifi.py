@@ -93,7 +93,9 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending", "rejoin-stop-wait")
+REJOIN_SAMPLE = ("rejoin-stop-sample", "rejoin-stop-sample-wait")
+REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending",
+               "rejoin-stop-wait", *REJOIN_SAMPLE)
 REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 ACTIONS = REJOIN + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
            "freezer-cycle", "skb-stream", "skb-burst", "stop")
@@ -370,15 +372,19 @@ def rejoin_trial(client, guard, endpoint, invoke, action):
         f'ulimit -c 0\nexec {station_python(client)} -IB - {client}')
     command += {"rejoin-early": "", "rejoin-wait": " --joined",
                 "rejoin-stop": " --stop", "rejoin-stop-ready": " --stop-ready",
-                "rejoin-stop-pending": " --stop-pending", "rejoin-stop-wait": " --stop-wait"}[action]
+                "rejoin-stop-pending": " --stop-pending", "rejoin-stop-wait": " --stop-wait",
+                "rejoin-stop-sample": " --stop-sample",
+                "rejoin-stop-sample-wait": " --stop-sample-wait"}[action]
     report = json.loads(invoke(endpoint + [command], worker))
     stopping = action in REJOIN_STOP
     polling = action != "rejoin-stop-ready"
     keys = {"polls", "elapsed_ms", "issue_us"} if polling else set()
-    if action in ("rejoin-wait", "rejoin-stop-wait"):
+    if action == "rejoin-wait":
         keys.add("join_checks")
-    if action == "rejoin-stop-wait":
-        keys.add("join_seen")
+    if action in ("rejoin-stop-wait", "rejoin-stop-sample-wait"):
+        keys.update(("join_checks", "join_seen"))
+    if action in REJOIN_SAMPLE:
+        keys.add("supplicant_us")
     if stopping:
         keys.update(("stop_us", "stopped_us"))
     if (not isinstance(report, dict) or report.pop("ok", None) is not True or
@@ -388,6 +394,9 @@ def rejoin_trial(client, guard, endpoint, invoke, action):
             ("join_seen" in keys and not (report["join_seen"] == 1 or
                                          (report["join_seen"] == 0 and report["issue_us"] >= 750_000))) or
             (stopping and not 0 < report["stop_us"] < report["stopped_us"] <= (2**64 - 1) // 1000) or
+            (action in REJOIN_SAMPLE and not (
+                report["elapsed_ms"] * 1000 < report["supplicant_us"] <= report["stop_us"] and
+                report["stop_us"] - report["supplicant_us"] < 1_000_000)) or
             (polling and not (1 <= report["polls"] <= 12000 and 0 <= report["elapsed_ms"] < 60000
                               and 0 <= report["issue_us"] < 1_000_000))):
         raise ValueError

@@ -39,6 +39,8 @@ def report(raw, count, online=False, *, stop=None):
         if step == CONNECT:
             require(not times)
             indication = handler = None
+        elif step == CALL and not times and attempts:
+            raise ValueError("Repeated disassociation without an intervening connect request")
         else:
             require(CONNECT in times)
         if step in HANDLERS or step in (RETURN, TIMEOUT, DONE):

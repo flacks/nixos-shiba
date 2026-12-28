@@ -71,7 +71,7 @@ class Rejoin(unittest.TestCase):
 
     def test_service_stop_without_waiting_for_dhcp(self):
         self.stopping()
-        result = cycle(self.s, stop=True)
+        result = cycle(self.s, mode="--stop")
         self.assertEqual(result, dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
                                      stop_us=12000, stopped_us=53000))
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
@@ -81,10 +81,51 @@ class Rejoin(unittest.TestCase):
 
     def test_normal_reconnect_then_stop(self):
         self.stopping()
-        result = cycle(self.s, ready_stop=True)
+        result = cycle(self.s, mode="--stop-ready")
         self.assertEqual(result, dict(ok=True, stop_us=12000, stopped_us=53000))
         self.s.reconnect.assert_called_once_with()
         self.s.stop.assert_called_once_with()
+        self.assertFalse(self.commands)
+
+    def completed_stop(self, wait, *entries):
+        self.stopping()
+        self.clock.clock_gettime_ns.side_effect = [11_000_999, 12_000_000, 53_000_000]
+        old = b"3 4 7 0 0 0 0\n"
+        trace = Mock()
+        trace.read_bytes.side_effect = [old] + [old + entry for entry in entries]
+        mode = "--stop-sample-wait" if wait else "--stop-sample"
+        return cycle(self.s, trace, mode=mode)
+
+    def test_sample_timestamps_supplicant_even_when_join_is_pending(self):
+        result = self.completed_stop(False, b"4 4 1 0 0 0 0\n")
+        self.assertEqual(result, dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
+                                     supplicant_us=11000, stop_us=12000, stopped_us=53000))
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+        self.s.stop.assert_called_once_with()
+
+    def test_sample_wait_uses_matching_join(self):
+        connect = b"4 4 1 0 0 0 0\n"
+        self.clock.monotonic_ns.side_effect = [0, 1, 2, 3, 5_000_003, 5_100_003]
+        result = self.completed_stop(True, connect, connect + b"11500 4 2 0 0 0 0\n")
+        self.assertEqual(result["supplicant_us"], 11000)
+        self.assertEqual((result["join_checks"], result["join_seen"]), (2, 1))
+        self.assertEqual(self.s.associated.call_count, 2)
+        self.s.stop.assert_called_once_with()
+
+    def test_sample_accepts_already_complete_current_join(self):
+        result = self.completed_stop(False, b"4 4 1 0 0 0 0\n5 4 2 0 0 0 0\n")
+        self.assertEqual(result["supplicant_us"], 11000)
+        self.s.stop.assert_called_once_with()
+
+    def test_sample_rejects_stale_supplicant_without_current_connect(self):
+        with self.assertRaises(ValueError):
+            self.completed_stop(False, b"")
+        self.s.stop.assert_not_called()
+
+    def test_stop_mode_requires_matching_trace_selection(self):
+        for mode in ("--stop-sample", "--stop-wait", "--stop-sample-wait", "--bad"):
+            with self.assertRaises(ValueError):
+                cycle(self.s, mode=mode)
         self.assertFalse(self.commands)
 
     def test_pending_stop_requires_fresh_connect(self):
@@ -92,7 +133,7 @@ class Rejoin(unittest.TestCase):
         trace = Mock()
         old = b"3 4 7 0 0 0 0\n"
         trace.read_bytes.side_effect = [old, old, old + b"4 4 1 0 0 0 0\n"]
-        result = cycle(self.s, trace, stop=True)
+        result = cycle(self.s, trace, mode="--stop-pending")
         self.assertEqual(result, dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
                                      stop_us=12000, stopped_us=53000))
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
@@ -106,7 +147,7 @@ class Rejoin(unittest.TestCase):
         trace = Mock()
         trace.read_bytes.side_effect = [old, connect, connect, connect + b"5 4 2 0 0 0 0\n"]
         self.clock.monotonic_ns.side_effect = [0, 1, 2, 5_000_002, 5_100_001]
-        result = cycle(self.s, trace, stop=True, wait_stop=True)
+        result = cycle(self.s, trace, mode="--stop-wait")
         self.assertEqual(result["issue_us"], 5100)
         self.assertEqual((result["join_checks"], result["join_seen"]), (2, 1))
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
@@ -119,7 +160,7 @@ class Rejoin(unittest.TestCase):
         trace = Mock()
         trace.read_bytes.side_effect = [old, connect, connect]
         self.clock.monotonic_ns.side_effect = [0, 1, 750_000_001, 750_000_002]
-        result = cycle(self.s, trace, stop=True, wait_stop=True)
+        result = cycle(self.s, trace, mode="--stop-wait")
         self.assertEqual((result["join_checks"], result["join_seen"]), (1, 0))
         self.s.stop.assert_called_once_with()
 
@@ -130,7 +171,7 @@ class Rejoin(unittest.TestCase):
         trace = Mock()
         trace.read_bytes.side_effect = [old, connect, connect[1:]]
         with self.assertRaises(ValueError):
-            cycle(self.s, trace, stop=True, wait_stop=True)
+            cycle(self.s, trace, mode="--stop-wait")
         self.s.stop.assert_not_called()
 
     def test_pending_stop_skips_completed_join(self):
@@ -139,7 +180,7 @@ class Rejoin(unittest.TestCase):
         old = b"3 4 7 0 0 0 0\n"
         trace.read_bytes.side_effect = [old, old + b"4 4 1 0 0 0 0\n5 4 2 0 0 0 0\n"]
         with self.assertRaises(ValueError):
-            cycle(self.s, trace, stop=True)
+            cycle(self.s, trace, mode="--stop-pending")
         self.s.stop.assert_not_called()
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
 
@@ -149,7 +190,7 @@ class Rejoin(unittest.TestCase):
         trace.read_bytes.return_value = b"3 4 7 0 0 0 0\n"
         self.clock.monotonic_ns.side_effect = [0, 60_000_000_000]
         with self.assertRaises(ValueError):
-            cycle(self.s, trace, stop=True)
+            cycle(self.s, trace, mode="--stop-pending")
         self.s.stop.assert_not_called()
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
 
@@ -157,7 +198,7 @@ class Rejoin(unittest.TestCase):
         self.stopping()
         self.s.defaults.return_value = [{"dev": "wlan0"}]
         with self.assertRaises(ValueError):
-            cycle(self.s, stop=True)
+            cycle(self.s, mode="--stop")
         self.s.stop.assert_called_once_with()
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
 
@@ -186,14 +227,14 @@ class Rejoin(unittest.TestCase):
         self.stopping()
         self.s.stop.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
-            cycle(self.s, stop=True)
+            cycle(self.s, mode="--stop")
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
 
     def test_stop_refuses_socket_change(self):
         self.stopping()
         self.s.reconnect.side_effect = lambda: setattr(self.path.stat.return_value, "st_ino", 33)
         with self.assertRaises(ValueError):
-            cycle(self.s, ready_stop=True)
+            cycle(self.s, mode="--stop-ready")
         self.s.stop.assert_not_called()
 
     def test_required_guards(self):
@@ -230,7 +271,7 @@ class Rejoin(unittest.TestCase):
         trace.read_bytes.side_effect = [old, pending, pending + b"6 4 2 0 0 0 0\n"]
         self.clock.monotonic_ns.side_effect = [0, 5_000_000, 11_000_000, 11_040_000,
                                                16_040_000, 16_090_000]
-        self.assertEqual(cycle(self.s, trace), dict(ok=True, polls=2, elapsed_ms=11,
+        self.assertEqual(cycle(self.s, trace, mode="--joined"), dict(ok=True, polls=2, elapsed_ms=11,
                                                   issue_us=5090, join_checks=2))
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"] * 2)
 
@@ -250,7 +291,7 @@ class Rejoin(unittest.TestCase):
         trace.read_bytes.return_value = b"3 4 7 0 0 0 0\n"
         self.clock.monotonic_ns.side_effect = [0, 1, 2, 1_000_000_002]
         with self.assertRaises(ValueError):
-            cycle(self.s, trace)
+            cycle(self.s, trace, mode="--joined")
         self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
 
     def test_no_late_disconnect_after_clock_gap(self):

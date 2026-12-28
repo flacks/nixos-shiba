@@ -172,6 +172,19 @@ class Relay(unittest.TestCase):
             self.assertTrue(self.endpoint.call_args.args[0][-1].endswith(str(CLIENT) + flag))
         self.get.assert_not_called()
 
+    def test_supplicant_stop_times(self):
+        record = dict(ok=True, polls=50, elapsed_ms=300, issue_us=105,
+                      supplicant_us=980000, stop_us=990000, stopped_us=1700000)
+        for mode, extra in [("stop-sample", {}), ("stop-sample-wait", dict(join_checks=1, join_seen=1))]:
+            op = "rejoin-" + mode
+            data = record | extra
+            for value in (0, True, 990001, -1, 1, 990000.0):
+                with self.assertRaises(ValueError):
+                    self.early(dict(data, supplicant_us=value), operation=op)
+            self.assertEqual(self.early(data, operation=op)["supplicant_us"], 980000)
+            self.assertTrue(self.endpoint.call_args.args[0][-1].endswith(" --" + mode))
+        self.get.assert_not_called()
+
     def test_wait_stop_report(self):
         op = "rejoin-stop-wait"
         data = dict(ok=True, polls=50, elapsed_ms=300, issue_us=140000,

@@ -303,6 +303,14 @@ and the supplicant before lowering the interface.
   expiry). A clean pending trace at expiry still leads to a stop.
   An unrelated event, a changed trace or a replaced socket fails the
   test. This delay is confined to the temporary observer test.
+* `station rejoin-stop-sample` and `station rejoin-stop-sample-wait`
+  poll for supplicant completion every 5 ms. Both report the phone's
+  boot time in microseconds (`supplicant_us`) immediately after the first
+  positive status check. Both require a fresh driver connect request.
+  The first proceeds directly to shutdown. The second applies the same
+  750 ms join check as `rejoin-stop-wait`, starting at supplicant
+  completion. Keep samples where the join callback has already run
+  as controls.
 
 The worker checks that the unit is inactive, the same interface is down
 and the profile, socket, address, default route and DNS servers are gone.
@@ -311,7 +319,7 @@ SSH firewall rules. The station stays stopped. Collect the trace before
 running `station online` to restore service. Check traffic in both
 directions after each restart.
 
-All four actions return `stop_us` and `stopped_us` on the driver's boot clock.
+All six actions return `stop_us` and `stopped_us` on the driver's boot clock.
 Pass those values to the reader with the cumulative disconnect count.
 The first shutdown round on a fresh boot has two disconnects.
 
@@ -357,6 +365,16 @@ It reads a JSON object on standard input with the following fields.
 * `cutoff_ns` is a host monotonic timestamp at least ten seconds after
   service stop completion, before another connection or AP teardown.
   Check the AP station table separately before starting another round.
+* For a supplicant sample, copy the worker's `supplicant_us` into the
+  top level of the input. Omit this field for other triggers.
+
+With a sample, the reader also reports `auth_to_sample_ms` and
+`auth_to_stop_ms`. Positive bounds put the AP authorization report
+before the corresponding phone timestamp. A range crossing zero
+leaves their order unresolved. Both values are null if there was no
+second AP authorization. The phone clock alone gives
+`join_to_sample_us`. A negative value puts the firmware callback after
+the sample. A missing callback gives null.
 
 The reader allows 1 ms of relative drift per second. It bounds event
 arrival relative to both the driver request and its return, rejecting
@@ -402,9 +420,55 @@ disassociation. All six rounds left the AP station table empty after
 passed bidirectional TCP after every stop.
 
 The three waits all saw the callback. The 750 ms fallback remains
-covered by host tests only. These results leave open what happens
-when the AP has already authorized the Pixel and the driver still has
-a pending join. Keep the wait confined to the test worker.
+covered by host tests only. Keep the wait confined to the test worker.
+
+#### Stops at supplicant completion
+
+Two more 7.3.11 USB boots used the same AP, kernel and host delays as
+the [earlier comparison](#ap-departure-results). Both modes now start
+at the first observed `COMPLETED` status. All times are milliseconds.
+Positive values in the AP column mean the workstation reported
+authorization before shutdown began. A positive join-to-stop interval
+means the driver had already seen join success when shutdown began.
+
+| Boot | Host delay | Mode | Sample to join | AP report to stop | Join to stop | Stop to disassociation |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 630 | Immediate | 36.847 | −11.433 to −9.184 | −34.852 | 348.218 |
+| 1 | 960 | Wait | 7.342 | 6.415 to 8.548 | 1.420 | 310.126 |
+| 1 | 1030 | Immediate | 22.915 | 7.114 to 12.371 | −20.577 | 1772.775 |
+| 2 | 630 | Wait | 5.564 | 7.482 to 10.244 | 3.371 | 515.339 |
+| 2 | 960 | Immediate | 20.521 | −2.173 to 1.180 | −18.218 | 876.629 |
+| 2 | 1030 | Wait | 26.819 | 34.385 to 39.594 | 7.350 | 1719.437 |
+
+The third round of boot 1 caught an AP authorization report before
+shutdown while firmware join success was still pending. The join
+callback ran 20.577 ms into shutdown. By the time DHD requested
+disassociation, the callback had already run in every round.
+All six AP departure reports arrived within 4.2 ms of that request.
+The AP station table was empty after each stop. All six restarts
+passed bidirectional TCP on the original interface. These observations
+give no reason to delay normal station shutdown. They leave open the
+case where the driver itself starts disassociation before the join
+callback.
+
+**The separate final stop on boot 1 failed the trace check.** After
+the last successful traffic check, the driver received a normal
+link-down event and finished disconnecting. It issued another
+`WLC_DISASSOC` on the same interface 36 µs later, with no intervening
+connect. The second ioctl returned success in 5.229 ms. The driver
+recorded a timeout 1123.975 ms after issuing that request, then
+returned success. The AP reported one departure, its station table
+was empty and systemd reported a successful stop. The reader rejects
+the full trace even when the OS reports success.
+
+On boot 2 the final stop produced one disassociation and no timeout.
+The trace records the outer ioctl and a local wait for the disconnect
+event. It cannot identify which caller requested the second disconnect
+on boot 1. A follow-up observer should record the reason code and
+compare DHD's connected, connecting and active profile flags with
+cfg80211's connected and nonempty SSID flags at both calls. Record
+only flags and numeric identifiers. Leave network names and addresses
+out of the trace.
 
 #### Shutdown timing on 7.3.11
 

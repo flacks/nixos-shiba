@@ -144,6 +144,18 @@ class TestRejoin(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(raw, 2)
 
+    def test_second_disassociation_without_connect(self):
+        # An extra call after the AP has already reported departure must
+        # fail even if the first disconnect and both ioctl returns were OK.
+        steps = [1, 2, 3, 4, 5, 7]
+        for extra in ([3, 4, 6, 7], [3, 4, 5, 7], [3]):
+            for count in (1, 2):
+                with self.assertRaisesRegex(ValueError, "Repeated disassociation"):
+                    report(trace(steps + extra), count)
+        with self.assertRaisesRegex(ValueError, "Inconsistent"):
+            report(trace([3, 4, 6, 7]), 1)
+        self.assertEqual(report(trace(steps * 2), 2)["timeouts"], 0)
+
     def test_late_join_timeout(self):
         raw = trace([1, 3, 2, 4, 6, 7])
         result = report(raw, 1)

@@ -69,10 +69,16 @@ def shutdown(s, index):
     return dict(ok=True, stop_us=start, stopped_us=end)
 
 
-def cycle(s, trace=None, *, stop=False, ready_stop=False, wait_stop=False):
-    require(not ready_stop or (trace is None and not stop))
-    pending = trace is not None and stop
-    require(not wait_stop or pending)
+PENDING = ("--stop-pending", "--stop-wait")
+SAMPLE = ("--stop-sample", "--stop-sample-wait")
+TRACED = ("--joined", *PENDING, *SAMPLE)
+
+
+def cycle(s, trace=None, *, mode=None):
+    require(mode in (None, "--stop", "--stop-ready", *TRACED))
+    require((trace is not None) == (mode in TRACED))
+    stop = mode not in (None, "--joined")
+    wait_stop = mode in ("--stop-wait", "--stop-sample-wait")
     require(any(dev == "usb0" and ip.ip in s.USB for dev, _, ip in s.addresses()))
     original = service(s)
     socket_id = control(s)
@@ -81,7 +87,7 @@ def cycle(s, trace=None, *, stop=False, ready_stop=False, wait_stop=False):
     def check():
         require(service(s) == original and control(s) == socket_id)
 
-    if ready_stop:
+    if mode == "--stop-ready":
         s.reconnect()
         require(control(s) == socket_id)
         return shutdown(s, original[1])
@@ -121,7 +127,7 @@ def cycle(s, trace=None, *, stop=False, ready_stop=False, wait_stop=False):
         polls = 0
         while True:
             require(control(s) == socket_id)
-            if pending:
+            if mode in PENDING:
                 current = trace.read_bytes()
                 triggered = current != previous
                 if triggered:
@@ -129,6 +135,10 @@ def cycle(s, trace=None, *, stop=False, ready_stop=False, wait_stop=False):
                     require(not joined_after(previous, current, original[1]))
             else:
                 triggered = s.associated()
+                if triggered and mode in SAMPLE:
+                    # Timestamp the first COMPLETED reply before checking the
+                    # trace. JOIN can race that read in either direction.
+                    sample = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000
             seen = time.monotonic_ns()
             polls += 1
             require(polls <= 12_000 and 0 <= seen - start < 60_000_000_000)
@@ -148,7 +158,10 @@ def cycle(s, trace=None, *, stop=False, ready_stop=False, wait_stop=False):
                 if joined or elapsed >= 750_000_000:
                     break
                 time.sleep(0.005)
-        elif trace is not None and not stop:
+        elif mode in SAMPLE:
+            # Require a new CONNECT. A JOIN may already be on the trace.
+            joined_after(previous, trace.read_bytes(), original[1])
+        elif mode == "--joined":
             while True:
                 checks += 1
                 require(checks <= 200 and time.monotonic_ns() - seen < 1_000_000_000)
@@ -173,9 +186,12 @@ def cycle(s, trace=None, *, stop=False, ready_stop=False, wait_stop=False):
             restore()
     result.update(polls=polls, elapsed_ms=(seen - start) // 1_000_000,
                   issue_us=(issue - seen) // 1_000)
+    if mode in SAMPLE:
+        require(0 < sample <= result["stop_us"])
+        result["supplicant_us"] = sample
     if wait_stop:
         result.update(join_checks=checks, join_seen=int(joined))
-    elif trace is not None and not stop:
+    elif mode == "--joined":
         result["join_checks"] = checks
     return result
 
@@ -187,17 +203,14 @@ def main():
     require(len(sys.argv) in (2, 3) and re.fullmatch(
         r"/nix/store/[a-z0-9]{32}-shiba-station-tools/bin/shiba-station", sys.argv[1]))
     mode = sys.argv[2] if len(sys.argv) == 3 else None
-    pending = ("--stop-pending", "--stop-wait")
-    require(mode in (None, "--joined", "--stop", "--stop-ready", *pending))
     require(Path("/").stat().st_dev == Path("/dev/mapper/mobile-root").stat().st_rdev)
     s = SimpleNamespace(**runpy.run_path(sys.argv[1]))
     s.runtime()
     with (s.RUN / "provision.lock").open("a") as provision, (s.RUN / "lock").open("a") as lock:
         for fd in (provision, lock):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        trace = Path("/sys/kernel/shiba_wifi_rejoin") if mode in ("--joined", *pending) else None
-        print(json.dumps(cycle(s, trace, stop=mode in ("--stop", *pending),
-                               ready_stop=mode == "--stop-ready", wait_stop=mode == "--stop-wait")))
+        trace = Path("/sys/kernel/shiba_wifi_rejoin") if mode in TRACED else None
+        print(json.dumps(cycle(s, trace, mode=mode)))
 
 
 if __name__ == "__main__":

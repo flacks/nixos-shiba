@@ -6,6 +6,9 @@ import json
 import sys
 
 
+UNSET = object()
+
+
 def require(ok):
     if not ok:
         raise ValueError("Inconsistent AP observation")
@@ -52,7 +55,7 @@ def clock(before, after):
     return window
 
 
-def report(stop, events, before, after, cutoff_ns):
+def report(stop, events, before, after, cutoff_ns, *, supplicant_us=UNSET):
     """Use the validated driver report and one round of live hostapd events."""
     window = clock(before, after)
     number(cutoff_ns, 1)
@@ -83,21 +86,45 @@ def report(stop, events, before, after, cutoff_ns):
     offline_ns = cutoff_ns - window(end)[1]
     require(offline_ns >= 10_000_000_000)
 
-    call_bounds, done_bounds = window(call), window(done)
-    span = max(hi - lo for lo, hi in (call_bounds, done_bounds))
-    require(span <= 40_000_000)
-
-    def observed(bounds):
-        if len(stamps) < 4:
-            return None
-        lo, hi = bounds
+    def interval(lo, hi):
         # Round outwards to a microsecond. Bounds apply to line arrival,
         # not the earlier radio transmission or hostapd's processing time.
-        return [(stamps[3] - hi) // 1000 / 1000, (stamps[3] - lo + 999) // 1000 / 1000]
+        return [lo // 1000 / 1000, (hi + 999) // 1000 / 1000]
+
+    def until_leave(bounds):
+        lo, hi = bounds
+        return interval(stamps[3] - hi, stamps[3] - lo) if len(stamps) == 4 else None
+
+    def since_auth(bounds):
+        lo, hi = bounds
+        return interval(lo - stamps[2], hi - stamps[2]) if len(stamps) >= 3 else None
+
+    call_bounds, done_bounds = window(call), window(done)
+    bounds = [call_bounds, done_bounds]
+    extra = {}
+    if supplicant_us is not UNSET:
+        require(connect <= number(supplicant_us, 1) <= start)
+        sample_bounds, stop_bounds = window(supplicant_us), window(start)
+        bounds.extend((sample_bounds, stop_bounds))
+        require("join_to_stop_us" in timing and "join_to_call_us" in last)
+        delay, delay_call = timing["join_to_stop_us"], last["join_to_call_us"]
+        join_to_sample = None
+        if delay is None:
+            require(delay_call is None)
+        else:
+            require(type(delay) is int and type(delay_call) is int)
+            join = start - delay
+            require(connect <= join <= done and join == call - delay_call)
+            join_to_sample = supplicant_us - join
+        extra = dict(auth_to_sample_ms=since_auth(sample_bounds),
+                     auth_to_stop_ms=since_auth(stop_bounds), join_to_sample_us=join_to_sample)
+
+    span = max(hi - lo for lo, hi in bounds)
+    require(span <= 40_000_000)
 
     return dict(state={2: "not-authorized", 3: "missing-departure", 4: "departed"}[len(stamps)],
-                call_to_leave_ms=observed(call_bounds), done_to_leave_ms=observed(done_bounds),
-                clock_span_ms=(span + 999) // 1000 / 1000, offline_ms=offline_ns // 1000 / 1000)
+                call_to_leave_ms=until_leave(call_bounds), done_to_leave_ms=until_leave(done_bounds),
+                clock_span_ms=(span + 999) // 1000 / 1000, offline_ms=offline_ns // 1000 / 1000, **extra)
 
 
 if __name__ == "__main__":

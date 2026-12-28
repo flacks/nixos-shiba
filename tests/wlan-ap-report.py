@@ -43,6 +43,66 @@ def trial(host=700_000 * MS, ppm=0):
 
 
 class TestAPReport(unittest.TestCase):
+    def test_legacy_fields(self):
+        self.assertEqual(report(**trial()), dict(
+            state="departed", call_to_leave_ms=[22.209, 23.69],
+            done_to_leave_ms=[-47.721, -46.38], clock_span_ms=1.481,
+            offline_ms=10399.299))
+
+    def test_authorization_relative_to_sample_and_stop(self):
+        for ppm in (-850, 0, 950):
+            for sample in (1900, 1940, 1950, 1960, 1970, 2000):
+                data = trial(ppm=ppm)
+                result = report(**data, supplicant_us=PHONE // 1000 + sample * 1000)
+                self.assertEqual(result["join_to_sample_us"], (sample - 1950) * 1000)
+                for key, delay in (("auth_to_sample_ms", sample - 1960), ("auth_to_stop_ms", 40)):
+                    lo, hi = result[key]
+                    self.assertLessEqual(lo, delay * (1 + ppm / MS))
+                    self.assertGreaterEqual(hi, delay * (1 + ppm / MS))
+                    self.assertLess(hi - lo, 3)
+
+    def test_missing_events_and_late_join(self):
+        data = trial()
+        data["supplicant_us"] = data["stop"]["stop_us"] - 5000
+        timing, last = data["stop"]["stop"], data["stop"]["attempts"][-1]
+        for delay in (None, -3000, 0):
+            timing["join_to_stop_us"] = delay
+            last["join_to_call_us"] = None if delay is None else delay + timing["stop_to_call_us"]
+            for count in (2, 3, 4):
+                result = report(**dict(data, events=data["events"][:count]))
+                self.assertEqual(result["join_to_sample_us"], None if delay is None else delay - 5000)
+                for key in ("auth_to_sample_ms", "auth_to_stop_ms"):
+                    self.assertEqual(result[key] is None, count == 2)
+
+    def test_invalid_sample_or_join(self):
+        data = trial()
+        stop = data["stop"]["stop_us"]
+        for sample in (stop - 100001, stop + 1, True, float(stop), None):
+            with self.assertRaises(ValueError):
+                report(**data, supplicant_us=sample)
+        for delay in (True, 50001, None, 50000.0):
+            data["stop"]["stop"]["join_to_stop_us"] = delay
+            with self.assertRaises(ValueError):
+                report(**data, supplicant_us=stop)
+
+    def test_clock_uncertainty_at_sample(self):
+        data = trial()
+        # Keep the call close to the last batch. Put the sample and
+        # stop request 30 seconds from either batch, with excessive drift.
+        shift = 30_000 * MS
+        for key, delta in (("before", -shift), ("after", shift)):
+            data[key] = [[n + delta for n in row] for row in data[key]]
+        data["cutoff_ns"] += shift
+        data["events"][-1][1] += shift
+        stop = data["stop"]
+        for field in ("stop_duration_us", "stop_to_call_us"):
+            stop["stop"][field] += shift // 1000
+        for field in ("connect_to_call_us", "join_to_call_us"):
+            stop["attempts"][-1][field] += shift // 1000
+        self.assertLess(report(**data)["clock_span_ms"], 3)
+        with self.assertRaises(ValueError):
+            report(**data, supplicant_us=stop["stop_us"] - 10_000)
+
     def test_arrival_bracket_includes_actual_times(self):
         for host in (1000 * MS, 700_000 * MS):
             for ppm in (-850, 0, 950):
@@ -117,6 +177,11 @@ class TestAPReport(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout), report(**data))
         self.assertNotIn(str(PHONE).encode(), result.stdout)
+        data["supplicant_us"] = data["stop"]["stop_us"] - 5000
+        result = cli(data)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout), report(**data))
+        self.assertNotIn(str(data["supplicant_us"]).encode(), result.stdout)
         result = cli(dict(data, private_identifier="private_payload"))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
