@@ -19,6 +19,11 @@ notes = fixture["notes"]
 profile = wifi["station"]("test-only", "synthetic-profile", False)
 online = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 START = b"shiba wlan: activation complete\n"
+PATH_MARKER = b"shiba_skb_path\0"
+STREAM = b"AF_UNIX rounds=4096 sendmsg=8192 bytes=12288000\n"
+COUNTS = (b"before direct=200 empty=3 fallback=1\n"
+          b"all direct=8496 empty=17 fallback=4\n"
+          b"task direct=8181 empty=10 fallback=1\n")
 PKTID_MARKER = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
 BATCH_MARKER = b"shiba wlan: rx batch mapped=%u empty=%u tail=%u\n"
 DRAIN_MARKER = (b"shiba wlan: packet drain refs=%d packets=%d pool=%u pending=%u "
@@ -186,9 +191,13 @@ class FreezerRelay(unittest.TestCase):
         for debug in (False, True):
             with self.subTest(debug=debug):
                 self.stream_kernel(debug)
-                invoke = Mock(side_effect=[notes, b"AF_UNIX rounds=4096 sendmsg=8192 bytes=12288000\n"])
+                invoke = Mock(side_effect=[notes, STREAM if debug else STREAM + COUNTS])
                 result = self.cycle("skb-stream", invoke)
-                self.assertEqual(result, {"slab_checks": debug, "sendmsg": 8192, "bytes": 12288000})
+                expected = {"slab_checks": debug, "sendmsg": 8192, "bytes": 12288000}
+                if not debug:
+                    expected.update(direct=8181, empty=10, fallback=1, all_direct=8496,
+                                    all_empty=17, all_fallback=4)
+                self.assertEqual(result, expected)
                 command, payload = invoke.call_args.args
                 self.assertIn(interpreter + " -IB -", command[-1])
                 self.assertIn("test -w /sys/kernel/shiba_wifi_awake", command[-1])
@@ -198,12 +207,50 @@ class FreezerRelay(unittest.TestCase):
                 self.assertEqual(payload, (fixture["TOOLS"] / "shiba-wlan-slab.py").read_bytes())
                 self.get.assert_not_called()
 
+    def test_burst_header_and_kernel(self):
+        self.stream_kernel(True)
+        with self.assertRaises(ValueError):
+            self.cycle("skb-burst", Mock(side_effect=[notes, STREAM]))
+        self.stream_kernel(False)
+        with self.assertRaises(ValueError):
+            self.cycle("skb-burst", Mock(side_effect=[notes, STREAM + COUNTS]))
+        burst = STREAM.replace(b"AF_UNIX ", b"AF_UNIX depth=32 ")
+        invoke = Mock(side_effect=[notes, burst + COUNTS])
+        result = self.cycle("skb-burst", invoke)
+        self.assertEqual(result["depth"], 32)
+        self.assertEqual(result["empty"], 10)
+        self.assertTrue(invoke.call_args.args[0][-1].endswith(" --control --burst"))
+        self.get.assert_not_called()
+
     def stream_kernel(self, debug):
         extra = b'CONFIG_CMDLINE="rdinit=/init"\n'
         if debug:
             extra = b'CONFIG_SLUB_DEBUG=y\nCONFIG_CMDLINE="rdinit=/init slab_debug=F,kmalloc-2k"\n'
         self.config.write_bytes(self.enabled + extra)
-        self.base.write("Image", observer_image() + (b"slab_debug=F,kmalloc-2k" if debug else b""))
+        self.base.write("Image", observer_image() + (b"slab_debug=F,kmalloc-2k" if debug else PATH_MARKER))
+
+    def test_stream_path_marker(self):
+        for debug, marker in ((False, b""), (False, PATH_MARKER * 2),
+                              (True, b"slab_debug=F,kmalloc-2k" + PATH_MARKER)):
+            with self.subTest(debug=debug, marker=marker):
+                self.stream_kernel(debug)
+                self.base.write("Image", observer_image() + marker)
+                invoke = Mock(side_effect=[notes])
+                with self.assertRaises(ValueError):
+                    self.cycle("skb-stream", invoke)
+                invoke.assert_called_once()
+        self.get.assert_not_called()
+
+    def test_refuse_bad_path_counts(self):
+        self.stream_kernel(False)
+        for counts in (b"", COUNTS[:-1], COUNTS + b"extra\n", COUNTS * 2,
+                       COUNTS.replace(b"8496", b"8380"), COUNTS.replace(b"17", b"12"),
+                       COUNTS.replace(b"8181", b"8180"), COUNTS.replace(b"8181", b"8182"),
+                       COUNTS.replace(b"8496", b"08496"), COUNTS.replace(b"8496", str(2**64).encode()),
+                       COUNTS.replace(b"fallback=4", b"fallback=1"), COUNTS.replace(b"task ", b"all ")):
+            with self.subTest(counts=counts), self.assertRaises(ValueError):
+                self.cycle("skb-stream", Mock(side_effect=[notes, STREAM + counts]))
+        self.get.assert_not_called()
 
     def test_refuse_stream_profile_mismatch(self):
         self.stream_kernel(True)
@@ -224,7 +271,7 @@ class FreezerRelay(unittest.TestCase):
     def test_refuse_partial_stream_result(self):
         self.stream_kernel(True)
         for reply in (b"", b"AF_UNIX rounds=4096 sendmsg=8191 bytes=12288000\n",
-                      b"AF_UNIX rounds=4096 sendmsg=8192 bytes=12288000\nextra"):
+                      STREAM + b"extra", STREAM + COUNTS):
             with self.assertRaises(ValueError):
                 self.cycle("skb-stream", Mock(side_effect=[notes, reply]))
         self.get.assert_not_called()

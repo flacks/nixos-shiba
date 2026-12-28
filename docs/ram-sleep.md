@@ -906,7 +906,7 @@ takes `outstanding_lock` under the host lock in the callbacks and
 checks ordinary and PM request admission. The host model covers failed
 transitions. The handset exercised successful callbacks only.
 
-Investigate the post-reassociation panic before attempting a power
+Investigate the post-reassociation panics before attempting a power
 change on a mounted root. The first WLUN boot faulted while allocating
 a packet buffer for a local socket send. The previous kernel passed a
 control cycle. A second boot of the same WLUN image passed the checks
@@ -919,10 +919,18 @@ in that series kept UFS powered and produced no new UFS commands during
 the holds. The ID checks end when the driver returns or reclaims a
 buffer. Two [local socket tests](wlan-driver.md#local-socket-results)
 then verified 163,840 sends across 14 more freezes with UFS powered.
-The panic remains unexplained. SLUB consistency checks bypass the
-ordinary per-CPU cache. Before changing storage power, count which
-path supplies 2 KiB socket buffers on the ordinary allocator during
-reassociation.
+
+The [ordinary allocator test](wlan-driver.md#ordinary-allocator-results)
+hit a second panic during transmit completion after the first thaw.
+The allocator read an invalid pointer from a spare batch while making
+room for another object. The stack does not identify the writer. Both
+failures occurred after reassociation with UFS still powered.
+
+Use a RAM root for the next comparison. Start with Wi-Fi traffic and
+the local socket workloads before and after a radio restart. Keep UFS
+powered and the installed root closed. Check the spare batch when it
+is set aside and again before draining it. That can distinguish a bad
+entry at insertion from a later change without logging buffer addresses.
 
 The test phone's system target is UFS level 5, device power-down and
 link off. Changing the target to level zero would still reach the

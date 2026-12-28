@@ -212,8 +212,11 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
     symbols = {}
+    path_readers = []
     for line in (kernel / "System.map").read_text().splitlines():
-        address, _, name = line.split()[:3]
+        address, kind, name = line.split()[:3]
+        if name == "shiba_path_read":
+            path_readers.append(kind)
         symbols[name] = int(address, 16)
 
     def offset(name):
@@ -368,6 +371,13 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         offset("shiba_rx_drain")
     if (b"slab_debug=F,kmalloc-2k" in raw) != wlan_slab:
         raise ValueError("Unexpected WLAN slab checks")
+    paths = wlan_freezer and not wlan_slab
+    if (b"shiba_skb_path\0" in raw) != paths:
+        raise ValueError("Unexpected skb path marker")
+    if path_readers != (["t"] if paths else []):
+        raise ValueError("Unexpected skb path reader")
+    if paths:
+        offset("shiba_path_read")
     for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
                  "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
                  "shiba_ufs_check_freeze"):

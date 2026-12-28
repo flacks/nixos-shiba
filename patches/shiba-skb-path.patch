@@ -1,0 +1,282 @@
+diff --git a/include/linux/shiba_skb_path.h b/include/linux/shiba_skb_path.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c3108fce3cb290c69b780aa3bc0eec9a672b0e5
+--- /dev/null
++++ b/include/linux/shiba_skb_path.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SHIBA_SKB_PATH_H
++#define _LINUX_SHIBA_SKB_PATH_H
++
++#include <linux/slab.h>
++#include <linux/sizes.h>
++
++/* Only the USB task-freezer build with ordinary per-CPU sheaves. */
++#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) && !defined(CONFIG_SLUB_DEBUG)
++#define SHIBA_SKB_PATH
++void *shiba_skb_head_noprof(gfp_t flags, int node, unsigned long caller,
++			    kmalloc_token_t token);
++#endif
++#endif
+diff --git a/mm/shiba-skb-path.h b/mm/shiba-skb-path.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..abbe27ff720792f475ab003eab3c83d90d3e3cb5
+--- /dev/null
++++ b/mm/shiba-skb-path.h
+@@ -0,0 +1,126 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included only by the Shiba USB test build of slub.c. */
++#include <linux/sched/task.h>
++
++static atomic64_t shiba_all[SHIBA_PATHS];
++static DEFINE_SPINLOCK(shiba_reader_lock);
++static struct task_struct *shiba_reader;
++static u64 shiba_task[SHIBA_PATHS];
++
++static void shiba_path_record(enum shiba_path path)
++{
++	atomic64_inc(&shiba_all[path]);
++	if (path == SHIBA_BAD)
++		pr_err_once("shiba skb: unexpected 2 KiB allocation\n");
++
++	/* A socket send can sleep and migrate. Exclude unrelated IRQ work. */
++	if (!in_task() || READ_ONCE(shiba_reader) != current)
++		return;
++	spin_lock(&shiba_reader_lock);
++	if (shiba_reader == current)
++		shiba_task[path]++;
++	spin_unlock(&shiba_reader_lock);
++}
++
++/*
++ * Follow the same path as __kmalloc_node_track_caller_noprof(). Keep
++ * provenance on this call's stack, including across sheaf replacement.
++ * Only inspect page metadata. Never follow or expose buffer contents.
++ */
++void *shiba_skb_head_noprof(gfp_t flags, int node, unsigned long caller,
++			    kmalloc_token_t token)
++{
++	enum shiba_path path = SHIBA_OTHER;
++	const struct slab_alloc_context ac = {
++		.caller_addr = caller,
++		.orig_size = SZ_2K,
++		.alloc_flags = SLAB_ALLOC_DEFAULT,
++		.shiba = &path,
++	};
++	struct slab *slab;
++	void *ret;
++
++	ret = __do_kmalloc_node(NULL, flags, node, token, &ac);
++	if (!ret) {
++		path = SHIBA_MISS;
++	} else if (path != SHIBA_OTHER) {
++		slab = IS_ALIGNED((unsigned long)ret, SZ_2K) &&
++		       virt_addr_valid(ret) ? virt_to_slab(ret) : NULL;
++		if (!slab || slab->slab_cache != kmalloc_slab(SZ_2K, NULL, flags,
++							      token, ac.alloc_flags))
++			path = SHIBA_BAD;
++	}
++	shiba_path_record(path);
++	return ret;
++}
++
++/* Only one reader. Keep the task alive even if it hands off the fd. */
++static int shiba_path_open(struct inode *inode, struct file *file)
++{
++	int ret = 0;
++
++	spin_lock(&shiba_reader_lock);
++	if (shiba_reader) {
++		ret = -EBUSY;
++	} else {
++		memset(shiba_task, 0, sizeof(shiba_task));
++		get_task_struct(current);
++		WRITE_ONCE(shiba_reader, current);
++	}
++	spin_unlock(&shiba_reader_lock);
++	return ret;
++}
++
++static int shiba_path_release(struct inode *inode, struct file *file)
++{
++	struct task_struct *reader;
++
++	spin_lock(&shiba_reader_lock);
++	reader = shiba_reader;
++	WRITE_ONCE(shiba_reader, NULL);
++	spin_unlock(&shiba_reader_lock);
++	put_task_struct(reader);
++	return 0;
++}
++
++static int shiba_path_row(char *buf, size_t len, const char *label, const u64 *v)
++{
++	return scnprintf(buf, len, "%s direct=%llu empty=%llu fallback=%llu other=%llu miss=%llu bad=%llu\n",
++			 label, v[SHIBA_DIRECT], v[SHIBA_EMPTY], v[SHIBA_FALLBACK],
++			 v[SHIBA_OTHER], v[SHIBA_MISS], v[SHIBA_BAD]);
++}
++
++static ssize_t shiba_path_read(struct file *file, char __user *dst,
++			       size_t size, loff_t *pos)
++{
++	u64 totals[SHIBA_PATHS];
++	char buf[512];
++	int i, len;
++
++	if (READ_ONCE(shiba_reader) != current)
++		return -EPERM;
++	if (*pos)
++		return 0;
++
++	/* Independent monotonic totals. The caller takes one full sample. */
++	for (i = 0; i < SHIBA_PATHS; i++)
++		totals[i] = atomic64_read(&shiba_all[i]);
++	len = shiba_path_row(buf, sizeof(buf), "all", totals);
++	len += shiba_path_row(buf + len, sizeof(buf) - len, "task", shiba_task);
++	if (size < len)
++		return -EINVAL;
++	return simple_read_from_buffer(dst, size, pos, buf, len);
++}
++
++static const struct proc_ops shiba_path_ops = {
++	.proc_open = shiba_path_open,
++	.proc_read = shiba_path_read,
++	.proc_lseek = default_llseek,
++	.proc_release = shiba_path_release,
++};
++
++static int __init shiba_path_init(void)
++{
++	return proc_create("shiba_skb_path", 0400, NULL, &shiba_path_ops) ? 0 : -ENOMEM;
++}
++late_initcall(shiba_path_init);
+diff --git a/mm/slub.c b/mm/slub.c
+index 544cff39762c5abb9885aaaf4c6b22d31db0b10f..db63578d802027ed49d52fd67fa6c3bf0b27b119 100644
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -20,6 +20,7 @@
+ #include <linux/swab.h>
+ #include <linux/bitops.h>
+ #include <linux/slab.h>
++#include <linux/shiba_skb_path.h>
+ #include "slab.h"
+ #include <linux/vmalloc.h>
+ #include <linux/proc_fs.h>
+@@ -219,12 +220,22 @@ DEFINE_STATIC_KEY_MAYBE(CONFIG_MEM_ALLOC_PROFILING_ENABLED_BY_DEFAULT,
+ 			slab_obj_ext_has_codetag_key);
+ #endif
+ 
++#ifdef SHIBA_SKB_PATH
++enum shiba_path {
++	SHIBA_DIRECT, SHIBA_EMPTY, SHIBA_FALLBACK, SHIBA_OTHER,
++	SHIBA_MISS, SHIBA_BAD, SHIBA_PATHS
++};
++#endif
++
+ /* Structure holding extra parameters for slab allocations */
+ struct slab_alloc_context {
+ 	unsigned long caller_addr;
+ 	size_t orig_size;
+ 	unsigned int alloc_flags;
+ 	struct list_lru *lru;
++#ifdef SHIBA_SKB_PATH
++	enum shiba_path *shiba;
++#endif
+ };
+ 
+ /* Structure holding parameters for get_partial_node_bulk() */
+@@ -4824,7 +4835,8 @@ __pcs_replace_empty_main(struct kmem_cache *s, struct slub_percpu_sheaves *pcs,
+ }
+ 
+ static __fastpath_inline
+-void *alloc_from_pcs(struct kmem_cache *s, gfp_t gfp, unsigned int alloc_flags, int node)
++void *alloc_from_pcs(struct kmem_cache *s, gfp_t gfp,
++		     const struct slab_alloc_context *ac, int node)
+ {
+ 	struct slub_percpu_sheaves *pcs;
+ 	bool node_requested;
+@@ -4846,8 +4858,12 @@ void *alloc_from_pcs(struct kmem_cache *s, gfp_t gfp, unsigned int alloc_flags,
+ 
+ 	pcs = this_cpu_ptr(s->cpu_sheaves);
+ 
++#ifdef SHIBA_SKB_PATH
++	if (ac->shiba)
++		*ac->shiba = pcs->main->size ? SHIBA_DIRECT : SHIBA_EMPTY;
++#endif
+ 	if (unlikely(pcs->main->size == 0)) {
+-		pcs = __pcs_replace_empty_main(s, pcs, gfp, alloc_flags);
++		pcs = __pcs_replace_empty_main(s, pcs, gfp, ac->alloc_flags);
+ 		if (unlikely(!pcs))
+ 			return NULL;
+ 	}
+@@ -4981,10 +4997,15 @@ static __fastpath_inline void *slab_alloc_node(struct kmem_cache *s,
+ 
+ 	node = apply_strict_numa_policy(node);
+ 
+-	object = alloc_from_pcs(s, gfpflags, ac->alloc_flags, node);
++	object = alloc_from_pcs(s, gfpflags, ac, node);
+ 
+-	if (unlikely(!object))
++	if (unlikely(!object)) {
++#ifdef SHIBA_SKB_PATH
++		if (ac->shiba)
++			*ac->shiba = SHIBA_FALLBACK;
++#endif
+ 		object = ___slab_alloc(s, gfpflags, node, ac);
++	}
+ 
+ 	maybe_wipe_obj_freeptr(s, object);
+ 
+@@ -5481,7 +5502,7 @@ static void *__kmalloc_nolock_noprof(DECL_TOKEN_PARAMS(size, token), gfp_t gfp_f
+ 		 */
+ 		return NULL;
+ 
+-	ret = alloc_from_pcs(s, gfp_flags, ac->alloc_flags, node);
++	ret = alloc_from_pcs(s, gfp_flags, ac, node);
+ 	if (ret)
+ 		goto success;
+ 
+@@ -5547,6 +5568,10 @@ void *__kmalloc_node_track_caller_noprof(DECL_KMALLOC_PARAMS(size, b, token), gf
+ }
+ EXPORT_SYMBOL(__kmalloc_node_track_caller_noprof);
+ 
++#ifdef SHIBA_SKB_PATH
++#include "shiba-skb-path.h"
++#endif
++
+ void *__kmalloc_cache_noprof(struct kmem_cache *s, gfp_t gfpflags, size_t size)
+ {
+ 	void *ret;
+diff --git a/net/core/skbuff.c b/net/core/skbuff.c
+index 41beaf625421a632cf127b8570344624340a9906..3e69a063a32cb7e65cfcd097f0c618c327b174b6 100644
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -92,6 +92,7 @@
+ #include <linux/user_namespace.h>
+ #include <linux/indirect_call_wrapper.h>
+ #include <linux/textsearch.h>
++#include <linux/shiba_skb_path.h>
+ 
+ #include "dev.h"
+ #include "devmem.h"
+@@ -634,9 +635,17 @@ static void *kmalloc_reserve(unsigned int *size, gfp_t flags, int node,
+ 	 * Try a regular allocation, when that fails and we're not entitled
+ 	 * to the reserves, fail.
+ 	 */
+-	obj = kmalloc_node_track_caller(obj_size,
+-					flags | __GFP_NOMEMALLOC | __GFP_NOWARN,
+-					node);
++#ifdef SHIBA_SKB_PATH
++	/* Only __alloc_skb() passes the header. Leave reserve retries alone. */
++	if (skb && obj_size == SZ_2K)
++		obj = alloc_hooks(shiba_skb_head_noprof(flags | __GFP_NOMEMALLOC |
++						      __GFP_NOWARN, node, _RET_IP_,
++						      __kmalloc_token(obj_size)));
++	else
++#endif
++		obj = kmalloc_node_track_caller(obj_size,
++						flags | __GFP_NOMEMALLOC | __GFP_NOWARN,
++						node);
+ 	if (likely(obj))
+ 		goto out;
+ 

@@ -42,16 +42,19 @@ and the installed generation live on `nixos-root`.
   ran the device and host callbacks seven times while the disks were
   quiesced. Wi-Fi rejoined and carried traffic after every thaw.
   The experimental [device management queue test](docs/wlan-driver.md#device-wlun-results)
-  had **one unresolved kernel panic** after Wi-Fi rejoined.
+  hit an allocation fault after Wi-Fi rejoined.
   A [follow-up comparison](docs/wlan-driver.md#packet-drain-comparison)
   found balanced streaming DMA totals on 16 radio shutdowns across
-  awake and task-freezer boots. The panic did not recur.
+  awake and task-freezer boots.
   [Packet ID checks](docs/wlan-driver.md#packet-id-results) then
   accounted for every saved ID on 19 more shutdowns. Unused receive
   buffers explained the extra DMA maps on all 11 stops with batch counters.
   [Local socket tests](docs/wlan-driver.md#local-socket-results)
   verified 163,840 sends across 14 more freezes with storage powered.
-  The kernel reported no 2 KiB allocator faults.
+  A subsequent [allocator test](docs/wlan-driver.md#ordinary-allocator-results)
+  faulted while SLUB was draining a spare batch of objects during
+  Wi-Fi transmit completion. **Both panics remain unresolved.**
+  Keep further restart experiments on a RAM root.
   The installed kernel still starts the radio once per boot and
   keeps suspend disabled.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed

@@ -94,7 +94,7 @@ def enroll(wpa3):
 
 # Do not pass commands from the network to the shell or print raw remote output.
 ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
-           "freezer-cycle", "skb-stream", "stop")
+           "freezer-cycle", "skb-stream", "skb-burst", "stop")
 AWAKE = ("awake-start", "awake-stop")
 RADIO = ("activate", "deactivate") + AWAKE
 PERSIST = ("provision", "unprovision")
@@ -506,15 +506,16 @@ systemd-run --unit=shiba-station-cycle --wait --quiet --collect --service-type=e
     return checked_report(invoke(endpoint + [script], worker), "cycle")
 
 
-def skb_stream(client, guard, endpoint, invoke, config, image):
+def skb_stream(client, guard, endpoint, invoke, config, image, burst):
     # Select the control from the verified kernel, never from a handset reply.
     slab = b"CONFIG_SLUB_DEBUG=y" in config.splitlines()
     cmdline = b'CONFIG_CMDLINE="rdinit=/init' + (b" slab_debug=F,kmalloc-2k" if slab else b"") + b'"'
     if ([x for x in config.splitlines() if x.startswith(b"CONFIG_CMDLINE=")] != [cmdline] or
             b"CONFIG_SLUB_DEBUG_ON=y" in config.splitlines() or
-            (b"slab_debug=F,kmalloc-2k" in image) != slab):
+            (b"slab_debug=F,kmalloc-2k" in image) != slab or
+            image.count(b"shiba_skb_path\0") != int(not slab) or (burst and slab)):
         raise ValueError
-    worker = Path(__file__).resolve().with_name("shiba-wlan-slab.py").read_bytes()
+    worker = Path(__file__).resolve().with_name("shiba-wlan-slab.py")
     # The initial sample runs before the PCI host binds and publishes freezer_test.
     guard += """test ! -e /run/shiba-station/awake-attempt
 test -w /sys/kernel/shiba_wifi_awake
@@ -526,9 +527,19 @@ test "$(cat /sys/class/watchdog/watchdog0/timeleft)" -ge 30
 ulimit -c 0
 """
     command = guard + f"exec {station_python(client)} -IB -" + ("" if slab else " --control")
-    if invoke(endpoint + [command], worker) != b"AF_UNIX rounds=4096 sendmsg=8192 bytes=12288000\n":
+    if burst:
+        command += " --burst"
+    raw = invoke(endpoint + [command], worker.read_bytes())
+    prefix = b"AF_UNIX depth=32" if burst else b"AF_UNIX"
+    header = prefix + b" rounds=4096 sendmsg=8192 bytes=12288000\n"
+    if not raw.startswith(header) or (slab and raw != header):
         raise ValueError
-    return {"slab_checks": slab, "sendmsg": 8192, "bytes": 12288000}
+    result = {"slab_checks": slab, "sendmsg": 8192, "bytes": 12288000}
+    if burst:
+        result["depth"] = 32
+    if not slab:
+        result.update(runpy.run_path(str(worker))["checked_paths"](raw[len(header):]))
+    return result
 
 
 def remote_action(boot, directory, binding, kernel, client, action, data, invoke, *, args=None):
@@ -546,7 +557,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             b"CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=y" in config.splitlines()):
         raise ValueError
     awake = b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y" in config.splitlines()
-    freezer = action in ("freezer-cycle", "skb-stream")
+    freezer = action in ("freezer-cycle", "skb-stream", "skb-burst")
     if freezer:
         required = {b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y", b"CONFIG_FREEZER=y"}
         denied = {b"CONFIG_SUSPEND=y", b"CONFIG_HIBERNATION=y", b"CONFIG_PM_SLEEP=y"}
@@ -597,8 +608,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                 b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n" not in image or
                 b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image):
             raise ValueError
-        if action == "skb-stream":
-            return skb_stream(client, guard, endpoint, invoke, config, image)
+        if action in ("skb-stream", "skb-burst"):
+            return skb_stream(client, guard, endpoint, invoke, config, image, action == "skb-burst")
         return freezer_cycle(client, guard, endpoint, invoke, args, data)
     if action == "baseline":
         return baseline(client, guard, endpoint, invoke)

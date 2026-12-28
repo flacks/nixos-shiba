@@ -143,6 +143,30 @@ with tempfile.TemporaryDirectory() as tmp:
                 shutil.copyfile(kernel / name, altered / name)
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        # The SLUB variant shares the freezer controls but bypasses the ordinary
+        # per-CPU allocator. Only the ordinary freezer exposes the path reader.
+        paths = profile_name == "--wlan-freezer"
+        marker = b"shiba_skb_path\0"
+        image = (kernel / "Image").read_bytes()
+        image = image.replace(marker, b"X" * len(marker)) if paths else image + marker
+        (altered / "Image").write_bytes(image)
+        (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+        pack(dest, "Unexpected skb path marker", kernel=altered)
+        for name in ("Image", "Image.sha256"):
+            shutil.copyfile(kernel / name, altered / name)
+        without_reader = [s for s in symbols if not s.endswith(" shiba_path_read")]
+        wrong = without_reader if paths else symbols + [f"{base} t shiba_path_read"]
+        (altered / "System.map").write_text("\n".join(wrong) + "\n")
+        pack(dest, "Unexpected skb path reader", kernel=altered)
+        if paths:
+            for lines, error in (
+                (without_reader + [f"{base} d shiba_path_read"], "Unexpected skb path reader"),
+                (symbols + [f"{base} t shiba_path_read"], "Unexpected skb path reader"),
+                (without_reader + ["0 t shiba_path_read"], "Bad symbol offset for shiba_path_read"),
+            ):
+                (altered / "System.map").write_text("\n".join(lines) + "\n")
+                pack(dest, error, kernel=altered)
+        shutil.copyfile(kernel / "System.map", altered / "System.map")
         auto = "shiba_fg_auto_init"
         wrong = [s for s in symbols if not s.endswith(" " + auto)]
         if not auto_gauge:

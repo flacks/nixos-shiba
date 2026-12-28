@@ -242,6 +242,7 @@ baseKernel.overrideAttrs (old: {
       ../patches/shiba-ufs-retained.patch
       ../patches/shiba-ufs-wlun.patch
     ] else [ ])
+    ++ (if wlanFreezer && !wlanSlab then [ ../patches/shiba-skb-path.patch ] else [ ])
     ++ (if keymintTest then [
       ../patches/shiba-keymint-test.patch
       ../patches/shiba-keymint-log.patch

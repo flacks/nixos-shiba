@@ -489,11 +489,13 @@ ranges were unchanged.
 
 ### Task freezer with the encrypted root mounted
 
-**Experimental, with an unresolved kernel panic.** On the first
-[management queue test](#device-wlun-results) the Pixel crashed after
+**Two unresolved kernel panics.** The first
+[management queue test](#device-wlun-results) and the later
+[allocation path test](#ordinary-allocator-results) both crashed after
 Wi-Fi came back. This workflow can interrupt a mounted filesystem.
-Keep a verified recovery image and a current backup before testing.
-The installed Wi-Fi kernel has no freezer control.
+The instructions below document the experiments. Use a [RAM
+root](ram-sleep.md) for further investigation. The installed Wi-Fi
+kernel has no freezer control.
 
 This temporary kernel tests one part of the suspend sequence on the
 installed system. It stops Wi-Fi, removes the PCIe devices, freezes
@@ -570,7 +572,7 @@ and powered storage checks. Build and pack each with its own profile.
 
 | Kernel | Image test and packer flag | 2 KiB allocator |
 | --- | --- | --- |
-| `$profile.wlanFreezerKernel` | `--wlan-freezer` | Ordinary per-CPU cache |
+| `$profile.wlanFreezerKernel` | `--wlan-freezer` | Ordinary per-CPU cache with path counters |
 | `$profile.wlanSlabKernel` | `--wlan-slab` | SLUB consistency checks |
 
 With the variables from the preceding example, run this command before
@@ -587,6 +589,41 @@ pair and checks 4,096 round trips with one 1,500-byte `sendmsg` in
 each direction. On this build a 1,500-byte send fits in the linear
 head. Rounding up to a 64-byte boundary and adding the 320-byte
 trailer gives 1,856 bytes before rounding to the 2 KiB cache.
+
+With the ordinary allocator, also run the following command at each
+of the same ten points, immediately after `skb-stream`.
+
+```bash
+"${wifi[@]}" skb-burst "${client[@]}"
+```
+
+This queues 32 sends in one direction before draining the socket,
+then switches directions. It uses nonblocking I/O and stops on a
+short send or a full socket. Both workloads verify the same number
+of messages and bytes.
+
+The ordinary USB freezer kernel records the first allocation attempt
+for each 2 KiB linear head requested by `__alloc_skb()`. It carries
+the allocation path on the caller's stack, so a CPU change during
+allocation cannot mix two requests. The counters distinguish three
+ways of obtaining a buffer.
+
+| Field | Meaning |
+| --- | --- |
+| `direct` | The CPU's main batch of free objects (the sheaf) was nonempty when locked. |
+| `empty` | The main sheaf was empty and the per-CPU path supplied an object after trying to replace it. |
+| `fallback` | The per-CPU path returned no object and `___slab_alloc()` supplied one. |
+
+The root-only `/proc/shiba_skb_path` reader tracks one opening task at
+a time. It excludes interrupt work from that task's counts. Separate
+system-wide counters include other tasks and interrupts from boot.
+The reader reports counts only. Each field is sampled independently.
+The worker checks for one classified allocation per send in aggregate
+and requires at least as many system-wide allocations in each class.
+It stops on any unclassified return, failed first attempt or unexpected
+alignment, page type or slab cache. The kernel preserves the returned
+pointer and the existing reserve retry behavior. These checks cannot
+detect a stale object that still belongs to the expected cache.
 
 The diagnostic kernel appends `slab_debug=F,kmalloc-2k` through its
 built-in command line. The worker checks that the target has consistency
@@ -787,6 +824,8 @@ python3 -IB tests/wlan-ufs-freezer.py /path/to/linux-shiba
 python3 -IB tests/wlan-ufs-queue-read.py
 python3 -IB tests/wlan-transport.py /path/to/linux-shiba
 python3 -IB tests/wlan-freezer-relay.py
+python3 -IB tests/wlan-slab.py
+python3 -IB tests/wlan-skb-path.py /path/to/linux-shiba
 ```
 
 #### Task freezer results
@@ -1140,8 +1179,9 @@ kernel excludes these diagnostics and keeps suspend disabled.
 
 #### Local socket results
 
-We ran the [local socket check](#local-socket-and-allocator-check) on two
-USB boots. The control reused the packet ID test's task-freezer image.
+We first ran the [local socket check](#local-socket-and-allocator-check)
+on two USB boots before adding the path counters. The control reused
+the packet ID test's task-freezer image.
 The second kernel enabled SLUB consistency checks on `kmalloc-2k`.
 On each boot we ran one batch before Wi-Fi startup, one after the first
 join, one after each of seven task freezes and one after the final radio
@@ -1176,6 +1216,64 @@ The panic did not recur. The diagnostic completed 20 validation
 requests without a SLUB report. The send counts measure verified
 messages. They cannot tell us which allocator path supplied each
 buffer or how many objects SLUB inspected.
+
+#### Ordinary allocator results
+
+**This run ended in a kernel panic during the first post-thaw traffic
+test.** We stopped the remaining six cycles. The temporary USB kernel
+had the same configuration and initrd as the earlier ordinary allocator
+control. The instrumented code changed the kernel image.
+
+The main per-CPU sheaf held up to 12 objects. A second open returned
+`EBUSY`, a short read returned `EINVAL`, and another task reading an
+inherited descriptor got `EPERM`. Closing the descriptor allowed a new
+reader to start with zero task counts.
+
+At each checkpoint we ran 8,192 immediate sends and 8,192 sends in
+groups of 32. All 49,152 messages matched. These are the opening
+task's counts for 2 KiB socket heads. The fallback count was zero
+in all six runs.
+
+| Checkpoint | Immediate, direct | Immediate, initially empty | Queued, direct | Queued, initially empty |
+| --- | ---: | ---: | ---: | ---: |
+| Before Wi-Fi | 8,192 | 0 | 7,424 | 768 |
+| After first join | 8,192 | 0 | 7,680 | 512 |
+| After thaw and rejoin | 8,192 | 0 | 7,586 | 606 |
+
+The first join passed DNS, HTTPS and two-way TCP at 408 Mbit/s sent
+and 439 Mbit/s received. Radio shutdown balanced the packet IDs and
+DMA counts. The four disk queues and device WLUN resumed, with no
+new UFS commands during the six-second hold. Wi-Fi rejoined with a
+new interface. The system-wide counts around `freezer-cycle` increased
+by 459 direct and 23 initially empty allocations. These counts include
+other tasks, interrupts and USB management.
+
+By the last socket sample, the kernel had counted 181,430 direct and
+13,871 initially empty allocations since boot. It had reported zero
+fallbacks, misses, unclassified returns or bad metadata. The subsequent
+TCP test did not finish. No allocation warning appeared on serial.
+
+The five instructions in the fault report matched the booted image.
+At `__kmem_cache_free_bulk.part.0+0xb0`, the CPU tried to read page
+metadata for a pointer outside the kernel's linear map. The register
+values trace that pointer to index 5 in the array being scanned.
+The array can be reordered during a bulk free.
+
+The caller, `__pcs_replace_full_main+0x26c`, had detached a full spare
+sheaf to flush it. Broadcom transmit completion reached this path
+through `linux_pktfree()`, `skb_release_data()` and `kfree()`. The
+current object had yet to enter the main sheaf. The trace cannot
+identify who changed the spare entry, its original allocation site
+or even the cache size. The allocation counters do not cover this
+scan. A shared cause with the earlier fault remains possible.
+
+The watchdog restarted the phone on the installed B image. Ext4
+reported journal recovery complete and zero filesystem errors. The
+128 KiB scratch file and all four direct disk reads matched. We
+removed the scratch file and verified slot flags, all 36 boot
+ranges, station files and storage policies. Automatic unlock and
+Wi-Fi startup worked. The Pixel sent at 640 Mbit/s and received at
+862 Mbit/s with zero interface errors or drops.
 
 ### Boot path and local performance
 
