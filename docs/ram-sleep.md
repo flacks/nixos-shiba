@@ -1353,12 +1353,12 @@ Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
 
-Next, test whether the installed Wi-Fi service can request a disconnect
-before the firmware reports join success. Run that check on a temporary
-boot with suspend disabled. The RAM station uses a short burst of UDP
-traffic and removes the driver after each disconnect. The installed
-service can reconnect without removing the driver, so it needs a way
-to distinguish successive joins on the same interface.
+The [live reconnect test](wlan-driver.md#live-reconnect-results)
+reproduced a firmware join abort by disconnecting immediately after the
+supplicant reported completion. Ordinary reconnects finished cleanly.
+Next, trace the normal station shutdown path immediately after a
+reconnect, with suspend still disabled. Check whether that path ever
+reaches disassociation before the current join has finished.
 
 The [queue drain](wlan-driver.md#queue-drain-results),
 [SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and

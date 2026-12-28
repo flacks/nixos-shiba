@@ -208,6 +208,93 @@ online and the interrupt affinities matched. CPU 0 was busy for 71–72%
 of each sampled USB interval and 53% of the sampled storage interval.
 These intervals include station checks and both traffic directions.
 
+### Reconnecting on one interface
+
+The [RAM station](ram-sleep.md#station-departure-results) can pass data
+while the firmware join notification is still pending. To check the
+ordering on a live interface, build `$profile.stableWlanRejoinKernel`
+in place of `$profile.stableWlanClientKernel` in the
+[7.3.11 USB procedure](#linux-7311-on-the-installed-root). Keep
+`--wlan-client --defer-wifi` and the same stage 1. The
+[driver recorder](../pkgs/bcm4398/shiba-rejoin.patch) is specific to
+the temporary build. It records the interface index, boot times in
+microseconds and numeric event and return codes. It does no I/O in
+the firmware callback.
+
+Verify the temporary kernel and the masked startup unit. Use the
+[station helper](wlan-profile.md#station-on-a-temporary-usb-boot)
+with explicit paths, `station activate` and `station online`. Keep
+USB attached for control. Do not unload the driver or stop the
+station between rounds.
+
+* `station reconnect` checks the current association and lease,
+  disconnects, waits for the lease to clear and restores connectivity.
+* `station rejoin-early` first disconnects from an online session.
+  It reconnects, polls the local supplicant at 5 ms intervals and
+  requests a second disconnect as soon as it sees `COMPLETED`. It
+  then restores the online session. The worker checks that the service,
+  interface and control socket stayed the same. Its `issue_us` measures
+  the interval from observing completion to calling the control helper.
+  Socket setup and firmware processing are outside that interval.
+* `station rejoin-wait` uses the same sequence but checks for a fresh
+  firmware join before the second disconnect. It saves the trace after
+  the first disconnect and requires the next two records to be a new
+  connect request and join success for the same interface. It polls for
+  up to one second. An ambiguous trace or an expired wait ends the
+  trial without issuing the second disconnect. The reported `issue_us`
+  includes this check. A `join_checks` count above one means the first
+  check found the new connect request still pending.
+
+Read `/sys/kernel/shiba_wifi_rejoin` as root over the verified USB
+connection. Check a snapshot after each round. For example, after two
+ordinary reconnects and one early round, four disconnects have finished
+and the fifth connection should be online.
+
+```sh
+python3 -IB tools/shiba-wlan-rejoin-report.py 4 --online < "$private/events"
+```
+
+The reader checks ordering within each connection. It accepts the
+firmware event on either side of the ioctl return. A positive
+`join_to_call_us` puts the successful join before disassociation.
+A negative value puts it after, and null means the join callback
+was absent. The reader reports missing or late joins, failed joins
+and timeouts separately. Check those counts even on a valid trace.
+The driver has room for 48 records. Stop after at most seven normal
+disconnects while online and collect a final snapshot after
+`station stop`. Overflow fails the read. Then run `station deactivate`
+and restart normally. Local events cannot prove when the AP removed
+the station. Exercise the worker, recorder and control path on the host
+with the following tests.
+
+```sh
+python3 -IB tests/wlan-rejoin.py
+python3 -IB tests/wlan-rejoin-report.py
+python3 -IB tests/wlan-relay.py
+```
+
+#### Live reconnect results
+
+Two temporary 7.3.11 boots on the encrypted root recorded 14 disconnects,
+including the final stop on each boot. The driver stayed loaded between
+rounds. Both ordinary reconnects saw join success before disconnect.
+
+In the deliberately early round the worker called the disconnect helper
+459 µs after observing `COMPLETED`. The driver started disassociation
+without a successful join callback. Firmware reported `WLC_E_SET_SSID`
+with status 4 (abort) 11.7 ms later. The disconnect finished in 67.9 ms.
+The next association restored the lease and passed DNS, HTTPS and TCP
+in both directions (422 Mbit/s out and 416 Mbit/s in).
+
+The other 13 disconnects all followed join success and received
+`WLC_E_LINK` with status 0 and reason 2. None of the 14 timed out.
+In the four guarded rounds the fresh join was already visible on the
+first check. The driver started disassociation 14.7–19.3 ms after
+the join callback.
+These runs validate matching successive joins on one interface.
+They do not show that waiting prevented an abort on the handset.
+The normal station service and its timing are unchanged.
+
 ### Matched USB boots on rc7 and 7.3.11
 
 The large receive gap followed the boot method. With both kernels

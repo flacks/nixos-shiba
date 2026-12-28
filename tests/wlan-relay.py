@@ -139,6 +139,44 @@ class Relay(unittest.TestCase):
         self.endpoint.side_effect = [NOTES, json.dumps(timings).encode()]
         return self.remote("baseline")
 
+    def early(self, report, marker=b"shiba_wifi_rejoin\0", operation="rejoin-early"):
+        (self.root / "Image").write_bytes(NOTES + marker)
+        self.client.read_bytes.return_value = b"#!" + INTERPRETER + b" -IB\n"
+        self.endpoint.reset_mock()
+        self.endpoint.side_effect = [NOTES, json.dumps(report).encode()]
+        return self.remote(operation)
+
+    def test_require_join_count(self):
+        data = dict(ok=True, polls=3, elapsed_ms=12, issue_us=5300)
+        for bad in [data, dict(data, join_checks=0), dict(data, join_checks=201)]:
+            with self.assertRaises(ValueError):
+                self.early(bad, operation="rejoin-wait")
+        result = self.early(dict(data, join_checks=2), operation="rejoin-wait")
+        self.assertEqual(result["join_checks"], 2)
+        self.assertTrue(self.endpoint.call_args.args[0][-1].endswith(str(CLIENT) + " --joined"))
+        self.get.assert_not_called()
+
+    def test_early_rejoin_only_on_observer(self):
+        data = dict(ok=True, polls=3, elapsed_ms=12, issue_us=40)
+        for marker in (b"", b"shiba_wifi_rejoin\0" * 2):
+            with self.assertRaises(ValueError):
+                self.early(data, marker)
+            self.assertEqual(self.endpoint.call_count, 1)
+        self.assertEqual(self.early(data), dict(polls=3, elapsed_ms=12, issue_us=40))
+        cmd, worker = self.endpoint.call_args.args
+        self.assertIn("test -r /sys/kernel/shiba_wifi_rejoin", cmd[-1])
+        self.assertIn("shiba-wifi-boot.service -p LoadState --value)\" = masked", cmd[-1])
+        self.assertIn("5" * 36, cmd[-1])
+        self.assertTrue(cmd[-1].endswith(" -IB - " + str(CLIENT)))
+        self.assertEqual(worker, Path(wifi["__file__"]).with_name("shiba-wlan-rejoin.py").read_bytes())
+        self.get.assert_not_called()
+
+    def test_early_rejoin_report(self):
+        for bad in (dict(ok=1), dict(polls=False), dict(polls=0), dict(polls=12001),
+                    dict(extra=0), dict(elapsed_ms=60000), dict(issue_us=-1), dict(issue_us=10**6)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.early(dict(ok=True, polls=1, elapsed_ms=0, issue_us=1) | bad)
+
     def test_baseline_sends_only_worker(self):
         timings = dict(TIMINGS, cpu8_small_ns=2**53 - 1)
         self.assertEqual(self.baseline(timings), timings)

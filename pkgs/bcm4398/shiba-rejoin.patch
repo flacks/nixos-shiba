@@ -1,0 +1,190 @@
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -38,6 +38,8 @@
+ #include <802.11cust.h>
+ #include <bcmiov.h>
+ #include <linux/if_arp.h>
++#include <linux/spinlock.h>
++#include <linux/timekeeping.h>
+ #include <asm/uaccess.h>
+
+ #include <ethernet.h>
+@@ -7960,6 +7962,71 @@
+ 	return 0;
+ }
+
++/* One boot, one station. Keep an append-only trace across reconnects.
++ * No I/O or allocation in the firmware event path. The reader checks
++ * ordering, including joins that never completed before disconnect.
++ */
++enum shiba_step {
++	REJOIN_CONNECT = 1, REJOIN_JOIN, REJOIN_CALL, REJOIN_RET,
++	REJOIN_FW, REJOIN_TIMEOUT, REJOIN_DONE,
++};
++
++struct shiba_step_record {
++	u64 us;
++	int ifindex, rc;
++	u32 step, event, status, reason;
++};
++
++static DEFINE_SPINLOCK(shiba_trace_lock);
++static struct shiba_step_record shiba_trace[48];
++static unsigned int shiba_trace_count;
++static bool shiba_trace_full;
++
++static void shiba_note(enum shiba_step step, const struct net_device *dev,
++		       u32 event, u32 status, u32 reason, int rc)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shiba_trace_lock, flags);
++	if (shiba_trace_count == ARRAY_SIZE(shiba_trace)) {
++		shiba_trace_full = true;
++	} else {
++		shiba_trace[shiba_trace_count++] = (struct shiba_step_record) {
++			.us = ktime_get_boottime_ns() / 1000,
++			.ifindex = dev->ifindex, .step = step, .rc = rc,
++			.event = event, .status = status, .reason = reason,
++		};
++	}
++	spin_unlock_irqrestore(&shiba_trace_lock, flags);
++}
++
++ssize_t shiba_rejoin_read(char *buf)
++{
++	unsigned long flags;
++	unsigned int i, count;
++	bool overflow;
++	int len = 0;
++
++	/* Each line fits in 81 bytes even at full integer width. */
++	BUILD_BUG_ON(ARRAY_SIZE(shiba_trace) * 81 >= PAGE_SIZE);
++	spin_lock_irqsave(&shiba_trace_lock, flags);
++	count = shiba_trace_count;
++	overflow = shiba_trace_full;
++	spin_unlock_irqrestore(&shiba_trace_lock, flags);
++	if (overflow)
++		return -EOVERFLOW;
++
++	/* Published rows never change. Ignore any newer events on this read. */
++	for (i = 0; i < count; i++) {
++		const struct shiba_step_record *r = &shiba_trace[i];
++
++		len += sysfs_emit_at(buf, len, "%llu %d %u %u %u %u %d\n",
++				     r->us, r->ifindex, r->step, r->event,
++				     r->status, r->reason, r->rc);
++	}
++	return len;
++}
++
+ static s32
+ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
+ 	struct cfg80211_connect_params *sme)
+@@ -7976,6 +8043,7 @@
+ 	err = shiba_station_country(wiphy, dev);
+ 	if (err)
+ 		return err;
++	shiba_note(REJOIN_CONNECT, dev, 0, 0, 0, 0);
+
+ 	/* syncronize the connect states */
+ 	mutex_lock(&cfg->connect_sync);
+@@ -8105,6 +8173,7 @@
+
+ 	WL_INFORM_MEM(("Wait for disconnection done. status:%d wait_cnt:%d\n", status, wait_cnt));
+ 	if (!wait_cnt && wl_get_drv_status(cfg, DISCONNECTING, dev)) {
++		shiba_note(REJOIN_TIMEOUT, dev, 0, 0, 0, 0);
+ 		/* No response from firmware. Indicate connect result
+ 		 * to clear cfg80211 state machine
+ 		 */
+@@ -8149,6 +8218,7 @@
+ wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev,
+ 	u16 reason_code)
+ {
++	bool rejoin_called = false;
+ 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
+ 	scb_val_t scbval;
+ 	bool act = false;
+@@ -8232,8 +8302,11 @@
+ 					scb_rssi.val = WLC_RSSI_INVALID;
+ 				}
+ #endif /* WL_CFGVENDOR_CUST_ADVLOG */
++				rejoin_called = true;
++				shiba_note(REJOIN_CALL, dev, 0, 0, 0, 0);
+ 				err = wldev_ioctl_set(dev, WLC_DISASSOC, &scbval,
+ 						sizeof(scb_val_t));
++				shiba_note(REJOIN_RET, dev, 0, 0, 0, err);
+ 				if (unlikely(err)) {
+ 					wl_clr_drv_status(cfg, DISCONNECTING, dev);
+ 					WL_ERR(("error (%d)\n", err));
+@@ -8310,6 +8383,8 @@
+ 		err = -EINVAL;
+ 	}
+
++	if (rejoin_called)
++		shiba_note(REJOIN_DONE, dev, 0, 0, 0, err);
+ 	return err;
+ }
+
+@@ -15006,6 +15081,8 @@
+ 	}
+ #endif /* WL_WPS_SYNC */
+
++	shiba_note(REJOIN_FW, ndev, event, ntoh32(as->event_msg->status),
++			  ntoh32(as->event_msg->reason), 0);
+ 	if (!wl_get_drv_status(cfg, DISCONNECTING, ndev)) {
+ #ifdef BCMDONGLEHOST
+ 		DHD_STATLOG_CTRL(dhdp, ST(DISASSOC_INT_START),
+@@ -27209,6 +27286,8 @@
+
+ 		/* Report connect failure */
+ 		as->link_action = wl_set_link_action(assoc_state, false);
++	} else {
++		shiba_note(REJOIN_JOIN, as->ndev, 0, 0, 0, 0);
+ 	}
+ 	return;
+ }
+--- a/wl_cfg80211.h
++++ b/wl_cfg80211.h
+@@ -3472,6 +3472,7 @@
+ void wl_cfg80211_set_parent_dev(void *dev);
+ struct device *wl_cfg80211_get_parent_dev(void);
+ struct bcm_cfg80211 *wl_cfg80211_get_bcmcfg(void);
++ssize_t shiba_rejoin_read(char *buf);
+ void wl_cfg80211_set_bcmcfg(struct bcm_cfg80211 *cfg);
+
+ /* clear IEs */
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -15648,6 +15648,22 @@
+ static struct kobj_attribute shiba_activate_attr =
+ 	__ATTR(shiba_wifi_activate, 0200, NULL, shiba_activate);
+
++static ssize_t shiba_rejoin_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	return shiba_rejoin_read(buf);
++}
++
++static struct kobj_attribute shiba_rejoin_attr =
++	__ATTR(shiba_wifi_rejoin, 0400, shiba_rejoin_show, NULL);
++
++static const struct attribute * const shiba_client_attrs[] = {
++	&shiba_rejoin_attr.attr,
++	&shiba_activate_attr.attr,
++	NULL,
++};
++
+ static int __init dhd_module_init(void)
+ {
+ 	struct device_node *config;
+@@ -15662,7 +15678,7 @@
+ 	of_node_put(config);
+ 	if (!supported)
+ 		return 0;
+-	return sysfs_create_file(kernel_kobj, &shiba_activate_attr.attr);
++	return sysfs_create_files(kernel_kobj, shiba_client_attrs);
+ }
+
+ #ifdef DHD_SUPPORT_HDM

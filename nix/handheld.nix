@@ -146,6 +146,14 @@ rec {
   wlanClientKernel = clientKernel kernel developmentRootRamdisk;
   stableWlanClientKernel = clientKernel
     (import ../packages.nix { inherit inputs; }).kernel-handheld-stable stableRootRamdisk;
+  # USB-only observer. Keep the provisioned client and its identity unchanged.
+  stableWlanRejoinKernel = stableWlanClientKernel.overrideAttrs (old: {
+    pname = "shiba-wlan-rejoin";
+    postPatch = old.postPatch + ''
+      patch -d "$target" -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-rejoin.patch}
+    '';
+    postInstall = (old.postInstall or "") + "\ntest -s $out/Image\n";
+  });
   wlanAwakeKernel = import ./handheld-v4.nix {
     inherit kernel;
     inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
