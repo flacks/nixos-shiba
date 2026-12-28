@@ -1,5 +1,9 @@
 # Phosh on the Pixel 8
 
+For a regular boot with screen authentication, use the
+[installed session](#opt-in-installed-session). The preview is a short
+test for machines still running the console.
+
 ## Temporary preview
 
 Start on the unlocked 7.3.11 NixOS console with a trusted USB SSH
@@ -87,11 +91,38 @@ workstation with `shiba-wifi run stop` and check that `wlan0` is down.
 Keep both the paired firmware and the saved station credential in place.
 The next normal boot will activate the radio again.
 
-Keep an independent rollback timer on the handset.
-Use `$system/bin/switch-to-configuration test`
-for a temporary switch. This runs activation scripts and creates local
-accounts while leaving the boot profile selected. A reboot returns to
-the console as long as that profile is still selected.
+On a provisioned phone, mask the boot helper for the rest of this boot
+after stopping Wi-Fi. Run the following on the **Pixel** as root, with
+`system` set to the imported store path. The timer reboots into the
+previous console after five minutes if USB access is lost. Run the test
+in a separate unit so that an SSH disconnect cannot interrupt activation.
+
+```bash
+set -eu
+profile=/nix/var/nix/profiles/system
+console=$(readlink -f "$profile")
+test "$(readlink -f /run/current-system)" = "$console"
+test "$(readlink -f /run/booted-system)" = "$console"
+test -x "$system/bin/switch-to-configuration"
+cmp "$console/shiba-watchdog-handoff.json" "$system/shiba-watchdog-handoff.json"
+test "$(cat /sys/class/net/wlan0/operstate)" = down
+systemctl mask --runtime shiba-wifi-boot.service
+systemd-run --unit=shiba-stage2-restore --on-active=5min "$console/sw/bin/systemctl" --no-block reboot
+systemd-run --unit=shiba-stage2-test --wait "$system/bin/switch-to-configuration" test
+```
+
+Verify a fresh USB SSH connection, the success of the test unit,
+`systemctl is-system-running`, the resolved target of `/run/current-system`
+and the unchanged console profile. Stop `shiba-stage2-restore.timer`
+with `systemctl stop` once these checks pass. Rebooting still returns
+to the console until you select another profile. The test creates
+local accounts and updates configuration on the encrypted root.
+
+For a longer trial, once the live switch has finished, an already
+activated radio can rejoin the development network using the paired
+workstation profile. Run `shiba-wifi run online`, then
+`shiba-wifi run status`. This does not change the installed profile.
+Leave the boot helper masked until restart.
 
 The normal user `handset` has no administrative groups. Its password
 starts locked. The Phosh service checks the account before starting
@@ -104,8 +135,8 @@ runs the Pixel's interactive `passwd`. The password never goes into a
 command argument, Nix option or file in the project. To change it later
 use `passwd handset` as root on the Pixel.
 
-Start `phosh.service` explicitly after enrollment and check that the
-screen is locked. Test unlock, typing, relocking and USB access before
+After enrollment, run `systemctl start phosh.service` on the Pixel.
+Check that the first screen is locked. Test unlock, typing, relocking and USB access before
 selecting a new default. Rolling back to an older configuration that
 omits the account can remove its password. Treat the home directory
 as persistent even after such a rollback.
@@ -114,11 +145,50 @@ This session uses the normal Phosh startup and PAM configuration.
 It includes Instantnoodle's lock screen focus fix and runs the wvkbd
 adapter under the session's OSK service. The preview starts its own
 adapter directly and skips the initial lock screen.
-It keeps networkd, USB SSH and the existing Wi-Fi service. Automatic
-suspend is off. Before deploying it persistently, test initial locking,
-password unlock, touch, keyboard and USB recovery on the handset.
-The preview cannot validate those login settings.
+
+The installed session keeps networkd, USB SSH and the existing Wi-Fi
+service. Automatic suspend is off. Screen authentication and KeyMint
+disk unlock are separate. A screen password does not protect against
+booting another image on an unlocked bootloader.
 
 With `SHIBA_PUBLIC_KEY` set as for the handheld build, run
 `nix eval --impure --file tests/handheld-phosh.nix` from the repository
 root to compare the desktop and console settings without activating them.
+
+## Selecting a session after testing
+
+Use this procedure only on the installed Mobile NixOS root where
+stage 1 follows the system profile. Check for a generation override
+in the kernel command line first. Leave the USB connection active.
+After the live checks, run the following on the Pixel. Keep a record
+of the printed console generation for recovery.
+
+```bash
+set -eu
+profile=/nix/var/nix/profiles/system
+readlink "$profile"
+test "$(readlink -f "$profile")" = "$(readlink -f /run/booted-system)"
+test "$(readlink -f /run/current-system)" = "$system"
+test "$(systemctl is-system-running)" = running
+systemctl is-active phosh.service
+systemctl is-active sshd.service
+test "$(systemctl show phosh.service -p NRestarts --value)" = 0
+test "$(systemctl show shiba-stage2-restore.timer -p ActiveState --value)" = inactive
+if grep -Eq '(^| )(init|mobile-nixos\.generation)=' /proc/cmdline; then exit 1; fi
+nix-env --profile "$profile" --set "$system"
+test "$(readlink -f "$profile")" = "$system"
+systemctl reboot
+```
+
+This selects stage 2 on the encrypted disk. The boot partition and
+slot flags stay unchanged. After restart, check that the system profile,
+`/run/booted-system` and `/run/current-system` resolve to the tested path.
+Verify the initial lock screen before entering the screen password.
+Check USB SSH and run `shiba-wifi run status` on the workstation.
+
+To return to the console, use the pinned USB connection and list the
+system generations with `nix-env -p /nix/var/nix/profiles/system --list-generations`.
+Select the recorded console generation with
+`nix-env -p /nix/var/nix/profiles/system --switch-generation NUMBER`.
+Verify the selected path and reboot. Keep that generation until a
+different recovery system has been tested.
