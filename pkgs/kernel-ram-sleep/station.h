@@ -220,9 +220,18 @@ static bool station_carrier(char level)
 	       carrier[0] == level && !carrier[1];
 }
 
-static bool station_echo(long end)
+static bool station_bind(int fd, struct sockaddr_in *peer)
 {
 	struct sockaddr_in local = { .sin_family = AF_INET };
+
+	return inet_pton(AF_INET, "192.0.2.2", &local.sin_addr) == 1 &&
+	       inet_pton(AF_INET, "192.0.2.1", &peer->sin_addr) == 1 &&
+	       !setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "wlan0", sizeof("wlan0")) &&
+	       !bind(fd, (void *)&local, sizeof(local));
+}
+
+static bool station_echo(long end)
+{
 	struct sockaddr_in peer = { .sin_family = AF_INET, .sin_port = htons(45454) };
 	unsigned char request[1024], reply[1024];
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -230,10 +239,7 @@ static bool station_echo(long end)
 
 	if (fd < 0)
 		return false;
-	if (inet_pton(AF_INET, "192.0.2.2", &local.sin_addr) != 1 ||
-	    inet_pton(AF_INET, "192.0.2.1", &peer.sin_addr) != 1 ||
-	    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "wlan0", sizeof("wlan0")) ||
-	    bind(fd, (void *)&local, sizeof(local)) || connect(fd, (void *)&peer, sizeof(peer)))
+	if (!station_bind(fd, &peer) || connect(fd, (void *)&peer, sizeof(peer)))
 		goto out;
 	for (int i = 0; i < 8; i++) {
 		bool matched = false;
@@ -257,6 +263,10 @@ out:
 	close(fd);
 	return ok;
 }
+
+#ifdef SHIBA_WLAN_COMPARE
+#include "compare.h"
+#endif
 
 static bool wlan_station(unsigned int cycle)
 {
@@ -293,6 +303,18 @@ static bool wlan_station(unsigned int cycle)
 	stage = "echo";
 	if (!station_echo(end))
 		goto cleanup;
+#ifdef SHIBA_WLAN_COMPARE
+	/* Keep the original 23 s join/echo budget. Allow at most 17 s more
+	 * for both local workloads and the two directions of TCP traffic.
+	 */
+	stage = "unix";
+	if (!station_left(end, 1) || !compare_sockets(cycle))
+		goto cleanup;
+	end += 17000;
+	stage = "tcp";
+	if (!compare_tcp(cycle, end))
+		goto cleanup;
+#endif
 	stage = "disconnect-command";
 	if (!station_control(STATION_DISCONNECT, end))
 		goto cleanup;

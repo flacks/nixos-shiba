@@ -21,6 +21,7 @@ case ${1-} in
     --wlan-radio-us) version=11 ;;
     --wlan-station-us) version=12 ;;
     --wlan-repeat-us) version=13 ;;
+    --wlan-compare-us) version=14 ;;
 esac
 if (( version >= 2 )); then
     profile=core
@@ -58,15 +59,18 @@ elif (( version >= 11 )); then
     station=()
     if (( version >= 12 )); then
         defines+=(-DSHIBA_WLAN_STATION=1)
-        if (( version == 13 )); then
+        if (( version >= 13 )); then
             defines+=(-DSHIBA_WLAN_REPEAT=1)
+        fi
+        if (( version == 14 )); then
+            defines+=(-DSHIBA_WLAN_COMPARE=1)
         fi
         session=${1:?Missing disposable station session}
         shift
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -117,8 +121,12 @@ if (( version >= 10 )); then
     cat "$src/wlan-client.config" >>seed
     if (( version >= 12 )); then
         cat "$src/wlan-station.config" >>seed
-        if (( version == 13 )); then
+        if (( version >= 13 )); then
             cat "$src/wlan-repeat.config" >>seed
+        fi
+        if (( version == 14 )); then
+            echo 'CONFIG_SHIBA_RAM_WLAN_COMPARE=y' >>seed
+            echo '# CONFIG_SLUB_DEBUG is not set' >>seed
         fi
     else
         cat "$src/wlan-no-ip.config" >>seed

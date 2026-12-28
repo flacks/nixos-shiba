@@ -39,17 +39,19 @@ def verify_init(data):
 
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False,
-                    radio=False, station=False, repeat=False):
+                    radio=False, station=False, repeat=False, compare=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat)
+              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat, compare)
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
-           wlan_attach=False, radio=None, station=None, repeat=False):
+           wlan_attach=False, radio=None, station=None, repeat=False, compare=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if compare and not repeat:
+        raise ValueError("WLAN comparison requires repeated station cycles")
     if repeat and station is None:
         raise ValueError("Repeated WLAN cycles require the station profile")
     if station is not None and (not station or radio is None):
@@ -87,9 +89,12 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         if f"CONFIG_{name}=y".encode() not in config.splitlines():
             raise ValueError(f"Missing {name}")
     symbols = {}
+    path_types = []
     for line in (build / "System.map").read_text().splitlines():
-        addr, _, name = line.split()
+        addr, kind, name = line.split()
         symbols[name] = int(addr, 16)
+        if name == "shiba_path_read":
+            path_types.append(kind)
 
     def offset(name):
         if name not in symbols or "_text" not in symbols:
@@ -102,6 +107,12 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     for name in ("pm_suspend", "shiba_ram_sleep_init",
                  "shiba_ram_wakes_show", "wake_timeout", "ram_check", "ram_end"):
         offset(name)
+    if compare:
+        if path_types not in (["t"], ["T"]):
+            raise ValueError("Missing or ambiguous allocation counter reader")
+        offset("shiba_path_read")
+    elif path_types:
+        raise ValueError("Unexpected allocation counter reader")
     boot, core = "shiba_boot_wdt_handoff_init", "shiba_watchdog_core_init"
     offset(core if core_watchdog else boot)
     if (boot if core_watchdog else core) in symbols:
@@ -136,6 +147,11 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                 expected.update({"SHIBA_RAM_WLAN_STATION_PROFILE", "SHIBA_RAM_WLAN_STATION"})
                 if repeat:
                     expected.add("SHIBA_RAM_WLAN_REPEAT")
+                if compare:
+                    expected.add("SHIBA_RAM_WLAN_COMPARE")
+                    forbidden.update({"SLUB_DEBUG", "SLUB_DEBUG_ON"})
+                    if b"# CONFIG_SLUB_DEBUG is not set" not in config.splitlines():
+                        raise ValueError("WLAN comparison requires SLUB debugging disabled")
             if not wlan_attach and radio is None:
                 forbidden.update({"WLAN", "WIRELESS"})
             if enabled & forbidden:
@@ -210,11 +226,14 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                 b"shiba-ram-ufs: gph5-" not in raw or b"shiba-ram-ufs: gpp0-1" not in raw):
             raise ValueError("Missing UFS read-only policy or retention check")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat)
-    release = f"7.3.0-rc7-shiba-ram-sleep{version}".encode()
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
+                              repeat, compare)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
-    if raw[56:60] != b"ARMd" or release not in raw:
+    releases = ("7.3.0-rc7", "7.3.11") if compare else ("7.3.0-rc7",)
+    banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
+                    for release in releases)
+    if raw[56:60] != b"ARMd" or not raw.startswith(banners, offset("linux_banner")):
         raise ValueError("Unexpected kernel")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
         raise ValueError("Embedded configuration mismatch")
@@ -223,6 +242,10 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     archive = (build / "usr/shiba-sleep.cpio").read_bytes()
     if size != len(archive) or raw[pos:pos + size] != archive:
         raise ValueError("Embedded RAM filesystem mismatch")
+    # PID 1 carries the same basename in its /proc path inside the archive.
+    marker = b"shiba_skb_path\0"
+    if raw.count(marker, 0, pos) + raw.count(marker, pos + size) != int(compare):
+        raise ValueError("Unexpected allocation counter profile")
     files, _ = handheld["read_archive"](archive)
     allowed = {"init", "dev", "dev/console", "dev/kmsg", "sys"}
     if radio is not None:
@@ -269,15 +292,27 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             raise ValueError("Init does not match the station profile")
     if (b"shiba-ram-init: repeat cycle=" in data) != repeat:
         raise ValueError("Init does not match the repeated WLAN profile")
+    for marker in (b"/proc/shiba_skb_path\0", b"/freezer_test\0", b"/sys/power/pm_freeze_timeout\0",
+                   b"shiba-ram-init: compare thaw=", b"shiba-ram-init: unix cycle=",
+                   b"shiba-ram-init: tcp cycle="):
+        if (marker in data) != compare:
+            raise ValueError("Init does not match the WLAN comparison profile")
+    if compare and (b"/sys/power/pm_test\0" in data or b"/sys/power/state\0" in data):
+        raise ValueError("WLAN comparison must not request system suspend")
     return raw
 
 
 def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
          hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
          wlan_attach=False, wlan_radio_us=None, regdb=None, wlan_station_us=None, station_tools=None,
-         wlan_repeat_us=None):
+         wlan_repeat_us=None, wlan_compare_us=None):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
+    compare = wlan_compare_us is not None
+    if compare:
+        if wlan_repeat_us is not None:
+            raise ValueError("Expected only one repeat mode")
+        wlan_repeat_us = wlan_compare_us
     repeat = wlan_repeat_us is not None
     if repeat:
         if wlan_station_us is not None:
@@ -299,10 +334,11 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
         shiba_ram_radio.check_destination(output)
         radio = shiba_ram_radio.inputs(wlan_radio_us, regdb)
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                 wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat)
+                 wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat, compare)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat)
+                              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
+                              repeat, compare)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if version >= 7:
@@ -336,6 +372,7 @@ if __name__ == "__main__":
     profile.add_argument("--wlan-radio-us", type=Path)
     profile.add_argument("--wlan-station-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     profile.add_argument("--wlan-repeat-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
+    profile.add_argument("--wlan-compare-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     parser.add_argument("--station-tools", type=Path)
     parser.add_argument("--regdb", type=Path)
     for option in ("build", "init", "audit", "output"):

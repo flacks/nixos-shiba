@@ -11,6 +11,10 @@
 #include <sys/types.h>
 #include "radio-model.h"
 
+#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
+#define TEST_FREEZER
+#endif
+
 typedef uint32_t u32;
 typedef uint16_t u16;
 #define PCI_MSI_FLAGS 2
@@ -574,7 +578,7 @@ struct shiba_host {
 	struct pci_bus *root, *child;
 	bool online, reserved, closing, bridge, atu, selector;
 	unsigned int staged, bars, layout, ram_stops;
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 	unsigned int thawed;
 #endif
 #ifdef CONFIG_SHIBA_RAM_WLAN_TEST
@@ -699,7 +703,7 @@ static bool release_on_remove;
 static unsigned int radio_notices;
 #endif
 
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 static int system_transition_mutex;
 static unsigned int freezer_notices;
 static bool pm_freezing, pm_nosig_freezing;
@@ -728,7 +732,7 @@ static int shiba_host_remove_bus(struct shiba_host *h)
 
 static void lifecycle_notice(struct device *d, const char *msg, ...)
 {
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 	if (!strcmp(msg, "task freezer cycle=%u thawed host idle\n")) {
 		struct shiba_host *h = d->drvdata;
 		va_list ap;
@@ -807,7 +811,7 @@ static int shiba_wlan_check(struct platform_device *p, u32 *word)
 }
 #endif
 
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 static enum { SYSTEM_RUNNING, SYSTEM_RESTART } system_state = SYSTEM_RUNNING;
 static enum {
 	NO_FAILURE, REBOOTING, USERS_BUSY, THREADS_BUSY, BAD_TIMEOUT,
@@ -860,7 +864,7 @@ static void msleep(unsigned int ms)
 {
 	check_freezing();
 	assert(pm_freezing && pm_nosig_freezing);
-#ifdef TEST_UFS_FREEZE
+#if defined(TEST_UFS_FREEZE) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
 	assert(ms == 6000);
 #else
 	assert(ms == 1000);
@@ -954,7 +958,7 @@ static void lifecycle_case(int step, int lose, bool busy)
 }
 
 #ifdef TEST_CYCLES
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 #define FREEZE(cmd) freezer_test_store(&pdev.dev, NULL, cmd, sizeof(cmd) - 1)
 
 static void check_freezing(void)
@@ -1037,11 +1041,11 @@ static void freezer_case(struct shiba_host *h)
  */
 static void check_incomplete(struct shiba_host *h)
 {
-#ifdef CONFIG_SHIBA_WLAN_AWAKE_TEST
+#if defined(CONFIG_SHIBA_WLAN_AWAKE_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
 	unsigned int used = h->ram_restarted;
 	int before = writes;
 
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 	unsigned int calls = users;
 
 	assert(FREEZE("freeze\n") == -EBUSY);
@@ -1146,6 +1150,10 @@ static void restart_case(struct shiba_host *h)
 	DENY(h->ram_restarted, h->ram_restarted ^ 1);
 	DENY(h->ram_stops, 0);
 	DENY(h->ram_stops, stops + 1);
+#ifdef TEST_FREEZER
+	DENY(h->thawed, stops - 1);
+	DENY(h->thawed, stops + 1);
+#endif
 #ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
 	DENY(h->ram_prepares, 4);
 	DENY(h->ram_prepares, 6);
@@ -1271,6 +1279,9 @@ static void restart_case(struct shiba_host *h)
 #ifdef CONFIG_SHIBA_WLAN_AWAKE_TEST
 	assert(!h->ram_failed);
 	check_prepare(h, 0);
+#elif defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
+	assert(!h->ram_failed && !h->ram_prepares && !prepares && !wakes);
+	check_prepare(h, -EBUSY);
 #elif defined(CONFIG_SHIBA_RAM_WLAN_REPEAT)
 	assert(!h->ram_failed && h->ram_prepares == 5 && prepares == 5);
 	in_suspend = true;
@@ -1320,7 +1331,7 @@ static void cycle_cases(void)
 #endif
 	assert(LINK("start") == 5 && IDLE() == -EIO);
 	check_prepare(&h, -EBUSY);
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 	check_incomplete(&h);
 #endif
 #if defined(CONFIG_SHIBA_RAM_WLAN_RESOURCES) || defined(TEST_CLIENT)
@@ -1354,6 +1365,11 @@ static void cycle_cases(void)
 	check_incomplete(&h); \
 	(field) = old; \
 } while (0)
+#ifdef CONFIG_SHIBA_RAM_WLAN_COMPARE
+	BUSY(h.ram_prepares, 1);
+	BUSY(wakes, 1);
+	BUSY(owner, &h);
+#endif
 	BUSY(h.closing, true);
 	BUSY(h.online, true);
 	BUSY(h.msi.pci.pp.irq_domain, &domain);
@@ -1417,7 +1433,11 @@ static void cycle_cases(void)
 		assert(IDLE() == -EIO);
 		pmu ^= BIT(bit);
 	}
-#ifdef CONFIG_SHIBA_RAM_WLAN_TEST
+#ifdef CONFIG_SHIBA_RAM_WLAN_COMPARE
+	in_suspend = false;
+	check_prepare(&h, -EBUSY);
+	assert(!prepares && !h.ram_prepares && !wakes);
+#elif defined(CONFIG_SHIBA_RAM_WLAN_TEST)
 	assert(!prepares && !h.ram_prepares);
 	for (int i = 0; i < 5; i++)
 		check_prepare(&h, 0);
@@ -1428,13 +1448,15 @@ static void cycle_cases(void)
 #ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
 	in_suspend = false;
 	assert(LINK("restart") < 0 && !h.ram_restarted);
+#ifndef CONFIG_SHIBA_RAM_WLAN_COMPARE
 	wakes = 3;
+#endif
 #endif
 #ifdef TEST_RESTART
 #ifdef TEST_REPEAT
 	for (unsigned int i = 1; i < 8; i++) {
 		assert(h.ram_stops == i && h.ram_restarted == i - 1);
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 		freezer_case(&h);
 #endif
 		restart_case(&h);
@@ -1443,7 +1465,7 @@ static void cycle_cases(void)
 	int before = writes;
 
 	assert(LINK("restart") == -EBUSY && writes == before && !h.ram_failed);
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 	check_incomplete(&h);
 	assert(h.thawed == 7 && freezer_notices == 7 && !h.ram_failed);
 #endif
@@ -1488,7 +1510,7 @@ int main(void)
 	lifecycle_case(0, 0, true);
 #ifdef TEST_CYCLES
 	cycle_cases();
-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
+#ifdef TEST_FREEZER
 #ifdef TEST_UFS_FREEZE
 	puts("UFS activity during the hold forced a thaw and blocked retry and retrain.");
 #endif

@@ -55,11 +55,13 @@ def prepare(kernel, work, cycles, restart, preflight):
         assert link and idle
         attrs = link[0] + "\n" + idle[0] + "\n#endif\n"
         if "static ssize_t freezer_test_store(" in host:
-            begin = host.rindex("#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST", 0,
-                                host.index("static int shiba_freeze_tasks("))
+            guard = "#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST"
+            if "CONFIG_SHIBA_RAM_WLAN_COMPARE" in host:
+                guard = "#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)"
+            begin = host.rindex(guard, 0, host.index("static int shiba_freeze_tasks("))
             finish_attr = host.index("static DEVICE_ATTR_WO(freezer_test);", begin)
             attrs += host[begin:finish_attr] + "#endif\n"
-            assert re.search(r"#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST\s+"
+            assert re.search(re.escape(guard) + r"\s+"
                              r"&dev_attr_freezer_test\.attr,\s+#endif", host[finish_attr:])
     if restart:
         idle = (kernel / DRIVERS / "shiba-ram-s2idle.c").read_text()
@@ -113,7 +115,11 @@ def main():
                     station = radio_flags + ["-DCONFIG_SHIBA_RAM_WLAN_STATION=1"]
                     variants.append(station)
                     if "config SHIBA_RAM_WLAN_REPEAT" in configs:
-                        variants.append(station + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"])
+                        repeat = station + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"]
+                        variants.append(repeat)
+                        if "config SHIBA_RAM_WLAN_COMPARE" in configs:
+                            variants.append(repeat + ["-DCONFIG_SHIBA_RAM_WLAN_COMPARE=1",
+                                                      "-DCONFIG_FREEZER=1"])
     if awake:
         handheld = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_AWAKE_TEST=1"]
         variants.append(handheld)

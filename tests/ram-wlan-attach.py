@@ -13,7 +13,8 @@ def check(capture):
     lines = capture.splitlines(keepends=True)
     # A complete capture also contains normal station activation on B.
     first, last = [i for i, line in enumerate(lines) if line.startswith(b"Linux version ")]
-    repeat = b"-shiba-ram-sleep13 " in lines[first]
+    compare = b"-shiba-ram-sleep14 " in lines[first]
+    repeat = b"-shiba-ram-sleep13 " in lines[first] or compare
     cycles = 8 if repeat else 2
     if result.get("wlan_client_releases") != cycles or result.get("wlan_client_attaches") != cycles:
         raise ValueError("Wrong DHD attachment or release count")
@@ -44,6 +45,27 @@ def check(capture):
         raise AssertionError("Accepted an invalid DHD sequence")
 
     count = 0
+    if compare:
+        if (len(result["unix_samples"]) != 20 or len(result["tcp_samples"]) != 8 or
+                len(result["task_freezer_ms"]) != 7 or result["wlan_pm_checks"]):
+            raise ValueError("Wrong comparison workload")
+        for i in range(first, last):
+            line = lines[i]
+            if line.startswith(b"shiba-ram-init: unix "):
+                bad = line.replace(b"sendmsg=8192", b"sendmsg=8191")
+            elif line.startswith(b"shiba-ram-init: tcp "):
+                bad = line.replace(b"out_bytes=", b"out_bytes=0")
+            elif line.startswith(b"shiba-ram-init: compare "):
+                bad = line.split(b"elapsed_ms=")[0] + b"elapsed_ms=1000\n"
+            else:
+                continue
+            for changed in (b"", line * 2, bad):
+                reject(lines[:i] + [changed] + lines[i+1:])
+                count += 1
+        for fault in (b"BUG: Bad page state\n", b"PM: suspend entry (s2idle)\n",
+                      b"Kernel panic - not syncing\n"):
+            reject(lines[:indices[0]] + [fault] + lines[indices[0]:])
+            count += 1
     # A quiet endpoint and an acknowledged PME must both pass. Exercise
     # both paths even when the private capture only contains one of them.
     prefix = b"shiba-wlan-pcie: station endpoint PME acknowledged cycle="

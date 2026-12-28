@@ -142,8 +142,12 @@ static bool check_ufs(unsigned int step)
 	if (error)
 		goto fail;
 #ifdef SHIBA_UFS_HIBERN8
-	/* The freezer-only step does not suspend the host. */
+	/* A task freeze does not suspend the host. */
+#ifdef SHIBA_WLAN_COMPARE
+	unsigned int cycles = 0;
+#else
 	unsigned int cycles = step ? step - 1 : 0;
+#endif
 	char count[16], expected[16];
 
 	snprintf(expected, sizeof(expected), "%u", cycles);

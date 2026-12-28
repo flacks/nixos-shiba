@@ -51,32 +51,68 @@ def check_controllers(events, providers, phase):
         expected.remove(line)
 
 
+def compare_unix(events, cycle, samples):
+    fields = ("direct", "empty", "fallback", "all_direct", "all_empty", "all_fallback")
+    for depth in (1, 32):
+        prefix = f"shiba-ram-init: unix cycle={cycle} depth={depth} sendmsg=8192"
+        pattern = prefix + "".join(rf" {field}=(0|[1-9][0-9]{{0,19}})" for field in fields)
+        match = re.fullmatch(pattern, next(events, ""))
+        require(match, "Missing or invalid UNIX stream sample")
+        sample = dict(zip(fields, map(int, match.groups())))
+        # All task sends must be classified. Background traffic can only
+        # increase each cumulative counter since the previous snapshot.
+        previous = samples[-1] if samples else {}
+        require(sum(sample[key] for key in fields[:3]) == 8192 and
+                all(previous.get("all_" + key, 0) + sample[key] <= sample["all_" + key] < 2**64
+                    for key in fields[:3]), "Invalid allocation path counts")
+        samples.append(dict(cycle=cycle, depth=depth, **sample))
+
+
+def compare_tcp(events, cycle):
+    match = re.fullmatch(rf"shiba-ram-init: tcp cycle={cycle} out_bytes=([1-9][0-9]{{0,9}}) "
+                         r"out_kbps=([1-9][0-9]{0,9}) in_bytes=([1-9][0-9]{0,9}) "
+                         r"in_kbps=([1-9][0-9]{0,9})", next(events, ""))
+    require(match, "Missing or invalid TCP sample")
+    out_bytes, out_kbps, in_bytes, in_kbps = map(int, match.groups())
+    for size, rate, minimum_ms in ((out_bytes, out_kbps, 4000), (in_bytes, in_kbps, 3900)):
+        require(size % 32768 == 0 and size <= 32768**2 and rate <= 8 * size // minimum_ms,
+                "Invalid TCP block count or rate")
+    return dict(cycle=cycle, out_bytes=out_bytes, out_kbps=out_kbps, in_bytes=in_bytes, in_kbps=in_kbps)
+
+
 def report(capture):
     lines = capture.decode(errors="replace").splitlines()
     boots = [i for i, line in enumerate(lines) if line.startswith("Linux version ")]
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version 7\.3\.0-rc7-shiba-ram-sleep([1-9]|1[0-3]) ", lines[boots[0]])
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-4]) ",
+                       lines[boots[0]])
     require(version, "Missing RAM kernel")
-    core = int(version[1]) >= 2
-    pins = int(version[1]) >= 3
-    ufs = int(version[1]) >= 4
-    hibern8 = int(version[1]) >= 5
-    device_sleep = int(version[1]) >= 6
-    wlan = int(version[1]) >= 7
-    restart = int(version[1]) >= 8
-    resources = version[1] == "9"
-    attach = version[1] == "10"
-    repeat = version[1] == "13"
-    station = version[1] == "12" or repeat
+    profile = int(version[2])
+    compare = profile == 14
+    require(compare or version[1] == "7.3.0-rc7", "Unexpected RAM kernel release")
+    core = profile >= 2
+    pins = profile >= 3
+    ufs = profile >= 4
+    hibern8 = profile >= 5
+    device_sleep = profile >= 6
+    wlan = profile >= 7
+    restart = profile >= 8
+    resources = profile == 9
+    attach = profile == 10
+    repeat = profile >= 13
+    station = profile >= 12
     cycles = 8 if repeat else 2 if restart else 1
-    radio = version[1] == "11" or station
+    radio = profile >= 11
     host_mode = "sleep" if device_sleep else "active"
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
         providers = runpy.run_path(str(helper))["providers"]()
     window = lines[boots[0]:boots[1]]
+    if compare:
+        require(not any(re.search(r"\bBUG[ :]|Bad page state|shiba skb:|SLUB:? kmalloc-2k\b",
+                                  line) for line in window), "Unexpected allocator event")
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING: CPU:|Oops:|"
                               r"shiba-wdt-handoff: (?:expired|stopped|refused)", line)
                     for line in window), "Unexpected kernel or watchdog event")
@@ -116,6 +152,7 @@ def report(capture):
         or "station endpoint" in line or "PME acknowledged" in line
         or (wlan and ("MSI receiver " in line or "BCM4398 online" in line
                       or "13120000.pcie: restart " in line or "13120000.pcie: radio " in line
+                      or "13120000.pcie: task freezer " in line
                       or "shiba-wlan-dma " in line
                       or "shiba wlan: " in line or "preflight mask=" in line or "MSI preflight " in line))
         or "SHIBA_WDT_" in line or "shiba-cl0:" in line or "shiba-ram-pins:" in line]
@@ -149,6 +186,7 @@ def report(capture):
     host = "shiba-wlan-host 13120000.pcie: "
     endpoint = r"shiba-wlan-dma 0000:01:00\.0: "
     pme_acks = 0
+    unix, tcp, thaws = [], [], []
 
     def host_cycle(n):
         nonlocal pme_acks
@@ -158,6 +196,9 @@ def report(capture):
             for event in ("activation started", "starting firmware", "firmware country verified",
                           "activation complete"):
                 expect("shiba wlan: " + event)
+            if compare:
+                compare_unix(events, n, unix)
+                tcp.append(compare_tcp(events, n))
             if station:
                 expect(f"shiba-ram-init: station cycle={n} associated=1 echoes=8 disconnected=1 down=1")
             # Only the repeat driver can acknowledge a pending endpoint
@@ -192,21 +233,27 @@ def report(capture):
             expect(host + f"radio cycle={n} irq=1 drained=1 restored=1")
         expect(f"shiba-ram-init: wlan cycle={n} chip=60034398 idle=1")
 
+    def check_devices(step, h8):
+        if pins:
+            expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
+        if hibern8:
+            expect(f"shiba-ram-init: h8 step={step} cycles={h8}")
+        if device_sleep:
+            expect(f"shiba-ram-init: power step={step} mode=0x11")
+        if ufs:
+            expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
+
     expect("shiba-ram-init: start")
     if core:
         reload(False)
-    if pins:
-        expect("shiba-ram-init: pins step=0 controllers=13 banks=56")
-    if hibern8:
-        expect("shiba-ram-init: h8 step=0 cycles=0")
-    if device_sleep:
-        expect("shiba-ram-init: power step=0 mode=0x11")
-    if ufs:
-        expect("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
+    check_devices(0, 0)
+    if compare:
+        compare_unix(events, 0, unix)
     if wlan:
         host_cycle(1)
     elapsed, timers, drops = [], [], []
-    for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
+    stages = () if compare else ("freezer", "devices", "platform", "none", "none", "none")
+    for step, mode in enumerate(stages, 1):
         expect(f"shiba-ram-init: step={step} test={mode}")
         if core:
             reload(True)
@@ -258,18 +305,18 @@ def report(capture):
             interval = (samples[-1][0] - samples[0][0]) / 1_000_000
             require(abs(interval - elapsed[-1]) < 100, "Samples do not bracket suspend")
             drops.append(countdown(samples))
-        if pins:
-            expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
-        if hibern8:
-            expect(f"shiba-ram-init: h8 step={step} cycles={step-1}")
-        if device_sleep:
-            expect(f"shiba-ram-init: power step={step} mode=0x11")
-        if ufs:
-            expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
+        check_devices(step, step - 1)
     for cycle in range(2, cycles + 1):
         if repeat:
             reload(True)
             require(core_sample(events)[2] >= 58, "Missing fresh watchdog before restart")
+            if compare:
+                expect(host + f"task freezer cycle={cycle-1} thawed host idle")
+                thaw = re.fullmatch(rf"shiba-ram-init: compare thaw={cycle-1} elapsed_ms=([0-9]{{4}})",
+                                    next(events, ""))
+                require(thaw and 5700 <= int(thaw[1]) <= 8500, "Invalid task freezer duration")
+                thaws.append(int(thaw[1]))
+                check_devices(cycle - 1, 0)
             expect(f"shiba-ram-init: repeat cycle={cycle}")
         expect(host + "restart isolated bypass=4c1")
         expect(host + "restart level pmu=4c1")
@@ -278,22 +325,26 @@ def report(capture):
             expect(host + f"restart PMU sample={index} value=401")
         expect(host + "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1")
         host_cycle(cycle)
+    if compare:
+        compare_unix(events, cycles + 1, unix)
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
     watchdog = ({"stage_reloads": len(drops), "countdown_ticks": drops} if core else
                 {"watchdog_feeds": len(feeds)})
+    pm_cycles = 0 if compare else 5
+    reads = 1 + len(stages) + len(thaws)
     if pins:
         watchdog.update(controllers=len(providers), banks=sum(map(len, providers.values())),
-                        callback_pairs=4 * len(providers))
+                        callback_pairs=0 if compare else 4 * len(providers))
     if ufs:
-        watchdog.update(ufs_disks_ro=4, ufs_reads=7, ufs_pm_cycles=5)
+        watchdog.update(ufs_disks_ro=4, ufs_reads=reads, ufs_pm_cycles=pm_cycles)
     if hibern8:
-        watchdog.update(hibern8_cycles=5)
+        watchdog.update(hibern8_cycles=pm_cycles)
     if device_sleep:
-        watchdog.update(device_sleep_cycles=5, active_mode_reads=7)
+        watchdog.update(device_sleep_cycles=pm_cycles, active_mode_reads=reads)
     if wlan:
-        watchdog.update(wlan_host_cycles=cycles, wlan_pm_checks=5)
+        watchdog.update(wlan_host_cycles=cycles, wlan_pm_checks=pm_cycles)
     if attach or radio:
         watchdog.update(wlan_client_attaches=cycles, wlan_client_releases=cycles)
     if radio:
@@ -304,14 +355,31 @@ def report(capture):
         watchdog.update(wlan_reloads=cycles - 1)
         if pme_acks:
             watchdog.update(wlan_pme_acks=pme_acks)
+    if compare:
+        watchdog.update(kernel_release=version[1], task_freezer_ms=thaws,
+                        unix_samples=unix, tcp_samples=tcp)
     if resources:
         watchdog.update(wlan_dma_preflights=2, wlan_msi_preflights=2, wlan_resource_unbinds=2)
     return {**watchdog, "controls_ms": elapsed[:3],
             "timer_ms": timers, "round_trip_ms": elapsed[3:]}
 
 
+def check_peer(result, peer):
+    samples = result.get("tcp_samples", [])
+    require(len(samples) == 8, "Expected a RAM comparison capture")
+    expected = ["Ready"]
+    for row in samples:
+        expected.append("TCP cycle={cycle} out_bytes={out_bytes} in_bytes={in_bytes}".format(**row))
+    expected.append("Unique UDP requests 64")
+    require(peer.splitlines() == expected, "AP and Pixel traffic records differ")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
+    parser.add_argument("--peer", type=Path, help="Check the comparison AP's echo service output")
     args = parser.parse_args()
-    print(json.dumps(report(args.capture.read_bytes())))
+    result = report(args.capture.read_bytes())
+    if args.peer:
+        check_peer(result, args.peer.read_text())
+    print(json.dumps(result))

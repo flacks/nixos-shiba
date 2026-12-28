@@ -54,6 +54,9 @@ and the installed generation live on `nixos-root`.
   A subsequent [allocator test](docs/wlan-driver.md#ordinary-allocator-results)
   faulted while SLUB was draining a spare batch of objects during
   Wi-Fi transmit completion. **Both panics remain unresolved.**
+  In the [RAM comparison](docs/ram-sleep.md#task-freezer-comparison-results),
+  7.3-rc7 and 7.3.11 each passed eight Wi-Fi cycles and seven task
+  freezes with the encrypted root closed. Neither reproduced the panic.
   Keep further restart experiments on a RAM root.
   The installed kernel still starts the radio once per boot and
   keeps suspend disabled.

@@ -602,7 +602,8 @@ then switches directions. It uses nonblocking I/O and stops on a
 short send or a full socket. Both workloads verify the same number
 of messages and bytes.
 
-The ordinary USB freezer kernel records the first allocation attempt
+The ordinary USB freezer kernel and the
+[RAM comparison](ram-sleep.md#kernel-comparison) record the first allocation attempt
 for each 2 KiB linear head requested by `__alloc_skb()`. It carries
 the allocation path on the caller's stack, so a CPU change during
 allocation cannot mix two requests. The counters distinguish three
@@ -1274,6 +1275,23 @@ removed the scratch file and verified slot flags, all 36 boot
 ranges, station files and storage policies. Automatic unlock and
 Wi-Fi startup worked. The Pixel sent at 640 Mbit/s and received at
 862 Mbit/s with zero interface errors or drops.
+
+#### Stable kernel comparison
+
+We moved the restart test to a [RAM root](ram-sleep.md#task-freezer-comparison-results)
+to compare Linux 7.3-rc7 and 7.3.11 without exposing a mounted disk
+to a crash. Both builds use the same client, firmware and local
+socket tests. The RAM test leaves the UFS queues alone during the hold
+and uses an isolated 2.4 GHz AP. The earlier faults occurred on a
+mounted root with a different network and more concurrent activity.
+
+Between these kernel revisions, the functions that allocate socket
+heads, replace a full per-CPU batch and free a detached batch retain
+the same logic. The stable SLUB change in `65b64795bbc1` affects
+prefilling batches from the shared pool. It does not change the
+faulting bulk-free scan. Changes to deferred packet freeing in
+`7499fcbf69df` and `2a233314fbd6` could affect timing. We have
+no evidence tying either change to the two panics.
 
 ### Boot path and local performance
 

@@ -99,8 +99,38 @@ static int time_left(void)
 }
 #endif
 
+#ifdef SHIBA_WLAN_COMPARE
+#define FREEZE_TIMEOUT "/sys/power/pm_freeze_timeout"
+
+/* Freeze tasks only after the station, client and link have all stopped.
+ * Each fresh watchdog interval covers one freeze and the following join.
+ */
+static bool compare_thaw(unsigned int cycle)
+{
+	long start, elapsed;
+	bool thawed;
+
+	if (!read_attr(FREEZE_TIMEOUT, "20000\n") ||
+	    !write_attr(FREEZE_TIMEOUT, "2000\n"))
+		return false;
+	start = now_ms();
+	thawed = start >= 0 && write_attr(WLAN_PORT "/freezer_test", "freeze\n");
+	elapsed = now_ms() - start;
+	if (!write_attr(FREEZE_TIMEOUT, "20000\n") || !thawed ||
+	    !read_attr(FREEZE_TIMEOUT, "20000\n") ||
+	    elapsed < 5700 || elapsed > 8500)
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: compare thaw=%u elapsed_ms=%llu\n",
+		cycle, (unsigned long long)elapsed);
+	return read_attr(WAKES, "0\n") &&
+	       read_attr("/sys/devices/system/cpu/online", "0-8\n") &&
+	       check_pins(PIN_DRIVER, cycle) && check_ufs(cycle);
+}
+#endif
+
 static bool run(void)
 {
+#ifndef SHIBA_WLAN_COMPARE
 	static const struct {
 		const char *mode;
 		const char *selected;
@@ -113,12 +143,16 @@ static bool run(void)
 		{ "none", "[none] core processors platform devices freezer\n", "2\n" },
 		{ "none", "[none] core processors platform devices freezer\n", "3\n" },
 	};
+#endif
 
 	if (mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL))
 		return false;
 	for (int i = 0; i < 5 && !read_attr(WAKES, "0\n"); i++)
 		sleep(1);
-	if (!read_attr(WAKES, "0\n") || !read_attr("/sys/power/state", "freeze mem\n") ||
+	if (!read_attr(WAKES, "0\n") ||
+#ifndef SHIBA_WLAN_COMPARE
+	    !read_attr("/sys/power/state", "freeze mem\n") ||
+#endif
 	    !read_attr("/sys/devices/system/cpu/online", "0-8\n") ||
 	    !write_attr("/sys/power/pm_async", "0") ||
 	    !read_attr("/sys/power/pm_async", "0\n"))
@@ -142,10 +176,15 @@ static bool run(void)
 	if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL))
 		return false;
 #endif
+#ifdef SHIBA_WLAN_COMPARE
+	if (!compare_sockets(0))
+		return false;
+#endif
 #ifdef SHIBA_WLAN_TEST
 	if (!check_wlan(1))
 		return false;
 #endif
+#ifndef SHIBA_WLAN_COMPARE
 	for (unsigned int i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
 		long start, elapsed;
 		bool idle = !strcmp(stages[i].mode, "none");
@@ -191,11 +230,14 @@ static bool run(void)
 		    !read_attr("/sys/devices/system/cpu/online", "0-8\n"))
 			return false;
 	}
+#endif
 #ifdef SHIBA_WLAN_REPEAT
+#ifndef SHIBA_WLAN_COMPARE
 	/* The last suspend stage already checked WAKES. Its sysfs window
 	 * closes at 45 s. The host checks the completed wakes on each
 	 * restart, with a separate watchdog deadline for each attempt.
 	 */
+#endif
 	for (unsigned int cycle = 2; cycle <= WLAN_CYCLES; cycle++) {
 		if (!read_attr(WDT "state", "active\n") ||
 		    write(watchdog, ".", 1) != 1)
@@ -204,10 +246,18 @@ static bool run(void)
 
 		if (before < 58 || before > 60)
 			return false;
+#ifdef SHIBA_WLAN_COMPARE
+		if (!compare_thaw(cycle - 1))
+			return false;
+#endif
 		dprintf(logfd, "<5>shiba-ram-init: repeat cycle=%u\n", cycle);
 		if (!check_wlan(cycle))
 			return false;
 	}
+#ifdef SHIBA_WLAN_COMPARE
+	if (!compare_sockets(WLAN_CYCLES + 1) || !read_attr(WAKES, "0\n"))
+		return false;
+#endif
 #elif defined(SHIBA_WLAN_RESTART)
 	if (!check_wlan(2))
 		return false;

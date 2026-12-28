@@ -18,6 +18,8 @@ interrupt delivery and DMA shutdown on both enumerations. The twelfth
 associated with an isolated access point on each enumeration, tested
 bidirectional traffic, disconnected and shut down the host. The
 thirteenth repeated that sequence eight times on a single boot.
+The [fourteenth profile](#kernel-comparison) compares task freezes on
+7.3-rc7 and 7.3.11. It leaves the devices awake throughout the test.
 The installed system still runs with suspend disabled.
 
 ## What ran
@@ -38,8 +40,8 @@ interactive console in any of these images. Each station profile also mounts
 procfs and runs the three station programs from RAM.
 
 The init program checks all nine CPUs and disables asynchronous
-device suspend for this boot. It writes `freeze` to `/sys/power/state`
-at each of six steps. The first three select `freezer`, `devices` and
+device suspend for this boot. Profiles 1–13 write `freeze` to
+`/sys/power/state` at each of six steps. The first three select `freezer`, `devices` and
 `platform` in `pm_test`. Each returns after a five-second delay.
 The platform control reaches the late and noirq device callbacks
 and returns before the idle loop.
@@ -396,6 +398,36 @@ driver release. The [client test](../tests/wlan-client.py) checks
 quiet and pending endpoints, a dropped write, invalid register
 values, read failures and a second event before the final readback.
 
+### Kernel comparison
+
+Profile 14 tests the failure window from the
+[ordinary allocator run](wlan-driver.md#ordinary-allocator-results)
+without mounting the installed root. Use the same disposable session,
+driver, firmware, AP and RAM filesystem for both kernels. Compare
+the generated seeds, `init` and `out/usr/shiba-sleep.cpio` with `cmp`
+before boot. The packer checks each kernel release and requires the
+allocation observer with SLUB debugging disabled.
+
+PID 1 runs eight independent station lifetimes. On every join it
+checks eight UDP echoes and two TCP streams of numbered 32 KiB
+blocks. Each sender runs for four seconds. Both peers check the
+data and agree on the block count. After disconnect and link shutdown,
+the host driver permits one six-second freeze of userspace and
+freezable kernel threads. The next link start requires a successful
+thaw. The eighth shutdown ends the test.
+
+At each join, before the first start and after the last stop, PID 1
+sends 8,192 local socket messages at each queue depth, 1 and 32.
+It checks the received data and the task's counters for 2 KiB socket
+heads. The system-wide counters also include unrelated allocations.
+The observer cannot identify which code changed a freed object.
+
+The driver refuses device suspend in this profile. PID 1 verifies
+zero wakes and Hibern8 cycles, active UFS power mode, four read-only
+disks and the same direct 4 KiB read at startup and after each thaw.
+It never issues the mounted-root UFS quiesce or resume commands.
+The watchdog covers each freeze and the following join.
+
 ### Host checks
 
 Run the host models with the matching kernel source.
@@ -433,6 +465,8 @@ Use the kernel revision and builder option for the desired test.
 | Radio firmware | `ae52e3e82aaffb9ca406b7b821510397bd082c85` | `--wlan-radio-us "$private/firmware"` |
 | Isolated station | `ef254b88a7ee882f5bab20f9c7914d2f1bc78b9c` | `--wlan-station-us "$private/firmware" "$work/session"` |
 | Repeated station shutdown | `6f91c6b5712a58e5387eba8f58f66d69919aefb7` | `--wlan-repeat-us "$private/firmware" "$work/session"` |
+| Task freezer, 7.3-rc7 | `d7d527742983abb7421903f7fd25f22414ed0613` | `--wlan-compare-us "$private/firmware" "$work/session"` |
+| Task freezer, 7.3.11 | `214e06db8a915f92a5d8f1c93883da6dc1ea724a` | `--wlan-compare-us "$private/firmware" "$work/session"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -526,10 +560,33 @@ complete pairs of AP connect and disconnect events. Retransmissions
 do not count as new messages. Use a fresh session and private build
 directory for each series.
 
+For profile 14 run `python3 -IB tests/ram-compare.py` on the host.
+Build both listed commits in separate directories with
+`--wlan-compare-us`. Start a fresh instance of the following service
+in the isolated namespace for each boot. It accepts only the test
+station and stops after eight pairs of transfers or a 450-second
+deadline. Leave hostapd running until the eighth disconnect.
+
+```sh
+python3 -IB tools/shiba-ram-echo.py "$ap" --compare >"$work/peer.log"
+```
+
+Capture serial through the return to the installed system. Check that
+the AP logged eight connections and eight disconnects. Compare the
+transfer counts and test the serial verifier against damaged records.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --peer "$work/peer.log"
+python3 -IB tests/ram-wlan-attach.py "$capture"
+```
+
+Discard both private build trees, images, AP configuration and session
+after the comparison. Keep serial and AP logs out of source control.
+
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-The three firmware profiles contain private files, so their digests are omitted.
+The firmware profiles contain private files, so their digests are omitted.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |
@@ -558,11 +615,13 @@ not wake the kernel, recovery can require a watchdog or hardware reset.
 For one private UART capture starting before the RAM kernel and
 ending after the installed kernel starts, run
 `python3 -IB tests/ram-sleep.py "$capture"`. The checker requires
-ordered control and wake records, watchdog observations and a normal
-restart. When the watchdog core is enabled it also checks the duration
+ordered events for the selected profile, watchdog observations and a normal
+restart. For profiles 2–13 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
-stage. The output contains only measurements.
+stage. For profile 14 it checks one fresh watchdog sample before each
+task freeze and rejects any device suspend. The output contains only
+measurements.
 
 ### Boot feeder
 
@@ -886,6 +945,48 @@ records, misc and all 36 checked boot ranges matched. With B’s kernel
 configuration the PCIe driver object was byte-identical before and
 after the change.
 
+### Task freezer comparison results
+
+Both kernels passed [profile 14](#kernel-comparison) on the same
+Pixel 8. The two builds had byte-identical configuration seeds,
+ARM64 init programs and embedded RAM filesystems. The generated
+configurations differed in release labels, the new
+`CONFIG_HAVE_EXIT_THREAD` capability on stable and the removal of an
+unused, disabled Intel driver option. Each boot image repacked
+identically. The installed kernel stayed on 7.3-rc7.
+
+| Measurement per RAM boot | 7.3-rc7 | 7.3.11 |
+| --- | ---: | ---: |
+| Successful joins and disconnects | 8 | 8 |
+| Verified UDP echoes | 64 | 64 |
+| TCP bytes sent by Pixel | 56,393,728 | 57,835,520 |
+| TCP bytes received by Pixel | 20,250,624 | 20,545,536 |
+| Freeze and thaw time over seven holds, ms | 6,028–6,236 | 6,032–6,256 |
+| Immediate sends with a nonempty / empty main batch | 81,920 / 0 | 81,919 / 1 |
+| Queued sends with a nonempty / empty main batch | 75,610 / 6,310 | 75,520 / 6,400 |
+| Allocation fallbacks during local socket sends | 0 | 0 |
+| Endpoint PME acknowledgements during shutdown | 0 | 1 |
+
+The AP confirmed all 16 TCP byte counts on each boot. Both kernels
+verified 163,840 local messages, eight clean DMA shutdowns and eight
+direct UFS reads. The serial checker rejected 942 damaged versions
+of each capture. Neither kernel panicked.
+
+Both automatic reboots returned to the installed B image. The slot
+flags, misc and all 36 checked boot ranges matched. Automatic unlock
+and Wi-Fi startup worked. On the usual LAN after the control, B sent
+at 567 Mbit/s and received at 871 Mbit/s. After the stable trial it
+sent at 679 Mbit/s and received at 912 Mbit/s. Neither return showed
+interface errors or drops. These rates describe the installed kernel.
+
+This comparison cannot show that 7.3.11 fixed the earlier crashes.
+The control also passed. The isolated 2.4 GHz network carried about
+12–14 Mbit/s from the phone and 4–5 Mbit/s towards it, far below
+the traffic in the [mounted-root trial](wlan-driver.md#ordinary-allocator-results).
+The RAM root also omits the normal userspace workload, USB networking
+and UFS management callbacks. These results apply to the comparison
+profile only.
+
 ### Remaining work
 
 Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
@@ -926,9 +1027,9 @@ The allocator read an invalid pointer from a spare batch while making
 room for another object. The stack does not identify the writer. Both
 failures occurred after reassociation with UFS still powered.
 
-Use a RAM root for the next comparison. Start with Wi-Fi traffic and
-the local socket workloads before and after a radio restart. Keep UFS
-powered and the installed root closed. Check the spare batch when it
+Keep UFS powered and the installed root closed. On the RAM root,
+increase packet volume towards the earlier workload and compare both
+kernels again. Check the spare batch when it
 is set aside and again before draining it. That can distinguish a bad
 entry at insertion from a later change without logging buffer addresses.
 
