@@ -22,7 +22,10 @@ The [fourteenth profile](#kernel-comparison) compares task freezes on
 7.3-rc7 and 7.3.11. It leaves the devices awake throughout the test.
 The [fifteenth profile](#spare-batch-checks) tracks changes to SLUB
 spare batches during the same workload on 7.3.11.
-The installed system still runs with suspend disabled.
+The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
+three timed wakes with the installed root closed, then returned to the
+installed 7.3.11 system. The installed system still runs with suspend
+disabled.
 
 ## What ran
 
@@ -502,6 +505,7 @@ Use the kernel revision and builder option for the desired test.
 | Radio firmware | `ae52e3e82aaffb9ca406b7b821510397bd082c85` | `--wlan-radio-us "$private/firmware"` |
 | Isolated station | `ef254b88a7ee882f5bab20f9c7914d2f1bc78b9c` | `--wlan-station-us "$private/firmware" "$work/session"` |
 | Repeated station shutdown | `6f91c6b5712a58e5387eba8f58f66d69919aefb7` | `--wlan-repeat-us "$private/firmware" "$work/session"` |
+| Repeated station shutdown, 7.3.11 | `5490a12460faa427fb20f8640ef6d7c9b79ad9f9` | `--wlan-repeat-us "$private/firmware" "$work/session"` |
 | Task freezer, 7.3-rc7 | `d7d527742983abb7421903f7fd25f22414ed0613` | `--wlan-compare-us "$private/firmware" "$work/session"` |
 | Task freezer, 7.3.11 | `214e06db8a915f92a5d8f1c93883da6dc1ea724a` | `--wlan-compare-us "$private/firmware" "$work/session"` |
 | Spare batch checks, 7.3.11 | `5490a12460faa427fb20f8640ef6d7c9b79ad9f9` | `--wlan-spare-us "$private/firmware" "$work/session"` |
@@ -597,6 +601,28 @@ the eighth disconnect. Require 64 distinct requests and eight
 complete pairs of AP connect and disconnect events. Retransmissions
 do not count as new messages. Use a fresh session and private build
 directory for each series.
+
+The RAM and installed kernel releases are checked independently.
+Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
+kernel. Profiles 1–12 require rc7 and profile 15 requires 7.3.11.
+For profile 13 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
+run both checks on the same private serial capture.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --peer "$work/peer.log"
+python3 -IB tests/ram-wlan-attach.py "$capture" --installed-release 7.3.11
+```
+
+Save only the echo service's standard output to `peer.log`. On profile
+13 it must report exactly 64 unique requests. Check hostapd separately
+for eight connections and eight disconnects.
+
+Omit `--installed-release` for historical captures returning to rc7. The default
+still rejects a 7.3.11 return. An unexpected third kernel fails either
+check. The second banner only establishes the return kernel release.
+Check the installed kernel notes, root, station and slot flags separately.
+Run `python3 -IB tests/ram-boot-releases.py` to exercise the release
+combinations using synthetic banners.
 
 For profile 14 run `python3 -IB tests/ram-compare.py` on the host.
 Build both listed commits in separate directories with
@@ -992,6 +1018,32 @@ records, misc and all 36 checked boot ranges matched. With B’s kernel
 configuration the PCIe driver object was byte-identical before and
 after the change.
 
+### Linux 7.3.11 suspend-to-idle results
+
+One RAM boot of profile 13 ran on the same Linux revision as the
+[confirmed 7.3.11 client](handheld.md#updating-the-installed-wi-fi-kernel-to-7311).
+The first Wi-Fi session finished before suspend. The other seven
+sessions ran after the third wake. Wi-Fi was off during sleep.
+
+| Measurement | Results in order (ms) |
+| --- | --- |
+| Freezer, device and platform controls | 5154, 5247, 5424 |
+| Timer to wake | 2019, 2019, 2015 |
+| Complete state write | 2339, 2334, 2334 |
+
+The four UFS disks remained read-only. Five device sleep and Hibern8
+cycles completed, and seven reads passed with the device back in active
+mode. The driver drained DMA and released interrupts on all eight Wi-Fi
+stops. One stop acknowledged a pending endpoint power event.
+
+The isolated AP recorded eight ordered join and disconnect pairs
+and 64 distinct UDP requests. The serial checker rejected 834 damaged
+captures. It rejected the real capture when configured to expect an
+rc7 return. The installed 7.3.11 boot restored automatic unlock and
+Wi-Fi. Both slot records, the update state and all 36 measured ranges
+matched. A separate transfer on the normal LAN reached 616 Mbit/s
+sent and 921 Mbit/s received.
+
 ### Task freezer comparison results
 
 Both kernels passed [profile 14](#kernel-comparison) on the same
@@ -1099,8 +1151,7 @@ takes `outstanding_lock` under the host lock in the callbacks and
 checks ordinary and PM request admission. The host model covers failed
 transitions. The handset exercised successful callbacks only.
 
-Investigate the post-reassociation panics before attempting a power
-change on a mounted root. The first WLUN boot faulted while allocating
+The first rc7 WLUN boot faulted while allocating
 a packet buffer for a local socket send. The previous kernel passed a
 control cycle. A second boot of the same WLUN image passed the checks
 with Wi-Fi held off after thaw and again after reassociation. The next
@@ -1119,11 +1170,11 @@ The allocator read an invalid pointer from a spare batch while making
 room for another object. The stack does not identify the writer. Both
 failures occurred after reassociation with UFS still powered.
 
-Keep UFS powered and the installed root closed. A useful next comparison
-would run both kernels with the same faster AP and clock checks.
-Track the detached batch from the last locked comparison to the start
-of the bulk-free scan. End that comparison before the allocator starts
-reordering entries. Keep addresses out of the report.
+Continue suspend testing on 7.3.11 with the installed root closed.
+If an allocator failure recurs there, track the detached batch from
+the last locked comparison to the start of the bulk-free scan. End
+that comparison before the allocator starts reordering entries.
+Keep addresses out of the report.
 
 The test phone's system target is UFS level 5, device power-down and
 link off. Changing the target to level zero would still reach the

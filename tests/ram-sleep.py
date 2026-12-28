@@ -96,20 +96,37 @@ def compare_tcp(events, cycle):
     return dict(cycle=cycle, out_bytes=out_bytes, out_kbps=out_kbps, in_bytes=in_bytes, in_kbps=in_kbps)
 
 
-def report(capture):
-    lines = capture.decode(errors="replace").splitlines()
+INSTALLED_RELEASES = ("7.3.0-rc7", "7.3.11")
+
+
+def capture_parser(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("--installed-release", choices=INSTALLED_RELEASES,
+                        default=INSTALLED_RELEASES[0], help="Expected release after the RAM test")
+    return parser
+
+
+def boot_window(lines, installed_release):
+    require(installed_release in INSTALLED_RELEASES, "Unknown installed kernel release")
     boots = [i for i, line in enumerate(lines) if line.startswith("Linux version ")]
     require(len(boots) == 2 and
-            lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
+            lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
     version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-5]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
+    require(profile in (13, 14) or version[1] == ("7.3.11" if profile == 15 else "7.3.0-rc7"),
+            "Unexpected RAM kernel release")
+    return lines[boots[0]:boots[1]], version[1], profile
+
+
+def report(capture, installed_release=INSTALLED_RELEASES[0]):
+    lines = capture.decode(errors="replace").splitlines()
+    window, ram_release, profile = boot_window(lines, installed_release)
     spare = profile == 15
     compare = profile >= 14
-    require(profile == 14 or version[1] == ("7.3.11" if spare else "7.3.0-rc7"),
-            "Unexpected RAM kernel release")
     core = profile >= 2
     pins = profile >= 3
     ufs = profile >= 4
@@ -127,7 +144,6 @@ def report(capture):
     if pins:
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
         providers = runpy.run_path(str(helper))["providers"]()
-    window = lines[boots[0]:boots[1]]
     if restart:
         require(not any(re.search(r"PLL sample=|PHY PLL split|PHY input split|restart PLL selector "
                                   r"readback=|PLL source selection failed|PHY gate restore retry",
@@ -386,7 +402,7 @@ def report(capture):
         if pme_acks:
             watchdog.update(wlan_pme_acks=pme_acks)
     if compare:
-        watchdog.update(kernel_release=version[1], task_freezer_ms=thaws,
+        watchdog.update(kernel_release=ram_release, task_freezer_ms=thaws,
                         unix_samples=unix, tcp_samples=tcp)
     if spare:
         watchdog.update(spare_samples=spare_samples)
@@ -397,8 +413,13 @@ def report(capture):
 
 
 def check_peer(result, peer):
-    samples = result.get("tcp_samples", [])
-    require(len(samples) == 8, "Expected a RAM comparison capture")
+    if "tcp_samples" in result:
+        samples = result["tcp_samples"]
+        require(len(samples) == 8, "Expected a RAM comparison capture")
+    else:
+        require(result.get("wlan_udp_echoes") == 64 and result.get("wlan_associations") == 8
+                and result.get("wlan_disconnects") == 8, "Expected a repeated station capture")
+        samples = []
     expected = ["Ready"]
     for row in samples:
         expected.append("TCP cycle={cycle} out_bytes={out_bytes} in_bytes={in_bytes}".format(**row))
@@ -407,11 +428,10 @@ def check_peer(result, peer):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture", type=Path)
-    parser.add_argument("--peer", type=Path, help="Check the comparison AP's echo service output")
+    parser = capture_parser(__doc__)
+    parser.add_argument("--peer", type=Path, help="Check the echo service output for profiles 13–15")
     args = parser.parse_args()
-    result = report(args.capture.read_bytes())
+    result = report(args.capture.read_bytes(), args.installed_release)
     if args.peer:
         check_peer(result, args.peer.read_text())
     print(json.dumps(result))

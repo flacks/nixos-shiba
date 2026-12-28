@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the resource sequence in a private profile 9 trace, entirely in memory."""
 
-import argparse
+from functools import partial
 from pathlib import Path
 import re
 import runpy
@@ -28,8 +28,11 @@ def variants(line):
         yield re.sub(rb"cycle=\d+", b"cycle=3", line)
 
 
-def check(capture):
-    report = runpy.run_path(str(Path(__file__).with_name("ram-sleep.py")))["report"]
+checker = runpy.run_path(str(Path(__file__).with_name("ram-sleep.py")))
+
+
+def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
+    report = partial(checker["report"], installed_release=installed_release)
     if report(capture).get("wlan_resource_unbinds") != 2:
         raise ValueError("Expected a successful profile 9 capture")
     lines = capture.splitlines(keepends=True)
@@ -59,6 +62,5 @@ def check(capture):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture", type=Path)
-    check(parser.parse_args().capture.read_bytes())
+    args = checker["capture_parser"](__doc__).parse_args()
+    check(args.capture.read_bytes(), args.installed_release)

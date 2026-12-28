@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Challenge the RAM DHD checker with edits to a private serial capture."""
 
-import argparse
+from functools import partial
 from pathlib import Path
 import runpy
 
 
-def check(capture):
-    report = runpy.run_path(str(Path(__file__).with_name("ram-sleep.py")))["report"]
+checker = runpy.run_path(str(Path(__file__).with_name("ram-sleep.py")))
+
+
+def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
+    report = partial(checker["report"], installed_release=installed_release)
     result = report(capture)
     lines = capture.splitlines(keepends=True)
     # A complete capture also contains normal station activation on B.
@@ -210,6 +213,5 @@ def check(capture):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture", type=Path)
-    check(parser.parse_args().capture.read_bytes())
+    args = checker["capture_parser"](__doc__).parse_args()
+    check(args.capture.read_bytes(), args.installed_release)

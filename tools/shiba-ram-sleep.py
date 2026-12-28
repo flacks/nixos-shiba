@@ -45,6 +45,16 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
+def ram_releases(version):
+    if version in (13, 14):
+        return ("7.3.0-rc7", "7.3.11")
+    if version == 15:
+        return ("7.3.11",)
+    if 1 <= version <= 12:
+        return ("7.3.0-rc7",)
+    raise ValueError("Unknown RAM profile")
+
+
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
            wlan_attach=False, radio=None, station=None, repeat=False, compare=False, spare=False):
@@ -235,9 +245,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                               repeat, compare, spare)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
-    releases = {14: ("7.3.0-rc7", "7.3.11"), 15: ("7.3.11",)}.get(version, ("7.3.0-rc7",))
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
-                    for release in releases)
+                    for release in ram_releases(version))
     if raw[56:60] != b"ARMd" or not raw.startswith(banners, offset("linux_banner")):
         raise ValueError("Unexpected kernel")
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
