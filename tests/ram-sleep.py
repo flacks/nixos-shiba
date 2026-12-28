@@ -51,21 +51,37 @@ def check_controllers(events, providers, phase):
         expected.remove(line)
 
 
+def counters(events, prefix, fields, suffix=""):
+    pattern = prefix + "".join(rf" {field}=(0|[1-9][0-9]{{0,19}})" for field in fields) + suffix
+    match = re.fullmatch(pattern, next(events, ""))
+    require(match, "Missing or invalid allocation counters")
+    sample = dict(zip(fields, map(int, match.groups())))
+    require(max(sample.values()) < 2**64, "Allocation counter overflow")
+    return sample
+
+
 def compare_unix(events, cycle, samples):
     fields = ("direct", "empty", "fallback", "all_direct", "all_empty", "all_fallback")
     for depth in (1, 32):
         prefix = f"shiba-ram-init: unix cycle={cycle} depth={depth} sendmsg=8192"
-        pattern = prefix + "".join(rf" {field}=(0|[1-9][0-9]{{0,19}})" for field in fields)
-        match = re.fullmatch(pattern, next(events, ""))
-        require(match, "Missing or invalid UNIX stream sample")
-        sample = dict(zip(fields, map(int, match.groups())))
+        sample = counters(events, prefix, fields)
         # All task sends must be classified. Background traffic can only
         # increase each cumulative counter since the previous snapshot.
         previous = samples[-1] if samples else {}
         require(sum(sample[key] for key in fields[:3]) == 8192 and
-                all(previous.get("all_" + key, 0) + sample[key] <= sample["all_" + key] < 2**64
+                all(previous.get("all_" + key, 0) + sample[key] <= sample["all_" + key]
                     for key in fields[:3]), "Invalid allocation path counts")
         samples.append(dict(cycle=cycle, depth=depth, **sample))
+
+
+def compare_spare(events, cycle, samples):
+    fields = ("saved", "checked", "flush", "objects")
+    sample = counters(events, f"shiba-ram-init: spare cycle={cycle}", fields, " bad=0")
+    require(sample["saved"] >= sample["checked"] >= sample["flush"] and
+            sample["objects"] >= sample["flush"], "Inconsistent spare counters")
+    if samples:
+        require(all(sample[key] >= samples[-1][key] for key in fields), "Spare counter decreased")
+    samples.append(dict(cycle=cycle, **sample))
 
 
 def compare_tcp(events, cycle):
@@ -86,12 +102,14 @@ def report(capture):
     require(len(boots) == 2 and
             lines[boots[1]].startswith("Linux version 7.3.0-rc7-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-4]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-5]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
-    compare = profile == 14
-    require(compare or version[1] == "7.3.0-rc7", "Unexpected RAM kernel release")
+    spare = profile == 15
+    compare = profile >= 14
+    require(profile == 14 or version[1] == ("7.3.11" if spare else "7.3.0-rc7"),
+            "Unexpected RAM kernel release")
     core = profile >= 2
     pins = profile >= 3
     ufs = profile >= 4
@@ -110,8 +128,12 @@ def report(capture):
         helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
         providers = runpy.run_path(str(helper))["providers"]()
     window = lines[boots[0]:boots[1]]
+    if restart:
+        require(not any(re.search(r"PLL sample=|PHY PLL split|PHY input split|restart PLL selector "
+                                  r"readback=|PLL source selection failed|PHY gate restore retry",
+                                  line) for line in window), "Unexpected PHY clock event")
     if compare:
-        require(not any(re.search(r"\bBUG[ :]|Bad page state|shiba skb:|SLUB:? kmalloc-2k\b",
+        require(not any(re.search(r"\bBUG[ :]|Bad page state|shiba skb:|shiba spare:|SLUB:? kmalloc-2k\b",
                                   line) for line in window), "Unexpected allocator event")
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING: CPU:|Oops:|"
                               r"shiba-wdt-handoff: (?:expired|stopped|refused)", line)
@@ -186,7 +208,12 @@ def report(capture):
     host = "shiba-wlan-host 13120000.pcie: "
     endpoint = r"shiba-wlan-dma 0000:01:00\.0: "
     pme_acks = 0
-    unix, tcp, thaws = [], [], []
+    unix, tcp, thaws, spare_samples = [], [], [], []
+
+    def local_workload(n):
+        compare_unix(events, n, unix)
+        if spare:
+            compare_spare(events, n, spare_samples)
 
     def host_cycle(n):
         nonlocal pme_acks
@@ -197,7 +224,7 @@ def report(capture):
                           "activation complete"):
                 expect("shiba wlan: " + event)
             if compare:
-                compare_unix(events, n, unix)
+                local_workload(n)
                 tcp.append(compare_tcp(events, n))
             if station:
                 expect(f"shiba-ram-init: station cycle={n} associated=1 echoes=8 disconnected=1 down=1")
@@ -248,7 +275,7 @@ def report(capture):
         reload(False)
     check_devices(0, 0)
     if compare:
-        compare_unix(events, 0, unix)
+        local_workload(0)
     if wlan:
         host_cycle(1)
     elapsed, timers, drops = [], [], []
@@ -326,7 +353,10 @@ def report(capture):
         expect(host + "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1")
         host_cycle(cycle)
     if compare:
-        compare_unix(events, cycles + 1, unix)
+        local_workload(cycles + 1)
+    if spare:
+        require(all(spare_samples[-1][key] > spare_samples[0][key] for key in ("flush", "objects")),
+                "No spare flush progress")
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
@@ -358,6 +388,8 @@ def report(capture):
     if compare:
         watchdog.update(kernel_release=version[1], task_freezer_ms=thaws,
                         unix_samples=unix, tcp_samples=tcp)
+    if spare:
+        watchdog.update(spare_samples=spare_samples)
     if resources:
         watchdog.update(wlan_dma_preflights=2, wlan_msi_preflights=2, wlan_resource_unbinds=2)
     return {**watchdog, "controls_ms": elapsed[:3],

@@ -104,11 +104,48 @@ out:
 	return ok;
 }
 
+#ifdef SHIBA_WLAN_SPARE
+/* Read only cumulative counts. The last snapshot must show a full spare
+ * was selected for flushing since the checkpoint before radio startup.
+ */
+static bool compare_spare(unsigned int cycle)
+{
+	static unsigned long long initial;
+	unsigned long long saved, checked, flush, objects;
+	char buf[256];
+	int fd, used = 0;
+	ssize_t n;
+
+	fd = open("/proc/shiba_spare", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0 || buf[n - 1] != '\n')
+		return false;
+	buf[n] = 0;
+	if (sscanf(buf, "saved=%llu checked=%llu flush=%llu objects=%llu bad=0\n%n",
+		   &saved, &checked, &flush, &objects, &used) != 4 ||
+	    used != n || checked > saved || flush > checked || objects < flush)
+		return false;
+	if (!cycle)
+		initial = flush;
+	dprintf(logfd, "<5>shiba-ram-init: spare cycle=%u %s", cycle, buf);
+	return cycle != 9 || flush > initial;
+}
+#endif
+
 static bool compare_sockets(unsigned int cycle)
 {
 	long end = now_ms() + 2500;
 
-	return compare_unix(cycle, 1, end) && compare_unix(cycle, 32, end);
+	if (!compare_unix(cycle, 1, end) || !compare_unix(cycle, 32, end))
+		return false;
+#ifdef SHIBA_WLAN_SPARE
+	return compare_spare(cycle);
+#else
+	return true;
+#endif
 }
 
 static bool compare_io(int fd, bool tx, void *buf, size_t len, long end)

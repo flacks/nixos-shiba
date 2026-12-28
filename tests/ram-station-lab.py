@@ -5,6 +5,7 @@
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -44,6 +45,26 @@ with tempfile.TemporaryDirectory() as temp:
     assert access[b"channel"] == b"6" and access[b"ap_isolate"] == b"1"
     assert client[b"proto"] == b"RSN" and access[b"wpa"] == b"2"
     assert client[b"group"] == client[b"pairwise"] == access[b"rsn_pairwise"] == b"CCMP"
+    # The faster AP changes neither the disposable pair nor the station.
+    cli = [sys.executable, "-IB", tools / "shiba_ram_lab.py"]
+    assert access[b"hw_mode"] == b"g" and access[b"max_num_sta"] == b"1"
+    assert not set(access).intersection({b"wmm_enabled", b"ieee80211n", b"ieee80211ax",
+                                         b"ht_capab", b"he_oper_chwidth"})
+    ht = b"wmm_enabled=1\nieee80211n=1\n"
+    he = b"ieee80211ax=1\nhe_oper_chwidth=0\n"
+    for name, flags, expected in (("he", [], ht + he), ("ht", ["--no-he"], ht)):
+        target = root / (name + ".conf")
+        cmd = [*cli, key, "--ap-config", target, "--ht20", *flags]
+        result = subprocess.run(cmd, capture_output=True, check=True)
+        assert not result.stdout and not result.stderr
+        assert target.stat().st_mode & 0o777 == 0o400
+        assert target.read_bytes() == ap.read_bytes() + expected
+        assert lab["client"](key) == conf
+        reject(lab["client"], target)
+    unused = root / "unused"
+    for args in ([unused, "--ht20"], [key, "--ap-config", unused, "--no-he"]):
+        assert subprocess.run([*cli, *args], capture_output=True).returncode == 2
+        assert not unused.exists()
     reject(lab["client"], ap)
     link = root / "link"
     link.symlink_to(key)
@@ -86,4 +107,4 @@ def check_echo(repeat, excess):
 for repeat in (False, True):
     check_echo(repeat, False)
     reject(check_echo, repeat, True)
-print("Verified isolated test pair, private file checks, archive selection and both echo limits.")
+print("Verified isolated test pair, HT20/HE20 configs, private files, archive and both echo limits.")

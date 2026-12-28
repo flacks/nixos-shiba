@@ -57,6 +57,9 @@ and the installed generation live on `nixos-root`.
   In the [RAM comparison](docs/ram-sleep.md#task-freezer-comparison-results),
   7.3-rc7 and 7.3.11 each passed eight Wi-Fi cycles and seven task
   freezes with the encrypted root closed. Neither reproduced the panic.
+  Two [higher traffic runs](docs/ram-sleep.md#spare-batch-results) on
+  7.3.11 checked 40,219 full batches before bulk free without detecting
+  a changed pointer. The observer stops before the lock is released.
   Keep further restart experiments on a RAM root.
   The installed kernel still starts the radio once per boot and
   keeps suspend disabled.

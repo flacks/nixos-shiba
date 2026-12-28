@@ -1293,6 +1293,13 @@ faulting bulk-free scan. Changes to deferred packet freeing in
 `7499fcbf69df` and `2a233314fbd6` could affect timing. We have
 no evidence tying either change to the two panics.
 
+The [spare batch test](ram-sleep.md#spare-batch-results) compares
+the live entries at installation and removal. With a faster AP, a
+retained PCIe start failed after five successful transfers. The
+revised RAM driver checks the source selector before sampling the
+PHY. The full run reached 136 Mbit/s on transmit. The observer
+cannot rule out damage after the batch leaves the per-CPU lock.
+
 ### Boot path and local performance
 
 We compared the same verified B image booted from internal storage

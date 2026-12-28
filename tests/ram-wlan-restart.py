@@ -75,6 +75,36 @@ static struct {
 } hw;
 static char soc[8], udbg[0x38], phy[0x1860];
 
+/* The selector must drain the MID write on both paths. Only a retained
+ * restart flushes the PLL write and waits before the first PHY access.
+ */
+enum field { INPUT, INTERNAL, CONTROL, LOCK, LEVEL, SOURCE, FIELDS };
+static struct selection {
+    bool warm;
+    u32 mid, readback, pair[2][FIELDS];
+    unsigned int step;
+} *selection;
+
+static u32 selector_access(void *p, bool write, u32 value)
+{
+    struct selection *s = selection;
+    unsigned int i = s->step++, prefix = s->warm ? 4 : 3;
+    if (i < prefix) {
+        assert(p == soc + 4 && !hw.elapsed && !hw.reads && !hw.pins);
+        assert(write == (i == 0 || i == 2));
+        if (write)
+            assert(value == (i == 0 ? 3U : 0x33U));
+        return i == 1 ? s->mid : s->readback;
+    }
+    /* Each pair member starts with fresh pin and PMU checks. */
+    void *order[FIELDS] = { phy + 0x32c, phy + 0xa80, udbg, udbg + 0x34, soc, soc + 4 };
+    unsigned int n = (i - prefix) / FIELDS, field = (i - prefix) % FIELDS;
+    assert(!write && n < 2 && p == order[field]);
+    assert(hw.pins == n + 1 && hw.reads == n + 1);
+    assert(hw.elapsed == 10 * (n + s->warm));
+    return s->pair[n][field];
+}
+
 /* Channel 1 power-down clear. No PHY reads or other writes in this phase. */
 static const struct { unsigned int offset, value; } wake[] = {
     { 0x00c, 0 }, { 0x928, 0x55 }, { 0x580, 2 }, { 0x208, 0 },
@@ -119,6 +149,17 @@ static int shiba_phy_pins(const struct shiba_phy_io *r)
 
 static u32 readl(void *p)
 {
+    if (selection)
+        return selector_access(p, false, 0);
+    if (p == phy + SHIBA_PHY_INPUT || p == phy + SHIBA_PHY_PLL_STATUS) {
+        assert(hw.active >= 2 && hw.pins >= 4 && hw.pmu == 0x401 && hw.wake == ARRAY_SIZE(wake));
+        assert(hw.status == SHIBA_PLL_LOCK && hw.control == 0x10141 && hw.level == 0x15);
+        if (p == phy + SHIBA_PHY_INPUT) {
+            hw.phy++;
+            return hw.fault == BAD_GATE ? 7 : 4;
+        }
+        return hw.fault == LOST_LOCK ? 0 : 3;
+    }
     if (p == soc)
         return hw.level;
     if (p == soc + 4) {
@@ -149,6 +190,10 @@ static void wake_write(u32 value, void *p)
 
 static void writel(u32 value, void *p)
 {
+    if (selection) {
+        selector_access(p, true, value);
+        return;
+    }
     hw.writes++;
     if (p == soc) {
         if (value == 0x15) {
@@ -205,21 +250,10 @@ static void accessible(const struct shiba_phy_io *regs)
     assert(hw.wake == ARRAY_SIZE(wake) && hw.pins >= 4);
 }
 
-static int shiba_phy_pll_pair(const struct shiba_phy_io *regs,
-                              const struct shiba_pll_sample *running, u32 *word, u32 *input)
-{
-    accessible(regs);
-    assert(!hw.phy && running->status == SHIBA_PLL_LOCK);
-    hw.phy++;
-    *word = hw.fault == LOST_LOCK ? 0 : 3;
-    *input = hw.fault == BAD_GATE ? 7 : 4;
-    return 0;
-}
-
 static int shiba_dbi_cap_read(const struct shiba_phy_io *regs, u32 *word)
 {
     accessible(regs);
-    assert(hw.phy);
+    assert(hw.phy == 2);
     *word = hw.fault == BAD_CAP && hw.dbi ? 0x44 : 0x40;
     hw.dbi++;
     return 0;
@@ -314,9 +348,84 @@ static struct shiba_wlan_link reset(enum fault fault)
     };
 }
 
+static void exercise_selection(struct selection s, int expected, unsigned int steps)
+{
+    struct shiba_wlan_link link = reset(OK);
+    struct shiba_pll_sample clock = { 0x10141, 4, 0x15, 7 };
+    u32 gate = ~0U;
+    hw.pmu = s.warm ? 0x401 : 1;
+    hw.status = 4;
+    link.regs.retained = s.warm ? BIT(10) : 0;
+    link.regs.elbi = elbi;
+    link.trace.open = s.warm ? 3 : 0;
+    link.trace.selected = ~0U;
+    selection = &s;
+    int ret = shiba_select_pll(&link.regs, &clock, &link.trace, &gate);
+    selection = NULL;
+    assert(ret == expected && s.step == steps);
+    if (ret) {
+        /* A split sample must not publish a plausible partial pair. */
+        if (ret == -EAGAIN)
+            assert(link.trace.selected == ~0U && gate == ~0U);
+        return;
+    }
+    assert(clock.source == 0x33 && gate == 7 && link.trace.selected == s.pair[0][INTERNAL]);
+    /* The pair can be stable but wrong. Reset must still enforce the
+     * cold and retained baselines before the first controller write.
+     */
+    resets = 0;
+    pll_before = pll_after = link.trace.open;
+    ret = shiba_controller_reset(&link.regs, &clock, &link.trace);
+    if (link.trace.open == s.pair[0][INTERNAL])
+        assert(!ret && resets == 3);
+    else
+        assert(ret == -EBUSY && !resets);
+}
+
+static void check_selector(void)
+{
+    for (unsigned int warm = 0; warm < 2; warm++) {
+        u32 pll = warm ? 3 : 0;
+        unsigned int prefix = warm ? 4 : 3, total = prefix + 2 * FIELDS;
+        const struct selection good = {
+            .warm = warm, .mid = 3, .readback = 0x33,
+            .pair = { { 7, pll, 0x10141, 4, 0x15, 0x33 },
+                      { 7, pll, 0x10141, 0xa0d, 0x15, 0x33 } },
+        };
+        struct selection s = good;
+        s.mid = 7;
+        exercise_selection(s, -EIO, 2);
+        if (warm) {
+            s = good;
+            s.readback = 3;
+            exercise_selection(s, -EIO, prefix);
+        }
+        s = good;
+        s.pair[0][INPUT] = s.pair[1][INPUT] = 4;
+        exercise_selection(s, -EIO, total);
+        for (unsigned int v = 0; v < 4; v++) {
+            s = good;
+            s.pair[0][INTERNAL] = s.pair[1][INTERNAL] = v;
+            exercise_selection(s, 0, total);
+        }
+        /* Loss of lock or drift in any clock field fails immediately.
+         * An internal PLL or gate mismatch needs both samples.
+         */
+        const u32 bad[FIELDS] = { 4, pll ^ 1, 0x10140, 0, 0x14, 3 };
+        for (unsigned int n = 0; n < 2; n++) {
+            for (unsigned int k = 0; k < FIELDS; k++) {
+                s = good;
+                s.pair[n][k] = bad[k];
+                exercise_selection(s, -EAGAIN, k < CONTROL ? total : prefix + (n + 1) * FIELDS);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     check_reset();
+    check_selector();
     const u32 refused[] = { 0x401, 0x4c0, 0xc1, 1, 0x6c1, ~0U };
     for (unsigned int i = 0; i < sizeof(refused) / sizeof(*refused); i++) {
         struct shiba_wlan_link link = reset(OK);
@@ -346,7 +455,7 @@ int main(void)
             assert(hw.writes && !hw.level && !hw.status && hw.control == 0x10140);
         assert(hw.requests == (f > EARLY_WAKE));
         assert(hw.wake == (f >= STAY_DOWN ? ARRAY_SIZE(wake) : 0));
-        assert(hw.phy == (f >= BAD_GATE));
+        assert(hw.phy == (f >= BAD_GATE ? 2U : 0U));
         assert(!!hw.dbi == (f >= BAD_CAP));
         assert(hw.gates == (f >= CAL_ERROR));
     }
@@ -378,10 +487,13 @@ int main(void)
 }
 """
 
+gate = function("shiba_gate_cycle")
+assert gate.index("shiba_select_pll(") < gate.index("shiba_controller_reset(")
 definitions = source[source.index("#define SHIBA_PHY_ISOLATED"):source.index("#define SHIBA_BAR0_BASE")]
 sample = source[source.index("struct shiba_pll_sample {"):source.index("struct shiba_phy_io {")]
 clocks = [function("shiba_" + name) for name in
-          ("pll_gated", "pll_read", "pll_stop", "pll_enable", "phy_active", "precal_pll")]
+          ("pll_gated", "pll_idle", "pll_read", "pll_stop", "pll_enable", "phy_active",
+           "phy_pll_pair", "select_pll", "precal_pll")]
 restart = [function("shiba_restart_" + name, header) for name in
            ("pair", "clocks", "restore", "wake", "calibrate")]
 program = "\n".join([model, definitions, sample, hardware, *clocks, *restart, controller, tests])
@@ -392,4 +504,5 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=program, text=True, check=True)
     subprocess.run([exe], check=True)
 
-print("Retained PCIe restart checked PMU and PLL guards, nine PHY writes, clock rollback and 512 reset cases.")
+print("Retained PCIe restart checked PMU and PLL guards, nine PHY writes, clock rollback, "
+      "cold and retained source selection and 512 reset cases.")

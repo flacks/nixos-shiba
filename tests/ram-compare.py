@@ -22,6 +22,7 @@ MODEL = r"""
 #define _GNU_SOURCE
 #define SHIBA_WLAN_COMPARE
 #define SHIBA_WLAN_REPEAT
+#define SHIBA_WLAN_SPARE
 #include <assert.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -35,7 +36,7 @@ MODEL = r"""
 static int logfd = STDERR_FILENO;
 static int udp, tcp;
 static unsigned int sent, total;
-static bool initial;
+static bool initial, spare;
 static const char *failure = "";
 #define IS(s) (!strcmp(failure, s))
 
@@ -55,8 +56,11 @@ static int device(int fd, int level, int opt, const char *name, size_t size)
 
 static int observer(const char *path, int flags)
 {
-    assert(!strcmp(path, "/proc/shiba_skb_path"));
+    spare = !strcmp(path, "/proc/shiba_spare");
+    assert(spare || !strcmp(path, "/proc/shiba_skb_path"));
     assert(flags == (O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (spare)
+        return open("/dev/null", flags);
     initial = true;
     sent = 0;
     return open("/dev/null", flags);
@@ -64,6 +68,12 @@ static int observer(const char *path, int flags)
 
 static ssize_t snapshot(int fd, void *buf, size_t size)
 {
+    if (spare) {
+        unsigned int n = total / 16384;
+        return snprintf(buf, size, "saved=%u checked=%u flush=%u objects=%u bad=%d\n",
+                        3*n, 2*n, IS("missed") ? 4*n : n,
+                        IS("short") ? n-1 : 12*n, IS("mismatch"));
+    }
     assert(fd >= 0 && sent == (initial ? 0U : 8192U));
     unsigned int direct = sent / 2, empty = sent / 4;
     if (initial && IS("dirty"))
@@ -114,6 +124,15 @@ int main(int argc, char **argv)
         assert(compare_tcp(cycle, end));
     }
     assert(compare_sockets(9) && total == 20 * 8192);
+    failure = "mismatch";
+    assert(!compare_spare(1));
+    failure = "missed";
+    assert(!compare_spare(1));
+    failure = "short";
+    assert(!compare_spare(1));
+    failure = "";
+    logfd = open("/dev/null", O_WRONLY);
+    assert(logfd >= 0 && compare_spare(0) && !compare_spare(9));
 
     const char *cases[] = { "dirty", "lost", "global", "bad", "corrupt", NULL };
     for (int i = 0; cases[i]; i++) {
@@ -134,6 +153,7 @@ int main(int argc, char **argv)
 
 
 ports = {}
+send_limits = []
 
 
 class Loopback(socket.socket):
@@ -141,6 +161,9 @@ class Loopback(socket.socket):
         if option == socket.SO_BINDTODEVICE:
             assert level == socket.SOL_SOCKET and value == b"lab\0"
         else:
+            if option == socket.SO_SNDBUF:
+                assert level == socket.SOL_SOCKET and self.getpeername()[0] == "127.0.0.1"
+                send_limits.append(value)
             super().setsockopt(level, option, value)
 
     def bind(self, address):
@@ -189,6 +212,7 @@ with tempfile.TemporaryDirectory() as temp:
             thread.join(2)
     assert result.returncode == 0 and not result.stdout, result
     assert counts == [64]
+    assert send_limits == [4 * 32768] * 8
     lines = result.stderr.splitlines()
     expected = []
     rows = []
@@ -199,6 +223,9 @@ with tempfile.TemporaryDirectory() as temp:
                 f"<5>shiba-ram-init: unix cycle={cycle} depth={depth} sendmsg=8192 "
                 f"direct=4096 empty=2048 fallback=2048 all_direct={4096*n} "
                 f"all_empty={2048*n} all_fallback={2048*n}")
+        n = cycle + 1
+        assert lines.pop(0) == (f"<5>shiba-ram-init: spare cycle={cycle} saved={3*n} "
+                                f"checked={2*n} flush={n} objects={12*n} bad=0")
         if 1 <= cycle <= 8:
             match = re.fullmatch(
                 rf"<5>shiba-ram-init: tcp cycle={cycle} out_bytes=(\d+) out_kbps=[1-9]\d* "
@@ -232,4 +259,4 @@ for block in [bytes(32768), b"\x00\x00\x00\x02" * 8192, bytes(32767) + b"x", b""
             continue
         raise AssertionError("Invalid client data accepted")
 
-print("RAM comparison passed 20 local workloads, eight UDP/TCP cycles and negative controls.")
+print("RAM comparison passed 20 local workloads, 10 spare samples, eight UDP/TCP cycles and negative controls.")

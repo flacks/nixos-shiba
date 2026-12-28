@@ -20,6 +20,8 @@ bidirectional traffic, disconnected and shut down the host. The
 thirteenth repeated that sequence eight times on a single boot.
 The [fourteenth profile](#kernel-comparison) compares task freezes on
 7.3-rc7 and 7.3.11. It leaves the devices awake throughout the test.
+The [fifteenth profile](#spare-batch-checks) tracks changes to SLUB
+spare batches during the same workload on 7.3.11.
 The installed system still runs with suspend disabled.
 
 ## What ran
@@ -225,7 +227,7 @@ checks as the sixth build. The RAM pin policy now also permits GPH3-0
 It checks the bank, pin count, pin functions and allowed levels.
 PCIe ASPM stays off and shared clocks remain available. Profiles
 7 through 10 leave endpoint bus mastering disabled. Profiles 10
-through 13 enable the wireless stack. Profiles 11 through 13 load
+through 15 enable the wireless stack. Profiles 11 through 15 load
 Wi-Fi firmware and let the endpoint use DMA.
 
 With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
@@ -267,6 +269,14 @@ the internal PLL status at PHY `0x0a80` was already `3`. The retained
 path now requires exactly `3` before and after reset. It also checks for
 the previous calibration value of `3` at `0x0204`. The cold start still
 requires zero at both locations before calibration.
+
+For a retained restart in the RAM kernel, the driver reads back the
+PLL source selection at SOC `0x4004` and requires `0x33`. It waits
+10 µs before the first of two samples. Both still require the same
+external lock, level, source and control, matching internal PLL
+status and an open input. A failed selection stops the attempt.
+The [host model](../tests/ram-wlan-restart.py) exercises the actual
+selection and sampling functions on cold and retained paths.
 
 ### DMA and masked MSI
 
@@ -411,7 +421,10 @@ allocation observer with SLUB debugging disabled.
 PID 1 runs eight independent station lifetimes. On every join it
 checks eight UDP echoes and two TCP streams of numbered 32 KiB
 blocks. Each sender runs for four seconds. Both peers check the
-data and agree on the block count. After disconnect and link shutdown,
+data and agree on the block count within six seconds per direction.
+The AP now requests a 128 KiB TCP send buffer on each accepted
+connection to limit the backlog if the radio slows down.
+After disconnect and link shutdown,
 the host driver permits one six-second freeze of userspace and
 freezable kernel threads. The next link start requires a successful
 thaw. The eighth shutdown ends the test.
@@ -427,6 +440,30 @@ zero wakes and Hibern8 cycles, active UFS power mode, four read-only
 disks and the same direct 4 KiB read at startup and after each thaw.
 It never issues the mounted-root UFS quiesce or resume commands.
 The watchdog covers each freeze and the following join.
+
+### Spare batch checks
+
+Profile 15 adds a check at the boundary implicated in the
+[transmit completion panic](wlan-driver.md#ordinary-allocator-results).
+SLUB keeps a main and a spare batch of free objects on each CPU.
+When both are full and the shared pool refuses another full batch,
+SLUB can detach the spare and free its objects in bulk.
+
+The 7.3.11 diagnostic records the spare pointer, count and ordered
+entries when the CPU acquires a spare. It checks the cache, bounds,
+alignment and linear mapping at acquisition. It compares the same
+live entries before the batch can leave the CPU, under the local
+lock or during offline CPU teardown. It handles partial batches and
+rejects capacities above 60. It never reads object contents.
+
+PID 1 samples the root-only `/proc/shiba_spare` after each pair of
+local socket workloads. The serial checker requires ten ordered
+samples, zero errors and an increase in the number of full spares
+selected for bulk free and the number of pointers in those spares.
+The counters cover all caches using sheaves. They cannot attribute
+an event to a particular packet. The last check precedes detachment,
+unlock and the bulk-free scan. A change after that check can escape
+detection. The diagnostic also changes memory layout and timing.
 
 ### Host checks
 
@@ -467,6 +504,7 @@ Use the kernel revision and builder option for the desired test.
 | Repeated station shutdown | `6f91c6b5712a58e5387eba8f58f66d69919aefb7` | `--wlan-repeat-us "$private/firmware" "$work/session"` |
 | Task freezer, 7.3-rc7 | `d7d527742983abb7421903f7fd25f22414ed0613` | `--wlan-compare-us "$private/firmware" "$work/session"` |
 | Task freezer, 7.3.11 | `214e06db8a915f92a5d8f1c93883da6dc1ea724a` | `--wlan-compare-us "$private/firmware" "$work/session"` |
+| Spare batch checks, 7.3.11 | `5490a12460faa427fb20f8640ef6d7c9b79ad9f9` | `--wlan-spare-us "$private/firmware" "$work/session"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -580,7 +618,16 @@ python3 -IB tests/ram-sleep.py "$capture" --peer "$work/peer.log"
 python3 -IB tests/ram-wlan-attach.py "$capture"
 ```
 
-Discard both private build trees, images, AP configuration and session
+For profile 15 run `python3 -IB tests/wlan-spare.py "$linux"` and
+`python3 -IB tests/ram-compare.py`. Use `--wlan-spare-us` for the
+image and the same `--compare` echo service and capture checks.
+To increase traffic on the same 2437 MHz channel, generate the AP
+configuration with `--ht20` alongside `--ap-config`. This enables
+WMM, 802.11n and optional 802.11ax with 20 MHz channel width.
+Use `--ht20 --no-he` if the AP cannot advertise 802.11ax. Verify
+the negotiated rates on the AP. Keep the station identity private.
+
+Discard private build trees, images, AP configuration and session
 after the comparison. Keep serial and AP logs out of source control.
 
 The builder checks the normalized configuration, embedded archive,
@@ -619,7 +666,7 @@ ordered events for the selected profile, watchdog observations and a normal
 restart. For profiles 2–13 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
-stage. For profile 14 it checks one fresh watchdog sample before each
+stage. For profiles 14 and 15 it checks one fresh watchdog sample before each
 task freeze and rejects any device suspend. The output contains only
 measurements.
 
@@ -987,6 +1034,51 @@ The RAM root also omits the normal userspace workload, USB networking
 and UFS management callbacks. These results apply to the comparison
 profile only.
 
+### Spare batch results
+
+We ran [profile 15](#spare-batch-checks) on 7.3.11 with WMM, HT
+and HE enabled on the same 20 MHz channel. The first two attempts
+used `e57a406aab8053b8f843f22056934c7bf0480fab`. Both failed and
+returned to B without a panic.
+
+1. The Pixel sent at 92.6 Mbit/s in the first cycle. On the second
+   download the AP timed out waiting for the final block count.
+   We bounded the AP send buffer and kept the deadlines unchanged.
+2. With the same Pixel image, five TCP pairs completed. After the
+   fifth thaw, the sixth link start failed with `-EAGAIN` during
+   calibration. The PMU twice read `0x401`. The PHY reported `3`
+   before and after opening the input. The driver only assigns
+   `selected` once two samples agree, so the logged zero cannot
+   identify the failed register. No controller reset was confirmed.
+
+We added a selector readback, a 10 µs delay on the retained RAM path
+and failure reports for the two clock samples and cleanup. Two boots
+of the same revised image completed all eight associations and
+disconnects, seven freezes, eight direct storage reads, 64 UDP echoes
+and 163,840 verified local messages each. The task freezes left
+devices powered. The AP recorded a single client on each boot.
+
+| Measurement | First revised boot | Repeat |
+| --- | ---: | ---: |
+| TCP bytes sent by Pixel | 342,196,224 | 330,989,568 |
+| TCP bytes received by Pixel | 20,611,072 | 27,492,352 |
+| Pixel transmit rate, Mbit/s | 34.5–135.7 | 23.4–129.9 |
+| Pixel receive rate, Mbit/s | 3.1–7.5 | 3.1–12.6 |
+| Freeze and thaw time, ms | 6,028–6,228 | 6,036–6,212 |
+| Spare removals checked | 60,079 | 59,404 |
+| Full batches selected for bulk free | 20,053 | 20,166 |
+| Pointers in those batches | 178,532 | 180,240 |
+| Reported mismatches | 0 | 0 |
+
+The AP and Pixel agreed on all 32 TCP byte counts. The serial
+checker rejected 991 damaged versions of each capture.
+The allocator counts are differences between the first and last
+of ten samples on each boot. They include unrelated allocations.
+Neither run reproduced the selection failure or either panic.
+The readback and delay remain experimental. The earlier trace cannot
+establish a timing fault. The changed radio rates also prevent
+attributing the TCP timeout to the host send buffer alone.
+
 ### Remaining work
 
 Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
@@ -1027,11 +1119,11 @@ The allocator read an invalid pointer from a spare batch while making
 room for another object. The stack does not identify the writer. Both
 failures occurred after reassociation with UFS still powered.
 
-Keep UFS powered and the installed root closed. On the RAM root,
-increase packet volume towards the earlier workload and compare both
-kernels again. Check the spare batch when it
-is set aside and again before draining it. That can distinguish a bad
-entry at insertion from a later change without logging buffer addresses.
+Keep UFS powered and the installed root closed. A useful next comparison
+would run both kernels with the same faster AP and clock checks.
+Track the detached batch from the last locked comparison to the start
+of the bulk-free scan. End that comparison before the allocator starts
+reordering entries. Keep addresses out of the report.
 
 The test phone's system target is UFS level 5, device power-down and
 link off. Changing the target to level zero would still reach the

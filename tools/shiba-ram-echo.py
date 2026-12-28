@@ -114,6 +114,9 @@ def comparison(udp, dev, ready, stop, seen):
             with conn:
                 if peer[0] != "192.0.2.2" or len(seen) != cycle * 8:
                     raise ValueError("Unexpected station connection")
+                # Limit queued data when the radio rate falls late in a run.
+                # The terminator and acknowledgement share the six-second deadline.
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * BLOCK)
                 hello = cycle.to_bytes(4, "big")
                 end = min(limit, time.monotonic() + 1.5)
                 if receive(conn, 4, end) != hello:

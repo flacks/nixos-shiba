@@ -13,7 +13,8 @@ def check(capture):
     lines = capture.splitlines(keepends=True)
     # A complete capture also contains normal station activation on B.
     first, last = [i for i, line in enumerate(lines) if line.startswith(b"Linux version ")]
-    compare = b"-shiba-ram-sleep14 " in lines[first]
+    spare = b"-shiba-ram-sleep15 " in lines[first]
+    compare = b"-shiba-ram-sleep14 " in lines[first] or spare
     repeat = b"-shiba-ram-sleep13 " in lines[first] or compare
     cycles = 8 if repeat else 2
     if result.get("wlan_client_releases") != cycles or result.get("wlan_client_attaches") != cycles:
@@ -57,6 +58,8 @@ def check(capture):
                 bad = line.replace(b"out_bytes=", b"out_bytes=0")
             elif line.startswith(b"shiba-ram-init: compare "):
                 bad = line.split(b"elapsed_ms=")[0] + b"elapsed_ms=1000\n"
+            elif line.startswith(b"shiba-ram-init: spare "):
+                bad = line.replace(b"bad=0", b"bad=1")
             else:
                 continue
             for changed in (b"", line * 2, bad):
@@ -66,6 +69,49 @@ def check(capture):
                       b"Kernel panic - not syncing\n"):
             reject(lines[:indices[0]] + [fault] + lines[indices[0]:])
             count += 1
+    if spare:
+        for fault in (b"PLL sample=0 control=0/1\n", b"PHY PLL split source=33 status=0/3\n",
+                      b"PHY input split source=33 gate=4/7\n", b"restart PLL selector readback=3\n",
+                      b"PLL source selection failed (-11)\n", b"PHY gate restore retry, previous result=0\n"):
+            reject(lines[:indices[0]] + [fault] + lines[indices[0]:])
+            count += 1
+        snapshots = [i for i in range(first, last) if lines[i].startswith(b"shiba-ram-init: spare ")]
+        if len(snapshots) != cycles + 2 or len(result["spare_samples"]) != len(snapshots):
+            raise ValueError("Wrong spare sample count")
+
+        def row(cycle, saved, checked, flush, objects):
+            return (f"shiba-ram-init: spare cycle={cycle} saved={saved} checked={checked} "
+                    f"flush={flush} objects={objects} bad=0\n").encode()
+
+        baseline = lines.copy()
+        for n, i in enumerate(snapshots):
+            sample = result["spare_samples"][n]
+            if sample["cycle"] != n or lines[i].rstrip() != row(**sample).rstrip():
+                raise ValueError("Wrong spare sample")
+            # Zero at startup and occasional plateaus are valid.
+            k = n // 2
+            baseline[i] = row(n, 4 * k, 3 * k, k, 2 * k)
+        report(b"".join(baseline))
+        i = snapshots[3]
+        for bad in (row(3, 4, 5, 1, 2), row(3, 4, 3, 4, 4), row(3, 4, 3, 2, 1),
+                    row(3, 3, 3, 1, 2), row(3, 4, 2, 1, 2), row(3, 4, 3, 0, 2),
+                    row(3, 4, 3, 1, 1), row(2, 4, 3, 1, 2)):
+            reject(baseline[:i] + [bad] + baseline[i+1:])
+            count += 1
+        i = snapshots[-1]
+        reject(baseline[:i] + [row(9, 2**64, 15, 5, 10)] + baseline[i+1:])
+        reject(baseline[:i] + [b"shiba spare: invalid object\n"] + baseline[i:])
+        count += 2
+        for no_flush in (False, True):
+            stalled = lines.copy()
+            for n, i in enumerate(snapshots):
+                stalled[i] = row(n, n, n, 0 if no_flush else n, n if no_flush else len(snapshots))
+            reject(stalled)
+            count += 1
+        changed = lines.copy()
+        changed[first] = changed[first].replace(b"7.3.11-", b"7.3.0-rc7-")
+        reject(changed)
+        count += 1
     # A quiet endpoint and an acknowledged PME must both pass. Exercise
     # both paths even when the private capture only contains one of them.
     prefix = b"shiba-wlan-pcie: station endpoint PME acknowledged cycle="
