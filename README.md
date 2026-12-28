@@ -6,7 +6,7 @@ Google Pixel 8 ("Shiba", Zuma/Tensor G3). The kernel source is in
 
 ## Where it stands
 
-The development Pixel boots [Linux 7.3.11 from slot B](docs/handheld.md#installing-the-7311-side-buttons-with-wi-fi)
+The development Pixel boots [Linux 7.3.11 from confirmed slot B](docs/handheld.md#installing-the-7311-side-buttons-with-wi-fi)
 with automatic KeyMint unlock and Wi-Fi startup. The kernel and embedded
 initrd live in `boot_b`. The encrypted root and installed NixOS generation
 live on `nixos-root`. The installed kernel keeps system suspend disabled.

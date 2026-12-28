@@ -802,6 +802,23 @@ perspective. No interface errors or drops occurred during the transfers.
 | Second USB | Station restart | 420 | 415 |
 | First storage | Automatic join | 790 | 879 |
 | First storage | Station restart | 684 | 922 |
+| Confirmed B | Boot from maintenance | 692 | 929 |
+| Confirmed B | Restart while associated | 726 | 895 |
+
+The maintenance boot saw two attempts remaining. Both sets of 36
+ranges matched the first storage boot. Two fresh backups matched, and
+the dry check left all 8 KiB intact. Both confirmation readbacks differed from
+the backup only in B's success bit. Two normal restarts returned to
+the installed button kernel with automatic root unlock, Wi-Fi and
+Phosh. Each passed a 1 MiB USB echo and two more readbacks of all
+36 ranges. Both slots stayed successful and B stayed active.
+We then updated the workstation pairing and verified the offline
+loader and live station status.
+
+Serial showed no recurring GPIO shutdown error or kernel panic.
+The ARM64 boot warning about `ID_AA64MMFR1_EL1` remains. The boot CPU
+and CPUs 4–8 differ in the `SpecSEI` field, as on the previous kernel.
+Linux reports taint mask 4. This build keeps system suspend disabled.
 
 ### Manual B confirmation experiment
 
