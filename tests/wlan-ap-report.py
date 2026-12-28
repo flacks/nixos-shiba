@@ -152,6 +152,53 @@ class TestUntraced(unittest.TestCase):
             untraced(**data)
 
 
+class TestPaired(unittest.TestCase):
+    def test_difference_uses_opposite_bounds_with_sign(self):
+        a, b = quiet("stop-timed"), quiet("stop-timed")
+        b["events"][-1][1] += 12_000_123
+        meta = dict(round=1, delay_ms=0)
+        result = worker["paired"](a | meta, b | meta)
+        self.assertEqual(result, dict(**meta, action="stop-timed",
+                                     original=untraced(**a), queue=untraced(**b),
+                                     difference_ms=[10.699, 13.302]))
+        self.assertEqual(worker["paired"](b | meta, a | meta)["difference_ms"], [-13.302, -10.699])
+
+    def test_missing_authorization_on_either_side(self):
+        data = dict(quiet(), round=2, delay_ms=420)
+        missed = dict(data, events=data["events"][:2])
+        for sides in ((data, missed), (missed, data), (missed, missed)):
+            self.assertIsNone(worker["paired"](*sides)["difference_ms"])
+
+    def test_require_matched_metadata_and_valid_observations(self):
+        data = dict(quiet(), round=1, delay_ms=0)
+        for bad in (None, {}, quiet(), dict(data, round=2), dict(data, delay_ms=1),
+                    dict(data, action="rejoin-stop-completed"), dict(data, other="extra"),
+                    dict(data, events=data["events"][:-1]), dict(data, timing={})):
+            with self.assertRaises(ValueError):
+                worker["paired"](data, bad)
+        for key, value in (("round", 0), ("round", True), ("delay_ms", -1), ("delay_ms", 0.0)):
+            bad = data | {key: value}
+            with self.assertRaises(ValueError):
+                worker["paired"](bad, bad)
+
+    def test_pair_cli_keeps_raw_data_private(self):
+        def cli(data):
+            return subprocess.run([sys.executable, "-IB", SCRIPT, "--pair"], input=json.dumps(data),
+                                  text=True, capture_output=True)
+
+        sample = dict(quiet("rejoin-stop-completed"), round=3, delay_ms=570)
+        data = dict(original=sample, queue=sample)
+        result = cli(data)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout), worker["paired"](**data))
+        self.assertNotIn(str(sample["events"][0][1]), result.stdout)
+        for bad in (sample, dict(data, extra="private"), dict(data, queue=dict(sample, events="private"))):
+            result = cli(bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("private", result.stderr)
+
+
 class TestAPReport(unittest.TestCase):
     def test_legacy_fields(self):
         self.assertEqual(report(**trial()), dict(

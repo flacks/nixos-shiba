@@ -68,13 +68,17 @@ def event_stamps(events, before, cutoff_ns):
     return stamps
 
 
-def interval(lo, hi):
+def interval_us(lo, hi):
     # Round outwards to a microsecond. Bounds apply to line arrival,
     # not the earlier radio transmission or hostapd's processing time.
-    return [lo // 1000 / 1000, (hi + 999) // 1000 / 1000]
+    return lo // 1000, (hi + 999) // 1000
 
 
-def untraced(action, timing, events, before, after, cutoff_ns):
+def interval(lo, hi):
+    return [us / 1000 for us in interval_us(lo, hi)]
+
+
+def measure_stop(action, timing, events, before, after, cutoff_ns):
     """Compare a timed service stop with AP events without driver timestamps."""
     window = clock(before, after)
     stamps = event_stamps(events, before, cutoff_ns)
@@ -112,11 +116,37 @@ def untraced(action, timing, events, before, after, cutoff_ns):
     # A later authorization may be reported after the stop was requested.
     leave = auth = None
     if action == "stop-timed" or len(stamps) == 4:
-        leave = interval(stopped[0] - stamps[-1], stopped[1] - stamps[-1])
+        leave = interval_us(stopped[0] - stamps[-1], stopped[1] - stamps[-1])
     if len(stamps) == 4:
         auth = interval(stop[0] - stamps[2], stop[1] - stamps[2])
-    return dict(stop_us=start, duration_us=end - start, sample_to_stop_us=gap,
-                leave_to_stopped_ms=leave, auth_to_stop_ms=auth)
+    result = dict(stop_us=start, duration_us=end - start, sample_to_stop_us=gap,
+                  leave_to_stopped_ms=None if leave is None else [us / 1000 for us in leave],
+                  auth_to_stop_ms=auth)
+    return result, leave
+
+
+def untraced(action, timing, events, before, after, cutoff_ns):
+    return measure_stop(action, timing, events, before, after, cutoff_ns)[0]
+
+
+def paired(original, queue):
+    """Compare two independent clock windows for the same scheduled stop."""
+    def check(sample):
+        require(isinstance(sample, dict) and set(sample) == {
+            "round", "delay_ms", "action", "timing", "events", "before", "after", "cutoff_ns"})
+        data = sample.copy()
+        key = dict(round=number(data.pop("round"), 1), delay_ms=number(data.pop("delay_ms")),
+                   action=data["action"])
+        return key, measure_stop(**data)
+
+    key, (client, a) = check(original)
+    other, (candidate, b) = check(queue)
+    require(key == other)
+    # Subtract opposite bounds before converting integer microseconds to ms.
+    delta = None
+    if a is not None and b is not None:
+        delta = [(a[0] - b[1]) / 1000, (a[1] - b[0]) / 1000]
+    return dict(**key, original=client, queue=candidate, difference_ms=delta)
 
 
 def report(stop, events, before, after, cutoff_ns, *, supplicant_us=UNSET):
@@ -182,8 +212,9 @@ if __name__ == "__main__":
     try:
         raw = sys.stdin.buffer.read(32769)
         require(len(raw) <= 32768)
-        require(sys.argv[1:] in ([], ["--untraced"]))
-        reader = untraced if sys.argv[1:] else report
+        readers = {(): report, ("--untraced",): untraced, ("--pair",): paired}
+        reader = readers.get(tuple(sys.argv[1:]))
+        require(reader is not None)
         print(json.dumps(reader(**json.loads(raw))))
     except (TypeError, ValueError, RecursionError):
         sys.exit("Invalid station stop or AP observation")

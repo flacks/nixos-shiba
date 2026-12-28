@@ -664,6 +664,16 @@ upper timing bound from the original client's lower bound, then its
 lower bound from the client's upper bound. Positive differences mean
 the original client took longer after the final AP report.
 
+Run `python3 -IB tools/shiba-wlan-ap-report.py --pair` on one pair at a
+time. Send a JSON object with `original` and `queue` on standard input.
+Each value is a complete [untraced observation](#shutdown-without-the-driver-recorder)
+with two extra fields. Use the same positive integer `round`, nonnegative
+integer `delay_ms` and stop operation on both sides. The delay is the
+scheduled workstation wait. The reader checks both observations, then
+subtracts the bounds in integer microseconds and reports `difference_ms`.
+It returns null for that difference if either side lacks a comparable
+departure. Use the same labels regardless of boot order.
+
 The control USB image matched the confirmed slot B image byte for byte
 outside the command line. The only extra argument masked Wi-Fi startup.
 The unmodified client passed DHCP and bidirectional TCP in all nine
@@ -694,8 +704,45 @@ exceeded a second after the final AP report. That delay is consistent
 with the [traced duplicate request](#disconnect-caller-results).
 The untraced runs cannot establish its cause. The bounds cover the
 clock measurements and exclude any delay before hostapd delivered
-the log line. With one USB boot per kernel, the frequency of stalls
-and the effect across boots remain open.
+the log line.
+
+#### Reversing the boot order
+
+We ran the original client first and the queue build second, using the
+same two USB images and round schedule. All 18 rounds passed DHCP and
+bidirectional TCP with zero interface errors or drops. Every stop
+cleared local network state and both AP station checks were empty.
+All reconnects reached authorization, so all nine pairs had a final
+departure on both boots.
+
+Each interval below starts when the workstation received the final
+departure line and ends when the Pixel finished the service stop.
+
+| Round | Trigger | Original, ms | Queue, ms | Original minus queue, ms |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | After traffic | 277.452 to 278.449 | 302.882 to 303.865 | −26.413 to −24.433 |
+| 2 | Associating | 272.438 to 273.561 | 287.992 to 289.145 | −16.707 to −14.431 |
+| 3 | Completed | 300.256 to 301.264 | 292.782 to 293.790 | 6.466 to 8.482 |
+| 4 | After traffic | 282.347 to 283.392 | 271.862 to 272.790 | 9.557 to 11.530 |
+| 5 | Completed | 255.634 to 256.673 | 290.569 to 291.731 | −36.097 to −33.896 |
+| 6 | Associating | 265.303 to 266.339 | 271.946 to 272.935 | −7.632 to −5.607 |
+| 7 | Completed | 252.706 to 253.720 | 267.373 to 268.377 | −15.671 to −13.653 |
+| 8 | Associating | 311.333 to 312.325 | 255.909 to 256.874 | 54.459 to 56.416 |
+| 9 | After traffic | 258.065 to 259.069 | 302.168 to 303.194 | −45.129 to −43.099 |
+
+The longest full stop took 2037.561 ms on the queue build in round 7.
+Projecting the phone's stop request onto the workstation clock placed
+the final departure report 1767.147–1772.225 ms after the request.
+Only 267.373–268.377 ms elapsed afterward. To locate the earlier delay,
+time service wakeup, supplicant exit and interface shutdown separately.
+
+Across both boot orders the original client had one interval over a
+second after the final report in 18 observations. The queue build had
+none in 17 observations. One reconnect never reached authorization.
+Of 17 comparable pairs, 16 differed by less than 57 ms in either
+direction. The earlier long delay did not recur. Two boots per build
+on one phone cannot establish that the queue helper prevents the
+intermittent stall. Keep the helper in the USB kernels for now.
 
 #### Shutdown timing on 7.3.11
 
