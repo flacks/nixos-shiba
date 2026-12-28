@@ -139,9 +139,10 @@ writes the PCI status word.
 ## Linux 7.3.11 on the installed root
 
 Use the `shiba-stable` branch for the next handheld tests. The flake pins
-Linux 7.3.11 with the Shiba board changes already applied. Nix adds the
-same BCM4398 client as the original handheld build. The kernel still
-permits one radio activation per boot and keeps suspend disabled.
+Linux 7.3.11 with the Shiba board changes already applied. The default
+BCM4398 client now [handles a queued local disconnect during shutdown](#shutdown-without-the-driver-recorder).
+It permits one radio activation per boot and keeps suspend disabled.
+Use `stableWlanOriginalKernel` to reproduce the pre-change client on B.
 
 Use the same private [development inputs](handheld.md#development-root-unlock)
 as above. Keep the earlier recovery image and its pairing. The stage 1
@@ -559,12 +560,13 @@ interface shutdown processed the pending notification without sending
 a second request. The comparison used one boot per variant and extra log
 queries around each stop on the second boot. The counts cannot
 establish how often the race occurs or rule out later notifications.
-Both changes remain confined to temporary USB kernels.
+The recorder and caller tags remain confined to temporary USB kernels.
 
 #### Shutdown without the driver recorder
 
-Use `$profile.stableWlanQueueKernel` in the [7.3.11 USB procedure](#linux-7311-on-the-installed-root).
-This builds the installed client with the [same queue helper](../pkgs/bcm4398/cfg80211-queued-disconnect.patch)
+The [7.3.11 USB procedure](#linux-7311-on-the-installed-root) uses
+`stableWlanClientKernel`, an alias of the tested `stableWlanQueueKernel`.
+This builds the original client with the [same queue helper](../pkgs/bcm4398/cfg80211-queued-disconnect.patch)
 and a [call from interface shutdown](../pkgs/bcm4398/cfg80211-leave.patch).
 It omits the driver recorder, caller tags and completion log. Keep
 `--defer-wifi`. Check that the running kernel matches the chosen image,
@@ -646,7 +648,7 @@ disabled. The installed client still uses its original shutdown path.
 
 #### Unmodified client control
 
-To repeat the comparison, build `$profile.stableWlanClientKernel` and
+To repeat the comparison, build `$profile.stableWlanOriginalKernel` and
 use the [same USB procedure](#shutdown-without-the-driver-recorder).
 Keep the deferred Wi-Fi startup, handset software, AP configuration,
 traffic check and clock exchanges the same. Use a fresh temporary
@@ -742,7 +744,13 @@ none in 17 observations. One reconnect never reached authorization.
 Of 17 comparable pairs, 16 differed by less than 57 ms in either
 direction. The earlier long delay did not recur. Two boots per build
 on one phone cannot establish that the queue helper prevents the
-intermittent stall. Keep the helper in the USB kernels for now.
+intermittent stall.
+
+We selected the queue build for new 7.3.11 clients because the recorder
+showed it correctly completing an already queued local disconnect.
+The occasional wait before AP departure is a separate observation.
+Revisit it if it affects ordinary reconnects or delays suspend. This
+source change leaves the installed image and its station pairing intact.
 
 #### Shutdown timing on 7.3.11
 

@@ -144,10 +144,11 @@ rec {
     wlanAttach = true;
   };
   wlanClientKernel = clientKernel kernel developmentRootRamdisk;
-  stableWlanClientKernel = clientKernel
+  # Retain the exact kernel identity paired with existing station profiles.
+  stableWlanOriginalKernel = clientKernel
     (import ../packages.nix { inherit inputs; }).kernel-handheld-stable stableRootRamdisk;
   # USB-only observer. Keep the provisioned client and its identity unchanged.
-  stableWlanRejoinKernel = stableWlanClientKernel.overrideAttrs (old: {
+  stableWlanRejoinKernel = stableWlanOriginalKernel.overrideAttrs (old: {
     pname = "shiba-wlan-rejoin";
     postPatch = old.postPatch + ''
       patch -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-disconnect-source.patch}
@@ -162,13 +163,14 @@ rec {
       patch -p1 --fuzz=0 < ${../pkgs/bcm4398/cfg80211-queued-disconnect.patch}
     '';
   });
-  # USB test without the caller tags, driver recorder or completion log.
-  stableWlanQueueKernel = stableWlanClientKernel.overrideAttrs (old: {
+  # Default client without the caller tags, driver recorder or completion log.
+  stableWlanQueueKernel = stableWlanOriginalKernel.overrideAttrs (old: {
     postPatch = old.postPatch + ''
       patch -p1 --fuzz=0 < ${../pkgs/bcm4398/cfg80211-leave.patch}
       patch -p1 --fuzz=0 < ${../pkgs/bcm4398/cfg80211-queued-disconnect.patch}
     '';
   });
+  stableWlanClientKernel = stableWlanQueueKernel;
   wlanAwakeKernel = import ./handheld-v4.nix {
     inherit kernel;
     inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
