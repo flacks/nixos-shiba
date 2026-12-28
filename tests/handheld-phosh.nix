@@ -12,9 +12,8 @@ let
       mobile.shiba.phosh = opts;
     };
   }).config;
-  cfg = evaluate { enable = true; hashedPasswordFile = "/var/lib/shiba-phosh/password.hash"; };
-  off = evaluate {};
-  invalid = attrs: !(builtins.tryEval (evaluate ({ enable = true; } // attrs)).users.users.handset.hashedPasswordFile).success;
+  cfg = evaluate { enable = true; };
+  off = evaluate { };
   user = cfg.users.users.handset;
   phosh = cfg.services.desktopManager.phosh;
   svc = cfg.systemd.services.phosh;
@@ -35,7 +34,8 @@ assert !off.services.desktopManager.phosh.enable && !(off.users.users ? handset)
 assert builtins.all (assertion: assertion.assertion) cfg.assertions;
 assert steady cfg == steady off && !cfg.networking.networkmanager.enable;
 assert cfg.networking.useNetworkd && cfg.services.openssh.enable && !cfg.services.openssh.settings.PasswordAuthentication;
-assert user.isNormalUser && user.extraGroups == [] && user.hashedPasswordFile == "/var/lib/shiba-phosh/password.hash";
+assert user.isNormalUser && user.extraGroups == [] && cfg.users.mutableUsers;
+assert user.initialHashedPassword == "!" && user.hashedPasswordFile == null;
 assert user.password == null && user.initialPassword == null && user.hashedPassword == null;
 assert phosh.enable && phosh.user == "handset" && phosh.phocConfig.outputs."Unknown-1".scale == 2;
 assert builtins.match ".*phosh-wvkbd-input-method-monitor.*-H 320 -L 180.*"
@@ -48,11 +48,6 @@ assert power.sleep-inactive-ac-type == "nothing" && power.sleep-inactive-battery
 assert db.settings."sm/puri/phosh/lockscreen".require-unlock && db.settings."org/gnome/desktop/screensaver".lock-enabled;
 assert builtins.elem "/sm/puri/phosh/lockscreen/require-unlock" db.locks;
 assert builtins.elem "gnome-text-editor" (map (p: p.pname or "") cfg.environment.systemPackages);
-assert invalid { hashedPasswordFile = "relative"; };
-assert invalid { hashedPasswordFile = "/nix/store/dummy"; };
-assert invalid { hashedPasswordFile = "/var/../nix/store/dummy"; };
-assert invalid { hashedPasswordFile = ./handheld-phosh.nix; };
-assert invalid { };
 assert builtins.elem "/sm/puri/phosh/enable-suspend" db.locks;
 assert !db.settings."sm/puri/phosh".enable-suspend;
 assert builtins.isString svc.serviceConfig.ExecCondition;

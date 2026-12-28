@@ -7,38 +7,24 @@ let
     PHOSH_DEBUG = "fake-builtin";
     GSK_RENDERER = "cairo";
   };
-  # The Phosh unit starts a session directly. Require a private password
-  # file and an account with password authentication available.
+  # A new user has no password until the owner runs passwd over USB.
+  # Keep the direct session closed for locked and passwordless accounts.
   checkPassword = pkgs.writeShellScript "shiba-phosh-check-password" ''
     set -eu
-    file=${lib.escapeShellArg cfg.hashedPasswordFile}
-    test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
-    case "$(${pkgs.coreutils}/bin/stat -c '%u:%a' "$file")" in
-      0:400|0:600) ;;
-      *) exit 1 ;;
-    esac
     LC_ALL=C ${pkgs.shadow}/bin/passwd -S ${account} | ${pkgs.gnugrep}/bin/grep -q '^${account} P '
   '';
 in {
-  options.mobile.shiba.phosh = {
-    enable = lib.mkEnableOption "Phosh on the Shiba software display";
-    hashedPasswordFile = lib.mkOption {
-      type = lib.types.addCheck lib.types.externalPath (path:
-        !builtins.hasContext path && !lib.hasPrefix "/nix/store/" (toString (/. + path)));
-      description = ''
-        Absolute runtime path to a root-owned mode 0400 or 0600 file containing
-        the handset user's password hash. Provision before first activation.
-        With mutable users, later rotations use passwd on the device.
-      '';
-      example = "/var/lib/shiba-phosh/password.hash";
-    };
-  };
+  options.mobile.shiba.phosh.enable = lib.mkEnableOption "Phosh on the Shiba software display";
 
   config = lib.mkIf cfg.enable {
+    assertions = [{
+      assertion = config.users.mutableUsers;
+      message = "The Shiba handset password is managed on the device with passwd.";
+    }];
     users.users.${account} = {
       isNormalUser = true;
       homeMode = "0700";
-      inherit (cfg) hashedPasswordFile;
+      initialHashedPassword = "!";
     };
 
     services = {

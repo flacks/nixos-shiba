@@ -58,33 +58,57 @@ and that typing worked. This covered portrait orientation only.
 
 ## Opt-in installed session
 
-[The module](../modules/shiba-phosh.nix) is for a separate stage 2
-configuration. Existing console builds do not import it. To evaluate
-the development-root configuration, add these settings in the
-`configuration` argument of [evaluate-shiba.nix](../nix/evaluate-shiba.nix)
-with `profile = "physical-root-touch"` and `stableHandheld = true`.
+[The module](../modules/shiba-phosh.nix) is part of the opt-in
+`stablePhoshSystem` stage 2 build. Existing console builds do not
+import it. Start from the running 7.3.11 installed system with a
+working USB connection. With the private inputs and `profile` expression
+from the [handheld build](handheld.md), build the system on the workstation.
 
-```nix
-{
-  imports = [
-    ./profiles/handheld-development-root.nix
-    ./modules/shiba-phosh.nix
-  ];
-  mobile.shiba.phosh = {
-    enable = true;
-    hashedPasswordFile = "/var/lib/shiba-phosh/password.hash";
-  };
-}
+```bash
+system=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshSystem")
+nix-store --export $(nix-store -qR "$system") |
+  "${phone[@]}" 'nix-store --import >/dev/null'
+"${phone[@]}" "$system/bin/switch-to-configuration dry-activate"
 ```
 
-The module starts Phosh as the normal user `handset` on tty1. It has
-no administrative groups. Provide a private password hash on the
-encrypted handset filesystem before activation. The file must be
-owned by root with mode 0400 or 0600. Keep it out of the source tree
-and the Nix store. With mutable users, rotate the account password
-using `passwd` after creation. The service checks the file and account
-state at startup. If the check fails, use USB SSH for recovery since
-the profile reserves tty1.
+Keep this closure private. It includes the authorized SSH public key
+and machine layout digest. The kernel and initrd links in the system
+output do not replace the Android boot image. Keep the confirmed slot
+and its paired Wi-Fi client in place.
+
+Before a live test, record the resolved paths of `/run/current-system`
+and `/nix/var/nix/profiles/system`. Check that the running system and
+the profile point to the same working console generation. Review the
+dry run, including any changes to SSH and networking. On the original
+console generation the firewall accepts SSH globally and the station
+adds its own drops for Wi-Fi. The current generation permits SSH on
+USB only. Before a firewall reload, stop an active station from the
+workstation with `shiba-wifi run stop` and check that `wlan0` is down.
+Keep both the paired firmware and the saved station credential in place.
+The next normal boot will activate the radio again.
+
+Keep an independent rollback timer on the handset.
+Use `$system/bin/switch-to-configuration test`
+for a temporary switch. This runs activation scripts and creates local
+accounts while leaving the boot profile selected. A reboot returns to
+the console as long as that profile is still selected.
+
+The normal user `handset` has no administrative groups. Its password
+starts locked. The Phosh service checks the account before starting
+on tty1, so a blank display is expected on first activation. Verify
+USB SSH again and check that `passwd -S handset` reports `L` and that
+Phosh is inactive. From a workstation terminal run
+[`tools/shiba-phosh-password.sh`](../tools/shiba-phosh-password.sh)
+to set a separate screen password through the pinned connection. This
+runs the Pixel's interactive `passwd`. The password never goes into a
+command argument, Nix option or file in the project. To change it later
+use `passwd handset` as root on the Pixel.
+
+Start `phosh.service` explicitly after enrollment and check that the
+screen is locked. Test unlock, typing, relocking and USB access before
+selecting a new default. Rolling back to an older configuration that
+omits the account can remove its password. Treat the home directory
+as persistent even after such a rollback.
 
 This session uses the normal Phosh startup and PAM configuration.
 It includes Instantnoodle's lock screen focus fix and runs the wvkbd
