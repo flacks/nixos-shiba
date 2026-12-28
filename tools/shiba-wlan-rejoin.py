@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Disconnect once on supplicant completion, then restore the same station."""
+"""Exercise a disconnect or normal station shutdown immediately after reconnect."""
 
 import fcntl
 import json
@@ -50,7 +50,28 @@ def joined_after(previous, current, index):
     return len(rows) == 2
 
 
-def cycle(s, trace=None):
+def shutdown(s, index):
+    # The driver timestamps disassociation with ktime_get_boottime_ns().
+    # Bracket the real service stop, including its wait for the supplicant.
+    start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000
+    s.stop()
+    end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000
+    require(s.run("systemctl", "show", "--value", "-p", "ActiveState", s.UNIT).strip()
+            == b"inactive")
+    require(s.identity() == index and not int((s.SYS / "flags").read_text(), 0) & 1)
+    require(not any(p.exists() for p in (s.CONFIG, s.INDEX, s.ONLINE, s.ROUTED,
+                                         s.CONTROL / s.NET, s.OTHER)))
+    addresses = s.addresses()
+    require(any(dev == "usb0" and ip.ip in s.USB for dev, _, ip in addresses))
+    require(not any(dev == s.NET for dev, _, _ in addresses) and not s.defaults())
+    require(s.run("resolvectl", "dns", s.NET).decode().strip() == f"Link {index} ({s.NET}):")
+    s.guard_ssh()
+    return dict(ok=True, stop_us=start, stopped_us=end)
+
+
+def cycle(s, trace=None, *, stop=False, ready_stop=False):
+    require(not ready_stop or (trace is None and not stop))
+    pending = trace is not None and stop
     require(any(dev == "usb0" and ip.ip in s.USB for dev, _, ip in s.addresses()))
     original = service(s)
     socket_id = control(s)
@@ -58,6 +79,11 @@ def cycle(s, trace=None):
 
     def check():
         require(service(s) == original and control(s) == socket_id)
+
+    if ready_stop:
+        s.reconnect()
+        require(control(s) == socket_id)
+        return shutdown(s, original[1])
 
     def send(command):
         require(control(s) == socket_id)
@@ -76,8 +102,8 @@ def cycle(s, trace=None):
         s.wait_for(s.ready, 60)
         check()
 
-    # Keep the existing unit, supplicant, firewall and driver. In the
-    # middle association only, sample STATUS locally before DHCP completes.
+    # Watch the new association locally. In the pending-join control
+    # the trigger is the driver's connect request, before supplicant completion.
     restore_needed = True
     try:
         send(b"DISCONNECT")
@@ -94,16 +120,23 @@ def cycle(s, trace=None):
         polls = 0
         while True:
             require(control(s) == socket_id)
-            complete = s.associated()
+            if pending:
+                current = trace.read_bytes()
+                triggered = current != previous
+                if triggered:
+                    # Refuse a missed window instead of recording a late stop.
+                    require(not joined_after(previous, current, original[1]))
+            else:
+                triggered = s.associated()
             seen = time.monotonic_ns()
             polls += 1
             require(polls <= 12_000 and 0 <= seen - start < 60_000_000_000)
-            if complete:
+            if triggered:
                 break
             time.sleep(0.005)
 
         checks = 0
-        if trace is not None:
+        if trace is not None and not stop:
             while True:
                 checks += 1
                 require(checks <= 200 and time.monotonic_ns() - seen < 1_000_000_000)
@@ -113,17 +146,22 @@ def cycle(s, trace=None):
         require(control(s) == socket_id)
         issue = time.monotonic_ns()
         require(0 <= issue - seen < 1_000_000_000)
-        restore_needed = True
-        require(s.ctl(b"DISCONNECT").strip() == b"OK")
-        s.wait_for(offline, 15)
+        if stop:
+            # Never send a second DISCONNECT or restart a stopped service.
+            result = shutdown(s, original[1])
+        else:
+            restore_needed = True
+            require(s.ctl(b"DISCONNECT").strip() == b"OK")
+            s.wait_for(offline, 15)
+            result = dict(ok=True)
     finally:
         # A lost DISCONNECT reply can still leave the supplicant offline.
         # Do not resubmit RECONNECT on an association timeout.
         if restore_needed:
             restore()
-    result = dict(ok=True, polls=polls, elapsed_ms=(seen - start) // 1_000_000,
+    result.update(polls=polls, elapsed_ms=(seen - start) // 1_000_000,
                   issue_us=(issue - seen) // 1_000)
-    if trace is not None:
+    if trace is not None and not stop:
         result["join_checks"] = checks
     return result
 
@@ -132,7 +170,9 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    require(sys.argv[2:] in ([], ["--joined"]) and len(sys.argv) >= 2 and re.fullmatch(
+    mode = sys.argv[2:]
+    require(mode in ([], ["--joined"], ["--stop"], ["--stop-ready"], ["--stop-pending"])
+            and len(sys.argv) >= 2 and re.fullmatch(
         r"/nix/store/[a-z0-9]{32}-shiba-station-tools/bin/shiba-station", sys.argv[1]))
     require(Path("/").stat().st_dev == Path("/dev/mapper/mobile-root").stat().st_rdev)
     s = SimpleNamespace(**runpy.run_path(sys.argv[1]))
@@ -140,8 +180,10 @@ def main():
     with (s.RUN / "provision.lock").open("a") as provision, (s.RUN / "lock").open("a") as lock:
         for fd in (provision, lock):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        trace = Path("/sys/kernel/shiba_wifi_rejoin") if sys.argv[2:] else None
-        print(json.dumps(cycle(s, trace)))
+        trace = (Path("/sys/kernel/shiba_wifi_rejoin")
+                 if mode in (["--joined"], ["--stop-pending"]) else None)
+        print(json.dumps(cycle(s, trace, stop=mode in (["--stop"], ["--stop-pending"]),
+                               ready_stop=mode == ["--stop-ready"])))
 
 
 if __name__ == "__main__":

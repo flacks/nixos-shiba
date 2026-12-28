@@ -59,6 +59,109 @@ class Rejoin(unittest.TestCase):
         self.assertEqual([call.args[1] for call in self.s.wait_for.call_args_list], [15, 15, 60])
         self.clock.sleep.assert_called_once_with(0.005)
 
+    def stopping(self):
+        self.clock.clock_gettime_ns.side_effect = [12_000_000, 53_000_000]
+        self.s.run.side_effect = lambda *args: {
+            "InvocationID": b"1" * 32, "ActiveState": b"inactive",
+        }[args[args.index("-p") + 1]] if args[0] == "systemctl" else b"Link 4 (wlan0):\n"
+        self.s.SYS.__truediv__.return_value.read_text.return_value = "0x1002"
+        for path in (self.s.INDEX, self.s.ONLINE, self.path, self.s.OTHER):
+            path.exists.return_value = False
+        self.s.defaults.return_value = []
+
+    def test_service_stop_without_waiting_for_dhcp(self):
+        self.stopping()
+        result = cycle(self.s, stop=True)
+        self.assertEqual(result, dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
+                                     stop_us=12000, stopped_us=53000))
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+        self.s.stop.assert_called_once_with()
+        self.assertEqual(self.s.ready.call_count, 1)
+        self.s.guard_ssh.assert_called()
+
+    def test_normal_reconnect_then_stop(self):
+        self.stopping()
+        result = cycle(self.s, ready_stop=True)
+        self.assertEqual(result, dict(ok=True, stop_us=12000, stopped_us=53000))
+        self.s.reconnect.assert_called_once_with()
+        self.s.stop.assert_called_once_with()
+        self.assertFalse(self.commands)
+
+    def test_pending_stop_requires_fresh_connect(self):
+        self.stopping()
+        trace = Mock()
+        old = b"3 4 7 0 0 0 0\n"
+        trace.read_bytes.side_effect = [old, old, old + b"4 4 1 0 0 0 0\n"]
+        result = cycle(self.s, trace, stop=True)
+        self.assertEqual(result, dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
+                                     stop_us=12000, stopped_us=53000))
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+        self.s.stop.assert_called_once_with()
+        self.s.associated.assert_not_called()
+
+    def test_pending_stop_skips_completed_join(self):
+        self.stopping()
+        trace = Mock()
+        old = b"3 4 7 0 0 0 0\n"
+        trace.read_bytes.side_effect = [old, old + b"4 4 1 0 0 0 0\n5 4 2 0 0 0 0\n"]
+        with self.assertRaises(ValueError):
+            cycle(self.s, trace, stop=True)
+        self.s.stop.assert_not_called()
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+
+    def test_pending_stop_skips_missing_connect(self):
+        self.stopping()
+        trace = Mock()
+        trace.read_bytes.return_value = b"3 4 7 0 0 0 0\n"
+        self.clock.monotonic_ns.side_effect = [0, 60_000_000_000]
+        with self.assertRaises(ValueError):
+            cycle(self.s, trace, stop=True)
+        self.s.stop.assert_not_called()
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+
+    def test_stop_requires_offline_cleanup(self):
+        self.stopping()
+        self.s.defaults.return_value = [{"dev": "wlan0"}]
+        with self.assertRaises(ValueError):
+            cycle(self.s, stop=True)
+        self.s.stop.assert_called_once_with()
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+
+    def test_stop_checks_link_and_files(self):
+        self.stopping()
+        shutdown = cycle.__globals__["shutdown"]
+        for method, value in [(self.s.ONLINE.exists, True), (self.s.ROUTED.exists, True),
+                              (self.s.INDEX.exists, True), (self.path.exists, True),
+                              (self.s.addresses, []), (self.s.identity, 5),
+                              (self.s.SYS.__truediv__.return_value.read_text, "0x1003")]:
+            self.clock.clock_gettime_ns.side_effect = [12_000_000, 53_000_000]
+            with self.subTest(method=method), patch.object(method, "return_value", value):
+                with self.assertRaises(ValueError):
+                    shutdown(self.s, 4)
+
+    def test_stop_rejects_failed_unit_and_residual_dns(self):
+        self.stopping()
+        shutdown = cycle.__globals__["shutdown"]
+        for replies in ([b"failed"], [b"inactive", b"Link 4 (wlan0): 192.0.2.1"]):
+            self.s.run.side_effect = replies
+            self.clock.clock_gettime_ns.side_effect = [12_000_000, 53_000_000]
+            with self.assertRaises(ValueError):
+                shutdown(self.s, 4)
+
+    def test_broken_stop_never_restarts(self):
+        self.stopping()
+        self.s.stop.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            cycle(self.s, stop=True)
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+
+    def test_stop_refuses_socket_change(self):
+        self.stopping()
+        self.s.reconnect.side_effect = lambda: setattr(self.path.stat.return_value, "st_ino", 33)
+        with self.assertRaises(ValueError):
+            cycle(self.s, ready_stop=True)
+        self.s.stop.assert_not_called()
+
     def test_required_guards(self):
         for method, value in [(self.s.addresses, []), (self.s.active, False),
                               (self.s.ONLINE.is_file, False), (self.s.CONFIG.exists, True),

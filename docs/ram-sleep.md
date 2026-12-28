@@ -1356,9 +1356,12 @@ from scratch after wake. A connection cannot survive sleep in this test.
 The [live reconnect test](wlan-driver.md#live-reconnect-results)
 reproduced a firmware join abort by disconnecting immediately after the
 supplicant reported completion. Ordinary reconnects finished cleanly.
-Next, trace the normal station shutdown path immediately after a
-reconnect, with suspend still disabled. Check whether that path ever
-reaches disassociation before the current join has finished.
+The [station shutdown tests](wlan-driver.md#shutdown-timing-on-7311)
+also saw two aborts when the normal service stopped during a pending
+join. Both recovered locally. Next, use an isolated AP to measure
+departure on the AP and cleanup on the handset during the same stop.
+Compare immediate shutdown with a bounded wait for the current join.
+Keep the existing stop path available if the join never finishes.
 
 The [queue drain](wlan-driver.md#queue-drain-results),
 [SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and

@@ -224,8 +224,8 @@ the firmware callback.
 Verify the temporary kernel and the masked startup unit. Use the
 [station helper](wlan-profile.md#station-on-a-temporary-usb-boot)
 with explicit paths, `station activate` and `station online`. Keep
-USB attached for control. Do not unload the driver or stop the
-station between rounds.
+USB attached for control. Keep the driver loaded between rounds.
+Only the shutdown tests below stop the station service.
 
 * `station reconnect` checks the current association and lease,
   disconnects, waits for the lease to clear and restores connectivity.
@@ -260,6 +260,13 @@ firmware event on either side of the ioctl return. A positive
 A negative value puts it after, and null means the join callback
 was absent. The reader reports missing or late joins, failed joins
 and timeouts separately. Check those counts even on a valid trace.
+The `handler` field distinguishes `link-down` (step 5) from
+`association-failure` (step 8). DHD routes a failed connection through
+a different handler while still associating. Both can handle the same
+firmware event number. A nonzero `WLC_E_SET_SSID` status counts as a
+failed join even if it passed through the link-down handler. A
+disconnect with neither an indication nor a timeout fails validation.
+
 The driver has room for 48 records. Stop after at most seven normal
 disconnects while online and collect a final snapshot after
 `station stop`. Overflow fails the read. Then run `station deactivate`
@@ -272,6 +279,98 @@ python3 -IB tests/wlan-rejoin.py
 python3 -IB tests/wlan-rejoin-report.py
 python3 -IB tests/wlan-relay.py
 ```
+
+#### Station shutdown after reconnect
+
+Run these checks from an online station on the same temporary
+kernel. All use the installed station helper's ordinary `stop()` under
+its existing locks. This stops the systemd unit, which terminates DHCP
+and the supplicant before lowering the interface.
+
+* `station rejoin-stop-ready` calls the normal `reconnect()` and then
+  stops the service. The reconnect waits for the new lease and routes.
+* `station rejoin-stop` calls the same stop routine on the first
+  observation of supplicant completion, without waiting for a lease
+  or firmware event. The worker sends no second disconnect command.
+* `station rejoin-stop-pending` polls the driver every 5 ms after
+  requesting a reconnect. It stops on a fresh connect request for
+  the same interface. If the trace already includes join success,
+  the worker refuses to stop. Check the timestamps afterward because
+  a join can still complete between the sample and the stop call.
+
+The worker checks that the unit is inactive, the same interface is down
+and the profile, socket, address, default route and DNS servers are gone.
+It also checks that USB still has its management address and verifies the
+SSH firewall rules. The station stays stopped. Collect the trace before
+running `station online` to restore service. Check traffic in both
+directions after each restart.
+
+All three actions return `stop_us` and `stopped_us` on the driver's boot clock.
+Pass those values to the reader with the cumulative disconnect count.
+The first shutdown round on a fresh boot has two disconnects.
+
+```sh
+python3 -IB tools/shiba-wlan-rejoin-report.py 2 --stop "$stop_us" "$stopped_us" < "$private/events"
+```
+
+The reader requires the final disassociation and its completion to fall
+inside the service stop. A positive `join_to_stop_us` means the firmware
+callback came before the stop request. A negative value means it came
+later. Compare with `stop_to_call_us`, the time from entering `stop()`
+to the driver's disassociation request. This includes checking the unit
+state and waiting for service teardown. It does not measure signal
+delivery separately. Only the outer disconnect request is timed. The
+failure handler can also request disassociation internally.
+Allow three rounds per boot, then one final
+`station stop` and `station deactivate`.
+
+#### Shutdown timing on 7.3.11
+
+On the first USB boot all three station stops completed after firmware
+join success. The table uses the driver's boot clock. Positive values
+in the middle column mean the join had already completed.
+
+| Trigger | Join to stop, ms | Stop to disassociation, ms |
+| --- | ---: | ---: |
+| Normal reconnect with lease | 2,183.8 | 1,097.9 |
+| Supplicant completion, first | 12.8 | 782.7 |
+| Supplicant completion, second | 15.5 | 610.9 |
+
+The second boot requested shutdown while the join was pending. Twice
+the join finished during shutdown, 56.6 and 187.1 ms before the driver
+requested disassociation. The third stop began 5.3 ms after the connect
+request. The driver requested disassociation 183.9 ms later and returned
+success without recording a join, a link-down event or a timeout. The
+reader rejected this trace. This build had no association-failure probe.
+Keep the missing indication unresolved. The same interface rejoined and
+passed TCP at 418 Mbit/s out and 419 Mbit/s in.
+
+With the added association-failure probe, the next three stops began
+246.5–334.4 ms before the join callback. Each connection completed
+during shutdown. DHD entered its link-down handler on all three.
+
+On a fourth USB boot the workstation varied the start of each pending
+round after checking traffic. These waits occurred on the workstation
+before launching the worker. The service and firmware were unchanged.
+
+| Host wait, ms | Stop to disassociation, ms | Handler | Event, status, reason | Next TCP out/in, Mbit/s |
+| ---: | ---: | --- | --- | ---: |
+| 550 | 276.8 | Link down | 16, 0, 2 | 419 / 413 |
+| 660 | 218.4 | Link down | 0, 4, 0 | 424 / 427 |
+| 470 | 171.7 | Association failure | 0, 4, 1 | 419 / 412 |
+
+In the first round the join completed 45.8 ms before disassociation.
+In the other two rounds the driver received a `WLC_E_SET_SSID` abort
+without seeing join success. The link-down handler recorded the abort
+27.0 ms after the outer disassociation request. The association-failure
+handler recorded it after 6.6 ms in the last round. The disconnect
+callbacks returned in 60.6 and 65.5 ms respectively. Neither timed out.
+
+All twelve shutdown rounds across four boots left the station inactive
+with its routes and DNS cleared. After each restart the same interface
+rejoined and passed DNS, HTTPS and bidirectional TCP. These checks cover
+local recovery. They cannot establish when the access point removed
+the station or whether a delay is needed before powering off the radio.
 
 #### Live reconnect results
 

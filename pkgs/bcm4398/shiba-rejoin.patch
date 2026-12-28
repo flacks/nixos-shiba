@@ -19,7 +19,7 @@
 + */
 +enum shiba_step {
 +	REJOIN_CONNECT = 1, REJOIN_JOIN, REJOIN_CALL, REJOIN_RET,
-+	REJOIN_FW, REJOIN_TIMEOUT, REJOIN_DONE,
++	REJOIN_FW, REJOIN_TIMEOUT, REJOIN_DONE, REJOIN_ASSOC_FAIL,
 +};
 +
 +struct shiba_step_record {
@@ -126,7 +126,16 @@
  	return err;
  }
 
-@@ -15006,6 +15081,8 @@
+@@ -14904,6 +14979,8 @@
+ 		complete(&cfg->iface_disable);
+ 	}
+
++	shiba_note(REJOIN_ASSOC_FAIL, ndev, as->event_type,
++			  ntoh32(as->event_msg->status), ntoh32(as->event_msg->reason), 0);
+ 	/* Report connect result to upper layer */
+ 	ret = wl_bss_connect_done(cfg, ndev, as->event_msg, as->data, false);
+ 	if (unlikely(ret)) {
+@@ -15006,6 +15083,8 @@
  	}
  #endif /* WL_WPS_SYNC */
 
@@ -135,7 +144,7 @@
  	if (!wl_get_drv_status(cfg, DISCONNECTING, ndev)) {
  #ifdef BCMDONGLEHOST
  		DHD_STATLOG_CTRL(dhdp, ST(DISASSOC_INT_START),
-@@ -27209,6 +27286,8 @@
+@@ -27209,6 +27288,8 @@
 
  		/* Report connect failure */
  		as->link_action = wl_set_link_action(assoc_state, false);

@@ -156,6 +156,22 @@ class Relay(unittest.TestCase):
         self.assertTrue(self.endpoint.call_args.args[0][-1].endswith(str(CLIENT) + " --joined"))
         self.get.assert_not_called()
 
+    def test_stop_reports(self):
+        ready = dict(ok=True, stop_us=1000, stopped_us=8000)
+        fast = dict(ready, polls=3, elapsed_ms=12, issue_us=100)
+        for op, data, flag in [("rejoin-stop-ready", ready, " --stop-ready"),
+                               ("rejoin-stop-pending", fast, " --stop-pending"),
+                               ("rejoin-stop", fast, " --stop")]:
+            for bad in (dict(data, stop_us=0), dict(data, stopped_us=999),
+                        dict(data, stopped_us=True), dict(data, extra=0)):
+                with self.assertRaises(ValueError):
+                    self.early(bad, operation=op)
+            with self.assertRaises(ValueError):
+                self.early(data, marker=b"", operation=op)
+            self.assertEqual(self.early(data, operation=op)["stop_us"], 1000)
+            self.assertTrue(self.endpoint.call_args.args[0][-1].endswith(str(CLIENT) + flag))
+        self.get.assert_not_called()
+
     def test_early_rejoin_only_on_observer(self):
         data = dict(ok=True, polls=3, elapsed_ms=12, issue_us=40)
         for marker in (b"", b"shiba_wifi_rejoin\0" * 2):

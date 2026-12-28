@@ -93,7 +93,8 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-REJOIN = ("rejoin-early", "rejoin-wait")
+REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending")
+REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 ACTIONS = REJOIN + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
            "freezer-cycle", "skb-stream", "skb-burst", "stop")
 AWAKE = ("awake-start", "awake-stop")
@@ -360,25 +361,31 @@ def baseline(client, guard, endpoint, invoke):
     return report
 
 
-def rejoin_trial(client, guard, endpoint, invoke, joined):
+def rejoin_trial(client, guard, endpoint, invoke, action):
     worker = Path(__file__).resolve().with_name("shiba-wlan-rejoin.py").read_bytes()
     command = guard + (
         'test -r /sys/kernel/shiba_wifi_rejoin\n'
         'test -z "$(cat /sys/power/state)"\n'
         'test "$(systemctl show shiba-wifi-boot.service -p LoadState --value)" = masked\n'
         f'ulimit -c 0\nexec {station_python(client)} -IB - {client}')
-    if joined:
-        command += " --joined"
+    command += {"rejoin-early": "", "rejoin-wait": " --joined",
+                "rejoin-stop": " --stop", "rejoin-stop-ready": " --stop-ready",
+                "rejoin-stop-pending": " --stop-pending"}[action]
     report = json.loads(invoke(endpoint + [command], worker))
-    keys = {"polls", "elapsed_ms", "issue_us"}
-    if joined:
+    stopping = action in REJOIN_STOP
+    polling = action != "rejoin-stop-ready"
+    keys = {"polls", "elapsed_ms", "issue_us"} if polling else set()
+    if action == "rejoin-wait":
         keys.add("join_checks")
+    if stopping:
+        keys.update(("stop_us", "stopped_us"))
     if (not isinstance(report, dict) or report.pop("ok", None) is not True or
             set(report) != keys or
             any(type(n) is not int for n in report.values()) or
-            (joined and not 1 <= report["join_checks"] <= 200) or
-            not 1 <= report["polls"] <= 12000 or not 0 <= report["elapsed_ms"] < 60000 or
-            not 0 <= report["issue_us"] < 1_000_000):
+            (action == "rejoin-wait" and not 1 <= report["join_checks"] <= 200) or
+            (stopping and not 0 < report["stop_us"] < report["stopped_us"] <= (2**64 - 1) // 1000) or
+            (polling and not (1 <= report["polls"] <= 12000 and 0 <= report["elapsed_ms"] < 60000
+                              and 0 <= report["issue_us"] < 1_000_000))):
         raise ValueError
     return report
 
@@ -616,7 +623,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if (awake or b"CONFIG_SUSPEND=y" in config.splitlines() or
                 image.count(b"shiba_wifi_rejoin\0") != 1):
             raise ValueError
-        return rejoin_trial(client, guard, endpoint, invoke, action == "rejoin-wait")
+        return rejoin_trial(client, guard, endpoint, invoke, action)
     if action in AWAKE or freezer:
         pktid = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
         if image.count(b"shiba wlan: pktid ") != 1 or pktid not in image:
