@@ -16,7 +16,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64, pci_bus_addr_t, resource_size_t;
 enum pci_bar_type { pci_bar_unknown, pci_bar_mem32 };
-enum { PCI_ROM_RESOURCE = PCI_STD_NUM_BARS };
+enum { PCI_ROM_RESOURCE = PCI_STD_NUM_BARS, PCI_BRIDGE_RESOURCES };
 struct resource {
     const char *name;
     u64 start, end;
@@ -51,6 +51,12 @@ struct pci_dev {
     int current_state, d3hot_delay, d3cold_delay;
     bool wakeup_prepared, bridge_d3, d3cold_allowed, d1_support, d2_support, pme_poll;
     unsigned int pcie_cap, pcie_mpss, dev_flags, eetlp_prefix_max;
+#ifdef MODEL_FW_BUSNR
+    u8 fw_sec_busnr;
+#endif
+#ifdef MODEL_SAVED_DEVCTL
+    struct pci_cap_saved_state *saved;
+#endif
     bool io_window, io_window_1k, pref_window, pref_64_window;
     bool non_compliant_bars, mmio_always_on, is_virtfn, ltr_path, pcie_cap_lock;
 };
@@ -128,7 +134,12 @@ static int write_config(struct pci_dev *dev, unsigned int pos, unsigned int widt
     trace[writes++] = (struct transfer){dev, pos, width, val};
     if (model_pm) {
         assert(width == 2 && pos == (dev == &root ? 0x44U : 0x4cU));
+#ifdef MODEL_FULL_POWER
+        /* The extra state check precedes any transition to D0. */
+        assert(pm_loads == 2 * (writes - pm_first));
+#else
         assert(pm_loads == writes - pm_first + 1);
+#endif
     }
     if (writes == refuse || (refuse_root_ltr && dev == &root && pos == 0x98)) {
         errors++;
@@ -256,7 +267,7 @@ static const int pcie_bus_config = PCIE_BUS_DEFAULT;
 #define FIELD_PREP(m, v) (((v) << __builtin_ctz(m)) & (m))
 #define is_power_of_2(n) (!((n) & ((n) - 1)))
 #define pcibios_err_to_errno(rc) ((rc) ? -EIO : 0)
-/* Leave extended capability discovery, save buffers and ACPI out of scope. */
+/* Leave extended capability discovery, buffer allocation and ACPI out of scope. */
 #define pci_configure_aspm_l1ss(d) ((void)(d))
 #define pci_acpi_program_hp_params(d) ((void)(d))
 #define EXPORT_SYMBOL(name)
@@ -270,6 +281,37 @@ static const int pcie_bus_config = PCIE_BUS_DEFAULT;
 #define pcie_downstream_port(d) ((d) == &root)
 #define spin_lock_irqsave(p, f) do { assert(!*(p)); *(p) = true; (f) = 1; } while (0)
 #define spin_unlock_irqrestore(p, f) do { assert(*(p) && (f)); *(p) = false; } while (0)
+#ifdef MODEL_FULL_POWER
+#define pci_info_ratelimited pci_info
+static struct pci_dev *pm_device;
+static unsigned restored, aspm_changes;
+
+/* These synthetic PM cases have no assigned resources. Check the core's
+ * recovery requests without issuing any BAR or link writes ourselves.
+ */
+static void pci_update_resource(struct pci_dev *dev, int i)
+{
+    assert(model_pm && dev == pm_device && dev->current_state == 0); /* D0 */
+    assert(i == (int)restored && i < PCI_BRIDGE_RESOURCES && !dev->resource[i].flags);
+    restored++;
+}
+
+static void pcie_aspm_pm_state_change(struct pci_dev *parent, bool locked)
+{
+    assert(model_pm && pm_device == &ep && parent == &root && !locked);
+    aspm_changes++;
+}
+#endif
+
+#ifdef MODEL_SAVED_DEVCTL
+/* PCIe save area for the seven 16-bit controls, starting with DEVCTL. */
+struct pci_cap_saved_state { struct { u16 data[7]; } cap; };
+static struct pci_cap_saved_state *pci_find_saved_cap(struct pci_dev *dev, char cap)
+{
+    assert(cap == PCI_CAP_ID_EXP);
+    return dev->saved;
+}
+#endif
 /* Keep fixture warnings strict. The imported kernel code elides logging
  * parameters and mixes unsigned BAR masks with ~0.
  */
@@ -485,13 +527,30 @@ static void check_class(void)
 
 static void init_power(struct pci_dev *dev)
 {
+#ifdef MODEL_FULL_POWER
+    u16 initial = dev->config[dev == &root ? 0x44/4 : 0x4c/4];
+    unsigned state = initial & PCI_PM_CTRL_STATE_MASK;
+    pm_device = dev;
+    restored = aspm_changes = 0;
+    assert(!host.self);
+    host.self = dev->upstream;
+#endif
     dev->current_state = PCI_UNKNOWN;
     pm_first = writes;
     pm_loads = 0;
     model_pm = true;
     pci_pm_init(dev);
     model_pm = false;
+#ifdef MODEL_FULL_POWER
+    host.self = NULL;
+    assert(pm_loads == (state ? 6U : 4U));
+    assert(aspm_changes == (dev == &ep && state != PCI_D0));
+    bool restore = state == PCI_D3hot && !(initial & PCI_PM_CTRL_NO_SOFT_RESET) &&
+                   refuse != pm_first + 2;
+    assert(restored == (restore ? PCI_BRIDGE_RESOURCES : 0));
+#else
     assert(pm_loads == 4);
+#endif
 }
 
 /* Check the SERR write in both host policies. With native LTR off it
@@ -559,6 +618,29 @@ static void changed_policy(void)
     expect(6, (struct transfer){&ep, 0xd4, 2, 0x400});
     expect(7, (struct transfer){&ep, 0xbc, 2, 0});
 }
+
+#ifdef MODEL_SAVED_DEVCTL
+static void saved_payload(void)
+{
+    for (unsigned present = 0; present < 2; present++) {
+        for (unsigned fail = 0; fail < 2; fail++) {
+            reset(0);
+            struct pci_cap_saved_state saved = {{{0xa5ff, 1, 2, 3, 4, 5, 6}}};
+            struct pci_cap_saved_state expected = saved;
+            ep.saved = present ? &saved : NULL;
+            refuse = fail;
+            assert(pcie_set_mps(&ep, 256) == (fail ? -EIO : 0));
+            assert(writes == 1 && errors == fail);
+            expect(0, (struct transfer){&ep, 0xb4, 2, 0x2c30});
+            assert(ep.config[0xb4/4] == (fail ? 0x2c10U : 0x2c30U));
+            if (present && !fail)
+                expected.cap.data[0] = 0xa53f;
+            assert(!memcmp(&saved, &expected, sizeof(saved)));
+        }
+    }
+    puts("PCIe saved payload passed present and absent buffers with accepted and refused writes.");
+}
+#endif
 
 /* pci_pm_init() follows pci_configure_device(). Both measured PM
  * capabilities advertise PME. Check the write issued by the actual
@@ -691,6 +773,15 @@ int main(void)
     for (unsigned int flags = 0; flags < 32; flags++)
         controls(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16);
     changed_policy();
+#ifdef MODEL_FW_BUSNR
+    reset(0);
+    root.config[PCI_PRIMARY_BUS/4] = 0x00e72a01;
+    pci_read_bridge_windows(&root);
+    assert(root.fw_sec_busnr == 0x2a && root.config[PCI_PRIMARY_BUS/4] == 0x00e72a01);
+#endif
+#ifdef MODEL_SAVED_DEVCTL
+    saved_payload();
+#endif
     pm_init_cases();
     endpoint_event();
     puts("PCI endpoint late PME passed for accepted and refused writes.");

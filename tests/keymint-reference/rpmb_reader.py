@@ -109,8 +109,9 @@ def build(tmp, kernel, standalone=False, counter=False, third=False, last=False,
         re.search(r"#define SCSI_SENSE_BUFFERSIZE\s+\d+", device)[0] + "\n")
     (scsi / "scsi_common.h").write_text(
         "enum { " + re.search(r"SAM_STAT_CHECK_CONDITION\s*=\s*0x[0-9a-f]+", proto)[0] + " };\n"
-        + re.search(r"#define UNIT_ATTENTION\s+0x[0-9a-f]+", proto)[0] + "\n"
-        + common[common.index("struct scsi_sense_hdr {"):common.index("extern bool scsi_normalize_sense")]
+        + ufs_queue.sense_key(kernel, "UNIT_ATTENTION")
+        + ufs_queue.structure(common, "scsi_sense_hdr")
+        + ufs_ready.function(common, "static inline bool scsi_sense_valid(")
         + source[start:stop] + "\n")
     flags = [
         "cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",

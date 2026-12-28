@@ -42,6 +42,14 @@ def between(text, start, stop):
     return text[pos:text.index(stop, pos)]
 
 
+def structure(source, name):
+    # The host defines both endian constants, the kernel only the active one.
+    decl = between(source, f"struct {name} {{", "\n};") + "\n};\n"
+    for order in ("__LITTLE_ENDIAN", "__BIG_ENDIAN"):
+        decl = decl.replace(f"defined({order})", f"__BYTE_ORDER == {order}")
+    return decl
+
+
 def response_headers(fixture, kernel):
     """Compile the kernel's response layout without an I/O path."""
     directory = fixture / "ufs"
@@ -49,13 +57,6 @@ def response_headers(fixture, kernel):
     uapi = (kernel / "include/uapi/scsi/scsi_bsg_ufs.h").read_text()
     ufs = (kernel / "include/ufs/ufs.h").read_text()
     hci = (kernel / "include/ufs/ufshci.h").read_text()
-
-    def structure(source, name):
-        # The host defines both endian constants, the kernel only the active one.
-        decl = between(source, f"struct {name} {{", "\n};") + "\n};\n"
-        for order in ("__LITTLE_ENDIAN", "__BIG_ENDIAN"):
-            decl = decl.replace(f"defined({order})", f"__BYTE_ORDER == {order}")
-        return decl
 
     header = structure(uapi, "utp_upiu_header")
     names = ("UFS_UPIU_RPMB_WLUN", "UPIU_RSP_FLAG_UNDERFLOW", "UPIU_RSP_FLAG_OVERFLOW")
@@ -89,6 +90,19 @@ def owner_state(kernel, core):
     return fields, steps
 
 
+def sense_key(kernel, name):
+    """Extract the selected kernel's sense key from either header layout."""
+    headers = kernel / "include/scsi"
+    proto = (headers / "scsi_proto.h").read_text()
+    if "#include <scsi/scsi_sense.h>" in proto:
+        text = between((headers / "scsi_sense.h").read_text(), "enum scsi_sense_key {", "\n};")
+        values = re.findall(rf"^\s*{name}\s*=\s*(0x[0-9a-fA-F]+),", text, re.M)
+    else:
+        values = re.findall(rf"^#define\s+{name}\s+(0x[0-9a-fA-F]+)\b", proto, re.M)
+    value, = values
+    return f"#define {name} {value}\n"
+
+
 def prepare(tmp, kernel, config=BASE, *, ready=False, adapter=False):
     policy = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
     core = (kernel / "drivers/ufs/core/ufshcd.c").read_text()
@@ -98,10 +112,11 @@ def prepare(tmp, kernel, config=BASE, *, ready=False, adapter=False):
         TEST_UNIT_READY REQUEST_SENSE READ_6 INQUIRY MODE_SENSE START_STOP READ_CAPACITY
         READ_10 WRITE_10 MODE_SENSE_10 READ_12 READ_16 WRITE_16 REPORT_LUNS SERVICE_ACTION_IN_16
         SAI_READ_CAPACITY_16 SYNCHRONIZE_CACHE SYNCHRONIZE_CACHE_16 SECURITY_PROTOCOL_OUT
-        SECURITY_PROTOCOL_IN DATA_PROTECT
+        SECURITY_PROTOCOL_IN
     """
     definitions = "".join(re.search(rf"^#define\s+{name}\s+0x[0-9A-Fa-f]+\b", scsi, re.M)[0] + "\n"
                           for name in opcodes.split())
+    definitions += sense_key(kernel, "DATA_PROTECT")
     entry = core.index("static enum scsi_qc_status ufshcd_queuecommand(")
     queue = core[entry:core.index("\n}", entry)]
     cutoff = queue.index("switch (hba->ufshcd_state)")

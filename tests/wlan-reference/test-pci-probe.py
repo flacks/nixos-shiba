@@ -57,6 +57,21 @@ class_parts += [
 
 # Compile the original function bodies. The C fixture supplies device
 # state, config accesses and identity resource translation on the host.
+pm = between(core, "void pci_pm_power_up_and_verify_state(", "static unsigned long pci_ea_flags(")
+mps = between(core, "int pcie_get_mps(struct pci_dev *dev)", "static enum pci_bus_speed to_pcie_link_speed(")
+windows = between(probe, "static u64 pci_size(", "void pci_read_bridge_bases(")
+probe_flags = []
+if "bridge->fw_sec_busnr = res.start;" in windows:
+    probe_flags.append("-DMODEL_FW_BUSNR")
+if "pci_set_full_power_state(dev, false);" in pm:
+    probe_flags.append("-DMODEL_FULL_POWER")
+    pm = (between(core, "static void pci_restore_bars(", "\n}") + "\n}\n" +
+          between(core, "static int pci_set_full_power_state(", "\n/**") + pm)
+else:
+    assert "pci_pm_power_up_and_verify_state(dev);" in pm
+if "pcie_update_saved_devctl(dev, PCI_EXP_DEVCTL_PAYLOAD, v);" in mps:
+    probe_flags.append("-DMODEL_SAVED_DEVCTL")
+    mps = between(core, "static void pcie_update_saved_devctl(", "\n}") + "\n}\n" + mps
 flags = ("IO", "MEM", "BUS", "PREFETCH", "READONLY", "SIZEALIGN",
          "MEM_64", "DISABLED", "UNSET", "ROM_ENABLE")
 parts = [re.search(r"^#define IORESOURCE_" + flag + r"\s+.*$", ioport, re.M)[0]
@@ -64,7 +79,7 @@ parts = [re.search(r"^#define IORESOURCE_" + flag + r"\s+.*$", ioport, re.M)[0]
 parts += [
     between(header, "#define PCI_ERROR_RESPONSE", "#define PCI_POWER_ERROR"),
     between(probe, "static u32 pci_class(", "static void pci_subsystem_ids("),
-    between(probe, "static u64 pci_size(", "void pci_read_bridge_bases("),
+    windows,
     between(access, "static inline int pcie_cap_version(", "int pcie_capability_clear_and_set_dword("),
     between(header, "static inline int pcie_capability_clear_and_set_word(",
             "static inline int pcie_capability_set_dword("),
@@ -77,8 +92,8 @@ parts += [
     between(core, "static void __pci_pme_active(", "\n/**"),
     between(core, "void pci_update_current_state(", "\n/**"),
     between(core, "int pci_power_up(struct pci_dev *dev)", "\n/**"),
-    between(core, "void pci_pm_power_up_and_verify_state(", "static unsigned long pci_ea_flags("),
-    between(core, "int pcie_get_mps(struct pci_dev *dev)", "static enum pci_bus_speed to_pcie_link_speed("),
+    pm,
+    mps,
     between(aspm, "void pci_bridge_reconfigure_ltr(", "/* Recheck latencies"),
     between(probe, "static void pci_configure_mps(", "static void pci_dev3_init("),
     between(probe, "bool pcie_relaxed_ordering_enabled(", "static void pci_release_capabilities("),
@@ -289,5 +304,6 @@ with tempfile.TemporaryDirectory() as td:
     if "bool pme_child;" in (out / "shiba-wlan-live-config.h").read_text():
         run_model("host-map", "-DCONFIG_SHIBA_RAM_WLAN_STATION=1",
                   "-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1")
-    for model in ("pci-probe", "pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):
+    run_model("pci-probe", *probe_flags)
+    for model in ("pci-msi", "pci-size", "pci-l1ss", "pci-vc", "root-scan", "live-scan", "claim"):
         run_model(model)

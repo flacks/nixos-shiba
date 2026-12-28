@@ -76,8 +76,11 @@ static struct regmap *syscon_node_to_regmap(void *np){fallbacks++;return &map;}
 static int dev_err_probe(struct device *d,int e,const char *fmt,...){return e;}
 #define raw_spin_lock_init(x) (*(x)=1)
 static int setup_cpuhp_and_cpuidle(struct device *d){cpu_setups++;return 0;}
+/* Zuma never registers CPU hotplug, even on the MFD failure path. */
+#define destroy_cpuhp_and_cpuidle() assert(0 && "unexpected CPU teardown")
+static int mfd_error;
 static void platform_set_drvdata(struct platform_device *p,void *d){p->data=d;}
-static int devm_mfd_add_devices(struct device *d,int id,const struct mfd_cell *c,unsigned n,void *r,int irq,void *domain){assert(n==1&&!strcmp(c[0].name,"exynos-clkout"));mfd_adds++;return 0;}
+static int devm_mfd_add_devices(struct device *d,int id,const struct mfd_cell *c,unsigned n,void *r,int irq,void *domain){assert(n==1&&!strcmp(c[0].name,"exynos-clkout"));mfd_adds++;return mfd_error;}
 static int devm_of_platform_populate(struct device *d){children++;return 0;}
 #define dev_err(...) ((void)0)
 #define dev_dbg(...) ((void)0)
@@ -126,5 +129,12 @@ int main(int argc,char **argv){
   reset();map.cache_only=true;assert(_regmap_update_bits(&map,0x3eb0,1,1,NULL,false)==-EBUSY&&!ncalls&&!reads);map.cache_only=false;cases++;
  }
  free(allocation);allocation=NULL;p.dev.compatible="google,gs101-pmu";assert(!exynos_pmu_probe(&p));assert(cpu_setups==1&&map.reg_update_bits==tensor_sec_update_bits);reset();assert(!map.reg_update_bits(map.bus_context,GS101_SYSTEM_CONFIGURATION,1,1));assert(calls[0].a[2]==2);free(allocation);cases++;
+ allocation=NULL;
+ p.dev.compatible="google,zuma-pmu";
+ mfd_error=-EIO;
+ assert(exynos_pmu_probe(&p)==-EIO);
+ assert(cpu_setups==1 && mfd_adds==3 && children==2);
+ free(allocation);
+ cases++;
  printf("Zuma PMU %s: %u actual-C probe/table/SMC/regmap cases pass (UBSan; devres/MMIO/EL3 modeled)\n",argv[1],cases);
 }
