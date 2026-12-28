@@ -22,6 +22,8 @@ The [fourteenth profile](#kernel-comparison) compares task freezes on
 7.3-rc7 and 7.3.11. It leaves the devices awake throughout the test.
 The [fifteenth profile](#spare-batch-checks) tracks changes to SLUB
 spare batches during the same workload on 7.3.11.
+The [sixteenth profile](#reconnecting-between-timed-wakes) reconnects
+Wi-Fi after each timer wake and shuts it down before the next sleep.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -75,8 +77,9 @@ The Zuma callbacks require the synchronous RAM suspend owner, active
 hardware and 45 to 60 seconds remaining. They leave control and reset
 routing alone. The freezer control skips device callbacks. For the
 other five stages, serial must record both callbacks, including a
-successful resume sample. The RAM test accepts new entries only in
-the first 45 seconds of boot. These limits are specific to short
+successful resume sample. The RAM test accepts new entries in
+the first 45 seconds of boot, extended to 70 seconds for profile 16
+to fit two additional Wi-Fi sessions. These limits are specific to short
 timer tests. A longer sleep could trigger a watchdog reset.
 
 To exercise the driver paths on the host, run
@@ -230,7 +233,7 @@ checks as the sixth build. The RAM pin policy now also permits GPH3-0
 It checks the bank, pin count, pin functions and allowed levels.
 PCIe ASPM stays off and shared clocks remain available. Profiles
 7 through 10 leave endpoint bus mastering disabled. Profiles 10
-through 15 enable the wireless stack. Profiles 11 through 15 load
+through 16 enable the wireless stack. Profiles 11 through 16 load
 Wi-Fi firmware and let the endpoint use DMA.
 
 With `--wlan-stop`, [PID 1](../pkgs/kernel-ram-sleep/wlan.h) reads storage
@@ -374,7 +377,7 @@ fresh link training, driver attachment, firmware startup, association,
 eight UDP exchanges, disconnect and a full stop. No additional
 suspend attempts occur between these last seven cycles.
 
-Only this profile allows seven post-wake restart attempts. Each one
+Profile 13 allows seven post-wake restart attempts. Each one
 requires all five host preparations, all three timer wakes and the
 matching number of clean stops. The driver consumes each attempt
 before training and clears the prior client release and interrupt
@@ -410,6 +413,29 @@ present. It accepts at most one per cycle between disconnect and
 driver release. The [client test](../tests/wlan-client.py) checks
 quiet and pending endpoints, a dropped write, invalid register
 values, read failures and a second event before the final readback.
+
+### Reconnecting between timed wakes
+
+[`--wlan-interleave-us`](../pkgs/kernel-ram-sleep/wlan-interleave.config)
+uses the same isolated WPA2 network and eight Wi-Fi sessions as
+profile 13. Linux commit `4414b736dc7c` adds the RAM-only restart
+checks. The installed kernel does not use this option.
+
+| Completed step | Wi-Fi sessions before proceeding |
+| --- | --- |
+| Initial read of the four read-only disks | 1 |
+| Freezer, device and platform controls | None |
+| First timer wake and storage check | 2 |
+| Second timer wake and storage check | 3 |
+| Third timer wake and storage check | 4 through 8 |
+
+PID 1 refreshes the watchdog and checks for at least 58 seconds
+remaining before every session and suspend stage. Each session must
+exchange eight UDP messages and finish disconnecting, draining DMA and
+removing the host. The next suspend requires a fresh stop. The driver
+checks the timer attempt and wake counts, rejects an armed timer and
+permits restart only after the suspend owner has released control.
+The third wake still exhausts the timer budget.
 
 ### Kernel comparison
 
@@ -509,6 +535,7 @@ Use the kernel revision and builder option for the desired test.
 | Task freezer, 7.3-rc7 | `d7d527742983abb7421903f7fd25f22414ed0613` | `--wlan-compare-us "$private/firmware" "$work/session"` |
 | Task freezer, 7.3.11 | `214e06db8a915f92a5d8f1c93883da6dc1ea724a` | `--wlan-compare-us "$private/firmware" "$work/session"` |
 | Spare batch checks, 7.3.11 | `5490a12460faa427fb20f8640ef6d7c9b79ad9f9` | `--wlan-spare-us "$private/firmware" "$work/session"` |
+| Wi-Fi between timed wakes, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-interleave-us "$private/firmware" "$work/session"` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -584,7 +611,16 @@ USB boot and leave the AP running until both disconnects. Stop the AP
 and restore the interface when done.
 
 ```sh
-hostapd -B -i "$ap" -P "$work/ap.pid" "$work/ap.conf"
+umask 077
+stdbuf -oL -eL hostapd -i "$ap" "$work/ap.conf" >"$work/ap.log" 2>&1 &
+ap_pid=$!
+```
+
+Wait for `AP-ENABLED` in `ap.log` and verify the isolated interface.
+Then start the echo service. Keep the same shell open to stop hostapd
+with `kill -TERM "$ap_pid"` after collecting the live log.
+
+```sh
 ip address add 192.0.2.1/30 dev "$ap"
 python3 -IB tools/shiba-ram-echo.py "$ap"
 ```
@@ -595,8 +631,9 @@ It accepts only the test address and message size. It has a 165-second
 limit. Confirm 16 distinct requests and two joins and disconnects on
 the AP, then verify the serial capture independently.
 
-For profile 13 substitute `--wlan-repeat-us` in the build command
-and add `--repeat` to the echo command. Leave the AP running until
+For profile 13 substitute `--wlan-repeat-us` in the build command.
+For profile 16 use `--wlan-interleave-us`. In both cases add
+`--repeat` to the echo command. Leave the AP running until
 the eighth disconnect. Require 64 distinct requests and eight
 complete pairs of AP connect and disconnect events. Retransmissions
 do not count as new messages. Use a fresh session and private build
@@ -604,18 +641,25 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profile 15 requires 7.3.11.
-For profile 13 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
-run both checks on the same private serial capture.
+kernel. Profiles 1–12 require rc7 and profiles 15–16 require 7.3.11.
+For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
+save the echo service's standard output to `peer.log`. After the eighth
+disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
+Use the plain, untimestamped hostapd format above. Check that the AP
+has no authorized station left. Keep all three logs private.
 
 ```sh
-python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --peer "$work/peer.log"
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 \
+    --peer "$work/peer.log" --ap-log "$work/ap-live.log"
 python3 -IB tests/ram-wlan-attach.py "$capture" --installed-release 7.3.11
 ```
 
-Save only the echo service's standard output to `peer.log`. On profile
-13 it must report exactly 64 unique requests. Check hostapd separately
-for eight connections and eight disconnects.
+The peer must report exactly 64 distinct requests. The AP check requires
+eight ordered pairs on one interface and matches the station within
+each pair. It rejects logs containing AP shutdown. When hostapd exits
+it can record a disconnect for a station that still appears authorized.
+For earlier captures without a live snapshot, omit `--ap-log` and
+report the scope of the available evidence.
 
 Omit `--installed-release` for historical captures returning to rc7. The default
 still rejects a 7.3.11 return. An unexpected third kernel fails either
@@ -687,12 +731,16 @@ not wake the kernel, recovery can require a watchdog or hardware reset.
 
 For one private UART capture starting before the RAM kernel and
 ending after the installed kernel starts, run
-`python3 -IB tests/ram-sleep.py "$capture"`. The checker requires
+`python3 -IB tests/ram-sleep.py "$capture"` for a return to rc7.
+Add `--installed-release 7.3.11` for the current installation.
+The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 it also checks the duration
+restart. For profiles 2–13 and 16 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
-stage. For profiles 14 and 15 it checks one fresh watchdog sample before each
+stage. Profile 16 also requires eight distinct watchdog refreshes
+before the eight Wi-Fi sessions. For profiles 14 and 15 it checks
+one fresh watchdog sample before each
 task freeze and rejects any device suspend. The output contains only
 measurements.
 
@@ -1044,6 +1092,44 @@ Wi-Fi. Both slot records, the update state and all 36 measured ranges
 matched. A separate transfer on the normal LAN reached 616 Mbit/s
 sent and 921 Mbit/s received.
 
+### Wi-Fi between wakes on Linux 7.3.11
+
+Three USB boots of the same [profile 16](#reconnecting-between-timed-wakes)
+image each completed three timed wakes. Wi-Fi rejoined after every
+wake. The Pixel confirmed 64 UDP round trips and eight local shutdowns
+per boot. Each shutdown released the client, interrupts and DMA. The
+four disks stayed read-only through five device sleep and Hibern8
+cycles and seven reads per boot. The encrypted root stayed closed.
+
+| Boot | Timer to wake (ms) | Complete state write (ms) | AP joins / departures before shutdown |
+| --- | --- | --- | --- |
+| 1 | 2027, 2027, 2015 | 2339, 2358, 2346 | 8 / 8 |
+| 2 | 2003, 2031, 2003 | 2339, 2358, 2325 | 8 / 7 |
+| 3 | 2031, 2015, 2003 | 2339, 2338, 2329 | 8 / 8 |
+
+**Boot 2 failed the AP departure check.** The AP still showed the
+last station as authorized after 88 seconds. Stopping hostapd generated
+the eighth departure. Counting the final log alone would have missed
+the failure. The first run already required eight departures before
+the supervisor could mark the test complete.
+
+On boot 3 the host sampled the AP station table 606 times at intervals
+up to 119 ms. The third authorization lasted about 6 seconds and
+cleared one sample before the fourth. The other seven lasted about
+0.11–0.22 seconds. The final station table was empty. These are
+sampled authorization intervals, including traffic. An ordered pair
+of events alone cannot establish prompt removal. Local carrier loss
+and driver teardown do not establish that the AP received a departure
+frame. Neither observation identifies where the delay arose.
+
+The isolated peer counted 64 different requests on each boot. The
+serial checker rejected 845 damaged traces per run, including moving
+the Wi-Fi sessions past the next sleep. No panic or warning appeared.
+Each normal return to confirmed B restored automatic KeyMint unlock,
+Wi-Fi, DNS and HTTPS. The 36 measured boot ranges and slot records
+matched on every return. On the normal LAN the Pixel sent at 654,
+587 and 674 Mbit/s and received at 920, 930 and 911 Mbit/s in order.
+
 ### Task freezer comparison results
 
 Both kernels passed [profile 14](#kernel-comparison) on the same
@@ -1136,6 +1222,11 @@ attributing the TCP timeout to the host send buffer alone.
 Keep the [active-host suspend guard](wlan-host.md#suspend-guard) in
 place. The station test shuts Wi-Fi down before suspend and reconnects
 from scratch after wake. A connection cannot survive sleep in this test.
+
+For the next disconnect check, compare the firmware's local link-down
+event and any driver timeout with the AP station table on the same
+timeline. Collect only timings and counts. Keep the installed driver
+timing unchanged until the late AP departure is understood.
 
 The [queue drain](wlan-driver.md#queue-drain-results),
 [SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and

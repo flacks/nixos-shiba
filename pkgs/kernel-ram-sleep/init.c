@@ -128,8 +128,36 @@ static bool compare_thaw(unsigned int cycle)
 }
 #endif
 
+#if defined(SHIBA_WLAN_INTERLEAVE) && (!defined(SHIBA_WLAN_REPEAT) || \
+    !defined(SHIBA_WLAN_STATION) || defined(SHIBA_WLAN_COMPARE) || defined(SHIBA_WLAN_SPARE))
+#error "Interleaved timer wakes require the repeated station profile without task-only comparisons"
+#endif
+
+#ifdef SHIBA_WLAN_REPEAT
+static bool guarded_wlan(int watchdog, unsigned int cycle)
+{
+	if (!read_attr(WDT "state", "active\n") ||
+	    write(watchdog, ".", 1) != 1)
+		return false;
+	int before = time_left();
+
+	if (before < 58 || before > 60)
+		return false;
+#ifdef SHIBA_WLAN_COMPARE
+	if (!compare_thaw(cycle - 1))
+		return false;
+#endif
+	if (cycle > 1)
+		dprintf(logfd, "<5>shiba-ram-init: repeat cycle=%u\n", cycle);
+	return check_wlan(cycle);
+}
+#endif
+
 static bool run(void)
 {
+#ifdef SHIBA_WLAN_REPEAT
+	unsigned int next_cycle = 2;
+#endif
 #ifndef SHIBA_WLAN_COMPARE
 	static const struct {
 		const char *mode;
@@ -180,7 +208,11 @@ static bool run(void)
 	if (!compare_sockets(0))
 		return false;
 #endif
-#ifdef SHIBA_WLAN_TEST
+#ifdef SHIBA_WLAN_INTERLEAVE
+	dprintf(logfd, "<5>shiba-ram-init: interleave\n");
+	if (!guarded_wlan(watchdog, 1))
+		return false;
+#elif defined(SHIBA_WLAN_TEST)
 	if (!check_wlan(1))
 		return false;
 #endif
@@ -229,29 +261,23 @@ static bool run(void)
 		    !read_attr(WAKES, stages[i].after) ||
 		    !read_attr("/sys/devices/system/cpu/online", "0-8\n"))
 			return false;
+#ifdef SHIBA_WLAN_INTERLEAVE
+		/* Only real timer wakes earn a restart. Stop the link again
+		 * before advancing to the next suspend attempt.
+		 */
+		if (idle && !guarded_wlan(watchdog, next_cycle++))
+			return false;
+#endif
 	}
 #endif
 #ifdef SHIBA_WLAN_REPEAT
 #ifndef SHIBA_WLAN_COMPARE
-	/* The last suspend stage already checked WAKES. Its sysfs window
-	 * closes at 45 s. The host checks the completed wakes on each
-	 * restart, with a separate watchdog deadline for each attempt.
+	/* The last suspend stage already checked WAKES. The host checks
+	 * the completed wakes after the sysfs window closes.
 	 */
 #endif
-	for (unsigned int cycle = 2; cycle <= WLAN_CYCLES; cycle++) {
-		if (!read_attr(WDT "state", "active\n") ||
-		    write(watchdog, ".", 1) != 1)
-			return false;
-		int before = time_left();
-
-		if (before < 58 || before > 60)
-			return false;
-#ifdef SHIBA_WLAN_COMPARE
-		if (!compare_thaw(cycle - 1))
-			return false;
-#endif
-		dprintf(logfd, "<5>shiba-ram-init: repeat cycle=%u\n", cycle);
-		if (!check_wlan(cycle))
+	for (; next_cycle <= WLAN_CYCLES; next_cycle++) {
+		if (!guarded_wlan(watchdog, next_cycle))
 			return false;
 	}
 #ifdef SHIBA_WLAN_COMPARE

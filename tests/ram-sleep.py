@@ -113,11 +113,11 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-5]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-6]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
-    require(profile in (13, 14) or version[1] == ("7.3.11" if profile == 15 else "7.3.0-rc7"),
+    require(profile in (13, 14) or version[1] == ("7.3.11" if profile >= 15 else "7.3.0-rc7"),
             "Unexpected RAM kernel release")
     return lines[boots[0]:boots[1]], version[1], profile
 
@@ -126,7 +126,8 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
     spare = profile == 15
-    compare = profile >= 14
+    compare = profile in (14, 15)
+    interleave = profile == 16
     core = profile >= 2
     pins = profile >= 3
     ufs = profile >= 4
@@ -286,10 +287,34 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         if ufs:
             expect(f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096")
 
+    def restart_cycle(cycle):
+        if repeat:
+            reload(True)
+            require(core_sample(events)[2] >= 58, "Missing fresh watchdog before restart")
+            if compare:
+                expect(host + f"task freezer cycle={cycle-1} thawed host idle")
+                thaw = re.fullmatch(rf"shiba-ram-init: compare thaw={cycle-1} elapsed_ms=([0-9]{{4}})",
+                                    next(events, ""))
+                require(thaw and 5700 <= int(thaw[1]) <= 8500, "Invalid task freezer duration")
+                thaws.append(int(thaw[1]))
+                check_devices(cycle - 1, 0)
+            expect(f"shiba-ram-init: repeat cycle={cycle}")
+        expect(host + "restart isolated bypass=4c1")
+        expect(host + "restart level pmu=4c1")
+        expect(host + "restart PMA wake requested")
+        for index in (0, 1):
+            expect(host + f"restart PMU sample={index} value=401")
+        expect(host + "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1")
+        host_cycle(cycle)
+
     expect("shiba-ram-init: start")
     if core:
         reload(False)
     check_devices(0, 0)
+    if interleave:
+        expect("shiba-ram-init: interleave")
+        reload(True)
+        require(core_sample(events)[2] >= 58, "Missing fresh watchdog before first station")
     if compare:
         local_workload(0)
     if wlan:
@@ -349,25 +374,11 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             require(abs(interval - elapsed[-1]) < 100, "Samples do not bracket suspend")
             drops.append(countdown(samples))
         check_devices(step, step - 1)
-    for cycle in range(2, cycles + 1):
-        if repeat:
-            reload(True)
-            require(core_sample(events)[2] >= 58, "Missing fresh watchdog before restart")
-            if compare:
-                expect(host + f"task freezer cycle={cycle-1} thawed host idle")
-                thaw = re.fullmatch(rf"shiba-ram-init: compare thaw={cycle-1} elapsed_ms=([0-9]{{4}})",
-                                    next(events, ""))
-                require(thaw and 5700 <= int(thaw[1]) <= 8500, "Invalid task freezer duration")
-                thaws.append(int(thaw[1]))
-                check_devices(cycle - 1, 0)
-            expect(f"shiba-ram-init: repeat cycle={cycle}")
-        expect(host + "restart isolated bypass=4c1")
-        expect(host + "restart level pmu=4c1")
-        expect(host + "restart PMA wake requested")
-        for index in (0, 1):
-            expect(host + f"restart PMU sample={index} value=401")
-        expect(host + "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1")
-        host_cycle(cycle)
+        # Profile 16 requires a complete radio restart between timer wakes.
+        if interleave and step in (4, 5):
+            restart_cycle(step - 2)
+    for cycle in range(4 if interleave else 2, cycles + 1):
+        restart_cycle(cycle)
     if compare:
         local_workload(cycles + 1)
     if spare:
@@ -398,7 +409,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     if station:
         watchdog.update(wlan_associations=cycles, wlan_disconnects=cycles, wlan_udp_echoes=8 * cycles)
     if repeat:
-        watchdog.update(wlan_reloads=cycles - 1)
+        watchdog.update(wlan_reloads=cycles if interleave else cycles - 1)
         if pme_acks:
             watchdog.update(wlan_pme_acks=pme_acks)
     if compare:
@@ -427,11 +438,47 @@ def check_peer(result, peer):
     require(peer.splitlines() == expected, "AP and Pixel traffic records differ")
 
 
+def check_ap(log):
+    """Check a snapshot of the isolated hostapd log taken before AP teardown."""
+    interface = station = None
+    pairs = 0
+    for line in log.splitlines():
+        if not any(tag in line for tag in ("AP-STA-CONNECTED", "AP-STA-DISCONNECTED",
+                                           "AP-ENABLED", "AP-DISABLED", "CTRL-EVENT-TERMINATING")):
+            continue
+        fields = line.split()
+        require(len(fields) >= 2 and fields[0].endswith(":"), "Malformed AP event")
+        dev, event = fields[:2]
+        if event == "AP-ENABLED":
+            require(interface is None and len(fields) == 2, "Unexpected AP restart")
+            interface = dev
+            continue
+        # Stopping hostapd can report a departure for a still-authorized station.
+        require(event in ("AP-STA-CONNECTED", "AP-STA-DISCONNECTED"),
+                "Expected a snapshot before access point shutdown")
+        require(dev == interface and len(fields) == 3 and
+                re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", fields[2]),
+                "Unexpected station event")
+        if event == "AP-STA-CONNECTED":
+            require(station is None, "Overlapping AP associations")
+            station = fields[2]
+        else:
+            require(station == fields[2], "Unmatched AP departure")
+            station = None
+            pairs += 1
+    require(pairs == 8 and station is None, "Expected eight complete AP associations")
+
+
 if __name__ == "__main__":
     parser = capture_parser(__doc__)
-    parser.add_argument("--peer", type=Path, help="Check the echo service output for profiles 13–15")
+    parser.add_argument("--peer", type=Path, help="Check the echo service output for profiles 13–16")
+    parser.add_argument("--ap-log", type=Path, help="Check eight joins and departures before AP shutdown")
     args = parser.parse_args()
+    if args.ap_log and not args.peer:
+        parser.error("--ap-log requires --peer")
     result = report(args.capture.read_bytes(), args.installed_release)
     if args.peer:
         check_peer(result, args.peer.read_text())
+    if args.ap_log:
+        check_ap(args.ap_log.read_text(errors="replace"))
     print(json.dumps(result))

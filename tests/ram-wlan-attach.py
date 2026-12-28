@@ -10,6 +10,22 @@ import runpy
 checker = runpy.run_path(str(Path(__file__).with_name("ram-sleep.py")))
 
 
+def regroup(lines, spans, steps):
+    """Move complete WLAN restarts after the requested UFS checks."""
+    changed = lines.copy()
+    for begin, end in reversed(spans):
+        del changed[begin:end]
+    for step, (begin, end) in reversed(list(zip(steps, spans, strict=True))):
+        marker = f"shiba-ram-init: ufs step={step} ".encode()
+        pos = next(i for i, line in enumerate(changed) if line.startswith(marker)) + 1
+        changed[pos:pos] = lines[begin:end]
+    # Keep the reload sequence intact so a bad schedule cannot be rejected
+    # just because its watchdog sequence numbers were moved out of order.
+    ping = b"SHIBA_WDT_PING_WRITE "
+    ordered = iter(line for line in lines if ping in line)
+    return [next(ordered) if ping in line else line for line in changed]
+
+
 def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
     report = partial(checker["report"], installed_release=installed_release)
     result = report(capture)
@@ -18,11 +34,13 @@ def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
     first, last = [i for i, line in enumerate(lines) if line.startswith(b"Linux version ")]
     spare = b"-shiba-ram-sleep15 " in lines[first]
     compare = b"-shiba-ram-sleep14 " in lines[first] or spare
-    repeat = b"-shiba-ram-sleep13 " in lines[first] or compare
+    interleave = b"-shiba-ram-sleep16 " in lines[first]
+    repeat = b"-shiba-ram-sleep13 " in lines[first] or interleave or compare
     cycles = 8 if repeat else 2
     if result.get("wlan_client_releases") != cycles or result.get("wlan_client_attaches") != cycles:
         raise ValueError("Wrong DHD attachment or release count")
-    if result.get("wlan_reloads") != (cycles - 1 if repeat else None):
+    reloads = cycles if interleave else cycles - 1
+    if result.get("wlan_reloads") != (reloads if repeat else None):
         raise ValueError("Wrong WLAN reload count")
     station = b"-shiba-ram-sleep12 " in lines[first] or repeat
     radio = b"-shiba-ram-sleep11 " in lines[first] or station
@@ -194,10 +212,15 @@ def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
     if repeat:
         starts = [i for i in range(first, last) if lines[i].startswith(b"shiba-ram-init: repeat cycle=")]
         assert len(starts) == cycles - 1
-        for i in starts:
+        spans = []
+        for cycle, i in enumerate(starts, 2):
             # Both the ping and its live counter sample must precede each train.
             sample = next(k for k in range(i - 1, first, -1) if b"SHIBA_WDT_SAMPLE " in lines[k])
             ping = next(k for k in range(sample - 1, first, -1) if b"SHIBA_WDT_PING_WRITE " in lines[k])
+            if interleave and cycle <= 4:
+                idle = f"shiba-ram-init: wlan cycle={cycle} ".encode()
+                end = next(k for k in range(i, last) if lines[k].startswith(idle))
+                spans.append((ping, end + 1))
             for k in (i, sample, ping):
                 reject(lines[:k] + lines[k+1:])
                 count += 1
@@ -208,6 +231,27 @@ def check(capture, installed_release=checker["INSTALLED_RELEASES"][0]):
             reject(lines[:begin] + lines[end:])
             reject(lines[:begin] + lines[begin:end] + lines[begin:])
             count += 2
+        if interleave:
+            if (result["wlan_pm_checks"] != 5 or len(result["timer_ms"]) != 3 or
+                    result["ufs_reads"] != 7 or "tcp_samples" in result or "spare_samples" in result):
+                raise ValueError("Wrong interleaved station workload")
+            marker = next(i for i in range(first, last)
+                          if lines[i].rstrip() == b"shiba-ram-init: interleave")
+            reject(lines[:marker] + lines[marker+1:])
+            reject(lines[:marker+1] + lines[marker:])
+            count += 2
+            for token in (b"SHIBA_WDT_PING_WRITE ", b"SHIBA_WDT_SAMPLE "):
+                k = next(i for i in range(marker + 1, indices[0]) if token in lines[i])
+                reject(lines[:k] + lines[k+1:])
+                count += 1
+            # Cycles 2, 3, 4 follow steps 4, 5, 6. Challenge both boundaries,
+            # swap two complete cycles and try profile 13's single final group.
+            if report(b"".join(regroup(lines, spans, (4, 5, 6)))) != result:
+                raise AssertionError("Unexpected measurement change after regrouping")
+            for steps in ((3, 5, 6), (5, 5, 6), (4, 4, 6), (4, 6, 6),
+                          (4, 5, 5), (5, 4, 6), (6, 6, 6)):
+                reject(regroup(lines, spans, steps))
+                count += 1
     reject(lines[:indices[-1]] + [lines[indices[width - 1]]] + lines[indices[-1]+1:])
     print(f"Rejected {count + 1} damaged DHD captures")
 

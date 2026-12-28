@@ -788,6 +788,12 @@ static u32 pmu = 0x4c0;
 #ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
 static unsigned int wakes;
 static void *owner;
+#ifdef CONFIG_SHIBA_RAM_WLAN_INTERLEAVE
+static unsigned int attempts;
+static bool armed;
+static enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE } pm_suspend_target_state;
+static bool shiba_ram_s2idle_active(void);
+#endif
 #include "wakes.h"
 #endif
 
@@ -1154,7 +1160,16 @@ static void restart_case(struct shiba_host *h)
 	DENY(h->thawed, stops - 1);
 	DENY(h->thawed, stops + 1);
 #endif
-#ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
+#ifdef CONFIG_SHIBA_RAM_WLAN_INTERLEAVE
+	DENY(h->ram_prepares, prepares - 1);
+	DENY(h->ram_prepares, prepares + 1);
+	DENY(wakes, wakes - 1);
+	DENY(wakes, wakes + 1);
+	DENY(attempts, attempts + 1);
+	DENY(armed, true);
+	DENY(owner, h);
+	DENY(pm_suspend_target_state, PM_SUSPEND_TO_IDLE);
+#elif defined(CONFIG_SHIBA_RAM_WLAN_RESTART)
 	DENY(h->ram_prepares, 4);
 	DENY(h->ram_prepares, 6);
 	DENY(wakes, 2);
@@ -1281,6 +1296,9 @@ static void restart_case(struct shiba_host *h)
 	check_prepare(h, 0);
 #elif defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
 	assert(!h->ram_failed && !h->ram_prepares && !prepares && !wakes);
+	check_prepare(h, -EBUSY);
+#elif defined(CONFIG_SHIBA_RAM_WLAN_INTERLEAVE)
+	assert(!h->ram_failed && h->ram_prepares == 2 + wakes && prepares == h->ram_prepares);
 	check_prepare(h, -EBUSY);
 #elif defined(CONFIG_SHIBA_RAM_WLAN_REPEAT)
 	assert(!h->ram_failed && h->ram_prepares == 5 && prepares == 5);
@@ -1437,6 +1455,11 @@ static void cycle_cases(void)
 	in_suspend = false;
 	check_prepare(&h, -EBUSY);
 	assert(!prepares && !h.ram_prepares && !wakes);
+#elif defined(CONFIG_SHIBA_RAM_WLAN_INTERLEAVE)
+	/* The freezer control never reaches device prepare. */
+	check_prepare(&h, 0);
+	check_prepare(&h, 0);
+	assert(h.ram_prepares == 2 && !wakes);
 #elif defined(CONFIG_SHIBA_RAM_WLAN_TEST)
 	assert(!prepares && !h.ram_prepares);
 	for (int i = 0; i < 5; i++)
@@ -1448,7 +1471,7 @@ static void cycle_cases(void)
 #ifdef CONFIG_SHIBA_RAM_WLAN_RESTART
 	in_suspend = false;
 	assert(LINK("restart") < 0 && !h.ram_restarted);
-#ifndef CONFIG_SHIBA_RAM_WLAN_COMPARE
+#if !defined(CONFIG_SHIBA_RAM_WLAN_COMPARE) && !defined(CONFIG_SHIBA_RAM_WLAN_INTERLEAVE)
 	wakes = 3;
 #endif
 #endif
@@ -1456,6 +1479,28 @@ static void cycle_cases(void)
 #ifdef TEST_REPEAT
 	for (unsigned int i = 1; i < 8; i++) {
 		assert(h.ram_stops == i && h.ram_restarted == i - 1);
+#ifdef CONFIG_SHIBA_RAM_WLAN_INTERLEAVE
+		if (i <= MAX_ATTEMPTS) {
+			assert(LINK("restart") < 0);
+			in_suspend = true;
+			armed = true;
+			check_prepare(&h, -EBUSY);
+			armed = false;
+			attempts++;
+			check_prepare(&h, -EBUSY);
+			attempts--;
+			check_prepare(&h, 0);
+			assert(h.ram_prepares == 2 + i);
+			in_suspend = false;
+			attempts++;
+			assert(LINK("restart") < 0);
+			wakes++;
+			/* A timer alone cannot authorize another prepare. */
+			in_suspend = true;
+			check_prepare(&h, -EBUSY);
+			in_suspend = false;
+		}
+#endif
 #ifdef TEST_FREEZER
 		freezer_case(&h);
 #endif
@@ -1517,6 +1562,8 @@ int main(void)
 	puts("Seven task freezer cycles passed, including balanced error unwinds and failed restart guards.");
 #elif defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
 	puts("Awake station passed eight stops without suspend, rejected stale state and a ninth start.");
+#elif defined(CONFIG_SHIBA_RAM_WLAN_INTERLEAVE)
+	puts("Interleaved RAM station required fresh stops and timer wakes and rejected a ninth start.");
 #elif defined(CONFIG_SHIBA_RAM_WLAN_REPEAT)
 	puts("RAM station passed eight stops and rejected a ninth start, stale claims and retries after failure.");
 #elif defined(CONFIG_SHIBA_RAM_WLAN_RADIO)

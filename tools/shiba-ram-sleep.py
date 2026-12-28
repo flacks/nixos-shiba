@@ -39,16 +39,18 @@ def verify_init(data):
 
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False,
-                    radio=False, station=False, repeat=False, compare=False, spare=False):
+                    radio=False, station=False, repeat=False, compare=False, spare=False,
+                    interleave=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat, compare, spare)
+              wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
+              compare, spare, interleave)
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if version == 15:
+    if version in (15, 16):
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -57,9 +59,14 @@ def ram_releases(version):
 
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
-           wlan_attach=False, radio=None, station=None, repeat=False, compare=False, spare=False):
+           wlan_attach=False, radio=None, station=None, repeat=False, compare=False, spare=False,
+           interleave=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if interleave and (not repeat or compare):
+        raise ValueError("Interleaved wakes require repeated station cycles with suspend")
+    if (b"CONFIG_SHIBA_RAM_WLAN_INTERLEAVE=y" in config.splitlines()) != interleave:
+        raise ValueError("Unexpected WLAN interleave configuration")
     if spare and not compare:
         raise ValueError("Spare counters require the WLAN comparison")
     if compare and not repeat:
@@ -89,6 +96,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         fragments.append("wlan-resources.config")
     if repeat:
         fragments.append("wlan-repeat.config")
+    if interleave:
+        fragments.append("wlan-interleave.config")
     if pinctrl:
         fragments.append("pinctrl.config")
     fragments.append("ufs.config" if ufs else "no-block.config")
@@ -160,6 +169,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                 expected.update({"SHIBA_RAM_WLAN_STATION_PROFILE", "SHIBA_RAM_WLAN_STATION"})
                 if repeat:
                     expected.add("SHIBA_RAM_WLAN_REPEAT")
+                if interleave:
+                    expected.add("SHIBA_RAM_WLAN_INTERLEAVE")
                 if compare:
                     expected.add("SHIBA_RAM_WLAN_COMPARE")
                     forbidden.update({"SLUB_DEBUG", "SLUB_DEBUG_ON"})
@@ -242,7 +253,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             raise ValueError("Missing UFS read-only policy or retention check")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                              repeat, compare, spare)
+                              repeat, compare, spare, interleave)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -306,6 +317,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             raise ValueError("Init does not match the station profile")
     if (b"shiba-ram-init: repeat cycle=" in data) != repeat:
         raise ValueError("Init does not match the repeated WLAN profile")
+    if (b"shiba-ram-init: interleave" in data) != interleave:
+        raise ValueError("Init does not match the interleaved wake profile")
     for marker in (b"/proc/shiba_skb_path\0", b"/freezer_test\0", b"/sys/power/pm_freeze_timeout\0",
                    b"shiba-ram-init: compare thaw=", b"shiba-ram-init: unix cycle=",
                    b"shiba-ram-init: tcp cycle="):
@@ -322,17 +335,19 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
 def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=False,
          hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
          wlan_attach=False, wlan_radio_us=None, regdb=None, wlan_station_us=None, station_tools=None,
-         wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None):
+         wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None, wlan_interleave_us=None):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
-    modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us)
+    modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
+                              wlan_interleave_us)
              if args is not None]
     if len(modes) > 1:
         raise ValueError("Expected only one station mode")
     wlan_station_us = modes[0] if modes else None
     spare = wlan_spare_us is not None
     compare = spare or wlan_compare_us is not None
-    repeat = compare or wlan_repeat_us is not None
+    interleave = wlan_interleave_us is not None
+    repeat = compare or interleave or wlan_repeat_us is not None
     if (wlan_station_us is None) != (station_tools is None):
         raise ValueError("Expected both the station session and public tools")
     if wlan_station_us is not None:
@@ -349,11 +364,12 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
         shiba_ram_radio.check_destination(output)
         radio = shiba_ram_radio.inputs(wlan_radio_us, regdb)
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
-                 wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat, compare, spare)
+                 wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
+                 repeat, compare, spare, interleave)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                              repeat, compare, spare)
+                              repeat, compare, spare, interleave)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if version >= 7:
@@ -389,6 +405,7 @@ if __name__ == "__main__":
     profile.add_argument("--wlan-repeat-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     profile.add_argument("--wlan-compare-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     profile.add_argument("--wlan-spare-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
+    profile.add_argument("--wlan-interleave-us", type=Path, nargs=2, metavar=("FIRMWARE", "SESSION"))
     parser.add_argument("--station-tools", type=Path)
     parser.add_argument("--regdb", type=Path)
     for option in ("build", "init", "audit", "output"):

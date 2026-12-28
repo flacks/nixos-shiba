@@ -68,7 +68,13 @@ def prepare(kernel, work, cycles, restart, preflight):
         count = re.search(r"^#define MAX_ATTEMPTS\s+\d+", idle, re.M)
         ready = re.search(r"^bool shiba_ram_wakes_ready\(void\).*?\n\}", idle, re.S | re.M)
         assert count and ready
-        (work / "wakes.h").write_text(count[0] + "\n" + ready[0] + "\n")
+        helpers = ready[0]
+        if "CONFIG_SHIBA_RAM_WLAN_INTERLEAVE" in idle:
+            interleave = re.search(r"^bool shiba_ram_wakes_ready\(unsigned int .*?\n\}", idle, re.S | re.M)
+            assert interleave
+            helpers = ("#ifdef CONFIG_SHIBA_RAM_WLAN_INTERLEAVE\n" + interleave[0]
+                       + "\n#else\n" + helpers + "\n#endif")
+        (work / "wakes.h").write_text(count[0] + "\n" + helpers + "\n")
     (work / "host-lifetime.h").write_text(
         host[start:end] + host[pm:driver] +
         "static const struct { const struct dev_pm_ops *pm; } registration = {\n" +
@@ -117,6 +123,8 @@ def main():
                     if "config SHIBA_RAM_WLAN_REPEAT" in configs:
                         repeat = station + ["-DCONFIG_SHIBA_RAM_WLAN_REPEAT=1"]
                         variants.append(repeat)
+                        if "config SHIBA_RAM_WLAN_INTERLEAVE" in configs:
+                            variants.append(repeat + ["-DCONFIG_SHIBA_RAM_WLAN_INTERLEAVE=1"])
                         if "config SHIBA_RAM_WLAN_COMPARE" in configs:
                             variants.append(repeat + ["-DCONFIG_SHIBA_RAM_WLAN_COMPARE=1",
                                                       "-DCONFIG_FREEZER=1"])

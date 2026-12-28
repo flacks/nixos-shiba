@@ -87,8 +87,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   that the driver handled pending PCIe power events before unbind.
   The [7.3.11 RAM test](docs/ram-sleep.md#linux-7311-suspend-to-idle-results)
   completed three timer wakes and eight Wi-Fi sessions with the disk
-  locked. The radio was off during sleep. The installed system on B
-  still runs with suspend disabled.
+  locked. A [follow-up test](docs/ram-sleep.md#wi-fi-between-wakes-on-linux-7311)
+  rejoined after each of nine wakes across three boots. The radio was
+  off during sleep. The AP sometimes kept the station listed after
+  local shutdown. The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed
