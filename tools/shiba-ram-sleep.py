@@ -40,17 +40,21 @@ def verify_init(data):
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False,
                     radio=False, station=False, repeat=False, compare=False, spare=False,
-                    interleave=False, depart=False, joined=False):
+                    interleave=False, depart=False, joined=False, side_keys=False, power_wake=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
+    if side_keys or power_wake:
+        if any(stages[3:]):
+            raise ValueError("Side keys require the no-storage pinctrl profile")
+        return 20 if power_wake else 19
     return max(version for version, enabled in enumerate(stages, 1) if enabled)
 
 
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if version in (15, 16, 17, 18):
+    if version in (15, 16, 17, 18, 19, 20):
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -60,9 +64,26 @@ def ram_releases(version):
 def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=False,
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
            wlan_attach=False, radio=None, station=None, repeat=False, compare=False, spare=False,
-           interleave=False, depart=False, joined=False):
+           interleave=False, depart=False, joined=False, side_keys=False, power_wake=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if (b"CONFIG_SHIBA_RAM_KEY_WAKE=y" in config.splitlines()) != power_wake:
+        raise ValueError("Unexpected RAM Power wake configuration")
+    side_keys = side_keys or power_wake
+    if (b"CONFIG_SHIBA_RAM_SIDE_KEYS=y" in config.splitlines()) != side_keys:
+        raise ValueError("Unexpected RAM key configuration")
+    if side_keys:
+        enabled = {line.split("=", 1)[0].removeprefix("CONFIG_")
+                   for line in config.decode().splitlines() if line.startswith("CONFIG_")}
+        allowed = {"SHIBA_INHERITED_CLOCKS", "SHIBA_RAM_S2IDLE_TEST", "SHIBA_RAM_S2IDLE_SUPPORTED",
+                   "SHIBA_WDT_CORE_HANDOFF", "SHIBA_WDT_DIAGNOSTICS", "SHIBA_RAM_SIDE_KEYS"}
+        if power_wake:
+            allowed.add("SHIBA_RAM_KEY_WAKE")
+        if (any((ufs, hibern8, device_sleep, wlan_stop, wlan_restart, wlan_resources, wlan_attach,
+                 radio is not None, station is not None, repeat, compare, spare, interleave, depart, joined))
+                or {key for key in enabled if key.startswith("SHIBA_")} != allowed
+                or enabled & {"BLOCK", "REGULATOR", "PCI", "NET", "GPIO_CDEV", "GPIO_SYSFS", "USB_SUPPORT"}):
+            raise ValueError("Side keys require the isolated pinctrl profile")
     if joined and not depart:
         raise ValueError("Join completion requires the departure recorder")
     if (b"shiba_wifi_joined\0" in raw) != joined:
@@ -90,7 +111,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     device_sleep = device_sleep or wlan_stop
     hibern8 = hibern8 or device_sleep
     ufs = ufs or hibern8
-    pinctrl = pinctrl or ufs
+    pinctrl = pinctrl or ufs or side_keys
     core_watchdog = core_watchdog or pinctrl
     profile = "core" if core_watchdog else "boot"
     fragments = ["config", f"watchdog-{profile}.config"]
@@ -107,7 +128,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if interleave:
         fragments.append("wlan-interleave.config")
     if pinctrl:
-        fragments.append("pinctrl.config")
+        fragments.extend(("pinctrl.config", "side-keys.config" if side_keys else "no-input.config"))
     fragments.append("ufs.config" if ufs else "no-block.config")
     for fragment in fragments:
         subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
@@ -158,6 +179,9 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         if (b"shiba-ram-pins: " not in raw or
                 (b"CONFIG_REGULATOR_FIXED_VOLTAGE=y" in config.splitlines()) != ufs):
             raise ValueError("Expected isolated pinctrl callbacks")
+    if side_keys:
+        for name in ("gpio_keys_probe", "evdev_connect", "samsung_gpio_ram_key_input"):
+            offset(name)
     if ufs:
         enabled = {line.split("=", 1)[0].removeprefix("CONFIG_")
                    for line in config.decode().splitlines() if line.startswith("CONFIG_")}
@@ -261,7 +285,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             raise ValueError("Missing UFS read-only policy or retention check")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                              repeat, compare, spare, interleave, depart, joined)
+                              repeat, compare, spare, interleave, depart, joined, side_keys, power_wake)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -299,6 +323,19 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if files["init"].mode != (stat.S_IFREG | 0o755) or data != init.read_bytes():
         raise ValueError("Embedded init mismatch")
     verify_init(data)
+    if (b"shiba-ram-init: power ready" in data) != power_wake:
+        raise ValueError("Init does not match the Power wake profile")
+    if power_wake:
+        for name in ("shiba_ram_key_irq_show", "shiba_ram_key_set_wake", "shiba_ram_key_edge",
+                     "shiba_ram_key_resume", "zuma_ram_key_wake", "ram_key_prepare_late"):
+            offset(name)
+        for attr in (b"/sys/power/state", b"/sys/power/pm_wakeup_irq", b"/sys/kernel/shiba_ram_key_irq"):
+            if attr not in data:
+                raise ValueError("Missing Power wake check")
+    if (b"shiba-ram-init: keys ready" in data) != (side_keys and not power_wake):
+        raise ValueError("Init does not match the side key profile")
+    if side_keys and not power_wake and b"/sys/power/" in data:
+        raise ValueError("Awake key test must not request system suspend")
     if (b"/dev/watchdog0\0" in data) != core_watchdog:
         raise ValueError("Init does not match the watchdog profile")
     if (b"/sys/bus/platform/drivers/samsung-pinctrl\0" in data) != pinctrl:
@@ -347,12 +384,16 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          hibern8=False, device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
          wlan_attach=False, wlan_radio_us=None, regdb=None, wlan_station_us=None, station_tools=None,
          wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None, wlan_interleave_us=None,
-         wlan_depart_us=None, wlan_joined_us=None):
+         wlan_depart_us=None, wlan_joined_us=None, side_keys=False, power_wake=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
                               wlan_interleave_us, wlan_depart_us, wlan_joined_us)
              if args is not None]
+    if side_keys and power_wake:
+        raise ValueError("Choose a single key profile")
+    if (side_keys or power_wake) and (modes or wlan_radio_us is not None or station_tools is not None or regdb is not None):
+        raise ValueError("Side keys do not take radio inputs")
     if len(modes) > 1:
         raise ValueError("Expected only one station mode")
     wlan_station_us = modes[0] if modes else None
@@ -379,14 +420,14 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
         radio = shiba_ram_radio.inputs(wlan_radio_us, regdb)
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                  wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                 repeat, compare, spare, interleave, depart, joined)
+                 repeat, compare, spare, interleave, depart, joined, side_keys, power_wake)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
-                              repeat, compare, spare, interleave, depart, joined)
+                              repeat, compare, spare, interleave, depart, joined, side_keys, power_wake)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
-    if version >= 7:
+    if 7 <= version <= 18:
         cmdline += " pcie_aspm=off"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline + " reboot=warm"}
@@ -407,6 +448,8 @@ if __name__ == "__main__":
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--core-watchdog", action="store_true")
     profile.add_argument("--pinctrl", action="store_true")
+    profile.add_argument("--side-keys", action="store_true")
+    profile.add_argument("--power-wake", action="store_true")
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
     profile.add_argument("--device-sleep", action="store_true")

@@ -5,12 +5,17 @@ set -euo pipefail
 umask 077
 profile=boot
 version=1
+side_keys=0
+power_wake=0
 kernel_flags=()
 options=()
 defines=()
 case ${1-} in
     --core-watchdog) version=2 ;;
     --pinctrl) version=3 ;;
+    # Both key profiles inherit pinctrl without the later storage and radio options.
+    --side-keys) version=3; side_keys=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1) ;;
+    --power-wake) version=3; side_keys=1; power_wake=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1 -DSHIBA_RAM_KEY_WAKE=1) ;;
     --ufs) version=4 ;;
     --hibern8) version=5 ;;
     --device-sleep) version=6 ;;
@@ -82,7 +87,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -180,6 +185,11 @@ if (( version >= 3 )); then
     python3 -IB "$root/tests/pinctrl-zuma.py" "$linux" --self-test
     python3 -IB "$root/tools/shiba-ram-pins.py" >pin-map.inc
     cat "$src/pinctrl.config" >>seed
+    if (( side_keys )); then
+        cat "$src/side-keys.config" >>seed
+    else
+        cat "$src/no-input.config" >>seed
+    fi
 fi
 if (( version >= 4 )); then
     cat "$src/ufs.config" >>seed
@@ -192,7 +202,15 @@ if (( version >= 4 )); then
 else
     cat "$src/no-block.config" >>seed
 fi
-printf 'CONFIG_LOCALVERSION="-shiba-ram-sleep%s"\n' "$version" >>seed
+profile_id=$version
+if (( side_keys )); then
+    profile_id=19
+    if (( power_wake )); then
+        profile_id=20
+        echo CONFIG_SHIBA_RAM_KEY_WAKE=y >>seed
+    fi
+fi
+printf 'CONFIG_LOCALVERSION="-shiba-ram-sleep%s"\n' "$profile_id" >>seed
 export ARCH=arm64 KBUILD_BUILD_USER=nix KBUILD_BUILD_HOST=builder
 export KBUILD_BUILD_VERSION=1 KBUILD_BUILD_TIMESTAMP=1970-01-01 LOCALVERSION=''
 export RUSTC=false

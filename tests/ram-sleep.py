@@ -19,13 +19,13 @@ PING = re.compile(r"SHIBA_WDT_PING_WRITE boottime_ns=(\d+) sequence=(\d+) pid=(\
                   r"reload=65455 timeout=60 max_hw_ms=60000 min_hw_ms=0 active=([01])")
 
 
-def core_sample(events):
+def core_sample(events, minimum=45):
     match = re.fullmatch(r"SHIBA_WDT_SAMPLE boottime_ns=(\d+) pid=1 frequency=24576000 "
                          r"control=0001af39 count=(\d+) timeleft=(\d+) valid=1",
                          next(events, ""))
     require(match, "Missing valid watchdog sample")
     ns, ticks, left = map(int, match.groups())
-    require(0 < ticks <= 65455 and 45 <= left <= 60 and
+    require(0 < ticks <= 65455 and minimum <= left <= 60 and
             ticks * 176 * 128 // 24576000 == left, "Invalid watchdog count")
     return ns, ticks, left
 
@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-8]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|20) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -159,9 +159,148 @@ def boot_window(lines, installed_release):
     return lines[boots[0]:boots[1]], version[1], profile
 
 
+def keys_report(window, *, power=False):
+    """The key profiles share startup and exclude storage and radio activity."""
+    # Stock v4 supplies this switch. These small images ignore external boot configuration.
+    bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
+    require(not any(re.search(r"Kernel panic|Internal error:|WARNING:|Oops:|\bBUG[ :]|"
+                              r"SHIBA_WDT_(?!PING_WRITE|SAMPLE)|shiba-wdt-handoff:|"
+                              r"shiba-ram-ufs:|"
+                              r"shiba-wlan-|gpio-keys .*failed|failed to configure IRQ", line)
+                    for line in window if line != bootconfig), "Unexpected device or power-management event")
+    records = [line.removeprefix(DRIVER) for line in window
+               if line.startswith(("shiba-ram-", "reboot:")) or
+               any(tag in line for tag in ("SHIBA_WDT_", "PM: suspend", "shiba-cl0:",
+                                           "shiba-ram-pins:"))]
+    events = iter(records)
+    pings = 0
+
+    def expect(text):
+        require(next(events, None) == text, "Missing or out-of-order key event")
+
+    def reload(line, active, owner=True):
+        nonlocal pings
+        pings += 1
+        ping = PING.fullmatch(line)
+        require(ping and int(ping[2]) == pings and (not owner or ping[3] == "1")
+                and int(ping[4]) == active, "Invalid key test watchdog reload")
+
+    for event in events:
+        if event == "shiba-ram-init: start":
+            break
+        reload(event, 0, owner=False)
+    else:
+        raise ValueError("Missing key test start")
+    reload(next(events, ""), 0)
+    expect("shiba-ram-init: pins step=0 controllers=13 banks=56")
+    if power:
+        return power_report(events, expect, reload)
+    expect("shiba-ram-init: keys ready")
+    samples = []
+    event = next(events, "")
+    while PING.fullmatch(event):
+        reload(event, 1)
+        samples.append(core_sample(events, minimum=58))
+        event = next(events, "")
+    require(1 <= len(samples) <= 12, "Invalid key wait reload count")
+    for index, sample in enumerate(samples):
+        require(15 * index <= sample[0] / 1e9 < 15 * (index + 1) + 13,
+                "Missing or late wait reload")
+    before = samples[-1]
+    require(event == "shiba-ram-init: key code=115 value=1", "Expected Volume Up")
+    expect("shiba-ram-init: key code=115 value=0")
+    for code in (114, 116):
+        for value in (1, 0):
+            expect(f"shiba-ram-init: key code={code} value={value}")
+    after = core_sample(events, minimum=26)
+    drop = countdown([before, after])
+    expect("shiba-ram-init: pins step=1 controllers=13 banks=56")
+    done = re.fullmatch(r"shiba-ram-init: keys done elapsed_ms=([0-9]{1,5}) wakes=0",
+                        next(events, ""))
+    require(done and 0 < int(done[1]) < 30000 and
+            abs((after[0] - before[0]) / 1_000_000 - int(done[1])) < 100,
+            "Invalid key test duration")
+    expect("shiba-ram-init: result=pass")
+    expect("reboot: Restarting system")
+    require(next(events, None) is None, "Unexpected trailing event")
+    return {"keys": 3, "elapsed_ms": int(done[1]), "wakes": 0, "countdown_ticks": drop}
+
+
+def wait_for_start(events, expect, reload, previous_ns):
+    expect("shiba-ram-init: start ready")
+    for feeds in range(12):
+        line = next(events, "")
+        if not PING.fullmatch(line):
+            elapsed = counters(line, "shiba-ram-init: start released", ("elapsed_ms",))["elapsed_ms"]
+            # A press just before the next feed can take two seconds to release.
+            require(0 < elapsed < 180000 and
+                    feeds * 15000 <= elapsed <= (feeds + 1) * 15000 + 2500,
+                    "Invalid Volume Up wait")
+            return elapsed, feeds
+        reload(line, 1)
+        current_ns = core_sample(events, minimum=58)[0]
+        require(abs((current_ns - previous_ns) / 1_000_000 - 15000) < 500,
+                "Mistimed Volume Up wait reload")
+        previous_ns = current_ns
+    raise ValueError("Too many Volume Up wait reloads")
+
+
+def power_report(events, expect, reload):
+    """Profile 20 proves a timer wake first, then a Power IRQ before fallback."""
+    helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
+    providers = runpy.run_path(str(helper))["providers"]()
+    elapsed, wakes, drops = [], [], []
+    for step in (1, 2):
+        minimum = 45 if step == 1 else 30
+        expect(f"shiba-ram-init: step={step} test=none")
+        reload(next(events, ""), 1)
+        samples = [core_sample(events, minimum=58)]
+        if step == 2:
+            expect("shiba-ram-init: power ready")
+        expect("PM: suspend entry (s2idle)")
+        samples.append(core_sample(events, minimum=55))
+        expect(f"shiba-cl0: suspend left={samples[-1][2]}")
+        check_controllers(events, providers, "suspend")
+        check_controllers(events, providers, "resume")
+        samples.append(core_sample(events, minimum=minimum))
+        expect(f"shiba-cl0: resume left={samples[-1][2]}")
+        if step == 2:
+            irq = counters(next(events, ""), "shiba-ram-sleep: power", ("irq", "wake_irq"),
+                           " idle=1 fallback=0")
+            require(0 < irq["irq"] == irq["wake_irq"] <= 0x7fffffff, "Invalid Power wake IRQ")
+        wake = counters(next(events, ""), f"shiba-ram-sleep: attempt={step} entered=1",
+                        ("elapsed_ms",), f" wakes={step}")["elapsed_ms"]
+        require(1900 <= wake < 2500 if step == 1 else 0 < wake < 22000, "Invalid idle duration")
+        wakes.append(wake)
+        expect("PM: suspend exit")
+        duration = counters(next(events, ""), f"shiba-ram-init: step={step}",
+                            ("elapsed_ms",))["elapsed_ms"]
+        require(wake <= duration <= (8500 if step == 1 else 25000), "Invalid suspend round trip")
+        elapsed.append(duration)
+        samples.append(core_sample(events, minimum=minimum))
+        expect(f"shiba-ram-init: watchdog step={step} before={samples[0][2]} "
+               f"after={samples[-1][2]}")
+        interval = (samples[-1][0] - samples[0][0]) / 1_000_000
+        require(abs(interval - duration) < 100, "Samples do not bracket suspend")
+        drops.append(countdown(samples))
+        expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
+        if step == 1:
+            wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
+    expect(f"shiba-ram-init: power done irq={irq['irq']} press=1 release=1")
+    expect("shiba-ram-init: result=pass")
+    expect("reboot: Restarting system")
+    require(next(events, None) is None, "Unexpected trailing event")
+    return {"stage_reloads": len(drops), "countdown_ticks": drops, "controllers": len(providers),
+            "banks": sum(map(len, providers.values())), "callback_pairs": 2 * len(providers),
+            "timer_ms": wakes[:1], "power_ms": wakes[1], "power_irq": irq["irq"],
+            "wait_ms": wait_ms, "wait_reloads": feeds, "round_trip_ms": elapsed, "wakes": 2}
+
+
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
+    if profile in (19, 20):
+        return keys_report(window, power=profile == 20)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18

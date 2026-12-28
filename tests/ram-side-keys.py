@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Check the awake-only key profile using pipes and synthetic serial data."""
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+SOURCE = ROOT / "pkgs/kernel-ram-sleep"
+PACKER = runpy.run_path(str(ROOT / "tools/shiba-ram-sleep.py"))
+SERIAL = runpy.run_path(str(HERE / "ram-sleep.py"))
+DRIVER = SERIAL["DRIVER"]
+
+
+def ping(number, active):
+    return (DRIVER + f"SHIBA_WDT_PING_WRITE boottime_ns=2999999000 sequence={number} pid=1 "
+            f"reload=65455 timeout=60 max_hw_ms=60000 min_hw_ms=0 active={active}")
+
+
+def sample(ns, ticks):
+    return (DRIVER + f"SHIBA_WDT_SAMPLE boottime_ns={ns} pid=1 frequency=24576000 "
+            f"control=0001af39 count={ticks} timeleft={ticks * 176 * 128 // 24576000} valid=1")
+
+
+def rejects(function, *args, **flags):
+    try:
+        function(*args, **flags)
+    except ValueError:
+        return
+    raise AssertionError("Unexpected acceptance")
+
+
+def check_trace(elapsed, waits=0):
+    drop = round(elapsed * 24576000 / (176 * 128 * 1000))
+    lines = ["Linux version 7.3.11-shiba-ram-sleep19 test", "shiba-ram-init: start", ping(1, 0),
+             "shiba-ram-init: pins step=0 controllers=13 banks=56", "shiba-ram-init: keys ready"]
+    for i in range(waits + 1):
+        start = (3 + 15 * i) * 1_000_000_000
+        lines += [ping(i + 2, 1), sample(start, 65400)]
+    for key in (115, 114, 116):
+        for value in (1, 0):
+            lines.append(f"shiba-ram-init: key code={key} value={value}")
+    lines += [sample(start + elapsed * 1_000_000, 65400 - drop),
+              "shiba-ram-init: pins step=1 controllers=13 banks=56",
+              f"shiba-ram-init: keys done elapsed_ms={elapsed} wakes=0",
+              "shiba-ram-init: result=pass", "reboot: Restarting system",
+              "Linux version 7.3.11-shiba-mobile-root1 test"]
+
+    def parse(records):
+        return SERIAL["report"]("\n".join(records).encode(), "7.3.11")
+
+    assert parse(lines) == dict(keys=3, elapsed_ms=elapsed, wakes=0, countdown_ticks=drop)
+    switch = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
+    assert parse(lines[:1] + [switch] + lines[1:]) == parse(lines)
+    rejects(parse, lines[:1] + [switch + " extra"] + lines[1:])
+    for i, line in enumerate(lines):
+        rejects(parse, lines[:i] + lines[i + 1:])
+        rejects(parse, lines[:i] + [line] + lines[i:])
+    for bad in ("PM: suspend entry (s2idle)", "shiba-ram-sleep: attempt=1",
+                "shiba-ram-ufs: read", "BUG: example", "Kernel panic", "WARNING: CPU: 0",
+                "gpio-keys gpio_keys: failed to shutdown", "shiba-cl0: suspend left=59"):
+        rejects(parse, lines[:9] + [bad] + lines[9:])
+    for old, new in (("wakes=0", "wakes=1"), ("value=1", "value=0"), ("code=115", "code=116"),
+                     ("active=1", "active=0"), ("sequence=2", "sequence=4"), ("valid=1", "valid=0"),
+                     ("banks=56", "banks=55"), ("result=pass", "result=fail"),
+                     (f"elapsed_ms={elapsed}", "elapsed_ms=30000"), ("sleep19", "sleep18")):
+        rejects(parse, [line.replace(old, new) for line in lines])
+
+
+def check_packer(work):
+    image = work / "arch/arm64/boot/Image"
+    image.parent.mkdir(parents=True)
+    image.touch()
+    config = work / ".config"
+    config.write_text("")
+    verify = PACKER["verify"]
+    rejects(verify, work, work / "init", side_keys=True)
+    prefix = ("INHERITED_CLOCKS", "RAM_S2IDLE_TEST", "RAM_S2IDLE_SUPPORTED",
+              "WDT_CORE_HANDOFF", "WDT_DIAGNOSTICS", "RAM_SIDE_KEYS")
+    settings = "".join(f"CONFIG_SHIBA_{name}=y\n" for name in prefix)
+    config.write_text(settings)
+    rejects(verify, work, work / "init")
+    for flag in ("ufs", "wlan_stop", "device_sleep", "radio", "wlan_attach", "interleave"):
+        rejects(verify, work, work / "init", side_keys=True, **{flag: True})
+    for bad in ("SHIBA_USB_HANDOFF", "BLOCK", "REGULATOR", "PCI", "NET", "GPIO_CDEV",
+                "GPIO_SYSFS", "USB_SUPPORT"):
+        config.write_text(settings + f"CONFIG_{bad}=y\n")
+        rejects(verify, work, work / "init", side_keys=True)
+    base = (True, True, False, False, False, False, False)
+    assert PACKER["profile_version"](*base) == 3
+    assert PACKER["profile_version"](*base, side_keys=True) == 19
+    assert PACKER["profile_version"](*base, power_wake=True) == 20
+    rejects(PACKER["profile_version"], *base, side_keys=True, radio=True)
+    rejects(PACKER["profile_version"], *base, power_wake=True, radio=True)
+    config.write_text(settings)
+    rejects(verify, work, work / "init", power_wake=True)
+    config.write_text(settings + "CONFIG_SHIBA_RAM_KEY_WAKE=y\n")
+    rejects(verify, work, work / "init", side_keys=True)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    pins = ROOT / "tools/shiba-ram-pins.py"
+    (work / "pin-map.inc").write_bytes(subprocess.check_output([sys.executable, "-IB", pins]))
+    flags = ["cc", "-Os", "-Wall", "-Wextra", "-Werror", "-I", SOURCE, "-I", work]
+    subprocess.run(flags + ["-fsanitize=undefined", "-fno-sanitize-recover=all",
+                            HERE / "ram-side-keys.c", "-o", work / "check"], check=True)
+    subprocess.run([work / "check", work / "wakeup"], stdout=subprocess.DEVNULL, check=True, timeout=5)
+    subprocess.run(flags + ["-DSHIBA_RAM_KEY_WAKE", "-fsanitize=undefined",
+                            "-fno-sanitize-recover=all", HERE / "ram-side-keys.c",
+                            "-o", work / "power"], check=True)
+    subprocess.run([work / "power"], check=True, timeout=5)
+    for keys in (True, False):
+        profile = ["-DSHIBA_CORE_WATCHDOG", "-DSHIBA_PINCTRL"]
+        if keys:
+            profile.append("-DSHIBA_RAM_SIDE_KEYS")
+        subprocess.run(flags + profile + [SOURCE / "init.c", "-o", work / "init"], check=True)
+        data = (work / "init").read_bytes()
+        assert (b"shiba-ram-init: keys ready" in data) == keys
+        assert (b"/sys/power/state\0" in data) != keys
+        assert (b"/sys/power/pm_async\0" in data) != keys
+    check_packer(work)
+
+for duration in (5000, 29999):
+    check_trace(duration)
+    check_trace(duration, 11)
+print("Passed key transitions, wake policy, profile isolation, and serial rejection checks.")

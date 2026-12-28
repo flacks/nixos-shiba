@@ -28,6 +28,10 @@ The [seventeenth profile](#measuring-station-departures) records how
 the driver completes each disconnect on that same schedule.
 The [eighteenth profile](#waiting-for-join-completion) requires a
 successful firmware join notification before requesting disconnect.
+The [awake side key profile](#awake-side-keys) isolates button input
+from storage, Wi-Fi and system suspend.
+The [Power wake profile](#power-wake-from-suspend-to-idle) woke on the
+physical Power interrupt after a successful timer control.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -43,6 +47,7 @@ excludes USB, CPUIdle and modules. The first nine profiles also
 The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
+Both side button profiles inherit those three exclusions from profile 3.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
@@ -57,8 +62,8 @@ device suspend for this boot. Profiles 1–13 write `freeze` to
 The platform control reaches the late and noirq device callbacks
 and returns before the idle loop.
 
-With `pm_test` set to `none`, the kernel arms one timer on the first
-idle-loop check. It keeps the original deadline across spurious
+For the three timed wakes with `pm_test` set to `none`, the kernel
+arms one timer on the first idle-loop check. It keeps the original deadline across spurious
 wakeups. The callback records whether the kernel is in
 `S2IDLE_STATE_ENTER` and calls `pm_system_wakeup()`. The end callback
 drains the timer. The read-only `/sys/kernel/shiba_ram_wakes` count
@@ -77,7 +82,7 @@ platform devices appear. PID 1 mounts devtmpfs, checks the identity,
 until restart. It reloads the counter once before each stage and reads
 the remaining time on both sides of the state write.
 
-The Zuma callbacks require the synchronous RAM suspend owner, active
+For the timer tests the Zuma callbacks require the synchronous RAM suspend owner, active
 hardware and 45 to 60 seconds remaining. They leave control and reset
 routing alone. The freezer control skips device callbacks. For the
 other five stages, serial must record both callbacks, including a
@@ -118,6 +123,111 @@ temporary model. Run `python3 -IB tests/pinctrl-ranges.py "$linux"`
 to test failed-probe cleanup in the Samsung driver. A partial probe
 can leave banks without ranges. The driver now removes only the
 ranges it added.
+
+## Awake side keys
+
+Profile 19 qualifies GPIO input before testing Power as a wake source.
+It uses profile 3's watchdog and pin controllers. Linux rejects suspend
+in this profile. It has no block devices, PCI, network, USB gadget or
+fixed regulators. The display can keep showing an old image throughout
+the test. Use a private serial capture to follow it.
+
+This profile requires Linux 7.3.11 with `SHIBA_RAM_SIDE_KEYS`. The kernel
+permits the ALIVE inputs for Volume Up, Volume Down and Power and their
+three individual interrupt routes. It preserves the inherited pad bias
+and interrupt filters. PID 1 disables the gpio-keys wake attribute when
+enabled because the driver's shutdown path also calls its suspend
+callback. The regular Zuma IRQ chip has no hardware wake callback.
+
+Run the host controls against the matching source. Prepare the cross
+compiler, audit and private working directory as described in
+[Reproduce the build](#reproduce-the-build).
+
+```sh
+python3 -IB tests/ram-side-key-pins.py "$linux"
+python3 -IB tests/ram-side-keys.py
+python3 -IB tests/ram-boot-releases.py
+bash tools/shiba-ram-sleep-build.sh --side-keys "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Use a temporary boot with a verified installed return image. Leave
+USB-Cereal attached. Release all buttons before booting. PID 1 expects
+gpio-keys to own the only input device, `input0/event0`, and verifies
+that all three keys start released. At `shiba-ram-init: keys ready`,
+briefly press and release Volume Up, Volume Down and Power in that order.
+PID 1 waits up to three minutes for the first event, refreshing the
+watchdog every 15 seconds. It then allows 30 seconds to finish the sequence.
+Each transition needs a separate input report. Missing, repeated or unexpected keys,
+dropped reports and timeouts fail the trial. PID 1 requests a reboot
+after either result.
+
+Record through the installed kernel's banner. Check that both pin
+inventories passed, all six key events arrived, the watchdog counted
+down and no PM entry or wake occurred.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11
+```
+
+The first 30-second trial timed out before a press. With the longer
+wait, the first press arrived about 37 seconds after startup. Linux
+received all six transitions in 4.528 seconds. Both pin inventories
+matched and the wake count stayed zero.
+
+## Power wake from suspend-to-idle
+
+Profile 20 adds only `CONFIG_SHIBA_RAM_KEY_WAKE` and a different
+release suffix to the profile 19 kernel configuration. The RAM init
+keeps one input descriptor open. It checks a two-second timer wake
+with button wake disabled, then waits for a Volume Up press and release.
+Only Power is armed as a button wake source for the second sleep.
+The interrupt controller keeps its inherited ALIVE route. The
+experiment leaves the PMU masks alone.
+
+```sh
+python3 -IB tests/ram-power-irq.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --power-wake "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Boot the temporary image over USB with serial recording. At
+`shiba-ram-init: start ready`, press and release Volume Up. Count
+five seconds from release, briefly press Power and release it.
+Leave the leads connected for the normal reboot. Check the serial
+capture with the same command as for the awake test.
+
+The first freeze must start within 12 seconds of boot. PID 1 allows
+up to three minutes for Volume Up and refreshes the watchdog every
+15 seconds during the wait. The second freeze must start before
+200 seconds of uptime. Both require at least 55 seconds on the
+watchdog at device suspend. Only the second resume allows as little
+as 30 seconds remaining. The wake counter is readable for 230 seconds.
+
+The second attempt has a 22-second fallback. A passing trace needs a
+Power edge on the armed `gpa4-0` child while Linux reports
+`S2IDLE_STATE_ENTER`, the same positive IRQ from the PM core and
+no fallback firing. PID 1 checks the press and release after resume,
+including the case where a short press arrives in one input report.
+The trial excludes block devices, USB gadget, display and networking.
+
+The first run completed the timer control and timed out waiting for
+Volume Up. It never entered the second sleep. The same image passed
+both stages on the next boot.
+
+| Wake source | First idle check to wake event | Entire freeze request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| Timer | 2019 ms | 2244 ms | 59 s → 57 s |
+| Power | 7494 ms | 7725 ms | 59 s → 52 s |
+
+The Power interrupt and `pm_wakeup_irq` both reported IRQ 19 on this
+boot. The fallback timer never fired. The input device delivered one
+press and one release. All 13 pin controllers suspended and resumed
+in each stage, and all 56 banks passed the inventory checks. The
+idle interval includes the wait for the person pressing Power.
+
+The normal restart returned to confirmed B with automatic disk unlock,
+Phosh, USB and Wi-Fi. All 36 boot ranges matched. This proves a physical
+wake in the isolated kernel. The installed kernel still disables suspend.
 
 ## Read-only UFS setup
 
@@ -587,10 +697,15 @@ Use the kernel revision and builder option for the desired test.
 | Wi-Fi between timed wakes, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-interleave-us "$private/firmware" "$work/session"` |
 | Station departures, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-depart-us "$private/firmware" "$work/session"` |
 | Join completion, 7.3.11 | `4414b736dc7cb6574cfeeb6e39b5fae7b9bd4f1f` | `--wlan-joined-us "$private/firmware" "$work/session"` |
+| Awake side keys, 7.3.11 | `990a79534e3104940b8c3abb8d06402037cf3c61` | `--side-keys` |
+| Power wake, 7.3.11 | `990a79534e3104940b8c3abb8d06402037cf3c61` | `--power-wake` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
-The measured cross build used GCC 16.2.0 and binutils 2.46. Use
+The earlier cross builds used GCC 16.2.0 and binutils 2.46. The side
+button builds used Clang and LLD 21.1.8 with `LLVM=1` for the kernel.
+For the static init, a local cross compiler wrapper used the same
+Clang and LLD with ARM64 glibc 2.44 and GCC 16.2.0 runtime objects. Use
 absolute paths or put the tools on PATH. Omit `CROSS_COMPILE` for a
 native ARM64 build and omit `STATIC_LIBDIR` if GCC finds libc.a.
 Set `audit` to the [matching factory audit](stock-boot-audit.md#prepare-a-matching-boot-image)
@@ -692,7 +807,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–18 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–20 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -791,6 +906,8 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
+Clean rebuilds of profiles 19 and 20 from the listed Linux revision
+also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
 | Profile | Bytes | Boot image SHA-256 |
@@ -805,6 +922,8 @@ The firmware profiles contain private files, so their digests are omitted.
 | PCIe restart | 3,018,752 | `8e5c82a7700fc2ea75414e7c6e1ac7e9b103d6951d0e76ebe95d29c820606953` |
 | PCIe resources | 3,022,848 | `bc19bd78338ab70bb247949d2f2e3aae7ddd9209067c1ec497fc0d8225678edd` |
 | DHD attachment | 4,415,488 | `a619792df2dd30f208439f983c900432fcac19de43d65df8fd1ac13dde343055` |
+| Awake side keys | 2,433,024 | `3408ba373f6ec4de1a8577f8b8218bdcd1518f252ca831970e86c3a49629bec9` |
+| Power wake | 2,433,024 | `a33eee8235818bc47d09d9f90716c47f189912e9f48a962ce4a2a2419c6574f2` |
 
 ## Handset results
 
@@ -823,7 +942,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–18 it also checks the duration
+restart. For profiles 2–13 and 16–20 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

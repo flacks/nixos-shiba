@@ -92,6 +92,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   off during sleep. The AP sometimes kept the station listed after
   local shutdown. [Waiting for the firmware to confirm the join](docs/ram-sleep.md#station-departure-results)
   before disconnecting gave 16 prompt departures in two more RAM boots.
+  In a [separate RAM test](docs/ram-sleep.md#power-wake-from-suspend-to-idle)
+  the physical Power button woke Linux from suspend-to-idle before
+  the fallback timer. That test excluded storage, display, Wi-Fi and USB data.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

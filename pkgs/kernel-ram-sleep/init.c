@@ -153,12 +153,16 @@ static bool guarded_wlan(int watchdog, unsigned int cycle)
 }
 #endif
 
+#ifdef SHIBA_RAM_SIDE_KEYS
+#include "side-keys.h"
+#endif
+
 static bool run(void)
 {
 #ifdef SHIBA_WLAN_REPEAT
 	unsigned int next_cycle = 2;
 #endif
-#ifndef SHIBA_WLAN_COMPARE
+#if !defined(SHIBA_WLAN_COMPARE) && !defined(SHIBA_RAM_SIDE_KEYS)
 	static const struct {
 		const char *mode;
 		const char *selected;
@@ -178,13 +182,15 @@ static bool run(void)
 	for (int i = 0; i < 5 && !read_attr(WAKES, "0\n"); i++)
 		sleep(1);
 	if (!read_attr(WAKES, "0\n") ||
-#ifndef SHIBA_WLAN_COMPARE
+#if !defined(SHIBA_WLAN_COMPARE) && (!defined(SHIBA_RAM_SIDE_KEYS) || defined(SHIBA_RAM_KEY_WAKE))
 	    !read_attr("/sys/power/state", "freeze mem\n") ||
 #endif
-	    !read_attr("/sys/devices/system/cpu/online", "0-8\n") ||
-	    !write_attr("/sys/power/pm_async", "0") ||
-	    !read_attr("/sys/power/pm_async", "0\n"))
+	    !read_attr("/sys/devices/system/cpu/online", "0-8\n"))
 		return false;
+#if !defined(SHIBA_RAM_SIDE_KEYS) || defined(SHIBA_RAM_KEY_WAKE)
+	if (!write_attr("/sys/power/pm_async", "0") || !read_attr("/sys/power/pm_async", "0\n"))
+		return false;
+#endif
 
 #ifdef SHIBA_CORE_WATCHDOG
 	int watchdog = acquire_watchdog();
@@ -195,6 +201,9 @@ static bool run(void)
 #ifdef SHIBA_PINCTRL
 	if (!check_pins(PIN_DRIVER, 0))
 		return false;
+#endif
+#ifdef SHIBA_RAM_SIDE_KEYS
+	return check_side_keys(watchdog);
 #endif
 #ifdef SHIBA_UFS
 	if (!check_ufs(0))
@@ -216,7 +225,7 @@ static bool run(void)
 	if (!check_wlan(1))
 		return false;
 #endif
-#ifndef SHIBA_WLAN_COMPARE
+#if !defined(SHIBA_WLAN_COMPARE) && !defined(SHIBA_RAM_SIDE_KEYS)
 	for (unsigned int i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
 		long start, elapsed;
 		bool idle = !strcmp(stages[i].mode, "none");
