@@ -2,16 +2,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Compile the driver recorder and exercise the reconnect trace checks."""
 
+import json
 import os
 from pathlib import Path
 import runpy
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-report = runpy.run_path(str(ROOT / "tools/shiba-wlan-rejoin-report.py"))["report"]
+READER = ROOT / "tools/shiba-wlan-rejoin-report.py"
+report = runpy.run_path(str(READER))["report"]
 PATCH = ROOT / "pkgs/bcm4398/shiba-rejoin.patch"
 STUB = r"""
 #include <assert.h>
@@ -74,6 +77,48 @@ def trace(steps):
 
 
 class TestRejoin(unittest.TestCase):
+    def test_driver_call_fields(self):
+        # Exercise the expressions the driver compiles, including the default
+        # source. The profile flag must be sampled before DHD sets act=true.
+        patch = PATCH.read_text()
+        added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
+        state = added[added.index("rejoin_state = "):].split(";", 1)[0] + ";"
+        call = added[added.index("shiba_note(REJOIN_CALL"):].split(";", 1)[0] + ";"
+        code = r"""
+#include <assert.h>
+#define BIT(n) (1U << (n))
+#define WDEV_SSID_LEN(w) ((w)->len)
+struct wireless_dev { int connected, len, shiba_disconnect_source; };
+enum { REJOIN_CALL = 3 };
+static int mask, origin;
+static void shiba_note(int step, int device, int source, int flags, int reason, int rc)
+{
+    assert(step == REJOIN_CALL && device == 7 && rc == 0 && reason == 3);
+    assert(source == (origin ? origin : 4) && flags == mask);
+}
+int main(void)
+{
+    for (origin = 0; origin < 4; origin++) {
+        for (mask = 0; mask < 32; mask++) {
+            int connected = mask & 1, conn_in_progress = mask & 2, act = mask & 4;
+            struct wireless_dev w = { mask & 8, mask & 16, origin }, *wdev = &w;
+            int dev = 7, reason_code = 3, rejoin_state;
+            STATE_EXPR
+            act = 1;
+            CALL_EXPR
+        }
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "call"
+            subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
+                           ["-std=gnu11", "-Wall", "-Werror", "-x", "c", "-o", exe, "-"],
+                           input=code.replace("STATE_EXPR", state).replace("CALL_EXPR", call),
+                           check=True, text=True)
+            subprocess.run([exe], check=True)
+
     def test_stop_window_only_on_last_completed_connection(self):
         raw = trace([1, 2, 3, 4, 5, 7] * 2)
         for span in ((1, 6), (8, 11), (10, 12), (8, 7)):
@@ -155,6 +200,54 @@ class TestRejoin(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Inconsistent"):
             report(trace([3, 4, 6, 7]), 1)
         self.assertEqual(report(trace(steps * 2), 2)["timeouts"], 0)
+
+    def test_disconnect_source_and_state(self):
+        rows = trace([1, 2, 3, 4, 5, 7] * 4)
+        old = report(rows, 4)
+        names = ["nl80211", "netdev-down", "owner-work", "other"]
+        bits = ["dhd_connected", "dhd_connecting", "profile_active", "cfg_connected", "ssid_present"]
+        for mask in range(32):
+            tagged = rows
+            for source in range(1, 5):
+                tagged = tagged.replace(b" 3 3 0 0 0 0\n",
+                                        f" 3 3 {source} {mask} 65535 0\n".encode(), 1)
+            result = report(tagged, 4)
+            for attempt, name in zip(result["attempts"], names):
+                call = attempt.pop("call")
+                self.assertEqual(call, dict(source=name, reason=65535,
+                                            **{key: bool(mask & (1 << i)) for i, key in enumerate(bits)}))
+                self.assertTrue(all(type(call[key]) is bool for key in bits))
+            self.assertEqual(result, old)
+
+    def test_mixed_or_invalid_disconnect_tags(self):
+        rows = trace([1, 2, 3, 4, 5, 7] * 2)
+        first, second = b"3 3 3 0 0 0 0\n", b"9 3 3 0 0 0 0\n"
+        for row in (first, second):
+            with self.assertRaises(ValueError):
+                report(rows.replace(row, row.replace(b"0 0 0 0", b"1 0 0 0")), 2)
+        for triple in (b"0 0 1", b"0 1 0", b"1 32 3", b"5 0 0", b"1 1 65536"):
+            with self.assertRaisesRegex(ValueError, "Inconsistent"):
+                report(rows.replace(b" 3 3 0 0 0 0\n", b" 3 3 " + triple + b" 0\n"), 2)
+
+    def test_repeated_disconnect_diagnostic(self):
+        raw = trace([1, 2, 3, 4, 5, 7]).replace(b"3 3 3 0 0 0 0\n", b"3 3 3 1 29 3 0\n")
+        repeat = b"42 3 3 2 28 0 0\n43 3 4 0 0 0 0\n44 3 6 0 0 0 0\n45 3 7 0 0 0 0\n"
+        result = subprocess.run([sys.executable, "-IB", READER, "1"],
+                                input=raw + repeat, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        prefix = b"Repeated disassociation without an intervening connect request "
+        self.assertTrue(result.stderr.startswith(prefix))
+        with self.assertRaises(ValueError) as legacy:
+            report(trace([1, 2, 3, 4, 5, 7, 3]), 1)
+        self.assertEqual(str(legacy.exception).encode(), prefix.rstrip())
+        first = dict(source="nl80211", dhd_connected=True, dhd_connecting=False,
+                     profile_active=True, cfg_connected=True, ssid_present=True, reason=3)
+        self.assertEqual(json.loads(result.stderr[len(prefix):]), dict(
+            gap_us=36, first=first, repeat=dict(first, source="netdev-down", dhd_connected=False, reason=0)))
+        for invalid in (b"0 0 0", b"5 28 0", b"2 32 0", b"2 28 65536"):
+            with self.assertRaisesRegex(ValueError, "Inconsistent"):
+                report(raw + repeat.replace(b"2 28 0", invalid), 1)
 
     def test_late_join_timeout(self):
         raw = trace([1, 3, 2, 4, 6, 7])

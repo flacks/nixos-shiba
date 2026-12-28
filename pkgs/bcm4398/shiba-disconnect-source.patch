@@ -1,0 +1,96 @@
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -7276,6 +7276,8 @@
+
+ 	struct wiphy_work disconnect_wk;
+ 	u8 disconnect_bssid[ETH_ALEN];
++	/* Shiba USB observer only. Scoped to the caller holding the wiphy lock. */
++	u8 shiba_disconnect_source;
+
+ 	struct list_head event_list;
+ 	spinlock_t event_lock;
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -1627,17 +1627,25 @@
+ 	}
+ }
+
++static void shiba_leave(struct cfg80211_registered_device *rdev,
++			struct wireless_dev *wdev, int link_id, u8 source)
++{
++	ASSERT_RTNL();
++
++	/* NAN_DATA interfaces must be closed before stopping NAN */
++	cfg80211_close_dependents(rdev, wdev);
++
++	guard(wiphy)(&rdev->wiphy);
++
++	wdev->shiba_disconnect_source = source;
++	cfg80211_leave_locked(rdev, wdev, link_id);
++	wdev->shiba_disconnect_source = 0;
++}
++
+ void cfg80211_leave(struct cfg80211_registered_device *rdev,
+ 		    struct wireless_dev *wdev, int link_id)
+ {
+-	ASSERT_RTNL();
+-
+-	/* NAN_DATA interfaces must be closed before stopping NAN */
+-	cfg80211_close_dependents(rdev, wdev);
+-
+-	guard(wiphy)(&rdev->wiphy);
+-
+-	cfg80211_leave_locked(rdev, wdev, link_id);
++	shiba_leave(rdev, wdev, link_id, 0);
+ }
+
+ void cfg80211_stop_link(struct wiphy *wiphy, struct wireless_dev *wdev,
+@@ -1808,7 +1816,7 @@
+ 		}
+ 		break;
+ 	case NETDEV_GOING_DOWN:
+-		cfg80211_leave(rdev, wdev, -1);
++		shiba_leave(rdev, wdev, -1, 2);
+ 		scoped_guard(wiphy, &rdev->wiphy) {
+ 			cfg80211_remove_links(wdev);
+ 			/* since we just did cfg80211_leave() nothing to do there */
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -14348,6 +14348,7 @@
+ {
+ 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
+ 	struct net_device *dev = info->user_ptr[1];
++	int err;
+ 	u16 reason;
+
+ 	if (dev->ieee80211_ptr->conn_owner_nlportid &&
+@@ -14364,7 +14365,10 @@
+ 	    dev->ieee80211_ptr->iftype != NL80211_IFTYPE_P2P_CLIENT)
+ 		return -EOPNOTSUPP;
+
+-	return cfg80211_disconnect(rdev, dev, reason, true);
++	dev->ieee80211_ptr->shiba_disconnect_source = 1;
++	err = cfg80211_disconnect(rdev, dev, reason, true);
++	dev->ieee80211_ptr->shiba_disconnect_source = 0;
++	return err;
+ }
+
+ static int nl80211_wiphy_netns(struct sk_buff *skb, struct genl_info *info)
+--- a/net/wireless/sme.c
++++ b/net/wireless/sme.c
+@@ -1603,11 +1603,13 @@
+ 			 * ops->disconnect not implemented.  Otherwise we can
+ 			 * use cfg80211_disconnect.
+ 			 */
+-			if (rdev->ops->disconnect || wdev->connected)
++			if (rdev->ops->disconnect || wdev->connected) {
++				wdev->shiba_disconnect_source = 3;
+ 				cfg80211_disconnect(rdev, wdev->netdev,
+ 						    WLAN_REASON_DEAUTH_LEAVING,
+ 						    true);
+-			else
++				wdev->shiba_disconnect_source = 0;
++			} else
+ 				cfg80211_mlme_deauth(rdev, wdev->netdev,
+ 						     wdev->disconnect_bssid,
+ 						     NULL, 0,

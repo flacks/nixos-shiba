@@ -221,6 +221,32 @@ the temporary build. It records the interface index, boot times in
 microseconds and numeric event and return codes. It does no I/O in
 the firmware callback.
 
+The USB build also [tags cfg80211 disconnects](../pkgs/bcm4398/shiba-disconnect-source.patch).
+Each tag is scoped to one interface while its wiphy lock is held.
+The three middle fields on a disassociation request (step 3) contain
+the source, a state mask and the original disconnect reason. The
+source identifies the kernel path, without identifying a process.
+
+| Source | Path |
+| ---: | --- |
+| 1 | Explicit nl80211 disconnect |
+| 2 | Interface shutdown through NETDEV_GOING_DOWN |
+| 3 | Connection owner cleanup work |
+| 4 | Other caller |
+
+Bits 0–2 capture DHD's connected, connecting and active profile flags.
+Bits 3–4 capture cfg80211's connected flag and whether an SSID is set.
+DHD samples these flags before overriding its local profile state.
+The observer never copies the SSID or the peer address. The reader
+accepts all-zero request fields from older builds and rejects a mix
+of tagged and legacy calls on a single boot.
+
+If a second disassociation follows a completed one without another
+connect, the reader fails. On a tagged trace the error includes both
+calls and the gap from the first completion to the second request.
+The error stops at the repeated request. Check the remaining records
+and the AP station table separately to establish the outcome.
+
 Verify the temporary kernel and the masked startup unit. Use the
 [station helper](wlan-profile.md#station-on-a-temporary-usb-boot)
 with explicit paths, `station activate` and `station online`. Keep
@@ -462,13 +488,78 @@ was empty and systemd reported a successful stop. The reader rejects
 the full trace even when the OS reports success.
 
 On boot 2 the final stop produced one disassociation and no timeout.
-The trace records the outer ioctl and a local wait for the disconnect
-event. It cannot identify which caller requested the second disconnect
-on boot 1. A follow-up observer should record the reason code and
-compare DHD's connected, connecting and active profile flags with
-cfg80211's connected and nonempty SSID flags at both calls. Record
-only flags and numeric identifiers. Leave network names and addresses
-out of the trace.
+The old trace could not identify the second caller on boot 1.
+
+#### Disconnect caller results
+
+We repeated ordinary service stops after traffic on the isolated AP.
+The temporary `stableWlanRejoinKernel` labeled every first request as
+connection owner cleanup (source 3). DHD reported connected with an
+active profile. cfg80211 reported connected with an SSID set. Three
+stops produced a second request from `NETDEV_GOING_DOWN` (source 2).
+DHD had cleared its connected flag. The profile and both cfg80211
+flags were still set. DHD was never connecting at either request.
+Both paths used reason 3.
+
+| Stop | State masks | Gap after first return, µs | Second request to timeout, ms | First request to final return, ms |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | 29 → 28 | 33 | 1139.910 | 1213.735 |
+| 2 | 29 → 28 | 65 | 1123.908 | 1197.525 |
+| 3 | 29 | — | — | 72.834 |
+| 4 | 29 | — | — | 71.496 |
+| 5 | 29 → 28 | 71 | 1119.903 | 1193.656 |
+
+Every first request received link-down. Each duplicate returned success
+from the ioctl but timed out waiting for a second event. The AP recorded
+one departure per stop within 15 ms of the first request. All five
+connections passed bidirectional TCP. The run stopped with 42 of 48
+rows used because a duplicate can take ten rows per connection.
+
+#### Queued local disconnect test
+
+Build `$profile.stableWlanLeaveKernel` with the same temporary USB
+procedure. This adds one [cfg80211 change](../pkgs/bcm4398/shiba-disconnect-complete.patch)
+to the caller observer. Both the event worker and interface shutdown
+take the wiphy lock. The driver can finish disconnecting while its
+notification is waiting for that lock. Before leaving a connected
+station on interface shutdown, check the head of its event queue.
+If it is a locally generated disconnect, unlink only that event under
+the event lock. Release the event lock and deliver the notification
+through `__cfg80211_disconnected()` before calling the normal leave
+routine. A different event at the head keeps its place. No timer or
+extra firmware command is involved. This check covers eligible
+stations on the test kernel regardless of driver. A notification that
+arrives after the check can still miss it.
+
+On each boot activate once. Repeat `station online`, bidirectional
+traffic and `station stop` with an isolated peer. Save the trace
+before and after every stop. Check that the previous trace is an
+unchanged prefix before decoding the new connection separately. Keep
+all rejected traces. Reserve ten rows before starting another round.
+Check the AP station table, the unit result and the driver trace
+independently. A `shiba-wlan-leave: local disconnect processed` log
+line marks a consumed notification. Both flags should read zero.
+Without this marker, a clean stop alone cannot verify the change.
+Run `python3 -IB tests/wlan-disconnect.py` to check queue handling
+on the host.
+
+The comparison boot completed seven associations and seven service
+stops with one radio activation. Each connection passed bidirectional
+TCP with zero interface errors or drops. The AP recorded one departure
+per stop within 19 ms of the driver's first request. Each stop left the
+AP station table empty. All seven traces showed one owner cleanup call
+with mask 29 and reason 3, one link-down indication and no timeout.
+The driver took 67.602–76.606 ms from the first request to final return.
+
+The kernel confirmed that it processed a queued local disconnect on
+stops 3 and 6. Both the connected flag and SSID length were zero after
+leave. The driver took 73.333 and 69.343 ms respectively. The other
+five stops did not exercise the new path. On both logged stops,
+interface shutdown processed the pending notification without sending
+a second request. The comparison used one boot per variant and extra log
+queries around each stop on the second boot. The counts cannot
+establish how often the race occurs or rule out later notifications.
+Both changes remain confined to temporary USB kernels.
 
 #### Shutdown timing on 7.3.11
 

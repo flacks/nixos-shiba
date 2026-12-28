@@ -97,27 +97,42 @@
  		/* No response from firmware. Indicate connect result
  		 * to clear cfg80211 state machine
  		 */
-@@ -8149,6 +8218,7 @@
+@@ -8149,6 +8218,8 @@
  wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev,
  	u16 reason_code)
  {
 +	bool rejoin_called = false;
++	u32 rejoin_state;
  	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
  	scb_val_t scbval;
  	bool act = false;
-@@ -8232,8 +8302,11 @@
+@@ -8180,6 +8251,10 @@
+ 	conn_in_progress = wl_get_drv_status(cfg, CONNECTING, dev);
+ 	curbssid = wl_read_prof(cfg, dev, WL_PROF_BSSID);
+ 	act = *(bool *) wl_read_prof(cfg, dev, WL_PROF_ACT);
++	/* Record profile activity before the driver's local override. */
++	rejoin_state = (connected ? BIT(0) : 0) |
++		(conn_in_progress ? BIT(1) : 0) | (act ? BIT(2) : 0) |
++		(wdev->connected ? BIT(3) : 0) | (WDEV_SSID_LEN(wdev) ? BIT(4) : 0);
+ 	WL_INFORM_MEM(("disconnect in connect state [%d:%d:%d]. reason:%d\n",
+ 		connected, conn_in_progress, act, reason_code));
+ 	if (connected || conn_in_progress) {
+@@ -8232,8 +8307,14 @@
  					scb_rssi.val = WLC_RSSI_INVALID;
  				}
  #endif /* WL_CFGVENDOR_CUST_ADVLOG */
 +				rejoin_called = true;
-+				shiba_note(REJOIN_CALL, dev, 0, 0, 0, 0);
++				/* Sources: nl80211, netdev down, owner work, other. */
++				shiba_note(REJOIN_CALL, dev,
++					  wdev->shiba_disconnect_source ?: 4,
++					  rejoin_state, reason_code, 0);
  				err = wldev_ioctl_set(dev, WLC_DISASSOC, &scbval,
  						sizeof(scb_val_t));
 +				shiba_note(REJOIN_RET, dev, 0, 0, 0, err);
  				if (unlikely(err)) {
  					wl_clr_drv_status(cfg, DISCONNECTING, dev);
  					WL_ERR(("error (%d)\n", err));
-@@ -8310,6 +8383,8 @@
+@@ -8310,6 +8391,8 @@
  		err = -EINVAL;
  	}
 
@@ -126,7 +141,7 @@
  	return err;
  }
 
-@@ -14904,6 +14979,8 @@
+@@ -14904,6 +14987,8 @@
  		complete(&cfg->iface_disable);
  	}
 
@@ -135,7 +150,7 @@
  	/* Report connect result to upper layer */
  	ret = wl_bss_connect_done(cfg, ndev, as->event_msg, as->data, false);
  	if (unlikely(ret)) {
-@@ -15006,6 +15083,8 @@
+@@ -15006,6 +15091,8 @@
  	}
  #endif /* WL_WPS_SYNC */
 
@@ -144,7 +159,7 @@
  	if (!wl_get_drv_status(cfg, DISCONNECTING, ndev)) {
  #ifdef BCMDONGLEHOST
  		DHD_STATLOG_CTRL(dhdp, ST(DISASSOC_INT_START),
-@@ -27209,6 +27288,8 @@
+@@ -27209,6 +27296,8 @@
 
  		/* Report connect failure */
  		as->link_action = wl_set_link_action(assoc_state, false);

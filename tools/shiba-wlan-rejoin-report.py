@@ -10,11 +10,23 @@ import sys
 
 CONNECT, JOIN, CALL, RETURN, EVENT, TIMEOUT, DONE, ASSOC_FAIL = range(1, 9)
 HANDLERS = {EVENT: "link-down", ASSOC_FAIL: "association-failure"}
+SOURCES = {1: "nl80211", 2: "netdev-down", 3: "owner-work", 4: "other"}
+FLAGS = ("dhd_connected", "dhd_connecting", "profile_active", "cfg_connected", "ssid_present")
 
 
 def require(ok):
     if not ok:
         raise ValueError("Inconsistent Wi-Fi reconnect trace")
+
+
+def decode_call(source, state, reason):
+    # Older observers left the three CALL fields empty. On a tagged
+    # build the source is nonzero even if all flags and the reason are zero.
+    if not (source or state or reason):
+        return None
+    require(source in SOURCES and 0 <= state < 1 << len(FLAGS) and 0 <= reason < 1 << 16)
+    flags = {key: bool(state & (1 << bit)) for bit, key in enumerate(FLAGS)}
+    return dict(source=SOURCES[source], reason=reason, **flags)
 
 
 def report(raw, count, online=False, *, stop=None):
@@ -34,15 +46,24 @@ def report(raw, count, online=False, *, stop=None):
         require(0 < index < 2**31 and interface in (None, index))
         require(CONNECT <= step <= ASSOC_FAIL and step not in times)
         require(max(event, status, reason) < 2**32)
-        require(step in HANDLERS or not (event or status or reason))
-        previous, interface = stamp, index
+        if step == CALL:
+            call = decode_call(event, status, reason)
+            require(not attempts or ("call" in attempts[-1]) == (call is not None))
+        else:
+            require(step in HANDLERS or not (event or status or reason))
         if step == CONNECT:
             require(not times)
             indication = handler = None
         elif step == CALL and not times and attempts:
-            raise ValueError("Repeated disassociation without an intervening connect request")
+            error = "Repeated disassociation without an intervening connect request"
+            if call is not None:
+                # Only emit decoded fields and the elapsed time since DONE.
+                error += " " + json.dumps(dict(gap_us=stamp - previous,
+                                              first=attempts[-1]["call"], repeat=call))
+            raise ValueError(error)
         else:
             require(CONNECT in times)
+        previous, interface = stamp, index
         if step in HANDLERS or step in (RETURN, TIMEOUT, DONE):
             require(CALL in times)
         if step in (TIMEOUT, DONE):
@@ -70,6 +91,8 @@ def report(raw, count, online=False, *, stop=None):
                 event_us=times[handler] - times[CALL] if handler is not None else None,
                 handler=HANDLERS.get(handler), indication=indication, timeout=TIMEOUT in times,
                 disconnect_us=stamp - times[CALL]))
+            if call is not None:
+                attempts[-1]["call"] = call
             times = {}
     require(len(attempts) == count and list(times) == ([CONNECT, JOIN] if online else []))
     return dict(attempts=attempts, online=online, **extra,

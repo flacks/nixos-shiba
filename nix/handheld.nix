@@ -150,9 +150,16 @@ rec {
   stableWlanRejoinKernel = stableWlanClientKernel.overrideAttrs (old: {
     pname = "shiba-wlan-rejoin";
     postPatch = old.postPatch + ''
+      patch -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-disconnect-source.patch}
       patch -d "$target" -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-rejoin.patch}
     '';
     postInstall = (old.postInstall or "") + "\ntest -s $out/Image\n";
+  });
+  # Same USB recorder, with the queued disconnect experiment enabled.
+  stableWlanLeaveKernel = stableWlanRejoinKernel.overrideAttrs (old: {
+    postPatch = old.postPatch + ''
+      patch -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-disconnect-complete.patch}
+    '';
   });
   wlanAwakeKernel = import ./handheld-v4.nix {
     inherit kernel;

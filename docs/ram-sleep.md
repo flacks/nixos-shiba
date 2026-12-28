@@ -1367,8 +1367,11 @@ reached the driver. Keep the ordinary stop path unchanged.
 
 One separate final stop showed a second disassociation request 36 µs
 after the first completed. The second request timed out waiting for
-a firmware event. Identify its caller and compare the driver's and
-cfg80211's connection state before attempting to suppress duplicates.
+a firmware event. The [caller trace](wlan-driver.md#disconnect-caller-results)
+reproduced that sequence during interface shutdown after connection
+owner cleanup. The [queued local disconnect test](wlan-driver.md#queued-local-disconnect-test)
+checks whether cfg80211 can finish the first notification before
+requesting another disconnect.
 
 The [queue drain](wlan-driver.md#queue-drain-results),
 [SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and
