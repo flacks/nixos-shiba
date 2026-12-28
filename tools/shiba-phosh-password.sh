@@ -14,14 +14,15 @@ exec ssh -F /dev/null -t -b 172.16.88.1 -i "$HOME/.ssh/id_ed25519" \
   -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$pin" root@172.16.88.2 '
     set -eu
     test -t 0
-    test "$(systemctl show phosh.service -p User --value)" = handset
-    test "$(id -u handset)" -ge 1000
-    if ! LC_ALL=C passwd -S handset | grep -q "^handset L "; then
-      echo "Expected the new, locked handset account." >&2
+    user=$(systemctl show phosh.service -p User --value)
+    case "$user" in ""|-*|*[!a-z0-9_-]*) exit 1 ;; esac
+    test "$(id -u "$user")" -ge 1000
+    if ! LC_ALL=C passwd -S "$user" | grep -q "^$user L "; then
+      echo "Expected the new, locked Phosh account." >&2
       exit 1
     fi
-    echo "Set a new screen password for handset. Do not use the disk passphrase."
-    passwd handset
-    LC_ALL=C passwd -S handset | grep -q "^handset P "
+    echo "Set a new screen password for $user. Do not use the disk passphrase."
+    passwd "$user"
+    LC_ALL=C passwd -S "$user" | grep -q "^$user P "
     echo "Screen password set."
   '

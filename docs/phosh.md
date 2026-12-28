@@ -68,8 +68,26 @@ import it. Start from the running 7.3.11 installed system with a
 working USB connection. With the private inputs and `profile` expression
 from the [handheld build](handheld.md), build the system on the workstation.
 
+Choose the account **before** first activation. The default
+`$profile.stablePhoshSystem` uses an unprivileged account named
+`handset`. For a personal account, keep a small Nix file outside the
+checkout and reuse it on every build. Set `SHIBA_PHOSH` to its absolute
+path. An example for an administrator follows.
+
+```nix
+{ user = "operator"; administrator = true; }
+```
+
+The administrator joins `wheel` and runs `sudo` from Console using the
+screen password. This grants full administrative access. Choose a strong,
+unique password. The option does not add SSH keys or enable password
+authentication over SSH. Both profiles keep the existing USB recovery
+connection. Do not put a password or hash in the Nix file.
+
 ```bash
-system=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshSystem")
+: "${SHIBA_PHOSH:?set the path to the private Phosh settings file}"
+system=$(nix build --impure --no-link --print-out-paths \
+  --expr "$profile.stablePhoshSystemFor (import (builtins.toPath (builtins.getEnv \"SHIBA_PHOSH\")))")
 nix-store --export $(nix-store -qR "$system") |
   "${phone[@]}" 'nix-store --import >/dev/null'
 "${phone[@]}" "$system/bin/switch-to-configuration dry-activate"
@@ -124,27 +142,30 @@ workstation profile. Run `shiba-wifi run online`, then
 `shiba-wifi run status`. This does not change the installed profile.
 Leave the boot helper masked until restart.
 
-The normal user `handset` has no administrative groups. Its password
-starts locked. The Phosh service checks the account before starting
+The account starts locked. Phosh checks for a password before starting
 on tty1, so a blank display is expected on first activation. Verify
-USB SSH again and check that `passwd -S handset` reports `L` and that
-Phosh is inactive. From a workstation terminal run
+USB SSH again. Read the selected account with
+`user=$(systemctl show phosh.service -p User --value)`. Check that
+`passwd -S "$user"` reports `L` and that Phosh is inactive. From a
+workstation terminal run
 [`tools/shiba-phosh-password.sh`](../tools/shiba-phosh-password.sh)
 to set a separate screen password through the pinned connection. This
 runs the Pixel's interactive `passwd`. The password never goes into a
 command argument, Nix option or file in the project. To change it later
-use `passwd handset` as root on the Pixel.
+use `passwd "$user"` as root on the Pixel.
 
 After enrollment, run `systemctl start phosh.service` on the Pixel.
-Check that the first screen is locked. Test unlock, typing, relocking and USB access before
-selecting a new default. Rolling back to an older configuration that
+Check that the first screen is locked. Test unlock, typing, relocking
+and USB access before selecting a new default. Rolling back to an older configuration that
 omits the account can remove its password. Treat the home directory
 as persistent even after such a rollback.
 
-This session uses the normal Phosh startup and PAM configuration.
-It includes Instantnoodle's lock screen focus fix and runs the wvkbd
-adapter under the session's OSK service. The preview starts its own
-adapter directly and skips the initial lock screen.
+Changing the configured name creates a different NixOS user. To keep
+an enrolled account, stop the old session and rename the user and home
+before switching. Verify that the target name and home are unused, no
+processes remain for the old UID, and the new login retains that UID,
+the private home and password status `P`. Do not start a new session
+under the old account during migration.
 
 The installed session keeps networkd, USB SSH and the existing Wi-Fi
 service. Automatic suspend is off. Screen authentication and KeyMint
@@ -154,6 +175,56 @@ booting another image on an unlocked bootloader.
 With `SHIBA_PUBLIC_KEY` set as for the handheld build, run
 `nix eval --impure --file tests/handheld-phosh.nix` from the repository
 root to compare the desktop and console settings without activating them.
+
+## Keyboard access while locked
+
+Phosh hides the application's keyboard when locking. It must still be
+possible to open a new keyboard over the unlock prompt. The installed
+session uses Instantnoodle's wvkbd fork, Phoc's `osk` surface namespace,
+the Wayland input-method monitor and the GTK focus patch. The OSK
+service restarts on exit. The desktop accessibility preference for
+the on-screen keyboard stays enabled even in docked mode.
+
+Run both host checks from the checkout. These use a private compositor
+and empty entries. The first checks rendered keys and D-Bus visibility
+across an app-to-lock transition, dismissal, reopening and rotation.
+The second checks focus while switching entry modes.
+
+```bash
+nix build --no-link .#checks.x86_64-linux.phosh-keyboard-visibility \
+  .#checks.x86_64-linux.phosh-entry-im
+```
+
+Check the physical session separately. Start locked and unlock locally.
+Open Text Editor, type disposable text and leave the keyboard visible.
+Lock the screen. Swipe up and use the keyboard button to open the full
+keyboard. Switch back to the keypad, reopen wvkbd and unlock with it.
+Confirm typing works again in the editor. A D-Bus visibility flag alone
+cannot establish that the keys rendered or that authentication worked.
+
+On a build without a Power input, use the following on the Pixel over
+USB SSH to request the lock and light the screen again. The calls target
+the current Phosh user. `SetActive false` requests display power only.
+Phosh 0.54 reports the lock duration through `GetActiveTime`. After the
+delay it should be positive and the screen should still ask for the
+password. The initial logind `LockedHint` can be stale when the shell
+locked before it connected to logind.
+
+```bash
+set -eu
+user=$(systemctl show phosh.service -p User --value)
+runtime=/run/user/$(id -u "$user")
+saver() {
+  runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+    busctl --user call org.gnome.ScreenSaver /org/gnome/ScreenSaver \
+      org.gnome.ScreenSaver "$@"
+}
+saver Lock
+sleep 2
+saver SetActive b false
+saver GetActiveTime
+```
 
 ## Selecting a session after testing
 

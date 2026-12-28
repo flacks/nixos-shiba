@@ -103,6 +103,15 @@
           in ''exec python3 -I -B ${source} "$@"'';
         };
       });
+    checks.x86_64-linux = let
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      tests = inputs.instantnoodle-ui + "/system/mobile/tests";
+    in {
+      phosh-keyboard-visibility = import (tests + "/phosh-keyboard-visibility.nix") { inherit inputs pkgs; };
+      phosh-entry-im = import (tests + "/phosh-entry-im-test.nix") {
+        pkgs = pkgs // { wvkbd = (import ./nix/phosh-keyboard.nix { inherit inputs pkgs; }).keyboard; };
+      };
+    };
     devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let pkgs = import nixpkgs { inherit system; }; in {
         default = pkgs.mkShell { packages = with pkgs; [ android-tools dtc lz4 python3 git ]; };

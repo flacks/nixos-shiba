@@ -54,9 +54,10 @@ rec {
   autoReconnectRamdisk = ramdisk ../profiles/handheld-usb-reconnect.nix;
   developmentRootRamdisk = ramdisk ../profiles/handheld-development-root.nix;
   # Stage 2 only. The selected boot image already supplies stage 1.
-  stablePhoshSystem = (buildFor true {
+  stablePhoshSystem = stablePhoshSystemFor { };
+  stablePhoshSystemFor = settings: (buildFor true {
     imports = [ ../profiles/handheld-development-root.nix ../modules/shiba-phosh.nix ];
-    mobile.shiba.phosh.enable = true;
+    mobile.shiba.phosh = settings // { enable = true; };
   }).toplevel;
   stableRootRamdisk = ramdiskFor true ../profiles/handheld-development-root.nix;
   developmentRootKernel = import ./handheld-v4.nix {
