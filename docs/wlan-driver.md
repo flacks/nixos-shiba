@@ -136,6 +136,63 @@ read-only bit during decoder and configuration restoration. It checks
 all command bits, other status bits and the port as before, and never
 writes the PCI status word.
 
+## Linux 7.3.11 on the installed root
+
+Use the `shiba-stable` branch for the next handheld tests. The flake pins
+Linux 7.3.11 with the Shiba board changes already applied. Nix adds the
+same BCM4398 client as the original handheld build. The kernel still
+permits one radio activation per boot and keeps suspend disabled.
+
+Use the same private [development inputs](handheld.md#development-root-unlock)
+as above. Keep the earlier recovery image and its pairing. The stage 1
+root task, USB helper and kernel must all target the same release.
+
+```sh
+umask 077
+rd=$(nix build --no-link --print-out-paths --impure --expr "$profile.stableRootRamdisk")
+kernel=$(nix build --no-link --print-out-paths --impure --expr "$profile.stableWlanClientKernel")
+python3 -B tests/handheld-image.py --wlan-client "$kernel" "$rd/initrd" "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --wlan-client --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/wlan-7.3.11-usb.img"
+```
+
+The installed station service verifies the running kernel against the
+one used at provisioning. For this temporary USB boot, `--defer-wifi`
+adds `systemd.mask=shiba-wifi-boot.service` to the image command line.
+It leaves the saved handset configuration intact. Keep the image for
+USB testing only. Flashing it would also defer Wi-Fi on every storage boot.
+
+After booting over USB, run `sh tools/shiba-handheld-check.sh --stable`
+on the handset. Check that `systemctl show -p LoadState --value
+shiba-wifi-boot.service` prints `masked`. On the workstation use the
+[explicit station paths](wlan-profile.md#station-on-a-temporary-usb-boot)
+with the new `kernel` output, the matching tools and the existing private
+firmware. Use `station online` after activation to request routes and DNS.
+Check traffic and `station reconnect`, then use `station stop` and
+`station deactivate` before restarting. A normal reboot from confirmed
+slot B restores the installed image and its provisioned Wi-Fi startup.
+
+### Pixel 8 results
+
+Two successive USB boots of the same 7.3.11 image unlocked the installed
+LUKS2 root with KeyMint and reached systemd over USB. Each boot activated
+the radio once. The station joined, then disconnected and rejoined twice.
+All six sessions passed DHCP, routing, DNS, HTTPS and LAN traffic in both
+directions. The Wi-Fi interface reported zero errors and drops before
+and after each transfer.
+
+| USB boot | Pixel to LAN peer, Mbit/s | LAN peer to Pixel, Mbit/s |
+| --- | --- | --- |
+| First | 378.9, 379.3, 406.3 | 400.4, 418.0, 442.9 |
+| Second | 411.7, 413.5, 409.4 | 412.0, 430.9, 425.1 |
+
+Each entry is the receiver rate for one four-second iperf3 run, in
+join and reconnect order. The test kept the system awake and used the
+same network throughout. It covers station reconnects with the radio
+powered. Suspend and repeated PCIe power cycles need separate tests.
+
 ## Station results on the Pixel 8
 
 The initial client reported a handful of transmit drops under sustained

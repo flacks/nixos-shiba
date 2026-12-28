@@ -6,6 +6,11 @@
       url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba/bringup&shallow=1";
       flake = false;
     };
+    # Includes the board drivers and fixes through Linux 7.3.11.
+    linux-shiba-stable = {
+      url = "git+https://git.4ray.co/jean/linux-shiba.git?ref=refs/heads/shiba-stable&rev=5490a12460faa427fb20f8640ef6d7c9b79ad9f9&shallow=1";
+      flake = false;
+    };
     # Display-console slice: the handoff probe, the bounded trigger unmask and
     # the Kconfig that admits DRM beside the probe. Kept separate from
     # `linux-shiba` so the qualified root input does not move.

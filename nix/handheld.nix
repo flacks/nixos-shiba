@@ -6,10 +6,11 @@ let
   lines = file: lib.filter (line: line != "") (lib.splitString "\n" (builtins.readFile file));
   keys = lines authorizedKey;
   hashes = lines layoutFile;
-  ramdisk = configuration:
+  ramdisk = ramdiskFor false;
+  ramdiskFor = stableHandheld: configuration:
     let
       inherit (import ./evaluate-shiba.nix {
-        inherit configuration inputs;
+        inherit configuration inputs stableHandheld;
         profile = "physical-root-touch";
         authorizedKeys = keys;
         rootLayoutDigest = builtins.head hashes;
@@ -18,6 +19,17 @@ let
     in
     assert lib.assertMsg (failures == [ ]) (builtins.toJSON failures);
     config.system.build.initialRamdisk;
+  clientKernel = kernel: initialRamdisk: import ./handheld-v4.nix {
+    inherit kernel initialRamdisk;
+    inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
+    storageFollow = true;
+    developmentRoot = true;
+    wlanPhyTest = true;
+    wlanRetainTest = true;
+    wlanReleaseTest = true;
+    wlanHost = true;
+    wlanClient = true;
+  };
   freezerKernel = kernel: initialRamdisk: wlanSlab: import ./handheld-v4.nix {
     inherit kernel initialRamdisk wlanSlab;
     inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
@@ -40,6 +52,7 @@ rec {
   initialRamdisk = ramdisk { };
   autoReconnectRamdisk = ramdisk ../profiles/handheld-usb-reconnect.nix;
   developmentRootRamdisk = ramdisk ../profiles/handheld-development-root.nix;
+  stableRootRamdisk = ramdiskFor true ../profiles/handheld-development-root.nix;
   developmentRootKernel = import ./handheld-v4.nix {
     inherit kernel;
     initialRamdisk = developmentRootRamdisk;
@@ -130,18 +143,9 @@ rec {
     wlanClient = true;
     wlanAttach = true;
   };
-  wlanClientKernel = import ./handheld-v4.nix {
-    inherit kernel;
-    inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
-    initialRamdisk = developmentRootRamdisk;
-    storageFollow = true;
-    developmentRoot = true;
-    wlanPhyTest = true;
-    wlanRetainTest = true;
-    wlanReleaseTest = true;
-    wlanHost = true;
-    wlanClient = true;
-  };
+  wlanClientKernel = clientKernel kernel developmentRootRamdisk;
+  stableWlanClientKernel = clientKernel
+    (import ../packages.nix { inherit inputs; }).kernel-handheld-stable stableRootRamdisk;
   wlanAwakeKernel = import ./handheld-v4.nix {
     inherit kernel;
     inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;

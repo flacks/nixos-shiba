@@ -32,7 +32,8 @@ let
     referencePname = "pixel8-kernel-root-display-reference";
     mobilePname = "pixel8-kernel-root-display-mobile";
   };
-  inherit (selected) moduleVersion;
+  stableHandheld = profile == "system-root" && configFile != null && kernel.version == "7.3.11";
+  moduleVersion = if stableHandheld then "7.3.11-shiba-mobile-root1" else selected.moduleVersion;
   # stdenv otherwise embeds $out/lib into the vDSO's shared ELF. Keep a
   # separately qualified reference and adapter independent of output naming.
   referenceKernel = kernel.overrideAttrs {
@@ -55,7 +56,7 @@ in referenceKernel.overrideAttrs (old: {
     ${kmod}/bin/depmod -b "$out" -a ${moduleVersion}
     ${python3}/bin/python3 ${selected.builtinValidator} \
       --kernel "$out" --baseline ${referenceKernel} --kmod ${kmod}/bin/modprobe \
-      --expected-config ${selected.normalizedConfig}
+      --expected-config ${selected.normalizedConfig}${lib.optionalString stableHandheld " --stable-handheld"}
   '';
   passthru = (old.passthru or { }) // {
     inherit features;

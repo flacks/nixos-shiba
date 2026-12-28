@@ -1,6 +1,7 @@
 { inputs, authorizedKeys, mobileSource ? null, dtb ? null, configuration ? { },
-  profile ? "ram-root", rootLayoutDigest ? null }:
+  profile ? "ram-root", rootLayoutDigest ? null, stableHandheld ? false }:
 assert authorizedKeys != [ ];
+assert !stableHandheld || profile == "physical-root-touch";
 assert builtins.elem profile [ "ram-root" "physical-root" "physical-root-touch" ];
 let
   packages = import ../packages.nix { inherit inputs; };
@@ -22,7 +23,8 @@ in (import (source + "/lib/release-tools.nix") { inherit pkgs; }).evalWith {
       _module.args = {
         shibaAuthorizedKeys = authorizedKeys;
         shibaDtb = if physical then displayDtb else dtb;
-        shibaKernel = if touch then packages.kernel-handheld-mobile
+        shibaKernel = if stableHandheld then packages.kernel-handheld-stable-mobile
+          else if touch then packages.kernel-handheld-mobile
           else if physical then packages.kernel-display-console-mobile
           else packages.kernel-system-mobile;
         shibaRootLayoutDigest = rootLayoutDigest;

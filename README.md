@@ -60,9 +60,12 @@ and the installed generation live on `nixos-root`.
   Two [higher traffic runs](docs/ram-sleep.md#spare-batch-results) on
   7.3.11 checked 40,219 full batches before bulk free without detecting
   a changed pointer. The observer stops before the lock is released.
-  Keep further restart experiments on a RAM root.
-  The installed kernel still starts the radio once per boot and
-  keeps suspend disabled.
+  Keep experimental radio power cycling and freezer tests on a RAM root.
+  The [7.3.11 handheld kernel](docs/wlan-driver.md#linux-7311-on-the-installed-root)
+  boots the installed encrypted root over USB with automatic KeyMint
+  unlock. Test Wi-Fi with the explicit station paths while the provisioned
+  startup service is pinned to the storage kernel. Both profiles allow
+  one radio activation per boot and keep suspend disabled.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8

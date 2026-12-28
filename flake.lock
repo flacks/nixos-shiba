@@ -189,6 +189,25 @@
         "url": "https://git.4ray.co/jean/linux-shiba.git"
       }
     },
+    "linux-shiba-stable": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798420925,
+        "narHash": "sha256-bHMPEuy6ACcJgeq/au8c2V8/IGRpJ3uFsUbabwxoiQc=",
+        "ref": "refs/heads/shiba-stable",
+        "rev": "5490a12460faa427fb20f8640ef6d7c9b79ad9f9",
+        "shallow": true,
+        "type": "git",
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
+      },
+      "original": {
+        "ref": "refs/heads/shiba-stable",
+        "rev": "5490a12460faa427fb20f8640ef6d7c9b79ad9f9",
+        "shallow": true,
+        "type": "git",
+        "url": "https://git.4ray.co/jean/linux-shiba.git"
+      }
+    },
     "mobile-nixos": {
       "flake": false,
       "locked": {
@@ -235,6 +254,7 @@
         "linux-shiba-reboot": "linux-shiba-reboot",
         "linux-shiba-root": "linux-shiba-root",
         "linux-shiba-selector-control": "linux-shiba-selector-control",
+        "linux-shiba-stable": "linux-shiba-stable",
         "mobile-nixos": "mobile-nixos",
         "nixpkgs": "nixpkgs"
       }

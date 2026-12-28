@@ -38,12 +38,26 @@ class PhysicalRootTaskTests(unittest.TestCase):
             (home / 'backup').write_bytes(backup)
             (home / 'original-primary').write_bytes(original_primary)
             (home / 'original-backup').write_bytes(original_backup)
-            for mode in ['valid', 'bad-digest', 'changed-copy', 'wrong-device', 'wrong-release',
-                         'existing-directory', 'hash-failed', 'hash-timeout', 'old-layout']:
-                with self.subTest(mode=mode):
+            legacy = '7.3.0-rc7-shiba-mobile-root1'
+            stable = '7.3.11-shiba-mobile-root1'
+            source = TASK.read_text()
+            self.assertEqual(source.count(legacy), 1)
+            updated = home / 'stable-task.rb'
+            updated.write_text(source.replace(legacy, stable))
+            cases = [(TASK, mode, legacy, legacy) for mode in
+                     ('bad-digest', 'changed-copy', 'wrong-device', 'existing-directory',
+                      'hash-failed', 'hash-timeout', 'old-layout')]
+            for task, expected, other in ((TASK, legacy, stable), (updated, stable, legacy)):
+                # A matching policy and uname must still fail against the other task.
+                cases.extend(((task, 'valid', expected, expected),
+                              (task, 'wrong-release', expected, other),
+                              (task, 'wrong-policy', other, other)))
+            for task, mode, policy, running in cases:
+                with self.subTest(mode=mode, task=task.name):
                     prefix = 'original-' if mode == 'old-layout' else ''
-                    command = [arguments.ruby, str(ROOT / 'tests/physical-root-task.rb'), str(TASK),
-                        mode, str(home / (prefix + 'primary')), str(home / (prefix + 'backup')), digest, arguments.tools]
+                    command = [arguments.ruby, str(ROOT / 'tests/physical-root-task.rb'), str(task),
+                        mode, str(home / (prefix + 'primary')), str(home / (prefix + 'backup')),
+                        digest, arguments.tools, policy, running]
                     result = subprocess.run(command, capture_output=True, text=True, timeout=15)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     record = json.loads(result.stdout)

@@ -8,7 +8,12 @@ fail() {
     exit 1
 }
 
-[ "$#" -le 1 ] || fail 'usage: shiba-handheld-check.sh [expected-system-path]'
+release=7.3.0-rc7-shiba-mobile-root1
+if [ "${1-}" = --stable ]; then
+    release=7.3.11-shiba-mobile-root1
+    shift
+fi
+[ "$#" -le 1 ] || fail 'usage: shiba-handheld-check.sh [--stable] [expected-system-path]'
 trial=$(tr ' ' '\n' </proc/cmdline | grep '^shiba_trial=') || fail 'trial'
 case "$trial" in
     shiba_trial=handheld-1) ;;
@@ -18,7 +23,7 @@ case "$trial" in
         ;;
     *) fail 'trial' ;;
 esac
-[ "$(uname -r)" = 7.3.0-rc7-shiba-mobile-root1 ] || fail 'kernel release'
+[ "$(uname -r)" = "$release" ] || fail 'kernel release'
 [ "$(cat /proc/1/comm)" = systemd ] || fail 'PID 1'
 [ "$(findmnt -rn -o SOURCE,FSTYPE /)" = '/dev/mapper/mobile-root ext4' ] || fail 'root'
 findmnt -rn -O rw / >/dev/null || fail 'writable root'

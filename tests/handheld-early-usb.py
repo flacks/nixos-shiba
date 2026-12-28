@@ -7,6 +7,9 @@ import subprocess
 import tempfile
 
 source = Path("tools/shiba-handheld-usb.sh").read_text()
+legacy = "7.3.0-rc7-shiba-mobile-root1"
+stable = "7.3.11-shiba-mobile-root1"
+assert source.count(legacy) == 1
 bus = "sys/bus/i2c/devices/i2c-20"
 tc = "sys/bus/i2c/devices/20-0025"
 irq = "sys/kernel/irq/92"
@@ -33,7 +36,7 @@ files = {
 }
 
 
-def check(error=None, *, probe=False, arm=False, **overrides):
+def check(error=None, *, probe=False, arm=False, release=legacy, running=legacy, **overrides):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for name, value in {**files, **overrides}.items():
@@ -42,8 +45,8 @@ def check(error=None, *, probe=False, arm=False, **overrides):
             path.write_text(value + "\n")
         # Model synchronous driver probe and arm callbacks at the two sysfs writes.
         (root / tc).rename(root / "device")
-        cmd = re.sub(r"/(sys|proc|run|dev)/", r"./\1/", source)
-        cmd = cmd.replace("$(uname -r)", "7.3.0-rc7-shiba-mobile-root1")
+        cmd = re.sub(r"/(sys|proc|run|dev)/", r"./\1/", source.replace(legacy, release))
+        cmd = cmd.replace("$(uname -r)", running)
         cmd = cmd.replace('>"$bus/new_device"', '>"$bus/new_device" && mv device "$tc"')
         if not error:
             cmd = cmd.replace('>"$tc/arm"', '>"$tc/arm" && echo "' + armed + '" >"$tc/link"')
@@ -61,7 +64,9 @@ def check(error=None, *, probe=False, arm=False, **overrides):
             assert result.returncode == 0 and result.stdout.endswith(armed + "\n"), result
 
 
-check(probe=True, arm=True)
+for expected, other in ((legacy, stable), (stable, legacy)):
+    check(probe=True, arm=True, release=expected, running=expected)
+    check("kernel release", release=expected, running=other)
 check(probe=True, arm=True, **{tc + "/status": "cc=0x1c power=0x0d detect=1 present=1"})
 check("inherited sink", probe=True, **{tc + "/status": "cc=0x1f power=0x0d detect=1 present=1"})
 check("trial", **{"proc/cmdline": "shiba_trial=usb-reconnect-1"})
@@ -76,4 +81,4 @@ check("inactive port", probe=True, **{tc + "/link": armed})
 check("inherited sink", probe=True, **{tc + "/status": "cc=0x13 power=0x00 detect=0 present=0"})
 check("inherited USB data path", probe=True, **{tc + "/data_path": "switch=0x00"})
 check("armed port", probe=True, arm=True)
-print("Early USB activation, refusal paths and readback verified")
+print("Early USB release binding, activation, refusal paths and readback verified")

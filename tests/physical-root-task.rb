@@ -22,7 +22,9 @@ $spawned = []
 $grant_children = []
 $program_names = {}
 $ticks = 0
-RELEASE = '7.3.0-rc7-shiba-mobile-root1'
+LEGACY_RELEASE = '7.3.0-rc7-shiba-mobile-root1'
+RELEASE = NATIVE ? LEGACY_RELEASE : (ARGV[6] || LEGACY_RELEASE)
+RUNNING_RELEASE = NATIVE ? nil : ARGV[7]
 GRANT = '/sys/class/block/sda/device/scsi_disk/0:0:0:0/shiba_root_write'
 
 def mapped(path)
@@ -76,7 +78,7 @@ begin
     def open(path, *args, &block); real_open(mapped(path), *args, &block); end
     def read(path, *args)
       return "tmpfs /run tmpfs rw 0 0\nsysfs /sys sysfs rw 0 0\n" if path == '/proc/mounts'
-      return (MODE == 'wrong-release' ? 'wrong' : RELEASE) + "\n" if path == '/proc/sys/kernel/osrelease'
+      return (RUNNING_RELEASE || (MODE == 'wrong-release' ? 'wrong' : RELEASE)) + "\n" if path == '/proc/sys/kernel/osrelease'
       real_read(mapped(path), *args)
     end
     def write(path, *args); real_write(mapped(path), *args); end
@@ -176,6 +178,7 @@ begin
     expected_messages = {
       'bad-digest' => 'GPT fingerprint differs', 'changed-copy' => 'GPT fingerprint differs',
       'old-layout' => 'GPT fingerprint differs', 'wrong-release' => 'Wrong physical-root kernel release',
+      'wrong-policy' => 'Invalid physical-root boot policy',
       'wrong-device' => 'Wrong physical-root block source', 'hash-failed' => 'Physical-root helper failed',
       'hash-timeout' => 'Physical-root helper timed out',
     }
@@ -193,6 +196,9 @@ begin
     end
   end
   if expected_failure
+    if ['wrong-release', 'wrong-policy'].include?(MODE)
+      raise 'Release mismatch ran a disk helper' unless $trace.empty?
+    end
     raise 'Unverified layout requested a grant' if $trace.include?('cat') || File.read(GRANT) != "0\n"
     raise 'Unverified layout published success' if File.exist?('/run/shiba-physical-root/ready.json')
     if MODE == 'existing-directory'

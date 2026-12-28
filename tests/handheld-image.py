@@ -3,6 +3,7 @@
 """Exercise the v2 or embedded v4 packer without attaching a phone."""
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import shutil
 import subprocess
@@ -40,7 +41,7 @@ kernel, ramdisk, board, layout, key = map(Path, sys.argv[-5:])
 packer = Path(__file__).resolve().parents[1] / "tools/shiba-handheld.py"
 
 
-def pack(dest, expected=None, *, profile=profile_name, **inputs):
+def pack(dest, expected=None, *, profile=profile_name, defer_wifi=False, **inputs):
     parts = dict(kernel=kernel, ramdisk=ramdisk, layout=layout, public_key=key,
                  output=dest)
     parts["v4_audit" if v4 else "dtb"] = board
@@ -48,6 +49,8 @@ def pack(dest, expected=None, *, profile=profile_name, **inputs):
     cmd = [sys.executable, "-B", str(packer)]
     if profile and profile != "--v4":
         cmd.append(profile)
+    if defer_wifi:
+        cmd.append("--defer-wifi")
     for name, path in parts.items():
         cmd.extend(["--" + name.replace("_", "-"), str(path)])
     result = subprocess.run(cmd, text=True, capture_output=True)
@@ -68,6 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "Physical-root policy mismatch", layout=bad)
     pack(dest, "SSH public key mismatch", public_key=bad)
     if v4:
+        pack(dest, "--defer-wifi requires --wlan-client", profile="--wlan-awake", defer_wifi=True)
         for other in profiles:
             if other == profile_name:
                 continue
@@ -109,6 +113,36 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "kernel image", kernel=altered)
     if v4:
         shutil.copyfile(kernel / "Image", altered / "Image")
+        (altered / "kernelrelease").write_text("unverified-release\n")
+        pack(dest, "Unexpected v4 kernel release", kernel=altered)
+        shutil.copyfile(kernel / "kernelrelease", altered / "kernelrelease")
+        symbols = (kernel / "System.map").read_text().splitlines()
+        base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
+        if profile_name == "--wlan-client":
+            version = (kernel / "kernelrelease").read_text().strip().encode()
+            # Alter only the compiled task, keeping the helper and JSON intact.
+            sys.path.insert(0, str(packer.parent))
+            from shiba_mobile_ramdisk import read_archive
+            archive = lzma.decompress(ramdisk.read_bytes())
+            files, _ = read_archive(archive)
+            task = files[files["init.mrb"].content().decode()[1:]].content()
+            assert task.count(version) == 1 and archive.count(task) == 1
+            changed = task.replace(version, b"X" * len(version))
+            bad.write_bytes(lzma.compress(archive.replace(task, changed), preset=0))
+            pack(dest, "Unexpected physical-root task release", ramdisk=bad)
+            del files, archive, task
+            image = (altered / "Image").read_bytes()
+            banner = b"Linux version " + version + b" "
+            address = next(s.split()[0] for s in symbols if s.endswith(" linux_banner"))
+            offset = int(address, 16) - int(base, 16)
+            assert image.startswith(banner, offset)
+            changed = bytearray(image)
+            changed[offset + len(banner) - 2] ^= 1
+            (altered / "Image").write_bytes(changed)
+            (altered / "Image.sha256").write_text(hashlib.sha256(changed).hexdigest() + "\n")
+            pack(dest, "Unexpected v4 kernel banner", kernel=altered)
+            for name in ("Image", "Image.sha256"):
+                shutil.copyfile(kernel / name, altered / name)
         if mode in ("--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow"):
             image = (altered / "Image").read_bytes()
             trigger = (b"development-luks\n\0" if development else b"disposable-luks\n\0" if mode == "--storage-follow"
@@ -141,8 +175,6 @@ with tempfile.TemporaryDirectory() as tmp:
             pack(dest, error, kernel=altered)
             for name in ("Image", "Image.sha256"):
                 shutil.copyfile(kernel / name, altered / name)
-        symbols = (kernel / "System.map").read_text().splitlines()
-        base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         # The SLUB variant shares the freezer controls but bypasses the ordinary
         # per-CPU allocator. Only the ordinary freezer exposes the path reader.
         paths = profile_name == "--wlan-freezer"
@@ -506,6 +538,12 @@ with tempfile.TemporaryDirectory() as tmp:
     follow = b"shiba.storage_follow=7" if development else b"shiba.storage_follow=6" if stage else b"shiba.storage_follow=5"
     if v4:
         command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
+        assert not any(x.startswith(b"systemd.mask=") for x in command)
+        if profile_name == "--wlan-client":
+            deferred = work / "deferred.img"
+            pack(deferred, defer_wifi=True)
+            line = boot[44:1580].split(b"\0")[0] + b" systemd.mask=shiba-wifi-boot.service"
+            assert deferred.read_bytes() == boot[:44] + line.ljust(1536, b"\0") + boot[1580:]
         if any(x.startswith((b"slab_debug=", b"slub_debug=")) for x in command):
             raise AssertionError("Slab checks must be confined to the embedded kernel")
         if [x for x in command if x.startswith(b"reboot=")] != ([b"reboot=warm"] if development else []):

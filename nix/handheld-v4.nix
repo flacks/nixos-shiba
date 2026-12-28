@@ -7,6 +7,7 @@
 , gauge ? false, sideKeys ? false, wlanPhyTest ? false, wlanRetainTest ? false, wlanReleaseTest ? false, wlanHost ? false, wlanTransport ? false
 , wlanMsiPreflight ? false, wlanAttach ? false, wlanClient ? false, wlanAwake ? false, wlanFreezer ? false, wlanSlab ? false, fetchzip ? null }:
 let
+  inTree = kernel.version == "7.3.11";
   baseKernel = if wlanClient then import ../pkgs/bcm4398 {
     inherit kernel fetchzip;
     runtime = true;
@@ -42,6 +43,7 @@ assert !wlanSlab || wlanFreezer;
 assert !wlanFreezer || wlanAwake;
 assert !wlanAwake || (wlanClient && !wlanAttach);
 assert !wlanClient || (wlanHost && !wlanTransport && fetchzip != null);
+assert !inTree || (wlanClient && !wlanAwake && !wlanAttach && developmentRoot);
 assert builtins.length (builtins.filter (x: x) profiles) <= 1;
 baseKernel.overrideAttrs (old: {
   pname = if maintenance then "shiba-slot-maintenance"
@@ -77,7 +79,8 @@ baseKernel.overrideAttrs (old: {
     else if reconnect then "shiba-usb-reconnect"
     else if keymintTest then "shiba-keymint-test"
     else if keymint then "shiba-keymint-probe" else "shiba-handheld-v4";
-  patches = old.patches ++ [ ../patches/shiba-v4-handheld.patch ]
+  # Stable carries the board series. Keep the BCM4398 integration patch.
+  patches = if inTree then old.patches else old.patches ++ [ ../patches/shiba-v4-handheld.patch ]
     ++ (if usb then [ ../patches/shiba-usb-reconnect.patch ] else [ ])
     ++ (if geometryTest then [ ../patches/shiba-ufs-geometry.patch ] else [ ])
     ++ (if readyTest then [

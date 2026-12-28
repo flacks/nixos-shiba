@@ -1,4 +1,4 @@
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 let
   stage1 = config.mobile.boot.stage-1;
   cfg = stage1.shibaPhysicalRoot;
@@ -6,7 +6,10 @@ let
   kernel = stage1.kernel.package;
   touchUnlock = stage1.luks.passwordInput == "gui-or-ssh";
   source = "/dev/disk/by-partlabel/nixos-root";
-  release = "7.3.0-rc7-shiba-mobile-root1";
+  legacy = "7.3.0-rc7-shiba-mobile-root1";
+  stable = touchUnlock && cfg.developmentUnlock && kernel.version == "7.3.11";
+  release = if stable then "7.3.11-shiba-mobile-root1" else legacy;
+  task = ./stage-1/tasks/shiba-physical-root-task.rb;
 in {
   options.mobile.boot.stage-1.shibaPhysicalRoot = {
     developmentUnlock = lib.mkEnableOption "development-only KeyMint root unlock with passphrase recovery";
@@ -88,7 +91,10 @@ in {
       }
     ];
     mobile.boot.stage-1 = {
-      tasks = [ ./stage-1/tasks/shiba-physical-root-task.rb ];
+      # Embed a single permitted release in each variant of the root task.
+      tasks = [ (if stable then pkgs.writeText "shiba-physical-root-task.rb"
+        (builtins.replaceStrings [ legacy ] [ release ] (builtins.readFile task))
+        else task) ];
       bootConfig.shibaPhysicalRoot = {
         enabled = true;
         inherit (cfg) layoutDigest helperSeconds;

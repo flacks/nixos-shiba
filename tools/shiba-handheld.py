@@ -36,13 +36,15 @@ DTB_SHA256 = "9901f5647597a86db5ef37b0f02763afb94e8b55a3b5dc39ec28670ec6a89389"
 CONFIG_SHA256 = "7668b34f605df2bd527f2bdd4152fcb952eaaa9a4af1bc339d38be4ccc426814"
 IMAGE_SHA256 = "0389888d6a2d17406d0c9a68ec786eedbc3fcf5244e7f194c6f154395e36fb88"
 RELEASE = "7.3.0-rc7-shiba-mobile-root1"
+STABLE_RELEASE = "7.3.11-shiba-mobile-root1"
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=False, development_root=False):
+def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=False,
+                 development_root=False, release=RELEASE):
     files, _ = read_archive(lzma.decompress(ramdisk.read_bytes(), format=lzma.FORMAT_XZ))
 
     def target(name):
@@ -66,12 +68,18 @@ def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=Fa
     helper = "etc/boot/shiba-handheld-usb.sh"
     policy = cfg.get("shibaUsbReconnect")
     if auto_reconnect:
+        expected = Path(__file__).with_name("shiba-handheld-usb.sh").read_bytes()
+        expected = expected.replace(RELEASE.encode(), release.encode())
         if (policy != {"enabled": True} or helper not in files or
-                files[target(helper)].content() != Path(__file__).with_name("shiba-handheld-usb.sh").read_bytes()):
+                files[target(helper)].content() != expected):
             raise ValueError("Unexpected v4 settings for the early USB helper")
         init = files[target("init.mrb")].content()
         if b"ShibaUsbReconnect" not in init or ("/" + helper).encode() not in init:
             raise ValueError("Missing automatic USB task")
+        # The compiled root task enforces its own pin before it grants writes.
+        releases = {value for value in (RELEASE, STABLE_RELEASE) if value.encode() in init}
+        if b"ShibaPhysicalRoot" not in init or releases != {release}:
+            raise ValueError("Unexpected physical-root task release")
     elif policy is not None or helper in files:
         raise ValueError("Unexpected v4 settings for manual USB activation")
     devices = {"mobile-root"}
@@ -125,7 +133,7 @@ def check_initrd(ramdisk, layout, key, *, auto_reconnect=False, keymint_stage=Fa
             or not cfg["ssh"]["retireWithCgroup"] or not cfg["shibaWatchdog"]["enabled"]):
         raise ValueError("Unexpected unlock, SSH or watchdog configuration")
     policy = cfg["shibaPhysicalRoot"]
-    if (not policy["enabled"] or policy["kernelRelease"] != RELEASE
+    if (not policy["enabled"] or policy["kernelRelease"] != release
             or len(layout) != 64 or policy["layoutDigest"] != layout):
         raise ValueError("Physical-root policy mismatch")
     root = cfg["luksDevices"]["mobile-root"]
@@ -201,14 +209,17 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
-    runpy.run_path(str(profile))["verify"]((kernel / "base.config").read_bytes(), config,
+    checks = runpy.run_path(str(profile))
+    base = (kernel / "base.config").read_bytes()
+    checks["verify"](base, config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
                                           reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
                                           storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
                          wlan_transport=wlan_transport, wlan_msi_preflight=wlan_msi_preflight,
                          wlan_client=wlan_client, wlan_attach=wlan_attach, wlan_awake=wlan_awake,
                          wlan_freezer=wlan_freezer, wlan_slab=wlan_slab)
-    if (kernel / "kernelrelease").read_text().strip() != RELEASE:
+    release = STABLE_RELEASE if hashlib.sha256(base).hexdigest() == checks["STABLE_CONFIG"] else RELEASE
+    if (kernel / "kernelrelease").read_text().strip() != release:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
     symbols = {}
@@ -227,6 +238,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
 
     if raw[56:60] != b"ARM\x64" or digest(kernel / "Image") != (kernel / "Image.sha256").read_text().strip():
         raise ValueError("Unexpected embedded kernel image")
+    if not raw.startswith(f"Linux version {release} ".encode(), offset("linux_banner")):
+        raise ValueError("Unexpected v4 kernel banner")
     for name in ("shiba_reserve_scanout", "shiba_register_scanout", "shiba_display_handoff_probe_init"):
         offset(name)
     auto_gauge = development_root and not (gauge or side_keys or wlan_phy_test)
@@ -516,7 +529,7 @@ def write_legacy_kernel(stream, raw):
         block(raw[offset:offset + LEGACY_BLOCK])
 
 
-def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, keymint=False,
+def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, maintenance=False, keymint=False,
              keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
@@ -526,7 +539,13 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
     storage_follow = storage_follow or keymint_stage or development_root
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     verify_stock(json.loads(audit.read_bytes()))
-    check_initrd(ramdisk, layout, key, keymint_stage=keymint_stage, development_root=development_root,
+    release = (kernel / "kernelrelease").read_text().strip()
+    if release not in (RELEASE, STABLE_RELEASE):
+        raise ValueError("Unexpected v4 kernel release")
+    if (release == STABLE_RELEASE or defer_wifi) and (
+            not (wlan_client and development_root) or wlan_attach or wlan_awake):
+        raise ValueError("Unexpected v4 settings for the ordinary Wi-Fi client")
+    check_initrd(ramdisk, layout, key, release=release, keymint_stage=keymint_stage, development_root=development_root,
                  auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry or storage_probe or reader)
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
@@ -559,6 +578,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
         if b"CONFIG_PCIEASPM=y" not in (kernel / "config").read_bytes().splitlines():
             raise ValueError("PCI discovery requires CONFIG_PCIEASPM=y")
         cmdline += " pcie_aspm=off"
+    if defer_wifi:
+        cmdline += " systemd.mask=shiba-wifi-boot.service"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -582,6 +603,8 @@ if __name__ == "__main__":
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
+    parser.add_argument("--defer-wifi", action="store_true",
+                        help="Skip the installed kernel-bound Wi-Fi service for a USB --wlan-client trial")
     profile.add_argument("--wlan-client", action="store_true",
                          help="USB-only Wi-Fi station with private firmware supplied after unlock")
     profile.add_argument("--wlan-awake", action="store_true",
@@ -658,6 +681,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.side_keys or args.gauge:
         args.development_root = True
+    if args.defer_wifi and not args.wlan_client:
+        parser.error("--defer-wifi requires --wlan-client")
     if args.wlan_msi_preflight:
         args.wlan_transport = True
     if args.wlan_slab:
@@ -675,7 +700,7 @@ if __name__ == "__main__":
             args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage or args.development_root or args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
-    options = dict(maintenance=args.maintenance, keymint=args.keymint,
+    options = dict(defer_wifi=args.defer_wifi, maintenance=args.maintenance, keymint=args.keymint,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,

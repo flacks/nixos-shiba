@@ -153,11 +153,23 @@ let
       });
   # Keep the last physical-root hardware profile independent of the later
   # RAM-only power experiments and of the older SSH-only console profile.
-  handheldKernelFrom = configOnly:
-    (watchdogKernelFrom inputs.linux-shiba-display ./pkgs/kernel-handheld/config
+  handheldKernelFrom = handheldProfile false;
+  stableHandheldKernelFrom = handheldProfile true;
+  handheldProfile = stable: configOnly:
+    let
+      source = if stable then inputs.linux-shiba-stable else inputs.linux-shiba-display;
+      # SSEI became x86-only. Preserve all requested ARM64 settings.
+      seed = if stable then pkgs.writeText "shiba-handheld-7.3.11.config"
+        (builtins.replaceStrings [ "# CONFIG_INTEL_SSEI is not set\n" ] [ "" ]
+          (builtins.readFile ./pkgs/kernel-handheld/config))
+        else ./pkgs/kernel-handheld/config;
+    in
+    (watchdogKernelFrom source seed
       configOnly).overrideAttrs (old: {
       pname = if configOnly then "shiba-handheld-config" else "shiba-handheld-kernel";
-      patches = [ ./patches/shiba-handheld.patch ];
+      version = if stable then "7.3.11" else old.version;
+      src = source;
+      patches = if stable then [ ] else [ ./patches/shiba-handheld.patch ];
       patchFlags = [ "-p1" "--fuzz=0" ];
       makeFlags = old.makeFlags ++ [ "CFLAGS_shiba-dsim-brightness.o=-Werror" ];
       # Preserve the compiler seed used for the qualified backlight image.
@@ -167,7 +179,7 @@ let
           ${./pkgs/kernel/verify-ufs-profile.py} \
           ${./pkgs/kernel-system/verify-profile.py} \
           ${./pkgs/kernel-root/verify-profile.py} --handheld .config
-        echo "7668b34f605df2bd527f2bdd4152fcb952eaaa9a4af1bc339d38be4ccc426814  .config" | sha256sum -c -
+        echo "${if stable then "e06fc8f4528f2c0468207c3c3318cbfb3f045e62d4feb61d944e186cacc4404b" else "7668b34f605df2bd527f2bdd4152fcb952eaaa9a4af1bc339d38be4ccc426814"}  .config" | sha256sum -c -
       '';
     });
   gptRepairKernelConfig =
@@ -498,6 +510,16 @@ in {
   kernel-display-console = displayConsoleKernelFrom false;
   kernel-handheld-config = handheldKernelFrom true;
   kernel-handheld = handheldKernelFrom false;
+  kernel-handheld-stable-config = stableHandheldKernelFrom true;
+  kernel-handheld-stable = stableHandheldKernelFrom false;
+  kernel-handheld-stable-mobile = pkgs.callPackage ./pkgs/kernel-mobile {
+    kernel = stableHandheldKernelFrom false;
+    profile = "system-root";
+    configFile = "${stableHandheldKernelFrom true}/config";
+    kernelPatches = [ ];
+    features = { };
+    randstructSeed = "";
+  };
   bcm4398-link-check = pkgs.callPackage ./pkgs/bcm4398 { kernel = handheldKernelFrom false; };
   shiba-station = import ./pkgs/shiba-station { inherit pkgs; };
   shiba-wireless-regdb = pkgs.wireless-regdb;

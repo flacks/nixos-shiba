@@ -6,6 +6,7 @@ import sys
 
 
 BASE_CONFIG = "7668b34f605df2bd527f2bdd4152fcb952eaaa9a4af1bc339d38be4ccc426814"
+STABLE_CONFIG = "e06fc8f4528f2c0468207c3c3318cbfb3f045e62d4feb61d944e186cacc4404b"
 
 
 def enabled(raw):
@@ -18,7 +19,11 @@ def verify(base, embedded, *, maintenance=False, keymint=False, keymint_test=Fal
            wlan_attach=False, wlan_msi_preflight=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     if sum((maintenance, keymint, keymint_test, reconnect, ufs_ready, ufs_geometry, storage_probe, storage_first, storage_counter, storage_third, storage_last, storage_pair, storage_walk, storage_open, storage_missing, storage_fallback, storage_ready, storage_generate, storage_follow)) > 1:
         raise ValueError("Separate maintenance, USB reconnect, UFS and KeyMint profiles required")
-    if hashlib.sha256(base).hexdigest() != BASE_CONFIG:
+    baseline = hashlib.sha256(base).hexdigest()
+    if baseline == STABLE_CONFIG:
+        if not (wlan_client and development_root) or wlan_attach or wlan_awake:
+            raise ValueError("Stable handheld requires the ordinary Wi-Fi client")
+    elif baseline != BASE_CONFIG:
         raise ValueError("Unexpected handheld base config")
     expected = enabled(base)
     expected.update(

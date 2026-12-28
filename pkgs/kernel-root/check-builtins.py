@@ -18,6 +18,7 @@ p.add_argument('--kernel',type=Path,required=True)
 p.add_argument('--baseline',type=Path,required=True)
 p.add_argument('--kmod',type=Path,required=True)
 p.add_argument('--expected-config',type=Path,required=True)
+p.add_argument('--stable-handheld',action='store_true')
 args=p.parse_args()
 if (args.kernel/'config').read_bytes()!=args.expected_config.read_bytes():
     raise SystemExit('Consumer config metadata differs from the actual normalized build')
@@ -30,7 +31,8 @@ config=(args.kernel/'config').read_text().splitlines()
 if '# CONFIG_MODULES is not set' not in config:
     raise SystemExit('Empty modules.order requires an actual nonmodular kernel')
 release=(args.kernel/'kernelrelease').read_text()
-if release!='7.3.0-rc7-shiba-mobile-root1\n':
+expected_release = '7.3.11' if args.stable_handheld else '7.3.0-rc7'
+if release != expected_release + '-shiba-mobile-root1\n':
     raise SystemExit('Unexpected actual kernel release')
 symbols = (args.kernel/'System.map').read_text()
 for name in ('shiba_ufs_root_write_enabled', 'shiba_root_write_store'):
