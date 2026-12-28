@@ -181,6 +181,9 @@ rec {
   # USB trial on the normal Phosh root. Preserve the existing paired client.
   stableWlanKeysKernel = stableWlanClientKernel.overrideAttrs (old: {
     pname = "shiba-wlan-keys";
+    postPatch = old.postPatch + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-gpio-keys-awake.patch}
+    '';
     postConfigure = old.postConfigure + ''
       cp .config wlan-client.config
       bash scripts/config --enable INPUT_KEYBOARD --enable KEYBOARD_GPIO --disable KEYBOARD_ATKBD

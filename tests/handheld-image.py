@@ -426,10 +426,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 markers.append((wlun.replace(b"quiesced=1", b"quiesced=0"), "Unexpected UFS WLUN quiesce"))
                 markers.append((retained.replace(b"host_resume=1", b"host_resume=0"), "Unexpected UFS retained callbacks"))
             markers.append((b"gpio-keys\0", "Unexpected side key driver"))
+            keys_policy = b"Shiba side keys active without system wake"
+            markers.append((keys_policy, "Unexpected side key wake policy"))
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
                         (side_keys and marker == b"gpio-keys\0") or
+                        (wlan_keys and marker == keys_policy) or
                         (awake and marker in (drain, pktid, batch)) or
                         (slab and marker == slab_marker) or
                         error.startswith("Missing DHD") or

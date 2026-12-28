@@ -263,6 +263,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             ("gpio_keys_device_driver" in symbols) != side_keys or
             (b"gpio-keys\0" in raw) != side_keys):
         raise ValueError("Unexpected side key driver")
+    if (b"Shiba side keys active without system wake" in raw) != (side_keys and wlan_client):
+        raise ValueError("Unexpected side key wake policy")
     if ("dev_attr_shiba_slot_confirm" in symbols) != maintenance:
         raise ValueError("Unexpected slot confirmation interface")
     for name, trigger in (("phy_set", "phy"), ("pll_set", "pll"), ("state_set", "phy-state"),

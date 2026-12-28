@@ -1,0 +1,21 @@
+diff --git a/drivers/input/keyboard/gpio_keys.c b/drivers/input/keyboard/gpio_keys.c
+--- a/drivers/input/keyboard/gpio_keys.c
++++ b/drivers/input/keyboard/gpio_keys.c
+@@ -937,4 +937,17 @@
+ 	}
+ 
++	/*
++	 * The stock Shiba tree marks all three buttons as wake sources.
++	 * Zuma has no irq_set_wake here. Even without PM sleep, shutdown
++	 * calls gpio_keys_suspend(), and there is no power/wakeup sysfs
++	 * switch. Keep normal input and leave the wake IRQs unarmed.
++	 */
++	if (wakeup && !IS_ENABLED(CONFIG_PM_SLEEP) &&
++	    of_machine_is_compatible("google,ZUMA SHIBA") &&
++	    of_node_name_eq(dev->of_node, "gpio_keys")) {
++		dev_info(dev, "Shiba side keys active without system wake\n");
++		wakeup = 0;
++	}
++
+ 	device_init_wakeup(dev, wakeup);
+ 

@@ -259,6 +259,20 @@ can restore a blank display. Linux stays awake throughout this test.
 Check `station reconnect`, run `station stop` and `station deactivate`,
 then reboot normally to restore the installed kernel and automatic Wi-Fi.
 
+### Why the trial disables system wake for the buttons
+
+The stock tree marks all three keys as wake sources. During a reboot,
+`gpio_keys_shutdown()` calls the suspend routine even when the kernel
+has no system sleep support. The first trial tried to arm a wake IRQ
+and logged `-ENXIO` because the Zuma IRQ chip has no `irq_set_wake`
+callback. On this build there is no `power/wakeup` switch in sysfs.
+
+The [temporary board patch](../patches/shiba-gpio-keys-awake.patch)
+leaves system wake disabled for Shiba's `gpio_keys` device when
+`CONFIG_PM_SLEEP` is off. Evdev and Phosh still handle screen wake.
+A future suspend build needs a working wake interrupt path and its
+own wake tests.
+
 ### Pixel 8 button results
 
 On the 7.3.11 USB trial, evdev reported a press and release for each
@@ -272,8 +286,15 @@ woke on the next Power press and the full keyboard opened over the
 lock screen. Local authentication returned to the same editor.
 Neither Phosh nor the keyboard service restarted. Both cycles kept
 Wi-Fi carrier. A separate reconnect and bidirectional LAN transfers
-passed without interface errors or drops. This verifies button events
-and display wake. Audio volume and wake from suspend remain untested.
+passed without interface errors or drops on the first boot.
+
+With the shutdown fix, the same buttons registered and the full
+keyboard unlocked the session again. Two Wi-Fi reconnects worked.
+The receive drop counter rose by one between samples and stayed
+unchanged during all three transfers. Both error counters stayed at
+zero. Serial confirmed that the wake IRQ and shutdown errors were
+gone. Slot B restarted with automatic unlock and Wi-Fi. All 36 boot
+ranges matched. Audio volume and wake from suspend remain untested.
 
 ## Display wake on the installed Wi-Fi kernel
 
