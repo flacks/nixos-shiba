@@ -297,6 +297,12 @@ and the supplicant before lowering the interface.
   the same interface. If the trace already includes join success,
   the worker refuses to stop. Check the timestamps afterward because
   a join can still complete between the sample and the stop call.
+* `station rejoin-stop-wait` starts at the same pending request. It
+  waits up to 750 ms for the matching firmware join, polling every
+  5 ms. It reports `join_checks` and `join_seen` (1 for success, 0 for
+  expiry). A clean pending trace at expiry still leads to a stop.
+  An unrelated event, a changed trace or a replaced socket fails the
+  test. This delay is confined to the temporary observer test.
 
 The worker checks that the unit is inactive, the same interface is down
 and the profile, socket, address, default route and DNS servers are gone.
@@ -305,7 +311,7 @@ SSH firewall rules. The station stays stopped. Collect the trace before
 running `station online` to restore service. Check traffic in both
 directions after each restart.
 
-All three actions return `stop_us` and `stopped_us` on the driver's boot clock.
+All four actions return `stop_us` and `stopped_us` on the driver's boot clock.
 Pass those values to the reader with the cumulative disconnect count.
 The first shutdown round on a fresh boot has two disconnects.
 
@@ -323,6 +329,82 @@ delivery separately. Only the outer disconnect request is timed. The
 failure handler can also request disassociation internally.
 Allow three rounds per boot, then one final
 `station stop` and `station deactivate`.
+
+#### Timing AP departures
+
+Use a dedicated AP with a temporary WPA2 profile, a private DHCP
+subnet, a local TCP peer and no uplink or forwarding. Keep USB as the
+management connection. Observe line-buffered hostapd events continuously
+from before association. Check that all events belong to one station
+on the test interface and that the AP stays enabled. Keep the names,
+addresses and credentials out of recorded measurements.
+
+Run the [AP report](../tools/shiba-wlan-ap-report.py) once per round.
+It reads a JSON object on standard input with the following fields.
+
+* `stop` is the validated driver report for the cumulative trace
+  through the latest stop, including `--stop` as above. Add the worker's
+  `stop_us` at the top level of that report.
+* `events` contains pairs of `"join"` or `"leave"` and the host monotonic
+  time in nanoseconds when the corresponding `AP-STA-CONNECTED` or
+  `AP-STA-DISCONNECTED` line arrived. Start with the original online
+  session and its departure. Include the test reconnect if observed.
+* `before` and `after` each contain 12 USB clock exchanges bracketing
+  the worker. For each exchange, record the host monotonic time just
+  before sending a request, the phone's `CLOCK_BOOTTIME` sample taken
+  on receipt, and the host monotonic time just after reading the reply.
+  Use nanoseconds throughout. Each batch needs a round trip under 20 ms.
+* `cutoff_ns` is a host monotonic timestamp at least ten seconds after
+  service stop completion, before another connection or AP teardown.
+  Check the AP station table separately before starting another round.
+
+The reader allows 1 ms of relative drift per second. It bounds event
+arrival relative to both the driver request and its return, rejecting
+clock uncertainty over 40 ms. Negative values indicate an earlier AP
+report. A missing second authorization and an authorization without a
+departure have separate results. Neither yields a departure time.
+The bounds apply to arrival of the AP log line. Radio transmission
+times remain unknown.
+
+#### AP departure results
+
+Two temporary 7.3.11 boots ran three shutdown rounds each on an isolated
+WPA2 AP. We used each workstation delay once per mode. The workstation
+waited before starting the reconnect worker. On the phone, the worker
+sampled a pending join and either stopped immediately or waited for the
+matching firmware callback. The installed stop routine was unchanged.
+
+All times below are in milliseconds. The second delay runs from the
+pending sample to the worker issuing shutdown. The last column bounds
+the AP departure relative to the driver's disassociation request.
+
+| Boot | Host delay | Mode | Sample to shutdown | Stop to disassociation | Request to AP report |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | 630 | Immediate | 0.1 | 522.8 | 2.532–4.137 |
+| 1 | 960 | Wait | 238.8 | 470.0 | 2.466–4.077 |
+| 1 | 1030 | Immediate | 0.2 | 97.7 | No authorization |
+| 2 | 630 | Wait | 207.2 | 1739.0 | 2.503–4.031 |
+| 2 | 960 | Immediate | 0.2 | 212.6 | 11.113–12.793 |
+| 2 | 1030 | Wait | 271.4 | 594.3 | 9.968–11.492 |
+
+The fastest stop reached disassociation before join success. The
+association-failure handler received `WLC_E_SET_SSID` status 4, reason 1
+10.9 ms later. The AP never reported a second authorization in that
+round, so there is no departure time to compare with the
+[delayed RAM departure](ram-sleep.md#station-departure-results).
+
+In the other five rounds the join completed before disassociation and
+the driver received link-down with reason 2. All five AP reports arrived
+at least 45 ms before the disconnect callback returned. Even the
+1.739-second delay on boot 2 occurred before the driver requested
+disassociation. All six rounds left the AP station table empty after
+11 seconds, with no driver timeouts. The same interface rejoined and
+passed bidirectional TCP after every stop.
+
+The three waits all saw the callback. The 750 ms fallback remains
+covered by host tests only. These results leave open what happens
+when the AP has already authorized the Pixel and the driver still has
+a pending join. Keep the wait confined to the test worker.
 
 #### Shutdown timing on 7.3.11
 

@@ -99,6 +99,40 @@ class Rejoin(unittest.TestCase):
         self.s.stop.assert_called_once_with()
         self.s.associated.assert_not_called()
 
+    def test_stop_waits_for_current_firmware_callback(self):
+        self.stopping()
+        old = b"3 4 7 0 0 0 0\n"
+        connect = old + b"4 4 1 0 0 0 0\n"
+        trace = Mock()
+        trace.read_bytes.side_effect = [old, connect, connect, connect + b"5 4 2 0 0 0 0\n"]
+        self.clock.monotonic_ns.side_effect = [0, 1, 2, 5_000_002, 5_100_001]
+        result = cycle(self.s, trace, stop=True, wait_stop=True)
+        self.assertEqual(result["issue_us"], 5100)
+        self.assertEqual((result["join_checks"], result["join_seen"]), (2, 1))
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+        self.s.stop.assert_called_once_with()
+
+    def test_stop_falls_back_only_on_clean_pending_trace(self):
+        self.stopping()
+        old = b"3 4 7 0 0 0 0\n"
+        connect = old + b"4 4 1 0 0 0 0\n"
+        trace = Mock()
+        trace.read_bytes.side_effect = [old, connect, connect]
+        self.clock.monotonic_ns.side_effect = [0, 1, 750_000_001, 750_000_002]
+        result = cycle(self.s, trace, stop=True, wait_stop=True)
+        self.assertEqual((result["join_checks"], result["join_seen"]), (1, 0))
+        self.s.stop.assert_called_once_with()
+
+    def test_wait_stop_rejects_changed_prefix(self):
+        self.stopping()
+        old = b"3 4 7 0 0 0 0\n"
+        connect = old + b"4 4 1 0 0 0 0\n"
+        trace = Mock()
+        trace.read_bytes.side_effect = [old, connect, connect[1:]]
+        with self.assertRaises(ValueError):
+            cycle(self.s, trace, stop=True, wait_stop=True)
+        self.s.stop.assert_not_called()
+
     def test_pending_stop_skips_completed_join(self):
         self.stopping()
         trace = Mock()

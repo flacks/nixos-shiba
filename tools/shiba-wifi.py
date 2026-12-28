@@ -93,7 +93,7 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending")
+REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending", "rejoin-stop-wait")
 REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 ACTIONS = REJOIN + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
            "freezer-cycle", "skb-stream", "skb-burst", "stop")
@@ -370,19 +370,23 @@ def rejoin_trial(client, guard, endpoint, invoke, action):
         f'ulimit -c 0\nexec {station_python(client)} -IB - {client}')
     command += {"rejoin-early": "", "rejoin-wait": " --joined",
                 "rejoin-stop": " --stop", "rejoin-stop-ready": " --stop-ready",
-                "rejoin-stop-pending": " --stop-pending"}[action]
+                "rejoin-stop-pending": " --stop-pending", "rejoin-stop-wait": " --stop-wait"}[action]
     report = json.loads(invoke(endpoint + [command], worker))
     stopping = action in REJOIN_STOP
     polling = action != "rejoin-stop-ready"
     keys = {"polls", "elapsed_ms", "issue_us"} if polling else set()
-    if action == "rejoin-wait":
+    if action in ("rejoin-wait", "rejoin-stop-wait"):
         keys.add("join_checks")
+    if action == "rejoin-stop-wait":
+        keys.add("join_seen")
     if stopping:
         keys.update(("stop_us", "stopped_us"))
     if (not isinstance(report, dict) or report.pop("ok", None) is not True or
             set(report) != keys or
             any(type(n) is not int for n in report.values()) or
-            (action == "rejoin-wait" and not 1 <= report["join_checks"] <= 200) or
+            ("join_checks" in keys and not 1 <= report["join_checks"] <= 200) or
+            ("join_seen" in keys and not (report["join_seen"] == 1 or
+                                         (report["join_seen"] == 0 and report["issue_us"] >= 750_000))) or
             (stopping and not 0 < report["stop_us"] < report["stopped_us"] <= (2**64 - 1) // 1000) or
             (polling and not (1 <= report["polls"] <= 12000 and 0 <= report["elapsed_ms"] < 60000
                               and 0 <= report["issue_us"] < 1_000_000))):

@@ -1358,10 +1358,12 @@ reproduced a firmware join abort by disconnecting immediately after the
 supplicant reported completion. Ordinary reconnects finished cleanly.
 The [station shutdown tests](wlan-driver.md#shutdown-timing-on-7311)
 also saw two aborts when the normal service stopped during a pending
-join. Both recovered locally. Next, use an isolated AP to measure
-departure on the AP and cleanup on the handset during the same stop.
-Compare immediate shutdown with a bounded wait for the current join.
-Keep the existing stop path available if the join never finishes.
+join. Both recovered locally. In the [isolated AP comparison](wlan-driver.md#ap-departure-results),
+the only abort occurred on a reconnect with no observed AP authorization.
+All five authorized reconnects left promptly. Next, target the interval
+after supplicant completion while the firmware join is still pending.
+Check whether the AP has authorized the station at that point and
+compare immediate shutdown with the bounded wait in that interval.
 
 The [queue drain](wlan-driver.md#queue-drain-results),
 [SCSI quiesce](wlan-driver.md#scsi-quiesce-results) and

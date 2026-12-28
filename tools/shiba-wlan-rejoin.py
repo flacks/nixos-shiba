@@ -69,9 +69,10 @@ def shutdown(s, index):
     return dict(ok=True, stop_us=start, stopped_us=end)
 
 
-def cycle(s, trace=None, *, stop=False, ready_stop=False):
+def cycle(s, trace=None, *, stop=False, ready_stop=False, wait_stop=False):
     require(not ready_stop or (trace is None and not stop))
     pending = trace is not None and stop
+    require(not wait_stop or pending)
     require(any(dev == "usb0" and ip.ip in s.USB for dev, _, ip in s.addresses()))
     original = service(s)
     socket_id = control(s)
@@ -136,7 +137,18 @@ def cycle(s, trace=None, *, stop=False, ready_stop=False):
             time.sleep(0.005)
 
         checks = 0
-        if trace is not None and not stop:
+        if wait_stop:
+            # Compare the same pending join with a bounded wait. Only a
+            # valid, still-pending request can fall back to normal stop.
+            while True:
+                checks += 1
+                require(checks <= 200)
+                joined = joined_after(previous, trace.read_bytes(), original[1])
+                elapsed = time.monotonic_ns() - seen
+                if joined or elapsed >= 750_000_000:
+                    break
+                time.sleep(0.005)
+        elif trace is not None and not stop:
             while True:
                 checks += 1
                 require(checks <= 200 and time.monotonic_ns() - seen < 1_000_000_000)
@@ -161,7 +173,9 @@ def cycle(s, trace=None, *, stop=False, ready_stop=False):
             restore()
     result.update(polls=polls, elapsed_ms=(seen - start) // 1_000_000,
                   issue_us=(issue - seen) // 1_000)
-    if trace is not None and not stop:
+    if wait_stop:
+        result.update(join_checks=checks, join_seen=int(joined))
+    elif trace is not None and not stop:
         result["join_checks"] = checks
     return result
 
@@ -170,20 +184,20 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    mode = sys.argv[2:]
-    require(mode in ([], ["--joined"], ["--stop"], ["--stop-ready"], ["--stop-pending"])
-            and len(sys.argv) >= 2 and re.fullmatch(
+    require(len(sys.argv) in (2, 3) and re.fullmatch(
         r"/nix/store/[a-z0-9]{32}-shiba-station-tools/bin/shiba-station", sys.argv[1]))
+    mode = sys.argv[2] if len(sys.argv) == 3 else None
+    pending = ("--stop-pending", "--stop-wait")
+    require(mode in (None, "--joined", "--stop", "--stop-ready", *pending))
     require(Path("/").stat().st_dev == Path("/dev/mapper/mobile-root").stat().st_rdev)
     s = SimpleNamespace(**runpy.run_path(sys.argv[1]))
     s.runtime()
     with (s.RUN / "provision.lock").open("a") as provision, (s.RUN / "lock").open("a") as lock:
         for fd in (provision, lock):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        trace = (Path("/sys/kernel/shiba_wifi_rejoin")
-                 if mode in (["--joined"], ["--stop-pending"]) else None)
-        print(json.dumps(cycle(s, trace, stop=mode in (["--stop"], ["--stop-pending"]),
-                               ready_stop=mode == ["--stop-ready"])))
+        trace = Path("/sys/kernel/shiba_wifi_rejoin") if mode in ("--joined", *pending) else None
+        print(json.dumps(cycle(s, trace, stop=mode in ("--stop", *pending),
+                               ready_stop=mode == "--stop-ready", wait_stop=mode == "--stop-wait")))
 
 
 if __name__ == "__main__":
