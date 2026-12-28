@@ -72,10 +72,27 @@ def shutdown(s, index):
 PENDING = ("--stop-pending", "--stop-wait")
 SAMPLE = ("--stop-sample", "--stop-sample-wait")
 TRACED = ("--joined", *PENDING, *SAMPLE)
+UNTRACED = ("--stop-associating", "--stop-completed")
+
+
+def sample_state(s, mode):
+    # Keep private STATUS fields on the phone. A missed association
+    # window must not turn into a stop at completion or on a later retry.
+    states = [line for line in s.ctl(b"STATUS").splitlines() if line.startswith(b"wpa_state=")]
+    require(len(states) == 1)
+    state = states[0].removeprefix(b"wpa_state=")
+    if state in (b"DISCONNECTED", b"INACTIVE", b"SCANNING", b"AUTHENTICATING"):
+        return False
+    if mode == "--stop-associating":
+        require(state == b"ASSOCIATING")
+        return True
+    require(state in (b"ASSOCIATING", b"ASSOCIATED", b"4WAY_HANDSHAKE",
+                      b"GROUP_HANDSHAKE", b"COMPLETED"))
+    return state == b"COMPLETED"
 
 
 def cycle(s, trace=None, *, mode=None):
-    require(mode in (None, "--stop", "--stop-ready", *TRACED))
+    require(mode in (None, "--stop", "--stop-ready", "--stop-timed", *TRACED, *UNTRACED))
     require((trace is not None) == (mode in TRACED))
     stop = mode not in (None, "--joined")
     wait_stop = mode in ("--stop-wait", "--stop-sample-wait")
@@ -87,8 +104,9 @@ def cycle(s, trace=None, *, mode=None):
     def check():
         require(service(s) == original and control(s) == socket_id)
 
-    if mode == "--stop-ready":
-        s.reconnect()
+    if mode in ("--stop-ready", "--stop-timed"):
+        if mode == "--stop-ready":
+            s.reconnect()
         require(control(s) == socket_id)
         return shutdown(s, original[1])
 
@@ -133,12 +151,14 @@ def cycle(s, trace=None, *, mode=None):
                 if triggered:
                     # Refuse a missed window instead of recording a late stop.
                     require(not joined_after(previous, current, original[1]))
+            elif mode in UNTRACED:
+                triggered = sample_state(s, mode)
             else:
                 triggered = s.associated()
-                if triggered and mode in SAMPLE:
-                    # Timestamp the first COMPLETED reply before checking the
-                    # trace. JOIN can race that read in either direction.
-                    sample = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000
+            if triggered and mode in SAMPLE + UNTRACED:
+                # Timestamp the first matching reply before any trace read.
+                # Firmware completion can race the supplicant observation.
+                sample = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000
             seen = time.monotonic_ns()
             polls += 1
             require(polls <= 12_000 and 0 <= seen - start < 60_000_000_000)
@@ -186,7 +206,7 @@ def cycle(s, trace=None, *, mode=None):
             restore()
     result.update(polls=polls, elapsed_ms=(seen - start) // 1_000_000,
                   issue_us=(issue - seen) // 1_000)
-    if mode in SAMPLE:
+    if mode in SAMPLE + UNTRACED:
         require(0 < sample <= result["stop_us"])
         result["supplicant_us"] = sample
     if wait_stop:

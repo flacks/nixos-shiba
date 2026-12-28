@@ -93,9 +93,11 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-REJOIN_SAMPLE = ("rejoin-stop-sample", "rejoin-stop-sample-wait")
+REJOIN_STATE = ("rejoin-stop-associating", "rejoin-stop-completed")
+REJOIN_UNTRACED = ("stop-timed", *REJOIN_STATE)
+REJOIN_SAMPLE = ("rejoin-stop-sample", "rejoin-stop-sample-wait", *REJOIN_STATE)
 REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending",
-               "rejoin-stop-wait", *REJOIN_SAMPLE)
+               "rejoin-stop-wait", "stop-timed", *REJOIN_SAMPLE)
 REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 ACTIONS = REJOIN + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
            "freezer-cycle", "skb-stream", "skb-burst", "stop")
@@ -365,19 +367,23 @@ def baseline(client, guard, endpoint, invoke):
 
 def rejoin_trial(client, guard, endpoint, invoke, action):
     worker = Path(__file__).resolve().with_name("shiba-wlan-rejoin.py").read_bytes()
+    trace = "! -e" if action in REJOIN_UNTRACED else "-r"
     command = guard + (
-        'test -r /sys/kernel/shiba_wifi_rejoin\n'
+        f'test {trace} /sys/kernel/shiba_wifi_rejoin\n'
         'test -z "$(cat /sys/power/state)"\n'
         'test "$(systemctl show shiba-wifi-boot.service -p LoadState --value)" = masked\n'
         f'ulimit -c 0\nexec {station_python(client)} -IB - {client}')
     command += {"rejoin-early": "", "rejoin-wait": " --joined",
                 "rejoin-stop": " --stop", "rejoin-stop-ready": " --stop-ready",
+                "stop-timed": " --stop-timed",
+                "rejoin-stop-associating": " --stop-associating",
+                "rejoin-stop-completed": " --stop-completed",
                 "rejoin-stop-pending": " --stop-pending", "rejoin-stop-wait": " --stop-wait",
                 "rejoin-stop-sample": " --stop-sample",
                 "rejoin-stop-sample-wait": " --stop-sample-wait"}[action]
     report = json.loads(invoke(endpoint + [command], worker))
     stopping = action in REJOIN_STOP
-    polling = action != "rejoin-stop-ready"
+    polling = action not in ("rejoin-stop-ready", "stop-timed")
     keys = {"polls", "elapsed_ms", "issue_us"} if polling else set()
     if action == "rejoin-wait":
         keys.add("join_checks")
@@ -397,6 +403,8 @@ def rejoin_trial(client, guard, endpoint, invoke, action):
             (action in REJOIN_SAMPLE and not (
                 report["elapsed_ms"] * 1000 < report["supplicant_us"] <= report["stop_us"] and
                 report["stop_us"] - report["supplicant_us"] < 1_000_000)) or
+            (action in REJOIN_STATE and
+             report["issue_us"] > report["stop_us"] - report["supplicant_us"]) or
             (polling and not (1 <= report["polls"] <= 12000 and 0 <= report["elapsed_ms"] < 60000
                               and 0 <= report["issue_us"] < 1_000_000))):
         raise ValueError
@@ -633,8 +641,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
     if action in REJOIN:
+        markers = 0 if action in REJOIN_UNTRACED else 1
         if (awake or b"CONFIG_SUSPEND=y" in config.splitlines() or
-                image.count(b"shiba_wifi_rejoin\0") != 1):
+                image.count(b"shiba_wifi_rejoin\0") != markers):
             raise ValueError
         return rejoin_trial(client, guard, endpoint, invoke, action)
     if action in AWAKE or freezer:
@@ -742,6 +751,10 @@ def paired_paths(args, directory):
                 and bool(args.regdb) == activating):
             raise ValueError
         return
+    # A clean USB trial has no recorder to distinguish it from a paired
+    # kernel. Require the operator to select the tested image explicitly.
+    if args.operation in REJOIN_UNTRACED:
+        raise ValueError
     private(directory.parent, 0o700, True)
     private(directory, 0o700, True)
     args.kernel = (directory / "kernel").resolve(strict=True)

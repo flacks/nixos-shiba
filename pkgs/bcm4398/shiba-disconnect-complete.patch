@@ -1,40 +1,6 @@
 --- a/net/wireless/core.c
 +++ b/net/wireless/core.c
-@@ -1627,9 +1627,42 @@
- 	}
- }
-
-+static bool shiba_complete_disconnect(struct wireless_dev *wdev)
-+{
-+	struct cfg80211_event *ev;
-+	unsigned long flags;
-+
-+	lockdep_assert_wiphy(wdev->wiphy);
-+	if (wdev->iftype != NL80211_IFTYPE_STATION || wdev->conn ||
-+	    !wdev->connected || !wdev->u.client.ssid_len)
-+		return false;
-+
-+	/*
-+	 * Owner cleanup can finish in the driver while its disconnect
-+	 * notification is still waiting for this same wiphy lock. Consume
-+	 * only a local disconnect at the head, in normal queue order.
-+	 */
-+	spin_lock_irqsave(&wdev->event_lock, flags);
-+	ev = list_first_entry_or_null(&wdev->event_list, struct cfg80211_event,
-+				      list);
-+	if (!ev || ev->type != EVENT_DISCONNECTED || !ev->dc.locally_generated) {
-+		spin_unlock_irqrestore(&wdev->event_lock, flags);
-+		return false;
-+	}
-+	list_del(&ev->list);
-+	spin_unlock_irqrestore(&wdev->event_lock, flags);
-+
-+	__cfg80211_disconnected(wdev->netdev, ev->dc.ie, ev->dc.ie_len,
-+				ev->dc.reason, false);
-+	kfree(ev);
-+	return true;
-+}
-+
+@@ -1630,6 +1630,8 @@
  static void shiba_leave(struct cfg80211_registered_device *rdev,
  			struct wireless_dev *wdev, int link_id, u8 source)
  {
@@ -43,7 +9,7 @@
  	ASSERT_RTNL();
 
  	/* NAN_DATA interfaces must be closed before stopping NAN */
-@@ -1637,9 +1670,13 @@
+@@ -1637,9 +1639,13 @@
 
  	guard(wiphy)(&rdev->wiphy);
 

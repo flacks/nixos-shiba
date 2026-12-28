@@ -13,7 +13,9 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 SCRIPT = TOOLS / "shiba-wlan-ap-report.py"
-report = runpy.run_path(str(SCRIPT))["report"]
+worker = runpy.run_path(str(SCRIPT))
+report = worker["report"]
+untraced = worker["untraced"]
 driver = runpy.run_path(str(TOOLS / "shiba-wlan-rejoin-report.py"))["report"]
 MS = 1_000_000
 PHONE = 250_000 * MS
@@ -40,6 +42,114 @@ def trial(host=700_000 * MS, ppm=0):
               ["join", clock(1960)], ["leave", clock(2033)]]
     return dict(stop=stop, events=events, before=samples(1000), after=samples(2250),
                 cutoff_ns=clock(12500))
+
+
+def quiet(action="rejoin-stop-associating", ppm=0):
+    data = trial(ppm=ppm)
+    start = data.pop("stop")["stop_us"]
+    timing = dict(stop_us=start, stopped_us=start + 100_000)
+    if action == "stop-timed":
+        del data["events"][1:3]
+    else:
+        timing.update(polls=16, elapsed_ms=100, issue_us=40, supplicant_us=start - 200)
+    return dict(data, action=action, timing=timing)
+
+
+class TestUntraced(unittest.TestCase):
+    def test_untraced_cli_is_explicit(self):
+        data = quiet("stop-timed")
+        for flags, payload, valid in ((["--untraced"], data, True), ([], data, False),
+                                      (["--untraced"], trial(), False), (["--bad"], trial(), False)):
+            result = subprocess.run([sys.executable, "-IB", SCRIPT, *flags],
+                                    input=json.dumps(payload), text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0 if valid else 1)
+            if valid:
+                self.assertEqual(json.loads(result.stdout), untraced(**data))
+            else:
+                self.assertEqual(result.stdout, "")
+        data["events"][-1][1] -= 100 * MS
+        with self.assertRaises(ValueError):
+            untraced(**data)
+
+    def test_timed_stop_and_both_reconnect_triggers(self):
+        for action in ("stop-timed", "rejoin-stop-associating", "rejoin-stop-completed"):
+            for ppm in (-850, 0, 950):
+                data = quiet(action, ppm)
+                result = untraced(**data)
+                self.assertEqual(set(result), {"stop_us", "duration_us", "sample_to_stop_us",
+                                               "leave_to_stopped_ms", "auth_to_stop_ms"})
+                self.assertEqual(result["stop_us"], data["timing"]["stop_us"])
+                self.assertEqual(result["duration_us"], 100_000)
+                self.assertEqual(result["sample_to_stop_us"], None if action == "stop-timed" else 200)
+                for key, delay in (("leave_to_stopped_ms", 67), ("auth_to_stop_ms", 40)):
+                    if key == "auth_to_stop_ms" and action == "stop-timed":
+                        self.assertIsNone(result[key])
+                        continue
+                    lo, hi = result[key]
+                    self.assertLessEqual(lo, delay * (1 + ppm / MS))
+                    self.assertGreaterEqual(hi, delay * (1 + ppm / MS))
+                    self.assertLess(hi - lo, 3)
+
+    def test_associating_without_second_authorization(self):
+        data = quiet()
+        del data["events"][2:]
+        result = untraced(**data)
+        self.assertIsNone(result["auth_to_stop_ms"])
+        self.assertIsNone(result["leave_to_stopped_ms"])
+        self.assertEqual(result["sample_to_stop_us"], 200)
+
+    def test_late_reports_keep_their_sign(self):
+        data = quiet()
+        for row in data["events"][2:]:
+            row[1] += 100 * MS
+        result = untraced(**data)
+        self.assertLess(result["auth_to_stop_ms"][1], 0)
+        self.assertLess(result["leave_to_stopped_ms"][1], 0)
+
+    def test_unpaired_or_wrong_round(self):
+        data = quiet()
+        a, b, c, d = data["events"]
+        for action, events in [("stop-timed", [a, b, c, d]), ("rejoin-stop-completed", [a, b]),
+                               ("rejoin-stop-associating", [a, b, c]), ("unknown", [a, b])]:
+            with self.assertRaises(ValueError):
+                untraced(**dict(quiet(action), events=events))
+        for events in [[], [a], [a, b, d, c], [a, b, c, ["leave", c[1]]],
+                       [["join", data["before"][0][0]], b, c, d],
+                       [a, ["leave", data["before"][-1][-1]], c, d],
+                       [a, b, c, ["leave", data["cutoff_ns"]]],
+                       [a, b, c, ["leave", d[1], "other"]]]:
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                untraced(**dict(data, events=events))
+
+    def test_bad_timing_fields(self):
+        data = quiet()
+        timing = data["timing"]
+        start = timing["stop_us"]
+        for key, value in (("stop_us", True), ("stop_us", data["before"][-1][1] // 1000),
+                           ("stopped_us", start), ("stopped_us", data["after"][0][1] // 1000),
+                           ("supplicant_us", start + 1), ("supplicant_us", start - 1_000_000),
+                           ("supplicant_us", data["before"][-1][1] // 1000),
+                           ("elapsed_ms", 60_000), ("polls", 0), ("polls", 12_001),
+                           ("issue_us", 1_000_000), ("issue_us", -1), ("issue_us", 201),
+                           ("elapsed_ms", 945), ("extra", "other")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                untraced(**dict(data, timing=timing | {key: value}))
+        for bad in (None, {}, quiet("stop-timed")["timing"]):
+            with self.assertRaises(ValueError):
+                untraced(**dict(data, timing=bad))
+        with self.assertRaises(ValueError):
+            untraced(**dict(quiet("stop-timed"), timing=timing))
+
+    def test_offline_interval_and_clock_uncertainty(self):
+        data = quiet()
+        with self.assertRaises(ValueError):
+            untraced(**dict(data, cutoff_ns=data["cutoff_ns"] - 400 * MS))
+        shift = 30_000 * MS
+        for key, delta in (("before", -shift), ("after", shift)):
+            data[key] = [[n + delta for n in row] for row in data[key]]
+        data["cutoff_ns"] += shift
+        with self.assertRaises(ValueError):
+            untraced(**data)
 
 
 class TestAPReport(unittest.TestCase):

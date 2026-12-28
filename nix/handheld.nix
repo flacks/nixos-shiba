@@ -159,6 +159,14 @@ rec {
   stableWlanLeaveKernel = stableWlanRejoinKernel.overrideAttrs (old: {
     postPatch = old.postPatch + ''
       patch -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-disconnect-complete.patch}
+      patch -p1 --fuzz=0 < ${../pkgs/bcm4398/cfg80211-queued-disconnect.patch}
+    '';
+  });
+  # USB test without the caller tags, driver recorder or completion log.
+  stableWlanQueueKernel = stableWlanClientKernel.overrideAttrs (old: {
+    postPatch = old.postPatch + ''
+      patch -p1 --fuzz=0 < ${../pkgs/bcm4398/cfg80211-leave.patch}
+      patch -p1 --fuzz=0 < ${../pkgs/bcm4398/cfg80211-queued-disconnect.patch}
     '';
   });
   wlanAwakeKernel = import ./handheld-v4.nix {

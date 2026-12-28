@@ -1,0 +1,50 @@
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -1627,17 +1627,26 @@
+ 	}
+ }
+
++static void __cfg80211_leave(struct cfg80211_registered_device *rdev,
++			     struct wireless_dev *wdev, int link_id,
++			     bool going_down)
++{
++	ASSERT_RTNL();
++
++	/* NAN_DATA interfaces must be closed before stopping NAN */
++	cfg80211_close_dependents(rdev, wdev);
++
++	guard(wiphy)(&rdev->wiphy);
++
++	if (going_down)
++		shiba_complete_disconnect(wdev);
++	cfg80211_leave_locked(rdev, wdev, link_id);
++}
++
+ void cfg80211_leave(struct cfg80211_registered_device *rdev,
+ 		    struct wireless_dev *wdev, int link_id)
+ {
+-	ASSERT_RTNL();
+-
+-	/* NAN_DATA interfaces must be closed before stopping NAN */
+-	cfg80211_close_dependents(rdev, wdev);
+-
+-	guard(wiphy)(&rdev->wiphy);
+-
+-	cfg80211_leave_locked(rdev, wdev, link_id);
++	__cfg80211_leave(rdev, wdev, link_id, false);
+ }
+
+ void cfg80211_stop_link(struct wiphy *wiphy, struct wireless_dev *wdev,
+@@ -1808,10 +1817,10 @@
+ 		}
+ 		break;
+ 	case NETDEV_GOING_DOWN:
+-		cfg80211_leave(rdev, wdev, -1);
++		__cfg80211_leave(rdev, wdev, -1, true);
+ 		scoped_guard(wiphy, &rdev->wiphy) {
+ 			cfg80211_remove_links(wdev);
+-			/* since we just did cfg80211_leave() nothing to do there */
++			/* since we just did __cfg80211_leave() nothing to do there */
+ 			wiphy_work_cancel(wdev->wiphy, &wdev->disconnect_wk);
+ 		}
+ 		break;

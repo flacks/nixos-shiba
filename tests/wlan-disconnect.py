@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Compile the USB observer's disconnect helper against a synthetic event queue."""
+"""Compile the shared disconnect helper against a synthetic event queue."""
 
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-PATCH = Path(__file__).resolve().parents[1] / "pkgs/bcm4398/shiba-disconnect-complete.patch"
+PATCH = Path(__file__).resolve().parents[1] / "pkgs/bcm4398/cfg80211-queued-disconnect.patch"
 STUB = r"""
 #include <assert.h>
 #include <stdbool.h>

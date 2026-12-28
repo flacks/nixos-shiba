@@ -69,6 +69,14 @@ class Rejoin(unittest.TestCase):
             path.exists.return_value = False
         self.s.defaults.return_value = []
 
+    def test_timed_stop_keeps_current_connection_until_shutdown(self):
+        self.stopping()
+        self.assertEqual(cycle(self.s, mode="--stop-timed"),
+                         dict(ok=True, stop_us=12000, stopped_us=53000))
+        self.assertFalse(self.commands)
+        self.s.reconnect.assert_not_called()
+        self.s.stop.assert_called_once_with()
+
     def test_service_stop_without_waiting_for_dhcp(self):
         self.stopping()
         result = cycle(self.s, mode="--stop")
@@ -86,6 +94,65 @@ class Rejoin(unittest.TestCase):
         self.s.reconnect.assert_called_once_with()
         self.s.stop.assert_called_once_with()
         self.assertFalse(self.commands)
+
+    def untraced_stop(self, mode, *statuses):
+        self.stopping()
+        self.clock.clock_gettime_ns.side_effect = [11_000_999, 12_000_000, 53_000_000]
+        replies = iter((self.state, *statuses))
+        self.s.ctl.side_effect = lambda cmd: next(replies) if cmd == b"STATUS" else self.reply(cmd)
+        return cycle(self.s, mode=mode)
+
+    def test_stop_at_associating_without_trace(self):
+        result = self.untraced_stop("--stop-associating", b"wpa_state=SCANNING\n",
+                                   b"id=0\nwpa_state=ASSOCIATING\nother=private\n")
+        self.assertEqual(result, dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
+                                     supplicant_us=11000, stop_us=12000, stopped_us=53000))
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+        self.s.associated.assert_not_called()
+        self.s.stop.assert_called_once_with()
+
+    def test_stop_at_completed_without_trace(self):
+        result = self.untraced_stop("--stop-completed", b"wpa_state=ASSOCIATING\n",
+                                   b"wpa_state=COMPLETED\n")
+        self.assertEqual(result, dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
+                                     supplicant_us=11000, stop_us=12000, stopped_us=53000))
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+        self.s.stop.assert_called_once_with()
+        self.assertEqual(self.s.ready.call_count, 1)
+
+    def test_associating_refuses_late_state_without_retry(self):
+        for status in (b"ASSOCIATED", b"4WAY_HANDSHAKE", b"GROUP_HANDSHAKE", b"COMPLETED"):
+            self.commands.clear()
+            self.clock.monotonic_ns.side_effect = [0, 1, 2]
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                self.untraced_stop("--stop-associating", b"wpa_state=" + status + b"\n")
+            self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+        self.s.stop.assert_not_called()
+
+    def test_untraced_stop_requires_unique_state(self):
+        for mode in ("--stop-associating", "--stop-completed"):
+            for status in (b"", b"FAIL\n", b"wpa_state=UNKNOWN\n",
+                           b"wpa_state=ASSOCIATING\nwpa_state=COMPLETED\n",
+                           b"wpa_state=COMPLETED\n" * 2, b"wpa_state=ASSOCIATING\n" * 2):
+                self.clock.monotonic_ns.side_effect = [0, 1, 2]
+                with self.subTest(mode=mode, status=status), self.assertRaises(ValueError):
+                    self.untraced_stop(mode, status)
+        self.s.stop.assert_not_called()
+
+    def test_untraced_stop_requires_prompt_trigger(self):
+        self.clock.monotonic_ns.side_effect = [0, 60_000_000_000]
+        with self.assertRaises(ValueError):
+            self.untraced_stop("--stop-associating", b"wpa_state=ASSOCIATING\n")
+        self.s.stop.assert_not_called()
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
+
+    def test_untraced_stop_propagates_cleanup_failure(self):
+        self.s.ROUTED.exists.side_effect = [False, True]
+        with self.assertRaises(ValueError):
+            self.untraced_stop("--stop-completed", b"wpa_state=4WAY_HANDSHAKE\n",
+                               b"wpa_state=COMPLETED\n")
+        self.s.stop.assert_called_once_with()
+        self.assertEqual(self.commands, [b"DISCONNECT", b"RECONNECT"])
 
     def completed_stop(self, wait, *entries):
         self.stopping()
@@ -126,6 +193,9 @@ class Rejoin(unittest.TestCase):
         for mode in ("--stop-sample", "--stop-wait", "--stop-sample-wait", "--bad"):
             with self.assertRaises(ValueError):
                 cycle(self.s, mode=mode)
+        for mode in ("--stop-associating", "--stop-completed"):
+            with self.assertRaises(ValueError):
+                cycle(self.s, Mock(), mode=mode)
         self.assertFalse(self.commands)
 
     def test_pending_stop_requires_fresh_connect(self):

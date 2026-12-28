@@ -561,6 +561,89 @@ queries around each stop on the second boot. The counts cannot
 establish how often the race occurs or rule out later notifications.
 Both changes remain confined to temporary USB kernels.
 
+#### Shutdown without the driver recorder
+
+Use `$profile.stableWlanQueueKernel` in the [7.3.11 USB procedure](#linux-7311-on-the-installed-root).
+This builds the installed client with the [same queue helper](../pkgs/bcm4398/cfg80211-queued-disconnect.patch)
+and a [call from interface shutdown](../pkgs/bcm4398/cfg80211-leave.patch).
+It omits the driver recorder, caller tags and completion log. Keep
+`--defer-wifi`. Check that the running kernel matches the chosen image,
+the startup service is masked and `/sys/kernel/shiba_wifi_rejoin` is absent.
+The workstation relay requires explicit kernel and station tool paths.
+Use the relay from this checkout and the station tools already on the
+handset, as in the [temporary boot workflow](wlan-profile.md#station-on-a-temporary-usb-boot).
+
+```sh
+station() {
+    python3 -IB tools/shiba-wifi.py run "$@" --tools "$tools" --kernel "$kernel"
+}
+```
+
+Use the [isolated AP](#timing-ap-departures) and activate the radio once.
+For each round run `station online`, verify the authorized peer and pass
+TCP traffic both ways. Choose one stop operation per round.
+
+| Operation | When the worker calls the normal station stop routine |
+| --- | --- |
+| `station stop-timed` | On the existing connection after traffic |
+| `station rejoin-stop-associating` | After disconnect and reconnect, at the first observed `ASSOCIATING` state |
+| `station rejoin-stop-completed` | After disconnect and reconnect, at the first observed `COMPLETED` state |
+
+The worker checks that the old connection and lease are gone before
+requesting a reconnect. A missed association window fails the sample.
+Check the station state before retrying. After a successful stop, verify
+the same interface is down, the lease, routes and DNS have cleared and
+the AP station table is empty. Allow at least ten seconds for a late
+departure before starting another round. Deactivate after the last stop.
+
+The phone times the full stop in microseconds on `CLOCK_BOOTTIME`.
+The reconnect operations also report when the supplicant state was
+observed. The service can spend up to a second in its polling loop
+before starting cleanup. A short interval from AP departure to stop
+completion helps distinguish a late service response from the earlier
+stall after departure. These timings cannot count driver requests or
+establish the exact firmware state when the service acts.
+
+Use `python3 -IB tools/shiba-wlan-ap-report.py --untraced` with the same
+AP events, clock exchanges and cutoff as the [timing procedure](#timing-ap-departures).
+Replace the driver report with `action` (the operation name without
+`station`) and `timing` (the worker's JSON result including any
+supplicant timestamp). Positive `leave_to_stopped_ms` bounds put the
+AP departure before stop completion. If the AP never authorized the
+pending reconnect, the report leaves this field null.
+
+#### Untraced queue results
+
+One 7.3.11 USB boot ran all nine rounds on the same interface with
+one radio activation. Each started with a fresh connection, DHCP and
+bidirectional TCP. Interface error and drop counters stayed zero. Every
+stop cleared the local station state and left the AP station table
+empty, both on the initial check and at least ten seconds later.
+
+The last column bounds the time from receipt of the final departure
+report to the worker finishing its stop. For a reconnect, only the
+second departure counts.
+
+| Round | Trigger | Sample to stop, µs | Full service stop, ms | After AP departure, ms |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | After traffic | — | 1352.377 | 277.802–278.839 |
+| 2 | Associating | 93 | 326.311 | No second authorization |
+| 3 | Completed | 409 | 922.977 | 285.568–286.629 |
+| 4 | After traffic | — | 986.514 | 281.875–282.922 |
+| 5 | Completed | 386 | 1159.771 | 256.588–257.587 |
+| 6 | Associating | 172 | 967.278 | 298.330–299.335 |
+| 7 | Completed | 471 | 574.225 | 286.330–287.279 |
+| 8 | Associating | 396 | 528.893 | 291.085–292.248 |
+| 9 | After traffic | — | 1325.308 | 340.615–341.568 |
+
+In rounds 6 and 8 the AP reported authorization 121.595–124.535 ms
+and 133.867–136.088 ms after the stop request respectively. Both
+connections then left. Three full stops exceeded one second. In all
+three the worker finished within 342 ms of the final AP departure
+report. This run did not reproduce the earlier long delay after
+departure. It covers one handset and one isolated AP with suspend
+disabled. The installed client still uses its original shutdown path.
+
 #### Shutdown timing on 7.3.11
 
 On the first USB boot all three station stops completed after firmware

@@ -72,6 +72,11 @@ class Relay(unittest.TestCase):
         wifi["paired_paths"](args, pair)
         self.assertIsNone(args.firmware)
         self.assertIsNone(args.regdb)
+        for op in ("stop-timed", "rejoin-stop-associating", "rejoin-stop-completed"):
+            with self.assertRaises(ValueError):
+                wifi["paired_paths"](command(operation=op, country=None), pair)
+            wifi["paired_paths"](command(operation=op, country=None, kernel=self.root,
+                                         tools=self.root), pair)
         with self.assertRaises(FileNotFoundError):
             wifi["paired_paths"](command(), pair)
         for options in (dict(country=None), dict(operation="stop"), dict(kernel=self.root),
@@ -183,6 +188,53 @@ class Relay(unittest.TestCase):
                     self.early(dict(data, supplicant_us=value), operation=op)
             self.assertEqual(self.early(data, operation=op)["supplicant_us"], 980000)
             self.assertTrue(self.endpoint.call_args.args[0][-1].endswith(" --" + mode))
+        self.get.assert_not_called()
+
+    def test_timed_stop_guard_and_report(self):
+        data = dict(ok=True, stop_us=1000, stopped_us=8000)
+        with self.assertRaises(ValueError):
+            self.early(data, operation="stop-timed")
+        for bad in [dict(data, polls=1), dict(data, stopped_us=1000)]:
+            with self.assertRaises(ValueError):
+                self.early(bad, marker=b"", operation="stop-timed")
+        self.assertEqual(self.early(data, marker=b"", operation="stop-timed"),
+                         dict(stop_us=1000, stopped_us=8000))
+        self.assertTrue(self.endpoint.call_args.args[0][-1].endswith(str(CLIENT) + " --stop-timed"))
+        self.get.assert_not_called()
+
+    def test_untraced_stop_guards_and_timestamps(self):
+        data = dict(ok=True, polls=2, elapsed_ms=11, issue_us=40,
+                    supplicant_us=81000, stop_us=81200, stopped_us=381200)
+        for mode in ("stop-associating", "stop-completed"):
+            action = "rejoin-" + mode
+            with self.assertRaises(ValueError):
+                self.early(data, operation=action)
+            self.assertEqual(self.endpoint.call_count, 1)
+            for bad in (dict(data, supplicant_us=0), dict(data, supplicant_us=True),
+                        dict(data, supplicant_us=81201), dict(data, other="private"),
+                        dict(data, elapsed_ms=90), dict(data, issue_us=201),
+                        dict(data, stopped_us=data["stop_us"]),
+                        {k: v for k, v in data.items() if k != "supplicant_us"}):
+                with self.subTest(mode=mode, bad=bad), self.assertRaises(ValueError):
+                    self.early(bad, marker=b"", operation=action)
+            result = self.early(data, marker=b"", operation=action)
+            self.assertEqual(result, {k: v for k, v in data.items() if k != "ok"})
+            command, worker = self.endpoint.call_args.args
+            self.assertIn("test ! -e /sys/kernel/shiba_wifi_rejoin", command[-1])
+            self.assertIn('test -z "$(cat /sys/power/state)"', command[-1])
+            self.assertIn('shiba-wifi-boot.service -p LoadState --value)" = masked', command[-1])
+            self.assertTrue(command[-1].endswith(str(CLIENT) + " --" + mode))
+            self.assertEqual(worker, Path(wifi["__file__"]).with_name("shiba-wlan-rejoin.py").read_bytes())
+        self.get.assert_not_called()
+
+    def test_untraced_stop_rejects_unsafe_kernel(self):
+        config = self.root / "config"
+        original = config.read_bytes()
+        for option in (b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y", b"CONFIG_SUSPEND=y"):
+            config.write_bytes(original + option + b"\n")
+            with self.assertRaises(ValueError):
+                self.early({}, marker=b"", operation="rejoin-stop-associating")
+            self.assertEqual(self.endpoint.call_count, 1)
         self.get.assert_not_called()
 
     def test_wait_stop_report(self):

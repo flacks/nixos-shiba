@@ -55,9 +55,7 @@ def clock(before, after):
     return window
 
 
-def report(stop, events, before, after, cutoff_ns, *, supplicant_us=UNSET):
-    """Use the validated driver report and one round of live hostapd events."""
-    window = clock(before, after)
+def event_stamps(events, before, cutoff_ns):
     number(cutoff_ns, 1)
     require(isinstance(events, list) and 2 <= len(events) <= 4)
     stamps = []
@@ -67,6 +65,64 @@ def report(stop, events, before, after, cutoff_ns, *, supplicant_us=UNSET):
         require((not stamps or stamps[-1] < stamp) and stamp <= cutoff_ns)
         stamps.append(stamp)
     require(before[-1][2] < stamps[1])
+    return stamps
+
+
+def interval(lo, hi):
+    # Round outwards to a microsecond. Bounds apply to line arrival,
+    # not the earlier radio transmission or hostapd's processing time.
+    return [lo // 1000 / 1000, (hi + 999) // 1000 / 1000]
+
+
+def untraced(action, timing, events, before, after, cutoff_ns):
+    """Compare a timed service stop with AP events without driver timestamps."""
+    window = clock(before, after)
+    stamps = event_stamps(events, before, cutoff_ns)
+    require(stamps[0] < before[0][0] and stamps[-1] < cutoff_ns)
+    counts = {"stop-timed": (2,), "rejoin-stop-associating": (2, 4),
+              "rejoin-stop-completed": (4,)}
+    require(isinstance(action, str) and action in counts and len(stamps) in counts[action])
+    keys = {"stop_us", "stopped_us"}
+    if action != "stop-timed":
+        keys.update(("polls", "elapsed_ms", "issue_us", "supplicant_us"))
+    require(isinstance(timing, dict) and set(timing) == keys)
+    start, end = number(timing["stop_us"], 1), number(timing["stopped_us"], 1)
+    require(before[-1][1] < start * 1000 < end * 1000 < after[0][1])
+    stop, stopped = window(start), window(end)
+    if action == "stop-timed":
+        require(stamps[1] >= stop[0])
+    require(cutoff_ns - stopped[1] >= 10_000_000_000)
+    bounds = [stop, stopped]
+    gap = None
+    if action != "stop-timed":
+        require(number(timing["polls"], 1) <= 12_000 and number(timing["issue_us"]) < 1_000_000)
+        sample = number(timing["supplicant_us"], 1)
+        elapsed = number(timing["elapsed_ms"])
+        require(elapsed < 60_000 and elapsed * 1000 < sample)
+        require(before[-1][1] < sample * 1000 and timing["issue_us"] <= start - sample < 1_000_000)
+        # Both intervals start after the clock exchange and are truncated.
+        # Allow for the last fractional microsecond of the stop timestamp.
+        measured_us = elapsed * 1000 + timing["issue_us"]
+        require(before[-1][1] + measured_us * 1000 < (start + 1) * 1000)
+        gap = start - sample
+        bounds.append(window(sample))
+    require(max(hi - lo for lo, hi in bounds) <= 40_000_000)
+
+    # Two events during reconnect describe only the initial departure.
+    # A later authorization may be reported after the stop was requested.
+    leave = auth = None
+    if action == "stop-timed" or len(stamps) == 4:
+        leave = interval(stopped[0] - stamps[-1], stopped[1] - stamps[-1])
+    if len(stamps) == 4:
+        auth = interval(stop[0] - stamps[2], stop[1] - stamps[2])
+    return dict(stop_us=start, duration_us=end - start, sample_to_stop_us=gap,
+                leave_to_stopped_ms=leave, auth_to_stop_ms=auth)
+
+
+def report(stop, events, before, after, cutoff_ns, *, supplicant_us=UNSET):
+    """Use the validated driver report and one round of live hostapd events."""
+    window = clock(before, after)
+    stamps = event_stamps(events, before, cutoff_ns)
 
     require(isinstance(stop, dict) and stop.get("online") is False)
     attempts = stop.get("attempts")
@@ -85,11 +141,6 @@ def report(stop, events, before, after, cutoff_ns, *, supplicant_us=UNSET):
         require(stamps[2] >= window(connect)[0])
     offline_ns = cutoff_ns - window(end)[1]
     require(offline_ns >= 10_000_000_000)
-
-    def interval(lo, hi):
-        # Round outwards to a microsecond. Bounds apply to line arrival,
-        # not the earlier radio transmission or hostapd's processing time.
-        return [lo // 1000 / 1000, (hi + 999) // 1000 / 1000]
 
     def until_leave(bounds):
         lo, hi = bounds
@@ -131,6 +182,8 @@ if __name__ == "__main__":
     try:
         raw = sys.stdin.buffer.read(32769)
         require(len(raw) <= 32768)
-        print(json.dumps(report(**json.loads(raw))))
+        require(sys.argv[1:] in ([], ["--untraced"]))
+        reader = untraced if sys.argv[1:] else report
+        print(json.dumps(reader(**json.loads(raw))))
     except (TypeError, ValueError, RecursionError):
         sys.exit("Invalid station stop or AP observation")
