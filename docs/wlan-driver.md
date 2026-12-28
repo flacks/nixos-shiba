@@ -176,10 +176,10 @@ slot B restores the installed image and its provisioned Wi-Fi startup.
 
 ### Pixel 8 results
 
-Two successive USB boots of the same 7.3.11 image unlocked the installed
+Three USB boots of the same 7.3.11 image unlocked the installed
 LUKS2 root with KeyMint and reached systemd over USB. Each boot activated
 the radio once. The station joined, then disconnected and rejoined twice.
-All six sessions passed DHCP, routing, DNS, HTTPS and LAN traffic in both
+All nine sessions passed DHCP, routing, DNS, HTTPS and LAN traffic in both
 directions. The Wi-Fi interface reported zero errors and drops before
 and after each transfer.
 
@@ -187,11 +187,28 @@ and after each transfer.
 | --- | --- | --- |
 | First | 378.9, 379.3, 406.3 | 400.4, 418.0, 442.9 |
 | Second | 411.7, 413.5, 409.4 | 412.0, 430.9, 425.1 |
+| Third | 416.2, 410.6, 409.3 | 426.6, 391.8, 427.8 |
 
 Each entry is the receiver rate for one four-second iperf3 run, in
 join and reconnect order. The test kept the system awake and used the
 same network throughout. It covers station reconnects with the radio
 powered. Suspend and repeated PCIe power cycles need separate tests.
+
+Both returns to the provisioned slot B image passed unattended unlock
+and automatic Wi-Fi startup. All 36 checked boot ranges and the slot
+flags matched before and after the trials. Median throughput was lower
+on the new USB boots (409 Mbit/s out and 425 Mbit/s in) than on the
+two storage boots (568 out and 870 in across seven samples). Restarting
+the station with the workstation profile on B still gave 858 and 886
+Mbit/s in. This leaves both kernel version and boot method as variables.
+
+The third USB boot and the following storage boot reported the same
+receive link rate and similar signal after traffic. All nine CPUs were
+online and the interrupt affinities matched. CPU 0 was busy for 71–72%
+of each sampled USB interval and 53% of the sampled storage interval.
+These intervals include station checks and both traffic directions.
+Measure CPU work per packet separately in each direction before drawing
+conclusions about the cause.
 
 ## Station results on the Pixel 8
 
