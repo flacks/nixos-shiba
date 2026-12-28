@@ -6,10 +6,10 @@ Google Pixel 8 ("Shiba", Zuma/Tensor G3). The kernel source is in
 
 ## Where it stands
 
-The [handheld profile](docs/handheld.md) has booted the installed NixOS
-system from internal storage on the development Pixel. A normal restart
-loaded the kernel and embedded initrd from `boot_b`. The encrypted root
-and the installed generation live on `nixos-root`.
+The development Pixel boots [Linux 7.3.11 from confirmed slot B](docs/handheld.md#updating-the-installed-wi-fi-kernel-to-7311)
+with automatic KeyMint unlock and Wi-Fi startup. The kernel and embedded
+initrd live in `boot_b`. The encrypted root and installed NixOS generation
+live on `nixos-root`. The installed kernel keeps system suspend disabled.
 
 - Stage 1 checks the provisioned layout, grants writes to `nixos-root`,
   and offers a Goodix touch keyboard and authenticated USB SSH for LUKS.
@@ -61,14 +61,11 @@ and the installed generation live on `nixos-root`.
   7.3.11 checked 40,219 full batches before bulk free without detecting
   a changed pointer. The observer stops before the lock is released.
   Keep experimental radio power cycling and freezer tests on a RAM root.
-  The [7.3.11 handheld kernel](docs/wlan-driver.md#linux-7311-on-the-installed-root)
-  boots the installed encrypted root over USB with automatic KeyMint
-  unlock. Test Wi-Fi with the explicit station paths while the provisioned
-  startup service is pinned to the storage kernel. Both profiles allow
-  one radio activation per boot and keep suspend disabled.
-  [Matched USB tests](docs/wlan-driver.md#matched-usb-boots-on-rc7-and-7311)
-  measured similar receive throughput on both kernels. The rc7 storage
-  boots were more than twice as fast in the same test.
+  The [7.3.11 storage tests](docs/wlan-driver.md#linux-7311-storage-performance)
+  measured median TCP rates of 632 Mbit/s sent and 905 Mbit/s received
+  over seven pairs on three boots. The same image booted over USB
+  received 417 Mbit/s. Compare driver changes with the same boot method.
+  The installed kernel permits one radio activation per boot.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8

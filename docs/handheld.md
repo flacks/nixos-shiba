@@ -712,6 +712,62 @@ Android slot available and retain an independent recovery image. The
 paired USB loader checks for A before restarting NixOS and again in
 fastboot.
 
+### Updating the installed Wi-Fi kernel to 7.3.11
+
+This update started with confirmed NixOS B selected and successful
+GrapheneOS A available for recovery. The two vendor boot partitions
+already matched the expected release. The earlier vendor repair and
+slot selection were specific to the [initial Wi-Fi installation](#wi-fi-storage-trial).
+
+We checked the 36 boot ranges against both releases twice, saved a
+private 64 MiB copy of the previous B partition and checked its digest
+against the phone. To reconstruct the full image, take the installed
+prefix and append the verified suffix starting at the prefix length.
+In this case the suffix still matched the original factory image.
+Restoring just the shorter rc7 prefix after the upgrade would leave
+part of the new payload in the partition.
+
+For the [new client](wlan-driver.md#linux-7311-on-the-installed-root)
+we omitted `--defer-wifi` and retained the same installed generation.
+Two builds matched. On the first USB boot we checked the running
+kernel notes and tested Wi-Fi before [moving the handset profile](wlan-profile.md#move-the-same-network-to-a-new-client-kernel).
+On the second, KeyMint opened the root and the provisioned station
+joined without input. A station restart obtained a new lease and
+passed traffic in both directions. The 36 ranges still matched.
+
+Fastboot accepted the same 29,523,968-byte image for `boot_b`.
+B remained active and its success flag cleared with three attempts.
+The A flags stayed unchanged. We requested a normal boot from storage.
+
+The bootloader charged one attempt to B. It reported a hash mismatch
+for `boot_b` against the stock Android descriptor, as expected with a
+development image on this unlocked handset. KeyMint opened the root,
+and the station joined on its own. Two reads matched the expected
+36 ranges, including the full B image with its original suffix.
+The first storage boot left `fastboot_ok` set, unlike the earlier
+installation that selected B from A. Both boots had two attempts
+left and the success bit clear. Use the bootloader trace, kernel notes
+and partition readback to identify the boot path. The flag alone
+cannot distinguish a USB boot from a storage boot.
+
+Only after the traffic, reconnect and signed readback checks passed
+did we start the separate rc7 [maintenance kernel](#manual-b-confirmation-experiment)
+over USB. B still had two attempts. This boot required the recovery
+passphrase. The two fresh 8 KiB reads matched, the dry run left all
+bytes intact, and the kernel accepted the single B confirmation.
+Both immediate readbacks differed from the backup only in byte 53,
+which changed from `0x0c` to `0x0e`. This disables retry-based fallback.
+The normal 7.3.11 build has no confirmation interface.
+
+Two subsequent normal restarts reached 7.3.11 with no input, one from
+maintenance and one with Wi-Fi still connected. Both passed KeyMint
+unlock, automatic association, a 1 MiB USB echo, kernel notes, the
+display and touch checks, and [bidirectional LAN traffic](wlan-driver.md#linux-7311-storage-performance).
+Two readbacks per boot matched all 36 expected ranges and an idle
+update state. Both slots stayed successful. B remained active with
+two attempts recorded. The workstation pairing now points to this
+build. System suspend stays disabled on the installed kernel.
+
 ### Manual B confirmation experiment
 
 On this phone the flags at offset 53 were `0x04` after the first normal

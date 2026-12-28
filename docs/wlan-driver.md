@@ -254,8 +254,37 @@ All eight sessions passed DHCP, routing, DNS, HTTPS and both TCP
 directions. No transfer added an interface error or drop. The opening
 storage session already had one receive drop. The final boot restored
 automatic unlock and Wi-Fi. All 36 boot ranges, slot flags and saved
-station files matched. Qualify 7.3.11 from storage before using its
-USB rates to set a throughput target.
+station files matched.
+
+### Linux 7.3.11 storage performance
+
+The [storage upgrade](handheld.md#updating-the-installed-wi-fi-kernel-to-7311)
+used the same unmasked client image for two USB boots and the subsequent
+boots from B. The first USB boot used a workstation profile. The second
+started Wi-Fi automatically from the encrypted root, as did the first
+storage boot. We kept USB-Cereal connected and used the same peer
+and four-second TCP transfers as above. Values are receiver rates in
+Mbit/s, in test order.
+
+| Boot | Pixel to peer | Peer to Pixel |
+| --- | --- | --- |
+| USB, manual start | 432, 411 | 415, 420 |
+| USB, automatic start | 445, 392 | 411, 431 |
+| Storage, first start | 635, 640, 657 | 921, 904, 923 |
+| Storage, after confirmation | 622, 625, 599 | 869, 909, 886 |
+| Storage, restarted while connected | 632 | 905 |
+
+Median send and receive rates were **632 and 905 Mbit/s** over the
+seven storage pairs and **421 and 417 Mbit/s** over the four USB pairs.
+On the first two storage boots the second pair followed a station
+restart with the handset profile. The third followed a disconnect
+and reconnect. No pair added an interface error or drop. Large copies
+on CPUs 0, 4 and 8 reached 7.61 / 11.43 / 11.77 GB/s on the first
+storage boot and 8.07 / 11.88 / 12.10 GB/s after confirmation.
+
+The higher receive rates returned with the storage boot on 7.3.11.
+These short LAN tests establish a baseline for this handset and peer.
+The reason for the performance difference between boot methods remains open.
 
 ## Station results on the Pixel 8
 

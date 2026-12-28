@@ -45,8 +45,10 @@ tools=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-sta
 regdb=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-wireless-regdb)
 ```
 
-Set `kernel` to the exact `wlanClientKernel` store output used for
-the [USB trial](wlan-driver.md). Use the [verified factory data](wlan-firmware.md)
+Set `kernel` to the exact client kernel store output used for the
+[USB trial](wlan-driver.md). For the 7.3.11 handheld build, use
+`stableWlanClientKernel`. The rc7 build uses `wlanClientKernel`.
+Use the [verified factory data](wlan-firmware.md)
 to prepare `$private/firmware` on the workstation. Keep that directory
 and the saved profile outside the Nix store.
 
@@ -305,6 +307,49 @@ This removes only the handset installation. It leaves the system's
 shared credential key in place. `shiba-wifi forget` deletes only the
 workstation credential. To change the network, save a new profile
 and provision again on a fresh client boot.
+
+### Move the same network to a new client kernel
+
+The handset checks the digest of the running kernel notes before
+decrypting its credential. A configuration hash alone cannot identify
+the build. Keep the old workstation pairing, the encrypted workstation
+profile, and a verified copy of the **entire** previous boot partition
+until the new storage boot has passed. Keep USB management connected.
+
+1. On the old kernel, use the removal sequence above with the old
+   pairing. This step interrupts Wi-Fi. Leave the workstation profile
+   in place.
+2. Test the new image over USB with the installed encrypted root.
+   For 7.3.11, build the [handheld client](wlan-driver.md#linux-7311-on-the-installed-root)
+   **without** `--defer-wifi`. Provisioning requires systemd to load
+   the boot unit. The deferred image masks it for the entire boot.
+3. Use the `station` shell function above with the **new** kernel path.
+   Check the public closures on the handset again. The commands below
+   assume the same verified firmware and a handset in the US.
+
+   ```sh
+   station activate --country US --firmware "$private/firmware" --regdb "$regdb"
+   station online
+   station reconnect
+   # Verify traffic before stopping the station.
+   station stop
+   station provision --country US --firmware "$private/firmware" --regdb "$regdb"
+   station deactivate
+   ```
+
+4. Boot the exact new image over USB again. Check autonomous association
+   and traffic, then run `station cycle` and repeat the checks. This uses
+   the profile stored on the phone. The paired USB loader requires A
+   selected. The [confirmed B upgrade](handheld.md#updating-the-installed-wi-fi-kernel-to-7311)
+   kept B selected throughout and used a separate temporary boot path.
+5. After the storage upgrade, update the [workstation pairing](wlan-boot.md#pair-the-two-images)
+   together with its `kernel` store link. Check `shiba-boot --wlan-client --check`
+   offline and `shiba-wifi run status` on the live system. Keep the USB
+   recovery image independent of the installed kernel.
+
+If reverting, remove the new handset profile before provisioning the
+previous kernel again. Restoring the boot partition alone leaves the
+new kernel digest on the encrypted root.
 
 ### Recovery on the ordinary kernel
 
