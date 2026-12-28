@@ -46,9 +46,9 @@ regdb=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-wir
 ```
 
 Set `kernel` to the exact client kernel store output used for the
-[USB trial](wlan-driver.md). For the 7.3.11 handheld build, use
-`stableWlanClientKernel`. For the [temporary Phosh button test](phosh.md#power-and-volume-buttons-with-wi-fi),
-use `stableWlanKeysKernel` instead. Existing profiles provisioned before the queued
+[USB trial](wlan-driver.md). The 7.3.11 handheld builds use
+`stableWlanClientKernel` or, for [Phosh with side buttons](phosh.md#power-and-volume-buttons-with-wi-fi),
+`stableWlanKeysKernel`. Existing profiles provisioned before the queued
 disconnect change still require `stableWlanOriginalKernel`. The service
 checks the kernel notes before reading the credential. Retain the matching
 image and pairing until the replacement has been provisioned and tested.
@@ -326,8 +326,11 @@ until the new storage boot has passed. Keep USB management connected.
    pairing. This step interrupts Wi-Fi. Leave the workstation profile
    in place.
 2. Test the new image over USB with the installed encrypted root.
-   For 7.3.11, build the [handheld client](wlan-driver.md#linux-7311-on-the-installed-root)
-   **without** `--defer-wifi`. Provisioning requires systemd to load
+   For 7.3.11, pack `stableWlanClientKernel` with
+   [`--wlan-client`](wlan-driver.md#linux-7311-on-the-installed-root) alone or
+   `stableWlanKeysKernel` with
+   [`--wlan-keys --boot-wifi`](phosh.md#pair-the-button-kernel-with-automatic-wi-fi).
+   Omit `--defer-wifi` in both cases. Provisioning requires systemd to load
    the boot unit. The deferred image masks it for the entire boot.
 3. Use the `station` shell function above with the **new** kernel path.
    Check the public closures on the handset again. The commands below

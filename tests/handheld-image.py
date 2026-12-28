@@ -42,7 +42,7 @@ kernel, ramdisk, board, layout, key = map(Path, sys.argv[-5:])
 packer = Path(__file__).resolve().parents[1] / "tools/shiba-handheld.py"
 
 
-def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, **inputs):
+def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wifi=False, extra=(), **inputs):
     parts = dict(kernel=kernel, ramdisk=ramdisk, layout=layout, public_key=key,
                  output=dest)
     parts["v4_audit" if v4 else "dtb"] = board
@@ -54,6 +54,9 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, **inputs
         defer_wifi = profile == "--wlan-keys"
     if defer_wifi:
         cmd.append("--defer-wifi")
+    if boot_wifi:
+        cmd.append("--boot-wifi")
+    cmd.extend(extra)
     for name, path in parts.items():
         cmd.extend(["--" + name.replace("_", "-"), str(path)])
     result = subprocess.run(cmd, text=True, capture_output=True)
@@ -76,8 +79,13 @@ with tempfile.TemporaryDirectory() as tmp:
     if v4:
         pack(dest, "--defer-wifi requires --wlan-client", profile="--wlan-awake", defer_wifi=True)
         pack(dest, "--wlan-keys requires --defer-wifi", profile="--wlan-keys", defer_wifi=False)
+        pack(dest, "unrecognized arguments: --b", profile="--wlan-keys", defer_wifi=False, extra=("--b",))
+        pack(dest, "--boot-wifi requires --wlan-keys", profile="--wlan-client", boot_wifi=True)
+        pack(dest, "not allowed with argument", profile="--wlan-keys", defer_wifi=True, boot_wifi=True)
         if wlan_keys:
             pack(dest, "Unexpected v4 settings", profile="--wlan-client", defer_wifi=True)
+        elif profile_name == "--wlan-client":
+            pack(dest, "Unexpected v4 settings", profile="--wlan-keys", defer_wifi=False, boot_wifi=True)
         for other in profiles:
             if other == profile_name:
                 continue
@@ -554,6 +562,13 @@ with tempfile.TemporaryDirectory() as tmp:
         command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
         masks = [x for x in command if x.startswith(b"systemd.mask=")]
         assert masks == ([b"systemd.mask=shiba-wifi-boot.service"] if wlan_keys else [])
+        if wlan_keys:
+            startup = work / "startup.img"
+            pack(startup, defer_wifi=False, boot_wifi=True)
+            suffix = b" systemd.mask=shiba-wifi-boot.service"
+            line = boot[44:1580].split(b"\0")[0]
+            assert line.endswith(suffix)
+            assert startup.read_bytes() == boot[:44] + line.removesuffix(suffix).ljust(1536, b"\0") + boot[1580:]
         if profile_name == "--wlan-client":
             deferred = work / "deferred.img"
             pack(deferred, defer_wifi=True)

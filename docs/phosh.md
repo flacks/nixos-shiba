@@ -212,7 +212,7 @@ Both use the same stage 1. Keep the paired boot image for recovery.
 
 Use the private inputs in that guide, the pinned `phone` SSH command
 above and the `lz4`, `mkbootimg` and `unpack_bootimg` tools.
-The packer requires `--defer-wifi` for this trial.
+Choose `--defer-wifi` for a temporary button test.
 It masks automatic station startup for this boot so the installed
 profile stays paired to its original kernel.
 
@@ -295,6 +295,28 @@ unchanged during all three transfers. Both error counters stayed at
 zero. Serial confirmed that the wake IRQ and shutdown errors were
 gone. Slot B restarted with automatic unlock and Wi-Fi. All 36 boot
 ranges matched. Audio volume and wake from suspend remain untested.
+
+### Pair the button kernel with automatic Wi-Fi
+
+For an upgrade, use the same kernel and stage 1 with `--boot-wifi`.
+The packer requires exactly one of the two Wi-Fi options with
+`--wlan-keys`. The images differ only in the service mask in the v4
+command line. Neither image includes the station credential or firmware.
+
+```bash
+python3 -B tools/shiba-handheld.py --wlan-keys --boot-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/wlan-keys.img"
+```
+
+Follow the [Wi-Fi profile migration](wlan-profile.md#move-the-same-network-to-a-new-client-kernel)
+in order. Keep the old kernel and workstation pairing for recovery.
+Remove the old handset profile while still running the old kernel.
+Boot `wlan-keys.img` over USB to test the station and provision it,
+then boot the same bytes over USB again to test automatic startup.
+Check the buttons, Phosh, traffic and reconnects before considering
+the [slot B upgrade](handheld.md#updating-the-installed-wi-fi-kernel-to-7311).
 
 ## Display wake on the installed Wi-Fi kernel
 

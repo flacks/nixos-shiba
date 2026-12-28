@@ -539,15 +539,17 @@ def write_legacy_kernel(stream, raw):
         block(raw[offset:offset + LEGACY_BLOCK])
 
 
-def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, maintenance=False, keymint=False,
+def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, boot_wifi=False, maintenance=False, keymint=False,
              keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
              wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     if wlan_pci_test and (wlan_host or not (development_root and wlan_release_test)):
         raise ValueError("PCI discovery requires the WLAN release profile")
-    if side_keys and wlan_client and not defer_wifi:
-        raise ValueError("--wlan-keys requires --defer-wifi")
+    if boot_wifi and (not (side_keys and wlan_client) or defer_wifi):
+        raise ValueError("--boot-wifi requires --wlan-keys without --defer-wifi")
+    if side_keys and wlan_client and not (defer_wifi or boot_wifi):
+        raise ValueError("--wlan-keys requires --defer-wifi or --boot-wifi")
     storage_follow = storage_follow or keymint_stage or development_root
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     verify_stock(json.loads(audit.read_bytes()))
@@ -608,19 +610,22 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, m
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ("kernel", "ramdisk", "layout", "public-key", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--dtb", type=Path, help="v2 display DTB")
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
-    parser.add_argument("--defer-wifi", action="store_true",
-                        help="Skip the installed kernel-bound Wi-Fi service for a USB Wi-Fi trial")
+    wifi = parser.add_mutually_exclusive_group()
+    wifi.add_argument("--defer-wifi", action="store_true",
+                      help="Skip the installed kernel-bound Wi-Fi service for a USB Wi-Fi trial")
+    wifi.add_argument("--boot-wifi", action="store_true",
+                      help="Allow automatic station startup for the --wlan-keys provisioning and storage image")
     profile.add_argument("--wlan-client", action="store_true",
                          help="USB-only Wi-Fi station with private firmware supplied after unlock")
     profile.add_argument("--wlan-keys", action="store_true",
-                         help="USB-only stable Wi-Fi client with Power and volume buttons (requires --defer-wifi)")
+                         help="Stable Wi-Fi client with Power and volume buttons (select --defer-wifi or --boot-wifi)")
     profile.add_argument("--wlan-awake", action="store_true",
                          help="exercise Wi-Fi hardware restarts on the awake installed root")
     profile.add_argument("--wlan-slab", action="store_true",
@@ -693,9 +698,11 @@ if __name__ == "__main__":
     profile.add_argument("--keymint-test", action="store_true",
                          help="USB-only v4 profile for disposable KeyMint data")
     args = parser.parse_args()
+    if args.boot_wifi and not args.wlan_keys:
+        parser.error("--boot-wifi requires --wlan-keys")
     if args.wlan_keys:
-        if not args.defer_wifi:
-            parser.error("--wlan-keys requires --defer-wifi")
+        if not (args.defer_wifi or args.boot_wifi):
+            parser.error("--wlan-keys requires --defer-wifi or --boot-wifi")
         args.wlan_client = True
         args.side_keys = True
     if args.side_keys or args.gauge:
@@ -719,7 +726,7 @@ if __name__ == "__main__":
             args.storage_probe or args.storage_first or args.storage_counter or args.storage_third or args.storage_last or args.storage_pair or args.storage_walk or args.storage_open or args.storage_missing or args.storage_fallback or args.storage_ready or args.storage_generate or args.storage_follow or args.keymint_stage or args.development_root or args.wlan_phy_test or args.wlan_retain_test or args.wlan_release_test) and not args.v4_audit:
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
-    options = dict(defer_wifi=args.defer_wifi, maintenance=args.maintenance, keymint=args.keymint,
+    options = dict(defer_wifi=args.defer_wifi, boot_wifi=args.boot_wifi, maintenance=args.maintenance, keymint=args.keymint,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,
