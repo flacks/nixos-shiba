@@ -66,6 +66,9 @@ and the installed generation live on `nixos-root`.
   unlock. Test Wi-Fi with the explicit station paths while the provisioned
   startup service is pinned to the storage kernel. Both profiles allow
   one radio activation per boot and keep suspend disabled.
+  [Matched USB tests](docs/wlan-driver.md#matched-usb-boots-on-rc7-and-7311)
+  measured similar receive throughput on both kernels. The rc7 storage
+  boots were more than twice as fast in the same test.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed
   three timed suspend-to-idle cycles. The [PCIe test](docs/ram-sleep.md#wi-fi-pcie-host)
   stopped the Wi-Fi host, put UFS into device sleep with link Hibern8

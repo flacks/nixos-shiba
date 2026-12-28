@@ -200,15 +200,62 @@ flags matched before and after the trials. Median throughput was lower
 on the new USB boots (409 Mbit/s out and 425 Mbit/s in) than on the
 two storage boots (568 out and 870 in across seven samples). Restarting
 the station with the workstation profile on B still gave 858 and 886
-Mbit/s in. This leaves both kernel version and boot method as variables.
+Mbit/s in. That comparison changed both kernel version and boot method.
 
 The third USB boot and the following storage boot reported the same
 receive link rate and similar signal after traffic. All nine CPUs were
 online and the interrupt affinities matched. CPU 0 was busy for 71–72%
 of each sampled USB interval and 53% of the sampled storage interval.
 These intervals include station checks and both traffic directions.
-Measure CPU work per packet separately in each direction before drawing
-conclusions about the cause.
+
+### Matched USB boots on rc7 and 7.3.11
+
+The large receive gap followed the boot method. With both kernels
+booted over USB, the Pixel received 425 Mbit/s on 7.3-rc7 and 421 Mbit/s
+on 7.3.11. This comparison cannot predict 7.3.11 performance from storage.
+
+We booted the two kernels in succession between normal boots of the
+confirmed rc7 slot B image. USB-Cereal stayed attached throughout.
+For the rc7 USB control we added only the Wi-Fi startup mask to the
+installed image. Both USB boots used that mask, the installed encrypted
+root, the same station tools, firmware and workstation profile, and the
+default interrupt placement. Each joined the same 5 GHz network and
+reconnected twice. The storage boots started Wi-Fi automatically.
+
+The table gives receiver rates for four-second TCP transfers to the
+same LAN peer, in Mbit/s from the Pixel's perspective. Each USB row
+shows the median of the join and two reconnects. Each storage row is
+one pair. The last column gives [16 MiB copy rates](wlan-profile.md#compare-local-performance-across-boots)
+in GB/s on CPUs 0, 4 and 8 with Wi-Fi up and the traffic test idle.
+
+| Boot order | Sent | Received | 16 MiB copies on CPUs 0 / 4 / 8 |
+| --- | ---: | ---: | ---: |
+| Storage, rc7 | 521 | 901 | 8.11 / 11.71 / 12.04 |
+| USB, rc7 | 412 | 425 | 1.98 / 2.05 / 1.98 |
+| USB, 7.3.11 | 403 | 421 | 1.96 / 2.07 / 1.96 |
+| Storage again, rc7 | 614 | 909 | 7.79 / 11.20 / 12.12 |
+
+Even before radio activation, large copies measured 1.99–2.07 GB/s
+across all three cores on both USB boots. The 16 KiB copies on CPU 8
+exceeded 31 GB/s on every boot. The [earlier same-image test](#boot-path-and-local-performance)
+also reproduced the gap without the startup mask. The measurements
+leave the memory and interconnect clock settings unknown.
+
+For both storage pairs and the first and last pairs of each USB boot,
+a sampler on CPU 6 read interface counters and `/proc/stat` roughly
+every 400 ms. We kept intervals above 100 Mbit/s in the dominant
+direction. Dividing CPU 0 busy time by the corresponding `wlan0`
+packet count gave 25.8–27.1 µs per packet sent and 26.6–27.5 µs per
+packet received on USB, versus 13.3–14.9 and 10.2–10.7 µs from storage.
+This includes all work on CPU 0. PCIe reported 2.5 GT/s ×1 at both
+ends at the start of each capture.
+
+All eight sessions passed DHCP, routing, DNS, HTTPS and both TCP
+directions. No transfer added an interface error or drop. The opening
+storage session already had one receive drop. The final boot restored
+automatic unlock and Wi-Fi. All 36 boot ranges, slot flags and saved
+station files matched. Qualify 7.3.11 from storage before using its
+USB rates to set a throughput target.
 
 ## Station results on the Pixel 8
 
@@ -1441,7 +1488,8 @@ leave the cause open. We kept the default interrupt placement and
 made no clock or voltage changes.
 
 Compare future driver revisions using the same boot method on each
-side. Test firmware startup, teardown and suspend over USB separately
+side, as in the [matched USB boots](#matched-usb-boots-on-rc7-and-7311).
+Test firmware startup, teardown and suspend over USB separately
 from throughput qualification on the installed system.
 
 ### Limits of the installed kernel
