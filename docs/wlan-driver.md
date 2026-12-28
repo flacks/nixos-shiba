@@ -554,6 +554,55 @@ with reboot. It requires a clean PCIe shutdown and one completed thaw
 before each retrain. The worker checks for a new interface index, a new
 station service invocation, Wi-Fi routing and the SSH firewall rules.
 
+#### Local socket and allocator check
+
+The [earlier fault](#device-wlun-results) occurred during a local Unix
+stream send. On the exact USB kernel, the failing instruction at
+`__alloc_skb+0xe8` cleared the first 16 bytes of `skb_shared_info`.
+The saved offset was 1,728 bytes. The preceding instructions subtracted
+320 bytes from the allocated size to get that offset. This puts the
+linear data buffer in the 2 KiB class. The reconstructed buffer started
+at the beginning of the running kernel's linear map, on a read-only
+page. The trace cannot tell us how the address arose.
+
+Use two separate USB boots with the same station tools, radio rounds
+and powered storage checks. Build and pack each with its own profile.
+
+| Kernel | Image test and packer flag | 2 KiB allocator |
+| --- | --- | --- |
+| `$profile.wlanFreezerKernel` | `--wlan-freezer` | Ordinary per-CPU cache |
+| `$profile.wlanSlabKernel` | `--wlan-slab` | SLUB consistency checks |
+
+With the variables from the preceding example, run this command before
+the first `awake-start`, after `online`, immediately after every
+`freezer-cycle` and after the final `awake-stop`.
+
+```bash
+"${wifi[@]}" skb-stream "${client[@]}"
+```
+
+The workstation checks the running kernel configuration and build ID.
+The test needs no Wi-Fi credential. It uses a local Unix stream socket
+pair and checks 4,096 round trips with one 1,500-byte `sendmsg` in
+each direction. On this build a 1,500-byte send fits in the linear
+head. Rounding up to a 64-byte boundary and adding the 320-byte
+trailer gives 1,856 bytes before rounding to the 2 KiB cache.
+
+The diagnostic kernel appends `slab_debug=F,kmalloc-2k` through its
+built-in command line. The worker checks that the target has consistency
+checking enabled, that its per-CPU sheaf capacity is zero and that
+the neighboring 1 KiB and 4 KiB caches have checks disabled. It asks
+SLUB to validate the target before and after the transfers and checks
+the kernel log and taint even if the write succeeded. The control
+requires ordinary per-CPU caching and skips both writes.
+
+Run the checks serially. Stop on failure and keep raw kernel and UART
+logs private. SLUB diagnostics can include object contents. With these
+settings, each validation walks only partial slabs. It can succeed
+when there are none to inspect. The diagnostic changes the fast path
+and timing, so a clean result cannot exclude an intermittent fault
+in the ordinary allocator.
+
 #### UFS disk queues
 
 Use the temporary USB build after automatic unlock. Before sending the
@@ -1088,6 +1137,45 @@ The panic did not recur. The counters cannot tie an individual unmap
 to a specific buffer, detect a valid-looking completion after ID reuse
 or follow a socket buffer after it leaves the table. The installed
 kernel excludes these diagnostics and keeps suspend disabled.
+
+#### Local socket results
+
+We ran the [local socket check](#local-socket-and-allocator-check) on two
+USB boots. The control reused the packet ID test's task-freezer image.
+The second kernel enabled SLUB consistency checks on `kmalloc-2k`.
+On each boot we ran one batch before Wi-Fi startup, one after the first
+join, one after each of seven task freezes and one after the final radio
+shutdown. Each boot verified all 81,920 sends and 122,880,000 bytes.
+
+Each of the 16 Wi-Fi starts passed DNS, HTTPS and four seconds of TCP
+in each direction. The table gives rates in Mbit/s from the Pixel's
+perspective. The last two columns cover all eight shutdowns per boot.
+
+| USB boot | Sent | Received | Saved packet IDs | Unused RX tails |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary allocator | 417–442 | 406–443 | 2,708,825 | 245,760 |
+| 2 KiB checks | 404–437 | 403–440 | 2,663,502 | 227,328 |
+
+All interfaces recorded zero errors and drops. On each stop the driver
+accounted for every saved packet ID and reported equal numbers of
+streaming maps and unmaps. Unused RX tails explained the difference
+between the map count and the number of saved IDs.
+
+UART and the kernel log agreed on 75 transition events and 35 UFS
+reports per boot. The 14 six-second holds saw no new UFS commands.
+After each thaw, direct reads from all four disks and a 128 KiB file
+on the encrypted root matched. Storage stayed powered throughout.
+
+Both boots returned to the installed B kernel with automatic unlock,
+association and two-way traffic. The Pixel sent at 682 and 633 Mbit/s
+and received at 877 and 924 Mbit/s on these storage boots, respectively.
+The slot flags, all 36 checked boot ranges, station files and storage
+policies matched the original checks.
+
+The panic did not recur. The diagnostic completed 20 validation
+requests without a SLUB report. The send counts measure verified
+messages. They cannot tell us which allocator path supplied each
+buffer or how many objects SLUB inspected.
 
 ### Boot path and local performance
 

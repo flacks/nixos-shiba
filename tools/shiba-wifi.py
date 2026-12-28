@@ -93,7 +93,8 @@ def enroll(wpa3):
 
 
 # Do not pass commands from the network to the shell or print raw remote output.
-ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline", "freezer-cycle", "stop")
+ACTIONS = ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
+           "freezer-cycle", "skb-stream", "stop")
 AWAKE = ("awake-start", "awake-stop")
 RADIO = ("activate", "deactivate") + AWAKE
 PERSIST = ("provision", "unprovision")
@@ -505,6 +506,31 @@ systemd-run --unit=shiba-station-cycle --wait --quiet --collect --service-type=e
     return checked_report(invoke(endpoint + [script], worker), "cycle")
 
 
+def skb_stream(client, guard, endpoint, invoke, config, image):
+    # Select the control from the verified kernel, never from a handset reply.
+    slab = b"CONFIG_SLUB_DEBUG=y" in config.splitlines()
+    cmdline = b'CONFIG_CMDLINE="rdinit=/init' + (b" slab_debug=F,kmalloc-2k" if slab else b"") + b'"'
+    if ([x for x in config.splitlines() if x.startswith(b"CONFIG_CMDLINE=")] != [cmdline] or
+            b"CONFIG_SLUB_DEBUG_ON=y" in config.splitlines() or
+            (b"slab_debug=F,kmalloc-2k" in image) != slab):
+        raise ValueError
+    worker = Path(__file__).resolve().with_name("shiba-wlan-slab.py").read_bytes()
+    # The initial sample runs before the PCI host binds and publishes freezer_test.
+    guard += """test ! -e /run/shiba-station/awake-attempt
+test -w /sys/kernel/shiba_wifi_awake
+test ! -e /sys/kernel/shiba_wifi_activate
+state=$(cat /sys/power/state)
+test -z "$state"
+test "$(cat /sys/power/pm_freeze_timeout)" = 20000
+test "$(cat /sys/class/watchdog/watchdog0/timeleft)" -ge 30
+ulimit -c 0
+"""
+    command = guard + f"exec {station_python(client)} -IB -" + ("" if slab else " --control")
+    if invoke(endpoint + [command], worker) != b"AF_UNIX rounds=4096 sendmsg=8192 bytes=12288000\n":
+        raise ValueError
+    return {"slab_checks": slab, "sendmsg": 8192, "bytes": 12288000}
+
+
 def remote_action(boot, directory, binding, kernel, client, action, data, invoke, *, args=None):
     # 'installed' checks both ends of the USB route, host key, running config,
     # boot ID, unlocked root, watchdog and reboot support.
@@ -520,7 +546,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             b"CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=y" in config.splitlines()):
         raise ValueError
     awake = b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y" in config.splitlines()
-    if action == "freezer-cycle":
+    freezer = action in ("freezer-cycle", "skb-stream")
+    if freezer:
         required = {b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y", b"CONFIG_FREEZER=y"}
         denied = {b"CONFIG_SUSPEND=y", b"CONFIG_HIBERNATION=y", b"CONFIG_PM_SLEEP=y"}
         if not awake or not required.issubset(config.splitlines()) or denied.intersection(config.splitlines()):
@@ -550,7 +577,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     image = (kernel / "Image").read_bytes()
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
-    if action in AWAKE or action == "freezer-cycle":
+    if action in AWAKE or freezer:
         pktid = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
         if image.count(b"shiba wlan: pktid ") != 1 or pktid not in image:
             raise ValueError
@@ -561,7 +588,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                  b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
         if image.count(b"shiba wlan: packet drain ") != 1 or drain not in image:
             raise ValueError
-    if action == "freezer-cycle":
+    if freezer:
         if (image.count(b"shiba-ufs: retained") != 1 or
                 b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n" not in image or
                 image.count(b"shiba-ufs: wlun") != 1 or
@@ -570,6 +597,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                 b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n" not in image or
                 b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image):
             raise ValueError
+        if action == "skb-stream":
+            return skb_stream(client, guard, endpoint, invoke, config, image)
         return freezer_cycle(client, guard, endpoint, invoke, args, data)
     if action == "baseline":
         return baseline(client, guard, endpoint, invoke)

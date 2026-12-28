@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
-            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer")
+            "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
 stage = mode == "--keymint-stage"
@@ -18,7 +18,8 @@ pci_test = mode == "--wlan-pci-test"
 vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
-freezer = mode == "--wlan-freezer"
+slab = mode == "--wlan-slab"
+freezer = mode == "--wlan-freezer" or slab
 awake = mode == "--wlan-awake" or freezer
 client = mode == "--wlan-client" or attach or awake
 host = mode == "--wlan-host" or transport or client
@@ -271,11 +272,16 @@ with tempfile.TemporaryDirectory() as tmp:
                 for option in ("PCIE_DW_HOST", "SHIBA_WLAN_MSI", "SHIBA_WLAN_DMA_PREFLIGHT",
                                "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT",
                                "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET",
-                               "SHIBA_WLAN_FREEZER_TEST", "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP"):
+                               "SHIBA_WLAN_FREEZER_TEST", "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
+                               "SLUB_DEBUG", "SLUB_DEBUG_ON"):
                     line = f"CONFIG_{option}=y\n"
                     altered_config = config.replace(line, "") if line in config else config + "\n" + line
                     (altered / "config").write_text(altered_config)
                     pack(dest, "Unexpected v4 settings", kernel=altered)
+                if slab:
+                    for command in ("slab_debug=F", "slab_debug=F,kmalloc-4k"):
+                        (altered / "config").write_text(config.replace("slab_debug=F,kmalloc-2k", command))
+                        pack(dest, "Unexpected v4 settings", kernel=altered)
                 shutil.copyfile(kernel / "config", altered / "config")
                 for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
                              "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
@@ -336,6 +342,8 @@ with tempfile.TemporaryDirectory() as tmp:
             markers.append((pktid, "Unexpected DHD packet IDs"))
             batch = b"shiba wlan: rx batch mapped=%u empty=%u tail=%u\n"
             markers.append((batch, "Unexpected DHD RX batch"))
+            slab_marker = b"slab_debug=F,kmalloc-2k"
+            markers.append((slab_marker, "Unexpected WLAN slab checks"))
             if awake:
                 markers.append((drain.replace(b"errors=", b"status="), "Unexpected DHD packet drain"))
                 markers.append((pktid.replace(b"errors=", b"status="), "Unexpected DHD packet IDs"))
@@ -356,6 +364,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
                         (awake and marker in (drain, pktid, batch)) or
+                        (slab and marker == slab_marker) or
                         error.startswith("Missing DHD") or
                         (freezer and (error == "Unexpected UFS freezer observation" or marker in (queue_marker, retained, wlun))) or
                         (attach and marker == b"preflight entering PCI setup") or
@@ -473,6 +482,8 @@ with tempfile.TemporaryDirectory() as tmp:
     follow = b"shiba.storage_follow=7" if development else b"shiba.storage_follow=6" if stage else b"shiba.storage_follow=5"
     if v4:
         command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
+        if any(x.startswith((b"slab_debug=", b"slub_debug=")) for x in command):
+            raise AssertionError("Slab checks must be confined to the embedded kernel")
         if [x for x in command if x.startswith(b"reboot=")] != ([b"reboot=warm"] if development else []):
             raise AssertionError("Unexpected reboot mode")
         if [x for x in command if x.startswith(b"pcie_aspm=")] != ([b"pcie_aspm=off"] if pci_test or host else []):

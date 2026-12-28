@@ -914,11 +914,15 @@ with Wi-Fi held off after thaw and again after reassociation. The next
 [comparison of awake and task-freezer restarts](wlan-driver.md#packet-drain-comparison)
 found empty receive queues and balanced streaming DMA totals on all
 16 radio shutdowns. [Individual packet ID checks](wlan-driver.md#packet-id-results)
-then found no ownership errors on 19 more shutdowns. The last seven
-task freezes kept UFS powered and produced no new UFS commands during
-the holds. The panic remains unexplained. The ID checks end when the
-driver returns or reclaims a buffer. Inspect allocation and release of
-socket buffers across reassociation before changing storage power.
+then found no ownership errors on 19 more shutdowns. The seven freezes
+in that series kept UFS powered and produced no new UFS commands during
+the holds. The ID checks end when the driver returns or reclaims a
+buffer. Two [local socket tests](wlan-driver.md#local-socket-results)
+then verified 163,840 sends across 14 more freezes with UFS powered.
+The panic remains unexplained. SLUB consistency checks bypass the
+ordinary per-CPU cache. Before changing storage power, count which
+path supplies 2 KiB socket buffers on the ordinary allocator during
+reassociation.
 
 The test phone's system target is UFS level 5, device power-down and
 link off. Changing the target to level zero would still reach the

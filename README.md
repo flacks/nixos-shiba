@@ -49,6 +49,9 @@ and the installed generation live on `nixos-root`.
   [Packet ID checks](docs/wlan-driver.md#packet-id-results) then
   accounted for every saved ID on 19 more shutdowns. Unused receive
   buffers explained the extra DMA maps on all 11 stops with batch counters.
+  [Local socket tests](docs/wlan-driver.md#local-socket-results)
+  verified 163,840 sends across 14 more freezes with storage powered.
+  The kernel reported no 2 KiB allocator faults.
   The installed kernel still starts the radio once per boot and
   keeps suspend disabled.
 - Thirteen [RAM test kernels](docs/ram-sleep.md) each completed

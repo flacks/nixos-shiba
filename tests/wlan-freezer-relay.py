@@ -175,12 +175,59 @@ class FreezerRelay(unittest.TestCase):
             raise ValueError
         return result.stdout
 
-    def cycle(self):
+    def cycle(self, action="freezer-cycle", invoke=None):
         boot = {"installed": self.installed, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
         read = Path.read_bytes
         with patch.object(Path, "read_bytes", lambda p: self.programs[p] if p in self.programs else read(p)):
             return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"}, self.root,
-                                         client, "freezer-cycle", self.get, self.invoke, args=self.args)
+                                         client, action, self.get, invoke or self.invoke, args=self.args)
+
+    def test_local_stream(self):
+        for debug in (False, True):
+            with self.subTest(debug=debug):
+                self.stream_kernel(debug)
+                invoke = Mock(side_effect=[notes, b"AF_UNIX rounds=4096 sendmsg=8192 bytes=12288000\n"])
+                result = self.cycle("skb-stream", invoke)
+                self.assertEqual(result, {"slab_checks": debug, "sendmsg": 8192, "bytes": 12288000})
+                command, payload = invoke.call_args.args
+                self.assertIn(interpreter + " -IB -", command[-1])
+                self.assertIn("test -w /sys/kernel/shiba_wifi_awake", command[-1])
+                self.assertNotIn("/13120000.pcie/freezer_test", command[-1])
+                self.assertEqual("--control" in command[-1], not debug)
+                self.assertIn(self.boot_id, command[-1])
+                self.assertEqual(payload, (fixture["TOOLS"] / "shiba-wlan-slab.py").read_bytes())
+                self.get.assert_not_called()
+
+    def stream_kernel(self, debug):
+        extra = b'CONFIG_CMDLINE="rdinit=/init"\n'
+        if debug:
+            extra = b'CONFIG_SLUB_DEBUG=y\nCONFIG_CMDLINE="rdinit=/init slab_debug=F,kmalloc-2k"\n'
+        self.config.write_bytes(self.enabled + extra)
+        self.base.write("Image", observer_image() + (b"slab_debug=F,kmalloc-2k" if debug else b""))
+
+    def test_refuse_stream_profile_mismatch(self):
+        self.stream_kernel(True)
+        cfg = self.config.read_bytes()
+        for bad in (self.enabled, cfg.replace(b"SLUB_DEBUG=y", b"SLUB_DEBUG_ON=y"),
+                    cfg.replace(b"kmalloc-2k", b"kmalloc-4k"),
+                    cfg.replace(b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y", b""),
+                    cfg + b"CONFIG_SLUB_DEBUG_ON=y\n", cfg + b"CONFIG_PM_SLEEP=y\n"):
+            self.config.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                self.cycle("skb-stream", Mock(side_effect=[notes]))
+        self.config.write_bytes(cfg)
+        self.base.write("Image", observer_image())
+        with self.assertRaises(ValueError):
+            self.cycle("skb-stream", Mock(side_effect=[notes]))
+        self.get.assert_not_called()
+
+    def test_refuse_partial_stream_result(self):
+        self.stream_kernel(True)
+        for reply in (b"", b"AF_UNIX rounds=4096 sendmsg=8191 bytes=12288000\n",
+                      b"AF_UNIX rounds=4096 sendmsg=8192 bytes=12288000\nextra"):
+            with self.assertRaises(ValueError):
+                self.cycle("skb-stream", Mock(side_effect=[notes, reply]))
+        self.get.assert_not_called()
 
     def test_framing(self):
         self.assertTrue(self.cycle()["associated"])

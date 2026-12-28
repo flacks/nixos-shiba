@@ -18,6 +18,19 @@ let
     in
     assert lib.assertMsg (failures == [ ]) (builtins.toJSON failures);
     config.system.build.initialRamdisk;
+  freezerKernel = kernel: initialRamdisk: wlanSlab: import ./handheld-v4.nix {
+    inherit kernel initialRamdisk wlanSlab;
+    inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
+    storageFollow = true;
+    developmentRoot = true;
+    wlanPhyTest = true;
+    wlanRetainTest = true;
+    wlanReleaseTest = true;
+    wlanHost = true;
+    wlanClient = true;
+    wlanAwake = true;
+    wlanFreezer = true;
+  };
 in
 assert lib.assertMsg (builtins.length keys == 1 && lib.hasPrefix "ssh-ed25519 " (builtins.head keys))
   "Provide one Ed25519 public key.";
@@ -142,20 +155,8 @@ rec {
     wlanClient = true;
     wlanAwake = true;
   };
-  wlanFreezerKernel = import ./handheld-v4.nix {
-    inherit kernel;
-    inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;
-    initialRamdisk = developmentRootRamdisk;
-    storageFollow = true;
-    developmentRoot = true;
-    wlanPhyTest = true;
-    wlanRetainTest = true;
-    wlanReleaseTest = true;
-    wlanHost = true;
-    wlanClient = true;
-    wlanAwake = true;
-    wlanFreezer = true;
-  };
+  wlanFreezerKernel = freezerKernel kernel developmentRootRamdisk false;
+  wlanSlabKernel = freezerKernel kernel developmentRootRamdisk true;
   keymintStageRamdisk = ramdisk ../profiles/handheld-keymint-stage.nix;
   keymintStageKernel = import ./handheld-v4.nix {
     inherit kernel;

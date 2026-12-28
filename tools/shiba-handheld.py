@@ -197,7 +197,7 @@ def verify_stock(audit):
 
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
-                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False):
+                   reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
     config = (kernel / "config").read_bytes()
@@ -207,7 +207,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                                           storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
                          wlan_transport=wlan_transport, wlan_msi_preflight=wlan_msi_preflight,
                          wlan_client=wlan_client, wlan_attach=wlan_attach, wlan_awake=wlan_awake,
-                         wlan_freezer=wlan_freezer)
+                         wlan_freezer=wlan_freezer, wlan_slab=wlan_slab)
     if (kernel / "kernelrelease").read_text().strip() != RELEASE:
         raise ValueError("Unexpected v4 kernel release")
     raw = (kernel / "Image").read_bytes()
@@ -366,6 +366,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected DHD packet drain")
     if wlan_awake:
         offset("shiba_rx_drain")
+    if (b"slab_debug=F,kmalloc-2k" in raw) != wlan_slab:
+        raise ValueError("Unexpected WLAN slab checks")
     for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
                  "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
                  "shiba_ufs_check_freeze"):
@@ -508,7 +510,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
              keymint_stage=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
-             wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False):
+             wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     if wlan_pci_test and (wlan_host or not (development_root and wlan_release_test)):
         raise ValueError("PCI discovery requires the WLAN release profile")
     storage_follow = storage_follow or keymint_stage or development_root
@@ -522,7 +524,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, maintenance=False, 
                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
                          wlan_transport=wlan_transport, wlan_msi_preflight=wlan_msi_preflight,
                          wlan_client=wlan_client, wlan_attach=wlan_attach, wlan_awake=wlan_awake,
-                         wlan_freezer=wlan_freezer)
+                         wlan_freezer=wlan_freezer, wlan_slab=wlan_slab)
     # The kernel appends rdinit=/init. ABL supplies the vendor DT and Android
     # ramdisks. INITRAMFS_FORCE keeps those archives out of the NixOS root.
     cmdline = HEADER["--cmdline"].replace("rdinit=/init ", "")
@@ -574,6 +576,8 @@ if __name__ == "__main__":
                          help="USB-only Wi-Fi station with private firmware supplied after unlock")
     profile.add_argument("--wlan-awake", action="store_true",
                          help="exercise Wi-Fi hardware restarts on the awake installed root")
+    profile.add_argument("--wlan-slab", action="store_true",
+                         help="check the 2 KiB allocation cache during the USB freezer test")
     profile.add_argument("--wlan-freezer", action="store_true",
                          help="exercise task freeze and thaw between Wi-Fi hardware lifetimes")
     profile.add_argument("--wlan-attach", action="store_true",
@@ -646,6 +650,8 @@ if __name__ == "__main__":
         args.development_root = True
     if args.wlan_msi_preflight:
         args.wlan_transport = True
+    if args.wlan_slab:
+        args.wlan_freezer = True
     if args.wlan_freezer:
         args.wlan_awake = True
     if args.wlan_attach or args.wlan_awake:
@@ -671,7 +677,7 @@ if __name__ == "__main__":
                    wlan_release_test=args.wlan_release_test, wlan_host=args.wlan_host,
                    wlan_transport=args.wlan_transport, wlan_msi_preflight=args.wlan_msi_preflight,
                    wlan_client=args.wlan_client, wlan_attach=args.wlan_attach, wlan_awake=args.wlan_awake,
-                   wlan_freezer=args.wlan_freezer,
+                   wlan_freezer=args.wlan_freezer, wlan_slab=args.wlan_slab,
                    side_keys=args.side_keys, gauge=args.gauge, wlan_pci_test=args.wlan_pci_test) if args.v4_audit else {}
     print(json.dumps(make(args.kernel, args.ramdisk, args.v4_audit or args.dtb,
                           args.layout.read_text().strip(), args.public_key.read_bytes().strip(),
