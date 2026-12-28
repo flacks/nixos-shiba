@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect",
+profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
@@ -22,12 +22,13 @@ attach = mode == "--wlan-attach"
 slab = mode == "--wlan-slab"
 freezer = mode == "--wlan-freezer" or slab
 awake = mode == "--wlan-awake" or freezer
-client = mode == "--wlan-client" or attach or awake
+wlan_keys = mode == "--wlan-keys"
+client = mode == "--wlan-client" or wlan_keys or attach or awake
 host = mode == "--wlan-host" or transport or client
 release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
-side_keys = mode == "--side-keys"
+side_keys = mode == "--side-keys" or wlan_keys
 auto_gauge = mode == "--development-root"
 gauge = mode == "--gauge" or auto_gauge
 development = mode == "--development-root" or side_keys or gauge or phy or host
@@ -41,7 +42,7 @@ kernel, ramdisk, board, layout, key = map(Path, sys.argv[-5:])
 packer = Path(__file__).resolve().parents[1] / "tools/shiba-handheld.py"
 
 
-def pack(dest, expected=None, *, profile=profile_name, defer_wifi=False, **inputs):
+def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, **inputs):
     parts = dict(kernel=kernel, ramdisk=ramdisk, layout=layout, public_key=key,
                  output=dest)
     parts["v4_audit" if v4 else "dtb"] = board
@@ -49,6 +50,8 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=False, **input
     cmd = [sys.executable, "-B", str(packer)]
     if profile and profile != "--v4":
         cmd.append(profile)
+    if defer_wifi is None:
+        defer_wifi = profile == "--wlan-keys"
     if defer_wifi:
         cmd.append("--defer-wifi")
     for name, path in parts.items():
@@ -72,6 +75,9 @@ with tempfile.TemporaryDirectory() as tmp:
     pack(dest, "SSH public key mismatch", public_key=bad)
     if v4:
         pack(dest, "--defer-wifi requires --wlan-client", profile="--wlan-awake", defer_wifi=True)
+        pack(dest, "--wlan-keys requires --defer-wifi", profile="--wlan-keys", defer_wifi=False)
+        if wlan_keys:
+            pack(dest, "Unexpected v4 settings", profile="--wlan-client", defer_wifi=True)
         for other in profiles:
             if other == profile_name:
                 continue
@@ -118,7 +124,7 @@ with tempfile.TemporaryDirectory() as tmp:
         shutil.copyfile(kernel / "kernelrelease", altered / "kernelrelease")
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
-        if profile_name == "--wlan-client":
+        if profile_name == "--wlan-client" or wlan_keys:
             version = (kernel / "kernelrelease").read_text().strip().encode()
             # Alter only the compiled task, keeping the helper and JSON intact.
             sys.path.insert(0, str(packer.parent))
@@ -236,6 +242,9 @@ with tempfile.TemporaryDirectory() as tmp:
             for option in ("INPUT_KEYBOARD", "KEYBOARD_GPIO"):
                 (altered / "config").write_text(config.replace(f"CONFIG_{option}=y", ""))
                 pack(dest, "Unexpected v4 settings", kernel=altered)
+                if wlan_keys:
+                    (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
+                    pack(dest, "Unexpected v4 settings", kernel=altered)
             (altered / "config").write_text(config + "\nCONFIG_KEYBOARD_ATKBD=y\n")
             pack(dest, "Unexpected v4 settings", kernel=altered)
             shutil.copyfile(kernel / "config", altered / "config")
@@ -416,9 +425,11 @@ with tempfile.TemporaryDirectory() as tmp:
             if freezer:
                 markers.append((wlun.replace(b"quiesced=1", b"quiesced=0"), "Unexpected UFS WLUN quiesce"))
                 markers.append((retained.replace(b"host_resume=1", b"host_resume=0"), "Unexpected UFS retained callbacks"))
+            markers.append((b"gpio-keys\0", "Unexpected side key driver"))
             for marker, error in markers:
                 image = (kernel / "Image").read_bytes()
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
+                        (side_keys and marker == b"gpio-keys\0") or
                         (awake and marker in (drain, pktid, batch)) or
                         (slab and marker == slab_marker) or
                         error.startswith("Missing DHD") or
@@ -538,7 +549,8 @@ with tempfile.TemporaryDirectory() as tmp:
     follow = b"shiba.storage_follow=7" if development else b"shiba.storage_follow=6" if stage else b"shiba.storage_follow=5"
     if v4:
         command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
-        assert not any(x.startswith(b"systemd.mask=") for x in command)
+        masks = [x for x in command if x.startswith(b"systemd.mask=")]
+        assert masks == ([b"systemd.mask=shiba-wifi-boot.service"] if wlan_keys else [])
         if profile_name == "--wlan-client":
             deferred = work / "deferred.img"
             pack(deferred, defer_wifi=True)

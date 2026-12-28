@@ -211,10 +211,18 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     config = (kernel / "config").read_bytes()
     checks = runpy.run_path(str(profile))
     base = (kernel / "base.config").read_bytes()
-    checks["verify"](base, config,
+    checked_config = config
+    checked_side_keys = side_keys
+    if side_keys and wlan_client:
+        # Validate the two GPIO settings separately, then check the standard
+        # client profile. Keep both driver checks on the actual image below.
+        keys = runpy.run_path(str(profile.with_name("verify-wlan-keys.py")))
+        checked_config = keys["client_config"](base, config, checks)
+        checked_side_keys = False
+    checks["verify"](base, checked_config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
                                           reconnect=reconnect, ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
-                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
+                                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=checked_side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
                          wlan_transport=wlan_transport, wlan_msi_preflight=wlan_msi_preflight,
                          wlan_client=wlan_client, wlan_attach=wlan_attach, wlan_awake=wlan_awake,
                          wlan_freezer=wlan_freezer, wlan_slab=wlan_slab)
@@ -536,6 +544,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, m
              wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     if wlan_pci_test and (wlan_host or not (development_root and wlan_release_test)):
         raise ValueError("PCI discovery requires the WLAN release profile")
+    if side_keys and wlan_client and not defer_wifi:
+        raise ValueError("--wlan-keys requires --defer-wifi")
     storage_follow = storage_follow or keymint_stage or development_root
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     verify_stock(json.loads(audit.read_bytes()))
@@ -604,9 +614,11 @@ if __name__ == "__main__":
     choice.add_argument("--v4-audit", type=Path, help="v4 signed factory audit JSON")
     profile = parser.add_mutually_exclusive_group()
     parser.add_argument("--defer-wifi", action="store_true",
-                        help="Skip the installed kernel-bound Wi-Fi service for a USB --wlan-client trial")
+                        help="Skip the installed kernel-bound Wi-Fi service for a USB Wi-Fi trial")
     profile.add_argument("--wlan-client", action="store_true",
                          help="USB-only Wi-Fi station with private firmware supplied after unlock")
+    profile.add_argument("--wlan-keys", action="store_true",
+                         help="USB-only stable Wi-Fi client with Power and volume buttons (requires --defer-wifi)")
     profile.add_argument("--wlan-awake", action="store_true",
                          help="exercise Wi-Fi hardware restarts on the awake installed root")
     profile.add_argument("--wlan-slab", action="store_true",
@@ -679,10 +691,15 @@ if __name__ == "__main__":
     profile.add_argument("--keymint-test", action="store_true",
                          help="USB-only v4 profile for disposable KeyMint data")
     args = parser.parse_args()
+    if args.wlan_keys:
+        if not args.defer_wifi:
+            parser.error("--wlan-keys requires --defer-wifi")
+        args.wlan_client = True
+        args.side_keys = True
     if args.side_keys or args.gauge:
         args.development_root = True
     if args.defer_wifi and not args.wlan_client:
-        parser.error("--defer-wifi requires --wlan-client")
+        parser.error("--defer-wifi requires --wlan-client or --wlan-keys")
     if args.wlan_msi_preflight:
         args.wlan_transport = True
     if args.wlan_slab:

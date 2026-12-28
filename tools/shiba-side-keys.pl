@@ -12,10 +12,11 @@ sub contents {
 }
 
 sub capture {
-    my ($events) = @_;
+    my ($events, $twice) = @_;
+    my $power_count = $twice ? 2 : 1;
     my %keys = (114 => 'Volume Down', 115 => 'Volume Up', 116 => 'Power');
     my (%pressed, %done);
-    while (keys(%done) < 3 || keys(%pressed)) {
+    while (keys(%done) < 3 || $done{116} < $power_count || keys(%pressed)) {
         # arm64 struct input_event has two 64-bit time fields.
         my $size = sysread($events, my $event, 24);
         die "Short event\n" unless defined($size) && $size == 24;
@@ -28,7 +29,7 @@ sub capture {
             $pressed{$code} = 1;
             print "$keys{$code} pressed\n";
         } elsif ($value == 0 && delete $pressed{$code}) {
-            $done{$code} = 1;
+            ++$done{$code};
             print "$keys{$code} released\n";
         } else {
             die "Invalid key transition\n";
@@ -37,7 +38,8 @@ sub capture {
 }
 
 sub main {
-    die "Unexpected arguments\n" if @ARGV;
+    my $twice = @ARGV == 1 && $ARGV[0] eq '--power-twice';
+    die "Unexpected arguments\n" if @ARGV && !$twice;
     my $board = '/sys/firmware/devicetree/base';
     die "Unexpected board\n" unless contents("$board/compatible") eq "google,ZUMA SHIBA\0google,ZUMA\0";
     my $path = '/sys/devices/platform/gpio_keys';
@@ -51,7 +53,8 @@ sub main {
     open my $events, '<', $device or die "Cannot read side keys\n";
     $| = 1;
     print "Ready for Volume Up, Volume Down and Power\n";
-    capture($events);
+    print "Waiting for two separate Power presses and releases\n" if $twice;
+    capture($events, $twice);
     print "All three buttons pressed and released\n";
 }
 

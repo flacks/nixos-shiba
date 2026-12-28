@@ -7,8 +7,8 @@ use File::Temp qw(tempfile);
 
 require './tools/shiba-side-keys.pl';
 
-sub check {
-    my ($error, @frames) = @_;
+sub check_capture {
+    my ($twice, $error, @frames) = @_;
     my ($f, $path) = tempfile(UNLINK => 1);
     print $f map { pack('x16 S< S< l<', @$_) } @frames;
     seek($f, 0, 0) or die;
@@ -16,11 +16,13 @@ sub check {
     open my $output, '>', \$result or die;
     {
         local *STDOUT = $output;
-        eval { capture($f) };
+        eval { capture($f, $twice) };
         die "Unexpected event result $@" unless $@ eq $error;
     }
     return $result;
 }
+
+sub check { return check_capture(0, @_); }
 
 my @valid = ([1,115,1], [0,0,0], [1,115,2], [1,115,0], [1,114,1],
              [1,114,0], [1,116,1], [1,116,0]);
@@ -33,4 +35,11 @@ check("Unexpected key\n", [1,1,1], @valid);
 check("Invalid key transition\n", [1,116,0], @valid);
 check("Invalid key transition\n", [1,116,2], @valid);
 check("Invalid key transition\n", [1,115,1], @valid);
-print "Side key press, release, repeat and incomplete sequence checks passed\n";
+# A held Power button reports repeats, never a second press and release.
+check_capture(1, "Short event\n", @valid);
+check_capture(1, "Short event\n", @valid[0..6], [1,116,2], [1,116,0]);
+check_capture(1, "Short event\n", @valid, [1,116,1]);
+check_capture(1, "Dropped events\n", @valid, [0,3,0]);
+die unless check_capture(1, '', @valid, [1,116,1], [1,116,0]) eq
+    check('', @valid) . "Power pressed\nPower released\n";
+print "Side key press, release, repeat, double Power and incomplete sequence checks passed\n";

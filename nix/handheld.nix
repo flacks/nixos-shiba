@@ -178,6 +178,17 @@ rec {
     '';
   });
   stableWlanClientKernel = stableWlanQueueKernel;
+  # USB trial on the normal Phosh root. Preserve the existing paired client.
+  stableWlanKeysKernel = stableWlanClientKernel.overrideAttrs (old: {
+    pname = "shiba-wlan-keys";
+    postConfigure = old.postConfigure + ''
+      cp .config wlan-client.config
+      bash scripts/config --enable INPUT_KEYBOARD --enable KEYBOARD_GPIO --disable KEYBOARD_ATKBD
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-wlan-keys.py} \
+        ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config wlan-client.config .config
+    '';
+  });
   wlanAwakeKernel = import ./handheld-v4.nix {
     inherit kernel;
     inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;

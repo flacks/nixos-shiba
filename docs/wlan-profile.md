@@ -47,7 +47,8 @@ regdb=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.shiba-wir
 
 Set `kernel` to the exact client kernel store output used for the
 [USB trial](wlan-driver.md). For the 7.3.11 handheld build, use
-`stableWlanClientKernel`. Existing profiles provisioned before the queued
+`stableWlanClientKernel`. For the [temporary Phosh button test](phosh.md#power-and-volume-buttons-with-wi-fi),
+use `stableWlanKeysKernel` instead. Existing profiles provisioned before the queued
 disconnect change still require `stableWlanOriginalKernel`. The service
 checks the kernel notes before reading the credential. Retain the matching
 image and pairing until the replacement has been provisioned and tested.

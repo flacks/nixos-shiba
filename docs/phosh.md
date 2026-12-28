@@ -202,6 +202,79 @@ keyboard. Switch back to the keypad, reopen wvkbd and unlock with it.
 Confirm typing works again in the editor. A D-Bus visibility flag alone
 cannot establish that the keys rendered or that authentication worked.
 
+## Power and volume buttons with Wi-Fi
+
+Use a temporary USB boot to check the buttons on the installed Phosh
+system. The stock device tree describes all three buttons in
+`/gpio_keys`. The trial adds the standard Linux GPIO keyboard to the
+[7.3.11 Wi-Fi client](wlan-driver.md#linux-7311-on-the-installed-root).
+Both use the same stage 1. Keep the paired boot image for recovery.
+
+Use the private inputs in that guide, the pinned `phone` SSH command
+above and the `lz4`, `mkbootimg` and `unpack_bootimg` tools.
+The packer requires `--defer-wifi` for this trial.
+It masks automatic station startup for this boot so the installed
+profile stays paired to its original kernel.
+
+```bash
+set -euo pipefail
+umask 077
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableWlanKeysKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -B tests/handheld-image.py --wlan-keys "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --wlan-keys --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/wlan-keys-usb.img"
+```
+
+Use `fastboot boot` on the paired Pixel only. Leave the slots unchanged.
+Once the installed system answers, check the service mask.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'test "$(systemctl show -p LoadState --value shiba-wifi-boot.service)" = masked'
+```
+
+Use the [temporary station](wlan-profile.md#station-on-a-temporary-usb-boot)
+with this kernel. Activate it and run `station online`. Verify traffic
+before and after the button test. Start the reader from the workstation.
+
+```bash
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-side-keys --why="Phosh button test" timeout 600 perl - --power-twice' \
+  < tools/shiba-side-keys.pl
+```
+
+The reader opens only the GPIO event node. The inhibitor stops logind
+from acting on Power while Phosh receives the events. Unlock Phosh,
+press and release Volume Up and Volume Down separately, then briefly
+press and release Power. Once the screen goes dark, wait five seconds
+and briefly press Power again. The reader requires two distinct Power
+presses and releases. Check that the display lit up, the same session
+is still locked and the full keyboard can unlock it. A tap or the
+[USB recovery command](#display-wake-on-the-installed-wi-fi-kernel)
+can restore a blank display. Linux stays awake throughout this test.
+
+Check `station reconnect`, run `station stop` and `station deactivate`,
+then reboot normally to restore the installed kernel and automatic Wi-Fi.
+
+### Pixel 8 button results
+
+On the 7.3.11 USB trial, evdev reported a press and release for each
+volume button and two separate Power presses and releases. The first
+Power press blanked and locked the display. The second lit it about
+seven seconds later with authentication still required.
+
+Repeating with the test reader and inhibitor gone, Power locked Phosh
+while wvkbd was open in Text Editor. The app keyboard hid, the display
+woke on the next Power press and the full keyboard opened over the
+lock screen. Local authentication returned to the same editor.
+Neither Phosh nor the keyboard service restarted. Both cycles kept
+Wi-Fi carrier. A separate reconnect and bidirectional LAN transfers
+passed without interface errors or drops. This verifies button events
+and display wake. Audio volume and wake from suspend remain untested.
+
 ## Display wake on the installed Wi-Fi kernel
 
 **Tap the screen once to wake it**, then swipe up. The 7.3.11 Wi-Fi

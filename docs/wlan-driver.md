@@ -143,6 +143,8 @@ Linux 7.3.11 with the Shiba board changes already applied. The default
 BCM4398 client now [handles a queued local disconnect during shutdown](#shutdown-without-the-driver-recorder).
 It permits one radio activation per boot and keeps suspend disabled.
 Use `stableWlanOriginalKernel` to reproduce the pre-change client on B.
+For Power and volume input on Phosh, use the separate
+[Wi-Fi and side-button USB trial](phosh.md#power-and-volume-buttons-with-wi-fi).
 
 Use the same private [development inputs](handheld.md#development-root-unlock)
 as above. Keep the earlier recovery image and its pairing. The stage 1
