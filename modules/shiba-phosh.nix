@@ -109,6 +109,9 @@ in {
             lock-delay = lib.gvariant.mkUint32 0;
           };
           "org/gnome/settings-daemon/plugins/power" = {
+            # Phosh maps the default 30% idle level to just 140/3514
+            # on Shoreline. Keep the selected level until screen blanking.
+            idle-dim = false;
             power-button-action = "nothing";
             sleep-inactive-ac-type = "nothing";
             sleep-inactive-battery-type = "nothing";

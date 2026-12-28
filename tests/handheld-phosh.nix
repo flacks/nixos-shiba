@@ -67,6 +67,9 @@ assert builtins.any (item:
   && builtins.elem "/mobi/phosh/osk/ignore-hw-keyboards" item.locks
 ) cfg.programs.dconf.profiles.user.databases;
 assert builtins.match ".*Restart=always.*" cfg.systemd.user.units."mobi.phosh.OSK.service".text != null;
+assert !power.idle-dim;
+assert !(builtins.elem "/org/gnome/settings-daemon/plugins/power/idle-dim" db.locks);
+assert db.settings."org/gnome/desktop/session".idle-delay.value == 180;
 assert power.sleep-inactive-ac-type == "nothing" && power.sleep-inactive-battery-type == "nothing";
 assert db.settings."sm/puri/phosh/lockscreen".require-unlock && db.settings."org/gnome/desktop/screensaver".lock-enabled;
 assert builtins.elem "/sm/puri/phosh/lockscreen/require-unlock" db.locks;

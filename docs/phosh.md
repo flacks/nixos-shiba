@@ -156,9 +156,9 @@ use `passwd "$user"` as root on the Pixel.
 
 After enrollment, run `systemctl start phosh.service` on the Pixel.
 Check that the first screen is locked. Test unlock, typing, relocking
-and USB access before selecting a new default. Rolling back to an older configuration that
-omits the account can remove its password. Treat the home directory
-as persistent even after such a rollback.
+and USB access before selecting a new default. Rolling back to an
+older configuration that omits the account can remove its password.
+Treat the home directory as persistent even after such a rollback.
 
 Changing the configured name creates a different NixOS user. To keep
 an enrolled account, stop the old session and rename the user and home
@@ -202,8 +202,25 @@ keyboard. Switch back to the keypad, reopen wvkbd and unlock with it.
 Confirm typing works again in the editor. A D-Bus visibility flag alone
 cannot establish that the keys rendered or that authentication worked.
 
-On a build without a Power input, use the following on the Pixel over
-USB SSH to request the lock and light the screen again. The calls target
+## Display wake on the installed Wi-Fi kernel
+
+**Tap the screen once to wake it**, then swipe up. The 7.3.11 Wi-Fi
+kernel exposes the Goodix touchscreen as its only input device. The
+[separate side-button test](handheld.md#side-buttons-on-an-awake-pixel)
+does not change that build. The three-minute idle timeout blanks
+the screen and requires authentication. Linux keeps running.
+
+During the first trial the display looked dark even though the DRM
+output reported `On`. A display cycle and a brightness increase
+restored visibility. Phosh's logarithmic brightness mapping on this
+panel takes the default 30% idle value to a hardware level of 140 out
+of 3514. Requesting and cancelling dimming reproduced 1074 → 140 →
+1074. The profile now keeps the selected brightness up to blanking.
+The user can re-enable idle dimming. This change does not affect the
+lock timeout, authentication or suspend policy.
+
+For a USB recovery check, run the following on the Pixel as root.
+It requests the lock and lights the screen again. The calls target
 the current Phosh user. `SetActive false` requests display power only.
 Phosh 0.54 reports the lock duration through `GetActiveTime`. After the
 delay it should be positive and the screen should still ask for the
@@ -225,6 +242,26 @@ sleep 2
 saver SetActive b false
 saver GetActiveTime
 ```
+
+## Handset results
+
+On the development Pixel, locking with wvkbd open in Text Editor hid the
+app keyboard. The operator opened the full keyboard on the lock screen,
+returned to the keypad, reopened wvkbd, unlocked locally and resumed
+typing. Both the shell and OSK service kept their original processes.
+One headless landscape test logged a pending Phoc layout transaction
+while passing the rendering checks. The handset journal showed no
+such timeout during the portrait test.
+
+A tap woke the explicitly blanked display before the 60-second safety
+timer expired. With the new idle setting, a normal storage boot started
+the locked Phosh session, USB SSH and the saved Wi-Fi station. All 84
+samples from 43 to 212 seconds of uptime showed requested and actual
+brightness of 1074. The display blanked after 180 seconds of session
+idle time. A tap lit it again while the session remained locked.
+The operator unlocked with the same password after reboot. This
+checks display wake with Linux awake. It does not exercise system
+suspend.
 
 ## Selecting a session after testing
 

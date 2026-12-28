@@ -130,10 +130,12 @@ encrypted root with KeyMint and rejoined Wi-Fi automatically. No workstation
 loader or passphrase was needed. The bootloader is unlocked. Keep a
 passphrase recovery image available.
 
-The [Phosh preview](docs/phosh.md) runs from USB SSH on the existing
-7.3.11 console system. It keeps the boot images and Wi-Fi service in
-place and uses a temporary home. The separate Phosh login profile is
-opt-in and still needs an on-device lock and recovery test.
+The development Pixel now starts at the [Phosh lock screen](docs/phosh.md#opt-in-installed-session)
+with 200% scaling and Instantnoodle's wvkbd. Tap the display to wake it.
+The installed Wi-Fi kernel has no side-button input yet. Screen
+blanking leaves Linux running. The console profile and its
+[temporary preview](docs/phosh.md#temporary-preview) remain available.
+The Phosh profile is opt-in for new installations.
 
 GrapheneOS A remains successful with its System Updater paused. The paired
 USB loader requires A selected. Read the [slot history](docs/handheld.md#slot-ownership)
