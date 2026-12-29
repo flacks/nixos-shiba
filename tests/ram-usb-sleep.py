@@ -46,6 +46,8 @@ DEPENDENCIES = [f"{USB_NODE}/connector: Fixed dependency cycle(s) with {USB_NODE
                 f"{USB_NODE}: Fixed dependency cycle(s) with {USB_NODE}/connector"]
 PAUSE = "shiba-ram-tcpm: alert paused"
 RESUME = "shiba-ram-tcpm: alert resumed"
+MANAGED_PAUSE = "shiba-ram-tcpm: managed alert paused"
+MANAGED_RESUME = "shiba-ram-tcpm: managed alert resumed"
 WAIT = "shiba-ram-init: replug wait=180"
 REGISTERED = "shiba-tcpm 20-0025: fixed-sink TCPM registered after detach alert=0x0001"
 DETACHED = "shiba-ram-init: replug detached irq=96 down_ms=8000"
@@ -55,10 +57,13 @@ ECHO = "shiba-ram-ssh: echo step=7 bytes=65536"
 
 
 def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600, replug=False,
-          feeds=0, period=20000):
+          feeds=0, period=20000, managed_pm=False, rejoin_ms=10000):
+    replug = replug or managed_pm
     tcpm = tcpm or replug
     rndis = rndis or tcpm
-    profile = 40 if replug else 39 if tcpm else 38 if rndis else 37 if loopback else 36
+    profile = 39 if tcpm else 38 if rndis else 37 if loopback else 36
+    if replug:
+        profile = 41 if managed_pm else 40
     release = f"7.3.11-shiba-ram-sleep{profile}"
     lines = ["Linux version " + (release if usb else "7.3.0-rc7-shiba-ram-sleep6") + " test"]
     prefix = "shiba-ram-usb: " + ("rndis " if rndis else "loopback " if loopback else "")
@@ -78,23 +83,32 @@ def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600, r
     for lun, disk in enumerate("abcd"):
         lines.append(f"sd 0:0:0:{lun}: [sd{disk}] Shiba first-probe read-only policy")
 
+    def transfer(index):
+        if usb:
+            lines.append(f"shiba-ram-init: udc step={index} devices=1 bound={int(loopback or rndis)} active=1")
+        if rndis:
+            lines.append(f"shiba-ram-ssh: echo step={index} bytes=65536")
+
     def inventory(step):
         lines.extend([f"shiba-ram-init: pins step={step} controllers=13 banks=56",
                       f"shiba-ram-init: h8 step={step} cycles={max(step - 1, 0)}",
                       f"shiba-ram-init: power step={step} mode=0x11",
                       f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096"])
-        if usb:
-            lines.append(f"shiba-ram-init: udc step={step} devices=1 bound={int(loopback or rndis)} active=1")
-        if rndis:
-            lines.append(f"shiba-ram-ssh: echo step={step} bytes=65536")
+        after_replug = managed_pm and step >= 2
+        transfer(step + 1 if after_replug else step)
         if tcpm:
             if step == 0:
                 lines.append(CLIENT)
-            lines.append(f"shiba-ram-init: tcpm step={step} armed=1 irq=96 cc=0x13")
+            phase = "managed" if after_replug else "armed"
+            lines.append(f"shiba-ram-init: tcpm step={step} {phase}=1 irq=96 cc=0x13")
 
-    def feed(step):
-        lines.append(CL0 + f"SHIBA_WDT_PING_WRITE boottime_ns={now * 1000000} sequence={step+1} "
-                     f"pid=1 reload=65455 timeout=60 max_hw_ms=60000 min_hw_ms=0 active={int(step > 0)}")
+    sequence = 0
+
+    def feed():
+        nonlocal sequence
+        sequence += 1
+        lines.append(CL0 + f"SHIBA_WDT_PING_WRITE boottime_ns={now * 1000000} sequence={sequence} "
+                     f"pid=1 reload=65455 timeout=60 max_hw_ms=60000 min_hw_ms=0 active={int(sequence > 1)}")
 
     def sample(delay):
         ticks = 65400 - round(delay * 24576000 / (176 * 128 * 1000))
@@ -110,7 +124,7 @@ def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600, r
 
     now = 2000
     lines.append("shiba-ram-init: start")
-    feed(0)
+    feed()
     if rndis:
         lines.extend([*MACS, HOST])
     inventory(0)
@@ -119,7 +133,7 @@ def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600, r
         duration = 5100 if step <= 3 else 2100
         now += interval if loopback or rndis else 100
         lines.append(f"shiba-ram-init: step={step} test={mode}")
-        feed(step)
+        feed()
         before = sample(0)
         lines.append("PM: suspend entry (s2idle)")
         if cycle:
@@ -127,7 +141,7 @@ def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600, r
             if usb:
                 lines.append(prefix + f"suspend cycle={cycle}")
             if tcpm:
-                lines.extend([PAUSE, f"shiba-ram-hsi2c: suspend cycle={cycle}"])
+                lines.extend([MANAGED_PAUSE if managed_pm else PAUSE, f"shiba-ram-hsi2c: suspend cycle={cycle}"])
             lines += [f"shiba-ram-ufs: device sleep cycle={cycle} ssu=0x20",
                       "shiba-ram-ufs: host suspend sleep and idle",
                       f"shiba-ram-h8: enter cycle={cycle} irq=0x40"]
@@ -144,7 +158,7 @@ def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600, r
             lines.append(f"shiba-cl0: resume left={sample(duration - 20)}")
             lines.append(f"shiba-ram-h8: exit cycle={cycle} irq=0x20")
             if tcpm:
-                lines.extend([f"shiba-ram-hsi2c: resume cycle={cycle}", RESUME])
+                lines.extend([f"shiba-ram-hsi2c: resume cycle={cycle}", MANAGED_RESUME if managed_pm else RESUME])
             if usb:
                 lines.append(prefix + f"resume cycle={cycle}")
             lines += ["shiba-ram-ufs: host resume sleep and idle",
@@ -157,14 +171,16 @@ def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600, r
         lines.append(f"shiba-ram-init: watchdog step={step} before={before} after={after}")
         inventory(step)
         now += duration
-    if replug:
-        now += interval
-        feed(7)
-        lines.append(WAIT)
-        for i in range(feeds):
-            now += period
-            feed(8 + i)
-        lines.extend([REGISTERED, DETACHED, MANAGED, CONNECTED, ECHO])
+        if replug and step == (1 if managed_pm else 6):
+            now += interval
+            feed()
+            lines.append(WAIT)
+            for _ in range(feeds):
+                now += period
+                feed()
+            now += rejoin_ms
+            lines.extend([REGISTERED, DETACHED, MANAGED])
+            transfer(step + 1)
     return lines + ["shiba-ram-init: result=pass", "reboot: Restarting system",
                     "Linux version 7.3.11-shiba-mobile-root1 test"]
 
@@ -409,6 +425,50 @@ for fault in (REGISTERED, "shiba-tcpm 20-0025: MAX77759 alert IRQ paused after s
     rejects(replug[:-4] + [fault] + replug[-4:])
 rejects([line.replace("sleep39", "sleep40") for line in tcpm])
 
+# The early handoff runs between the freezer and the first device suspend.
+# Echo 2 proves the replug. Echoes 3–7 follow PM stages 2–6.
+early_replug = trace(managed_pm=True)
+managed_pm = dict(managed, usb_tcpm_managed_pm_cycles=5)
+assert parse(early_replug) == managed_pm
+assert parse([line for line in early_replug if line != REGISTERED]) == managed_pm
+assert parse(trace(managed_pm=True, feeds=8)) == dict(managed_pm, usb_replug_reloads=9)
+cut = early_replug.index("shiba-ram-init: step=2 test=devices") + 1
+try:
+    parse(early_replug[:cut] + ["shiba-ram-init: read mismatch /sys/kernel/shiba_ram_wakes",
+                               "shiba-ram-init: result=fail"] + early_replug[-2:])
+except ValueError as error:
+    assert "wake counter" in str(error)
+else:
+    raise AssertionError("Accepted an expired wake counter")
+assert parse([line.replace("irq=96", "irq=18").replace("cc=0x13", "cc=0x1c") for line in early_replug]) == dict(
+    managed_pm, usb_tcpm_irq=18, usb_tcpm_cc=0x1c)
+for gap in (5000, 60000):
+    rejects(trace(managed_pm=True, rejoin_ms=gap))
+rejects(trace(managed_pm=True, feeds=1, period=19000))
+rejects(trace(managed_pm=True, feeds=9))
+for i, line in enumerate(early_replug):
+    if line in (WAIT, DETACHED, MANAGED, MANAGED_PAUSE, MANAGED_RESUME) or line.startswith(
+            ("shiba-ram-init: tcpm ", "shiba-ram-init: udc ", "shiba-ram-ssh: echo ")):
+        rejects(early_replug[:i] + early_replug[i + 1:])
+        rejects(early_replug[:i] + [line] + early_replug[i:])
+    if line.startswith("shiba-ram-init: tcpm "):
+        wrong_phase = ("managed=1", "armed=1") if "managed=1" in line else ("armed=1", "managed=1")
+        for old, new in (("irq=96", "irq=18"), ("cc=0x13", "cc=0x1c"), wrong_phase):
+            rejects(early_replug[:i] + [line.replace(old, new)] + early_replug[i + 1:])
+        rejects(early_replug[:i - 1] + [line, early_replug[i - 1]] + early_replug[i + 1:])
+    if line in (MANAGED_PAUSE, MANAGED_RESUME):
+        rejects(early_replug[:i] + [line.replace("managed ", "")] + early_replug[i + 1:])
+for old, new in (("sleep41", "sleep40"), ("sleep41", "sleep42"), ("7.3.11-shiba-ram", "7.3.0-rc7-shiba-ram"),
+                 ("tcpm step=2", "tcpm step=3"), ("udc step=3", "udc step=2"), ("echo step=3", "echo step=2"),
+                 ("down_ms=8000", "down_ms=999"), ("managed irq=96", "managed irq=97")):
+    assert any(old in line for line in early_replug)
+    rejects([line.replace(old, new) for line in early_replug])
+rejects(move(MANAGED_PAUSE, "PM: suspend entry", 1, early_replug))
+rejects(move(MANAGED_RESUME, "PM: suspend exit", 2, early_replug))
+rejects(move(WAIT, "echo step=1", source=early_replug))
+rejects(move(REGISTERED, "echo step=2", source=early_replug))
+rejects([line.replace("tcpm: alert", "tcpm: managed alert") for line in replug])
+
 # Only a complete, byte-exact host log can turn a UART run into a traffic result.
 with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
     uart, host = Path(tmp) / "uart", Path(tmp) / "host"
@@ -422,10 +482,11 @@ with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
             assert subprocess.run([*cmd, flag, str(host)], capture_output=True).returncode
     final = b"step=7 bytes=65536\n"
     complete = first + b"detached=1\n" + final
-    for name, lines, report in (("loopback", loop, bound), ("rndis", rndis, ssh), ("rndis", tcpm, armed),
-                                ("rndis", replug, managed)):
-        records = complete if lines is replug else first
-        transfers = 8 if lines is replug else 7
+    early_records = first.replace(b"step=2 ", b"detached=1\nstep=2 ") + final
+    for name, lines, report, records in (("loopback", loop, bound, first), ("rndis", rndis, ssh, first),
+                                         ("rndis", tcpm, armed, first), ("rndis", replug, managed, complete),
+                                         ("rndis", early_replug, managed_pm, early_records)):
+        transfers = report["usb_udc_checks"]
         args = [*cmd, "--" + name, str(host)]
         wrong = ["--rndis" if name == "loopback" else "--loopback", str(host)]
         uart.write_text("\n".join(lines))
@@ -436,10 +497,13 @@ with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
         assert json.loads(subprocess.check_output(args)) == {
             **report, f"usb_{name}_transfers": transfers, f"usb_{name}_bytes": transfers * 65536,
         }
-        wrong_tail = (complete,)
+        wrong_tail = tuple(record for record in (first, complete, early_records) if record != records)
         if lines is replug:
-            wrong_tail = (first, first + final, first + final + b"detached=1\n", first + b"detached=1\n",
-                          complete.replace(b"detached=1", b"detached=0"))
+            wrong_tail += (first + final, first + final + b"detached=1\n", first + b"detached=1\n",
+                           complete.replace(b"detached=1", b"detached=0"))
+        if lines is early_replug:
+            wrong_tail += (first + final, early_records.replace(b"detached=1\n", b"detached=1\ndetached=1\n"),
+                           early_records.replace(b"detached=1", b"detached=0"))
         for bad in (b"", records[:-1], records.replace(b"\n", b"\r\n"), records + b"\n",
                     records.replace(b"step=2", b"step=1"), records.replace(b"65536", b"65535", 1),
                     records.replace(b"step=0", b"step=00"), records + final, *wrong_tail):

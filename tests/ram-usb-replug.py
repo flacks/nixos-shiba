@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise the post-resume cable wait without a USB device or real clock."""
+"""Exercise both cable waits without a USB device or real clock."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -48,6 +48,8 @@ static bool tcpm_line(const char *path, char *buf, size_t size)
             value = "managing irq=18 enabled=1 threads=1 cc=1 power=1 errors=1 faulted=0\n";
         else if (off || fail("stale") || (echoes && fail("after")))
             value = "managing irq=18 enabled=1 threads=1 cc=1 power=1 errors=0 faulted=0\n";
+        else if (echoes && fail("changed"))
+            value = "managing irq=18 enabled=1 threads=5 cc=3 power=2 errors=0 faulted=0\n";
         else
             value = "managing irq=18 enabled=1 threads=4 cc=3 power=2 errors=0 faulted=0\n";
     } else {
@@ -80,7 +82,12 @@ static bool read_attr(const char *path, const char *expected)
 }
 static bool check_udc(unsigned int step)
 {
-    assert(step == 7 && !echoes && ms == removed + duration + 2000);
+#ifdef SHIBA_RAM_USB_MANAGED
+    assert(step == 2);
+#else
+    assert(step == 7);
+#endif
+    assert(!echoes && ms == removed + duration + 2000);
     echoes++;
     return !fail("echo");
 }
@@ -92,6 +99,9 @@ static bool check_udc(unsigned int step)
 
 static bool run(long start, long interval, unsigned int pin, const char *problem)
 {
+#ifdef SHIBA_RAM_USB_MANAGED
+    replug_baseline = (struct replug_counts){};
+#endif
     ms = feeds = echoes = 0;
     removed = start;
     duration = interval;
@@ -102,6 +112,13 @@ static bool run(long start, long interval, unsigned int pin, const char *problem
 int main(void)
 {
     assert(run(2000, 8000, 0x13, "") && feeds == 1 && echoes == 1);
+#ifdef SHIBA_RAM_USB_MANAGED
+    for (int i = 0; i < 5; i++)
+        assert(replug_connected(18, 0x13, NULL));
+    fault = "changed";
+    assert(!replug_connected(18, 0x13, NULL));
+    assert(!run(2000, 8000, 0x13, "changed") && echoes == 1);
+#endif
     assert(run(179900, 24900, 0x1c, "") && feeds == 9 && echoes == 1);
     assert(run(20000, 1000, 0x13, "") && feeds == 1 && echoes == 1);
     assert(!run(180000, 1000, 0x13, "") && feeds == 9 && !echoes);
@@ -133,7 +150,9 @@ int main(void)
 
 with tempfile.TemporaryDirectory() as d:
     exe = Path(d) / "wait"
-    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                    "-I", source, "-x", "c", "-", "-o", exe], input=model, text=True, check=True)
-    subprocess.run([exe], stdout=subprocess.DEVNULL, timeout=3, check=True)
-print("Post-resume detach, IRQ, USB roles, echo and bounded watchdog waits passed.")
+    for flags in ([], ["-DSHIBA_RAM_USB_MANAGED=1"]):
+        subprocess.run(["cc", *flags, "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", "-I", source, "-x", "c", "-", "-o", exe],
+                       input=model, text=True, check=True)
+        subprocess.run([exe], stdout=subprocess.DEVNULL, timeout=3, check=True)
+print("Both detach windows, stable managed IRQ counts, USB roles, echo and bounded watchdog waits passed.")

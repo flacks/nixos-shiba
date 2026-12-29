@@ -73,6 +73,8 @@ The [USB-C alert test](#usb-c-alert-across-suspend) adds the installed
 handset's fixed-sink driver while the cable stays attached.
 The [replug test](#physical-usb-replug-after-resume) checks the first
 detach and reconnect after the final wake.
+The [managed sink test](#suspend-with-a-managed-usb-c-sink) moves the
+same replug ahead of the first device suspend.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -90,13 +92,13 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 40 enable read-only block devices and exclude PCI.
-Only profiles 38 through 40 in this group enable networking.
+Profiles 21 through 41 enable read-only block devices and exclude PCI.
+Only profiles 38 through 41 in this group enable networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
 normal reboot on completion or a failed check. There is no interactive
-console. Profiles 38 through 40 accept SSH, limited to a fixed echo command.
+console. Profiles 38 through 41 accept SSH, limited to a fixed echo command.
 Each station profile also mounts
 procfs and runs the three station programs from RAM.
 
@@ -1392,8 +1394,7 @@ and USB controller. Each SSH echo carried 64 KiB each way.
 | First | 2029, 2013, 2017 | 2401, 2381, 2397 | 7/7 |
 | Repeat | 2025, 2001, 2013 | 2413, 2373, 2381 | 7/7 |
 
-The test covers only the inherited connection. Suspend after a
-physical replug with TCPM managing the port remains untested.
+This test covers only the inherited connection.
 
 ## Physical USB replug after resume
 
@@ -1436,6 +1437,51 @@ The original interrupt handled the transition to TCPM. The host saw
 the device disappear and a new interface appear on the same port.
 All eight transfers passed, totaling 512 KiB in each direction.
 This run ended before suspending the managed port.
+
+## Suspend with a managed USB-C sink
+
+Profile 41 moves the replug to the end of the task freezer control.
+The port must switch to TCPM before the device and platform controls
+and all three timer wakes. At each suspend, the MAX77759 driver
+disables the alert IRQ and waits for its thread to finish. The
+kernel drains the TCPM worker while the bus is available, then
+checks for a connected, idle sink in `SNK_READY`. A pending event,
+role change, queued message or active policy timer blocks entry.
+The profile requires USB Power Delivery to be disabled.
+
+Use the same [dedicated RNDIS host](#usb-networking-across-suspend)
+and a fresh session. Start the monitor before the USB boot.
+
+```sh
+python3 -IB tests/ram-usb-managed.py "$linux"
+python3 -IB tests/ram-usb-replug.py
+python3 -IB tests/ram-rndis-host.py
+python3 -IB tests/ram-usb-sleep.py
+bash tools/shiba-ram-sleep-build.sh --usb-managed "$session" "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tools/shiba-ram-rndis.py --managed "$session" "$capture" "$port" >"$work/transfers"
+```
+
+When serial prints `shiba-ram-init: replug wait=180`, remove USB-Cereal
+from the handset for about eight seconds, then reconnect in the same
+orientation. Keep both host leads connected. Leave the adapter in
+place during all five PM cycles. The monitor expects the physical
+replug at echo 2 and fresh USB interfaces for echoes 3 through 7.
+The Pixel checks that the IRQ, CC pin, interrupt and event counts
+remain unchanged from the managed connection. Check both records
+after the automatic reboot.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --rndis "$work/transfers"
+```
+
+**Hardware check pending.** The first run transferred control to TCPM
+and passed the replug echo. The 45-second RAM test window had already
+closed when PID 1 checked the wake counter before the devices stage.
+This profile now allows 300 seconds of uptime for the operator wait,
+replug and PM tests. The 60-second watchdog and two-second wake timer
+are unchanged. A corrected boot with the cable left attached reached
+all nine watchdog reloads during the wait, then restarted normally at
+the 180-second timeout. Neither run reached managed device suspend.
 
 ## Wi-Fi PCIe host
 
@@ -1818,6 +1864,7 @@ Use the kernel revision and builder option for the desired test.
 | USB RNDIS, 7.3.11 | `44cbed1fa4e70f4fce795cd1c29cd55b6a67dc33` | `--usb-rndis SESSION` |
 | USB-C alert, 7.3.11 | `1b305168b812ac82d0b2adb5aaeab9f13bc2461c` | `--usb-tcpm SESSION` |
 | USB replug, 7.3.11 | `1b305168b812ac82d0b2adb5aaeab9f13bc2461c` | `--usb-replug SESSION` |
+| Managed USB-C sink, 7.3.11 | `5ca3a1732fb1712b14d845f79fd0dc4f414b193b` | `--usb-managed SESSION` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -2027,7 +2074,7 @@ watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
 Clean rebuilds of profiles 19 through 37 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
-For each of profiles 38 through 40, two clean builds with the same disposable
+For each of profiles 38 through 41, two clean builds with the same disposable
 client key matched byte for byte. The firmware and RNDIS profiles omit digests
 because their inputs include private or session-specific files.
 

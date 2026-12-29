@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Exercise the first physical detach only after all timer wakes. */
+/* Exercise the first physical detach at a single, awake checkpoint. */
 #ifndef SHIBA_RAM_USB_TCPM
 #error "A replug requires the inherited MAX77759 attachment"
 #endif
@@ -10,6 +10,13 @@
 struct replug_counts {
 	unsigned int threads, cc, power;
 };
+
+#ifdef SHIBA_RAM_USB_MANAGED
+#define REPLUG_ECHO 2
+static struct replug_counts replug_baseline;
+#else
+#define REPLUG_ECHO 7
+#endif
 
 static bool replug_count(char **pos, const char *label, unsigned int *out)
 {
@@ -50,9 +57,21 @@ static bool replug_connected(unsigned int irq, unsigned int cc, const struct rep
 	char link[128];
 	struct replug_counts up;
 
-	return tcpm_line(TCPM "/link", link, sizeof(link)) && replug_link(link, irq, &up) &&
-	       up.threads > down->threads && up.cc > down->cc && up.power > down->power &&
-	       tcpm_irq_owner(irq) && !access(REPLUG_PORT "-partner", F_OK) &&
+	if (!tcpm_line(TCPM "/link", link, sizeof(link)) || !replug_link(link, irq, &up))
+		return false;
+	if (down && (up.threads <= down->threads || up.cc <= down->cc || up.power <= down->power))
+		return false;
+#ifdef SHIBA_RAM_USB_MANAGED
+	if (!replug_baseline.threads) {
+		if (!down)
+			return false;
+		replug_baseline = up;
+	} else if (up.threads != replug_baseline.threads || up.cc != replug_baseline.cc ||
+		   up.power != replug_baseline.power) {
+		return false;
+	}
+#endif
+	return tcpm_irq_owner(irq) && !access(REPLUG_PORT "-partner", F_OK) &&
 	       read_attr(REPLUG_PORT "/data_role", "[device]\n") &&
 	       read_attr(REPLUG_PORT "/power_role", "[sink]\n") &&
 	       read_attr(TCPM "/status", cc == 0x13 ? TCPM_CC1 : TCPM_CC2) &&
@@ -110,7 +129,7 @@ static bool check_replug(int watchdog, unsigned int irq, unsigned int cc)
 					irq, duration);
 				dprintf(logfd, "<5>shiba-ram-init: replug managed irq=%u cc=0x%02x\n",
 					irq, cc);
-				return check_udc(7) && replug_connected(irq, cc, &down);
+				return check_udc(REPLUG_ECHO) && replug_connected(irq, cc, &down);
 			}
 		}
 		if (usleep(100000))

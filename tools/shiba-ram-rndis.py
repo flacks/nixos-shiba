@@ -94,15 +94,20 @@ def echo(session, pin):
         raise SystemExit("USB SSH echo mismatch")
 
 
-def follow(stream, port, session, pin, *, tcpm=False, replug=False):
-    if tcpm and replug:
+def follow(stream, port, session, pin, *, tcpm=False, replug=False, managed=False):
+    if sum((tcpm, replug, managed)) > 1:
         raise SystemExit("Conflicting RNDIS profiles")
-    profile = 40 if replug else 39 if tcpm else 38
+    if managed:
+        profile, steps, replug_step = 41, 8, 2
+    elif replug:
+        profile, steps, replug_step = 40, 8, 7
+    else:
+        profile, steps, replug_step = (39 if tcpm else 38), 7, None
     release = f"Linux version 7.3.11-shiba-ram-sleep{profile} ".encode()
     deadline = time.monotonic() + 240
     step = 0
     started = pinned = False
-    waiting = detached = managed = False
+    waiting = detached = reattached = False
     absent_since = None
     detached_irq = None
     seen = []
@@ -143,7 +148,7 @@ def follow(stream, port, session, pin, *, tcpm=False, replug=False):
         if line.startswith(b"shiba-ram-init: result="):
             break
         if line.startswith(REPLUG):
-            if not replug or step != 7 or managed:
+            if step != replug_step or reattached:
                 raise SystemExit("Unexpected replug checkpoint")
             if not waiting:
                 if line != REPLUG + b"wait=180" or not present(port):
@@ -158,11 +163,11 @@ def follow(stream, port, session, pin, *, tcpm=False, replug=False):
             else:
                 if not re.fullmatch(REPLUG + b"managed irq=" + detached_irq + rb" cc=0x(?:13|1c)", line):
                     raise SystemExit("Unexpected managed connection")
-                managed = True
+                reattached = True
             continue
         if not line.startswith(CHECKPOINT):
             continue
-        if (not pinned or (step == 7 and not managed) or
+        if (not pinned or (step == replug_step and not reattached) or
                 line != CHECKPOINT + f"step={step} devices=1 bound=1 active=1".encode()):
             raise SystemExit("Unexpected RNDIS checkpoint")
         current = endpoint(port)
@@ -171,8 +176,11 @@ def follow(stream, port, session, pin, *, tcpm=False, replug=False):
         echo(session, pin)
         seen.append(current)
         print(f"step={step} bytes=65536", flush=True)
+        if managed and step == replug_step:
+            # The five device PM cycles start after the authenticated replug.
+            deadline = time.monotonic() + 120
         step += 1
-        if step == (8 if replug else 7):
+        if step == steps:
             return
     raise SystemExit("Missing RNDIS checkpoint")
 
@@ -182,6 +190,7 @@ if __name__ == "__main__":
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--tcpm", action="store_true", help="Require the TCPM handoff profile (39)")
     profile.add_argument("--replug", action="store_true", help="Require a physical USB replug after resume (40)")
+    profile.add_argument("--managed", action="store_true", help="Require a physical USB replug before device PM (41)")
     parser.add_argument("session", type=Path)
     parser.add_argument("capture", type=Path)
     parser.add_argument("port")
@@ -191,4 +200,5 @@ if __name__ == "__main__":
     archive.entries(args.session)
     with tempfile.TemporaryDirectory(dir=args.session) as tmp, args.capture.open("rb") as log:
         log.seek(0, 2)
-        follow(log, args.port, args.session, Path(tmp) / "pin", tcpm=args.tcpm, replug=args.replug)
+        follow(log, args.port, args.session, Path(tmp) / "pin",
+               tcpm=args.tcpm, replug=args.replug, managed=args.managed)

@@ -314,6 +314,22 @@ static bool run(void)
 		if (!check_ufs(i + 1))
 			return false;
 #endif
+#ifdef SHIBA_RAM_USB_MANAGED
+		/* The physical replug adds one transfer between the freezer
+		 * and the first device PM control. Preserve the PM step numbers.
+		 */
+		if (!check_udc(i ? i + 2 : 1))
+			return false;
+		if (!i) {
+			if (!check_tcpm(1))
+				return false;
+		} else {
+			if (!replug_connected(tcpm_irq, tcpm_cc, NULL))
+				return false;
+			dprintf(logfd, "<5>shiba-ram-init: tcpm step=%u managed=1 irq=%u cc=0x%02x\n",
+				i + 1, tcpm_irq, tcpm_cc);
+		}
+#else
 #ifdef SHIBA_RAM_USB_UDC
 		if (!check_udc(i + 1))
 			return false;
@@ -322,10 +338,15 @@ static bool run(void)
 		if (!check_tcpm(i + 1))
 			return false;
 #endif
+#endif
 		if (elapsed < (idle ? 1900 : 4500) || elapsed > 8500 ||
 		    !read_attr(WAKES, stages[i].after) ||
 		    !read_attr("/sys/devices/system/cpu/online", "0-8\n"))
 			return false;
+#ifdef SHIBA_RAM_USB_MANAGED
+		if (!i && !check_replug(watchdog, tcpm_irq, tcpm_cc))
+			return false;
+#endif
 #ifdef SHIBA_WLAN_INTERLEAVE
 		/* Only real timer wakes earn a restart. Stop the link again
 		 * before advancing to the next suspend attempt.
@@ -335,7 +356,7 @@ static bool run(void)
 #endif
 	}
 #endif
-#ifdef SHIBA_RAM_USB_REPLUG
+#if defined(SHIBA_RAM_USB_REPLUG) && !defined(SHIBA_RAM_USB_MANAGED)
 	if (!check_replug(watchdog, tcpm_irq, tcpm_cc))
 		return false;
 #endif

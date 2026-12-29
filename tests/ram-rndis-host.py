@@ -47,22 +47,23 @@ def expect(error, callback, *args):
 
 
 def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=False,
-           replug=False, absent=(0.25, 1.75), detached=False):
+           replug=False, managed=False, absent=(0.25, 1.75), detached=False):
     records = iter(lines)
     output = StringIO()
     lookups = echoes = 0
     clock = Clock()
-    if replug:
-        clock.limit = 456
+    replug_step = 2 if managed else 7 if replug else None
+    if replug_step is not None:
+        clock.limit = 576 if managed else 456
 
     def present(actual_port):
-        assert replug and actual_port == port and echoes == 7
+        assert actual_port == port and echoes == replug_step
         return not (absent[0] <= clock.now < absent[1])
 
     def lookup(actual_port):
         nonlocal lookups
         assert actual_port == port and pin.read_bytes() == pin_line
-        if lookups == 7:
+        if lookups == replug_step:
             assert present(actual_port)
         link = links[lookups]
         lookups += 1
@@ -80,7 +81,7 @@ def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=Fa
         pin = session / "pin"
         stream = SimpleNamespace(readline=lambda: next(records, b""))
         with patch.dict(follow.__globals__, fake), redirect_stdout(output):
-            expect(error, lambda: follow(stream, port, session, pin, tcpm=tcpm, replug=replug))
+            expect(error, lambda: follow(stream, port, session, pin, tcpm=tcpm, replug=replug, managed=managed))
         assert pin.exists() == pinned
         if pinned:
             assert pin.read_bytes() == pin_line
@@ -88,7 +89,7 @@ def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=Fa
     assert lookups == passed + (error == "Unexpected RNDIS enumeration sequence")
     expected = [f"step={i} bytes=65536\n" for i in range(passed)]
     if detached:
-        expected.insert(7, "detached=1\n")
+        expected.insert(replug_step, "detached=1\n")
     assert output.getvalue() == "".join(expected)
 
 
@@ -179,6 +180,37 @@ for wrong in (wait, down, managed.replace(b"13", b"00"), managed.replace(b"18", 
 for stale in (sequence[-1], (47, 85), (48, 84), sequence[0]):
     replay([*returned, managed, final], "Unexpected RNDIS enumeration sequence", **seven,
            detached=True, links=[*sequence, stale])
+
+
+# Profile 41 detaches after the freezer. Allow five more full PM cycles
+# beyond the 35 s reconnect window only after a successful step 2 echo.
+managed_boot = boot.replace(b"38 ", b"41 ")
+frozen = [managed_boot, key, *checkpoints[:2]]
+removed = [*frozen, wait, *([b""] * 200)]
+handoff = [*removed, down, managed]
+after = [*checkpoints[2:], final]
+two = dict(passed=2, pinned=True, managed=True)
+replay([*handoff, after[0], *([b""] * 4500), *after[1:]],
+       passed=8, pinned=True, managed=True, detached=True, links=links)
+replay([], "Conflicting RNDIS profiles", managed=True, replug=True)
+replay([], "Conflicting RNDIS profiles", managed=True, tcpm=True)
+replay([managed_boot], "Unexpected boot during USB test", replug=True)
+replay([replug_boot], "Unexpected boot during USB test", managed=True)
+replay([*frozen[:-1], wait], "Unexpected replug checkpoint", passed=1, pinned=True, managed=True)
+replay([*frozen, after[0]], "Unexpected RNDIS checkpoint", **two)
+replay([*removed, managed], "Unexpected detach report", **two, detached=True)
+replay([*removed, down, after[0]], "Unexpected RNDIS checkpoint", **two, detached=True)
+replay([*handoff, *([b""] * 3500), after[0]], "Missing RNDIS checkpoint", **two, detached=True)
+replay([*handoff, after[0], wait], "Unexpected replug checkpoint",
+       passed=3, pinned=True, managed=True, detached=True)
+replay([*handoff, *after[:-1], key], "Unexpected serial host key",
+       passed=7, pinned=True, managed=True, detached=True)
+replay([*handoff, *after[:-1]], "Missing RNDIS checkpoint",
+       passed=7, pinned=True, managed=True, detached=True)
+for step in range(2, 8):
+    for stale in ((links[step - 1][0], links[step][1]), (links[step][0], links[step - 1][1])):
+        replay([*handoff, *after], "Unexpected RNDIS enumeration sequence",
+               passed=step, pinned=True, managed=True, detached=True, links=[*links[:step], stale])
 
 
 def exchange(reply, status=0, error=None):

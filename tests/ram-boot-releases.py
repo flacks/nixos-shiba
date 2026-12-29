@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 41):
+        for profile in range(1, 42):
             cmdline = packer["ram_cmdline"](profile).split()
             self.assertIn(f"shiba_trial=ram-sleep-{profile}", cmdline)
             self.assertEqual(cmdline.count("pcie_aspm=off"), int(7 <= profile <= 18))
@@ -657,6 +657,11 @@ class BootReleases(unittest.TestCase):
         self.assertEqual(version(**base, usb_udc=True, usb_rndis=True, usb_tcpm=True), 39)
         replug = dict(usb_udc=True, usb_rndis=True, usb_tcpm=True, usb_replug=True)
         self.assertEqual(version(**base, **replug), 40)
+        managed = dict(replug, usb_managed=True)
+        self.assertEqual(version(**base, **managed), 41)
+        for required in replug:
+            with self.subTest(missing=required, managed=True), self.assertRaises(ValueError):
+                version(**base, **(managed | {required: False}))
         for required in ("usb_udc", "usb_rndis", "usb_tcpm"):
             with self.subTest(missing=required), self.assertRaises(ValueError):
                 version(**base, **(replug | {required: False}))
@@ -685,6 +690,8 @@ class BootReleases(unittest.TestCase):
                 version(**(base | flags), usb_udc=True, usb_rndis=True, usb_tcpm=True)
             with self.subTest(flags=flags, replug=True), self.assertRaises(ValueError):
                 version(**(base | flags), **replug)
+            with self.subTest(flags=flags, managed=True), self.assertRaises(ValueError):
+                version(**(base | flags), **managed)
 
     def test_usb_udc_config(self):
         fragment = ROOT / "pkgs/kernel-ram-sleep/usb-udc.config"
@@ -787,6 +794,16 @@ class BootReleases(unittest.TestCase):
         enabled.update({"USB_COMMON", "FUTEX", "EXYNOS_USI", "I2C_BOARDINFO", "REGMAP_I2C", "POWER_SUPPLY"})
         check = packer["check_usb_udc"]
         check(enabled, usb_rndis=True, usb_tcpm=True)
+        managed = "SHIBA_RAM_USB_MANAGED"
+        self.assertEqual((root / "usb-managed.config").read_text(), f"CONFIG_{managed}=y\n")
+        self.assertEqual((root / "no-usb-managed.config").read_text(), f"# CONFIG_{managed} is not set\n")
+        check(enabled | {managed}, usb_rndis=True, usb_tcpm=True, usb_managed=True)
+        with self.assertRaises(ValueError):
+            check(enabled | {managed}, usb_rndis=True, usb_tcpm=True)
+        with self.assertRaises(ValueError):
+            check(enabled | {managed}, usb_rndis=True, usb_managed=True)
+        with self.assertRaises(ValueError):
+            check(enabled, usb_rndis=True, usb_tcpm=True, usb_managed=True)
         with self.assertRaises(ValueError):
             check(enabled, usb_rndis=True)
         with self.assertRaises(ValueError):
@@ -813,6 +830,13 @@ class BootReleases(unittest.TestCase):
             (build / ".config").write_text("")
             with self.assertRaisesRegex(ValueError, "RAM USB TCPM configuration"):
                 packer["verify"](build, build / "init", usb_udc=True, usb_rndis=build, usb_replug=True)
+            for present, requested, replug in ((True, False, True), (False, True, True), (True, True, False)):
+                name = "usb-managed.config" if present else "no-usb-managed.config"
+                (build / ".config").write_text(fragment.read_text() + (root / name).read_text())
+                with self.subTest(present=present, requested=requested, replug=replug), self.assertRaisesRegex(
+                        ValueError, "RAM USB managed configuration"):
+                    packer["verify"](build, build / "init", usb_udc=True, usb_rndis=build, usb_tcpm=True,
+                                     usb_replug=replug, usb_managed=requested)
 
     def test_usb_kernel(self):
         check = packer["check_usb_kernel"]
@@ -834,6 +858,22 @@ class BootReleases(unittest.TestCase):
                 check(tcpm, *flags)
             if flags[1]:
                 check(tcpm, *flags, usb_tcpm=True)
+                managed = tcpm.replace(b"tcpm: alert ", b"tcpm: managed alert ")
+                check(managed, *flags, usb_tcpm=True, usb_managed=True)
+                with self.assertRaises(ValueError):
+                    check(managed, *flags, usb_tcpm=True)
+                with self.assertRaises(ValueError):
+                    check(tcpm, *flags, usb_tcpm=True, usb_managed=True)
+                with self.assertRaises(ValueError):
+                    check(managed, *flags, usb_managed=True)
+                for phase in (b"paused", b"resumed"):
+                    old = b"shiba-ram-tcpm: alert " + phase + b"\n\0"
+                    new = old.replace(b": alert ", b": managed alert ")
+                    for damaged in (managed.replace(new, b""), managed + old, managed.replace(new, old)):
+                        with self.subTest(phase=phase), self.assertRaises(ValueError):
+                            check(damaged, *flags, usb_tcpm=True, usb_managed=True)
+                    with self.assertRaises(ValueError):
+                        check(tcpm + new, *flags, usb_tcpm=True)
                 for line in route:
                     with self.assertRaises(ValueError):
                         check(tcpm.replace(line, b""), *flags, usb_tcpm=True)
@@ -953,6 +993,17 @@ class BootReleases(unittest.TestCase):
         for wrong in (tcpm, replug.replace(b"wait=180", b"wait=181"), replug.replace(b"armed=1", b"armed=0")):
             with self.assertRaises(ValueError):
                 check(wrong, **flags)
+        marker = b"shiba-ram-init: tcpm step=%u managed=1 irq=%u cc=0x%02x\n\0"
+        managed = replug + marker
+        check(managed, **flags, usb_managed=True)
+        with self.assertRaises(ValueError):
+            check(managed, **flags)
+        with self.assertRaises(ValueError):
+            check(tcpm + marker, True, usb_rndis=True, usb_tcpm=True, usb_managed=True)
+        for wrong in (replug, managed + marker, managed.replace(b"managed=1", b"managed=0"),
+                      managed.replace(b"armed=1", b"armed=0")):
+            with self.assertRaises(ValueError):
+                check(wrong, **flags, usb_managed=True)
 
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
@@ -960,9 +1011,9 @@ class BootReleases(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](41)
+            packer["ram_releases"](42)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep41"), last],
+                      [first.replace("sleep13", "sleep42"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):
