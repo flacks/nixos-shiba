@@ -13,6 +13,7 @@ acpm_read=0
 acpm_mfd=0
 touch_rails=0
 touch_provider=0
+touch_consumer=0
 kernel_flags=()
 options=()
 defines=()
@@ -21,10 +22,14 @@ case ${1-} in
     --pinctrl) version=3 ;;
     # Keys share either the isolated pinctrl or the read-only device sleep profile.
     --side-keys) version=3; side_keys=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1) ;;
-    --power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider)
+    --power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer)
         version=3
         if [[ $1 != --power-wake ]]; then version=6; fi
-        if [[ $1 == --touch-provider ]]; then
+        if [[ $1 == --touch-consumer ]]; then
+            touch_consumer=1
+            defines+=(-DSHIBA_RAM_TOUCH_CONSUMER=1)
+        fi
+        if [[ $1 == --touch-provider ]] || (( touch_consumer )); then
             touch_provider=1
             defines+=(-DSHIBA_RAM_TOUCH_PROVIDER=1)
         fi
@@ -124,7 +129,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -228,6 +233,7 @@ if (( version >= 3 )); then
         if (( acpm_mfd )); then cat "$src/acpm-mfd.config" >>seed; fi
         if (( touch_rails )); then cat "$src/touch-rails.config" >>seed; fi
         if (( touch_provider )); then cat "$src/touch-provider.config" >>seed; fi
+        if (( touch_consumer )); then cat "$src/touch-consumer.config" >>seed; fi
     else
         cat "$src/no-spi.config" >>seed
     fi
@@ -265,6 +271,7 @@ if (( side_keys )); then
         if (( acpm_mfd )); then profile_id=25; fi
         if (( touch_rails )); then profile_id=26; fi
         if (( touch_provider )); then profile_id=27; fi
+        if (( touch_consumer )); then profile_id=28; fi
         echo CONFIG_SHIBA_RAM_KEY_WAKE=y >>seed
     fi
 fi

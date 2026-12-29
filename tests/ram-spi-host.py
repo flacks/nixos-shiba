@@ -116,15 +116,21 @@ with tempfile.TemporaryDirectory() as folder:
     for mode, device in (('direct', 'shiba-ram-acpm/acpm_mfd_bus@15500000'),
                          ('mfd', 's2mpg14-regulator/s2mpg14-regulator'),
                          ('rails', 's2mpg14-regulator/s2mpg14-regulator'),
-                         ('provider', 's2mpg14-regulator/s2mpg14-regulator')):
+                         ('provider', 's2mpg14-regulator/s2mpg14-regulator'),
+                         ('consumer', 's2mpg14-regulator/s2mpg14-regulator')):
         flags = ['-DSHIBA_RAM_ACPM_READ=1']
         if mode != 'direct':
             flags.append('-DSHIBA_RAM_ACPM_MFD=1')
-        rails = mode in ('rails', 'provider')
+        rails = mode in ('rails', 'provider', 'consumer')
         if rails:
             flags.append('-DSHIBA_RAM_TOUCH_RAILS=1')
-        if mode == 'provider':
+        if mode in ('provider', 'consumer'):
             flags.append('-DSHIBA_RAM_TOUCH_PROVIDER=1')
+        if mode == 'consumer':
+            flags.append('-DSHIBA_RAM_TOUCH_CONSUMER=1')
+            consumer = drivers / 'shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer'
+            consumer.parent.mkdir(parents=True)
+            consumer.write_text('match\n')
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                         '-fno-sanitize-recover=all', *flags,
                         '-I', source, '-x', 'c', '-', '-o', probe],
@@ -141,14 +147,27 @@ with tempfile.TemporaryDirectory() as folder:
             events = result.stdout.splitlines()
             if valid:
                 suffix = ' rails=match' if rails else ''
-                if mode == 'provider':
+                if mode in ('provider', 'consumer'):
                     suffix += ' provider=2'
-                assert events == [line for step in range(3) for line in (
-                    f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0',
-                    f'<5>shiba-ram-init: acpm step={step} id=match{suffix}')]
+                expected = []
+                for step in range(3):
+                    expected.append(f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0')
+                    expected.append(f'<5>shiba-ram-init: acpm step={step} id=match{suffix}')
+                    if mode == 'consumer':
+                        expected.append(f'<5>shiba-ram-init: consumer step={step} match')
+                assert events == expected
             else:
                 assert events == ['<5>shiba-ram-init: spi step=0 hosts=1 devices=0',
                                   f'<5>shiba-ram-init: read mismatch /{attr.relative_to(root)}']
+        if mode == 'consumer':
+            consumer.unlink()
+            for value in (None, '', 'match', 'match\nx', 'match rails\n'):
+                if value is not None:
+                    consumer.write_text(value)
+                result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5)
+                assert result.returncode == 1
+                assert result.stdout.splitlines() == expected[:2] + [
+                    f'<5>shiba-ram-init: read mismatch /{consumer.relative_to(root)}']
 
     extra = masters / 'spi24'
     extra.mkdir()

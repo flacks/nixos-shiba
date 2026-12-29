@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 28):
+        for profile in range(1, 29):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -249,15 +249,54 @@ class BootReleases(unittest.TestCase):
             with self.subTest(suffix=suffix), self.assertRaises(ValueError):
                 check(marker + suffix, **flags, touch_provider=True)
 
+    def test_touch_consumer_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False, power_wake=True,
+                    display=True, spi_host=True, acpm_mfd=True, touch_rails=True, touch_provider=True)
+        self.assertEqual(version(**base), 27)
+        self.assertEqual(version(**base, touch_consumer=True), 28)
+        for flags in (dict(touch_provider=False), dict(touch_rails=False), dict(acpm_mfd=False),
+                      dict(acpm_read=True), dict(spi_host=False), dict(device_sleep=False), dict(wlan_stop=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags), touch_consumer=True)
+
+    def test_touch_consumer_config(self):
+        fragment = ROOT / "pkgs/kernel-ram-sleep/touch-consumer.config"
+        self.assertEqual(fragment.read_text().splitlines(), ["CONFIG_SHIBA_RAM_TOUCH_CONSUMER=y"])
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for enabled, requested, provider in ((False, True, True), (True, False, True), (True, True, False)):
+                (build / ".config").write_text(fragment.read_text() if enabled else "")
+                with self.subTest(enabled=enabled, requested=requested, provider=provider), self.assertRaisesRegex(
+                        ValueError, "RAM touch consumer configuration"):
+                    packer["verify"](build, build / "init", power_wake=True, device_sleep=True, display=True,
+                                     spi_host=True, acpm_mfd=True, touch_rails=True,
+                                     touch_provider=provider, touch_consumer=requested)
+
+    def test_touch_consumer_init(self):
+        check = packer["check_consumer_init"]
+        path = b"/sys/bus/platform/drivers/shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer\0"
+        marker = b"shiba-ram-init: consumer step=%u match"
+        check(path + marker, True)
+        check(b"", False)
+        for enabled, data in ((False, path + marker), (True, path), (True, marker), (True, b""),
+                              (False, path), (False, marker), (True, path + b"shiba-ram-init: consumer step=%u")):
+            with self.subTest(enabled=enabled, data=data), self.assertRaises(ValueError):
+                check(data, enabled)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](28)
+            packer["ram_releases"](29)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep28"), last],
+                      [first.replace("sleep13", "sleep29"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

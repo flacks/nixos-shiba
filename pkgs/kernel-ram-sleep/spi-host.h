@@ -17,6 +17,7 @@
 #define ACPM_DRIVER "shiba-ram-acpm/acpm_mfd_bus@15500000"
 #endif
 #define ACPM_ID "/sys/bus/platform/drivers/" ACPM_DRIVER "/shiba_ram_acpm_id"
+#define TOUCH_CONSUMER "/sys/bus/platform/drivers/shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer"
 
 /* A NULL host requires an empty directory, even for dangling symlinks. */
 static bool spi_inventory(const char *path, const struct stat *host)
@@ -77,6 +78,14 @@ static bool check_spi_host(unsigned int step)
 		return false;
 #ifdef SHIBA_RAM_TOUCH_PROVIDER
 	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match rails=match provider=2\n", step);
+#ifdef SHIBA_RAM_TOUCH_CONSUMER
+	if (!step)
+		for (int i = 0; i < 100 && access(TOUCH_CONSUMER, F_OK); ++i)
+			usleep(10000);
+	if (!read_attr(TOUCH_CONSUMER, "match\n"))
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: consumer step=%u match\n", step);
+#endif
 #else
 	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match rails=match\n", step);
 #endif
