@@ -29,6 +29,7 @@ struct device {
 	struct device *parent;
 	void *drvdata;
 	bool locked, pinned;
+	struct { bool is_suspended, direct_complete; } power;
 };
 struct request_queue {
 	struct scsi_device *queuedata;
@@ -69,7 +70,7 @@ struct ufs_hba {
 	struct device *dev;
 	struct Scsi_Host *host;
 	struct scsi_device *ufs_device_wlun, *ufs_rpmb_wlun;
-	bool host_sem, is_sys_suspended, eh_work, eeh_work;
+	bool host_sem, is_sys_suspended, eh_work, eeh_work, complete_put;
 	struct { bool closed, owner; } shiba_rpmb;
 	struct { bool lock; } dev_cmd;
 	struct { bool work; } ufs_rtc_update_work;
@@ -203,7 +204,7 @@ static int pm_runtime_get_if_active(struct device *dev)
 
 static void pm_runtime_put_noidle(struct device *dev)
 {
-	assert(dev->pinned && !hba.host_sem);
+	assert(dev->pinned && !hba.host_sem && !shiba_ufs_callback_owner);
 	dev->pinned = false;
 }
 
@@ -259,13 +260,25 @@ static int shiba_ufs_retained(struct ufs_hba *h, const char *phase, bool suspend
 	assert(h->host_sem && shiba_ufs_callback_owner == current && noio);
 	assert(attempts == N && controller.pinned);
 	for (int i = 0; i < ND; i++)
-		assert(disks[i].suspended);
+		assert(disks[i].suspended == (i != skip_disk));
 	/* A failed host suspend goes straight to the WLUN resume. */
 	if (fail_phase == 1 && phase_index == 2)
 		phase_index++;
 	assert(phase_index < ARRAY_SIZE(phases) && !strcmp(phase, phases[phase_index]));
 	return phase_index++ == fail_phase ? -EBUSY : 0;
 }
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+enum { SHIBA_DPM_UFS };
+static bool marked[2];
+
+static int shiba_dpm_mark(int path, bool resume)
+{
+	assert(path == SHIBA_DPM_UFS && controller.locked && !marked[resume]);
+	assert(marked[0] == resume && shiba_ufs_callback_owner == current);
+	marked[resume] = true;
+	return 0;
+}
+#endif
 #include "ufs-pm.h"
 
 /* Observe the actual bus callbacks, including rollback after a failed
@@ -278,7 +291,12 @@ static int bus_suspend(struct device *dev)
 	assert(s == &units[attempts++] && !resumed);
 	assert(noio && host.scan_mutex && shiba_ufs_callback_owner == current);
 	for (int i = 0; i < N; i++) {
-		assert(units[i].sdev_gendev.pinned && units[i].sdev_gendev.locked);
+		assert(units[i].sdev_gendev.pinned);
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+		assert(units[i].sdev_gendev.locked == (&units[i] == s));
+#else
+		assert(units[i].sdev_gendev.locked);
+#endif
 		assert(units[i].refs == 1 && units[i].quiesced_by == current);
 		assert(queues[i].pm_only == 1 && !queues[i].mq_freeze_depth);
 	}
@@ -304,6 +322,92 @@ static int bus_resume(struct device *dev)
 	return s - units == fail_resume ? -EIO : ret;
 }
 
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+/* Model the synchronous PM core around the actual SCSI bus and UFS callbacks.
+ * Keep fault injection local to the PM core's two storage checkpoints.
+ */
+static bool *poison;
+static int poison_suspend, abort_before;
+static struct device *lock_fail;
+
+static bool checkpoint(bool (*check)(void *, bool), void *ctx, bool suspended)
+{
+	bool inject = poison_suspend == suspended;
+
+	assert(!controller.locked && controller.pinned && shiba_ufs_callback_owner == current);
+	for (int i = 0; i < N; i++)
+		assert(!units[i].sdev_gendev.locked && units[i].sdev_gendev.pinned);
+	if (inject) {
+		if (poison)
+			*poison = !*poison;
+		busy = lock_fail;
+	}
+	bool valid = check(ctx, suspended);
+	if (inject) {
+		assert(!valid);
+		if (poison)
+			*poison = !*poison;
+		busy = NULL;
+	}
+	return valid;
+}
+
+static int shiba_dpm_cycle(bool (*check)(void *, bool), void *ctx)
+{
+	int ret = -EBUSY;
+
+	assert(hba.complete_put && controller.pinned && !controller.locked);
+	assert(shiba_ufs_callback_owner == current && host.scan_mutex && noio);
+	for (int i = 0; i < N; i++) {
+		assert(!units[i].sdev_gendev.locked && units[i].sdev_gendev.pinned);
+		assert(units[i].quiesced_by == current);
+	}
+	for (int i = 0; i < N; i++) {
+		struct device *dev = &units[i].sdev_gendev;
+
+		if (i == abort_before)
+			goto resume;
+		assert(device_trylock(dev));
+		int err = dev->bus->pm->suspend(dev);
+		device_unlock(dev);
+		if (err)
+			goto resume;
+		dev->power.is_suspended = true;
+	}
+	assert(device_trylock(&controller));
+	ret = ufshcd_system_suspend(&controller);
+	device_unlock(&controller);
+	if (!ret) {
+		assert(marked[0]);
+		controller.power.is_suspended = true;
+		if (!checkpoint(check, ctx, true))
+			ret = -EIO;
+		assert(device_trylock(&controller));
+		if (ufshcd_system_resume(&controller))
+			ret = -EIO;
+		else
+			assert(marked[1]);
+		device_unlock(&controller);
+		controller.power.is_suspended = false;
+	}
+resume:
+	for (int i = N - 1; i >= 0; i--) {
+		struct device *dev = &units[i].sdev_gendev;
+
+		if (!dev->power.is_suspended)
+			continue;
+		assert(device_trylock(dev));
+		if (dev->bus->pm->resume(dev))
+			ret = -EIO;
+		device_unlock(dev);
+		dev->power.is_suspended = false;
+	}
+	if (!checkpoint(check, ctx, false))
+		ret = -EIO;
+	return ret;
+}
+#endif
+
 static int reports;
 #define pr_info(msg) do { \
 	assert(!strcmp(msg, "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1\n")); \
@@ -326,10 +430,16 @@ static void setup(void)
 	busy = pin_fail = missing = NULL;
 	fail_phase = fail_disk = skip_disk = fail_resume = -1;
 	attempts = completed = resumed = reports = 0;
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+	poison = NULL;
+	lock_fail = NULL;
+	poison_suspend = abort_before = -1;
+	marked[0] = marked[1] = false;
+#endif
 	controller = (struct device){ .driver = &driver, .drvdata = &hba };
 	host = (struct Scsi_Host){ .dma_dev = &controller, .priv = &hba };
 	hba = (struct ufs_hba){
-		.dev = &controller, .host = &host, .ufs_device_wlun = &units[WL],
+		.dev = &controller, .host = &host, .ufs_device_wlun = &units[WL], .complete_put = true,
 		.ufs_rpmb_wlun = &units[RPMB], .shiba_rpmb.closed = true,
 	};
 	for (int i = 0; i < N; i++) {
@@ -369,10 +479,12 @@ static void run(bool success, int expected)
 	assert(phase_index == (expected < N ? 0 : fail_phase == 0 ? 1 : ARRAY_SIZE(phases)));
 	assert(!shiba_ufs_callback_owner && !noio && !host.scan_mutex && !host.refs);
 	assert(!controller.locked && !controller.pinned && !hba.host_sem && !hba.is_sys_suspended);
+	assert(hba.complete_put && !controller.power.is_suspended);
 	for (int i = 0; i < N; i++) {
 		struct scsi_device *s = &units[i];
 
 		assert(!s->refs && !s->sdev_gendev.locked && !s->sdev_gendev.pinned);
+		assert(!s->sdev_gendev.power.is_suspended);
 		assert(s->sdev_state == SDEV_RUNNING && !s->quiesced_by && !s->state_mutex);
 		assert(!queues[i].pm_only && !queues[i].mq_freeze_depth && !queues[i].entered);
 		if (i < ND)
@@ -406,8 +518,14 @@ int main(void)
 			assert(completed == i);
 			setup();
 			skip_disk = i;
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+			/* The PM core checks all disks after the full suspend walk. */
+			run(false, N);
+			assert(completed == N);
+#else
 			run(false, i + 1);
 			assert(completed == i + 1);
+#endif
 		} else {
 			REFUSE(missing = &units[i].sdev_gendev);
 			REFUSE(units[i].sdev_gendev.driver = &sd_template.gendrv);
@@ -424,6 +542,34 @@ int main(void)
 		run(false, N);
 		assert(completed == N - (i == 0));
 	}
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+	for (int i = 0; i < N; i++) {
+		setup();
+		abort_before = i;
+		run(false, i);
+		assert(completed == i);
+	}
+	for (int phase = 0; phase <= 1; phase++) {
+#define POISON(change) do { setup(); poison_suspend = phase; change; run(false, N); } while (0)
+		POISON(poison = &hba.complete_put);
+		POISON(poison = &hba.is_sys_suspended);
+		POISON(poison = &controller.power.direct_complete);
+		POISON(poison = &controller.power.is_suspended);
+		for (int i = 0; i < N; i++) {
+			struct device *dev = &units[i].sdev_gendev;
+
+			POISON(lock_fail = dev);
+			POISON(poison = &dev->power.direct_complete);
+			POISON(poison = &dev->power.is_suspended);
+			POISON(poison = &units[i].requeue_work);
+			if (i < ND)
+				POISON(poison = &disks[i].suspended);
+		}
+#undef POISON
+	}
+	puts("Phosh SCSI device PM: per-device locks, both checkpoints and partial rollback passed");
+#else
 	puts("Phosh SCSI: seven bus callbacks, disk command guards and reverse rollback passed");
+#endif
 	return 0;
 }

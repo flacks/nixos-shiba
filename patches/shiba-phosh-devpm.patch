@@ -1,0 +1,285 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -34,0 +35 @@
++#include <linux/console.h>
+@@ -74,0 +76,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	unsigned int suspended, resumed, direct, syscore;
++	unsigned int suspend_calls, resume_calls, seen[2];
++	struct task_struct *owner;
++	bool resuming;
++#endif
+@@ -382 +389 @@
+-#ifdef CONFIG_SUSPEND
++#if defined(CONFIG_SUSPEND) || defined(CONFIG_SHIBA_PHOSH_DEVPM_TEST)
+@@ -1138,0 +1146,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	shiba_dpm.resumed++;
++#endif
+@@ -1201,0 +1212,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (callback)
++		shiba_dpm.resume_calls++;
++#endif
+@@ -1967,0 +1982,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	/* Stop at the next device boundary. Always run the full unwind. */
++	if (current != shiba_dpm.owner || time_after_eq(jiffies, shiba_dpm.deadline))
++		WRITE_ONCE(async_error, -ETIMEDOUT);
++#endif
+@@ -2054,0 +2074,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (callback)
++		shiba_dpm.suspend_calls++;
++#endif
+@@ -2070,0 +2094,9 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (dev->power.syscore) {
++		shiba_dpm.syscore++;
++	} else if (dev->power.is_suspended) {
++		shiba_dpm.suspended++;
++		if (dev->power.direct_complete)
++			shiba_dpm.direct++;
++	}
++#endif
+@@ -2384,0 +2417,47 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++/* A single owner must see each retained driver once per direction. */
++int shiba_dpm_mark(enum shiba_dpm_path path, bool resume)
++{
++	if (READ_ONCE(shiba_dpm.owner) != current || resume != shiba_dpm.resuming ||
++	    (unsigned int)path >= SHIBA_DPM_PATHS || (shiba_dpm.seen[resume] & BIT(path)))
++		return -EBUSY;
++	shiba_dpm.seen[resume] |= BIT(path);
++	return 0;
++}
++
++int shiba_dpm_cycle(bool (*check)(void *, bool), void *context)
++{
++	unsigned int all = BIT(SHIBA_DPM_PATHS) - 1;
++	int ret;
++
++	lockdep_assert_held(&system_transition_mutex);
++	if (!pm_freezing || !pm_nosig_freezing || READ_ONCE(pm_async_enabled) ||
++	    shiba_dpm.owner || shiba_dpm.resuming || !shiba_dpm.prepared)
++		return -EBUSY;
++
++	WRITE_ONCE(shiba_dpm.owner, current);
++	console_suspend_all();
++	pm_restrict_gfp_mask();
++	ret = dpm_suspend(PMSG_SUSPEND);
++	if (!ret && (shiba_dpm.suspended + shiba_dpm.syscore != shiba_dpm.prepared ||
++		     shiba_dpm.seen[0] != all || !check(context, true)))
++		ret = -EIO;
++
++	/* Even a failed suspend moves the unvisited entries to the resume list. */
++	shiba_dpm.resuming = true;
++	dpm_resume(PMSG_RESUME);
++	if (READ_ONCE(async_error) || shiba_dpm.resumed != shiba_dpm.suspended ||
++	    shiba_dpm.seen[1] != shiba_dpm.seen[0] || !check(context, false))
++		ret = -EIO;
++	pm_restore_gfp_mask();
++	console_resume_all();
++	WRITE_ONCE(shiba_dpm.owner, NULL);
++	if (ret)
++		return ret;
++	pr_info("shiba-dpm: suspended=%u resumed=%u suspend_calls=%u resume_calls=%u direct=%u syscore=%u\n",
++		shiba_dpm.suspended, shiba_dpm.resumed, shiba_dpm.suspend_calls,
++		shiba_dpm.resume_calls, shiba_dpm.direct, shiba_dpm.syscore);
++	return 0;
++}
++#endif
++
+@@ -2404,0 +2484,14 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	/* On success the caller owns completion after releasing all queues. */
++	if (!ret)
++		return 0;
++#endif
++	return shiba_dpm_finish(host, held, ret);
++}
++
++int shiba_dpm_finish(struct device *host, const bool *held, int ret)
++{
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (!ret && (!READ_ONCE(*held) || !shiba_dpm.resuming))
++		ret = -EIO;
++#endif
+--- a/drivers/base/platform.c
++++ b/drivers/base/platform.c
+@@ -1253 +1253 @@
+-#ifdef CONFIG_SUSPEND
++#if defined(CONFIG_SUSPEND) || defined(CONFIG_SHIBA_PHOSH_DEVPM_TEST)
+--- a/include/linux/platform_device.h
++++ b/include/linux/platform_device.h
+@@ -394 +394 @@
+-#ifdef CONFIG_SUSPEND
++#if defined(CONFIG_SUSPEND) || defined(CONFIG_SHIBA_PHOSH_DEVPM_TEST)
+--- a/include/linux/pm.h
++++ b/include/linux/pm.h
+@@ -831,0 +832 @@
++int shiba_dpm_finish(struct device *host, const bool *held, int ret);
+@@ -832,0 +834,12 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++enum shiba_dpm_path {
++	SHIBA_DPM_WDT,
++	SHIBA_DPM_USB,
++	SHIBA_DPM_UFS,
++	SHIBA_DPM_TOUCH,
++	SHIBA_DPM_PATHS,
++};
++
++int shiba_dpm_mark(enum shiba_dpm_path path, bool resume);
++int shiba_dpm_cycle(bool (*check)(void *, bool), void *context);
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -425,0 +426,10 @@
++config SHIBA_PHOSH_DEVPM_TEST
++	bool "Exercise Shiba synchronous device suspend on the Phosh root"
++	depends on SHIBA_PHOSH_SCSI_TEST && SHIBA_PHOSH_PREPARE_TEST
++	depends on USB_DWC3=y && SHIBA_WDT_CORE_HANDOFF && SHIBA_WDT_DIAGNOSTICS
++	help
++	  Run the PM core's regular suspend and resume callbacks once on
++	  the temporary USB kernel with the desktop frozen. Retain UFS,
++	  USB and the CL0 watchdog. Require pm_async=off and a working
++	  recovery path. Do not enter late, noirq or system sleep.
++
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -368,0 +369,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (shiba_dpm_finish(dev, &hba->complete_put, shiba_ufs_drain(dev, &first))) {
++#else
+@@ -369,0 +373 @@
++#endif
+@@ -11770,0 +11775,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (!ret)
++		ret = shiba_dpm_mark(SHIBA_DPM_UFS, false);
++#endif
+@@ -11813,0 +11822,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (!ret)
++		ret = shiba_dpm_mark(SHIBA_DPM_UFS, true);
++#endif
+--- a/drivers/ufs/core/shiba-scsi-pm.h
++++ b/drivers/ufs/core/shiba-scsi-pm.h
+@@ -28,0 +29,34 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++struct shiba_scsi_walk {
++	struct ufs_hba *hba;
++	struct scsi_device **units;
++};
++
++static bool shiba_scsi_check_walk(void *data, bool suspended)
++{
++	struct shiba_scsi_walk *walk = data;
++	struct ufs_hba *hba = walk->hba;
++	int i;
++
++	if (hba->is_sys_suspended != suspended || !hba->complete_put ||
++	    hba->dev->power.is_suspended != suspended || hba->dev->power.direct_complete)
++		return false;
++	for (i = 0; i < SHIBA_SCSI_UNITS; i++) {
++		struct scsi_device *sdev = walk->units[i];
++		struct device *dev = &sdev->sdev_gendev;
++		bool valid;
++
++		if (!device_trylock(dev))
++			return false;
++		valid = dev->power.is_suspended == suspended && !dev->power.direct_complete &&
++			shiba_ufs_queue_state(sdev, 0, suspended) &&
++			shiba_ufs_probe_queue(sdev->request_queue, suspended) &&
++			(i >= SHIBA_UFS_DISKS || shiba_sd_pm_ready(sdev, suspended));
++		device_unlock(dev);
++		if (!valid)
++			return false;
++	}
++	return true;
++}
++#endif
++
+@@ -42 +76,6 @@
+-	int locked = 0, pinned = 0, suspended = 0;
++	int locked = 0, pinned = 0;
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	struct shiba_scsi_walk walk = { .hba = hba, .units = units };
++#else
++	int suspended = 0;
++#endif
+@@ -76,0 +116,11 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	/* The PM core takes each device lock itself. Keep active references
++	 * and queue ownership, and never dispatch on a different task.
++	 */
++	while (locked)
++		device_unlock(&units[--locked]->sdev_gendev);
++	ret = shiba_dpm_cycle(shiba_scsi_check_walk, &walk);
++	for (i = SHIBA_SCSI_UNITS - 1; i >= SHIBA_UFS_DISKS; i--)
++		if (units[i]->quiesced_by == current)
++			scsi_device_resume(units[i]);
++#else
+@@ -103,0 +154 @@
++#endif
+--- a/drivers/watchdog/s3c2410_wdt.c
++++ b/drivers/watchdog/s3c2410_wdt.c
+@@ -1146,2 +1146,2 @@
+-	 * CL0 is already running and cannot be stopped. Only the RAM test
+-	 * has a bounded idle wait and a userspace owner checking each cycle.
++	 * CL0 stays running. Only the RAM idle test and synchronous
++	 * handheld PM test have a userspace owner checking each cycle.
+@@ -1149 +1149,8 @@
+-	if (!shiba_ram_s2idle_active() || !watchdog_active(wdd) ||
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (shiba_dpm_mark(SHIBA_DPM_WDT, resume))
++		return -EBUSY;
++#else
++	if (!shiba_ram_s2idle_active())
++		return -EBUSY;
++#endif
++	if (!watchdog_active(wdd) ||
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2895,0 +2896,20 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++/* Keep the connected console transport on its inherited USB2 link. */
++static int dwc3_shiba_retain(struct device *dev, bool resume)
++{
++	struct dwc3 *dwc = dev_get_drvdata(dev);
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") ||
++	    !of_device_is_compatible(dev->of_node, "google,shiba-dwc3-handoff") ||
++	    strcmp(of_node_full_name(dev->of_node), "/shiba-usb-handoff/usb@11210000") ||
++	    dwc->dr_mode != USB_DR_MODE_PERIPHERAL ||
++	    dwc->current_dr_role != DWC3_GCTL_PRTCAP_DEVICE ||
++	    !pm_runtime_active(dev) || !dwc->gadget || !dwc->connected ||
++	    !dwc->softconnect || !dwc->pullups_connected ||
++	    dwc->gadget->speed != USB_SPEED_HIGH ||
++	    dwc->gadget->state != USB_STATE_CONFIGURED)
++		return -EBUSY;
++	return shiba_dpm_mark(SHIBA_DPM_USB, resume);
++}
++#endif
++
+@@ -2897,0 +2918,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	return dwc3_shiba_retain(dev, false);
++#endif
+@@ -2902,0 +2926,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	return dwc3_shiba_retain(dev, true);
++#endif
+--- a/drivers/input/touchscreen/goodix_berlin_core.c
++++ b/drivers/input/touchscreen/goodix_berlin_core.c
+@@ -639,0 +640,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	if (shiba_dpm_mark(SHIBA_DPM_TOUCH, false))
++		return -EBUSY;
++#endif
+@@ -656,0 +661,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
++	return shiba_dpm_mark(SHIBA_DPM_TOUCH, true);
++#else
+@@ -657,0 +665 @@
++#endif

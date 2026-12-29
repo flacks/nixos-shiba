@@ -7,12 +7,15 @@ umask 077
 [[ $EUID == 0 && $(uname -r) == 7.3.11-shiba-mobile-root1 ]]
 scsi=0
 prepare=0
+devpm=0
 if (($#)); then
-    [[ $# == 1 && ( $1 == --scsi || $1 == --prepare ) ]]
-    scsi=1
-    if [[ $1 == --prepare ]]; then
-        prepare=1
-    fi
+    [[ $# == 1 ]]
+    case $1 in
+        --devpm) devpm=1 ;&
+        --prepare) prepare=1 ;&
+        --scsi) scsi=1 ;;
+        *) exit 1 ;;
+    esac
 fi
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.phosh_freezer=') == shiba.phosh_freezer=1 ]]
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
@@ -31,6 +34,14 @@ if ((prepare)); then
     grep -Fxq 'CONFIG_PM_SLEEP=y' <<<"$config"
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_prepare(=|$)' >/dev/null ||
      grep -Eq '^CONFIG_(SHIBA_PHOSH_PREPARE_TEST|PM_SLEEP)=' <<<"$config"; then
+    exit 1
+fi
+if ((devpm)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_devpm(=|$)') == shiba.phosh_devpm=1 ]]
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^pm[-_]async(=|$)') == pm_async=off ]]
+    grep -Fxq 'CONFIG_SHIBA_PHOSH_DEVPM_TEST=y' <<<"$config"
+elif tr ' ' '\n' </proc/cmdline | grep -E '^(shiba\.phosh_devpm|pm[-_]async)(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_DEVPM_TEST=' <<<"$config"; then
     exit 1
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
@@ -77,6 +88,12 @@ scsi_inventory() {
         esac
     done
 }
+devpm_link() {
+    local udc=/sys/class/udc/11210000.usb
+    local controllers=(/sys/class/udc/*)
+    [[ $(</sys/power/pm_async) == 0 && ${#controllers[@]} == 1 && ${controllers[0]} == "$udc" &&
+       $(<"$udc/state") == configured && $(<"$udc/current_speed") == high-speed ]]
+}
 guard() {
     [[ $(systemctl is-system-running) == running ]]
     [[ $(systemctl show -p LoadState --value shiba-wifi-boot.service) == masked ]]
@@ -86,6 +103,9 @@ guard() {
         exit 1
     fi
     [[ -r /sys/power/state && -z $(</sys/power/state) ]]
+    if ((devpm)); then
+        devpm_link
+    fi
     [[ $(</sys/bus/platform/devices/13200000.ufs/shiba_storage_ready) == closed ]]
     [[ $(</sys/class/block/sda/ro) == 0 ]]
     for disk in sdb sdc sdd; do
@@ -153,6 +173,10 @@ for ((i=0; i<36; i++)); do
 done
 ((before >= 55))
 sync
+if ((devpm)); then
+    # The watchdog preflight can take several seconds. Check again now.
+    devpm_link
+fi
 read -r before <"$wd/timeleft"
 ((before >= 52))
 restore=1
@@ -164,6 +188,9 @@ printf '20000\n' >"$limit"
 [[ $(<"$limit") == 20000 ]]
 restore=0
 ((after > 30 && after < before))
+if ((devpm)); then
+    devpm_link
+fi
 if ((scsi)); then
     scsi_inventory
 fi

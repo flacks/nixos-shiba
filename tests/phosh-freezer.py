@@ -15,8 +15,12 @@ CMD = "Kernel command line: "
 FLAG = "shiba.phosh_freezer=1"
 SCSI_FLAG = "shiba.phosh_scsi=1"
 PREPARE_FLAG = "shiba.phosh_prepare=1"
+DEVPM_FLAG = "shiba.phosh_devpm=1"
 DPM_FIELDS = ("prepared", "completed", "prepare_calls", "complete_calls")
 DPM_RECORD = re.compile("PM: shiba-dpm:" + "".join(f" {name}=([1-9][0-9]{{0,4}})" for name in DPM_FIELDS))
+DEVPM_FIELDS = ("suspended", "resumed", "suspend_calls", "resume_calls", "direct", "syscore")
+DEVPM_RECORD = re.compile("PM: shiba-dpm:" + "".join(
+    f" {name}=(0|[1-9][0-9]{{0,4}})" for name in DEVPM_FIELDS))
 SCSI_RECORD = "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1"
 KERNEL = "Linux version 7.3.11-shiba-mobile-root1"
 HOST = "shiba-wlan-host 13120000.pcie: phosh freezer "
@@ -28,7 +32,7 @@ FAILURE = re.compile(
     r"I/O error|EXT4-fs (?:error|warning)|(?:ufs|scsi).*(?:timed out|failed|error:)|"
     r"watchdog.*(?:expired|did not stop)|PM: suspend (?:entry|exit)|"
     r"task freezer cycle=|shiba wlan: activation started|BCM4398 online", re.I)
-FREEZER = re.compile(r"phosh freezer |shiba-ufs: |shiba-dpm:|Freezing (?:user space|remaining freezable)|"
+FREEZER = re.compile(r"phosh freezer |shiba-ufs: |shiba-dpm:|shiba-cl0:|Freezing (?:user space|remaining freezable)|"
                      r"OOM killer (?:disabled|enabled)|Restarting (?:tasks:|kernel threads)")
 FAULT = re.compile(r"\b(?:warn(?:ing)?|error|failed|failure|timeout|timed out|aborted)\b|"
                    r"reboot:|watchdog.*(?:stop|expire)", re.I)
@@ -43,7 +47,7 @@ def require(condition, reason):
         raise Rejected(reason)
 
 
-def boot(raw, *, scsi=False, prepare=False):
+def boot(raw, *, scsi=False, prepare=False, devpm=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -60,16 +64,20 @@ def boot(raw, *, scsi=False, prepare=False):
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
-    for flag, required in ((SCSI_FLAG, scsi or prepare), (PREPARE_FLAG, prepare)):
+    for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
+                           (DEVPM_FLAG, devpm), ("pm_async=off", devpm)):
+        # Reject mixed spellings just as the live runner does for pm_async.
+        key = flag.partition("=")[0]
+        names = (key, "pm-async") if key == "pm_async" else (key,)
         options = [word for line in commands for word in line[len(CMD):].split()
-                   if word.partition("=")[0] == flag.partition("=")[0]]
+                   if word.partition("=")[0] in names]
         require(options == ([flag] if required else []), "Wrong or ambiguous trial boot option")
     require(not any("SHIBA_WDT_" in line for line in lines[start:index]),
             "Watchdog event before kernel command line")
     return lines[start:end], index - start
 
 
-def watchdog(lines, begin, thaw):
+def watchdog(lines, begin, thaw, cl0):
     events = [(i, *WDT["record"](line)) for i, line in enumerate(lines) if "SHIBA_WDT_" in line]
     require(all(tag in (PING, SAMPLE) for _, tag, _ in events), "Watchdog clock unavailable")
     require(all(a[2]["boottime_ns"] < b[2]["boottime_ns"] for a, b in zip(events, events[1:])),
@@ -91,7 +99,8 @@ def watchdog(lines, begin, thaw):
                 all(p["active"] == 1 and p["timeout"] == 60 and p["reload"] == 65455
                     for p in (a, b, c)) and c["boottime_ns"] - a["boottime_ns"] < 60_000_000_000,
                 "Unverified watchdog handoff")
-    require(len(events) == len(before) + len(after) and before and after and
+    during = [e for e in events if begin < e[0] < thaw]
+    require(len(during) == len(cl0) and before and after and
             before[-1][1] == after[0][1] == SAMPLE, "Missing or interrupted watchdog measurements")
     # systemd pings independently. Accept earlier timeleft polling and later
     # observations, but only use the closest samples bracketing the freezer.
@@ -114,7 +123,12 @@ def watchdog(lines, begin, thaw):
                 any(s.startswith("systemd-shutdown[1]: ") for s in lines[thaw:i+3]) and
                 "reboot: Restarting system" in lines[i + 2:], "Unexpected watchdog close")
     pre, post = before[-1][2], after[0][2]
-    for sample, minimum in ((pre, 52), (post, 31)):
+    # Each CL0 callback logs its hardware snapshot before reporting seconds.
+    # No other reads or reloads may appear while tasks are frozen.
+    for (i, tag, sample), (mark, seconds) in zip(during, cl0):
+        require(tag == SAMPLE and i + 1 == mark and sample["timeleft"] == seconds,
+                "Mismatched CL0 callback and watchdog sample")
+    for sample, minimum in [(pre, 52), (post, 31)] + [(p, 45) for _, _, p in during]:
         require(sample["pid"] and sample["valid"] and sample["frequency"] == 24576000 and
                 sample["control"] == 0x0001af39 and 0 < sample["count"] <= 65455 and
                 minimum <= sample["timeleft"] == sample["count"] * 176 * 128 // 24576000,
@@ -123,33 +137,39 @@ def watchdog(lines, begin, thaw):
     require(6_000_000_000 <= delta < 15_000_000_000 and
             last["boottime_ns"] - first["boottime_ns"] < 60_000_000_000,
             "Invalid watchdog interval")
-    expected = delta * 24576000 / (176 * 128 * 1_000_000_000)
-    require(abs(pre["count"] - post["count"] - expected) <= 3,
-            "Watchdog did not count down continuously")
+    for reading in [p for _, _, p in during] + [post]:
+        elapsed = reading["boottime_ns"] - pre["boottime_ns"]
+        expected = elapsed * 24576000 / (176 * 128 * 1_000_000_000)
+        require(abs(pre["count"] - reading["count"] - expected) <= 3,
+                "Watchdog did not count down continuously")
     return dict(watchdog_before_s=pre["timeleft"], watchdog_after_s=post["timeleft"],
                 watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
 
 
-def report(raw, *, scsi=False, prepare=False):
+def report(raw, *, scsi=False, prepare=False, devpm=False):
+    prepare = prepare or devpm
     scsi = scsi or prepare
-    lines, cmd = boot(raw, scsi=scsi, prepare=prepare)
+    lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
-    require(len(records) == 15 + scsi + prepare and records[0][0] > cmd,
+    require(len(records) == 15 + scsi + prepare + 3 * devpm and records[0][0] > cmd,
             "Missing or repeated freezer records")
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
             "Error during storage or task freeze")
-    events = iter(line for _, line in records)
+    events = iter(records)
+
+    def take():
+        return next(events)[1]
 
     def expect(text):
-        require(next(events) == text, "Unexpected freezer record or order")
+        require(take() == text, "Unexpected freezer record or order")
 
     def stage(name):
         expect("Freezing " + name)
         match = re.fullmatch(r"Freezing " + name + r" completed \(elapsed ([0-2])\.([0-9]{3}) seconds\)",
-                             next(events))
+                             take())
         require(match, "Missing task freeze completion")
         return int(match[1]) * 1000 + int(match[2])
 
@@ -158,14 +178,35 @@ def report(raw, *, scsi=False, prepare=False):
     expect("OOM killer disabled.")
     kernel_ms = stage("remaining freezable tasks")
     dpm = {}
+    cl0 = []
+    if devpm:
+        for phase in ("suspend", "resume"):
+            index, line = next(events)
+            prefix = WDT["DEVICE"] + f"shiba-cl0: {phase} left="
+            match = re.fullmatch(re.escape(prefix) + r"([0-9]{2})", line)
+            require(match, "Missing or malformed CL0 callback")
+            seconds = int(match[1])
+            cl0.append((index, seconds))
+            dpm[f"cl0_{phase}_s"] = seconds
+        require(45 <= dpm["cl0_resume_s"] <= dpm["cl0_suspend_s"] <= 60,
+                "Invalid CL0 callback countdown")
+        match = DEVPM_RECORD.fullmatch(take())
+        require(match, "Missing or malformed device suspend record")
+        suspended, resumed, down, up, direct, syscore = counts = tuple(map(int, match.groups()))
+        require(8 <= suspended == resumed and
+                8 <= min(down, up) <= max(down, up) <= suspended - direct,
+                "Invalid device suspend counts")
+        dpm.update(("dpm_" + key, count) for key, count in zip(DEVPM_FIELDS, counts))
+        expect(SCSI_RECORD)
     if prepare:
-        match = DPM_RECORD.fullmatch(next(events))
+        match = DPM_RECORD.fullmatch(take())
         require(match, "Missing or malformed device preparation record")
         prepared, completed, prepare_calls, complete_calls = counts = tuple(map(int, match.groups()))
         require(prepared == completed <= 65535 and max(prepare_calls, complete_calls) <= prepared,
                 "Invalid device preparation counts")
-        dpm = {"dpm_" + key: count for key, count in zip(DPM_FIELDS, counts)}
-    if scsi:
+        require(not devpm or suspended + syscore == prepared, "Incomplete device suspend walk")
+        dpm.update(("dpm_" + key, count) for key, count in zip(DPM_FIELDS, counts))
+    if scsi and not devpm:
         expect(SCSI_RECORD)
         bus = 7 if prepare else 6
         require(records[bus + 1][0] == records[bus][0] + 1, "Nonadjacent SCSI and retained reports")
@@ -174,7 +215,7 @@ def report(raw, *, scsi=False, prepare=False):
     expect("shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4")
     totals = re.fullmatch("shiba-ufs: totals" + "".join(
         f" {name}=(?P<{name}>0|[1-9][0-9]{{0,19}})" for name in ("scsi", "mgmt", "tm", "uic")),
-        next(events))
+        take())
     require(totals and int(totals["scsi"]) and all(int(x) < 2**64 for x in totals.groups()),
             "Invalid UFS totals")
     expect("shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0")
@@ -182,7 +223,7 @@ def report(raw, *, scsi=False, prepare=False):
     expect("Restarting tasks: Starting")
     expect("Restarting tasks: Done")
     expect(HOST + "thawed host idle")
-    samples = watchdog(lines, begin, thaw)
+    samples = watchdog(lines, begin, thaw, cl0)
     require(samples["watchdog_sample_ms"] >= 6000 + user_ms + kernel_ms,
             "Watchdog interval shorter than freezer stages")
     if scsi:
@@ -199,10 +240,11 @@ if __name__ == "__main__":
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--scsi", action="store_true", help="Require the seven-device SCSI bus test")
     profile.add_argument("--prepare", action="store_true", help="Require device preparation and SCSI tests")
+    profile.add_argument("--devpm", action="store_true", help="Require synchronous device suspend and resume")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare),
+        print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare, devpm=args.devpm),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

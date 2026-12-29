@@ -140,14 +140,23 @@ def prepare_scsi(kernel, work):
     shutil.copyfile(core / "shiba-scsi-pm.h", work / "shiba-scsi-pm.h")
 
 
-def prepare_dpm(kernel, work):
+def prepare_dpm(kernel, work, devpm):
     source = (kernel / "drivers/base/power/main.c").read_text()
-    functions = ("device_complete", "dpm_complete", "device_prepare",
-                 "dpm_prepare", "shiba_dpm_rehearse")
+    functions = ["device_complete", "dpm_complete", "device_prepare", "dpm_prepare"]
+    if "int shiba_dpm_finish(" in source:
+        functions.append("shiba_dpm_finish")
+    functions.append("shiba_dpm_rehearse")
     end = source.index("} shiba_dpm;") + len("} shiba_dpm;")
     start = source.rindex("static struct {", 0, end)
-    (work / "dpm.h").write_text(source[start:end] + "\n" +
-                                "\n".join(function(source, fn) for fn in functions) + "\n")
+    declarations = [source[start:end]]
+    if devpm:
+        pm = (kernel / "include/linux/pm.h").read_text()
+        start = pm.index("enum shiba_dpm_path {")
+        declarations.append(pm[start:pm.index("};", start) + 2])
+        functions.extend(("device_suspend", "dpm_suspend", "device_resume", "dpm_resume",
+                          "shiba_dpm_mark", "shiba_dpm_cycle"))
+    declarations.extend(function(source, fn) for fn in functions)
+    (work / "dpm.h").write_text("\n".join(declarations) + "\n")
 
 
 def main():
@@ -172,17 +181,22 @@ def main():
         subprocess.run([binary], check=True, timeout=15)
         if "config SHIBA_PHOSH_SCSI_TEST" in config:
             prepare_scsi(args.kernel, work)
+            profiles = [[]]
+            if "config SHIBA_PHOSH_DEVPM_TEST" in config:
+                profiles.append(["-DCONFIG_SHIBA_PHOSH_DEVPM_TEST=1"])
             model = MODEL.with_name("scsi-pm-model.c")
-            subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_SCSI_TEST=1",
-                            "-I", work, model, "-o", binary], check=True)
-            subprocess.run([binary], check=True, timeout=15)
-            if "config SHIBA_PHOSH_PREPARE_TEST" in (args.kernel / "kernel/power/Kconfig").read_text():
-                prepare_dpm(args.kernel, work)
-                model = MODEL.with_name("dpm-prepare-model.c")
-                subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_PREPARE_TEST=1",
-                                "-I", work, "-isystem", args.kernel / "tools/include",
-                                model, "-o", binary], check=True)
+            for extra in profiles:
+                subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_SCSI_TEST=1",
+                                *extra, "-I", work, model, "-o", binary], check=True)
                 subprocess.run([binary], check=True, timeout=15)
+            if "config SHIBA_PHOSH_PREPARE_TEST" in (args.kernel / "kernel/power/Kconfig").read_text():
+                model = MODEL.with_name("dpm-prepare-model.c")
+                for extra in profiles:
+                    prepare_dpm(args.kernel, work, bool(extra))
+                    subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_PREPARE_TEST=1",
+                                    *extra, "-I", work, "-isystem", args.kernel / "tools/include",
+                                    model, "-o", binary], check=True)
+                    subprocess.run([binary], check=True, timeout=15)
 
 
 if __name__ == "__main__":

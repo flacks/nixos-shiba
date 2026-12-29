@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
-            "--phosh-freezer", "--phosh-scsi", "--phosh-prepare",
+            "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm",
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
@@ -21,7 +21,8 @@ vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
 slab = mode == "--wlan-slab"
-phosh_prepare = mode == "--phosh-prepare"
+phosh_devpm = mode == "--phosh-devpm"
+phosh_prepare = mode == "--phosh-prepare" or phosh_devpm
 phosh_scsi = mode == "--phosh-scsi" or phosh_prepare
 phosh_freezer = mode == "--phosh-freezer" or phosh_scsi
 wlan_freezer = mode == "--wlan-freezer" or slab
@@ -56,7 +57,8 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wif
     if profile and profile != "--v4":
         cmd.append(profile)
     if defer_wifi is None:
-        defer_wifi = profile in ("--wlan-keys", "--phosh-freezer", "--phosh-scsi", "--phosh-prepare")
+        defer_wifi = profile in ("--wlan-keys", "--phosh-freezer", "--phosh-scsi", "--phosh-prepare",
+                                 "--phosh-devpm")
     if defer_wifi:
         cmd.append("--defer-wifi")
     if boot_wifi:
@@ -97,6 +99,10 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-prepare", defer_wifi=False, boot_wifi=True)
         for other in ("--phosh-scsi", "--phosh-freezer", "--wlan-keys"):
             pack(dest, "not allowed with argument", profile="--phosh-prepare", extra=(other,))
+        pack(dest, "--phosh-devpm requires --defer-wifi", profile="--phosh-devpm", defer_wifi=False)
+        pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-devpm", defer_wifi=False, boot_wifi=True)
+        for other in ("--phosh-prepare", "--phosh-scsi", "--phosh-freezer", "--wlan-keys"):
+            pack(dest, "not allowed with argument", profile="--phosh-devpm", extra=(other,))
         if phosh_freezer:
             pack(dest, "Unexpected v4 settings", profile="--wlan-keys", defer_wifi=False, boot_wifi=True)
         if wlan_keys:
@@ -362,7 +368,8 @@ with tempfile.TemporaryDirectory() as tmp:
                                "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT",
                                "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET",
                                "SHIBA_WLAN_FREEZER_TEST", "SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST",
-                               "SHIBA_PHOSH_SCSI_TEST", "SHIBA_PHOSH_PREPARE_TEST", "SHIBA_RAM_WLAN_RESTART",
+                               "SHIBA_PHOSH_SCSI_TEST", "SHIBA_PHOSH_PREPARE_TEST", "SHIBA_PHOSH_DEVPM_TEST",
+                               "SHIBA_RAM_WLAN_RESTART",
                                "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
                                "PM_GENERIC_DOMAINS_SLEEP", "FW_CACHE", "VT_CONSOLE_SLEEP",
                                "HOTPLUG_CPU", "PM_SLEEP_SMP", "HIBERNATION", "HIBERNATE_CALLBACKS",
@@ -378,6 +385,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     if phosh_prepare:
                         options.extend(("SHIBA_PHOSH_PREPARE_TEST", "PM_SLEEP", "PM_GENERIC_DOMAINS_SLEEP",
                                         "FW_CACHE", "VT_CONSOLE_SLEEP"))
+                    if phosh_devpm:
+                        options.append("SHIBA_PHOSH_DEVPM_TEST")
                     for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
@@ -393,18 +402,21 @@ with tempfile.TemporaryDirectory() as tmp:
                 if phosh_scsi:
                     (altered / "System.map").write_text("\n".join(without_scsi + ["0 T shiba_sd_pm_ready"]) + "\n")
                     pack(dest, "Bad symbol offset for shiba_sd_pm_ready", kernel=altered)
-                for name in ("dpm_prepare", "dpm_complete", "shiba_dpm_rehearse"):
+                for name in ("dpm_prepare", "dpm_complete", "shiba_dpm_rehearse", "shiba_dpm_cycle"):
+                    required = phosh_devpm if name == "shiba_dpm_cycle" else phosh_prepare
+                    error = ("Unexpected Phosh device PM symbol" if name == "shiba_dpm_cycle"
+                             else "Unexpected Phosh prepare symbol")
                     missing = [s for s in symbols if not s.endswith(" " + name)]
-                    wrong = missing if phosh_prepare else symbols + [f"{base} T {name}"]
+                    wrong = missing if required else symbols + [f"{base} T {name}"]
                     (altered / "System.map").write_text("\n".join(wrong) + "\n")
-                    pack(dest, "Unexpected Phosh prepare symbol", kernel=altered)
-                    if phosh_prepare:
+                    pack(dest, error, kernel=altered)
+                    if required:
                         (altered / "System.map").write_text("\n".join(missing + [f"0 T {name}"]) + "\n")
                         pack(dest, f"Bad symbol offset for {name}", kernel=altered)
-                    if phosh_prepare and name == "shiba_dpm_rehearse":
+                    if required and name.startswith("shiba_"):
                         for wrong in (symbols + [f"{base} T {name}"], missing + [f"{base} d {name}"]):
                             (altered / "System.map").write_text("\n".join(wrong) + "\n")
-                            pack(dest, "Unexpected Phosh prepare symbol", kernel=altered)
+                            pack(dest, error, kernel=altered)
                 if phosh_freezer:
                     for name in ("dev_attr_ram_idle", "shiba_host_restart"):
                         wrong = symbols + [f"{base} t {name}"]
@@ -495,6 +507,15 @@ with tempfile.TemporaryDirectory() as tmp:
             markers.append((scsi, "Unexpected UFS SCSI bus observation"))
             prepare = b"shiba-dpm: prepared=%u completed=%u prepare_calls=%u complete_calls=%u\n"
             markers.append((prepare, "Unexpected Phosh prepare observation"))
+            cycle = (b"shiba-dpm: suspended=%u resumed=%u suspend_calls=%u resume_calls=%u "
+                     b"direct=%u syscore=%u\n")
+            markers.append((cycle, "Unexpected Phosh device PM observation"))
+            if phosh_devpm:
+                for wrong in (cycle.replace(b"resumed=", b"skipped="), cycle * 2):
+                    image = (kernel / "Image").read_bytes().replace(cycle, wrong)
+                    (altered / "Image").write_bytes(image)
+                    (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                    pack(dest, "Unexpected Phosh device PM observation", kernel=altered)
             if phosh_prepare:
                 for wrong in (prepare.replace(b"completed=", b"remaining="), prepare * 2):
                     image = (kernel / "Image").read_bytes().replace(prepare, wrong)
@@ -521,6 +542,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (phosh_freezer and marker in phosh_markers) or
                         (phosh_scsi and marker == scsi) or
                         (phosh_prepare and marker == prepare) or
+                        (phosh_devpm and marker == cycle) or
                         (awake and marker in (drain, pktid, batch)) or
                         (slab and marker == slab_marker) or
                         error.startswith("Missing DHD") or
@@ -647,7 +669,10 @@ with tempfile.TemporaryDirectory() as tmp:
             (b"shiba.phosh_freezer=1", phosh_freezer),
             (b"shiba.phosh_scsi=1", phosh_scsi),
             (b"shiba.phosh_prepare=1", phosh_prepare),
+            (b"shiba.phosh_devpm=1", phosh_devpm),
         ) if required]
+        assert [x for x in command if x.partition(b"=")[0] == b"pm_async"] == (
+            [b"pm_async=off"] if phosh_devpm else [])
         if profile_name == "--wlan-keys":
             startup = work / "startup.img"
             pack(startup, defer_wifi=False, boot_wifi=True)

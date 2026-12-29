@@ -56,6 +56,12 @@ SCSI = [BANNER, CMD + " " + SCSI_FLAG] + BEFORE[2:] + FREEZE[:6] + [BUS] + FREEZ
 PREPARE_FLAG = "shiba.phosh_prepare=1"
 DPM = "PM: shiba-dpm: prepared=284 completed=284 prepare_calls=11 complete_calls=9"
 PREPARE = [BANNER, SCSI[1] + " " + PREPARE_FLAG] + BEFORE[2:] + FREEZE[:6] + [DPM, BUS] + FREEZE[6:] + AFTER
+DEVPM_FLAGS = "shiba.phosh_devpm=1 pm_async=off"
+SUSPEND = CL0 + "shiba-cl0: suspend left=56"
+RESUME = CL0 + "shiba-cl0: resume left=55"
+WALK = "PM: shiba-dpm: suspended=282 resumed=282 suspend_calls=9 resume_calls=8 direct=12 syscore=2"
+DEVPM = ([BANNER, PREPARE[1] + " " + DEVPM_FLAGS] + BEFORE[2:] + FREEZE[:6] +
+         [sample(124, 4), SUSPEND, sample(125, 5), RESUME, WALK, BUS, DPM] + FREEZE[6:] + AFTER)
 
 
 def capture(lines):
@@ -108,7 +114,14 @@ assert prepare_good == dict(scsi_good, dpm_prepared=284, dpm_completed=284,
                             dpm_prepare_calls=11, dpm_complete_calls=9)
 assert report(capture(NORMAL + [BANNER, SCSI[1] + " \\", "Kernel command line: " + PREPARE_FLAG] +
                       PREPARE[2:] + shutdown + NORMAL), prepare=True) == prepare_good
-profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE)]
+devpm_good = report(capture(DEVPM), devpm=True)
+assert devpm_good == dict(prepare_good, dpm_suspended=282, dpm_resumed=282,
+                          dpm_suspend_calls=9, dpm_resume_calls=8, dpm_direct=12,
+                          dpm_syscore=2, cl0_suspend_s=56, cl0_resume_s=55)
+assert report(capture(NORMAL + [BANNER, PREPARE[1] + " \\", "Kernel command line: " + DEVPM_FLAGS] +
+                      DEVPM[2:] + shutdown + NORMAL), devpm=True) == devpm_good
+profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
+            (dict(devpm=True), DEVPM)]
 for profile, run in profiles:
     for _, other in profiles:
         if other != run:
@@ -146,6 +159,33 @@ for value in (1, 65535, 65536):
         assert report(capture(varied), prepare=True)["dpm_complete_calls"] == value
 reject(PREPARE + [DPM + " extra"], prepare=True)
 
+for extra in ("pm-async", "pm-async=on", "pm-async=off"):
+    reject([BANNER, DEVPM[1] + " " + extra] + DEVPM[2:], devpm=True)
+    reject([BANNER, PREPARE[1] + " " + extra] + PREPARE[2:], prepare=True)
+for flag in ("shiba.phosh_freezer=1", SCSI_FLAG, PREPARE_FLAG, *DEVPM_FLAGS.split()):
+    key = flag.partition("=")[0]
+    for bad in ("", key, key + "=0", key + "=on", flag + "0", flag + " " + key, (flag + " ") * 2):
+        reject([BANNER, DEVPM[1].replace(flag, bad)] + DEVPM[2:], devpm=True)
+for old, new in (("suspended=282", "suspended=281"), ("resumed=282", "resumed=283"),
+                 ("syscore=2", "syscore=3"), ("direct=12", "direct=274"),
+                 ("suspend_calls=9", "suspend_calls=7"), ("resume_calls=8", "resume_calls=7"),
+                 ("resume_calls=8", "resume_calls=271"), ("suspend_calls=9", "suspend_calls=271"),
+                 ("282", "7"), ("282", "0282"), ("direct=12", "direct=-1"), ("282", PRIVATE),
+                 ("PM: shiba-dpm:", "shiba-dpm:"), ("syscore=2", "syscore=2 extra")):
+    reject([line.replace(old, new) if line == WALK else line for line in DEVPM], devpm=True)
+zero = WALK.replace("282", "284").replace("direct=12 syscore=2", "direct=0 syscore=0")
+assert report(capture([zero if s == WALK else s for s in DEVPM]), devpm=True)["dpm_direct"] == 0
+for old, new in ((SUSPEND, SUSPEND.replace("56", "61")), (RESUME, RESUME.replace("55", "44")),
+                 (RESUME, RESUME.replace("55", "57")), (RESUME, RESUME.replace("55", "54")),
+                 (SUSPEND, SUSPEND.replace("watchdog_cl0", "watchdog_cl1")),
+                 (SUSPEND, SUSPEND + " extra"), (RESUME, RESUME.replace("55", PRIVATE)),
+                 (sample(124, 4), sample(124, 4).replace("valid=1", "valid=0")),
+                 (sample(124, 4), sample(124, 4).replace("61091", "61101")),
+                 (sample(125, 5), ping(44, 125))):
+    reject([new if line == old else line for line in DEVPM], devpm=True)
+reject(DEVPM + [SUSPEND], devpm=True)
+reject(DEVPM + [RESUME], devpm=True)
+
 for line in ("WARNING: CPU: 0 PID: 1", "BUG: bad task", "Kernel panic", "I/O error",
              "PM: Freezing failed", "WARNING: storage timeout", "reboot: Restarting system",
              "shiba-ufs: freezer entry not idle or unavailable", "Restarting kernel threads ...",
@@ -177,6 +217,11 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture([line.replace("valid=1", PRIVATE) for line in TEST]), [], None),
             (capture(SCSI), ["--scsi"], scsi_good), (capture(SCSI), ["--sc"], None),
             (capture(PREPARE), ["--prepare"], prepare_good),
+            (capture(DEVPM), ["--devpm"], devpm_good),
+            (capture(DEVPM), ["--devpm", "--prepare"], None),
+            (capture(DEVPM), ["--prepare"], None), (capture(PREPARE), ["--devpm"], None),
+            (capture(DEVPM), ["--dev"], None),
+            (capture([line.replace("282", PRIVATE) for line in DEVPM]), ["--devpm"], None),
             (capture(PREPARE), ["--scsi", "--prepare"], None),
             (capture(PREPARE), ["--scsi"], None), (capture(SCSI), ["--prepare"], None),
             (capture(PREPARE), ["--prep"], None),

@@ -617,6 +617,95 @@ and both slot records matched the baseline.
 These checks cover preparation and powered storage recovery.
 The PM core did not run the system-wide device suspend phase.
 
+### Synchronous device suspend and resume
+
+This separate USB boot runs the normal device suspend and resume
+callbacks on the encrypted root. The trial freezes tasks, prepares
+the devices, drains the seven SCSI queues and releases the individual
+device locks before handing control to the PM core. It uses
+`pm_async=off` so the task that owns the queues runs both passes.
+Even on a partial failure, the PM core must resume the devices that
+suspended and complete every prepared entry.
+
+Use the same private inputs and recovery checks as for preparation.
+Keep both USB-Cereal leads attached. The trial requires a configured
+high-speed USB gadget, an active UFS link, an idle Wi-Fi host and
+the running CL0 watchdog. A two-second budget covers the device
+walk, with checks between devices and after completion. A callback
+that hangs may still require a restart.
+
+```bash
+set -euo pipefail
+umask 077
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshDevpmKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-devpm "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-devpm --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-devpm.img"
+```
+
+Boot the verified image over USB. Check the kernel identity and
+fresh boot ID before running the test once.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --devpm' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --devpm "$capture"
+```
+
+The PM core counts suspended entries separately from callbacks.
+It requires a matched pair of driver reports for UFS, DWC3, Goodix
+and CL0. The six-second observation starts after the queues reopen,
+while tasks are still frozen. Check the direct reads, locked desktop,
+USB transfer and watchdog reload after thaw. Restart normally, then
+verify slot B, automatic unlock, both networks and the saved boot
+ranges. Keep the image and serial log private.
+
+The kernel leaves UFS and USB powered. It skips the late and noirq
+phases and never enters system sleep. The Goodix resume check covers
+communication with the controller. Confirm input separately with a
+physical tap and release. Do this after the runner finishes, while
+the phone is still on the test kernel. Check that the lock screen
+appears and the lock duration from `saver GetActiveTime` continues
+to increase. Use the `saver` function above. Waking the screen can
+make `GetActive` return false while Phosh still requires the password.
+
+#### Synchronous device results on December 29
+
+Two boots of the same USB image with the
+[Linux device PM changes](https://git.4ray.co/jean/linux-shiba/commit/b48eef2c56778e1a9fb125e06b01ee61b087e9a9)
+each prepared and completed 710 entries. The PM core accounted for
+710 entries in both the suspend and resume passes. Of those, 278
+used direct completion and none were syscore entries. A callback
+count includes bus and platform dispatch, so it cannot tell us how
+many devices powered down.
+
+| Boot | Suspend / resume callbacks | Userspace / kernel freeze | CL0 at suspend / resume | Watchdog sample interval |
+| --- | ---: | ---: | ---: | ---: |
+| First | 393 / 393 | 5 / 1 ms | 59 / 59 s | 6,377 ms |
+| Repeat | 393 / 393 | 3 / 3 ms | 55 / 55 s | 6,295 ms |
+
+Both runs resumed all seven logical units and recorded zero UFS
+commands during the freeze. Direct reads verified both writes.
+PID 1 reloaded the watchdog, Phosh and wvkbd kept their processes,
+and 1 MiB passed over USB SSH in both directions before and after
+each cycle.
+
+The first physical tap window expired. On the repeat, the Goodix
+input device reported a new contact and `BTN_TOUCH` press, then
+the contact ended and the button was released. The operator saw
+the lock screen. An extra check for a blank screen after the tap
+failed because the tap woke the display. The measured lock duration
+increased from 151 to 172 seconds and covered the freeze.
+
+Each normal restart into B restored automatic unlock, Phosh, wvkbd,
+USB and Wi-Fi. DNS and HTTPS passed over Wi-Fi and a 1 MiB USB echo
+matched. Both slot records and all 36 boot ranges stayed unchanged.
+These runs did not measure sleep current.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

@@ -206,6 +206,16 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --prepare wlan-keys.config .config
     '';
   });
+  # Run only regular callbacks, with UFS and USB retained.
+  stablePhoshDevpmKernel = stablePhoshPrepareKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-devpm";
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-devpm.patch}
+      bash scripts/config --enable SHIBA_PHOSH_DEVPM_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --devpm wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

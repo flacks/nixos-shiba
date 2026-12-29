@@ -59,7 +59,11 @@ dd() {
         *) return 1 ;;
     esac
 }
-sync() { echo sync >>ops; }
+sync() {
+    echo sync >>ops
+    if [[ $MODE == async-at-trigger ]]; then echo 1 >./sys/power/pm_async; fi
+    if [[ $MODE == detached-at-trigger ]]; then echo default >./sys/class/udc/11210000.usb/state; fi
+}
 sleep() { echo 59 >"$wd/timeleft"; }
 printf() {
     if [[ $1 == '13120000.pcie\n' ]]; then
@@ -71,9 +75,13 @@ printf() {
         echo "trigger $(<"$limit")" >>ops
         [[ $MODE != failure ]] || return 73
         echo 50 >"$wd/timeleft"
-        if [[ $MODE == lost-after ]]; then
-            echo suspended >./sys/bus/scsi/devices/0:0:0:49488/power/runtime_status
-        fi
+        case $MODE in
+            lost-after) echo suspended >./sys/bus/scsi/devices/0:0:0:49488/power/runtime_status ;;
+            async-after) echo 1 >./sys/power/pm_async ;;
+            detached-after) echo default >./sys/class/udc/11210000.usb/state ;;
+            speed-after) echo full-speed >./sys/class/udc/11210000.usb/current_speed ;;
+            extra-after) ln -s 11210000.usb ./sys/class/udc/extra ;;
+        esac
     fi
     builtin printf "$@"
 }
@@ -112,7 +120,8 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def test(mode, root, *, scsi=False, prepare=False):
+def test(mode, root, *, scsi=False, prepare=False, devpm=False):
+    prepare = prepare or devpm
     scsi = scsi or prepare
     tools = root / "bin"
     tools.mkdir()
@@ -143,12 +152,30 @@ def test(mode, root, *, scsi=False, prepare=False):
         cmd += " shiba.phosh_prepare=1"
     if mode == "duplicate-prepare-tag":
         cmd += " shiba.phosh_prepare=1"
+    if devpm and mode != "missing-devpm-config" or mode == "unexpected-devpm-config":
+        config.append("SHIBA_PHOSH_DEVPM_TEST")
+    if devpm and mode != "missing-devpm-tag" or mode == "unexpected-devpm-tag":
+        cmd += " shiba.phosh_devpm=1"
+    if mode == "duplicate-devpm-tag":
+        cmd += " shiba.phosh_devpm=1"
+    if devpm and mode != "missing-async-tag" or mode == "unexpected-async-tag":
+        cmd += " pm_async=off"
+    if mode == "duplicate-async-tag":
+        cmd += " pm-async=on"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
     port = Path(ENDPOINT).parent
     files[port / "driver_override"] = "(null)\n"
     files[port / "waiting_for_supplier"] = "0\n"
+    if devpm:
+        files["sys/power/pm_async"] = "1\n" if mode == "async" else "0\n"
+        if mode != "missing-udc":
+            udc = Path("sys/class/udc") / ("other" if mode == "wrong-udc" else "11210000.usb")
+            files[udc / "state"] = "default\n" if mode == "detached" else "configured\n"
+            files[udc / "current_speed"] = "full-speed\n" if mode == "speed" else "high-speed\n"
+        if mode == "extra-udc":
+            files["sys/class/udc/extra/state"] = "configured\n"
     for disk in "abcd":
         files[f"sys/class/block/sd{disk}/ro"] = "0" if disk == "a" else "1"
     for name, val in dict(state="active", timeout=60, nowayout=1, timeleft=57).items():
@@ -160,7 +187,7 @@ def test(mode, root, *, scsi=False, prepare=False):
 
     if scsi:
         inventory(root, mode)
-    args = ["--prepare"] if prepare else ["--scsi"] if scsi else []
+    args = ["--devpm"] if devpm else ["--prepare"] if prepare else ["--scsi"] if scsi else []
     if mode == "mixed":
         args.append("--scsi")
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
@@ -168,27 +195,36 @@ def test(mode, root, *, scsi=False, prepare=False):
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
     assert proc.returncode == {"failure": 73, "success": 0}.get(mode, 1), (mode, proc)
     assert (root / LIMIT).read_text() == "20000\n"
-    assert (root / ENDPOINT).read_text() == ("freeze\n" if mode in ("success", "lost-after") else "")
+    triggered = mode in ("success", "lost-after", "async-after", "detached-after", "speed-after", "extra-after")
+    assert (root / ENDPOINT).read_text() == ("freeze\n" if triggered else "")
     assert not list((root / "var/tmp").iterdir())
     assert not (root / port / "link").exists()
     expected = ["probe", "lock", "write before", "read before", "sync", "trigger 2000"]
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
         assert "Watchdog seconds before=57 after=50 reloaded=59" in proc.stdout
-    attempted = mode in ("success", "failure", "lost-after")
-    assert (root / "ops").read_text().splitlines() == (expected if attempted else [])
+    if mode in ("async-at-trigger", "detached-at-trigger"):
+        expected.pop()
+    elif not triggered and mode != "failure":
+        expected.clear()
+    assert (root / "ops").read_text().splitlines() == expected
 
 
-legacy = ("unexpected-prepare-tag", "unexpected-prepare-config", "unexpected-pm")
+older = ("unexpected-devpm-config", "unexpected-devpm-tag", "unexpected-async-tag")
+legacy = ("unexpected-prepare-tag", "unexpected-prepare-config", "unexpected-pm", *older)
 for mode in ("ordinary", "busy", "failure", "success", "unexpected-config", "unexpected-tag", *legacy):
     with tempfile.TemporaryDirectory() as tmp:
         test(mode, Path(tmp))
 prepare_only = ("missing-prepare-tag", "duplicate-prepare-tag", "missing-prepare-config", "missing-pm",
                 "mixed", "HOTPLUG_CPU", "PM_SLEEP_SMP", "SUSPEND", "HIBERNATION", "HIBERNATE_CALLBACKS")
-for prepare, cases in ((False, legacy), (True, prepare_only)):
+devpm_only = ("missing-devpm-tag", "missing-devpm-config", "duplicate-devpm-tag", "missing-async-tag",
+              "duplicate-async-tag", "async", "missing-udc", "wrong-udc", "extra-udc", "detached", "speed",
+              "async-at-trigger", "detached-at-trigger", "async-after", "detached-after", "speed-after", "extra-after")
+for prepare, devpm, cases in ((False, False, legacy), (True, False, prepare_only + older),
+                              (True, True, prepare_only + devpm_only)):
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
-            test(mode, Path(tmp), scsi=True, prepare=prepare)
-print("Phosh runner verified all three profiles, SCSI inventory guards and simulated thaw recovery.")
+            test(mode, Path(tmp), scsi=True, prepare=prepare, devpm=devpm)
+print("Phosh runner verified all four profiles, SCSI and USB guards and simulated thaw recovery.")

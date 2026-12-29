@@ -30,7 +30,7 @@ enum { PM_EVENT_SUSPEND = 1, PM_EVENT_RESUME };
 #define put_device(d) mutex_unlock(&(d)->ref)
 #define dev_pm_test_driver_flags(d, flags) false
 #define device_prepare_smart_suspend(d) true
-#define pm_dev_dbg(d, s, i) assert((i) && (s).event == PM_EVENT_RESUME)
+#define pm_dev_dbg(d, s, i) assert((i) && ((s).event == PM_EVENT_RESUME || (d)->power.direct_complete))
 #define dev_info(...) ((void)0)
 #define suspend_report_result(d, cb, err) assert((cb) && (err) < 0)
 #define trace_suspend_resume(...) ((void)0)
@@ -44,20 +44,22 @@ enum { PM_EVENT_SUSPEND = 1, PM_EVENT_RESUME };
 #define thermal_pm_complete() mutex_unlock(&thermal_blocked)
 
 struct device;
+typedef int (*pm_callback_t)(struct device *);
 struct ops {
 	int (*prepare)(struct device *);
 	void (*complete)(struct device *);
 };
-struct driver { const struct ops *pm; };
+struct driver { const struct ops *pm; pm_callback_t suspend, resume; };
 struct device {
 	struct {
 		struct list_head entry;
 		bool is_prepared, syscore, no_pm_callbacks;
+		bool is_suspended, may_skip_resume, must_resume;
 		bool lock, smart_suspend, direct_complete, wakeup_path, out_band_wakeup;
 	} power;
 	struct { struct ops ops; } *pm_domain;
 	const struct driver *driver, *type, *class, *bus;
-	bool locked, ref, runtime, blocked;
+	bool locked, ref, runtime, blocked, disabled;
 };
 
 static LIST_HEAD(dpm_list);
@@ -66,9 +68,13 @@ static bool dpm_list_mtx, probing_blocked, thermal_blocked;
 static bool system_transition_mutex = true, pm_freezing = true, pm_nosig_freezing = true;
 static unsigned long jiffies;
 static int reports;
-enum { UNITS = 7, HOST = 3 };
-static struct device units[UNITS];
-enum fault { OK, BUSY, AGAIN, IO, TIMEOUT, NO_GET, NO_PUT, SLOW_COMPLETE };
+enum { UNITS = 7, DIRECT = 1, FIRST_PATH = 2, HOST = 4 };
+static struct device units[UNITS + 1]; /* Extra syscore device for the full walk. */
+enum fault {
+	OK, BUSY, AGAIN, IO, TIMEOUT, NO_GET, NO_PUT, SLOW_COMPLETE,
+	ASYNC, SUSPEND_ERR, RESUME_ERR, SLOW_SUSPEND, NO_MARK, NO_RESUME_MARK,
+	BAD_SUSPEND_CHECK, BAD_RESUME_CHECK, NO_CYCLE,
+};
 static enum fault fault;
 static int target, attempts, depth;
 static bool held;
@@ -108,7 +114,7 @@ static int prepare(struct device *d)
 	if (d == &units[HOST] && fault != NO_GET)
 		held = true;
 	depth++;
-	return d == &units[1]; /* Positive prepare result still needs complete. */
+	return d == &units[DIRECT]; /* Positive prepare result still needs complete. */
 }
 
 static void complete(struct device *d)
@@ -121,39 +127,168 @@ static void complete(struct device *d)
 		jiffies += 2000;
 }
 
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+static LIST_HEAD(dpm_suspended_list);
+static pm_message_t pm_transition;
+static int async_error;
+static bool pm_async_enabled, console_off, restricted, cpu_off, freq_off;
+static struct task_struct { int unused; } task;
+static int transition(struct device *d);
+#define BIT(n) (1UL << (n))
+#define current (&task)
+#define console_suspend_all() mutex_lock(&console_off)
+#define console_resume_all() mutex_unlock(&console_off)
+#define pm_restrict_gfp_mask() mutex_lock(&restricted)
+#define pm_restore_gfp_mask() mutex_unlock(&restricted)
+#define cpufreq_suspend() mutex_lock(&cpu_off)
+#define cpufreq_resume() mutex_unlock(&cpu_off)
+#define devfreq_suspend() mutex_lock(&freq_off)
+#define devfreq_resume() mutex_unlock(&freq_off)
+#define pm_runtime_disable(d) mutex_lock(&(d)->disabled)
+#define pm_runtime_enable(d) mutex_unlock(&(d)->disabled)
+#define pm_runtime_status_suspended(d) ((d) == &units[DIRECT])
+#define pm_runtime_barrier(d) assert((d)->runtime && (d)->blocked)
+#define pm_wakeup_pending() false
+#define device_may_wakeup(d) false
+#define device_wakeup_path(d) false
+#define pm_op(ops, state) transition
+#define dpm_run_callback(cb, d, state, info) \
+	(assert((info) && (state).event == pm_transition.event), (cb)(d))
+#define legacy_suspend(...) (assert(0), -EINVAL)
+#define dpm_wait_for_subordinate(d, async) assert(!(async))
+#define dpm_wait_for_superior(d, async) (assert(!(async)), true)
+#define dpm_clear_async_state(d) assert(!pm_async_enabled && dpm_list_mtx)
+#define dpm_root_device(d) false
+#define dpm_leaf_device(d) false
+#define dpm_async_with_cleanup(...) assert(0)
+#define dpm_async_fn(...) false
+#define dpm_async_suspend_complete_all(list) assert(dpm_list_mtx && async_error)
+#define dpm_async_resume_subordinate(...) ((void)0)
+#define dpm_async_suspend_superior(...) ((void)0)
+#define async_synchronize_full() assert(!dpm_list_mtx)
+#define dpm_propagate_wakeup_to_parent(d) ((void)0)
+#define dpm_clear_superiors_direct_complete(d) ((void)0)
+#define complete_all(...) ((void)0)
+#define might_sleep() ((void)0)
+#define ktime_t unsigned long
+#define ktime_get() jiffies
+#define dpm_show_time(start, ...) ((void)(start))
+#define dpm_save_failed_step(step) assert(async_error)
+#define dpm_save_failed_dev(...) ((void)0)
+#define pm_dev_err(...) ((void)0)
+#define DECLARE_DPM_WATCHDOG_ON_STACK(wd)
+#define dpm_watchdog_set(...) ((void)0)
+#define dpm_watchdog_clear(...) ((void)0)
+#define TRACE_DEVICE(d) assert((d)->ref && (d)->power.is_prepared)
+#define TRACE_SUSPEND(...) ((void)0)
+#define TRACE_RESUME(...) ((void)0)
+#endif
+
 #include "dpm.h"
+
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+static int ordered[UNITS], pending;
+
+static int transition(struct device *d)
+{
+	bool resume = pm_transition.event == PM_EVENT_RESUME;
+	int i = d - units;
+
+	assert(held && console_off && restricted && cpu_off && freq_off);
+	assert(shiba_dpm.owner == current && shiba_dpm.resuming == resume);
+	assert(d->locked && d->runtime && d->blocked && !dpm_list_mtx);
+	assert(i != DIRECT && i < UNITS); /* Direct and syscore skip callbacks. */
+	if (resume)
+		assert(pending && ordered[--pending] == i);
+	else {
+		assert(!pending || ordered[pending - 1] > i);
+		if (fault == SUSPEND_ERR && i == target)
+			return -ENXIO;
+		ordered[pending++] = i;
+		if (fault == SLOW_SUSPEND && i == target)
+			jiffies += 2000;
+	}
+	if (i >= FIRST_PATH && i < FIRST_PATH + SHIBA_DPM_PATHS &&
+	    !(i == target && (fault == NO_MARK || (resume && fault == NO_RESUME_MARK)))) {
+		enum shiba_dpm_path path = i - FIRST_PATH;
+
+		assert(shiba_dpm_mark(path, !resume) == -EBUSY);
+		assert(!shiba_dpm_mark(path, resume));
+		assert(shiba_dpm_mark(path, resume) == -EBUSY);
+	}
+	return resume && fault == RESUME_ERR && i == target ? -ENXIO : 0;
+}
+
+static bool check(void *context, bool suspended)
+{
+	assert(context == &units[HOST] && held && console_off && restricted);
+	assert(cpu_off == suspended && freq_off == suspended);
+	assert((pending > 0) == suspended);
+	return fault != (suspended ? BAD_SUSPEND_CHECK : BAD_RESUME_CHECK);
+}
+#endif
 
 static void run(enum fault f, int index, int expected)
 {
 	static const struct ops ops = { prepare, complete };
-	static const struct driver driver = { &ops };
+	static const struct driver driver = { .pm = &ops };
 	struct list_head *node;
+	int count = UNITS, ret;
 
 	target = index;
 	fault = f;
 	held = false;
 	attempts = reports = 0;
 	jiffies = ~0UL - 500; /* Wrap during the deadline tests. */
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+	count++;
+	pm_async_enabled = f == ASYNC;
+#endif
 	INIT_LIST_HEAD(&dpm_list);
-	for (int i = 0; i < UNITS; i++) {
-		units[i] = (struct device){ .driver = &driver };
+	for (int i = 0; i < count; i++) {
+		units[i] = (struct device){ .driver = &driver, .power.syscore = i == UNITS };
 		list_add_tail(&units[i].power.entry, &dpm_list);
 	}
-	assert(shiba_dpm_rehearse(&units[HOST], &held) == expected);
+	ret = shiba_dpm_rehearse(&units[HOST], &held);
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+	if (!ret) {
+		assert(held && depth == UNITS && list_empty(&dpm_list));
+		assert(shiba_dpm_mark(SHIBA_DPM_UFS, false) == -EBUSY);
+		if (f != NO_CYCLE)
+			ret = shiba_dpm_cycle(check, &units[HOST]);
+		assert(!shiba_dpm.owner && !pending && list_empty(&dpm_suspended_list));
+		assert(!cpu_off && !freq_off && !console_off && !restricted);
+		assert(shiba_dpm.resumed == shiba_dpm.suspended);
+		if (f == SUSPEND_ERR)
+			assert(shiba_dpm.suspended == (unsigned int)(UNITS - index - 1));
+		if (f == OK || f == RESUME_ERR) {
+			assert(shiba_dpm.suspended == UNITS && shiba_dpm.syscore == 1);
+			assert(shiba_dpm.direct == 1 && shiba_dpm.suspend_calls == UNITS - 1);
+			assert(shiba_dpm.resume_calls == UNITS - 1);
+			assert(async_error == (f == RESUME_ERR ? -ENXIO : 0));
+		}
+		ret = shiba_dpm_finish(&units[HOST], &held, ret);
+	}
+	assert(reports == (expected ? 0 : 2));
+#else
+	assert(reports == !expected);
+#endif
+	assert(ret == expected);
 	assert(!depth && !dpm_list_mtx && !thermal_blocked && !probing_blocked);
-	assert(list_empty(&dpm_prepared_list) && reports == !expected);
+	assert(list_empty(&dpm_prepared_list));
 	assert(held == (f == NO_PUT));
 	assert(shiba_dpm.completed == shiba_dpm.prepared);
-	assert(shiba_dpm.complete_calls == shiba_dpm.completed);
+	assert(shiba_dpm.complete_calls == min(shiba_dpm.completed, (unsigned int)UNITS));
 	assert(shiba_dpm.prepare_calls == (unsigned int)attempts);
 	if (!expected)
 		assert(attempts == UNITS);
 	node = dpm_list.next;
-	for (int i = 0; i < UNITS; i++, node = node->next) {
+	for (int i = 0; i < count; i++, node = node->next) {
 		struct device *d = &units[i];
 
 		assert(node == &d->power.entry && !d->power.is_prepared && !d->power.lock);
 		assert(!d->locked && !d->ref && !d->runtime && !d->blocked);
+		assert(!d->disabled && !d->power.is_suspended);
 	}
 	assert(node == &dpm_list);
 }
@@ -162,6 +297,25 @@ int main(void)
 {
 	run(OK, 0, 0);
 	run(NO_GET, HOST, -EIO);
+#ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
+	run(IO, HOST, -EIO);
+	run(NO_CYCLE, 0, -EIO);
+	run(ASYNC, 0, -EBUSY);
+	run(SLOW_SUSPEND, HOST, -ETIMEDOUT);
+	run(BAD_SUSPEND_CHECK, 0, -EIO);
+	run(BAD_RESUME_CHECK, 0, -EIO);
+	for (int i = 0; i < UNITS; i++) {
+		if (i != DIRECT) {
+			run(SUSPEND_ERR, i, -ENXIO);
+			run(RESUME_ERR, i, -EIO);
+		}
+		if (i >= FIRST_PATH && i < FIRST_PATH + SHIBA_DPM_PATHS) {
+			run(NO_MARK, i, -EIO);
+			run(NO_RESUME_MARK, i, -EIO);
+		}
+	}
+	puts("DPM: synchronous suspend/resume, endpoint checks and failure unwind passed");
+#else
 	run(NO_PUT, HOST, -EIO);
 	for (int i = 0; i < UNITS; i++) {
 		run(BUSY, i, -EBUSY);
@@ -171,5 +325,6 @@ int main(void)
 		run(SLOW_COMPLETE, i, -EIO);
 	}
 	puts("DPM: ordered prepare, reverse completion, reference checks and faults passed");
+#endif
 	return 0;
 }
