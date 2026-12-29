@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 35):
+        for profile in range(1, 36):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -486,10 +486,15 @@ class BootReleases(unittest.TestCase):
         self.assertEqual(version(**base, touch_irq=True), 33)
         driver = base | dict(touch_irq=True, touch_input=True)
         self.assertEqual(version(**driver), 34)
+        self.assertEqual(version(**driver, touch_power_wake=True), 35)
+        with self.assertRaises(ValueError):
+            version(**base, touch_irq=True, touch_power_wake=True)
         for flags in (dict(touch_irq=False), dict(touch_identity=False), dict(acpm_mfd=False),
                       dict(power_wake=False), dict(spi_host=False), dict(wlan_stop=True)):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 version(**(driver | flags))
+            with self.subTest(flags=flags, touch_power_wake=True), self.assertRaises(ValueError):
+                version(**(driver | flags), touch_power_wake=True)
         for flags in (dict(touch_identity=False), dict(touch_release=False), dict(touch_consumer=False),
                       dict(acpm_read=True), dict(spi_host=False), dict(device_sleep=False), dict(wlan_stop=True)):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
@@ -583,6 +588,41 @@ class BootReleases(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 check(data + extra, **flags, touch_input=True)
 
+    def test_touch_power_wake_config(self):
+        fragment = ROOT / "pkgs/kernel-ram-sleep/touch-power-wake.config"
+        self.assertEqual(fragment.read_text().splitlines(), ["CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE=y"])
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for present, requested, driver in ((False, True, True), (True, False, True), (True, True, False)):
+                (build / ".config").write_text(fragment.read_text() if present else "")
+                with self.subTest(present=present, requested=requested, driver=driver), self.assertRaisesRegex(
+                        ValueError, "RAM touch Power wake configuration"):
+                    packer["verify"](build, build / "init", touch_input=driver, touch_power_wake=requested)
+
+    def test_touch_power_wake_init(self):
+        check = packer["check_power_init"]
+        markers = (b"shiba-ram-init: start ready\n\0",
+                   b"shiba-ram-init: start released elapsed_ms=%ld\n\0",
+                   b"shiba-ram-init: power ready\n\0",
+                   b"shiba-ram-init: power done irq=%s press=1 release=1\n\0",
+                   b"/sys/power/pm_wakeup_irq\0")
+        data = b"".join(markers)
+        check(data, power_wake=True, spi_host=False)
+        check(b"", power_wake=True, spi_host=True)
+        check(data, power_wake=True, spi_host=True, touch_power_wake=True)
+        for power, spi in ((False, False), (False, True), (True, False)):
+            with self.subTest(power=power, spi=spi), self.assertRaises(ValueError):
+                check(data, power_wake=power, spi_host=spi, touch_power_wake=True)
+        for marker in markers:
+            with self.subTest(extra=marker), self.assertRaises(ValueError):
+                check(marker, power_wake=True, spi_host=True)
+            for broken in (data.replace(marker, b""), data + marker, data.replace(marker, marker[:-1] + b"!\0")):
+                with self.subTest(broken=broken), self.assertRaises(ValueError):
+                    check(broken, power_wake=True, spi_host=True, touch_power_wake=True)
+
     def test_spi_inventory(self):
         check = packer["check_spi_init"]
         path = b"/sys/bus/spi/devices\0"
@@ -607,9 +647,9 @@ class BootReleases(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](35)
+            packer["ram_releases"](36)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep35"), last],
+                      [first.replace("sleep13", "sleep36"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

@@ -133,6 +133,20 @@ def check_consumer_init(data, touch_consumer, touch_reset=False, touch_power=Fal
         raise ValueError("Init does not match the touch consumer profile")
 
 
+def check_power_init(data, power_wake, spi_host, touch_power_wake=False):
+    # Profiles 23–34 keep gpio-keys in runtime mode across both timer wakes.
+    if touch_power_wake and not (power_wake and spi_host):
+        raise ValueError("Touch Power wake requires the SPI and key checks")
+    active = power_wake and (not spi_host or touch_power_wake)
+    for marker, suffix in ((b"shiba-ram-init: power ready", b"\n"),
+                           (b"shiba-ram-init: power done", b" irq=%s press=1 release=1\n"),
+                           (b"shiba-ram-init: start ready", b"\n"),
+                           (b"shiba-ram-init: start released", b" elapsed_ms=%ld\n"),
+                           (b"/sys/power/pm_wakeup_irq", b"")):
+        if data.count(marker) != int(active) or (active and marker + suffix + b"\0" not in data):
+            raise ValueError("Init does not match the Power wake profile")
+
+
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False,
                     radio=False, station=False, repeat=False, compare=False, spare=False,
@@ -140,10 +154,12 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
                     touch_rails=False, touch_provider=False, touch_consumer=False,
                     touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
-                    touch_irq=False, touch_input=False):
+                    touch_irq=False, touch_input=False, touch_power_wake=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
+    if touch_power_wake and not touch_input:
+        raise ValueError("Touch Power wake requires the Goodix input profile")
     if touch_input and not touch_irq:
         raise ValueError("Goodix input requires the touch IRQ profile")
     if touch_irq and not touch_identity:
@@ -174,7 +190,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
         if power_wake and device_sleep and not any(stages[6:]):
             wake_stages = (True, display, spi_host, acpm_read, acpm_mfd,
                            touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                           touch_release, touch_identity, touch_irq, touch_input)
+                           touch_release, touch_identity, touch_irq, touch_input, touch_power_wake)
             return max(version for version, enabled in enumerate(wake_stages, 21) if enabled)
         if any(stages[3:]):
             raise ValueError("Only Power wake supports read-only UFS device sleep without Wi-Fi")
@@ -185,7 +201,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if 15 <= version <= 34:
+    if 15 <= version <= 35:
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -199,9 +215,12 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
            display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
            touch_rails=False, touch_provider=False, touch_consumer=False,
            touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
-           touch_irq=False, touch_input=False):
+           touch_irq=False, touch_input=False, touch_power_wake=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if ((b"CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE=y" in config.splitlines()) != touch_power_wake
+            or (touch_power_wake and not touch_input)):
+        raise ValueError("Unexpected RAM touch Power wake configuration")
     if ((b"CONFIG_SHIBA_RAM_TOUCH_INPUT=y" in config.splitlines()) != touch_input
             or (touch_input and not touch_irq)):
         raise ValueError("Unexpected RAM touch input configuration")
@@ -290,6 +309,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             allowed.add("SHIBA_RAM_TOUCH_IRQ")
         if touch_input:
             allowed.add("SHIBA_RAM_TOUCH_INPUT")
+        if touch_power_wake:
+            allowed.add("SHIBA_RAM_TOUCH_POWER_WAKE")
         if power_wake and device_sleep:
             allowed.update({"SHIBA_RAM_UFS_TEST", "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_UFS_HANDOFF",
                             "SHIBA_RAM_UFS_HIBERN8", "SHIBA_RAM_UFS_DEVICE_SLEEP"})
@@ -369,6 +390,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             fragments.append("touch-identity.config")
         if touch_irq:
             fragments.append("touch-irq.config")
+        if touch_power_wake:
+            fragments.append("touch-power-wake.config")
     fragments.append("ufs.config" if ufs else "no-block.config")
     for fragment in fragments:
         subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
@@ -492,6 +515,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             expected.add("SHIBA_RAM_TOUCH_IRQ")
         if touch_input:
             expected.add("SHIBA_RAM_TOUCH_INPUT")
+        if touch_power_wake:
+            expected.add("SHIBA_RAM_TOUCH_POWER_WAKE")
         if wlan_stop:
             expected.update({"SHIBA_RAM_WLAN_PROFILE", "SHIBA_RAM_WLAN_TEST",
                              "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
@@ -591,7 +616,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                               display, spi_host, acpm_read, acpm_mfd,
                               touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                              touch_release, touch_identity, touch_irq, touch_input)
+                              touch_release, touch_identity, touch_irq, touch_input, touch_power_wake)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -670,12 +695,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if acpm_mfd:
         for name in ("shiba_acpm_mfd_probe", "sec_pmic_acpm_probe"):
             offset(name)
-    # The SPI profile inherits the key checks but only uses timer wakes.
-    for marker in (b"shiba-ram-init: power ready", b"shiba-ram-init: power done",
-                   b"shiba-ram-init: start ready", b"shiba-ram-init: start released",
-                   b"/sys/power/pm_wakeup_irq"):
-        if (marker in data) != (power_wake and not spi_host):
-            raise ValueError("Init does not match the Power wake profile")
+    check_power_init(data, power_wake, spi_host, touch_power_wake)
     if power_wake:
         for name in ("shiba_ram_key_irq_show", "shiba_ram_key_set_wake", "shiba_ram_key_edge",
                      "shiba_ram_key_resume", "zuma_ram_key_wake", "ram_key_prepare_late"):
@@ -739,7 +759,7 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          power_wake_ufs=False, power_wake_display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
          touch_rails=False, touch_provider=False, touch_consumer=False,
          touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
-         touch_irq=False, touch_input=False):
+         touch_irq=False, touch_input=False, touch_power_wake=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
@@ -747,11 +767,12 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
              if args is not None]
     display_choices = (power_wake_display, spi_host, acpm_read, acpm_mfd,
                        touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                       touch_release, touch_identity, touch_irq, touch_input)
+                       touch_release, touch_identity, touch_irq, touch_input, touch_power_wake)
     display = any(display_choices)
     if power_wake_ufs or display:
         if sum((power_wake_ufs, *display_choices)) != 1 or any((side_keys, power_wake, ufs, hibern8, device_sleep)):
             raise ValueError("Choose a single RAM key and storage profile")
+        touch_input = touch_input or touch_power_wake
         touch_irq = touch_irq or touch_input
         touch_identity = touch_identity or touch_irq
         touch_release = touch_release or touch_identity
@@ -796,14 +817,14 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
                  repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                  display, spi_host, acpm_read, acpm_mfd,
                  touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                 touch_release, touch_identity, touch_irq, touch_input)
+                 touch_release, touch_identity, touch_irq, touch_input, touch_power_wake)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                               display, spi_host, acpm_read, acpm_mfd,
                               touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                              touch_release, touch_identity, touch_irq, touch_input)
+                              touch_release, touch_identity, touch_irq, touch_input, touch_power_wake)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if 7 <= version <= 18:
@@ -843,6 +864,7 @@ if __name__ == "__main__":
     profile.add_argument("--touch-identity", action="store_true")
     profile.add_argument("--touch-irq", action="store_true")
     profile.add_argument("--touch-input", action="store_true")
+    profile.add_argument("--touch-power-wake", action="store_true")
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
     profile.add_argument("--device-sleep", action="store_true")

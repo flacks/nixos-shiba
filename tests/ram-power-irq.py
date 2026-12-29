@@ -94,7 +94,11 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     const char *scenario = argv[1];
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE
+    now = 250 * NSEC_PER_SEC;
+#else
     now = 230 * NSEC_PER_SEC;
+#endif
     assert(!ram_window_open());
     --now;
     assert(ram_window_open());
@@ -227,6 +231,11 @@ if __name__ == '__main__':
     cases = ['ok', 'wrong-control', 'early', 'late', 'wrong-irq', 'not-disarmed', 'fallback', 'collision']
     run(callbacks + checks, cases)
     print('PASS', len(cases), 'Power wake callback fixtures')
+    if 'CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE' in pm:
+        combined = ('#define CONFIG_SHIBA_RAM_SPI_HOST 1\n#define CONFIG_SHIBA_RAM_TOUCH_IRQ 1\n'
+                    '#define CONFIG_SHIBA_RAM_TOUCH_INPUT 1\n#define CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE 1\n')
+        run(combined + callbacks + checks, cases)
+        print('PASS', len(cases), 'Power wake callback fixtures with Goodix bound')
     if 'CONFIG_SHIBA_RAM_TOUCH_IRQ' in pm:
         run('#define CONFIG_SHIBA_RAM_SPI_HOST 1\n#define CONFIG_SHIBA_RAM_TOUCH_IRQ 1\n'
             + callbacks + r"""

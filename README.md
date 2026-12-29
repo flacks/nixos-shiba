@@ -135,6 +135,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   kept the Berlin driver bound across two more timer wakes. A tap
   after resume produced six Linux input reports including a press
   and release. The touchscreen powered down on driver removal.
+  In the [combined test](docs/ram-sleep.md#power-wake-with-the-goodix-driver)
+  Power woke the Pixel after 5.35 seconds. The display lit up and the
+  same touchscreen device delivered a fresh press and release.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

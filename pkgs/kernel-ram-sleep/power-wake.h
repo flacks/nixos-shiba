@@ -16,7 +16,7 @@ static bool no_key_pending(int fd)
 	return true;
 }
 
-#ifndef SHIBA_RAM_SPI_HOST
+#ifndef SHIBA_RAM_TWO_TIMERS
 /* A suspended gpio-key can report the initial press and a quick release
  * together on resume. Require the final SYN_REPORT in either case.
  */
@@ -68,12 +68,17 @@ static bool start_button(int fd, int watchdog)
 
 static bool key_sleep(int fd, int watchdog, int step)
 {
-#ifdef SHIBA_RAM_SPI_HOST
+#ifdef SHIBA_RAM_TWO_TIMERS
 	bool power = false;
 #else
 	bool power = step == 2;
 #endif
 
+#ifdef SHIBA_RAM_TOUCH_POWER_WAKE
+	/* A contact during the Volume Up wait must not survive into suspend. */
+	if (!touch_idle(input_touch, 0))
+		return false;
+#endif
 	if (!no_key_pending(fd) || !read_attr(WAKES, step == 2 ? "1\n" : "0\n") ||
 	    !read_attr(KEY_IRQ, "0\n") ||
 	    !read_attr(KEYS_WAKEUP, power ? "enabled\n" : "disabled\n") ||
@@ -114,13 +119,14 @@ static bool key_sleep(int fd, int watchdog, int step)
 		return false;
 #endif
 #ifdef SHIBA_RAM_SPI_HOST
-	if (!check_spi_host(step) || !read_attr(KEY_IRQ, "0\n") || !no_key_pending(fd))
+	/* On Power wake, defer the inventory until the key pair is consumed. */
+	if (!power && (!check_spi_host(step) || !read_attr(KEY_IRQ, "0\n") || !no_key_pending(fd)))
 		return false;
 #endif
 	return true;
 }
 
-#ifndef SHIBA_RAM_SPI_HOST
+#ifndef SHIBA_RAM_TWO_TIMERS
 static bool check_power_irq(void)
 {
 	char line[12] = {};
@@ -151,7 +157,7 @@ static bool check_side_keys(int watchdog)
 
 	if (fd < 0)
 		return false;
-#ifdef SHIBA_RAM_SPI_HOST
+#ifdef SHIBA_RAM_TWO_TIMERS
 	/* Keep gpio-keys in runtime-only mode across both timer wakes. */
 	bool ok = key_sleep(fd, watchdog, 1) && key_sleep(fd, watchdog, 2);
 #else
@@ -161,6 +167,9 @@ static bool check_side_keys(int watchdog)
 	/* Disable wake even if arming or the second suspend failed. */
 	ok = keys_runtime_only(KEYS_WAKEUP) && ok && key_pair(fd, KEY_POWER, now_ms()) &&
 	     no_key_pending(fd) && check_power_irq();
+#ifdef SHIBA_RAM_TOUCH_POWER_WAKE
+	ok = ok && check_spi_host(2) && no_key_pending(fd);
+#endif
 #endif
 #ifndef SHIBA_RAM_TOUCH_INPUT
 	close(fd);

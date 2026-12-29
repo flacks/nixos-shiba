@@ -1,10 +1,19 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Exercise the normal Goodix evdev interface across both timer wakes. */
+/* Exercise the normal Goodix evdev interface across both wakes. */
 #include <sys/sysmacros.h>
 
 #define TOUCH_NAME "Goodix Berlin Capacitive TouchScreen"
 #define TOUCH_SLOTS 10
+#ifdef SHIBA_RAM_TOUCH_POWER_WAKE
+/* The Power fallback takes up to 22 seconds from this watchdog interval. */
+#define TOUCH_WINDOW_MS 15000
+#define TOUCH_READY_BEFORE_MS 230000
+#define TOUCH_MIN_WATCHDOG 30
+#else
 #define TOUCH_WINDOW_MS 35000
+#define TOUCH_READY_BEFORE_MS 16000
+#define TOUCH_MIN_WATCHDOG 45
+#endif
 
 static int input_keys = -1, input_touch = -1;
 
@@ -191,7 +200,7 @@ static bool touch_checkpoint(unsigned int step)
 		return true;
 
 	long start = now_ms();
-	if (start < 0 || start >= 16000 || time_left() < 45)
+	if (start < 0 || start >= TOUCH_READY_BEFORE_MS || time_left() < TOUCH_MIN_WATCHDOG)
 		return false;
 	dprintf(logfd, "<5>shiba-ram-init: input ready step=2\n");
 	unsigned int reports = touch_capture(input_touch, start);

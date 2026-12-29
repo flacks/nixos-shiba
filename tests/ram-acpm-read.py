@@ -44,7 +44,9 @@ struct device_attribute;
 static unsigned int calls;
 static int error;
 static u8 revision = 3;
-#ifdef CONFIG_SHIBA_RAM_TOUCH_IRQ
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE
+#define WINDOW_NS (250 * NSEC_PER_SEC)
+#elif defined(CONFIG_SHIBA_RAM_TOUCH_IRQ)
 #define WINDOW_NS (52 * NSEC_PER_SEC)
 #else
 #define WINDOW_NS (30 * NSEC_PER_SEC)
@@ -199,22 +201,37 @@ int main(int argc, char **argv)
         assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == i + 1);
         pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
         assert(!shiba_ram_acpm_ready(i));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE
+        bool power = i == 1;
+#else
+        bool power = false;
+#endif
+        if (power)
+            now += 180 * NSEC_PER_SEC;
         assert(!ram_begin());
+        if (power)
+            assert(!zuma_ram_key_wake(&irq1, true));
         assert(!ram_key_prepare_late());
         assert(zuma_ram_key_wake(&irq1, true) == -EBUSY);
         assert(!s3c2410wdt_zuma_sleep(&cl0, false));
         ram_check();
         assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == i + 1);
-        now += 2 * NSEC_PER_SEC;
+        now += (power ? 21 : 2) * NSEC_PER_SEC;
         s2idle_state = S2IDLE_STATE_ENTER;
-        wake_timeout(&wake_timer);
+        if (power) {
+            wakeline = irq1.irq;
+            shiba_ram_key_edge(wakeline);
+            assert(!zuma_ram_key_wake(&irq1, false));
+        } else {
+            wake_timeout(&wake_timer);
+        }
         s2idle_state = 0;
         if (!strcmp(argv[1], "irq"))
             wakeline = irq1.irq;
         ram_end();
         assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == i + 1);
         pm_suspend_target_state = PM_SUSPEND_ON;
-        if (wakeline) {
+        if (wakeline && !power) {
             assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == 1);
             return 0;
         }
@@ -275,9 +292,12 @@ rail_faults = ['fail4', 'fail25', 'late4', 'late25', 'mode4', 'mode25', 'selecto
 cases += ['late-id', *rail_faults]
 for defines in (rails, tap):
     irq['run'](defines + code, cases)
-irq['run'](tap + '#define CONFIG_SHIBA_RAM_TOUCH_INPUT 1\n' + code,
-           cases + ['on-missing', 'on-mode4', 'on-selector25', 'off-bound', 'off-caller',
-                    'off-suspend', 'off-late'] + ['off-' + fault for fault in rail_faults])
+inputs = tap + '#define CONFIG_SHIBA_RAM_TOUCH_INPUT 1\n'
+input_cases = cases + ['on-missing', 'on-mode4', 'on-selector25', 'off-bound', 'off-caller',
+                       'off-suspend', 'off-late'] + ['off-' + fault for fault in rail_faults]
+irq['run'](inputs + code, input_cases)
+if 'CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE' in pm:
+    irq['run'](inputs + '#define CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE 1\n' + code, input_cases)
 
 # Only suppress selection of the known, unused SMPL_WARN mux in the RAM test.
 adapter = (kernel / 'drivers/i2c/busses/i2c-shiba-acpm.c').read_text()

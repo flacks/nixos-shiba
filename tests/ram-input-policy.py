@@ -228,6 +228,15 @@ static void lifecycle(void)
     assert(get_data(0x10000, 8) == -EOPNOTSUPP);
     for (unsigned int i = 0; i < 3; i++) {
         seconds = 5 + i * 5;
+        if (i == 2) {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE
+            seconds = 230;
+#else
+            seconds = 16;
+#endif
+            assert(goodix_berlin_power_on(&cd) < 0);
+            --seconds;
+        }
         assert(!goodix_berlin_power_on(&cd));
         assert(!shiba_ram_input_probe_ready());
         assert(shiba_ram_input_ready(i, true));
@@ -243,9 +252,13 @@ static void lifecycle(void)
         assert(!regmap_raw_write(&panel, 0x10308, "\0", 1));
         assert(regmap_raw_write(&panel, 0x10308, "\1", 1) == -EOPNOTSUPP);
         if (i == 2) {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE
+            seconds = 249;
+#else
             seconds = 51;
+#endif
             assert(!get_data(0x10308, 38));
-            seconds = 52;
+            ++seconds;
             assert(get_data(0x10308, 38) == -EOPNOTSUPP);
         }
         current = &init;
@@ -381,13 +394,20 @@ int main(int argc, char **argv)
 }
 """
 
-with tempfile.TemporaryDirectory(prefix="shiba-ram-input-") as tmp:
+def check_policy(tmp, flags):
     exe = Path(tmp) / "policy"
     source = "\n".join((prefix, driver, mocks, spi, regmap, power, cases))
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags,
                     "-x", "c", "-", "-o", str(exe)], input=source, text=True, check=True)
     for case, count in (("normal", 1), ("probe", 1), ("resume", 1), ("order", 1), ("spi", 1),
                         ("read", 7), ("update", 4), ("hold", 4), ("release", 1), ("applied", 4)):
         for index in range(1, count + 1):
             subprocess.run([str(exe), case, str(index)], check=True, stdout=subprocess.PIPE)
+
+
+with tempfile.TemporaryDirectory(prefix="shiba-ram-input-") as tmp:
+    check_policy(tmp, [])
+    if "CONFIG_SHIBA_RAM_TOUCH_POWER_WAKE" in policy:
+        check_policy(tmp, ["-DCONFIG_SHIBA_RAM_TOUCH_POWER_WAKE=1"])
+        print("Passed Berlin power sequencing with delayed Power wake.")
 print("Passed Berlin power sequencing, SPI framing and RAM input fault checks.")

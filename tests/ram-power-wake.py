@@ -16,8 +16,10 @@ def ticks(ms):
 
 
 def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=65400,
-          suspend_delay=0, ufs=False, dbv=None, second_timer=None, acpm_read=False):
-    spi_host = second_timer is not None
+          suspend_delay=0, ufs=False, dbv=None, second_timer=None, acpm_read=False,
+          input_power=False, start_ms=3000):
+    spi_host = second_timer is not None or input_power
+    power_wake = second_timer is None
     profile = 24 if acpm_read else 23 if spi_host else 22 if dbv is not None else 21 if ufs else 20
     ufs = profile >= 21
     lines = [f"Linux version 7.3.11-shiba-ram-sleep{profile} test"]
@@ -48,7 +50,7 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
                           "qlen=0 mlen=0 res2=00000000 00000000 poll=0")
             lines.append(prefix + f"chan{i}: id={i} " + descriptor)
     lines.append("shiba-ram-init: start")
-    now, sequence = 3000, 0
+    now, sequence = start_ms, 0
 
     def ping(active):
         nonlocal sequence
@@ -73,18 +75,23 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         if dbv is not None:
             frame = "green" if step == 2 else "blue"
             lines.append(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
+        if power_wake and step == 2:
+            lines.append("shiba-ram-init: power done irq=94 press=1 release=1")
         if spi_host:
             lines.append(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
-        if acpm_read:
+        if input_power:
+            lines.append(f"shiba-ram-acpm: touch step={step} ldo4=0xfc ldo25=0xec")
+            lines.append(f"shiba-ram-init: acpm step={step} id=match rails=match provider=2")
+        elif acpm_read:
             lines.append(f"shiba-ram-init: acpm step={step} id=match")
 
     ping(0)
     inventory(0)
-    for step, wake in enumerate((timer, second_timer if spi_host else power), 1):
+    for step, wake in enumerate((timer, power if power_wake else second_timer), 1):
         lines.append(f"shiba-ram-init: step={step} test=none")
         ping(1)
         before = sample(0)
-        if step == 2 and not spi_host:
+        if step == 2 and power_wake:
             lines.append("shiba-ram-init: power ready")
         lines.append("PM: suspend entry (s2idle)")
         if dbv is not None:
@@ -113,7 +120,7 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
             lines.append("shiba-ram-spi: host resumed")
         if dbv is not None:
             lines.append(f"shiba-ram-sleep: display restore dbv={dbv}")
-        if step == 2 and not spi_host:
+        if step == 2 and power_wake:
             lines.append("shiba-ram-sleep: power irq=94 wake_irq=94 idle=1 fallback=0")
         duration = wake + suspend_delay + (extra if step == 2 else 55)
         lines += [f"shiba-ram-sleep: attempt={step} entered=1 elapsed_ms={wake} wakes={step}",
@@ -122,7 +129,7 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         lines.append(f"shiba-ram-init: watchdog step={step} before={before} after={after}")
         inventory(step)
         now += duration
-        if step == 1 and not spi_host:
+        if step == 1 and power_wake:
             lines.append("shiba-ram-init: start ready")
             count = wait // 15000 if feeds is None else feeds
             for _ in range(count):
@@ -131,8 +138,6 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
                 sample(0)
             lines.append(f"shiba-ram-init: start released elapsed_ms={wait}")
             now += wait - count * 15000
-    if not spi_host:
-        lines.append("shiba-ram-init: power done irq=94 press=1 release=1")
     return lines + ["shiba-ram-init: result=pass", "reboot: Restarting system",
                     "Linux version 7.3.11-shiba-mobile-root1 test"]
 
@@ -166,7 +171,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), *range(21, 35)):
+for profile in (*range(1, 20), *range(21, 36)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -740,7 +745,7 @@ for bad in ("Warning: unexpected interrupt", "GPN0-0: probe failed", "irq 42: no
     rejects(tap[:-2] + [bad] + tap[-2:])
 
 
-def input_trace(reports=2, touch=1, deferred=False):
+def input_trace(reports=2, touch=1, deferred=False, *, wake=None, budget_delay=100):
     """The SPI driver stays bound over both sleeps. Only the final unbind tears it down."""
     lines = []
     step = 0
@@ -755,7 +760,15 @@ def input_trace(reports=2, touch=1, deferred=False):
     def off():
         return f"shiba-ram-input: off step={step} reset=0 ldo4=0x3c ldo25=0x2c"
 
-    for line in provider:
+    source = provider
+    profile = 34
+    if wake is not None:
+        # Same driver probes, then one timer followed by a real side-key wake.
+        profile = 35
+        paired = trace(dbv=1432, input_power=True, **wake)
+        start = "shiba-ram-init: start"
+        source = provider[:provider.index(start)] + paired[paired.index(start):]
+    for line in source:
         if line == "shiba-ram-init: start":
             lines.append("shiba-ram-irq: GPN0-0 parent installed")
             if touch:
@@ -771,7 +784,7 @@ def input_trace(reports=2, touch=1, deferred=False):
                 continue
         if line == "shiba-ram-spi: host suspended":
             lines.append(off())
-        lines.append(line.replace("sleep27", "sleep34").replace("devices=0", "devices=1")
+        lines.append(line.replace("sleep27", f"sleep{profile}").replace("devices=0", "devices=1")
                      .replace("0x3c", "0xfc").replace("0x2c", "0xec"))
         if line == "shiba-ram-spi: host resumed":
             step += 1
@@ -780,10 +793,10 @@ def input_trace(reports=2, touch=1, deferred=False):
             lines.append(f"shiba-ram-init: input step={step} goodix=1 keys=1")
             if step == 2:
                 previous = next(x for x in reversed(lines) if x.startswith(DRIVER + "SHIBA_WDT_SAMPLE "))
-                ns, count, _ = SERIAL["core_sample"](iter([previous.removeprefix(DRIVER)]))
-                count -= ticks(100)
+                ns, count, _ = SERIAL["core_sample"](iter([previous.removeprefix(DRIVER)]), minimum=30)
+                count -= ticks(budget_delay)
                 left = count * 176 * 128 // 24576000
-                lines.append(DRIVER + f"SHIBA_WDT_SAMPLE boottime_ns={ns + 100_000_000} "
+                lines.append(DRIVER + f"SHIBA_WDT_SAMPLE boottime_ns={ns + budget_delay * 1_000_000} "
                              f"pid=1 frequency=24576000 control=0001af39 count={count} timeleft={left} valid=1")
                 lines += ["shiba-ram-init: input ready step=2",
                           f"shiba-ram-init: input tap reports={reports} press=1 release=1",
@@ -829,4 +842,46 @@ for bad in ("input: unexpected", "shiba-ram-consumer: step=0", "WARNING: CPU: 0"
             "GPN0-0: probe failed", "shiba-ram-acpm: blocked PMIC update"):
     rejects(goodix[:1] + [bad] + goodix[1:])
     rejects(goodix[:-2] + [bad] + goodix[-2:])
+
+# Power must be the second wake source, with the key released before the
+# final inventory. The budget check measures the same uninterrupted CL0 run.
+combined = input_trace(wake={})
+assert parse(combined) == {**parse(input_trace()), **parse(panel)}
+divider = next(i for i, line in enumerate(combined) if "divider restored" in line)
+cache = "sd 0:0:0:0: [sda] Write cache: disabled, read cache: enabled, supports DPO and FUA"
+assert parse(combined[:divider] + [cache] + combined[divider:]) == parse(combined)
+for other in (cache.replace("disabled", "enabled"), "WARNING: CPU: 0", "unexpected transfer"):
+    rejects(combined[:divider] + [other] + combined[divider:])
+rejects(combined[:divider] + [cache] + combined[divider + 1:])
+rejects(combined[:divider] + [cache, combined[divider].replace("12345670", "12345671")]
+        + combined[divider + 1:])
+assert parse(input_trace(wake=dict(wait=1, power=1)))["wait_reloads"] == 0
+assert parse(input_trace(wake=dict(wait=179999, power=21999, extra=3001)))["wait_reloads"] == 11
+assert parse(input_trace(wake={}, budget_delay=17000)) == parse(combined)  # 30 s left
+rejects(input_trace(wake={}, budget_delay=17600))  # 29 s left
+# Move all samples and pings together to preserve relative timing while
+# violating the absolute deadline for opening the tap window.
+rejects(input_trace(wake=dict(start_ms=200000)))
+for settings in (dict(wait=0), dict(wait=180000, feeds=11), dict(wait=33000, feeds=1),
+                 dict(power=22000), dict(power=0), dict(power=21999, extra=3002)):
+    rejects(input_trace(wake=settings))
+rejects([line.replace("sleep34", "sleep35") for line in goodix])
+for old, new in (("sleep35", "sleep34"), ("sleep35", "sleep22"), ("wake_irq=94", "wake_irq=95"),
+                 ("fallback=0", "fallback=1"), ("power done irq=94", "power done irq=95"),
+                 ("power done irq=94 press=1 release=1", "power done irq=94 press=1 release=0"),
+                 ("input tap reports=2", "input tap reports=1"), ("input unbound", "input bound")):
+    assert any(old in line for line in combined)
+    rejects([line.replace(old, new) for line in combined])
+for marker in ("start ready", "start released", "power ready", "power irq=", "power done",
+               "spi step=2", "input step=2", "input ready", "input tap", "input unbound"):
+    i = next(i for i, line in enumerate(combined) if marker in line)
+    rejects(combined[:i] + combined[i + 1:])
+    rejects(combined[:i] + [combined[i]] + combined[i:])
+    rejects(combined[:i] + [combined[i + 1], combined[i]] + combined[i + 2:])
+budget = combined.index("shiba-ram-init: input ready step=2") - 1
+extra_feed = next(line for line in combined if "SHIBA_WDT_PING_WRITE" in line and "sequence=5 " in line)
+rejects(combined[:budget] + [extra_feed.replace("sequence=5", "sequence=6")] + combined[budget:])
+rejects(combined[:budget] + combined[budget + 1:])
+rejects(combined[:budget] + [combined[budget].split("count=")[0] +
+                             "count=65440 timeleft=59 valid=1"] + combined[budget + 1:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and input checks.")

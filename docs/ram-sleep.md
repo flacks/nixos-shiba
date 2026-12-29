@@ -60,6 +60,8 @@ The [tap test](#one-tap-after-the-second-wake) adds the touchscreen's
 runtime interrupt and checks a press and release after the second wake.
 The [Goodix input test](#goodix-input-across-suspend) checks the same
 tap through the Berlin driver and the Linux input subsystem.
+The [combined input test](#power-wake-with-the-goodix-driver) uses
+Power for the second wake and checks for a fresh tap after resume.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -76,7 +78,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 34 enable read-only block devices and still exclude
+Profiles 21 through 35 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -991,6 +993,59 @@ python3 -IB tests/ram-power-wake.py
 bash tools/shiba-ram-sleep-build.sh --touch-input "$linux" "$work/build" "$audit" "$work/boot.img"
 ```
 
+## Power wake with the Goodix driver
+
+On the Pixel, Power woke Linux before the fallback. The key driver
+and PM core both reported IRQ 23. The user saw the screen go dark
+and return green. The same evdev file delivered five touch reports
+with one press and one release. All three direct UFS reads matched.
+
+| Wake | Idle time | Suspend round trip | Brightness | Redraw |
+| --- | ---: | ---: | --- | --- |
+| Timer | 2019 ms | 2514 ms | 1432 → 0 → 1432 | Blue |
+| Power | 5351 ms | 5843 ms | 1432 → 0 → 1432 | Green |
+
+Profile 35 combines the [Power wake test](#power-wake-from-suspend-to-idle)
+with the [Berlin input test](#goodix-input-across-suspend). The first
+suspend uses the two-second timer as a control. PID 1 then waits for
+Volume Up with the touchscreen and key devices open. Both must be
+idle before the second suspend. Only Power can wake this attempt
+successfully. The 22-second fallback lets the test restart if the
+press is missed.
+
+After resume, the interrupt recorded by the key driver must match the
+PM core's wake IRQ. PID 1 disables key wake, checks the Power press
+and release, then verifies the touchscreen and its supplies. A fresh
+tap must arrive after the quiet interval and finish within 15 seconds.
+The tap window requires at least 30 seconds on the watchdog. The test
+unbinds the touchscreen before restarting.
+
+The watchdog had 53 seconds left before the physical tap. The
+serial checker accepted an interleaved SCSI cache status message
+during the SPI probe and verified the original divider value on
+restore. It rejected all 64 missing or duplicated records tested
+against the capture and four changes to IRQ, fallback and clock data.
+
+The subsequent storage boot unlocked automatically. Phosh, wvkbd,
+USB echo, Wi-Fi DNS and HTTPS worked. Both slot records and all 36
+boot ranges were unchanged. This test kept the installed root closed,
+with USB data and Wi-Fi excluded during both sleeps.
+
+To reproduce with both USB-Cereal leads connected, wait for the blue
+screen to return after the first blank. Briefly press and release
+Volume Up within three minutes. Wait five seconds with the screen
+dark, then press Power for half a second and release. When the screen
+has been green for one second, tap near the center once and lift.
+
+```sh
+python3 -IB tests/ram-power-irq.py "$linux"
+python3 -IB tests/ram-acpm-read.py "$linux"
+python3 -IB tests/ram-input-policy.py "$linux"
+python3 -IB tests/ram-touch-input.py
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --touch-power-wake "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
 ## Read-only UFS setup
 
 The [fourth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/b6309b8e66a6b2d41c52a6bae335a520fa155972/drivers/ufs/core/ufshcd.c)
@@ -1475,6 +1530,7 @@ Use the kernel revision and builder option for the desired test.
 | Touchscreen identity, 7.3.11 | `372b26ab74e32a984269a3551335a488e01c454f` | `--touch-identity` |
 | Post-resume tap, 7.3.11 | `8cc52541f3a185169f2b8a8b47dc21dc1d661a30` | `--touch-irq` |
 | Goodix input across suspend, 7.3.11 | `a3e53fd8138f5bab4cfd64c8763e5dc1ee4834b1` | `--touch-input` |
+| Power wake with Goodix input, 7.3.11 | `d28e80d9542c74298e03c9f13f09360c99c09c1a` | `--touch-power-wake` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1583,7 +1639,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–34 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–35 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1682,7 +1738,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 34 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 35 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1714,6 +1770,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Touchscreen identity | 3,313,664 | `9bfe1e29b65fd1f0eba2bd27baef092c12c9495840438db49839b6db129fab26` |
 | Post-resume tap | 3,317,760 | `061af807fa8ee0fa4a5362991f1180ff70ddb84ac0ee3dd467ff37c98375995e` |
 | Goodix input across suspend | 3,321,856 | `7b3374eee1abe7ccdab786ceea5d8bd27b36707c6e9b5410bec80ff087ce04e7` |
+| Power wake with Goodix input | 3,321,856 | `f88d0eba72684e173a7ab9722ed0f5608f50a350d479c8a94c486fd919b0d6b0` |
 
 ## Handset results
 
@@ -1732,7 +1789,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–34 it also checks the duration
+restart. For profiles 2–13 and 16–35 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

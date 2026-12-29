@@ -18,7 +18,15 @@
 #define KEY_WINDOW_MS 30000
 #define START_WAIT_MS 180000
 
-#ifndef SHIBA_RAM_SPI_HOST
+#ifdef SHIBA_RAM_TOUCH_POWER_WAKE
+#if !defined(SHIBA_RAM_TOUCH_INPUT) || !defined(SHIBA_RAM_KEY_WAKE)
+#error "Touch after Power wake requires Goodix input and the Power wake profile"
+#endif
+#elif defined(SHIBA_RAM_SPI_HOST)
+#define SHIBA_RAM_TWO_TIMERS 1
+#endif
+
+#ifndef SHIBA_RAM_TWO_TIMERS
 /* No data is consumed until the caller checks the complete event stream.
  * A slow operator can never extend the absolute deadline by pressing a key.
  */

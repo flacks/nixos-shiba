@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-4]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-5]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -242,8 +242,18 @@ def check_spi_divider(window, first, driver):
     active = re.fullmatch(re.escape(prefix) + r"active reg=([0-9a-f]{7}f) ipclk=24960000 sck=6240000",
                           window[first])
     require(active and not (int(active[1], 16) & (1 << 16)), "Invalid or busy SPI divider")
-    require(window[first + 1] == prefix + "restored reg=" + active[1][:-1] + "0",
+    restored = first + 1
+    if driver == "goodix-berlin-spi":
+        # The input driver probes concurrently with the read-only disks.
+        # Leave the SCSI probe messages in the stream for the UFS checks.
+        cache = re.compile(r"sd 0:0:0:[0-3]: \[sd[a-d]\] Write cache: disabled, "
+                           r"read cache: enabled, supports DPO and FUA")
+        while restored < len(window) and cache.fullmatch(window[restored]):
+            restored += 1
+    require(restored < len(window) and
+            window[restored] == prefix + "restored reg=" + active[1][:-1] + "0",
             "SPI divider did not return to baseline")
+    return restored
 
 
 def consume_spi_divider(window):
@@ -468,7 +478,7 @@ def consume_touch_input(window):
     require(parent < window.index("shiba-ram-init: start") and
             max(parent, window.index(USI), window.index(ACPM_MFD_READY)) < first,
             "Missing or out-of-order Goodix IRQ, supplies or clock")
-    check_spi_divider(window, first, "goodix-berlin-spi")
+    restored = check_spi_divider(window, first, "goodix-berlin-spi")
     info = window.index("goodix-berlin-spi spi23.0: IC info 199 bytes, touch data at 0x10308, "
                         "14 bytes per contact")
     on = [window.index(f"shiba-ram-input: on step={step} reset=1 ldo4=0xfc ldo25=0xec")
@@ -485,9 +495,9 @@ def consume_touch_input(window):
     key_probe = window.index(keys + str(number))
     touch_probe = window.index(panel + str(1 - number))
     inventory = window.index("shiba-ram-init: spi step=0 hosts=1 devices=1")
-    require(first + 1 < on[0] < info < touch_probe < inventory and key_probe < inventory,
+    require(restored < on[0] < info < touch_probe < inventory and key_probe < inventory,
             "Missing or mistimed input driver binding")
-    consumed = {parent, first, first + 1, info, key_probe, touch_probe, *on, *off}
+    consumed = {parent, first, restored, info, key_probe, touch_probe, *on, *off}
     for step in range(3):
         check = window.index(f"shiba-ram-init: acpm step={step} id=match rails=match provider=2") + 1
         require(check < len(window) and window[check] == f"shiba-ram-init: input step={step} goodix=1 keys=1",
@@ -657,7 +667,7 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
         spi_inventory(0)
     if power or spi_host:
         result = paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host,
-                               spi_inventory=spi_inventory, touch_input=touch_input)
+                               spi_inventory=spi_inventory, touch_input=touch_input, power_wake=power)
         if spi_host:
             result.update(spi_devices=spi_devices)
         if acpm_read:
@@ -743,13 +753,13 @@ def wait_for_start(events, expect, reload, previous_ns):
     raise ValueError("Too many Volume Up wait reloads")
 
 
-def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, touch_input):
-    """Require a timer control, then a Power IRQ or another timer for SPI."""
+def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, touch_input, power_wake):
+    """Require a timer control, then a Power IRQ or another timer."""
     helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
     providers = runpy.run_path(str(helper))["providers"]()
     elapsed, wakes, drops = [], [], []
     for step in (1, 2):
-        power = step == 2 and not spi_host
+        power = step == 2 and power_wake
         minimum = 30 if power else 45
         expect(f"shiba-ram-init: step={step} test=none")
         reload(next(events, ""), 1)
@@ -796,28 +806,31 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, 
         if dbv is not None:
             frame = "green" if step == 2 else "blue"
             expect(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
+        if power:
+            expect(f"shiba-ram-init: power done irq={irq['irq']} press=1 release=1")
         if spi_host:
             spi_inventory(step)
             if touch_input and step == 2:
-                budget = core_sample(events, minimum=45)
+                budget = core_sample(events, minimum=minimum)
                 countdown([samples[-1], budget])
-                # The time-left ioctl follows the 16 s userspace check.
+                # The time-left ioctl follows the userspace deadline check.
                 # Allow the same 100 ms sample skew as the suspend check.
-                require(budget[0] < 16_100_000_000, "Late tap window")
-        elif step == 1:
+                deadline = 230 if power else 16
+                require(budget[0] < deadline * 1_000_000_000 + 100_000_000, "Late tap window")
+        if power_wake and step == 1:
             wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
-    if not spi_host:
-        expect(f"shiba-ram-init: power done irq={irq['irq']} press=1 release=1")
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
     result = {"stage_reloads": len(drops), "countdown_ticks": drops, "controllers": len(providers),
               "banks": sum(map(len, providers.values())), "callback_pairs": 2 * len(providers)}
-    if spi_host:
-        result.update(timer_ms=wakes, spi_hosts=1, spi_pm_cycles=2, usi_option_checks=3)
-    else:
+    if power_wake:
         result.update(timer_ms=wakes[:1], power_ms=wakes[1], power_irq=irq["irq"],
                       wait_ms=wait_ms, wait_reloads=feeds)
+    else:
+        result.update(timer_ms=wakes)
+    if spi_host:
+        result.update(spi_hosts=1, spi_pm_cycles=2, usi_option_checks=3)
     result.update(round_trip_ms=elapsed, wakes=2)
     if ufs:
         result.update(ufs_disks_ro=4, ufs_reads=3, ufs_pm_cycles=2, hibern8_cycles=2,
@@ -831,24 +844,24 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, 
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 34:
+    if 19 <= profile <= 35:
         if profile == 33:
             window, tap, early = consume_touch_irq(window)
-        if profile == 34:
+        if profile >= 34:
             window, reports = consume_touch_input(window)
-        result = keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
+        result = keys_report(window, power=20 <= profile <= 22 or profile == 35, ufs=profile >= 21,
                              display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
                              acpm_mfd=profile >= 25, touch_rails=profile >= 26,
                              touch_provider=profile >= 27, touch_consumer=28 <= profile <= 33,
                              touch_reset=29 <= profile <= 33, touch_power=30 <= profile <= 33,
                              touch_release=31 <= profile <= 33, touch_identity=32 <= profile <= 33,
-                             touch_input=profile == 34)
+                             touch_input=profile >= 34)
         if profile == 33:
             result.update(touch_irq_parents=1, touch_empty_irqs=early["empty"],
                           touch_idle_reports=early["idle"], touch_tap_frames=tap["frames"],
                           touch_skipped_irqs=tap["skipped"], touch_point_type=tap["type"],
                           touch_tap_presses=1, touch_tap_releases=1)
-        if profile == 34:
+        if profile >= 34:
             result.update(spi_divider_pairs=1, touch_irq_parents=1, goodix_pm_cycles=2,
                           touch_input_checks=3, touch_tap_reports=reports,
                           touch_tap_presses=1, touch_tap_releases=1, touch_unbinds=1)
