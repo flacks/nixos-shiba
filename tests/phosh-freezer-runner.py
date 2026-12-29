@@ -21,7 +21,10 @@ for prefix in ("/sys/", "/proc/", "/run/", "/var/tmp"):
 STUBS = r"""
 uname() { echo 7.3.11-shiba-mobile-root1; }
 id() { echo 1000; }
-zcat() { echo CONFIG_{FREEZER,SHIBA_PHOSH_FREEZER_TEST,SHIBA_UFS_FREEZER_TEST,SHIBA_WDT_DIAGNOSTICS}=y | tr ' ' '\n'; }
+zcat() {
+    echo CONFIG_{FREEZER,SHIBA_PHOSH_FREEZER_TEST,SHIBA_UFS_FREEZER_TEST,SHIBA_WDT_DIAGNOSTICS}=y | tr ' ' '\n'
+    if [[ $SCSI_CONFIG == 1 ]]; then echo CONFIG_SHIBA_PHOSH_SCSI_TEST=y; fi
+}
 findmnt() { echo '/dev/mapper/mobile-root ext4'; }
 systemctl() {
     case "$*" in
@@ -71,13 +74,48 @@ printf() {
         echo "trigger $(<"$limit")" >>ops
         [[ $MODE != failure ]] || return 73
         echo 50 >"$wd/timeleft"
+        if [[ $MODE == lost-after ]]; then
+            echo suspended >./sys/bus/scsi/devices/0:0:0:49488/power/runtime_status
+        fi
     fi
     builtin printf "$@"
 }
 """
 
 
-def test(mode, root):
+def inventory(root, mode):
+    bus = root / "sys/bus/scsi"
+    devices = bus / "devices"
+    for driver in ("sd", "ufs_device_wlun"):
+        (bus / "drivers" / driver).mkdir(parents=True)
+    for node in ("host0", "target0:0:0"):
+        (devices / node).mkdir(parents=True)
+    if mode == "extra":
+        (devices / "0:0:0:4").mkdir()
+    for lun in (0, 1, 2, 3, 49456, 49476, 49488):
+        dev = devices / f"0:0:0:{lun}"
+        (dev / "power").mkdir(parents=True)
+        (dev / "state").write_text("offline\n" if mode == "offline" and lun == 49456 else "running\n")
+        (dev / "power/runtime_status").write_text("active\n")
+        if lun == 49488:
+            driver = "sd" if mode == "wrong-wlun" else "ufs_device_wlun"
+            (dev / "driver").symlink_to(bus / "drivers" / driver)
+        elif lun in (49456, 49476):
+            if mode == "bound" and lun == 49476:
+                (dev / "driver").symlink_to(bus / "drivers/sd")
+        else:
+            if mode != "missing-sd" or lun != 2:
+                (dev / "driver").symlink_to(bus / "drivers/sd")
+            disk = root / "sys/class/scsi_disk" / dev.name
+            disk.mkdir(parents=True)
+            (disk / "device").symlink_to(dev)
+            (disk / "cache_type").write_text("write back\n" if mode == "cache" and lun == 0 else "write through\n")
+            (disk / "manage_system_start_stop").write_text("1\n" if mode == "manage" and lun == 1 else "0\n")
+            block = root / "sys/class/block" / ("sd" + "abcd"[lun])
+            (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
+
+
+def test(mode, root, *, scsi=False):
     tools = root / "bin"
     tools.mkdir()
     for name in ("awk", "cat", "grep", "ln", "mktemp", "rm", "rmdir", "sha256sum", "tr"):
@@ -90,6 +128,11 @@ def test(mode, root):
     cmd = "shiba.storage_follow=7 systemd.mask=shiba-wifi-boot.service"
     if mode != "ordinary":
         cmd += " shiba.phosh_freezer=1"
+    scsi_config = scsi and mode != "missing-config" or mode == "unexpected-config"
+    if scsi and mode != "missing-tag" or mode == "unexpected-tag":
+        cmd += " shiba.phosh_scsi=1"
+    if mode == "duplicate-tag":
+        cmd += " shiba.phosh_scsi=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
     port = Path(ENDPOINT).parent
@@ -104,22 +147,32 @@ def test(mode, root):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s"], cwd=root,
-                          env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode},
+    if scsi:
+        inventory(root, mode)
+    args = ["--scsi"] if scsi else []
+    proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
+                          env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode,
+                               "SCSI_CONFIG": str(int(scsi_config))},
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
-    assert proc.returncode == {"ordinary": 1, "busy": 1, "failure": 73, "success": 0}[mode], (mode, proc)
+    assert proc.returncode == {"failure": 73, "success": 0}.get(mode, 1), (mode, proc)
     assert (root / LIMIT).read_text() == "20000\n"
-    assert (root / ENDPOINT).read_text() == ("freeze\n" if mode == "success" else "")
+    assert (root / ENDPOINT).read_text() == ("freeze\n" if mode in ("success", "lost-after") else "")
     assert not list((root / "var/tmp").iterdir())
     assert not (root / port / "link").exists()
     expected = ["probe", "lock", "write before", "read before", "sync", "trigger 2000"]
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
         assert "Watchdog seconds before=57 after=50 reloaded=59" in proc.stdout
-    assert (root / "ops").read_text().splitlines() == ([] if mode in ("ordinary", "busy") else expected)
+    attempted = mode in ("success", "failure", "lost-after")
+    assert (root / "ops").read_text().splitlines() == (expected if attempted else [])
 
 
-for mode in ("ordinary", "busy", "failure", "success"):
+for mode in ("ordinary", "busy", "failure", "success", "unexpected-config", "unexpected-tag"):
     with tempfile.TemporaryDirectory() as tmp:
         test(mode, Path(tmp))
-print("Phosh runner rejected ordinary boot, restored a failed trigger and passed the simulated thaw.")
+for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
+             "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
+             "lost-after"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), scsi=True)
+print("Phosh runner verified both profiles, SCSI inventory guards and simulated thaw recovery.")

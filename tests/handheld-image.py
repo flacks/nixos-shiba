@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 
-profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys", "--phosh-freezer",
+profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
+            "--phosh-freezer", "--phosh-scsi",
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
@@ -20,7 +21,8 @@ vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
 slab = mode == "--wlan-slab"
-phosh_freezer = mode == "--phosh-freezer"
+phosh_scsi = mode == "--phosh-scsi"
+phosh_freezer = mode == "--phosh-freezer" or phosh_scsi
 wlan_freezer = mode == "--wlan-freezer" or slab
 freezer = wlan_freezer or phosh_freezer
 awake = mode == "--wlan-awake" or wlan_freezer
@@ -53,7 +55,7 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wif
     if profile and profile != "--v4":
         cmd.append(profile)
     if defer_wifi is None:
-        defer_wifi = profile in ("--wlan-keys", "--phosh-freezer")
+        defer_wifi = profile in ("--wlan-keys", "--phosh-freezer", "--phosh-scsi")
     if defer_wifi:
         cmd.append("--defer-wifi")
     if boot_wifi:
@@ -87,6 +89,9 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "--phosh-freezer requires --defer-wifi", profile="--phosh-freezer", defer_wifi=False)
         pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-freezer", defer_wifi=False, boot_wifi=True)
         pack(dest, "not allowed with argument", profile="--phosh-freezer", extra=("--wlan-keys",))
+        pack(dest, "--phosh-scsi requires --defer-wifi", profile="--phosh-scsi", defer_wifi=False)
+        pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-scsi", defer_wifi=False, boot_wifi=True)
+        pack(dest, "not allowed with argument", profile="--phosh-scsi", extra=("--phosh-freezer",))
         if phosh_freezer:
             pack(dest, "Unexpected v4 settings", profile="--wlan-keys", defer_wifi=False, boot_wifi=True)
         if wlan_keys:
@@ -352,7 +357,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT",
                                "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET",
                                "SHIBA_WLAN_FREEZER_TEST", "SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST",
-                               "SHIBA_RAM_WLAN_RESTART",
+                               "SHIBA_PHOSH_SCSI_TEST", "SHIBA_RAM_WLAN_RESTART",
                                "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
                                "SLUB_DEBUG", "SLUB_DEBUG_ON"):
                     line = f"CONFIG_{option}=y\n"
@@ -360,7 +365,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     (altered / "config").write_text(altered_config)
                     pack(dest, "Unexpected v4 settings", kernel=altered)
                 if phosh_freezer:
-                    for option in ("SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST", "FREEZER"):
+                    options = ["SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST", "FREEZER"]
+                    if phosh_scsi:
+                        options.append("SHIBA_PHOSH_SCSI_TEST")
+                    for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
                 if slab:
@@ -368,6 +376,13 @@ with tempfile.TemporaryDirectory() as tmp:
                         (altered / "config").write_text(config.replace("slab_debug=F,kmalloc-2k", command))
                         pack(dest, "Unexpected v4 settings", kernel=altered)
                 shutil.copyfile(kernel / "config", altered / "config")
+                without_scsi = [s for s in symbols if not s.endswith(" shiba_sd_pm_ready")]
+                wrong = without_scsi if phosh_scsi else symbols + [f"{base} T shiba_sd_pm_ready"]
+                (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                pack(dest, "Unexpected Phosh SCSI test", kernel=altered)
+                if phosh_scsi:
+                    (altered / "System.map").write_text("\n".join(without_scsi + ["0 T shiba_sd_pm_ready"]) + "\n")
+                    pack(dest, "Bad symbol offset for shiba_sd_pm_ready", kernel=altered)
                 if phosh_freezer:
                     for name in ("dev_attr_ram_idle", "shiba_host_restart"):
                         wrong = symbols + [f"{base} t {name}"]
@@ -454,6 +469,14 @@ with tempfile.TemporaryDirectory() as tmp:
             markers.append((retained, "Unexpected UFS retained callbacks"))
             wlun = b"shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1\n"
             markers.append((wlun, "Unexpected UFS WLUN quiesce"))
+            scsi = b"shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1\n"
+            markers.append((scsi, "Unexpected UFS SCSI bus observation"))
+            if phosh_scsi:
+                for wrong in (scsi.replace(b"resumed=7", b"resumed=6"), scsi * 2):
+                    image = (kernel / "Image").read_bytes().replace(scsi, wrong)
+                    (altered / "Image").write_bytes(image)
+                    (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                    pack(dest, "Unexpected UFS SCSI bus observation", kernel=altered)
             if freezer:
                 markers.append((wlun.replace(b"quiesced=1", b"quiesced=0"), "Unexpected UFS WLUN quiesce"))
                 markers.append((retained.replace(b"host_resume=1", b"host_resume=0"), "Unexpected UFS retained callbacks"))
@@ -466,6 +489,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (side_keys and marker == b"gpio-keys\0") or
                         (wlan_keys and marker == keys_policy) or
                         (phosh_freezer and marker in phosh_markers) or
+                        (phosh_scsi and marker == scsi) or
                         (awake and marker in (drain, pktid, batch)) or
                         (slab and marker == slab_marker) or
                         error.startswith("Missing DHD") or
@@ -589,6 +613,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert masks == ([b"systemd.mask=shiba-wifi-boot.service"] if wlan_keys else [])
         markers = [x for x in command if x.startswith(b"shiba.phosh_freezer=")]
         assert markers == ([b"shiba.phosh_freezer=1"] if phosh_freezer else [])
+        scsi_markers = [x for x in command if x.startswith(b"shiba.phosh_scsi=")]
+        assert scsi_markers == ([b"shiba.phosh_scsi=1"] if phosh_scsi else [])
         if profile_name == "--wlan-keys":
             startup = work / "startup.img"
             pack(startup, defer_wifi=False, boot_wifi=True)

@@ -50,15 +50,18 @@ FREEZE = [
 BEFORE = [BANNER, CMD, ping(43, 120), sample(123, 3)]
 AFTER = [sample(130, 10), ping(44, 150)]
 TEST = BEFORE + FREEZE + AFTER
+SCSI_FLAG = "shiba.phosh_scsi=1"
+BUS = "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1"
+SCSI = [BANNER, CMD + " " + SCSI_FLAG] + BEFORE[2:] + FREEZE[:6] + [BUS] + FREEZE[6:] + AFTER
 
 
 def capture(lines):
     return ("\n".join(lines) + "\n").encode()
 
 
-def reject(lines):
+def reject(lines, *, scsi=False):
     try:
-        report(capture(lines))
+        report(capture(lines), scsi=scsi)
     except ValueError:
         return
     raise AssertionError("bad synthetic capture accepted")
@@ -92,11 +95,29 @@ reject(TEST + shutdown[:2] + shutdown[3:])
 reject(TEST + [s.replace("pid=1 ", "pid=3 ") for s in shutdown])
 reject(TEST[:-1] + shutdown)
 reject(TEST + TEST)
-for i in range(len(TEST)):
-    reject(TEST[:i] + TEST[i + 1:])
-    reject(TEST[:i + 1] + TEST[i:])
-    if i:
-        reject(TEST[:i - 1] + [TEST[i], TEST[i - 1]] + TEST[i + 1:])
+scsi_good = report(capture(SCSI), scsi=True)
+assert scsi_good == dict(good, scsi_bus_suspended=7, scsi_bus_resumed=7, scsi_disks=4,
+                         scsi_unbound=2, scsi_host=1)
+assert report(capture(NORMAL + [BANNER, CMD + " \\", "Kernel command line: " + SCSI_FLAG] +
+                      SCSI[2:] + shutdown + NORMAL), scsi=True) == scsi_good
+reject(SCSI)
+reject(TEST, scsi=True)
+for scsi, run in ((False, TEST), (True, SCSI)):
+    reject(SCSI[:2] + TEST[2:], scsi=scsi)
+    reject(TEST[:2] + SCSI[2:], scsi=scsi)
+    for i in range(len(run)):
+        reject(run[:i] + run[i + 1:], scsi=scsi)
+        reject(run[:i + 1] + run[i:], scsi=scsi)
+        if i:
+            reject(run[:i - 1] + [run[i], run[i - 1]] + run[i + 1:], scsi=scsi)
+for bad in ("shiba.phosh_scsi=0", SCSI_FLAG + " " + SCSI_FLAG, SCSI_FLAG + "0", "shiba.phosh_scsi"):
+    reject([BANNER, CMD + " " + bad] + SCSI[2:], scsi=True)
+    reject([BANNER, CMD + " " + bad] + TEST[2:])
+reject([BANNER, "Kernel command line: " + SCSI_FLAG] + TEST[:2] + SCSI[2:], scsi=True)
+for field in BUS.split()[3:]:
+    reject([line.replace(field, field[:-1] + "0") if line == BUS else line for line in SCSI], scsi=True)
+at = SCSI.index(BUS) + 1
+reject(SCSI[:at] + ["interrupted"] + SCSI[at:], scsi=True)
 
 for line in ("WARNING: CPU: 0 PID: 1", "BUG: bad task", "Kernel panic", "I/O error",
              "PM: Freezing failed", "WARNING: storage timeout", "reboot: Restarting system",
@@ -124,12 +145,15 @@ for bad in (sample(128, 8), sample(130, 11), sample(130, 31)):
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / PRIVATE
-    for raw, ok in ((multi, True), (capture([PRIVATE] + TEST[:-1]), False),
-                    (capture([line.replace("valid=1", PRIVATE) for line in TEST]), False)):
+    for raw, flags, expected in (
+            (multi, [], good), (capture([PRIVATE] + TEST[:-1]), [], None),
+            (capture([line.replace("valid=1", PRIVATE) for line in TEST]), [], None),
+            (capture(SCSI), ["--scsi"], scsi_good), (capture(SCSI), ["--sc"], None),
+            (capture(SCSI), [], None), (capture(TEST), ["--scsi"], None)):
         path.write_bytes(raw)
-        proc = subprocess.run([sys.executable, "-IB", CLI, path], capture_output=True, check=False)
+        proc = subprocess.run([sys.executable, "-IB", CLI, *flags, path], capture_output=True, check=False)
         assert PRIVATE.encode() not in proc.stdout + proc.stderr
-        assert proc.returncode == (0 if ok else 2)
-        if ok:
-            assert json.loads(proc.stdout) == good
+        assert proc.returncode == (0 if expected else 2)
+        if expected:
+            assert json.loads(proc.stdout) == expected
 print("Phosh freezer UART replay tests passed")

@@ -193,16 +193,20 @@ rec {
     '';
   });
   # Isolate the installed desktop from radio startup for one powered UFS test.
-  stablePhoshFreezerKernel = stableWlanKeysKernel.overrideAttrs (old: {
-    pname = "shiba-phosh-freezer";
+  stablePhoshFreezerKernel = phoshFreezerKernel false;
+  stablePhoshScsiKernel = phoshFreezerKernel true;
+  phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
+    pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''
       patch -p1 --fuzz=0 < ${../patches/shiba-phosh-freezer.patch}
-    '';
+    '' + (if scsi then ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-scsi.patch}
+    '' else "");
     postConfigure = old.postConfigure + ''
       cp .config wlan-keys.config
-      bash scripts/config --enable SHIBA_PHOSH_FREEZER_TEST
+      bash scripts/config --enable SHIBA_PHOSH_FREEZER_TEST ${if scsi then "--enable SHIBA_PHOSH_SCSI_TEST" else ""}
       make "''${kernelMakeFlags[@]}" olddefconfig
-      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} wlan-keys.config .config
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} ${if scsi then "--scsi" else ""} wlan-keys.config .config
     '';
   });
   wlanAwakeKernel = import ./handheld-v4.nix {

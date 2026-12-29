@@ -14,12 +14,14 @@ import tempfile
 
 
 MODEL = Path(__file__).resolve().with_name("wlan-reference") / "ufs-freezer-model.c"
+
+
 def normalized(text):
     return " ".join(re.sub(r"/\*.*?\*/", " ", text, flags=re.S).split())
 
 
 def function(source, name):
-    match = re.search(r"^(?:static )?(?:inline )?(?:int|bool|u16) "
+    match = re.search(r"^(?:static )?(?:inline )?(?:int|bool|u16)\s+"
                       + name + r"\([^;]*?\n\{.*?\n\}", source, re.M | re.S)
     assert match, name
     return match[0]
@@ -105,6 +107,39 @@ def prepare(kernel, work, guard):
     (work / "scsi-pm.h").write_text(scsi[start:end] + scsi[resume:stop])
 
 
+def prepare_scsi(kernel, work):
+    core = kernel / "drivers/ufs/core"
+    scsi = kernel / "drivers/scsi"
+    # The model wraps the PM tables to inject faults. Verify that the trial
+    # builds and wires the same callbacks without CONFIG_PM_SLEEP.
+    gate = "#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_SHIBA_PHOSH_SCSI_TEST)"
+    bus = normalized((scsi / "scsi_pm.c").read_text())
+    assert f"{gate} static int do_scsi_suspend(" in bus
+    assert ".suspend = scsi_bus_suspend, .resume = scsi_bus_resume," in bus
+    assert ".suspend = sd_suspend_system, .resume = sd_resume_system," in normalized(
+        (scsi / "sd.c").read_text())
+    assert (f"{gate} .suspend = ufshcd_wl_suspend, .resume = ufshcd_wl_resume, #endif"
+            in normalized((core / "ufshcd.c").read_text()))
+
+    def extract(name, path, functions):
+        source = path.read_text()
+        (work / name).write_text("\n".join(function(source, fn) for fn in functions) + "\n")
+
+    # Use the actual midlayer dispatch, including its own quiesce/rollback,
+    # and the disk driver's normal suspend/resume paths.
+    extract("bus.h", scsi / "scsi_pm.c",
+            ("do_scsi_suspend", "do_scsi_resume", "scsi_dev_type_suspend",
+             "scsi_bus_suspend_common", "scsi_bus_resume_common", "scsi_bus_suspend",
+             "scsi_bus_resume"))
+    extract("sd.h", scsi / "sd.c",
+            ("sd_do_start_stop", "sd_suspend_common", "sd_suspend_system",
+             "sd_resume_common", "sd_resume_system", "shiba_sd_pm_ready"))
+    extract("ufs-pm.h", core / "ufshcd.c",
+            ("ufshcd_upiu_wlun_to_scsi_wlun", "is_device_wlun", "ufshcd_wl_suspend",
+             "ufshcd_wl_resume", "ufshcd_system_suspend", "ufshcd_system_resume"))
+    shutil.copyfile(core / "shiba-scsi-pm.h", work / "shiba-scsi-pm.h")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path, help="Linux tree with the Shiba UFS freezer check")
@@ -125,6 +160,12 @@ def main():
         binary = work / "ufs-freezer"
         subprocess.run([*cc, *flags, "-I", work, MODEL, "-o", binary], check=True)
         subprocess.run([binary], check=True, timeout=15)
+        if "config SHIBA_PHOSH_SCSI_TEST" in config:
+            prepare_scsi(args.kernel, work)
+            model = MODEL.with_name("scsi-pm-model.c")
+            subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_SCSI_TEST=1",
+                            "-I", work, model, "-o", binary], check=True)
+            subprocess.run([binary], check=True, timeout=15)
 
 
 if __name__ == "__main__":

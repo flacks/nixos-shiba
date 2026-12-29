@@ -13,6 +13,8 @@ WDT = runpy.run_path(str(HERE.parent / "tools/shiba_watchdog_trace.py"))
 PREFIX = re.compile("^" + WDT["PRINTK_PREFIX"])
 CMD = "Kernel command line: "
 FLAG = "shiba.phosh_freezer=1"
+SCSI_FLAG = "shiba.phosh_scsi=1"
+SCSI_RECORD = "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1"
 KERNEL = "Linux version 7.3.11-shiba-mobile-root1"
 HOST = "shiba-wlan-host 13120000.pcie: phosh freezer "
 PING = "SHIBA_WDT_PING_WRITE"
@@ -38,7 +40,7 @@ def require(condition, reason):
         raise Rejected(reason)
 
 
-def boot(raw):
+def boot(raw, *, scsi=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -55,6 +57,9 @@ def boot(raw):
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
+    scsi_flags = [word for line in commands for word in line[len(CMD):].split()
+                  if word.partition("=")[0] == "shiba.phosh_scsi"]
+    require(scsi_flags == ([SCSI_FLAG] if scsi else []), "Wrong or ambiguous SCSI boot option")
     require(not any("SHIBA_WDT_" in line for line in lines[start:index]),
             "Watchdog event before kernel command line")
     return lines[start:end], index - start
@@ -121,12 +126,13 @@ def watchdog(lines, begin, thaw):
                 watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
 
 
-def report(raw):
-    lines, cmd = boot(raw)
+def report(raw, *, scsi=False):
+    lines, cmd = boot(raw, scsi=scsi)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
-    require(len(records) == 15 and records[0][0] > cmd, "Missing or repeated freezer records")
+    require(len(records) == (16 if scsi else 15) and records[0][0] > cmd,
+            "Missing or repeated freezer records")
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
             "Error during storage or task freeze")
@@ -146,6 +152,9 @@ def report(raw):
     user_ms = stage("user space processes")
     expect("OOM killer disabled.")
     kernel_ms = stage("remaining freezable tasks")
+    if scsi:
+        expect(SCSI_RECORD)
+        require(records[7][0] == records[6][0] + 1, "Nonadjacent SCSI and retained reports")
     expect("shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1")
     expect("shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1")
     expect("shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4")
@@ -162,6 +171,9 @@ def report(raw):
     samples = watchdog(lines, begin, thaw)
     require(samples["watchdog_sample_ms"] >= 6000 + user_ms + kernel_ms,
             "Watchdog interval shorter than freezer stages")
+    if scsi:
+        samples.update(scsi_bus_suspended=7, scsi_bus_resumed=7, scsi_disks=4, scsi_unbound=2,
+                       scsi_host=1)
     return dict(user_freeze_ms=user_ms, kernel_freeze_ms=kernel_ms,
                 ufs_retained_cycles=1, ufs_queues=4, ufs_wlun=1, ufs_frozen_commands=0,
                 ufs_totals={name: int(value) for name, value in totals.groupdict().items()},
@@ -169,11 +181,12 @@ def report(raw):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--scsi", action="store_true", help="Require the seven-device SCSI bus test")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(report(args.capture.read_bytes()), sort_keys=True))
+        print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi), sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))
     except (ValueError, OSError):

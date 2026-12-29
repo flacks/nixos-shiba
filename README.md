@@ -159,7 +159,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   both directions before sleep and after each wake.
   On the installed encrypted root, a [Phosh freezer test](docs/phosh.md#freezing-the-installed-phosh-session)
   passed with Wi-Fi disabled and UFS powered. The locked shell and
-  keyboard kept their processes. B still disables system suspend.
+  keyboard kept their processes. A separate [SCSI bus rehearsal](docs/phosh.md#scsi-bus-rehearsal)
+  exercised suspend and resume on all seven logical units with the
+  UFS link active. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

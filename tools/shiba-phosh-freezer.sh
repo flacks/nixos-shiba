@@ -4,11 +4,23 @@
 # Keep the current Phosh session locked. No radio, system sleep or flash.
 set -euo pipefail
 umask 077
-[[ $EUID == 0 && $# == 0 && $(uname -r) == 7.3.11-shiba-mobile-root1 ]]
+[[ $EUID == 0 && $(uname -r) == 7.3.11-shiba-mobile-root1 ]]
+scsi=0
+if (($#)); then
+    [[ $# == 1 && $1 == --scsi ]]
+    scsi=1
+fi
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.phosh_freezer=') == shiba.phosh_freezer=1 ]]
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
 grep -Fw 'systemd.mask=shiba-wifi-boot.service' /proc/cmdline >/dev/null
 config=$(zcat /proc/config.gz)
+if ((scsi)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_scsi(=|$)') == shiba.phosh_scsi=1 ]]
+    grep -Fxq 'CONFIG_SHIBA_PHOSH_SCSI_TEST=y' <<<"$config"
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_scsi(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_SCSI_TEST=' <<<"$config"; then
+    exit 1
+fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
     grep -Fxq "CONFIG_$setting=y" <<<"$config"
 done
@@ -30,6 +42,28 @@ user_cmd=(runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid")
 screensaver() {
     "${user_cmd[@]}" busctl --address="unix:path=/run/user/$uid/bus" call \
         org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver "$1"
+}
+scsi_inventory() {
+    local bus=/sys/bus/scsi class=/sys/class/scsi_disk lun dev disk
+    local disks=(sda sdb sdc sdd)
+    local devices=("$bus"/devices/*) entries=("$class"/*)
+    # One host, one target, four disks and three well-known LUNs.
+    [[ ${#devices[@]} == 9 && ${#entries[@]} == 4 ]]
+    [[ -d $bus/devices/host0 && -d $bus/devices/target0:0:0 ]]
+    for lun in 0 1 2 3 49456 49476 49488; do
+        dev=$bus/devices/0:0:0:$lun
+        [[ $(<"$dev/state") == running && $(<"$dev/power/runtime_status") == active ]]
+        case $lun in
+            49456|49476) [[ ! -e $dev/driver && ! -L $dev/driver ]] ;;
+            49488) [[ $dev/driver -ef $bus/drivers/ufs_device_wlun ]] ;;
+            *)
+                disk=$class/0:0:0:$lun
+                [[ $dev/driver -ef $bus/drivers/sd && $disk/device -ef $dev ]]
+                [[ /sys/class/block/${disks[lun]}/device -ef $dev ]]
+                [[ $(<"$disk/cache_type") == 'write through' && $(<"$disk/manage_system_start_stop") == 0 ]]
+                ;;
+        esac
+    done
 }
 guard() {
     [[ $(systemctl is-system-running) == running ]]
@@ -62,6 +96,9 @@ desktop() {
     done
 }
 guard
+if ((scsi)); then
+    scsi_inventory
+fi
 # The normal station service also binds the platform driver. With it
 # masked we need just the explicit channel 1 probe. Leave link untouched.
 [[ -d $driver && ! -e $port/driver && ! -L $port/driver ]]
@@ -115,6 +152,9 @@ printf '20000\n' >"$limit"
 [[ $(<"$limit") == 20000 ]]
 restore=0
 ((after > 30 && after < before))
+if ((scsi)); then
+    scsi_inventory
+fi
 [[ $(direct "$dir/before") == "$digest" ]]
 digest=$(write_probe "$dir/after")
 [[ $(direct "$dir/after") == "$digest" ]]

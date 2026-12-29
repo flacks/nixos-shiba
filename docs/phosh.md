@@ -469,6 +469,78 @@ After applying the temporary [host rule](handheld.md#host-addressing)
 on the Pixel's port, a second normal B boot brought SSH back unaided.
 The 1 MiB USB echo, Wi-Fi DNS and HTTPS, and all 36 ranges passed again.
 
+### SCSI bus rehearsal
+
+Use this follow-up on a separate USB boot. The first freezer test
+quiesces the data queues and invokes the powered UFS callbacks directly.
+This profile also dispatches the SCSI bus suspend and resume callbacks
+for every logical unit. It keeps system sleep and CPU hotplug disabled.
+
+| Logical units | Check |
+| --- | --- |
+| Four data disks | The `sd` driver must set and clear its suspended flag. The kernel requires write-through caching and no managed start/stop. |
+| Boot and RPMB | Require unbound queues with the early storage claim closed. No client is attached and no request is sent. |
+| UFS device | Run the retained device callbacks through the SCSI bus and nest the powered host callbacks inside them. |
+
+The kernel takes active runtime references and drains the queues with
+deadlines before entering the SCSI layer. The same task owns each
+quiesced queue. This keeps the SCSI layer from waiting on a request held
+by a frozen task. If any stage fails, resume the successful devices in
+reverse order and release the remaining queues. After resume, observe
+the open queues for six seconds with tasks still frozen. Require zero
+additional commands across the callbacks and that observation window.
+
+Use the same private inputs, serial recording, temporary boot and recovery
+procedure as above. Select the SCSI profile explicitly at each step. The
+old runner and replay mode reject a SCSI test image.
+
+```bash
+set -euo pipefail
+umask 077
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshScsiKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-scsi "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-scsi --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-scsi.img"
+```
+
+After verifying the identity of the temporary boot, run the test once.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --scsi' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --scsi "$capture"
+```
+
+A passing report requires the seven-device record, the powered host and
+device records, all four command counters at zero during the test and a
+continuous watchdog countdown. Check the direct readback and desktop
+results separately. Return to B and verify its normal boot checks.
+
+#### Two boots on December 29
+
+Two separate boots of the same USB image exercised the
+[SCSI callbacks](https://git.4ray.co/jean/linux-shiba/commit/7cb5d9b57402f6b3d866afde532370cb50484065)
+on the writable encrypted root. Wi-Fi stayed off. All seven logical
+units suspended and resumed on each boot. The controller counted
+zero additional commands on both runs.
+
+| Boot | Userspace freeze | Kernel thread freeze | Watchdog sample interval | Seconds left before / after / next reload |
+| --- | ---: | ---: | ---: | ---: |
+| First | 2 ms | 1 ms | 6,289 ms | 56 / 50 / 59 |
+| Repeat | 4 ms | 4 ms | 6,255 ms | 56 / 49 / 59 |
+
+Both runs preserved the locked Phosh shell and wvkbd processes.
+Direct reads verified the file written before the freeze and a fresh
+write after thaw. USB SSH echoed 1 MiB before and after each run.
+Both normal restarts unlocked B automatically and restored Phosh,
+wvkbd and Wi-Fi. DNS and HTTPS over Wi-Fi passed. All 36 boot ranges
+and both slot records matched the baseline. These trials kept UFS
+powered and did not enter system sleep or measure energy use.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where
