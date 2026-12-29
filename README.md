@@ -100,7 +100,8 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   and Power wakes. All three direct reads matched.
   The [display test](docs/ram-sleep.md#display-blanking-and-redraw)
   verified panel blanking, brightness restoration and a framebuffer
-  redraw across a timer wake with read-only storage.
+  redraw after both timer and Power wakes with read-only storage.
+  The screen went from blue to dark and showed green after Power woke it.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

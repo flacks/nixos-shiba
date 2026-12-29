@@ -336,6 +336,27 @@ the incomplete run. The Pixel restarted into confirmed B and passed
 automatic unlock, Phosh, USB echo, Wi-Fi DNS and HTTPS checks. Both
 slot records and all 36 boot ranges matched.
 
+The repeat with the identical image passed both wakes. The screen
+was blue after the timer control, went dark after Volume Up and
+showed green after Power. The Power key and PM core both reported
+IRQ 20. PID 1 received one press and one release. The 22-second
+fallback did not fire.
+
+| Wake source | First idle check to wake event | Entire freeze request | Panel brightness | Frame after wake |
+| --- | ---: | ---: | --- | --- |
+| Timer | 2007 ms | 2335 ms | 1432 → 0 → 1432 | Blue |
+| Power | 7212 ms | 7544 ms | 1432 → 0 → 1432 | Green |
+
+The Power interval includes the wait for the button press. Both
+cycles completed UFS device sleep and Hibern8 entry and exit. All
+three 4096-byte direct reads matched. All 13 pin controllers and
+56 banks passed the checks on both wakes.
+
+The Pixel returned to confirmed B with automatic disk unlock, Phosh
+and the on-screen keyboard running. The 1 MiB USB echo and Wi-Fi DNS
+and HTTPS checks passed. Both slot records and all 36 boot ranges
+matched again. The installed system still has suspend disabled.
+
 ## Read-only UFS setup
 
 The [fourth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/b6309b8e66a6b2d41c52a6bae335a520fa155972/drivers/ufs/core/ufshcd.c)
