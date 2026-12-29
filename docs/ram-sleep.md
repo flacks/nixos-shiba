@@ -71,6 +71,8 @@ with the handheld's USB network configuration and a fresh SSH connection
 at each checkpoint.
 The [USB-C alert test](#usb-c-alert-across-suspend) adds the installed
 handset's fixed-sink driver while the cable stays attached.
+The [replug test](#physical-usb-replug-after-resume) checks the first
+detach and reconnect after the final wake.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -88,13 +90,13 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 39 enable read-only block devices and exclude PCI.
-Only profiles 38 and 39 in this group enable networking.
+Profiles 21 through 40 enable read-only block devices and exclude PCI.
+Only profiles 38 through 40 in this group enable networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
 normal reboot on completion or a failed check. There is no interactive
-console. Profiles 38 and 39 accept SSH, limited to a fixed echo command.
+console. Profiles 38 through 40 accept SSH, limited to a fixed echo command.
 Each station profile also mounts
 procfs and runs the three station programs from RAM.
 
@@ -1393,6 +1395,48 @@ and USB controller. Each SSH echo carried 64 KiB each way.
 The test covers only the inherited connection. Suspend after a
 physical replug with TCPM managing the port remains untested.
 
+## Physical USB replug after resume
+
+Profile 40 adds a [cable check](../pkgs/kernel-ram-sleep/usb-replug.h)
+after profile 39's last transfer. Use the same dedicated USB port,
+[RNDIS preparation](#usb-networking-across-suspend) and fresh session.
+Start the monitor before booting the image.
+
+```sh
+python3 -IB tests/ram-usb-replug.py
+python3 -IB tests/ram-rndis-host.py
+python3 -IB tests/ram-usb-sleep.py
+bash tools/shiba-ram-sleep-build.sh --usb-replug "$session" "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tools/shiba-ram-rndis.py --replug "$session" "$capture" "$port" >"$work/transfers"
+```
+
+Wait for `shiba-ram-init: replug wait=180` on serial. Within three
+minutes, remove USB-Cereal from the **handset** for about eight
+seconds. Keep both host leads connected. Reinsert the adapter in
+the same orientation. Leave it attached for the automatic reboot.
+
+The workstation watches the selected port independently while the
+serial link is down. It requires at least one second of absence, a
+new USB device number and a new network interface index. The Pixel
+requires TCPM to take over on the original IRQ, carrier to drop for
+at least one second and return within 25 seconds, and the CC and
+power event counters to advance. It checks the device and sink
+roles before and after the eighth SSH echo. The monitor uses the
+original SSH host key for all eight connections.
+
+Verify the complete capture after the installed system returns.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --rndis "$work/transfers"
+```
+
+The Pixel woke on three timers after 2009, 2001 and 2013 ms. With
+USB-Cereal removed, the handset measured 10,712 ms of carrier loss.
+The original interrupt handled the transition to TCPM. The host saw
+the device disappear and a new interface appear on the same port.
+All eight transfers passed, totaling 512 KiB in each direction.
+This run ended before suspending the managed port.
+
 ## Wi-Fi PCIe host
 
 The [PCI profile](../pkgs/kernel-ram-sleep/wlan.config) adds the channel 1
@@ -1773,6 +1817,7 @@ Use the kernel revision and builder option for the desired test.
 | USB loopback, 7.3.11 | `a79023c218d157541048d03d96590224d1cf8b8b` | `--usb-loopback` |
 | USB RNDIS, 7.3.11 | `44cbed1fa4e70f4fce795cd1c29cd55b6a67dc33` | `--usb-rndis SESSION` |
 | USB-C alert, 7.3.11 | `1b305168b812ac82d0b2adb5aaeab9f13bc2461c` | `--usb-tcpm SESSION` |
+| USB replug, 7.3.11 | `1b305168b812ac82d0b2adb5aaeab9f13bc2461c` | `--usb-replug SESSION` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1982,7 +2027,7 @@ watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
 Clean rebuilds of profiles 19 through 37 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
-For each of profiles 38 and 39, two clean builds with the same disposable
+For each of profiles 38 through 40, two clean builds with the same disposable
 client key matched byte for byte. The firmware and RNDIS profiles omit digests
 because their inputs include private or session-specific files.
 

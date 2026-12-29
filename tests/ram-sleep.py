@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[123][0-9]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[123][0-9]|40) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -285,7 +285,7 @@ def tcpm_setup(window, start):
                           usb_hsi2c_pm_cycles=5)
 
 
-def consume_usb_udc(window, *, mode, tcpm=False):
+def consume_usb_udc(window, *, mode, tcpm=False, replug=False):
     """Check DWC3 callbacks independently of the UFS/CL0 probe order."""
     prefix = "shiba-ram-usb: " + (mode + " " if mode else "")
     topology = window.index("shiba-usb-handoff: topology installed; inherited rails/repeater/HSI0 clocks; "
@@ -310,6 +310,17 @@ def consume_usb_udc(window, *, mode, tcpm=False):
                 f"{controller}: Fixed dependency cycle(s) with {connector}",
                 "Unexpected USB connector dependency order")
         consumed.update((dependency, dependency + 1))
+    if replug:
+        # Removing USB-Cereal can interrupt the serial link. Only this
+        # registration message may disappear during the physical detach.
+        wait = window.index("shiba-ram-init: replug wait=180")
+        for i in range(wait + 1, len(window)):
+            if window[i].startswith("shiba-ram-init: replug detached "):
+                break
+            if re.fullmatch(r"shiba-tcpm 20-0025: fixed-sink TCPM registered after detach alert=0x[0-9a-f]{4}",
+                            window[i]):
+                consumed.add(i)
+                break
     if mode == "rndis":
         consumed.update(rndis_setup(window, start, inventory))
     elif mode == "loopback":
@@ -374,7 +385,7 @@ def consume_usb_udc(window, *, mode, tcpm=False):
     options = []
     for i, line in enumerate(window[:window.index("reboot: Restarting system")]):
         if i in consumed or line.startswith("shiba-ram-init: udc "):
-            continue  # check_devices pairs each inventory with its UFS read.
+            continue  # Check the inventory and echo together in the ordered event stream.
         if topology < i < ready and line in probe:
             probe.remove(line)
             continue
@@ -1017,6 +1028,27 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, 
     return result
 
 
+def check_replug(events, expect, reload, last_check_ns, usb):
+    """Check the wait after the final timed wake, then require the same port."""
+    previous = reload(True)
+    require(previous > last_check_ns, "Replug wait started before the last wake")
+    expect("shiba-ram-init: replug wait=180")
+    feeds = 1
+    line = next(events, "")
+    while line.startswith("SHIBA_WDT_PING_WRITE "):
+        current = reload(True, line)
+        require(feeds < 9 and abs(current - previous - 20_000_000_000) < 500_000_000,
+                "Unexpected replug wait reload")
+        previous = current
+        feeds += 1
+        line = next(events, "")
+    down = counters(line, "shiba-ram-init: replug detached", ("irq", "down_ms"))
+    require(down["irq"] == usb["usb_tcpm_irq"] and 1000 <= down["down_ms"] < 25000,
+            "Invalid USB detach evidence")
+    expect(f"shiba-ram-init: replug managed irq={usb['usb_tcpm_irq']} cc=0x{usb['usb_tcpm_cc']:02x}")
+    usb.update(usb_tcpm_checks=8, usb_replug_down_ms=down["down_ms"], usb_replug_reloads=feeds)
+
+
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
@@ -1042,10 +1074,11 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
                           touch_input_checks=3, touch_tap_reports=reports,
                           touch_tap_presses=1, touch_tap_releases=1, touch_unbinds=1)
         return result
-    usb_mode = {36: "", 37: "loopback", 38: "rndis", 39: "rndis"}.get(profile)
+    replug = profile == 40
+    usb_mode = {36: "", 37: "loopback", 38: "rndis", 39: "rndis", 40: "rndis"}.get(profile)
     if usb_mode is not None:
         check_ufs_luns(window)
-        window, usb_extra = consume_usb_udc(window, mode=usb_mode, tcpm=profile == 39)
+        window, usb_extra = consume_usb_udc(window, mode=usb_mode, tcpm=profile >= 39, replug=replug)
         profile = 6  # Same six UFS device-sleep stages, without any WLAN driver.
     spare = profile == 15
     compare = profile in (14, 15)
@@ -1121,8 +1154,8 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             require(PING.fullmatch(records.pop(0))[4] == "0", "Watchdog already owned")
     events = iter(records)
 
-    def reload(active):
-        ping = PING.fullmatch(next(events, ""))
+    def reload(active, line=None):
+        ping = PING.fullmatch(next(events, "") if line is None else line)
         require(ping and ping[3] == "1" and int(ping[4]) == active, "Missing PID 1 reload")
         return int(ping[1])
 
@@ -1191,15 +1224,18 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             expect(host + f"radio cycle={n} irq=1 drained=1 restored=1")
         expect(f"shiba-ram-init: wlan cycle={n} chip=60034398 idle=1")
 
+    def check_usb(step):
+        expect(f"shiba-ram-init: udc step={step} devices=1 bound={int(bool(usb_mode))} active=1")
+        if usb_mode == "rndis":
+            expect(f"shiba-ram-ssh: echo step={step} bytes=65536")
+
     def check_devices(step, h8):
         if pins:
             expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
         if ufs:
             check_ufs_read(expect, step, h8, hibern8=hibern8, device_sleep=device_sleep)
         if usb_mode is not None:
-            expect(f"shiba-ram-init: udc step={step} devices=1 bound={int(bool(usb_mode))} active=1")
-            if usb_mode == "rndis":
-                expect(f"shiba-ram-ssh: echo step={step} bytes=65536")
+            check_usb(step)
 
     def restart_cycle(cycle):
         if repeat:
@@ -1286,6 +1322,9 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         # Interleaved profiles require a complete radio restart between timer wakes.
         if interleave and step in (4, 5):
             restart_cycle(step - 2)
+    if replug:
+        check_replug(events, expect, reload, last_check_ns, usb_extra)
+        check_usb(7)
     for cycle in range(4 if interleave else 2, cycles + 1):
         restart_cycle(cycle)
     if compare:
@@ -1310,10 +1349,11 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     if device_sleep:
         watchdog.update(device_sleep_cycles=pm_cycles, active_mode_reads=reads)
     if usb_mode is not None:
-        watchdog.update(usb_udc_checks=reads, usb_pm_cycles=pm_cycles, usb_gadget_bound=int(bool(usb_mode)))
+        transfers = reads + int(replug)
+        watchdog.update(usb_udc_checks=transfers, usb_pm_cycles=pm_cycles, usb_gadget_bound=int(bool(usb_mode)))
         watchdog.update(usb_extra)
         if usb_mode == "rndis":
-            watchdog.update(usb_ssh_host_keys=1, usb_ssh_echoes=reads)
+            watchdog.update(usb_ssh_host_keys=1, usb_ssh_echoes=transfers)
     if wlan:
         watchdog.update(wlan_host_cycles=cycles, wlan_pm_checks=pm_cycles)
     if attach or radio:
@@ -1397,7 +1437,7 @@ if __name__ == "__main__":
     parser.add_argument("--ap-log", type=Path, help="Check eight joins and departures before AP shutdown")
     usb = parser.add_mutually_exclusive_group()
     usb.add_argument("--loopback", type=Path, help="Required host loopback record for profile 37 only")
-    usb.add_argument("--rndis", type=Path, help="Required host SSH echo record for profiles 38 and 39")
+    usb.add_argument("--rndis", type=Path, help="Required host SSH echo record for profiles 38–40")
     args = parser.parse_args()
     if args.ap_log and not args.peer:
         parser.error("--ap-log requires --peer")
@@ -1408,11 +1448,14 @@ if __name__ == "__main__":
         if not host:
             parser.error(f"this USB profile requires --{mode}")
         expected = b"".join(f"step={step} bytes=65536\n".encode() for step in range(7))
+        if "usb_replug_down_ms" in result:
+            expected += b"detached=1\nstep=7 bytes=65536\n"
         if host.read_bytes() != expected:
-            parser.error(f"expected seven complete, ordered USB {mode} transfers")
-        result.update({f"usb_{mode}_transfers": 7, f"usb_{mode}_bytes": 7 * 65536})
+            parser.error(f"missing or out-of-order USB {mode} host evidence")
+        transfers = result["usb_udc_checks"]
+        result.update({f"usb_{mode}_transfers": transfers, f"usb_{mode}_bytes": transfers * 65536})
     elif args.loopback or args.rndis:
-        parser.error("host USB records require profile 37, 38 or 39")
+        parser.error("host USB records require profiles 37–40")
     if args.peer:
         check_peer(result, args.peer.read_text())
     if args.ap_log:

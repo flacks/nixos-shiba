@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Inherit the bootloader's live RNDIS attachment. A physical disconnect
- * would start TCPM management and invalidate this suspend control.
- */
+/* Keep the inherited attachment through all six suspend stages. */
 #if !defined(SHIBA_RAM_USB_UDC) || !defined(SHIBA_RAM_USB_RNDIS)
 #error "TCPM handoff requires the RNDIS test"
 #endif
@@ -28,7 +26,7 @@ static bool tcpm_line(const char *path, char *buf, size_t size)
 	return true;
 }
 
-static bool tcpm_sample(bool armed, unsigned int *irq, unsigned int *cc)
+static bool tcpm_irq_owner(unsigned int irq)
 {
 	static const struct {
 		const char *name, *value;
@@ -37,6 +35,18 @@ static bool tcpm_sample(bool armed, unsigned int *irq, unsigned int *cc)
 		{ "chip_name", "gpa8\n" },
 		{ "actions", "shiba-max77759-alert\n" },
 	};
+	char path[128];
+
+	for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+		snprintf(path, sizeof(path), "/sys/kernel/irq/%u/%s", irq, attrs[i].name);
+		if (!read_attr(path, attrs[i].value))
+			return false;
+	}
+	return true;
+}
+
+static bool tcpm_sample(bool armed, unsigned int *irq, unsigned int *cc)
+{
 	char link[128], status[64], expected[128];
 
 	if (!read_attr(TCPM "/name", "shiba-tcpm\n") ||
@@ -61,17 +71,13 @@ static bool tcpm_sample(bool armed, unsigned int *irq, unsigned int *cc)
 	if (strcmp(link, expected) || strcmp(status, *cc == 0x13 ? TCPM_CC1 : TCPM_CC2) ||
 	    !read_attr(TCPM "/data_path", "switch=0x09 role=0x0a bc_ctrl=0x81 bc_status=0x01\n"))
 		return false;
-	for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
-		snprintf(expected, sizeof(expected), "/sys/kernel/irq/%u/%s", *irq, attrs[i].name);
-		if (!read_attr(expected, attrs[i].value))
-			return false;
-	}
-	return true;
+	return tcpm_irq_owner(*irq);
 }
+
+static unsigned int tcpm_irq, tcpm_cc;
 
 static bool check_tcpm(unsigned int step)
 {
-	static unsigned int irq, cc;
 	struct stat st;
 
 	if (!read_attr("/sys/class/net/usb0/carrier", "1\n") ||
@@ -79,12 +85,13 @@ static bool check_tcpm(unsigned int step)
 	    !read_attr(UDC "/current_speed", "high-speed\n") ||
 	    !read_attr(TCPM_BUS "/name", "zuma-hsi2c-adapter-only\n"))
 		return false;
-	if (!step && (irq || !lstat(TCPM, &st) || errno != ENOENT ||
+	if (!step && (tcpm_irq || !lstat(TCPM, &st) || errno != ENOENT ||
 		      !write_attr(TCPM_BUS "/new_device", "shiba-tcpm 0x25\n") ||
-		      !tcpm_sample(false, &irq, &cc) || !write_attr(TCPM "/arm", "arm\n")))
+		      !tcpm_sample(false, &tcpm_irq, &tcpm_cc) || !write_attr(TCPM "/arm", "arm\n")))
 		return false;
-	if (!irq || !tcpm_sample(true, &irq, &cc))
+	if (!tcpm_irq || !tcpm_sample(true, &tcpm_irq, &tcpm_cc))
 		return false;
-	dprintf(logfd, "<5>shiba-ram-init: tcpm step=%u armed=1 irq=%u cc=0x%02x\n", step, irq, cc);
+	dprintf(logfd, "<5>shiba-ram-init: tcpm step=%u armed=1 irq=%u cc=0x%02x\n",
+		step, tcpm_irq, tcpm_cc);
 	return true;
 }

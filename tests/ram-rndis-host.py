@@ -26,6 +26,7 @@ sequence = [(42, 79), (42, 79), (43, 80), (44, 81), (45, 82), (46, 83), (47, 84)
 
 class Clock:
     now = 0
+    limit = 241
 
     def monotonic(self):
         return self.now
@@ -33,7 +34,7 @@ class Clock:
     def sleep(self, seconds):
         assert seconds in (0.01, 0.05)
         self.now += seconds
-        assert self.now < 241
+        assert self.now < self.limit
 
 
 def expect(error, callback, *args):
@@ -45,14 +46,24 @@ def expect(error, callback, *args):
         assert error is None, error
 
 
-def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=False):
+def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=False,
+           replug=False, absent=(0.25, 1.75), detached=False):
     records = iter(lines)
     output = StringIO()
     lookups = echoes = 0
+    clock = Clock()
+    if replug:
+        clock.limit = 456
+
+    def present(actual_port):
+        assert replug and actual_port == port and echoes == 7
+        return not (absent[0] <= clock.now < absent[1])
 
     def lookup(actual_port):
         nonlocal lookups
         assert actual_port == port and pin.read_bytes() == pin_line
+        if lookups == 7:
+            assert present(actual_port)
         link = links[lookups]
         lookups += 1
         return link
@@ -63,19 +74,22 @@ def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=Fa
         echoes += 1
         assert echoes == lookups
 
-    fake = dict(time=Clock(), endpoint=lookup, echo=exchange, subprocess=None)
+    fake = dict(time=clock, present=present, endpoint=lookup, echo=exchange, subprocess=None)
     with tempfile.TemporaryDirectory() as folder:
         session = Path(folder)
         pin = session / "pin"
         stream = SimpleNamespace(readline=lambda: next(records, b""))
         with patch.dict(follow.__globals__, fake), redirect_stdout(output):
-            expect(error, lambda: follow(stream, port, session, pin, tcpm=tcpm))
+            expect(error, lambda: follow(stream, port, session, pin, tcpm=tcpm, replug=replug))
         assert pin.exists() == pinned
         if pinned:
             assert pin.read_bytes() == pin_line
     assert echoes == passed
     assert lookups == passed + (error == "Unexpected RNDIS enumeration sequence")
-    assert output.getvalue() == "".join(f"step={i} bytes=65536\n" for i in range(passed))
+    expected = [f"step={i} bytes=65536\n" for i in range(passed)]
+    if detached:
+        expected.insert(7, "detached=1\n")
+    assert output.getvalue() == "".join(expected)
 
 
 # Live capture can split any record, even between CR and LF, across empty reads.
@@ -118,6 +132,53 @@ for step in range(1, 7):
 for stale in (sequence[0], (42, 81), (44, 79)):
     replay([boot, key, *checkpoints], "Unexpected RNDIS enumeration sequence",
            passed=3, pinned=True, links=[*sequence[:3], stale])
+
+
+# Advance the simulated clock via empty serial reads, as when the adapter
+# stays on the workstation and loses contact with the handset's UART.
+replug_boot = boot.replace(b"38 ", b"40 ")
+wait = b"shiba-ram-init: replug wait=180\r\n"
+down = b"shiba-ram-init: replug detached irq=18 down_ms=1500\r\n"
+managed = b"shiba-ram-init: replug managed irq=18 cc=0x13\r\n"
+final = checkpoints[-1].replace(b"step=6", b"step=7")
+before = [replug_boot, key, *checkpoints]
+replugged = [*before, wait, *([b""] * 200)]
+returned = [*replugged, down]
+links = [*sequence, (48, 85)]
+seven = dict(passed=7, pinned=True, replug=True)
+replay([*returned, managed, final], passed=8, pinned=True, replug=True, detached=True, links=links)
+for duration in (b"1000", b"24999"):
+    replay([*replugged, down.replace(b"1500", duration), managed, final],
+           passed=8, pinned=True, replug=True, detached=True, links=links)
+replay([*([b""] * 10000), *before, wait, *([b""] * 20400), down.replace(b"1500", b"24000"),
+        managed.replace(b"13", b"1c"), final],
+       passed=8, pinned=True, replug=True, detached=True, absent=(279, 303), links=links)
+replay([], "Conflicting RNDIS profiles", tcpm=True, replug=True)
+replay([tcpm_boot], "Unexpected boot during USB test", replug=True)
+replay([replug_boot], "Unexpected boot during USB test", tcpm=True)
+replay([replug_boot, key, wait], "Unexpected replug checkpoint", pinned=True, replug=True)
+replay([*before, final], "Unexpected RNDIS checkpoint", **seven)
+replay([*before, wait], "Missing attached USB device or replug cue", **seven, absent=(0, 2))
+for wrong in (managed, wait.replace(b"180", b"181"), wait.rstrip() + b" extra\n"):
+    replay([*before, wrong], "Missing attached USB device or replug cue", **seven)
+replay([*before, wait], "Missing RNDIS checkpoint", **seven, absent=(181, 185))
+replay([*before, wait], "Missing RNDIS checkpoint", **seven, absent=(1, 37), detached=True)
+replay([*returned, managed], "USB removal lasted less than one second", **seven, absent=(0.2, 1))
+replay([*returned, managed], "Unexpected detach report", **seven, absent=(3, 5))
+for wrong in (wait, managed, down.replace(b"18", b"0"), down.replace(b"18", b"2147483648"),
+              down.replace(b"18", b"018"), down.replace(b"1500", b"999"), down.replace(b"1500", b"25000"),
+              down.replace(b"1500", b"01500"), down.rstrip() + b" extra\n"):
+    replay([*replugged, wrong], "Unexpected detach report", **seven, detached=True)
+replay([*returned, final], "Unexpected RNDIS checkpoint", **seven, detached=True)
+replay([*returned, replug_boot], "Unexpected boot during USB test", **seven, detached=True)
+replay([*returned, key], "Unexpected serial host key", **seven, detached=True)
+replay([*returned, managed, managed], "Unexpected replug checkpoint", **seven, detached=True)
+for wrong in (wait, down, managed.replace(b"13", b"00"), managed.replace(b"18", b"19"),
+              managed.replace(b"18", b"2147483648"), managed.replace(b"18", b"018")):
+    replay([*returned, wrong], "Unexpected managed connection", **seven, detached=True)
+for stale in (sequence[-1], (47, 85), (48, 84), sequence[0]):
+    replay([*returned, managed, final], "Unexpected RNDIS enumeration sequence", **seven,
+           detached=True, links=[*sequence, stale])
 
 
 def exchange(reply, status=0, error=None):
@@ -193,6 +254,7 @@ def network(root, fault="", error=None):
 
     fake = dict(time=clock, Path=sysfs, subprocess=SimpleNamespace(check_output=ip))
     with patch.dict(endpoint.__globals__, fake):
+        assert host["present"](port) and not host["present"](port + ".1")
         if error:
             expect(error, endpoint, port)
         else:
@@ -208,4 +270,4 @@ with tempfile.TemporaryDirectory() as folder:
         network(root / fault, fault, "Timed out waiting for RNDIS, carrier or workstation address")
     for fault in ("route", "gateway"):
         network(root / fault, fault, "Unexpected USB network route")
-print("Passed simulated UART key pinning, RNDIS enumeration, host route and 64 KiB SSH echo checks.")
+print("Passed simulated UART key pinning, RNDIS enumeration, replug, host route and 64 KiB SSH echo checks.")

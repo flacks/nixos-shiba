@@ -20,10 +20,20 @@ PHONE = "172.16.88.2"
 ALIAS = "shiba-ram-rndis"
 CHECKPOINT = b"shiba-ram-init: udc "
 KEY = b"shiba-ram-ssh: host "
+REPLUG = b"shiba-ram-init: replug "
 
 
 def field(directory, name):
     return (directory / name).read_text().strip()
+
+
+def present(port):
+    """Check the USB device itself, independent of its interface and carrier."""
+    try:
+        (Path("/sys/bus/usb/devices") / port).lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def endpoint(port):
@@ -84,15 +94,33 @@ def echo(session, pin):
         raise SystemExit("USB SSH echo mismatch")
 
 
-def follow(stream, port, session, pin, *, tcpm=False):
-    profile = 39 if tcpm else 38
+def follow(stream, port, session, pin, *, tcpm=False, replug=False):
+    if tcpm and replug:
+        raise SystemExit("Conflicting RNDIS profiles")
+    profile = 40 if replug else 39 if tcpm else 38
     release = f"Linux version 7.3.11-shiba-ram-sleep{profile} ".encode()
     deadline = time.monotonic() + 240
     step = 0
     started = pinned = False
+    waiting = detached = managed = False
+    absent_since = None
+    detached_irq = None
     seen = []
     partial = b""
     while time.monotonic() < deadline:
+        # The adapter stops relaying UART while it is out of the handset.
+        # Observe removal on the paired USB port before trusting a new link.
+        if waiting and not detached:
+            now = time.monotonic()
+            if present(port):
+                if absent_since is not None:
+                    raise SystemExit("USB removal lasted less than one second")
+            elif absent_since is None:
+                absent_since = now
+                deadline = now + 35
+            elif now - absent_since >= 1:
+                detached = True
+                print("detached=1", flush=True)
         line = stream.readline()
         if not line:
             time.sleep(0.01)
@@ -114,9 +142,28 @@ def follow(stream, port, session, pin, *, tcpm=False):
             pinned = True
         if line.startswith(b"shiba-ram-init: result="):
             break
+        if line.startswith(REPLUG):
+            if not replug or step != 7 or managed:
+                raise SystemExit("Unexpected replug checkpoint")
+            if not waiting:
+                if line != REPLUG + b"wait=180" or not present(port):
+                    raise SystemExit("Missing attached USB device or replug cue")
+                waiting = True
+                deadline = time.monotonic() + 180
+            elif detached_irq is None:
+                match = re.fullmatch(REPLUG + rb"detached irq=([1-9][0-9]{0,9}) down_ms=([1-9][0-9]{3,4})", line)
+                if not detached or not match or int(match[1]) > 2147483647 or int(match[2]) >= 25000:
+                    raise SystemExit("Unexpected detach report")
+                detached_irq = match[1]
+            else:
+                if not re.fullmatch(REPLUG + b"managed irq=" + detached_irq + rb" cc=0x(?:13|1c)", line):
+                    raise SystemExit("Unexpected managed connection")
+                managed = True
+            continue
         if not line.startswith(CHECKPOINT):
             continue
-        if not pinned or line != CHECKPOINT + f"step={step} devices=1 bound=1 active=1".encode():
+        if (not pinned or (step == 7 and not managed) or
+                line != CHECKPOINT + f"step={step} devices=1 bound=1 active=1".encode()):
             raise SystemExit("Unexpected RNDIS checkpoint")
         current = endpoint(port)
         if any((a == b) != (step == 1) for prior in seen for a, b in zip(prior, current)):
@@ -125,14 +172,16 @@ def follow(stream, port, session, pin, *, tcpm=False):
         seen.append(current)
         print(f"step={step} bytes=65536", flush=True)
         step += 1
-        if step == 7:
+        if step == (8 if replug else 7):
             return
     raise SystemExit("Missing RNDIS checkpoint")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tcpm", action="store_true", help="Require the TCPM handoff profile (39)")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--tcpm", action="store_true", help="Require the TCPM handoff profile (39)")
+    profile.add_argument("--replug", action="store_true", help="Require a physical USB replug after resume (40)")
     parser.add_argument("session", type=Path)
     parser.add_argument("capture", type=Path)
     parser.add_argument("port")
@@ -142,4 +191,4 @@ if __name__ == "__main__":
     archive.entries(args.session)
     with tempfile.TemporaryDirectory(dir=args.session) as tmp, args.capture.open("rb") as log:
         log.seek(0, 2)
-        follow(log, args.port, args.session, Path(tmp) / "pin", tcpm=args.tcpm)
+        follow(log, args.port, args.session, Path(tmp) / "pin", tcpm=args.tcpm, replug=args.replug)

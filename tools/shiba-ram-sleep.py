@@ -87,7 +87,7 @@ def check_usb_udc(enabled, usb_loopback=False, usb_rndis=False, usb_tcpm=False):
         raise ValueError("Unexpected USB controller or gadget profile")
 
 
-def check_usb_init(data, usb_udc, usb_loopback=False, usb_rndis=False, usb_tcpm=False):
+def check_usb_init(data, usb_udc, usb_loopback=False, usb_rndis=False, usb_tcpm=False, usb_replug=False):
     bound = usb_loopback or usb_rndis
     marker = b"shiba-ram-init: udc "
     udc = b"/sys/class/udc"
@@ -105,6 +105,13 @@ def check_usb_init(data, usb_udc, usb_loopback=False, usb_rndis=False, usb_tcpm=
                  b"shiba-max77759-alert\n", b"zuma-hsi2c-adapter-only\n"):
         if (item + b"\0" in data) != usb_tcpm:
             raise ValueError("Init does not match the TCPM profile")
+    if usb_replug and not usb_tcpm:
+        raise ValueError("USB replug requires TCPM")
+    for item in (b"shiba-ram-init: replug wait=180\n", b"shiba-ram-init: replug detached irq=%u down_ms=%ld\n",
+                 b"shiba-ram-init: replug managed irq=%u cc=0x%02x\n", b"/sys/class/typec/port0/data_role",
+                 b"/sys/class/typec/port0/power_role", b"/sys/class/typec/port0-partner"):
+        if data.count(item + b"\0") != int(usb_replug):
+            raise ValueError("Init does not match the USB replug profile")
     if not usb_udc:
         return
     power = b"/sys/devices/platform/shiba-usb-handoff/11210000.usb/power/"
@@ -269,7 +276,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     touch_rails=False, touch_provider=False, touch_consumer=False,
                     touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
                     touch_irq=False, touch_input=False, touch_power_wake=False,
-                    usb_udc=False, usb_loopback=False, usb_rndis=False, usb_tcpm=False):
+                    usb_udc=False, usb_loopback=False, usb_rndis=False, usb_tcpm=False, usb_replug=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
@@ -301,6 +308,8 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
         raise ValueError("SPI host requires the display profile")
     if display and not (power_wake and device_sleep):
         raise ValueError("Display requires Power wake and UFS device sleep")
+    if usb_replug and not usb_tcpm:
+        raise ValueError("USB replug requires TCPM")
     if usb_tcpm and not usb_rndis:
         raise ValueError("TCPM requires RNDIS")
     if (usb_loopback or usb_rndis) and (not usb_udc or (usb_loopback and usb_rndis)):
@@ -308,6 +317,8 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
     if usb_udc:
         if not all(stages[:6]) or any(stages[6:]) or side_keys or power_wake:
             raise ValueError("USB requires isolated UFS device sleep")
+        if usb_replug:
+            return 40
         if usb_rndis:
             return 39 if usb_tcpm else 38
         return 37 if usb_loopback else 36
@@ -326,7 +337,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if 15 <= version <= 39:
+    if 15 <= version <= 40:
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -341,12 +352,12 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
            touch_rails=False, touch_provider=False, touch_consumer=False,
            touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
            touch_irq=False, touch_input=False, touch_power_wake=False,
-           usb_udc=False, usb_loopback=False, usb_rndis=None, usb_tcpm=False):
+           usb_udc=False, usb_loopback=False, usb_rndis=None, usb_tcpm=False, usb_replug=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
     rndis = usb_rndis is not None
     if ((b"CONFIG_SHIBA_RAM_USB_TCPM=y" in config.splitlines()) != usb_tcpm
-            or (usb_tcpm and not rndis)):
+            or (usb_tcpm and not rndis) or (usb_replug and not usb_tcpm)):
         raise ValueError("Unexpected RAM USB TCPM configuration")
     if ((b"CONFIG_SHIBA_RAM_USB_RNDIS=y" in config.splitlines()) != rndis
             or (rndis and (not usb_udc or usb_loopback))):
@@ -794,7 +805,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                               display, spi_host, acpm_read, acpm_mfd,
                               touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
                               touch_release, touch_identity, touch_irq, touch_input, touch_power_wake,
-                              usb_udc, usb_loopback, rndis, usb_tcpm)
+                              usb_udc, usb_loopback, rndis, usb_tcpm, usb_replug)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -835,7 +846,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if files["init"].mode != (stat.S_IFREG | 0o755) or data != init.read_bytes():
         raise ValueError("Embedded init mismatch")
     verify_init(data)
-    check_usb_init(data, usb_udc, usb_loopback, rndis, usb_tcpm)
+    check_usb_init(data, usb_udc, usb_loopback, rndis, usb_tcpm, usb_replug)
     if (b"shiba-ram-init: display step=" in data) != display:
         raise ValueError("Init does not match the display profile")
     if display:
@@ -952,7 +963,7 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          touch_rails=False, touch_provider=False, touch_consumer=False,
          touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
          touch_irq=False, touch_input=False, touch_power_wake=False,
-         usb_udc=False, usb_loopback=False, usb_rndis=None, usb_tcpm=None):
+         usb_udc=False, usb_loopback=False, usb_rndis=None, usb_tcpm=None, usb_replug=None):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
@@ -962,6 +973,11 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
                        touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
                        touch_release, touch_identity, touch_irq, touch_input, touch_power_wake)
     display = any(display_choices)
+    replug = usb_replug is not None
+    if replug:
+        if usb_tcpm is not None:
+            raise ValueError("Select a single USB profile")
+        usb_tcpm = usb_replug
     tcpm = usb_tcpm is not None
     if tcpm:
         if usb_rndis is not None:
@@ -1027,14 +1043,14 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
                  display, spi_host, acpm_read, acpm_mfd,
                  touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
                  touch_release, touch_identity, touch_irq, touch_input, touch_power_wake,
-                 usb_udc, usb_loopback, usb_rndis, tcpm)
+                 usb_udc, usb_loopback, usb_rndis, tcpm, replug)
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                               display, spi_host, acpm_read, acpm_mfd,
                               touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
                               touch_release, touch_identity, touch_irq, touch_input, touch_power_wake,
-                              usb_udc, usb_loopback, rndis, tcpm)
+                              usb_udc, usb_loopback, rndis, tcpm, replug)
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": ram_cmdline(version)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -1078,6 +1094,7 @@ if __name__ == "__main__":
     profile.add_argument("--usb-loopback", action="store_true")
     profile.add_argument("--usb-rndis", type=Path, metavar="SESSION")
     profile.add_argument("--usb-tcpm", type=Path, metavar="SESSION")
+    profile.add_argument("--usb-replug", type=Path, metavar="SESSION")
     profile.add_argument("--wlan-stop", action="store_true")
     profile.add_argument("--wlan-restart", action="store_true")
     profile.add_argument("--wlan-resources", action="store_true")

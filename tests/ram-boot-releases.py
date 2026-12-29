@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 40):
+        for profile in range(1, 41):
             cmdline = packer["ram_cmdline"](profile).split()
             self.assertIn(f"shiba_trial=ram-sleep-{profile}", cmdline)
             self.assertEqual(cmdline.count("pcie_aspm=off"), int(7 <= profile <= 18))
@@ -655,6 +655,11 @@ class BootReleases(unittest.TestCase):
         self.assertEqual(version(**base, usb_udc=True, usb_loopback=True), 37)
         self.assertEqual(version(**base, usb_udc=True, usb_rndis=True), 38)
         self.assertEqual(version(**base, usb_udc=True, usb_rndis=True, usb_tcpm=True), 39)
+        replug = dict(usb_udc=True, usb_rndis=True, usb_tcpm=True, usb_replug=True)
+        self.assertEqual(version(**base, **replug), 40)
+        for required in ("usb_udc", "usb_rndis", "usb_tcpm"):
+            with self.subTest(missing=required), self.assertRaises(ValueError):
+                version(**base, **(replug | {required: False}))
         with self.assertRaises(ValueError):
             version(**base, usb_tcpm=True)
         with self.assertRaises(ValueError):
@@ -678,6 +683,8 @@ class BootReleases(unittest.TestCase):
                 version(**(base | flags), usb_udc=True, usb_rndis=True)
             with self.subTest(flags=flags, tcpm=True), self.assertRaises(ValueError):
                 version(**(base | flags), usb_udc=True, usb_rndis=True, usb_tcpm=True)
+            with self.subTest(flags=flags, replug=True), self.assertRaises(ValueError):
+                version(**(base | flags), **replug)
 
     def test_usb_udc_config(self):
         fragment = ROOT / "pkgs/kernel-ram-sleep/usb-udc.config"
@@ -803,6 +810,9 @@ class BootReleases(unittest.TestCase):
                 with self.subTest(present=present, requested=requested, rndis=rndis), self.assertRaisesRegex(
                         ValueError, "RAM USB TCPM configuration"):
                     packer["verify"](build, build / "init", usb_udc=True, usb_rndis=rndis, usb_tcpm=requested)
+            (build / ".config").write_text("")
+            with self.assertRaisesRegex(ValueError, "RAM USB TCPM configuration"):
+                packer["verify"](build, build / "init", usb_udc=True, usb_rndis=build, usb_replug=True)
 
     def test_usb_kernel(self):
         check = packer["check_usb_kernel"]
@@ -923,15 +933,36 @@ class BootReleases(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(wrong, True, usb_rndis=True, usb_tcpm=True)
 
+        replug_markers = (b"shiba-ram-init: replug wait=180\n",
+                          b"shiba-ram-init: replug detached irq=%u down_ms=%ld\n",
+                          b"shiba-ram-init: replug managed irq=%u cc=0x%02x\n",
+                          b"/sys/class/typec/port0/data_role", b"/sys/class/typec/port0/power_role",
+                          b"/sys/class/typec/port0-partner")
+        replug = tcpm + b"\0".join(replug_markers) + b"\0"
+        flags = dict(usb_udc=True, usb_rndis=True, usb_tcpm=True, usb_replug=True)
+        check(replug, **flags)
+        for marker in replug_markers:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                check(replug.replace(marker + b"\0", b""), **flags)
+            with self.subTest(duplicate=marker), self.assertRaises(ValueError):
+                check(replug + marker + b"\0", **flags)
+            with self.subTest(unexpected=marker), self.assertRaises(ValueError):
+                check(tcpm + marker + b"\0", True, usb_rndis=True, usb_tcpm=True)
+        with self.assertRaises(ValueError):
+            check(rndis + b"\0".join(replug_markers) + b"\0", True, usb_rndis=True, usb_replug=True)
+        for wrong in (tcpm, replug.replace(b"wait=180", b"wait=181"), replug.replace(b"armed=1", b"armed=0")):
+            with self.assertRaises(ValueError):
+                check(wrong, **flags)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](40)
+            packer["ram_releases"](41)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep40"), last],
+                      [first.replace("sleep13", "sleep41"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

@@ -181,6 +181,9 @@ static bool guarded_wlan(int watchdog, unsigned int cycle)
 #ifdef SHIBA_RAM_USB_TCPM
 #include "usb-tcpm.h"
 #endif
+#ifdef SHIBA_RAM_USB_REPLUG
+#include "usb-replug.h"
+#endif
 
 static bool run(void)
 {
@@ -331,6 +334,10 @@ static bool run(void)
 			return false;
 #endif
 	}
+#endif
+#ifdef SHIBA_RAM_USB_REPLUG
+	if (!check_replug(watchdog, tcpm_irq, tcpm_cc))
+		return false;
 #endif
 #ifdef SHIBA_WLAN_REPEAT
 #ifndef SHIBA_WLAN_COMPARE
