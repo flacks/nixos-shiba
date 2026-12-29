@@ -11,6 +11,13 @@
 #define SPI_PARENT "/sys/bus/platform/drivers/exynos-usi/111d00c0.usi/111d0000.spi"
 #define SPI_BOUND "/sys/bus/platform/drivers/s3c64xx-spi/111d0000.spi"
 
+#ifdef SHIBA_RAM_ACPM_MFD
+#define ACPM_DRIVER "s2mpg14-regulator/s2mpg14-regulator"
+#else
+#define ACPM_DRIVER "shiba-ram-acpm/acpm_mfd_bus@15500000"
+#endif
+#define ACPM_ID "/sys/bus/platform/drivers/" ACPM_DRIVER "/shiba_ram_acpm_id"
+
 /* A NULL host requires an empty directory, even for dangling symlinks. */
 static bool spi_inventory(const char *path, const struct stat *host)
 {
@@ -59,8 +66,13 @@ static bool check_spi_host(unsigned int step)
 	}
 	dprintf(logfd, "<5>shiba-ram-init: spi step=%u hosts=1 devices=0\n", step);
 #ifdef SHIBA_RAM_ACPM_READ
-	if (!read_attr("/sys/bus/platform/drivers/shiba-ram-acpm/"
-		       "acpm_mfd_bus@15500000/shiba_ram_acpm_id", "match\n"))
+#ifdef SHIBA_RAM_ACPM_MFD
+	/* Wait for the asynchronous parent probe without consuming a read. */
+	if (!step)
+		for (int i = 0; i < 100 && access(ACPM_ID, F_OK); ++i)
+			usleep(10000);
+#endif
+	if (!read_attr(ACPM_ID, "match\n"))
 		return false;
 	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match\n", step);
 #endif

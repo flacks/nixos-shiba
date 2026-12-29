@@ -51,24 +51,38 @@ def check_spi_host(enabled):
         raise ValueError("Expected the SPI host alone without a touch or userspace driver")
 
 
-def check_acpm_read(enabled):
+def check_acpm_read(enabled, acpm_mfd=False):
     # Zuma rings the doorbell directly. Keep even other mailbox drivers out.
-    drivers = {name for name in enabled if name.startswith(("MFD_", "REGULATOR_"))
+    drivers = {name for name in enabled if name.startswith(("MFD_", "REGULATOR_")) or name == "REGMAP_IRQ"
                or any(token in name for token in ("ACPM", "MBOX", "MAILBOX"))}
-    if drivers != {"SHIBA_RAM_ACPM_READ", "MAILBOX", "EXYNOS_ACPM_PROTOCOL",
-                   "MFD_CORE", "MFD_SYSCON", "REGULATOR_FIXED_VOLTAGE"}:
+    expected = {"MAILBOX", "EXYNOS_ACPM_PROTOCOL", "MFD_CORE", "MFD_SYSCON", "REGULATOR_FIXED_VOLTAGE"}
+    if acpm_mfd:
+        expected.update({"SHIBA_RAM_ACPM_MFD", "I2C_SHIBA_ACPM", "MFD_SEC_ACPM", "MFD_SEC_CORE", "REGMAP_IRQ"})
+    else:
+        expected.add("SHIBA_RAM_ACPM_READ")
+    if drivers != expected:
         raise ValueError("Expected only the ACPM reader and inherited RAM drivers")
+
+
+def check_acpm_init(data, acpm_read, acpm_mfd):
+    direct = b"/sys/bus/platform/drivers/shiba-ram-acpm/acpm_mfd_bus@15500000/shiba_ram_acpm_id\0"
+    child = b"/sys/bus/platform/drivers/s2mpg14-regulator/s2mpg14-regulator/shiba_ram_acpm_id\0"
+    if ((b"shiba-ram-init: acpm step=" in data) != (acpm_read or acpm_mfd)
+            or (direct in data) != acpm_read or (child in data) != acpm_mfd):
+        raise ValueError("Init does not match the ACPM reader profile")
 
 
 def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False,
                     radio=False, station=False, repeat=False, compare=False, spare=False,
                     interleave=False, depart=False, joined=False, side_keys=False, power_wake=False,
-                    display=False, spi_host=False, acpm_read=False):
+                    display=False, spi_host=False, acpm_read=False, acpm_mfd=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
-    if acpm_read and not spi_host:
+    if acpm_read and acpm_mfd:
+        raise ValueError("Choose one ACPM reader")
+    if (acpm_read or acpm_mfd) and not spi_host:
         raise ValueError("ACPM reader requires the SPI host profile")
     if spi_host and not display:
         raise ValueError("SPI host requires the display profile")
@@ -77,6 +91,8 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
     if side_keys or power_wake:
         if power_wake and device_sleep and not any(stages[6:]):
             if spi_host:
+                if acpm_mfd:
+                    return 25
                 return 24 if acpm_read else 23
             return 22 if display else 21
         if any(stages[3:]):
@@ -88,7 +104,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if 15 <= version <= 24:
+    if 15 <= version <= 25:
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -99,10 +115,12 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
            wlan_attach=False, radio=None, station=None, repeat=False, compare=False, spare=False,
            interleave=False, depart=False, joined=False, side_keys=False, power_wake=False,
-           display=False, spi_host=False, acpm_read=False):
+           display=False, spi_host=False, acpm_read=False, acpm_mfd=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
-    if (b"CONFIG_SHIBA_RAM_ACPM_READ=y" in config.splitlines()) != acpm_read or (acpm_read and not spi_host):
+    if ((b"CONFIG_SHIBA_RAM_ACPM_READ=y" in config.splitlines()) != acpm_read
+            or (b"CONFIG_SHIBA_RAM_ACPM_MFD=y" in config.splitlines()) != acpm_mfd
+            or (acpm_read and acpm_mfd) or ((acpm_read or acpm_mfd) and not spi_host)):
         raise ValueError("Unexpected RAM ACPM reader configuration")
     if (b"CONFIG_SHIBA_RAM_SPI_HOST=y" in config.splitlines()) != spi_host or (spi_host and not display):
         raise ValueError("Unexpected RAM SPI host configuration")
@@ -127,17 +145,20 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             allowed.update(DISPLAY_OPTIONS)
             forbidden.update({"FB", "FRAMEBUFFER_CONSOLE", "VT", "DRM_CLIENT_LOG",
                               "DRM_SAMSUNG_DSIM", "DRM_FBDEV_LEAK_PHYS_SMEM"})
-            # DRM selects the I2C core. No hardware adapters or userspace access.
-            if {key for key in enabled if key.startswith("I2C")} != {"I2C", "I2C_BOARDINFO"}:
+            # DRM selects the core. Only the MFD reader may use the ACPM adapter.
+            i2c = {"I2C", "I2C_BOARDINFO"}
+            if acpm_mfd:
+                i2c.add("I2C_SHIBA_ACPM")
+            if {key for key in enabled if key.startswith("I2C")} != i2c:
                 raise ValueError("Unexpected I2C driver in RAM display profile")
         if spi_host:
             allowed.update(SPI_HOST_OPTIONS)
             check_spi_host(enabled)
         else:
             forbidden.add("SPI")
-        if acpm_read:
-            allowed.add("SHIBA_RAM_ACPM_READ")
-            check_acpm_read(enabled)
+        if acpm_read or acpm_mfd:
+            allowed.add("SHIBA_RAM_ACPM_MFD" if acpm_mfd else "SHIBA_RAM_ACPM_READ")
+            check_acpm_read(enabled, acpm_mfd)
         else:
             forbidden.update({"EXYNOS_ACPM_PROTOCOL", "MAILBOX"})
         if power_wake and device_sleep:
@@ -199,8 +220,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         fragments.extend(("pinctrl.config", "side-keys.config" if side_keys else "no-input.config"))
         fragments.append("display.config" if display else "no-i2c.config")
         fragments.append("spi-host.config" if spi_host else "no-spi.config")
-        if acpm_read:
-            fragments.append("acpm.config")
+        if acpm_read or acpm_mfd:
+            fragments.append("acpm-mfd.config" if acpm_mfd else "acpm.config")
     fragments.append("ufs.config" if ufs else "no-block.config")
     for fragment in fragments:
         subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
@@ -267,8 +288,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             expected.update(DISPLAY_OPTIONS)
         if spi_host:
             expected.update(SPI_HOST_OPTIONS)
-        if acpm_read:
-            expected.add("SHIBA_RAM_ACPM_READ")
+        if acpm_read or acpm_mfd:
+            expected.add("SHIBA_RAM_ACPM_MFD" if acpm_mfd else "SHIBA_RAM_ACPM_READ")
         if wlan_stop:
             expected.update({"SHIBA_RAM_WLAN_PROFILE", "SHIBA_RAM_WLAN_TEST",
                              "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
@@ -366,7 +387,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
-                              display, spi_host, acpm_read)
+                              display, spi_host, acpm_read, acpm_mfd)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -425,13 +446,13 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         if any(marker not in raw for marker in (b"shiba-ram-spi: host suspended",
                                                b"shiba-ram-spi: host resumed")):
             raise ValueError("Missing SPI host suspend or resume check")
-    for marker in (b"shiba-ram-init: acpm step=",
-                   b"/sys/bus/platform/drivers/shiba-ram-acpm/acpm_mfd_bus@15500000/shiba_ram_acpm_id\0"):
-        if (marker in data) != acpm_read:
-            raise ValueError("Init does not match the ACPM reader profile")
-    if acpm_read:
+    check_acpm_init(data, acpm_read, acpm_mfd)
+    if acpm_read or acpm_mfd:
         for name in ("acpm_probe", "acpm_pmic_read_reg", "shiba_ram_acpm_probe",
                      "shiba_ram_acpm_id_show", "shiba_ram_acpm_ready"):
+            offset(name)
+    if acpm_mfd:
+        for name in ("shiba_acpm_mfd_probe", "sec_pmic_acpm_probe"):
             offset(name)
     # The SPI profile inherits the key checks but only uses timer wakes.
     for marker in (b"shiba-ram-init: power ready", b"shiba-ram-init: power done",
@@ -499,18 +520,18 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          wlan_attach=False, wlan_radio_us=None, regdb=None, wlan_station_us=None, station_tools=None,
          wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None, wlan_interleave_us=None,
          wlan_depart_us=None, wlan_joined_us=None, side_keys=False, power_wake=False,
-         power_wake_ufs=False, power_wake_display=False, spi_host=False, acpm_read=False):
+         power_wake_ufs=False, power_wake_display=False, spi_host=False, acpm_read=False, acpm_mfd=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
                               wlan_interleave_us, wlan_depart_us, wlan_joined_us)
              if args is not None]
-    display = power_wake_display or spi_host or acpm_read
+    display = power_wake_display or spi_host or acpm_read or acpm_mfd
     if power_wake_ufs or display:
-        if sum((power_wake_ufs, power_wake_display, spi_host, acpm_read)) != 1 or any((
+        if sum((power_wake_ufs, power_wake_display, spi_host, acpm_read, acpm_mfd)) != 1 or any((
                 side_keys, power_wake, ufs, hibern8, device_sleep)):
             raise ValueError("Choose a single RAM key and storage profile")
-        spi_host = spi_host or acpm_read
+        spi_host = spi_host or acpm_read or acpm_mfd
         power_wake = device_sleep = True
     if side_keys and power_wake:
         raise ValueError("Choose a single key profile")
@@ -543,12 +564,12 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                  wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                  repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
-                 display, spi_host, acpm_read)
+                 display, spi_host, acpm_read, acpm_mfd)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
-                              display, spi_host, acpm_read)
+                              display, spi_host, acpm_read, acpm_mfd)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if 7 <= version <= 18:
@@ -578,6 +599,7 @@ if __name__ == "__main__":
     profile.add_argument("--power-wake-display", action="store_true")
     profile.add_argument("--spi-host", action="store_true")
     profile.add_argument("--acpm-read", action="store_true")
+    profile.add_argument("--acpm-mfd", action="store_true")
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
     profile.add_argument("--device-sleep", action="store_true")

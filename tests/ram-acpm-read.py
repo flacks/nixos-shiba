@@ -13,6 +13,8 @@ provider = (kernel / 'drivers/soc/samsung/shiba-ram-acpm.c').read_text()
 pm = (kernel / 'drivers/soc/samsung/shiba-ram-s2idle.c').read_text()
 reg = (kernel / 'include/linux/mfd/samsung/s2mpg14.h').read_text()
 assert re.findall(r'pmic\.(\w+)\(', provider) == ['read_reg']
+assert re.findall(r'\b(regmap_\w+)\(', provider) == ['regmap_read']
+assert 'dev_get_regmap(dev->parent, "common")' in provider
 assert 'of_platform_populate' not in provider
 assert 'DEVICE_ATTR_RO(shiba_ram_acpm_id)' in provider
 assert 'S2MPG14_COMMON_CHIPID' in provider
@@ -36,6 +38,17 @@ struct device_attribute;
 static unsigned int calls;
 static int error;
 static u8 revision = 3;
+#ifdef CONFIG_SHIBA_RAM_ACPM_MFD
+struct regmap { int unused; };
+static struct regmap common;
+static int regmap_read(struct regmap *map, unsigned int reg, unsigned int *value)
+{
+    assert(map == &common && reg == 0x0b);
+    ++calls;
+    *value = revision;
+    return error;
+}
+#else
 static int read_id(struct acpm_handle *handle, unsigned int channel, u8 type,
                    u8 reg, u8 speedy, u8 *value)
 {
@@ -44,14 +57,19 @@ static int read_id(struct acpm_handle *handle, unsigned int channel, u8 type,
     *value = revision;
     return error;
 }
+#endif
 """
 code += provider[provider.index('struct shiba_ram_acpm {'):provider.index('static DEVICE_ATTR_RO')]
 code += r"""
 int main(int argc, char **argv)
 {
+#ifdef CONFIG_SHIBA_RAM_ACPM_MFD
+    struct shiba_ram_acpm probe = { .common = &common };
+#else
     struct acpm_ops ops = { .pmic.read_reg = read_id };
     struct acpm_handle handle = { .ops = &ops };
     struct shiba_ram_acpm probe = { .handle = &handle };
+#endif
     struct device dev = { &probe };
     char text[64] = {};
     assert(argc == 2);
@@ -111,5 +129,66 @@ int main(int argc, char **argv)
     return 0;
 }
 """
-irq['run'](code, ['ok', 'transport', 'firmware', 'id', 'irq'])
-print('Passed ACPM read windows, fixed identity request and terminal error checks.')
+for defines in ('', '#define CONFIG_SHIBA_RAM_ACPM_MFD 1\n'):
+    irq['run'](defines + code, ['ok', 'transport', 'firmware', 'id', 'irq'])
+
+# Only suppress selection of the known, unused SMPL_WARN mux in the RAM test.
+adapter = (kernel / 'drivers/i2c/busses/i2c-shiba-acpm.c').read_text()
+pin = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#define __free(x)
+typedef uint32_t __be32;
+struct device;
+struct device_node { const char *name, *value; int count; };
+struct property { int length; };
+struct of_changeset { int queued, fail; };
+static struct property state = {4}, names = {8};
+static struct device_node group = {"smpl-warn", "gpa9-4", 1};
+static int extra;
+#define of_parse_phandle(np, key, idx) (&group)
+#define of_property_count_strings(np, key) ((np)->count)
+#define of_property_match_string(np, key, text) strcmp((np)->value, text)
+#define of_node_name_eq(np, text) (!strcmp((np)->name, text))
+#define dev_info(...) ((void)0)
+static struct property *of_find_property(struct device_node *np, const char *key, void *len)
+{
+    if (!strcmp(key, "pinctrl-0")) return &state;
+    if (!strcmp(key, "pinctrl-names")) return &names;
+    assert(!strcmp(key, "pinctrl-1"));
+    return extra ? &state : NULL;
+}
+static int of_changeset_remove_property(struct of_changeset *cs, struct device_node *np,
+                                        struct property *prop)
+{
+    assert(prop == (cs->queued ? &names : &state));
+    return ++cs->queued == cs->fail ? -ENOMEM : 0;
+}
+"""
+pin += irq['fn'](adapter, 'shiba_ram_skip_smpl_warn')
+pin += r"""
+int main(int argc, char **argv)
+{
+    struct device_node pmic = {"pmic", "default", 1};
+    struct of_changeset cs = {};
+    assert(argc == 2);
+    const char *mode = argv[1];
+    if (!strcmp(mode, "extra")) extra = 1;
+    if (!strcmp(mode, "multi")) state.length = 8;
+    if (!strcmp(mode, "state")) pmic.value = "sleep";
+    if (!strcmp(mode, "group")) group.name = "other";
+    if (!strcmp(mode, "pin")) group.value = "gpa9-3";
+    if (!strcmp(mode, "two")) group.count = 2;
+    if (!strcmp(mode, "first")) cs.fail = 1;
+    if (!strcmp(mode, "second")) cs.fail = 2;
+    int ret = shiba_ram_skip_smpl_warn(NULL, &cs, &pmic);
+    if (!strcmp(mode, "ok")) assert(!ret && cs.queued == 2);
+    else if (cs.fail) assert(ret == -ENOMEM && cs.queued == cs.fail);
+    else assert(ret == -EINVAL && !cs.queued);
+    return 0;
+}
+"""
+irq['run'](pin, ['ok', 'extra', 'multi', 'state', 'group', 'pin', 'two', 'first', 'second'])
+print('Passed direct and MFD ID read windows, terminal error checks and SMPL_WARN guards.')

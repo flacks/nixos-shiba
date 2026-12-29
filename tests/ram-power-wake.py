@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), 21, 22, 23, 24):
+for profile in (*range(1, 20), 21, 22, 23, 24, 25):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -325,4 +325,43 @@ for bad in ("exynos-acpm-protocol 15110000.acpm_ipc: response timeout",
     rejects(acpm[:start] + [bad] + acpm[start:])
     rejects(acpm[:-2] + [bad] + acpm[-2:])
 assert parse(acpm[:-1] + ["bootloader: PMIC initialized", acpm[-1]]) == parse(acpm)
+
+# Same three IDs through the MFD child's common map, without a regulator driver.
+base = [line.replace("sleep24", "sleep25") for line in acpm]
+rejects(base)
+sub = ["i2c-acpm acpm_mfd_bus@15510000: removing unowned " + prop +
+       " from /acpm_mfd_bus@15510000/s2mpg15mfd@0" for prop in ("interrupts", "interrupt-parent")]
+main = [line.replace("15510000", "15500000").replace("s2mpg15", "s2mpg14") for line in sub]
+filtered = [f"BUCK{i}M" for i in range(1, 10)]
+filtered += [f"LDO{i}M" for i in (1, 2, 3, 5, 6, 7, *range(10, 19), *range(20, 25))]
+main += ["i2c-acpm acpm_mfd_bus@15500000: disabling unsupported regulator "
+         "/acpm_mfd_bus@15500000/s2mpg14mfd@0/regulators/" + rail for rail in filtered]
+ready = "shiba-ram-acpm: S2MPG14 common map ready"
+rejects(base[:start] + sub + main + [ready] + base[start:])
+main.append("i2c-acpm acpm_mfd_bus@15500000: preserving gpa9-4 SMPL_WARN pin")
+conflict = ("sec-pmic-acpm acpm_mfd_bus@15500000:s2mpg14mfd@0: "
+            "error -16: Error applying setting, reverse things back")
+rejects(base[:start] + sub + main + [conflict, ready] + base[start:])
+mfd = base[:start] + sub + main + [ready] + base[start:]
+assert parse(mfd) == dict(parse(acpm), acpm_mfd_maps=1)
+# Independent buses may probe in either order. The asynchronous MFD probe must
+# finish after its bus filters, before the first ID read.
+assert parse(base[:start] + main + sub + [base[start], ready] + base[start + 1:]) == parse(mfd)
+rejects(base[:start] + sub + [ready] + main + base[start:])
+initial = base.index("shiba-ram-init: acpm step=0 id=match") + 1
+rejects(base[:start] + sub + main + base[start:initial] + [ready] + base[initial:])
+rejects(base[:1] + sub + base[1:start] + main + [ready] + base[start:])
+for i, line in enumerate(mfd):
+    if line.startswith(("i2c-acpm ", "shiba-ram-acpm:", "shiba-ram-init: acpm ")):
+        rejects(mfd[:i] + mfd[i + 1:])
+        rejects(mfd[:i] + [line] + mfd[i:])
+for old, new in (("sleep25", "sleep24"), ("interrupt-parent", "wakeup-source"),
+                 ("BUCK9M", "BUCK10M"), ("LDO10M", "LDO9M"), ("common map", "pmic map"),
+                 ("id=match", "id=error"), ("acpm step=1", "acpm step=2")):
+    assert any(old in line for line in mfd)
+    rejects([line.replace(old, new) for line in mfd])
+for bad in ("s2mpg14-regulator: probe", "LDO9M: enabled", "sec-pmic-acpm: regmap init failed",
+            "i2c-acpm acpm_mfd_bus@15500000: failed to prepare PMIC device tree",
+            "exynos-acpm-protocol 15110000.acpm_ipc: Timeout!"):
+    rejects(mfd[:-3] + [bad] + mfd[-3:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

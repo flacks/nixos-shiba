@@ -108,6 +108,8 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   The [ACPM test](docs/ram-sleep.md#acpm-communication-across-suspend)
   read the S2MPG14 power controller's chip ID before sleep and after
   each of two timer wakes with the regulator drivers disabled.
+  The [Samsung PMIC driver](docs/ram-sleep.md#samsung-pmic-driver)
+  returned the same ID at all three checkpoints in a separate run.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 25):
+        for profile in range(1, 26):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -126,15 +126,55 @@ class BootReleases(unittest.TestCase):
             with self.subTest(extra=name), self.assertRaises(ValueError):
                 check(enabled | {name})
 
+    def test_acpm_mfd_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False,
+                    power_wake=True, display=True, spi_host=True, acpm_mfd=True)
+        self.assertEqual(version(**base), 25)
+        for flags in (dict(acpm_read=True), dict(spi_host=False), dict(display=False),
+                      dict(power_wake=False), dict(device_sleep=False), dict(wlan_stop=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags))
+
+    def test_acpm_mfd_isolation(self):
+        check = packer["check_acpm_read"]
+        required = {"SHIBA_RAM_ACPM_MFD", "MAILBOX", "EXYNOS_ACPM_PROTOCOL",
+                    "I2C_SHIBA_ACPM", "MFD_SEC_ACPM"}
+        fragment = ROOT / "pkgs/kernel-ram-sleep/acpm-mfd.config"
+        self.assertCountEqual(fragment.read_text().splitlines(), [f"CONFIG_{name}=y" for name in required])
+        enabled = required | {"REGULATOR_FIXED_VOLTAGE", "MFD_CORE", "MFD_SYSCON",
+                              "MFD_SEC_CORE", "REGMAP_IRQ"}
+        check(enabled, acpm_mfd=True)
+        with self.assertRaises(ValueError):
+            check(enabled)
+        for name in enabled:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name}, acpm_mfd=True)
+        for name in ("SHIBA_RAM_ACPM_READ", "EXYNOS_MBOX", "MFD_SEC_I2C", "REGULATOR_S2MPG14"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name}, acpm_mfd=True)
+
+    def test_acpm_init(self):
+        check = packer["check_acpm_init"]
+        marker = b"shiba-ram-init: acpm step="
+        direct = b"/sys/bus/platform/drivers/shiba-ram-acpm/acpm_mfd_bus@15500000/shiba_ram_acpm_id\0"
+        mfd = b"/sys/bus/platform/drivers/s2mpg14-regulator/s2mpg14-regulator/shiba_ram_acpm_id\0"
+        for read, child, path in ((True, False, direct), (False, True, mfd)):
+            check(marker + path, read, child)
+            for data in (marker, path, marker + direct + mfd, marker + (mfd if read else direct)):
+                with self.subTest(read=read, data=data), self.assertRaises(ValueError):
+                    check(data, read, child)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](25)
+            packer["ram_releases"](26)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep25"), last],
+                      [first.replace("sleep13", "sleep26"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

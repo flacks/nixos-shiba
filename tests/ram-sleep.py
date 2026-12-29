@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-4]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-5]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -261,12 +261,36 @@ def check_spi_host(window, dbv):
     require(timeline == setup + cycle * 2, "Unexpected SPI host, USI or touch event")
 
 
-def check_acpm_setup(window):
+ACPM_MFD_READY = "shiba-ram-acpm: S2MPG14 common map ready"
+
+
+def acpm_mfd_setup():
+    """Expected DT edits per bus. Only the main PMIC has a matching MFD driver."""
+    buses = []
+    for addr, chip in (("15500000", 14), ("15510000", 15)):
+        prefix = f"i2c-acpm acpm_mfd_bus@{addr}: "
+        path = f"/acpm_mfd_bus@{addr}/s2mpg{chip}mfd@0"
+        events = [prefix + f"removing unowned {prop} from {path}"
+                  for prop in ("interrupts", "interrupt-parent")]
+        if chip == 14:
+            # i2c-shiba-acpm.c retains only the five supported LDO nodes.
+            filtered = [f"BUCK{i}M" for i in range(1, 10)]
+            filtered += [f"LDO{i}M" for i in range(1, 26) if i not in (4, 8, 9, 19, 25)]
+            events += [prefix + f"disabling unsupported regulator {path}/regulators/{rail}"
+                       for rail in filtered]
+            events.append(prefix + "preserving gpa9-4 SMPL_WARN pin")
+            events.append(ACPM_MFD_READY)
+        buses.append(events)
+    return buses
+
+
+def check_acpm_setup(window, *, acpm_mfd):
     prefix = "exynos-acpm-protocol 15110000.acpm_ipc: "
     # Bare /hsi2c@... paths occur in ordinary DT dependency-cycle notices.
     related = re.compile(r"(?i)acpm|pmic|s2mpg|mbox|mailbox|(?:ldo|buck)[0-9]|rail|"
                          r"15500000|hsi2c(?!@)|i2c-exynos|exynos.*i2c|samsung.*i2c")
     setup = []
+    pending = acpm_mfd_setup() if acpm_mfd else []
     for i, line in enumerate(window):
         if line == "reboot: Restarting system":
             break  # The returning bootloader also logs PMIC and ACPM activity.
@@ -274,8 +298,14 @@ def check_acpm_setup(window):
             require(len(setup) == 17, "Missing ACPM setup before PID 1")
         elif line.startswith(prefix):
             setup.append(line.removeprefix(prefix))
+        elif acpm_mfd and (line.startswith("i2c-acpm ") or line == ACPM_MFD_READY):
+            # Probes can interleave, but each bus must follow its own sequence.
+            bus = next((queue for queue in pending if queue and queue[0] == line), None)
+            require(len(setup) == 17 and bus, "Unexpected ACPM MFD setup")
+            bus.pop(0)
         elif line.startswith("shiba-ram-init: acpm "):
             # The event parser also checks the step number, exact result and count.
+            require(not any(pending), "Incomplete ACPM MFD setup before ID read")
             require(i and window[i - 1].startswith("shiba-ram-init: spi "),
                     "Unexpected ACPM read position")
         else:
@@ -295,7 +325,8 @@ def check_acpm_setup(window):
             "Unexpected ACPM PMIC queue")
 
 
-def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False):
+def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False,
+                acpm_mfd=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
@@ -323,7 +354,9 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
         check_spi_host(window, dbv)
         records = [line for line in records if not line.startswith("shiba-ram-spi:")]
     if acpm_read:
-        check_acpm_setup(window)
+        check_acpm_setup(window, acpm_mfd=acpm_mfd)
+        if acpm_mfd:
+            records.remove(ACPM_MFD_READY)
     events = iter(records)
     pings = 0
 
@@ -354,8 +387,11 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
     if acpm_read:
         expect("shiba-ram-init: acpm step=0 id=match")
     if power or spi_host:
-        return paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host,
-                             acpm_read=acpm_read)
+        result = paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host,
+                               acpm_read=acpm_read)
+        if acpm_mfd:
+            result.update(acpm_mfd_maps=1)
+        return result
     expect("shiba-ram-init: keys ready")
     samples = []
     event = next(events, "")
@@ -494,9 +530,10 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, acpm_read):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 24:
+    if 19 <= profile <= 25:
         return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
-                           display=profile >= 22, spi_host=profile >= 23, acpm_read=profile == 24)
+                           display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
+                           acpm_mfd=profile == 25)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18
