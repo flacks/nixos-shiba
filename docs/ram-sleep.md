@@ -56,6 +56,8 @@ The [reset release test](#releasing-reset-while-powered) briefly lets the
 touch controller start during each powered interval.
 The [identity test](#reading-the-touchscreen-identity) reads the
 controller's version record once per interval and compares the replies.
+The [tap test](#one-tap-after-the-second-wake) adds the touchscreen's
+runtime interrupt and checks a press and release on the final frame.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -72,7 +74,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 32 enable read-only block devices and still exclude
+Profiles 21 through 33 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -858,6 +860,49 @@ These checks establish SPI communication after a fresh controller
 start on each wake. They leave touch event delivery and the normal
 Goodix driver's suspend and resume callbacks untested.
 
+## One tap after the second wake
+
+**Host-tested, pending a handset run.** Two ARM64 builds produced the
+same image. The host ran 168 tap and cleanup cases with simulated
+interrupts and SPI replies. The fixture uses the Goodix driver's
+packed IC information structures to generate replies independently of
+the RAM parser. It caught an incorrect event address offset in the
+first implementation before the image reached the handset.
+
+Profile 33 adds the dedicated falling-edge route for GPN0-0 on the
+CUSTOM_ALIVE controller. Direct GPIO requests on this pin remain
+blocked. The driver installs the parent route during boot and requests
+the child interrupt only after the second timer wake and the third
+matching identity check. Both sleeps still use the timer.
+
+The SPI consumer reads the 199-byte Berlin-D IC information in four
+transfers and checks its checksum, variable-length fields and event
+layout. The accepted layout matches the installed Goodix driver on
+the test handset. The event register is `0x10308`, with an 8-byte
+header and 14 bytes per contact. The only write command clears that
+register's status byte after validating a frame.
+
+PID 1 waits for a quiet 100 ms after the interrupt is enabled. Each
+edge signals a completion. PID 1 then checks the header and any single
+contact, tracks the finger ID until release and acknowledges accepted
+frames. No coordinates are logged. The test stops after 35 seconds
+or 256 frames. It disables and frees the interrupt before asserting
+reset and turning off the supplies, including on errors.
+
+```sh
+python3 -IB tests/ram-side-key-pins.py "$linux" --require-touch-irq
+python3 -IB tests/spi20-topology.py "$linux" --require-irq
+python3 -IB tests/ram-touch-consumer.py "$linux" --require-irq
+python3 -IB tests/ram-spi-host.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --touch-irq "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Keep both USB-Cereal leads connected. Wait until the display has
+been green for one second, then briefly tap the center with one finger
+and lift it. The RAM image restarts automatically. Check the capture
+with `python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+
 ## Read-only UFS setup
 
 The [fourth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/b6309b8e66a6b2d41c52a6bae335a520fa155972/drivers/ufs/core/ufshcd.c)
@@ -1340,6 +1385,7 @@ Use the kernel revision and builder option for the desired test.
 | Touchscreen supply cycles, 7.3.11 | `f53a20a050e06ad3e3e00fe118dc2ef42be46ef1` | `--touch-power` |
 | Touchscreen reset release, 7.3.11 | `afc8187069dcb64cf494ea3c76044c56795f2f0b` | `--touch-release` |
 | Touchscreen identity, 7.3.11 | `372b26ab74e32a984269a3551335a488e01c454f` | `--touch-identity` |
+| Post-resume tap, 7.3.11 | `8c9ea7e9610053f0319c2a5135c062b7a1297707` | `--touch-irq` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1448,7 +1494,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–32 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–33 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1549,6 +1595,7 @@ watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
 Clean rebuilds of profiles 19 through 32 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
+The profile 33 digest covers two matching host builds.
 The firmware profiles contain private files, so their digests are omitted.
 
 | Profile | Bytes | Boot image SHA-256 |
@@ -1577,6 +1624,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Touchscreen supply cycles | 3,309,568 | `a11dfa1c4a26bd897448b433b5cc9f31d0687ee7d0d1c003ae4ccbcf8f65c95e` |
 | Touchscreen reset release | 3,309,568 | `57d3a65c3650186b6107c3102c54a026cfd9264192452ff5c4c72105c00d366c` |
 | Touchscreen identity | 3,313,664 | `9bfe1e29b65fd1f0eba2bd27baef092c12c9495840438db49839b6db129fab26` |
+| Post-resume tap | 3,317,760 | `0b3f64bd9612150b509919184b6bafddde34837f649ce5f8a8384ef54324a2ff` |
 
 ## Handset results
 
@@ -1595,7 +1643,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–32 it also checks the duration
+restart. For profiles 2–13 and 16–33 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

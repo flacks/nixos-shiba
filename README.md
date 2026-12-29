@@ -128,7 +128,8 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   Reset still read high immediately after assertion and low 2 ms later.
   The [Goodix identity test](docs/ram-sleep.md#reading-the-touchscreen-identity)
   received the same checksummed 28-byte reply before sleep and after
-  two timer wakes. Touch input after wake still needs testing.
+  two timer wakes. The [post-resume tap test](docs/ram-sleep.md#one-tap-after-the-second-wake)
+  passed host checks and awaits a physical tap on the Pixel.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

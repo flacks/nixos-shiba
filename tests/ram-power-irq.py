@@ -148,6 +148,9 @@ int main(int argc, char **argv)
     irq1.hwirq = 0;
     keybank.name = "gpa5";
     assert(zuma_ram_key_wake(&irq1, true) == -EINVAL);
+    keybank.name = "gpn0";
+    assert(zuma_ram_key_wake(&irq1, true) == -EINVAL);
+    assert(zuma_ram_key_wake(&irq1, false) == -EINVAL && !key_irq);
     keybank.name = "gpa4";
     keybank.mask = 0;
     assert(zuma_ram_key_wake(&irq1, true) == -EINVAL);
@@ -224,3 +227,35 @@ if __name__ == '__main__':
     cases = ['ok', 'wrong-control', 'early', 'late', 'wrong-irq', 'not-disarmed', 'fallback', 'collision']
     run(callbacks + checks, cases)
     print('PASS', len(cases), 'Power wake callback fixtures')
+    if 'CONFIG_SHIBA_RAM_TOUCH_IRQ' in pm:
+        run('#define CONFIG_SHIBA_RAM_SPI_HOST 1\n#define CONFIG_SHIBA_RAM_TOUCH_IRQ 1\n'
+            + callbacks + r"""
+int main(void)
+{
+    keybank.name = "gpn0";
+    keybank.mask = BIT(0);
+    now = 52 * NSEC_PER_SEC;
+    assert(!ram_window_open());
+    --now;
+    assert(ram_window_open());
+    now = NSEC_PER_SEC;
+    current = &other;
+    assert(ram_begin() == -EBUSY);
+    current = &pid1;
+    for (int i = 0; i < 2; ++i) {
+        assert(!ram_begin());
+        assert(zuma_ram_key_wake(&irq1, true) == -EINVAL);
+        assert(!key_enabled && !key_irq && !ram_key_prepare_late());
+        assert(!shiba_ram_key_resume());
+        assert(!s3c2410wdt_zuma_sleep(&cl0, false));
+        ram_check();
+        now += 2 * NSEC_PER_SEC;
+        s2idle_state = S2IDLE_STATE_ENTER;
+        wake_timeout(&wake_timer);
+        s2idle_state = 0;
+        ram_end();
+    }
+    assert(wakes == 2 && !owner && !armed && !matched_irq);
+}
+""", ['gpn0-runtime-only'])
+        print('PASS GPN0 denied wake across both timer cycles.')

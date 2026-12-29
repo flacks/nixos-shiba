@@ -17,6 +17,9 @@
 #define ACPM_DRIVER "shiba-ram-acpm/acpm_mfd_bus@15500000"
 #endif
 #define ACPM_ID "/sys/bus/platform/drivers/" ACPM_DRIVER "/shiba_ram_acpm_id"
+#if defined(SHIBA_RAM_TOUCH_IRQ) && !defined(SHIBA_RAM_TOUCH_IDENTITY)
+#error "Touch IRQ requires the identity profile"
+#endif
 #ifdef SHIBA_RAM_TOUCH_IDENTITY
 #ifndef SHIBA_RAM_TOUCH_RELEASE
 #error "Touch identity requires the reset release profile"
@@ -154,9 +157,17 @@ static bool check_spi_host(unsigned int step)
 	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match rails=match provider=2\n", step);
 #ifdef SHIBA_RAM_TOUCH_CONSUMER
 #ifdef SHIBA_RAM_TOUCH_IDENTITY
+#ifdef SHIBA_RAM_TOUCH_IRQ
+	if (step > 2 || !read_attr(TOUCH_CONSUMER, step == 2 ? "tap-off\n" : "identity-off\n"))
+#else
 	if (!read_attr(TOUCH_CONSUMER, "identity-off\n"))
+#endif
 		return false;
 	dprintf(logfd, "<5>shiba-ram-init: identity step=%u match off\n", step);
+#ifdef SHIBA_RAM_TOUCH_IRQ
+	if (step == 2)
+		dprintf(logfd, "<5>shiba-ram-init: tap verified off\n");
+#endif
 #else
 	if (!step)
 		for (int i = 0; i < 100 && access(TOUCH_CONSUMER, F_OK); ++i)

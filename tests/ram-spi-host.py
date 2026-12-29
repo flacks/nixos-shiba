@@ -68,9 +68,21 @@ static int logfd = STDOUT_FILENO;
 #define usleep(usec) ((void)0)
 #define SHIBA_RAM_DISPLAY 1
 #include "spi-host.h"
-int main(void)
+int main(int argc, char **argv)
 {
-    return check_spi_host(0) && check_spi_host(1) && check_spi_host(2) ? 0 : 1;
+    if (argc != 1 && argc != 5)
+        return 2;
+    for (unsigned step = 0; step <= 2; ++step) {
+        /* Model a sysfs attribute whose reply changes on the second wake. */
+        if (argc == 5) {
+            FILE *file = fopen(argv[1], "w");
+            if (!file || fputs(argv[step + 2], file) < 0 || fclose(file))
+                return 2;
+        }
+        if (!check_spi_host(step))
+            return 1;
+    }
+    return 0;
 }
 """
 with tempfile.TemporaryDirectory() as folder:
@@ -175,6 +187,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert (b'shiba-ram-init: release step=' in binary) == (mode == 'release')
         assert (b'identity-off\n\0' in binary) == identity
         assert (b'shiba-ram-init: identity step=' in binary) == identity
+        assert b'tap-off\n\0' not in binary and b'shiba-ram-init: tap verified off' not in binary
         attr = drivers / device / 'shiba_ram_acpm_id'
         attr.parent.mkdir(parents=True, exist_ok=True)
         attr.unlink(missing_ok=True)
@@ -217,6 +230,35 @@ with tempfile.TemporaryDirectory() as folder:
                 assert result.returncode == 1
                 assert result.stdout.splitlines() == expected[:2] + [
                     f'<5>shiba-ram-init: read mismatch /{consumer.relative_to(root)}']
+
+        if identity:
+            irq_probe = root / 'check-tap'
+            subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                            '-fno-sanitize-recover=all', *flags, '-DSHIBA_RAM_TOUCH_IRQ=1',
+                            '-I', source, '-x', 'c', '-', '-o', irq_probe],
+                           input=acpm, text=True, check=True)
+            binary = irq_probe.read_bytes()
+            assert b'identity-off\n\0' in binary and b'tap-off\n\0' in binary
+            sequence = [replies[mode], replies[mode], 'tap-off\n']
+            mismatch = f'<5>shiba-ram-init: read mismatch /{consumer.relative_to(root)}'
+            verified = '<5>shiba-ram-init: tap verified off'
+            result = subprocess.run([irq_probe, consumer, *sequence], cwd=root, capture_output=True,
+                                    text=True, timeout=5, check=True)
+            assert result.stdout.splitlines() == expected + [verified], result
+            # An early tap, a missing tap, a partial reply or a stale step
+            # must stop before the identity and tap success messages.
+            for step, reply in ((0, 'tap-off\n'), (1, 'tap-off\n'), (2, 'identity-off\n'),
+                                (2, 'tap-off'), (2, 'tap-off\nx'), (2, '')):
+                values = sequence.copy()
+                values[step] = reply
+                result = subprocess.run([irq_probe, consumer, *values], cwd=root, capture_output=True,
+                                        text=True, timeout=5)
+                assert result.returncode == 1, result
+                assert result.stdout.splitlines() == expected[:3 * step + 2] + [mismatch], result
+            # Profile 32 still requires a third identity reply.
+            result = subprocess.run([probe, consumer, *sequence], cwd=root, capture_output=True,
+                                    text=True, timeout=5)
+            assert result.returncode == 1 and result.stdout.splitlines() == expected[:-1] + [mismatch], result
 
     def reject_inventory():
         result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5)

@@ -26,6 +26,7 @@ reset = re.search(r"static bool shiba_ram_reset_line\(.*?\n\}\n#endif\n\n"
 if "--require-reset" in sys.argv[2:] and not reset:
     raise SystemExit("Missing RAM reset drive policy")
 release = "samsung_gpio_ram_set_reset" in gpio[0]
+touch_irq = "shiba_ram_touch_bank(bank)" in (source / "pinctrl-samsung.c").read_text()
 if "--require-release" in sys.argv[2:] and not release:
     raise SystemExit("Missing RAM reset release policy")
 
@@ -239,6 +240,21 @@ int main(int argc, char **argv)
         }
     }
     check_touch_request();
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IRQ
+    dev.name = "15060000.pinctrl";
+    struct gpio_chip touch = { &dev, "gpn0", 1 };
+    requests = writes = sets = 0;
+    assert(samsung_gpio_ram_request(&touch, 0) == -EPERM);
+    assert(samsung_gpio_ram_key_input(&touch, 0) == -EPERM);
+    for (int value = 0; value <= 1; ++value) {
+        target = value;
+        assert(samsung_gpio_ram_high(&touch, 0, value) == -EPERM);
+        assert(samsung_gpio_ram_assert_reset(&touch, 0, value) == -EPERM);
+        assert(samsung_gpio_ram_set_reset(&touch, 0, value) == -EPERM);
+        assert(target == value && !requests && !writes && !sets);
+    }
+    target = -1;
+#endif
 #ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
     assert(argc == 2 && !checks && !writes);
     int fault = atoi(argv[1]);
@@ -283,6 +299,8 @@ with tempfile.TemporaryDirectory() as tmp:
         profiles.append(profiles[-1] + ["-DCONFIG_SHIBA_RAM_TOUCH_RESET=1"])
     if release:
         profiles.append(profiles[-1] + ["-DCONFIG_SHIBA_RAM_TOUCH_RELEASE=1"])
+    if touch_irq:
+        profiles.append(profiles[-1] + ["-DCONFIG_SHIBA_RAM_TOUCH_IRQ=1"])
     helpers = "#ifdef CONFIG_SHIBA_RAM_TOUCH_CONSUMER\n" + reset[0] if reset else ""
     for flags in profiles:
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",

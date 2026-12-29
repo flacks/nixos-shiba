@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-2]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-3]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -248,6 +248,29 @@ def consume_spi_divider(window):
     # The identity record must immediately follow. Leave all other SPI logs
     # intact so the normal host and consumer checks reject extra transfers.
     return window[:first] + window[first + 2:]
+
+
+def consume_touch_irq(window):
+    """Validate the single tap after the second wake, then check the full identity trace."""
+    parent = window.index("shiba-ram-irq: GPN0-0 parent installed")
+    start = window.index("shiba-ram-init: start")
+    ready = window.index("shiba-ram-consumer: identity step=2 bytes=28 checksum=ok match=1") + 1
+    done = window.index("shiba-ram-init: identity step=2 match off") + 1
+    require(parent < start < ready and ready + 2 < done < len(window),
+            "Unexpected touch IRQ or tap order")
+    require(window[ready] == "shiba-ram-consumer: tap ready step=2" and
+            window[ready + 2].startswith("shiba-ram-consumer: reassert step=2 ") and
+            window[done] == "shiba-ram-init: tap verified off", "Unexpected touch tap sequence")
+    frames = counters(window[ready + 1], "shiba-ram-consumer: tap step=2", ("frames",),
+                      " press=1 release=1")["frames"]
+    require(2 <= frames <= 256, "Invalid touch tap frame count")
+    consumed = {parent, ready, ready + 1, done}
+    remaining = [line for i, line in enumerate(window) if i not in consumed]
+    unexpected = re.compile(r"(?i)gpn0|\btap\b|(?:disabling|unhandled|bad) irq|"
+                            r"\birq\b.*(?:nobody cared|failed|error|unhandled)")
+    require(not any(unexpected.search(line) for line in remaining),
+            "Unexpected touch IRQ or tap activity")
+    return remaining, frames
 
 
 def check_spi_host(window, dbv, *, touch_rails):
@@ -721,13 +744,19 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 32:
-        return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
-                           display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
-                           acpm_mfd=profile >= 25, touch_rails=profile >= 26,
-                           touch_provider=profile >= 27, touch_consumer=profile >= 28,
-                           touch_reset=profile >= 29, touch_power=profile >= 30,
-                           touch_release=profile >= 31, touch_identity=profile == 32)
+    if 19 <= profile <= 33:
+        if profile == 33:
+            window, frames = consume_touch_irq(window)
+        result = keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
+                             display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
+                             acpm_mfd=profile >= 25, touch_rails=profile >= 26,
+                             touch_provider=profile >= 27, touch_consumer=profile >= 28,
+                             touch_reset=profile >= 29, touch_power=profile >= 30,
+                             touch_release=profile >= 31, touch_identity=profile >= 32)
+        if profile == 33:
+            result.update(touch_irq_parents=1, touch_tap_frames=frames,
+                          touch_tap_presses=1, touch_tap_releases=1)
+        return result
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18

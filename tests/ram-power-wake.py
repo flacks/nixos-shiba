@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), *range(21, 33)):
+for profile in (*range(1, 20), *range(21, 34)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -673,4 +673,50 @@ for bad in ("WARNING: CPU: 0", "Warning: short read", "shiba-ram-consumer: ident
             "shiba-ram-acpm: blocked PMIC update", "GPP21-2: reset toggled"):
     rejects(identity[:started] + [bad] + identity[started:])
     rejects(identity[:-2] + [bad] + identity[-2:])
+
+
+def tap_trace(frames, probe_at):
+    lines = []
+    for i, line in enumerate(identity):
+        if i == probe_at:
+            lines.append("shiba-ram-irq: GPN0-0 parent installed")
+        lines.append(line.replace("sleep32", "sleep33"))
+        if line == "shiba-ram-consumer: identity step=2 bytes=28 checksum=ok match=1":
+            lines += ["shiba-ram-consumer: tap ready step=2",
+                      f"shiba-ram-consumer: tap step=2 frames={frames} press=1 release=1"]
+        if line == "shiba-ram-init: identity step=2 match off":
+            lines.append("shiba-ram-init: tap verified off")
+    return lines
+
+
+start = identity.index("shiba-ram-init: start")
+for frames, position in ((2, 1), (256, start), (19, start - 1)):
+    tap = tap_trace(frames, position)
+    assert parse(tap) == dict(parse(identity), touch_irq_parents=1, touch_tap_frames=frames,
+                              touch_tap_presses=1, touch_tap_releases=1)
+rejects(tap_trace(2, start + 1))
+rejects([line.replace("sleep32", "sleep33") for line in identity])
+for frames in (0, 1, 257, -1, "02", "2.0", "2 ", "18446744073709551616"):
+    rejects(tap_trace(frames, 1))
+for i, line in enumerate(tap):
+    if " tap " in line or "GPN0" in line:
+        rejects(tap[:i] + tap[i + 1:])
+        rejects(tap[:i] + [line] + tap[i:])
+    if " tap " in line:
+        rejects(tap[:i] + ["unrelated event"] + tap[i:])
+        rejects(tap[:i - 1] + [line, tap[i - 1]] + tap[i + 1:])
+    if "tap step=2 frames=" in line:
+        rejects(tap[:i + 1] + ["unrelated event"] + tap[i + 1:])
+        rejects(tap[:i] + [tap[i + 1], line] + tap[i + 2:])
+for old, new in (("sleep33", "sleep32"), ("GPN0-0", "GPN0-1"), ("tap ready step=2", "tap ready step=1"),
+                 ("tap step=2", "tap step=1"), ("press=1", "press=0"), ("release=1", "release=2"),
+                 ("tap verified off", "tap verified on"), ("checksum=ok", "checksum=bad"),
+                 ("immediate=0 raw=0", "immediate=0 raw=1"), ("devices=1", "devices=2")):
+    assert any(old in line for line in tap)
+    rejects([line.replace(old, new) for line in tap])
+for bad in ("Warning: unexpected interrupt", "GPN0-0: probe failed", "irq 42: nobody cared",
+            "Disabling IRQ #42", "shiba-ram-consumer: tap failed", "spi23.0: extra transfer",
+            "input: Goodix Berlin Capacitive TouchScreen", "shiba-ram-acpm: blocked PMIC update"):
+    rejects(tap[:1] + [bad] + tap[1:])
+    rejects(tap[:-2] + [bad] + tap[-2:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

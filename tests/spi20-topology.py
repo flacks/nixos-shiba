@@ -2,7 +2,7 @@
 
 Every construction call is faulted in turn; no partial topology may unlock
 the SPI adapter. Arguments: path to the linux-shiba checkout [--require-consumer]
-[--require-identity].
+[--require-identity] [--require-irq].
 """
 from pathlib import Path
 import hashlib
@@ -14,10 +14,13 @@ raw = (Path(sys.argv[1]) / 'drivers/soc/samsung/shiba-spi-adapter.c').read_text(
 source = '\n'.join(line for line in raw.splitlines() if not line.startswith('#include'))
 has_consumer = '#ifdef CONFIG_SHIBA_RAM_TOUCH_CONSUMER' in source
 has_identity = 'CONFIG_SHIBA_RAM_TOUCH_IDENTITY' in source
+has_irq = 'CONFIG_SHIBA_RAM_TOUCH_IRQ' in source
 if '--require-consumer' in sys.argv[2:] and not has_consumer:
     raise SystemExit('Missing RAM touch consumer topology')
 if '--require-identity' in sys.argv[2:] and not (has_consumer and has_identity):
     raise SystemExit('Missing RAM touch identity topology')
+if '--require-irq' in sys.argv[2:] and not (has_consumer and has_identity and has_irq):
+    raise SystemExit('Missing RAM touch IRQ topology')
 
 prefix = r"""
 #include <assert.h>
@@ -57,7 +60,7 @@ struct of_changeset { int unused; };
 /* Plus GPP21, main PMIC regulators, and the dedicated root consumer. */
 static struct device_node n[17];
 static unsigned int op_count, fail_op, changes, applied, destroyed;
-static bool panicked, berlin_input, consumer, identity;
+static bool panicked, berlin_input, consumer, identity, touch_irq;
 static int fault;
 static jmp_buf panic_env;
 static struct { struct device_node *np; struct property prop; bool attach; } pending[40];
@@ -99,6 +102,7 @@ static struct device_node *of_find_node_by_path(const char *s) {
     if (!strcmp(s, "/usi@111d00c0")) return fault == 1 ? get(n + 4) : NULL;
     if (!strcmp(s, "/clock-controller@26040000")) return get(n + 6);
     if (!strcmp(s, "/pinctrl@10C40000/gpp21")) return fault == 35 ? NULL : get(n + 14);
+    if (!strcmp(s, "/pinctrl@15060000/gpn0")) return fault == 66 ? NULL : get(n + 13);
     if (!strcmp(s, "/acpm_mfd_bus@15500000/s2mpg14mfd@0/regulators"))
         return fault == 36 ? NULL : get(n + 15);
     assert(!"unexpected path");
@@ -295,13 +299,17 @@ static void seed(void) {
     seed_u(8, "vdd-supply", n[9].phandle);
     seed_u(8, "avdd-supply", n[10].phandle);
     if (fault != 55) seed_u(8, "spi-max-frequency", fault == 33 ? 1000000 : 10000000);
-    if (fault != 64) seed_u(8, "goodix,irq-flags", fault == 30 ? 1 : 2);
+    if (fault != 64 && fault != 75) seed_u(8, "goodix,irq-flags", fault == 30 ? 1 : 2);
+    if (fault == 74) prop(n + 8, "goodix,irq-flags")->count = 2;
     seed_u(8, "goodix,panel-max-x", fault == 31 ? 0 : 1079);
     seed_u(8, "goodix,panel-max-y", fault == 32 ? 65536 : 2399);
     n[13].name = "gpn0";
-    n[13].phandle = fault == 29 ? 0x5c0 : 0x5bf;
-    seed_u(13, "interrupt-controller", 0);
-    seed_u(13, "#interrupt-cells", fault == 34 ? 2 : 3);
+    n[13].phandle = fault == 29 || fault == 77 ? 0x5c0 : 0x5bf;
+    if (fault == 76) n[13].phandle = 0;
+    if (fault == 67) seed_s(13, "status", "disabled");
+    if (fault != 68) seed_u(13, "interrupt-controller", 0);
+    if (fault != 69) seed_u(13, "interrupts", 0);
+    if (fault != 78) seed_u(13, "#interrupt-cells", fault == 34 ? 2 : 3);
     n[11].parent = n + 8;
     n[11].name = "controller-data";
     if (fault != 63) seed_u(11, "samsung,spi-chip-select-mode", fault == 25 ? 1 : 0);
@@ -313,7 +321,11 @@ static void seed(void) {
     setprop(n + 8, gpio);
     gpio = makeprop("goodix,irq-gpio");
     gpio.type = 1; gpio.count = 3; gpio.u[0] = 0x5bf;
-    if (fault != 64) setprop(n + 8, gpio);
+    if (fault == 70) gpio.count = 4;
+    if (fault == 72) gpio.u[1] = 1;
+    if (fault == 73) gpio.u[2] = 1;
+    if (fault == 76 || fault == 77) gpio.u[0] = n[13].phandle;
+    if (fault != 64 && fault != 71) setprop(n + 8, gpio);
     if (fault == 3) prop(n + 1, "samsung,usi-offset")->u[0] = 0x1000;
     if (fault == 9) prop(n + 1, "samsung,usi-offset")->count = 0;
     if (fault == 10) seed_s(1, "status", "disabled");
@@ -362,9 +374,12 @@ static void run(void) {
     seed();
     int ret = -1;
     if (!setjmp(panic_env)) ret = shiba_spi20_adapter_init();
-    /* Only the SPI consumer needs manual CS. Neither consumer uses a touch IRQ. */
+    /* Only the tap profile adds an IRQ to the RAM SPI consumer. */
     bool accepted = fault == 0;
-    if (identity)
+    if (touch_irq)
+        accepted |= fault == 27 || fault == 31 || fault == 32 ||
+                    fault == 58 || fault == 59 || fault == 77;
+    else if (identity)
         accepted |= fault == 21 || fault == 27 || (fault >= 29 && fault <= 32) ||
                     fault == 34 || fault == 58 || fault == 59 || fault == 64;
     else if (consumer)
@@ -393,8 +408,15 @@ static void run(void) {
             if (identity) {
                 assert(!n[16].name && !n[16].count);
                 assert(node->parent == n + 5 && !strcmp(node->name, "touch@0"));
-                assert(node->count == 6 && !prop(node, "irq-gpios") && !prop(node, "interrupts") &&
-                       !prop(node, "interrupts-extended") && !prop(node, "interrupt-parent"));
+                assert(node->count == 6 + touch_irq && !prop(node, "irq-gpios") &&
+                       !prop(node, "interrupts") && !prop(node, "interrupt-parent"));
+                struct property *irq = prop(node, "interrupts-extended");
+                if (touch_irq)
+                    assert(irq && irq->type == 1 && irq->count == 4 &&
+                           irq->u[0] == n[13].phandle && irq->u[1] == 0 &&
+                           irq->u[2] == IRQ_TYPE_EDGE_FALLING && irq->u[3] == 0);
+                else
+                    assert(!irq);
                 assert(of_property_count_u32_elems(node, "reg") == 1 && prop(node, "reg")->u[0] == 0);
                 assert(of_property_count_u32_elems(node, "spi-max-frequency") == 1 &&
                        prop(node, "spi-max-frequency")->u[0] == 6240000);
@@ -478,7 +500,8 @@ int main(int argc, char **argv) {
     fail_op = (unsigned int)atoi(argv[2]);
     bool count = !strcmp(argv[3], "count");
     berlin_input = !strcmp(argv[4], "input");
-    identity = !strcmp(argv[4], "identity");
+    touch_irq = !strcmp(argv[4], "irq");
+    identity = touch_irq || !strcmp(argv[4], "identity");
     consumer = identity || !strcmp(argv[4], "consumer");
     run();
     if (count) printf("%u\n", op_count);
@@ -499,16 +522,21 @@ with tempfile.TemporaryDirectory(prefix='shiba-spi-topology-') as tmp:
         ('input', (*range(1, 23), *range(24, 35))),
         ('consumer', (*range(1, 23), 24, *range(35, 55))),
         ('identity', (*range(1, 23), *range(24, 66))),
+        ('irq', (*range(1, 23), *range(24, 79))),
     ):
         if profile == 'consumer' and not has_consumer:
             continue  # Older installed kernel pins lack the RAM-only consumer.
         if profile == 'identity' and not has_identity:
             continue
+        if profile == 'irq' and not has_irq:
+            continue
         flags = []
-        if profile in ('consumer', 'identity'):
+        if profile in ('consumer', 'identity', 'irq'):
             flags.append('-DCONFIG_SHIBA_RAM_TOUCH_CONSUMER=1')
-        if profile == 'identity':
+        if profile in ('identity', 'irq'):
             flags.append('-DCONFIG_SHIBA_RAM_TOUCH_IDENTITY=1')
+        if profile == 'irq':
+            flags.append('-DCONFIG_SHIBA_RAM_TOUCH_IRQ=1')
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                         '-Wno-misleading-indentation', '-Wno-sign-compare',
                         *flags, str(c), '-o', str(exe)], check=True)
