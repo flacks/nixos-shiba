@@ -1474,7 +1474,7 @@ after the automatic reboot.
 python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --rndis "$work/transfers"
 ```
 
-**Hardware check pending.** The first run transferred control to TCPM
+The first run transferred control to TCPM
 and passed the replug echo. The 45-second RAM test window had already
 closed when PID 1 checked the wake counter before the devices stage.
 This profile now allows 300 seconds of uptime for the operator wait,
@@ -1482,6 +1482,26 @@ replug and PM tests. The 60-second watchdog and two-second wake timer
 are unchanged. A corrected boot with the cable left attached reached
 all nine watchdog reloads during the wait, then restarted normally at
 the 180-second timeout. Neither run reached managed device suspend.
+
+The next boot of the same corrected image passed. The phone recorded
+10,632 ms of carrier loss, registered a partner on the original CC pin
+and returned as a USB device and power sink. All five device PM cycles
+drained the TCPM worker and masked the alert before the I²C bus paused.
+The alert resumed after the bus was available. The last two timer
+attempts began after the previous 45-second cutoff.
+
+| Stage | Timer wake (ms) | Full state write (ms) | USB echo |
+| --- | ---: | ---: | ---: |
+| Device control | — | 5328 | 3 |
+| Platform control | — | 5491 | 4 |
+| Idle 1 | 2013 | 2386 | 5 |
+| Idle 2 | 2025 | 2398 | 6 |
+| Idle 3 | 2005 | 2374 | 7 |
+
+All eight fresh SSH connections used the same pinned host key and
+transferred 64 KiB in each direction. The seven read-only UFS checks
+passed. The cable stayed seated during sleep. This test does not
+exercise cable events during sleep or use the USB-C alert for wake.
 
 ## Wi-Fi PCIe host
 

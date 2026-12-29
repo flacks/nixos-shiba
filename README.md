@@ -150,6 +150,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   attached throughout those cycles. In the [replug test](docs/ram-sleep.md#physical-usb-replug-after-resume),
   Linux took over the port on the first unplug after the final wake.
   The same SSH host key authenticated a new connection after replug.
+  With [TCPM managing the port](docs/ram-sleep.md#suspend-with-a-managed-usb-c-sink)
+  before device suspend, USB SSH returned after both device PM controls
+  and all three timer wakes. The cable stayed attached during sleep.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
