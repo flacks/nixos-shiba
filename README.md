@@ -131,6 +131,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   two timer wakes. The [post-resume tap test](docs/ram-sleep.md#one-tap-after-the-second-wake)
   recorded one finger press and release across 40 valid frames on
   the Pixel. The timer woke Linux before the tap.
+  The [Goodix input test](docs/ram-sleep.md#goodix-input-across-suspend)
+  kept the Berlin driver bound across two more timer wakes. A tap
+  after resume produced six Linux input reports including a press
+  and release. The touchscreen powered down on driver removal.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

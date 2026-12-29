@@ -41,11 +41,13 @@ typedef int irqreturn_t;
 #define le32_to_cpu(value) (value)
 #define le16_to_cpu(value) (value)
 #define __le16_to_cpu(value) (value)
+#define IS_ENABLED(option) (option)
+#define check_format(fmt) assert(!CONFIG_SHIBA_RAM_TOUCH_INPUT || !strstr(fmt, "%*ph"))
 #define dev_warn_once(...) ((void)0)
-#define dev_warn_ratelimited(...) ((void)0)
+#define dev_warn_ratelimited(dev, fmt, ...) check_format(fmt)
 #define dev_err_ratelimited(...) ((void)0)
 #define dev_warn(...) ((void)0)
-#define dev_err(...) ((void)0)
+#define dev_err(dev, fmt, ...) check_format(fmt)
 #define dev_info(...) ((void)0)
 #define MT_TOOL_FINGER 0
 #define ABS_MT_TOUCH_MAJOR 0x30
@@ -160,6 +162,11 @@ static void frame(unsigned int stride, unsigned int contacts, bool corrupt)
     assert(map.reads == (contacts > 2 ? 2 : 1));
     assert(input.frames == (corrupt ? 0 : 1));
     assert(input.reported == (corrupt ? 0 : contacts));
+    if (corrupt) {
+        map.packet[6] ^= 1;
+        assert(goodix_berlin_irq(0, &cd) == IRQ_HANDLED);
+        assert(map.acks == 2 && !input.frames && !input.reported);
+    }
     if (!corrupt)
         for (unsigned int i = 0; i < contacts; i++) {
             assert(input.x[i] == 100 + i);
@@ -189,11 +196,12 @@ with tempfile.TemporaryDirectory(prefix='shiba-goodix-contacts-') as tmp:
     test = Path(tmp) / 'test.c'
     binary = Path(tmp) / 'test'
     test.write_text('\n'.join((prefix, definitions, functions, cases)))
-    subprocess.run(
-        ['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-         '-Wno-sign-compare', str(test), '-o', str(binary)],
-        check=True,
-    )
-    subprocess.run([str(binary)], check=True, cwd=tmp)
+    for ram in range(2 if 'CONFIG_SHIBA_RAM_TOUCH_INPUT' in source else 1):
+        subprocess.run(
+            ['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+             f'-DCONFIG_SHIBA_RAM_TOUCH_INPUT={ram}', '-Wno-sign-compare', str(test), '-o', str(binary)],
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True, cwd=tmp)
 
 print('Berlin IC-info bounds, compact and extended contacts, release and checksum passed')

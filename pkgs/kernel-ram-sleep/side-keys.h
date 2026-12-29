@@ -80,6 +80,9 @@ static bool keys_released(const unsigned char *caps, const unsigned char *down)
 	return true;
 }
 
+#ifdef SHIBA_RAM_TOUCH_INPUT
+#include "touch-input.h"
+#else
 /* This profile builds exactly one input device. Match the event node
  * through the bound platform driver before opening it on devtmpfs.
  */
@@ -105,6 +108,7 @@ static int keys_open(void)
 	}
 	return fd;
 }
+#endif
 
 #ifdef SHIBA_RAM_KEY_WAKE
 #include "power-wake.h"

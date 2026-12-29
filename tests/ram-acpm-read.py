@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the fixed PMIC transaction and the three awake-only read windows."""
+"""Check the awake PMIC reads and the input driver's final supply readback."""
 from pathlib import Path
 import re
 import runpy
@@ -13,7 +13,10 @@ provider = (kernel / 'drivers/soc/samsung/shiba-ram-acpm.c').read_text()
 pm = (kernel / 'drivers/soc/samsung/shiba-ram-s2idle.c').read_text()
 reg = (kernel / 'include/linux/mfd/samsung/s2mpg14.h').read_text()
 assert re.findall(r'pmic\.(\w+)\(', provider) == ['read_reg']
-assert re.findall(r'\b(regmap_\w+)\(', provider) == ['regmap_read'] * 3
+assert re.findall(r'\b(regmap_\w+)\(', provider) == ['regmap_read'] * 5
+assert re.findall(r'regmap_read\(test->(\w+), S2MPG14_(\w+),', provider) == [
+    ('pmic', 'PMIC_L4CTRL'), ('pmic', 'PMIC_L25CTRL'),
+    ('pmic', 'PMIC_L4CTRL'), ('pmic', 'PMIC_L25CTRL'), ('common', 'COMMON_CHIPID')]
 assert 'test->pmic = parent->regmap_pmic;' in provider
 assert 'dev_get_regmap(dev->parent, "common")' in provider
 assert 'of_platform_populate' not in provider
@@ -41,29 +44,56 @@ struct device_attribute;
 static unsigned int calls;
 static int error;
 static u8 revision = 3;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IRQ
+#define WINDOW_NS (52 * NSEC_PER_SEC)
+#else
+#define WINDOW_NS (30 * NSEC_PER_SEC)
+#endif
 #ifdef CONFIG_SHIBA_RAM_ACPM_MFD
 struct regmap { int unused; };
 static struct regmap common;
 #ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
 static struct regmap pmic;
-static unsigned int control[2] = {0xd2, 0x15};
 static unsigned int reads, expire, fail;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_INPUT
+static unsigned int control[2] = {0xfc, 0xec};
+static bool powered = true;
+static unsigned int input_checks;
+static bool shiba_ram_input_ready(unsigned int step, bool on)
+{
+    assert(shiba_ram_acpm_ready(step));
+    assert(on == (input_checks < 3));
+    assert(step == (on ? input_checks : 2));
+    assert(calls == step + 1 && reads == calls * 2);
+    ++input_checks;
+    return powered == on;
+}
+#else
+static unsigned int control[2] = {0xd2, 0x15};
+#endif
 #endif
 static int regmap_read(struct regmap *map, unsigned int reg, unsigned int *value)
 {
 #ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
     if (map == &pmic) {
         unsigned int index = reads % 2;
-        assert(reg == (index ? 0x43 : 0x2e) && calls == reads / 2 + 1);
+        assert(reg == (index ? 0x43 : 0x2e));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_INPUT
+        if (reads >= 6)
+            assert(reads < 8 && calls == 3 && input_checks == 4 && !powered);
+        else
+#endif
+            assert(calls == reads / 2 + 1);
+        assert(shiba_ram_acpm_ready(calls - 1));
         *value = control[index];
         ++reads;
         if (expire == reads + 1)
-            now = 30 * NSEC_PER_SEC;
+            now = WINDOW_NS;
         return fail == reads ? -ETIMEDOUT : 0;
     }
     assert(reads == calls * 2);
     if (expire == 1)
-        now = 30 * NSEC_PER_SEC;
+        now = WINDOW_NS;
 #endif
     assert(map == &common && reg == 0x0b);
     ++calls;
@@ -105,11 +135,24 @@ int main(int argc, char **argv)
     current = &other;
     assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && !calls);
     current = &pid1;
-    now = 30 * NSEC_PER_SEC;
+    now = WINDOW_NS;
     assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && !calls);
     now = NSEC_PER_SEC;
     for (unsigned int i = 0; i <= 2; ++i) {
         assert(shiba_ram_acpm_ready(i));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_INPUT
+        /* Even a stable but incorrect initial setting must be rejected. */
+        if (!i && !strncmp(argv[1], "on-", 3)) {
+            if (!strcmp(argv[1], "on-missing")) powered = false;
+            else if (!strcmp(argv[1], "on-mode4")) control[0] ^= 0x40;
+            else if (!strcmp(argv[1], "on-selector25")) control[1] ^= 1;
+            else assert(0);
+            assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && probe.failed);
+            assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0);
+            assert(!probe.step && calls == 1 && reads == 2);
+            return 0;
+        }
+#endif
         if (i == 1) {
             if (!strcmp(argv[1], "transport"))
                 error = -ETIMEDOUT;
@@ -126,7 +169,7 @@ int main(int argc, char **argv)
             }
         }
 #ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
-        if (i == 1 && strcmp(argv[1], "ok")) {
+        if (i == 1 && strcmp(argv[1], "ok") && strncmp(argv[1], "off-", 4)) {
             unsigned int count = 4;
             if (!strcmp(argv[1], "fail4")) { fail = 3; count = 3; }
             else if (!strcmp(argv[1], "fail25")) fail = 4;
@@ -151,9 +194,9 @@ int main(int argc, char **argv)
 #ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
         assert(reads == calls * 2);
 #endif
-        assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == i + 1);
         if (i == 2)
             break;
+        assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == i + 1);
         pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
         assert(!shiba_ram_acpm_ready(i));
         assert(!ram_begin());
@@ -177,15 +220,64 @@ int main(int argc, char **argv)
         }
     }
     assert(calls == 3 && !shiba_ram_acpm_ready(3));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_INPUT
+    /* No fourth chip ID request. A single post-unbind read consumes the
+     * last awake window even if either rail or the caller check fails.
+     */
+    assert(input_checks == 3 && reads == 6 && probe.step == 3 && !probe.failed);
+    unsigned int count = 8;
+    powered = false;
+    control[0] = 0x3c;
+    control[1] = 0x2c;
+    now = WINDOW_NS - 1;
+    if (!strcmp(argv[1], "off-bound")) { powered = true; count = 6; }
+    else if (!strcmp(argv[1], "off-caller")) { current = &other; count = 6; }
+    else if (!strcmp(argv[1], "off-suspend")) { pm_suspend_target_state = PM_SUSPEND_TO_IDLE; count = 6; }
+    else if (!strcmp(argv[1], "off-late")) { now = WINDOW_NS; count = 6; }
+    else if (!strcmp(argv[1], "off-fail4")) { fail = 7; count = 7; }
+    else if (!strcmp(argv[1], "off-fail25")) fail = 8;
+    else if (!strcmp(argv[1], "off-late4")) { expire = 8; count = 7; }
+    else if (!strcmp(argv[1], "off-late25")) expire = 9;
+    else if (!strcmp(argv[1], "off-mode4")) { control[0] ^= 0x40; count = 7; }
+    else if (!strcmp(argv[1], "off-mode25")) control[1] ^= 0x80;
+    else if (!strcmp(argv[1], "off-selector4")) { control[0] ^= 1; count = 7; }
+    else if (!strcmp(argv[1], "off-selector25")) control[1] ^= 1;
+    else assert(!strcmp(argv[1], "ok"));
+    text[0] = 0;
+    ssize_t ret = shiba_ram_acpm_id_show(&dev, NULL, text);
+    if (!strcmp(argv[1], "ok"))
+        assert(ret == 4 && !strcmp(text, "off\n"));
+    else
+        assert(ret < 0 && !text[0]);
+    assert(probe.failed && calls == 3 && reads == count);
+    current = &pid1;
+    now = 5 * NSEC_PER_SEC;
+    pm_suspend_target_state = PM_SUSPEND_ON;
+    powered = false;
+    assert(shiba_ram_acpm_ready(2));
+#endif
     assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == 3);
+#ifdef CONFIG_SHIBA_RAM_TOUCH_INPUT
+    assert(reads == count);
+#elif defined(CONFIG_SHIBA_RAM_TOUCH_RAILS)
+    assert(reads == 6);
+#endif
     return 0;
 }
 """
-for defines in ('', '#define CONFIG_SHIBA_RAM_ACPM_MFD 1\n'):
-    irq['run'](defines + code, ['ok', 'transport', 'firmware', 'id', 'irq'])
-irq['run']('#define CONFIG_SHIBA_RAM_ACPM_MFD 1\n#define CONFIG_SHIBA_RAM_TOUCH_RAILS 1\n' + code,
-           ['ok', 'transport', 'firmware', 'id', 'irq', 'fail4', 'fail25', 'late-id', 'late4',
-            'late25', 'mode4', 'mode25', 'selector4', 'selector25'])
+mfd = '#define CONFIG_SHIBA_RAM_ACPM_MFD 1\n'
+rails = mfd + '#define CONFIG_SHIBA_RAM_TOUCH_RAILS 1\n'
+tap = rails + '#define CONFIG_SHIBA_RAM_TOUCH_IRQ 1\n'
+cases = ['ok', 'transport', 'firmware', 'id', 'irq']
+for defines in ('', mfd):
+    irq['run'](defines + code, cases)
+rail_faults = ['fail4', 'fail25', 'late4', 'late25', 'mode4', 'mode25', 'selector4', 'selector25']
+cases += ['late-id', *rail_faults]
+for defines in (rails, tap):
+    irq['run'](defines + code, cases)
+irq['run'](tap + '#define CONFIG_SHIBA_RAM_TOUCH_INPUT 1\n' + code,
+           cases + ['on-missing', 'on-mode4', 'on-selector25', 'off-bound', 'off-caller',
+                    'off-suspend', 'off-late'] + ['off-' + fault for fault in rail_faults])
 
 # Only suppress selection of the known, unused SMPL_WARN mux in the RAM test.
 adapter = (kernel / 'drivers/i2c/busses/i2c-shiba-acpm.c').read_text()

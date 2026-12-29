@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 34):
+        for profile in range(1, 35):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -484,6 +484,12 @@ class BootReleases(unittest.TestCase):
                     touch_power=True, touch_release=True, touch_identity=True)
         self.assertEqual(version(**base), 32)
         self.assertEqual(version(**base, touch_irq=True), 33)
+        driver = base | dict(touch_irq=True, touch_input=True)
+        self.assertEqual(version(**driver), 34)
+        for flags in (dict(touch_irq=False), dict(touch_identity=False), dict(acpm_mfd=False),
+                      dict(power_wake=False), dict(spi_host=False), dict(wlan_stop=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(driver | flags))
         for flags in (dict(touch_identity=False), dict(touch_release=False), dict(touch_consumer=False),
                       dict(acpm_read=True), dict(spi_host=False), dict(device_sleep=False), dict(wlan_stop=True)):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
@@ -522,6 +528,61 @@ class BootReleases(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 check(path + identity + extra, **flags)
 
+    def test_touch_input_config(self):
+        check = packer["check_spi_host"]
+        enabled = {"SPI", "SPI_MASTER", "SPI_S3C64XX", "SPI_DYNAMIC", "EXYNOS_USI",
+                   "INPUT_TOUCHSCREEN", "TOUCHSCREEN_GOODIX_BERLIN_CORE", "TOUCHSCREEN_GOODIX_BERLIN_SPI"}
+        check(enabled, touch_input=True)
+        with self.assertRaises(ValueError):
+            check(enabled)
+        for name in enabled:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name}, touch_input=True)
+        for name in ("SPI_SPIDEV", "SPI_GPIO", "TOUCHSCREEN_GOODIX_BERLIN_I2C"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name}, touch_input=True)
+
+        fragment = ROOT / "pkgs/kernel-ram-sleep/touch-input.config"
+        self.assertEqual(fragment.read_text().splitlines(), [
+            "CONFIG_INPUT_TOUCHSCREEN=y", "CONFIG_TOUCHSCREEN_GOODIX_BERLIN_CORE=y",
+            "CONFIG_TOUCHSCREEN_GOODIX_BERLIN_SPI=y", "CONFIG_SHIBA_RAM_TOUCH_INPUT=y"])
+        self.assertEqual(fragment.with_name("no-touch-input.config").read_text().splitlines(),
+                         ["# CONFIG_INPUT_TOUCHSCREEN is not set"])
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for present, requested, irq in ((False, True, True), (True, False, True), (True, True, False)):
+                (build / ".config").write_text(fragment.read_text() if present else "")
+                with self.subTest(present=present, requested=requested, irq=irq), self.assertRaisesRegex(
+                        ValueError, "RAM touch input configuration"):
+                    packer["verify"](build, build / "init", touch_irq=irq, touch_input=requested)
+
+    def test_touch_input_init(self):
+        check = packer["check_consumer_init"]
+        flags = dict(touch_consumer=True, touch_reset=True, touch_power=True,
+                     touch_release=True, touch_identity=True, touch_irq=True)
+        markers = (b"/sys/bus/spi/drivers/goodix-berlin-spi/%s\0",
+                   b"/sys/bus/spi/drivers/goodix-berlin-spi/unbind\0",
+                   b"Goodix Berlin Capacitive TouchScreen\0", b"/dev/input/%s\0",
+                   b"shiba-ram-init: input step=%u goodix=1 keys=1\n\0",
+                   b"shiba-ram-init: input ready step=2\n\0",
+                   b"shiba-ram-init: input tap reports=%u press=1 release=1\n\0",
+                   b"shiba-ram-init: input unbound\n\0", b"off\n\0",
+                   b"/sys/class/input\0", b"%s/device/device\0", b"/sys/dev/char/%u:%u\0")
+        data = b"".join(markers)
+        check(data, **flags, touch_input=True)
+        with self.assertRaises(ValueError):
+            check(data, **flags)
+        for marker in markers:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                check(data.replace(marker, b""), **flags, touch_input=True)
+        for extra in (b"shiba-ram-consumer", b"tap-off\n\0", b"identity-off\n\0",
+                      b"/dev/input/event0\0", b"/sys/class/input/event1\0"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                check(data + extra, **flags, touch_input=True)
+
     def test_spi_inventory(self):
         check = packer["check_spi_init"]
         path = b"/sys/bus/spi/devices\0"
@@ -546,9 +607,9 @@ class BootReleases(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](34)
+            packer["ram_releases"](35)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep34"), last],
+                      [first.replace("sleep13", "sleep35"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

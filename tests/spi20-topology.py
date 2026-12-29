@@ -2,7 +2,7 @@
 
 Every construction call is faulted in turn; no partial topology may unlock
 the SPI adapter. Arguments: path to the linux-shiba checkout [--require-consumer]
-[--require-identity] [--require-irq].
+[--require-identity] [--require-irq] [--require-input].
 """
 from pathlib import Path
 import hashlib
@@ -15,12 +15,15 @@ source = '\n'.join(line for line in raw.splitlines() if not line.startswith('#in
 has_consumer = '#ifdef CONFIG_SHIBA_RAM_TOUCH_CONSUMER' in source
 has_identity = 'CONFIG_SHIBA_RAM_TOUCH_IDENTITY' in source
 has_irq = 'CONFIG_SHIBA_RAM_TOUCH_IRQ' in source
+has_input = 'CONFIG_SHIBA_RAM_TOUCH_INPUT' in source
 if '--require-consumer' in sys.argv[2:] and not has_consumer:
     raise SystemExit('Missing RAM touch consumer topology')
 if '--require-identity' in sys.argv[2:] and not (has_consumer and has_identity):
     raise SystemExit('Missing RAM touch identity topology')
 if '--require-irq' in sys.argv[2:] and not (has_consumer and has_identity and has_irq):
     raise SystemExit('Missing RAM touch IRQ topology')
+if '--require-input' in sys.argv[2:] and not (has_consumer and has_identity and has_irq and has_input):
+    raise SystemExit('Missing RAM touch input topology')
 
 prefix = r"""
 #include <assert.h>
@@ -42,6 +45,7 @@ typedef unsigned long resource_size_t;
 #define IRQ_TYPE_EDGE_FALLING 2
 #define U16_MAX UINT16_MAX
 #define IS_ENABLED(option) (option)
+#define CONFIG_SHIBA_RAM_SPI_HOST consumer
 #define CONFIG_SHIBA_TOUCH_PROBE (!consumer && fault != 23)
 #define CONFIG_TOUCHSCREEN_GOODIX_BERLIN_SPI berlin_input
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
@@ -301,8 +305,8 @@ static void seed(void) {
     if (fault != 55) seed_u(8, "spi-max-frequency", fault == 33 ? 1000000 : 10000000);
     if (fault != 64 && fault != 75) seed_u(8, "goodix,irq-flags", fault == 30 ? 1 : 2);
     if (fault == 74) prop(n + 8, "goodix,irq-flags")->count = 2;
-    seed_u(8, "goodix,panel-max-x", fault == 31 ? 0 : 1079);
-    seed_u(8, "goodix,panel-max-y", fault == 32 ? 65536 : 2399);
+    if (fault != 79) seed_u(8, "goodix,panel-max-x", fault == 31 ? 0 : fault == 81 ? 719 : 1079);
+    if (fault != 80) seed_u(8, "goodix,panel-max-y", fault == 32 ? 65536 : fault == 81 ? 1599 : 2399);
     n[13].name = "gpn0";
     n[13].phandle = fault == 29 || fault == 77 ? 0x5c0 : 0x5bf;
     if (fault == 76) n[13].phandle = 0;
@@ -374,11 +378,11 @@ static void run(void) {
     seed();
     int ret = -1;
     if (!setjmp(panic_env)) ret = shiba_spi20_adapter_init();
-    /* Only the tap profile adds an IRQ to the RAM SPI consumer. */
+    /* The input profile consumes the same IRQ as the raw tap probe plus panel sizes. */
     bool accepted = fault == 0;
     if (touch_irq)
-        accepted |= fault == 27 || fault == 31 || fault == 32 ||
-                    fault == 58 || fault == 59 || fault == 77;
+        accepted |= fault == 27 || (!berlin_input && (fault == 31 || fault == 32)) ||
+                    fault == 58 || fault == 59 || fault == 77 || fault == 81;
     else if (identity)
         accepted |= fault == 21 || fault == 27 || (fault >= 29 && fault <= 32) ||
                     fault == 34 || fault == 58 || fault == 59 || fault == 64;
@@ -408,8 +412,14 @@ static void run(void) {
             if (identity) {
                 assert(!n[16].name && !n[16].count);
                 assert(node->parent == n + 5 && !strcmp(node->name, "touch@0"));
-                assert(node->count == 6 + touch_irq && !prop(node, "irq-gpios") &&
+                assert(node->count == 6 + touch_irq + 2 * berlin_input && !prop(node, "irq-gpios") &&
                        !prop(node, "interrupts") && !prop(node, "interrupt-parent"));
+                if (berlin_input) {
+                    assert(of_property_count_u32_elems(node, "touchscreen-size-x") == 1);
+                    assert(of_property_count_u32_elems(node, "touchscreen-size-y") == 1);
+                    assert(prop(node, "touchscreen-size-x")->u[0] == (fault == 81 ? 720 : 1080));
+                    assert(prop(node, "touchscreen-size-y")->u[0] == (fault == 81 ? 1600 : 2400));
+                }
                 struct property *irq = prop(node, "interrupts-extended");
                 if (touch_irq)
                     assert(irq && irq->type == 1 && irq->count == 4 &&
@@ -429,7 +439,7 @@ static void run(void) {
                 assert(node->parent == n && !strcmp(node->name, "shiba-ram-consumer"));
                 assert(node->count == 4);
             }
-            assert(of_device_is_compatible(node, "google,shiba-ram-consumer"));
+            assert(of_device_is_compatible(node, berlin_input ? "goodix,gt9916" : "google,shiba-ram-consumer"));
             struct property *reset = prop(node, "reset-gpios");
             assert(reset && reset->count == 3 && reset->u[0] == n[14].phandle &&
                    reset->u[1] == 2 && reset->u[2] == GPIO_ACTIVE_LOW);
@@ -499,8 +509,9 @@ int main(int argc, char **argv) {
     fault = atoi(argv[1]);
     fail_op = (unsigned int)atoi(argv[2]);
     bool count = !strcmp(argv[3], "count");
-    berlin_input = !strcmp(argv[4], "input");
-    touch_irq = !strcmp(argv[4], "irq");
+    bool ram_input = !strcmp(argv[4], "ram-input");
+    berlin_input = ram_input || !strcmp(argv[4], "input");
+    touch_irq = ram_input || !strcmp(argv[4], "irq");
     identity = touch_irq || !strcmp(argv[4], "identity");
     consumer = identity || !strcmp(argv[4], "consumer");
     run();
@@ -523,6 +534,7 @@ with tempfile.TemporaryDirectory(prefix='shiba-spi-topology-') as tmp:
         ('consumer', (*range(1, 23), 24, *range(35, 55))),
         ('identity', (*range(1, 23), *range(24, 66))),
         ('irq', (*range(1, 23), *range(24, 79))),
+        ('ram-input', (*range(1, 23), *range(24, 82))),
     ):
         if profile == 'consumer' and not has_consumer:
             continue  # Older installed kernel pins lack the RAM-only consumer.
@@ -530,13 +542,17 @@ with tempfile.TemporaryDirectory(prefix='shiba-spi-topology-') as tmp:
             continue
         if profile == 'irq' and not has_irq:
             continue
+        if profile == 'ram-input' and not has_input:
+            continue
         flags = []
-        if profile in ('consumer', 'identity', 'irq'):
+        if profile in ('consumer', 'identity', 'irq', 'ram-input'):
             flags.append('-DCONFIG_SHIBA_RAM_TOUCH_CONSUMER=1')
-        if profile in ('identity', 'irq'):
+        if profile in ('identity', 'irq', 'ram-input'):
             flags.append('-DCONFIG_SHIBA_RAM_TOUCH_IDENTITY=1')
-        if profile == 'irq':
+        if profile in ('irq', 'ram-input'):
             flags.append('-DCONFIG_SHIBA_RAM_TOUCH_IRQ=1')
+        if profile == 'ram-input':
+            flags.append('-DCONFIG_SHIBA_RAM_TOUCH_INPUT=1')
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                         '-Wno-misleading-indentation', '-Wno-sign-compare',
                         *flags, str(c), '-o', str(exe)], check=True)

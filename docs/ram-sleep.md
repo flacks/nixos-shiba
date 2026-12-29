@@ -58,6 +58,8 @@ The [identity test](#reading-the-touchscreen-identity) reads the
 controller's version record once per interval and compares the replies.
 The [tap test](#one-tap-after-the-second-wake) adds the touchscreen's
 runtime interrupt and checks a press and release after the second wake.
+The [Goodix input test](#goodix-input-across-suspend) checks the same
+tap through the Berlin driver and the Linux input subsystem.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -74,7 +76,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 33 enable read-only block devices and still exclude
+Profiles 21 through 34 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -936,6 +938,59 @@ been green for one second, then briefly tap the center with one finger
 and lift it. The RAM image restarts automatically. Check the capture
 with `python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
 
+## Goodix input across suspend
+
+Profile 34 binds the Goodix Berlin SPI driver used on the installed
+system. This RAM kernel adds checks around its power callbacks and
+limits the SPI target and messages. It keeps the two timer wakes,
+read-only UFS and display checks from profile 33. Wi-Fi and USB data
+stay disabled in RAM.
+
+On the Pixel the touchscreen registered first and the side keys
+second. The same open input devices survived both timer wakes.
+One physical tap after the second wake produced six evdev reports
+including a press and release. All three 4 KiB storage reads matched.
+
+| Wake | Timer interval | Suspend round trip | Brightness | Redraw |
+| --- | ---: | ---: | --- | --- |
+| 1 | 2027 ms | 2506 ms | 1432 → 0 → 1432 | Blue |
+| 2 | 2003 ms | 2478 ms | 1432 → 0 → 1432 | Green |
+
+The input driver controls both supplies and the active-low reset GPIO.
+The test checks the powered state after probe and both resumes. It
+requires reset low and both supplies disabled before the SPI host
+suspends. During shutdown the analog supply must read disabled before
+VDDIO can be turned off. On unbind, PID 1 requires the driver links to
+disappear and requests one last read of both control registers.
+On each transition the powered registers read `0xfc` and `0xec`.
+They returned to `0x3c` and `0x2c` on both suspends and final unbind.
+
+PID 1 identifies the GPIO keys and touchscreen by their device parents.
+It holds the same two evdev files across both sleeps, checks that every
+touch slot is idle and rejects pending input. After the second wake,
+the green screen is the cue for one finger press and release within
+35 seconds. The test checks tracking ID and `BTN_TOUCH` transitions
+at report boundaries. It records a report count without coordinates.
+The timer wakes the phone. This test does not establish wake by touch.
+
+The final watchdog sample had 57 seconds left before the tap
+window opened. The serial checker verifies that the counter kept
+running between resume and this sample. Removing or duplicating each
+of 25 input, SPI and watchdog records failed validation in all 50 cases.
+The phone then booted confirmed B and unlocked automatically. Phosh,
+wvkbd, USB echo and Wi-Fi DNS and HTTPS passed the return checks.
+Slot flags and all 36 boot ranges matched the preflight readings.
+
+```sh
+python3 -IB tests/spi20-topology.py "$linux" --require-input
+python3 -IB tests/goodix-berlin-contacts.py "$linux"
+python3 -IB tests/ram-acpm-read.py "$linux"
+python3 -IB tests/ram-input-policy.py "$linux"
+python3 -IB tests/ram-touch-input.py
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --touch-input "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
 ## Read-only UFS setup
 
 The [fourth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/b6309b8e66a6b2d41c52a6bae335a520fa155972/drivers/ufs/core/ufshcd.c)
@@ -1419,6 +1474,7 @@ Use the kernel revision and builder option for the desired test.
 | Touchscreen reset release, 7.3.11 | `afc8187069dcb64cf494ea3c76044c56795f2f0b` | `--touch-release` |
 | Touchscreen identity, 7.3.11 | `372b26ab74e32a984269a3551335a488e01c454f` | `--touch-identity` |
 | Post-resume tap, 7.3.11 | `8cc52541f3a185169f2b8a8b47dc21dc1d661a30` | `--touch-irq` |
+| Goodix input across suspend, 7.3.11 | `a3e53fd8138f5bab4cfd64c8763e5dc1ee4834b1` | `--touch-input` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1527,7 +1583,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–33 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–34 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1626,7 +1682,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 33 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 34 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1657,6 +1713,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Touchscreen reset release | 3,309,568 | `57d3a65c3650186b6107c3102c54a026cfd9264192452ff5c4c72105c00d366c` |
 | Touchscreen identity | 3,313,664 | `9bfe1e29b65fd1f0eba2bd27baef092c12c9495840438db49839b6db129fab26` |
 | Post-resume tap | 3,317,760 | `061af807fa8ee0fa4a5362991f1180ff70ddb84ac0ee3dd467ff37c98375995e` |
+| Goodix input across suspend | 3,321,856 | `7b3374eee1abe7ccdab786ceea5d8bd27b36707c6e9b5410bec80ff087ce04e7` |
 
 ## Handset results
 
@@ -1675,7 +1732,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–33 it also checks the duration
+restart. For profiles 2–13 and 16–34 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

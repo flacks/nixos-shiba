@@ -19,6 +19,7 @@ touch_power=0
 touch_release=0
 touch_identity=0
 touch_irq=0
+touch_input=0
 kernel_flags=()
 options=()
 defines=()
@@ -27,10 +28,14 @@ case ${1-} in
     --pinctrl) version=3 ;;
     # Keys share either the isolated pinctrl or the read-only device sleep profile.
     --side-keys) version=3; side_keys=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1) ;;
-    --power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq)
+    --power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input)
         version=3
         if [[ $1 != --power-wake ]]; then version=6; fi
-        if [[ $1 == --touch-irq ]]; then
+        if [[ $1 == --touch-input ]]; then
+            touch_input=1
+            defines+=(-DSHIBA_RAM_TOUCH_INPUT=1)
+        fi
+        if [[ $1 == --touch-irq ]] || (( touch_input )); then
             touch_irq=1
             defines+=(-DSHIBA_RAM_TOUCH_IRQ=1)
         fi
@@ -154,7 +159,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -254,6 +259,11 @@ if (( version >= 3 )); then
     cat "$src/pinctrl.config" >>seed
     if (( spi_host )); then
         cat "$src/spi-host.config" >>seed
+        if (( touch_input )); then
+            cat "$src/touch-input.config" >>seed
+        else
+            cat "$src/no-touch-input.config" >>seed
+        fi
         if (( acpm_read )); then cat "$src/acpm.config" >>seed; fi
         if (( acpm_mfd )); then cat "$src/acpm-mfd.config" >>seed; fi
         if (( touch_rails )); then cat "$src/touch-rails.config" >>seed; fi
@@ -307,6 +317,7 @@ if (( side_keys )); then
         if (( touch_release )); then profile_id=31; fi
         if (( touch_identity )); then profile_id=32; fi
         if (( touch_irq )); then profile_id=33; fi
+        if (( touch_input )); then profile_id=34; fi
         echo CONFIG_SHIBA_RAM_KEY_WAKE=y >>seed
     fi
 fi

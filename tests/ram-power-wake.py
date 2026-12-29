@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), *range(21, 34)):
+for profile in (*range(1, 20), *range(21, 35)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -738,4 +738,95 @@ for bad in ("Warning: unexpected interrupt", "GPN0-0: probe failed", "irq 42: no
             "input: Goodix Berlin Capacitive TouchScreen", "shiba-ram-acpm: blocked PMIC update"):
     rejects(tap[:1] + [bad] + tap[1:])
     rejects(tap[:-2] + [bad] + tap[-2:])
-print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")
+
+
+def input_trace(reports=2, touch=1, deferred=False):
+    """The SPI driver stays bound over both sleeps. Only the final unbind tears it down."""
+    lines = []
+    step = 0
+    screen = ("input: Goodix Berlin Capacitive TouchScreen as /devices/platform/111d00c0.usi/"
+              f"111d0000.spi/spi_master/spi23/spi23.0/input/input{touch}")
+    keys = f"input: gpio_keys as /devices/platform/gpio_keys/input/input{1 - touch}"
+    goodix = "goodix-berlin-spi spi23.0: "
+
+    def on():
+        return f"shiba-ram-input: on step={step} reset=1 ldo4=0xfc ldo25=0xec"
+
+    def off():
+        return f"shiba-ram-input: off step={step} reset=0 ldo4=0x3c ldo25=0x2c"
+
+    for line in provider:
+        if line == "shiba-ram-init: start":
+            lines.append("shiba-ram-irq: GPN0-0 parent installed")
+            if touch:
+                lines.append(keys)
+            if deferred:
+                lines.append(line)
+            lines += [goodix + "Shiba SPI20 divider active reg=1234567f ipclk=24960000 sck=6240000",
+                      goodix + "Shiba SPI20 divider restored reg=12345670", on(),
+                      goodix + "IC info 199 bytes, touch data at 0x10308, 14 bytes per contact", screen]
+            if not touch:
+                lines.append(keys)
+            if deferred:
+                continue
+        if line == "shiba-ram-spi: host suspended":
+            lines.append(off())
+        lines.append(line.replace("sleep27", "sleep34").replace("devices=0", "devices=1")
+                     .replace("0x3c", "0xfc").replace("0x2c", "0xec"))
+        if line == "shiba-ram-spi: host resumed":
+            step += 1
+            lines.append(on())
+        if line.startswith("shiba-ram-init: acpm "):
+            lines.append(f"shiba-ram-init: input step={step} goodix=1 keys=1")
+            if step == 2:
+                previous = next(x for x in reversed(lines) if x.startswith(DRIVER + "SHIBA_WDT_SAMPLE "))
+                ns, count, _ = SERIAL["core_sample"](iter([previous.removeprefix(DRIVER)]))
+                count -= ticks(100)
+                left = count * 176 * 128 // 24576000
+                lines.append(DRIVER + f"SHIBA_WDT_SAMPLE boottime_ns={ns + 100_000_000} "
+                             f"pid=1 frequency=24576000 control=0001af39 count={count} timeleft={left} valid=1")
+                lines += ["shiba-ram-init: input ready step=2",
+                          f"shiba-ram-init: input tap reports={reports} press=1 release=1",
+                          off(), "shiba-ram-init: input unbound"]
+    return lines
+
+
+for count, touch, deferred in ((2, 0, False), (256, 1, False), (38, 1, True)):
+    goodix = input_trace(count, touch, deferred)
+    assert parse(goodix) == dict(parse(provider), spi_devices=1, ldo4_mode=3, ldo25_mode=3,
+                                 spi_divider_pairs=1, touch_irq_parents=1, goodix_pm_cycles=2,
+                                 touch_input_checks=3, touch_tap_reports=count,
+                                 touch_tap_presses=1, touch_tap_releases=1, touch_unbinds=1)
+for count in (0, 1, 257, -1, "02", "2 ", "18446744073709551616"):
+    rejects(input_trace(count))
+budget = goodix.index("shiba-ram-init: input ready step=2") - 1
+rejects(goodix[:budget] + goodix[budget + 1:])
+rejects(goodix[:budget + 1] + goodix[budget:])
+for bad in (goodix[budget].replace("valid=1", "valid=0"),
+            goodix[budget].split("count=")[0] + "count=65440 timeleft=59 valid=1"):
+    rejects(goodix[:budget] + [bad] + goodix[budget + 1:])
+for i, line in enumerate(goodix):
+    if line.startswith(("shiba-ram-input:", "shiba-ram-init: input ", "input: ",
+                        "shiba-ram-irq:", "goodix-berlin-spi ")):
+        rejects(goodix[:i] + goodix[i + 1:])
+        rejects(goodix[:i] + [line] + goodix[i:])
+        if line.startswith(("shiba-ram-input:", "shiba-ram-init: input ", "goodix-berlin-spi ")):
+            rejects(goodix[:i - 1] + [line, goodix[i - 1]] + goodix[i + 1:])
+for old, new in (("sleep34", "sleep33"), ("input/input1", "input/input0"),
+                 ("input/input1", "input/input2"), ("spi_master/spi23", "spi_master/spi24"),
+                 ("goodix-berlin-spi", "shiba-ram-consumer"), ("0x10308", "0x10318"),
+                 ("14 bytes", "8 bytes"), ("199 bytes", "192 bytes"), ("GPN0-0", "GPN0-1"),
+                 ("0xfc", "0x3c"), ("0xec", "0x2c"), ("0x2c", "0xec"), ("0x3c", "0xfc"),
+                 ("reset=0", "reset=1"), ("on step=2", "on step=1"), ("off step=1", "off step=0"),
+                 ("goodix=1", "goodix=0"), ("keys=1", "keys=2"), ("12345670", "12345671"),
+                 ("6240000", "6240001"), ("input ready step=2", "input ready step=1"),
+                 ("press=1", "press=0"), ("release=1", "release=2"), ("devices=1", "devices=0")):
+    assert any(old in line for line in goodix)
+    rejects([line.replace(old, new) for line in goodix])
+for bad in ("input: unexpected", "shiba-ram-consumer: step=0", "WARNING: CPU: 0",
+            "goodix-berlin-spi spi23.0: touch head checksum error",
+            "GPP21-2: reset toggled", "irq 42: nobody cared", "gpio-keys gpio_keys: failed",
+            "GPN0-0: probe failed", "shiba-ram-acpm: blocked PMIC update"):
+    rejects(goodix[:1] + [bad] + goodix[1:])
+    rejects(goodix[:-2] + [bad] + goodix[-2:])
+print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and input checks.")

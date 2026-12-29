@@ -321,7 +321,14 @@ int main(void)
 	logfd = open("/dev/kmsg", O_WRONLY);
 	if (logfd >= 0) {
 		dprintf(logfd, "<5>shiba-ram-init: start\n");
+#ifdef SHIBA_RAM_TOUCH_INPUT
+		/* Always release the bound device, including after a failed tap. */
+		bool ok = run();
+		ok = touch_unbind() && ok;
+		dprintf(logfd, "<5>shiba-ram-init: result=%s\n", ok ? "pass" : "fail");
+#else
 		dprintf(logfd, "<5>shiba-ram-init: result=%s\n", run() ? "pass" : "fail");
+#endif
 	}
 	sleep(1);
 	reboot(RB_AUTOBOOT);

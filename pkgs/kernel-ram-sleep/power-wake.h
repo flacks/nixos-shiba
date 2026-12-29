@@ -143,7 +143,11 @@ static bool check_side_keys(int watchdog)
 {
 	if (!keys_runtime_only(KEYS_WAKEUP))
 		return false;
+#ifdef SHIBA_RAM_TOUCH_INPUT
+	int fd = input_keys;
+#else
 	int fd = keys_open();
+#endif
 
 	if (fd < 0)
 		return false;
@@ -158,7 +162,9 @@ static bool check_side_keys(int watchdog)
 	ok = keys_runtime_only(KEYS_WAKEUP) && ok && key_pair(fd, KEY_POWER, now_ms()) &&
 	     no_key_pending(fd) && check_power_irq();
 #endif
+#ifndef SHIBA_RAM_TOUCH_INPUT
 	close(fd);
+#endif
 #if defined(SHIBA_RAM_DISPLAY) && !defined(SHIBA_RAM_SPI_HOST)
 	if (ok)
 		sleep(6); /* Leave the final frame visible before the automatic restart. */

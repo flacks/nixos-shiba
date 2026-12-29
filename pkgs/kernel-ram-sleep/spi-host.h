@@ -24,9 +24,20 @@
 #ifndef SHIBA_RAM_TOUCH_RELEASE
 #error "Touch identity requires the reset release profile"
 #endif
+#ifdef SHIBA_RAM_TOUCH_INPUT
+#ifndef SHIBA_RAM_TOUCH_IRQ
+#error "Input requires the Goodix IRQ profile"
+#endif
+#define SPI_DRIVER "/sys/bus/spi/drivers/goodix-berlin-spi"
+static char touch_target[32];
+static struct stat touch_spi;
+static bool touch_devices(unsigned int step);
+static bool touch_checkpoint(unsigned int step);
+#else
 #define SPI_DRIVER "/sys/bus/spi/drivers/shiba-ram-consumer"
 static char touch_attr[128];
 #define TOUCH_CONSUMER touch_attr
+#endif
 
 static bool same_spi_node(const struct stat *node, int dir, const char *path)
 {
@@ -46,10 +57,16 @@ static bool spi_target(int dir, const char *master, unsigned int step)
 	if (n < 0 || (size_t)n >= sizeof(target) || fstatat(dir, master, &controller, 0))
 		return false;
 	snprintf(bound, sizeof(bound), SPI_DRIVER "/%s", target);
+#ifdef SHIBA_RAM_TOUCH_INPUT
+	if (!step)
+		for (int i = 0; i < 300 && access(bound, F_OK); ++i)
+			usleep(10000);
+#else
 	snprintf(touch_attr, sizeof(touch_attr), SPI_DRIVER "/%s/shiba_ram_consumer", target);
 	if (!step)
 		for (int i = 0; i < 100 && access(touch_attr, F_OK); ++i)
 			usleep(10000);
+#endif
 	if (stat(SPI_DRIVER, &driver) || stat(bound, &device))
 		return false;
 
@@ -79,7 +96,15 @@ static bool spi_target(int dir, const char *master, unsigned int step)
 			break;
 	}
 	closedir(devices);
+#ifdef SHIBA_RAM_TOUCH_INPUT
+	if (ok && !step) {
+		memcpy(touch_target, target, n + 1);
+		touch_spi = device;
+	}
+	return ok && !strcmp(touch_target, target) && same_spi_node(&touch_spi, AT_FDCWD, bound);
+#else
 	return ok;
+#endif
 }
 #else
 #define TOUCH_CONSUMER "/sys/bus/platform/drivers/shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer"
@@ -144,6 +169,12 @@ static bool check_spi_host(unsigned int step)
 	dprintf(logfd, "<5>shiba-ram-init: spi step=%u hosts=1 devices=0\n", step);
 #endif
 #ifdef SHIBA_RAM_ACPM_READ
+#ifdef SHIBA_RAM_TOUCH_INPUT
+	if (!touch_devices(step)) {
+		dprintf(logfd, "<5>shiba-ram-init: input inventory failed step=%u\n", step);
+		return false;
+	}
+#endif
 #ifdef SHIBA_RAM_ACPM_MFD
 	/* Wait for the asynchronous parent probe without consuming a read. */
 	if (!step)
@@ -156,7 +187,9 @@ static bool check_spi_host(unsigned int step)
 #ifdef SHIBA_RAM_TOUCH_PROVIDER
 	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match rails=match provider=2\n", step);
 #ifdef SHIBA_RAM_TOUCH_CONSUMER
-#ifdef SHIBA_RAM_TOUCH_IDENTITY
+#ifdef SHIBA_RAM_TOUCH_INPUT
+	return touch_checkpoint(step);
+#elif defined(SHIBA_RAM_TOUCH_IDENTITY)
 #ifdef SHIBA_RAM_TOUCH_IRQ
 	if (step > 2 || !read_attr(TOUCH_CONSUMER, step == 2 ? "tap-off\n" : "identity-off\n"))
 #else
