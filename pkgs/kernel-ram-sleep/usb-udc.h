@@ -18,6 +18,17 @@
 #define UDC_CLASS "/sys/class/udc"
 #define UDC UDC_CLASS "/11210000.usb"
 
+#ifdef SHIBA_RAM_USB_RNDIS
+#ifdef SHIBA_RAM_USB_LOOPBACK
+#error "The RNDIS and Gadget Zero checks require separate boots"
+#endif
+#define UDC_WAIT_MS 6000
+#define UDC_FUNCTION "g1\n"
+#elif defined(SHIBA_RAM_USB_LOOPBACK)
+#define UDC_WAIT_MS 5000
+#define UDC_FUNCTION "zero\n"
+#endif
+
 /* Keep device identity across suspend, including the dynamically allocated
  * gadget and PHY devices. A replacement at the same path is a failure.
  */
@@ -114,12 +125,20 @@ static bool udc_inventory(unsigned int step)
 #ifdef SHIBA_RAM_USB_LOOPBACK
 	       udc_node(&zero, "/sys/bus/gadget/drivers/zero", !step) &&
 	       udc_node(&zero, UDC "/gadget/driver", false);
+#elif defined(SHIBA_RAM_USB_RNDIS)
+	       /* Save the unbound device first, then check usb0 belongs to it. */
+	       (step ? udc_node(&gadget, "/sys/class/net/usb0/device", false) :
+		       lstat(UDC "/gadget/driver", &st) < 0 && errno == ENOENT);
 #else
 	       lstat(UDC "/gadget/driver", &st) < 0 && errno == ENOENT;
 #endif
 }
 
-#ifdef SHIBA_RAM_USB_LOOPBACK
+#ifdef SHIBA_RAM_USB_RNDIS
+#include "usb-rndis.h"
+#endif
+
+#ifdef UDC_WAIT_MS
 /* Allow host enumeration after each wake. Transient states are expected,
  * so keep the console quiet until the deadline or a configured device.
  */
@@ -130,7 +149,7 @@ static bool udc_configured(void)
 
 	if (start < 0)
 		return false;
-	for (int i = 0; i < 500; ++i) {
+	for (int i = 0; i < UDC_WAIT_MS / 10; ++i) {
 		char buf[sizeof(expected)];
 		int fd = open(UDC "/state", O_RDONLY);
 		ssize_t n = -1;
@@ -140,11 +159,11 @@ static bool udc_configured(void)
 			close(fd);
 		}
 		long elapsed = now_ms() - start;
-		if (elapsed < 0 || elapsed >= 5000)
+		if (elapsed < 0 || elapsed >= UDC_WAIT_MS)
 			break;
 		if (n == (ssize_t)sizeof(expected) - 1 && !memcmp(buf, expected, n))
 			return true;
-		if (elapsed >= 4990 || usleep(10000))
+		if (elapsed >= UDC_WAIT_MS - 10 || usleep(10000))
 			break;
 	}
 	return false;
@@ -153,7 +172,7 @@ static bool udc_configured(void)
 
 static bool check_udc(unsigned int step)
 {
-#ifdef SHIBA_RAM_USB_LOOPBACK
+#ifdef UDC_WAIT_MS
 	if (!udc_configured()) {
 		dprintf(logfd, "<5>shiba-ram-init: UDC configuration failed step=%u\n", step);
 		return false;
@@ -164,18 +183,22 @@ static bool check_udc(unsigned int step)
 		for (int i = 0; i < 200 && access(UDC "/gadget", F_OK); ++i)
 			usleep(10000);
 #endif
+#ifdef SHIBA_RAM_USB_RNDIS
+	if (!udc_inventory(step + 1) || !rndis_check()) {
+#else
 	if (!udc_inventory(step)) {
+#endif
 		dprintf(logfd, "<5>shiba-ram-init: UDC inventory failed step=%u\n", step);
 		return false;
 	}
 	/* DWC3 forbids runtime autosuspend. The unbound function returns EOF. */
-#ifdef SHIBA_RAM_USB_LOOPBACK
-	if (!read_attr(UDC "/function", "zero\n") ||
+#ifdef UDC_WAIT_MS
+	if (!read_attr(UDC "/function", UDC_FUNCTION) ||
 #else
 	if (!read_attr(UDC "/function", "") || !read_attr(UDC "/state", "not attached\n") ||
 #endif
 	    !read_attr(UDC "/is_otg", "0\n") || !read_attr(UDC "/maximum_speed", "high-speed\n") ||
-#ifdef SHIBA_RAM_USB_LOOPBACK
+#ifdef UDC_WAIT_MS
 	    !read_attr(UDC "/current_speed", "high-speed\n") ||
 #else
 	    !read_attr(UDC "/current_speed", "UNKNOWN\n") ||
@@ -183,10 +206,15 @@ static bool check_udc(unsigned int step)
 	    !read_attr(USB_DWC3 "/power/control", "on\n") ||
 	    !read_attr(USB_DWC3 "/power/runtime_status", "active\n"))
 		return false;
-#ifdef SHIBA_RAM_USB_LOOPBACK
+#ifdef UDC_WAIT_MS
 	dprintf(logfd, "<5>shiba-ram-init: udc step=%u devices=1 bound=1 active=1\n", step);
+#ifdef SHIBA_RAM_USB_RNDIS
+	return rndis_echo(step) && read_attr(UDC "/state", "configured\n") &&
+	       read_attr("/sys/class/net/usb0/carrier", "1\n");
+#else
 	/* Keep the links up for a host bulk echo before advancing. */
 	return !usleep(750000) && !usleep(750000) && read_attr(UDC "/state", "configured\n");
+#endif
 #else
 	dprintf(logfd, "<5>shiba-ram-init: udc step=%u devices=1 bound=0 active=1\n", step);
 	return true;

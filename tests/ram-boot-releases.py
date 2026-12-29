@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 38):
+        for profile in range(1, 39):
             cmdline = packer["ram_cmdline"](profile).split()
             self.assertIn(f"shiba_trial=ram-sleep-{profile}", cmdline)
             self.assertEqual(cmdline.count("pcie_aspm=off"), int(7 <= profile <= 18))
@@ -653,8 +653,13 @@ class BootReleases(unittest.TestCase):
         self.assertEqual(version(**base), 6)
         self.assertEqual(version(**base, usb_udc=True), 36)
         self.assertEqual(version(**base, usb_udc=True, usb_loopback=True), 37)
+        self.assertEqual(version(**base, usb_udc=True, usb_rndis=True), 38)
         with self.assertRaises(ValueError):
             version(**base, usb_loopback=True)
+        with self.assertRaises(ValueError):
+            version(**base, usb_rndis=True)
+        with self.assertRaises(ValueError):
+            version(**base, usb_udc=True, usb_loopback=True, usb_rndis=True)
         for flags in (dict(ufs=False), dict(device_sleep=False), dict(hibern8=False),
                       dict(side_keys=True), dict(power_wake=True), dict(wlan_stop=True),
                       dict(radio=True), dict(display=True), dict(touch_input=True)):
@@ -662,6 +667,8 @@ class BootReleases(unittest.TestCase):
                 version(**(base | flags), usb_udc=True)
             with self.subTest(flags=flags, loopback=True), self.assertRaises(ValueError):
                 version(**(base | flags), usb_udc=True, usb_loopback=True)
+            with self.subTest(flags=flags, rndis=True), self.assertRaises(ValueError):
+                version(**(base | flags), usb_udc=True, usb_rndis=True)
 
     def test_usb_udc_config(self):
         fragment = ROOT / "pkgs/kernel-ram-sleep/usb-udc.config"
@@ -719,24 +726,62 @@ class BootReleases(unittest.TestCase):
                         ValueError, "RAM USB loopback configuration"):
                     packer["verify"](build, build / "init", usb_udc=udc, usb_loopback=requested)
 
+    def test_usb_rndis_config(self):
+        fragment = ROOT / "pkgs/kernel-ram-sleep/usb-rndis.config"
+        options = {line[7:-2] for line in fragment.read_text().splitlines() if line.endswith("=y")}
+        self.assertEqual(options, {"SHIBA_RAM_USB_RNDIS", "USB_CONFIGFS", "USB_CONFIGFS_RNDIS",
+                                   "USB_LIBCOMPOSITE", "CONFIGFS_FS", "USB_F_RNDIS", "USB_U_ETHER",
+                                   "NET", "NETDEVICES", "INET", "UNIX", "POSIX_TIMERS", "EPOLL",
+                                   "EVENTFD", "SIGNALFD", "TIMERFD"})
+        ctrl = fragment.with_name("usb-udc.config")
+        enabled = {line[7:-2] for line in ctrl.read_text().splitlines() if line.endswith("=y")}
+        enabled |= options | {"USB_COMMON", "FUTEX"}
+        check = packer["check_usb_udc"]
+        check(enabled, usb_rndis=True)
+        with self.assertRaises(ValueError):
+            check(enabled)
+        with self.assertRaises(ValueError):
+            check(enabled, usb_rndis=True, usb_loopback=True)
+        for name in enabled:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name}, usb_rndis=True)
+        for name in ("USB_ZERO", "USB", "USB_OTG", "USB_F_SS_LB", "USB_CONFIGFS_ECM", "USB_F_ACM",
+                     "USB_MASS_STORAGE", "USB_ETH", "USB_ROLE_SWITCH", "SHIBA_USB_RECONNECT", "TYPEC",
+                     "WIRELESS", "WLAN", "PCI", "ETHERNET", "NETFILTER", "IPV6", "PACKET", "DEBUG_FS"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name}, usb_rndis=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for present, requested, udc in ((False, build, True), (True, None, True), (True, build, False)):
+                (build / ".config").write_text(fragment.read_text() if present else "")
+                with self.subTest(present=present, requested=requested, udc=udc), self.assertRaisesRegex(
+                        ValueError, "RAM USB RNDIS configuration"):
+                    packer["verify"](build, build / "init", usb_udc=udc, usb_rndis=requested)
+
     def test_usb_kernel(self):
         check = packer["check_usb_kernel"]
-        for bound in (False, True):
-            prefix = b"shiba-ram-usb: " + (b"loopback " if bound else b"")
+        profiles = {b"": (False, False), b"loopback ": (True, False), b"rndis ": (False, True)}
+        for mode, flags in profiles.items():
+            prefix = b"shiba-ram-usb: " + mode
             markers = [prefix + phase + b"\n\0" for phase in (b"ready", b"suspend cycle=%u", b"resume cycle=%u")]
             markers.append(b"peripheral high-speed only")
-            if bound:
+            if flags[0]:
                 markers.append(b"g_zero.loopdefault\0")
             raw = b"".join(markers)
-            check(raw, bound)
-            with self.assertRaises(ValueError):
-                check(raw, not bound)
+            check(raw, *flags)
             for marker in markers:
-                with self.subTest(missing=marker, bound=bound), self.assertRaises(ValueError):
-                    check(raw.replace(marker, b""), bound)
-            wrong = b"shiba-ram-usb: " + (b"" if bound else b"loopback ")
-            with self.assertRaises(ValueError):
-                check(raw + wrong + b"ready\n\0", bound)
+                with self.subTest(missing=marker, mode=mode), self.assertRaises(ValueError):
+                    check(raw.replace(marker, b""), *flags)
+            for other, wrong in profiles.items():
+                if mode == other:
+                    continue
+                with self.subTest(mode=mode, other=other), self.assertRaises(ValueError):
+                    check(raw, *wrong)
+                with self.subTest(mode=mode, mixed=other), self.assertRaises(ValueError):
+                    check(raw + b"shiba-ram-usb: " + other + b"ready\n\0", *flags)
 
     def test_usb_udc_init(self):
         check = packer["check_usb_init"]
@@ -779,15 +824,36 @@ class BootReleases(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(wrong, True, usb_loopback=True)
 
+        rndis_markers = (b"/sys/bus/gadget/drivers/configfs-gadget.g1", b"g1\n", b"/config/usb_gadget/g1/UDC",
+                         b"/config/usb_gadget/g1/functions/rndis.usb0/host_addr", b"/sys/class/net/usb0/address",
+                         b"02:68:00:00:00:01\n", b"02:68:00:00:00:02\n", b"shiba-mobile\n", b"google-shiba\n")
+        ssh = (b"/bin/dropbear", b"/bin/dropbearkey", b"shiba-rndis-echo",
+               b"shiba-ram-ssh: host ssh-ed25519 %s\n", b"shiba-ram-ssh: echo step=%u bytes=65536\n")
+        for marker in ssh:
+            with self.subTest(unexpected=marker), self.assertRaises(ValueError):
+                check(marker + b"\0", False)
+        rndis_markers += ssh
+        rndis = bound.replace(b"zero\n\0", b"").replace(b"/sys/bus/gadget/drivers/zero\0", b"")
+        rndis += b"\0".join(rndis_markers) + b"\0"
+        check(rndis, True, usb_rndis=True)
+        for marker in (*rndis_markers, b"configured\n", b"high-speed\n"):
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                check(rndis.replace(marker + b"\0", b""), True, usb_rndis=True)
+        for wrong in (data, bound, rndis + b"zero\n\0", rndis + b"UNKNOWN\n\0", rndis.replace(b"bound=1", b"bound=0")):
+            with self.assertRaises(ValueError):
+                check(wrong, True, usb_rndis=True)
+        with self.assertRaises(ValueError):
+            check(rndis, True, usb_loopback=True)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](38)
+            packer["ram_releases"](39)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep38"), last],
+                      [first.replace("sleep13", "sleep39"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

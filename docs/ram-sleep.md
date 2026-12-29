@@ -66,6 +66,9 @@ The [idle USB peripheral test](#idle-usb-peripheral) adds the DWC3
 controller and both USB PHYs to the UFS device sleep test.
 The [USB loopback test](#usb-loopback-across-suspend) then checks a
 transfer in each direction before suspend and after each resume.
+The [RNDIS test](#usb-networking-across-suspend) checks the same path
+with the handheld's USB network configuration and a fresh SSH connection
+at each checkpoint.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -83,13 +86,14 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 37 enable read-only block devices and still exclude
-PCI and networking.
+Profiles 21 through 38 enable read-only block devices and exclude PCI.
+Only profile 38 in this group enables networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
-normal reboot on completion or a failed check. There is no SSH or
-interactive console in any of these images. Each station profile also mounts
+normal reboot on completion or a failed check. There is no interactive
+console. Only profile 38 accepts SSH, limited to a fixed echo command.
+Each station profile also mounts
 procfs and runs the three station programs from RAM.
 
 The init program checks all nine CPUs and disables asynchronous
@@ -1259,8 +1263,80 @@ passed on each boot.
 | Repeat | 2019, 2011, 2011 | 2382, 2374, 2374 | 7/7 |
 
 These transfers ran between sleeps. No bulk transfer was in flight at
-entry. RNDIS, the Type-C manager and unplugging during suspend still
-need separate tests.
+entry.
+
+## USB networking across suspend
+
+Profile 38 replaces Gadget Zero with one RNDIS function in the
+[configfs gadget](../pkgs/kernel-ram-sleep/usb-rndis.h). The Pixel uses
+the handheld's fixed USB addresses. The workstation needs a matching
+[networkd rule](../tools/30-shiba-handheld.network) on a dedicated test
+port. Limit the rule to that port with `Path=` under `[Match]` if other
+handsets are connected. The host monitor never assigns an address.
+Both MAC attributes are checked as text. The
+[address formatter](https://git.4ray.co/jean/linux-shiba/commit/1caaf469ba0f856f7fbe04101079f9b8d5b78db1)
+now returns the newline immediately after the address. The original
+kernel included an extra NUL before that newline.
+
+The Pixel generates a new SSH host key in RAM. The
+[monitor](../tools/shiba-ram-rndis.py) pins the public key from the
+trusted serial capture. It checks the physical USB port, gadget identity,
+driver, carrier, address and direct route before sending 64 KiB of random
+bytes from the workstation. It verifies the reply byte for byte. The
+[listener](../pkgs/kernel-ram-sleep/usb-ssh.h) accepts one connection
+on `usb0` at each checkpoint. It requires a disposable client key and
+runs only the fixed echo command. Each connection ends before suspend.
+The freezer control must keep the same USB address and interface index.
+The other five cycles each require a fresh pair.
+
+Use an empty private workspace outside the repositories. Set
+`arm64Dropbear` to the AArch64 Dropbear Nix store output (tested with
+2026.94). Keep the session directory, build products and capture private.
+Only the client public key enters the image. Start the monitor on the
+live USB-Cereal log before requesting the temporary USB boot. Use the
+physical port name from sysfs, for example `2-1.3`.
+
+```sh
+umask 077
+session="$work/session"
+python3 -IB tools/shiba_ram_rndis.py setup "$session" "$arm64Dropbear"
+python3 -IB tests/ram-usb-policy.py "$linux" --require-rndis
+python3 -IB tests/ram-rndis-tools.py "$linux" "$arm64Dropbear"
+for check in ram-rndis-host ram-rndis-command ram-rndis-stdio ram-usb-rndis ram-usb-sleep
+do
+    python3 -IB "tests/$check.py"
+done
+bash tools/shiba-ram-sleep-build.sh --usb-rndis "$session" "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tools/shiba-ram-rndis.py "$session" "$capture" "$port" >"$work/transfers"
+```
+
+After the installed system returns, verify both records together. Each
+boot needs a fresh capture and transfer record. Remove the disposable
+client key and any temporary workstation rule when testing ends.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --rndis "$work/transfers"
+```
+
+The first run stopped after the freezer control. With no console,
+opening the watchdog allocated a standard descriptor. Redirecting it to
+`/dev/null` during SSH setup closed the watchdog. The remaining time
+fell to 53 seconds, below the 58-second entry guard. PID 1 now reserves
+standard descriptors before opening the watchdog.
+
+Two boots of the corrected image passed with different SSH host keys.
+Each boot verified seven 64 KiB echoes, seven read-only UFS reads and
+five complete USB suspend and resume cycles. The workstation brought
+the link back automatically after every new enumeration.
+
+| Run | Timer wakes (ms) | Full state writes (ms) | SSH echoes |
+| --- | --- | --- | ---: |
+| First | 2016, 2024, 2020 | 2374, 2382, 2382 | 7/7 |
+| Repeat | 2012, 2024, 2012 | 2370, 2378, 2374 | 7/7 |
+
+The cable stayed attached. The Type-C port manager was disabled.
+These runs checked new SSH connections after resume. Whether an
+existing connection survives sleep remains untested.
 
 ## Wi-Fi PCIe host
 
@@ -1640,6 +1716,7 @@ Use the kernel revision and builder option for the desired test.
 | Power wake with Goodix input, 7.3.11 | `d28e80d9542c74298e03c9f13f09360c99c09c1a` | `--touch-power-wake` |
 | Idle USB peripheral, 7.3.11 | `9f67c61a652a7258d9623b2f6030ed50cffe9af0` | `--usb-udc` |
 | USB loopback, 7.3.11 | `a79023c218d157541048d03d96590224d1cf8b8b` | `--usb-loopback` |
+| USB RNDIS, 7.3.11 | `44cbed1fa4e70f4fce795cd1c29cd55b6a67dc33` | `--usb-rndis SESSION` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1849,7 +1926,9 @@ watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
 Clean rebuilds of profiles 19 through 37 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
-The firmware profiles contain private files, so their digests are omitted.
+Two clean builds of profile 38 with the same disposable client key
+matched byte for byte. The firmware and RNDIS profiles omit digests
+because their inputs include private or session-specific files.
 
 | Profile | Bytes | Boot image SHA-256 |
 | --- | ---: | --- |

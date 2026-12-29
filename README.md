@@ -142,7 +142,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   DWC3 completed five suspend and resume cycles with no USB function
   attached. With [Gadget Zero](docs/ram-sleep.md#usb-loopback-across-suspend)
   attached, the host saw five new enumerations and verified a 64 KiB
-  echo after each. USB networking across sleep remains untested.
+  echo after each. With [RNDIS](docs/ram-sleep.md#usb-networking-across-suspend),
+  fresh SSH connections over USB carried 64 KiB in each direction after
+  each resume. The Type-C manager was disabled for these tests.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

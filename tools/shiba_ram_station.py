@@ -43,7 +43,7 @@ def interpreters(report):
     return re.findall(r"Requesting program interpreter: ([^\]]+)\]", report)
 
 
-def dependencies(path, loader, program):
+def dependencies(path, loader, program, allowed=LIBRARIES):
     # Inspect the target without executing it. Preserve the paths used by
     # ld.so even if the store has a symlink for the SONAME or lib64 directory.
     report = readelf(path)
@@ -66,7 +66,7 @@ def dependencies(path, loader, program):
     if any(not re.fullmatch(LIBDIR, directory) for directory in directories):
         raise ValueError("Library directory outside supported store layout")
     for name in entries("NEEDED"):
-        if name not in LIBRARIES:
+        if name not in allowed:
             raise ValueError("Unreviewed station library")
         matches = [Path(d) / name for d in directories if (Path(d) / name).is_file()]
         if len(matches) != 1:

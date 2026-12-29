@@ -10,7 +10,7 @@ import tempfile
 source = Path(__file__).resolve().parents[1] / "pkgs/kernel-ram-sleep"
 init = (source / "init.c").read_text()
 reader = init[init.index("static bool read_attr("):init.index("static bool write_attr(")]
-program = r"""
+headers = r"""
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -26,9 +26,11 @@ static bool deferred;
 
 static const char *local(const char *path)
 {
-    assert(!strncmp(path, "/sys/", 5));
+    assert(!strncmp(path, "/sys/", 5) || !strncmp(path, "/config/", 8));
     return path + 1;
 }
+"""
+timing = r"""
 #ifdef SHIBA_RAM_USB_LOOPBACK
 static bool slow, late, disconnect;
 static int held;
@@ -67,6 +69,8 @@ static void delay(unsigned int us)
 }
 #endif
 
+"""
+probe_source = r"""
 #define stat(p, s) stat(local(p), s)
 #define lstat(p, s) lstat(local(p), s)
 #define access(p, f) access(local(p), f)
@@ -81,6 +85,8 @@ static void delay(unsigned int us)
 #define SHIBA_RAM_USB_UDC 1
 """ + reader + r"""
 #include "usb-udc.h"
+"""
+program = headers + timing + probe_source + r"""
 int main(int argc, char **argv)
 {
     deferred = argc == 2 && !strcmp(argv[1], "defer");
@@ -125,12 +131,7 @@ int main(int argc, char **argv)
 """
 
 
-def exercise(root, loopback):
-    probe = root / "probe"
-    flags = ["-DSHIBA_RAM_USB_LOOPBACK=1"] if loopback else []
-    subprocess.run(["cc", *flags, "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
-                    "-fno-sanitize-recover=all", "-I", source, "-x", "c", "-", "-o", probe],
-                   input=program, text=True, check=True)
+def topology(root, loopback=False):
     bus = root / "sys/devices/platform/shiba-usb-handoff"
     drivers = root / "sys/bus/platform/drivers"
     devices = root / "sys/bus/gadget/devices"
@@ -178,6 +179,22 @@ def exercise(root, loopback):
         })
     for path, (value, _) in attrs.items():
         path.write_text(value)
+    return dwc, link, hs, udc, gadget, usb_link, usb_hs, aliases, attrs
+
+
+def compile_probe(probe, program, *flags):
+    subprocess.run(["cc", *flags, "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+                    "-fno-sanitize-recover=all", "-I", source, "-x", "c", "-", "-o", probe],
+                   input=program, text=True, check=True)
+
+
+def exercise(root, loopback):
+    probe = root / "probe"
+    flags = ["-DSHIBA_RAM_USB_LOOPBACK=1"] if loopback else []
+    compile_probe(probe, program, *flags)
+    dwc, link, hs, udc, gadget, usb_link, usb_hs, aliases, attrs = topology(root, loopback)
+    controllers = root / "sys/class/udc"
+    devices = root / "sys/bus/gadget/devices"
 
     def run(*args, passed=0):
         result = subprocess.run([probe, *args], cwd=root, capture_output=True,
@@ -231,7 +248,7 @@ def exercise(root, loopback):
     # Successful steps before replacement must not mask a changed identity.
     originals = [dwc, link, hs, udc, usb_link, usb_hs, gadget]
     if loopback:
-        originals.append(zero)
+        originals.append(aliases[gadget / "driver"])
     for i, path in enumerate(originals):
         step = i % 6 + 1
         shutil.copytree(path, root / "replacement", symlinks=True)
@@ -241,7 +258,8 @@ def exercise(root, loopback):
     run(passed=7)
 
 
-for bound in (False, True):
-    with tempfile.TemporaryDirectory() as folder:
-        exercise(Path(folder), bound)
-print("Passed UDC discovery, PHY bindings, idle and loopback checks at all seven checkpoints.")
+if __name__ == "__main__":
+    for bound in (False, True):
+        with tempfile.TemporaryDirectory() as folder:
+            exercise(Path(folder), bound)
+    print("Passed UDC discovery, PHY bindings, idle and loopback checks at all seven checkpoints.")

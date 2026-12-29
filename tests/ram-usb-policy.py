@@ -1,4 +1,4 @@
-"""Exercise idle and Gadget Zero controller policies with faultable PM callbacks."""
+"""Exercise idle, Gadget Zero and RNDIS policies with faultable PM callbacks."""
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +14,10 @@ with tempfile.TemporaryDirectory(prefix='shiba-ram-usb-') as directory:
     profiles = [[]]
     if 'CONFIG_SHIBA_RAM_USB_LOOPBACK' in policy:
         profiles.append(['-DCONFIG_SHIBA_RAM_USB_LOOPBACK=1'])
+    if 'CONFIG_SHIBA_RAM_USB_RNDIS' in policy:
+        profiles.append(['-DCONFIG_SHIBA_RAM_USB_RNDIS=1'])
+    elif '--require-rndis' in sys.argv[2:]:
+        raise SystemExit('Missing RAM RNDIS controller policy')
     for flags in profiles:
         subprocess.run(['cc', *flags, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                         '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', str(test)],

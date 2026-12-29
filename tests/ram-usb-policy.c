@@ -9,7 +9,10 @@ enum { USB_SPEED_UNKNOWN, USB_SPEED_HIGH, USB_DR_MODE_PERIPHERAL, DWC3_GCTL_PRTC
 enum { USB_STATE_NOTATTACHED, USB_STATE_ADDRESS, USB_STATE_CONFIGURED };
 struct device { const char *of_node; bool active; };
 struct gadget { unsigned int speed, max_speed, state; };
-struct usb_gadget_driver { const char *function; };
+struct usb_gadget_driver {
+	const char *function;
+	struct { const char *name; } driver;
+};
 struct dwc3 {
 	struct device *dev;
 	struct gadget *gadget;
@@ -29,6 +32,10 @@ static int failure;
 #define shiba_ram_s2idle_active() owner
 #ifdef CONFIG_SHIBA_RAM_USB_LOOPBACK
 #define PREFIX "shiba-ram-usb: loopback "
+#define BOUND_GADGET
+#elif defined(CONFIG_SHIBA_RAM_USB_RNDIS)
+#define PREFIX "shiba-ram-usb: rndis "
+#define BOUND_GADGET
 #else
 #define PREFIX "shiba-ram-usb: "
 #endif
@@ -79,7 +86,10 @@ int main(void)
 {
 	struct device dev = { "/shiba-usb-handoff/usb@11210000", true };
 	struct gadget gadget = { USB_SPEED_UNKNOWN, USB_SPEED_HIGH, USB_STATE_NOTATTACHED };
-	struct usb_gadget_driver zero = { "zero" };
+	struct usb_gadget_driver zero = { "zero", { "zero" } };
+#ifdef CONFIG_SHIBA_RAM_USB_RNDIS
+	struct usb_gadget_driver g1 = { "g1", { "configfs-gadget.g1" } };
+#endif
 	struct dwc3 d = {
 		.dev = &dev, .gadget = &gadget, .usb2_generic_phy = { &dev },
 		.num_usb2_ports = 1, .current_dr_role = DWC3_GCTL_PRTCAP_DEVICE,
@@ -87,7 +97,7 @@ int main(void)
 	};
 
 	assert(dwc3_shiba_ready(&d));
-#ifdef CONFIG_SHIBA_RAM_USB_LOOPBACK
+#ifdef BOUND_GADGET
 	assert(dwc3_shiba_suspend(&d) == -EBUSY);
 #endif
 	d.connected = true;
@@ -106,18 +116,12 @@ int main(void)
 	zero.function = "other";
 	assert(!dwc3_shiba_ready(&d));
 	zero.function = "zero";
-	d.connected = d.pullups_connected = d.softconnect = true;
-	gadget.speed = USB_SPEED_HIGH;
-	gadget.state = USB_STATE_CONFIGURED;
-	assert(dwc3_shiba_ready(&d));
-	REFUSE(d.gadget_driver, NULL);
-	REFUSE(zero.function, NULL);
-	REFUSE(zero.function, "other");
-	REFUSE(d.connected, false);
-	REFUSE(d.pullups_connected, false);
-	REFUSE(d.softconnect, false);
-	REFUSE(gadget.speed, USB_SPEED_UNKNOWN);
-	REFUSE(gadget.state, USB_STATE_ADDRESS);
+#elif defined(CONFIG_SHIBA_RAM_USB_RNDIS)
+	/* Only PID 1 can create g1, after the unbound DWC3 probe. */
+	assert(!dwc3_shiba_ready(&d));
+	d.gadget_driver = &g1;
+	assert(!dwc3_shiba_ready(&d));
+	assert(dwc3_shiba_suspend(&d) == -EBUSY);
 #else
 	assert(!dwc3_shiba_ready(&d));
 	d.gadget_driver = NULL;
@@ -126,6 +130,29 @@ int main(void)
 	REFUSE(d.pullups_connected, true);
 	REFUSE(d.softconnect, true);
 	REFUSE(gadget.speed, USB_SPEED_HIGH);
+#endif
+#ifdef BOUND_GADGET
+	d.connected = d.pullups_connected = d.softconnect = true;
+	gadget.speed = USB_SPEED_HIGH;
+	gadget.state = USB_STATE_CONFIGURED;
+	REFUSE(d.gadget_driver, NULL);
+#ifdef CONFIG_SHIBA_RAM_USB_RNDIS
+	assert(!dwc3_shiba_ready(&d));
+	REFUSE(d.gadget_driver, &zero);
+	REFUSE(g1.function, NULL);
+	REFUSE(g1.function, "g10");
+	REFUSE(g1.driver.name, NULL);
+	REFUSE(g1.driver.name, "configfs-gadget.g10");
+#else
+	assert(dwc3_shiba_ready(&d));
+	REFUSE(zero.function, NULL);
+	REFUSE(zero.function, "other");
+#endif
+	REFUSE(d.connected, false);
+	REFUSE(d.pullups_connected, false);
+	REFUSE(d.softconnect, false);
+	REFUSE(gadget.speed, USB_SPEED_UNKNOWN);
+	REFUSE(gadget.state, USB_STATE_ADDRESS);
 #endif
 	REFUSE(owner, false);
 	REFUSE(shiba, false);
@@ -147,7 +174,7 @@ int main(void)
 		assert(!dwc3_shiba_suspend(&d));
 		assert(d.shiba_suspended && d.shiba_cycles == i);
 		assert(dwc3_shiba_suspend(&d) == -EBUSY);
-#ifdef CONFIG_SHIBA_RAM_USB_LOOPBACK
+#ifdef BOUND_GADGET
 		if (i == 2) {
 			/* The link is ready before the host has assigned an address. */
 			d.connected = false;
@@ -157,7 +184,7 @@ int main(void)
 #endif
 		assert(!dwc3_shiba_resume(&d));
 		assert(!d.shiba_suspended && markers == 2 * i);
-#ifdef CONFIG_SHIBA_RAM_USB_LOOPBACK
+#ifdef BOUND_GADGET
 		if (i == 2) {
 			assert(dwc3_shiba_suspend(&d) == -EBUSY);
 			d.connected = true;
@@ -186,6 +213,13 @@ int main(void)
 	BAD_RESUME(d.gadget_driver, NULL);
 	BAD_RESUME(zero.function, NULL);
 	BAD_RESUME(zero.function, "other");
+#elif defined(CONFIG_SHIBA_RAM_USB_RNDIS)
+	BAD_RESUME(d.gadget_driver, NULL);
+	BAD_RESUME(d.gadget_driver, &zero);
+	BAD_RESUME(g1.function, NULL);
+	BAD_RESUME(g1.function, "g2");
+	BAD_RESUME(g1.driver.name, NULL);
+	BAD_RESUME(g1.driver.name, "configfs-gadget.g2");
 #else
 	BAD_RESUME(d.connected, true);
 	BAD_RESUME(d.gadget_driver, &zero);

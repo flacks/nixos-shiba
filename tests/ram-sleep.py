@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-7]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-8]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -218,17 +218,37 @@ def check_ufs_resume(expect, cycle, *, hibern8, device_sleep):
     expect("shiba-ram-ufs: device resume active and idle")
 
 
-def consume_usb_udc(window, *, loopback):
+def rndis_setup(window, start, inventory):
+    """Validate the temporary identity without exposing it in output or errors."""
+    require("watchdog: watchdog0: watchdog did not stop!" not in window[start:],
+            "RAM init relinquished the live watchdog")
+    host = re.compile(r"shiba-ram-ssh: host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}")
+    keys = [i for i, line in enumerate(window) if host.fullmatch(line)]
+    require(len(keys) == 1 and start < keys[0] < inventory, "Missing, repeated or mistimed SSH host key")
+    # gether_register_netdev() logs the public profile's fixed address
+    # pair in host/device order if informational messages are visible.
+    prefix = "configfs-gadget.g1 gadget.0 usb0: "
+    addresses = [i for i in range(start + 1, inventory) if window[i].startswith(prefix)]
+    require(not addresses or [window[i] for i in addresses] ==
+            [prefix + "HOST MAC 02:68:00:00:00:01", prefix + "MAC 02:68:00:00:00:02"],
+            "Unexpected RNDIS interface setup")
+    return {*keys, *addresses}
+
+
+def consume_usb_udc(window, *, mode):
     """Check DWC3 callbacks independently of the UFS/CL0 probe order."""
-    prefix = "shiba-ram-usb: loopback " if loopback else "shiba-ram-usb: "
+    prefix = "shiba-ram-usb: " + (mode + " " if mode else "")
     topology = window.index("shiba-usb-handoff: topology installed; inherited rails/repeater/HSI0 clocks; "
                             "nominal ref=19200000; peripheral high-speed only")
     ready = window.index(prefix + "ready")
-    inventory = window.index(f"shiba-ram-init: udc step=0 devices=1 bound={int(loopback)} active=1")
-    require(topology < window.index("shiba-ram-init: start") and topology < ready < inventory,
+    start = window.index("shiba-ram-init: start")
+    inventory = window.index(f"shiba-ram-init: udc step=0 devices=1 bound={int(bool(mode))} active=1")
+    require(topology < start and topology < ready < inventory,
             "USB topology or peripheral not ready before first check")
     consumed = {topology, ready}
-    if loopback:
+    if mode == "rndis":
+        consumed.update(rndis_setup(window, start, inventory))
+    elif mode == "loopback":
         # Gadget Zero can register before or after DWC3. A pending driver
         # is harmless only if it subsequently binds before the first check.
         bind = window.index("zero gadget.0: Gadget Zero, version: Cinco de Mayo 2008")
@@ -248,8 +268,8 @@ def consume_usb_udc(window, *, loopback):
     # The freezer does not call drivers. For devices, PM debug separates
     # the two phases. Platform and real sleeps also visit pinctrl late/early.
     for cycle in range(1, 6):
-        mode = "devices" if cycle == 1 else "platform" if cycle == 2 else "none"
-        stage = window.index(f"shiba-ram-init: step={cycle + 1} test={mode}")
+        phase = "devices" if cycle == 1 else "platform" if cycle == 2 else "none"
+        stage = window.index(f"shiba-ram-init: step={cycle + 1} test={phase}")
         enter = window.index("PM: suspend entry (s2idle)", stage)
         exit_pm = window.index("PM: suspend exit", enter)
         suspend = window.index(prefix + f"suspend cycle={cycle}")
@@ -279,7 +299,7 @@ def consume_usb_udc(window, *, loopback):
         if topology < i < ready and line in probe:
             probe.remove(line)
             continue
-        if loopback and line.startswith("Kernel command line: "):
+        if mode == "loopback" and line.startswith("Kernel command line: "):
             options.extend(arg for arg in line.split() if arg.startswith("g_zero."))
             continue
         require(not related.search(line), "Unexpected USB, PHY, gadget or radio event")
@@ -939,11 +959,10 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
                           touch_input_checks=3, touch_tap_reports=reports,
                           touch_tap_presses=1, touch_tap_releases=1, touch_unbinds=1)
         return result
-    usb_udc = profile in (36, 37)
-    loopback = profile == 37
-    if usb_udc:
+    usb_mode = {36: "", 37: "loopback", 38: "rndis"}.get(profile)
+    if usb_mode is not None:
         check_ufs_luns(window)
-        window = consume_usb_udc(window, loopback=loopback)
+        window = consume_usb_udc(window, mode=usb_mode)
         profile = 6  # Same six UFS device-sleep stages, without any WLAN driver.
     spare = profile == 15
     compare = profile in (14, 15)
@@ -1094,8 +1113,10 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
         if ufs:
             check_ufs_read(expect, step, h8, hibern8=hibern8, device_sleep=device_sleep)
-        if usb_udc:
-            expect(f"shiba-ram-init: udc step={step} devices=1 bound={int(loopback)} active=1")
+        if usb_mode is not None:
+            expect(f"shiba-ram-init: udc step={step} devices=1 bound={int(bool(usb_mode))} active=1")
+            if usb_mode == "rndis":
+                expect(f"shiba-ram-ssh: echo step={step} bytes=65536")
 
     def restart_cycle(cycle):
         if repeat:
@@ -1135,7 +1156,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         expect(f"shiba-ram-init: step={step} test={mode}")
         if core:
             reload_ns = reload(True)
-            if loopback:
+            if usb_mode == "loopback":
                 # PID 1 leaves 1.5 seconds for the host after each UDC
                 # marker. Only the final transfer has no later CL0 timestamp.
                 require(reload_ns - last_check_ns >= 1_500_000_000, "Short USB loopback window")
@@ -1205,8 +1226,10 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         watchdog.update(hibern8_cycles=pm_cycles)
     if device_sleep:
         watchdog.update(device_sleep_cycles=pm_cycles, active_mode_reads=reads)
-    if usb_udc:
-        watchdog.update(usb_udc_checks=reads, usb_pm_cycles=pm_cycles, usb_gadget_bound=int(loopback))
+    if usb_mode is not None:
+        watchdog.update(usb_udc_checks=reads, usb_pm_cycles=pm_cycles, usb_gadget_bound=int(bool(usb_mode)))
+        if usb_mode == "rndis":
+            watchdog.update(usb_ssh_host_keys=1, usb_ssh_echoes=reads)
     if wlan:
         watchdog.update(wlan_host_cycles=cycles, wlan_pm_checks=pm_cycles)
     if attach or radio:
@@ -1288,20 +1311,24 @@ if __name__ == "__main__":
     parser = capture_parser(__doc__)
     parser.add_argument("--peer", type=Path, help="Check the echo service output for profiles 13–18")
     parser.add_argument("--ap-log", type=Path, help="Check eight joins and departures before AP shutdown")
-    parser.add_argument("--loopback", type=Path, help="Required host loopback record for profile 37 only")
+    usb = parser.add_mutually_exclusive_group()
+    usb.add_argument("--loopback", type=Path, help="Required host loopback record for profile 37 only")
+    usb.add_argument("--rndis", type=Path, help="Required host SSH echo record for profile 38 only")
     args = parser.parse_args()
     if args.ap_log and not args.peer:
         parser.error("--ap-log requires --peer")
     result = report(args.capture.read_bytes(), args.installed_release)
     if result.get("usb_gadget_bound"):
-        if not args.loopback:
-            parser.error("profile 37 requires --loopback")
+        mode, profile = ("rndis", 38) if "usb_ssh_echoes" in result else ("loopback", 37)
+        host = args.rndis if mode == "rndis" else args.loopback
+        if not host:
+            parser.error(f"profile {profile} requires --{mode}")
         expected = b"".join(f"step={step} bytes=65536\n".encode() for step in range(7))
-        if args.loopback.read_bytes() != expected:
-            parser.error("expected seven complete, ordered USB loopback transfers")
-        result.update(usb_loopback_transfers=7, usb_loopback_bytes=7 * 65536)
-    elif args.loopback:
-        parser.error("--loopback requires profile 37")
+        if host.read_bytes() != expected:
+            parser.error(f"expected seven complete, ordered USB {mode} transfers")
+        result.update({f"usb_{mode}_transfers": 7, f"usb_{mode}_bytes": 7 * 65536})
+    elif args.loopback or args.rndis:
+        parser.error("host USB records require profile 37 or 38")
     if args.peer:
         check_peer(result, args.peer.read_text())
     if args.ap_log:

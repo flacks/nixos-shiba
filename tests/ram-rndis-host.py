@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Replay the USB SSH host checks without a serial port, real keys or network."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import runpy
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+tools = Path(__file__).resolve().parents[1] / "tools"
+host = runpy.run_path(str(tools / "shiba-ram-rndis.py"))
+follow, echo, endpoint = (host[name] for name in ("follow", "echo", "endpoint"))
+port = "3-1.2"
+boot = b"Linux version 7.3.11-shiba-ram-sleep38 test\r\n"
+public = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + b"A" * 41 + b"+/"
+key = b"shiba-ram-ssh: host " + public + b"\r\n"
+pin_line = b"shiba-ram-rndis " + public + b"\n"
+checkpoints = [f"shiba-ram-init: udc step={step} devices=1 bound=1 active=1\r\n".encode()
+               for step in range(7)]
+sequence = [(42, 79), (42, 79), (43, 80), (44, 81), (45, 82), (46, 83), (47, 84)]
+
+
+class Clock:
+    now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds in (0.01, 0.05)
+        self.now += seconds
+        assert self.now < 241
+
+
+def expect(error, callback, *args):
+    try:
+        callback(*args)
+    except SystemExit as exc:
+        assert str(exc) == error, exc
+    else:
+        assert error is None, error
+
+
+def replay(lines, error=None, *, passed=0, pinned=False, links=sequence):
+    records = iter(lines)
+    output = StringIO()
+    lookups = echoes = 0
+
+    def lookup(actual_port):
+        nonlocal lookups
+        assert actual_port == port and pin.read_bytes() == pin_line
+        link = links[lookups]
+        lookups += 1
+        return link
+
+    def exchange(directory, known_hosts):
+        nonlocal echoes
+        assert directory == session and known_hosts == pin and pin.read_bytes() == pin_line
+        echoes += 1
+        assert echoes == lookups
+
+    fake = dict(time=Clock(), endpoint=lookup, echo=exchange, subprocess=None)
+    with tempfile.TemporaryDirectory() as folder:
+        session = Path(folder)
+        pin = session / "pin"
+        stream = SimpleNamespace(readline=lambda: next(records, b""))
+        with patch.dict(follow.__globals__, fake), redirect_stdout(output):
+            expect(error, follow, stream, port, session, pin)
+        assert pin.exists() == pinned
+        if pinned:
+            assert pin.read_bytes() == pin_line
+    assert echoes == passed
+    assert lookups == passed + (error == "Unexpected RNDIS enumeration sequence")
+    assert output.getvalue() == "".join(f"step={i} bytes=65536\n" for i in range(passed))
+
+
+# Live capture can split any record, even between CR and LF, across empty reads.
+replay([b"startup\n", boot[:13], b"", boot[13:], key[:-1], b"", key[-1:],
+        checkpoints[0][:30], b"", checkpoints[0][30:], *checkpoints[1:]], passed=7, pinned=True)
+replay([key, boot], "Unexpected serial host key")
+for bad in (public[:-1], public + b"A", public + b" comment", public.replace(b"+", b"!"),
+            public.replace(b"AAAAIA", b"AAAAIQ"),
+            public.replace(b"ed25519", b"rsa"), public.replace(b"AAAAI", b"AAAAA")):
+    replay([boot, key.replace(public, bad)], "Unexpected serial host key")
+for duplicate in (key, key.replace(b"+/", b"AA")):
+    replay([boot, key, checkpoints[0], duplicate], "Unexpected serial host key", passed=1, pinned=True)
+for wrong in (boot.replace(b"38 ", b"37 "), boot.replace(b"38 ", b"380 ")):
+    replay([wrong, key], "Unexpected boot during USB test")
+replay([boot, key, boot], "Unexpected boot during USB test", pinned=True)
+replay([boot, checkpoints[0], key], "Unexpected RNDIS checkpoint")
+for wrong in (checkpoints[1], checkpoints[3], checkpoints[2].replace(b"bound=1", b"bound=0"),
+              checkpoints[2].replace(b"devices=1", b"devices=2"), checkpoints[2].rstrip() + b"x\n"):
+    replay([boot, key, *checkpoints[:2], wrong], "Unexpected RNDIS checkpoint", passed=2, pinned=True)
+replay([boot, key.rstrip()], "Missing RNDIS checkpoint")
+for last in (checkpoints[6].rstrip(), b"shiba-ram-init: result=fail\n", b"shiba-ram-init: result=pass\n"):
+    replay([boot, key, *checkpoints[:6], last], "Missing RNDIS checkpoint", passed=6, pinned=True)
+
+# Both identifiers must survive the freezer, then both must change after device PM.
+for step in range(1, 7):
+    for components in ((0,), (1,), (0, 1)):
+        links = sequence.copy()
+        pair = list(links[step])
+        for index in components:
+            pair[index] = sequence[2 if step == 1 else step - 1][index]
+        links[step] = tuple(pair)
+        replay([boot, key, *checkpoints], "Unexpected RNDIS enumeration sequence",
+               passed=step, pinned=True, links=links)
+
+
+for stale in (sequence[0], (42, 81), (44, 79)):
+    replay([boot, key, *checkpoints], "Unexpected RNDIS enumeration sequence",
+           passed=3, pinned=True, links=[*sequence[:3], stale])
+
+
+def exchange(reply, status=0, error=None):
+    payload = bytes(range(256)) * 256
+    session = Path("/mock/session")
+    calls = 0
+
+    def random_bytes(size):
+        assert size == 65536
+        return payload
+
+    def run(argv, *, input, capture_output, timeout):
+        nonlocal calls
+        calls += 1
+        assert input == payload and capture_output and timeout == 6
+        assert argv[:10] == ["ssh", "-F", "/dev/null", "-T", "-b", "172.16.88.1",
+                            "-p", "2222", "-i", "/mock/session/client"]
+        assert argv[-2:] == ["root@172.16.88.2", "shiba-rndis-echo"]
+        options = argv[10:-2]
+        expected = {
+            "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=none", "ConnectTimeout=3",
+            "ConnectionAttempts=1", "StrictHostKeyChecking=yes", "HostKeyAlgorithms=ssh-ed25519",
+            "GlobalKnownHostsFile=/dev/null", "UpdateHostKeys=no", "HostKeyAlias=shiba-ram-rndis",
+            "UserKnownHostsFile=/mock/session/pin",
+        }
+        assert options[::2] == ["-o"] * len(expected) and set(options[1::2]) == expected
+        return SimpleNamespace(returncode=status, stdout=reply(input))
+
+    fake = dict(os=SimpleNamespace(urandom=random_bytes), subprocess=SimpleNamespace(run=run))
+    with patch.dict(echo.__globals__, fake):
+        expect(error, echo, session, session / "pin")
+    assert calls == 1
+
+
+exchange(lambda data: data)
+for alter in (lambda d: d[:-1], lambda d: d + b"x", lambda d: d[:-1] + b"\0"):
+    exchange(alter, error="USB SSH echo mismatch")
+exchange(lambda data: data, 255, "USB SSH exited with status 255")
+
+
+def network(root, fault="", error=None):
+    """Feed real endpoint() a private sysfs stand-in and fake ip JSON."""
+    device = root / port
+    interface = device / (port + ":1.0")
+    link = interface / "net/usb0"
+    link.mkdir(parents=True)
+    driver = root / ("cdc_ether" if fault == "driver" else "rndis_host")
+    driver.mkdir()
+    (interface / "driver").symlink_to(driver)
+    for name, value in dict(idVendor="1d6b", idProduct="0104", product="google-shiba",
+                            serial="shiba-mobile", speed="480", bConfigurationValue="1",
+                            devnum="42").items():
+        (device / name).write_text(("wrong" if name == fault else value) + "\n")
+    (link / "ifindex").write_text("79\n")
+    (link / "carrier").write_text("0\n" if fault == "carrier" else "1\n")
+    (link / "address").write_text("02:68:00:00:00:02\n" if fault == "mac" else "02:68:00:00:00:01\n")
+    clock = Clock()
+
+    def sysfs(path):
+        assert path == "/sys/bus/usb/devices"
+        return root
+
+    def ip(argv, *, timeout):
+        assert timeout == 1
+        if argv == ["ip", "-j", "-4", "addr", "show", "dev", "usb0"]:
+            return json.dumps([dict(ifindex=78 if fault == "index" else 79, addr_info=[
+                dict(local="172.16.88.1", prefixlen=24 if fault == "prefix" else 30)])])
+        assert argv == ["ip", "-j", "route", "get", "172.16.88.2", "from", "172.16.88.1"]
+        route = {"dev": "other" if fault == "route" else "usb0"}
+        if fault == "gateway":
+            route["gateway"] = "172.16.88.3"
+        return json.dumps([route])
+
+    fake = dict(time=clock, Path=sysfs, subprocess=SimpleNamespace(check_output=ip))
+    with patch.dict(endpoint.__globals__, fake):
+        if error:
+            expect(error, endpoint, port)
+        else:
+            assert endpoint(port) == sequence[0]
+
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    network(root / "normal")
+    for fault in ("idVendor", "idProduct", "product", "serial", "speed", "bConfigurationValue", "driver", "mac"):
+        network(root / fault, fault, "Unexpected USB network device")
+    for fault in ("carrier", "index", "prefix"):
+        network(root / fault, fault, "Timed out waiting for RNDIS, carrier or workstation address")
+    for fault in ("route", "gateway"):
+        network(root / fault, fault, "Unexpected USB network route")
+print("Passed simulated UART key pinning, RNDIS enumeration, host route and 64 KiB SSH echo checks.")

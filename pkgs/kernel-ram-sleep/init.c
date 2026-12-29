@@ -71,10 +71,20 @@ static long now_ms(void)
 #ifdef SHIBA_CORE_WATCHDOG
 #define WDT "/sys/class/watchdog/watchdog0/"
 
+#ifdef SHIBA_RAM_USB_RNDIS
+static bool rndis_stdio(void);
+#endif
+
 static int acquire_watchdog(void)
 {
-	if (mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, NULL) ||
-	    !read_attr(WDT "identity", "S3C2410 Watchdog\n") ||
+	if (mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, NULL))
+		return -1;
+#ifdef SHIBA_RAM_USB_RNDIS
+	/* Reserve 0..2 before the watchdog can take a missing console fd. */
+	if (!rndis_stdio())
+		return -1;
+#endif
+	if (!read_attr(WDT "identity", "S3C2410 Watchdog\n") ||
 	    !read_attr(WDT "timeout", "60\n") || !read_attr(WDT "nowayout", "1\n") ||
 	    !read_attr(WDT "state", "inactive\n") || !access("/dev/watchdog1", F_OK))
 		return -1;
@@ -165,6 +175,9 @@ static bool guarded_wlan(int watchdog, unsigned int cycle)
 #ifdef SHIBA_RAM_USB_UDC
 #include "usb-udc.h"
 #endif
+#ifdef SHIBA_RAM_USB_RNDIS
+#include "usb-ssh.h"
+#endif
 
 static bool run(void)
 {
@@ -213,6 +226,10 @@ static bool run(void)
 #endif
 #ifdef SHIBA_UFS
 	if (!check_ufs(0))
+		return false;
+#endif
+#ifdef SHIBA_RAM_USB_RNDIS
+	if (!rndis_host_key() || !rndis_start())
 		return false;
 #endif
 #ifdef SHIBA_RAM_USB_UDC
@@ -325,21 +342,27 @@ static bool run(void)
 	return true;
 }
 
+#ifdef SHIBA_RAM_USB_RNDIS
+int main(int argc, char **argv)
+{
+	if (getpid() != 1)
+		return rndis_command(argc, argv);
+#else
 int main(void)
 {
 	if (getpid() != 1)
 		return 2;
+#endif
 	logfd = open("/dev/kmsg", O_WRONLY);
 	if (logfd >= 0) {
 		dprintf(logfd, "<5>shiba-ram-init: start\n");
+		bool ok = run();
+
 #ifdef SHIBA_RAM_TOUCH_INPUT
 		/* Always release the bound device, including after a failed tap. */
-		bool ok = run();
 		ok = touch_unbind() && ok;
-		dprintf(logfd, "<5>shiba-ram-init: result=%s\n", ok ? "pass" : "fail");
-#else
-		dprintf(logfd, "<5>shiba-ram-init: result=%s\n", run() ? "pass" : "fail");
 #endif
+		dprintf(logfd, "<5>shiba-ram-init: result=%s\n", ok ? "pass" : "fail");
 	}
 	sleep(1);
 	reboot(RB_AUTOBOOT);

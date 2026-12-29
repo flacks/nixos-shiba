@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Replay synthetic suspend logs for the unbound DWC3 peripheral test."""
+"""Replay synthetic DWC3 suspend logs for idle, loopback and RNDIS profiles."""
 from pathlib import Path
 import json
 import runpy
@@ -23,12 +23,16 @@ BOUND = "zero gadget.0: zero ready"
 DEFER = "UDC core: zero: couldn't find an available UDC"
 CONFIG = "zero gadget.0: high-speed config #2: loopback"
 CMDLINE = "Kernel command line: g_zero.loopdefault=1"
+RNDIS = "configfs-gadget.g1 gadget.0 usb0: "
+MACS = [RNDIS + "HOST MAC 02:68:00:00:00:01", RNDIS + "MAC 02:68:00:00:00:02"]
+# Synthetic format fixture only. No key or captured console data is needed.
+HOST = "shiba-ram-ssh: host ssh-ed25519 " + "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 41 + "+/"
 
 
-def trace(usb=True, *, loopback=False, interval=1600):
-    release = "7.3.11-shiba-ram-sleep37" if loopback else "7.3.11-shiba-ram-sleep36"
+def trace(usb=True, *, loopback=False, rndis=False, interval=1600):
+    release = "7.3.11-shiba-ram-sleep" + ("38" if rndis else "37" if loopback else "36")
     lines = ["Linux version " + (release if usb else "7.3.0-rc7-shiba-ram-sleep6") + " test"]
-    prefix = "shiba-ram-usb: loopback " if loopback else "shiba-ram-usb: "
+    prefix = "shiba-ram-usb: " + ("rndis " if rndis else "loopback " if loopback else "")
     if usb:
         if loopback:
             lines.append(CMDLINE)
@@ -46,7 +50,9 @@ def trace(usb=True, *, loopback=False, interval=1600):
                       f"shiba-ram-init: power step={step} mode=0x11",
                       f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096"])
         if usb:
-            lines.append(f"shiba-ram-init: udc step={step} devices=1 bound={int(loopback)} active=1")
+            lines.append(f"shiba-ram-init: udc step={step} devices=1 bound={int(loopback or rndis)} active=1")
+        if rndis:
+            lines.append(f"shiba-ram-ssh: echo step={step} bytes=65536")
 
     def feed(step):
         lines.append(CL0 + f"SHIBA_WDT_PING_WRITE boottime_ns={now * 1000000} sequence={step+1} "
@@ -67,11 +73,13 @@ def trace(usb=True, *, loopback=False, interval=1600):
     now = 2000
     lines.append("shiba-ram-init: start")
     feed(0)
+    if rndis:
+        lines.extend([*MACS, HOST])
     inventory(0)
     for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
         cycle = step - 1
         duration = 5100 if step <= 3 else 2100
-        now += interval if loopback else 100
+        now += interval if loopback or rndis else 100
         lines.append(f"shiba-ram-init: step={step} test={mode}")
         feed(step)
         before = sample(0)
@@ -214,25 +222,67 @@ rejects(loop[:loop.index(BIND)] + [BOUND, BIND] + loop[loop.index(BOUND) + 1:])
 rejects(loop[:loop.index(BIND)] + [CONFIG] + loop[loop.index(BIND):])
 rejects(loop[:-2] + [DEFER] + loop[-2:])
 
+# The UART establishes one temporary host identity and the completion of
+# each echo. It never contributes identity information to the result.
+rndis = trace(rndis=True, interval=100)
+opened = rndis.index(HOST)
+rejects(rndis[:opened] + ["watchdog: watchdog0: watchdog did not stop!"] + rndis[opened:])
+rejects([line.replace("AAAAIA", "AAAAIQ") for line in rndis])
+ssh = dict(bound, usb_ssh_host_keys=1, usb_ssh_echoes=7)
+assert parse(rndis) == ssh
+assert parse([line for line in rndis if line not in MACS]) == ssh
+assert parse(trace(rndis=True, interval=8900)) == ssh
+for i, line in enumerate(rndis):
+    if line.startswith(("shiba-ram-ssh:", "shiba-ram-usb:", "shiba-ram-init: udc ", RNDIS)):
+        rejects(rndis[:i] + rndis[i + 1:])
+        rejects(rndis[:i] + [line] + rndis[i:])
+    if line.startswith("shiba-ram-ssh: echo"):
+        rejects(rndis[:i - 1] + [line, rndis[i - 1]] + rndis[i + 1:])
+        rejects(rndis[:i] + [rndis[i + 1], line] + rndis[i + 2:])
+for old, new in (("sleep38", "sleep37"), ("sleep38", "sleep36"), ("7.3.11-shiba-ram", "7.3.0-rc7-shiba-ram"),
+                 ("rndis suspend", "loopback suspend"), ("rndis resume", "resume"), ("bound=1", "bound=0"),
+                 ("ssh-ed25519", "ssh-rsa"), ("AAAAC3", "BAAAC3"), ("+/", "+"), ("+/", "++/"),
+                 ("+/", "=="), ("+/", "+/ comment"), ("bytes=65536", "bytes=65535"),
+                 ("echo step=2", "echo step=1"), ("echo step=2", "echo step=02"),
+                 ("usb0:", "usb1:"), ("configfs-gadget.g1", "configfs-gadget.g2"),
+                 ("00:01", "00:02"), ("00:02", "00:03")):
+    assert any(old in line for line in rndis)
+    rejects([line.replace(old, new) for line in rndis])
+for invalid in (BIND, CONFIG, "RNDIS command error -5, 1/2", "shiba-ram-ssh: failed", "shiba-tcpm: armed"):
+    rejects(rndis[:-2] + [invalid] + rndis[-2:])
+for prior in (good, loop):
+    rejects(prior[:2] + [HOST] + prior[2:])
+bare = [line for line in rndis if line != HOST]
+rejects(bare[:1] + [HOST] + bare[1:])
+late = next(i for i, line in enumerate(bare) if "echo step=0" in line)
+rejects(bare[:late] + [HOST] + bare[late:])
+
 # Only a complete, byte-exact host log can turn a UART run into a traffic result.
 with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
     uart, host = Path(tmp) / "uart", Path(tmp) / "host"
     cmd = [sys.executable, "-IB", str(HERE / "ram-sleep.py"), str(uart), "--installed-release", "7.3.11"]
-    args = [*cmd, "--loopback", str(host)]
     records = b"".join(f"step={step} bytes=65536\n".encode() for step in range(7))
     host.write_bytes(records)
     for prior in (good, trace(False)):
         uart.write_text("\n".join(prior))
         assert json.loads(subprocess.check_output(cmd)) == parse(prior)
-        assert subprocess.run(args, capture_output=True).returncode
-    uart.write_text("\n".join(loop))
-    assert subprocess.run(cmd, capture_output=True).returncode
-    assert json.loads(subprocess.check_output(args)) == dict(bound, usb_loopback_transfers=7,
-                                                             usb_loopback_bytes=7 * 65536)
-    for bad in (b"", records[:-1], records.replace(b"\n", b"\r\n"), records + b"\n",
-                records.replace(b"step=2", b"step=1"), records.replace(b"65536", b"65535", 1),
-                records.replace(b"step=0", b"step=00"), records + b"step=7 bytes=65536\n"):
-        host.write_bytes(bad)
-        result = subprocess.run(args, capture_output=True)
-        assert result.returncode and not result.stdout
-print("Passed USB sleep, Gadget Zero binding, seven host round trips and profile 6 regression.")
+        for flag in ("--loopback", "--rndis"):
+            assert subprocess.run([*cmd, flag, str(host)], capture_output=True).returncode
+    for name, lines, report in (("loopback", loop, bound), ("rndis", rndis, ssh)):
+        args = [*cmd, "--" + name, str(host)]
+        wrong = ["--rndis" if name == "loopback" else "--loopback", str(host)]
+        uart.write_text("\n".join(lines))
+        host.write_bytes(records)
+        for invalid in (cmd, [*cmd, *wrong], [*args, *wrong]):
+            result = subprocess.run(invalid, capture_output=True)
+            assert result.returncode and not result.stdout and HOST.encode() not in result.stderr
+        assert json.loads(subprocess.check_output(args)) == {
+            **report, f"usb_{name}_transfers": 7, f"usb_{name}_bytes": 7 * 65536,
+        }
+        for bad in (b"", records[:-1], records.replace(b"\n", b"\r\n"), records + b"\n",
+                    records.replace(b"step=2", b"step=1"), records.replace(b"65536", b"65535", 1),
+                    records.replace(b"step=0", b"step=00"), records + b"step=7 bytes=65536\n"):
+            host.write_bytes(bad)
+            result = subprocess.run(args, capture_output=True)
+            assert result.returncode and not result.stdout and HOST.encode() not in result.stderr
+print("Passed USB sleep, Gadget Zero and RNDIS echo checks, host evidence and profile 6 regression.")

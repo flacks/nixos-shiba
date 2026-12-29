@@ -9,7 +9,9 @@ import tempfile
 
 src = Path(__file__).resolve().parents[1] / "pkgs/kernel-ram-sleep"
 init = (src / "init.c").read_text()
-run = init[init.index("#ifdef SHIBA_WLAN_COMPARE\n#define FREEZE_TIMEOUT"):init.index("int main(void)")]
+# Stop at the end of run(), before either profile-specific main signature.
+end = init.rindex("\n}", 0, init.index("\nint main(")) + 2
+run = init[init.index("#ifdef SHIBA_WLAN_COMPARE\n#define FREEZE_TIMEOUT"):end]
 common = r"""
 #include <assert.h>
 #include <stdbool.h>

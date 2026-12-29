@@ -8,6 +8,7 @@ version=1
 side_keys=0
 usb_udc=0
 usb_loopback=0
+usb_rndis=0
 power_wake=0
 display=0
 spi_host=0
@@ -98,13 +99,16 @@ case ${1-} in
     --ufs) version=4 ;;
     --hibern8) version=5 ;;
     --device-sleep) version=6 ;;
-    --usb-udc|--usb-loopback)
+    --usb-udc|--usb-loopback|--usb-rndis)
         version=6
         usb_udc=1
         defines+=(-DSHIBA_RAM_USB_UDC=1)
         if [[ $1 == --usb-loopback ]]; then
             usb_loopback=1
             defines+=(-DSHIBA_RAM_USB_LOOPBACK=1)
+        elif [[ $1 == --usb-rndis ]]; then
+            usb_rndis=1
+            defines+=(-DSHIBA_RAM_USB_RNDIS=1)
         fi
         ;;
     --wlan-stop) version=7 ;;
@@ -125,6 +129,13 @@ if (( version >= 2 )); then
     options+=("$1")
     defines+=(-DSHIBA_CORE_WATCHDOG=1)
     shift
+fi
+if (( usb_rndis )); then
+    ulimit -c 0
+    session=${1:?Missing disposable USB session}
+    shift
+    [[ $session == /* ]] || session=$PWD/$session
+    options+=("$session")
 fi
 if (( version >= 3 )); then
     defines+=(-DSHIBA_PINCTRL=1 -I.)
@@ -175,7 +186,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--usb-udc|--usb-loopback|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--usb-udc|--usb-loopback|--usb-rndis session|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -188,7 +199,7 @@ if [[ -e $output || -L $output ]]; then
     echo "Output path already exists" >&2
     exit 1
 fi
-if (( version >= 11 )); then
+if (( version >= 11 || usb_rndis )); then
     python3 -IB "$root/tools/shiba_ram_radio.py" --check "$2" "$output"
 fi
 mkdir -m700 -- "$2"
@@ -199,6 +210,8 @@ if (( usb_udc )); then
     cat "$src/usb-udc.config" >>seed
     if (( usb_loopback )); then
         cat "$src/usb-loopback.config" >>seed
+    elif (( usb_rndis )); then
+        cat "$src/usb-rndis.config" >>seed
     else
         cat "$src/no-usb-loopback.config" >>seed
     fi
@@ -265,7 +278,7 @@ if (( version >= 10 )); then
     else
         cat "$src/wlan-attach.config" >>seed
     fi
-else
+elif (( !usb_rndis )); then
     cat "$src/no-net.config" >>seed
 fi
 if (( version >= 7 )); then
@@ -329,6 +342,7 @@ fi
 profile_id=$version
 if (( usb_udc )); then profile_id=36; fi
 if (( usb_loopback )); then profile_id=37; fi
+if (( usb_rndis )); then profile_id=38; fi
 if (( side_keys )); then
     profile_id=19
     if (( power_wake )); then
@@ -367,6 +381,11 @@ touch -d @0 init
 if (( version >= 11 )); then
     export TMPDIR=$PWD
     python3 -IB "$root/tools/shiba_ram_radio.py" --stage "$firmware" "$regdb" "${station[@]}"
+elif (( usb_rndis )); then
+    {
+        cat "$src/files"
+        python3 -IB "$root/tools/shiba_ram_rndis.py" files "$session"
+    } | ./gen_init_cpio -t 0 - >out/usr/shiba-sleep.cpio
 else
     ./gen_init_cpio -t 0 "$src/files" >out/usr/shiba-sleep.cpio
 fi
@@ -385,6 +404,8 @@ python3 -IB "$root/tools/shiba-ram-sleep.py" --build out --init init \
     "${options[@]}" --audit "$audit" --output "$output" >pack.json
 if (( version >= 11 )); then
     echo "Private firmware image verified. Keep the image, build tree and pack.json private."
+elif (( usb_rndis )); then
+    echo "Private USB session image verified. Keep the image, build tree and pack.json private."
 else
     cat pack.json
 fi

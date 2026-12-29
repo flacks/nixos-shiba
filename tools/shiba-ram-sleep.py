@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Pack a disposable serial-only Shiba v4 sleep image. No device access."""
+"""Pack a disposable Shiba v4 sleep image. No device access."""
 
 import argparse
 import gzip
@@ -44,7 +44,7 @@ SPI_HOST_OPTIONS = {"SHIBA_RAM_SPI_HOST", "SHIBA_PERIC1_INHERITED_CLOCKS", "SHIB
 USB_UDC_OPTIONS = {"SHIBA_USB_HANDOFF", "SHIBA_RAM_USB_UDC"}
 
 
-def check_usb_udc(enabled, usb_loopback=False):
+def check_usb_udc(enabled, usb_loopback=False, usb_rndis=False):
     # ARCH_HAS_HCD and the OHCI byte order describe the architecture. The two
     # gadget constants are present even without any USB functions selected.
     metadata = {"USB_ARCH_HAS_HCD", "USB_OHCI_LITTLE_ENDIAN", "USB_GADGET_VBUS_DRAW",
@@ -53,26 +53,41 @@ def check_usb_udc(enabled, usb_loopback=False):
     expected = USB_UDC_OPTIONS | {"USB_SUPPORT", "USB_COMMON", "USB_GADGET",
                                   "USB_DWC3", "USB_DWC3_GADGET", "USB_DWC3_EXYNOS",
                                   "PHY_EXYNOS5_USBDRD", "PHY_SNPS_EUSB2"}
-    # USB_LIBCOMPOSITE selects the filesystem, but the configfs gadget
-    # interface, HNP test mode and all other functions remain excluded.
+    forbidden = {"DEBUG_FS", "TYPEC", "EXTCON", "INPUT", "I2C", "SPI",
+                 "DRM", "PCI", "GPIO_CDEV", "GPIO_SYSFS"}
+    # Gadget Zero selects CONFIGFS_FS but never exposes a configfs gadget.
     if usb_loopback:
         expected.update({"SHIBA_RAM_USB_LOOPBACK", "USB_LIBCOMPOSITE", "USB_F_SS_LB", "USB_ZERO"})
-    forbidden = {"DEBUG_FS", "TYPEC", "EXTCON", "INPUT", "I2C", "SPI",
-                 "DRM", "NET", "PCI", "GPIO_CDEV", "GPIO_SYSFS"}
-    if drivers != expected or enabled & forbidden or ("CONFIGFS_FS" in enabled) != usb_loopback:
+    if usb_rndis:
+        expected.update({"SHIBA_RAM_USB_RNDIS", "USB_LIBCOMPOSITE", "USB_CONFIGFS", "USB_CONFIGFS_RNDIS",
+                         "USB_U_ETHER", "USB_F_RNDIS"})
+        forbidden.update({"WIRELESS", "WLAN", "ETHERNET", "NETFILTER", "PACKET", "IPV6",
+                          "IP_MULTICAST", "IP_ADVANCED_ROUTER"})
+        required = {"NET", "NETDEVICES", "INET", "UNIX", "FUTEX", "POSIX_TIMERS",
+                    "EPOLL", "EVENTFD", "SIGNALFD", "TIMERFD"}
+        if usb_loopback or required - enabled:
+            raise ValueError("Unexpected RNDIS network profile")
+    else:
+        forbidden.add("NET")
+    if drivers != expected or enabled & forbidden or ("CONFIGFS_FS" in enabled) != (usb_loopback or usb_rndis):
         raise ValueError("Unexpected USB controller or gadget profile")
 
 
-def check_usb_init(data, usb_udc, usb_loopback=False):
+def check_usb_init(data, usb_udc, usb_loopback=False, usb_rndis=False):
+    bound = usb_loopback or usb_rndis
     marker = b"shiba-ram-init: udc "
     udc = b"/sys/class/udc"
     if (data.count(marker) != int(usb_udc) or (udc in data) != usb_udc
-            or (usb_loopback and not usb_udc)):
+            or (bound and not usb_udc) or (usb_loopback and usb_rndis)):
         raise ValueError("Init does not match the USB controller profile")
+    for item in (b"/bin/dropbear", b"/bin/dropbearkey", b"shiba-rndis-echo",
+                 b"shiba-ram-ssh: host ssh-ed25519 %s\n", b"shiba-ram-ssh: echo step=%u bytes=65536\n"):
+        if (item + b"\0" in data) != usb_rndis:
+            raise ValueError("Init does not match the USB SSH profile")
     if not usb_udc:
         return
     power = b"/sys/devices/platform/shiba-usb-handoff/11210000.usb/power/"
-    status = b"step=%u devices=1 bound=" + (b"1" if usb_loopback else b"0") + b" active=1\n"
+    status = b"step=%u devices=1 bound=" + (b"1" if bound else b"0") + b" active=1\n"
     required = [marker + status, udc, b"/sys/bus/gadget/devices",
                 power + b"control", power + b"runtime_status", b"%s/%s/device",
                 b"/sys/class/phy", b"phy-11100000.phy.", b"phy-11110000.phy.",
@@ -80,11 +95,18 @@ def check_usb_init(data, usb_udc, usb_loopback=False):
                 b"/sys/bus/platform/drivers/exynos5_usb3drd_phy/11100000.phy",
                 b"/sys/bus/platform/drivers/snps-eusb2-hsphy/11110000.phy",
                 b"high-speed\n", b"\0on\n", b"\0active\n"]
-    for item in (b"/sys/bus/gadget/drivers/zero", b"\0zero\n", b"\0configured\n"):
+    if (b"\0configured\n\0" in data) != bound:
+        raise ValueError("Init does not match the USB configuration state")
+    for item in (b"/sys/bus/gadget/drivers/configfs-gadget.g1", b"\0g1\n", b"/config/usb_gadget/g1/UDC",
+                 b"/config/usb_gadget/g1/functions/rndis.usb0/host_addr", b"/sys/class/net/usb0/address",
+                 b"02:68:00:00:00:01\n", b"02:68:00:00:00:02\n", b"shiba-mobile\n", b"google-shiba\n"):
+        if (item + b"\0" in data) != usb_rndis:
+            raise ValueError("Init does not match the RNDIS profile")
+    for item in (b"/sys/bus/gadget/drivers/zero", b"\0zero\n"):
         if (item + b"\0" in data) != usb_loopback:
             raise ValueError("Init does not match the Gadget Zero profile")
     for item in (b"\0not attached\n", b"\0UNKNOWN\n"):
-        if (item + b"\0" in data) == usb_loopback:
+        if (item + b"\0" in data) == bound:
             raise ValueError("Unexpected unbound controller check")
     required.extend(udc + b"/11210000.usb/" + attr for attr in
                     (b"state", b"function", b"maximum_speed", b"current_speed", b"is_otg", b"gadget/driver"))
@@ -92,10 +114,13 @@ def check_usb_init(data, usb_udc, usb_loopback=False):
         raise ValueError("Missing USB controller or PHY check")
 
 
-def check_usb_kernel(raw, usb_loopback):
+def check_usb_kernel(raw, usb_loopback, usb_rndis=False):
+    if usb_loopback and usb_rndis:
+        raise ValueError("Select a single USB profile")
     if b"peripheral high-speed only" not in raw or (b"g_zero.loopdefault\0" in raw) != usb_loopback:
         raise ValueError("Unexpected USB handoff or loopback parameter")
-    for prefix, expected in ((b"shiba-ram-usb: ", not usb_loopback), (b"shiba-ram-usb: loopback ", usb_loopback)):
+    for prefix, expected in ((b"shiba-ram-usb: ", not (usb_loopback or usb_rndis)),
+                             (b"shiba-ram-usb: loopback ", usb_loopback), (b"shiba-ram-usb: rndis ", usb_rndis)):
         for phase in (b"ready", b"suspend cycle=%u", b"resume cycle=%u"):
             if (prefix + phase + b"\n\0" in raw) != expected:
                 raise ValueError("Unexpected USB profile or PM check")
@@ -212,7 +237,8 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
                     touch_rails=False, touch_provider=False, touch_consumer=False,
                     touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
-                    touch_irq=False, touch_input=False, touch_power_wake=False, usb_udc=False, usb_loopback=False):
+                    touch_irq=False, touch_input=False, touch_power_wake=False,
+                    usb_udc=False, usb_loopback=False, usb_rndis=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
@@ -244,11 +270,13 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
         raise ValueError("SPI host requires the display profile")
     if display and not (power_wake and device_sleep):
         raise ValueError("Display requires Power wake and UFS device sleep")
-    if usb_loopback and not usb_udc:
-        raise ValueError("USB loopback requires the controller")
+    if (usb_loopback or usb_rndis) and (not usb_udc or (usb_loopback and usb_rndis)):
+        raise ValueError("USB requires one gadget and the controller")
     if usb_udc:
         if not all(stages[:6]) or any(stages[6:]) or side_keys or power_wake:
             raise ValueError("USB requires isolated UFS device sleep")
+        if usb_rndis:
+            return 38
         return 37 if usb_loopback else 36
     if side_keys or power_wake:
         if power_wake and device_sleep and not any(stages[6:]):
@@ -265,7 +293,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if 15 <= version <= 37:
+    if 15 <= version <= 38:
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -279,9 +307,14 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
            display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
            touch_rails=False, touch_provider=False, touch_consumer=False,
            touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
-           touch_irq=False, touch_input=False, touch_power_wake=False, usb_udc=False, usb_loopback=False):
+           touch_irq=False, touch_input=False, touch_power_wake=False,
+           usb_udc=False, usb_loopback=False, usb_rndis=None):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    rndis = usb_rndis is not None
+    if ((b"CONFIG_SHIBA_RAM_USB_RNDIS=y" in config.splitlines()) != rndis
+            or (rndis and (not usb_udc or usb_loopback))):
+        raise ValueError("Unexpected RAM USB RNDIS configuration")
     if ((b"CONFIG_SHIBA_RAM_USB_LOOPBACK=y" in config.splitlines()) != usb_loopback
             or (usb_loopback and not usb_udc)):
         raise ValueError("Unexpected RAM USB loopback configuration")
@@ -425,12 +458,14 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     profile = "core" if core_watchdog else "boot"
     fragments = ["config", f"watchdog-{profile}.config",
                  "usb-udc.config" if usb_udc else "no-usb.config"]
-    if usb_udc:
+    if rndis:
+        fragments.append("usb-rndis.config")
+    elif usb_udc:
         fragments.append("usb-loopback.config" if usb_loopback else "no-usb-loopback.config")
     if wlan_attach or radio is not None:
         fragments.append("wlan-station.config" if station is not None else "wlan-no-ip.config")
         fragments.extend(("wlan-client.config", "wlan-attach.config" if wlan_attach else "wlan-radio.config"))
-    else:
+    elif not rndis:
         fragments.append("no-net.config")
     fragments.append("wlan.config" if wlan_stop else "no-pci.config")
     if wlan_resources:
@@ -566,7 +601,9 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             expected.update(USB_UDC_OPTIONS)
             if usb_loopback:
                 expected.add("SHIBA_RAM_USB_LOOPBACK")
-            check_usb_udc(enabled, usb_loopback)
+            if rndis:
+                expected.add("SHIBA_RAM_USB_RNDIS")
+            check_usb_udc(enabled, usb_loopback, rndis)
         if power_wake:
             expected.update({"SHIBA_RAM_SIDE_KEYS", "SHIBA_RAM_KEY_WAKE"})
         if display:
@@ -685,7 +722,10 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                          "dwc3_probe", "dwc3_plat_suspend", "dwc3_plat_resume", "dwc3_gadget_init",
                          "dwc3_gadget_suspend", "dwc3_gadget_resume", "usb_add_gadget"):
                 offset(name)
-            check_usb_kernel(raw, usb_loopback)
+            check_usb_kernel(raw, usb_loopback, rndis)
+            if rndis:
+                for name in ("rndis_bind", "rndis_set_alt", "gether_connect", "configfs_composite_bind"):
+                    offset(name)
             if usb_loopback:
                 for name in ("zero_bind", "loopback_bind", "loopback_complete", "usb_composite_probe"):
                     offset(name)
@@ -705,7 +745,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                               display, spi_host, acpm_read, acpm_mfd,
                               touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                              touch_release, touch_identity, touch_irq, touch_input, touch_power_wake, usb_udc, usb_loopback)
+                              touch_release, touch_identity, touch_irq, touch_input, touch_power_wake,
+                              usb_udc, usb_loopback, rndis)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -725,6 +766,9 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             raise ValueError("Unexpected allocation counter profile")
     files, _ = handheld["read_archive"](archive)
     allowed = {"init", "dev", "dev/console", "dev/kmsg", "sys"}
+    if rndis:
+        import shiba_ram_rndis
+        allowed.update(shiba_ram_rndis.verify(files, usb_rndis))
     if radio is not None:
         import shiba_ram_radio
         allowed.update(shiba_ram_radio.verify(files, radio))
@@ -743,7 +787,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     if files["init"].mode != (stat.S_IFREG | 0o755) or data != init.read_bytes():
         raise ValueError("Embedded init mismatch")
     verify_init(data)
-    check_usb_init(data, usb_udc, usb_loopback)
+    check_usb_init(data, usb_udc, usb_loopback, rndis)
     if (b"shiba-ram-init: display step=" in data) != display:
         raise ValueError("Init does not match the display profile")
     if display:
@@ -859,7 +903,8 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          power_wake_ufs=False, power_wake_display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
          touch_rails=False, touch_provider=False, touch_consumer=False,
          touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
-         touch_irq=False, touch_input=False, touch_power_wake=False, usb_udc=False, usb_loopback=False):
+         touch_irq=False, touch_input=False, touch_power_wake=False,
+         usb_udc=False, usb_loopback=False, usb_rndis=None):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
@@ -869,8 +914,9 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
                        touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
                        touch_release, touch_identity, touch_irq, touch_input, touch_power_wake)
     display = any(display_choices)
-    if usb_loopback:
-        if usb_udc:
+    rndis = usb_rndis is not None
+    if usb_loopback or rndis:
+        if usb_udc or (usb_loopback and rndis):
             raise ValueError("Select a single USB profile")
         usb_udc = True
     if usb_udc:
@@ -917,22 +963,25 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
     if (wlan_radio_us is None) != (regdb is None):
         raise ValueError("Provide both the private firmware and the regulatory database")
     radio = None
-    if wlan_radio_us is not None:
+    if wlan_radio_us is not None or rndis:
         import shiba_ram_radio
         shiba_ram_radio.check_destination(output)
+    if wlan_radio_us is not None:
         radio = shiba_ram_radio.inputs(wlan_radio_us, regdb)
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                  wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                  repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                  display, spi_host, acpm_read, acpm_mfd,
                  touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                 touch_release, touch_identity, touch_irq, touch_input, touch_power_wake, usb_udc, usb_loopback)
+                 touch_release, touch_identity, touch_irq, touch_input, touch_power_wake,
+                 usb_udc, usb_loopback, usb_rndis)
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                               display, spi_host, acpm_read, acpm_mfd,
                               touch_rails, touch_provider, touch_consumer, touch_reset, touch_power,
-                              touch_release, touch_identity, touch_irq, touch_input, touch_power_wake, usb_udc, usb_loopback)
+                              touch_release, touch_identity, touch_irq, touch_input, touch_power_wake,
+                              usb_udc, usb_loopback, rndis)
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": ram_cmdline(version)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -974,6 +1023,7 @@ if __name__ == "__main__":
     profile.add_argument("--device-sleep", action="store_true")
     profile.add_argument("--usb-udc", action="store_true")
     profile.add_argument("--usb-loopback", action="store_true")
+    profile.add_argument("--usb-rndis", type=Path, metavar="SESSION")
     profile.add_argument("--wlan-stop", action="store_true")
     profile.add_argument("--wlan-restart", action="store_true")
     profile.add_argument("--wlan-resources", action="store_true")
