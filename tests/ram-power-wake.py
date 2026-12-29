@@ -675,29 +675,45 @@ for bad in ("WARNING: CPU: 0", "Warning: short read", "shiba-ram-consumer: ident
     rejects(identity[:-2] + [bad] + identity[-2:])
 
 
-def tap_trace(frames, probe_at):
+def tap_trace(frames, probe_at, empty=0, idle=0, point_type=0, skipped=0):
     lines = []
     for i, line in enumerate(identity):
         if i == probe_at:
             lines.append("shiba-ram-irq: GPN0-0 parent installed")
         lines.append(line.replace("sleep32", "sleep33"))
         if line == "shiba-ram-consumer: identity step=2 bytes=28 checksum=ok match=1":
-            lines += ["shiba-ram-consumer: tap ready step=2",
-                      f"shiba-ram-consumer: tap step=2 frames={frames} press=1 release=1"]
+            lines += [f"shiba-ram-consumer: tap ready step=2 empty={empty} idle={idle}",
+                      f"shiba-ram-consumer: tap step=2 frames={frames} skipped={skipped} "
+                      f"type={point_type} press=1 release=1"]
         if line == "shiba-ram-init: identity step=2 match off":
             lines.append("shiba-ram-init: tap verified off")
     return lines
 
 
 start = identity.index("shiba-ram-init: start")
-for frames, position in ((2, 1), (256, start), (19, start - 1)):
-    tap = tap_trace(frames, position)
-    assert parse(tap) == dict(parse(identity), touch_irq_parents=1, touch_tap_frames=frames,
-                              touch_tap_presses=1, touch_tap_releases=1)
+for empty, idle in ((0, 0), (1, 0), (0, 1)):
+    for frames, skipped, position, point_type in ((2, 0, 1, 0), (2, 254, start, 2), (40, 3, 1, 2),
+                                                 (256, 0, start, 2), (19, 1, start - 1, 15)):
+        tap = tap_trace(frames, position, empty, idle, point_type, skipped)
+        assert parse(tap) == dict(parse(identity), touch_irq_parents=1, touch_empty_irqs=empty,
+                                  touch_idle_reports=idle, touch_tap_frames=frames,
+                                  touch_skipped_irqs=skipped, touch_point_type=point_type,
+                                  touch_tap_presses=1, touch_tap_releases=1)
+    rejects(tap_trace(1, 1, empty, idle))
+    rejects(tap_trace(1, 1, empty, idle, skipped=1))
 rejects(tap_trace(2, start + 1))
 rejects([line.replace("sleep32", "sleep33") for line in identity])
-for frames in (0, 1, 257, -1, "02", "2.0", "2 ", "18446744073709551616"):
+rejects(tap_trace(2, 1, empty=1, idle=1))
+for invalid in (2, -1, "01", "0.0", "1 ", "", "1 empty=0", "1 idle=0"):
+    rejects(tap_trace(2, 1, empty=invalid))
+    rejects(tap_trace(2, 1, idle=invalid))
+for frames in (0, 257, -1, "02", "2.0", "2 ", "18446744073709551616"):
     rejects(tap_trace(frames, 1))
+rejects(tap_trace(256, 1, skipped=1))
+for invalid in (255, -1, "01", "1.0", "1 ", "", "1 skipped=0"):
+    rejects(tap_trace(2, 1, skipped=invalid))
+for invalid in (1, 3, 16, -1, "02", "2.0", "2 ", "", "2 type=0"):
+    rejects(tap_trace(2, 1, point_type=invalid))
 for i, line in enumerate(tap):
     if " tap " in line or "GPN0" in line:
         rejects(tap[:i] + tap[i + 1:])
@@ -709,6 +725,9 @@ for i, line in enumerate(tap):
         rejects(tap[:i + 1] + ["unrelated event"] + tap[i + 1:])
         rejects(tap[:i] + [tap[i + 1], line] + tap[i + 2:])
 for old, new in (("sleep33", "sleep32"), ("GPN0-0", "GPN0-1"), ("tap ready step=2", "tap ready step=1"),
+                 (" empty=0", ""), (" idle=1", ""), ("empty=0 idle=1", "idle=1 empty=0"),
+                 (" skipped=1", ""), ("frames=19 skipped=1", "skipped=1 frames=19"),
+                 (" type=15", ""), ("skipped=1 type=15", "type=15 skipped=1"),
                  ("tap step=2", "tap step=1"), ("press=1", "press=0"), ("release=1", "release=2"),
                  ("tap verified off", "tap verified on"), ("checksum=ok", "checksum=bad"),
                  ("immediate=0 raw=0", "immediate=0 raw=1"), ("devices=1", "devices=2")):

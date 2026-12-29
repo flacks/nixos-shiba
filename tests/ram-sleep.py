@@ -258,19 +258,23 @@ def consume_touch_irq(window):
     done = window.index("shiba-ram-init: identity step=2 match off") + 1
     require(parent < start < ready and ready + 2 < done < len(window),
             "Unexpected touch IRQ or tap order")
-    require(window[ready] == "shiba-ram-consumer: tap ready step=2" and
-            window[ready + 2].startswith("shiba-ram-consumer: reassert step=2 ") and
+    early = counters(window[ready], "shiba-ram-consumer: tap ready step=2", ("empty", "idle"))
+    require(early["empty"] + early["idle"] <= 1, "Multiple touch IRQs before the tap window")
+    require(window[ready + 2].startswith("shiba-ram-consumer: reassert step=2 ") and
             window[done] == "shiba-ram-init: tap verified off", "Unexpected touch tap sequence")
-    frames = counters(window[ready + 1], "shiba-ram-consumer: tap step=2", ("frames",),
-                      " press=1 release=1")["frames"]
-    require(2 <= frames <= 256, "Invalid touch tap frame count")
+    tap = counters(window[ready + 1], "shiba-ram-consumer: tap step=2",
+                   ("frames", "skipped", "type"), " press=1 release=1")
+    require(tap["frames"] >= 2 and tap["frames"] + tap["skipped"] <= 256,
+            "Invalid touch tap frame or skipped IRQ count")
+    # goodix_berlin_report_state() excludes stylus hover and stylus contacts.
+    require(tap["type"] <= 15 and tap["type"] not in (1, 3), "Invalid touch point type")
     consumed = {parent, ready, ready + 1, done}
     remaining = [line for i, line in enumerate(window) if i not in consumed]
     unexpected = re.compile(r"(?i)gpn0|\btap\b|(?:disabling|unhandled|bad) irq|"
                             r"\birq\b.*(?:nobody cared|failed|error|unhandled)")
     require(not any(unexpected.search(line) for line in remaining),
             "Unexpected touch IRQ or tap activity")
-    return remaining, frames
+    return remaining, tap, early
 
 
 def check_spi_host(window, dbv, *, touch_rails):
@@ -746,7 +750,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     window, ram_release, profile = boot_window(lines, installed_release)
     if 19 <= profile <= 33:
         if profile == 33:
-            window, frames = consume_touch_irq(window)
+            window, tap, early = consume_touch_irq(window)
         result = keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
                              display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
                              acpm_mfd=profile >= 25, touch_rails=profile >= 26,
@@ -754,7 +758,9 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
                              touch_reset=profile >= 29, touch_power=profile >= 30,
                              touch_release=profile >= 31, touch_identity=profile >= 32)
         if profile == 33:
-            result.update(touch_irq_parents=1, touch_tap_frames=frames,
+            result.update(touch_irq_parents=1, touch_empty_irqs=early["empty"],
+                          touch_idle_reports=early["idle"], touch_tap_frames=tap["frames"],
+                          touch_skipped_irqs=tap["skipped"], touch_point_type=tap["type"],
                           touch_tap_presses=1, touch_tap_releases=1)
         return result
     spare = profile == 15

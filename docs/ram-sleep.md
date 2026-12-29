@@ -57,7 +57,7 @@ touch controller start during each powered interval.
 The [identity test](#reading-the-touchscreen-identity) reads the
 controller's version record once per interval and compares the replies.
 The [tap test](#one-tap-after-the-second-wake) adds the touchscreen's
-runtime interrupt and checks a press and release on the final frame.
+runtime interrupt and checks a press and release after the second wake.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -862,12 +862,25 @@ Goodix driver's suspend and resume callbacks untested.
 
 ## One tap after the second wake
 
-**Host-tested, pending a handset run.** Two ARM64 builds produced the
-same image. The host ran 168 tap and cleanup cases with simulated
-interrupts and SPI replies. The fixture uses the Goodix driver's
-packed IC information structures to generate replies independently of
-the RAM parser. It caught an incorrect event address offset in the
-first implementation before the image reached the handset.
+**The Pixel passed with one physical tap.** Both suspend-to-idle
+cycles used timer wakes. The touchscreen was off during each sleep.
+The RAM consumer powered it up again and verified its identity before
+listening for a tap on the green screen.
+
+| Attempt | Timer wake | Full request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| 1 | 2004 ms | 2346 ms | 59 s → 57 s |
+| 2 | 2028 ms | 2390 ms | 59 s → 57 s |
+
+The successful run cleared one initial zero-contact report. The
+first contact had type 2. The driver checked 40 frames, recorded one
+press and one release, and skipped three interrupts with empty status.
+It verified reset low and both supplies off before the normal restart.
+All three read-only UFS checks passed. After each of five temporary
+boots, automatic unlock, Phosh, USB and Wi-Fi worked on confirmed B.
+Both slot records and all 36 boot ranges matched the baseline. The
+installed Goodix driver's suspend and resume callbacks and wake by
+touch remain untested here.
 
 Profile 33 adds the dedicated falling-edge route for GPN0-0 on the
 CUSTOM_ALIVE controller. Direct GPIO requests on this pin remain
@@ -882,12 +895,32 @@ the test handset. The event register is `0x10308`, with an 8-byte
 header and 14 bytes per contact. The only write command clears that
 register's status byte after validating a frame.
 
-PID 1 waits for a quiet 100 ms after the interrupt is enabled. Each
-edge signals a completion. PID 1 then checks the header and any single
-contact, tracks the finger ID until release and acknowledges accepted
-frames. No coordinates are logged. The test stops after 35 seconds
-or 256 frames. It disables and frees the interrupt before asserting
-reset and turning off the supplies, including on errors.
+The first run stopped immediately on an interrupt at startup. On a
+second run PID 1 read status `0x82`. A third run confirmed the header
+checksum and zero contacts. The consumer now allows one early edge.
+It leaves a zero status alone and clears a valid `0x82` report only
+when the contact count is zero. Either case requires another 100 ms
+of quiet. Neither contributes a press or release to the test.
+
+After that quiet period, each edge signals a completion. PID 1 checks
+the header and single contact, tracks the finger ID until release
+and acknowledges accepted frames. As in `goodix_berlin_report_state()`,
+the low nibble of a contact distinguishes stylus hover (1) and pen
+(3) from finger input. The test rejects both stylus types.
+
+One run accepted three contact frames and then read status zero.
+The installed driver ignores such interrupts. The test now counts
+them separately and leaves the status register alone. An empty
+interrupt cannot signal release, reset the 35-second deadline or
+extend the limit of 256 interrupts. Only a valid zero-contact frame
+after a press can finish the tap. The test reports the first contact
+type and frame count without logging coordinates. It frees the
+interrupt before asserting reset and turning off the supplies,
+including on errors.
+
+The host ran 186 IRQ and cleanup cases with simulated interrupts and
+SPI replies. The fixture uses the Goodix driver's packed IC information
+structures to generate replies independently of the RAM parser.
 
 ```sh
 python3 -IB tests/ram-side-key-pins.py "$linux" --require-touch-irq
@@ -1385,7 +1418,7 @@ Use the kernel revision and builder option for the desired test.
 | Touchscreen supply cycles, 7.3.11 | `f53a20a050e06ad3e3e00fe118dc2ef42be46ef1` | `--touch-power` |
 | Touchscreen reset release, 7.3.11 | `afc8187069dcb64cf494ea3c76044c56795f2f0b` | `--touch-release` |
 | Touchscreen identity, 7.3.11 | `372b26ab74e32a984269a3551335a488e01c454f` | `--touch-identity` |
-| Post-resume tap, 7.3.11 | `8c9ea7e9610053f0319c2a5135c062b7a1297707` | `--touch-irq` |
+| Post-resume tap, 7.3.11 | `8cc52541f3a185169f2b8a8b47dc21dc1d661a30` | `--touch-irq` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1593,9 +1626,8 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 32 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 33 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
-The profile 33 digest covers two matching host builds.
 The firmware profiles contain private files, so their digests are omitted.
 
 | Profile | Bytes | Boot image SHA-256 |
@@ -1624,7 +1656,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Touchscreen supply cycles | 3,309,568 | `a11dfa1c4a26bd897448b433b5cc9f31d0687ee7d0d1c003ae4ccbcf8f65c95e` |
 | Touchscreen reset release | 3,309,568 | `57d3a65c3650186b6107c3102c54a026cfd9264192452ff5c4c72105c00d366c` |
 | Touchscreen identity | 3,313,664 | `9bfe1e29b65fd1f0eba2bd27baef092c12c9495840438db49839b6db129fab26` |
-| Post-resume tap | 3,317,760 | `0b3f64bd9612150b509919184b6bafddde34837f649ce5f8a8384ef54324a2ff` |
+| Post-resume tap | 3,317,760 | `061af807fa8ee0fa4a5362991f1180ff70ddb84ac0ee3dd467ff37c98375995e` |
 
 ## Handset results
 
