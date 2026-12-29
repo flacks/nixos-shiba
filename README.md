@@ -121,6 +121,8 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   The [reset test](docs/ram-sleep.md#holding-touchscreen-reset-low)
   found that reset started as an input. Linux drove it
   low once and verified that it remained a low output after both wakes.
+  With reset held low, [three power cycles](docs/ram-sleep.md#cycling-the-touchscreen-supplies)
+  returned both touch supplies to their disabled settings.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

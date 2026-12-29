@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 30):
+        for profile in range(1, 31):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -332,15 +332,61 @@ class BootReleases(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 check(path + previous + extra, True, False)
 
+    def test_touch_power_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False, power_wake=True,
+                    display=True, spi_host=True, acpm_mfd=True, touch_rails=True,
+                    touch_provider=True, touch_consumer=True, touch_reset=True)
+        self.assertEqual(version(**base), 29)
+        self.assertEqual(version(**base, touch_power=True), 30)
+        for flags in (dict(touch_reset=False), dict(touch_consumer=False), dict(acpm_mfd=False),
+                      dict(acpm_read=True), dict(spi_host=False), dict(device_sleep=False), dict(wlan_stop=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags), touch_power=True)
+
+    def test_touch_power_config(self):
+        fragment = ROOT / "pkgs/kernel-ram-sleep/touch-power.config"
+        self.assertEqual(fragment.read_text().splitlines(), ["CONFIG_SHIBA_RAM_TOUCH_POWER=y"])
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for enabled, requested, reset in ((False, True, True), (True, False, True), (True, True, False)):
+                (build / ".config").write_text(fragment.read_text() if enabled else "")
+                with self.subTest(enabled=enabled, requested=requested, reset=reset), self.assertRaisesRegex(
+                        ValueError, "RAM touch power configuration"):
+                    packer["verify"](build, build / "init", power_wake=True, device_sleep=True, display=True,
+                                     spi_host=True, acpm_mfd=True, touch_rails=True, touch_provider=True,
+                                     touch_consumer=True, touch_reset=reset, touch_power=requested)
+
+    def test_touch_power_init(self):
+        check = packer["check_consumer_init"]
+        path = b"/sys/bus/platform/drivers/shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer\0"
+        marker = b"shiba-ram-init: power step=%u off"
+        expected = b"cycle-off\n\0"
+        previous = b"shiba-ram-init: reset step=%u output-low"
+        low = b"output-low\n\0"
+        valid = path + marker + b"\n\0" + expected
+        check(valid, True, True, True)
+        for data in (path + marker, path + expected, marker + expected, valid + previous, valid + low,
+                     path + previous + low, valid + b"shiba-ram-init: consumer step=%u match"):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                check(data, True, True, True)
+        for extra in (marker, expected):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                check(path + previous + low + extra, True, True)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](30)
+            packer["ram_releases"](31)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep30"), last],
+                      [first.replace("sleep13", "sleep31"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

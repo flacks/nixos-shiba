@@ -50,6 +50,8 @@ The [consumer test](#touchscreen-resource-acquisition) also claims the
 reset GPIO and reads both supplies through the regulator consumer API.
 The [reset test](#holding-touchscreen-reset-low) holds that line low
 as an output while the supplies stay disabled.
+The [power test](#cycling-the-touchscreen-supplies) cycles both supplies
+with reset asserted and verifies that they are off before each sleep.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -66,7 +68,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 29 enable read-only block devices and still exclude
+Profiles 21 through 30 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -685,6 +687,64 @@ and wvkbd and restored the installed Goodix input device. The 1 MiB
 USB echo and Wi-Fi DNS and HTTPS checks passed. Both slot records
 and all 36 boot ranges matched the baseline.
 
+## Cycling the touchscreen supplies
+
+Profile 30 runs the Goodix supply sequence before the first sleep and
+after each of the two timer wakes. It keeps GPP21-2 low and leaves
+the SPI bus empty. Both supplies must start disabled, with the original
+selector values. The consumer enables VDDIO, waits 3 ms, enables AVDD
+and waits 15 ms. It disables them in reverse order. Both supplies are
+off during suspend.
+
+The RAM driver allows a single matching ACPM update for each regulator
+request from PID 1. The bus independently checks the S2MPG14 PMIC bank,
+IPC channel 2, Speedy channel 0, the two control addresses and the
+mode mask `0xc0`. It rejects full writes, voltage changes and updates
+to any other rail. The consumer checks both control bytes and the
+reset direction and level after each transition.
+
+An error stops further cycles. The consumer releases its regulator
+references in reverse order even if the test window expires. If an
+enable reaches firmware but the regulator core reports failure, the
+consumer checks for that rail's exact on-state before attempting a
+masked clear. A failed read or unresponsive controller can prevent
+confirmation of cleanup. Preserve the serial trace on failure.
+
+```sh
+python3 -IB tests/s2mpg14-access.py "$linux" --require-power
+python3 -IB tests/ram-touch-consumer.py "$linux" --require-power
+python3 -IB tests/ram-ufs-pins.py "$linux" --require-reset
+python3 -IB tests/ram-spi-host.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --touch-power "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Keep USB-Cereal connected through the return to the installed system.
+Check the capture with `python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+
+The Pixel returned the following control bytes in all three cycles.
+The mode bits changed as requested and both voltage selectors stayed
+fixed. Reset read low as an output at all 12 checkpoints. These are
+PMIC register readings. Physical voltage and touch response remain
+untested by this profile.
+
+| Transition | L4CTRL (AVDD) | L25CTRL (VDDIO) |
+| --- | ---: | ---: |
+| Enable VDDIO | `0x3c` | `0xec` |
+| Enable AVDD | `0xfc` | `0xec` |
+| Disable AVDD | `0x3c` | `0xec` |
+| Disable VDDIO | `0x3c` | `0x2c` |
+
+| Cycle | Timer to wake | Entire freeze request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| 1 | 2024 ms | 2351 ms | 59 s → 57 s |
+| 2 | 2004 ms | 2351 ms | 59 s → 57 s |
+
+The display and SPI host resumed twice. All three UFS reads matched.
+Confirmed B unlocked automatically and restored Phosh, wvkbd and
+the installed Goodix device. The 1 MiB USB echo, Wi-Fi DNS and HTTPS
+checks passed. Slot records and all 36 boot ranges were unchanged.
+
 ## Read-only UFS setup
 
 The [fourth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/b6309b8e66a6b2d41c52a6bae335a520fa155972/drivers/ufs/core/ufshcd.c)
@@ -1164,6 +1224,7 @@ Use the kernel revision and builder option for the desired test.
 | Touchscreen regulator registration, 7.3.11 | `35787827912ba9b6d0e68638a66ed22902ec1880` | `--touch-provider` |
 | Touchscreen resource acquisition, 7.3.11 | `4ef4d62e9e2827a6613cba36164eb17dc46451d6` | `--touch-consumer` |
 | Touchscreen reset held low, 7.3.11 | `db25018fdb003ae5f3ae27cccb0195372d5a2d4e` | `--touch-reset` |
+| Touchscreen supply cycles, 7.3.11 | `f53a20a050e06ad3e3e00fe118dc2ef42be46ef1` | `--touch-power` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1272,7 +1333,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–29 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–30 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1371,7 +1432,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 29 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 30 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1398,6 +1459,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Touchscreen regulator registration | 3,305,472 | `db55c57054bf3bb20b1c621551162e5739c762042d4b463c6150c8f60ebc9381` |
 | Touchscreen resource acquisition | 3,309,568 | `8d7ed7101ff7f22a2ee28d0002a7825466c657b4915f681516edcd096f54b991` |
 | Touchscreen reset held low | 3,309,568 | `01f41f2c85d4f5c94bf94535449a94b7495933b45411d6892145d2fbfe28d74b` |
+| Touchscreen supply cycles | 3,309,568 | `a11dfa1c4a26bd897448b433b5cc9f31d0687ee7d0d1c003ae4ccbcf8f65c95e` |
 
 ## Handset results
 
@@ -1416,7 +1478,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–29 it also checks the duration
+restart. For profiles 2–13 and 16–30 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

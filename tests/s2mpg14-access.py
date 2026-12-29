@@ -17,9 +17,14 @@ record=base[boundary:end]
 body=Path(__file__).with_suffix('.c').read_text().replace('/* ACTUAL INTERFACE */',interface).replace('/* ACTUAL CONFIG */',constants+'\n'+config)
 body=body.replace('/* ACTUAL RANGE */','\n'.join(function(core,n) for n in ['regmap_reg_in_ranges','regmap_check_range_table','regmap_writeable','regmap_readable','regmap_volatile','_regmap_update_bits']))
 body=body.replace('/* ACTUAL BUS */',bus).replace('/* FIRMWARE MODEL */',record)
+profiles = [[], ['-DCONFIG_SHIBA_RAM_TOUCH_PROVIDER=1']]
+if 'CONFIG_SHIBA_RAM_TOUCH_POWER' in bus:
+ profiles.append([*profiles[1], '-DCONFIG_SHIBA_RAM_TOUCH_POWER=1'])
+elif '--require-power' in sys.argv[2:]:
+ raise SystemExit('Missing RAM touch power guard on the ACPM bus')
 with tempfile.TemporaryDirectory() as tmp:
  c=Path(tmp)/'test.c';b=Path(tmp)/'test';c.write_text(body)
  flags=['-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-sign-compare','-fsanitize=undefined','-fno-sanitize-recover=all']
- for profile in ([], ['-DCONFIG_SHIBA_RAM_TOUCH_PROVIDER=1']):
+ for profile in profiles:
   subprocess.run(['cc', *flags, *profile, str(c), '-o', str(b)], check=True)
   subprocess.run([str(b)], check=True)

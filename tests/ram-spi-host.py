@@ -118,24 +118,28 @@ with tempfile.TemporaryDirectory() as folder:
                          ('rails', 's2mpg14-regulator/s2mpg14-regulator'),
                          ('provider', 's2mpg14-regulator/s2mpg14-regulator'),
                          ('consumer', 's2mpg14-regulator/s2mpg14-regulator'),
-                         ('reset', 's2mpg14-regulator/s2mpg14-regulator')):
+                         ('reset', 's2mpg14-regulator/s2mpg14-regulator'),
+                         ('power', 's2mpg14-regulator/s2mpg14-regulator')):
         flags = ['-DSHIBA_RAM_ACPM_READ=1']
         if mode != 'direct':
             flags.append('-DSHIBA_RAM_ACPM_MFD=1')
-        has_consumer = mode in ('consumer', 'reset')
+        replies = {'consumer': 'match\n', 'reset': 'output-low\n', 'power': 'cycle-off\n'}
+        has_consumer = mode in replies
         provider = has_consumer or mode == 'provider'
         rails = provider or mode == 'rails'
         if rails:
             flags.append('-DSHIBA_RAM_TOUCH_RAILS=1')
         if provider:
             flags.append('-DSHIBA_RAM_TOUCH_PROVIDER=1')
-        if mode == 'reset':
+        if mode == 'power':
+            flags.append('-DSHIBA_RAM_TOUCH_POWER=1')
+        if mode in ('reset', 'power'):
             flags.append('-DSHIBA_RAM_TOUCH_RESET=1')
         if has_consumer:
             flags.append('-DSHIBA_RAM_TOUCH_CONSUMER=1')
             consumer = drivers / 'shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer'
             consumer.parent.mkdir(parents=True, exist_ok=True)
-            consumer.write_text('output-low\n' if mode == 'reset' else 'match\n')
+            consumer.write_text(replies[mode])
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                         '-fno-sanitize-recover=all', *flags,
                         '-I', source, '-x', 'c', '-', '-o', probe],
@@ -158,7 +162,9 @@ with tempfile.TemporaryDirectory() as folder:
                 for step in range(3):
                     expected.append(f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0')
                     expected.append(f'<5>shiba-ram-init: acpm step={step} id=match{suffix}')
-                    if mode == 'reset':
+                    if mode == 'power':
+                        expected.append(f'<5>shiba-ram-init: power step={step} off')
+                    elif mode == 'reset':
                         expected.append(f'<5>shiba-ram-init: reset step={step} output-low')
                     elif has_consumer:
                         expected.append(f'<5>shiba-ram-init: consumer step={step} match')
@@ -168,8 +174,8 @@ with tempfile.TemporaryDirectory() as folder:
                                   f'<5>shiba-ram-init: read mismatch /{attr.relative_to(root)}']
         if has_consumer:
             consumer.unlink()
-            other = 'match\n' if mode == 'reset' else 'output-low\n'
-            for value in (None, '', 'match', 'match\nx', 'match rails\n', 'output-low', other):
+            other = [value for name, value in replies.items() if name != mode]
+            for value in (None, '', 'match rails\n', replies[mode].strip(), replies[mode] + 'x', *other):
                 if value is not None:
                     consumer.write_text(value)
                 result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5)

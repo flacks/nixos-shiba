@@ -44,6 +44,22 @@ static unsigned blocked;
     blocked++; \
 } while (0)
 #endif
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER
+/* Deliberately independent of the address, mask and value. Even a consumer
+ * which accepts everything must not be able to widen the bus permissions. */
+static struct {
+    bool allow;
+    unsigned calls, reg, mask, val;
+} gate;
+static bool shiba_ram_touch_update(unsigned int reg, unsigned int mask, unsigned int val)
+{
+    gate.calls++;
+    gate.reg = reg;
+    gate.mask = mask;
+    gate.val = val;
+    return gate.allow;
+}
+#endif
 /* ACTUAL BUS */
 /* FIRMWARE MODEL */
 static int _regmap_read(struct regmap *m,unsigned reg,unsigned *v){if(!regmap_readable(m,reg))return -EIO;u8 r=reg,val;int ret=m->bus->read(m->bus_context,&r,1,&val,1);if(!ret)*v=val;return ret;}
@@ -113,6 +129,113 @@ static unsigned test_ram_update(struct regmap *pmic, unsigned reg)
 }
 #endif
 
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER
+static unsigned check_update(struct regmap *map, unsigned reg, unsigned mask, unsigned val,
+                             bool candidate, int firmware_result)
+{
+    bool allowed = candidate && gate.allow;
+
+    /* Exercise the actual regmap dispatcher and the underlying bus. The
+     * latter also sees high register aliases which regmap rejects earlier. */
+    for (unsigned via_map = 0; via_map <= 1; via_map++) {
+        unsigned before = blocked;
+        bool changed = true;
+        gate.calls = 0;
+        reset(firmware_result);
+        int ret = via_map ? _regmap_update_bits(map, reg, mask, val, &changed, false) :
+                            map->bus->reg_update_bits(map->bus_context, reg, mask, val);
+        if (via_map && !regmap_readable(map, reg)) {
+            assert(!candidate && ret == -EIO && !changed);
+            assert(!gate.calls && !seen.calls && blocked == before);
+            continue;
+        }
+        assert(ret == (allowed ? firmware_result : -EACCES));
+        assert(!via_map || changed == (allowed && !firmware_result));
+        assert(gate.calls == candidate && seen.calls == allowed && blocked == before + !allowed);
+        if (candidate)
+            assert(gate.reg == reg && gate.mask == mask && gate.val == val);
+        if (allowed)
+            assert(seen.op == UPDATE && seen.channel == 2 && !seen.speedy && seen.type == 1 &&
+                   seen.reg == reg && seen.mask == mask && seen.value == val && seen.count == 1);
+    }
+    return 2;
+}
+
+static unsigned test_touch_power(struct regmap *pmic, struct regmap *common)
+{
+    struct sec_pmic_acpm_bus_context *ctx = pmic->bus_context;
+    const struct regmap_config copy = *ctx->access_config;
+    const struct regmap_config *wrong[] = { NULL, &s2mpg14_regmap_config_common, &copy };
+    const unsigned rails[] = { 0x2e, 0x43 };
+    const unsigned modes[] = { 0, 0xc0 };
+    unsigned cases = 0;
+
+    assert(S2MPG14_PMIC_L4CTRL == rails[0] && S2MPG14_PMIC_L25CTRL == rails[1]);
+    for (unsigned permit = 0; permit <= 1; permit++) {
+        gate.allow = permit;
+        for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
+            unsigned val = modes[i];
+            for (unsigned reg = 0; reg < 512; reg++) {
+                bool rail = reg == rails[0] || reg == rails[1];
+                cases += check_update(pmic, reg, 0xc0, val, rail, 0);
+                cases += check_update(common, reg, 0xc0, val, false, 0);
+            }
+        }
+    }
+    /* Leave the gate fully open. Change one routing field at a time,
+     * preserving the PMIC register table for the wrong-bank tests. */
+    for (unsigned i = 0; i < ARRAY_SIZE(rails); i++) {
+        unsigned reg = rails[i];
+        for (unsigned mask = 0; mask < 256; mask++)
+            for (unsigned val = 0; val < 256; val++)
+                cases += check_update(pmic, reg, mask, val, mask == 0xc0 && (!val || val == 0xc0), 0);
+        for (unsigned j = 0; j < ARRAY_SIZE(modes); j++) {
+            unsigned val = modes[j];
+            cases += check_update(pmic, reg, 0xc0, val, true, -ETIMEDOUT);
+            cases += check_update(pmic, reg, 0x1c0, val, false, 0);
+            cases += check_update(pmic, reg, 0xc0, val + 256, false, 0);
+            for (unsigned k = 0; k < ARRAY_SIZE(wrong); k++) {
+                ctx->access_config = wrong[k];
+                cases += check_update(pmic, reg, 0xc0, val, false, 0);
+            }
+            ctx->access_config = &s2mpg14_regmap_config_pmic;
+            for (unsigned bank = 0; bank < 256; bank++) {
+                if (bank == 1)
+                    continue;
+                ctx->type = bank;
+                cases += check_update(pmic, reg, 0xc0, val, false, 0);
+            }
+            ctx->type = SEC_PMIC_ACPM_ACCESSTYPE_PMIC;
+            for (unsigned ch = 0; ch <= 258; ch++) {
+                if (ch == 2)
+                    continue;
+                ctx->shared->acpm_chan_id = ch;
+                cases += check_update(pmic, reg, 0xc0, val, false, 0);
+            }
+            ctx->shared->acpm_chan_id = 2;
+            for (unsigned speedy = 1; speedy < 256; speedy++) {
+                ctx->shared->speedy_channel = speedy;
+                cases += check_update(pmic, reg, 0xc0, val, false, 0);
+            }
+            ctx->shared->speedy_channel = 0;
+
+            /* Neither an ordinary write nor a forced software fallback
+             * can borrow the permission for a firmware UPDATE. */
+            gate.calls = 0;
+            reset(0);
+            assert(_regmap_write(pmic, reg, val) == -EACCES && !seen.calls);
+            pmic->reg_update_bits = NULL;
+            bool changed = true;
+            assert(_regmap_update_bits(pmic, reg, 0xc0, val, &changed, true) == -EACCES);
+            assert(!changed && !gate.calls && seen.calls == 1 && seen.op == READ);
+            pmic->reg_update_bits = pmic->bus->reg_update_bits;
+            cases += 2;
+        }
+    }
+    return cases;
+}
+#endif
+
 int main(void){
  struct device dev={0};struct sec_pmic_acpm_shared_bus_context shared={.acpm=&handle,.acpm_chan_id=2,.speedy_channel=0};
  struct regmap *common=sec_pmic_acpm_regmap_init(&dev,&shared,SEC_PMIC_ACPM_ACCESSTYPE_COMMON,&s2mpg14_regmap_config_common,true);
@@ -123,6 +246,9 @@ int main(void){
  cases += test_ram_bus(pmic, 1);
  cases += test_ram_update(pmic, S2MPG14_PMIC_L4CTRL);
  cases += test_ram_update(pmic, S2MPG14_PMIC_L25CTRL);
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER
+ cases += test_touch_power(pmic, common);
+#endif
 #else
  reset(0);assert(!regmap_writeable(common,0xb) && regmap_volatile(common,0xb));int ret=_regmap_update_bits(common,0xb,0xff,0,NULL,false);
  if(ret!=-EACCES || seen.calls){fprintf(stderr,"CHIPID UPDATE escaped read-only map: ret=%d firmware_calls=%u\n",ret,seen.calls);return 1;}cases++;
@@ -139,7 +265,9 @@ int main(void){
  reset(0);assert(pmic->bus->reg_update_bits(pmic->bus_context,0x3d,0x100,0)==-EINVAL && !seen.calls);assert(pmic->bus->reg_update_bits(pmic->bus_context,0x3d,0xff,0x100)==-EINVAL && !seen.calls);cases++;
 #endif
  for(unsigned i=0;i<nctx;i++)free(contexts[i]);
-#ifdef CONFIG_SHIBA_RAM_TOUCH_PROVIDER
+#ifdef CONFIG_SHIBA_RAM_TOUCH_POWER
+ printf("S2MPG14 RAM power: %u cases pass, %u logged denials, only L4/L25 mode updates (UBSan, modeled firmware)\n",cases,blocked);
+#elif defined(CONFIG_SHIBA_RAM_TOUCH_PROVIDER)
  printf("S2MPG14 RAM access: %u cases pass, %u logged denials, no firmware writes or updates (UBSan; devres/firmware modeled)\n",cases,blocked);
 #else
  printf("S2MPG14 access: %u actual-C bus/init + regmap UPDATE cases pass (UBSan; devres/firmware modeled)\n",cases);

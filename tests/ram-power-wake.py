@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), *range(21, 30)):
+for profile in (*range(1, 20), *range(21, 31)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -527,4 +527,49 @@ for old, new in (("sleep29", "sleep28"), ("before=1 after=0", "before=2 after=0"
 for bad in ("GPP21-2: deassert", "gpiod_set_value: 1", "shiba-ram-consumer: reset edited",
             "shiba-ram-acpm: blocked PMIC write", "input: Goodix Berlin Capacitive TouchScreen"):
     rejects(reset[:-2] + [bad] + reset[-2:])
+
+def power_trace(before):
+    lines = []
+    step = 0
+    for line in consumer_trace(0, started, before):
+        if line.startswith("shiba-ram-init: reset "):
+            lines.append(f"shiba-ram-init: power step={step} off")
+            step += 1
+            continue
+        lines.append(line.replace("sleep29", "sleep30"))
+        if line.startswith("shiba-ram-consumer: reset "):
+            for ldo4, ldo25 in (("3c", "ec"), ("fc", "ec"), ("3c", "ec"), ("3c", "2c")):
+                lines.append(f"shiba-ram-consumer: power step={step} ldo4=0x{ldo4} "
+                             f"ldo25=0x{ldo25} reset=0")
+    return lines
+
+
+for before in (0, 1):
+    powered = power_trace(before)
+    assert parse(powered) == dict(parse(consumer_trace(0, started, before)),
+                                  touch_power_cycles=3, touch_power_checks=12)
+rejects([line.replace("sleep29", "sleep30") for line in reset])
+for i, line in enumerate(powered):
+    if line.startswith("shiba-ram-consumer: power ") or line.endswith(" off") or "reset_raw=" in line:
+        rejects(powered[:i] + powered[i + 1:])
+        rejects(powered[:i] + [line] + powered[i:])
+        rejects(powered[:i - 1] + [line, powered[i - 1]] + powered[i + 1:])
+        rejects(powered[:i] + ["unrelated event"] + powered[i:])
+    if line.startswith("shiba-ram-consumer: power "):
+        rejects(powered[:i] + [line.replace("reset=0", "reset=1")] + powered[i + 1:])
+for old, new in (("sleep30", "sleep29"), ("0xfc", "0xFc"), ("0xec", "0x2c"), ("0xfc", "0x3c"),
+                 ("ldo4=0x3c ldo25=0xec", "ldo4=0xfc ldo25=0x2c"),
+                 ("ldo25=0x2c reset=0", "ldo25=0x2d reset=0"),
+                 ("consumer: power step=1", "consumer: power step=0"),
+                 ("init: power step=1 off", "init: reset step=1 output-low"),
+                 ("init: power step=2 off", "init: power step=2 mode=0x11"),
+                 ("power step=1 mode=0x11", "power step=1 off"),
+                 ("touch step=0 ldo4=0x3c", "touch step=0 ldo4=0xfc"),
+                 ("reset_raw=0", "reset_raw=1"), ("enabled=0", "enabled=1")):
+    assert any(old in line for line in powered)
+    rejects([line.replace(old, new) for line in powered])
+for bad in ("shiba-ram-acpm: blocked PMIC write", "shiba-ram-consumer: power failed",
+            "sec-pmic-acpm: update failed", "LDO25M: enabled", "regmap: update_bits",
+            "GPP21-2: deassert", "input: Goodix Berlin Capacitive TouchScreen"):
+    rejects(powered[:-2] + [bad] + powered[-2:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")
