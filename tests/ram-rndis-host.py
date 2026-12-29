@@ -45,7 +45,7 @@ def expect(error, callback, *args):
         assert error is None, error
 
 
-def replay(lines, error=None, *, passed=0, pinned=False, links=sequence):
+def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=False):
     records = iter(lines)
     output = StringIO()
     lookups = echoes = 0
@@ -69,7 +69,7 @@ def replay(lines, error=None, *, passed=0, pinned=False, links=sequence):
         pin = session / "pin"
         stream = SimpleNamespace(readline=lambda: next(records, b""))
         with patch.dict(follow.__globals__, fake), redirect_stdout(output):
-            expect(error, follow, stream, port, session, pin)
+            expect(error, lambda: follow(stream, port, session, pin, tcpm=tcpm))
         assert pin.exists() == pinned
         if pinned:
             assert pin.read_bytes() == pin_line
@@ -82,6 +82,10 @@ def replay(lines, error=None, *, passed=0, pinned=False, links=sequence):
 replay([b"startup\n", boot[:13], b"", boot[13:], key[:-1], b"", key[-1:],
         checkpoints[0][:30], b"", checkpoints[0][30:], *checkpoints[1:]], passed=7, pinned=True)
 replay([key, boot], "Unexpected serial host key")
+tcpm_boot = boot.replace(b"38 ", b"39 ")
+replay([tcpm_boot, key, *checkpoints], passed=7, pinned=True, tcpm=True)
+replay([tcpm_boot, key], "Unexpected boot during USB test")
+replay([boot, key], "Unexpected boot during USB test", tcpm=True)
 for bad in (public[:-1], public + b"A", public + b" comment", public.replace(b"+", b"!"),
             public.replace(b"AAAAIA", b"AAAAIQ"),
             public.replace(b"ed25519", b"rsa"), public.replace(b"AAAAI", b"AAAAA")):

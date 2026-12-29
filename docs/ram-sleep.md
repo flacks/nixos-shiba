@@ -69,6 +69,8 @@ transfer in each direction before suspend and after each resume.
 The [RNDIS test](#usb-networking-across-suspend) checks the same path
 with the handheld's USB network configuration and a fresh SSH connection
 at each checkpoint.
+The [USB-C alert test](#usb-c-alert-across-suspend) adds the installed
+handset's fixed-sink driver while the cable stays attached.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -86,13 +88,13 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 38 enable read-only block devices and exclude PCI.
-Only profile 38 in this group enables networking.
+Profiles 21 through 39 enable read-only block devices and exclude PCI.
+Only profiles 38 and 39 in this group enable networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
 normal reboot on completion or a failed check. There is no interactive
-console. Only profile 38 accepts SSH, limited to a fixed echo command.
+console. Profiles 38 and 39 accept SSH, limited to a fixed echo command.
 Each station profile also mounts
 procfs and runs the three station programs from RAM.
 
@@ -1338,6 +1340,59 @@ The cable stayed attached. The Type-C port manager was disabled.
 These runs checked new SSH connections after resume. Whether an
 existing connection survives sleep remains untested.
 
+## USB-C alert across suspend
+
+Profile 39 repeats the RNDIS test with the
+[handheld USB-C handoff](handheld.md#usb-reconnect) armed. The MAX77759
+driver inherits a live sink connection. A physical detach would cause
+it to register the port with TCPM and invalidate this test. Leave both
+USB-Cereal leads connected throughout.
+
+The [init program](../pkgs/kernel-ram-sleep/usb-tcpm.h) first checks a
+successful USB transfer. It then instantiates the port controller on
+HSI2C11, verifies the interrupt route and data switch, and arms the
+GPA8-3 alert. At each checkpoint it requires the same pin, IRQ, cable
+orientation, power status and data path with zero alerts or errors.
+The USB core is required by TCPM. The image has no host controller
+driver and DWC3 stays in peripheral mode.
+
+The client masks and drains the alert IRQ before the I²C adapter
+blocks new transfers. The adapter keeps the inherited clocks enabled
+and checks for an idle controller before suspend and on resume. It
+reopens the bus before the client restores the IRQ. The serial checker
+requires this order in both device PM controls and all three timer
+wakes. The alert is not a wake source.
+
+Use the [RNDIS preparation](#usb-networking-across-suspend) with a
+new workspace and session. Substitute these build and monitor commands
+and keep the same `--rndis` argument for the final serial check.
+
+```sh
+python3 -IB tests/ram-side-key-pins.py "$linux" --require-touch-irq --require-tcpm-irq
+python3 -IB tests/ram-tcpm-pm.py "$linux"
+python3 -IB tests/ram-usb-tcpm.py
+bash tools/shiba-ram-sleep-build.sh --usb-tcpm "$session" "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tools/shiba-ram-rndis.py --tcpm "$session" "$capture" "$port" >"$work/transfers"
+```
+
+The first boot stopped before suspend. The RAM pin controller had
+no interrupt route for GPA8-3. The corrected kernel registers only
+that alert in the bank, matches the dedicated Zuma I²C controller
+and leaves the inherited USI11 pin settings in place.
+
+Two boots of the corrected image passed. Each recorded seven
+unchanged attachment checks, seven successful read-only UFS checks
+and five matching suspend and resume pairs for the alert, I²C bus
+and USB controller. Each SSH echo carried 64 KiB each way.
+
+| Run | Timer wakes (ms) | Full state writes (ms) | SSH echoes |
+| --- | --- | --- | ---: |
+| First | 2029, 2013, 2017 | 2401, 2381, 2397 | 7/7 |
+| Repeat | 2025, 2001, 2013 | 2413, 2373, 2381 | 7/7 |
+
+The test covers only the inherited connection. Suspend after a
+physical replug with TCPM managing the port remains untested.
+
 ## Wi-Fi PCIe host
 
 The [PCI profile](../pkgs/kernel-ram-sleep/wlan.config) adds the channel 1
@@ -1717,6 +1772,7 @@ Use the kernel revision and builder option for the desired test.
 | Idle USB peripheral, 7.3.11 | `9f67c61a652a7258d9623b2f6030ed50cffe9af0` | `--usb-udc` |
 | USB loopback, 7.3.11 | `a79023c218d157541048d03d96590224d1cf8b8b` | `--usb-loopback` |
 | USB RNDIS, 7.3.11 | `44cbed1fa4e70f4fce795cd1c29cd55b6a67dc33` | `--usb-rndis SESSION` |
+| USB-C alert, 7.3.11 | `1b305168b812ac82d0b2adb5aaeab9f13bc2461c` | `--usb-tcpm SESSION` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1926,8 +1982,8 @@ watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
 Clean rebuilds of profiles 19 through 37 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
-Two clean builds of profile 38 with the same disposable client key
-matched byte for byte. The firmware and RNDIS profiles omit digests
+For each of profiles 38 and 39, two clean builds with the same disposable
+client key matched byte for byte. The firmware and RNDIS profiles omit digests
 because their inputs include private or session-specific files.
 
 | Profile | Bytes | Boot image SHA-256 |

@@ -84,7 +84,9 @@ def echo(session, pin):
         raise SystemExit("USB SSH echo mismatch")
 
 
-def follow(stream, port, session, pin):
+def follow(stream, port, session, pin, *, tcpm=False):
+    profile = 39 if tcpm else 38
+    release = f"Linux version 7.3.11-shiba-ram-sleep{profile} ".encode()
     deadline = time.monotonic() + 240
     step = 0
     started = pinned = False
@@ -100,7 +102,7 @@ def follow(stream, port, session, pin):
             continue
         line, partial = partial.rstrip(b"\r\n"), b""
         if line.startswith(b"Linux version "):
-            if started or not line.startswith(b"Linux version 7.3.11-shiba-ram-sleep38 "):
+            if started or not line.startswith(release):
                 raise SystemExit("Unexpected boot during USB test")
             started = True
         if line.startswith(KEY):
@@ -130,6 +132,7 @@ def follow(stream, port, session, pin):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tcpm", action="store_true", help="Require the TCPM handoff profile (39)")
     parser.add_argument("session", type=Path)
     parser.add_argument("capture", type=Path)
     parser.add_argument("port")
@@ -139,4 +142,4 @@ if __name__ == "__main__":
     archive.entries(args.session)
     with tempfile.TemporaryDirectory(dir=args.session) as tmp, args.capture.open("rb") as log:
         log.seek(0, 2)
-        follow(log, args.port, args.session, Path(tmp) / "pin")
+        follow(log, args.port, args.session, Path(tmp) / "pin", tcpm=args.tcpm)

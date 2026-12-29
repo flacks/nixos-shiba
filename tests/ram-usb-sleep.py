@@ -27,16 +27,42 @@ RNDIS = "configfs-gadget.g1 gadget.0 usb0: "
 MACS = [RNDIS + "HOST MAC 02:68:00:00:00:01", RNDIS + "MAC 02:68:00:00:00:02"]
 # Synthetic format fixture only. No key or captured console data is needed.
 HOST = "shiba-ram-ssh: host ssh-ed25519 " + "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 41 + "+/"
+CORE = ["usbcore: registered new interface driver usbfs", "usbcore: registered new interface driver hub",
+        "usbcore: registered new device driver usb"]
+USI11 = "exynos-usi 10cb00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
+BUS = "exynos5-hsi2c 10cb0000.i2c: "
+ADAPTER = ["shiba-hsi2c-adapter: USI11 topology installed; six stock clients disabled; new bus has no clients",
+           "shiba-peric1-inherited 26040000.clock-controller: inherited USI11 clocks: "
+           "ipclk=399360000 pclk=66624000; lookup/enable passed; no clock writes", USI11]
+for reg, value in ((0, 8), (0x20, 0), (0x24, 0), (0x30, 0x01000100), (0x40, 0x980110ff),
+                   (0x44, 0), (0x48, 0xff), (0x50, 0), (0x60, 0x01f0ff00), (0x64, 0x030003e0),
+                   (0x68, 0x003e0000)):
+    ADAPTER.append(BUS + f"adapter-only offset={reg:04x} value={value:08x}")
+ADAPTER.append(BUS + "bounded adapter ready; IRQ masked; clients=0; transfers enabled")
+CLIENT = "i2c i2c-20: new_device: Instantiated device shiba-tcpm at 0x25"
+ALERT_ROUTE = "shiba-ram-irq: GPA8-3 parent installed"
+USB_NODE = "/shiba-usb-handoff/usb@11210000"
+DEPENDENCIES = [f"{USB_NODE}/connector: Fixed dependency cycle(s) with {USB_NODE}",
+                f"{USB_NODE}: Fixed dependency cycle(s) with {USB_NODE}/connector"]
+PAUSE = "shiba-ram-tcpm: alert paused"
+RESUME = "shiba-ram-tcpm: alert resumed"
 
 
-def trace(usb=True, *, loopback=False, rndis=False, interval=1600):
-    release = "7.3.11-shiba-ram-sleep" + ("38" if rndis else "37" if loopback else "36")
+def trace(usb=True, *, loopback=False, rndis=False, tcpm=False, interval=1600):
+    rndis = rndis or tcpm
+    profile = 39 if tcpm else 38 if rndis else 37 if loopback else 36
+    release = f"7.3.11-shiba-ram-sleep{profile}"
     lines = ["Linux version " + (release if usb else "7.3.0-rc7-shiba-ram-sleep6") + " test"]
     prefix = "shiba-ram-usb: " + ("rndis " if rndis else "loopback " if loopback else "")
     if usb:
         if loopback:
             lines.append(CMDLINE)
-        lines.extend([TOPOLOGY, *PROBE, prefix + "ready"])
+        if tcpm:
+            lines.append("Kernel command line: tcpci_max77759.conf_sbu=1")
+        lines.append(TOPOLOGY)
+        if tcpm:
+            lines.extend([*DEPENDENCIES, ADAPTER[0], ALERT_ROUTE, *CORE, *ADAPTER[1:]])
+        lines.extend([*PROBE, prefix + "ready"])
         if loopback:
             lines.extend([BIND, BOUND])
     lines.extend(["shiba-ram-ufs: gph5-1 mux=1->2", "shiba-ram-ufs: gph5-0 mux=1->2",
@@ -53,6 +79,10 @@ def trace(usb=True, *, loopback=False, rndis=False, interval=1600):
             lines.append(f"shiba-ram-init: udc step={step} devices=1 bound={int(loopback or rndis)} active=1")
         if rndis:
             lines.append(f"shiba-ram-ssh: echo step={step} bytes=65536")
+        if tcpm:
+            if step == 0:
+                lines.append(CLIENT)
+            lines.append(f"shiba-ram-init: tcpm step={step} armed=1 irq=96 cc=0x13")
 
     def feed(step):
         lines.append(CL0 + f"SHIBA_WDT_PING_WRITE boottime_ns={now * 1000000} sequence={step+1} "
@@ -88,6 +118,8 @@ def trace(usb=True, *, loopback=False, rndis=False, interval=1600):
             lines.append("shiba-ram-ufs: device suspend active and idle")
             if usb:
                 lines.append(prefix + f"suspend cycle={cycle}")
+            if tcpm:
+                lines.extend([PAUSE, f"shiba-ram-hsi2c: suspend cycle={cycle}"])
             lines += [f"shiba-ram-ufs: device sleep cycle={cycle} ssu=0x20",
                       "shiba-ram-ufs: host suspend sleep and idle",
                       f"shiba-ram-h8: enter cycle={cycle} irq=0x40"]
@@ -97,10 +129,14 @@ def trace(usb=True, *, loopback=False, rndis=False, interval=1600):
         if step <= 3:
             lines.append("PM: suspend debug: Waiting for 5 second(s).")
         if step >= 3:
+            if tcpm:
+                lines.append(USI11)
             pins("resume")
         if cycle:
             lines.append(f"shiba-cl0: resume left={sample(duration - 20)}")
             lines.append(f"shiba-ram-h8: exit cycle={cycle} irq=0x20")
+            if tcpm:
+                lines.extend([f"shiba-ram-hsi2c: resume cycle={cycle}", RESUME])
             if usb:
                 lines.append(prefix + f"resume cycle={cycle}")
             lines += ["shiba-ram-ufs: host resume sleep and idle",
@@ -164,8 +200,8 @@ for fault in ("shiba-usb-handoff: topology refused: -16", "shiba-ram-usb: stale"
     rejects(good[:-2] + [fault] + good[-2:])
 
 
-def move(line, target, occurrence=0):
-    lines = good.copy()
+def move(line, target, occurrence=0, source=good):
+    lines = source.copy()
     lines.remove(line)
     pos = [i for i, event in enumerate(lines) if target in event][occurrence]
     return lines[:pos] + [line] + lines[pos:]
@@ -257,6 +293,70 @@ rejects(bare[:1] + [HOST] + bare[1:])
 late = next(i for i, line in enumerate(bare) if "echo step=0" in line)
 rejects(bare[:late] + [HOST] + bare[late:])
 
+# The client is created only after the initial echo. All seven observations must
+# agree about the active CC pin and the dynamically assigned alert IRQ.
+tcpm = trace(tcpm=True)
+armed = dict(ssh, usb_tcpm_checks=7, usb_tcpm_irq=96, usb_tcpm_cc=0x13, usb_hsi2c_pm_cycles=5)
+assert parse(tcpm) == armed
+assert parse(tcpm[:1] + tcpm[2:]) == armed
+for option in ("tcpci_max77759.conf_sbu=10", "tcpci_max77759.conf_sbu=1 tcpc=1"):
+    rejects(tcpm[:1] + ["Kernel command line: " + option] + tcpm[2:])
+for irq in (1, 2147483647):
+    other = [line.replace("irq=96 cc=0x13", f"irq={irq} cc=0x1c") for line in tcpm]
+    assert parse(other) == dict(armed, usb_tcpm_irq=irq, usb_tcpm_cc=0x1c)
+for i, line in enumerate(tcpm):
+    if (line in [*DEPENDENCIES, *CORE, *ADAPTER, CLIENT, ALERT_ROUTE, PAUSE, RESUME] or
+            line.startswith(("shiba-ram-init: tcpm ", "shiba-ram-hsi2c: "))):
+        rejects(tcpm[:i] + tcpm[i + 1:])
+        rejects(tcpm[:i] + [line] + tcpm[i:])
+    if line == PAUSE:
+        rejects(tcpm[:i] + [tcpm[i + 1], PAUSE] + tcpm[i + 2:])
+    if line == RESUME:
+        rejects(tcpm[:i - 1] + [RESUME, tcpm[i - 1]] + tcpm[i + 1:])
+    if line.startswith("shiba-ram-init: tcpm "):
+        for old, new in (("irq=96", "irq=97"), ("cc=0x13", "cc=0x1c")):
+            rejects(tcpm[:i] + [line.replace(old, new)] + tcpm[i + 1:])
+        rejects(tcpm[:i] + ["unexpected line"] + tcpm[i:])
+        rejects(tcpm[:i - 1] + [line, tcpm[i - 1]] + tcpm[i + 1:])
+for old, new in (("sleep39", "sleep38"), ("sleep39", "sleep40"), ("7.3.11-shiba-ram", "7.3.0-rc7-shiba-ram"),
+                 ("armed=1", "armed=0"), ("tcpm step=3", "tcpm step=2"), ("cc=0x13", "cc=0x1C"),
+                 ("cc=0x13", "cc=0x11"), ("cc=0x13", "cc=0x013"), ("irq=96", "irq=0"),
+                 ("irq=96", "irq=096"), ("irq=96", "irq=-1"), ("irq=96", "irq=2147483648"),
+                 ("i2c-20:", "i2c-19:"), ("at 0x25", "at 0x26"), ("OPTION=00000001", "OPTION=00000000"),
+                 ("offset=0000 value=00000008", "offset=0000 value=00000000"),
+                 ("offset=0020 value=0", "offset=0020 value=1"), ("offset=0024 value=0", "offset=0024 value=1"),
+                 ("offset=0040 value=9", "offset=0040 value=1"), ("offset=0044 value=0", "offset=0044 value=8"),
+                 ("offset=0048 value=0", "offset=0048 value=8"), ("offset=0050 value=0000", "offset=0050 value=0003"),
+                 ("offset=0068", "offset=0064"), ("clients=0", "clients=1"), ("transfers enabled", "transfers rejected")):
+    assert any(old in line for line in tcpm)
+    rejects([line.replace(old, new) for line in tcpm])
+for fault in ("shiba-tcpm 20-0025: MAX77759 alert IRQ paused after service error -5",
+              "shiba-tcpm 20-0025: fixed-sink TCPM registered after detach alert=0x0001",
+              "shiba-tcpm 20-0025: error -6: resolving GPA8.3 alert",
+              BUS + "error -16: Error applying setting, reverse things back",
+              "usbcore: registered new interface driver usbhid", BUS + "probe failed", BUS + "repeater-read",
+              "exynos5-hsi2c 10880000.hsi2c: cannot get clock", "i2c i2c-20: unexpected client",
+              "shiba-ram-hsi2c: suspend cycle=6"):
+    rejects(tcpm[:-2] + [fault] + tcpm[-2:])
+rejects(move(ALERT_ROUTE, "echo step=0", source=tcpm))
+rejects(move(PAUSE, "PM: suspend entry", 1, tcpm))
+rejects(move(RESUME, "PM: suspend exit", 2, tcpm))
+assert parse(move(PAUSE, "shiba-ram-usb: rndis suspend cycle=1", source=tcpm)) == armed
+assert parse(move(RESUME, "PM: suspend exit", 1, tcpm)) == armed
+assert parse(move("shiba-ram-hsi2c: suspend cycle=1", "shiba-cl0: suspend", source=tcpm)) == armed
+assert parse(move("shiba-ram-hsi2c: resume cycle=1", "shiba-cl0: resume", source=tcpm)) == armed
+rejects(move("shiba-ram-hsi2c: suspend cycle=1", "PM: suspend debug", source=tcpm))
+rejects(move("shiba-ram-hsi2c: resume cycle=1", "PM: suspend debug", 1, tcpm))
+rejects(move("shiba-ram-hsi2c: suspend cycle=4", "shiba-ram-pins: suspend", 27, tcpm))
+rejects(move("shiba-ram-hsi2c: resume cycle=4", "shiba-ram-pins: resume", 38, tcpm))
+second = tcpm.index(USI11, tcpm.index(USI11) + 1)
+assert tcpm[second - 1] == "PM: suspend debug: Waiting for 5 second(s)."
+rejects(tcpm[:second - 1] + [USI11, tcpm[second - 1]] + tcpm[second + 1:])
+rejects(move(CORE[2], CORE[1], source=tcpm))
+rejects(move(ADAPTER[1], ADAPTER[0], source=tcpm))
+rejects(move(ADAPTER[-1], "echo step=0", source=tcpm))
+rejects(move(CLIENT, "echo step=0", source=tcpm))
+
 # Only a complete, byte-exact host log can turn a UART run into a traffic result.
 with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
     uart, host = Path(tmp) / "uart", Path(tmp) / "host"
@@ -268,7 +368,7 @@ with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
         assert json.loads(subprocess.check_output(cmd)) == parse(prior)
         for flag in ("--loopback", "--rndis"):
             assert subprocess.run([*cmd, flag, str(host)], capture_output=True).returncode
-    for name, lines, report in (("loopback", loop, bound), ("rndis", rndis, ssh)):
+    for name, lines, report in (("loopback", loop, bound), ("rndis", rndis, ssh), ("rndis", tcpm, armed)):
         args = [*cmd, "--" + name, str(host)]
         wrong = ["--rndis" if name == "loopback" else "--loopback", str(host)]
         uart.write_text("\n".join(lines))
@@ -285,4 +385,4 @@ with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
             host.write_bytes(bad)
             result = subprocess.run(args, capture_output=True)
             assert result.returncode and not result.stdout and HOST.encode() not in result.stderr
-print("Passed USB sleep, Gadget Zero and RNDIS echo checks, host evidence and profile 6 regression.")
+print("Passed USB sleep, Gadget Zero, RNDIS, TCPM, host evidence and profile 6 regression checks.")

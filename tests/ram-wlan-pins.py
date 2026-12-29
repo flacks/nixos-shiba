@@ -90,9 +90,10 @@ static int samsung_gpio_set(struct gpio_chip *gc, unsigned int pin, int level)
     changes++;
     return 0;
 }
-/* WLAN profiles do not include side keys or touch IRQs. */
+/* WLAN profiles do not include side keys, touch or USB-C IRQs. */
 #define shiba_ram_key_mask(bank) 0U
 #define shiba_ram_touch_bank(bank) false
+#define shiba_ram_tcpm_bank(bank) false
 #define samsung_gpio_ram_key_input NULL
 /* Non-WLAN banks retain the existing VCC-only callbacks. */
 static int samsung_gpio_ram_request(struct gpio_chip *gc, unsigned int pin)

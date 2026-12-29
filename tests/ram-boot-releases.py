@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 39):
+        for profile in range(1, 40):
             cmdline = packer["ram_cmdline"](profile).split()
             self.assertIn(f"shiba_trial=ram-sleep-{profile}", cmdline)
             self.assertEqual(cmdline.count("pcie_aspm=off"), int(7 <= profile <= 18))
@@ -654,6 +654,13 @@ class BootReleases(unittest.TestCase):
         self.assertEqual(version(**base, usb_udc=True), 36)
         self.assertEqual(version(**base, usb_udc=True, usb_loopback=True), 37)
         self.assertEqual(version(**base, usb_udc=True, usb_rndis=True), 38)
+        self.assertEqual(version(**base, usb_udc=True, usb_rndis=True, usb_tcpm=True), 39)
+        with self.assertRaises(ValueError):
+            version(**base, usb_tcpm=True)
+        with self.assertRaises(ValueError):
+            version(**base, usb_udc=True, usb_tcpm=True)
+        with self.assertRaises(ValueError):
+            version(**base, usb_udc=True, usb_loopback=True, usb_tcpm=True)
         with self.assertRaises(ValueError):
             version(**base, usb_loopback=True)
         with self.assertRaises(ValueError):
@@ -669,6 +676,8 @@ class BootReleases(unittest.TestCase):
                 version(**(base | flags), usb_udc=True, usb_loopback=True)
             with self.subTest(flags=flags, rndis=True), self.assertRaises(ValueError):
                 version(**(base | flags), usb_udc=True, usb_rndis=True)
+            with self.subTest(flags=flags, tcpm=True), self.assertRaises(ValueError):
+                version(**(base | flags), usb_udc=True, usb_rndis=True, usb_tcpm=True)
 
     def test_usb_udc_config(self):
         fragment = ROOT / "pkgs/kernel-ram-sleep/usb-udc.config"
@@ -761,6 +770,40 @@ class BootReleases(unittest.TestCase):
                         ValueError, "RAM USB RNDIS configuration"):
                     packer["verify"](build, build / "init", usb_udc=udc, usb_rndis=requested)
 
+    def test_usb_tcpm_config(self):
+        root = ROOT / "pkgs/kernel-ram-sleep"
+        self.assertEqual((root / "no-usb-tcpm.config").read_text().splitlines(),
+                         ["# CONFIG_USB is not set", "# CONFIG_TYPEC is not set"])
+        fragment = root / "usb-tcpm.config"
+        enabled = {line[7:-2] for item in (root / "usb-udc.config", root / "usb-rndis.config", fragment)
+                   for line in item.read_text().splitlines() if line.endswith("=y")}
+        enabled.update({"USB_COMMON", "FUTEX", "EXYNOS_USI", "I2C_BOARDINFO", "REGMAP_I2C", "POWER_SUPPLY"})
+        check = packer["check_usb_udc"]
+        check(enabled, usb_rndis=True, usb_tcpm=True)
+        with self.assertRaises(ValueError):
+            check(enabled, usb_rndis=True)
+        with self.assertRaises(ValueError):
+            check(enabled, usb_tcpm=True)
+        for name in enabled:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name}, usb_rndis=True, usb_tcpm=True)
+        for name in ("USB_ZERO", "USB_OTG", "USB_DWC3_HOST", "USB_DWC3_DUAL_ROLE", "USB_XHCI_HCD",
+                     "USB_EHCI_HCD", "USB_STORAGE", "USB_CONFIGFS_ECM", "SHIBA_HSI2C11_REPEATER_READ",
+                     "TYPEC_TCPCI_MAXIM", "TYPEC_FUSB302", "I2C_CHARDEV", "I2C_SHIBA_ACPM", "I2C_GPIO",
+                     "PCI", "IPV6", "PACKET", "DEBUG_FS"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name}, usb_rndis=True, usb_tcpm=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for present, requested, rndis in ((False, True, build), (True, False, build), (True, True, None)):
+                (build / ".config").write_text(fragment.read_text() if present else "")
+                with self.subTest(present=present, requested=requested, rndis=rndis), self.assertRaisesRegex(
+                        ValueError, "RAM USB TCPM configuration"):
+                    packer["verify"](build, build / "init", usb_udc=True, usb_rndis=rndis, usb_tcpm=requested)
+
     def test_usb_kernel(self):
         check = packer["check_usb_kernel"]
         profiles = {b"": (False, False), b"loopback ": (True, False), b"rndis ": (False, True)}
@@ -772,6 +815,21 @@ class BootReleases(unittest.TestCase):
                 markers.append(b"g_zero.loopdefault\0")
             raw = b"".join(markers)
             check(raw, *flags)
+            route = [line + b"\n\0" for line in (
+                b"shiba-ram-irq: GPA8-3 parent installed", b"shiba-ram-tcpm: alert paused",
+                b"shiba-ram-tcpm: alert resumed", b"shiba-ram-hsi2c: suspend cycle=%u",
+                b"shiba-ram-hsi2c: resume cycle=%u")]
+            tcpm = raw + b"".join(route)
+            with self.assertRaises(ValueError):
+                check(tcpm, *flags)
+            if flags[1]:
+                check(tcpm, *flags, usb_tcpm=True)
+                for line in route:
+                    with self.assertRaises(ValueError):
+                        check(tcpm.replace(line, b""), *flags, usb_tcpm=True)
+            else:
+                with self.assertRaises(ValueError):
+                    check(tcpm, *flags, usb_tcpm=True)
             for marker in markers:
                 with self.subTest(missing=marker, mode=mode), self.assertRaises(ValueError):
                     check(raw.replace(marker, b""), *flags)
@@ -845,15 +903,35 @@ class BootReleases(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(rndis, True, usb_loopback=True)
 
+        tcpm_markers = [b"shiba-ram-init: tcpm step=%u armed=1 irq=%u cc=0x%02x\n",
+                        b"/sys/bus/i2c/devices/i2c-20/new_device", b"shiba-tcpm 0x25\n",
+                        b"shiba-max77759-alert\n", b"zuma-hsi2c-adapter-only\n",
+                        b"/sys/kernel/irq/%u/%s", b"arm\n", b"gpa8\n",
+                        b"switch=0x09 role=0x0a bc_ctrl=0x81 bc_status=0x01\n"]
+        tcpm_markers += [b"/sys/bus/i2c/devices/20-0025/" + attr
+                         for attr in (b"arm", b"link", b"name", b"status", b"data_path")]
+        tcpm = rndis + b"\0".join(tcpm_markers) + b"\0"
+        check(tcpm, True, usb_rndis=True, usb_tcpm=True)
+        with self.assertRaises(ValueError):
+            check(tcpm, True, usb_rndis=True)
+        with self.assertRaises(ValueError):
+            check(tcpm, True, usb_tcpm=True)
+        for marker in (*tcpm_markers, *ssh):
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                check(tcpm.replace(marker + b"\0", b""), True, usb_rndis=True, usb_tcpm=True)
+        for wrong in (rndis, tcpm + tcpm_markers[0] + b"\0", tcpm.replace(b"armed=1", b"armed=0")):
+            with self.assertRaises(ValueError):
+                check(wrong, True, usb_rndis=True, usb_tcpm=True)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](39)
+            packer["ram_releases"](40)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep39"), last],
+                      [first.replace("sleep13", "sleep40"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

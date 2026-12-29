@@ -144,7 +144,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   attached, the host saw five new enumerations and verified a 64 KiB
   echo after each. With [RNDIS](docs/ram-sleep.md#usb-networking-across-suspend),
   fresh SSH connections over USB carried 64 KiB in each direction after
-  each resume. The Type-C manager was disabled for these tests.
+  each resume. The same checks passed with the
+  [MAX77759 alert](docs/ram-sleep.md#usb-c-alert-across-suspend) armed
+  on the connection inherited from the bootloader. The cable stayed
+  attached, so TCPM had yet to take over the port.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

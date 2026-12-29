@@ -9,6 +9,7 @@ side_keys=0
 usb_udc=0
 usb_loopback=0
 usb_rndis=0
+usb_tcpm=0
 power_wake=0
 display=0
 spi_host=0
@@ -99,16 +100,20 @@ case ${1-} in
     --ufs) version=4 ;;
     --hibern8) version=5 ;;
     --device-sleep) version=6 ;;
-    --usb-udc|--usb-loopback|--usb-rndis)
+    --usb-udc|--usb-loopback|--usb-rndis|--usb-tcpm)
         version=6
         usb_udc=1
         defines+=(-DSHIBA_RAM_USB_UDC=1)
         if [[ $1 == --usb-loopback ]]; then
             usb_loopback=1
             defines+=(-DSHIBA_RAM_USB_LOOPBACK=1)
-        elif [[ $1 == --usb-rndis ]]; then
+        elif [[ $1 == --usb-rndis || $1 == --usb-tcpm ]]; then
             usb_rndis=1
             defines+=(-DSHIBA_RAM_USB_RNDIS=1)
+            if [[ $1 == --usb-tcpm ]]; then
+                usb_tcpm=1
+                defines+=(-DSHIBA_RAM_USB_TCPM=1)
+            fi
         fi
         ;;
     --wlan-stop) version=7 ;;
@@ -186,7 +191,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--usb-udc|--usb-loopback|--usb-rndis session|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--usb-udc|--usb-loopback|--usb-rndis session|--usb-tcpm session|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -208,6 +213,7 @@ mkdir -p out/usr
 cat "$src/config" "$src/watchdog-$profile.config" >seed
 if (( usb_udc )); then
     cat "$src/usb-udc.config" >>seed
+    if (( !usb_tcpm )); then cat "$src/no-usb-tcpm.config" >>seed; fi
     if (( usb_loopback )); then
         cat "$src/usb-loopback.config" >>seed
     elif (( usb_rndis )); then
@@ -319,6 +325,8 @@ if (( version >= 3 )); then
     fi
     if (( display )); then
         cat "$src/display.config" >>seed
+    elif (( usb_tcpm )); then
+        cat "$src/usb-tcpm.config" >>seed
     else
         cat "$src/no-i2c.config" >>seed
     fi
@@ -343,6 +351,7 @@ profile_id=$version
 if (( usb_udc )); then profile_id=36; fi
 if (( usb_loopback )); then profile_id=37; fi
 if (( usb_rndis )); then profile_id=38; fi
+if (( usb_tcpm )); then profile_id=39; fi
 if (( side_keys )); then
     profile_id=19
     if (( power_wake )); then

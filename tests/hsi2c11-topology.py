@@ -145,7 +145,8 @@ static void run(void){
   assert(prop(n+16,"reg")->u[1]==0x10cb0000&&prop(n+16,"reg")->u[2]==0xc0);
   assert(prop(n+16,"interrupt-parent")->u[0]==8);
   assert(prop(n+15,"samsung,sysreg")->u[0]==2&&prop(n+15,"samsung,sysreg")->u[1]==12);
-  assert(prop(n+16,"pinctrl-0")->u[0]==4);
+  if(CONFIG_SHIBA_RAM_USB_TCPM)assert(!prop(n+16,"pinctrl-0")&&!prop(n+16,"pinctrl-names"));
+  else assert(prop(n+16,"pinctrl-0")->u[0]==4);
   assert(prop(n+16,"clocks")->u[0]==3&&prop(n+16,"clocks")->u[1]==0x585);
   assert(!prop(n+15,"samsung,clkreq-on")&&!n[15].phandle&&!n[16].phandle);
   check_clock_gate();
@@ -168,6 +169,8 @@ int main(void){
 """
 with tempfile.TemporaryDirectory(prefix='shiba-topology-test-') as tmp:
  c=Path(tmp)/'test.c';exe=Path(tmp)/'test';c.write_text(prefix+'\n'+source+'\n'+clock_gate+'\n'+suffix)
- subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-Wno-sign-compare',str(c),'-o',str(exe)],check=True)
- subprocess.run([str(exe)],check=True)
+ for tcpm in range(2 if 'CONFIG_SHIBA_RAM_USB_TCPM' in source else 1):
+  subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-Wno-sign-compare',
+                  f'-DCONFIG_SHIBA_RAM_USB_TCPM={tcpm}',str(c),'-o',str(exe)],check=True)
+  subprocess.run([str(exe)],check=True)
 print('topology sha256:',hashlib.sha256(raw.encode()).hexdigest())
