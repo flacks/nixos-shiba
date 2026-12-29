@@ -153,6 +153,9 @@ static bool guarded_wlan(int watchdog, unsigned int cycle)
 }
 #endif
 
+#ifdef SHIBA_RAM_DISPLAY
+#include "display.h"
+#endif
 #ifdef SHIBA_RAM_SIDE_KEYS
 #include "side-keys.h"
 #endif
@@ -204,6 +207,10 @@ static bool run(void)
 #endif
 #ifdef SHIBA_UFS
 	if (!check_ufs(0))
+		return false;
+#endif
+#ifdef SHIBA_RAM_DISPLAY
+	if (!check_display(0))
 		return false;
 #endif
 #ifdef SHIBA_RAM_SIDE_KEYS

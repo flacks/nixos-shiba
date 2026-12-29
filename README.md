@@ -98,6 +98,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   With [read-only UFS](docs/ram-sleep.md#power-wake-with-read-only-ufs)
   enabled, the storage device and link resumed after both the timer
   and Power wakes. All three direct reads matched.
+  The [display test](docs/ram-sleep.md#display-blanking-and-redraw)
+  verified panel blanking, brightness restoration and a framebuffer
+  redraw across a timer wake with read-only storage.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

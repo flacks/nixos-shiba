@@ -34,6 +34,8 @@ The [Power wake profile](#power-wake-from-suspend-to-idle) woke on the
 physical Power interrupt after a successful timer control.
 The [combined test](#power-wake-with-read-only-ufs) adds UFS device
 sleep and verifies a direct read after each wake.
+The [display test](#display-blanking-and-redraw) also checks the
+inherited panel brightness and draws a fresh frame after wake.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -50,7 +52,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profile 21 enables read-only block devices and still excludes PCI and networking.
+Profiles 21 and 22 enable read-only block devices and still exclude PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
@@ -284,6 +286,55 @@ The Pixel restarted normally from confirmed B, unlocked the encrypted
 root automatically and started Phosh and Wi-Fi. The USB echo, Wi-Fi DNS
 and HTTPS checks passed. Both slot records and all 36 boot ranges
 matched the checks before the temporary boot.
+
+## Display blanking and redraw
+
+Profile 22 adds the stock framebuffer and Shoreline panel to
+[profile 21](#power-wake-with-read-only-ufs). It uses the bootloader's
+mode and DSI link. The kernel reserves the inherited scanout before
+the linear map is built. It checks both display register samples and
+requires a bound framebuffer driver before registering the backlight.
+DRM selects the I2C core. The image verifier rejects I2C adapters and
+userspace I2C access. There is no touchscreen driver in this test.
+
+Before device suspend, the kernel reads the inherited brightness,
+sets it to zero and reads back zero. After device resume it checks
+that the panel still reports zero, restores the initial value and
+reads it back. A failed blank stops suspend. Even a partially completed
+blank triggers a restore attempt. Failed verification prevents the
+kernel from counting a successful wake.
+
+PID 1 checks the dimensions and pixel layout of the simpledrm client
+before writing. It reads back all 1080 × 2400 pixels, checks the active
+connector and reads the brightness from the panel. The framebuffer
+check covers the client buffer. A visual check covers the path to
+the panel. The test keeps the PHY and clocks in their inherited state
+and makes no measurement of power consumption.
+
+```sh
+python3 -IB tests/shiba-dsim-brightness.py "$linux"
+python3 -IB tests/ram-display-pm.py "$linux"
+python3 -IB tests/ram-side-keys.py
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --power-wake-display "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Start a private serial capture and use a one-time USB boot. Wait for
+`shiba-ram-init: start ready` after the two-second timer control.
+The screen should be blue. Press and release Volume Up. Wait five
+seconds with the screen dark, then press and release Power. Look for
+a green screen before the automatic restart. Keep USB-Cereal attached
+and check the capture through the installed boot with
+`python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+
+On the first run, the timer woke Linux in 2031 ms. The full suspend
+request took 2347 ms. The panel reported 1432 before sleep, zero
+after blanking and 1432 after resume. Both blue frame checks and both
+read-only UFS reads passed. The three-minute wait expired after 11
+watchdog refreshes without a Volume Up release. The checker rejected
+the incomplete run. The Pixel restarted into confirmed B and passed
+automatic unlock, Phosh, USB echo, Wi-Fi DNS and HTTPS checks. Both
+slot records and all 36 boot ranges matched.
 
 ## Read-only UFS setup
 
@@ -756,6 +807,7 @@ Use the kernel revision and builder option for the desired test.
 | Awake side keys, 7.3.11 | `990a79534e3104940b8c3abb8d06402037cf3c61` | `--side-keys` |
 | Power wake, 7.3.11 | `990a79534e3104940b8c3abb8d06402037cf3c61` | `--power-wake` |
 | Power wake with read-only UFS, 7.3.11 | `b3ade498974c7879cda0f74484e1c04e09fcab61` | `--power-wake-ufs` |
+| Display blanking and redraw, 7.3.11 | `f44d286a7e859ecd80b51d165ea7de35990f0899` | `--power-wake-display` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -864,7 +916,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–21 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–22 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -963,7 +1015,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 21 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 22 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -982,6 +1034,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Awake side keys | 2,433,024 | `3408ba373f6ec4de1a8577f8b8218bdcd1518f252ca831970e86c3a49629bec9` |
 | Power wake | 2,433,024 | `a33eee8235818bc47d09d9f90716c47f189912e9f48a962ce4a2a2419c6574f2` |
 | Power wake with read-only UFS | 2,850,816 | `82f2d3f0b2e70de36b91c00519cfc3c17c896e73bc1bc560c1c9c082b8ad534b` |
+| Display blanking and redraw | 3,244,032 | `2e168ac130178f2fff9b500adff08205e431a655faeccb5c24b13a8c5867f5cd` |
 
 ## Handset results
 
@@ -1000,7 +1053,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–21 it also checks the duration
+restart. For profiles 2–13 and 16–22 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

@@ -96,6 +96,10 @@ def check_packer(work):
     assert PACKER["profile_version"](*base, power_wake=True) == 20
     storage = (True, True, True, True, True, False, False)
     assert PACKER["profile_version"](*storage, power_wake=True) == 21
+    assert PACKER["profile_version"](*storage, power_wake=True, display=True) == 22
+    rejects(PACKER["profile_version"], *storage, display=True)
+    rejects(PACKER["profile_version"], *base, power_wake=True, display=True)
+    rejects(PACKER["profile_version"], *storage, power_wake=True, display=True, radio=True)
     rejects(PACKER["profile_version"], *storage, side_keys=True)
     rejects(PACKER["profile_version"], *storage, power_wake=True, radio=True)
     rejects(PACKER["profile_version"], True, True, True, True, False, False, False,
@@ -116,6 +120,16 @@ def check_packer(work):
     config.write_text(storage_config)
     rejects(verify, work, work / "init", power_wake=True)
     rejects(verify, work, work / "init", power_wake=True, device_sleep=True, wlan_stop=True)
+    rejects(verify, work, work / "init", power_wake=True, device_sleep=True, display=True)
+    panel = storage_config + "".join(f"CONFIG_SHIBA_{key}=y\n" for key in
+                                     ("RAM_DISPLAY", "DISPLAY_HANDOFF_PROBE",
+                                      "DISPLAY_TRIGGER_UNMASK", "STOCK_SIMPLEFB", "DSIM_BRIGHTNESS"))
+    panel += "CONFIG_I2C=y\nCONFIG_I2C_BOARDINFO=y\n"
+    config.write_text(panel)
+    rejects(verify, work, work / "init", power_wake=True, device_sleep=True)
+    for bad in ("FRAMEBUFFER_CONSOLE", "I2C_CHARDEV", "I2C_SHIBA_ACPM", "SPI", "DRM_CLIENT_LOG"):
+        config.write_text(panel + f"CONFIG_{bad}=y\n")
+        rejects(verify, work, work / "init", power_wake=True, device_sleep=True, display=True)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -130,6 +144,13 @@ with tempfile.TemporaryDirectory() as tmp:
                             "-fno-sanitize-recover=all", HERE / "ram-side-keys.c",
                             "-o", work / "power"], check=True)
     subprocess.run([work / "power"], check=True, timeout=5)
+    subprocess.run(flags + ["-fsanitize=undefined", "-fno-sanitize-recover=all",
+                            HERE / "ram-display.c", "-o", work / "display"], check=True)
+    frames = subprocess.run([work / "display"], check=True, capture_output=True,
+                            text=True, timeout=5)
+    assert frames.stderr.splitlines() == [
+        f"<5>shiba-ram-init: display step={step} dbv=1432 frame={color}"
+        for step, color in enumerate(("blue", "blue", "green"))]
     for keys in (True, False):
         profile = ["-DSHIBA_CORE_WATCHDOG", "-DSHIBA_PINCTRL"]
         if keys:
@@ -157,4 +178,4 @@ with tempfile.TemporaryDirectory() as tmp:
 for duration in (5000, 29999):
     check_trace(duration)
     check_trace(duration, 11)
-print("Passed key transitions, wake policy, profile isolation, and serial rejection checks.")
+print("Passed key transitions, wake policy, framebuffer, profile isolation and serial rejection checks.")

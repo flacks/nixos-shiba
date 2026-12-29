@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[01]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-2]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -210,8 +210,29 @@ def check_ufs_resume(expect, cycle, *, hibern8, device_sleep):
     expect("shiba-ram-ufs: device resume active and idle")
 
 
-def keys_report(window, *, power=False, ufs=False):
-    """All key profiles exclude PCIe and radio activity. Only profile 21 uses UFS."""
+def check_display_setup(window):
+    """Require the stock scanout, simpledrm and the inherited Shoreline brightness."""
+    failure = re.compile(r"(?i)(?:shiba-(?:stock-simplefb|display-probe|dsim-brightness):|"
+                         r"simple-framebuffer |\[drm\]).*(?:failed|error|cannot|timed out|"
+                         r"unexpected RX|discarded RX|PLL lock absent)")
+    require(not any(failure.search(line) for line in window), "Unexpected display error")
+    setup = [line for line in window if line.startswith((
+        "shiba-stock-simplefb: excluded ", "shiba-display-probe: trigger unmasked:",
+        "shiba-dsim-brightness: shoreline backlight inherited DBV "
+    )) or "frame buffer device" in line or line == "shiba-ram-init: start"]
+    require(len(setup) == 5 and setup[:3] == [
+        "shiba-stock-simplefb: excluded 10371072 bytes at 0xfac00000 from the linear map",
+        "shiba-display-probe: trigger unmasked: 00003070 -> 00003061",
+        "simple-framebuffer simple-framebuffer: [drm] fb0: simpledrmdrmfb frame buffer device"
+    ] and setup[-1] == "shiba-ram-init: start", "Missing or out-of-order display setup")
+    match = re.fullmatch(r"shiba-dsim-brightness: shoreline backlight inherited DBV ([1-9][0-9]{2,3})",
+                         setup[3])
+    require(match and 209 <= int(match[1]) <= 3514, "Invalid inherited brightness")
+    return int(match[1])
+
+
+def keys_report(window, *, power=False, ufs=False, display=False):
+    """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING:|Oops:|\bBUG[ :]|"
@@ -233,6 +254,7 @@ def keys_report(window, *, power=False, ufs=False):
     else:
         require(not any("Shiba first-probe read-only policy" in line for line in window),
                 "Unexpected storage probe")
+    dbv = check_display_setup(window) if display else None
     events = iter(records)
     pings = 0
 
@@ -256,8 +278,10 @@ def keys_report(window, *, power=False, ufs=False):
     expect("shiba-ram-init: pins step=0 controllers=13 banks=56")
     if ufs:
         check_ufs_read(expect, 0, 0, hibern8=True, device_sleep=True)
+    if display:
+        expect(f"shiba-ram-init: display step=0 dbv={dbv} frame=blue")
     if power:
-        return power_report(events, expect, reload, ufs=ufs)
+        return power_report(events, expect, reload, ufs=ufs, dbv=dbv)
     expect("shiba-ram-init: keys ready")
     samples = []
     event = next(events, "")
@@ -293,6 +317,8 @@ def wait_for_start(events, expect, reload, previous_ns):
     expect("shiba-ram-init: start ready")
     for feeds in range(12):
         line = next(events, "")
+        require(line != "shiba-ram-init: result=fail",
+                f"No valid Volume Up release after {feeds} reloads, Power wake not attempted")
         if not PING.fullmatch(line):
             elapsed = counters(line, "shiba-ram-init: start released", ("elapsed_ms",))["elapsed_ms"]
             # A press just before the next feed can take two seconds to release.
@@ -308,7 +334,7 @@ def wait_for_start(events, expect, reload, previous_ns):
     raise ValueError("Too many Volume Up wait reloads")
 
 
-def power_report(events, expect, reload, *, ufs):
+def power_report(events, expect, reload, *, ufs, dbv):
     """Prove a timer wake first, then a Power IRQ before fallback."""
     helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
     providers = runpy.run_path(str(helper))["providers"]()
@@ -321,6 +347,8 @@ def power_report(events, expect, reload, *, ufs):
         if step == 2:
             expect("shiba-ram-init: power ready")
         expect("PM: suspend entry (s2idle)")
+        if dbv is not None:
+            expect("shiba-ram-sleep: display blank dbv=0")
         if ufs:
             check_ufs_suspend(expect, step, hibern8=True, device_sleep=True)
         samples.append(core_sample(events, minimum=55))
@@ -331,6 +359,8 @@ def power_report(events, expect, reload, *, ufs):
         expect(f"shiba-cl0: resume left={samples[-1][2]}")
         if ufs:
             check_ufs_resume(expect, step, hibern8=True, device_sleep=True)
+        if dbv is not None:
+            expect(f"shiba-ram-sleep: display restore dbv={dbv}")
         if step == 2:
             irq = counters(next(events, ""), "shiba-ram-sleep: power", ("irq", "wake_irq"),
                            " idle=1 fallback=0")
@@ -353,6 +383,9 @@ def power_report(events, expect, reload, *, ufs):
         expect(f"shiba-ram-init: pins step={step} controllers=13 banks=56")
         if ufs:
             check_ufs_read(expect, step, step, hibern8=True, device_sleep=True)
+        if dbv is not None:
+            frame = "green" if step == 2 else "blue"
+            expect(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
         if step == 1:
             wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
     expect(f"shiba-ram-init: power done irq={irq['irq']} press=1 release=1")
@@ -366,14 +399,17 @@ def power_report(events, expect, reload, *, ufs):
     if ufs:
         result.update(ufs_disks_ro=4, ufs_reads=3, ufs_pm_cycles=2, hibern8_cycles=2,
                       device_sleep_cycles=2, active_mode_reads=3)
+    if dbv is not None:
+        result.update(display_dbv=dbv, display_blanks=2, display_restores=2,
+                      display_frames=["blue", "blue", "green"])
     return result
 
 
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if profile in (19, 20, 21):
-        return keys_report(window, power=profile >= 20, ufs=profile == 21)
+    if profile in (19, 20, 21, 22):
+        return keys_report(window, power=profile >= 20, ufs=profile >= 21, display=profile == 22)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18

@@ -7,6 +7,7 @@ profile=boot
 version=1
 side_keys=0
 power_wake=0
+display=0
 kernel_flags=()
 options=()
 defines=()
@@ -15,9 +16,13 @@ case ${1-} in
     --pinctrl) version=3 ;;
     # Keys share either the isolated pinctrl or the read-only device sleep profile.
     --side-keys) version=3; side_keys=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1) ;;
-    --power-wake|--power-wake-ufs)
+    --power-wake|--power-wake-ufs|--power-wake-display)
         version=3
-        if [[ $1 == --power-wake-ufs ]]; then version=6; fi
+        if [[ $1 != --power-wake ]]; then version=6; fi
+        if [[ $1 == --power-wake-display ]]; then
+            display=1
+            defines+=(-DSHIBA_RAM_DISPLAY=1)
+        fi
         side_keys=1
         power_wake=1
         defines+=(-DSHIBA_RAM_SIDE_KEYS=1 -DSHIBA_RAM_KEY_WAKE=1)
@@ -93,7 +98,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -191,6 +196,11 @@ if (( version >= 3 )); then
     python3 -IB "$root/tests/pinctrl-zuma.py" "$linux" --self-test
     python3 -IB "$root/tools/shiba-ram-pins.py" >pin-map.inc
     cat "$src/pinctrl.config" >>seed
+    if (( display )); then
+        cat "$src/display.config" >>seed
+    else
+        cat "$src/no-i2c.config" >>seed
+    fi
     if (( side_keys )); then
         cat "$src/side-keys.config" >>seed
     else
@@ -214,6 +224,7 @@ if (( side_keys )); then
     if (( power_wake )); then
         profile_id=20
         if (( version == 6 )); then profile_id=21; fi
+        if (( display )); then profile_id=22; fi
         echo CONFIG_SHIBA_RAM_KEY_WAKE=y >>seed
     fi
 fi

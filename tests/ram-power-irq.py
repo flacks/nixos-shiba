@@ -82,7 +82,9 @@ for cb in ('shiba_ram_s2idle_active', 'ram_window_open', 'shiba_ram_key_set_wake
            'wake_timeout', 'ram_begin', 'ram_check', 'ram_end'):
     source += fn(pm, cb)
 source += fn(irq, 'zuma_ram_key_wake') + fn(wdt, 's3c2410wdt_zuma_sleep')
-source += r"""
+# The display tests compile the same suspend, wake IRQ and watchdog callbacks.
+callbacks = source
+checks = r"""
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -199,14 +201,21 @@ int main(int argc, char **argv)
     return 0;
 }
 """
-cases = ['ok', 'wrong-control', 'early', 'late', 'wrong-irq', 'not-disarmed', 'fallback', 'collision']
-with tempfile.TemporaryDirectory() as directory:
-    work = Path(directory)
-    (work / 'check.c').write_text(source)
-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
-                    '-Wno-unused-parameter', '-fsanitize=undefined', '-fno-sanitize-recover=all',
-                    work / 'check.c', '-o', work / 'check'], check=True)
-    for case in cases:
-        print(case, flush=True)
-        subprocess.run([work / 'check', case], timeout=5, check=True)
-print('PASS', len(cases), 'Power wake callback fixtures')
+
+
+def run(program, cases):
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        (work / 'check.c').write_text(program)
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-parameter', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                        work / 'check.c', '-o', work / 'check'], check=True)
+        for case in cases:
+            print(case, flush=True)
+            subprocess.run([work / 'check', case], timeout=5, check=True)
+
+
+if __name__ == '__main__':
+    cases = ['ok', 'wrong-control', 'early', 'late', 'wrong-irq', 'not-disarmed', 'fallback', 'collision']
+    run(callbacks + checks, cases)
+    print('PASS', len(cases), 'Power wake callback fixtures')

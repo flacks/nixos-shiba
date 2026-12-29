@@ -103,6 +103,10 @@ static bool key_sleep(int fd, int watchdog, int step)
 	if (!check_ufs(step))
 		return false;
 #endif
+#ifdef SHIBA_RAM_DISPLAY
+	if (!check_display(step))
+		return false;
+#endif
 	return true;
 }
 
@@ -138,5 +142,9 @@ static bool check_side_keys(int watchdog)
 	ok = keys_runtime_only(KEYS_WAKEUP) && ok && key_pair(fd, KEY_POWER, now_ms()) &&
 	     no_key_pending(fd) && check_power_irq();
 	close(fd);
+#ifdef SHIBA_RAM_DISPLAY
+	if (ok)
+		sleep(6); /* Leave the final frame visible before the automatic restart. */
+#endif
 	return ok;
 }

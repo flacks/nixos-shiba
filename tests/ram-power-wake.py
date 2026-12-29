@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise Power wake with and without UFS using synthetic UART records."""
+"""Exercise Power wake, UFS and display checks using synthetic UART records."""
 from pathlib import Path
 import runpy
 
@@ -16,13 +16,21 @@ def ticks(ms):
 
 
 def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=65400,
-          suspend_delay=0, ufs=False):
-    lines = [f"Linux version 7.3.11-shiba-ram-sleep{21 if ufs else 20} test"]
+          suspend_delay=0, ufs=False, dbv=None):
+    profile = 22 if dbv is not None else 21 if ufs else 20
+    ufs = profile >= 21
+    lines = [f"Linux version 7.3.11-shiba-ram-sleep{profile} test"]
+    if dbv is not None:
+        lines.append("shiba-stock-simplefb: excluded 10371072 bytes at 0xfac00000 from the linear map")
     if ufs:
         lines += ["shiba-ram-ufs: gph5-1 mux=1->2", "shiba-ram-ufs: gph5-0 mux=1->2",
                   "shiba-ram-ufs: gpp0-1 enable=0->1"]
         lines += [f"sd 0:0:0:{lun}: [sd{letter}] Shiba first-probe read-only policy"
                   for letter, lun in zip("abcd", (3, 0, 2, 1))]
+    if dbv is not None:
+        lines += ["shiba-display-probe: trigger unmasked: 00003070 -> 00003061",
+                  "simple-framebuffer simple-framebuffer: [drm] fb0: simpledrmdrmfb frame buffer device",
+                  f"shiba-dsim-brightness: shoreline backlight inherited DBV {dbv}"]
     lines.append("shiba-ram-init: start")
     now, sequence = 3000, 0
 
@@ -46,6 +54,9 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
             lines.extend([f"shiba-ram-init: h8 step={step} cycles={step}",
                           f"shiba-ram-init: power step={step} mode=0x11",
                           f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096"])
+        if dbv is not None:
+            frame = "green" if step == 2 else "blue"
+            lines.append(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
 
     ping(0)
     inventory(0)
@@ -56,6 +67,8 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         if step == 2:
             lines.append("shiba-ram-init: power ready")
         lines.append("PM: suspend entry (s2idle)")
+        if dbv is not None:
+            lines.append("shiba-ram-sleep: display blank dbv=0")
         if ufs:
             lines += ["shiba-ram-ufs: device suspend active and idle",
                       f"shiba-ram-ufs: device sleep cycle={step} ssu=0x20",
@@ -72,6 +85,8 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
                       "shiba-ram-ufs: host resume sleep and idle",
                       f"shiba-ram-ufs: device active cycle={step} ssu=0x10",
                       "shiba-ram-ufs: device resume active and idle"]
+        if dbv is not None:
+            lines.append(f"shiba-ram-sleep: display restore dbv={dbv}")
         if step == 2:
             lines.append("shiba-ram-sleep: power irq=94 wake_irq=94 idle=1 fallback=0")
         duration = wake + suspend_delay + (extra if step == 2 else 55)
@@ -124,7 +139,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), 21):
+for profile in (*range(1, 20), 21, 22):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -169,4 +184,41 @@ for marker in ("pins step=0", "h8 step=1", "power step=2", "device sleep cycle=1
                "exit cycle=2", "device active cycle=2"):
     i = next(i for i, line in enumerate(storage) if marker in line)
     rejects(storage[:i] + [storage[i + 1], storage[i]] + storage[i + 2:])
-print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS and serial rejection checks.")
+panel = trace(dbv=1432)
+assert parse(panel) == dict(parse(storage), display_dbv=1432, display_blanks=2,
+                            display_restores=2, display_frames=["blue", "blue", "green"])
+expired = trace(dbv=1432, wait=179999)
+stop = next(i for i, line in enumerate(expired) if "start released" in line)
+try:
+    parse(expired[:stop] + ["shiba-ram-init: result=fail"] + expired[-2:])
+except ValueError as error:
+    assert "Volume Up" in str(error) and "11 reloads" in str(error)
+else:
+    raise AssertionError("Accepted a timer-only run with no Volume Up release")
+for value in (209, 3514):
+    assert parse(trace(dbv=value))["display_dbv"] == value
+for value in (0, 208, 3515, "01432"):
+    rejects(trace(dbv=value))
+for i, line in enumerate(panel):
+    rejects(panel[:i] + panel[i + 1:])
+    if "gpp0-1" not in line:
+        rejects(panel[:i] + [line] + panel[i:])
+for old, new in (("sleep22", "sleep21"), ("10371072", "4096"), ("0xfac00000", "0xfac01000"),
+                 ("00003061", "00003070"), ("fb0:", "fb1:"), ("simpledrmdrmfb", "unknownfb"),
+                 ("inherited DBV 1432", "inherited DBV 1431"), ("blank dbv=0", "blank dbv=1"),
+                 ("restore dbv=1432", "restore dbv=1431"), ("frame=blue", "frame=green"),
+                 ("frame=green", "frame=blue"), ("step=2 dbv=1432", "step=2 dbv=1431")):
+    assert any(old in line for line in panel)
+    rejects([line.replace(old, new) for line in panel])
+for bad in ("shiba-stock-simplefb: cannot reserve the inherited scanout",
+            "shiba-display-probe: probe failed: -5; snapshot incomplete",
+            "shiba-dsim-brightness: DCS read 0x52 failed: -5",
+            "shiba-dsim-brightness: unexpected RX header: 00000000",
+            "shiba-dsim-brightness: D-PHY PLL lock absent: 00000000",
+            "simple-framebuffer simple-framebuffer: [drm] *ERROR* Cannot register framebuffer"):
+    rejects(panel[:10] + [bad] + panel[10:])
+for marker in ("trigger unmasked:", "display blank", "display restore", "display step=1",
+               "display step=2"):
+    i = next(i for i, line in enumerate(panel) if marker in line)
+    rejects(panel[:i] + [panel[i + 1], panel[i]] + panel[i + 2:])
+print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display and serial rejection checks.")
