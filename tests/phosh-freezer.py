@@ -14,6 +14,9 @@ PREFIX = re.compile("^" + WDT["PRINTK_PREFIX"])
 CMD = "Kernel command line: "
 FLAG = "shiba.phosh_freezer=1"
 SCSI_FLAG = "shiba.phosh_scsi=1"
+PREPARE_FLAG = "shiba.phosh_prepare=1"
+DPM_FIELDS = ("prepared", "completed", "prepare_calls", "complete_calls")
+DPM_RECORD = re.compile("PM: shiba-dpm:" + "".join(f" {name}=([1-9][0-9]{{0,4}})" for name in DPM_FIELDS))
 SCSI_RECORD = "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1"
 KERNEL = "Linux version 7.3.11-shiba-mobile-root1"
 HOST = "shiba-wlan-host 13120000.pcie: phosh freezer "
@@ -25,7 +28,7 @@ FAILURE = re.compile(
     r"I/O error|EXT4-fs (?:error|warning)|(?:ufs|scsi).*(?:timed out|failed|error:)|"
     r"watchdog.*(?:expired|did not stop)|PM: suspend (?:entry|exit)|"
     r"task freezer cycle=|shiba wlan: activation started|BCM4398 online", re.I)
-FREEZER = re.compile(r"phosh freezer |shiba-ufs: |Freezing (?:user space|remaining freezable)|"
+FREEZER = re.compile(r"phosh freezer |shiba-ufs: |shiba-dpm:|Freezing (?:user space|remaining freezable)|"
                      r"OOM killer (?:disabled|enabled)|Restarting (?:tasks:|kernel threads)")
 FAULT = re.compile(r"\b(?:warn(?:ing)?|error|failed|failure|timeout|timed out|aborted)\b|"
                    r"reboot:|watchdog.*(?:stop|expire)", re.I)
@@ -40,13 +43,13 @@ def require(condition, reason):
         raise Rejected(reason)
 
 
-def boot(raw, *, scsi=False):
+def boot(raw, *, scsi=False, prepare=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
              raw.decode(errors="replace").split("\n")[:-1]]
     flags = [(i, word) for i, line in enumerate(lines) if line.startswith(CMD)
-             for word in line[len(CMD):].split() if word.startswith("shiba.phosh_freezer=")]
+             for word in line[len(CMD):].split() if word.partition("=")[0] == "shiba.phosh_freezer"]
     require(len(flags) == 1 and flags[0][1] == FLAG, "Missing or ambiguous freezer boot option")
     index = flags[0][0]
     banners = [i for i, line in enumerate(lines) if line.startswith("Linux version ")]
@@ -57,9 +60,10 @@ def boot(raw, *, scsi=False):
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
-    scsi_flags = [word for line in commands for word in line[len(CMD):].split()
-                  if word.partition("=")[0] == "shiba.phosh_scsi"]
-    require(scsi_flags == ([SCSI_FLAG] if scsi else []), "Wrong or ambiguous SCSI boot option")
+    for flag, required in ((SCSI_FLAG, scsi or prepare), (PREPARE_FLAG, prepare)):
+        options = [word for line in commands for word in line[len(CMD):].split()
+                   if word.partition("=")[0] == flag.partition("=")[0]]
+        require(options == ([flag] if required else []), "Wrong or ambiguous trial boot option")
     require(not any("SHIBA_WDT_" in line for line in lines[start:index]),
             "Watchdog event before kernel command line")
     return lines[start:end], index - start
@@ -126,12 +130,13 @@ def watchdog(lines, begin, thaw):
                 watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
 
 
-def report(raw, *, scsi=False):
-    lines, cmd = boot(raw, scsi=scsi)
+def report(raw, *, scsi=False, prepare=False):
+    scsi = scsi or prepare
+    lines, cmd = boot(raw, scsi=scsi, prepare=prepare)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
-    require(len(records) == (16 if scsi else 15) and records[0][0] > cmd,
+    require(len(records) == 15 + scsi + prepare and records[0][0] > cmd,
             "Missing or repeated freezer records")
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
@@ -152,9 +157,18 @@ def report(raw, *, scsi=False):
     user_ms = stage("user space processes")
     expect("OOM killer disabled.")
     kernel_ms = stage("remaining freezable tasks")
+    dpm = {}
+    if prepare:
+        match = DPM_RECORD.fullmatch(next(events))
+        require(match, "Missing or malformed device preparation record")
+        prepared, completed, prepare_calls, complete_calls = counts = tuple(map(int, match.groups()))
+        require(prepared == completed <= 65535 and max(prepare_calls, complete_calls) <= prepared,
+                "Invalid device preparation counts")
+        dpm = {"dpm_" + key: count for key, count in zip(DPM_FIELDS, counts)}
     if scsi:
         expect(SCSI_RECORD)
-        require(records[7][0] == records[6][0] + 1, "Nonadjacent SCSI and retained reports")
+        bus = 7 if prepare else 6
+        require(records[bus + 1][0] == records[bus][0] + 1, "Nonadjacent SCSI and retained reports")
     expect("shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1")
     expect("shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1")
     expect("shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4")
@@ -177,16 +191,19 @@ def report(raw, *, scsi=False):
     return dict(user_freeze_ms=user_ms, kernel_freeze_ms=kernel_ms,
                 ufs_retained_cycles=1, ufs_queues=4, ufs_wlun=1, ufs_frozen_commands=0,
                 ufs_totals={name: int(value) for name, value in totals.groupdict().items()},
-                **samples)
+                **samples, **dpm)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--scsi", action="store_true", help="Require the seven-device SCSI bus test")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--scsi", action="store_true", help="Require the seven-device SCSI bus test")
+    profile.add_argument("--prepare", action="store_true", help="Require device preparation and SCSI tests")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi), sort_keys=True))
+        print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare),
+                         sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))
     except (ValueError, OSError):

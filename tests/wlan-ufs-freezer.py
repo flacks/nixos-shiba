@@ -21,7 +21,7 @@ def normalized(text):
 
 
 def function(source, name):
-    match = re.search(r"^(?:static )?(?:inline )?(?:int|bool|u16)\s+"
+    match = re.search(r"^(?:static )?(?:inline )?(?:int|bool|u16|void)\s+"
                       + name + r"\([^;]*?\n\{.*?\n\}", source, re.M | re.S)
     assert match, name
     return match[0]
@@ -140,6 +140,16 @@ def prepare_scsi(kernel, work):
     shutil.copyfile(core / "shiba-scsi-pm.h", work / "shiba-scsi-pm.h")
 
 
+def prepare_dpm(kernel, work):
+    source = (kernel / "drivers/base/power/main.c").read_text()
+    functions = ("device_complete", "dpm_complete", "device_prepare",
+                 "dpm_prepare", "shiba_dpm_rehearse")
+    end = source.index("} shiba_dpm;") + len("} shiba_dpm;")
+    start = source.rindex("static struct {", 0, end)
+    (work / "dpm.h").write_text(source[start:end] + "\n" +
+                                "\n".join(function(source, fn) for fn in functions) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path, help="Linux tree with the Shiba UFS freezer check")
@@ -166,6 +176,13 @@ def main():
             subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_SCSI_TEST=1",
                             "-I", work, model, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=15)
+            if "config SHIBA_PHOSH_PREPARE_TEST" in (args.kernel / "kernel/power/Kconfig").read_text():
+                prepare_dpm(args.kernel, work)
+                model = MODEL.with_name("dpm-prepare-model.c")
+                subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_PREPARE_TEST=1",
+                                "-I", work, "-isystem", args.kernel / "tools/include",
+                                model, "-o", binary], check=True)
+                subprocess.run([binary], check=True, timeout=15)
 
 
 if __name__ == "__main__":

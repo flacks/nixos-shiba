@@ -21,10 +21,7 @@ for prefix in ("/sys/", "/proc/", "/run/", "/var/tmp"):
 STUBS = r"""
 uname() { echo 7.3.11-shiba-mobile-root1; }
 id() { echo 1000; }
-zcat() {
-    echo CONFIG_{FREEZER,SHIBA_PHOSH_FREEZER_TEST,SHIBA_UFS_FREEZER_TEST,SHIBA_WDT_DIAGNOSTICS}=y | tr ' ' '\n'
-    if [[ $SCSI_CONFIG == 1 ]]; then echo CONFIG_SHIBA_PHOSH_SCSI_TEST=y; fi
-}
+zcat() { cat "$1"; }
 findmnt() { echo '/dev/mapper/mobile-root ext4'; }
 systemctl() {
     case "$*" in
@@ -115,7 +112,8 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def test(mode, root, *, scsi=False):
+def test(mode, root, *, scsi=False, prepare=False):
+    scsi = scsi or prepare
     tools = root / "bin"
     tools.mkdir()
     for name in ("awk", "cat", "grep", "ln", "mktemp", "rm", "rmdir", "sha256sum", "tr"):
@@ -128,12 +126,25 @@ def test(mode, root, *, scsi=False):
     cmd = "shiba.storage_follow=7 systemd.mask=shiba-wifi-boot.service"
     if mode != "ordinary":
         cmd += " shiba.phosh_freezer=1"
-    scsi_config = scsi and mode != "missing-config" or mode == "unexpected-config"
+    config = ["FREEZER", "SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST", "SHIBA_WDT_DIAGNOSTICS"]
+    if scsi and mode != "missing-config" or mode == "unexpected-config":
+        config.append("SHIBA_PHOSH_SCSI_TEST")
     if scsi and mode != "missing-tag" or mode == "unexpected-tag":
         cmd += " shiba.phosh_scsi=1"
     if mode == "duplicate-tag":
         cmd += " shiba.phosh_scsi=1"
+    if prepare and mode != "missing-prepare-config" or mode == "unexpected-prepare-config":
+        config.append("SHIBA_PHOSH_PREPARE_TEST")
+    if prepare and mode != "missing-pm" or mode == "unexpected-pm":
+        config.append("PM_SLEEP")
+    if mode in ("HOTPLUG_CPU", "PM_SLEEP_SMP", "SUSPEND", "HIBERNATION", "HIBERNATE_CALLBACKS"):
+        config.append(mode)
+    if prepare and mode != "missing-prepare-tag" or mode == "unexpected-prepare-tag":
+        cmd += " shiba.phosh_prepare=1"
+    if mode == "duplicate-prepare-tag":
+        cmd += " shiba.phosh_prepare=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
+             "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
     port = Path(ENDPOINT).parent
     files[port / "driver_override"] = "(null)\n"
@@ -149,10 +160,11 @@ def test(mode, root, *, scsi=False):
 
     if scsi:
         inventory(root, mode)
-    args = ["--scsi"] if scsi else []
+    args = ["--prepare"] if prepare else ["--scsi"] if scsi else []
+    if mode == "mixed":
+        args.append("--scsi")
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
-                          env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode,
-                               "SCSI_CONFIG": str(int(scsi_config))},
+                          env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode},
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
     assert proc.returncode == {"failure": 73, "success": 0}.get(mode, 1), (mode, proc)
     assert (root / LIMIT).read_text() == "20000\n"
@@ -167,12 +179,16 @@ def test(mode, root, *, scsi=False):
     assert (root / "ops").read_text().splitlines() == (expected if attempted else [])
 
 
-for mode in ("ordinary", "busy", "failure", "success", "unexpected-config", "unexpected-tag"):
+legacy = ("unexpected-prepare-tag", "unexpected-prepare-config", "unexpected-pm")
+for mode in ("ordinary", "busy", "failure", "success", "unexpected-config", "unexpected-tag", *legacy):
     with tempfile.TemporaryDirectory() as tmp:
         test(mode, Path(tmp))
-for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
-             "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
-             "lost-after"):
-    with tempfile.TemporaryDirectory() as tmp:
-        test(mode, Path(tmp), scsi=True)
-print("Phosh runner verified both profiles, SCSI inventory guards and simulated thaw recovery.")
+prepare_only = ("missing-prepare-tag", "duplicate-prepare-tag", "missing-prepare-config", "missing-pm",
+                "mixed", "HOTPLUG_CPU", "PM_SLEEP_SMP", "SUSPEND", "HIBERNATION", "HIBERNATE_CALLBACKS")
+for prepare, cases in ((False, legacy), (True, prepare_only)):
+    for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
+                 "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
+                 "lost-after", *cases):
+        with tempfile.TemporaryDirectory() as tmp:
+            test(mode, Path(tmp), scsi=True, prepare=prepare)
+print("Phosh runner verified all three profiles, SCSI inventory guards and simulated thaw recovery.")

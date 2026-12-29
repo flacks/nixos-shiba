@@ -195,6 +195,17 @@ rec {
   # Isolate the installed desktop from radio startup for one powered UFS test.
   stablePhoshFreezerKernel = phoshFreezerKernel false;
   stablePhoshScsiKernel = phoshFreezerKernel true;
+  # Build the device PM lists without offering system sleep or CPU hotplug.
+  stablePhoshPrepareKernel = stablePhoshScsiKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-prepare";
+    postConfigure = old.postConfigure + ''
+      # Introduce the new PM option only after the exact base config check.
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-prepare.patch}
+      bash scripts/config --enable SHIBA_PHOSH_PREPARE_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --prepare wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

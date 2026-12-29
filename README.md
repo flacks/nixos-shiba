@@ -161,7 +161,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   passed with Wi-Fi disabled and UFS powered. The locked shell and
   keyboard kept their processes. A separate [SCSI bus rehearsal](docs/phosh.md#scsi-bus-rehearsal)
   exercised suspend and resume on all seven logical units with the
-  UFS link active. B still disables system suspend.
+  UFS link active. The [device PM preparation test](docs/phosh.md#device-preparation-on-the-encrypted-root)
+  completed every prepared entry on two boots and verified the UFS
+  power reference in both phases. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

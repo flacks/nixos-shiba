@@ -6,9 +6,13 @@ set -euo pipefail
 umask 077
 [[ $EUID == 0 && $(uname -r) == 7.3.11-shiba-mobile-root1 ]]
 scsi=0
+prepare=0
 if (($#)); then
-    [[ $# == 1 && $1 == --scsi ]]
+    [[ $# == 1 && ( $1 == --scsi || $1 == --prepare ) ]]
     scsi=1
+    if [[ $1 == --prepare ]]; then
+        prepare=1
+    fi
 fi
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.phosh_freezer=') == shiba.phosh_freezer=1 ]]
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
@@ -21,10 +25,18 @@ elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_scsi(=|$)' >/dev/null |
      grep -q '^CONFIG_SHIBA_PHOSH_SCSI_TEST=' <<<"$config"; then
     exit 1
 fi
+if ((prepare)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_prepare(=|$)') == shiba.phosh_prepare=1 ]]
+    grep -Fxq 'CONFIG_SHIBA_PHOSH_PREPARE_TEST=y' <<<"$config"
+    grep -Fxq 'CONFIG_PM_SLEEP=y' <<<"$config"
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_prepare(=|$)' >/dev/null ||
+     grep -Eq '^CONFIG_(SHIBA_PHOSH_PREPARE_TEST|PM_SLEEP)=' <<<"$config"; then
+    exit 1
+fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
     grep -Fxq "CONFIG_$setting=y" <<<"$config"
 done
-if grep -Eq '^CONFIG_(SUSPEND|PM_SLEEP|HIBERNATION|SHIBA_WLAN_FREEZER_TEST)=' <<<"$config"; then
+if grep -Eq '^CONFIG_(SUSPEND|PM_SLEEP_SMP|HOTPLUG_CPU|HIBERNATION|HIBERNATE_CALLBACKS|SHIBA_WLAN_FREEZER_TEST)=' <<<"$config"; then
     exit 1
 fi
 port=/sys/bus/platform/devices/13120000.pcie

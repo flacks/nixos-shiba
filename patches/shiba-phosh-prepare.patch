@@ -1,0 +1,184 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -33,0 +34 @@
++#include <linux/freezer.h>
+@@ -67,0 +69,9 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++/* Only one transition can run under system_transition_mutex. */
++static struct {
++	unsigned long deadline;
++	unsigned int prepared, completed;
++	unsigned int prepare_calls, complete_calls;
++} shiba_dpm;
++#endif
++
+@@ -1310,0 +1321,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++		shiba_dpm.complete_calls++;
++#endif
+@@ -1347,0 +1361,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++		shiba_dpm.completed++;
++#endif
+@@ -2222,0 +2239,7 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++	if (!device_trylock(dev)) {
++		pm_runtime_unblock(dev);
++		pm_runtime_put(dev);
++		return -EBUSY;
++	}
++#else
+@@ -2223,0 +2247 @@
++#endif
+@@ -2243 +2267,4 @@
+-	if (callback)
++	if (callback) {
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++		shiba_dpm.prepare_calls++;
++#endif
+@@ -2244,0 +2272 @@
++	}
+@@ -2309,0 +2338,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++		if (time_after_eq(jiffies, shiba_dpm.deadline)) {
++			error = -ETIMEDOUT;
++			break;
++		}
++#endif
+@@ -2320,0 +2355,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++			shiba_dpm.prepared++;
++#endif
+@@ -2324 +2361 @@
+-		} else if (error == -EAGAIN) {
++		} else if (error == -EAGAIN && !IS_ENABLED(CONFIG_SHIBA_PHOSH_PREPARE_TEST)) {
+@@ -2340,0 +2378,42 @@
++
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++#if !defined(CONFIG_SHIBA_PHOSH_SCSI_TEST) || defined(CONFIG_SUSPEND) || \
++	defined(CONFIG_HIBERNATE_CALLBACKS) || defined(CONFIG_HOTPLUG_CPU)
++#error "Shiba device preparation requires the isolated handheld SCSI test"
++#endif
++
++/*
++ * Check the live UFS driver's reference across the PM core transition.
++ * No driver or queue locks may be held when blocking probes. The deadline
++ * limits the walk between callbacks, not the duration of a callback.
++ */
++int shiba_dpm_rehearse(struct device *host, const bool *held)
++{
++	int ret;
++
++	lockdep_assert_held(&system_transition_mutex);
++	if (!pm_freezing || !pm_nosig_freezing || !mutex_is_locked(&system_transition_mutex) ||
++	    READ_ONCE(*held) || host->power.is_prepared)
++		return -EBUSY;
++
++	memset(&shiba_dpm, 0, sizeof(shiba_dpm));
++	shiba_dpm.deadline = jiffies + msecs_to_jiffies(2000);
++	ret = dpm_prepare(PMSG_SUSPEND);
++	if (!ret && (!host->power.is_prepared || !READ_ONCE(*held)))
++		ret = -EIO;
++
++	/* Restore probing, thermal control and every partial success. */
++	dpm_complete(PMSG_RESUME);
++	if (ret)
++		return ret;
++	if (host->power.is_prepared || READ_ONCE(*held) ||
++	    shiba_dpm.prepared != shiba_dpm.completed || !shiba_dpm.prepare_calls ||
++	    !shiba_dpm.complete_calls || time_after_eq(jiffies, shiba_dpm.deadline))
++		return -EIO;
++
++	pr_info("shiba-dpm: prepared=%u completed=%u prepare_calls=%u complete_calls=%u\n",
++		shiba_dpm.prepared, shiba_dpm.completed,
++		shiba_dpm.prepare_calls, shiba_dpm.complete_calls);
++	return 0;
++}
++#endif
+--- a/drivers/clk/samsung/Kconfig
++++ b/drivers/clk/samsung/Kconfig
+@@ -122 +122 @@
+-	depends on DEBUG_KERNEL && !PM_SLEEP
++	depends on DEBUG_KERNEL && (!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST)
+--- a/drivers/i2c/busses/i2c-exynos5.c
++++ b/drivers/i2c/busses/i2c-exynos5.c
+@@ -1049 +1049,4 @@
+-	    IS_ENABLED(CONFIG_PM_SLEEP) || IS_ENABLED(CONFIG_I2C_CHARDEV) ||
++	    (IS_ENABLED(CONFIG_PM_SLEEP) &&
++	     !(IS_ENABLED(CONFIG_SHIBA_PHOSH_PREPARE_TEST) &&
++	       IS_ENABLED(CONFIG_SHIBA_HSI2C11_TRANSFERS) &&
++	       IS_ENABLED(CONFIG_SHIBA_USB_RECONNECT))) || IS_ENABLED(CONFIG_I2C_CHARDEV) ||
+--- a/drivers/pinctrl/samsung/Kconfig
++++ b/drivers/pinctrl/samsung/Kconfig
+@@ -29,2 +29,2 @@
+-	depends on !PM_SLEEP || (SHIBA_RAM_S2IDLE_TEST && SHIBA_WDT_CORE_HANDOFF)
+-	depends on !PM_SLEEP || !REGULATOR_FIXED_VOLTAGE || SHIBA_RAM_UFS_SUPPORTED
++	depends on !PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST || (SHIBA_RAM_S2IDLE_TEST && SHIBA_WDT_CORE_HANDOFF)
++	depends on !PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST || !REGULATOR_FIXED_VOLTAGE || SHIBA_RAM_UFS_SUPPORTED
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -13 +13 @@
+-	depends on !PM_SLEEP && !CPU_IDLE && !HOTPLUG_CPU
++	depends on (!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST) && !CPU_IDLE && !HOTPLUG_CPU
+@@ -409 +409 @@
+-	depends on PM && !PM_SLEEP && !HOTPLUG_CPU && !CGROUP_FREEZER
++	depends on PM && (!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST) && !HOTPLUG_CPU && !CGROUP_FREEZER
+@@ -609 +609 @@
+-	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && !PM_SLEEP
++	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && (!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST)
+@@ -692 +692 @@
+-	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && !PM_SLEEP
++	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && (!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST)
+@@ -738 +738 @@
+-	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && !PM_SLEEP
++	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && (!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST)
+@@ -982 +982,2 @@
+-	depends on (!PM_SLEEP && !HOTPLUG_CPU) || SHIBA_RAM_S2IDLE_SUPPORTED
++	depends on ((!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST) && !HOTPLUG_CPU) || \
++		   SHIBA_RAM_S2IDLE_SUPPORTED
+@@ -1006 +1007 @@
+-	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && !PM_SLEEP
++	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && (!PM_SLEEP || SHIBA_PHOSH_PREPARE_TEST)
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -359,0 +360,9 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++	/* No UFS locks held. Include PM preparation in the command count. */
++	struct ufs_hba *hba = dev_get_drvdata(dev);
++
++	if (!hba || shiba_dpm_rehearse(dev, &hba->complete_put)) {
++		pr_info("shiba-ufs: PM preparation or completion failed\n");
++		return -EBUSY;
++	}
++#endif
+--- a/include/linux/pm.h
++++ b/include/linux/pm.h
+@@ -830,0 +831,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_PREPARE_TEST
++int shiba_dpm_rehearse(struct device *host, const bool *held);
++#endif
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -139,0 +140,10 @@
++config SHIBA_PHOSH_PREPARE_TEST
++	bool "Shiba USB-only device PM preparation test"
++	depends on ARM64 && ARCH_EXYNOS && OF && DEBUG_KERNEL && !MODULES
++	depends on !SUSPEND && !HIBERNATE_CALLBACKS
++	help
++	  Include the device PM core without exposing any system sleep
++	  states or enabling CPU hotplug. Only use on the temporary
++	  Shiba Phosh SCSI image with a working recovery path. This
++	  test calls prepare and complete without suspending devices.
++
+@@ -142 +152 @@
+-	depends on SUSPEND || HIBERNATE_CALLBACKS
++	depends on SUSPEND || HIBERNATE_CALLBACKS || SHIBA_PHOSH_PREPARE_TEST
+@@ -149 +159 @@
+-	depends on PM_SLEEP
++	depends on PM_SLEEP && !SHIBA_PHOSH_PREPARE_TEST
+--- a/drivers/input/keyboard/gpio_keys.c
++++ b/drivers/input/keyboard/gpio_keys.c
+@@ -945 +945,2 @@
+-	if (wakeup && !IS_ENABLED(CONFIG_PM_SLEEP) &&
++	if (wakeup && (!IS_ENABLED(CONFIG_PM_SLEEP) ||
++		       IS_ENABLED(CONFIG_SHIBA_PHOSH_PREPARE_TEST)) &&

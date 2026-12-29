@@ -541,6 +541,82 @@ wvkbd and Wi-Fi. DNS and HTTPS over Wi-Fi passed. All 36 boot ranges
 and both slot records matched the baseline. These trials kept UFS
 powered and did not enter system sleep or measure energy use.
 
+### Device preparation on the encrypted root
+
+This temporary USB kernel runs Linux's device PM preparation and
+completion phases between the task freeze and the SCSI rehearsal.
+The PM core walks the live device list. On completion it visits
+prepared devices in reverse order, also after a partial failure.
+Some devices have no callback for one or both phases. Count the
+devices and the actual callback invocations separately.
+
+The trial requires the UFS host to enter the prepared state, take
+its reference to the device management unit and release it on
+completion. The command counters cover the entire walk, the SCSI
+rehearsal and the six seconds with queues open. Wi-Fi stays off and
+the encrypted root stays mounted. Keep the watchdog and serial capture
+running. The two-second deadline checks progress between devices.
+A stuck callback can still require a restart.
+
+Use the same private inputs, paired workstation, USB boot and recovery
+checks as above. The build verifies the original configuration before
+adding the preparation option. It enables the PM core, generic domain
+sleep support, firmware cache and VT console sleep support. System
+suspend, hibernation and CPU hotplug remain disabled. Side keys still
+provide input without arming wake IRQs.
+
+```bash
+set -euo pipefail
+umask 077
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshPrepareKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-prepare "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-prepare --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-prepare.img"
+```
+
+After booting the verified image over USB, check the kernel identity
+and fresh boot ID. Run the test once with both USB-Cereal leads attached.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --prepare' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --prepare "$capture"
+```
+
+Require equal prepared and completed device counts, at least one
+callback in each phase and the full SCSI, desktop and watchdog checks.
+Restart normally and verify slot B, automatic unlock, both networks
+and the saved boot ranges. Keep the image and capture private.
+
+#### Device preparation results on December 29
+
+Both boots used the same image with the
+[Linux preparation changes](https://git.4ray.co/jean/linux-shiba/commit/f8bf873c308ae8e82ae1f0f38103049209e196b4).
+Each completed every entry it prepared. The number of registered
+entries differed by one between boots. The recorder captures counts
+only, so it cannot identify which entry differed.
+
+| Boot | Prepared / completed | Prepare / complete callbacks | Userspace / kernel freeze | Watchdog sample interval |
+| --- | ---: | ---: | ---: | ---: |
+| First | 710 / 710 | 12 / 2 | 2 / 2 ms | 6,250 ms |
+| Repeat | 709 / 709 | 12 / 2 | 5 / 1 ms | 6,192 ms |
+
+The UFS reference went from clear to held and back to clear each
+time. Both runs resumed all seven SCSI units with zero additional
+commands. Direct reads verified data written before and after thaw.
+PID 1 reloaded the watchdog. Phosh stayed locked with its original
+shell and keyboard processes. USB SSH echoed 1 MiB before and after
+each run. Both normal B restarts restored automatic unlock, the desktop,
+USB and Wi-Fi. DNS and HTTPS passed over Wi-Fi. All 36 boot ranges
+and both slot records matched the baseline.
+
+These checks cover preparation and powered storage recovery.
+The PM core did not run the system-wide device suspend phase.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

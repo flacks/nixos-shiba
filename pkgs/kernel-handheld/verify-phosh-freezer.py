@@ -4,11 +4,17 @@ from pathlib import Path
 import sys
 
 
-def keys_config(config, scsi=False):
+def keys_config(config, scsi=False, prepare=False):
     lines = config.splitlines(keepends=True)
     options = [b"CONFIG_SHIBA_PHOSH_FREEZER_TEST", b"CONFIG_SHIBA_UFS_FREEZER_TEST", b"CONFIG_FREEZER"]
     if scsi:
         options.append(b"CONFIG_SHIBA_PHOSH_SCSI_TEST")
+    if prepare:
+        if not scsi:
+            raise ValueError("Unexpected v4 settings: preparation requires the SCSI test")
+        options.extend([b"CONFIG_SHIBA_PHOSH_PREPARE_TEST", b"CONFIG_PM_SLEEP",
+                        b"CONFIG_PM_GENERIC_DOMAINS_SLEEP", b"CONFIG_FW_CACHE",
+                        b"CONFIG_VT_CONSOLE_SLEEP"])
     for option in options:
         values = [line for line in lines if line.startswith(option + b"=")]
         if values != [option + b"=y\n"]:
@@ -18,9 +24,10 @@ def keys_config(config, scsi=False):
 
 
 if __name__ == "__main__":
-    scsi = sys.argv[1:2] == ["--scsi"]
+    prepare = sys.argv[1:2] == ["--prepare"]
+    scsi = prepare or sys.argv[1:2] == ["--scsi"]
     keys, candidate = sys.argv[2 if scsi else 1:]
     baseline = Path(keys).read_bytes().splitlines()
-    stripped = keys_config(Path(candidate).read_bytes(), scsi=scsi).splitlines()
+    stripped = keys_config(Path(candidate).read_bytes(), scsi=scsi, prepare=prepare).splitlines()
     if [v for v in stripped if v.startswith(b"CONFIG_")] != [v for v in baseline if v.startswith(b"CONFIG_")]:
         raise ValueError("Unexpected v4 settings: changed the installed side-key client")

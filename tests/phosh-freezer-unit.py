@@ -53,15 +53,18 @@ TEST = BEFORE + FREEZE + AFTER
 SCSI_FLAG = "shiba.phosh_scsi=1"
 BUS = "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1"
 SCSI = [BANNER, CMD + " " + SCSI_FLAG] + BEFORE[2:] + FREEZE[:6] + [BUS] + FREEZE[6:] + AFTER
+PREPARE_FLAG = "shiba.phosh_prepare=1"
+DPM = "PM: shiba-dpm: prepared=284 completed=284 prepare_calls=11 complete_calls=9"
+PREPARE = [BANNER, SCSI[1] + " " + PREPARE_FLAG] + BEFORE[2:] + FREEZE[:6] + [DPM, BUS] + FREEZE[6:] + AFTER
 
 
 def capture(lines):
     return ("\n".join(lines) + "\n").encode()
 
 
-def reject(lines, *, scsi=False):
+def reject(lines, **profile):
     try:
-        report(capture(lines), scsi=scsi)
+        report(capture(lines), **profile)
     except ValueError:
         return
     raise AssertionError("bad synthetic capture accepted")
@@ -100,16 +103,23 @@ assert scsi_good == dict(good, scsi_bus_suspended=7, scsi_bus_resumed=7, scsi_di
                          scsi_unbound=2, scsi_host=1)
 assert report(capture(NORMAL + [BANNER, CMD + " \\", "Kernel command line: " + SCSI_FLAG] +
                       SCSI[2:] + shutdown + NORMAL), scsi=True) == scsi_good
-reject(SCSI)
-reject(TEST, scsi=True)
-for scsi, run in ((False, TEST), (True, SCSI)):
-    reject(SCSI[:2] + TEST[2:], scsi=scsi)
-    reject(TEST[:2] + SCSI[2:], scsi=scsi)
+prepare_good = report(capture(PREPARE), prepare=True)
+assert prepare_good == dict(scsi_good, dpm_prepared=284, dpm_completed=284,
+                            dpm_prepare_calls=11, dpm_complete_calls=9)
+assert report(capture(NORMAL + [BANNER, SCSI[1] + " \\", "Kernel command line: " + PREPARE_FLAG] +
+                      PREPARE[2:] + shutdown + NORMAL), prepare=True) == prepare_good
+profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE)]
+for profile, run in profiles:
+    for _, other in profiles:
+        if other != run:
+            reject(other, **profile)
+            reject(other[:2] + run[2:], **profile)
+            reject(run[:2] + other[2:], **profile)
     for i in range(len(run)):
-        reject(run[:i] + run[i + 1:], scsi=scsi)
-        reject(run[:i + 1] + run[i:], scsi=scsi)
+        reject(run[:i] + run[i + 1:], **profile)
+        reject(run[:i + 1] + run[i:], **profile)
         if i:
-            reject(run[:i - 1] + [run[i], run[i - 1]] + run[i + 1:], scsi=scsi)
+            reject(run[:i - 1] + [run[i], run[i - 1]] + run[i + 1:], **profile)
 for bad in ("shiba.phosh_scsi=0", SCSI_FLAG + " " + SCSI_FLAG, SCSI_FLAG + "0", "shiba.phosh_scsi"):
     reject([BANNER, CMD + " " + bad] + SCSI[2:], scsi=True)
     reject([BANNER, CMD + " " + bad] + TEST[2:])
@@ -118,6 +128,23 @@ for field in BUS.split()[3:]:
     reject([line.replace(field, field[:-1] + "0") if line == BUS else line for line in SCSI], scsi=True)
 at = SCSI.index(BUS) + 1
 reject(SCSI[:at] + ["interrupted"] + SCSI[at:], scsi=True)
+at = PREPARE.index(BUS) + 1
+reject(PREPARE[:at] + ["interrupted"] + PREPARE[at:], prepare=True)
+for flag in ("shiba.phosh_freezer", "shiba.phosh_scsi", "shiba.phosh_prepare"):
+    for bad in ("", flag, flag + "=0", flag + "=10", flag + "=1 " + flag, (flag + "=1 ") * 2):
+        reject([BANNER, PREPARE[1].replace(flag + "=1", bad)] + PREPARE[2:], prepare=True)
+for field in DPM.split()[1:]:
+    for value in ("", "0", "-1", "+1", "001", "1.0", "285", "65536", "x", PRIVATE):
+        bad = DPM.replace(field, field.partition("=")[0] + "=" + value)
+        reject([bad if line == DPM else line for line in PREPARE], prepare=True)
+for value in (1, 65535, 65536):
+    line = f"PM: shiba-dpm: prepared={value} completed={value} prepare_calls={value} complete_calls={value}"
+    varied = [line if s == DPM else s for s in PREPARE]
+    if value == 65536:
+        reject(varied, prepare=True)
+    else:
+        assert report(capture(varied), prepare=True)["dpm_complete_calls"] == value
+reject(PREPARE + [DPM + " extra"], prepare=True)
 
 for line in ("WARNING: CPU: 0 PID: 1", "BUG: bad task", "Kernel panic", "I/O error",
              "PM: Freezing failed", "WARNING: storage timeout", "reboot: Restarting system",
@@ -149,6 +176,11 @@ with tempfile.TemporaryDirectory() as tmp:
             (multi, [], good), (capture([PRIVATE] + TEST[:-1]), [], None),
             (capture([line.replace("valid=1", PRIVATE) for line in TEST]), [], None),
             (capture(SCSI), ["--scsi"], scsi_good), (capture(SCSI), ["--sc"], None),
+            (capture(PREPARE), ["--prepare"], prepare_good),
+            (capture(PREPARE), ["--scsi", "--prepare"], None),
+            (capture(PREPARE), ["--scsi"], None), (capture(SCSI), ["--prepare"], None),
+            (capture(PREPARE), ["--prep"], None),
+            (capture([line.replace("284", PRIVATE) for line in PREPARE]), ["--prepare"], None),
             (capture(SCSI), [], None), (capture(TEST), ["--scsi"], None)):
         path.write_bytes(raw)
         proc = subprocess.run([sys.executable, "-IB", CLI, *flags, path], capture_output=True, check=False)
