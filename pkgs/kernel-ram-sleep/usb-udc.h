@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Read-only peripheral controller checks across the six UFS sleep stages. */
+/* Read-only peripheral controller checks across the UFS sleep stages. */
 #if !defined(SHIBA_CORE_WATCHDOG) || !defined(SHIBA_PINCTRL) || !defined(SHIBA_UFS) || \
     !defined(SHIBA_UFS_HIBERN8) || !defined(SHIBA_UFS_DEVICE_SLEEP) || \
-    defined(SHIBA_RAM_SIDE_KEYS) || defined(SHIBA_WLAN_TEST)
+    (defined(SHIBA_RAM_SIDE_KEYS) && !defined(SHIBA_RAM_USB_TOUCH_WAKE)) || defined(SHIBA_WLAN_TEST)
 #error "UDC test requires the isolated UFS device sleep profile"
+#endif
+#if defined(SHIBA_RAM_USB_TOUCH_WAKE) && (!defined(SHIBA_RAM_TOUCH_POWER_WAKE) || \
+    !defined(SHIBA_RAM_SIDE_KEYS) || !defined(SHIBA_RAM_USB_TCPM) || defined(SHIBA_RAM_USB_REPLUG))
+#error "Combined Power wake requires touch input and the inherited TCPM attachment"
 #endif
 
 #include <dirent.h>

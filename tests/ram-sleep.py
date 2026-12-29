@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[123][0-9]|4[01]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[123][0-9]|4[0-2]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -236,6 +236,8 @@ def rndis_setup(window, start, inventory):
 
 
 USI11 = "exynos-usi 10cb00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
+PERIC_CLOCKS = ("shiba-peric1-inherited 26040000.clock-controller: inherited USI11 clocks: "
+                "ipclk=399360000 pclk=66624000; lookup/enable passed; no clock writes")
 
 
 def usb_step(stage, replug_step):
@@ -243,7 +245,7 @@ def usb_step(stage, replug_step):
     return stage + int(replug_step is not None and stage >= replug_step)
 
 
-def tcpm_setup(window, start, replug_step):
+def tcpm_setup(window, start, replug_step, power_wake):
     """Check the fixed HSI2C11 path and the attachment after each PM stage."""
     # TYPEC_TCPM brings in usbcore, but no host controller or other drivers.
     core = [window.index("usbcore: registered new " + driver, 0, start) for driver in
@@ -251,8 +253,7 @@ def tcpm_setup(window, start, replug_step):
     bus = "exynos5-hsi2c 10cb0000.i2c: "
     topology = window.index("shiba-hsi2c-adapter: USI11 topology installed; six stock clients disabled; "
                             "new bus has no clients")
-    clocks = window.index("shiba-peric1-inherited 26040000.clock-controller: inherited USI11 clocks: "
-                          "ipclk=399360000 pclk=66624000; lookup/enable passed; no clock writes")
+    clocks = window.index(PERIC_CLOCKS)
     parent = window.index(USI11)
     route = window.index("shiba-ram-irq: GPA8-3 parent installed", 0, start)
     ready = window.index(bus + "bounded adapter ready; IRQ masked; clients=0; transfers enabled")
@@ -272,8 +273,12 @@ def tcpm_setup(window, start, replug_step):
             (values[0x44] | values[0x48]) & (1 << 31) == 0 and values[0x50] & (3 << 16) == 0,
             "HSI2C11 not idle at probe")
     consumed = {*core, topology, clocks, parent, route, *registers, ready}
+    if power_wake:
+        # The SPI host must check the same clock provider and its own USI.
+        consumed.remove(clocks)
+    checks = 3 if power_wake else 7
     state = None
-    for step in range(7):
+    for step in range(checks):
         echo = usb_step(step, replug_step)
         index = window.index(f"shiba-ram-ssh: echo step={echo} bytes=65536") + 1
         if step == 0:
@@ -288,11 +293,11 @@ def tcpm_setup(window, start, replug_step):
         require(state is None or state == match.groups(), "TCPM IRQ or CC changed")
         state = match.groups()
         consumed.add(index)
-    return consumed, dict(usb_tcpm_checks=7, usb_tcpm_irq=int(state[0]), usb_tcpm_cc=int(state[1], 16),
-                          usb_hsi2c_pm_cycles=5)
+    return consumed, dict(usb_tcpm_checks=checks, usb_tcpm_irq=int(state[0]), usb_tcpm_cc=int(state[1], 16),
+                          usb_hsi2c_pm_cycles=2 if power_wake else 5)
 
 
-def consume_usb_udc(window, *, mode, tcpm=False, replug_step=None):
+def consume_usb_udc(window, *, mode, tcpm=False, replug_step=None, power_wake=False):
     """Check DWC3 callbacks independently of the UFS/CL0 probe order."""
     prefix = "shiba-ram-usb: " + (mode + " " if mode else "")
     topology = window.index("shiba-usb-handoff: topology installed; inherited rails/repeater/HSI0 clocks; "
@@ -306,7 +311,7 @@ def consume_usb_udc(window, *, mode, tcpm=False, replug_step=None):
     extra = {}
     callbacks = [prefix]
     if tcpm:
-        setup, extra = tcpm_setup(window, start, replug_step)
+        setup, extra = tcpm_setup(window, start, replug_step, power_wake)
         consumed.update(setup)
         callbacks.append("shiba-ram-hsi2c: ")
         controller = "/shiba-usb-handoff/usb@11210000"
@@ -347,14 +352,15 @@ def consume_usb_udc(window, *, mode, tcpm=False, replug_step=None):
         for i in range(bound + 1, final):
             if window[i] == "zero gadget.0: high-speed config #2: loopback":
                 consumed.add(i)
-    # The freezer does not call drivers. For devices, PM debug separates
-    # the two phases. Platform and real sleeps also visit pinctrl late/early.
-    for cycle in range(1, 6):
-        phase = "devices" if cycle == 1 else "platform" if cycle == 2 else "none"
-        stage = window.index(f"shiba-ram-init: step={cycle + 1} test={phase}")
+    # The freezer does not call drivers. The Power test skips all three
+    # controls, so its first device callbacks belong to the timer wake.
+    phases = ("none", "none") if power_wake else ("devices", "platform", "none", "none", "none")
+    for cycle, phase in enumerate(phases, 1):
+        step = cycle if power_wake else cycle + 1
+        stage = window.index(f"shiba-ram-init: step={step} test={phase}")
         enter = window.index("PM: suspend entry (s2idle)", stage)
         exit_pm = window.index("PM: suspend exit", enter)
-        if cycle == 1:
+        if phase == "devices":
             first = last = window.index("PM: suspend debug: Waiting for 5 second(s).", enter, exit_pm)
         else:
             pins = [i for i in range(enter, exit_pm) if "shiba-ram-pins: " in window[i]]
@@ -364,12 +370,16 @@ def consume_usb_udc(window, *, mode, tcpm=False, replug_step=None):
                 # USI reconfigures in resume_noirq, before pinctrl resume_early.
                 suspended = max(i for i in pins if "shiba-ram-pins: suspend " in window[i])
                 resumed = min(i for i in pins if "shiba-ram-pins: resume " in window[i])
-                if cycle == 2:
+                if phase == "platform":
                     suspended = window.index("PM: suspend debug: Waiting for 5 second(s).", suspended, resumed)
                 consumed.add(window.index(USI11, suspended + 1, resumed))
         # ram_end records each wake after returning from device resume.
         end = next((i for i in range(enter, exit_pm)
                     if window[i].startswith("shiba-ram-sleep: attempt=")), exit_pm)
+        if power_wake:
+            enter = window.index("shiba-ram-sleep: display blank dbv=0", enter, first)
+            end = next((i for i in range(last, end)
+                        if window[i].startswith("shiba-ram-sleep: display restore ")), -1)
         for controller in callbacks:
             suspend = window.index(controller + f"suspend cycle={cycle}")
             resume = window.index(controller + f"resume cycle={cycle}")
@@ -394,8 +404,11 @@ def consume_usb_udc(window, *, mode, tcpm=False, replug_step=None):
     for i, line in enumerate(window[:window.index("reboot: Restarting system")]):
         if i in consumed or line.startswith("shiba-ram-init: udc "):
             continue  # Check the inventory and echo together in the ordered event stream.
+        if power_wake and (line in (PERIC_CLOCKS, USI) or line.startswith("i2c-acpm acpm_mfd_bus@")):
+            continue  # check_spi_host and check_acpm_setup require these exact records.
         if topology < i < ready and line in probe:
             probe.remove(line)
+            consumed.add(i)
             continue
         if mode == "loopback" and line.startswith("Kernel command line: "):
             options.extend(arg for arg in line.split() if arg.startswith("g_zero."))
@@ -407,6 +420,32 @@ def consume_usb_udc(window, *, mode, tcpm=False, replug_step=None):
         require(not tcpm or not port.search(line), "Unexpected HSI2C11 or port event")
     require(not options or options == ["g_zero.loopdefault=1"], "Unexpected Gadget Zero options")
     return [line for i, line in enumerate(window) if i not in consumed], extra
+
+
+def consume_power_usb(window):
+    """Check the three USB exchanges at their precise positions in the input test."""
+    window, usb = consume_usb_udc(window, mode="rndis", tcpm=True, power_wake=True)
+    consumed = set()
+    for step in range(3):
+        udc = window.index(f"shiba-ram-init: udc step={step} devices=1 bound=1 active=1")
+        echo = window.index(f"shiba-ram-ssh: echo step={step} bytes=65536")
+        require(0 < udc and echo == udc + 1 and echo + 1 < len(window),
+                "Missing or out-of-order Power test SSH echo")
+        if step == 0:
+            first = window.index("shiba-ram-init: ufs step=0 disks=4 ro=4 read=4096")
+            require(first < udc and window[echo + 1].startswith("shiba-ram-init: display step=0 "),
+                    "Missing initial USB check before display")
+        elif step == 1:
+            require(window[udc - 1] == "shiba-ram-init: input step=1 goodix=1 keys=1" and
+                    window[echo + 1].startswith(DRIVER + "SHIBA_WDT_SAMPLE "),
+                    "Missing USB check between timer wake and Volume Up wait")
+        else:
+            require(window[udc - 1].startswith("shiba-ram-init: input tap ") and
+                    window[echo + 1].startswith("shiba-ram-input: off step=2 "),
+                    "Missing USB check between tap and Goodix unbind")
+        consumed.update((udc, echo))
+    usb.update(usb_udc_checks=3, usb_pm_cycles=2, usb_gadget_bound=1, usb_ssh_host_keys=1, usb_ssh_echoes=3)
+    return [line for i, line in enumerate(window) if i not in consumed], usb
 
 
 def check_display_setup(window):
@@ -445,9 +484,9 @@ def check_spi_divider(window, first, driver):
     if driver == "goodix-berlin-spi":
         # The input driver probes concurrently with the read-only disks.
         # Leave the SCSI probe messages in the stream for the UFS checks.
-        cache = re.compile(r"sd 0:0:0:[0-3]: \[sd[a-d]\] Write cache: disabled, "
-                           r"read cache: enabled, supports DPO and FUA")
-        while restored < len(window) and cache.fullmatch(window[restored]):
+        probe = re.compile(r"sd 0:0:0:[0-3]: \[sd[a-d]\] (?:Write cache: disabled, "
+                           r"read cache: enabled, supports DPO and FUA|Preferred minimum I/O size 4096 bytes)")
+        while restored < len(window) and probe.fullmatch(window[restored]):
             restored += 1
     require(restored < len(window) and
             window[restored] == prefix + "restored reg=" + active[1][:-1] + "0",
@@ -500,9 +539,7 @@ USI = "exynos-usi 111d00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 pr
 def check_spi_host(window, dbv, *, touch_rails):
     """Check the SPI host independently of UFS and watchdog probe order."""
     setup = ["shiba-spi-adapter: USI2_HSI0 topology installed with inherited SPI20 pad mux",
-             "shiba-peric1-inherited 26040000.clock-controller: inherited USI11 clocks: "
-             "ipclk=399360000 pclk=66624000; lookup/enable passed; no clock writes",
-             USI, "shiba-ram-init: start"]
+             PERIC_CLOCKS, USI, "shiba-ram-init: start"]
     # Pinctrl uses suspend_late and resume_early. The USI parent must reconfigure
     # at resume_noirq before the host can resume. check_controllers verifies
     # all 13 individual controllers in the main sequence.
@@ -563,8 +600,9 @@ TOUCH_POWER_SEQUENCE = ((0x3c, 0xec), (0xfc, 0xec), (0x3c, 0xec), (0x3c, 0x2c))
 def check_acpm_setup(window, *, acpm_mfd, touch_rails, touch_provider, touch_power):
     prefix = "exynos-acpm-protocol 15110000.acpm_ipc: "
     # Bare /hsi2c@... paths occur in ordinary DT dependency-cycle notices.
+    # The MMIO address can also occur inside a decimal watchdog timestamp.
     related = re.compile(r"(?i)acpm|pmic|s2mpg|mbox|mailbox|(?:ldo|buck)[0-9]|rail|"
-                         r"15500000|hsi2c(?!@)|i2c-exynos|exynos.*i2c|samsung.*i2c")
+                         r"(?<!\d)15500000(?!\d)|hsi2c(?!@)|i2c-exynos|exynos.*i2c|samsung.*i2c")
     provider = re.compile(r"(?i)regulator|regmap|mapping for mode|\b(?:write|update)(?:_[a-z]+)*\b")
     # Unrelated RAM boot records that also mention regulators or writes.
     unrelated = re.compile(r"exynos-ufshc 13200000\.ufs: ufshcd_populate_vreg: Unable to find "
@@ -574,6 +612,7 @@ def check_acpm_setup(window, *, acpm_mfd, touch_rails, touch_provider, touch_pow
                            r"supports DPO and FUA")
     setup = []
     pending = acpm_mfd_setup(touch_provider=touch_provider) if acpm_mfd else []
+    cleanup_skipped = False
     for i, line in enumerate(window):
         if line == "reboot: Restarting system":
             break  # The returning bootloader also logs PMIC and ACPM activity.
@@ -597,6 +636,11 @@ def check_acpm_setup(window, *, acpm_mfd, touch_rails, touch_provider, touch_pow
             require(i and window[i - 1].startswith(previous), "Unexpected ACPM read position")
         elif touch_power and line.startswith(TOUCH_POWER_PREFIX):
             continue  # Exact LDO values and order checked in spi_inventory.
+        elif touch_provider and line == "regulator: Not disabling unused regulators":
+            # The regulator core's delayed cleanup returns before touching
+            # any supplies when regulator_ignore_unused is active.
+            require(not cleanup_skipped, "Repeated regulator cleanup")
+            cleanup_skipped = True
         else:
             require(not related.search(line), "Unexpected ACPM, PMIC or transport event")
             if touch_provider and not line.startswith("Kernel command line: "):
@@ -737,7 +781,7 @@ def consume_touch_input(window):
 def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False,
                 acpm_mfd=False, touch_rails=False, touch_provider=False, touch_consumer=False,
                 touch_reset=False, touch_power=False, touch_release=False, touch_identity=False,
-                touch_input=False):
+                touch_input=False, usb_power=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
@@ -862,7 +906,8 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
         spi_inventory(0)
     if power or spi_host:
         result = paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host,
-                               spi_inventory=spi_inventory, touch_input=touch_input, power_wake=power)
+                               spi_inventory=spi_inventory, touch_input=touch_input, power_wake=power,
+                               usb_power=usb_power)
         if spi_host:
             result.update(spi_devices=spi_devices)
         if acpm_read:
@@ -948,7 +993,8 @@ def wait_for_start(events, expect, reload, previous_ns):
     raise ValueError("Too many Volume Up wait reloads")
 
 
-def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, touch_input, power_wake):
+def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, touch_input, power_wake,
+                  usb_power):
     """Require a timer control, then a Power IRQ or another timer."""
     helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
     providers = runpy.run_path(str(helper))["providers"]()
@@ -1013,6 +1059,12 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory, 
                 deadline = 230 if power else 16
                 require(budget[0] < deadline * 1_000_000_000 + 100_000_000, "Late tap window")
         if power_wake and step == 1:
+            if usb_power:
+                # The host can take seconds to enumerate and finish SSH.
+                # Time the Volume Up wait from the check after that exchange.
+                budget = core_sample(events, minimum=30)
+                countdown([samples[-1], budget])
+                samples.append(budget)
             wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
@@ -1065,6 +1117,10 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         require("shiba-ram-init: read mismatch /sys/kernel/shiba_ram_wakes" not in window,
                 "Managed USB wake counter unavailable or unexpected")
         require("shiba-ram-init: result=fail" not in window, "Managed USB init failed")
+    usb_power = profile == 42
+    if usb_power:
+        window, usb_extra = consume_power_usb(window)
+        profile = 35  # One timer wake, one Power wake and a Goodix tap.
     if 19 <= profile <= 35:
         if profile == 33:
             window, tap, early = consume_touch_irq(window)
@@ -1076,7 +1132,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
                              touch_provider=profile >= 27, touch_consumer=28 <= profile <= 33,
                              touch_reset=29 <= profile <= 33, touch_power=30 <= profile <= 33,
                              touch_release=31 <= profile <= 33, touch_identity=32 <= profile <= 33,
-                             touch_input=profile >= 34)
+                             touch_input=profile >= 34, usb_power=usb_power)
         if profile == 33:
             result.update(touch_irq_parents=1, touch_empty_irqs=early["empty"],
                           touch_idle_reports=early["idle"], touch_tap_frames=tap["frames"],
@@ -1086,6 +1142,9 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             result.update(spi_divider_pairs=1, touch_irq_parents=1, goodix_pm_cycles=2,
                           touch_input_checks=3, touch_tap_reports=reports,
                           touch_tap_presses=1, touch_tap_releases=1, touch_unbinds=1)
+        if usb_power:
+            require(result["power_irq"] != usb_extra["usb_tcpm_irq"], "Power and USB alert share an IRQ")
+            result.update(usb_extra)
         return result
     replug_step = {40: 7, 41: 2}.get(profile)
     usb_mode = "rndis" if 38 <= profile <= 41 else {36: "", 37: "loopback"}.get(profile)
@@ -1457,7 +1516,7 @@ if __name__ == "__main__":
     parser.add_argument("--ap-log", type=Path, help="Check eight joins and departures before AP shutdown")
     usb = parser.add_mutually_exclusive_group()
     usb.add_argument("--loopback", type=Path, help="Required host loopback record for profile 37 only")
-    usb.add_argument("--rndis", type=Path, help="Required host SSH echo record for profiles 38–41")
+    usb.add_argument("--rndis", type=Path, help="Required host SSH echo record for profiles 38–42")
     args = parser.parse_args()
     if args.ap_log and not args.peer:
         parser.error("--ap-log requires --peer")
@@ -1475,7 +1534,7 @@ if __name__ == "__main__":
             parser.error(f"missing or out-of-order USB {mode} host evidence")
         result.update({f"usb_{mode}_transfers": transfers, f"usb_{mode}_bytes": transfers * 65536})
     elif args.loopback or args.rndis:
-        parser.error("host USB records require profiles 37–41")
+        parser.error("host USB records require profiles 37–42")
     if args.peer:
         check_peer(result, args.peer.read_text())
     if args.ap_log:

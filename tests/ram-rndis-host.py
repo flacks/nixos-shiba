@@ -47,13 +47,15 @@ def expect(error, callback, *args):
 
 
 def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=False,
-           replug=False, managed=False, absent=(0.25, 1.75), detached=False):
+           replug=False, managed=False, touch_wake=False, absent=(0.25, 1.75), detached=False):
     records = iter(lines)
     output = StringIO()
     lookups = echoes = 0
     clock = Clock()
     replug_step = 2 if managed else 7 if replug else None
-    if replug_step is not None:
+    if touch_wake:
+        clock.limit = 301
+    elif replug_step is not None:
         clock.limit = 576 if managed else 456
 
     def present(actual_port):
@@ -81,7 +83,8 @@ def replay(lines, error=None, *, passed=0, pinned=False, links=sequence, tcpm=Fa
         pin = session / "pin"
         stream = SimpleNamespace(readline=lambda: next(records, b""))
         with patch.dict(follow.__globals__, fake), redirect_stdout(output):
-            expect(error, lambda: follow(stream, port, session, pin, tcpm=tcpm, replug=replug, managed=managed))
+            expect(error, lambda: follow(stream, port, session, pin, tcpm=tcpm, replug=replug,
+                                         managed=managed, touch_wake=touch_wake))
         assert pin.exists() == pinned
         if pinned:
             assert pin.read_bytes() == pin_line
@@ -211,6 +214,28 @@ for step in range(2, 8):
     for stale in ((links[step - 1][0], links[step][1]), (links[step][0], links[step - 1][1])):
         replay([*handoff, *after], "Unexpected RNDIS enumeration sequence",
                passed=step, pinned=True, managed=True, detached=True, links=[*links[:step], stale])
+
+
+# Profile 42 has no freezer step. Both timer and Power wakes must produce
+# fresh USB addresses and interfaces. The user can take 180 s to start.
+touch_boot = boot.replace(b"38 ", b"42 ")
+touch_links = sequence[1:4]
+timer = [touch_boot, key, *checkpoints[:2]]
+touch = dict(touch_wake=True, pinned=True, links=touch_links)
+replay([*([b""] * 8000), *timer, *([b""] * 18000), checkpoints[2]], passed=3, **touch)
+replay([*timer, *([b""] * 30050), checkpoints[2]], "Missing RNDIS checkpoint", passed=2, **touch)
+replay([*timer, wait], "Unexpected replug checkpoint", passed=2, **touch)
+replay([*timer, key], "Unexpected serial host key", passed=2, **touch)
+replay([*timer, checkpoints[3]], "Unexpected RNDIS checkpoint", passed=2, **touch)
+for other, other_boot in (("tcpm", tcpm_boot), ("replug", replug_boot), ("managed", managed_boot)):
+    replay([], "Conflicting RNDIS profiles", touch_wake=True, **{other: True})
+    replay([other_boot], "Unexpected boot during USB test", touch_wake=True)
+    replay([touch_boot], "Unexpected boot during USB test", **{other: True})
+for step in (1, 2):
+    for address, index in touch_links[:step]:
+        for stale in ((address, touch_links[step][1]), (touch_links[step][0], index), (address, index)):
+            replay([*timer, checkpoints[2]], "Unexpected RNDIS enumeration sequence", passed=step,
+                   pinned=True, touch_wake=True, links=[*touch_links[:step], stale])
 
 
 def exchange(reply, status=0, error=None):

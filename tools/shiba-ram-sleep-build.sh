@@ -12,6 +12,7 @@ usb_rndis=0
 usb_tcpm=0
 usb_replug=0
 usb_managed=0
+usb_touch_wake=0
 power_wake=0
 display=0
 spi_host=0
@@ -35,10 +36,18 @@ case ${1-} in
     --pinctrl) version=3 ;;
     # Keys share either the isolated pinctrl or the read-only device sleep profile.
     --side-keys) version=3; side_keys=1; defines+=(-DSHIBA_RAM_SIDE_KEYS=1) ;;
-    --power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake)
+    --power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--usb-touch-wake)
         version=3
         if [[ $1 != --power-wake ]]; then version=6; fi
-        if [[ $1 == --touch-power-wake ]]; then
+        if [[ $1 == --usb-touch-wake ]]; then
+            usb_touch_wake=1
+            usb_udc=1
+            usb_rndis=1
+            usb_tcpm=1
+            defines+=(-DSHIBA_RAM_USB_UDC=1 -DSHIBA_RAM_USB_RNDIS=1 -DSHIBA_RAM_USB_TCPM=1
+                      -DSHIBA_RAM_USB_TOUCH_WAKE=1)
+        fi
+        if [[ $1 == --touch-power-wake ]] || (( usb_touch_wake )); then
             touch_power_wake=1
             defines+=(-DSHIBA_RAM_TOUCH_POWER_WAKE=1)
         fi
@@ -201,7 +210,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--usb-udc|--usb-loopback|--usb-rndis session|--usb-tcpm session|--usb-replug session|--usb-managed session|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--usb-udc|--usb-loopback|--usb-rndis session|--usb-tcpm session|--usb-replug session|--usb-managed session|--usb-touch-wake session|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -223,6 +232,11 @@ mkdir -p out/usr
 cat "$src/config" "$src/watchdog-$profile.config" >seed
 if (( usb_udc )); then
     cat "$src/usb-udc.config" >>seed
+    if (( usb_touch_wake )); then
+        cat "$src/usb-touch-wake.config" >>seed
+    else
+        cat "$src/no-usb-debug.config" >>seed
+    fi
     if (( !usb_tcpm )); then cat "$src/no-usb-tcpm.config" >>seed; fi
     if (( usb_loopback )); then
         cat "$src/usb-loopback.config" >>seed
@@ -335,15 +349,16 @@ if (( version >= 3 )); then
     fi
     if (( display )); then
         cat "$src/display.config" >>seed
-    elif (( usb_tcpm )); then
+    elif (( !usb_tcpm )); then
+        cat "$src/no-i2c.config" >>seed
+    fi
+    if (( usb_tcpm )); then
         cat "$src/usb-tcpm.config" >>seed
         if (( usb_managed )); then
             cat "$src/usb-managed.config" >>seed
-        elif grep -q '^config SHIBA_RAM_USB_MANAGED$' "$linux/drivers/soc/samsung/Kconfig"; then
+        elif (( !usb_touch_wake )) && grep -q '^config SHIBA_RAM_USB_MANAGED$' "$linux/drivers/soc/samsung/Kconfig"; then
             cat "$src/no-usb-managed.config" >>seed
         fi
-    else
-        cat "$src/no-i2c.config" >>seed
     fi
     if (( side_keys )); then
         cat "$src/side-keys.config" >>seed
@@ -390,6 +405,12 @@ if (( side_keys )); then
         if (( touch_power_wake )); then profile_id=35; fi
         echo CONFIG_SHIBA_RAM_KEY_WAKE=y >>seed
     fi
+fi
+if (( usb_touch_wake )); then
+    profile_id=42
+    # The SPI and display fragments share clock and I2C settings with TCPM.
+    awk '!seen[$0]++' seed >seed.unique
+    mv seed.unique seed
 fi
 printf 'CONFIG_LOCALVERSION="-shiba-ram-sleep%s"\n' "$profile_id" >>seed
 export ARCH=arm64 KBUILD_BUILD_USER=nix KBUILD_BUILD_HOST=builder

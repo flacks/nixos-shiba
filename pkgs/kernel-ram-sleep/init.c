@@ -169,9 +169,6 @@ static bool guarded_wlan(int watchdog, unsigned int cycle)
 #ifdef SHIBA_RAM_SPI_HOST
 #include "spi-host.h"
 #endif
-#ifdef SHIBA_RAM_SIDE_KEYS
-#include "side-keys.h"
-#endif
 #ifdef SHIBA_RAM_USB_UDC
 #include "usb-udc.h"
 #endif
@@ -183,6 +180,9 @@ static bool guarded_wlan(int watchdog, unsigned int cycle)
 #endif
 #ifdef SHIBA_RAM_USB_REPLUG
 #include "usb-replug.h"
+#endif
+#ifdef SHIBA_RAM_SIDE_KEYS
+#include "side-keys.h"
 #endif
 
 static bool run(void)

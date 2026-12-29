@@ -17,7 +17,7 @@ def ticks(ms):
 
 def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=65400,
           suspend_delay=0, ufs=False, dbv=None, second_timer=None, acpm_read=False,
-          input_power=False, start_ms=3000):
+          input_power=False, start_ms=3000, post_usb_ms=None):
     spi_host = second_timer is not None or input_power
     power_wake = second_timer is None
     profile = 24 if acpm_read else 23 if spi_host else 22 if dbv is not None else 21 if ufs else 20
@@ -128,6 +128,10 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         after = sample(duration)
         lines.append(f"shiba-ram-init: watchdog step={step} before={before} after={after}")
         inventory(step)
+        if step == 1 and post_usb_ms is not None:
+            # Profile 42 takes another sample after the USB link returns.
+            sample(duration + post_usb_ms)
+            now += post_usb_ms
         now += duration
         if step == 1 and power_wake:
             lines.append("shiba-ram-init: start ready")

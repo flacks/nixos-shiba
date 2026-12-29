@@ -153,6 +153,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   With [TCPM managing the port](docs/ram-sleep.md#suspend-with-a-managed-usb-c-sink)
   before device suspend, USB SSH returned after both device PM controls
   and all three timer wakes. The cable stayed attached during sleep.
+  [Power wake with touch and USB](docs/ram-sleep.md#power-wake-with-touch-and-usb)
+  passed on the same RAM boot as a timer wake. The display returned,
+  Linux received a tap and release, and USB SSH carried 64 KiB in
+  both directions before sleep and after each wake.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

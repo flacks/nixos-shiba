@@ -123,6 +123,14 @@ static bool key_sleep(int fd, int watchdog, int step)
 	if (!power && (!check_spi_host(step) || !read_attr(KEY_IRQ, "0\n") || !no_key_pending(fd)))
 		return false;
 #endif
+#ifdef SHIBA_RAM_USB_TOUCH_WAKE
+	/* Check the link before starting the operator wait. On Power wake
+	 * consume both input events before waiting on the USB host.
+	 */
+	if (!power && (!check_udc(step) || !check_tcpm(step) || time_left() < 30 ||
+		       !no_key_pending(fd)))
+		return false;
+#endif
 	return true;
 }
 
@@ -169,6 +177,9 @@ static bool check_side_keys(int watchdog)
 	     no_key_pending(fd) && check_power_irq();
 #ifdef SHIBA_RAM_TOUCH_POWER_WAKE
 	ok = ok && check_spi_host(2) && no_key_pending(fd);
+#ifdef SHIBA_RAM_USB_TOUCH_WAKE
+	ok = ok && check_udc(2) && check_tcpm(2) && no_key_pending(fd);
+#endif
 #endif
 #endif
 #ifndef SHIBA_RAM_TOUCH_INPUT

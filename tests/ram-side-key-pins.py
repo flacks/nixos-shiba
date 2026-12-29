@@ -9,7 +9,8 @@ import sys
 import tempfile
 
 linux = Path(sys.argv[1])
-args = [a for a in sys.argv[2:] if a not in ("--require-touch-irq", "--require-tcpm-irq")]
+args = [a for a in sys.argv[2:] if a not in ("--require-touch-irq", "--require-tcpm-irq",
+                                              "--require-combined-irq")]
 fixture = Path(args[0]) if args else Path(__file__).parent / "fixtures/zuma-pinctrl.json"
 pins = json.loads(fixture.read_text())
 source = linux / "drivers/pinctrl/samsung"
@@ -19,6 +20,9 @@ exynos = (source / "pinctrl-exynos.c").read_text()
 idle = (linux / "drivers/soc/samsung/shiba-ram-s2idle.c").read_text()
 touch = "shiba_ram_touch_eint(" in exynos
 tcpm = "shiba_ram_tcpm_eint(" in exynos
+combined = "shiba_ram_install_eints(" in exynos
+if "--require-combined-irq" in sys.argv[2:] and not (combined and touch and tcpm):
+    raise SystemExit("Missing combined RAM ALIVE interrupt policy")
 if "--require-touch-irq" in sys.argv[2:] and not touch:
     raise SystemExit("Missing RAM GPN0 interrupt policy")
 if "--require-tcpm-irq" in sys.argv[2:] and not tcpm:
@@ -106,6 +110,8 @@ static unsigned int wakes, key_irq;
 #endif
 static bool ram_window_open(void) { return true; }
 """
+code += function(header, "shiba_ram_keys_ctrl") + "\n"
+code += function(header, "shiba_ram_key_mask") + "\n"
 if touch:
     code += function(header, "shiba_ram_touch_ctrl") + "\n"
     code += function(header, "shiba_ram_touch_bank") + "\n"
@@ -120,7 +126,11 @@ if touch:
     if tcpm:
         inputs += " || shiba_ram_tcpm_bank(bank)"
         ctrl = f"({ctrl} || shiba_ram_tcpm_ctrl(dev))"
-        assert "shiba_ram_tcpm_ctrl(dev)" not in probe[:probe.index("samsung_gpiolib_register(")]
+        early = probe[:probe.index("samsung_gpiolib_register(")]
+        if combined:
+            assert "(shiba_ram_keys_ctrl(dev) && !shiba_ram_tcpm_ctrl(dev))" in early
+        else:
+            assert "shiba_ram_tcpm_ctrl(dev)" not in early
         assert "if (shiba_ram_tcpm_ctrl(dev)) return shiba_ram_tcpm_eint(d, irq_chip);" in setup
     assert f"if ({inputs}) gc->direction_input = samsung_gpio_ram_key_input;" in registration
     assert probe.index("samsung_gpiolib_register(") < probe.index(f"providers_only && {ctrl}")
@@ -148,9 +158,11 @@ if touch:
 struct device_node { bool available, plain, extended; const char *name; unsigned routes; };
 struct exynos_weint_data { unsigned irq; struct samsung_pin_bank *bank; };
 struct irq_data { unsigned hwirq; struct samsung_pin_bank *bank; };
+#if !HAS_COMBINED_IRQ
 static struct exynos_weint_data chained;
 static struct irq_domain domain;
 static struct exynos_irq_chip copy;
+#endif
 static int parent, installed, handlers, writes;
 static bool claimed, occupied, no_domain, no_data, no_chip;
 #define to_of_node(n) (n)
@@ -158,9 +170,12 @@ static bool claimed, occupied, no_domain, no_data, no_chip;
 #define of_node_name_eq(n, s) (!strcmp((n)->name, (s)))
 #define of_property_present(n, s) (!strcmp((s), "interrupts") ? (n)->plain : (n)->extended)
 #define of_irq_count(n) ((n)->routes)
+#if !HAS_COMBINED_IRQ
 #define of_irq_get(n, i) (assert((i) == ALERT_LINE), parent)
+#endif
 #define irq_has_action(irq) (claimed)
 #define irq_get_handler_data(irq) (occupied)
+#if !HAS_COMBINED_IRQ
 #define devm_kzalloc(dev, n, flags) ((void)(dev), no_data ? NULL : memset(&chained, 0, (n)))
 #define devm_kmemdup(dev, data, n, flags) (no_chip ? NULL : memcpy(&copy, (data), (n)))
 #define irq_domain_create_linear(node, n, ops, bank) \
@@ -169,6 +184,7 @@ static bool claimed, occupied, no_domain, no_data, no_chip;
     assert((irqno) == 71 && (ptr) == &chained && !strcmp(#func, "exynos_irq_eint0_15")); \
     ++installed; \
 } while (0)
+#endif
 #define irq_data_get_irq_chip(irq) (&(irq)->bank->irq_chip->chip)
 #define to_exynos_irq_chip(ptr) ((struct exynos_irq_chip *)(ptr))
 #define irq_data_get_irq_chip_data(irq) ((irq)->bank)
@@ -189,13 +205,19 @@ static bool claimed, occupied, no_domain, no_data, no_chip;
 #define clk_enable(c) 0
 #define clk_disable(c) ((void)0)
 #define irq_set_handler_locked(d, handler) do { \
-    assert(!strcmp(#handler, ALERT_HANDLER)); ++handlers; \
+    assert(!strcmp(#handler, shiba_ram_key_mask((d)->bank) ? "handle_edge_irq" : ALERT_HANDLER)); \
+    ++handlers; \
 } while (0)
 #define readl(p) (*(p))
 #define writel(v, p) do { ++writes; *(p) = (v); } while (0)
 """
     if tcpm:
-        code += function(exynos, "shiba_ram_single_eint") + "\n"
+        if combined:
+            code += Path(__file__).with_name("ram-alive-irqs.c").read_text() + "\n"
+            code += function(exynos, "shiba_ram_parent") + "\n"
+            code += function(exynos, "shiba_ram_install_eints") + "\n"
+        else:
+            code += function(exynos, "shiba_ram_single_eint") + "\n"
         code += "#if CONFIG_SHIBA_RAM_USB_TCPM\n" + function(exynos, "shiba_ram_tcpm_eint") + "\n#else\n"
     code += function(exynos, "shiba_ram_touch_eint") + "\n"
     if tcpm:
@@ -240,14 +262,56 @@ static void check_route(unsigned fault)
     if (fault == 18) bank->eint_type = 0;
     if (fault == 19) dev.of_node = "google,gs101-pinctrl";
     installed = 0;
+#if HAS_COMBINED_IRQ
+    reset_routes();
+#if CONFIG_SHIBA_RAM_USB_TCPM && CONFIG_SHIBA_RAM_SIDE_KEYS
+    struct device_node power = { true, true, false, "gpa4", 2 };
+    struct device_node volume = { true, true, false, "gpa6", 6 };
+    struct samsung_pin_bank alive[] = {
+        *other, *bank,
+        { .drvdata = &d, .name = "gpa4", .nr_pins = 2, .eint_type = EINT_TYPE_WKUP,
+          .fwnode = &power, .eint_base = &con },
+        { .drvdata = &d, .name = "gpa6", .nr_pins = 6, .eint_type = EINT_TYPE_WKUP,
+          .fwnode = &volume, .eint_base = &con },
+    };
+    d.pin_banks = alive;
+    if (d.nr_banks) d.nr_banks = ARRAY_SIZE(alive);
+    other = &alive[0];
+    bank = &alive[1];
+    if (fault == 20) power.routes--;
+    if (fault == 21) volume.extended = true;
+    if (fault == 22) duplicate = true;
+    if (fault == 23) d.nr_banks--;
+    if (fault == 24) fail_domain = 2;
+    if (fault == 25) fail_domain = 3;
+    if (fault == 26) fail_chip = 3;
+#endif
+#endif
     int ret = setup_route(&d, &chip);
     assert(!other->irq_domain && !other->irq_chip);
     if (fault) {
         assert(ret < 0 && !installed && !bank->irq_domain);
+#if HAS_COMBINED_IRQ
+        assert(!live_domains);
+#endif
         if (fault == 11) assert(ret == -517);
         return;
     }
-    assert(!ret && installed == 1 && bank->irq_domain == &domain && domain.host_data == bank);
+#if CONFIG_SHIBA_RAM_USB_TCPM && CONFIG_SHIBA_RAM_SIDE_KEYS
+    assert(installed == 4 && live_domains == 3);
+    assert(alive[2].irq_domain == &domains[1] && alive[3].irq_domain == &domains[2]);
+    assert(installed_lines[1].bank == &alive[2] && !installed_lines[1].irq);
+    assert(installed_lines[2].bank == &alive[2] && installed_lines[2].irq == 1);
+    assert(installed_lines[3].bank == &alive[3] && installed_lines[3].irq == 2);
+    for (int i = 1; i < 4; i++) {
+        struct irq_data key = { installed_lines[i].irq, installed_lines[i].bank };
+        handlers = writes = 0;
+        assert(!exynos_irq_set_type(&key, IRQ_TYPE_EDGE_BOTH) && handlers == 1 && writes == 1);
+    }
+#else
+    assert(installed == 1);
+#endif
+    assert(!ret && bank->irq_domain == &domain && domain.host_data == bank);
     assert(chained.bank == bank && chained.irq == ALERT_LINE && bank->irq_chip == &copy);
     assert(!strcmp(copy.chip.name, ALERT_BANK));
     other->irq_chip = &copy;
@@ -267,12 +331,12 @@ static void check_route(unsigned fault)
         }
     }
 }
+#undef domain
 #endif
 """
 if "static bool ram_power_attempt(" in idle:
     code += "#ifdef CONFIG_SHIBA_RAM_KEY_WAKE\n" + function(idle, "ram_power_attempt") + "\n#endif\n"
 for text, names in (
-    (header, ["shiba_ram_keys_ctrl", "shiba_ram_key_mask"]),
     (samsung, ["shiba_ram_vcc", "shiba_ram_key", "samsung_gpio_ram_request",
                "samsung_gpio_ram_key_input", "samsung_gpio_ram_high"]),
     (exynos, ["exynos_eint_irq_map"]),
@@ -312,8 +376,8 @@ static void check(const char *name, unsigned int width, unsigned int mask)
         /* Only the interrupt may claim the alert pin. No GPIO consumer
          * may request or drive it or the three other pins in this bank. */
         bool alert = tcpm_pin && i == 3;
-        assert(exynos_eint_irq_map(&domain, 1, i) == (alert ? 0 : -EPERM));
-        assert(irq_set == 2 * alert);
+        assert(exynos_eint_irq_map(&domain, 1, i) == (alert || permit ? 0 : -EPERM));
+        assert(irq_set == 2 * (alert || permit));
 #else
         if (CONFIG_SHIBA_RAM_SIDE_KEYS) {
             assert(exynos_eint_irq_map(&domain, 1, i) == (permit ? 0 : -EPERM));
@@ -393,7 +457,8 @@ int main(void)
     check("gpa8", 3, 0);
     check("gpa8", 5, 0);
 #if CONFIG_SHIBA_RAM_TOUCH_IRQ || CONFIG_SHIBA_RAM_USB_TCPM
-    for (unsigned fault = 0; fault <= 19; ++fault)
+    unsigned last = CONFIG_SHIBA_RAM_USB_TCPM && CONFIG_SHIBA_RAM_SIDE_KEYS ? 26 : 19;
+    for (unsigned fault = 0; fault <= last; ++fault)
         check_route(fault);
 #endif
 """ + "\n".join(fixture_lines) + """
@@ -408,10 +473,13 @@ with tempfile.TemporaryDirectory() as tmp:
     profiles = [(*profile, 0) for profile in profiles]
     if tcpm:
         profiles.append((0, 0, 1, 0, 1))
+    if combined:
+        profiles.append((1, 1, 1, 1, 1))
     for enabled, wake, ufs, irq, alert in profiles:
         flags = [f"-DCONFIG_SHIBA_RAM_SIDE_KEYS={enabled}", f"-DCONFIG_SHIBA_RAM_UFS_TEST={ufs}",
                  f"-DCONFIG_SHIBA_RAM_TOUCH_IRQ={irq}", f"-DHAS_TOUCH_IRQ={int(touch)}",
-                 f"-DCONFIG_SHIBA_RAM_USB_TCPM={alert}", f"-DHAS_TCPM_IRQ={int(tcpm)}"]
+                 f"-DCONFIG_SHIBA_RAM_USB_TCPM={alert}", f"-DHAS_TCPM_IRQ={int(tcpm)}",
+                 f"-DHAS_COMBINED_IRQ={int(combined)}"]
         if wake:
             flags.append("-DCONFIG_SHIBA_RAM_KEY_WAKE=1")
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",

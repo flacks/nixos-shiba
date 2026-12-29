@@ -75,6 +75,9 @@ The [replug test](#physical-usb-replug-after-resume) checks the first
 detach and reconnect after the final wake.
 The [managed sink test](#suspend-with-a-managed-usb-c-sink) moves the
 same replug ahead of the first device suspend.
+The [combined Power wake test](#power-wake-with-touch-and-usb)
+keeps the original cable attachment while exercising the display,
+Goodix input, keys and storage together with USB networking.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -92,13 +95,13 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 41 enable read-only block devices and exclude PCI.
-Only profiles 38 through 41 in this group enable networking.
+Profiles 21 through 42 enable read-only block devices and exclude PCI.
+Only profiles 38 through 42 in this group enable networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
 normal reboot on completion or a failed check. There is no interactive
-console. Profiles 38 through 41 accept SSH, limited to a fixed echo command.
+console. Profiles 38 through 42 accept SSH, limited to a fixed echo command.
 Each station profile also mounts
 procfs and runs the three station programs from RAM.
 
@@ -1503,6 +1506,57 @@ transferred 64 KiB in each direction. The seven read-only UFS checks
 passed. The cable stayed seated during sleep. This test does not
 exercise cable events during sleep or use the USB-C alert for wake.
 
+## Power wake with touch and USB
+
+Profile 42 combines [Power wake with the Goodix driver](#power-wake-with-the-goodix-driver)
+and the [inherited USB-C connection](#usb-c-alert-across-suspend).
+The three side keys and the MAX77759 alert share the ALIVE controller.
+Linux validates four distinct interrupt parents before installing any
+of their handlers. Only the Power key can wake the phone. The touch
+interrupt uses a separate controller.
+
+Use a fresh [RNDIS session](#usb-networking-across-suspend) and start
+the host monitor before booting the RAM image. Keep both leads connected.
+
+```sh
+python3 -IB tests/ram-side-key-pins.py "$linux" --require-combined-irq
+python3 -IB tests/ram-power-irq.py "$linux"
+python3 -IB tests/ram-power-wake.py
+python3 -IB tests/ram-usb-sleep.py
+python3 -IB tests/ram-rndis-host.py
+bash tools/shiba-ram-sleep-build.sh --usb-touch-wake "$session" "$linux" "$work/build" "$audit" "$work/boot.img"
+python3 -IB tools/shiba-ram-rndis.py --touch-wake "$session" "$capture" "$port" >"$work/transfers"
+```
+
+Wait for the two-second timer wake and `shiba-ram-init: start ready`
+on serial. Within three minutes, press and release Volume Up. Wait five
+seconds in the dark, then press Power for half a second and release it.
+After one second of green, tap once near the center and lift within the
+15-second input window. Let the phone restart. Check both records together.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --rndis "$work/transfers"
+```
+
+The Pixel passed both cycles on one USB boot. The screen went from
+blue to dark to green during the Power test. Goodix delivered five
+reports for one press and release. The UFS link entered and exited
+Hibern8 twice, and the four disks remained read-only. The display
+returned to its original brightness after each wake.
+
+| Checkpoint | Time in idle (ms) | Full state write (ms) | USB echo |
+| --- | ---: | ---: | ---: |
+| Initial | — | — | 0 |
+| Timer | 2029 | 2581 | 1 |
+| Power | 5928 | 6489 | 2 |
+
+Each echo carried 64 KiB in each direction with the same pinned SSH
+host key. The device number and interface index changed after each
+wake. The USB-C alert stayed armed between cycles and recorded no
+cable changes. The test left Wi-Fi and the installed root offline.
+After the automatic restart, B unlocked and returned to Phosh with
+USB and Wi-Fi working. All 36 boot ranges matched the preflight reads.
+
 ## Wi-Fi PCIe host
 
 The [PCI profile](../pkgs/kernel-ram-sleep/wlan.config) adds the channel 1
@@ -1885,6 +1939,7 @@ Use the kernel revision and builder option for the desired test.
 | USB-C alert, 7.3.11 | `1b305168b812ac82d0b2adb5aaeab9f13bc2461c` | `--usb-tcpm SESSION` |
 | USB replug, 7.3.11 | `1b305168b812ac82d0b2adb5aaeab9f13bc2461c` | `--usb-replug SESSION` |
 | Managed USB-C sink, 7.3.11 | `5ca3a1732fb1712b14d845f79fd0dc4f414b193b` | `--usb-managed SESSION` |
+| Power wake with touch and USB, 7.3.11 | `67638440b2a5f38963809e366235c4885ac81c8a` | `--usb-touch-wake SESSION` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -2094,7 +2149,7 @@ watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
 Clean rebuilds of profiles 19 through 37 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
-For each of profiles 38 through 41, two clean builds with the same disposable
+For each of profiles 38 through 42, two clean builds with the same disposable
 client key matched byte for byte. The firmware and RNDIS profiles omit digests
 because their inputs include private or session-specific files.
 

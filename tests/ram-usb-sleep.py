@@ -469,6 +469,100 @@ rejects(move(WAIT, "echo step=1", source=early_replug))
 rejects(move(REGISTERED, "echo step=2", source=early_replug))
 rejects([line.replace("tcpm: alert", "tcpm: managed alert") for line in replug])
 
+# Start with the complete timer, Power and Goodix fixture. The buses
+# share one PERIC clock provider and resume their own USIs in noirq.
+power = runpy.run_path(str(HERE / "ram-power-wake.py"))
+
+
+def power_trace(delay=1200, wait=32200):
+    lines = []
+    cycle = 0
+
+    def exchange(step):
+        lines.append(f"shiba-ram-init: udc step={step} devices=1 bound=1 active=1")
+        lines.append(f"shiba-ram-ssh: echo step={step} bytes=65536")
+        if step == 0:
+            lines.append(CLIENT)
+        lines.append(f"shiba-ram-init: tcpm step={step} armed=1 irq=96 cc=0x13")
+
+    for line in power["input_trace"](wake=dict(post_usb_ms=delay, wait=wait)):
+        lines.append(line.replace("sleep35", "sleep42"))
+        if line.startswith("Linux version 7.3.11-shiba-ram-"):
+            lines.extend(["Kernel command line: tcpci_max77759.conf_sbu=1", TOPOLOGY,
+                          *DEPENDENCIES, ADAPTER[0], ALERT_ROUTE, *CORE])
+        elif line == ADAPTER[1]:
+            lines.extend([*ADAPTER[2:], *PROBE, "shiba-ram-usb: rndis ready"])
+        elif line.startswith("shiba-ram-init: ufs step=0 "):
+            lines.extend([*MACS, HOST])
+            exchange(0)
+        elif line == "shiba-ram-spi: host suspended":
+            cycle += 1
+            lines.extend([PAUSE, f"shiba-ram-hsi2c: suspend cycle={cycle}",
+                          f"shiba-ram-usb: rndis suspend cycle={cycle}"])
+        elif line == SERIAL["USI"] and cycle:
+            lines.append(USI11)
+        elif line == "shiba-ram-spi: host resumed":
+            lines.extend([f"shiba-ram-usb: rndis resume cycle={cycle}",
+                          f"shiba-ram-hsi2c: resume cycle={cycle}", RESUME])
+        elif line.startswith("shiba-ram-init: input step=1 "):
+            exchange(1)
+        elif line.startswith("shiba-ram-init: input tap "):
+            exchange(2)
+    return lines
+
+
+power_usb = power_trace()
+power_report = dict(parse(power["combined"]), usb_tcpm_checks=3, usb_tcpm_irq=96, usb_tcpm_cc=0x13,
+                    usb_hsi2c_pm_cycles=2, usb_udc_checks=3, usb_pm_cycles=2, usb_gadget_bound=1,
+                    usb_ssh_host_keys=1, usb_ssh_echoes=3)
+assert parse(power_usb) == power_report
+divider = next(i for i, line in enumerate(power_usb) if "Shiba SPI20 divider active" in line) + 1
+disk_probe = "sd 0:0:0:0: [sda] Preferred minimum I/O size 4096 bytes"
+assert parse(power_usb[:divider] + [disk_probe] + power_usb[divider:]) == power_report
+rejects(power_usb[:divider] + [disk_probe.replace("4096", "512")] + power_usb[divider:])
+rejects(power_usb[:divider] + ["sd 0:0:0:0: [sda] Write cache: enabled"] + power_usb[divider:])
+waiting = power_usb.index("shiba-ram-init: start ready") + 1
+skipped = "regulator: Not disabling unused regulators"
+assert parse(power_usb[:waiting] + [skipped] + power_usb[waiting:]) == power_report
+rejects(power_usb[:waiting] + [skipped, skipped] + power_usb[waiting:])
+rejects(power_usb[:waiting] + ["regulator: disabling unused regulators"] + power_usb[waiting:])
+assert parse(power_trace(delay=8500)) == power_report
+assert parse(power_trace(wait=1))["wait_reloads"] == 0
+assert parse(power_trace(wait=179999))["wait_reloads"] == 11
+assert parse([line.replace("irq=96 cc=0x13", "irq=18 cc=0x1c") for line in power_usb]) == dict(
+    power_report, usb_tcpm_irq=18, usb_tcpm_cc=0x1c)
+assert parse(move("shiba-ram-usb: rndis suspend cycle=1", PAUSE, source=power_usb)) == power_report
+assert parse(move("shiba-ram-usb: rndis resume cycle=2", "display restore", 1, power_usb)) == power_report
+usi_resume = power_usb.index(USI11, power_usb.index("PM: suspend entry (s2idle)"))
+assert power_usb[usi_resume - 1] == SERIAL["USI"]
+other_order = power_usb.copy()
+other_order[usi_resume - 1:usi_resume + 1] = [USI11, SERIAL["USI"]]
+assert parse(other_order) == power_report
+rejects(power_trace(delay=0))
+rejects(power_trace(delay=29000))
+rejects(move("shiba-ram-usb: rndis resume cycle=2", "power irq=", source=power_usb))
+rejects(move("shiba-ram-usb: rndis suspend cycle=1", "display blank", source=power_usb))
+rejects(move(PAUSE, "shiba-ram-spi: host resumed", source=power_usb))
+rejects(move(RESUME, "shiba-ram-hsi2c: resume cycle=1", source=power_usb))
+post_usb = power_usb.index("shiba-ram-init: start ready") - 1
+for i, line in enumerate(power_usb):
+    if (line in (ADAPTER[1], USI11, SERIAL["USI"], PAUSE, RESUME, CLIENT, ALERT_ROUTE, HOST)
+            or line.startswith(("shiba-ram-usb:", "shiba-ram-hsi2c:", "shiba-ram-init: udc ",
+                                "shiba-ram-ssh: echo ", "shiba-ram-init: tcpm ")) or i == post_usb):
+        rejects(power_usb[:i] + power_usb[i + 1:])
+        rejects(power_usb[:i] + [line] + power_usb[i:])
+    if line.startswith(("shiba-ram-init: tcpm ", "shiba-ram-init: udc ", "shiba-ram-ssh: echo ")):
+        rejects(power_usb[:i - 1] + [line, power_usb[i - 1]] + power_usb[i + 1:])
+for old, new in (("sleep42", "sleep35"), ("sleep42", "sleep39"), ("sleep42", "sleep43"),
+                 ("armed=1", "managed=1"), ("irq=96", "irq=94"), ("fallback=0", "fallback=1"),
+                 ("tcpm step=1", "tcpm step=2"), ("input tap reports=2", "input tap reports=1"),
+                 ("test=none", "test=devices"), ("i2c-acpm ", "i2c-acpm-unknown ")):
+    assert any(old in line for line in power_usb)
+    rejects([line.replace(old, new) for line in power_usb])
+for bad in (REGISTERED, MANAGED_RESUME, "shiba-ram-usb: rndis suspend cycle=3", "0x15500000: unexpected write",
+            "i2c-acpm acpm_mfd_bus@15500000: unknown", "shiba-ram-init: input tap reports=2 press=1 release=1"):
+    rejects(power_usb[:post_usb] + [bad] + power_usb[post_usb:])
+
 # Only a complete, byte-exact host log can turn a UART run into a traffic result.
 with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
     uart, host = Path(tmp) / "uart", Path(tmp) / "host"
@@ -483,9 +577,11 @@ with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
     final = b"step=7 bytes=65536\n"
     complete = first + b"detached=1\n" + final
     early_records = first.replace(b"step=2 ", b"detached=1\nstep=2 ") + final
+    paired = first.split(b"step=3")[0]
     for name, lines, report, records in (("loopback", loop, bound, first), ("rndis", rndis, ssh, first),
                                          ("rndis", tcpm, armed, first), ("rndis", replug, managed, complete),
-                                         ("rndis", early_replug, managed_pm, early_records)):
+                                         ("rndis", early_replug, managed_pm, early_records),
+                                         ("rndis", power_usb, power_report, paired)):
         transfers = report["usb_udc_checks"]
         args = [*cmd, "--" + name, str(host)]
         wrong = ["--rndis" if name == "loopback" else "--loopback", str(host)]
@@ -497,7 +593,7 @@ with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
         assert json.loads(subprocess.check_output(args)) == {
             **report, f"usb_{name}_transfers": transfers, f"usb_{name}_bytes": transfers * 65536,
         }
-        wrong_tail = tuple(record for record in (first, complete, early_records) if record != records)
+        wrong_tail = tuple(record for record in (first, complete, early_records, paired) if record != records)
         if lines is replug:
             wrong_tail += (first + final, first + final + b"detached=1\n", first + b"detached=1\n",
                            complete.replace(b"detached=1", b"detached=0"))
@@ -510,4 +606,4 @@ with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
             host.write_bytes(bad)
             result = subprocess.run(args, capture_output=True)
             assert result.returncode and not result.stdout and HOST.encode() not in result.stderr
-print("Passed USB sleep, Gadget Zero, RNDIS, TCPM, replug, host evidence and profile 6 regression checks.")
+print("Passed USB sleep, Gadget Zero, RNDIS, TCPM, replug, Power wake, host evidence and profile 6 checks.")

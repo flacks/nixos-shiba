@@ -94,17 +94,19 @@ def echo(session, pin):
         raise SystemExit("USB SSH echo mismatch")
 
 
-def follow(stream, port, session, pin, *, tcpm=False, replug=False, managed=False):
-    if sum((tcpm, replug, managed)) > 1:
+def follow(stream, port, session, pin, *, tcpm=False, replug=False, managed=False, touch_wake=False):
+    if sum((tcpm, replug, managed, touch_wake)) > 1:
         raise SystemExit("Conflicting RNDIS profiles")
-    if managed:
+    if touch_wake:
+        profile, steps, replug_step = 42, 3, None
+    elif managed:
         profile, steps, replug_step = 41, 8, 2
     elif replug:
         profile, steps, replug_step = 40, 8, 7
     else:
         profile, steps, replug_step = (39 if tcpm else 38), 7, None
     release = f"Linux version 7.3.11-shiba-ram-sleep{profile} ".encode()
-    deadline = time.monotonic() + 240
+    deadline = time.monotonic() + (300 if touch_wake else 240)
     step = 0
     started = pinned = False
     waiting = detached = reattached = False
@@ -171,7 +173,10 @@ def follow(stream, port, session, pin, *, tcpm=False, replug=False, managed=Fals
                 line != CHECKPOINT + f"step={step} devices=1 bound=1 active=1".encode()):
             raise SystemExit("Unexpected RNDIS checkpoint")
         current = endpoint(port)
-        if any((a == b) != (step == 1) for prior in seen for a, b in zip(prior, current)):
+        # Only the freezer control preserves both identifiers. The touch
+        # profile starts with a real timer wake and finishes with Power.
+        freezer = step == 1 and not touch_wake
+        if any((a == b) != freezer for prior in seen for a, b in zip(prior, current)):
             raise SystemExit("Unexpected RNDIS enumeration sequence")
         echo(session, pin)
         seen.append(current)
@@ -191,6 +196,7 @@ if __name__ == "__main__":
     profile.add_argument("--tcpm", action="store_true", help="Require the TCPM handoff profile (39)")
     profile.add_argument("--replug", action="store_true", help="Require a physical USB replug after resume (40)")
     profile.add_argument("--managed", action="store_true", help="Require a physical USB replug before device PM (41)")
+    profile.add_argument("--touch-wake", action="store_true", help="Check USB after timer and Power wakes (42)")
     parser.add_argument("session", type=Path)
     parser.add_argument("capture", type=Path)
     parser.add_argument("port")
@@ -201,4 +207,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=args.session) as tmp, args.capture.open("rb") as log:
         log.seek(0, 2)
         follow(log, args.port, args.session, Path(tmp) / "pin",
-               tcpm=args.tcpm, replug=args.replug, managed=args.managed)
+               tcpm=args.tcpm, replug=args.replug, managed=args.managed, touch_wake=args.touch_wake)

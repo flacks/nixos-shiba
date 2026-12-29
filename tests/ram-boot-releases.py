@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 42):
+        for profile in range(1, 43):
             cmdline = packer["ram_cmdline"](profile).split()
             self.assertIn(f"shiba_trial=ram-sleep-{profile}", cmdline)
             self.assertEqual(cmdline.count("pcie_aspm=off"), int(7 <= profile <= 18))
@@ -492,6 +492,15 @@ class BootReleases(unittest.TestCase):
         driver = base | dict(touch_irq=True, touch_input=True)
         self.assertEqual(version(**driver), 34)
         self.assertEqual(version(**driver, touch_power_wake=True), 35)
+        combined = dict(driver, touch_power_wake=True, usb_udc=True, usb_rndis=True, usb_tcpm=True,
+                        usb_touch_wake=True)
+        self.assertEqual(version(**combined), 42)
+        for flag, value in combined.items():
+            with self.subTest(changed=flag), self.assertRaises(ValueError):
+                version(**(combined | {flag: not value}))
+        for flag in ("usb_replug", "usb_managed", "usb_loopback", "acpm_read", "station", "radio"):
+            with self.subTest(extra=flag), self.assertRaises(ValueError):
+                version(**combined, **{flag: True})
         with self.assertRaises(ValueError):
             version(**base, touch_irq=True, touch_power_wake=True)
         for flags in (dict(touch_irq=False), dict(touch_identity=False), dict(acpm_mfd=False),
@@ -838,6 +847,45 @@ class BootReleases(unittest.TestCase):
                     packer["verify"](build, build / "init", usb_udc=True, usb_rndis=build, usb_tcpm=True,
                                      usb_replug=replug, usb_managed=requested)
 
+    def test_usb_touch_wake_config(self):
+        root = ROOT / "pkgs/kernel-ram-sleep"
+        fragment = root / "usb-touch-wake.config"
+        self.assertEqual(fragment.read_text(), "CONFIG_SHIBA_RAM_USB_TOUCH_WAKE=y\n")
+        self.assertEqual((root / "no-usb-debug.config").read_text(), "# CONFIG_DEBUG_FS is not set\n")
+        names = ("usb-udc", "usb-rndis", "usb-tcpm", "usb-touch-wake", "display", "side-keys",
+                 "spi-host", "acpm-mfd", "touch-input", "touch-power-wake")
+        enabled = {line[7:-2] for name in names for line in (root / (name + ".config")).read_text().splitlines()
+                   if line.endswith("=y")}
+        enabled.update({"USB_COMMON", "FUTEX", "I2C_BOARDINFO", "REGMAP_I2C", "POWER_SUPPLY"})
+        check = packer["check_usb_udc"]
+        flags = dict(usb_rndis=True, usb_tcpm=True, usb_touch_wake=True)
+        check(enabled, **flags)
+        with self.assertRaises(ValueError):
+            check(enabled, usb_rndis=True, usb_tcpm=True)
+        with self.assertRaises(ValueError):
+            check(enabled, **flags, usb_managed=True)
+        for name in ("DEBUG_FS", "DRM", "INPUT", "SPI", "I2C_EXYNOS5", "I2C_SHIBA_ACPM",
+                     "SHIBA_RAM_TOUCH_POWER_WAKE", "SHIBA_RAM_USB_TCPM", "SHIBA_RAM_USB_TOUCH_WAKE"):
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name}, **flags)
+        for name in ("I2C_CHARDEV", "I2C_GPIO", "TYPEC_FUSB302", "USB_ZERO", "USB_DWC3_HOST",
+                     "SHIBA_RAM_USB_MANAGED", "GPIO_CDEV", "GPIO_SYSFS", "PCI", "WLAN", "PACKET"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name}, **flags)
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            combined = dict(usb_udc=True, usb_rndis=build, usb_tcpm=True, usb_touch_wake=True,
+                            power_wake=True, touch_power_wake=True)
+            for changes in ({}, dict(usb_touch_wake=False), dict(power_wake=False),
+                            dict(touch_power_wake=False), dict(usb_tcpm=False), dict(usb_replug=True)):
+                (build / ".config").write_text(fragment.read_text() if changes else "")
+                with self.subTest(changes=changes), self.assertRaisesRegex(
+                        ValueError, "RAM USB touch Power wake configuration"):
+                    packer["verify"](build, build / "init", **(combined | changes))
+
     def test_usb_kernel(self):
         check = packer["check_usb_kernel"]
         profiles = {b"": (False, False), b"loopback ": (True, False), b"rndis ": (False, True)}
@@ -1011,9 +1059,9 @@ class BootReleases(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](42)
+            packer["ram_releases"](43)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep42"), last],
+                      [first.replace("sleep13", "sleep43"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):
