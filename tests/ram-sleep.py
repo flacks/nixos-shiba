@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-6]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-7]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -218,15 +218,33 @@ def check_ufs_resume(expect, cycle, *, hibern8, device_sleep):
     expect("shiba-ram-ufs: device resume active and idle")
 
 
-def consume_usb_udc(window):
-    """Check the unbound DWC3 callbacks independently of the UFS/CL0 probe order."""
+def consume_usb_udc(window, *, loopback):
+    """Check DWC3 callbacks independently of the UFS/CL0 probe order."""
+    prefix = "shiba-ram-usb: loopback " if loopback else "shiba-ram-usb: "
     topology = window.index("shiba-usb-handoff: topology installed; inherited rails/repeater/HSI0 clocks; "
                             "nominal ref=19200000; peripheral high-speed only")
-    ready = window.index("shiba-ram-usb: ready")
-    inventory = window.index("shiba-ram-init: udc step=0 devices=1 bound=0 active=1")
+    ready = window.index(prefix + "ready")
+    inventory = window.index(f"shiba-ram-init: udc step=0 devices=1 bound={int(loopback)} active=1")
     require(topology < window.index("shiba-ram-init: start") and topology < ready < inventory,
             "USB topology or peripheral not ready before first check")
     consumed = {topology, ready}
+    if loopback:
+        # Gadget Zero can register before or after DWC3. A pending driver
+        # is harmless only if it subsequently binds before the first check.
+        bind = window.index("zero gadget.0: Gadget Zero, version: Cinco de Mayo 2008")
+        bound = window.index("zero gadget.0: zero ready")
+        require(topology < bind < bound < inventory, "Missing or mistimed Gadget Zero binding")
+        consumed.update((bind, bound))
+        pending = "UDC core: zero: couldn't find an available UDC"
+        if pending in window:
+            index = window.index(pending)
+            require(topology < index < bind, "Gadget Zero still waiting after binding")
+            consumed.add(index)
+        # composite.c's set_config() reports this only at debug level.
+        final = window.index("shiba-ram-init: udc step=6 devices=1 bound=1 active=1")
+        for i in range(bound + 1, final):
+            if window[i] == "zero gadget.0: high-speed config #2: loopback":
+                consumed.add(i)
     # The freezer does not call drivers. For devices, PM debug separates
     # the two phases. Platform and real sleeps also visit pinctrl late/early.
     for cycle in range(1, 6):
@@ -234,8 +252,8 @@ def consume_usb_udc(window):
         stage = window.index(f"shiba-ram-init: step={cycle + 1} test={mode}")
         enter = window.index("PM: suspend entry (s2idle)", stage)
         exit_pm = window.index("PM: suspend exit", enter)
-        suspend = window.index(f"shiba-ram-usb: suspend cycle={cycle}")
-        resume = window.index(f"shiba-ram-usb: resume cycle={cycle}")
+        suspend = window.index(prefix + f"suspend cycle={cycle}")
+        resume = window.index(prefix + f"resume cycle={cycle}")
         if cycle == 1:
             first = last = window.index("PM: suspend debug: Waiting for 5 second(s).", enter, exit_pm)
         else:
@@ -252,15 +270,20 @@ def consume_usb_udc(window):
     # The PHY inherits its rails at probe. Host USB and TCPM are disabled.
     probe = {"snps-eusb2-hsphy 11110000.phy: supply vdd not found, using dummy regulator",
              "snps-eusb2-hsphy 11110000.phy: supply vdda12 not found, using dummy regulator"}
-    related = re.compile(r"(?i)usb|dwc3|udc|gadget|rndis|tcpm|\b(?:111[01]0000|11210000)\b|"
+    related = re.compile(r"(?i)usb|dwc3|udc|gadget|rndis|tcpm|g_zero|\b(?:111[01]0000|11210000)\b|"
                          r"shiba[- ]wlan|13120000\.pcie|BCM4398|\bBUG[ :]")
+    options = []
     for i, line in enumerate(window[:window.index("reboot: Restarting system")]):
         if i in consumed or line.startswith("shiba-ram-init: udc "):
             continue  # check_devices pairs each inventory with its UFS read.
         if topology < i < ready and line in probe:
             probe.remove(line)
             continue
+        if loopback and line.startswith("Kernel command line: "):
+            options.extend(arg for arg in line.split() if arg.startswith("g_zero."))
+            continue
         require(not related.search(line), "Unexpected USB, PHY, gadget or radio event")
+    require(not options or options == ["g_zero.loopdefault=1"], "Unexpected Gadget Zero options")
     return [line for i, line in enumerate(window) if i not in consumed]
 
 
@@ -916,10 +939,11 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
                           touch_input_checks=3, touch_tap_reports=reports,
                           touch_tap_presses=1, touch_tap_releases=1, touch_unbinds=1)
         return result
-    usb_udc = profile == 36
+    usb_udc = profile in (36, 37)
+    loopback = profile == 37
     if usb_udc:
         check_ufs_luns(window)
-        window = consume_usb_udc(window)
+        window = consume_usb_udc(window, loopback=loopback)
         profile = 6  # Same six UFS device-sleep stages, without any WLAN driver.
     spare = profile == 15
     compare = profile in (14, 15)
@@ -998,6 +1022,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     def reload(active):
         ping = PING.fullmatch(next(events, ""))
         require(ping and ping[3] == "1" and int(ping[4]) == active, "Missing PID 1 reload")
+        return int(ping[1])
 
     def expect(line):
         require(next(events, None) == line, "Missing or out-of-order suspend event")
@@ -1070,7 +1095,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
         if ufs:
             check_ufs_read(expect, step, h8, hibern8=hibern8, device_sleep=device_sleep)
         if usb_udc:
-            expect(f"shiba-ram-init: udc step={step} devices=1 bound=0 active=1")
+            expect(f"shiba-ram-init: udc step={step} devices=1 bound={int(loopback)} active=1")
 
     def restart_cycle(cycle):
         if repeat:
@@ -1094,7 +1119,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
 
     expect("shiba-ram-init: start")
     if core:
-        reload(False)
+        last_check_ns = reload(False)
     check_devices(0, 0)
     if interleave:
         expect("shiba-ram-init: interleave")
@@ -1109,7 +1134,11 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     for step, mode in enumerate(stages, 1):
         expect(f"shiba-ram-init: step={step} test={mode}")
         if core:
-            reload(True)
+            reload_ns = reload(True)
+            if loopback:
+                # PID 1 leaves 1.5 seconds for the host after each UDC
+                # marker. Only the final transfer has no later CL0 timestamp.
+                require(reload_ns - last_check_ns >= 1_500_000_000, "Short USB loopback window")
             samples = [core_sample(events)]
             require(samples[0][2] >= 58, "Watchdog was not refreshed")
         expect("PM: suspend entry (s2idle)")
@@ -1148,6 +1177,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
             interval = (samples[-1][0] - samples[0][0]) / 1_000_000
             require(abs(interval - elapsed[-1]) < 100, "Samples do not bracket suspend")
             drops.append(countdown(samples))
+            last_check_ns = samples[-1][0]
         check_devices(step, step - 1)
         # Interleaved profiles require a complete radio restart between timer wakes.
         if interleave and step in (4, 5):
@@ -1176,7 +1206,7 @@ def report(capture, installed_release=INSTALLED_RELEASES[0]):
     if device_sleep:
         watchdog.update(device_sleep_cycles=pm_cycles, active_mode_reads=reads)
     if usb_udc:
-        watchdog.update(usb_udc_checks=reads, usb_pm_cycles=pm_cycles, usb_gadget_bound=0)
+        watchdog.update(usb_udc_checks=reads, usb_pm_cycles=pm_cycles, usb_gadget_bound=int(loopback))
     if wlan:
         watchdog.update(wlan_host_cycles=cycles, wlan_pm_checks=pm_cycles)
     if attach or radio:
@@ -1258,10 +1288,20 @@ if __name__ == "__main__":
     parser = capture_parser(__doc__)
     parser.add_argument("--peer", type=Path, help="Check the echo service output for profiles 13–18")
     parser.add_argument("--ap-log", type=Path, help="Check eight joins and departures before AP shutdown")
+    parser.add_argument("--loopback", type=Path, help="Required host loopback record for profile 37 only")
     args = parser.parse_args()
     if args.ap_log and not args.peer:
         parser.error("--ap-log requires --peer")
     result = report(args.capture.read_bytes(), args.installed_release)
+    if result.get("usb_gadget_bound"):
+        if not args.loopback:
+            parser.error("profile 37 requires --loopback")
+        expected = b"".join(f"step={step} bytes=65536\n".encode() for step in range(7))
+        if args.loopback.read_bytes() != expected:
+            parser.error("expected seven complete, ordered USB loopback transfers")
+        result.update(usb_loopback_transfers=7, usb_loopback_bytes=7 * 65536)
+    elif args.loopback:
+        parser.error("--loopback requires profile 37")
     if args.peer:
         check_peer(result, args.peer.read_text())
     if args.ap_log:

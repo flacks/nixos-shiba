@@ -3,7 +3,7 @@
 #if !defined(SHIBA_CORE_WATCHDOG) || !defined(SHIBA_PINCTRL) || !defined(SHIBA_UFS) || \
     !defined(SHIBA_UFS_HIBERN8) || !defined(SHIBA_UFS_DEVICE_SLEEP) || \
     defined(SHIBA_RAM_SIDE_KEYS) || defined(SHIBA_WLAN_TEST)
-#error "Unbound UDC test requires the isolated UFS device sleep profile"
+#error "UDC test requires the isolated UFS device sleep profile"
 #endif
 
 #include <dirent.h>
@@ -94,6 +94,9 @@ static bool udc_inventory(unsigned int step)
 		  USB_DRIVERS "snps-eusb2-hsphy/11110000.phy", USB_HS "/driver" },
 	};
 	static struct stat core[sizeof(parts) / sizeof(parts[0])], udc, gadget, link, hs;
+#ifdef SHIBA_RAM_USB_LOOPBACK
+	static struct stat zero;
+#endif
 	struct stat st;
 
 	for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
@@ -108,26 +111,84 @@ static bool udc_inventory(unsigned int step)
 	       udc_node(&gadget, UDC "/gadget", false) &&
 	       udc_child(USB_LINK "/phy", "/sys/class/phy", "phy-11100000.phy.", &link, &core[1], !step) &&
 	       udc_child(USB_HS "/phy", "/sys/class/phy", "phy-11110000.phy.", &hs, &core[2], !step) &&
+#ifdef SHIBA_RAM_USB_LOOPBACK
+	       udc_node(&zero, "/sys/bus/gadget/drivers/zero", !step) &&
+	       udc_node(&zero, UDC "/gadget/driver", false);
+#else
 	       lstat(UDC "/gadget/driver", &st) < 0 && errno == ENOENT;
+#endif
 }
+
+#ifdef SHIBA_RAM_USB_LOOPBACK
+/* Allow host enumeration after each wake. Transient states are expected,
+ * so keep the console quiet until the deadline or a configured device.
+ */
+static bool udc_configured(void)
+{
+	const char expected[] = "configured\n";
+	long start = now_ms();
+
+	if (start < 0)
+		return false;
+	for (int i = 0; i < 500; ++i) {
+		char buf[sizeof(expected)];
+		int fd = open(UDC "/state", O_RDONLY);
+		ssize_t n = -1;
+
+		if (fd >= 0) {
+			n = read(fd, buf, sizeof(buf));
+			close(fd);
+		}
+		long elapsed = now_ms() - start;
+		if (elapsed < 0 || elapsed >= 5000)
+			break;
+		if (n == (ssize_t)sizeof(expected) - 1 && !memcmp(buf, expected, n))
+			return true;
+		if (elapsed >= 4990 || usleep(10000))
+			break;
+	}
+	return false;
+}
+#endif
 
 static bool check_udc(unsigned int step)
 {
+#ifdef SHIBA_RAM_USB_LOOPBACK
+	if (!udc_configured()) {
+		dprintf(logfd, "<5>shiba-ram-init: UDC configuration failed step=%u\n", step);
+		return false;
+	}
+#else
 	/* usb_add_gadget() creates the gadget link last. Wait only at boot. */
 	if (!step)
 		for (int i = 0; i < 200 && access(UDC "/gadget", F_OK); ++i)
 			usleep(10000);
+#endif
 	if (!udc_inventory(step)) {
 		dprintf(logfd, "<5>shiba-ram-init: UDC inventory failed step=%u\n", step);
 		return false;
 	}
-	/* Unbound function returns EOF. DWC3 forbids runtime autosuspend. */
+	/* DWC3 forbids runtime autosuspend. The unbound function returns EOF. */
+#ifdef SHIBA_RAM_USB_LOOPBACK
+	if (!read_attr(UDC "/function", "zero\n") ||
+#else
 	if (!read_attr(UDC "/function", "") || !read_attr(UDC "/state", "not attached\n") ||
+#endif
 	    !read_attr(UDC "/is_otg", "0\n") || !read_attr(UDC "/maximum_speed", "high-speed\n") ||
+#ifdef SHIBA_RAM_USB_LOOPBACK
+	    !read_attr(UDC "/current_speed", "high-speed\n") ||
+#else
 	    !read_attr(UDC "/current_speed", "UNKNOWN\n") ||
+#endif
 	    !read_attr(USB_DWC3 "/power/control", "on\n") ||
 	    !read_attr(USB_DWC3 "/power/runtime_status", "active\n"))
 		return false;
+#ifdef SHIBA_RAM_USB_LOOPBACK
+	dprintf(logfd, "<5>shiba-ram-init: udc step=%u devices=1 bound=1 active=1\n", step);
+	/* Keep the links up for a host bulk echo before advancing. */
+	return !usleep(750000) && !usleep(750000) && read_attr(UDC "/state", "configured\n");
+#else
 	dprintf(logfd, "<5>shiba-ram-init: udc step=%u devices=1 bound=0 active=1\n", step);
 	return true;
+#endif
 }

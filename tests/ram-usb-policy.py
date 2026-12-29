@@ -1,4 +1,4 @@
-"""Exercise the kernel's unbound peripheral checks with faultable PM callbacks."""
+"""Exercise idle and Gadget Zero controller policies with faultable PM callbacks."""
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +11,11 @@ with tempfile.TemporaryDirectory(prefix='shiba-ram-usb-') as directory:
     test = Path(directory) / 'test'
     source = fixture.replace('/* ACTUAL_SOURCE */', '\n'.join(
         line for line in policy.splitlines() if not line.startswith('#include')))
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
-                    '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', str(test)],
-                   input=source, text=True, check=True)
-    subprocess.run([str(test)], check=True)
+    profiles = [[]]
+    if 'CONFIG_SHIBA_RAM_USB_LOOPBACK' in policy:
+        profiles.append(['-DCONFIG_SHIBA_RAM_USB_LOOPBACK=1'])
+    for flags in profiles:
+        subprocess.run(['cc', *flags, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                        '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', str(test)],
+                       input=source, text=True, check=True)
+        subprocess.run([str(test)], check=True)

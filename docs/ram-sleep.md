@@ -64,6 +64,8 @@ The [combined input test](#power-wake-with-the-goodix-driver) uses
 Power for the second wake and checks for a fresh tap after resume.
 The [idle USB peripheral test](#idle-usb-peripheral) adds the DWC3
 controller and both USB PHYs to the UFS device sleep test.
+The [USB loopback test](#usb-loopback-across-suspend) then checks a
+transfer in each direction before suspend and after each resume.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -81,7 +83,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 36 enable read-only block devices and still exclude
+Profiles 21 through 37 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -1186,8 +1188,7 @@ Linux after 2000, 2028 and 2028 ms. The full state writes took 2334,
 2360 and 2360 ms. The installed kernel returned on confirmed slot B,
 unlocked automatically and started Phosh and wvkbd. A 1 MiB USB echo,
 Wi-Fi DNS lookup and HTTPS request passed after that restart. Both slot
-records and all 36 boot ranges matched. USB enumeration, RNDIS traffic
-and cable changes across sleep still need separate tests.
+records and all 36 boot ranges matched.
 
 ```sh
 python3 -IB tests/usb-handoff.py "$linux"
@@ -1197,6 +1198,69 @@ python3 -IB tests/ram-usb-udc.py
 python3 -IB tests/ram-usb-sleep.py
 bash tools/shiba-ram-sleep-build.sh --usb-udc "$linux" "$work/build" "$audit" "$work/boot.img"
 ```
+
+## USB loopback across suspend
+
+Profile 37 binds Linux [Gadget Zero](https://git.4ray.co/jean/linux-shiba/src/commit/a79023c218d157541048d03d96590224d1cf8b8b/drivers/usb/gadget/legacy/zero.c)
+to the same high-speed controller. The kernel command line puts
+configuration 2 (loopback) first. The USB host stack on the phone,
+configfs gadget creation, networking, Type-C policy and remote wake
+are disabled. The test keeps the cable plugged in. The link drops and
+enumerates again as the normal DWC3 device PM callbacks run.
+
+The kernel checks for a configured connection before each suspend.
+On resume the pull-up must be enabled, but the host may still be
+enumerating. PID 1 allows five seconds for that to finish. It checks
+the original gadget, driver and PHY bindings and holds the configured
+link open for 1.5 seconds at each of seven checkpoints.
+
+The [host monitor](../tools/shiba-ram-loopback.py) follows a fresh
+private serial capture. Each checkpoint triggers the
+[USB helper](../tools/shiba-ram-loopback.c) on the selected physical
+port. The helper checks Gadget Zero's identity, configuration, speed
+and two bulk endpoints. It claims only an unbound interface or one
+owned by the host's `usbtest` driver. It sends 16 fresh 4096-byte
+buffers and compares each reply byte for byte. There is no transfer
+retry. The host must keep the original device number across the
+freezer control and see a changed number after each device PM cycle.
+
+Use the exact workstation USB port from the connected Pixel's sysfs
+path for `$port`. Keep both USB-Cereal leads connected. Start serial
+recording and the monitor before requesting the temporary boot.
+The monitor runs for up to four minutes. Use `--sudo` only if the
+compiled helper needs elevated USB access and `sudo -n` is available.
+Keep the executable and records in a private working directory.
+
+```sh
+python3 -IB tests/ram-usb-policy.py "$linux"
+python3 -IB tests/ram-usb-udc.py
+python3 -IB tests/ram-usb-sleep.py
+python3 -IB tests/ram-loopback-host.py
+bash tools/shiba-ram-sleep-build.sh --usb-loopback "$linux" "$work/build" "$audit" "$work/boot.img"
+cc -O2 -Wall -Wextra -Werror tools/shiba-ram-loopback.c -o "$work/echo"
+python3 -IB tools/shiba-ram-loopback.py --sudo "$capture" "$port" "$work/echo" >"$work/transfers"
+```
+
+After the installed kernel returns, check both records together.
+
+```sh
+python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11 --loopback "$work/transfers"
+```
+
+Two boots of the same image passed. Each transferred 448 KiB in each
+direction, including one 64 KiB echo after each of five fresh USB
+enumerations. The two PM controls account for two of those enumerations.
+The remaining three followed timer wakes. All seven UFS reads also
+passed on each boot.
+
+| Run | Timer wakes (ms) | Full state writes (ms) | Echoes |
+| --- | --- | --- | ---: |
+| First | 2028, 2011, 2012 | 2382, 2374, 2374 | 7/7 |
+| Repeat | 2019, 2011, 2011 | 2382, 2374, 2374 | 7/7 |
+
+These transfers ran between sleeps. No bulk transfer was in flight at
+entry. RNDIS, the Type-C manager and unplugging during suspend still
+need separate tests.
 
 ## Wi-Fi PCIe host
 
@@ -1575,6 +1639,7 @@ Use the kernel revision and builder option for the desired test.
 | Goodix input across suspend, 7.3.11 | `a3e53fd8138f5bab4cfd64c8763e5dc1ee4834b1` | `--touch-input` |
 | Power wake with Goodix input, 7.3.11 | `d28e80d9542c74298e03c9f13f09360c99c09c1a` | `--touch-power-wake` |
 | Idle USB peripheral, 7.3.11 | `9f67c61a652a7258d9623b2f6030ed50cffe9af0` | `--usb-udc` |
+| USB loopback, 7.3.11 | `a79023c218d157541048d03d96590224d1cf8b8b` | `--usb-loopback` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1683,7 +1748,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–36 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–37 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1782,7 +1847,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 36 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 37 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1816,6 +1881,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Goodix input across suspend | 3,321,856 | `7b3374eee1abe7ccdab786ceea5d8bd27b36707c6e9b5410bec80ff087ce04e7` |
 | Power wake with Goodix input | 3,321,856 | `f88d0eba72684e173a7ab9722ed0f5608f50a350d479c8a94c486fd919b0d6b0` |
 | Idle USB peripheral | 2,875,392 | `350c4d54ee4081ac600a7ad76aaa5a35922970fa742511c18c8295a380204d95` |
+| USB loopback | 2,916,352 | `da030831c15a387a247be14b0cf2966d6b5d2f42324e2ad9969d90fc18f1dea4` |
 
 ## Handset results
 
@@ -1832,9 +1898,10 @@ For one private UART capture starting before the RAM kernel and
 ending after the installed kernel starts, run
 `python3 -IB tests/ram-sleep.py "$capture"` for a return to rc7.
 Add `--installed-release 7.3.11` for the current installation.
+Profile 37 also requires the [loopback transfer log](#usb-loopback-across-suspend).
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–36 it also checks the duration
+restart. For profiles 2–13 and 16–37 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

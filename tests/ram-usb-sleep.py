@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Replay synthetic suspend logs for the unbound DWC3 peripheral test."""
 from pathlib import Path
+import json
 import runpy
+import subprocess
+import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 SERIAL = runpy.run_path(str(HERE / "ram-sleep.py"))
@@ -13,13 +17,24 @@ TOPOLOGY = ("shiba-usb-handoff: topology installed; inherited rails/repeater/HSI
 PROBE = ["snps-eusb2-hsphy 11110000.phy: supply vdd not found, using dummy regulator",
          "snps-eusb2-hsphy 11110000.phy: supply vdda12 not found, using dummy regulator"]
 READY = "shiba-ram-usb: ready"
+LOOP_READY = "shiba-ram-usb: loopback ready"
+BIND = "zero gadget.0: Gadget Zero, version: Cinco de Mayo 2008"
+BOUND = "zero gadget.0: zero ready"
+DEFER = "UDC core: zero: couldn't find an available UDC"
+CONFIG = "zero gadget.0: high-speed config #2: loopback"
+CMDLINE = "Kernel command line: g_zero.loopdefault=1"
 
 
-def trace(usb=True):
-    lines = ["Linux version " + ("7.3.11-shiba-ram-sleep36" if usb else "7.3.0-rc7-shiba-ram-sleep6")
-             + " test"]
+def trace(usb=True, *, loopback=False, interval=1600):
+    release = "7.3.11-shiba-ram-sleep37" if loopback else "7.3.11-shiba-ram-sleep36"
+    lines = ["Linux version " + (release if usb else "7.3.0-rc7-shiba-ram-sleep6") + " test"]
+    prefix = "shiba-ram-usb: loopback " if loopback else "shiba-ram-usb: "
     if usb:
-        lines.extend([TOPOLOGY, *PROBE, READY])
+        if loopback:
+            lines.append(CMDLINE)
+        lines.extend([TOPOLOGY, *PROBE, prefix + "ready"])
+        if loopback:
+            lines.extend([BIND, BOUND])
     lines.extend(["shiba-ram-ufs: gph5-1 mux=1->2", "shiba-ram-ufs: gph5-0 mux=1->2",
                   "shiba-ram-ufs: gpp0-1 enable=0->1"])
     for lun, disk in enumerate("abcd"):
@@ -31,7 +46,7 @@ def trace(usb=True):
                       f"shiba-ram-init: power step={step} mode=0x11",
                       f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096"])
         if usb:
-            lines.append(f"shiba-ram-init: udc step={step} devices=1 bound=0 active=1")
+            lines.append(f"shiba-ram-init: udc step={step} devices=1 bound={int(loopback)} active=1")
 
     def feed(step):
         lines.append(CL0 + f"SHIBA_WDT_PING_WRITE boottime_ns={now * 1000000} sequence={step+1} "
@@ -56,7 +71,7 @@ def trace(usb=True):
     for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
         cycle = step - 1
         duration = 5100 if step <= 3 else 2100
-        now += 100
+        now += interval if loopback else 100
         lines.append(f"shiba-ram-init: step={step} test={mode}")
         feed(step)
         before = sample(0)
@@ -64,7 +79,7 @@ def trace(usb=True):
         if cycle:
             lines.append("shiba-ram-ufs: device suspend active and idle")
             if usb:
-                lines.append(f"shiba-ram-usb: suspend cycle={cycle}")
+                lines.append(prefix + f"suspend cycle={cycle}")
             lines += [f"shiba-ram-ufs: device sleep cycle={cycle} ssu=0x20",
                       "shiba-ram-ufs: host suspend sleep and idle",
                       f"shiba-ram-h8: enter cycle={cycle} irq=0x40"]
@@ -79,7 +94,7 @@ def trace(usb=True):
             lines.append(f"shiba-cl0: resume left={sample(duration - 20)}")
             lines.append(f"shiba-ram-h8: exit cycle={cycle} irq=0x20")
             if usb:
-                lines.append(f"shiba-ram-usb: resume cycle={cycle}")
+                lines.append(prefix + f"resume cycle={cycle}")
             lines += ["shiba-ram-ufs: host resume sleep and idle",
                       f"shiba-ram-ufs: device active cycle={cycle} ssu=0x10",
                       "shiba-ram-ufs: device resume active and idle"]
@@ -162,4 +177,62 @@ rejects(move("shiba-ram-usb: suspend cycle=2", "shiba-ram-pins: suspend", 1))
 rejects(move("shiba-ram-usb: resume cycle=2", "shiba-ram-pins: resume", 12))
 rejects(move("shiba-ram-usb: resume cycle=4", "PM: suspend exit", 4))
 rejects(move("shiba-ram-usb: resume cycle=5", "shiba-ram-init: result=pass"))
-print("Passed UDC startup, five USB PM cycles, seven idle checks and profile 6 regression.")
+
+# Gadget Zero may register before the peripheral, or bind after it probes.
+# Configuration #2 is logged at debug level only, so it may be absent.
+loop = trace(loopback=True)
+bound = dict(expected, usb_gadget_bound=1)
+assert parse(loop) == bound
+assert parse(trace(loopback=True, interval=1500)) == bound
+rejects(trace(loopback=True, interval=1499))
+assert parse([line for line in loop if line != CMDLINE]) == bound
+early = loop.copy()
+early.remove(LOOP_READY)
+early.insert(early.index(BIND), DEFER)
+early.insert(early.index(BOUND) + 1, LOOP_READY)
+early.insert(early.index(LOOP_READY) + 1, CONFIG)
+assert parse(early) == bound
+for marker in (BIND, BOUND, LOOP_READY, CONFIG, DEFER):
+    i = early.index(marker)
+    if marker not in (CONFIG, DEFER):
+        rejects(early[:i] + early[i + 1:])
+    if marker != CONFIG:
+        rejects(early[:i] + [marker] + early[i:])
+    rejects(good[:2] + [marker] + good[2:])
+for old, new in (("sleep37", "sleep36"), ("7.3.11-shiba-ram", "7.3.0-rc7-shiba-ram"),
+                 ("loopback suspend", "suspend"), ("loopback resume", "resume"),
+                 ("bound=1", "bound=0"), ("gadget.0", "gadget.1"),
+                 ("loopdefault=1", "loopdefault=0"), ("loopdefault=1", "loopdefault=1 g_zero.loopdefault=1"),
+                 ("config #2: loopback", "config #3: source/sink"), ("high-speed config", "full-speed config")):
+    assert any(old in line for line in early)
+    rejects([line.replace(old, new) for line in early])
+for invalid in ("zero gadget.0: Unable to loop back buffer to ep1in: -5",
+                "zero gadget.0: ep1out loop complete --> -71, 0/4096",
+                "UDC core: zero: driver registration failed: -22", "usbcore: registered new device driver usb"):
+    rejects(loop[:-2] + [invalid] + loop[-2:])
+rejects(loop[:loop.index(BIND)] + [BOUND, BIND] + loop[loop.index(BOUND) + 1:])
+rejects(loop[:loop.index(BIND)] + [CONFIG] + loop[loop.index(BIND):])
+rejects(loop[:-2] + [DEFER] + loop[-2:])
+
+# Only a complete, byte-exact host log can turn a UART run into a traffic result.
+with tempfile.TemporaryDirectory(prefix="shiba-ram-usb-") as tmp:
+    uart, host = Path(tmp) / "uart", Path(tmp) / "host"
+    cmd = [sys.executable, "-IB", str(HERE / "ram-sleep.py"), str(uart), "--installed-release", "7.3.11"]
+    args = [*cmd, "--loopback", str(host)]
+    records = b"".join(f"step={step} bytes=65536\n".encode() for step in range(7))
+    host.write_bytes(records)
+    for prior in (good, trace(False)):
+        uart.write_text("\n".join(prior))
+        assert json.loads(subprocess.check_output(cmd)) == parse(prior)
+        assert subprocess.run(args, capture_output=True).returncode
+    uart.write_text("\n".join(loop))
+    assert subprocess.run(cmd, capture_output=True).returncode
+    assert json.loads(subprocess.check_output(args)) == dict(bound, usb_loopback_transfers=7,
+                                                             usb_loopback_bytes=7 * 65536)
+    for bad in (b"", records[:-1], records.replace(b"\n", b"\r\n"), records + b"\n",
+                records.replace(b"step=2", b"step=1"), records.replace(b"65536", b"65535", 1),
+                records.replace(b"step=0", b"step=00"), records + b"step=7 bytes=65536\n"):
+        host.write_bytes(bad)
+        result = subprocess.run(args, capture_output=True)
+        assert result.returncode and not result.stdout
+print("Passed USB sleep, Gadget Zero binding, seven host round trips and profile 6 regression.")

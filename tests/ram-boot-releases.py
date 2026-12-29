@@ -17,7 +17,12 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 37):
+        for profile in range(1, 38):
+            cmdline = packer["ram_cmdline"](profile).split()
+            self.assertIn(f"shiba_trial=ram-sleep-{profile}", cmdline)
+            self.assertEqual(cmdline.count("pcie_aspm=off"), int(7 <= profile <= 18))
+            self.assertEqual([arg for arg in cmdline if arg.startswith("g_zero.")],
+                             ["g_zero.loopdefault=1"] if profile == 37 else [])
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -647,11 +652,16 @@ class BootReleases(unittest.TestCase):
                     device_sleep=True, wlan_stop=False, wlan_restart=False)
         self.assertEqual(version(**base), 6)
         self.assertEqual(version(**base, usb_udc=True), 36)
+        self.assertEqual(version(**base, usb_udc=True, usb_loopback=True), 37)
+        with self.assertRaises(ValueError):
+            version(**base, usb_loopback=True)
         for flags in (dict(ufs=False), dict(device_sleep=False), dict(hibern8=False),
                       dict(side_keys=True), dict(power_wake=True), dict(wlan_stop=True),
                       dict(radio=True), dict(display=True), dict(touch_input=True)):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 version(**(base | flags), usb_udc=True)
+            with self.subTest(flags=flags, loopback=True), self.assertRaises(ValueError):
+                version(**(base | flags), usb_udc=True, usb_loopback=True)
 
     def test_usb_udc_config(self):
         fragment = ROOT / "pkgs/kernel-ram-sleep/usb-udc.config"
@@ -678,6 +688,55 @@ class BootReleases(unittest.TestCase):
                 with self.subTest(present=present, requested=requested, sleep=sleep), self.assertRaisesRegex(
                         ValueError, "RAM USB controller configuration"):
                     packer["verify"](build, build / "init", usb_udc=requested, device_sleep=sleep)
+
+    def test_usb_loopback_config(self):
+        fragment = ROOT / "pkgs/kernel-ram-sleep/usb-loopback.config"
+        options = {line[7:-2] for line in fragment.read_text().splitlines() if line.endswith("=y")}
+        self.assertEqual(options, {"SHIBA_RAM_USB_LOOPBACK", "USB_ZERO", "USB_LIBCOMPOSITE",
+                                   "USB_F_SS_LB", "CONFIGFS_FS"})
+        ctrl = fragment.with_name("usb-udc.config")
+        enabled = {line[7:-2] for line in ctrl.read_text().splitlines() if line.endswith("=y")}
+        enabled |= options | {"USB_COMMON"}
+        check = packer["check_usb_udc"]
+        check(enabled, usb_loopback=True)
+        with self.assertRaises(ValueError):
+            check(enabled)
+        for name in enabled:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name}, usb_loopback=True)
+        for name in ("USB_ZERO_HNPTEST", "USB", "USB_OTG", "USB_CONFIGFS", "USB_F_ACM", "USB_F_RNDIS",
+                     "USB_MASS_STORAGE", "USB_ETH", "USB_ROLE_SWITCH", "TYPEC", "NET", "DEBUG_FS"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name}, usb_loopback=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for present, requested, udc in ((False, True, True), (True, False, True), (True, True, False)):
+                (build / ".config").write_text(fragment.read_text() if present else "")
+                with self.subTest(present=present, requested=requested, udc=udc), self.assertRaisesRegex(
+                        ValueError, "RAM USB loopback configuration"):
+                    packer["verify"](build, build / "init", usb_udc=udc, usb_loopback=requested)
+
+    def test_usb_kernel(self):
+        check = packer["check_usb_kernel"]
+        for bound in (False, True):
+            prefix = b"shiba-ram-usb: " + (b"loopback " if bound else b"")
+            markers = [prefix + phase + b"\n\0" for phase in (b"ready", b"suspend cycle=%u", b"resume cycle=%u")]
+            markers.append(b"peripheral high-speed only")
+            if bound:
+                markers.append(b"g_zero.loopdefault\0")
+            raw = b"".join(markers)
+            check(raw, bound)
+            with self.assertRaises(ValueError):
+                check(raw, not bound)
+            for marker in markers:
+                with self.subTest(missing=marker, bound=bound), self.assertRaises(ValueError):
+                    check(raw.replace(marker, b""), bound)
+            wrong = b"shiba-ram-usb: " + (b"" if bound else b"loopback ")
+            with self.assertRaises(ValueError):
+                check(raw + wrong + b"ready\n\0", bound)
 
     def test_usb_udc_init(self):
         check = packer["check_usb_init"]
@@ -706,15 +765,29 @@ class BootReleases(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(unexpected, False)
 
+        bound = data.replace(b"bound=0", b"bound=1").replace(b"not attached\n", b"configured\n")
+        bound = bound.replace(b"UNKNOWN\n", b"zero\n") + b"/sys/bus/gadget/drivers/zero\0"
+        check(bound, True, usb_loopback=True)
+        with self.assertRaises(ValueError):
+            check(bound, True)
+        with self.assertRaises(ValueError):
+            check(bound, False, usb_loopback=True)
+        for marker in (b"/sys/bus/gadget/drivers/zero", b"zero\n", b"configured\n", b"high-speed\n"):
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                check(bound.replace(marker + b"\0", b""), True, usb_loopback=True)
+        for wrong in (data, bound + b"UNKNOWN\n\0", bound + b"not attached\n\0", bound.replace(b"bound=1", b"bound=0")):
+            with self.assertRaises(ValueError):
+                check(wrong, True, usb_loopback=True)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](37)
+            packer["ram_releases"](38)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep37"), last],
+                      [first.replace("sleep13", "sleep38"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):
