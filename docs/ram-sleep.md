@@ -42,6 +42,8 @@ The [ACPM test](#acpm-communication-across-suspend) checks that the
 power management firmware can still read the S2MPG14 after each wake.
 The [PMIC driver test](#samsung-pmic-driver) repeats those reads
 through the register map used by the Samsung driver.
+The [touchscreen supply test](#touchscreen-supply-controls) also
+checks the two supply control registers across both timer wakes.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -58,7 +60,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 25 enable read-only block devices and still exclude
+Profiles 21 through 26 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -496,9 +498,7 @@ Keep USB-Cereal attached through the automatic restart and check the
 capture with `python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
 
 The Pixel returned the expected ID on all three reads through the
-Samsung driver. Neither test enables the touchscreen supplies. The
-next step is to check their state across sleep before allowing a
-driver to change it.
+Samsung driver. Neither test enables the touchscreen supplies.
 
 | Cycle | Timer to wake | Entire freeze request | Watchdog before and after |
 | --- | ---: | ---: | ---: |
@@ -509,6 +509,43 @@ Both cycles restored the panel and SPI host. All three direct UFS
 reads matched. Confirmed B unlocked automatically, Phosh started
 and the 1 MiB USB echo and Wi-Fi DNS and HTTPS checks passed.
 Both slot records and all 36 boot ranges were unchanged.
+
+## Touchscreen supply controls
+
+Profile 26 reads two additional S2MPG14 registers after each
+successful chip ID check. LDO4M supplies Goodix AVDD and LDO25M
+supplies VDD. The uncached PMIC register map reads each control byte
+separately. Bits 7–6 encode the mode and bits 5–0 select the voltage.
+The initial pair is the baseline. An error or a change after either
+wake ends the test. The regulator driver stays disabled and the SPI
+host has no attached devices.
+
+```sh
+python3 -IB tests/ram-acpm-read.py "$linux"
+python3 -IB tests/ram-spi-host.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --touch-rails "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Keep USB-Cereal attached for the automatic return to the installed
+kernel. Run `python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`
+on the private serial log. The checker requires three identical pairs,
+each between its SPI inventory and the corresponding successful reply.
+
+On the Pixel both enable fields stayed clear. Both voltage selectors
+matched the fixed values in the device tree, 3.3 V for AVDD and
+1.8 V for VDD. These are programmed settings. The test cannot
+measure the physical outputs or detect a change between samples.
+
+| Cycle | Timer to wake | Entire freeze request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| 1 | 2008 ms | 2345 ms | 59 s → 57 s |
+| 2 | 2012 ms | 2349 ms | 59 s → 57 s |
+
+All nine firmware reads passed. Both cycles restored the display
+and SPI host and all three direct UFS reads matched. Confirmed B
+unlocked automatically. Phosh, the 1 MiB USB echo, Wi-Fi DNS and
+HTTPS passed. The slot records and all 36 boot ranges were unchanged.
 
 ## Read-only UFS setup
 
@@ -985,6 +1022,7 @@ Use the kernel revision and builder option for the desired test.
 | SPI20 host suspend, 7.3.11 | `9af10117b198d0c26d27084b9552406a8a26f40a` | `--spi-host` |
 | ACPM chip ID, 7.3.11 | `6f9acddbf65aa86aa38b5f370aadcc2ce862d7e2` | `--acpm-read` |
 | Samsung PMIC driver, 7.3.11 | `24d8d76f7c893bd9570660f1db19782e3c63c6f2` | `--acpm-mfd` |
+| Touchscreen supply controls, 7.3.11 | `a9b5ee2c3fed1548cbcae115bcce987f4fb43410` | `--touch-rails` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1093,7 +1131,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–25 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–26 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1192,7 +1230,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 25 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 26 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1215,6 +1253,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | SPI20 host suspend | 3,280,896 | `79c0339a2d006fa8bd43fd3c83a66c4e09ed0b3f5cdec0275c80c844f32eecaf` |
 | ACPM chip ID | 3,293,184 | `48b0f41d494cb6bfcabd2f83f714757537b4eac84458950dd8db55b01a0533fa` |
 | Samsung PMIC driver | 3,305,472 | `bb888ff8bf7f56218f63e209bbeadaf40256347a0195e2613e0b18ce922ce131` |
+| Touchscreen supply controls | 3,305,472 | `f669a46579c3983d3a34533f711085c8f03430610d88145f089194ac1cc5b02b` |
 
 ## Handset results
 
@@ -1233,7 +1272,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–25 it also checks the duration
+restart. For profiles 2–13 and 16–26 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

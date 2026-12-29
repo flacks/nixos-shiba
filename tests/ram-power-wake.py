@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), 21, 22, 23, 24, 25):
+for profile in (*range(1, 20), 21, 22, 23, 24, 25, 26):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -364,4 +364,45 @@ for bad in ("s2mpg14-regulator: probe", "LDO9M: enabled", "sec-pmic-acpm: regmap
             "i2c-acpm acpm_mfd_bus@15500000: failed to prepare PMIC device tree",
             "exynos-acpm-protocol 15110000.acpm_ipc: Timeout!"):
     rejects(mfd[:-3] + [bad] + mfd[-3:])
+
+def rail_trace(ldo4, ldo25):
+    lines = []
+    step = 0
+    for line in mfd:
+        if line.startswith("shiba-ram-init: acpm "):
+            lines.append(f"shiba-ram-acpm: touch step={step} ldo4=0x{ldo4} ldo25=0x{ldo25}")
+            line += " rails=match"
+            step += 1
+        lines.append(line.replace("sleep25", "sleep26"))
+    return lines
+
+
+for ldo4, ldo25, mode4, sel4, mode25, sel25 in (("00", "ff", 0, 0, 3, 63),
+                                                ("7f", "80", 1, 63, 2, 0),
+                                                ("aa", "5b", 2, 42, 1, 27)):
+    rails = rail_trace(ldo4, ldo25)
+    assert parse(rails) == dict(parse(mfd), touch_rail_checks=3, ldo4_mode=mode4,
+                                ldo4_selector=sel4, ldo25_mode=mode25, ldo25_selector=sel25)
+rejects([line.replace("sleep25", "sleep26") for line in mfd])
+for value in ("0", "000", "0A", "3g", "-1", "00 "):
+    rejects(rail_trace(value, "01"))
+    rejects(rail_trace("02", value))
+for i, line in enumerate(rails):
+    if line.startswith(("shiba-ram-acpm: touch ", "shiba-ram-init: acpm ")):
+        rejects(rails[:i] + rails[i + 1:])
+        rejects(rails[:i] + [line] + rails[i:])
+        rejects(rails[:i] + ["unrelated event"] + rails[i:])
+        rejects(rails[:i - 1] + [line, rails[i - 1]] + rails[i + 1:])
+    if line.startswith("shiba-ram-acpm: touch "):
+        for old, new in (("0xaa", "0xab"), ("0xaa", "0xea"), ("0x5b", "0x5a"), ("0x5b", "0x1b")):
+            rejects(rails[:i] + [line.replace(old, new)] + rails[i + 1:])
+for old, new in (("sleep26", "sleep25"), ("touch step=1", "touch step=0"),
+                 ("acpm step=2", "acpm step=1"), ("ldo25=", "ldo24="),
+                 ("id=match", "id=error"), (" rails=match", ""), ("rails=match", "rails=error"),
+                 ("SMPL_WARN", "bad"), ("devices=0", "devices=1")):
+    assert any(old in line for line in rails)
+    rejects([line.replace(old, new) for line in rails])
+for bad in ("input: Goodix Berlin Capacitive TouchScreen", "shiba-ram-acpm: touch read failed",
+            "LDO4M: enabled", "s2mpg14-regulator: registered", "shiba-ram-acpm: write"):
+    rejects(rails[:-3] + [bad] + rails[-3:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-5]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-6]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -231,7 +231,11 @@ def check_display_setup(window):
     return int(match[1])
 
 
-def check_spi_host(window, dbv):
+TOUCH_RAILS = re.compile(r"shiba-ram-acpm: touch step=([012]) "
+                         r"ldo4=0x([0-9a-f]{2}) ldo25=0x([0-9a-f]{2})")
+
+
+def check_spi_host(window, dbv, *, touch_rails):
     """Check the childless SPI host independently of UFS and watchdog probe order."""
     usi = "exynos-usi 111d00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
     setup = ["shiba-spi-adapter: USI2_HSI0 topology installed with inherited SPI20 pad mux",
@@ -249,7 +253,7 @@ def check_spi_host(window, dbv):
                          r"shiba-peric1-inherited.*(?:error|failed|unavailable)")
     timeline = []
     for line in window:
-        if line.startswith("shiba-ram-init: spi "):
+        if line.startswith("shiba-ram-init: spi ") or (touch_rails and TOUCH_RAILS.fullmatch(line)):
             continue  # PID 1 checks are paired with the display records below.
         if "shiba-ram-pins: suspend " in line:
             timeline.append("suspend")
@@ -284,7 +288,7 @@ def acpm_mfd_setup():
     return buses
 
 
-def check_acpm_setup(window, *, acpm_mfd):
+def check_acpm_setup(window, *, acpm_mfd, touch_rails):
     prefix = "exynos-acpm-protocol 15110000.acpm_ipc: "
     # Bare /hsi2c@... paths occur in ordinary DT dependency-cycle notices.
     related = re.compile(r"(?i)acpm|pmic|s2mpg|mbox|mailbox|(?:ldo|buck)[0-9]|rail|"
@@ -303,11 +307,14 @@ def check_acpm_setup(window, *, acpm_mfd):
             bus = next((queue for queue in pending if queue and queue[0] == line), None)
             require(len(setup) == 17 and bus, "Unexpected ACPM MFD setup")
             bus.pop(0)
+        elif touch_rails and TOUCH_RAILS.fullmatch(line):
+            require(i and window[i - 1].startswith("shiba-ram-init: spi "),
+                    "Unexpected touch rail read position")
         elif line.startswith("shiba-ram-init: acpm "):
             # The event parser also checks the step number, exact result and count.
             require(not any(pending), "Incomplete ACPM MFD setup before ID read")
-            require(i and window[i - 1].startswith("shiba-ram-init: spi "),
-                    "Unexpected ACPM read position")
+            previous = "shiba-ram-acpm: touch " if touch_rails else "shiba-ram-init: spi "
+            require(i and window[i - 1].startswith(previous), "Unexpected ACPM read position")
         else:
             require(not related.search(line), "Unexpected ACPM, PMIC or transport event")
     require(len(setup) == 17 and
@@ -326,7 +333,7 @@ def check_acpm_setup(window, *, acpm_mfd):
 
 
 def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False,
-                acpm_mfd=False):
+                acpm_mfd=False, touch_rails=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
@@ -351,17 +358,29 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
                 "Unexpected storage probe")
     dbv = check_display_setup(window) if display else None
     if spi_host:
-        check_spi_host(window, dbv)
+        check_spi_host(window, dbv, touch_rails=touch_rails)
         records = [line for line in records if not line.startswith("shiba-ram-spi:")]
     if acpm_read:
-        check_acpm_setup(window, acpm_mfd=acpm_mfd)
+        check_acpm_setup(window, acpm_mfd=acpm_mfd, touch_rails=touch_rails)
         if acpm_mfd:
             records.remove(ACPM_MFD_READY)
     events = iter(records)
+    rail_samples = []
     pings = 0
 
     def expect(text):
         require(next(events, None) == text, "Missing or out-of-order key event")
+
+    def spi_inventory(step):
+        expect(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
+        if touch_rails:
+            sample = TOUCH_RAILS.fullmatch(next(events, ""))
+            require(sample and sample[1] == str(step), "Missing or out-of-order touch rail read")
+            rail_samples.append((int(sample[2], 16), int(sample[3], 16)))
+            require(rail_samples[-1] == rail_samples[0], "Touch rail settings changed")
+        if acpm_read:
+            suffix = " rails=match" if touch_rails else ""
+            expect(f"shiba-ram-init: acpm step={step} id=match{suffix}")
 
     def reload(line, active, owner=True):
         nonlocal pings
@@ -383,14 +402,19 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
     if display:
         expect(f"shiba-ram-init: display step=0 dbv={dbv} frame=blue")
     if spi_host:
-        expect("shiba-ram-init: spi step=0 hosts=1 devices=0")
-    if acpm_read:
-        expect("shiba-ram-init: acpm step=0 id=match")
+        spi_inventory(0)
     if power or spi_host:
         result = paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host,
-                               acpm_read=acpm_read)
+                               spi_inventory=spi_inventory)
+        if acpm_read:
+            result.update(acpm_id_reads=3)
         if acpm_mfd:
             result.update(acpm_mfd_maps=1)
+        if touch_rails:
+            require(len(rail_samples) == 3, "Missing touch rail checks")
+            ldo4, ldo25 = rail_samples[0]
+            result.update(touch_rail_checks=len(rail_samples), ldo4_mode=ldo4 >> 6,
+                          ldo4_selector=ldo4 & 0x3f, ldo25_mode=ldo25 >> 6, ldo25_selector=ldo25 & 0x3f)
         return result
     expect("shiba-ram-init: keys ready")
     samples = []
@@ -444,7 +468,7 @@ def wait_for_start(events, expect, reload, previous_ns):
     raise ValueError("Too many Volume Up wait reloads")
 
 
-def paired_report(events, expect, reload, *, ufs, dbv, spi_host, acpm_read):
+def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory):
     """Require a timer control, then a Power IRQ or another timer for SPI."""
     helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
     providers = runpy.run_path(str(helper))["providers"]()
@@ -498,9 +522,7 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, acpm_read):
             frame = "green" if step == 2 else "blue"
             expect(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
         if spi_host:
-            expect(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
-            if acpm_read:
-                expect(f"shiba-ram-init: acpm step={step} id=match")
+            spi_inventory(step)
         elif step == 1:
             wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
     if not spi_host:
@@ -516,8 +538,6 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, acpm_read):
         result.update(timer_ms=wakes[:1], power_ms=wakes[1], power_irq=irq["irq"],
                       wait_ms=wait_ms, wait_reloads=feeds)
     result.update(round_trip_ms=elapsed, wakes=2)
-    if acpm_read:
-        result.update(acpm_id_reads=3)
     if ufs:
         result.update(ufs_disks_ro=4, ufs_reads=3, ufs_pm_cycles=2, hibern8_cycles=2,
                       device_sleep_cycles=2, active_mode_reads=3)
@@ -530,10 +550,10 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, acpm_read):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 25:
+    if 19 <= profile <= 26:
         return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
                            display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
-                           acpm_mfd=profile == 25)
+                           acpm_mfd=profile >= 25, touch_rails=profile == 26)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18

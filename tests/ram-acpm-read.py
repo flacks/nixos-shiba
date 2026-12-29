@@ -13,7 +13,8 @@ provider = (kernel / 'drivers/soc/samsung/shiba-ram-acpm.c').read_text()
 pm = (kernel / 'drivers/soc/samsung/shiba-ram-s2idle.c').read_text()
 reg = (kernel / 'include/linux/mfd/samsung/s2mpg14.h').read_text()
 assert re.findall(r'pmic\.(\w+)\(', provider) == ['read_reg']
-assert re.findall(r'\b(regmap_\w+)\(', provider) == ['regmap_read']
+assert re.findall(r'\b(regmap_\w+)\(', provider) == ['regmap_read'] * 3
+assert 'test->pmic = parent->regmap_pmic;' in provider
 assert 'dev_get_regmap(dev->parent, "common")' in provider
 assert 'of_platform_populate' not in provider
 assert 'DEVICE_ATTR_RO(shiba_ram_acpm_id)' in provider
@@ -21,9 +22,11 @@ assert 'S2MPG14_COMMON_CHIPID' in provider
 assert not re.search(r'\b(?:write[bwlq]|regmap_write|regmap_update_bits)\(', provider)
 code = '#define CONFIG_SHIBA_RAM_SPI_HOST 1\n#define PM_SUSPEND_ON 0\n' + irq['callbacks']
 code += irq['fn'](pm, 'shiba_ram_acpm_ready')
-code += re.search(r'^#define S2MPG14_COMMON_CHIPID\s+\w+$', reg, re.M)[0] + '\n'
+for name in ('COMMON_CHIPID', 'PMIC_L4CTRL', 'PMIC_L25CTRL'):
+    code += re.search(r'^#define S2MPG14_' + name + r'\s+\w+$', reg, re.M)[0] + '\n'
 code += r"""
 #include <sys/types.h>
+#define noinline __attribute__((noinline))
 typedef unsigned char u8;
 struct acpm_handle;
 struct pmic_ops {
@@ -41,8 +44,27 @@ static u8 revision = 3;
 #ifdef CONFIG_SHIBA_RAM_ACPM_MFD
 struct regmap { int unused; };
 static struct regmap common;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
+static struct regmap pmic;
+static unsigned int control[2] = {0xd2, 0x15};
+static unsigned int reads, expire, fail;
+#endif
 static int regmap_read(struct regmap *map, unsigned int reg, unsigned int *value)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
+    if (map == &pmic) {
+        unsigned int index = reads % 2;
+        assert(reg == (index ? 0x43 : 0x2e) && calls == reads / 2 + 1);
+        *value = control[index];
+        ++reads;
+        if (expire == reads + 1)
+            now = 30 * NSEC_PER_SEC;
+        return fail == reads ? -ETIMEDOUT : 0;
+    }
+    assert(reads == calls * 2);
+    if (expire == 1)
+        now = 30 * NSEC_PER_SEC;
+#endif
     assert(map == &common && reg == 0x0b);
     ++calls;
     *value = revision;
@@ -63,12 +85,18 @@ code += provider[provider.index('struct shiba_ram_acpm {'):provider.index('stati
 code += r"""
 int main(int argc, char **argv)
 {
-#ifdef CONFIG_SHIBA_RAM_ACPM_MFD
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
+    struct shiba_ram_acpm probe = { .common = &common, .pmic = &pmic };
+    const char *expected = "match rails\n";
+#elif defined(CONFIG_SHIBA_RAM_ACPM_MFD)
     struct shiba_ram_acpm probe = { .common = &common };
 #else
     struct acpm_ops ops = { .pmic.read_reg = read_id };
     struct acpm_handle handle = { .ops = &ops };
     struct shiba_ram_acpm probe = { .handle = &handle };
+#endif
+#ifndef CONFIG_SHIBA_RAM_TOUCH_RAILS
+    const char *expected = "match\n";
 #endif
     struct device dev = { &probe };
     char text[64] = {};
@@ -97,8 +125,32 @@ int main(int argc, char **argv)
                 return 0;
             }
         }
-        assert(shiba_ram_acpm_id_show(&dev, NULL, text) == 6 && calls == i + 1);
-        assert(!strcmp(text, "match\n"));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
+        if (i == 1 && strcmp(argv[1], "ok")) {
+            unsigned int count = 4;
+            if (!strcmp(argv[1], "fail4")) { fail = 3; count = 3; }
+            else if (!strcmp(argv[1], "fail25")) fail = 4;
+            else if (!strcmp(argv[1], "late-id")) { expire = 1; count = 2; }
+            else if (!strcmp(argv[1], "late4")) { expire = 4; count = 3; }
+            else if (!strcmp(argv[1], "late25")) expire = 5;
+            else if (!strcmp(argv[1], "mode4")) control[0] ^= 0x40;
+            else if (!strcmp(argv[1], "mode25")) control[1] ^= 0x80;
+            else if (!strcmp(argv[1], "selector4")) control[0] ^= 1;
+            else if (!strcmp(argv[1], "selector25")) control[1] ^= 1;
+            else assert(0);
+            assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0);
+            assert(probe.failed && probe.step == 1 && calls == 2 && reads == count);
+            now = 4 * NSEC_PER_SEC;
+            assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0);
+            assert(calls == 2 && reads == count);
+            return 0;
+        }
+#endif
+        assert(shiba_ram_acpm_id_show(&dev, NULL, text) == (ssize_t)strlen(expected));
+        assert(calls == i + 1 && !strcmp(text, expected));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RAILS
+        assert(reads == calls * 2);
+#endif
         assert(shiba_ram_acpm_id_show(&dev, NULL, text) < 0 && calls == i + 1);
         if (i == 2)
             break;
@@ -131,6 +183,9 @@ int main(int argc, char **argv)
 """
 for defines in ('', '#define CONFIG_SHIBA_RAM_ACPM_MFD 1\n'):
     irq['run'](defines + code, ['ok', 'transport', 'firmware', 'id', 'irq'])
+irq['run']('#define CONFIG_SHIBA_RAM_ACPM_MFD 1\n#define CONFIG_SHIBA_RAM_TOUCH_RAILS 1\n' + code,
+           ['ok', 'transport', 'firmware', 'id', 'irq', 'fail4', 'fail25', 'late-id', 'late4',
+            'late25', 'mode4', 'mode25', 'selector4', 'selector25'])
 
 # Only suppress selection of the known, unused SMPL_WARN mux in the RAM test.
 adapter = (kernel / 'drivers/i2c/busses/i2c-shiba-acpm.c').read_text()
@@ -191,4 +246,4 @@ int main(int argc, char **argv)
 }
 """
 irq['run'](pin, ['ok', 'extra', 'multi', 'state', 'group', 'pin', 'two', 'first', 'second'])
-print('Passed direct and MFD ID read windows, terminal error checks and SMPL_WARN guards.')
+print('Passed ID and supply read windows, terminal error checks and SMPL_WARN guards.')

@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 26):
+        for profile in range(1, 27):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -166,15 +166,56 @@ class BootReleases(unittest.TestCase):
                 with self.subTest(read=read, data=data), self.assertRaises(ValueError):
                     check(data, read, child)
 
+    def test_touch_rails_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False,
+                    power_wake=True, display=True, spi_host=True, acpm_mfd=True)
+        self.assertEqual(version(**base), 25)
+        self.assertEqual(version(**base, touch_rails=True), 26)
+        for flags in (dict(acpm_mfd=False), dict(acpm_mfd=False, acpm_read=True), dict(spi_host=False),
+                      dict(display=False), dict(power_wake=False), dict(device_sleep=False), dict(wlan_stop=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags), touch_rails=True)
+        fragment = ROOT / "pkgs/kernel-ram-sleep/touch-rails.config"
+        self.assertEqual(fragment.read_text().splitlines(), ["CONFIG_SHIBA_RAM_TOUCH_RAILS=y"])
+
+    def test_touch_rails_init(self):
+        check = packer["check_acpm_init"]
+        path = b"/sys/bus/platform/drivers/s2mpg14-regulator/s2mpg14-regulator/shiba_ram_acpm_id\0"
+        id_only = path + b"shiba-ram-init: acpm step=%u id=match"
+        rails = id_only + b" rails=match"
+        check(rails, acpm_read=False, acpm_mfd=True, touch_rails=True)
+        check(id_only, acpm_read=False, acpm_mfd=True)
+        with self.assertRaises(ValueError):
+            check(rails, acpm_read=False, acpm_mfd=True)
+        with self.assertRaises(ValueError):
+            check(id_only, acpm_read=False, acpm_mfd=True, touch_rails=True)
+
+    def test_touch_rails_config(self):
+        verify = packer["verify"]
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            config = build / ".config"
+            for enabled, requested, mfd in ((False, True, True), (True, False, True), (True, True, False)):
+                config.write_text("CONFIG_SHIBA_RAM_TOUCH_RAILS=y\n" if enabled else "")
+                with self.subTest(enabled=enabled, requested=requested, mfd=mfd), self.assertRaisesRegex(
+                        ValueError, "RAM touch rail configuration"):
+                    verify(build, build / "init", power_wake=True, device_sleep=True, display=True,
+                           spi_host=True, acpm_mfd=mfd, touch_rails=requested)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](26)
+            packer["ram_releases"](27)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep26"), last],
+                      [first.replace("sleep13", "sleep27"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

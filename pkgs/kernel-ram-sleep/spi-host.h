@@ -72,9 +72,15 @@ static bool check_spi_host(unsigned int step)
 		for (int i = 0; i < 100 && access(ACPM_ID, F_OK); ++i)
 			usleep(10000);
 #endif
+#ifdef SHIBA_RAM_TOUCH_RAILS
+	if (!read_attr(ACPM_ID, "match rails\n"))
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match rails=match\n", step);
+#else
 	if (!read_attr(ACPM_ID, "match\n"))
 		return false;
 	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match\n", step);
+#endif
 #endif
 	return true;
 }

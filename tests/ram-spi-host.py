@@ -114,27 +114,32 @@ with tempfile.TemporaryDirectory() as folder:
                              + reader + '#include "spi-host.h"')
     probe = root / 'check-acpm'
     for mode, device in (('direct', 'shiba-ram-acpm/acpm_mfd_bus@15500000'),
-                         ('mfd', 's2mpg14-regulator/s2mpg14-regulator')):
+                         ('mfd', 's2mpg14-regulator/s2mpg14-regulator'),
+                         ('rails', 's2mpg14-regulator/s2mpg14-regulator')):
         flags = ['-DSHIBA_RAM_ACPM_READ=1']
-        if mode == 'mfd':
+        if mode != 'direct':
             flags.append('-DSHIBA_RAM_ACPM_MFD=1')
+        if mode == 'rails':
+            flags.append('-DSHIBA_RAM_TOUCH_RAILS=1')
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                         '-fno-sanitize-recover=all', *flags,
                         '-I', source, '-x', 'c', '-', '-o', probe],
                        input=acpm, text=True, check=True)
         attr = drivers / device / 'shiba_ram_acpm_id'
-        attr.parent.mkdir(parents=True)
-        for value in (None, '', 'match', 'match\nx', 'match\n'):
+        attr.parent.mkdir(parents=True, exist_ok=True)
+        attr.unlink(missing_ok=True)
+        for value in (None, '', 'match', 'match\nx', 'match\n', 'match rails', 'match rails\n'):
             if value is not None:
                 attr.write_text(value)
             result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5)
-            valid = value == 'match\n'
+            valid = value == ('match rails\n' if mode == 'rails' else 'match\n')
             assert result.returncode == (0 if valid else 1), result
             events = result.stdout.splitlines()
             if valid:
+                suffix = ' rails=match' if mode == 'rails' else ''
                 assert events == [line for step in range(3) for line in (
                     f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0',
-                    f'<5>shiba-ram-init: acpm step={step} id=match')]
+                    f'<5>shiba-ram-init: acpm step={step} id=match{suffix}')]
             else:
                 assert events == ['<5>shiba-ram-init: spi step=0 hosts=1 devices=0',
                                   f'<5>shiba-ram-init: read mismatch /{attr.relative_to(root)}']
