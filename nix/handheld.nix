@@ -192,6 +192,19 @@ rec {
         ${../pkgs/kernel-handheld/verify-embedded.py} normalized.config wlan-client.config .config
     '';
   });
+  # Isolate the installed desktop from radio startup for one powered UFS test.
+  stablePhoshFreezerKernel = stableWlanKeysKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-freezer";
+    postPatch = old.postPatch + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-freezer.patch}
+    '';
+    postConfigure = old.postConfigure + ''
+      cp .config wlan-keys.config
+      bash scripts/config --enable SHIBA_PHOSH_FREEZER_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} wlan-keys.config .config
+    '';
+  });
   wlanAwakeKernel = import ./handheld-v4.nix {
     inherit kernel;
     inherit (import inputs.nixpkgs { system = "aarch64-linux"; }) fetchzip;

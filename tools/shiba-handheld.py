@@ -204,7 +204,7 @@ def verify_stock(audit):
         raise ValueError("Unexpected v4 factory or device tree")
 
 
-def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
+def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False, phosh_freezer=False,
                    reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
@@ -213,11 +213,17 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     base = (kernel / "base.config").read_bytes()
     checked_config = config
     checked_side_keys = side_keys
+    if phosh_freezer:
+        if (not (side_keys and wlan_client and development_root and storage_follow) or
+                wlan_attach or wlan_awake or wlan_freezer or wlan_slab):
+            raise ValueError("Unexpected v4 settings for the Phosh freezer test")
+        phosh = runpy.run_path(str(profile.with_name("verify-phosh-freezer.py")))
+        checked_config = phosh["keys_config"](config)
     if side_keys and wlan_client:
         # Validate the two GPIO settings separately, then check the standard
         # client profile. Keep both driver checks on the actual image below.
         keys = runpy.run_path(str(profile.with_name("verify-wlan-keys.py")))
-        checked_config = keys["client_config"](base, config, checks)
+        checked_config = keys["client_config"](base, checked_config, checks)
         checked_side_keys = False
     checks["verify"](base, checked_config,
                                           maintenance=maintenance, keymint=keymint, keymint_test=keymint_test,
@@ -379,6 +385,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Unexpected USB reconnect driver")
     if not wlan_awake and b"shiba_wifi_awake\0" in raw:
         raise ValueError("Unexpected awake activation")
+    if phosh_freezer and ("dev_attr_ram_idle" in symbols or "shiba_host_restart" in symbols or
+                          b"shiba wlan: radio released" in raw or b"radio cycle=" in raw):
+        raise ValueError("Unexpected DHD restart")
     pktid = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
     if raw.count(b"shiba wlan: pktid ") != int(wlan_awake) or (wlan_awake and pktid not in raw):
         raise ValueError("Unexpected DHD packet IDs")
@@ -401,23 +410,28 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected skb path reader")
     if paths:
         offset("shiba_path_read")
+    phosh_markers = (b"phosh freezer begin host idle\n", b"phosh freezer thawed host idle\n")
+    if (raw.count(b"phosh freezer ") != len(phosh_markers) * int(phosh_freezer) or
+            any(raw.count(marker) != int(phosh_freezer) for marker in phosh_markers)):
+        raise ValueError("Unexpected Phosh freezer markers")
+    freezer = wlan_freezer or phosh_freezer
     for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
                  "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
                  "shiba_ufs_check_freeze"):
-        if (name in symbols) != wlan_freezer:
-            raise ValueError("Unexpected WLAN freezer test")
-        if wlan_freezer:
+        if (name in symbols) != freezer:
+            raise ValueError("Unexpected Phosh freezer test" if phosh_freezer else "Unexpected WLAN freezer test")
+        if freezer:
             offset(name)
-    if (b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" in raw) != wlan_freezer:
+    if (b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" in raw) != freezer:
         raise ValueError("Unexpected UFS freezer observation")
-    if (raw.count(b"shiba-ufs: queues ") != int(wlan_freezer) or
-            (wlan_freezer and b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n" not in raw)):
+    if (raw.count(b"shiba-ufs: queues ") != int(freezer) or
+            (freezer and b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n" not in raw)):
         raise ValueError("Unexpected UFS queue drain")
     retained = b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n"
-    if raw.count(b"shiba-ufs: retained") != int(wlan_freezer) or (wlan_freezer and retained not in raw):
+    if raw.count(b"shiba-ufs: retained") != int(freezer) or (freezer and retained not in raw):
         raise ValueError("Unexpected UFS retained callbacks")
     wlun = b"shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1\n"
-    if raw.count(b"shiba-ufs: wlun") != int(wlan_freezer) or (wlan_freezer and wlun not in raw):
+    if raw.count(b"shiba-ufs: wlun") != int(freezer) or (freezer and wlun not in raw):
         raise ValueError("Unexpected UFS WLUN quiesce")
     if "pm_suspend" in symbols or "suspend_devices_and_enter" in symbols:
         raise ValueError("Unexpected device suspend")
@@ -540,12 +554,14 @@ def write_legacy_kernel(stream, raw):
 
 
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, boot_wifi=False, maintenance=False, keymint=False,
-             keymint_stage=False,
+             keymint_stage=False, phosh_freezer=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
              wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     if wlan_pci_test and (wlan_host or not (development_root and wlan_release_test)):
         raise ValueError("PCI discovery requires the WLAN release profile")
+    if phosh_freezer and (not defer_wifi or boot_wifi):
+        raise ValueError("--phosh-freezer requires --defer-wifi")
     if boot_wifi and (not (side_keys and wlan_client) or defer_wifi):
         raise ValueError("--boot-wifi requires --wlan-keys without --defer-wifi")
     if side_keys and wlan_client and not (defer_wifi or boot_wifi):
@@ -562,6 +578,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
     check_initrd(ramdisk, layout, key, release=release, keymint_stage=keymint_stage, development_root=development_root,
                  auto_reconnect=auto_reconnect or ufs_ready or ufs_geometry or storage_probe or reader)
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
+                         phosh_freezer=phosh_freezer,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
@@ -594,6 +611,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
         cmdline += " pcie_aspm=off"
     if defer_wifi:
         cmdline += " systemd.mask=shiba-wifi-boot.service"
+    if phosh_freezer:
+        cmdline += " shiba.phosh_freezer=1"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -626,6 +645,8 @@ if __name__ == "__main__":
                          help="USB-only Wi-Fi station with private firmware supplied after unlock")
     profile.add_argument("--wlan-keys", action="store_true",
                          help="Stable Wi-Fi client with Power and volume buttons (select --defer-wifi or --boot-wifi)")
+    profile.add_argument("--phosh-freezer", action="store_true",
+                         help="USB-only task freeze and UFS checks on the installed Phosh system (requires --defer-wifi)")
     profile.add_argument("--wlan-awake", action="store_true",
                          help="exercise Wi-Fi hardware restarts on the awake installed root")
     profile.add_argument("--wlan-slab", action="store_true",
@@ -700,7 +721,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.boot_wifi and not args.wlan_keys:
         parser.error("--boot-wifi requires --wlan-keys")
-    if args.wlan_keys:
+    if args.phosh_freezer and not args.defer_wifi:
+        parser.error("--phosh-freezer requires --defer-wifi")
+    if args.wlan_keys or args.phosh_freezer:
         if not (args.defer_wifi or args.boot_wifi):
             parser.error("--wlan-keys requires --defer-wifi or --boot-wifi")
         args.wlan_client = True
@@ -708,7 +731,7 @@ if __name__ == "__main__":
     if args.side_keys or args.gauge:
         args.development_root = True
     if args.defer_wifi and not args.wlan_client:
-        parser.error("--defer-wifi requires --wlan-client or --wlan-keys")
+        parser.error("--defer-wifi requires --wlan-client, --wlan-keys or --phosh-freezer")
     if args.wlan_msi_preflight:
         args.wlan_transport = True
     if args.wlan_slab:
@@ -727,6 +750,7 @@ if __name__ == "__main__":
         parser.error("USB diagnostics require --v4-audit")
     make = build_v4 if args.v4_audit else build
     options = dict(defer_wifi=args.defer_wifi, boot_wifi=args.boot_wifi, maintenance=args.maintenance, keymint=args.keymint,
+                   phosh_freezer=args.phosh_freezer,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,

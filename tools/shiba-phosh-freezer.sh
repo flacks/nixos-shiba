@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# On the paired handset only, after the host verifies the USB trial image.
+# Keep the current Phosh session locked. No radio, system sleep or flash.
+set -euo pipefail
+umask 077
+[[ $EUID == 0 && $# == 0 && $(uname -r) == 7.3.11-shiba-mobile-root1 ]]
+[[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.phosh_freezer=') == shiba.phosh_freezer=1 ]]
+[[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
+grep -Fw 'systemd.mask=shiba-wifi-boot.service' /proc/cmdline >/dev/null
+config=$(zcat /proc/config.gz)
+for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
+    grep -Fxq "CONFIG_$setting=y" <<<"$config"
+done
+if grep -Eq '^CONFIG_(SUSPEND|PM_SLEEP|HIBERNATION|SHIBA_WLAN_FREEZER_TEST)=' <<<"$config"; then
+    exit 1
+fi
+port=/sys/bus/platform/devices/13120000.pcie
+driver=/sys/bus/platform/drivers/shiba-wlan-host
+endpoint=$port/freezer_test
+limit=/sys/power/pm_freeze_timeout
+wd=/sys/class/watchdog/watchdog0
+[[ -w $limit && $(<"$limit") == 20000 ]]
+user=$(systemctl show phosh.service -p User --value)
+uid=$(id -u -- "$user")
+((uid > 0))
+session=$(loginctl list-sessions --no-legend | awk -v id="$uid" '$2==id && $4=="seat0" {print $1}')
+[[ $session =~ ^[[:alnum:]]+$ ]]
+user_cmd=(runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid")
+screensaver() {
+    "${user_cmd[@]}" busctl --address="unix:path=/run/user/$uid/bus" call \
+        org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver "$1"
+}
+guard() {
+    [[ $(systemctl is-system-running) == running ]]
+    [[ $(systemctl show -p LoadState --value shiba-wifi-boot.service) == masked ]]
+    [[ ! -e /sys/class/net/wlan0 && ! -e /run/shiba-station/online ]]
+    [[ -d /sys/bus/pci/devices ]]
+    if compgen -G '/sys/bus/pci/devices/*' >/dev/null; then
+        exit 1
+    fi
+    [[ -r /sys/power/state && -z $(</sys/power/state) ]]
+    [[ $(</sys/bus/platform/devices/13200000.ufs/shiba_storage_ready) == closed ]]
+    [[ $(</sys/class/block/sda/ro) == 0 ]]
+    for disk in sdb sdc sdd; do
+        [[ $(<"/sys/class/block/$disk/ro") == 1 ]]
+    done
+    [[ $(findmnt -rn -O rw -o SOURCE,FSTYPE /) == '/dev/mapper/mobile-root ext4' ]]
+    [[ $(findmnt -rn -o SOURCE,FSTYPE -T /var/tmp) == '/dev/mapper/mobile-root ext4' ]]
+    [[ $(<"$wd/state") == active && $(<"$wd/timeout") == 60 && $(<"$wd/nowayout") == 1 ]]
+    systemctl is-active --quiet phosh.service
+    [[ $(loginctl show-session "$session" -p Type --value) == wayland ]]
+    [[ $(loginctl show-session "$session" -p Active --value) == yes ]]
+}
+desktop() {
+    local service info
+    for service in mobi.phosh.Shell.service mobi.phosh.OSK.service; do
+        info=$("${user_cmd[@]}" systemctl --user show "$service" -p ActiveState -p MainPID -p NRestarts) || return 1
+        grep -Fxq ActiveState=active <<<"$info" || return 1
+        grep -Eq '^MainPID=[1-9][0-9]*$' <<<"$info" || return 1
+        printf '%s\n' "$info"
+    done
+}
+guard
+# The normal station service also binds the platform driver. With it
+# masked we need just the explicit channel 1 probe. Leave link untouched.
+[[ -d $driver && ! -e $port/driver && ! -L $port/driver ]]
+[[ $(<"$port/driver_override") == '(null)' && $(<"$port/waiting_for_supplier") == 0 ]]
+printf 'shiba-wlan-host\n' >"$port/driver_override"
+printf '13120000.pcie\n' >/sys/bus/platform/drivers_probe
+[[ $port/driver -ef $driver && -w $endpoint ]]
+screensaver Lock
+for ((i=0; i<20; i++)); do
+    [[ $(screensaver GetActive) == 'b true' ]] && break
+    sleep 0.25
+done
+[[ $(screensaver GetActive) == 'b true' ]]
+initial=$(desktop)
+dir=$(mktemp -d /var/tmp/shiba-freezer.XXXXXXXX)
+restore=0
+cleanup() {
+    if ((restore)); then
+        printf '20000\n' >"$limit"
+    fi
+    rm -f -- "$dir/before" "$dir/after"
+    rmdir -- "$dir"
+}
+trap cleanup EXIT
+write_probe() {
+    dd if=/dev/urandom of="$1" bs=4096 count=64 conv=excl,fsync status=none || return 1
+    sha256sum <"$1"
+}
+direct() {
+    dd if="$1" bs=4096 iflag=direct status=none | sha256sum
+}
+digest=$(write_probe "$dir/before")
+[[ $(direct "$dir/before") == "$digest" ]]
+echo "Locked desktop and initial direct read verified"
+# Leave the watchdog under PID 1's control, including during the test.
+for ((i=0; i<36; i++)); do
+    read -r before <"$wd/timeleft"
+    ((before >= 55)) && break
+    sleep 1
+done
+((before >= 55))
+sync
+read -r before <"$wd/timeleft"
+((before >= 52))
+restore=1
+printf '2000\n' >"$limit"
+[[ $(<"$limit") == 2000 ]]
+printf 'freeze\n' >"$endpoint"
+read -r after <"$wd/timeleft"
+printf '20000\n' >"$limit"
+[[ $(<"$limit") == 20000 ]]
+restore=0
+((after > 30 && after < before))
+[[ $(direct "$dir/before") == "$digest" ]]
+digest=$(write_probe "$dir/after")
+[[ $(direct "$dir/after") == "$digest" ]]
+guard
+[[ $port/driver -ef $driver ]]
+current=$(desktop)
+[[ $initial == "$current" && $(screensaver GetActive) == 'b true' ]]
+echo "Same locked shell and keyboard, both direct reads and post-thaw write verified"
+for ((i=0; i<36; i++)); do
+    read -r left <"$wd/timeleft"
+    ((left > after)) && break
+    sleep 1
+done
+((left > after))
+printf 'Watchdog seconds before=%d after=%d reloaded=%d\n' "$before" "$after" "$left"

@@ -381,6 +381,94 @@ The operator unlocked with the same password after reboot. This
 checks display wake with Linux awake. It does not exercise system
 suspend.
 
+## Freezing the installed Phosh session
+
+The [RAM wake test](ram-sleep.md#power-wake-with-touch-and-usb) leaves
+the installed system offline. This separate USB trial runs Phosh from
+the writable encrypted root. It tests whether userspace and kernel
+threads can freeze, the storage queues can drain and the same locked
+desktop can resume. The UFS link stays active. The kernel keeps Wi-Fi
+off until reboot. System sleep and CPU hotplug remain disabled.
+
+Use the private inputs and pinned SSH connection from the side-key
+test. Save work first. Keep USB data and serial attached, record serial
+from before boot and retain the working B image. A failed test on a
+mounted root may need a hardware restart.
+
+```bash
+set -euo pipefail
+umask 077
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshFreezerKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-freezer "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-freezer --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-freezer.img"
+```
+
+The Nix build applies the changes from linux-shiba
+`091f6c6938dc53f29fe9d71297f04217eae6f7d8` to the pinned side-key
+kernel so the normal B build and its paired station profile stay unchanged.
+Only `FREEZER`, `SHIBA_UFS_FREEZER_TEST` and `SHIBA_PHOSH_FREEZER_TEST`
+are added to its enabled settings. Check the embedded initrd against
+the known-good B build. Use only a temporary fastboot boot of the
+verified image. Check the USB route, fresh boot ID, kernel configuration
+and build ID against that image before running the following once.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py "$capture"
+```
+
+With the Wi-Fi service masked, the runner binds the platform driver
+on PCIe channel 1 to expose the test control. It requires an empty PCI
+bus and leaves the link down. It locks Phosh, writes a disposable file
+on the encrypted root and waits for a fresh watchdog interval. After
+syncing, it sets a two-second timeout per freezer stage. The kernel
+allows one attempt.
+It drains four data queues and the device well-known LUN, exercises the
+powered UFS suspend and resume callbacks, then watches for commands
+with the queues open for six seconds. The runner restores the previous
+timeout, verifies both old and new data with direct reads, checks the
+shell and keyboard process IDs and waits for another watchdog reload
+from PID 1. Keep the private capture out of Git.
+
+Check the serial report before rebooting. Return to B with a normal
+restart. Verify automatic unlock, Phosh, Wi-Fi and the saved boot ranges.
+For host-only regression tests, use the matching Linux worktree.
+
+```bash
+python3 -IB tests/phosh-freezer-host.py "$linux"
+python3 -IB tests/wlan-ufs-freezer.py "$linux"
+python3 -IB tests/phosh-freezer-runner.py
+python3 -IB tests/phosh-freezer-unit.py
+```
+
+### Pixel 8 result
+
+On December 29, the first preflight found the driver unbound and
+stopped before the freeze. After the explicit probe on the same boot,
+userspace and freezable kernel threads each froze in 2 ms. All four
+data queues and the device management queue resumed. Linux counted
+zero SCSI, management, task management or UIC commands while observing
+the open queues. The two watchdog samples were 6,062 ms apart and
+showed 59 then 52 seconds remaining. PID 1 reloaded it to 59 seconds.
+
+The original locked shell and keyboard processes stayed active.
+The runner verified the original file and a fresh write after thaw.
+USB SSH echoed 1 MiB both before and after the test. The normal
+restart restored automatic unlock and Wi-Fi on B. All 36 boot ranges
+matched. This run did not enter system sleep or measure power savings.
+
+The workstation's default DHCP rule left the newly enumerated USB
+interface without the required address on the trial and first return.
+After applying the temporary [host rule](handheld.md#host-addressing)
+on the Pixel's port, a second normal B boot brought SSH back unaided.
+The 1 MiB USB echo, Wi-Fi DNS and HTTPS, and all 36 ranges passed again.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

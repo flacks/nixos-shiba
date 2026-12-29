@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Verify one handheld UFS freezer test. Never print private UART lines."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+
+HERE = Path(__file__).resolve().parent
+WDT = runpy.run_path(str(HERE.parent / "tools/shiba_watchdog_trace.py"))
+PREFIX = re.compile("^" + WDT["PRINTK_PREFIX"])
+CMD = "Kernel command line: "
+FLAG = "shiba.phosh_freezer=1"
+KERNEL = "Linux version 7.3.11-shiba-mobile-root1"
+HOST = "shiba-wlan-host 13120000.pcie: phosh freezer "
+PING = "SHIBA_WDT_PING_WRITE"
+SAMPLE = "SHIBA_WDT_SAMPLE"
+HANDOFF = "watchdog: watchdog0: watchdog did not stop!"
+FAILURE = re.compile(
+    r"Kernel panic|Internal error:|WARNING: CPU:|\bOops:|\bBUG[ :]|Call trace:|"
+    r"I/O error|EXT4-fs (?:error|warning)|(?:ufs|scsi).*(?:timed out|failed|error:)|"
+    r"watchdog.*(?:expired|did not stop)|PM: suspend (?:entry|exit)|"
+    r"task freezer cycle=|shiba wlan: activation started|BCM4398 online", re.I)
+FREEZER = re.compile(r"phosh freezer |shiba-ufs: |Freezing (?:user space|remaining freezable)|"
+                     r"OOM killer (?:disabled|enabled)|Restarting (?:tasks:|kernel threads)")
+FAULT = re.compile(r"\b(?:warn(?:ing)?|error|failed|failure|timeout|timed out|aborted)\b|"
+                   r"reboot:|watchdog.*(?:stop|expire)", re.I)
+
+
+class Rejected(ValueError):
+    """Only fixed diagnostics are safe to display."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Rejected(reason)
+
+
+def boot(raw):
+    # Adjacent installed boots can have the exact same uname. The kernel may
+    # wrap its command line over multiple printk records, each with CMD.
+    lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
+             raw.decode(errors="replace").split("\n")[:-1]]
+    flags = [(i, word) for i, line in enumerate(lines) if line.startswith(CMD)
+             for word in line[len(CMD):].split() if word.startswith("shiba.phosh_freezer=")]
+    require(len(flags) == 1 and flags[0][1] == FLAG, "Missing or ambiguous freezer boot option")
+    index = flags[0][0]
+    banners = [i for i, line in enumerate(lines) if line.startswith("Linux version ")]
+    start = max((i for i in banners if i < index), default=-1)
+    end = next((i for i in banners if i > index), len(lines))
+    require(start >= 0 and (lines[start] + " ").startswith(KERNEL + " "), "Wrong kernel release")
+    require(not start or lines[start - 1] != lines[start], "Duplicate kernel banner")
+    commands = [line for line in lines[start:end] if line.startswith(CMD)]
+    require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
+            "Incomplete or repeated kernel command line")
+    require(not any("SHIBA_WDT_" in line for line in lines[start:index]),
+            "Watchdog event before kernel command line")
+    return lines[start:end], index - start
+
+
+def watchdog(lines, begin, thaw):
+    events = [(i, *WDT["record"](line)) for i, line in enumerate(lines) if "SHIBA_WDT_" in line]
+    require(all(tag in (PING, SAMPLE) for _, tag, _ in events), "Watchdog clock unavailable")
+    require(all(a[2]["boottime_ns"] < b[2]["boottime_ns"] for a, b in zip(events, events[1:])),
+            "Repeated or out-of-order watchdog records")
+    before = [e for e in events if e[0] < begin]
+    after = [e for e in events if e[0] > thaw]
+    # The stage 1 feeder closes a nowayout watchdog. Require a matching
+    # active reload at close and the subsequent PID 1 takeover before testing.
+    handoff = [i for i, line in enumerate(lines[:begin]) if line == HANDOFF]
+    if handoff:
+        require(len(handoff) == 1, "Unexpected watchdog close")
+        pings = [(i, p) for i, tag, p in before if tag == PING]
+        prior = [p for i, p in pings if i < handoff[0]]
+        following = [p for i, p in pings if i > handoff[0]]
+        require(prior and len(following) >= 2, "Incomplete watchdog handoff")
+        a, b, c = prior[-1], following[0], following[1]
+        require(a["pid"] == b["pid"] > 1 and c["pid"] == 1 and
+                a["sequence"] + 2 == b["sequence"] + 1 == c["sequence"] and
+                all(p["active"] == 1 and p["timeout"] == 60 and p["reload"] == 65455
+                    for p in (a, b, c)) and c["boottime_ns"] - a["boottime_ns"] < 60_000_000_000,
+                "Unverified watchdog handoff")
+    require(len(events) == len(before) + len(after) and before and after and
+            before[-1][1] == after[0][1] == SAMPLE, "Missing or interrupted watchdog measurements")
+    # systemd pings independently. Accept earlier timeleft polling and later
+    # observations, but only use the closest samples bracketing the freezer.
+    first = next((p for _, tag, p in reversed(before) if tag == PING), None)
+    last = next((p for _, tag, p in after if tag == PING), None)
+    for ping in (first, last):
+        require(ping and ping["pid"] == ping["active"] == 1 and ping["reload"] == 65455 and
+                ping["timeout"] == 60 and ping["max_hw_ms"] == 60000 and ping["min_hw_ms"] == 0,
+                "Missing active 60-second PID 1 reload")
+    require(0 < first["sequence"] == last["sequence"] - 1, "Nonconsecutive watchdog reloads")
+    # A complete recording may also include PID 1 moving to the exitrd
+    # and rebooting. Each such close must immediately feed the watchdog.
+    for i in range(begin, len(lines)):
+        if lines[i] != HANDOFF:
+            continue
+        following = next((p for j, tag, p in after if j == i + 1 and tag == PING), None)
+        require(following and following["pid"] == following["active"] == 1 and
+                following["boottime_ns"] > last["boottime_ns"] and
+                following["timeout"] == 60 and following["reload"] == 65455 and
+                any(s.startswith("systemd-shutdown[1]: ") for s in lines[thaw:i+3]) and
+                "reboot: Restarting system" in lines[i + 2:], "Unexpected watchdog close")
+    pre, post = before[-1][2], after[0][2]
+    for sample, minimum in ((pre, 52), (post, 31)):
+        require(sample["pid"] and sample["valid"] and sample["frequency"] == 24576000 and
+                sample["control"] == 0x0001af39 and 0 < sample["count"] <= 65455 and
+                minimum <= sample["timeleft"] == sample["count"] * 176 * 128 // 24576000,
+                "Watchdog sample invalid or too low")
+    delta = post["boottime_ns"] - pre["boottime_ns"]
+    require(6_000_000_000 <= delta < 15_000_000_000 and
+            last["boottime_ns"] - first["boottime_ns"] < 60_000_000_000,
+            "Invalid watchdog interval")
+    expected = delta * 24576000 / (176 * 128 * 1_000_000_000)
+    require(abs(pre["count"] - post["count"] - expected) <= 3,
+            "Watchdog did not count down continuously")
+    return dict(watchdog_before_s=pre["timeleft"], watchdog_after_s=post["timeleft"],
+                watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
+
+
+def report(raw):
+    lines, cmd = boot(raw)
+    require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
+            "Unexpected kernel or radio event")
+    records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
+    require(len(records) == 15 and records[0][0] > cmd, "Missing or repeated freezer records")
+    begin, thaw = records[0][0], records[-1][0]
+    require(not any(FAULT.search(line) for line in lines[begin:thaw]),
+            "Error during storage or task freeze")
+    events = iter(line for _, line in records)
+
+    def expect(text):
+        require(next(events) == text, "Unexpected freezer record or order")
+
+    def stage(name):
+        expect("Freezing " + name)
+        match = re.fullmatch(r"Freezing " + name + r" completed \(elapsed ([0-2])\.([0-9]{3}) seconds\)",
+                             next(events))
+        require(match, "Missing task freeze completion")
+        return int(match[1]) * 1000 + int(match[2])
+
+    expect(HOST + "begin host idle")
+    user_ms = stage("user space processes")
+    expect("OOM killer disabled.")
+    kernel_ms = stage("remaining freezable tasks")
+    expect("shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1")
+    expect("shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1")
+    expect("shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4")
+    totals = re.fullmatch("shiba-ufs: totals" + "".join(
+        f" {name}=(?P<{name}>0|[1-9][0-9]{{0,19}})" for name in ("scsi", "mgmt", "tm", "uic")),
+        next(events))
+    require(totals and int(totals["scsi"]) and all(int(x) < 2**64 for x in totals.groups()),
+            "Invalid UFS totals")
+    expect("shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0")
+    expect("OOM killer enabled.")
+    expect("Restarting tasks: Starting")
+    expect("Restarting tasks: Done")
+    expect(HOST + "thawed host idle")
+    samples = watchdog(lines, begin, thaw)
+    require(samples["watchdog_sample_ms"] >= 6000 + user_ms + kernel_ms,
+            "Watchdog interval shorter than freezer stages")
+    return dict(user_freeze_ms=user_ms, kernel_freeze_ms=kernel_ms,
+                ufs_retained_cycles=1, ufs_queues=4, ufs_wlun=1, ufs_frozen_commands=0,
+                ufs_totals={name: int(value) for name, value in totals.groupdict().items()},
+                **samples)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(report(args.capture.read_bytes()), sort_keys=True))
+    except Rejected as exc:
+        parser.error(str(exc))
+    except (ValueError, OSError):
+        parser.error("Cannot read capture or malformed watchdog record")

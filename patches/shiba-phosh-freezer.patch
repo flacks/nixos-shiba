@@ -1,0 +1,138 @@
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -403,0 +404,16 @@
++config SHIBA_PHOSH_FREEZER_TEST
++	bool "One Shiba task freeze with the installed desktop and Wi-Fi off"
++	depends on SHIBA_WLAN_CLIENT && !SHIBA_WLAN_CLIENT_PREFLIGHT && !SHIBA_WLAN_AWAKE_TEST
++	depends on SHIBA_DEVELOPMENT_UNLOCK && SHIBA_UFS_ROOT_WRITE && !SHIBA_SLOT_CONFIRM
++	depends on SHIBA_USB_RECONNECT && SHIBA_BOOTLOADER_REBOOT && !MODULES
++	depends on PM && !PM_SLEEP && !HOTPLUG_CPU && !CGROUP_FREEZER
++	select FREEZER
++	help
++	  Test the userspace and kernel freezers once on a temporary USB
++	  boot. Refuse Wi-Fi startup for this whole boot. Exercise the UFS
++	  queues and callbacks with the controller powered and the link
++	  active. Leave disabled on the normal installed system.
++
++config SHIBA_UFS_FREEZER_TEST
++	def_bool SHIBA_WLAN_FREEZER_TEST || SHIBA_PHOSH_FREEZER_TEST
++
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -5 +5 @@
+-#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
++#if defined(CONFIG_SHIBA_UFS_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
+@@ -65,0 +66,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
++	bool freeze_attempted;
++#endif
+@@ -756,0 +760,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
++	if (of_machine_is_compatible("google,ZUMA SHIBA"))
++		return -EOPNOTSUPP;
++#endif
+@@ -906 +913 @@
+-#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
++#if defined(CONFIG_SHIBA_UFS_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
+@@ -936,0 +944,14 @@
++#ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
++/* No cold start, including while the driver mutex is dropped for thaw. */
++static bool shiba_phosh_host_idle(struct device *dev, struct shiba_host *h)
++{
++	u32 word;
++
++	return !h->closing && !shiba_host_active(h) && !h->link.attempted &&
++	       !h->link.port && !h->link.ufs && !h->root && !h->child &&
++	       !h->client && !h->master_attempted && !h->fault && !h->quarantined &&
++	       !irq_find_matching_host(dev->of_node, DOMAIN_BUS_PCI_MSI) &&
++	       !shiba_wlan_check(to_platform_device(dev), &word) && word == SHIBA_PHY_ISOLATED;
++}
++#endif
++
+@@ -949,0 +971,16 @@
++#ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
++	mutex_lock(&h->lock);
++	if (h->freeze_attempted || !shiba_phosh_host_idle(dev, h))
++		goto out;
++	h->freeze_attempted = true;
++	mutex_unlock(&h->lock);
++
++	dev_info(dev, "phosh freezer begin host idle\n");
++	ret = shiba_freeze_tasks();
++
++	mutex_lock(&h->lock);
++	if (!ret && !shiba_phosh_host_idle(dev, h))
++		ret = -EIO;
++	if (!ret)
++		dev_info(dev, "phosh freezer thawed host idle\n");
++#else
+@@ -972,0 +1010 @@
++#endif
+@@ -982 +1020 @@
+-#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
++#if defined(CONFIG_SHIBA_UFS_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -296 +296 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -2609 +2609 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -2776 +2776 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -8201 +8201 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -11385 +11385 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -11389 +11389 @@
+-#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_SHIBA_WLAN_FREEZER_TEST)
++#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_SHIBA_UFS_FREEZER_TEST)
+@@ -11399 +11399 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -11431 +11431 @@
+-	if (phase && !IS_ENABLED(CONFIG_SHIBA_WLAN_FREEZER_TEST))
++	if (phase && !IS_ENABLED(CONFIG_SHIBA_UFS_FREEZER_TEST))
+@@ -11563 +11563 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -11572,2 +11572,2 @@
+-	    IS_ENABLED(CONFIG_SHIBA_WLAN_FREEZER_TEST)) {
+-#ifndef CONFIG_SHIBA_WLAN_FREEZER_TEST
++	    IS_ENABLED(CONFIG_SHIBA_UFS_FREEZER_TEST)) {
++#ifndef CONFIG_SHIBA_UFS_FREEZER_TEST
+@@ -11614 +11614 @@
+-	    IS_ENABLED(CONFIG_SHIBA_WLAN_FREEZER_TEST)) {
++	    IS_ENABLED(CONFIG_SHIBA_UFS_FREEZER_TEST)) {
+@@ -11640 +11640 @@
+-	if (!ret || IS_ENABLED(CONFIG_SHIBA_WLAN_FREEZER_TEST))
++	if (!ret || IS_ENABLED(CONFIG_SHIBA_UFS_FREEZER_TEST))
+@@ -11729 +11729 @@
+-#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_SHIBA_WLAN_FREEZER_TEST)
++#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_SHIBA_UFS_FREEZER_TEST)
+@@ -11746 +11746 @@
+-	    IS_ENABLED(CONFIG_SHIBA_WLAN_FREEZER_TEST)) {
++	    IS_ENABLED(CONFIG_SHIBA_UFS_FREEZER_TEST)) {
+@@ -11786 +11786 @@
+-	    IS_ENABLED(CONFIG_SHIBA_WLAN_FREEZER_TEST)) {
++	    IS_ENABLED(CONFIG_SHIBA_UFS_FREEZER_TEST)) {
+@@ -11813 +11813 @@
+-#endif /* CONFIG_PM_SLEEP || CONFIG_SHIBA_WLAN_FREEZER_TEST */
++#endif /* CONFIG_PM_SLEEP || CONFIG_SHIBA_UFS_FREEZER_TEST */
+@@ -11815 +11815 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+--- a/include/linux/soc/samsung/shiba-ufs.h
++++ b/include/linux/soc/samsung/shiba-ufs.h
+@@ -28 +28 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -1175 +1175 @@
+-#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST
++#ifdef CONFIG_SHIBA_UFS_FREEZER_TEST

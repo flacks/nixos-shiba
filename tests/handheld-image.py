@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
+profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys", "--phosh-freezer",
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
@@ -20,9 +20,11 @@ vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
 slab = mode == "--wlan-slab"
-freezer = mode == "--wlan-freezer" or slab
-awake = mode == "--wlan-awake" or freezer
-wlan_keys = mode == "--wlan-keys"
+phosh_freezer = mode == "--phosh-freezer"
+wlan_freezer = mode == "--wlan-freezer" or slab
+freezer = wlan_freezer or phosh_freezer
+awake = mode == "--wlan-awake" or wlan_freezer
+wlan_keys = mode == "--wlan-keys" or phosh_freezer
 client = mode == "--wlan-client" or wlan_keys or attach or awake
 host = mode == "--wlan-host" or transport or client
 release = mode == "--wlan-release-test" or pci_test
@@ -51,7 +53,7 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wif
     if profile and profile != "--v4":
         cmd.append(profile)
     if defer_wifi is None:
-        defer_wifi = profile == "--wlan-keys"
+        defer_wifi = profile in ("--wlan-keys", "--phosh-freezer")
     if defer_wifi:
         cmd.append("--defer-wifi")
     if boot_wifi:
@@ -82,6 +84,11 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "unrecognized arguments: --b", profile="--wlan-keys", defer_wifi=False, extra=("--b",))
         pack(dest, "--boot-wifi requires --wlan-keys", profile="--wlan-client", boot_wifi=True)
         pack(dest, "not allowed with argument", profile="--wlan-keys", defer_wifi=True, boot_wifi=True)
+        pack(dest, "--phosh-freezer requires --defer-wifi", profile="--phosh-freezer", defer_wifi=False)
+        pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-freezer", defer_wifi=False, boot_wifi=True)
+        pack(dest, "not allowed with argument", profile="--phosh-freezer", extra=("--wlan-keys",))
+        if phosh_freezer:
+            pack(dest, "Unexpected v4 settings", profile="--wlan-keys", defer_wifi=False, boot_wifi=True)
         if wlan_keys:
             pack(dest, "Unexpected v4 settings", profile="--wlan-client", defer_wifi=True)
         elif profile_name == "--wlan-client":
@@ -189,8 +196,7 @@ with tempfile.TemporaryDirectory() as tmp:
             pack(dest, error, kernel=altered)
             for name in ("Image", "Image.sha256"):
                 shutil.copyfile(kernel / name, altered / name)
-        # The SLUB variant shares the freezer controls but bypasses the ordinary
-        # per-CPU allocator. Only the ordinary freezer exposes the path reader.
+        # The path reader is exclusive to the WLAN freezer without SLUB checks.
         paths = profile_name == "--wlan-freezer"
         marker = b"shiba_skb_path\0"
         image = (kernel / "Image").read_bytes()
@@ -345,17 +351,28 @@ with tempfile.TemporaryDirectory() as tmp:
                 for option in ("PCIE_DW_HOST", "SHIBA_WLAN_MSI", "SHIBA_WLAN_DMA_PREFLIGHT",
                                "SHIBA_WLAN_MSI_PREFLIGHT", "SHIBA_BCM4398", "SHIBA_WLAN_CLIENT",
                                "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET",
-                               "SHIBA_WLAN_FREEZER_TEST", "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
+                               "SHIBA_WLAN_FREEZER_TEST", "SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST",
+                               "SHIBA_RAM_WLAN_RESTART",
+                               "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
                                "SLUB_DEBUG", "SLUB_DEBUG_ON"):
                     line = f"CONFIG_{option}=y\n"
                     altered_config = config.replace(line, "") if line in config else config + "\n" + line
                     (altered / "config").write_text(altered_config)
                     pack(dest, "Unexpected v4 settings", kernel=altered)
+                if phosh_freezer:
+                    for option in ("SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST", "FREEZER"):
+                        (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
+                        pack(dest, "Unexpected v4 settings", kernel=altered)
                 if slab:
                     for command in ("slab_debug=F", "slab_debug=F,kmalloc-4k"):
                         (altered / "config").write_text(config.replace("slab_debug=F,kmalloc-2k", command))
                         pack(dest, "Unexpected v4 settings", kernel=altered)
                 shutil.copyfile(kernel / "config", altered / "config")
+                if phosh_freezer:
+                    for name in ("dev_attr_ram_idle", "shiba_host_restart"):
+                        wrong = symbols + [f"{base} t {name}"]
+                        (altered / "System.map").write_text("\n".join(wrong) + "\n")
+                        pack(dest, "Unexpected DHD restart", kernel=altered)
                 for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
                              "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
                              "shiba_ufs_check_freeze"):
@@ -363,7 +380,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     if not freezer:
                         wrong.append(f"{base} t {name}")
                     (altered / "System.map").write_text("\n".join(wrong) + "\n")
-                    pack(dest, "Unexpected WLAN freezer test", kernel=altered)
+                    pack(dest, "Unexpected Phosh freezer test" if phosh_freezer else "Unexpected WLAN freezer test",
+                         kernel=altered)
                 for name in ("pm_suspend", "suspend_devices_and_enter"):
                     wrong = symbols + [f"{base} t {name}"]
                     (altered / "System.map").write_text("\n".join(wrong) + "\n")
@@ -417,6 +435,12 @@ with tempfile.TemporaryDirectory() as tmp:
             markers.append((batch, "Unexpected DHD RX batch"))
             slab_marker = b"slab_debug=F,kmalloc-2k"
             markers.append((slab_marker, "Unexpected WLAN slab checks"))
+            phosh_markers = (b"phosh freezer begin host idle\n", b"phosh freezer thawed host idle\n")
+            markers.extend((marker, "Unexpected Phosh freezer markers") for marker in phosh_markers)
+            if phosh_freezer:
+                markers.append((b"phosh freezer unknown\n", "Unexpected Phosh freezer markers"))
+                markers.append((b"shiba wlan: radio released", "Unexpected DHD restart"))
+                markers.append((b"radio cycle=%u irq=1 drained=1 restored=1", "Unexpected DHD restart"))
             if awake:
                 markers.append((drain.replace(b"errors=", b"status="), "Unexpected DHD packet drain"))
                 markers.append((pktid.replace(b"errors=", b"status="), "Unexpected DHD packet IDs"))
@@ -441,6 +465,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 if ((host and marker in (b"shiba-wlan-host\0", b"shiba-wlan-clocks\0", b"shiba-wlan-elbi\0")) or
                         (side_keys and marker == b"gpio-keys\0") or
                         (wlan_keys and marker == keys_policy) or
+                        (phosh_freezer and marker in phosh_markers) or
                         (awake and marker in (drain, pktid, batch)) or
                         (slab and marker == slab_marker) or
                         error.startswith("Missing DHD") or
@@ -562,7 +587,9 @@ with tempfile.TemporaryDirectory() as tmp:
         command = dest.read_bytes()[44:1580].split(b"\0")[0].split()
         masks = [x for x in command if x.startswith(b"systemd.mask=")]
         assert masks == ([b"systemd.mask=shiba-wifi-boot.service"] if wlan_keys else [])
-        if wlan_keys:
+        markers = [x for x in command if x.startswith(b"shiba.phosh_freezer=")]
+        assert markers == ([b"shiba.phosh_freezer=1"] if phosh_freezer else [])
+        if profile_name == "--wlan-keys":
             startup = work / "startup.img"
             pack(startup, defer_wifi=False, boot_wifi=True)
             suffix = b" systemd.mask=shiba-wifi-boot.service"

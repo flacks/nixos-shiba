@@ -14,9 +14,6 @@ import tempfile
 
 
 MODEL = Path(__file__).resolve().with_name("wlan-reference") / "ufs-freezer-model.c"
-GUARD = "#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST"
-
-
 def normalized(text):
     return " ".join(re.sub(r"/\*.*?\*/", " ", text, flags=re.S).split())
 
@@ -28,7 +25,7 @@ def function(source, name):
     return match[0]
 
 
-def check_hooks(source):
+def check_hooks(source, guard):
     # The host model supplies counters. Check the actual writers separately
     # at their submission sites, inside the locks taken by the sampler.
     def body(name):
@@ -42,18 +39,18 @@ def check_hooks(source):
     xfer = body("ufshcd_send_command").split("if (hba->mcq_enabled)", 1)[1]
     single = xfer.split("} else {", 1)[1]
     under_lock(single, "spin_lock_irqsave(&hba->outstanding_lock, flags);",
-               f"__set_bit(tag, &hba->outstanding_reqs); {GUARD} "
+               f"__set_bit(tag, &hba->outstanding_reqs); {guard} "
                "if (ufshcd_is_scsi_cmd(cmd)) hba->shiba_submitted.scsi++; "
                "else hba->shiba_submitted.mgmt++; #endif "
                "ufshcd_writel(hba, 1 << tag, REG_UTP_TRANSFER_REQ_DOOR_BELL);")
     tm = body("__ufshcd_issue_tm_cmd")
     under_lock(tm, "spin_lock_irqsave(host->host_lock, flags);",
-               f"__set_bit(task_tag, &hba->outstanding_tasks); {GUARD} "
+               f"__set_bit(task_tag, &hba->outstanding_tasks); {guard} "
                "hba->shiba_submitted.tm++; #endif")
     assert tm.index("shiba_submitted.tm++") < tm.index("REG_UTP_TASK_REQ_DOOR_BELL")
     uic = body("ufshcd_dispatch_uic_cmd")
     under_lock(uic, "lockdep_assert_held(&hba->uic_cmd_mutex);",
-               f"hba->active_uic_cmd = uic_cmd; {GUARD} hba->shiba_submitted.uic++; #endif")
+               f"hba->active_uic_cmd = uic_cmd; {guard} hba->shiba_submitted.uic++; #endif")
     assert uic.index("shiba_submitted.uic++") < uic.index("REG_UIC_COMMAND);")
     # The model observes lock acquisition and release, but field reads have
     # no hook. Require the callback's sole bitmap read between these locks.
@@ -64,23 +61,23 @@ def check_hooks(source):
     assert normalized(source).count("shiba_submitted") == 6
 
 
-def prepare(kernel, work):
+def prepare(kernel, work, guard):
     header = (kernel / "include/ufs/ufshcd.h").read_text()
     api = (kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text()
-    assert f"{GUARD} int shiba_ufs_check_freeze(void); #endif" in normalized(api)
+    assert f"{guard} int shiba_ufs_check_freeze(void); #endif" in normalized(api)
     start = header.index("struct shiba_ufs_counts {")
     end = header.index("} shiba_submitted;", start) + len("} shiba_submitted;")
-    assert f"{GUARD} {normalized(header[start:end])} #endif" in normalized(header)
+    assert f"{guard} {normalized(header[start:end])} #endif" in normalized(header)
     (work / "counts.h").write_text(header[start:end] + "\n")
 
     # Include both production busy predicates and the configuration guard.
     core = kernel / "drivers/ufs/core"
     source = (core / "ufshcd.c").read_text()
-    check_hooks(source)
+    check_hooks(source, guard)
     start = source.index("static bool ufshcd_has_pending_tasks(")
     end = source.index("static const struct ufs_dev_quirk ufs_fixups[]", start)
     checks = normalized(source[start:end])
-    assert f"{GUARD} static int shiba_ufs_sample(" in checks
+    assert f"{guard} static int shiba_ufs_sample(" in checks
     assert (checks.index('#include "shiba-ufs-queues.h"') <
             checks.index("int shiba_ufs_check_freeze(") < checks.index("#endif"))
     shutil.copyfile(core / "shiba-ufs-queues.h", work / "shiba-ufs-queues.h")
@@ -89,7 +86,7 @@ def prepare(kernel, work):
     # Keep the actual branch selection and error unwinding, including the
     # WLUN check. Host tests must never call a generic power transition.
     owner = "static struct task_struct *shiba_ufs_callback_owner;"
-    assert f"{GUARD} {owner} #endif" in normalized(source)
+    assert f"{guard} {owner} #endif" in normalized(source)
     (work / "owner.h").write_text(owner + "\n")
     callbacks = ("ufshcd_upiu_wlun_to_scsi_wlun", "is_device_wlun",
                  "shiba_ufs_retained", "ufshcd_wl_suspend", "ufshcd_wl_resume",
@@ -114,12 +111,17 @@ def main():
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     cc = shlex.split(os.environ.get("HOSTCC", "cc"))
+    config = normalized((args.kernel / "drivers/soc/samsung/Kconfig").read_text())
+    option = "CONFIG_SHIBA_WLAN_FREEZER_TEST"
+    if "config SHIBA_PHOSH_FREEZER_TEST" in config:
+        assert "config SHIBA_UFS_FREEZER_TEST def_bool SHIBA_WLAN_FREEZER_TEST || SHIBA_PHOSH_FREEZER_TEST" in config
+        option = "CONFIG_SHIBA_UFS_FREEZER_TEST"
     flags = ["-std=gnu11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=undefined", "-fno-sanitize-recover=undefined",
-             "-DCONFIG_SHIBA_WLAN_FREEZER_TEST=1"]
+             f"-D{option}=1"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        prepare(args.kernel, work)
+        prepare(args.kernel, work, "#ifdef " + option)
         binary = work / "ufs-freezer"
         subprocess.run([*cc, *flags, "-I", work, MODEL, "-o", binary], check=True)
         subprocess.run([binary], check=True, timeout=15)

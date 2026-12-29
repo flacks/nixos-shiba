@@ -1557,6 +1557,10 @@ cable changes. The test left Wi-Fi and the installed root offline.
 After the automatic restart, B unlocked and returned to Phosh with
 USB and Wi-Fi working. All 36 boot ranges matched the preflight reads.
 
+The [installed Phosh test](phosh.md#freezing-the-installed-phosh-session)
+checks the task freezer with a writable encrypted root and the UFS
+link active. It uses a separate USB kernel with system sleep disabled.
+
 ## Wi-Fi PCIe host
 
 The [PCI profile](../pkgs/kernel-ram-sleep/wlan.config) adds the channel 1

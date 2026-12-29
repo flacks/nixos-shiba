@@ -779,6 +779,7 @@ static void end_guard(unsigned long *depth)
 
 #define IS_ENABLED(x) defined_##x
 #define defined_CONFIG_SHIBA_WLAN_FREEZER_TEST 1
+#define defined_CONFIG_SHIBA_UFS_FREEZER_TEST 1
 #define defined_CONFIG_SHIBA_RAM_UFS_TEST 0
 #define defined_CONFIG_SHIBA_RAM_UFS_DEVICE_SLEEP 0
 #define pm_runtime_suspended(d) ((d)->inactive)

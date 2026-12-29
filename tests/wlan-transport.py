@@ -57,7 +57,9 @@ def prepare(kernel, work, cycles, restart, preflight):
         if "static ssize_t freezer_test_store(" in host:
             guard = "#ifdef CONFIG_SHIBA_WLAN_FREEZER_TEST"
             if "CONFIG_SHIBA_RAM_WLAN_COMPARE" in host:
-                guard = "#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)"
+                gate = ("CONFIG_SHIBA_UFS_FREEZER_TEST" if "CONFIG_SHIBA_UFS_FREEZER_TEST" in host
+                        else "CONFIG_SHIBA_WLAN_FREEZER_TEST")
+                guard = f"#if defined({gate}) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)"
             begin = host.rindex(guard, 0, host.index("static int shiba_freeze_tasks("))
             finish_attr = host.index("static DEVICE_ATTR_WO(freezer_test);", begin)
             attrs += host[begin:finish_attr] + "#endif\n"
@@ -133,6 +135,8 @@ def main():
         variants.append(handheld)
         if "config SHIBA_WLAN_FREEZER_TEST" in configs:
             freezer = handheld + ["-DCONFIG_SHIBA_WLAN_FREEZER_TEST=1", "-DCONFIG_FREEZER=1"]
+            if "config SHIBA_UFS_FREEZER_TEST" in configs:
+                freezer.append("-DCONFIG_SHIBA_UFS_FREEZER_TEST=1")
             # The original task freezer called msleep directly.
             if "shiba_ufs_check_freeze(" in (args.kernel / "include/linux/soc/samsung/shiba-ufs.h").read_text():
                 freezer.append("-DTEST_UFS_FREEZE")
