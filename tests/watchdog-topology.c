@@ -93,8 +93,8 @@ static void seed(void){
  seed_u(0,"#address-cells",fault==4?1:2);seed_u(0,"#size-cells",1);
  seed_s(1,"compatible",fault==5?"wrong":"google,zuma-cl0-wdt");seed_s(2,"compatible","google,zuma-cl1-wdt");
  seed_s(3,"compatible","samsung,zuma-clock");seed_s(4,"compatible",fault==6?"syscon":"google,zuma-pmu");seed_s(5,"compatible","arm,gic-v3");
- if((CONFIG_SHIBA_RAM_S2IDLE_TEST && fault!=6 && fault!=28) ||
-    (!CONFIG_SHIBA_RAM_S2IDLE_TEST && fault==28)){
+ bool stock_pmu = CONFIG_SHIBA_RAM_S2IDLE_TEST && !CONFIG_SHIBA_USB_HANDOFF;
+ if((stock_pmu && fault!=6 && fault!=28) || (!stock_pmu && fault==28)){
   seed_s(4,"compatible","samsung,gs101-pmu");
   struct property *pmu=prop(nodes+4,"compatible");
   pmu->count=2;
@@ -148,5 +148,5 @@ int main(void){
  fail_construction=0;fault=27;seed();
  if(!setjmp(panic_env)){shiba_watchdog_core_init();assert(!"failed DT apply must panic before population");}
  assert(panicked);
- printf("CL0 topology (RAM=%d) passed 27 refused gates and %u construction failures\n",CONFIG_SHIBA_RAM_S2IDLE_TEST,total);
+ printf("CL0 topology (RAM=%d USB=%d) passed 27 refused gates and %u construction failures\n",CONFIG_SHIBA_RAM_S2IDLE_TEST,CONFIG_SHIBA_USB_HANDOFF,total);
 }

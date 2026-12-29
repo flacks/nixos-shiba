@@ -6,6 +6,7 @@ umask 077
 profile=boot
 version=1
 side_keys=0
+usb_udc=0
 power_wake=0
 display=0
 spi_host=0
@@ -96,6 +97,7 @@ case ${1-} in
     --ufs) version=4 ;;
     --hibern8) version=5 ;;
     --device-sleep) version=6 ;;
+    --usb-udc) version=6; usb_udc=1; defines+=(-DSHIBA_RAM_USB_UDC=1) ;;
     --wlan-stop) version=7 ;;
     --wlan-restart) version=8 ;;
     --wlan-resources) version=9 ;;
@@ -164,7 +166,7 @@ elif (( version >= 11 )); then
     fi
 fi
 if [[ $# != 4 ]]; then
-    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
+    echo "usage: $0 [--core-watchdog|--pinctrl|--side-keys|--power-wake|--power-wake-ufs|--power-wake-display|--spi-host|--acpm-read|--acpm-mfd|--touch-rails|--touch-provider|--touch-consumer|--touch-reset|--touch-power|--touch-release|--touch-identity|--touch-irq|--touch-input|--touch-power-wake|--ufs|--hibern8|--device-sleep|--usb-udc|--wlan-stop|--wlan-restart|--wlan-resources|--wlan-attach|--wlan-radio-us firmware|--wlan-station-us firmware session|--wlan-repeat-us firmware session|--wlan-compare-us firmware session|--wlan-spare-us firmware session|--wlan-interleave-us firmware session|--wlan-depart-us firmware session|--wlan-joined-us firmware session] linux-source new-build-dir stock-audit.json new-boot.img" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -184,6 +186,11 @@ mkdir -m700 -- "$2"
 cd "$2"
 mkdir -p out/usr
 cat "$src/config" "$src/watchdog-$profile.config" >seed
+if (( usb_udc )); then
+    cat "$src/usb-udc.config" >>seed
+else
+    cat "$src/no-usb.config" >>seed
+fi
 if (( version >= 10 )); then
     driver_profile=bcm4398-ram-source
     if (( version >= 11 )); then
@@ -306,6 +313,7 @@ else
     cat "$src/no-block.config" >>seed
 fi
 profile_id=$version
+if (( usb_udc )); then profile_id=36; fi
 if (( side_keys )); then
     profile_id=19
     if (( power_wake )); then

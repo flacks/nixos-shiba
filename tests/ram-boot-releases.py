@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 36):
+        for profile in range(1, 37):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -641,15 +641,80 @@ class BootReleases(unittest.TestCase):
                 with self.subTest(data=data, identity=identity), self.assertRaises(ValueError):
                     check(data, True, identity)
 
+    def test_usb_udc_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False)
+        self.assertEqual(version(**base), 6)
+        self.assertEqual(version(**base, usb_udc=True), 36)
+        for flags in (dict(ufs=False), dict(device_sleep=False), dict(hibern8=False),
+                      dict(side_keys=True), dict(power_wake=True), dict(wlan_stop=True),
+                      dict(radio=True), dict(display=True), dict(touch_input=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags), usb_udc=True)
+
+    def test_usb_udc_config(self):
+        fragment = ROOT / "pkgs/kernel-ram-sleep/usb-udc.config"
+        self.assertEqual(fragment.with_name("no-usb.config").read_text(), "# CONFIG_USB_SUPPORT is not set\n")
+        enabled = {line[7:-2] for line in fragment.read_text().splitlines() if line.endswith("=y")}
+        enabled.add("USB_COMMON")  # Selected by USB_GADGET.
+        check = packer["check_usb_udc"]
+        check(enabled)
+        for name in enabled:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name})
+        for name in ("USB", "USB_XHCI_HCD", "USB_DWC3_HOST", "USB_DWC3_DUAL_ROLE", "USB_F_ACM",
+                     "USB_ETH", "USB_CONFIGFS", "USB_LIBCOMPOSITE", "USB_ROLE_SWITCH", "TYPEC",
+                     "SHIBA_USB_RECONNECT", "CONFIGFS_FS", "DEBUG_FS", "NET", "PCI", "INPUT"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name})
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / "arch/arm64/boot/Image"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            for present, requested, sleep in ((False, True, True), (True, False, True), (True, True, False)):
+                (build / ".config").write_text(fragment.read_text() if present else "")
+                with self.subTest(present=present, requested=requested, sleep=sleep), self.assertRaisesRegex(
+                        ValueError, "RAM USB controller configuration"):
+                    packer["verify"](build, build / "init", usb_udc=requested, device_sleep=sleep)
+
+    def test_usb_udc_init(self):
+        check = packer["check_usb_init"]
+        log = b"shiba-ram-init: udc step=%u devices=1 bound=0 active=1\n"
+        udc = b"/sys/class/udc"
+        power = b"/sys/devices/platform/shiba-usb-handoff/11210000.usb/power/"
+        markers = [log, udc, b"/sys/bus/gadget/devices", power + b"control", power + b"runtime_status",
+                   b"/sys/bus/platform/drivers/dwc3/11210000.usb",
+                   b"/sys/bus/platform/drivers/exynos5_usb3drd_phy/11100000.phy",
+                   b"/sys/bus/platform/drivers/snps-eusb2-hsphy/11110000.phy",
+                   b"/sys/class/phy", b"%s/%s/device", b"phy-11100000.phy.", b"phy-11110000.phy.",
+                   b"not attached\n", b"UNKNOWN\n", b"high-speed\n", b"on\n", b"active\n"]
+        markers += [udc + b"/11210000.usb/" + attr for attr in
+                    (b"state", b"function", b"maximum_speed", b"current_speed", b"is_otg", b"gadget/driver")]
+        # The watchdog also has an inactive state. It cannot stand in for active.
+        data = b"\0".join(markers) + b"\0inactive\n\0"
+        check(data, True)
+        check(b"", False)
+        for marker in markers:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                check(data.replace(marker + b"\0", b"", 1), True)
+        for wrong in (data + log, data.replace(b"bound=0", b"bound=1"), data.replace(b"UNKNOWN", b"high-speed")):
+            with self.assertRaises(ValueError):
+                check(wrong, True)
+        for unexpected in (data, log, udc):
+            with self.assertRaises(ValueError):
+                check(unexpected, False)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](36)
+            packer["ram_releases"](37)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep36"), last],
+                      [first.replace("sleep13", "sleep37"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

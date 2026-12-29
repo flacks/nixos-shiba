@@ -62,6 +62,8 @@ The [Goodix input test](#goodix-input-across-suspend) checks the same
 tap through the Berlin driver and the Linux input subsystem.
 The [combined input test](#power-wake-with-the-goodix-driver) uses
 Power for the second wake and checks for a fresh tap after resume.
+The [idle USB peripheral test](#idle-usb-peripheral) adds the DWC3
+controller and both USB PHYs to the UFS device sleep test.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -72,13 +74,14 @@ disabled.
 The [first test](https://git.4ray.co/jean/linux-shiba/src/commit/05a52b68d72e1270bf45b4768153b93f11eb02c2/drivers/soc/samsung/shiba-ram-s2idle.c)
 uses a running architectural timer and the bounded CL0 watchdog
 handoff. The [common configuration](../pkgs/kernel-ram-sleep/config)
-excludes USB, CPUIdle and modules. The first nine profiles also
+excludes CPUIdle and modules. Profiles 1 through 35
+[exclude USB](../pkgs/kernel-ram-sleep/no-usb.config). The first nine profiles also
 [exclude networking](../pkgs/kernel-ram-sleep/no-net.config).
 The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 35 enable read-only block devices and still exclude
+Profiles 21 through 36 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -1155,6 +1158,46 @@ exercises the link-only and device sleep paths. The model also tests
 bad command replies, timeouts and the cleanup of a failed host suspend.
 Run `python3 -IB tests/ram-ufs.py` for the corresponding PID 1 checks.
 
+## Idle USB peripheral
+
+Profile 36 uses the six stages from [UFS device sleep](#ufs-device-sleep)
+on 7.3.11. The [USB handoff](../pkgs/kernel-ram-sleep/usb-udc.config)
+runs before the watchdog and UFS. It selects the secure Zuma PMU
+access method once and registers DWC3 as a high-speed peripheral.
+The eUSB2 PHY uses dummy regulators for the inherited supplies.
+The USB host stack, gadget functions, Type-C manager, PCI, networking,
+display and touchscreen are absent. Leave both USB-Cereal leads connected.
+The test runs without buttons and restarts automatically.
+
+The [DWC3 checks](https://git.4ray.co/jean/linux-shiba/src/commit/9f67c61a652a7258d9623b2f6030ed50cffe9af0/drivers/usb/dwc3/shiba-ram.h)
+require an active peripheral with no function driver, connection or
+pull-up. Linux calls the regular DWC3 system suspend and resume paths.
+The freezer control skips these callbacks. The devices and platform
+controls each run them once, as does each of three timed sleeps.
+After each read, [PID 1](../pkgs/kernel-ram-sleep/usb-udc.h) checks the
+same controller, gadget and PHY devices, their driver links and the
+controller's runtime state. Serial replay checks callback order within
+each stage and rejects a missing or extra pair.
+
+On the Pixel, all five callback pairs completed, including five UFS
+device sleep and Hibern8 cycles. All four disks stayed read-only and
+all seven reads and controller checks passed. The three timers woke
+Linux after 2000, 2028 and 2028 ms. The full state writes took 2334,
+2360 and 2360 ms. The installed kernel returned on confirmed slot B,
+unlocked automatically and started Phosh and wvkbd. A 1 MiB USB echo,
+Wi-Fi DNS lookup and HTTPS request passed after that restart. Both slot
+records and all 36 boot ranges matched. USB enumeration, RNDIS traffic
+and cable changes across sleep still need separate tests.
+
+```sh
+python3 -IB tests/usb-handoff.py "$linux"
+python3 -IB tests/watchdog-topology.py "$linux"
+python3 -IB tests/ram-usb-policy.py "$linux"
+python3 -IB tests/ram-usb-udc.py
+python3 -IB tests/ram-usb-sleep.py
+bash tools/shiba-ram-sleep-build.sh --usb-udc "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
 ## Wi-Fi PCIe host
 
 The [PCI profile](../pkgs/kernel-ram-sleep/wlan.config) adds the channel 1
@@ -1531,6 +1574,7 @@ Use the kernel revision and builder option for the desired test.
 | Post-resume tap, 7.3.11 | `8cc52541f3a185169f2b8a8b47dc21dc1d661a30` | `--touch-irq` |
 | Goodix input across suspend, 7.3.11 | `a3e53fd8138f5bab4cfd64c8763e5dc1ee4834b1` | `--touch-input` |
 | Power wake with Goodix input, 7.3.11 | `d28e80d9542c74298e03c9f13f09360c99c09c1a` | `--touch-power-wake` |
+| Idle USB peripheral, 7.3.11 | `9f67c61a652a7258d9623b2f6030ed50cffe9af0` | `--usb-udc` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1639,7 +1683,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–35 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–36 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1738,7 +1782,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 35 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 36 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1771,6 +1815,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Post-resume tap | 3,317,760 | `061af807fa8ee0fa4a5362991f1180ff70ddb84ac0ee3dd467ff37c98375995e` |
 | Goodix input across suspend | 3,321,856 | `7b3374eee1abe7ccdab786ceea5d8bd27b36707c6e9b5410bec80ff087ce04e7` |
 | Power wake with Goodix input | 3,321,856 | `f88d0eba72684e173a7ab9722ed0f5608f50a350d479c8a94c486fd919b0d6b0` |
+| Idle USB peripheral | 2,875,392 | `350c4d54ee4081ac600a7ad76aaa5a35922970fa742511c18c8295a380204d95` |
 
 ## Handset results
 
@@ -1789,7 +1834,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–35 it also checks the duration
+restart. For profiles 2–13 and 16–36 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

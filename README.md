@@ -138,6 +138,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   In the [combined test](docs/ram-sleep.md#power-wake-with-the-goodix-driver)
   Power woke the Pixel after 5.35 seconds. The display lit up and the
   same touchscreen device delivered a fresh press and release.
+  In a separate [USB controller test](docs/ram-sleep.md#idle-usb-peripheral),
+  DWC3 completed five suspend and resume cycles with no USB function
+  attached. USB networking across sleep remains untested.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

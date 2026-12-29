@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Replay synthetic suspend logs for the unbound DWC3 peripheral test."""
+from pathlib import Path
+import runpy
+
+HERE = Path(__file__).resolve().parent
+SERIAL = runpy.run_path(str(HERE / "ram-sleep.py"))
+PROVIDERS = runpy.run_path(str(HERE.parent / "tools/shiba-ram-pins.py"))["providers"]()
+CL0 = SERIAL["DRIVER"]
+TOPOLOGY = ("shiba-usb-handoff: topology installed; inherited rails/repeater/HSI0 clocks; "
+            "nominal ref=19200000; peripheral high-speed only")
+PROBE = ["snps-eusb2-hsphy 11110000.phy: supply vdd not found, using dummy regulator",
+         "snps-eusb2-hsphy 11110000.phy: supply vdda12 not found, using dummy regulator"]
+READY = "shiba-ram-usb: ready"
+
+
+def trace(usb=True):
+    lines = ["Linux version " + ("7.3.11-shiba-ram-sleep36" if usb else "7.3.0-rc7-shiba-ram-sleep6")
+             + " test"]
+    if usb:
+        lines.extend([TOPOLOGY, *PROBE, READY])
+    lines.extend(["shiba-ram-ufs: gph5-1 mux=1->2", "shiba-ram-ufs: gph5-0 mux=1->2",
+                  "shiba-ram-ufs: gpp0-1 enable=0->1"])
+    for lun, disk in enumerate("abcd"):
+        lines.append(f"sd 0:0:0:{lun}: [sd{disk}] Shiba first-probe read-only policy")
+
+    def inventory(step):
+        lines.extend([f"shiba-ram-init: pins step={step} controllers=13 banks=56",
+                      f"shiba-ram-init: h8 step={step} cycles={max(step - 1, 0)}",
+                      f"shiba-ram-init: power step={step} mode=0x11",
+                      f"shiba-ram-init: ufs step={step} disks=4 ro=4 read=4096"])
+        if usb:
+            lines.append(f"shiba-ram-init: udc step={step} devices=1 bound=0 active=1")
+
+    def feed(step):
+        lines.append(CL0 + f"SHIBA_WDT_PING_WRITE boottime_ns={now * 1000000} sequence={step+1} "
+                     f"pid=1 reload=65455 timeout=60 max_hw_ms=60000 min_hw_ms=0 active={int(step > 0)}")
+
+    def sample(delay):
+        ticks = 65400 - round(delay * 24576000 / (176 * 128 * 1000))
+        left = ticks * 176 * 128 // 24576000
+        lines.append(CL0 + f"SHIBA_WDT_SAMPLE boottime_ns={(now + delay) * 1000000} pid=1 "
+                     f"frequency=24576000 control=0001af39 count={ticks} timeleft={left} valid=1")
+        return left
+
+    def pins(phase):
+        for device, banks in PROVIDERS.items():
+            lines.append(f"samsung-pinctrl {device}: shiba-ram-pins: {phase} "
+                         f"banks={len(banks)} pins={sum(banks.values())}")
+
+    now = 2000
+    lines.append("shiba-ram-init: start")
+    feed(0)
+    inventory(0)
+    for step, mode in enumerate(("freezer", "devices", "platform", "none", "none", "none"), 1):
+        cycle = step - 1
+        duration = 5100 if step <= 3 else 2100
+        now += 100
+        lines.append(f"shiba-ram-init: step={step} test={mode}")
+        feed(step)
+        before = sample(0)
+        lines.append("PM: suspend entry (s2idle)")
+        if cycle:
+            lines.append("shiba-ram-ufs: device suspend active and idle")
+            if usb:
+                lines.append(f"shiba-ram-usb: suspend cycle={cycle}")
+            lines += [f"shiba-ram-ufs: device sleep cycle={cycle} ssu=0x20",
+                      "shiba-ram-ufs: host suspend sleep and idle",
+                      f"shiba-ram-h8: enter cycle={cycle} irq=0x40"]
+            lines.append(f"shiba-cl0: suspend left={sample(20)}")
+        if step >= 3:
+            pins("suspend")
+        if step <= 3:
+            lines.append("PM: suspend debug: Waiting for 5 second(s).")
+        if step >= 3:
+            pins("resume")
+        if cycle:
+            lines.append(f"shiba-cl0: resume left={sample(duration - 20)}")
+            lines.append(f"shiba-ram-h8: exit cycle={cycle} irq=0x20")
+            if usb:
+                lines.append(f"shiba-ram-usb: resume cycle={cycle}")
+            lines += ["shiba-ram-ufs: host resume sleep and idle",
+                      f"shiba-ram-ufs: device active cycle={cycle} ssu=0x10",
+                      "shiba-ram-ufs: device resume active and idle"]
+        if step > 3:
+            lines.append(f"shiba-ram-sleep: attempt={step-3} entered=1 elapsed_ms=2000 wakes={step-3}")
+        lines += ["PM: suspend exit", f"shiba-ram-init: step={step} elapsed_ms={duration}"]
+        after = sample(duration)
+        lines.append(f"shiba-ram-init: watchdog step={step} before={before} after={after}")
+        inventory(step)
+        now += duration
+    return lines + ["shiba-ram-init: result=pass", "reboot: Restarting system",
+                    "Linux version 7.3.11-shiba-mobile-root1 test"]
+
+
+def parse(lines):
+    return SERIAL["report"]("\n".join(lines).encode(), "7.3.11")
+
+
+def rejects(lines):
+    try:
+        parse(lines)
+    except ValueError:
+        return
+    raise AssertionError("Accepted invalid UDC sleep evidence")
+
+
+good = trace()
+expected = dict(parse(trace(False)), usb_udc_checks=7, usb_pm_cycles=5, usb_gadget_bound=0)
+assert parse(good) == expected
+assert parse([line for line in good if line not in PROBE]) == expected
+assert parse(good[:-1] + ["USB bootloader initialized", good[-1]]) == expected
+rejects(good[:2] + [PROBE[0]] + good[2:])
+rejects(good[:-2] + [PROBE[-1]] + good[-2:])
+for i, line in enumerate(good):
+    if line.startswith(("shiba-ram-usb:", "shiba-ram-init: udc ", "shiba-usb-handoff:")):
+        rejects(good[:i] + good[i + 1:])
+        rejects(good[:i] + [line] + good[i:])
+    if line.startswith("shiba-ram-init: udc "):
+        rejects(good[:i - 1] + [line, good[i - 1]] + good[i + 1:])
+for old, new in (("7.3.11-shiba-ram", "7.3.0-rc7-shiba-ram"), ("sleep36", "sleep6"),
+                 ("sleep36", "sleep35"), ("19200000", "26000000"), ("devices=1", "devices=2"),
+                 ("udc step=1", "udc step=0"), ("bound=0", "bound=1"), ("active=1", "active=0"),
+                 ("suspend cycle=5", "suspend cycle=4"), ("resume cycle=2", "resume cycle=02"),
+                 ("irq=0x40", "irq=0x41"), ("ro=4", "ro=3"), ("attempt=3", "attempt=4"),
+                 ("sd 0:0:0:3:", "sd 0:0:0:1:"), ("sequence=4", "sequence=5"),
+                 ("valid=1", "valid=0"), ("test=devices", "test=none")):
+    assert any(old in line for line in good)
+    rejects([line.replace(old, new) for line in good])
+for fault in ("shiba-usb-handoff: topology refused: -16", "shiba-ram-usb: stale",
+              "usbcore: registered new interface driver hub",
+              "/shiba-usb-handoff/usb@11210000/connector: Fixed dependency cycle(s) with "
+              "/shiba-usb-handoff/usb@11210000",
+              "dwc3 11210000.usb: DWC3 controller soft reset failed.",
+              "exynos5-usbdrd-phy 11100000.phy: PHY isolation cleanup failed: -5",
+              "snps-eusb2-hsphy 11110000.phy: probe timeout", "udc-core: couldn't find an available UDC",
+              "gadget: high-speed config #1", "configfs-gadget.g1: bound", "rndis0: registered",
+              "shiba-tcpm: armed", "shiba-wlan-pcie: restart", "BUG: stalled work", "WARNING: CPU: 0"):
+    rejects(good[:2] + [fault] + good[2:])
+    rejects(good[:-2] + [fault] + good[-2:])
+
+
+def move(line, target, occurrence=0):
+    lines = good.copy()
+    lines.remove(line)
+    pos = [i for i, event in enumerate(lines) if target in event][occurrence]
+    return lines[:pos] + [line] + lines[pos:]
+
+
+# The USB, UFS and CL0 devices can run in either order within a PM phase.
+assert parse(move(READY, "udc step=0")) == expected
+assert parse(move("shiba-ram-usb: suspend cycle=1", "PM: suspend debug", 1)) == expected
+assert parse(move("shiba-ram-usb: resume cycle=1", "shiba-cl0: resume")) == expected
+assert parse(move("shiba-ram-usb: suspend cycle=3", "shiba-ram-pins: suspend", 13)) == expected
+assert parse(move("shiba-ram-usb: resume cycle=4", "shiba-ram-h8: exit cycle=4")) == expected
+rejects(move(TOPOLOGY, "shiba-ram-init: start"))
+rejects(move(READY, "step=1 test=freezer"))
+rejects(move("shiba-ram-usb: suspend cycle=1", "PM: suspend debug"))
+rejects(move("shiba-ram-usb: resume cycle=1", "PM: suspend debug", 1))
+rejects(move("shiba-ram-usb: suspend cycle=2", "shiba-ram-pins: suspend", 1))
+rejects(move("shiba-ram-usb: resume cycle=2", "shiba-ram-pins: resume", 12))
+rejects(move("shiba-ram-usb: resume cycle=4", "PM: suspend exit", 4))
+rejects(move("shiba-ram-usb: resume cycle=5", "shiba-ram-init: result=pass"))
+print("Passed UDC startup, five USB PM cycles, seven idle checks and profile 6 regression.")

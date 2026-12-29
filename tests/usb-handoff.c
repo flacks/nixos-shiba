@@ -15,6 +15,10 @@ typedef uint32_t __be32;
 #define __initdata
 #define early_initcall(f)
 #define arch_initcall(f)
+/* Model only the two opt-ins in the handoff. Unknown options must fail to compile. */
+enum { CONFIG_SHIBA_USB_RECONNECT = 0, CONFIG_SHIBA_BOOTLOADER_REBOOT = 0 };
+#define IS_ENABLED(option) (option)
+#define __free(type) __attribute__((cleanup(cleanup_##type)))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define IORESOURCE_MEM 1
 #define OF_POPULATED 1
@@ -42,12 +46,24 @@ static void seed_u(int id,const char *name,u32 v){v=cpu_to_be32(v);setprop(n+id,
 static void seed_a(int id,const char *name,const u32 *v,size_t count){u32 x[32];assert(count<=32);for(unsigned i=0;i<count;i++)x[i]=cpu_to_be32(v[i]);setprop(n+id,makeprop(name,x,count*4));}
 static struct device_node *get(struct device_node *np){if(np)np->refs++;return np;}
 static void of_node_put(struct device_node *np){if(np){assert(np->refs>0);np->refs--;}}
+static void cleanup_device_node(struct device_node **np){of_node_put(*np);}
 static struct device_node *of_find_node_by_path(const char *name){for(unsigned i=0;i<nodes;i++)if(n[i].attached&&!strcmp(n[i].full_name,name))return get(n+i);return NULL;}
 static struct device_node *of_find_node_by_phandle(u32 handle){for(unsigned i=0;i<nodes;i++)if(n[i].attached&&n[i].phandle==handle)return get(n+i);return NULL;}
 static struct device_node *next_node(struct device_node *prev){unsigned start=prev?prev-n+1:0;of_node_put(prev);for(unsigned i=start;i<nodes;i++)if(n[i].attached)return get(n+i);return NULL;}
 #define for_each_of_allnodes(np) for(np=next_node(NULL);np;np=next_node(np))
 static bool of_device_is_compatible(struct device_node *np,const char *s){struct property *p=prop(np,"compatible");if(!p)return false;for(char *v=p->value;v<(char *)p->value+p->length;v+=strlen(v)+1)if(!strcmp(v,s))return true;return false;}
 static bool of_machine_is_compatible(const char *s){return of_device_is_compatible(of_root,s);}
+static struct device_node *of_find_compatible_node(struct device_node *from,const char *type,const char *s){
+ assert(!type);
+ for(struct device_node *np=next_node(from);np;np=next_node(np))
+  if(of_device_is_compatible(np,s))return np;
+ return NULL;
+}
+static unsigned of_get_child_count(const struct device_node *parent){
+ unsigned count=0;
+ for(unsigned i=0;i<nodes;i++)if(n[i].attached&&n[i].parent==parent)count++;
+ return count;
+}
 static bool of_device_is_available(struct device_node *np){struct property *p=prop(np,"status");return np&&(!p||!strcmp(p->value,"okay")||!strcmp(p->value,"ok"));}
 static bool of_node_check_flag(struct device_node *np,unsigned flag){return np->flags&flag;}
 static struct property *of_find_property(struct device_node *np,const char *name,int *len){struct property *p=prop(np,name);if(p&&len)*len=p->length;return p;}
@@ -102,6 +118,8 @@ static void verify(void){
  assert(!of_property_read_u32_array(usb,"phys",v,2)&&v[0]==link->phandle&&v[1]==0);
  assert(!of_property_read_u32_array(usb,"interrupts",v,4)&&v[0]==0&&v[1]==402&&v[2]==4&&v[3]==0);
  assert(!strcmp(prop(usb,"dr_mode")->value,"peripheral")&&!strcmp(prop(usb,"maximum-speed")->value,"high-speed"));
+ assert(of_device_is_compatible(usb,"snps,dwc3")&&!of_device_is_compatible(usb,"google,shiba-dwc3-handoff"));
+ assert(!prop(usb,"usb-role-switch")&&!of_get_child_count(usb)&&!of_get_child_count(n+4));
  assert(!prop(usb,"iommus")&&!prop(usb,"power-domains")&&!prop(hs,"vdd-supply"));
 }
 int main(void){
