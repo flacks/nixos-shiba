@@ -54,6 +54,8 @@ The [power test](#cycling-the-touchscreen-supplies) cycles both supplies
 with reset asserted and verifies that they are off before each sleep.
 The [reset release test](#releasing-reset-while-powered) briefly lets the
 touch controller start during each powered interval.
+The [identity test](#reading-the-touchscreen-identity) reads the
+controller's version record once per interval and compares the replies.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -70,7 +72,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 31 enable read-only block devices and still exclude
+Profiles 21 through 32 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -795,8 +797,66 @@ All three UFS reads matched. The display and SPI host resumed twice.
 Both the initial and revised images returned to confirmed B with
 automatic unlock. The Phosh, USB echo, Wi-Fi DNS and HTTPS checks
 passed on return. Slot records and all 36 boot ranges matched the
-baseline. The installed kernel registered Goodix again. Testing
-communication with the controller during a RAM boot is still pending.
+baseline. The installed kernel registered Goodix again.
+
+## Reading the touchscreen identity
+
+Profile 32 puts the test consumer on chip select 0 of SPI20. It keeps
+the same regulator and reset checks as profile 31. PID 1 requires a
+single SPI device, verifies its parent and driver links, then requests
+one check before sleep and one after each of two timer wakes.
+
+After reset reads high, the consumer waits another 100 ms. It submits
+one mode 0 transfer of 36 bytes with manual chip select. The command
+reads the 28-byte Berlin-D version record at `0x10014` with three dummy
+bytes after the address. The controller accepts only that pending
+message once, verifies the command and checks the requested rate.
+There is no confirmation write, touch IRQ or input device.
+
+The driver checks the little-endian byte sum and compares the full
+record against the first sample. Only the result goes to serial.
+The normal cleanup path reasserts reset and turns off AVDD followed
+by VDDIO even if the transfer or comparison fails. The touch controller
+is off during suspend.
+
+The first image stopped before transferring any bytes. SPI setup
+uses `spi_busclk0` to round the requested rate. The existing mapping
+supplied the 66.624 MHz bus clock. Running the driver's setup code
+on the host showed that this changes 6.24 MHz to 5.552 MHz, which
+fails the exact rate check. Profile 32 assigns the inherited 399.36 MHz
+IPCLK to `spi_busclk0` and the bus clock to `spi`. This preserves the
+request. The installed driver's clock mapping is unchanged.
+
+```sh
+python3 -IB tests/spi20-topology.py "$linux" --require-identity
+python3 -IB tests/spi-zuma-clock.py "$linux/drivers/spi/spi-s3c64xx.c"
+python3 -IB tests/ram-touch-consumer.py "$linux" --require-identity
+python3 -IB tests/ram-spi-host.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --touch-identity "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Leave both USB-Cereal leads connected through the automatic restart.
+Check the capture with
+`python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+
+The revised image read three identical records with valid checksums.
+The first SPI transaction reported divider values `0x0f` during the
+read and `0x00` after restoration. Reset settled low and both controls
+returned to their original disabled settings in all three cycles.
+
+| Attempt | Timer wake | Full request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| 1 | 2012 ms | 2354 ms | 59 s → 57 s |
+| 2 | 2008 ms | 2353 ms | 59 s → 57 s |
+
+All three direct storage reads matched. Both images returned to
+confirmed B with automatic unlock. Phosh, USB and Wi-Fi worked on
+return. Both slot records and all 36 boot ranges matched the baseline.
+
+These checks establish SPI communication after a fresh controller
+start on each wake. They leave touch event delivery and the normal
+Goodix driver's suspend and resume callbacks untested.
 
 ## Read-only UFS setup
 
@@ -1279,6 +1339,7 @@ Use the kernel revision and builder option for the desired test.
 | Touchscreen reset held low, 7.3.11 | `db25018fdb003ae5f3ae27cccb0195372d5a2d4e` | `--touch-reset` |
 | Touchscreen supply cycles, 7.3.11 | `f53a20a050e06ad3e3e00fe118dc2ef42be46ef1` | `--touch-power` |
 | Touchscreen reset release, 7.3.11 | `afc8187069dcb64cf494ea3c76044c56795f2f0b` | `--touch-release` |
+| Touchscreen identity, 7.3.11 | `372b26ab74e32a984269a3551335a488e01c454f` | `--touch-identity` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1387,7 +1448,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–31 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–32 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1486,7 +1547,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 31 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 32 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1515,6 +1576,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Touchscreen reset held low | 3,309,568 | `01f41f2c85d4f5c94bf94535449a94b7495933b45411d6892145d2fbfe28d74b` |
 | Touchscreen supply cycles | 3,309,568 | `a11dfa1c4a26bd897448b433b5cc9f31d0687ee7d0d1c003ae4ccbcf8f65c95e` |
 | Touchscreen reset release | 3,309,568 | `57d3a65c3650186b6107c3102c54a026cfd9264192452ff5c4c72105c00d366c` |
+| Touchscreen identity | 3,313,664 | `9bfe1e29b65fd1f0eba2bd27baef092c12c9495840438db49839b6db129fab26` |
 
 ## Handset results
 
@@ -1533,7 +1595,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–31 it also checks the duration
+restart. For profiles 2–13 and 16–32 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

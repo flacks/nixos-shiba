@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[01]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]|3[0-2]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -235,8 +235,23 @@ TOUCH_RAILS = re.compile(r"shiba-ram-acpm: touch step=([012]) "
                          r"ldo4=0x([0-9a-f]{2}) ldo25=0x([0-9a-f]{2})")
 
 
+def consume_spi_divider(window):
+    """The SPI driver reports its first prepare/restore pair only."""
+    first = window.index("shiba-ram-consumer: release step=0 raw=1") + 1
+    prefix = "shiba-ram-consumer spi23.0: Shiba SPI20 divider "
+    require(first + 2 < len(window), "Incomplete SPI divider trace")
+    active = re.fullmatch(re.escape(prefix) + r"active reg=([0-9a-f]{7}f) ipclk=24960000 sck=6240000",
+                          window[first])
+    require(active and not (int(active[1], 16) & (1 << 16)), "Invalid or busy SPI divider")
+    require(window[first + 1] == prefix + "restored reg=" + active[1][:-1] + "0",
+            "SPI divider did not return to baseline")
+    # The identity record must immediately follow. Leave all other SPI logs
+    # intact so the normal host and consumer checks reject extra transfers.
+    return window[:first] + window[first + 2:]
+
+
 def check_spi_host(window, dbv, *, touch_rails):
-    """Check the childless SPI host independently of UFS and watchdog probe order."""
+    """Check the SPI host independently of UFS and watchdog probe order."""
     usi = "exynos-usi 111d00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
     setup = ["shiba-spi-adapter: USI2_HSI0 topology installed with inherited SPI20 pad mux",
              "shiba-peric1-inherited 26040000.clock-controller: inherited USI11 clocks: "
@@ -249,7 +264,7 @@ def check_spi_host(window, dbv, *, touch_rails):
              + ["suspend"] * 13 + [usi] + ["resume"] * 13
              + ["shiba-ram-spi: host resumed", f"shiba-ram-sleep: display restore dbv={dbv}"])
     # Also catch errors, transfer traces and any touch driver activity.
-    related = re.compile(r"(?i)\bspi\d*\b|spi_master|exynos-usi|USI11 clocks|goodix|touch|"
+    related = re.compile(r"(?i)(?:\b|_)spi\d*(?:\b|_)|111d0000|exynos-usi|USI11 clocks|goodix|gt9916|touch|"
                          r"shiba-peric1-inherited.*(?:error|failed|unavailable)")
     timeline = []
     for line in window:
@@ -359,11 +374,11 @@ def check_acpm_setup(window, *, acpm_mfd, touch_rails, touch_provider, touch_pow
 TOUCH_ACQUIRED = "shiba-ram-consumer: acquired GPP21-2 active-low AVDD VDDIO"
 
 
-def check_touch_consumer(window, *, touch_reset, touch_power, touch_release):
+def check_touch_consumer(window, *, touch_reset, touch_power, touch_release, touch_identity):
     """Allow asynchronous acquisition, then require contiguous records after ACPM."""
     # The reserved log_array_reset and reset-only watchdog messages are unrelated.
     related = re.compile(r"(?i)gpp21|(?<!log_array_)reset(?!-only, no FIQ/)|"
-                         r"avdd|vddio|consumer|gpiod?[_-](?:dir|set)")
+                         r"avdd|vddio|consumer|identity|gpiod?[_-](?:dir|set)")
     acquired = False
     read_after = "shiba-ram-consumer: reset step=" if touch_reset else "shiba-ram-init: acpm "
     result = "shiba-ram-init: reset " if touch_reset else "shiba-ram-init: consumer "
@@ -373,6 +388,10 @@ def check_touch_consumer(window, *, touch_reset, touch_power, touch_release):
         result = "shiba-ram-init: release " if touch_release else "shiba-ram-init: power "
     if touch_release:
         power_after += ("shiba-ram-consumer: reassert step=",)
+    reassert_after = "shiba-ram-consumer: release step="
+    if touch_identity:
+        result = "shiba-ram-init: identity "
+        reassert_after = "shiba-ram-consumer: identity step="
     for i, line in enumerate(window):
         if line == "reboot: Restarting system":
             break
@@ -388,8 +407,11 @@ def check_touch_consumer(window, *, touch_reset, touch_power, touch_release):
         elif touch_release and line.startswith("shiba-ram-consumer: release step="):
             require(i and window[i - 1].startswith(TOUCH_POWER_PREFIX),
                     "Unexpected touch reset release position")
-        elif touch_release and line.startswith("shiba-ram-consumer: reassert step="):
+        elif touch_identity and line.startswith("shiba-ram-consumer: identity step="):
             require(i and window[i - 1].startswith("shiba-ram-consumer: release step="),
+                    "Unexpected touch identity position")
+        elif touch_release and line.startswith("shiba-ram-consumer: reassert step="):
+            require(i and window[i - 1].startswith(reassert_after),
                     "Unexpected touch reset reassertion position")
         elif line.startswith("shiba-ram-consumer: step="):
             require(acquired and i and window[i - 1].startswith(read_after),
@@ -404,10 +426,15 @@ def check_touch_consumer(window, *, touch_reset, touch_power, touch_release):
 
 def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False,
                 acpm_mfd=False, touch_rails=False, touch_provider=False, touch_consumer=False,
-                touch_reset=False, touch_power=False, touch_release=False):
+                touch_reset=False, touch_power=False, touch_release=False, touch_identity=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
+    if touch_identity:
+        known = (bootconfig, "Warning: unable to open an initial console.")
+        require(not any(re.search(r"(?i)\bwarn(?:ing)?\b", line) for line in window if line not in known),
+                "Unexpected warning during touch identity test")
+        window = consume_spi_divider(window)
     require(not any(re.search(r"Kernel panic|Internal error:|WARNING:|Oops:|\bBUG[ :]|"
                               r"SHIBA_WDT_(?!PING_WRITE|SAMPLE)|shiba-wdt-handoff:|"
                               r"shiba-wlan-|shiba wlan:|13120000\.pcie|BCM4398|"
@@ -428,6 +455,7 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
         require(not any("Shiba first-probe read-only policy" in line for line in window),
                 "Unexpected storage probe")
     dbv = check_display_setup(window) if display else None
+    spi_devices = 1 if touch_identity else 0
     if spi_host:
         check_spi_host(window, dbv, touch_rails=touch_rails)
         records = [line for line in records if not line.startswith("shiba-ram-spi:")]
@@ -441,7 +469,7 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
                 records.remove(registration)
     if touch_consumer:
         check_touch_consumer(window, touch_reset=touch_reset, touch_power=touch_power,
-                             touch_release=touch_release)
+                             touch_release=touch_release, touch_identity=touch_identity)
         records.remove(TOUCH_ACQUIRED)
     events = iter(records)
     rail_samples = []
@@ -454,7 +482,7 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
         require(next(events, None) == text, "Missing or out-of-order key event")
 
     def spi_inventory(step):
-        expect(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
+        expect(f"shiba-ram-init: spi step={step} hosts=1 devices={spi_devices}")
         if touch_rails:
             sample = TOUCH_RAILS.fullmatch(next(events, ""))
             require(sample and sample[1] == str(step), "Missing or out-of-order touch rail read")
@@ -477,6 +505,8 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
                 expect(f"{TOUCH_POWER_PREFIX}{step} ldo4=0x{ldo4:02x} ldo25=0x{ldo25:02x} reset=0")
                 if touch_release and (ldo4, ldo25) == (0xfc, 0xec):
                     expect(f"shiba-ram-consumer: release step={step} raw=1")
+                    if touch_identity:
+                        expect(f"shiba-ram-consumer: identity step={step} bytes=28 checksum=ok match=1")
                     sample = counters(next(events, ""), f"shiba-ram-consumer: reassert step={step}",
                                       ("immediate",), " raw=0")
                     require(sample["immediate"] in (0, 1), "Invalid immediate touch reset level")
@@ -491,7 +521,9 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
             require(sample == consumer_samples[0], "Touch consumer state changed")
             if touch_reset:
                 require(sample["reset_raw"] == 0, "Touch reset is not low")
-                if touch_power:
+                if touch_identity:
+                    expect(f"shiba-ram-init: identity step={step} match off")
+                elif touch_power:
                     action = "release" if touch_release else "power"
                     expect(f"shiba-ram-init: {action} step={step} off")
                 else:
@@ -523,6 +555,8 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
     if power or spi_host:
         result = paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host,
                                spi_inventory=spi_inventory)
+        if spi_host:
+            result.update(spi_devices=spi_devices)
         if acpm_read:
             result.update(acpm_id_reads=3)
         if acpm_mfd:
@@ -549,6 +583,9 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
             result.update(touch_reset_releases=len(consumer_samples),
                           touch_reset_reassertions=len(reset_immediate),
                           touch_reset_immediate=reset_immediate)
+        if touch_identity:
+            result.update(touch_identity_checks=len(reset_immediate), touch_identity_bytes=28,
+                          spi_divider_pairs=1)
         return result
     expect("shiba-ram-init: keys ready")
     samples = []
@@ -667,7 +704,7 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory):
     result = {"stage_reloads": len(drops), "countdown_ticks": drops, "controllers": len(providers),
               "banks": sum(map(len, providers.values())), "callback_pairs": 2 * len(providers)}
     if spi_host:
-        result.update(timer_ms=wakes, spi_hosts=1, spi_devices=0, spi_pm_cycles=2, usi_option_checks=3)
+        result.update(timer_ms=wakes, spi_hosts=1, spi_pm_cycles=2, usi_option_checks=3)
     else:
         result.update(timer_ms=wakes[:1], power_ms=wakes[1], power_irq=irq["irq"],
                       wait_ms=wait_ms, wait_reloads=feeds)
@@ -684,13 +721,13 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 31:
+    if 19 <= profile <= 32:
         return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
                            display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
                            acpm_mfd=profile >= 25, touch_rails=profile >= 26,
                            touch_provider=profile >= 27, touch_consumer=profile >= 28,
                            touch_reset=profile >= 29, touch_power=profile >= 30,
-                           touch_release=profile == 31)
+                           touch_release=profile >= 31, touch_identity=profile == 32)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18

@@ -33,6 +33,10 @@ transfer = re.search(r'static int s3c64xx_spi_transfer_one\(.*?\n\}', text, re.S
 configure = transfer.split('reinit_completion(&sdd->xfer_completion);', 1)[1]
 configure = configure.split('if (!is_polling(sdd)', 1)[0]
 
+setup = re.search(r'static int s3c64xx_spi_setup\(.*?\n\}', text, re.S).group(0)
+rate_check = setup.split('/* Check if we can provide the requested rate */', 1)[1]
+rate_check = rate_check.split('s3c64xx_spi_set_cs(spi, false);', 1)[0]
+
 # Model the register value the driver would program for a 1 MHz request.
 prefix = r"""
 #include <assert.h>
@@ -52,9 +56,13 @@ static unsigned long clk_get_rate(void *c) { (void)c; return src_rate; }
 
 #define SPI_CPHA (1u << 0)
 #define SPI_LOOP (1u << 5)
-struct spi_device { u32 mode; };
+struct spi_device { u32 mode, max_speed_hz; };
 struct spi_transfer { unsigned int speed_hz; u8 bits_per_word; };
-struct s3c64xx_spi_driver_data { unsigned int cur_mode, cur_bpw, cur_speed; };
+struct s3c64xx_spi_driver_data {
+    unsigned int cur_mode, cur_bpw, cur_speed;
+    void *src_clk;
+    struct port { int clk_from_cmu; } *port_conf;
+};
 static unsigned int calls, programmed_mode;
 static int clock_error;
 
@@ -102,6 +110,24 @@ static void check_mode_cache(void)
 }
 """
 suffix = r"""
+/* Exercise the actual setup rounding before the RAM message guard runs. */
+static u32 identity_rate(unsigned long source)
+{
+    struct port zuma = {0};
+    struct s3c64xx_spi_driver_data host = { .port_conf = &zuma }, *sdd = &host;
+    struct spi_device touch = { .max_speed_hz = 6240000 }, *spi = &touch;
+    int div = 4, err;
+
+    src_rate = source;
+#define dev_err(...) ((void)0)
+""" + rate_check + r"""
+#undef dev_err
+    return spi->max_speed_hz;
+setup_exit:
+    assert(err == -EINVAL);
+    return 0;
+}
+
 int main(void) {
     /* The driver's non-CMU branch, as written in s3c64xx_spi_config(). */
     const int div = 4;
@@ -122,6 +148,9 @@ int main(void) {
     printf("zuma SPI: clk_from_cmu=false, PSR=%u, enable set, %lu Hz from %lu Hz\n",
            psr, rate, clk_get_rate(0));
     check_mode_cache();
+    assert(identity_rate(66624000) == 5552000);
+    assert(identity_rate(399360000) == 6240000);
+    puts("Zuma SPI: only IPCLK preserves the 6.24 MHz identity request");
     return 0;
 }
 """

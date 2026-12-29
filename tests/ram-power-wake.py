@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), *range(21, 32)):
+for profile in (*range(1, 20), *range(21, 33)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -607,4 +607,70 @@ for old, new in (("sleep31", "sleep30"), ("release step=0 raw=1", "release step=
 for bad in ("GPP21-2: reset toggled", "shiba-ram-consumer: release step=2 raw=1",
             "shiba-ram-acpm: blocked PMIC update", "input: Goodix Berlin Capacitive TouchScreen"):
     rejects(released[:-2] + [bad] + released[-2:])
+
+
+divider = "shiba-ram-consumer spi23.0: Shiba SPI20 divider "
+active = divider + "active reg=1234567f ipclk=24960000 sck=6240000"
+restored = divider + "restored reg=12345670"
+
+
+def identity_trace(before, immediate):
+    lines = []
+    step = 0
+    for line in power_trace(before, immediate):
+        if line.startswith("shiba-ram-init: release "):
+            line = f"shiba-ram-init: identity step={step} match off"
+            step += 1
+        lines.append(line.replace("sleep31", "sleep32").replace("devices=0", "devices=1"))
+        if line.startswith("shiba-ram-consumer: release "):
+            if step == 0:
+                lines.extend((active, restored))
+            lines.append(f"shiba-ram-consumer: identity step={step} bytes=28 checksum=ok match=1")
+    return lines
+
+
+for before, immediate in ((0, [0, 0, 0]), (1, [1, 0, 1])):
+    identity = identity_trace(before, immediate)
+    assert parse(identity) == dict(parse(power_trace(before, immediate)), spi_devices=1,
+                                   touch_identity_checks=3, touch_identity_bytes=28, spi_divider_pairs=1)
+assert parse([line.replace("1234567", "0000000") for line in identity]) == parse(identity)
+at = identity.index(active)
+missing = identity[:at] + identity[at + 2:]
+rejects(missing)
+for step in (1, 2):
+    for lines in (missing, identity):
+        pos = lines.index(f"shiba-ram-consumer: release step={step} raw=1") + 1
+        rejects(lines[:pos] + [active, restored] + lines[pos:])
+for old, new in (("shiba-ram-consumer spi", "goodix-berlin-spi spi"), ("spi23.0", "spi23.1"),
+                 ("spi23.0", "spi24.0"), ("1234567f", "1234567e"), ("12345670", "12345671"),
+                 ("12345670", "22345670"), ("1234567", "1235567"), ("1234567f", "1234567F"),
+                 ("1234567f", "234567f"), ("24960000", "24960001"), ("6240000", "6240001")):
+    assert old in active or old in restored
+    rejects(identity[:at] + [line.replace(old, new) for line in (active, restored)] + identity[at + 2:])
+rejects([line.replace("sleep31", "sleep32") for line in released])
+for i, line in enumerate(identity):
+    if "identity step=" in line or line in (active, restored):
+        rejects(identity[:i] + identity[i + 1:])
+        rejects(identity[:i] + [line] + identity[i:])
+        rejects(identity[:i - 1] + [line, identity[i - 1]] + identity[i + 1:])
+        rejects(identity[:i] + ["unrelated event"] + identity[i:])
+    if "consumer: identity" in line:
+        rejects(identity[:i + 1] + ["unrelated event"] + identity[i + 1:])
+        rejects(identity[:i] + [identity[i + 1], line] + identity[i + 2:])
+    if "devices=1" in line:
+        rejects(identity[:i] + [line.replace("devices=1", "devices=0")] + identity[i + 1:])
+for old, new in (("sleep32", "sleep31"), ("devices=1", "devices=2"), ("bytes=28", "bytes=27"),
+                 ("bytes=28", "bytes=028"), ("checksum=ok", "checksum=bad"), ("match=1", "match=0"),
+                 ("consumer: identity step=1", "consumer: identity step=2"),
+                 ("init: identity step=2 match off", "init: release step=2 off"),
+                 ("match off", "match on"), ("immediate=0 raw=0", "immediate=0 raw=1"),
+                 ("0xfc", "0x3c"), ("enabled=0", "enabled=1")):
+    assert any(old in line for line in identity)
+    rejects([line.replace(old, new) for line in identity])
+for bad in ("WARNING: CPU: 0", "Warning: short read", "shiba-ram-consumer: identity failed",
+            "spi23.0: Shiba SPI20 divider active", "spi_sync: unexpected transfer",
+            "shiba-ram-spi: transfer", "input: Goodix Berlin Capacitive TouchScreen",
+            "shiba-ram-acpm: blocked PMIC update", "GPP21-2: reset toggled"):
+    rejects(identity[:started] + [bad] + identity[started:])
+    rejects(identity[:-2] + [bad] + identity[-2:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

@@ -79,20 +79,35 @@ def check_acpm_init(data, acpm_read, acpm_mfd, touch_rails=False, touch_provider
         raise ValueError("Init does not match the ACPM reader profile")
 
 
-def check_consumer_init(data, touch_consumer, touch_reset=False, touch_power=False, touch_release=False):
+def check_spi_init(data, spi_host, touch_identity):
+    prefix = b"shiba-ram-init: spi step="
+    inventory = prefix + b"%u hosts=1 devices=" + (b"1" if touch_identity else b"0")
+    if ((b"/sys/bus/spi/devices\0" in data) != spi_host or data.count(prefix) != int(spi_host)
+            or (touch_identity and not spi_host) or (spi_host and inventory + b"\n\0" not in data)):
+        raise ValueError("Init does not match the SPI inventory")
+
+
+def check_consumer_init(data, touch_consumer, touch_reset=False, touch_power=False,
+                        touch_release=False, touch_identity=False):
     path = b"/sys/bus/platform/drivers/shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer\0"
+    spi_path = b"/sys/bus/spi/drivers/shiba-ram-consumer/%s/shiba_ram_consumer\0"
     reset_only = touch_reset and not touch_power
     power_only = touch_power and not touch_release
-    if ((path in data) != touch_consumer or (touch_reset and not touch_consumer)
+    release_only = touch_release and not touch_identity
+    if ((path in data) != (touch_consumer and not touch_identity) or (spi_path in data) != touch_identity
+            or (touch_reset and not touch_consumer)
             or (touch_power and not touch_reset)
             or (touch_release and not touch_power)
+            or (touch_identity and not touch_release)
             or (b"shiba-ram-init: consumer step=%u match" in data) != (touch_consumer and not touch_reset)
             or (b"shiba-ram-init: reset step=%u output-low" in data) != reset_only
             or (b"output-low\n\0" in data) != reset_only
             or (b"shiba-ram-init: power step=%u off" in data) != power_only
             or (b"cycle-off\n\0" in data) != power_only
-            or (b"shiba-ram-init: release step=%u off" in data) != touch_release
-            or (b"reset-off\n\0" in data) != touch_release):
+            or (b"shiba-ram-init: release step=%u off" in data) != release_only
+            or (b"reset-off\n\0" in data) != release_only
+            or (b"shiba-ram-init: identity step=%u match off" in data) != touch_identity
+            or (b"identity-off\n\0" in data) != touch_identity):
         raise ValueError("Init does not match the touch consumer profile")
 
 
@@ -102,10 +117,12 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     interleave=False, depart=False, joined=False, side_keys=False, power_wake=False,
                     display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
                     touch_rails=False, touch_provider=False, touch_consumer=False,
-                    touch_reset=False, touch_power=False, touch_release=False):
+                    touch_reset=False, touch_power=False, touch_release=False, touch_identity=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
+    if touch_identity and not touch_release:
+        raise ValueError("Touch identity requires reset release")
     if touch_release and not touch_power:
         raise ValueError("Touch reset release requires the touch power cycle")
     if touch_power and not touch_reset:
@@ -129,7 +146,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
     if side_keys or power_wake:
         if power_wake and device_sleep and not any(stages[6:]):
             wake_stages = (True, display, spi_host, acpm_read, acpm_mfd,
-                           touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release)
+                           touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release, touch_identity)
             return max(version for version, enabled in enumerate(wake_stages, 21) if enabled)
         if any(stages[3:]):
             raise ValueError("Only Power wake supports read-only UFS device sleep without Wi-Fi")
@@ -140,7 +157,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if 15 <= version <= 31:
+    if 15 <= version <= 32:
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -153,9 +170,12 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
            interleave=False, depart=False, joined=False, side_keys=False, power_wake=False,
            display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
            touch_rails=False, touch_provider=False, touch_consumer=False,
-           touch_reset=False, touch_power=False, touch_release=False):
+           touch_reset=False, touch_power=False, touch_release=False, touch_identity=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if ((b"CONFIG_SHIBA_RAM_TOUCH_IDENTITY=y" in config.splitlines()) != touch_identity
+            or (touch_identity and not touch_release)):
+        raise ValueError("Unexpected RAM touch identity configuration")
     if ((b"CONFIG_SHIBA_RAM_TOUCH_RELEASE=y" in config.splitlines()) != touch_release
             or (touch_release and not touch_power)):
         raise ValueError("Unexpected RAM touch release configuration")
@@ -229,6 +249,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             allowed.add("SHIBA_RAM_TOUCH_POWER")
         if touch_release:
             allowed.add("SHIBA_RAM_TOUCH_RELEASE")
+        if touch_identity:
+            allowed.add("SHIBA_RAM_TOUCH_IDENTITY")
         if power_wake and device_sleep:
             allowed.update({"SHIBA_RAM_UFS_TEST", "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_UFS_HANDOFF",
                             "SHIBA_RAM_UFS_HIBERN8", "SHIBA_RAM_UFS_DEVICE_SLEEP"})
@@ -302,6 +324,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             fragments.append("touch-power.config")
         if touch_release:
             fragments.append("touch-release.config")
+        if touch_identity:
+            fragments.append("touch-identity.config")
     fragments.append("ufs.config" if ufs else "no-block.config")
     for fragment in fragments:
         subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
@@ -313,11 +337,17 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             raise ValueError(f"Missing {name}")
     symbols = {}
     readers = {"shiba_path_read": compare, "shiba_spare_read": spare,
-               "shiba_ram_touch_rails": touch_rails, "shiba_ram_consumer_probe": touch_consumer,
+               "shiba_ram_touch_rails": touch_rails,
                "shiba_ram_consumer_show": touch_consumer}
-    local_functions = {"samsung_gpio_ram_assert_reset": touch_reset, "shiba_ram_touch_cycle": touch_power,
-                       "samsung_gpio_ram_set_reset": touch_release}
-    reader_types = {name: [] for name in (*readers, *local_functions)}
+    functions = {"samsung_gpio_ram_assert_reset": (touch_reset, "t"),
+                 "shiba_ram_touch_cycle": (touch_power, "t"),
+                 "samsung_gpio_ram_set_reset": (touch_release, "t"),
+                 "shiba_ram_touch_identity": (touch_identity, "t"),
+                 "shiba_ram_spi_message": (touch_identity, "T"),
+                 "shiba_ram_spi_probe": (touch_identity, "t")}
+    common = "shiba_ram_consumer_probe"
+    platform = "shiba_ram_platform_probe"
+    reader_types = {name: [] for name in (*readers, *functions, common, platform)}
     for line in (build / "System.map").read_text().splitlines():
         addr, kind, name = line.split()
         symbols[name] = int(addr, 16)
@@ -335,6 +365,13 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     for name in ("pm_suspend", "shiba_ram_sleep_init",
                  "shiba_ram_wakes_show", "wake_timeout", "ram_check", "ram_end"):
         offset(name)
+    # Older platform-only kernels register the common probe directly.
+    # In newer builds it can be inlined into the bus-specific callback.
+    if touch_identity or platform in symbols:
+        functions[platform] = (touch_consumer and not touch_identity, "t")
+        readers[common] = touch_consumer and common in symbols
+    else:
+        readers[common] = touch_consumer
     for name, required in readers.items():
         if required:
             if reader_types[name] not in (["t"], ["T"]):
@@ -342,9 +379,9 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             offset(name)
         elif reader_types[name]:
             raise ValueError(f"Unexpected reader {name}")
-    for name, required in local_functions.items():
-        if reader_types[name] != (["t"] if required else []):
-            raise ValueError(f"Unexpected local symbol {name}")
+    for name, (required, kind) in functions.items():
+        if reader_types[name] != ([kind] if required else []):
+            raise ValueError(f"Unexpected kernel symbol or binding for {name}")
         if required:
             offset(name)
     boot, core = "shiba_boot_wdt_handoff_init", "shiba_watchdog_core_init"
@@ -392,6 +429,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             expected.add("SHIBA_RAM_TOUCH_POWER")
         if touch_release:
             expected.add("SHIBA_RAM_TOUCH_RELEASE")
+        if touch_identity:
+            expected.add("SHIBA_RAM_TOUCH_IDENTITY")
         if wlan_stop:
             expected.update({"SHIBA_RAM_WLAN_PROFILE", "SHIBA_RAM_WLAN_TEST",
                              "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
@@ -490,7 +529,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                               display, spi_host, acpm_read, acpm_mfd,
-                              touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release)
+                              touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release, touch_identity)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -539,9 +578,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                        b"/sys/class/drm/card0-Unknown-1/enabled\0", b"blue\0", b"green\0"):
             if marker not in data:
                 raise ValueError("Missing framebuffer or brightness check")
-    for marker in (b"shiba-ram-init: spi step=", b"/sys/bus/spi/devices\0"):
-        if (marker in data) != spi_host:
-            raise ValueError("Init does not match the SPI host profile")
+    check_spi_init(data, spi_host, touch_identity)
     if spi_host:
         for name in ("shiba_spi20_adapter_init", "exynos_usi_resume_noirq",
                      "s3c64xx_spi_suspend", "s3c64xx_spi_resume"):
@@ -550,7 +587,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
                                                b"shiba-ram-spi: host resumed")):
             raise ValueError("Missing SPI host suspend or resume check")
     check_acpm_init(data, acpm_read, acpm_mfd, touch_rails, touch_provider)
-    check_consumer_init(data, touch_consumer, touch_reset, touch_power, touch_release)
+    check_consumer_init(data, touch_consumer, touch_reset, touch_power, touch_release, touch_identity)
     if acpm_read or acpm_mfd:
         for name in ("acpm_probe", "acpm_pmic_read_reg",
                      "shiba_ram_acpm_id_show", "shiba_ram_acpm_ready"):
@@ -633,18 +670,19 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          wlan_depart_us=None, wlan_joined_us=None, side_keys=False, power_wake=False,
          power_wake_ufs=False, power_wake_display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
          touch_rails=False, touch_provider=False, touch_consumer=False,
-         touch_reset=False, touch_power=False, touch_release=False):
+         touch_reset=False, touch_power=False, touch_release=False, touch_identity=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
                               wlan_interleave_us, wlan_depart_us, wlan_joined_us)
              if args is not None]
     display_choices = (power_wake_display, spi_host, acpm_read, acpm_mfd,
-                       touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release)
+                       touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release, touch_identity)
     display = any(display_choices)
     if power_wake_ufs or display:
         if sum((power_wake_ufs, *display_choices)) != 1 or any((side_keys, power_wake, ufs, hibern8, device_sleep)):
             raise ValueError("Choose a single RAM key and storage profile")
+        touch_release = touch_release or touch_identity
         touch_power = touch_power or touch_release
         touch_reset = touch_reset or touch_power
         touch_consumer = touch_consumer or touch_reset
@@ -685,13 +723,13 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
                  wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                  repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                  display, spi_host, acpm_read, acpm_mfd,
-                 touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release)
+                 touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release, touch_identity)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
                               display, spi_host, acpm_read, acpm_mfd,
-                              touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release)
+                              touch_rails, touch_provider, touch_consumer, touch_reset, touch_power, touch_release, touch_identity)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if 7 <= version <= 18:
@@ -728,6 +766,7 @@ if __name__ == "__main__":
     profile.add_argument("--touch-reset", action="store_true")
     profile.add_argument("--touch-power", action="store_true")
     profile.add_argument("--touch-release", action="store_true")
+    profile.add_argument("--touch-identity", action="store_true")
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
     profile.add_argument("--device-sleep", action="store_true")

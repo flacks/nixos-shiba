@@ -65,6 +65,7 @@ static int logfd = STDOUT_FILENO;
 #define opendir(path) opendir((path) + 1)
 #define stat(path, st) stat((path) + 1, st)
 #define access(path, mode) access((path) + 1, mode)
+#define usleep(usec) ((void)0)
 #define SHIBA_RAM_DISPLAY 1
 #include "spi-host.h"
 int main(void)
@@ -120,12 +121,15 @@ with tempfile.TemporaryDirectory() as folder:
                          ('consumer', 's2mpg14-regulator/s2mpg14-regulator'),
                          ('reset', 's2mpg14-regulator/s2mpg14-regulator'),
                          ('power', 's2mpg14-regulator/s2mpg14-regulator'),
-                         ('release', 's2mpg14-regulator/s2mpg14-regulator')):
+                         ('release', 's2mpg14-regulator/s2mpg14-regulator'),
+                         ('identity', 's2mpg14-regulator/s2mpg14-regulator')):
         flags = ['-DSHIBA_RAM_ACPM_READ=1']
         if mode != 'direct':
             flags.append('-DSHIBA_RAM_ACPM_MFD=1')
-        replies = {'consumer': 'match\n', 'reset': 'output-low\n',
-                   'power': 'cycle-off\n', 'release': 'reset-off\n'}
+        replies = {'consumer': 'match\n', 'reset': 'output-low\n', 'power': 'cycle-off\n',
+                   'release': 'reset-off\n', 'identity': 'identity-off\n'}
+        identity = mode == 'identity'
+        count = int(identity)
         has_consumer = mode in replies
         provider = has_consumer or mode == 'provider'
         rails = provider or mode == 'rails'
@@ -133,21 +137,44 @@ with tempfile.TemporaryDirectory() as folder:
             flags.append('-DSHIBA_RAM_TOUCH_RAILS=1')
         if provider:
             flags.append('-DSHIBA_RAM_TOUCH_PROVIDER=1')
-        if mode == 'release':
+        if identity:
+            flags.append('-DSHIBA_RAM_TOUCH_IDENTITY=1')
+        if mode in ('release', 'identity'):
             flags.append('-DSHIBA_RAM_TOUCH_RELEASE=1')
-        if mode in ('power', 'release'):
+        if mode in ('power', 'release', 'identity'):
             flags.append('-DSHIBA_RAM_TOUCH_POWER=1')
-        if mode in ('reset', 'power', 'release'):
+        if mode in ('reset', 'power', 'release', 'identity'):
             flags.append('-DSHIBA_RAM_TOUCH_RESET=1')
         if has_consumer:
             flags.append('-DSHIBA_RAM_TOUCH_CONSUMER=1')
-            consumer = drivers / 'shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer'
-            consumer.parent.mkdir(parents=True, exist_ok=True)
+            if identity:
+                spi_driver = root / 'sys/bus/spi/drivers/shiba-ram-consumer'
+                spi_driver.mkdir(parents=True)
+                target = master / 'spi23.0'
+                target.mkdir()
+                forward = spi_driver / target.name
+                reverse = target / 'driver'
+                peripheral = devices / target.name
+                forward.symlink_to(target)
+                reverse.symlink_to(spi_driver)
+                peripheral.symlink_to(target)
+                consumer = forward / 'shiba_ram_consumer'
+                check()  # Earlier profiles still reject a correctly bound target.
+            else:
+                consumer = drivers / 'shiba-ram-consumer/shiba-ram-consumer/shiba_ram_consumer'
+                consumer.parent.mkdir(parents=True, exist_ok=True)
             consumer.write_text(replies[mode])
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                         '-fno-sanitize-recover=all', *flags,
                         '-I', source, '-x', 'c', '-', '-o', probe],
                        input=acpm, text=True, check=True)
+        binary = probe.read_bytes()
+        assert (b'/sys/bus/spi/drivers/shiba-ram-consumer/%s/shiba_ram_consumer\0' in binary) == identity
+        assert (b'/sys/bus/platform/drivers/shiba-ram-consumer/' in binary) == (has_consumer and not identity)
+        assert (b'reset-off\n\0' in binary) == (mode == 'release')
+        assert (b'shiba-ram-init: release step=' in binary) == (mode == 'release')
+        assert (b'identity-off\n\0' in binary) == identity
+        assert (b'shiba-ram-init: identity step=' in binary) == identity
         attr = drivers / device / 'shiba_ram_acpm_id'
         attr.parent.mkdir(parents=True, exist_ok=True)
         attr.unlink(missing_ok=True)
@@ -164,9 +191,11 @@ with tempfile.TemporaryDirectory() as folder:
                     suffix += ' provider=2'
                 expected = []
                 for step in range(3):
-                    expected.append(f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0')
+                    expected.append(f'<5>shiba-ram-init: spi step={step} hosts=1 devices={count}')
                     expected.append(f'<5>shiba-ram-init: acpm step={step} id=match{suffix}')
-                    if mode == 'release':
+                    if identity:
+                        expected.append(f'<5>shiba-ram-init: identity step={step} match off')
+                    elif mode == 'release':
                         expected.append(f'<5>shiba-ram-init: release step={step} off')
                     elif mode == 'power':
                         expected.append(f'<5>shiba-ram-init: power step={step} off')
@@ -176,7 +205,7 @@ with tempfile.TemporaryDirectory() as folder:
                         expected.append(f'<5>shiba-ram-init: consumer step={step} match')
                 assert events == expected
             else:
-                assert events == ['<5>shiba-ram-init: spi step=0 hosts=1 devices=0',
+                assert events == [f'<5>shiba-ram-init: spi step=0 hosts=1 devices={count}',
                                   f'<5>shiba-ram-init: read mismatch /{attr.relative_to(root)}']
         if has_consumer:
             consumer.unlink()
@@ -188,6 +217,57 @@ with tempfile.TemporaryDirectory() as folder:
                 assert result.returncode == 1
                 assert result.stdout.splitlines() == expected[:2] + [
                     f'<5>shiba-ram-init: read mismatch /{consumer.relative_to(root)}']
+
+    def reject_inventory():
+        result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5)
+        assert result.returncode == 1, result
+        assert result.stdout.splitlines() == ['<5>shiba-ram-init: SPI host inventory failed step=0'], result
+
+    # Do not consume the ACPM or touch checkpoint on an ambiguous topology.
+    consumer.write_text('identity-off\n')
+    duplicate = masters / 'spi24'
+    duplicate.symlink_to(master)
+    reject_inventory()
+    duplicate.unlink()
+    for entry, correct, wrong in ((link, child, child.parent), (bound, child, child.parent),
+                                  (forward, target, master), (reverse, spi_driver, drivers),
+                                  (peripheral, target, master)):
+        entry.unlink()
+        reject_inventory()
+        entry.symlink_to(wrong)
+        reject_inventory()
+        entry.unlink()
+        entry.symlink_to(correct)
+    for name in ('spi23.1', 'spi24.0', 'spi23.00', 'spi23', 'other'):
+        alias = devices / name
+        alias.symlink_to(target)
+        reject_inventory()
+        peripheral.unlink()
+        reject_inventory()
+        alias.unlink()
+        peripheral.symlink_to(target)
+    extra = devices / 'spi23.1'
+    extra.symlink_to(root / 'absent')
+    reject_inventory()
+    extra.unlink()
+    # Both links resolve to the same device, but it is under the wrong parent.
+    misplaced = child / target.name
+    target.rename(misplaced)
+    for entry in (forward, peripheral):
+        entry.unlink()
+        entry.symlink_to(misplaced)
+    reject_inventory()
+    forward.unlink()
+    peripheral.unlink()
+    # A newly assigned controller number must also work on all three checks.
+    master.rename(masters / 'spi0')
+    moved = misplaced.rename(masters / 'spi0/spi0.0')
+    (spi_driver / moved.name).symlink_to(moved)
+    (devices / moved.name).symlink_to(moved)
+    result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5, check=True)
+    assert result.stdout.splitlines() == expected
+    (devices / moved.name).unlink()
+    (masters / 'spi0').rename(master)
 
     extra = masters / 'spi24'
     extra.mkdir()
@@ -210,4 +290,4 @@ with tempfile.TemporaryDirectory() as folder:
     check()
     bound.symlink_to(child.parent)
     check()
-print('Passed isolated SPI host timer, topology and child exclusion checks.')
+print('Passed SPI host timer, child exclusion and single-target identity checks.')

@@ -17,6 +17,9 @@ if '--require-power' in sys.argv[2:] and not (has_reset and has_power):
 has_release = 'CONFIG_SHIBA_RAM_TOUCH_RELEASE' in driver
 if '--require-release' in sys.argv[2:] and not (has_reset and has_power and has_release):
     raise SystemExit('Missing RAM touch reset release consumer')
+has_identity = 'CONFIG_SHIBA_RAM_TOUCH_IDENTITY' in driver
+if '--require-identity' in sys.argv[2:] and not (has_reset and has_power and has_release and has_identity):
+    raise SystemExit('Missing RAM touch SPI identity consumer')
 pm = (linux / 'shiba-ram-s2idle.c').read_text()
 irq = runpy.run_path(str(here / 'ram-power-irq.py'))
 
@@ -36,6 +39,7 @@ program += r"""
 #define PTR_ERR(ptr) ((int)(intptr_t)(ptr))
 #define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095)
 #define dev_get_drvdata(dev) ((dev)->data)
+#define dev_set_drvdata(dev, ptr) ((dev)->data = (ptr))
 #define platform_set_drvdata(pdev, ptr) ((pdev)->dev.data = (ptr))
 #define sysfs_emit(buf, ...) snprintf(buf, 64, __VA_ARGS__)
 struct device_node { int id; };
@@ -315,6 +319,127 @@ static void usleep_range(unsigned min, unsigned max)
 #endif
 
 static struct device_node consumer, other_node;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY
+typedef uint8_t u8;
+typedef uint16_t u16;
+struct spi_device { struct device dev; };
+struct spi_transfer {
+    const void *tx_buf;
+    void *rx_buf;
+    unsigned int len, speed_hz, bits_per_word, cs_change;
+};
+struct spi_message {
+    struct spi_device *spi;
+    struct { unsigned int count; struct spi_transfer *first; } transfers;
+    unsigned int actual_length;
+    int status;
+};
+static unsigned transfers, identities, waits;
+static struct spi_device *touch_device;
+#define to_spi_device(dev) ((struct spi_device *)(dev))
+#undef cmpxchg
+#define cmpxchg(p,x,y) __sync_val_compare_and_swap((p), (x), (y))
+#define xchg(p,y) __atomic_exchange_n((p), (y), __ATOMIC_SEQ_CST)
+#define spi_message_init_with_transfers(msg, xfer, n) do { \
+    memset((msg), 0, sizeof(*(msg))); \
+    (msg)->transfers.count = (n); (msg)->transfers.first = (xfer); \
+} while (0)
+#define list_is_singular(list) ((list)->count == 1)
+#define list_first_entry(list, type, member) ((list)->first)
+#define get_unaligned_le16(p) ((p)[0] | ((p)[1] << 8))
+static u8 buffer[72];
+static void *kzalloc(size_t len, int flags)
+{
+    assert(len == sizeof(buffer) && reset.raw && vddio.enabled && avdd.enabled);
+    memset(buffer, 0, len);
+    return !strcmp(scenario, "spi-alloc") ? NULL : buffer;
+}
+static void msleep(unsigned ms)
+{
+    assert(ms == 100 && waits == wakes && release_waits == wakes + 1);
+    assert(reset.raw && vddio.enabled && avdd.enabled && edge_logs == 2 * wakes + 1);
+    ++waits;
+    now += ms * NSEC_PER_MSEC;
+    if (!strcmp(scenario, "spi-timeout"))
+        now = 30 * NSEC_PER_SEC;
+    if (!strcmp(scenario, "spi-reset"))
+        reset.raw = 0;
+}
+bool shiba_ram_spi_message(struct spi_message *msg);
+static int spi_sync(struct spi_device *spi, struct spi_message *msg)
+{
+    static const u8 request[36] = {0xf1, 0, 1, 0, 0x14, 0xff, 0xff, 0xff};
+    assert(spi == touch_device && transfers == wakes && shiba_ram_acpm_ready(wakes));
+    assert(reset.raw && !direction && vddio.enabled && avdd.enabled);
+    assert(waits == wakes + 1 && edge_logs == 2 * wakes + 1);
+    ++transfers;
+    assert(msg->transfers.count == 1);
+    struct spi_transfer *xfer = msg->transfers.first;
+    assert(xfer->len == sizeof(request) && !memcmp(xfer->tx_buf, request, sizeof(request)));
+    assert(xfer->rx_buf == buffer + 36 && xfer->tx_buf == buffer && !xfer->cs_change);
+    assert(xfer->bits_per_word == 8 && xfer->speed_hz == 6240000);
+    msg->spi = spi;
+    /* A different message must not consume the queued request. The driver
+     * can run on a worker. Any malformed queued request consumes its grant. */
+    current = &other;
+    struct spi_message copy = *msg;
+    assert(!shiba_ram_spi_message(NULL) && !shiba_ram_spi_message(&copy));
+    if (!strncmp(scenario, "spi-bad-", 8)) {
+        struct spi_transfer original = *xfer;
+        const char *bad = scenario + 8;
+        if (!strcmp(bad, "extra")) ++msg->transfers.count;
+        else if (!strcmp(bad, "empty")) --msg->transfers.count;
+        else if (!strcmp(bad, "len")) --xfer->len;
+        else if (!strcmp(bad, "tx")) xfer->tx_buf = NULL;
+        else if (!strcmp(bad, "rx")) xfer->rx_buf = NULL;
+        else if (!strcmp(bad, "word")) xfer->bits_per_word = 16;
+        else if (!strcmp(bad, "speed")) --xfer->speed_hz;
+        else if (!strcmp(bad, "cs")) xfer->cs_change = 1;
+        else if (!strcmp(bad, "write")) buffer[0] = 0xf0;
+        else if (!strcmp(bad, "address")) buffer[4] ^= 1;
+        else if (!strcmp(bad, "dummy")) buffer[7] ^= 1;
+        else if (!strcmp(bad, "tail")) buffer[35] ^= 1;
+        else assert(0);
+        assert(!shiba_ram_spi_message(msg));
+        msg->transfers.count = 1;
+        *xfer = original;
+        memcpy(buffer, request, sizeof(request));
+        assert(!shiba_ram_spi_message(msg));
+        current = &pid1;
+        return -EOPNOTSUPP;
+    }
+    if (strcmp(scenario, "spi-skipped")) {
+        assert(shiba_ram_spi_message(msg));
+        assert(!shiba_ram_spi_message(msg));
+    }
+    current = &pid1;
+    if (!strcmp(scenario, "spi-expired"))
+        now = 30 * NSEC_PER_SEC;
+    if (!strcmp(scenario, "spi-error"))
+        return -EIO;
+    msg->actual_length = xfer->len - !strcmp(scenario, "spi-short");
+    msg->status = !strcmp(scenario, "spi-status") ? -EIO : 0;
+    /* Model a synthetic version record with an independent little-endian sum. */
+    u8 *record = (u8 *)xfer->rx_buf + 8;
+    memset(record, 0, 28);
+    if (strcmp(scenario, "spi-zero")) {
+        for (unsigned i = 0; i < 26; ++i)
+            record[i] = i + 1;
+    }
+    if (!strcmp(scenario, "spi-ff"))
+        memset(record, 0xff, 26);
+    if (wakes && !strcmp(scenario, "spi-drift"))
+        record[0] ^= 1;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 26; ++i)
+        sum += record[i];
+    record[26] = sum;
+    record[27] = sum >> 8;
+    if (!strcmp(scenario, "spi-checksum"))
+        record[27] ^= 1;
+    return 0;
+}
+#endif
 static unsigned requested;
 static bool of_machine_is_compatible(const char *machine)
 {
@@ -327,7 +452,11 @@ static bool shiba_spi20_adapter_ready(void)
 }
 static struct device_node *of_find_node_by_path(const char *path)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY
+    assert(!strcmp(path, "/usi@111d00c0/spi@111d0000/touch@0"));
+#else
     assert(!strcmp(path, "/shiba-ram-consumer"));
+#endif
     return strcmp(scenario, "probe-missing") ? &consumer : NULL;
 }
 static void *devm_kzalloc(struct device *dev, size_t len, int flags)
@@ -354,6 +483,16 @@ static char previous[128], event[128];
 #ifdef CONFIG_SHIBA_RAM_TOUCH_POWER
 static void check_log(void)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY
+    if (!strncmp(event, "identity ", 9)) {
+        char expected[128];
+        assert(transfers == wakes + 1 && identities == wakes && edge_logs == 2 * wakes + 1);
+        assert(reset.raw && vddio.enabled && avdd.enabled);
+        ++identities;
+        snprintf(expected, sizeof(expected), "identity step=%u bytes=28 checksum=ok match=1\n", wakes);
+        assert(!strcmp(event, expected));
+    }
+#endif
 #ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
     if (!strncmp(event, "release ", 8) || !strncmp(event, "reassert ", 9)) {
         char expected[128];
@@ -387,6 +526,12 @@ static void check_log(void)
 """
 program += driver[driver.index('struct shiba_ram_consumer {'):driver.index('static DEVICE_ATTR_RO')]
 program += irq['fn'](driver, 'shiba_ram_consumer_probe')
+if 'shiba_ram_platform_probe(' in driver:
+    program += '#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY\n'
+    program += irq['fn'](driver, 'shiba_ram_spi_probe')
+    program += '#else\n' + irq['fn'](driver, 'shiba_ram_platform_probe') + '#endif\n'
+else:
+    program += '#define shiba_ram_platform_probe shiba_ram_consumer_probe\n'
 program += r"""
 
 static void cycle(struct device *dev)
@@ -438,8 +583,23 @@ static void exercise_power(struct device *dev)
         assert(!shiba_ram_touch_update(0x2e, 0xc0, 0xc0));
         assert(!shiba_ram_touch_update(0x43, 0xc0, 0));
         assert(!shiba_ram_touch_update(0x2e, 0xc0, 0));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY
+        assert(!pending_identity);
+        if (!strncmp(scenario, "spi-", 4) && (step || strcmp(scenario, "spi-drift"))) {
+            bool before = !strcmp(scenario, "spi-timeout") || !strcmp(scenario, "spi-reset") ||
+                          !strcmp(scenario, "spi-alloc");
+            assert(ret < 0 && !*text && transfers == step + !before && identities == step);
+            assert(!strcmp(sequence + first, "VAav") && !avdd.enabled && !vddio.enabled);
+            assert(!reset.raw && !direction && reassertions == step + 1 && settle_waits == step + 1);
+            unsigned calls = reads + updates + samples;
+            now = 6 * NSEC_PER_SEC;
+            assert(shiba_ram_consumer_show(dev, NULL, text) < 0);
+            assert(calls == reads + updates + samples && transfers == step + !before);
+            return;
+        }
+#endif
         if (strcmp(scenario, "input") && strcmp(scenario, "output") &&
-            strcmp(scenario, "high-to-low")) {
+            strcmp(scenario, "high-to-low") && strcmp(scenario, "spi-drift")) {
             assert(ret < 0);
             if (error_at || skip) {
                 const char *expected = error_at == 1 ? "V" : error_at == 2 ? "VAv" :
@@ -478,7 +638,13 @@ static void exercise_power(struct device *dev)
             return;
         }
 #ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY
+        assert(ret == 13 && !strcmp(text, "identity-off\n"));
+        assert(transfers == step + 1 && identities == step + 1);
+        text[0] = 0;
+#else
         assert(ret == 10 && !strcmp(text, "reset-off\n"));
+#endif
         assert(edges == (step + 1) * 2 && edge_logs == edges && release_waits == step + 1);
         assert(reassertions == step + 1 && immediate_reads == step + 1 && settle_waits == step + 1);
 #else
@@ -548,7 +714,11 @@ static void exercise_reset(struct device *dev)
 
 int main(int argc, char **argv)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY
+    struct spi_device pdev = { .dev.of_node = &consumer };
+#else
     struct platform_device pdev = { .dev.of_node = &consumer };
+#endif
     char text[64] = {};
     assert(argc == 2);
     scenario = argv[1];
@@ -560,7 +730,12 @@ int main(int argc, char **argv)
         reset.raw = 1;
     if (!strcmp(scenario, "probe-other"))
         pdev.dev.of_node = &other_node;
-    int ret = shiba_ram_consumer_probe(&pdev);
+#ifdef CONFIG_SHIBA_RAM_TOUCH_IDENTITY
+    touch_device = &pdev;
+    int ret = shiba_ram_spi_probe(&pdev);
+#else
+    int ret = shiba_ram_platform_probe(&pdev);
+#endif
     assert(!reads);
     if (!reset.active_low || !strncmp(scenario, "probe-", 6)) {
         int error = -ENODEV;
@@ -663,3 +838,20 @@ if has_release:
                '#define CONFIG_SHIBA_RAM_TOUCH_POWER 1\n'
                '#define CONFIG_SHIBA_RAM_TOUCH_RELEASE 1\n' + program, release_cases)
     print('Passed', len(release_cases), 'RAM reset release and reassertion checks.')
+
+if has_identity:
+    identity_cases = release_cases + [
+        'spi-expired', 'spi-skipped', 'spi-error', 'spi-short', 'spi-zero',
+        'spi-checksum', 'spi-drift', 'spi-ff', 'spi-status', 'spi-alloc',
+        'spi-reset', 'spi-timeout', 'gpio-16', 'gpio-17',
+    ]
+    identity_cases.extend('spi-bad-' + kind for kind in (
+        'extra', 'empty', 'len', 'tx', 'rx', 'word', 'speed', 'cs',
+        'write', 'address', 'dummy', 'tail',
+    ))
+    identity_cases.extend(case for case in cases if case.startswith('probe-'))
+    irq['run']('#define CONFIG_SHIBA_RAM_TOUCH_RESET 1\n'
+               '#define CONFIG_SHIBA_RAM_TOUCH_POWER 1\n'
+               '#define CONFIG_SHIBA_RAM_TOUCH_RELEASE 1\n'
+               '#define CONFIG_SHIBA_RAM_TOUCH_IDENTITY 1\n' + program, identity_cases)
+    print('Passed', len(identity_cases), 'RAM SPI identity and cleanup checks.')
