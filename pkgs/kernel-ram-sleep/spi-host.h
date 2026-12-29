@@ -82,7 +82,11 @@ static bool check_spi_host(unsigned int step)
 	if (!step)
 		for (int i = 0; i < 100 && access(TOUCH_CONSUMER, F_OK); ++i)
 			usleep(10000);
-#ifdef SHIBA_RAM_TOUCH_POWER
+#ifdef SHIBA_RAM_TOUCH_RELEASE
+	if (!read_attr(TOUCH_CONSUMER, "reset-off\n"))
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: release step=%u off\n", step);
+#elif defined(SHIBA_RAM_TOUCH_POWER)
 	if (!read_attr(TOUCH_CONSUMER, "cycle-off\n"))
 		return false;
 	dprintf(logfd, "<5>shiba-ram-init: power step=%u off\n", step);

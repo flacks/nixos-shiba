@@ -25,6 +25,9 @@ reset = re.search(r"static bool shiba_ram_reset_line\(.*?\n\}\n#endif\n\n"
                   (source / "pinctrl-samsung.c").read_text(), re.S)
 if "--require-reset" in sys.argv[2:] and not reset:
     raise SystemExit("Missing RAM reset drive policy")
+release = "samsung_gpio_ram_set_reset" in gpio[0]
+if "--require-release" in sys.argv[2:] and not release:
+    raise SystemExit("Missing RAM reset release policy")
 
 model = r"""
 #include <assert.h>
@@ -60,6 +63,26 @@ static int samsung_gpio_get_direction(struct gpio_chip *gc, unsigned offset)
     assert(!strcmp(gc->label, "gpp21") && offset == 2);
     return direction;
 }
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+static int target = -1, sets;
+static bool shiba_ram_touch_drive(int value)
+{
+    assert(value == 0 || value == 1);
+    if (target != value)
+        return false;
+    target = -1;
+    return true;
+}
+static int samsung_gpio_set(struct gpio_chip *gc, unsigned offset, int value)
+{
+    assert(!strcmp(dev_name(gc->parent), "10c40000.pinctrl"));
+    assert(!strcmp(gc->label, "gpp21") && gc->ngpio == 8 && offset == 2);
+    assert(target == -1 && !direction && (!value || !level));
+    sets++;
+    level = value;
+    return result;
+}
+#endif
 #endif
 static int gpiochip_generic_request(struct gpio_chip *gc, unsigned offset)
 {
@@ -148,6 +171,17 @@ static void check_touch_request(void)
                 if (!allowed || v)
                     assert(samsung_gpio_ram_assert_reset(&gc, pin, v) == -EPERM);
 #endif
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+            for (int v = -1; v <= 2; v++) {
+                target = v;
+                if (!allowed || v < 0 || v > 1) {
+                    assert(samsung_gpio_ram_set_reset(&gc, pin, v) == -EPERM);
+                    assert(target == v);
+                }
+            }
+            target = -1;
+            assert(!sets);
+#endif
             assert(!writes);
         }
     }
@@ -220,6 +254,23 @@ int main(int argc, char **argv)
     if (fault != 6)
         assert(samsung_gpio_ram_assert_reset(&reset, 2, 0) == -EPERM);
     assert(writes == (fault < 2 || fault == 8));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+    for (int v = 0; v <= 1; v++) {
+        for (direction = -1; direction <= 2; direction++) {
+            for (int raw = -1; raw <= 1; raw++) {
+                level = raw;
+                sets = 0;
+                target = !v;
+                assert(samsung_gpio_ram_set_reset(&reset, 2, v) == -EPERM);
+                target = v;
+                bool valid = direction == 0 && (!v || !raw);
+                assert(samsung_gpio_ram_set_reset(&reset, 2, v) == (valid ? result : -EIO));
+                assert(target == -1 && sets == valid);
+                assert(samsung_gpio_ram_set_reset(&reset, 2, v) == -EPERM);
+            }
+        }
+    }
+#endif
 #endif
 }
 """
@@ -230,6 +281,8 @@ with tempfile.TemporaryDirectory() as tmp:
         profiles.append(["-DCONFIG_SHIBA_RAM_TOUCH_CONSUMER=1"])
     if reset:
         profiles.append(profiles[-1] + ["-DCONFIG_SHIBA_RAM_TOUCH_RESET=1"])
+    if release:
+        profiles.append(profiles[-1] + ["-DCONFIG_SHIBA_RAM_TOUCH_RELEASE=1"])
     helpers = "#ifdef CONFIG_SHIBA_RAM_TOUCH_CONSUMER\n" + reset[0] if reset else ""
     for flags in profiles:
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -238,10 +291,12 @@ with tempfile.TemporaryDirectory() as tmp:
                         f"-DHAS_RESET={int(bool(reset))}", "-x", "c", "-", "-o", exe],
                        input="\n".join([model, types[0], guard[0], helpers, gpio[0], test]),
                        text=True, check=True)
-        for fault in range(9 if len(flags) == 2 else 1):
+        for fault in range(9 if len(flags) >= 2 else 1):
             subprocess.run([exe, str(fault)], check=True)
 
-if reset:
+if release:
+    print("UFS and reset policy passed, including level, direction and single-use release checks.")
+elif reset:
     print("UFS and reset GPIO guards passed, including one-shot assertion and eight variants.")
 elif has_consumer:
     print("Both profiles preserved the UFS policy. Only the touch consumer could claim gpp21-2 as-is.")

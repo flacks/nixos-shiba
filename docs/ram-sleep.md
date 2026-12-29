@@ -52,6 +52,8 @@ The [reset test](#holding-touchscreen-reset-low) holds that line low
 as an output while the supplies stay disabled.
 The [power test](#cycling-the-touchscreen-supplies) cycles both supplies
 with reset asserted and verifies that they are off before each sleep.
+The [reset release test](#releasing-reset-while-powered) briefly lets the
+touch controller start during each powered interval.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -68,7 +70,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 30 enable read-only block devices and still exclude
+Profiles 21 through 31 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -745,6 +747,57 @@ Confirmed B unlocked automatically and restored Phosh, wvkbd and
 the installed Goodix device. The 1 MiB USB echo, Wi-Fi DNS and HTTPS
 checks passed. Slot records and all 36 boot ranges were unchanged.
 
+## Releasing reset while powered
+
+Profile 31 releases and reasserts reset in each of the three supply cycles.
+Once AVDD has settled for 15 ms, both control bytes must show the
+expected on-state and GPP21-2 must be a low output. The consumer
+releases active-low reset, waits 4 ms and checks for a high output.
+It then reasserts reset, records the immediate level and waits
+2 ms using the reset interval from the Berlin driver. The pin must
+read low as an output before the normal shutdown sequence. The pin
+driver accepts only the requested level on GPP21-2 and consumes each
+request once.
+
+A failed release still triggers a reset assertion and supply cleanup.
+An expired test window prevents a new release but allows cleanup.
+This profile leaves the SPI bus empty and the touch interrupt unused.
+The first run stopped after the initial high reading. That build
+combined the low write, direction and immediate read checks into one
+result. It did not identify which failed and never reached suspend.
+
+```sh
+python3 -IB tests/ram-touch-consumer.py "$linux" --require-release
+python3 -IB tests/ram-ufs-pins.py "$linux" --require-release
+python3 -IB tests/s2mpg14-access.py "$linux" --require-power
+python3 -IB tests/ram-spi-host.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --touch-release "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Keep USB-Cereal connected through the automatic restart. Check the
+capture with `python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+
+In the revised build reset read high after release on all three
+cycles. The write to reassert reset succeeded each time. The first
+read still returned high on all three cycles and the second returned
+low after the 2 ms wait. The immediate sample alone is insufficient
+to check assertion. This test does not measure the edge timing or
+establish the minimum delay. Both supplies returned to their original
+disabled settings each time.
+
+| Cycle | Timer to wake | Entire freeze request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| 1 | 2016 ms | 2340 ms | 59 s → 57 s |
+| 2 | 2004 ms | 2344 ms | 59 s → 57 s |
+
+All three UFS reads matched. The display and SPI host resumed twice.
+Both the initial and revised images returned to confirmed B with
+automatic unlock. The Phosh, USB echo, Wi-Fi DNS and HTTPS checks
+passed on return. Slot records and all 36 boot ranges matched the
+baseline. The installed kernel registered Goodix again. Testing
+communication with the controller during a RAM boot is still pending.
+
 ## Read-only UFS setup
 
 The [fourth kernel](https://git.4ray.co/jean/linux-shiba/src/commit/b6309b8e66a6b2d41c52a6bae335a520fa155972/drivers/ufs/core/ufshcd.c)
@@ -1225,6 +1278,7 @@ Use the kernel revision and builder option for the desired test.
 | Touchscreen resource acquisition, 7.3.11 | `4ef4d62e9e2827a6613cba36164eb17dc46451d6` | `--touch-consumer` |
 | Touchscreen reset held low, 7.3.11 | `db25018fdb003ae5f3ae27cccb0195372d5a2d4e` | `--touch-reset` |
 | Touchscreen supply cycles, 7.3.11 | `f53a20a050e06ad3e3e00fe118dc2ef42be46ef1` | `--touch-power` |
+| Touchscreen reset release, 7.3.11 | `afc8187069dcb64cf494ea3c76044c56795f2f0b` | `--touch-release` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -1333,7 +1387,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–30 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–31 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1432,7 +1486,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 30 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 31 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1460,6 +1514,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Touchscreen resource acquisition | 3,309,568 | `8d7ed7101ff7f22a2ee28d0002a7825466c657b4915f681516edcd096f54b991` |
 | Touchscreen reset held low | 3,309,568 | `01f41f2c85d4f5c94bf94535449a94b7495933b45411d6892145d2fbfe28d74b` |
 | Touchscreen supply cycles | 3,309,568 | `a11dfa1c4a26bd897448b433b5cc9f31d0687ee7d0d1c003ae4ccbcf8f65c95e` |
+| Touchscreen reset release | 3,309,568 | `57d3a65c3650186b6107c3102c54a026cfd9264192452ff5c4c72105c00d366c` |
 
 ## Handset results
 
@@ -1478,7 +1533,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–30 it also checks the duration
+restart. For profiles 2–13 and 16–31 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

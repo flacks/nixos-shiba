@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), *range(21, 31)):
+for profile in (*range(1, 20), *range(21, 32)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -528,19 +528,24 @@ for bad in ("GPP21-2: deassert", "gpiod_set_value: 1", "shiba-ram-consumer: rese
             "shiba-ram-acpm: blocked PMIC write", "input: Goodix Berlin Capacitive TouchScreen"):
     rejects(reset[:-2] + [bad] + reset[-2:])
 
-def power_trace(before):
+def power_trace(before, immediate=None):
     lines = []
     step = 0
+    release = immediate is not None
+    result = "release" if release else "power"
     for line in consumer_trace(0, started, before):
         if line.startswith("shiba-ram-init: reset "):
-            lines.append(f"shiba-ram-init: power step={step} off")
+            lines.append(f"shiba-ram-init: {result} step={step} off")
             step += 1
             continue
-        lines.append(line.replace("sleep29", "sleep30"))
+        lines.append(line.replace("sleep29", "sleep31" if release else "sleep30"))
         if line.startswith("shiba-ram-consumer: reset "):
             for ldo4, ldo25 in (("3c", "ec"), ("fc", "ec"), ("3c", "ec"), ("3c", "2c")):
                 lines.append(f"shiba-ram-consumer: power step={step} ldo4=0x{ldo4} "
                              f"ldo25=0x{ldo25} reset=0")
+                if release and ldo4 == "fc":
+                    lines += [f"shiba-ram-consumer: release step={step} raw=1",
+                              f"shiba-ram-consumer: reassert step={step} immediate={immediate[step]} raw=0"]
     return lines
 
 
@@ -572,4 +577,34 @@ for bad in ("shiba-ram-acpm: blocked PMIC write", "shiba-ram-consumer: power fai
             "sec-pmic-acpm: update failed", "LDO25M: enabled", "regmap: update_bits",
             "GPP21-2: deassert", "input: Goodix Berlin Capacitive TouchScreen"):
     rejects(powered[:-2] + [bad] + powered[-2:])
+
+for before, immediate in ((0, [0, 0, 0]), (1, [1, 1, 1]), (1, [1, 0, 1])):
+    released = power_trace(before, immediate)
+    assert parse(released) == dict(parse(power_trace(before)), touch_reset_releases=3,
+                                   touch_reset_reassertions=3, touch_reset_immediate=immediate)
+rejects([line.replace("sleep30", "sleep31") for line in powered])
+for i, line in enumerate(released):
+    if "release step=" in line or "reassert step=" in line:
+        rejects(released[:i] + released[i + 1:])
+        rejects(released[:i] + [line] + released[i:])
+        rejects(released[:i - 1] + [line, released[i - 1]] + released[i + 1:])
+        rejects(released[:i] + ["unrelated event"] + released[i:])
+    if "reassert step=" in line:
+        rejects(released[:i + 1] + ["unrelated event"] + released[i + 1:])
+        rejects(released[:i] + [released[i + 1], line] + released[i + 2:])
+        rejects(released[:i] + [line.replace("raw=0", "raw=1")] + released[i + 1:])
+for old, new in (("sleep31", "sleep30"), ("release step=0 raw=1", "release step=0 raw=0"),
+                 (" immediate=0", ""), ("immediate=1", "immediate=2"),
+                 ("immediate=1", "immediate=01"), ("immediate=0", "immediate=-1"),
+                 ("immediate=0 raw=0", "immediate=0 raw=00"),
+                 ("release step=2 raw=1", "release step=2 raw=01"),
+                 ("consumer: release step=1", "consumer: release step=0"),
+                 ("consumer: reassert step=2", "consumer: reassert step=1"),
+                 ("init: release step=2 off", "init: power step=2 off"),
+                 ("0xfc", "0x3c"), ("reset_raw=0", "reset_raw=1"), ("enabled=0", "enabled=1")):
+    assert any(old in line for line in released)
+    rejects([line.replace(old, new) for line in released])
+for bad in ("GPP21-2: reset toggled", "shiba-ram-consumer: release step=2 raw=1",
+            "shiba-ram-acpm: blocked PMIC update", "input: Goodix Berlin Capacitive TouchScreen"):
+    rejects(released[:-2] + [bad] + released[-2:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

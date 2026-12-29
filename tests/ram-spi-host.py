@@ -119,11 +119,13 @@ with tempfile.TemporaryDirectory() as folder:
                          ('provider', 's2mpg14-regulator/s2mpg14-regulator'),
                          ('consumer', 's2mpg14-regulator/s2mpg14-regulator'),
                          ('reset', 's2mpg14-regulator/s2mpg14-regulator'),
-                         ('power', 's2mpg14-regulator/s2mpg14-regulator')):
+                         ('power', 's2mpg14-regulator/s2mpg14-regulator'),
+                         ('release', 's2mpg14-regulator/s2mpg14-regulator')):
         flags = ['-DSHIBA_RAM_ACPM_READ=1']
         if mode != 'direct':
             flags.append('-DSHIBA_RAM_ACPM_MFD=1')
-        replies = {'consumer': 'match\n', 'reset': 'output-low\n', 'power': 'cycle-off\n'}
+        replies = {'consumer': 'match\n', 'reset': 'output-low\n',
+                   'power': 'cycle-off\n', 'release': 'reset-off\n'}
         has_consumer = mode in replies
         provider = has_consumer or mode == 'provider'
         rails = provider or mode == 'rails'
@@ -131,9 +133,11 @@ with tempfile.TemporaryDirectory() as folder:
             flags.append('-DSHIBA_RAM_TOUCH_RAILS=1')
         if provider:
             flags.append('-DSHIBA_RAM_TOUCH_PROVIDER=1')
-        if mode == 'power':
+        if mode == 'release':
+            flags.append('-DSHIBA_RAM_TOUCH_RELEASE=1')
+        if mode in ('power', 'release'):
             flags.append('-DSHIBA_RAM_TOUCH_POWER=1')
-        if mode in ('reset', 'power'):
+        if mode in ('reset', 'power', 'release'):
             flags.append('-DSHIBA_RAM_TOUCH_RESET=1')
         if has_consumer:
             flags.append('-DSHIBA_RAM_TOUCH_CONSUMER=1')
@@ -162,7 +166,9 @@ with tempfile.TemporaryDirectory() as folder:
                 for step in range(3):
                     expected.append(f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0')
                     expected.append(f'<5>shiba-ram-init: acpm step={step} id=match{suffix}')
-                    if mode == 'power':
+                    if mode == 'release':
+                        expected.append(f'<5>shiba-ram-init: release step={step} off')
+                    elif mode == 'power':
                         expected.append(f'<5>shiba-ram-init: power step={step} off')
                     elif mode == 'reset':
                         expected.append(f'<5>shiba-ram-init: reset step={step} output-low')

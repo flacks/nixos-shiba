@@ -14,6 +14,9 @@ if '--require-reset' in sys.argv[2:] and not has_reset:
 has_power = 'CONFIG_SHIBA_RAM_TOUCH_POWER' in driver
 if '--require-power' in sys.argv[2:] and not (has_reset and has_power):
     raise SystemExit('Missing RAM touch power consumer')
+has_release = 'CONFIG_SHIBA_RAM_TOUCH_RELEASE' in driver
+if '--require-release' in sys.argv[2:] and not (has_reset and has_power and has_release):
+    raise SystemExit('Missing RAM touch reset release consumer')
 pm = (linux / 'shiba-ram-s2idle.c').read_text()
 irq = runpy.run_path(str(here / 'ram-power-irq.py'))
 
@@ -45,6 +48,9 @@ static struct gpio_desc reset = {0, true};
 static struct regulator avdd = {3300000, 0}, vddio = {1800000, 0};
 static unsigned reads, expire, fail;
 static const char *scenario;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+static unsigned reassertions, immediate_reads, settle_waits, at_reassert;
+#endif
 
 enum operation { RESET, AVDD_ENABLED, VDDIO_ENABLED, AVDD_VOLTS, VDDIO_VOLTS,
                  DIRECTION, DRIVE };
@@ -89,6 +95,19 @@ static int regulator_is_enabled(struct regulator *r)
 static int gpiod_get_raw_value_cansleep(struct gpio_desc *gpio)
 {
     assert(gpio == &reset);
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+    /* The pin readback can lag the output latch when reset is reasserted. */
+    if (immediate_reads < reassertions) {
+        assert(!gpio->raw && vddio.enabled && avdd.enabled);
+        ++immediate_reads;
+        if (!strcmp(scenario, "reassert-invalid"))
+            return sample(RESET, 2);
+        if (!strcmp(scenario, "high-to-low"))
+            return sample(RESET, 1);
+    }
+    if (reassertions && !strcmp(scenario, "reassert-stuck"))
+        return sample(RESET, 1);
+#endif
     return sample(RESET, gpio->raw);
 }
 static bool gpiod_is_active_low(struct gpio_desc *gpio)
@@ -124,9 +143,51 @@ static unsigned errors;
 #define S2MPG14_PMIC_L25CTRL 0x43
 struct regmap { int id; };
 static struct regmap pmic, other_map;
-static unsigned updates, samples, delays, fault, corrupt, skip, error_at;
+static unsigned updates, samples, delays, fault, corrupt, skip, error_at, logged;
 static unsigned posted, recovered, verified;
 static char sequence[16];
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+static unsigned edges, release_waits, edge_logs;
+bool shiba_ram_touch_drive(int value);
+static int gpiod_set_value_cansleep(struct gpio_desc *gpio, int logical)
+{
+    /* The consumer sees active-low logical levels. The pin driver sees raw. */
+    int raw = !logical;
+    assert(gpio == &reset && gpio->active_low && !direction && drives == 1);
+    assert(vddio.enabled && avdd.enabled && updates == wakes * 4 + 2);
+    assert(logged == updates);
+    assert(delays == (wakes + 1) * 2 && logical == (int)(edges % 2));
+    assert(edges < (wakes + 1) * 2);
+    ++edges;
+    current = &other;
+    assert(!shiba_ram_touch_drive(raw));
+    current = &pid1;
+    assert(!shiba_ram_touch_drive(!raw));
+    if (raw && !strcmp(scenario, "release-expired")) {
+        now = 30 * NSEC_PER_SEC;
+        assert(!shiba_ram_touch_drive(raw));
+        return -ETIME;
+    }
+    if (raw && !strcmp(scenario, "release-skipped"))
+        return 0; /* GPIO core reported success without calling the provider. */
+    if (!raw) {
+        ++reassertions;
+        at_reassert = reads;
+    }
+    if (!raw && !strcmp(scenario, "reassert-skipped")) {
+        gpio->raw = 0; /* A matching readback alone cannot prove authorization. */
+        return 0;
+    }
+    assert(shiba_ram_touch_drive(raw));
+    assert(!shiba_ram_touch_drive(raw));
+    gpio->raw = raw;
+    if (raw && !strcmp(scenario, "release-error"))
+        return -EIO;
+    if (!raw && !strcmp(scenario, "reassert-error"))
+        return -EIO;
+    return 0;
+}
+#endif
 bool shiba_ram_touch_update(unsigned int reg, unsigned int mask, unsigned int val);
 static struct regmap *regulator_get_regmap(struct regulator *r)
 {
@@ -219,6 +280,29 @@ static int regulator_disable(struct regulator *r)
 }
 static void usleep_range(unsigned min, unsigned max)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+    if (min == 2000) {
+        assert(max == 2100 && !reset.raw && !direction && vddio.enabled && avdd.enabled);
+        assert(edges == 2 * wakes + 2 && settle_waits == wakes);
+        assert(immediate_reads == wakes + 1 && reads == at_reassert + 1);
+        ++settle_waits;
+        now += min * 1000ULL;
+        if (!strcmp(scenario, "reassert-timeout"))
+            now = 30 * NSEC_PER_SEC;
+        return;
+    }
+    if (min == 4000) {
+        assert(max == 4100 && reset.raw && !direction && vddio.enabled && avdd.enabled);
+        assert(edges == 2 * wakes + 1 && release_waits == wakes);
+        ++release_waits;
+        now += min * 1000ULL;
+        if (!strcmp(scenario, "release-timeout"))
+            now = 30 * NSEC_PER_SEC;
+        if (!strcmp(scenario, "release-low"))
+            reset.raw = 0;
+        return;
+    }
+#endif
     assert(!reset.raw && !direction && vddio.enabled && max == min + 100);
     assert(min == (avdd.enabled ? 15000 : 3000));
     assert(delays % 2 == (unsigned)avdd.enabled);
@@ -268,9 +352,25 @@ static struct gpio_desc *devm_gpiod_get(struct device *dev, const char *name, in
 #undef pr_info
 static char previous[128], event[128];
 #ifdef CONFIG_SHIBA_RAM_TOUCH_POWER
-static unsigned logged;
 static void check_log(void)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+    if (!strncmp(event, "release ", 8) || !strncmp(event, "reassert ", 9)) {
+        char expected[128];
+        int high = !(edge_logs % 2);
+        assert(logged == wakes * 4 + 2 && release_waits == wakes + 1);
+        ++edge_logs;
+        assert(reset.raw == high && edges == edge_logs);
+        if (high)
+            snprintf(expected, sizeof(expected), "release step=%u raw=1\n", wakes);
+        else {
+            assert(settle_waits == wakes + 1 && reads == at_reassert + 3);
+            snprintf(expected, sizeof(expected), "reassert step=%u immediate=%d raw=0\n",
+                     wakes, !strcmp(scenario, "high-to-low"));
+        }
+        assert(!strcmp(event, expected));
+    }
+#endif
     if (!strncmp(event, "power ", 6)) {
         char expected[128];
         unsigned i = logged++ % 4;
@@ -317,7 +417,7 @@ static void exercise_power(struct device *dev)
     if (!strcmp(scenario, "avdd-on")) avdd.enabled = 1;
     if (!strcmp(scenario, "vddio-on")) vddio.enabled = 1;
     sscanf(scenario, "read-%u", &fault);
-    /* Nine preflight operations precede the five GPIO readback pairs. */
+    /* Nine preflight operations precede the GPIO readbacks. */
     if (sscanf(scenario, "gpio-%u", &fail) == 1) fail += 9;
     sscanf(scenario, "selector-%u", &corrupt);
     sscanf(scenario, "error-%u", &error_at);
@@ -327,12 +427,19 @@ static void exercise_power(struct device *dev)
     for (unsigned step = 0; step < 3; ++step) {
         unsigned first = updates;
         assert(!shiba_ram_touch_update(0x43, 0xc0, 0xc0));
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+        assert(!shiba_ram_touch_drive(0) && !shiba_ram_touch_drive(1));
+#endif
         int ret = shiba_ram_consumer_show(dev, NULL, text);
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+        assert(!shiba_ram_touch_drive(0) && !shiba_ram_touch_drive(1));
+#endif
         assert(!touch_gate.reg);
         assert(!shiba_ram_touch_update(0x2e, 0xc0, 0xc0));
         assert(!shiba_ram_touch_update(0x43, 0xc0, 0));
         assert(!shiba_ram_touch_update(0x2e, 0xc0, 0));
-        if (strcmp(scenario, "input") && strcmp(scenario, "output")) {
+        if (strcmp(scenario, "input") && strcmp(scenario, "output") &&
+            strcmp(scenario, "high-to-low")) {
             assert(ret < 0);
             if (error_at || skip) {
                 const char *expected = error_at == 1 ? "V" : error_at == 2 ? "VAv" :
@@ -344,6 +451,15 @@ static void exercise_power(struct device *dev)
                     assert(recovered == (error_at == 1 ? 0x43 : 0x2e) && !posted);
                 else
                     assert(!recovered);
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+            } else if (!strncmp(scenario, "release-", 8) || !strncmp(scenario, "reassert-", 9)) {
+                assert(edges == 2 && !reset.raw && !direction);
+                assert(reassertions == 1 && immediate_reads == 1 && settle_waits == 1);
+                assert(edge_logs == (unsigned)!strncmp(scenario, "reassert-", 9));
+                assert(errors == (edge_logs || !strcmp(scenario, "release-timeout") ||
+                                  !strcmp(scenario, "release-expired")));
+                assert(!strcmp(sequence, "VAav") && !avdd.enabled && !vddio.enabled);
+#endif
             } else if (!strcmp(scenario, "gate-expired") || !strncmp(scenario, "late-", 5)) {
                 const char *expected = !strcmp(scenario, "late-io") ? "Vv" :
                                        !strcmp(scenario, "late-analog") ? "VAav" : "VAv";
@@ -361,7 +477,13 @@ static void exercise_power(struct device *dev)
             assert(calls == reads + updates + samples);
             return;
         }
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RELEASE
+        assert(ret == 10 && !strcmp(text, "reset-off\n"));
+        assert(edges == (step + 1) * 2 && edge_logs == edges && release_waits == step + 1);
+        assert(reassertions == step + 1 && immediate_reads == step + 1 && settle_waits == step + 1);
+#else
         assert(ret == 10 && !strcmp(text, "cycle-off\n"));
+#endif
         assert(!strcmp(sequence + first, "VAav"));
         assert(!avdd.enabled && !vddio.enabled && !posted && !recovered && !errors);
         assert(!reset.raw && !direction && drives == 1);
@@ -529,3 +651,15 @@ if has_power:
     irq['run']('#define CONFIG_SHIBA_RAM_TOUCH_RESET 1\n'
                '#define CONFIG_SHIBA_RAM_TOUCH_POWER 1\n' + program, power_cases)
     print('Passed', len(power_cases), 'RAM touch supply cycling and failure checks.')
+
+if has_release:
+    release_cases = power_cases + [
+        'release-error', 'reassert-error', 'release-timeout', 'release-low',
+        'release-expired', 'release-skipped', 'reassert-skipped', 'high-to-low',
+        'reassert-stuck', 'reassert-invalid', 'reassert-timeout',
+    ]
+    release_cases.extend(f'gpio-{i}' for i in range(11, 16))
+    irq['run']('#define CONFIG_SHIBA_RAM_TOUCH_RESET 1\n'
+               '#define CONFIG_SHIBA_RAM_TOUCH_POWER 1\n'
+               '#define CONFIG_SHIBA_RAM_TOUCH_RELEASE 1\n' + program, release_cases)
+    print('Passed', len(release_cases), 'RAM reset release and reassertion checks.')
