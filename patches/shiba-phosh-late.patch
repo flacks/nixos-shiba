@@ -1,0 +1,311 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -80,0 +81,8 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	unsigned int late, early, late_calls, early_calls, pins_pending;
++	unsigned int skipped, late_stop;
++	unsigned int sync_preserved, direct_restored;
++	int late_error, early_error;
++	bool late_checked, early_checked;
++	struct device *pins[13];
++#endif
+@@ -424 +432 @@
+-#ifdef CONFIG_SUSPEND
++#if defined(CONFIG_SUSPEND) || defined(CONFIG_SHIBA_PHOSH_LATE_TEST)
+@@ -977,0 +986,26 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++static unsigned int shiba_pm_depth(struct device *dev)
++{
++	unsigned int depth;
++
++	spin_lock_irq(&dev->power.lock);
++	depth = dev->power.disable_depth;
++	spin_unlock_irq(&dev->power.lock);
++	return depth;
++}
++
++static int shiba_late_callback(pm_callback_t callback, struct device *dev,
++			       pm_message_t state, const char *info, bool resume)
++{
++	if (!callback)
++		return 0;
++	if (current != shiba_dpm.owner || !shiba_pinctrl_callback(dev, callback, resume))
++		return -EBUSY;
++	if (resume)
++		shiba_dpm.early_calls++;
++	else
++		shiba_dpm.late_calls++;
++	return dpm_run_callback(callback, dev, state, info);
++}
++#endif
++
+@@ -1031,0 +1066,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	error = shiba_late_callback(callback, dev, state, info, true);
++#else
+@@ -1032,0 +1070 @@
++#endif
+@@ -1036,0 +1075,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	shiba_dpm.early++;
++	if (shiba_pm_depth(dev) != dev->power.shiba_late_depth)
++		error = -EIO;
++#endif
+@@ -1160,0 +1204,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++		if (shiba_pm_depth(dev) != dev->power.shiba_late_depth)
++			error = -EIO;
++		else
++			shiba_dpm.direct_restored++;
++#endif
+@@ -1741,0 +1791,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	if (current != shiba_dpm.owner || time_after_eq(jiffies, shiba_dpm.deadline)) {
++		shiba_dpm.late_stop = 1;
++		WRITE_ONCE(async_error, -ETIMEDOUT);
++	}
++#endif
+@@ -1745,0 +1801,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++		shiba_dpm.late_stop = 2;
++#endif
+@@ -1750 +1808,4 @@
+-	if (dev->power.direct_complete)
++	if (dev->power.direct_complete) {
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++		shiba_dpm.skipped++;
++#endif
+@@ -1751,0 +1813 @@
++	}
+@@ -1752,0 +1815,9 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	/* disable_depth is three bits. Do not wrap a nested runtime disable. */
++	dev->power.shiba_late_depth = shiba_pm_depth(dev);
++	if (dev->power.shiba_late_depth == 7 || dev->power.is_late_suspended) {
++		shiba_dpm.late_stop = dev->power.is_late_suspended ? 3 : 4;
++		WRITE_ONCE(async_error, -EBUSY);
++		goto Complete;
++	}
++#endif
+@@ -1787,0 +1859,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	error = shiba_late_callback(callback, dev, state, info, false);
++#else
+@@ -1788,0 +1863 @@
++#endif
+@@ -1799,0 +1875,7 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	shiba_dpm.late++;
++	if (shiba_pm_depth(dev) != dev->power.shiba_late_depth + 1U) {
++		shiba_dpm.late_stop = 5;
++		WRITE_ONCE(async_error, -EIO);
++	}
++#endif
+@@ -1953,0 +2036,13 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++		/*
++		 * Match dpm_wait_for_suppliers(). Sync-only links impose no
++		 * PM order. Their supplier may already have disabled runtime
++		 * PM for direct completion and still needs the matching enable.
++		 */
++		if (device_link_flag_is_sync_state_only(link->flags)) {
++			if (link->supplier->power.is_suspended &&
++			    link->supplier->power.direct_complete)
++				shiba_dpm.sync_preserved++;
++			continue;
++		}
++#endif
+@@ -2019,0 +2115,8 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++			dev->power.shiba_late_depth = shiba_pm_depth(dev);
++			if (dev->power.shiba_late_depth == 7) {
++				dev->power.direct_complete = false;
++				WRITE_ONCE(async_error, -EBUSY);
++				goto Complete;
++			}
++#endif
+@@ -2023,0 +2127,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++				if (shiba_pm_depth(dev) != dev->power.shiba_late_depth + 1U)
++					WRITE_ONCE(async_error, -EIO);
++#endif
+@@ -2427,0 +2535,50 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++/* Synchronous resume must visit the same pin controllers in reverse. */
++int shiba_dpm_pinctrl(struct device *dev, bool resume)
++{
++	unsigned int i, n = shiba_dpm.pins_pending;
++
++	if (current != shiba_dpm.owner || shiba_dpm.resuming ||
++	    dev->power.is_late_suspended != resume)
++		return -EBUSY;
++	if (resume) {
++		if (!n || shiba_dpm.pins[n - 1] != dev)
++			return -EIO;
++		shiba_dpm.pins[--shiba_dpm.pins_pending] = NULL;
++		return 0;
++	}
++	if (n == ARRAY_SIZE(shiba_dpm.pins))
++		return -EBUSY;
++	for (i = 0; i < n; i++)
++		if (shiba_dpm.pins[i] == dev)
++			return -EBUSY;
++	shiba_dpm.pins[shiba_dpm.pins_pending++] = dev;
++	return 0;
++}
++
++static int shiba_dpm_late_cycle(bool (*check)(void *, bool), void *context)
++{
++	int ret = dpm_suspend_late(PMSG_SUSPEND);
++
++	shiba_dpm.late_error = ret;
++	/* dpm_suspend_late() already runs early resume on failure. */
++	if (!ret) {
++		shiba_dpm.late_checked = check(context, true);
++		if (shiba_dpm.late + shiba_dpm.direct != shiba_dpm.prepared ||
++		    shiba_dpm.skipped != shiba_dpm.direct ||
++		    shiba_dpm.pins_pending != ARRAY_SIZE(shiba_dpm.pins) ||
++		    shiba_dpm.late_calls != shiba_dpm.pins_pending || !shiba_dpm.late_checked)
++			ret = -EIO;
++		dpm_resume_early(PMSG_RESUME);
++	}
++	/* Normal resume resets async_error. Sample it before returning. */
++	shiba_dpm.early_error = READ_ONCE(async_error);
++	shiba_dpm.early_checked = check(context, true);
++	if (shiba_dpm.early_error || shiba_dpm.early != shiba_dpm.late ||
++	    shiba_dpm.pins_pending || shiba_dpm.early_calls != shiba_dpm.late_calls ||
++	    !shiba_dpm.early_checked)
++		ret = -EIO;
++	return ret;
++}
++#endif
++
+@@ -2444,0 +2602,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	if (!ret)
++		ret = shiba_dpm_late_cycle(check, context);
++#endif
+@@ -2454,0 +2616,16 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	if (shiba_dpm.direct_restored != shiba_dpm.direct)
++		ret = -EIO;
++	if (ret) {
++		pr_warn("shiba-dpm: restored=%u sync=%u\n",
++			shiba_dpm.direct_restored, shiba_dpm.sync_preserved);
++		pr_warn("shiba-dpm: reject=%d prepared=%u suspended=%u resumed=%u direct=%u skipped=%u endpoints=%x/%x\n",
++			ret, shiba_dpm.prepared, shiba_dpm.suspended, shiba_dpm.resumed,
++			shiba_dpm.direct, shiba_dpm.skipped, shiba_dpm.seen[0], shiba_dpm.seen[1]);
++		pr_warn("shiba-dpm: stop=%u errors=%d/%d entries=%u/%u calls=%u/%u pending=%u ufs=%d/%d\n",
++			shiba_dpm.late_stop, shiba_dpm.late_error, shiba_dpm.early_error,
++			shiba_dpm.late, shiba_dpm.early, shiba_dpm.late_calls,
++			shiba_dpm.early_calls, shiba_dpm.pins_pending,
++			shiba_dpm.late_checked, shiba_dpm.early_checked);
++	}
++#endif
+@@ -2456,0 +2634,7 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	pr_info("shiba-dpm: direct_restored=%u sync_preserved=%u\n",
++		shiba_dpm.direct_restored, shiba_dpm.sync_preserved);
++	pr_info("shiba-dpm: late=%u early=%u late_calls=%u early_calls=%u pinctrl=%u\n",
++		shiba_dpm.late, shiba_dpm.early, shiba_dpm.late_calls, shiba_dpm.early_calls,
++		(unsigned int)ARRAY_SIZE(shiba_dpm.pins));
++#endif
+--- a/drivers/pinctrl/samsung/pinctrl-samsung.c
++++ b/drivers/pinctrl/samsung/pinctrl-samsung.c
+@@ -300,0 +301 @@
++	struct samsung_pinctrl_drv_data *d = pinctrl_dev_get_drvdata(pctldev);
+@@ -304,0 +306,9 @@
++	/*
++	 * A debugfs inventory visits inactive and inaccessible banks too.
++	 * On Zuma a read can stall the system until the watchdog resets it.
++	 * Keep the pin names and numbers supplied by the core.
++	 */
++	if (IS_ENABLED(CONFIG_PINCTRL_ZUMA) &&
++	    of_device_is_compatible(d->dev->of_node, "google,zuma-pinctrl"))
++		return;
++
+@@ -1653,0 +1664,44 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++/*
++ * Pads stay powered throughout this walk. Never enable a clock or replay
++ * bank registers on the mounted system, including the UFS reset pins.
++ * Match the live providers in stock pinctrl alias order.
++ */
++static int samsung_zuma_retain(struct device *dev, bool resume)
++{
++	static const struct {
++		const char *name;
++		u8 banks, pins;
++	} providers[] = {
++		{ "154d0000.pinctrl", 10, 50 },
++		{ "15060000.pinctrl", 10, 10 },
++		{ "154e0000.pinctrl", 1, 8 },
++		{ "16280000.pinctrl", 1, 2 },
++		{ "16290000.pinctrl", 1, 4 },
++		{ "162a0000.pinctrl", 1, 4 },
++		{ "162b0000.pinctrl", 1, 3 },
++		{ "16140000.pinctrl", 1, 4 },
++		{ "12040000.pinctrl", 3, 16 },
++		{ "13040000.pinctrl", 2, 13 },
++		{ "13060000.pinctrl", 1, 2 },
++		{ "10840000.pinctrl", 18, 55 },
++		{ "10c40000.pinctrl", 6, 32 },
++	};
++	struct samsung_pinctrl_drv_data *d = dev_get_drvdata(dev);
++	int id;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") ||
++	    !of_device_is_compatible(dev->of_node, "google,zuma-pinctrl") ||
++	    !d || d->dev != dev || d->retention_ctrl || d->suspend || d->resume)
++		return -ENODEV;
++
++	id = of_alias_get_id(dev->of_node, "pinctrl");
++	if (id < 0 || (unsigned int)id >= ARRAY_SIZE(providers) ||
++	    strcmp(dev_name(dev), providers[id].name) ||
++	    d->nr_banks != providers[id].banks || d->nr_pins != providers[id].pins)
++		return -ENODEV;
++
++	return shiba_dpm_pinctrl(dev, resume);
++}
++#endif
++
+@@ -1664,0 +1719,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	return samsung_zuma_retain(dev, false);
++#endif
+@@ -1732,0 +1790,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	return samsung_zuma_retain(dev, true);
++#endif
+@@ -1873,0 +1934,8 @@
++
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++bool shiba_pinctrl_callback(struct device *dev, int (*callback)(struct device *), bool resume)
++{
++	return dev && dev->driver == &samsung_pinctrl_driver.driver &&
++	       callback == (resume ? samsung_pinctrl_resume : samsung_pinctrl_suspend);
++}
++#endif
+--- a/include/linux/pm.h
++++ b/include/linux/pm.h
+@@ -680,0 +681,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++	u8			shiba_late_depth;
++#endif
+@@ -844,0 +848,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
++int shiba_dpm_pinctrl(struct device *dev, bool resume);
++bool shiba_pinctrl_callback(struct device *dev, int (*callback)(struct device *), bool resume);
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -435,0 +436,9 @@
++config SHIBA_PHOSH_LATE_TEST
++	bool "Exercise Shiba late device suspend with pin state retained"
++	depends on SHIBA_PHOSH_DEVPM_TEST && PINCTRL_ZUMA
++	help
++	  Include late suspend and early resume in the one-shot USB test.
++	  Restrict callbacks to the thirteen pin controllers and leave
++	  their pads powered and untouched. Check each runtime PM disable
++	  depth on return. Do not enter the noirq phase.
++

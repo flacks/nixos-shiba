@@ -37,8 +37,33 @@ The test rejects wrong GS101 layouts, alias order and wake-handler reuse.
 Probe07 recorded 13 pinctrl providers, 56 GPIO banks, eight HSI2C controllers
 no longer blocked by pinctrl, earlycon and RAM-init heartbeats through 131.94s.
 No I2C adapter or USB class appeared. Check banks through sysfs
-metadata and pinctrl GPIO-range metadata only; avoid broad debugfs pin configuration
-reads across inaccessible domains. No GPIO output tests or I2C scans.
+metadata and pinctrl GPIO-range metadata only. Avoid broad debugfs pin
+configuration reads across inaccessible domains. No GPIO output tests
+or I2C scans.
+
+Even counting lines in the debugfs `pins` file can trigger register
+access. On December 29 a count on the installed 7.3.11 kernel stopped at
+`16140000.pinctrl` (GSACTRL). USB stopped responding and the next boot
+reported a cluster 0 watchdog reset. This happened before the late PM test.
+The last controller printed identifies where the count stopped. It does
+not identify a specific register or the reason it was inaccessible.
+
+The [late PM image](phosh.md#late-suspend-and-early-resume) skips the
+Samsung debugfs register dump for Zuma. The core can still list pin names
+and numbers. The installed image predates this guard. Use the following
+metadata checks on either kernel. The driver directory shows bound
+controllers, and the aliases give the device tree order.
+
+```bash
+ls -d /sys/bus/platform/drivers/samsung-pinctrl/*.pinctrl
+for i in {0..12}; do
+  tr '\0' '\n' <"/proc/device-tree/aliases/pinctrl$i"
+done
+```
+
+Use `python3 -IB tests/phosh-pinctrl.py "$linux"` on the workstation
+to exercise the register guard with simulated hardware. Leave the other
+debugfs interfaces alone.
 
 Probe04/05: all 13 pinctrl devices unbound; eight HSI2C controllers and a fixed
 regulator defer on their pin groups. The USB-C controller is downstream of

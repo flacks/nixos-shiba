@@ -21,7 +21,7 @@ def normalized(text):
 
 
 def function(source, name):
-    match = re.search(r"^(?:static )?(?:inline )?(?:int|bool|u16|void)\s+"
+    match = re.search(r"^(?:static )?(?:inline )?(?:unsigned int|int|bool|u16|void)\s+"
                       + name + r"\([^;]*?\n\{.*?\n\}", source, re.M | re.S)
     assert match, name
     return match[0]
@@ -140,7 +140,7 @@ def prepare_scsi(kernel, work):
     shutil.copyfile(core / "shiba-scsi-pm.h", work / "shiba-scsi-pm.h")
 
 
-def prepare_dpm(kernel, work, devpm):
+def prepare_dpm(kernel, work, devpm, late=False):
     source = (kernel / "drivers/base/power/main.c").read_text()
     functions = ["device_complete", "dpm_complete", "device_prepare", "dpm_prepare"]
     if "int shiba_dpm_finish(" in source:
@@ -153,8 +153,16 @@ def prepare_dpm(kernel, work, devpm):
         pm = (kernel / "include/linux/pm.h").read_text()
         start = pm.index("enum shiba_dpm_path {")
         declarations.append(pm[start:pm.index("};", start) + 2])
-        functions.extend(("device_suspend", "dpm_suspend", "device_resume", "dpm_resume",
-                          "shiba_dpm_mark", "shiba_dpm_cycle"))
+        if late:
+            functions.extend(("shiba_pm_depth", "dpm_clear_superiors_direct_complete"))
+        functions.extend(("device_suspend", "dpm_suspend", "device_resume", "dpm_resume"))
+        if late:
+            # dpm_suspend_late() itself invokes early resume on partial failure.
+            functions.extend(("shiba_late_callback",
+                              "device_resume_early", "dpm_resume_early",
+                              "device_suspend_late", "dpm_suspend_late",
+                              "shiba_dpm_pinctrl", "shiba_dpm_late_cycle"))
+        functions.extend(("shiba_dpm_mark", "shiba_dpm_cycle"))
     declarations.extend(function(source, fn) for fn in functions)
     (work / "dpm.h").write_text("\n".join(declarations) + "\n")
 
@@ -191,8 +199,11 @@ def main():
                 subprocess.run([binary], check=True, timeout=15)
             if "config SHIBA_PHOSH_PREPARE_TEST" in (args.kernel / "kernel/power/Kconfig").read_text():
                 model = MODEL.with_name("dpm-prepare-model.c")
+                late = "-DCONFIG_SHIBA_PHOSH_LATE_TEST=1"
+                if "config SHIBA_PHOSH_LATE_TEST" in config:
+                    profiles.append([*profiles[-1], late])
                 for extra in profiles:
-                    prepare_dpm(args.kernel, work, bool(extra))
+                    prepare_dpm(args.kernel, work, bool(extra), late in extra)
                     subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_PREPARE_TEST=1",
                                     *extra, "-I", work, "-isystem", args.kernel / "tools/include",
                                     model, "-o", binary], check=True)

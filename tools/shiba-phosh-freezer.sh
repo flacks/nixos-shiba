@@ -8,9 +8,11 @@ umask 077
 scsi=0
 prepare=0
 devpm=0
+late=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
+        --late) late=1 ;&
         --devpm) devpm=1 ;&
         --prepare) prepare=1 ;&
         --scsi) scsi=1 ;;
@@ -42,6 +44,13 @@ if ((devpm)); then
     grep -Fxq 'CONFIG_SHIBA_PHOSH_DEVPM_TEST=y' <<<"$config"
 elif tr ' ' '\n' </proc/cmdline | grep -E '^(shiba\.phosh_devpm|pm[-_]async)(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_DEVPM_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((late)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_late(=|$)') == shiba.phosh_late=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_LATE_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_LATE_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_late(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_LATE_TEST=' <<<"$config"; then
     exit 1
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do

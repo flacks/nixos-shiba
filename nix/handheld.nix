@@ -216,6 +216,16 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --devpm wlan-keys.config .config
     '';
   });
+  # Retain pin state while the PM core disables and restores runtime PM.
+  stablePhoshLateKernel = stablePhoshDevpmKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-late";
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-late.patch}
+      bash scripts/config --enable SHIBA_PHOSH_LATE_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --late wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

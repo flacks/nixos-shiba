@@ -706,6 +706,101 @@ USB and Wi-Fi. DNS and HTTPS passed over Wi-Fi and a 1 MiB USB echo
 matched. Both slot records and all 36 boot ranges stayed unchanged.
 These runs did not measure sleep current.
 
+### Late suspend and early resume
+
+This USB image adds the late suspend and early resume passes to the
+synchronous test. Wi-Fi stays off, the encrypted root stays mounted
+and the USB cable stays connected. No interrupt masking, system sleep
+or physical interaction is required. Use the same inputs and recovery
+checks as above.
+
+The PM core disables runtime PM for each entry that skipped direct
+completion. Check each device's nesting depth before the disable,
+after it and after the matching enable. The test admits only the
+13 Samsung pin controllers as late and early callbacks. They verify
+their identity, alias and bank layout, then return without touching
+clocks or pad registers. Early resume must visit them in reverse order.
+If a late callback fails, Linux already starts early resume. Calling
+it again would hide errors before the normal resume pass.
+
+In this profile the PM core treats a device link marked
+`DL_FLAG_SYNC_STATE_ONLY` the same way when propagating direct
+completion as when ordering suspend. The link coordinates driver
+initialization and imposes no suspend order. A supplier may already
+have entered direct completion before the consumer suspends. Clearing
+the supplier's flag then would lose the matching runtime PM enable
+on resume. The test still clears the flag for parents and ordinary
+suppliers, and verifies the disable depth for direct completions too.
+
+Inspect bindings with [sysfs metadata](pinctrl.md) only. Run the host
+tests against the matching Linux tree before building the image.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/phosh-pinctrl.py "$linux"
+python3 -IB tests/wlan-ufs-freezer.py "$linux"
+python3 -IB tests/phosh-freezer-runner.py
+python3 -IB tests/phosh-freezer-unit.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshLateKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-late "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-late --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-late.img"
+```
+
+After the temporary USB boot, verify the fresh boot ID, kernel
+identity, locked desktop and connected high-speed USB gadget.
+Run the test once, without touching the phone.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --late' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --late "$capture"
+```
+
+The sum of late entries and direct completions must equal the prepared
+count. Every direct completion must have a matching restore. The
+`sync_preserved` field counts links to suppliers already in direct
+completion at the time of the check. Multiple links can reference the
+same supplier. Check both driver reports and storage recovery before
+restarting normally into B. Verify automatic unlock, USB, Wi-Fi, both
+slot records and all saved ranges. Keep the image and logs private.
+
+#### Late suspend results on December 29
+
+The first trial returned busy after thaw. A diagnostic boot showed
+278 direct completions during normal suspend, but only 277 skips at
+late suspend. All 433 late entries resumed and both UFS checks passed.
+The host model reproduced the lost flag when the consumer of a
+sync-only link suspended after its supplier.
+
+Two boots of the same USB image with the
+[Linux late PM changes](https://git.4ray.co/jean/linux-shiba/commit/23fee65d18d67df77eeba05eb61951609d6051b0)
+passed. Each counted three sync-only links to suppliers already in
+direct completion, 393 normal callbacks each way, and 13 pin-controller
+callbacks each way. The totals differ by one registered device between
+boots. Each boot accounted for all its own entries.
+
+| Boot | Prepared / completed | Direct / restored | Late / early | Watchdog sample interval |
+| --- | ---: | ---: | ---: | ---: |
+| First | 710 / 710 | 285 / 285 | 425 / 425 | 6,396 ms |
+| Repeat | 709 / 709 | 284 / 284 | 425 / 425 | 6,345 ms |
+
+The seven SCSI units resumed with no UFS commands during the frozen
+interval. Direct reads, USB transfers and watchdog reloads passed.
+The lock timer advanced across each test and Phosh and wvkbd kept
+their processes. Both normal B restarts restored automatic unlock,
+the desktop, USB and Wi-Fi. DNS and HTTPS worked over Wi-Fi.
+Both slot records and all 36 boot ranges matched the baseline.
+
+These were unattended tests. They covered communication with Goodix
+on resume and did not include a physical touch. The noirq phase,
+wake sources and sleep current remain untested on this profile.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

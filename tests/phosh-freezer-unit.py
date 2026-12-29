@@ -62,6 +62,12 @@ RESUME = CL0 + "shiba-cl0: resume left=55"
 WALK = "PM: shiba-dpm: suspended=282 resumed=282 suspend_calls=9 resume_calls=8 direct=12 syscore=2"
 DEVPM = ([BANNER, PREPARE[1] + " " + DEVPM_FLAGS] + BEFORE[2:] + FREEZE[:6] +
          [sample(124, 4), SUSPEND, sample(125, 5), RESUME, WALK, BUS, DPM] + FREEZE[6:] + AFTER)
+LATE_FLAG = "shiba.phosh_late=1"
+PINS = "PM: shiba-dpm: late=272 early=272 late_calls=13 early_calls=13 pinctrl=13"
+DIRECT = "PM: shiba-dpm: direct_restored=12 sync_preserved=1"
+LATE = [BANNER, DEVPM[1] + " " + LATE_FLAG] + DEVPM[2:]
+LATE.insert(LATE.index(WALK), DIRECT)
+LATE.insert(LATE.index(WALK), PINS)
 
 
 def capture(lines):
@@ -120,8 +126,12 @@ assert devpm_good == dict(prepare_good, dpm_suspended=282, dpm_resumed=282,
                           dpm_syscore=2, cl0_suspend_s=56, cl0_resume_s=55)
 assert report(capture(NORMAL + [BANNER, PREPARE[1] + " \\", "Kernel command line: " + DEVPM_FLAGS] +
                       DEVPM[2:] + shutdown + NORMAL), devpm=True) == devpm_good
+late_good = report(capture(LATE), late=True)
+assert late_good == dict(devpm_good, dpm_late=272, dpm_early=272, dpm_late_calls=13,
+                         dpm_early_calls=13, dpm_pinctrl=13,
+                         dpm_direct_restored=12, dpm_sync_preserved=1)
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
-            (dict(devpm=True), DEVPM)]
+            (dict(devpm=True), DEVPM), (dict(late=True), LATE)]
 for profile, run in profiles:
     for _, other in profiles:
         if other != run:
@@ -185,6 +195,20 @@ for old, new in ((SUSPEND, SUSPEND.replace("56", "61")), (RESUME, RESUME.replace
     reject([new if line == old else line for line in DEVPM], devpm=True)
 reject(DEVPM + [SUSPEND], devpm=True)
 reject(DEVPM + [RESUME], devpm=True)
+for option in ("", "shiba.phosh_late", "shiba.phosh_late=0", LATE_FLAG + " " + LATE_FLAG):
+    reject([BANNER, LATE[1].replace(LATE_FLAG, option)] + LATE[2:], late=True)
+for field in PINS.split()[2:]:
+    for bad in ("0", "1", "12", "14", "271", "273", "013", "0272", "999999", PRIVATE):
+        replacement = PINS.replace(field, field.partition("=")[0] + "=" + bad)
+        reject([replacement if s == PINS else s for s in LATE], late=True)
+for bad in (PINS.replace("13", "12"), PINS.replace("272", "270"), PINS + " extra"):
+    reject([bad if s == PINS else s for s in LATE], late=True)
+reject([line.replace("direct=12", "direct=11") for line in LATE], late=True)
+for bad in ("direct_restored=11 sync_preserved=1", "direct_restored=12 sync_preserved=01",
+            "direct_restored=12 sync_preserved=-1", "direct_restored=12 sync_preserved=65536"):
+    reject(["PM: shiba-dpm: " + bad if s == DIRECT else s for s in LATE], late=True)
+assert report(capture([s.replace("sync_preserved=1", "sync_preserved=0") for s in LATE]),
+              late=True)["dpm_sync_preserved"] == 0
 
 for line in ("WARNING: CPU: 0 PID: 1", "BUG: bad task", "Kernel panic", "I/O error",
              "PM: Freezing failed", "WARNING: storage timeout", "reboot: Restarting system",
@@ -218,6 +242,11 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(SCSI), ["--scsi"], scsi_good), (capture(SCSI), ["--sc"], None),
             (capture(PREPARE), ["--prepare"], prepare_good),
             (capture(DEVPM), ["--devpm"], devpm_good),
+            (capture(LATE), ["--late"], late_good),
+            (capture(LATE), ["--late", "--devpm"], None),
+            (capture(LATE), ["--devpm"], None), (capture(DEVPM), ["--late"], None),
+            (capture(LATE), ["--lat"], None),
+            (capture([line.replace("272", PRIVATE) for line in LATE]), ["--late"], None),
             (capture(DEVPM), ["--devpm", "--prepare"], None),
             (capture(DEVPM), ["--prepare"], None), (capture(PREPARE), ["--devpm"], None),
             (capture(DEVPM), ["--dev"], None),

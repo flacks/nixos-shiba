@@ -120,7 +120,8 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def test(mode, root, *, scsi=False, prepare=False, devpm=False):
+def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False):
+    devpm = devpm or late
     prepare = prepare or devpm
     scsi = scsi or prepare
     tools = root / "bin"
@@ -162,6 +163,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False):
         cmd += " pm_async=off"
     if mode == "duplicate-async-tag":
         cmd += " pm-async=on"
+    if late and mode != "missing-late-config" or mode == "unexpected-late-config":
+        config.append("SHIBA_PHOSH_LATE_TEST")
+    if mode == "duplicate-late-config":
+        config.append("SHIBA_PHOSH_LATE_TEST")
+    if late and mode != "missing-late-tag" or mode == "unexpected-late-tag":
+        cmd += " shiba.phosh_late=0" if mode == "wrong-late-tag" else " shiba.phosh_late=1"
+    if mode == "duplicate-late-tag":
+        cmd += " shiba.phosh_late=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
@@ -187,7 +196,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False):
 
     if scsi:
         inventory(root, mode)
-    args = ["--devpm"] if devpm else ["--prepare"] if prepare else ["--scsi"] if scsi else []
+    args = (["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
+            else ["--scsi"] if scsi else [])
     if mode == "mixed":
         args.append("--scsi")
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
@@ -210,7 +220,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False):
     assert (root / "ops").read_text().splitlines() == expected
 
 
-older = ("unexpected-devpm-config", "unexpected-devpm-tag", "unexpected-async-tag")
+pre_late = ("unexpected-late-config", "unexpected-late-tag")
+older = ("unexpected-devpm-config", "unexpected-devpm-tag", "unexpected-async-tag", *pre_late)
 legacy = ("unexpected-prepare-tag", "unexpected-prepare-config", "unexpected-pm", *older)
 for mode in ("ordinary", "busy", "failure", "success", "unexpected-config", "unexpected-tag", *legacy):
     with tempfile.TemporaryDirectory() as tmp:
@@ -220,11 +231,14 @@ prepare_only = ("missing-prepare-tag", "duplicate-prepare-tag", "missing-prepare
 devpm_only = ("missing-devpm-tag", "missing-devpm-config", "duplicate-devpm-tag", "missing-async-tag",
               "duplicate-async-tag", "async", "missing-udc", "wrong-udc", "extra-udc", "detached", "speed",
               "async-at-trigger", "detached-at-trigger", "async-after", "detached-after", "speed-after", "extra-after")
-for prepare, devpm, cases in ((False, False, legacy), (True, False, prepare_only + older),
-                              (True, True, prepare_only + devpm_only)):
+late_only = ("missing-late-tag", "missing-late-config", "duplicate-late-tag", "duplicate-late-config",
+             "wrong-late-tag")
+for prepare, devpm, late, cases in ((False, False, False, legacy), (True, False, False, prepare_only + older),
+                                    (True, True, False, prepare_only + devpm_only + pre_late),
+                                    (True, True, True, prepare_only + devpm_only + late_only)):
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
-            test(mode, Path(tmp), scsi=True, prepare=prepare, devpm=devpm)
-print("Phosh runner verified all four profiles, SCSI and USB guards and simulated thaw recovery.")
+            test(mode, Path(tmp), scsi=True, prepare=prepare, devpm=devpm, late=late)
+print("Phosh runner verified all five profiles, SCSI and USB guards and simulated thaw recovery.")

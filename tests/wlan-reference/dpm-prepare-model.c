@@ -37,6 +37,7 @@ enum { PM_EVENT_SUSPEND = 1, PM_EVENT_RESUME };
 #define trace_device_pm_callback_start(...) ((void)0)
 #define trace_device_pm_callback_end(...) ((void)0)
 #define pr_info(...) reports++
+#define pr_warn(...) ((void)0)
 #define wait_for_device_probe() assert(!probing_blocked)
 #define device_block_probing() mutex_lock(&probing_blocked)
 #define device_unblock_probing() mutex_unlock(&probing_blocked)
@@ -54,12 +55,17 @@ struct device {
 	struct {
 		struct list_head entry;
 		bool is_prepared, syscore, no_pm_callbacks;
-		bool is_suspended, may_skip_resume, must_resume;
+		bool is_suspended, is_late_suspended, may_skip_resume, must_resume;
 		bool lock, smart_suspend, direct_complete, wakeup_path, out_band_wakeup;
+		unsigned int disable_depth:3;
+		u8 shiba_late_depth;
 	} power;
 	struct { struct ops ops; } *pm_domain;
 	const struct driver *driver, *type, *class, *bus;
-	bool locked, ref, runtime, blocked, disabled;
+	struct device *parent;
+	struct list_head suppliers;
+	bool locked, ref, runtime, blocked, runtime_suspended;
+	unsigned int initial_depth;
 };
 
 static LIST_HEAD(dpm_list);
@@ -68,12 +74,21 @@ static bool dpm_list_mtx, probing_blocked, thermal_blocked;
 static bool system_transition_mutex = true, pm_freezing = true, pm_nosig_freezing = true;
 static unsigned long jiffies;
 static int reports;
-enum { UNITS = 7, DIRECT = 1, FIRST_PATH = 2, HOST = 4 };
+#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
+enum { PINS = 13 };
+#else
+enum { PINS = 0 };
+#endif
+enum { FIRST_PIN = 7, UNITS = FIRST_PIN + PINS, DIRECT = 1, FIRST_PATH = 2,
+       PARENT = 2, SUPPLIER = 3, HOST = 4 };
 static struct device units[UNITS + 1]; /* Extra syscore device for the full walk. */
 enum fault {
 	OK, BUSY, AGAIN, IO, TIMEOUT, NO_GET, NO_PUT, SLOW_COMPLETE,
 	ASYNC, SUSPEND_ERR, RESUME_ERR, SLOW_SUSPEND, NO_MARK, NO_RESUME_MARK,
 	BAD_SUSPEND_CHECK, BAD_RESUME_CHECK, NO_CYCLE,
+	LATE_ERR, EARLY_ERR, SLOW_LATE, UNKNOWN_LATE, UNKNOWN_EARLY, MISSING_PIN,
+	BAD_LATE_CHECK, BAD_EARLY_CHECK, MAX_DEPTH, BAD_LATE_DEPTH, BAD_EARLY_DEPTH,
+	MAX_DIRECT_DEPTH, BAD_DIRECT_DEPTH,
 };
 static enum fault fault;
 static int target, attempts, depth;
@@ -90,7 +105,7 @@ static bool device_trylock(struct device *d)
 static bool pm_runtime_block_if_disabled(struct device *d)
 {
 	mutex_lock(&d->blocked);
-	return false;
+	return d->power.disable_depth != 0;
 }
 
 static void check_callback(struct device *d)
@@ -114,7 +129,7 @@ static int prepare(struct device *d)
 	if (d == &units[HOST] && fault != NO_GET)
 		held = true;
 	depth++;
-	return d == &units[DIRECT]; /* Positive prepare result still needs complete. */
+	return d->runtime_suspended; /* Positive prepare result still needs complete. */
 }
 
 static void complete(struct device *d)
@@ -144,9 +159,9 @@ static int transition(struct device *d);
 #define cpufreq_resume() mutex_unlock(&cpu_off)
 #define devfreq_suspend() mutex_lock(&freq_off)
 #define devfreq_resume() mutex_unlock(&freq_off)
-#define pm_runtime_disable(d) mutex_lock(&(d)->disabled)
-#define pm_runtime_enable(d) mutex_unlock(&(d)->disabled)
-#define pm_runtime_status_suspended(d) ((d) == &units[DIRECT])
+#define pm_runtime_disable(d) assert((d)->power.disable_depth++ == (d)->initial_depth)
+#define pm_runtime_enable(d) assert(--(d)->power.disable_depth == (d)->initial_depth)
+#define pm_runtime_status_suspended(d) ((d)->runtime_suspended)
 #define pm_runtime_barrier(d) assert((d)->runtime && (d)->blocked)
 #define pm_wakeup_pending() false
 #define device_may_wakeup(d) false
@@ -167,7 +182,9 @@ static int transition(struct device *d);
 #define dpm_async_suspend_superior(...) ((void)0)
 #define async_synchronize_full() assert(!dpm_list_mtx)
 #define dpm_propagate_wakeup_to_parent(d) ((void)0)
+#ifndef CONFIG_SHIBA_PHOSH_LATE_TEST
 #define dpm_clear_superiors_direct_complete(d) ((void)0)
+#endif
 #define complete_all(...) ((void)0)
 #define might_sleep() ((void)0)
 #define ktime_t unsigned long
@@ -184,10 +201,94 @@ static int transition(struct device *d);
 #define TRACE_RESUME(...) ((void)0)
 #endif
 
+#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
+struct device_link {
+	struct list_head c_node;
+	struct device *supplier;
+	u32 flags;
+};
+static bool reading_links;
+#define DL_FLAG_MANAGED BIT(6)
+#define DL_FLAG_SYNC_STATE_ONLY BIT(7)
+#define DL_FLAG_INFERRED BIT(8)
+#define DL_FLAG_CYCLE BIT(9)
+#define DL_MARKER_FLAGS (DL_FLAG_MANAGED | DL_FLAG_INFERRED | DL_FLAG_CYCLE)
+#define device_link_flag_is_sync_state_only(f) (((f) & ~DL_MARKER_FLAGS) == DL_FLAG_SYNC_STATE_ONLY)
+#define device_links_read_lock() (assert(!reading_links), reading_links = true, 1)
+#define device_links_read_unlock(idx) do { assert((idx) == 1); mutex_unlock(&reading_links); } while (0)
+#define dev_for_each_link_to_supplier(link, d) list_for_each_entry(link, &(d)->suppliers, c_node)
+
+static LIST_HEAD(dpm_late_early_list);
+static int late_transition(struct device *d);
+#define pm_late_early_op(ops, state) late_callback(dev, (state).event == PM_EVENT_RESUME)
+#define dev_pm_skip_suspend(d) false
+#define dev_pm_skip_resume(d) false
+#define resume_event(s) (assert((s).event == PM_EVENT_SUSPEND), PMSG_RESUME)
+#define wake_up_all_idle_cpus() assert(!pm_async_enabled && list_empty(&dpm_prepared_list))
+
+static int forbidden(struct device *d)
+{
+	(void)d;
+	assert(0 && "unexpected late/early driver called");
+}
+
+static pm_callback_t late_callback(struct device *d, bool early)
+{
+	if (d == &units[target] && fault == (early ? UNKNOWN_EARLY : UNKNOWN_LATE))
+		return forbidden;
+	if (d < &units[FIRST_PIN] || (fault == MISSING_PIN && d == &units[target]))
+		return NULL;
+	return late_transition;
+}
+
+static bool shiba_pinctrl_callback(struct device *d, pm_callback_t callback, bool early)
+{
+	assert(early == (pm_transition.event == PM_EVENT_RESUME));
+	return d >= &units[FIRST_PIN] && callback == late_transition;
+}
+#endif
+
 #include "dpm.h"
 
 #ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
 static int ordered[UNITS], pending;
+
+#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
+/* Late callbacks mirror normal suspend order, without the device lock. */
+static int late_pending, suspended_checks;
+
+static int late_transition(struct device *d)
+{
+	bool early = pm_transition.event == PM_EVENT_RESUME;
+	int i = d - units;
+
+	assert(held && console_off && restricted && cpu_off && freq_off);
+	assert(shiba_dpm.owner == current && pending == UNITS - 1);
+	assert(!dpm_list_mtx && !d->locked && d->runtime && d->blocked);
+	assert(d->power.disable_depth == d->initial_depth + 1);
+	assert(d->power.is_suspended && d->power.is_late_suspended == early);
+	assert(shiba_dpm_pinctrl(d, !early) == -EBUSY);
+	/* Perturb the snapshot, leaving runtime PM itself balanced for unwind. */
+	if (i == target && fault == (early ? BAD_EARLY_DEPTH : BAD_LATE_DEPTH))
+		d->power.shiba_late_depth ^= 1;
+	if (early) {
+		if (late_pending > 1)
+			assert(shiba_dpm_pinctrl(&units[ordered[late_pending - 2]], true) == -EIO);
+		assert(late_pending && ordered[--late_pending] == i);
+		assert(!shiba_dpm_pinctrl(d, true));
+		return fault == EARLY_ERR && i == target ? -ENXIO : 0;
+	}
+	assert(late_pending < pending && ordered[late_pending] == i);
+	if (fault == LATE_ERR && i == target)
+		return -ENXIO;
+	if (fault == SLOW_LATE && i == target)
+		jiffies += 2000;
+	assert(!shiba_dpm_pinctrl(d, false));
+	assert(shiba_dpm_pinctrl(d, false) == -EBUSY);
+	late_pending++;
+	return 0;
+}
+#endif
 
 static int transition(struct device *d)
 {
@@ -197,6 +298,7 @@ static int transition(struct device *d)
 	assert(held && console_off && restricted && cpu_off && freq_off);
 	assert(shiba_dpm.owner == current && shiba_dpm.resuming == resume);
 	assert(d->locked && d->runtime && d->blocked && !dpm_list_mtx);
+	assert(d->power.disable_depth == d->initial_depth && !d->power.is_late_suspended);
 	assert(i != DIRECT && i < UNITS); /* Direct and syscore skip callbacks. */
 	if (resume)
 		assert(pending && ordered[--pending] == i);
@@ -224,6 +326,26 @@ static bool check(void *context, bool suspended)
 	assert(context == &units[HOST] && held && console_off && restricted);
 	assert(cpu_off == suspended && freq_off == suspended);
 	assert((pending > 0) == suspended);
+#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
+	if (suspended) {
+		bool late = !list_empty(&dpm_late_early_list);
+
+		assert(units[DIRECT].power.direct_complete);
+		assert(!units[PARENT].power.direct_complete && !units[SUPPLIER].power.direct_complete);
+		suspended_checks++;
+		for (int i = 0; i <= UNITS; i++) {
+			struct device *d = &units[i];
+
+			assert(d->power.is_late_suspended == (late && i != DIRECT));
+			assert(d->power.disable_depth == d->initial_depth + (late || i == DIRECT));
+		}
+		if (suspended_checks == 3 && fault == BAD_DIRECT_DEPTH)
+			units[DIRECT].power.shiba_late_depth ^= 1;
+		if ((late && fault == BAD_LATE_CHECK) ||
+		    (suspended_checks == 3 && fault == BAD_EARLY_CHECK))
+			return false;
+	}
+#endif
 	return fault != (suspended ? BAD_SUSPEND_CHECK : BAD_RESUME_CHECK);
 }
 #endif
@@ -248,7 +370,27 @@ static void run(enum fault f, int index, int expected)
 	for (int i = 0; i < count; i++) {
 		units[i] = (struct device){ .driver = &driver, .power.syscore = i == UNITS };
 		list_add_tail(&units[i].power.entry, &dpm_list);
+		INIT_LIST_HEAD(&units[i].suppliers);
 	}
+	units[DIRECT].runtime_suspended = true;
+#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
+	/* Suspend reaches HOST before its parent and ordinary supplier, but
+	 * visits consumer 0 after DIRECT has taken its runtime PM disable.
+	 */
+	struct device_link ordinary = { .supplier = &units[SUPPLIER], .flags = DL_FLAG_MANAGED };
+	struct device_link sync = { .supplier = &units[DIRECT],
+		.flags = DL_MARKER_FLAGS | DL_FLAG_SYNC_STATE_ONLY };
+
+	units[HOST].parent = &units[PARENT];
+	units[PARENT].runtime_suspended = units[SUPPLIER].runtime_suspended = true;
+	list_add(&ordinary.c_node, &units[HOST].suppliers);
+	list_add(&sync.c_node, &units[0].suppliers);
+	units[DIRECT].initial_depth = units[DIRECT].power.disable_depth =
+		f == MAX_DIRECT_DEPTH ? 7 : 1;
+	suspended_checks = 0;
+	units[FIRST_PIN].initial_depth = units[FIRST_PIN].power.disable_depth =
+		f == MAX_DEPTH ? 7 : 6;
+#endif
 	ret = shiba_dpm_rehearse(&units[HOST], &held);
 #ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
 	if (!ret) {
@@ -259,6 +401,26 @@ static void run(enum fault f, int index, int expected)
 		assert(!shiba_dpm.owner && !pending && list_empty(&dpm_suspended_list));
 		assert(!cpu_off && !freq_off && !console_off && !restricted);
 		assert(shiba_dpm.resumed == shiba_dpm.suspended);
+#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
+		assert(!reading_links);
+		if (f == BAD_DIRECT_DEPTH) {
+			assert(shiba_dpm.direct == 1 && !shiba_dpm.direct_restored);
+			assert(async_error == -EIO);
+		} else {
+			assert(shiba_dpm.direct_restored == shiba_dpm.direct);
+		}
+		assert(list_empty(&dpm_late_early_list) && !late_pending && !shiba_dpm.pins_pending);
+		assert(shiba_dpm.early == shiba_dpm.late);
+		for (int i = 0; i < PINS; i++)
+			assert(!shiba_dpm.pins[i]);
+		if (f == OK) {
+			assert(shiba_dpm.sync_preserved == 1 && shiba_dpm.skipped == 1);
+			assert(suspended_checks == 3 && shiba_dpm.late == UNITS);
+			assert(shiba_dpm.late_calls == PINS && shiba_dpm.early_calls == PINS);
+		}
+		if (f == LATE_ERR)
+			assert(shiba_dpm.late == (unsigned int)(UNITS - index));
+#endif
 		if (f == SUSPEND_ERR)
 			assert(shiba_dpm.suspended == (unsigned int)(UNITS - index - 1));
 		if (f == OK || f == RESUME_ERR) {
@@ -269,7 +431,7 @@ static void run(enum fault f, int index, int expected)
 		}
 		ret = shiba_dpm_finish(&units[HOST], &held, ret);
 	}
-	assert(reports == (expected ? 0 : 2));
+	assert(reports == (expected ? 0 : (PINS ? 4 : 2)));
 #else
 	assert(reports == !expected);
 #endif
@@ -288,7 +450,8 @@ static void run(enum fault f, int index, int expected)
 
 		assert(node == &d->power.entry && !d->power.is_prepared && !d->power.lock);
 		assert(!d->locked && !d->ref && !d->runtime && !d->blocked);
-		assert(!d->disabled && !d->power.is_suspended);
+		assert(d->power.disable_depth == d->initial_depth);
+		assert(!d->power.is_suspended && !d->power.is_late_suspended);
 	}
 	assert(node == &dpm_list);
 }
@@ -315,6 +478,24 @@ int main(void)
 		}
 	}
 	puts("DPM: synchronous suspend/resume, endpoint checks and failure unwind passed");
+#ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
+	run(MAX_DEPTH, FIRST_PIN, -EBUSY);
+	run(MAX_DIRECT_DEPTH, DIRECT, -EBUSY);
+	run(BAD_DIRECT_DEPTH, DIRECT, -EIO);
+	run(MISSING_PIN, FIRST_PIN, -EIO);
+	run(UNKNOWN_LATE, HOST, -EBUSY);
+	run(UNKNOWN_EARLY, HOST, -EIO);
+	run(SLOW_LATE, FIRST_PIN, -ETIMEDOUT);
+	run(BAD_LATE_CHECK, 0, -EIO);
+	run(BAD_EARLY_CHECK, 0, -EIO);
+	run(BAD_LATE_DEPTH, FIRST_PIN, -EIO);
+	run(BAD_EARLY_DEPTH, FIRST_PIN, -EIO);
+	for (int i = FIRST_PIN; i < UNITS; i++) {
+		run(LATE_ERR, i, -EIO);
+		run(EARLY_ERR, i, -EIO);
+	}
+	puts("DPM: sync-only links, direct completion, late/early pinctrl order and runtime unwind passed");
+#endif
 #else
 	run(NO_PUT, HOST, -EIO);
 	for (int i = 0; i < UNITS; i++) {

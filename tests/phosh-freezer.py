@@ -16,6 +16,10 @@ FLAG = "shiba.phosh_freezer=1"
 SCSI_FLAG = "shiba.phosh_scsi=1"
 PREPARE_FLAG = "shiba.phosh_prepare=1"
 DEVPM_FLAG = "shiba.phosh_devpm=1"
+LATE_FLAG = "shiba.phosh_late=1"
+DIRECT_RECORD = re.compile(r"PM: shiba-dpm: direct_restored=(0|[1-9][0-9]{0,4}) sync_preserved=(0|[1-9][0-9]{0,4})")
+LATE_FIELDS = ("late", "early", "late_calls", "early_calls", "pinctrl")
+LATE_RECORD = re.compile("PM: shiba-dpm:" + "".join(f" {name}=([1-9][0-9]{{0,4}})" for name in LATE_FIELDS))
 DPM_FIELDS = ("prepared", "completed", "prepare_calls", "complete_calls")
 DPM_RECORD = re.compile("PM: shiba-dpm:" + "".join(f" {name}=([1-9][0-9]{{0,4}})" for name in DPM_FIELDS))
 DEVPM_FIELDS = ("suspended", "resumed", "suspend_calls", "resume_calls", "direct", "syscore")
@@ -47,7 +51,7 @@ def require(condition, reason):
         raise Rejected(reason)
 
 
-def boot(raw, *, scsi=False, prepare=False, devpm=False):
+def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -64,8 +68,9 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False):
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
+    devpm = devpm or late
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
-                           (DEVPM_FLAG, devpm), ("pm_async=off", devpm)):
+                           (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
@@ -146,14 +151,15 @@ def watchdog(lines, begin, thaw, cl0):
                 watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
 
 
-def report(raw, *, scsi=False, prepare=False, devpm=False):
+def report(raw, *, scsi=False, prepare=False, devpm=False, late=False):
+    devpm = devpm or late
     prepare = prepare or devpm
     scsi = scsi or prepare
-    lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm)
+    lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
-    require(len(records) == 15 + scsi + prepare + 3 * devpm and records[0][0] > cmd,
+    require(len(records) == 15 + scsi + prepare + 3 * devpm + 2 * late and records[0][0] > cmd,
             "Missing or repeated freezer records")
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
@@ -190,6 +196,19 @@ def report(raw, *, scsi=False, prepare=False, devpm=False):
             dpm[f"cl0_{phase}_s"] = seconds
         require(45 <= dpm["cl0_resume_s"] <= dpm["cl0_suspend_s"] <= 60,
                 "Invalid CL0 callback countdown")
+        if late:
+            match = DIRECT_RECORD.fullmatch(take())
+            require(match, "Missing direct completion report")
+            restored_direct, preserved = map(int, match.groups())
+            require(preserved <= 65535 and (restored_direct or not preserved),
+                    "Invalid retained supplier count")
+            dpm.update(dpm_direct_restored=restored_direct, dpm_sync_preserved=preserved)
+            match = LATE_RECORD.fullmatch(take())
+            require(match, "Missing or malformed late suspend record")
+            disabled, restored, down, up, pins = counts = tuple(map(int, match.groups()))
+            require(disabled == restored and disabled >= pins and down == up == pins == 13,
+                    "Incomplete pinctrl or runtime PM recovery")
+            dpm.update(("dpm_" + key, count) for key, count in zip(LATE_FIELDS, counts))
         match = DEVPM_RECORD.fullmatch(take())
         require(match, "Missing or malformed device suspend record")
         suspended, resumed, down, up, direct, syscore = counts = tuple(map(int, match.groups()))
@@ -205,6 +224,8 @@ def report(raw, *, scsi=False, prepare=False, devpm=False):
         require(prepared == completed <= 65535 and max(prepare_calls, complete_calls) <= prepared,
                 "Invalid device preparation counts")
         require(not devpm or suspended + syscore == prepared, "Incomplete device suspend walk")
+        require(not late or (restored_direct == direct and disabled + direct == prepared),
+                "Incomplete late suspend walk")
         dpm.update(("dpm_" + key, count) for key, count in zip(DPM_FIELDS, counts))
     if scsi and not devpm:
         expect(SCSI_RECORD)
@@ -241,10 +262,12 @@ if __name__ == "__main__":
     profile.add_argument("--scsi", action="store_true", help="Require the seven-device SCSI bus test")
     profile.add_argument("--prepare", action="store_true", help="Require device preparation and SCSI tests")
     profile.add_argument("--devpm", action="store_true", help="Require synchronous device suspend and resume")
+    profile.add_argument("--late", action="store_true", help="Require late suspend and early resume")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare, devpm=args.devpm),
+        print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare,
+                                devpm=args.devpm, late=args.late),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))
