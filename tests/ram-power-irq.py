@@ -47,6 +47,9 @@ static unsigned int wakeline, s2idle_state, pm_suspend_target_state = 1;
 #define CONFIG_SHIBA_RAM_KEY_WAKE 1
 #define CONFIG_SHIBA_RAM_SIDE_KEYS 1
 #define CONFIG_SHIBA_RAM_WLAN_COMPARE 0
+#ifndef CONFIG_SHIBA_RAM_SPI_HOST
+#define CONFIG_SHIBA_RAM_SPI_HOST 0
+#endif
 #define IS_ENABLED(x) (x)
 #define PM_SUSPEND_TO_IDLE 1
 #define S2IDLE_STATE_ENTER 1
@@ -77,6 +80,8 @@ static unsigned int wakeline, s2idle_state, pm_suspend_target_state = 1;
 """
 source += pm[pm.index('#define WAKE_MS'):pm.index('/* The core watchdog')]
 source += pm[pm.index('#define POWER_MS'):pm.index('static u64 edge_ns;')] + 'static u64 edge_ns;\n'
+if 'static bool ram_power_attempt(' in pm:
+    source += fn(pm, 'ram_power_attempt')
 for cb in ('shiba_ram_s2idle_active', 'ram_window_open', 'shiba_ram_key_set_wake',
            'shiba_ram_key_resume', 'shiba_ram_key_edge', 'ram_key_prepare_late',
            'wake_timeout', 'ram_begin', 'ram_check', 'ram_end'):

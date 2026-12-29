@@ -18,6 +18,7 @@
 #define KEY_WINDOW_MS 30000
 #define START_WAIT_MS 180000
 
+#ifndef SHIBA_RAM_SPI_HOST
 /* No data is consumed until the caller checks the complete event stream.
  * A slow operator can never extend the absolute deadline by pressing a key.
  */
@@ -40,6 +41,7 @@ static bool wait_for_key(int fd, int watchdog, long start)
 	}
 	return false;
 }
+#endif
 
 static const unsigned short side_keys[] = { KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER };
 

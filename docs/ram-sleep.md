@@ -36,6 +36,8 @@ The [combined test](#power-wake-with-read-only-ufs) adds UFS device
 sleep and verifies a direct read after each wake.
 The [display test](#display-blanking-and-redraw) also checks the
 inherited panel brightness and draws a fresh frame after wake.
+The [SPI host test](#spi20-host-suspend) runs two timer wakes with
+the touchscreen controller's SPI bus empty.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -52,7 +54,8 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 and 22 enable read-only block devices and still exclude PCI and networking.
+Profiles 21 through 23 enable read-only block devices and still exclude
+PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
 It mounts sysfs, logs to USB-Cereal via `/dev/kmsg` and requests a
@@ -356,6 +359,58 @@ The Pixel returned to confirmed B with automatic disk unlock, Phosh
 and the on-screen keyboard running. The 1 MiB USB echo and Wi-Fi DNS
 and HTTPS checks passed. Both slot records and all 36 boot ranges
 matched again. The installed system still has suspend disabled.
+
+## SPI20 host suspend
+
+Profile 23 adds the USI2_HSI0 parent and its SPI20 controller to the
+[display test](#display-blanking-and-redraw). It uses the inherited
+clocks. The kernel permits this combination with system sleep only
+in the isolated RAM test. It disables the Goodix child and refuses
+SPI peripheral setup and message preparation. No touchscreen supply,
+reset, interrupt or transfer is requested.
+
+Before the first sleep and after each wake, PID 1 checks that exactly
+one SPI controller is registered. It follows the sysfs links from
+the SPI class, platform driver and USI parent to the same controller,
+without assuming a Linux bus number. The SPI device list must be empty.
+Both cycles use a two-second timer. Key wake stays disabled, both freeze
+requests must start within 12 seconds of boot and PID 1 restarts the
+phone automatically. Keep USB-Cereal attached and leave the buttons alone.
+
+```sh
+python3 -IB tests/ram-spi-host.py "$linux"
+python3 -IB tests/usi-zuma.py "$linux"
+python3 -IB tests/spi20-topology.py "$linux"
+python3 -IB tests/spi20-clock-trace.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --spi-host "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+After the one-time USB boot, check the private serial capture through
+the return to the installed kernel with
+`python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+The checker requires the host to suspend before the pin controllers,
+the USI parent to preserve its OPTION register during the noirq resume
+callback and the host to resume after all 13 pin controllers.
+
+The Pixel completed both cycles. All three inventories found one
+controller and zero SPI devices. The USI parent read OPTION as
+`0x00000001` at probe and after each wake. The display returned to
+brightness 1432 twice. Both UFS sleep and Hibern8 cycles completed
+and all three direct reads matched.
+
+| Cycle | Timer to wake | Entire freeze request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| 1 | 2028 ms | 2362 ms | 59 s → 57 s |
+| 2 | 2020 ms | 2365 ms | 59 s → 57 s |
+
+The automatic restart returned to confirmed B. Disk unlock, Phosh,
+the 1 MiB USB echo and Wi-Fi DNS and HTTPS checks passed. Both slot
+records and all 36 boot ranges matched their pre-test values.
+
+This covers the controller callbacks with an empty bus. Testing
+communication with the touchscreen after resume still requires
+the Goodix device, its power supplies, reset and interrupt line.
 
 ## Read-only UFS setup
 
@@ -829,6 +884,7 @@ Use the kernel revision and builder option for the desired test.
 | Power wake, 7.3.11 | `990a79534e3104940b8c3abb8d06402037cf3c61` | `--power-wake` |
 | Power wake with read-only UFS, 7.3.11 | `b3ade498974c7879cda0f74484e1c04e09fcab61` | `--power-wake-ufs` |
 | Display blanking and redraw, 7.3.11 | `f44d286a7e859ecd80b51d165ea7de35990f0899` | `--power-wake-display` |
+| SPI20 host suspend, 7.3.11 | `9af10117b198d0c26d27084b9552406a8a26f40a` | `--spi-host` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -937,7 +993,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–22 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–23 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1036,7 +1092,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 22 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 23 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1056,6 +1112,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Power wake | 2,433,024 | `a33eee8235818bc47d09d9f90716c47f189912e9f48a962ce4a2a2419c6574f2` |
 | Power wake with read-only UFS | 2,850,816 | `82f2d3f0b2e70de36b91c00519cfc3c17c896e73bc1bc560c1c9c082b8ad534b` |
 | Display blanking and redraw | 3,244,032 | `2e168ac130178f2fff9b500adff08205e431a655faeccb5c24b13a8c5867f5cd` |
+| SPI20 host suspend | 3,280,896 | `79c0339a2d006fa8bd43fd3c83a66c4e09ed0b3f5cdec0275c80c844f32eecaf` |
 
 ## Handset results
 
@@ -1074,7 +1131,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–22 it also checks the duration
+restart. For profiles 2–13 and 16–23 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

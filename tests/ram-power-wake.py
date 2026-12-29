@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise Power wake, UFS and display checks using synthetic UART records."""
+"""Exercise Power wake, UFS, display and SPI host checks with synthetic UART records."""
 from pathlib import Path
 import runpy
 
@@ -16,12 +16,18 @@ def ticks(ms):
 
 
 def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=65400,
-          suspend_delay=0, ufs=False, dbv=None):
-    profile = 22 if dbv is not None else 21 if ufs else 20
+          suspend_delay=0, ufs=False, dbv=None, second_timer=None):
+    spi_host = second_timer is not None
+    profile = 23 if spi_host else 22 if dbv is not None else 21 if ufs else 20
     ufs = profile >= 21
     lines = [f"Linux version 7.3.11-shiba-ram-sleep{profile} test"]
     if dbv is not None:
         lines.append("shiba-stock-simplefb: excluded 10371072 bytes at 0xfac00000 from the linear map")
+    if spi_host:
+        usi = "exynos-usi 111d00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
+        lines += ["shiba-spi-adapter: USI2_HSI0 topology installed with inherited SPI20 pad mux",
+                  "shiba-peric1-inherited 26040000.clock-controller: inherited USI11 clocks: "
+                  "ipclk=399360000 pclk=66624000; lookup/enable passed; no clock writes", usi]
     if ufs:
         lines += ["shiba-ram-ufs: gph5-1 mux=1->2", "shiba-ram-ufs: gph5-0 mux=1->2",
                   "shiba-ram-ufs: gpp0-1 enable=0->1"]
@@ -57,18 +63,22 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         if dbv is not None:
             frame = "green" if step == 2 else "blue"
             lines.append(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
+        if spi_host:
+            lines.append(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
 
     ping(0)
     inventory(0)
-    for step, wake in enumerate((timer, power), 1):
+    for step, wake in enumerate((timer, second_timer if spi_host else power), 1):
         lines.append(f"shiba-ram-init: step={step} test=none")
         ping(1)
         before = sample(0)
-        if step == 2:
+        if step == 2 and not spi_host:
             lines.append("shiba-ram-init: power ready")
         lines.append("PM: suspend entry (s2idle)")
         if dbv is not None:
             lines.append("shiba-ram-sleep: display blank dbv=0")
+        if spi_host:
+            lines.append("shiba-ram-spi: host suspended")
         if ufs:
             lines += ["shiba-ram-ufs: device suspend active and idle",
                       f"shiba-ram-ufs: device sleep cycle={step} ssu=0x20",
@@ -76,6 +86,8 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
                       f"shiba-ram-h8: enter cycle={step} irq=0x40"]
         lines.append(f"shiba-cl0: suspend left={sample(20 + suspend_delay)}")
         for phase in ("suspend", "resume"):
+            if spi_host and phase == "resume":
+                lines.append(usi)
             for device, banks in PROVIDERS.items():
                 lines.append(f"samsung-pinctrl {device}: shiba-ram-pins: {phase} "
                              f"banks={len(banks)} pins={sum(banks.values())}")
@@ -85,9 +97,11 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
                       "shiba-ram-ufs: host resume sleep and idle",
                       f"shiba-ram-ufs: device active cycle={step} ssu=0x10",
                       "shiba-ram-ufs: device resume active and idle"]
+        if spi_host:
+            lines.append("shiba-ram-spi: host resumed")
         if dbv is not None:
             lines.append(f"shiba-ram-sleep: display restore dbv={dbv}")
-        if step == 2:
+        if step == 2 and not spi_host:
             lines.append("shiba-ram-sleep: power irq=94 wake_irq=94 idle=1 fallback=0")
         duration = wake + suspend_delay + (extra if step == 2 else 55)
         lines += [f"shiba-ram-sleep: attempt={step} entered=1 elapsed_ms={wake} wakes={step}",
@@ -96,7 +110,7 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         lines.append(f"shiba-ram-init: watchdog step={step} before={before} after={after}")
         inventory(step)
         now += duration
-        if step == 1:
+        if step == 1 and not spi_host:
             lines.append("shiba-ram-init: start ready")
             count = wait // 15000 if feeds is None else feeds
             for _ in range(count):
@@ -105,8 +119,9 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
                 sample(0)
             lines.append(f"shiba-ram-init: start released elapsed_ms={wait}")
             now += wait - count * 15000
-    return lines + ["shiba-ram-init: power done irq=94 press=1 release=1",
-                    "shiba-ram-init: result=pass", "reboot: Restarting system",
+    if not spi_host:
+        lines.append("shiba-ram-init: power done irq=94 press=1 release=1")
+    return lines + ["shiba-ram-init: result=pass", "reboot: Restarting system",
                     "Linux version 7.3.11-shiba-mobile-root1 test"]
 
 
@@ -139,7 +154,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), 21, 22):
+for profile in (*range(1, 20), 21, 22, 23):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -221,4 +236,54 @@ for marker in ("trigger unmasked:", "display blank", "display restore", "display
                "display step=2"):
     i = next(i for i, line in enumerate(panel) if marker in line)
     rejects(panel[:i] + [panel[i + 1], panel[i]] + panel[i + 2:])
-print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display and serial rejection checks.")
+
+host = trace(dbv=1432, second_timer=2011)
+expected = parse(panel)
+for field in ("power_ms", "power_irq", "wait_ms", "wait_reloads"):
+    del expected[field]
+assert parse(host) == dict(expected, timer_ms=[2000, 2011], round_trip_ms=[2055, 2066],
+                           countdown_ticks=[ticks(2055), ticks(2066)], spi_hosts=1,
+                           spi_devices=0, spi_pm_cycles=2, usi_option_checks=3)
+assert parse(trace(dbv=1432, second_timer=1900))["timer_ms"] == [2000, 1900]
+for bad in (1899, 2500, 7212):
+    rejects(trace(dbv=1432, second_timer=bad))
+rejects(trace(dbv=1432, second_timer=2000, extra=6501))
+for i, line in enumerate(host):
+    rejects(host[:i] + host[i + 1:])
+    if "gpp0-1" not in line:
+        rejects(host[:i] + [line] + host[i:])
+for old, new in (("sleep23", "sleep22"), ("OPTION=00000001", "OPTION=00000000"),
+                 ("CON=00000000", "CON=00000001"), ("111d00c0.usi", "10cb00c0.usi"),
+                 ("399360000", "24960000"), ("hosts=1", "hosts=2"), ("devices=0", "devices=1"),
+                 ("spi step=2", "spi step=1"), ("host resumed", "host suspended")):
+    assert any(old in line for line in host)
+    rejects([line.replace(old, new) for line in host])
+for bad in ("shiba-ram-init: start ready", "shiba-ram-init: power ready",
+            "shiba-ram-sleep: power irq=20 wake_irq=20 idle=1 fallback=0",
+            "shiba-ram-init: power done irq=20 press=1 release=1",
+            "s3c64xx-spi 111d0000.spi: Shiba SPI20 clock trace unavailable: -22",
+            "s3c64xx-spi 111d0000.spi: Timed out flushing TX FIFO",
+            "exynos-usi 111d00c0.usi: error -5",
+            "spi23.0: Shiba SPI20 divider active reg=0000000f ipclk=24960000 sck=6240000",
+            "input: Goodix Berlin Capacitive TouchScreen", "shiba-touch-probe: reset"):
+    rejects(host[:10] + [bad] + host[10:])
+
+
+def move_before(marker, target, occurrence=0):
+    lines = host.copy()
+    moved = lines.pop([i for i, line in enumerate(lines) if marker in line][occurrence])
+    position = next(i for i, line in enumerate(lines) if target in line)
+    return lines[:position] + [moved] + lines[position:]
+
+
+# UFS and SPI are siblings. Only their order relative to the PM phases matters.
+assert parse(move_before("host suspended", "shiba-cl0: suspend")) == parse(host)
+assert parse(move_before("host resumed", "shiba-ram-h8: exit")) == parse(host)
+rejects(move_before("OPTION=", "shiba-ram-pins: suspend", occurrence=1))
+rejects(move_before("OPTION=", "shiba-cl0: resume", occurrence=1))
+for marker, target in (("spi step=1", "display step=1"), ("host suspended", "display blank"),
+                       ("host suspended", "shiba-ram-pins: resume"),
+                       ("host resumed", "shiba-ram-pins: resume"),
+                       ("shiba-ram-pins: resume", "shiba-ram-pins: suspend")):
+    rejects(move_before(marker, target))
+print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI and serial checks.")

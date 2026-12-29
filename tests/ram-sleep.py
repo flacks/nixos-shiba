@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-2]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-3]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -231,7 +231,37 @@ def check_display_setup(window):
     return int(match[1])
 
 
-def keys_report(window, *, power=False, ufs=False, display=False):
+def check_spi_host(window, dbv):
+    """Check the childless SPI host independently of UFS and watchdog probe order."""
+    usi = "exynos-usi 111d00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
+    setup = ["shiba-spi-adapter: USI2_HSI0 topology installed with inherited SPI20 pad mux",
+             "shiba-peric1-inherited 26040000.clock-controller: inherited USI11 clocks: "
+             "ipclk=399360000 pclk=66624000; lookup/enable passed; no clock writes",
+             usi, "shiba-ram-init: start"]
+    # Pinctrl uses suspend_late and resume_early. The USI parent must reconfigure
+    # at resume_noirq before the host can resume. check_controllers verifies
+    # all 13 individual controllers in the main sequence.
+    cycle = (["shiba-ram-sleep: display blank dbv=0", "shiba-ram-spi: host suspended"]
+             + ["suspend"] * 13 + [usi] + ["resume"] * 13
+             + ["shiba-ram-spi: host resumed", f"shiba-ram-sleep: display restore dbv={dbv}"])
+    # Also catch errors, transfer traces and any touch driver activity.
+    related = re.compile(r"(?i)\bspi\d*\b|spi_master|exynos-usi|USI11 clocks|goodix|touch|"
+                         r"shiba-peric1-inherited.*(?:error|failed|unavailable)")
+    timeline = []
+    for line in window:
+        if line.startswith("shiba-ram-init: spi "):
+            continue  # PID 1 checks are paired with the display records below.
+        if "shiba-ram-pins: suspend " in line:
+            timeline.append("suspend")
+        elif "shiba-ram-pins: resume " in line:
+            timeline.append("resume")
+        elif (line == "shiba-ram-init: start" or line.startswith("shiba-ram-sleep: display ")
+              or related.search(line)):
+            timeline.append(line)
+    require(timeline == setup + cycle * 2, "Unexpected SPI host, USI or touch event")
+
+
+def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
@@ -255,6 +285,9 @@ def keys_report(window, *, power=False, ufs=False, display=False):
         require(not any("Shiba first-probe read-only policy" in line for line in window),
                 "Unexpected storage probe")
     dbv = check_display_setup(window) if display else None
+    if spi_host:
+        check_spi_host(window, dbv)
+        records = [line for line in records if not line.startswith("shiba-ram-spi:")]
     events = iter(records)
     pings = 0
 
@@ -280,8 +313,10 @@ def keys_report(window, *, power=False, ufs=False, display=False):
         check_ufs_read(expect, 0, 0, hibern8=True, device_sleep=True)
     if display:
         expect(f"shiba-ram-init: display step=0 dbv={dbv} frame=blue")
-    if power:
-        return power_report(events, expect, reload, ufs=ufs, dbv=dbv)
+    if spi_host:
+        expect("shiba-ram-init: spi step=0 hosts=1 devices=0")
+    if power or spi_host:
+        return paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host)
     expect("shiba-ram-init: keys ready")
     samples = []
     event = next(events, "")
@@ -334,17 +369,18 @@ def wait_for_start(events, expect, reload, previous_ns):
     raise ValueError("Too many Volume Up wait reloads")
 
 
-def power_report(events, expect, reload, *, ufs, dbv):
-    """Prove a timer wake first, then a Power IRQ before fallback."""
+def paired_report(events, expect, reload, *, ufs, dbv, spi_host):
+    """Require a timer control, then a Power IRQ or another timer for SPI."""
     helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
     providers = runpy.run_path(str(helper))["providers"]()
     elapsed, wakes, drops = [], [], []
     for step in (1, 2):
-        minimum = 45 if step == 1 else 30
+        power = step == 2 and not spi_host
+        minimum = 30 if power else 45
         expect(f"shiba-ram-init: step={step} test=none")
         reload(next(events, ""), 1)
         samples = [core_sample(events, minimum=58)]
-        if step == 2:
+        if power:
             expect("shiba-ram-init: power ready")
         expect("PM: suspend entry (s2idle)")
         if dbv is not None:
@@ -361,18 +397,18 @@ def power_report(events, expect, reload, *, ufs, dbv):
             check_ufs_resume(expect, step, hibern8=True, device_sleep=True)
         if dbv is not None:
             expect(f"shiba-ram-sleep: display restore dbv={dbv}")
-        if step == 2:
+        if power:
             irq = counters(next(events, ""), "shiba-ram-sleep: power", ("irq", "wake_irq"),
                            " idle=1 fallback=0")
             require(0 < irq["irq"] == irq["wake_irq"] <= 0x7fffffff, "Invalid Power wake IRQ")
         wake = counters(next(events, ""), f"shiba-ram-sleep: attempt={step} entered=1",
                         ("elapsed_ms",), f" wakes={step}")["elapsed_ms"]
-        require(1900 <= wake < 2500 if step == 1 else 0 < wake < 22000, "Invalid idle duration")
+        require(0 < wake < 22000 if power else 1900 <= wake < 2500, "Invalid idle duration")
         wakes.append(wake)
         expect("PM: suspend exit")
         duration = counters(next(events, ""), f"shiba-ram-init: step={step}",
                             ("elapsed_ms",))["elapsed_ms"]
-        require(wake <= duration <= (8500 if step == 1 else 25000), "Invalid suspend round trip")
+        require(wake <= duration <= (25000 if power else 8500), "Invalid suspend round trip")
         elapsed.append(duration)
         samples.append(core_sample(events, minimum=minimum))
         expect(f"shiba-ram-init: watchdog step={step} before={samples[0][2]} "
@@ -386,16 +422,23 @@ def power_report(events, expect, reload, *, ufs, dbv):
         if dbv is not None:
             frame = "green" if step == 2 else "blue"
             expect(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
-        if step == 1:
+        if spi_host:
+            expect(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
+        elif step == 1:
             wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
-    expect(f"shiba-ram-init: power done irq={irq['irq']} press=1 release=1")
+    if not spi_host:
+        expect(f"shiba-ram-init: power done irq={irq['irq']} press=1 release=1")
     expect("shiba-ram-init: result=pass")
     expect("reboot: Restarting system")
     require(next(events, None) is None, "Unexpected trailing event")
     result = {"stage_reloads": len(drops), "countdown_ticks": drops, "controllers": len(providers),
-              "banks": sum(map(len, providers.values())), "callback_pairs": 2 * len(providers),
-              "timer_ms": wakes[:1], "power_ms": wakes[1], "power_irq": irq["irq"],
-              "wait_ms": wait_ms, "wait_reloads": feeds, "round_trip_ms": elapsed, "wakes": 2}
+              "banks": sum(map(len, providers.values())), "callback_pairs": 2 * len(providers)}
+    if spi_host:
+        result.update(timer_ms=wakes, spi_hosts=1, spi_devices=0, spi_pm_cycles=2, usi_option_checks=3)
+    else:
+        result.update(timer_ms=wakes[:1], power_ms=wakes[1], power_irq=irq["irq"],
+                      wait_ms=wait_ms, wait_reloads=feeds)
+    result.update(round_trip_ms=elapsed, wakes=2)
     if ufs:
         result.update(ufs_disks_ro=4, ufs_reads=3, ufs_pm_cycles=2, hibern8_cycles=2,
                       device_sleep_cycles=2, active_mode_reads=3)
@@ -408,8 +451,9 @@ def power_report(events, expect, reload, *, ufs, dbv):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if profile in (19, 20, 21, 22):
-        return keys_report(window, power=profile >= 20, ufs=profile >= 21, display=profile == 22)
+    if 19 <= profile <= 23:
+        return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
+                           display=profile >= 22, spi_host=profile == 23)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18

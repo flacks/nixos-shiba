@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 23):
+        for profile in range(1, 24):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -77,15 +77,38 @@ class BootReleases(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(build, build / "init", **common, interleave=True, depart=True)
 
+    def test_spi_host_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False,
+                    power_wake=True, display=True)
+        self.assertEqual(version(**base), 22)
+        self.assertEqual(version(**base, spi_host=True), 23)
+        for flags in (dict(power_wake=False), dict(display=False), dict(device_sleep=False),
+                      dict(wlan_stop=True), dict(radio=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags), spi_host=True)
+
+    def test_spi_host_isolation(self):
+        check = packer["check_spi_host"]
+        enabled = {"SPI", "SPI_MASTER", "SPI_S3C64XX", "SPI_DYNAMIC", "EXYNOS_USI"}
+        check(enabled)
+        for name in enabled:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name})
+        for name in ("SPI_SPIDEV", "SPI_GPIO", "INPUT_TOUCHSCREEN", "TOUCHSCREEN_GOODIX_BERLIN_SPI"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name})
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](23)
+            packer["ram_releases"](24)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep23"), last],
+                      [first.replace("sleep13", "sleep24"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

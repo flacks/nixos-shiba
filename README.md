@@ -102,6 +102,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   verified panel blanking, brightness restoration and a framebuffer
   redraw after both timer and Power wakes with read-only storage.
   The screen went from blue to dark and showed green after Power woke it.
+  The [SPI20 controller](docs/ram-sleep.md#spi20-host-suspend)
+  then suspended and resumed twice on timer wakes. The touchscreen
+  was excluded from this test.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

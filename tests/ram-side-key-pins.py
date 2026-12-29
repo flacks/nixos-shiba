@@ -44,6 +44,7 @@ code = """
 #define IS_ENABLED(x) (x)
 #define EINT_TYPE_WKUP 1
 #define CONFIG_SHIBA_RAM_WLAN_COMPARE 0
+#define CONFIG_SHIBA_RAM_SPI_HOST 0
 #define MAX_ATTEMPTS 3
 #define WRITE_ONCE(a,b) (a) = (b)
 typedef unsigned int u32;
@@ -83,6 +84,8 @@ static unsigned int wakes, key_irq;
 #endif
 static bool ram_window_open(void) { return true; }
 """
+if "static bool ram_power_attempt(" in idle:
+    code += "#ifdef CONFIG_SHIBA_RAM_KEY_WAKE\n" + function(idle, "ram_power_attempt") + "\n#endif\n"
 for text, names in (
     (header, ["shiba_ram_keys_ctrl", "shiba_ram_key_mask"]),
     (samsung, ["shiba_ram_vcc", "shiba_ram_key", "samsung_gpio_ram_request",

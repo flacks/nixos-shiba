@@ -16,6 +16,7 @@ static bool no_key_pending(int fd)
 	return true;
 }
 
+#ifndef SHIBA_RAM_SPI_HOST
 /* A suspended gpio-key can report the initial press and a quick release
  * together on resume. Require the final SYN_REPORT in either case.
  */
@@ -63,12 +64,17 @@ static bool start_button(int fd, int watchdog)
 	dprintf(logfd, "<5>shiba-ram-init: start released elapsed_ms=%ld\n", elapsed);
 	return true;
 }
+#endif
 
 static bool key_sleep(int fd, int watchdog, int step)
 {
+#ifdef SHIBA_RAM_SPI_HOST
+	bool power = false;
+#else
 	bool power = step == 2;
+#endif
 
-	if (!no_key_pending(fd) || !read_attr(WAKES, power ? "1\n" : "0\n") ||
+	if (!no_key_pending(fd) || !read_attr(WAKES, step == 2 ? "1\n" : "0\n") ||
 	    !read_attr(KEY_IRQ, "0\n") ||
 	    !read_attr(KEYS_WAKEUP, power ? "enabled\n" : "disabled\n") ||
 	    !read_attr(TEST, "[none] core processors platform devices freezer\n"))
@@ -95,7 +101,7 @@ static bool key_sleep(int fd, int watchdog, int step)
 	    (before - after) * 1000L < elapsed - 1100 ||
 	    (before - after) * 1000L > elapsed + 1100 ||
 	    !read_attr(WDT "state", "active\n") ||
-	    !read_attr(WAKES, power ? "2\n" : "1\n") ||
+	    !read_attr(WAKES, step == 2 ? "2\n" : "1\n") ||
 	    !read_attr("/sys/devices/system/cpu/online", "0-8\n") ||
 	    !check_pins(PIN_DRIVER, step))
 		return false;
@@ -107,9 +113,14 @@ static bool key_sleep(int fd, int watchdog, int step)
 	if (!check_display(step))
 		return false;
 #endif
+#ifdef SHIBA_RAM_SPI_HOST
+	if (!check_spi_host(step) || !read_attr(KEY_IRQ, "0\n") || !no_key_pending(fd))
+		return false;
+#endif
 	return true;
 }
 
+#ifndef SHIBA_RAM_SPI_HOST
 static bool check_power_irq(void)
 {
 	char line[12] = {};
@@ -126,6 +137,7 @@ static bool check_power_irq(void)
 	dprintf(logfd, "<5>shiba-ram-init: power done irq=%s press=1 release=1\n", line);
 	return true;
 }
+#endif
 
 static bool check_side_keys(int watchdog)
 {
@@ -135,14 +147,19 @@ static bool check_side_keys(int watchdog)
 
 	if (fd < 0)
 		return false;
+#ifdef SHIBA_RAM_SPI_HOST
+	/* Keep gpio-keys in runtime-only mode across both timer wakes. */
+	bool ok = key_sleep(fd, watchdog, 1) && key_sleep(fd, watchdog, 2);
+#else
 	bool ok = key_sleep(fd, watchdog, 1) && start_button(fd, watchdog) &&
 		  write_attr(KEYS_WAKEUP, "enabled\n") && key_sleep(fd, watchdog, 2);
 
 	/* Disable wake even if arming or the second suspend failed. */
 	ok = keys_runtime_only(KEYS_WAKEUP) && ok && key_pair(fd, KEY_POWER, now_ms()) &&
 	     no_key_pending(fd) && check_power_irq();
+#endif
 	close(fd);
-#ifdef SHIBA_RAM_DISPLAY
+#if defined(SHIBA_RAM_DISPLAY) && !defined(SHIBA_RAM_SPI_HOST)
 	if (ok)
 		sleep(6); /* Leave the final frame visible before the automatic restart. */
 #endif
