@@ -105,6 +105,34 @@ with tempfile.TemporaryDirectory() as folder:
     link.unlink()
     link.symlink_to(child)
     check(True)
+
+    # The ACPM profile adds exactly one successful ID reply per step.
+    init = (source / 'init.c').read_text()
+    reader = init[init.index('static bool read_attr('):init.index('static bool write_attr(')]
+    acpm = inventory.replace('#include "spi-host.h"', '#define open(p, f) open((p)+1, f)\n'
+                             + reader + '#include "spi-host.h"')
+    probe = root / 'check-acpm'
+    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                    '-fno-sanitize-recover=all', '-DSHIBA_RAM_ACPM_READ=1',
+                    '-I', source, '-x', 'c', '-', '-o', probe],
+                   input=acpm, text=True, check=True)
+    attr = drivers / 'shiba-ram-acpm/acpm_mfd_bus@15500000/shiba_ram_acpm_id'
+    attr.parent.mkdir(parents=True)
+    for value in (None, '', 'match', 'match\nx', 'match\n'):
+        if value is not None:
+            attr.write_text(value)
+        result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5)
+        valid = value == 'match\n'
+        assert result.returncode == (0 if valid else 1), result
+        events = result.stdout.splitlines()
+        if valid:
+            assert events == [line for step in range(3) for line in (
+                f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0',
+                f'<5>shiba-ram-init: acpm step={step} id=match')]
+        else:
+            assert events == ['<5>shiba-ram-init: spi step=0 hosts=1 devices=0',
+                              f'<5>shiba-ram-init: read mismatch /{attr.relative_to(root)}']
+
     extra = masters / 'spi24'
     extra.mkdir()
     (extra / 'device').symlink_to(child)

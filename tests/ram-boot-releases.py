@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 24):
+        for profile in range(1, 25):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -100,15 +100,41 @@ class BootReleases(unittest.TestCase):
             with self.subTest(extra=name), self.assertRaises(ValueError):
                 check(enabled | {name})
 
+    def test_acpm_read_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False,
+                    power_wake=True, display=True, spi_host=True, acpm_read=True)
+        self.assertEqual(version(**base), 24)
+        for flags in (dict(spi_host=False), dict(display=False), dict(power_wake=False),
+                      dict(device_sleep=False), dict(wlan_stop=True), dict(station=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags))
+
+    def test_acpm_read_isolation(self):
+        check = packer["check_acpm_read"]
+        required = {"SHIBA_RAM_ACPM_READ", "MAILBOX", "EXYNOS_ACPM_PROTOCOL"}
+        fragment = ROOT / "pkgs/kernel-ram-sleep/acpm.config"
+        self.assertCountEqual(fragment.read_text().splitlines(), [f"CONFIG_{name}=y" for name in required])
+        enabled = required | {"REGULATOR_FIXED_VOLTAGE", "MFD_CORE", "MFD_SYSCON"}
+        check(enabled)
+        for name in required:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name})
+        for name in ("EXYNOS_MBOX", "PL320_MBOX", "MAILBOX_TEST", "EXYNOS_ACPM_CLK",
+                     "I2C_SHIBA_ACPM", "MFD_SEC_ACPM", "MFD_SEC_CORE", "REGULATOR_S2MPG14"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name})
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](24)
+            packer["ram_releases"](25)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep24"), last],
+                      [first.replace("sleep13", "sleep25"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

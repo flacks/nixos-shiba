@@ -105,6 +105,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   The [SPI20 controller](docs/ram-sleep.md#spi20-host-suspend)
   then suspended and resumed twice on timer wakes. The touchscreen
   was excluded from this test.
+  The [ACPM test](docs/ram-sleep.md#acpm-communication-across-suspend)
+  read the S2MPG14 power controller's chip ID before sleep and after
+  each of two timer wakes with the regulator drivers disabled.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

@@ -58,5 +58,11 @@ static bool check_spi_host(unsigned int step)
 		return false;
 	}
 	dprintf(logfd, "<5>shiba-ram-init: spi step=%u hosts=1 devices=0\n", step);
+#ifdef SHIBA_RAM_ACPM_READ
+	if (!read_attr("/sys/bus/platform/drivers/shiba-ram-acpm/"
+		       "acpm_mfd_bus@15500000/shiba_ram_acpm_id", "match\n"))
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match\n", step);
+#endif
 	return true;
 }

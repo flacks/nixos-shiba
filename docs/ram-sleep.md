@@ -38,6 +38,8 @@ The [display test](#display-blanking-and-redraw) also checks the
 inherited panel brightness and draws a fresh frame after wake.
 The [SPI host test](#spi20-host-suspend) runs two timer wakes with
 the touchscreen controller's SPI bus empty.
+The [ACPM test](#acpm-communication-across-suspend) checks that the
+power management firmware can still read the S2MPG14 after each wake.
 The [7.3.11 repeat test](#linux-7311-suspend-to-idle-results) completed
 three timed wakes with the installed root closed, then returned to the
 installed 7.3.11 system. The installed system still runs with suspend
@@ -54,7 +56,7 @@ The first six profiles
 [exclude PCI](../pkgs/kernel-ram-sleep/no-pci.config). The first three
 profiles also [exclude block devices](../pkgs/kernel-ram-sleep/no-block.config).
 Profiles 19 and 20 inherit those three exclusions from profile 3.
-Profiles 21 through 23 enable read-only block devices and still exclude
+Profiles 21 through 24 enable read-only block devices and still exclude
 PCI and networking.
 The bootloader supplies the stock device tree. Linux ignores external
 ramdisks and starts a [static init program](../pkgs/kernel-ram-sleep/init.c).
@@ -411,6 +413,49 @@ records and all 36 boot ranges matched their pre-test values.
 This covers the controller callbacks with an empty bus. Testing
 communication with the touchscreen after resume still requires
 the Goodix device, its power supplies, reset and interrupt line.
+
+## ACPM communication across suspend
+
+Profile 24 adds the Zuma ACPM firmware protocol to the SPI20 test.
+PID 1 requests the [S2MPG14 chip ID](pmic-id.md) from the main ACPM
+bus before the first suspend and after each timer wake. Each request
+uses IPC channel 2 and Speedy channel 0 to read register `0x0b` in
+the common bank. The firmware must return success and the ID must
+equal `0x03`. A failed request ends the test.
+
+The reader accepts one request per step while Linux is awake and
+the completed wake count matches the attempt count. The window
+closes 30 seconds after boot. The driver submits requests through
+shared memory and rings the mailbox directly. It sends no PMIC
+writes, leaves the PMIC children unpopulated and never calls the
+firmware from a suspend or resume callback.
+
+```sh
+python3 -IB tests/ram-acpm-read.py "$linux"
+python3 -IB tests/ram-spi-host.py "$linux"
+python3 -IB tests/ram-power-wake.py
+bash tools/shiba-ram-sleep-build.sh --acpm-read "$linux" "$work/build" "$audit" "$work/boot.img"
+```
+
+Keep USB-Cereal attached and leave the buttons alone. After the
+automatic restart, run
+`python3 -IB tests/ram-sleep.py "$capture" --installed-release 7.3.11`.
+The checker requires the firmware's 16 channel descriptors before
+PID 1 starts and one matching ID immediately after each SPI inventory.
+
+All three ID checks passed on the Pixel. Each cycle restored the panel
+to brightness 1432, resumed the empty SPI bus and completed a direct
+read from read-only UFS after device sleep and Hibern8.
+
+| Cycle | Timer to wake | Entire freeze request | Watchdog before and after |
+| --- | ---: | ---: | ---: |
+| 1 | 2000 ms | 2326 ms | 59 s → 57 s |
+| 2 | 2012 ms | 2362 ms | 59 s → 57 s |
+
+Confirmed B unlocked automatically. Phosh, the 1 MiB USB echo and
+Wi-Fi DNS and HTTPS checks passed. Both slot records and all 36 boot
+ranges matched their pre-test values. The test covers communication
+with the PMIC. Touchscreen power sequencing remains untested here.
 
 ## Read-only UFS setup
 
@@ -885,6 +930,7 @@ Use the kernel revision and builder option for the desired test.
 | Power wake with read-only UFS, 7.3.11 | `b3ade498974c7879cda0f74484e1c04e09fcab61` | `--power-wake-ufs` |
 | Display blanking and redraw, 7.3.11 | `f44d286a7e859ecd80b51d165ea7de35990f0899` | `--power-wake-display` |
 | SPI20 host suspend, 7.3.11 | `9af10117b198d0c26d27084b9552406a8a26f40a` | `--spi-host` |
+| ACPM chip ID, 7.3.11 | `6f9acddbf65aa86aa38b5f370aadcc2ce862d7e2` | `--acpm-read` |
 
 The host needs the usual kernel build tools, Python 3, LZ4,
 `mkbootimg`, `unpack_bootimg` and an ARM64 compiler with static libc.
@@ -993,7 +1039,7 @@ directory for each series.
 
 The RAM and installed kernel releases are checked independently.
 Profiles 13 and 14 accept either 7.3-rc7 or 7.3.11 for the RAM
-kernel. Profiles 1–12 require rc7 and profiles 15–23 require 7.3.11.
+kernel. Profiles 1–12 require rc7 and profiles 15–24 require 7.3.11.
 For profile 13 or 16 returning to the [7.3.11 installation](handheld.md#updating-the-installed-wi-fi-kernel-to-7311),
 save the echo service's standard output to `peer.log`. After the eighth
 disconnect, copy `ap.log` to `ap-live.log` **before stopping the AP**.
@@ -1092,7 +1138,7 @@ after the comparison. Keep serial and AP logs out of source control.
 The builder checks the normalized configuration, embedded archive,
 watchdog owner, ARM64 init and v4 image round trip. It has no device
 access. Two clean builds matched for each profile from 2 through 13.
-Clean rebuilds of profiles 19 through 23 from the listed Linux revisions
+Clean rebuilds of profiles 19 through 24 from the listed Linux revisions
 also matched the images used on the Pixel byte for byte.
 The firmware profiles contain private files, so their digests are omitted.
 
@@ -1113,6 +1159,7 @@ The firmware profiles contain private files, so their digests are omitted.
 | Power wake with read-only UFS | 2,850,816 | `82f2d3f0b2e70de36b91c00519cfc3c17c896e73bc1bc560c1c9c082b8ad534b` |
 | Display blanking and redraw | 3,244,032 | `2e168ac130178f2fff9b500adff08205e431a655faeccb5c24b13a8c5867f5cd` |
 | SPI20 host suspend | 3,280,896 | `79c0339a2d006fa8bd43fd3c83a66c4e09ed0b3f5cdec0275c80c844f32eecaf` |
+| ACPM chip ID | 3,293,184 | `48b0f41d494cb6bfcabd2f83f714757537b4eac84458950dd8db55b01a0533fa` |
 
 ## Handset results
 
@@ -1131,7 +1178,7 @@ ending after the installed kernel starts, run
 Add `--installed-release 7.3.11` for the current installation.
 The checker requires
 ordered events for the selected profile, watchdog observations and a normal
-restart. For profiles 2–13 and 16–23 it also checks the duration
+restart. For profiles 2–13 and 16–24 it also checks the duration
 between counter samples against the 24.576 MHz source divided by 176 and
 128, allowing three ticks of error. It rejects reloads inside a
 stage. Profiles 16–18 also require eight distinct watchdog refreshes

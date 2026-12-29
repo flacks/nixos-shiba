@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise Power wake, UFS, display and SPI host checks with synthetic UART records."""
+"""Exercise Power wake, UFS, display, SPI and ACPM checks with synthetic UART records."""
 from pathlib import Path
 import runpy
 
@@ -16,9 +16,9 @@ def ticks(ms):
 
 
 def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=65400,
-          suspend_delay=0, ufs=False, dbv=None, second_timer=None):
+          suspend_delay=0, ufs=False, dbv=None, second_timer=None, acpm_read=False):
     spi_host = second_timer is not None
-    profile = 23 if spi_host else 22 if dbv is not None else 21 if ufs else 20
+    profile = 24 if acpm_read else 23 if spi_host else 22 if dbv is not None else 21 if ufs else 20
     ufs = profile >= 21
     lines = [f"Linux version 7.3.11-shiba-ram-sleep{profile} test"]
     if dbv is not None:
@@ -37,6 +37,16 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
         lines += ["shiba-display-probe: trigger unmasked: 00003070 -> 00003061",
                   "simple-framebuffer simple-framebuffer: [drm] fb0: simpledrmdrmfb frame buffer device",
                   f"shiba-dsim-brightness: shoreline backlight inherited DBV {dbv}"]
+    if acpm_read:
+        prefix = "exynos-acpm-protocol 15110000.acpm_ipc: "
+        lines.append(prefix + "shmem: num_chans=16 chans_off=0x9224 sram=360448 headroom=2")
+        for i in range(16):
+            descriptor = ("res=00000004 00000008 00000001 rx=246504/246508/246512 "
+                          "tx=246408/246412/246416 qlen=5 mlen=16 res2=00000002 a5100000 poll=1"
+                          if i == 2 else
+                          "res=00000000 00000000 00000000 rx=0/0/0 tx=0/0/0 "
+                          "qlen=0 mlen=0 res2=00000000 00000000 poll=0")
+            lines.append(prefix + f"chan{i}: id={i} " + descriptor)
     lines.append("shiba-ram-init: start")
     now, sequence = 3000, 0
 
@@ -65,6 +75,8 @@ def trace(wait=32200, power=12345, timer=2000, extra=55, feeds=None, initial=654
             lines.append(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
         if spi_host:
             lines.append(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
+        if acpm_read:
+            lines.append(f"shiba-ram-init: acpm step={step} id=match")
 
     ping(0)
     inventory(0)
@@ -154,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), 21, 22, 23):
+for profile in (*range(1, 20), 21, 22, 23, 24):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -286,4 +298,31 @@ for marker, target in (("spi step=1", "display step=1"), ("host suspended", "dis
                        ("host resumed", "shiba-ram-pins: resume"),
                        ("shiba-ram-pins: resume", "shiba-ram-pins: suspend")):
     rejects(move_before(marker, target))
-print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI and serial checks.")
+
+acpm = trace(dbv=1432, second_timer=2011, acpm_read=True)
+assert parse(acpm) == dict(parse(host), acpm_id_reads=3)
+rejects([line.replace("sleep23", "sleep24") for line in host])
+for i, line in enumerate(acpm):
+    if "acpm" in line:
+        rejects(acpm[:i] + acpm[i + 1:])
+        rejects(acpm[:i] + [line] + acpm[i:])
+        if "acpm step=" in line:
+            rejects(acpm[:i - 1] + [line, acpm[i - 1]] + acpm[i + 1:])
+            rejects(acpm[:i] + ["unrelated event"] + acpm[i:])
+for old, new in (("sleep24", "sleep23"), ("15110000.acpm_ipc", "15120000.acpm_ipc"),
+                 ("headroom=2", "headroom=0"), ("chan3: id=3", "chan3: id=4"),
+                 ("chan4: id=4", "chan3: id=3"), ("qlen=5", "qlen=4"), ("poll=1", "poll=0"),
+                 ("rx=0/0/0", "rx=?"), ("acpm step=2", "acpm step=1"), ("id=match", "id=error"),
+                 ("devices=0", "devices=1"), ("disks=4 ro=4", "disks=4 ro=3")):
+    assert any(old in line for line in acpm)
+    rejects([line.replace(old, new) for line in acpm])
+start = acpm.index("shiba-ram-init: start")
+rejects(acpm[:start - 1] + [acpm[start], acpm[start - 1]] + acpm[start + 1:])
+for bad in ("exynos-acpm-protocol 15110000.acpm_ipc: response timeout",
+            "shiba-ram-acpm 15500000.acpm_mfd_bus: ACPM unavailable", "shiba-pmic-id: read",
+            "s2mpg14: PMIC probed", "shiba-rails: enabled", "i2c-acpm: adapter registered",
+            "exynos-mailbox: channel timeout", "shiba-hsi2c: probe", "i2c-exynos5: probe"):
+    rejects(acpm[:start] + [bad] + acpm[start:])
+    rejects(acpm[:-2] + [bad] + acpm[-2:])
+assert parse(acpm[:-1] + ["bootloader: PMIC initialized", acpm[-1]]) == parse(acpm)
+print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

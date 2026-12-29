@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-3]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-4]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -261,7 +261,41 @@ def check_spi_host(window, dbv):
     require(timeline == setup + cycle * 2, "Unexpected SPI host, USI or touch event")
 
 
-def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False):
+def check_acpm_setup(window):
+    prefix = "exynos-acpm-protocol 15110000.acpm_ipc: "
+    # Bare /hsi2c@... paths occur in ordinary DT dependency-cycle notices.
+    related = re.compile(r"(?i)acpm|pmic|s2mpg|mbox|mailbox|(?:ldo|buck)[0-9]|rail|"
+                         r"15500000|hsi2c(?!@)|i2c-exynos|exynos.*i2c|samsung.*i2c")
+    setup = []
+    for i, line in enumerate(window):
+        if line == "reboot: Restarting system":
+            break  # The returning bootloader also logs PMIC and ACPM activity.
+        if line == "shiba-ram-init: start":
+            require(len(setup) == 17, "Missing ACPM setup before PID 1")
+        elif line.startswith(prefix):
+            setup.append(line.removeprefix(prefix))
+        elif line.startswith("shiba-ram-init: acpm "):
+            # The event parser also checks the step number, exact result and count.
+            require(i and window[i - 1].startswith("shiba-ram-init: spi "),
+                    "Unexpected ACPM read position")
+        else:
+            require(not related.search(line), "Unexpected ACPM, PMIC or transport event")
+    require(len(setup) == 17 and
+            setup[0] == "shmem: num_chans=16 chans_off=0x9224 sram=360448 headroom=2",
+            "Unexpected ACPM setup")
+    channel = re.compile(r"chan([0-9]+): id=\1 res=(?:[0-9a-f]{8} ){3}"
+                         r"rx=[0-9]+/[0-9]+/[0-9]+ tx=[0-9]+/[0-9]+/[0-9]+ "
+                         r"qlen=[0-9]+ mlen=[0-9]+ res2=[0-9a-f]{8} [0-9a-f]{8} poll=[0-9]+")
+    for i, line in enumerate(setup[1:]):
+        match = channel.fullmatch(line)
+        require(match and match[1] == str(i), "Unexpected ACPM channel descriptor")
+    # Only channel 2 is used. Match the PMIC queue layout in shiba-pmic-id.c.
+    require(setup[3] == "chan2: id=2 res=00000004 00000008 00000001 rx=246504/246508/246512 "
+            "tx=246408/246412/246416 qlen=5 mlen=16 res2=00000002 a5100000 poll=1",
+            "Unexpected ACPM PMIC queue")
+
+
+def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
@@ -288,6 +322,8 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
     if spi_host:
         check_spi_host(window, dbv)
         records = [line for line in records if not line.startswith("shiba-ram-spi:")]
+    if acpm_read:
+        check_acpm_setup(window)
     events = iter(records)
     pings = 0
 
@@ -315,8 +351,11 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
         expect(f"shiba-ram-init: display step=0 dbv={dbv} frame=blue")
     if spi_host:
         expect("shiba-ram-init: spi step=0 hosts=1 devices=0")
+    if acpm_read:
+        expect("shiba-ram-init: acpm step=0 id=match")
     if power or spi_host:
-        return paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host)
+        return paired_report(events, expect, reload, ufs=ufs, dbv=dbv, spi_host=spi_host,
+                             acpm_read=acpm_read)
     expect("shiba-ram-init: keys ready")
     samples = []
     event = next(events, "")
@@ -369,7 +408,7 @@ def wait_for_start(events, expect, reload, previous_ns):
     raise ValueError("Too many Volume Up wait reloads")
 
 
-def paired_report(events, expect, reload, *, ufs, dbv, spi_host):
+def paired_report(events, expect, reload, *, ufs, dbv, spi_host, acpm_read):
     """Require a timer control, then a Power IRQ or another timer for SPI."""
     helper = Path(__file__).resolve().parents[1] / "tools/shiba-ram-pins.py"
     providers = runpy.run_path(str(helper))["providers"]()
@@ -424,6 +463,8 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host):
             expect(f"shiba-ram-init: display step={step} dbv={dbv} frame={frame}")
         if spi_host:
             expect(f"shiba-ram-init: spi step={step} hosts=1 devices=0")
+            if acpm_read:
+                expect(f"shiba-ram-init: acpm step={step} id=match")
         elif step == 1:
             wait_ms, feeds = wait_for_start(events, expect, reload, samples[-1][0])
     if not spi_host:
@@ -439,6 +480,8 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host):
         result.update(timer_ms=wakes[:1], power_ms=wakes[1], power_irq=irq["irq"],
                       wait_ms=wait_ms, wait_reloads=feeds)
     result.update(round_trip_ms=elapsed, wakes=2)
+    if acpm_read:
+        result.update(acpm_id_reads=3)
     if ufs:
         result.update(ufs_disks_ro=4, ufs_reads=3, ufs_pm_cycles=2, hibern8_cycles=2,
                       device_sleep_cycles=2, active_mode_reads=3)
@@ -451,9 +494,9 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 23:
+    if 19 <= profile <= 24:
         return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
-                           display=profile >= 22, spi_host=profile == 23)
+                           display=profile >= 22, spi_host=profile >= 23, acpm_read=profile == 24)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18
