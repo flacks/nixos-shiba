@@ -24,5 +24,6 @@ body=body.replace('/* ACTUAL CONSTANTS */',header).replace('/* ACTUAL HELPERS */
 body=body.replace('/* ACTUAL DRIVER */',source).replace('/* ACTUAL ACPM ADAPTER */',adapter)
 with tempfile.TemporaryDirectory() as tmp:
  c=Path(tmp)/'test.c';b=Path(tmp)/'test';c.write_text(body)
- subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(b)],check=True)
- subprocess.run([str(b)],check=True,timeout=15)
+ for flags in ([], ['-DCONFIG_SHIBA_RAM_TOUCH_PROVIDER=1']):
+  subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=undefined','-fno-sanitize-recover=all',*flags,str(c),'-o',str(b)],check=True)
+  subprocess.run([str(b)],check=True,timeout=15)

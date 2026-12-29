@@ -51,24 +51,30 @@ def check_spi_host(enabled):
         raise ValueError("Expected the SPI host alone without a touch or userspace driver")
 
 
-def check_acpm_read(enabled, acpm_mfd=False):
+def check_acpm_read(enabled, acpm_mfd=False, touch_provider=False):
     # Zuma rings the doorbell directly. Keep even other mailbox drivers out.
-    drivers = {name for name in enabled if name.startswith(("MFD_", "REGULATOR_")) or name == "REGMAP_IRQ"
+    drivers = {name for name in enabled if name.startswith(("MFD_", "REGULATOR_"))
+               or name in {"REGMAP_IRQ", "SHIBA_RAM_TOUCH_PROVIDER"}
                or any(token in name for token in ("ACPM", "MBOX", "MAILBOX"))}
     expected = {"MAILBOX", "EXYNOS_ACPM_PROTOCOL", "MFD_CORE", "MFD_SYSCON", "REGULATOR_FIXED_VOLTAGE"}
     if acpm_mfd:
         expected.update({"SHIBA_RAM_ACPM_MFD", "I2C_SHIBA_ACPM", "MFD_SEC_ACPM", "MFD_SEC_CORE", "REGMAP_IRQ"})
     else:
         expected.add("SHIBA_RAM_ACPM_READ")
-    if drivers != expected:
+    if touch_provider:
+        expected.update({"REGULATOR_S2MPG14", "SHIBA_RAM_TOUCH_PROVIDER"})
+    if drivers != expected or (touch_provider and not acpm_mfd):
         raise ValueError("Expected only the ACPM reader and inherited RAM drivers")
 
 
-def check_acpm_init(data, acpm_read, acpm_mfd, touch_rails=False):
+def check_acpm_init(data, acpm_read, acpm_mfd, touch_rails=False, touch_provider=False):
     direct = b"/sys/bus/platform/drivers/shiba-ram-acpm/acpm_mfd_bus@15500000/shiba_ram_acpm_id\0"
     child = b"/sys/bus/platform/drivers/s2mpg14-regulator/s2mpg14-regulator/shiba_ram_acpm_id\0"
+    rails = b"shiba-ram-init: acpm step=%u id=match rails=match"
     if ((b"shiba-ram-init: acpm step=" in data) != (acpm_read or acpm_mfd)
-            or (b"shiba-ram-init: acpm step=%u id=match rails=match" in data) != touch_rails
+            or (rails in data) != touch_rails
+            or (rails + b" provider=" in data) != touch_provider
+            or (touch_provider and not re.search(rails + rb" provider=2(?:\n|\0|$)", data))
             or (direct in data) != acpm_read or (child in data) != acpm_mfd):
         raise ValueError("Init does not match the ACPM reader profile")
 
@@ -77,10 +83,13 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                     wlan_stop, wlan_restart, wlan_resources=False, wlan_attach=False,
                     radio=False, station=False, repeat=False, compare=False, spare=False,
                     interleave=False, depart=False, joined=False, side_keys=False, power_wake=False,
-                    display=False, spi_host=False, acpm_read=False, acpm_mfd=False, touch_rails=False):
+                    display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
+                    touch_rails=False, touch_provider=False):
     stages = (True, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station, repeat,
               compare, spare, interleave, depart, joined)
+    if touch_provider and not touch_rails:
+        raise ValueError("Touch regulator provider requires the touch rail checks")
     if touch_rails and not acpm_mfd:
         raise ValueError("Touch rail checks require the ACPM MFD profile")
     if acpm_read and acpm_mfd:
@@ -93,11 +102,8 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
         raise ValueError("Display requires Power wake and UFS device sleep")
     if side_keys or power_wake:
         if power_wake and device_sleep and not any(stages[6:]):
-            if spi_host:
-                if acpm_mfd:
-                    return 26 if touch_rails else 25
-                return 24 if acpm_read else 23
-            return 22 if display else 21
+            wake_stages = (True, display, spi_host, acpm_read, acpm_mfd, touch_rails, touch_provider)
+            return max(version for version, enabled in enumerate(wake_stages, 21) if enabled)
         if any(stages[3:]):
             raise ValueError("Only Power wake supports read-only UFS device sleep without Wi-Fi")
         return 20 if power_wake else 19
@@ -107,7 +113,7 @@ def profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
 def ram_releases(version):
     if version in (13, 14):
         return ("7.3.0-rc7", "7.3.11")
-    if 15 <= version <= 26:
+    if 15 <= version <= 27:
         return ("7.3.11",)
     if 1 <= version <= 12:
         return ("7.3.0-rc7",)
@@ -118,9 +124,13 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
            device_sleep=False, wlan_stop=False, wlan_restart=False, wlan_resources=False,
            wlan_attach=False, radio=None, station=None, repeat=False, compare=False, spare=False,
            interleave=False, depart=False, joined=False, side_keys=False, power_wake=False,
-           display=False, spi_host=False, acpm_read=False, acpm_mfd=False, touch_rails=False):
+           display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
+           touch_rails=False, touch_provider=False):
     raw = (build / "arch/arm64/boot/Image").read_bytes()
     config = (build / ".config").read_bytes()
+    if ((b"CONFIG_SHIBA_RAM_TOUCH_PROVIDER=y" in config.splitlines()) != touch_provider
+            or (touch_provider and not touch_rails)):
+        raise ValueError("Unexpected RAM touch provider configuration")
     if ((b"CONFIG_SHIBA_RAM_TOUCH_RAILS=y" in config.splitlines()) != touch_rails
             or (touch_rails and not acpm_mfd)):
         raise ValueError("Unexpected RAM touch rail configuration")
@@ -164,11 +174,13 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             forbidden.add("SPI")
         if acpm_read or acpm_mfd:
             allowed.add("SHIBA_RAM_ACPM_MFD" if acpm_mfd else "SHIBA_RAM_ACPM_READ")
-            check_acpm_read(enabled, acpm_mfd)
+            check_acpm_read(enabled, acpm_mfd, touch_provider)
         else:
             forbidden.update({"EXYNOS_ACPM_PROTOCOL", "MAILBOX"})
         if touch_rails:
             allowed.add("SHIBA_RAM_TOUCH_RAILS")
+        if touch_provider:
+            allowed.add("SHIBA_RAM_TOUCH_PROVIDER")
         if power_wake and device_sleep:
             allowed.update({"SHIBA_RAM_UFS_TEST", "SHIBA_RAM_UFS_SUPPORTED", "SHIBA_UFS_HANDOFF",
                             "SHIBA_RAM_UFS_HIBERN8", "SHIBA_RAM_UFS_DEVICE_SLEEP"})
@@ -232,6 +244,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             fragments.append("acpm-mfd.config" if acpm_mfd else "acpm.config")
         if touch_rails:
             fragments.append("touch-rails.config")
+        if touch_provider:
+            fragments.append("touch-provider.config")
     fragments.append("ufs.config" if ufs else "no-block.config")
     for fragment in fragments:
         subprocess.run([sys.executable, "-IB", ROOT / "pkgs/kernel/verify-config.py",
@@ -303,6 +317,8 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
             expected.add("SHIBA_RAM_ACPM_MFD" if acpm_mfd else "SHIBA_RAM_ACPM_READ")
         if touch_rails:
             expected.add("SHIBA_RAM_TOUCH_RAILS")
+        if touch_provider:
+            expected.add("SHIBA_RAM_TOUCH_PROVIDER")
         if wlan_stop:
             expected.update({"SHIBA_RAM_WLAN_PROFILE", "SHIBA_RAM_WLAN_TEST",
                              "SHIBA_WLAN_PCIE_SNAPSHOT", "SHIBA_WLAN_PHY_TEST",
@@ -400,7 +416,7 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
-                              display, spi_host, acpm_read, acpm_mfd, touch_rails)
+                              display, spi_host, acpm_read, acpm_mfd, touch_rails, touch_provider)
     if f'CONFIG_LOCALVERSION="-shiba-ram-sleep{version}"'.encode() not in config.splitlines():
         raise ValueError("Unexpected kernel profile")
     banners = tuple(f"Linux version {release}-shiba-ram-sleep{version} ".encode()
@@ -459,11 +475,18 @@ def verify(build, init, core_watchdog=False, pinctrl=False, ufs=False, hibern8=F
         if any(marker not in raw for marker in (b"shiba-ram-spi: host suspended",
                                                b"shiba-ram-spi: host resumed")):
             raise ValueError("Missing SPI host suspend or resume check")
-    check_acpm_init(data, acpm_read, acpm_mfd, touch_rails)
+    check_acpm_init(data, acpm_read, acpm_mfd, touch_rails, touch_provider)
     if acpm_read or acpm_mfd:
-        for name in ("acpm_probe", "acpm_pmic_read_reg", "shiba_ram_acpm_probe",
+        for name in ("acpm_probe", "acpm_pmic_read_reg",
                      "shiba_ram_acpm_id_show", "shiba_ram_acpm_ready"):
             offset(name)
+        for name, required in (("shiba_ram_acpm_probe", not touch_provider),
+                               ("shiba_ram_acpm_provider_probe", touch_provider),
+                               ("s2mpg14_regulator_probe", touch_provider)):
+            if required:
+                offset(name)
+            elif name in symbols:
+                raise ValueError(f"Unexpected ACPM probe {name}")
     if acpm_mfd:
         for name in ("shiba_acpm_mfd_probe", "sec_pmic_acpm_probe"):
             offset(name)
@@ -534,17 +557,18 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
          wlan_repeat_us=None, wlan_compare_us=None, wlan_spare_us=None, wlan_interleave_us=None,
          wlan_depart_us=None, wlan_joined_us=None, side_keys=False, power_wake=False,
          power_wake_ufs=False, power_wake_display=False, spi_host=False, acpm_read=False, acpm_mfd=False,
-         touch_rails=False):
+         touch_rails=False, touch_provider=False):
     handheld["verify_stock"](json.loads(audit.read_bytes()))
     station = None
     modes = [args for args in (wlan_station_us, wlan_repeat_us, wlan_compare_us, wlan_spare_us,
                               wlan_interleave_us, wlan_depart_us, wlan_joined_us)
              if args is not None]
-    display = power_wake_display or spi_host or acpm_read or acpm_mfd or touch_rails
+    display = power_wake_display or spi_host or acpm_read or acpm_mfd or touch_rails or touch_provider
     if power_wake_ufs or display:
-        if sum((power_wake_ufs, power_wake_display, spi_host, acpm_read, acpm_mfd, touch_rails)) != 1 or any((
-                side_keys, power_wake, ufs, hibern8, device_sleep)):
+        choices = (power_wake_ufs, power_wake_display, spi_host, acpm_read, acpm_mfd, touch_rails, touch_provider)
+        if sum(choices) != 1 or any((side_keys, power_wake, ufs, hibern8, device_sleep)):
             raise ValueError("Choose a single RAM key and storage profile")
+        touch_rails = touch_rails or touch_provider
         acpm_mfd = acpm_mfd or touch_rails
         spi_host = spi_host or acpm_read or acpm_mfd
         power_wake = device_sleep = True
@@ -579,12 +603,12 @@ def pack(build, init, audit, output, core_watchdog=False, pinctrl=False, ufs=Fal
     raw = verify(build, init, core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                  wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                  repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
-                 display, spi_host, acpm_read, acpm_mfd, touch_rails)
+                 display, spi_host, acpm_read, acpm_mfd, touch_rails, touch_provider)
     cmdline = handheld["HEADER"]["--cmdline"].replace("rdinit=/init ", "")
     version = profile_version(core_watchdog, pinctrl, ufs, hibern8, device_sleep,
                               wlan_stop, wlan_restart, wlan_resources, wlan_attach, radio, station,
                               repeat, compare, spare, interleave, depart, joined, side_keys, power_wake,
-                              display, spi_host, acpm_read, acpm_mfd, touch_rails)
+                              display, spi_host, acpm_read, acpm_mfd, touch_rails, touch_provider)
     trial = f"ram-sleep-{version}"
     cmdline = cmdline.replace("shiba_trial=handheld-1", f"shiba_trial={trial}")
     if 7 <= version <= 18:
@@ -616,6 +640,7 @@ if __name__ == "__main__":
     profile.add_argument("--acpm-read", action="store_true")
     profile.add_argument("--acpm-mfd", action="store_true")
     profile.add_argument("--touch-rails", action="store_true")
+    profile.add_argument("--touch-provider", action="store_true")
     profile.add_argument("--ufs", action="store_true")
     profile.add_argument("--hibern8", action="store_true")
     profile.add_argument("--device-sleep", action="store_true")

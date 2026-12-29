@@ -25,7 +25,8 @@ struct platform_device_id {const char *name;};
 struct regulator_dev;
 struct regulator_ops {int (*list_voltage)(struct regulator_dev*,unsigned);int (*map_voltage)(struct regulator_dev*,int,int);int (*get_voltage_sel)(struct regulator_dev*);int (*set_voltage_sel)(struct regulator_dev*,unsigned);int (*is_enabled)(struct regulator_dev*);int (*enable)(struct regulator_dev*);int (*disable)(struct regulator_dev*);};
 struct regulator_desc {const char *name;const struct regulator_ops *ops;void *owner;unsigned type,id,n_voltages,linear_min_sel,vsel_reg,vsel_mask,enable_reg,enable_mask,enable_val,disable_val,enable_is_inverted,enable_time,apply_bit,apply_reg;int min_uV,uV_step;};
-struct regulator_init_data {int marker;};
+struct regulation_constraints { int min_uV, max_uV; bool boot_on, always_on; };
+struct regulator_init_data {struct regulation_constraints constraints;};
 struct regulator_config {struct device *dev;struct regmap *regmap;struct device_node *of_node;struct regulator_init_data *init_data;};
 struct regulator_dev {const struct regulator_desc *desc;struct regmap *regmap;};
 enum {S2MPG10,S2MPG14};
@@ -51,7 +52,7 @@ static __attribute__((unused)) bool of_device_is_compatible(struct device_node *
 {
  return n && n->compatible && !strcmp(n->compatible, compatible);
 }
-static struct regulator_init_data init;
+static struct regulator_init_data init[5];
 static struct device_node *inject_at,*inject_root,*inject_node;
 static unsigned actions;static int fail_action;
 static struct {void (*fn)(void *);void *data;} action[8];
@@ -59,7 +60,7 @@ static __attribute__((unused)) struct device_node *of_node_get(struct device_nod
 static __attribute__((unused)) void of_node_put(struct device_node *n){assert(n->refs>0);n->refs--;}
 static __attribute__((unused)) int devm_add_action_or_reset(struct device *dev,void (*fn)(void *),void *data){if(fail_action && actions+1==(unsigned)fail_action){fn(data);return -ENOMEM;}assert(actions<8);action[actions].fn=fn;action[actions++].data=data;return 0;}
 
-static struct regulator_init_data *of_get_regulator_init_data(struct device *d,struct device_node *n,const struct regulator_desc *desc){(void)d;assert(desc);parses++;if(n==inject_at){inject_root->child=inject_node;}return n->bad_init?NULL:&init;}
+static struct regulator_init_data *of_get_regulator_init_data(struct device *d,struct device_node *n,const struct regulator_desc *desc){(void)d;assert(desc);parses++;if(n==inject_at){inject_root->child=inject_node;}return n->bad_init?NULL:&init[desc->id];}
 static int dev_err_probe(struct device *d,int e,const char *fmt,...){(void)d;(void)fmt;return e;}
 static struct regulator_dev dummy;
 static struct regulator_dev *devm_regulator_register(struct device *dev,const struct regulator_desc *desc,const struct regulator_config *c){assert(c->dev==dev->parent && c->regmap && c->init_data && c->of_node && c->of_node->available);assert(!strcasecmp(c->of_node->name,desc->name));registered[registrations++]=desc;if(fail_registration && registrations==(unsigned)fail_registration)return ERR_PTR(-EPROBE_DEFER);return &dummy;}
@@ -67,6 +68,17 @@ static int regmap_read(struct regmap *m,unsigned reg,unsigned *val){m->reads++;i
 static int regmap_update_bits(struct regmap *m,unsigned reg,unsigned mask,unsigned value){m->writes++;m->reg=reg;m->mask=mask;m->value=value;if(m->error)return m->error;m->bytes[reg]=(m->bytes[reg]&~mask)|(value&mask);return 0;}
 /* ACTUAL CONSTANTS */
 /* ACTUAL HELPERS */
+#ifdef CONFIG_SHIBA_RAM_TOUCH_PROVIDER
+#define pr_info(...) ((void)0)
+static int readers;
+static int shiba_ram_acpm_provider_probe(struct platform_device *pdev)
+{
+ assert(registrations == 2 && registered[0]->id == S2MPG14_LDO4M);
+ assert(registered[1]->id == S2MPG14_LDO25M);
+ readers++;
+ return 0;
+}
+#endif
 /* ACTUAL DRIVER */
 static void release_actions(unsigned int first)
 {
@@ -257,6 +269,50 @@ static void test_stock_regulator_probe(void)
   rails[i - 1].next = &rails[i];
  stock_pmic = &sec;
  registrations = parses = 0;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_PROVIDER
+ struct regulation_constraints *a = &init[S2MPG14_LDO4M].constraints;
+ struct regulation_constraints *b = &init[S2MPG14_LDO25M].constraints;
+ struct device parent = { .of_node = &pmic, .data = &sec };
+ struct platform_device cell = { .dev = { .parent = &parent } };
+
+ a->min_uV = a->max_uV = 3300000;
+ b->min_uV = b->max_uV = 1800000;
+ assert(shiba_acpm_mfd_probe(&pdev) == 0 && !regulator_probe_error);
+ assert(edits == 5 && parses == 2 && registrations == 2 && readers == 1);
+ for (unsigned i = 0; i < ARRAY_SIZE(rails); ++i)
+  assert(rails[i].available == (i == 1 || i == 7));
+ registrations = readers = 0;
+ for (unsigned i = 0; i < 2; ++i) {
+  struct regulation_constraints *c = i ? b : a;
+  c->boot_on = true;
+  assert(probe(&cell) == -EINVAL && !registrations);
+  c->boot_on = false;
+  c->always_on = true;
+  assert(probe(&cell) == -EINVAL && !registrations);
+  c->always_on = false;
+  c->min_uV--;
+  assert(probe(&cell) == -EINVAL && !registrations);
+  c->min_uV++;
+  c->max_uV++;
+  assert(probe(&cell) == -EINVAL && !registrations);
+  c->max_uV--;
+  rails[i ? 1 : 7].available = false;
+  assert(probe(&cell) == -EINVAL && !registrations);
+  rails[i ? 1 : 7].available = true;
+ }
+ rails[4].available = true;
+ assert(probe(&cell) == -EINVAL && !registrations);
+ rails[4].available = false;
+ for (fail_registration = 1; fail_registration <= 2; ++fail_registration) {
+  registrations = 0;
+  assert(probe(&cell) == -EPROBE_DEFER && registrations == (unsigned)fail_registration);
+ }
+ assert(!readers && !map.writes);
+ release_actions(0);
+ assert(rails[4].available && rails[5].available && rails[6].available);
+ assert(!pmic.refs && !acpm_node.refs);
+ return;
+#endif
  assert(!shiba_acpm_mfd_probe(&pdev));
  if (regulator_probe_error || registrations != 5) {
   fprintf(stderr, "Shiba stock rails failed to register: probe=%d count=%u\n",
@@ -296,6 +352,11 @@ static void test_stock_regulator_probe(void)
 }
 
 int main(void){
+#ifdef CONFIG_SHIBA_RAM_TOUCH_PROVIDER
+ test_stock_regulator_probe();
+ puts("S2MPG14 RAM provider: only LDO4M/LDO25M registered, rejected unsafe constraints and probe failures");
+ return 0;
+#endif
  struct regmap map={0};unsigned cases=0;
  const unsigned regs[]={0x32,0x33,0x3d,0x2e,0x43}, masks[]={0x7f,0x3f,0x3f,0x3f,0x3f},eregs[]={0x44,0x33,0x3d,0x2e,0x43},emasks[]={3,0xc0,0xc0,0xc0,0xc0};
  const unsigned mins[]={300000,725000,1800000,1800000,700000},steps[]={12500,12500,25000,25000,25000},counts[]={128,64,64,64,64};

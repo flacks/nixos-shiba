@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-6]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-7]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -266,9 +266,11 @@ def check_spi_host(window, dbv, *, touch_rails):
 
 
 ACPM_MFD_READY = "shiba-ram-acpm: S2MPG14 common map ready"
+TOUCH_MODE_WARNINGS = ("LDO4M: mapping for mode 3 not defined", "LDO25M: mapping for mode 3 not defined")
+TOUCH_REGISTRATIONS = ("shiba-ram-acpm: registered LDO4M", "shiba-ram-acpm: registered LDO25M")
 
 
-def acpm_mfd_setup():
+def acpm_mfd_setup(*, touch_provider):
     """Expected DT edits per bus. Only the main PMIC has a matching MFD driver."""
     buses = []
     for addr, chip in (("15500000", 14), ("15510000", 15)):
@@ -277,24 +279,35 @@ def acpm_mfd_setup():
         events = [prefix + f"removing unowned {prop} from {path}"
                   for prop in ("interrupts", "interrupt-parent")]
         if chip == 14:
-            # i2c-shiba-acpm.c retains only the five supported LDO nodes.
+            # With the provider active, exclude even the three supported USB LDOs.
+            retained = (4, 25) if touch_provider else (4, 8, 9, 19, 25)
             filtered = [f"BUCK{i}M" for i in range(1, 10)]
-            filtered += [f"LDO{i}M" for i in range(1, 26) if i not in (4, 8, 9, 19, 25)]
+            filtered += [f"LDO{i}M" for i in range(1, 26) if i not in retained]
             events += [prefix + f"disabling unsupported regulator {path}/regulators/{rail}"
                        for rail in filtered]
             events.append(prefix + "preserving gpa9-4 SMPL_WARN pin")
+            if touch_provider:
+                events.extend(TOUCH_MODE_WARNINGS)
+                events.extend(TOUCH_REGISTRATIONS)
             events.append(ACPM_MFD_READY)
         buses.append(events)
     return buses
 
 
-def check_acpm_setup(window, *, acpm_mfd, touch_rails):
+def check_acpm_setup(window, *, acpm_mfd, touch_rails, touch_provider):
     prefix = "exynos-acpm-protocol 15110000.acpm_ipc: "
     # Bare /hsi2c@... paths occur in ordinary DT dependency-cycle notices.
     related = re.compile(r"(?i)acpm|pmic|s2mpg|mbox|mailbox|(?:ldo|buck)[0-9]|rail|"
                          r"15500000|hsi2c(?!@)|i2c-exynos|exynos.*i2c|samsung.*i2c")
+    provider = re.compile(r"(?i)regulator|regmap|mapping for mode|\b(?:write|update)(?:_[a-z]+)*\b")
+    # Unrelated RAM boot records that also mention regulators or writes.
+    unrelated = re.compile(r"exynos-ufshc 13200000\.ufs: ufshcd_populate_vreg: Unable to find "
+                           r"(?:vdd-hba|vccq2?)-supply regulator, assuming enabled|"
+                           r"CPU features: detected: Stage-2 Force Write-Back|"
+                           r"sd 0:0:0:[0-3]: \[sd[a-d]\] Write cache: disabled, read cache: enabled, "
+                           r"supports DPO and FUA")
     setup = []
-    pending = acpm_mfd_setup() if acpm_mfd else []
+    pending = acpm_mfd_setup(touch_provider=touch_provider) if acpm_mfd else []
     for i, line in enumerate(window):
         if line == "reboot: Restarting system":
             break  # The returning bootloader also logs PMIC and ACPM activity.
@@ -302,7 +315,8 @@ def check_acpm_setup(window, *, acpm_mfd, touch_rails):
             require(len(setup) == 17, "Missing ACPM setup before PID 1")
         elif line.startswith(prefix):
             setup.append(line.removeprefix(prefix))
-        elif acpm_mfd and (line.startswith("i2c-acpm ") or line == ACPM_MFD_READY):
+        elif acpm_mfd and (line.startswith("i2c-acpm ") or line == ACPM_MFD_READY or
+                           line in TOUCH_MODE_WARNINGS or line in TOUCH_REGISTRATIONS):
             # Probes can interleave, but each bus must follow its own sequence.
             bus = next((queue for queue in pending if queue and queue[0] == line), None)
             require(len(setup) == 17 and bus, "Unexpected ACPM MFD setup")
@@ -317,6 +331,9 @@ def check_acpm_setup(window, *, acpm_mfd, touch_rails):
             require(i and window[i - 1].startswith(previous), "Unexpected ACPM read position")
         else:
             require(not related.search(line), "Unexpected ACPM, PMIC or transport event")
+            if touch_provider and not line.startswith("Kernel command line: "):
+                require(not provider.search(line) or unrelated.fullmatch(line),
+                        "Unexpected regulator or write event")
     require(len(setup) == 17 and
             setup[0] == "shmem: num_chans=16 chans_off=0x9224 sram=360448 headroom=2",
             "Unexpected ACPM setup")
@@ -333,7 +350,7 @@ def check_acpm_setup(window, *, acpm_mfd, touch_rails):
 
 
 def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False,
-                acpm_mfd=False, touch_rails=False):
+                acpm_mfd=False, touch_rails=False, touch_provider=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
@@ -361,9 +378,13 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
         check_spi_host(window, dbv, touch_rails=touch_rails)
         records = [line for line in records if not line.startswith("shiba-ram-spi:")]
     if acpm_read:
-        check_acpm_setup(window, acpm_mfd=acpm_mfd, touch_rails=touch_rails)
+        check_acpm_setup(window, acpm_mfd=acpm_mfd, touch_rails=touch_rails,
+                         touch_provider=touch_provider)
         if acpm_mfd:
             records.remove(ACPM_MFD_READY)
+        if touch_provider:
+            for registration in TOUCH_REGISTRATIONS:
+                records.remove(registration)
     events = iter(records)
     rail_samples = []
     pings = 0
@@ -380,6 +401,8 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
             require(rail_samples[-1] == rail_samples[0], "Touch rail settings changed")
         if acpm_read:
             suffix = " rails=match" if touch_rails else ""
+            if touch_provider:
+                suffix += " provider=2"
             expect(f"shiba-ram-init: acpm step={step} id=match{suffix}")
 
     def reload(line, active, owner=True):
@@ -415,6 +438,10 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
             ldo4, ldo25 = rail_samples[0]
             result.update(touch_rail_checks=len(rail_samples), ldo4_mode=ldo4 >> 6,
                           ldo4_selector=ldo4 & 0x3f, ldo25_mode=ldo25 >> 6, ldo25_selector=ldo25 & 0x3f)
+            if touch_provider:
+                # Both mode fields must remain zero. Selectors correspond to 3.3 V and 1.8 V.
+                require((ldo4, ldo25) == (60, 44), "Unexpected touch provider settings")
+                result.update(touch_regulators=len(TOUCH_REGISTRATIONS))
         return result
     expect("shiba-ram-init: keys ready")
     samples = []
@@ -550,10 +577,11 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 26:
+    if 19 <= profile <= 27:
         return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
                            display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
-                           acpm_mfd=profile >= 25, touch_rails=profile == 26)
+                           acpm_mfd=profile >= 25, touch_rails=profile >= 26,
+                           touch_provider=profile == 27)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18

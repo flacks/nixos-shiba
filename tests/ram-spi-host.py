@@ -115,12 +115,16 @@ with tempfile.TemporaryDirectory() as folder:
     probe = root / 'check-acpm'
     for mode, device in (('direct', 'shiba-ram-acpm/acpm_mfd_bus@15500000'),
                          ('mfd', 's2mpg14-regulator/s2mpg14-regulator'),
-                         ('rails', 's2mpg14-regulator/s2mpg14-regulator')):
+                         ('rails', 's2mpg14-regulator/s2mpg14-regulator'),
+                         ('provider', 's2mpg14-regulator/s2mpg14-regulator')):
         flags = ['-DSHIBA_RAM_ACPM_READ=1']
         if mode != 'direct':
             flags.append('-DSHIBA_RAM_ACPM_MFD=1')
-        if mode == 'rails':
+        rails = mode in ('rails', 'provider')
+        if rails:
             flags.append('-DSHIBA_RAM_TOUCH_RAILS=1')
+        if mode == 'provider':
+            flags.append('-DSHIBA_RAM_TOUCH_PROVIDER=1')
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                         '-fno-sanitize-recover=all', *flags,
                         '-I', source, '-x', 'c', '-', '-o', probe],
@@ -132,11 +136,13 @@ with tempfile.TemporaryDirectory() as folder:
             if value is not None:
                 attr.write_text(value)
             result = subprocess.run([probe], cwd=root, capture_output=True, text=True, timeout=5)
-            valid = value == ('match rails\n' if mode == 'rails' else 'match\n')
+            valid = value == ('match rails\n' if rails else 'match\n')
             assert result.returncode == (0 if valid else 1), result
             events = result.stdout.splitlines()
             if valid:
-                suffix = ' rails=match' if mode == 'rails' else ''
+                suffix = ' rails=match' if rails else ''
+                if mode == 'provider':
+                    suffix += ' provider=2'
                 assert events == [line for step in range(3) for line in (
                     f'<5>shiba-ram-init: spi step={step} hosts=1 devices=0',
                     f'<5>shiba-ram-init: acpm step={step} id=match{suffix}')]

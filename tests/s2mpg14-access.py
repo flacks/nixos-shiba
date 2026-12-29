@@ -19,5 +19,7 @@ body=body.replace('/* ACTUAL RANGE */','\n'.join(function(core,n) for n in ['reg
 body=body.replace('/* ACTUAL BUS */',bus).replace('/* FIRMWARE MODEL */',record)
 with tempfile.TemporaryDirectory() as tmp:
  c=Path(tmp)/'test.c';b=Path(tmp)/'test';c.write_text(body)
- subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-sign-compare','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(b)],check=True)
- subprocess.run([str(b)],check=True)
+ flags=['-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-sign-compare','-fsanitize=undefined','-fno-sanitize-recover=all']
+ for profile in ([], ['-DCONFIG_SHIBA_RAM_TOUCH_PROVIDER=1']):
+  subprocess.run(['cc', *flags, *profile, str(c), '-o', str(b)], check=True)
+  subprocess.run([str(b)], check=True)

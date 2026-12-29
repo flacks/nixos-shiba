@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), 21, 22, 23, 24, 25, 26):
+for profile in (*range(1, 20), *range(21, 28)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -405,4 +405,45 @@ for old, new in (("sleep26", "sleep25"), ("touch step=1", "touch step=0"),
 for bad in ("input: Goodix Berlin Capacitive TouchScreen", "shiba-ram-acpm: touch read failed",
             "LDO4M: enabled", "s2mpg14-regulator: registered", "shiba-ram-acpm: write"):
     rejects(rails[:-3] + [bad] + rails[-3:])
+
+# The touch-only provider leaves the USB LDOs out of the live regulator tree.
+touch = rail_trace("3c", "2c")
+probe = ["LDO4M: mapping for mode 3 not defined", "LDO25M: mapping for mode 3 not defined",
+         "shiba-ram-acpm: registered LDO4M", "shiba-ram-acpm: registered LDO25M"]
+provider = []
+for line in touch:
+    if line.endswith("/LDO10M"):
+        provider.extend(line.replace("10M", name) for name in ("8M", "9M"))
+    if line.endswith("/LDO20M"):
+        provider.append(line.replace("20M", "19M"))
+    if line == ready:
+        provider.extend(probe)
+    if line.startswith("shiba-ram-init: acpm "):
+        line += " provider=2"
+    provider.append(line.replace("sleep26", "sleep27"))
+assert parse(provider) == dict(parse(touch), touch_regulators=2)
+at = provider.index(probe[1])
+other = ["exynos-ufshc 13200000.ufs: ufshcd_populate_vreg: Unable to find "
+         f"{name}-supply regulator, assuming enabled" for name in ("vdd-hba", "vccq", "vccq2")]
+assert parse(provider[:at] + other + provider[at:]) == parse(provider)
+rejects([line.replace("sleep26", "sleep27") for line in touch])
+for i, line in enumerate(provider):
+    if line in probe or line.endswith(("/LDO8M", "/LDO9M", "/LDO19M", " provider=2")):
+        rejects(provider[:i] + provider[i + 1:])
+        rejects(provider[:i] + [line] + provider[i:])
+        rejects(provider[:i - 1] + [line, provider[i - 1]] + provider[i + 1:])
+    if line.endswith(" provider=2"):
+        rejects(provider[:i] + [line.removesuffix(" provider=2")] + provider[i + 1:])
+for old, new in (("sleep27", "sleep26"), ("provider=2", "provider=3"), ("mode 3", "mode 2"),
+                 ("0x3c", "0x7c"), ("0x2c", "0x6c"), ("0x3c", "0x3b"), ("0x2c", "0x2b"),
+                 ("/LDO19M", "/LDO25M"), ("registered LDO4M", "registered LDO9M")):
+    assert any(old in line for line in provider)
+    rejects([line.replace(old, new) for line in provider])
+for bad in ("shiba-ram-acpm: blocked PMIC write", "shiba-ram-acpm: blocked PMIC update",
+            "shiba-ram-acpm: registered LDO8M", "S2MPG14_LDO4M: voltage constrained",
+            "LDO9M: mapping for mode 3 not defined", "regulator: unsupported voltage",
+            "unexpected regulator registered", "regmap: update_bits", "blocked write",
+            "i2c-acpm: enabling regulator", "input: Goodix Berlin Capacitive TouchScreen"):
+    rejects(provider[:at] + [bad] + provider[at:])
+    rejects(provider[:-2] + [bad] + provider[-2:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

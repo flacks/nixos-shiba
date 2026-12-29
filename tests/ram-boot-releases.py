@@ -17,7 +17,7 @@ STABLE = "7.3.11"
 
 class BootReleases(unittest.TestCase):
     def test_profiles(self):
-        for profile in range(1, 27):
+        for profile in range(1, 28):
             for ram in (RC, STABLE):
                 allowed = profile < 15 if ram == RC else profile >= 13
                 self.assertEqual(ram in packer["ram_releases"](profile), allowed)
@@ -207,15 +207,57 @@ class BootReleases(unittest.TestCase):
                     verify(build, build / "init", power_wake=True, device_sleep=True, display=True,
                            spi_host=True, acpm_mfd=mfd, touch_rails=requested)
 
+    def test_touch_provider_selection(self):
+        version = packer["profile_version"]
+        base = dict(core_watchdog=True, pinctrl=True, ufs=True, hibern8=True,
+                    device_sleep=True, wlan_stop=False, wlan_restart=False,
+                    power_wake=True, display=True, spi_host=True, acpm_mfd=True, touch_rails=True)
+        self.assertEqual(version(**base), 26)
+        self.assertEqual(version(**base, touch_provider=True), 27)
+        for flags in (dict(touch_rails=False), dict(acpm_mfd=False), dict(acpm_read=True),
+                      dict(spi_host=False), dict(device_sleep=False), dict(wlan_stop=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                version(**(base | flags), touch_provider=True)
+
+    def test_touch_provider_config(self):
+        check = packer["check_acpm_read"]
+        fragment = ROOT / "pkgs/kernel-ram-sleep/touch-provider.config"
+        added = {"REGULATOR_S2MPG14", "SHIBA_RAM_TOUCH_PROVIDER"}
+        self.assertCountEqual(fragment.read_text().splitlines(), [f"CONFIG_{name}=y" for name in added])
+        enabled = added | {"MAILBOX", "EXYNOS_ACPM_PROTOCOL", "I2C_SHIBA_ACPM", "MFD_SEC_ACPM",
+                           "REGULATOR_FIXED_VOLTAGE", "MFD_CORE", "MFD_SYSCON", "MFD_SEC_CORE",
+                           "REGMAP_IRQ", "SHIBA_RAM_ACPM_MFD", "SHIBA_RAM_TOUCH_RAILS"}
+        check(enabled, acpm_mfd=True, touch_provider=True)
+        with self.assertRaises(ValueError):
+            check(enabled, acpm_mfd=True)
+        for name in added | {"REGULATOR_FIXED_VOLTAGE"}:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(enabled - {name}, acpm_mfd=True, touch_provider=True)
+        for name in ("REGULATOR_S2MPG15", "REGULATOR_GPIO", "EXYNOS_MBOX", "MFD_SEC_I2C"):
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check(enabled | {name}, acpm_mfd=True, touch_provider=True)
+
+    def test_touch_provider_init(self):
+        check = packer["check_acpm_init"]
+        path = b"/sys/bus/platform/drivers/s2mpg14-regulator/s2mpg14-regulator/shiba_ram_acpm_id\0"
+        marker = path + b"shiba-ram-init: acpm step=%u id=match rails=match"
+        flags = dict(acpm_read=False, acpm_mfd=True, touch_rails=True)
+        check(marker + b" provider=2", **flags, touch_provider=True)
+        with self.assertRaises(ValueError):
+            check(marker + b" provider=2", **flags)
+        for suffix in (b"", b" provider=1", b" provider=3", b" provider=20"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                check(marker + suffix, **flags, touch_provider=True)
+
     def test_invalid_return(self):
         first = "Linux version 7.3.11-shiba-ram-sleep13 build"
         last = "Linux version 7.3.11-shiba-mobile-root1 build"
         with self.assertRaises(ValueError):
             checker["boot_window"]([first, last.replace("7.3.11", "7.3.12")], "7.3.12")
         with self.assertRaises(ValueError):
-            packer["ram_releases"](27)
+            packer["ram_releases"](28)
         for lines in ([first], [first, last, last], [last, first], [first, first],
-                      [first.replace("sleep13", "sleep27"), last],
+                      [first.replace("sleep13", "sleep28"), last],
                       [first, last.replace("root1", "root10")],
                       [first, last.replace("7.3.11", "7.3.110")]):
             with self.assertRaises(ValueError):

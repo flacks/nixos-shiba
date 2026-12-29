@@ -112,6 +112,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   returned the same ID at all three checkpoints in a separate run.
   Both [touchscreen supply controls](docs/ram-sleep.md#touchscreen-supply-controls)
   retained their programmed settings through two timer wakes.
+  The [regulator driver](docs/ram-sleep.md#touchscreen-regulator-registration)
+  then registered both supplies and passed two more wakes with
+  PMIC writes blocked and the Goodix driver disabled.
   The installed system on B still disables suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
