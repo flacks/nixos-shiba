@@ -20,10 +20,16 @@ has_keys = "samsung_gpio_ram_key_input" in gpio[0]
 has_consumer = "CONFIG_SHIBA_RAM_TOUCH_CONSUMER" in gpio[0]
 if "--require-consumer" in sys.argv[2:] and not has_consumer:
     raise SystemExit("Missing RAM touch consumer GPIO policy")
+reset = re.search(r"static bool shiba_ram_reset_line\(.*?\n\}\n#endif\n\n"
+                  r"static bool shiba_ram_reset_read\(.*?\n\}",
+                  (source / "pinctrl-samsung.c").read_text(), re.S)
+if "--require-reset" in sys.argv[2:] and not reset:
+    raise SystemExit("Missing RAM reset drive policy")
 
 model = r"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 typedef unsigned int u32;
 #define IS_ENABLED(x) (x)
@@ -40,6 +46,21 @@ struct device { const char *name; };
 #include <errno.h>
 struct gpio_chip { struct device *parent; const char *label; u32 ngpio; };
 static int level, writes, requests, request_result;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+#define GPIO_LINE_DIRECTION_OUT 0
+#define GPIO_LINE_DIRECTION_IN 1
+static int direction, result, checks, deny_at;
+static bool shiba_ram_acpm_ready(unsigned int step)
+{
+    assert(step == 0);
+    return ++checks != deny_at;
+}
+static int samsung_gpio_get_direction(struct gpio_chip *gc, unsigned offset)
+{
+    assert(!strcmp(gc->label, "gpp21") && offset == 2);
+    return direction;
+}
+#endif
 static int gpiochip_generic_request(struct gpio_chip *gc, unsigned offset)
 {
     ++requests;
@@ -55,18 +76,35 @@ static int gpiochip_generic_request(struct gpio_chip *gc, unsigned offset)
 }
 static int samsung_gpio_get(struct gpio_chip *gc, unsigned offset)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+    if (!strcmp(gc->label, "gpp21") && offset == 2)
+        return level;
+#endif
     assert(!strcmp(gc->label, "gpp0") && offset == 1);
     return level;
 }
 static int samsung_gpio_direction_output(struct gpio_chip *gc, unsigned offset, int value)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+    if (!strcmp(gc->label, "gpp21")) {
+        assert(!strcmp(dev_name(gc->parent), "10c40000.pinctrl") && gc->ngpio == 8);
+        assert(offset == 2 && value == 0);
+        writes++;
+        return result;
+    }
+#endif
     assert(!strcmp(gc->label, "gpp0") && offset == 1 && value == 1);
     ++writes;
     return 0;
 }
 #define pr_info(...) ((void)0)
 struct driver { struct device *dev; };
-struct samsung_pin_bank { struct driver *drvdata; const char *name; u32 nr_pins; };
+struct samsung_pin_bank {
+    struct driver *drvdata;
+    const char *name;
+    u32 nr_pins;
+    struct gpio_chip gpio_chip;
+};
 """
 
 test = r"""
@@ -94,13 +132,31 @@ static void check_touch_request(void)
 #endif
             for (int value = 0; value <= 2; value++)
                 assert(samsung_gpio_ram_high(&gc, pin, value) == -EPERM);
+#if HAS_RESET
+            struct samsung_pin_bank bank = { .gpio_chip = gc };
+            for (u32 type = 0; type <= PINCFG_TYPE_NUM; type++) {
+                assert(!shiba_ram_reset_read(&bank, pin, type, true));
+                bool read = false;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+                read = allowed && type == PINCFG_TYPE_FUNC;
+#endif
+                assert(shiba_ram_reset_read(&bank, pin, type, false) == read);
+            }
+#endif
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+            for (int v = -1; v <= 2; v++)
+                if (!allowed || v)
+                    assert(samsung_gpio_ram_assert_reset(&gc, pin, v) == -EPERM);
+#endif
             assert(!writes);
         }
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
     struct device dev;
     struct driver driver = { &dev };
     struct samsung_pin_bank bank = { .drvdata = &driver };
@@ -149,6 +205,22 @@ int main(void)
         }
     }
     check_touch_request();
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+    assert(argc == 2 && !checks && !writes);
+    int fault = atoi(argv[1]);
+    dev.name = "10c40000.pinctrl";
+    struct gpio_chip reset = { &dev, "gpp21", 8 };
+    direction = fault == 1 ? 1 : fault == 2 ? -EOPNOTSUPP : fault == 3 ? 2 : 0;
+    level = fault == 4 ? 1 : fault == 5 ? -EINVAL : 0;
+    deny_at = fault == 6 ? 1 : fault == 7 ? 2 : 0;
+    result = fault == 8 ? -EAGAIN : 0;
+    int expected = fault == 6 ? -EPERM : fault == 8 ? -EAGAIN : fault > 1 ? -EIO : 0;
+    assert(samsung_gpio_ram_assert_reset(&reset, 2, 0) == expected);
+    assert(writes == (fault < 2 || fault == 8));
+    if (fault != 6)
+        assert(samsung_gpio_ram_assert_reset(&reset, 2, 0) == -EPERM);
+    assert(writes == (fault < 2 || fault == 8));
+#endif
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -156,14 +228,22 @@ with tempfile.TemporaryDirectory() as tmp:
     profiles = [[]]
     if has_consumer:
         profiles.append(["-DCONFIG_SHIBA_RAM_TOUCH_CONSUMER=1"])
+    if reset:
+        profiles.append(profiles[-1] + ["-DCONFIG_SHIBA_RAM_TOUCH_RESET=1"])
+    helpers = "#ifdef CONFIG_SHIBA_RAM_TOUCH_CONSUMER\n" + reset[0] if reset else ""
     for flags in profiles:
-        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                        "-fsanitize=undefined",
                         "-fno-sanitize-recover=all", f"-DHAS_KEY_INPUT={int(has_keys)}", *flags,
-                        "-x", "c", "-", "-o", exe],
-                       input="\n".join([model, types[0], guard[0], gpio[0], test]), text=True, check=True)
-        subprocess.run([exe], check=True)
+                        f"-DHAS_RESET={int(bool(reset))}", "-x", "c", "-", "-o", exe],
+                       input="\n".join([model, types[0], guard[0], helpers, gpio[0], test]),
+                       text=True, check=True)
+        for fault in range(9 if len(flags) == 2 else 1):
+            subprocess.run([exe, str(fault)], check=True)
 
-if has_consumer:
+if reset:
+    print("UFS and reset GPIO guards passed, including one-shot assertion and eight variants.")
+elif has_consumer:
     print("Both profiles preserved the UFS policy. Only the touch consumer could claim gpp21-2 as-is.")
 else:
     print("UFS GPIO policy passed without the touch consumer.")

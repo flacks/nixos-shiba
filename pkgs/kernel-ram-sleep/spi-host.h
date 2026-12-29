@@ -82,9 +82,15 @@ static bool check_spi_host(unsigned int step)
 	if (!step)
 		for (int i = 0; i < 100 && access(TOUCH_CONSUMER, F_OK); ++i)
 			usleep(10000);
+#ifdef SHIBA_RAM_TOUCH_RESET
+	if (!read_attr(TOUCH_CONSUMER, "output-low\n"))
+		return false;
+	dprintf(logfd, "<5>shiba-ram-init: reset step=%u output-low\n", step);
+#else
 	if (!read_attr(TOUCH_CONSUMER, "match\n"))
 		return false;
 	dprintf(logfd, "<5>shiba-ram-init: consumer step=%u match\n", step);
+#endif
 #endif
 #else
 	dprintf(logfd, "<5>shiba-ram-init: acpm step=%u id=match rails=match\n", step);

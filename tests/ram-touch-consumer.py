@@ -8,11 +8,14 @@ import sys
 here = Path(__file__).resolve().parent
 linux = Path(sys.argv[1]) / 'drivers/soc/samsung'
 driver = (linux / 'shiba-ram-consumer.c').read_text()
+has_reset = 'CONFIG_SHIBA_RAM_TOUCH_RESET' in driver
+if '--require-reset' in sys.argv[2:] and not has_reset:
+    raise SystemExit('Missing RAM touch reset consumer')
 pm = (linux / 'shiba-ram-s2idle.c').read_text()
 irq = runpy.run_path(str(here / 'ram-power-irq.py'))
 
-# Only provide observation APIs. Driving a GPIO or changing a supply in
-# the probe or sysfs handler would fail to compile against this fixture.
+# The observation build has no GPIO outputs. The reset build offers one
+# logical assertion and neither fixture provides supply write operations.
 program = '#define CONFIG_SHIBA_RAM_SPI_HOST 1\n#define PM_SUSPEND_ON 0\n' + irq['callbacks']
 program += irq['fn'](pm, 'shiba_ram_acpm_ready')
 program += r"""
@@ -40,11 +43,28 @@ static struct regulator avdd = {3300000, 0}, vddio = {1800000, 0};
 static unsigned reads, expire, fail;
 static const char *scenario;
 
-enum operation { RESET, AVDD_ENABLED, VDDIO_ENABLED, AVDD_VOLTS, VDDIO_VOLTS };
+enum operation { RESET, AVDD_ENABLED, VDDIO_ENABLED, AVDD_VOLTS, VDDIO_VOLTS,
+                 DIRECTION, DRIVE };
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+static unsigned drives;
+static int direction;
+#endif
 
 static int sample(enum operation op, int value)
 {
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+    static const enum operation first[] = {
+        RESET, AVDD_ENABLED, VDDIO_ENABLED, AVDD_VOLTS, VDDIO_VOLTS,
+        DIRECTION, DRIVE, DIRECTION, RESET,
+    };
+    static const enum operation wake[] = {
+        RESET, AVDD_ENABLED, VDDIO_ENABLED, AVDD_VOLTS, VDDIO_VOLTS,
+        DIRECTION, DIRECTION, RESET,
+    };
+    assert(reads < 25 && op == (reads < 9 ? first[reads] : wake[(reads - 9) % 8]));
+#else
     assert(op == reads % 5);
+#endif
     ++reads;
     if (reads == expire)
         now = 30 * NSEC_PER_SEC;
@@ -69,6 +89,26 @@ static bool gpiod_is_active_low(struct gpio_desc *gpio)
 {
     return gpio->active_low;
 }
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+static int gpiod_get_direction(struct gpio_desc *gpio)
+{
+    assert(gpio == &reset);
+    return sample(DIRECTION, direction);
+}
+static int gpiod_direction_output(struct gpio_desc *gpio, int value)
+{
+    assert(gpio == &reset && gpio->active_low && value == 1);
+    assert(shiba_ram_acpm_ready(0) && !drives && !gpio->raw);
+    assert(!avdd.enabled && !vddio.enabled && avdd.uv == 3300000 && vddio.uv == 1800000);
+    ++drives;
+    int ret = sample(DRIVE, 0);
+    if (!ret) {
+        direction = !strcmp(scenario, "stuck-input");
+        gpio->raw = !strcmp(scenario, "stuck-high");
+    }
+    return ret;
+}
+#endif
 
 static struct device_node consumer, other_node;
 static unsigned requested;
@@ -106,8 +146,9 @@ static struct gpio_desc *devm_gpiod_get(struct device *dev, const char *name, in
     return strcmp(scenario, "probe-reset") ? &reset : ERR_PTR(-EBUSY);
 }
 #undef pr_info
-static char event[128];
-#define pr_info(...) snprintf(event, sizeof(event), __VA_ARGS__)
+static char previous[128], event[128];
+#define pr_info(...) do { memcpy(previous, event, sizeof(event)); \
+                          snprintf(event, sizeof(event), __VA_ARGS__); } while (0)
 """
 program += driver[driver.index('struct shiba_ram_consumer {'):driver.index('static DEVICE_ATTR_RO')]
 program += irq['fn'](driver, 'shiba_ram_consumer_probe')
@@ -132,6 +173,56 @@ static void cycle(struct device *dev)
     assert(shiba_ram_consumer_show(dev, NULL, text) < 0 && reads == before);
     pm_suspend_target_state = PM_SUSPEND_ON;
 }
+
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+static void exercise_reset(struct device *dev)
+{
+    char text[64] = {};
+    unsigned end = 0;
+    direction = strcmp(scenario, "output") != 0;
+    if (!strcmp(scenario, "high")) end = 5;
+    else if (!strcmp(scenario, "avdd-on")) { avdd.enabled = 1; end = 2; }
+    else if (!strcmp(scenario, "vddio-on")) { vddio.enabled = 1; end = 3; }
+    else if (!strcmp(scenario, "avdd-uv")) { avdd.uv++; end = 4; }
+    else if (!strcmp(scenario, "vddio-uv")) { vddio.uv--; end = 5; }
+    else if (!strcmp(scenario, "bad-direction")) { direction = 2; end = 6; }
+    else if (!strcmp(scenario, "stuck-input")) end = 8;
+    else if (!strcmp(scenario, "stuck-high")) end = 9;
+    else if (sscanf(scenario, "fail-%u", &fail) == 1) end = fail;
+    else if (sscanf(scenario, "late-%u", &expire) == 1) end = expire;
+
+    for (unsigned step = 0; step < 3; ++step) {
+        /* Step zero has nine operations. Each wake omits the output call. */
+        unsigned checkpoint = 9 + step * 8;
+        if (step == 1 && !strcmp(scenario, "drift-input")) { direction = 1; end = reads + 6; }
+        if (step == 2 && !strcmp(scenario, "wake-high")) { reset.raw = 1; end = reads + 1; }
+        int initial = direction;
+        event[0] = '\0';
+        int ret = shiba_ram_consumer_show(dev, NULL, text);
+        if (end && end <= checkpoint) {
+            assert(ret < 0 && !event[0] && reads == end);
+            assert(drives == (end >= 7));
+            /* Restore valid inputs and time. A failed step must stay terminal. */
+            now = 6 * NSEC_PER_SEC;
+            reset.raw = direction = 0;
+            avdd = (struct regulator){3300000, 0};
+            vddio = (struct regulator){1800000, 0};
+            assert(shiba_ram_consumer_show(dev, NULL, text) < 0 && reads == end);
+            return;
+        }
+        assert(ret == 11 && !strcmp(text, "output-low\n"));
+        assert(drives == 1 && !direction && !reset.raw && reads == checkpoint);
+        char expected[128];
+        snprintf(expected, sizeof(expected), "reset step=%u before=%d after=0 raw=0\n",
+                 step, initial);
+        assert(!strcmp(previous, expected));
+        assert(shiba_ram_consumer_show(dev, NULL, text) < 0 && reads == checkpoint);
+        if (step < 2)
+            cycle(dev);
+    }
+    assert(!end && (!strcmp(scenario, "input") || !strcmp(scenario, "output")));
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -168,6 +259,9 @@ int main(int argc, char **argv)
     now = 30 * NSEC_PER_SEC;
     assert(shiba_ram_consumer_show(&pdev.dev, NULL, text) < 0 && !reads);
     now = NSEC_PER_SEC;
+#ifdef CONFIG_SHIBA_RAM_TOUCH_RESET
+    exercise_reset(&pdev.dev);
+#else
     for (unsigned step = 0; step < 3; step++) {
         event[0] = '\0';
         /* Reject invalid levels independently of the cross-wake comparison. */
@@ -202,6 +296,7 @@ int main(int argc, char **argv)
         if (step < 2)
             cycle(&pdev.dev);
     }
+#endif
     return 0;
 }
 """
@@ -212,3 +307,12 @@ cases.extend('probe-' + cause for cause in ('machine', 'adapter', 'missing', 'ot
 cases.extend(f'{kind}-{i}' for kind in ('late', 'fail') for i in range(1, 6))
 irq['run'](program, cases)
 print('Passed', len(cases), 'RAM touch consumer probe, read and failure cases.')
+
+if has_reset:
+    reset_cases = ['input', 'output', 'bad-direction', 'stuck-input', 'stuck-high',
+                   'drift-input', 'wake-high']
+    reset_cases.extend(case for case in cases if case.startswith(('probe-', 'avdd-', 'vddio-'))
+                       or case in ('high', 'active-high'))
+    reset_cases.extend(f'{kind}-{i}' for kind in ('late', 'fail') for i in range(1, 26))
+    irq['run']('#define CONFIG_SHIBA_RAM_TOUCH_RESET 1\n' + program, reset_cases)
+    print('Passed', len(reset_cases), 'RAM reset assertion and wake checks.')

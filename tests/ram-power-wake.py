@@ -166,7 +166,7 @@ for bad in (trace(wait=0), trace(wait=180000, feeds=11), trace(wait=179999, feed
 for i, line in enumerate(lines):
     rejects(lines[:i] + lines[i + 1:])
     rejects(lines[:i] + [line] + lines[i:])
-for profile in (*range(1, 20), *range(21, 29)):
+for profile in (*range(1, 20), *range(21, 30)):
     version = "7.3.11" if profile >= 15 else "7.3.0-rc7"
     rejects([f"Linux version {version}-shiba-ram-sleep{profile} test"] + lines[1:])
 rejects([lines[0].replace("7.3.11", "7.3.0-rc7")] + lines[1:])
@@ -448,17 +448,21 @@ for bad in ("shiba-ram-acpm: blocked PMIC write", "shiba-ram-acpm: blocked PMIC 
     rejects(provider[:-2] + [bad] + provider[-2:])
 
 
-def consumer_trace(raw, position):
+def consumer_trace(raw, position, reset_before=None):
     lines = []
     step = 0
     for i, line in enumerate(provider):
         if i == position:
             lines.append("shiba-ram-consumer: acquired GPP21-2 active-low AVDD VDDIO")
-        lines.append(line.replace("sleep27", "sleep28"))
+        lines.append(line.replace("sleep27", "sleep28" if reset_before is None else "sleep29"))
         if line.startswith("shiba-ram-init: acpm "):
+            if reset_before is not None:
+                before = reset_before if step == 0 else 0
+                lines.append(f"shiba-ram-consumer: reset step={step} before={before} after=0 raw=0")
             lines += [f"shiba-ram-consumer: step={step} reset_raw={raw} "
                       "avdd_uv=3300000 vddio_uv=1800000 enabled=0",
-                      f"shiba-ram-init: consumer step={step} match"]
+                      f"shiba-ram-init: consumer step={step} match" if reset_before is None else
+                      f"shiba-ram-init: reset step={step} output-low"]
             step += 1
     return lines
 
@@ -496,4 +500,31 @@ for bad in ("GPP21-2: output low", "GPIO reset asserted", "gpiod_set_value: 1",
             "shiba-ram-acpm: blocked PMIC write", "input: Goodix Berlin Capacitive TouchScreen"):
     rejects(consumer[:started] + [bad] + consumer[started:])
     rejects(consumer[:-2] + [bad] + consumer[-2:])
+
+for before in (0, 1):
+    reset = consumer_trace(0, started, before)
+    assert parse(reset) == dict(parse(consumer_trace(0, started)), touch_reset_output_checks=3,
+                                touch_reset_before=[before, 0, 0])
+    rejects(consumer_trace(1, started, before))
+rejects([line.replace("sleep28", "sleep29") for line in consumer_trace(0, started)])
+rejects(consumer_trace(0, first + 1, 0))
+for i, line in enumerate(reset):
+    if "reset step=" in line or "reset_raw=" in line:
+        rejects(reset[:i] + reset[i + 1:])
+        rejects(reset[:i] + [line] + reset[i:])
+        rejects(reset[:i - 1] + [line, reset[i - 1]] + reset[i + 1:])
+        rejects(reset[:i] + ["unrelated event"] + reset[i:])
+    if "before=0 after=0 raw=0" in line:
+        rejects(reset[:i] + [line.replace("before=0", "before=1")] + reset[i + 1:])
+for old, new in (("sleep29", "sleep28"), ("before=1 after=0", "before=2 after=0"),
+                 ("before=1 after=0", "before=01 after=0"), ("after=0 raw=0", "after=1 raw=0"),
+                 ("after=0 raw=0", "after=0 raw=1"), ("after=0 raw=0", "after=0 raw=00"),
+                 ("consumer: reset step=2", "consumer: reset step=1"),
+                 ("init: reset step=1 output-low", "init: consumer step=1 match"),
+                 ("output-low", "output-high"), ("enabled=0", "enabled=1"), ("0x2c", "0x6c")):
+    assert any(old in line for line in reset)
+    rejects([line.replace(old, new) for line in reset])
+for bad in ("GPP21-2: deassert", "gpiod_set_value: 1", "shiba-ram-consumer: reset edited",
+            "shiba-ram-acpm: blocked PMIC write", "input: Goodix Berlin Capacitive TouchScreen"):
+    rejects(reset[:-2] + [bad] + reset[-2:])
 print("Passed Power wake timing, IRQ identity, watchdog, pinctrl, UFS, display, SPI, ACPM and serial checks.")

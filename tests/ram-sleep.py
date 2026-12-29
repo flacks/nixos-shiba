@@ -150,7 +150,7 @@ def boot_window(lines, installed_release):
     require(len(boots) == 2 and
             lines[boots[1]].startswith(f"Linux version {installed_release}-shiba-mobile-root1 "),
             "Expected one RAM kernel followed by the installed kernel")
-    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|1[0-9]|2[0-8]) ",
+    version = re.match(r"Linux version (7\.3\.0-rc7|7\.3\.11)-shiba-ram-sleep([1-9]|[12][0-9]) ",
                        lines[boots[0]])
     require(version, "Missing RAM kernel")
     profile = int(version[2])
@@ -352,22 +352,27 @@ def check_acpm_setup(window, *, acpm_mfd, touch_rails, touch_provider):
 TOUCH_ACQUIRED = "shiba-ram-consumer: acquired GPP21-2 active-low AVDD VDDIO"
 
 
-def check_touch_consumer(window):
-    """Allow asynchronous acquisition, but require each read immediately after ACPM."""
+def check_touch_consumer(window, *, touch_reset):
+    """Allow asynchronous acquisition, then require contiguous records after ACPM."""
     # The reserved log_array_reset and reset-only watchdog messages are unrelated.
     related = re.compile(r"(?i)gpp21|(?<!log_array_)reset(?!-only, no FIQ/)|"
                          r"avdd|vddio|consumer|gpiod?[_-](?:dir|set)")
     acquired = False
+    read_after = "shiba-ram-consumer: reset step=" if touch_reset else "shiba-ram-init: acpm "
+    result = "shiba-ram-init: reset " if touch_reset else "shiba-ram-init: consumer "
     for i, line in enumerate(window):
         if line == "reboot: Restarting system":
             break
         if line == TOUCH_ACQUIRED:
             require(not acquired, "Duplicate touch consumer probe")
             acquired = True
-        elif line.startswith("shiba-ram-consumer: step="):
+        elif touch_reset and line.startswith("shiba-ram-consumer: reset step="):
             require(acquired and i and window[i - 1].startswith("shiba-ram-init: acpm "),
+                    "Unexpected touch reset position")
+        elif line.startswith("shiba-ram-consumer: step="):
+            require(acquired and i and window[i - 1].startswith(read_after),
                     "Unexpected touch consumer read position")
-        elif line.startswith("shiba-ram-init: consumer "):
+        elif line.startswith(result):
             require(i and window[i - 1].startswith("shiba-ram-consumer: step="),
                     "Unexpected touch consumer result position")
         else:
@@ -376,7 +381,8 @@ def check_touch_consumer(window):
 
 
 def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False, acpm_read=False,
-                acpm_mfd=False, touch_rails=False, touch_provider=False, touch_consumer=False):
+                acpm_mfd=False, touch_rails=False, touch_provider=False, touch_consumer=False,
+                touch_reset=False):
     """All key profiles exclude PCIe and radio activity."""
     # Stock v4 supplies this switch. These small images ignore external boot configuration.
     bootconfig = "WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set."
@@ -412,11 +418,12 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
             for registration in TOUCH_REGISTRATIONS:
                 records.remove(registration)
     if touch_consumer:
-        check_touch_consumer(window)
+        check_touch_consumer(window, touch_reset=touch_reset)
         records.remove(TOUCH_ACQUIRED)
     events = iter(records)
     rail_samples = []
     consumer_samples = []
+    reset_before = []
     pings = 0
 
     def expect(text):
@@ -434,6 +441,13 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
             if touch_provider:
                 suffix += " provider=2"
             expect(f"shiba-ram-init: acpm step={step} id=match{suffix}")
+        if touch_reset:
+            reset = counters(next(events, ""), f"shiba-ram-consumer: reset step={step}",
+                             ("before",), " after=0 raw=0")
+            # GPIO direction 1 (input) is allowed only before the initial assertion.
+            require(reset["before"] == 0 or (step == 0 and reset["before"] == 1),
+                    "Unexpected touch reset direction")
+            reset_before.append(reset["before"])
         if touch_consumer:
             sample = counters(next(events, ""), f"shiba-ram-consumer: step={step}",
                               ("reset_raw", "avdd_uv", "vddio_uv", "enabled"))
@@ -442,7 +456,11 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
                     "Invalid touch consumer state")
             consumer_samples.append(sample)
             require(sample == consumer_samples[0], "Touch consumer state changed")
-            expect(f"shiba-ram-init: consumer step={step} match")
+            if touch_reset:
+                require(sample["reset_raw"] == 0, "Touch reset is not low")
+                expect(f"shiba-ram-init: reset step={step} output-low")
+            else:
+                expect(f"shiba-ram-init: consumer step={step} match")
 
     def reload(line, active, owner=True):
         nonlocal pings
@@ -485,6 +503,8 @@ def keys_report(window, *, power=False, ufs=False, display=False, spi_host=False
             require(len(consumer_samples) == 3, "Missing touch consumer checks")
             result.update(touch_consumer_checks=len(consumer_samples))
             result.update({f"touch_{key}": value for key, value in consumer_samples[0].items()})
+        if touch_reset:
+            result.update(touch_reset_output_checks=len(reset_before), touch_reset_before=reset_before)
         return result
     expect("shiba-ram-init: keys ready")
     samples = []
@@ -620,11 +640,12 @@ def paired_report(events, expect, reload, *, ufs, dbv, spi_host, spi_inventory):
 def report(capture, installed_release=INSTALLED_RELEASES[0]):
     lines = capture.decode(errors="replace").splitlines()
     window, ram_release, profile = boot_window(lines, installed_release)
-    if 19 <= profile <= 28:
+    if 19 <= profile <= 29:
         return keys_report(window, power=20 <= profile <= 22, ufs=profile >= 21,
                            display=profile >= 22, spi_host=profile >= 23, acpm_read=profile >= 24,
                            acpm_mfd=profile >= 25, touch_rails=profile >= 26,
-                           touch_provider=profile >= 27, touch_consumer=profile == 28)
+                           touch_provider=profile >= 27, touch_consumer=profile >= 28,
+                           touch_reset=profile == 29)
     spare = profile == 15
     compare = profile in (14, 15)
     joined = profile == 18
