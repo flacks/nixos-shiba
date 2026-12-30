@@ -594,21 +594,33 @@ test ! -e /run/shiba-station/awake-attempt
 check_freezes 3
 for file in ready result; do
     test -f "$dir/$file" && test ! -L "$dir/$file" || exit 1
-    test "$(stat -c %s "$dir/$file")" -le 128
+    # Six-byte mode line, then three rows of up to 52 bytes each.
+    size=$(stat -c %s "$dir/$file")
+    if test "$file" = ready; then test "$size" -eq 6; else test "$size" -le 156; fi
     cat "$dir/$file"
 done
 """
     raw = invoke(endpoint + [script + f"exec {client} status\n"], b"")
     mode, *rows, status = raw.split(b"\n", 4)
-    if mode not in (b"power", b"timer") or len(rows) != 3:
+    if mode not in (b"power", b"timer") or len(rows) != 3 or not status.startswith(b"{"):
         raise ValueError
     report = checked_report(status, "standby-result")
-    fields = ("verify_ms", "reload_ms", "guard_ms", "radio_ms", "associate_ms", "ipv4_ms")
+    fields = ("verify_ms", "reload_ms", "guard_ms", "radio_ms", "associate_ms", "ipv4_ms",
+              "feed_ms", "headroom_s")
     report.update(power=mode == b"power", cycles=[])
     for row in rows:
-        if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,5})(?: (?:0|[1-9][0-9]{0,5})){5}", row):
+        if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,5})(?: (?:0|[1-9][0-9]{0,5})){7}", row):
             raise ValueError
-        report["cycles"].append(dict(zip(fields, map(int, row.split()), strict=True)))
+        cycle = dict(zip(fields, map(int, row.split()), strict=True))
+        # The feed timestamp runs from thaw and can overlap radio startup.
+        # Only the time blocked at handoff contributes to the phase sum.
+        verify = cycle["verify_ms"]
+        activation = verify + cycle["reload_ms"] + cycle["guard_ms"]
+        feed = cycle["feed_ms"]
+        minimum = 42 if feed > activation else 35
+        if not (verify <= feed <= verify + 36000 and minimum <= cycle["headroom_s"] <= 60):
+            raise ValueError
+        report["cycles"].append(cycle)
     return report
 
 

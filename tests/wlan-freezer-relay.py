@@ -415,7 +415,7 @@ class FreezerRelay(unittest.TestCase):
         self.individual_wakes(4)
         self.args.round = None
         self.record = self.folder / "result"
-        self.rows = b"1100 0 700 3000 9800 1500\n" * 3
+        self.rows = b"1100 0 700 3000 9800 1500 9000 42\n" * 3
         self.record.write_bytes(self.rows)
 
     def test_standby_complete(self):
@@ -423,7 +423,8 @@ class FreezerRelay(unittest.TestCase):
         report = self.cycle("standby-result")
         self.assertFalse(report["power"])
         self.assertEqual(report["cycles"], [dict(verify_ms=1100, reload_ms=0, guard_ms=700,
-                                                 radio_ms=3000, associate_ms=9800, ipv4_ms=1500)] * 3)
+                                                 radio_ms=3000, associate_ms=9800, ipv4_ms=1500,
+                                                 feed_ms=9000, headroom_s=42)] * 3)
         self.get.assert_not_called()
         self.individual_wakes(1)
         self.args.round = None
@@ -434,6 +435,13 @@ class FreezerRelay(unittest.TestCase):
     def test_standby_physical(self):
         self.standby(power=True)
         self.assertTrue(self.cycle("standby-result")["power"])
+        self.get.assert_not_called()
+
+    def test_standby_maximum_result_size(self):
+        self.standby()
+        self.record.write_bytes((b"999999 " * 7 + b"60\n") * 3)
+        cycles = self.cycle("standby-result")["cycles"]
+        self.assertEqual([row["feed_ms"] for row in cycles], [999999] * 3)
         self.get.assert_not_called()
 
     def test_standby_dead_worker(self):
@@ -455,7 +463,9 @@ class FreezerRelay(unittest.TestCase):
 
     def test_standby_reject_incomplete_or_foreign_results(self):
         self.standby()
-        for raw in (b"", self.rows[:-1], self.rows * 2, self.rows.replace(b"700", b"007"),
+        for raw in (b"", self.rows[:-1], self.rows * 2, self.rows + b"\n", self.rows.replace(b"700", b"007"),
+                    b"1100 0 700 3000 9800 1500\n" * 3, self.rows.replace(b" 42\n", b"\n", 1),
+                    self.rows.replace(b" 42\n", b" 42 1\n", 1), self.rows.replace(b" 42\n", b"  42\n", 1),
                     self.rows.replace(b"3000", b"-1"), self.rows.replace(b"1100 ", b""),
                     self.rows.replace(b"0 ", b"10000000 ", 1), self.rows + b"x\n"):
             self.record.write_bytes(raw)

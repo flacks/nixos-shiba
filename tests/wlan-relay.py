@@ -215,9 +215,13 @@ class Relay(unittest.TestCase):
     def test_standby_result(self):
         self.standby_image()
         args = SimpleNamespace(round=None)
-        rows = b"".join(f"{ms} 0 700 3000 9800 1500\n".encode() for ms in (1100, 1200, 1300))
-        timings = [dict(verify_ms=ms, reload_ms=0, guard_ms=700, radio_ms=3000, associate_ms=9800, ipv4_ms=1500)
-                   for ms in (1100, 1200, 1300)]
+        # Observe the feed at verification, at activation, and after activation.
+        samples = ((1100, 0, 1100, 60), (1200, 350, 2250, 35), (1300, 0, 37300, 42))
+        rows = b"".join(f"{ms} {wait} 700 3000 9800 1500 {feed} {left}\n".encode()
+                        for ms, wait, feed, left in samples)
+        timings = [dict(verify_ms=ms, reload_ms=wait, guard_ms=700, radio_ms=3000, associate_ms=9800,
+                        ipv4_ms=1500, feed_ms=feed, headroom_s=left)
+                   for ms, wait, feed, left in samples]
         for mode, power in ((b"power\n", True), (b"timer\n", False)):
             self.endpoint.side_effect = [NOTES, mode + rows + ONLINE]
             self.assertEqual(self.remote("standby-result", args=args),
@@ -227,6 +231,13 @@ class Relay(unittest.TestCase):
                     b"power\n" + rows + ONLINE.replace(b'"ipv4":true', b'"ipv4":false')):
             self.endpoint.side_effect = [NOTES, raw]
             with self.assertRaises(ValueError):
+                self.remote("standby-result", args=args)
+        for old, new in ((b"1100 60\n", b"1099 60\n"), (b"1100 60\n", b"1100 61\n"),
+                         (b"2250 35\n", b"2250 34\n"), (b"2250 35\n", b"2251 41\n"),
+                         (b"37300 42\n", b"37301 42\n"), (b"37300 42\n", b"37300 41\n"),
+                         (b"37300 42\n", b"037300 42\n"), (b"37300 42\n", b"37300 042\n")):
+            self.endpoint.side_effect = [NOTES, b"timer\n" + rows.replace(old, new) + ONLINE]
+            with self.subTest(replacement=new), self.assertRaises(ValueError):
                 self.remote("standby-result", args=args)
         self.get.assert_not_called()
 

@@ -196,7 +196,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   A [temporary service without an open SSH session](docs/phosh.md#running-three-wi-fi-sleep-cycles-without-ssh)
   then handled another six stops and rejoins on two boots. The Pixel
   checked DNS and HTTPS after every wake. The physical test used
-  Volume Up to start and Power to wake the first cycle.
+  Volume Up to start and Power to wake the first cycle. With
+  [watchdog checks during Wi-Fi startup](docs/phosh.md#watching-the-watchdog-during-wi-fi-startup),
+  all nine wakes on three more USB boots restored IPv4 within
+  16.4 seconds of the kernel returning control to userspace.
   USB and storage stayed powered, and the tests skipped driver noirq
   callbacks. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

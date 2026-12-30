@@ -1815,12 +1815,13 @@ before stopping the final radio.
 
 ```bash
 "${phone[@]}" 'systemctl show -p ActiveState --value shiba-standby.service'
-resume_station standby-result
+resume_station standby-result >"$capture.standby.json"
 check_radio
 resume_station reconnect
 check_radio
 stop_radio 4
-python3 -IB tests/phosh-freezer.py --wifi-cycles "$capture"
+python3 -IB tests/phosh-freezer.py --wifi-cycles \
+  --standby-report "$capture.standby.json" "$capture"
 ```
 
 For the physical test use `phosh-power-standby` on another fresh USB
@@ -1828,7 +1829,8 @@ boot. Once the response says `armed` and `power` are true, press and
 release Volume Up within ten minutes. Wait for the lit lock screen
 to go dark, count three seconds, then press Power for half a second
 and release it. The worker checks both key sequences locally. Leave
-the next two wakes to the timer. Use `--wifi-cycles-power` for replay.
+the next two wakes to the timer. Replace `--wifi-cycles` with
+`--wifi-cycles-power` for replay and keep `--standby-report`.
 Return to the installed kernel after either trial, including on failure.
 
 The relay supplies one copy of the private firmware and test profile
@@ -1838,14 +1840,95 @@ all three cycles. It uses the same temporary firmware staging as the
 single-round test. The public scripts, mode and aggregate results
 remain in RAM until reboot. No new credential is provisioned.
 
-The six intervals in each result start at the freezer sysfs return.
-They cover the display and storage checks, the remaining wait for a
-watchdog reload, final checks before restart, radio activation, station
-launch through observed association, and the remaining time to observe
-an IPv4 address with working routing. The station checks poll at
-one-second intervals, so association and IPv4 times are estimates.
+The first six fields in each result are consecutive intervals in
+milliseconds starting at the freezer sysfs return. Add these six to
+obtain the time to network readiness. Station checks poll at one-second
+intervals, so association and IPv4 times are estimates.
 
-#### Results with SSH closed
+| Field | Measurement |
+| --- | --- |
+| `verify_ms` | Display, storage and session checks |
+| `reload_ms` | Time blocked in the runner before handing control back to the service |
+| `guard_ms` | Final checks and any further wait before starting the radio |
+| `radio_ms` | PCIe restart and radio activation |
+| `associate_ms` | Station launch through observed association |
+| `ipv4_ms` | Remaining time to observe the address and routing |
+| `feed_ms` | Elapsed since sysfs return when the watchdog reload was observed |
+| `headroom_s` | Watchdog seconds remaining just before radio startup |
+
+The last two fields are separate observations. A watchdog reload
+can overlap the other work. Use the worker, runner and report reader
+from the same revision. The reader refuses older six-field results.
+
+#### Checking the watchdog during Wi-Fi recovery
+
+The detached service requests `--observe-reload` on numbered wake
+tests only. The runner first verifies the storage, display, session
+and wake source. When a reload is still pending, early radio startup
+requires at least 42 seconds left on the 60-second watchdog. The
+worker samples the counter again before starting the radio. If the
+margin has shrunk it waits for proof first. While proof is pending
+the radio command has 12 seconds to finish before TERM, followed by
+an eight-second cleanup allowance.
+
+The observer reads the active watchdog every quarter second. It
+requires the remaining time to exceed the reading taken on return
+from the freezer. The 36-second window starts after the initial
+verification and includes any time spent starting Wi-Fi. The worker
+requires at least 35 seconds remaining before station launch. It
+waits for the observed reload before network probes, another sleep or
+a success report. PID 1 retains sole responsibility for feeding the
+watchdog. The single-round commands still wait for the reload in
+the shell before radio startup.
+
+Replay without a standby report still requires a fresh PID 1 feed
+before every PCIe restart. With the report, replay checks the launch
+margin and the first observation of a higher counter against the
+serial trace for each wake. The trace must contain a PID 1 feed
+before that observation. The comparison allows 50 ms for scheduling
+and the 10 ms resolution of the phone's uptime readings.
+
+#### Watching the watchdog during Wi-Fi startup
+
+Three USB boots ran the same image and worker with SSH disconnected.
+Power woke the first cycle after 5.211 seconds on boot 2 and 2.985
+seconds on boot 3. Both returned to the lock screen before the next
+two timer tests. All seven timer wakes took 7.05 to 7.26 seconds.
+
+Times below are in seconds. Start, IPv4 ready and feed observed are
+relative to the return from the freezer sysfs write. They exclude the
+idle wait and the kernel's six-second storage check. The watchdog
+column gives the seconds left when the worker requested radio startup.
+
+| Boot | Wake | Watchdog | Start | Radio duration | Association duration | IPv4 duration | IPv4 ready | Feed observed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Timer 1 | 59 | 1.85 | 2.94 | 6.28 | 5.23 | 16.30 | 1.47 |
+| 1 | Timer 2 | 59 | 1.82 | 2.98 | 6.30 | 5.27 | 16.37 | 1.46 |
+| 1 | Timer 3 | 59 | 1.79 | 2.91 | 6.28 | 5.21 | 16.19 | 1.43 |
+| 2 | Power | 45 | 1.85 | 2.98 | 6.24 | 5.25 | 16.32 | 3.39 |
+| 2 | Timer 2 | 59 | 1.81 | 2.95 | 6.25 | 5.25 | 16.26 | 1.43 |
+| 2 | Timer 3 | 59 | 1.84 | 2.99 | 6.23 | 5.28 | 16.34 | 1.46 |
+| 3 | Power | 48 | 1.86 | 2.93 | 6.26 | 5.23 | 16.28 | 5.70 |
+| 3 | Timer 2 | 59 | 1.85 | 2.99 | 6.27 | 5.24 | 16.35 | 1.49 |
+| 3 | Timer 3 | 59 | 1.79 | 2.97 | 6.28 | 5.22 | 16.26 | 1.45 |
+
+On the two Power wakes, Wi-Fi startup overlapped the feed check by
+1.54 and 3.84 seconds. Serial recorded PID 1 feeding the watchdog
+3.17 and 5.59 seconds after the first post-thaw sample. The worker
+observed the higher counter during radio startup on boot 2 and during
+association on boot 3. Swapping the two reports failed replay.
+The phase of PID 1's timer varies, so these tests do not establish
+a fixed improvement over the earlier blocking worker.
+
+The phone verified DNS and HTTPS on every wake. After the third
+wake, iperf3 measured 390–426 Mbit/s sending and 409–437 Mbit/s
+receiving across the three boots. Each forced reconnect added one
+transmit drop. The transfers themselves added no errors or drops.
+All nine wakes restored 13 masked interrupts and issued zero UFS
+commands while frozen. Direct storage readback and USB transfers
+passed. Phosh stayed locked with the same shell and keyboard processes.
+
+#### Earlier results with SSH closed and a blocking reload check
 
 The paired workstation armed each run once, closed SSH and monitored
 the serial output. Both USB boots used identical images and scripts.

@@ -29,6 +29,7 @@ zcat() { cat "$1"; }
 dmesg() {
     [[ $* == '--kernel --notime --color=never' ]] || return 1
     if [[ -e ./proc/uptime ]]; then echo '1243.80 4008.02' >./proc/uptime; fi
+    if [[ $MODE == first-inactive-handoff ]]; then echo active >"$wd/state"; fi
     cat kernel-log
     [[ $MODE != dmesg-error ]]
 }
@@ -117,6 +118,8 @@ dd() {
 }
 sync() {
     echo sync >>ops
+    if [[ $MODE == high-at-trigger ]]; then echo 61 >"$wd/timeleft"; fi
+    if [[ $MODE == low-at-trigger ]]; then echo 56 >"$wd/timeleft"; fi
     if [[ $MODE == stale-at-trigger ]]; then echo 'shiba-wlan-host 13120000.pcie: phosh idle cycle=2 begin' >>kernel-log; fi
     if [[ $MODE == idle-at-trigger ]]; then echo 0 >"$port/ram_idle"; fi
     if [[ $MODE == async-at-trigger ]]; then echo 1 >./sys/power/pm_async; fi
@@ -125,9 +128,10 @@ sync() {
 }
 echo() {
     builtin echo "$@"
-    # Hold the countdown level at verification so a new feed is observable.
+    # A fresh countdown at verification, then a reload on the next sleep.
     if [[ ${1-} == 'Same locked shell and keyboard,'* && -e ./proc/uptime ]]; then
-        builtin echo 50 >"$wd/timeleft"
+        builtin echo "$MODEL_LEFT" >"$wd/timeleft"
+        if [[ $MODE == first-inactive-handoff ]]; then builtin echo inactive >"$wd/state"; fi
         case $MODE in
             first-bad-verified) builtin echo '1240.123 3999.02' >./proc/uptime ;;
             first-no-verified) rm ./proc/uptime ;;
@@ -145,7 +149,9 @@ sleep() {
         esac
     fi
     if [[ $MODE == first-stale-reload && -e verified ]]; then
-        echo 50 >"$wd/timeleft"
+        echo "$MODEL_LEFT" >"$wd/timeleft"
+    elif [[ $MODE == bad-feed && $1 == 0.1 ]]; then
+        echo 61 >"$wd/timeleft"
     elif [[ $MODE == third-watchdog && $(<cycles) == $'1\n2\n3' ]]; then
         echo 50 >"$wd/timeleft"
     elif [[ $MODE == stale-feed ]]; then
@@ -224,7 +230,7 @@ printf() {
                 esac
             fi
         fi
-        echo 50 >"$wd/timeleft"
+        echo "$MODEL_AFTER" >"$wd/timeleft"
         case $MODE in
             lost-after) echo suspended >./sys/bus/scsi/devices/0:0:0:49488/power/runtime_status ;;
             async-after) echo 1 >./sys/power/pm_async ;;
@@ -308,7 +314,8 @@ def prior_wakes(number, power, mode):
 
 def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
          irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
-         thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False):
+         thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
+         observe_reload=False, remaining=50, after=50):
     wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
@@ -584,17 +591,28 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         args = ["--wifi-resume"]
     if mode == "cycles-on-resume":
         args = ["--idle-cycles"]
+    if observe_reload:
+        args.append("--observe-reload")
+    if mode == "duplicate-observe":
+        args.append("--observe-reload")
     cycles = [str(wifi_cycle)] if wifi_cycle else ["1", "2", "3"]
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
                           env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode,
+                               "MODEL_LEFT": str(remaining), "MODEL_AFTER": str(after),
                                "MODEL_CYCLES": "\n".join(cycles),
                                "MODEL_POWER": str(int(wifi_resume_power))},
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
     assert proc.returncode == {"failure": 73, "second-error": 73, "pcie-start": 73,
                                "pcie-stop": 73, "final-mkdir": 73, "success": 0}.get(mode, 1), (mode, proc)
+    immediate = (observe_reload and isinstance(remaining, int) and isinstance(after, int)
+                 and (remaining > after or remaining >= 42))
+    report = f"Watchdog seconds before={59 if power_wake else 57} after={after} "
+    report += f"handoff={remaining if immediate else 59}" if observe_reload else "reloaded=59"
     if wifi_cycle and mode == "success":
         assert proc.stdout.count("uptime=") == 3
-        assert proc.stdout.endswith("\nThaw uptime=1234.56\nVerified uptime=1240.12\nReload uptime=1241.12\n")
+        last = "Handoff" if observe_reload else "Reload"
+        stamp = "1240.12" if immediate else "1241.12"
+        assert proc.stdout.endswith(f"\nThaw uptime=1234.56\nVerified uptime=1240.12\n{last} uptime={stamp}\n")
     else:
         assert "uptime=" not in proc.stdout
     assert (root / LIMIT).read_text() == "20000\n"
@@ -639,7 +657,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             assert not (root / ENDPOINT).exists()
         else:
             assert (root / ENDPOINT).read_text() == endpoint
-        assert proc.stdout.count("Watchdog seconds before=59 after=50 reloaded=59") == completed
+        reports = [line for line in proc.stdout.splitlines() if line.startswith("Watchdog seconds")]
+        assert reports == [report] * completed
         if final or third:
             assert (root / "ops").read_text().splitlines().count("ready") == int(mode == "final-mkdir")
             return
@@ -650,7 +669,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     expected = ["probe", "lock", "write before", "read before", "sync", "trigger 2000"]
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
-        assert f"Watchdog seconds before={59 if power_wake else 57} after=50 reloaded=59" in proc.stdout
+        assert report in proc.stdout
     if mode in ("async-at-trigger", "detached-at-trigger", "alert-at-trigger"):
         expected.pop()
     elif not triggered and mode != "failure":
@@ -659,9 +678,9 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         expected = [op for op in expected if op != "lock"]
         if mode == "zero-time":
             expected = ["probe"]
-        elif mode in ("stale-feed", "stuck-high", "relock", "stuck-dark"):
+        elif mode in ("stale-feed", "bad-feed", "stuck-high", "relock", "stuck-dark"):
             expected = ["probe", "write before", "read before", "light"]
-        elif mode in ("no-blank", "idle-at-trigger", "stale-at-trigger"):
+        elif mode in ("no-blank", "idle-at-trigger", "stale-at-trigger", "high-at-trigger", "low-at-trigger"):
             expected = ["probe", "write before", "read before", "light", "sync", "blank", "light"]
         elif "sync" in expected:
             expected.insert(expected.index("sync"), "light")
@@ -756,6 +775,31 @@ for number, key, prior, cases in (
     for mode in cases if key and number > 1 else ("success", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), wifi_cycle=number, wifi_resume_power=key, prior_power=prior)
+
+# Only the numbered worker can keep observing PID 1's watchdog feed.
+for profile in ({}, {"idle_cycles": True}, {"wifi_resume": True}, {"wifi_resume_power": True}):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("unexpected-observe", Path(tmp), observe_reload=True, **profile)
+for number, key, after, remaining in (
+        (1, False, 50, 50), (1, True, 50, 42), (2, False, 50, 41),
+        (3, False, 50, 60), (1, False, 40, 41)):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("success", Path(tmp), wifi_cycle=number, wifi_resume_power=key,
+             observe_reload=True, after=after, remaining=remaining)
+for mode in ("duplicate-observe", "missing-number", "mixed-resume", "bad-feed", "low-at-trigger",
+             "high-at-trigger", "first-inactive-handoff", "first-wrong-irq", "first-key", "lost-after",
+             "final-power", "final-ext4", "final-lock", "final-desktop"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, observe_reload=True)
+for mode in ("first-stale-reload", "first-bad-reload", "first-no-reload"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, observe_reload=True, remaining=41)
+for after in (30, 59, 61, "40+2"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("first-invalid-after", Path(tmp), wifi_cycle=1, observe_reload=True, after=after)
+for remaining in (0, 61, -1, "042", "42 ", "42+1", ""):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("first-invalid-left", Path(tmp), wifi_cycle=1, observe_reload=True, remaining=remaining)
 
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),

@@ -19,10 +19,16 @@ thaw_wifi=0
 wifi_resume=0
 wifi_resume_power=0
 wifi_cycle=
+observe_reload=0
 power_irq=
 if (($#)); then
     if [[ $1 == --wifi-cycles || $1 == --wifi-cycles-power ]]; then
-        [[ $# == 2 && $2 =~ ^[123]$ ]]
+        if [[ $# == 3 && $3 == --observe-reload ]]; then
+            observe_reload=1
+        else
+            [[ $# == 2 ]]
+        fi
+        [[ $2 =~ ^[123]$ ]]
         [[ $1 == --wifi-cycles || $2 == 1 ]]
         wifi_cycle=$2
     else
@@ -397,6 +403,15 @@ cycle_guard() {
     [[ $port/driver -ef $driver && $(<"$limit") == 20000 ]]
     [[ $(power_count) == "$expected_power" && $(</sys/fs/ext4/dm-0/errors_count) == 0 ]]
 }
+watchdog_read() {
+    if ((observe_reload)); then
+        # Check every sample before arithmetic, including the preflight feed.
+        IFS= read -r "$1" <"$wd/timeleft"
+        [[ ${!1} =~ ^([1-9]|[1-5][0-9]|60)$ && $(<"$wd/state") == active ]]
+    else
+        read -r "$1" <"$wd/timeleft"
+    fi
+}
 run_cycle() {
     local cycle=$1 before after previous left current digest i
     if ((idle_cycles)); then
@@ -415,17 +430,17 @@ run_cycle() {
         # A full timeout and the UFS observation use about 14 seconds.
         # Catch a new reload so the next feed cannot obscure the last
         # countdown sample during thaw. Reject a stale high reading.
-        read -r previous <"$wd/timeleft"
+        watchdog_read previous
         for ((i=0; i<360; i++)); do
             sleep 0.1
-            read -r before <"$wd/timeleft"
+            watchdog_read before
             ((before >= 59 && before > previous)) && break
             previous=$before
         done
         ((before >= 59 && before > previous))
     else
         for ((i=0; i<36; i++)); do
-            read -r before <"$wd/timeleft"
+            watchdog_read before
             ((before >= 55)) && break
             sleep 1
         done
@@ -458,7 +473,7 @@ run_cycle() {
     if ((idle_cycles)); then
         cycle_guard
     fi
-    read -r before <"$wd/timeleft"
+    watchdog_read before
     ((!power_wake || before >= 57))
     ((before >= 52))
     restore=1
@@ -473,7 +488,7 @@ run_cycle() {
     else
         printf 'freeze\n' >"$endpoint"
     fi
-    read -r after <"$wd/timeleft"
+    watchdog_read after
     printf '20000\n' >"$limit"
     [[ $(<"$limit") == 20000 ]]
     restore=0
@@ -506,15 +521,17 @@ run_cycle() {
         read -r verified_uptime _ </proc/uptime
         [[ $verified_uptime =~ ^[0-9]+\.[0-9]{2}$ ]]
     fi
+    # Only the numbered worker can watch for PID 1's next feed during
+    # radio restart. With less margin, wait here for a witnessed reload.
     for ((i=0; i<36; i++)); do
-        read -r left <"$wd/timeleft"
-        ((left > after)) && break
+        watchdog_read left
+        ((left > after || (observe_reload && left >= 42))) && break
         sleep 1
     done
-    ((left > after))
+    ((i < 36))
     if [[ -n $wifi_cycle ]]; then
-        read -r reload_uptime _ </proc/uptime
-        [[ $reload_uptime =~ ^[0-9]+\.[0-9]{2}$ ]]
+        read -r watchdog_uptime _ </proc/uptime
+        [[ $watchdog_uptime =~ ^[0-9]+\.[0-9]{2}$ ]]
     fi
     if ((wifi_resume)); then
         wifi_wakes "$cycle"
@@ -527,7 +544,11 @@ run_cycle() {
         cycle_guard
         check_lock
     fi
-    printf 'Watchdog seconds before=%d after=%d reloaded=%d\n' "$before" "$after" "$left"
+    if ((observe_reload)); then
+        printf 'Watchdog seconds before=%d after=%d handoff=%d\n' "$before" "$after" "$left"
+    else
+        printf 'Watchdog seconds before=%d after=%d reloaded=%d\n' "$before" "$after" "$left"
+    fi
     rm -f -- "$dir/before" "$dir/after"
 }
 
@@ -590,7 +611,7 @@ if ((idle_cycles)) && [[ -z $wifi_cycle ]]; then
 fi
 if ((thaw_wifi || wifi_resume)); then
     # The workstation supplies the private inputs separately. Leave
-    # enumeration to the radio helper after the final watchdog check.
+    # enumeration to the radio helper after this runner's watchdog check.
     guard
     scsi_inventory
     cycle_guard
@@ -598,8 +619,10 @@ if ((thaw_wifi || wifi_resume)); then
     [[ $(desktop) == "$initial" ]]
     mkdir -m700 /run/shiba-phosh-thawed
     if [[ -n $wifi_cycle ]]; then
-        printf 'Thaw uptime=%s\nVerified uptime=%s\nReload uptime=%s\n' \
-            "$thaw_uptime" "$verified_uptime" "$reload_uptime"
+        checkpoint=Reload
+        if ((observe_reload)); then checkpoint=Handoff; fi
+        printf 'Thaw uptime=%s\nVerified uptime=%s\n%s uptime=%s\n' \
+            "$thaw_uptime" "$verified_uptime" "$checkpoint" "$watchdog_uptime"
     fi
 elif ((thaw_pcie)); then
     pcie_cold_check

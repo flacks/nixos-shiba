@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the detached station cycle with a real FIFO and simulated keys."""
 from io import BytesIO
+from concurrent.futures import Future
 import os
 from pathlib import Path
 import runpy
@@ -37,6 +38,7 @@ class Standby(unittest.TestCase):
         self.power = False
         self.readers = []
         self.worker = w = b.worker
+        self.pending = False
         self.times = []
         w["subprocess"].Popen = self.listener
         w["subprocess"].run = self.child
@@ -117,10 +119,16 @@ class Standby(unittest.TestCase):
     def child(self, args, **kwargs):
         b = self.base
         if args[0] == "systemd-inhibit":
-            b.report = (b"Thaw uptime=100.00\nVerified uptime=100.10\nReload uptime=101.00\n")
+            self.assertEqual(args.pop(), "--observe-reload")
+            margin = 42 if self.pending else 59
+            b.left.write_text(str(margin))
+            b.report = (f"Watchdog seconds before=59 after=50 handoff={margin}\n".encode() +
+                        b"Thaw uptime=100.00\nVerified uptime=100.10\nHandoff uptime=101.00\n")
             if self.station.fault == "early-reload":
                 b.report = b.report.replace(b"101.00", b"100.04")
             self.times = [101020, 101420, 103000, 103000 + 10 * b.number]
+            if self.pending:
+                self.times.insert(2, 101430)
             return b.run_child(args, **kwargs)
         if args[5].startswith("stop"):
             b.number += 1
@@ -134,8 +142,16 @@ class Standby(unittest.TestCase):
             args[5] = "stop"
             return b.run_child(args, **kwargs)
         self.assertEqual(args[5], f"start{b.number+1}")
+        if self.pending:
+            self.assertEqual((args[2], kwargs["timeout"]), ("12s", 22))
+            if self.station.fault == "activation-timeout":
+                raise subprocess.CalledProcessError(124, args)
+            # The generic worker fixture checks the ordinary upper bound.
+            args[2], kwargs["timeout"] = "55s", 65
         args[5] = "start"
         b.run_child(args, **kwargs)
+        if self.station.fault == "low-after-radio":
+            b.left.write_text("34")
         self.stats.mkdir()
         for field in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped"):
             (self.stats / field).write_text("0")
@@ -182,8 +198,9 @@ class Standby(unittest.TestCase):
             s.boot["crypt"].assert_not_called()
             s.boot["check_installed"].assert_not_called()
         self.assertEqual(self.ready.read_bytes(), b"power\n" if self.power else b"timer\n")
-        self.assertEqual(self.result.read_bytes(), b"100 900 20 400 1580 10\n"
-                         b"100 900 20 400 1580 20\n100 900 20 400 1580 30\n")
+        suffix = "3500 42" if self.pending else "1000 59"
+        self.assertEqual(self.result.read_bytes(), "".join(
+            f"100 900 20 400 1580 {10 * n} {suffix}\n" for n in range(1, 4)).encode())
         self.assertEqual(s.history, ["stop", "radio-stop", "phosh", "radio-start",
                                     "launch", "resolve", "https"] * 3)
         self.validate.assert_called_once()
@@ -202,6 +219,104 @@ class Standby(unittest.TestCase):
     def test_watchdog_feed(self):
         self.station.fault = "feed"
         self.exercise()
+
+    def test_overlap_through_ipv4(self):
+        self.pending = True
+        ready = threading.Event()
+        wait = self.station.station["wait_for"]
+
+        def notify(check, seconds):
+            wait(check, seconds)
+            if check is self.station.station["ready"]:
+                ready.set()
+
+        def observe(after, verified):
+            self.assertEqual((after, verified), (50, 100100))
+            self.assertTrue(ready.wait(2))
+            ready.clear()
+            self.base.left.write_text("59")
+            return 103500
+
+        self.worker["observe_reload"] = observe
+        self.station.station["wait_for"] = notify
+        self.exercise()
+        self.assertEqual(signal.alarm(0), 0)
+
+    def test_no_network_checks_after_failed_observation(self):
+        self.pending = True
+        self.worker["observe_reload"] = Mock(side_effect=ValueError)
+        self.fail_at("missing-feed", 1)
+        self.assertNotIn("https", self.station.history)
+        self.assertNotIn("resolve", self.station.history)
+
+    def test_pending_radio_timeout(self):
+        self.pending = True
+        self.worker["observe_reload"] = Mock(return_value=102100)
+        self.fail_at("activation-timeout", 1)
+        self.assertNotIn("launch", self.station.history)
+
+    def test_low_after_radio_even_with_confirmed_feed(self):
+        self.fail_at("low-after-radio", 1)
+        self.assertNotIn("launch", self.station.history)
+
+    def test_reload_sample_bounds(self):
+        w = self.worker
+        self.times = [101000, 101250, 101500]
+        w["timeleft"] = Mock(side_effect=[50, 49, 51])
+        w["time"].sleep = Mock()
+        self.assertEqual(w["observe_reload"](50, 100100), 101500)
+        self.assertEqual(w["time"].sleep.call_count, 2)
+        for stamp in (100090, 136110):
+            self.times = [stamp]
+            w["timeleft"] = Mock(return_value=60)
+            with self.assertRaises(ValueError):
+                w["observe_reload"](50, 100100)
+
+    def test_invalid_watchdog(self):
+        for value in ("0", "61", "-1", "+59", "42.0", "42 seconds", ""):
+            self.base.left.write_text(value)
+            with self.assertRaises(ValueError):
+                self.worker["timeleft"]()
+        self.base.left.write_text("49")
+        (self.worker["WATCHDOG"] / "state").write_text("inactive")
+        with self.assertRaises(ValueError):
+            self.worker["timeleft"]()
+
+    def test_handoff_bounds(self):
+        parse = self.worker["handoff"]
+        template = b"Watchdog seconds before=59 after=50 handoff="
+        for raw in (b"42", b"50"):
+            self.assertEqual(parse(template + raw), 50)
+        self.assertIsNone(parse(template + b"51"))
+        for raw in (b"41", b"61", b"0", b"42x", b"51\n" + template + b"51"):
+            with self.assertRaises(ValueError):
+                parse(template + raw)
+
+    def test_stalled_launch_deadline(self):
+        pending = Future()
+        old = signal.getsignal(signal.SIGALRM)
+        self.times = [120000]
+        with self.assertRaises(ValueError), self.worker["join_deadline"](pending, 100000):
+            signal.raise_signal(signal.SIGALRM)
+        self.assertEqual(signal.alarm(0), 0)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), old)
+
+    def test_feed_error_cannot_be_swallowed_by_station_poll(self):
+        pending = Future()
+        pending.set_exception(OSError())
+        self.times = [120000]
+        with self.assertRaises(ValueError), self.worker["join_deadline"](pending, 100000):
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            except OSError:
+                self.fail("Station could continue polling after observer failure")
+
+    def test_absolute_deadline_includes_activation(self):
+        self.times = [120500]
+        with patch.object(signal, "alarm") as alarm:
+            with self.worker["join_deadline"](Future(), 100000):
+                alarm.assert_called_once_with(15)
+            alarm.assert_called_with(0)
 
     def test_power(self):
         self.power = True

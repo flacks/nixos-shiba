@@ -3,6 +3,7 @@
 """Exercise station stop and restart on the installed root, optionally freezing tasks."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import os
 from pathlib import Path
@@ -99,11 +100,19 @@ THAWED = Path("/run/shiba-phosh-thawed")
 PHOSH = {"phosh-cycle": "--wifi-resume", "phosh-power-cycle": "--wifi-resume-power"}
 REJOIN = {"phosh-rejoin": "--wifi-cycles", "phosh-power-rejoin": "--wifi-cycles-power"}
 STANDBY = ("phosh-standby", "phosh-power-standby")
+FEED_WINDOW_MS = 36000
+EARLY_START_SECONDS = 42
+
+
+def timeleft():
+    require((WATCHDOG / "state").read_text().strip() == "active")
+    raw = (WATCHDOG / "timeleft").read_text().strip()
+    require(re.fullmatch(r"[1-9]|[1-5][0-9]|60", raw))
+    return int(raw)
 
 
 def watchdog():
-    require((WATCHDOG / "state").read_text().strip() == "active")
-    require(int((WATCHDOG / "timeleft").read_text()) >= 35)
+    require(timeleft() >= 35)
 
 
 def idle(station, number):
@@ -170,12 +179,60 @@ def thaw_timestamp(report, label=b"Thaw"):
     return milliseconds(line.removeprefix(marker + b"="))
 
 
-def phosh_freeze(station, script, mode, number, breakdown):
-    # The runner handles the display, storage checks and watchdog reload.
+def handoff(report):
+    line, = (line for line in report.split(b"\n") if b"Watchdog seconds" in line)
+    match = re.fullmatch(rb"Watchdog seconds before=([0-9]{2}) after=([0-9]{2}) handoff=([0-9]{2})", line)
+    require(match)
+    before, after, left = map(int, match.groups())
+    require(57 <= before <= 60 and 30 < after < before)
+    require(left <= 60 and (left > after or left >= EARLY_START_SECONDS))
+    # The after sample stays the reference across the handoff. A tick up
+    # relative to a later, lower sample would be a weaker test.
+    return after if left <= after else None
+
+
+def observe_reload(after, verified):
+    # PID 1 remains the sole feeder. Bound the entire observation from
+    # verification, including time already spent in the shell.
+    while True:
+        left = timeleft()
+        now = uptime()
+        require(verified <= now <= verified + FEED_WINDOW_MS)
+        if left > after:
+            require(left >= 35)
+            return now
+        time.sleep(0.25)
+
+
+@contextlib.contextmanager
+def join_deadline(pending, verified):
+    # Station launch and association have their own longer timeouts.
+    # They must not hide a missed feed. The worker runs on the main
+    # thread and has already disarmed its input timeout.
+    def expired(*_):
+        # An OSError would be swallowed by the station's association poll.
+        require(pending.done() and not pending.cancelled() and pending.exception() is None)
+
+    remaining = (verified + FEED_WINDOW_MS - uptime()) // 1000
+    require(remaining > 0)
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.alarm(remaining)
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def phosh_freeze(station, script, mode, number, detached):
+    # The detached worker can keep watching for the reload after thaw.
     # Pass neither the private input nor the station locks to its shell.
     idle(station, number)
     timed = mode in REJOIN
     options = [REJOIN[mode], str(number)] if timed else [PHOSH[mode]]
+    if detached:
+        require(timed)
+        options.append("--observe-reload")
     result = subprocess.run(
         ["systemd-inhibit", "--what=handle-power-key", "--mode=block",
          "--who=shiba-keys", "--why=WiFi-resume", "bash", "-s", "--", *options],
@@ -186,10 +243,11 @@ def phosh_freeze(station, script, mode, number, breakdown):
     require((POWER / "pm_freeze_timeout").read_text().strip() == "20000")
     require(THAWED.is_dir() and not THAWED.is_symlink())
     if timed:
-        labels = (b"Thaw", b"Verified", b"Reload") if breakdown else (b"Thaw",)
+        labels = (b"Thaw", b"Verified", b"Handoff") if detached else (b"Thaw",)
         stamps = [thaw_timestamp(result.stdout, label) for label in labels]
         require(stamps == sorted(stamps))
-        return stamps
+        return stamps, handoff(result.stdout) if detached else None
+    return [], None
 
 
 def preflight(station, number, phosh):
@@ -240,20 +298,21 @@ def station_state(station, number, phosh):
     return index, original
 
 
-def radio(locks, script, data):
+def radio(locks, script, data, *, pending=False):
     # Reuse the worker's open file descriptions. The scripts verify
     # both descriptors and reassert the two locks before touching PCI.
     # Send TERM to the process group first so the driver's shell can
     # restore the firmware path and clear its private staging files.
-    subprocess.run(["timeout", "--kill-after=8s", "55s", "bash", "-c",
+    # While the feed is pending leave margin for cleanup even if the
+    # activation command times out. Keep the normal timeout after proof.
+    limit = 12 if pending else 55
+    subprocess.run(["timeout", "--kill-after=8s", f"{limit}s", "bash", "-c",
                     script, "shiba-freezer", *map(str, locks)],
-                   input=data, pass_fds=locks, check=True, timeout=65,
+                   input=data, pass_fds=locks, check=True, timeout=limit + 10,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def run_round(station, locks, number, phosh, scripts, data, *, expected=None):
-    frames, profile = data
-    timed = phosh in REJOIN
     index, original = station_state(station, number, phosh)
     detached = expected is not None
     if detached:
@@ -266,36 +325,67 @@ def run_round(station, locks, number, phosh, scripts, data, *, expected=None):
         radio(locks, scripts["stop"], b"")
         if phosh is None:
             freeze(station, number)
+            stamps, after = [], None
         else:
-            stamps = phosh_freeze(station, scripts["freezer"], phosh, number, detached)
-    if timed:
-        restart = uptime()
-        require(restart >= stamps[-1])
-        stamps.append(restart)
-    radio(locks, scripts["start"], frames)
-    if timed:
-        activated = uptime()
-        require(activated >= restart)
-        stamps.append(activated)
-    if phosh is not None:
-        require(not THAWED.exists() and not THAWED.is_symlink())
+            stamps, after = phosh_freeze(station, scripts["freezer"], phosh, number, detached)
+
+    with contextlib.ExitStack() as scope:
+        pending = None
+        if detached:
+            verified, observed = stamps[1:]
+            require(observed <= verified + FEED_WINDOW_MS)
+            left = timeleft()
+            if after is not None:
+                if left < EARLY_START_SECONDS or left > after:
+                    # The margin changed while the shell was exiting.
+                    observed = observe_reload(after, verified)
+                    left = timeleft()
+                else:
+                    executor = scope.enter_context(ThreadPoolExecutor(max_workers=1))
+                    pending = executor.submit(observe_reload, after, verified)
+            require(left >= 35)
+        if stamps:
+            stamps.append(uptime())
+            require(stamps[-1] >= stamps[-2])
+        if pending is not None:
+            # Leave the full 22 s activation timeout inside the feed window.
+            require(stamps[-1] - verified < FEED_WINDOW_MS - 22000)
+        radio(locks, scripts["start"], data[0], pending=pending is not None)
+        if stamps:
+            stamps.append(uptime())
+            require(stamps[-1] >= stamps[-2])
+        if phosh is not None:
+            require(not THAWED.exists() and not THAWED.is_symlink())
+        if pending is not None:
+            if pending.done() or timeleft() < 35:
+                observed = pending.result()
+            else:
+                scope.enter_context(join_deadline(pending, verified))
+        if detached:
+            watchdog()
+        join_station(station, data[1], index, original, stamps, detached)
+        if pending is not None:
+            observed = pending.result()
+    if stamps:
+        require(stamps == sorted(stamps))
+        intervals = [b - a for a, b in zip(stamps, stamps[1:])]
+        if detached:
+            intervals.extend([observed - stamps[0], left])
+        return b" ".join(str(value).encode() for value in intervals) + b"\n"
+
+
+def join_station(station, profile, index, original, stamps, detached):
     require(station["identity"]() != index)
     station["launch"](profile, online=True, boot=True)
     if detached:
         station["wait_for"](station["associated"], 60)
-        associated = uptime()
-        require(associated >= activated)
-        stamps.append(associated)
+        stamps.append(uptime())
     station["wait_for"](station["ready"], 60)
-    if timed:
-        ready = uptime()
-        require(ready >= stamps[-1])
-        stamps.append(ready)
+    if stamps:
+        stamps.append(uptime())
     require(station["identity"]() != index and invocation(station) != original)
     require(station["ONLINE"].is_file() and not station["CONFIG"].exists())
     station["guard_ssh"]()
-    if timed:
-        return b" ".join(str(b - a).encode() for a, b in zip(stamps, stamps[1:])) + b"\n"
 
 
 def public_script(path):

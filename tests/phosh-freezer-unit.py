@@ -295,6 +295,34 @@ wifi_cycles_good = dict(cycles_good, wifi_resume=four_radios)
 wifi_cycles_power_good = dict(resume_power_good, wifi_resume=four_radios)
 assert report(capture(WIFI_CYCLES), wifi_cycles=True) == wifi_cycles_good
 assert report(capture(WIFI_CYCLES_POWER), wifi_cycles_power=True) == wifi_cycles_power_good
+
+# Detached standby starts the first radio while PID 1's feed is still
+# pending. The next two wakes observe the reload before restarting.
+overlap = WIFI_CYCLES_POWER.copy()
+for n in range(3):
+    at = overlap.index(ping(44 + n, 150 + n * 30))
+    offset = n * 30
+    if n == 0:
+        overlap[at:at + 2] = [sample(136.5, 16.5), RESTART[0], overlap[at], sample(150.25, 0.25)]
+    else:
+        overlap[at + 1:at + 1] = [sample(150.25 + offset, 0.25), sample(150.5 + offset, 0.5)]
+early = dict(verify_ms=1500, reload_ms=0, guard_ms=250, radio_ms=3000, associate_ms=6200,
+             ipv4_ms=5250, feed_ms=15500, headroom_s=43)
+waited = dict(early, reload_ms=11000, feed_ms=12500, headroom_s=59)
+standby = dict(active=True, associated=True, ipv4=True, power=True, cycles=[early, waited, waited])
+assert report(capture(overlap), wifi_cycles_power=True, standby=standby) == wifi_cycles_power_good
+reject(overlap, wifi_cycles_power=True)
+reject(WIFI_RESUME_POWER, wifi_resume_power=True, standby=standby)
+for bad in (dict(power=False), dict(active=False), dict(cycles=[early]), dict(cycles=[None] * 3)):
+    reject(overlap, wifi_cycles_power=True, standby=dict(standby, **bad))
+for bad in (dict(feed_ms=True), dict(extra=0), dict(headroom_s=42), dict(guard_ms=400),
+            dict(feed_ms=15400), dict(feed_ms=37501), dict(feed_ms=100)):
+    reject(overlap, wifi_cycles_power=True,
+           standby=dict(standby, cycles=[dict(early, **bad), waited, waited]))
+for missing in (sample(136.5, 16.5), sample(150.25, 0.25), ping(44, 150)):
+    reject([s for s in overlap if s != missing], wifi_cycles_power=True, standby=standby)
+reject([sample(136.5, 18.5) if s == sample(136.5, 16.5) else s for s in overlap],
+       wifi_cycles_power=True, standby=dict(standby, cycles=[dict(early, headroom_s=41), waited, waited]))
 reject(WIFI_RESUME_POWER, wifi_resume_power=True, wifi_resume=True)
 reject(WIFI_RESUME_POWER, wifi_resume_power=True, power_wake=True)
 reject(WIFI_CYCLES, wifi_cycles=True, wifi_resume=True)
@@ -619,7 +647,12 @@ for bad in (sample(128, 8), sample(130, 11), sample(130, 31)):
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / PRIVATE
+    result_path = Path(tmp) / "standby.json"
+    result_path.write_text(json.dumps(standby))
+    observe = ["--wifi-cycles-power", "--standby-report", str(result_path)]
     for raw, flags, expected in (
+            (capture(overlap), observe, wifi_cycles_power_good),
+            (capture(WIFI_CYCLES_POWER), observe, None),
             (multi, [], good), (capture([PRIVATE] + TEST[:-1]), [], None),
             (capture([line.replace("valid=1", PRIVATE) for line in TEST]), [], None),
             (capture(SCSI), ["--scsi"], scsi_good), (capture(SCSI), ["--sc"], None),
