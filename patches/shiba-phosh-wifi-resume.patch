@@ -1,0 +1,55 @@
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -383,0 +384 @@
++	depends on !SHIBA_PHOSH_FREEZER_TEST || (SHIBA_PHOSH_IDLE_CYCLES_TEST && !SHIBA_PHOSH_THAW_PCIE_TEST)
+@@ -406 +407 @@
+-	depends on SHIBA_WLAN_CLIENT && !SHIBA_WLAN_CLIENT_PREFLIGHT && !SHIBA_WLAN_AWAKE_TEST
++	depends on SHIBA_WLAN_CLIENT && !SHIBA_WLAN_CLIENT_PREFLIGHT
+@@ -413 +414 @@
+-	  boot. Refuse Wi-Fi startup for this whole boot. Exercise the UFS
++	  boot. Only the dedicated radio tests permit Wi-Fi. Exercise the UFS
+@@ -506,0 +508,7 @@
++
++config SHIBA_PHOSH_WIFI_RESUME_TEST
++	def_bool SHIBA_PHOSH_IDLE_CYCLES_TEST && SHIBA_WLAN_AWAKE_TEST
++	help
++	  Combine the restartable radio with the powered Phosh test.
++	  Require a verified radio stop before freezing and permit one
++	  restart on the same host only after all three timer wakes.
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -69 +69 @@
+-#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++#if defined(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST) || defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)
+@@ -617 +617,3 @@
+-#if defined(CONFIG_SHIBA_RAM_WLAN_REPEAT) || defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
++#define SHIBA_RAM_LINK_CYCLES 2U
++#elif defined(CONFIG_SHIBA_RAM_WLAN_REPEAT) || defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
+@@ -794 +796 @@
+-#elif defined(CONFIG_SHIBA_PHOSH_FREEZER_TEST)
++#elif defined(CONFIG_SHIBA_PHOSH_FREEZER_TEST) && !defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)
+@@ -825 +827,5 @@
+-#if defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
++	/* The freezer drops h->lock while the host must remain off. */
++	if (!h->phosh_pcie_ready)
++		return -EBUSY;
++#elif defined(CONFIG_SHIBA_WLAN_FREEZER_TEST) || defined(CONFIG_SHIBA_RAM_WLAN_COMPARE)
+@@ -835,0 +842,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
++	h->phosh_pcie_ready = false;
++	dev_info(dev, "phosh Wi-Fi restart after thaw\n");
++#endif
+@@ -988 +998 @@
+-/* No cold start, including while the driver mutex is dropped for thaw. */
++/* Require the same idle state on both sides of the freezer. */
+@@ -990,0 +1001,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
++	return h->ram_stops == 1 && !h->ram_restarted && shiba_ram_host_idle(dev, h);
++#else
+@@ -997,0 +1011 @@
++#endif
+@@ -1053 +1067 @@
+-#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++#if defined(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST) || defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)

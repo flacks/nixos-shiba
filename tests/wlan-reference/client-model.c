@@ -990,7 +990,7 @@ static void test_radio(unsigned int cycle)
 		if (result == STALE_COUNT)
 			h.ram_restarted = cycle ^ 1;
 		if (result == EXHAUSTED)
-			h.ram_restarted = 8;
+			h.ram_restarted = SHIBA_RAM_LINK_CYCLES;
 #endif
 		if (result == LIVE_VECTOR)
 			writel(SHIBA_MSI_VECTOR, dbi + PCIE_MSI_INTR0_STATUS);
@@ -1190,9 +1190,14 @@ int main(void)
 	test_guards();
 #ifdef TEST_CLIENT
 #ifdef TEST_REPEAT
-	const unsigned int cycles = 8;
+	const unsigned int cycles = SHIBA_RAM_LINK_CYCLES;
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
+	static_assert(SHIBA_RAM_LINK_CYCLES == 2);
+#else
+	static_assert(SHIBA_RAM_LINK_CYCLES == 8);
+#endif
 
-	/* Even matching counters must not permit a ninth client. */
+	/* Even matching counters must not permit an extra client. */
 	prepare_claim(cycles);
 	assert(shiba_wlan_client_begin(&ep) < 0);
 	assert(!h.client && !h.client_driver && !h.lock && !writes);
@@ -1236,7 +1241,9 @@ int main(void)
 #ifdef TEST_RADIO
 	for (unsigned int cycle = 0; cycle < cycles; cycle++)
 		test_radio(cycle);
-#ifdef CONFIG_SHIBA_WLAN_AWAKE_TEST
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
+	const char *mode = "Phosh resume";
+#elif defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
 	const char *mode = "awake";
 #else
 	const char *mode = "RAM";

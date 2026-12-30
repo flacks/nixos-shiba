@@ -115,10 +115,16 @@ class Awake(unittest.TestCase):
         self.ops = self.base.write("ops")
         self.payload = wifi["activation"](self.base.args, client)[1]
 
-    def run_script(self, action, number=1, *, fault="", fail=False, locks=(), maps=MAPS, drain=DRAIN):
+    def run_script(self, action, number=1, *, fault="", fail=False, locks=(), maps=MAPS, drain=DRAIN,
+                   resume=False):
         guard = wifi["HELD_RADIO_GUARD" if locks else "RADIO_GUARD"]
         stage = wifi["activation_stage"](regdb, client) if action == "start" else ""
         command = awake["operation"](action, number, guard, stage, held=bool(locks))
+        if resume:
+            self.base.args.round = number
+            command, frames = wifi["awake_radio"]("awake-" + action, self.base.args, client, resume=True)
+            self.assertEqual(frames, self.payload if action == "start" else b"")
+            command = wifi["RESUME_BOOT"] + command
         command = command.replace(str(client.with_name("iw")), "iw")
         command = re.sub(r"(?<!\w)/(sys|run|proc|nix)(?=/|\))",
                          lambda m: str(self.root) + m[0], command)
@@ -197,6 +203,47 @@ class Awake(unittest.TestCase):
             self.relay("awake-start")
         self.base.get.assert_not_called()
         self.base.remote.assert_not_called()
+
+    def test_resume_relay(self):
+        config = self.root / "config"
+        added = (b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y\nCONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y\n"
+                 b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y\nCONFIG_SHIBA_PHOSH_FREEZER_TEST=y\n"
+                 b"CONFIG_PM_SLEEP=y\nCONFIG_FW_CACHE=y\nCONFIG_SHIBA_WLAN_MSI=y\n")
+        self.base.write(config, config.read_bytes() + added)
+        original = activation["notes"] + b"\0".join(PACKET_MARKERS)
+        self.base.write("Image", original)
+        with self.assertRaises(ValueError):
+            self.relay("awake-start")
+        self.base.write("Image", original + b"phosh Wi-Fi restart after thaw\n")
+        for n in (1, 2):
+            self.assertTrue(self.relay("awake-start", n)["activated"])
+            script = self.base.remote.call_args.args[0][-1]
+            self.assertIn("shiba.phosh_wifi_resume=1", script)
+            self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, n == 2)
+        for action in ("awake-start", "awake-stop", "cycle", "provision", "activate"):
+            with self.assertRaises(ValueError):
+                self.relay(action, 3)
+        self.base.get.assert_not_called()
+
+    def test_resume_needs_third_thaw(self):
+        self.run_script("start", resume=True, fail=True)
+        self.base.write("proc/cmdline", b"pcie_aspm=off shiba.phosh_wifi_resume=1 systemd.mask=shiba-wifi-boot.service\n")
+        self.run_script("start", resume=True)
+        self.run_script("stop", resume=True)
+        self.base.write(self.base.link.with_name("freezer_test"))
+        self.base.write("sys/power/state", b"\n")
+        self.base.write("sys/power/pm_freeze_timeout", b"20000\n")
+        self.run_script("start", 2, resume=True, fail=True)
+        token = self.base.mkdir("run/shiba-phosh-thawed")
+        self.run_script("start", 2, resume=True, fail=True)
+        with self.log.open("a") as stream:
+            stream.write("phosh freezer thawed host idle\n" * 2)
+            stream.write("phosh idle cycle=3 begin\nphosh freezer thawed host idle\n")
+        self.run_script("start", 2, resume=True)
+        self.assertFalse(token.exists())
+        self.run_script("stop", 2, resume=True)
+        self.assertEqual(self.ops.read_text().split(),
+                         ["bind", "start", "US", "release", "stop", "restart", "US", "release", "stop"])
 
     def test_repeat(self):
         for n in range(1, 9):

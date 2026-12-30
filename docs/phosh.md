@@ -1474,6 +1474,122 @@ Both returns to slot B restored automatic unlock, Phosh and Wi-Fi.
 The installed profile, slot flags and all 36 boot ranges matched
 the pre-test checks.
 
+### Restarting a connected station around Phosh idle
+
+The Wi-Fi resume trial starts the station before the first sleep.
+It disconnects, stops the driver and powers down the link, runs three
+timer cycles with the radio off, then trains the same PCIe host again.
+The workstation coordinates the steps over USB with Phosh locked.
+Use the [post-wake Wi-Fi setup](#starting-wi-fi-after-three-phosh-wakes),
+including the saved workstation profile, local iperf3 peer, USB checks,
+serial capture and recovery image. Keep the Pixel connected throughout.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/wlan-awake.py
+python3 -IB tests/wlan-client.py "$linux"
+python3 -IB tests/phosh-freezer-host.py "$linux"
+python3 -IB tests/phosh-freezer-runner.py
+python3 -IB tests/phosh-freezer-unit.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshWifiResumeKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-wifi-resume "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-wifi-resume --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-wifi-resume.img"
+```
+
+Boot the temporary image over USB. Verify the kernel and USB peer,
+the masked station boot service, the empty PCI bus and the locked
+Phosh session. The following commands assume a US test location.
+Supply `peer` as the local iperf3 server's IPv4 address. Stop on the
+first failed check and return to the installed system before retrying.
+
+```bash
+resume_station() {
+  python3 -IB tools/shiba-wifi.py run "$@" --kernel "$kernel" --tools "$tools"
+}
+start_radio() {
+  resume_station awake-start --round "$1" --country US \
+    --firmware "$private/firmware" --regdb "$regdb"
+  resume_station online
+}
+check_radio() {
+  "${phone[@]}" 'resolvectl query --interface=wlan0 github.com >/dev/null &&
+    curl --interface wlan0 --connect-timeout 8 --max-time 15 -fsSI https://github.com >/dev/null'
+  printf '%s\n' "$peer" | resume_station traffic
+}
+stop_radio() {
+  resume_station stop
+  resume_station awake-stop --round "$1"
+}
+
+start_radio 1
+check_radio
+stop_radio 1
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=WiFi-resume bash -s -- --wifi-resume' \
+  < tools/shiba-phosh-freezer.sh
+start_radio 2
+check_radio
+resume_station reconnect
+check_radio
+stop_radio 2
+python3 -IB tests/phosh-freezer.py --wifi-resume "$capture"
+```
+
+The restartable driver reports packet ownership, DMA map and unmap
+counts, driver release, interrupt teardown and host stop. Read
+`ram_idle` only after stopping the host. It must report 1 before
+the first freeze and after each thaw, then 2 after the final stop.
+A failure leaves no path to a third radio start. The kernel blocks
+restarts while the freezer has dropped the host mutex. The workstation
+also waits for the final watchdog feed and storage checks before
+sending firmware for the second start.
+
+#### Connected station results
+
+Two USB boots of the [restartable kernel](https://git.4ray.co/jean/linux-shiba/commit/49a10f6dc9ebf27d68d6f7f224b52c10198ddde1)
+each completed three timer wakes. Linux returned in 7.016–7.244 seconds
+and restored all 13 masked interrupts each time. No UFS commands ran
+while frozen. Phosh stayed locked and the same Phosh and wvkbd
+processes survived both radio starts on each boot.
+
+Each row covers four seconds per direction over Wi-Fi. Rates are
+in Mbit/s from the Pixel's perspective. DNS and HTTPS also passed
+on each connection.
+
+| USB boot | Connection | Send | Receive |
+| --- | --- | ---: | ---: |
+| First | Before sleep | 410.7 | 438.1 |
+| First | After restart | 368.0 | 421.5 |
+| First | After forced reconnect | 441.0 | 322.4 |
+| Repeat | Before sleep | 397.0 | 412.8 |
+| Repeat | After restart | 432.2 | 420.4 |
+| Repeat | After forced reconnect | 378.8 | 439.2 |
+
+No interface error or drop counter increased during a transfer.
+Between the last two transfers on each boot, the transmit drop
+counter rose by two packets on the first boot and one on the repeat.
+On the repeat, samples immediately before and after the forced
+reconnect placed the increase inside that interval.
+
+All four radio stops balanced DMA maps and unmaps and released the
+interrupt receiver and host. USB stayed enumerated. Both boots
+passed a 256 KiB write, fsync and direct readback after the last
+stop. The station disconnected before the first idle cycle and
+rejoined after the third. This test does not measure battery drain
+or preserve an association during sleep.
+
+Both returns to installed B restored automatic unlock, Phosh and
+Wi-Fi. All 36 boot ranges matched. The same traffic check on B
+measured 659.0 Mbit/s send and 866.9 receive after the first run,
+then 806.6 send and 886.9 receive after the repeat. The USB boots
+already had lower throughput before the first sleep, so the gap
+between builds cannot be attributed to suspend alone.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

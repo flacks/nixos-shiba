@@ -246,13 +246,21 @@ test "$(cat "$port/driver_override")" = shiba-wlan-host
 test -w "$port/freezer_test"
 test -z "$(cat /sys/power/state)"
 test "$(cat /sys/power/pm_freeze_timeout)" = 20000
-test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_wifi(=|$)')" = shiba.phosh_thaw_wifi=1
 tr ' ' '\n' </proc/cmdline | grep -Fxq systemd.mask=shiba-wifi-boot.service
 test "$(dmesg | grep -Fc 'phosh freezer thawed host idle')" = 3
 test "$(dmesg | grep -Fc 'phosh idle cycle=3 begin')" = 1
 test "$(stat -c %u:%a /run/shiba-phosh-thawed)" = 0:700
 test -d /run/shiba-phosh-thawed
 test ! -L /run/shiba-phosh-thawed
+"""
+
+THAW_START = THAW_BOUND + r"""
+test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_wifi(=|$)')" = shiba.phosh_thaw_wifi=1
+"""
+
+RESUME_BOOT = r"""
+test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_resume(=|$)')" = shiba.phosh_wifi_resume=1
+tr ' ' '\n' </proc/cmdline | grep -Fxq systemd.mask=shiba-wifi-boot.service
 """
 
 ACTIVATE = r"""@BINDING@
@@ -344,7 +352,7 @@ def activation_stage(regdb, client):
 
 def activation_script(regdb, client, *, thaw=False):
     # Only the three-cycle trial has an existing, verified binding.
-    script = ACTIVATE.replace("@BINDING@\n", THAW_BOUND if thaw else UNBOUND)
+    script = ACTIVATE.replace("@BINDING@\n", THAW_START if thaw else UNBOUND)
     script = script.replace("@PROBE@\n", "rmdir /run/shiba-phosh-thawed\n" if thaw else PROBE)
     return script.replace("@FIRMWARE@\n", activation_stage(regdb, client))
 
@@ -366,12 +374,17 @@ def activation(args, client, *, thaw=False):
     return activation_script(args.regdb, client, thaw=thaw), activation_frames(args)
 
 
-def awake_radio(action, args, client):
+def awake_radio(action, args, client, *, resume=False):
     name = Path(__file__).resolve().with_name("shiba-wlan-awake.py")
     operation = runpy.run_path(str(name))["operation"]
     start = action == "awake-start"
     stage = activation_stage(args.regdb, client) if start else ""
-    script = operation(action.removeprefix("awake-"), args.round, RADIO_GUARD, stage)
+    guard = RADIO_GUARD
+    if resume and start and args.round == 2:
+        # Both locks are held. Consume proof of the last watchdog and
+        # storage checks before staging any private files for the restart.
+        guard += THAW_BOUND + "rmdir /run/shiba-phosh-thawed\n"
+    script = operation(action.removeprefix("awake-"), args.round, guard, stage)
     return script, activation_frames(args) if start else b""
 
 
@@ -640,6 +653,18 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         raise ValueError
     awake = b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y" in config.splitlines()
     thaw = b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y" in config.splitlines()
+    resume = b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y" in config.splitlines()
+    if resume:
+        required = {b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y", b"CONFIG_SHIBA_PHOSH_FREEZER_TEST=y",
+                    b"CONFIG_PM_SLEEP=y", b"CONFIG_FW_CACHE=y", b"CONFIG_SHIBA_WLAN_MSI=y"}
+        denied = {b"CONFIG_SUSPEND=y", b"CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=y",
+                  b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y"}
+        if (not awake or not required.issubset(config.splitlines()) or denied.intersection(config.splitlines())
+                or action not in AWAKE + START + ("status", "traffic", "reconnect", "stop")
+                or (action in AWAKE and args.round not in (1, 2))):
+            raise ValueError
+    elif awake and b"CONFIG_PM_SLEEP=y" in config.splitlines():
+        raise ValueError
     if thaw or action in THAW:
         if not thaw or awake or action not in THAW + START + ("status", "traffic", "reconnect", "stop"):
             raise ValueError
@@ -668,6 +693,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     guard = (f'set -eu\ntest "$(cat /proc/sys/kernel/random/boot_id)" = {current}\n'
              f'test "$(sha256sum {client} | cut -d" " -f1)" = '
              f'{hashlib.sha256(client.read_bytes()).hexdigest()}\n')
+    if resume:
+        guard += RESUME_BOOT
     if action in START:
         if awake:
             guard += 'test ! -e /run/shiba-station/awake-attempt\n'
@@ -679,6 +706,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if len(notes) != 84 or image.count(notes) != 1:
         raise ValueError
     if thaw and image.count(b"phosh Wi-Fi client accepted after thaw\n") != 1:
+        raise ValueError
+    if image.count(b"phosh Wi-Fi restart after thaw\n") != int(resume):
         raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1
@@ -733,7 +762,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if any(status.values()):
             raise ValueError
         if action in AWAKE:
-            script, payload = awake_radio(action, args, client)
+            script, payload = awake_radio(action, args, client, resume=resume)
         else:
             if action in ("activate", "thaw-start"):
                 script, payload = activation(args, client, thaw=thaw)

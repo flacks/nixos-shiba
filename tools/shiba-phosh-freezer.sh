@@ -16,12 +16,15 @@ power_wake=0
 idle_cycles=0
 thaw_pcie=0
 thaw_wifi=0
+wifi_resume=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
-        --idle-cycles) idle_cycles=1 ;&
+        --idle-cycles|--wifi-resume)
+            if [[ $1 == --wifi-resume ]]; then wifi_resume=1; fi
+            idle_cycles=1 ;&
         --power-wake) power_wake=1 ;&
         --idle-loop) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
@@ -116,6 +119,16 @@ if ((thaw_wifi)); then
     [[ ! -e /run/shiba-phosh-thawed && ! -L /run/shiba-phosh-thawed ]]
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_wifi(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((wifi_resume)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_resume(=|$)') == shiba.phosh_wifi_resume=1 ]]
+    for setting in SHIBA_PHOSH_WIFI_RESUME_TEST SHIBA_WLAN_AWAKE_TEST SHIBA_WLAN_MSI; do
+        [[ $(grep "^CONFIG_$setting=" <<<"$config") == "CONFIG_$setting=y" ]]
+    done
+    [[ ! -e /run/shiba-phosh-thawed && ! -L /run/shiba-phosh-thawed ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_resume(=|$)' >/dev/null ||
+     grep -Eq '^CONFIG_(SHIBA_PHOSH_WIFI_RESUME_TEST|SHIBA_WLAN_AWAKE_TEST)=' <<<"$config"; then
     exit 1
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
@@ -235,6 +248,12 @@ guard() {
     [[ $(systemctl is-system-running) == running ]]
     [[ $(systemctl show -p LoadState --value shiba-wifi-boot.service) == masked ]]
     [[ ! -e /sys/class/net/wlan0 && ! -e /run/shiba-station/online ]]
+    if ((wifi_resume)); then
+        [[ $port/driver -ef $driver && $(<"$port/driver_override") == shiba-wlan-host ]]
+        [[ ! -e /sys/bus/pci/drivers/pcieh && ! -e /run/shiba-station/awake-attempt ]]
+        [[ ! -e /run/shiba-station/ifindex && $(<"$port/ram_idle") == 1 ]]
+        awk '/shiba-wlan-msi/ {exit 1}' /proc/interrupts
+    fi
     [[ -d /sys/bus/pci/devices ]]
     if compgen -G '/sys/bus/pci/devices/*' >/dev/null; then
         exit 1
@@ -271,12 +290,13 @@ guard
 if ((scsi)); then
     scsi_inventory
 fi
-# The normal station service also binds the platform driver. With it
-# masked we need just the explicit channel 1 probe before freezing.
-[[ -d $driver && ! -e $port/driver && ! -L $port/driver ]]
-[[ $(<"$port/driver_override") == '(null)' && $(<"$port/waiting_for_supplier") == 0 ]]
-printf 'shiba-wlan-host\n' >"$port/driver_override"
-printf '13120000.pcie\n' >/sys/bus/platform/drivers_probe
+# The radio restart test keeps the binding which proved the first stop.
+if ((!wifi_resume)); then
+    [[ -d $driver && ! -e $port/driver && ! -L $port/driver ]]
+    [[ $(<"$port/driver_override") == '(null)' && $(<"$port/waiting_for_supplier") == 0 ]]
+    printf 'shiba-wlan-host\n' >"$port/driver_override"
+    printf '13120000.pcie\n' >/sys/bus/platform/drivers_probe
+fi
 [[ $port/driver -ef $driver && -w $endpoint ]]
 if ((power_wake)); then
     # Require an already locked session. Lock can itself blank the
@@ -491,9 +511,9 @@ if ((idle_cycles)); then
     run_cycle 2
     run_cycle 3
 fi
-if ((thaw_wifi)); then
+if ((thaw_wifi || wifi_resume)); then
     # The workstation supplies the private inputs separately. Leave
-    # enumeration to thaw-start, only after the final watchdog check.
+    # enumeration to the radio helper after the final watchdog check.
     guard
     scsi_inventory
     cycle_guard

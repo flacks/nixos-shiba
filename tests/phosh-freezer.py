@@ -24,6 +24,7 @@ POWER_FLAG = "shiba.phosh_power_wake=1"
 CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
 THAW_FLAG = "shiba.phosh_thaw_pcie=1"
 WIFI_FLAG = "shiba.phosh_thaw_wifi=1"
+RESUME_FLAG = "shiba.phosh_wifi_resume=1"
 POWER_RECORD = re.compile(r"PM: shiba-dpm: power_irq=([1-9][0-9]{0,9}) entered=1 fallback=([01]) "
                           r"returned_us=([1-9][0-9]{5,6}) masked=([1-9][0-9]{0,4})")
 IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
@@ -47,7 +48,8 @@ KERNEL = "Linux version 7.3.11-shiba-mobile-root1"
 DRIVER = "shiba-wlan-host 13120000.pcie: "
 HOST = DRIVER + "phosh freezer "
 CYCLE = DRIVER + "phosh idle cycle="
-PCIE = re.compile(r"phosh PCIe|MSI receiver|BCM4398 online|phosh Wi-Fi|shiba wlan:", re.I)
+PCIE = re.compile(r"phosh PCIe|MSI receiver|BCM4398 online|phosh Wi-Fi|shiba wlan:|"
+                  r"\.pcie: (?:radio |restart )|station endpoint PME", re.I)
 PCIE_SEQUENCE = [DRIVER + event for event in (
     "phosh PCIe start after thaw",
     "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0",
@@ -57,13 +59,28 @@ PCIE_SEQUENCE = [DRIVER + event for event in (
 )]
 # Normal DHD probes synchronously inside activation. PCI removal drains
 # the client during stop, without the RAM-only "radio released" message.
-WIFI_SEQUENCE = PCIE_SEQUENCE[:3] + [
+ACTIVATION = [
     "shiba wlan: activation started",
-    DRIVER + "phosh Wi-Fi client accepted after thaw",
     "shiba wlan: starting firmware",
     "shiba wlan: firmware country verified",
     "shiba wlan: activation complete",
-] + PCIE_SEQUENCE[3:]
+]
+WIFI_SEQUENCE = (PCIE_SEQUENCE[:3] + ACTIVATION[:1] + [DRIVER + "phosh Wi-Fi client accepted after thaw"]
+                 + ACTIVATION[1:] + PCIE_SEQUENCE[3:])
+RESTART = [DRIVER + event for event in (
+    "phosh Wi-Fi restart after thaw",
+    "restart isolated bypass=4c1",
+    "restart level pmu=4c1",
+    "restart PMA wake requested",
+    "restart PMU sample=0 value=401",
+    "restart PMU sample=1 value=401",
+    "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1",
+)]
+U32 = r"(0|[1-9][0-9]{0,9})"
+PKTID = re.compile(rf"shiba wlan: pktid map=(ctrl|rx|tx) posted={U32} returned={U32} reclaimed={U32} errors=0")
+BATCH = re.compile(rf"shiba wlan: rx batch mapped={U32} empty={U32} tail={U32}")
+DRAIN = re.compile(rf"shiba wlan: packet drain refs=1 packets=(0|-?[1-9][0-9]{{0,9}}) pool={U32} pending=0 "
+                   r"maps=([1-9][0-9]{0,18}) unmaps=([1-9][0-9]{0,18}) tx_bytes=0 bidir_bytes=0 errors=0")
 PING = "SHIBA_WDT_PING_WRITE"
 SAMPLE = "SHIBA_WDT_SAMPLE"
 HANDOFF = "watchdog: watchdog0: watchdog did not stop!"
@@ -71,7 +88,7 @@ FAILURE = re.compile(
     r"Kernel panic|Internal error:|WARNING: CPU:|\bOops:|\bBUG[ :]|Call trace:|"
     r"I/O error|EXT4-fs (?:error|warning)|(?:ufs|scsi).*(?:timed out|failed|error:)|"
     r"watchdog.*(?:expired|did not stop)|PM: suspend (?:entry|exit)|"
-    r"task freezer cycle=|13120000\.pcie: (?:radio |restart )|"
+    r"task freezer cycle=|"
     r"Resources present before probing|"
     r"\bdhd(?:\b|_).*(?:activation|firmware|radio)|"
     r"\b(?:pinned|quarantine(?:d)?)\b|"
@@ -96,7 +113,7 @@ def require(condition, reason):
 
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
          idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
-         thaw_wifi=False):
+         thaw_wifi=False, wifi_resume=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -113,9 +130,10 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
-    require(sum((power_wake, power_timeout, idle_cycles, thaw_pcie, thaw_wifi)) <= 1, "Ambiguous Power outcome")
+    require(sum((power_wake, power_timeout, idle_cycles, thaw_pcie, thaw_wifi, wifi_resume)) <= 1,
+            "Ambiguous Power outcome")
     thaw_pcie = thaw_pcie or thaw_wifi
-    idle_cycles = idle_cycles or thaw_pcie
+    idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
@@ -126,7 +144,7 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
                            (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
                            (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles), (THAW_FLAG, thaw_pcie),
-                           (WIFI_FLAG, thaw_wifi)):
+                           (WIFI_FLAG, thaw_wifi), (RESUME_FLAG, wifi_resume)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
@@ -228,13 +246,13 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
 
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
            idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
-           thaw_wifi=False):
+           thaw_wifi=False, wifi_resume=False):
     lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
                       noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
                       power_wake=power_wake, power_timeout=power_timeout,
-                      idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi)
+                      idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi, wifi_resume=wifi_resume)
     thaw_pcie = thaw_pcie or thaw_wifi
-    idle_cycles = idle_cycles or thaw_pcie
+    idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
@@ -246,9 +264,10 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     pcie = [(i, line) for i, line in enumerate(lines) if PCIE.search(line)]
-    sequence = WIFI_SEQUENCE if thaw_wifi else PCIE_SEQUENCE
-    require([line for _, line in pcie] == (sequence if thaw_pcie else []),
-            "Unexpected PCIe or Wi-Fi event or incomplete cold start and stop")
+    if not wifi_resume:
+        sequence = WIFI_SEQUENCE if thaw_wifi else PCIE_SEQUENCE
+        require([line for _, line in pcie] == (sequence if thaw_pcie else []),
+                "Unexpected PCIe or Wi-Fi event or incomplete cold start and stop")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
     expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + irq_timer + idle_loop + power
     count = 3 if idle_cycles else 1
@@ -289,7 +308,68 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     if thaw_wifi:
         result["thaw_wifi"] = dict(activations=1, client_accepted=True, firmware_started=True,
                                    country_verified=True)
+    if wifi_resume:
+        result["wifi_resume"] = check_wifi_resume(lines, pcie, watchdogs, cmd, records[0][0], records[-1][0])
     return result
+
+
+def check_packet_drain(events):
+    # Match the awake runner's accounting rules without fixing traffic volumes.
+    def pktid(index, name):
+        match = PKTID.fullmatch(events[index])
+        require(match and match[1] == name, "Missing or out-of-order packet ID report")
+        posted, returned, reclaimed = map(int, match.groups()[1:])
+        require(posted == returned + reclaimed < 2**32 and (posted or name == "tx"),
+                "Unbalanced packet IDs")
+        return posted, returned
+
+    pktid(0, "ctrl")
+    posted, returned = pktid(2, "rx")
+    pktid(3, "tx")
+    batch = BATCH.fullmatch(events[1])
+    require(batch, "Missing RX batch cleanup")
+    mapped, empty, tail = map(int, batch.groups())
+    used = mapped - empty - tail
+    # A failed two-buffer aggregate may return one RX ID during rollback.
+    rollback = posted - used
+    require(0 < mapped < 2**32 and used >= 0 and (not tail or used) and
+            0 <= rollback <= min(returned, empty // 2 + tail // 2), "Invalid RX batch rollback")
+    drain = DRAIN.fullmatch(events[4])
+    require(drain, "Missing or incomplete packet drain")
+    packets, pool, maps, unmaps = map(int, drain.groups())
+    require(-2**31 <= packets < 2**31 and pool < 2**32 and maps == unmaps < 2**63,
+            "Invalid packet accounting or unbalanced DMA mappings")
+    return maps
+
+
+def radio_lifetime(events, number):
+    start = PCIE_SEQUENCE[1:3] + ACTIVATION
+    stop = ["shiba wlan: radio released", PCIE_SEQUENCE[3],
+            DRIVER + f"radio cycle={number} irq=1 drained=1 restored=1"]
+    require(events[:len(start)] == start and events[-len(stop):] == stop, "Incomplete radio lifetime")
+    reports = events[len(start):-len(stop)]
+    ack = f"shiba-wlan-pcie: station endpoint PME acknowledged cycle={number}"
+    acknowledged = reports[-1:] == [ack]
+    require(len(reports) == 5 + acknowledged, "Unexpected packet drain or PME reports")
+    return check_packet_drain(reports[:5]), acknowledged
+
+
+def check_wifi_resume(lines, pcie, watchdogs, cmd, begin, thaw):
+    before = [(i, line) for i, line in pcie if i < begin]
+    after = [(i, line) for i, line in pcie if i > thaw]
+    require(before and after and len(before) + len(after) == len(pcie) and cmd < before[0][0],
+            "Expected radio operation only before and after the freezer")
+    require(any(before[-1][0] < i < begin and tag == SAMPLE for i, tag, _ in watchdogs),
+            "First radio stop must precede the freezer watchdog sample")
+    require(not any(FAULT.search(line) for line in lines[before[0][0]:begin] if "SHIBA_WDT_" not in line),
+            "Error before the freezer")
+    first_maps, first_ack = radio_lifetime([line for _, line in before], 1)
+    check_thaw(lines, watchdogs, thaw, after[0][0], end=after[-1][0])
+    events = [line for _, line in after]
+    require(events[:len(RESTART)] == RESTART, "Missing or invalid PCIe restart after thaw")
+    second_maps, second_ack = radio_lifetime(events[len(RESTART):], 2)
+    return dict(cold_starts=1, restarts=1, activations=2, country_checks=2, radio_releases=2,
+                msi_restores=2, dma_maps=[first_maps, second_maps], pme_acks=first_ack + second_ack)
 
 
 def check_thaw(lines, watchdogs, thaw, marker, *, end=None):
@@ -466,6 +546,7 @@ if __name__ == "__main__":
     profile.add_argument("--idle-cycles", action="store_true", help="Require three consecutive timer fallbacks")
     profile.add_argument("--thaw-pcie", action="store_true", help="Require PCIe start and stop after three fallbacks")
     profile.add_argument("--thaw-wifi", action="store_true", help="Require Wi-Fi activation after three fallbacks")
+    profile.add_argument("--wifi-resume", action="store_true", help="Require radio stop before and restart after idle")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
@@ -473,7 +554,8 @@ if __name__ == "__main__":
                                 devpm=args.devpm, late=args.late, noirq=args.noirq, irq_timer=args.irq_timer,
                                 idle_loop=args.idle_loop, power_wake=args.power_wake,
                                 power_timeout=args.power_timeout, idle_cycles=args.idle_cycles,
-                                thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi),
+                                thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,
+                                wifi_resume=args.wifi_resume),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

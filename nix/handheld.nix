@@ -297,6 +297,21 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --thaw-wifi wlan-keys.config .config
     '';
   });
+  # Keep the same PM list walks, with one station lifetime on each side.
+  stablePhoshWifiResumeKernel = stablePhoshIdleCyclesKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-resume";
+    postPatch = old.postPatch + (import ../pkgs/bcm4398/awake.nix) + ''
+      patch -d "$target" -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-firmware-preflight.patch}
+    '';
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-thaw-pcie.patch}
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-thaw-wifi.patch}
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wifi-resume.patch}
+      bash scripts/config --enable SHIBA_WLAN_AWAKE_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --wifi-resume wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

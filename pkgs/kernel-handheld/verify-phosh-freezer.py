@@ -6,7 +6,7 @@ import sys
 
 def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
                 irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
-                thaw_wifi=False):
+                thaw_wifi=False, wifi_resume=False):
     lines = config.splitlines(keepends=True)
     options = [b"CONFIG_SHIBA_PHOSH_FREEZER_TEST", b"CONFIG_SHIBA_UFS_FREEZER_TEST", b"CONFIG_FREEZER"]
     if scsi:
@@ -53,6 +53,10 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
         if not thaw_pcie:
             raise ValueError("Unexpected v4 settings: Wi-Fi after thaw requires the PCIe test")
         options.append(b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST")
+    if wifi_resume:
+        if not idle_cycles or thaw_pcie:
+            raise ValueError("Unexpected v4 settings: Wi-Fi resume requires idle cycles without the PCIe test")
+        options.extend([b"CONFIG_SHIBA_WLAN_AWAKE_TEST", b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST"])
     for option in options:
         values = [line for line in lines if line.startswith(option + b"=")]
         if values != [option + b"=y\n"]:
@@ -62,9 +66,10 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
 
 
 if __name__ == "__main__":
+    wifi_resume = sys.argv[1:2] == ["--wifi-resume"]
     thaw_wifi = sys.argv[1:2] == ["--thaw-wifi"]
     thaw_pcie = thaw_wifi or sys.argv[1:2] == ["--thaw-pcie"]
-    idle_cycles = thaw_pcie or sys.argv[1:2] == ["--idle-cycles"]
+    idle_cycles = wifi_resume or thaw_pcie or sys.argv[1:2] == ["--idle-cycles"]
     power_wake = idle_cycles or sys.argv[1:2] == ["--power-wake"]
     idle_loop = power_wake or sys.argv[1:2] == ["--idle-loop"]
     irq_timer = idle_loop or sys.argv[1:2] == ["--irq-timer"]
@@ -78,6 +83,6 @@ if __name__ == "__main__":
     stripped = keys_config(Path(candidate).read_bytes(), scsi=scsi, prepare=prepare,
                            devpm=devpm, late=late, noirq=noirq, irq_timer=irq_timer,
                            idle_loop=idle_loop, power_wake=power_wake, idle_cycles=idle_cycles,
-                           thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi).splitlines()
+                           thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi, wifi_resume=wifi_resume).splitlines()
     if [v for v in stripped if v.startswith(b"CONFIG_")] != [v for v in baseline if v.startswith(b"CONFIG_")]:
         raise ValueError("Unexpected v4 settings: changed the installed side-key client")

@@ -91,6 +91,7 @@ POWER_FLAG = "shiba.phosh_power_wake=1"
 CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
 THAW_FLAG = "shiba.phosh_thaw_pcie=1"
 WIFI_FLAG = "shiba.phosh_thaw_wifi=1"
+RESUME_FLAG = "shiba.phosh_wifi_resume=1"
 CYCLE = "shiba-wlan-host 13120000.pcie: phosh idle cycle="
 
 
@@ -134,6 +135,36 @@ ACTIVATION = [
     "shiba wlan: activation complete",
 ]
 WIFI = [BANNER, THAW[1] + " " + WIFI_FLAG] + THAW[2:-2] + ACTIVATION + THAW[-2:]
+RESTART = ["shiba-wlan-host 13120000.pcie: " + event for event in (
+    "phosh Wi-Fi restart after thaw",
+    "restart isolated bypass=4c1",
+    "restart level pmu=4c1",
+    "restart PMA wake requested",
+    "restart PMU sample=0 value=401",
+    "restart PMU sample=1 value=401",
+    "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1",
+)]
+START = PCIE[1:3] + ACTIVATION[:1] + ACTIVATION[2:]
+PACKETS = [
+    "shiba wlan: pktid map=ctrl posted=79 returned=52 reclaimed=27 errors=0",
+    "shiba wlan: rx batch mapped=2050 empty=1 tail=2",
+    "shiba wlan: pktid map=rx posted=2048 returned=1 reclaimed=2047 errors=0",
+    "shiba wlan: pktid map=tx posted=0 returned=0 reclaimed=0 errors=0",
+    "shiba wlan: packet drain refs=1 packets=-5 pool=1024 pending=0 maps=3456 unmaps=3456 "
+    "tx_bytes=0 bidir_bytes=0 errors=0",
+]
+PME = "shiba-wlan-pcie: station endpoint PME acknowledged cycle="
+
+
+def radio(n):
+    packets = [line.replace("3456", "8192") if n == 2 else line for line in PACKETS]
+    return START + packets + [
+        "shiba wlan: radio released", PCIE[-2],
+        f"shiba-wlan-host 13120000.pcie: radio cycle={n} irq=1 drained=1 restored=1",
+    ]
+
+
+WIFI_RESUME = [BANNER, CYCLES[1] + " " + RESUME_FLAG, CYCLES[2]] + radio(1) + CYCLES[3:] + RESTART + radio(2)
 
 
 def capture(lines):
@@ -225,16 +256,21 @@ wifi_good = dict(cycles_good, thaw_pcie=dict(thaw_good["thaw_pcie"], bus_master=
                  thaw_wifi=dict(activations=1, client_accepted=True, firmware_started=True,
                                 country_verified=True))
 assert report(capture(WIFI), thaw_wifi=True) == wifi_good
+resume_good = dict(cycles_good, wifi_resume=dict(cold_starts=1, restarts=1, activations=2,
+                                                country_checks=2, radio_releases=2, msi_restores=2,
+                                                dma_maps=[3456, 8192], pme_acks=0))
+assert report(capture(WIFI_RESUME), wifi_resume=True) == resume_good
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
             (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
             (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT),
-            (dict(idle_cycles=True), CYCLES), (dict(thaw_pcie=True), THAW), (dict(thaw_wifi=True), WIFI)]
+            (dict(idle_cycles=True), CYCLES), (dict(thaw_pcie=True), THAW), (dict(thaw_wifi=True), WIFI),
+            (dict(wifi_resume=True), WIFI_RESUME)]
 for profile, run in profiles:
-    for radio in (*ACTIVATION, "DHD: starting firmware",
+    for event in (*ACTIVATION, "DHD: starting firmware",
                   "shiba-wlan-host 13120000.pcie: radio cycle=1 irq=1 drained=1 restored=1"):
-        reject(run + [radio], **profile)
-    for marker in PCIE:
+        reject(run + [event], **profile)
+    for marker in PCIE + RESTART + [PME + "1"]:
         reject(run + [marker], **profile)
     for _, other in profiles:
         if other != run:
@@ -245,7 +281,8 @@ for profile, run in profiles:
     for i in range(len(run)):
         reject(run[:i] + run[i + 1:], **profile)
         reject(run[:i + 1] + run[i:], **profile)
-        if i:
+        # The first PID 1 reload can interleave with radio setup.
+        if i and not (run is WIFI_RESUME and i == 3):
             reject(run[:i - 1] + [run[i], run[i - 1]] + run[i + 1:], **profile)
 for bad in ("shiba.phosh_scsi=0", SCSI_FLAG + " " + SCSI_FLAG, SCSI_FLAG + "0", "shiba.phosh_scsi"):
     reject([BANNER, CMD + " " + bad] + SCSI[2:], scsi=True)
@@ -408,6 +445,43 @@ for old, new in (("13120000", "13120001"), ("client accepted", "client rejected"
 normal_wifi = NORMAL[:2] + PCIE[1:3] + ACTIVATION[:1] + ACTIVATION[2:] + PCIE[-2:-1]
 assert report(capture(normal_wifi + WIFI[:activate] + enumeration + WIFI[activate:] + exitrd + normal_wifi),
               thaw_wifi=True) == wifi_good
+reject(WIFI_RESUME, wifi_resume=True, idle_cycles=True)
+for flag in ("", "shiba.phosh_wifi_resume", "shiba.phosh_wifi_resume=0",
+             RESUME_FLAG + " " + RESUME_FLAG, RESUME_FLAG + " " + THAW_FLAG, RESUME_FLAG + " " + WIFI_FLAG):
+    reject([BANNER, CYCLES[1] + " " + flag] + WIFI_RESUME[2:], wifi_resume=True)
+for old, new in (("irq=1", "irq=0"), ("drained=1", "drained=0"), ("restored=1", "restored=0"),
+                 ("posted=79", "posted=80"), ("returned=52", "returned=052"), ("errors=0", "errors=1"),
+                 ("mapped=2050", "mapped=2049"), ("mapped=2050", "mapped=2052"),
+                 ("empty=1", "empty=4294967296"), ("tail=2", "tail=2049"),
+                 ("posted=0", "posted=00"), ("reclaimed=0", "reclaimed=1"),
+                 ("packets=-5", "packets=-0"), ("pool=1024", "pool=-1"), ("pending=0", "pending=1"),
+                 ("refs=1", "refs=2"), ("tx_bytes=0", "tx_bytes=1"), ("bidir_bytes=0", "bidir_bytes=1"),
+                 ("3456", "0"), ("unmaps=3456", "unmaps=3455"), ("8192", str(1 << 63)),
+                 ("unmaps=8192", "unmaps=" + PRIVATE), ("sample=1", "sample=2"), ("4c1", "401"),
+                 ("calibrated=1", "calibrated=0"), ("radio cycle=2", "radio cycle=1")):
+    changed = [s.replace(old, new) for s in WIFI_RESUME]
+    assert changed != WIFI_RESUME
+    reject(changed, wifi_resume=True)
+for n in (1, 2):
+    release = WIFI_RESUME.index(radio(n)[-1]) - 2
+    for extra in (PME + str(3 - n), PME + str(n) + " extra", "shiba wlan: radio release failed",
+                  "station endpoint PME check failed", "USB timeout", "WLAN pinned until reboot"):
+        reject(WIFI_RESUME[:release] + [extra] + WIFI_RESUME[release:], wifi_resume=True)
+    ack = PME + str(n)
+    reject(WIFI_RESUME[:release] + [ack, ack] + WIFI_RESUME[release:], wifi_resume=True)
+    reject(WIFI_RESUME[:release + 1] + [ack] + WIFI_RESUME[release + 1:], wifi_resume=True)
+with_pme = WIFI_RESUME.copy()
+for n in (2, 1):
+    with_pme.insert(with_pme.index(radio(n)[-1]) - 2, PME + str(n))
+assert report(capture(normal_wifi + with_pme + exitrd + normal_wifi), wifi_resume=True) == dict(
+    cycles_good, wifi_resume=dict(resume_good["wifi_resume"], pme_acks=2))
+for old, new in (("posted=0 returned=0", "posted=123 returned=123"),
+                 ("packets=-5 pool=1024", "packets=0 pool=0")):
+    assert report(capture([s.replace(old, new) for s in WIFI_RESUME]), wifi_resume=True) == resume_good
+first = WIFI_RESUME[:3]
+second = RESTART + radio(2)
+reject(first + CYCLES[3:starts[1]] + radio(1) + CYCLES[starts[1]:] + second, wifi_resume=True)
+reject(first + radio(1) + CYCLES[3:-1] + second + CYCLES[-1:], wifi_resume=True)
 for option in ("", "shiba.phosh_idle_loop", "shiba.phosh_idle_loop=0", IDLE_FLAG + " " + IDLE_FLAG):
     reject([BANNER, LOOP[1].replace(IDLE_FLAG, option)] + LOOP[2:], idle_loop=True)
 for old, new in (("ms=200", "ms=201"), ("204000", "199999"), ("204000", PRIVATE),
@@ -489,6 +563,10 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(CYCLES), ["--idle-cycles"], cycles_good),
             (capture(THAW), ["--thaw-pcie"], thaw_good),
             (capture(WIFI), ["--thaw-wifi"], wifi_good),
+            (capture(WIFI_RESUME), ["--wifi-resume"], resume_good),
+            (capture(WIFI_RESUME), ["--wifi-r"], None),
+            (capture(WIFI_RESUME), ["--thaw-wifi", "--wifi-resume"], None),
+            (capture([s.replace("3456", PRIVATE) for s in WIFI_RESUME]), ["--wifi-resume"], None),
             (capture(WIFI), ["--thaw-w"], None),
             (capture(WIFI), ["--thaw-wifi", "--thaw-pcie"], None),
             (capture([s.replace("country verified", PRIVATE) for s in WIFI]), ["--thaw-wifi"], None),
