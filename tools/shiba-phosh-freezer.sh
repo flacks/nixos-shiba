@@ -15,9 +15,11 @@ idle_loop=0
 power_wake=0
 idle_cycles=0
 thaw_pcie=0
+thaw_wifi=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
+        --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles) idle_cycles=1 ;&
         --power-wake) power_wake=1 ;&
@@ -106,6 +108,14 @@ if ((thaw_pcie)); then
     grep -Fxq 'CONFIG_SHIBA_WLAN_MSI=y' <<<"$config"
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_pcie(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((thaw_wifi)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_wifi(=|$)') == shiba.phosh_thaw_wifi=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y ]]
+    [[ ! -e /run/shiba-phosh-thawed && ! -L /run/shiba-phosh-thawed ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_wifi(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=' <<<"$config"; then
     exit 1
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
@@ -481,6 +491,15 @@ if ((idle_cycles)); then
     run_cycle 2
     run_cycle 3
 fi
-if ((thaw_pcie)); then
+if ((thaw_wifi)); then
+    # The workstation supplies the private inputs separately. Leave
+    # enumeration to thaw-start, only after the final watchdog check.
+    guard
+    scsi_inventory
+    cycle_guard
+    check_lock
+    [[ $(desktop) == "$initial" ]]
+    mkdir -m700 /run/shiba-phosh-thawed
+elif ((thaw_pcie)); then
     pcie_cold_check
 fi

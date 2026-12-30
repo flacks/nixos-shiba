@@ -90,6 +90,7 @@ LOOP.insert(LOOP.index(DEVICES), IDLE)
 POWER_FLAG = "shiba.phosh_power_wake=1"
 CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
 THAW_FLAG = "shiba.phosh_thaw_pcie=1"
+WIFI_FLAG = "shiba.phosh_thaw_wifi=1"
 CYCLE = "shiba-wlan-host 13120000.pcie: phosh idle cycle="
 
 
@@ -125,6 +126,14 @@ PCIE = ["shiba-wlan-host 13120000.pcie: " + event for event in (
     "phosh PCIe stopped after thaw",
 )]
 THAW = [BANNER, CYCLES[1] + " " + THAW_FLAG] + CYCLES[2:] + PCIE
+ACTIVATION = [
+    "shiba wlan: activation started",
+    "shiba-wlan-host 13120000.pcie: phosh Wi-Fi client accepted after thaw",
+    "shiba wlan: starting firmware",
+    "shiba wlan: firmware country verified",
+    "shiba wlan: activation complete",
+]
+WIFI = [BANNER, THAW[1] + " " + WIFI_FLAG] + THAW[2:-2] + ACTIVATION + THAW[-2:]
 
 
 def capture(lines):
@@ -212,15 +221,17 @@ assert report(capture(CYCLES), idle_cycles=True) == cycles_good
 thaw_good = dict(cycles_good, thaw_pcie=dict(cold_starts=1, stops=1, msi_hwirq=471,
                                             msi_restored=True, bus_master=False))
 assert report(capture(THAW), thaw_pcie=True) == thaw_good
+wifi_good = dict(cycles_good, thaw_pcie=dict(thaw_good["thaw_pcie"], bus_master=True),
+                 thaw_wifi=dict(activations=1, client_accepted=True, firmware_started=True,
+                                country_verified=True))
+assert report(capture(WIFI), thaw_wifi=True) == wifi_good
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
             (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
             (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT),
-            (dict(idle_cycles=True), CYCLES), (dict(thaw_pcie=True), THAW)]
+            (dict(idle_cycles=True), CYCLES), (dict(thaw_pcie=True), THAW), (dict(thaw_wifi=True), WIFI)]
 for profile, run in profiles:
-    for radio in ("shiba wlan: activation started", "shiba wlan: starting firmware",
-                  "shiba wlan: firmware country verified", "shiba wlan: activation complete",
-                  "DHD: starting firmware",
+    for radio in (*ACTIVATION, "DHD: starting firmware",
                   "shiba-wlan-host 13120000.pcie: radio cycle=1 irq=1 drained=1 restored=1"):
         reject(run + [radio], **profile)
     for marker in PCIE:
@@ -376,6 +387,27 @@ for failure in ("PCI cleanup failed", "link cleanup failed", "link transition fa
                 "PCI host cleanup failed before reboot", "channel 1 shutdown failed"):
     reject(THAW + [failure], thaw_pcie=True)
 reject(THAW + PCIE, thaw_pcie=True)
+reject(WIFI, thaw_wifi=True, thaw_pcie=True)
+for option in ("", "shiba.phosh_thaw_wifi", "shiba.phosh_thaw_wifi=0", WIFI_FLAG + " " + WIFI_FLAG):
+    reject([BANNER, WIFI[1].replace(WIFI_FLAG, option)] + WIFI[2:], thaw_wifi=True)
+reject([BANNER, WIFI[1].replace(THAW_FLAG, "")] + WIFI[2:], thaw_wifi=True)
+activate = WIFI.index(ACTIVATION[0])
+reject(WIFI[:activate] + ACTIVATION + WIFI[activate:], thaw_wifi=True)
+for failure in ("shiba wlan: country verification failed", "shiba wlan: activation failed",
+                "pci 0000:01:00.0: Resources present before probing",
+                "shiba wlan: radio released", "shiba wlan: preflight entering PCI setup",
+                "shiba wlan: " + PRIVATE, "WLAN pinned until reboot: idle=0 drained=0 reset=0",
+                "WLAN quarantined", "DMA mask restore failed", "station runtime restore failed",
+                "link cleanup failed", "PCI host cleanup failed before reboot", "WLAN warning",
+                "warning: Wi-Fi shutdown", "PCIe rollback failed"):
+    reject(WIFI[:activate + 1] + [failure] + WIFI[activate + 1:], thaw_wifi=True)
+    reject(WIFI + [failure], thaw_wifi=True)
+for old, new in (("13120000", "13120001"), ("client accepted", "client rejected"),
+                 ("shiba wlan:", "wlan:"), ("country verified", PRIVATE)):
+    reject(WIFI[:activate] + [s.replace(old, new) for s in ACTIVATION] + WIFI[-2:], thaw_wifi=True)
+normal_wifi = NORMAL[:2] + PCIE[1:3] + ACTIVATION[:1] + ACTIVATION[2:] + PCIE[-2:-1]
+assert report(capture(normal_wifi + WIFI[:activate] + enumeration + WIFI[activate:] + exitrd + normal_wifi),
+              thaw_wifi=True) == wifi_good
 for option in ("", "shiba.phosh_idle_loop", "shiba.phosh_idle_loop=0", IDLE_FLAG + " " + IDLE_FLAG):
     reject([BANNER, LOOP[1].replace(IDLE_FLAG, option)] + LOOP[2:], idle_loop=True)
 for old, new in (("ms=200", "ms=201"), ("204000", "199999"), ("204000", PRIVATE),
@@ -456,6 +488,10 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(TIMEOUT), ["--power-timeout"], timeout_good),
             (capture(CYCLES), ["--idle-cycles"], cycles_good),
             (capture(THAW), ["--thaw-pcie"], thaw_good),
+            (capture(WIFI), ["--thaw-wifi"], wifi_good),
+            (capture(WIFI), ["--thaw-w"], None),
+            (capture(WIFI), ["--thaw-wifi", "--thaw-pcie"], None),
+            (capture([s.replace("country verified", PRIVATE) for s in WIFI]), ["--thaw-wifi"], None),
             (capture(THAW), ["--thaw-p"], None),
             (capture(THAW), ["--thaw-pcie", "--idle-cycles"], None),
             (capture([s.replace("60ffe000", PRIVATE) for s in THAW]), ["--thaw-pcie"], None),

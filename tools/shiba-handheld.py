@@ -207,7 +207,7 @@ def verify_stock(audit):
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
                    phosh_freezer=False, phosh_scsi=False, phosh_prepare=False, phosh_devpm=False, phosh_late=False,
                    phosh_noirq=False, phosh_irq_timer=False, phosh_idle_loop=False, phosh_power_wake=False,
-                   phosh_idle_cycles=False, phosh_thaw_pcie=False,
+                   phosh_idle_cycles=False, phosh_thaw_pcie=False, phosh_thaw_wifi=False,
                    reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
@@ -216,6 +216,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     base = (kernel / "base.config").read_bytes()
     checked_config = config
     checked_side_keys = side_keys
+    if phosh_thaw_wifi and not phosh_thaw_pcie:
+        raise ValueError("Unexpected v4 settings for the Phosh Wi-Fi test after thaw")
     if phosh_thaw_pcie and not phosh_idle_cycles:
         raise ValueError("Unexpected v4 settings for the Phosh PCIe test after thaw")
     if phosh_idle_cycles and not phosh_power_wake:
@@ -245,7 +247,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                                               devpm=phosh_devpm, late=phosh_late, noirq=phosh_noirq,
                                               irq_timer=phosh_irq_timer, idle_loop=phosh_idle_loop,
                                               power_wake=phosh_power_wake, idle_cycles=phosh_idle_cycles,
-                                              thaw_pcie=phosh_thaw_pcie)
+                                              thaw_pcie=phosh_thaw_pcie, thaw_wifi=phosh_thaw_wifi)
     if side_keys and wlan_client:
         # Validate the two GPIO settings separately, then check the standard
         # client profile. Keep both driver checks on the actual image below.
@@ -467,6 +469,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     if (raw.count(b"phosh PCIe ") != len(thaw_markers) * int(phosh_thaw_pcie) or
             any(raw.count(marker) != int(phosh_thaw_pcie) for marker in thaw_markers)):
         raise ValueError("Unexpected Phosh PCIe markers after thaw")
+    if (raw.count(b"phosh Wi-Fi ") != int(phosh_thaw_wifi) or
+            (phosh_thaw_wifi and b"phosh Wi-Fi client accepted after thaw\n" not in raw)):
+        raise ValueError("Unexpected Phosh Wi-Fi marker after thaw")
     freezer = wlan_freezer or phosh_freezer
     for name in ("dev_attr_freezer_test", "freezer_test_store", "freeze_processes",
                  "freeze_kernel_threads", "thaw_processes", "thaw_kernel_threads",
@@ -671,12 +676,14 @@ def write_legacy_kernel(stream, raw):
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, boot_wifi=False, maintenance=False, keymint=False,
              keymint_stage=False, phosh_freezer=False, phosh_scsi=False, phosh_prepare=False, phosh_devpm=False,
              phosh_late=False, phosh_noirq=False, phosh_irq_timer=False, phosh_idle_loop=False, phosh_power_wake=False,
-             phosh_idle_cycles=False, phosh_thaw_pcie=False,
+             phosh_idle_cycles=False, phosh_thaw_pcie=False, phosh_thaw_wifi=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
              wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     if wlan_pci_test and (wlan_host or not (development_root and wlan_release_test)):
         raise ValueError("PCI discovery requires the WLAN release profile")
+    if phosh_thaw_wifi and (not phosh_thaw_pcie or not defer_wifi or boot_wifi):
+        raise ValueError("--phosh-thaw-wifi requires --defer-wifi and the Phosh PCIe test after thaw")
     if phosh_thaw_pcie and (not phosh_idle_cycles or not defer_wifi or boot_wifi):
         raise ValueError("--phosh-thaw-pcie requires --defer-wifi and the Phosh idle cycles test")
     if phosh_idle_cycles and (not phosh_power_wake or not defer_wifi or boot_wifi):
@@ -719,7 +726,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
                          phosh_devpm=phosh_devpm, phosh_late=phosh_late, phosh_noirq=phosh_noirq,
                          phosh_irq_timer=phosh_irq_timer, phosh_idle_loop=phosh_idle_loop,
                          phosh_power_wake=phosh_power_wake, phosh_idle_cycles=phosh_idle_cycles,
-                         phosh_thaw_pcie=phosh_thaw_pcie,
+                         phosh_thaw_pcie=phosh_thaw_pcie, phosh_thaw_wifi=phosh_thaw_wifi,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
@@ -774,6 +781,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
         cmdline += " shiba.phosh_idle_cycles=1"
     if phosh_thaw_pcie:
         cmdline += " shiba.phosh_thaw_pcie=1"
+    if phosh_thaw_wifi:
+        cmdline += " shiba.phosh_thaw_wifi=1"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -828,6 +837,8 @@ if __name__ == "__main__":
                          help="USB-only repeated Phosh idle cycles on the same boot (requires --defer-wifi)")
     profile.add_argument("--phosh-thaw-pcie", action="store_true",
                          help="USB-only Wi-Fi PCIe host test after Phosh thaw (requires --defer-wifi)")
+    profile.add_argument("--phosh-thaw-wifi", action="store_true",
+                         help="USB-only Wi-Fi client test after Phosh thaw (requires --defer-wifi)")
     profile.add_argument("--wlan-awake", action="store_true",
                          help="exercise Wi-Fi hardware restarts on the awake installed root")
     profile.add_argument("--wlan-slab", action="store_true",
@@ -902,6 +913,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.boot_wifi and not args.wlan_keys:
         parser.error("--boot-wifi requires --wlan-keys")
+    if args.phosh_thaw_wifi:
+        if not args.defer_wifi:
+            parser.error("--phosh-thaw-wifi requires --defer-wifi")
+        args.phosh_thaw_pcie = True
     if args.phosh_thaw_pcie:
         if not args.defer_wifi:
             parser.error("--phosh-thaw-pcie requires --defer-wifi")
@@ -954,8 +969,8 @@ if __name__ == "__main__":
     if args.defer_wifi and not args.wlan_client:
         parser.error("--defer-wifi requires --wlan-client, --wlan-keys, --phosh-freezer, "
                      "--phosh-scsi, --phosh-prepare, --phosh-devpm, --phosh-late, --phosh-noirq, "
-                     "--phosh-irq-timer, --phosh-idle-loop, --phosh-power-wake, --phosh-idle-cycles "
-                     "or --phosh-thaw-pcie")
+                     "--phosh-irq-timer, --phosh-idle-loop, --phosh-power-wake, --phosh-idle-cycles, "
+                     "--phosh-thaw-pcie or --phosh-thaw-wifi")
     if args.wlan_msi_preflight:
         args.wlan_transport = True
     if args.wlan_slab:
@@ -978,7 +993,7 @@ if __name__ == "__main__":
                    phosh_devpm=args.phosh_devpm, phosh_late=args.phosh_late, phosh_noirq=args.phosh_noirq,
                    phosh_irq_timer=args.phosh_irq_timer, phosh_idle_loop=args.phosh_idle_loop,
                    phosh_power_wake=args.phosh_power_wake, phosh_idle_cycles=args.phosh_idle_cycles,
-                   phosh_thaw_pcie=args.phosh_thaw_pcie,
+                   phosh_thaw_pcie=args.phosh_thaw_pcie, phosh_thaw_wifi=args.phosh_thaw_wifi,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,

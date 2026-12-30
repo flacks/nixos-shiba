@@ -26,9 +26,20 @@ MODEL = r"""
 set -eu
 id() { echo 0; }
 stat() {
+    if [[ $1 == -c && $2 == %u:%a && $3 == */shiba-phosh-thawed ]]; then
+        echo "0:$(command stat -c %a "$3")"
+        return
+    fi
     if test "$1" = -fc; then echo tmpfs; else command stat "$@"; fi
 }
 dmesg() {
+    echo 'phosh freezer thawed host idle'
+    echo 'phosh freezer thawed host idle'
+    if test "$fault" != early; then
+        echo 'phosh idle cycle=3 begin'
+        echo 'phosh freezer thawed host idle'
+    fi
+    if test "$fault" != incomplete; then echo 'phosh PCIe stopped after thaw'; fi
     echo 'MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0'
     if test "$fault" != country; then echo 'shiba wlan: firmware country verified'; fi
     echo 'shiba wlan: activation complete'
@@ -107,14 +118,34 @@ class Activation(unittest.TestCase):
         self.assertEqual(len(payload), sum(files.values()) + 7 * 64)
         return b""
 
-    def activate(self):
+    def activate(self, action="activate"):
         script = Mock(spec=Path)
         script.__str__ = Mock(return_value=str(client))
         script.read_bytes.return_value = b"station"
         script.with_name.return_value = client.with_name("iw")
         boot = {"installed": lambda *_: "5" * 36, "installed_ssh": lambda _: ["fake"], "run": None}
         return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"}, self.root,
-                                     script, "activate", self.get, self.remote, args=self.args)
+                                     script, action, self.get, self.remote, args=self.args)
+
+    def test_thaw_profile(self):
+        with self.assertRaises(ValueError):
+            self.activate("thaw-start")
+        config = (self.root / "config").read_bytes() + (
+            b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y\nCONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=y\n"
+            b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y\nCONFIG_SHIBA_PHOSH_FREEZER_TEST=y\nCONFIG_PM_SLEEP=y\n")
+        self.write("config", config)
+        with self.assertRaises(ValueError):
+            self.activate("thaw-start")
+        self.write("Image", notes + b"phosh Wi-Fi client accepted after thaw\n")
+        for action in ("activate", "provision", "deactivate", "cycle", "awake-start"):
+            with self.assertRaises(ValueError):
+                self.activate(action)
+        self.assertTrue(self.activate("thaw-start")["activated"])
+        self.assertIn("rmdir /run/shiba-phosh-thawed", self.remote.call_args.args[0][-1])
+        self.write("config", config + b"CONFIG_SUSPEND=y\n")
+        with self.assertRaises(ValueError):
+            self.activate("thaw-start")
+        self.get.assert_not_called()
 
     def test_relay_no_credentials(self):
         self.assertTrue(self.activate()["activated"])
@@ -179,11 +210,11 @@ class Activation(unittest.TestCase):
         self.path = self.write("sys/module/firmware_class/parameters/path", str(original).encode())
         self.original = self.path.read_bytes()
 
-    def script(self, fault="", stop=False):
+    def script(self, fault="", stop=False, thaw=False):
         if stop:
-            body, payload = wifi["DEACTIVATE"], b""
+            body, payload = wifi["THAW_STOP" if thaw else "DEACTIVATE"], b""
         else:
-            body, payload = wifi["activation"](self.args, client)
+            body, payload = wifi["activation"](self.args, client, thaw=thaw)
         if fault == "short":
             payload = payload[:200]
         elif fault == "checksum":
@@ -209,6 +240,44 @@ class Activation(unittest.TestCase):
         self.write("phy/flags", b"0x1002\n")
         self.assertEqual(self.script(stop=True), 0)
         self.assertEqual(self.link.read_bytes(), b"stop\n")
+
+    def thaw_fixture(self):
+        self.fixture()
+        self.link.with_name("driver").symlink_to(self.root / "sys/bus/platform/drivers/shiba-wlan-host")
+        self.write(self.link.with_name("driver_override"), b"shiba-wlan-host\n")
+        self.write(self.link.with_name("freezer_test"))
+        self.write("sys/power/state", b"\n")
+        self.write("sys/power/pm_freeze_timeout", b"20000\n")
+        self.write("proc/cmdline", b"pcie_aspm=off shiba.phosh_thaw_wifi=1 systemd.mask=shiba-wifi-boot.service\n")
+
+    def test_thaw_activation(self):
+        self.thaw_fixture()
+        self.assertNotEqual(self.script(thaw=True), 0)
+        token = self.mkdir("run/shiba-phosh-thawed")
+        self.assertNotEqual(self.script("early", thaw=True), 0)
+        token.chmod(0o755)
+        self.assertNotEqual(self.script(thaw=True), 0)
+        token.chmod(0o700)
+        self.assertNotEqual(self.script(), 0)
+        self.assertEqual(self.link.read_bytes(), b"")
+        self.assertEqual(self.script(thaw=True), 0)
+        self.assertFalse(token.exists())
+        self.assertEqual(self.script(stop=True, thaw=True), 0)
+        self.assertEqual(self.link.read_bytes(), b"stop\n")
+        self.assertNotEqual(self.script(thaw=True), 0)
+
+    def test_thaw_rollback(self):
+        self.thaw_fixture()
+        token = self.mkdir("run/shiba-phosh-thawed")
+        self.assertNotEqual(self.script("country", thaw=True), 0)
+        self.assertFalse(token.exists())
+        self.assertEqual(self.link.read_bytes(), b"stop\n")
+
+    def test_thaw_incomplete_shutdown(self):
+        self.thaw_fixture()
+        self.mkdir("run/shiba-phosh-thawed")
+        self.assertEqual(self.script(thaw=True), 0)
+        self.assertNotEqual(self.script("incomplete", stop=True, thaw=True), 0)
 
     def test_rollbacks(self):
         for fault in ("start", "short", "checksum", "reload", "probe", "country"):

@@ -181,9 +181,12 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   Phosh and wvkbd kept running across each set of three. On two
   further boots, [PCIe enumeration after the third wake](docs/phosh.md#enumerating-wi-fi-pcie-after-the-third-wake)
   found the BCM4398 and shut the link down cleanly. The Wi-Fi
-  driver stayed unbound. USB and storage stayed powered, and
-  the tests skipped driver noirq callbacks. B still disables
-  system suspend.
+  driver stayed unbound for that test. In the [Wi-Fi startup test](docs/phosh.md#starting-wi-fi-after-three-phosh-wakes)
+  two USB boots each completed three timed wakes with the radio off,
+  then loaded firmware, joined the saved network and passed traffic
+  both ways before and after a reconnect. USB and storage stayed
+  powered, and the tests skipped driver noirq callbacks. B still
+  disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

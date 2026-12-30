@@ -286,6 +286,17 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --thaw-pcie wlan-keys.config .config
     '';
   });
+  # Allow Wi-Fi client startup after the Phosh wake and PCIe checks.
+  stablePhoshThawWifiKernel = stablePhoshThawPcieKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-thaw-wifi";
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-thaw-wifi.patch}
+      patch -d drivers/net/wireless/broadcom/bcm4398 -p1 --fuzz=0 < ${../pkgs/bcm4398/shiba-firmware-preflight.patch}
+      bash scripts/config --enable SHIBA_PHOSH_THAW_WIFI_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --thaw-wifi wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

@@ -47,6 +47,16 @@ typedef uint64_t u64;
 #else
 #define IS_ENABLED_CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST 0
 #endif
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST 1
+#else
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST 0
+#endif
+#if defined(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST) && !defined(CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST)
+#define TEST_PCIE_ONLY 1
+#else
+#define TEST_PCIE_ONLY 0
+#endif
 #define PCI_BUS_FLAGS_NO_MSI 1
 #define PCIE_MSI_INTR0_STATUS 0x830
 #define PCIE_MSI_INTR0_ENABLE 0x828
@@ -456,9 +466,20 @@ static struct device parent = {
 static struct { struct device dev; } bridge = { .dev.parent = &parent };
 static bool check_error;
 
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+static unsigned int accepted;
+
+static void dev_info(struct device *d, const char *msg)
+{
+	assert(!strcmp(msg, "phosh Wi-Fi client accepted after thaw\n"));
+	assert(d == &parent && h.lock && h.client == &ep && h.client_driver == &pcieh);
+	assert(!root.bus_flags && !child.bus_flags && !accepted++);
+}
+#endif
+
 static struct pci_dev *pci_dev_get(struct pci_dev *d)
 {
-	assert(!IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST));
+	assert(!TEST_PCIE_ONLY);
 	assert(h.lock && !h.client && d == &ep);
 	return d;
 }
@@ -467,7 +488,7 @@ static struct pci_dev *pci_dev_get(struct pci_dev *d)
 
 static bool mutex_trylock(bool *lock)
 {
-	assert(!IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST));
+	assert(!TEST_PCIE_ONLY);
 	if (*lock)
 		return false;
 	*lock = true;
@@ -1126,6 +1147,44 @@ static void test_quiesce(void)
 }
 #endif
 
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+static void test_thaw_wifi(void)
+{
+	/* No claim or acceptance marker if the host isn't ready or the
+	 * endpoint is unsafe. Start each case with a fresh host.
+	 */
+	enum { OFFLINE, LOCKED, CLOSING, DRAINING, MASTER, BAD_DMA, BAD_HOST };
+
+	for (int issue = OFFLINE; issue <= BAD_HOST; issue++) {
+		prepare_claim(0);
+		h.online = issue != OFFLINE;
+		h.lock = issue == LOCKED;
+		h.closing = issue == CLOSING;
+		h.draining = issue == DRAINING;
+		ep.is_busmaster = issue == MASTER;
+		if (issue == BAD_DMA)
+			dma = DMA_BIT_MASK(32);
+		check_error = issue == BAD_HOST;
+		assert(shiba_wlan_client_begin(&ep) < 0);
+		assert(h.lock == (issue == LOCKED) && !h.client && !h.client_driver);
+		assert(!writes && !accepted);
+		assert(root.bus_flags == PCI_BUS_FLAGS_NO_MSI && child.bus_flags == PCI_BUS_FLAGS_NO_MSI);
+	}
+	prepare_claim(0);
+	assert(!shiba_wlan_client_begin(&ep) && !h.lock && accepted == 1);
+	assert(shiba_wlan_client_begin(&ep) < 0 && !h.lock && accepted == 1);
+	enable_msi();
+	master();
+	h.msi.event = true;
+	assert(shiba_wlan_client_quiesce(&ep, true));
+	assert(h.master_attempted && h.draining && wait == 1 && barriers == 1);
+	release();
+	assert(h.msi.event && !h.msi.armed && !h.quarantined && !h.fault);
+	assert(!shiba_runtime_restore(&h) && !memcmp(cfg, initial, sizeof(cfg)));
+	puts("PASS Phosh Wi-Fi claim after thaw, duplicate rejection, MSI and DMA drain");
+}
+#endif
+
 int main(void)
 {
 	test_guards();
@@ -1143,16 +1202,18 @@ int main(void)
 #endif
 	for (unsigned int cycle = 0; cycle < cycles; cycle++)
 		test_claim(cycle);
+#elif defined(CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST)
+	test_thaw_wifi();
 #elif defined(CONFIG_SHIBA_WLAN_CLIENT)
-	/* The same claimable endpoint must remain host-only on a thaw trial.
+	/* The same claimable endpoint must remain host-only on the PCIe trial.
 	 * Catch even transient host lock or PCI reference acquisition above.
 	 */
 	prepare_claim(0);
-#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+#if TEST_PCIE_ONLY
 	assert(shiba_wlan_client_begin(&ep) == -EOPNOTSUPP);
 	assert(!h.lock && !h.client && !h.client_driver && !reads && !writes);
 	assert(root.bus_flags == PCI_BUS_FLAGS_NO_MSI && child.bus_flags == PCI_BUS_FLAGS_NO_MSI);
-	puts("PASS Phosh thaw denies the client before ownership or PCI access");
+	puts("PASS Phosh PCIe-only thaw denies the client before ownership or PCI access");
 #else
 	assert(!shiba_wlan_client_begin(&ep) && !h.lock);
 	assert(h.client == &ep && h.client_driver == &pcieh);

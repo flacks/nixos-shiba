@@ -77,6 +77,8 @@ def main():
             variants["thaw"] = variants["client"] + [
                 "-DCONFIG_SHIBA_PHOSH_FREEZER_TEST=1", "-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1",
                 "-DCONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=1"]
+            if "config SHIBA_PHOSH_THAW_WIFI_TEST" in configs:
+                variants["wifi"] = variants["thaw"] + ["-DCONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=1"]
         for name, profile in variants.items():
             binary = work / name
             subprocess.run([*cc, *flags, *profile, "-I", work, "-I", driver,

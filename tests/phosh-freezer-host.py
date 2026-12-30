@@ -28,6 +28,10 @@ def prepare(kernel, work):
                             kconfig, re.M | re.S)
     assert pcie_config and re.search(r"^\s*depends on SHIBA_PHOSH_IDLE_CYCLES_TEST && SHIBA_WLAN_MSI\b",
                                      pcie_config[1], re.M)
+    wifi_config = re.search(r"^config SHIBA_PHOSH_THAW_WIFI_TEST\n(.*?)(?=^\S)",
+                            kconfig, re.M | re.S)
+    assert wifi_config and re.search(r"^\s*depends on SHIBA_PHOSH_THAW_PCIE_TEST\b",
+                                     wifi_config[1], re.M)
     assert re.search(r"^config SHIBA_PHOSH_FREEZER_TEST\n[^\n]*\n\s*depends on SHIBA_WLAN_CLIENT\b",
                      kconfig, re.M)
     host = (drivers / "shiba-wlan-host.h").read_text()
@@ -35,7 +39,8 @@ def prepare(kernel, work):
     isolated = re.search(r"^#define SHIBA_PHY_ISOLATED\s+0x[0-9a-fA-F]+$", phy, re.M)
     assert isolated
     begin = host.index("int shiba_wlan_client_begin(")
-    assert re.search(r"if \(IS_ENABLED\(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST\)\)\s+return -EOPNOTSUPP;",
+    assert re.search(r"if \(IS_ENABLED\(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST\) &&\s+"
+                     r"!IS_ENABLED\(CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST\)\)\s+return -EOPNOTSUPP;",
                      host[begin:host.index("if (ep->bus->ops", begin)])
 
     def section(start, end):
@@ -71,7 +76,9 @@ def main():
                    "-DCONFIG_FREEZER=1"]
         power = freezer + ["-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=1"]
         cycles = power + ["-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1"]
-        for variant in ([], freezer, power, cycles, cycles + ["-DCONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=1"]):
+        pcie = cycles + ["-DCONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=1"]
+        wifi = pcie + ["-DCONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=1"]
+        for variant in ([], freezer, power, cycles, pcie, wifi):
             binary = work / "model"
             subprocess.run([*cc, *flags, *variant, "-I", work, MODEL, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=15)

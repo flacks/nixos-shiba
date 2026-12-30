@@ -1,0 +1,9 @@
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -15601 +15601,5 @@
+-		ret = shiba_get_file(&pdev->dev, shiba_files[i].name, &fw);
++		/*
++		 * This only checks the files. With FW_CACHE, a device here
++		 * would acquire managed resources before PCI driver probe.
++		 */
++		ret = shiba_get_file(NULL, shiba_files[i].name, &fw);

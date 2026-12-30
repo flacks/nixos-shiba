@@ -1359,6 +1359,121 @@ matched. The temporary kernel verified cold enumeration after wake.
 It did not load radio firmware, associate with a network or suspend
 a connected station.
 
+### Starting Wi-Fi after three Phosh wakes
+
+This USB test gives the BCM4398 driver one chance to start after
+three timer wakes. The radio stays off throughout the idle cycles.
+Use the [PCIe test](#enumerating-wi-fi-pcie-after-the-third-wake)
+setup, including the paired recovery image and serial recording.
+Also prepare the [workstation profile and private inputs](wlan-profile.md)
+and a local iperf3 server on the Wi-Fi subnet. The commands below
+assume a US test location. Keep the private inputs outside Git and
+the Nix store.
+
+For the host regression test, set `BCM4398_SOURCE` to the unpacked
+public driver archive pinned in `pkgs/bcm4398/source.nix`. The test
+uses synthetic firmware sizes and compiles both versions of the
+driver's file checks with a model of the kernel firmware cache.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/wlan-activation.py
+python3 -IB tests/phosh-wifi-firmware.py "$BCM4398_SOURCE"
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshThawWifiKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-thaw-wifi "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-thaw-wifi --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-thaw-wifi.img"
+```
+
+After the temporary boot, verify the running kernel and masked Wi-Fi
+boot service. Lock Phosh and keep the cable connected. The runner
+checks the watchdog, storage and locked desktop before creating a
+private directory in `/run`. Only `thaw-start` consumes it. That
+command uses the existing host binding and stages the firmware in RAM.
+The workstation supplies the saved profile separately at `online`.
+The installed profile stays unchanged.
+
+```bash
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=Thaw-WiFi bash -s -- --thaw-wifi' \
+  < tools/shiba-phosh-freezer.sh
+
+thaw_station() {
+  python3 -IB tools/shiba-wifi.py run "$@" --kernel "$kernel" --tools "$tools"
+}
+thaw_station thaw-start --country US --firmware "$private/firmware" --regdb "$regdb"
+thaw_station online
+printf '%s\n' "$peer" | thaw_station traffic
+thaw_station reconnect
+printf '%s\n' "$peer" | thaw_station traffic
+thaw_station stop
+thaw_station thaw-stop
+python3 -IB tests/phosh-freezer.py --thaw-wifi "$capture"
+```
+
+Check both traffic reports separately from the serial replay. Serial
+checks firmware startup and country verification before link teardown.
+A clean stop requires MSI activity, DMA shutdown and release of the
+PCIe resources. A failed DMA drain leaves the host quarantined. Use a
+normal reboot to recover before trying another cycle.
+
+#### Why the first probe failed
+
+The first test reached PCI enumeration after all three wakes. Linux
+then reported `Resources present before probing` and rejected the
+driver with `-EBUSY`. With `CONFIG_FW_CACHE=y`, a direct firmware
+request can register a managed filename on the requesting device.
+Releasing the file leaves that name in place. Validating the five
+files against the unbound endpoint therefore left resources on it
+before the driver core reached the probe.
+
+The [host change](https://git.4ray.co/jean/linux-shiba/commit/8a73938d33091c465976c03b839c95f459c25d90)
+permits one client after the third wake. The companion BCM4398
+patch passes `NULL` as the device only when checking file availability
+and size before probe. Runtime loads still use the bound endpoint.
+The retry kept the same kernel configuration, firmware cache and
+driver-core resource check.
+
+#### Pixel 8 results
+
+Two boots of the corrected image each completed three timed idle
+cycles with the radio off. The timer returned in 7.012–7.188 seconds.
+All 13 masked interrupts were restored each time. No UFS commands
+ran while frozen. The same locked Phosh session and wvkbd processes
+survived each set of wakes and the subsequent radio test.
+
+Each transfer lasted four seconds per direction with iperf3 bound
+to `wlan0`. Rates are in Mbit/s from the Pixel's perspective.
+
+| Boot and connection | Send | Receive |
+| --- | ---: | ---: |
+| Installed B before testing | 528.4 | 916.5 |
+| First USB boot after wake | 449.0 | 437.7 |
+| First USB boot after reconnect | 440.6 | 438.7 |
+| Repeat USB boot after wake | 453.1 | 442.4 |
+| Repeat USB boot after reconnect | 410.2 | 409.9 |
+| Installed B after testing | 528.2 | 913.7 |
+
+The four post-wake checks passed DNS and HTTPS over Wi-Fi. Interface
+error and drop counters stayed at zero. Receive throughput was lower
+than in both installed controls. These short samples cannot
+isolate the effect of the idle cycles from other differences between
+boots or radio conditions.
+
+Both trials stopped the station, drained DMA and released the MSI
+receiver and PCIe host. A subsequent 256 KiB write, fsync and direct
+readback matched on both boots. USB stayed enumerated. This tests
+a cold radio start after wake. Suspending with a connected station
+and measuring power consumption remain separate tests.
+
+Both returns to slot B restored automatic unlock, Phosh and Wi-Fi.
+The installed profile, slot flags and all 36 boot ranges matched
+the pre-test checks.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

@@ -85,7 +85,11 @@ static struct { void *parent, *child; } shiba_aperture;
 static unsigned int starts, stops, stopped;
 enum link_fault {
 	BUSY_DOMAIN, BUSY_PMU, BUSY_CLIENT, BAD_READ, TRAIN_FAIL, STOP_FAIL,
-	LEFT_DOMAIN, LEFT_MASTER, WRONG_PMU, CLEAN,
+	LEFT_DOMAIN, WRONG_MASTER, WRONG_EVENT, WRONG_PMU,
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+	NO_DRAIN,
+#endif
+	CLEAN,
 };
 static enum link_fault issue;
 struct shiba_host;
@@ -396,7 +400,12 @@ static int shiba_host_stop(struct shiba_host *host)
 	h.online = false;
 	h.msi.pci.pp.irq_domain = NULL;
 	h.link.regs.retained = BIT(10);
-	h.master_attempted = issue == LEFT_MASTER;
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+	assert(h.client && h.client_driver);
+	h.client = NULL;
+	h.client_driver = NULL;
+	h.draining = issue != NO_DRAIN;
+#endif
 	domain = issue == LEFT_DOMAIN;
 	pmu = SHIBA_PHY_ISOLATED | (issue == WRONG_PMU ? 0 : BIT(10));
 	return 0;
@@ -413,6 +422,7 @@ static void stopped_checks(void)
 	(member) = saved; \
 } while (0)
 	REJECT(h.online, true);
+	REJECT(h.closing, true);
 	REJECT(h.reserved, true);
 	REJECT(h.bridge, true);
 	REJECT(h.atu, true);
@@ -436,12 +446,15 @@ static void stopped_checks(void)
 	REJECT(shiba_aperture.child, &dev);
 	REJECT(h.client, (void *)&dev);
 	REJECT(h.client_driver, (void *)&dev);
-	REJECT(h.master_attempted, true);
+	REJECT(h.master_attempted, !h.master_attempted);
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+	REJECT(h.draining, false);
+#endif
 	REJECT(h.fault, true);
 	REJECT(h.quarantined, true);
 	REJECT(h.msi.pci.pp.irq_domain, &dev);
 	REJECT(h.msi.armed, true);
-	REJECT(h.msi.event, true);
+	REJECT(h.msi.event, !h.msi.event);
 	REJECT(domain, true);
 	REJECT(pmu_error, -EIO);
 	REJECT(pmu, SHIBA_PHY_ISOLATED);
@@ -471,6 +484,19 @@ static void pcie(enum link_fault scenario)
 		assert(LINK("start") == 5 && trained == 1 && !stops);
 		assert(!h.phosh_pcie_ready && h.online && !h.lock.held);
 		reject_others(3);
+		/* wlan-client.py exercises the real claim and DMA drain. Here
+		 * either missing Wi-Fi activity or unexpected activity in the
+		 * PCIe-only control must make the stop command fail.
+		 */
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+		h.client = (void *)&dev;
+		h.client_driver = (void *)&dev;
+		h.master_attempted = issue != WRONG_MASTER;
+		h.msi.event = issue != WRONG_EVENT;
+#else
+		h.master_attempted = issue == WRONG_MASTER;
+		h.msi.event = issue == WRONG_EVENT;
+#endif
 		assert(LINK("stop") == expected && stops == 1 && stopped == (issue == CLEAN));
 		if (issue == CLEAN) {
 			assert(LINK("stop") == -EINVAL);
@@ -544,7 +570,9 @@ int main(void)
 	sequence(2, OK, false);
 	sequence(2, OK, true);
 	puts("Ordered Phosh idle cycles passed command, failure, rebind and boot-wide limit checks.");
-#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
+	puts("Post-thaw Wi-Fi stop required master activity, drain, MSI event and released resources.");
+#elif defined(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST)
 	puts("One post-thaw PCIe start passed isolation, failure and teardown checks.");
 #endif
 #else

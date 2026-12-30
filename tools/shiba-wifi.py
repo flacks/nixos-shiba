@@ -102,9 +102,10 @@ REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 ACTIONS = REJOIN + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
            "freezer-cycle", "skb-stream", "skb-burst", "stop")
 AWAKE = ("awake-start", "awake-stop")
-RADIO = ("activate", "deactivate") + AWAKE
+THAW = ("thaw-start", "thaw-stop")
+RADIO = ("activate", "deactivate") + AWAKE + THAW
 PERSIST = ("provision", "unprovision")
-WITH_ASSETS = ("activate", "provision", "awake-start", "freezer-cycle")
+WITH_ASSETS = ("activate", "provision", "awake-start", "freezer-cycle", "thaw-start")
 START = ("launch", "online")
 
 
@@ -230,9 +231,31 @@ test "$(cat "$param")" = "$fw"
 @IW@ reg reload >/dev/null
 """
 
-ACTIVATE = r"""
+UNBOUND = r"""
 test ! -e "$port/driver"
 test ! -L "$port/driver"
+"""
+
+PROBE = r"""printf 'shiba-wlan-host\n' >"$port/driver_override"
+printf '13120000.pcie\n' >/sys/bus/platform/drivers_probe
+"""
+
+THAW_BOUND = r"""
+test "$(readlink -f "$port/driver")" = "$driver"
+test "$(cat "$port/driver_override")" = shiba-wlan-host
+test -w "$port/freezer_test"
+test -z "$(cat /sys/power/state)"
+test "$(cat /sys/power/pm_freeze_timeout)" = 20000
+test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_wifi(=|$)')" = shiba.phosh_thaw_wifi=1
+tr ' ' '\n' </proc/cmdline | grep -Fxq systemd.mask=shiba-wifi-boot.service
+test "$(dmesg | grep -Fc 'phosh freezer thawed host idle')" = 3
+test "$(dmesg | grep -Fc 'phosh idle cycle=3 begin')" = 1
+test "$(stat -c %u:%a /run/shiba-phosh-thawed)" = 0:700
+test -d /run/shiba-phosh-thawed
+test ! -L /run/shiba-phosh-thawed
+"""
+
+ACTIVATE = r"""@BINDING@
 test -d "$driver"
 test -d "$pci"
 test -z "$(ls -A "$pci")"
@@ -266,8 +289,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-printf 'shiba-wlan-host\n' >"$port/driver_override"
-printf '13120000.pcie\n' >/sys/bus/platform/drivers_probe
+@PROBE@
 test "$(readlink -f "$port/driver")" = "$driver"
 printf 'start\n' >"$port/link"
 started=1
@@ -305,6 +327,11 @@ test ! -e /sys/class/net/wlan0
 test "$(dmesg | grep -Fc 'MSI receiver stopped hwirq=471 mapped=0 restored=1')" = 1
 """
 
+THAW_STOP = DEACTIVATE + r"""
+test "$(dmesg | grep -Fc 'phosh PCIe stopped after thaw')" = 1
+awk '/shiba-wlan-msi/ {exit 1}' /proc/interrupts
+"""
+
 
 def activation_stage(regdb, client):
     if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-wireless-regdb-[0-9.]+", str(regdb)):
@@ -315,8 +342,11 @@ def activation_stage(regdb, client):
     return script.replace("@STAGE@", "\n".join(commands))
 
 
-def activation_script(regdb, client):
-    return ACTIVATE.replace("@FIRMWARE@\n", activation_stage(regdb, client))
+def activation_script(regdb, client, *, thaw=False):
+    # Only the three-cycle trial has an existing, verified binding.
+    script = ACTIVATE.replace("@BINDING@\n", THAW_BOUND if thaw else UNBOUND)
+    script = script.replace("@PROBE@\n", "rmdir /run/shiba-phosh-thawed\n" if thaw else PROBE)
+    return script.replace("@FIRMWARE@\n", activation_stage(regdb, client))
 
 
 def activation_frames(args):
@@ -332,8 +362,8 @@ def activation_frames(args):
     return payload
 
 
-def activation(args, client):
-    return activation_script(args.regdb, client), activation_frames(args)
+def activation(args, client, *, thaw=False):
+    return activation_script(args.regdb, client, thaw=thaw), activation_frames(args)
 
 
 def awake_radio(action, args, client):
@@ -609,6 +639,14 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             b"CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT=y" in config.splitlines()):
         raise ValueError
     awake = b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y" in config.splitlines()
+    thaw = b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y" in config.splitlines()
+    if thaw or action in THAW:
+        if not thaw or awake or action not in THAW + START + ("status", "traffic", "reconnect", "stop"):
+            raise ValueError
+        required = {b"CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=y", b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y",
+                    b"CONFIG_SHIBA_PHOSH_FREEZER_TEST=y", b"CONFIG_PM_SLEEP=y"}
+        if not required.issubset(config.splitlines()) or b"CONFIG_SUSPEND=y" in config.splitlines():
+            raise ValueError
     freezer = action in ("freezer-cycle", "skb-stream", "skb-burst")
     if freezer:
         required = {b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y", b"CONFIG_FREEZER=y"}
@@ -639,6 +677,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     notes = invoke(endpoint + [guard + "cat /sys/kernel/notes"], b"")
     image = (kernel / "Image").read_bytes()
     if len(notes) != 84 or image.count(notes) != 1:
+        raise ValueError
+    if thaw and image.count(b"phosh Wi-Fi client accepted after thaw\n") != 1:
         raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1
@@ -695,11 +735,14 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if action in AWAKE:
             script, payload = awake_radio(action, args, client)
         else:
-            script, payload = activation(args, client) if action == "activate" else (DEACTIVATE, b"")
+            if action in ("activate", "thaw-start"):
+                script, payload = activation(args, client, thaw=thaw)
+            else:
+                script, payload = (THAW_STOP if thaw else DEACTIVATE), b""
             script = RADIO_GUARD + script
         if invoke(endpoint + [guard + script], payload):
             raise ValueError
-        return {"activated": action in ("activate", "awake-start")}
+        return {"activated": action in ("activate", "awake-start", "thaw-start")}
     command = guard + f"exec {client} {action}"
     return checked_report(invoke(endpoint + [command], data()), action)
 
@@ -788,7 +831,7 @@ def main():
     args = parser.parse_args()
     if args.action == "run":
         if (args.operation in WITH_ASSETS) != bool(args.country):
-            parser.error("Use --country US with activate, awake-start, freezer-cycle or provision only.")
+            parser.error("Use --country US with activate, awake-start, thaw-start, freezer-cycle or provision only.")
         if (args.operation in AWAKE + ("freezer-cycle",)) != (args.round is not None):
             parser.error("Use --round for awake-start, awake-stop or freezer-cycle.")
         if args.operation == "freezer-cycle" and args.round == 8:

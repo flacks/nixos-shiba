@@ -1,0 +1,35 @@
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -498,0 +499,9 @@
++config SHIBA_PHOSH_THAW_WIFI_TEST
++	bool "Start a Shiba Wi-Fi station after three Phosh thaws"
++	depends on SHIBA_PHOSH_THAW_PCIE_TEST
++	help
++	  Allow the ordinary BCM4398 client to claim the single cold
++	  enumeration after the last thaw. Verify that it used MSI and
++	  entered DMA shutdown before accepting a successful link stop.
++	  No further freezes or link starts are available on this boot.
++
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -668,0 +669,8 @@
++#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
++	/* A failed DMA drain pins the host and prevents this checkpoint. */
++	if (!h->master_attempted || !h->draining || !h->msi.event)
++		return false;
++#else
++	if (h->master_attempted || h->msi.event)
++		return false;
++#endif
+@@ -670,2 +678 @@
+-	       !h->master_attempted && !h->fault && !h->quarantined &&
+-	       !h->msi.armed && !h->msi.event &&
++	       !h->fault && !h->quarantined && !h->msi.armed &&
+@@ -1205 +1212,2 @@
+-	if (IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST))
++	if (IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST) &&
++	    !IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST))
+@@ -1253,0 +1262,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST
++	dev_info(parent, "phosh Wi-Fi client accepted after thaw\n");
++#endif
