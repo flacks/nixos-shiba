@@ -977,6 +977,92 @@ uses a completion to release the waiting task. It leaves the kernel's
 suspend-to-idle wait loop, driver noirq callbacks and sleep current
 for separate tests.
 
+### Timer wake from the suspend-to-idle loop
+
+This USB profile calls Linux's `s2idle_begin()` and `s2idle_loop()`
+after the IRQ timer control passes. It builds the existing loop and
+`s2idle_wake()` from `kernel/power/suspend.c` with `CONFIG_SUSPEND`
+off. The driver noirq callbacks stay disabled and the image checks
+reject `pm_suspend` and `suspend_devices_and_enter`. The test leaves
+UFS and USB powered with the encrypted Phosh root mounted. Wi-Fi
+remains off.
+
+Use the same private inputs, host checks, fresh USB connection and
+recovery procedure as for the timer control. Keep the adapter and
+both USB-Cereal leads connected. The idle-loop model exercises the
+real loop and both callbacks with simulated timer delivery.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/phosh-idle-loop.py "$linux"
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshIdleLoopKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-idle-loop "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-idle-loop --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-idle-loop.img"
+```
+
+Verify the temporary boot and run once over the paired USB link. Wait
+for the watchdog reload before checking the serial capture.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --idle-loop' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --idle-loop "$capture"
+```
+
+The primary timer requests a wake at 200 ms. Its callback records
+whether Linux was in `S2IDLE_STATE_ENTER`, then calls
+`pm_system_wakeup()`. A 420 ms backup also requests a wake and
+counts as a failed run if it fires. Both timers use the same CPU
+timer infrastructure. The independent CL0 watchdog remains active
+in case the kernel stops servicing timers.
+
+Linux drains both timers before restoring device interrupts. The
+test balances its own wake requests, rejects any remaining wake
+request or wake IRQ and requires the idle state to return to
+`S2IDLE_STATE_NONE`. The serial report must show `entered=1`,
+`fallback=0`, `200000 <= fired_us <= returned_us < 420000` and
+the same suspended IRQ count as the preceding control. Both times
+start just before arming the timers. The return time includes cleanup
+of both timers.
+
+This test checks the Linux idle state machine and its wake path.
+The periodic tick remains enabled, all CPUs stay online and the
+kernel uses ordinary CPU idle. These timings cannot establish
+per-core idle residency or battery savings.
+
+#### Idle loop results on December 29
+
+Two fresh USB boots of the same image with the
+[Linux idle-loop changes](https://git.4ray.co/jean/linux-shiba/commit/d19ad0cce74e9680d85707ec7a5a80956a985d8d)
+passed on the installed encrypted Phosh root. In both runs the primary
+callback observed `S2IDLE_STATE_ENTER`, the loop returned to
+`S2IDLE_STATE_NONE` and the backup timer never fired.
+
+| Boot | Control callback | Idle callback | Idle return including cleanup | Suspended IRQs | Restored IRQs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 204.806 ms | 211.930 ms | 211.962 ms | 14 | 14 |
+| Repeat | 207.399 ms | 207.974 ms | 208.006 ms | 14 | 14 |
+
+The control and idle waits each use their own start time. Both boots
+completed all 710 prepared entries, including 285 direct completions,
+and restored all 425 noirq entries. The kernel resumed all seven SCSI
+units and recorded zero UFS commands while frozen. Both direct reads
+and the post-thaw write passed. The watchdog reloaded after thaw.
+
+Phosh stayed locked with the same shell and keyboard processes. The
+host kept the same USB device number and network interface index, and
+the 1 MiB SSH transfers matched on both sides of each test.
+
+Both normal restarts from slot B restored automatic unlock, Phosh,
+wvkbd and Wi-Fi. DNS and HTTPS passed over Wi-Fi. Both slot records
+and all 36 saved boot ranges matched after each return.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

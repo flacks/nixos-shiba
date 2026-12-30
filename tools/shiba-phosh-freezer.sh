@@ -11,9 +11,11 @@ devpm=0
 late=0
 noirq=0
 irq_timer=0
+idle_loop=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
+        --idle-loop) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
         --noirq) noirq=1 ;&
         --late) late=1 ;&
@@ -69,6 +71,13 @@ if ((irq_timer)); then
     [[ $(grep '^CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST=y ]]
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_irq_timer(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((idle_loop)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_idle_loop(=|$)') == shiba.phosh_idle_loop=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_idle_loop(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST=' <<<"$config"; then
     exit 1
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do

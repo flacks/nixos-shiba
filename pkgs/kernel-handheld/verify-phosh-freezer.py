@@ -4,7 +4,8 @@ from pathlib import Path
 import sys
 
 
-def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False):
+def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
+                irq_timer=False, idle_loop=False):
     lines = config.splitlines(keepends=True)
     options = [b"CONFIG_SHIBA_PHOSH_FREEZER_TEST", b"CONFIG_SHIBA_UFS_FREEZER_TEST", b"CONFIG_FREEZER"]
     if scsi:
@@ -31,6 +32,10 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
         if not noirq:
             raise ValueError("Unexpected v4 settings: IRQ timer requires noirq")
         options.append(b"CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST")
+    if idle_loop:
+        if not irq_timer:
+            raise ValueError("Unexpected v4 settings: idle loop requires IRQ timer")
+        options.append(b"CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST")
     for option in options:
         values = [line for line in lines if line.startswith(option + b"=")]
         if values != [option + b"=y\n"]:
@@ -40,7 +45,8 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
 
 
 if __name__ == "__main__":
-    irq_timer = sys.argv[1:2] == ["--irq-timer"]
+    idle_loop = sys.argv[1:2] == ["--idle-loop"]
+    irq_timer = idle_loop or sys.argv[1:2] == ["--irq-timer"]
     noirq = irq_timer or sys.argv[1:2] == ["--noirq"]
     late = noirq or sys.argv[1:2] == ["--late"]
     devpm = late or sys.argv[1:2] == ["--devpm"]
@@ -49,6 +55,7 @@ if __name__ == "__main__":
     keys, candidate = sys.argv[2 if scsi else 1:]
     baseline = Path(keys).read_bytes().splitlines()
     stripped = keys_config(Path(candidate).read_bytes(), scsi=scsi, prepare=prepare,
-                           devpm=devpm, late=late, noirq=noirq, irq_timer=irq_timer).splitlines()
+                           devpm=devpm, late=late, noirq=noirq, irq_timer=irq_timer,
+                           idle_loop=idle_loop).splitlines()
     if [v for v in stripped if v.startswith(b"CONFIG_")] != [v for v in baseline if v.startswith(b"CONFIG_")]:
         raise ValueError("Unexpected v4 settings: changed the installed side-key client")

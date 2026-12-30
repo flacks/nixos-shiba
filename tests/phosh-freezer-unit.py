@@ -78,6 +78,10 @@ TIMER_FLAG = "shiba.phosh_irq_timer=1"
 TIMER = "PM: shiba-dpm: timer_ms=200 fired_us=205000 completed_us=205075 still_masked=11"
 TIMED = [BANNER, NOIRQ[1] + " " + TIMER_FLAG] + NOIRQ[2:]
 TIMED.insert(TIMED.index(DEVICES), TIMER)
+IDLE_FLAG = "shiba.phosh_idle_loop=1"
+IDLE = "PM: shiba-dpm: idle_ms=200 fired_us=204000 returned_us=204050 entered=1 fallback=0 masked=11"
+LOOP = [BANNER, TIMED[1] + " " + IDLE_FLAG] + TIMED[2:]
+LOOP.insert(LOOP.index(DEVICES), IDLE)
 
 
 def capture(lines):
@@ -146,9 +150,12 @@ assert noirq_good == dict(late_good, dpm_noirq=270, dpm_restored=270, dpm_suspen
 timer_good = report(capture(TIMED), irq_timer=True)
 assert timer_good == dict(noirq_good, dpm_timer_ms=200, dpm_fired_us=205000, dpm_completed_us=205075,
                           dpm_still_masked=11)
+idle_good = report(capture(LOOP), idle_loop=True)
+assert idle_good == dict(timer_good, dpm_idle_ms=200, dpm_idle_fired_us=204000, dpm_idle_returned_us=204050,
+                         dpm_idle_entered=True, dpm_idle_fallback=False, dpm_idle_masked=11)
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
-            (dict(irq_timer=True), TIMED)]
+            (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP)]
 for profile, run in profiles:
     for _, other in profiles:
         if other != run:
@@ -212,6 +219,15 @@ for old, new in ((SUSPEND, SUSPEND.replace("56", "61")), (RESUME, RESUME.replace
     reject([new if line == old else line for line in DEVPM], devpm=True)
 reject(DEVPM + [SUSPEND], devpm=True)
 reject(DEVPM + [RESUME], devpm=True)
+for option in ("", "shiba.phosh_idle_loop", "shiba.phosh_idle_loop=0", IDLE_FLAG + " " + IDLE_FLAG):
+    reject([BANNER, LOOP[1].replace(IDLE_FLAG, option)] + LOOP[2:], idle_loop=True)
+for old, new in (("ms=200", "ms=201"), ("204000", "199999"), ("204000", PRIVATE),
+                 ("204050", "203999"), ("204050", "420000"), ("204050", "0204050"),
+                 ("entered=1", "entered=0"), ("fallback=0", "fallback=1"), ("masked=11", "masked=10")):
+    reject([s.replace(old, new) if s == IDLE else s for s in LOOP], idle_loop=True)
+for limit in ("200000", "419999"):
+    seq = [s.replace("204000", limit).replace("204050", limit) if s == IDLE else s for s in LOOP]
+    assert report(capture(seq), idle_loop=True)["dpm_idle_returned_us"] == int(limit)
 for option in ("", "shiba.phosh_irq_timer", "shiba.phosh_irq_timer=0", TIMER_FLAG + " " + TIMER_FLAG):
     reject([BANNER, TIMED[1].replace(TIMER_FLAG, option)] + TIMED[2:], irq_timer=True)
 for old, new in (("ms=200", "ms=201"), ("205000", "199999"), ("205000", PRIVATE),
@@ -278,6 +294,9 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(LATE), ["--late"], late_good),
             (capture(NOIRQ), ["--noirq"], noirq_good),
             (capture(TIMED), ["--irq-timer"], timer_good),
+            (capture(LOOP), ["--idle-loop"], idle_good),
+            (capture(TIMED), ["--idle-loop"], None), (capture(LOOP), ["--irq-timer"], None),
+            (capture(LOOP), ["--idle-loop", "--irq-timer"], None), (capture(LOOP), ["--idle"], None),
             (capture(NOIRQ), ["--irq-timer"], None), (capture(TIMED), ["--noirq"], None),
             (capture(TIMED), ["--noirq", "--irq-timer"], None), (capture(TIMED), ["--irq-t"], None),
             (capture(NOIRQ), ["--noirq", "--late"], None),

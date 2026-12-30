@@ -122,7 +122,9 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False):
+def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
+         irq_timer=False, idle_loop=False):
+    irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer
     late = late or noirq
     devpm = devpm or late
@@ -191,6 +193,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_irq_timer=0" if mode == "wrong-timer-tag" else " shiba.phosh_irq_timer=1"
     if mode == "duplicate-timer-tag":
         cmd += " shiba.phosh_irq_timer=1"
+    if idle_loop and mode != "missing-idle-config" or mode == "unexpected-idle-config":
+        config.append("SHIBA_PHOSH_IDLE_LOOP_TEST")
+    if mode == "duplicate-idle-config":
+        config.append("SHIBA_PHOSH_IDLE_LOOP_TEST")
+    if idle_loop and mode != "missing-idle-tag" or mode == "unexpected-idle-tag":
+        cmd += " shiba.phosh_idle_loop=0" if mode == "wrong-idle-tag" else " shiba.phosh_idle_loop=1"
+    if mode == "duplicate-idle-tag":
+        cmd += " shiba.phosh_idle_loop=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
@@ -228,8 +238,9 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
 
     if scsi:
         inventory(root, mode)
-    args = (["--irq-timer"] if irq_timer else ["--noirq"] if noirq else ["--late"] if late
-            else ["--devpm"] if devpm else ["--prepare"] if prepare else ["--scsi"] if scsi else [])
+    args = (["--idle-loop"] if idle_loop else ["--irq-timer"] if irq_timer else ["--noirq"] if noirq
+            else ["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
+            else ["--scsi"] if scsi else [])
     if mode == "mixed":
         args.append("--scsi")
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
@@ -253,7 +264,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     assert (root / "ops").read_text().splitlines() == expected
 
 
-pre_timer = ("unexpected-timer-config", "unexpected-timer-tag")
+pre_idle = ("unexpected-idle-config", "unexpected-idle-tag")
+pre_timer = ("unexpected-timer-config", "unexpected-timer-tag", *pre_idle)
 pre_noirq = ("unexpected-noirq-config", "unexpected-noirq-tag", *pre_timer)
 pre_late = ("unexpected-late-config", "unexpected-late-tag", *pre_noirq)
 older = ("unexpected-devpm-config", "unexpected-devpm-tag", "unexpected-async-tag", *pre_late)
@@ -273,14 +285,17 @@ noirq_only = ("missing-noirq-tag", "missing-noirq-config", "duplicate-noirq-tag"
               "alert-at-trigger", "alert-after", "missing-ufs", "second-usb", "shared-usb")
 timer_only = ("missing-timer-tag", "missing-timer-config", "duplicate-timer-tag", "duplicate-timer-config",
               "wrong-timer-tag")
+idle_only = ("missing-idle-tag", "missing-idle-config", "duplicate-idle-tag", "duplicate-idle-config",
+             "wrong-idle-tag")
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
                        ("noirq", prepare_only + devpm_only + late_only + noirq_only + pre_timer),
-                       ("irq_timer", prepare_only + devpm_only + late_only + noirq_only + timer_only)):
+                       ("irq_timer", prepare_only + devpm_only + late_only + noirq_only + timer_only + pre_idle),
+                       ("idle_loop", prepare_only + devpm_only + late_only + noirq_only + timer_only + idle_only)):
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified all seven profiles, SCSI and USB guards and simulated thaw recovery.")
+print("Phosh runner verified all eight profiles, SCSI and USB guards and simulated thaw recovery.")

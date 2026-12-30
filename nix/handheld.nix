@@ -246,6 +246,16 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --irq-timer wlan-keys.config .config
     '';
   });
+  # Run the kernel's s2idle loop with only the test timers as wake sources.
+  stablePhoshIdleLoopKernel = stablePhoshIrqTimerKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-idle-loop";
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-idle-loop.patch}
+      bash scripts/config --enable SHIBA_PHOSH_IDLE_LOOP_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --idle-loop wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

@@ -171,8 +171,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   each suspended and restored 14 interrupt lines. A physical tap
   worked after resume. Two [timer tests](docs/phosh.md#timer-delivery-with-device-interrupts-suspended)
   then delivered a 200 ms timer with the same 14 lines suspended.
-  USB and storage stayed powered with Wi-Fi off. The tests skipped
-  driver noirq callbacks. B still disables system suspend.
+  On two more USB boots, the [Linux suspend-to-idle loop](docs/phosh.md#timer-wake-from-the-suspend-to-idle-loop)
+  returned in 212 ms and 208 ms on the primary timer. USB and storage
+  stayed powered with Wi-Fi off. The tests skipped driver noirq
+  callbacks. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed
