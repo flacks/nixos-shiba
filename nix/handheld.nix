@@ -276,6 +276,16 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --idle-cycles wlan-keys.config .config
     '';
   });
+  # Test the Wi-Fi PCIe host only after Phosh has thawed.
+  stablePhoshThawPcieKernel = stablePhoshIdleCyclesKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-thaw-pcie";
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-thaw-pcie.patch}
+      bash scripts/config --enable SHIBA_PHOSH_THAW_PCIE_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --thaw-pcie wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

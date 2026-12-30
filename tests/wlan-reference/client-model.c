@@ -36,10 +36,16 @@ typedef uint64_t u64;
 #define U32_MAX UINT32_MAX
 #define PCIE_MSI_ADDR_LO 0x820
 #define PCIE_MSI_ADDR_HI 0x824
+#define IS_ENABLED(x) IS_ENABLED_##x
 #ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
-#define IS_ENABLED(x) (x)
+#define IS_ENABLED_CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT 1
 #else
-#define IS_ENABLED(x) 0
+#define IS_ENABLED_CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT 0
+#endif
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST 1
+#else
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST 0
 #endif
 #define PCI_BUS_FLAGS_NO_MSI 1
 #define PCIE_MSI_INTR0_STATUS 0x830
@@ -421,12 +427,14 @@ static void pci_disable_device(struct pci_dev *dev)
 	dev->enabled = false;
 }
 
-#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(TEST_RADIO)
+#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(CONFIG_SHIBA_WLAN_CLIENT)
 static bool pci_dev_msi_enabled(struct pci_dev *dev)
 {
 	return dev->msi_enabled;
 }
+#endif
 
+#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(TEST_RADIO)
 static unsigned int irq_find_mapping(void *domain, unsigned int hwirq)
 {
 	assert(domain == &h && !hwirq);
@@ -434,7 +442,7 @@ static unsigned int irq_find_mapping(void *domain, unsigned int hwirq)
 }
 #endif
 
-#ifdef TEST_CLIENT
+#ifdef CONFIG_SHIBA_WLAN_CLIENT
 /* Exercise the actual claim checks too, including the host lock and PCI
  * driver's reference. The topology itself is tested in the DMA model.
  */
@@ -450,6 +458,7 @@ static bool check_error;
 
 static struct pci_dev *pci_dev_get(struct pci_dev *d)
 {
+	assert(!IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST));
 	assert(h.lock && !h.client && d == &ep);
 	return d;
 }
@@ -458,6 +467,7 @@ static struct pci_dev *pci_dev_get(struct pci_dev *d)
 
 static bool mutex_trylock(bool *lock)
 {
+	assert(!IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST));
 	if (*lock)
 		return false;
 	*lock = true;
@@ -727,11 +737,14 @@ static void test_release_failure(void)
 }
 #endif
 
-#ifdef TEST_CLIENT
+#ifdef CONFIG_SHIBA_WLAN_CLIENT
 static void prepare_claim(unsigned int cycle)
 {
 	init();
-	check_error = shiba_client_released = false;
+	check_error = false;
+#ifdef TEST_CLIENT
+	shiba_client_released = false;
+#endif
 	h.client = NULL;
 	h.client_driver = NULL;
 	h.online = true;
@@ -745,7 +758,9 @@ static void prepare_claim(unsigned int cycle)
 	ep.class = 0x028000;
 	ep.revision = 3;
 }
+#endif
 
+#ifdef TEST_CLIENT
 static void claim_msi(unsigned int cycle)
 {
 	prepare_claim(cycle);
@@ -1128,6 +1143,22 @@ int main(void)
 #endif
 	for (unsigned int cycle = 0; cycle < cycles; cycle++)
 		test_claim(cycle);
+#elif defined(CONFIG_SHIBA_WLAN_CLIENT)
+	/* The same claimable endpoint must remain host-only on a thaw trial.
+	 * Catch even transient host lock or PCI reference acquisition above.
+	 */
+	prepare_claim(0);
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+	assert(shiba_wlan_client_begin(&ep) == -EOPNOTSUPP);
+	assert(!h.lock && !h.client && !h.client_driver && !reads && !writes);
+	assert(root.bus_flags == PCI_BUS_FLAGS_NO_MSI && child.bus_flags == PCI_BUS_FLAGS_NO_MSI);
+	puts("PASS Phosh thaw denies the client before ownership or PCI access");
+#else
+	assert(!shiba_wlan_client_begin(&ep) && !h.lock);
+	assert(h.client == &ep && h.client_driver == &pcieh);
+	assert(!root.bus_flags && !child.bus_flags);
+	puts("PASS ordinary client claims the same idle endpoint");
+#endif
 #endif
 #ifdef CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT
 	test_preflight();

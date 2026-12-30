@@ -12,7 +12,7 @@ import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
             "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm", "--phosh-late", "--phosh-noirq",
-            "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles",
+            "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles", "--phosh-thaw-pcie",
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
@@ -22,7 +22,8 @@ vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
 slab = mode == "--wlan-slab"
-phosh_idle_cycles = mode == "--phosh-idle-cycles"
+phosh_thaw_pcie = mode == "--phosh-thaw-pcie"
+phosh_idle_cycles = mode == "--phosh-idle-cycles" or phosh_thaw_pcie
 phosh_power_wake = mode == "--phosh-power-wake" or phosh_idle_cycles
 phosh_idle_loop = mode == "--phosh-idle-loop" or phosh_power_wake
 phosh_irq_timer = mode == "--phosh-irq-timer" or phosh_idle_loop
@@ -66,7 +67,7 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wif
     if defer_wifi is None:
         defer_wifi = profile in ("--wlan-keys", "--phosh-freezer", "--phosh-scsi", "--phosh-prepare",
                                  "--phosh-devpm", "--phosh-late", "--phosh-noirq", "--phosh-irq-timer",
-                                 "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles")
+                                 "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles", "--phosh-thaw-pcie")
     if defer_wifi:
         cmd.append("--defer-wifi")
     if boot_wifi:
@@ -140,6 +141,12 @@ with tempfile.TemporaryDirectory() as tmp:
                       "--phosh-late", "--phosh-devpm", "--phosh-prepare", "--phosh-scsi", "--phosh-freezer",
                       "--wlan-keys"):
             pack(dest, "not allowed with argument", profile="--phosh-idle-cycles", extra=(other,))
+        pack(dest, "--phosh-thaw-pcie requires --defer-wifi", profile="--phosh-thaw-pcie", defer_wifi=False)
+        pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-thaw-pcie", defer_wifi=False, boot_wifi=True)
+        for other in ("--phosh-idle-cycles", "--phosh-power-wake", "--phosh-idle-loop", "--phosh-irq-timer",
+                      "--phosh-noirq", "--phosh-late", "--phosh-devpm", "--phosh-prepare", "--phosh-scsi",
+                      "--phosh-freezer", "--wlan-keys", "--wlan-host", "--wlan-awake"):
+            pack(dest, "not allowed with argument", profile="--phosh-thaw-pcie", extra=(other,))
         if phosh_freezer:
             pack(dest, "Unexpected v4 settings", profile="--wlan-keys", defer_wifi=False, boot_wifi=True)
         if wlan_keys:
@@ -408,7 +415,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                "SHIBA_PHOSH_SCSI_TEST", "SHIBA_PHOSH_PREPARE_TEST", "SHIBA_PHOSH_DEVPM_TEST",
                                "SHIBA_PHOSH_LATE_TEST", "SHIBA_PHOSH_NOIRQ_TEST", "SHIBA_PHOSH_IRQ_TIMER_TEST",
                                "SHIBA_PHOSH_IDLE_LOOP_TEST", "SHIBA_PHOSH_POWER_WAKE_TEST",
-                               "SHIBA_PHOSH_IDLE_CYCLES_TEST", "SHIBA_RAM_WLAN_RESTART",
+                               "SHIBA_PHOSH_IDLE_CYCLES_TEST", "SHIBA_PHOSH_THAW_PCIE_TEST", "SHIBA_RAM_WLAN_RESTART",
                                "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
                                "PM_GENERIC_DOMAINS_SLEEP", "FW_CACHE", "VT_CONSOLE_SLEEP",
                                "HOTPLUG_CPU", "PM_SLEEP_SMP", "HIBERNATION", "HIBERNATE_CALLBACKS",
@@ -438,6 +445,8 @@ with tempfile.TemporaryDirectory() as tmp:
                         options.append("SHIBA_PHOSH_POWER_WAKE_TEST")
                     if phosh_idle_cycles:
                         options.append("SHIBA_PHOSH_IDLE_CYCLES_TEST")
+                    if phosh_thaw_pcie:
+                        options.append("SHIBA_PHOSH_THAW_PCIE_TEST")
                     for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
@@ -546,6 +555,15 @@ with tempfile.TemporaryDirectory() as tmp:
             markers.append((slab_marker, "Unexpected WLAN slab checks"))
             phosh_markers = (b"phosh freezer begin host idle\n", b"phosh freezer thawed host idle\n")
             markers.extend((marker, "Unexpected Phosh freezer markers") for marker in phosh_markers)
+            thaw_markers = (b"phosh PCIe start after thaw\n", b"phosh PCIe stopped after thaw\n")
+            markers.extend((marker, "Unexpected Phosh PCIe markers after thaw") for marker in thaw_markers)
+            if phosh_thaw_pcie:
+                markers.append((b"phosh PCIe unknown\n", "Unexpected Phosh PCIe markers after thaw"))
+                for old, duplicate in (thaw_markers, thaw_markers[::-1]):
+                    image = (kernel / "Image").read_bytes().replace(old, b"X" * len(old)) + duplicate
+                    (altered / "Image").write_bytes(image)
+                    (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                    pack(dest, "Unexpected Phosh PCIe markers after thaw", kernel=altered)
             idle_cycle = b"phosh idle cycle=%u begin\n"
             markers.append((idle_cycle, "Unexpected Phosh idle cycle marker"))
             if phosh_idle_cycles:
@@ -658,6 +676,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (wlan_keys and marker == keys_policy) or
                         (phosh_freezer and marker in phosh_markers) or
                         (phosh_idle_cycles and marker == idle_cycle) or
+                        (phosh_thaw_pcie and marker in thaw_markers) or
                         (phosh_scsi and marker == scsi) or
                         (phosh_prepare and marker == prepare) or
                         (phosh_devpm and marker == cycle) or
@@ -799,6 +818,7 @@ with tempfile.TemporaryDirectory() as tmp:
             (b"shiba.phosh_idle_loop=1", phosh_idle_loop),
             (b"shiba.phosh_power_wake=1", phosh_power_wake),
             (b"shiba.phosh_idle_cycles=1", phosh_idle_cycles),
+            (b"shiba.phosh_thaw_pcie=1", phosh_thaw_pcie),
         ) if required]
         assert [x for x in command if x.partition(b"=")[0] == b"pm_async"] == (
             [b"pm_async=off"] if phosh_devpm else [])

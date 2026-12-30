@@ -14,9 +14,11 @@ irq_timer=0
 idle_loop=0
 power_wake=0
 idle_cycles=0
+thaw_pcie=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
+        --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles) idle_cycles=1 ;&
         --power-wake) power_wake=1 ;&
         --idle-loop) idle_loop=1 ;&
@@ -96,6 +98,14 @@ if ((idle_cycles)); then
     [[ $(grep '^CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y ]]
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_idle_cycles(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((thaw_pcie)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_pcie(=|$)') == shiba.phosh_thaw_pcie=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=y ]]
+    grep -Fxq 'CONFIG_SHIBA_WLAN_MSI=y' <<<"$config"
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_pcie(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=' <<<"$config"; then
     exit 1
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
@@ -252,7 +262,7 @@ if ((scsi)); then
     scsi_inventory
 fi
 # The normal station service also binds the platform driver. With it
-# masked we need just the explicit channel 1 probe. Leave link untouched.
+# masked we need just the explicit channel 1 probe before freezing.
 [[ -d $driver && ! -e $port/driver && ! -L $port/driver ]]
 [[ $(<"$port/driver_override") == '(null)' && $(<"$port/waiting_for_supplier") == 0 ]]
 printf 'shiba-wlan-host\n' >"$port/driver_override"
@@ -278,7 +288,11 @@ fi
 dir=$(mktemp -d /var/tmp/shiba-freezer.XXXXXXXX)
 restore=0
 relight=0
+pcie_online=0
 cleanup() {
+    if ((pcie_online)); then
+        printf 'stop\n' >"$port/link" || echo 'PCIe cleanup failed' >&2
+    fi
     if ((restore)); then
         printf '20000\n' >"$limit"
     fi
@@ -410,10 +424,63 @@ run_cycle() {
     rm -f -- "$dir/before" "$dir/after"
 }
 
+pcie_cold_check() {
+    local taint probe fn bridge ep
+    local -a nodes
+    guard
+    cycle_guard
+    scsi_inventory
+    check_lock
+    [[ $(desktop) == "$initial" && -w $port/link && -r $port/chip_id ]]
+    [[ ! -e /sys/bus/pci/drivers/pcieh && ! -e /sys/bus/pci/drivers/shiba-wlan-dma ]]
+    awk '/shiba-wlan-msi/ {exit 1}' /proc/interrupts
+    taint=$(</proc/sys/kernel/tainted)
+    [[ $taint == 0 || $taint == 4 ]]
+    probe=$(write_probe "$dir/before")
+    [[ $(direct "$dir/before") == "$probe" ]]
+
+    # The ordinary client stays unregistered. Never stage firmware,
+    # allocate endpoint vectors or enable bus mastering in this test.
+    printf 'start\n' >"$port/link"
+    pcie_online=1
+    [[ $(<"$port/chip_id") == 60034398 ]]
+    nodes=(/sys/bus/pci/devices/*)
+    [[ ${#nodes[@]} == 2 ]]
+    bridge=${nodes[0]}
+    ep=${nodes[1]}
+    [[ $bridge == *:00:00.0 && $ep == "${bridge%:00:00.0}:01:00.0" ]]
+    [[ $(<"$bridge/vendor") == 0x144d && $(<"$bridge/device") == 0xa5a5 ]]
+    [[ $(<"$ep/vendor") == 0x14e4 && $(<"$ep/device") == 0x4444 ]]
+    [[ $(<"$ep/subsystem_device") == 0x4398 && $(<"$ep/revision") == 0x03 ]]
+    for fn in "$bridge" "$ep"; do
+        [[ ! -L $fn/driver && ! -e $fn/driver ]]
+        [[ $(od -An -tx2 -j4 -N2 "$fn/config" | tr -d ' ') == 0002 ]]
+    done
+    awk '/shiba-wlan-msi/ { n++; if (!/GICv3 +471 +Level/) bad=1 }
+         END {exit bad || n!=1}' /proc/interrupts
+    [[ ! -e /sys/class/net/wlan0 && ! -e /sys/bus/pci/drivers/pcieh ]]
+    pcie_online=0
+    printf 'stop\n' >"$port/link"
+
+    guard
+    cycle_guard
+    scsi_inventory
+    check_lock
+    [[ $(desktop) == "$initial" && $(</proc/sys/kernel/tainted) == "$taint" ]]
+    awk '/shiba-wlan-msi/ {exit 1}' /proc/interrupts
+    [[ $(direct "$dir/before") == "$probe" ]]
+    probe=$(write_probe "$dir/after")
+    [[ $(direct "$dir/after") == "$probe" ]]
+    echo "BCM4398 enumerated without bus mastering, PCIe stopped and storage verified"
+}
+
 # Keep the same driver binding, lock timestamp and process identities.
 # Stop on any failure, including a failed proof of recovery after thaw.
 run_cycle 1
 if ((idle_cycles)); then
     run_cycle 2
     run_cycle 3
+fi
+if ((thaw_pcie)); then
+    pcie_cold_check
 fi

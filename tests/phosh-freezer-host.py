@@ -24,10 +24,19 @@ def prepare(kernel, work):
                              kconfig, re.M | re.S)
     assert cycle_config and re.search(r"^\s*depends on SHIBA_PHOSH_POWER_WAKE_TEST\b",
                                       cycle_config[1], re.M)
+    pcie_config = re.search(r"^config SHIBA_PHOSH_THAW_PCIE_TEST\n(.*?)(?=^\S)",
+                            kconfig, re.M | re.S)
+    assert pcie_config and re.search(r"^\s*depends on SHIBA_PHOSH_IDLE_CYCLES_TEST && SHIBA_WLAN_MSI\b",
+                                     pcie_config[1], re.M)
+    assert re.search(r"^config SHIBA_PHOSH_FREEZER_TEST\n[^\n]*\n\s*depends on SHIBA_WLAN_CLIENT\b",
+                     kconfig, re.M)
     host = (drivers / "shiba-wlan-host.h").read_text()
     phy = (drivers / "shiba-wlan-pcie-snapshot.c").read_text()
     isolated = re.search(r"^#define SHIBA_PHY_ISOLATED\s+0x[0-9a-fA-F]+$", phy, re.M)
     assert isolated
+    begin = host.index("int shiba_wlan_client_begin(")
+    assert re.search(r"if \(IS_ENABLED\(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST\)\)\s+return -EOPNOTSUPP;",
+                     host[begin:host.index("if (ep->bus->ops", begin)])
 
     def section(start, end):
         i = host.index(start)
@@ -37,6 +46,10 @@ def prepare(kernel, work):
     (work / "host.h").write_text(
         isolated[0] + "\n" + section("struct shiba_host {", "\n};")
         + section("static bool shiba_host_active(", "\n}")
+        + "#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST\n"
+        + section("static bool shiba_ram_host_off(", "\n}")
+        + section("static bool shiba_phosh_host_stopped(", "\n}")
+        + "#endif\n"
         + section("static int shiba_host_start(", "\n}")
         + section("static ssize_t link_store(", "static DEVICE_ATTR_WO(link);"))
     (work / "freezer.h").write_text(
@@ -57,7 +70,8 @@ def main():
         freezer = ["-DCONFIG_SHIBA_PHOSH_FREEZER_TEST=1", "-DCONFIG_SHIBA_UFS_FREEZER_TEST=1",
                    "-DCONFIG_FREEZER=1"]
         power = freezer + ["-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=1"]
-        for variant in ([], freezer, power, power + ["-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1"]):
+        cycles = power + ["-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1"]
+        for variant in ([], freezer, power, cycles, cycles + ["-DCONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=1"]):
             binary = work / "model"
             subprocess.run([*cc, *flags, *variant, "-I", work, MODEL, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=15)

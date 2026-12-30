@@ -5,7 +5,7 @@ import sys
 
 
 def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
-                irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False):
+                irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False):
     lines = config.splitlines(keepends=True)
     options = [b"CONFIG_SHIBA_PHOSH_FREEZER_TEST", b"CONFIG_SHIBA_UFS_FREEZER_TEST", b"CONFIG_FREEZER"]
     if scsi:
@@ -44,6 +44,10 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
         if not power_wake:
             raise ValueError("Unexpected v4 settings: idle cycles require Power wake")
         options.append(b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST")
+    if thaw_pcie:
+        if not idle_cycles:
+            raise ValueError("Unexpected v4 settings: PCIe after thaw requires idle cycles")
+        options.append(b"CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST")
     for option in options:
         values = [line for line in lines if line.startswith(option + b"=")]
         if values != [option + b"=y\n"]:
@@ -53,7 +57,8 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
 
 
 if __name__ == "__main__":
-    idle_cycles = sys.argv[1:2] == ["--idle-cycles"]
+    thaw_pcie = sys.argv[1:2] == ["--thaw-pcie"]
+    idle_cycles = thaw_pcie or sys.argv[1:2] == ["--idle-cycles"]
     power_wake = idle_cycles or sys.argv[1:2] == ["--power-wake"]
     idle_loop = power_wake or sys.argv[1:2] == ["--idle-loop"]
     irq_timer = idle_loop or sys.argv[1:2] == ["--irq-timer"]
@@ -66,6 +71,7 @@ if __name__ == "__main__":
     baseline = Path(keys).read_bytes().splitlines()
     stripped = keys_config(Path(candidate).read_bytes(), scsi=scsi, prepare=prepare,
                            devpm=devpm, late=late, noirq=noirq, irq_timer=irq_timer,
-                           idle_loop=idle_loop, power_wake=power_wake, idle_cycles=idle_cycles).splitlines()
+                           idle_loop=idle_loop, power_wake=power_wake, idle_cycles=idle_cycles,
+                           thaw_pcie=thaw_pcie).splitlines()
     if [v for v in stripped if v.startswith(b"CONFIG_")] != [v for v in baseline if v.startswith(b"CONFIG_")]:
         raise ValueError("Unexpected v4 settings: changed the installed side-key client")

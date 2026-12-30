@@ -1279,6 +1279,86 @@ unlock and Wi-Fi. DNS and HTTPS over Wi-Fi worked, and both slot
 records and all 36 boot ranges matched. This test used the periodic
 tick and did not measure battery drain or exercise Wi-Fi during suspend.
 
+### Enumerating Wi-Fi PCIe after the third wake
+
+Use this temporary USB profile to test the Wi-Fi PCIe host on the
+encrypted Phosh root. Follow the [three-cycle procedure](#three-suspend-to-idle-cycles-on-one-phosh-boot)
+with the same paired phone and verified recovery image. The test
+masks Wi-Fi startup, blocks the BCM4398 client from claiming the
+endpoint and needs no network credentials or firmware transfer.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/wlan-transport.py "$linux"
+python3 -IB tests/wlan-client.py "$linux"
+python3 -IB tests/phosh-freezer-host.py "$linux"
+python3 -IB tests/phosh-freezer-unit.py
+python3 -IB tests/phosh-freezer-runner.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshThawPcieKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-thaw-pcie "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-thaw-pcie --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-thaw-pcie.img"
+```
+
+Record serial from before boot. Verify the running image, check the
+USB connection and lock Phosh. Leave the buttons alone throughout.
+Only the host binding that completed the third thaw can start the
+link. A failed freeze, rebind or consumed start leaves it unavailable.
+The runner checks for a new watchdog reload and verifies the desktop
+and storage again before requesting that single start.
+
+```bash
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=Thaw-PCIe bash -s -- --thaw-pcie' \
+  < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --thaw-pcie "$capture"
+```
+
+The expected PCI devices are the Samsung bridge and Broadcom
+endpoint. Both must be unbound with memory access enabled and bus
+mastering disabled. The MSI receiver must be masked with no mapped
+vector. On stop, the kernel checks the restored interrupt controller,
+released resources and isolated PHY with PMU bit 10 retained.
+The runner checks for an empty PCI bus, no MSI handler, no new kernel
+taint and successful direct reads and writes. Return to B and verify
+USB, storage, Phosh and normal Wi-Fi as in the three-cycle test.
+
+#### PCIe results on December 30
+
+Two boots of the same USB image with the
+[Linux host change](https://git.4ray.co/jean/linux-shiba/commit/95e75639eedd68e8b738ac20d7c2b3bb1f1fda16)
+each completed three timer wakes before the first PCIe start.
+Power stayed armed on IRQ 94 without a press. Each wake restored
+13 device interrupts and 425 noirq entries. All seven SCSI units
+resumed, and no UFS commands occurred while frozen.
+
+| USB boot | Cycle | Fallback wait | Watchdog interval |
+| --- | ---: | ---: | ---: |
+| First | 1 | 7.140 s | 14.017 s |
+| First | 2 | 7.112 s | 13.985 s |
+| First | 3 | 7.196 s | 14.081 s |
+| Repeat | 1 | 7.068 s | 13.947 s |
+| Repeat | 2 | 7.160 s | 14.046 s |
+| Repeat | 3 | 7.088 s | 13.971 s |
+
+On both boots the Samsung bridge (`144d:a5a5`) and BCM4398
+(`14e4:4444`, revision 3) reported PCI command `0x0002`. The
+chip ID was `0x60034398`. The receiver on hardware IRQ 471 stayed
+masked with zero mapped vectors. After teardown Linux reported an
+empty PCI bus and no receiver handler. The storage checks passed,
+USB stayed enumerated and Phosh stayed locked with the same shell
+and wvkbd processes.
+
+Both normal restarts from slot B restored automatic unlock, Phosh
+and Wi-Fi. DNS and HTTPS over Wi-Fi passed and all 36 boot ranges
+matched. The temporary kernel verified cold enumeration after wake.
+It did not load radio firmware, associate with a network or suspend
+a connected station.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

@@ -18,6 +18,7 @@
 #define CONFIG_PCIEASPM 1
 #define IS_ENABLED(x) (x)
 #define READ_ONCE(x) (x)
+#define BIT(n) (1U << (n))
 #define atomic_t int
 #define ATOMIC_INIT(x) (x)
 #define atomic_xchg(p, v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
@@ -41,8 +42,15 @@ struct device_attribute {
 struct mutex { bool held; };
 struct notifier_block { int unused; };
 struct shiba_route { int unused; };
-struct shiba_wlan_link { bool attempted; void *port, *ufs; };
-struct shiba_wlan_msi { struct { struct { void *irq_domain; } pp; } pci; };
+struct shiba_wlan_link {
+	bool attempted, stop_error;
+	void *port, *ufs;
+	struct { u32 retained; bool uncertain; } regs;
+};
+struct shiba_wlan_msi {
+	struct { struct { void *irq_domain; } pp; } pci;
+	bool armed, event;
+};
 
 static void mutex_lock(struct mutex *m)
 {
@@ -69,8 +77,29 @@ static struct mutex *acquire(struct mutex *m)
 }
 
 static int trained;
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+static void *shiba_live_io;
+static struct { void *owner, *bus; } shiba_root, shiba_ep;
+static struct { unsigned int depth; } shiba_config;
+static struct { void *parent, *child; } shiba_aperture;
+static unsigned int starts, stops, stopped;
+enum link_fault {
+	BUSY_DOMAIN, BUSY_PMU, BUSY_CLIENT, BAD_READ, TRAIN_FAIL, STOP_FAIL,
+	LEFT_DOMAIN, LEFT_MASTER, WRONG_PMU, CLEAN,
+};
+static enum link_fault issue;
+struct shiba_host;
+static bool shiba_phosh_host_idle(struct device *d, struct shiba_host *host);
+static int shiba_host_train(struct device *d, struct shiba_host *host);
+static int shiba_host_stop(struct shiba_host *host);
+static int shiba_wlan_check(struct device *d, u32 *word);
+static bool irq_find_matching_host(void *node, int type);
+static void dev_info(struct device *d, const char *msg, ...);
+#else
 #define shiba_host_train(dev, host) (++trained, 0)
 #define shiba_host_stop(host) (-EIO)
+#endif
+#define DOMAIN_BUS_PCI_MSI 1
 #include "host.h"
 
 static struct shiba_host h;
@@ -102,17 +131,25 @@ static enum failure {
 #define CAP_SYS_ADMIN 21
 #define capable(cap) ((cap) == CAP_SYS_ADMIN && admin)
 #define mutex_trylock(m) (!(m)->held && acquire(m))
-#define DOMAIN_BUS_PCI_MSI 1
+static bool access_locked(void)
+{
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+	if (notices && step >= 2 && !pm_freezing && !pm_nosig_freezing)
+		return h.lock.held;
+#endif
+	return system_transition_mutex.held && h.lock.held;
+}
+
 static bool irq_find_matching_host(void *node, int type)
 {
 	assert(node == dev.of_node && type == DOMAIN_BUS_PCI_MSI);
-	assert(system_transition_mutex.held && h.lock.held);
+	assert(access_locked());
 	return domain;
 }
 
 static int shiba_wlan_check(struct device *d, u32 *word)
 {
-	assert(d == &dev && system_transition_mutex.held && h.lock.held);
+	assert(d == &dev && access_locked());
 	assert(!pm_freezing || fault == USERS_BUSY);
 	assert(!pm_nosig_freezing || fault == THREADS_BUSY);
 	checks++;
@@ -122,6 +159,18 @@ static int shiba_wlan_check(struct device *d, u32 *word)
 
 static void dev_info(struct device *d, const char *msg, ...)
 {
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+	if (!strcmp(msg, "phosh PCIe start after thaw\n")) {
+		assert(d == &dev && h.lock.held && notices && step >= 2);
+		assert(!starts++ && !trained && !stops && !h.phosh_pcie_ready);
+		return;
+	}
+	if (!strcmp(msg, "phosh PCIe stopped after thaw\n")) {
+		assert(d == &dev && h.lock.held && !h.online);
+		assert(starts && trained && stops && !stopped++ && issue == CLEAN);
+		return;
+	}
+#endif
 	assert(d == &dev && system_transition_mutex.held);
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
 	if (!strcmp(msg, "phosh idle cycle=%u begin\n")) {
@@ -141,6 +190,9 @@ static void dev_info(struct device *d, const char *msg, ...)
 		assert(!strcmp(msg, "phosh freezer thawed host idle\n"));
 		assert(h.freeze_attempted == !ANOTHER);
 		assert(h.lock.held && !notices++ && checks == 2 && thaws == 1);
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+		assert(!h.phosh_pcie_ready);
+#endif
 	}
 }
 
@@ -194,8 +246,10 @@ static void thaw_processes(void)
 
 static void radio_blocked(void)
 {
+	int before = trained;
+
 	assert(LINK("start") == -EOPNOTSUPP && LINK("restart") == -EINVAL);
-	assert(!h.lock.held && !trained);
+	assert(!h.lock.held && trained == before);
 }
 
 static void check_freezing(void)
@@ -294,6 +348,11 @@ static void attempt(enum failure scenario)
 	assert(FREEZE(REQUEST) == -EBUSY && checks == before);
 	assert(h.freeze_attempted && !h.lock.held && !system_transition_mutex.held);
 #endif
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+	assert(h.phosh_pcie_ready == (scenario == OK && !ANOTHER));
+	if (h.phosh_pcie_ready)
+		return;
+#endif
 	radio_blocked();
 }
 
@@ -305,8 +364,142 @@ static void reject_others(unsigned int allowed)
 			assert(FREEZE(requests[i]) == -EBUSY);
 	}
 	assert(!markers && !h.lock.held && !system_transition_mutex.held);
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+	if (h.phosh_pcie_ready)
+		return;
+#endif
 	radio_blocked();
 }
+
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+/* Model the PCI hardware boundary. Keep the actual readiness checks
+ * on both sides of training and teardown.
+ */
+static int shiba_host_train(struct device *d, struct shiba_host *host)
+{
+	assert(d == &dev && host == &h && h.lock.held && !h.phosh_pcie_ready);
+	assert(!system_transition_mutex.held && !pm_freezing && !pm_nosig_freezing);
+	assert(step == 3 && starts == 1 && !trained++);
+	h.link.attempted = true;
+	if (issue == TRAIN_FAIL)
+		return -ETIMEDOUT;
+	h.online = true;
+	h.msi.pci.pp.irq_domain = &dev;
+	return 0;
+}
+
+static int shiba_host_stop(struct shiba_host *host)
+{
+	assert(host == &h && h.lock.held && h.online && trained && !stops++);
+	if (issue == STOP_FAIL)
+		return -EBUSY;
+	h.online = false;
+	h.msi.pci.pp.irq_domain = NULL;
+	h.link.regs.retained = BIT(10);
+	h.master_attempted = issue == LEFT_MASTER;
+	domain = issue == LEFT_DOMAIN;
+	pmu = SHIBA_PHY_ISOLATED | (issue == WRONG_PMU ? 0 : BIT(10));
+	return 0;
+}
+
+static void stopped_checks(void)
+{
+	mutex_lock(&h.lock);
+	assert(shiba_phosh_host_stopped(&dev, &h));
+#define REJECT(member, value) do { \
+	__auto_type saved = (member); \
+	(member) = (value); \
+	assert(!shiba_phosh_host_stopped(&dev, &h)); \
+	(member) = saved; \
+} while (0)
+	REJECT(h.online, true);
+	REJECT(h.reserved, true);
+	REJECT(h.bridge, true);
+	REJECT(h.atu, true);
+	REJECT(h.selector, true);
+	REJECT(h.staged, 1);
+	REJECT(h.bars, 1);
+	REJECT(h.root, (void *)&dev);
+	REJECT(h.child, (void *)&dev);
+	REJECT(h.link.port, &dev);
+	REJECT(h.link.ufs, &dev);
+	REJECT(h.link.attempted, false);
+	REJECT(h.link.stop_error, true);
+	REJECT(h.link.regs.retained, 0);
+	REJECT(h.link.regs.uncertain, true);
+	REJECT(shiba_live_io, &dev);
+	REJECT(shiba_root.owner, &dev);
+	REJECT(shiba_root.bus, &dev);
+	REJECT(shiba_ep.bus, &dev);
+	REJECT(shiba_config.depth, 1);
+	REJECT(shiba_aperture.parent, &dev);
+	REJECT(shiba_aperture.child, &dev);
+	REJECT(h.client, (void *)&dev);
+	REJECT(h.client_driver, (void *)&dev);
+	REJECT(h.master_attempted, true);
+	REJECT(h.fault, true);
+	REJECT(h.quarantined, true);
+	REJECT(h.msi.pci.pp.irq_domain, &dev);
+	REJECT(h.msi.armed, true);
+	REJECT(h.msi.event, true);
+	REJECT(domain, true);
+	REJECT(pmu_error, -EIO);
+	REJECT(pmu, SHIBA_PHY_ISOLATED);
+#undef REJECT
+	mutex_unlock(&h.lock);
+}
+
+static void pcie(enum link_fault scenario)
+{
+	assert(h.phosh_pcie_ready && LINK("restart") == -EINVAL && LINK("stop") == -EINVAL);
+	issue = scenario;
+	domain = issue == BUSY_DOMAIN;
+	pmu_error = issue == BAD_READ ? -EIO : 0;
+	h.master_attempted = issue == BUSY_CLIENT;
+	if (issue == BUSY_PMU)
+		pmu |= BIT(10);
+	if (issue < TRAIN_FAIL) {
+		assert(LINK("start") == -EBUSY && !trained && !starts && !stops);
+		domain = h.master_attempted = false;
+		pmu_error = 0;
+		pmu = SHIBA_PHY_ISOLATED;
+	} else if (issue == TRAIN_FAIL) {
+		assert(LINK("start") == -ETIMEDOUT && trained == 1 && !stops);
+	} else {
+		int expected = issue == STOP_FAIL ? -EBUSY : issue == CLEAN ? 4 : -EIO;
+
+		assert(LINK("start") == 5 && trained == 1 && !stops);
+		assert(!h.phosh_pcie_ready && h.online && !h.lock.held);
+		reject_others(3);
+		assert(LINK("stop") == expected && stops == 1 && stopped == (issue == CLEAN));
+		if (issue == CLEAN) {
+			assert(LINK("stop") == -EINVAL);
+			stopped_checks();
+		}
+	}
+	assert(!h.phosh_pcie_ready && !h.lock.held);
+	reject_others(3);
+	h = (struct shiba_host){};
+	reject_others(3);
+}
+
+static void trial_links(void)
+{
+	/* Each injected fault consumes the one start earned by this thaw. */
+	for (int i = BUSY_DOMAIN; i <= CLEAN; i++) {
+		pid_t child = fork();
+		int status;
+
+		assert(child >= 0);
+		if (!child) {
+			pcie(i);
+			_exit(0);
+		}
+		assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+		       !WEXITSTATUS(status));
+	}
+}
+#endif
 
 static void sequence(unsigned int last, enum failure scenario, bool rebind)
 {
@@ -326,6 +519,10 @@ static void sequence(unsigned int last, enum failure scenario, bool rebind)
 		}
 		/* Neither failure nor cycle 3 permits a fourth command. */
 		reject_others(3);
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+		if (!rebind && scenario == OK)
+			trial_links();
+#endif
 		h = (struct shiba_host){};
 		reject_others(3);
 		_exit(0);
@@ -347,6 +544,9 @@ int main(void)
 	sequence(2, OK, false);
 	sequence(2, OK, true);
 	puts("Ordered Phosh idle cycles passed command, failure, rebind and boot-wide limit checks.");
+#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
+	puts("One post-thaw PCIe start passed isolation, failure and teardown checks.");
+#endif
 #else
 	preconditions();
 	for (int scenario = REBOOTING; scenario <= OK; scenario++) {

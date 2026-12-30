@@ -22,6 +22,7 @@ TIMER_FLAG = "shiba.phosh_irq_timer=1"
 IDLE_FLAG = "shiba.phosh_idle_loop=1"
 POWER_FLAG = "shiba.phosh_power_wake=1"
 CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
+THAW_FLAG = "shiba.phosh_thaw_pcie=1"
 POWER_RECORD = re.compile(r"PM: shiba-dpm: power_irq=([1-9][0-9]{0,9}) entered=1 fallback=([01]) "
                           r"returned_us=([1-9][0-9]{5,6}) masked=([1-9][0-9]{0,4})")
 IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
@@ -45,6 +46,14 @@ KERNEL = "Linux version 7.3.11-shiba-mobile-root1"
 DRIVER = "shiba-wlan-host 13120000.pcie: "
 HOST = DRIVER + "phosh freezer "
 CYCLE = DRIVER + "phosh idle cycle="
+PCIE = re.compile(r"phosh PCIe|MSI receiver|BCM4398 online", re.I)
+PCIE_SEQUENCE = [DRIVER + event for event in (
+    "phosh PCIe start after thaw",
+    "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0",
+    "BCM4398 online, PCI memory enabled, bus mastering disabled",
+    "MSI receiver stopped hwirq=471 mapped=0 restored=1",
+    "phosh PCIe stopped after thaw",
+)]
 PING = "SHIBA_WDT_PING_WRITE"
 SAMPLE = "SHIBA_WDT_SAMPLE"
 HANDOFF = "watchdog: watchdog0: watchdog did not stop!"
@@ -52,7 +61,9 @@ FAILURE = re.compile(
     r"Kernel panic|Internal error:|WARNING: CPU:|\bOops:|\bBUG[ :]|Call trace:|"
     r"I/O error|EXT4-fs (?:error|warning)|(?:ufs|scsi).*(?:timed out|failed|error:)|"
     r"watchdog.*(?:expired|did not stop)|PM: suspend (?:entry|exit)|"
-    r"task freezer cycle=|shiba wlan: activation started|BCM4398 online", re.I)
+    r"task freezer cycle=|shiba wlan: |13120000\.pcie: (?:radio |restart )|"
+    r"\bdhd(?:\b|_).*(?:activation|firmware|radio)|"
+    r"(?:link transition|link cleanup|PCI (?:host )?cleanup|channel 1 shutdown) failed", re.I)
 FREEZER = re.compile(r"phosh freezer |phosh idle cycle|shiba-ufs: |shiba-dpm:|shiba-cl0:|"
                      r"Freezing (?:user space|remaining freezable)|"
                      r"OOM killer (?:disabled|enabled)|Restarting (?:tasks:|kernel threads)")
@@ -70,7 +81,7 @@ def require(condition, reason):
 
 
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
-         idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False):
+         idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -87,7 +98,8 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
-    require(sum((power_wake, power_timeout, idle_cycles)) <= 1, "Ambiguous Power outcome")
+    require(sum((power_wake, power_timeout, idle_cycles, thaw_pcie)) <= 1, "Ambiguous Power outcome")
+    idle_cycles = idle_cycles or thaw_pcie
     power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
@@ -97,7 +109,7 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
                            (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
-                           (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles)):
+                           (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles), (THAW_FLAG, thaw_pcie)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
@@ -198,7 +210,12 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
 
 
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
-           idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False):
+           idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False):
+    lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
+                      noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
+                      power_wake=power_wake, power_timeout=power_timeout,
+                      idle_cycles=idle_cycles, thaw_pcie=thaw_pcie)
+    idle_cycles = idle_cycles or thaw_pcie
     power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
@@ -207,11 +224,11 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     devpm = devpm or late
     prepare = prepare or devpm
     scsi = scsi or prepare
-    lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
-                      noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
-                      power_wake=power_wake, power_timeout=power_timeout, idle_cycles=idle_cycles)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
+    pcie = [(i, line) for i, line in enumerate(lines) if PCIE.search(line)]
+    require([line for _, line in pcie] == (PCIE_SEQUENCE if thaw_pcie else []),
+            "Unexpected PCIe event or incomplete cold start and stop")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
     expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + irq_timer + idle_loop + power
     count = 3 if idle_cycles else 1
@@ -227,7 +244,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
             require(marker == f"{CYCLE}{index + 1} begin" and pos + 1 == group[0][0],
                     "Missing, out-of-order or detached idle cycle marker")
             if index:
-                between_cycles(lines, watchdogs, records[start - 1][0], pos)
+                check_thaw(lines, watchdogs, records[start - 1][0], pos)
         result = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
                               late=late, noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
                               power=power, power_timeout=power_timeout or idle_cycles)
@@ -242,24 +259,33 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
             require(new["scsi"] > old["scsi"] and all(new[k] >= old[k] for k in old),
                     "Missing storage activity or regressing UFS totals between cycles")
         cycles.append(dict(cycle=index + 1, **result))
+    if thaw_pcie:
+        # Cover the entire PCIe operation, but require PID 1 to have
+        # already fed the watchdog after cycle three before training.
+        check_thaw(lines, watchdogs, records[-1][0], pcie[0][0], end=pcie[-1][0])
+        return dict(cycles=cycles, thaw_pcie=dict(cold_starts=1, stops=1, msi_hwirq=471,
+                                                 msi_restored=True, bus_master=False))
     return dict(cycles=cycles)
 
 
-def between_cycles(lines, watchdogs, thaw, marker):
+def check_thaw(lines, watchdogs, thaw, marker, *, end=None):
+    if end is None:
+        end = marker
     # Valid ping records contain "timeout=60". Check them separately.
-    require(not any(FAULT.search(line) for line in lines[thaw + 1:marker] if "SHIBA_WDT_" not in line),
-            "Error between idle cycles")
+    require(not any(FAULT.search(line) for line in lines[thaw + 1:end] if "SHIBA_WDT_" not in line),
+            "Error after idle cycle")
     reloads = []
     for i, tag, sample in watchdogs:
-        if thaw < i < marker:
+        if thaw < i < end:
             if tag == PING:
+                require(reloads or i < marker, "Late PID 1 reload after thaw")
                 check_reload(sample)
                 reloads.append(sample)
             else:
                 check_sample(sample, 1)
-    require(reloads, "Missing fresh PID 1 reload between cycles")
+    require(reloads, "Missing fresh PID 1 reload after thaw")
     require(all(a["sequence"] + 1 == b["sequence"] and b["boottime_ns"] - a["boottime_ns"] < 60_000_000_000
-                for a, b in zip(reloads, reloads[1:])), "Watchdog reload gap between cycles")
+                for a, b in zip(reloads, reloads[1:])), "Watchdog reload gap after thaw")
 
 
 def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, irq_timer, idle_loop,
@@ -414,13 +440,15 @@ if __name__ == "__main__":
     profile.add_argument("--power-wake", action="store_true", help="Require a Power wake before the fallback")
     profile.add_argument("--power-timeout", action="store_true", help="Require the Power trial's timer fallback")
     profile.add_argument("--idle-cycles", action="store_true", help="Require three consecutive timer fallbacks")
+    profile.add_argument("--thaw-pcie", action="store_true", help="Require PCIe start and stop after three fallbacks")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
         print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare,
                                 devpm=args.devpm, late=args.late, noirq=args.noirq, irq_timer=args.irq_timer,
                                 idle_loop=args.idle_loop, power_wake=args.power_wake,
-                                power_timeout=args.power_timeout, idle_cycles=args.idle_cycles),
+                                power_timeout=args.power_timeout, idle_cycles=args.idle_cycles,
+                                thaw_pcie=args.thaw_pcie),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

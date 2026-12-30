@@ -27,14 +27,15 @@ def prepare(driver, work):
     begin = host.index("int shiba_wlan_client_begin(")
     latch = "static bool shiba_client_released;"
     if latch in host[:begin]:
-        idle += "\n" + latch
+        idle += ("\n#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(TEST_CLIENT)\n"
+                 + latch + "\n#endif\n")
     for line in host.splitlines():
         if line.startswith("#define SHIBA_RAM_LINK_CYCLES "):
             idle += "\n#ifdef TEST_REPEAT\n" + line + "\n#endif\n"
     (work / "client-checks.h").write_text(
-        "#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(TEST_CLIENT)\n"
+        "#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(CONFIG_SHIBA_WLAN_CLIENT)\n"
         f"{idle}\n#endif\n"
-        f"#ifdef TEST_CLIENT\n{host[begin:start]}\n#endif\n"
+        f"#ifdef CONFIG_SHIBA_WLAN_CLIENT\n{host[begin:start]}\n#endif\n"
         f"{host[start:end]}\n"
     )
     # The first repeat kernels only diagnosed pending PME at rollback.
@@ -71,6 +72,11 @@ def main():
         if "config SHIBA_WLAN_AWAKE_TEST" in configs:
             variants["awake"] = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_AWAKE_TEST=1",
                                  "-DTEST_ACK_PME=1"]
+        if "config SHIBA_PHOSH_THAW_PCIE_TEST" in configs:
+            variants["client"] = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_MSI=1"]
+            variants["thaw"] = variants["client"] + [
+                "-DCONFIG_SHIBA_PHOSH_FREEZER_TEST=1", "-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1",
+                "-DCONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=1"]
         for name, profile in variants.items():
             binary = work / name
             subprocess.run([*cc, *flags, *profile, "-I", work, "-I", driver,

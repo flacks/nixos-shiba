@@ -178,9 +178,12 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   locked and evdev delivered the press and release. The
   [repeat test](docs/phosh.md#three-suspend-to-idle-cycles-on-one-phosh-boot)
   then passed three consecutive timer wakes on each of two USB boots.
-  Phosh and wvkbd kept running across each set of three. USB and
-  storage stayed powered with Wi-Fi off. The tests skipped driver
-  noirq callbacks. B still disables system suspend.
+  Phosh and wvkbd kept running across each set of three. On two
+  further boots, [PCIe enumeration after the third wake](docs/phosh.md#enumerating-wi-fi-pcie-after-the-third-wake)
+  found the BCM4398 and shut the link down cleanly. The Wi-Fi
+  driver stayed unbound. USB and storage stayed powered, and
+  the tests skipped driver noirq callbacks. B still disables
+  system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

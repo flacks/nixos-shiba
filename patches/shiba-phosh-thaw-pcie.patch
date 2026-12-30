@@ -1,0 +1,69 @@
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -489,0 +490,9 @@
++config SHIBA_PHOSH_THAW_PCIE_TEST
++	bool "Check the Shiba Wi-Fi PCIe host after three Phosh thaws"
++	depends on SHIBA_PHOSH_IDLE_CYCLES_TEST && SHIBA_WLAN_MSI
++	help
++	  Permit one cold PCIe enumeration after three successful idle
++	  cycles. Reject Wi-Fi client attachment and check the isolated
++	  PHY and released host resources after stopping the link. Keep
++	  this test disabled on the normal installed system.
++
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -68,0 +69,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++	bool phosh_pcie_ready;
++#endif
+@@ -612 +615,2 @@
+-#if defined(CONFIG_SHIBA_RAM_WLAN_TEST) || defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
++#if defined(CONFIG_SHIBA_RAM_WLAN_TEST) || defined(CONFIG_SHIBA_WLAN_AWAKE_TEST) || \
++	defined(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST)
+@@ -657,0 +662,15 @@
++#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++static bool shiba_phosh_host_idle(struct device *dev, struct shiba_host *h);
++
++static bool shiba_phosh_host_stopped(struct device *dev, struct shiba_host *h)
++{
++	u32 word;
++
++	return shiba_ram_host_off(h) && !h->client && !h->client_driver &&
++	       !h->master_attempted && !h->fault && !h->quarantined &&
++	       !h->msi.armed && !h->msi.event &&
++	       !irq_find_matching_host(dev->of_node, DOMAIN_BUS_PCI_MSI) &&
++	       !shiba_wlan_check(to_platform_device(dev), &word) &&
++	       word == (SHIBA_PHY_ISOLATED | BIT(10));
++}
++#else
+@@ -676,0 +696 @@
++#endif
+@@ -760 +780,8 @@
+-#ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
++#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++	/* Only the same binding that completed the final thaw may start. */
++	if (!h->phosh_pcie_ready)
++		return -EOPNOTSUPP;
++	h->phosh_pcie_ready = false;
++	if (!shiba_phosh_host_idle(dev, h))
++		return -EBUSY;
++#elif defined(CONFIG_SHIBA_PHOSH_FREEZER_TEST)
+@@ -769,0 +797,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++	dev_info(dev, "phosh PCIe start after thaw\n");
++#endif
+@@ -851,0 +882,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++		if (!ret && !shiba_phosh_host_stopped(dev, h))
++			ret = -EIO;
++		if (!ret)
++			dev_info(dev, "phosh PCIe stopped after thaw\n");
++#endif
+@@ -1009,0 +1046,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
++	if (!ret && cycle == 3)
++		h->phosh_pcie_ready = true;
++#endif
+@@ -1164,0 +1205,2 @@
++	if (IS_ENABLED(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST))
++		return -EOPNOTSUPP;

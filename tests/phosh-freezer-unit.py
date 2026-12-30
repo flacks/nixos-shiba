@@ -89,6 +89,7 @@ LOOP = [BANNER, TIMED[1] + " " + IDLE_FLAG] + TIMED[2:]
 LOOP.insert(LOOP.index(DEVICES), IDLE)
 POWER_FLAG = "shiba.phosh_power_wake=1"
 CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
+THAW_FLAG = "shiba.phosh_thaw_pcie=1"
 CYCLE = "shiba-wlan-host 13120000.pcie: phosh idle cycle="
 
 
@@ -116,6 +117,14 @@ for index in range(3):
     run = power_run(True, 7200000 + index, index=index)
     CYCLES.extend([run[3], f"{CYCLE}{index + 1} begin"])
     CYCLES.extend(line.replace("scsi=4097", f"scsi={4097 + index}") for line in run[4:])
+PCIE = ["shiba-wlan-host 13120000.pcie: " + event for event in (
+    "phosh PCIe start after thaw",
+    "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0",
+    "BCM4398 online, PCI memory enabled, bus mastering disabled",
+    "MSI receiver stopped hwirq=471 mapped=0 restored=1",
+    "phosh PCIe stopped after thaw",
+)]
+THAW = [BANNER, CYCLES[1] + " " + THAW_FLAG] + CYCLES[2:] + PCIE
 
 
 def capture(lines):
@@ -200,12 +209,22 @@ cycles_good = dict(cycles=[
          ufs_totals=dict(timeout_good["ufs_totals"], scsi=4097 + index))
     for index in range(3)])
 assert report(capture(CYCLES), idle_cycles=True) == cycles_good
+thaw_good = dict(cycles_good, thaw_pcie=dict(cold_starts=1, stops=1, msi_hwirq=471,
+                                            msi_restored=True, bus_master=False))
+assert report(capture(THAW), thaw_pcie=True) == thaw_good
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
             (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
             (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT),
-            (dict(idle_cycles=True), CYCLES)]
+            (dict(idle_cycles=True), CYCLES), (dict(thaw_pcie=True), THAW)]
 for profile, run in profiles:
+    for radio in ("shiba wlan: activation started", "shiba wlan: starting firmware",
+                  "shiba wlan: firmware country verified", "shiba wlan: activation complete",
+                  "DHD: starting firmware",
+                  "shiba-wlan-host 13120000.pcie: radio cycle=1 irq=1 drained=1 restored=1"):
+        reject(run + [radio], **profile)
+    for marker in PCIE:
+        reject(run + [marker], **profile)
     for _, other in profiles:
         if other != run:
             reject(other, **profile)
@@ -337,6 +356,26 @@ exitrd = [close, ping(47, 211), "systemd-shutdown[1]: Using hardware watchdog",
           close, ping(48, 212), "reboot: Restarting system"]
 assert report(capture(NORMAL + polled[:2] + feed + polled[2:] + exitrd + NORMAL),
               idle_cycles=True) == cycles_good
+enumeration = ["pci_bus 0000:00: root bus resource [bus 00-01]", "pci 0000:01:00.0: enabling device"]
+assert report(capture(NORMAL + THAW[:-4] + enumeration + THAW[-4:] + exitrd + NORMAL),
+              thaw_pcie=True) == thaw_good
+reject(THAW, thaw_pcie=True, idle_cycles=True)
+for option in ("", "shiba.phosh_thaw_pcie", "shiba.phosh_thaw_pcie=0", THAW_FLAG + " " + THAW_FLAG):
+    reject([BANNER, THAW[1].replace(THAW_FLAG, option)] + THAW[2:], thaw_pcie=True)
+for old, new in (("471", "470"), ("60ffe000", PRIVATE), ("mapped=0", "mapped=1"),
+                 ("restored=1", "restored=0"), ("domains=4", "domains=3"), ("masked=1", "masked=0"),
+                 ("disabled", "enabled"), ("13120000.", "13120001.")):
+    reject(THAW[:-5] + [line.replace(old, new) for line in PCIE], thaw_pcie=True)
+for early in (starts[0], starts[2], len(CYCLES) - 1):
+    reject(THAW[:early] + PCIE + THAW[early:-5], thaw_pcie=True)
+for failure in ("PCI cleanup failed", "link cleanup failed", "link transition failed",
+                "link training timeout", "shiba wlan: activation started", "USB error",
+                "reboot: Restarting system", "WARNING: CPU: 0", ping(48, 211)):
+    reject(THAW[:-3] + [failure] + THAW[-3:], thaw_pcie=True)
+for failure in ("PCI cleanup failed", "link cleanup failed", "link transition failed",
+                "PCI host cleanup failed before reboot", "channel 1 shutdown failed"):
+    reject(THAW + [failure], thaw_pcie=True)
+reject(THAW + PCIE, thaw_pcie=True)
 for option in ("", "shiba.phosh_idle_loop", "shiba.phosh_idle_loop=0", IDLE_FLAG + " " + IDLE_FLAG):
     reject([BANNER, LOOP[1].replace(IDLE_FLAG, option)] + LOOP[2:], idle_loop=True)
 for old, new in (("ms=200", "ms=201"), ("204000", "199999"), ("204000", PRIVATE),
@@ -416,6 +455,10 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(POWER), ["--power-wake"], power_good),
             (capture(TIMEOUT), ["--power-timeout"], timeout_good),
             (capture(CYCLES), ["--idle-cycles"], cycles_good),
+            (capture(THAW), ["--thaw-pcie"], thaw_good),
+            (capture(THAW), ["--thaw-p"], None),
+            (capture(THAW), ["--thaw-pcie", "--idle-cycles"], None),
+            (capture([s.replace("60ffe000", PRIVATE) for s in THAW]), ["--thaw-pcie"], None),
             (capture(TIMEOUT), ["--idle-cycles"], None), (capture(CYCLES), ["--power-timeout"], None),
             (capture(CYCLES), ["--idle-cycles", "--power-timeout"], None),
             (capture(CYCLES), ["--idle-c"], None),
