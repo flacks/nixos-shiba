@@ -114,11 +114,21 @@ def power_run(fallback, duration, *, delay=8, post=137.75, pre=123, suspend=123.
 
 POWER = power_run(False, 3500000, delay=4, post=134.75)
 TIMEOUT = power_run(True, 7200000)
-CYCLES = [BANNER, TIMEOUT[1] + " " + CYCLES_FLAG, TIMEOUT[2]]
-for index in range(3):
-    run = power_run(True, 7200000 + index, index=index)
-    CYCLES.extend([run[3], f"{CYCLE}{index + 1} begin"])
-    CYCLES.extend(line.replace("scsi=4097", f"scsi={4097 + index}") for line in run[4:])
+
+
+def idle_runs(*power_cycles):
+    cycles = [BANNER, TIMEOUT[1] + " " + CYCLES_FLAG, TIMEOUT[2]]
+    for index in range(3):
+        if index + 1 in power_cycles:
+            run = power_run(False, 3500000, delay=4, post=134.75, index=index)
+        else:
+            run = power_run(True, 7200000 + index, index=index)
+        cycles.extend([run[3], f"{CYCLE}{index + 1} begin"])
+        cycles.extend(line.replace("scsi=4097", f"scsi={4097 + index}") for line in run[4:])
+    return cycles
+
+
+CYCLES = idle_runs()
 PCIE = ["shiba-wlan-host 13120000.pcie: " + event for event in (
     "phosh PCIe start after thaw",
     "MSI receiver ready hwirq=471 target=60ffe000 domains=4 masked=1 mapped=0",
@@ -164,7 +174,13 @@ def radio(n):
     ]
 
 
-WIFI_RESUME = [BANNER, CYCLES[1] + " " + RESUME_FLAG, CYCLES[2]] + radio(1) + CYCLES[3:] + RESTART + radio(2)
+def resume_run(*power_cycles):
+    cycles = idle_runs(*power_cycles)
+    return [BANNER, cycles[1] + " " + RESUME_FLAG, cycles[2]] + radio(1) + cycles[3:] + RESTART + radio(2)
+
+
+WIFI_RESUME = resume_run()
+WIFI_RESUME_POWER = resume_run(1)
 
 
 def capture(lines):
@@ -260,12 +276,19 @@ resume_good = dict(cycles_good, wifi_resume=dict(cold_starts=1, restarts=1, acti
                                                 country_checks=2, radio_releases=2, msi_restores=2,
                                                 dma_maps=[3456, 8192], pme_acks=0))
 assert report(capture(WIFI_RESUME), wifi_resume=True) == resume_good
+resume_power_good = dict(resume_good, cycles=[dict(power_good, cycle=1), *cycles_good["cycles"][1:]])
+assert report(capture(WIFI_RESUME_POWER), wifi_resume_power=True) == resume_power_good
+reject(WIFI_RESUME_POWER, wifi_resume_power=True, wifi_resume=True)
+reject(WIFI_RESUME_POWER, wifi_resume_power=True, power_wake=True)
+for keys in ((2,), (3,), (1, 2), (1, 3), (2, 3), (1, 2, 3)):
+    reject(resume_run(*keys), wifi_resume_power=True)
+    reject(resume_run(*keys), wifi_resume=True)
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
             (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
             (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT),
             (dict(idle_cycles=True), CYCLES), (dict(thaw_pcie=True), THAW), (dict(thaw_wifi=True), WIFI),
-            (dict(wifi_resume=True), WIFI_RESUME)]
+            (dict(wifi_resume=True), WIFI_RESUME), (dict(wifi_resume_power=True), WIFI_RESUME_POWER)]
 for profile, run in profiles:
     for event in (*ACTIVATION, "DHD: starting firmware",
                   "shiba-wlan-host 13120000.pcie: radio cycle=1 irq=1 drained=1 restored=1"):
@@ -275,14 +298,14 @@ for profile, run in profiles:
     for _, other in profiles:
         if other != run:
             reject(other, **profile)
-            if other[:2] != run[:2]:  # Both Power outcomes use the same image.
+            if other[:2] != run[:2]:  # Power and timer outcomes can share an image.
                 reject(other[:2] + run[2:], **profile)
             reject(run[:2] + other[2:], **profile)
     for i in range(len(run)):
         reject(run[:i] + run[i + 1:], **profile)
         reject(run[:i + 1] + run[i:], **profile)
         # The first PID 1 reload can interleave with radio setup.
-        if i and not (run is WIFI_RESUME and i == 3):
+        if i and not ((run is WIFI_RESUME or run is WIFI_RESUME_POWER) and i == 3):
             reject(run[:i - 1] + [run[i], run[i - 1]] + run[i + 1:], **profile)
 for bad in ("shiba.phosh_scsi=0", SCSI_FLAG + " " + SCSI_FLAG, SCSI_FLAG + "0", "shiba.phosh_scsi"):
     reject([BANNER, CMD + " " + bad] + SCSI[2:], scsi=True)
@@ -564,6 +587,12 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(THAW), ["--thaw-pcie"], thaw_good),
             (capture(WIFI), ["--thaw-wifi"], wifi_good),
             (capture(WIFI_RESUME), ["--wifi-resume"], resume_good),
+            (capture(WIFI_RESUME_POWER), ["--wifi-resume-power"], resume_power_good),
+            (capture(WIFI_RESUME_POWER), ["--wifi-resume"], None),
+            (capture(WIFI_RESUME), ["--wifi-resume-power"], None),
+            (capture(WIFI_RESUME_POWER), ["--wifi-resume-p"], None),
+            (capture(WIFI_RESUME_POWER), ["--wifi-resume", "--wifi-resume-power"], None),
+            (capture([s.replace("3500000", PRIVATE) for s in WIFI_RESUME_POWER]), ["--wifi-resume-power"], None),
             (capture(WIFI_RESUME), ["--wifi-r"], None),
             (capture(WIFI_RESUME), ["--thaw-wifi", "--wifi-resume"], None),
             (capture([s.replace("3456", PRIVATE) for s in WIFI_RESUME]), ["--wifi-resume"], None),

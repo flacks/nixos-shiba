@@ -17,13 +17,16 @@ idle_cycles=0
 thaw_pcie=0
 thaw_wifi=0
 wifi_resume=0
+wifi_resume_power=0
+power_irq=
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
-        --idle-cycles|--wifi-resume)
-            if [[ $1 == --wifi-resume ]]; then wifi_resume=1; fi
+        --idle-cycles|--wifi-resume|--wifi-resume-power)
+            if [[ $1 == --wifi-resume-power ]]; then wifi_resume_power=1; fi
+            if [[ $1 == --wifi-resume || $1 == --wifi-resume-power ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
         --power-wake) power_wake=1 ;&
         --idle-loop) idle_loop=1 ;&
@@ -188,18 +191,42 @@ power_key() {
         [[ $(<"$action") == 'gpio-keys: KEY_POWER' ]] || continue
         pin=${action%/*}
         [[ $(<"$pin/chip_name") == gpa4 && $(<"$pin/hwirq") == 0 ]]
+        [[ -z $power_irq || $power_irq == "${pin##*/}" ]]
+        power_irq=${pin##*/}
+        [[ $power_irq =~ ^[1-9][0-9]*$ ]]
         ((++found))
     done
     ((found == 1))
 }
 power_count() {
-    awk '/gpio-keys: KEY_POWER$/ {
+    awk -v irq="$power_irq" '/gpio-keys: KEY_POWER$/ {
         seen++
+        if ($1 != irq ":") bad=1
         for (i=2; i<=10; i++) {
             if ($i !~ /^[0-9]+$/) bad=1
             total+=$i
         }
-    } END {if (bad || seen!=1) exit 1; print total}' /proc/interrupts
+    } END {if (bad || seen!=1) exit 1; printf "%.0f\n", total}' /proc/interrupts
+}
+# Check each numbered wake against the physical IRQ. A press after the
+# fallback can increment the IRQ count without having woken the system.
+wifi_wakes() {
+    dmesg --kernel --notime --color=never | awk -v irq="$power_irq" -v expected="$1" -v key="$wifi_resume_power" '
+        /phosh idle cycle=/ {
+            if (started != seen) bad=1
+            started++
+            if ($0 != "shiba-wlan-host 13120000.pcie: phosh idle cycle=" started " begin") bad=1
+        }
+        /shiba-dpm: power_irq=/ {
+            seen++
+            timer=!(key && seen==1)
+            if (started!=seen || NF!=7 || $1!="PM:" || $2!="shiba-dpm:" ||
+                $3!="power_irq=" irq || $4!="entered=1" || $5!="fallback=" timer ||
+                $6!~/^returned_us=[1-9][0-9]*$/ || $7!="masked=13") bad=1
+            split($6, t, "=")
+            if (timer ? (t[2]<7000000 || t[2]>=7500000) : (t[2]<250000 || t[2]>=7000000)) bad=1
+        }
+        END {exit bad || started!=expected || seen!=expected}'
 }
 scsi_inventory() {
     local bus=/sys/bus/scsi class=/sys/class/scsi_disk lun dev disk
@@ -313,7 +340,10 @@ else
 fi
 initial=$(desktop)
 if ((idle_cycles)); then
-    initial_power=$(power_count)
+    expected_power=$(power_count)
+    if ((wifi_resume)); then
+        wifi_wakes 0
+    fi
 fi
 dir=$(mktemp -d /var/tmp/shiba-freezer.XXXXXXXX)
 restore=0
@@ -342,7 +372,7 @@ direct() {
 }
 cycle_guard() {
     [[ $port/driver -ef $driver && $(<"$limit") == 20000 ]]
-    [[ $(power_count) == "$initial_power" && $(</sys/fs/ext4/dm-0/errors_count) == 0 ]]
+    [[ $(power_count) == "$expected_power" && $(</sys/fs/ext4/dm-0/errors_count) == 0 ]]
 }
 run_cycle() {
     local cycle=$1 before after previous left current digest i
@@ -446,6 +476,13 @@ run_cycle() {
         sleep 1
     done
     ((left > after))
+    if ((wifi_resume)); then
+        wifi_wakes "$cycle"
+        if ((wifi_resume_power && cycle == 1)); then
+            # One press and one release. All later checks use this count.
+            expected_power=$((expected_power + 2))
+        fi
+    fi
     if ((idle_cycles)); then
         cycle_guard
         check_lock

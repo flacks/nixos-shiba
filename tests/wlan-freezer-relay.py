@@ -99,9 +99,14 @@ dmesg() { cat "$root/log"; }
 systemd-run() {
     test "${!#}" = "$round"
     cp "$dir"/{worker,stop,start} "$root"
+    if [[ $round == phosh-* ]]; then
+        cp "$dir/freezer" "$root/"
+    fi
     cat >"$root/input"
     cat "$root/event" >>"$root/log"
-    echo "task freezer cycle=$round thawed host idle" >>"$root/log"
+    if [[ $round != phosh-* ]]; then
+        echo "task freezer cycle=$round thawed host idle" >>"$root/log"
+    fi
     echo 'shiba wlan: activation complete' >>"$root/log"
     if test -e "$root/lose-disk"; then
         rm "$root/sys/class/block/sdd/device/state"
@@ -173,7 +178,7 @@ class FreezerRelay(unittest.TestCase):
         command = re.sub(r"(?<!\w)/(sys|run|proc|nix)(?=/|\))",
                          lambda match: str(self.root) + match[0], command)
         result = subprocess.run(["bash", "-c", MODEL + command], input=payload, timeout=10,
-                                env={"root": str(self.root), "round": str(self.args.round),
+                                env={"root": str(self.root), "round": self.phosh or str(self.args.round),
                                      "PATH": os.environ["PATH"]}, capture_output=True)
         self.assertFalse(list((self.root / "run").glob("shiba-freezer.*")))
         if result.returncode:
@@ -181,6 +186,7 @@ class FreezerRelay(unittest.TestCase):
         return result.stdout
 
     def cycle(self, action="freezer-cycle", invoke=None):
+        self.phosh = action if action.startswith("phosh-") else None
         boot = {"installed": self.installed, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
         read = Path.read_bytes
         with patch.object(Path, "read_bytes", lambda p: self.programs[p] if p in self.programs else read(p)):
@@ -289,6 +295,90 @@ class FreezerRelay(unittest.TestCase):
             self.assertIn('flock -n "$2"', script)
         self.assertEqual((self.root / "input").read_bytes(),
                          wifi["activation_frames"](self.args) + profile)
+
+    def phosh_setup(self):
+        self.args.round = None
+        self.config.write_bytes(self.enabled.replace(b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y\n", b"") +
+                                b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y\nCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y\n"
+                                b"CONFIG_SHIBA_PHOSH_FREEZER_TEST=y\nCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y\n"
+                                b"CONFIG_PM_SLEEP=y\nCONFIG_FW_CACHE=y\nCONFIG_SHIBA_WLAN_MSI=y\n")
+        self.base.write("proc/cmdline", b"shiba.phosh_wifi_resume=1 systemd.mask=shiba-wifi-boot.service\n")
+        restart = b"phosh Wi-Fi restart after thaw\n"
+        self.base.write("Image", observer_image() + restart)
+        event = b"".join(f"phosh idle cycle={n} begin\n".encode() + QUIET +
+                         b"phosh freezer thawed host idle\n" for n in range(1, 4)) + restart
+        self.base.write("event", event)
+        return event
+
+    def test_phosh_cycle_payload(self):
+        self.phosh_setup()
+        for action in ("phosh-cycle", "phosh-power-cycle"):
+            self.get.reset_mock()
+            self.base.write("log", START)
+            self.assertTrue(self.cycle(action)["associated"])
+            self.assertEqual((self.root / "freezer").read_bytes(),
+                             (fixture["TOOLS"] / "shiba-phosh-freezer.sh").read_bytes())
+            self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
+            for name, number in (("stop", 1), ("start", 2)):
+                script = (self.root / name).read_text()
+                self.assertIn(f"number={number}\n", script)
+                self.assertIn('flock -n "$1"', script)
+                self.assertIn('flock -n "$2"', script)
+                self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
+
+    def test_phosh_requires_first_radio_and_exact_boot(self):
+        for action in ("phosh-cycle", "phosh-power-cycle"):
+            with self.assertRaises(ValueError):
+                self.cycle(action)
+        self.phosh_setup()
+        self.args.round = 2
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-cycle")
+        self.args.round = None
+        for bad in (b"", START * 2, START + b"phosh idle cycle=1 begin\n", START + b"phosh freezer thawed host idle\n"):
+            self.base.write("log", bad)
+            with self.assertRaises(ValueError):
+                self.cycle("phosh-power-cycle")
+        self.base.write("log", START)
+        self.base.mkdir("run/shiba-phosh-thawed")
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-cycle")
+        self.get.assert_not_called()
+
+    def test_phosh_rejects_partial_or_failed_recovery(self):
+        event = self.phosh_setup()
+        for bad in (event.replace(b"cycle=2", b"cycle=3"), event.replace(QUIET, b"", 1),
+                    event.replace(b"mgmt=0", b"mgmt=1"), event.split(b"phosh Wi-Fi")[0],
+                    event + b"phosh freezer thawed host idle\n"):
+            self.get.reset_mock()
+            self.base.write("log", START)
+            self.base.write("event", bad)
+            with self.assertRaises(ValueError):
+                self.cycle("phosh-cycle")
+            self.get.assert_called_once_with()
+
+    def test_phosh_requires_ipv4_after_rejoin(self):
+        self.phosh_setup()
+        self.base.write("final", offline)
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-power-cycle")
+        self.get.assert_called_once_with()
+
+    def test_phosh_guards_before_reading_profile(self):
+        self.phosh_setup()
+        for name in ("config", "Image", "proc/cmdline"):
+            path = self.root / name
+            original = path.read_bytes()
+            for line in original.splitlines(keepends=True):
+                if not any(key in line for key in (b"POWER_WAKE_TEST", b"FW_CACHE", b"WLAN_AWAKE_TEST",
+                                                   b"frozen scsi", b"phosh_wifi_resume")):
+                    continue
+                with self.subTest(name=name):
+                    path.write_bytes(original.replace(line, b""))
+                    with self.assertRaises(ValueError):
+                        self.cycle("phosh-cycle")
+                    self.get.assert_not_called()
+            path.write_bytes(original)
 
     def refused(self):
         with self.assertRaises(ValueError):

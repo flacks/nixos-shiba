@@ -246,7 +246,11 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
 
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
            idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
-           thaw_wifi=False, wifi_resume=False):
+           thaw_wifi=False, wifi_resume=False, wifi_resume_power=False):
+    # Both station trials boot the same image. The caller selects the
+    # expected wake sequence independently of the captured IRQs.
+    require(not (wifi_resume and wifi_resume_power), "Ambiguous Wi-Fi resume outcome")
+    wifi_resume = wifi_resume or wifi_resume_power
     lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
                       noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
                       power_wake=power_wake, power_timeout=power_timeout,
@@ -284,9 +288,10 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                     "Missing, out-of-order or detached idle cycle marker")
             if index:
                 check_thaw(lines, watchdogs, records[start - 1][0], pos)
+        timer_cycle = idle_cycles and (index > 0 or not wifi_resume_power)
         result = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
                               late=late, noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
-                              power=power, power_timeout=power_timeout or idle_cycles)
+                              power=power, power_timeout=power_timeout or timer_cycle)
         if not idle_cycles:
             return result
         if cycles:
@@ -546,7 +551,9 @@ if __name__ == "__main__":
     profile.add_argument("--idle-cycles", action="store_true", help="Require three consecutive timer fallbacks")
     profile.add_argument("--thaw-pcie", action="store_true", help="Require PCIe start and stop after three fallbacks")
     profile.add_argument("--thaw-wifi", action="store_true", help="Require Wi-Fi activation after three fallbacks")
-    profile.add_argument("--wifi-resume", action="store_true", help="Require radio stop before and restart after idle")
+    profile.add_argument("--wifi-resume", action="store_true", help="Require Wi-Fi restart after three timer wakes")
+    profile.add_argument("--wifi-resume-power", action="store_true",
+                         help="Require Wi-Fi restart after one Power wake followed by two timer wakes")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
@@ -555,7 +562,7 @@ if __name__ == "__main__":
                                 idle_loop=args.idle_loop, power_wake=args.power_wake,
                                 power_timeout=args.power_timeout, idle_cycles=args.idle_cycles,
                                 thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,
-                                wifi_resume=args.wifi_resume),
+                                wifi_resume=args.wifi_resume, wifi_resume_power=args.wifi_resume_power),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

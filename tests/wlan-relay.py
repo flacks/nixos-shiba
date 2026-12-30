@@ -67,6 +67,14 @@ class Relay(unittest.TestCase):
         wifi["paired_paths"](args, pair)
         self.assertEqual((args.kernel, args.tools, args.regdb), (self.root.resolve(),) * 3)
         self.assertEqual(args.firmware, pair / "firmware")
+        for op in ("phosh-cycle", "phosh-power-cycle"):
+            with self.assertRaises(ValueError):
+                wifi["paired_paths"](command(operation=op), pair)
+            paths = dict(kernel=self.root, tools=self.root, regdb=self.root, firmware=pair / "firmware")
+            wifi["paired_paths"](command(operation=op, **paths), pair)
+            for missing in (*paths, "country"):
+                with self.assertRaises(ValueError):
+                    wifi["paired_paths"](command(operation=op, **(paths | {missing: None})), pair)
         (pair / "regdb").unlink()
         args = command(operation="launch", country=None)
         wifi["paired_paths"](args, pair)

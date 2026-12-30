@@ -91,6 +91,8 @@ PORT = Path("/sys/bus/platform/devices/13120000.pcie")
 PCI = Path("/sys/bus/pci/devices")
 POWER = Path("/sys/power")
 WATCHDOG = Path("/sys/class/watchdog/watchdog0")
+THAWED = Path("/run/shiba-phosh-thawed")
+PHOSH = {"phosh-cycle": "--wifi-resume", "phosh-power-cycle": "--wifi-resume-power"}
 
 
 def watchdog():
@@ -128,12 +130,33 @@ def freeze(station, number):
     idle(station, number)
 
 
-def freezer_cycle(boot, station, wifi, number, locks, stream, folder):
+def phosh_freeze(station, folder, mode):
+    # The Phosh runner handles all three numbered writes, display and
+    # storage checks and the final watchdog reload. Keep both station
+    # locks here and pass neither the private input nor locks to its shell.
+    idle(station, 1)
+    subprocess.run(["systemd-inhibit", "--what=handle-power-key", "--mode=block",
+                    "--who=shiba-keys", "--why=WiFi-resume", "bash", str(folder / "freezer"),
+                    PHOSH[mode]], check=True, timeout=255, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    idle(station, 1)
+    watchdog()
+    require((POWER / "pm_freeze_timeout").read_text().strip() == "20000")
+    require(THAWED.is_dir() and not THAWED.is_symlink())
+
+
+def freezer_cycle(boot, station, wifi, number, locks, stream, folder, *, phosh=None):
     # This temporary kernel cannot use B's provisioned station credential.
     # Consume the whole USB request before interrupting the connection.
     require(1 <= number <= 7 and (PORT / "freezer_test").is_file())
     require(not (POWER / "state").read_text().strip())
-    require(not (station["RUN"] / "awake-attempt").exists())
+    attempt = station["RUN"] / "awake-attempt"
+    require(not attempt.exists() and not attempt.is_symlink())
+    if phosh is not None:
+        require(phosh in PHOSH and number == 1)
+        runner = folder / "freezer"
+        require(runner.is_file() and not runner.is_symlink())
+        require(not THAWED.exists() and not THAWED.is_symlink())
     require((POWER / "pm_freeze_timeout").read_text().strip() == "20000")
     watchdog()
     stop = (folder / "stop").read_text()
@@ -164,11 +187,19 @@ def freezer_cycle(boot, station, wifi, number, locks, stream, folder):
     log = station["run"]("dmesg")
     require(log.count(b"shiba wlan: activation complete") == number)
     require(log.count(b"task freezer cycle=") == number - 1)
+    if phosh is not None:
+        require(not any(marker in log for marker in (
+            b"phosh idle cycle=", b"phosh freezer ", b"phosh Wi-Fi restart", b"radio cycle=")))
     station["stop"]()
     offline(station, index)
     radio(stop, b"")
-    freeze(station, number)
+    if phosh is None:
+        freeze(station, number)
+    else:
+        phosh_freeze(station, folder, phosh)
     radio(start, frames)
+    if phosh is not None:
+        require(not THAWED.exists() and not THAWED.is_symlink())
     require(station["identity"]() != index)
     station["launch"](profile, online=True, boot=True)
     del profile
@@ -197,9 +228,10 @@ def main():
         if len(sys.argv) == 2:
             cycle(boot, station, wifi)
         else:
-            freezer_cycle(boot, station, wifi, int(sys.argv[2]),
+            phosh = sys.argv[2] if sys.argv[2] in PHOSH else None
+            freezer_cycle(boot, station, wifi, 1 if phosh else int(sys.argv[2]),
                           (provision.fileno(), operation.fileno()),
-                          sys.stdin.buffer, Path(__file__).parent)
+                          sys.stdin.buffer, Path(__file__).parent, phosh=phosh)
 
 
 if __name__ == "__main__":

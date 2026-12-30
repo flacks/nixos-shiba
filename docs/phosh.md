@@ -1590,6 +1590,100 @@ then 806.6 send and 886.9 receive after the repeat. The USB boots
 already had lower throughput before the first sleep, so the gap
 between builds cannot be attributed to suspend alone.
 
+### Letting the Pixel restart Wi-Fi after Phosh idle
+
+Use the [same temporary USB image and shell functions](#restarting-a-connected-station-around-phosh-idle).
+Start with a fresh boot for each run. Keep Phosh locked and leave
+both USB-Cereal leads attached. Check the boot, storage, USB and
+desktop as above. On the workstation run the following timer control.
+
+```bash
+start_radio 1
+check_radio
+resume_station phosh-cycle --country US --firmware "$private/firmware" --regdb "$regdb"
+check_radio
+resume_station reconnect
+check_radio
+stop_radio 2
+python3 -IB tests/phosh-freezer.py --wifi-resume "$capture"
+```
+
+The workstation starts one transient service on the Pixel. The
+service reads and validates the firmware and test profile from stdin
+before disconnecting. It holds the provisioning and station locks
+through radio shutdown, three idle cycles and rejoin. The second start
+requires the final storage and watchdog checks to pass. The worker
+checks for a new interface index, a new station service invocation,
+association and IPv4. The workstation waits for completion over USB.
+There is no command to send at wake. The installed Wi-Fi service
+remains masked on this temporary kernel and its credential stays
+bound to the installed kernel.
+
+For a physical wake, repeat on another fresh boot. Replace only the
+`phosh-cycle` command with the following. Have someone watching the
+phone and use Volume Up to start when ready.
+
+```bash
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=WiFi-test timeout 600 perl - --volume-up-only' \
+  < tools/shiba-side-keys.pl
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=WiFi-test timeout 96 perl - --power-only' \
+  < tools/shiba-side-keys.pl &
+reader=$!
+resume_station phosh-power-cycle --country US --firmware "$private/firmware" --regdb "$regdb"
+wait "$reader"
+```
+
+After releasing Volume Up, wait for the lit lock screen to go dark.
+Three seconds into the first dark interval, press Power for half a
+second and release. Leave the next two wakes to the timer. Verify
+the evdev press and release. After the final radio stop, replace
+the timer replay command with the physical check.
+
+```bash
+python3 -IB tests/phosh-freezer.py --wifi-resume-power "$capture"
+```
+
+The first wake must come from the Power IRQ while Linux is waiting
+in suspend-to-idle. A late press after the seven-second fallback fails
+this check. If a step fails, return to the installed system before
+another attempt.
+
+#### On-device restart results
+
+The two runs used identical USB images and worker files. The timer
+control woke in 7.052, 7.020 and 7.144 seconds. On the second boot
+Power woke the first wait in 4.849 seconds. The kernel recorded the
+Power IRQ in the idle loop with no fallback. The IRQ count rose by
+two, evdev delivered the press and release and the lock screen
+returned. The next two waits used the timer at 7.200 and 7.096 seconds.
+
+Both times the Pixel restarted the radio and rejoined with a new
+interface index and station service invocation. The installed profile
+was unchanged. Each row shows four seconds of iperf3 per direction
+from the Pixel in Mbit/s. DNS and HTTPS passed on each connection.
+
+| First wake | Connection | Send | Receive |
+| --- | --- | ---: | ---: |
+| Timer | Before sleep | 415.7 | 421.5 |
+| Timer | After restart | 415.7 | 414.8 |
+| Timer | After forced reconnect | 404.5 | 438.0 |
+| Power | Before sleep | 418.2 | 426.8 |
+| Power | After restart | 440.5 | 434.4 |
+| Power | After forced reconnect | 430.0 | 431.5 |
+
+Each forced reconnect added one transmit drop. No transfer increased
+the interface error or drop counters. All six wakes restored the 13
+masked device interrupts. No UFS commands ran while frozen. The four
+radio stops released the PCIe host and balanced DMA maps and unmaps.
+Phosh stayed locked, the shell and keyboard kept their process IDs,
+and USB and direct storage readback passed on both boots.
+
+This is a powered test with a workstation providing inputs before
+sleep. Wi-Fi remains off for all three cycles. The user can wake the
+first cycle with Power, but the service waits for the remaining timer
+cycles and watchdog checks before it rejoins. System suspend remains
+disabled on the installed slot.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

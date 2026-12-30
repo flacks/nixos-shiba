@@ -99,13 +99,14 @@ REJOIN_SAMPLE = ("rejoin-stop-sample", "rejoin-stop-sample-wait", *REJOIN_STATE)
 REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending",
                "rejoin-stop-wait", "stop-timed", *REJOIN_SAMPLE)
 REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
-ACTIONS = REJOIN + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
+PHOSH = ("phosh-cycle", "phosh-power-cycle")
+ACTIONS = REJOIN + PHOSH + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
            "freezer-cycle", "skb-stream", "skb-burst", "stop")
 AWAKE = ("awake-start", "awake-stop")
 THAW = ("thaw-start", "thaw-stop")
 RADIO = ("activate", "deactivate") + AWAKE + THAW
 PERSIST = ("provision", "unprovision")
-WITH_ASSETS = ("activate", "provision", "awake-start", "freezer-cycle", "thaw-start")
+WITH_ASSETS = PHOSH + ("activate", "provision", "awake-start", "freezer-cycle", "thaw-start")
 START = ("launch", "online")
 
 
@@ -123,7 +124,7 @@ def checked_report(raw, action="status"):
             raise ValueError
     elif set(report) not in (flags, flags | counters):
         raise ValueError
-    elif action in START + ("reconnect", "cycle", "freezer-cycle") and not all(report[k] for k in flags):
+    elif action in START + PHOSH + ("reconnect", "cycle", "freezer-cycle") and not all(report[k] for k in flags):
         raise ValueError
     elif action == "stop" and any(report[k] for k in flags):
         raise ValueError
@@ -254,6 +255,8 @@ test -d /run/shiba-phosh-thawed
 test ! -L /run/shiba-phosh-thawed
 """
 
+RESUME_START = THAW_BOUND + "rmdir /run/shiba-phosh-thawed\n"
+
 THAW_START = THAW_BOUND + r"""
 test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_thaw_wifi(=|$)')" = shiba.phosh_thaw_wifi=1
 """
@@ -383,7 +386,7 @@ def awake_radio(action, args, client, *, resume=False):
     if resume and start and args.round == 2:
         # Both locks are held. Consume proof of the last watchdog and
         # storage checks before staging any private files for the restart.
-        guard += THAW_BOUND + "rmdir /run/shiba-phosh-thawed\n"
+        guard += RESUME_START
     script = operation(action.removeprefix("awake-"), args.round, guard, stage)
     return script, activation_frames(args) if start else b""
 
@@ -507,11 +510,45 @@ check_freezes() {
 """
 
 
-def freezer_cycle(client, guard, endpoint, invoke, args, data):
+# The Phosh kernel runs all three numbered waits between two activations.
+# Keep the single-freeze history check separate. Check both ends of the
+# transaction, including proof consumption by the second start.
+PHOSH_LOG = r"""
+set -o pipefail
+check_freezes() {
+    test ! -e /run/shiba-phosh-thawed && test ! -L /run/shiba-phosh-thawed || return 1
+    dmesg | awk -v resumed="$1" '
+        /shiba wlan: activation complete/ {
+            if (++starts != 1 + restart || starts > 2) exit 1
+        }
+        /phosh idle cycle=/ {
+            if (starts != 1 || cycles != thaw || $0 !~ ("phosh idle cycle=" ++cycles " begin$")) exit 1
+        }
+        /shiba-ufs: frozen/ {
+            if (++quiet != cycles || $0 !~ /shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0$/) exit 1
+        }
+        /phosh freezer thawed host idle/ {
+            if (++thaw != quiet) exit 1
+        }
+        /phosh Wi-Fi restart after thaw/ {
+            if (thaw != 3 || ++restart != 1) exit 1
+        }
+        END {
+            if (starts != resumed + 1 || restart+0 != resumed ||
+                thaw+0 != resumed * 3 || cycles != thaw || quiet != thaw) exit 1
+        }'
+}
+"""
+
+
+def freezer_cycle(client, guard, endpoint, invoke, args, data, *, action="freezer-cycle"):
     # Both reactivation and reassociation must work without a second
     # workstation command. Pass only the current trial's inputs, over
     # stdin. Never open B's kernel-bound profile in this USB kernel.
-    number = args.round
+    phosh = action in PHOSH
+    if phosh and args.round is not None:
+        raise ValueError
+    number = 1 if phosh else args.round
     if type(number) is not int or not 1 <= number < 8 or args.country != "US":
         raise ValueError
     base = client.parents[1]
@@ -520,7 +557,7 @@ def freezer_cycle(client, guard, endpoint, invoke, args, data):
                     base / "libexec/shiba-wlan-layout.py"):
         guard += (f'test "$(sha256sum {program} | cut -d" " -f1)" = '
                   f'{hashlib.sha256(program.read_bytes()).hexdigest()}\n')
-    guard += FREEZER_LOG + f"""
+    guard += (PHOSH_LOG if phosh else FREEZER_LOG) + f"""
 test ! -e /sys/kernel/shiba_wifi_activate
 test -w /sys/kernel/shiba_wifi_awake
 test -w /sys/bus/platform/devices/13120000.pcie/freezer_test
@@ -533,22 +570,25 @@ test ! -e /run/shiba-station/awake-attempt
 test -f /run/shiba-station/online
 check_freezes {number - 1}
 """
-    checked_report(invoke(endpoint + [guard + f"exec {client} status"], b""), "freezer-cycle")
+    checked_report(invoke(endpoint + [guard + f"exec {client} status"], b""), action)
     folder = Path(__file__).resolve().parent
     awake = runpy.run_path(str(folder / "shiba-wlan-awake.py"))
     stage = activation_stage(args.regdb, client)
+    restart = HELD_RADIO_GUARD + (RESUME_START if phosh else "")
     files = {
         "worker": (folder / "shiba-station-cycle.py").read_bytes(),
         "stop": awake["operation"]("stop", number, HELD_RADIO_GUARD, "", held=True).encode(),
-        "start": awake["operation"]("start", number + 1, HELD_RADIO_GUARD, stage, held=True).encode(),
+        "start": awake["operation"]("start", number + 1, restart, stage, held=True).encode(),
     }
-    # Only the public worker and its two public scripts go to tmpfs.
+    if phosh:
+        files["freezer"] = (folder / "shiba-phosh-freezer.sh").read_bytes()
+    # Only the public worker and scripts go to tmpfs.
     # The service reads firmware and profile before stopping the station.
     script = guard + r"""
 umask 077
 ulimit -c 0
 dir=$(mktemp -d /run/shiba-freezer.XXXXXXXX)
-trap 'rm -f -- "$dir/worker" "$dir/start" "$dir/stop"; rmdir "$dir"' EXIT
+trap 'rm -f -- "$dir/worker" "$dir/start" "$dir/stop" "$dir/freezer"; rmdir "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 """
     payload = bytearray()
@@ -563,13 +603,13 @@ test "$(sha256sum "$dir/{name}" | cut -d' ' -f1)" = {hashlib.sha256(content).hex
     script += rf"""
 systemd-run --unit=shiba-freezer-cycle --pipe --wait --quiet --collect --service-type=exec \
     --setenv=PATH=/run/current-system/sw/bin \
-    --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec=270s \
-    {interpreter} -IB "$dir/worker" {base} {number} >/dev/null 2>&1
+    --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec={540 if phosh else 270}s \
+    {interpreter} -IB "$dir/worker" {base} {action if phosh else number} >/dev/null 2>&1
 test "$(cat /sys/power/pm_freeze_timeout)" = 20000
 check_freezes {number}
 {client} status
 """
-    return checked_report(invoke(endpoint + [script], payload), "freezer-cycle")
+    return checked_report(invoke(endpoint + [script], payload), action)
 
 
 def station_cycle(client, guard, endpoint, invoke):
@@ -654,13 +694,15 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     awake = b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y" in config.splitlines()
     thaw = b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y" in config.splitlines()
     resume = b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y" in config.splitlines()
+    if action in PHOSH and (not resume or b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y" not in config.splitlines()):
+        raise ValueError
     if resume:
         required = {b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y", b"CONFIG_SHIBA_PHOSH_FREEZER_TEST=y",
                     b"CONFIG_PM_SLEEP=y", b"CONFIG_FW_CACHE=y", b"CONFIG_SHIBA_WLAN_MSI=y"}
         denied = {b"CONFIG_SUSPEND=y", b"CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST=y",
                   b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y"}
         if (not awake or not required.issubset(config.splitlines()) or denied.intersection(config.splitlines())
-                or action not in AWAKE + START + ("status", "traffic", "reconnect", "stop")
+                or action not in AWAKE + START + PHOSH + ("status", "traffic", "reconnect", "stop")
                 or (action in AWAKE and args.round not in (1, 2))):
             raise ValueError
     elif awake and b"CONFIG_PM_SLEEP=y" in config.splitlines():
@@ -715,7 +757,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                 image.count(b"shiba_wifi_rejoin\0") != markers):
             raise ValueError
         return rejoin_trial(client, guard, endpoint, invoke, action)
-    if action in AWAKE or freezer:
+    if action in AWAKE + PHOSH or freezer:
         pktid = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
         if image.count(b"shiba wlan: pktid ") != 1 or pktid not in image:
             raise ValueError
@@ -726,6 +768,10 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                  b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
         if image.count(b"shiba wlan: packet drain ") != 1 or drain not in image:
             raise ValueError
+    if action in PHOSH:
+        if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
+            raise ValueError
+        return freezer_cycle(client, guard, endpoint, invoke, args, data, action=action)
     if freezer:
         if (image.count(b"shiba-ufs: retained") != 1 or
                 b"shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1\n" not in image or
@@ -792,7 +838,7 @@ def relay(args):
         sys.path.pop(0)
 
     def data():
-        if args.operation in START + ("provision", "freezer-cycle"):
+        if args.operation in START + PHOSH + ("provision", "freezer-cycle"):
             path = profile(Path.home())
             private(path, 0o600)
             return credential("decrypt", path.read_bytes())
@@ -802,6 +848,8 @@ def relay(args):
 
     def invoke(argv, payload):
         timeout = 300 if args.operation in ("cycle", "freezer-cycle") + REJOIN else 120
+        if args.operation in PHOSH:
+            timeout = 585
         result = subprocess.run(argv, input=payload, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=timeout)
         if result.returncode:
@@ -825,7 +873,7 @@ def paired_paths(args, directory):
         return
     # A clean USB trial has no recorder to distinguish it from a paired
     # kernel. Require the operator to select the tested image explicitly.
-    if args.operation in REJOIN_UNTRACED:
+    if args.operation in REJOIN_UNTRACED + PHOSH:
         raise ValueError
     private(directory.parent, 0o700, True)
     private(directory, 0o700, True)
@@ -860,7 +908,7 @@ def main():
     args = parser.parse_args()
     if args.action == "run":
         if (args.operation in WITH_ASSETS) != bool(args.country):
-            parser.error("Use --country US with activate, awake-start, thaw-start, freezer-cycle or provision only.")
+            parser.error("Use --country US only for operations that load firmware.")
         if (args.operation in AWAKE + ("freezer-cycle",)) != (args.round is not None):
             parser.error("Use --round for awake-start, awake-stop or freezer-cycle.")
         if args.operation == "freezer-cycle" and args.round == 8:
