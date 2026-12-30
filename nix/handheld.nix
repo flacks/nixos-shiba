@@ -226,6 +226,16 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --late wlan-keys.config .config
     '';
   });
+  # Pair device IRQ suspension with immediate resume, keeping noirq drivers off.
+  stablePhoshNoirqKernel = stablePhoshLateKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-noirq";
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-noirq.patch}
+      bash scripts/config --enable SHIBA_PHOSH_NOIRQ_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --noirq wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

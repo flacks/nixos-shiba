@@ -68,6 +68,12 @@ DIRECT = "PM: shiba-dpm: direct_restored=12 sync_preserved=1"
 LATE = [BANNER, DEVPM[1] + " " + LATE_FLAG] + DEVPM[2:]
 LATE.insert(LATE.index(WALK), DIRECT)
 LATE.insert(LATE.index(WALK), PINS)
+NOIRQ_FLAG = "shiba.phosh_noirq=1"
+DEVICES = "PM: shiba-dpm: noirq=270 restored=270 suspend_noirq=0 resume_noirq=0"
+IRQS = "PM: shiba-dpm: irqs=11 masked=11 unmasked=11"
+NOIRQ = [BANNER, LATE[1] + " " + NOIRQ_FLAG] + LATE[2:]
+NOIRQ.insert(NOIRQ.index(DIRECT), DEVICES)
+NOIRQ.insert(NOIRQ.index(DIRECT), IRQS)
 
 
 def capture(lines):
@@ -130,8 +136,11 @@ late_good = report(capture(LATE), late=True)
 assert late_good == dict(devpm_good, dpm_late=272, dpm_early=272, dpm_late_calls=13,
                          dpm_early_calls=13, dpm_pinctrl=13,
                          dpm_direct_restored=12, dpm_sync_preserved=1)
+noirq_good = report(capture(NOIRQ), noirq=True)
+assert noirq_good == dict(late_good, dpm_noirq=270, dpm_restored=270, dpm_suspend_noirq=0,
+                          dpm_resume_noirq=0, dpm_irqs=11, dpm_masked=11, dpm_unmasked=11)
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
-            (dict(devpm=True), DEVPM), (dict(late=True), LATE)]
+            (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ)]
 for profile, run in profiles:
     for _, other in profiles:
         if other != run:
@@ -195,6 +204,13 @@ for old, new in ((SUSPEND, SUSPEND.replace("56", "61")), (RESUME, RESUME.replace
     reject([new if line == old else line for line in DEVPM], devpm=True)
 reject(DEVPM + [SUSPEND], devpm=True)
 reject(DEVPM + [RESUME], devpm=True)
+for option in ("", "shiba.phosh_noirq", "shiba.phosh_noirq=0", NOIRQ_FLAG + " " + NOIRQ_FLAG):
+    reject([BANNER, NOIRQ[1].replace(NOIRQ_FLAG, option)] + NOIRQ[2:], noirq=True)
+for old, new in (("270", "272"), ("270", "0270"), ("270", PRIVATE), ("restored=270", "restored=269"),
+                 ("suspend_noirq=0", "suspend_noirq=1"), ("resume_noirq=0", "resume_noirq=1"),
+                 ("11", "2"), ("11", "65536"), ("11", "011"), ("irqs=11", "irqs=10"),
+                 (" masked=11", " masked=10"), (" unmasked=11", " unmasked=10")):
+    reject([s.replace(old, new) if s in (DEVICES, IRQS) else s for s in NOIRQ], noirq=True)
 for option in ("", "shiba.phosh_late", "shiba.phosh_late=0", LATE_FLAG + " " + LATE_FLAG):
     reject([BANNER, LATE[1].replace(LATE_FLAG, option)] + LATE[2:], late=True)
 for field in PINS.split()[2:]:
@@ -243,6 +259,10 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(PREPARE), ["--prepare"], prepare_good),
             (capture(DEVPM), ["--devpm"], devpm_good),
             (capture(LATE), ["--late"], late_good),
+            (capture(NOIRQ), ["--noirq"], noirq_good),
+            (capture(NOIRQ), ["--noirq", "--late"], None),
+            (capture(NOIRQ), ["--late"], None), (capture(LATE), ["--noirq"], None),
+            (capture(NOIRQ), ["--noi"], None),
             (capture(LATE), ["--late", "--devpm"], None),
             (capture(LATE), ["--devpm"], None), (capture(DEVPM), ["--late"], None),
             (capture(LATE), ["--lat"], None),

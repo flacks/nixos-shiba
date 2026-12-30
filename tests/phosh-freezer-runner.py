@@ -63,6 +63,7 @@ sync() {
     echo sync >>ops
     if [[ $MODE == async-at-trigger ]]; then echo 1 >./sys/power/pm_async; fi
     if [[ $MODE == detached-at-trigger ]]; then echo default >./sys/class/udc/11210000.usb/state; fi
+    if [[ $MODE == alert-at-trigger ]]; then echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link; fi
 }
 sleep() { echo 59 >"$wd/timeleft"; }
 printf() {
@@ -81,6 +82,7 @@ printf() {
             detached-after) echo default >./sys/class/udc/11210000.usb/state ;;
             speed-after) echo full-speed >./sys/class/udc/11210000.usb/current_speed ;;
             extra-after) ln -s 11210000.usb ./sys/class/udc/extra ;;
+            alert-after) echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link ;;
         esac
     fi
     builtin printf "$@"
@@ -120,7 +122,8 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False):
+def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False):
+    late = late or noirq
     devpm = devpm or late
     prepare = prepare or devpm
     scsi = scsi or prepare
@@ -171,6 +174,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False):
         cmd += " shiba.phosh_late=0" if mode == "wrong-late-tag" else " shiba.phosh_late=1"
     if mode == "duplicate-late-tag":
         cmd += " shiba.phosh_late=1"
+    if noirq and mode != "missing-noirq-config" or mode == "unexpected-noirq-config":
+        config.append("SHIBA_PHOSH_NOIRQ_TEST")
+    if mode == "duplicate-noirq-config":
+        config.append("SHIBA_PHOSH_NOIRQ_TEST")
+    if noirq and mode != "missing-noirq-tag" or mode == "unexpected-noirq-tag":
+        cmd += " shiba.phosh_noirq=0" if mode == "wrong-noirq-tag" else " shiba.phosh_noirq=1"
+    if mode == "duplicate-noirq-tag":
+        cmd += " shiba.phosh_noirq=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
@@ -185,6 +196,18 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False):
             files[udc / "current_speed"] = "full-speed\n" if mode == "speed" else "high-speed\n"
         if mode == "extra-udc":
             files["sys/class/udc/extra/state"] = "configured\n"
+    if noirq:
+        name = "sys/bus/i2c/drivers/shiba-tcpm"
+        value = "armed irq=42 enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0\n"
+        if mode != "missing-alert":
+            files[f"{name}/1-0025/link"] = value.replace("threads=0", "threads=1") if mode == "alert" else value
+        if mode == "second-alert":
+            files[f"{name}/2-0025/link"] = value
+        files["sys/kernel/irq/42/actions"] = "other" if mode == "wrong-alert" else "shiba-max77759-alert"
+        files["sys/kernel/irq/31/actions"] = "other" if mode == "missing-ufs" else "ufshcd"
+        files["sys/kernel/irq/32/actions"] = "dwc3,other" if mode == "shared-usb" else "dwc3"
+        if mode == "second-usb":
+            files["sys/kernel/irq/33/actions"] = "dwc3"
     for disk in "abcd":
         files[f"sys/class/block/sd{disk}/ro"] = "0" if disk == "a" else "1"
     for name, val in dict(state="active", timeout=60, nowayout=1, timeleft=57).items():
@@ -196,8 +219,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False):
 
     if scsi:
         inventory(root, mode)
-    args = (["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
-            else ["--scsi"] if scsi else [])
+    args = (["--noirq"] if noirq else ["--late"] if late else ["--devpm"] if devpm
+            else ["--prepare"] if prepare else ["--scsi"] if scsi else [])
     if mode == "mixed":
         args.append("--scsi")
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
@@ -205,7 +228,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False):
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
     assert proc.returncode == {"failure": 73, "success": 0}.get(mode, 1), (mode, proc)
     assert (root / LIMIT).read_text() == "20000\n"
-    triggered = mode in ("success", "lost-after", "async-after", "detached-after", "speed-after", "extra-after")
+    triggered = mode in ("success", "lost-after", "async-after", "detached-after", "speed-after", "extra-after",
+                         "alert-after")
     assert (root / ENDPOINT).read_text() == ("freeze\n" if triggered else "")
     assert not list((root / "var/tmp").iterdir())
     assert not (root / port / "link").exists()
@@ -213,14 +237,15 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False):
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
         assert "Watchdog seconds before=57 after=50 reloaded=59" in proc.stdout
-    if mode in ("async-at-trigger", "detached-at-trigger"):
+    if mode in ("async-at-trigger", "detached-at-trigger", "alert-at-trigger"):
         expected.pop()
     elif not triggered and mode != "failure":
         expected.clear()
     assert (root / "ops").read_text().splitlines() == expected
 
 
-pre_late = ("unexpected-late-config", "unexpected-late-tag")
+pre_noirq = ("unexpected-noirq-config", "unexpected-noirq-tag")
+pre_late = ("unexpected-late-config", "unexpected-late-tag", *pre_noirq)
 older = ("unexpected-devpm-config", "unexpected-devpm-tag", "unexpected-async-tag", *pre_late)
 legacy = ("unexpected-prepare-tag", "unexpected-prepare-config", "unexpected-pm", *older)
 for mode in ("ordinary", "busy", "failure", "success", "unexpected-config", "unexpected-tag", *legacy):
@@ -233,12 +258,16 @@ devpm_only = ("missing-devpm-tag", "missing-devpm-config", "duplicate-devpm-tag"
               "async-at-trigger", "detached-at-trigger", "async-after", "detached-after", "speed-after", "extra-after")
 late_only = ("missing-late-tag", "missing-late-config", "duplicate-late-tag", "duplicate-late-config",
              "wrong-late-tag")
-for prepare, devpm, late, cases in ((False, False, False, legacy), (True, False, False, prepare_only + older),
-                                    (True, True, False, prepare_only + devpm_only + pre_late),
-                                    (True, True, True, prepare_only + devpm_only + late_only)):
+noirq_only = ("missing-noirq-tag", "missing-noirq-config", "duplicate-noirq-tag", "duplicate-noirq-config",
+              "wrong-noirq-tag", "missing-alert", "second-alert", "alert", "wrong-alert",
+              "alert-at-trigger", "alert-after", "missing-ufs", "second-usb", "shared-usb")
+for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
+                       ("devpm", prepare_only + devpm_only + pre_late),
+                       ("late", prepare_only + devpm_only + late_only + pre_noirq),
+                       ("noirq", prepare_only + devpm_only + late_only + noirq_only)):
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
-            test(mode, Path(tmp), scsi=True, prepare=prepare, devpm=devpm, late=late)
-print("Phosh runner verified all five profiles, SCSI and USB guards and simulated thaw recovery.")
+            test(mode, Path(tmp), **{profile: True})
+print("Phosh runner verified all six profiles, SCSI and USB guards and simulated thaw recovery.")

@@ -46,21 +46,24 @@ enum { PM_EVENT_SUSPEND = 1, PM_EVENT_RESUME };
 
 struct device;
 typedef int (*pm_callback_t)(struct device *);
-struct ops {
+struct dev_pm_ops {
 	int (*prepare)(struct device *);
 	void (*complete)(struct device *);
+	pm_callback_t suspend_noirq, resume_noirq;
 };
-struct driver { const struct ops *pm; pm_callback_t suspend, resume; };
+struct driver { const struct dev_pm_ops *pm; pm_callback_t suspend, resume; };
 struct device {
 	struct {
 		struct list_head entry;
 		bool is_prepared, syscore, no_pm_callbacks;
-		bool is_suspended, is_late_suspended, may_skip_resume, must_resume;
+		bool is_suspended, is_late_suspended, is_noirq_suspended;
+		bool may_skip_resume, must_resume;
 		bool lock, smart_suspend, direct_complete, wakeup_path, out_band_wakeup;
+		void *wakeirq;
 		unsigned int disable_depth:3;
 		u8 shiba_late_depth;
 	} power;
-	struct { struct ops ops; } *pm_domain;
+	struct { struct dev_pm_ops ops; } *pm_domain;
 	const struct driver *driver, *type, *class, *bus;
 	struct device *parent;
 	struct list_head suppliers;
@@ -89,6 +92,8 @@ enum fault {
 	LATE_ERR, EARLY_ERR, SLOW_LATE, UNKNOWN_LATE, UNKNOWN_EARLY, MISSING_PIN,
 	BAD_LATE_CHECK, BAD_EARLY_CHECK, MAX_DEPTH, BAD_LATE_DEPTH, BAD_EARLY_DEPTH,
 	MAX_DIRECT_DEPTH, BAD_DIRECT_DEPTH,
+	WAKE_IRQ, TCPM_BUSY, TCPM_RELEASE, IRQ_ENTRY, IRQ_MASK, IRQ_EXIT,
+	MASK_COUNT, EXIT_COUNT, SLOW_NOIRQ, NOIRQ_RESUME_ERR,
 };
 static enum fault fault;
 static int target, attempts, depth;
@@ -168,7 +173,7 @@ static int transition(struct device *d);
 #define device_wakeup_path(d) false
 #define pm_op(ops, state) transition
 #define dpm_run_callback(cb, d, state, info) \
-	(assert((info) && (state).event == pm_transition.event), (cb)(d))
+	(assert((info) && (state).event == pm_transition.event), (cb) ? (cb)(d) : 0)
 #define legacy_suspend(...) (assert(0), -EINVAL)
 #define dpm_wait_for_subordinate(d, async) assert(!(async))
 #define dpm_wait_for_superior(d, async) (assert(!(async)), true)
@@ -229,7 +234,7 @@ static int late_transition(struct device *d);
 static int forbidden(struct device *d)
 {
 	(void)d;
-	assert(0 && "unexpected late/early driver called");
+	assert(0 && "unexpected driver callback");
 }
 
 static pm_callback_t late_callback(struct device *d, bool early)
@@ -245,6 +250,86 @@ static bool shiba_pinctrl_callback(struct device *d, pm_callback_t callback, boo
 {
 	assert(early == (pm_transition.event == PM_EVENT_RESUME));
 	return d >= &units[FIRST_PIN] && callback == late_transition;
+}
+#endif
+
+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+static LIST_HEAD(dpm_noirq_list);
+static bool wakes_armed, irqs_masked, tcpm_paused;
+static unsigned int irq_restores, noirq_suspends, noirq_resumes;
+#define pm_runtime_need_not_resume(d) false
+#define dev_pm_smart_suspend(d) ((d)->power.smart_suspend)
+#define pm_runtime_set_suspended(d) assert(0)
+#define pm_runtime_set_active(d) assert(irqs_masked && (d)->power.is_late_suspended)
+#define device_wakeup_arm_wake_irqs() mutex_lock(&wakes_armed)
+
+static int shiba_tcpm_quiesce(bool hold)
+{
+	assert(!wakes_armed && !irqs_masked && !dpm_list_mtx);
+	if (hold && fault == TCPM_BUSY)
+		return -EBUSY;
+	if (hold)
+		mutex_lock(&tcpm_paused);
+	else
+		mutex_unlock(&tcpm_paused);
+	return !hold && fault == TCPM_RELEASE ? -EBUSY : 0;
+}
+
+static int shiba_dpm_irqs(bool masked)
+{
+	assert(tcpm_paused && masked == irqs_masked && masked == wakes_armed);
+	if (fault == (masked ? IRQ_MASK : (irq_restores ? IRQ_EXIT : IRQ_ENTRY)))
+		return -EIO;
+	if ((masked && fault == MASK_COUNT) || (irq_restores && fault == EXIT_COUNT))
+		return 6;
+	return 7;
+}
+
+#undef TRACE_DEVICE
+#define TRACE_DEVICE(d) trace_device(d)
+static void trace_device(struct device *d)
+{
+	assert(d->ref && d->power.is_prepared);
+	if (!irqs_masked)
+		return;
+	assert(wakes_armed && !dpm_list_mtx && !d->locked);
+	assert(d->power.disable_depth == d->initial_depth + 1);
+	if (pm_transition.event == PM_EVENT_SUSPEND) {
+		assert(!d->power.is_noirq_suspended);
+		assert(noirq_suspends <= UNITS && d == &units[UNITS - noirq_suspends++]);
+		if (d == &units[target] && fault == SLOW_NOIRQ)
+			jiffies += 2000;
+	} else {
+		/* Unvisited entries must also move back on partial failure. */
+		assert(noirq_resumes <= UNITS && d == &units[noirq_resumes++]);
+		if (d == &units[target] && fault == NOIRQ_RESUME_ERR)
+			async_error = -ENXIO;
+	}
+}
+
+static void suspend_device_irqs(void)
+{
+	assert(wakes_armed && tcpm_paused && !irq_restores && !list_empty(&dpm_late_early_list));
+	assert(console_off && restricted && !dpm_list_mtx);
+	mutex_lock(&irqs_masked);
+}
+
+static void resume_device_irqs(void)
+{
+	assert(wakes_armed && tcpm_paused && list_empty(&dpm_noirq_list) && !dpm_list_mtx);
+	assert(noirq_resumes == UNITS + 1);
+	for (int i = 0; i <= UNITS; i++) {
+		assert(!units[i].power.is_noirq_suspended);
+		assert(units[i].power.is_late_suspended == (i != DIRECT));
+	}
+	mutex_unlock(&irqs_masked);
+	irq_restores++;
+}
+
+static void device_wakeup_disarm_wake_irqs(void)
+{
+	assert(!irqs_masked && irq_restores == 1);
+	mutex_unlock(&wakes_armed);
 }
 #endif
 
@@ -264,6 +349,9 @@ static int late_transition(struct device *d)
 
 	assert(held && console_off && restricted && cpu_off && freq_off);
 	assert(shiba_dpm.owner == current && pending == UNITS - 1);
+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+	assert(!wakes_armed && !irqs_masked && list_empty(&dpm_noirq_list));
+#endif
 	assert(!dpm_list_mtx && !d->locked && d->runtime && d->blocked);
 	assert(d->power.disable_depth == d->initial_depth + 1);
 	assert(d->power.is_suspended && d->power.is_late_suspended == early);
@@ -352,7 +440,13 @@ static bool check(void *context, bool suspended)
 
 static void run(enum fault f, int index, int expected)
 {
-	static const struct ops ops = { prepare, complete };
+	static const struct dev_pm_ops ops = {
+		.prepare = prepare, .complete = complete,
+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+		/* The real selector must stay closed even for a bound driver. */
+		.suspend_noirq = forbidden, .resume_noirq = forbidden,
+#endif
+	};
 	static const struct driver driver = { .pm = &ops };
 	struct list_head *node;
 	int count = UNITS, ret;
@@ -394,6 +488,11 @@ static void run(enum fault f, int index, int expected)
 	ret = shiba_dpm_rehearse(&units[HOST], &held);
 #ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
 	if (!ret) {
+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+		irq_restores = noirq_suspends = noirq_resumes = 0;
+		if (f == WAKE_IRQ)
+			units[HOST].power.wakeirq = &units[HOST];
+#endif
 		assert(held && depth == UNITS && list_empty(&dpm_list));
 		assert(shiba_dpm_mark(SHIBA_DPM_UFS, false) == -EBUSY);
 		if (f != NO_CYCLE)
@@ -401,6 +500,22 @@ static void run(enum fault f, int index, int expected)
 		assert(!shiba_dpm.owner && !pending && list_empty(&dpm_suspended_list));
 		assert(!cpu_off && !freq_off && !console_off && !restricted);
 		assert(shiba_dpm.resumed == shiba_dpm.suspended);
+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+		assert(!tcpm_paused && !wakes_armed && !irqs_masked && list_empty(&dpm_noirq_list));
+		assert(shiba_dpm.noirq == shiba_dpm.restored);
+		assert(!shiba_dpm.noirq_calls && !shiba_dpm.restore_calls);
+		if (f == OK || f == NOIRQ_RESUME_ERR || f == IRQ_MASK || f == IRQ_EXIT ||
+		    f == TCPM_RELEASE || f == MASK_COUNT || f == EXIT_COUNT) {
+			assert(irq_restores == 1 && noirq_suspends == UNITS + 1);
+			assert(shiba_dpm.noirq == UNITS - 1);
+		}
+		if (f == SLOW_NOIRQ) {
+			assert(irq_restores == 1 && noirq_suspends == (unsigned int)(UNITS - index + 1));
+			assert(shiba_dpm.noirq == (unsigned int)(UNITS - index - 1 - (index < DIRECT)));
+		}
+		if (f == WAKE_IRQ || f == TCPM_BUSY || f == IRQ_ENTRY)
+			assert(!irq_restores && !noirq_suspends);
+#endif
 #ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
 		assert(!reading_links);
 		if (f == BAD_DIRECT_DEPTH) {
@@ -431,7 +546,11 @@ static void run(enum fault f, int index, int expected)
 		}
 		ret = shiba_dpm_finish(&units[HOST], &held, ret);
 	}
+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+	assert(reports == (expected ? 0 : 6));
+#else
 	assert(reports == (expected ? 0 : (PINS ? 4 : 2)));
+#endif
 #else
 	assert(reports == !expected);
 #endif
@@ -451,7 +570,7 @@ static void run(enum fault f, int index, int expected)
 		assert(node == &d->power.entry && !d->power.is_prepared && !d->power.lock);
 		assert(!d->locked && !d->ref && !d->runtime && !d->blocked);
 		assert(d->power.disable_depth == d->initial_depth);
-		assert(!d->power.is_suspended && !d->power.is_late_suspended);
+		assert(!d->power.is_suspended && !d->power.is_late_suspended && !d->power.is_noirq_suspended);
 	}
 	assert(node == &dpm_list);
 }
@@ -495,6 +614,23 @@ int main(void)
 		run(EARLY_ERR, i, -EIO);
 	}
 	puts("DPM: sync-only links, direct completion, late/early pinctrl order and runtime unwind passed");
+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+	run(WAKE_IRQ, HOST, -EBUSY);
+	run(TCPM_BUSY, HOST, -EBUSY);
+	run(TCPM_RELEASE, HOST, -EIO);
+	run(IRQ_ENTRY, HOST, -EBUSY);
+	run(IRQ_MASK, HOST, -EIO);
+	run(IRQ_EXIT, HOST, -EIO);
+	run(MASK_COUNT, HOST, -EIO);
+	run(EXIT_COUNT, HOST, -EIO);
+	for (int i = 0; i < UNITS; i++) {
+		if (i == DIRECT)
+			continue;
+		run(SLOW_NOIRQ, i, -EIO);
+		run(NOIRQ_RESUME_ERR, i, -EIO);
+	}
+	puts("DPM: noirq ordering, closed callbacks, partial rollback and IRQ restoration passed");
+#endif
 #endif
 #else
 	run(NO_PUT, HOST, -EIO);

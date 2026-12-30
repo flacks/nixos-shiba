@@ -801,6 +801,106 @@ These were unattended tests. They covered communication with Goodix
 on resume and did not include a physical touch. The noirq phase,
 wake sources and sleep current remain untested on this profile.
 
+### Suspending device interrupts
+
+This USB-only trial adds the PM core's noirq suspend and resume passes
+between late suspend and early resume. Linux suspends eligible device
+interrupts, walks the devices and immediately reverses the transition.
+The CPUs keep running. `CONFIG_SUSPEND` remains off, so the noirq
+selector cannot dispatch driver callbacks. UFS and USB stay powered
+and Wi-Fi stays off.
+
+Start on a fresh connection. Leave both USB-Cereal leads and the
+handset connector in place for the entire test. Before suspending
+interrupts, Linux drains the USB-C alert thread while its I²C
+controller can still deliver completion interrupts. The test refuses
+a port that has already handled a cable event. It also checks for
+registered device wake IRQs and rejects wake-enabled lines among
+the IRQs it would suspend.
+
+Use the private build inputs, late suspend host checks, USB boot and
+recovery procedure above. Run the two additional host tests before
+using the image.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/phosh-noirq.py "$linux"
+python3 -IB tests/phosh-touch.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshNoirqKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-noirq "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-noirq --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-noirq.img"
+```
+
+On the paired USB boot, verify the kernel identity and run once.
+Wait for the watchdog reload before checking the private serial log.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --noirq' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --noirq "$capture"
+```
+
+Require a matching device count on return. The noirq count excludes
+syscore entries, which the late pass includes. The IRQ counts cover
+the lines the kernel marks suspended, including lines already disabled.
+They describe Linux IRQ state. They do not measure electrical signals.
+Check the disable depth of the USB gadget, storage and USB-C alert IRQs
+before, during and after the noirq pass. A failed entry already runs
+noirq resume inside the PM core. Let the remaining resume passes finish
+and return to B before another attempt.
+
+For a physical check after a successful run, leave Phosh locked. Run
+the following command and wait for `Ready for one tap`. Tap once near
+the center and lift. Leave the phone locked until the reader exits.
+
+```bash
+"${phone[@]}" 'timeout -k 3 430 bash -s' < tools/shiba-phosh-touch.sh
+```
+
+The reader checks the Goodix IRQ count, contact and button transitions,
+and elapsed lock time. It releases the input device after the first
+tap or on failure. It prints no positions or input records.
+
+#### Device interrupt results on December 29
+
+Two boots of the same USB image with the
+[Linux IRQ changes](https://git.4ray.co/jean/linux-shiba/commit/adb8bb27223cbef78567090985a3ec6d2170c414)
+each prepared and completed 710 entries. There were 285 direct
+completions and 425 noirq entries. All 425 returned. Neither pass
+called a driver noirq callback.
+
+| Boot | Eligible IRQs / suspended / restored | Userspace / kernel freeze | Watchdog sample interval |
+| --- | ---: | ---: | ---: |
+| First | 14 / 14 / 14 | 5 / 1 ms | 6,469 ms |
+| Repeat | 14 / 14 / 14 | 4 / 4 ms | 6,459 ms |
+
+The watchdog interval spans the full test, including a delay after
+device resume. It gives no measure of the time spent with interrupts
+suspended. CL0 had 59 seconds left at both device callbacks on both
+boots. PID 1 reloaded it after each thaw.
+
+All seven SCSI units resumed. No UFS commands ran during the freeze.
+Direct reads verified the data written before and after the test.
+USB and storage interrupt counts advanced across each trial and the
+host kept the same USB device number and network interface index.
+A 1 MiB round trip over USB SSH matched before and after each cycle.
+The USB-C alert thread handled no events.
+
+The locked shell and keyboard kept their processes. A tap after
+the first cycle produced a Goodix interrupt, contact and release.
+The operator saw the lock screen and the lock timer kept advancing.
+The repeat ran unattended. Both ordinary returns to B verified
+automatic unlock, Phosh, USB, Wi-Fi DNS and HTTPS. Both slot records
+and all 36 saved boot ranges matched the baseline. System sleep,
+wake events during the noirq pass and sleep current remain untested
+on this profile.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

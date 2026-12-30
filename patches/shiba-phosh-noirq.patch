@@ -1,0 +1,204 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -30,0 +31,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++#include <linux/soc/samsung/shiba-noirq.h>
++#endif
+@@ -87,0 +91,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++	unsigned int noirq, restored, noirq_calls, restore_calls;
++	int irqs, masked, unmasked;
++#endif
+@@ -895,0 +903,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++	if (callback)
++		shiba_dpm.restore_calls++;
++#endif
+@@ -899,0 +911,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++	shiba_dpm.restored++;
++#endif
+@@ -1601,0 +1616,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++	if (current != shiba_dpm.owner || time_after_eq(jiffies, shiba_dpm.deadline)) {
++		WRITE_ONCE(async_error, -EBUSY);
++		goto Complete;
++	}
++#endif
+@@ -1626,0 +1647,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++	if (callback)
++		shiba_dpm.noirq_calls++;
++#endif
+@@ -1636,0 +1661,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++	shiba_dpm.noirq++;
++#endif
+@@ -2558,0 +2586,41 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++/* Exercise IRQ suspension and the lists with pm_noirq_op() still closed. */
++static int shiba_dpm_noirq_cycle(void)
++{
++	struct device *dev;
++	int ret = -EBUSY;
++
++	mutex_lock(&dpm_list_mtx);
++	list_for_each_entry(dev, &dpm_late_early_list, power.entry) {
++		if (dev->power.wakeirq || dev->power.is_noirq_suspended) {
++			mutex_unlock(&dpm_list_mtx);
++			return -EBUSY;
++		}
++	}
++	mutex_unlock(&dpm_list_mtx);
++
++	if (shiba_tcpm_quiesce(true))
++		return -EBUSY;
++	shiba_dpm.irqs = shiba_dpm_irqs(false);
++	if (shiba_dpm.irqs <= 0 || time_after_eq(jiffies, shiba_dpm.deadline))
++		goto out;
++
++	ret = dpm_suspend_noirq(PMSG_SUSPEND);
++	/* On failure the core has already resumed devices and interrupts. */
++	if (!ret) {
++		shiba_dpm.masked = shiba_dpm_irqs(true);
++		dpm_resume_noirq(PMSG_RESUME);
++	}
++	shiba_dpm.unmasked = shiba_dpm_irqs(false);
++	if (READ_ONCE(async_error) || shiba_dpm.noirq + shiba_dpm.syscore != shiba_dpm.late ||
++	    shiba_dpm.restored != shiba_dpm.noirq || shiba_dpm.noirq_calls ||
++	    shiba_dpm.restore_calls || shiba_dpm.masked != shiba_dpm.irqs ||
++	    shiba_dpm.unmasked != shiba_dpm.irqs)
++		ret = -EIO;
++out:
++	if (shiba_tcpm_quiesce(false))
++		ret = -EIO;
++	return ret;
++}
++#endif
++
+@@ -2571,0 +2640,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++		if (!ret)
++			ret = shiba_dpm_noirq_cycle();
++#endif
+@@ -2619,0 +2692,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++		pr_warn("shiba-dpm: irq-check=%d/%d/%d devices=%u/%u\n",
++			shiba_dpm.irqs, shiba_dpm.masked, shiba_dpm.unmasked,
++			shiba_dpm.noirq, shiba_dpm.restored);
++#endif
+@@ -2633,0 +2711,7 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++	pr_info("shiba-dpm: noirq=%u restored=%u suspend_noirq=%u resume_noirq=%u\n",
++		shiba_dpm.noirq, shiba_dpm.restored,
++		shiba_dpm.noirq_calls, shiba_dpm.restore_calls);
++	pr_info("shiba-dpm: irqs=%u masked=%u unmasked=%u\n",
++		shiba_dpm.irqs, shiba_dpm.masked, shiba_dpm.unmasked);
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -444,0 +445,9 @@
++config SHIBA_PHOSH_NOIRQ_TEST
++	bool "Exercise Shiba IRQ suspension with the Phosh root active"
++	depends on SHIBA_PHOSH_LATE_TEST && !SUSPEND && !HIBERNATE_CALLBACKS
++	help
++	  Run the PM core noirq list walks and suspend device interrupts
++	  once between late suspend and early resume. Require a fresh USB
++	  connection and retain the powered hardware configuration. Leave
++	  driver noirq callbacks and system sleep disabled.
++
+--- a/drivers/soc/samsung/shiba-tcpm.c
++++ b/drivers/soc/samsung/shiba-tcpm.c
+@@ -10,0 +11,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++#include <linux/soc/samsung/shiba-noirq.h>
++#endif
+@@ -597,0 +601,32 @@
++
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++/* The alert thread needs the I2C IRQ. Drain it before suspending that IRQ. */
++int shiba_tcpm_quiesce(bool hold)
++{
++	static struct device *paused;
++	struct shiba_attach *a;
++	bool ready;
++
++	/* Called only by the synchronous test under system_transition_mutex. */
++	if (hold) {
++		if (paused)
++			return -EBUSY;
++		paused = driver_find_next_device(&shiba_tcpm_driver.driver, NULL);
++	}
++	if (!paused)
++		return -ENODEV;
++	a = dev_get_drvdata(paused);
++	if (hold)
++		disable_irq(a->irq);
++	mutex_lock(&a->lock);
++	ready = a->phase == ATTACH_ARMED && !a->tcpci && !a->stopping &&
++		a->irq_enabled && !a->irq_faulted && !a->irq_calls && !a->io_errors;
++	mutex_unlock(&a->lock);
++	if (!hold || !ready) {
++		enable_irq(a->irq);
++		put_device(paused);
++		paused = NULL;
++	}
++	return ready ? 0 : -EBUSY;
++}
++#endif
+--- a/kernel/irq/pm.c
++++ b/kernel/irq/pm.c
+@@ -10,0 +11,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++#include <linux/soc/samsung/shiba-noirq.h>
++#endif
+@@ -63,0 +67,36 @@
++
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++/* Check the same set as suspend_device_irqs(), including already disabled lines. */
++int shiba_dpm_irqs(bool masked)
++{
++	struct irq_desc *desc;
++	bool usb = false, ufs = false, alert = false;
++	int irq, count = 0;
++
++	for_each_irq_desc(irq, desc) {
++		struct irq_data *d = &desc->irq_data;
++		const char *name;
++
++		if (irq_settings_is_nested_thread(desc))
++			continue;
++		guard(raw_spinlock_irqsave)(&desc->lock);
++		if (!desc->action || irq_desc_is_chained(desc) || desc->no_suspend_depth)
++			continue;
++		if (irqd_is_wakeup_set(d) || irqd_is_wakeup_armed(d) ||
++		    !!(desc->istate & IRQS_SUSPENDED) != masked ||
++		    (masked && !irqd_irq_disabled(d)))
++			return -EBUSY;
++		count++;
++		name = desc->action->name;
++		if (!name)
++			continue;
++		if (!strcmp(name, "dwc3"))
++			usb = desc->depth == masked && irqd_irq_disabled(d) == masked;
++		if (!strcmp(name, "ufshcd"))
++			ufs = desc->depth == masked && irqd_irq_disabled(d) == masked;
++		if (!strcmp(name, "shiba-max77759-alert"))
++			alert = desc->depth == 1 + masked && irqd_irq_disabled(d);
++	}
++	return usb && ufs && alert ? count : -EIO;
++}
++#endif
+--- /dev/null
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_SOC_SAMSUNG_SHIBA_NOIRQ_H
++#define __LINUX_SOC_SAMSUNG_SHIBA_NOIRQ_H
++
++#include <linux/types.h>
++
++int shiba_tcpm_quiesce(bool hold);
++int shiba_dpm_irqs(bool masked);
++
++#endif

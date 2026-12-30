@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
-            "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm", "--phosh-late",
+            "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm", "--phosh-late", "--phosh-noirq",
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
@@ -21,7 +21,8 @@ vector = mode == "--wlan-msi-preflight"
 transport = mode == "--wlan-transport" or vector
 attach = mode == "--wlan-attach"
 slab = mode == "--wlan-slab"
-phosh_late = mode == "--phosh-late"
+phosh_noirq = mode == "--phosh-noirq"
+phosh_late = mode == "--phosh-late" or phosh_noirq
 phosh_devpm = mode == "--phosh-devpm" or phosh_late
 phosh_prepare = mode == "--phosh-prepare" or phosh_devpm
 phosh_scsi = mode == "--phosh-scsi" or phosh_prepare
@@ -59,7 +60,7 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wif
         cmd.append(profile)
     if defer_wifi is None:
         defer_wifi = profile in ("--wlan-keys", "--phosh-freezer", "--phosh-scsi", "--phosh-prepare",
-                                 "--phosh-devpm", "--phosh-late")
+                                 "--phosh-devpm", "--phosh-late", "--phosh-noirq")
     if defer_wifi:
         cmd.append("--defer-wifi")
     if boot_wifi:
@@ -108,6 +109,10 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-late", defer_wifi=False, boot_wifi=True)
         for other in ("--phosh-devpm", "--phosh-prepare", "--phosh-scsi", "--phosh-freezer", "--wlan-keys"):
             pack(dest, "not allowed with argument", profile="--phosh-late", extra=(other,))
+        pack(dest, "--phosh-noirq requires --defer-wifi", profile="--phosh-noirq", defer_wifi=False)
+        pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-noirq", defer_wifi=False, boot_wifi=True)
+        for other in ("--phosh-late", "--phosh-devpm", "--phosh-prepare", "--phosh-scsi", "--phosh-freezer", "--wlan-keys"):
+            pack(dest, "not allowed with argument", profile="--phosh-noirq", extra=(other,))
         if phosh_freezer:
             pack(dest, "Unexpected v4 settings", profile="--wlan-keys", defer_wifi=False, boot_wifi=True)
         if wlan_keys:
@@ -374,7 +379,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET",
                                "SHIBA_WLAN_FREEZER_TEST", "SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST",
                                "SHIBA_PHOSH_SCSI_TEST", "SHIBA_PHOSH_PREPARE_TEST", "SHIBA_PHOSH_DEVPM_TEST",
-                               "SHIBA_PHOSH_LATE_TEST", "SHIBA_RAM_WLAN_RESTART",
+                               "SHIBA_PHOSH_LATE_TEST", "SHIBA_PHOSH_NOIRQ_TEST", "SHIBA_RAM_WLAN_RESTART",
                                "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
                                "PM_GENERIC_DOMAINS_SLEEP", "FW_CACHE", "VT_CONSOLE_SLEEP",
                                "HOTPLUG_CPU", "PM_SLEEP_SMP", "HIBERNATION", "HIBERNATE_CALLBACKS",
@@ -394,6 +399,8 @@ with tempfile.TemporaryDirectory() as tmp:
                         options.append("SHIBA_PHOSH_DEVPM_TEST")
                     if phosh_late:
                         options.append("SHIBA_PHOSH_LATE_TEST")
+                    if phosh_noirq:
+                        options.append("SHIBA_PHOSH_NOIRQ_TEST")
                     for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
@@ -523,6 +530,16 @@ with tempfile.TemporaryDirectory() as tmp:
             markers.append((late, "Unexpected Phosh late PM observation"))
             direct = b"shiba-dpm: direct_restored=%u sync_preserved=%u\n"
             markers.append((direct, "Unexpected direct completion observation"))
+            noirq = b"shiba-dpm: noirq=%u restored=%u suspend_noirq=%u resume_noirq=%u\n"
+            markers.append((noirq, "Unexpected Phosh noirq observation"))
+            irqs = b"shiba-dpm: irqs=%u masked=%u unmasked=%u\n"
+            markers.append((irqs, "Unexpected Phosh IRQ observation"))
+            if phosh_noirq:
+                for wrong in (noirq.replace(b"restored=", b"leftover="), noirq * 2):
+                    image = (kernel / "Image").read_bytes().replace(noirq, wrong)
+                    (altered / "Image").write_bytes(image)
+                    (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                    pack(dest, "Unexpected Phosh noirq observation", kernel=altered)
             if phosh_late:
                 for wrong in (direct.replace(b"sync_preserved", b"other_count"), direct * 2):
                     image = (kernel / "Image").read_bytes().replace(direct, wrong)
@@ -568,6 +585,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (phosh_prepare and marker == prepare) or
                         (phosh_devpm and marker == cycle) or
                         (phosh_late and marker in (late, direct)) or
+                        (phosh_noirq and marker in (noirq, irqs)) or
                         (awake and marker in (drain, pktid, batch)) or
                         (slab and marker == slab_marker) or
                         error.startswith("Missing DHD") or
@@ -696,6 +714,7 @@ with tempfile.TemporaryDirectory() as tmp:
             (b"shiba.phosh_prepare=1", phosh_prepare),
             (b"shiba.phosh_devpm=1", phosh_devpm),
             (b"shiba.phosh_late=1", phosh_late),
+            (b"shiba.phosh_noirq=1", phosh_noirq),
         ) if required]
         assert [x for x in command if x.partition(b"=")[0] == b"pm_async"] == (
             [b"pm_async=off"] if phosh_devpm else [])

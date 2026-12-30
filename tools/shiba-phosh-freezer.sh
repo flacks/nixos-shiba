@@ -9,9 +9,11 @@ scsi=0
 prepare=0
 devpm=0
 late=0
+noirq=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
+        --noirq) noirq=1 ;&
         --late) late=1 ;&
         --devpm) devpm=1 ;&
         --prepare) prepare=1 ;&
@@ -51,6 +53,13 @@ if ((late)); then
     [[ $(grep '^CONFIG_SHIBA_PHOSH_LATE_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_LATE_TEST=y ]]
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_late(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_LATE_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((noirq)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_noirq(=|$)') == shiba.phosh_noirq=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_NOIRQ_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_NOIRQ_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_noirq(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_NOIRQ_TEST=' <<<"$config"; then
     exit 1
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
@@ -102,6 +111,21 @@ devpm_link() {
     local controllers=(/sys/class/udc/*)
     [[ $(</sys/power/pm_async) == 0 && ${#controllers[@]} == 1 && ${controllers[0]} == "$udc" &&
        $(<"$udc/state") == configured && $(<"$udc/current_speed") == high-speed ]]
+    if ((noirq)); then
+        local links=(/sys/bus/i2c/drivers/shiba-tcpm/*-0025/link)
+        local ready='^armed irq=([1-9][0-9]*) enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0$'
+        [[ ${#links[@]} == 1 && -r ${links[0]} && $(<"${links[0]}") =~ $ready ]]
+        [[ $(<"/sys/kernel/irq/${BASH_REMATCH[1]}/actions") == shiba-max77759-alert ]]
+        # The kernel checks the disable depths by action name. Require
+        # a single unshared IRQ for each of the three monitored devices.
+        awk -F, '{
+            for (i=1; i<=NF; i++) if ($i ~ /^(dwc3|ufshcd|shiba-max77759-alert)$/) {
+                count[$i]++
+                if (NF != 1) shared=1
+            }
+        } END {exit shared || count["dwc3"]!=1 || count["ufshcd"]!=1 || count["shiba-max77759-alert"]!=1}' \
+            /sys/kernel/irq/*/actions
+    fi
 }
 guard() {
     [[ $(systemctl is-system-running) == running ]]
