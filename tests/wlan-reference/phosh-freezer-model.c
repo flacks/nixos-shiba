@@ -2,11 +2,16 @@
 /* Host model of the two sysfs controls sharing the Shiba PCI host. */
 #include <assert.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #define CONFIG_SHIBA_WLAN_CLIENT 1
 #define CONFIG_SHIBA_WLAN_MSI 1
@@ -80,6 +85,15 @@ static struct mutex system_transition_mutex;
 static u32 pmu = SHIBA_PHY_ISOLATED;
 static int pmu_error;
 static unsigned int checks, begins, users, threads, storage, thaws, notices;
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
+static const char requests[][10] = { "freeze-1\n", "freeze-2\n", "freeze-3\n" };
+static unsigned int step, markers;
+#define REQUEST requests[step]
+#define ANOTHER (step < 2)
+#else
+#define REQUEST "freeze\n"
+#define ANOTHER false
+#endif
 static enum failure {
 	REBOOTING, USERS_BUSY, THREADS_BUSY, BAD_TIMEOUT, USERS_FAIL,
 	THREADS_FAIL, STORAGE_FAIL, PMU_ERROR, PMU_CHANGED, DOMAIN_ADDED, HOST_STARTED, OK,
@@ -106,13 +120,26 @@ static int shiba_wlan_check(struct device *d, u32 *word)
 	return pmu_error;
 }
 
-static void dev_info(struct device *d, const char *msg)
+static void dev_info(struct device *d, const char *msg, ...)
 {
-	assert(d == &dev && system_transition_mutex.held && h.freeze_attempted);
+	assert(d == &dev && system_transition_mutex.held);
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
+	if (!strcmp(msg, "phosh idle cycle=%u begin\n")) {
+		va_list args;
+
+		va_start(args, msg);
+		assert(va_arg(args, unsigned int) == step + 1);
+		va_end(args);
+		assert(!markers++ && !begins && !users && checks == 1);
+		return;
+	}
+	assert(markers == 1);
+#endif
 	if (!strcmp(msg, "phosh freezer begin host idle\n")) {
-		assert(!h.lock.held && !begins++ && checks == 1);
+		assert(h.freeze_attempted && !h.lock.held && !begins++ && checks == 1);
 	} else {
 		assert(!strcmp(msg, "phosh freezer thawed host idle\n"));
+		assert(h.freeze_attempted == !ANOTHER);
 		assert(h.lock.held && !notices++ && checks == 2 && thaws == 1);
 	}
 }
@@ -174,14 +201,14 @@ static void radio_blocked(void)
 static void check_freezing(void)
 {
 	assert(begins == 1 && h.freeze_attempted && !h.lock.held);
-	assert(system_transition_mutex.held && FREEZE("freeze\n") == -EBUSY);
+	assert(system_transition_mutex.held && FREEZE(REQUEST) == -EBUSY);
 	radio_blocked();
 	assert(system_transition_mutex.held);
 }
 
 static void reject_busy(void)
 {
-	assert(FREEZE("freeze\n") == -EBUSY);
+	assert(FREEZE(REQUEST) == -EBUSY);
 	assert(!h.freeze_attempted && !h.lock.held && !system_transition_mutex.held);
 	assert(!begins && !users && !thaws);
 }
@@ -189,13 +216,26 @@ static void reject_busy(void)
 static void preconditions(void)
 {
 	admin = false;
-	assert(FREEZE("freeze\n") == -EPERM);
+	assert(FREEZE(REQUEST) == -EPERM);
 	admin = true;
 	assert(FREEZE("freeze") == -EINVAL);
 	assert(FREEZE("freeze\0") == -EINVAL);
 	assert(FREEZE("freeze\n\n") == -EINVAL);
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
+	assert(FREEZE("freeze\n") == -EINVAL);
+	assert(FREEZE("freeze-0\n") == -EINVAL);
+	assert(FREEZE("freeze-4\n") == -EINVAL);
+	assert(FREEZE("freeze-1") == -EINVAL);
+	assert(FREEZE("freeze-1\0") == -EINVAL);
+	assert(FREEZE("freeze-1\n\n") == -EINVAL);
+	assert(FREEZE("freeze-01\n") == -EINVAL);
+	assert(FREEZE("freeze+1\n") == -EINVAL);
+	assert(FREEZE("free\0e-1\n") == -EINVAL);
+#else
+	assert(FREEZE("freeze-1\n") == -EINVAL);
+#endif
 	mutex_lock(&system_transition_mutex);
-	assert(FREEZE("freeze\n") == -EBUSY);
+	assert(FREEZE(REQUEST) == -EBUSY);
 	mutex_unlock(&system_transition_mutex);
 	assert(!checks);
 
@@ -222,7 +262,6 @@ static void preconditions(void)
 
 static void attempt(enum failure scenario)
 {
-	h = (struct shiba_host){};
 	checks = begins = users = threads = storage = thaws = notices = 0;
 	fault = scenario;
 	system_state = fault == REBOOTING ? SYSTEM_RESTART : SYSTEM_RUNNING;
@@ -230,27 +269,70 @@ static void attempt(enum failure scenario)
 	pm_nosig_freezing = fault == THREADS_BUSY;
 	freeze_timeout_msecs = fault == BAD_TIMEOUT ? 20000 : 2000;
 	radio_blocked();
-	int expected = fault == OK ? 7 : fault >= PMU_ERROR ? -EIO :
+	int expected = fault == OK ? (int)strlen(REQUEST) : fault >= PMU_ERROR ? -EIO :
 		fault == USERS_FAIL ? -EAGAIN : fault == THREADS_FAIL ? -ETIMEDOUT : -EBUSY;
-	assert(FREEZE("freeze\n") == expected);
-	assert(h.freeze_attempted && !h.lock.held && !system_transition_mutex.held);
+	assert(FREEZE(REQUEST) == expected);
+	assert(h.freeze_attempted == !(fault == OK && ANOTHER));
+	assert(!h.lock.held && !system_transition_mutex.held);
 	assert(pm_freezing == (fault == USERS_BUSY) && pm_nosig_freezing == (fault == THREADS_BUSY));
 	assert(users == (fault >= USERS_FAIL) && threads == (fault >= THREADS_FAIL));
 	assert(storage == (fault >= STORAGE_FAIL) && thaws == threads);
 	assert(begins == 1 && notices == (fault == OK));
 
 	/* Restoring the environment must never rearm a consumed attempt. */
-	unsigned int before = checks;
 	system_state = SYSTEM_RUNNING;
 	pm_freezing = pm_nosig_freezing = domain = h.link.attempted = false;
 	freeze_timeout_msecs = 2000;
 	pmu_error = 0;
 	pmu = SHIBA_PHY_ISOLATED;
 	fault = OK;
-	assert(FREEZE("freeze\n") == -EBUSY && checks == before);
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
+	assert(markers == 1);
+	markers = 0;
+#else
+	unsigned int before = checks;
+	assert(FREEZE(REQUEST) == -EBUSY && checks == before);
 	assert(h.freeze_attempted && !h.lock.held && !system_transition_mutex.held);
+#endif
 	radio_blocked();
 }
+
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
+static void reject_others(unsigned int allowed)
+{
+	for (unsigned int i = 0; i < 3; i++) {
+		if (i != allowed)
+			assert(FREEZE(requests[i]) == -EBUSY);
+	}
+	assert(!markers && !h.lock.held && !system_transition_mutex.held);
+	radio_blocked();
+}
+
+static void sequence(unsigned int last, enum failure scenario, bool rebind)
+{
+	/* Each child starts with the driver's original boot-wide state. */
+	pid_t child = fork();
+	int status;
+
+	assert(child >= 0);
+	if (!child) {
+		for (step = 0; step <= last; step++) {
+			checks = begins = users = threads = storage = thaws = notices = 0;
+			preconditions();
+			reject_others(step);
+			attempt(step == last ? scenario : OK);
+			if (rebind)
+				h = (struct shiba_host){};
+		}
+		/* Neither failure nor cycle 3 permits a fourth command. */
+		reject_others(3);
+		h = (struct shiba_host){};
+		reject_others(3);
+		_exit(0);
+	}
+	assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+#endif
 #endif
 
 int main(void)
@@ -258,10 +340,21 @@ int main(void)
 	unsigned int i = 0;
 #ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
 	assert(shiba_host_attrs[i++] == &dev_attr_freezer_test.attr);
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
+	for (unsigned int last = 0; last < 3; last++)
+		for (int scenario = REBOOTING; scenario < OK; scenario++)
+			sequence(last, scenario, false);
+	sequence(2, OK, false);
+	sequence(2, OK, true);
+	puts("Ordered Phosh idle cycles passed command, failure, rebind and boot-wide limit checks.");
+#else
 	preconditions();
-	for (int scenario = REBOOTING; scenario <= OK; scenario++)
+	for (int scenario = REBOOTING; scenario <= OK; scenario++) {
+		h = (struct shiba_host){};
 		attempt(scenario);
+	}
 	puts("Phosh freezer passed preconditions, radio exclusion, error unwind and one-shot checks.");
+#endif
 #else
 	assert(LINK("start") == 5 && trained == 1 && !h.lock.held);
 	puts("Regular host retained link startup without exposing the Phosh freezer.");

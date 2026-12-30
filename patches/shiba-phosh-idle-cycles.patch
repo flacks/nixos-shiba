@@ -1,0 +1,43 @@
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -480,0 +481,9 @@
++config SHIBA_PHOSH_IDLE_CYCLES_TEST
++	bool "Repeat Shiba Phosh suspend-to-idle checks on one boot"
++	depends on SHIBA_PHOSH_POWER_WAKE_TEST
++	help
++	  Accept three numbered freezer requests, in order, while the
++	  radio stays off. Recheck all devices on each invocation and
++	  refuse further requests after a failed cycle, even on rebind.
++	  This does not enable general system suspend.
++
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -962,0 +963,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
++	/* Boot-wide, serialized by system_transition_mutex even on rebind. */
++	static unsigned int next_cycle = 1;
++	unsigned int cycle;
++#endif
+@@ -965,0 +971,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
++	if (len != 9 || memcmp(buf, "freeze-", 7) || buf[8] != '\n' ||
++	    buf[7] < '1' || buf[7] > '3')
++		return -EINVAL;
++	cycle = buf[7] - '0';
++#else
+@@ -967,0 +979 @@
++#endif
+@@ -974,0 +987,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
++	if (cycle != next_cycle)
++		goto out;
++	next_cycle = 0;
++	dev_info(dev, "phosh idle cycle=%u begin\n", cycle);
++#endif
+@@ -983,0 +1002,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
++	if (!ret && cycle < 3) {
++		next_cycle = cycle + 1;
++		h->freeze_attempted = false;
++	}
++#endif

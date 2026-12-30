@@ -175,9 +175,12 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   returned in 212 ms and 208 ms on the primary timer. A
   [physical Power press](docs/phosh.md#power-wake-from-the-suspend-to-idle-loop)
   woke that loop before the seven-second fallback. Phosh stayed
-  locked and evdev delivered the press and release. USB and storage
-  stayed powered with Wi-Fi off. The tests skipped driver noirq
-  callbacks. B still disables system suspend.
+  locked and evdev delivered the press and release. The
+  [repeat test](docs/phosh.md#three-suspend-to-idle-cycles-on-one-phosh-boot)
+  then passed three consecutive timer wakes on each of two USB boots.
+  Phosh and wvkbd kept running across each set of three. USB and
+  storage stayed powered with Wi-Fi off. The tests skipped driver
+  noirq callbacks. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

@@ -13,9 +13,11 @@ noirq=0
 irq_timer=0
 idle_loop=0
 power_wake=0
+idle_cycles=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
+        --idle-cycles) idle_cycles=1 ;&
         --power-wake) power_wake=1 ;&
         --idle-loop) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
@@ -89,6 +91,13 @@ elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_power_wake(=|$)' >/dev/
      grep -q '^CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=' <<<"$config"; then
     exit 1
 fi
+if ((idle_cycles)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_idle_cycles(=|$)') == shiba.phosh_idle_cycles=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_idle_cycles(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=' <<<"$config"; then
+    exit 1
+fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
     grep -Fxq "CONFIG_$setting=y" <<<"$config"
 done
@@ -149,6 +158,15 @@ power_key() {
         ((++found))
     done
     ((found == 1))
+}
+power_count() {
+    awk '/gpio-keys: KEY_POWER$/ {
+        seen++
+        for (i=2; i<=10; i++) {
+            if ($i !~ /^[0-9]+$/) bad=1
+            total+=$i
+        }
+    } END {if (bad || seen!=1) exit 1; print total}' /proc/interrupts
 }
 scsi_inventory() {
     local bus=/sys/bus/scsi class=/sys/class/scsi_disk lun dev disk
@@ -254,6 +272,9 @@ else
     [[ $(screensaver GetActive) == 'b true' ]]
 fi
 initial=$(desktop)
+if ((idle_cycles)); then
+    initial_power=$(power_count)
+fi
 dir=$(mktemp -d /var/tmp/shiba-freezer.XXXXXXXX)
 restore=0
 relight=0
@@ -275,90 +296,124 @@ write_probe() {
 direct() {
     dd if="$1" bs=4096 iflag=direct status=none | sha256sum
 }
-digest=$(write_probe "$dir/before")
-[[ $(direct "$dir/before") == "$digest" ]]
-echo "Locked desktop and initial direct read verified"
-# Leave the watchdog under PID 1's control, including during the test.
-if ((power_wake)); then
-    light_lock
-    # A full timeout and the UFS observation use about 14 seconds.
-    # Catch a new reload so the next feed cannot obscure the last
-    # countdown sample during thaw. Reject a stale high reading.
-    read -r previous <"$wd/timeleft"
-    for ((i=0; i<360; i++)); do
-        sleep 0.1
-        read -r before <"$wd/timeleft"
-        ((before >= 59 && before > previous)) && break
-        previous=$before
-    done
-    ((before >= 59 && before > previous))
-else
+cycle_guard() {
+    [[ $port/driver -ef $driver && $(<"$limit") == 20000 ]]
+    [[ $(power_count) == "$initial_power" && $(</sys/fs/ext4/dm-0/errors_count) == 0 ]]
+}
+run_cycle() {
+    local cycle=$1 before after previous left current digest i
+    if ((idle_cycles)); then
+        guard
+        scsi_inventory
+        check_lock
+        cycle_guard
+        [[ $(desktop) == "$initial" ]]
+    fi
+    digest=$(write_probe "$dir/before")
+    [[ $(direct "$dir/before") == "$digest" ]]
+    echo "Locked desktop and initial direct read verified"
+    # Leave the watchdog under PID 1's control, including during the test.
+    if ((power_wake)); then
+        light_lock
+        # A full timeout and the UFS observation use about 14 seconds.
+        # Catch a new reload so the next feed cannot obscure the last
+        # countdown sample during thaw. Reject a stale high reading.
+        read -r previous <"$wd/timeleft"
+        for ((i=0; i<360; i++)); do
+            sleep 0.1
+            read -r before <"$wd/timeleft"
+            ((before >= 59 && before > previous)) && break
+            previous=$before
+        done
+        ((before >= 59 && before > previous))
+    else
+        for ((i=0; i<36; i++)); do
+            read -r before <"$wd/timeleft"
+            ((before >= 55)) && break
+            sleep 1
+        done
+        ((before >= 55))
+    fi
+    sync
+    if ((devpm)); then
+        # The watchdog preflight can take several seconds. Check again now.
+        devpm_link
+    fi
+    if ((power_wake)); then
+        power_key
+        panel_mode 0
+        check_lock
+        # A visible cue from the locked shell before the console freezes.
+        relight=1
+        panel_set 3
+        for ((i=0; i<10; i++)); do
+            panel_mode 3 && break
+            sleep 0.05
+        done
+        panel_mode 3
+        devpm_link
+    fi
+    if ((idle_cycles)); then
+        cycle_guard
+    fi
+    read -r before <"$wd/timeleft"
+    ((!power_wake || before >= 57))
+    ((before >= 52))
+    restore=1
+    printf '2000\n' >"$limit"
+    [[ $(<"$limit") == 2000 ]]
+    if ((idle_cycles)); then
+        printf 'freeze-%d\n' "$cycle" >"$endpoint"
+    else
+        printf 'freeze\n' >"$endpoint"
+    fi
+    read -r after <"$wd/timeleft"
+    printf '20000\n' >"$limit"
+    [[ $(<"$limit") == 20000 ]]
+    restore=0
+    ((after > 30 && after < before))
+    if ((power_wake)); then
+        power_key
+        light_lock
+        relight=0
+    fi
+    if ((devpm)); then
+        devpm_link
+    fi
+    if ((scsi)); then
+        scsi_inventory
+    fi
+    [[ $(direct "$dir/before") == "$digest" ]]
+    digest=$(write_probe "$dir/after")
+    [[ $(direct "$dir/after") == "$digest" ]]
+    guard
+    [[ $port/driver -ef $driver ]]
+    current=$(desktop)
+    [[ $initial == "$current" ]]
+    if ((power_wake)); then
+        check_lock
+    else
+        [[ $(screensaver GetActive) == 'b true' ]]
+    fi
+    echo "Same locked shell and keyboard, both direct reads and post-thaw write verified"
     for ((i=0; i<36; i++)); do
-        read -r before <"$wd/timeleft"
-        ((before >= 55)) && break
+        read -r left <"$wd/timeleft"
+        ((left > after)) && break
         sleep 1
     done
-    ((before >= 55))
+    ((left > after))
+    if ((idle_cycles)); then
+        cycle_guard
+        check_lock
+    fi
+    printf 'Watchdog seconds before=%d after=%d reloaded=%d\n' "$before" "$after" "$left"
+    rm -f -- "$dir/before" "$dir/after"
+}
+
+# Keep the same driver binding, lock timestamp and process identities.
+# Stop on any failure, including a failed proof of recovery after thaw.
+run_cycle 1
+if ((idle_cycles)); then
+    run_cycle 2
+    run_cycle 3
 fi
-sync
-if ((devpm)); then
-    # The watchdog preflight can take several seconds. Check again now.
-    devpm_link
-fi
-if ((power_wake)); then
-    power_key
-    panel_mode 0
-    check_lock
-    # A visible cue from the locked shell before the console freezes.
-    relight=1
-    panel_set 3
-    for ((i=0; i<10; i++)); do
-        panel_mode 3 && break
-        sleep 0.05
-    done
-    panel_mode 3
-    devpm_link
-fi
-read -r before <"$wd/timeleft"
-((!power_wake || before >= 57))
-((before >= 52))
-restore=1
-printf '2000\n' >"$limit"
-[[ $(<"$limit") == 2000 ]]
-printf 'freeze\n' >"$endpoint"
-read -r after <"$wd/timeleft"
-printf '20000\n' >"$limit"
-[[ $(<"$limit") == 20000 ]]
-restore=0
-((after > 30 && after < before))
-if ((power_wake)); then
-    power_key
-    light_lock
-    relight=0
-fi
-if ((devpm)); then
-    devpm_link
-fi
-if ((scsi)); then
-    scsi_inventory
-fi
-[[ $(direct "$dir/before") == "$digest" ]]
-digest=$(write_probe "$dir/after")
-[[ $(direct "$dir/after") == "$digest" ]]
-guard
-[[ $port/driver -ef $driver ]]
-current=$(desktop)
-[[ $initial == "$current" ]]
-if ((power_wake)); then
-    check_lock
-else
-    [[ $(screensaver GetActive) == 'b true' ]]
-fi
-echo "Same locked shell and keyboard, both direct reads and post-thaw write verified"
-for ((i=0; i<36; i++)); do
-    read -r left <"$wd/timeleft"
-    ((left > after)) && break
-    sleep 1
-done
-((left > after))
-printf 'Watchdog seconds before=%d after=%d reloaded=%d\n' "$before" "$after" "$left"

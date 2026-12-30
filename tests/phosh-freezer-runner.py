@@ -65,6 +65,7 @@ runuser() {
 dd() {
     case "$*" in
         'if=/dev/urandom of=./var/tmp/shiba-freezer.'*' conv=excl,fsync '*)
+            [[ ! -e ${2#of=} ]] || return 1
             echo "write $2" >"${2#of=}"
             echo "write ${2##*/}" >>ops ;;
         'if=./var/tmp/shiba-freezer.'*' iflag=direct '*)
@@ -94,9 +95,21 @@ printf() {
         ln -s "$PWD/$driver" "$port/driver" || return 1
         echo probe >>ops
     fi
-    if [[ $1 == 'freeze\n' ]]; then
+    if [[ $1 == 'freeze\n' || $1 == 'freeze-%d\n' ]]; then
         echo "trigger $(<"$limit")" >>ops
         [[ $MODE != failure ]] || return 73
+        if [[ $1 == 'freeze-%d\n' ]]; then
+            echo "$2" >>cycles
+            if [[ $2 == 2 ]]; then
+                case $MODE in
+                    second-error) return 73 ;;
+                    second-power) echo '34: 1 0 0 0 0 0 0 0 0 gpio-keys: KEY_POWER' >./proc/interrupts ;;
+                    second-ext4) echo 1 >./sys/fs/ext4/dm-0/errors_count ;;
+                    second-irq) echo other >./sys/kernel/irq/34/actions ;;
+                    second-detach) echo default >./sys/class/udc/11210000.usb/state ;;
+                esac
+            fi
+        fi
         echo 50 >"$wd/timeleft"
         case $MODE in
             lost-after) echo suspended >./sys/bus/scsi/devices/0:0:0:49488/power/runtime_status ;;
@@ -145,7 +158,8 @@ def inventory(root, mode):
 
 
 def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
-         irq_timer=False, idle_loop=False, power_wake=False):
+         irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False):
+    power_wake = power_wake or idle_cycles
     idle_loop = idle_loop or power_wake
     irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer
@@ -232,6 +246,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_power_wake=0" if mode == "wrong-power-tag" else " shiba.phosh_power_wake=1"
     if mode == "duplicate-power-tag":
         cmd += " shiba.phosh_power_wake=1"
+    if idle_cycles and mode != "missing-cycles-config" or mode == "unexpected-cycles-config":
+        config.append("SHIBA_PHOSH_IDLE_CYCLES_TEST")
+    if mode == "duplicate-cycles-config":
+        config.append("SHIBA_PHOSH_IDLE_CYCLES_TEST")
+    if idle_cycles and mode != "missing-cycles-tag" or mode == "unexpected-cycles-tag":
+        cmd += " shiba.phosh_idle_cycles=0" if mode == "wrong-cycles-tag" else " shiba.phosh_idle_cycles=1"
+    if mode == "duplicate-cycles-tag":
+        cmd += " shiba.phosh_idle_cycles=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
@@ -265,6 +287,10 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         if mode == "another-key":
             for field in ("actions", "chip_name", "hwirq"):
                 files["sys/kernel/irq/35/" + field] = files["sys/kernel/irq/34/" + field]
+    if idle_cycles:
+        files["proc/interrupts"] = "34: 0 0 0 0 0 0 0 0 0 gpio-keys: KEY_POWER\n"
+        files["sys/fs/ext4/dm-0/errors_count"] = "0\n"
+        files["cycles"] = ""
     for disk in "abcd":
         files[f"sys/class/block/sd{disk}/ro"] = "0" if disk == "a" else "1"
     for name, val in dict(state="active", timeout=60, nowayout=1, timeleft=57).items():
@@ -276,7 +302,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
 
     if scsi:
         inventory(root, mode)
-    args = (["--power-wake"] if power_wake else ["--idle-loop"] if idle_loop
+    args = (["--idle-cycles"] if idle_cycles else ["--power-wake"] if power_wake else ["--idle-loop"] if idle_loop
             else ["--irq-timer"] if irq_timer else ["--noirq"] if noirq
             else ["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
             else ["--scsi"] if scsi else [])
@@ -285,13 +311,24 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
                           env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode},
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
-    assert proc.returncode == {"failure": 73, "success": 0}.get(mode, 1), (mode, proc)
+    assert proc.returncode == {"failure": 73, "second-error": 73, "success": 0}.get(mode, 1), (mode, proc)
     assert (root / LIMIT).read_text() == "20000\n"
     triggered = mode in ("success", "lost-after", "async-after", "detached-after", "speed-after", "extra-after",
                          "alert-after")
-    assert (root / ENDPOINT).read_text() == ("freeze\n" if triggered else "")
     assert not list((root / "var/tmp").iterdir())
     assert not (root / port / "link").exists()
+    if idle_cycles:
+        second = mode in ("second-error", "second-power", "second-ext4", "second-irq", "second-detach")
+        count = 3 if mode == "success" else 2 if second else int(triggered)
+        assert (root / "cycles").read_text().splitlines() == ["1", "2", "3"][:count], (mode, proc)
+        endpoint = "" if not count or mode == "second-error" else f"freeze-{count}\n"
+        assert (root / ENDPOINT).read_text() == endpoint
+        assert proc.stdout.count("Watchdog seconds before=59 after=50 reloaded=59") == (
+            3 if mode == "success" else int(second))
+        if second:
+            return
+    else:
+        assert (root / ENDPOINT).read_text() == ("freeze\n" if triggered else "")
     expected = ["probe", "lock", "write before", "read before", "sync", "trigger 2000"]
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
@@ -314,10 +351,13 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
                 i = expected.index("trigger 2000")
                 expected.insert(i, "blank")
                 expected.insert(i + 2, "light")
+    if idle_cycles and mode == "success":
+        expected = ["probe"] + expected[1:] * 3
     assert (root / "ops").read_text().splitlines() == expected, (mode, proc, expected)
 
 
-pre_power = ("unexpected-power-config", "unexpected-power-tag")
+pre_cycles = ("unexpected-cycles-config", "unexpected-cycles-tag")
+pre_power = ("unexpected-power-config", "unexpected-power-tag", *pre_cycles)
 pre_idle = ("unexpected-idle-config", "unexpected-idle-tag", *pre_power)
 pre_timer = ("unexpected-timer-config", "unexpected-timer-tag", *pre_idle)
 pre_noirq = ("unexpected-noirq-config", "unexpected-noirq-tag", *pre_timer)
@@ -345,15 +385,18 @@ power_only = ("missing-power-tag", "duplicate-power-tag", "wrong-power-tag", "mi
               "duplicate-power-config", "no-key", "chip", "line", "another-key", "inhibitor",
               "stale-feed", "stuck-high", "no-blank", "zero-time", "relock", "stuck-dark")
 early = prepare_only + devpm_only + late_only + noirq_only + timer_only + idle_only
+cycles_only = ("missing-cycles-tag", "duplicate-cycles-tag", "wrong-cycles-tag", "missing-cycles-config",
+               "duplicate-cycles-config", "second-error", "second-power", "second-ext4", "second-irq", "second-detach")
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
                        ("noirq", prepare_only + devpm_only + late_only + noirq_only + pre_timer),
                        ("irq_timer", prepare_only + devpm_only + late_only + noirq_only + timer_only + pre_idle),
-                       ("idle_loop", early + pre_power), ("power_wake", early + power_only)):
+                       ("idle_loop", early + pre_power), ("power_wake", early + power_only + pre_cycles),
+                       ("idle_cycles", early + power_only + cycles_only)):
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified all nine profiles, SCSI and USB guards and simulated thaw recovery.")
+print("Phosh runner verified ten profiles, ordered cycles and failure handling after thaw.")

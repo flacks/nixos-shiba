@@ -1198,6 +1198,87 @@ Both slot records and all 36 saved boot ranges matched after every
 return. The test measured wake behavior with the periodic tick enabled.
 Sleep current and CPU idle residency remain unmeasured.
 
+### Three suspend-to-idle cycles on one Phosh boot
+
+Use this USB test to check whether Linux can repeat the
+[Power wake test](#power-wake-from-the-suspend-to-idle-loop) without
+restarting the driver or the desktop. Leave the buttons alone so the
+seven-second timer wakes Linux each time. Keep the same prerequisites
+and recovery image. The radio stays off. UFS and USB stay powered.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/phosh-freezer-host.py "$linux"
+python3 -IB tests/phosh-freezer-unit.py
+python3 -IB tests/phosh-freezer-runner.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshIdleCyclesKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-idle-cycles "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-idle-cycles --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-idle-cycles.img"
+```
+
+Start serial capture before the temporary boot. Check the running
+image, USB link and encrypted root as above, then lock Phosh. Allow
+several minutes for the three cycles, including the wait for a new
+PID 1 watchdog reload before each freeze. Run the script once.
+
+```bash
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=Idle-cycles bash -s -- --idle-cycles' \
+  < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --idle-cycles "$capture"
+```
+
+The kernel accepts `freeze-1`, `freeze-2` and `freeze-3` in that order.
+An error during a freeze consumes the remaining attempts for this
+boot, even if the driver is rebound. The runner also stops if a
+recovery check fails. It checks the original shell and keyboard
+processes, lock duration, Power interrupt count, USB state, storage
+and watchdog. Each cycle writes fresh test data to the encrypted root
+and verifies it with direct reads before and after the freeze.
+
+Check all three reports in `cycles`. The SCSI count must advance
+between freezes while all four UFS command counts stay unchanged
+inside each freeze. Verify the same USB interface and device number,
+then restart normally from B and repeat the storage and network
+checks. Replay the complete serial capture after the restart.
+
+#### Repeated wake results on December 30
+
+Two boots of the same USB image with the
+[three-cycle kernel change](https://git.4ray.co/jean/linux-shiba/commit/419b4da179a1e365eb07351bd983a927ef651c15)
+completed all six cycles on the encrypted root. The primary idle timer
+returned in about 208 ms each time. Power was armed on IRQ 94 and
+its counter stayed unchanged. The longer waits ended on the fallback
+timer. The watchdog interval includes both short controls, the longer
+wait, device callbacks and the six-second storage check.
+
+| USB boot | Cycle | Fallback wait | Watchdog interval |
+| --- | ---: | ---: | ---: |
+| First | 1 | 7.092 s | 13.975 s |
+| First | 2 | 7.132 s | 14.023 s |
+| First | 3 | 7.260 s | 14.129 s |
+| Repeat | 1 | 7.008 s | 13.880 s |
+| Repeat | 2 | 7.136 s | 14.011 s |
+| Repeat | 3 | 7.144 s | 14.005 s |
+
+Each cycle ran 393 suspend and 393 resume callbacks, restored 425
+noirq entries and re-enabled the other 13 device interrupts. The test
+kept driver noirq callbacks disabled. All seven SCSI units resumed
+and UFS issued zero commands during the frozen interval. Each watchdog
+countdown went from 59 to 45 seconds before PID 1 reloaded it.
+
+On each boot, Phosh stayed locked and the same shell and wvkbd
+processes survived all three cycles. USB stayed enumerated and the
+storage checks passed. Both normal restarts from B restored automatic
+unlock and Wi-Fi. DNS and HTTPS over Wi-Fi worked, and both slot
+records and all 36 boot ranges matched. This test used the periodic
+tick and did not measure battery drain or exercise Wi-Fi during suspend.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

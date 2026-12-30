@@ -88,24 +88,34 @@ IDLE = "PM: shiba-dpm: idle_ms=200 fired_us=204000 returned_us=204050 entered=1 
 LOOP = [BANNER, TIMED[1] + " " + IDLE_FLAG] + TIMED[2:]
 LOOP.insert(LOOP.index(DEVICES), IDLE)
 POWER_FLAG = "shiba.phosh_power_wake=1"
+CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
+CYCLE = "shiba-wlan-host 13120000.pcie: phosh idle cycle="
 
 
-def power_run(fallback, duration, *, delay=8, post=137.75, pre=123, suspend=123.25):
+def power_run(fallback, duration, *, delay=8, post=137.75, pre=123, suspend=123.25, index=0):
     # Power is armed separately from the 13 suspended IRQs in this profile.
     resume = suspend + delay
+    offset = index * 30
     power = (f"PM: shiba-dpm: power_irq=97 entered=1 fallback={int(fallback)} "
              f"returned_us={duration} masked=13")
     records = [
-        BANNER, LOOP[1] + " " + POWER_FLAG, ping(43, 120), sample(pre, pre - 120), *FREEZE[:6],
-        sample(suspend, suspend - 120), CL0 + f"shiba-cl0: suspend left={countdown(suspend - 120)[1]}",
-        sample(resume, resume - 120), CL0 + f"shiba-cl0: resume left={countdown(resume - 120)[1]}",
-        TIMER, IDLE, power, *LOOP[LOOP.index(DEVICES):-2], sample(post, post - 120), AFTER[-1],
+        BANNER, LOOP[1] + " " + POWER_FLAG, ping(43 + index, 120 + offset), sample(pre + offset, pre - 120),
+        *FREEZE[:6],
+        sample(suspend + offset, suspend - 120), CL0 + f"shiba-cl0: suspend left={countdown(suspend - 120)[1]}",
+        sample(resume + offset, resume - 120), CL0 + f"shiba-cl0: resume left={countdown(resume - 120)[1]}",
+        TIMER, IDLE, power, *LOOP[LOOP.index(DEVICES):-2], sample(post + offset, post - 120),
+        ping(44 + index, 150 + offset),
     ]
     return [line.replace("11", "13") if line in (TIMER, IDLE, IRQS) else line for line in records]
 
 
 POWER = power_run(False, 3500000, delay=4, post=134.75)
 TIMEOUT = power_run(True, 7200000)
+CYCLES = [BANNER, TIMEOUT[1] + " " + CYCLES_FLAG, TIMEOUT[2]]
+for index in range(3):
+    run = power_run(True, 7200000 + index, index=index)
+    CYCLES.extend([run[3], f"{CYCLE}{index + 1} begin"])
+    CYCLES.extend(line.replace("scsi=4097", f"scsi={4097 + index}") for line in run[4:])
 
 
 def capture(lines):
@@ -185,10 +195,16 @@ assert power_good == dict(idle_good, dpm_power_irq=97, dpm_power_entered=True, d
 timeout_good = report(capture(TIMEOUT), power_timeout=True)
 assert timeout_good == dict(power_good, dpm_power_fallback=True, dpm_power_returned_us=7200000,
                             watchdog_sample_ms=14750, watchdog_after_s=42, cl0_resume_s=48)
+cycles_good = dict(cycles=[
+    dict(timeout_good, cycle=index + 1, dpm_power_returned_us=7200000 + index,
+         ufs_totals=dict(timeout_good["ufs_totals"], scsi=4097 + index))
+    for index in range(3)])
+assert report(capture(CYCLES), idle_cycles=True) == cycles_good
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
             (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
-            (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT)]
+            (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT),
+            (dict(idle_cycles=True), CYCLES)]
 for profile, run in profiles:
     for _, other in profiles:
         if other != run:
@@ -274,6 +290,53 @@ reject(power_run(False, 3500000, delay=4, suspend=124.25), power_wake=True)
 reject(power_run(False, 3500000, delay=3.9), power_wake=True)
 reject(power_run(True, 7200000, post=138), power_timeout=True)
 reject(power_run(True, 7200000, post=136.74), power_timeout=True)
+reject(CYCLES, idle_cycles=True, power_wake=True)
+reject(CYCLES, idle_cycles=True, power_timeout=True)
+for option in ("", "shiba.phosh_idle_cycles", "shiba.phosh_idle_cycles=0", CYCLES_FLAG + " " + CYCLES_FLAG):
+    reject([BANNER, CYCLES[1].replace(CYCLES_FLAG, option)] + CYCLES[2:], idle_cycles=True)
+reject(TIMEOUT[:2] + [CYCLE + "1 begin"] + TIMEOUT[2:], power_timeout=True)
+starts = [CYCLES.index(f"{CYCLE}{i} begin") for i in range(1, 4)]
+reject(CYCLES[:starts[2]], idle_cycles=True)
+reject(CYCLES + CYCLES[starts[2]:], idle_cycles=True)
+for start in starts:
+    for value in ("0", "01", "4", "1 end", PRIVATE):
+        reject(CYCLES[:start] + [CYCLE + value + " begin"] + CYCLES[start + 1:], idle_cycles=True)
+    reject(CYCLES[:start + 1] + ["interrupt"] + CYCLES[start + 1:], idle_cycles=True)
+for old, new in (("cycle=2", "cycle=1"), ("cycle=2", "cycle=3"),
+                 ("7200001", "6999999"), ("irq=97", "irq=98"), ("fallback=1", "fallback=0"),
+                 ("scsi=4098", "scsi=4097"), ("scsi=4098", "scsi=4096"), ("mgmt=20", "mgmt=19"),
+                 ("uic=82", "uic=81"), ("tm=0", "tm=1"), ("frozen scsi=0", "frozen scsi=1")):
+    changed = CYCLES.copy()
+    middle = slice(starts[1], starts[2])
+    changed[middle] = [line.replace(old, new) for line in changed[middle]]
+    assert changed != CYCLES
+    reject(changed, idle_cycles=True)
+gap = CYCLES.index(ping(44, 150))
+for fault in ("PM: error", "USB timeout", "reboot: Restarting system", "WARNING: CPU: 0",
+              "watchdog stopped", BANNER, close, sample(149, 29).replace("valid=1", "valid=0")):
+    reject(CYCLES[:gap] + [fault] + CYCLES[gap:], idle_cycles=True)
+for bad in (ping(45, 150), ping(44, 120), ping(44, 150).replace("pid=1 ", "pid=2 ")):
+    reject(CYCLES[:gap] + [bad] + CYCLES[gap + 1:], idle_cycles=True)
+# A reused feed could otherwise appear to bracket both waits with consecutive sequences.
+stale = [line.replace("sequence=45", "sequence=44").replace("sequence=46", "sequence=45")
+         for line in CYCLES if line != ping(44, 150)]
+reject(stale, idle_cycles=True)
+
+
+# A later reload is also fine if the trace accounts for every intermediate feed.
+def extra_reload(seq):
+    tail = [line.replace("sequence=46", f"sequence={seq + 2}").replace("sequence=45", f"sequence={seq + 1}")
+            for line in CYCLES[gap + 1:]]
+    return CYCLES[:gap] + [ping(44, 145), ping(seq, 150)] + tail
+
+
+assert report(capture(extra_reload(45)), idle_cycles=True) == cycles_good
+reject(extra_reload(46), idle_cycles=True)
+polled = CYCLES[:gap] + [sample(148, 28), ping(44, 150), sample(151, 1)] + CYCLES[gap + 1:]
+exitrd = [close, ping(47, 211), "systemd-shutdown[1]: Using hardware watchdog",
+          close, ping(48, 212), "reboot: Restarting system"]
+assert report(capture(NORMAL + polled[:2] + feed + polled[2:] + exitrd + NORMAL),
+              idle_cycles=True) == cycles_good
 for option in ("", "shiba.phosh_idle_loop", "shiba.phosh_idle_loop=0", IDLE_FLAG + " " + IDLE_FLAG):
     reject([BANNER, LOOP[1].replace(IDLE_FLAG, option)] + LOOP[2:], idle_loop=True)
 for old, new in (("ms=200", "ms=201"), ("204000", "199999"), ("204000", PRIVATE),
@@ -352,6 +415,11 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(LOOP), ["--idle-loop"], idle_good),
             (capture(POWER), ["--power-wake"], power_good),
             (capture(TIMEOUT), ["--power-timeout"], timeout_good),
+            (capture(CYCLES), ["--idle-cycles"], cycles_good),
+            (capture(TIMEOUT), ["--idle-cycles"], None), (capture(CYCLES), ["--power-timeout"], None),
+            (capture(CYCLES), ["--idle-cycles", "--power-timeout"], None),
+            (capture(CYCLES), ["--idle-c"], None),
+            (capture([s.replace("cycle=2", PRIVATE) for s in CYCLES]), ["--idle-cycles"], None),
             (capture(POWER), ["--power-wake", "--power-timeout"], None),
             (capture(POWER), ["--power-w"], None), (capture(POWER), ["--power-timeout"], None),
             (capture(TIMEOUT), ["--power-wake"], None), (capture(POWER), ["--idle-loop"], None),

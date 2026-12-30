@@ -5,7 +5,7 @@ import sys
 
 
 def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
-                irq_timer=False, idle_loop=False, power_wake=False):
+                irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False):
     lines = config.splitlines(keepends=True)
     options = [b"CONFIG_SHIBA_PHOSH_FREEZER_TEST", b"CONFIG_SHIBA_UFS_FREEZER_TEST", b"CONFIG_FREEZER"]
     if scsi:
@@ -40,6 +40,10 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
         if not idle_loop:
             raise ValueError("Unexpected v4 settings: Power wake requires idle loop")
         options.append(b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST")
+    if idle_cycles:
+        if not power_wake:
+            raise ValueError("Unexpected v4 settings: idle cycles require Power wake")
+        options.append(b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST")
     for option in options:
         values = [line for line in lines if line.startswith(option + b"=")]
         if values != [option + b"=y\n"]:
@@ -49,7 +53,8 @@ def keys_config(config, scsi=False, prepare=False, devpm=False, late=False, noir
 
 
 if __name__ == "__main__":
-    power_wake = sys.argv[1:2] == ["--power-wake"]
+    idle_cycles = sys.argv[1:2] == ["--idle-cycles"]
+    power_wake = idle_cycles or sys.argv[1:2] == ["--power-wake"]
     idle_loop = power_wake or sys.argv[1:2] == ["--idle-loop"]
     irq_timer = idle_loop or sys.argv[1:2] == ["--irq-timer"]
     noirq = irq_timer or sys.argv[1:2] == ["--noirq"]
@@ -61,6 +66,6 @@ if __name__ == "__main__":
     baseline = Path(keys).read_bytes().splitlines()
     stripped = keys_config(Path(candidate).read_bytes(), scsi=scsi, prepare=prepare,
                            devpm=devpm, late=late, noirq=noirq, irq_timer=irq_timer,
-                           idle_loop=idle_loop, power_wake=power_wake).splitlines()
+                           idle_loop=idle_loop, power_wake=power_wake, idle_cycles=idle_cycles).splitlines()
     if [v for v in stripped if v.startswith(b"CONFIG_")] != [v for v in baseline if v.startswith(b"CONFIG_")]:
         raise ValueError("Unexpected v4 settings: changed the installed side-key client")

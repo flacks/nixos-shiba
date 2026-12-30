@@ -20,6 +20,10 @@ def prepare(kernel, work):
     kconfig = (drivers / "Kconfig").read_text()
     assert re.search(r"^config SHIBA_UFS_FREEZER_TEST\s+def_bool "
                      r"SHIBA_WLAN_FREEZER_TEST \|\| SHIBA_PHOSH_FREEZER_TEST$", kconfig, re.M)
+    cycle_config = re.search(r"^config SHIBA_PHOSH_IDLE_CYCLES_TEST\n(.*?)(?=^\S)",
+                             kconfig, re.M | re.S)
+    assert cycle_config and re.search(r"^\s*depends on SHIBA_PHOSH_POWER_WAKE_TEST\b",
+                                      cycle_config[1], re.M)
     host = (drivers / "shiba-wlan-host.h").read_text()
     phy = (drivers / "shiba-wlan-pcie-snapshot.c").read_text()
     isolated = re.search(r"^#define SHIBA_PHY_ISOLATED\s+0x[0-9a-fA-F]+$", phy, re.M)
@@ -50,8 +54,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prepare(args.kernel, work)
-        for variant in ([], ["-DCONFIG_SHIBA_PHOSH_FREEZER_TEST=1",
-                             "-DCONFIG_SHIBA_UFS_FREEZER_TEST=1", "-DCONFIG_FREEZER=1"]):
+        freezer = ["-DCONFIG_SHIBA_PHOSH_FREEZER_TEST=1", "-DCONFIG_SHIBA_UFS_FREEZER_TEST=1",
+                   "-DCONFIG_FREEZER=1"]
+        power = freezer + ["-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=1"]
+        for variant in ([], freezer, power, power + ["-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1"]):
             binary = work / "model"
             subprocess.run([*cc, *flags, *variant, "-I", work, MODEL, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=15)

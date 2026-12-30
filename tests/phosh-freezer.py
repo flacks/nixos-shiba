@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify one handheld UFS freezer test. Never print private UART lines."""
+"""Verify a handheld UFS freezer trial. Never print private UART lines."""
 
 import argparse
 import json
@@ -21,6 +21,7 @@ NOIRQ_FLAG = "shiba.phosh_noirq=1"
 TIMER_FLAG = "shiba.phosh_irq_timer=1"
 IDLE_FLAG = "shiba.phosh_idle_loop=1"
 POWER_FLAG = "shiba.phosh_power_wake=1"
+CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
 POWER_RECORD = re.compile(r"PM: shiba-dpm: power_irq=([1-9][0-9]{0,9}) entered=1 fallback=([01]) "
                           r"returned_us=([1-9][0-9]{5,6}) masked=([1-9][0-9]{0,4})")
 IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
@@ -41,7 +42,9 @@ DEVPM_RECORD = re.compile("PM: shiba-dpm:" + "".join(
     f" {name}=(0|[1-9][0-9]{{0,4}})" for name in DEVPM_FIELDS))
 SCSI_RECORD = "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1"
 KERNEL = "Linux version 7.3.11-shiba-mobile-root1"
-HOST = "shiba-wlan-host 13120000.pcie: phosh freezer "
+DRIVER = "shiba-wlan-host 13120000.pcie: "
+HOST = DRIVER + "phosh freezer "
+CYCLE = DRIVER + "phosh idle cycle="
 PING = "SHIBA_WDT_PING_WRITE"
 SAMPLE = "SHIBA_WDT_SAMPLE"
 HANDOFF = "watchdog: watchdog0: watchdog did not stop!"
@@ -50,7 +53,8 @@ FAILURE = re.compile(
     r"I/O error|EXT4-fs (?:error|warning)|(?:ufs|scsi).*(?:timed out|failed|error:)|"
     r"watchdog.*(?:expired|did not stop)|PM: suspend (?:entry|exit)|"
     r"task freezer cycle=|shiba wlan: activation started|BCM4398 online", re.I)
-FREEZER = re.compile(r"phosh freezer |shiba-ufs: |shiba-dpm:|shiba-cl0:|Freezing (?:user space|remaining freezable)|"
+FREEZER = re.compile(r"phosh freezer |phosh idle cycle|shiba-ufs: |shiba-dpm:|shiba-cl0:|"
+                     r"Freezing (?:user space|remaining freezable)|"
                      r"OOM killer (?:disabled|enabled)|Restarting (?:tasks:|kernel threads)")
 FAULT = re.compile(r"\b(?:warn(?:ing)?|error|failed|failure|timeout|timed out|aborted)\b|"
                    r"reboot:|watchdog.*(?:stop|expire)", re.I)
@@ -66,7 +70,7 @@ def require(condition, reason):
 
 
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
-         idle_loop=False, power_wake=False, power_timeout=False):
+         idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -83,8 +87,8 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
-    require(not (power_wake and power_timeout), "Ambiguous Power outcome")
-    power = power_wake or power_timeout
+    require(sum((power_wake, power_timeout, idle_cycles)) <= 1, "Ambiguous Power outcome")
+    power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer
@@ -93,7 +97,7 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
                            (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
-                           (POWER_FLAG, power)):
+                           (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
@@ -105,11 +109,28 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     return lines[start:end], index - start
 
 
-def watchdog(lines, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0):
+def watchdog_records(lines):
     events = [(i, *WDT["record"](line)) for i, line in enumerate(lines) if "SHIBA_WDT_" in line]
     require(all(tag in (PING, SAMPLE) for _, tag, _ in events), "Watchdog clock unavailable")
     require(all(a[2]["boottime_ns"] < b[2]["boottime_ns"] for a, b in zip(events, events[1:])),
             "Repeated or out-of-order watchdog records")
+    return events
+
+
+def check_reload(ping):
+    require(ping and ping["pid"] == ping["active"] == 1 and ping["reload"] == 65455 and
+            ping["timeout"] == 60 and ping["max_hw_ms"] == 60000 and ping["min_hw_ms"] == 0,
+            "Missing active 60-second PID 1 reload")
+
+
+def check_sample(sample, minimum):
+    require(sample["pid"] and sample["valid"] and sample["frequency"] == 24576000 and
+            sample["control"] == 0x0001af39 and 0 < sample["count"] <= 65455 and
+            minimum <= sample["timeleft"] == sample["count"] * 176 * 128 // 24576000,
+            "Watchdog sample invalid or too low")
+
+
+def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0):
     before = [e for e in events if e[0] < begin]
     after = [e for e in events if e[0] > thaw]
     # The stage 1 feeder closes a nowayout watchdog. Require a matching
@@ -134,10 +155,8 @@ def watchdog(lines, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0):
     # observations, but only use the closest samples bracketing the freezer.
     first = next((p for _, tag, p in reversed(before) if tag == PING), None)
     last = next((p for _, tag, p in after if tag == PING), None)
-    for ping in (first, last):
-        require(ping and ping["pid"] == ping["active"] == 1 and ping["reload"] == 65455 and
-                ping["timeout"] == 60 and ping["max_hw_ms"] == 60000 and ping["min_hw_ms"] == 0,
-                "Missing active 60-second PID 1 reload")
+    check_reload(first)
+    check_reload(last)
     require(0 < first["sequence"] == last["sequence"] - 1, "Nonconsecutive watchdog reloads")
     # A complete recording may also include PID 1 moving to the exitrd
     # and rebooting. Each such close must immediately feed the watchdog.
@@ -157,10 +176,7 @@ def watchdog(lines, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0):
         require(tag == SAMPLE and i + 1 == mark and sample["timeleft"] == seconds,
                 "Mismatched CL0 callback and watchdog sample")
     for sample, minimum in [(pre, 52), (post, 31)] + [(p, 45) for _, _, p in during]:
-        require(sample["pid"] and sample["valid"] and sample["frequency"] == 24576000 and
-                sample["control"] == 0x0001af39 and 0 < sample["count"] <= 65455 and
-                minimum <= sample["timeleft"] == sample["count"] * 176 * 128 // 24576000,
-                "Watchdog sample invalid or too low")
+        check_sample(sample, minimum)
     delta = post["boottime_ns"] - pre["boottime_ns"]
     require(6_000_000_000 <= delta < 15_000_000_000 and
             last["boottime_ns"] - first["boottime_ns"] < 60_000_000_000,
@@ -182,8 +198,8 @@ def watchdog(lines, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0):
 
 
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
-           idle_loop=False, power_wake=False, power_timeout=False):
-    power = power_wake or power_timeout
+           idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False):
+    power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer
@@ -193,12 +209,61 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     scsi = scsi or prepare
     lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
                       noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
-                      power_wake=power_wake, power_timeout=power_timeout)
+                      power_wake=power_wake, power_timeout=power_timeout, idle_cycles=idle_cycles)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
     expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + irq_timer + idle_loop + power
-    require(len(records) == expected and records[0][0] > cmd, "Missing or repeated freezer records")
+    count = 3 if idle_cycles else 1
+    width = expected + idle_cycles
+    require(len(records) == count * width and records[0][0] > cmd, "Missing or repeated freezer records")
+    watchdogs = watchdog_records(lines)
+    cycles = []
+    for index in range(count):
+        start = index * width
+        group = records[start:start + width]
+        if idle_cycles:
+            pos, marker = group.pop(0)
+            require(marker == f"{CYCLE}{index + 1} begin" and pos + 1 == group[0][0],
+                    "Missing, out-of-order or detached idle cycle marker")
+            if index:
+                between_cycles(lines, watchdogs, records[start - 1][0], pos)
+        result = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
+                              late=late, noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
+                              power=power, power_timeout=power_timeout or idle_cycles)
+        if not idle_cycles:
+            return result
+        if cycles:
+            previous = cycles[-1]
+            require(previous["dpm_power_irq"] == result["dpm_power_irq"], "Power IRQ changed between cycles")
+            # The runner performs direct reads and a durable write between
+            # freezes. All four counters are cumulative for this UFS host.
+            old, new = previous["ufs_totals"], result["ufs_totals"]
+            require(new["scsi"] > old["scsi"] and all(new[k] >= old[k] for k in old),
+                    "Missing storage activity or regressing UFS totals between cycles")
+        cycles.append(dict(cycle=index + 1, **result))
+    return dict(cycles=cycles)
+
+
+def between_cycles(lines, watchdogs, thaw, marker):
+    # Valid ping records contain "timeout=60". Check them separately.
+    require(not any(FAULT.search(line) for line in lines[thaw + 1:marker] if "SHIBA_WDT_" not in line),
+            "Error between idle cycles")
+    reloads = []
+    for i, tag, sample in watchdogs:
+        if thaw < i < marker:
+            if tag == PING:
+                check_reload(sample)
+                reloads.append(sample)
+            else:
+                check_sample(sample, 1)
+    require(reloads, "Missing fresh PID 1 reload between cycles")
+    require(all(a["sequence"] + 1 == b["sequence"] and b["boottime_ns"] - a["boottime_ns"] < 60_000_000_000
+                for a, b in zip(reloads, reloads[1:])), "Watchdog reload gap between cycles")
+
+
+def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, irq_timer, idle_loop,
+                 power, power_timeout):
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
             "Error during storage or task freeze")
@@ -323,7 +388,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     expect("Restarting tasks: Starting")
     expect("Restarting tasks: Done")
     expect(HOST + "thawed host idle")
-    samples = watchdog(lines, begin, thaw, cl0, power_waits_us=power_waits_us,
+    samples = watchdog(lines, watchdogs, begin, thaw, cl0, power_waits_us=power_waits_us,
                        freezer_ms=user_ms + kernel_ms)
     require(samples["watchdog_sample_ms"] >= 6000 + user_ms + kernel_ms,
             "Watchdog interval shorter than freezer stages")
@@ -348,13 +413,14 @@ if __name__ == "__main__":
     profile.add_argument("--idle-loop", action="store_true", help="Require a timer wake from the s2idle loop")
     profile.add_argument("--power-wake", action="store_true", help="Require a Power wake before the fallback")
     profile.add_argument("--power-timeout", action="store_true", help="Require the Power trial's timer fallback")
+    profile.add_argument("--idle-cycles", action="store_true", help="Require three consecutive timer fallbacks")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
         print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare,
                                 devpm=args.devpm, late=args.late, noirq=args.noirq, irq_timer=args.irq_timer,
                                 idle_loop=args.idle_loop, power_wake=args.power_wake,
-                                power_timeout=args.power_timeout),
+                                power_timeout=args.power_timeout, idle_cycles=args.idle_cycles),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))
