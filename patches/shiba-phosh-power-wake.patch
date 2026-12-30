@@ -1,0 +1,279 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -101,0 +102,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	struct shiba_idle_report power;
++	int power_irq, power_masked;
++#endif
+@@ -2636,0 +2641,22 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++static int shiba_dpm_power_cycle(void)
++{
++	unsigned long start, elapsed;
++	int ret;
++
++	if (time_after_eq(jiffies + msecs_to_jiffies(750), shiba_dpm.deadline))
++		return -ETIMEDOUT;
++	start = jiffies;
++	ret = shiba_dpm_power_wait(shiba_dpm.power_irq, &shiba_dpm.power);
++	elapsed = jiffies - start;
++	/* Exclude only this bounded wait from the two-second device budget. */
++	if (elapsed > msecs_to_jiffies(7500))
++		return -ETIMEDOUT;
++	shiba_dpm.deadline += elapsed;
++	shiba_dpm.power_masked = shiba_dpm_irqs(true);
++	if (shiba_dpm.power_masked != shiba_dpm.irqs)
++		return -EIO;
++	return ret;
++}
++#endif
++
+@@ -2654,0 +2681,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	shiba_dpm.power_irq = shiba_dpm_power_arm();
++	if (shiba_dpm.power_irq <= 0)
++		goto out;
++#endif
+@@ -2655,0 +2687,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	if (shiba_dpm.irqs != 13)
++		goto out;
++#endif
+@@ -2675,0 +2711,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++		if (!ret)
++			ret = shiba_dpm_power_cycle();
++#endif
+@@ -2684,0 +2724,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	if (shiba_dpm.power_irq > 0 && shiba_dpm_power_disarm())
++		ret = -EIO;
++	if (pm_wakeup_irq() || pm_wakeup_pending())
++		ret = -EIO;
++#endif
+@@ -2755,0 +2801,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++		pr_warn("shiba-dpm: power-check=%d entered=%u fallback=%u returned_us=%u masked=%d\n",
++			shiba_dpm.power_irq, shiba_dpm.power.entered, shiba_dpm.power.fallback,
++			shiba_dpm.power.returned_us, shiba_dpm.power_masked);
++#endif
+@@ -2787,0 +2838,5 @@
++#endif
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	pr_info("shiba-dpm: power_irq=%u entered=%u fallback=%u returned_us=%u masked=%u\n",
++		shiba_dpm.power_irq, shiba_dpm.power.entered, shiba_dpm.power.fallback,
++		shiba_dpm.power.returned_us, shiba_dpm.power_masked);
+--- a/drivers/pinctrl/samsung/pinctrl-exynos.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos.c
+@@ -676,0 +677,17 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++/* The chained ALIVE parent stays live in s2idle. Only grant IRQ core
++ * wake bookkeeping for the Power child, without touching the PMU.
++ */
++static int zuma_phosh_power_wake(struct irq_data *d, unsigned int on)
++{
++	struct samsung_pin_bank *bank = irq_data_get_irq_chip_data(d);
++	struct device *dev = bank->drvdata->dev;
++
++	if (d->hwirq || strcmp(bank->name, "gpa4") || bank->nr_pins != 2 ||
++	    bank->eint_type != EINT_TYPE_WKUP || strcmp(dev_name(dev), "154d0000.pinctrl") ||
++	    !of_device_is_compatible(dev->of_node, "google,zuma-pinctrl"))
++		return -EINVAL;
++	return 0;
++}
++#endif
++
+@@ -680,0 +698,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++		.irq_set_wake = zuma_phosh_power_wake,
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -471,0 +472,9 @@
++config SHIBA_PHOSH_POWER_WAKE_TEST
++	bool "Test Shiba Power wake during the Phosh idle loop"
++	depends on SHIBA_PHOSH_IDLE_LOOP_TEST && PINCTRL_ZUMA && KEYBOARD_GPIO=y
++	help
++	  Arm only the existing Power interrupt for one synchronous
++	  suspend-to-idle rehearsal. Keep its GPIO controller powered
++	  and allow a seven-second rescue timer. Do not change firmware
++	  wake masks or enable general system sleep.
++
+--- a/drivers/watchdog/s3c2410_wdt.c
++++ b/drivers/watchdog/s3c2410_wdt.c
+@@ -1162,0 +1163,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	if (!resume && left < 56)
++		return -ETIME;
++#endif
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -18,0 +19,7 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++int shiba_dpm_power_arm(void);
++int shiba_dpm_power_disarm(void);
++bool shiba_dpm_power_entered(void);
++int shiba_dpm_power_wait(unsigned int irq, struct shiba_idle_report *report);
++#endif
++
+--- a/kernel/irq/pm.c
++++ b/kernel/irq/pm.c
+@@ -18,0 +19,75 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++/* Only the frozen Phosh test may acquire this wake reference. */
++static unsigned int shiba_power_irq;
++static bool shiba_power_edge;
++
++static bool shiba_power_line(struct irq_desc *desc)
++{
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++
++	return chip && chip->name && !strcmp(chip->name, "gpa4") && !desc->irq_data.hwirq &&
++	       irqd_get_trigger_type(&desc->irq_data) == IRQ_TYPE_EDGE_BOTH &&
++	       desc->nr_actions == 1 && desc->action && desc->action->name &&
++	       !strcmp(desc->action->name, "gpio-keys: KEY_POWER") &&
++	       !irq_settings_is_nested_thread(desc) && !irq_desc_is_chained(desc) &&
++	       !desc->no_suspend_depth;
++}
++
++static bool shiba_power_ready(struct irq_desc *desc)
++{
++	return !desc->wake_depth && !desc->depth && !(desc->istate & IRQS_SUSPENDED) &&
++	       !irqd_is_wakeup_set(&desc->irq_data) && !irqd_is_wakeup_armed(&desc->irq_data) &&
++	       !irqd_irq_disabled(&desc->irq_data);
++}
++
++int shiba_dpm_power_arm(void)
++{
++	struct irq_desc *desc;
++	int irq, ret, power = 0;
++
++	lockdep_assert_held(&system_transition_mutex);
++	if (shiba_power_irq)
++		return -EBUSY;
++	for_each_irq_desc(irq, desc) {
++		guard(raw_spinlock_irqsave)(&desc->lock);
++		if (!shiba_power_line(desc))
++			continue;
++		if (!irq || power || !shiba_power_ready(desc))
++			return -EBUSY;
++		power = irq;
++	}
++	if (!power)
++		return -ENXIO;
++	ret = enable_irq_wake(power);
++	if (ret)
++		return ret;
++	WRITE_ONCE(shiba_power_edge, false);
++	WRITE_ONCE(shiba_power_irq, power);
++	return power;
++}
++
++int shiba_dpm_power_disarm(void)
++{
++	struct irq_desc *desc;
++	int ret;
++
++	lockdep_assert_held(&system_transition_mutex);
++	if (!shiba_power_irq)
++		return -EINVAL;
++	ret = disable_irq_wake(shiba_power_irq);
++	if (ret)
++		return ret;
++	desc = irq_to_desc(shiba_power_irq);
++	WRITE_ONCE(shiba_power_irq, 0);
++	if (!desc)
++		return -ENXIO;
++	guard(raw_spinlock_irqsave)(&desc->lock);
++	return shiba_power_line(desc) && shiba_power_ready(desc) ? 0 : -EIO;
++}
++
++bool shiba_dpm_power_entered(void)
++{
++	return READ_ONCE(shiba_power_edge);
++}
++#endif
++
+@@ -20,0 +96,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	if (irq_desc_get_irq(desc) && irq_desc_get_irq(desc) == READ_ONCE(shiba_power_irq) &&
++	    irqd_is_wakeup_armed(&desc->irq_data))
++		WRITE_ONCE(shiba_power_edge, READ_ONCE(s2idle_state) == S2IDLE_STATE_ENTER);
++#endif
+@@ -74,0 +155,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	bool power = false;
++#endif
+@@ -84,0 +168,14 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++		if (irq && irq == shiba_power_irq) {
++			bool suspended = desc->istate & IRQS_SUSPENDED;
++
++			/* The first edge consumes ARMED and suspends the line. */
++			if (!shiba_power_line(desc) || desc->wake_depth != 1 ||
++			    !irqd_is_wakeup_set(d) || (suspended && !masked) ||
++			    irqd_is_wakeup_armed(d) != (masked && !suspended) ||
++			    desc->depth != suspended || irqd_irq_disabled(d) != suspended)
++				return -EBUSY;
++			power = true;
++			continue;
++		}
++#endif
+@@ -99,0 +197,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++	if (!power)
++		return -EIO;
++#endif
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -34,0 +35 @@
++#include <linux/interrupt.h>
+@@ -252,0 +254,48 @@
++}
++#endif
++
++#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
++/* The IRQ core handles Power. Reuse the timed probe as a rescue wake. */
++int shiba_dpm_power_wait(unsigned int irq, struct shiba_idle_report *report)
++{
++	struct shiba_idle_probe probe = {};
++	u64 start, end;
++	bool key;
++
++	lockdep_assert_held(&system_transition_mutex);
++	if (!irq || s2idle_ops || READ_ONCE(s2idle_state) != S2IDLE_STATE_NONE ||
++	    pm_wakeup_pending() || pm_wakeup_irq())
++		return -EBUSY;
++
++	s2idle_begin();
++	timer_setup_on_stack(&probe.primary, shiba_idle_fire, 0);
++	start = ktime_get_boottime_ns();
++	mod_timer(&probe.primary, jiffies + msecs_to_jiffies(7000) + 1);
++	s2idle_loop();
++	timer_delete_sync(&probe.primary);
++	timer_destroy_on_stack(&probe.primary);
++	synchronize_irq(irq);
++	end = ktime_get_boottime_ns();
++
++	/* Clear just the matching IRQ and balance each observed wake once. */
++	key = pm_wakeup_irq() == irq;
++	if (key) {
++		pm_wakeup_clear(irq);
++		pm_system_cancel_wakeup();
++	}
++	if (probe.fired_ns)
++		pm_system_cancel_wakeup();
++
++	report->returned_us = (end - start) / NSEC_PER_USEC;
++	report->fallback = !!probe.fired_ns;
++	report->entered = key ? shiba_dpm_power_entered() : probe.entered;
++	if (key == report->fallback || !report->entered || end < start ||
++	    end - start >= 7500 * NSEC_PER_MSEC ||
++	    READ_ONCE(s2idle_state) != S2IDLE_STATE_NONE || pm_wakeup_pending() ||
++	    pm_wakeup_irq())
++		return -EIO;
++	if (key)
++		return end - start >= 250 * NSEC_PER_MSEC &&
++			end - start < 7000 * NSEC_PER_MSEC ? 0 : -EIO;
++	return probe.fired_ns >= start + 7000 * NSEC_PER_MSEC &&
++		probe.fired_ns <= end ? 0 : -EIO;

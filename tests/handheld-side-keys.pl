@@ -8,7 +8,7 @@ use File::Temp qw(tempfile);
 require './tools/shiba-side-keys.pl';
 
 sub check_capture {
-    my ($twice, $error, @frames) = @_;
+    my ($mode, $error, @frames) = @_;
     my ($f, $path) = tempfile(UNLINK => 1);
     print $f map { pack('x16 S< S< l<', @$_) } @frames;
     seek($f, 0, 0) or die;
@@ -16,7 +16,7 @@ sub check_capture {
     open my $output, '>', \$result or die;
     {
         local *STDOUT = $output;
-        eval { capture($f, $twice) };
+        eval { capture($f, $mode == 1, $mode > 1 ? $mode : undef) };
         die "Unexpected event result $@" unless $@ eq $error;
     }
     return $result;
@@ -42,4 +42,13 @@ check_capture(1, "Short event\n", @valid, [1,116,1]);
 check_capture(1, "Dropped events\n", @valid, [0,3,0]);
 die unless check_capture(1, '', @valid, [1,116,1], [1,116,0]) eq
     check('', @valid) . "Power pressed\nPower released\n";
-print "Side key press, release, repeat, double Power and incomplete sequence checks passed\n";
+die unless check_capture(116, '', [1,116,1], [1,116,2], [1,116,0]) eq
+    "Power pressed\nPower released\n";
+check_capture(116, "Short event\n", [1,116,1]);
+check_capture(116, "Unexpected key\n", @valid);
+check_capture(116, "Dropped events\n", [1,116,1], [0,3,0]);
+check_capture(116, "Invalid key transition\n", [1,116,0]);
+die unless check_capture(115, '', @valid[0..3]) eq "Volume Up pressed\nVolume Up released\n";
+check_capture(115, "Short event\n", [1,115,1]);
+check_capture(115, "Unexpected key\n", [1,116,1]);
+print "Side key press, release, repeat, single and double Power and incomplete sequence checks passed\n";

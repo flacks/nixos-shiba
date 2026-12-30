@@ -97,6 +97,9 @@ enum fault {
 	TIMER_BUDGET, TIMER_EDGES, TIMER_MISS, TIMER_RACE, TIMER_EARLY,
 	TIMER_LATE, TIMER_LATE_TASK, TIMER_REVERSED, TIMER_MASK_ERR, TIMER_MASK_COUNT,
 	IDLE_BUDGET, IDLE_LAST_MS, IDLE_WAIT_ERR, IDLE_MASK_ERR, IDLE_MASK_COUNT,
+	POWER_ARM_ERR, POWER_ARM_ZERO, POWER_ENTRY_COUNT, POWER_BUDGET, POWER_LAST_MS,
+	POWER_WAIT_ERR, POWER_LAST_TICK, POWER_OVERRUN, POWER_MASK_ERR, POWER_MASK_COUNT,
+	POWER_DISARM_ERR, POWER_WAKE_IRQ, POWER_PENDING,
 };
 static enum fault fault;
 static int target, attempts, depth;
@@ -367,9 +370,26 @@ struct shiba_idle_report;
 static int shiba_dpm_idle_wait(struct shiba_idle_report *report);
 #endif
 
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+enum { IRQ_COUNT = 13, POWER_IRQ = 97 };
+static bool power_armed;
+static unsigned int power_attempts, power_disarms, power_waits, power_elapsed;
+static int shiba_dpm_power_arm(void);
+static int shiba_dpm_power_disarm(void);
+static int shiba_dpm_power_wait(unsigned int irq, struct shiba_idle_report *report);
+#undef pm_wakeup_pending
+#define pm_wakeup_pending() (power_disarms && fault == POWER_PENDING)
+#define pm_wakeup_irq() (power_disarms && fault == POWER_WAKE_IRQ ? POWER_IRQ : 0)
+#else
+enum { IRQ_COUNT = 7 };
+#endif
+
 static int shiba_tcpm_quiesce(bool hold)
 {
 	assert(!wakes_armed && !irqs_masked && !dpm_list_mtx);
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+	assert(!power_armed);
+#endif
 	if (hold && fault == TCPM_BUSY)
 		return -EBUSY;
 	if (hold)
@@ -382,6 +402,11 @@ static int shiba_tcpm_quiesce(bool hold)
 static int shiba_dpm_irqs(bool masked)
 {
 	assert(tcpm_paused && masked == irqs_masked && masked == wakes_armed);
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+	assert(power_armed);
+	if (!masked && !irq_restores && fault == POWER_ENTRY_COUNT)
+		return IRQ_COUNT + 1;
+#endif
 #ifdef CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST
 	if (masked && ++masked_checks == 2) {
 		assert(timer_state == DESTROYED && !noirq_resumes);
@@ -400,7 +425,19 @@ static int shiba_dpm_irqs(bool masked)
 			return -EIO;
 		if (fault == IDLE_MASK_COUNT)
 			return 6;
+		/* Both timer controls have spent 202 ms each. */
+		if (fault == POWER_BUDGET || fault == POWER_LAST_MS)
+			jiffies += 1250 - 404 - (fault == POWER_LAST_MS);
 	}
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+	if (masked && masked_checks == 4) {
+		assert(power_waits == 1 && !noirq_resumes);
+		if (fault == POWER_MASK_ERR)
+			return -EIO;
+		if (fault == POWER_MASK_COUNT)
+			return IRQ_COUNT + 1;
+	}
+#endif
 #endif
 	if (masked && fault == TIMER_BUDGET)
 		jiffies += 1250; /* Exactly 750 ms left before the shared deadline. */
@@ -409,7 +446,7 @@ static int shiba_dpm_irqs(bool masked)
 		return -EIO;
 	if ((masked && fault == MASK_COUNT) || (irq_restores && fault == EXIT_COUNT))
 		return 6;
-	return 7;
+	return IRQ_COUNT;
 }
 
 #undef TRACE_DEVICE
@@ -474,7 +511,7 @@ static int shiba_dpm_idle_wait(struct shiba_idle_report *report)
 	assert(irqs_masked && wakes_armed && tcpm_paused && !dpm_list_mtx);
 	assert(!noirq_resumes && noirq_suspends == UNITS + 1);
 	assert(timer_state == DESTROYED && !active_timer && masked_checks == 2);
-	assert(shiba_dpm.still_masked == 7 && shiba_dpm.completed_us);
+	assert(shiba_dpm.still_masked == IRQ_COUNT && shiba_dpm.completed_us);
 	assert(shiba_dpm.deadline - jiffies > 750);
 	report->entered = true;
 	report->fallback = fault == IDLE_WAIT_ERR;
@@ -482,6 +519,48 @@ static int shiba_dpm_idle_wait(struct shiba_idle_report *report)
 	report->returned_us = report->fallback ? 450000 : 202000;
 	jiffies += report->returned_us / 1000;
 	return report->fallback ? -EIO : 0;
+}
+#endif
+
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+/* Keep Power armed across both controls and disarm it after IRQ restoration. */
+static int shiba_dpm_power_arm(void)
+{
+	assert(tcpm_paused && !wakes_armed && !irqs_masked && !dpm_list_mtx);
+	assert(shiba_dpm.owner == current && !shiba_dpm.resuming && held);
+	assert(!power_attempts && !power_armed && !noirq_suspends);
+	power_attempts++;
+	if (fault == POWER_ARM_ERR || fault == POWER_ARM_ZERO)
+		return fault == POWER_ARM_ERR ? -ENXIO : 0;
+	power_armed = true;
+	return POWER_IRQ;
+}
+
+static int shiba_dpm_power_wait(unsigned int irq, struct shiba_idle_report *report)
+{
+	assert(irq == POWER_IRQ && report == &shiba_dpm.power && power_armed && !power_waits);
+	assert(shiba_dpm.owner == current && !shiba_dpm.resuming && held);
+	assert(irqs_masked && wakes_armed && tcpm_paused && !dpm_list_mtx);
+	assert(!noirq_resumes && noirq_suspends == UNITS + 1 && masked_checks == 3);
+	assert(idle_waits == 1 && shiba_dpm.idle.entered && !shiba_dpm.idle.fallback);
+	assert(shiba_dpm.idle_masked == IRQ_COUNT && shiba_dpm.deadline - jiffies > 750);
+	power_waits++;
+	/* A wait just inside the wall-clock limit can span 7500 ticks. */
+	power_elapsed = fault == POWER_LAST_TICK ? 7500 : fault == POWER_OVERRUN ? 7501 : 3500;
+	jiffies += power_elapsed;
+	report->entered = fault != POWER_WAIT_ERR;
+	report->fallback = fault == POWER_LAST_TICK;
+	report->returned_us = report->fallback ? 7499999 : 3500000;
+	return fault == POWER_WAIT_ERR ? -EIO : 0;
+}
+
+static int shiba_dpm_power_disarm(void)
+{
+	assert(tcpm_paused && !wakes_armed && !irqs_masked && !dpm_list_mtx);
+	assert(power_armed && !power_disarms && irq_restores == !!noirq_suspends);
+	power_armed = false;
+	power_disarms++;
+	return fault == POWER_DISARM_ERR ? -EIO : 0;
 }
 #endif
 
@@ -606,6 +685,11 @@ static void run(enum fault f, int index, int expected)
 	held = false;
 	attempts = reports = 0;
 	jiffies = ~0UL - 500; /* Wrap during the deadline tests. */
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+	unsigned long deadline = jiffies + 2000;
+
+	power_attempts = power_disarms = power_waits = power_elapsed = 0;
+#endif
 #ifdef CONFIG_SHIBA_PHOSH_DEVPM_TEST
 	count++;
 	pm_async_enabled = f == ASYNC;
@@ -676,9 +760,13 @@ static void run(enum fault f, int index, int expected)
 		if (f == TIMER_BUDGET || f == IRQ_MASK || f == MASK_COUNT)
 			assert(timer_state == IDLE && masked_checks == 1);
 		if (f == OK || (f >= TIMER_EDGES && f <= IDLE_MASK_COUNT)) {
-			assert(timer_state == DESTROYED && masked_checks == 2 + idle_waits && irq_restores == 1);
+			unsigned int checks = 2 + idle_waits;
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+			checks += power_waits;
+#endif
+			assert(timer_state == DESTROYED && masked_checks == checks && irq_restores == 1);
 			if (f != TIMER_MASK_ERR && f != TIMER_MASK_COUNT)
-				assert(shiba_dpm.still_masked == 7);
+				assert(shiba_dpm.still_masked == IRQ_COUNT);
 			assert(shiba_dpm.timer_done.done == (f != TIMER_MISS));
 			if (!expected) {
 				assert(shiba_dpm.fired_us == (f == TIMER_EDGES ? 200000 : 201000));
@@ -691,9 +779,32 @@ static void run(enum fault f, int index, int expected)
 			assert(idle_waits == 1 && shiba_dpm.idle.entered);
 			assert(shiba_dpm.idle.fallback == (f == IDLE_WAIT_ERR));
 			assert(shiba_dpm.idle_masked == (f == IDLE_MASK_ERR ? -EIO :
-						      f == IDLE_MASK_COUNT ? 6 : 7));
+						      f == IDLE_MASK_COUNT ? 6 : IRQ_COUNT));
 		} else if (f >= TIMER_BUDGET && f <= IDLE_BUDGET) {
 			assert(!idle_waits && !shiba_dpm.idle_masked);
+		}
+#endif
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+		assert(!power_armed);
+		assert(power_disarms == (shiba_dpm.power_irq > 0));
+		/* Only time spent inside the bounded wait may extend the deadline.
+		 * Each normal Power wait crosses the unsigned tick wrap.
+		 */
+		assert(shiba_dpm.deadline == deadline + (f == POWER_OVERRUN ? 0 : power_elapsed));
+		if (f == POWER_ARM_ERR || f == POWER_ARM_ZERO || f == POWER_ENTRY_COUNT) {
+			assert(power_attempts == 1 && power_disarms == (f == POWER_ENTRY_COUNT));
+			assert(!noirq_suspends && !irq_restores && !masked_checks && !power_waits);
+		}
+		if (f == POWER_BUDGET || f == IDLE_LAST_MS)
+			assert(!power_waits && masked_checks == 3 && irq_restores == 1);
+		if (f == OK || f == TIMER_EDGES || f >= POWER_LAST_MS) {
+			assert(power_attempts == 1 && power_disarms == 1 && power_waits == 1);
+			assert(irq_restores == 1 && shiba_dpm.noirq == UNITS - 1);
+			assert(shiba_dpm.power.entered == (f != POWER_WAIT_ERR));
+			assert(shiba_dpm.power.fallback == (f == POWER_LAST_TICK));
+			assert(masked_checks == (f == POWER_OVERRUN ? 3 : 4));
+			assert(shiba_dpm.power_masked == (f == POWER_OVERRUN ? 0 :
+			       f == POWER_MASK_ERR ? -EIO : f == POWER_MASK_COUNT ? IRQ_COUNT + 1 : IRQ_COUNT));
 		}
 #endif
 #ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
@@ -726,7 +837,10 @@ static void run(enum fault f, int index, int expected)
 		}
 		ret = shiba_dpm_finish(&units[HOST], &held, ret);
 	}
-#ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+	/* A late completion can still fail after the eight device reports. */
+	assert(reports == (f == SLOW_COMPLETE ? 8 : expected ? 0 : 9));
+#elif defined(CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST)
 	assert(reports == (expected ? 0 : 8));
 #elif defined(CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST)
 	assert(reports == (expected ? 0 : 7));
@@ -828,11 +942,33 @@ int main(void)
 	puts("DPM: timer boundaries, racing callback, mask recheck and cleanup passed");
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
 	run(IDLE_BUDGET, 0, -EIO);
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+	/* The idle wait succeeds but leaves too little time to start Power. */
+	run(IDLE_LAST_MS, 0, -ETIMEDOUT);
+#else
 	run(IDLE_LAST_MS, 0, 0);
+#endif
 	run(IDLE_WAIT_ERR, 0, -EIO);
 	run(IDLE_MASK_ERR, 0, -EIO);
 	run(IDLE_MASK_COUNT, 0, -EIO);
 	puts("DPM: idle budget, wait failure, mask recheck and cleanup passed");
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+	run(POWER_ARM_ERR, 0, -EBUSY);
+	run(POWER_ARM_ZERO, 0, -EBUSY);
+	run(POWER_ENTRY_COUNT, 0, -EBUSY);
+	run(POWER_BUDGET, 0, -ETIMEDOUT);
+	run(POWER_LAST_MS, 0, 0);
+	run(POWER_WAIT_ERR, 0, -EIO);
+	run(POWER_LAST_TICK, 0, 0);
+	run(POWER_OVERRUN, 0, -ETIMEDOUT);
+	run(POWER_MASK_ERR, 0, -EIO);
+	run(POWER_MASK_COUNT, 0, -EIO);
+	run(POWER_DISARM_ERR, 0, -EIO);
+	run(POWER_WAKE_IRQ, 0, -EIO);
+	run(POWER_PENDING, 0, -EIO);
+	run(SLOW_COMPLETE, HOST, -EIO);
+	puts("DPM: Power arm, bounded wait, deadline accounting and failure unwind passed");
+#endif
 #endif
 #endif
 #endif

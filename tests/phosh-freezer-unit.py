@@ -24,10 +24,15 @@ def ping(seq, sec):
             "reload=65455 timeout=60 max_hw_ms=60000 min_hw_ms=0 active=1")
 
 
-def sample(sec, age):
+def countdown(age):
     count = 65455 - round(age * 24576000 / (176 * 128))
-    return (CL0 + f"SHIBA_WDT_SAMPLE boottime_ns={sec * 10**9} pid=539 frequency=24576000 "
-            f"control=0001af39 count={count} timeleft={count * 176 * 128 // 24576000} valid=1")
+    return count, count * 176 * 128 // 24576000
+
+
+def sample(sec, age):
+    count, left = countdown(age)
+    return (CL0 + f"SHIBA_WDT_SAMPLE boottime_ns={int(sec * 10**9)} pid=539 frequency=24576000 "
+            f"control=0001af39 count={count} timeleft={left} valid=1")
 
 
 FREEZE = [
@@ -82,6 +87,25 @@ IDLE_FLAG = "shiba.phosh_idle_loop=1"
 IDLE = "PM: shiba-dpm: idle_ms=200 fired_us=204000 returned_us=204050 entered=1 fallback=0 masked=11"
 LOOP = [BANNER, TIMED[1] + " " + IDLE_FLAG] + TIMED[2:]
 LOOP.insert(LOOP.index(DEVICES), IDLE)
+POWER_FLAG = "shiba.phosh_power_wake=1"
+
+
+def power_run(fallback, duration, *, delay=8, post=137.75, pre=123, suspend=123.25):
+    # Power is armed separately from the 13 suspended IRQs in this profile.
+    resume = suspend + delay
+    power = (f"PM: shiba-dpm: power_irq=97 entered=1 fallback={int(fallback)} "
+             f"returned_us={duration} masked=13")
+    records = [
+        BANNER, LOOP[1] + " " + POWER_FLAG, ping(43, 120), sample(pre, pre - 120), *FREEZE[:6],
+        sample(suspend, suspend - 120), CL0 + f"shiba-cl0: suspend left={countdown(suspend - 120)[1]}",
+        sample(resume, resume - 120), CL0 + f"shiba-cl0: resume left={countdown(resume - 120)[1]}",
+        TIMER, IDLE, power, *LOOP[LOOP.index(DEVICES):-2], sample(post, post - 120), AFTER[-1],
+    ]
+    return [line.replace("11", "13") if line in (TIMER, IDLE, IRQS) else line for line in records]
+
+
+POWER = power_run(False, 3500000, delay=4, post=134.75)
+TIMEOUT = power_run(True, 7200000)
 
 
 def capture(lines):
@@ -153,14 +177,24 @@ assert timer_good == dict(noirq_good, dpm_timer_ms=200, dpm_fired_us=205000, dpm
 idle_good = report(capture(LOOP), idle_loop=True)
 assert idle_good == dict(timer_good, dpm_idle_ms=200, dpm_idle_fired_us=204000, dpm_idle_returned_us=204050,
                          dpm_idle_entered=True, dpm_idle_fallback=False, dpm_idle_masked=11)
+power_good = report(capture(POWER), power_wake=True)
+assert power_good == dict(idle_good, dpm_power_irq=97, dpm_power_entered=True, dpm_power_fallback=False,
+                          dpm_power_returned_us=3500000, dpm_power_masked=13, dpm_still_masked=13,
+                          dpm_idle_masked=13, dpm_irqs=13, dpm_masked=13, dpm_unmasked=13,
+                          watchdog_sample_ms=11750, watchdog_after_s=45, cl0_resume_s=52)
+timeout_good = report(capture(TIMEOUT), power_timeout=True)
+assert timeout_good == dict(power_good, dpm_power_fallback=True, dpm_power_returned_us=7200000,
+                            watchdog_sample_ms=14750, watchdog_after_s=42, cl0_resume_s=48)
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
-            (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP)]
+            (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
+            (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT)]
 for profile, run in profiles:
     for _, other in profiles:
         if other != run:
             reject(other, **profile)
-            reject(other[:2] + run[2:], **profile)
+            if other[:2] != run[:2]:  # Both Power outcomes use the same image.
+                reject(other[:2] + run[2:], **profile)
             reject(run[:2] + other[2:], **profile)
     for i in range(len(run)):
         reject(run[:i] + run[i + 1:], **profile)
@@ -219,6 +253,27 @@ for old, new in ((SUSPEND, SUSPEND.replace("56", "61")), (RESUME, RESUME.replace
     reject([new if line == old else line for line in DEVPM], devpm=True)
 reject(DEVPM + [SUSPEND], devpm=True)
 reject(DEVPM + [RESUME], devpm=True)
+reject(POWER, power_wake=True, power_timeout=True)
+for timeout, run, profile, low, high in (
+        (False, POWER, dict(power_wake=True), 250000, 7000000),
+        (True, TIMEOUT, dict(power_timeout=True), 7000000, 7500000)):
+    for option in ("", "shiba.phosh_power_wake", "shiba.phosh_power_wake=0", POWER_FLAG + " " + POWER_FLAG):
+        reject([BANNER, run[1].replace(POWER_FLAG, option)] + run[2:], **profile)
+    for old, new in (("irq=97", "irq=0"), ("irq=97", "irq=097"), ("irq=97", "irq=2147483648"),
+                     ("entered=1", "entered=0"), (f"fallback={int(timeout)}", f"fallback={int(not timeout)}"),
+                     ("masked=13", "masked=14"), ("masked=13", "masked=13 extra"),
+                     ("returned_us=", "returned_us=0"), ("irq=97", PRIVATE)):
+        reject([s.replace(old, new) if "power_irq=" in s else s for s in run], **profile)
+    reject([s.replace("=13", "=14") if "shiba-dpm:" in s and "mask" in s else s for s in run], **profile)
+    for limit in (low, high - 1):
+        assert report(capture(power_run(timeout, limit)), **profile)["dpm_power_returned_us"] == limit
+    for bad in (low - 1, high):
+        reject(power_run(timeout, bad), **profile)
+reject(power_run(False, 3500000, delay=4, pre=123.125), power_wake=True)
+reject(power_run(False, 3500000, delay=4, suspend=124.25), power_wake=True)
+reject(power_run(False, 3500000, delay=3.9), power_wake=True)
+reject(power_run(True, 7200000, post=138), power_timeout=True)
+reject(power_run(True, 7200000, post=136.74), power_timeout=True)
 for option in ("", "shiba.phosh_idle_loop", "shiba.phosh_idle_loop=0", IDLE_FLAG + " " + IDLE_FLAG):
     reject([BANNER, LOOP[1].replace(IDLE_FLAG, option)] + LOOP[2:], idle_loop=True)
 for old, new in (("ms=200", "ms=201"), ("204000", "199999"), ("204000", PRIVATE),
@@ -295,6 +350,12 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(NOIRQ), ["--noirq"], noirq_good),
             (capture(TIMED), ["--irq-timer"], timer_good),
             (capture(LOOP), ["--idle-loop"], idle_good),
+            (capture(POWER), ["--power-wake"], power_good),
+            (capture(TIMEOUT), ["--power-timeout"], timeout_good),
+            (capture(POWER), ["--power-wake", "--power-timeout"], None),
+            (capture(POWER), ["--power-w"], None), (capture(POWER), ["--power-timeout"], None),
+            (capture(TIMEOUT), ["--power-wake"], None), (capture(POWER), ["--idle-loop"], None),
+            (capture([line.replace("irq=97", PRIVATE) for line in POWER]), ["--power-wake"], None),
             (capture(TIMED), ["--idle-loop"], None), (capture(LOOP), ["--irq-timer"], None),
             (capture(LOOP), ["--idle-loop", "--irq-timer"], None), (capture(LOOP), ["--idle"], None),
             (capture(NOIRQ), ["--irq-timer"], None), (capture(TIMED), ["--noirq"], None),

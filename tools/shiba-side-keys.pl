@@ -12,18 +12,18 @@ sub contents {
 }
 
 sub capture {
-    my ($events, $twice) = @_;
+    my ($events, $twice, $only) = @_;
     my $power_count = $twice ? 2 : 1;
     my %keys = (114 => 'Volume Down', 115 => 'Volume Up', 116 => 'Power');
     my (%pressed, %done);
-    while (keys(%done) < 3 || $done{116} < $power_count || keys(%pressed)) {
+    while ($only ? !$done{$only} : keys(%done) < 3 || $done{116} < $power_count || keys(%pressed)) {
         # arm64 struct input_event has two 64-bit time fields.
         my $size = sysread($events, my $event, 24);
         die "Short event\n" unless defined($size) && $size == 24;
         my ($type, $code, $value) = unpack('x16 S< S< l<', $event);
         die "Dropped events\n" if !$type && $code == 3;
         next unless $type == 1;
-        die "Unexpected key\n" unless exists $keys{$code};
+        die "Unexpected key\n" unless exists $keys{$code} && (!$only || $code == $only);
         next if $value == 2 && $pressed{$code};
         if ($value == 1 && !$pressed{$code}) {
             $pressed{$code} = 1;
@@ -39,7 +39,9 @@ sub capture {
 
 sub main {
     my $twice = @ARGV == 1 && $ARGV[0] eq '--power-twice';
-    die "Unexpected arguments\n" if @ARGV && !$twice;
+    my %single = ('--power-only' => 116, '--volume-up-only' => 115);
+    my $only = @ARGV == 1 ? $single{$ARGV[0]} : undef;
+    die "Unexpected arguments\n" if @ARGV && !$twice && !$only;
     my $board = '/sys/firmware/devicetree/base';
     die "Unexpected board\n" unless contents("$board/compatible") eq "google,ZUMA SHIBA\0google,ZUMA\0";
     my $path = '/sys/devices/platform/gpio_keys';
@@ -52,10 +54,11 @@ sub main {
     die "Inhibit power-key handling first\n" if $? || $locks !~ /[":]handle-power-key[":]/;
     open my $events, '<', $device or die "Cannot read side keys\n";
     $| = 1;
-    print "Ready for Volume Up, Volume Down and Power\n";
+    my $label = !$only ? '' : $only == 116 ? 'Power' : 'Volume Up';
+    print $only ? "$label capture ready\n" : "Ready for Volume Up, Volume Down and Power\n";
     print "Waiting for two separate Power presses and releases\n" if $twice;
-    capture($events, $twice);
-    print "All three buttons pressed and released\n";
+    capture($events, $twice, $only);
+    print $only ? "$label pressed and released\n" : "All three buttons pressed and released\n";
 }
 
 main() unless caller;

@@ -140,7 +140,7 @@ def prepare_scsi(kernel, work):
     shutil.copyfile(core / "shiba-scsi-pm.h", work / "shiba-scsi-pm.h")
 
 
-def prepare_dpm(kernel, work, devpm, late=False, noirq=False, timer=False, idle=False):
+def prepare_dpm(kernel, work, devpm, late=False, noirq=False, timer=False, idle=False, power=False):
     source = (kernel / "drivers/base/power/main.c").read_text()
     functions = ["device_complete", "dpm_complete", "device_prepare", "dpm_prepare"]
     if "int shiba_dpm_finish(" in source:
@@ -176,6 +176,8 @@ def prepare_dpm(kernel, work, devpm, late=False, noirq=False, timer=False, idle=
                               "dpm_suspend_noirq"))
             if timer:
                 functions.append("shiba_dpm_timer_wait")
+            if power:
+                functions.append("shiba_dpm_power_cycle")
             functions.append("shiba_dpm_noirq_cycle")
         if late:
             # dpm_suspend_late() itself invokes early resume on partial failure.
@@ -224,6 +226,7 @@ def main():
                 noirq = "-DCONFIG_SHIBA_PHOSH_NOIRQ_TEST=1"
                 timer = "-DCONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST=1"
                 idle = "-DCONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST=1"
+                power = "-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=1"
                 if "config SHIBA_PHOSH_LATE_TEST" in config:
                     profiles.append([*profiles[-1], late])
                 if "config SHIBA_PHOSH_NOIRQ_TEST" in config:
@@ -233,9 +236,12 @@ def main():
                 if "config SHIBA_PHOSH_IDLE_LOOP_TEST" in config:
                     assert timer in profiles[-1]
                     profiles.append([*profiles[-1], idle])
+                if "config SHIBA_PHOSH_POWER_WAKE_TEST" in config:
+                    assert idle in profiles[-1]
+                    profiles.append([*profiles[-1], power])
                 for extra in profiles:
                     prepare_dpm(args.kernel, work, bool(extra), late in extra,
-                                noirq in extra, timer in extra, idle in extra)
+                                noirq in extra, timer in extra, idle in extra, power in extra)
                     subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_PREPARE_TEST=1",
                                     *extra, "-I", work, "-isystem", args.kernel / "tools/include",
                                     model, "-o", binary], check=True)

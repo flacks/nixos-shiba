@@ -12,9 +12,11 @@ late=0
 noirq=0
 irq_timer=0
 idle_loop=0
+power_wake=0
 if (($#)); then
     [[ $# == 1 ]]
     case $1 in
+        --power-wake) power_wake=1 ;&
         --idle-loop) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
         --noirq) noirq=1 ;&
@@ -80,6 +82,13 @@ elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_idle_loop(=|$)' >/dev/n
      grep -q '^CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST=' <<<"$config"; then
     exit 1
 fi
+if ((power_wake)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_power_wake(=|$)') == shiba.phosh_power_wake=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_power_wake(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=' <<<"$config"; then
+    exit 1
+fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
     grep -Fxq "CONFIG_$setting=y" <<<"$config"
 done
@@ -100,7 +109,46 @@ session=$(loginctl list-sessions --no-legend | awk -v id="$uid" '$2==id && $4=="
 user_cmd=(runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid")
 screensaver() {
     "${user_cmd[@]}" busctl --address="unix:path=/run/user/$uid/bus" call \
-        org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver "$1"
+        org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver "$@"
+}
+panel_mode() {
+    local mode
+    mode=$("${user_cmd[@]}" busctl --address="unix:path=/run/user/$uid/bus" get-property \
+        org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode)
+    [[ $mode == "i $1" ]]
+}
+panel_set() {
+    "${user_cmd[@]}" busctl --address="unix:path=/run/user/$uid/bus" set-property \
+        org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode i "$1"
+}
+light_lock() {
+    panel_set 0
+    sleep 1
+    panel_mode 0
+    check_lock
+}
+lock_time() {
+    local result
+    result=$(screensaver GetActiveTime) || return 1
+    [[ $result =~ ^u\ ([1-9][0-9]*)$ ]] || return 1
+    echo "${BASH_REMATCH[1]}"
+}
+check_lock() {
+    local current
+    current=$(lock_time) || return 1
+    ((current >= locked && current - locked + 2 >= SECONDS - started))
+}
+power_key() {
+    local locks action pin found=0
+    locks=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager BlockInhibited)
+    [[ $locks =~ [\":]handle-power-key[\":] ]]
+    for action in /sys/kernel/irq/*/actions; do
+        [[ $(<"$action") == 'gpio-keys: KEY_POWER' ]] || continue
+        pin=${action%/*}
+        [[ $(<"$pin/chip_name") == gpa4 && $(<"$pin/hwirq") == 0 ]]
+        ((++found))
+    done
+    ((found == 1))
 }
 scsi_inventory() {
     local bus=/sys/bus/scsi class=/sys/class/scsi_disk lun dev disk
@@ -178,6 +226,9 @@ desktop() {
         printf '%s\n' "$info"
     done
 }
+if ((power_wake)); then
+    power_key
+fi
 guard
 if ((scsi)); then
     scsi_inventory
@@ -189,18 +240,29 @@ fi
 printf 'shiba-wlan-host\n' >"$port/driver_override"
 printf '13120000.pcie\n' >/sys/bus/platform/drivers_probe
 [[ $port/driver -ef $driver && -w $endpoint ]]
-screensaver Lock
-for ((i=0; i<20; i++)); do
-    [[ $(screensaver GetActive) == 'b true' ]] && break
-    sleep 0.25
-done
-[[ $(screensaver GetActive) == 'b true' ]]
+if ((power_wake)); then
+    # Require an already locked session. Lock can itself blank the
+    # display, and GetActive can clear on wake without authentication.
+    locked=$(lock_time)
+    started=$SECONDS
+else
+    screensaver Lock
+    for ((i=0; i<20; i++)); do
+        [[ $(screensaver GetActive) == 'b true' ]] && break
+        sleep 0.25
+    done
+    [[ $(screensaver GetActive) == 'b true' ]]
+fi
 initial=$(desktop)
 dir=$(mktemp -d /var/tmp/shiba-freezer.XXXXXXXX)
 restore=0
+relight=0
 cleanup() {
     if ((restore)); then
         printf '20000\n' >"$limit"
+    fi
+    if ((relight)); then
+        panel_set 0 || :
     fi
     rm -f -- "$dir/before" "$dir/after"
     rmdir -- "$dir"
@@ -217,18 +279,48 @@ digest=$(write_probe "$dir/before")
 [[ $(direct "$dir/before") == "$digest" ]]
 echo "Locked desktop and initial direct read verified"
 # Leave the watchdog under PID 1's control, including during the test.
-for ((i=0; i<36; i++)); do
-    read -r before <"$wd/timeleft"
-    ((before >= 55)) && break
-    sleep 1
-done
-((before >= 55))
+if ((power_wake)); then
+    light_lock
+    # A full timeout and the UFS observation use about 14 seconds.
+    # Catch a new reload so the next feed cannot obscure the last
+    # countdown sample during thaw. Reject a stale high reading.
+    read -r previous <"$wd/timeleft"
+    for ((i=0; i<360; i++)); do
+        sleep 0.1
+        read -r before <"$wd/timeleft"
+        ((before >= 59 && before > previous)) && break
+        previous=$before
+    done
+    ((before >= 59 && before > previous))
+else
+    for ((i=0; i<36; i++)); do
+        read -r before <"$wd/timeleft"
+        ((before >= 55)) && break
+        sleep 1
+    done
+    ((before >= 55))
+fi
 sync
 if ((devpm)); then
     # The watchdog preflight can take several seconds. Check again now.
     devpm_link
 fi
+if ((power_wake)); then
+    power_key
+    panel_mode 0
+    check_lock
+    # A visible cue from the locked shell before the console freezes.
+    relight=1
+    panel_set 3
+    for ((i=0; i<10; i++)); do
+        panel_mode 3 && break
+        sleep 0.05
+    done
+    panel_mode 3
+    devpm_link
+fi
 read -r before <"$wd/timeleft"
+((!power_wake || before >= 57))
 ((before >= 52))
 restore=1
 printf '2000\n' >"$limit"
@@ -239,6 +331,11 @@ printf '20000\n' >"$limit"
 [[ $(<"$limit") == 20000 ]]
 restore=0
 ((after > 30 && after < before))
+if ((power_wake)); then
+    power_key
+    light_lock
+    relight=0
+fi
 if ((devpm)); then
     devpm_link
 fi
@@ -251,7 +348,12 @@ digest=$(write_probe "$dir/after")
 guard
 [[ $port/driver -ef $driver ]]
 current=$(desktop)
-[[ $initial == "$current" && $(screensaver GetActive) == 'b true' ]]
+[[ $initial == "$current" ]]
+if ((power_wake)); then
+    check_lock
+else
+    [[ $(screensaver GetActive) == 'b true' ]]
+fi
 echo "Same locked shell and keyboard, both direct reads and post-thaw write verified"
 for ((i=0; i<36; i++)); do
     read -r left <"$wd/timeleft"

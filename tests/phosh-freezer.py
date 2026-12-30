@@ -20,6 +20,9 @@ LATE_FLAG = "shiba.phosh_late=1"
 NOIRQ_FLAG = "shiba.phosh_noirq=1"
 TIMER_FLAG = "shiba.phosh_irq_timer=1"
 IDLE_FLAG = "shiba.phosh_idle_loop=1"
+POWER_FLAG = "shiba.phosh_power_wake=1"
+POWER_RECORD = re.compile(r"PM: shiba-dpm: power_irq=([1-9][0-9]{0,9}) entered=1 fallback=([01]) "
+                          r"returned_us=([1-9][0-9]{5,6}) masked=([1-9][0-9]{0,4})")
 IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
                          r"returned_us=([1-9][0-9]{5}) entered=1 fallback=0 masked=([1-9][0-9]{0,4})")
 TIMER_RECORD = re.compile(r"PM: shiba-dpm: timer_ms=200 fired_us=([1-9][0-9]{5}) "
@@ -63,7 +66,7 @@ def require(condition, reason):
 
 
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
-         idle_loop=False):
+         idle_loop=False, power_wake=False, power_timeout=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -80,13 +83,17 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
+    require(not (power_wake and power_timeout), "Ambiguous Power outcome")
+    power = power_wake or power_timeout
+    idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer
     late = late or noirq
     devpm = devpm or late
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
-                           (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop)):
+                           (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
+                           (POWER_FLAG, power)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
@@ -98,7 +105,7 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     return lines[start:end], index - start
 
 
-def watchdog(lines, begin, thaw, cl0):
+def watchdog(lines, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0):
     events = [(i, *WDT["record"](line)) for i, line in enumerate(lines) if "SHIBA_WDT_" in line]
     require(all(tag in (PING, SAMPLE) for _, tag, _ in events), "Watchdog clock unavailable")
     require(all(a[2]["boottime_ns"] < b[2]["boottime_ns"] for a, b in zip(events, events[1:])),
@@ -158,6 +165,13 @@ def watchdog(lines, begin, thaw, cl0):
     require(6_000_000_000 <= delta < 15_000_000_000 and
             last["boottime_ns"] - first["boottime_ns"] < 60_000_000_000,
             "Invalid watchdog interval")
+    if power_waits_us:
+        suspend, resume = (sample for _, _, sample in during)
+        require(pre["timeleft"] >= 57 and suspend["timeleft"] >= 56,
+                "Insufficient watchdog time before the Power wait")
+        require(resume["boottime_ns"] - suspend["boottime_ns"] >= power_waits_us * 1000 and
+                delta >= (6000 + freezer_ms) * 1_000_000 + power_waits_us * 1000,
+                "Watchdog interval shorter than the Power test")
     for reading in [p for _, _, p in during] + [post]:
         elapsed = reading["boottime_ns"] - pre["boottime_ns"]
         expected = elapsed * 24576000 / (176 * 128 * 1_000_000_000)
@@ -168,7 +182,9 @@ def watchdog(lines, begin, thaw, cl0):
 
 
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
-           idle_loop=False):
+           idle_loop=False, power_wake=False, power_timeout=False):
+    power = power_wake or power_timeout
+    idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer
     late = late or noirq
@@ -176,11 +192,12 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     prepare = prepare or devpm
     scsi = scsi or prepare
     lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
-                      noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop)
+                      noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
+                      power_wake=power_wake, power_timeout=power_timeout)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
-    expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + irq_timer + idle_loop
+    expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + irq_timer + idle_loop + power
     require(len(records) == expected and records[0][0] > cmd, "Missing or repeated freezer records")
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
@@ -206,6 +223,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     kernel_ms = stage("remaining freezable tasks")
     dpm = {}
     cl0 = []
+    power_waits_us = 0
     if devpm:
         for phase in ("suspend", "resume"):
             index, line = next(events)
@@ -232,6 +250,18 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
             require(idle_masked == still_masked, "IRQ count changed during the idle loop")
             dpm.update(dpm_idle_ms=200, dpm_idle_fired_us=idle_fired, dpm_idle_returned_us=returned,
                        dpm_idle_entered=True, dpm_idle_fallback=False, dpm_idle_masked=idle_masked)
+        if power:
+            match = POWER_RECORD.fullmatch(take())
+            require(match, "Missing or malformed Power wake report")
+            irq, fallback, power_us, power_masked = map(int, match.groups())
+            require(irq <= 0x7fffffff and power_masked == idle_masked == 13,
+                    "Unexpected Power IRQ or masked count")
+            minimum, limit = (7000000, 7500000) if power_timeout else (250000, 7000000)
+            require(bool(fallback) == power_timeout and minimum <= power_us < limit,
+                    "Unexpected Power wake source or duration")
+            power_waits_us = completed + returned + power_us
+            dpm.update(dpm_power_irq=irq, dpm_power_entered=True, dpm_power_fallback=bool(fallback),
+                       dpm_power_returned_us=power_us, dpm_power_masked=power_masked)
         if noirq:
             match = NOIRQ_RECORD.fullmatch(take())
             require(match, "Missing IRQ-only device report or unexpected driver callback")
@@ -293,7 +323,8 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     expect("Restarting tasks: Starting")
     expect("Restarting tasks: Done")
     expect(HOST + "thawed host idle")
-    samples = watchdog(lines, begin, thaw, cl0)
+    samples = watchdog(lines, begin, thaw, cl0, power_waits_us=power_waits_us,
+                       freezer_ms=user_ms + kernel_ms)
     require(samples["watchdog_sample_ms"] >= 6000 + user_ms + kernel_ms,
             "Watchdog interval shorter than freezer stages")
     if scsi:
@@ -315,12 +346,15 @@ if __name__ == "__main__":
     profile.add_argument("--noirq", action="store_true", help="Require the IRQ-only noirq walk")
     profile.add_argument("--irq-timer", action="store_true", help="Require timer delivery with device IRQs suspended")
     profile.add_argument("--idle-loop", action="store_true", help="Require a timer wake from the s2idle loop")
+    profile.add_argument("--power-wake", action="store_true", help="Require a Power wake before the fallback")
+    profile.add_argument("--power-timeout", action="store_true", help="Require the Power trial's timer fallback")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
         print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare,
                                 devpm=args.devpm, late=args.late, noirq=args.noirq, irq_timer=args.irq_timer,
-                                idle_loop=args.idle_loop),
+                                idle_loop=args.idle_loop, power_wake=args.power_wake,
+                                power_timeout=args.power_timeout),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

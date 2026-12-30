@@ -1063,6 +1063,141 @@ Both normal restarts from slot B restored automatic unlock, Phosh,
 wvkbd and Wi-Fi. DNS and HTTPS passed over Wi-Fi. Both slot records
 and all 36 saved boot ranges matched after each return.
 
+### Power wake from the suspend-to-idle loop
+
+This temporary USB profile lets Linux arm the Power key during the
+device IRQ test. The live GPIO controller routes the interrupt through
+`gpa4` line 0. The Linux IRQ core tracks the wake request and handles
+the first edge. The kernel checks the controller, pin, trigger type
+and sole gpio-keys action before accepting the line. It leaves the
+firmware wake masks alone.
+
+Keep the previous [idle-loop prerequisites](#timer-wake-from-the-suspend-to-idle-loop)
+including the verified return image, private files, powered storage,
+fresh USB link and disabled Wi-Fi. Use Linux sources containing this
+profile for the host tests.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/phosh-power-irq.py "$linux"
+python3 -IB tests/phosh-idle-loop.py --power-wake "$linux"
+python3 -IB tests/wlan-ufs-freezer.py "$linux"
+python3 -IB tests/phosh-freezer-unit.py
+python3 -IB tests/phosh-freezer-runner.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshPowerWakeKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-power-wake "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-power-wake --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-power-wake.img"
+```
+
+Run once per verified USB boot. Keep both USB-Cereal leads connected
+and Phosh locked. First let the seven-second fallback timer run without
+touching the phone. Return to slot B and check the installed system
+before repeating with Power on a fresh boot of the same test image.
+
+Before starting either test, lock Phosh using the screen or the
+`saver Lock` command above. Check that `saver GetActiveTime` reports
+a positive duration. Leave the session locked throughout.
+
+For a user-paced start, wait up to ten minutes for a Volume Up press
+and release before launching the physical test. During this wait the
+system stays awake, and the display can blank normally. Stop if the
+reader exits with an error.
+
+```bash
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=Power-start timeout 600 perl - --volume-up-only' \
+  < tools/shiba-side-keys.pl
+```
+
+After the Volume Up release, start the Power reader in parallel with
+the physical test. It checks the press and release in evdev. Use the
+kernel trace to identify what woke the system.
+
+```bash
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=Power-evdev timeout 100 perl - --power-only' \
+  < tools/shiba-side-keys.pl
+```
+
+Use this command on both boots.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'systemd-inhibit --what=handle-power-key --mode=block --who=shiba-keys --why=Power-test bash -s -- --power-wake' \
+  < tools/shiba-phosh-freezer.sh
+```
+
+The runner uses the compositor's display power setting to light the
+screen. It checks that the lock timer continues to advance and waits
+for the watchdog counter to rise. Requesting the lock again can blank
+the screen prematurely. On the physical run,
+wait for the screen to go dark, count three seconds, then press Power
+for half a second and release it once.
+The two 200 ms controls run before the Power wait. Allow time for
+the six-second storage observation after resume and for PID 1 to
+reload the watchdog. Verify each complete serial capture separately.
+
+```bash
+python3 -IB tests/phosh-freezer.py --power-timeout "$timer_capture"
+python3 -IB tests/phosh-freezer.py --power-wake "$power_capture"
+```
+
+Power has its own wake reference. The other 13 device interrupts must
+remain suspended through all three waits. Check the reported Power IRQ
+against the live `gpio-keys: KEY_POWER` line on each boot. A physical
+wake requires that IRQ to arrive in `S2IDLE_STATE_ENTER`, with no
+timer wake and a return between 250 ms and seven seconds. The timer
+control requires the fallback alone to wake the entered loop in
+seven to 7.5 seconds. A simultaneous key and timeout fails both checks.
+
+Only the measured Power wait is excluded from the two-second device
+deadline. The kernel rejects waits of 7.5 seconds or longer, drains
+the timer and checks for leftover wake requests. The 60-second
+watchdog continues running. The serial checker requires the entire
+freezer interval to fit within 15 seconds. The normal storage kernel
+keeps the original button and sleep policy.
+
+#### Power wake results on December 30
+
+The same USB image with the
+[Linux Power wake changes](https://git.4ray.co/jean/linux-shiba/commit/60eaddfb1b2b18df8c1eb84f3db4c74d5e4b7961)
+ran two timer controls and one physical wake on separate boots.
+The Power IRQ was 94 on all three. Each callback or interrupt observed
+the idle loop in `S2IDLE_STATE_ENTER`. The wait times include timer
+cleanup. The watchdog interval also covers the two 200 ms controls,
+device PM and the six-second storage check.
+
+| Wake source | Power wait | Power IRQ count change | Watchdog interval |
+| --- | ---: | ---: | ---: |
+| Fallback | 7.048 s | 0 | 13.914 s |
+| Fallback after a missed press | 7.220 s | 0 | 14.105 s |
+| Physical Power | 4.105 s | 2 | 10.968 s |
+
+Power woke the loop before the fallback timer fired. Evdev delivered a
+press and release. The operator saw the lock screen return. The Phosh
+lock duration kept advancing, and the same shell and keyboard processes
+survived. Each run restored the other 13 interrupts and all 425 noirq
+entries. All seven SCSI units resumed, the frozen UFS command count
+stayed at zero and the data checks passed. The USB device number and
+interface index stayed the same.
+
+Two other attempts are excluded. In the first, PID 1 reloaded the
+watchdog during thaw, before the final countdown sample. The runner
+now waits for a counter increase before triggering the freeze. On
+another attempt, a lock request blanked the display early. The press
+arrived before the freezer started. The physical run moved the lock
+request ahead of the Volume Up signal and tracked the lock duration.
+
+Each normal restart from slot B restored automatic unlock, Phosh,
+wvkbd and Wi-Fi. The USB echo and Wi-Fi DNS and HTTPS checks passed.
+Both slot records and all 36 saved boot ranges matched after every
+return. The test measured wake behavior with the periodic tick enabled.
+Sleep current and CPU idle residency remain unmeasured.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

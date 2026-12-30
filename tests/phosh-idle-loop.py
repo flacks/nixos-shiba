@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 
-def extract(kernel):
+def extract(kernel, power=False):
     source = (kernel / "kernel/power/suspend.c").read_text()
     header = (kernel / "include/linux/soc/samsung/shiba-noirq.h").read_text()
 
@@ -24,10 +24,11 @@ def extract(kernel):
         return source[start:source.index("\n}", start) + 2] + "\n"
 
     code = structure(header, "shiba_idle_report") + structure(source, "shiba_idle_probe")
-    return code + "".join(body(name) for name in (
+    code += "".join(body(name) for name in (
         "static void s2idle_begin", "static void s2idle_enter",
         "static void s2idle_loop", "void s2idle_wake", "static void shiba_idle_fire",
         "static void shiba_idle_fallback", "int shiba_dpm_idle_wait"))
+    return code + (body("int shiba_dpm_power_wait") if power else "")
 
 
 MODEL = r"""
@@ -40,7 +41,8 @@ MODEL = r"""
 typedef uint64_t u64;
 enum scenario { NORMAL, BOUNDS, EARLY, LATE, LATE_TASK, FALLBACK, EXTERNAL,
                 BEFORE_ENTER, BEFORE_WAIT, BACKUP_RACE, PRIMARY_RACE, BACKWARDS,
-                PENDING_EXIT, IRQ_EXIT };
+                PENDING_EXIT, IRQ_EXIT, KEY, KEY_EARLY, KEY_LATE, KEY_NO_ENTRY, KEY_TIMEOUT,
+                KEY_SHORT_TIMER, KEY_LONG_TIMER, KEY_RACE, KEY_WRONG, KEY_OTHER };
 static enum scenario test;
 enum s2idle_states { S2IDLE_STATE_NONE, S2IDLE_STATE_ENTER, S2IDLE_STATE_WAKE };
 static enum s2idle_states s2idle_state;
@@ -129,7 +131,7 @@ static void timer_setup_on_stack(struct timer_list *t, void (*fire)(struct timer
 static int mod_timer(struct timer_list *t, unsigned long expires)
 {
     assert(!t->armed && !t->drained && !s2idle_lock);
-    if (expires == jiffies + 201) {
+    if (expires == jiffies + (test >= KEY ? 7001 : 201)) {
         assert(!primary);
         primary = t;
     } else {
@@ -161,6 +163,8 @@ static int timer_delete_sync(struct timer_list *t)
         fire(t, 421000);
     if (test == PRIMARY_RACE && t == primary)
         fire_primary();
+    if (test == KEY_RACE)
+        fire(t, 7001000);
     if (test == PENDING_EXIT && t == backup)
         pm_system_wakeup();
     if (test == IRQ_EXIT && t == backup)
@@ -191,9 +195,44 @@ static void trace_enter(bool entering)
         fire_primary();
 }
 
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+static bool synced;
+static void synchronize_irq(unsigned int irq)
+{
+    assert(!synced && irq == 55 && !primary && destroys == 1 && !s2idle_lock);
+    synced = true;
+}
+
+static void pm_wakeup_clear(unsigned int irq)
+{
+    assert(synced && irq == 55 && wake_irq == irq);
+    wake_irq = 0;
+}
+
+static bool shiba_dpm_power_entered(void)
+{
+    assert(synced);
+    return test != KEY_NO_ENTRY;
+}
+#endif
+
 static void s2idle_wait(void)
 {
     assert(s2idle_state == S2IDLE_STATE_ENTER && kicks == 1 && !waits);
+    if (test >= KEY) {
+        assert(primary && primary->armed && !backup);
+        waits++;
+        if (test == KEY_TIMEOUT || test == KEY_SHORT_TIMER || test == KEY_LONG_TIMER) {
+            fire(primary, test == KEY_SHORT_TIMER ? 6999999 : test == KEY_LONG_TIMER ? 7500000 : 7001000);
+        } else {
+            elapsed_us = test == KEY_EARLY ? 249999 : test == KEY_LATE ? 7000000 : 250000;
+            wake_irq = test == KEY_WRONG ? 56 : 55;
+            pm_system_wakeup();
+            if (test == KEY_OTHER)
+                pm_system_wakeup();
+        }
+        return;
+    }
     assert(primary && backup && primary->armed && backup->armed);
     waits++;
     if (test == EXTERNAL || test == PRIMARY_RACE)
@@ -256,6 +295,30 @@ static void run(enum scenario scenario, int expected, unsigned int fired_us)
     pending = wake_irq = 0;
 }
 
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+static void power_test(enum scenario scenario, int expected)
+{
+    struct shiba_idle_report report = {};
+    test = scenario;
+    elapsed_us = setups = drains = destroys = kicks = waits = wakes = cancels = 0;
+    synced = false;
+    assert(shiba_dpm_power_wait(0, &report) == -EBUSY && !setups);
+    wake_irq = 55;
+    assert(shiba_dpm_power_wait(55, &report) == -EBUSY && !setups && wake_irq == 55);
+    wake_irq = 0;
+    assert(shiba_dpm_power_wait(55, &report) == expected);
+    assert(synced && setups == 1 && drains == 1 && destroys == 1 && !primary && !backup);
+    assert(!s2idle_lock && s2idle_state == S2IDLE_STATE_NONE && waits == 1 && kicks == 2);
+    assert(wake_irq == (test == KEY_WRONG ? 56 : 0));
+    assert(pending == (test == KEY_WRONG || test == KEY_OTHER));
+    assert(cancels == (test == KEY_WRONG ? 0 : test == KEY_RACE ? 2 : 1));
+    assert(report.returned_us == elapsed_us);
+    if (!expected)
+        assert(report.entered && report.fallback == (test == KEY_TIMEOUT));
+    pending = wake_irq = 0;
+}
+#endif
+
 int main(void)
 {
     preflight();
@@ -273,6 +336,18 @@ int main(void)
     run(PRIMARY_RACE, -EIO, 201000);
     run(PENDING_EXIT, -EIO, 201000);
     run(IRQ_EXIT, -EIO, 201000);
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+    power_test(KEY_TIMEOUT, 0);
+    power_test(KEY, 0);
+    power_test(KEY_EARLY, -EIO);
+    power_test(KEY_LATE, -EIO);
+    power_test(KEY_NO_ENTRY, -EIO);
+    power_test(KEY_SHORT_TIMER, -EIO);
+    power_test(KEY_LONG_TIMER, -EIO);
+    power_test(KEY_RACE, -EIO);
+    power_test(KEY_WRONG, -EIO);
+    power_test(KEY_OTHER, -EIO);
+#endif
     run(NORMAL, 0, 201000);
     return 0;
 }
@@ -282,15 +357,18 @@ int main(void)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
+    parser.add_argument("--power-wake", action="store_true")
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     cc = shlex.split(os.environ.get("HOSTCC", "cc"))
     flags = ["-std=gnu11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
              "-DCONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST=1", "-fsanitize=undefined",
              "-fno-sanitize-recover=undefined"]
+    if args.power_wake:
+        flags.append("-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=1")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        (work / "loop.h").write_text(extract(args.kernel))
+        (work / "loop.h").write_text(extract(args.kernel, args.power_wake))
         binary = work / "model"
         subprocess.run([*cc, *flags, "-I", work, "-x", "c", "-", "-o", binary],
                        input=MODEL, text=True, check=True)

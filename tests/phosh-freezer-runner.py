@@ -19,6 +19,9 @@ for prefix in ("/sys/", "/proc/", "/run/", "/var/tmp"):
     SCRIPT = SCRIPT.replace(prefix, "." + prefix)
 
 STUBS = r"""
+busctl() {
+    if [[ $MODE == inhibitor ]]; then echo 's "sleep"'; else echo 's "sleep:handle-power-key"'; fi
+}
 uname() { echo 7.3.11-shiba-mobile-root1; }
 id() { echo 1000; }
 zcat() { cat "$1"; }
@@ -43,6 +46,17 @@ loginctl() {
 runuser() {
     case "$*" in
         *'ScreenSaver Lock') echo lock >>ops ;;
+        *'ScreenSaver GetActiveTime')
+            if [[ $MODE == zero-time ]]; then echo 'u 0'
+            elif [[ $MODE == relock && -e panel ]]; then echo 'u 1'
+            else echo 'u 24'; fi ;;
+        *'DisplayConfig PowerSaveMode i 0')
+            echo light >>ops
+            if [[ $MODE == stuck-dark ]]; then echo 3 >panel; else echo 0 >panel; fi ;;
+        *'DisplayConfig PowerSaveMode i 3')
+            echo blank >>ops
+            if [[ $MODE != no-blank ]]; then echo 3 >panel; fi ;;
+        *'DisplayConfig PowerSaveMode') echo "i $(<panel)" ;;
         *'ScreenSaver GetActive') echo 'b true' ;;
         *'systemctl --user show mobi.phosh.'*) echo -e 'ActiveState=active\nMainPID=22\nNRestarts=0' ;;
         *) return 1 ;;
@@ -65,7 +79,15 @@ sync() {
     if [[ $MODE == detached-at-trigger ]]; then echo default >./sys/class/udc/11210000.usb/state; fi
     if [[ $MODE == alert-at-trigger ]]; then echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link; fi
 }
-sleep() { echo 59 >"$wd/timeleft"; }
+sleep() {
+    if [[ $MODE == stale-feed ]]; then
+        echo 54 >"$wd/timeleft"
+    elif [[ $MODE != stuck-high && $1 == 0.1 && $(<"$wd/timeleft") == 59 ]]; then
+        echo 58 >"$wd/timeleft"
+    else
+        echo 59 >"$wd/timeleft"
+    fi
+}
 printf() {
     if [[ $1 == '13120000.pcie\n' ]]; then
         [[ $(<"$port/driver_override") == shiba-wlan-host ]] || return 1
@@ -123,7 +145,8 @@ def inventory(root, mode):
 
 
 def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
-         irq_timer=False, idle_loop=False):
+         irq_timer=False, idle_loop=False, power_wake=False):
+    idle_loop = idle_loop or power_wake
     irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer
     late = late or noirq
@@ -201,6 +224,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_idle_loop=0" if mode == "wrong-idle-tag" else " shiba.phosh_idle_loop=1"
     if mode == "duplicate-idle-tag":
         cmd += " shiba.phosh_idle_loop=1"
+    if power_wake and mode != "missing-power-config" or mode == "unexpected-power-config":
+        config.append("SHIBA_PHOSH_POWER_WAKE_TEST")
+    if mode == "duplicate-power-config":
+        config.append("SHIBA_PHOSH_POWER_WAKE_TEST")
+    if power_wake and mode != "missing-power-tag" or mode == "unexpected-power-tag":
+        cmd += " shiba.phosh_power_wake=0" if mode == "wrong-power-tag" else " shiba.phosh_power_wake=1"
+    if mode == "duplicate-power-tag":
+        cmd += " shiba.phosh_power_wake=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
@@ -227,6 +258,13 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         files["sys/kernel/irq/32/actions"] = "dwc3,other" if mode == "shared-usb" else "dwc3"
         if mode == "second-usb":
             files["sys/kernel/irq/33/actions"] = "dwc3"
+    if power_wake:
+        files["sys/kernel/irq/34/actions"] = "other" if mode == "no-key" else "gpio-keys: KEY_POWER"
+        files["sys/kernel/irq/34/chip_name"] = "gpa6" if mode == "chip" else "gpa4"
+        files["sys/kernel/irq/34/hwirq"] = "1" if mode == "line" else "0"
+        if mode == "another-key":
+            for field in ("actions", "chip_name", "hwirq"):
+                files["sys/kernel/irq/35/" + field] = files["sys/kernel/irq/34/" + field]
     for disk in "abcd":
         files[f"sys/class/block/sd{disk}/ro"] = "0" if disk == "a" else "1"
     for name, val in dict(state="active", timeout=60, nowayout=1, timeleft=57).items():
@@ -238,7 +276,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
 
     if scsi:
         inventory(root, mode)
-    args = (["--idle-loop"] if idle_loop else ["--irq-timer"] if irq_timer else ["--noirq"] if noirq
+    args = (["--power-wake"] if power_wake else ["--idle-loop"] if idle_loop
+            else ["--irq-timer"] if irq_timer else ["--noirq"] if noirq
             else ["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
             else ["--scsi"] if scsi else [])
     if mode == "mixed":
@@ -256,15 +295,30 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     expected = ["probe", "lock", "write before", "read before", "sync", "trigger 2000"]
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
-        assert "Watchdog seconds before=57 after=50 reloaded=59" in proc.stdout
+        assert f"Watchdog seconds before={59 if power_wake else 57} after=50 reloaded=59" in proc.stdout
     if mode in ("async-at-trigger", "detached-at-trigger", "alert-at-trigger"):
         expected.pop()
     elif not triggered and mode != "failure":
         expected.clear()
-    assert (root / "ops").read_text().splitlines() == expected
+    if power_wake:
+        expected = [op for op in expected if op != "lock"]
+        if mode == "zero-time":
+            expected = ["probe"]
+        elif mode in ("stale-feed", "stuck-high", "relock", "stuck-dark"):
+            expected = ["probe", "write before", "read before", "light"]
+        elif mode == "no-blank":
+            expected = ["probe", "write before", "read before", "light", "sync", "blank", "light"]
+        elif "sync" in expected:
+            expected.insert(expected.index("sync"), "light")
+            if "trigger 2000" in expected:
+                i = expected.index("trigger 2000")
+                expected.insert(i, "blank")
+                expected.insert(i + 2, "light")
+    assert (root / "ops").read_text().splitlines() == expected, (mode, proc, expected)
 
 
-pre_idle = ("unexpected-idle-config", "unexpected-idle-tag")
+pre_power = ("unexpected-power-config", "unexpected-power-tag")
+pre_idle = ("unexpected-idle-config", "unexpected-idle-tag", *pre_power)
 pre_timer = ("unexpected-timer-config", "unexpected-timer-tag", *pre_idle)
 pre_noirq = ("unexpected-noirq-config", "unexpected-noirq-tag", *pre_timer)
 pre_late = ("unexpected-late-config", "unexpected-late-tag", *pre_noirq)
@@ -287,15 +341,19 @@ timer_only = ("missing-timer-tag", "missing-timer-config", "duplicate-timer-tag"
               "wrong-timer-tag")
 idle_only = ("missing-idle-tag", "missing-idle-config", "duplicate-idle-tag", "duplicate-idle-config",
              "wrong-idle-tag")
+power_only = ("missing-power-tag", "duplicate-power-tag", "wrong-power-tag", "missing-power-config",
+              "duplicate-power-config", "no-key", "chip", "line", "another-key", "inhibitor",
+              "stale-feed", "stuck-high", "no-blank", "zero-time", "relock", "stuck-dark")
+early = prepare_only + devpm_only + late_only + noirq_only + timer_only + idle_only
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
                        ("noirq", prepare_only + devpm_only + late_only + noirq_only + pre_timer),
                        ("irq_timer", prepare_only + devpm_only + late_only + noirq_only + timer_only + pre_idle),
-                       ("idle_loop", prepare_only + devpm_only + late_only + noirq_only + timer_only + idle_only)):
+                       ("idle_loop", early + pre_power), ("power_wake", early + power_only)):
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified all eight profiles, SCSI and USB guards and simulated thaw recovery.")
+print("Phosh runner verified all nine profiles, SCSI and USB guards and simulated thaw recovery.")
