@@ -1783,6 +1783,101 @@ keeps USB and storage available, skips driver noirq callbacks and
 requires a workstation request before each sleep. It measures neither
 battery use nor deep sleep. The installed slot still disables suspend.
 
+### Running three Wi-Fi sleep cycles without SSH
+
+Use the [per-wake USB image](#rejoining-wi-fi-after-each-phosh-wake)
+and the same shell functions on a fresh boot. This variant hands the
+three cycles to a single temporary systemd service on the phone. After
+the initial USB setup, SSH can disconnect until the last rejoin. Keep
+USB-Cereal attached for power, serial observation and recovery. The
+installed station service stays masked for the trial.
+
+Start with Phosh locked. Check the initial link, then arm the timer run.
+
+```bash
+start_radio 1
+check_radio
+resume_station phosh-standby --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+```
+
+Wait for `armed` to be true and `power` to be false. The worker gives
+the SSH command eight seconds to exit before proceeding. The phone
+handles Wi-Fi shutdown, the idle wait, rejoin and network checks for
+each round. It checks both station identity and interface index,
+queries DNS and makes an HTTPS request on wlan0. A failed check stops
+the run. A second launch on the same boot is refused.
+
+Watch the private serial capture for three radio restarts after thaw.
+Allow time for the last association, lease and connectivity checks,
+then verify that `shiba-standby.service` is inactive. Read the report
+before stopping the final radio.
+
+```bash
+"${phone[@]}" 'systemctl show -p ActiveState --value shiba-standby.service'
+resume_station standby-result
+check_radio
+resume_station reconnect
+check_radio
+stop_radio 4
+python3 -IB tests/phosh-freezer.py --wifi-cycles "$capture"
+```
+
+For the physical test use `phosh-power-standby` on another fresh USB
+boot. Once the response says `armed` and `power` are true, press and
+release Volume Up within ten minutes. Wait for the lit lock screen
+to go dark, count three seconds, then press Power for half a second
+and release it. The worker checks both key sequences locally. Leave
+the next two wakes to the timer. Use `--wifi-cycles-power` for replay.
+Return to the installed kernel after either trial, including on failure.
+
+The relay supplies one copy of the private firmware and test profile
+through a FIFO in a root-only tmpfs directory. The service closes the
+FIFO before reporting readiness and holds both station locks across
+all three cycles. It uses the same temporary firmware staging as the
+single-round test. The public scripts, mode and aggregate results
+remain in RAM until reboot. No new credential is provisioned.
+
+The six intervals in each result start at the freezer sysfs return.
+They cover the display and storage checks, the remaining wait for a
+watchdog reload, final checks before restart, radio activation, station
+launch through observed association, and the remaining time to observe
+an IPv4 address with working routing. The station checks poll at
+one-second intervals, so association and IPv4 times are estimates.
+
+#### Results with SSH closed
+
+The paired workstation armed each run once, closed SSH and monitored
+the serial output. Both USB boots used identical images and scripts.
+Each row shows seconds from the same clock. The totals start after
+the kernel has returned control to the worker. They exclude sleep
+time and the kernel's own storage checks.
+
+| Boot | Wake | Verify | Wait for reload | Final checks | Radio | Association | IPv4 | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Timer 1 | 1.48 | 0.00 | 0.34 | 2.95 | 6.28 | 5.25 | 16.30 |
+| 1 | Timer 2 | 1.46 | 0.00 | 0.36 | 2.94 | 6.27 | 5.27 | 16.30 |
+| 1 | Timer 3 | 1.46 | 0.00 | 0.35 | 2.94 | 6.28 | 5.26 | 16.29 |
+| 2 | Power | 1.51 | 19.19 | 0.38 | 2.93 | 6.21 | 5.25 | 35.47 |
+| 2 | Timer 2 | 1.44 | 0.00 | 0.35 | 2.95 | 6.30 | 5.27 | 16.31 |
+| 2 | Timer 3 | 1.46 | 0.00 | 0.40 | 2.92 | 6.24 | 5.25 | 16.27 |
+
+On boot 2, Power woke the first idle wait after 2.982 seconds. The
+fallback did not fire. The lock screen returned and the worker
+recorded both button presses and releases. The extra delay before
+Wi-Fi startup came from waiting for PID 1 to feed the watchdog.
+This is a test requirement. The radio took 2.93 seconds to start.
+
+The Pixel verified DNS and HTTPS after each wake. After the third
+rejoin the workstation measured 409.6/447.1 Mbit/s on boot 1 and
+402.0/442.1 Mbit/s on boot 2, sending and receiving respectively.
+Each forced reconnect added one transmit drop. No iperf3 measurement
+added errors or drops. Both captures showed all 13 masked interrupts
+restored on each wake, zero storage commands while frozen and four
+complete radio shutdowns. Phosh stayed locked and wvkbd kept running.
+This test still requires initial USB setup and leaves suspend disabled
+on the installed system.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

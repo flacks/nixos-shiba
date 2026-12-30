@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the workstation handoff with an isolated fake SSH endpoint."""
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
+import sys
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -15,6 +18,10 @@ CLIENT = Path("/nix/store/" + "a" * 32 + "-shiba-station-tools/bin/shiba-station
 NOTES = b"N" * 84
 INTERPRETER = b"/nix/store/" + b"c" * 32 + b"-python3-minimal-3.14.8/bin/python3"
 TIMINGS = {f"cpu{cpu}_{work}_ns": 1 for cpu in (0, 4, 8) for work in ("loop", "small", "large")}
+STANDBY = ("phosh-standby", "phosh-power-standby")
+STANDBY_OPS = STANDBY + ("standby-result",)
+RESTART = b"phosh Wi-Fi restart after thaw\n"
+ONLINE = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 
 
 class Relay(unittest.TestCase):
@@ -45,10 +52,10 @@ class Relay(unittest.TestCase):
         self.assertEqual(data, b"synthetic-profile")
         return b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 
-    def remote(self, action):
+    def remote(self, action, *, args=None):
         boot = {"installed": self.check, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
         return wifi["remote_action"](boot, self.root, {"usb_port": "1-2.1"},
-                                     self.root, self.client, action, self.get, self.endpoint)
+                                     self.root, self.client, action, self.get, self.endpoint, args=args)
 
     def launch(self):
         return self.remote("launch")
@@ -67,7 +74,7 @@ class Relay(unittest.TestCase):
         wifi["paired_paths"](args, pair)
         self.assertEqual((args.kernel, args.tools, args.regdb), (self.root.resolve(),) * 3)
         self.assertEqual(args.firmware, pair / "firmware")
-        for op in ("phosh-cycle", "phosh-power-cycle", "phosh-rejoin", "phosh-power-rejoin"):
+        for op in ("phosh-cycle", "phosh-power-cycle", "phosh-rejoin", "phosh-power-rejoin", *STANDBY):
             with self.assertRaises(ValueError):
                 wifi["paired_paths"](command(operation=op), pair)
             paths = dict(kernel=self.root, tools=self.root, regdb=self.root, firmware=pair / "firmware")
@@ -80,7 +87,7 @@ class Relay(unittest.TestCase):
         wifi["paired_paths"](args, pair)
         self.assertIsNone(args.firmware)
         self.assertIsNone(args.regdb)
-        for op in ("stop-timed", "rejoin-stop-associating", "rejoin-stop-completed"):
+        for op in ("stop-timed", "rejoin-stop-associating", "rejoin-stop-completed", "standby-result"):
             with self.assertRaises(ValueError):
                 wifi["paired_paths"](command(operation=op, country=None), pair)
             wifi["paired_paths"](command(operation=op, country=None, kernel=self.root,
@@ -97,6 +104,131 @@ class Relay(unittest.TestCase):
         explicit = command(kernel=self.root, tools=self.root, regdb=self.root, firmware=self.root)
         wifi["paired_paths"](explicit, pair)
         self.assertEqual(explicit.firmware, self.root)
+
+    def test_standby_arguments(self):
+        # Exercise the real parser and path checks, stopping before USB access.
+        main = wifi["main"]
+        relay = Mock(return_value={"ok": True})
+
+        def run(op, *flags):
+            relay.reset_mock()
+            with (patch.object(sys, "argv", ["shiba-wifi", "run", op, *flags]),
+                  patch.object(Path, "home", return_value=self.root),
+                  patch.dict(main.__globals__, relay=relay, resource=Mock(), os=Mock()),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                main()
+
+        paths = ("--kernel", "image", "--tools", "station")
+        assets = ("--country", "US", "--firmware", "radio", "--regdb", "rules")
+        for op in STANDBY_OPS:
+            args = paths + (assets if op in STANDBY else ())
+            run(op, *args)
+            relay.assert_called_once()
+            parsed = relay.call_args.args[0]
+            self.assertEqual(parsed.operation, op)
+            self.assertIsNone(parsed.round)
+            self.assertEqual(bool(parsed.firmware and parsed.regdb and parsed.country), op in STANDBY)
+            for invalid in (args + ("--round", "1"), args[2:], args[:2] + args[4:],
+                            paths + assets[2:], paths if op in STANDBY else paths + assets):
+                with self.subTest(op=op, flags=invalid), self.assertRaises(SystemExit):
+                    run(op, *invalid)
+                relay.assert_not_called()
+
+    def standby_config(self):
+        return ((self.root / "config").read_bytes() +
+                b"CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=y\nCONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=y\n"
+                b"CONFIG_SHIBA_WLAN_AWAKE_TEST=y\nCONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y\n"
+                b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\nCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y\n"
+                b"CONFIG_SHIBA_PHOSH_FREEZER_TEST=y\nCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y\n"
+                b"CONFIG_PM_SLEEP=y\nCONFIG_FW_CACHE=y\nCONFIG_SHIBA_WLAN_MSI=y\n")
+
+    def test_standby_requires_individual_kernel(self):
+        config = self.root / "config"
+        valid = self.standby_config()
+        # Include the ordinary station and the older single-restart image.
+        for invalid in (config.read_bytes(), valid.replace(b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n", b""),
+                        valid.replace(b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y\n", b""),
+                        valid.replace(b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y\n", b""),
+                        valid + b"CONFIG_SUSPEND=y\n", valid + b"CONFIG_SHIBA_WLAN_FREEZER_TEST=y\n"):
+            config.write_bytes(invalid)
+            for op in STANDBY_OPS:
+                with self.subTest(op=op, config=invalid), self.assertRaises(ValueError):
+                    self.remote(op, args=SimpleNamespace(round=None))
+        self.check.assert_not_called()
+        self.endpoint.assert_not_called()
+        self.get.assert_not_called()
+
+    def test_standby_checks_boot_before_profile(self):
+        (self.root / "config").write_bytes(self.standby_config())
+        for image in (NOTES, NOTES + RESTART * 2, NOTES * 2 + RESTART):
+            (self.root / "Image").write_bytes(image)
+            for op in STANDBY_OPS:
+                self.endpoint.reset_mock()
+                with self.subTest(op=op, image=image), self.assertRaises(ValueError):
+                    self.remote(op, args=SimpleNamespace(round=None))
+                self.endpoint.assert_called_once()
+                guard = self.endpoint.call_args.args[0][-1]
+                self.assertIn("shiba.phosh_wifi_resume=1", guard)
+                self.assertIn("shiba.phosh_wifi_cycles=1", guard)
+                self.assertIn("systemd.mask=shiba-wifi-boot.service", guard)
+        self.get.assert_not_called()
+
+    def standby_image(self):
+        observer = runpy.run_path(str(Path(__file__).with_name("wlan-freezer-relay.py")))["observer_image"]
+        (self.root / "config").write_bytes(self.standby_config())
+        (self.root / "Image").write_bytes(observer() + RESTART)
+
+    def test_standby_armed(self):
+        self.standby_image()
+        args = SimpleNamespace(round=None, country="US",
+                               regdb=Path("/nix/store/" + "a" * 32 + "-wireless-regdb-2026.09.03"))
+        self.client = CLIENT
+        read = Path.read_bytes
+
+        def contents(path):
+            if path == CLIENT:
+                return b"#!" + INTERPRETER + b" -IB\n"
+            return b"helper" if path.is_relative_to(CLIENT.parents[1]) else read(path)
+
+        # The activation frames are synthetic. Exercise the actual profile
+        # handoff and require the acknowledgement for the requested mode.
+        with (patch.object(Path, "read_bytes", contents),
+              patch.dict(wifi["freezer_cycle"].__globals__, activation_frames=lambda _: b"frames:")):
+            for op, power in zip(STANDBY, (False, True), strict=True):
+                mode = b"power\n" if power else b"timer\n"
+                self.get.reset_mock()
+                self.endpoint.side_effect = [NOTES, ONLINE.replace(b'"associated":true', b'"associated":false')]
+                with self.assertRaises(ValueError):
+                    self.remote(op, args=args)
+                self.get.assert_not_called()
+                self.endpoint.side_effect = [NOTES, ONLINE, mode]
+                self.assertEqual(self.remote(op, args=args), {"armed": True, "power": power})
+                self.get.assert_called_once_with()
+                command, payload = self.endpoint.call_args.args
+                self.assertNotIn("synthetic-profile", str(command))
+                self.assertTrue(payload.endswith(b"frames:synthetic-profile"))
+                for bad in (b"", mode.rstrip(), mode * 2, b"timer\n" if power else b"power\n"):
+                    self.endpoint.side_effect = [NOTES, ONLINE, bad]
+                    with self.assertRaises(ValueError):
+                        self.remote(op, args=args)
+
+    def test_standby_result(self):
+        self.standby_image()
+        args = SimpleNamespace(round=None)
+        rows = b"".join(f"{ms} 0 700 3000 9800 1500\n".encode() for ms in (1100, 1200, 1300))
+        timings = [dict(verify_ms=ms, reload_ms=0, guard_ms=700, radio_ms=3000, associate_ms=9800, ipv4_ms=1500)
+                   for ms in (1100, 1200, 1300)]
+        for mode, power in ((b"power\n", True), (b"timer\n", False)):
+            self.endpoint.side_effect = [NOTES, mode + rows + ONLINE]
+            self.assertEqual(self.remote("standby-result", args=args),
+                             dict(active=True, associated=True, ipv4=True, power=power, cycles=timings))
+            self.assertEqual(self.endpoint.call_args.args[1], b"")
+        for raw in (rows + ONLINE, b"timer\n" + rows.replace(b"1100", b"01100", 1) + ONLINE,
+                    b"power\n" + rows + ONLINE.replace(b'"ipv4":true', b'"ipv4":false')):
+            self.endpoint.side_effect = [NOTES, raw]
+            with self.assertRaises(ValueError):
+                self.remote("standby-result", args=args)
+        self.get.assert_not_called()
 
     def test_verified(self):
         self.assertTrue(self.launch()["associated"])

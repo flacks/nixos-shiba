@@ -101,8 +101,10 @@ REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending",
 REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 INDIVIDUAL = ("phosh-rejoin", "phosh-power-rejoin")
 PHOSH_BATCH = ("phosh-cycle", "phosh-power-cycle")
-PHOSH = PHOSH_BATCH + INDIVIDUAL
-ACTIONS = REJOIN + PHOSH + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
+STANDBY = ("phosh-standby", "phosh-power-standby")
+RESULT = ("standby-result",)
+PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
+ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
            "freezer-cycle", "skb-stream", "skb-burst", "stop")
 AWAKE = ("awake-start", "awake-stop")
 THAW = ("thaw-start", "thaw-stop")
@@ -126,7 +128,7 @@ def checked_report(raw, action="status"):
             raise ValueError
     elif set(report) not in (flags, flags | counters):
         raise ValueError
-    elif action in START + PHOSH + ("reconnect", "cycle", "freezer-cycle") and not all(report[k] for k in flags):
+    elif action in START + PHOSH + RESULT + ("reconnect", "cycle", "freezer-cycle") and not all(report[k] for k in flags):
         raise ValueError
     elif action == "stop" and any(report[k] for k in flags):
         raise ValueError
@@ -554,15 +556,72 @@ check_freezes() {
 """
 
 
+def standby_launch(interpreter, base, action):
+    # The service needs no live SSH session after the initial handoff.
+    # Read the private tail through a FIFO. Only public scripts, a ready
+    # marker and aggregate timings survive in the root-only directory.
+    return rf"""
+mkfifo -m600 "$dir/input"
+trap 'rm -f -- "$dir/input"' EXIT
+trap 'exit 1' HUP INT TERM
+systemd-run --unit=shiba-standby --quiet --collect --service-type=exec \
+    --setenv=PATH=/run/current-system/sw/bin \
+    --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec=1800s \
+    --property=StandardOutput=null --property=StandardError=null \
+    {interpreter} -IB "$dir/worker" {base} {action} </dev/null
+timeout 35 bash -c 'cat >"$1"' shiba-input "$dir/input"
+for ((i=0; i<200; i++)); do
+    if test -s "$dir/ready"; then
+        cat "$dir/ready"
+        exit 0
+    fi
+    systemctl is-active --quiet shiba-standby.service
+    sleep .1
+done
+exit 1
+"""
+
+
+def standby_result(client, guard, endpoint, invoke):
+    script = guard + PHOSH_LOG.replace("@BATCH@", "1") + r"""
+dir=/run/shiba-standby
+test "$(stat -fc %T /run)" = tmpfs
+test "$(stat -c %u:%a "$dir")" = 0:700
+test ! -e "$dir/input"
+test "$(systemctl show --value -p ActiveState shiba-standby.service)" = inactive
+test "$(cat /sys/power/pm_freeze_timeout)" = 20000
+test ! -e /run/shiba-station/awake-attempt
+check_freezes 3
+for file in ready result; do
+    test -f "$dir/$file" && test ! -L "$dir/$file" || exit 1
+    test "$(stat -c %s "$dir/$file")" -le 128
+    cat "$dir/$file"
+done
+"""
+    raw = invoke(endpoint + [script + f"exec {client} status\n"], b"")
+    mode, *rows, status = raw.split(b"\n", 4)
+    if mode not in (b"power", b"timer") or len(rows) != 3:
+        raise ValueError
+    report = checked_report(status, "standby-result")
+    fields = ("verify_ms", "reload_ms", "guard_ms", "radio_ms", "associate_ms", "ipv4_ms")
+    report.update(power=mode == b"power", cycles=[])
+    for row in rows:
+        if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,5})(?: (?:0|[1-9][0-9]{0,5})){5}", row):
+            raise ValueError
+        report["cycles"].append(dict(zip(fields, map(int, row.split()), strict=True)))
+    return report
+
+
 def freezer_cycle(client, guard, endpoint, invoke, args, data, *, action="freezer-cycle"):
     # Both reactivation and reassociation must work without a second
     # workstation command. Pass only the current trial's inputs, over
     # stdin. Never open B's kernel-bound profile in this USB kernel.
     phosh = action in PHOSH
     single = action in INDIVIDUAL
-    if action in PHOSH_BATCH and args.round is not None:
+    detached = action in STANDBY
+    if action in PHOSH_BATCH + STANDBY and args.round is not None:
         raise ValueError
-    number = 1 if action in PHOSH_BATCH else args.round
+    number = 1 if action in PHOSH_BATCH + STANDBY else args.round
     if type(number) is not int or not 1 <= number < 8 or args.country != "US":
         raise ValueError
     if single and (number > 3 or (action == "phosh-power-rejoin" and number != 1)):
@@ -573,7 +632,9 @@ def freezer_cycle(client, guard, endpoint, invoke, args, data, *, action="freeze
                     base / "libexec/shiba-wlan-layout.py"):
         guard += (f'test "$(sha256sum {program} | cut -d" " -f1)" = '
                   f'{hashlib.sha256(program.read_bytes()).hexdigest()}\n')
-    log = PHOSH_LOG.replace("@BATCH@", "1" if single else "3") if phosh else FREEZER_LOG
+    log = PHOSH_LOG.replace("@BATCH@", "1" if single or detached else "3") if phosh else FREEZER_LOG
+    if detached:
+        guard += "test ! -e /run/shiba-standby\ntest ! -L /run/shiba-standby\n"
     guard += log + f"""
 test ! -e /sys/kernel/shiba_wifi_activate
 test -w /sys/kernel/shiba_wifi_awake
@@ -591,19 +652,25 @@ check_freezes {number - 1}
     folder = Path(__file__).resolve().parent
     awake = runpy.run_path(str(folder / "shiba-wlan-awake.py"))
     stage = activation_stage(args.regdb, client)
-    restart = HELD_RADIO_GUARD + (resume_start(number if single else 3) if phosh else "")
-    files = {
-        "worker": (folder / "shiba-station-cycle.py").read_bytes(),
-        "stop": awake["operation"]("stop", number, HELD_RADIO_GUARD, "", held=True).encode(),
-        "start": awake["operation"]("start", number + 1, restart, stage, held=True).encode(),
-    }
+    files = {"worker": (folder / "shiba-station-cycle.py").read_bytes()}
+    for n in range(1, 4) if detached else (number,):
+        restart = HELD_RADIO_GUARD + (resume_start(n if single or detached else 3) if phosh else "")
+        files[f"stop{n}" if detached else "stop"] = awake["operation"](
+            "stop", n, HELD_RADIO_GUARD, "", held=True).encode()
+        files[f"start{n+1}" if detached else "start"] = awake["operation"](
+            "start", n + 1, restart, stage, held=True).encode()
     if phosh:
         files["freezer"] = (folder / "shiba-phosh-freezer.sh").read_bytes()
+    if detached:
+        files["keys"] = (folder / "shiba-side-keys.pl").read_bytes()
     # Only the public worker and scripts go to tmpfs.
     # The service reads firmware and profile before stopping the station.
-    script = guard + r"""
-umask 077
-ulimit -c 0
+    script = guard + "umask 077\nulimit -c 0\n"
+    if detached:
+        # Exclusive for this boot, including after an interrupted launch.
+        script += 'dir=/run/shiba-standby\nmkdir -m700 "$dir"\n'
+    else:
+        script += r"""
 dir=$(mktemp -d /run/shiba-freezer.XXXXXXXX)
 trap 'rm -f -- "$dir/worker" "$dir/start" "$dir/stop" "$dir/freezer" "$dir/timing"; rmdir "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -617,6 +684,12 @@ test "$(sha256sum "$dir/{name}" | cut -d' ' -f1)" = {hashlib.sha256(content).hex
 """
     payload.extend(activation_frames(args))
     payload.extend(data())
+    if detached:
+        raw = invoke(endpoint + [script + standby_launch(interpreter, base, action)], payload)
+        power = action == "phosh-power-standby"
+        if raw != (b"power\n" if power else b"timer\n"):
+            raise ValueError
+        return {"armed": True, "power": power}
     mode = f"{action} {number}" if single else action if phosh else str(number)
     script += rf"""
 systemd-run --unit=shiba-freezer-cycle --pipe --wait --quiet --collect --service-type=exec \
@@ -723,12 +796,12 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     thaw = b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y" in config.splitlines()
     resume = b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y" in config.splitlines()
     individual = b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y" in config.splitlines()
-    if individual and not resume:
+    if (individual and not resume) or (action in RESULT and (not individual or args.round is not None)):
         raise ValueError
-    if action in PHOSH and (not resume or b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y" not in config.splitlines()):
+    if action in PHOSH + RESULT and (not resume or b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y" not in config.splitlines()):
         raise ValueError
     if resume:
-        cycle_modes = INDIVIDUAL if individual else PHOSH_BATCH
+        cycle_modes = INDIVIDUAL + STANDBY + RESULT if individual else PHOSH_BATCH
         rounds = (1, 2)
         if individual:
             rounds = (1,) if action == "awake-start" else (1, 2, 3, 4)
@@ -797,7 +870,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                 image.count(b"shiba_wifi_rejoin\0") != markers):
             raise ValueError
         return rejoin_trial(client, guard, endpoint, invoke, action)
-    if action in AWAKE + PHOSH or freezer:
+    if action in AWAKE + PHOSH + RESULT or freezer:
         pktid = b"shiba wlan: pktid map=%s posted=%u returned=%u reclaimed=%u errors=%u\n"
         if image.count(b"shiba wlan: pktid ") != 1 or pktid not in image:
             raise ValueError
@@ -808,9 +881,11 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
                  b"maps=%lld unmaps=%lld tx_bytes=%lld bidir_bytes=%lld errors=%d\n")
         if image.count(b"shiba wlan: packet drain ") != 1 or drain not in image:
             raise ValueError
-    if action in PHOSH:
+    if action in PHOSH + RESULT:
         if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
             raise ValueError
+        if action in RESULT:
+            return standby_result(client, guard, endpoint, invoke)
         return freezer_cycle(client, guard, endpoint, invoke, args, data, action=action)
     if freezer:
         if (image.count(b"shiba-ufs: retained") != 1 or
@@ -913,7 +988,7 @@ def paired_paths(args, directory):
         return
     # A clean USB trial has no recorder to distinguish it from a paired
     # kernel. Require the operator to select the tested image explicitly.
-    if args.operation in REJOIN_UNTRACED + PHOSH:
+    if args.operation in REJOIN_UNTRACED + PHOSH + RESULT:
         raise ValueError
     private(directory.parent, 0o700, True)
     private(directory, 0o700, True)

@@ -502,12 +502,20 @@ run_cycle() {
         [[ $(screensaver GetActive) == 'b true' ]]
     fi
     echo "Same locked shell and keyboard, both direct reads and post-thaw write verified"
+    if [[ -n $wifi_cycle ]]; then
+        read -r verified_uptime _ </proc/uptime
+        [[ $verified_uptime =~ ^[0-9]+\.[0-9]{2}$ ]]
+    fi
     for ((i=0; i<36; i++)); do
         read -r left <"$wd/timeleft"
         ((left > after)) && break
         sleep 1
     done
     ((left > after))
+    if [[ -n $wifi_cycle ]]; then
+        read -r reload_uptime _ </proc/uptime
+        [[ $reload_uptime =~ ^[0-9]+\.[0-9]{2}$ ]]
+    fi
     if ((wifi_resume)); then
         wifi_wakes "$cycle"
         if ((wifi_resume_power && cycle == 1)); then
@@ -590,7 +598,8 @@ if ((thaw_wifi || wifi_resume)); then
     [[ $(desktop) == "$initial" ]]
     mkdir -m700 /run/shiba-phosh-thawed
     if [[ -n $wifi_cycle ]]; then
-        printf 'Thaw uptime=%s\n' "$thaw_uptime"
+        printf 'Thaw uptime=%s\nVerified uptime=%s\nReload uptime=%s\n' \
+            "$thaw_uptime" "$verified_uptime" "$reload_uptime"
     fi
 elif ((thaw_pcie)); then
     pcie_cold_check

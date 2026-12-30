@@ -28,6 +28,7 @@ id() { echo 1000; }
 zcat() { cat "$1"; }
 dmesg() {
     [[ $* == '--kernel --notime --color=never' ]] || return 1
+    if [[ -e ./proc/uptime ]]; then echo '1243.80 4008.02' >./proc/uptime; fi
     cat kernel-log
     [[ $MODE != dmesg-error ]]
 }
@@ -122,8 +123,30 @@ sync() {
     if [[ $MODE == detached-at-trigger ]]; then echo default >./sys/class/udc/11210000.usb/state; fi
     if [[ $MODE == alert-at-trigger ]]; then echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link; fi
 }
+echo() {
+    builtin echo "$@"
+    # Hold the countdown level at verification so a new feed is observable.
+    if [[ ${1-} == 'Same locked shell and keyboard,'* && -e ./proc/uptime ]]; then
+        builtin echo 50 >"$wd/timeleft"
+        case $MODE in
+            first-bad-verified) builtin echo '1240.123 3999.02' >./proc/uptime ;;
+            first-no-verified) rm ./proc/uptime ;;
+            *) builtin echo '1240.12 3999.02' >./proc/uptime ;;
+        esac
+        : >verified
+    fi
+}
 sleep() {
-    if [[ $MODE == third-watchdog && $(<cycles) == $'1\n2\n3' ]]; then
+    if [[ -e verified ]]; then
+        case $MODE in
+            first-bad-reload) echo '1241x12 4007.02' >./proc/uptime ;;
+            first-no-reload) rm ./proc/uptime ;;
+            *) echo '1241.12 4007.02' >./proc/uptime ;;
+        esac
+    fi
+    if [[ $MODE == first-stale-reload && -e verified ]]; then
+        echo 50 >"$wd/timeleft"
+    elif [[ $MODE == third-watchdog && $(<cycles) == $'1\n2\n3' ]]; then
         echo 50 >"$wd/timeleft"
     elif [[ $MODE == stale-feed ]]; then
         echo 54 >"$wd/timeleft"
@@ -570,9 +593,10 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     assert proc.returncode == {"failure": 73, "second-error": 73, "pcie-start": 73,
                                "pcie-stop": 73, "final-mkdir": 73, "success": 0}.get(mode, 1), (mode, proc)
     if wifi_cycle and mode == "success":
-        assert proc.stdout.count("Thaw uptime=") == 1 and proc.stdout.endswith("\nThaw uptime=1234.56\n")
+        assert proc.stdout.count("uptime=") == 3
+        assert proc.stdout.endswith("\nThaw uptime=1234.56\nVerified uptime=1240.12\nReload uptime=1241.12\n")
     else:
-        assert "Thaw uptime=" not in proc.stdout
+        assert "uptime=" not in proc.stdout
     assert (root / LIMIT).read_text() == "20000\n"
     triggered = mode in ("success", "lost-after", "async-after", "detached-after", "speed-after", "extra-after",
                          "alert-after")
@@ -717,7 +741,8 @@ round_only = ("missing-round-tag", "wrong-round-tag", "duplicate-round-tag", "mi
               "invalid-number--1", "invalid-number-2+1", "mixed-resume", "resume-on-wifi",
               "missing-resume-tag", "missing-resume-config", "missing-awake", "existing-thawed",
               "symlink-thawed", "zero-time", "inhibitor", "stale-report", "failure",
-              "first-bad-uptime", "first-no-uptime")
+              "first-bad-uptime", "first-no-uptime", "first-bad-verified", "first-no-verified",
+              "first-bad-reload", "first-no-reload", "first-stale-reload")
 for number, key, prior, cases in (
         (1, False, False, round_only + ("first-key", "first-extra-edge")),
         (1, True, False, physical_only + ("missing-number", "extra-number", "final-power")),

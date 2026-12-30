@@ -94,9 +94,31 @@ def observer_image(*, pktid=PKTID_MARKER, batch=BATCH_MARKER, drain=DRAIN_MARKER
 # Leave dd, digest checks and cleanup intact. The simulated system manager
 # records exactly what would arrive in the service directory and stdin.
 MODEL = r"""
-stat() { test "$1" = -fc && echo tmpfs; }
+stat() {
+    if [[ $1 == -fc ]]; then echo tmpfs
+    elif [[ $2 == %u:%a ]]; then echo "0:$(command stat -c %a "$3")"
+    else command stat "$@"
+    fi
+}
 dmesg() { cat "$root/log"; }
+systemctl() {
+    if [[ $1 == is-active ]]; then test ! -e "$root/dead"
+    elif [[ $1 == show ]]; then cat "$root/state"
+    else return 1
+    fi
+}
 systemd-run() {
+    if [[ $1 == --unit=shiba-standby ]]; then
+        test "${!#}" = "$action"
+        test -p "$dir/input"
+        test ! -L "$dir/input"
+        test "$(stat -c %a "$dir/input")" = 600
+        (
+            cat < "$dir/input" > "$root/input"
+            if [[ ! -e $root/dead ]]; then cp "$root/mode" "$dir/ready"; fi
+        ) >/dev/null 2>&1 &
+        return
+    fi
     test "${!#}" = "$round"
     cp "$dir"/{worker,stop,start} "$root"
     if [[ $action == phosh-* ]]; then
@@ -171,7 +193,15 @@ class FreezerRelay(unittest.TestCase):
         self.assertNotIn("station.cred", command)
         if payload:
             self.get.assert_called_once_with()
-            self.assertIn("systemd-run --unit=shiba-freezer-cycle --pipe --wait", command)
+            if self.action in wifi["STANDBY"]:
+                self.assertIn("systemd-run --unit=shiba-standby --quiet --collect", command)
+                self.assertNotIn("--pipe", command)
+                self.assertNotIn("--wait", command)
+                self.assertIn("--property=LimitCORE=0", command)
+                self.assertIn("--property=StandardOutput=null --property=StandardError=null", command)
+                self.assertIn("--property=RuntimeMaxSec=1800s", command)
+            else:
+                self.assertIn("systemd-run --unit=shiba-freezer-cycle --pipe --wait", command)
             self.assertIn("--setenv=PATH=/run/current-system/sw/bin", command)
             self.assertIn(interpreter + ' -IB "$dir/worker"', command)
             if self.corrupt:
@@ -360,6 +390,87 @@ class FreezerRelay(unittest.TestCase):
             self.assertIn(f"phosh idle cycle={n} begin", start)
             self.assertIn("rmdir /run/shiba-phosh-thawed", start)
             self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
+
+    def standby(self, power=False, mode=None):
+        self.individual_wakes(1)
+        self.args.round = None
+        self.base.write("mode", mode or (b"power\n" if power else b"timer\n"))
+        self.base.write("state", b"inactive\n")
+        self.folder = self.root / "run/shiba-standby"
+        action = "phosh-power-standby" if power else "phosh-standby"
+        self.assertEqual(self.cycle(action), {"armed": True, "power": power})
+        self.assertFalse((self.folder / "input").exists())
+        self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
+        for path in self.folder.iterdir():
+            self.assertTrue(path.is_file())
+            self.assertNotIn(profile, path.read_bytes())
+        for n in (1, 2, 3):
+            self.assertIn(f"number={n}\n", (self.folder / f"stop{n}").read_text())
+            start = (self.folder / f"start{n+1}").read_text()
+            self.assertIn(f"number={n+1}\n", start)
+            self.assertIn(f"phosh idle cycle={n} begin", start)
+        self.assertEqual((self.folder / "keys").read_bytes(),
+                         (fixture["TOOLS"] / "shiba-side-keys.pl").read_bytes())
+        self.get.reset_mock()
+        self.individual_wakes(4)
+        self.args.round = None
+        self.record = self.folder / "result"
+        self.rows = b"1100 0 700 3000 9800 1500\n" * 3
+        self.record.write_bytes(self.rows)
+
+    def test_standby_complete(self):
+        self.standby()
+        report = self.cycle("standby-result")
+        self.assertFalse(report["power"])
+        self.assertEqual(report["cycles"], [dict(verify_ms=1100, reload_ms=0, guard_ms=700,
+                                                 radio_ms=3000, associate_ms=9800, ipv4_ms=1500)] * 3)
+        self.get.assert_not_called()
+        self.individual_wakes(1)
+        self.args.round = None
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-standby")
+        self.get.assert_not_called()
+
+    def test_standby_physical(self):
+        self.standby(power=True)
+        self.assertTrue(self.cycle("standby-result")["power"])
+        self.get.assert_not_called()
+
+    def test_standby_dead_worker(self):
+        self.base.write("dead")
+        with self.assertRaises(ValueError):
+            self.standby()
+        self.assertFalse((self.folder / "input").exists())
+        self.assertFalse((self.folder / "ready").exists())
+
+    def test_standby_wrong_arm(self):
+        with self.assertRaises(ValueError):
+            self.standby(mode=b"power\n")
+
+    def test_standby_corrupt_worker(self):
+        self.corrupt = True
+        with self.assertRaises(ValueError):
+            self.standby()
+        self.assertFalse((self.root / "input").exists())
+
+    def test_standby_reject_incomplete_or_foreign_results(self):
+        self.standby()
+        for raw in (b"", self.rows[:-1], self.rows * 2, self.rows.replace(b"700", b"007"),
+                    self.rows.replace(b"3000", b"-1"), self.rows.replace(b"1100 ", b""),
+                    self.rows.replace(b"0 ", b"10000000 ", 1), self.rows + b"x\n"):
+            self.record.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        self.record.write_bytes(self.rows)
+        for name, invalid in (("state", b"active"), ("log", START), ("status", offline),
+                              ("run/shiba-standby/ready", b"foreign\n")):
+            path = self.root / name
+            prior = path.read_bytes()
+            path.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                self.cycle("standby-result")
+            path.write_bytes(prior)
+        self.get.assert_not_called()
 
     def test_individual_wrong_history_or_mode(self):
         self.phosh_setup()

@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise station stop and restart on the installed root, optionally freezing tasks."""
 
+import contextlib
 import fcntl
 import os
 from pathlib import Path
 import re
 import resource
 import runpy
+import select
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -94,6 +98,7 @@ WATCHDOG = Path("/sys/class/watchdog/watchdog0")
 THAWED = Path("/run/shiba-phosh-thawed")
 PHOSH = {"phosh-cycle": "--wifi-resume", "phosh-power-cycle": "--wifi-resume-power"}
 REJOIN = {"phosh-rejoin": "--wifi-cycles", "phosh-power-rejoin": "--wifi-cycles-power"}
+STANDBY = ("phosh-standby", "phosh-power-standby")
 
 
 def watchdog():
@@ -158,13 +163,14 @@ def uptime():
     return milliseconds(match[1])
 
 
-def thaw_timestamp(report):
-    line, = (line for line in report.split(b"\n") if b"Thaw uptime" in line)
-    require(line.startswith(b"Thaw uptime="))
-    return milliseconds(line.removeprefix(b"Thaw uptime="))
+def thaw_timestamp(report, label=b"Thaw"):
+    marker = label + b" uptime"
+    line, = (line for line in report.split(b"\n") if marker in line)
+    require(line.startswith(marker + b"="))
+    return milliseconds(line.removeprefix(marker + b"="))
 
 
-def phosh_freeze(station, script, mode, number):
+def phosh_freeze(station, script, mode, number, breakdown):
     # The runner handles the display, storage checks and watchdog reload.
     # Pass neither the private input nor the station locks to its shell.
     idle(station, number)
@@ -180,35 +186,30 @@ def phosh_freeze(station, script, mode, number):
     require((POWER / "pm_freeze_timeout").read_text().strip() == "20000")
     require(THAWED.is_dir() and not THAWED.is_symlink())
     if timed:
-        return thaw_timestamp(result.stdout)
+        labels = (b"Thaw", b"Verified", b"Reload") if breakdown else (b"Thaw",)
+        stamps = [thaw_timestamp(result.stdout, label) for label in labels]
+        require(stamps == sorted(stamps))
+        return stamps
 
 
-def freezer_cycle(boot, station, wifi, number, locks, stream, folder, *, phosh=None):
-    # This temporary kernel cannot use B's provisioned station credential.
-    # Consume the whole USB request before interrupting the connection.
+def preflight(station, number, phosh):
     require(1 <= number <= 7 and (PORT / "freezer_test").is_file())
     require(not (POWER / "state").read_text().strip())
     attempt = station["RUN"] / "awake-attempt"
     require(not attempt.exists() and not attempt.is_symlink())
-    timed = phosh in REJOIN
     if phosh is not None:
-        if timed:
+        if phosh in REJOIN:
             require(number <= 3 and (number == 1 or phosh == "phosh-rejoin"))
-            timing = folder / "timing"
-            require(not timing.exists() and not timing.is_symlink())
         else:
             require(phosh in PHOSH and number == 1)
-        runner = folder / "freezer"
-        require(runner.is_file() and not runner.is_symlink())
-        # The SSH relay removes its temporary directory on disconnect.
-        # Acquire the whole runner before we take the station offline.
-        script = runner.read_bytes()
-        require(script)
         require(not THAWED.exists() and not THAWED.is_symlink())
     require((POWER / "pm_freeze_timeout").read_text().strip() == "20000")
     watchdog()
-    stop = (folder / "stop").read_text()
-    start = (folder / "start").read_text()
+
+
+def inputs(boot, station, wifi, stream):
+    # The trial must consume the complete request before interrupting the
+    # connection. It cannot use B's provisioned station credential.
     layout = wifi["layout"]()
     size = sum(layout.values()) + 64 * (len(layout) + 2)
     frames = stream.read(size)
@@ -216,17 +217,10 @@ def freezer_cycle(boot, station, wifi, number, locks, stream, folder, *, phosh=N
     profile = stream.read(512)
     require(0 < len(profile) < 512)
     station["validate"](profile)
+    return frames, profile
 
-    def radio(script, data):
-        # Reuse the worker's open file descriptions. The scripts verify
-        # both descriptors and reassert the two locks before touching PCI.
-        # Send TERM to the process group first so the driver's shell can
-        # restore the firmware path and clear its private staging files.
-        subprocess.run(["timeout", "--kill-after=8s", "55s", "bash", "-c",
-                        script, "shiba-freezer", *map(str, locks)],
-                       input=data, pass_fds=locks, check=True, timeout=65,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+def station_state(station, number, phosh):
     require(station["active"]() and station["ONLINE"].is_file())
     station["owned"]()
     station["guard_ssh"]()
@@ -238,41 +232,203 @@ def freezer_cycle(boot, station, wifi, number, locks, stream, folder, *, phosh=N
     log = station["run"]("dmesg")
     require(log.count(b"shiba wlan: activation complete") == number)
     require(log.count(b"task freezer cycle=") == (0 if phosh else number - 1))
-    if timed:
+    if phosh in REJOIN:
         rejoin_history(log, number)
     elif phosh is not None:
         require(not any(marker in log for marker in (
             b"phosh idle cycle=", b"phosh freezer ", b"phosh Wi-Fi restart", b"radio cycle=")))
-    station["stop"]()
-    offline(station, index)
-    radio(stop, b"")
-    if phosh is None:
-        freeze(station, number)
-    else:
-        thaw = phosh_freeze(station, script, phosh, number)
+    return index, original
+
+
+def radio(locks, script, data):
+    # Reuse the worker's open file descriptions. The scripts verify
+    # both descriptors and reassert the two locks before touching PCI.
+    # Send TERM to the process group first so the driver's shell can
+    # restore the firmware path and clear its private staging files.
+    subprocess.run(["timeout", "--kill-after=8s", "55s", "bash", "-c",
+                    script, "shiba-freezer", *map(str, locks)],
+                   input=data, pass_fds=locks, check=True, timeout=65,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_round(station, locks, number, phosh, scripts, data, *, expected=None):
+    frames, profile = data
+    timed = phosh in REJOIN
+    index, original = station_state(station, number, phosh)
+    detached = expected is not None
+    if detached:
+        require((index, original) == expected)
+    power = detached and phosh == "phosh-power-rejoin"
+    reader = side_key(scripts["keys"], power=True) if power else contextlib.nullcontext()
+    with reader:
+        station["stop"]()
+        offline(station, index)
+        radio(locks, scripts["stop"], b"")
+        if phosh is None:
+            freeze(station, number)
+        else:
+            stamps = phosh_freeze(station, scripts["freezer"], phosh, number, detached)
     if timed:
         restart = uptime()
-        require(restart >= thaw)
-    radio(start, frames)
+        require(restart >= stamps[-1])
+        stamps.append(restart)
+    radio(locks, scripts["start"], frames)
     if timed:
         activated = uptime()
         require(activated >= restart)
+        stamps.append(activated)
     if phosh is not None:
         require(not THAWED.exists() and not THAWED.is_symlink())
     require(station["identity"]() != index)
     station["launch"](profile, online=True, boot=True)
-    del profile
+    if detached:
+        station["wait_for"](station["associated"], 60)
+        associated = uptime()
+        require(associated >= activated)
+        stamps.append(associated)
     station["wait_for"](station["ready"], 60)
     if timed:
         ready = uptime()
-        require(ready >= activated)
+        require(ready >= stamps[-1])
+        stamps.append(ready)
     require(station["identity"]() != index and invocation(station) != original)
     require(station["ONLINE"].is_file() and not station["CONFIG"].exists())
     station["guard_ssh"]()
     if timed:
-        with timing.open("xb") as out:
-            os.fchmod(out.fileno(), 0o600)
-            out.write(b"%d %d %d\n" % (restart - thaw, activated - restart, ready - activated))
+        return b" ".join(str(b - a).encode() for a, b in zip(stamps, stamps[1:])) + b"\n"
+
+
+def public_script(path):
+    require(path.is_file() and not path.is_symlink())
+    data = path.read_bytes()
+    require(data and b"\0" not in data)
+    return data
+
+
+def publish(path, data):
+    with path.open("xb") as out:
+        os.fchmod(out.fileno(), 0o600)
+        out.write(data)
+
+
+def freezer_cycle(boot, station, wifi, number, locks, stream, folder, *, phosh=None):
+    preflight(station, number, phosh)
+    # The SSH relay removes its temporary directory on disconnect.
+    # Acquire all scripts before taking the station offline.
+    scripts = {name: public_script(folder / name).decode() for name in ("stop", "start")}
+    if phosh:
+        scripts["freezer"] = public_script(folder / "freezer")
+    if phosh in REJOIN:
+        timing = folder / "timing"
+        require(not timing.exists() and not timing.is_symlink())
+    result = run_round(station, locks, number, phosh, scripts, inputs(boot, station, wifi, stream))
+    if phosh in REJOIN:
+        publish(timing, result)
+
+
+@contextlib.contextmanager
+def side_key(script, *, power):
+    label, limit, option = ((b"Power", 120, "--power-only") if power else
+                            (b"Volume Up", 600, "--volume-up-only"))
+    # Keep timeout, Perl and the inhibitor in a single group so an early
+    # failure cannot leave the power key captured for the rest of the test.
+    command = ["systemd-inhibit", "--what=handle-power-key", "--mode=block", "--who=shiba-keys",
+               "--why=WiFi-resume", "timeout", "--foreground", str(limit), "perl", "-", option]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as child:
+        try:
+            child.stdin.write(script)
+            child.stdin.close()
+            require(select.select([child.stdout], [], [], 10)[0])
+            require(child.stdout.readline() == label + b" capture ready\n")
+            yield
+            require(child.wait(timeout=limit + 5) == 0)
+            require(child.stdout.read() == b"".join(label + suffix + b"\n" for suffix in
+                    (b" pressed", b" released", b" pressed and released")))
+        finally:
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+
+
+def detached_inputs(boot, station, wifi, fifo):
+    info = fifo.lstat()
+    require(stat.S_ISFIFO(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600)
+    require(info.st_uid == os.geteuid() and info.st_nlink == 1)
+
+    def expired(*_):
+        raise TimeoutError
+
+    # Bound both the blocking FIFO open and payload read if the SSH relay
+    # disappears. Close the input before advertising readiness.
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(60)
+    try:
+        with fifo.open("rb") as stream:
+            return inputs(boot, station, wifi, stream)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def check_network(station, number):
+    def counters():
+        stats = station["SYS"] / "statistics"
+        return tuple(int((stats / field).read_text()) for field in
+                     ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped"))
+
+    current = station_state(station, number, "phosh-rejoin")
+    before = counters()
+    station["run"]("resolvectl", "query", "--interface=wlan0", "github.com", timeout=15)
+    station["run"]("curl", "--interface", "wlan0", "--connect-timeout", "8", "--max-time", "15",
+                   "-fsSI", "https://github.com", timeout=18)
+    require(before == counters())
+    require(current == station_state(station, number, "phosh-rejoin"))
+    return current
+
+
+def standby(boot, station, wifi, mode, locks, folder):
+    require(mode in STANDBY)
+    # station.runtime() has already checked root ownership and /run tmpfs.
+    info = folder.lstat()
+    require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700)
+    require(info.st_uid == os.geteuid() and info.st_dev == station["RUN"].stat().st_dev)
+    ready, result = folder / "ready", folder / "result"
+    for path in (ready, result):
+        require(not path.exists() and not path.is_symlink())
+    freezer, keys = public_script(folder / "freezer"), public_script(folder / "keys")
+    rounds = [dict(freezer=freezer, keys=keys,
+                   stop=public_script(folder / f"stop{i}").decode(),
+                   start=public_script(folder / f"start{i+1}").decode()) for i in range(1, 4)]
+    data = detached_inputs(boot, station, wifi, folder / "input")
+    first = "phosh-power-rejoin" if mode == "phosh-power-standby" else "phosh-rejoin"
+    preflight(station, 1, first)
+    current = station_state(station, 1, first)
+    if first == "phosh-power-rejoin":
+        with side_key(keys, power=False):
+            publish(ready, b"power\n")
+    else:
+        publish(ready, b"timer\n")
+        time.sleep(8)
+
+    indices, services = {current[0]}, {current[1]}
+    reports = []
+    for number, scripts in enumerate(rounds, 1):
+        # The start cue may land just before PID 1 refreshes the watchdog.
+        for _ in range(8):
+            remaining = int((WATCHDOG / "timeleft").read_text())
+            if remaining >= 35:
+                break
+            require(remaining >= 30 and (WATCHDOG / "state").read_text().strip() == "active")
+            time.sleep(1)
+        phosh = first if number == 1 else "phosh-rejoin"
+        preflight(station, number, phosh)
+        reports.append(run_round(station, locks, number, phosh, scripts, data, expected=current))
+        current = check_network(station, number + 1)
+        require(current[0] not in indices and current[1] not in services)
+        indices.add(current[0])
+        services.add(current[1])
+    publish(result, b"".join(reports))
 
 
 def cycle_arguments(args):
@@ -304,6 +460,9 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if len(sys.argv) == 2:
             cycle(boot, station, wifi)
+        elif len(sys.argv) == 3 and sys.argv[2] in STANDBY:
+            standby(boot, station, wifi, sys.argv[2], (provision.fileno(), operation.fileno()),
+                    Path(__file__).parent)
         else:
             phosh, number = cycle_arguments(sys.argv[2:])
             freezer_cycle(boot, station, wifi, number,
