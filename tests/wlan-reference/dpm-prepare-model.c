@@ -94,6 +94,8 @@ enum fault {
 	MAX_DIRECT_DEPTH, BAD_DIRECT_DEPTH,
 	WAKE_IRQ, TCPM_BUSY, TCPM_RELEASE, IRQ_ENTRY, IRQ_MASK, IRQ_EXIT,
 	MASK_COUNT, EXIT_COUNT, SLOW_NOIRQ, NOIRQ_RESUME_ERR,
+	TIMER_BUDGET, TIMER_EDGES, TIMER_MISS, TIMER_RACE, TIMER_EARLY,
+	TIMER_LATE, TIMER_LATE_TASK, TIMER_REVERSED, TIMER_MASK_ERR, TIMER_MASK_COUNT,
 };
 static enum fault fault;
 static int target, attempts, depth;
@@ -137,7 +139,7 @@ static int prepare(struct device *d)
 	return d->runtime_suspended; /* Positive prepare result still needs complete. */
 }
 
-static void complete(struct device *d)
+static void complete_device(struct device *d)
 {
 	check_callback(d);
 	assert(depth && d == &units[--depth]);
@@ -263,6 +265,102 @@ static unsigned int irq_restores, noirq_suspends, noirq_resumes;
 #define pm_runtime_set_active(d) assert(irqs_masked && (d)->power.is_late_suspended)
 #define device_wakeup_arm_wake_irqs() mutex_lock(&wakes_armed)
 
+#ifdef CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST
+/* Drive the real timer callback deterministically, including the case where
+ * the waiter times out just before timer_delete_sync() joins the callback.
+ */
+struct completion { bool ready, done; };
+struct timer_list { void (*fire)(struct timer_list *); };
+static struct timer_list *active_timer;
+static enum { IDLE, SETUP, PENDING, FIRED, DELETED, DESTROYED } timer_state;
+static unsigned int masked_checks;
+static u64 clock_us;
+#define NSEC_PER_USEC 1000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define ktime_get_boottime_ns() (clock_us * NSEC_PER_USEC)
+
+static void init_completion(struct completion *c)
+{
+	*c = (struct completion){ .ready = true };
+}
+
+static void complete(struct completion *c)
+{
+	assert(c->ready && !c->done && timer_state == FIRED);
+	c->done = true;
+}
+
+static void timer_setup_on_stack(struct timer_list *t, void (*fire)(struct timer_list *), int flags)
+{
+	assert(!flags && !active_timer && timer_state == IDLE && masked_checks == 1);
+	assert(irqs_masked && tcpm_paused && !noirq_resumes && noirq_suspends == UNITS + 1);
+	active_timer = t;
+	t->fire = fire;
+	timer_state = SETUP;
+}
+
+static int mod_timer(struct timer_list *t, unsigned long expires)
+{
+	assert(t == active_timer && timer_state == SETUP && expires == jiffies + 201);
+	timer_state = PENDING;
+	return 0;
+}
+
+static void fire_timer(unsigned int elapsed_us)
+{
+	assert(timer_state == PENDING && irqs_masked && !noirq_resumes);
+	clock_us += elapsed_us;
+	timer_state = FIRED;
+	active_timer->fire(active_timer);
+}
+
+static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long limit)
+{
+	assert(c->ready && !c->done && timer_state == PENDING && limit == 500);
+	if (fault == TIMER_MISS || fault == TIMER_RACE) {
+		jiffies += limit;
+		if (fault == TIMER_MISS)
+			clock_us += 500000;
+		return 0;
+	}
+	unsigned int fired = 201000, finished = 202000;
+	if (fault == TIMER_EDGES) {
+		fired = 200000;
+		finished = 499999;
+	} else if (fault == TIMER_EARLY) {
+		fired = 199999;
+	} else if (fault == TIMER_LATE) {
+		fired = finished = 500000;
+	} else if (fault == TIMER_LATE_TASK) {
+		finished = 500000;
+	} else if (fault == TIMER_REVERSED) {
+		finished = fired - 1;
+	}
+	fire_timer(fired);
+	assert(c->done);
+	clock_us = clock_us - fired + finished;
+	jiffies += finished / 1000;
+	return 1;
+}
+
+static int timer_delete_sync(struct timer_list *t)
+{
+	assert(t == active_timer && (timer_state == PENDING || timer_state == FIRED));
+	if (fault == TIMER_RACE)
+		fire_timer(499999);
+	assert((timer_state == PENDING) == (fault == TIMER_MISS));
+	timer_state = DELETED;
+	return fault == TIMER_MISS;
+}
+
+static void timer_destroy_on_stack(struct timer_list *t)
+{
+	assert(t == active_timer && timer_state == DELETED && irqs_masked && !noirq_resumes);
+	active_timer = NULL;
+	timer_state = DESTROYED;
+}
+#endif
+
 static int shiba_tcpm_quiesce(bool hold)
 {
 	assert(!wakes_armed && !irqs_masked && !dpm_list_mtx);
@@ -278,6 +376,17 @@ static int shiba_tcpm_quiesce(bool hold)
 static int shiba_dpm_irqs(bool masked)
 {
 	assert(tcpm_paused && masked == irqs_masked && masked == wakes_armed);
+#ifdef CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST
+	if (masked && ++masked_checks == 2) {
+		assert(timer_state == DESTROYED && !noirq_resumes);
+		if (fault == TIMER_MASK_ERR)
+			return -EIO;
+		if (fault == TIMER_MASK_COUNT)
+			return 6;
+	}
+	if (masked && fault == TIMER_BUDGET)
+		jiffies += 1250; /* Exactly 750 ms left before the shared deadline. */
+#endif
 	if (fault == (masked ? IRQ_MASK : (irq_restores ? IRQ_EXIT : IRQ_ENTRY)))
 		return -EIO;
 	if ((masked && fault == MASK_COUNT) || (irq_restores && fault == EXIT_COUNT))
@@ -441,7 +550,7 @@ static bool check(void *context, bool suspended)
 static void run(enum fault f, int index, int expected)
 {
 	static const struct dev_pm_ops ops = {
-		.prepare = prepare, .complete = complete,
+		.prepare = prepare, .complete = complete_device,
 #ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
 		/* The real selector must stay closed even for a bound driver. */
 		.suspend_noirq = forbidden, .resume_noirq = forbidden,
@@ -493,6 +602,11 @@ static void run(enum fault f, int index, int expected)
 		if (f == WAKE_IRQ)
 			units[HOST].power.wakeirq = &units[HOST];
 #endif
+#ifdef CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST
+		clock_us = 10000000;
+		masked_checks = 0;
+		timer_state = IDLE;
+#endif
 		assert(held && depth == UNITS && list_empty(&dpm_list));
 		assert(shiba_dpm_mark(SHIBA_DPM_UFS, false) == -EBUSY);
 		if (f != NO_CYCLE)
@@ -515,6 +629,21 @@ static void run(enum fault f, int index, int expected)
 		}
 		if (f == WAKE_IRQ || f == TCPM_BUSY || f == IRQ_ENTRY)
 			assert(!irq_restores && !noirq_suspends);
+#endif
+#ifdef CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST
+		assert(!active_timer && (timer_state == IDLE || timer_state == DESTROYED));
+		if (f == TIMER_BUDGET || f == IRQ_MASK || f == MASK_COUNT)
+			assert(timer_state == IDLE && masked_checks == 1);
+		if (f == OK || (f >= TIMER_EDGES && f <= TIMER_MASK_COUNT)) {
+			assert(timer_state == DESTROYED && masked_checks == 2 && irq_restores == 1);
+			if (f != TIMER_MASK_ERR && f != TIMER_MASK_COUNT)
+				assert(shiba_dpm.still_masked == 7);
+			assert(shiba_dpm.timer_done.done == (f != TIMER_MISS));
+			if (!expected) {
+				assert(shiba_dpm.fired_us == (f == OK ? 201000 : 200000));
+				assert(shiba_dpm.completed_us == (f == OK ? 202000 : 499999));
+			}
+		}
 #endif
 #ifdef CONFIG_SHIBA_PHOSH_LATE_TEST
 		assert(!reading_links);
@@ -546,7 +675,9 @@ static void run(enum fault f, int index, int expected)
 		}
 		ret = shiba_dpm_finish(&units[HOST], &held, ret);
 	}
-#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+#ifdef CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST
+	assert(reports == (expected ? 0 : 7));
+#elif defined(CONFIG_SHIBA_PHOSH_NOIRQ_TEST)
 	assert(reports == (expected ? 0 : 6));
 #else
 	assert(reports == (expected ? 0 : (PINS ? 4 : 2)));
@@ -630,6 +761,19 @@ int main(void)
 		run(NOIRQ_RESUME_ERR, i, -EIO);
 	}
 	puts("DPM: noirq ordering, closed callbacks, partial rollback and IRQ restoration passed");
+#ifdef CONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST
+	run(TIMER_BUDGET, 0, -EIO);
+	run(TIMER_EDGES, 0, 0);
+	run(TIMER_MISS, 0, -EIO);
+	run(TIMER_RACE, 0, -EIO);
+	run(TIMER_EARLY, 0, -EIO);
+	run(TIMER_LATE, 0, -EIO);
+	run(TIMER_LATE_TASK, 0, -EIO);
+	run(TIMER_REVERSED, 0, -EIO);
+	run(TIMER_MASK_ERR, 0, -EIO);
+	run(TIMER_MASK_COUNT, 0, -EIO);
+	puts("DPM: timer boundaries, racing callback, mask recheck and cleanup passed");
+#endif
 #endif
 #endif
 #else

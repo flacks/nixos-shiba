@@ -206,7 +206,7 @@ def verify_stock(audit):
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
                    phosh_freezer=False, phosh_scsi=False, phosh_prepare=False, phosh_devpm=False, phosh_late=False,
-                   phosh_noirq=False,
+                   phosh_noirq=False, phosh_irq_timer=False,
                    reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
@@ -215,6 +215,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     base = (kernel / "base.config").read_bytes()
     checked_config = config
     checked_side_keys = side_keys
+    if phosh_irq_timer and not phosh_noirq:
+        raise ValueError("Unexpected v4 settings for the Phosh IRQ timer test")
     if phosh_noirq and not phosh_late:
         raise ValueError("Unexpected v4 settings for the Phosh noirq test")
     if phosh_late and not phosh_devpm:
@@ -231,7 +233,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Unexpected v4 settings for the Phosh freezer test")
         phosh = runpy.run_path(str(profile.with_name("verify-phosh-freezer.py")))
         checked_config = phosh["keys_config"](config, scsi=phosh_scsi, prepare=phosh_prepare,
-                                              devpm=phosh_devpm, late=phosh_late, noirq=phosh_noirq)
+                                              devpm=phosh_devpm, late=phosh_late, noirq=phosh_noirq,
+                                              irq_timer=phosh_irq_timer)
     if side_keys and wlan_client:
         # Validate the two GPIO settings separately, then check the standard
         # client profile. Keep both driver checks on the actual image below.
@@ -254,6 +257,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     prepare_symbols = ("dpm_prepare", "dpm_complete", "shiba_dpm_rehearse")
     cycle_symbol = "shiba_dpm_cycle"
     late_symbol = "shiba_dpm_pinctrl"
+    noirq_symbols = ("shiba_tcpm_quiesce", "shiba_dpm_irqs")
     for line in (kernel / "System.map").read_text().splitlines():
         address, kind, name = line.split()[:3]
         if name == "shiba_path_read":
@@ -264,6 +268,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Unexpected Phosh device PM symbol")
         if name == late_symbol and (kind != "T" or name in symbols):
             raise ValueError("Unexpected Phosh late PM symbol")
+        if name in noirq_symbols and (kind != "T" or name in symbols):
+            raise ValueError("Unexpected Phosh noirq symbol")
         symbols[name] = int(address, 16)
 
     def offset(name):
@@ -494,6 +500,14 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     irqs = b"shiba-dpm: irqs=%u masked=%u unmasked=%u\n"
     if raw.count(b"shiba-dpm: irqs=") != int(phosh_noirq) or (phosh_noirq and irqs not in raw):
         raise ValueError("Unexpected Phosh IRQ observation")
+    for name in noirq_symbols:
+        if (name in symbols) != phosh_noirq:
+            raise ValueError("Unexpected Phosh noirq symbol")
+        if phosh_noirq:
+            offset(name)
+    timer = b"shiba-dpm: timer_ms=%u fired_us=%u completed_us=%u still_masked=%u\n"
+    if raw.count(b"shiba-dpm: timer_ms=") != int(phosh_irq_timer) or (phosh_irq_timer and timer not in raw):
+        raise ValueError("Unexpected Phosh IRQ timer observation")
     if "pm_suspend" in symbols or "suspend_devices_and_enter" in symbols:
         raise ValueError("Unexpected device suspend")
     if ("shiba_ufs_ready_test" in symbols) != ufs_ready or (b"shiba-ufs-ready: begin=" in raw) != ufs_ready:
@@ -616,12 +630,14 @@ def write_legacy_kernel(stream, raw):
 
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, boot_wifi=False, maintenance=False, keymint=False,
              keymint_stage=False, phosh_freezer=False, phosh_scsi=False, phosh_prepare=False, phosh_devpm=False,
-             phosh_late=False, phosh_noirq=False,
+             phosh_late=False, phosh_noirq=False, phosh_irq_timer=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
              wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     if wlan_pci_test and (wlan_host or not (development_root and wlan_release_test)):
         raise ValueError("PCI discovery requires the WLAN release profile")
+    if phosh_irq_timer and (not phosh_noirq or not defer_wifi or boot_wifi):
+        raise ValueError("--phosh-irq-timer requires --defer-wifi and the Phosh noirq test")
     if phosh_noirq and (not phosh_late or not defer_wifi or boot_wifi):
         raise ValueError("--phosh-noirq requires --defer-wifi and the Phosh late PM test")
     if phosh_late and (not phosh_devpm or not defer_wifi or boot_wifi):
@@ -652,6 +668,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          phosh_freezer=phosh_freezer, phosh_scsi=phosh_scsi, phosh_prepare=phosh_prepare,
                          phosh_devpm=phosh_devpm, phosh_late=phosh_late, phosh_noirq=phosh_noirq,
+                         phosh_irq_timer=phosh_irq_timer,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
@@ -696,6 +713,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
         cmdline += " shiba.phosh_late=1"
     if phosh_noirq:
         cmdline += " shiba.phosh_noirq=1"
+    if phosh_irq_timer:
+        cmdline += " shiba.phosh_irq_timer=1"
     header = {"--header_version": "4", "--os_version": "17.0.0", "--os_patch_level": "2026-12",
               "--cmdline": cmdline.replace("shiba_trial=handheld-1", "shiba_trial=" + trial)}
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -740,6 +759,8 @@ if __name__ == "__main__":
                          help="USB-only late device suspend and early resume with Phosh (requires --defer-wifi)")
     profile.add_argument("--phosh-noirq", action="store_true",
                          help="USB-only noirq device suspend and resume with Phosh (requires --defer-wifi)")
+    profile.add_argument("--phosh-irq-timer", action="store_true",
+                         help="USB-only timer check with device IRQs masked (requires --defer-wifi)")
     profile.add_argument("--wlan-awake", action="store_true",
                          help="exercise Wi-Fi hardware restarts on the awake installed root")
     profile.add_argument("--wlan-slab", action="store_true",
@@ -814,6 +835,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.boot_wifi and not args.wlan_keys:
         parser.error("--boot-wifi requires --wlan-keys")
+    if args.phosh_irq_timer:
+        if not args.defer_wifi:
+            parser.error("--phosh-irq-timer requires --defer-wifi")
+        args.phosh_noirq = True
     if args.phosh_noirq:
         if not args.defer_wifi:
             parser.error("--phosh-noirq requires --defer-wifi")
@@ -845,7 +870,7 @@ if __name__ == "__main__":
         args.development_root = True
     if args.defer_wifi and not args.wlan_client:
         parser.error("--defer-wifi requires --wlan-client, --wlan-keys, --phosh-freezer, "
-                     "--phosh-scsi, --phosh-prepare, --phosh-devpm, --phosh-late or --phosh-noirq")
+                     "--phosh-scsi, --phosh-prepare, --phosh-devpm, --phosh-late, --phosh-noirq or --phosh-irq-timer")
     if args.wlan_msi_preflight:
         args.wlan_transport = True
     if args.wlan_slab:
@@ -866,6 +891,7 @@ if __name__ == "__main__":
     options = dict(defer_wifi=args.defer_wifi, boot_wifi=args.boot_wifi, maintenance=args.maintenance, keymint=args.keymint,
                    phosh_freezer=args.phosh_freezer, phosh_scsi=args.phosh_scsi, phosh_prepare=args.phosh_prepare,
                    phosh_devpm=args.phosh_devpm, phosh_late=args.phosh_late, phosh_noirq=args.phosh_noirq,
+                   phosh_irq_timer=args.phosh_irq_timer,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,

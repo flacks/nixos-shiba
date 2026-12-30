@@ -236,6 +236,16 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --noirq wlan-keys.config .config
     '';
   });
+  # Bound a single kernel timer wait inside the device IRQ transition.
+  stablePhoshIrqTimerKernel = stablePhoshNoirqKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-irq-timer";
+    postConfigure = old.postConfigure + ''
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-irq-timer.patch}
+      bash scripts/config --enable SHIBA_PHOSH_IRQ_TIMER_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --irq-timer wlan-keys.config .config
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

@@ -169,8 +169,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   restored runtime PM for every entry after fixing direct completion
   across sync-only device links. Two [device IRQ tests](docs/phosh.md#suspending-device-interrupts)
   each suspended and restored 14 interrupt lines. A physical tap
-  worked after resume. USB and storage stayed powered with Wi-Fi off.
-  The tests skipped driver noirq callbacks. B still disables system suspend.
+  worked after resume. Two [timer tests](docs/phosh.md#timer-delivery-with-device-interrupts-suspended)
+  then delivered a 200 ms timer with the same 14 lines suspended.
+  USB and storage stayed powered with Wi-Fi off. The tests skipped
+  driver noirq callbacks. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

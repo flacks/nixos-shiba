@@ -140,7 +140,7 @@ def prepare_scsi(kernel, work):
     shutil.copyfile(core / "shiba-scsi-pm.h", work / "shiba-scsi-pm.h")
 
 
-def prepare_dpm(kernel, work, devpm, late=False, noirq=False):
+def prepare_dpm(kernel, work, devpm, late=False, noirq=False, timer=False):
     source = (kernel / "drivers/base/power/main.c").read_text()
     functions = ["device_complete", "dpm_complete", "device_prepare", "dpm_prepare"]
     if "int shiba_dpm_finish(" in source:
@@ -157,16 +157,22 @@ def prepare_dpm(kernel, work, devpm, late=False, noirq=False):
             functions.extend(("shiba_pm_depth", "dpm_clear_superiors_direct_complete"))
         functions.extend(("device_suspend", "dpm_suspend", "device_resume", "dpm_resume"))
         if noirq:
-            # The selector has no users of ops with suspend and hibernation off.
+            # The selector ignores ops with suspend and hibernation off.
+            # The one-shot timer callback uses the shared PM state.
             declarations.extend(("#pragma GCC diagnostic push",
                                  '#pragma GCC diagnostic ignored "-Wunused-parameter"',
-                                 function(source, "pm_noirq_op"),
-                                 "#pragma GCC diagnostic pop"))
+                                 function(source, "pm_noirq_op")))
+            if timer:
+                declarations.append(function(source, "shiba_dpm_timer_fire"))
+            declarations.append("#pragma GCC diagnostic pop")
             # The noirq wrapper restores interrupts itself on partial failure.
             functions.extend(("device_resume_noirq", "dpm_noirq_resume_devices",
                               "dpm_resume_noirq", "dpm_superior_set_must_resume",
                               "device_suspend_noirq", "dpm_noirq_suspend_devices",
-                              "dpm_suspend_noirq", "shiba_dpm_noirq_cycle"))
+                              "dpm_suspend_noirq"))
+            if timer:
+                functions.append("shiba_dpm_timer_wait")
+            functions.append("shiba_dpm_noirq_cycle")
         if late:
             # dpm_suspend_late() itself invokes early resume on partial failure.
             functions.extend(("shiba_late_callback",
@@ -212,12 +218,16 @@ def main():
                 model = MODEL.with_name("dpm-prepare-model.c")
                 late = "-DCONFIG_SHIBA_PHOSH_LATE_TEST=1"
                 noirq = "-DCONFIG_SHIBA_PHOSH_NOIRQ_TEST=1"
+                timer = "-DCONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST=1"
                 if "config SHIBA_PHOSH_LATE_TEST" in config:
                     profiles.append([*profiles[-1], late])
                 if "config SHIBA_PHOSH_NOIRQ_TEST" in config:
                     profiles.append([*profiles[-1], noirq])
+                if "config SHIBA_PHOSH_IRQ_TIMER_TEST" in config:
+                    profiles.append([*profiles[-1], timer])
                 for extra in profiles:
-                    prepare_dpm(args.kernel, work, bool(extra), late in extra, noirq in extra)
+                    prepare_dpm(args.kernel, work, bool(extra), late in extra,
+                                noirq in extra, timer in extra)
                     subprocess.run([*cc, *flags, "-DCONFIG_SHIBA_PHOSH_PREPARE_TEST=1",
                                     *extra, "-I", work, "-isystem", args.kernel / "tools/include",
                                     model, "-o", binary], check=True)

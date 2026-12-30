@@ -18,6 +18,9 @@ PREPARE_FLAG = "shiba.phosh_prepare=1"
 DEVPM_FLAG = "shiba.phosh_devpm=1"
 LATE_FLAG = "shiba.phosh_late=1"
 NOIRQ_FLAG = "shiba.phosh_noirq=1"
+TIMER_FLAG = "shiba.phosh_irq_timer=1"
+TIMER_RECORD = re.compile(r"PM: shiba-dpm: timer_ms=200 fired_us=([1-9][0-9]{5}) "
+                          r"completed_us=([1-9][0-9]{5}) still_masked=([1-9][0-9]{0,4})")
 NOIRQ_RECORD = re.compile(r"PM: shiba-dpm: noirq=([1-9][0-9]{0,4}) restored=([1-9][0-9]{0,4}) "
                           r"suspend_noirq=0 resume_noirq=0")
 IRQ_RECORD = re.compile(r"PM: shiba-dpm: irqs=([1-9][0-9]{0,4}) masked=([1-9][0-9]{0,4}) "
@@ -56,7 +59,7 @@ def require(condition, reason):
         raise Rejected(reason)
 
 
-def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False):
+def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -73,11 +76,12 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
+    noirq = noirq or irq_timer
     late = late or noirq
     devpm = devpm or late
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
-                           (NOIRQ_FLAG, noirq)):
+                           (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
@@ -158,17 +162,19 @@ def watchdog(lines, begin, thaw, cl0):
                 watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
 
 
-def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False):
+def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False):
+    noirq = noirq or irq_timer
     late = late or noirq
     devpm = devpm or late
     prepare = prepare or devpm
     scsi = scsi or prepare
-    lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late, noirq=noirq)
+    lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
+                      noirq=noirq, irq_timer=irq_timer)
     require(not any(FAILURE.search(line) for line in lines if line != HANDOFF),
             "Unexpected kernel or radio event")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
-    require(len(records) == 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq and records[0][0] > cmd,
-            "Missing or repeated freezer records")
+    expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + irq_timer
+    require(len(records) == expected and records[0][0] > cmd, "Missing or repeated freezer records")
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
             "Error during storage or task freeze")
@@ -204,6 +210,13 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
             dpm[f"cl0_{phase}_s"] = seconds
         require(45 <= dpm["cl0_resume_s"] <= dpm["cl0_suspend_s"] <= 60,
                 "Invalid CL0 callback countdown")
+        if irq_timer:
+            match = TIMER_RECORD.fullmatch(take())
+            require(match, "Missing or malformed IRQ timer report")
+            fired, completed, still_masked = map(int, match.groups())
+            require(200000 <= fired <= completed < 500000, "Invalid timer callback or completion time")
+            dpm.update(dpm_timer_ms=200, dpm_fired_us=fired, dpm_completed_us=completed,
+                       dpm_still_masked=still_masked)
         if noirq:
             match = NOIRQ_RECORD.fullmatch(take())
             require(match, "Missing IRQ-only device report or unexpected driver callback")
@@ -213,6 +226,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
             require(match, "Missing IRQ suspension report")
             irqs, masked, unmasked = map(int, match.groups())
             require(3 <= irqs == masked == unmasked <= 65535, "Incomplete IRQ restoration")
+            require(not irq_timer or still_masked == masked, "IRQ count changed during timer wait")
             dpm.update(dpm_noirq=entered, dpm_restored=returned, dpm_suspend_noirq=0,
                        dpm_resume_noirq=0, dpm_irqs=irqs, dpm_masked=masked, dpm_unmasked=unmasked)
         if late:
@@ -284,11 +298,12 @@ if __name__ == "__main__":
     profile.add_argument("--devpm", action="store_true", help="Require synchronous device suspend and resume")
     profile.add_argument("--late", action="store_true", help="Require late suspend and early resume")
     profile.add_argument("--noirq", action="store_true", help="Require the IRQ-only noirq walk")
+    profile.add_argument("--irq-timer", action="store_true", help="Require timer delivery with device IRQs suspended")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
         print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare,
-                                devpm=args.devpm, late=args.late, noirq=args.noirq),
+                                devpm=args.devpm, late=args.late, noirq=args.noirq, irq_timer=args.irq_timer),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

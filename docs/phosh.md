@@ -901,6 +901,82 @@ and all 36 saved boot ranges matched the baseline. System sleep,
 wake events during the noirq pass and sleep current remain untested
 on this profile.
 
+### Timer delivery with device interrupts suspended
+
+Use this temporary USB profile after the immediate noirq test passes.
+It checks whether a kernel timer can run and release a waiting task
+before Linux restores device interrupts. The CPU timer keeps running.
+System sleep, driver noirq callbacks and Wi-Fi stay disabled.
+
+Use the same private inputs, host tests and fresh USB connection as for
+the preceding test. Leave both USB-Cereal leads attached. Build and
+check the timer image separately.
+
+```bash
+set -euo pipefail
+umask 077
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshIrqTimerKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-irq-timer "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-irq-timer --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-irq-timer.img"
+```
+
+After verifying the temporary boot, run once over the paired USB link.
+Wait for the watchdog reload before checking the serial capture.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --irq-timer' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --irq-timer "$capture"
+```
+
+The PM core requires more than 750 ms left on its two-second deadline
+before arming the timer. The test adds one tick to the 200 ms request
+to account for a partly elapsed tick. The callback records boot time
+and signals a completion. The waiter has a separate 500 ms timeout.
+It synchronously drains the timer even on timeout, checks the suspended
+IRQ count again, then lets Linux restore device interrupts.
+
+Both times in the report start just before arming the timer.
+`fired_us` measures callback delivery and `completed_us` includes
+the waiter's return and timer cleanup. Require
+`200000 <= fired_us <= completed_us < 500000`. The two suspended
+IRQ counts must match the counts before entry and after resume.
+Follow the same storage, USB, Phosh and slot B recovery checks as above.
+
+#### Timer results on December 29
+
+Two USB boots with the
+[Linux timer changes](https://git.4ray.co/jean/linux-shiba/commit/af2ce284ff32e7e8ca6c6ef87b68cc9b5df1a51f)
+delivered the callback and resumed the waiting task on the encrypted
+Phosh root. Linux counted 14 device IRQs before suspension, at both
+checks around the wait and after resume.
+
+| Boot | Callback | Wait and cleanup | Prepared / completed | Direct / restored | Noirq / restored |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 204.105 ms | 204.113 ms | 709 / 709 | 284 / 284 | 425 / 425 |
+| Repeat | 204.690 ms | 204.708 ms | 708 / 708 | 283 / 283 | 425 / 425 |
+
+Both runs resumed seven SCSI units and recorded zero UFS commands
+during the freeze. Direct reads verified the data written before and
+after the test. The host kept its USB device number and interface index.
+The 1 MiB USB SSH echoes matched. PID 1 reloaded the watchdog.
+The Phosh lock timer advanced and the shell and keyboard kept their
+processes. Both runs were unattended.
+
+Both normal returns to B restored automatic unlock, Phosh, USB and
+Wi-Fi. DNS and HTTPS passed over Wi-Fi. Both slot records and all
+36 saved boot ranges matched.
+
+This verifies timer delivery with device IRQs suspended. The test
+uses a completion to release the waiting task. It leaves the kernel's
+suspend-to-idle wait loop, driver noirq callbacks and sleep current
+for separate tests.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where
