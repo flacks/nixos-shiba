@@ -116,6 +116,8 @@ dd() {
 }
 sync() {
     echo sync >>ops
+    if [[ $MODE == stale-at-trigger ]]; then echo 'shiba-wlan-host 13120000.pcie: phosh idle cycle=2 begin' >>kernel-log; fi
+    if [[ $MODE == idle-at-trigger ]]; then echo 0 >"$port/ram_idle"; fi
     if [[ $MODE == async-at-trigger ]]; then echo 1 >./sys/power/pm_async; fi
     if [[ $MODE == detached-at-trigger ]]; then echo default >./sys/class/udc/11210000.usb/state; fi
     if [[ $MODE == alert-at-trigger ]]; then echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link; fi
@@ -138,15 +140,18 @@ mkdir() {
     command mkdir "$@"
 }
 printf() {
+    if [[ $1 == '20000\n' && -e ./proc/uptime ]]; then
+        echo '1240.02 3999.01' >./proc/uptime
+    fi
     if [[ $1 == 'Watchdog seconds before='* && ( $thaw_wifi == 1 || $wifi_resume == 1 ) &&
-          $(<cycles) == $'1\n2\n3' ]]; then
+          $(<cycles) == "$MODEL_CYCLES" ]]; then
         : >checked
         # Change the system after the last cycle, before handing off to Wi-Fi.
         case $MODE in
             final-pci) echo busy >./sys/bus/pci/devices/other ;;
             final-scsi) echo offline >./sys/bus/scsi/devices/0:0:0:49488/state ;;
             final-ext4) echo 1 >./sys/fs/ext4/dm-0/errors_count ;;
-            final-idle) echo 2 >"$port/ram_idle" ;;
+            final-idle) echo 0 >"$port/ram_idle" ;;
             final-attempt) echo busy >./run/shiba-station/awake-attempt ;;
             final-power) echo '34: 12 0 0 0 0 0 0 0 0 gpio-keys: KEY_POWER' >./proc/interrupts ;;
         esac
@@ -205,6 +210,13 @@ printf() {
             extra-after) ln -s 11210000.usb ./sys/class/udc/extra ;;
             alert-after) echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link ;;
         esac
+        if [[ $MODEL_CYCLES != $'1\n2\n3' ]]; then
+            case $MODE in
+                first-bad-uptime) echo '1234.5 3456.78' >./proc/uptime ;;
+                first-no-uptime) : ;;
+                *) echo '1234.56 3456.78' >./proc/uptime ;;
+            esac
+        fi
     fi
     builtin printf "$@"
 }
@@ -243,10 +255,38 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
+def prior_wakes(number, power, mode):
+    """Model completed earlier invocations on the same boot, each followed by a restart."""
+    log = []
+    for n in range(1, number):
+        key = power and n == 1 or mode == "prior-second-key" and n == 2
+        elapsed = 3500000 if key else 7010000
+        log.extend([
+            f"shiba-wlan-host 13120000.pcie: phosh idle cycle={n} begin",
+            f"PM: shiba-dpm: power_irq=34 entered=1 fallback={int(not key)} returned_us={elapsed} masked=13",
+            "shiba-wlan-host 13120000.pcie: phosh Wi-Fi restart after thaw",
+        ])
+    if mode == "prior-missing":
+        del log[:3]
+    if mode == "prior-duplicate":
+        log.extend(log[-3:])
+    if mode == "prior-no-restart":
+        log.pop()
+    if mode == "prior-out-of-order":
+        log[-1], log[-2] = log[-2], log[-1]
+    if mode == "prior-irq":
+        log[1] = log[1].replace("power_irq=34", "power_irq=33")
+    if mode == "prior-time":
+        log[1] = re.sub(r"returned_us=\d+", "returned_us=249999", log[1])
+    if mode == "prior-source":
+        log[1] = log[1].replace("fallback=0", "fallback=2")
+    return "".join(line + "\n" for line in log)
+
+
 def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
          irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
-         thaw_wifi=False, wifi_resume=False, wifi_resume_power=False):
-    wifi_resume = wifi_resume or wifi_resume_power
+         thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False):
+    wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power_wake = power_wake or idle_cycles
@@ -383,6 +423,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_wifi_resume=0" if mode == "wrong-resume-tag" else " shiba.phosh_wifi_resume=1"
     if mode == "duplicate-resume-tag":
         cmd += " shiba.phosh_wifi_resume=1"
+    if wifi_cycle and mode != "missing-round-config" or mode == "unexpected-round-config":
+        config.append("SHIBA_PHOSH_WIFI_CYCLES_TEST")
+    if mode == "duplicate-round-config":
+        config.append("SHIBA_PHOSH_WIFI_CYCLES_TEST")
+    if wifi_cycle and mode != "missing-round-tag" or mode == "unexpected-round-tag":
+        cmd += " shiba.phosh_wifi_cycles=0" if mode == "wrong-round-tag" else " shiba.phosh_wifi_cycles=1"
+    if mode == "duplicate-round-tag":
+        cmd += " shiba.phosh_wifi_cycles=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
@@ -399,7 +447,11 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             (root / port / "driver").symlink_to(root if mode == "other-host" else driver)
         if mode != "no-override":
             files[port / "driver_override"] = "shiba-wlan-host\n"
-        files[port / "ram_idle"] = "0\n" if mode == "host-busy" else "1\n"
+        files[port / "ram_idle"] = "0\n" if mode == "host-busy" else f"{wifi_cycle or 1}\n"
+        if mode == "stale-idle":
+            files[port / "ram_idle"] = "1\n"
+        if mode == "wrong-round-config":
+            files["proc/config.gz"] = files["proc/config.gz"].replace("WIFI_CYCLES_TEST=y", "WIFI_CYCLES_TEST=m")
         if mode == "stale-attempt":
             files["run/shiba-station/awake-attempt"] = "started\n"
         if mode == "stale-ifindex":
@@ -447,6 +499,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             irq = 35 if mode == "mismatched-irq" else 34
             files["proc/interrupts"] = f"{irq}: 3 0 0 0 0 0 0 0 4 gpio-keys: KEY_POWER\n"
             files["kernel-log"] = "PM: unrelated message\n"
+            if wifi_cycle:
+                files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode)
             if mode == "stale-report":
                 files["kernel-log"] += "PM: shiba-dpm: power_irq=34 entered=1 fallback=0 returned_us=3500000 masked=13\n"
         if mode == "stale-msi":
@@ -483,6 +537,16 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             else ["--irq-timer"] if irq_timer else ["--noirq"] if noirq
             else ["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
             else ["--scsi"] if scsi else [])
+    if wifi_cycle:
+        args = ["--wifi-cycles-power" if wifi_resume_power else "--wifi-cycles", str(wifi_cycle)]
+        if mode == "missing-number":
+            args.pop()
+        if mode == "extra-number":
+            args.append("1")
+        if mode.startswith("invalid-number-"):
+            args[1] = mode.removeprefix("invalid-number-")
+    if mode == "round-on-resume":
+        args = ["--wifi-cycles", "1"]
     if mode == "mixed":
         args.append("--scsi")
     if mode == "mixed-pcie":
@@ -497,12 +561,18 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         args = ["--wifi-resume"]
     if mode == "cycles-on-resume":
         args = ["--idle-cycles"]
+    cycles = [str(wifi_cycle)] if wifi_cycle else ["1", "2", "3"]
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
                           env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode,
+                               "MODEL_CYCLES": "\n".join(cycles),
                                "MODEL_POWER": str(int(wifi_resume_power))},
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
     assert proc.returncode == {"failure": 73, "second-error": 73, "pcie-start": 73,
                                "pcie-stop": 73, "final-mkdir": 73, "success": 0}.get(mode, 1), (mode, proc)
+    if wifi_cycle and mode == "success":
+        assert proc.stdout.count("Thaw uptime=") == 1 and proc.stdout.endswith("\nThaw uptime=1234.56\n")
+    else:
+        assert "Thaw uptime=" not in proc.stdout
     assert (root / LIMIT).read_text() == "20000\n"
     triggered = mode in ("success", "lost-after", "async-after", "detached-after", "speed-after", "extra-after",
                          "alert-after")
@@ -533,15 +603,19 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         second = mode.startswith("second-") and mode not in ("second-alert", "second-usb")
         third = mode in ("third-watchdog", "third-early")
         final = mode.startswith("final-")
-        count = 3 if mode == "success" or pcie_run or final or third else 2 if second else int(first or triggered)
-        assert (root / "cycles").read_text().splitlines() == ["1", "2", "3"][:count], (mode, proc)
-        endpoint = "" if not count or mode == "second-error" else f"freeze-{count}\n"
+        if wifi_cycle:
+            count = int(triggered or final or first or second or third)
+            completed = int(mode == "success" or final)
+        else:
+            count = 3 if mode == "success" or pcie_run or final or third else 2 if second else int(first or triggered)
+            completed = 3 if mode == "success" or pcie_run or final else 2 if third else int(second)
+        assert (root / "cycles").read_text().splitlines() == cycles[:count], (mode, proc)
+        endpoint = "" if not count or mode == "second-error" else f"freeze-{cycles[count-1]}\n"
         if mode == "missing-endpoint":
             assert not (root / ENDPOINT).exists()
         else:
             assert (root / ENDPOINT).read_text() == endpoint
-        assert proc.stdout.count("Watchdog seconds before=59 after=50 reloaded=59") == (
-            3 if mode == "success" or pcie_run or final else 2 if third else int(second))
+        assert proc.stdout.count("Watchdog seconds before=59 after=50 reloaded=59") == completed
         if final or third:
             assert (root / "ops").read_text().splitlines().count("ready") == int(mode == "final-mkdir")
             return
@@ -563,7 +637,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             expected = ["probe"]
         elif mode in ("stale-feed", "stuck-high", "relock", "stuck-dark"):
             expected = ["probe", "write before", "read before", "light"]
-        elif mode == "no-blank":
+        elif mode in ("no-blank", "idle-at-trigger", "stale-at-trigger"):
             expected = ["probe", "write before", "read before", "light", "sync", "blank", "light"]
         elif "sync" in expected:
             expected.insert(expected.index("sync"), "light")
@@ -572,7 +646,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
                 expected.insert(i, "blank")
                 expected.insert(i + 2, "light")
     if idle_cycles and mode == "success":
-        expected = ["probe"] + expected[1:] * 3
+        expected = ["probe"] + expected[1:] * len(cycles)
         if thaw_wifi or wifi_resume:
             expected.append("ready")
         elif thaw_pcie:
@@ -633,9 +707,31 @@ resume_only = ("missing-resume-tag", "wrong-resume-tag", "duplicate-resume-tag",
                "has-wlan", "has-dhd", "second-idle", "final-idle", "final-attempt", "stale-ifindex",
                "stale-msi", "missing-endpoint", "stale-report", "mismatched-irq", "dmesg-error",
                "first-wrong-irq", "first-not-entered", "first-missing", "first-duplicate", "first-cycle",
-               "second-key", "third-early", "final-power")
+               "second-key", "third-early", "final-power",
+               "unexpected-round-tag", "unexpected-round-config", "round-on-resume")
 physical_only = ("mixed-resume", "first-timeout", "first-no-edge", "first-one-edge", "first-extra-edge",
                  "first-short", "first-late")
+round_only = ("missing-round-tag", "wrong-round-tag", "duplicate-round-tag", "missing-round-config",
+              "wrong-round-config", "duplicate-round-config", "missing-number", "extra-number",
+              "invalid-number-", "invalid-number-01", "invalid-number-0", "invalid-number-4",
+              "invalid-number--1", "invalid-number-2+1", "mixed-resume", "resume-on-wifi",
+              "missing-resume-tag", "missing-resume-config", "missing-awake", "existing-thawed",
+              "symlink-thawed", "zero-time", "inhibitor", "stale-report", "failure",
+              "first-bad-uptime", "first-no-uptime")
+for number, key, prior, cases in (
+        (1, False, False, round_only + ("first-key", "first-extra-edge")),
+        (1, True, False, physical_only + ("missing-number", "extra-number", "final-power")),
+        (2, False, False, ("prior-missing", "prior-no-restart", "prior-time", "stale-at-trigger",
+                           "idle-at-trigger", "second-error", "second-idle", "second-key", "second-power")),
+        (2, False, True, ("prior-source", "prior-irq", "prior-time", "prior-out-of-order", "prior-duplicate")),
+        (3, False, False, ("prior-second-key", "stale-idle", "third-early", "final-idle", "final-lock")),
+        (3, False, True, ("prior-second-key", "final-desktop", "final-mkdir", "final-power")),
+        (2, True, False, ("key-after-first",)),
+        (3, True, False, ("key-after-first",))):
+    for mode in cases if key and number > 1 else ("success", *cases):
+        with tempfile.TemporaryDirectory() as tmp:
+            test(mode, Path(tmp), wifi_cycle=number, wifi_resume_power=key, prior_power=prior)
+
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
@@ -652,4 +748,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified fourteen profiles, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified sixteen profiles, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")

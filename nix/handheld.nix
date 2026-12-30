@@ -312,6 +312,20 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --wifi-resume wlan-keys.config .config
     '';
   });
+  # Match one verified radio stop and restart to each numbered idle cycle.
+  stablePhoshWifiCyclesKernel = stablePhoshWifiResumeKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-cycles";
+    postConfigure = old.postConfigure + ''
+      cp .config wifi-resume.config
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wifi-cycles.patch}
+      bash scripts/config --enable SHIBA_PHOSH_WIFI_CYCLES_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y .config
+      grep '^CONFIG_' wifi-resume.config > resume.enabled
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y > cycles.enabled
+      cmp resume.enabled cycles.enabled
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

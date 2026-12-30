@@ -18,15 +18,22 @@ thaw_pcie=0
 thaw_wifi=0
 wifi_resume=0
 wifi_resume_power=0
+wifi_cycle=
 power_irq=
 if (($#)); then
-    [[ $# == 1 ]]
+    if [[ $1 == --wifi-cycles || $1 == --wifi-cycles-power ]]; then
+        [[ $# == 2 && $2 =~ ^[123]$ ]]
+        [[ $1 == --wifi-cycles || $2 == 1 ]]
+        wifi_cycle=$2
+    else
+        [[ $# == 1 ]]
+    fi
     case $1 in
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
-        --idle-cycles|--wifi-resume|--wifi-resume-power)
-            if [[ $1 == --wifi-resume-power ]]; then wifi_resume_power=1; fi
-            if [[ $1 == --wifi-resume || $1 == --wifi-resume-power ]]; then wifi_resume=1; fi
+        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power)
+            if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
+            if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
         --power-wake) power_wake=1 ;&
         --idle-loop) idle_loop=1 ;&
@@ -39,6 +46,7 @@ if (($#)); then
         *) exit 1 ;;
     esac
 fi
+first_cycle=${wifi_cycle:-1}
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.phosh_freezer=') == shiba.phosh_freezer=1 ]]
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
 grep -Fw 'systemd.mask=shiba-wifi-boot.service' /proc/cmdline >/dev/null
@@ -134,6 +142,13 @@ elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_resume(=|$)' >/dev
      grep -Eq '^CONFIG_(SHIBA_PHOSH_WIFI_RESUME_TEST|SHIBA_WLAN_AWAKE_TEST)=' <<<"$config"; then
     exit 1
 fi
+if [[ -n $wifi_cycle ]]; then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)') == shiba.phosh_wifi_cycles=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=' <<<"$config"; then
+    exit 1
+fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
     grep -Fxq "CONFIG_$setting=y" <<<"$config"
 done
@@ -211,22 +226,30 @@ power_count() {
 # Check each numbered wake against the physical IRQ. A press after the
 # fallback can increment the IRQ count without having woken the system.
 wifi_wakes() {
-    dmesg --kernel --notime --color=never | awk -v irq="$power_irq" -v expected="$1" -v key="$wifi_resume_power" '
+    dmesg --kernel --notime --color=never | awk -v irq="$power_irq" -v expected="$1" \
+        -v key="$wifi_resume_power" -v prior="$((first_cycle-1))" '
         /phosh idle cycle=/ {
-            if (started != seen) bad=1
+            if (started != seen || (prior && restarts != started)) bad=1
             started++
             if ($0 != "shiba-wlan-host 13120000.pcie: phosh idle cycle=" started " begin") bad=1
         }
         /shiba-dpm: power_irq=/ {
             seen++
             timer=!(key && seen==1)
+            # The first invocation may have requested either wake source.
+            if (prior && seen==1) timer=($5=="fallback=1")
             if (started!=seen || NF!=7 || $1!="PM:" || $2!="shiba-dpm:" ||
                 $3!="power_irq=" irq || $4!="entered=1" || $5!="fallback=" timer ||
                 $6!~/^returned_us=[1-9][0-9]*$/ || $7!="masked=13") bad=1
             split($6, t, "=")
             if (timer ? (t[2]<7000000 || t[2]>=7500000) : (t[2]<250000 || t[2]>=7000000)) bad=1
         }
-        END {exit bad || started!=expected || seen!=expected}'
+        /phosh Wi-Fi restart/ {
+            restarts++
+            if (restarts!=seen || seen!=started ||
+                $0!="shiba-wlan-host 13120000.pcie: phosh Wi-Fi restart after thaw") bad=1
+        }
+        END {exit bad || started!=expected || seen!=expected || restarts!=prior}'
 }
 scsi_inventory() {
     local bus=/sys/bus/scsi class=/sys/class/scsi_disk lun dev disk
@@ -278,7 +301,7 @@ guard() {
     if ((wifi_resume)); then
         [[ $port/driver -ef $driver && $(<"$port/driver_override") == shiba-wlan-host ]]
         [[ ! -e /sys/bus/pci/drivers/pcieh && ! -e /run/shiba-station/awake-attempt ]]
-        [[ ! -e /run/shiba-station/ifindex && $(<"$port/ram_idle") == 1 ]]
+        [[ ! -e /run/shiba-station/ifindex && $(<"$port/ram_idle") == "$first_cycle" ]]
         awk '/shiba-wlan-msi/ {exit 1}' /proc/interrupts
     fi
     [[ -d /sys/bus/pci/devices ]]
@@ -342,7 +365,7 @@ initial=$(desktop)
 if ((idle_cycles)); then
     expected_power=$(power_count)
     if ((wifi_resume)); then
-        wifi_wakes 0
+        wifi_wakes "$((first_cycle-1))"
     fi
 fi
 dir=$(mktemp -d /var/tmp/shiba-freezer.XXXXXXXX)
@@ -427,6 +450,11 @@ run_cycle() {
         panel_mode 3
         devpm_link
     fi
+    if [[ -n $wifi_cycle ]]; then
+        # Reject stale or newly interleaved activity during watchdog preflight.
+        wifi_wakes "$((cycle-1))"
+        [[ $(<"$port/ram_idle") == "$cycle" ]]
+    fi
     if ((idle_cycles)); then
         cycle_guard
     fi
@@ -436,7 +464,11 @@ run_cycle() {
     restore=1
     printf '2000\n' >"$limit"
     [[ $(<"$limit") == 2000 ]]
-    if ((idle_cycles)); then
+    if [[ -n $wifi_cycle ]]; then
+        printf 'freeze-%d\n' "$cycle" >"$endpoint"
+        read -r thaw_uptime _ </proc/uptime
+        [[ $thaw_uptime =~ ^[0-9]+\.[0-9]{2}$ ]]
+    elif ((idle_cycles)); then
         printf 'freeze-%d\n' "$cycle" >"$endpoint"
     else
         printf 'freeze\n' >"$endpoint"
@@ -543,8 +575,8 @@ pcie_cold_check() {
 
 # Keep the same driver binding, lock timestamp and process identities.
 # Stop on any failure, including a failed proof of recovery after thaw.
-run_cycle 1
-if ((idle_cycles)); then
+run_cycle "$first_cycle"
+if ((idle_cycles)) && [[ -z $wifi_cycle ]]; then
     run_cycle 2
     run_cycle 3
 fi
@@ -557,6 +589,9 @@ if ((thaw_wifi || wifi_resume)); then
     check_lock
     [[ $(desktop) == "$initial" ]]
     mkdir -m700 /run/shiba-phosh-thawed
+    if [[ -n $wifi_cycle ]]; then
+        printf 'Thaw uptime=%s\n' "$thaw_uptime"
+    fi
 elif ((thaw_pcie)); then
     pcie_cold_check
 fi

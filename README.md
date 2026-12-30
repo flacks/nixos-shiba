@@ -190,6 +190,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   traffic after rejoining. A [temporary service on the Pixel](docs/phosh.md#letting-the-pixel-restart-wi-fi-after-phosh-idle)
   then managed shutdown and rejoin itself. It passed both a timer
   control and a physical Power wake followed by two timed wakes.
+  The [per-wake Wi-Fi test](docs/phosh.md#rejoining-wi-fi-after-each-phosh-wake)
+  restored association and IPv4 after each of six wakes across two
+  USB boots. All six connections passed two-way traffic, DNS and HTTPS.
   USB and storage stayed powered, and the tests skipped driver noirq
   callbacks. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

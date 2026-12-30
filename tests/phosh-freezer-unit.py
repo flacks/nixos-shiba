@@ -92,6 +92,7 @@ CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
 THAW_FLAG = "shiba.phosh_thaw_pcie=1"
 WIFI_FLAG = "shiba.phosh_thaw_wifi=1"
 RESUME_FLAG = "shiba.phosh_wifi_resume=1"
+WIFI_CYCLES_FLAG = "shiba.phosh_wifi_cycles=1"
 CYCLE = "shiba-wlan-host 13120000.pcie: phosh idle cycle="
 
 
@@ -167,20 +168,30 @@ PME = "shiba-wlan-pcie: station endpoint PME acknowledged cycle="
 
 
 def radio(n):
-    packets = [line.replace("3456", "8192") if n == 2 else line for line in PACKETS]
+    maps = (3456, 8192, 11111, 12000)[n - 1]
+    packets = [line.replace("3456", str(maps)) for line in PACKETS]
     return START + packets + [
         "shiba wlan: radio released", PCIE[-2],
         f"shiba-wlan-host 13120000.pcie: radio cycle={n} irq=1 drained=1 restored=1",
     ]
 
 
-def resume_run(*power_cycles):
+def resume_run(*power_cycles, each=False):
     cycles = idle_runs(*power_cycles)
-    return [BANNER, cycles[1] + " " + RESUME_FLAG, cycles[2]] + radio(1) + cycles[3:] + RESTART + radio(2)
+    command = cycles[1] + " " + RESUME_FLAG
+    if each:
+        command += " " + WIFI_CYCLES_FLAG
+        for number in (2, 3):
+            # After the fresh PID 1 feed and before the next timeleft sample.
+            at = cycles.index(f"{CYCLE}{number} begin") - 1
+            cycles[at:at] = RESTART + radio(number)
+    return [BANNER, command, cycles[2]] + radio(1) + cycles[3:] + RESTART + radio(4 if each else 2)
 
 
 WIFI_RESUME = resume_run()
 WIFI_RESUME_POWER = resume_run(1)
+WIFI_CYCLES = resume_run(each=True)
+WIFI_CYCLES_POWER = resume_run(1, each=True)
 
 
 def capture(lines):
@@ -278,17 +289,29 @@ resume_good = dict(cycles_good, wifi_resume=dict(cold_starts=1, restarts=1, acti
 assert report(capture(WIFI_RESUME), wifi_resume=True) == resume_good
 resume_power_good = dict(resume_good, cycles=[dict(power_good, cycle=1), *cycles_good["cycles"][1:]])
 assert report(capture(WIFI_RESUME_POWER), wifi_resume_power=True) == resume_power_good
+four_radios = dict(cold_starts=1, restarts=3, activations=4, country_checks=4, radio_releases=4,
+                   msi_restores=4, dma_maps=[3456, 8192, 11111, 12000], pme_acks=0)
+wifi_cycles_good = dict(cycles_good, wifi_resume=four_radios)
+wifi_cycles_power_good = dict(resume_power_good, wifi_resume=four_radios)
+assert report(capture(WIFI_CYCLES), wifi_cycles=True) == wifi_cycles_good
+assert report(capture(WIFI_CYCLES_POWER), wifi_cycles_power=True) == wifi_cycles_power_good
 reject(WIFI_RESUME_POWER, wifi_resume_power=True, wifi_resume=True)
 reject(WIFI_RESUME_POWER, wifi_resume_power=True, power_wake=True)
+reject(WIFI_CYCLES, wifi_cycles=True, wifi_resume=True)
+reject(WIFI_CYCLES_POWER, wifi_cycles_power=True, wifi_cycles=True)
+reject(WIFI_CYCLES_POWER, wifi_cycles_power=True, power_wake=True)
 for keys in ((2,), (3,), (1, 2), (1, 3), (2, 3), (1, 2, 3)):
     reject(resume_run(*keys), wifi_resume_power=True)
     reject(resume_run(*keys), wifi_resume=True)
+    reject(resume_run(*keys, each=True), wifi_cycles_power=True)
+    reject(resume_run(*keys, each=True), wifi_cycles=True)
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
             (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
             (dict(power_wake=True), POWER), (dict(power_timeout=True), TIMEOUT),
             (dict(idle_cycles=True), CYCLES), (dict(thaw_pcie=True), THAW), (dict(thaw_wifi=True), WIFI),
-            (dict(wifi_resume=True), WIFI_RESUME), (dict(wifi_resume_power=True), WIFI_RESUME_POWER)]
+            (dict(wifi_resume=True), WIFI_RESUME), (dict(wifi_resume_power=True), WIFI_RESUME_POWER),
+            (dict(wifi_cycles=True), WIFI_CYCLES), (dict(wifi_cycles_power=True), WIFI_CYCLES_POWER)]
 for profile, run in profiles:
     for event in (*ACTIVATION, "DHD: starting firmware",
                   "shiba-wlan-host 13120000.pcie: radio cycle=1 irq=1 drained=1 restored=1"):
@@ -305,7 +328,7 @@ for profile, run in profiles:
         reject(run[:i] + run[i + 1:], **profile)
         reject(run[:i + 1] + run[i:], **profile)
         # The first PID 1 reload can interleave with radio setup.
-        if i and not ((run is WIFI_RESUME or run is WIFI_RESUME_POWER) and i == 3):
+        if i and not (i == 3 and RESUME_FLAG in run[1].split()):
             reject(run[:i - 1] + [run[i], run[i - 1]] + run[i + 1:], **profile)
 for bad in ("shiba.phosh_scsi=0", SCSI_FLAG + " " + SCSI_FLAG, SCSI_FLAG + "0", "shiba.phosh_scsi"):
     reject([BANNER, CMD + " " + bad] + SCSI[2:], scsi=True)
@@ -505,6 +528,31 @@ first = WIFI_RESUME[:3]
 second = RESTART + radio(2)
 reject(first + CYCLES[3:starts[1]] + radio(1) + CYCLES[starts[1]:] + second, wifi_resume=True)
 reject(first + radio(1) + CYCLES[3:-1] + second + CYCLES[-1:], wifi_resume=True)
+for flag in ("", "shiba.phosh_wifi_cycles", "shiba.phosh_wifi_cycles=0", WIFI_CYCLES_FLAG + " " + WIFI_CYCLES_FLAG):
+    reject([BANNER, WIFI_CYCLES[1].replace(WIFI_CYCLES_FLAG, flag)] + WIFI_CYCLES[2:], wifi_cycles=True)
+reject([BANNER, WIFI_CYCLES[1].replace(RESUME_FLAG, "")] + WIFI_CYCLES[2:], wifi_cycles=True)
+with_pme = WIFI_CYCLES.copy()
+for number in (1, 2, 3, 4):
+    stop = WIFI_CYCLES.index(radio(number)[-1])
+    for old, new in (("drained=1", "drained=0"), (f"cycle={number}", f"cycle={number + 1}"),
+                     ("unmaps=", "unmaps=0"), ("posted=79", "posted=78"), ("restored=1", "restored=0")):
+        changed = WIFI_CYCLES.copy()
+        block = slice(stop - len(radio(number)) + 1, stop + 1)
+        changed[block] = [s.replace(old, new) for s in changed[block]]
+        assert changed != WIFI_CYCLES
+        reject(changed, wifi_cycles=True)
+    with_pme.insert(with_pme.index(radio(number)[-1]) - 2, PME + str(number))
+    reject(WIFI_CYCLES[:stop - 2] + [PME + str(number + 1)] + WIFI_CYCLES[stop - 2:], wifi_cycles=True)
+    if number > 1:
+        start = stop - len(radio(number)) - len(RESTART) + 1
+        assert WIFI_CYCLES[start] == RESTART[0]
+        # An intact restart cannot come before the PID 1 feed or inside a freeze.
+        for early in (start - 1, start - 4):
+            reject(WIFI_CYCLES[:early] + WIFI_CYCLES[start:stop + 1] + WIFI_CYCLES[early:start] +
+                   WIFI_CYCLES[stop + 1:], wifi_cycles=True)
+        reject(WIFI_CYCLES[:start] + ["USB timeout"] + WIFI_CYCLES[start:], wifi_cycles=True)
+assert report(capture(normal_wifi + with_pme + exitrd + normal_wifi), wifi_cycles=True) == dict(
+    cycles_good, wifi_resume=dict(four_radios, pme_acks=4))
 for option in ("", "shiba.phosh_idle_loop", "shiba.phosh_idle_loop=0", IDLE_FLAG + " " + IDLE_FLAG):
     reject([BANNER, LOOP[1].replace(IDLE_FLAG, option)] + LOOP[2:], idle_loop=True)
 for old, new in (("ms=200", "ms=201"), ("204000", "199999"), ("204000", PRIVATE),
@@ -587,6 +635,16 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(THAW), ["--thaw-pcie"], thaw_good),
             (capture(WIFI), ["--thaw-wifi"], wifi_good),
             (capture(WIFI_RESUME), ["--wifi-resume"], resume_good),
+            (capture(WIFI_CYCLES), ["--wifi-cycles"], wifi_cycles_good),
+            (capture(WIFI_CYCLES_POWER), ["--wifi-cycles-power"], wifi_cycles_power_good),
+            (capture(WIFI_CYCLES), ["--wifi-cycles-power"], None),
+            (capture(WIFI_CYCLES_POWER), ["--wifi-cycles"], None),
+            (capture(WIFI_CYCLES), ["--wifi-resume"], None),
+            (capture(WIFI_CYCLES), ["--wifi-cyc"], None),
+            (capture(WIFI_CYCLES_POWER), ["--wifi-cycles-p"], None),
+            (capture(WIFI_CYCLES), ["--wifi-cycles", "--wifi-resume"], None),
+            (capture(WIFI_CYCLES_POWER), ["--wifi-cycles", "--wifi-cycles-power"], None),
+            (capture([s.replace("12000", PRIVATE) for s in WIFI_CYCLES]), ["--wifi-cycles"], None),
             (capture(WIFI_RESUME_POWER), ["--wifi-resume-power"], resume_power_good),
             (capture(WIFI_RESUME_POWER), ["--wifi-resume"], None),
             (capture(WIFI_RESUME), ["--wifi-resume-power"], None),

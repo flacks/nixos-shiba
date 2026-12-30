@@ -1684,6 +1684,105 @@ first cycle with Power, but the service waits for the remaining timer
 cycles and watchdog checks before it rejoins. System suspend remains
 disabled on the installed slot.
 
+### Rejoining Wi-Fi after each Phosh wake
+
+This USB trial tests three consecutive disconnect, sleep and rejoin
+cycles on a single boot. Use the [station restart setup](#restarting-a-connected-station-around-phosh-idle)
+and its shell functions. Build the following profile in place of the
+two-start kernel. The test needs a local iperf3 peer, a private
+workstation profile, USB networking and a continuous serial recording.
+
+```bash
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshWifiCyclesKernel")
+python3 -IB tests/handheld-image.py --phosh-wifi-cycles "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-wifi-cycles --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-wifi-cycles.img"
+```
+
+After booting the temporary image, verify the USB peer, masked boot
+service, empty PCI bus and locked Phosh session as above. Keep both
+USB-Cereal leads attached. Start with a timer control.
+
+```bash
+start_radio 1
+check_radio
+for i in 1 2 3; do
+  resume_station phosh-rejoin --round "$i" --country US \
+    --firmware "$private/firmware" --regdb "$regdb"
+  check_radio
+done
+resume_station reconnect
+check_radio
+stop_radio 4
+python3 -IB tests/phosh-freezer.py --wifi-cycles "$capture"
+```
+
+Each request runs a transient service on the phone. The service
+stops the current station, checks the PCIe teardown, runs one idle
+cycle and brings up a fresh interface. The kernel checks the stop
+count before releasing the host mutex and again after reacquiring it.
+A successful thaw permits one restart. Stop on a failure and return
+to the installed kernel. The fourth radio stop exhausts this boot's
+budget.
+
+For the Power test, boot the same image again and use the Volume Up
+and Power readers from the [on-device restart test](#letting-the-pixel-restart-wi-fi-after-phosh-idle).
+Run `phosh-power-rejoin --round 1` with the same country and file
+arguments in place of the first timer request. Check the Power reader
+and traffic before running rounds 2 and 3 with `phosh-rejoin`. Finish
+with the reconnect and fourth stop, then replay the new capture with
+`--wifi-cycles-power`.
+
+The worker reports milliseconds from the return of the freezer
+sysfs write. `checks_ms` covers the remaining checks before radio
+startup, `radio_ms` covers bringing up the radio and `join_ms`
+includes association and IPv4. The kernel runs storage checks before
+returning from the write. These timings exclude that work and the
+time in the idle loop.
+
+#### Per-wake results on the Pixel 8
+
+Both boots used identical USB images, services and scripts. The table
+shows elapsed seconds and four seconds of iperf3 in each direction
+from the phone in Mbit/s. The service polls for readiness at one-second
+intervals. The checks include direct storage readback, desktop checks
+and waiting for the watchdog to reload.
+
+| Boot | Wake | Idle wait | Checks | Radio | Join and IPv4 | Checks through IPv4 | Send | Receive |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Timer 1 | 7.048 | 1.85 | 2.94 | 11.51 | 16.30 | 419.7 | 429.0 |
+| 1 | Timer 2 | 7.220 | 1.84 | 2.99 | 11.50 | 16.33 | 420.2 | 423.5 |
+| 1 | Timer 3 | 7.208 | 1.83 | 2.95 | 12.57 | 17.35 | 381.7 | 414.1 |
+| 2 | Power | 3.275 | 12.01 | 2.91 | 12.46 | 27.38 | 419.0 | 437.4 |
+| 2 | Timer 2 | 7.128 | 1.76 | 2.94 | 11.48 | 16.18 | 396.2 | 434.3 |
+| 2 | Timer 3 | 7.224 | 1.81 | 2.96 | 11.53 | 16.30 | 344.5 | 427.4 |
+
+Power woke the idle loop before the fallback timer. The input reader
+recorded a press and release, and the lock screen returned. The extra
+time on that wake occurred mostly before radio startup. The checks
+cover several operations, so the measurement cannot isolate which
+one took longer.
+
+Every wake restored all 13 masked device interrupts and brought up
+a new interface and station service. All eight radio shutdowns
+released the PCIe host and balanced the DMA map and unmap counts.
+Storage issued no commands while frozen. Direct storage readback,
+USB transfers and the installed profile checks passed. The Phosh
+session stayed locked and the shell and keyboard kept their process IDs.
+
+DNS, HTTPS and traffic passed before sleep, after each wake and after
+a final forced reconnect on each boot. That forced reconnect added two
+transmit drops on boot 1 and one on boot 2. None of the ten traffic
+measurements increased errors or drops.
+
+The radio loses its association on every stop. This powered test
+keeps USB and storage available, skips driver noirq callbacks and
+requires a workstation request before each sleep. It measures neither
+battery use nor deep sleep. The installed slot still disables suspend.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

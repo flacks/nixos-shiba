@@ -1,0 +1,39 @@
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -515,0 +516,9 @@
++config SHIBA_PHOSH_WIFI_CYCLES_TEST
++	bool "Restart Shiba Wi-Fi after each powered Phosh idle cycle"
++	depends on SHIBA_PHOSH_WIFI_RESUME_TEST
++	help
++	  Test three independent stop, idle and restart cycles on a
++	  temporary boot. Match each numbered freeze to its radio stop
++	  and allow exactly one restart after the matching thaw.
++	  Keep disabled for the batch test and on the installed system.
++
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -617 +617,3 @@
+-#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
++#define SHIBA_RAM_LINK_CYCLES 4U
++#elif defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)
+@@ -1001 +1003,4 @@
+-#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
++	return !h->phosh_pcie_ready && h->ram_stops == h->ram_restarted + 1 &&
++	       shiba_ram_host_idle(dev, h);
++#elif defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)
+@@ -1046,0 +1052,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
++	if (cycle != h->ram_stops)
++		goto out;
++#endif
+@@ -1058,0 +1068,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
++	/* The host mutex was dropped. Check the same stop before rearming. */
++	if (!ret && cycle != h->ram_stops)
++		ret = -EIO;
++#endif
+@@ -1068 +1082 @@
+-	if (!ret && cycle == 3)
++	if (!ret && (IS_ENABLED(CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST) || cycle == 3))

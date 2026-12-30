@@ -1191,7 +1191,9 @@ int main(void)
 #ifdef TEST_CLIENT
 #ifdef TEST_REPEAT
 	const unsigned int cycles = SHIBA_RAM_LINK_CYCLES;
-#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	static_assert(SHIBA_RAM_LINK_CYCLES == 4);
+#elif defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)
 	static_assert(SHIBA_RAM_LINK_CYCLES == 2);
 #else
 	static_assert(SHIBA_RAM_LINK_CYCLES == 8);
@@ -1241,7 +1243,9 @@ int main(void)
 #ifdef TEST_RADIO
 	for (unsigned int cycle = 0; cycle < cycles; cycle++)
 		test_radio(cycle);
-#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	const char *mode = "Phosh per-wake";
+#elif defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)
 	const char *mode = "Phosh resume";
 #elif defined(CONFIG_SHIBA_WLAN_AWAKE_TEST)
 	const char *mode = "awake";

@@ -29,7 +29,7 @@ def prepare(driver, work):
     if latch in host[:begin]:
         idle += ("\n#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(TEST_CLIENT)\n"
                  + latch + "\n#endif\n")
-    # Preserve the profile guards on the two- and eight-cycle limits.
+    # Preserve the profile guards on the two-, four- and eight-start limits.
     if "#define SHIBA_RAM_LINK_CYCLES " in host:
         limit = host.index("#define SHIBA_RAM_LINK_CYCLES ")
         start_guard = host.rindex("\n#if", 0, limit)
@@ -78,6 +78,8 @@ def main():
                 variants["resume"] = variants["awake"] + [
                     "-DCONFIG_SHIBA_WLAN_MSI=1", "-DCONFIG_SHIBA_PHOSH_FREEZER_TEST=1",
                     "-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1", "-DCONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=1"]
+                if "config SHIBA_PHOSH_WIFI_CYCLES_TEST" in configs:
+                    variants["cycles"] = variants["resume"] + ["-DCONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=1"]
         if "config SHIBA_PHOSH_THAW_PCIE_TEST" in configs:
             variants["client"] = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_MSI=1"]
             variants["thaw"] = variants["client"] + [

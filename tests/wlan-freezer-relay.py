@@ -99,12 +99,16 @@ dmesg() { cat "$root/log"; }
 systemd-run() {
     test "${!#}" = "$round"
     cp "$dir"/{worker,stop,start} "$root"
-    if [[ $round == phosh-* ]]; then
+    if [[ $action == phosh-* ]]; then
         cp "$dir/freezer" "$root/"
+    fi
+    if [[ $action == phosh-*rejoin ]]; then
+        test "${@: -2:1}" = "$action"
+        cat "$root/timing" > "$dir/timing"
     fi
     cat >"$root/input"
     cat "$root/event" >>"$root/log"
-    if [[ $round != phosh-* ]]; then
+    if [[ $action != phosh-* ]]; then
         echo "task freezer cycle=$round thawed host idle" >>"$root/log"
     fi
     echo 'shiba wlan: activation complete' >>"$root/log"
@@ -178,7 +182,9 @@ class FreezerRelay(unittest.TestCase):
         command = re.sub(r"(?<!\w)/(sys|run|proc|nix)(?=/|\))",
                          lambda match: str(self.root) + match[0], command)
         result = subprocess.run(["bash", "-c", MODEL + command], input=payload, timeout=10,
-                                env={"root": str(self.root), "round": self.phosh or str(self.args.round),
+                                env={"root": str(self.root), "action": self.action,
+                                     "round": self.action if self.action == "phosh-cycle" or
+                                     self.action == "phosh-power-cycle" else str(self.args.round),
                                      "PATH": os.environ["PATH"]}, capture_output=True)
         self.assertFalse(list((self.root / "run").glob("shiba-freezer.*")))
         if result.returncode:
@@ -186,7 +192,7 @@ class FreezerRelay(unittest.TestCase):
         return result.stdout
 
     def cycle(self, action="freezer-cycle", invoke=None):
-        self.phosh = action if action.startswith("phosh-") else None
+        self.action = action
         boot = {"installed": self.installed, "installed_ssh": lambda _: ["fake-ssh"], "run": None}
         read = Path.read_bytes
         with patch.object(Path, "read_bytes", lambda p: self.programs[p] if p in self.programs else read(p)):
@@ -325,6 +331,67 @@ class FreezerRelay(unittest.TestCase):
                 self.assertIn('flock -n "$1"', script)
                 self.assertIn('flock -n "$2"', script)
                 self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
+
+    def individual_wakes(self, number):
+        self.phosh_setup()
+        self.config.write_bytes(self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n")
+        self.base.write("proc/cmdline", (self.root / "proc/cmdline").read_bytes().strip() +
+                        b" shiba.phosh_wifi_cycles=1\n")
+        self.args.round = number
+        self.base.write("timing", b"15120 430 1820\n")
+
+        def event(n):
+            return (f"radio cycle={n} irq=1 drained=1 restored=1\nphosh idle cycle={n} begin\n".encode() +
+                    QUIET + b"phosh freezer thawed host idle\nphosh Wi-Fi restart after thaw\n")
+
+        self.base.write("log", START + b"".join(event(n) + START for n in range(1, number)))
+        self.base.write("event", event(number))
+
+    def test_individual_rejoin(self):
+        for action, n in (("phosh-power-rejoin", 1), *(("phosh-rejoin", n) for n in (1, 2, 3))):
+            self.get.reset_mock()
+            self.individual_wakes(n)
+            values = self.cycle(action)
+            self.assertTrue(values["ipv4"])
+            self.assertEqual([values[k] for k in ("checks_ms", "radio_ms", "join_ms")], [15120, 430, 1820])
+            self.assertIn(f"number={n}\n", (self.root / "stop").read_text())
+            start = (self.root / "start").read_text()
+            self.assertIn(f"number={n + 1}\n", start)
+            self.assertIn(f"phosh idle cycle={n} begin", start)
+            self.assertIn("rmdir /run/shiba-phosh-thawed", start)
+            self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
+
+    def test_individual_wrong_history_or_mode(self):
+        self.phosh_setup()
+        self.args.round = 1
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-rejoin")
+        self.individual_wakes(2)
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-power-rejoin")
+        for n in (None, 0, 1, 3, 4, True):
+            self.args.round = n
+            with self.assertRaises(ValueError):
+                self.cycle("phosh-rejoin")
+        self.args.round = None
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-cycle")
+        self.args.round = 2
+        log = (self.root / "log").read_bytes()
+        for marker in (b"radio cycle=1", b"phosh idle cycle=1", b"phosh Wi-Fi restart", b"restored=1"):
+            self.base.write("log", log.replace(marker, b"invalid"))
+            with self.assertRaises(ValueError):
+                self.cycle("phosh-rejoin")
+        self.get.assert_not_called()
+
+    def test_individual_bad_timing(self):
+        for timing in (b"", b"01 2 3\n", b"1 -2 3\n", b"1 2 3 4\n", b"payload\n", b"1 2 8888888888\n"):
+            self.get.reset_mock()
+            self.individual_wakes(1)
+            self.base.write("timing", timing)
+            with self.assertRaises(ValueError):
+                self.cycle("phosh-rejoin")
+            self.get.assert_called_once_with()
 
     def test_phosh_requires_first_radio_and_exact_boot(self):
         for action in ("phosh-cycle", "phosh-power-cycle"):

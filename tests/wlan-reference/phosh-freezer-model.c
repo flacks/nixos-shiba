@@ -16,7 +16,14 @@
 #define CONFIG_SHIBA_WLAN_CLIENT 1
 #define CONFIG_SHIBA_WLAN_MSI 1
 #define CONFIG_PCIEASPM 1
-#define IS_ENABLED(x) (x)
+#define IS_ENABLED(x) IS_ENABLED_##x
+#define IS_ENABLED_CONFIG_SHIBA_WLAN_MSI CONFIG_SHIBA_WLAN_MSI
+#define IS_ENABLED_CONFIG_PCIEASPM CONFIG_PCIEASPM
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST 1
+#else
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST 0
+#endif
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, y) ((x) = (y))
 #define BIT(n) (1U << (n))
@@ -141,8 +148,21 @@ static unsigned int step, markers;
 #endif
 static enum failure {
 	REBOOTING, USERS_BUSY, THREADS_BUSY, BAD_TIMEOUT, USERS_FAIL,
-	THREADS_FAIL, STORAGE_FAIL, PMU_ERROR, PMU_CHANGED, DOMAIN_ADDED, HOST_STARTED, OK,
+	THREADS_FAIL, STORAGE_FAIL, PMU_ERROR, PMU_CHANGED, DOMAIN_ADDED, HOST_STARTED,
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	STOP_CHANGED,
+#endif
+	OK,
 } fault;
+
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
+/* A complete idle record for a different radio lifetime must not count. */
+static void idle_round(unsigned int number)
+{
+	h.ram_restarted = number - 1;
+	h.ram_stops = h.ram_attempts = h.ram_passes = number;
+}
+#endif
 
 #define CAP_SYS_ADMIN 21
 #define capable(cap) ((cap) == CAP_SYS_ADMIN && admin)
@@ -182,8 +202,13 @@ static void dev_info(struct device *d, const char *msg, ...)
 #ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
 	if (!strcmp(msg, "phosh Wi-Fi restart after thaw\n")) {
 		assert(d == &dev && h.lock.held && !system_transition_mutex.held);
-		assert(step == 3 && notices && stopped == 1 && !h.ram_restarted && !h.phosh_pcie_ready);
-		assert(trained == 1 && !starts++);
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+		assert(stopped == step + 1);
+#else
+		assert(step == 2 && stopped == 1);
+#endif
+		assert(notices && !h.phosh_pcie_ready && h.ram_restarted == starts);
+		assert(trained == (int)stopped && ++starts == stopped);
 		return;
 	}
 	if (!strcmp(msg, "radio cycle=%u irq=1 drained=1 restored=1\n")) {
@@ -275,6 +300,10 @@ static void thaw_processes(void)
 	domain = fault == DOMAIN_ADDED;
 	if (fault == HOST_STARTED)
 		h.online = true;
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	if (fault == STOP_CHANGED)
+		idle_round(stopped + 1);
+#endif
 }
 #endif
 
@@ -362,12 +391,16 @@ static void preconditions(void)
 	BUSY(h.draining, false);
 	BUSY(h.msi.event, false);
 	BUSY(shiba_client_released, false);
-	/* A consistent second stop is idle, but must never authorize sleep. */
-	h.ram_restarted = 1;
-	h.ram_stops = h.ram_attempts = h.ram_passes = 2;
-	reject_busy();
-	h.ram_restarted = 0;
-	h.ram_stops = h.ram_attempts = h.ram_passes = 1;
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	BUSY(h.phosh_pcie_ready, true);
+#endif
+	for (unsigned int i = 1; i <= SHIBA_RAM_LINK_CYCLES; i++) {
+		if (i == stopped)
+			continue;
+		idle_round(i);
+		reject_busy();
+	}
+	idle_round(stopped);
 #endif
 	BUSY(h.fault, true);
 	BUSY(h.quarantined, true);
@@ -403,6 +436,10 @@ static void attempt(enum failure scenario)
 	pmu_error = 0;
 	if (fault == PMU_CHANGED)
 		pmu ^= BIT(10);
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	if (fault == STOP_CHANGED)
+		idle_round(stopped);
+#endif
 	fault = OK;
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
 	assert(markers == 1);
@@ -413,7 +450,11 @@ static void attempt(enum failure scenario)
 	assert(h.freeze_attempted && !h.lock.held && !system_transition_mutex.held);
 #endif
 #ifdef TEST_THAW_LINK
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	assert(h.phosh_pcie_ready == (scenario == OK));
+#else
 	assert(h.phosh_pcie_ready == (scenario == OK && !ANOTHER));
+#endif
 	if (h.phosh_pcie_ready)
 		return;
 #endif
@@ -593,7 +634,8 @@ static int shiba_host_train(struct device *d, struct shiba_host *host)
 {
 	assert(d == &dev && host == &h && h.lock.held && !h.phosh_pcie_ready);
 	assert(!rescanning && !system_transition_mutex.held && !pm_freezing && !pm_nosig_freezing);
-	assert(trained < 2 && starts == (unsigned int)trained && h.ram_restarted == starts);
+	assert(starts < SHIBA_RAM_LINK_CYCLES && starts == (unsigned int)trained &&
+	       h.ram_restarted == starts);
 	assert(h.ram_stops == starts && h.ram_attempts == starts && h.ram_passes == starts);
 	assert(!h.master_attempted && !h.draining && !h.radio_drained && !h.radio_irq);
 	assert(!shiba_client_released && !h.link.attempted && !h.online);
@@ -628,9 +670,11 @@ static int shiba_host_stop(struct shiba_host *host)
 
 static void resume_link(enum link_fault scenario, bool restart)
 {
+	unsigned int before = stopped;
 	char buf[16];
 	int ret;
 
+	assert(restart == !!before);
 	issue = scenario;
 	if (restart) {
 		assert(h.phosh_pcie_ready && LINK("start") == -EALREADY);
@@ -647,12 +691,11 @@ static void resume_link(enum link_fault scenario, bool restart)
 		reject_busy();
 		ret = LINK("start");
 	}
-	assert(!h.phosh_pcie_ready && !h.lock.held && trained == restart + 1);
+	assert(!h.phosh_pcie_ready && !h.lock.held && trained == (int)before + 1);
 	assert(ret == (issue == TRAIN_FAIL ? -ETIMEDOUT : restart ? 7 : 5));
 	if (ret > 0) {
 		assert(dev_attr_ram_idle.show(&dev, NULL, buf) == -EIO);
-		if (!restart)
-			reject_busy();
+		reject_others(3);
 		h.client = (void *)&dev;
 		h.client_driver = (void *)&dev;
 		h.ram_attempts++;
@@ -668,13 +711,14 @@ static void resume_link(enum link_fault scenario, bool restart)
 	}
 	assert(!h.lock.held && stopped == h.ram_stops && h.ram_failed == (issue != CLEAN));
 	if (issue == CLEAN) {
-		assert(stopped == restart + 1U && dev_attr_ram_idle.show(&dev, NULL, buf) == 2);
-		assert(!strcmp(buf, restart ? "2\n" : "1\n") && LINK("stop") == -EINVAL);
+		assert(stopped == before + 1 && dev_attr_ram_idle.show(&dev, NULL, buf) == 2);
+		assert(buf[0] == '0' + (int)stopped && !strcmp(buf + 1, "\n"));
+		assert(LINK("stop") == -EINVAL);
 	} else {
 		assert(dev_attr_ram_idle.show(&dev, NULL, buf) == -EIO);
 	}
 	radio_blocked();
-	if (restart || issue != CLEAN)
+	if (stopped == SHIBA_RAM_LINK_CYCLES || issue != CLEAN)
 		reject_others(3);
 }
 
@@ -712,13 +756,22 @@ static void sequence(unsigned int last, enum failure scenario, bool rebind)
 			preconditions();
 			reject_others(step);
 			attempt(step == last ? scenario : OK);
-			if (rebind) {
-				h = (struct shiba_host){};
 #ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
-				/* No prior stop on this binding. */
+			if (rebind && step == last) {
+				h = (struct shiba_host){};
 				break;
-#endif
 			}
+			if (h.phosh_pcie_ready) {
+				/* The prior stop cannot cover the next freeze. */
+				reject_others(3);
+				if (scenario == OK && !rebind)
+					resume_faults(true);
+				resume_link(CLEAN, true);
+			}
+#else
+			if (rebind)
+				h = (struct shiba_host){};
+#endif
 		}
 		/* Neither failure nor cycle 3 permits a fourth command. */
 		reject_others(3);
@@ -727,8 +780,8 @@ static void sequence(unsigned int last, enum failure scenario, bool rebind)
 			trial_links();
 #elif defined(CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST)
 		if (!rebind && scenario == OK) {
-			resume_faults(true);
-			resume_link(CLEAN, true);
+			assert(stopped == SHIBA_RAM_LINK_CYCLES && stops == stopped);
+			assert(starts + 1 == stopped && trained == (int)stopped);
 		}
 #endif
 		h = (struct shiba_host){};
@@ -750,11 +803,22 @@ int main(void)
 		for (int scenario = REBOOTING; scenario < OK; scenario++)
 			sequence(last, scenario, false);
 	sequence(2, OK, false);
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
+	for (unsigned int last = 0; last < 3; last++)
+		sequence(last, OK, true);
+#else
 	sequence(2, OK, true);
+#endif
 	puts("Ordered Phosh idle cycles passed command, failure, rebind and boot-wide limit checks.");
 #ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
 	assert(shiba_host_attrs[i++] == &dev_attr_ram_idle.attr);
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+	assert(SHIBA_RAM_LINK_CYCLES == 4);
+	puts("Each Phosh thaw earned one Wi-Fi restart. Four stops exhausted the radio budget.");
+#else
+	assert(SHIBA_RAM_LINK_CYCLES == 2);
 	puts("Wi-Fi stopped before three Phosh freezes, restarted once and reported two clean stops.");
+#endif
 #elif defined(CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST)
 	puts("Post-thaw Wi-Fi stop required master activity, drain, MSI event and released resources.");
 #elif defined(CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST)

@@ -25,6 +25,7 @@ CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
 THAW_FLAG = "shiba.phosh_thaw_pcie=1"
 WIFI_FLAG = "shiba.phosh_thaw_wifi=1"
 RESUME_FLAG = "shiba.phosh_wifi_resume=1"
+WIFI_CYCLES_FLAG = "shiba.phosh_wifi_cycles=1"
 POWER_RECORD = re.compile(r"PM: shiba-dpm: power_irq=([1-9][0-9]{0,9}) entered=1 fallback=([01]) "
                           r"returned_us=([1-9][0-9]{5,6}) masked=([1-9][0-9]{0,4})")
 IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
@@ -113,7 +114,7 @@ def require(condition, reason):
 
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
          idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
-         thaw_wifi=False, wifi_resume=False):
+         thaw_wifi=False, wifi_resume=False, wifi_cycles=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -130,8 +131,9 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
-    require(sum((power_wake, power_timeout, idle_cycles, thaw_pcie, thaw_wifi, wifi_resume)) <= 1,
+    require(sum((power_wake, power_timeout, idle_cycles, thaw_pcie, thaw_wifi, wifi_resume, wifi_cycles)) <= 1,
             "Ambiguous Power outcome")
+    wifi_resume = wifi_resume or wifi_cycles
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power = power_wake or power_timeout or idle_cycles
@@ -144,7 +146,7 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
                            (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
                            (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles), (THAW_FLAG, thaw_pcie),
-                           (WIFI_FLAG, thaw_wifi), (RESUME_FLAG, wifi_resume)):
+                           (WIFI_FLAG, thaw_wifi), (RESUME_FLAG, wifi_resume), (WIFI_CYCLES_FLAG, wifi_cycles)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
@@ -246,15 +248,20 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
 
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
            idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
-           thaw_wifi=False, wifi_resume=False, wifi_resume_power=False):
-    # Both station trials boot the same image. The caller selects the
-    # expected wake sequence independently of the captured IRQs.
-    require(not (wifi_resume and wifi_resume_power), "Ambiguous Wi-Fi resume outcome")
+           thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False):
+    # Each radio profile accepts a timer-only or Power-first run on the
+    # same image. Select the expected wakes independently of the capture.
+    require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power)) <= 1,
+            "Ambiguous Wi-Fi resume outcome")
+    first_power = wifi_resume_power or wifi_cycles_power
     wifi_resume = wifi_resume or wifi_resume_power
+    wifi_cycles = wifi_cycles or wifi_cycles_power
     lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
                       noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
                       power_wake=power_wake, power_timeout=power_timeout,
-                      idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi, wifi_resume=wifi_resume)
+                      idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi,
+                      wifi_resume=wifi_resume, wifi_cycles=wifi_cycles)
+    wifi_resume = wifi_resume or wifi_cycles
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power = power_wake or power_timeout or idle_cycles
@@ -286,9 +293,11 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
             pos, marker = group.pop(0)
             require(marker == f"{CYCLE}{index + 1} begin" and pos + 1 == group[0][0],
                     "Missing, out-of-order or detached idle cycle marker")
-            if index:
+            # With a radio restart per wake, check_wifi_resume also
+            # requires the fresh reload before each PCIe restart.
+            if index and not wifi_cycles:
                 check_thaw(lines, watchdogs, records[start - 1][0], pos)
-        timer_cycle = idle_cycles and (index > 0 or not wifi_resume_power)
+        timer_cycle = idle_cycles and (index > 0 or not first_power)
         result = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
                               late=late, noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
                               power=power, power_timeout=power_timeout or timer_cycle)
@@ -314,7 +323,10 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
         result["thaw_wifi"] = dict(activations=1, client_accepted=True, firmware_started=True,
                                    country_verified=True)
     if wifi_resume:
-        result["wifi_resume"] = check_wifi_resume(lines, pcie, watchdogs, cmd, records[0][0], records[-1][0])
+        # The original trial keeps the radio off across all three wakes.
+        span = width if wifi_cycles else len(records)
+        freezes = [(records[i][0], records[i + span - 1][0]) for i in range(0, len(records), span)]
+        result["wifi_resume"] = check_wifi_resume(lines, pcie, watchdogs, cmd, freezes)
     return result
 
 
@@ -359,22 +371,38 @@ def radio_lifetime(events, number):
     return check_packet_drain(reports[:5]), acknowledged
 
 
-def check_wifi_resume(lines, pcie, watchdogs, cmd, begin, thaw):
-    before = [(i, line) for i, line in pcie if i < begin]
-    after = [(i, line) for i, line in pcie if i > thaw]
-    require(before and after and len(before) + len(after) == len(pcie) and cmd < before[0][0],
-            "Expected radio operation only before and after the freezer")
-    require(any(before[-1][0] < i < begin and tag == SAMPLE for i, tag, _ in watchdogs),
-            "First radio stop must precede the freezer watchdog sample")
-    require(not any(FAULT.search(line) for line in lines[before[0][0]:begin] if "SHIBA_WDT_" not in line),
-            "Error before the freezer")
-    first_maps, first_ack = radio_lifetime([line for _, line in before], 1)
-    check_thaw(lines, watchdogs, thaw, after[0][0], end=after[-1][0])
-    events = [line for _, line in after]
-    require(events[:len(RESTART)] == RESTART, "Missing or invalid PCIe restart after thaw")
-    second_maps, second_ack = radio_lifetime(events[len(RESTART):], 2)
-    return dict(cold_starts=1, restarts=1, activations=2, country_checks=2, radio_releases=2,
-                msi_restores=2, dma_maps=[first_maps, second_maps], pme_acks=first_ack + second_ack)
+def check_wifi_resume(lines, pcie, watchdogs, cmd, freezes):
+    # Require exactly one complete radio lifetime in each gap. Count
+    # every PCIe record so events inside a freeze cannot be ignored.
+    starts = [cmd] + [thaw for _, thaw in freezes]
+    ends = [begin for begin, _ in freezes] + [len(lines)]
+    seen = acks = 0
+    maps = []
+    for number, (left, right) in enumerate(zip(starts, ends), 1):
+        group = [(i, line) for i, line in pcie if left < i < right]
+        require(group, "Missing Wi-Fi operation between freezer boundaries")
+        seen += len(group)
+        first, last = group[0][0], group[-1][0]
+        events = [line for _, line in group]
+        if right < len(lines):
+            require(any(last < i < right and tag == SAMPLE for i, tag, _ in watchdogs),
+                    "Radio stop must precede the freezer watchdog sample")
+        if number == 1:
+            require(not any(FAULT.search(line) for line in lines[first:right] if "SHIBA_WDT_" not in line),
+                    "Error before the freezer")
+        else:
+            # Cover the full interval until the next freeze. On the final
+            # stop, exclude the subsequent normal system shutdown.
+            check_thaw(lines, watchdogs, left, first, end=right if right < len(lines) else last)
+            require(events[:len(RESTART)] == RESTART, "Missing or invalid PCIe restart after thaw")
+            events = events[len(RESTART):]
+        mapped, acknowledged = radio_lifetime(events, number)
+        maps.append(mapped)
+        acks += acknowledged
+    require(seen == len(pcie), "Unexpected radio operation before boot or during the freezer")
+    count = len(maps)
+    return dict(cold_starts=1, restarts=count - 1, activations=count, country_checks=count,
+                radio_releases=count, msi_restores=count, dma_maps=maps, pme_acks=acks)
 
 
 def check_thaw(lines, watchdogs, thaw, marker, *, end=None):
@@ -554,6 +582,9 @@ if __name__ == "__main__":
     profile.add_argument("--wifi-resume", action="store_true", help="Require Wi-Fi restart after three timer wakes")
     profile.add_argument("--wifi-resume-power", action="store_true",
                          help="Require Wi-Fi restart after one Power wake followed by two timer wakes")
+    profile.add_argument("--wifi-cycles", action="store_true", help="Require Wi-Fi restart after each timer wake")
+    profile.add_argument("--wifi-cycles-power", action="store_true",
+                         help="Require Wi-Fi restart after each wake, Power first then two timers")
     parser.add_argument("capture", type=Path)
     args = parser.parse_args()
     try:
@@ -562,7 +593,8 @@ if __name__ == "__main__":
                                 idle_loop=args.idle_loop, power_wake=args.power_wake,
                                 power_timeout=args.power_timeout, idle_cycles=args.idle_cycles,
                                 thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,
-                                wifi_resume=args.wifi_resume, wifi_resume_power=args.wifi_resume_power),
+                                wifi_resume=args.wifi_resume, wifi_resume_power=args.wifi_resume_power,
+                                wifi_cycles=args.wifi_cycles, wifi_cycles_power=args.wifi_cycles_power),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

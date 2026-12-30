@@ -24,6 +24,9 @@ class FreezerCycle(unittest.TestCase):
         self.worker = worker = s.cycle.__globals__
         self.folder = s.service.root
         self.phosh = None
+        self.timing = self.folder / "timing"
+        self.report = b"Locked\nThaw uptime=99.95\nStorage verified\n"
+        self.times = [b"100.05", b"100.27", b"101.00"]
         self.proof = worker["THAWED"] = self.folder / "shiba-phosh-thawed"
         for name in ("PORT", "PCI", "POWER", "WATCHDOG"):
             worker[name] = self.folder / name
@@ -50,8 +53,8 @@ class FreezerCycle(unittest.TestCase):
         self.payload = s.service.payload
         worker.update(
             time=SimpleNamespace(monotonic=lambda: s.clock),
-            os=SimpleNamespace(fsencode=os.fsencode, sync=self.sync),
-            subprocess=SimpleNamespace(run=self.run_child, DEVNULL=subprocess.DEVNULL))
+            os=SimpleNamespace(fsencode=os.fsencode, sync=self.sync, fchmod=os.fchmod),
+            subprocess=SimpleNamespace(run=self.run_child, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE))
         s.station["run"] = self.command
         # The USB worker must never fall back to B's stored credentials.
         s.boot["crypt"] = Mock(side_effect=AssertionError)
@@ -72,6 +75,8 @@ class FreezerCycle(unittest.TestCase):
         self.assertEqual(self.stream.read(), b"")
         self.assertTrue(s.active)
         s.history.append("stop")
+        if s.fault == "remove-runner":
+            (self.folder / "freezer").unlink()
         s.active = False
         s.flags.write_text("0x1002")
         s.station["ROUTED"].unlink()
@@ -82,13 +87,18 @@ class FreezerCycle(unittest.TestCase):
         if args[0] != "systemd-inhibit":
             return self.radio(args, **kwargs)
         s = self.station
-        option = {"phosh-cycle": "--wifi-resume", "phosh-power-cycle": "--wifi-resume-power"}
+        options = {"phosh-cycle": ["--wifi-resume"], "phosh-power-cycle": ["--wifi-resume-power"],
+                   "phosh-rejoin": ["--wifi-cycles", str(self.number)],
+                   "phosh-power-rejoin": ["--wifi-cycles-power", "1"]}
+        capture = self.phosh.endswith("-rejoin")
         self.assertEqual(args, ["systemd-inhibit", "--what=handle-power-key", "--mode=block",
                                 "--who=shiba-keys", "--why=WiFi-resume", "bash",
-                                str(self.folder / "freezer"), option[self.phosh]])
-        self.assertEqual(kwargs, dict(check=True, timeout=255, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                                "-s", "--", *options[self.phosh]])
+        self.assertEqual(kwargs, dict(check=True, timeout=255, input=b"run freezer\n",
+                                      stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL))
         self.assertFalse(s.active or s.station["SYS"].exists() or self.bridge.exists())
+        self.assertEqual(int((self.port / "ram_idle").read_text()), self.number)
         self.assertFalse(self.proof.exists())
         s.history.append("phosh")
         if s.fault == "phosh":
@@ -103,14 +113,16 @@ class FreezerCycle(unittest.TestCase):
             self.bridge.touch()
         if s.fault == "low-after":
             self.left.write_text("34")
+        return SimpleNamespace(stdout=self.report if capture else None)
 
     def radio(self, args, *, input, pass_fds, check, timeout, stdout, stderr):
         s = self.station
         s.service.no_payload(args)
-        action = args[2]
-        self.assertEqual(args, ["bash", "-c", action, "shiba-freezer", "41", "42"])
+        action = args[5]
+        self.assertEqual(args, ["timeout", "--kill-after=8s", "55s", "bash", "-c",
+                                action, "shiba-freezer", "41", "42"])
         self.assertEqual(pass_fds, LOCKS)
-        self.assertTrue(check and 0 < timeout <= 65)
+        self.assertTrue(check and 63 < timeout <= 65)
         self.assertEqual((stdout, stderr), (subprocess.DEVNULL,) * 2)
         self.assertFalse(s.active)
         self.assertFalse(s.station["INDEX"].exists())
@@ -144,6 +156,16 @@ class FreezerCycle(unittest.TestCase):
         s = self.station
         self.stream = BytesIO(self.payload)
         write = Path.write_text
+        read = Path.read_bytes
+
+        def read_attr(path):
+            if path != s.proc / "uptime":
+                return read(path)
+            self.assertTrue(self.phosh.endswith("-rejoin"))
+            self.assertEqual(s.history[-1], {3: "phosh", 2: "radio-start", 1: "launch"}[len(self.times)])
+            if len(self.times) == 1 and s.fault == "existing-timing":
+                self.timing.write_bytes(b"prior\n")
+            return self.times.pop(0) + b" 900.05\n"
 
         def write_attr(path, value):
             if path == self.timeout and value == "2000\n" and s.fault == "readback":
@@ -167,7 +189,8 @@ class FreezerCycle(unittest.TestCase):
 
         original = self.timeout.read_text()
         try:
-            with patch.object(Path, "write_text", write_attr), patch.object(
+            with patch.object(Path, "read_bytes", read_attr), patch.object(
+                    Path, "write_text", write_attr), patch.object(
                     Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["freezer_cycle"](s.boot, s.station, s.wifi, self.number,
                                              LOCKS, self.stream, self.folder, phosh=self.phosh)
@@ -176,6 +199,8 @@ class FreezerCycle(unittest.TestCase):
             self.assertFalse(s.station["CONFIG"].exists())
             s.boot["crypt"].assert_not_called()
             s.boot["check_installed"].assert_not_called()
+            if self.phosh not in ("phosh-rejoin", "phosh-power-rejoin"):
+                self.assertFalse(self.timing.exists())
 
     def test_rejoin(self):
         self.exercise()
@@ -195,7 +220,7 @@ class FreezerCycle(unittest.TestCase):
         self.phosh = mode
         self.number = 1
         self.log = b"shiba wlan: activation complete\n"
-        (self.folder / "freezer").touch()
+        (self.folder / "freezer").write_bytes(b"run freezer\n")
 
     def test_phosh_rejoin(self):
         self.phosh_trial()
@@ -261,6 +286,132 @@ class FreezerCycle(unittest.TestCase):
     def test_phosh_low_after(self):
         self.phosh_trial()
         self.aborted("low-after", "phosh")
+
+    def rejoin_trial(self, number, mode="phosh-rejoin"):
+        self.phosh_trial(mode)
+        self.number = number
+        for i in range(1, number):
+            self.log += (b"shiba-wlan-host 13120000.pcie: radio cycle=%d irq=1 drained=1 restored=1\n" % i +
+                         b"[  23.123456] shiba-wlan-host 13120000.pcie: phosh idle cycle=%d begin\n" % i +
+                         b"phosh freezer begin host idle\nphosh freezer thawed host idle\n"
+                         b"phosh Wi-Fi restart after thaw\nshiba wlan: activation complete\n")
+
+    def check_intervals(self, expected=b"100 220 730\n"):
+        self.exercise()
+        self.assertEqual(self.station.history, ["stop", "dns", "radio-stop", "phosh",
+                                                "radio-start", "launch"])
+        self.assertTrue(self.station.station["ready"]())
+        self.assertFalse(self.proof.exists())
+        self.assertEqual(self.times, [])
+        self.assertEqual(self.timing.read_bytes(), expected)
+        self.assertEqual(self.timing.stat().st_mode & 0o777, 0o600)
+
+    def test_timed_first(self):
+        self.rejoin_trial(1)
+        self.check_intervals()
+
+    def test_relay_removed_runner_after_stop(self):
+        self.rejoin_trial(1)
+        self.station.fault = "remove-runner"
+        self.check_intervals()
+
+    def test_empty_runner_before_stop(self):
+        self.rejoin_trial(1)
+        (self.folder / "freezer").write_bytes(b"")
+        self.refused()
+        self.assertTrue(self.station.active)
+        self.assertEqual(self.station.history, [])
+
+    def test_timed_power(self):
+        self.rejoin_trial(1, "phosh-power-rejoin")
+        self.check_intervals()
+
+    def test_timed_second(self):
+        self.rejoin_trial(2)
+        self.times = [b"99.95"] * 3
+        self.check_intervals(b"0 0 0\n")
+
+    def test_timed_third(self):
+        self.rejoin_trial(3)
+        self.check_intervals()
+
+    def test_cycle_arguments(self):
+        parse = self.worker["cycle_arguments"]
+        self.assertEqual(parse(["5"]), (None, 5))
+        self.assertEqual(parse(["phosh-cycle"]), ("phosh-cycle", 1))
+        self.assertEqual(parse(["phosh-rejoin", "3"]), ("phosh-rejoin", 3))
+        self.assertEqual(parse(["phosh-power-rejoin", "1"]), ("phosh-power-rejoin", 1))
+        for args in (["phosh-cycle", "1"], ["phosh-rejoin"], ["phosh-rejoin", "01"],
+                     ["phosh-rejoin", "0"], ["phosh-rejoin", "4"], ["unknown", "3"],
+                     ["phosh-power-rejoin", "2"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                parse(args)
+
+    def test_timed_reject_bad_history(self):
+        self.rejoin_trial(3)
+        for marker in (b"activation complete", b"radio cycle=", b"irq=1", b"drained=1", b"restored=1",
+                       b"phosh idle cycle=2 begin", b"phosh freezer thawed", b"phosh Wi-Fi restart"):
+            with self.subTest(marker=marker), patch.object(self, "log", self.log.replace(marker, b"", 1)):
+                self.refused()
+        for extra in (b"task freezer cycle=1", b"phosh idle cycle=1 begin", b"phosh Wi-Fi restart after thaw",
+                      b"phosh freezer thawed host idle", b"radio cycle=3 irq=1 drained=1 restored=1"):
+            with self.subTest(extra=extra), patch.object(self, "log", self.log + extra):
+                self.refused()
+        self.assertTrue(self.station.active)
+        self.assertEqual(self.station.history, [])
+
+    def test_timed_reject_unsupported_round(self):
+        for n, action in ((2, "phosh-power-rejoin"), (4, "phosh-rejoin")):
+            self.rejoin_trial(n, action)
+            self.refused()
+        self.assertEqual(self.station.history, [])
+
+    def test_timed_reject_stale_output(self):
+        self.rejoin_trial(1)
+        self.timing.touch()
+        self.refused()
+        self.timing.unlink()
+        self.timing.symlink_to(self.folder / "missing")
+        self.refused()
+        self.assertEqual(self.station.history, [])
+
+    def test_timed_exclusive_output(self):
+        self.rejoin_trial(1)
+        self.aborted("existing-timing", "launch")
+        self.assertEqual(self.timing.read_bytes(), b"prior\n")
+
+    def test_timed_reject_bad_thaw(self):
+        for report in (b"", self.report * 2, b"Thaw uptime=3x73\n", b"Thaw uptime=45.1\n",
+                       b"Thaw uptime=-1.20\n", b"Thaw uptime=33.234\n", self.report + b"Thaw uptime=?\n"):
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                self.worker["thaw_timestamp"](report)
+        self.rejoin_trial(1)
+        self.report *= 2
+        self.aborted(None, "phosh")
+        self.assertFalse(self.timing.exists())
+
+    def test_timed_reject_future_thaw(self):
+        self.rejoin_trial(2)
+        self.times[0] = b"99.94"
+        self.aborted(None, "phosh")
+        self.assertFalse(self.timing.exists())
+
+    def test_timed_reject_bad_activation_time(self):
+        self.rejoin_trial(2)
+        self.times[1] = b"100.000"
+        self.aborted(None, "radio-start")
+        self.assertFalse(self.timing.exists())
+
+    def test_timed_reject_early_ready(self):
+        self.rejoin_trial(3)
+        self.times[2] = b"100.26"
+        self.aborted(None, "launch")
+        self.assertFalse(self.timing.exists())
+
+    def test_timed_missing_network(self):
+        self.rejoin_trial(1)
+        self.aborted("no-ap", "launch")
+        self.assertFalse(self.timing.exists())
 
     def refused(self):
         with self.assertRaises(self.errors):
