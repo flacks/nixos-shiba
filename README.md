@@ -224,6 +224,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   then returned the locked desktop before the fallback timer fired.
   Wi-Fi regained IPv4 within 16.5 seconds of thaw on that wake and
   both subsequent timer wakes.
+  The [fuel-gauge test](docs/phosh.md#current-samples-around-a-ten-second-idle-wait)
+  completed three ten-second idle waits. Discharge measured 455–483 mA
+  immediately after device resume. Average sleep current remains unknown.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

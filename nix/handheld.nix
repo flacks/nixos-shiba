@@ -395,6 +395,22 @@ rec {
       patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks-unplugged.patch}
     '';
   };
+  # Keep the meter and the longer timer out of the installed and control images.
+  stablePhoshWifiMeterKernel = stablePhoshWifiCallbacksUnpluggedKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-meter";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > unmetered.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-meter.patch}
+      bash scripts/config --enable BATTERY_MAX17042 --enable SHIBA_MAX77759_GAUGE \
+        --enable SHIBA_MAX77759_AUTO --enable SHIBA_PHOSH_METER_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      for option in BATTERY_MAX17042 SHIBA_MAX77759_GAUGE SHIBA_MAX77759_AUTO SHIBA_PHOSH_METER_TEST; do
+        grep -Fxq "CONFIG_$option=y" .config
+      done
+      grep '^CONFIG_' .config | grep -Ev '^CONFIG_(BATTERY_MAX17042|SHIBA_MAX77759_(GAUGE|AUTO)|SHIBA_PHOSH_METER_TEST)=y$' > meter.enabled
+      cmp unmetered.enabled meter.enabled
+    '';
+  });
   # A separate opt-in image leaves the short radio profile at three wakes.
   stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-endurance";

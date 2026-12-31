@@ -80,6 +80,12 @@ def prepare(kernel, work, guard):
     end = source.index("static const struct ufs_dev_quirk ufs_fixups[]", start)
     checks = normalized(source[start:end])
     assert f"{guard} static int shiba_ufs_sample(" in checks
+    if "#ifdef CONFIG_SHIBA_PHOSH_METER_TEST" in checks:
+        reader = function(source, "shiba_meter_sample")
+        block = f"#ifdef CONFIG_SHIBA_PHOSH_METER_TEST {normalized(reader)} #endif"
+        assert block in checks
+        checks = checks.replace(block, "", 1)
+        (work / "meter.h").write_text(reader + "\n" + function(source, "shiba_ufs_check_freeze") + "\n")
     assert (checks.index('#include "shiba-ufs-queues.h"') <
             checks.index("int shiba_ufs_check_freeze(") < checks.index("#endif"))
     shutil.copyfile(core / "shiba-ufs-queues.h", work / "shiba-ufs-queues.h")
@@ -153,6 +159,9 @@ def prepare_dpm(kernel, work, devpm, late=False, noirq=False, timer=False, idle=
         api = (kernel / "include/linux/soc/samsung/shiba-noirq.h").read_text()
         start = api.index("struct shiba_idle_report {")
         declarations.insert(0, api[start:api.index("};", start) + 2])
+        if power and "SHIBA_PHOSH_POWER_WAIT_MS" in api:
+            start = api.index("#ifdef CONFIG_SHIBA_PHOSH_METER_TEST")
+            declarations.append(api[start:api.index("\n#endif", start) + len("\n#endif")])
     if devpm:
         pm = (kernel / "include/linux/pm.h").read_text()
         start = pm.index("enum shiba_dpm_path {")
@@ -175,6 +184,8 @@ def prepare_dpm(kernel, work, devpm, late=False, noirq=False, timer=False, idle=
                               "device_suspend_noirq", "dpm_noirq_suspend_devices",
                               "dpm_suspend_noirq"))
             if timer:
+                if "static bool shiba_dpm_wait_ready(" in source:
+                    functions.append("shiba_dpm_wait_ready")
                 functions.append("shiba_dpm_timer_wait")
             if power:
                 functions.append("shiba_dpm_power_cycle")
@@ -210,6 +221,10 @@ def main():
         binary = work / "ufs-freezer"
         subprocess.run([*cc, *flags, "-I", work, MODEL, "-o", binary], check=True)
         subprocess.run([binary], check=True, timeout=15)
+        if "config SHIBA_PHOSH_METER_TEST" in config:
+            subprocess.run([*cc, *flags, "-I", work, MODEL.with_name("phosh-meter-model.c"),
+                            "-o", binary], check=True)
+            subprocess.run([binary], check=True, timeout=15)
         if "config SHIBA_PHOSH_SCSI_TEST" in config:
             prepare_scsi(args.kernel, work)
             profiles = [[]]

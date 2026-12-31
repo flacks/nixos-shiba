@@ -1,0 +1,109 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -2806 +2806 @@
+-	if (elapsed > msecs_to_jiffies(7500))
++	if (elapsed > msecs_to_jiffies(SHIBA_PHOSH_POWER_WAIT_MS + 500))
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -539,0 +540,10 @@
++config SHIBA_PHOSH_METER_TEST
++	bool "Sample Shiba battery current around three timed idle cycles"
++	depends on SHIBA_PHOSH_WIFI_UNPLUGGED_TEST && SHIBA_PHOSH_CALLBACKS_TEST
++	depends on SHIBA_MAX77759_AUTO
++	help
++	  Read the gauge before device preparation, after device completion
++	  and three seconds later. Move three seconds of the open-queue
++	  observation into the idle loop to keep the same watchdog budget.
++	  Use only on a temporary boot with USB disconnected.
++
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -1050 +1050,2 @@
+-	power = len == sizeof("freeze-1-power") && buf[len - 1] == '\n' &&
++	power = !IS_ENABLED(CONFIG_SHIBA_PHOSH_METER_TEST) &&
++		len == sizeof("freeze-1-power") && buf[len - 1] == '\n' &&
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -27,0 +28 @@
++#include <linux/power_supply.h>
+@@ -341,0 +343,40 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_TEST
++/*
++ * The gauge shares HSI2C11 with the port controller. Only read it
++ * outside device PM, with interrupts restored and no UFS locks held.
++ * Read Current first. Neither reading is an integral over the idle wait.
++ */
++static int shiba_meter_sample(const char *phase)
++{
++	union power_supply_propval now, avg, voltage;
++	struct power_supply *battery;
++	ktime_t start;
++	s64 elapsed;
++	int ret;
++
++	battery = power_supply_get_by_name("shiba-battery");
++	if (!battery)
++		return -ENODEV;
++
++	start = ktime_get();
++	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_CURRENT_NOW, &now);
++	if (!ret)
++		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_CURRENT_AVG, &avg);
++	if (!ret)
++		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &voltage);
++	elapsed = ktime_us_delta(ktime_get(), start);
++	power_supply_put(battery);
++	if (ret)
++		return ret;
++	if (elapsed <= 0 || elapsed > 100000)
++		return -ETIMEDOUT;
++	if (voltage.intval < 3000000 || voltage.intval > 4600000 ||
++	    abs(now.intval) > 10000000 || abs(avg.intval) > 10000000)
++		return -ERANGE;
++
++	pr_info("shiba-meter: phase=%s current_ua=%d avg_ua=%d voltage_uv=%d elapsed_us=%lld\n",
++		phase, now.intval, avg.intval, voltage.intval, elapsed);
++	return 0;
++}
++#endif
++
+@@ -363,0 +405,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_TEST
++	if (shiba_meter_sample("before"))
++		return -EIO;
++#endif
+@@ -376,0 +422,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_TEST
++	if (shiba_meter_sample("resume"))
++		return -EIO;
++#endif
+@@ -380,0 +430,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_TEST
++	/* Spend the other three seconds in the idle loop. */
++	msleep(3000);
++	if (shiba_meter_sample("tail"))
++		return -EIO;
++#else
+@@ -382,0 +438 @@
++#endif
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -24,0 +25,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_TEST
++#define SHIBA_PHOSH_POWER_WAIT_MS 10000
++#else
++#define SHIBA_PHOSH_POWER_WAIT_MS 7000
++#endif
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -273 +273 @@
+-	mod_timer(&probe.primary, jiffies + msecs_to_jiffies(7000) + 1);
++	mod_timer(&probe.primary, jiffies + msecs_to_jiffies(SHIBA_PHOSH_POWER_WAIT_MS) + 1);
+@@ -293 +293 @@
+-	    end - start >= 7500 * NSEC_PER_MSEC ||
++	    end - start >= (SHIBA_PHOSH_POWER_WAIT_MS + 500) * NSEC_PER_MSEC ||
+@@ -299,2 +299,2 @@
+-			end - start < 7000 * NSEC_PER_MSEC ? 0 : -EIO;
+-	return probe.fired_ns >= start + 7000 * NSEC_PER_MSEC &&
++			end - start < SHIBA_PHOSH_POWER_WAIT_MS * NSEC_PER_MSEC ? 0 : -EIO;
++	return probe.fired_ns >= start + SHIBA_PHOSH_POWER_WAIT_MS * NSEC_PER_MSEC &&

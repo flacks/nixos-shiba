@@ -22,11 +22,14 @@ wifi_resume_power=0
 wifi_cycle=
 wifi_endurance=0
 wifi_unplugged=0
+meter=0
 observe_reload=0
 power_irq=
 if (($#)); then
-    if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged || $1 == --wifi-callbacks-unplugged-power ]]; then
+    if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged ||
+          $1 == --wifi-callbacks-unplugged-power || $1 == --wifi-meter ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
+        if [[ $1 == --wifi-meter ]]; then meter=1; callbacks=1; fi
         wifi_cycle=$2
         wifi_unplugged=1
         observe_reload=1
@@ -56,7 +59,7 @@ if (($#)); then
         --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
         --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|\
-        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power)
+        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -78,6 +81,13 @@ first_cycle=${wifi_cycle:-1}
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
 grep -Fw 'systemd.mask=shiba-wifi-boot.service' /proc/cmdline >/dev/null
 config=$(zcat /proc/config.gz)
+if ((meter)); then
+    for setting in SHIBA_PHOSH_METER_TEST SHIBA_MAX77759_AUTO SHIBA_MAX77759_GAUGE BATTERY_MAX17042; do
+        [[ $(grep "^CONFIG_$setting=" <<<"$config") == "CONFIG_$setting=y" ]]
+    done
+elif grep -q '^CONFIG_SHIBA_PHOSH_METER_TEST=' <<<"$config"; then
+    exit 1
+fi
 if ((scsi)); then
     [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_scsi(=|$)') == shiba.phosh_scsi=1 ]]
     grep -Fxq 'CONFIG_SHIBA_PHOSH_SCSI_TEST=y' <<<"$config"
@@ -374,7 +384,7 @@ callback_report() {
     # The current cycle stops just before the worker is allowed to restart it.
     dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" \
         -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" \
-        -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" '
+        -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" -v meter="$meter" '
         BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
@@ -382,7 +392,16 @@ callback_report() {
         }
         radio && /phosh idle cycle=/ {
             if (step!="begin" || $0!="shiba-wlan-host 13120000.pcie: phosh idle cycle=" (completed+1) " begin") bad=1
-            step="timer"
+            step=meter ? "before" : "timer"
+        }
+        /shiba-meter:/ {
+            if (!meter || (step!="before" && step!="resume" && step!="tail") ||
+                $2!="phase=" step ||
+                $0 !~ /^shiba-meter: phase=[a-z]+ current_ua=(0|-?[1-9][0-9]*) avg_ua=(0|-?[1-9][0-9]*) voltage_uv=[1-9][0-9]* elapsed_us=[1-9][0-9]*$/) bad=1
+            split($3, cur, "="); split($4, avg, "="); split($5, v, "="); split($6, dt, "=")
+            if (cur[2]<-10000000 || cur[2]>10000000 || avg[2]<-10000000 || avg[2]>10000000 ||
+                v[2]<3000000 || v[2]>4600000 || dt[2]>100000) bad=1
+            step=step=="before" ? "timer" : step=="resume" ? "tail" : completed<=prior ? "restart" : "done"
         }
         /shiba-dpm: timer_ms=/ {
             split($4, f, "="); split($5, t, "="); split($6, irq, "=")
@@ -401,7 +420,8 @@ callback_report() {
             split($6, t, "=")
             # On battery the mode specifies the first wake even in rounds 2/3.
             timer = completed || (prior && !unplugged ? $5=="fallback=1" : !key)
-            if (step!="power" || !in_window(timer ? 7000000 : 250000, t[2], timer ? 7500000 : 7000000) ||
+            wait_us = meter ? 10000000 : 7000000
+            if (step!="power" || !in_window(timer ? wait_us : 250000, t[2], timer ? wait_us+500000 : wait_us) ||
                 $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=" timer " returned_us=" t[2] " masked=13") bad=1
             step="callbacks"
         }
@@ -418,7 +438,7 @@ callback_report() {
         }
         idle && /shiba-dpm: irqs=/ {
             if (step!="irqs" || $0 != "PM: shiba-dpm: irqs=" irq[2] " masked=" irq[2] " unmasked=" irq[2]) bad=1
-            step=completed<=prior ? "restart" : "done"
+            step=meter ? "resume" : completed<=prior ? "restart" : "done"
         }
         radio && /phosh Wi-Fi restart/ {
             if (step!="restart" || $0!="shiba-wlan-host 13120000.pcie: phosh Wi-Fi restart after thaw") bad=1

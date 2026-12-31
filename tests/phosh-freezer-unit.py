@@ -140,11 +140,13 @@ POWER = power_run(False, 3500000, delay=4, post=134.75)
 TIMEOUT = power_run(True, 7200000)
 
 
-def idle_runs(*power_cycles, rounds=3):
+def idle_runs(*power_cycles, rounds=3, meter=False):
     cycles = [BANNER, TIMEOUT[1] + " " + CYCLES_FLAG, TIMEOUT[2]]
     for index in range(rounds):
         if index + 1 in power_cycles:
             run = power_run(False, 3500000, delay=4, post=134.75, index=index)
+        elif meter:
+            run = power_run(True, 10200000 + index, delay=11, index=index)
         else:
             run = power_run(True, 7200000 + index, index=index)
         cycles.extend([run[3], f"{CYCLE}{index + 1} begin"])
@@ -199,8 +201,8 @@ def radio(n):
     ]
 
 
-def resume_run(*power_cycles, each=False):
-    cycles = idle_runs(*power_cycles)
+def resume_run(*power_cycles, each=False, meter=False):
+    cycles = idle_runs(*power_cycles, meter=meter)
     command = cycles[1] + " " + RESUME_FLAG
     if each:
         command += " " + WIFI_CYCLES_FLAG
@@ -336,9 +338,9 @@ assert WIFI_CALLBACKS_POWER[1] == WIFI_CALLBACKS[1]
 assert report(capture(WIFI_CALLBACKS_POWER), wifi_callbacks_power=True) == wifi_callbacks_power_good
 
 
-def standby_run(*keys):
+def standby_run(*keys, meter=False):
     # An early Power wake can restart Wi-Fi before the next PID 1 feed.
-    run = resume_run(*keys, each=True)
+    run = resume_run(*keys, each=True, meter=meter)
     for n in range(3):
         offset = n * 30
         at = run.index(ping(44 + n, 150 + offset))
@@ -399,8 +401,8 @@ usb = ["shiba-unplugged: " + event for event in (
     "dwc3 retained resume=0", "tcpm idle hold=1", "tcpm idle hold=0", "dwc3 retained resume=1")]
 
 
-def unplugged_run(*keys):
-    run = standby_run(*keys)
+def unplugged_run(*keys, meter=False):
+    run = standby_run(*keys, meter=meter)
     run[1] += " shiba.phosh_wifi_unplugged=1 log_buf_len=1024K"
     run.insert(2, allocation)
     run.insert(run.index("shiba wlan: activation complete") + 1, detach)
@@ -444,6 +446,65 @@ usb_power_report = dict(standby, unplugged=True)
 usb_power_profile = dict(wifi_callbacks_unplugged_power=True, standby=usb_power_report)
 assert usb_callbacks_power[1] == usb_callbacks[1]
 assert report(capture(usb_callbacks_power), **usb_power_profile) == usb_power_good
+
+# The longer wait borrows three seconds from the observation after device resume.
+# The radio and watchdog timing outside each freeze stays the same.
+meter_run = with_callbacks(unplugged_run(meter=True), after=usb[1])
+meter_profile = dict(wifi_meter=True, standby=usb_report)
+meter_good = dict(usb_callbacks_good, cycles=[])
+for i, cycle in enumerate(usb_callbacks_good["cycles"]):
+    start = meter_run.index(f"{CYCLE}{i + 1} begin")
+    readings = {}
+    for phase, event, ua in (("before", FREEZE[5], -123456), ("resume", DPM, 0), ("tail", FREEZE[8], 112233)):
+        readings[phase] = dict(current_ua=ua, avg_ua=-100000, voltage_uv=4012000, elapsed_us=1234 + i)
+        at = meter_run.index(event, start) + 1
+        meter_run.insert(at, f"shiba-meter: phase={phase} current_ua={ua} avg_ua=-100000 "
+                             f"voltage_uv=4012000 elapsed_us={1234 + i}")
+    meter_good["cycles"].append(dict(cycle, dpm_power_returned_us=10200000 + i, cl0_resume_s=45,
+                                     meter=readings))
+assert report(capture(meter_run), **meter_profile) == meter_good
+reject(meter_run, wifi_meter=True)
+reject(meter_run, wifi_meter=True, **usb_profile)
+reject(meter_run, **usb_profile)
+reject(usb_callbacks, **meter_profile)
+reject(usb_callbacks_power, **meter_profile)
+reject(meter_run, wifi_meter=True, standby=usb_power_report)
+reject(usb_callbacks + ["shiba-meter: failed"], **usb_profile)
+# Keep the timer durations and watchdog readings internally consistent,
+# but move CL0 resume too close to the first post-thaw sample.
+wrong = meter_run.copy()
+wrong[wrong.index(sample(134.25, 14.25))] = sample(134.875, 14.875)
+reject(wrong, **meter_profile)
+for event, boundary in ((usb[:2], FREEZE[5]), (usb[2:], FREEZE[6])):
+    wrong = meter_run.copy()
+    at = wrong.index(event[0])
+    del wrong[at:at + 2]
+    at = wrong.index(boundary)
+    wrong[at:at] = event
+    reject(wrong, **meter_profile)
+for i, line in enumerate(meter_run):
+    if line.startswith("shiba-meter:"):
+        reject(meter_run[:i] + meter_run[i + 1:], **meter_profile)
+        reject(meter_run[:i + 1] + meter_run[i:], **meter_profile)
+        reject(meter_run[:i - 1] + [line, meter_run[i - 1]] + meter_run[i + 1:], **meter_profile)
+for old, new in (("current_ua=-123456", "current_ua=-10000001"), ("current_ua=0", "current_ua=00"),
+                 ("avg_ua=-100000", "avg_ua=10000001"), ("avg_ua=-100000", "avg_ua=-0"),
+                 ("4012000", "2999999"), ("4012000", "4600001"), ("elapsed_us=1235", "elapsed_us=0"),
+                 ("elapsed_us=1235", "elapsed_us=100001"), ("elapsed_us=1235", "elapsed_us=1235 extra"),
+                 ("phase=resume", "phase=before"), ("phase=tail", "phase=resume"),
+                 ("returned_us=10200001", "returned_us=9999999"), ("returned_us=10200001", "returned_us=10500000"),
+                 ("fallback=1", "fallback=0")):
+    altered = [line.replace(old, new) for line in meter_run]
+    assert altered != meter_run
+    reject(altered, **meter_profile)
+for ua, uv, us, timer in ((-10000000, 3000000, 1, 10000000), (10000000, 4600000, 100000, 10499999)):
+    valid = [line.replace("-123456", str(ua)).replace("4012000", str(uv))
+             .replace("elapsed_us=1235", f"elapsed_us={us}").replace("returned_us=10200001", f"returned_us={timer}")
+             for line in meter_run]
+    cycle = report(capture(valid), **meter_profile)["cycles"][1]
+    assert cycle["dpm_power_returned_us"] == timer
+    assert cycle["meter"]["before"] == dict(current_ua=ua, avg_ua=-100000, voltage_uv=uv, elapsed_us=us)
+
 reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True)
 reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True, wifi_callbacks_unplugged=True,
        standby=usb_power_report)
@@ -539,7 +600,7 @@ for flag in (CALLBACKS_FLAG, WIFI_CYCLES_FLAG, RESUME_FLAG, POWER_FLAG):
                wifi_callbacks_power=True)
 for n in range(1, 4):
     reject(with_callbacks(resume_run(n, each=True)), wifi_callbacks=True)
-    for run, profile in ((WIFI_CALLBACKS, dict(wifi_callbacks=True)),
+    for run, profile in ((WIFI_CALLBACKS, dict(wifi_callbacks=True)), (meter_run, meter_profile),
                          (WIFI_CALLBACKS_POWER, dict(wifi_callbacks_power=True)),
                          (usb_callbacks, usb_profile), (usb_callbacks_power, usb_power_profile)):
         start = run.index(f"{CYCLE}{n} begin")
@@ -957,6 +1018,7 @@ with tempfile.TemporaryDirectory() as tmp:
     unplugged_path = Path(tmp) / "unplugged.json"
     unplugged_path.write_text(json.dumps(usb_report))
     usb_args = ["--wifi-callbacks-unplugged", "--standby-report", str(unplugged_path)]
+    meter_args = ["--wifi-meter", *usb_args[1:]]
     usb_power_path = Path(tmp) / "unplugged-power.json"
     usb_power_path.write_text(json.dumps(usb_power_report))
     usb_power_args = ["--wifi-callbacks-unplugged-power", "--standby-report", str(usb_power_path)]
@@ -984,6 +1046,13 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(unplugged), ["--wifi-unplugged", "--standby-report", str(unplugged_path)], usb_good),
             (capture(unplugged), ["--wifi-unplugged"], None),
             (capture(usb_callbacks), usb_args, usb_callbacks_good),
+            (capture(meter_run), meter_args, meter_good),
+            (capture(meter_run), ["--wifi-meter"], None),
+            (capture(meter_run), ["--wifi-met", *usb_args[1:]], None),
+            (capture(meter_run), [*meter_args, usb_args[0]], None),
+            (capture(meter_run), usb_args, None),
+            (capture(usb_callbacks), meter_args, None),
+            (capture([s.replace("4012000", PRIVATE) for s in meter_run]), meter_args, None),
             (capture(usb_callbacks_power), usb_power_args, usb_power_good),
             (capture(usb_callbacks_power), usb_power_args[:1], None),
             (capture(usb_callbacks_power), [usb_power_args[0], *usb_args[1:]], None),

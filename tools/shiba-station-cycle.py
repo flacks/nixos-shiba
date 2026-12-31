@@ -107,13 +107,14 @@ CALLBACKS = "phosh-wifi-callbacks"
 CALLBACKS_POWER = "phosh-wifi-callbacks-power"
 CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
 UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
-UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER)
+METER = "phosh-wifi-meter"
+UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER, METER)
 FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER, UNPLUGGED_POWER)
 ENDURANCE_ROUNDS = 30
 NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged",
             CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power",
             CALLBACKS_UNPLUGGED: "--wifi-callbacks-unplugged",
-            UNPLUGGED_POWER: "--wifi-callbacks-unplugged-power"}
+            UNPLUGGED_POWER: "--wifi-callbacks-unplugged-power", METER: "--wifi-meter"}
 STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, *UNPLUGGED_MODES, CALLBACKS, CALLBACKS_POWER)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
@@ -526,6 +527,18 @@ def usb_link():
                      r"cc=[0-9]{1,10} power=[0-9]{1,10} errors=0 faulted=0")
 
 
+def network_sample():
+    # Keep awake readings separate from the three frozen measurements.
+    base = SYS / "class/power_supply/shiba-battery"
+    def read(name, low, high):
+        value = int(usb_field(base / name, r"-?(?:0|[1-9][0-9]{0,7})"))
+        require(low <= value <= high)
+        return value
+    return dict(current_ua=read("current_now", -10000000, 10000000),
+                avg_ua=read("current_avg", -10000000, 10000000),
+                voltage_uv=read("voltage_now", 3000000, 4600000))
+
+
 def usb_snapshot():
     tcpm = SYS / "bus/i2c/devices/20-0025"
     udc = SYS / "class/udc/11210000.usb"
@@ -660,6 +673,7 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
 
     indices, services = {current[0]}, {current[1]}
     reports = []
+    network = []
     for number, scripts in enumerate(rounds, 1):
         stage("before-round", number)
         # The start cue may land just before PID 1 refreshes the watchdog.
@@ -678,6 +692,8 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
                                  stage=stage if unplugged else None))
         stage("network", number)
         current = check_network(station, number + 1, phosh)
+        if mode == METER:
+            network.append(network_sample())
         require(current[0] not in indices and current[1] not in services)
         indices.add(current[0])
         services.add(current[1])
@@ -685,6 +701,8 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
             stage("after-round", number)
             check_unplugged(usb_snapshot(), irq, baseline)
     stage("publish", count)
+    if mode == METER:
+        record(folder / "network.json", network)
     publish(result, b"".join(reports))
     stage("complete", count)
 

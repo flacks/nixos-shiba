@@ -106,11 +106,12 @@ CALLBACKS = "phosh-wifi-callbacks"
 CALLBACKS_POWER = "phosh-wifi-callbacks-power"
 CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
 CALLBACKS_UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
+METER = "phosh-wifi-meter"
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 ENDURANCE_CYCLES = 30
 STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED,
-                            CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER)
+                            CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER, METER)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -592,7 +593,7 @@ check_freezes() {
 def standby_mode(action):
     if action == CALLBACKS_UNPLUGGED_POWER:
         return b"unplugged-power"
-    if action in (UNPLUGGED, CALLBACKS_UNPLUGGED):
+    if action in (UNPLUGGED, CALLBACKS_UNPLUGGED, METER):
         return b"unplugged"
     return b"power" if action in ("phosh-power-standby", CALLBACKS_POWER) else b"timer"
 
@@ -900,6 +901,10 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     callbacks = trial(b"CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=")
     endurance = trial(b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=")
     unplugged = trial(b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=")
+    meter = trial(b"CONFIG_SHIBA_PHOSH_METER_TEST=")
+    if meter and not (unplugged and callbacks and trial(b"CONFIG_SHIBA_MAX77759_AUTO=")
+                      and trial(b"CONFIG_SHIBA_MAX77759_GAUGE=") and trial(b"CONFIG_BATTERY_MAX17042=")):
+        raise ValueError
     if endurance and (callbacks or unplugged):
         raise ValueError
     if endurance or unplugged:
@@ -919,7 +924,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             cycle_modes = (ENDURANCE,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
         elif unplugged or callbacks:
-            if unplugged and callbacks:
+            if meter:
+                cycle_modes = (METER,) + RESULT
+            elif unplugged and callbacks:
                 cycle_modes = (CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER) + RESULT
             elif unplugged:
                 cycle_modes = (UNPLUGGED,) + RESULT
@@ -1010,7 +1017,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         raise ValueError
     # Timer-only callback images have the same config and boot flags.
     power_markers = image.count(b"freeze-1-power\0") if callbacks else 0
-    if power_markers > 1:
+    if power_markers > 1 or (meter and power_markers) or image.count(b"shiba-meter: phase=") != int(meter):
         raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1

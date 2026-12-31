@@ -93,12 +93,13 @@ class FreezerCycle(unittest.TestCase):
                    "phosh-wifi-callbacks-power": ["--wifi-callbacks-power", "1"],
                    "phosh-wifi-callbacks-unplugged": ["--wifi-callbacks-unplugged", str(self.number)],
                    "phosh-wifi-callbacks-unplugged-power": ["--wifi-callbacks-unplugged-power", str(self.number)],
+                   "phosh-wifi-meter": ["--wifi-meter", str(self.number)],
                    "phosh-endurance": ["--wifi-endurance", str(self.number)],
                    "phosh-unplugged": ["--wifi-unplugged", str(self.number)],
                    "phosh-power-rejoin": ["--wifi-cycles-power", "1"]}
         capture = self.phosh.endswith("-rejoin") or self.phosh in (
             "phosh-endurance", "phosh-unplugged", "phosh-wifi-callbacks", "phosh-wifi-callbacks-power",
-            "phosh-wifi-callbacks-unplugged", "phosh-wifi-callbacks-unplugged-power")
+            "phosh-wifi-callbacks-unplugged", "phosh-wifi-callbacks-unplugged-power", "phosh-wifi-meter")
         self.assertEqual(args, ["systemd-inhibit", "--what=handle-power-key", "--mode=block",
                                 "--who=shiba-keys", "--why=WiFi-resume", "bash",
                                 "-s", "--", *options[self.phosh]])

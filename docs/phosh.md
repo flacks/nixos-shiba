@@ -2647,6 +2647,84 @@ The transmit drop counter rose by one between the two checks. Neither
 transfer added any errors or drops. USB and storage stayed powered.
 This test did not measure battery current.
 
+#### Current samples around a ten-second idle wait
+
+Use a fresh temporary boot of `stablePhoshWifiMeterKernel`. This
+profile registers the [read-only MAX77759 gauge](handheld.md#read-only-battery-gauge)
+and accepts only timer wakes. It leaves the installed kernel alone.
+It moves three seconds from the final open-queue storage check into
+the idle wait. The six-second storage check remains available on the
+ordinary unplugged profile. Both keep the same watchdog thresholds.
+
+Follow the [unplugged procedure](#testing-wi-fi-recovery-with-usb-unplugged)
+with `--phosh-wifi-meter` for the image test and packer. Keep
+`--defer-wifi` and use a separate private output path. Before starting
+Wi-Fi, check the four gauge samples with the cable still attached.
+
+```bash
+"${phone[@]}" 'sh -s -- --registered' < tools/shiba-gauge.sh > "$capture.gauge"
+python3 -IB tests/handheld-gauge-report.py --registered --report "$capture.gauge"
+start_radio 1
+check_radio
+resume_station phosh-wifi-meter --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+```
+
+Wait for the worker to arm, disconnect for five minutes and leave the
+buttons alone. After reattaching, check the USB link, boot identity
+and progress as above. Keep the network samples with the timing report.
+
+```bash
+"${phone[@]}" 'cat /run/shiba-standby/network.json' > "$capture.network.json"
+resume_station standby-result > "$capture.standby.json"
+```
+
+Check traffic in both directions, force a reconnect, repeat the traffic
+check and stop radio 4. Save the kernel log before rebooting.
+
+```bash
+"${phone[@]}" 'dmesg --kernel --notime --color=never' > "$capture.dmesg"
+python3 -IB tests/phosh-freezer.py --wifi-meter \
+  --standby-report "$capture.standby.json" "$capture.dmesg" > "$capture.json"
+```
+
+The kernel reads current, hardware-averaged current and voltage before
+device preparation, just after device completion and three seconds
+later while userspace is still frozen. The gauge shares HSI2C11 with
+the USB port controller. All readings occur outside the interval when
+the driver holds the Type-C interrupt. Each `elapsed_us` covers the
+three register reads. The worker samples the same properties after
+each successful DNS and HTTPS check.
+
+These are point samples. The gauge can still reflect the previous load
+just after resume. Its averaging window runs independently of Linux.
+Neither current field measures the average over the ten-second wait.
+
+The December 31 run stayed unplugged for 340 seconds. The gauge
+reported a 5 mΩ shunt and task period `0x1680`. One charge-counter
+step was 1 mAh, equivalent to 360 mA over ten seconds. The table
+uses the magnitude of the signed `current_now` discharge readings.
+The third reading followed device resume by three seconds, before
+userspace thawed. The final reading followed DNS and HTTPS over Wi-Fi.
+
+| Cycle | Idle wait | Before PM | On resume | Three seconds later | After network checks | Thaw to IPv4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.148 s | 557.5 mA | 483.1 mA | 437.5 mA | 605.3 mA | 16.42 s |
+| 2 | 10.136 s | 522.8 mA | 455.3 mA | 427.5 mA | 679.4 mA | 16.30 s |
+| 3 | 10.236 s | 523.4 mA | 472.5 mA | 453.4 mA | 650.0 mA | 16.43 s |
+
+Each group of three in-kernel reads took 1.20–1.32 ms. The watchdog
+counted down continuously and had 45 seconds left after each thaw.
+Every cycle restored all 430 noirq entries and 13 masked interrupts.
+UFS issued no commands while frozen. The same locked Phosh session
+and keyboard survived. The phone regained USB on the same boot and
+passed a direct storage readback.
+
+The Pixel sent and received 399.1/393.7 Mbit/s after the third wake
+and 408.2/401.8 Mbit/s after a forced reconnect. The transmit drop
+counter rose by one between checks. Neither transfer increased any
+error or drop counter. USB and storage remained powered throughout.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

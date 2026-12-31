@@ -30,7 +30,12 @@ WIFI_CYCLES_FLAG = "shiba.phosh_wifi_cycles=1"
 ENDURANCE_FLAG = "shiba.phosh_wifi_endurance=1"
 UNPLUGGED_FLAG = "shiba.phosh_wifi_unplugged=1"
 POWER_RECORD = re.compile(r"PM: shiba-dpm: power_irq=([1-9][0-9]{0,9}) entered=1 fallback=([01]) "
-                          r"returned_us=([1-9][0-9]{5,6}) masked=([1-9][0-9]{0,4})")
+                          r"returned_us=([1-9][0-9]{5,7}) masked=([1-9][0-9]{0,4})")
+METER_RECORD = re.compile(r"shiba-meter: phase=(before|resume|tail) "
+                          r"current_ua=(?P<current_ua>0|-?[1-9][0-9]{0,7}) "
+                          r"avg_ua=(?P<avg_ua>0|-?[1-9][0-9]{0,7}) "
+                          r"voltage_uv=(?P<voltage_uv>[1-9][0-9]{6}) "
+                          r"elapsed_us=(?P<elapsed_us>[1-9][0-9]{0,5})")
 IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
                          r"returned_us=([1-9][0-9]{5}) entered=1 fallback=0 masked=([1-9][0-9]{0,4})")
 TIMER_RECORD = re.compile(r"PM: shiba-dpm: timer_ms=200 fired_us=([1-9][0-9]{5}) "
@@ -102,7 +107,7 @@ FAILURE = re.compile(
     r"\b(?:dhd|wlan|wi-?fi|pcie?|station|DMA|MSI)\b.*\b(?:warn(?:ing)?|timeout|error|failed|failure)\b|"
     r"\bwarn(?:ing)?\b.*\b(?:dhd|wlan|wi-?fi|pcie?|station|DMA|MSI)\b|"
     r"(?:link transition|link cleanup|PCI (?:host )?cleanup|channel 1 shutdown) failed", re.I)
-FREEZER = re.compile(r"phosh freezer |phosh idle cycle|shiba-ufs: |shiba-dpm:|shiba-cl0:|shiba-callbacks:|"
+FREEZER = re.compile(r"phosh freezer |phosh idle cycle|shiba-ufs: |shiba-dpm:|shiba-cl0:|shiba-callbacks:|shiba-meter:|"
                      r"Freezing (?:user space|remaining freezable)|"
                      r"OOM killer (?:disabled|enabled)|Restarting (?:tasks:|kernel threads)")
 FAULT = re.compile(r"\b(?:warn(?:ing)?|error|failed|failure|timeout|timed out|aborted)\b|"
@@ -198,7 +203,7 @@ def check_sample(sample, minimum):
             "Watchdog sample invalid or too low")
 
 
-def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0):
+def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0, meter=None):
     before = [e for e in events if e[0] < begin]
     after = [e for e in events if e[0] > thaw]
     # The stage 1 feeder closes a nowayout watchdog. Require a matching
@@ -253,8 +258,17 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
         suspend, resume = (sample for _, _, sample in during)
         require(pre["timeleft"] >= 57 and suspend["timeleft"] >= 56,
                 "Insufficient watchdog time before the Power wait")
+        if meter:
+            # The gauge shares the Type-C bus. All three reads happen
+            # outside CL0 suspend, with a shorter UFS check after resume.
+            tail_us = 3000000 + meter["resume"]["elapsed_us"] + meter["tail"]["elapsed_us"]
+            require(post["boottime_ns"] - resume["boottime_ns"] >= tail_us * 1000,
+                    "Missing post-resume observation interval")
+            observation_us = tail_us + meter["before"]["elapsed_us"]
+        else:
+            observation_us = 6000000
         require(resume["boottime_ns"] - suspend["boottime_ns"] >= power_waits_us * 1000 and
-                delta >= (6000 + freezer_ms) * 1_000_000 + power_waits_us * 1000,
+                delta >= freezer_ms * 1_000_000 + (observation_us + power_waits_us) * 1000,
                 "Watchdog interval shorter than the Power test")
     for reading in [p for _, _, p in during] + [post]:
         elapsed = reading["boottime_ns"] - pre["boottime_ns"]
@@ -270,15 +284,16 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
            wifi_callbacks=False, wifi_callbacks_power=False, wifi_callbacks_unplugged=False,
-           wifi_callbacks_unplugged_power=False, wifi_endurance=False, wifi_unplugged=False, standby=None):
+           wifi_callbacks_unplugged_power=False, wifi_meter=False, wifi_endurance=False, wifi_unplugged=False,
+           standby=None):
     # Each Power-first trial uses the same boot flags as its timer-only
     # counterpart. Select the expected wakes independently of the capture.
     require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
                  wifi_callbacks, wifi_callbacks_power, wifi_callbacks_unplugged, wifi_callbacks_unplugged_power,
-                 wifi_endurance, wifi_unplugged)) <= 1,
+                 wifi_meter, wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
     first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power or wifi_callbacks_unplugged_power
-    wifi_callbacks_unplugged = wifi_callbacks_unplugged or wifi_callbacks_unplugged_power
+    wifi_callbacks_unplugged = wifi_callbacks_unplugged or wifi_callbacks_unplugged_power or wifi_meter
     wifi_callbacks = wifi_callbacks or wifi_callbacks_power or wifi_callbacks_unplugged
     wifi_resume = wifi_resume or wifi_resume_power
     wifi_cycles = wifi_cycles or wifi_cycles_power or wifi_endurance or wifi_unplugged
@@ -323,7 +338,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
     expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + callbacks + irq_timer + idle_loop + power
     count = wakes if idle_cycles else 1
-    width = expected + idle_cycles
+    width = expected + idle_cycles + 3 * wifi_meter
     require(len(records) == count * width and records[0][0] > cmd, "Missing or repeated freezer records")
     # Each USI parent reports the same registers at probe and resume_noirq.
     # Probe order can vary. Only the callback profiles can repeat those reports.
@@ -350,7 +365,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
         timer_cycle = idle_cycles and (index > 0 or not first_power)
         result = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
                               late=late, noirq=noirq, callbacks=callbacks, irq_timer=irq_timer, idle_loop=idle_loop,
-                              power=power, power_timeout=power_timeout or timer_cycle)
+                              power=power, power_timeout=power_timeout or timer_cycle, meter=wifi_meter)
         if not idle_cycles:
             return result
         if cycles:
@@ -385,6 +400,9 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                 hold, release = events[1][0], events[2][0]
                 require(all(line in lines[hold + 1:release] for line in USI_RECORDS),
                         "USI resume outside the TCPM hold")
+                if wifi_meter:
+                    before, resume, _ = [j for j, s in records[i:i + width] if s.startswith("shiba-meter:")]
+                    require(before < hold and release < resume, "Meter access inside the TCPM hold")
         result["unplugged"] = True
     else:
         require(not unplugged, "Unexpected detached USB controller test")
@@ -538,8 +556,18 @@ def check_thaw(lines, watchdogs, thaw, marker, *, end=None, row=None, next_freez
         check_overlap(events, marker, row, next_freeze=next_freeze)
 
 
+def meter_sample(line, phase):
+    match = METER_RECORD.fullmatch(line)
+    require(match and match[1] == phase, "Missing or out-of-order meter sample")
+    values = {key: int(value) for key, value in match.groupdict().items()}
+    require(abs(values["current_ua"]) <= 10000000 and abs(values["avg_ua"]) <= 10000000 and
+            3000000 <= values["voltage_uv"] <= 4600000 and values["elapsed_us"] <= 100000,
+            "Invalid meter value or read duration")
+    return values
+
+
 def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, callbacks, irq_timer, idle_loop,
-                 power, power_timeout):
+                 power, power_timeout, meter):
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
             "Error during storage or task freeze")
@@ -563,6 +591,8 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
     expect("OOM killer disabled.")
     kernel_ms = stage("remaining freezable tasks")
     dpm = {}
+    if meter:
+        dpm["meter"] = {"before": meter_sample(take(), "before")}
     cl0 = []
     power_waits_us = 0
     if devpm:
@@ -597,7 +627,8 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
             irq, fallback, power_us, power_masked = map(int, match.groups())
             require(irq <= 0x7fffffff and power_masked == idle_masked == 13,
                     "Unexpected Power IRQ or masked count")
-            minimum, limit = (7000000, 7500000) if power_timeout else (250000, 7000000)
+            fallback_us = 10000000 if meter else 7000000
+            minimum, limit = (fallback_us, fallback_us + 500000) if power_timeout else (250000, fallback_us)
             require(bool(fallback) == power_timeout and minimum <= power_us < limit,
                     "Unexpected Power wake source or duration")
             power_waits_us = completed + returned + power_us
@@ -658,9 +689,13 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
         expect(SCSI_RECORD)
         bus = 7 if prepare else 6
         require(records[bus + 1][0] == records[bus][0] + 1, "Nonadjacent SCSI and retained reports")
+    if meter:
+        dpm["meter"]["resume"] = meter_sample(take(), "resume")
     expect("shiba-ufs: retained device_suspend=1 host_suspend=1 host_resume=1 device_resume=1")
     expect("shiba-ufs: wlun drained=1 quiesced=1 pm_only=1 resumed=1 released=1")
     expect("shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4")
+    if meter:
+        dpm["meter"]["tail"] = meter_sample(take(), "tail")
     totals = re.fullmatch("shiba-ufs: totals" + "".join(
         f" {name}=(?P<{name}>0|[1-9][0-9]{{0,19}})" for name in ("scsi", "mgmt", "tm", "uic")),
         take())
@@ -672,8 +707,8 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
     expect("Restarting tasks: Done")
     expect(HOST + "thawed host idle")
     samples = watchdog(lines, watchdogs, begin, thaw, cl0, power_waits_us=power_waits_us,
-                       freezer_ms=user_ms + kernel_ms)
-    require(samples["watchdog_sample_ms"] >= 6000 + user_ms + kernel_ms,
+                       freezer_ms=user_ms + kernel_ms, meter=dpm.get("meter"))
+    require(samples["watchdog_sample_ms"] >= (3000 if meter else 6000) + user_ms + kernel_ms,
             "Watchdog interval shorter than freezer stages")
     if scsi:
         samples.update(scsi_bus_suspended=7, scsi_bus_resumed=7, scsi_disks=4, scsi_unbound=2,
@@ -718,6 +753,8 @@ if __name__ == "__main__":
                          help="Require noirq callbacks during all three timer wakes after USB detach")
     profile.add_argument("--wifi-callbacks-unplugged-power", action="store_true",
                          help="Require noirq callbacks on a Power wake then two timer wakes after USB detach")
+    profile.add_argument("--wifi-meter", action="store_true",
+                         help="Require battery readings around each of three ten-second timer wakes after USB detach")
     profile.add_argument("--wifi-endurance", action="store_true",
                          help="Require thirty timer wakes with a radio restart and standby timings for each")
     parser.add_argument("--standby-report", type=Path,
@@ -740,6 +777,7 @@ if __name__ == "__main__":
                                 wifi_callbacks=args.wifi_callbacks, wifi_callbacks_power=args.wifi_callbacks_power,
                                 wifi_callbacks_unplugged=args.wifi_callbacks_unplugged,
                                 wifi_callbacks_unplugged_power=args.wifi_callbacks_unplugged_power,
+                                wifi_meter=args.wifi_meter,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

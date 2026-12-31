@@ -38,6 +38,7 @@ class Standby(unittest.TestCase):
         self.stats = s.station["SYS"] / "statistics"
         self.power = False
         self.callbacks = False
+        self.meter = False
         self.unplugged = False
         self.detached_cc = 0x10
         self.rounds = 3
@@ -73,6 +74,11 @@ class Standby(unittest.TestCase):
     def store(self, path, data):
         self.publish(path, data)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        if path.name == "network.tmp":
+            self.assertTrue(self.meter and self.unplugged)
+            self.assertEqual(self.station.history.count("https"), 3)
+            self.assertLess(len(data), 512)
+            return
         if path.name in ("progress.tmp", "unplugged.tmp"):
             self.assertTrue(self.unplugged)
             self.assertLess(len(data), 512)
@@ -166,6 +172,8 @@ class Standby(unittest.TestCase):
                 b.phosh = "phosh-wifi-callbacks-unplugged" if self.callbacks else "phosh-unplugged"
                 if self.power:
                     b.phosh = "phosh-wifi-callbacks-unplugged-power"
+                if self.meter:
+                    b.phosh = "phosh-wifi-meter"
                 self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
             self.assertEqual(args[5], f"stop{b.number}")
             self.assertEqual(len(self.readers), 2 if self.power else 0)
@@ -237,6 +245,8 @@ class Standby(unittest.TestCase):
             mode = "phosh-wifi-callbacks-unplugged" if self.callbacks else "phosh-unplugged"
             if self.power:
                 mode = "phosh-wifi-callbacks-unplugged-power"
+            if self.meter:
+                mode = "phosh-wifi-meter"
         try:
             with patch.object(Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["standby"](s.boot, s.station, s.wifi, mode, fixture["LOCKS"], self.folder)
@@ -329,6 +339,22 @@ class Standby(unittest.TestCase):
         self.detached_cc = 0x30
         self.check_unplugged_run()
         self.assertEqual(self.readers, [])
+
+    def test_meter_samples(self):
+        self.callbacks = self.meter = True
+        self.usb()
+        gauge = self.worker["SYS"] / "class/power_supply/shiba-battery"
+        gauge.mkdir(parents=True)
+        (gauge / "current_now").write_text("-350000\n")
+        (gauge / "current_avg").write_text("-175000\n")
+        (gauge / "voltage_now").write_text("4023000\n")
+        self.exercise()
+        self.assertEqual(json.loads((self.folder / "network.json").read_bytes()),
+                         [dict(current_ua=-350000, avg_ua=-175000, voltage_uv=4023000)] * 3)
+        for raw in ("9999999\n", "4023000\nextra\n", "-1\n", "0\n", "4.2\n"):
+            (gauge / "voltage_now").write_text(raw)
+            with self.assertRaises(ValueError):
+                self.worker["network_sample"]()
 
     def test_callbacks_unplugged_round_limit(self):
         with self.assertRaises(ValueError):

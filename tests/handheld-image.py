@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 wifi_trials = ("--phosh-wifi-resume", "--phosh-wifi-cycles", "--phosh-wifi-endurance", "--phosh-wifi-unplugged",
-               "--phosh-wifi-callbacks", "--phosh-wifi-callbacks-unplugged")
+               "--phosh-wifi-callbacks", "--phosh-wifi-callbacks-unplugged", "--phosh-wifi-meter")
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
             "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm", "--phosh-late", "--phosh-noirq",
             "--phosh-callbacks", "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-callbacks-idle",
@@ -29,7 +29,8 @@ slab = mode == "--wlan-slab"
 phosh_thaw_wifi = mode == "--phosh-thaw-wifi"
 phosh_thaw_pcie = mode == "--phosh-thaw-pcie" or phosh_thaw_wifi
 phosh_wifi_endurance = mode == "--phosh-wifi-endurance"
-phosh_wifi_unplugged = mode in ("--phosh-wifi-unplugged", "--phosh-wifi-callbacks-unplugged")
+phosh_wifi_meter = mode == "--phosh-wifi-meter"
+phosh_wifi_unplugged = mode in ("--phosh-wifi-unplugged", "--phosh-wifi-callbacks-unplugged") or phosh_wifi_meter
 extended_log = phosh_wifi_endurance or phosh_wifi_unplugged
 phosh_wifi_cycles = mode in ("--phosh-wifi-cycles", "--phosh-wifi-callbacks") or extended_log
 phosh_wifi_resume = mode == "--phosh-wifi-resume" or phosh_wifi_cycles
@@ -38,7 +39,7 @@ phosh_power_wake = mode == "--phosh-power-wake" or phosh_idle_cycles
 phosh_idle_loop = mode in ("--phosh-idle-loop", "--phosh-callbacks-idle") or phosh_power_wake
 phosh_irq_timer = mode == "--phosh-irq-timer" or phosh_idle_loop
 phosh_callbacks = mode in ("--phosh-callbacks", "--phosh-callbacks-idle", "--phosh-wifi-callbacks",
-                           "--phosh-wifi-callbacks-unplugged")
+                           "--phosh-wifi-callbacks-unplugged") or phosh_wifi_meter
 phosh_noirq = mode == "--phosh-noirq" or phosh_callbacks or phosh_irq_timer
 phosh_late = mode == "--phosh-late" or phosh_noirq
 phosh_devpm = mode == "--phosh-devpm" or phosh_late
@@ -55,7 +56,7 @@ release = mode == "--wlan-release-test" or pci_test
 retain = mode == "--wlan-retain-test" or release
 phy = mode == "--wlan-phy-test" or retain
 side_keys = mode == "--side-keys" or wlan_keys
-auto_gauge = mode == "--development-root"
+auto_gauge = mode == "--development-root" or phosh_wifi_meter
 gauge = mode == "--gauge" or auto_gauge
 development = mode == "--development-root" or side_keys or gauge or phy or host
 if stage or development:
@@ -237,6 +238,11 @@ with tempfile.TemporaryDirectory() as tmp:
             # Replacing the external config, even together with its callback
             # log string, must fail the check against the compiled config.
             (altered / "config").write_text(other_config)
+            if (other == "--phosh-wifi-meter") != phosh_wifi_meter:
+                # The gauge initcall is checked before the callback log.
+                pack(dest, "Unexpected automatic battery gauge registration", kernel=altered, profile=other)
+                shutil.copyfile(kernel / "config", altered / "config")
+                return
             if change_callbacks:
                 pack(dest, "Unexpected Phosh noirq callback observation", kernel=altered, profile=other)
                 image = (kernel / "Image").read_bytes()
@@ -264,8 +270,17 @@ with tempfile.TemporaryDirectory() as tmp:
         if phosh_wifi_resume:
             settings = ("CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n", "CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\n",
                         "CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y\n", "CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y\n")
+            meter_settings = ("CONFIG_SHIBA_PHOSH_METER_TEST=y\n", "CONFIG_BATTERY_MAX17042=y\n",
+                              "CONFIG_SHIBA_MAX77759_GAUGE=y\n", "CONFIG_SHIBA_MAX77759_AUTO=y\n")
             resume_config = config
             required_options = (phosh_wifi_cycles, phosh_wifi_endurance, phosh_wifi_unplugged, phosh_callbacks)
+            if phosh_wifi_meter:
+                # Keep checking the original embedded bytes, even if all
+                # enabled options match after normalization.
+                (altered / "config").write_text(config + "\n")
+                pack(dest, "Embedded kernel config mismatch", kernel=altered)
+                required_options += (True,) * len(meter_settings)
+                settings += meter_settings
             for setting, required in zip(settings, required_options, strict=True):
                 assert config.splitlines(keepends=True).count(setting) == int(required)
                 resume_config = resume_config.replace(setting, "")
@@ -279,8 +294,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 for wrong in ("", shift * 2, "CONFIG_LOG_BUF_SHIFT=17\n"):
                     (altered / "config").write_text(config.replace(shift, wrong))
                     pack(dest, "Unexpected v4 settings", kernel=altered)
+            unplugged_callbacks = (settings[0], settings[2], settings[3])
             alternatives = ((), (settings[0],), settings[:2], (settings[0], settings[2]),
-                            (settings[0], settings[3]), (settings[0], settings[2], settings[3]))
+                            (settings[0], settings[3]), unplugged_callbacks, unplugged_callbacks + meter_settings)
             for options, other in zip(alternatives, wifi_trials, strict=True):
                 if other != profile_name:
                     extended = settings[1] in options or settings[2] in options
@@ -509,7 +525,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                "SHIBA_PHOSH_IDLE_CYCLES_TEST", "SHIBA_PHOSH_THAW_PCIE_TEST",
                                "SHIBA_PHOSH_THAW_WIFI_TEST", "SHIBA_PHOSH_WIFI_RESUME_TEST",
                                "SHIBA_PHOSH_WIFI_CYCLES_TEST", "SHIBA_PHOSH_WIFI_ENDURANCE_TEST",
-                               "SHIBA_PHOSH_WIFI_UNPLUGGED_TEST",
+                               "SHIBA_PHOSH_WIFI_UNPLUGGED_TEST", "SHIBA_PHOSH_METER_TEST",
                                "SHIBA_RAM_WLAN_RESTART",
                                "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
                                "PM_GENERIC_DOMAINS_SLEEP", "FW_CACHE", "VT_CONSOLE_SLEEP",
@@ -554,6 +570,9 @@ with tempfile.TemporaryDirectory() as tmp:
                         options.append("SHIBA_PHOSH_WIFI_ENDURANCE_TEST")
                     if phosh_wifi_unplugged:
                         options.append("SHIBA_PHOSH_WIFI_UNPLUGGED_TEST")
+                    if phosh_wifi_meter:
+                        options.extend(("SHIBA_PHOSH_METER_TEST", "BATTERY_MAX17042",
+                                        "SHIBA_MAX77759_GAUGE", "SHIBA_MAX77759_AUTO"))
                     for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
@@ -735,6 +754,13 @@ with tempfile.TemporaryDirectory() as tmp:
             irqs = b"shiba-dpm: irqs=%u masked=%u unmasked=%u\n"
             markers.append((irqs, "Unexpected Phosh IRQ observation"))
             markers.append((callbacks, "Unexpected Phosh noirq callback observation"))
+            meter = b"shiba-meter: phase="
+            markers.append((meter, "Unexpected Phosh battery meter observation"))
+            if phosh_wifi_meter:
+                image = (kernel / "Image").read_bytes() + meter
+                (altered / "Image").write_bytes(image)
+                (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                pack(dest, "Unexpected Phosh battery meter observation", kernel=altered)
             timer = b"shiba-dpm: timer_ms=%u fired_us=%u completed_us=%u still_masked=%u\n"
             markers.append((timer, "Unexpected Phosh IRQ timer observation"))
             idle = b"shiba-dpm: idle_ms=%u fired_us=%u returned_us=%u entered=%u fallback=%u masked=%u\n"
@@ -763,7 +789,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 for marker in (b"shiba-unplugged: tcpm idle hold=%u", b"shiba-unplugged: dwc3 retained resume=%u", None):
                     image = (kernel / "Image").read_bytes()
                     image = (image.replace(marker, b"X" * len(marker)) if marker else
-                             image + b"freeze-1-power\0" * (1 + int(phosh_callbacks)))
+                             image + b"freeze-1-power\0" * (1 + int(phosh_callbacks and not phosh_wifi_meter)))
                     (altered / "Image").write_bytes(image)
                     (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
                     pack(dest, "Unexpected Phosh unplugged controls", kernel=altered)
@@ -831,6 +857,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (phosh_late and marker in (late, direct)) or
                         (phosh_noirq and marker in (noirq, irqs)) or
                         (phosh_callbacks and marker == callbacks) or
+                        (phosh_wifi_meter and marker == meter) or
                         (phosh_irq_timer and marker == timer) or
                         (phosh_idle_loop and marker == idle) or
                         (phosh_power_wake and marker == power) or

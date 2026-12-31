@@ -19,6 +19,11 @@
 #define IS_ENABLED(x) IS_ENABLED_##x
 #define IS_ENABLED_CONFIG_SHIBA_WLAN_MSI CONFIG_SHIBA_WLAN_MSI
 #define IS_ENABLED_CONFIG_PCIEASPM CONFIG_PCIEASPM
+#ifdef CONFIG_SHIBA_PHOSH_METER_TEST
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_METER_TEST 1
+#else
+#define IS_ENABLED_CONFIG_SHIBA_PHOSH_METER_TEST 0
+#endif
 #ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
 #define IS_ENABLED_CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST 1
 #else
@@ -66,8 +71,10 @@ struct shiba_wlan_msi {
 static struct mutex system_transition_mutex;
 #endif
 #if defined(CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST) && defined(CONFIG_SHIBA_PHOSH_CALLBACKS_TEST)
+#ifndef CONFIG_SHIBA_PHOSH_METER_TEST
 #define TEST_POWER_REQUEST
 static bool power_first;
+#endif
 bool shiba_phosh_power_requested(void);
 #define lockdep_assert_held(m) assert((m) == &system_transition_mutex && (m)->held)
 #endif
@@ -361,6 +368,9 @@ static void check_freezing(void)
 	assert(FREEZE("freeze-1-power\n") == -EBUSY);
 	assert(FREEZE("freeze-1\n") == -EBUSY);
 	assert(shiba_phosh_power_requested() == (power_first && !step));
+#elif defined(CONFIG_SHIBA_PHOSH_METER_TEST)
+	assert(!shiba_phosh_power_requested());
+	assert(FREEZE("freeze-1-power\n") == -EINVAL);
 #endif
 	radio_blocked();
 	assert(system_transition_mutex.held);

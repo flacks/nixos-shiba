@@ -365,7 +365,8 @@ class FreezerRelay(unittest.TestCase):
                 self.assertIn('flock -n "$2"', script)
                 self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
 
-    def individual_wakes(self, number, *, callbacks=False, callback_power=False, endurance=False, unplugged=False):
+    def individual_wakes(self, number, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
+                         meter=False):
         self.phosh_setup()
         config = self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n"
         flags = (self.root / "proc/cmdline").read_bytes().strip() + b" shiba.phosh_wifi_cycles=1"
@@ -376,6 +377,10 @@ class FreezerRelay(unittest.TestCase):
                 image.write(b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n")
                 if callback_power:
                     image.write(b"freeze-1-power\0")
+                if meter:
+                    image.write(b"shiba-meter: phase=")
+                    config += (b"CONFIG_SHIBA_PHOSH_METER_TEST=y\nCONFIG_BATTERY_MAX17042=y\n"
+                               b"CONFIG_SHIBA_MAX77759_GAUGE=y\nCONFIG_SHIBA_MAX77759_AUTO=y\n")
         if endurance:
             config += b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
             flags += b" shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
@@ -409,9 +414,11 @@ class FreezerRelay(unittest.TestCase):
             self.assertIn("rmdir /run/shiba-phosh-thawed", start)
             self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
 
-    def standby(self, power=False, mode=None, *, callbacks=False, callback_power=False, endurance=False, unplugged=False):
+    def standby(self, power=False, mode=None, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
+                meter=False):
         cycles = 30 if endurance else 3
-        options = dict(callbacks=callbacks, callback_power=callback_power, endurance=endurance, unplugged=unplugged)
+        options = dict(callbacks=callbacks, callback_power=callback_power, endurance=endurance, unplugged=unplugged,
+                       meter=meter)
         self.individual_wakes(1, **options)
         self.args.round = None
         self.base.write("mode", mode or (b"power\n" if power else b"timer\n"))
@@ -427,6 +434,8 @@ class FreezerRelay(unittest.TestCase):
             action = "phosh-wifi-callbacks-unplugged" if callbacks else "phosh-unplugged"
             if power:
                 action = "phosh-wifi-callbacks-unplugged-power"
+            if meter:
+                action = "phosh-wifi-meter"
             expected["unplugged"] = True
             self.base.write("mode", mode or (b"unplugged-power\n" if power else b"unplugged\n"))
         self.assertEqual(self.cycle(action), expected)
@@ -528,6 +537,23 @@ class FreezerRelay(unittest.TestCase):
     def test_callbacks_unplugged_complete(self):
         self.standby(unplugged=True, callbacks=True)
         self.check_unplugged_result()
+
+    def test_meter_complete(self):
+        self.standby(callbacks=True, unplugged=True, meter=True)
+        self.check_unplugged_result()
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-wifi-callbacks-unplugged")
+        settings = self.config.read_bytes()
+        for opt in (b"SHIBA_PHOSH_METER_TEST", b"BATTERY_MAX17042", b"SHIBA_MAX77759_AUTO",
+                    b"SHIBA_MAX77759_GAUGE", b"SHIBA_PHOSH_CALLBACKS_TEST"):
+            self.config.write_bytes(settings.replace(b"CONFIG_" + opt + b"=y\n", b""))
+            with self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        self.config.write_bytes(settings)
+        with (self.root / "Image").open("ab") as image:
+            image.write(b"freeze-1-power\0")
+        with self.assertRaises(ValueError):
+            self.cycle("standby-result")
 
     def test_callbacks_unplugged_power_first(self):
         self.standby(unplugged=True, callbacks=True, callback_power=True, power=True)
