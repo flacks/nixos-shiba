@@ -237,6 +237,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   [Power domain readings](docs/phosh.md#power-domain-status-around-the-idle-wait)
   showed all eight sampled domains reporting power at five checkpoints
   on each of three tickless wakes, including the GPU and display.
+  [Two GPU rails](docs/phosh.md#power-on-the-gpu-core-and-l2-rails)
+  averaged 11.14 mW combined across three device PM cycles. The meter
+  includes entry and resume and leaves other GPU supplies unmeasured.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

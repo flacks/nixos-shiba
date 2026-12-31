@@ -23,17 +23,18 @@
 +#endif
 --- a/drivers/soc/samsung/Kconfig
 +++ b/drivers/soc/samsung/Kconfig
-@@ -539,0 +540,11 @@
+@@ -539,0 +540,12 @@
 +config SHIBA_PHOSH_GPU_METER_TEST
 +	bool "Measure two Shiba GPU rails across the tickless idle test"
 +	depends on SHIBA_PHOSH_DOMAIN_TEST
 +	depends on I2C_SHIBA_ACPM=y && EXYNOS_ACPM_PROTOCOL=y
 +	help
-+	  For a temporary Shiba test boot only. Require the idle S2MPG15
-+	  power meter with its original sensor routing. Enable and latch
-+	  it around device PM, read G3D, G3D L2 and an AoC control, then
-+	  disable it and verify the configuration. Latches consume the
-+	  accumulations of all channels. Leave off for installed images.
++	  For a temporary Shiba test boot only. Require an idle S2MPG15
++	  power meter with either known sensor routes or all routes off.
++	  Set up three channels if needed, measure G3D, G3D L2 and AoC
++	  around device PM, then restore and verify the initial settings.
++	  Latches consume the accumulations of all channels. Leave off
++	  for installed images.
 +
 --- a/drivers/soc/samsung/Makefile
 +++ b/drivers/soc/samsung/Makefile
@@ -53,7 +54,7 @@
 +#endif
 --- /dev/null
 +++ b/drivers/soc/samsung/shiba-gpu-meter.c
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,370 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Shiba suspend experiment. Only the S2MPG15 meter bank is accessible. */
 +#include <linux/delay.h>
@@ -91,36 +92,101 @@
 +	return meter->ops->pmic.update_reg(meter, 2, METER_BANK, reg, 1, value, mask);
 +}
 +
-+/*
-+ * Reject another owner, an outstanding latch, a different sample rate
-+ * or a changed sensor route. Do not program the mux or BUCK enables.
-+ * All accumulators in power mode, internal sampling at 125 Hz.
-+ */
-+static int meter_check(bool enabled)
++/* Only these two idle states have been observed on Shiba. */
++struct meter_config {
++	u8 ctrl[2], mode[6], mux[12];
++};
++
++static const struct meter_config inherited = {
++	.ctrl = { 0x30, 0x3a },
++	.mode = { 0, 0, 0xff, 0x0f, 0xbb, 0x09 },
++	.mux = { 0x01, 0x02, 0x04, 0x05, 0x08, 0x09,
++		 0x22, 0x06, 0x35, 0x5c, 0x5d, 0x0c },
++};
++static const struct meter_config bare = {
++	.ctrl = { 0x0c, 0x3b },
++	.mode = { 0xff, 0x0f, 0xff, 0x0f, 0, 0 },
++};
++static const struct meter_config configured = {
++	.ctrl = { 0x10, 0x3b },
++	.mode = { 0xcd, 0x0f, 0xff, 0x0f, 0x82, 0x01 },
++	.mux = { [1] = 2, [4] = 8, [5] = 9 },
++};
++static const struct meter_config *baseline;
++static unsigned int modified;
++static bool enable_attempted;
++
++/* BUCKEN selects meter sensors, separate from the regulator bank. */
++static const struct {
++	u8 reg, mask, value, original;
++} setup[] = {
++	{ METER_CTRL1, 0x1c, 0x10, 0x0c },	/* Internal 125 Hz */
++	{ ACC_MODE, 0x32, 0, 0x32 },		/* Power on 1, 4, 5 */
++	{ MUXSEL0 + 1, 0x7f, 2, 0 },
++	{ MUXSEL0 + 4, 0x7f, 8, 0 },
++	{ MUXSEL0 + 5, 0x7f, 9, 0 },
++	{ 0x0f, 0x82, 0x82, 0 },		/* BUCK2S, BUCK8S */
++	{ 0x10, 0x01, 0x01, 0 },		/* BUCK9S */
++};
++
++static int meter_config_read(struct meter_config *cfg)
 +{
-+	static const u8 modes[] = { 0, 0, 0xff, 0x0f, 0xbb, 0x09 };
-+	static const u8 mux[] = {
-+		0x01, 0x02, 0x04, 0x05, 0x08, 0x09,
-+		0x22, 0x06, 0x35, 0x5c, 0x5d, 0x0c,
-+	};
-+	u8 ctrl[2], mode[sizeof(modes)], route[sizeof(mux)];
 +	int ret;
 +
-+	ret = meter_read(METER_CTRL1, sizeof(ctrl), ctrl);
++	ret = meter_read(METER_CTRL1, sizeof(cfg->ctrl), cfg->ctrl);
++	if (!ret)
++		ret = meter_read(ACC_MODE, sizeof(cfg->mode), cfg->mode);
++	if (!ret)
++		ret = meter_read(MUXSEL0, 8, cfg->mux);
++	if (!ret)
++		ret = meter_read(MUXSEL0 + 8, 4, cfg->mux + 8);
++	if (ret)
++		pr_warn("shiba-gpu-meter: configuration read failed: %d\n", ret);
++	return ret;
++}
++
++static int meter_mismatch(const struct meter_config *cfg)
++{
++	pr_warn("shiba-gpu-meter: unexpected ctrl=%2phN mode=%6phN mux=%12phN\n",
++		cfg->ctrl, cfg->mode, cfg->mux);
++	return -EBUSY;
++}
++
++static int meter_identify(void)
++{
++	struct meter_config cfg;
++	int ret;
++
++	ret = meter_config_read(&cfg);
 +	if (ret)
 +		return ret;
-+	if (ctrl[0] != (enabled ? 0x31 : 0x30) || ctrl[1] != 0x3a)
-+		return -EBUSY;
-+	ret = meter_read(ACC_MODE, sizeof(mode), mode);
-+	if (!ret)
-+		ret = meter_read(MUXSEL0, 8, route);
-+	if (!ret)
-+		ret = meter_read(MUXSEL0 + 8, 4, route + 8);
-+	if (ret)
-+		return ret;
-+	if (memcmp(mode, modes, sizeof(mode)) || memcmp(route, mux, sizeof(route)))
-+		return -EINVAL;
++	if (!memcmp(&cfg, &inherited, sizeof(cfg)))
++		baseline = &inherited;
++	else if (!memcmp(&cfg, &bare, sizeof(cfg)))
++		baseline = &bare;
++	else
++		return meter_mismatch(&cfg);
 +	return 0;
++}
++
++static int meter_check(const struct meter_config *expected, bool enabled)
++{
++	struct meter_config want = *expected, cfg;
++	int ret;
++
++	if (enabled)
++		want.ctrl[0] |= METER_ENABLE;
++	ret = meter_config_read(&cfg);
++	if (ret)
++		return ret;
++	if (memcmp(&cfg, &want, sizeof(cfg)))
++		return meter_mismatch(&cfg);
++	return 0;
++}
++
++static const struct meter_config *meter_routes(void)
++{
++	return baseline == &bare ? &configured : &inherited;
 +}
 +
 +static int meter_latch(ktime_t *stamp)
@@ -140,7 +206,7 @@
 +		if (ktime_us_delta(*stamp, start) > 160000)
 +			return -ETIMEDOUT;
 +		if (!(ctrl & METER_LATCH))
-+			return ctrl == 0x3a ? 0 : -EIO;
++			return ctrl == baseline->ctrl[1] ? 0 : -EIO;
 +		usleep_range(1000, 2000);
 +	}
 +}
@@ -163,7 +229,7 @@
 +	u8 bytes[3];
 +	int ret;
 +
-+	ret = meter_check(true);
++	ret = meter_check(meter_routes(), true);
 +	if (!ret)
 +		ret = meter_latch(&closing);
 +	if (!ret)
@@ -189,25 +255,81 @@
 +	return ret;
 +}
 +
++/* On a transport error the device may already have acted on the write. */
++static int meter_rollback(void)
++{
++	u8 val;
++	int ret, status = 0;
++
++	/* Check both enables even on partial setup and on a cleanup retry. */
++	if (enable_attempted)
++		status = meter_update(METER_CTRL1, METER_ENABLE, 0);
++	ret = meter_read(METER_CTRL1, 1, &val);
++	if (ret)
++		return ret;
++	if (val & (METER_ENABLE | BIT(1)))
++		return status ?: -EBUSY;
++	enable_attempted = false;
++
++	/* Undo only attempted fields, in reverse order, with acquisition off. */
++	for (int i = ARRAY_SIZE(setup) - 1; i >= 0; i--) {
++		if (!(modified & BIT(i)))
++			continue;
++		ret = meter_read(setup[i].reg, 1, &val);
++		if (ret)
++			return ret;
++		if ((val & setup[i].mask) != setup[i].original) {
++			status = meter_update(setup[i].reg, setup[i].mask, setup[i].original);
++			ret = meter_read(setup[i].reg, 1, &val);
++			if (ret)
++				return ret;
++			if ((val & setup[i].mask) != setup[i].original)
++				continue;
++		}
++		modified &= ~BIT(i);
++	}
++	if (modified)
++		return status ?: -EIO;
++	return meter_check(baseline, false);
++}
++
 +static int meter_restore(void)
 +{
 +	int ret;
 +
 +	if (!restore_needed)
 +		return 0;
-+
-+	/* A failed transport can still have applied the masked update. */
-+	for (int attempt = 0; attempt < 2; attempt++) {
-+		ret = meter_update(METER_CTRL1, METER_ENABLE, 0);
-+		if (!ret)
-+			ret = meter_check(false);
-+		if (!ret) {
-+			restore_needed = false;
-+			return 0;
-+		}
-+	}
-+	pr_err("shiba-gpu-meter: restore failed: %d\n", ret);
++	ret = meter_rollback();
++	if (ret)
++		ret = meter_rollback();
++	if (ret)
++		pr_err("shiba-gpu-meter: restore failed: %d\n", ret);
++	else
++		restore_needed = false;
 +	return ret;
++}
++
++static int meter_enable(void)
++{
++	int ret;
++
++	if (baseline == &bare) {
++		for (unsigned int i = 0; i < ARRAY_SIZE(setup); i++) {
++			modified |= BIT(i);
++			ret = meter_update(setup[i].reg, setup[i].mask, setup[i].value);
++			if (ret)
++				return ret;
++		}
++		ret = meter_check(&configured, false);
++		if (ret)
++			return ret;
++	}
++
++	enable_attempted = true;
++	ret = meter_update(METER_CTRL1, METER_ENABLE, METER_ENABLE);
++	if (ret)
++		return ret;
++	return meter_check(meter_routes(), true);
 +}
 +
 +int shiba_gpu_meter_start(void)
@@ -215,15 +337,13 @@
 +	int ret;
 +
 +	guard(mutex)(&meter_lock);
-+	if (!meter || restore_needed)
++	if (!meter || !baseline || restore_needed)
 +		return -EBUSY;
-+	ret = meter_check(false);
++	ret = meter_check(baseline, false);
 +	if (ret)
 +		return ret;
 +	restore_needed = true;
-+	ret = meter_update(METER_CTRL1, METER_ENABLE, METER_ENABLE);
-+	if (!ret)
-+		ret = meter_check(true);
++	ret = meter_enable();
 +	if (!ret) {
 +		/* Discard the startup interval, including any stale data. */
 +		msleep(64);
@@ -265,17 +385,17 @@
 +		return -ENODEV;
 +
 +	guard(mutex)(&meter_lock);
-+	if (meter)
++	if (meter || restore_needed)
 +		return -EBUSY;
 +	meter = dev_get_drvdata(dev->parent);
 +	if (!meter)
 +		return -EPROBE_DEFER;
-+	ret = meter_check(false);
++	ret = meter_identify();
 +	if (ret) {
 +		meter = NULL;
 +		return dev_err_probe(dev, ret, "unexpected meter configuration\n");
 +	}
-+	dev_info(dev, "meter idle, G3D, L2 and AoC power routes verified\n");
++	dev_info(dev, "idle meter profile: %s\n", baseline == &bare ? "unrouted" : "inherited");
 +	return 0;
 +}
 +
@@ -285,6 +405,7 @@
 +	if (meter) {
 +		meter_restore();
 +		meter = NULL;
++		baseline = NULL;
 +	}
 +}
 +

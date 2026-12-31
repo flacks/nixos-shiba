@@ -2922,13 +2922,29 @@ with the patched Linux tree as its argument to exercise the driver
 against a simulated meter, including transfer and PM failures.
 
 This profile temporarily enables the S2MPG15 power meter. The driver
-requires the idle meter, 125 Hz internal sampling, power accumulation
-and the original sensor routing. It changes only the meter enable bit
-and the self-clearing latch request. A latch consumes the accumulation
-on **every** channel. Keep other meter clients off this boot.
-The driver leaves sensor routing, regulator settings and GPU state
-alone. It verifies the original settings after each cycle and blocks
-another measurement if it cannot verify the restore.
+accepts two exact idle configurations. It checks all 20 configuration
+bytes at probe and again before each measurement. Keep other meter
+clients off this boot. A latch consumes the accumulation on **every**
+channel.
+
+| Initial state | CTRL1/2 | Mode and sensor enables | Muxes in channel order |
+| --- | --- | --- | --- |
+| Inherited | `30 3a` | `00 00 ff 0f bb 09` | `01 02 04 05 08 09 22 06 35 5c 5d 0c` |
+| Unrouted | `0c 3b` | `ff 0f ff 0f 00 00` | All twelve zero |
+
+The inherited setup needs only the internal meter enable bit and the
+self-clearing latch request. For the unrouted state, the driver first
+sets 125 Hz internal sampling and selects power accumulation on channels
+1, 4 and 5. It connects those inputs and enables their sensors in the
+meter bank. It checks the new settings before enabling acquisition.
+Neither path accesses the regulator bank or requests a GPU power change.
+
+On completion or failure, the driver checks that acquisition is off
+before undoing the attempted settings in reverse order. It reads back
+each change, including after a lost reply, then compares the whole
+configuration with the original. If two attempts fail, it logs the
+failure and blocks further measurements. A transport failure can leave
+the meter state uncertain. Check the serial log before another boot.
 
 With tasks frozen, Linux enables the meter, allows 64 ms for startup
 and discards the initial accumulation. The second latch follows device
@@ -2953,6 +2969,38 @@ first two rows contribute to the measured GPU subtotal. The global
 and memory supplies are outside this measurement. Any comparison
 with whole-phone battery power must also account for the different
 sampling intervals and regulator losses.
+
+On December 31, two read-only observations on the same boot found
+the unrouted state at kernel probe and again after Phosh started.
+An earlier test image that required inherited routes had stopped
+before any meter writes. The revised image recognized the unrouted
+state and completed three measurements during 314 seconds on battery.
+Each result required a successful readback of the idle configuration
+after the second latch.
+
+| Cycle | Meter interval | Long wait | Samples | G3D | G3D L2 | AoC control |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 19.643 s | 18.992 s | 2462 | 9.435 mW | 1.780 mW | 31.227 mW |
+| 2 | 18.979 s | 18.328 s | 2379 | 9.425 mW | 1.750 mW | 31.192 mW |
+| 3 | 19.547 s | 18.888 s | 2451 | 9.335 mW | 1.684 mW | 30.897 mW |
+
+The 58.168 seconds of metered intervals gave duration-weighted means
+of 9.398 mW on G3D and 1.738 mW on G3D L2, or 11.14 mW combined.
+The AoC control averaged 31.10 mW. All five domain masks were `ff`
+in every cycle. At the 4.25–4.26 V sampled on resume, the two GPU
+rails correspond to about 2.6 mA before conversion losses. This
+calculation cannot predict the effect of powering down the GPU
+on other domains or estimate whole-phone sleep current.
+
+Each cycle completed PM for 712 devices, restored all 430 noirq
+entries and 13 device interrupts, and submitted zero UFS commands
+while frozen. Wi-Fi regained IPv4 in 16.43, 16.43 and 16.33 seconds
+after thaw. Phosh stayed locked with the same keyboard process.
+USB returned on the same boot. Wi-Fi sent and received 452.1/438.0
+Mbit/s after wake three and 379.3/436.7 Mbit/s after a forced
+reconnect. The transmit drop counter increased by one between the
+transfers. All four error and drop counters held steady during each
+transfer. The final direct storage readback passed.
 
 ## Selecting a session after testing
 
