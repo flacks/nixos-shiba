@@ -684,7 +684,10 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     if gzip.decompress(raw[offset("kernel_config_data"):offset("kernel_config_data_end")]) != config:
         raise ValueError("Embedded kernel config mismatch")
     if phosh_wifi_unplugged:
-        if (b"freeze-1-power\0" in raw or raw.count(b"shiba-unplugged: tcpm idle hold=%u") != 1 or
+        # Older callback kernels support timers only. The relay checks
+        # for the extra request before arming a physical wake.
+        if (raw.count(b"freeze-1-power\0") > int(phosh_callbacks) or
+                raw.count(b"shiba-unplugged: tcpm idle hold=%u") != 1 or
                 raw.count(b"shiba-unplugged: dwc3 retained resume=%u") != 1):
             raise ValueError("Unexpected Phosh unplugged controls")
     length, = struct.unpack_from("<Q", raw, offset("__initramfs_size"))
@@ -925,7 +928,7 @@ if __name__ == "__main__":
     profile.add_argument("--phosh-wifi-callbacks", action="store_true",
                          help="Three wired Wi-Fi restarts with Phosh noirq callbacks (requires --defer-wifi)")
     profile.add_argument("--phosh-wifi-callbacks-unplugged", action="store_true",
-                         help="Three timer wakes with Wi-Fi and noirq callbacks after USB detach (requires --defer-wifi)")
+                         help="Three wakes with Wi-Fi and noirq callbacks after USB detach (requires --defer-wifi)")
     profile.add_argument("--phosh-wifi-unplugged", action="store_true",
                          help="USB boot for three Phosh Wi-Fi wakes after cable removal (requires --defer-wifi)")
     profile.add_argument("--phosh-wifi-endurance", action="store_true",

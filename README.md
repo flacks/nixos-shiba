@@ -220,6 +220,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   also passed. Wi-Fi regained IPv4 16.35 seconds after the first thaw.
   With [USB unplugged and the callbacks enabled](docs/phosh.md#driver-callbacks-with-usb-unplugged),
   all three timer wakes restored Wi-Fi and passed DNS and HTTPS.
+  A [Power wake on battery](docs/phosh.md#power-wake-with-usb-unplugged)
+  then returned the locked desktop before the fallback timer fired.
+  Wi-Fi regained IPv4 within 16.5 seconds of thaw on that wake and
+  both subsequent timer wakes.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

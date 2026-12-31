@@ -15,13 +15,7 @@
 -	  Keep disabled on the installed kernel.
 +	  transparent buses with Wi-Fi stopped. Check callbacks before
 +	  masking interrupts. Resume immediately unless the timer and
-+	  suspend-to-idle controls are both selected. Require timer wakes
-+	  on all unplugged cycles. Only the first wired Wi-Fi cycle can
++	  suspend-to-idle controls are both selected. With or without
++	  the USB cable, only the first of three Wi-Fi cycles can
 +	  request a Power wake. Check the wake source before allowing
 +	  the radio to restart. Keep disabled on the installed kernel.
---- a/drivers/soc/samsung/shiba-wlan-host.h
-+++ b/drivers/soc/samsung/shiba-wlan-host.h
-@@ -1050 +1050,2 @@
--	power = len == sizeof("freeze-1-power") && buf[len - 1] == '\n' &&
-+	power = !IS_ENABLED(CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST) &&
-+		len == sizeof("freeze-1-power") && buf[len - 1] == '\n' &&

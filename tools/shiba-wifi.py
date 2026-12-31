@@ -105,10 +105,12 @@ STANDBY_SHORT = ("phosh-standby", "phosh-power-standby")
 CALLBACKS = "phosh-wifi-callbacks"
 CALLBACKS_POWER = "phosh-wifi-callbacks-power"
 CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
+CALLBACKS_UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 ENDURANCE_CYCLES = 30
-STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED, CALLBACKS_UNPLUGGED)
+STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED,
+                            CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -587,11 +589,20 @@ check_freezes() {
 """
 
 
+def standby_mode(action):
+    if action == CALLBACKS_UNPLUGGED_POWER:
+        return b"unplugged-power"
+    if action in (UNPLUGGED, CALLBACKS_UNPLUGGED):
+        return b"unplugged"
+    return b"power" if action in ("phosh-power-standby", CALLBACKS_POWER) else b"timer"
+
+
 def standby_launch(interpreter, base, action):
     # The service needs no live SSH session after the initial handoff.
     # Read the private tail through a FIFO. The root-only directory keeps
     # public scripts, markers, USB status and aggregate timings.
     limit = 7200 if action == ENDURANCE else 1800
+    ready_size = len(standby_mode(action)) + 1
     return rf"""
 mkfifo -m600 "$dir/input"
 trap 'rm -f -- "$dir/input"' EXIT
@@ -604,7 +615,9 @@ systemd-run --unit=shiba-standby --quiet --collect --service-type=exec \
 timeout 35 bash -c 'cat >"$1"' shiba-input "$dir/input"
 for ((i=0; i<200; i++)); do
     if test -s "$dir/ready"; then
-        cat "$dir/ready"
+        test -f "$dir/ready" && test ! -L "$dir/ready" || exit 1
+        test "$(stat -c %s "$dir/ready")" -eq {ready_size}
+        head -c {ready_size + 1} "$dir/ready"
         exit 0
     fi
     systemctl is-active --quiet shiba-standby.service
@@ -614,10 +627,17 @@ exit 1
 """
 
 
-def standby_result(client, guard, endpoint, invoke, *, timer_only=False, endurance=False, unplugged=False):
+def standby_result(client, guard, endpoint, invoke, *, power_allowed, endurance=False, unplugged=False):
     cycles = ENDURANCE_CYCLES if endurance else 3
-    modes = (b"unplugged",) if unplugged else (b"timer",) if endurance or timer_only else (b"power", b"timer")
-    script = guard + PHOSH_LOG.replace("@BATCH@", "1") + f"cycles={cycles}\nready_size={len(modes[0]) + 1}\n" + r"""
+    modes = (b"unplugged",) if unplugged else (b"timer",)
+    if power_allowed:
+        modes += (b"unplugged-power" if unplugged else b"power",)
+    # Match the complete file before concatenating it with the timing rows.
+    # The two unplugged modes have different lengths.
+    ready_limit = max(map(len, modes)) + 1
+    ready_check = " || ".join(f'printf "%s\\n" {mode.decode()} | cmp -s - "$dir/ready"' for mode in modes)
+    script = guard + PHOSH_LOG.replace("@BATCH@", "1") + rf"""
+cycles={cycles}
 dir=/run/shiba-standby
 test "$(stat -fc %T /run)" = tmpfs
 test "$(stat -c %u:%a "$dir")" = 0:700
@@ -630,8 +650,13 @@ for file in ready result; do
     test -f "$dir/$file" && test ! -L "$dir/$file" || exit 1
     # A single mode line, then one row of up to 52 bytes per wake.
     size=$(stat -c %s "$dir/$file")
-    if test "$file" = ready; then test "$size" -eq "$ready_size"; else test "$size" -le "$((52 * cycles))"; fi
-    cat "$dir/$file"
+    if test "$file" = ready; then
+        test "$size" -le {ready_limit}
+        {ready_check} || exit 1
+    else
+        test "$size" -le "$((52 * cycles))"
+    fi
+    head -c "$((size + 1))" "$dir/$file"
 done
 """
     if unplugged:
@@ -650,7 +675,7 @@ printf '%s\n' '{"completed": 3, "failed": false, "round": 3, "stage": "complete"
     report = checked_report(status, "standby-result")
     fields = ("verify_ms", "reload_ms", "guard_ms", "radio_ms", "associate_ms", "ipv4_ms",
               "feed_ms", "headroom_s")
-    report.update(power=mode == b"power", cycles=[])
+    report.update(power=mode in (b"power", b"unplugged-power"), cycles=[])
     if unplugged:
         report["unplugged"] = True
     for row in rows:
@@ -751,14 +776,13 @@ test "$(sha256sum "$dir/{name}" | cut -d' ' -f1)" = {hashlib.sha256(content).hex
     payload.extend(data())
     if detached:
         raw = invoke(endpoint + [script], payload)
-        if action in (UNPLUGGED, CALLBACKS_UNPLUGGED):
-            if raw != b"unplugged\n":
-                raise ValueError
-            return {"armed": True, "power": False, "unplugged": True}
-        power = action in ("phosh-power-standby", CALLBACKS_POWER)
-        if raw != (b"power\n" if power else b"timer\n"):
+        mode = standby_mode(action)
+        if raw != mode + b"\n":
             raise ValueError
-        return {"armed": True, "power": power}
+        report = {"armed": True, "power": mode in (b"power", b"unplugged-power")}
+        if mode in (b"unplugged", b"unplugged-power"):
+            report["unplugged"] = True
+        return report
     mode = f"{action} {number}" if single else action if phosh else str(number)
     script += rf"""
 systemd-run --unit=shiba-freezer-cycle --pipe --wait --quiet --collect --service-type=exec \
@@ -895,8 +919,10 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             cycle_modes = (ENDURANCE,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
         elif unplugged or callbacks:
-            if unplugged:
-                cycle_modes = (CALLBACKS_UNPLUGGED if callbacks else UNPLUGGED,) + RESULT
+            if unplugged and callbacks:
+                cycle_modes = (CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER) + RESULT
+            elif unplugged:
+                cycle_modes = (UNPLUGGED,) + RESULT
             else:
                 cycle_modes = (CALLBACKS, CALLBACKS_POWER) + RESULT
             rounds = (1,) if action == "awake-start" else (1, 4)
@@ -982,9 +1008,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if (image.count(b"shiba-callbacks: pmu=") != int(callbacks) or
             (callbacks and b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n" not in image)):
         raise ValueError
-    # The unplugged callback kernel must omit the wired Power trigger.
+    # Timer-only callback images have the same config and boot flags.
     power_markers = image.count(b"freeze-1-power\0") if callbacks else 0
-    if unplugged and power_markers:
+    if power_markers > 1:
         raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1
@@ -1006,11 +1032,11 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if action in PHOSH + RESULT:
         if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
             raise ValueError
-        # The earlier timer-only callback image has the same boot flags and config.
-        if power_markers > 1 or (action == CALLBACKS_POWER and power_markers != 1):
+        if action in (CALLBACKS_POWER, CALLBACKS_UNPLUGGED_POWER) and power_markers != 1:
             raise ValueError
         if action in RESULT:
-            return standby_result(client, guard, endpoint, invoke, timer_only=callbacks and not power_markers,
+            power_allowed = power_markers == 1 if callbacks else not (unplugged or endurance)
+            return standby_result(client, guard, endpoint, invoke, power_allowed=power_allowed,
                                   endurance=endurance, unplugged=unplugged)
         return freezer_cycle(client, guard, endpoint, invoke, args, data, action=action)
     if freezer:

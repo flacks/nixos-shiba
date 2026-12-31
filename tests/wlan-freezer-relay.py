@@ -425,8 +425,10 @@ class FreezerRelay(unittest.TestCase):
         expected = {"armed": True, "power": power}
         if unplugged:
             action = "phosh-wifi-callbacks-unplugged" if callbacks else "phosh-unplugged"
+            if power:
+                action = "phosh-wifi-callbacks-unplugged-power"
             expected["unplugged"] = True
-            self.base.write("mode", mode or b"unplugged\n")
+            self.base.write("mode", mode or (b"unplugged-power\n" if power else b"unplugged\n"))
         self.assertEqual(self.cycle(action), expected)
         self.assertFalse((self.folder / "input").exists())
         self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
@@ -519,12 +521,47 @@ class FreezerRelay(unittest.TestCase):
     def test_unplugged_complete(self):
         self.standby(unplugged=True)
         self.check_unplugged_result()
+        (self.folder / "ready").write_bytes(b"unplugged-power\n")
+        with self.assertRaises(ValueError):
+            self.cycle("standby-result")
 
     def test_callbacks_unplugged_complete(self):
         self.standby(unplugged=True, callbacks=True)
         self.check_unplugged_result()
 
-    def check_unplugged_result(self):
+    def test_callbacks_unplugged_power_first(self):
+        self.standby(unplugged=True, callbacks=True, callback_power=True, power=True)
+        self.check_unplugged_result(power=True)
+        (self.folder / "ready").write_bytes(b"unplugged-power\n")
+        image = self.root / "Image"
+        base = image.read_bytes().removesuffix(b"freeze-1-power\0")
+        for marker in (b"", b"freeze-1-power", b"freeze-1-power\0" * 2):
+            image.write_bytes(base + marker)
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        self.get.assert_not_called()
+
+    def test_callbacks_unplugged_power_capable_timer(self):
+        self.standby(unplugged=True, callbacks=True, callback_power=True)
+        self.check_unplugged_result()
+        # A 16-byte file can start with the timer token and smuggle in
+        # the first six bytes of the result. Validate the files separately.
+        (self.folder / "ready").write_bytes(b"unplugged\n" + self.rows[:6])
+        self.record.write_bytes(self.rows[6:])
+        with self.assertRaises(ValueError):
+            self.cycle("standby-result")
+
+    def test_callbacks_unplugged_power_old_image(self):
+        with self.assertRaises(ValueError):
+            self.standby(unplugged=True, callbacks=True, power=True)
+        self.get.assert_not_called()
+        self.assertFalse(self.folder.exists())
+
+    def test_callbacks_unplugged_power_wrong_arm(self):
+        with self.assertRaises(ValueError):
+            self.standby(unplugged=True, callbacks=True, callback_power=True, power=True, mode=b"unplugged\n")
+
+    def check_unplugged_result(self, *, power=False):
         progress = self.folder / "progress.json"
         done = b'{"completed": 3, "failed": false, "round": 3, "stage": "complete"}\n'
         with self.assertRaises(ValueError):
@@ -548,9 +585,10 @@ class FreezerRelay(unittest.TestCase):
         (self.folder / "other").rename(progress)
         report = self.cycle("standby-result")
         self.assertTrue(report["unplugged"])
-        self.assertFalse(report["power"])
+        self.assertIs(report["power"], power)
         self.assertEqual(len(report["cycles"]), 3)
-        for ready in (b"timer\n", b"power\n", b"unplugged", b"unplugged\n\n", b"unplugged "):
+        for ready in (b"timer\n", b"power\n", b"unplugged", b"unplugged\n\n", b"unplugged ",
+                      b"unplugged-power", b"unplugged-power\n\n", b"unplugged-power ", b"x" * 4096):
             (self.folder / "ready").write_bytes(ready)
             with self.subTest(ready=ready), self.assertRaises(ValueError):
                 self.cycle("standby-result")
@@ -565,7 +603,7 @@ class FreezerRelay(unittest.TestCase):
             self.standby(mode=b"timer\n", callbacks=True, unplugged=True)
 
     def test_callbacks_unplugged_boot_checks(self):
-        self.individual_wakes(1, callbacks=True, unplugged=True)
+        self.individual_wakes(1, callbacks=True, callback_power=True, unplugged=True)
         self.args.round = None
         cmdline = self.root / "proc/cmdline"
         flags = cmdline.read_bytes().strip()
@@ -574,8 +612,9 @@ class FreezerRelay(unittest.TestCase):
             for invalid in (flags.replace(key, b""), flags + b" " + key, flags.replace(key, key[:-2]),
                             flags.replace(key, key[:-1] + b"0")):
                 cmdline.write_bytes(invalid + b"\n")
-                with self.subTest(flags=invalid), self.assertRaises(ValueError):
-                    self.cycle("phosh-wifi-callbacks-unplugged")
+                for action in ("phosh-wifi-callbacks-unplugged", "phosh-wifi-callbacks-unplugged-power"):
+                    with self.subTest(flags=invalid, action=action), self.assertRaises(ValueError):
+                        self.cycle(action)
         cmdline.write_bytes(flags + b" shiba.phosh_wifi_endurance=1\n")
         with self.assertRaises(ValueError):
             self.cycle("phosh-wifi-callbacks-unplugged")

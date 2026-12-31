@@ -2550,8 +2550,8 @@ above, using these names for the build, phone and log reader.
 
 Keep `--defer-wifi` on the packer. Wait for the worker to report
 `armed` and `unplugged` before removing the cable. Leave the buttons
-alone. The Power IRQ stays armed, but a button wake fails this test.
-The kernel omits the wired `freeze-1-power` request.
+alone. The Power IRQ stays armed, but a button wake fails the timer
+control. Use the separate procedure below to request a Power wake.
 
 Each cycle must run six suspend and eight resume callbacks. The two
 USI controllers must report their preserved settings while Linux is
@@ -2583,6 +2583,69 @@ third wake the Pixel sent and received 415.6/434.0 Mbit/s, then
 added one transmit drop. The transfers added no drops or errors.
 USB and storage remained powered. This run measured wake and network
 recovery only. Battery current remains unmeasured for this profile.
+
+#### Power wake with USB unplugged
+
+Use a fresh USB boot of the same callback image. The relay checks
+that the kernel supports `freeze-1-power` before accepting this action.
+Older images with the same boot flags can still run the timer control.
+Start the station and check traffic with USB attached as above.
+
+```bash
+resume_station phosh-wifi-callbacks-unplugged-power --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+```
+
+1. Wait for `armed`, `unplugged` and `power` to be true. Remove the
+   adapter from the phone within ten minutes. Keep it off wireless
+   power and leave both host leads connected.
+2. Allow at least 15 seconds for the USB port to settle. Press and
+   release Volume Up once to start. The phone allows ten minutes
+   for this press and checks for cable changes before stopping Wi-Fi.
+3. Watch for the lit lock screen to go dark. Count three seconds
+   from screen-off, hold Power for half a second and release it.
+   Leave the other two cycles to the timer. A missed press wakes
+   Linux on the seven-second fallback and ends the test.
+4. Allow at least three minutes after the lock screen returns before
+   reconnecting. Check the progress and USB reports, verify traffic
+   and reconnect Wi-Fi, then stop the fourth radio as above.
+
+Save the kernel log on the same boot. Verify it with the timing
+report from `resume_station standby-result`.
+
+```bash
+python3 -IB tests/phosh-freezer.py --wifi-callbacks-unplugged-power \
+  --standby-report "$capture.standby.json" "$capture.dmesg"
+```
+
+Replay requires the first wake to come from Power and the next two
+from the timer. Check that Volume Up and Power each recorded exactly
+one press and release. Verify the locked desktop, USB and storage
+before restarting normally.
+
+On December 31 the Pixel spent 330 seconds unplugged, including
+setup and network checks. The lock screen returned after the Power
+press. The kernel recorded one press and release of each button.
+The first idle wait ended on Power before the seven-second fallback.
+The next two waits ended on the timer.
+
+| Wake source | Time in the longer idle wait | Thaw to IPv4 |
+| --- | ---: | ---: |
+| Power | 4.728 s | 16.30 s |
+| Timer | 7.120 s | 16.48 s |
+| Timer | 7.244 s | 16.27 s |
+
+All three wakes passed DNS and HTTPS. Each cycle ran six suspend and
+eight resume callbacks, restored 428 noirq entries and unmasked all
+13 interrupts. UFS issued no commands while frozen. Direct storage
+readback passed. Phosh stayed locked with the same shell and wvkbd
+processes. USB returned on the same boot with no Type-C errors.
+
+After the third wake the Pixel sent and received 440.0/415.1 Mbit/s.
+After a forced Wi-Fi reconnect it sustained 439.2/413.1 Mbit/s.
+The transmit drop counter rose by one between the two checks. Neither
+transfer added any errors or drops. USB and storage stayed powered.
+This test did not measure battery current.
 
 ## Selecting a session after testing
 

@@ -20,7 +20,9 @@ INTERPRETER = b"/nix/store/" + b"c" * 32 + b"-python3-minimal-3.14.8/bin/python3
 TIMINGS = {f"cpu{cpu}_{work}_ns": 1 for cpu in (0, 4, 8) for work in ("loop", "small", "large")}
 WIRED_CALLBACKS = ("phosh-wifi-callbacks", "phosh-wifi-callbacks-power")
 CALLBACK_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
-CALLBACK_ACTIONS = (*WIRED_CALLBACKS, CALLBACK_UNPLUGGED)
+CALLBACK_UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
+UNPLUGGED_CALLBACKS = (CALLBACK_UNPLUGGED, CALLBACK_UNPLUGGED_POWER)
+CALLBACK_ACTIONS = (*WIRED_CALLBACKS, *UNPLUGGED_CALLBACKS)
 STANDBY = ("phosh-standby", "phosh-power-standby", "phosh-endurance", "phosh-unplugged", *CALLBACK_ACTIONS)
 STANDBY_OPS = STANDBY + ("standby-result",)
 ENDURANCE = b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
@@ -29,7 +31,7 @@ CALLBACKS = b"CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y\n"
 CALLBACK_MARKER = b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
 POWER_MARKER = b"freeze-1-power\0"
 EXTRA = {"phosh-endurance": ENDURANCE, "phosh-unplugged": UNPLUGGED, **dict.fromkeys(WIRED_CALLBACKS, CALLBACKS),
-         CALLBACK_UNPLUGGED: CALLBACKS + UNPLUGGED}
+         **dict.fromkeys(UNPLUGGED_CALLBACKS, CALLBACKS + UNPLUGGED)}
 RESTART = b"phosh Wi-Fi restart after thaw\n"
 ONLINE = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 
@@ -197,7 +199,8 @@ class Relay(unittest.TestCase):
                 if op in WIRED_CALLBACKS:
                     self.assertNotIn("printk: log buffer data", guard)
                 elif op in EXTRA:
-                    self.assertIn("shiba.phosh_wifi_" + op.split("-")[-1] + "=1", guard)
+                    flag = "endurance" if op == "phosh-endurance" else "unplugged"
+                    self.assertIn(f"shiba.phosh_wifi_{flag}=1", guard)
                     self.assertIn("printk: log buffer data", guard)
                     self.assertIn("4194304", guard)
                     self.assertNotIn("log_buf_len", guard)
@@ -227,16 +230,16 @@ class Relay(unittest.TestCase):
         with (patch.object(Path, "read_bytes", contents),
               patch.dict(wifi["freezer_cycle"].__globals__, activation_frames=lambda _: b"frames:")):
             for op in STANDBY:
-                power = op in ("phosh-power-standby", "phosh-wifi-callbacks-power")
+                power = op in ("phosh-power-standby", "phosh-wifi-callbacks-power", CALLBACK_UNPLUGGED_POWER)
                 (self.root / "config").write_bytes(base + EXTRA.get(op, b""))
                 markers = CALLBACK_MARKER if op in CALLBACK_ACTIONS else b""
-                if op == "phosh-wifi-callbacks-power":
+                if op in ("phosh-wifi-callbacks-power", CALLBACK_UNPLUGGED_POWER):
                     markers += POWER_MARKER
                 (self.root / "Image").write_bytes(image + markers)
                 mode = b"power\n" if power else b"timer\n"
                 expected = {"armed": True, "power": power}
-                if op in ("phosh-unplugged", CALLBACK_UNPLUGGED):
-                    mode = b"unplugged\n"
+                if op in ("phosh-unplugged", *UNPLUGGED_CALLBACKS):
+                    mode = b"unplugged-power\n" if power else b"unplugged\n"
                     expected["unplugged"] = True
                 self.get.reset_mock()
                 self.endpoint.side_effect = [NOTES, ONLINE.replace(b'"associated":true', b'"associated":false')]
@@ -255,7 +258,9 @@ class Relay(unittest.TestCase):
                     self.assertIn('> "$dir/stop30"', command[-1])
                     self.assertNotIn('> "$dir/stop31"', command[-1])
                     self.assertGreater(len(payload), 128 * 1024)
-                for bad in (b"", mode.rstrip(), mode * 2, b"timer\n" if power else b"power\n"):
+                for bad in (b"", mode.rstrip(), mode * 2, b"timer\n", b"power\n", b"unplugged\n", b"unplugged-power\n"):
+                    if bad == mode:
+                        continue
                     self.endpoint.side_effect = [NOTES, ONLINE, bad]
                     with self.assertRaises(ValueError):
                         self.remote(op, args=args)
@@ -301,8 +306,9 @@ class Relay(unittest.TestCase):
                         trial.replace(b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n", b""),
                         trial.replace(b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y\n", b"")):
             config.write_bytes(invalid)
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                self.remote(CALLBACK_UNPLUGGED, args=SimpleNamespace(round=None))
+            for op in UNPLUGGED_CALLBACKS:
+                with self.subTest(invalid=invalid, op=op), self.assertRaises(ValueError):
+                    self.remote(op, args=SimpleNamespace(round=None))
         config.write_bytes(trial)
         for op in (*WIRED_CALLBACKS, "phosh-standby", "phosh-power-standby", "phosh-unplugged",
                    "phosh-endurance", "phosh-cycle", "phosh-power-cycle", "phosh-rejoin", "phosh-power-rejoin"):
@@ -321,14 +327,20 @@ class Relay(unittest.TestCase):
         config.write_bytes(config.read_bytes() + CALLBACKS + UNPLUGGED)
         image = self.root / "Image"
         base = image.read_bytes()
-        for marker in (b"", CALLBACK_MARKER * 2, CALLBACK_MARKER + POWER_MARKER, CALLBACK_MARKER + POWER_MARKER * 2):
+        for marker in (b"", CALLBACK_MARKER * 2, CALLBACK_MARKER + POWER_MARKER * 2):
             image.write_bytes(base + marker)
-            for op in (CALLBACK_UNPLUGGED, "standby-result", "launch"):
+            for op in (*UNPLUGGED_CALLBACKS, "standby-result", "launch"):
                 self.endpoint.reset_mock()
                 with self.subTest(op=op, marker=marker), self.assertRaises(ValueError):
                     self.remote(op, args=SimpleNamespace(round=None, country="US"))
                 self.endpoint.assert_called_once()
-        image.write_bytes(base + CALLBACK_MARKER)
+        for marker in (b"", POWER_MARKER[:-1], b"freeze-1-power-extra\0", b"freeze-2-power\0"):
+            image.write_bytes(base + CALLBACK_MARKER + marker)
+            self.endpoint.reset_mock()
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                self.remote(CALLBACK_UNPLUGGED_POWER, args=SimpleNamespace(round=None, country="US"))
+            self.endpoint.assert_called_once()
+        image.write_bytes(base + CALLBACK_MARKER + POWER_MARKER)
         self.endpoint.side_effect = [NOTES, b'{"ok":true,"active":false,"associated":false,"ipv4":false}', b""]
         self.assertEqual(self.remote("awake-stop", args=SimpleNamespace(round=4)), {"activated": False})
         command, payload = self.endpoint.call_args.args

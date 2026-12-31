@@ -270,13 +270,15 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
            wifi_callbacks=False, wifi_callbacks_power=False, wifi_callbacks_unplugged=False,
-           wifi_endurance=False, wifi_unplugged=False, standby=None):
+           wifi_callbacks_unplugged_power=False, wifi_endurance=False, wifi_unplugged=False, standby=None):
     # Each Power-first trial uses the same boot flags as its timer-only
     # counterpart. Select the expected wakes independently of the capture.
     require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
-                 wifi_callbacks, wifi_callbacks_power, wifi_callbacks_unplugged, wifi_endurance, wifi_unplugged)) <= 1,
+                 wifi_callbacks, wifi_callbacks_power, wifi_callbacks_unplugged, wifi_callbacks_unplugged_power,
+                 wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
-    first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power
+    first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power or wifi_callbacks_unplugged_power
+    wifi_callbacks_unplugged = wifi_callbacks_unplugged or wifi_callbacks_unplugged_power
     wifi_callbacks = wifi_callbacks or wifi_callbacks_power or wifi_callbacks_unplugged
     wifi_resume = wifi_resume or wifi_resume_power
     wifi_cycles = wifi_cycles or wifi_cycles_power or wifi_endurance or wifi_unplugged
@@ -714,6 +716,8 @@ if __name__ == "__main__":
                          help="Require USB detach and three timer wakes from the on-device kernel log")
     profile.add_argument("--wifi-callbacks-unplugged", action="store_true",
                          help="Require noirq callbacks during all three timer wakes after USB detach")
+    profile.add_argument("--wifi-callbacks-unplugged-power", action="store_true",
+                         help="Require noirq callbacks on a Power wake then two timer wakes after USB detach")
     profile.add_argument("--wifi-endurance", action="store_true",
                          help="Require thirty timer wakes with a radio restart and standby timings for each")
     parser.add_argument("--standby-report", type=Path,
@@ -735,6 +739,7 @@ if __name__ == "__main__":
                                 wifi_cycles=args.wifi_cycles, wifi_cycles_power=args.wifi_cycles_power,
                                 wifi_callbacks=args.wifi_callbacks, wifi_callbacks_power=args.wifi_callbacks_power,
                                 wifi_callbacks_unplugged=args.wifi_callbacks_unplugged,
+                                wifi_callbacks_unplugged_power=args.wifi_callbacks_unplugged_power,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

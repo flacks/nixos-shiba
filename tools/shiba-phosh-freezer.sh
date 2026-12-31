@@ -25,7 +25,7 @@ wifi_unplugged=0
 observe_reload=0
 power_irq=
 if (($#)); then
-    if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged ]]; then
+    if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged || $1 == --wifi-callbacks-unplugged-power ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
         wifi_cycle=$2
         wifi_unplugged=1
@@ -55,7 +55,8 @@ if (($#)); then
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
-        --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|--wifi-callbacks-unplugged)
+        --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|\
+        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -398,8 +399,8 @@ callback_report() {
         }
         /shiba-dpm: power_irq=/ {
             split($6, t, "=")
-            # Only a prior first wake on USB may have either source.
-            timer = unplugged || completed || (prior ? $5=="fallback=1" : !key)
+            # On battery the mode specifies the first wake even in rounds 2/3.
+            timer = completed || (prior && !unplugged ? $5=="fallback=1" : !key)
             if (step!="power" || !in_window(timer ? 7000000 : 250000, t[2], timer ? 7500000 : 7000000) ||
                 $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=" timer " returned_us=" t[2] " masked=13") bad=1
             step="callbacks"
@@ -643,7 +644,7 @@ run_cycle() {
     printf '2000\n' >"$limit"
     [[ $(<"$limit") == 2000 ]]
     if [[ -n $wifi_cycle ]]; then
-        if ((callbacks && wifi_resume_power)); then
+        if ((callbacks && wifi_resume_power && cycle == 1)); then
             printf 'freeze-1-power\n' >"$endpoint"
         else
             printf 'freeze-%d\n' "$cycle" >"$endpoint"

@@ -106,12 +106,14 @@ UNPLUGGED = "phosh-unplugged"
 CALLBACKS = "phosh-wifi-callbacks"
 CALLBACKS_POWER = "phosh-wifi-callbacks-power"
 CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
-UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED)
-FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER)
+UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
+UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER)
+FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER, UNPLUGGED_POWER)
 ENDURANCE_ROUNDS = 30
 NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged",
             CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power",
-            CALLBACKS_UNPLUGGED: "--wifi-callbacks-unplugged"}
+            CALLBACKS_UNPLUGGED: "--wifi-callbacks-unplugged",
+            UNPLUGGED_POWER: "--wifi-callbacks-unplugged-power"}
 STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, *UNPLUGGED_MODES, CALLBACKS, CALLBACKS_POWER)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
@@ -337,7 +339,7 @@ def run_round(station, locks, number, phosh, scripts, data, *, expected=None, st
     detached = expected is not None
     if detached:
         require((index, original) == expected)
-    power = detached and phosh in FIRST_KEY
+    power = detached and number == 1 and phosh in FIRST_KEY
     reader = side_key(scripts["keys"], power=True) if power else contextlib.nullcontext()
     with reader:
         station["stop"]()
@@ -558,7 +560,7 @@ def check_unplugged(snapshot, irq, baseline):
     return link
 
 
-def unplug(ready, stage):
+def unplug(ready, stage, *, power):
     attached = usb_snapshot()
     match = re.fullmatch(r"armed irq=([1-9][0-9]*) enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0",
                          attached["link"])
@@ -570,7 +572,7 @@ def unplug(ready, stage):
     stage("wait-unplug")
     deadline = time.monotonic() + 600
     require(usb_link() == attached["link"])
-    publish(ready, b"unplugged\n")
+    publish(ready, b"unplugged-power\n" if power else b"unplugged\n")
     # Read only the cached IRQ counters until TCPM takes ownership. CC and
     # VBUS can fall separately. Give the new port time to register.
     while True:
@@ -642,7 +644,13 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
     preflight(station, 1, first, detached=True)
     current = station_state(station, 1, first)
     if unplugged:
-        irq, baseline = unplug(ready, stage)
+        irq, baseline = unplug(ready, stage, power=first == UNPLUGGED_POWER)
+        if first == UNPLUGGED_POWER:
+            # Do not count a press while the cable is still coming out.
+            # Recheck the original port counters before stopping Wi-Fi.
+            with side_key(keys, power=False):
+                stage("wait-volume")
+            check_unplugged(usb_snapshot(), irq, baseline)
     elif first in FIRST_KEY:
         with side_key(keys, power=False):
             publish(ready, b"power\n")

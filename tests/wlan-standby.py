@@ -79,7 +79,7 @@ class Standby(unittest.TestCase):
             return
         if path == self.ready:
             self.assertEqual(self.base.number, 0)
-            self.assertEqual(len(self.readers), int(self.power))
+            self.assertEqual(len(self.readers), int(self.power and not self.unplugged))
             self.validate.assert_called_once()
             self.assertTrue(self.station.active)
             # No further access to inputs or the relay is possible.
@@ -99,7 +99,14 @@ class Standby(unittest.TestCase):
                                 "--foreground", limit, "perl", "-", option])
         self.assertEqual(kwargs, dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, start_new_session=True))
-        self.assertEqual(self.ready.exists(), power)
+        self.assertEqual(self.ready.exists(), power or self.unplugged)
+        if self.unplugged:
+            self.assertEqual(self.ready.read_bytes(), b"unplugged-power\n")
+            self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
+            self.assertEqual(json.loads(self.progress.read_bytes())["stage"],
+                             "radio-stop" if power else "settle")
+            if self.station.fault == "cable-at-key" and not power:
+                self.usb(True)
         reply = label + b" capture ready\n"
         if self.station.fault == "bad-ready":
             reply = b"unexpected\n"
@@ -117,7 +124,7 @@ class Standby(unittest.TestCase):
 
     def sleep(self, seconds):
         if self.unplugged:
-            self.assertEqual(self.ready.read_bytes(), b"unplugged\n")
+            self.assertEqual(self.ready.read_bytes(), b"unplugged-power\n" if self.power else b"unplugged\n")
             self.assertIn(seconds, (0.25, 1))
             self.station.tick(seconds)
             if self.station.fault != "timeout" and self.station.clock == 0.5:
@@ -157,6 +164,8 @@ class Standby(unittest.TestCase):
                 b.phosh = "phosh-wifi-callbacks-power" if self.power and b.number == 1 else "phosh-wifi-callbacks"
             if self.unplugged:
                 b.phosh = "phosh-wifi-callbacks-unplugged" if self.callbacks else "phosh-unplugged"
+                if self.power:
+                    b.phosh = "phosh-wifi-callbacks-unplugged-power"
                 self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
             self.assertEqual(args[5], f"stop{b.number}")
             self.assertEqual(len(self.readers), 2 if self.power else 0)
@@ -226,6 +235,8 @@ class Standby(unittest.TestCase):
             mode = "phosh-wifi-callbacks-power" if self.power else "phosh-wifi-callbacks"
         if self.unplugged:
             mode = "phosh-wifi-callbacks-unplugged" if self.callbacks else "phosh-unplugged"
+            if self.power:
+                mode = "phosh-wifi-callbacks-unplugged-power"
         try:
             with patch.object(Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["standby"](s.boot, s.station, s.wifi, mode, fixture["LOCKS"], self.folder)
@@ -235,7 +246,9 @@ class Standby(unittest.TestCase):
             s.boot["crypt"].assert_not_called()
             s.boot["check_installed"].assert_not_called()
         line = b"power\n" if self.power else b"timer\n"
-        self.assertEqual(self.ready.read_bytes(), b"unplugged\n" if self.unplugged else line)
+        if self.unplugged:
+            line = b"unplugged-power\n" if self.power else b"unplugged\n"
+        self.assertEqual(self.ready.read_bytes(), line)
         suffix = "3500 42" if self.pending else "1000 59"
         self.assertEqual(self.result.read_bytes(), "".join(
             f"100 900 20 400 1580 {10 * n} {suffix}\n" for n in range(1, self.rounds + 1)).encode())
@@ -320,6 +333,28 @@ class Standby(unittest.TestCase):
     def test_callbacks_unplugged_round_limit(self):
         with self.assertRaises(ValueError):
             self.worker["preflight"](self.station.station, 4, "phosh-wifi-callbacks-unplugged", detached=True)
+        with self.assertRaises(ValueError):
+            self.worker["preflight"](self.station.station, 4, "phosh-wifi-callbacks-unplugged-power", detached=True)
+
+    def test_callbacks_unplugged_power(self):
+        self.callbacks = self.power = True
+        self.detached_cc = 0x30
+        self.check_unplugged_run()
+        self.assertEqual(len(self.readers), 2)
+
+    def test_callbacks_unplugged_power_replug_at_start(self):
+        self.callbacks = self.power = True
+        self.usb()
+        self.fail_at("cable-at-key", 0)
+        self.assertTrue(self.station.active)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="wait-volume", round=0, completed=0, failed=True))
+
+    def test_callbacks_unplugged_power_extra_key(self):
+        self.callbacks = self.power = True
+        self.usb()
+        self.fail_at("extra-key", 1)
+        self.assertNotIn("radio-start", self.station.history)
 
     def test_callbacks_unplugged_settle(self):
         self.callbacks = True

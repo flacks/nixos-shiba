@@ -700,7 +700,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             args[0] = "--wifi-endurance-power" if mode == "endurance-power" else "--wifi-endurance"
         if unplugged:
             args[0] = "--wifi-callbacks-unplugged" if callbacks else "--wifi-unplugged"
-            if mode == "unplugged-power":
+            if wifi_resume_power or mode == "unplugged-power":
                 args[0] += "-power"
             if mode == "plain-on-combined":
                 args[0] = "--wifi-unplugged"
@@ -794,7 +794,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             completed = 3 if mode == "success" or pcie_run or final else 2 if third else int(second)
         assert (root / "cycles").read_text().splitlines() == cycles[:count], (mode, proc)
         endpoint = "" if not count or mode == "second-error" else f"freeze-{cycles[count-1]}\n"
-        if count and callbacks and wifi_resume_power:
+        if count and callbacks and wifi_resume_power and wifi_cycle == 1:
             endpoint = "freeze-1-power\n"
         if mode == "missing-endpoint":
             assert not (root / ENDPOINT).exists()
@@ -1028,34 +1028,40 @@ for mode in ("unexpected-endurance-tag", "unexpected-endurance-config"):
     with tempfile.TemporaryDirectory() as tmp:
         test(mode, Path(tmp), wifi_cycle=1, observe_reload=True)
 
-# Replay the same timer run with USB physically absent. The second wake
+# Replay all three rounds with USB physically absent. The second wake
 # retains a cached high speed. The first and third use UNKNOWN.
 usb_cases = ("missing-log-size", "small-log", "large-log", "duplicate-log-size",
              "missing-unplugged-config", "wrong-unplugged-config", "duplicate-unplugged-config",
              "missing-unplugged-tag", "wrong-unplugged-tag", "duplicate-unplugged-tag",
              "missing-round-tag", "missing-round-config", "unexpected-endurance-tag",
              "unexpected-endurance-config", "duplicate-observe", "missing-number", "extra-number",
-             "invalid-number-0", "invalid-number-01", "invalid-number-4", "unplugged-power",
+             "invalid-number-0", "invalid-number-01", "invalid-number-4",
              "missing-udc", "extra-udc", "wrong-udc", "missing-alert", "second-alert", "wrong-alert",
              "missing-ufs", "shared-usb", "second-usb", "dangling-partner", "counts-at-trigger",
-             "first-reattached", "first-cc-event", "first-new-alert-irq", "first-key", "first-extra-edge",
+             "first-reattached", "first-cc-event", "first-new-alert-irq", "first-extra-edge",
              "final-power-event", "final-desktop", "final-lock", "final-ext4", "final-power")
-for callbacks in (False, True):
+for callbacks, key in ((False, False), (True, False), (True, True)):
+    profile = dict(unplugged=True, callbacks=callbacks, wifi_resume_power=key)
     for number in (1, 2, 3):
         for cc in ("0x10", "0x30"):
             with tempfile.TemporaryDirectory() as tmp:
-                test("success", Path(tmp), wifi_cycle=number, unplugged=True, callbacks=callbacks, observe_reload=True,
-                     override={TCPC + "/status": UNPLUGGED.replace("0x10", cc)})
-    extra = (*callbacks_only, "plain-on-combined", "wired-on-combined") if callbacks else ()
-    for mode in (*usb_cases, *extra):
+                test("success", Path(tmp), wifi_cycle=number, observe_reload=True, prior_power=key and number > 1,
+                     override={TCPC + "/status": UNPLUGGED.replace("0x10", cc)}, **profile)
+    extra = (*callbacks_only, "plain-on-combined", "wired-on-combined") if callbacks else ("unplugged-power",)
+    source = (*physical_only, "first-wrong-irq", "first-not-entered") if key else ("first-key",)
+    for mode in (*usb_cases, *extra, *source):
         with tempfile.TemporaryDirectory() as tmp:
-            test(mode, Path(tmp), wifi_cycle=1, unplugged=True, callbacks=callbacks, observe_reload=True)
+            test(mode, Path(tmp), wifi_cycle=1, observe_reload=True, **profile)
     with tempfile.TemporaryDirectory() as tmp:
-        test("missing-observe", Path(tmp), wifi_cycle=1, unplugged=True, callbacks=callbacks)
-    for mode in ("prior-power", "prior-second-key", "third-key"):
+        test("missing-observe", Path(tmp), wifi_cycle=1, **profile)
+    for number in (2, 3):
         with tempfile.TemporaryDirectory() as tmp:
-            test(mode, Path(tmp), wifi_cycle=3, unplugged=True, callbacks=callbacks, observe_reload=True,
-                 prior_power=mode == "prior-power")
+            test("prior-wrong-wake", Path(tmp), wifi_cycle=number, observe_reload=True, prior_power=not key, **profile)
+    for mode in ("prior-second-key", "prior-time", "prior-irq", "third-key"):
+        with tempfile.TemporaryDirectory() as tmp:
+            test(mode, Path(tmp), wifi_cycle=3, observe_reload=True, prior_power=key, **profile)
+    with tempfile.TemporaryDirectory() as tmp:
+        test("second-key", Path(tmp), wifi_cycle=2, observe_reload=True, prior_power=key, **profile)
 for field, bad in (("timer", TIMER), ("reports", WIFI_REPORT.replace(REPORT, "")),
                    ("reports", WIFI_REPORT.replace("resume_noirq=8", "resume_noirq=7")),
                    ("reports", WIFI_REPORT.replace("irqs=13", "irqs=14"))):
@@ -1134,4 +1140,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases, *unexpected):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified 23 profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified 24 profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")

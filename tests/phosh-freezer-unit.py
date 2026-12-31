@@ -335,16 +335,21 @@ wifi_callbacks_power_good = dict(wifi_cycles_power_good, cycles=[
 assert WIFI_CALLBACKS_POWER[1] == WIFI_CALLBACKS[1]
 assert report(capture(WIFI_CALLBACKS_POWER), wifi_callbacks_power=True) == wifi_callbacks_power_good
 
-# Detached standby starts the first radio while PID 1's feed is still
-# pending. The next two wakes observe the reload before restarting.
-overlap = WIFI_CYCLES_POWER.copy()
-for n in range(3):
-    at = overlap.index(ping(44 + n, 150 + n * 30))
-    offset = n * 30
-    if n == 0:
-        overlap[at:at + 2] = [sample(136.5, 16.5), RESTART[0], overlap[at], sample(150.25, 0.25)]
-    else:
-        overlap[at + 1:at + 1] = [sample(150.25 + offset, 0.25), sample(150.5 + offset, 0.5)]
+
+def standby_run(*keys):
+    # An early Power wake can restart Wi-Fi before the next PID 1 feed.
+    run = resume_run(*keys, each=True)
+    for n in range(3):
+        offset = n * 30
+        at = run.index(ping(44 + n, 150 + offset))
+        if n + 1 in keys:
+            run[at:at + 2] = [sample(136.5 + offset, 16.5), RESTART[0], run[at], sample(150.25 + offset, 0.25)]
+        else:
+            run[at + 1:at + 1] = [sample(150.25 + offset, 0.25), sample(150.5 + offset, 0.5)]
+    return run
+
+
+overlap = standby_run(1)
 early = dict(verify_ms=1500, reload_ms=0, guard_ms=250, radio_ms=3000, associate_ms=6200,
              ipv4_ms=5250, feed_ms=15500, headroom_s=43)
 waited = dict(early, reload_ms=11000, feed_ms=12500, headroom_s=59, radio_ms=600,
@@ -357,10 +362,7 @@ reject(observed_callbacks_power, wifi_callbacks_power=True)
 for bad in (dict(power=False), dict(unplugged=True), dict(cycles=[early]), dict(active=False)):
     reject(observed_callbacks_power, wifi_callbacks_power=True, standby=dict(standby, **bad))
 callback_standby = dict(standby, power=False, cycles=[waited] * 3)
-observed_callbacks = WIFI_CALLBACKS.copy()
-for n in range(3):
-    at = observed_callbacks.index(ping(44 + n, 150 + n * 30)) + 1
-    observed_callbacks[at:at] = [sample(150.25 + n * 30, 0.25), sample(150.5 + n * 30, 0.5)]
+observed_callbacks = with_callbacks(standby_run())
 assert report(capture(observed_callbacks), wifi_callbacks=True, standby=callback_standby) == wifi_callbacks_good
 reject(WIFI_CALLBACKS, wifi_callbacks=True, standby=callback_standby)
 reject(observed_callbacks, wifi_callbacks=True, standby=standby)
@@ -392,18 +394,24 @@ endurance = idle_runs(rounds=30)
 endurance[1] += " " + RESUME_FLAG + " " + WIFI_CYCLES_FLAG + " shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
 endurance[3:3] = radio(1)
 allocation = "printk: log buffer data + meta data: 4194304 + 14680064 = 18874368 bytes"
-unplugged = WIFI_CYCLES.copy()
-unplugged[1] += " shiba.phosh_wifi_unplugged=1 log_buf_len=1024K"
-unplugged.insert(2, allocation)
 detach = "shiba-tcpm 20-0025: fixed-sink TCPM registered after detach alert=0x0001"
-unplugged.insert(unplugged.index("shiba wlan: activation complete") + 1, detach)
 usb = ["shiba-unplugged: " + event for event in (
     "dwc3 retained resume=0", "tcpm idle hold=1", "tcpm idle hold=0", "dwc3 retained resume=1")]
-for n in range(3):
-    at = unplugged.index(ping(44 + n, 150 + n * 30)) + 1
-    unplugged[at:at] = [sample(150.25 + n * 30, 0.25), sample(150.5 + n * 30, 0.5)]
-    at = unplugged.index(sample(131.25 + n * 30, 11.25))
-    unplugged[at:at] = usb
+
+
+def unplugged_run(*keys):
+    run = standby_run(*keys)
+    run[1] += " shiba.phosh_wifi_unplugged=1 log_buf_len=1024K"
+    run.insert(2, allocation)
+    run.insert(run.index("shiba wlan: activation complete") + 1, detach)
+    for n in (1, 2, 3):
+        start = run.index(f"{CYCLE}{n} begin")
+        at = next(i for i in range(start, len(run)) if run[i].startswith(CL0 + "shiba-cl0: suspend ")) + 1
+        run[at:at] = usb
+    return run
+
+
+unplugged = unplugged_run()
 usb_report = dict(standby, power=False, unplugged=True, cycles=[waited] * 3)
 usb_good = dict(wifi_cycles_good, unplugged=True)
 assert report(capture(unplugged), wifi_unplugged=True, standby=usb_report) == usb_good
@@ -430,6 +438,21 @@ usb_callbacks = with_callbacks(unplugged, after=usb[1])
 usb_callbacks_good = dict(wifi_callbacks_good, unplugged=True)
 usb_profile = dict(wifi_callbacks_unplugged=True, standby=usb_report)
 assert report(capture(usb_callbacks), **usb_profile) == usb_callbacks_good
+usb_callbacks_power = with_callbacks(unplugged_run(1), after=usb[1])
+usb_power_good = dict(wifi_callbacks_power_good, unplugged=True)
+usb_power_report = dict(standby, unplugged=True)
+usb_power_profile = dict(wifi_callbacks_unplugged_power=True, standby=usb_power_report)
+assert usb_callbacks_power[1] == usb_callbacks[1]
+assert report(capture(usb_callbacks_power), **usb_power_profile) == usb_power_good
+reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True)
+reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True, wifi_callbacks_unplugged=True,
+       standby=usb_power_report)
+reject(usb_callbacks, wifi_callbacks_unplugged_power=True, standby=dict(usb_report, power=True))
+reject(usb_callbacks_power, wifi_callbacks_unplugged=True, standby=dict(usb_power_report, power=False))
+reject(unplugged_run(1), **usb_power_profile)
+reject(observed_callbacks_power, **usb_power_profile)
+for bad in (dict(unplugged=False), dict(power=False), dict(cycles=[early] * 2)):
+    reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True, standby=dict(usb_power_report, **bad))
 split_command = [BANNER, unplugged[1] + " \\", "Kernel command line: " + CALLBACKS_FLAG]
 assert report(capture(split_command + usb_callbacks[2:]), **usb_profile) == usb_callbacks_good
 reject(usb_callbacks, wifi_callbacks_unplugged=True)
@@ -443,23 +466,26 @@ for bad in (dict(unplugged=False), dict(power=True), dict(cycles=[waited] * 2)):
 for mode in ("wifi_callbacks", "wifi_callbacks_power", "wifi_unplugged", "wifi_endurance",
              "wifi_cycles", "wifi_cycles_power", "power_wake"):
     reject(usb_callbacks, **usb_profile, **{mode: True})
+    reject(usb_callbacks_power, **usb_power_profile, **{mode: True})
 for flag in (CALLBACKS_FLAG, "shiba.phosh_wifi_unplugged=1", WIFI_CYCLES_FLAG):
     for bad in ("", flag[:-1] + "0", flag + " " + flag):
         reject([BANNER, usb_callbacks[1].replace(flag, bad)] + usb_callbacks[2:], **usb_profile)
-for event in (allocation, detach, USI11, USI20):
-    wrong = usb_callbacks.copy()
-    wrong.remove(event)
-    reject(wrong, **usb_profile)
-    reject(usb_callbacks + [event], **usb_profile)
-for n in range(1, 4):
-    start = usb_callbacks.index(f"{CYCLE}{n} begin")
-    for event in usb:
-        at = usb_callbacks.index(event, start)
-        reject(usb_callbacks[:at] + usb_callbacks[at + 1:], **usb_profile)
-    wrong = usb_callbacks.copy()
-    at = wrong.index(usb[1], start)
-    wrong[at], wrong[at + 1] = wrong[at + 1], wrong[at]
-    reject(wrong, **usb_profile)
+        reject([BANNER, usb_callbacks_power[1].replace(flag, bad)] + usb_callbacks_power[2:], **usb_power_profile)
+for run, profile in ((usb_callbacks, usb_profile), (usb_callbacks_power, usb_power_profile)):
+    for event in (allocation, detach, USI11, USI20):
+        wrong = run.copy()
+        wrong.remove(event)
+        reject(wrong, **profile)
+        reject(run + [event], **profile)
+    for n in range(1, 4):
+        start = run.index(f"{CYCLE}{n} begin")
+        for event in usb:
+            at = run.index(event, start)
+            reject(run[:at] + run[at + 1:], **profile)
+        wrong = run.copy()
+        at = wrong.index(usb[1], start)
+        wrong[at], wrong[at + 1] = wrong[at + 1], wrong[at]
+        reject(wrong, **profile)
 
 endurance.insert(2, allocation)
 for n in range(30):
@@ -515,7 +541,7 @@ for n in range(1, 4):
     reject(with_callbacks(resume_run(n, each=True)), wifi_callbacks=True)
     for run, profile in ((WIFI_CALLBACKS, dict(wifi_callbacks=True)),
                          (WIFI_CALLBACKS_POWER, dict(wifi_callbacks_power=True)),
-                         (usb_callbacks, usb_profile)):
+                         (usb_callbacks, usb_profile), (usb_callbacks_power, usb_power_profile)):
         start = run.index(f"{CYCLE}{n} begin")
         end = run.index(FREEZE[-1], start)
         for event in (USI11, USI20, CALLBACKS_REPORT, CALLBACKS_DEVICES):
@@ -527,7 +553,7 @@ for n in range(1, 4):
             reject(moved, **profile)
         at = run.index(CALLBACKS_DEVICES, start, end)
         reject(run[:at] + ["interrupted"] + run[at:], **profile)
-        fallback = 0 if n == 1 and "wifi_callbacks_power" in profile else 1
+        fallback = 0 if n == 1 and run in (WIFI_CALLBACKS_POWER, usb_callbacks_power) else 1
         for old, new in ((USI11, USI20), ("OPTION=00000001", "OPTION=00000002"), ("buses=4/4", "buses=4/3"),
                          ("suspend_noirq=6", "suspend_noirq=0"), ("resume_noirq=8", "resume_noirq=7"),
                          ("masked=13", "masked=14"),
@@ -542,6 +568,9 @@ for keys in ((2,), (3,), (1, 2), (1, 3), (2, 3), (1, 2, 3)):
     reject(resume_run(*keys, each=True), wifi_cycles_power=True)
     reject(resume_run(*keys, each=True), wifi_cycles=True)
     reject(with_callbacks(resume_run(*keys, each=True)), wifi_callbacks_power=True)
+    rows = [early if n in keys else waited for n in (1, 2, 3)]
+    reject(with_callbacks(unplugged_run(*keys), after=usb[1]), wifi_callbacks_unplugged_power=True,
+           standby=dict(usb_power_report, cycles=rows))
 profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(devpm=True), DEVPM), (dict(late=True), LATE), (dict(noirq=True), NOIRQ),
             (dict(irq_timer=True), TIMED), (dict(idle_loop=True), LOOP),
@@ -928,6 +957,9 @@ with tempfile.TemporaryDirectory() as tmp:
     unplugged_path = Path(tmp) / "unplugged.json"
     unplugged_path.write_text(json.dumps(usb_report))
     usb_args = ["--wifi-callbacks-unplugged", "--standby-report", str(unplugged_path)]
+    usb_power_path = Path(tmp) / "unplugged-power.json"
+    usb_power_path.write_text(json.dumps(usb_power_report))
+    usb_power_args = ["--wifi-callbacks-unplugged-power", "--standby-report", str(usb_power_path)]
     callback_path = Path(tmp) / "callbacks.json"
     callback_path.write_text(json.dumps(callback_standby))
     for raw, flags, expected in (
@@ -952,6 +984,11 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(unplugged), ["--wifi-unplugged", "--standby-report", str(unplugged_path)], usb_good),
             (capture(unplugged), ["--wifi-unplugged"], None),
             (capture(usb_callbacks), usb_args, usb_callbacks_good),
+            (capture(usb_callbacks_power), usb_power_args, usb_power_good),
+            (capture(usb_callbacks_power), usb_power_args[:1], None),
+            (capture(usb_callbacks_power), [usb_power_args[0], *usb_args[1:]], None),
+            (capture(usb_callbacks_power), [*usb_power_args, usb_args[0]], None),
+            (capture(usb_callbacks_power), ["--wifi-callbacks-unplugged-p", *usb_power_args[1:]], None),
             (capture(usb_callbacks), ["--wifi-callbacks-unplugged"], None),
             (capture(usb_callbacks), usb_args + ["--wifi-callbacks-power"], None),
             (capture(usb_callbacks), usb_args + ["--wifi-unplugged"], None),

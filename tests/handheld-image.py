@@ -762,7 +762,8 @@ with tempfile.TemporaryDirectory() as tmp:
             if phosh_wifi_unplugged:
                 for marker in (b"shiba-unplugged: tcpm idle hold=%u", b"shiba-unplugged: dwc3 retained resume=%u", None):
                     image = (kernel / "Image").read_bytes()
-                    image = image.replace(marker, b"X" * len(marker)) if marker else image + b"freeze-1-power\0"
+                    image = (image.replace(marker, b"X" * len(marker)) if marker else
+                             image + b"freeze-1-power\0" * (1 + int(phosh_callbacks)))
                     (altered / "Image").write_bytes(image)
                     (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
                     pack(dest, "Unexpected Phosh unplugged controls", kernel=altered)
