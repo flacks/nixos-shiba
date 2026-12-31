@@ -108,11 +108,12 @@ CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
 CALLBACKS_UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
 METER = "phosh-wifi-meter"
 METER_LONG = "phosh-wifi-meter-long"
+TICKS = "phosh-wifi-ticks"
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 ENDURANCE_CYCLES = 30
 STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED,
-                            CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER, METER, METER_LONG)
+                            CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER, METER, METER_LONG, TICKS)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -297,6 +298,15 @@ test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)'
 
 UNPLUGGED_BOOT = r"""
 test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_unplugged(=|$)')" = shiba.phosh_wifi_unplugged=1
+"""
+
+TICKS_BOOT = r"""
+awk '{
+    for (i = 1; i <= NF; i++) {
+        if ($i == "--") init_args = 1
+        if ($i ~ /^"*nohz(=|$)/ && (init_args || $i !~ /^nohz=(on|off)$/ || ++seen != 1)) exit 1
+    }
+} END { if (seen != 1) exit 1 }' /proc/cmdline
 """
 
 EXTENDED_LOG = r"""
@@ -594,7 +604,7 @@ check_freezes() {
 def standby_mode(action):
     if action == CALLBACKS_UNPLUGGED_POWER:
         return b"unplugged-power"
-    if action in (UNPLUGGED, CALLBACKS_UNPLUGGED, METER, METER_LONG):
+    if action in (UNPLUGGED, CALLBACKS_UNPLUGGED, METER, METER_LONG, TICKS):
         return b"unplugged"
     return b"power" if action in ("phosh-power-standby", CALLBACKS_POWER) else b"timer"
 
@@ -908,6 +918,14 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     unplugged = trial(b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=")
     meter = trial(b"CONFIG_SHIBA_PHOSH_METER_TEST=")
     meter_long = trial(b"CONFIG_SHIBA_PHOSH_METER_LONG_TEST=")
+    ticks = trial(b"CONFIG_SHIBA_PHOSH_TICK_TEST=")
+    if ticks:
+        lines = config.splitlines()
+        if (not meter_long or not trial(b"CONFIG_NO_HZ_IDLE=") or not trial(b"CONFIG_NO_HZ_COMMON=")
+                or not trial(b"CONFIG_TICK_ONESHOT=")
+                or [line for line in lines if line.startswith(b"CONFIG_HZ=")] != [b"CONFIG_HZ=250"]
+                or any(line.startswith((b"CONFIG_HZ_PERIODIC=", b"CONFIG_NO_HZ_FULL=")) for line in lines)):
+            raise ValueError
     if meter_long and not meter:
         raise ValueError
     if meter and not (unplugged and callbacks and trial(b"CONFIG_SHIBA_MAX77759_AUTO=")
@@ -932,7 +950,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             cycle_modes = (ENDURANCE,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
         elif unplugged or callbacks:
-            if meter:
+            if ticks:
+                cycle_modes = (TICKS,) + RESULT
+            elif meter:
                 cycle_modes = (METER_LONG if meter_long else METER,) + RESULT
             elif unplugged and callbacks:
                 cycle_modes = (CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER) + RESULT
@@ -1006,6 +1026,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
 """
         if endurance or unplugged:
             guard += EXTENDED_LOG
+        if ticks:
+            guard += TICKS_BOOT
     if action in START:
         if awake:
             guard += 'test ! -e /run/shiba-station/awake-attempt\n'
@@ -1026,7 +1048,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     # Timer-only callback images have the same config and boot flags.
     power_markers = image.count(b"freeze-1-power\0") if callbacks else 0
     if (power_markers > 1 or (meter and power_markers) or image.count(b"shiba-meter: phase=") != int(meter) or
-            image.count(b"shiba-cl0: pre-thaw left=%u") != int(meter_long)):
+            image.count(b"shiba-cl0: pre-thaw left=%u") != int(meter_long) or
+            image.count(b"shiba-dpm: tickless=%u arch_timer_irqs=") != int(ticks)):
         raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1

@@ -24,14 +24,18 @@ wifi_endurance=0
 wifi_unplugged=0
 meter=0
 meter_long=0
+ticks=0
+tickless=0
 observe_reload=0
 power_irq=
 if (($#)); then
     if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged ||
-          $1 == --wifi-callbacks-unplugged-power || $1 == --wifi-meter || $1 == --wifi-meter-long ]]; then
+          $1 == --wifi-callbacks-unplugged-power || $1 == --wifi-meter || $1 == --wifi-meter-long ||
+          $1 == --wifi-ticks ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
-        if [[ $1 == --wifi-meter-long ]]; then meter_long=1; fi
-        if [[ $1 == --wifi-meter* ]]; then meter=1; callbacks=1; fi
+        if [[ $1 == --wifi-ticks ]]; then ticks=1; fi
+        if [[ $1 == --wifi-meter-long ]] || ((ticks)); then meter_long=1; fi
+        if [[ $1 == --wifi-meter ]] || ((meter_long)); then meter=1; callbacks=1; fi
         wifi_cycle=$2
         wifi_unplugged=1
         observe_reload=1
@@ -61,7 +65,7 @@ if (($#)); then
         --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
         --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|\
-        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter|--wifi-meter-long)
+        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter|--wifi-meter-long|--wifi-ticks)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -83,6 +87,25 @@ first_cycle=${wifi_cycle:-1}
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
 grep -Fw 'systemd.mask=shiba-wifi-boot.service' /proc/cmdline >/dev/null
 config=$(zcat /proc/config.gz)
+if ((ticks)); then
+    for setting in SHIBA_PHOSH_TICK_TEST NO_HZ_IDLE NO_HZ_COMMON TICK_ONESHOT; do
+        [[ $(grep "^CONFIG_$setting=" <<<"$config") == "CONFIG_$setting=y" ]]
+    done
+    [[ $(grep '^CONFIG_HZ=' <<<"$config") == CONFIG_HZ=250 ]]
+    if grep -Eq '^CONFIG_(HZ_PERIODIC|NO_HZ_FULL)=' <<<"$config"; then exit 1; fi
+    case $(awk '{
+        for (i=1; i<=NF; i++) {
+            if ($i=="--") init_args=1
+            if ($i ~ /^"*nohz(=|$)/) print init_args ? "invalid" : $i
+        }
+    }' /proc/cmdline) in
+        nohz=on) tickless=1 ;;
+        nohz=off) tickless=0 ;;
+        *) exit 1 ;;
+    esac
+elif grep -q '^CONFIG_SHIBA_PHOSH_TICK_TEST=' <<<"$config"; then
+    exit 1
+fi
 if ((meter_long)); then
     [[ $(grep '^CONFIG_SHIBA_PHOSH_METER_LONG_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y ]]
 elif grep -q '^CONFIG_SHIBA_PHOSH_METER_LONG_TEST=' <<<"$config"; then
@@ -392,7 +415,7 @@ callback_report() {
     dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" \
         -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" \
         -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" -v meter="$meter" \
-        -v extended="$meter_long" -v countdown="${2:-0}" '
+        -v extended="$meter_long" -v countdown="${2:-0}" -v ticks="$ticks" -v tickless="$tickless" '
         BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
@@ -437,6 +460,22 @@ callback_report() {
             margin = extended ? 2500000 : 500000
             if (step!="power" || !in_window(timer ? wait_us : 250000, t[2], timer ? wait_us+margin : wait_us) ||
                 $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=" timer " returned_us=" t[2] " masked=13") bad=1
+            step=ticks ? "ticks" : "callbacks"
+        }
+        /shiba-dpm: tickless=/ {
+            if (step!="ticks" || $0 !~ /^PM: shiba-dpm: tickless=[01] arch_timer_irqs=[0-9,]+$/ ||
+                $3!="tickless=" tickless) bad=1
+            split($4, raw, "=")
+            if (split(raw[2], cpu, ",")!=9) bad=1
+            total=0
+            for (i=1; i<=9; i++) {
+                if (cpu[i] !~ /^(0|[1-9][0-9]*)$/) bad=1
+                total+=cpu[i]
+                # Periodic counts can straddle a tick at either edge.
+                error=cpu[i]*1000000 - t[2]*250
+                if (tickless ? cpu[i]*1000000>260*t[2] : error < -5000000 || error > 5000000) bad=1
+            }
+            if (!total || (tickless && total*1000000>=2250*t[2])) bad=1
             step="callbacks"
         }
         /shiba-callbacks:/ {
@@ -626,7 +665,7 @@ run_cycle() {
     echo "Locked desktop and initial direct read verified"
     # Leave the watchdog under PID 1's control, including during the test.
     if ((power_wake)); then
-        light_lock
+        if ((!ticks)); then light_lock; fi
         # Catch a fresh PID 1 reload before spending the timer and UFS
         # observation budgets. Reject a stale high reading.
         watchdog_read previous
@@ -637,6 +676,10 @@ run_cycle() {
             previous=$before
         done
         ((before >= 59 && before > previous))
+        # For the timer comparison, wait out the variable reload delay
+        # before lighting the lock screen. It can blank during a long
+        # preflight. Recheck both the lock and CL0 before triggering.
+        if ((ticks)); then light_lock; fi
     else
         for ((i=0; i<36; i++)); do
             watchdog_read before

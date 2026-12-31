@@ -19,16 +19,22 @@ def extract(kernel, power=False):
         start = text.index("struct " + name + " {")
         return text[start:text.index("\n};", start) + 3] + "\n"
 
-    def body(signature):
-        start = source.index("\n" + signature + "(")
-        return source[start:source.index("\n}", start) + 2] + "\n"
+    def body(signature, text=source):
+        start = text.index("\n" + signature + "(")
+        return text[start:text.index("\n}", start) + 2] + "\n"
 
     code = header + "\n" + structure(source, "shiba_idle_probe")
     code += "".join(body(name) for name in (
         "static void s2idle_begin", "static void s2idle_enter",
         "static void s2idle_loop", "void s2idle_wake", "static void shiba_idle_fire",
         "static void shiba_idle_fallback", "int shiba_dpm_idle_wait"))
-    return code + (body("int shiba_dpm_power_wait") if power else "")
+    if power:
+        code += body("int shiba_dpm_power_wait")
+        if "CONFIG_SHIBA_PHOSH_TICK_TEST" in code:
+            clock = (kernel / "drivers/clocksource/arm_arch_timer.c").read_text()
+            code += "\n#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST\n"
+            code += body("int shiba_arch_timer_counts", clock) + "#endif\n"
+    return code
 
 
 MODEL = r"""
@@ -199,10 +205,43 @@ static void trace_enter(bool entering)
 
 #ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
 static bool synced;
+#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
+enum { TIMER_CPUS = 9, TIMER_IRQ = 73 };
+static int arch_timer_ppi[] = { 27, 30, TIMER_IRQ };
+static unsigned int arch_timer_uses_ppi = 2;
+static struct clock_event_device { int irq; } events[TIMER_CPUS], *arch_timer_evt;
+static unsigned int online, samples;
+static bool tick_nohz_enabled, active, change_mode, change_irq;
+#define num_online_cpus() online
+#define per_cpu_ptr(ptr, cpu) (&(ptr)[cpu])
+#define tick_nohz_is_active() active
+
+static unsigned int delta(unsigned int cpu)
+{
+    return (active ? 1U : 4500U) + cpu;
+}
+
+static unsigned int kstat_irqs_cpu(unsigned int irq, unsigned int cpu)
+{
+    /* Deliberately wrap the last CPU's 32-bit counter during the wait. */
+    unsigned int before = cpu == TIMER_CPUS - 1 ? UINT32_MAX - 2 : cpu * 101;
+    assert(irq == TIMER_IRQ && cpu < TIMER_CPUS);
+    assert(samples == cpu + (synced ? TIMER_CPUS : 0));
+    samples++;
+    return before + (synced ? delta(cpu) : 0);
+}
+#endif
+
 static void synchronize_irq(unsigned int irq)
 {
     assert(!synced && irq == 55 && !primary && destroys == 1 && !s2idle_lock);
     synced = true;
+#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
+    if (change_mode)
+        active = !active;
+    if (change_irq)
+        events[TIMER_CPUS - 1].irq++;
+#endif
 }
 
 static void pm_wakeup_clear(unsigned int irq)
@@ -302,12 +341,51 @@ static void run(enum scenario scenario, int expected, unsigned int fired_us)
 }
 
 #ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
+static void timer_preflight(void)
+{
+    struct shiba_idle_report report = {};
+    _Static_assert(SHIBA_TICK_CPUS == TIMER_CPUS, "expected one timer per CPU");
+    for (unsigned int cpu = 0; cpu < TIMER_CPUS; cpu++)
+        events[cpu].irq = TIMER_IRQ;
+    synced = false;
+    setups = kicks = waits = 0;
+    online = TIMER_CPUS;
+    arch_timer_evt = NULL;
+    assert(shiba_dpm_power_wait(55, &report) == -EIO);
+    arch_timer_evt = events;
+    online--;
+    assert(shiba_dpm_power_wait(55, &report) == -EIO);
+    online++;
+    for (int irq = -1; irq <= 0; irq++) {
+        arch_timer_ppi[arch_timer_uses_ppi] = irq;
+        assert(shiba_dpm_power_wait(55, &report) == -EIO);
+    }
+    arch_timer_ppi[arch_timer_uses_ppi] = TIMER_IRQ;
+    tick_nohz_enabled = true;
+    assert(shiba_dpm_power_wait(55, &report) == -EIO);
+    active = true;
+    tick_nohz_enabled = false;
+    assert(shiba_dpm_power_wait(55, &report) == -EIO);
+    tick_nohz_enabled = true;
+    assert(!samples);
+    events[TIMER_CPUS - 1].irq++;
+    assert(shiba_dpm_power_wait(55, &report) == -EIO && samples == TIMER_CPUS - 1);
+    events[TIMER_CPUS - 1].irq = TIMER_IRQ;
+    assert(!setups && !kicks && !waits && !synced && !pending && !wake_irq);
+}
+#endif
+
 static void power_test(enum scenario scenario, int expected)
 {
     struct shiba_idle_report report = {};
     test = scenario;
     elapsed_us = setups = drains = destroys = kicks = waits = wakes = cancels = 0;
     synced = false;
+#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
+    active = tick_nohz_enabled;
+    samples = 0;
+#endif
     assert(shiba_dpm_power_wait(0, &report) == -EBUSY && !setups);
     wake_irq = 55;
     assert(shiba_dpm_power_wait(55, &report) == -EBUSY && !setups && wake_irq == 55);
@@ -318,6 +396,18 @@ static void power_test(enum scenario scenario, int expected)
     assert(wake_irq == (test == KEY_WRONG ? 56 : 0));
     assert(pending == (test == KEY_WRONG || test == KEY_OTHER));
     assert(cancels == (test == KEY_WRONG ? 0 : test == KEY_RACE ? 2 : 1));
+#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
+    assert(report.tickless == tick_nohz_enabled);
+    if (change_mode || change_irq) {
+        assert(expected == -EIO && !pending && !wake_irq && !report.returned_us);
+        assert(samples == (change_mode ? TIMER_CPUS : 2 * TIMER_CPUS - 1));
+        events[TIMER_CPUS - 1].irq = TIMER_IRQ;
+        return;
+    }
+    assert(samples == 2 * TIMER_CPUS);
+    for (unsigned int cpu = 0; cpu < TIMER_CPUS; cpu++)
+        assert(report.timer_irqs[cpu] == delta(cpu));
+#endif
     assert(report.returned_us == elapsed_us);
     if (!expected)
         assert(report.entered && report.fallback == (test >= KEY_TIMEOUT && test <= KEY_TIMER_MAX));
@@ -343,6 +433,19 @@ int main(void)
     run(PENDING_EXIT, -EIO, 201000);
     run(IRQ_EXIT, -EIO, 201000);
 #ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
+    timer_preflight();
+    change_mode = true;
+    power_test(KEY, -EIO);
+    change_mode = false;
+    change_irq = true;
+    power_test(KEY_TIMEOUT, -EIO);
+    change_irq = false;
+    tick_nohz_enabled = false;
+    power_test(KEY_TIMEOUT, 0);
+    power_test(KEY, 0);
+    tick_nohz_enabled = true;
+#endif
     power_test(KEY_TIMEOUT, 0);
     power_test(KEY_TIMER_MIN, 0);
     power_test(KEY_TIMER_MAX, 0);
@@ -387,6 +490,8 @@ def main():
             if "CONFIG_SHIBA_PHOSH_METER_LONG_TEST" in source:
                 modes.append([meter, "-DCONFIG_SHIBA_PHOSH_METER_LONG_TEST",
                               "-DEXPECTED_WAIT_MS=18000", "-DEXPECTED_MARGIN_MS=2500"])
+                if "CONFIG_SHIBA_PHOSH_TICK_TEST" in source:
+                    modes.append([*modes[-1], "-DCONFIG_SHIBA_PHOSH_TICK_TEST"])
         for mode in modes:
             subprocess.run([*cc, *flags, *mode, "-I", work, "-x", "c", "-", "-o", binary],
                            input=MODEL, text=True, check=True)

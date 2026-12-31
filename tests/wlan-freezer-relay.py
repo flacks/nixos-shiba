@@ -34,6 +34,9 @@ OLD_QUEUE_MARKER = b"shiba-ufs: queues drained=4 released=4\n"
 QUEUE_MARKER = b"shiba-ufs: queues drained=4 quiesced=4 pm_only=4 resumed=4 released=4\n"
 FROZEN_MARKER = b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu"
 PRE_THAW = b"shiba-cl0: pre-thaw left=%u"
+TICK_MARKER = b"shiba-dpm: tickless=%u arch_timer_irqs="
+TICK_CONFIG = (b"CONFIG_SHIBA_PHOSH_TICK_TEST=y\nCONFIG_NO_HZ_IDLE=y\nCONFIG_NO_HZ_COMMON=y\n"
+               b"CONFIG_TICK_ONESHOT=y\nCONFIG_HZ=250\n")
 RETAINED = b"[  104.706330] " + RETAINED_MARKER
 WLUN = b"[  104.706342] " + WLUN_MARKER
 QUEUES = b"[  104.706352] " + QUEUE_MARKER
@@ -367,7 +370,7 @@ class FreezerRelay(unittest.TestCase):
                 self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
 
     def individual_wakes(self, number, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
-                         meter=False, meter_long=False):
+                         meter=False, meter_long=False, nohz=None):
         self.phosh_setup()
         config = self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n"
         flags = (self.root / "proc/cmdline").read_bytes().strip() + b" shiba.phosh_wifi_cycles=1"
@@ -385,6 +388,10 @@ class FreezerRelay(unittest.TestCase):
                 if meter_long:
                     image.write(PRE_THAW)
                     config += b"CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y\n"
+                if nohz is not None:
+                    image.write(TICK_MARKER)
+                    config += TICK_CONFIG
+                    flags += b" nohz=" + nohz
         if endurance:
             config += b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
             flags += b" shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
@@ -419,10 +426,10 @@ class FreezerRelay(unittest.TestCase):
             self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
 
     def standby(self, power=False, mode=None, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
-                meter=False, meter_long=False):
+                meter=False, meter_long=False, nohz=None):
         cycles = 30 if endurance else 3
         options = dict(callbacks=callbacks, callback_power=callback_power, endurance=endurance, unplugged=unplugged,
-                       meter=meter, meter_long=meter_long)
+                       meter=meter, meter_long=meter_long, nohz=nohz)
         self.individual_wakes(1, **options)
         self.args.round = None
         self.base.write("mode", mode or (b"power\n" if power else b"timer\n"))
@@ -440,6 +447,8 @@ class FreezerRelay(unittest.TestCase):
                 action = "phosh-wifi-callbacks-unplugged-power"
             if meter:
                 action = "phosh-wifi-meter-long" if meter_long else "phosh-wifi-meter"
+            if nohz is not None:
+                action = "phosh-wifi-ticks"
             expected["unplugged"] = True
             self.base.write("mode", mode or (b"unplugged-power\n" if power else b"unplugged\n"))
         self.assertEqual(self.cycle(action), expected)
@@ -573,8 +582,56 @@ class FreezerRelay(unittest.TestCase):
         self.assertTrue(self.cycle("standby-result")["ipv4"])
         image = self.root / "Image"
         good = image.read_bytes()
-        for altered in (good + PRE_THAW, good.replace(PRE_THAW, b""), good + b"freeze-1-power\0",
+        for altered in (good + PRE_THAW, good.replace(PRE_THAW, b""), good + b"freeze-1-power\0", good + TICK_MARKER,
                         good.replace(b"shiba-meter: phase=", b"")):
+            image.write_bytes(altered)
+            with self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        self.get.assert_not_called()
+
+    def test_tick_boot_flags(self):
+        self.standby(callbacks=True, unplugged=True, meter=True, meter_long=True, nohz=b"on")
+        self.check_unplugged_result()
+        (self.folder / "ready").write_bytes(b"unplugged\n")
+        cmdline = self.root / "proc/cmdline"
+        flags = cmdline.read_bytes()
+        for bad in (b"", b"nohz", b"nohz=", b"nohz=1", b"nohz=offx", b"nohz=on nohz=on",
+                    b"nohz=off nohz=on", b"nohz=on nohz=off", b"nohz=off nohz", b"-- nohz=on",
+                    b'"nohz=off" nohz=on', b'nohz=off "nohz=on"', b'""nohz=on nohz=off'):
+            cmdline.write_bytes(flags.replace(b"nohz=on", bad))
+            with self.subTest(flags=bad), self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        # Both settings use the identical image.
+        cmdline.write_bytes(flags.replace(b"nohz=on", b"nohz=off"))
+        self.assertTrue(self.cycle("standby-result")["ipv4"])
+        self.record.write_bytes(self.rows.replace(b"1600", b"9000", 1))
+        with self.assertRaises(ValueError):
+            self.cycle("standby-result")
+        self.get.assert_not_called()
+
+    def test_tick_profile(self):
+        self.standby(callbacks=True, unplugged=True, meter=True, meter_long=True, nohz=b"off")
+        self.check_unplugged_result()
+        (self.folder / "ready").write_bytes(b"unplugged\n")
+        for wrong in ("phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-callbacks-unplugged"):
+            with self.subTest(action=wrong), self.assertRaises(ValueError):
+                self.cycle(wrong)
+        settings = self.config.read_bytes()
+        for opt in (*TICK_CONFIG.splitlines(keepends=True), b"CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y\n",
+                    b"CONFIG_SHIBA_PHOSH_METER_TEST=y\n"):
+            for invalid in (settings.replace(opt, b""), settings + opt):
+                self.config.write_bytes(invalid)
+                with self.subTest(option=opt), self.assertRaises(ValueError):
+                    self.cycle("standby-result")
+        for invalid in (settings + b"CONFIG_HZ_PERIODIC=y\n", settings + b"CONFIG_NO_HZ_FULL=y\n",
+                        settings.replace(b"CONFIG_HZ=250", b"CONFIG_HZ=100")):
+            self.config.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        self.config.write_bytes(settings)
+        image = self.root / "Image"
+        good = image.read_bytes()
+        for altered in (good + TICK_MARKER, good.replace(TICK_MARKER, b""), good.replace(PRE_THAW, b"")):
             image.write_bytes(altered)
             with self.assertRaises(ValueError):
                 self.cycle("standby-result")
@@ -586,7 +643,8 @@ class FreezerRelay(unittest.TestCase):
             self.args.round = None
             action = "phosh-wifi-meter-long" if long else "phosh-wifi-meter"
             other = "phosh-wifi-meter" if long else "phosh-wifi-meter-long"
-            for wrong in (other, "phosh-wifi-callbacks-unplugged", "phosh-wifi-callbacks-unplugged-power"):
+            for wrong in (other, "phosh-wifi-ticks", "phosh-wifi-callbacks-unplugged",
+                          "phosh-wifi-callbacks-unplugged-power"):
                 with self.subTest(wrong=wrong, long=long), self.assertRaises(ValueError):
                     self.cycle(wrong)
             with (self.root / "Image").open("ab") as image:

@@ -109,14 +109,17 @@ CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
 UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
 METER = "phosh-wifi-meter"
 METER_LONG = "phosh-wifi-meter-long"
-UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER, METER, METER_LONG)
+TICKS = "phosh-wifi-ticks"
+LONG_METERS = (METER_LONG, TICKS)
+METERS = (METER, *LONG_METERS)
+UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER, *METERS)
 FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER, UNPLUGGED_POWER)
 ENDURANCE_ROUNDS = 30
 NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged",
             CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power",
             CALLBACKS_UNPLUGGED: "--wifi-callbacks-unplugged",
             UNPLUGGED_POWER: "--wifi-callbacks-unplugged-power", METER: "--wifi-meter",
-            METER_LONG: "--wifi-meter-long"}
+            METER_LONG: "--wifi-meter-long", TICKS: "--wifi-ticks"}
 STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, *UNPLUGGED_MODES, CALLBACKS, CALLBACKS_POWER)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
@@ -268,7 +271,7 @@ def phosh_freeze(station, script, mode, number, detached):
         labels = (b"Thaw", b"Verified", b"Handoff") if detached else (b"Thaw",)
         stamps = [thaw_timestamp(result.stdout, label) for label in labels]
         require(stamps == sorted(stamps))
-        return stamps, handoff(result.stdout, pre_thaw=mode == METER_LONG) if detached else None
+        return stamps, handoff(result.stdout, pre_thaw=mode in LONG_METERS) if detached else None
     return [], None
 
 
@@ -698,7 +701,7 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
                                  stage=stage if unplugged else None))
         stage("network", number)
         current = check_network(station, number + 1, phosh)
-        if mode in (METER, METER_LONG):
+        if mode in METERS:
             network.append(network_sample())
         require(current[0] not in indices and current[1] not in services)
         indices.add(current[0])
@@ -707,7 +710,7 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
             stage("after-round", number)
             check_unplugged(usb_snapshot(), irq, baseline)
     stage("publish", count)
-    if mode in (METER, METER_LONG):
+    if mode in METERS:
         record(folder / "network.json", network)
     publish(result, b"".join(reports))
     stage("complete", count)

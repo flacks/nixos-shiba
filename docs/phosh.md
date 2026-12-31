@@ -2783,6 +2783,72 @@ a forced Wi-Fi reconnect. The transmit drop counter increased by
 one between the checks. Neither transfer increased the error or
 drop counters. A final direct storage write and readback passed.
 
+#### Comparing tickless and periodic idle
+
+Build `stablePhoshWifiTicksKernel` once. Give the same kernel and
+ramdisk to both image builds. Use fresh private paths for each run.
+Follow the [long meter procedure](#checking-the-watchdog-before-thaw)
+twice with these substitutions.
+
+| Image test and packer | Kernel argument | Worker action | Replay option |
+| --- | --- | --- | --- |
+| `--phosh-wifi-tickless` | `nohz=on` | `phosh-wifi-ticks` | `--wifi-tickless` |
+| `--phosh-wifi-periodic` | `nohz=off` | `phosh-wifi-ticks` | `--wifi-periodic` |
+
+The packer appends the kernel argument. Keep `--defer-wifi`. Each
+run needs its own USB boot, three timer wakes on battery and the
+usual network, reconnect and storage checks. Compare the two images
+before booting. Only the boot header command line should differ.
+
+Both runs use a 250 Hz kernel with all nine CPUs online. The driver
+reads the interrupt counts for the architected timer selected at boot.
+The two snapshots bracket just the long wait, including timer setup
+and cleanup. They exclude the short controls, gauge reads, open-queue
+storage observation and Wi-Fi recovery. The kernel reports the active
+tick mode and the nine differences in CPU order. These count timer
+interrupts, including one-shot events. A CPU can wake for other reasons.
+Calculate the total interrupt rate by dividing the sum of all nine
+counts by the measured wait in seconds.
+
+On December 31 the first tickless attempt stopped before freeze.
+The PID 1 reload took 28.4 seconds. The log ended after a display
+query without recording the cause. Both completed runs lit the locked
+display after waiting for the reload and kept the same checks on the
+lock, devices and watchdog. The Pixel ran on battery for 309 seconds
+with tickless idle and 352 seconds with periodic ticks.
+
+| Mode | Cycle | Idle wait | Timer IRQs | IRQs/s | On resume | Three seconds later | Thaw to IPv4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tickless | 1 | 20.012 s | 320 | 15.99 | 446.9 mA | 429.1 mA | 16.32 s |
+| Tickless | 2 | 18.356 s | 231 | 12.58 | 464.7 mA | 421.6 mA | 16.38 s |
+| Tickless | 3 | 19.088 s | 268 | 14.04 | 451.9 mA | 428.4 mA | 16.37 s |
+| Periodic | 1 | 18.748 s | 42,183 | 2,250.01 | 431.6 mA | 428.4 mA | 16.32 s |
+| Periodic | 2 | 18.472 s | 41,562 | 2,250.00 | 447.8 mA | 418.4 mA | 16.30 s |
+| Periodic | 3 | 19.836 s | 44,631 | 2,250.00 | 429.4 mA | 425.9 mA | 16.34 s |
+
+Across the three waits in each mode the rate fell from 128,376
+interrupts in 57.056 seconds to 819 in 57.456 seconds, a 99.37%
+reduction. The gauge sampled discharge immediately after device resume
+and again three seconds later, with userspace frozen. The ranges overlap at three
+seconds. With 1 mAh steps in the charge counter, the average current
+during these short waits remains unknown.
+
+All six wakes restored 430 noirq entries, 13 interrupts and seven
+SCSI buses. CL0 had 34–36 seconds left before thaw. UFS saw zero
+commands while frozen. Phosh stayed locked with the same keyboard
+process. DNS and HTTPS passed on every wake. USB reconnected on the
+same boot in each run, and both direct storage write and readback
+checks passed.
+
+| Mode | Wi-Fi send/receive after wake 3 | After forced reconnect |
+| --- | ---: | ---: |
+| Tickless | 418.4/436.0 Mbit/s | 439.7/411.6 Mbit/s |
+| Periodic | 417.8/416.0 Mbit/s | 435.3/415.6 Mbit/s |
+
+Each run recorded one transmit drop between checks. Error and drop
+counters stayed unchanged during the transfers. These temporary USB
+boots leave the installed kernel and its suspend policy unchanged.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

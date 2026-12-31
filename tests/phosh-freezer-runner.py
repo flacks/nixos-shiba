@@ -32,6 +32,7 @@ WIFI_TIMER = TIMER.replace("still_masked=14", "still_masked=13")
 WIFI_IDLE = IDLE.replace("masked=14", "masked=13")
 WIFI_REPORT = REPORT + COUNTS + IRQS.replace("=14", "=13")
 METER_CONFIG = ("SHIBA_PHOSH_METER_TEST", "SHIBA_MAX77759_AUTO", "SHIBA_MAX77759_GAUGE", "BATTERY_MAX17042")
+TICK_CONFIG = ("SHIBA_PHOSH_TICK_TEST", "NO_HZ_IDLE", "NO_HZ_COMMON", "TICK_ONESHOT")
 METER_BEFORE = "shiba-meter: phase=before current_ua=-123456 avg_ua=-100000 voltage_uv=4012000 elapsed_us=1234\n"
 METER_RESUME = "shiba-meter: phase=resume current_ua=0 avg_ua=-77777 voltage_uv=3900000 elapsed_us=844\n"
 METER_TAIL = "shiba-meter: phase=tail current_ua=120000 avg_ua=1000 voltage_uv=3980000 elapsed_us=781\n"
@@ -174,6 +175,9 @@ echo() {
     fi
 }
 sleep() {
+    # Phosh may blank while the timed trial waits for PID 1. Require
+    # a fresh, verified light-up after that wait in both timer modes.
+    if ((ticks)) && [[ $1 == 0.1 ]]; then echo 3 >panel; fi
     if [[ -e verified ]]; then
         case $MODE in
             first-bad-reload) echo '1241x12 4007.02' >./proc/uptime ;;
@@ -333,7 +337,15 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def prior_wakes(number, power, mode, callbacks=False, meter=False, meter_long=False):
+def tick_report(tickless, counts=None):
+    if tickless is None:
+        return ""
+    if counts is None:
+        counts = range(1, 10) if tickless else [4775] * 9
+    return f"PM: shiba-dpm: tickless={int(tickless)} arch_timer_irqs=" + ",".join(map(str, counts)) + "\n"
+
+
+def prior_wakes(number, power, mode, callbacks=False, meter=False, meter_long=False, tickless=None):
     """Model completed earlier invocations on the same boot, each followed by a restart."""
     log = []
     for n in range(1, number):
@@ -361,7 +373,7 @@ def prior_wakes(number, power, mode, callbacks=False, meter=False, meter_long=Fa
     if callbacks:
         timer, report = (METER_TIMER, METER_REPORT) if meter else (WIFI_TIMER, WIFI_REPORT)
         if meter_long:
-            report += PRE_THAW
+            report = tick_report(tickless) + report + PRE_THAW
         return "".join(timer + WIFI_IDLE + line + "\n" + report
                        if line.startswith("PM: shiba-dpm: power_irq=") else line + "\n" for line in log)
     return "".join(line + "\n" for line in log)
@@ -371,11 +383,12 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
          callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
          observe_reload=False, remaining=50, after=50, endurance=False, unplugged=False, meter=False, wait_us=None,
-         override=None, meter_long=False):
+         override=None, meter_long=False, tickless=None):
     wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power_wake = power_wake or idle_cycles
+    meter_long = meter_long or tickless is not None
     meter = meter or meter_long
     unplugged = unplugged or meter
     callbacks = callbacks or callbacks_idle or meter
@@ -550,6 +563,19 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_wifi_unplugged=1"
     if meter_long:
         config.append("SHIBA_PHOSH_METER_LONG_TEST")
+    if tickless is not None:
+        flag = "nohz=on" if tickless else "nohz=off"
+        options = {"missing-nohz": "", "bare-nohz": "nohz", "wrong-nohz": "nohz=auto",
+                   "duplicate-nohz": flag + " " + flag, "mixed-nohz": "nohz=on nohz=off",
+                   "late-nohz": "-- " + flag, "quoted-nohz": flag + ' "nohz=off"'}
+        cmd += " " + options.get(mode, flag)
+        for name in TICK_CONFIG:
+            if mode != "missing-" + name:
+                config.append(name)
+            if mode == "duplicate-" + name:
+                config.append(name)
+        if mode in ("HZ_PERIODIC", "NO_HZ_FULL"):
+            config.append(mode)
     for name in METER_CONFIG:
         if meter and mode != "missing-" + name:
             config.append(name)
@@ -558,6 +584,10 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
+    if tickless is not None and mode != "missing-hz":
+        files["proc/config.gz"] += "CONFIG_HZ=100\n" if mode == "wrong-hz" else "CONFIG_HZ=250\n"
+        if mode == "duplicate-hz":
+            files["proc/config.gz"] += "CONFIG_HZ=250\n"
     port = Path(ENDPOINT).parent
     if mode.startswith("module-"):
         name = mode.removeprefix("module-")
@@ -594,7 +624,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files["timer"] = METER_TIMER if meter else WIFI_TIMER
             files["reports"] = METER_REPORT if meter else WIFI_REPORT
             if meter_long:
-                files["reports"] += PRE_THAW
+                files["reports"] = tick_report(tickless) + files["reports"] + PRE_THAW
     files[port / "driver_override"] = "(null)\n"
     files[port / "waiting_for_supplier"] = "0\n"
     if wifi_resume:
@@ -674,7 +704,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files["proc/interrupts"] = f"{irq}: 3 0 0 0 0 0 0 0 4 gpio-keys: KEY_POWER\n"
             files.setdefault("kernel-log", "PM: unrelated message\n")
             if wifi_cycle:
-                files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode, callbacks, meter, meter_long)
+                files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode, callbacks, meter, meter_long, tickless)
             if mode == "stale-report":
                 files["kernel-log"] += "PM: shiba-dpm: power_irq=34 entered=1 fallback=0 returned_us=3500000 masked=13\n"
         if mode == "stale-msi":
@@ -729,6 +759,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
                 args[0] = "--wifi-meter"
                 if meter_long and mode != "short-on-long" or mode == "long-on-short":
                     args[0] += "-long"
+                if (tickless is not None and mode != "long-on-ticks") or mode == "ticks-on-long":
+                    args[0] = "--wifi-ticks"
             if wifi_resume_power or mode == "unplugged-power":
                 args[0] += "-power"
             if mode == "plain-on-combined":
@@ -1101,6 +1133,61 @@ for callbacks, key, meter in ((False, False, False), (True, False, False), (True
 # profile selection, the full history and the fresh records before handoff.
 meter_profile = dict(meter=True, observe_reload=True)
 long_profile = dict(meter_long=True, observe_reload=True)
+with tempfile.TemporaryDirectory() as tmp:
+    test("ticks-on-long", Path(tmp), wifi_cycle=1, **long_profile)
+with tempfile.TemporaryDirectory() as tmp:
+    test("bad-callbacks", Path(tmp), wifi_cycle=2, **long_profile,
+         override={"reports": tick_report(True) + METER_REPORT + PRE_THAW})
+for name in TICK_CONFIG:
+    for issue in ("missing-", "duplicate-", "module-"):
+        with tempfile.TemporaryDirectory() as tmp:
+            test(issue + name, Path(tmp), wifi_cycle=1, tickless=True, observe_reload=True)
+for mode in ("missing-nohz", "bare-nohz", "wrong-nohz", "duplicate-nohz", "mixed-nohz", "late-nohz",
+             "quoted-nohz", "missing-hz", "wrong-hz", "duplicate-hz", "HZ_PERIODIC", "NO_HZ_FULL",
+             "long-on-ticks", "missing-observe", "duplicate-observe", "invalid-number-4", "unplugged-power",
+             "first-key", "first-invalid-time"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, tickless=True, observe_reload=mode != "missing-observe",
+             wait_us=10100000 if mode == "first-invalid-time" else None)
+for tickless in (True, False):
+    tick_profile = dict(tickless=tickless, observe_reload=True)
+    for n in (1, 2, 3):
+        with tempfile.TemporaryDirectory() as tmp:
+            test("success", Path(tmp), wifi_cycle=n, **tick_profile)
+    # 19.1 s is 4775 ticks at 250 Hz. Test both inclusive per-CPU edges
+    # and the exclusive aggregate limit, including a single-microsecond change.
+    if tickless:
+        good = ((19100000, [0] * 8 + [1]), (19100000, [4966] + [0] * 8),
+                (19100000, [4775] * 8 + [4774]), (19100001, [4775] * 9))
+        bad = ([0] * 9, [4967] + [0] * 8, [4775] * 9, [4776] * 9)
+    else:
+        good = ((19100000, [4770] * 8 + [4780]), (18000000, [4500] * 9))
+        bad = ([4769] + [4775] * 8, [4775] * 8 + [4781], [0] * 9)
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-callbacks", Path(tmp), wifi_cycle=1, wait_us=19100001, **tick_profile,
+                 override={"reports": tick_report(False, [4770] * 9) + METER_REPORT + PRE_THAW})
+    tail = METER_REPORT + PRE_THAW
+    for wait, counts in good:
+        with tempfile.TemporaryDirectory() as tmp:
+            test("success", Path(tmp), wifi_cycle=2, wait_us=wait, **tick_profile,
+                 override={"reports": tick_report(tickless, counts) + tail})
+    ticks = tick_report(tickless)
+    inverse = ticks.replace(f"tickless={int(tickless)}", f"tickless={int(not tickless)}")
+    history = prior_wakes(3, False, "", True, True, True, tickless)
+    for wrong in ("", ticks * 2, ticks.replace("irqs=", "irqs=0"), ticks.replace("irqs=", "irqs=-"),
+                  ticks.rsplit(",", 1)[0] + "\n", ticks.rstrip() + ",1\n", ticks.rstrip() + " extra\n",
+                  inverse, tick_report(not tickless), *(tick_report(tickless, counts) for counts in bad)):
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-callbacks", Path(tmp), wifi_cycle=2, override={"reports": wrong + tail}, **tick_profile)
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-history", Path(tmp), wifi_cycle=3,
+                 override={"kernel-log": history.replace(ticks, wrong, 1)}, **tick_profile)
+    with tempfile.TemporaryDirectory() as tmp:
+        test("bad-callbacks", Path(tmp), wifi_cycle=2,
+             override={"reports": tail.replace(REPORT, REPORT + ticks)}, **tick_profile)
+    with tempfile.TemporaryDirectory() as tmp:
+        test("bad-history", Path(tmp), wifi_cycle=3,
+             override={"kernel-log": history.replace(ticks + REPORT, REPORT + ticks, 1)}, **tick_profile)
 for n, post, left in ((1, 60, 59), (2, 37, 36), (3, 36, 55)):
     with tempfile.TemporaryDirectory() as tmp:
         test("success", Path(tmp), wifi_cycle=n, after=post, remaining=left, **long_profile)
@@ -1243,4 +1330,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases, *unexpected):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified 26 profiles, noirq callbacks, meter readings, wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified timer counts, noirq callbacks, meter readings, wake order, PCIe cleanup and Wi-Fi handoff.")

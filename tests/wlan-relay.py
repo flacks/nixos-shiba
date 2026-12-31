@@ -24,6 +24,7 @@ CALLBACK_UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
 UNPLUGGED_CALLBACKS = (CALLBACK_UNPLUGGED, CALLBACK_UNPLUGGED_POWER)
 CALLBACK_ACTIONS = (*WIRED_CALLBACKS, *UNPLUGGED_CALLBACKS)
 STANDBY = ("phosh-standby", "phosh-power-standby", "phosh-endurance", "phosh-unplugged", *CALLBACK_ACTIONS)
+STANDBY_CLI = (*STANDBY, "phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks")
 STANDBY_OPS = STANDBY + ("standby-result",)
 ENDURANCE = b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
 UNPLUGGED = b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
@@ -86,7 +87,7 @@ class Relay(unittest.TestCase):
         wifi["paired_paths"](args, pair)
         self.assertEqual((args.kernel, args.tools, args.regdb), (self.root.resolve(),) * 3)
         self.assertEqual(args.firmware, pair / "firmware")
-        for op in ("phosh-cycle", "phosh-power-cycle", "phosh-rejoin", "phosh-power-rejoin", *STANDBY):
+        for op in ("phosh-cycle", "phosh-power-cycle", "phosh-rejoin", "phosh-power-rejoin", *STANDBY_CLI):
             with self.assertRaises(ValueError):
                 wifi["paired_paths"](command(operation=op), pair)
             paths = dict(kernel=self.root, tools=self.root, regdb=self.root, firmware=pair / "firmware")
@@ -134,16 +135,16 @@ class Relay(unittest.TestCase):
 
         paths = ("--kernel", "image", "--tools", "station")
         assets = ("--country", "US", "--firmware", "radio", "--regdb", "rules")
-        for op in STANDBY_OPS:
-            args = paths + (assets if op in STANDBY else ())
+        for op in (*STANDBY_CLI, "standby-result"):
+            args = paths + (assets if op in STANDBY_CLI else ())
             run(op, *args)
             relay.assert_called_once()
             parsed = relay.call_args.args[0]
             self.assertEqual(parsed.operation, op)
             self.assertIsNone(parsed.round)
-            self.assertEqual(bool(parsed.firmware and parsed.regdb and parsed.country), op in STANDBY)
+            self.assertEqual(bool(parsed.firmware and parsed.regdb and parsed.country), op in STANDBY_CLI)
             for invalid in (args + ("--round", "1"), args[2:], args[:2] + args[4:],
-                            paths + assets[2:], paths if op in STANDBY else paths + assets):
+                            paths + assets[2:], paths if op in STANDBY_CLI else paths + assets):
                 with self.subTest(op=op, flags=invalid), self.assertRaises(SystemExit):
                     run(op, *invalid)
                 relay.assert_not_called()

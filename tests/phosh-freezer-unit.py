@@ -603,6 +603,67 @@ for key, value in (("headroom_s", 57), ("feed_ms", 1501), ("reload_ms", 1), ("fe
     rows = [dict(long_rows[0], **{key: value}), *long_rows[1:]]
     reject(meter_long, wifi_meter_long=True, standby=dict(meter_long_report, cycles=rows))
 
+
+def tick_line(tickless, counts):
+    return f"PM: shiba-dpm: tickless={int(tickless)} arch_timer_irqs=" + ",".join(map(str, counts))
+
+
+def tick_run(tickless, rows):
+    run = meter_long.copy()
+    run[1] += " nohz=on" if tickless else " nohz=off"
+    cycles = []
+    for cycle, counts in zip(meter_long_good["cycles"], rows, strict=True):
+        start = run.index(f"{CYCLE}{cycle['cycle']} begin")
+        run.insert(run.index(CALLBACKS_REPORT, start), tick_line(tickless, counts))
+        cycles.append(dict(cycle, dpm_tickless=tickless, dpm_arch_timer_irqs=counts))
+    return run, dict(meter_long_good, cycles=cycles)
+
+
+tickless_run, tickless_good = tick_run(True, [list(range(1, 10)), [0] * 8 + [1], [4800] * 9])
+periodic_run, periodic_good = tick_run(False, [list(range(4795, 4804)), [4805] * 9, [4796] * 9])
+tickless_profile = dict(wifi_tickless=True, standby=meter_long_report)
+periodic_profile = dict(wifi_periodic=True, standby=meter_long_report)
+for run, profile, expected, option, opposite in (
+        (tickless_run, tickless_profile, tickless_good, "nohz=on", "nohz=off"),
+        (periodic_run, periodic_profile, periodic_good, "nohz=off", "nohz=on")):
+    assert report(capture(run), **profile) == expected
+    wrapped = [BANNER, meter_long[1] + " \\", "Kernel command line: " + option, *run[2:]]
+    assert report(capture(wrapped), **profile) == expected
+    reject(meter_long, **profile)
+    reject(run, **meter_long_profile)
+    reject([BANNER, meter_long[1], *run[2:]], **meter_long_profile)
+    reject(run, wifi_meter_long=True, **profile)
+    reject(run, **dict(profile, standby=None))
+    reject(run, **dict(profile, standby=usb_power_report))
+    for bad in ("", "nohz", opposite, option + " " + option, opposite + " " + option,
+                option + " nohz=auto", "-- " + option):
+        reject([BANNER, meter_long[1] + " " + bad, *run[2:]], **profile)
+    for i, line in enumerate(run):
+        if "arch_timer_irqs=" not in line:
+            continue
+        reject(run[:i] + run[i + 1:], **profile)
+        reject(run[:i + 1] + run[i:], **profile)
+        reject(run[:i] + [PRIVATE] + run[i:], **profile)
+        reject(run[:i + 1] + [PRIVATE] + run[i + 1:], **profile)
+        reject(run[:i] + [run[i + 1], line] + run[i + 2:], **profile)
+        inverse = tick_line(option == "nohz=off", line.split("arch_timer_irqs=")[1].split(","))
+        for bad in (line + " extra", line + ",0", line.rsplit(",", 1)[0],
+                    line.replace("arch_timer_irqs=", "arch_timer_irqs=0"), inverse):
+            reject(run[:i] + [bad] + run[i + 1:], **profile)
+reject(tickless_run, **periodic_profile)
+reject(periodic_run, **tickless_profile)
+reject(tickless_run, wifi_periodic=True, **tickless_profile)
+# Cycle 1 lasts exactly 19.2 s. Cycle 2 is one microsecond longer.
+# Check both sides of the limits without rounding away that difference.
+for counts in ([0] * 9, [4993] + [0] * 8, [4800] * 9, [4800] * 8 + [4801]):
+    reject(tick_run(True, [counts, [1] * 9, [1] * 9])[0], **tickless_profile)
+for counts in ([4992] + [0] * 8, [4800] * 8 + [4799]):
+    valid, expected = tick_run(True, [counts, [4800] * 9, [1] * 9])
+    assert report(capture(valid), **tickless_profile) == expected
+for counts in ([4794] + [4800] * 8, [4800] * 8 + [4806]):
+    reject(tick_run(False, [counts, [4800] * 9, [4800] * 9])[0], **periodic_profile)
+reject(tick_run(False, [[4795] * 9] * 3)[0], **periodic_profile)
+
 reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True)
 reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True, wifi_callbacks_unplugged=True,
        standby=usb_power_report)
@@ -1120,6 +1181,8 @@ with tempfile.TemporaryDirectory() as tmp:
     meter_long_path = Path(tmp) / "meter-long.json"
     meter_long_path.write_text(json.dumps(meter_long_report))
     meter_long_args = ["--wifi-meter-long", "--standby-report", str(meter_long_path)]
+    tickless_args = ["--wifi-tickless", *meter_long_args[1:]]
+    periodic_args = ["--wifi-periodic", *meter_long_args[1:]]
     usb_power_path = Path(tmp) / "unplugged-power.json"
     usb_power_path.write_text(json.dumps(usb_power_report))
     usb_power_args = ["--wifi-callbacks-unplugged-power", "--standby-report", str(usb_power_path)]
@@ -1149,6 +1212,15 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(usb_callbacks), usb_args, usb_callbacks_good),
             (capture(meter_run), meter_args, meter_good),
             (capture(meter_long), meter_long_args, meter_long_good),
+            (capture(tickless_run), tickless_args, tickless_good),
+            (capture(periodic_run), periodic_args, periodic_good),
+            (capture(tickless_run), periodic_args, None),
+            (capture(periodic_run), tickless_args, None),
+            (capture(periodic_run), [*periodic_args, "--wifi-tickless"], None),
+            (capture(tickless_run), [*tickless_args, "--wifi-meter-long"], None),
+            (capture(tickless_run), ["--wifi-tickless"], None),
+            (capture(periodic_run), ["--wifi-periodic"], None),
+            (capture([s.replace("arch_timer_irqs=", PRIVATE) for s in tickless_run]), tickless_args, None),
             (capture(meter_long), ["--wifi-meter-long"], None),
             (capture(meter_long), [*meter_long_args, "--wifi-meter"], None),
             (capture(meter_long), ["--wifi-meter-l", *meter_long_args[1:]], None),

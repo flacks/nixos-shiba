@@ -38,8 +38,7 @@ class Standby(unittest.TestCase):
         self.stats = s.station["SYS"] / "statistics"
         self.power = False
         self.callbacks = False
-        self.meter = False
-        self.meter_long = False
+        self.meter = None
         self.unplugged = False
         self.detached_cc = 0x10
         self.rounds = 3
@@ -154,7 +153,7 @@ class Standby(unittest.TestCase):
             self.assertEqual(args.pop(), "--observe-reload")
             margin = 42 if self.pending else 59
             b.left.write_text(str(margin))
-            after = 36 if self.meter_long else 50
+            after = 36 if self.meter in ("phosh-wifi-meter-long", "phosh-wifi-ticks") else 50
             b.report = (f"Watchdog seconds before=59 after={after} handoff={margin}\n".encode() +
                         b"Thaw uptime=100.00\nVerified uptime=100.10\nHandoff uptime=101.00\n")
             if self.station.fault == "early-reload":
@@ -175,7 +174,7 @@ class Standby(unittest.TestCase):
                 if self.power:
                     b.phosh = "phosh-wifi-callbacks-unplugged-power"
                 if self.meter:
-                    b.phosh = "phosh-wifi-meter-long" if self.meter_long else "phosh-wifi-meter"
+                    b.phosh = self.meter
                 self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
             self.assertEqual(args[5], f"stop{b.number}")
             self.assertEqual(len(self.readers), 2 if self.power else 0)
@@ -248,7 +247,7 @@ class Standby(unittest.TestCase):
             if self.power:
                 mode = "phosh-wifi-callbacks-unplugged-power"
             if self.meter:
-                mode = "phosh-wifi-meter-long" if self.meter_long else "phosh-wifi-meter"
+                mode = self.meter
         try:
             with patch.object(Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["standby"](s.boot, s.station, s.wifi, mode, fixture["LOCKS"], self.folder)
@@ -343,14 +342,17 @@ class Standby(unittest.TestCase):
         self.assertEqual(self.readers, [])
 
     def test_meter_samples(self):
-        self.check_meter_samples()
+        self.check_meter_samples("phosh-wifi-meter")
 
     def test_long_meter_samples(self):
-        self.meter_long = True
-        self.check_meter_samples()
+        self.check_meter_samples("phosh-wifi-meter-long")
 
-    def check_meter_samples(self):
-        self.callbacks = self.meter = True
+    def test_tick_samples(self):
+        self.check_meter_samples("phosh-wifi-ticks")
+
+    def check_meter_samples(self, mode):
+        self.callbacks = True
+        self.meter = mode
         self.usb()
         gauge = self.worker["SYS"] / "class/power_supply/shiba-battery"
         gauge.mkdir(parents=True)
@@ -367,7 +369,7 @@ class Standby(unittest.TestCase):
                 self.worker["network_sample"]()
 
     def test_callbacks_unplugged_round_limit(self):
-        for mode in ("phosh-wifi-meter", "phosh-wifi-meter-long"):
+        for mode in ("phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks"):
             with self.assertRaises(ValueError):
                 self.worker["preflight"](self.station.station, 4, mode, detached=True)
         with self.assertRaises(ValueError):

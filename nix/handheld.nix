@@ -423,6 +423,22 @@ rec {
       cmp short-meter.enabled long-meter.enabled
     '';
   });
+  # Use this binary for both nohz=on and the nohz=off control.
+  stablePhoshWifiTicksKernel = stablePhoshWifiMeterLongKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-ticks";
+    postConfigure = old.postConfigure + ''
+      grep -Fxq CONFIG_HZ_PERIODIC=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_HZ_PERIODIC=y > periodic.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-ticks.patch}
+      bash scripts/config --disable HZ_PERIODIC --enable NO_HZ_IDLE --enable SHIBA_PHOSH_TICK_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      for option in SHIBA_PHOSH_TICK_TEST NO_HZ_IDLE NO_HZ_COMMON TICK_ONESHOT; do
+        grep -Fxq "CONFIG_$option=y" .config
+      done
+      grep '^CONFIG_' .config | grep -Ev '^CONFIG_(SHIBA_PHOSH_TICK_TEST|NO_HZ_IDLE|NO_HZ_COMMON|TICK_ONESHOT)=y$' > ticks.enabled
+      diff -u periodic.enabled ticks.enabled
+    '';
+  });
   # A separate opt-in image leaves the short radio profile at three wakes.
   stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-endurance";

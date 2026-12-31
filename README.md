@@ -230,6 +230,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   [Three longer waits](docs/phosh.md#checking-the-watchdog-before-thaw)
   lasted 18.16–19.75 seconds. CL0 still had 36–37 seconds left before
   thaw, and Wi-Fi regained IPv4 within 16.42 seconds of each thaw.
+  [Tickless idle](docs/phosh.md#comparing-tickless-and-periodic-idle)
+  reduced timer interrupts across nine CPUs from 2,250 to 14.3 per
+  second. All six wakes passed. The gauge samples taken after resume
+  leave the effect on average idle current unresolved.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

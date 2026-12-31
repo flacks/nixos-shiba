@@ -89,6 +89,7 @@ RESTART = [DRIVER + event for event in (
     "restart PLL before=3 open=3 selected=3 reset=3 calibrated=1",
 )]
 U32 = r"(0|[1-9][0-9]{0,9})"
+TICK_RECORD = re.compile(r"PM: shiba-dpm: tickless=([01]) arch_timer_irqs=" + ",".join([U32] * 9))
 PKTID = re.compile(rf"shiba wlan: pktid map=(ctrl|rx|tx) posted={U32} returned={U32} reclaimed={U32} errors=0")
 BATCH = re.compile(rf"shiba wlan: rx batch mapped={U32} empty={U32} tail={U32}")
 DRAIN = re.compile(rf"shiba wlan: packet drain refs=1 packets=(0|-?[1-9][0-9]{{0,9}}) pool={U32} pending=0 "
@@ -126,7 +127,7 @@ def require(condition, reason):
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False, irq_timer=False,
          idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_cycles=False, wifi_callbacks=False,
-         wifi_endurance=False, wifi_unplugged=False):
+         wifi_endurance=False, wifi_unplugged=False, tickless=None):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -157,6 +158,7 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     noirq = noirq or callbacks or irq_timer
     late = late or noirq
     devpm = devpm or late
+    words = [word for line in commands for word in line[len(CMD):].split()]
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
                            (NOIRQ_FLAG, noirq), (CALLBACKS_FLAG, callbacks or wifi_callbacks),
@@ -167,9 +169,13 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
-        options = [word for line in commands for word in line[len(CMD):].split()
-                   if word.partition("=")[0] in names]
+        options = [word for word in words if word.partition("=")[0] in names]
         require(options == ([flag] if required else []), "Wrong or ambiguous trial boot option")
+    if tickless is not None:
+        end_args = words.index("--") if "--" in words else len(words)
+        nohz = [(i, word) for i, word in enumerate(words) if word.lstrip('"').partition("=")[0] == "nohz"]
+        require(len(nohz) == 1 and nohz[0][0] < end_args and
+                nohz[0][1] == ("nohz=on" if tickless else "nohz=off"), "Missing or ambiguous nohz mode")
     if wifi_endurance or wifi_unplugged:
         # The bootloader can append a smaller request. Inspect the
         # allocation for this boot, independently of command line order.
@@ -311,15 +317,17 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
            wifi_callbacks=False, wifi_callbacks_power=False, wifi_callbacks_unplugged=False,
-           wifi_callbacks_unplugged_power=False, wifi_meter=False, wifi_meter_long=False, wifi_endurance=False,
-           wifi_unplugged=False, standby=None):
+           wifi_callbacks_unplugged_power=False, wifi_meter=False, wifi_meter_long=False,
+           wifi_tickless=False, wifi_periodic=False, wifi_endurance=False, wifi_unplugged=False, standby=None):
     # Each Power-first trial uses the same boot flags as its timer-only
     # counterpart. Select the expected wakes independently of the capture.
     require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
                  wifi_callbacks, wifi_callbacks_power, wifi_callbacks_unplugged, wifi_callbacks_unplugged_power,
-                 wifi_meter, wifi_meter_long, wifi_endurance, wifi_unplugged)) <= 1,
+                 wifi_meter, wifi_meter_long, wifi_tickless, wifi_periodic, wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
     first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power or wifi_callbacks_unplugged_power
+    tickless = wifi_tickless if wifi_tickless or wifi_periodic else None
+    wifi_meter_long = wifi_meter_long or tickless is not None
     wifi_meter = wifi_meter or wifi_meter_long
     wifi_callbacks_unplugged = wifi_callbacks_unplugged or wifi_callbacks_unplugged_power or wifi_meter
     wifi_callbacks = wifi_callbacks or wifi_callbacks_power or wifi_callbacks_unplugged
@@ -342,7 +350,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                       power_wake=power_wake, power_timeout=power_timeout,
                       idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi,
                       wifi_resume=wifi_resume, wifi_cycles=wifi_cycles, wifi_callbacks=wifi_callbacks,
-                      wifi_endurance=wifi_endurance, wifi_unplugged=wifi_unplugged)
+                      wifi_endurance=wifi_endurance, wifi_unplugged=wifi_unplugged, tickless=tickless)
     callbacks = callbacks or wifi_callbacks
     wifi_cycles = wifi_cycles or wifi_callbacks
     wifi_resume = wifi_resume or wifi_cycles
@@ -366,7 +374,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
     expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + callbacks + irq_timer + idle_loop + power
     count = wakes if idle_cycles else 1
-    width = expected + idle_cycles + 3 * wifi_meter + wifi_meter_long
+    width = expected + idle_cycles + 3 * wifi_meter + wifi_meter_long + (tickless is not None)
     require(len(records) == count * width and records[0][0] > cmd, "Missing or repeated freezer records")
     # Each USI parent reports the same registers at probe and resume_noirq.
     # Probe order can vary. Only the callback profiles can repeat those reports.
@@ -395,7 +403,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
         result, pre_thaw = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
                                        late=late, noirq=noirq, callbacks=callbacks, irq_timer=irq_timer,
                                        idle_loop=idle_loop, power=power, power_timeout=power_timeout or timer_cycle,
-                                       meter=wifi_meter, meter_long=wifi_meter_long)
+                                       meter=wifi_meter, meter_long=wifi_meter_long, tickless=tickless)
         if pre_thaw:
             pre_thaws.append(pre_thaw)
         if not idle_cycles:
@@ -607,8 +615,23 @@ def meter_sample(line, phase):
     return values
 
 
+def timer_irqs(line, tickless, elapsed_us):
+    match = TICK_RECORD.fullmatch(line)
+    require(match and int(match[1]) == tickless, "Missing or invalid timer IRQ mode or counters")
+    counts = list(map(int, match.groups()[1:]))
+    # Scale the nine counters against the measured wait without rounding
+    # the duration or assuming a particular tickless reduction.
+    if tickless:
+        require(0 < sum(counts) * 1_000_000 < 2250 * elapsed_us and
+                max(counts) * 1_000_000 <= 260 * elapsed_us, "Unexpected tickless timer IRQ rate")
+    else:
+        require(all(abs(n * 1_000_000 - 250 * elapsed_us) <= 5_000_000 for n in counts),
+                "Periodic timer IRQ count outside 250 Hz tolerance")
+    return counts
+
+
 def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, callbacks, irq_timer, idle_loop,
-                 power, power_timeout, meter, meter_long):
+                 power, power_timeout, meter, meter_long, tickless):
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw] if not (meter_long and PING in line)),
             "Error during storage or task freeze")
@@ -663,7 +686,8 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
             dpm.update(dpm_idle_ms=200, dpm_idle_fired_us=idle_fired, dpm_idle_returned_us=returned,
                        dpm_idle_entered=True, dpm_idle_fallback=False, dpm_idle_masked=idle_masked)
         if power:
-            match = POWER_RECORD.fullmatch(take())
+            power_pos, line = next(events)
+            match = POWER_RECORD.fullmatch(line)
             require(match, "Missing or malformed Power wake report")
             irq, fallback, power_us, power_masked = map(int, match.groups())
             require(irq <= 0x7fffffff and power_masked == idle_masked == 13,
@@ -677,6 +701,10 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
             power_waits_us = completed + returned + power_us
             dpm.update(dpm_power_irq=irq, dpm_power_entered=True, dpm_power_fallback=bool(fallback),
                        dpm_power_returned_us=power_us, dpm_power_masked=power_masked)
+            if tickless is not None:
+                pos, line = next(events)
+                require(pos == power_pos + 1 and lines[pos + 1] == CALLBACKS_RECORD, "Detached timer IRQ counts")
+                dpm.update(dpm_tickless=tickless, dpm_arch_timer_irqs=timer_irqs(line, tickless, power_us))
         if noirq:
             if callbacks:
                 window = lines[cl0[0][0] + 1:cl0[1][0]]
@@ -808,6 +836,10 @@ if __name__ == "__main__":
                          help="Require battery readings around each of three ten-second timer wakes after USB detach")
     profile.add_argument("--wifi-meter-long", action="store_true",
                          help="Require three longer timer wakes and a CL0 reading before every thaw")
+    profile.add_argument("--wifi-tickless", action="store_true",
+                         help="Check per-CPU timer IRQ counts during three long tickless meter trials")
+    profile.add_argument("--wifi-periodic", action="store_true",
+                         help="Check per-CPU timer IRQ counts during three long periodic meter trials")
     profile.add_argument("--wifi-endurance", action="store_true",
                          help="Require thirty timer wakes with a radio restart and standby timings for each")
     parser.add_argument("--standby-report", type=Path,
@@ -832,6 +864,7 @@ if __name__ == "__main__":
                                 wifi_callbacks_unplugged_power=args.wifi_callbacks_unplugged_power,
                                 wifi_meter=args.wifi_meter,
                                 wifi_meter_long=args.wifi_meter_long,
+                                wifi_tickless=args.wifi_tickless, wifi_periodic=args.wifi_periodic,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

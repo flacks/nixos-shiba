@@ -1,0 +1,88 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -3023,0 +3024,9 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++	{
++		const unsigned int *n = shiba_dpm.power.timer_irqs;
++
++		pr_info("shiba-dpm: tickless=%u arch_timer_irqs=%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
++			shiba_dpm.power.tickless, n[0], n[1], n[2], n[3], n[4],
++			n[5], n[6], n[7], n[8]);
++	}
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -539,0 +540,9 @@
++config SHIBA_PHOSH_TICK_TEST
++	bool "Count Shiba timer interrupts during the long idle wait"
++	depends on SHIBA_PHOSH_METER_LONG_TEST && ARM_ARCH_TIMER
++	depends on NO_HZ_IDLE && HZ_250 && NR_CPUS = 9 && !HOTPLUG_CPU
++	help
++	  Compare nohz=on and nohz=off using the same temporary kernel.
++	  Read each CPU's architected timer interrupt count around only
++	  the long wait. Keep all nine CPUs online in both runs.
++
+--- a/drivers/clocksource/arm_arch_timer.c
++++ b/drivers/clocksource/arm_arch_timer.c
+@@ -30,0 +31,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++#include <linux/kernel_stat.h>
++#include <linux/soc/samsung/shiba-noirq.h>
++#endif
+@@ -62,0 +67,18 @@
++
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++/* Use the PPI selected by this boot, independent of Linux IRQ numbering. */
++int shiba_arch_timer_counts(unsigned int *counts)
++{
++	int irq = arch_timer_ppi[arch_timer_uses_ppi];
++	unsigned int cpu;
++
++	if (irq <= 0 || !arch_timer_evt || num_online_cpus() != SHIBA_TICK_CPUS)
++		return -ENODEV;
++	for (cpu = 0; cpu < SHIBA_TICK_CPUS; cpu++) {
++		if (per_cpu_ptr(arch_timer_evt, cpu)->irq != irq)
++			return -ENODEV;
++		counts[cpu] = kstat_irqs_cpu(irq, cpu);
++	}
++	return 0;
++}
++#endif
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -15,0 +16,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++#define SHIBA_TICK_CPUS 9
++int shiba_arch_timer_counts(unsigned int *counts);
++#endif
++
+@@ -18,0 +24,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++	bool tickless;
++	unsigned int timer_irqs[SHIBA_TICK_CPUS];
++#endif
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -36,0 +37,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++#include <linux/tick.h>
++#endif
+@@ -263,0 +267,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++	unsigned int before[SHIBA_TICK_CPUS], cpu;
++#endif
+@@ -269,0 +276,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++	report->tickless = tick_nohz_is_active();
++	if (report->tickless != tick_nohz_enabled || shiba_arch_timer_counts(before))
++		return -EIO;
++#endif
+@@ -288,0 +300,8 @@
++#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
++	if (report->tickless != tick_nohz_is_active() ||
++	    shiba_arch_timer_counts(report->timer_irqs))
++		return -EIO;
++	/* Unsigned subtraction also handles a 32-bit counter wrapping. */
++	for (cpu = 0; cpu < SHIBA_TICK_CPUS; cpu++)
++		report->timer_irqs[cpu] -= before[cpu];
++#endif
