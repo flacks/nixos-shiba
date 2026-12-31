@@ -3,6 +3,7 @@
 """Exercise the detached station cycle with a real FIFO and simulated keys."""
 from io import BytesIO
 from concurrent.futures import Future
+import json
 import os
 from pathlib import Path
 import runpy
@@ -36,6 +37,7 @@ class Standby(unittest.TestCase):
             (self.folder / name).write_bytes(b"run freezer\n" if name == "freezer" else name.encode())
         self.stats = s.station["SYS"] / "statistics"
         self.power = False
+        self.unplugged = False
         self.rounds = 3
         self.readers = []
         self.worker = w = b.worker
@@ -69,6 +71,10 @@ class Standby(unittest.TestCase):
     def store(self, path, data):
         self.publish(path, data)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        if path.name in ("progress.tmp", "unplugged.tmp"):
+            self.assertTrue(self.unplugged)
+            self.assertLess(len(data), 512)
+            return
         if path == self.ready:
             self.assertEqual(self.base.number, 0)
             self.assertEqual(len(self.readers), int(self.power))
@@ -76,7 +82,7 @@ class Standby(unittest.TestCase):
             self.assertTrue(self.station.active)
             # No further access to inputs or the relay is possible.
             for script in self.folder.iterdir():
-                if script != self.ready:
+                if script != self.ready and script != self.folder / "progress.json":
                     script.unlink()
         else:
             self.assertEqual(path, self.result)
@@ -108,6 +114,15 @@ class Standby(unittest.TestCase):
         return child
 
     def sleep(self, seconds):
+        if self.unplugged:
+            self.assertEqual(self.ready.read_bytes(), b"unplugged\n")
+            self.assertIn(seconds, (0.25, 1))
+            self.station.tick(seconds)
+            if self.station.fault != "timeout" and self.station.clock == 0.5:
+                self.usb(False)
+            if self.station.fault == "settle" and self.station.clock > 4:
+                self.link.write_text(self.link.read_text().replace("threads=4", "threads=5"))
+            return
         self.assertEqual(self.ready.read_bytes(), b"timer\n")
         if seconds == 8 and self.station.fault == "feed":
             self.base.left.write_text("32")
@@ -136,6 +151,9 @@ class Standby(unittest.TestCase):
             b.phosh = "phosh-power-rejoin" if self.power and b.number == 1 else "phosh-rejoin"
             if self.rounds == 30:
                 b.phosh = "phosh-endurance"
+            if self.unplugged:
+                b.phosh = "phosh-unplugged"
+                self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
             self.assertEqual(args[5], f"stop{b.number}")
             self.assertEqual(len(self.readers), 2 if self.power else 0)
             if self.stats.exists():
@@ -179,6 +197,10 @@ class Standby(unittest.TestCase):
                 self.assertEqual(args[1:], ("--interface", "wlan0", "--connect-timeout", "8",
                                             "--max-time", "15", "-fsSI", "https://github.com"))
                 s.history.append("https")
+                if s.fault == "replug" and self.base.number == 3:
+                    self.usb(True)
+                if s.fault == "irq-change" and self.base.number == 2:
+                    self.link.write_text(self.link.read_text().replace("threads=4", "threads=6"))
             if s.fault == args[0]:
                 raise s.station["Refused"]
             if s.fault == "dropped" and self.base.number == 2:
@@ -196,6 +218,8 @@ class Standby(unittest.TestCase):
         mode = "phosh-power-standby" if self.power else "phosh-standby"
         if self.rounds == 30:
             mode = "phosh-endurance"
+        if self.unplugged:
+            mode = "phosh-unplugged"
         try:
             with patch.object(Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["standby"](s.boot, s.station, s.wifi, mode, fixture["LOCKS"], self.folder)
@@ -204,7 +228,8 @@ class Standby(unittest.TestCase):
                 self.assertIsNotNone(child.poll())
             s.boot["crypt"].assert_not_called()
             s.boot["check_installed"].assert_not_called()
-        self.assertEqual(self.ready.read_bytes(), b"power\n" if self.power else b"timer\n")
+        line = b"power\n" if self.power else b"timer\n"
+        self.assertEqual(self.ready.read_bytes(), b"unplugged\n" if self.unplugged else line)
         suffix = "3500 42" if self.pending else "1000 59"
         self.assertEqual(self.result.read_bytes(), "".join(
             f"100 900 20 400 1580 {10 * n} {suffix}\n" for n in range(1, self.rounds + 1)).encode())
@@ -222,6 +247,119 @@ class Standby(unittest.TestCase):
 
     def test_timer(self):
         self.exercise()
+
+    def usb(self, connected=True):
+        self.unplugged = True
+        self.snapshot = self.folder / "unplugged.json"
+        self.progress = self.folder / "progress.json"
+        root = self.worker["SYS"] = self.base.folder / "sys"
+        self.udc = root / "class/udc/11210000.usb"
+        self.carrier = root / "class/net/usb0/carrier"
+        self.port = root / "class/typec/port0"
+        self.chip = root / "bus/i2c/devices/20-0025"
+        self.link = self.chip / "link"
+        for path in (self.udc, self.carrier.parent, self.port.parent, self.chip):
+            path.mkdir(parents=True, exist_ok=True)
+        if connected:
+            self.link.write_text("armed irq=42 enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0\n")
+            (self.chip / "status").write_text("cc=0x13 power=0x0d detect=1 present=1\n")
+            (self.chip / "data_path").write_text("switch=0x09 role=0x0a bc_ctrl=0x81 bc_status=0x01\n")
+            (self.udc / "state").write_text("configured\n")
+            (self.udc / "current_speed").write_text("high-speed\n")
+            self.carrier.write_text("1\n")
+        else:
+            self.link.write_text("managing irq=42 enabled=1 threads=4 cc=1 power=3 errors=0 faulted=0\n")
+            (self.chip / "status").write_text("cc=0x10 power=0x08 detect=1 present=0\n")
+            (self.chip / "data_path").write_text("switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x00\n")
+            (self.udc / "state").write_text("not attached\n")
+            (self.udc / "current_speed").write_text("UNKNOWN\n")
+            self.carrier.write_text("0\n")
+            self.port.mkdir(exist_ok=True)
+
+    def test_unplugged(self):
+        self.usb()
+        self.exercise()
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="complete", round=3, completed=3, failed=False))
+        self.assertEqual(json.loads(self.snapshot.read_bytes()),
+                         dict(link=self.link.read_text().strip(), status="cc=0x10 power=0x08 detect=1 present=0",
+                              data_path="switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x00",
+                              udc_state="not attached", udc_speed="UNKNOWN", carrier=0, partner=False, settle_ms=8000))
+
+    def test_unplugged_deadline(self):
+        self.usb()
+        self.fail_at("timeout", 0)
+        self.assertEqual(self.station.clock, 600)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="wait-unplug", round=0, completed=0, failed=True))
+        self.assertFalse(self.snapshot.exists())
+
+    def test_unplugged_requires_armed(self):
+        self.usb()
+        self.carrier.write_text("0\n")
+        self.fail_at(None, 0)
+        self.assertFalse(self.ready.exists())
+
+    def test_unplugged_reject_movement_during_settle(self):
+        self.usb()
+        self.fail_at("settle", 0)
+        self.assertEqual(json.loads(self.progress.read_bytes())["stage"], "settle")
+
+    def test_unplugged_reject_changed_irq_counts(self):
+        self.usb()
+        self.fail_at("irq-change", 2)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="after-round", round=2, completed=1, failed=True))
+
+    def test_unplugged_reject_replug_in_final_probe(self):
+        self.usb()
+        self.fail_at("replug", 3)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="after-round", round=3, completed=2, failed=True))
+
+    def test_unplugged_failure_status(self):
+        self.usb()
+        self.fail_at("curl", 1)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="network", round=1, completed=0, failed=True))
+
+    def test_unplugged_failure_inside_freezer(self):
+        self.usb()
+        self.fail_at("phosh", 1)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="freeze", round=1, completed=0, failed=True))
+        self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
+
+    def test_unplugged_require_detached(self):
+        self.usb(False)
+        read = self.worker["usb_snapshot"]
+        check = self.worker["check_unplugged"]
+        baseline = check(read(), "42", None)
+        for key, wrong in (("threads=4", "threads=0"), ("threads=4", "threads=4294967296"),
+                           ("irq=42", "irq=41"), ("power=3", "power=5"), ("cc=1", "cc=0"),
+                           ("enabled=1", "enabled=0"), ("faulted=0", "faulted=1"), ("errors=0", "errors=1")):
+            self.link.write_text(baseline.replace(key, wrong) + "\n")
+            with self.subTest(key=key, wrong=wrong), self.assertRaises(ValueError):
+                check(read(), "42", None)
+        self.link.write_text(baseline + "\n")
+        for path, old, new in ((self.chip / "status", "cc=0x10", "cc=0x13"),
+                               (self.chip / "status", "power=0x08", "power=0x18"),
+                               (self.chip / "status", "detect=1", "detect=0"),
+                               (self.chip / "status", "present=0", "present=1"),
+                               (self.chip / "data_path", "switch=0x00", "switch=0x09"),
+                               (self.chip / "data_path", "role=0x0a", "role=0x0b"),
+                               (self.chip / "data_path", "bc_ctrl=0x81", "bc_ctrl=0x80"),
+                               (self.chip / "data_path", "bc_status=0x00", "bc_status=0x40"),
+                               (self.carrier, "0", "1"), (self.udc / "state", "not attached", "configured"),
+                               (self.udc / "current_speed", "UNKNOWN", "full-speed")):
+            content = path.read_text()
+            path.write_text(content.replace(old, new))
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                check(read(), "42", baseline)
+            path.write_text(content)
+        self.port.with_name("port0-partner").symlink_to(self.folder / "missing")
+        with self.assertRaises(ValueError):
+            check(read(), "42", baseline)
 
     def endurance(self):
         self.rounds = 30

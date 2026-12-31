@@ -5,6 +5,7 @@
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ import time
 
 
 PROC = Path("/proc")
+SYS = Path("/sys")
 
 
 def require(ok):
@@ -100,9 +102,10 @@ THAWED = Path("/run/shiba-phosh-thawed")
 PHOSH = {"phosh-cycle": "--wifi-resume", "phosh-power-cycle": "--wifi-resume-power"}
 REJOIN = {"phosh-rejoin": "--wifi-cycles", "phosh-power-rejoin": "--wifi-cycles-power"}
 ENDURANCE = "phosh-endurance"
+UNPLUGGED = "phosh-unplugged"
 ENDURANCE_ROUNDS = 30
-NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance"}
-STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE)
+NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged"}
+STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, UNPLUGGED)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
 
@@ -262,6 +265,8 @@ def preflight(station, number, phosh, *, detached=False):
     if phosh is not None:
         if phosh == ENDURANCE:
             require(detached)
+        elif phosh == UNPLUGGED:
+            require(detached and number <= 3)
         elif phosh in REJOIN:
             require(number <= 3 and (number == 1 or phosh == "phosh-rejoin"))
         else:
@@ -318,7 +323,7 @@ def radio(locks, script, data, *, pending=False):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def run_round(station, locks, number, phosh, scripts, data, *, expected=None):
+def run_round(station, locks, number, phosh, scripts, data, *, expected=None, stage=None):
     index, original = station_state(station, number, phosh)
     detached = expected is not None
     if detached:
@@ -333,9 +338,13 @@ def run_round(station, locks, number, phosh, scripts, data, *, expected=None):
             freeze(station, number)
             stamps, after = [], None
         else:
+            if stage:
+                stage("freeze", number)
             stamps, after = phosh_freeze(station, scripts["freezer"], phosh, number, detached)
 
     with contextlib.ExitStack() as scope:
+        if stage:
+            stage("radio-start", number)
         pending = None
         if detached:
             verified, observed = stamps[1:]
@@ -362,6 +371,8 @@ def run_round(station, locks, number, phosh, scripts, data, *, expected=None):
             require(stamps[-1] >= stamps[-2])
         if phosh is not None:
             require(not THAWED.exists() and not THAWED.is_symlink())
+        if stage:
+            stage("rejoin", number)
         if pending is not None:
             if pending.done() or timeleft() < 35:
                 observed = pending.result()
@@ -483,17 +494,129 @@ def check_network(station, number, phosh):
     return current
 
 
+def record(path, values):
+    # Keep the last complete observation even if the service is killed.
+    temp = path.with_suffix(".tmp")
+    publish(temp, (json.dumps(values, sort_keys=True) + "\n").encode())
+    temp.replace(path)
+
+
+def usb_field(path, pattern):
+    # Never copy unrecognized device strings or arbitrary exceptions into
+    # the diagnostic files. Each permitted field is a single bounded line.
+    value = path.read_bytes().decode("ascii")
+    require(re.fullmatch(pattern + r"\n", value))
+    return value[:-1]
+
+
+def usb_link():
+    return usb_field(SYS / "bus/i2c/devices/20-0025/link",
+                     r"(?:armed|managing) irq=[1-9][0-9]{0,9} enabled=1 threads=[0-9]{1,10} "
+                     r"cc=[0-9]{1,10} power=[0-9]{1,10} errors=0 faulted=0")
+
+
+def usb_snapshot():
+    tcpm = SYS / "bus/i2c/devices/20-0025"
+    udc = SYS / "class/udc/11210000.usb"
+    require(list(udc.parent.iterdir()) == [udc])
+    return dict(
+        link=usb_link(),
+        status=usb_field(tcpm / "status", r"cc=0x[0-9a-f]{2} power=0x[0-9a-f]{2} detect=[01] present=[01]"),
+        data_path=usb_field(tcpm / "data_path",
+                            r"switch=0x[0-9a-f]{2} role=0x[0-9a-f]{2} bc_ctrl=0x[0-9a-f]{2} bc_status=0x[0-9a-f]{2}"),
+        udc_state=usb_field(udc / "state", r"(?:not attached|attached|powered|default|addressed|configured|suspended)"),
+        udc_speed=usb_field(udc / "current_speed", r"(?:UNKNOWN|high-speed|full-speed|low-speed)"),
+        carrier=int(usb_field(SYS / "class/net/usb0/carrier", "[01]")),
+        partner=os.path.lexists(SYS / "class/typec/port0-partner"))
+
+
+def check_unplugged(snapshot, irq, baseline):
+    link = snapshot["link"]
+    match = re.fullmatch(rf"managing irq={irq} enabled=1 threads=([1-9][0-9]*) cc=([1-9][0-9]*) "
+                         r"power=([1-9][0-9]*) errors=0 faulted=0", link)
+    require(match and (baseline is None or link == baseline))
+    threads, cc, power = map(int, match.groups())
+    require(max(cc, power) <= threads < 2**32)
+    require(snapshot["status"] == "cc=0x10 power=0x08 detect=1 present=0")
+    path = snapshot["data_path"]
+    require(path.startswith("switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=") and (int(path[-2:], 16) & 0x43) == 0)
+    require(snapshot["udc_state"] == "not attached" and snapshot["udc_speed"] in ("UNKNOWN", "high-speed"))
+    require(snapshot["carrier"] == 0 and not snapshot["partner"] and (SYS / "class/typec/port0").is_dir())
+    require(usb_link() == link)
+    return link
+
+
+def unplug(ready, stage):
+    attached = usb_snapshot()
+    match = re.fullmatch(r"armed irq=([1-9][0-9]*) enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0",
+                         attached["link"])
+    require(match and int(match[1]) < 2**31 and attached["udc_state"] == "configured" and
+            attached["udc_speed"] == "high-speed")
+    require(attached["carrier"] == 1 and not attached["partner"] and
+            attached["status"].endswith(" detect=1 present=1") and attached["data_path"].startswith("switch=0x09 "))
+    irq = match[1]
+    stage("wait-unplug")
+    deadline = time.monotonic() + 600
+    require(usb_link() == attached["link"])
+    publish(ready, b"unplugged\n")
+    # Read only the cached IRQ counters until TCPM takes ownership. CC and
+    # VBUS can fall separately. Give the new port time to register.
+    while True:
+        require(time.monotonic() < deadline)
+        link = usb_link()
+        if link.startswith(f"managing irq={irq} "):
+            break
+        require(link.startswith(f"armed irq={irq} "))
+        time.sleep(0.25)
+    stage("settle")
+    time.sleep(1)
+    start = time.monotonic()
+    baseline = None
+    while True:
+        snapshot = usb_snapshot()
+        elapsed = int((time.monotonic() - start) * 1000)
+        record(ready.parent / "unplugged.json", dict(snapshot, settle_ms=elapsed))
+        baseline = check_unplugged(snapshot, irq, baseline)
+        if elapsed >= 8000:
+            return irq, baseline
+        time.sleep(1)
+
+
 def standby(boot, station, wifi, mode, locks, folder):
     require(mode in STANDBY)
     # station.runtime() has already checked root ownership and /run tmpfs.
     info = folder.lstat()
     require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700)
     require(info.st_uid == os.geteuid() and info.st_dev == station["RUN"].stat().st_dev)
-    ready, result = folder / "ready", folder / "result"
-    for path in (ready, result):
+    names = ["ready", "result"]
+    if mode == UNPLUGGED:
+        names.extend(["progress.json", "unplugged.json"])
+    for name in names:
+        path = folder / name
         require(not path.exists() and not path.is_symlink())
+    progress = folder / "progress.json"
+    state = dict(stage="preflight", round=0, completed=0, failed=False)
+
+    def stage(name, number=0):
+        if mode == UNPLUGGED:
+            state.update(stage=name, round=number, completed=max(0, number - 1))
+            if name in ("publish", "complete"):
+                state["completed"] = number
+            record(progress, state)
+
+    try:
+        stage("preflight")
+        standby_rounds(boot, station, wifi, mode, locks, folder, stage)
+    except Exception:
+        if mode == UNPLUGGED:
+            record(progress, dict(state, failed=True))
+        raise
+
+
+def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
+    ready, result = folder / "ready", folder / "result"
     count = ENDURANCE_ROUNDS if mode == ENDURANCE else 3
-    timer = ENDURANCE if mode == ENDURANCE else "phosh-rejoin"
+    timer = mode if mode in (ENDURANCE, UNPLUGGED) else "phosh-rejoin"
     freezer, keys = public_script(folder / "freezer"), public_script(folder / "keys")
     rounds = [dict(freezer=freezer, keys=keys,
                    stop=public_script(folder / f"stop{i}").decode(),
@@ -502,7 +625,9 @@ def standby(boot, station, wifi, mode, locks, folder):
     first = "phosh-power-rejoin" if mode == "phosh-power-standby" else timer
     preflight(station, 1, first, detached=True)
     current = station_state(station, 1, first)
-    if first == "phosh-power-rejoin":
+    if first == UNPLUGGED:
+        irq, baseline = unplug(ready, stage)
+    elif first == "phosh-power-rejoin":
         with side_key(keys, power=False):
             publish(ready, b"power\n")
     else:
@@ -512,6 +637,7 @@ def standby(boot, station, wifi, mode, locks, folder):
     indices, services = {current[0]}, {current[1]}
     reports = []
     for number, scripts in enumerate(rounds, 1):
+        stage("before-round", number)
         # The start cue may land just before PID 1 refreshes the watchdog.
         for _ in range(8):
             remaining = timeleft()
@@ -521,12 +647,22 @@ def standby(boot, station, wifi, mode, locks, folder):
             time.sleep(1)
         phosh = first if number == 1 else timer
         preflight(station, number, phosh, detached=True)
-        reports.append(run_round(station, locks, number, phosh, scripts, data, expected=current))
+        if mode == UNPLUGGED:
+            check_unplugged(usb_snapshot(), irq, baseline)
+        stage("radio-stop", number)
+        reports.append(run_round(station, locks, number, phosh, scripts, data, expected=current,
+                                 stage=stage if mode == UNPLUGGED else None))
+        stage("network", number)
         current = check_network(station, number + 1, phosh)
         require(current[0] not in indices and current[1] not in services)
         indices.add(current[0])
         services.add(current[1])
+        if mode == UNPLUGGED:
+            stage("after-round", number)
+            check_unplugged(usb_snapshot(), irq, baseline)
+    stage("publish", count)
     publish(result, b"".join(reports))
+    stage("complete", count)
 
 
 def cycle_arguments(args):

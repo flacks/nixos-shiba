@@ -90,8 +90,9 @@ class FreezerCycle(unittest.TestCase):
         options = {"phosh-cycle": ["--wifi-resume"], "phosh-power-cycle": ["--wifi-resume-power"],
                    "phosh-rejoin": ["--wifi-cycles", str(self.number)],
                    "phosh-endurance": ["--wifi-endurance", str(self.number)],
+                   "phosh-unplugged": ["--wifi-unplugged", str(self.number)],
                    "phosh-power-rejoin": ["--wifi-cycles-power", "1"]}
-        capture = self.phosh.endswith("-rejoin") or self.phosh == "phosh-endurance"
+        capture = self.phosh.endswith("-rejoin") or self.phosh in ("phosh-endurance", "phosh-unplugged")
         self.assertEqual(args, ["systemd-inhibit", "--what=handle-power-key", "--mode=block",
                                 "--who=shiba-keys", "--why=WiFi-resume", "bash",
                                 "-s", "--", *options[self.phosh]])
@@ -344,7 +345,8 @@ class FreezerCycle(unittest.TestCase):
         self.assertEqual(parse(["phosh-power-rejoin", "1"]), ("phosh-power-rejoin", 1))
         for args in (["phosh-cycle", "1"], ["phosh-rejoin"], ["phosh-rejoin", "01"],
                      ["phosh-rejoin", "0"], ["phosh-rejoin", "4"], ["unknown", "3"],
-                     ["phosh-power-rejoin", "2"], ["phosh-endurance", "1"], ["phosh-endurance", "30"]):
+                     ["phosh-power-rejoin", "2"], ["phosh-endurance", "1"], ["phosh-endurance", "30"],
+                     ["phosh-unplugged", "1"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 parse(args)
 
@@ -362,7 +364,8 @@ class FreezerCycle(unittest.TestCase):
         self.assertEqual(self.station.history, [])
 
     def test_timed_reject_unsupported_round(self):
-        for n, action in ((2, "phosh-power-rejoin"), (4, "phosh-rejoin"), (1, "phosh-endurance")):
+        for n, action in ((2, "phosh-power-rejoin"), (4, "phosh-rejoin"), (1, "phosh-endurance"),
+                          (1, "phosh-unplugged")):
             self.rejoin_trial(n, action)
             self.refused()
         self.assertEqual(self.station.history, [])

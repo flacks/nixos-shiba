@@ -27,6 +27,7 @@ WIFI_FLAG = "shiba.phosh_thaw_wifi=1"
 RESUME_FLAG = "shiba.phosh_wifi_resume=1"
 WIFI_CYCLES_FLAG = "shiba.phosh_wifi_cycles=1"
 ENDURANCE_FLAG = "shiba.phosh_wifi_endurance=1"
+UNPLUGGED_FLAG = "shiba.phosh_wifi_unplugged=1"
 POWER_RECORD = re.compile(r"PM: shiba-dpm: power_irq=([1-9][0-9]{0,9}) entered=1 fallback=([01]) "
                           r"returned_us=([1-9][0-9]{5,6}) masked=([1-9][0-9]{0,4})")
 IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
@@ -115,7 +116,7 @@ def require(condition, reason):
 
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
          idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
-         thaw_wifi=False, wifi_resume=False, wifi_cycles=False, wifi_endurance=False):
+         thaw_wifi=False, wifi_resume=False, wifi_cycles=False, wifi_endurance=False, wifi_unplugged=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -148,20 +149,20 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
                            (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
                            (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles), (THAW_FLAG, thaw_pcie),
                            (WIFI_FLAG, thaw_wifi), (RESUME_FLAG, wifi_resume), (WIFI_CYCLES_FLAG, wifi_cycles),
-                           (ENDURANCE_FLAG, wifi_endurance)):
+                           (ENDURANCE_FLAG, wifi_endurance), (UNPLUGGED_FLAG, wifi_unplugged)):
         # Reject mixed spellings just as the live runner does for pm_async.
         key = flag.partition("=")[0]
         names = (key, "pm-async") if key == "pm_async" else (key,)
         options = [word for line in commands for word in line[len(CMD):].split()
                    if word.partition("=")[0] in names]
         require(options == ([flag] if required else []), "Wrong or ambiguous trial boot option")
-    if wifi_endurance:
+    if wifi_endurance or wifi_unplugged:
         # The bootloader can append a smaller request. Inspect the
         # allocation for this boot, independently of command line order.
         buffers = [line for line in lines[start:end] if "printk: log buffer data + meta data:" in line]
         require(len(buffers) == 1 and re.fullmatch(
             r"printk: log buffer data \+ meta data: 4194304 \+ [0-9]+ = [0-9]+ bytes", buffers[0]),
-            "Expected extended endurance log buffer")
+            "Expected extended kernel log buffer")
     require(not any("SHIBA_WDT_" in line for line in lines[start:index]),
             "Watchdog event before kernel command line")
     return lines[start:end], index - start
@@ -258,18 +259,20 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
            idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
-           wifi_endurance=False, standby=None):
+           wifi_endurance=False, wifi_unplugged=False, standby=None):
     # Each radio profile accepts a timer-only or Power-first run on the
     # same image. Select the expected wakes independently of the capture.
-    require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power, wifi_endurance)) <= 1,
+    require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
+                 wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
     first_power = wifi_resume_power or wifi_cycles_power
     wifi_resume = wifi_resume or wifi_resume_power
-    wifi_cycles = wifi_cycles or wifi_cycles_power or wifi_endurance
+    wifi_cycles = wifi_cycles or wifi_cycles_power or wifi_endurance or wifi_unplugged
     wakes = 30 if wifi_endurance else 3
-    require(not wifi_endurance or standby is not None, "Endurance requires the detached standby report")
+    require(not (wifi_endurance or wifi_unplugged) or standby is not None, "Missing standby report")
     if standby is not None:
         require(wifi_cycles and isinstance(standby, dict) and standby.get("power") is first_power and
+                standby.get("unplugged", False) is wifi_unplugged and
                 all(standby.get(key) is True for key in ("active", "associated", "ipv4")) and
                 isinstance(standby.get("cycles"), list) and len(standby["cycles"]) == wakes,
                 "Expected matching standby report")
@@ -277,7 +280,8 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                       noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
                       power_wake=power_wake, power_timeout=power_timeout,
                       idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi,
-                      wifi_resume=wifi_resume, wifi_cycles=wifi_cycles, wifi_endurance=wifi_endurance)
+                      wifi_resume=wifi_resume, wifi_cycles=wifi_cycles, wifi_endurance=wifi_endurance,
+                      wifi_unplugged=wifi_unplugged)
     wifi_resume = wifi_resume or wifi_cycles
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
@@ -330,6 +334,25 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                     "Missing storage activity or regressing UFS totals between cycles")
         cycles.append(dict(cycle=index + 1, **result))
     result = dict(cycles=cycles)
+    unplugged = [(i, line) for i, line in enumerate(lines) if "shiba-unplugged:" in line]
+    if wifi_unplugged:
+        # UART leaves with the adapter. Match the entire kernel ring to
+        # the initial radio lifetime and each individual freeze window.
+        attached = lines.index(ACTIVATION[-1]) if ACTIVATION[-1] in lines else -1
+        detach = [i for i, line in enumerate(lines) if "fixed-sink TCPM registered after detach" in line]
+        require(len(detach) == 1 and cmd < attached < detach[0] < records[0][0] and
+                not any(line == "shiba wlan: radio released" for line in lines[:detach[0]]),
+                "Missing initial connected radio or unexpected USB handoff")
+        expected = ["shiba-unplugged: " + event for event in (
+            "dwc3 retained resume=0", "tcpm idle hold=1", "tcpm idle hold=0", "dwc3 retained resume=1")]
+        require(len(unplugged) == count * len(expected), "Missing or extra USB retention event")
+        for i in range(0, len(records), width):
+            begin, end = records[i][0], records[i + width - 1][0]
+            require([s for j, s in unplugged if begin < j < end] == expected,
+                    "USB or TCPM did not remain idle across the freeze")
+        result["unplugged"] = True
+    else:
+        require(not unplugged, "Unexpected detached USB controller test")
     if thaw_pcie:
         # Cover the entire PCIe operation, but require PID 1 to have
         # already fed the watchdog after cycle three before training.
@@ -640,6 +663,8 @@ if __name__ == "__main__":
     profile.add_argument("--wifi-cycles", action="store_true", help="Require Wi-Fi restart after each timer wake")
     profile.add_argument("--wifi-cycles-power", action="store_true",
                          help="Require Wi-Fi restart after each wake, Power first then two timers")
+    profile.add_argument("--wifi-unplugged", action="store_true",
+                         help="Require USB detach and three timer wakes from the on-device kernel log")
     profile.add_argument("--wifi-endurance", action="store_true",
                          help="Require thirty timer wakes with a radio restart and standby timings for each")
     parser.add_argument("--standby-report", type=Path,
@@ -658,7 +683,8 @@ if __name__ == "__main__":
                                 thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,
                                 wifi_resume=args.wifi_resume, wifi_resume_power=args.wifi_resume_power,
                                 wifi_cycles=args.wifi_cycles, wifi_cycles_power=args.wifi_cycles_power,
-                                wifi_endurance=args.wifi_endurance, standby=standby),
+                                wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
+                                standby=standby),
                          sort_keys=True))
     except Rejected as exc:
         parser.error(str(exc))

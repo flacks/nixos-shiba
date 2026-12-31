@@ -20,10 +20,16 @@ wifi_resume=0
 wifi_resume_power=0
 wifi_cycle=
 wifi_endurance=0
+wifi_unplugged=0
 observe_reload=0
 power_irq=
 if (($#)); then
-    if [[ $1 == --wifi-endurance ]]; then
+    if [[ $1 == --wifi-unplugged ]]; then
+        [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
+        wifi_cycle=$2
+        wifi_unplugged=1
+        observe_reload=1
+    elif [[ $1 == --wifi-endurance ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^([1-9]|[12][0-9]|30)$ ]]
         wifi_cycle=$2
         wifi_endurance=1
@@ -43,7 +49,7 @@ if (($#)); then
     case $1 in
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
-        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|--wifi-endurance)
+        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|--wifi-endurance|--wifi-unplugged)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -164,11 +170,20 @@ fi
 if ((wifi_endurance)); then
     [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)') == shiba.phosh_wifi_endurance=1 ]]
     [[ $(grep '^CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y ]]
-    # Keep the full wake history even when the bootloader requests 1024K.
-    [[ $(grep '^CONFIG_LOG_BUF_SHIFT=' <<<"$config") == CONFIG_LOG_BUF_SHIFT=22 ]]
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=' <<<"$config"; then
     exit 1
+fi
+if ((wifi_unplugged)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_unplugged(=|$)') == shiba.phosh_wifi_unplugged=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_unplugged(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((wifi_endurance || wifi_unplugged)); then
+    # Keep the full wake history even when the bootloader requests 1024K.
+    [[ $(grep '^CONFIG_LOG_BUF_SHIFT=' <<<"$config") == CONFIG_LOG_BUF_SHIFT=22 ]]
 fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
     grep -Fxq "CONFIG_$setting=y" <<<"$config"
@@ -248,7 +263,7 @@ power_count() {
 # fallback can increment the IRQ count without having woken the system.
 wifi_wakes() {
     dmesg --kernel --notime --color=never | awk -v irq="$power_irq" -v expected="$1" \
-        -v key="$wifi_resume_power" -v prior="$((first_cycle-1))" -v endurance="$wifi_endurance" '
+        -v key="$wifi_resume_power" -v prior="$((first_cycle-1))" -v timer_only="$((wifi_endurance || wifi_unplugged))" '
         /phosh idle cycle=/ {
             if (started != seen || (prior && restarts != started)) bad=1
             started++
@@ -257,8 +272,8 @@ wifi_wakes() {
         /shiba-dpm: power_irq=/ {
             seen++
             timer=!(key && seen==1)
-            # Only the three-cycle profile permits a physical first wake.
-            if (!endurance && prior && seen==1) timer=($5=="fallback=1")
+            # Only the wired three-cycle profile permits a physical first wake.
+            if (!timer_only && prior && seen==1) timer=($5=="fallback=1")
             if (started!=seen || NF!=7 || $1!="PM:" || $2!="shiba-dpm:" ||
                 $3!="power_irq=" irq || $4!="entered=1" || $5!="fallback=" timer ||
                 $6!~/^returned_us=[1-9][0-9]*$/ || $7!="masked=13") bad=1
@@ -294,16 +309,50 @@ scsi_inventory() {
         esac
     done
 }
+unplugged_snapshot=
+unplugged_link() {
+    local udc=$1 tcpc=$2 sample=$3 speed
+    local path='^switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x([0-9a-f]{2})$'
+    local open='cc=0x10 power=0x08 detect=1 present=0'
+    # Preserve the same managing controller, IRQ and event counts from
+    # the first preflight through the last check before radio restart.
+    [[ -z $unplugged_snapshot || $unplugged_snapshot == "$tcpc $sample" ]]
+    unplugged_snapshot="$tcpc $sample"
+    speed=$(<"$udc/current_speed")
+    [[ $(<"$udc/state") == 'not attached' && ( $speed == UNKNOWN || $speed == high-speed ) ]]
+    [[ $(</sys/bus/platform/devices/11210000.usb/power/runtime_status) == active ]]
+    [[ $(</sys/class/net/usb0/carrier) == 0 && -d /sys/class/typec/port0 &&
+       ! -e /sys/class/typec/port0-partner && ! -L /sys/class/typec/port0-partner ]]
+    # Match the detached MAX77759 path and bracket its reads with the
+    # physical CC/VBUS levels. Reject a cable event during these checks.
+    [[ $(<"$tcpc/status") == "$open" && $(<"$tcpc/data_path") =~ $path ]]
+    (( (16#${BASH_REMATCH[1]} & 0x43) == 0 ))
+    [[ $(<"$tcpc/status") == "$open" && $(<"$tcpc/link") == "$sample" ]]
+}
 devpm_link() {
     local udc=/sys/class/udc/11210000.usb
     local controllers=(/sys/class/udc/*)
-    [[ $(</sys/power/pm_async) == 0 && ${#controllers[@]} == 1 && ${controllers[0]} == "$udc" &&
-       $(<"$udc/state") == configured && $(<"$udc/current_speed") == high-speed ]]
+    [[ $(</sys/power/pm_async) == 0 && ${#controllers[@]} == 1 && ${controllers[0]} == "$udc" ]]
+    if ((!wifi_unplugged)); then
+        [[ $(<"$udc/state") == configured && $(<"$udc/current_speed") == high-speed ]]
+    fi
     if ((noirq)); then
         local links=(/sys/bus/i2c/drivers/shiba-tcpm/*-0025/link)
-        local ready='^armed irq=([1-9][0-9]*) enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0$'
-        [[ ${#links[@]} == 1 && -r ${links[0]} && $(<"${links[0]}") =~ $ready ]]
-        [[ $(<"/sys/kernel/irq/${BASH_REMATCH[1]}/actions") == shiba-max77759-alert ]]
+        local sample irq ready='^armed irq=([1-9][0-9]*) enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0$'
+        [[ ${#links[@]} == 1 && -r ${links[0]} ]]
+        if ((wifi_unplugged)); then
+            local n='([1-9][0-9]{0,9})'
+            ready="^managing irq=$n enabled=1 threads=$n cc=$n power=$n errors=0 faulted=0$"
+        fi
+        sample=$(<"${links[0]}")
+        [[ $sample =~ $ready ]]
+        irq=${BASH_REMATCH[1]}
+        if ((wifi_unplugged)); then
+            ((irq <= 2147483647 && BASH_REMATCH[2] <= 4294967295 &&
+              BASH_REMATCH[3] <= BASH_REMATCH[2] && BASH_REMATCH[4] <= BASH_REMATCH[2]))
+            unplugged_link "$udc" "${links[0]%/*}" "$sample"
+        fi
+        [[ $(<"/sys/kernel/irq/$irq/actions") == shiba-max77759-alert ]]
         # The kernel checks the disable depths by action name. Require
         # a single unshared IRQ for each of the three monitored devices.
         awk -F, '{

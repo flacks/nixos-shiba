@@ -1,0 +1,153 @@
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -525 +525,10 @@
++config SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++	bool "Test three Shiba Phosh Wi-Fi idle cycles after USB-C detach"
++	depends on SHIBA_PHOSH_WIFI_CYCLES_TEST && SHIBA_USB_RECONNECT
++	help
++	  Use only on a temporary boot after a physical unplug has handed
++	  the fixed sink to TCPM. Retain the powered USB controller with
++	  its gadget bound and halted. Require a quiet detached port across
++	  each of the three numbered freezes. Keep disabled on installed kernels.
++
+ config SHIBA_UFS_FREEZER_TEST
+--- a/drivers/soc/samsung/shiba-tcpm.c
++++ b/drivers/soc/samsung/shiba-tcpm.c
+@@ -606,0 +607,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++	static unsigned int unplugged_irqs;
++	bool managed, detached;
++#endif
+@@ -621,0 +626,25 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++	/*
++	 * First detach already passed shiba_attach_identity(a, false).
++	 * Pin the serviced IRQ count across all three freezes. Live status
++	 * reads belong outside the freezer since each resets the adapter.
++	 */
++	managed = a->phase == ATTACH_MANAGING && a->tcpci && !a->stopping &&
++		a->irq_enabled && !a->irq_faulted && !a->io_errors && a->have_sample &&
++		a->cc_events && a->cc_events <= a->irq_calls &&
++		a->power_events && a->power_events <= a->irq_calls &&
++		(!unplugged_irqs || unplugged_irqs == a->irq_calls);
++	detached = a->cc == 0x10 && (a->power & TCPC_POWER_STATUS_VBUS_DET) &&
++		!(a->power & (TCPC_POWER_STATUS_VBUS_PRES | TCPC_POWER_STATUS_SINKING_VBUS |
++			      TCPC_POWER_STATUS_SOURCING_VBUS | TCPC_POWER_STATUS_UNINIT));
++	if (managed && detached && !unplugged_irqs)
++		unplugged_irqs = a->irq_calls;
++	mutex_unlock(&a->lock);
++	ready = managed && detached &&
++		shiba_tcpm_unplugged_idle(tcpci_get_tcpm_port(a->tcpci));
++	if (ready)
++		pr_info("shiba-unplugged: tcpm idle hold=%u\n", hold);
++	else
++		pr_warn("shiba-unplugged: tcpm reject hold=%u managed=%u detached=%u\n",
++			hold, managed, detached);
++#else
+@@ -624,0 +654 @@
++#endif
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2897 +2897,42 @@
+-/* Keep the connected console transport on its inherited USB2 link. */
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++static int dwc3_shiba_unplugged(struct dwc3 *dwc, bool resume)
++{
++	unsigned long flags;
++	bool detached, halted, idle;
++	int ret;
++
++	/* TCPM must have finished dropping the pullup through the role switch. */
++	if (IS_ERR_OR_NULL(dwc->role_sw) ||
++	    usb_role_switch_get_role(dwc->role_sw) != USB_ROLE_NONE ||
++	    !mutex_trylock(&dwc->connect_mutex)) {
++		pr_warn("shiba-unplugged: dwc3 role busy resume=%u\n", resume);
++		return -EBUSY;
++	}
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	/* A soft disconnect can leave the last enumerated speed cached. */
++	detached = dwc->gadget_driver && !dwc->gadget_connect_failed &&
++		!dwc->connected && !dwc->softconnect && !dwc->pullups_connected &&
++		!dwc->gadget->connected && dwc->gadget->state == USB_STATE_NOTATTACHED;
++	halted = !(dwc3_readl(dwc, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) &&
++		(dwc3_readl(dwc, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT) &&
++		!dwc3_readl(dwc, DWC3_DEVTEN);
++	idle = dwc->ev_buf && !dwc->pending_events && !dwc->ev_buf->count &&
++		!(dwc->ev_buf->flags & DWC3_EVENT_PENDING) &&
++		!(dwc3_readl(dwc, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	mutex_unlock(&dwc->connect_mutex);
++
++	if (!detached || !halted || !idle) {
++		pr_warn("shiba-unplugged: dwc3 reject resume=%u detached=%u halted=%u idle=%u\n",
++			resume, detached, halted, idle);
++		return -EBUSY;
++	}
++	ret = shiba_dpm_mark(SHIBA_DPM_USB, resume);
++	if (!ret)
++		pr_info("shiba-unplugged: dwc3 retained resume=%u\n", resume);
++	return ret;
++}
++#endif
++
++/* Keep the inherited USB2 controller powered in both test profiles. */
+@@ -2907,2 +2948,6 @@
+-	    !pm_runtime_active(dev) || !dwc->gadget || !dwc->connected ||
+-	    !dwc->softconnect || !dwc->pullups_connected ||
++	    !pm_runtime_active(dev) || !dwc->gadget)
++		return -EBUSY;
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++	return dwc3_shiba_unplugged(dwc, resume);
++#else
++	if (!dwc->connected || !dwc->softconnect || !dwc->pullups_connected ||
+@@ -2912,0 +2958 @@
++#endif
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -24,0 +25,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++#include <linux/soc/samsung/shiba-noirq.h>
++#endif
+@@ -6569,0 +6573,33 @@
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++/*
++ * The caller drained the alert IRQ. Finish any remaining work before
++ * taking the port lock, while the adapter IRQ can still service transfers.
++ */
++bool shiba_tcpm_unplugged_idle(struct tcpm_port *port)
++{
++	unsigned long flags;
++	bool idle;
++
++	kthread_flush_worker(port->wq);
++	mutex_lock(&port->lock);
++	spin_lock_irqsave(&port->pd_event_lock, flags);
++	idle = !port->pd_events;
++	spin_unlock_irqrestore(&port->pd_event_lock, flags);
++	idle = idle && port->registered && port->state == SNK_UNATTACHED &&
++		!port->attached && !port->connected && !port->partner &&
++		port->port_type == TYPEC_PORT_SNK && port->pwr_role == TYPEC_SINK &&
++		port->data_role == TYPEC_DEVICE && port->cc1 == TYPEC_CC_OPEN &&
++		port->cc2 == TYPEC_CC_OPEN && port->vbus_status == 0 &&
++		!port->vbus_present && !port->vbus_source && !port->vbus_charge &&
++		!port->pd_supported && !port->pd_capable && !port->explicit_contract &&
++		!port->swap_pending && !port->state_machine_running && !port->vdm_sm_running &&
++		port->delayed_state == INVALID_STATE && port->queued_message == PD_MSG_NONE &&
++		!hrtimer_active(&port->state_machine_timer) &&
++		!hrtimer_active(&port->vdm_state_machine_timer) &&
++		!hrtimer_active(&port->enable_frs_timer) &&
++		!hrtimer_active(&port->vdm_discovery_timer);
++	mutex_unlock(&port->lock);
++	return idle;
++}
++#endif
++
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -8,0 +9,5 @@
++
++#ifdef CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST
++struct tcpm_port;
++bool shiba_tcpm_unplugged_idle(struct tcpm_port *port);
++#endif

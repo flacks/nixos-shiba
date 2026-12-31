@@ -326,6 +326,22 @@ rec {
       cmp resume.enabled cycles.enabled
     '';
   });
+  # Preserve the short test's budgets, but require a detached, idle
+  # USB sink. Allow room for a complete on-device log without UART.
+  stablePhoshWifiUnpluggedKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-unplugged";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > wired.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wifi-unplugged.patch}
+      bash scripts/config --enable SHIBA_PHOSH_WIFI_UNPLUGGED_TEST --set-val LOG_BUF_SHIFT 22
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y .config
+      grep -Fxq CONFIG_LOG_BUF_SHIFT=22 .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y \
+        | sed 's/^CONFIG_LOG_BUF_SHIFT=22$/CONFIG_LOG_BUF_SHIFT=17/' > unplugged.enabled
+      cmp wired.enabled unplugged.enabled
+    '';
+  });
   # A separate opt-in image leaves the short radio profile at three wakes.
   stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-endurance";

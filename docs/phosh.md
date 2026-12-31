@@ -2066,6 +2066,116 @@ USB and storage stayed powered throughout the run. This test skips
 driver noirq callbacks and does not measure battery drain. System
 suspend remains disabled on B.
 
+### Testing Wi-Fi recovery with USB unplugged
+
+Use this separate temporary image on a charged Pixel with the
+[station test setup](#restarting-a-connected-station-around-phosh-idle).
+The installed kernel and the wired trials keep their existing USB
+requirements. This test keeps the USB controller and storage powered
+but requires the handset cable to be out for all three timer wakes.
+Keep the phone off wireless power. The image checks for absence of
+VBUS and does not include the fuel gauge.
+
+```bash
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshWifiUnpluggedKernel")
+python3 -IB tests/handheld-image.py --phosh-wifi-unplugged "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-wifi-unplugged --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-wifi-unplugged.img"
+```
+
+Boot over USB with both USB-Cereal leads attached. Verify the kernel,
+locked session, masked Wi-Fi boot unit and initial high-speed USB link.
+The first unplug hands the Type-C port to Linux. Start from a fresh
+boot with an armed controller and no previous detach.
+
+```bash
+start_radio 1
+check_radio
+resume_station phosh-unplugged --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+```
+
+Wait for `armed` and `unplugged` to be true and `power` to be false.
+This means the service is waiting, with a ten-minute limit. Remove
+USB-Cereal from the handset and keep the host leads connected.
+Leave the buttons and screen alone. Allow five minutes from unplug
+before reconnecting to the same port in the same orientation.
+
+To test the timeout instead, keep the cable attached throughout.
+The worker holds the two station locks while waiting, so a concurrent
+station command can fail even while DNS and HTTPS work over Wi-Fi.
+After ten minutes expect an inactive service, stage `wait-unplug`,
+zero completed cycles, `failed` true and no result or USB snapshot.
+Confirm the original station and interface stayed up. Check traffic,
+run `resume_station reconnect`, check traffic again and use
+`stop_radio 1` before a normal restart. Use a fresh boot for the
+unplugged test.
+
+The worker waits for TCPM to take over and checks eight seconds of
+stable readings before the first Wi-Fi stop. It requires open CC
+pins, no cable power, no Type-C partner, an open data switch, an
+unattached gadget and no USB network carrier. It checks for further
+port events across the run. The kernel verifies that DWC3 is halted
+with no pending events and that the sink policy is idle on both sides
+of the interrupt test. A new cable event invalidates the measurement.
+
+After reconnecting, check for a new USB device number and network
+interface index. Verify the same SSH host key, boot ID and locked
+desktop, a managing sink without errors and a successful USB echo.
+Inspect the service before requesting results. Keep all files private.
+
+```bash
+"${phone[@]}" 'systemctl show -p ActiveState --value shiba-standby.service
+  cat /run/shiba-standby/progress.json /run/shiba-standby/unplugged.json'
+```
+
+Expect an inactive service with stage `complete`, three completed
+cycles and `failed` false. The relay requires that final progress
+record before accepting the timing rows. The USB snapshot records
+the last sample during settling. On a failed run the snapshot may
+be absent. Save the diagnostics and reboot normally before attempting
+another test.
+
+UART stops recording while the adapter is out. Use the unfiltered
+kernel ring from the same boot for replay. The compiled 4 MiB minimum
+keeps the initial handoff and the final radio shutdown together.
+
+```bash
+umask 077
+resume_station standby-result >"$capture.standby.json"
+check_radio
+resume_station reconnect
+check_radio
+stop_radio 4
+"${phone[@]}" 'dmesg --kernel --notime --color=never' >"$capture.dmesg"
+python3 -IB tests/phosh-freezer.py --wifi-unplugged \
+  --standby-report "$capture.standby.json" "$capture.dmesg"
+```
+
+Verify storage readback, the same locked shell and keyboard, and
+that PCIe has shut down. Restart normally and verify the installed
+kernel, Wi-Fi service, USB and boot ranges.
+
+#### USB timeout control on the Pixel
+
+On December 31 the cable stayed attached for the full ten-minute
+deadline. The worker exited in `wait-unplug` with zero completed
+cycles and released both locks. The relay rejected the missing
+report. The original Wi-Fi interface and service stayed up. DNS
+and HTTPS worked during the wait. The station transferred 413.9 Mbps
+out and 418.3 Mbps in after the timeout, then 425.0 and 417.7 Mbps after
+a forced reconnect. Two receive drops accumulated between transfer
+checks and one transmit drop during reassociation. Counters stayed
+flat during each transfer. Phosh remained locked, direct storage
+readback passed and the radio shut down cleanly. A normal reboot
+restored the installed Wi-Fi service and all 36 boot ranges matched.
+
+This verifies the wired timeout path. The three cycles on battery
+still need a handset run.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

@@ -331,6 +331,39 @@ endurance = idle_runs(rounds=30)
 endurance[1] += " " + RESUME_FLAG + " " + WIFI_CYCLES_FLAG + " shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
 endurance[3:3] = radio(1)
 allocation = "printk: log buffer data + meta data: 4194304 + 14680064 = 18874368 bytes"
+unplugged = WIFI_CYCLES.copy()
+unplugged[1] += " shiba.phosh_wifi_unplugged=1 log_buf_len=1024K"
+unplugged.insert(2, allocation)
+detach = "shiba-tcpm 20-0025: fixed-sink TCPM registered after detach alert=0x0001"
+unplugged.insert(unplugged.index("shiba wlan: activation complete") + 1, detach)
+usb = ["shiba-unplugged: " + event for event in (
+    "dwc3 retained resume=0", "tcpm idle hold=1", "tcpm idle hold=0", "dwc3 retained resume=1")]
+for n in range(3):
+    at = unplugged.index(ping(44 + n, 150 + n * 30)) + 1
+    unplugged[at:at] = [sample(150.25 + n * 30, 0.25), sample(150.5 + n * 30, 0.5)]
+    at = unplugged.index(sample(131.25 + n * 30, 11.25))
+    unplugged[at:at] = usb
+usb_report = dict(standby, power=False, unplugged=True, cycles=[waited] * 3)
+usb_good = dict(wifi_cycles_good, unplugged=True)
+assert report(capture(unplugged), wifi_unplugged=True, standby=usb_report) == usb_good
+reject(unplugged, wifi_cycles=True, standby=usb_report)
+reject(unplugged, wifi_unplugged=True)
+reject(unplugged, wifi_unplugged=True, standby=dict(usb_report, unplugged=False))
+reject(unplugged, wifi_unplugged=True, standby=dict(usb_report, power=True))
+for event in [*usb, detach, allocation]:
+    wrong = unplugged.copy()
+    wrong.remove(event)
+    reject(wrong, wifi_unplugged=True, standby=usb_report)
+    reject(unplugged + [event], wifi_unplugged=True, standby=usb_report)
+for event in (usb[1], detach):
+    wrong = unplugged.copy()
+    wrong.remove(event)
+    wrong.append(event)
+    reject(wrong, wifi_unplugged=True, standby=usb_report)
+wrong = unplugged.copy()
+at = wrong.index(usb[1])
+wrong[at:at+2] = usb[2:0:-1]
+reject(wrong, wifi_unplugged=True, standby=usb_report)
 endurance.insert(2, allocation)
 for n in range(30):
     at = endurance.index(ping(44 + n, 150 + n * 30)) + 1
@@ -690,7 +723,11 @@ with tempfile.TemporaryDirectory() as tmp:
     observe = ["--wifi-cycles-power", "--standby-report", str(result_path)]
     long_path = Path(tmp) / "long.json"
     long_path.write_text(json.dumps(long_report))
+    unplugged_path = Path(tmp) / "unplugged.json"
+    unplugged_path.write_text(json.dumps(usb_report))
     for raw, flags, expected in (
+            (capture(unplugged), ["--wifi-unplugged", "--standby-report", str(unplugged_path)], usb_good),
+            (capture(unplugged), ["--wifi-unplugged"], None),
             (capture(endurance), ["--wifi-endurance", "--standby-report", str(long_path)], long_good),
             (capture(endurance), ["--wifi-endurance"], None),
             (capture(overlap), observe, wifi_cycles_power_good),

@@ -12,6 +12,12 @@ import tempfile
 RUNNER = Path(__file__).resolve().parents[1] / "tools/shiba-phosh-freezer.sh"
 LIMIT = "sys/power/pm_freeze_timeout"
 ENDPOINT = "sys/bus/platform/devices/13120000.pcie/freezer_test"
+TCPC = "sys/bus/i2c/drivers/shiba-tcpm/1-0025"
+UDC = "sys/class/udc/11210000.usb"
+DWC3_PM = "sys/bus/platform/devices/11210000.usb/power/runtime_status"
+MANAGING = "managing irq=42 enabled=1 threads=2 cc=1 power=1 errors=0 faulted=0\n"
+UNPLUGGED = "cc=0x10 power=0x08 detect=1 present=0\n"
+SWITCH_OFF = "switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x00\n"
 
 # Keep the runner's control flow and EXIT trap. Only map its filesystem roots
 # and simulated uid. The child inherits no shell functions or host PATH.
@@ -125,6 +131,9 @@ sync() {
     if [[ $MODE == async-at-trigger ]]; then echo 1 >./sys/power/pm_async; fi
     if [[ $MODE == detached-at-trigger ]]; then echo default >./sys/class/udc/11210000.usb/state; fi
     if [[ $MODE == alert-at-trigger ]]; then echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link; fi
+    if [[ $MODE == counts-at-trigger ]]; then
+        echo 'managing irq=42 enabled=1 threads=3 cc=1 power=1 errors=0 faulted=0' >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link
+    fi
 }
 echo() {
     builtin echo "$@"
@@ -183,6 +192,8 @@ printf() {
             final-idle) echo 0 >"$port/ram_idle" ;;
             final-attempt) echo busy >./run/shiba-station/awake-attempt ;;
             final-power) echo '34: 12 0 0 0 0 0 0 0 0 gpio-keys: KEY_POWER' >./proc/interrupts ;;
+            final-power-event)
+                echo 'managing irq=42 enabled=1 threads=2 cc=1 power=2 errors=0 faulted=0' >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link ;;
         esac
     fi
     if [[ $1 == 'start\n' ]]; then
@@ -238,6 +249,14 @@ printf() {
             speed-after) echo full-speed >./sys/class/udc/11210000.usb/current_speed ;;
             extra-after) ln -s 11210000.usb ./sys/class/udc/extra ;;
             alert-after) echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link ;;
+            first-reattached) echo configured >./sys/class/udc/11210000.usb/state ;;
+            first-cc-event)
+                echo 'managing irq=42 enabled=1 threads=2 cc=2 power=1 errors=0 faulted=0' >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link ;;
+            first-new-alert-irq)
+                echo 'managing irq=43 enabled=1 threads=2 cc=1 power=1 errors=0 faulted=0' >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link
+                command mkdir ./sys/kernel/irq/43
+                rm ./sys/kernel/irq/42/actions
+                echo shiba-max77759-alert >./sys/kernel/irq/43/actions ;;
         esac
         if [[ $MODEL_CYCLES != $'1\n2\n3' ]]; then
             case $MODE in
@@ -315,7 +334,7 @@ def prior_wakes(number, power, mode):
 def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
          irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
-         observe_reload=False, remaining=50, after=50, endurance=False):
+         observe_reload=False, remaining=50, after=50, endurance=False, unplugged=False, override=None):
     wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
@@ -469,15 +488,23 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_wifi_endurance=0" if mode == "wrong-endurance-tag" else " shiba.phosh_wifi_endurance=1"
     if mode == "duplicate-endurance-tag":
         cmd += " shiba.phosh_wifi_endurance=1"
-    if endurance:
+    if endurance or unplugged:
         # The bootloader adds its own setting. A command-line request for
         # 4M cannot substitute for the required compiled-in log capacity.
         cmd += " log_buf_len=4M" if mode == "missing-log-size" else " log_buf_len=1024K"
+    if unplugged and mode != "missing-unplugged-config" or mode == "unexpected-unplugged-config":
+        config.append("SHIBA_PHOSH_WIFI_UNPLUGGED_TEST")
+    if mode == "duplicate-unplugged-config":
+        config.append("SHIBA_PHOSH_WIFI_UNPLUGGED_TEST")
+    if unplugged and mode != "missing-unplugged-tag" or mode == "unexpected-unplugged-tag":
+        cmd += " shiba.phosh_wifi_unplugged=0" if mode == "wrong-unplugged-tag" else " shiba.phosh_wifi_unplugged=1"
+    if mode == "duplicate-unplugged-tag":
+        cmd += " shiba.phosh_wifi_unplugged=1"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
     port = Path(ENDPOINT).parent
-    if endurance and mode != "missing-log-size":
+    if (endurance or unplugged) and mode != "missing-log-size":
         shift = {"small-log": 20, "large-log": 23}.get(mode, 22)
         files["proc/config.gz"] += f"CONFIG_LOG_BUF_SHIFT={shift}\n"
         if mode == "duplicate-log-size":
@@ -501,6 +528,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files["proc/config.gz"] = files["proc/config.gz"].replace("WIFI_CYCLES_TEST=y", "WIFI_CYCLES_TEST=m")
         if mode == "wrong-endurance-config":
             files["proc/config.gz"] = files["proc/config.gz"].replace("WIFI_ENDURANCE_TEST=y", "WIFI_ENDURANCE_TEST=m")
+        if mode == "wrong-unplugged-config":
+            files["proc/config.gz"] = files["proc/config.gz"].replace("WIFI_UNPLUGGED_TEST=y", "WIFI_UNPLUGGED_TEST=m")
         if mode == "stale-attempt":
             files["run/shiba-station/awake-attempt"] = "started\n"
         if mode == "stale-ifindex":
@@ -518,16 +547,28 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     if devpm:
         files["sys/power/pm_async"] = "1\n" if mode == "async" else "0\n"
         if mode != "missing-udc":
-            udc = Path("sys/class/udc") / ("other" if mode == "wrong-udc" else "11210000.usb")
-            files[udc / "state"] = "default\n" if mode == "detached" else "configured\n"
-            files[udc / "current_speed"] = "full-speed\n" if mode == "speed" else "high-speed\n"
+            udc = "sys/class/udc/other" if mode == "wrong-udc" else UDC
+            files[udc + "/state"] = "default\n" if mode == "detached" else "configured\n"
+            files[udc + "/current_speed"] = "full-speed\n" if mode == "speed" else "high-speed\n"
+            if unplugged:
+                files[udc + "/state"] = "not attached\n"
+                files[udc + "/current_speed"] = "high-speed\n" if wifi_cycle == 2 else "UNKNOWN\n"
+                files[DWC3_PM] = "active\n"
+                files["sys/class/net/usb0/carrier"] = "0\n"
+                (root / "sys/class/typec/port0").mkdir(parents=True)
+                if mode == "dangling-partner":
+                    (root / "sys/class/typec/port0-partner").symlink_to("missing")
         if mode == "extra-udc":
             files["sys/class/udc/extra/state"] = "configured\n"
     if noirq:
         name = "sys/bus/i2c/drivers/shiba-tcpm"
         value = "armed irq=42 enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0\n"
+        if unplugged:
+            value = MANAGING
+            files[TCPC + "/status"] = UNPLUGGED
+            files[TCPC + "/data_path"] = SWITCH_OFF
         if mode != "missing-alert":
-            files[f"{name}/1-0025/link"] = value.replace("threads=0", "threads=1") if mode == "alert" else value
+            files[TCPC + "/link"] = value.replace("threads=0", "threads=1") if mode == "alert" else value
         if mode == "second-alert":
             files[f"{name}/2-0025/link"] = value
         files["sys/kernel/irq/42/actions"] = "other" if mode == "wrong-alert" else "shiba-max77759-alert"
@@ -572,6 +613,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         files[f"sys/class/block/sd{disk}/ro"] = "0" if disk == "a" else "1"
     for name, val in dict(state="active", timeout=60, nowayout=1, timeleft=57).items():
         files[f"sys/class/watchdog/watchdog0/{name}"] = f"{val}\n"
+    if override:
+        files.update(override)
     for name, text in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -590,6 +633,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         args = ["--wifi-cycles-power" if wifi_resume_power else "--wifi-cycles", str(wifi_cycle)]
         if endurance:
             args[0] = "--wifi-endurance-power" if mode == "endurance-power" else "--wifi-endurance"
+        if unplugged:
+            args[0] = "--wifi-unplugged-power" if mode == "unplugged-power" else "--wifi-unplugged"
         if mode == "missing-number":
             args.pop()
         if mode == "extra-number":
@@ -691,7 +736,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
         assert report in proc.stdout
-    if mode in ("async-at-trigger", "detached-at-trigger", "alert-at-trigger"):
+    if mode in ("async-at-trigger", "detached-at-trigger", "alert-at-trigger", "counts-at-trigger"):
         expected.pop()
     elif not triggered and mode != "failure":
         expected.clear()
@@ -843,6 +888,51 @@ for mode in ("unexpected-endurance-tag", "unexpected-endurance-config"):
     with tempfile.TemporaryDirectory() as tmp:
         test(mode, Path(tmp), wifi_cycle=1, observe_reload=True)
 
+# Replay the same timer run with USB physically absent. The second wake
+# retains a cached high speed. The first and third use UNKNOWN.
+for number in (1, 2, 3):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("success", Path(tmp), wifi_cycle=number, unplugged=True, observe_reload=True)
+for mode in ("missing-log-size", "small-log", "large-log", "duplicate-log-size",
+             "missing-unplugged-config", "wrong-unplugged-config", "duplicate-unplugged-config",
+             "missing-unplugged-tag", "wrong-unplugged-tag", "duplicate-unplugged-tag",
+             "missing-round-tag", "missing-round-config", "unexpected-endurance-tag",
+             "unexpected-endurance-config", "duplicate-observe", "missing-number", "extra-number",
+             "invalid-number-0", "invalid-number-01", "invalid-number-4", "unplugged-power",
+             "missing-udc", "extra-udc", "wrong-udc", "missing-alert", "second-alert", "wrong-alert",
+             "missing-ufs", "shared-usb", "second-usb", "dangling-partner", "counts-at-trigger",
+             "first-reattached", "first-cc-event", "first-new-alert-irq", "first-key", "first-extra-edge",
+             "final-power-event", "final-desktop", "final-lock", "final-ext4", "final-power"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, unplugged=True, observe_reload=True)
+with tempfile.TemporaryDirectory() as tmp:
+    test("missing-observe", Path(tmp), wifi_cycle=1, unplugged=True)
+with tempfile.TemporaryDirectory() as tmp:
+    test("prior-power", Path(tmp), wifi_cycle=3, unplugged=True, observe_reload=True, prior_power=True)
+for mode in ("unexpected-unplugged-tag", "unexpected-unplugged-config"):
+    for endurance in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            test(mode, Path(tmp), wifi_cycle=1, endurance=endurance, observe_reload=True)
+for path, value in ((UDC + "/state", "configured"), (UDC + "/current_speed", "full-speed"),
+                    (UDC + "/current_speed", "unknown"), (DWC3_PM, "suspended"),
+                    ("sys/class/net/usb0/carrier", "1"), ("sys/class/typec/port0-partner", "attached")):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("bad-detach", Path(tmp), wifi_cycle=1, unplugged=True, observe_reload=True, override={path: value})
+for path, original, changes in (
+        ("link", MANAGING, (("managing", "armed"), ("irq=42", "irq=0"), ("enabled=1", "enabled=0"),
+                            ("threads=2", "threads=0"), ("threads=2", "threads=4294967296"),
+                            ("cc=1", "cc=0"), ("power=1", "power=0"), ("cc=1", "cc=3"),
+                            ("power=1", "power=3"), ("errors=0", "errors=1"), ("faulted=0", "faulted=1"))),
+        ("status", UNPLUGGED, (("0x10", "0x13"), ("0x08", "0x18"), ("0x08", "0x09"),
+                               ("0x08", "0x04"), ("detect=1", "detect=0"), ("present=0", "present=1"))),
+        ("data_path", SWITCH_OFF, (("switch=0x00", "switch=0x09"), ("role=0x0a", "role=0x0e"),
+                                   ("bc_ctrl=0x81", "bc_ctrl=0x01"), ("bc_status=0x00", "bc_status=0x40"),
+                                   ("bc_status=0x00", "bc_status=0x01"), ("bc_status=0x00", "bc_status=0x02")))):
+    for old, new in changes:
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-detach", Path(tmp), wifi_cycle=1, unplugged=True, observe_reload=True,
+                 override={TCPC + "/" + path: original.replace(old, new)})
+
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
@@ -859,4 +949,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified seventeen profiles, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified eighteen profiles, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")

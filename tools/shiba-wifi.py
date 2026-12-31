@@ -103,8 +103,9 @@ INDIVIDUAL = ("phosh-rejoin", "phosh-power-rejoin")
 PHOSH_BATCH = ("phosh-cycle", "phosh-power-cycle")
 STANDBY_SHORT = ("phosh-standby", "phosh-power-standby")
 ENDURANCE = "phosh-endurance"
+UNPLUGGED = "phosh-unplugged"
 ENDURANCE_CYCLES = 30
-STANDBY = STANDBY_SHORT + (ENDURANCE,)
+STANDBY = STANDBY_SHORT + (ENDURANCE, UNPLUGGED)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -281,6 +282,13 @@ test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)')" 
 
 ENDURANCE_BOOT = r"""
 test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)')" = shiba.phosh_wifi_endurance=1
+"""
+
+UNPLUGGED_BOOT = r"""
+test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_unplugged(=|$)')" = shiba.phosh_wifi_unplugged=1
+"""
+
+EXTENDED_LOG = r"""
 # The bootloader appends its own buffer request. Verify the allocation
 # reported by printk and require that the early boot record survives.
 set -o pipefail
@@ -574,8 +582,8 @@ check_freezes() {
 
 def standby_launch(interpreter, base, action):
     # The service needs no live SSH session after the initial handoff.
-    # Read the private tail through a FIFO. Only public scripts, a ready
-    # marker and aggregate timings survive in the root-only directory.
+    # Read the private tail through a FIFO. The root-only directory keeps
+    # public scripts, markers, USB status and aggregate timings.
     limit = 7200 if action == ENDURANCE else 1800
     return rf"""
 mkfifo -m600 "$dir/input"
@@ -599,9 +607,10 @@ exit 1
 """
 
 
-def standby_result(client, guard, endpoint, invoke, *, endurance=False):
+def standby_result(client, guard, endpoint, invoke, *, endurance=False, unplugged=False):
     cycles = ENDURANCE_CYCLES if endurance else 3
-    script = guard + PHOSH_LOG.replace("@BATCH@", "1") + f"cycles={cycles}\n" + r"""
+    modes = (b"unplugged",) if unplugged else (b"timer",) if endurance else (b"power", b"timer")
+    script = guard + PHOSH_LOG.replace("@BATCH@", "1") + f"cycles={cycles}\nready_size={len(modes[0]) + 1}\n" + r"""
 dir=/run/shiba-standby
 test "$(stat -fc %T /run)" = tmpfs
 test "$(stat -c %u:%a "$dir")" = 0:700
@@ -612,21 +621,31 @@ test ! -e /run/shiba-station/awake-attempt
 check_freezes "$cycles"
 for file in ready result; do
     test -f "$dir/$file" && test ! -L "$dir/$file" || exit 1
-    # Six-byte mode line, then one row of up to 52 bytes per wake.
+    # A single mode line, then one row of up to 52 bytes per wake.
     size=$(stat -c %s "$dir/$file")
-    if test "$file" = ready; then test "$size" -eq 6; else test "$size" -le "$((52 * cycles))"; fi
+    if test "$file" = ready; then test "$size" -eq "$ready_size"; else test "$size" -le "$((52 * cycles))"; fi
     cat "$dir/$file"
 done
 """
+    if unplugged:
+        # --collect also unloads failed units. Require the last atomic
+        # progress update in addition to the three timing rows.
+        script += r"""
+test -f "$dir/progress.json" && test ! -L "$dir/progress.json" || exit 1
+test "$(stat -c %u:%a "$dir/progress.json")" = 0:600
+printf '%s\n' '{"completed": 3, "failed": false, "round": 3, "stage": "complete"}' |
+    cmp -s - "$dir/progress.json"
+"""
     raw = invoke(endpoint + [script + f"exec {client} status\n"], b"")
     mode, *rows, status = raw.split(b"\n", cycles + 1)
-    modes = (b"timer",) if endurance else (b"power", b"timer")
     if mode not in modes or len(rows) != cycles or not status.startswith(b"{"):
         raise ValueError
     report = checked_report(status, "standby-result")
     fields = ("verify_ms", "reload_ms", "guard_ms", "radio_ms", "associate_ms", "ipv4_ms",
               "feed_ms", "headroom_s")
     report.update(power=mode == b"power", cycles=[])
+    if unplugged:
+        report["unplugged"] = True
     for row in rows:
         if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,5})(?: (?:0|[1-9][0-9]{0,5})){7}", row):
             raise ValueError
@@ -725,6 +744,10 @@ test "$(sha256sum "$dir/{name}" | cut -d' ' -f1)" = {hashlib.sha256(content).hex
     payload.extend(data())
     if detached:
         raw = invoke(endpoint + [script], payload)
+        if action == UNPLUGGED:
+            if raw != b"unplugged\n":
+                raise ValueError
+            return {"armed": True, "power": False, "unplugged": True}
         power = action == "phosh-power-standby"
         if raw != (b"power\n" if power else b"timer\n"):
             raise ValueError
@@ -835,13 +858,19 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     thaw = b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y" in config.splitlines()
     resume = b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y" in config.splitlines()
     individual = b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y" in config.splitlines()
-    setting = b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST="
-    options = [line for line in config.splitlines() if line.startswith(setting)]
-    endurance = options == [setting + b"y"]
-    if options and (not endurance or not individual or
-                    b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y" not in config.splitlines()):
+
+    def trial(setting):
+        options = [line for line in config.splitlines() if line.startswith(setting)]
+        if options and (options != [setting + b"y"] or not individual or
+                        b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y" not in config.splitlines()):
+            raise ValueError
+        return bool(options)
+
+    endurance = trial(b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=")
+    unplugged = trial(b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=")
+    if (endurance and unplugged) or (action == UNPLUGGED and not unplugged):
         raise ValueError
-    if endurance:
+    if endurance or unplugged:
         shifts = [line for line in config.splitlines() if line.startswith(b"CONFIG_LOG_BUF_SHIFT=")]
         if shifts != [b"CONFIG_LOG_BUF_SHIFT=22"]:
             raise ValueError
@@ -857,6 +886,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if endurance:
             cycle_modes = (ENDURANCE,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
+        elif unplugged:
+            cycle_modes = (UNPLUGGED,) + RESULT
+            rounds = (1,) if action == "awake-start" else (1, 4)
         elif individual:
             cycle_modes = INDIVIDUAL + STANDBY_SHORT + RESULT
             rounds = (1,) if action == "awake-start" else (1, 2, 3, 4)
@@ -910,6 +942,13 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         else:
             guard += r"""if tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)' >/dev/null; then exit 1; fi
 """
+        if unplugged:
+            guard += UNPLUGGED_BOOT
+        else:
+            guard += r"""if tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_unplugged(=|$)' >/dev/null; then exit 1; fi
+"""
+        if endurance or unplugged:
+            guard += EXTENDED_LOG
     if action in START:
         if awake:
             guard += 'test ! -e /run/shiba-station/awake-attempt\n'
@@ -945,7 +984,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
             raise ValueError
         if action in RESULT:
-            return standby_result(client, guard, endpoint, invoke, endurance=endurance)
+            return standby_result(client, guard, endpoint, invoke, endurance=endurance, unplugged=unplugged)
         return freezer_cycle(client, guard, endpoint, invoke, args, data, action=action)
     if freezer:
         if (image.count(b"shiba-ufs: retained") != 1 or
