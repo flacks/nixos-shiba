@@ -623,8 +623,17 @@ tickless_run, tickless_good = tick_run(True, [list(range(1, 10)), [0] * 8 + [1],
 periodic_run, periodic_good = tick_run(False, [list(range(4795, 4804)), [4805] * 9, [4796] * 9])
 tickless_profile = dict(wifi_tickless=True, standby=meter_long_report)
 periodic_profile = dict(wifi_periodic=True, standby=meter_long_report)
+domains_profile = dict(wifi_domains=True, standby=meter_long_report)
+domains_run = tickless_run.copy()
+domains_good = dict(tickless_good, cycles=[])
+for cycle, masks in zip(tickless_good["cycles"], ([0, 1, 15, 128, 255], [255] * 5, [0] * 5), strict=True):
+    start = domains_run.index(f"{CYCLE}{cycle['cycle']} begin")
+    line = "PM: shiba-dpm: domains=" + ",".join(f"{mask:02x}" for mask in masks)
+    domains_run.insert(domains_run.index(CALLBACKS_REPORT, start), line)
+    domains_good["cycles"].append(dict(cycle, dpm_domains=masks))
 for run, profile, expected, option, opposite in (
         (tickless_run, tickless_profile, tickless_good, "nohz=on", "nohz=off"),
+        (domains_run, domains_profile, domains_good, "nohz=on", "nohz=off"),
         (periodic_run, periodic_profile, periodic_good, "nohz=off", "nohz=on")):
     assert report(capture(run), **profile) == expected
     wrapped = [BANNER, meter_long[1] + " \\", "Kernel command line: " + option, *run[2:]]
@@ -653,6 +662,21 @@ for run, profile, expected, option, opposite in (
 reject(tickless_run, **periodic_profile)
 reject(periodic_run, **tickless_profile)
 reject(tickless_run, wifi_periodic=True, **tickless_profile)
+for run, profile in ((tickless_run, tickless_profile), (periodic_run, periodic_profile)):
+    reject(run, **domains_profile)
+    reject(domains_run, **profile)
+    reject(domains_run, wifi_domains=True, **profile)
+for i, line in enumerate(domains_run):
+    if "shiba-dpm: domains=" not in line:
+        continue
+    prefix, suffix = domains_run[:i], domains_run[i + 1:]
+    reject(prefix + suffix, **domains_profile)
+    reject(prefix + [line, line] + suffix, **domains_profile)
+    reject(prefix + [line, PRIVATE] + suffix, **domains_profile)
+    reject(prefix + [suffix[0], line] + suffix[1:], **domains_profile)
+    for bad in ("00,01,0f,80", "00,01,0f,80,ff,00", "0,01,0f,80,ff", "00,01,0F,80,ff",
+                "00,01,0f,80,100", "00,01,gg,80,ff", "00,01,0f,80,ff ", "00,01,0f, 80,ff"):
+        reject(prefix + ["PM: shiba-dpm: domains=" + bad] + suffix, **domains_profile)
 # Cycle 1 lasts exactly 19.2 s. Cycle 2 is one microsecond longer.
 # Check both sides of the limits without rounding away that difference.
 for counts in ([0] * 9, [4993] + [0] * 8, [4800] * 9, [4800] * 8 + [4801]):
@@ -1182,6 +1206,7 @@ with tempfile.TemporaryDirectory() as tmp:
     meter_long_path.write_text(json.dumps(meter_long_report))
     meter_long_args = ["--wifi-meter-long", "--standby-report", str(meter_long_path)]
     tickless_args = ["--wifi-tickless", *meter_long_args[1:]]
+    domains_args = ["--wifi-domains", *meter_long_args[1:]]
     periodic_args = ["--wifi-periodic", *meter_long_args[1:]]
     usb_power_path = Path(tmp) / "unplugged-power.json"
     usb_power_path.write_text(json.dumps(usb_power_report))
@@ -1213,6 +1238,12 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(meter_run), meter_args, meter_good),
             (capture(meter_long), meter_long_args, meter_long_good),
             (capture(tickless_run), tickless_args, tickless_good),
+            (capture(domains_run), domains_args, domains_good),
+            (capture(domains_run), ["--wifi-domains"], None),
+            (capture(domains_run), [*domains_args, "--wifi-tickless"], None),
+            (capture(domains_run), tickless_args, None),
+            (capture(tickless_run), domains_args, None),
+            (capture([s.replace("domains=", "domains=" + PRIVATE) for s in domains_run]), domains_args, None),
             (capture(periodic_run), periodic_args, periodic_good),
             (capture(tickless_run), periodic_args, None),
             (capture(periodic_run), tickless_args, None),

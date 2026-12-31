@@ -2849,6 +2849,68 @@ Each run recorded one transmit drop between checks. Error and drop
 counters stayed unchanged during the transfers. These temporary USB
 boots leave the installed kernel and its suspend policy unchanged.
 
+#### Power domain status around the idle wait
+
+Use `stablePhoshWifiDomainsKernel` with the
+[tickless procedure](#comparing-tickless-and-periodic-idle). Pass
+`--phosh-wifi-domains` to the image test and packer, retaining
+`--defer-wifi` on the packer. The worker action is
+`phosh-wifi-domains` and replay requires `--wifi-domains`. This
+profile requires `nohz=on` and three timer wakes on battery.
+
+The driver uses the existing Zuma PMU mapping on Shiba. Each sample
+reads bit 0 at the eight fixed status offsets below, then checks
+the same bits in reverse order. If a bit differs, the test rejects
+the sample. The observer leaves the PMU access tables unchanged and
+doesn't write registers, open a new mapping or schedule a wakeup.
+
+| Mask bit | Domain | PMU offset |
+| ---: | --- | ---: |
+| 0 | G3D | `0x1a84` |
+| 1 | Embedded G3D | `0x1c84` |
+| 2 | DPUB | `0x1d04` |
+| 3 | DPUF0 | `0x1d84` |
+| 4 | DPUF1 | `0x1e04` |
+| 5 | AoC | `0x2284` |
+| 6 | HSI0 | `0x2a84` |
+| 7 | HSI1 | `0x2b04` |
+
+Each cycle's `dpm_domains` array contains five masks in time order.
+The first precedes device suspend. The second follows the short
+controls with device interrupts masked. The third comes from the
+long timer after the CPU has taken the interrupt and before Linux
+requests wakeup. The fourth follows the wait with interrupts still
+masked. The last follows device resume. Linux prints all five together
+after restoring the console.
+
+A set bit means the domain reported power at that checkpoint. Even
+identical masks leave open the possibility of transitions between
+samples. They give no measure of clock activity or rail power.
+
+On December 31 the Pixel stayed unplugged for 515 seconds. All three
+cycles reported `ff,ff,ff,ff,ff`. Each of the eight status bits was
+set at every checkpoint, including the timer callback. This profile
+keeps storage and USB powered and releases Wi-Fi before each freeze.
+The GPU and display bits were set even after Phosh reported the
+display off (`PowerSaveMode=3`).
+The observer only reads the low bit, so this run alone cannot
+distinguish a domain that stays on from a status bit stuck high.
+
+| Cycle | Idle wait | Timer IRQs | CL0 left before thaw | Thaw to IPv4 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 18.540 s | 241 | 36 s | 16.45 s |
+| 2 | 19.048 s | 222 | 35 s | 16.37 s |
+| 3 | 19.044 s | 276 | 35 s | 16.29 s |
+
+Each wake restored all 430 noirq entries and 13 device interrupts,
+with zero UFS commands during the freeze. Phosh stayed locked with
+the same keyboard process. DNS and HTTPS passed on each wake. USB
+returned on the same boot and the direct storage check passed.
+Wi-Fi sent and received 405.5/406.3 Mbit/s after wake three and
+413.0/409.6 Mbit/s after a forced reconnect. One transmit drop
+accumulated between the checks. The counters held steady during
+both transfers.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

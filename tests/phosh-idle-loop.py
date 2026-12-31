@@ -34,6 +34,11 @@ def extract(kernel, power=False):
             clock = (kernel / "drivers/clocksource/arm_arch_timer.c").read_text()
             code += "\n#ifdef CONFIG_SHIBA_PHOSH_TICK_TEST\n"
             code += body("int shiba_arch_timer_counts", clock) + "#endif\n"
+        if "CONFIG_SHIBA_PHOSH_DOMAIN_TEST" in code:
+            pmu = (kernel / "drivers/soc/samsung/exynos-pmu.c").read_text()
+            code += "\n#ifdef CONFIG_SHIBA_PHOSH_DOMAIN_TEST\n"
+            code += body("static int shiba_domain_sample", pmu)
+            code += body("int shiba_pmu_domains", pmu) + "#endif\n"
     return code
 
 
@@ -294,7 +299,49 @@ static void s2idle_wait(void)
         elapsed_us = 200999;
 }
 
+#ifdef CONFIG_SHIBA_PHOSH_DOMAIN_TEST
+typedef uint16_t u16;
+#define __iomem
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+static bool shiba_domain_lock;
+static unsigned char pmu_window[0x10000];
+static void *shiba_domain_base;
+static unsigned int bitmap, reads, change_at;
+
+static unsigned int readl(const void *address)
+{
+    static const size_t offset[] = {
+        0x1a84, 0x1c84, 0x1d04, 0x1d84, 0x1e04, 0x2284, 0x2a84, 0x2b04
+    };
+    unsigned int pos = reads < 8 ? reads : 15 - reads;
+    assert(shiba_domain_lock && reads < 16);
+    assert(address == pmu_window + offset[pos]);
+    /* Ignore reserved bits. Simulate a change during the reverse pass. */
+    return 0xa5a500feU | (((bitmap >> pos) & 1U) ^ (reads++ == change_at));
+}
+#endif
+
 #include "loop.h"
+
+#ifdef CONFIG_SHIBA_PHOSH_DOMAIN_TEST
+static void domain_preflight(void)
+{
+    assert(shiba_pmu_domains() == -ENODEV && !reads && !shiba_domain_lock);
+    shiba_domain_base = pmu_window;
+    for (bitmap = 0; bitmap <= 255; bitmap++) {
+        for (change_at = 8; change_at <= 16; change_at++) {
+            reads = 0;
+            int result = shiba_pmu_domains();
+            assert(!shiba_domain_lock);
+            assert(result == (change_at < 16 ? -EAGAIN : (int)bitmap));
+            assert(reads == (change_at < 16 ? change_at + 1 : 16));
+        }
+    }
+    reads = 0;
+    change_at = 16;
+    bitmap = 0x96;
+}
+#endif
 
 static void preflight(void)
 {
@@ -328,6 +375,9 @@ static void run(enum scenario scenario, int expected, unsigned int fired_us)
     elapsed_us = setups = drains = destroys = 0;
     kicks = waits = wakes = cancels = 0;
     assert(shiba_dpm_idle_wait(&report) == expected);
+#ifdef CONFIG_SHIBA_PHOSH_DOMAIN_TEST
+    assert(!reads);
+#endif
     assert(!s2idle_lock && s2idle_state == S2IDLE_STATE_NONE);
     assert(setups == 2 && drains == 2 && destroys == 2 && !primary && !backup);
     assert(kicks == (test == BEFORE_ENTER ? 0U : 2U));
@@ -391,6 +441,15 @@ static void power_test(enum scenario scenario, int expected)
     assert(shiba_dpm_power_wait(55, &report) == -EBUSY && !setups && wake_irq == 55);
     wake_irq = 0;
     assert(shiba_dpm_power_wait(55, &report) == expected);
+#ifdef CONFIG_SHIBA_PHOSH_DOMAIN_TEST
+    if ((test >= KEY_TIMEOUT && test <= KEY_TIMER_MAX) || test == KEY_RACE) {
+        assert(report.domains_timer == (change_at < 16 ? -EAGAIN : (int)bitmap));
+        assert(reads == (change_at < 16 ? change_at + 1 : 16));
+    } else {
+        assert(!reads && report.domains_timer == -ENODATA);
+    }
+    reads = 0;
+#endif
     assert(synced && setups == 1 && drains == 1 && destroys == 1 && !primary && !backup);
     assert(!s2idle_lock && s2idle_state == S2IDLE_STATE_NONE && waits == 1 && kicks == 2);
     assert(wake_irq == (test == KEY_WRONG ? 56 : 0));
@@ -417,6 +476,9 @@ static void power_test(enum scenario scenario, int expected)
 
 int main(void)
 {
+#ifdef CONFIG_SHIBA_PHOSH_DOMAIN_TEST
+    domain_preflight();
+#endif
     preflight();
     run(NORMAL, 0, 201000);
     run(BOUNDS, 0, 200000);
@@ -435,6 +497,12 @@ int main(void)
 #ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
 #ifdef CONFIG_SHIBA_PHOSH_TICK_TEST
     timer_preflight();
+#ifdef CONFIG_SHIBA_PHOSH_DOMAIN_TEST
+    /* The timer must still wake the task when its PMU read fails. */
+    change_at = 10;
+    power_test(KEY_TIMEOUT, 0);
+    change_at = 16;
+#endif
     change_mode = true;
     power_test(KEY, -EIO);
     change_mode = false;
@@ -492,6 +560,8 @@ def main():
                               "-DEXPECTED_WAIT_MS=18000", "-DEXPECTED_MARGIN_MS=2500"])
                 if "CONFIG_SHIBA_PHOSH_TICK_TEST" in source:
                     modes.append([*modes[-1], "-DCONFIG_SHIBA_PHOSH_TICK_TEST"])
+                    if "CONFIG_SHIBA_PHOSH_DOMAIN_TEST" in source:
+                        modes.append([*modes[-1], "-DCONFIG_SHIBA_PHOSH_DOMAIN_TEST"])
         for mode in modes:
             subprocess.run([*cc, *flags, *mode, "-I", work, "-x", "c", "-", "-o", binary],
                            input=MODEL, text=True, check=True)

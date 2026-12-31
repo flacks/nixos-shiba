@@ -26,14 +26,16 @@ meter=0
 meter_long=0
 ticks=0
 tickless=0
+domains=0
 observe_reload=0
 power_irq=
 if (($#)); then
     if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged ||
           $1 == --wifi-callbacks-unplugged-power || $1 == --wifi-meter || $1 == --wifi-meter-long ||
-          $1 == --wifi-ticks ]]; then
+          $1 == --wifi-ticks || $1 == --wifi-domains ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
-        if [[ $1 == --wifi-ticks ]]; then ticks=1; fi
+        if [[ $1 == --wifi-domains ]]; then domains=1; fi
+        if [[ $1 == --wifi-ticks ]] || ((domains)); then ticks=1; fi
         if [[ $1 == --wifi-meter-long ]] || ((ticks)); then meter_long=1; fi
         if [[ $1 == --wifi-meter ]] || ((meter_long)); then meter=1; callbacks=1; fi
         wifi_cycle=$2
@@ -65,7 +67,8 @@ if (($#)); then
         --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
         --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|\
-        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter|--wifi-meter-long|--wifi-ticks)
+        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter|--wifi-meter-long|\
+        --wifi-ticks|--wifi-domains)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -104,6 +107,12 @@ if ((ticks)); then
         *) exit 1 ;;
     esac
 elif grep -q '^CONFIG_SHIBA_PHOSH_TICK_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((domains)); then
+    ((tickless))
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_DOMAIN_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_DOMAIN_TEST=y ]]
+elif grep -q '^CONFIG_SHIBA_PHOSH_DOMAIN_TEST=' <<<"$config"; then
     exit 1
 fi
 if ((meter_long)); then
@@ -415,7 +424,8 @@ callback_report() {
     dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" \
         -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" \
         -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" -v meter="$meter" \
-        -v extended="$meter_long" -v countdown="${2:-0}" -v ticks="$ticks" -v tickless="$tickless" '
+        -v extended="$meter_long" -v countdown="${2:-0}" -v ticks="$ticks" -v tickless="$tickless" \
+        -v domains="$domains" '
         BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
@@ -461,6 +471,7 @@ callback_report() {
             if (step!="power" || !in_window(timer ? wait_us : 250000, t[2], timer ? wait_us+margin : wait_us) ||
                 $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=" timer " returned_us=" t[2] " masked=13") bad=1
             step=ticks ? "ticks" : "callbacks"
+            power_line=NR
         }
         /shiba-dpm: tickless=/ {
             if (step!="ticks" || $0 !~ /^PM: shiba-dpm: tickless=[01] arch_timer_irqs=[0-9,]+$/ ||
@@ -476,9 +487,16 @@ callback_report() {
                 if (tickless ? cpu[i]*1000000>260*t[2] : error < -5000000 || error > 5000000) bad=1
             }
             if (!total || (tickless && total*1000000>=2250*t[2])) bad=1
+            if (domains && NR!=power_line+1) bad=1
+            step=domains ? "domains" : "callbacks"
+        }
+        /shiba-dpm: domains/ {
+            if (step!="domains" || NR!=power_line+2 ||
+                $0 !~ /^PM: shiba-dpm: domains=[0-9a-f]{2}(,[0-9a-f]{2}){4}$/) bad=1
             step="callbacks"
         }
         /shiba-callbacks:/ {
+            if (domains && NR!=power_line+3) bad=1
             if (step!="callbacks" || $0 != "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4") bad=1
             step="counts"
         }

@@ -234,6 +234,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   reduced timer interrupts across nine CPUs from 2,250 to 14.3 per
   second. All six wakes passed. The gauge samples taken after resume
   leave the effect on average idle current unresolved.
+  [Power domain readings](docs/phosh.md#power-domain-status-around-the-idle-wait)
+  showed all eight sampled domains reporting power at five checkpoints
+  on each of three tickless wakes, including the GPU and display.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

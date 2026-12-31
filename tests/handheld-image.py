@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 
-tick_trials = ("--phosh-wifi-tickless", "--phosh-wifi-periodic")
+tick_pair = ("--phosh-wifi-tickless", "--phosh-wifi-periodic")
+domain_trial = "--phosh-wifi-domains"
+tick_trials = (*tick_pair, domain_trial)
 long_trials = ("--phosh-wifi-meter-long", *tick_trials)
 meter_trials = ("--phosh-wifi-meter", *long_trials)
 wifi_trials = ("--phosh-wifi-resume", "--phosh-wifi-cycles", "--phosh-wifi-endurance", "--phosh-wifi-unplugged",
@@ -35,6 +37,7 @@ phosh_wifi_endurance = mode == "--phosh-wifi-endurance"
 phosh_wifi_meter = mode in meter_trials
 phosh_wifi_meter_long = mode in long_trials
 phosh_wifi_tick = mode in tick_trials
+phosh_wifi_domains = mode == domain_trial
 phosh_wifi_unplugged = mode in ("--phosh-wifi-unplugged", "--phosh-wifi-callbacks-unplugged") or phosh_wifi_meter
 extended_log = phosh_wifi_endurance or phosh_wifi_unplugged
 phosh_wifi_cycles = mode in ("--phosh-wifi-cycles", "--phosh-wifi-callbacks") or extended_log
@@ -197,7 +200,7 @@ with tempfile.TemporaryDirectory() as tmp:
             if other == profile_name:
                 continue
             if ((release and other in ("--wlan-release-test", "--wlan-pci-test")) or
-                    (phosh_wifi_tick and other in tick_trials)):
+                    (profile_name in tick_pair and other in tick_pair)):
                 # Both headers use the same kernel. Compare the payload below.
                 pack(work / "alternate.img", profile=other)
             else:
@@ -241,6 +244,7 @@ with tempfile.TemporaryDirectory() as tmp:
         callbacks = b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
         pre_thaw = b"shiba-cl0: pre-thaw left=%u"
         tick = b"shiba-dpm: tickless=%u arch_timer_irqs="
+        domains = b"shiba-dpm: domains=%02x,%02x,%02x,%02x,%02x\n"
 
         def reject_substitution(other, other_config, change_callbacks):
             # Replacing the external config, even together with its callback
@@ -255,6 +259,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 ((other in long_trials) != phosh_wifi_meter_long, pre_thaw, phosh_wifi_meter_long,
                  "Unexpected Phosh pre-thaw watchdog observation"),
                 ((other in tick_trials) != phosh_wifi_tick, tick, phosh_wifi_tick, "Unexpected Phosh tick observation"),
+                ((other == domain_trial) != phosh_wifi_domains, domains, phosh_wifi_domains,
+                 "Unexpected Phosh domain observation"),
                 (change_callbacks, callbacks, phosh_callbacks, "Unexpected Phosh noirq callback observation"),
             )
             for changed, marker, present, error in changes:
@@ -291,6 +297,7 @@ with tempfile.TemporaryDirectory() as tmp:
             long_setting = "CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y\n"
             tick_settings = ("CONFIG_SHIBA_PHOSH_TICK_TEST=y\n", "CONFIG_TICK_ONESHOT=y\n",
                              "CONFIG_NO_HZ_COMMON=y\n", "CONFIG_NO_HZ_IDLE=y\n")
+            domain_setting = "CONFIG_SHIBA_PHOSH_DOMAIN_TEST=y\n"
             periodic = "CONFIG_HZ_PERIODIC=y\n"
             resume_config = config
             required_options = (phosh_wifi_cycles, phosh_wifi_endurance, phosh_wifi_unplugged, phosh_callbacks)
@@ -302,8 +309,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 required_options += (True,) * len(meter_settings) + (phosh_wifi_meter_long,)
                 settings += meter_settings + (long_setting,)
             if phosh_wifi_tick:
-                required_options += (True,) * len(tick_settings)
-                settings += tick_settings
+                required_options += (True,) * len(tick_settings) + (phosh_wifi_domains,)
+                settings += tick_settings + (domain_setting,)
                 hz = "CONFIG_HZ=250\n"
                 assert config.count(hz) == 1 and periodic not in config
                 for wrong in ("", hz * 2, "CONFIG_HZ=100\n", hz + periodic, hz + "CONFIG_NO_HZ_FULL=y\n"):
@@ -327,9 +334,10 @@ with tempfile.TemporaryDirectory() as tmp:
             long_meter = metered + (long_setting,)
             tick_meter = long_meter + tick_settings
             alternatives = ((), (settings[0],), settings[:2], (settings[0], settings[2]),
-                            (settings[0], settings[3]), unplugged_callbacks, metered, long_meter, tick_meter, tick_meter)
+                            (settings[0], settings[3]), unplugged_callbacks, metered, long_meter, tick_meter, tick_meter,
+                            tick_meter + (domain_setting,))
             for options, other in zip(alternatives, wifi_trials, strict=True):
-                if other != profile_name and not (phosh_wifi_tick and other in tick_trials):
+                if other != profile_name and not (profile_name in tick_pair and other in tick_pair):
                     extended = settings[1] in options or settings[2] in options
                     alternate = "CONFIG_LOG_BUF_SHIFT=22\n" if extended else "CONFIG_LOG_BUF_SHIFT=17\n"
                     other_config = resume_config.replace(shift, alternate) + "".join(options)
@@ -613,6 +621,8 @@ with tempfile.TemporaryDirectory() as tmp:
                         options.append("SHIBA_PHOSH_METER_LONG_TEST")
                     if phosh_wifi_tick:
                         options.extend(("SHIBA_PHOSH_TICK_TEST", "TICK_ONESHOT", "NO_HZ_COMMON", "NO_HZ_IDLE"))
+                    if phosh_wifi_domains:
+                        options.append("SHIBA_PHOSH_DOMAIN_TEST")
                     for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
@@ -798,13 +808,19 @@ with tempfile.TemporaryDirectory() as tmp:
             for marker, required, error in (
                     (meter, phosh_wifi_meter, "Unexpected Phosh battery meter observation"),
                     (pre_thaw, phosh_wifi_meter_long, "Unexpected Phosh pre-thaw watchdog observation"),
-                    (tick, phosh_wifi_tick, "Unexpected Phosh tick observation")):
+                    (tick, phosh_wifi_tick, "Unexpected Phosh tick observation"),
+                    (domains, phosh_wifi_domains, "Unexpected Phosh domain observation")):
                 markers.append((marker, error))
                 if required:
                     image = (kernel / "Image").read_bytes() + marker
                     (altered / "Image").write_bytes(image)
                     (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
                     pack(dest, error, kernel=altered)
+            if phosh_wifi_domains:
+                image = (kernel / "Image").read_bytes().replace(domains, domains.replace(b"%02x", b"%02u"))
+                (altered / "Image").write_bytes(image)
+                (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                pack(dest, "Unexpected Phosh domain observation", kernel=altered)
             timer = b"shiba-dpm: timer_ms=%u fired_us=%u completed_us=%u still_masked=%u\n"
             markers.append((timer, "Unexpected Phosh IRQ timer observation"))
             idle = b"shiba-dpm: idle_ms=%u fired_us=%u returned_us=%u entered=%u fallback=%u masked=%u\n"
@@ -904,6 +920,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (phosh_wifi_meter and marker == meter) or
                         (phosh_wifi_meter_long and marker == pre_thaw) or
                         (phosh_wifi_tick and marker == tick) or
+                        (phosh_wifi_domains and marker == domains) or
                         (phosh_irq_timer and marker == timer) or
                         (phosh_idle_loop and marker == idle) or
                         (phosh_power_wake and marker == power) or
@@ -1053,8 +1070,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert [x for x in command if x.partition(b"=")[0] == b"pm_async"] == (
             [b"pm_async=off"] if phosh_devpm else [])
         nohz = [x for x in command if x.partition(b"=")[0] == b"nohz"]
-        if phosh_wifi_tick:
-            first, second = (b"nohz=on", b"nohz=off") if profile_name == tick_trials[0] else (b"nohz=off", b"nohz=on")
+        if phosh_wifi_domains:
+            assert nohz == [b"nohz=on"] and command[-2:] == [b"shiba.phosh_wifi_unplugged=1", b"nohz=on"]
+        elif phosh_wifi_tick:
+            first, second = (b"nohz=on", b"nohz=off") if profile_name == tick_pair[0] else (b"nohz=off", b"nohz=on")
             assert nohz == [first] and command[-2:] == [b"shiba.phosh_wifi_unplugged=1", first]
             alternate = (work / "alternate.img").read_bytes()
             line = boot[44:1580].split(b"\0")[0]

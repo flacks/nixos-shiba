@@ -439,6 +439,19 @@ rec {
       diff -u periodic.enabled ticks.enabled
     '';
   });
+  # Read only known Zuma domain status bits during the tickless trial.
+  stablePhoshWifiDomainsKernel = stablePhoshWifiTicksKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-domains";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > before-domains.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-domains.patch}
+      bash scripts/config --enable SHIBA_PHOSH_DOMAIN_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_DOMAIN_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_DOMAIN_TEST=y > domains.enabled
+      diff -u before-domains.enabled domains.enabled
+    '';
+  });
   # A separate opt-in image leaves the short radio profile at three wakes.
   stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-endurance";

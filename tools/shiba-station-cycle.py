@@ -110,7 +110,8 @@ UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
 METER = "phosh-wifi-meter"
 METER_LONG = "phosh-wifi-meter-long"
 TICKS = "phosh-wifi-ticks"
-LONG_METERS = (METER_LONG, TICKS)
+DOMAINS = "phosh-wifi-domains"
+LONG_METERS = (METER_LONG, TICKS, DOMAINS)
 METERS = (METER, *LONG_METERS)
 UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER, *METERS)
 FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER, UNPLUGGED_POWER)
@@ -119,7 +120,7 @@ NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugge
             CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power",
             CALLBACKS_UNPLUGGED: "--wifi-callbacks-unplugged",
             UNPLUGGED_POWER: "--wifi-callbacks-unplugged-power", METER: "--wifi-meter",
-            METER_LONG: "--wifi-meter-long", TICKS: "--wifi-ticks"}
+            METER_LONG: "--wifi-meter-long", TICKS: "--wifi-ticks", DOMAINS: "--wifi-domains"}
 STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, *UNPLUGGED_MODES, CALLBACKS, CALLBACKS_POWER)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42

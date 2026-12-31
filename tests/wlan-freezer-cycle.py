@@ -96,13 +96,14 @@ class FreezerCycle(unittest.TestCase):
                    "phosh-wifi-meter": ["--wifi-meter", str(self.number)],
                    "phosh-wifi-meter-long": ["--wifi-meter-long", str(self.number)],
                    "phosh-wifi-ticks": ["--wifi-ticks", str(self.number)],
+                   "phosh-wifi-domains": ["--wifi-domains", str(self.number)],
                    "phosh-endurance": ["--wifi-endurance", str(self.number)],
                    "phosh-unplugged": ["--wifi-unplugged", str(self.number)],
                    "phosh-power-rejoin": ["--wifi-cycles-power", "1"]}
         capture = self.phosh.endswith("-rejoin") or self.phosh in (
             "phosh-endurance", "phosh-unplugged", "phosh-wifi-callbacks", "phosh-wifi-callbacks-power",
             "phosh-wifi-callbacks-unplugged", "phosh-wifi-callbacks-unplugged-power",
-            "phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks")
+            "phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks", "phosh-wifi-domains")
         self.assertEqual(args, ["systemd-inhibit", "--what=handle-power-key", "--mode=block",
                                 "--who=shiba-keys", "--why=WiFi-resume", "bash",
                                 "-s", "--", *options[self.phosh]])
@@ -358,7 +359,8 @@ class FreezerCycle(unittest.TestCase):
                      ["phosh-power-rejoin", "2"], ["phosh-endurance", "1"], ["phosh-endurance", "30"],
                      ["phosh-unplugged", "1"], ["phosh-wifi-callbacks", "1"], ["phosh-wifi-callbacks-power", "1"],
                      ["phosh-wifi-callbacks-unplugged", "1"], ["phosh-wifi-callbacks-unplugged-power", "1"],
-                     ["phosh-wifi-meter", "1"], ["phosh-wifi-meter-long", "1"], ["phosh-wifi-ticks", "1"]):
+                     ["phosh-wifi-meter", "1"], ["phosh-wifi-meter-long", "1"], ["phosh-wifi-ticks", "1"],
+                     ["phosh-wifi-domains", "1"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 parse(args)
 
@@ -379,7 +381,8 @@ class FreezerCycle(unittest.TestCase):
         for n, action in ((2, "phosh-power-rejoin"), (4, "phosh-rejoin"), (1, "phosh-endurance"),
                           (1, "phosh-unplugged"), (1, "phosh-wifi-callbacks"), (1, "phosh-wifi-callbacks-power"),
                           (1, "phosh-wifi-callbacks-unplugged"), (1, "phosh-wifi-callbacks-unplugged-power"),
-                          (1, "phosh-wifi-meter"), (1, "phosh-wifi-meter-long"), (1, "phosh-wifi-ticks")):
+                          (1, "phosh-wifi-meter"), (1, "phosh-wifi-meter-long"), (1, "phosh-wifi-ticks"),
+                          (1, "phosh-wifi-domains")):
             self.rejoin_trial(n, action)
             self.refused()
         self.assertEqual(self.station.history, [])

@@ -153,7 +153,7 @@ class Standby(unittest.TestCase):
             self.assertEqual(args.pop(), "--observe-reload")
             margin = 42 if self.pending else 59
             b.left.write_text(str(margin))
-            after = 36 if self.meter in ("phosh-wifi-meter-long", "phosh-wifi-ticks") else 50
+            after = 36 if self.meter in ("phosh-wifi-meter-long", "phosh-wifi-ticks", "phosh-wifi-domains") else 50
             b.report = (f"Watchdog seconds before=59 after={after} handoff={margin}\n".encode() +
                         b"Thaw uptime=100.00\nVerified uptime=100.10\nHandoff uptime=101.00\n")
             if self.station.fault == "early-reload":
@@ -350,6 +350,9 @@ class Standby(unittest.TestCase):
     def test_tick_samples(self):
         self.check_meter_samples("phosh-wifi-ticks")
 
+    def test_domain_samples(self):
+        self.check_meter_samples("phosh-wifi-domains")
+
     def check_meter_samples(self, mode):
         self.callbacks = True
         self.meter = mode
@@ -369,7 +372,7 @@ class Standby(unittest.TestCase):
                 self.worker["network_sample"]()
 
     def test_callbacks_unplugged_round_limit(self):
-        for mode in ("phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks"):
+        for mode in ("phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks", "phosh-wifi-domains"):
             with self.assertRaises(ValueError):
                 self.worker["preflight"](self.station.station, 4, mode, detached=True)
         with self.assertRaises(ValueError):
