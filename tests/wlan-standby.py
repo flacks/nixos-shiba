@@ -38,6 +38,7 @@ class Standby(unittest.TestCase):
         self.stats = s.station["SYS"] / "statistics"
         self.power = False
         self.unplugged = False
+        self.detached_cc = 0x10
         self.rounds = 3
         self.readers = []
         self.worker = w = b.worker
@@ -269,7 +270,7 @@ class Standby(unittest.TestCase):
             self.carrier.write_text("1\n")
         else:
             self.link.write_text("managing irq=42 enabled=1 threads=4 cc=1 power=3 errors=0 faulted=0\n")
-            (self.chip / "status").write_text("cc=0x10 power=0x08 detect=1 present=0\n")
+            (self.chip / "status").write_text(f"cc=0x{self.detached_cc:02x} power=0x08 detect=1 present=0\n")
             (self.chip / "data_path").write_text("switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x00\n")
             (self.udc / "state").write_text("not attached\n")
             (self.udc / "current_speed").write_text("UNKNOWN\n")
@@ -277,14 +278,36 @@ class Standby(unittest.TestCase):
             self.port.mkdir(exist_ok=True)
 
     def test_unplugged(self):
+        self.check_unplugged_run()
+
+    def test_unplugged_toggling(self):
+        self.detached_cc = 0x30
+        self.check_unplugged_run()
+
+    def check_unplugged_run(self):
         self.usb()
         self.exercise()
         self.assertEqual(json.loads(self.progress.read_bytes()),
                          dict(stage="complete", round=3, completed=3, failed=False))
         self.assertEqual(json.loads(self.snapshot.read_bytes()),
-                         dict(link=self.link.read_text().strip(), status="cc=0x10 power=0x08 detect=1 present=0",
+                         dict(link=self.link.read_text().strip(),
+                              status=f"cc=0x{self.detached_cc:02x} power=0x08 detect=1 present=0",
                               data_path="switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x00",
                               udc_state="not attached", udc_speed="UNKNOWN", carrier=0, partner=False, settle_ms=8000))
+
+    def test_unplugged_cc_and_power_bytes(self):
+        self.usb(False)
+        snapshot = self.worker["usb_snapshot"]()
+        check = self.worker["check_unplugged"]
+        for cc in range(256):
+            for power in range(256) if cc in (0x10, 0x30) else (0x08,):
+                snapshot["status"] = f"cc=0x{cc:02x} power=0x{power:02x} detect=1 present=0"
+                with self.subTest(cc=cc, power=power):
+                    if cc in (0x10, 0x30) and power == 0x08:
+                        self.assertEqual(check(snapshot, "42", None), snapshot["link"])
+                    else:
+                        with self.assertRaises(ValueError):
+                            check(snapshot, "42", None)
 
     def test_unplugged_deadline(self):
         self.usb()

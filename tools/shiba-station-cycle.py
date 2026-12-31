@@ -537,7 +537,10 @@ def check_unplugged(snapshot, irq, baseline):
     require(match and (baseline is None or link == baseline))
     threads, cc, power = map(int, match.groups())
     require(max(cc, power) <= threads < 2**32)
-    require(snapshot["status"] == "cc=0x10 power=0x08 detect=1 present=0")
+    # Once TCPM owns the sink, both CC pins can read open with or without
+    # the controller's toggling bit. Keep the VBUS check exact in both cases.
+    require(snapshot["status"] in ("cc=0x10 power=0x08 detect=1 present=0",
+                                   "cc=0x30 power=0x08 detect=1 present=0"))
     path = snapshot["data_path"]
     require(path.startswith("switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=") and (int(path[-2:], 16) & 0x43) == 0)
     require(snapshot["udc_state"] == "not attached" and snapshot["udc_speed"] in ("UNKNOWN", "high-speed"))

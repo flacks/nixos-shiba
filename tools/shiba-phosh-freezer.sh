@@ -311,9 +311,10 @@ scsi_inventory() {
 }
 unplugged_snapshot=
 unplugged_link() {
-    local udc=$1 tcpc=$2 sample=$3 speed
+    local udc=$1 tcpc=$2 sample=$3 speed status
     local path='^switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x([0-9a-f]{2})$'
-    local open='cc=0x10 power=0x08 detect=1 present=0'
+    # With fixed Rd/Rd, only TCPC_CC_STATUS_TOGGLING may vary on open CC pins.
+    local open='^cc=0x[13]0 power=0x08 detect=1 present=0$'
     # Preserve the same managing controller, IRQ and event counts from
     # the first preflight through the last check before radio restart.
     [[ -z $unplugged_snapshot || $unplugged_snapshot == "$tcpc $sample" ]]
@@ -325,9 +326,10 @@ unplugged_link() {
        ! -e /sys/class/typec/port0-partner && ! -L /sys/class/typec/port0-partner ]]
     # Match the detached MAX77759 path and bracket its reads with the
     # physical CC/VBUS levels. Reject a cable event during these checks.
-    [[ $(<"$tcpc/status") == "$open" && $(<"$tcpc/data_path") =~ $path ]]
+    status=$(<"$tcpc/status")
+    [[ $status =~ $open && $(<"$tcpc/data_path") =~ $path ]]
     (( (16#${BASH_REMATCH[1]} & 0x43) == 0 ))
-    [[ $(<"$tcpc/status") == "$open" && $(<"$tcpc/link") == "$sample" ]]
+    [[ $(<"$tcpc/status") == "$status" && $(<"$tcpc/link") == "$sample" ]]
 }
 devpm_link() {
     local udc=/sys/class/udc/11210000.usb

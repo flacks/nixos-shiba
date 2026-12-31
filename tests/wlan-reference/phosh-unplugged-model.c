@@ -244,6 +244,33 @@ static void check_tcpm(bool hold, int result)
 	}
 }
 
+static void test_cc_power(void)
+{
+	int saved_cc = chip.cc, saved_power = chip.power;
+
+	/* Exercise both boundaries for every pair of raw MAX77759 status bytes. */
+	for (int cc = 0; cc <= UINT8_MAX; cc++) {
+		for (int power = 0; power <= UINT8_MAX; power++) {
+			chip.cc = cc;
+			chip.power = power;
+			if ((cc == 0x10 || cc == 0x30) && power == 0x08) {
+				check_tcpm(true, 0);
+				check_tcpm(false, 0);
+				continue;
+			}
+			check_tcpm(true, -EBUSY);
+			chip.cc = TCPC_CC_STATUS_TERM;
+			chip.power = TCPC_POWER_STATUS_VBUS_DET;
+			check_tcpm(true, 0);
+			chip.cc = cc;
+			chip.power = power;
+			check_tcpm(false, -EBUSY);
+		}
+	}
+	chip.cc = saved_cc;
+	chip.power = saved_power;
+}
+
 static void test_tcpm(void)
 {
 	/* Reject a bad entry and independently detect a change on the way out. */
@@ -271,13 +298,6 @@ static void test_tcpm(void)
 	REJECT(chip.power_events, chip.irq_calls + 1);
 	REJECT(chip.irq_calls, 0);
 	REJECT(chip.irq_calls, chip.irq_calls + 1);
-	REJECT(chip.cc, 0x13);
-	REJECT(chip.cc, 0x1c);
-	REJECT(chip.power, 0);
-	REJECT(chip.power, chip.power | TCPC_POWER_STATUS_VBUS_PRES);
-	REJECT(chip.power, chip.power | TCPC_POWER_STATUS_SINKING_VBUS);
-	REJECT(chip.power, chip.power | TCPC_POWER_STATUS_SOURCING_VBUS);
-	REJECT(chip.power, chip.power | TCPC_POWER_STATUS_UNINIT);
 	REJECT(port.registered, false);
 	REJECT(port.state, SNK_READY);
 	REJECT(port.attached, true);
@@ -374,6 +394,7 @@ int main(void)
 	check_tcpm(true, -EBUSY);
 	assert(!drains);
 	unplug();
+	chip.cc |= TCPC_CC_STATUS_TOGGLING;
 	regs[DWC3_DSTS / 4] = DWC3_DSTS_DEVCTRLHLT;
 	for (int i = 0; i < 3; i++) {
 		/* An IRQ can clear the cached speed after a soft disconnect. */
@@ -385,6 +406,7 @@ int main(void)
 	}
 	assert(marks[0] == 3 && marks[1] == 3 && drains == 6 && messages == 12);
 	test_usb();
+	test_cc_power();
 	test_tcpm();
 #else
 	assert(!dwc3_shiba_retain(&usb, false));

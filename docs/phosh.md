@@ -2122,6 +2122,13 @@ port events across the run. The kernel verifies that DWC3 is halted
 with no pending events and that the sink policy is idle on both sides
 of the interrupt test. A new cable event invalidates the measurement.
 
+The MAX77759 reports `CC_STATUS=0x10` at the initial detach. After
+TCPM takes over, the Pixel can report `0x30` with the same open pins.
+Bit 5 indicates connection detection. The managed checks accept
+both values only with `POWER_STATUS=0x08`. The live checks also
+require the fixed sink setting `ROLE_CONTROL=0x0a`. The initial
+handoff still requires `0x10`.
+
 After reconnecting, check for a new USB device number and network
 interface index. Verify the same SSH host key, boot ID and locked
 desktop, a managing sink without errors and a successful USB echo.
@@ -2173,8 +2180,35 @@ flat during each transfer. Phosh remained locked, direct storage
 readback passed and the radio shut down cleanly. A normal reboot
 restored the installed Wi-Fi service and all 36 boot ranges matched.
 
-This verifies the wired timeout path. The three cycles on battery
-still need a handset run.
+#### Three timer wakes on battery
+
+The first unplug stopped at the first settling sample. TCPM had
+taken over and the controller reported `0x30`. The old check expected
+the initial `0x10` to persist. No radio stop or freeze occurred.
+After separating the initial and managed checks, the Pixel reported
+`0x30` again and passed all three cycles without cable power on
+December 31. The handset service rejoined the network on a fresh
+interface and verified IPv4, DNS and HTTPS after each wake.
+
+| Wake | Timer return | Time from thaw to IPv4 |
+| --- | ---: | ---: |
+| 1 | 7.14 s | 16.36 s |
+| 2 | 7.18 s | 16.35 s |
+| 3 | 7.19 s | 16.46 s |
+
+The kernel log showed a halted USB controller and an idle Type-C
+sink around each interrupt test. All 13 masked IRQs were restored
+each time, with zero UFS commands during the frozen intervals. The
+same locked Phosh shell and keyboard survived. Reconnecting the
+adapter restored high-speed USB on the same boot without a Type-C
+error. The station transferred 382.8 Mbps out and 419.3 Mbps in,
+then 412.8 and 406.8 Mbps after forced reassociation. One transmit
+drop occurred during reassociation. No drop or error counters
+increased during the transfers.
+
+The test covers timer wake and network recovery with the cable
+removed. The controllers kept power, driver noirq callbacks were
+skipped and the test did not measure battery drain.
 
 ## Selecting a session after testing
 

@@ -891,8 +891,10 @@ for mode in ("unexpected-endurance-tag", "unexpected-endurance-config"):
 # Replay the same timer run with USB physically absent. The second wake
 # retains a cached high speed. The first and third use UNKNOWN.
 for number in (1, 2, 3):
-    with tempfile.TemporaryDirectory() as tmp:
-        test("success", Path(tmp), wifi_cycle=number, unplugged=True, observe_reload=True)
+    for cc in ("0x10", "0x30"):
+        with tempfile.TemporaryDirectory() as tmp:
+            test("success", Path(tmp), wifi_cycle=number, unplugged=True, observe_reload=True,
+                 override={TCPC + "/status": UNPLUGGED.replace("0x10", cc)})
 for mode in ("missing-log-size", "small-log", "large-log", "duplicate-log-size",
              "missing-unplugged-config", "wrong-unplugged-config", "duplicate-unplugged-config",
              "missing-unplugged-tag", "wrong-unplugged-tag", "duplicate-unplugged-tag",
@@ -923,8 +925,11 @@ for path, original, changes in (
                             ("threads=2", "threads=0"), ("threads=2", "threads=4294967296"),
                             ("cc=1", "cc=0"), ("power=1", "power=0"), ("cc=1", "cc=3"),
                             ("power=1", "power=3"), ("errors=0", "errors=1"), ("faulted=0", "faulted=1"))),
-        ("status", UNPLUGGED, (("0x10", "0x13"), ("0x08", "0x18"), ("0x08", "0x09"),
-                               ("0x08", "0x04"), ("detect=1", "detect=0"), ("present=0", "present=1"))),
+        ("status", UNPLUGGED, (("0x10", "0x0f"), ("0x10", "0x11"), ("0x10", "0x13"),
+                               ("0x10", "0x20"), ("0x10", "0x2f"), ("0x10", "0x31"),
+                               ("0x08", "0x18"), ("0x08", "0x09"), ("0x08", "0x04"),
+                               ("detect=1", "detect=0"), ("present=0", "present=1"))),
+        ("status", UNPLUGGED.replace("0x10", "0x30"), (("0x08", "0x18"), ("0x08", "0x0c"))),
         ("data_path", SWITCH_OFF, (("switch=0x00", "switch=0x09"), ("role=0x0a", "role=0x0e"),
                                    ("bc_ctrl=0x81", "bc_ctrl=0x01"), ("bc_status=0x00", "bc_status=0x40"),
                                    ("bc_status=0x00", "bc_status=0x01"), ("bc_status=0x00", "bc_status=0x02")))):
